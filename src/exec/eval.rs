@@ -1218,7 +1218,7 @@ fn eval_row_in(lefts: &[Expr], list: &[Expr], negated: bool, ctx: &EvalCtx) -> R
     }
 }
 
-fn literal_value(lit: &Literal) -> Value {
+pub(crate) fn literal_value(lit: &Literal) -> Value {
     match lit {
         Literal::Null => Value::Null,
         Literal::Integer(i) => Value::Integer(*i),
@@ -1921,6 +1921,7 @@ pub fn to_int_value(v: &Value) -> i64 {
 /// compensated double sum of *every* value. The compensated sum is why a large
 /// cancellation keeps small contributions — `sum(1e308, 3, -1e308)` is `3.0`,
 /// not `0.0`.
+#[derive(Debug, Clone)]
 struct SumAccum {
     i_sum: i64,
     ovrfl: bool,
@@ -1987,6 +1988,14 @@ fn accumulate(vals: &[Value]) -> SumAccum {
         r_err: 0.0,
     };
     for v in vals {
+        accumulate_step(&mut a, v);
+    }
+    a
+}
+
+/// Fold one non-NULL value into `a` (one iteration of [`accumulate`]).
+fn accumulate_step(a: &mut SumAccum, v: &Value) {
+    {
         let is_int = matches!(to_number_strict(v), Some(Value::Integer(_)));
         if !a.approx {
             if is_int {
@@ -2001,20 +2010,20 @@ fn accumulate(vals: &[Value]) -> SumAccum {
                         // compensated sum from it, and continue approximately.
                         a.ovrfl = true;
                         let seed = a.i_sum;
-                        kbn_init(&mut a, seed);
+                        kbn_init(a, seed);
                         a.approx = true;
-                        kbn_step_i64(&mut a, iv);
+                        kbn_step_i64(a, iv);
                     }
                 }
             } else {
                 let seed = a.i_sum;
-                kbn_init(&mut a, seed);
+                kbn_init(a, seed);
                 a.approx = true;
-                kbn_step(&mut a, to_f64(v));
+                kbn_step(a, to_f64(v));
             }
         } else if is_int {
             kbn_step_i64(
-                &mut a,
+                a,
                 match to_number_strict(v) {
                     Some(Value::Integer(i)) => i,
                     _ => 0,
@@ -2024,10 +2033,67 @@ fn accumulate(vals: &[Value]) -> SumAccum {
             // A real input after an integer overflow rescues the sum: SQLite
             // clears the overflow flag, so `sum` yields a REAL rather than error.
             a.ovrfl = false;
-            kbn_step(&mut a, to_f64(v));
+            kbn_step(a, to_f64(v));
         }
     }
-    a
+}
+
+/// An incremental `sum`/`total`/`avg` accumulator: stepping values one at a time
+/// and finalizing at any point gives exactly what [`sum_values`] /
+/// [`total_value`] / [`avg_value`] return over the values stepped so far (they
+/// are the same left fold). Used by running window aggregates.
+#[derive(Debug, Clone)]
+pub(crate) struct SumState {
+    a: SumAccum,
+    n: usize,
+}
+
+impl SumState {
+    pub(crate) fn new() -> Self {
+        SumState {
+            a: SumAccum {
+                i_sum: 0,
+                ovrfl: false,
+                approx: false,
+                r_sum: 0.0,
+                r_err: 0.0,
+            },
+            n: 0,
+        }
+    }
+
+    /// Fold one non-NULL value.
+    pub(crate) fn step(&mut self, v: &Value) {
+        accumulate_step(&mut self.a, v);
+        self.n += 1;
+    }
+
+    /// `sum(X)` over the stepped values (see [`sum_values`]).
+    pub(crate) fn sum(&self) -> Result<Value> {
+        if self.n == 0 {
+            Ok(Value::Null)
+        } else if !self.a.approx {
+            Ok(Value::Integer(self.a.i_sum))
+        } else if self.a.ovrfl {
+            Err(Error::Error("integer overflow".into()))
+        } else {
+            Ok(Value::Real(kbn_result(&self.a)))
+        }
+    }
+
+    /// `total(X)` over the stepped values (see [`total_value`]).
+    pub(crate) fn total(&self) -> f64 {
+        if self.a.approx {
+            kbn_result(&self.a)
+        } else {
+            self.a.i_sum as f64
+        }
+    }
+
+    /// `avg(X)` over the stepped values (see [`avg_value`]).
+    pub(crate) fn avg(&self) -> Option<f64> {
+        (self.n > 0).then(|| self.total() / self.n as f64)
+    }
 }
 
 /// The finalized compensated real: `rSum + rErr`, but only when `rErr` is finite

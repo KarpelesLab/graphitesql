@@ -13,14 +13,18 @@
 //! writable pager, an in-memory database, or — read-only — a WAL-mode database
 //! (the `-wal` overlay is detected automatically).
 
+mod correlated_seek;
 pub mod datetime;
 pub mod eval;
 pub mod func;
 mod integrity;
+mod join_seek;
 pub mod json;
+mod live_seek;
 mod stat4;
 pub mod vdbe;
 mod window;
+mod window_agg;
 
 use crate::btree::{
     IndexCursor, TableCursor, clear_index, clear_table, create_index_root, create_table_root,
@@ -2718,9 +2722,39 @@ impl Connection {
                     matches!(j.kind, sql::ast::JoinKind::Right | sql::ast::JoinKind::Full);
                 let mut matched_right = alloc::vec![false; src.4.len()];
                 let mut next: Vec<Vec<Value>> = Vec::new();
+                // Narrow each left row's scan of the right rows to those that can
+                // satisfy an equality of the join condition (the first NATURAL/
+                // USING pair, else an `ON` conjunct `right.col = left.col`). The
+                // full condition is still tested on every candidate below, and
+                // candidates keep the right rows' order, so the result is unchanged.
+                let seek = if let Some(&(li, rl)) = pairs.first() {
+                    let (la, ra) = (Some(n_affs[li]), Some(n_affs[lw + rl]));
+                    Some(join_seek::JoinSeek {
+                        outer_col: li,
+                        inner_col: rl,
+                        probe_aff: vdbe::side_comparison_affinity(la, ra),
+                        col_aff: vdbe::side_comparison_affinity(ra, la),
+                        coll: n_colls[li],
+                    })
+                } else if let Some(p) = &j.on {
+                    let ir = InputRow {
+                        values: Vec::new(),
+                        rowid: None,
+                    };
+                    let ctx = ir.ctx(&cinfos, &on_params).with_subqueries(self);
+                    join_seek::plan_on_seek(p, lw, &ctx)
+                } else {
+                    None
+                };
+                let seek_index = seek.as_ref().map(|s| s.index(&src.4));
                 for a in &rows {
                     let mut any = false;
-                    for (rj, b) in src.4.iter().enumerate() {
+                    let cands = match (&seek, &seek_index) {
+                        (Some(s), Some(ix)) => ix.candidates(&a[s.outer_col], s.probe_aff),
+                        _ => vdbe::EqCandidates::All(0..src.4.len()),
+                    };
+                    for rj in cands {
+                        let b = &src.4[rj];
                         let mut row = a.clone();
                         row.extend(b.iter().cloned());
                         let keep = if !pairs.is_empty() {
@@ -3826,11 +3860,22 @@ impl Connection {
         // ROWID table streams from an `IndexCursor` over its index-organized b-tree
         // (primary-key order). Both implement `Cursor0Source`, so the same program
         // and subquery callback run over either.
-        let rows = if meta.without_rowid {
+        // When the planner can seek the `WHERE` (rowid / index equality, range,
+        // IN, OR), run the program over just those candidate rows, re-read in
+        // rowid order — the same rows, in the same order, the full scan below
+        // would feed it, minus rows the `WHERE` rejects anyway.
+        let source = self.live_seek_source(&meta, &tr.name, sel)?;
+        let rows = if let Some(live_seek::LiveSource::Rows(cands)) = &source {
+            vdbe::run_rows_multi_with_subqueries(&prog, &[cands.as_slice()], &eval)?
+        } else if meta.without_rowid {
             let mut src = WithoutRowidLiveCursor::new(self, &meta);
             vdbe::run_live_scan_with_subqueries(&prog, &mut src, &eval)?
         } else {
             let mut src = LiveScanCursor::new(self, &meta, has_rowid);
+            if let Some(live_seek::LiveSource::Range(lo, hi)) = source {
+                src.lo = lo;
+                src.hi = hi;
+            }
             vdbe::run_live_scan_with_subqueries(&prog, &mut src, &eval)?
         };
         Ok(Some(QueryResult {
@@ -18003,9 +18048,14 @@ impl Connection {
         sel: &Select,
         params: &Params,
     ) -> Result<Option<Vec<InputRow>>> {
-        let Some(where_expr) = &sel.where_clause else {
+        let Some(orig_where) = &sel.where_clause else {
             return Ok(None);
         };
+        // Inside a correlated subquery, outer column references compared with an
+        // inner column are fixed for this run: bind them to their values so the
+        // seek planner can use them (`orig_where` still filters the rows).
+        let bound_where = self.bind_outer_seek_refs(orig_where, &meta.columns);
+        let where_expr = bound_where.as_ref().unwrap_or(orig_where);
         // `NOT INDEXED` forbids any index for this table; `INDEXED BY name`
         // restricts to one named index (validated below).
         let hint = sel.from.as_ref().and_then(|f| f.first.index_hint.as_ref());
@@ -18062,7 +18112,7 @@ impl Connection {
             // partial *column* index can't seek, but an *expression* index might
             // (e.g. `lower(x) = 'b'` leaves no column eq behind). Try that, then
             // let the scan handle the rest.
-            return self.partial_expr_lookup(meta, table_name, sel, where_expr, params);
+            return self.partial_expr_lookup(meta, table_name, sel, orig_where, params);
         }
 
         // Rowid (INTEGER PRIMARY KEY) equality: seek the table b-tree directly
@@ -18120,7 +18170,7 @@ impl Connection {
             hint,
         )?
         else {
-            return self.partial_expr_lookup(meta, table_name, sel, where_expr, params);
+            return self.partial_expr_lookup(meta, table_name, sel, orig_where, params);
         };
         // Reconstruct the coerced seek key (with per-column collations/DESC flags)
         // for the chosen index's matched leading prefix.
@@ -18148,7 +18198,24 @@ impl Connection {
         // same decision. Stays in lockstep with the table-fetch path below
         // (`run_core` re-applies the full `WHERE` to the superset of index rows).
         if self.seek_index_covers(sel, meta, &idx_cols, where_expr) {
-            return Ok(Some(self.covering_seek_rows(meta, root, &idx_cols)?));
+            // Only the entries under the equality prefix can match (the same
+            // seek the table-fetch path below uses), so seek them instead of
+            // walking the whole index; the full `WHERE` is re-applied by
+            // `run_core` (an `x=? AND y>?` range is filtered there).
+            let n = key.len();
+            let descs = &full_descs[..n.min(full_descs.len())];
+            let recs = crate::btree::index_seek_records(
+                self.backend.source(),
+                root,
+                &key,
+                &full_colls[..n],
+                descs,
+            )?;
+            return Ok(Some(
+                recs.into_iter()
+                    .map(|rec| covering_row(meta, &idx_cols, rec))
+                    .collect::<Result<_>>()?,
+            ));
         }
 
         // Equality prefix followed by a range on the *next* index column
@@ -18462,9 +18529,13 @@ impl Connection {
         sel: &Select,
         params: &Params,
     ) -> Result<Option<Vec<InputRow>>> {
-        let Some(where_expr) = &sel.where_clause else {
+        let Some(orig_where) = &sel.where_clause else {
             return Ok(None);
         };
+        // Bind correlated outer references for seek planning (see
+        // `try_index_lookup`); `orig_where` still filters the rows.
+        let bound_where = self.bind_outer_seek_refs(orig_where, &meta.columns);
+        let where_expr = bound_where.as_ref().unwrap_or(orig_where);
         let hint = sel.from.as_ref().and_then(|f| f.first.index_hint.as_ref());
         if matches!(hint, Some(IndexHint::NotIndexed)) {
             return Ok(None);
@@ -18581,7 +18652,29 @@ impl Connection {
                 // The covering walk reads the whole index (a superset re-filtered by
                 // `run_core`), so its correctness is direction-independent.
                 if self.seek_index_covers(sel, meta, &idx_cols, where_expr) {
-                    return Ok(Some(self.covering_seek_rows(meta, root, &idx_cols)?));
+                    // Read just the bounded range of index entries (the same
+                    // bounds `range_seek_fetch` seeks), in index order.
+                    let lower = bound
+                        .lower
+                        .as_ref()
+                        .map(|(v, inc)| (core::slice::from_ref(v), *inc));
+                    let upper = bound
+                        .upper
+                        .as_ref()
+                        .map(|(v, inc)| (core::slice::from_ref(v), *inc));
+                    let recs = crate::btree::index_range_records(
+                        self.backend.source(),
+                        root,
+                        lower,
+                        upper,
+                        &[coll],
+                        &[lead_desc],
+                    )?;
+                    return Ok(Some(
+                        recs.into_iter()
+                            .map(|rec| covering_row(meta, &idx_cols, rec))
+                            .collect::<Result<_>>()?,
+                    ));
                 }
                 Ok(Some(
                     self.range_seek_fetch(meta, root, &bound, coll, lead_desc)?,
@@ -18599,7 +18692,7 @@ impl Connection {
                         continue;
                     }
                     if let Some((bound, coll)) =
-                        self.partial_expr_range(idx, where_expr, meta, params)
+                        self.partial_expr_range(idx, orig_where, meta, params)
                     {
                         // `partial_expr_range` only returns ASC-leading indexes
                         // (DESC-leading partial ranges are deferred there).
@@ -18781,9 +18874,10 @@ impl Connection {
             core::cmp::Ordering::Equal
         });
         let mut rowids: Vec<i64> = Vec::new();
+        let mut seen = alloc::collections::BTreeSet::new();
         for key in &keys {
             for rid in crate::btree::index_seek_rowids(src, root, key, colls, descs)? {
-                if !rowids.contains(&rid) {
+                if seen.insert(rid) {
                     rowids.push(rid);
                 }
             }
@@ -18964,10 +19058,17 @@ impl Connection {
                         continue;
                     }
                     if idx.cols.first() == Some(&col) {
-                        if self.seek_index_covers(sel, meta, &idx.cols, where_expr) {
-                            return Ok(Some(self.covering_seek_rows(meta, idx.root, &idx.cols)?));
-                        }
                         let coll = idx.collations.first().copied().unwrap_or_default();
+                        if self.seek_index_covers(sel, meta, &idx.cols, where_expr) {
+                            return Ok(Some(self.in_seek_covering(
+                                meta,
+                                idx.root,
+                                &idx.cols,
+                                &[coll],
+                                idx.seek_descs(),
+                                &keys,
+                            )?));
+                        }
                         return Ok(Some(self.in_seek_fetch(
                             meta,
                             idx.root,
@@ -23120,16 +23221,29 @@ impl Connection {
         // Partition rows by partition key, preserving first-seen order.
         let mut partitions: Vec<Vec<usize>> = Vec::new();
         let mut part_of: Vec<usize> = Vec::new();
+        let mut part_lookup = vdbe::KeyedLookup::default();
         for i in 0..n {
-            let p = partitions.iter().position(|members| {
-                cmp_keys_coll(&part_keys[members[0]], &part_keys[i], &[], &part_colls).is_eq()
-            });
+            let p = part_lookup.find(
+                &part_keys[i],
+                |k| part_colls.get(k).copied().unwrap_or_default(),
+                partitions.len(),
+                |idx| {
+                    cmp_keys_coll(
+                        &part_keys[partitions[idx][0]],
+                        &part_keys[i],
+                        &[],
+                        &part_colls,
+                    )
+                    .is_eq()
+                },
+            );
             match p {
-                Some(idx) => {
+                Ok(idx) => {
                     partitions[idx].push(i);
                     part_of.push(idx);
                 }
-                None => {
+                Err(key) => {
+                    part_lookup.record(key, partitions.len());
                     part_of.push(partitions.len());
                     partitions.push(alloc::vec![i]);
                 }
@@ -23222,80 +23336,59 @@ impl Connection {
             _ => None,
         };
         let order_by_empty = spec.order_by.is_empty();
+        // First / last ordered position of each position's peer group (peers are
+        // a contiguous run of equal `gid`).
+        let mut gstart = alloc::vec![0usize; m];
+        let mut gend = alloc::vec![0usize; m];
+        for q in 1..m {
+            gstart[q] = if gid[q] == gid[q - 1] {
+                gstart[q - 1]
+            } else {
+                q
+            };
+        }
+        for q in (0..m).rev() {
+            gend[q] = if q + 1 < m && gid[q + 1] == gid[q] {
+                gend[q + 1]
+            } else {
+                q
+            };
+        }
+        // A built-in aggregate over frames that only grow at the end is folded
+        // incrementally: `run` holds the fold over the ordered positions
+        // `run_start..run_end`. Any other frame (or an EXCLUDE) re-folds.
+        let mut run: Option<(usize, usize, window_agg::RunAgg)> = None;
         // Ranking values per ordered position.
         for p in 0..m {
             let idx = ordered[p];
-            let (fstart, fend) =
-                frame_bounds(p, m, &gid, rframe.as_ref(), order_by_empty, &ovals, desc);
+            let frame_of =
+                |p: usize| frame_bounds(p, m, &gid, rframe.as_ref(), order_by_empty, &ovals, desc);
             // Positions of the frame after applying EXCLUDE.
-            let fpos: Vec<usize> = (fstart..fend)
-                .filter(|&k| match exclude {
-                    FrameExclude::NoOthers => true,
-                    FrameExclude::CurrentRow => k != p,
-                    FrameExclude::Group => gid[k] != gid[p],
-                    FrameExclude::Ties => gid[k] != gid[p] || k == p,
-                })
-                .collect();
+            let fpos_of = |(fstart, fend): (usize, usize)| -> Vec<usize> {
+                (fstart..fend)
+                    .filter(|&k| match exclude {
+                        FrameExclude::NoOthers => true,
+                        FrameExclude::CurrentRow => k != p,
+                        FrameExclude::Group => gid[k] != gid[p],
+                        FrameExclude::Ties => gid[k] != gid[p] || k == p,
+                    })
+                    .collect()
+            };
             let val = match lname {
                 "row_number" => Value::Integer(p as i64 + 1),
-                "rank" => {
-                    // 1 + number of strictly-preceding rows by order key.
-                    let mut r = p;
-                    while r > 0
-                        && cmp_keys_coll(&ord_keys[ordered[r - 1]], &ord_keys[idx], &[], ord_colls)
-                            .is_eq()
-                    {
-                        r -= 1;
-                    }
-                    Value::Integer(r as i64 + 1)
-                }
-                "dense_rank" => {
-                    let mut dr = 1i64;
-                    for q in 1..=p {
-                        if !cmp_keys_coll(
-                            &ord_keys[ordered[q - 1]],
-                            &ord_keys[ordered[q]],
-                            &[],
-                            ord_colls,
-                        )
-                        .is_eq()
-                        {
-                            dr += 1;
-                        }
-                    }
-                    Value::Integer(dr)
-                }
+                // 1 + number of strictly-preceding rows by order key.
+                "rank" => Value::Integer(gstart[p] as i64 + 1),
+                "dense_rank" => Value::Integer(gid[p] as i64 + 1),
                 "percent_rank" => {
                     // (rank - 1) / (rows - 1); 0 for a single-row partition.
-                    let mut r = p;
-                    while r > 0
-                        && cmp_keys_coll(&ord_keys[ordered[r - 1]], &ord_keys[idx], &[], ord_colls)
-                            .is_eq()
-                    {
-                        r -= 1;
-                    }
                     if m > 1 {
-                        Value::Real(r as f64 / (m - 1) as f64)
+                        Value::Real(gstart[p] as f64 / (m - 1) as f64)
                     } else {
                         Value::Real(0.0)
                     }
                 }
-                "cume_dist" => {
-                    // (# rows ordered <= current, incl. peers) / rows.
-                    let mut last = p;
-                    while last + 1 < m
-                        && cmp_keys_coll(
-                            &ord_keys[idx],
-                            &ord_keys[ordered[last + 1]],
-                            &[],
-                            ord_colls,
-                        )
-                        .is_eq()
-                    {
-                        last += 1;
-                    }
-                    Value::Real((last + 1) as f64 / m as f64)
-                }
+                // (# rows ordered <= current, incl. peers) / rows.
+                "cume_dist" => Value::Real((gend[p] + 1) as f64 / m as f64),
                 "ntile" => {
                     // SQLite takes the integer value (truncating a real, parsing
                     // text) and requires it >= 1, else errors.
@@ -23324,11 +23417,11 @@ impl Connection {
                         default
                     }
                 }
-                "first_value" => fpos
+                "first_value" => fpos_of(frame_of(p))
                     .first()
                     .and_then(|&k| arg_vals[ordered[k]].first().cloned())
                     .unwrap_or(Value::Null),
-                "last_value" => fpos
+                "last_value" => fpos_of(frame_of(p))
                     .last()
                     .and_then(|&k| arg_vals[ordered[k]].first().cloned())
                     .unwrap_or(Value::Null),
@@ -23346,12 +23439,37 @@ impl Connection {
                         }
                     };
                     // nth row within the (post-EXCLUDE) frame (1-based).
-                    fpos.get((nth - 1) as usize)
+                    fpos_of(frame_of(p))
+                        .get((nth - 1) as usize)
                         .and_then(|&k| arg_vals[ordered[k]].first().cloned())
                         .unwrap_or(Value::Null)
                 }
+                // A running built-in aggregate (no EXCLUDE): extend the previous
+                // row's fold when this frame starts at the same position and ends
+                // no earlier; otherwise fold this frame afresh.
+                _ if exclude == FrameExclude::NoOthers
+                    && window_agg::RunAgg::new(lname, star).is_some() =>
+                {
+                    let (fstart, fend) = frame_of(p);
+                    let (from, mut acc) = match run.take() {
+                        Some((s, e, acc)) if s == fstart && e <= fend => (e, acc),
+                        _ => (
+                            fstart,
+                            window_agg::RunAgg::new(lname, star).expect("checked above"),
+                        ),
+                    };
+                    for k in from..fend {
+                        if passes[ordered[k]] {
+                            acc.step(&arg_vals[ordered[k]]);
+                        }
+                    }
+                    let v = acc.value()?;
+                    run = Some((fstart, fend.max(from), acc));
+                    v
+                }
                 // Aggregate windows over the frame (honoring any FILTER mask).
                 _ => {
+                    let fpos = fpos_of(frame_of(p));
                     let frame: Vec<&Vec<Value>> = fpos
                         .iter()
                         .filter(|&&k| passes[ordered[k]])
@@ -24369,22 +24487,7 @@ impl Connection {
         let mut out = Vec::new();
         while let Some(payload) = icur.next()? {
             let rec = decode_record(&payload, encoding)?;
-            let rowid = match rec.get(idx_cols.len()) {
-                Some(Value::Integer(r)) => *r,
-                _ => return Err(Error::Corrupt("index record missing rowid".into())),
-            };
-            let mut values = alloc::vec![Value::Null; meta.columns.len()];
-            for (i, &mc) in idx_cols.iter().enumerate() {
-                values[mc] = rec[i].clone();
-            }
-            promote_real_columns(meta, &mut values);
-            if let Some(ipk) = meta.ipk {
-                values[ipk] = Value::Integer(rowid);
-            }
-            out.push(InputRow {
-                values,
-                rowid: Some(rowid),
-            });
+            out.push(covering_row(meta, idx_cols, rec)?);
         }
         Ok(out)
     }
@@ -30399,6 +30502,25 @@ impl Connection {
                     (li, map)
                 });
 
+            // NATURAL / USING: narrow the right rows by the first join column's
+            // equality (same affinities/collation as the test below); every pair
+            // is still checked on each candidate, in right-row order.
+            let pair_seek = pairs.first().map(|&(li, rl)| {
+                let (la, ra) = (
+                    Some(new_columns[li].affinity),
+                    Some(new_columns[left_width + rl].affinity),
+                );
+                let ix = join_seek::JoinSeek {
+                    outer_col: li,
+                    inner_col: rl,
+                    probe_aff: vdbe::side_comparison_affinity(la, ra),
+                    col_aff: vdbe::side_comparison_affinity(ra, la),
+                    coll: new_columns[li].collation,
+                };
+                let built = ix.index(&jrows);
+                (ix, built)
+            });
+
             for left in &rows {
                 let mut matched = false;
                 // Right rows to test: the hash candidates (sorted, deduped, so the
@@ -30415,7 +30537,12 @@ impl Connection {
                         c.dedup();
                         c
                     }
-                    None => (0..jrows.len()).collect(),
+                    None => match &pair_seek {
+                        Some((ps, ix)) => {
+                            ix.candidates(&left[ps.outer_col], ps.probe_aff).collect()
+                        }
+                        None => (0..jrows.len()).collect(),
+                    },
                 };
                 for ri in candidates {
                     let right = &jrows[ri];
@@ -39633,6 +39760,9 @@ struct LiveScanCursor<'a> {
     cur: TableCursor<'a>,
     /// The current decoded row (empty before the first `Rewind` or past EOF).
     current: Vec<Value>,
+    /// Optional inclusive rowid bounds: rows outside them are not visited.
+    lo: Option<i64>,
+    hi: Option<i64>,
 }
 
 impl<'a> LiveScanCursor<'a> {
@@ -39645,6 +39775,8 @@ impl<'a> LiveScanCursor<'a> {
             has_rowid,
             cur: TableCursor::new(conn.backend.source(), meta.root),
             current: Vec::new(),
+            lo: None,
+            hi: None,
         }
     }
 
@@ -39661,11 +39793,26 @@ impl<'a> LiveScanCursor<'a> {
         self.current = values;
         Ok(())
     }
+
+    /// Whether the positioned row is within the upper rowid bound.
+    fn in_bounds(&self) -> Result<bool> {
+        Ok(match self.hi {
+            None => true,
+            Some(hi) => self.cur.rowid()? <= hi,
+        })
+    }
 }
 
 impl vdbe::Cursor0Source for LiveScanCursor<'_> {
     fn rewind(&mut self) -> Result<bool> {
-        if self.cur.first()? {
+        let positioned = match self.lo {
+            None => self.cur.first()?,
+            Some(lo) => {
+                self.cur.seek(lo)?;
+                self.cur.is_valid()
+            }
+        };
+        if positioned && self.in_bounds()? {
             self.load_current()?;
             Ok(true)
         } else {
@@ -39674,7 +39821,7 @@ impl vdbe::Cursor0Source for LiveScanCursor<'_> {
         }
     }
     fn advance(&mut self) -> Result<bool> {
-        if self.cur.next()? {
+        if self.cur.next()? && self.in_bounds()? {
             self.load_current()?;
             Ok(true)
         } else {
@@ -47121,19 +47268,30 @@ fn rows_equal_coll(a: &[Value], b: &[Value], colls: &[crate::value::Collation]) 
         })
 }
 
+/// One covering-index input row: an index record `(indexed col values…, rowid)`
+/// mapped onto the table's column positions (the rowid fills the `INTEGER
+/// PRIMARY KEY` column; unindexed columns stay NULL).
+fn covering_row(meta: &TableMeta, idx_cols: &[usize], mut rec: Vec<Value>) -> Result<InputRow> {
+    let rowid = match rec.get(idx_cols.len()) {
+        Some(Value::Integer(r)) => *r,
+        _ => return Err(Error::Corrupt("index record missing rowid".into())),
+    };
+    let mut values = alloc::vec![Value::Null; meta.columns.len()];
+    for (i, &mc) in idx_cols.iter().enumerate() {
+        values[mc] = core::mem::replace(&mut rec[i], Value::Null);
+    }
+    promote_real_columns(meta, &mut values);
+    if let Some(ipk) = meta.ipk {
+        values[ipk] = Value::Integer(rowid);
+    }
+    Ok(InputRow {
+        values,
+        rowid: Some(rowid),
+    })
+}
+
 fn dedup_values(vals: &mut Vec<Value>, coll: crate::value::Collation) {
-    let mut seen: Vec<Value> = Vec::new();
-    vals.retain(|v| {
-        if seen
-            .iter()
-            .any(|s| crate::value::cmp_values_coll(s, v, coll) == core::cmp::Ordering::Equal)
-        {
-            false
-        } else {
-            seen.push(v.clone());
-            true
-        }
-    });
+    vdbe::dedup_values_coll(vals, coll);
 }
 
 fn value_to_literal(v: Value) -> Literal {

@@ -60,6 +60,8 @@ pub enum Op {
         /// pre-comparison affinity as `=`, then compare with NULL as comparable.
         la: Option<Affinity>,
         ra: Option<Affinity>,
+        /// The collating sequence the comparison uses (as for `=`).
+        coll: Collation,
     },
     /// `dest = (truth(operand) == Some(want)) XOR not` as 0/1 — the `x IS [NOT]
     /// TRUE|FALSE` truthiness test (a NULL operand is neither true nor false).
@@ -155,6 +157,43 @@ pub enum Op {
     /// Multi-cursor `Next`: advance cursor `cursor`; jump back to `target` if a row
     /// remains, else fall through.
     NextC { cursor: usize, target: usize },
+    /// Equality seek for a nested-loop join's inner cursor (emitted right after
+    /// its `RewindC`, at `rewind`): restrict cursor `cursor` to the rows whose
+    /// column `col` can compare equal to the probe value in `key`, and position it
+    /// at the first such row (jumping to the exit of the `RewindC` at `rewind`
+    /// when there is none). Candidates are found through a lookup index built on
+    /// first use over the cursor's materialized rows; they are visited in row
+    /// order, so the loop's emission order is unchanged. The candidate set is a
+    /// *superset* of the true matches (the join predicate is still evaluated on
+    /// each), so the seek only skips rows that could never satisfy the equality.
+    /// `key_aff` / `col_aff` are the comparison affinities applied to the probe
+    /// value / the column value before comparing (as `Compare` would), and
+    /// `coll` the comparison's collating sequence.
+    SeekEq {
+        cursor: usize,
+        col: usize,
+        key: usize,
+        key_aff: Option<Affinity>,
+        col_aff: Option<Affinity>,
+        coll: Collation,
+        rewind: usize,
+    },
+    /// `dest = reg IN (values)` for a list of constants, three-valued exactly
+    /// like the equivalent chain of `Compare`/`Or` ops (`la` / `ra` are the
+    /// operand / element comparison affinities, `coll` the collation): 1 when
+    /// some element compares equal, else NULL when the operand or an element is
+    /// NULL, else 0 (an empty list is always 0). `index` is a lookup over the
+    /// elements built at compile time, so the test costs a probe rather than one
+    /// comparison per element.
+    InSet {
+        reg: usize,
+        dest: usize,
+        la: Option<Affinity>,
+        ra: Option<Affinity>,
+        coll: Collation,
+        values: Vec<Value>,
+        index: EqIndex,
+    },
     /// Mark cursor `cursor` as the NULL row (LEFT JOIN null-padding): every
     /// subsequent `ColumnC` on it reads NULL until the next `RewindC` on that
     /// cursor clears the mark.
@@ -480,6 +519,29 @@ struct AggAcc {
     /// (default `BINARY`). Drives the `min`/`max` reduction in `finalize_agg` and a
     /// `DISTINCT` dedup — a `NOCASE`/`RTRIM`/custom-collation argument folds under it.
     collation: Collation,
+    /// Lookup over `vals` for a `DISTINCT` aggregate's duplicate check.
+    dedup: KeyedLookup,
+}
+
+impl AggAcc {
+    /// For a `DISTINCT` aggregate: whether `v` is not yet among the collected
+    /// values (under `coll`). A fresh value is registered as the next entry of
+    /// `vals`, so the caller must push it.
+    fn admit_distinct(&mut self, v: &Value, coll: Collation) -> bool {
+        let AggAcc { dedup, vals, .. } = self;
+        match dedup.find(
+            core::slice::from_ref(v),
+            |_| coll,
+            vals.len(),
+            |j| distinct_eq_coll(&vals[j], v, coll),
+        ) {
+            Ok(_) => false,
+            Err(key) => {
+                dedup.record(key, vals.len());
+                true
+            }
+        }
+    }
 }
 /// One `GROUP BY` group: its key values and one accumulator per aggregate slot.
 type Group = (Vec<Value>, Vec<AggAcc>);
@@ -1550,14 +1612,8 @@ fn emit_group_fold(
     let mut single_rewind: Option<usize> = None;
     match &bounds {
         Some(b) => {
-            rewind_at = alloc::vec![0usize; b.len()];
-            for (i, slot) in rewind_at.iter_mut().enumerate() {
-                *slot = c.ops.len();
-                c.ops.push(Op::RewindC {
-                    cursor: i,
-                    target: 0,
-                });
-            }
+            let identity: Vec<usize> = (0..b.len()).collect();
+            rewind_at = c.push_join_rewinds(sel.where_clause.as_ref(), &identity)?;
         }
         None => {
             single_rewind = Some(c.ops.len());
@@ -3231,14 +3287,7 @@ pub fn compile_join2(
     // N-deep nested loop: `RewindC [ RewindC [ … [ RewindC <body> NextC ] …
     // NextC ] NextC` — position 0 outermost. The cursor at each position is
     // `order[p]` (identity `[0,1,…]` unless a swap drives a different table).
-    let mut rewind_at = alloc::vec![0usize; n];
-    for (p, slot) in rewind_at.iter_mut().enumerate() {
-        *slot = c.ops.len();
-        c.ops.push(Op::RewindC {
-            cursor: order[p],
-            target: 0,
-        });
-    }
+    let rewind_at = c.push_join_rewinds(sel.where_clause.as_ref(), &order)?;
     let body = c.ops.len();
     // WHERE (already merged with ON): skip to the innermost Next when not true.
     let skip = match &sel.where_clause {
@@ -3467,14 +3516,8 @@ pub fn compile_aggregate_join(
         group_emit_keys: Vec::new(),
     };
     // N-deep nested loop (cursor 0 outermost), as in `compile_join2`.
-    let mut rewind_at = alloc::vec![0usize; n];
-    for (i, slot) in rewind_at.iter_mut().enumerate() {
-        *slot = c.ops.len();
-        c.ops.push(Op::RewindC {
-            cursor: i,
-            target: 0,
-        });
-    }
+    let identity: Vec<usize> = (0..n).collect();
+    let rewind_at = c.push_join_rewinds(sel.where_clause.as_ref(), &identity)?;
     let body = c.ops.len();
     // WHERE (already merged with ON): skip to the innermost `NextC` when not true.
     let skip = match &sel.where_clause {
@@ -3711,6 +3754,7 @@ pub fn compile_left_join2(
         cursor: 1,
         target: 0,
     });
+    c.push_join_seek(on.as_ref(), 1, &[0], rewind1)?;
     let body = c.ops.len();
     // ON gate (matched rows only); `None` means "always match".
     let on_skip = match on {
@@ -4114,6 +4158,7 @@ pub fn compile_full_join2(
         cursor: 1,
         target: 0,
     });
+    c.push_join_seek(on.as_ref(), 1, &[0], rewind1)?;
     let body = c.ops.len();
     let on_skip = match on {
         Some(pred) => {
@@ -4435,6 +4480,8 @@ fn emit_join_level(
         cursor: k,
         target: 0,
     }); // empty cursor → null-check
+    let bound: Vec<usize> = (0..k).collect();
+    c.push_join_seek(on.as_ref(), k, &bound, rewind)?;
     let loopk = c.ops.len();
     // ON gate: a non-matching inner row advances without recursing.
     let on_skip = match on {
@@ -4844,6 +4891,161 @@ impl Compiler {
             .unwrap_or_default()
     }
 
+    /// Open a nested loop's cursors: one `RewindC` per loop position (`order[p]`
+    /// is the cursor nested at position `p`, outermost first), each inner one
+    /// followed — when `pred` carries a usable equality conjunct — by the probe
+    /// expression and an [`Op::SeekEq`], so the inner cursor visits only the rows
+    /// that can satisfy that equality instead of its whole row-set. Returns each
+    /// position's `RewindC` address (for the caller's backpatching; a `SeekEq`
+    /// shares the exit target of its `RewindC`).
+    /// `pred` is still evaluated in full by the caller, so this is purely a
+    /// row-skipping optimization with an unchanged emission order.
+    fn push_join_rewinds(&mut self, pred: Option<&Expr>, order: &[usize]) -> Result<Vec<usize>> {
+        let mut rewind_at = Vec::with_capacity(order.len());
+        for (p, &cursor) in order.iter().enumerate() {
+            let at = self.ops.len();
+            rewind_at.push(at);
+            self.ops.push(Op::RewindC { cursor, target: 0 });
+            if p > 0 {
+                self.push_join_seek(pred, cursor, &order[..p], at)?;
+            }
+        }
+        Ok(rewind_at)
+    }
+
+    /// Emit, right after the `RewindC` of `cursor` at `rewind`, the probe and
+    /// [`Op::SeekEq`] for the first usable equality conjunct of `pred` joining
+    /// `cursor` to the already-positioned `bound` cursors (nothing when none).
+    fn push_join_seek(
+        &mut self,
+        pred: Option<&Expr>,
+        cursor: usize,
+        bound: &[usize],
+        rewind: usize,
+    ) -> Result<()> {
+        if let Some(pred) = pred
+            && let Some((col, outer, key_aff, col_aff, coll)) =
+                self.find_join_seek(pred, cursor, bound)
+        {
+            let key = self.compile_expr(outer)?;
+            self.ops.push(Op::SeekEq {
+                cursor,
+                col,
+                key,
+                key_aff,
+                col_aff,
+                coll,
+                rewind,
+            });
+        }
+        Ok(())
+    }
+
+    /// Find a top-level `AND` conjunct of `pred` of the form `inner.col = expr`
+    /// (either side), where `inner.col` is a bare column of cursor `cursor` and
+    /// `expr` is a side-effect-free expression over only the `bound` cursors'
+    /// columns and literals. Returns `(local column, expr, expr's applied
+    /// affinity, column's applied affinity, collation)`; `None` when there is no
+    /// such conjunct or its collation is not a built-in one.
+    #[allow(clippy::type_complexity)]
+    fn find_join_seek<'e>(
+        &self,
+        pred: &'e Expr,
+        cursor: usize,
+        bound: &[usize],
+    ) -> Option<(
+        usize,
+        &'e Expr,
+        Option<Affinity>,
+        Option<Affinity>,
+        Collation,
+    )> {
+        let bounds = self.cursor_boundaries.as_ref()?;
+        match pred {
+            Expr::Paren(e) => return self.find_join_seek(e, cursor, bound),
+            Expr::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+            } => {
+                return self
+                    .find_join_seek(left, cursor, bound)
+                    .or_else(|| self.find_join_seek(right, cursor, bound));
+            }
+            _ => {}
+        }
+        let Expr::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = pred
+        else {
+            return None;
+        };
+        let coll = self.compare_collation(left, right);
+        if matches!(coll, Collation::Custom(_)) {
+            return None;
+        }
+        let la = self.expr_affinity(left);
+        let ra = self.expr_affinity(right);
+        for (inner, outer, ia, oa) in [(left, right, la, ra), (right, left, ra, la)] {
+            let Expr::Column { table, column, .. } = unparen(inner) else {
+                continue;
+            };
+            let Ok(idx) = self.resolve_column(table.as_deref(), column) else {
+                continue;
+            };
+            let (cur, col) = Self::cursor_of(bounds, idx);
+            if cur != cursor || !self.seek_key_expr_ok(outer, bound) {
+                continue;
+            }
+            return Some((
+                col,
+                outer.as_ref(),
+                side_comparison_affinity(oa, ia),
+                side_comparison_affinity(ia, oa),
+                coll,
+            ));
+        }
+        None
+    }
+
+    /// Whether `e` can be evaluated as a seek probe before the inner loop: only
+    /// literals, columns of the `bound` cursors, and pure operators over them (no
+    /// function calls or subqueries, so evaluating it once per outer row instead
+    /// of once per inner row is unobservable).
+    fn seek_key_expr_ok(&self, e: &Expr, bound: &[usize]) -> bool {
+        match e {
+            Expr::Literal(_) => true,
+            Expr::Column { table, column, .. } => {
+                let Some(bounds) = self.cursor_boundaries.as_ref() else {
+                    return false;
+                };
+                match self.resolve_column(table.as_deref(), column) {
+                    Ok(idx) => bound.contains(&Self::cursor_of(bounds, idx).0),
+                    Err(_) => false,
+                }
+            }
+            Expr::Paren(x) | Expr::Collate { expr: x, .. } => self.seek_key_expr_ok(x, bound),
+            Expr::Unary {
+                op: crate::sql::ast::UnaryOp::Negate | crate::sql::ast::UnaryOp::Identity,
+                expr,
+            } => self.seek_key_expr_ok(expr, bound),
+            Expr::Binary {
+                op:
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Concat
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr,
+                left,
+                right,
+            } => self.seek_key_expr_ok(left, bound) && self.seek_key_expr_ok(right, bound),
+            _ => false,
+        }
+    }
+
     /// Push an `Op::Compare`, computing each operand's comparison affinity from
     /// its source expression so the runtime coerces operands like the tree-walker.
     fn push_compare(
@@ -5135,6 +5337,7 @@ impl Compiler {
                                 dest,
                                 la: self.expr_affinity(left),
                                 ra: self.expr_affinity(right),
+                                coll: self.compare_collation(left, right),
                             });
                         }
                         Ok(())
@@ -5240,6 +5443,44 @@ impl Compiler {
                 let cand_ra = candidate_affinity
                     .as_deref()
                     .map(|t| Affinity::from_type(Some(t)));
+                // A long list of constants tests membership through a lookup
+                // instead of one comparison per element.
+                if list.len() >= IN_SET_MIN && !matches!(in_coll, Collation::Custom(_)) {
+                    let values: Option<Vec<Value>> = list
+                        .iter()
+                        .map(|e| match unparen(e) {
+                            Expr::Literal(l) => Some(crate::exec::eval::literal_value(l)),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(values) = values {
+                        let la = self.expr_affinity(inner);
+                        let rows: Vec<Vec<Value>> =
+                            values.iter().map(|v| alloc::vec![v.clone()]).collect();
+                        let index = EqIndex::build(
+                            &rows,
+                            0,
+                            side_comparison_affinity(cand_ra, la),
+                            in_coll,
+                        );
+                        let r = self.alloc();
+                        self.ops.push(Op::InSet {
+                            reg: x,
+                            dest: r,
+                            la,
+                            ra: cand_ra,
+                            coll: in_coll,
+                            values,
+                            index,
+                        });
+                        if *negated {
+                            self.ops.push(Op::Not { reg: r, dest });
+                        } else {
+                            self.ops.push(Op::Copy { src: r, dest });
+                        }
+                        return Ok(());
+                    }
+                }
                 // Accumulate the running OR into `acc`, seeded with 0 (false) so an
                 // empty list yields 0.
                 let acc = self.alloc();
@@ -5793,6 +6034,12 @@ fn run_rows_multi_impl(
     // Per-cursor "this is the NULL row" flags for LEFT JOIN null-padding; set by
     // `NullRow`, cleared by `RewindC`.
     let mut null_flags: Vec<bool> = alloc::vec![false; rowsets.len().max(1)];
+    // `SeekEq` lookup indexes (built on first use) and, per cursor, the active
+    // candidate range `(index, current entry, end entry)` its `NextC` walks
+    // (`None` = a plain full scan). Cleared by `RewindC`.
+    let mut seek_indexes: Vec<SeekIndex> = Vec::new();
+    let mut seek_state: Vec<Option<(usize, usize, usize)>> =
+        alloc::vec![None; rowsets.len().max(1)];
     // Per-cursor per-row "matched" bitmaps for the FULL JOIN anti-join pass; set
     // by `MarkMatched`, tested by `IfMatched`, and NOT cleared by `RewindC` (they
     // persist from the first pass into the second).
@@ -5809,6 +6056,10 @@ fn run_rows_multi_impl(
     let mut scursor: usize = 0;
     // Rows already emitted under DISTINCT (NULLs compare equal here).
     let mut seen: Vec<Vec<Value>> = Vec::new();
+    let mut seen_lookup = KeyedLookup::default();
+    // Key → group index lookup for `GroupStep` (cleared whenever the groups are
+    // drained for emission).
+    let mut group_lookup = KeyedLookup::default();
     // Aggregate accumulators, one per slot: `(collected non-NULL values, row
     // count for count(*))`.
     let mut agg: Vec<AggAcc> = Vec::new();
@@ -5840,8 +6091,62 @@ fn run_rows_multi_impl(
             Op::RewindC { cursor: c, target } => {
                 positions[*c] = 0;
                 null_flags[*c] = false;
+                seek_state[*c] = None;
                 if rowsets.get(*c).is_none_or(|rs| rs.is_empty()) {
                     pc = *target;
+                }
+            }
+            Op::SeekEq {
+                cursor: c,
+                col,
+                key,
+                key_aff,
+                col_aff,
+                coll,
+                rewind,
+            } => {
+                let target = match &program.ops[*rewind] {
+                    Op::RewindC { target, .. } => target,
+                    _ => return Err(Error::Unsupported("VDBE: SeekEq without RewindC")),
+                };
+                let probe = match seek_key(&regs[*key], *key_aff, *coll) {
+                    SeekKeyed::Null => {
+                        // NULL equals nothing: no candidate row.
+                        positions[*c] = rowsets.get(*c).map_or(0, |rs| rs.len());
+                        pc = *target;
+                        continue;
+                    }
+                    // Unkeyable probe: keep the plain full scan `RewindC` set up.
+                    SeekKeyed::Unkeyable => continue,
+                    SeekKeyed::Key(k) => k,
+                };
+                let ix = match seek_indexes.iter().position(|s| {
+                    s.cursor == *c
+                        && s.col == *col
+                        && s.ix.col_aff == *col_aff
+                        && s.ix.coll == *coll
+                }) {
+                    Some(i) => i,
+                    None => {
+                        let rows = rowsets.get(*c).copied().unwrap_or(&[]);
+                        seek_indexes.push(SeekIndex {
+                            cursor: *c,
+                            col: *col,
+                            ix: EqIndex::build(rows, *col, *col_aff, *coll),
+                        });
+                        seek_indexes.len() - 1
+                    }
+                };
+                let Some(entries) = &seek_indexes[ix].ix.entries else {
+                    continue;
+                };
+                let (lo, hi) = EqIndex::range(entries, &probe);
+                if lo == hi {
+                    positions[*c] = rowsets.get(*c).map_or(0, |rs| rs.len());
+                    pc = *target;
+                } else {
+                    positions[*c] = entries[lo].1 as usize;
+                    seek_state[*c] = Some((ix, lo, hi));
                 }
             }
             Op::ColumnC {
@@ -5882,9 +6187,23 @@ fn run_rows_multi_impl(
                 }
             }
             Op::NextC { cursor: c, target } => {
-                positions[*c] += 1;
-                if positions[*c] < rowsets.get(*c).map_or(0, |rs| rs.len()) {
-                    pc = *target;
+                if let Some((ix, cur, end)) = seek_state[*c] {
+                    if cur + 1 < end {
+                        seek_state[*c] = Some((ix, cur + 1, end));
+                        if let Some(entries) = &seek_indexes[ix].ix.entries {
+                            positions[*c] = entries[cur + 1].1 as usize;
+                        }
+                        pc = *target;
+                    } else {
+                        // Exhausted: park past the end like a finished scan.
+                        seek_state[*c] = None;
+                        positions[*c] = rowsets.get(*c).map_or(0, |rs| rs.len());
+                    }
+                } else {
+                    positions[*c] += 1;
+                    if positions[*c] < rowsets.get(*c).map_or(0, |rs| rs.len()) {
+                        pc = *target;
+                    }
                 }
             }
             Op::MustBeInt { reg } => {
@@ -5967,6 +6286,7 @@ fn run_rows_multi_impl(
                 dest,
                 la,
                 ra,
+                coll,
             } => {
                 let (l, r) = crate::exec::eval::apply_comparison_affinity(
                     regs[*lhs].clone(),
@@ -5974,7 +6294,12 @@ fn run_rows_multi_impl(
                     regs[*rhs].clone(),
                     *ra,
                 );
-                regs[*dest] = crate::exec::eval::is_values(*is, &l, &r);
+                let eq = match (&l, &r) {
+                    (Value::Null, Value::Null) => true,
+                    (Value::Null, _) | (_, Value::Null) => false,
+                    _ => crate::value::cmp_values_coll(&l, &r, *coll) == core::cmp::Ordering::Equal,
+                };
+                regs[*dest] = Value::Integer(i64::from(eq == *is));
             }
             Op::Truthy {
                 want,
@@ -6075,6 +6400,45 @@ fn run_rows_multi_impl(
                     None => Value::Null,
                 };
             }
+            Op::InSet {
+                reg,
+                dest,
+                la,
+                ra,
+                coll,
+                values,
+                index,
+            } => {
+                let x = &regs[*reg];
+                regs[*dest] = if values.is_empty() {
+                    Value::Integer(0)
+                } else if matches!(x, Value::Null) {
+                    Value::Null
+                } else {
+                    let probe_aff = side_comparison_affinity(*la, *ra);
+                    let hit = index.candidates(x, probe_aff).any(|i| {
+                        let (l, r) = crate::exec::eval::apply_comparison_affinity(
+                            x.clone(),
+                            *la,
+                            values[i].clone(),
+                            *ra,
+                        );
+                        crate::exec::eval::truth(&crate::exec::eval::compare_op(
+                            BinaryOp::Eq,
+                            &l,
+                            &r,
+                            *coll,
+                        )) == Some(true)
+                    });
+                    if hit {
+                        Value::Integer(1)
+                    } else if values.iter().any(|v| matches!(v, Value::Null)) {
+                        Value::Null
+                    } else {
+                        Value::Integer(0)
+                    }
+                };
+            }
             Op::IsNull { reg, negated, dest } => {
                 let is_null = matches!(regs[*reg], Value::Null);
                 regs[*dest] = Value::Integer((is_null != *negated) as i64);
@@ -6089,17 +6453,22 @@ fn run_rows_multi_impl(
                 collations,
             } => {
                 let row = &regs[*start..*start + *count];
-                let dup = seen.iter().any(|prev| {
+                let coll = |i: usize| collations.get(i).copied().unwrap_or(Collation::Binary);
+                let found = seen_lookup.find(row, coll, seen.len(), |j| {
+                    let prev = &seen[j];
                     prev.len() == row.len()
-                        && prev.iter().zip(row).enumerate().all(|(i, (a, b))| {
-                            let coll = collations.get(i).copied().unwrap_or(Collation::Binary);
-                            distinct_eq_coll(a, b, coll)
-                        })
+                        && prev
+                            .iter()
+                            .zip(row)
+                            .enumerate()
+                            .all(|(i, (a, b))| distinct_eq_coll(a, b, coll(i)))
                 });
-                if dup {
-                    pc = *target;
-                } else {
-                    seen.push(row.to_vec());
+                match found {
+                    Ok(_) => pc = *target,
+                    Err(key) => {
+                        seen_lookup.record(key, seen.len());
+                        seen.push(row.to_vec());
+                    }
                 }
             }
             Op::SorterInsert {
@@ -6188,12 +6557,7 @@ fn run_rows_multi_impl(
                     // A DISTINCT aggregate folds each distinct argument value once,
                     // under the argument's collation (BINARY reproduces the old
                     // behaviour exactly).
-                    if !*distinct
-                        || !agg[*slot]
-                            .vals
-                            .iter()
-                            .any(|p| distinct_eq_coll(p, &v, *collation))
-                    {
+                    if !*distinct || agg[*slot].admit_distinct(&v, *collation) {
                         agg[*slot].vals.push(v);
                         push_order_key(&mut agg[*slot], order, &regs);
                     }
@@ -6222,17 +6586,18 @@ fn run_rows_multi_impl(
                 // one, a hidden trailing slot holds the running extreme and the
                 // representatives track the extreme row.
                 let total = *key_count + *repr_count;
-                let gi = match groups.iter().position(|(k, _)| {
-                    k.iter()
-                        .zip(regs[*key_start..].iter())
-                        .take(*key_count)
+                let kcoll = |i: usize| key_collations.get(i).copied().unwrap_or(Collation::Binary);
+                let keys = &regs[*key_start..*key_start + *key_count];
+                let found = group_lookup.find(keys, kcoll, groups.len(), |g| {
+                    groups[g]
+                        .0
+                        .iter()
+                        .zip(keys)
                         .enumerate()
-                        .all(|(i, (a, b))| {
-                            let coll = key_collations.get(i).copied().unwrap_or(Collation::Binary);
-                            distinct_eq_coll(a, b, coll)
-                        })
-                }) {
-                    Some(i) => {
+                        .all(|(i, (a, b))| distinct_eq_coll(a, b, kcoll(i)))
+                });
+                let gi = match found {
+                    Ok(i) => {
                         if let Some((arg, is_max)) = companion {
                             let gv = &regs[*arg];
                             if !matches!(gv, Value::Null) {
@@ -6260,7 +6625,8 @@ fn run_rows_multi_impl(
                         }
                         i
                     }
-                    None => {
+                    Err(lookup_key) => {
+                        group_lookup.record(lookup_key, groups.len());
                         let mut key = regs[*key_start..*key_start + total].to_vec();
                         // Hidden companion slot: seed the extreme with this first row's
                         // governing value (NULL if absent — any real value then beats).
@@ -6299,12 +6665,7 @@ fn run_rows_multi_impl(
                         // min/max reduction) and, for a DISTINCT aggregate, fold each
                         // distinct value once under it.
                         groups[gi].1[j].collation = spec.collation;
-                        if !spec.distinct
-                            || !groups[gi].1[j]
-                                .vals
-                                .iter()
-                                .any(|p| distinct_eq_coll(p, &v, spec.collation))
-                        {
+                        if !spec.distinct || groups[gi].1[j].admit_distinct(&v, spec.collation) {
                             groups[gi].1[j].vals.push(v);
                             push_order_key(&mut groups[gi].1[j], &spec.order, &regs);
                         }
@@ -6319,6 +6680,7 @@ fn run_rows_multi_impl(
                 group_cols,
                 n_cols,
             } => {
+                group_lookup.clear();
                 sort_groups_by_key(&mut groups, *key_count, key_collations);
                 for (key, accs) in groups.drain(..) {
                     let finals: Vec<Value> = agg_kinds
@@ -6374,6 +6736,7 @@ fn run_rows_multi_impl(
                 // Finalize each group's aggregates once, into `emit_groups`,
                 // ordered by the GROUP BY keys; position the group cursor at the
                 // first. (An explicit ORDER BY re-sorts the output downstream.)
+                group_lookup.clear();
                 sort_groups_by_key(&mut groups, *key_count, key_collations);
                 emit_groups.clear();
                 for (key, accs) in groups.drain(..) {
@@ -6603,6 +6966,7 @@ fn finalize_agg(kind: AggKind, acc: AggAcc) -> Result<Value> {
         dirs,
         sep,
         collation,
+        dedup: _,
     } = acc;
     let sep = sep.as_deref().unwrap_or(",");
     Ok(match kind {
@@ -6688,6 +7052,297 @@ fn finalize_agg(kind: AggKind, acc: AggAcc) -> Result<Value> {
 /// equal (unlike `=`), a `NULL` differs from any value, and two non-NULL values
 /// compare via `cmp_values_coll` (so `TEXT` under `NOCASE`/`RTRIM`/a custom
 /// collation dedups case/space-insensitively).
+/// The affinity [`crate::exec::eval::apply_comparison_affinity`] applies to an
+/// operand whose own comparison affinity is `own` when the other operand's is
+/// `other`. The rule is per-side and static: NUMERIC when the other side is
+/// numeric and this one is not; TEXT when the other side is TEXT and this one has
+/// none; otherwise the operand is left unchanged.
+pub(crate) fn side_comparison_affinity(
+    own: Option<Affinity>,
+    other: Option<Affinity>,
+) -> Option<Affinity> {
+    let numeric = |a: Option<Affinity>| {
+        matches!(
+            a,
+            Some(Affinity::Integer | Affinity::Real | Affinity::Numeric)
+        )
+    };
+    if numeric(other) && !numeric(own) {
+        Some(Affinity::Numeric)
+    } else if other == Some(Affinity::Text) && own.is_none() {
+        Some(Affinity::Text)
+    } else {
+        None
+    }
+}
+
+/// Minimum constant `IN (…)` list length compiled to an [`Op::InSet`] lookup
+/// (shorter lists keep the plain comparison chain).
+const IN_SET_MIN: usize = 8;
+
+/// A lookup key: a value normalized so that any two values that compare equal
+/// under a collation map to the same key. Numbers key by their `f64` image
+/// (exactly-equal integer/real pairs share it; distinct values may collide, which
+/// only adds candidates — lookups always confirm with a real comparison), text by
+/// its collation-folded bytes, blobs by their bytes. `Null` is only produced for
+/// grouping / `DISTINCT` (where NULLs are equal); seeks treat NULL as no match.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SeekKey {
+    Null,
+    Num(u64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+/// Result of keying one value for a seek index.
+enum SeekKeyed {
+    /// NULL: compares equal to nothing.
+    Null,
+    /// A value no key can represent safely (a NaN): the index must not be used.
+    Unkeyable,
+    Key(SeekKey),
+}
+
+/// Key `v` under `coll` (no affinity). `None` when no key can represent it
+/// safely: a NaN (which compares equal to every number) or a user collation
+/// (whose equality classes are unknown).
+fn value_key(v: &Value, coll: Collation) -> Option<SeekKey> {
+    let num = |f: f64| {
+        // `-0.0 == 0.0`: give both the same key.
+        (!f.is_nan()).then(|| SeekKey::Num(if f == 0.0 { 0 } else { f.to_bits() }))
+    };
+    match v {
+        Value::Null => Some(SeekKey::Null),
+        Value::Integer(i) => num(*i as f64),
+        Value::Real(r) => num(*r),
+        Value::Text(t) => {
+            let b = t.as_bytes();
+            Some(SeekKey::Text(match coll {
+                Collation::Binary => b.to_vec(),
+                Collation::NoCase => b.iter().map(|c| c.to_ascii_lowercase()).collect(),
+                Collation::RTrim => {
+                    let mut n = b.len();
+                    while n > 0 && b[n - 1] == b' ' {
+                        n -= 1;
+                    }
+                    b[..n].to_vec()
+                }
+                Collation::Custom(_) => return None,
+            }))
+        }
+        Value::Blob(b) => Some(SeekKey::Blob(b.clone())),
+    }
+}
+
+/// Key `v` for a seek index: apply the comparison affinity `aff` (exactly as
+/// `Compare` would before comparing), then normalize under `coll`.
+fn seek_key(v: &Value, aff: Option<Affinity>, coll: Collation) -> SeekKeyed {
+    // Only TEXT affinity on a number, or NUMERIC affinity on text, can change the
+    // value's comparison class; every other combination leaves it comparing the
+    // same (a NUMERIC real → integer rewrite keeps the same `f64` key).
+    let coerced;
+    let v = match (aff, v) {
+        (Some(a @ Affinity::Text), Value::Integer(_) | Value::Real(_))
+        | (Some(a @ Affinity::Numeric), Value::Text(_)) => {
+            coerced = a.coerce(v.clone());
+            &coerced
+        }
+        _ => v,
+    };
+    match value_key(v, coll) {
+        Some(SeekKey::Null) => SeekKeyed::Null,
+        Some(k) => SeekKeyed::Key(k),
+        None => SeekKeyed::Unkeyable,
+    }
+}
+
+/// An exact-equality lookup from value tuples to the indices of previously
+/// recorded entries (groups, emitted `DISTINCT` rows, distinct aggregate
+/// arguments), replacing a linear scan over every entry. Keys only *narrow* the
+/// search — `eq` confirms each candidate with the real comparison — so a key
+/// collision can never merge distinct entries. If some tuple cannot be keyed (a
+/// NaN, a user collation) the lookup degrades permanently to a linear scan.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KeyedLookup {
+    map: alloc::collections::BTreeMap<Vec<SeekKey>, Vec<usize>>,
+    linear: bool,
+}
+
+impl KeyedLookup {
+    /// Find an entry among the `n` recorded ones equal to `vals` (each value
+    /// compared under `coll(i)`, confirmed by `eq(entry)`). Returns the match, or
+    /// `Err(key)` to pass to [`record`](Self::record) when the caller adds `vals`
+    /// as entry `n`.
+    pub(crate) fn find(
+        &mut self,
+        vals: &[Value],
+        coll: impl Fn(usize) -> Collation,
+        n: usize,
+        eq: impl Fn(usize) -> bool,
+    ) -> core::result::Result<usize, Option<Vec<SeekKey>>> {
+        if !self.linear {
+            let key: Option<Vec<SeekKey>> = vals
+                .iter()
+                .enumerate()
+                .map(|(i, v)| value_key(v, coll(i)))
+                .collect();
+            match key {
+                Some(key) => {
+                    return match self.map.get(&key) {
+                        Some(c) => c.iter().copied().find(|&i| eq(i)).ok_or(Some(key)),
+                        None => Err(Some(key)),
+                    };
+                }
+                None => {
+                    self.linear = true;
+                    self.map.clear();
+                }
+            }
+        }
+        (0..n).find(|&i| eq(i)).ok_or(None)
+    }
+
+    /// Record a new entry `idx` under the key [`find`](Self::find) returned.
+    pub(crate) fn record(&mut self, key: Option<Vec<SeekKey>>, idx: usize) {
+        if let Some(key) = key
+            && !self.linear
+        {
+            self.map.entry(key).or_default().push(idx);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.linear = false;
+    }
+}
+
+/// Drop every value of `vals` equal (under `coll`, NULLs equal) to an earlier
+/// one, keeping first occurrences in order — via a [`KeyedLookup`], not a
+/// quadratic scan.
+pub(crate) fn dedup_values_coll(vals: &mut Vec<Value>, coll: Collation) {
+    let mut lookup = KeyedLookup::default();
+    let mut kept: Vec<Value> = Vec::with_capacity(vals.len());
+    for v in vals.drain(..) {
+        let found = lookup.find(
+            core::slice::from_ref(&v),
+            |_| coll,
+            kept.len(),
+            |j| crate::value::cmp_values_coll(&kept[j], &v, coll) == core::cmp::Ordering::Equal,
+        );
+        if let Err(key) = found {
+            lookup.record(key, kept.len());
+            kept.push(v);
+        }
+    }
+    *vals = kept;
+}
+
+/// An equality lookup index over one column of a materialized row-set: `(key,
+/// row index)` pairs sorted by key, then row index. A probe yields, in ascending
+/// row order, every row whose column value *can* compare equal to the probe under
+/// the comparison affinities and collation the index was built for — a superset
+/// of the true matches (keys may collide), so callers still evaluate the real
+/// predicate on each candidate. Used by the VDBE's [`Op::SeekEq`] and the
+/// executor's materialized outer-join loop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EqIndex {
+    /// The affinity applied to the column value before keying.
+    col_aff: Option<Affinity>,
+    coll: Collation,
+    n_rows: usize,
+    /// `None` when some row's value cannot be keyed (every probe then yields the
+    /// whole row-set).
+    entries: Option<Vec<(SeekKey, u32)>>,
+}
+
+impl EqIndex {
+    /// Index column `col` of `rows`. `col_aff` is the comparison affinity applied
+    /// to the column operand (see [`side_comparison_affinity`]) and `coll` the
+    /// comparison's collating sequence (must be a built-in one).
+    pub(crate) fn build(
+        rows: &[Vec<Value>],
+        col: usize,
+        col_aff: Option<Affinity>,
+        coll: Collation,
+    ) -> Self {
+        let mut entries = Vec::with_capacity(rows.len());
+        let mut ok = u32::try_from(rows.len()).is_ok() && !matches!(coll, Collation::Custom(_));
+        if ok {
+            for (i, r) in rows.iter().enumerate() {
+                match seek_key(r.get(col).unwrap_or(&Value::Null), col_aff, coll) {
+                    SeekKeyed::Null => {}
+                    SeekKeyed::Unkeyable => {
+                        ok = false;
+                        break;
+                    }
+                    SeekKeyed::Key(k) => entries.push((k, i as u32)),
+                }
+            }
+        }
+        // Stable: equal keys keep ascending row order.
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        EqIndex {
+            col_aff,
+            coll,
+            n_rows: rows.len(),
+            entries: ok.then_some(entries),
+        }
+    }
+
+    /// The candidate rows for `probe` (with comparison affinity `probe_aff`
+    /// applied to it), in ascending row order.
+    pub(crate) fn candidates(
+        &self,
+        probe: &Value,
+        probe_aff: Option<Affinity>,
+    ) -> EqCandidates<'_> {
+        let Some(entries) = &self.entries else {
+            return EqCandidates::All(0..self.n_rows);
+        };
+        match seek_key(probe, probe_aff, self.coll) {
+            SeekKeyed::Null => EqCandidates::Some([].iter()),
+            SeekKeyed::Unkeyable => EqCandidates::All(0..self.n_rows),
+            SeekKeyed::Key(k) => {
+                let (lo, hi) = Self::range(entries, &k);
+                EqCandidates::Some(entries[lo..hi].iter())
+            }
+        }
+    }
+
+    fn range(entries: &[(SeekKey, u32)], k: &SeekKey) -> (usize, usize) {
+        let lo = entries.partition_point(|e| e.0 < *k);
+        let hi = lo + entries[lo..].partition_point(|e| e.0 == *k);
+        (lo, hi)
+    }
+}
+
+/// Iterator over an [`EqIndex`] probe's candidate row indices.
+pub(crate) enum EqCandidates<'a> {
+    /// Every row (the index could not be used for this probe).
+    All(core::ops::Range<usize>),
+    /// The matching index entries.
+    Some(core::slice::Iter<'a, (SeekKey, u32)>),
+}
+
+impl Iterator for EqCandidates<'_> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            EqCandidates::All(r) => r.next(),
+            EqCandidates::Some(it) => it.next().map(|e| e.1 as usize),
+        }
+    }
+}
+
+/// One lazily built [`EqIndex`] of the VDBE interpreter, keyed by what it
+/// indexes (cursor, column, column affinity, collation).
+struct SeekIndex {
+    cursor: usize,
+    col: usize,
+    ix: EqIndex,
+}
+
 fn distinct_eq_coll(a: &Value, b: &Value, coll: Collation) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) => true,
