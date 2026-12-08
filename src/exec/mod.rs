@@ -880,7 +880,14 @@ impl Connection {
     }
 
     /// Create a fresh in-memory database (`:memory:`) with an explicit page
-    /// size, always available.
+    /// size, always available. Useful on memory-constrained targets, where a
+    /// smaller page size lowers the per-page memory cost.
+    ///
+    /// `page_size` must be a power of two from 512 to 65536 inclusive (SQLite's
+    /// `SQLITE_MIN_PAGE_SIZE`..=`SQLITE_MAX_PAGE_SIZE`).
+    ///
+    /// # Errors
+    /// [`crate::error::Error`] if `page_size` is not a valid page size.
     pub fn open_memory_with_page_size(page_size: u32) -> Result<Connection> {
         let vfs = crate::vfs::memory::MemoryVfs::new();
         let main = vfs.open("main", OpenFlags::READ_WRITE_CREATE)?;
