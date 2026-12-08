@@ -56,6 +56,21 @@ struct Target {
 fn locate_target(p: &mut Parse, a: &ast::Alter) -> Result<Target> {
     check_main_schema(a.schema.as_deref())?;
     let Some(obj) = find_table_obj(p, &a.table).cloned() else {
+        // sqlite3LocateTableItem finds the schema tables (under their
+        // canonical names), which the VM catalog does not model; every
+        // ALTER form then fails isAlterableTable on them.
+        let schema = a.schema.as_deref().map(str::to_ascii_lowercase);
+        let canonical = match (schema.as_deref(), a.table.to_ascii_lowercase().as_str()) {
+            (Some("temp"), "sqlite_master" | "sqlite_schema")
+            | (None | Some("temp"), "sqlite_temp_master" | "sqlite_temp_schema") => {
+                Some("sqlite_temp_master")
+            }
+            (None | Some("main"), "sqlite_master" | "sqlite_schema") => Some("sqlite_master"),
+            _ => None,
+        };
+        if let Some(c) = canonical {
+            return fail(p, format!("table {c} may not be altered"));
+        }
         let name = match &a.schema {
             Some(db) => format!("{db}.{}", a.table),
             None => a.table.clone(),
