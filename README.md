@@ -154,6 +154,30 @@ cargo build --no-default-features            # no_std build
 cargo clippy --all-targets                   # lints (unsafe is forbidden)
 ```
 
+## Benchmarking against SQLite
+
+[`examples/speedtest1.rs`](examples/speedtest1.rs) ports the `main` test set of
+SQLite's own `test/speedtest1.c` benchmark: the same SQL, run in the same order
+with the same bound parameters (its pseudo-random generator is reproduced), so
+`--verify` produces the same result hash as the C program.
+
+```sh
+cargo run --release --example speedtest1 -- --size 10 --verify /tmp/st1.db
+# --memdb for an in-memory database; --skip 230,240 / --only 100,110 to select tests
+```
+
+`scripts/speedtest-compare.sh` runs it side by side with the real thing: it
+downloads the SQLite 3.55.0 amalgamation (SHA3-256-verified, cached in
+`~/.cache/graphitesql-oracle/`), builds `speedtest1` from `speedtest1.c` in the
+reference tree (`./reference/fetch.sh`), runs both at the same `--size`, and
+prints per-test wall times with a graphitesql/sqlite ratio (below 1.00 means
+graphitesql was faster).
+
+```sh
+scripts/speedtest-compare.sh --size 10 --verify
+scripts/speedtest-compare.sh --size 10 --skip 230,240   # leave slow tests out of the graphitesql run
+```
+
 ## Reference material & attribution
 
 graphitesql is an independent re-implementation. It uses SQLite's public-domain

@@ -448,6 +448,12 @@ pub struct Connection {
     authorizer: core::cell::RefCell<
         Option<Box<dyn FnMut(i32, Option<&str>, Option<&str>, Option<&str>, Option<&str>) -> i32>>,
     >,
+    /// Recently parsed statement texts, most recent first — the analogue of
+    /// reusing a prepared `sqlite3_stmt`: re-running the same SQL (a bound-
+    /// parameter `INSERT` in a loop) clones the cached AST instead of
+    /// re-tokenizing and re-parsing it. Parsing depends only on the text, so
+    /// entries never need invalidating. See [`parse_cached`](Self::parse_cached).
+    stmt_cache: core::cell::RefCell<Vec<(String, Statement)>>,
 }
 
 /// SQLite authorizer action codes (a subset covering the statement-level
@@ -699,6 +705,7 @@ impl Connection {
             commit_hook: core::cell::RefCell::new(None),
             rollback_hook: core::cell::RefCell::new(None),
             authorizer: core::cell::RefCell::new(None),
+            stmt_cache: core::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -769,6 +776,7 @@ impl Connection {
             commit_hook: core::cell::RefCell::new(None),
             rollback_hook: core::cell::RefCell::new(None),
             authorizer: core::cell::RefCell::new(None),
+            stmt_cache: core::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -1722,6 +1730,57 @@ impl Connection {
             }
         }
         false
+    }
+
+    /// Whether a single-table `SELECT` has a `WHERE` the tree-walker answers
+    /// with a b-tree SEARCH (its `EXPLAIN QUERY PLAN` access is `SEARCH …`)
+    /// rather than a full scan. See its use in [`run_core`](Self::run_core).
+    fn vdbe_single_table_seeks(&self, sel: &Select, params: &Params) -> bool {
+        let Some(from) = sel.from.as_ref() else {
+            return false;
+        };
+        let Some(where_expr) = sel.where_clause.as_ref() else {
+            return false;
+        };
+        let t = &from.first;
+        if !from.joins.is_empty()
+            || !sel.compound.is_empty()
+            || t.subquery.is_some()
+            || t.tvf_args.is_some()
+            || t.schema.is_some()
+            || t.index_hint.is_some()
+        {
+            return false;
+        }
+        if self.lookup_cte(&t.name, None).is_some()
+            || self.is_view(&t.name)
+            || self.is_virtual_table(&t.name)
+        {
+            return false;
+        }
+        // A multi-value `IN` / `OR` seek is left to the VDBE: its row order
+        // (sorted key order in SQLite) is one the tree-walker's per-value seek
+        // does not always reproduce. Only plain equality / range seeks defer.
+        let mut multi = false;
+        window::visit(where_expr, &mut |e| {
+            multi |= matches!(
+                e,
+                Expr::InList { .. }
+                    | Expr::Binary {
+                        op: BinaryOp::Or,
+                        ..
+                    }
+            );
+        });
+        if multi {
+            return false;
+        }
+        let Ok(meta) = self.table_meta(&t.name, t.alias.as_deref()) else {
+            return false;
+        };
+        let label = t.alias.as_deref().unwrap_or(&t.name);
+        self.eqp_access(label, &t.name, &meta, Some(where_expr), Some(sel), params)
+            .is_ok_and(|acc| acc.starts_with("SEARCH"))
     }
 
     fn vdbe_seek_returns_index_order(&self, sel: &Select, params: &Params) -> Result<bool> {
@@ -4079,9 +4138,33 @@ impl Connection {
         }
     }
 
+    /// Parse one statement, reusing the AST of a recently parsed identical
+    /// text (see [`stmt_cache`](Self::stmt_cache)). Returns an owned clone, as
+    /// execution consumes the statement.
+    fn parse_cached(&self, sql: &str) -> Result<Statement> {
+        /// Entries kept (a small LRU: a workload's hot statements).
+        const CAPACITY: usize = 16;
+        /// Longer texts (bulk scripts, huge literal `VALUES`) are not cached.
+        const MAX_LEN: usize = 4096;
+        let mut cache = self.stmt_cache.borrow_mut();
+        if let Some(i) = cache.iter().position(|(k, _)| k == sql) {
+            if i != 0 {
+                let hit = cache.remove(i);
+                cache.insert(0, hit);
+            }
+            return Ok(cache[0].1.clone());
+        }
+        let stmt = sql::parse_one(sql)?;
+        if sql.len() <= MAX_LEN {
+            cache.truncate(CAPACITY - 1);
+            cache.insert(0, (String::from(sql), stmt.clone()));
+        }
+        Ok(stmt)
+    }
+
     /// Like [`query`](Self::query) but with bound parameters.
     pub fn query_params(&self, sql: &str, params: &Params) -> Result<QueryResult> {
-        let stmt = sql::parse_one(sql)?;
+        let stmt = self.parse_cached(sql)?;
         self.run_authorizer(&stmt)?;
         // A bare autocommit `SELECT` takes a transient cross-process `Shared` lock for
         // the duration of the read (ROADMAP C9b-3), so a foreign process mid-write
@@ -6149,7 +6232,7 @@ impl Connection {
     /// a callback). [`execute`](Self::execute) stays single-statement.
     pub fn execute_batch(&mut self, sql: &str) -> Result<()> {
         for stmt in split_sql_script(sql) {
-            if matches!(sql::parse_one(stmt), Ok(Statement::Select(_))) {
+            if matches!(self.parse_cached(stmt), Ok(Statement::Select(_))) {
                 self.query(stmt)?;
             } else {
                 self.execute_params(stmt, &Params::default())?;
@@ -6172,7 +6255,7 @@ impl Connection {
     }
 
     fn execute_params_inner(&mut self, sql: &str, params: &Params) -> Result<usize> {
-        let stmt = sql::parse_one(sql)?;
+        let stmt = self.parse_cached(sql)?;
         self.run_authorizer(&stmt)?;
         // Statement boundary: like the read path (`query_params`), drop any read
         // cache a foreign commit has made stale and refresh the durable page
@@ -6890,7 +6973,13 @@ impl Connection {
                         self.fire_rollback_hook();
                     } else {
                         self.backend.writer()?.commit()?;
-                        self.schema = Schema::read(self.backend.source())?;
+                        // DML leaves the catalog alone unless it bumped the
+                        // schema cookie (e.g. creating `sqlite_sequence`), so
+                        // keep the current one — and its parsed-SQL cache —
+                        // when the cookie is unchanged.
+                        if !self.schema.is_current(self.backend.source()) {
+                            self.schema = Schema::read(self.backend.source())?;
+                        }
                     }
                 }
                 Ok(affected)
@@ -6937,7 +7026,7 @@ impl Connection {
     /// effects). Errors on `SELECT`/DDL — use [`query`](Self::query) or
     /// [`execute`](Self::execute) for those.
     pub fn execute_returning(&mut self, sql: &str, params: &Params) -> Result<QueryResult> {
-        let stmt = sql::parse_one(sql)?;
+        let stmt = self.parse_cached(sql)?;
         self.run_authorizer(&stmt)?;
         let returning: &[ResultColumn] = match &stmt {
             Statement::Insert(i) => &i.returning,
@@ -12484,6 +12573,11 @@ impl Connection {
         table: &str,
         upserts: &[Upsert],
     ) -> Result<()> {
+        // Nothing to validate without a targeted `ON CONFLICT (…)` — the common
+        // plain INSERT skips building the candidate sets (an index-list lookup).
+        if upserts.iter().all(|up| up.target.is_empty()) {
+            return Ok(());
+        }
         // Resolve a target column name to a column index (or the rowid alias's
         // INTEGER PRIMARY KEY). Returns `None` for an unresolvable name, in which
         // case we skip the check rather than risk a false rejection.
@@ -13858,10 +13952,11 @@ impl Connection {
                 o.obj_type == crate::schema::ObjectType::Table && o.name.eq_ignore_ascii_case(name)
             })
             .any(|o| {
-                matches!(
-                    o.sql.as_deref().map(sql::parse_one),
-                    Some(Ok(Statement::CreateVirtualTable(_)))
-                )
+                o.sql.as_deref().is_some_and(|sql| {
+                    self.schema
+                        .parse_sql(sql)
+                        .is_ok_and(|s| matches!(*s, Statement::CreateVirtualTable(_)))
+                })
             })
     }
 
@@ -22520,10 +22615,11 @@ impl Connection {
         for obj in self.schema.indexes_on(table) {
             match &obj.sql {
                 Some(sql) => {
-                    let Statement::CreateIndex(ci) = sql::parse_one(sql)? else {
+                    let parsed = self.schema.parse_sql(sql)?;
+                    let Statement::CreateIndex(ci) = &*parsed else {
                         continue;
                     };
-                    let (cols, key_exprs, collations) = self.index_key_spec(&tmeta, &ci)?;
+                    let (cols, key_exprs, collations) = self.index_key_spec(&tmeta, ci)?;
                     // Per-column DESC flags, aligned with `cols` for a plain index.
                     let descending = if key_exprs.is_none() {
                         ci.columns.iter().map(|t| t.descending).collect()
@@ -28032,7 +28128,17 @@ impl Connection {
         // (non-empty `outer_scope`): the spike resolves columns by bare name and
         // would mis-resolve an outer-qualified reference to a same-named inner
         // column.
-        if self.use_vdbe.get() && self.outer_scope.borrow().is_empty() {
+        // The VDBE's single-table path always scans the whole table b-tree; when
+        // the `WHERE` lets the tree-walker SEARCH instead (a rowid / INTEGER
+        // PRIMARY KEY / WITHOUT ROWID primary-key / index equality or range),
+        // that seek is O(log n) against the scan's O(n) — a point lookup such
+        // as `SELECT b FROM t WHERE a=?1` must not read every row. Such a block
+        // skips the VDBE attempt (and its parameter substitution) and goes
+        // straight to the tree-walker, the reference engine — same result.
+        if self.use_vdbe.get()
+            && self.outer_scope.borrow().is_empty()
+            && !self.vdbe_single_table_seeks(sel, params)
+        {
             // No params → run the VDBE on `sel` directly. With params, substitute
             // the explicit (`?N`/`:name`) ones into the compiled expressions so the
             // param-less VDBE can run the query; an anonymous `?` (or no explicit
@@ -39807,7 +39913,8 @@ impl Connection {
             .sql
             .as_ref()
             .ok_or_else(|| Error::Corrupt("table has no CREATE statement".into()))?;
-        let Statement::CreateTable(ct) = sql::parse_one(sql)? else {
+        let parsed = schema.parse_sql(sql)?;
+        let Statement::CreateTable(ct) = &*parsed else {
             return Err(Error::Corrupt("schema sql is not CREATE TABLE".into()));
         };
         let table_label = alias.unwrap_or(name).to_string();
@@ -39838,7 +39945,7 @@ impl Connection {
         let ipk = if ct.without_rowid {
             None
         } else {
-            find_integer_primary_key(&ct)
+            find_integer_primary_key(ct)
         };
         // `None` = nullable; `Some(action)` = NOT NULL with that conflict action.
         let not_null: Vec<Option<OnConflict>> = ct
@@ -39884,7 +39991,7 @@ impl Connection {
         }
         // UNIQUE / PRIMARY KEY column sets that must be unique (the rowid IPK is
         // handled separately). Order matches SQLite's auto-index numbering.
-        let unique = collect_unique_sets(&ct, ipk);
+        let unique = collect_unique_sets(ct, ipk);
 
         // The IPK's declared `ON CONFLICT` action (`INTEGER PRIMARY KEY ON
         // CONFLICT REPLACE`, …), used only for a sole-rowid conflict. Read it
@@ -39913,7 +40020,7 @@ impl Connection {
 
         // WITHOUT ROWID: derive the PK-first storage order.
         let (without_rowid, storage_order, pk_len, pk_descending) = if ct.without_rowid {
-            let pk_dir = primary_key_positions_dir(&ct);
+            let pk_dir = primary_key_positions_dir(ct);
             if pk_dir.is_empty() {
                 return Err(Error::Error(format!(
                     "PRIMARY KEY missing on table {}",

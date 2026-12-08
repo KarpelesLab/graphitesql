@@ -19,6 +19,12 @@ name = "graphitesql"
 path = "src/bin/graphitesql.rs"
 required-features = ["std"]
 
+# A port of SQLite's `test/speedtest1.c` (`--testset main`) benchmark; see
+# `scripts/speedtest-compare.sh` for a side-by-side run against real SQLite.
+[[example]]
+name = "speedtest1"
+required-features = ["std"]
+
 # NOTE: the `[lib]` crate-type is left at the default (`rlib`), so the default and
 # `no_std` builds stay pure Rust libraries. The `libsqlite3`-style shared/static
 # library and the WebAssembly module are produced ON DEMAND by overriding the

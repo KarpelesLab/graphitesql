@@ -19,10 +19,14 @@ use crate::btree::TableCursor;
 use crate::error::{Error, Result};
 use crate::format::record::decode_record;
 use crate::pager::PageSource;
+use crate::sql::ast::Statement;
 use crate::value::Value;
+use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 /// The page number of the `sqlite_schema` table b-tree root.
 pub const SCHEMA_ROOT_PAGE: u32 = 1;
@@ -75,6 +79,17 @@ pub struct SchemaObject {
 #[derive(Debug, Clone, Default)]
 pub struct Schema {
     objects: Vec<SchemaObject>,
+    /// Parsed `CREATE …` statements of this catalog's objects, keyed by their
+    /// SQL text — SQLite parses its schema once per schema load (`sqlite3Init`)
+    /// rather than on every statement that touches a table. Parsing is a pure
+    /// function of the text, and a catalog is immutable once read (a schema
+    /// change re-reads a fresh `Schema`), so entries never go stale.
+    parsed: RefCell<BTreeMap<String, Rc<Statement>>>,
+    /// The header's schema cookie when this catalog was read. SQLite bumps the
+    /// cookie on every schema change, so a matching cookie means the catalog
+    /// is still current (SQLite's `schemaIsValid` check) and need not be
+    /// re-read. See [`is_current`](Self::is_current).
+    cookie: u32,
 }
 
 impl Schema {
@@ -89,7 +104,34 @@ impl Schema {
             objects.push(parse_schema_row(&cols)?);
             ok = cur.next()?;
         }
-        Ok(Schema { objects })
+        Ok(Schema {
+            objects,
+            parsed: RefCell::default(),
+            cookie: pager.header().schema_cookie,
+        })
+    }
+
+    /// Whether this catalog still matches `pager`'s schema: true when the
+    /// header's schema cookie is unchanged since [`read`](Self::read). Every
+    /// schema change (DDL, here or in another connection) bumps the cookie, so
+    /// a caller can skip re-reading `sqlite_schema` after a statement that left
+    /// it alone.
+    pub fn is_current(&self, pager: &dyn PageSource) -> bool {
+        self.cookie == pager.header().schema_cookie
+    }
+
+    /// Parse one of this catalog's `CREATE …` statements (`sql` is normally a
+    /// [`SchemaObject::sql`]), memoized so repeated lookups of the same table,
+    /// index, view, or trigger share one parse. Errors are not cached.
+    pub fn parse_sql(&self, sql: &str) -> Result<Rc<Statement>> {
+        if let Some(stmt) = self.parsed.borrow().get(sql) {
+            return Ok(Rc::clone(stmt));
+        }
+        let stmt = Rc::new(crate::sql::parse_one(sql)?);
+        self.parsed
+            .borrow_mut()
+            .insert(String::from(sql), Rc::clone(&stmt));
+        Ok(stmt)
     }
 
     /// All objects, in `sqlite_schema` (rowid) order.
