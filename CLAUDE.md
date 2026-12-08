@@ -66,7 +66,7 @@ message) rather than a `Merge …:` commit, so the changelog reads cleanly.
 
 ## The gate (run before every push; this is what CI runs)
 
-CI installs a **pinned sqlite3 3.50.4** as the differential oracle (the distro
+CI installs a **pinned sqlite3 3.55.0** as the differential oracle (the distro
 apt build is too old — see `.github/workflows/ci.yml`). Run the same locally:
 
 1. `cargo fmt`

@@ -14,10 +14,10 @@
 set -euo pipefail
 
 # Pin to the exact upstream release graphitesql currently targets.
-SQLITE_VERSION="3.53.2"
+SQLITE_VERSION="3.55.0"
 SQLITE_YEAR="2026"
-SRC_ZIP="sqlite-src-3530200.zip"
-SRC_SHA3="490ec7af32a6bfa5f3e05dc279c04286cfe3f328def4a8b7344e3fa20be18a4c"
+SRC_ZIP="sqlite-src-3550000.zip"
+SRC_SHA3="1f452f4ec87773effe57e6cb21a437383b90837d4ad68873de3cecca3c193f0f"
 
 cd "$(dirname "$0")"
 

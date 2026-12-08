@@ -32,9 +32,9 @@ git-ignored.
 
 ## Pinned upstream version
 
-- **SQLite version:** 3.53.2
-- **Source tree:** `sqlite-src-3530200.zip`
-- **SHA3-256:** `490ec7af32a6bfa5f3e05dc279c04286cfe3f328def4a8b7344e3fa20be18a4c`
+- **SQLite version:** 3.55.0
+- **Source tree:** `sqlite-src-3550000.zip`
+- **SHA3-256:** `1f452f4ec87773effe57e6cb21a437383b90837d4ad68873de3cecca3c193f0f`
 - **File format:** SQLite database file format version 3 (compatible across all
   3.x releases; the format has been stable and back/forward compatible since 2004).
 

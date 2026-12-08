@@ -84,9 +84,9 @@ jobs:
       - name: Install sqlite3 (pinned)
         run: |
           set -euo pipefail
-          ver=3500400  # 3.50.4
+          ver=3550000  # 3.55.0
           mkdir -p "$HOME/.local/bin"
-          curl -fsSL "https://www.sqlite.org/2025/sqlite-tools-linux-x64-${ver}.zip" -o /tmp/sqlite-tools.zip
+          curl -fsSL "https://www.sqlite.org/2026/sqlite-tools-linux-x64-${ver}.zip" -o /tmp/sqlite-tools.zip
           unzip -o -j /tmp/sqlite-tools.zip sqlite3 -d "$HOME/.local/bin"
           chmod +x "$HOME/.local/bin/sqlite3"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
