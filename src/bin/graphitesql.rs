@@ -4978,8 +4978,14 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 "no such trigger",
                 // "no such module" is handled above (context-dependent).
                 "ambiguous column name",
-                "misuse of aggregate function",
+                // `misuse of aggregate function f()` (resolve.c) and the
+                // `misuse of aggregate: f()` of expr.c's code generator.
+                "misuse of aggregate",
                 "misuse of window function",
+                "no such window",
+                "FILTER may not be used with non-aggregate",
+                "ORDER BY may not be used with non-aggregate",
+                "target object/alias may not appear in FROM clause",
                 "wrong number of arguments to function",
                 "too many arguments on",
                 "duplicate column name",
@@ -5059,6 +5065,8 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
             // match won't do (`2nd ORDER BY term out of range`, `abs() may not be
             // used as a window function`).
             const PREPARE_CONTAINS: &[&str] = &[
+                // `N columns assigned M values` (a SET row-value width).
+                " columns assigned ",
                 "ORDER BY term out of range",
                 "GROUP BY term out of range",
                 "may not be used as a window function",
@@ -5089,8 +5097,11 @@ fn error_offending_token(msg: &str) -> Option<&str> {
     }
     for pre in [
         "misuse of aggregate function ",
+        "misuse of aggregate: ",
         "misuse of window function ",
         "wrong number of arguments to function ",
+        "FILTER may not be used with non-aggregate ",
+        "ORDER BY may not be used with non-aggregate ",
     ] {
         if let Some(rest) = msg.strip_prefix(pre) {
             return rest.split('(').next().filter(|t| !t.is_empty());

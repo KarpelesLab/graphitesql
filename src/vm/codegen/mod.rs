@@ -126,6 +126,11 @@ pub struct Parse {
     /// `db->xPreUpdateCallback != 0` (a session is recording): DELETE
     /// does not use the truncate optimization.
     pub pre_update_hook: bool,
+    /// Error offsets: `db->errByteOffset` for the error in `z_err_msg`
+    /// (`sqlite3RecordErrorOffsetOfExpr`), reported as `sqlite3_error_offset`.
+    pub err_offset: resolve::ErrOffset,
+    /// UPDATE: the subqueries of `SET (a, b) = (SELECT …)`.
+    pub upd: update::UpdateParse,
 }
 
 impl Parse {
@@ -163,6 +168,8 @@ impl Parse {
             wh: crate::vm::planner::WhereParse::default(),
             table_locks: build::TableLocks::default(),
             pre_update_hook: false,
+            err_offset: resolve::ErrOffset::Unknown,
+            upd: update::UpdateParse::default(),
         };
         p.vars.schema = Some(p.schema.clone());
         // The default `db->flags` the code generators read: DQS on.
@@ -369,12 +376,15 @@ pub fn sqlite3_prepare_ctx(
     p.ddl = ctx.ddl;
     p.table_locks.sharable = ctx.sharable;
     p.pre_update_hook = ctx.pre_update_hook;
-    match stmt {
-        Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s)?,
-        Statement::Insert(i) => insert::sqlite3_insert(&mut p, i)?,
-        Statement::Delete(d) => delete::sqlite3_delete_from(&mut p, d)?,
-        Statement::Update(u) => update::sqlite3_update(&mut p, u)?,
-        _ => ddl::sqlite3_prepare_ddl(&mut p, stmt)?,
+    let r = match stmt {
+        Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s),
+        Statement::Insert(i) => insert::sqlite3_insert(&mut p, i),
+        Statement::Delete(d) => delete::sqlite3_delete_from(&mut p, d),
+        Statement::Update(u) => update::sqlite3_update(&mut p, u),
+        _ => ddl::sqlite3_prepare_ddl(&mut p, stmt),
+    };
+    if let Err(e) = r {
+        return Err(resolve::error_with_offset(&p, e));
     }
     p.finish_coding()
 }

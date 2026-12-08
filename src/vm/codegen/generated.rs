@@ -76,7 +76,7 @@ pub fn sqlite3_column_gen_expr(p: &mut Parse, tab: &Table, i_col: usize) -> Resu
         ));
     };
     let n_var = p.vars.n_var;
-    let mut x = expr_from_ast(g, &mut p.vars)?;
+    let mut x = expr_from_ddl_ast(g, &mut p.vars)?;
     if p.vars.n_var != n_var {
         return Err(Error::Unsupported("vm: parameters in a generated column"));
     }

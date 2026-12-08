@@ -194,6 +194,14 @@ fn one_shot_error_rendering_matches_sqlite() {
         // the first error, so the trailing statement never runs — no stdout to
         // interleave with the stderr error).
         "SELECT bad here; SELECT 1",
+        // Name-resolution errors classified as prepare errors (with a caret
+        // on the function / window name), and an UPDATE SET target that
+        // names no column (no source position: no caret).
+        "CREATE TABLE t(a,b); SELECT a FROM t WHERE sum(b)>1",
+        "CREATE TABLE t(a); SELECT sum(a) OVER w FROM t",
+        "CREATE TABLE t(a); SELECT abs(a) FILTER (WHERE a) FROM t",
+        "CREATE TABLE t(a); UPDATE t SET z = 1",
+        "CREATE TABLE t(a,b); UPDATE t SET (a,b) = (1,2,3)",
     ];
     for sql in cases {
         assert_eq!(out("sqlite3", sql), out(g, sql), "for {sql}");

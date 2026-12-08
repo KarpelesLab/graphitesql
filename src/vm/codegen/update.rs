@@ -11,9 +11,14 @@
 //! The oracle has no `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`, so `UPDATE …
 //! ORDER BY/LIMIT` is a syntax error there; the VM declines it.
 //!
-//! Not ported yet (`Unsupported`): `UPDATE … FROM` (`updateFromSelect`,
-//! needs sqlite3Select into an ephemeral table), `SET (a, b) = (SELECT …)`,
-//! `WITH`, views.
+//! `UPDATE … FROM` runs `updateFromSelect`: the joined rows (the target's
+//! rowid or PRIMARY KEY plus every SET value) are written to an ephemeral
+//! table by `sqlite3Select` (`SRT_Upfrom`), then the update loop walks it.
+//! `SET (a, b) = (SELECT …)` is `sqlite3ExprListAppendVector`: one
+//! `TK_SELECT_COLUMN` per column over the shared subquery.
+//!
+//! Not ported yet (`Unsupported`): views (INSTEAD OF), a FROM clause with
+//! joins (`SF_NestedFrom`), and a row-value subquery with a FROM clause.
 
 use super::Parse;
 use super::autoinc::sqlite3_autoincrement_end;
@@ -130,18 +135,89 @@ fn index_where_clause_might_change(
     ))
 }
 
-/// `sqlite3Update` for an UPDATE statement: build the arguments and run
-/// [`sqlite3_update_impl`].
-pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
-    if !s.row_assignments.is_empty() || s.from.is_some() {
-        // `UPDATE … FROM` (updateFromSelect) and `SET (a, b) = (SELECT …)`
-        // need sqlite3Select into an ephemeral table / subquery codegen.
-        return Err(Error::Unsupported("vm: UPDATE clause not ported"));
+/// `TK_ROW` (parse.h): the rowid of the first FROM term (resolve.c turns
+/// it into a `TK_COLUMN`); only built by the code generators.
+pub const TK_ROW: u8 = 76;
+
+/// UPDATE state of a [`Parse`]: the subqueries of `SET (a, b) = (SELECT …)`
+/// row assignments.
+#[derive(Debug, Default)]
+pub struct UpdateParse {
+    /// By `Expr::i_row_vector - 1`: the resolved `TK_SELECT` all the
+    /// `TK_SELECT_COLUMN` nodes of one row assignment read (C shares it as
+    /// their `pLeft`), and the first register of its result once coded
+    /// (`pLeft->iTable`, 0 = not coded yet).
+    pub row_vectors: Vec<(Option<Expr>, i32)>,
+}
+
+/// `sqlite3ExprListAppendVector` with a `TK_SELECT` right-hand side: append
+/// one `TK_SELECT_COLUMN` per column of `cols`; the first owns the
+/// subquery (its `pLeft`; the others find it through `i_row_vector`).
+fn expr_list_append_vector(
+    p: &mut Parse,
+    changes: &mut Vec<(String, Expr)>,
+    cols: &[String],
+    sel: &ast::Select,
+) -> Result<()> {
+    let sub = expr_subquery_from_ast(&mut p.vars, sel)?;
+    p.upd.row_vectors.push((None, 0));
+    let id = p.upd.row_vectors.len() as u32;
+    let mut sub = Some(sub);
+    for (i, c) in cols.iter().enumerate() {
+        // sqlite3ExprForVectorField
+        let mut e = Expr::pexpr(TK_SELECT_COLUMN, None, None);
+        e.i_table = cols.len() as i32;
+        e.i_column = i as i16;
+        e.i_row_vector = id;
+        if let Some(s) = sub.take() {
+            e.p_left = Some(alloc::boxed::Box::new(s));
+        }
+        changes.push((c.clone(), e));
     }
-    // Subqueries area: `cmd ::= with UPDATE …` pushes the WITH clause for
-    // the whole statement (`sqlite3WithPush(pParse, C, 1)`).
-    if let Some(w) = super::cte::with_from_ast(p, &s.ctes)? {
-        p.sq.with_stack.push(w);
+    Ok(())
+}
+
+/// The `TK_SELECT_COLUMN` case of `sqlite3ExprCodeTarget`: code the shared
+/// subquery the first time (`pLeft->iTable`), then the column's register.
+pub fn code_select_column(p: &mut Parse, e: &Expr) -> Result<i32> {
+    let Some(k) = (e.i_row_vector as usize).checked_sub(1) else {
+        return Err(Error::Unsupported("vm: vector subquery column"));
+    };
+    let Some((Some(sel), reg)) = p.upd.row_vectors.get_mut(k).map(|v| (v.0.take(), v.1)) else {
+        return Err(Error::Unsupported("vm: vector subquery column"));
+    };
+    let r = if reg == 0 {
+        super::subquery::sqlite3_code_subselect(p, &sel)
+    } else {
+        Ok(reg)
+    };
+    let n = super::expr::sqlite3_expr_vector_size(&sel);
+    p.upd.row_vectors[k] = (Some(sel), *r.as_ref().unwrap_or(&0));
+    let reg = r?;
+    if e.i_table != n {
+        let msg = format!("{} columns assigned {} values", e.i_table, n);
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    Ok(reg + e.i_column as i32)
+}
+
+/// `sqlite3Update` for an UPDATE statement: build the arguments (the
+/// `cmd ::= with UPDATE …` parse action) and run [`sqlite3_update_impl`].
+pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
+    if s.row_assignment_at.len() != s.row_assignments.len() {
+        return Err(Error::Unsupported("vm: UPDATE SET list order"));
+    }
+    if s.from.as_ref().is_some_and(|f| !f.joins.is_empty()) {
+        // `pFromClause->nSrc>1`: an SF_NestedFrom subquery.
+        return Err(Error::Unsupported("vm: UPDATE ... FROM with joins"));
+    }
+    if s.from.is_some() && !s.row_assignments.is_empty() {
+        // The SET values are copied into the FROM query (exprDup of the
+        // shared TK_SELECT_COLUMN operand).
+        return Err(Error::Unsupported(
+            "vm: UPDATE ... FROM with a row-value subquery",
+        ));
     }
     if !s.order_by.is_empty() || s.limit.is_some() || s.offset.is_some() {
         // A syntax error in the oracle (no SQLITE_ENABLE_UPDATE_DELETE_LIMIT).
@@ -152,21 +228,14 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
     } else {
         OE_DEFAULT
     };
-    if !s.returning.is_empty() {
-        super::returning::sqlite3_add_returning(p, &s.returning)?;
-    }
-    let mut changes: Vec<(String, Expr)> = Vec::new();
-    for (name, e) in &s.assignments {
-        changes.push((name.clone(), expr_from_ast(e, &mut p.vars)?));
-    }
-    let p_where = match &s.where_clause {
-        Some(w) => Some(expr_from_ast(w, &mut p.vars)?),
-        None => None,
-    };
+    // The parse actions (VALUES co-routines are coded into the statement's
+    // program as the parser meets them).
+    let (changes, from_src, p_where) =
+        super::select::sqlite3_run_parser(p, |p| update_parse_actions(p, s))?;
     // `sqlite3SrcListLookup` assigns no cursor (DDL area: a nested parse
     // starts with cursors already in use).
     let n_tab0 = p.n_tab;
-    let src = sqlite3_src_list_single(
+    let mut src = sqlite3_src_list_single(
         p,
         &s.table,
         s.schema.as_deref(),
@@ -174,8 +243,153 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         s.index_hint.as_ref(),
     )?;
     p.n_tab = n_tab0;
+    if let Some(f) = from_src {
+        // sqlite3SrcListAppendList
+        src.a[0].not_cte = true;
+        src.a.extend(f.a);
+    }
     sqlite3_update_impl(p, src, changes, p_where, on_error, None)
 }
+
+/// The SET list, FROM terms and WHERE clause of an UPDATE, as the parse
+/// actions build them (`with`, `setlist`, `from`, `where_opt_ret`).
+#[allow(clippy::type_complexity)]
+fn update_parse_actions(
+    p: &mut Parse,
+    s: &ast::Update,
+) -> Result<(Vec<(String, Expr)>, Option<SrcList>, Option<Expr>)> {
+    // Subqueries area: `cmd ::= with UPDATE …` pushes the WITH clause for
+    // the whole statement (`sqlite3WithPush(pParse, C, 1)`).
+    if let Some(w) = super::cte::with_from_ast(p, &s.ctes)? {
+        p.sq.with_stack.push(w);
+    }
+    if !s.returning.is_empty() {
+        super::returning::sqlite3_add_returning(p, &s.returning)?;
+    }
+    // The SET list in source order (setlist), the row assignments at their
+    // place.
+    let mut changes: Vec<(String, Expr)> = Vec::new();
+    let mut ri = 0;
+    for (i, (name, e)) in s.assignments.iter().enumerate() {
+        while ri < s.row_assignments.len() && s.row_assignment_at[ri] == i {
+            let (cols, sel) = &s.row_assignments[ri];
+            expr_list_append_vector(p, &mut changes, cols, sel)?;
+            ri += 1;
+        }
+        changes.push((name.clone(), expr_from_ast(e, &mut p.vars)?));
+    }
+    while ri < s.row_assignments.len() {
+        let (cols, sel) = &s.row_assignments[ri];
+        expr_list_append_vector(p, &mut changes, cols, sel)?;
+        ri += 1;
+    }
+    // from(F): the FROM terms (cursors are assigned by selectExpander).
+    let from_src = match &s.from {
+        Some(f) => {
+            let n_tab = p.n_tab;
+            let mut l = super::from::sqlite3_src_list_from_ast(p, f)?;
+            p.n_tab = n_tab;
+            super::from::sqlite3_from_on_clauses(p, f, &mut l)?;
+            Some(l)
+        }
+        None => None,
+    };
+    let p_where = match &s.where_clause {
+        Some(w) => Some(expr_from_ast(w, &mut p.vars)?),
+        None => None,
+    };
+    Ok((changes, from_src, p_where))
+}
+
+/// `exprRowColumn`: a `TK_ROW` reading column `i_col` of the first FROM
+/// term (-1 = the rowid).
+fn expr_row_column(i_col: i32) -> Expr {
+    let mut e = Expr::pexpr(TK_ROW, None, None);
+    e.i_column = (i_col + 1) as i16;
+    e
+}
+
+/// `sameSrcAlias`: whether the target `p0` (table + alias) appears again in
+/// `src`.
+fn same_src_alias(p0: &SrcItem, src: &SrcList) -> bool {
+    let Some(t0) = p0.p_tab.as_ref() else {
+        return false;
+    };
+    let a0 = p0.z_alias.as_deref();
+    src.a.iter().skip(1).any(|p1| {
+        let same_tab = p1.p_tab.as_ref().is_some_and(|t1| {
+            Rc::ptr_eq(t0, t1) || (p1.p_select.is_none() && t0.name.eq_ignore_ascii_case(&t1.name))
+        });
+        let same_alias = match (a0, p1.z_alias.as_deref()) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            _ => false,
+        };
+        same_tab && same_alias
+    })
+}
+
+/// `updateFromSelect`: code `SELECT <rowid or PRIMARY KEY>, <SET values>
+/// FROM <target, FROM terms> WHERE <where>` into the ephemeral table
+/// `i_eph` (`SRT_Upfrom`).
+fn update_from_select(
+    p: &mut Parse,
+    i_eph: i32,
+    pk: Option<&Index>,
+    changes: &[(String, Expr)],
+    src: &SrcList,
+    p_where: Option<&Expr>,
+) -> Result<()> {
+    let mut p_src = src.clone();
+    p_src.a[0].i_cursor = -1;
+    p_src.a[0].p_tab = None;
+    let mut list = ExprList::default();
+    match pk {
+        Some(k) => {
+            for &c in k.ai_column.iter().take(k.n_key_col as usize) {
+                list.append(expr_row_column(c as i32));
+            }
+        }
+        None => list.append(Expr::pexpr(TK_ROW, None, None)),
+    }
+    for (_, e) in changes {
+        list.append(e.clone());
+    }
+    let mut sel = Select {
+        op: TK_SELECT,
+        p_e_list: list,
+        p_src,
+        p_where: p_where.cloned(),
+        sel_flags: SF_UFSrcCheck | SF_IncludeHidden | SF_UpdateFrom | SF_OrderByReqd,
+        ..Select::default()
+    };
+    sel.sel_id = super::subquery::next_sel_id(p);
+    super::select::sqlite3_select_prep_tree(p, &mut sel)?;
+    // sqlite3Select: the SF_UFSrcCheck check, after sqlite3SelectPrep.
+    if same_src_alias(&sel.p_src.a[0], &sel.p_src) {
+        let p0 = &sel.p_src.a[0];
+        let name = match &p0.z_alias {
+            Some(a) => a.clone(),
+            None => p0
+                .p_tab
+                .as_ref()
+                .map(|t| t.name.clone())
+                .unwrap_or_default(),
+        };
+        let msg = format!("target object/alias may not appear in FROM clause: {name}");
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    sel.sel_flags &= !SF_UFSrcCheck;
+    let mut dest = super::select::sqlite3_select_dest_init(super::select::SRT_Upfrom, i_eph);
+    dest.i_sd_parm2 = pk.map_or(-1, |k| k.n_key_col as i32);
+    super::select::sqlite3_select(p, &mut sel, &mut dest)
+}
+
+/// `SF_IncludeHidden`: include hidden columns in `*` expansions.
+const SF_IncludeHidden: u32 = 0x0020000;
+/// `SF_UFSrcCheck`: check the FROM clause as required by UPDATE … FROM.
+const SF_UFSrcCheck: u32 = 0x0800000;
 
 /// `sqlite3Update` (update.c). `p_upsert` is the ON CONFLICT clause whose
 /// `DO UPDATE` is being coded (`sqlite3UpsertDoUpdate`): the cursors are
@@ -193,6 +407,13 @@ pub fn sqlite3_update_impl(
     if p.nested == 0 {
         check_update_table(&tab)?;
     }
+    // `nChangeFrom`: with a FROM clause, the number of SET expressions
+    // (they are resolved and computed by the FROM query).
+    let n_change_from = if src.a.len() > 1 {
+        changes.len() as i32
+    } else {
+        0
+    };
     p.v.b_is_reader = false;
     // Triggers/FK area: sqlite3TriggersExist (the RETURNING trigger
     // included, also for an UPSERT's DO UPDATE). `change_names` is the
@@ -248,7 +469,7 @@ pub fn sqlite3_update_impl(
             let u = p_upsert.expect("upsert");
             upsert_rewrite_excluded(e, &tab, u.reg_data);
         }
-        {
+        if n_change_from == 0 {
             let mut nc = NameContext {
                 p_src_list: Some(&mut src),
                 nc_flags: 0,
@@ -275,14 +496,40 @@ pub fn sqlite3_update_impl(
                     chng_rowid = true;
                     i_rowid_expr = Some(i);
                 } else {
+                    // sqlite3ErrorMsg with no offset: no caret.
                     let msg = format!("no such column: {name}");
-                    p.error_msg(msg.clone());
+                    p.z_err_msg = Some(msg.clone());
+                    p.err_offset = super::resolve::ErrOffset::None;
                     return Err(Error::Error(msg));
                 }
             }
         }
     }
     let chng_key = chng_rowid || chng_pk;
+    // The row-value subqueries, resolved with their first column, are read
+    // by every column of their assignment (C shares them as `pLeft`).
+    for (_, e) in changes.iter_mut() {
+        if e.op == TK_SELECT_COLUMN
+            && let Some(sel) = e.p_left.take()
+        {
+            let k = e.i_row_vector as usize - 1;
+            p.upd.row_vectors[k].0 = Some(*sel);
+        }
+    }
+    for (_, e) in changes.iter_mut() {
+        if e.op == TK_SELECT_COLUMN {
+            // sqlite3ExprAffinity(TK_SELECT_COLUMN): the field's affinity.
+            let k = e.i_row_vector as usize - 1;
+            if let Some(sel) = p.upd.row_vectors[k]
+                .0
+                .as_ref()
+                .and_then(|s| s.x_select.as_deref())
+                && let Some(it) = sel.p_e_list.a.get(e.i_column as usize)
+            {
+                e.aff_expr = sqlite3_expr_affinity(&it.p_expr);
+            }
+        }
+    }
 
     // Mark generated columns as changing if their generator expressions
     // reference changing columns.
@@ -371,7 +618,9 @@ pub fn sqlite3_update_impl(
     p.n_mem += n_col as i32;
 
     // Resolve the WHERE clause.
-    if let Some(w) = &mut p_where {
+    if n_change_from == 0
+        && let Some(w) = &mut p_where
+    {
         if excluded_ok {
             let u = p_upsert.expect("upsert");
             upsert_rewrite_excluded(w, &tab, u.reg_data);
@@ -392,27 +641,34 @@ pub fn sqlite3_update_impl(
     let mut n_pk = 0;
     let mut reg_key = 0;
     let mut n_key = 0;
-    if tab.has_rowid() {
+    if n_change_from == 0 && tab.has_rowid() {
         p.v.add_op3(OP_Null, 0, reg_row_set, reg_old_rowid);
         i_eph = p.n_tab;
         p.n_tab += 1;
         addr_open = p.v.add_op3(OP_OpenEphemeral, i_eph, 0, reg_row_set);
     } else {
-        let k = pk.as_ref().expect("PRIMARY KEY");
-        n_pk = k.n_key_col as i32;
+        n_pk = pk.as_ref().map_or(0, |k| k.n_key_col as i32);
         i_pk = p.n_mem + 1;
         p.n_mem += n_pk;
+        p.n_mem += n_change_from;
         p.n_mem += 1;
         reg_key = p.n_mem;
         if p_upsert.is_none() {
-            let n_eph_col = n_pk;
+            let n_eph_col = n_pk + n_change_from;
             i_eph = p.n_tab;
             p.n_tab += 1;
-            p.v.add_op3(OP_Null, 0, i_pk, i_pk + n_pk - 1);
+            if pk.is_some() {
+                p.v.add_op3(OP_Null, 0, i_pk, i_pk + n_pk - 1);
+            }
             addr_open = p.v.add_op2(OP_OpenEphemeral, i_eph, n_eph_col);
-            let mut ki = sqlite3_key_info_of_index(k)?;
-            ki.n_all_field = n_eph_col as u16;
-            p.v.append_p4(P4::KeyInfo(Rc::new(ki)));
+            if let Some(k) = pk.as_ref() {
+                let mut ki = sqlite3_key_info_of_index(k)?;
+                ki.n_all_field = n_eph_col as u16;
+                p.v.append_p4(P4::KeyInfo(Rc::new(ki)));
+            }
+            if n_change_from != 0 {
+                update_from_select(p, i_eph, pk.as_deref(), &changes, &src, p_where.as_ref())?;
+            }
         }
     }
 
@@ -420,7 +676,13 @@ pub fn sqlite3_update_impl(
     let mut e_one_pass;
     let mut ai_cur_one_pass = [-1, -1];
     let mut b_finish_seek;
-    if p_upsert.is_some() {
+    if n_change_from != 0 {
+        p.multi_write();
+        e_one_pass = ONEPASS_OFF;
+        n_key = n_pk;
+        reg_key = i_pk;
+        b_finish_seek = true;
+    } else if p_upsert.is_some() {
         // The cursors are already open and positioned on the row.
         e_one_pass = ONEPASS_SINGLE;
         if let Some(wh) = &p_where {
@@ -468,7 +730,9 @@ pub fn sqlite3_update_impl(
         w = Some(wi);
     }
 
-    if tab.has_rowid() {
+    if n_change_from != 0 {
+        // The FROM query filled the ephemeral table.
+    } else if tab.has_rowid() {
         // Read the rowid of the current row of the WHERE scan: into the
         // ephemeral table (two-pass) or left in regOldRowid (one-pass).
         p.v.add_op2(OP_Rowid, i_data_cur, reg_old_rowid);
@@ -502,7 +766,7 @@ pub fn sqlite3_update_impl(
 
     let mut addr_top = 0;
     if p_upsert.is_none() {
-        if e_one_pass != ONEPASS_MULTI {
+        if n_change_from == 0 && e_one_pass != ONEPASS_MULTI {
             sqlite3_where_end(p, w.take().expect("where"))?;
         }
 
@@ -537,12 +801,24 @@ pub fn sqlite3_update_impl(
             }
             let r = if pk.is_some() { reg_key } else { reg_old_rowid };
             p.v.add_op2(OP_IsNull, r, label_break);
-        } else if pk.is_some() {
+        } else if pk.is_some() || n_change_from != 0 {
             label_continue = p.make_label();
             p.v.add_op2(OP_Rewind, i_eph, label_break);
             addr_top = p.v.current_addr();
-            p.v.add_op2(OP_RowData, i_eph, reg_key);
-            p.v.add_op4_int(OP_NotFound, i_data_cur, label_continue, reg_key, 0);
+            if n_change_from != 0 {
+                if pk.is_some() {
+                    for i in 0..n_pk {
+                        p.v.add_op3(OP_Column, i_eph, i, i_pk + i);
+                    }
+                    p.v.add_op4_int(OP_NotFound, i_data_cur, label_continue, i_pk, n_pk);
+                } else {
+                    p.v.add_op2(OP_Rowid, i_eph, reg_old_rowid);
+                    p.v.add_op3(OP_NotExists, i_data_cur, label_continue, reg_old_rowid);
+                }
+            } else {
+                p.v.add_op2(OP_RowData, i_eph, reg_key);
+                p.v.add_op4_int(OP_NotFound, i_data_cur, label_continue, reg_key, 0);
+            }
         } else {
             p.v.add_op2(OP_Rewind, i_eph, label_break);
             label_continue = p.make_label();
@@ -554,8 +830,12 @@ pub fn sqlite3_update_impl(
     // The new rowid, when it changes.
     if chng_rowid {
         let i = i_rowid_expr.expect("rowid assignment");
-        let e = changes[i].1.clone();
-        sqlite3_expr_code(p, &e, reg_new_rowid)?;
+        if n_change_from == 0 {
+            let e = changes[i].1.clone();
+            sqlite3_expr_code(p, &e, reg_new_rowid)?;
+        } else {
+            p.v.add_op3(OP_Column, i_eph, i as i32, reg_new_rowid);
+        }
         p.v.add_op1(OP_MustBeInt, reg_new_rowid);
         p.may_abort();
     }
@@ -627,8 +907,12 @@ pub fn sqlite3_update_impl(
         } else {
             let j = a_x_ref[i];
             if j >= 0 {
-                let e = changes[j as usize].1.clone();
-                sqlite3_expr_code(p, &e, k)?;
+                if n_change_from != 0 {
+                    p.v.add_op3(OP_Column, i_eph, n_pk + j, k);
+                } else {
+                    let e = changes[j as usize].1.clone();
+                    sqlite3_expr_code(p, &e, k)?;
+                }
             } else if tmask & TRIGGER_BEFORE == 0 || i > 31 || newmask & (1u32 << i) != 0 {
                 sqlite3_expr_code_get_column_of_table(p, &tab, i_data_cur, i as i32, k)?;
                 b_finish_seek = false;

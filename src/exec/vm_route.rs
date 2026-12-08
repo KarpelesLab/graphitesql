@@ -143,6 +143,15 @@ impl Connection {
         vm::vm_enabled(self.use_vm.get())
     }
 
+    /// Whether an application-defined scalar or aggregate function named
+    /// `name` is registered on the connection.
+    fn has_app_function(&self, name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        self.functions.contains_key(&name)
+            || self.conn_functions.contains_key(&name)
+            || self.aggregates.contains_key(&name)
+    }
+
     /// Whether the connection state lets statements run on the VM at all.
     fn vm_possible(&self) -> bool {
         // Name resolution across schemas and the authorizer are not ported.
@@ -215,16 +224,25 @@ impl Connection {
             // not authoritative: the legacy engine resolves the name or
             // reports the same error.
             Err(crate::error::Error::Error(m)) if m.starts_with("no such table: ") => None,
-            // Name-resolution errors: the VM's wording is not complete yet
-            // (`*` expansion's `main.t.a` qualifier, the double-quoted-string
-            // hint) and the legacy engine attaches SQLite's error offset; it
-            // reports the same error for the statement.
-            // A wrong arity is reported with the call's source offset (the
-            // CLI's caret), which the VM's tree does not carry yet.
+            // Name-resolution errors whose source offset the VM does not
+            // know (`ErrOffset::Unknown`: a `*` expansion, a reference the
+            // AST built without a span): the legacy engine locates them and
+            // reports the same error for the statement. One the VM located
+            // comes back as `ErrorAt` and is reported as is (the caller's
+            // `locate_error` steps back over a `tbl.` qualifier).
             Err(crate::error::Error::Error(m))
                 if m.starts_with("no such column: ")
                     || m.starts_with("ambiguous column name: ")
                     || m.starts_with("wrong number of arguments to function ") =>
+            {
+                None
+            }
+            // An application-defined function may overload a built-in name
+            // with another arity: the VM's catalogue does not have it.
+            Err(crate::error::Error::ErrorAt(m, _))
+                if m.strip_prefix("wrong number of arguments to function ")
+                    .and_then(|r| r.strip_suffix("()"))
+                    .is_some_and(|f| self.has_app_function(f)) =>
             {
                 None
             }
@@ -395,6 +413,24 @@ impl Connection {
         crate::sql::parse_one(sql).is_ok_and(|s| {
             self.vm_prepare(&s).is_some() || self.vm_prepare_ddl(&s, sql, false).is_some()
         })
+    }
+
+    /// What the VM code generator says about `sql`: `Ok(())` when it
+    /// compiles, else its error (`Unsupported(<reason>)` for an unported
+    /// branch). Testing / debugging aid.
+    #[doc(hidden)]
+    pub fn vm_compile_error(&self, sql: &str) -> Result<()> {
+        let stmt = crate::sql::parse_one(sql)?;
+        let cookie = self.backend.source().header().schema_cookie;
+        let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie)?);
+        let ctx = vm::codegen::PrepareCtx {
+            ignore_checks: self.ignore_check_constraints,
+            db_flags: self.vm_db_flags(),
+            sharable: self.shared_cache.is_some(),
+            pre_update_hook: self.session.borrow().is_some(),
+            ..Default::default()
+        };
+        vm::codegen::sqlite3_prepare_ctx(&stmt, schema, ctx).map(|_| ())
     }
 
     /// planner package: whether `EXPLAIN QUERY PLAN sql` comes from the VM.
@@ -724,7 +760,7 @@ impl Connection {
     /// later, the INTEGER PRIMARY KEY from the rowid, generated columns),
     /// and a call made from a trigger or foreign-key action program
     /// (`sqlite3_preupdate_depth() > 0`) is an indirect change.
-    fn vm_session_record(&self, calls: Vec<vm::vdbe::exec_hook::PreUpdate>) {
+    pub(super) fn vm_session_record(&self, calls: Vec<vm::vdbe::exec_hook::PreUpdate>) {
         use crate::session::ChangeOp;
         let encoding = self.backend.source().header().text_encoding;
         for c in calls {
@@ -935,18 +971,18 @@ pub(crate) struct VmStream {
 /// The connection services SQL functions need while a write program runs
 /// (functions area): a field-wise view of the [`Connection`], whose pager is
 /// mutably borrowed by the program at the same time.
-struct DmlFuncHost<'a> {
-    last_insert_rowid: &'a core::cell::Cell<i64>,
-    changes: &'a core::cell::Cell<i64>,
-    total_changes: &'a core::cell::Cell<i64>,
-    rng_state: &'a core::cell::Cell<u64>,
-    case_sensitive_like: bool,
-    functions: &'a alloc::collections::BTreeMap<String, super::ScalarFunction>,
+pub(super) struct DmlFuncHost<'a> {
+    pub(super) last_insert_rowid: &'a core::cell::Cell<i64>,
+    pub(super) changes: &'a core::cell::Cell<i64>,
+    pub(super) total_changes: &'a core::cell::Cell<i64>,
+    pub(super) rng_state: &'a core::cell::Cell<u64>,
+    pub(super) case_sensitive_like: bool,
+    pub(super) functions: &'a alloc::collections::BTreeMap<String, super::ScalarFunction>,
     /// `OP_TableLock`: the shared cache, `PRAGMA read_uncommitted`, and
     /// whether the connection is in autocommit mode.
-    shared_cache: Option<&'a super::shared_cache::Member>,
-    read_uncommitted: bool,
-    autocommit: bool,
+    pub(super) shared_cache: Option<&'a super::shared_cache::Member>,
+    pub(super) read_uncommitted: bool,
+    pub(super) autocommit: bool,
 }
 
 impl super::eval::Subqueries for DmlFuncHost<'_> {

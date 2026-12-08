@@ -4454,6 +4454,8 @@ impl Connection {
     /// Give a position-less name-resolution error the source offset SQLite
     /// reports for it ([`caret::locate`]).
     fn locate_error(&self, sql: &str, e: Error) -> Error {
+        // An offset the VM recorded (`sqlite3RecordErrorOffsetOfExpr`).
+        let e = caret::vm_located(sql, e);
         match &e {
             Error::Error(m)
                 if m.starts_with("no such column: ")

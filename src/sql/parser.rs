@@ -2035,6 +2035,7 @@ impl Parser {
         self.expect_kw("set")?;
         let mut assignments = Vec::new();
         let mut row_assignments: Vec<(Vec<String>, Box<Select>)> = Vec::new();
+        let mut row_assignment_at: Vec<usize> = Vec::new();
         loop {
             if self.eat(&Token::LParen) {
                 // Column-list assignment `(c1, c2, …) = …`. Two forms: a parallel
@@ -2051,6 +2052,7 @@ impl Parser {
                 if self.check_kw("select") || self.check_kw("values") || self.check_kw("with") {
                     let select = self.select_boxed()?;
                     self.expect(&Token::RParen)?;
+                    row_assignment_at.push(assignments.len());
                     row_assignments.push((cols, select));
                 } else {
                     let mut exprs = alloc::vec![self.expr()?];
@@ -2122,6 +2124,7 @@ impl Parser {
             limit,
             offset,
             returning,
+            row_assignment_at,
         })
     }
 

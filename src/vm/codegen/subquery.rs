@@ -520,7 +520,10 @@ fn parse_view_select(p: &mut Parse, view: &crate::vm::schema::VmView) -> Result<
     // Parsed with the schema (`db->init.busy`): VALUES as UNION ALL.
     let saved_mode = core::mem::replace(&mut p.vars.mv_mode, super::select::MV_UNION_ALL);
     let saved_with = core::mem::replace(&mut p.vars.b_has_with, false);
+    // Error offsets: a view's expressions are `EP_FromDDL`.
+    let saved_ddl = core::mem::replace(&mut p.vars.from_ddl, true);
     let r = sqlite3_select_parse(p, &view.select);
+    p.vars.from_ddl = saved_ddl;
     p.vars.mv_mode = saved_mode;
     p.vars.b_has_with = saved_with;
     p.vars.cte_names = saved_ctes;

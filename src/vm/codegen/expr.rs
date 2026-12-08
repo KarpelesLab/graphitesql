@@ -979,7 +979,8 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
                 return super::subquery::sqlite3_code_subselect(p, x);
             }
             TK_SELECT_COLUMN => {
-                return Err(Error::Unsupported("vm: subqueries"));
+                // `SET (a, b) = (SELECT …)` (update.c).
+                return super::update::code_select_column(p, x);
             }
             TK_RAISE => return super::trigger::code_raise(p, x, target),
             super::trigger::TK_TRIGGER => {

@@ -500,6 +500,11 @@ pub struct Update {
     pub offset: Option<Expr>,
     /// `RETURNING` projection, empty when absent.
     pub returning: Vec<ResultColumn>,
+    /// (Added for the VM's `UPDATE`: the SET list order.) For each entry of
+    /// [`row_assignments`](Self::row_assignments), the number of
+    /// [`assignments`](Self::assignments) written before it, so the original
+    /// order of the SET list (SQLite's `pChanges`) can be rebuilt.
+    pub row_assignment_at: Vec<usize>,
 }
 
 /// A `DELETE` statement.

@@ -102,6 +102,9 @@ pub const EP_WinFunc: u32 = 0x1000000;
 pub const EP_Quoted: u32 = 0x4000000;
 pub const EP_IsTrue: u32 = 0x10000000;
 pub const EP_IsFalse: u32 = 0x20000000;
+/// `EP_FromDDL`: originates from `sqlite_schema` (a view, trigger or other
+/// schema expression): an error found in it carries no source offset.
+pub const EP_FromDDL: u32 = 0x40000000;
 /// `EP_Propagate`: properties that propagate from children to parents.
 pub const EP_Propagate: u32 = EP_Collate | EP_Subquery | EP_HasFunc;
 
@@ -161,6 +164,19 @@ pub struct Expr {
     /// sees expressions through shared references, so this state lives in
     /// cells (a clone copies it, as `sqlite3ExprDup` copies `y.sub`).
     pub sub: SubrtnState,
+    // --- error offsets (resolve.c / printf.c sqlite3RecordErrorOffsetOfExpr) ---
+    /// `w.iOfst`: the byte offset of the node's token in the statement text,
+    /// set by the parse actions for identifiers and function calls (0 for
+    /// nodes SQLite builds without a token, like operators). -1 when this
+    /// port does not know the position (graphite's AST carries no span for
+    /// the token), which makes an error at this node position-less *and
+    /// unknown*, so the router lets the legacy engine locate it.
+    pub w_i_ofst: i32,
+    // --- UPDATE row assignments (update.c / sqlite3ExprListAppendVector) ---
+    /// A `TK_SELECT_COLUMN` of `SET (a, b) = (SELECT …)`: 1 + the index in
+    /// `Parse::upd.row_vectors` of the subquery it reads (C shares the
+    /// subquery as the `pLeft` of every column); 0 otherwise.
+    pub i_row_vector: u32,
 }
 
 /// `EP_Subrtn` and `Expr.y.sub` (subqueries area).
@@ -578,6 +594,12 @@ pub struct VarList {
     /// it is parsed, which VALUES co-routines are coded into (the scratch
     /// parses of expression subqueries reach it through here).
     pub main_code: Option<alloc::boxed::Box<super::select::ParseCode>>,
+    // --- error offsets ---
+    /// The expressions being built come from the schema (a view's SELECT, a
+    /// trigger body, a CHECK / DEFAULT / generated / index expression), whose
+    /// token positions are not offsets into the statement: nodes are marked
+    /// `EP_FromDDL` (as `sqlite3FixExpr` does) instead of taking an offset.
+    pub from_ddl: bool,
 }
 
 impl VarList {
@@ -645,6 +667,35 @@ pub fn expr_function(list: Option<ExprList>, name: &str, distinct: bool) -> Resu
         e.flags |= EP_Distinct;
     }
     Ok(e)
+}
+
+/// [`expr_from_ast`] for an expression stored in the schema (`EP_FromDDL`:
+/// a CHECK / DEFAULT / generated / index expression).
+pub fn expr_from_ddl_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    let saved = core::mem::replace(&mut vars.from_ddl, true);
+    let r = expr_from_ast(e, vars);
+    vars.from_ddl = saved;
+    r
+}
+
+/// `w.iOfst` of a node built from a token (`tokenExpr`,
+/// `sqlite3ExprFunction`): the token's byte offset, or -1 when the AST node
+/// has no source span. Schema expressions get `EP_FromDDL` instead.
+fn set_token_offset(e: &mut Expr, span: ast::Span, vars: &VarList) {
+    if vars.from_ddl {
+        e.flags |= EP_FromDDL;
+        return;
+    }
+    e.w_i_ofst = match span.0 {
+        Some((start, _)) => i32::try_from(start).unwrap_or(-1),
+        None => -1,
+    };
+}
+
+/// `expr ::= LP select RP`: a `TK_SELECT` node over the subquery `s`.
+pub fn expr_subquery_from_ast(vars: &mut VarList, s: &ast::Select) -> Result<Expr> {
+    let sel = crate::vm::codegen::subquery::parse_subselect(vars, s)?;
+    Ok(expr_add_select(Expr::pexpr(TK_SELECT, None, None), sel))
 }
 
 /// `sqlite3PExprAddSelect`: attach `sel` to `e` (subqueries area).
@@ -814,6 +865,24 @@ fn expr_wrap_from_ast(e: &ast::Expr, x: Expr, vars: &mut VarList) -> Result<Expr
 /// [`expr_from_ast`] for a node that is not on an operand spine.
 #[inline(never)]
 fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::Expr as A;
+    if matches!(e, A::Literal(_) | A::Parameter(_)) {
+        // SQLite's literal and variable tokens have offsets; graphite's AST
+        // keeps no span for them.
+        let mut x = expr_literal_from_ast(e, vars)?;
+        if vars.from_ddl {
+            x.flags |= EP_FromDDL;
+        } else {
+            x.w_i_ofst = -1;
+        }
+        return Ok(x);
+    }
+    expr_nonliteral_from_ast(e, vars)
+}
+
+/// The literal / parameter half of [`expr_node_from_ast`].
+#[inline(never)]
+fn expr_literal_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
     use ast::{Expr as A, Literal as L};
     Ok(match e {
         A::Literal(l) => match l {
@@ -876,12 +945,21 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
             v.u_token = Some("?".into());
             v
         }
+        _ => unreachable!("not a literal"),
+    })
+}
+
+/// [`expr_node_from_ast`] for everything but literals and parameters.
+#[inline(never)]
+fn expr_nonliteral_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::Expr as A;
+    Ok(match e {
         A::Column {
             schema,
             table,
             column,
             quoted,
-            ..
+            span,
         } => {
             // TK_ID / TK_DOT: resolved later by resolve.c.
             let mut c = Expr::leaf(TK_ID);
@@ -892,10 +970,19 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
             if schema.is_some() {
                 return Err(unsupported("vm: schema-qualified column"));
             }
+            // `w.iOfst` (tokenExpr). The span is the column-name token; for
+            // `tbl.col` SQLite's TK_DOT has no offset and the error lands on
+            // the qualifier token, which the router finds by stepping back
+            // over the `tbl .` tokens (the AST keeps no qualifier span).
+            set_token_offset(&mut c, *span, vars);
             if let Some(t) = table {
                 // Store the qualifier on the left (TK_DOT shape).
                 let mut q = Expr::leaf(TK_ID);
                 q.u_token = Some(t.clone());
+                q.w_i_ofst = -1;
+                if vars.from_ddl {
+                    q.flags |= EP_FromDDL;
+                }
                 c.p_left = Some(Box::new(q));
             }
             c
@@ -958,7 +1045,7 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
             filter,
             order_by,
             over,
-            ..
+            span,
         } => {
             if name == "raise" {
                 // Triggers area: the parser's canonical form of RAISE(...).
@@ -982,6 +1069,8 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
                 Some(list)
             };
             let mut f = expr_function(list, name, *distinct)?;
+            // `pNew->w.iOfst = pToken->z - pParse->zTail` (sqlite3ExprFunction).
+            set_token_offset(&mut f, *span, vars);
             // `ORDER BY sortlist` is parsed before `filter_over`.
             let ob = if order_by.is_empty() {
                 None
@@ -1096,6 +1185,7 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
                 e
             }
         }
+        A::Literal(_) | A::Parameter(_) => unreachable!("literal"),
         // Spine nodes are built by `expr_wrap_from_ast`.
         A::Paren(_)
         | A::Unary { .. }

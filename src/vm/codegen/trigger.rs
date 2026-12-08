@@ -327,6 +327,9 @@ fn code_row_trigger(
     });
 
     let mut sub = Parse::new(p.schema.clone());
+    // Error offsets: the body is schema text (`codeRowTrigger` resets
+    // `errByteOffset`).
+    sub.vars.from_ddl = true;
     sub.ok_const_factor = false;
     sub.n_query_loop = p.n_query_loop;
     sub.trig.db_flags = p.trig.db_flags;

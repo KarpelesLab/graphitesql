@@ -91,12 +91,126 @@ pub(super) fn locate(stmt: &Statement, sql: &str, e: Error) -> Error {
     }
 }
 
+/// Check (and complete) the source offset the VM recorded for a
+/// name-resolution error ([`Error::ErrorAt`], `sqlite3RecordErrorOffsetOfExpr`):
+/// the token at the offset must spell the name the message reports — the
+/// column (for `no such column` / `ambiguous column name`) or the function.
+/// A column reference `tbl.col` was recorded at its column-name token, and
+/// SQLite reports it at the qualifier (TK_DOT has no offset of its own, so
+/// the error lands on its left operand): step back over the `tbl .`
+/// tokens. Returns the error unchanged when it carries no VM offset, or —
+/// should the token not match — as a plain, position-less error for
+/// [`locate`] to place.
+pub(super) fn vm_located(sql: &str, e: Error) -> Error {
+    let Error::ErrorAt(msg, off) = e else {
+        return e;
+    };
+    if off == NO_OFFSET {
+        return Error::ErrorAt(msg, off);
+    }
+    let column = msg
+        .strip_prefix("no such column: ")
+        .or_else(|| msg.strip_prefix("ambiguous column name: "))
+        .map(|r| r.split(" - ").next().unwrap_or(r));
+    // The function-call errors the VM records at the call (`%#T`).
+    const FUNC: &[&str] = &[
+        "wrong number of arguments to function ",
+        "misuse of aggregate function ",
+        "misuse of window function ",
+        "FILTER may not be used with non-aggregate ",
+        "ORDER BY may not be used with non-aggregate ",
+        "second argument to ",
+    ];
+    if column.is_none()
+        && !FUNC.iter().any(|f| msg.starts_with(f))
+        && !msg.ends_with("() may not be used as a window function")
+    {
+        return Error::ErrorAt(msg, off);
+    }
+    let Ok(toks) = crate::sql::token::tokenize(sql) else {
+        return Error::Error(msg);
+    };
+    let Some(mut i) = toks.iter().position(|t| t.start == off) else {
+        return Error::Error(msg);
+    };
+    let word = |t: &crate::sql::token::Token| match t {
+        crate::sql::token::Token::Word(w) | crate::sql::token::Token::Ident(w) => {
+            Some(w.to_ascii_lowercase())
+        }
+        _ => None,
+    };
+    let Some(tok) = word(&toks[i].token) else {
+        return Error::Error(msg);
+    };
+    let ok = match column {
+        Some(name) => {
+            let name = name.trim_matches('"').to_ascii_lowercase();
+            if name.starts_with(&alloc::format!("{tok}."))
+                && matches!(
+                    toks.get(i + 1).map(|t| &t.token),
+                    Some(crate::sql::token::Token::Dot)
+                )
+            {
+                // Already at the qualifier.
+                return Error::ErrorAt(msg, off);
+            }
+            name == tok || name.ends_with(&alloc::format!(".{tok}"))
+        }
+        None => msg
+            .to_ascii_lowercase()
+            .contains(&alloc::format!("{tok}()")),
+    };
+    if !ok {
+        return Error::Error(msg);
+    }
+    if column.is_some() {
+        for _ in 0..2 {
+            if i >= 2
+                && matches!(toks[i - 1].token, crate::sql::token::Token::Dot)
+                && word(&toks[i - 2].token).is_some()
+            {
+                i -= 2;
+            }
+        }
+    }
+    Error::ErrorAt(msg, toks[i].start)
+}
+
 /// [`locate`] for `no such column` / `ambiguous column name`.
 fn locate_column(stmt: &Statement, sql: &str, msg: &str) -> Option<usize> {
     let rest = msg
         .strip_prefix("no such column: ")
         .or_else(|| msg.strip_prefix("ambiguous column name: "))?;
     let name = rest.split(" - ").next().unwrap_or(rest);
+    if let Statement::Update(u) = stmt
+        && u.row_assignments.is_empty()
+        && msg.starts_with("no such column: ")
+    {
+        // `sqlite3Update` resolves each SET expression, then looks its
+        // target column up (`no such column: X`, with no position); with a
+        // FROM clause the expressions are resolved later, by the query.
+        for (target, e) in &u.assignments {
+            if u.from.is_none() {
+                let mut refs = Refs::default();
+                refs.expr(e, false);
+                if let Some(s) = refs
+                    .columns
+                    .iter()
+                    .filter(|(c, _, _)| spelled(c, name))
+                    .filter_map(|(c, _, _)| match c {
+                        Expr::Column { span, .. } => span.0.map(|(s, _)| s as usize),
+                        _ => None,
+                    })
+                    .min()
+                {
+                    return Some(qualifier_start(sql, s, name.matches('.').count()));
+                }
+            }
+            if target.eq_ignore_ascii_case(name) {
+                return Some(NO_OFFSET);
+            }
+        }
+    }
     let mut refs = Refs::default();
     refs.statement(stmt);
     refs.columns

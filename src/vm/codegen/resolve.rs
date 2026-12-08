@@ -29,10 +29,83 @@ pub const NC_Where: u32 = 0x100000;
 
 /// `sqlite3ErrorMsg` during name resolution: the latest message wins, and
 /// the error is counted (`pParse->nErr`), so the next node that reaches the
-/// end of `resolveExprStep` aborts the walk.
+/// end of `resolveExprStep` aborts the walk. Its offset is not known until
+/// [`record_error_offset_of_expr`] sets it.
 fn set_error(p: &mut Parse, msg: String) {
     p.z_err_msg = Some(msg);
+    p.err_offset = ErrOffset::Unknown;
     p.agg.n_nc_err += 1;
+}
+
+/// The source offset of the current error (`db->errByteOffset`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ErrOffset {
+    /// Not known to this port (graphite's AST carried no span for the
+    /// token): the router lets the legacy engine report the error.
+    #[default]
+    Unknown,
+    /// SQLite reports the error with no position (-1).
+    None,
+    /// The byte offset of the offending token in the statement text.
+    At(usize),
+}
+
+/// `sqlite3RecordErrorOffsetOfExpr` (printf.c): the offset of the first
+/// node down the `pLeft` chain of `e` that has one; join-constraint nodes
+/// (whose `w` holds `iJoin`) and offset-less operator nodes are skipped.
+/// A column `tbl.col` (TK_ID with its qualifier in `p_left`) yields the
+/// column-name token's offset: the router steps back over `tbl .` to the
+/// qualifier, where SQLite's TK_DOT error lands.
+pub fn error_offset_of_expr(e: &Expr) -> ErrOffset {
+    let mut e = e;
+    loop {
+        let on = e.has(EP_OuterON | EP_InnerON);
+        if !on && e.w_i_ofst < 0 {
+            return ErrOffset::Unknown;
+        }
+        if e.has(EP_Reduced | EP_TokenOnly) {
+            return ErrOffset::None;
+        }
+        if !on && e.w_i_ofst > 0 {
+            break;
+        }
+        if !on && e.w_i_ofst == 0 && !e.has(EP_FromDDL) && (e.op == TK_ID || e.op == TK_FUNCTION) {
+            // Every identifier and call SQLite parses has an offset; one
+            // built here without a span (a `*` expansion, …) is unknown.
+            return ErrOffset::Unknown;
+        }
+        if e.op == TK_ID {
+            // The qualifier of `tbl.col` is not a TK_DOT operand here.
+            return ErrOffset::None;
+        }
+        match e.p_left.as_deref() {
+            Some(l) => e = l,
+            None => return ErrOffset::None,
+        }
+    }
+    if e.has(EP_FromDDL) {
+        return ErrOffset::None;
+    }
+    ErrOffset::At(e.w_i_ofst as usize)
+}
+
+/// `sqlite3RecordErrorOffsetOfExpr(db, e)` for the current error.
+fn record_error_offset_of_expr(p: &mut Parse, e: &Expr) {
+    p.err_offset = error_offset_of_expr(e);
+}
+
+/// The error a failed compilation reports: a resolution error whose source
+/// offset is known (`sqlite3_error_offset`) becomes
+/// [`Error::ErrorAt`] (`usize::MAX` = SQLite reports no position).
+pub fn error_with_offset(p: &Parse, e: Error) -> Error {
+    match e {
+        Error::Error(m) if p.z_err_msg.as_deref() == Some(m.as_str()) => match p.err_offset {
+            ErrOffset::Unknown => Error::Error(m),
+            ErrOffset::None => Error::ErrorAt(m, usize::MAX),
+            ErrOffset::At(o) => Error::ErrorAt(m, o),
+        },
+        e => e,
+    }
 }
 
 /// `sqlite3ErrorMsg` + `pNC->nNcErr++`: record an error and let the walk
@@ -208,8 +281,10 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
             }
             None => format!("{z_err}: {z_col}"),
         };
-        // sqlite3ErrorMsg + pTopNC->nNcErr++, then WRC_Abort.
+        // sqlite3ErrorMsg + sqlite3RecordErrorOffsetOfExpr +
+        // pTopNC->nNcErr++, then WRC_Abort.
         nc_error(p, msg);
+        record_error_offset_of_expr(p, e);
         return Err(pending_error(p));
     }
     e.p_left = None;
@@ -323,6 +398,7 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
                                 "second argument to {z_id}() must be a constant between 0.0 and 1.0"
                             ),
                         );
+                        record_error_offset_of_expr(p, e);
                     }
                 } else {
                     // unlikely(X) == likelihood(X, 0.0625); likely(X) ==
@@ -363,6 +439,7 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
         && p_win_is
     {
         nc_error(p, format!("{z_id}() may not be used as a window function"));
+        record_error_offset_of_expr(p, e);
     } else if (is_agg && nc.nc_flags & NC_AllowAgg == 0)
         || (is_agg && is_win_flag && !p_win_is)
         || (is_agg && p_win_is && nc.nc_flags & NC_AllowWin == 0)
@@ -373,6 +450,7 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
             "aggregate"
         };
         nc_error(p, format!("misuse of {z_type} function {z_id}()"));
+        record_error_offset_of_expr(p, e);
         is_agg = false;
     } else if no_such_func != 0 {
         // "no such function: X". Application-defined functions registered on
@@ -381,17 +459,20 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
         return Err(Error::Unsupported("vm: no such (built-in) function"));
     } else if wrong_num_args {
         nc_error(p, format!("wrong number of arguments to function {z_id}()"));
+        record_error_offset_of_expr(p, e);
     } else if !is_agg && e.has(EP_WinFunc) {
         nc_error(
             p,
             format!("FILTER may not be used with non-aggregate {z_id}()"),
         );
+        record_error_offset_of_expr(p, e);
     } else if !is_agg && e.p_left.is_some() {
         // sqlite3ExprOrderByAggregateError
         nc_error(
             p,
             format!("ORDER BY may not be used with non-aggregate {z_id}()"),
         );
+        record_error_offset_of_expr(p, e);
     }
     if is_agg {
         // Window functions may not be arguments of aggregate functions, nor
@@ -641,6 +722,17 @@ fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
     super::tree::check_stack()?; // native-stack guard (see `check_stack`)
     match e.op {
         TK_ID => return lookup_name(p, nc, e),
+        super::update::TK_ROW => {
+            // The rowid (or a column) of the first FROM term: UPDATE … FROM.
+            let Some(item) = nc.p_src_list.as_deref().and_then(|s| s.a.first()) else {
+                return Err(Error::Unsupported("vm: TK_ROW without a FROM clause"));
+            };
+            e.op = TK_COLUMN;
+            e.y_tab = item.p_tab.clone();
+            e.i_table = item.i_cursor;
+            e.i_column -= 1;
+            e.aff_expr = SQLITE_AFF_INTEGER;
+        }
         TK_FUNCTION => return resolve_function(p, nc, e),
         TK_SELECT | TK_EXISTS => {
             // Subqueries area.

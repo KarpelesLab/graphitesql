@@ -316,7 +316,7 @@ pub fn sqlite3_expr_references_updated_column(e: &Expr, ai_chng: &[i32], chng_ro
 /// -1, so columns are read through `Parse.iSelfTab`).
 pub fn resolve_check_expr(p: &mut Parse, tab: &Rc<Table>, i: usize) -> Result<Expr> {
     let n_var = p.vars.n_var;
-    let mut e = expr_from_ast(&tab.checks[i], &mut p.vars)?;
+    let mut e = expr_from_ddl_ast(&tab.checks[i], &mut p.vars)?;
     if p.vars.n_var != n_var {
         return Err(Error::Unsupported("vm: parameters in CHECK"));
     }
@@ -1059,7 +1059,7 @@ pub fn sqlite3_column_expr(p: &mut Parse, tab: &Table, i: usize) -> Result<Optio
         None => Ok(None),
         Some(d) => {
             let n_var = p.vars.n_var;
-            let e = expr_from_ast(d, &mut p.vars)?;
+            let e = expr_from_ddl_ast(d, &mut p.vars)?;
             if p.vars.n_var != n_var {
                 return Err(Error::Unsupported("vm: parameters in DEFAULT"));
             }

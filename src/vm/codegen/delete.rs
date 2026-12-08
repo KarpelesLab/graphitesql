@@ -47,7 +47,7 @@ pub fn index_self_expr(
     nc_flags: u32,
 ) -> Result<Expr> {
     let n_var = p.vars.n_var;
-    let mut x = expr_from_ast(e, &mut p.vars)?;
+    let mut x = expr_from_ddl_ast(e, &mut p.vars)?;
     if p.vars.n_var != n_var {
         return Err(Error::Unsupported("vm: parameters in an index expression"));
     }
@@ -363,22 +363,26 @@ fn check_delete_table(tab: &Table) -> Result<()> {
 
 /// `sqlite3DeleteFrom`.
 pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
-    // Subqueries area: `cmd ::= with DELETE FROM …` pushes the WITH clause
-    // for the whole statement (`sqlite3WithPush(pParse, C, 1)`).
-    if let Some(w) = super::cte::with_from_ast(p, &s.ctes)? {
-        p.sq.with_stack.push(w);
-    }
-    if !s.returning.is_empty() {
-        super::returning::sqlite3_add_returning(p, &s.returning)?;
-    }
     if !s.order_by.is_empty() || s.limit.is_some() || s.offset.is_some() {
         // A syntax error in the oracle (no SQLITE_ENABLE_UPDATE_DELETE_LIMIT).
         return Err(Error::Unsupported("vm: DELETE ... ORDER BY/LIMIT"));
     }
-    let mut p_where = match &s.where_clause {
-        Some(w) => Some(expr_from_ast(w, &mut p.vars)?),
-        None => None,
-    };
+    // The parse actions (VALUES co-routines are coded into the statement's
+    // program as the parser meets them).
+    let mut p_where = super::select::sqlite3_run_parser(p, |p| {
+        // Subqueries area: `cmd ::= with DELETE FROM …` pushes the WITH
+        // clause for the whole statement (`sqlite3WithPush(pParse, C, 1)`).
+        if let Some(w) = super::cte::with_from_ast(p, &s.ctes)? {
+            p.sq.with_stack.push(w);
+        }
+        if !s.returning.is_empty() {
+            super::returning::sqlite3_add_returning(p, &s.returning)?;
+        }
+        match &s.where_clause {
+            Some(w) => Ok(Some(expr_from_ast(w, &mut p.vars)?)),
+            None => Ok(None),
+        }
+    })?;
     // `sqlite3SrcListLookup` assigns no cursor (DDL area: a nested parse
     // starts with cursors already in use).
     let n_tab0 = p.n_tab;

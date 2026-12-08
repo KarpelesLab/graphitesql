@@ -251,6 +251,19 @@ impl Connection {
         let auto_commit = !self.in_tx && self.open_savepoints == 0;
         let vars: [Value; 0] = [];
         let last = &self.last_insert_rowid;
+        // SQL functions and `OP_TableLock` (shared cache) reach the
+        // connection through a field-wise view, as for DML.
+        let host = super::vm_route::DmlFuncHost {
+            last_insert_rowid: last,
+            changes: &self.changes,
+            total_changes: &self.total_changes,
+            rng_state: &self.rng_state,
+            case_sensitive_like: self.case_sensitive_like,
+            functions: &self.functions,
+            shared_cache: self.shared_cache.as_ref(),
+            read_uncommitted: self.read_uncommitted.get(),
+            autocommit: self.is_autocommit(),
+        };
         let main = match &mut self.backend {
             Backend::Write(w) => PagerRef::Write(w.as_mut()),
             Backend::Read(r) => PagerRef::Read(&**r),
@@ -259,13 +272,30 @@ impl Connection {
             main,
             vars: &vars,
             last_insert_rowid: last,
-            func_host: None,
+            func_host: Some(&host),
             row_changes: None,
         };
         let mut exec = VdbeExec::new(prog);
         exec.ddl.auto_commit = auto_commit;
-        while exec.step(&mut env)? == StepResult::Row {}
-        Ok(exec.ddl)
+        // A recording session sees the rows the program changes through
+        // the pre-update hook (`sqlite_stat1` maintenance, for instance).
+        if self.session.borrow().is_some() {
+            exec.hook.pre_update = Some(alloc::vec::Vec::new());
+        }
+        let r = loop {
+            match exec.step(&mut env) {
+                Ok(StepResult::Row) => {}
+                Ok(StepResult::Done) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        let pre_updates = exec.hook.pre_update.take();
+        let ddl = exec.ddl;
+        r?;
+        if let Some(calls) = pre_updates {
+            self.vm_session_record(calls);
+        }
+        Ok(ddl)
     }
 
     /// Transaction control on the VM: run the program (whose
@@ -361,7 +391,6 @@ impl Connection {
         _params: &Params,
     ) -> Option<Result<usize>> {
         if !self.use_vm()
-            || self.shared_cache.is_some()
             || !matches!(
                 stmt,
                 Statement::CreateTable(_)
@@ -378,7 +407,6 @@ impl Connection {
             ) && !is_header_pragma_write(stmt)
             || !matches!(self.backend, Backend::Write(_))
             || self.foreign_keys
-            || self.session.borrow().is_some()
         {
             return None;
         }

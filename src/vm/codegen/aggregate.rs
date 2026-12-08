@@ -144,6 +144,10 @@ pub fn expr_code_agg(p: &mut Parse, x: &Expr, target: i32) -> Result<Option<i32>
                 "misuse of aggregate: {}()",
                 x.u_token.as_deref().unwrap_or("")
             );
+            // `%#T` records the call's offset.
+            if p.z_err_msg.is_none() {
+                p.err_offset = super::resolve::error_offset_of_expr(x);
+            }
             p.error_msg(msg.clone());
             return Err(Error::Error(msg));
         }
