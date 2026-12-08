@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8](https://github.com/KarpelesLab/graphitesql/compare/v0.1.7...v0.1.8) - 2026-12-08
+
+### Added
+
+- *(exec)* add open_memory_with_page_size for embedded targets ([#28](https://github.com/KarpelesLab/graphitesql/pull/28))
+- *(engine)* 3.55 limits, defensive mode, FUNCTION authorizer, trigger target rules
+- *(cli)* sqlite3 3.55 shell parity for options and dot-commands
+- *(engine)* SQLite 3.55.0 parity for the SQL engine
+- *(cli,capi)* target SQLite 3.55.0 shell and C API
+- *(capi)* add introspection, sqlite3_value, and limit/mutex symbols
+- *(capi)* add get_table, prepare v1/16/v3, complete16, keyword introspection
+
+### Fixed
+
+- *(pager)* reject page sizes above 65536 (SQLITE_MAX_PAGE_SIZE)
+
+### Performance
+
+- *(write)* metadata cache, bulk-loaded CREATE INDEX/VACUUM, binary seeks
+- *(prepare)* speedtest1 benchmark harness, schema parse caching, AST reuse
+- *(write)* statement undo log, in-place b-tree edits, incremental index maintenance
+- *(exec)* seek inner joins, keyed IN/DISTINCT/GROUP BY, running windows, seek-narrowed scans
+
+### Testing
+
+- cover open_memory_with_page_size across every valid page size
+- *(session)* verify composite-PK and WITHOUT ROWID changesets vs oracle
+
 ## [0.1.7](https://github.com/KarpelesLab/graphitesql/compare/v0.1.6...v0.1.7) - 2026-08-25
 
 ### Added
