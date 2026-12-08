@@ -398,7 +398,7 @@ impl WritePager {
         page_size: u32,
         mode: AutoVacuum,
     ) -> Result<WritePager> {
-        if page_size < 512 || !page_size.is_power_of_two() {
+        if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
             return Err(Error::Error(format!("invalid page size {page_size}")));
         }
         // Empty auto-vacuum db: page 1 is its own largest (and only) root.
@@ -2574,7 +2574,7 @@ impl WritePager {
         let orig_pages = be32(&hdr, 16);
         let sector = be32(&hdr, 20) as u64;
         let page_size = be32(&hdr, 24) as u64;
-        if page_size < 512 || !page_size.is_power_of_two() || sector == 0 {
+        if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() || sector == 0 {
             return Ok(()); // bogus geometry: not a journal we can trust
         }
         // The first segment must carry at least one record to be hot.

@@ -89,7 +89,7 @@ impl WalReader {
             // 1 = big-endian, 0 = little-endian (per `wal.c`'s `bigEndCksum`).
             let big_endian = (magic & 1) == 1;
             let page_size = be32(&hdr, 8) as usize;
-            if page_size < 512 || !page_size.is_power_of_two() {
+            if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
                 return Err(Error::Corrupt("bad WAL page size".into()));
             }
             wal_page_size = page_size;
