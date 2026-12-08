@@ -63,6 +63,7 @@ pub const TK_UMINUS: u8 = 174;
 pub const TK_TRUTH: u8 = 175;
 pub const TK_REGISTER: u8 = 176;
 pub const TK_VECTOR: u8 = 177;
+pub const TK_SELECT_COLUMN: u8 = 178;
 pub const TK_IF_NULL_ROW: u8 = 179;
 pub const TK_ASTERISK: u8 = 180;
 pub const TK_SPAN: u8 = 181;
@@ -421,6 +422,34 @@ impl VarList {
     }
 }
 
+/// `SQLITE_MAX_FUNCTION_ARG` (`db->aLimit[SQLITE_LIMIT_FUNCTION_ARG]`).
+const SQLITE_MAX_FUNCTION_ARG: i32 = 1000;
+
+/// `sqlite3ExprFunction`: a `TK_FUNCTION` node named `name` (as written).
+pub fn expr_function(list: Option<ExprList>, name: &str, distinct: bool) -> Result<Expr> {
+    if list
+        .as_ref()
+        .is_some_and(|l| l.n_expr() > SQLITE_MAX_FUNCTION_ARG)
+    {
+        return Err(Error::Error(alloc::format!(
+            "too many arguments on function {name}"
+        )));
+    }
+    let mut e = Expr {
+        op: TK_FUNCTION,
+        i_agg: -1,
+        u_token: Some(name.to_string()),
+        x_list: list,
+        flags: EP_HasFunc,
+        ..Expr::default()
+    };
+    e.set_height_and_flags();
+    if distinct {
+        e.flags |= EP_Distinct;
+    }
+    Ok(e)
+}
+
 /// Build an [`Expr`] from an AST expression (the parse.y actions).
 pub fn expr_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
     use ast::{BinaryOp as B, Expr as A, Literal as L, UnaryOp as U};
@@ -534,8 +563,31 @@ pub fn expr_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
                 B::BitOr => TK_BITOR,
                 B::LShift => TK_LSHIFT,
                 B::RShift => TK_RSHIFT,
-                B::Like | B::Glob | B::JsonExtract | B::JsonExtractText => {
-                    return Err(unsupported("vm: LIKE/GLOB/-> operators"));
+                B::Like | B::Glob => {
+                    // `A LIKE B` (likeop): `like(B, A)` with EP_InfixFunc.
+                    let name = if matches!(op, B::Like) {
+                        "like"
+                    } else {
+                        "glob"
+                    };
+                    let mut list = ExprList::default();
+                    list.append(r);
+                    list.append(l);
+                    let mut f = expr_function(Some(list), name, false)?;
+                    f.flags |= EP_InfixFunc;
+                    return Ok(f);
+                }
+                B::JsonExtract | B::JsonExtractText => {
+                    // `A -> B` (PTR): the function `->`(A, B).
+                    let name = if matches!(op, B::JsonExtract) {
+                        "->"
+                    } else {
+                        "->>"
+                    };
+                    let mut list = ExprList::default();
+                    list.append(l);
+                    list.append(r);
+                    return expr_function(Some(list), name, false);
                 }
             };
             // binaryToUnaryIfNull: `x IS NULL` → TK_ISNULL, `x IS NOT NULL`
@@ -622,9 +674,95 @@ pub fn expr_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
             c.flags |= EP_Collate | EP_Skip;
             c
         }
-        A::Function { .. } => return Err(unsupported("vm: function calls")),
-        A::InList { .. } => return Err(unsupported("vm: IN (...)")),
-        A::RowValue(_) => return Err(unsupported("vm: row values")),
+        A::Function {
+            name,
+            distinct,
+            args,
+            star,
+            filter,
+            order_by,
+            over,
+            ..
+        } => {
+            if filter.is_some() || !order_by.is_empty() || over.is_some() {
+                return Err(unsupported("vm: FILTER / ORDER BY / OVER on a function"));
+            }
+            // `idj LP STAR RP` and `idj LP RP` both have no argument list.
+            let list = if *star || args.is_empty() {
+                None
+            } else {
+                let mut list = ExprList::default();
+                for a in args {
+                    list.append(expr_from_ast(a, vars)?);
+                }
+                Some(list)
+            };
+            expr_function(list, name, *distinct)?
+        }
+        A::InList {
+            expr,
+            list,
+            negated,
+            candidate_affinity,
+        } => {
+            if candidate_affinity.is_some() {
+                return Err(unsupported("vm: router-folded IN (SELECT)"));
+            }
+            let a = expr_from_ast(expr, vars)?;
+            let mut y = ExprList::default();
+            for it in list {
+                y.append(expr_from_ast(it, vars)?);
+            }
+            let r = if y.a.is_empty() {
+                // `expr1 IN ()` / `expr1 NOT IN ()` simplify to 0 / 1, unless
+                // expr1 contains a function (it might be an aggregate).
+                let mut pb = Expr::int(i32::from(*negated));
+                if !a.has(EP_HasFunc) {
+                    pb.op2 = 1;
+                    return Ok(pb);
+                }
+                return Ok(Expr::pexpr(
+                    if *negated { TK_OR } else { TK_AND },
+                    Some(pb),
+                    Some(a),
+                ));
+            } else if y.a.len() == 1
+                && crate::vm::codegen::expr::sqlite3_expr_is_constant(&y.a[0].p_expr)
+                && !y.a[0].p_expr.has(EP_Collate)
+                && a.op != TK_VECTOR
+            {
+                let rhs = y.a.pop().expect("one item").p_expr;
+                let rhs = Expr::pexpr(TK_UPLUS, Some(rhs), None);
+                Expr::pexpr(TK_EQ, Some(a), Some(rhs))
+            } else {
+                if a.op == TK_VECTOR {
+                    // sqlite3ExprListToValues: a VALUES subquery.
+                    return Err(unsupported("vm: row-value IN (list)"));
+                }
+                let mut e = Expr::pexpr(TK_IN, Some(a), None);
+                e.x_list = Some(y);
+                e.set_height_and_flags();
+                e
+            };
+            if *negated {
+                Expr::pexpr(TK_NOT, Some(r), None)
+            } else {
+                r
+            }
+        }
+        A::RowValue(items) => {
+            // `LP nexprlist COMMA expr RP`
+            let mut list = ExprList::default();
+            for it in items {
+                list.append(expr_from_ast(it, vars)?);
+            }
+            let mut v = Expr::pexpr(TK_VECTOR, None, None);
+            for it in &list.a {
+                v.flags |= it.p_expr.flags & EP_Propagate;
+            }
+            v.x_list = Some(list);
+            v
+        }
         A::Subquery(_) | A::Exists { .. } | A::InSelect { .. } => {
             return Err(unsupported("vm: subqueries"));
         }

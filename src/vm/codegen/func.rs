@@ -1,0 +1,431 @@
+//! The SQL function catalogue: `FuncDef` lookup (callback.c
+//! `sqlite3FindFunction` / `matchQuality`) over the built-in function table
+//! (func.c `sqlite3RegisterBuiltinFunctions`, date.c
+//! `sqlite3RegisterDateTimeFunctions`, json.c `sqlite3RegisterJsonFunctions`,
+//! window.c `sqlite3WindowFunctions`).
+//!
+//! Each entry reproduces the C table's `nArg`, `funcFlags` (the
+//! `FUNCTION`/`VFUNCTION`/`INLINE_FUNC`/… macros of sqliteInt.h) and
+//! `pUserData`, so constant factoring, `OP_CollSeq`, the `OP_Column` p5
+//! hints and the `P4_FUNCCTX` listing (`name(nArg)`) come out exactly as in
+//! SQLite. Function *bodies* are graphitesql's existing implementations
+//! (`crate::exec::func`), called by `vdbe::exec_func`.
+//!
+//! The application-defined functions of the `sqlite3` shell that graphitesql
+//! provides as built-ins (`regexp`, `sha3`, `decimal`, …) are listed with the
+//! `nArg` and flags the shell registers them with (`sqlite3_create_function`:
+//! `SQLITE_DETERMINISTIC` is `SQLITE_FUNC_CONSTANT`, a function not tagged
+//! `SQLITE_INNOCUOUS` gets `SQLITE_FUNC_UNSAFE`); like any application
+//! function they are searched before the built-in table.
+
+use crate::vm::schema::FuncDef;
+use alloc::rc::Rc;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+
+/// `SQLITE_UTF8`.
+pub const SQLITE_UTF8: u32 = 1;
+/// `SQLITE_FUNC_ENCMASK`.
+pub const SQLITE_FUNC_ENCMASK: u32 = 0x0003;
+/// `SQLITE_FUNC_LIKE`: candidate for the LIKE optimization.
+pub const SQLITE_FUNC_LIKE: u32 = 0x0004;
+/// `SQLITE_FUNC_CASE`: case-sensitive LIKE-type function.
+pub const SQLITE_FUNC_CASE: u32 = 0x0008;
+/// `SQLITE_FUNC_EPHEM`.
+pub const SQLITE_FUNC_EPHEM: u32 = 0x0010;
+/// `SQLITE_FUNC_NEEDCOLL`: `sqlite3GetFuncCollSeq()` might be called.
+pub const SQLITE_FUNC_NEEDCOLL: u32 = 0x0020;
+/// `SQLITE_FUNC_LENGTH`: built-in `length()`.
+pub const SQLITE_FUNC_LENGTH: u32 = 0x0040;
+/// `SQLITE_FUNC_TYPEOF`: built-in `typeof()`.
+pub const SQLITE_FUNC_TYPEOF: u32 = 0x0080;
+/// `SQLITE_FUNC_BYTELEN`: built-in `octet_length()`.
+pub const SQLITE_FUNC_BYTELEN: u32 = 0x00c0;
+/// `SQLITE_FUNC_COUNT`: built-in `count(*)`.
+pub const SQLITE_FUNC_COUNT: u32 = 0x0100;
+/// `SQLITE_FUNC_UNLIKELY`: `unlikely()`/`likely()`/`likelihood()`.
+pub const SQLITE_FUNC_UNLIKELY: u32 = 0x0400;
+/// `SQLITE_FUNC_CONSTANT` (== `SQLITE_DETERMINISTIC`).
+pub const SQLITE_FUNC_CONSTANT: u32 = 0x0800;
+/// `SQLITE_FUNC_MINMAX`.
+pub const SQLITE_FUNC_MINMAX: u32 = 0x1000;
+/// `SQLITE_FUNC_SLOCHNG`: constant for the duration of one statement.
+pub const SQLITE_FUNC_SLOCHNG: u32 = 0x2000;
+/// `SQLITE_FUNC_TEST`.
+pub const SQLITE_FUNC_TEST: u32 = 0x4000;
+/// `SQLITE_FUNC_RUNONLY`.
+pub const SQLITE_FUNC_RUNONLY: u32 = 0x8000;
+/// `SQLITE_FUNC_WINDOW`: built-in window-only function.
+pub const SQLITE_FUNC_WINDOW: u32 = 0x0001_0000;
+/// `SQLITE_FUNC_INTERNAL`.
+pub const SQLITE_FUNC_INTERNAL: u32 = 0x0004_0000;
+/// `SQLITE_FUNC_DIRECT` (== `SQLITE_DIRECTONLY`).
+pub const SQLITE_FUNC_DIRECT: u32 = 0x0008_0000;
+/// `SQLITE_SUBTYPE`.
+pub const SQLITE_SUBTYPE: u32 = 0x0010_0000;
+/// `SQLITE_FUNC_UNSAFE` (== `SQLITE_INNOCUOUS`, inverted on registration).
+pub const SQLITE_FUNC_UNSAFE: u32 = 0x0020_0000;
+/// `SQLITE_FUNC_INLINE`.
+pub const SQLITE_FUNC_INLINE: u32 = 0x0040_0000;
+/// `SQLITE_FUNC_BUILTIN`.
+pub const SQLITE_FUNC_BUILTIN: u32 = 0x0080_0000;
+/// `SQLITE_RESULT_SUBTYPE`.
+pub const SQLITE_RESULT_SUBTYPE: u32 = 0x0100_0000;
+/// `SQLITE_FUNC_ANYORDER`.
+pub const SQLITE_FUNC_ANYORDER: u32 = 0x0800_0000;
+/// `SQLITE_INNOCUOUS` (passed raw by the built-in table's `WAGGREGATE`).
+pub const SQLITE_INNOCUOUS: u32 = 0x0020_0000;
+/// `SQLITE_SELFORDER1`.
+pub const SQLITE_SELFORDER1: u32 = 0x0200_0000;
+
+/// `INLINEFUNC_coalesce`.
+pub const INLINEFUNC_coalesce: i32 = 0;
+/// `INLINEFUNC_implies_nonnull_row`.
+pub const INLINEFUNC_implies_nonnull_row: i32 = 1;
+/// `INLINEFUNC_expr_implies_expr`.
+pub const INLINEFUNC_expr_implies_expr: i32 = 2;
+/// `INLINEFUNC_expr_compare`.
+pub const INLINEFUNC_expr_compare: i32 = 3;
+/// `INLINEFUNC_affinity`.
+pub const INLINEFUNC_affinity: i32 = 4;
+/// `INLINEFUNC_iif`.
+pub const INLINEFUNC_iif: i32 = 5;
+/// `INLINEFUNC_sqlite_offset`.
+pub const INLINEFUNC_sqlite_offset: i32 = 6;
+/// `INLINEFUNC_unlikely` (the default case).
+pub const INLINEFUNC_unlikely: i32 = 99;
+
+/// `FUNC_PERFECT_MATCH`.
+const FUNC_PERFECT_MATCH: i32 = 6;
+
+/// Kind of a table entry: which callbacks the C `FuncDef` has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum K {
+    /// `xSFunc` only: a scalar function.
+    Scalar,
+    /// `xFinalize` + `xValue` + `xInverse`: an aggregate usable as a window
+    /// function.
+    WAgg,
+}
+
+/// One built-in table entry: name, `nArg`, `funcFlags`, `pUserData`, kind.
+type Entry = (&'static str, i16, u32, i32, K);
+
+const B: u32 = SQLITE_FUNC_BUILTIN | SQLITE_UTF8;
+/// `FUNCTION(zName, nArg, iArg, bNC, xFunc)`.
+const FUNCTION: u32 = B | SQLITE_FUNC_CONSTANT;
+/// `VFUNCTION`: volatile (not constant).
+const VFUNCTION: u32 = B;
+/// `SFUNCTION`: direct-only and unsafe.
+const SFUNCTION: u32 = B | SQLITE_FUNC_DIRECT | SQLITE_FUNC_UNSAFE;
+/// `DFUNCTION`: slow-changing.
+const DFUNCTION: u32 = B | SQLITE_FUNC_SLOCHNG;
+/// `PURE_DATE`.
+const PURE_DATE: u32 = B | SQLITE_FUNC_SLOCHNG | SQLITE_FUNC_CONSTANT;
+/// `INLINE_FUNC`.
+const INLINE: u32 = B | SQLITE_FUNC_INLINE | SQLITE_FUNC_CONSTANT;
+/// `TEST_FUNC`.
+const TEST: u32 = INLINE | SQLITE_FUNC_INTERNAL | SQLITE_FUNC_TEST;
+/// `MFUNCTION`.
+const MFUNCTION: u32 = FUNCTION;
+/// `LIKEFUNC`.
+const LIKEFUNC: u32 = FUNCTION;
+/// `WAGGREGATE` / `AGGREGATE`.
+const WAGG: u32 = B;
+/// `WINDOWFUNC*` (window.c): `SQLITE_FUNC_BUILTIN|SQLITE_UTF8|SQLITE_FUNC_WINDOW`.
+const WINF: u32 = B | SQLITE_FUNC_WINDOW;
+/// `JFUNCTION(zName, nArg, bUseCache, bWS, bRS, bJsonB, iArg, xFunc)`.
+const fn jf(cache: bool, ws: bool, rs: bool) -> u32 {
+    B | SQLITE_FUNC_CONSTANT
+        | if cache { SQLITE_FUNC_RUNONLY } else { 0 }
+        | if rs { SQLITE_SUBTYPE } else { 0 }
+        | if ws { SQLITE_RESULT_SUBTYPE } else { 0 }
+}
+/// `JSON_BLOB` (json.c).
+const JSON_BLOB: i32 = 0x08;
+/// `JSON_JSON`.
+const JSON_JSON: i32 = 0x01;
+/// `JSON_SQL`.
+const JSON_SQL: i32 = 0x02;
+/// `JSON_ISSET`.
+const JSON_ISSET: i32 = 0x04;
+/// `JSON_AINS`.
+const JSON_AINS: i32 = 0x10;
+const NC: u32 = SQLITE_FUNC_NEEDCOLL;
+
+use K::*;
+
+/// The built-in functions (`sqlite3BuiltinFunctions`), in registration order.
+#[rustfmt::skip]
+static BUILTINS: &[Entry] = &[
+    // func.c aBuiltinFunc[]
+    ("implies_nonnull_row", 2, TEST, INLINEFUNC_implies_nonnull_row, Scalar),
+    ("expr_compare", 2, TEST, INLINEFUNC_expr_compare, Scalar),
+    ("expr_implies_expr", 2, TEST, INLINEFUNC_expr_implies_expr, Scalar),
+    ("affinity", 1, TEST, INLINEFUNC_affinity, Scalar),
+    ("load_extension", 1, SFUNCTION, 0, Scalar),
+    ("load_extension", 2, SFUNCTION, 0, Scalar),
+    ("sqlite_compileoption_used", 1, DFUNCTION, 0, Scalar),
+    ("sqlite_compileoption_get", 1, DFUNCTION, 0, Scalar),
+    ("unlikely", 1, INLINE | SQLITE_FUNC_UNLIKELY, INLINEFUNC_unlikely, Scalar),
+    ("likelihood", 2, INLINE | SQLITE_FUNC_UNLIKELY, INLINEFUNC_unlikely, Scalar),
+    ("likely", 1, INLINE | SQLITE_FUNC_UNLIKELY, INLINEFUNC_unlikely, Scalar),
+    ("sqlite_offset", 1, INLINE, INLINEFUNC_sqlite_offset, Scalar),
+    ("ltrim", 1, FUNCTION, 1, Scalar),
+    ("ltrim", 2, FUNCTION, 1, Scalar),
+    ("rtrim", 1, FUNCTION, 2, Scalar),
+    ("rtrim", 2, FUNCTION, 2, Scalar),
+    ("trim", 1, FUNCTION, 3, Scalar),
+    ("trim", 2, FUNCTION, 3, Scalar),
+    ("min", -3, FUNCTION | NC, 0, Scalar),
+    ("min", 1, WAGG | NC | SQLITE_FUNC_MINMAX | SQLITE_FUNC_ANYORDER, 0, WAgg),
+    ("max", -3, FUNCTION | NC, 1, Scalar),
+    ("max", 1, WAGG | NC | SQLITE_FUNC_MINMAX | SQLITE_FUNC_ANYORDER, 1, WAgg),
+    ("typeof", 1, FUNCTION | SQLITE_FUNC_TYPEOF, 0, Scalar),
+    ("subtype", 1, FUNCTION | SQLITE_FUNC_TYPEOF | SQLITE_SUBTYPE, 0, Scalar),
+    ("length", 1, FUNCTION | SQLITE_FUNC_LENGTH, 0, Scalar),
+    ("octet_length", 1, FUNCTION | SQLITE_FUNC_BYTELEN, 0, Scalar),
+    ("instr", 2, FUNCTION, 0, Scalar),
+    ("printf", -1, FUNCTION, 0, Scalar),
+    ("format", -1, FUNCTION, 0, Scalar),
+    ("unicode", 1, FUNCTION, 0, Scalar),
+    ("char", -1, FUNCTION, 0, Scalar),
+    ("abs", 1, FUNCTION, 0, Scalar),
+    ("round", 1, FUNCTION, 0, Scalar),
+    ("round", 2, FUNCTION, 0, Scalar),
+    ("upper", 1, FUNCTION, 0, Scalar),
+    ("lower", 1, FUNCTION, 0, Scalar),
+    ("hex", 1, FUNCTION, 0, Scalar),
+    ("unhex", 1, FUNCTION, 0, Scalar),
+    ("unhex", 2, FUNCTION, 0, Scalar),
+    ("concat", -3, FUNCTION, 0, Scalar),
+    ("concat_ws", -4, FUNCTION, 0, Scalar),
+    ("ifnull", 2, INLINE, INLINEFUNC_coalesce, Scalar),
+    ("random", 0, VFUNCTION, 0, Scalar),
+    ("randomblob", 1, VFUNCTION, 0, Scalar),
+    ("nullif", 2, FUNCTION | NC, 0, Scalar),
+    ("sqlite_version", 0, DFUNCTION, 0, Scalar),
+    ("sqlite_source_id", 0, DFUNCTION, 0, Scalar),
+    ("sqlite_log", 2, SFUNCTION, 0, Scalar),
+    ("unistr", 1, FUNCTION, 0, Scalar),
+    ("quote", 1, FUNCTION, 0, Scalar),
+    ("unistr_quote", 1, FUNCTION, 1, Scalar),
+    ("last_insert_rowid", 0, VFUNCTION, 0, Scalar),
+    ("changes", 0, VFUNCTION, 0, Scalar),
+    ("total_changes", 0, VFUNCTION, 0, Scalar),
+    ("replace", 3, FUNCTION, 0, Scalar),
+    ("zeroblob", 1, FUNCTION, 0, Scalar),
+    ("substr", 2, FUNCTION, 0, Scalar),
+    ("substr", 3, FUNCTION, 0, Scalar),
+    ("substring", 2, FUNCTION, 0, Scalar),
+    ("substring", 3, FUNCTION, 0, Scalar),
+    ("sum", 1, WAGG, 0, WAgg),
+    ("total", 1, WAGG, 0, WAgg),
+    ("avg", 1, WAGG, 0, WAgg),
+    ("count", 0, WAGG | SQLITE_FUNC_COUNT | SQLITE_FUNC_ANYORDER, 0, WAgg),
+    ("count", 1, WAGG | SQLITE_FUNC_ANYORDER, 0, WAgg),
+    ("group_concat", 1, WAGG, 0, WAgg),
+    ("group_concat", 2, WAGG, 0, WAgg),
+    ("string_agg", 2, WAGG, 0, WAgg),
+    ("median", 1, WAGG | SQLITE_INNOCUOUS | SQLITE_SELFORDER1, 0, WAgg),
+    ("percentile", 2, WAGG | SQLITE_INNOCUOUS | SQLITE_SELFORDER1, 0x2, WAgg),
+    ("percentile_cont", 2, WAGG | SQLITE_INNOCUOUS | SQLITE_SELFORDER1, 0, WAgg),
+    ("percentile_disc", 2, WAGG | SQLITE_INNOCUOUS | SQLITE_SELFORDER1, 0x1, WAgg),
+    ("glob", 2, LIKEFUNC | SQLITE_FUNC_LIKE | SQLITE_FUNC_CASE, 0, Scalar),
+    ("like", 2, LIKEFUNC | SQLITE_FUNC_LIKE, 0, Scalar),
+    ("like", 3, LIKEFUNC | SQLITE_FUNC_LIKE, 0, Scalar),
+    ("unknown", -1, FUNCTION, 0, Scalar),
+    ("ceil", 1, MFUNCTION, 0, Scalar),
+    ("ceiling", 1, MFUNCTION, 0, Scalar),
+    ("floor", 1, MFUNCTION, 0, Scalar),
+    ("trunc", 1, MFUNCTION, 0, Scalar),
+    ("ln", 1, FUNCTION, 0, Scalar),
+    ("log", 1, FUNCTION, 1, Scalar),
+    ("log10", 1, FUNCTION, 1, Scalar),
+    ("log2", 1, FUNCTION, 2, Scalar),
+    ("log", 2, FUNCTION, 0, Scalar),
+    ("exp", 1, MFUNCTION, 0, Scalar),
+    ("pow", 2, MFUNCTION, 0, Scalar),
+    ("power", 2, MFUNCTION, 0, Scalar),
+    ("mod", 2, MFUNCTION, 0, Scalar),
+    ("acos", 1, MFUNCTION, 0, Scalar),
+    ("asin", 1, MFUNCTION, 0, Scalar),
+    ("atan", 1, MFUNCTION, 0, Scalar),
+    ("atan2", 2, MFUNCTION, 0, Scalar),
+    ("cos", 1, MFUNCTION, 0, Scalar),
+    ("sin", 1, MFUNCTION, 0, Scalar),
+    ("tan", 1, MFUNCTION, 0, Scalar),
+    ("cosh", 1, MFUNCTION, 0, Scalar),
+    ("sinh", 1, MFUNCTION, 0, Scalar),
+    ("tanh", 1, MFUNCTION, 0, Scalar),
+    ("acosh", 1, MFUNCTION, 0, Scalar),
+    ("asinh", 1, MFUNCTION, 0, Scalar),
+    ("atanh", 1, MFUNCTION, 0, Scalar),
+    ("sqrt", 1, MFUNCTION, 0, Scalar),
+    ("radians", 1, MFUNCTION, 0, Scalar),
+    ("degrees", 1, MFUNCTION, 0, Scalar),
+    ("pi", 0, MFUNCTION, 0, Scalar),
+    ("sign", 1, FUNCTION, 0, Scalar),
+    ("coalesce", -4, INLINE, INLINEFUNC_coalesce, Scalar),
+    ("iif", -4, INLINE, INLINEFUNC_iif, Scalar),
+    ("if", -4, INLINE, INLINEFUNC_iif, Scalar),
+    // window.c aWindowFuncs[]
+    ("row_number", 0, WINF, 0, WAgg),
+    ("dense_rank", 0, WINF, 0, WAgg),
+    ("rank", 0, WINF, 0, WAgg),
+    ("percent_rank", 0, WINF, 0, WAgg),
+    ("cume_dist", 0, WINF, 0, WAgg),
+    ("ntile", 1, WINF, 0, WAgg),
+    ("last_value", 1, WINF, 0, WAgg),
+    ("nth_value", 2, WINF, 0, WAgg),
+    ("first_value", 1, WINF, 0, WAgg),
+    ("lead", 1, WINF, 0, WAgg),
+    ("lead", 2, WINF, 0, WAgg),
+    ("lead", 3, WINF, 0, WAgg),
+    ("lag", 1, WINF, 0, WAgg),
+    ("lag", 2, WINF, 0, WAgg),
+    ("lag", 3, WINF, 0, WAgg),
+    // date.c aDateTimeFuncs[]
+    ("julianday", -1, PURE_DATE, 0, Scalar),
+    ("unixepoch", -1, PURE_DATE, 0, Scalar),
+    ("date", -1, PURE_DATE, 0, Scalar),
+    ("time", -1, PURE_DATE, 0, Scalar),
+    ("datetime", -1, PURE_DATE, 0, Scalar),
+    ("strftime", -1, PURE_DATE, 0, Scalar),
+    ("timediff", 2, PURE_DATE, 0, Scalar),
+    ("current_time", 0, DFUNCTION, 0, Scalar),
+    ("current_timestamp", 0, DFUNCTION, 0, Scalar),
+    ("current_date", 0, DFUNCTION, 0, Scalar),
+    // json.c aJsonFunc[]
+    ("json", 1, jf(true, true, false), 0, Scalar),
+    ("jsonb", 1, jf(true, false, false), JSON_BLOB, Scalar),
+    ("json_array", -1, jf(false, true, true), 0, Scalar),
+    ("jsonb_array", -1, jf(false, true, true), JSON_BLOB, Scalar),
+    ("json_array_insert", -1, jf(true, true, true), JSON_AINS, Scalar),
+    ("jsonb_array_insert", -1, jf(true, false, true), JSON_AINS | JSON_BLOB, Scalar),
+    ("json_array_length", 1, jf(true, false, false), 0, Scalar),
+    ("json_array_length", 2, jf(true, false, false), 0, Scalar),
+    ("json_error_position", 1, jf(true, false, false), 0, Scalar),
+    ("json_extract", -1, jf(true, true, false), 0, Scalar),
+    ("jsonb_extract", -1, jf(true, false, false), JSON_BLOB, Scalar),
+    ("->", 2, jf(true, true, false), JSON_JSON, Scalar),
+    ("->>", 2, jf(true, false, false), JSON_SQL, Scalar),
+    ("json_insert", -1, jf(true, true, true), 0, Scalar),
+    ("jsonb_insert", -1, jf(true, false, true), JSON_BLOB, Scalar),
+    ("json_object", -1, jf(false, true, true), 0, Scalar),
+    ("jsonb_object", -1, jf(false, true, true), JSON_BLOB, Scalar),
+    ("json_patch", 2, jf(true, true, false), 0, Scalar),
+    ("jsonb_patch", 2, jf(true, false, false), JSON_BLOB, Scalar),
+    ("json_pretty", 1, jf(true, false, false), 0, Scalar),
+    ("json_pretty", 2, jf(true, false, false), 0, Scalar),
+    ("json_quote", 1, jf(false, true, true), 0, Scalar),
+    ("json_remove", -1, jf(true, true, false), 0, Scalar),
+    ("jsonb_remove", -1, jf(true, false, false), JSON_BLOB, Scalar),
+    ("json_replace", -1, jf(true, true, true), 0, Scalar),
+    ("jsonb_replace", -1, jf(true, false, true), JSON_BLOB, Scalar),
+    ("json_set", -1, jf(true, true, true), JSON_ISSET, Scalar),
+    ("jsonb_set", -1, jf(true, false, true), JSON_ISSET | JSON_BLOB, Scalar),
+    ("json_type", 1, jf(true, false, false), 0, Scalar),
+    ("json_type", 2, jf(true, false, false), 0, Scalar),
+    ("json_valid", 1, jf(true, false, false), 0, Scalar),
+    ("json_valid", 2, jf(true, false, false), 0, Scalar),
+    ("json_group_array", 1, WAGG | SQLITE_SUBTYPE | SQLITE_RESULT_SUBTYPE | SQLITE_FUNC_CONSTANT, 0, WAgg),
+    ("jsonb_group_array", 1, WAGG | SQLITE_SUBTYPE | SQLITE_RESULT_SUBTYPE | SQLITE_FUNC_CONSTANT, JSON_BLOB, WAgg),
+    ("json_group_object", 2, WAGG | SQLITE_SUBTYPE | SQLITE_RESULT_SUBTYPE | SQLITE_FUNC_CONSTANT, 0, WAgg),
+    ("jsonb_group_object", 2, WAGG | SQLITE_SUBTYPE | SQLITE_RESULT_SUBTYPE | SQLITE_FUNC_CONSTANT, JSON_BLOB, WAgg),
+];
+
+/// `sqlite3_create_function` flags of an application function: `UTF8`, plus
+/// `SQLITE_FUNC_UNSAFE` unless innocuous.
+const fn app(det: bool, innocuous: bool) -> u32 {
+    SQLITE_UTF8
+        | if det { SQLITE_FUNC_CONSTANT } else { 0 }
+        | if innocuous { 0 } else { SQLITE_FUNC_UNSAFE }
+}
+
+/// The `sqlite3` shell's application functions that graphitesql provides as
+/// built-ins (`db->aFunc`, searched first), with the shell's registration.
+#[rustfmt::skip]
+static APP_FUNCS: &[Entry] = &[
+    ("regexp", 2, app(true, true), 0, Scalar),
+    ("base64", 1, app(true, true) | SQLITE_FUNC_DIRECT, 0, Scalar),
+    ("base85", 1, app(true, true) | SQLITE_FUNC_DIRECT, 0, Scalar),
+    ("decimal", 1, app(true, true), 0, Scalar),
+    ("decimal", 2, app(true, true), 0, Scalar),
+    ("decimal_add", 2, app(true, true), 0, Scalar),
+    ("decimal_cmp", 2, app(true, true), 0, Scalar),
+    ("decimal_exp", 1, app(true, true), 0, Scalar),
+    ("decimal_exp", 2, app(true, true), 0, Scalar),
+    ("decimal_mul", 2, app(true, true), 0, Scalar),
+    ("decimal_pow2", 1, app(true, true), 0, Scalar),
+    ("decimal_sub", 2, app(true, true), 0, Scalar),
+    ("decimal_sum", 1, app(true, true), 0, WAgg),
+    ("ieee754", 1, app(false, true), 0, Scalar),
+    ("ieee754", 2, app(false, true), 0, Scalar),
+    ("ieee754_exponent", 1, app(false, true), 0, Scalar),
+    ("ieee754_from_blob", 1, app(false, true), 0, Scalar),
+    ("ieee754_inc", 2, app(false, true), 0, Scalar),
+    ("ieee754_mantissa", 1, app(false, true), 0, Scalar),
+    ("ieee754_to_blob", 1, app(false, true), 0, Scalar),
+    ("sha1", 1, app(true, true), 0, Scalar),
+    ("sha3", 1, app(true, true), 0, Scalar),
+    ("sha3", 2, app(true, true), 0, Scalar),
+];
+
+/// `matchQuality`: how well `(n_arg_def, flags)` matches a call with `n_arg`
+/// arguments (`-2` = any, existence check). 0 = no match.
+fn match_quality(def_n_arg: i16, flags: u32, has_sfunc: bool, n_arg: i32) -> i32 {
+    let p_n_arg = def_n_arg as i32;
+    if p_n_arg != n_arg {
+        if n_arg == -2 {
+            return if has_sfunc { FUNC_PERFECT_MATCH } else { 0 };
+        }
+        if p_n_arg >= 0 {
+            return 0;
+        }
+        // -3: one or more arguments; -4: two or more.
+        if p_n_arg < -2 && n_arg < -2 - p_n_arg {
+            return 0;
+        }
+    }
+    let mut m = if p_n_arg == n_arg { 4 } else { 1 };
+    if SQLITE_UTF8 == flags & SQLITE_FUNC_ENCMASK {
+        m += 2;
+    }
+    m
+}
+
+fn best_in(table: &'static [Entry], z_name: &str, n_arg: i32) -> Option<&'static Entry> {
+    let mut best: Option<&'static Entry> = None;
+    let mut best_score = 0;
+    for e in table.iter().filter(|e| e.0.eq_ignore_ascii_case(z_name)) {
+        // Every table entry has an xSFunc (aggregates use it as xStep).
+        let score = match_quality(e.1, e.2, true, n_arg);
+        if score > best_score {
+            best = Some(e);
+            best_score = score;
+        }
+    }
+    best
+}
+
+/// `sqlite3FindFunction(db, zName, nArg, SQLITE_UTF8, 0)`: the function
+/// definition that best matches a call of `z_name` with `n_arg` arguments
+/// (`-2`: any definition of that name), or `None`. Application functions
+/// (`APP_FUNCS`) are searched before the built-ins.
+pub fn sqlite3_find_function(z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
+    let e = best_in(APP_FUNCS, z_name, n_arg).or_else(|| best_in(BUILTINS, z_name, n_arg))?;
+    Some(Rc::new(FuncDef {
+        name: e.0.to_string(),
+        n_arg: e.1,
+        func_flags: e.2,
+        i_arg: e.3,
+        x_finalize: e.4 != Scalar,
+        x_value: e.4 == WAgg,
+    }))
+}
+
+/// Every built-in name (for diagnostics and tests).
+pub fn builtin_names() -> Vec<&'static str> {
+    BUILTINS.iter().chain(APP_FUNCS).map(|e| e.0).collect()
+}

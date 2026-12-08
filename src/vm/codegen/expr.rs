@@ -35,11 +35,12 @@ pub fn sqlite3_expr_skip_collate(mut e: &Expr) -> &Expr {
     e
 }
 
-/// `sqlite3ExprSkipCollateAndLikely` (no `likely()` yet: functions are not
-/// ported).
+/// `sqlite3ExprSkipCollateAndLikely`.
 pub fn sqlite3_expr_skip_collate_and_likely(mut e: &Expr) -> &Expr {
     while e.has(EP_Skip | EP_Unlikely) {
-        if e.op == TK_COLLATE {
+        if e.has(EP_Unlikely) {
+            e = &e.x_list.as_ref().expect("likely() argument").a[0].p_expr;
+        } else if e.op == TK_COLLATE {
             e = e.left();
         } else {
             break;
@@ -238,9 +239,45 @@ fn code_compare(
     Ok(addr)
 }
 
-/// `sqlite3ExprIsVector` (vectors are not ported: always false).
+/// `sqlite3ExprIsVector`.
 pub fn sqlite3_expr_is_vector(e: &Expr) -> bool {
-    e.op == TK_VECTOR
+    sqlite3_expr_vector_size(e) > 1
+}
+
+/// `sqlite3ExprVectorSize`.
+pub fn sqlite3_expr_vector_size(e: &Expr) -> i32 {
+    let mut op = e.op;
+    if op == TK_REGISTER {
+        op = e.op2;
+    }
+    if op == TK_VECTOR {
+        e.x_list.as_ref().map_or(0, |l| l.n_expr())
+    } else if op == TK_SELECT {
+        e.x_select.as_ref().map_or(1, |s| s.p_e_list.n_expr())
+    } else {
+        1
+    }
+}
+
+/// `sqlite3VectorFieldSubexpr`.
+pub fn sqlite3_vector_field_subexpr(v: &Expr, i: usize) -> &Expr {
+    if sqlite3_expr_is_vector(v) {
+        if v.op == TK_SELECT || v.op2 == TK_SELECT {
+            &v.x_select.as_ref().expect("select").p_e_list.a[i].p_expr
+        } else {
+            &v.x_list.as_ref().expect("vector list").a[i].p_expr
+        }
+    } else {
+        v
+    }
+}
+
+/// `sqlite3VectorFieldCollExpr`.
+pub fn sqlite3_vector_field_coll_expr(v: &Expr, i: usize) -> &Expr {
+    if v.op == TK_SELECT {
+        return v;
+    }
+    sqlite3_vector_field_subexpr(v, i)
 }
 
 /// `exprNodeIsConstant` walk for `eCode` 1 (`sqlite3ExprIsConstant`) and 2
@@ -250,7 +287,41 @@ fn expr_is_const(e: &Expr, e_code: u8) -> bool {
         return false;
     }
     match e.op {
-        TK_FUNCTION => return false,
+        TK_FUNCTION => {
+            if e.has(EP_WinFunc) {
+                return false;
+            }
+            if !e.has(EP_ConstFunc) {
+                // exprNodeIsConstantFunction: constant if every argument is
+                // and the function is SQLITE_FUNC_CONSTANT or _SLOCHNG.
+                let n = match &e.x_list {
+                    Some(list) if !e.has(EP_TokenOnly) => {
+                        if !list.a.iter().all(|it| expr_is_const(&it.p_expr, e_code)) {
+                            return false;
+                        }
+                        list.n_expr()
+                    }
+                    _ => 0,
+                };
+                let name = e.u_token.as_deref().unwrap_or("");
+                return super::func::sqlite3_find_function(name, n).is_some_and(|d| {
+                    !d.x_finalize
+                        && d.func_flags
+                            & (super::func::SQLITE_FUNC_CONSTANT | super::func::SQLITE_FUNC_SLOCHNG)
+                            != 0
+                });
+            }
+        }
+        TK_ID
+            if e.p_left.is_none()
+                && !e.has(EP_IntValue | EP_DblQuoted)
+                && e.u_token.as_deref().is_some_and(|z| {
+                    z.eq_ignore_ascii_case("true") || z.eq_ignore_ascii_case("false")
+                }) =>
+        {
+            // sqlite3ExprIdToTrueFalse: prune.
+            return true;
+        }
         TK_ID | TK_COLUMN | TK_AGG_FUNCTION | TK_AGG_COLUMN => {
             if e.has(EP_FixedCol) && e_code != 2 {
                 // fall through to children
@@ -334,6 +405,17 @@ pub fn sqlite3_expr_compare(a: Option<&Expr>, b: Option<&Expr>, i_tab: i32) -> i
             }
         }
         TK_COLUMN | TK_AGG_COLUMN => {}
+        TK_FUNCTION | TK_AGG_FUNCTION => {
+            if !a
+                .u_token
+                .as_deref()
+                .unwrap_or("")
+                .eq_ignore_ascii_case(b.u_token.as_deref().unwrap_or(""))
+                || a.has(EP_WinFunc) != b.has(EP_WinFunc)
+            {
+                return 2;
+            }
+        }
         _ => {
             if a.u_token.is_some() && b.u_token.is_some() && a.u_token != b.u_token {
                 return 2;
@@ -707,7 +789,8 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
                 };
                 let left = x.left();
                 if sqlite3_expr_is_vector(left) {
-                    return Err(Error::Unsupported("vm: vector comparison"));
+                    code_vector_compare(p, x, target, op, p5)?;
+                    return Ok(in_reg);
                 }
                 if x.has(EP_Subquery) && p5 != SQLITE_NULLEQ {
                     return Err(Error::Unsupported("vm: subquery operands"));
@@ -797,6 +880,30 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
                 p.v.add_op2(OP_Null, 0, target);
                 return Ok(target);
             }
+            TK_FUNCTION => return expr_code_function(p, x, target),
+            TK_AGG_FUNCTION | TK_AGG_COLUMN => {
+                return Err(Error::Unsupported("vm: aggregate functions"));
+            }
+            TK_IN => {
+                let dest_if_false = p.make_label();
+                let dest_if_null = p.make_label();
+                p.v.add_op2(OP_Null, 0, target);
+                sqlite3_expr_code_in(p, x, dest_if_false, dest_if_null)?;
+                p.v.add_op2(OP_Integer, 1, target);
+                p.resolve_label(dest_if_false);
+                p.v.add_op2(OP_AddImm, target, 0);
+                p.resolve_label(dest_if_null);
+                return Ok(target);
+            }
+            TK_VECTOR => {
+                let msg = alloc::string::String::from("row value misused");
+                p.error_msg(msg.clone());
+                return Err(Error::Error(msg));
+            }
+            TK_SELECT | TK_EXISTS | TK_SELECT_COLUMN => {
+                return Err(Error::Unsupported("vm: subqueries"));
+            }
+            TK_RAISE => return Err(Error::Unsupported("vm: RAISE (trigger programs)")),
             _ => return Err(Error::Unsupported("vm: expression form not ported")),
         }
         p.release_temp_reg(reg_free1);
@@ -852,12 +959,641 @@ fn expr_code_case(p: &mut Parse, x: &Expr, target: i32) -> Result<()> {
     Ok(())
 }
 
-/// `exprCodeVector` (scalars only).
+/// `exprCodeVector`: code a scalar or vector; returns the first register.
 fn expr_code_vector(p: &mut Parse, e: &Expr, pi_freeable: &mut i32) -> Result<i32> {
-    if sqlite3_expr_is_vector(e) {
-        return Err(Error::Unsupported("vm: vectors"));
+    let n_result = sqlite3_expr_vector_size(e);
+    if n_result == 1 {
+        return sqlite3_expr_code_temp(p, e, pi_freeable);
     }
-    sqlite3_expr_code_temp(p, e, pi_freeable)
+    *pi_freeable = 0;
+    if e.op == TK_SELECT {
+        return Err(Error::Unsupported("vm: subqueries"));
+    }
+    let i_result = p.n_mem + 1;
+    p.n_mem += n_result;
+    let list = e.x_list.as_ref().expect("vector list");
+    for (i, it) in list.a.iter().enumerate() {
+        sqlite3_expr_code_factorable(p, &it.p_expr, i as i32 + i_result)?;
+    }
+    Ok(i_result)
+}
+
+/// `exprVectorRegister`: the register holding field `i_field` of the vector
+/// `v` (coding it if `v` is a `TK_VECTOR`), and the field's expression.
+fn expr_vector_register<'e>(
+    p: &mut Parse,
+    v: &'e Expr,
+    i_field: usize,
+    p_reg_free: &mut i32,
+) -> Result<(i32, &'e Expr)> {
+    let op = v.op;
+    if op == TK_REGISTER {
+        if v.op2 == TK_SELECT {
+            return Err(Error::Unsupported("vm: subqueries"));
+        }
+        return Ok((
+            v.i_table + i_field as i32,
+            sqlite3_vector_field_subexpr(v, i_field),
+        ));
+    }
+    if op == TK_SELECT {
+        return Err(Error::Unsupported("vm: subqueries"));
+    }
+    if op == TK_VECTOR {
+        let e = &v.x_list.as_ref().expect("vector list").a[i_field].p_expr;
+        let r = sqlite3_expr_code_temp(p, e, p_reg_free)?;
+        return Ok((r, e));
+    }
+    Err(Error::Unsupported("vm: vector operand"))
+}
+
+/// `codeVectorCompare`: compare two vectors, result (1, 0 or NULL) in
+/// `dest`. `op`/`p5` as for the scalar comparison (`TK_IS` → `TK_EQ` +
+/// `SQLITE_NULLEQ`).
+fn code_vector_compare(p: &mut Parse, e: &Expr, dest: i32, op: u8, p5: u8) -> Result<()> {
+    let left = e.left();
+    let right = e.right();
+    let n_left = sqlite3_expr_vector_size(left);
+    let addr_done = p.make_label();
+    let is_commuted = e.has(EP_Commuted);
+    if n_left != sqlite3_expr_vector_size(right) {
+        let msg = alloc::string::String::from("row value misused");
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    let mut opx = match op {
+        TK_LE => TK_LT,
+        TK_GE => TK_GT,
+        TK_NE => TK_EQ,
+        o => o,
+    };
+    if left.op == TK_SELECT || right.op == TK_SELECT {
+        return Err(Error::Unsupported("vm: subqueries"));
+    }
+    p.v.add_op2(OP_Integer, 1, dest);
+    let mut addr_cmp = 0;
+    let mut i = 0usize;
+    loop {
+        let mut reg_free1 = 0;
+        let mut reg_free2 = 0;
+        if addr_cmp != 0 {
+            p.v.jump_here(addr_cmp);
+        }
+        let (r1, pl) = expr_vector_register(p, left, i, &mut reg_free1)?;
+        let (r2, pr) = expr_vector_register(p, right, i, &mut reg_free2)?;
+        addr_cmp = p.v.current_addr();
+        code_compare(p, pl, pr, opx, r1, r2, addr_done, p5, is_commuted)?;
+        p.release_temp_reg(reg_free1);
+        p.release_temp_reg(reg_free2);
+        if (opx == TK_LT || opx == TK_GT) && (i as i32) < n_left - 1 {
+            addr_cmp = p.v.add_op0(OP_ElseEq);
+        }
+        if p5 == SQLITE_NULLEQ {
+            p.v.add_op2(OP_Integer, 0, dest);
+        } else {
+            p.v.add_op3(OP_ZeroOrNull, r1, dest, r2);
+        }
+        if i as i32 == n_left - 1 {
+            break;
+        }
+        if opx == TK_EQ {
+            p.v.add_op2(OP_NotNull, dest, addr_done);
+        } else {
+            p.v.add_op2(OP_Goto, 0, addr_done);
+            if i as i32 == n_left - 2 {
+                opx = op;
+            }
+        }
+        i += 1;
+    }
+    p.v.jump_here(addr_cmp);
+    p.resolve_label(addr_done);
+    if op == TK_NE {
+        p.v.add_op2(OP_Not, dest, dest);
+    }
+    Ok(())
+}
+
+/// The `TK_FUNCTION` case of `sqlite3ExprCodeTarget`.
+fn expr_code_function(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
+    use super::func::*;
+    if e.has(EP_WinFunc) {
+        return Err(Error::Unsupported("vm: window functions"));
+    }
+    if p.ok_const_factor && sqlite3_expr_is_constant_not_join(e) {
+        // SQL functions can be expensive: run constant calls just once.
+        return sqlite3_expr_code_run_just_once(p, e, -1);
+    }
+    let n_farg = e.x_list.as_ref().map_or(0, |l| l.n_expr());
+    let z_id = e.u_token.as_deref().unwrap_or("");
+    let def = match sqlite3_find_function(z_id, n_farg) {
+        Some(d) if !d.x_finalize && d.func_flags & SQLITE_FUNC_INTERNAL == 0 => d,
+        _ => {
+            let msg = format!("unknown function: {z_id}()");
+            p.error_msg(msg.clone());
+            return Err(Error::Error(msg));
+        }
+    };
+    if def.func_flags & SQLITE_FUNC_INLINE != 0
+        && let Some(list) = &e.x_list
+    {
+        return expr_code_inline_function(p, list, def.i_arg, target);
+    }
+    let mut const_mask: u32 = 0;
+    let mut p_coll: Option<CollSeq> = None;
+    if let Some(list) = &e.x_list {
+        for (i, it) in list.a.iter().enumerate() {
+            if i < 32 && sqlite3_expr_is_constant(&it.p_expr) {
+                const_mask |= 1u32 << i;
+            }
+            if def.func_flags & SQLITE_FUNC_NEEDCOLL != 0 && p_coll.is_none() {
+                p_coll = sqlite3_expr_coll_seq(p, &it.p_expr)?;
+            }
+        }
+    }
+    let r1 = if let Some(list) = &e.x_list {
+        let r1 = if const_mask != 0 {
+            let r = p.n_mem + 1;
+            p.n_mem += n_farg;
+            r
+        } else {
+            p.get_temp_range(n_farg)
+        };
+        // length() / typeof() / octet_length() of a column: tell OP_Column
+        // (OPFLAG_LENGTHARG / OPFLAG_TYPEOFARG / OPFLAG_BYTELENARG).
+        let arg0_op = list.a[0].p_expr.op;
+        if def.func_flags & (SQLITE_FUNC_LENGTH | SQLITE_FUNC_TYPEOF) != 0
+            && (arg0_op == TK_COLUMN || arg0_op == TK_AGG_COLUMN)
+        {
+            let mut l2 = list.clone();
+            l2.a[0].p_expr.op2 = (def.func_flags & SQLITE_FUNC_BYTELEN) as u8;
+            sqlite3_expr_code_expr_list(p, &l2, r1, 0, SQLITE_ECEL_FACTOR)?;
+        } else {
+            sqlite3_expr_code_expr_list(p, list, r1, 0, SQLITE_ECEL_FACTOR)?;
+        }
+        r1
+    } else {
+        0
+    };
+    if def.func_flags & SQLITE_FUNC_NEEDCOLL != 0 {
+        let coll = p_coll.unwrap_or_else(CollSeq::binary);
+        p.v.add_op4(OP_CollSeq, 0, 0, 0, P4::CollSeq(coll));
+    }
+    sqlite3_vdbe_add_function_call(p, const_mask, r1, target, n_farg, def, e.op2);
+    if n_farg != 0 && const_mask == 0 {
+        p.release_temp_range(r1, n_farg);
+    }
+    Ok(target)
+}
+
+/// `sqlite3VdbeAddFunctionCall` (vdbeaux.c).
+pub fn sqlite3_vdbe_add_function_call(
+    p: &mut Parse,
+    p1: u32,
+    p2: i32,
+    p3: i32,
+    n_arg: i32,
+    def: alloc::rc::Rc<FuncDef>,
+    e_call_ctx: u8,
+) -> i32 {
+    let op = if e_call_ctx != 0 {
+        OP_PureFunc
+    } else {
+        OP_Function
+    };
+    let addr = p.v.add_op4(op, p1 as i32, p2, p3, P4::FuncCtx(def, n_arg));
+    p.v.change_p5(u16::from(e_call_ctx & super::resolve::NC_SelfRef as u8));
+    p.may_abort();
+    addr
+}
+
+/// `exprCodeInlineFunction`: functions that `expr.c` codes in line.
+fn expr_code_inline_function(
+    p: &mut Parse,
+    farg: &ExprList,
+    i_func_id: i32,
+    mut target: i32,
+) -> Result<i32> {
+    use super::func::*;
+    match i_func_id {
+        INLINEFUNC_coalesce => {
+            // Evaluate arguments only up to the first non-NULL one.
+            let end_coalesce = p.make_label();
+            sqlite3_expr_code(p, &farg.a[0].p_expr, target)?;
+            for it in &farg.a[1..] {
+                p.v.add_op2(OP_NotNull, target, end_coalesce);
+                sqlite3_expr_code(p, &it.p_expr, target)?;
+            }
+            if p.v.get_last_op().opcode == OP_Copy {
+                p.v.change_p5(1);
+            }
+            p.resolve_label(end_coalesce);
+        }
+        INLINEFUNC_iif => {
+            let case_expr = Expr {
+                op: TK_CASE,
+                x_list: Some(farg.clone()),
+                ..Expr::default()
+            };
+            return sqlite3_expr_code_target(p, Some(&case_expr), target);
+        }
+        INLINEFUNC_sqlite_offset => {
+            // OP_Offset is not ported.
+            return Err(Error::Unsupported("vm: sqlite_offset()"));
+        }
+        INLINEFUNC_expr_compare => {
+            let r = sqlite3_expr_compare(Some(&farg.a[0].p_expr), Some(&farg.a[1].p_expr), -1);
+            p.v.add_op2(OP_Integer, r, target);
+        }
+        INLINEFUNC_expr_implies_expr | INLINEFUNC_implies_nonnull_row => {
+            return Err(Error::Unsupported("vm: internal test functions"));
+        }
+        INLINEFUNC_affinity => {
+            const AZ_AFF: [&str; 6] = ["blob", "text", "numeric", "integer", "real", "flexnum"];
+            let aff = sqlite3_expr_affinity(&farg.a[0].p_expr);
+            let z = if aff <= SQLITE_AFF_NONE {
+                "none"
+            } else {
+                AZ_AFF[(aff - SQLITE_AFF_BLOB) as usize]
+            };
+            p.v.load_string(target, z);
+        }
+        _ => {
+            // unlikely() / likely() / likelihood(): the value of the first
+            // argument.
+            target = sqlite3_expr_code_target(p, Some(&farg.a[0].p_expr), target)?;
+        }
+    }
+    Ok(target)
+}
+
+/// `IN_INDEX_ROWID`: search the rowid of the RHS table.
+pub const IN_INDEX_ROWID: i32 = 1;
+/// `IN_INDEX_EPH`: search an ephemeral b-tree.
+pub const IN_INDEX_EPH: i32 = 2;
+/// `IN_INDEX_INDEX_ASC`: an existing index, ascending.
+pub const IN_INDEX_INDEX_ASC: i32 = 3;
+/// `IN_INDEX_INDEX_DESC`: an existing index, descending.
+pub const IN_INDEX_INDEX_DESC: i32 = 4;
+/// `IN_INDEX_NOOP`: no table; use a sequence of comparisons.
+pub const IN_INDEX_NOOP: i32 = 5;
+/// `IN_INDEX_NOOP_OK`: OK to return `IN_INDEX_NOOP`.
+pub const IN_INDEX_NOOP_OK: u32 = 0x0001;
+/// `IN_INDEX_MEMBERSHIP`: the IN operator is a membership test.
+pub const IN_INDEX_MEMBERSHIP: u32 = 0x0002;
+/// `IN_INDEX_LOOP`: the IN operator drives a loop.
+pub const IN_INDEX_LOOP: u32 = 0x0004;
+
+/// `sqlite3SetHasNullFlag`.
+fn sqlite3_set_has_null_flag(p: &mut Parse, i_cur: i32, reg_has_null: i32, e_sort_order: u8) {
+    p.v.add_op2(OP_Integer, 0, reg_has_null);
+    let op = if e_sort_order == 0 {
+        OP_Rewind
+    } else {
+        OP_Last
+    };
+    let addr1 = p.v.add_op1(op, i_cur);
+    p.v.add_op3(OP_Column, i_cur, 0, reg_has_null);
+    p.v.change_p5(OPFLAG_TYPEOFARG);
+    p.v.comment(if op == OP_Last {
+        format!("last_entry_in({i_cur})")
+    } else {
+        format!("first_entry_in({i_cur})")
+    });
+    p.v.jump_here(addr1);
+}
+
+/// `sqlite3InRhsIsConstant`: whether every item of the RHS list is
+/// constant.
+fn sqlite3_in_rhs_is_constant(e: &Expr) -> bool {
+    e.x_list
+        .as_ref()
+        .is_none_or(|l| l.a.iter().all(|it| sqlite3_expr_is_constant(&it.p_expr)))
+}
+
+/// `exprINAffinity`: the comparison affinity string of an IN operator.
+fn expr_in_affinity(e: &Expr) -> alloc::vec::Vec<u8> {
+    let left = e.left();
+    let n_val = sqlite3_expr_vector_size(left) as usize;
+    let mut z = alloc::vec::Vec::with_capacity(n_val);
+    for i in 0..n_val {
+        let a = sqlite3_expr_affinity(sqlite3_vector_field_subexpr(left, i));
+        let mut c = match &e.x_select {
+            Some(sel) => sqlite3_compare_affinity(&sel.p_e_list.a[i].p_expr, a),
+            None => a,
+        };
+        if c == SQLITE_AFF_REAL {
+            c = SQLITE_AFF_NUMERIC;
+        }
+        z.push(c);
+    }
+    z
+}
+
+/// `sqlite3FindInIndex` for an `IN (list)` RHS (a subquery RHS is not
+/// ported): returns the `IN_INDEX_*` type and the cursor (`-1` for
+/// `IN_INDEX_NOOP`).
+pub fn sqlite3_find_in_index(
+    p: &mut Parse,
+    x: &Expr,
+    in_flags: u32,
+    pr_rhs_has_null: Option<&mut i32>,
+    ai_map: Option<&mut [i32]>,
+) -> Result<(i32, i32)> {
+    if x.x_select.is_some() {
+        return Err(Error::Unsupported("vm: IN (SELECT ...)"));
+    }
+    let mut i_tab = p.n_tab;
+    p.n_tab += 1;
+    let e_type;
+    if in_flags & IN_INDEX_NOOP_OK != 0
+        && (!sqlite3_in_rhs_is_constant(x) || x.x_list.as_ref().map_or(0, |l| l.n_expr()) <= 2)
+    {
+        p.n_tab -= 1;
+        i_tab = -1;
+        e_type = IN_INDEX_NOOP;
+    } else {
+        let saved_n_query_loop = p.n_query_loop;
+        let mut r_may_have_null = 0;
+        let bloom_ok = in_flags & IN_INDEX_MEMBERSHIP != 0;
+        e_type = IN_INDEX_EPH;
+        if in_flags & IN_INDEX_LOOP != 0 {
+            p.n_query_loop = 0;
+        } else if let Some(r) = pr_rhs_has_null {
+            p.n_mem += 1;
+            r_may_have_null = p.n_mem;
+            *r = r_may_have_null;
+        }
+        sqlite3_code_rhs_of_in(p, x, i_tab, bloom_ok)?;
+        if r_may_have_null != 0 {
+            sqlite3_set_has_null_flag(p, i_tab, r_may_have_null, 0);
+        }
+        p.n_query_loop = saved_n_query_loop;
+    }
+    if let Some(m) = ai_map {
+        for (i, v) in m.iter_mut().enumerate() {
+            *v = i as i32;
+        }
+    }
+    Ok((e_type, i_tab))
+}
+
+/// `sqlite3CodeRhsOfIN` for an `IN (list)` RHS: fill the ephemeral index
+/// `i_tab` with the list's values (once, in a subroutine, when they are all
+/// constant).
+pub fn sqlite3_code_rhs_of_in(
+    p: &mut Parse,
+    e: &Expr,
+    i_tab: i32,
+    _allow_bloom: bool,
+) -> Result<()> {
+    if e.x_select.is_some() {
+        return Err(Error::Unsupported("vm: IN (SELECT ...)"));
+    }
+    let mut addr_once = 0;
+    let mut sub: Option<(i32, i32)> = None; // (regReturn, iAddr)
+    if !e.has(EP_VarSelect) && p.i_self_tab == 0 {
+        // Reuse of the RHS is allowed: code it as a subroutine.
+        let reg_return = p.alloc_mem();
+        let i_addr = p.v.add_op2(OP_BeginSubrtn, 0, reg_return) + 1;
+        sub = Some((reg_return, i_addr));
+        addr_once = p.v.add_op0(OP_Once);
+    }
+    let left = e.left();
+    let n_val = sqlite3_expr_vector_size(left);
+    let addr = p.v.add_op2(OP_OpenEphemeral, i_tab, n_val);
+    p.v.comment("RHS of IN operator");
+    let mut key_info = KeyInfo::alloc(n_val as usize, 1);
+    let list = e.x_list.as_ref().expect("IN list");
+    let mut affinity = sqlite3_expr_affinity(left);
+    if affinity <= SQLITE_AFF_NONE {
+        affinity = SQLITE_AFF_BLOB;
+    } else if affinity == SQLITE_AFF_REAL {
+        affinity = SQLITE_AFF_NUMERIC;
+    }
+    key_info.a_coll[0] = sqlite3_expr_coll_seq(p, left)?;
+    let r1 = p.get_temp_reg();
+    let r2 = p.get_temp_reg();
+    let aff_str = alloc::string::String::from(affinity as char);
+    for it in &list.a {
+        let e2 = &it.p_expr;
+        // A non-constant item: the RHS must be recomputed every time.
+        if addr_once != 0 && !sqlite3_expr_is_constant(e2) {
+            p.v.change_to_noop(addr_once - 1);
+            p.v.change_to_noop(addr_once);
+            sub = None;
+            addr_once = 0;
+        }
+        sqlite3_expr_code(p, e2, r1)?;
+        p.v.add_op4_str(OP_MakeRecord, r1, 1, r2, &aff_str);
+        p.v.add_op4_int(OP_IdxInsert, i_tab, r2, r1, 1);
+    }
+    p.release_temp_reg(r1);
+    p.release_temp_reg(r2);
+    p.v.change_p4(addr, P4::KeyInfo(alloc::rc::Rc::new(key_info)));
+    if addr_once != 0 {
+        p.v.add_op1(OP_NullRow, i_tab);
+        p.v.jump_here(addr_once);
+        let (reg_return, i_addr) = sub.expect("subroutine");
+        p.v.add_op3(OP_Return, reg_return, i_addr, 1);
+        p.clear_temp_reg_cache();
+    }
+    Ok(())
+}
+
+/// `sqlite3ExprCheckIN`.
+fn sqlite3_expr_check_in(p: &mut Parse, e: &Expr) -> Result<()> {
+    let n_vector = sqlite3_expr_vector_size(e.left());
+    if let Some(sel) = &e.x_select {
+        if n_vector != sel.p_e_list.n_expr() {
+            let msg = format!(
+                "sub-select returns {} columns - expected {}",
+                sel.p_e_list.n_expr(),
+                n_vector
+            );
+            p.error_msg(msg.clone());
+            return Err(Error::Error(msg));
+        }
+    } else if n_vector != 1 {
+        let msg = alloc::string::String::from("row value misused");
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    Ok(())
+}
+
+/// `sqlite3ExprCodeIN`: jump to `dest_if_false` if the LHS is not in the
+/// RHS, to `dest_if_null` if that cannot be determined, else fall through.
+pub fn sqlite3_expr_code_in(
+    p: &mut Parse,
+    e: &Expr,
+    dest_if_false: i32,
+    dest_if_null: i32,
+) -> Result<()> {
+    let left = e.left();
+    sqlite3_expr_check_in(p, e)?;
+    let z_aff = expr_in_affinity(e);
+    let n_vector = sqlite3_expr_vector_size(left) as usize;
+    let mut ai_map = alloc::vec![0i32; n_vector];
+    let ok_const_factor = p.ok_const_factor;
+    p.v.noop_comment("begin IN expr");
+    let mut r_rhs_has_null = 0;
+    let (e_type, i_tab) = sqlite3_find_in_index(
+        p,
+        e,
+        IN_INDEX_MEMBERSHIP | IN_INDEX_NOOP_OK,
+        if dest_if_false == dest_if_null {
+            None
+        } else {
+            Some(&mut r_rhs_has_null)
+        },
+        Some(&mut ai_map),
+    )?;
+    // Code the LHS, never factored out (OP_Affinity may change it).
+    p.ok_const_factor = false;
+    let mut i_dummy = 0;
+    let r = expr_code_vector(p, left, &mut i_dummy);
+    p.ok_const_factor = ok_const_factor;
+    let mut r_lhs = r?;
+
+    if e_type == IN_INDEX_NOOP {
+        // Step 1: a sequence of comparisons.
+        let list = e.x_list.as_ref().expect("IN list");
+        let p_coll = sqlite3_expr_coll_seq(p, left)?;
+        let label_ok = p.make_label();
+        let mut reg_ck_null = 0;
+        if dest_if_null != dest_if_false {
+            reg_ck_null = p.get_temp_reg();
+            p.v.add_op3(OP_BitAnd, r_lhs, r_lhs, reg_ck_null);
+        }
+        let n = list.a.len();
+        for (ii, it) in list.a.iter().enumerate() {
+            let mut reg_to_free = 0;
+            let r2 = sqlite3_expr_code_temp(p, &it.p_expr, &mut reg_to_free)?;
+            if reg_ck_null != 0 && sqlite3_expr_can_be_null(&it.p_expr) {
+                p.v.add_op3(OP_BitAnd, reg_ck_null, r2, reg_ck_null);
+            }
+            p.release_temp_reg(reg_to_free);
+            let p4 = p_coll.clone().map_or(P4::NotUsed, P4::CollSeq);
+            if ii < n - 1 || dest_if_null != dest_if_false {
+                let op = if r_lhs != r2 { OP_Eq } else { OP_NotNull };
+                p.v.add_op4(op, r_lhs, label_ok, r2, p4);
+                p.v.change_p5(u16::from(z_aff[0]));
+            } else {
+                let op = if r_lhs != r2 { OP_Ne } else { OP_IsNull };
+                p.v.add_op4(op, r_lhs, dest_if_false, r2, p4);
+                p.v.change_p5(u16::from(z_aff[0] | SQLITE_JUMPIFNULL));
+            }
+        }
+        if reg_ck_null != 0 {
+            p.v.add_op2(OP_IsNull, reg_ck_null, dest_if_null);
+            p.v.goto(dest_if_false);
+        }
+        p.resolve_label(label_ok);
+        p.release_temp_reg(reg_ck_null);
+        p.v.comment("end IN expr");
+        return Ok(());
+    }
+
+    if e_type != IN_INDEX_ROWID {
+        if n_vector == 1 {
+            let aff = z_aff[0];
+            if aff >= SQLITE_AFF_TEXT && aff != sqlite3_expr_affinity(left) {
+                let r_tmp = p.get_temp_reg();
+                p.v.add_op3(OP_Copy, r_lhs, r_tmp, 0);
+                r_lhs = r_tmp;
+                let z = alloc::string::String::from(aff as char);
+                p.v.add_op4_str(OP_Affinity, r_lhs, 1, 0, &z);
+            }
+        } else {
+            let z: alloc::string::String = z_aff.iter().map(|&c| c as char).collect();
+            p.v.add_op4_str(OP_Affinity, r_lhs, n_vector as i32, 0, &z);
+        }
+        if ai_map.iter().enumerate().any(|(i, &m)| m != i as i32) {
+            let r_lhs_orig = r_lhs;
+            r_lhs = p.get_temp_range(n_vector as i32);
+            for (i, &m) in ai_map.iter().enumerate() {
+                p.v.add_op3(OP_Copy, r_lhs_orig + i as i32, r_lhs + m, 0);
+            }
+        }
+    }
+
+    // Step 2: a NULL in the LHS means FALSE or NULL.
+    let mut dest_step6 = 0;
+    let dest_step2 = if dest_if_null == dest_if_false {
+        dest_if_false
+    } else {
+        dest_step6 = p.make_label();
+        dest_step6
+    };
+    for (i, &m) in ai_map.iter().enumerate() {
+        if sqlite3_expr_can_be_null(sqlite3_vector_field_subexpr(left, i)) {
+            p.v.add_op2(OP_IsNull, r_lhs + m, dest_step2);
+        }
+    }
+
+    // Step 3: the binary search of the RHS.
+    let addr_truth_op = if e_type == IN_INDEX_ROWID {
+        p.v.add_op3(OP_SeekRowid, i_tab, dest_if_false, r_lhs);
+        p.v.add_op0(OP_Goto)
+    } else {
+        if dest_if_false == dest_if_null {
+            // Combine steps 3 and 5 (no Bloom filter for a list RHS).
+            p.v.add_op4_int(OP_NotFound, i_tab, dest_if_false, r_lhs, n_vector as i32);
+            p.v.comment("end IN expr");
+            return Ok(());
+        }
+        p.v.add_op4_int(OP_Found, i_tab, 0, r_lhs, n_vector as i32)
+    };
+
+    // Step 4: a non-NULL RHS without a match means FALSE.
+    if r_rhs_has_null != 0 && n_vector == 1 {
+        p.v.add_op2(OP_NotNull, r_rhs_has_null, dest_if_false);
+    }
+    // Step 5.
+    if dest_if_false == dest_if_null {
+        p.v.goto(dest_if_false);
+    }
+    // Step 6: compare each RHS row with the LHS.
+    if dest_step6 != 0 {
+        p.resolve_label(dest_step6);
+    }
+    let addr_top = if e_type == IN_INDEX_INDEX_DESC && n_vector == 1 {
+        p.v.add_op2(OP_Last, i_tab, dest_if_false)
+    } else {
+        p.v.add_op2(OP_Rewind, i_tab, dest_if_false)
+    };
+    let dest_not_null = if n_vector > 1 {
+        p.make_label()
+    } else {
+        dest_if_false
+    };
+    for (i, &m) in ai_map.iter().enumerate() {
+        let r3 = p.get_temp_reg();
+        let pe = sqlite3_vector_field_coll_expr(left, i);
+        // "The collating sequence used for expressions of the form
+        // x IN (y, z, ...) is the collating sequence of x."
+        let p_coll = sqlite3_expr_coll_seq(p, pe)?;
+        p.v.add_op3(OP_Column, i_tab, m, r3);
+        p.v.add_op4(
+            OP_Ne,
+            r_lhs + m,
+            dest_not_null,
+            r3,
+            p_coll.map_or(P4::NotUsed, P4::CollSeq),
+        );
+        p.release_temp_reg(r3);
+    }
+    p.v.add_op2(OP_Goto, 0, dest_if_null);
+    if n_vector > 1 {
+        p.resolve_label(dest_not_null);
+        p.v.add_op2(OP_Next, i_tab, addr_top + 1);
+        p.v.add_op2(OP_Goto, 0, dest_if_false);
+    }
+    // Jumps here in order to return true.
+    p.v.jump_here(addr_truth_op);
+    p.v.comment("end IN expr");
+    Ok(())
 }
 
 /// `exprCodeTargetAndOr`.
@@ -1181,7 +1917,17 @@ pub fn sqlite3_expr_if_true(
             p.v.add_op2(op, r1, dest);
         }
         TK_BETWEEN => expr_code_between(p, e, dest, Some(sqlite3_expr_if_true), jump_if_null)?,
-        TK_IN => return Err(Error::Unsupported("vm: IN")),
+        TK_IN => {
+            let dest_if_false = p.make_label();
+            let dest_if_null = if jump_if_null != 0 {
+                dest
+            } else {
+                dest_if_false
+            };
+            sqlite3_expr_code_in(p, e, dest_if_false, dest_if_null)?;
+            p.v.goto(dest);
+            p.resolve_label(dest_if_false);
+        }
         _ => {
             if expr_always_true(e) {
                 p.v.goto(dest);
@@ -1273,7 +2019,15 @@ pub fn sqlite3_expr_if_false(
             p.v.add_op2(op, r1, dest);
         }
         TK_BETWEEN => expr_code_between(p, e, dest, Some(sqlite3_expr_if_false), jump_if_null)?,
-        TK_IN => return Err(Error::Unsupported("vm: IN")),
+        TK_IN => {
+            if jump_if_null != 0 {
+                sqlite3_expr_code_in(p, e, dest, dest)?;
+            } else {
+                let dest_if_null = p.make_label();
+                sqlite3_expr_code_in(p, e, dest, dest_if_null)?;
+                p.resolve_label(dest_if_null);
+            }
+        }
         _ => {
             if expr_always_false(e) {
                 p.v.goto(dest);

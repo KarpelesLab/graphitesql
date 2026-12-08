@@ -180,6 +180,14 @@ pub struct FuncDef {
     pub n_arg: i16,
     /// `funcFlags` (`SQLITE_FUNC_*`).
     pub func_flags: u32,
+    // -- expressions/functions area (codegen::func) --
+    /// `pUserData` as an integer (`SQLITE_INT_TO_PTR(iArg)`): the
+    /// `INLINEFUNC_*` id of an inline function, the trim mask, ….
+    pub i_arg: i32,
+    /// `xFinalize != 0`: an aggregate (or window) function.
+    pub x_finalize: bool,
+    /// `xValue != 0`: usable as a window function.
+    pub x_value: bool,
 }
 
 /// A table column (`struct Column`).

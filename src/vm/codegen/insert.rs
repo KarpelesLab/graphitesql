@@ -1111,7 +1111,7 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
                 };
                 for e in list.iter_mut() {
                     sqlite3_resolve_expr_names(p, &mut nc, e)?;
-                    if e.has(EP_HasFunc | EP_Subquery) {
+                    if e.has(EP_Subquery) {
                         return Err(Error::Unsupported("vm: functions / subqueries"));
                     }
                 }

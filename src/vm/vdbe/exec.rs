@@ -45,6 +45,11 @@ pub struct VdbeEnv<'a> {
     pub vars: &'a [Value],
     /// `db->lastRowid`, updated by `OP_Insert` with `OPFLAG_LASTROWID`.
     pub last_insert_rowid: &'a Cell<i64>,
+    /// Functions area: the connection services SQL functions use
+    /// (`random()`, `changes()`, `PRAGMA case_sensitive_like`, …) — the
+    /// `sqlite3_context_db_handle` of `OP_Function`. `None` gives the
+    /// connection-less defaults.
+    pub func_host: Option<&'a dyn crate::exec::eval::Subqueries>,
 }
 
 /// Result of one `sqlite3_step` (`SQLITE_ROW` / `SQLITE_DONE`).
@@ -1539,9 +1544,7 @@ impl<'v> VdbeExec<'v> {
                     cur!(self.cursors, op.p1).cache_status = CACHE_STALE;
                 }
                 OP_Offset => return Err(Error::Unsupported("vm: opcode Offset")),
-                OP_Function | OP_PureFunc => {
-                    return Err(Error::Unsupported("vm: opcode Function"));
-                }
+                OP_Function | OP_PureFunc => self.op_function(op, env)?,
                 OP_AggStep | OP_AggStep1 | OP_AggInverse | OP_AggValue | OP_AggFinal => {
                     return Err(Error::Unsupported("vm: opcode Agg*"));
                 }

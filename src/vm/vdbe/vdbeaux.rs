@@ -311,6 +311,7 @@ pub fn sqlite3_vdbe_display_p4(op: &VdbeOp) -> Vec<u8> {
             format!("{name}-{enc}").into_bytes()
         }
         P4::FuncDef(f) => format!("{}({})", f.name, f.n_arg).into_bytes(),
+        P4::FuncCtx(f, _) => format!("{}({})", f.name, f.n_arg).into_bytes(),
         P4::Int32(i) => format!("{i}").into_bytes(),
         P4::Mem(m) => m.display_p4(),
         P4::IntArray(a) => {
@@ -414,9 +415,21 @@ pub fn sqlite3_vdbe_display_comment(op: &VdbeOp, z_p4: &[u8]) -> Vec<u8> {
                             x.extend_from_slice(format!("{}..{}", v1, v1 + v2 - 1).as_bytes());
                         }
                     } else if z[ii + 1..].starts_with(b"@NP") {
-                        // P4_FUNCCTX is not used by this port: the C code
-                        // prints the single register in that case.
-                        x.extend_from_slice(format!("{v1}").as_bytes());
+                        match op.p4 {
+                            P4::FuncCtx(_, argc) if argc != 1 => {
+                                if argc > 1 {
+                                    x.extend_from_slice(
+                                        format!("{}..{}", v1, v1 + argc - 1).as_bytes(),
+                                    );
+                                } else {
+                                    // `x.nChar -= 2; ii++`: drop the "r[" and
+                                    // skip the closing "]".
+                                    x.truncate(x.len().saturating_sub(2));
+                                    ii += 1;
+                                }
+                            }
+                            _ => x.extend_from_slice(format!("{v1}").as_bytes()),
+                        }
                         ii += 3;
                     } else {
                         x.extend_from_slice(format!("{v1}").as_bytes());

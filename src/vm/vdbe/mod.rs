@@ -6,6 +6,7 @@
 
 pub mod cursor;
 pub mod exec;
+pub mod exec_func;
 pub mod mem;
 pub mod record;
 pub mod vdbeaux;
@@ -49,6 +50,10 @@ pub enum P4 {
     Index(Rc<Index>),
     /// `P4_SUBPROGRAM` (trigger programs).
     SubProgram(Rc<Vdbe>),
+    /// `P4_FUNCCTX`: the `sqlite3_context` of an `OP_Function` /
+    /// `OP_PureFunc` (expressions/functions area): the function and the
+    /// number of arguments of this call (`pCtx->argc`).
+    FuncCtx(Rc<FuncDef>, i32),
 }
 
 /// One instruction (`struct VdbeOp`, vdbe.h).

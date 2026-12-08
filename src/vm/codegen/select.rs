@@ -160,7 +160,7 @@ fn select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
     from::sqlite3_simplify_outer_joins(&mut sel)?;
     from::sqlite3_propagate_constants(p, &mut sel)?;
     for it in &sel.p_e_list.a {
-        if it.p_expr.has(EP_HasFunc | EP_Subquery) {
+        if it.p_expr.has(EP_Subquery) {
             return Err(Error::Unsupported("vm: functions / subqueries"));
         }
     }

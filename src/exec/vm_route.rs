@@ -140,6 +140,7 @@ impl Connection {
             main: pager,
             vars: &vars,
             last_insert_rowid: &self.last_insert_rowid,
+            func_host: Some(self),
         };
         let mut exec = VdbeExec::new(&prog);
         let mut rows = Vec::new();
@@ -188,6 +189,16 @@ impl Connection {
         self.stmt_rollback_tx.set(false);
         let vars = Self::vm_bind(&prog, params);
         let last = &self.last_insert_rowid;
+        // The pager is borrowed mutably: SQL functions get the connection
+        // services through a field-wise view of the connection instead.
+        let host = DmlFuncHost {
+            last_insert_rowid: last,
+            changes: &self.changes,
+            total_changes: &self.total_changes,
+            rng_state: &self.rng_state,
+            case_sensitive_like: self.case_sensitive_like,
+            functions: &self.functions,
+        };
         let w = match &mut self.backend {
             Backend::Write(w) => w.as_mut(),
             Backend::Read(_) => return None,
@@ -196,6 +207,7 @@ impl Connection {
             main: PagerRef::Write(w),
             vars: &vars,
             last_insert_rowid: last,
+            func_host: Some(&host),
         };
         let mut exec = VdbeExec::new(&prog);
         let mut ret_rows: Vec<Vec<Value>> = Vec::new();
@@ -222,5 +234,74 @@ impl Connection {
             self.returning_rows.borrow_mut().extend(ret_rows);
         }
         Some(r)
+    }
+}
+
+/// The connection services SQL functions need while a write program runs
+/// (functions area): a field-wise view of the [`Connection`], whose pager is
+/// mutably borrowed by the program at the same time.
+struct DmlFuncHost<'a> {
+    last_insert_rowid: &'a core::cell::Cell<i64>,
+    changes: &'a core::cell::Cell<i64>,
+    total_changes: &'a core::cell::Cell<i64>,
+    rng_state: &'a core::cell::Cell<u64>,
+    case_sensitive_like: bool,
+    functions: &'a alloc::collections::BTreeMap<String, super::ScalarFunction>,
+}
+
+impl super::eval::Subqueries for DmlFuncHost<'_> {
+    fn scalar(&self, _: &Select, _: &super::eval::EvalCtx) -> Result<Value> {
+        Err(crate::error::Error::Unsupported(
+            "vm: subquery in a function",
+        ))
+    }
+    fn column(&self, _: &Select, _: &super::eval::EvalCtx) -> Result<Vec<Value>> {
+        Err(crate::error::Error::Unsupported(
+            "vm: subquery in a function",
+        ))
+    }
+    fn column_affinity(&self, _: &Select) -> Option<super::eval::Affinity> {
+        None
+    }
+    fn row_column_affinities(&self, _: &Select) -> Vec<Option<super::eval::Affinity>> {
+        Vec::new()
+    }
+    fn rows(&self, _: &Select, _: &super::eval::EvalCtx) -> Result<Vec<Vec<Value>>> {
+        Err(crate::error::Error::Unsupported(
+            "vm: subquery in a function",
+        ))
+    }
+    fn exists(&self, _: &Select, _: &super::eval::EvalCtx) -> Result<bool> {
+        Err(crate::error::Error::Unsupported(
+            "vm: subquery in a function",
+        ))
+    }
+    fn resolve_outer(&self, _: Option<&str>, _: &str) -> Option<Value> {
+        None
+    }
+    fn last_insert_rowid(&self) -> i64 {
+        self.last_insert_rowid.get()
+    }
+    fn changes(&self) -> i64 {
+        self.changes.get()
+    }
+    fn total_changes(&self) -> i64 {
+        self.total_changes.get()
+    }
+    fn case_sensitive_like(&self) -> bool {
+        self.case_sensitive_like
+    }
+    fn next_random(&self) -> i64 {
+        // Same generator as `Connection::next_random` (SplitMix64).
+        let s = self.rng_state.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.rng_state.set(s);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        z as i64
+    }
+    fn call_udf(&self, name: &str, args: &[Value]) -> Option<Result<Value>> {
+        self.functions.get(name).map(|f| f(args))
     }
 }
