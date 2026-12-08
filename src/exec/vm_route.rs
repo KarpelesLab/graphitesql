@@ -460,7 +460,8 @@ impl Connection {
         sel: &Select,
         params: &Params,
     ) -> Option<Result<QueryResult>> {
-        if !self.use_vm() {
+        // Shared-cache table locks (OP_TableLock) are legacy-only.
+        if !self.use_vm() || self.shared_cache.is_some() {
             return None;
         }
         let prog = match self.vm_prepare_cached(
@@ -572,8 +573,9 @@ impl Connection {
     /// Run an INSERT / UPDATE / DELETE on the VM, if enabled and compilable.
     /// Returns the number of changed rows.
     pub(super) fn vm_dml(&mut self, stmt: &Statement, params: &Params) -> Option<Result<usize>> {
-        if !self.use_vm() || self.session.borrow().is_some() {
-            // Sessions (the pre-update hook) are legacy-only.
+        if !self.use_vm() || self.session.borrow().is_some() || self.shared_cache.is_some() {
+            // Sessions (the pre-update hook) and shared-cache table locks
+            // are legacy-only.
             return None;
         }
         let explicit = match stmt {

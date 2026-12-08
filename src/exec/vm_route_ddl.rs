@@ -205,6 +205,7 @@ impl Connection {
     /// the statement does not compile.
     pub(super) fn vm_route_txn(&mut self, stmt: &Statement) -> Option<Result<()>> {
         if !self.use_vm()
+            || self.shared_cache.is_some()
             || !matches!(
                 stmt,
                 Statement::Begin(_)
@@ -290,6 +291,7 @@ impl Connection {
         _params: &Params,
     ) -> Option<Result<usize>> {
         if !self.use_vm()
+            || self.shared_cache.is_some()
             || !matches!(
                 stmt,
                 Statement::CreateTable(_)

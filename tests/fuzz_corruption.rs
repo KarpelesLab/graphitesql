@@ -156,12 +156,17 @@ fn corrupted_header_fields() {
         b[20] = r;
         open_no_panic(&b, &format!("resv-{r}"));
     }
-    // Invalid text-encoding byte (offset 56..60); only 1/2/3 are valid.
+    // Out-of-range text-encoding word (offset 56..60). prepare.c
+    // `sqlite3InitOne` uses `meta & 3`, with 0 meaning UTF-8: 0 and 4 open
+    // as UTF-8 (like sqlite3 3.55); 0xff / 0xffff_ffff select UTF-16BE, whose
+    // schema then reads as malformed -- they only need to not panic.
     for enc in [0u32, 4, 0xff, 0xffff_ffff] {
         let mut b = base.clone();
         b[56..60].copy_from_slice(&enc.to_be_bytes());
         let opened = open_no_panic(&b, &format!("enc-{enc}"));
-        assert!(!opened, "text encoding {enc} must be rejected");
+        if enc & 3 == 0 {
+            assert!(opened, "text encoding {enc} must open as UTF-8 like SQLite");
+        }
     }
     // 32-bit header pointers/counts wildly wrong: in-header page count, freelist
     // trunk, freelist count, largest-root-page (auto-vacuum).
