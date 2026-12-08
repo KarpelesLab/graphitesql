@@ -293,8 +293,8 @@ impl StatAccum {
             }
         } else {
             self.sample_push_previous(i_chng);
-            for i in 0..i_chng {
-                self.current.an_eq[i] += 1;
+            for e in &mut self.current.an_eq[..i_chng] {
+                *e += 1;
             }
             for i in i_chng..self.n_col {
                 self.current.an_dlt[i] += 1;

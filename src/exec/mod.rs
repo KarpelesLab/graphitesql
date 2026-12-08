@@ -1835,7 +1835,7 @@ impl Connection {
         // (2) A covering `IS NOT NULL` seek (spans every non-NULL key).
         let mut isnotnull_cols: Vec<usize> = Vec::new();
         collect_isnotnull_cols(where_expr, &meta.columns, &mut isnotnull_cols);
-        if !isnotnull_cols.is_empty()
+        Ok(!isnotnull_cols.is_empty()
             && self
                 .isnotnull_covering_index(
                     &meta,
@@ -1845,11 +1845,7 @@ impl Connection {
                     &isnotnull_cols,
                     t.index_hint.as_ref(),
                 )?
-                .is_some()
-        {
-            return Ok(true);
-        }
-        Ok(false)
+                .is_some())
     }
 
     /// Rewrite a two-table `a RIGHT JOIN b ON …` into the equivalent
@@ -24275,9 +24271,9 @@ impl Connection {
             // its full reversal `ORDER BY a DESC, b` (reverse=true), but not a
             // uniform-requested `ORDER BY a, b`. `reverse` is that relationship.
             let mut reverse: Option<bool> = None;
-            for i in 0..ordered {
+            for (i, term) in sel.order_by.iter().enumerate().take(ordered) {
                 let stored_desc = idx.descending.get(i).copied().unwrap_or(false);
-                let this_reverse = stored_desc != sel.order_by[i].descending;
+                let this_reverse = stored_desc != term.descending;
                 match reverse {
                     None => reverse = Some(this_reverse),
                     Some(r) if r != this_reverse => {
@@ -25539,10 +25535,7 @@ impl Connection {
         {
             return false;
         }
-        if !sel.order_by.iter().all(|t| walk(&t.expr, &resolve)) {
-            return false;
-        }
-        true
+        sel.order_by.iter().all(|t| walk(&t.expr, &resolve))
     }
 
     /// Scan a plain rowid table's rows in the key order of `idx` (a plain secondary
@@ -32811,7 +32804,6 @@ impl Connection {
     /// row; each is emitted in the index's order (matching sqlite). The full `ON` is
     /// re-evaluated on each assembled row (superset invariant).
     #[allow(clippy::too_many_arguments)] // cohesive: the swap's inputs + the query
-    #[allow(clippy::too_many_arguments)]
     fn exec_two_table_index_inner_swap(
         &self,
         sel: &Select,
@@ -37180,8 +37172,7 @@ impl Connection {
             // first), else the level with the most segments.
             let mut i_best: isize = 0;
             let mut n_best: i64 = 0;
-            for i_lvl in 0..structure.levels.len() {
-                let lvl = &structure.levels[i_lvl];
+            for (i_lvl, lvl) in structure.levels.iter().enumerate() {
                 if lvl.n_merge != 0 {
                     if lvl.n_merge > n_best {
                         i_best = i_lvl as isize;
@@ -38987,7 +38978,6 @@ impl Connection {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn compute_aggregate(
         &self,
