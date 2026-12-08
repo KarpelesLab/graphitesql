@@ -20,10 +20,87 @@
 //! * `RELEASE` folds the released logs into the enclosing savepoint's log
 //!   (keeping the enclosing log's older pre-image when both recorded a page).
 
-use alloc::collections::BTreeMap;
+use super::pagemap::PageMap;
 use alloc::collections::btree_map::Entry;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+
+/// The staged pages: an O(1) page-number index ([`PageMap`]) for the hot
+/// fetch path, plus the ordered set of staged page numbers that commit and
+/// the savepoint machinery iterate in page order.
+#[derive(Clone, Default)]
+struct Staged {
+    map: PageMap<Rc<Vec<u8>>>,
+    keys: BTreeSet<u32>,
+}
+
+impl Staged {
+    #[inline]
+    fn get(&self, n: &u32) -> Option<&Rc<Vec<u8>>> {
+        self.map.get(*n)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, n: &u32) -> Option<&mut Rc<Vec<u8>>> {
+        self.map.get_mut(*n)
+    }
+
+    #[inline]
+    fn contains_key(&self, n: &u32) -> bool {
+        self.map.contains_key(*n)
+    }
+
+    fn insert(&mut self, n: u32, v: Rc<Vec<u8>>) -> Option<Rc<Vec<u8>>> {
+        let old = self.map.insert(n, v);
+        if old.is_none() {
+            self.keys.insert(n);
+        }
+        old
+    }
+
+    fn remove(&mut self, n: &u32) -> Option<Rc<Vec<u8>>> {
+        let old = self.map.remove(*n);
+        if old.is_some() {
+            self.keys.remove(n);
+        }
+        old
+    }
+
+    /// Remove every page, returning them in page order.
+    fn drain(&mut self) -> Vec<(u32, Rc<Vec<u8>>)> {
+        let keys = core::mem::take(&mut self.keys);
+        let out = keys
+            .into_iter()
+            .filter_map(|n| self.map.remove(n).map(|v| (n, v)))
+            .collect();
+        self.map.clear();
+        out
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.keys.clear();
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &u32> {
+        self.keys.iter()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u32, &Rc<Vec<u8>>)> {
+        self.keys
+            .iter()
+            .filter_map(move |n| self.map.get(*n).map(|v| (n, v)))
+    }
+
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
 
 /// One savepoint's undo log: page → its overlay entry before the first change
 /// made while this savepoint was innermost (`None` = the page was not staged).
@@ -32,9 +109,11 @@ type UndoLog = BTreeMap<u32, Option<Rc<Vec<u8>>>>;
 /// Staged (dirty) pages plus the per-savepoint undo logs.
 #[derive(Clone, Default)]
 pub(crate) struct Overlay {
-    pages: BTreeMap<u32, Rc<Vec<u8>>>,
+    pages: Staged,
     /// One log per open savepoint, innermost last.
     undo: Vec<UndoLog>,
+    /// Bumped on every change to the staged pages (see [`Overlay::generation`]).
+    generation: u64,
 }
 
 impl Overlay {
@@ -42,8 +121,16 @@ impl Overlay {
         Overlay::default()
     }
 
+    /// A counter bumped by every change to the staged pages: comparing two
+    /// readings tells whether anything was written in between.
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     #[inline]
     fn record(&mut self, n: u32, old: Option<Rc<Vec<u8>>>) {
+        self.generation += 1;
         if let Some(log) = self.undo.last_mut()
             && let Entry::Vacant(e) = log.entry(n)
         {
@@ -62,6 +149,7 @@ impl Overlay {
     /// the buffer (`Rc`), so the copy happens only in `Rc::make_mut`, once.
     pub(crate) fn get_mut(&mut self, n: u32) -> Option<&mut Vec<u8>> {
         let cur = self.pages.get_mut(&n)?;
+        self.generation += 1;
         if let Some(log) = self.undo.last_mut()
             && let Entry::Vacant(e) = log.entry(n)
         {
@@ -80,17 +168,18 @@ impl Overlay {
     /// Drop every staged page (recording pre-images for any open savepoint).
     pub(crate) fn clear(&mut self) {
         if self.undo.is_empty() {
+            self.generation += 1;
             self.pages.clear();
             return;
         }
-        let pages = core::mem::take(&mut self.pages);
-        for (n, old) in pages {
+        for (n, old) in self.pages.drain() {
             self.record(n, Some(old));
         }
     }
 
     /// Drop every staged page and every savepoint log (commit / full rollback).
     pub(crate) fn reset(&mut self) {
+        self.generation += 1;
         self.pages.clear();
         self.undo.clear();
     }
@@ -158,6 +247,7 @@ impl Overlay {
         if idx >= self.undo.len() {
             return;
         }
+        self.generation += 1;
         while self.undo.len() > idx {
             let log = self.undo.pop().expect("checked non-empty");
             for (n, old) in log {

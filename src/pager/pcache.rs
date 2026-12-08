@@ -34,7 +34,7 @@
 //! eviction takes the tail, both in O(1). The structure stays
 //! dependency-free and `no_std`-friendly.
 
-use alloc::collections::BTreeMap;
+use super::pagemap::PageMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
@@ -57,11 +57,12 @@ struct Entry {
 /// A bounded LRU cache of clean page images, keyed by 1-based page number.
 ///
 /// Entries live in a slab (`slots`) threaded on a doubly-linked recency list,
-/// so a hit, an insert and an eviction are all O(log n) map work plus O(1)
-/// list relinking (no scan for the least-recently-used page).
+/// so a hit, an insert and an eviction are all O(1) map work (a radix table
+/// indexed by page number) plus O(1) list relinking (no scan for the
+/// least-recently-used page).
 pub struct PageCache {
     /// Page number → slot in `slots`.
-    map: BTreeMap<u32, usize>,
+    map: PageMap<usize>,
     slots: Vec<Entry>,
     /// Free slots of `slots`.
     free: Vec<usize>,
@@ -88,7 +89,7 @@ impl PageCache {
     /// into a page count).
     pub fn new(cache_size: i64, page_size: usize) -> PageCache {
         PageCache {
-            map: BTreeMap::new(),
+            map: PageMap::default(),
             slots: Vec::new(),
             free: Vec::new(),
             head: NIL,
@@ -118,7 +119,7 @@ impl PageCache {
 
     /// Whether the cache is empty.
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.len() == 0
     }
 
     /// Unlink slot `i` from the recency list.
@@ -150,7 +151,7 @@ impl PageCache {
 
     /// Look up page `number`, marking it most-recently-used on a hit.
     pub fn get(&mut self, number: u32) -> Option<Rc<Vec<u8>>> {
-        match self.map.get(&number) {
+        match self.map.get(number) {
             Some(&i) => {
                 if self.head != i {
                     self.unlink(i);
@@ -179,7 +180,7 @@ impl PageCache {
     ///
     /// Only clean pages may be inserted — see the module docs.
     pub fn insert(&mut self, number: u32, data: Rc<Vec<u8>>) {
-        if let Some(&i) = self.map.get(&number) {
+        if let Some(&i) = self.map.get(number) {
             // Refreshing an existing key does not grow the resident set.
             self.slots[i].data = data;
             if self.head != i {
@@ -224,7 +225,7 @@ impl PageCache {
     /// Drop a single cached page if present (e.g. it just became dirty, or its
     /// on-disk contents changed). A no-op if the page is not resident.
     pub fn invalidate(&mut self, number: u32) {
-        if let Some(i) = self.map.remove(&number) {
+        if let Some(i) = self.map.remove(number) {
             self.release(i);
         }
     }
@@ -246,7 +247,7 @@ impl PageCache {
             return false;
         }
         let i = self.tail;
-        self.map.remove(&self.slots[i].number);
+        self.map.remove(self.slots[i].number);
         self.release(i);
         true
     }

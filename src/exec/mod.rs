@@ -275,6 +275,11 @@ pub struct Connection {
     /// Set by an `OR ROLLBACK` conflict before it raises: the surrounding
     /// transaction must be unwound, not just the current statement.
     stmt_rollback_tx: core::cell::Cell<bool>,
+    /// Set (by the VM DML path) when the running statement's program does not
+    /// need a statement journal (`Vdbe.usesStmtJournal` is false) and the
+    /// main database's statement savepoint was therefore released before the
+    /// program ran. See [`Connection::run_dml_atomic`].
+    stmt_sp_skipped: core::cell::Cell<bool>,
     /// Set when a `BEFORE` trigger runs `SELECT RAISE(IGNORE)`: the row operation
     /// that fired the trigger is silently abandoned (no error). The firing caller
     /// reads and clears it.
@@ -757,6 +762,7 @@ impl Connection {
             cascade_compact: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
             stmt_keep_partial: core::cell::Cell::new(false),
             stmt_rollback_tx: core::cell::Cell::new(false),
+            stmt_sp_skipped: core::cell::Cell::new(false),
             raise_ignore: core::cell::Cell::new(false),
             recursive_triggers: false,
             returning_rows: core::cell::RefCell::new(Vec::new()),
@@ -845,6 +851,7 @@ impl Connection {
             cascade_compact: core::cell::RefCell::new(alloc::collections::BTreeSet::new()),
             stmt_keep_partial: core::cell::Cell::new(false),
             stmt_rollback_tx: core::cell::Cell::new(false),
+            stmt_sp_skipped: core::cell::Cell::new(false),
             raise_ignore: core::cell::Cell::new(false),
             recursive_triggers: false,
             returning_rows: core::cell::RefCell::new(Vec::new()),
@@ -7576,13 +7583,23 @@ impl Connection {
     }
 
     fn run_dml_atomic(&mut self, stmt: Statement, params: &Params) -> Result<usize> {
-        const SP: &str = "\u{0}graphite_stmt";
         // The write lock is taken in `exec_parsed` before this runs (so navigation
         // happens under the lock — see `WritePager::begin_write`); the savepoint below
         // then snapshots the already-refreshed committed state.
-        self.backend.writer()?.savepoint(SP);
-        self.savepoint_attached(SP)?;
-        let result = match self.vm_dml(&stmt, params) {
+        self.backend.writer()?.savepoint_static(STMT_SP);
+        self.savepoint_attached(STMT_SP)?;
+        // A nested statement (a legacy trigger body) keeps its own flag.
+        let outer_skipped = self.stmt_sp_skipped.replace(false);
+        let gen0 = self.backend.writer()?.write_generation();
+        let vm = self.vm_dml(&stmt, params);
+        let skipped = self.stmt_sp_skipped.replace(outer_skipped);
+        if skipped && vm.is_none() {
+            // The VM declined after all (e.g. a schema change it noticed
+            // before doing anything): the legacy engine needs the savepoint.
+            self.backend.writer()?.savepoint_static(STMT_SP);
+        }
+        let skipped = skipped && vm.is_some();
+        let result = match vm {
             Some(r) => r,
             None => match stmt {
                 Statement::Insert(ins) => self.exec_insert(&ins, params),
@@ -7593,8 +7610,10 @@ impl Connection {
         };
         match result {
             Ok(affected) => {
-                let _ = self.backend.writer()?.release_savepoint(SP);
-                let _ = self.release_attached(SP);
+                if !skipped {
+                    let _ = self.backend.writer()?.release_savepoint(STMT_SP);
+                }
+                let _ = self.release_attached(STMT_SP);
                 self.changes.set(affected as i64);
                 self.total_changes
                     .set(self.total_changes.get() + affected as i64);
@@ -7622,7 +7641,16 @@ impl Connection {
                 Ok(affected)
             }
             Err(e) => {
-                if self.stmt_rollback_tx.get() {
+                // Without a statement savepoint (`usesStmtJournal` false) the
+                // program can only fail before its first write; should a write
+                // have happened anyway (an I/O-class error inside the b-tree),
+                // the statement cannot be undone on its own, so — like
+                // `sqlite3VdbeHalt` for such errors — the whole transaction
+                // is rolled back.
+                let torn = skipped
+                    && !self.stmt_keep_partial.get()
+                    && self.backend.writer()?.write_generation() != gen0;
+                if self.stmt_rollback_tx.get() || torn {
                     // `OR ROLLBACK`: discard the entire (implicit or explicit)
                     // transaction's staged changes.
                     self.backend.writer()?.rollback();
@@ -7632,19 +7660,25 @@ impl Connection {
                     self.schema = Schema::read(self.backend.source())?;
                 } else if self.stmt_keep_partial.get() {
                     // `OR FAIL`: keep what was changed before the failure.
-                    let _ = self.backend.writer()?.release_savepoint(SP);
-                    let _ = self.release_attached(SP);
+                    if !skipped {
+                        let _ = self.backend.writer()?.release_savepoint(STMT_SP);
+                    }
+                    let _ = self.release_attached(STMT_SP);
                     if self.autocommit_due() {
                         self.backend.writer()?.commit()?;
                         self.commit_other_dirty()?;
                         self.schema = Schema::read(self.backend.source())?;
                     }
                 } else {
-                    // `OR ABORT` (the default): undo just this statement.
-                    let _ = self.backend.writer()?.rollback_to_savepoint(SP);
-                    let _ = self.backend.writer()?.release_savepoint(SP);
-                    let _ = self.rollback_to_attached(SP);
-                    let _ = self.release_attached(SP);
+                    // `OR ABORT` (the default): undo just this statement
+                    // (nothing to undo in the main database when it ran
+                    // without a statement savepoint: it wrote nothing).
+                    if !skipped {
+                        let _ = self.backend.writer()?.rollback_to_savepoint(STMT_SP);
+                        let _ = self.backend.writer()?.release_savepoint(STMT_SP);
+                    }
+                    let _ = self.rollback_to_attached(STMT_SP);
+                    let _ = self.release_attached(STMT_SP);
                     if self.autocommit_due() {
                         // Outside a transaction the rolled-back statement leaves
                         // nothing to commit; drop any other staged state too.
@@ -7655,6 +7689,22 @@ impl Connection {
                 }
                 Err(e)
             }
+        }
+    }
+
+    /// Called by the VM DML path once the statement's program is known: a
+    /// program that does not need a statement journal (`usesStmtJournal`
+    /// false — it cannot fail after its first write) runs without the main
+    /// database's statement savepoint, like SQLite's `OP_Transaction`, which
+    /// only opens a statement transaction for such programs. Skipping it
+    /// spares the per-statement pre-image copy of every page the statement
+    /// touches. The savepoint was opened just before by
+    /// [`run_dml_atomic`](Self::run_dml_atomic), so it is the innermost one.
+    pub(super) fn skip_stmt_savepoint(&mut self) {
+        if let Ok(w) = self.backend.writer()
+            && w.release_savepoint(STMT_SP).is_ok()
+        {
+            self.stmt_sp_skipped.set(true);
         }
     }
 
@@ -42545,6 +42595,9 @@ fn is_const_arg(e: &Expr) -> bool {
 /// `PRAGMA pragma_list` reports them (alphabetically). This is graphite's own
 /// supported set — a subset of sqlite's `aPragmaName[]` — not a copy of a
 /// particular sqlite build's list. Keep it in step with `run_pragma`'s arms.
+/// The name of the internal per-statement savepoint (`run_dml_atomic`).
+const STMT_SP: &str = "\u{0}graphite_stmt";
+
 const PRAGMA_LIST: &[&str] = &[
     "analysis_limit",
     "application_id",

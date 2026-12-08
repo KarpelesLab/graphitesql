@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 mod overlay;
+mod pagemap;
 pub mod pcache;
 pub mod wal;
 pub mod write;

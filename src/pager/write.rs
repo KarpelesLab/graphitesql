@@ -243,7 +243,7 @@ pub struct WritePager {
 
 /// A snapshot of the pager's staged state captured by `SAVEPOINT`.
 struct Savepoint {
-    name: String,
+    name: alloc::borrow::Cow<'static, str>,
     /// Whether nothing was staged when the savepoint opened (it then
     /// represents exactly the committed state). The staged pages themselves
     /// are restored from the [`Overlay`]'s per-savepoint undo log.
@@ -1314,13 +1314,13 @@ impl WritePager {
         // versions. Match it so graphite's freelist trunks fill like SQLite's.
         let max_leaves = (self.usable_size() / 4).saturating_sub(8) as u32;
         if trunk != 0 {
-            let mut tbytes = self.read_page(trunk)?;
-            let leaf_count = be32(&tbytes, 4);
+            let leaf_count = self.with_page(trunk, |t| be32(t, 4))?;
             if leaf_count < max_leaves {
+                // Edit the trunk in place (no copy of the whole page).
                 let idx = 8 + 4 * leaf_count as usize;
-                put32(&mut tbytes, idx, page);
-                put32(&mut tbytes, 4, leaf_count + 1);
-                self.write_page(trunk, tbytes)?;
+                let tbytes = self.page_mut(trunk)?;
+                put32(tbytes, idx, page);
+                put32(tbytes, 4, leaf_count + 1);
                 // With secure_delete, overwrite the freed page's old content. As a
                 // freelist *leaf* it carries no required bytes, so a zero page is
                 // valid (integrity_check ignores freelist-leaf content).
@@ -1858,13 +1858,31 @@ impl WritePager {
 
     /// Open a savepoint, snapshotting the current staged state.
     pub fn savepoint(&mut self, name: &str) {
+        self.push_savepoint(alloc::borrow::Cow::Owned(String::from(name)));
+    }
+
+    /// [`savepoint`](Self::savepoint) with a static name (no allocation; the
+    /// per-statement savepoint is opened for every DML statement).
+    pub fn savepoint_static(&mut self, name: &'static str) {
+        self.push_savepoint(alloc::borrow::Cow::Borrowed(name));
+    }
+
+    fn push_savepoint(&mut self, name: alloc::borrow::Cow<'static, str>) {
         self.overlay.push_savepoint();
         self.savepoints.push(Savepoint {
-            name: String::from(name),
+            name,
             overlay_was_empty: self.overlay.is_empty(),
             header: self.header.clone(),
             page_count: self.page_count.get(),
         });
+    }
+
+    /// A counter that changes whenever a page is staged, edited, or dropped:
+    /// two equal readings mean nothing was written in between (used to tell
+    /// whether a statement run without a statement savepoint changed anything
+    /// before it failed).
+    pub fn write_generation(&self) -> u64 {
+        self.overlay.generation()
     }
 
     /// Number of open savepoints.

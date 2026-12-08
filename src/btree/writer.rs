@@ -1,13 +1,14 @@
 //! Writing to table b-trees: cell construction (with overflow), insertion, and
 //! node splitting.
 //!
-//! The strategy is **whole-page rewrite**: to modify a page we read its cells
-//! into a logical list, change the list, and re-serialize the page from scratch
-//! with a canonical packed layout (cell-pointer array right after the header,
-//! cell content packed against the end of the page, no freeblocks). SQLite
-//! accepts any valid free-space layout, so canonical pages pass
-//! `PRAGMA integrity_check`. This is simpler and less error-prone than in-place
-//! edits, at some cost in write amplification.
+//! Single-cell changes are made in place (`cellops`: SQLite's `insertCell` /
+//! `dropCell`), and so is the parent update after a leaf rebalance (the old
+//! dividers dropped, the new ones inserted, as `balance_nonroot` does). Pages
+//! that a rebalance fills from scratch — the new siblings, a split interior
+//! page — are serialized with a canonical packed layout (cell-pointer array
+//! right after the header, cell content packed against the end of the page,
+//! no freeblocks). SQLite accepts any valid free-space layout, so both kinds of
+//! page pass `PRAGMA integrity_check`.
 //!
 //! Insertion is the classic B-tree recursion: descend to the target leaf,
 //! insert, and split bottom-up when a page overflows, propagating a separator to
@@ -487,6 +488,29 @@ fn rebalance_rec(wp: &mut WritePager, page_no: u32, rowid: i64, depth: u32) -> R
         PageType::LeafTable => Ok(Up::LeafOverfull(read_leaf_cells(&bt, usable)?)),
         PageType::InteriorTable => {
             let n = bt.num_cells();
+            let p = interior_child_index(&bt, rowid)?;
+            let child = bt.child_pointer(p)?;
+            drop(bt);
+            let split = match rebalance_rec(wp, child, rowid, depth + 1)? {
+                Up::Fit => return Ok(Up::Fit),
+                Up::Rebuild => return Ok(Up::Rebuild),
+                Up::LeafOverfull(cells) => {
+                    let empty = cells.is_empty();
+                    return Ok(
+                        match balance_leaf_under(wp, page_no, p, cells, depth == 0)? {
+                            Some(up) => up,
+                            // Too few cells to keep this parent valid: an underfull
+                            // leaf may stay, an empty one forces a rebuild.
+                            None if empty => Up::Rebuild,
+                            None => Up::Fit,
+                        },
+                    );
+                }
+                Up::Split(s) => s,
+            };
+            // A child interior page split (rare): rebuild this page from its
+            // full cell list.
+            let bt = BtreePage::parse(wp.page(page_no)?)?;
             let mut children: Vec<u32> = Vec::with_capacity(n + 1);
             let mut dividers: Vec<i64> = Vec::with_capacity(n);
             for i in 0..n {
@@ -496,26 +520,32 @@ fn rebalance_rec(wp: &mut WritePager, page_no: u32, rowid: i64, depth: u32) -> R
             children.push(bt.right_pointer());
             let prefix = page_one_prefix(page_no, &bt);
             drop(bt);
-            let p = dividers.iter().position(|d| rowid <= *d).unwrap_or(n);
-            match rebalance_rec(wp, children[p], rowid, depth + 1)? {
-                Up::Fit => return Ok(Up::Fit),
-                Up::Rebuild => return Ok(Up::Rebuild),
-                Up::LeafOverfull(cells) => {
-                    let empty = cells.is_empty();
-                    if !balance_leaf_into(wp, &mut children, &mut dividers, p, cells, depth == 0)? {
-                        // Too few cells to keep this parent valid: an underfull
-                        // leaf may stay, an empty one forces a rebuild.
-                        return Ok(if empty { Up::Rebuild } else { Up::Fit });
-                    }
-                }
-                Up::Split(s) => adopt_split(&mut children, &mut dividers, p, s),
-            }
+            adopt_split(&mut children, &mut dividers, p, split);
             finish_interior(
                 wp, page_no, body, page_size, usable, &children, &dividers, prefix,
             )
         }
         _ => Err(Error::Corrupt("delete from a non-table b-tree".into())),
     }
+}
+
+/// The child slot of interior table page `bt` that owns `rowid`: the first
+/// cell whose key is `>= rowid`, else `num_cells` (the right-most child).
+fn interior_child_index(bt: &BtreePage, rowid: i64) -> Result<usize> {
+    let (mut lo, mut hi) = (0usize, bt.num_cells());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let d = match bt.table_key(mid) {
+            Some(k) => k,
+            None => bt.table_interior_key(mid)?,
+        };
+        if d < rowid {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
 }
 
 /// `balance_shallower`: a root interior page left without cells (one child)
@@ -653,7 +683,7 @@ pub(super) fn build_leaf_cell(wp: &mut WritePager, rowid: i64, payload: &[u8]) -
     let usable = wp.usable_size();
     let (local_len, has_overflow) = payload_split(PageType::LeafTable, usable, payload.len());
 
-    let mut cell = Vec::new();
+    let mut cell = Vec::with_capacity(2 * varint::MAX_LEN + local_len + 4);
     let mut vbuf = [0u8; varint::MAX_LEN];
     let n = varint::encode(payload.len() as u64, &mut vbuf);
     cell.extend_from_slice(&vbuf[..n]);
@@ -671,8 +701,11 @@ pub(super) fn build_leaf_cell(wp: &mut WritePager, rowid: i64, payload: &[u8]) -
 /// Return an overflow-page chain (starting at `first`, 0 = none) to the freelist.
 fn free_overflow_chain(wp: &mut WritePager, mut first: u32) -> Result<()> {
     while first != 0 {
-        let page = wp.read_page(first)?;
-        let next = u32::from_be_bytes([page[0], page[1], page[2], page[3]]);
+        let next = wp.with_page(first, |p| {
+            p.get(..4)
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        })?;
+        let next = next.ok_or_else(|| Error::Corrupt("short overflow page".into()))?;
         wp.free_page(first)?;
         first = next;
     }
@@ -759,26 +792,17 @@ fn insert_rec(
             // Descend at the first divider whose key >= rowid, else the right
             // child (binary search; the page is only materialized when the
             // child reports a change).
-            let (mut lo, mut hi) = (0usize, n);
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                let d = match bt.table_key(mid) {
-                    Some(k) => k,
-                    None => bt.table_interior_key(mid)?,
-                };
-                if d < rowid {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            let p = lo;
+            let p = interior_child_index(&bt, rowid)?;
             let child = bt.child_pointer(p)?;
             drop(bt);
-            let up = insert_rec(wp, child, rowid, cell, depth + 1)?;
-            if let Up::Fit = up {
-                return Ok(Up::Fit); // this page is unchanged
-            }
+            let up = match insert_rec(wp, child, rowid, cell, depth + 1)? {
+                Up::Fit => return Ok(Up::Fit), // this page is unchanged
+                Up::LeafOverfull(child_cells) => {
+                    return Ok(balance_leaf_under(wp, page_no, p, child_cells, depth == 0)?
+                        .unwrap_or(Up::Fit));
+                }
+                up => up,
+            };
             let bt = BtreePage::parse(wp.page(page_no)?)?;
             let mut children: Vec<u32> = Vec::with_capacity(n + 1);
             let mut dividers: Vec<i64> = Vec::with_capacity(n);
@@ -791,17 +815,7 @@ fn insert_rec(
             drop(bt);
 
             match up {
-                Up::Fit => return Ok(Up::Fit),
-                Up::LeafOverfull(child_cells) => {
-                    balance_leaf_into(
-                        wp,
-                        &mut children,
-                        &mut dividers,
-                        p,
-                        child_cells,
-                        depth == 0,
-                    )?;
-                }
+                Up::Fit | Up::LeafOverfull(_) => return Ok(Up::Fit),
                 Up::Split(s) => adopt_split(&mut children, &mut dividers, p, s),
                 Up::Rebuild => return Ok(Up::Rebuild),
             }
@@ -901,31 +915,48 @@ fn finish_interior(
     }))
 }
 
-/// Rebalance an overflowing leaf (`children[p]`, whose cells are `child_cells`)
-/// together with up to two of its siblings under the same parent, then splice the
-/// resulting pages/dividers back into the parent's `children`/`dividers`. This is
-/// the table-b-tree specialization of SQLite's `balance_nonroot`: because a table
-/// leaf is a leaf-data node, divider keys are regenerated (largest rowid of each
-/// new page) rather than pooled.
-fn balance_leaf_into(
+/// Rebalance an overflowing (or, after a delete, underfull) leaf — child `p`
+/// of interior page `page_no`, whose cells are `child_cells` — together with
+/// up to two of its siblings under the same parent. This is the table-b-tree
+/// specialization of SQLite's `balance_nonroot`: because a table leaf is a
+/// leaf-data node, divider keys are regenerated (largest rowid of each new
+/// page) rather than pooled. As in SQLite, the parent is edited in place —
+/// the window's old dividers are dropped (`dropCell`) and the new ones
+/// inserted (`insertCell`) — instead of being rebuilt; only when the new
+/// dividers do not fit is the parent re-packed (and split) from its full cell
+/// list. Returns `None`, having changed nothing, when the pool has too few
+/// cells to keep the parent valid.
+fn balance_leaf_under(
     wp: &mut WritePager,
-    children: &mut Vec<u32>,
-    dividers: &mut Vec<i64>,
+    page_no: u32,
     p: usize,
     child_cells: Vec<LeafCell>,
     parent_is_root: bool,
-) -> Result<bool> {
-    let (w0, n_old) = super::balance::sibling_window(p, children.len());
+) -> Result<Option<Up>> {
     let usable = wp.usable_size();
+    let page = wp.page(page_no)?;
+    let body = page.body_offset();
+    let bt = BtreePage::parse(page)?;
+    let n = bt.num_cells();
+    let (w0, n_old) = super::balance::sibling_window(p, n + 1);
+    let mut old_pages: Vec<u32> = Vec::with_capacity(n_old);
+    for i in w0..w0 + n_old {
+        old_pages.push(if i < n {
+            bt.child_pointer(i)?
+        } else {
+            bt.right_pointer()
+        });
+    }
+    drop(bt);
 
     // Pool every window sibling's cells in order. Table leaves are leaf-data, so
     // the parent dividers are not pooled — they are redundant rowid separators.
-    let old_pages: Vec<u32> = children[w0..w0 + n_old].to_vec();
     let mut pooled: Vec<LeafCell> = Vec::new();
     let mut cnt_old: Vec<usize> = Vec::with_capacity(n_old);
+    let mut child_cells = Some(child_cells);
     for (offset, &pg) in old_pages.iter().enumerate() {
         if w0 + offset == p {
-            pooled.extend(child_cells.iter().cloned());
+            pooled.extend(child_cells.take().into_iter().flatten());
         } else {
             let bt = BtreePage::parse(wp.page(pg)?)?;
             pooled.extend(read_leaf_cells(&bt, usable)?);
@@ -936,7 +967,7 @@ fn balance_leaf_into(
     // A non-root parent must keep at least one divider (SQLite never leaves a
     // non-root interior page empty), so when the window spans all of its
     // children the pool must stay split across at least two pages.
-    let min_pages = if !parent_is_root && n_old == children.len() {
+    let min_pages = if !parent_is_root && n_old == n + 1 {
         2
     } else {
         1
@@ -944,13 +975,90 @@ fn balance_leaf_into(
     let Some((pages, new_dividers)) =
         balance_leaf_pooled(wp, &old_pages, &pooled, &cnt_old, min_pages)?
     else {
-        return Ok(false);
+        return Ok(None);
     };
+    drop(pooled);
 
-    // Splice: window children -> new pages; the n_old-1 internal window dividers
-    // -> the new dividers.
+    if splice_table_parent(wp, page_no, body, w0, n_old, &pages, &new_dividers)? {
+        return Ok(Some(Up::Fit));
+    }
+
+    // The new dividers overflow the parent: rebuild it from its full cell
+    // list (splitting it when needed).
+    let page_size = usable + wp.header().reserved_space as usize;
+    let bt = BtreePage::parse(wp.page(page_no)?)?;
+    let mut children: Vec<u32> = Vec::with_capacity(n + 1);
+    let mut dividers: Vec<i64> = Vec::with_capacity(n);
+    for i in 0..n {
+        children.push(bt.child_pointer(i)?);
+        dividers.push(bt.table_interior_key(i)?);
+    }
+    children.push(bt.right_pointer());
+    let prefix = page_one_prefix(page_no, &bt);
+    drop(bt);
     children.splice(w0..w0 + n_old, pages);
     dividers.splice(w0..w0 + n_old - 1, new_dividers);
+    finish_interior(
+        wp, page_no, body, page_size, usable, &children, &dividers, prefix,
+    )
+    .map(Some)
+}
+
+/// Replace the `n_old` window children `[w0, w0 + n_old)` of interior table
+/// page `page_no` (and the `n_old - 1` dividers between them) by `pages` and
+/// `dividers`, editing the page in place (`dropCell` / `insertCell`, as
+/// `balance_nonroot` updates the parent). Returns `false`, having changed
+/// nothing, when the new dividers do not fit.
+fn splice_table_parent(
+    wp: &mut WritePager,
+    page_no: u32,
+    body: usize,
+    w0: usize,
+    n_old: usize,
+    pages: &[u32],
+    dividers: &[i64],
+) -> Result<bool> {
+    let usable = wp.usable_size();
+    let kind = PageType::InteriorTable;
+    let (free, dropped) = wp.with_page(page_no, |d| -> Result<(usize, usize)> {
+        let free = cellops::free_space(d, body, kind, usable)?;
+        let mut dropped = 0;
+        for i in w0..w0 + n_old - 1 {
+            let pc = cellops::cell_ptr(d, body, 12, i, usable)?;
+            dropped += cellops::cell_size(d, pc, kind, usable)? + 2;
+        }
+        Ok((free, dropped))
+    })??;
+    let need: usize = dividers
+        .iter()
+        .map(|k| interior_cell_len(*k).max(4) + 2)
+        .sum();
+    if free + dropped < need {
+        return Ok(false);
+    }
+    let secure = wp.secure_delete();
+    let d = wp.page_mut(page_no)?;
+    for _ in 1..n_old {
+        cellops::drop_cell(d, body, kind, w0, usable, secure)?;
+    }
+    let mut cell = [0u8; 4 + varint::MAX_LEN];
+    for (j, (pg, key)) in pages.iter().zip(dividers).enumerate() {
+        cell[..4].copy_from_slice(&pg.to_be_bytes());
+        let l = varint::encode_i64(*key, &mut cell[4..]);
+        if !cellops::insert_cell(d, body, kind, w0 + j, &cell[..4 + l], usable)? {
+            return Err(Error::Corrupt("parent lost room during balance".into()));
+        }
+    }
+    // The child pointer after the new dividers: the left child of the cell
+    // that followed the window, or the right-most pointer.
+    let last = pages.last().copied().ok_or_else(short_page)?;
+    let slot = w0 + pages.len() - 1;
+    if slot < cellops::num_cells(d, body) {
+        let pc = cellops::cell_ptr(d, body, 12, slot, usable)?;
+        d[pc..pc + 4].copy_from_slice(&last.to_be_bytes());
+    } else {
+        d[body + 8..body + 12].copy_from_slice(&last.to_be_bytes());
+    }
     Ok(true)
 }
 
@@ -1109,15 +1217,44 @@ fn reserialize(
 }
 
 fn read_leaf_cells(bt: &BtreePage, usable: usize) -> Result<Vec<LeafCell>> {
-    let mut cells = Vec::with_capacity(bt.num_cells());
-    for i in 0..bt.num_cells() {
-        let raw = bt.raw_table_leaf_cell(i, usable)?;
-        // Layout: varint payload length, varint rowid, ...
-        let (_, n1) = varint::decode(raw)
+    if bt.page_type() != PageType::LeafTable {
+        return Err(Error::Corrupt(
+            "raw table-leaf cell on non-table-leaf page".into(),
+        ));
+    }
+    let n = bt.num_cells();
+    let data = bt.data_rc();
+    let d: &[u8] = data;
+    let ptrs = bt.body_offset() + 8;
+    if ptrs + 2 * n > d.len() {
+        return Err(Error::Corrupt("cell pointer past end of page".into()));
+    }
+    let mut cells = Vec::with_capacity(n);
+    for i in 0..n {
+        // One pass per cell: its offset, payload length, and rowid (the
+        // layout is varint payload length, varint rowid, local payload,
+        // optional 4-byte overflow pointer).
+        let off = usize::from(u16::from_be_bytes([d[ptrs + 2 * i], d[ptrs + 2 * i + 1]]));
+        if off >= d.len() {
+            return Err(Error::Corrupt("cell offset past end of page".into()));
+        }
+        let (plen, n1) = varint::decode(&d[off..])
             .ok_or_else(|| Error::Corrupt("truncated leaf payload length".into()))?;
-        let (rowid, _) = varint::decode_i64(&raw[n1..])
+        let (rowid, n2) = varint::decode_i64(&d[off + n1..])
             .ok_or_else(|| Error::Corrupt("truncated leaf rowid".into()))?;
-        cells.push((rowid, CellBytes::of_page(bt, raw)));
+        let (local_len, has_overflow) = payload_split(PageType::LeafTable, usable, plen as usize);
+        let len = n1 + n2 + local_len + if has_overflow { 4 } else { 0 };
+        if off + len > d.len() {
+            return Err(Error::Corrupt("leaf cell extends past page".into()));
+        }
+        cells.push((
+            rowid,
+            CellBytes::Page {
+                data: alloc::rc::Rc::clone(data),
+                start: off,
+                len,
+            },
+        ));
     }
     Ok(cells)
 }

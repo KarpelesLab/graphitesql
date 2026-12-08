@@ -724,6 +724,9 @@ impl Connection {
         }
         self.stmt_keep_partial.set(false);
         self.stmt_rollback_tx.set(false);
+        if !prog.uses_stmt_journal {
+            self.skip_stmt_savepoint();
+        }
         let mut bound = Vec::new();
         let vars = Self::vm_bind_ref(&prog, params, &mut bound);
         // Row changes are recorded for the update hook and open blob handles
