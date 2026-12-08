@@ -105,6 +105,66 @@ pub fn decode_record(bytes: &[u8], encoding: TextEncoding) -> Result<Vec<Value>>
     Ok(values)
 }
 
+/// One field of a record located by [`record_fields`]: its serial type and the
+/// byte range of its body within the record.
+#[derive(Debug, Clone, Copy)]
+pub struct FieldLoc {
+    /// The field's serial type code.
+    pub serial: u64,
+    /// Offset of the body within the record.
+    pub start: usize,
+    /// Length of the body in bytes.
+    pub len: usize,
+}
+
+/// Parse a record header into `out` (cleared first): the location of every
+/// field, without decoding any value — the cached header offsets SQLite's
+/// `OP_Column` keeps, so single columns can be decoded on demand with
+/// [`decode_field`].
+pub fn record_fields(bytes: &[u8], out: &mut Vec<FieldLoc>) -> Result<()> {
+    out.clear();
+    let (header_len, n) = varint::decode(bytes)
+        .ok_or_else(|| Error::Corrupt("truncated record header length".into()))?;
+    let header_len = header_len as usize;
+    if header_len > bytes.len() {
+        return Err(Error::Corrupt(format!(
+            "record header length {header_len} exceeds record size {}",
+            bytes.len()
+        )));
+    }
+    let mut hdr = n;
+    let mut body = header_len;
+    while hdr < header_len {
+        let (raw, used) = varint::decode(&bytes[hdr..])
+            .ok_or_else(|| Error::Corrupt("truncated serial type".into()))?;
+        hdr += used;
+        let len = SerialType(raw)
+            .content_len()
+            .ok_or_else(|| Error::Corrupt(format!("reserved serial type {raw}")))?;
+        if body + len > bytes.len() {
+            return Err(Error::Corrupt(
+                "record body shorter than header implies".into(),
+            ));
+        }
+        out.push(FieldLoc {
+            serial: raw,
+            start: body,
+            len,
+        });
+        body += len;
+    }
+    Ok(())
+}
+
+/// Decode the single field `loc` (from [`record_fields`]) of record `bytes`.
+pub fn decode_field(bytes: &[u8], loc: FieldLoc, encoding: TextEncoding) -> Result<Value> {
+    decode_value(
+        SerialType(loc.serial),
+        &bytes[loc.start..loc.start + loc.len],
+        encoding,
+    )
+}
+
 /// Decode a single column body of the given serial type.
 fn decode_value(serial: SerialType, body: &[u8], encoding: TextEncoding) -> Result<Value> {
     Ok(match serial.0 {
@@ -126,6 +186,171 @@ fn decode_value(serial: SerialType, body: &[u8], encoding: TextEncoding) -> Resu
         9 => Value::Integer(1),
         n if n >= 12 && n.is_multiple_of(2) => Value::Blob(Vec::from(body)),
         _ => Value::Text(crate::value::Text::from_bytes(decode_text(body, encoding)?)),
+    })
+}
+
+/// Compare the owned key `key` against the leading fields of the encoded
+/// record `rec`, field by field, without decoding the record into owned
+/// [`Value`]s. Returns the ordering of `key` relative to the record prefix —
+/// exactly what comparing `key` with `decode_record(rec)` under
+/// [`cmp_values_coll`](crate::value::cmp_values_coll) would give, with a `true`
+/// entry in `descs` reversing that column (a `DESC` index column). Only
+/// `min(key.len(), fields)` columns are compared; the result is `Equal` when
+/// that common prefix matches. UTF-16 text fields fall back to an owned decode.
+pub fn cmp_key_to_record(
+    key: &[Value],
+    rec: &[u8],
+    colls: &[crate::value::Collation],
+    descs: &[bool],
+    encoding: TextEncoding,
+) -> Result<core::cmp::Ordering> {
+    use core::cmp::Ordering;
+    if key.is_empty() {
+        return Ok(Ordering::Equal);
+    }
+    let (header_len, n) = varint::decode(rec)
+        .ok_or_else(|| Error::Corrupt("truncated record header length".into()))?;
+    let header_len = header_len as usize;
+    if header_len > rec.len() {
+        return Err(Error::Corrupt(
+            "record header length exceeds record size".into(),
+        ));
+    }
+    let mut hdr = n;
+    let mut body = header_len;
+    for (i, k) in key.iter().enumerate() {
+        if hdr >= header_len {
+            break;
+        }
+        let (raw, used) = varint::decode(&rec[hdr..header_len])
+            .ok_or_else(|| Error::Corrupt("truncated serial type".into()))?;
+        hdr += used;
+        let serial = SerialType(raw);
+        let len = serial
+            .content_len()
+            .ok_or_else(|| Error::Corrupt(format!("reserved serial type {raw}")))?;
+        if body + len > rec.len() {
+            return Err(Error::Corrupt(
+                "record body shorter than header implies".into(),
+            ));
+        }
+        let field = &rec[body..body + len];
+        body += len;
+        let coll = colls.get(i).copied().unwrap_or_default();
+        let o = cmp_value_to_field(k, serial, field, coll, encoding)?;
+        let o = if descs.get(i).copied().unwrap_or(false) {
+            o.reverse()
+        } else {
+            o
+        };
+        if o != Ordering::Equal {
+            return Ok(o);
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+/// Compare an owned value against one encoded record field (`serial` + body),
+/// with [`cmp_values_coll`](crate::value::cmp_values_coll) semantics.
+fn cmp_value_to_field(
+    v: &Value,
+    serial: SerialType,
+    body: &[u8],
+    coll: crate::value::Collation,
+    encoding: TextEncoding,
+) -> Result<core::cmp::Ordering> {
+    use crate::value::{cmp_text, cmp_values_coll, int_float_cmp};
+    use core::cmp::Ordering;
+    // Storage-class rank: NULL < numeric < text < blob.
+    let field_class = match serial.0 {
+        0 => 0u8,
+        1..=9 => 1,
+        n if n >= 12 && n.is_multiple_of(2) => 3,
+        _ => 2,
+    };
+    let value_class = match v {
+        Value::Null => 0u8,
+        Value::Integer(_) | Value::Real(_) => 1,
+        Value::Text(_) => 2,
+        Value::Blob(_) => 3,
+    };
+    if value_class != field_class {
+        return Ok(value_class.cmp(&field_class));
+    }
+    Ok(match (v, field_class) {
+        (Value::Null, _) => Ordering::Equal,
+        (Value::Integer(x), _) if serial.0 != 7 => {
+            let Value::Integer(y) = decode_value(serial, body, encoding)? else {
+                unreachable!("integer serial type decodes to an integer")
+            };
+            x.cmp(&y)
+        }
+        (Value::Integer(x), _) => int_float_cmp(*x, f64_of(body)),
+        (Value::Real(x), _) if serial.0 == 7 => {
+            x.partial_cmp(&f64_of(body)).unwrap_or(Ordering::Equal)
+        }
+        (Value::Real(x), _) => {
+            let Value::Integer(y) = decode_value(serial, body, encoding)? else {
+                unreachable!("integer serial type decodes to an integer")
+            };
+            int_float_cmp(y, *x).reverse()
+        }
+        (Value::Text(x), _) if encoding == TextEncoding::Utf8 => {
+            // `cmp_values_coll` compares the `&str` views (non-UTF-8 text reads
+            // as the empty string there); mirror that exactly.
+            cmp_text(x, core::str::from_utf8(body).unwrap_or(""), coll)
+        }
+        (Value::Blob(x), _) => x.as_slice().cmp(body),
+        _ => cmp_values_coll(v, &decode_value(serial, body, encoding)?, coll),
+    })
+}
+
+fn f64_of(body: &[u8]) -> f64 {
+    f64::from_be_bytes([
+        body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
+    ])
+}
+
+/// The trailing field of an encoded index record as a rowid: the integer value
+/// of the last column, or `0` when the record is empty or its last column is
+/// not an integer (matching what decoding the whole record and reading the last
+/// [`Value::Integer`] would give).
+pub fn record_trailing_rowid(rec: &[u8]) -> Result<i64> {
+    let (header_len, n) = varint::decode(rec)
+        .ok_or_else(|| Error::Corrupt("truncated record header length".into()))?;
+    let header_len = header_len as usize;
+    if header_len > rec.len() {
+        return Err(Error::Corrupt(
+            "record header length exceeds record size".into(),
+        ));
+    }
+    let mut hdr = n;
+    let mut body = header_len;
+    let mut last: Option<(SerialType, usize, usize)> = None;
+    while hdr < header_len {
+        let (raw, used) = varint::decode(&rec[hdr..header_len])
+            .ok_or_else(|| Error::Corrupt("truncated serial type".into()))?;
+        hdr += used;
+        let serial = SerialType(raw);
+        let len = serial
+            .content_len()
+            .ok_or_else(|| Error::Corrupt(format!("reserved serial type {raw}")))?;
+        if body + len > rec.len() {
+            return Err(Error::Corrupt(
+                "record body shorter than header implies".into(),
+            ));
+        }
+        last = Some((serial, body, len));
+        body += len;
+    }
+    Ok(match last {
+        Some((serial, at, len)) if matches!(serial.0, 1..=6 | 8 | 9) => {
+            match decode_value(serial, &rec[at..at + len], TextEncoding::Utf8)? {
+                Value::Integer(i) => i,
+                _ => 0,
+            }
+        }
+        _ => 0,
     })
 }
 

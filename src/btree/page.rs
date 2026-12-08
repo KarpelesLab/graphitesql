@@ -244,6 +244,23 @@ impl BtreePage {
         Ok(TableLeafCell { rowid, payload })
     }
 
+    /// Just the rowid of table-leaf cell `i` — skips the payload bookkeeping of
+    /// [`table_leaf_cell`](Self::table_leaf_cell), for binary-search seeks.
+    pub fn table_leaf_rowid(&self, i: usize) -> Result<i64> {
+        if self.page_type != PageType::LeafTable {
+            return Err(Error::Corrupt(
+                "table-leaf cell on non-table-leaf page".into(),
+            ));
+        }
+        let off = self.cell_offset(i)?;
+        let data = self.data();
+        let (_, n1) = varint::decode(&data[off..])
+            .ok_or_else(|| Error::Corrupt("truncated leaf payload length".into()))?;
+        let (rowid, _) = varint::decode_i64(data.get(off + n1..).unwrap_or(&[]))
+            .ok_or_else(|| Error::Corrupt("truncated leaf rowid".into()))?;
+        Ok(rowid)
+    }
+
     /// The raw bytes of table-leaf cell `i`, including any 4-byte overflow
     /// pointer. Used by the writer to move cells between pages while preserving
     /// their overflow chains.

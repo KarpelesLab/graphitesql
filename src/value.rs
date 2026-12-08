@@ -148,6 +148,13 @@ pub enum Value {
     Blob(Vec<u8>),
 }
 
+impl Default for Value {
+    /// `NULL`.
+    fn default() -> Value {
+        Value::Null
+    }
+}
+
 /// A borrowed view of a [`Value`], used on hot decode paths to avoid copying.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ValueRef<'a> {
@@ -416,7 +423,7 @@ pub fn cmp_values(a: &Value, b: &Value) -> Ordering {
 /// of `i` relative to `r`. The naive `i as f64` comparison loses precision once
 /// `|i| > 2^53`; this truncates the real toward zero, compares integer parts
 /// first, then disambiguates an equal-integer-part tie by the real's fraction.
-fn int_float_cmp(i: i64, r: f64) -> Ordering {
+pub(crate) fn int_float_cmp(i: i64, r: f64) -> Ordering {
     if r.is_nan() {
         // SQLite never stores a NaN (it becomes NULL); match the prior
         // `partial_cmp(..).unwrap_or(Equal)` fallback defensively.

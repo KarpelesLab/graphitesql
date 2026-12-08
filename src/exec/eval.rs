@@ -578,6 +578,48 @@ pub fn apply_comparison_affinity(
     }
 }
 
+/// [`apply_comparison_affinity`] followed by [`compare_op`], borrowing the
+/// operands: a value is only copied when its affinity actually converts it
+/// (text under NUMERIC, a number under TEXT). A NUMERIC conversion of a REAL to
+/// INTEGER is skipped — the mixed integer/real comparison is exact, so the
+/// ordering is the same either way.
+pub fn compare_with_affinity(
+    op: BinaryOp,
+    l: &Value,
+    la: Option<Affinity>,
+    r: &Value,
+    ra: Option<Affinity>,
+    coll: Collation,
+) -> Value {
+    use alloc::borrow::Cow;
+    let numeric = |a: Option<Affinity>| {
+        matches!(
+            a,
+            Some(Affinity::Integer | Affinity::Real | Affinity::Numeric)
+        )
+    };
+    let to_num = |v: &Value| -> Option<Value> {
+        matches!(v, Value::Text(_)).then(|| Affinity::Numeric.coerce(v.clone()))
+    };
+    let as_text = |v: &Value| -> Option<Value> {
+        matches!(v, Value::Integer(_) | Value::Real(_)).then(|| Affinity::Text.coerce(v.clone()))
+    };
+    let (lc, rc): (Option<Value>, Option<Value>) = if numeric(la) && !numeric(ra) {
+        (None, to_num(r))
+    } else if numeric(ra) && !numeric(la) {
+        (to_num(l), None)
+    } else if la == Some(Affinity::Text) && ra.is_none() {
+        (None, as_text(r))
+    } else if ra == Some(Affinity::Text) && la.is_none() {
+        (as_text(l), None)
+    } else {
+        (None, None)
+    };
+    let l: Cow<'_, Value> = lc.map_or(Cow::Borrowed(l), Cow::Owned);
+    let r: Cow<'_, Value> = rc.map_or(Cow::Borrowed(r), Cow::Owned);
+    compare_op(op, &l, &r, coll)
+}
+
 pub(crate) fn is_rowid_alias(name: &str) -> bool {
     name.eq_ignore_ascii_case("rowid")
         || name.eq_ignore_ascii_case("_rowid_")
@@ -1482,8 +1524,8 @@ fn eval_binary(op: BinaryOp, l: Value, r: Value, case_sensitive_like: bool) -> R
             if matches!(l, Value::Null) || matches!(r, Value::Null) {
                 Value::Null
             } else {
-                let text = text_bytes(&l);
-                let pat = text_bytes(&r);
+                let text = text_bytes_cow(&l);
+                let pat = text_bytes_cow(&r);
                 let m = if matches!(op, Like) {
                     // GLOB ignores `case_sensitive_like` (always case-sensitive);
                     // LIKE folds ASCII case unless the pragma is on.
@@ -1514,8 +1556,8 @@ pub fn like_glob_values(glob: bool, l: &Value, r: &Value) -> Value {
     if matches!(l, Value::Null) || matches!(r, Value::Null) {
         return Value::Null;
     }
-    let text = text_bytes(l);
-    let pat = text_bytes(r);
+    let text = text_bytes_cow(l);
+    let pat = text_bytes_cow(r);
     let m = if glob {
         glob_match_bytes(&pat, &text)
     } else {
@@ -2069,11 +2111,15 @@ fn accumulate_step(a: &mut SumAccum, v: &Value) {
                     None => {
                         // Integer overflow: freeze the exact sum, seed the
                         // compensated sum from it, and continue approximately.
+                        // The integer sum keeps wrapping alongside (SQLite's
+                        // `iSum` under `ovrfl`), so a window's `xInverse` can
+                        // recover the exact path once the overflow leaves.
                         a.ovrfl = true;
                         let seed = a.i_sum;
                         kbn_init(a, seed);
                         a.approx = true;
                         kbn_step_i64(a, iv);
+                        a.i_sum = a.i_sum.wrapping_add(iv);
                     }
                 }
             } else {
@@ -2083,13 +2129,14 @@ fn accumulate_step(a: &mut SumAccum, v: &Value) {
                 kbn_step(a, to_f64(v));
             }
         } else if is_int {
-            kbn_step_i64(
-                a,
-                match to_number_strict(v) {
-                    Some(Value::Integer(i)) => i,
-                    _ => 0,
-                },
-            );
+            let iv = match to_number_strict(v) {
+                Some(Value::Integer(i)) => i,
+                _ => 0,
+            };
+            kbn_step_i64(a, iv);
+            if a.ovrfl {
+                a.i_sum = a.i_sum.wrapping_add(iv);
+            }
         } else {
             // A real input after an integer overflow rescues the sum: SQLite
             // clears the overflow flag, so `sum` yields a REAL rather than error.
@@ -2127,6 +2174,52 @@ impl SumState {
     pub(crate) fn step(&mut self, v: &Value) {
         accumulate_step(&mut self.a, v);
         self.n += 1;
+    }
+
+    /// Remove one previously-stepped non-NULL value — a faithful port of
+    /// SQLite's `sumInverse` (the window-function `xInverse` of
+    /// `sum`/`total`/`avg`), including its quirks: once a real has entered the
+    /// frame the sum stays approximate (REAL) even after it leaves, and an
+    /// integer overflow that leaves the frame recovers the exact path.
+    pub(crate) fn inverse(&mut self, v: &Value) {
+        self.n = self.n.saturating_sub(1);
+        let int = match to_number_strict(v) {
+            Some(Value::Integer(i)) => Some(i),
+            _ => None,
+        };
+        let a = &mut self.a;
+        if !a.approx {
+            let iv = int.unwrap_or_else(|| to_i64(v));
+            if let Some(x) = a.i_sum.checked_sub(iv) {
+                a.i_sum = x;
+                return;
+            }
+            a.ovrfl = true;
+            a.approx = true;
+            let seed = a.i_sum;
+            kbn_init(a, seed);
+        }
+        match int {
+            Some(iv) => {
+                if iv != i64::MIN {
+                    kbn_step_i64(a, -iv);
+                } else {
+                    kbn_step_i64(a, i64::MAX);
+                    kbn_step_i64(a, 1);
+                }
+                if a.ovrfl {
+                    a.i_sum = a.i_sum.wrapping_sub(iv);
+                    // `sumRecoverFromOverflow`: back on the exact path once the
+                    // compensated sum agrees with the wrapped integer sum.
+                    let d = (a.r_sum + a.r_err - a.i_sum as f64) / 18_446_744_073_709_551_616.0;
+                    if d > -0.5 && d < 0.5 {
+                        a.approx = false;
+                        a.ovrfl = false;
+                    }
+                }
+            }
+            None => kbn_step(a, -to_f64(v)),
+        }
     }
 
     /// `sum(X)` over the stepped values (see [`sum_values`]).
@@ -2370,6 +2463,17 @@ impl DecimalSumAcc {
 /// contributes its bytes verbatim (no UTF-8 coercion); every other class
 /// contributes the bytes of its [`to_text`] form. Unlike `to_text(..).into_bytes()`
 /// this never mangles a non-UTF-8 blob through lossy decoding.
+pub(crate) fn text_bytes_cow(v: &Value) -> alloc::borrow::Cow<'_, [u8]> {
+    use alloc::borrow::Cow;
+    match v {
+        Value::Blob(b) => Cow::Borrowed(b),
+        Value::Text(s) => Cow::Borrowed(s.as_bytes()),
+        other => Cow::Owned(to_text(other).into_bytes()),
+    }
+}
+
+/// A value's bytes as an owned vector (see [`text_bytes_cow`] for the
+/// borrowing form).
 pub(crate) fn text_bytes(v: &Value) -> Vec<u8> {
     match v {
         Value::Blob(b) => b.clone(),
@@ -2421,9 +2525,7 @@ pub fn like_match_escape(
     escape: Option<char>,
     case_sensitive: bool,
 ) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    like_rec(&p, &t, escape, case_sensitive)
+    like_match_escape_bytes(pattern.as_bytes(), text.as_bytes(), escape, case_sensitive)
 }
 
 /// `LIKE` over raw text bytes: decodes both operands with SQLite's lenient
@@ -2436,6 +2538,15 @@ pub fn like_match_escape_bytes(
     escape: Option<char>,
     case_sensitive: bool,
 ) -> bool {
+    // Fast path: when no byte starts a multi-byte UTF-8 sequence (every byte is
+    // < 0xC0), the lenient reader decodes each byte to exactly one char of the
+    // same value — so matching the bytes directly is identical, with no
+    // decoding or allocation.
+    let single = |b: &[u8]| b.iter().all(|&c| c < 0xc0);
+    if escape.is_none_or(|e| (e as u32) < 0xc0) && single(pattern) && single(text) {
+        let esc = escape.map(|e| e as u32 as u8);
+        return like_bytes(pattern, text, esc, case_sensitive);
+    }
     like_rec(
         &bytes_to_chars(pattern),
         &bytes_to_chars(text),
@@ -2479,6 +2590,60 @@ fn bytes_to_chars(bytes: &[u8]) -> Vec<char> {
         out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
     }
     out
+}
+
+/// Single-byte-per-char `LIKE` (see [`like_match_escape_bytes`]'s fast path):
+/// the iterative wildcard matcher with one backtrack point for the most recent
+/// `%`, equivalent to [`like_rec`]'s recursion (a later `%` subsumes every
+/// alternative an earlier one would retry) but linear for typical patterns.
+fn like_bytes(p: &[u8], t: &[u8], esc: Option<u8>, cs: bool) -> bool {
+    let eq = |a: u8, b: u8| {
+        if cs {
+            a == b
+        } else {
+            a.eq_ignore_ascii_case(&b)
+        }
+    };
+    let (mut pi, mut ti) = (0usize, 0usize);
+    // (pattern index after the `%`, text index the `%` currently absorbs up to).
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() {
+            let c = p[pi];
+            if Some(c) == esc {
+                // An escaped char matches literally; a trailing escape matches
+                // only the empty remainder (so never here, with text left).
+                if pi + 1 < p.len() && eq(p[pi + 1], t[ti]) {
+                    pi += 2;
+                    ti += 1;
+                    continue;
+                }
+            } else if c == b'%' {
+                pi += 1;
+                star = Some((pi, ti));
+                continue;
+            } else if c == b'_' || eq(c, t[ti]) {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+        }
+        // Mismatch: let the last `%` absorb one more text char and retry.
+        match star {
+            Some((sp, st)) => {
+                pi = sp;
+                ti = st + 1;
+                star = Some((sp, st + 1));
+            }
+            None => return false,
+        }
+    }
+    // Text exhausted: the rest of the pattern must match the empty string —
+    // only `%`s, optionally followed by a lone trailing escape.
+    while pi < p.len() && p[pi] == b'%' && Some(b'%') != esc {
+        pi += 1;
+    }
+    pi == p.len() || (pi + 1 == p.len() && Some(p[pi]) == esc)
 }
 
 /// Compare one pattern char to one text char, honoring ASCII case sensitivity.
@@ -2624,6 +2789,40 @@ mod tests {
             compare(&Value::Text("abc".into()), &Value::Text("abd".into())),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn like_fast_path_matches_recursive() {
+        // Every pattern/text over a small alphabet (wildcards, the escape char,
+        // mixed case) up to length 4/5: the byte fast path must agree with the
+        // reference recursion, for each escape/case-sensitivity combination.
+        let alpha = *b"aAb%_!";
+        let mut seqs: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut frontier = seqs.clone();
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for s in &frontier {
+                for &c in &alpha {
+                    let mut t = s.clone();
+                    t.push(c);
+                    next.push(t);
+                }
+            }
+            seqs.extend(next.iter().cloned());
+            frontier = next;
+        }
+        let chars = |b: &[u8]| b.iter().map(|&c| c as char).collect::<Vec<char>>();
+        for p in &seqs {
+            for t in seqs.iter().filter(|t| t.len() <= 3) {
+                for esc in [None, Some(b'!'), Some(b'%')] {
+                    for cs in [false, true] {
+                        let fast = like_bytes(p, t, esc, cs);
+                        let slow = like_rec(&chars(p), &chars(t), esc.map(char::from), cs);
+                        assert_eq!(fast, slow, "{:?} LIKE {:?} esc={esc:?} cs={cs}", t, p);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

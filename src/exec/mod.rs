@@ -5320,7 +5320,8 @@ impl Connection {
             return None;
         }
         let obj = self.schema.table(&tref.name)?;
-        let Ok(Statement::CreateTable(ct)) = sql::parse_one(obj.sql.as_deref()?) else {
+        let stmt = self.schema.parse_sql(obj.sql.as_deref()?).ok()?;
+        let Statement::CreateTable(ct) = &*stmt else {
             return None;
         };
         Some(
@@ -15702,6 +15703,11 @@ impl Connection {
             Some(s) => s,
             None => return Ok(None),
         };
+        // An ordinary table's stored SQL begins `CREATE TABLE` — rule it out
+        // without parsing the whole definition (this runs for every query).
+        if is_plain_create_table(sql) {
+            return Ok(None);
+        }
         let cvt = match sql::parse_one(sql) {
             Ok(Statement::CreateVirtualTable(cvt)) => cvt,
             _ => return Ok(None),
@@ -20799,6 +20805,8 @@ impl Connection {
         let promo_tables = sel
             .from
             .as_ref()
+            // `promote_comma_join_ons` only rewrites a FROM with joins.
+            .filter(|f| !f.joins.is_empty())
             .map(|f| self.comma_join_table_columns(f))
             .unwrap_or_default();
         let rewritten;
@@ -24459,9 +24467,13 @@ impl Connection {
                 q
             };
         }
-        // A built-in aggregate over frames that only grow at the end is folded
-        // incrementally: `run` holds the fold over the ordered positions
-        // `run_start..run_end`. Any other frame (or an EXCLUDE) re-folds.
+        // A built-in aggregate is folded incrementally (no EXCLUDE): `run` holds
+        // the fold over the ordered positions `run_start..run_end`. A frame end
+        // that advances steps the new rows; a frame start that advances removes
+        // the departing rows with `xInverse` (SQLite's `windowCodeStep` order:
+        // inverses first, then steps). `min`/`max` have no inverse and re-fold
+        // when the start moves; an EXCLUDE always re-folds (SQLite's
+        // `windowFullScan`).
         let mut run: Option<(usize, usize, window_agg::RunAgg)> = None;
         // Ranking values per ordered position.
         for p in 0..m {
@@ -24556,8 +24568,19 @@ impl Connection {
                     && window_agg::RunAgg::new(lname, star).is_some() =>
                 {
                     let (fstart, fend) = frame_of(p);
+                    let fend = fend.max(fstart);
                     let (from, mut acc) = match run.take() {
-                        Some((s, e, acc)) if s == fstart && e <= fend => (e, acc),
+                        Some((s, e, mut acc))
+                            if fstart >= s && fend >= e && (fstart == s || acc.has_inverse()) =>
+                        {
+                            // Rows leaving the front that were stepped in.
+                            for k in s..fstart.min(e) {
+                                if passes[ordered[k]] {
+                                    acc.inverse(&arg_vals[ordered[k]]);
+                                }
+                            }
+                            (e.max(fstart), acc)
+                        }
                         _ => (
                             fstart,
                             window_agg::RunAgg::new(lname, star).expect("checked above"),
@@ -24569,7 +24592,7 @@ impl Connection {
                         }
                     }
                     let v = acc.value()?;
-                    run = Some((fstart, fend.max(from), acc));
+                    run = Some((fstart, fend, acc));
                     v
                 }
                 // Aggregate windows over the frame (honoring any FILTER mask).
@@ -29043,6 +29066,8 @@ impl Connection {
         let promo_tables = sel
             .from
             .as_ref()
+            // `promote_comma_join_ons` only rewrites a FROM with joins.
+            .filter(|f| !f.joins.is_empty())
             .map(|f| self.comma_join_table_columns(f))
             .unwrap_or_default();
         let rewritten;
@@ -39193,8 +39218,19 @@ impl Connection {
         payload: &[u8],
         encoding: crate::format::TextEncoding,
     ) -> Result<Vec<Value>> {
-        let record = decode_record(payload, encoding)?;
+        let mut record = decode_record(payload, encoding)?;
         let n = meta.columns.len();
+        // Fast path: no generated columns and no defaults to fill — the record
+        // maps 1:1 onto the declared columns, so reuse its vector in place.
+        if record.len() == n && meta.generated.iter().all(|g| g.is_none()) {
+            promote_real_columns(meta, &mut record);
+            if let Some(ipk) = meta.ipk
+                && ipk < n
+            {
+                record[ipk] = Value::Integer(rowid);
+            }
+            return Ok(record);
+        }
         let mut values = alloc::vec![Value::Null; n];
         let p = Params::default();
         // Map stored record values onto declared columns, skipping VIRTUAL
@@ -39213,7 +39249,7 @@ impl Connection {
                 continue;
             }
             if ri < record.len() {
-                values[i] = record[ri].clone();
+                values[i] = core::mem::take(&mut record[ri]);
             } else if let Some(e) = def {
                 values[i] = eval::eval(e, &EvalCtx::rowless(&p))?;
             }
@@ -41059,6 +41095,16 @@ struct LiveScanCursor<'a> {
     /// Optional inclusive rowid bounds: rows outside them are not visited.
     lo: Option<i64>,
     hi: Option<i64>,
+    /// Lazy mode (a table with no generated columns): the current row's raw
+    /// record and its parsed field locations, decoded one column at a time on
+    /// `column` (like SQLite's `OP_Column`) instead of eagerly into `current`.
+    /// Rows whose record is shorter than the declared column count (columns
+    /// added by `ALTER TABLE ADD COLUMN` since) fall back to `current`.
+    lazy_ok: bool,
+    lazy: bool,
+    buf: Vec<u8>,
+    fields: Vec<crate::format::record::FieldLoc>,
+    rowid: i64,
 }
 
 impl<'a> LiveScanCursor<'a> {
@@ -41073,16 +41119,32 @@ impl<'a> LiveScanCursor<'a> {
             current: Vec::new(),
             lo: None,
             hi: None,
+            lazy_ok: encoding == crate::format::TextEncoding::Utf8
+                && meta.generated.iter().all(|g| g.is_none()),
+            lazy: false,
+            buf: Vec::new(),
+            fields: Vec::new(),
+            rowid: 0,
         }
     }
 
     /// Decode the row at the current cursor position into `current`, appending the
     /// hidden trailing rowid when the scan carries one.
     fn load_current(&mut self) -> Result<()> {
-        let rowid = self.cur.rowid()?;
-        let mut values =
-            self.conn
-                .decode_full_row(self.meta, rowid, &self.cur.payload()?, self.encoding)?;
+        let rowid = self.cur.read_into(&mut self.buf)?;
+        self.rowid = rowid;
+        if self.lazy_ok {
+            crate::format::record::record_fields(&self.buf, &mut self.fields)?;
+            if self.fields.len() == self.meta.columns.len() {
+                self.lazy = true;
+                self.current.clear();
+                return Ok(());
+            }
+        }
+        self.lazy = false;
+        let mut values = self
+            .conn
+            .decode_full_row(self.meta, rowid, &self.buf, self.encoding)?;
         if self.has_rowid {
             values.push(Value::Integer(rowid));
         }
@@ -41113,6 +41175,7 @@ impl vdbe::Cursor0Source for LiveScanCursor<'_> {
             Ok(true)
         } else {
             self.current = Vec::new();
+            self.lazy = false;
             Ok(false)
         }
     }
@@ -41122,11 +41185,37 @@ impl vdbe::Cursor0Source for LiveScanCursor<'_> {
             Ok(true)
         } else {
             self.current = Vec::new();
+            self.lazy = false;
             Ok(false)
         }
     }
     fn column(&self, col: usize) -> Value {
-        self.current.get(col).cloned().unwrap_or(Value::Null)
+        if !self.lazy {
+            return self.current.get(col).cloned().unwrap_or(Value::Null);
+        }
+        // Lazy: mirror `decode_full_row`'s fast path for exactly this column —
+        // the IPK reads the rowid, a REAL-affinity integer reads as a real, and
+        // the slot past the declared columns is the hidden rowid.
+        let n = self.meta.columns.len();
+        if col >= n {
+            return if self.has_rowid && col == n {
+                Value::Integer(self.rowid)
+            } else {
+                Value::Null
+            };
+        }
+        if self.meta.ipk == Some(col) {
+            return Value::Integer(self.rowid);
+        }
+        // The header was validated against the record in `load_current`, and a
+        // UTF-8 field decode (lazy mode requires UTF-8) cannot fail.
+        match crate::format::record::decode_field(&self.buf, self.fields[col], self.encoding) {
+            Ok(Value::Integer(i)) if self.meta.columns[col].affinity == eval::Affinity::Real => {
+                Value::Real(i as f64)
+            }
+            Ok(v) => v,
+            Err(_) => Value::Null,
+        }
     }
 }
 
@@ -45406,6 +45495,30 @@ fn json_each_children(
 /// realify it (`typeof` = `real`, renders/compares as a float). Only strict REAL
 /// affinity promotes; NUMERIC keeps integers. Applied at every point a stored
 /// record — table row or covering-index record — is mapped onto declared columns.
+/// Whether stored schema SQL starts `CREATE TABLE` (any case, whitespace
+/// between the keywords) — i.e. it is certainly not a `CREATE VIRTUAL TABLE`.
+/// Anything else (including a comment between the keywords) answers `false`,
+/// so callers fall back to a full parse.
+fn is_plain_create_table(sql: &str) -> bool {
+    let rest = sql.trim_start();
+    if !rest
+        .get(..6)
+        .is_some_and(|k| k.eq_ignore_ascii_case("create"))
+    {
+        return false;
+    }
+    let rest = &rest[6..];
+    let after = rest.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+    after.len() < rest.len()
+        && after
+            .get(..5)
+            .is_some_and(|k| k.eq_ignore_ascii_case("table"))
+        && after[5..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+}
+
 fn promote_real_columns(meta: &TableMeta, values: &mut [Value]) {
     for (i, col) in meta.columns.iter().enumerate() {
         if col.affinity == eval::Affinity::Real

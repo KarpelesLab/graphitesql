@@ -10,6 +10,7 @@
 use super::page::{BtreePage, Payload};
 use crate::error::{Error, Result};
 use crate::pager::PageSource;
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
 /// Reassemble a full payload, following the overflow-page chain if needed.
@@ -167,6 +168,23 @@ impl<'p> TableCursor<'p> {
         read_payload(self.pager, frame.page.data(), &cell.payload)
     }
 
+    /// The rowid and full row record at the cursor, the record copied into
+    /// `buf` (cleared first) so a scan can reuse one buffer for every row.
+    pub fn read_into(&self, buf: &mut Vec<u8>) -> Result<i64> {
+        let frame = self.leaf_frame()?;
+        let cell = frame
+            .page
+            .table_leaf_cell(frame.idx, self.pager.usable_size())?;
+        buf.clear();
+        let p = &cell.payload;
+        if p.overflow == 0 && p.local_len == p.total_len {
+            buf.extend_from_slice(&frame.page.data()[p.local_offset..p.local_offset + p.local_len]);
+        } else {
+            buf.extend_from_slice(&read_payload(self.pager, frame.page.data(), p)?);
+        }
+        Ok(cell.rowid)
+    }
+
     /// Advance to the next row. Returns `false` when the cursor moves past the
     /// last row.
     #[allow(clippy::should_implement_trait)] // a fallible cursor, not an Iterator
@@ -193,20 +211,19 @@ impl<'p> TableCursor<'p> {
             let page = BtreePage::parse(self.pager.page(page_no)?)?;
             if page.page_type().is_leaf() {
                 let n = page.num_cells();
-                let usable = self.pager.usable_size();
-                // First cell whose rowid >= target (binary search, as SQLite's
-                // `sqlite3BtreeTableMoveto`).
-                let (mut lo, mut hi) = (0usize, n);
+                // First cell whose rowid >= target (binary search: leaf rowids
+                // are strictly ascending).
+                let (mut lo, mut hi) = (0, n);
                 while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    if page.table_leaf_cell(mid, usable)?.rowid < target {
+                    let mid = lo + (hi - lo) / 2;
+                    if page.table_leaf_rowid(mid)? < target {
                         lo = mid + 1;
                     } else {
                         hi = mid;
                     }
                 }
                 let idx = lo;
-                let exact = idx < n && page.table_leaf_cell(idx, usable)?.rowid == target;
+                let exact = idx < n && page.table_leaf_rowid(idx)? == target;
                 let past_end = idx >= n;
                 self.stack.push(Frame { page, idx });
                 if past_end {
@@ -219,9 +236,10 @@ impl<'p> TableCursor<'p> {
             } else {
                 // Interior table: descend at the first cell whose key >= target,
                 // else the right pointer.
-                let (mut lo, mut hi) = (0usize, page.num_cells());
+                let n = page.num_cells();
+                let (mut lo, mut hi) = (0, n);
                 while lo < hi {
-                    let mid = (lo + hi) / 2;
+                    let mid = lo + (hi - lo) / 2;
                     if page.table_interior_key(mid)? < target {
                         lo = mid + 1;
                     } else {
@@ -294,6 +312,13 @@ impl<'p> IndexCursor<'p> {
     /// Return the next index-key payload in key order, or `None` at the end.
     #[allow(clippy::should_implement_trait)] // a fallible cursor, not an Iterator
     pub fn next(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(self.next_ref()?.map(Cow::into_owned))
+    }
+
+    /// Like [`next`](Self::next), but borrows the key payload straight from
+    /// the page when it has no overflow chain (the common case), avoiding a
+    /// per-entry allocation.
+    pub fn next_ref(&mut self) -> Result<Option<Cow<'_, [u8]>>> {
         if !self.started {
             self.started = true;
             let root = BtreePage::parse(self.pager.page(self.root)?)?;
@@ -303,8 +328,9 @@ impl<'p> IndexCursor<'p> {
             });
         }
 
-        let usable = self.pager.usable_size();
-        loop {
+        // Find the (frame, cell) to yield, then borrow it once the stack is
+        // no longer being mutated.
+        let cell = loop {
             let top = match self.stack.last_mut() {
                 Some(t) => t,
                 None => return Ok(None),
@@ -314,9 +340,7 @@ impl<'p> IndexCursor<'p> {
                 if top.step < top.page.num_cells() {
                     let i = top.step;
                     top.step += 1;
-                    let cell = top.page.index_cell(i, usable)?;
-                    let payload = read_payload(self.pager, top.page.data(), &cell.payload)?;
-                    return Ok(Some(payload));
+                    break i;
                 }
                 self.stack.pop();
                 continue;
@@ -332,8 +356,7 @@ impl<'p> IndexCursor<'p> {
             top.step += 1;
             if step % 2 == 0 {
                 // Descend child step/2.
-                let k = step / 2;
-                let child = top.page.child_pointer(k)?;
+                let child = top.page.child_pointer(step / 2)?;
                 let child_page = BtreePage::parse(self.pager.page(child)?)?;
                 self.stack.push(IndexFrame {
                     page: child_page,
@@ -341,11 +364,65 @@ impl<'p> IndexCursor<'p> {
                 });
             } else {
                 // Yield cell step/2.
-                let k = step / 2;
-                let cell = top.page.index_cell(k, usable)?;
-                let payload = read_payload(self.pager, top.page.data(), &cell.payload)?;
-                return Ok(Some(payload));
+                break step / 2;
             }
+        };
+        let page = &self.stack.last().expect("frame just yielded a cell").page;
+        cell_record(self.pager, page, cell).map(Some)
+    }
+
+    /// Position the cursor so the next [`next`](Self::next) /
+    /// [`next_ref`](Self::next_ref) yields the first entry (in key order) for
+    /// which `before` is `false`. `before` must be monotone over the index's key
+    /// order — `true` for a (possibly empty) prefix of entries, then `false` —
+    /// e.g. "this record sorts below the seek key". Binary-searches each page on
+    /// the way down, so the seek costs `O(height · log(cells))` comparisons
+    /// rather than a walk over every entry left of the target.
+    pub fn seek(&mut self, mut before: impl FnMut(&[u8]) -> Result<bool>) -> Result<()> {
+        self.stack.clear();
+        self.started = true;
+        let mut page_no = self.root;
+        loop {
+            let page = BtreePage::parse(self.pager.page(page_no)?)?;
+            let n = page.num_cells();
+            // First cell `i` that is not `before` the target.
+            let (mut lo, mut hi) = (0, n);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if before(&cell_record(self.pager, &page, mid)?)? {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if page.page_type().is_leaf() {
+                self.stack.push(IndexFrame { page, step: lo });
+                return Ok(());
+            }
+            // Interior: the target lies in child `lo` (left of cell `lo`), or
+            // is cell `lo` itself. Descend the child; once it is exhausted the
+            // frame's next step (`2·lo + 1`) yields cell `lo` (or pops the frame
+            // when `lo == n`, the right-most child).
+            let child = page.child_pointer(lo)?;
+            self.stack.push(IndexFrame {
+                page,
+                step: 2 * lo + 1,
+            });
+            page_no = child;
         }
+    }
+}
+
+/// The full key payload of index cell `i` on `page`: borrowed from the page
+/// when it has no overflow chain, else reassembled.
+fn cell_record<'a>(pager: &dyn PageSource, page: &'a BtreePage, i: usize) -> Result<Cow<'a, [u8]>> {
+    let cell = page.index_cell(i, pager.usable_size())?;
+    let p = &cell.payload;
+    if p.overflow == 0 && p.local_len == p.total_len {
+        Ok(Cow::Borrowed(
+            &page.data()[p.local_offset..p.local_offset + p.local_len],
+        ))
+    } else {
+        Ok(Cow::Owned(read_payload(pager, page.data(), p)?))
     }
 }

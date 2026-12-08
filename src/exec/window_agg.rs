@@ -6,6 +6,9 @@
 //! the partition size. [`RunAgg`] instead keeps the fold's state and steps only
 //! the rows newly added to the frame. Each supported aggregate is a left fold in
 //! frame order, so the incremental value is identical to a from-scratch fold.
+//! Frames whose start also advances (sliding `ROWS`/`RANGE`/`GROUPS` frames)
+//! remove the departing rows with [`RunAgg::inverse`] — SQLite's `xInverse` —
+//! reproducing SQLite's results exactly, including its sticky REAL-ness.
 
 use crate::error::Result;
 use crate::exec::eval::{self, SumState};
@@ -93,6 +96,35 @@ impl RunAgg {
                         *best = Some(v.clone());
                     }
                 }
+            }
+        }
+    }
+
+    /// Whether this aggregate can remove rows from the front of its frame
+    /// ([`inverse`](Self::inverse)) — SQLite's `xInverse`. `min`/`max` cannot.
+    pub(crate) fn has_inverse(&self) -> bool {
+        !matches!(self, RunAgg::MinMax { .. })
+    }
+
+    /// Remove one frame row previously passed to [`step`](Self::step) — the
+    /// `xInverse` of `count` / `sum` / `total` / `avg` (`countInverse` /
+    /// `sumInverse`), so a sliding frame costs O(1) per row instead of a
+    /// re-fold. Only valid when [`has_inverse`](Self::has_inverse).
+    pub(crate) fn inverse(&mut self, args: &[Value]) {
+        let v = args.first().filter(|v| !matches!(v, Value::Null));
+        match self {
+            RunAgg::Count { star, n } => {
+                if *star || v.is_some() {
+                    *n -= 1;
+                }
+            }
+            RunAgg::Sum { st, .. } => {
+                if let Some(v) = v {
+                    st.inverse(v);
+                }
+            }
+            RunAgg::MinMax { .. } => {
+                debug_assert!(false, "min/max have no inverse");
             }
         }
     }

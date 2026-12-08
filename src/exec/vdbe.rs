@@ -6376,13 +6376,14 @@ fn run_rows_multi_impl(
                 // Apply SQLite's pre-comparison affinity to the operands (exactly
                 // as the tree-walker does) before comparing under the resolved
                 // collating sequence.
-                let (l, r) = crate::exec::eval::apply_comparison_affinity(
-                    regs[*lhs].clone(),
+                regs[*dest] = crate::exec::eval::compare_with_affinity(
+                    *op,
+                    &regs[*lhs],
                     *la,
-                    regs[*rhs].clone(),
+                    &regs[*rhs],
                     *ra,
+                    *coll,
                 );
-                regs[*dest] = crate::exec::eval::compare_op(*op, &l, &r, *coll);
             }
             Op::And { lhs, rhs, dest } => {
                 regs[*dest] = three_valued_and(&regs[*lhs], &regs[*rhs]);
