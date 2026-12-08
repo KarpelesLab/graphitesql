@@ -1,0 +1,601 @@
+//! SQLite's parse-tree objects — `Expr`, `ExprList`, `SrcList`, `Select`
+//! (sqliteInt.h) — and their construction from graphitesql's AST, which plays
+//! the role of parse.y's grammar actions (`sqlite3PExpr`, `sqlite3ExprAlloc`,
+//! `sqlite3ExprListAppend`, `sqlite3SrcListAppendFromTerm`, `sqlite3SelectNew`,
+//! `binaryToUnaryIfNull`, …).
+//!
+//! The code generator works only on these structures, exactly as SQLite's
+//! does, so ports of expr.c/select.c/where.c read like the C.
+
+use crate::error::{Error, Result};
+use crate::sql::ast;
+use crate::vm::schema::Table;
+use alloc::boxed::Box;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+// Token codes (parse.h). The values matter: comparison and arithmetic
+// opcodes are numerically equal to their token (`OP_Eq == TK_EQ`).
+pub const TK_NOT: u8 = 19;
+pub const TK_OR: u8 = 43;
+pub const TK_AND: u8 = 44;
+pub const TK_IS: u8 = 45;
+pub const TK_ISNOT: u8 = 46;
+pub const TK_BETWEEN: u8 = 49;
+pub const TK_IN: u8 = 50;
+pub const TK_ISNULL: u8 = 51;
+pub const TK_NOTNULL: u8 = 52;
+pub const TK_NE: u8 = 53;
+pub const TK_EQ: u8 = 54;
+pub const TK_GT: u8 = 55;
+pub const TK_LE: u8 = 56;
+pub const TK_LT: u8 = 57;
+pub const TK_GE: u8 = 58;
+pub const TK_ID: u8 = 60;
+pub const TK_BITAND: u8 = 103;
+pub const TK_BITOR: u8 = 104;
+pub const TK_LSHIFT: u8 = 105;
+pub const TK_RSHIFT: u8 = 106;
+pub const TK_PLUS: u8 = 107;
+pub const TK_MINUS: u8 = 108;
+pub const TK_STAR: u8 = 109;
+pub const TK_SLASH: u8 = 110;
+pub const TK_REM: u8 = 111;
+pub const TK_CONCAT: u8 = 112;
+pub const TK_COLLATE: u8 = 114;
+pub const TK_BITNOT: u8 = 115;
+pub const TK_STRING: u8 = 118;
+pub const TK_NULL: u8 = 122;
+pub const TK_SELECT: u8 = 139;
+pub const TK_FLOAT: u8 = 154;
+pub const TK_BLOB: u8 = 155;
+pub const TK_INTEGER: u8 = 156;
+pub const TK_VARIABLE: u8 = 157;
+pub const TK_CASE: u8 = 158;
+pub const TK_COLUMN: u8 = 168;
+pub const TK_AGG_FUNCTION: u8 = 169;
+pub const TK_AGG_COLUMN: u8 = 170;
+pub const TK_TRUEFALSE: u8 = 171;
+pub const TK_FUNCTION: u8 = 172;
+pub const TK_UPLUS: u8 = 173;
+pub const TK_UMINUS: u8 = 174;
+pub const TK_TRUTH: u8 = 175;
+pub const TK_REGISTER: u8 = 176;
+pub const TK_VECTOR: u8 = 177;
+pub const TK_IF_NULL_ROW: u8 = 179;
+pub const TK_ASTERISK: u8 = 180;
+pub const TK_SPAN: u8 = 181;
+pub const TK_NULLS: u8 = 83;
+pub const TK_CAST: u8 = 36;
+pub const TK_EXISTS: u8 = 20;
+pub const TK_RAISE: u8 = 72;
+
+// Expr.flags (EP_*).
+pub const EP_OuterON: u32 = 0x000001;
+pub const EP_InnerON: u32 = 0x000002;
+pub const EP_Distinct: u32 = 0x000004;
+pub const EP_HasFunc: u32 = 0x000008;
+pub const EP_Agg: u32 = 0x000010;
+pub const EP_FixedCol: u32 = 0x000020;
+pub const EP_VarSelect: u32 = 0x000040;
+pub const EP_DblQuoted: u32 = 0x000080;
+pub const EP_InfixFunc: u32 = 0x000100;
+pub const EP_Collate: u32 = 0x000200;
+pub const EP_Commuted: u32 = 0x000400;
+pub const EP_IntValue: u32 = 0x000800;
+pub const EP_xIsSelect: u32 = 0x001000;
+pub const EP_Skip: u32 = 0x002000;
+pub const EP_Reduced: u32 = 0x004000;
+pub const EP_Win: u32 = 0x008000;
+pub const EP_TokenOnly: u32 = 0x010000;
+pub const EP_IfNullRow: u32 = 0x040000;
+pub const EP_Unlikely: u32 = 0x080000;
+pub const EP_ConstFunc: u32 = 0x100000;
+pub const EP_CanBeNull: u32 = 0x200000;
+pub const EP_Subquery: u32 = 0x400000;
+pub const EP_Leaf: u32 = 0x800000;
+pub const EP_WinFunc: u32 = 0x1000000;
+pub const EP_Quoted: u32 = 0x4000000;
+pub const EP_IsTrue: u32 = 0x10000000;
+pub const EP_IsFalse: u32 = 0x20000000;
+/// `EP_Propagate`: properties that propagate from children to parents.
+pub const EP_Propagate: u32 = EP_Collate | EP_Subquery | EP_HasFunc;
+
+/// One node of an expression tree (`struct Expr`).
+#[derive(Debug, Clone, Default)]
+pub struct Expr {
+    /// `op`: a `TK_*` code.
+    pub op: u8,
+    /// `affExpr`: affinity, or `OE_*` for `TK_RAISE`.
+    pub aff_expr: u8,
+    /// `op2`: secondary operator (`TK_REGISTER`'s original op, `TK_TRUTH`'s
+    /// `TK_IS`/`TK_ISNOT`, `OP_Column` p5 flags for `TK_COLUMN`).
+    pub op2: u8,
+    /// `flags` (`EP_*`).
+    pub flags: u32,
+    /// `u.zToken`.
+    pub u_token: Option<String>,
+    /// `u.iValue` when `EP_IntValue`; also the i64 value of a non-EP_IntValue
+    /// `TK_INTEGER` (the C code re-parses the token; graphite's parser
+    /// already did).
+    pub i_value: i64,
+    /// Parsed value of a `TK_FLOAT` token (`sqlite3AtoF(zToken)`).
+    pub r_value: f64,
+    /// Decoded bytes of a `TK_BLOB` literal.
+    pub blob: Vec<u8>,
+    /// `pLeft`.
+    pub p_left: Option<Box<Expr>>,
+    /// `pRight`.
+    pub p_right: Option<Box<Expr>>,
+    /// `x.pList`.
+    pub x_list: Option<ExprList>,
+    /// `x.pSelect`.
+    pub x_select: Option<Box<Select>>,
+    /// `iTable`: cursor number (`TK_COLUMN`), register (`TK_REGISTER`), …
+    pub i_table: i32,
+    /// `iColumn`: column number (-1 = rowid), or variable number.
+    pub i_column: i16,
+    /// `iAgg`.
+    pub i_agg: i16,
+    /// `y.pTab` for `TK_COLUMN`.
+    pub y_tab: Option<Rc<Table>>,
+    /// `y.nReg` for `TK_NULLS`.
+    pub y_n_reg: i32,
+}
+
+impl Expr {
+    /// `ExprHasProperty(p, mask)`.
+    pub fn has(&self, mask: u32) -> bool {
+        self.flags & mask != 0
+    }
+    /// `sqlite3ExprAlloc` for a leaf.
+    pub fn leaf(op: u8) -> Expr {
+        Expr {
+            op,
+            flags: EP_Leaf,
+            i_agg: -1,
+            ..Expr::default()
+        }
+    }
+    /// `sqlite3ExprInt32` / an `EP_IntValue` integer.
+    pub fn int(v: i32) -> Expr {
+        let mut e = Expr::leaf(TK_INTEGER);
+        e.flags |= EP_IntValue | EP_TokenOnly | if v != 0 { EP_IsTrue } else { EP_IsFalse };
+        e.i_value = v as i64;
+        e
+    }
+    /// `sqlite3PExpr`: an operator node; propagates `EP_Propagate` flags.
+    pub fn pexpr(op: u8, l: Option<Expr>, r: Option<Expr>) -> Expr {
+        let mut e = Expr {
+            op,
+            i_agg: -1,
+            ..Expr::default()
+        };
+        e.p_left = l.map(Box::new);
+        e.p_right = r.map(Box::new);
+        e.set_height_and_flags();
+        e
+    }
+    /// `exprSetHeight` / `sqlite3ExprSetHeightAndFlags`: propagate flags.
+    pub fn set_height_and_flags(&mut self) {
+        let mut f = 0;
+        if let Some(l) = &self.p_left {
+            f |= l.flags & EP_Propagate;
+        }
+        if let Some(r) = &self.p_right {
+            f |= r.flags & EP_Propagate;
+        }
+        if let Some(list) = &self.x_list {
+            for it in &list.a {
+                f |= it.p_expr.flags & EP_Propagate;
+            }
+        }
+        self.flags |= f;
+    }
+    /// `pLeft` (panics if absent: callers check the operator first).
+    pub fn left(&self) -> &Expr {
+        self.p_left
+            .as_deref()
+            .expect("expression has a left operand")
+    }
+    /// `pRight`.
+    pub fn right(&self) -> &Expr {
+        self.p_right
+            .as_deref()
+            .expect("expression has a right operand")
+    }
+}
+
+/// `ENAME_NAME`: `zEName` is an AS-name.
+pub const ENAME_NAME: u8 = 0;
+/// `ENAME_SPAN`: `zEName` is the original expression text.
+pub const ENAME_SPAN: u8 = 1;
+/// `ENAME_TAB`: `zEName` is `DB.TABLE.NAME` (expanded `*`).
+pub const ENAME_TAB: u8 = 2;
+
+/// One item of an `ExprList` (`struct ExprList_item`).
+#[derive(Debug, Clone, Default)]
+pub struct ExprListItem {
+    /// `pExpr`.
+    pub p_expr: Expr,
+    /// `zEName`.
+    pub z_e_name: Option<String>,
+    /// `fg.eEName`.
+    pub e_e_name: u8,
+    /// `fg.sortFlags`.
+    pub sort_flags: u8,
+    /// `fg.bNulls`: NULLS FIRST/LAST was given.
+    pub b_nulls: bool,
+    /// `u.x.iOrderByCol`.
+    pub i_order_by_col: u16,
+    /// `fg.done`.
+    pub done: bool,
+    /// `fg.reusable` / `u.iConstExprReg` for `Parse.pConstExpr`.
+    pub reusable: bool,
+    /// `u.iConstExprReg`.
+    pub i_const_expr_reg: i32,
+}
+
+/// A list of expressions (`struct ExprList`).
+#[derive(Debug, Clone, Default)]
+pub struct ExprList {
+    /// `a[]` (`nExpr` is `a.len()`).
+    pub a: Vec<ExprListItem>,
+}
+
+impl ExprList {
+    /// `sqlite3ExprListAppend`.
+    pub fn append(&mut self, e: Expr) {
+        self.a.push(ExprListItem {
+            p_expr: e,
+            ..ExprListItem::default()
+        });
+    }
+    /// `nExpr`.
+    pub fn n_expr(&self) -> i32 {
+        self.a.len() as i32
+    }
+}
+
+/// One `FROM` term (`struct SrcItem`).
+#[derive(Debug, Clone, Default)]
+pub struct SrcItem {
+    /// `zName`.
+    pub z_name: String,
+    /// `zAlias`.
+    pub z_alias: Option<String>,
+    /// `pSTab`: the resolved table.
+    pub p_tab: Option<Rc<Table>>,
+    /// `iCursor`.
+    pub i_cursor: i32,
+    /// `colUsed`: bitmask of columns used (bit 63 = any column >= 63).
+    pub col_used: u64,
+    /// `fg.notIndexed`.
+    pub not_indexed: bool,
+    /// `u1.zIndexedBy`.
+    pub z_indexed_by: Option<String>,
+    /// `fg.jointype`.
+    pub jointype: u8,
+}
+
+/// The `FROM` clause (`struct SrcList`).
+#[derive(Debug, Clone, Default)]
+pub struct SrcList {
+    /// `a[]`.
+    pub a: Vec<SrcItem>,
+}
+
+/// A `SELECT` (`struct Select`), the parts this port handles.
+#[derive(Debug, Clone, Default)]
+pub struct Select {
+    /// `pEList`: result columns.
+    pub p_e_list: ExprList,
+    /// `pSrc`.
+    pub p_src: SrcList,
+    /// `pWhere`.
+    pub p_where: Option<Expr>,
+    /// `pGroupBy`.
+    pub p_group_by: Option<ExprList>,
+    /// `pHaving`.
+    pub p_having: Option<Expr>,
+    /// `pOrderBy`.
+    pub p_order_by: Option<ExprList>,
+    /// `pLimit` (`TK_LIMIT`: left = limit, right = offset).
+    pub p_limit: Option<(Expr, Option<Expr>)>,
+    /// `selFlags` (`SF_*`).
+    pub sel_flags: u32,
+    /// `iLimit` / `iOffset` registers.
+    pub i_limit: i32,
+    /// `iOffset`.
+    pub i_offset: i32,
+}
+
+/// `SF_Distinct`.
+pub const SF_Distinct: u32 = 0x0000001;
+/// `SF_Aggregate`.
+pub const SF_Aggregate: u32 = 0x0000008;
+/// `SF_Values`.
+pub const SF_Values: u32 = 0x0000200;
+/// `SF_MultiValue`.
+pub const SF_MultiValue: u32 = 0x0000400;
+
+fn unsupported(what: &'static str) -> Error {
+    Error::Unsupported(what)
+}
+
+/// `sqlite3PExprIsNull` (parse.y): `ISNULL`/`NOTNULL` of a literal folds
+/// to the integer 0/1.
+fn pexpr_is_null(op: u8, left: Expr) -> Expr {
+    let mut p = &left;
+    while p.op == TK_UPLUS || p.op == TK_UMINUS {
+        p = p.left();
+    }
+    match p.op {
+        TK_INTEGER | TK_STRING | TK_FLOAT | TK_BLOB => {
+            let mut e = Expr::int(i32::from(op == TK_NOTNULL));
+            e.op2 = 1;
+            e
+        }
+        _ => Expr::pexpr(op, Some(left), None),
+    }
+}
+
+/// Variable-number state for `sqlite3ExprAssignVarNumber` (`Parse.nVar` +
+/// `Parse.pVList`).
+#[derive(Debug, Clone, Default)]
+pub struct VarList {
+    /// `nVar`.
+    pub n_var: i32,
+    /// Names by variable number - 1 (`None` for `?`/`?NNN`).
+    pub names: Vec<Option<String>>,
+}
+
+impl VarList {
+    /// `sqlite3ExprAssignVarNumber`: the number of a parameter.
+    pub fn assign(&mut self, p: &crate::sql::token::Param) -> i32 {
+        let x = match p {
+            crate::sql::token::Param::Anonymous => {
+                self.n_var += 1;
+                self.n_var
+            }
+            crate::sql::token::Param::Numbered(n) => {
+                let x = *n as i32;
+                if x > self.n_var {
+                    self.n_var = x;
+                }
+                x
+            }
+            crate::sql::token::Param::Named(name) => {
+                if let Some(i) = self.names.iter().position(|n| n.as_deref() == Some(name)) {
+                    i as i32 + 1
+                } else {
+                    self.n_var += 1;
+                    let x = self.n_var;
+                    self.set_name(x, name);
+                    x
+                }
+            }
+        };
+        if self.names.len() < self.n_var as usize {
+            self.names.resize(self.n_var as usize, None);
+        }
+        x
+    }
+    fn set_name(&mut self, x: i32, name: &str) {
+        if self.names.len() < x as usize {
+            self.names.resize(x as usize, None);
+        }
+        self.names[x as usize - 1] = Some(name.to_string());
+    }
+}
+
+/// Build an [`Expr`] from an AST expression (the parse.y actions).
+pub fn expr_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::{BinaryOp as B, Expr as A, Literal as L, UnaryOp as U};
+    Ok(match e {
+        A::Literal(l) => match l {
+            L::Null => Expr::leaf(TK_NULL),
+            L::Integer(v) => {
+                if *v == i64::MIN {
+                    // `-9223372036854775808` folded by graphite's parser:
+                    // SQLite sees TK_UMINUS over the token 9223372036854775808.
+                    let mut i = Expr::leaf(TK_INTEGER);
+                    i.i_value = i64::MIN;
+                    i.u_token = Some("9223372036854775808".into());
+                    Expr::pexpr(TK_UMINUS, Some(i), None)
+                } else {
+                    let mut i = Expr::leaf(TK_INTEGER);
+                    i.i_value = *v;
+                    if (0..=i32::MAX as i64).contains(v) {
+                        i.flags |= EP_IntValue
+                            | EP_TokenOnly
+                            | if *v != 0 { EP_IsTrue } else { EP_IsFalse };
+                    } else {
+                        i.u_token = Some(v.to_string());
+                    }
+                    i
+                }
+            }
+            L::Real(r) => {
+                let mut f = Expr::leaf(TK_FLOAT);
+                f.r_value = *r;
+                f
+            }
+            L::Str(s) => {
+                let mut f = Expr::leaf(TK_STRING);
+                f.u_token = Some(s.clone());
+                f
+            }
+            L::Blob(b) => {
+                let mut f = Expr::leaf(TK_BLOB);
+                f.blob = b.clone();
+                f
+            }
+            L::Boolean(b) => {
+                // `TRUE`/`FALSE` identifiers become TK_TRUEFALSE.
+                let mut f = Expr::leaf(TK_TRUEFALSE);
+                f.flags |= if *b { EP_IsTrue } else { EP_IsFalse };
+                f.u_token = Some(if *b { "true".into() } else { "false".into() });
+                f
+            }
+        },
+        A::Parameter(p) => {
+            let mut v = Expr::leaf(TK_VARIABLE);
+            v.i_column = vars.assign(p) as i16;
+            v.u_token = Some("?".into());
+            v
+        }
+        A::Column {
+            schema,
+            table,
+            column,
+            quoted,
+            ..
+        } => {
+            // TK_ID / TK_DOT: resolved later by resolve.c.
+            let mut c = Expr::leaf(TK_ID);
+            c.u_token = Some(column.clone());
+            if *quoted {
+                c.flags |= EP_DblQuoted;
+            }
+            if schema.is_some() {
+                return Err(unsupported("vm: schema-qualified column"));
+            }
+            if let Some(t) = table {
+                // Store the qualifier on the left (TK_DOT shape).
+                let mut q = Expr::leaf(TK_ID);
+                q.u_token = Some(t.clone());
+                c.p_left = Some(Box::new(q));
+            }
+            c
+        }
+        A::Unary { op, expr } => {
+            let x = expr_from_ast(expr, vars)?;
+            match op {
+                U::Negate => Expr::pexpr(TK_UMINUS, Some(x), None),
+                U::Identity => Expr::pexpr(TK_UPLUS, Some(x), None),
+                U::Not => Expr::pexpr(TK_NOT, Some(x), None),
+                U::BitNot => Expr::pexpr(TK_BITNOT, Some(x), None),
+            }
+        }
+        A::Binary { op, left, right } => {
+            let l = expr_from_ast(left, vars)?;
+            let r = expr_from_ast(right, vars)?;
+            let tk = match op {
+                B::Or => TK_OR,
+                B::And => TK_AND,
+                B::Eq => TK_EQ,
+                B::NotEq => TK_NE,
+                B::Lt => TK_LT,
+                B::LtEq => TK_LE,
+                B::Gt => TK_GT,
+                B::GtEq => TK_GE,
+                B::Is => TK_IS,
+                B::IsNot => TK_ISNOT,
+                B::Add => TK_PLUS,
+                B::Sub => TK_MINUS,
+                B::Mul => TK_STAR,
+                B::Div => TK_SLASH,
+                B::Mod => TK_REM,
+                B::Concat => TK_CONCAT,
+                B::BitAnd => TK_BITAND,
+                B::BitOr => TK_BITOR,
+                B::LShift => TK_LSHIFT,
+                B::RShift => TK_RSHIFT,
+                B::Like | B::Glob | B::JsonExtract | B::JsonExtractText => {
+                    return Err(unsupported("vm: LIKE/GLOB/-> operators"));
+                }
+            };
+            // binaryToUnaryIfNull: `x IS NULL` → TK_ISNULL, `x IS NOT NULL`
+            // → TK_NOTNULL.
+            if (tk == TK_IS || tk == TK_ISNOT) && r.op == TK_NULL {
+                let u = if tk == TK_IS { TK_ISNULL } else { TK_NOTNULL };
+                return Ok(pexpr_is_null(u, l));
+            }
+            // sqlite3ExprAnd: an AND with a literal-false operand folds to 0.
+            if tk == TK_AND
+                && (l.flags | r.flags) & (EP_OuterON | EP_InnerON | EP_IsFalse | EP_HasFunc)
+                    == EP_IsFalse
+            {
+                return Ok(Expr::int(0));
+            }
+            Expr::pexpr(tk, Some(l), Some(r))
+        }
+        A::IsNull { expr, negated } => {
+            let x = expr_from_ast(expr, vars)?;
+            pexpr_is_null(if *negated { TK_NOTNULL } else { TK_ISNULL }, x)
+        }
+        A::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let x = expr_from_ast(expr, vars)?;
+            let mut list = ExprList::default();
+            list.append(expr_from_ast(low, vars)?);
+            list.append(expr_from_ast(high, vars)?);
+            let mut b = Expr {
+                op: TK_BETWEEN,
+                i_agg: -1,
+                p_left: Some(Box::new(x)),
+                x_list: Some(list),
+                ..Expr::default()
+            };
+            b.set_height_and_flags();
+            if *negated {
+                Expr::pexpr(TK_NOT, Some(b), None)
+            } else {
+                b
+            }
+        }
+        A::Case {
+            operand,
+            when_then,
+            else_result,
+        } => {
+            let mut list = ExprList::default();
+            for (w, t) in when_then {
+                list.append(expr_from_ast(w, vars)?);
+                list.append(expr_from_ast(t, vars)?);
+            }
+            if let Some(e) = else_result {
+                list.append(expr_from_ast(e, vars)?);
+            }
+            let mut c = Expr {
+                op: TK_CASE,
+                i_agg: -1,
+                p_left: match operand {
+                    Some(o) => Some(Box::new(expr_from_ast(o, vars)?)),
+                    None => None,
+                },
+                x_list: Some(list),
+                ..Expr::default()
+            };
+            c.set_height_and_flags();
+            c
+        }
+        A::Cast { expr, type_name } => {
+            let x = expr_from_ast(expr, vars)?;
+            let mut c = Expr::pexpr(TK_CAST, Some(x), None);
+            c.u_token = Some(type_name.clone());
+            c
+        }
+        A::Paren(inner) => expr_from_ast(inner, vars)?,
+        A::Collate { expr, collation } => {
+            // sqlite3ExprAddCollateToken
+            let x = expr_from_ast(expr, vars)?;
+            let mut c = Expr::pexpr(TK_COLLATE, Some(x), None);
+            c.u_token = Some(collation.clone());
+            c.flags |= EP_Collate | EP_Skip;
+            c
+        }
+        A::Function { .. } => return Err(unsupported("vm: function calls")),
+        A::InList { .. } => return Err(unsupported("vm: IN (...)")),
+        A::RowValue(_) => return Err(unsupported("vm: row values")),
+        A::Subquery(_) | A::Exists { .. } | A::InSelect { .. } => {
+            return Err(unsupported("vm: subqueries"));
+        }
+    })
+}

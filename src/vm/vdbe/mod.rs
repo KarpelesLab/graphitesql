@@ -1,0 +1,143 @@
+//! The VDBE: program representation (`VdbeOp`, `P4`, `Vdbe`), the program
+//! builder and EXPLAIN listing (`vdbeaux`), registers (`mem`), records
+//! (`record`), cursors (`cursor`) and the interpreter (`exec`).
+//!
+//! See the `crate::vm` module docs for the overall design.
+
+pub mod cursor;
+pub mod exec;
+pub mod mem;
+pub mod record;
+pub mod vdbeaux;
+
+use crate::vm::schema::{CollSeq, FuncDef, Index, KeyInfo, Table};
+use alloc::boxed::Box;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+pub use mem::Mem;
+
+/// The P4 operand of an instruction (`union p4union` + `Op.p4type`).
+///
+/// Each variant is one `P4_*` type of vdbeInt.h; `NotUsed` is `P4_NOTUSED`.
+/// Strings are byte vectors because SQLite's are `char*` and may hold any
+/// bytes (an `OP_Blob` operand, non-UTF-8 text literals).
+#[derive(Debug, Clone, Default)]
+pub enum P4 {
+    /// `P4_NOTUSED`.
+    #[default]
+    NotUsed,
+    /// `P4_INT32`.
+    Int32(i32),
+    /// `P4_STATIC`: a static string.
+    Static(&'static str),
+    /// `P4_DYNAMIC` / `P4_TRANSIENT`: an owned string (or blob bytes).
+    Dynamic(Vec<u8>),
+    /// `P4_COLLSEQ`.
+    CollSeq(CollSeq),
+    /// `P4_FUNCDEF`.
+    FuncDef(Rc<FuncDef>),
+    /// `P4_KEYINFO`.
+    KeyInfo(Rc<KeyInfo>),
+    /// `P4_MEM`.
+    Mem(Box<Mem>),
+    /// `P4_INTARRAY` (the C array's leading count element is implicit).
+    IntArray(Vec<u32>),
+    /// `P4_TABLE` / `P4_TABLEREF`.
+    Table(Rc<Table>),
+    /// `P4_INDEX`.
+    Index(Rc<Index>),
+    /// `P4_SUBPROGRAM` (trigger programs).
+    SubProgram(Rc<Vdbe>),
+}
+
+/// One instruction (`struct VdbeOp`, vdbe.h).
+#[derive(Debug, Clone)]
+pub struct VdbeOp {
+    /// What operation to perform (`OP_*` from `crate::vm::opcodes`).
+    pub opcode: u8,
+    /// Fifth parameter: an unsigned 16-bit value.
+    pub p5: u16,
+    /// First operand.
+    pub p1: i32,
+    /// Second operand, often a jump destination (negative = unresolved label).
+    pub p2: i32,
+    /// Third operand.
+    pub p3: i32,
+    /// Fourth operand.
+    pub p4: P4,
+    /// `zComment` (SQLITE_ENABLE_EXPLAIN_COMMENTS): rendered by
+    /// `sqlite3VdbeDisplayComment`.
+    pub comment: Option<String>,
+}
+
+/// A prepared statement's program (`struct Vdbe`, the compile-time half).
+///
+/// The run-time half (registers, cursors, program counter) lives in
+/// `exec::VdbeExec`, which borrows a `Vdbe`; a program is immutable once
+/// `Vdbe::resolve_p2_values` has resolved its labels, so one compiled program can
+/// be run many times.
+#[derive(Debug, Clone, Default)]
+pub struct Vdbe {
+    /// `aOp[]` (`nOp` is `a_op.len()`).
+    pub a_op: Vec<VdbeOp>,
+    /// `nMem`: number of registers, including the unused register 0.
+    pub n_mem: i32,
+    /// `nCursor`: number of cursor slots.
+    pub n_cursor: i32,
+    /// `aColName[]` names of result columns (`COLNAME_NAME` only).
+    pub a_col_name: Vec<String>,
+    /// `explain`: 0 normal, 1 `EXPLAIN`, 2 `EXPLAIN QUERY PLAN`.
+    pub explain: u8,
+    /// `readOnly`: true if the program writes nothing.
+    pub read_only: bool,
+    /// `bIsReader`: true if the program reads the database.
+    pub b_is_reader: bool,
+    /// `usesStmtJournal`.
+    pub uses_stmt_journal: bool,
+    /// `nVar`: highest parameter index used.
+    pub n_var: i32,
+    /// `azVar` names for `?NNN`/`:name` parameters (`Parse.pVList`), by index-1.
+    pub az_var: Vec<Option<String>>,
+}
+
+/// `OPFLAG_NCHANGE`: `OP_Insert`/`OP_Delete` count the change.
+pub const OPFLAG_NCHANGE: u16 = 0x01;
+/// `OPFLAG_EPHEM`: `OP_Column` ephemeral output is ok.
+pub const OPFLAG_EPHEM: u16 = 0x01;
+/// `OPFLAG_LASTROWID`: `OP_Insert` sets `db->lastRowid`.
+pub const OPFLAG_LASTROWID: u16 = 0x20;
+/// `OPFLAG_ISUPDATE`: this `OP_Insert` is an SQL UPDATE.
+pub const OPFLAG_ISUPDATE: u16 = 0x04;
+/// `OPFLAG_APPEND`: likely an append.
+pub const OPFLAG_APPEND: u16 = 0x08;
+/// `OPFLAG_USESEEKRESULT`: avoid a seek in `BtreeInsert`.
+pub const OPFLAG_USESEEKRESULT: u16 = 0x10;
+/// `OPFLAG_ISNOOP`: `OP_Delete` does the pre-update hook only.
+pub const OPFLAG_ISNOOP: u16 = 0x40;
+/// `OPFLAG_LENGTHARG`: `OP_Column` only used for `length()`.
+pub const OPFLAG_LENGTHARG: u16 = 0x40;
+/// `OPFLAG_TYPEOFARG`: `OP_Column` only used for `typeof()`.
+pub const OPFLAG_TYPEOFARG: u16 = 0x80;
+/// `OPFLAG_BULKCSR`.
+pub const OPFLAG_BULKCSR: u16 = 0x01;
+/// `OPFLAG_SEEKEQ`: the cursor uses EQ seeks only.
+pub const OPFLAG_SEEKEQ: u16 = 0x02;
+/// `OPFLAG_FORDELETE`.
+pub const OPFLAG_FORDELETE: u16 = 0x08;
+/// `OPFLAG_P2ISREG`.
+pub const OPFLAG_P2ISREG: u16 = 0x10;
+/// `OPFLAG_PERMUTE`.
+pub const OPFLAG_PERMUTE: u16 = 0x01;
+/// `OPFLAG_SAVEPOSITION`: `OP_Delete`/`OP_Insert` save the cursor position.
+pub const OPFLAG_SAVEPOSITION: u16 = 0x02;
+/// `OPFLAG_AUXDELETE`: `OP_Delete` of an index entry in a DELETE.
+pub const OPFLAG_AUXDELETE: u16 = 0x04;
+/// `OPFLAG_NOCHNG_MAGIC`.
+pub const OPFLAG_NOCHNG_MAGIC: u16 = 0x6d;
+/// `OPFLAG_PREFORMAT`.
+pub const OPFLAG_PREFORMAT: u16 = 0x80;
+/// `SQLITE_STMTSTATUS_FULLSCAN_STEP` (an `OP_Next`/`OP_Prev` p5).
+pub const SQLITE_STMTSTATUS_FULLSCAN_STEP: u16 = 1;
+/// `BTREE_UNORDERED` (an `OP_OpenEphemeral` p5).
+pub const BTREE_UNORDERED: u16 = 8;

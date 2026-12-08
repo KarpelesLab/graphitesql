@@ -1,0 +1,256 @@
+//! The code generator: [`Parse`] (sqliteInt.h) and the statement compilers.
+//!
+//! [`sqlite3_prepare`] is the entry point: it turns one parsed statement into
+//! a ready [`Vdbe`] program (`sqlite3RunParser` → `sqlite3FinishCoding` →
+//! `sqlite3VdbeMakeReady`), or returns [`Error::Unsupported`] when some part
+//! of the statement is not ported yet (the caller then falls back to the
+//! legacy engine).
+
+pub mod build;
+pub mod delete;
+pub mod expr;
+pub mod insert;
+pub mod resolve;
+pub mod select;
+pub mod tree;
+pub mod update;
+
+use crate::error::{Error, Result};
+use crate::sql::ast::Statement;
+use crate::vm::opcodes::*;
+use crate::vm::schema::VmSchema;
+use crate::vm::vdbe::Vdbe;
+use crate::vm::vdbe::vdbeaux::Labels;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use tree::{ExprList, VarList};
+
+/// `sqlite3IsRowid`: whether `z` is one of the rowid aliases.
+pub fn is_rowid_name(z: &str) -> bool {
+    z.eq_ignore_ascii_case("_rowid_")
+        || z.eq_ignore_ascii_case("rowid")
+        || z.eq_ignore_ascii_case("oid")
+}
+
+/// The code-generation context (`struct Parse`).
+pub struct Parse {
+    /// `pVdbe`: the program under construction.
+    pub v: Vdbe,
+    /// `nLabel`/`aLabel`.
+    pub labels: Labels,
+    /// `nMem`: registers used so far.
+    pub n_mem: i32,
+    /// `nTab`: cursors used so far.
+    pub n_tab: i32,
+    /// `nTempReg` / `aTempReg[8]`: the temporary-register cache.
+    pub a_temp_reg: Vec<i32>,
+    /// `nRangeReg`.
+    pub n_range_reg: i32,
+    /// `iRangeReg`.
+    pub i_range_reg: i32,
+    /// `okConstFactor`.
+    pub ok_const_factor: bool,
+    /// `pConstExpr`: constant expressions coded in the prologue.
+    pub p_const_expr: Option<ExprList>,
+    /// `cookieMask`.
+    pub cookie_mask: u32,
+    /// `writeMask`.
+    pub write_mask: u32,
+    /// `isMultiWrite`.
+    pub is_multi_write: bool,
+    /// `mayAbort`.
+    pub may_abort: bool,
+    /// `iSelfTab`.
+    pub i_self_tab: i32,
+    /// `nQueryLoop`: estimated number of iterations of the outer loop.
+    pub n_query_loop: i16,
+    /// Variables (`nVar` / `pVList`).
+    pub vars: VarList,
+    /// The main database's schema objects.
+    pub schema: Rc<VmSchema>,
+    /// `nErr` + `zErrMsg`.
+    pub z_err_msg: Option<String>,
+}
+
+impl Parse {
+    /// A fresh context; `sqlite3GetVdbe` → `sqlite3VdbeCreate` adds `OP_Init`.
+    pub fn new(schema: Rc<VmSchema>) -> Parse {
+        let mut p = Parse {
+            v: Vdbe::default(),
+            labels: Labels::default(),
+            n_mem: 0,
+            n_tab: 0,
+            a_temp_reg: Vec::new(),
+            n_range_reg: 0,
+            i_range_reg: 0,
+            ok_const_factor: true,
+            p_const_expr: None,
+            cookie_mask: 0,
+            write_mask: 0,
+            is_multi_write: false,
+            may_abort: false,
+            i_self_tab: 0,
+            n_query_loop: 0,
+            vars: VarList::default(),
+            schema,
+            z_err_msg: None,
+        };
+        p.v.add_op2(OP_Init, 0, 1);
+        p
+    }
+
+    /// `sqlite3ErrorMsg`: record an error (the first one wins).
+    pub fn error_msg(&mut self, msg: String) {
+        if self.z_err_msg.is_none() {
+            self.z_err_msg = Some(msg);
+        }
+    }
+
+    /// `sqlite3VdbeMakeLabel`.
+    pub fn make_label(&mut self) -> i32 {
+        self.labels.make_label()
+    }
+    /// `sqlite3VdbeResolveLabel`.
+    pub fn resolve_label(&mut self, x: i32) {
+        let addr = self.v.current_addr();
+        self.labels.resolve_label(x, addr);
+    }
+
+    /// `sqlite3GetTempReg`.
+    pub fn get_temp_reg(&mut self) -> i32 {
+        match self.a_temp_reg.pop() {
+            Some(r) => r,
+            None => {
+                self.n_mem += 1;
+                self.n_mem
+            }
+        }
+    }
+    /// `sqlite3ReleaseTempReg`.
+    pub fn release_temp_reg(&mut self, i_reg: i32) {
+        if i_reg != 0 && self.a_temp_reg.len() < 8 {
+            self.a_temp_reg.push(i_reg);
+        }
+    }
+    /// `sqlite3GetTempRange`.
+    pub fn get_temp_range(&mut self, n_reg: i32) -> i32 {
+        if n_reg == 1 {
+            return self.get_temp_reg();
+        }
+        let i = self.i_range_reg;
+        let n = self.n_range_reg;
+        if n_reg <= n {
+            self.i_range_reg += n_reg;
+            self.n_range_reg -= n_reg;
+            i
+        } else {
+            let i = self.n_mem + 1;
+            self.n_mem += n_reg;
+            i
+        }
+    }
+    /// `sqlite3ReleaseTempRange`.
+    pub fn release_temp_range(&mut self, i_reg: i32, n_reg: i32) {
+        if n_reg == 1 {
+            self.release_temp_reg(i_reg);
+            return;
+        }
+        if n_reg > self.n_range_reg {
+            self.n_range_reg = n_reg;
+            self.i_range_reg = i_reg;
+        }
+    }
+    /// `sqlite3ClearTempRegCache`.
+    pub fn clear_temp_reg_cache(&mut self) {
+        self.a_temp_reg.clear();
+        self.n_range_reg = 0;
+    }
+    /// `sqlite3TouchRegister`.
+    pub fn touch_register(&mut self, i_reg: i32) {
+        if self.n_mem < i_reg {
+            self.n_mem = i_reg;
+        }
+    }
+    /// `++pParse->nMem`.
+    pub fn alloc_mem(&mut self) -> i32 {
+        self.n_mem += 1;
+        self.n_mem
+    }
+    /// `sqlite3VdbeEndCoroutine`.
+    pub fn end_coroutine(&mut self, reg_yield: i32) {
+        self.v.end_coroutine_op(reg_yield);
+        self.clear_temp_reg_cache();
+    }
+
+    /// `sqlite3CodeVerifySchema`.
+    pub fn code_verify_schema(&mut self, i_db: i32) {
+        self.cookie_mask |= 1 << i_db;
+    }
+    /// `sqlite3BeginWriteOperation`.
+    pub fn begin_write_operation(&mut self, set_statement: bool, i_db: i32) {
+        self.code_verify_schema(i_db);
+        self.write_mask |= 1 << i_db;
+        self.is_multi_write |= set_statement;
+    }
+    /// `sqlite3MultiWrite`.
+    pub fn multi_write(&mut self) {
+        self.is_multi_write = true;
+    }
+    /// `sqlite3MayAbort`.
+    pub fn may_abort(&mut self) {
+        self.may_abort = true;
+    }
+
+    /// `sqlite3FinishCoding` (main database only) + `sqlite3VdbeMakeReady`.
+    pub fn finish_coding(mut self) -> Result<Vdbe> {
+        if let Some(m) = self.z_err_msg.take() {
+            return Err(Error::Error(m));
+        }
+        self.v.add_op0(OP_Halt);
+        self.v.jump_here(0);
+        if self.cookie_mask & 1 != 0 {
+            let cookie = self.schema.schema_cookie as i32;
+            self.v
+                .add_op4_int(OP_Transaction, 0, (self.write_mask & 1) as i32, cookie, 0);
+            self.v.change_p5(1);
+            let sj = self.may_abort && self.is_multi_write;
+            self.v
+                .comment(alloc::format!("usesStmtJournal={}", i32::from(sj)));
+            self.v.uses_stmt_journal = sj;
+        }
+        if let Some(list) = self.p_const_expr.take() {
+            self.ok_const_factor = false;
+            for item in &list.a {
+                expr::sqlite3_expr_code(&mut self, &item.p_expr, item.i_const_expr_reg)?;
+            }
+        }
+        self.v.goto(1);
+        if let Some(m) = self.z_err_msg.take() {
+            return Err(Error::Error(m));
+        }
+        // sqlite3VdbeMakeReady
+        self.v.n_mem = self.n_mem + 1;
+        self.v.n_cursor = self.n_tab;
+        self.v.n_var = self.vars.n_var;
+        self.v.az_var = self.vars.names.clone();
+        self.v.resolve_p2_values(&self.labels);
+        Ok(self.v)
+    }
+}
+
+/// Compile one statement into a VDBE program (`sqlite3_prepare`).
+///
+/// `schema` is the main database's catalog. Returns `Unsupported` for any
+/// statement (or part of one) not yet ported.
+pub fn sqlite3_prepare(stmt: &Statement, schema: Rc<VmSchema>) -> Result<Vdbe> {
+    let mut p = Parse::new(schema);
+    match stmt {
+        Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s)?,
+        Statement::Insert(i) => insert::sqlite3_insert(&mut p, i)?,
+        Statement::Delete(d) => delete::sqlite3_delete_from(&mut p, d)?,
+        Statement::Update(u) => update::sqlite3_update(&mut p, u)?,
+        _ => return Err(Error::Unsupported("vm: statement kind not ported")),
+    }
+    p.finish_coding()
+}

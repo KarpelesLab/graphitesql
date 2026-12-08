@@ -499,14 +499,16 @@ fn explain_lists_vdbe_bytecode() {
     };
     let consts = opcodes("EXPLAIN SELECT 1 + 2");
     assert!(consts.contains(&"Integer".to_string()));
-    assert!(consts.contains(&"Arith".to_string()));
+    // `EXPLAIN` lists the SQLite-port VM's program (`src/vm`), whose opcodes
+    // are SQLite's own.
+    assert!(consts.contains(&"Add".to_string()));
     assert!(consts.contains(&"ResultRow".to_string()));
     assert!(consts.contains(&"Halt".to_string()));
     assert_eq!(consts.last().unwrap(), "Goto");
 
     // A table scan compiles to a Rewind/Column/Next loop.
     let scan = opcodes("EXPLAIN SELECT a FROM t WHERE a > 1");
-    for op in ["Rewind", "Column", "Compare", "IfFalse", "Next", "Halt"] {
+    for op in ["Rewind", "Column", "Le", "Next", "Halt"] {
         assert!(
             scan.contains(&op.to_string()),
             "missing opcode {op} in {scan:?}"

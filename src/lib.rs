@@ -110,6 +110,9 @@ pub mod session;
 #[doc(hidden)]
 pub mod sql;
 pub mod vfs;
+/// The SQLite code generator + VDBE port (see the module docs).
+#[doc(hidden)]
+pub mod vm;
 #[doc(hidden)]
 pub mod vtab;
 

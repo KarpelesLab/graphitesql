@@ -40,6 +40,7 @@ mod stat4;
 mod topn;
 mod udaf_rowmajor;
 pub mod vdbe;
+mod vm_route;
 mod where_plan;
 mod window;
 mod window_agg;
@@ -238,6 +239,9 @@ pub struct Connection {
     /// Re-entrancy depth of trigger firing (the total-recursion cap, SQLite's
     /// `SQLITE_MAX_TRIGGER_DEPTH`).
     trigger_depth: core::cell::Cell<usize>,
+    /// Run supported statements on the SQLite-port VM (`src/vm`) instead of
+    /// the legacy executor (`Connection::set_use_vm`, or `GRAPHITESQL_VM=1`).
+    use_vm: core::cell::Cell<bool>,
     /// Names of the triggers currently executing (the firing stack). With
     /// `recursive_triggers = OFF` (the default) a trigger does not re-enter itself,
     /// so a trigger already on this stack is skipped; a *different* trigger still
@@ -735,6 +739,7 @@ impl Connection {
             query_only: false,
             ignore_check_constraints: false,
             trigger_depth: core::cell::Cell::new(0),
+            use_vm: core::cell::Cell::new(false),
             active_triggers: core::cell::RefCell::new(Vec::new()),
             fk_depth: core::cell::Cell::new(0),
             defer_foreign_keys: core::cell::Cell::new(false),
@@ -821,6 +826,7 @@ impl Connection {
             query_only: false,
             ignore_check_constraints: false,
             trigger_depth: core::cell::Cell::new(0),
+            use_vm: core::cell::Cell::new(false),
             active_triggers: core::cell::RefCell::new(Vec::new()),
             fk_depth: core::cell::Cell::new(0),
             defer_foreign_keys: core::cell::Cell::new(false),
@@ -1133,6 +1139,9 @@ impl Connection {
     /// Plain `EXPLAIN <statement>`: a bytecode listing in SQLite's eight-column
     /// shape for any statement (see the `explain` module).
     fn explain_bytecode(&self, stmt: &Statement, sql: &str) -> Result<QueryResult> {
+        if let Some(r) = self.vm_explain(stmt) {
+            return Ok(r);
+        }
         self.explain_program(stmt, sql)
     }
 
@@ -4484,7 +4493,10 @@ impl Connection {
             Statement::Select(sel) => {
                 self.ensure_read_txn_lock()?;
                 self.check_cte_limit(&sel)?;
-                self.run_select(&sel, params)
+                match self.vm_query(&sel, params) {
+                    Some(r) => r,
+                    None => self.run_select(&sel, params),
+                }
             }
             Statement::Pragma(p) => self.run_pragma(&p),
             Statement::Explain { query_plan, stmt } => {
@@ -7524,11 +7536,14 @@ impl Connection {
         // then snapshots the already-refreshed committed state.
         self.backend.writer()?.savepoint(SP);
         self.savepoint_attached(SP)?;
-        let result = match stmt {
-            Statement::Insert(ins) => self.exec_insert(&ins, params),
-            Statement::Delete(del) => self.exec_delete(&del, params),
-            Statement::Update(upd) => self.exec_update(&upd, params),
-            _ => unreachable!("run_dml_atomic only handles DML"),
+        let result = match self.vm_dml(&stmt, params) {
+            Some(r) => r,
+            None => match stmt {
+                Statement::Insert(ins) => self.exec_insert(&ins, params),
+                Statement::Delete(del) => self.exec_delete(&del, params),
+                Statement::Update(upd) => self.exec_update(&upd, params),
+                _ => unreachable!("run_dml_atomic only handles DML"),
+            },
         };
         match result {
             Ok(affected) => {

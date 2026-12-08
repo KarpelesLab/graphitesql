@@ -1,0 +1,2388 @@
+//! The interpreter: `sqlite3VdbeExec` (vdbe.c).
+//!
+//! One flat `match` on the opcode over a register file `Vec<Mem>`; jumps set
+//! `pc = p2` directly (the C code's `pOp = &aOp[p2-1]` followed by the loop
+//! increment). Cursors live in `apCsr`-like slots and hold no borrow of the
+//! pager: every step receives the pager through [`VdbeEnv`].
+
+use super::cursor::*;
+use super::mem::*;
+use super::record::*;
+use super::{Mem, P4, Vdbe, VdbeOp};
+use crate::error::{Error, Result};
+use crate::format::header::TextEncoding;
+use crate::pager::{PageSource, WritePager};
+use crate::value::Value;
+use crate::vm::opcodes::*;
+use crate::vm::schema::{
+    COLFLAG_GENERATED, COLFLAG_VIRTUAL, KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, KeyInfo,
+    SQLITE_AFF_MASK, SQLITE_AFF_NUMERIC, SQLITE_AFF_REAL, SQLITE_AFF_TEXT, SQLITE_JUMPIFNULL,
+    SQLITE_NULLEQ, Table,
+};
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::Cell;
+
+/// Access to a database file for the duration of one `step` call.
+pub enum PagerRef<'a> {
+    /// A read-only source (a read-only connection or snapshot).
+    Read(&'a dyn PageSource),
+    /// The write-side pager (reads see the transaction's own changes).
+    Write(&'a mut WritePager),
+}
+
+/// The connection state a running program may touch (`sqlite3 *db` + the
+/// bound parameters of the statement).
+pub struct VdbeEnv<'a> {
+    /// The `main` database (`db->aDb[0]`).
+    pub main: PagerRef<'a>,
+    /// Bound parameter values by variable number - 1 (`Vdbe.aVar`), already
+    /// resolved from names by the caller; missing entries read as NULL.
+    pub vars: &'a [Value],
+    /// `db->lastRowid`, updated by `OP_Insert` with `OPFLAG_LASTROWID`.
+    pub last_insert_rowid: &'a Cell<i64>,
+}
+
+/// Result of one `sqlite3_step` (`SQLITE_ROW` / `SQLITE_DONE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepResult {
+    /// A result row is available via [`VdbeExec::result_row`].
+    Row,
+    /// The program halted successfully.
+    Done,
+}
+
+// OPFLAG_* (sqliteInt.h).
+const OPFLAG_NCHANGE: u16 = 0x01;
+const OPFLAG_LASTROWID: u16 = 0x20;
+const OPFLAG_ISNOOP: u16 = 0x40;
+const OPFLAG_P2ISREG: u16 = 0x10;
+const OPFLAG_SEEKEQ: u16 = 0x02;
+const OPFLAG_PERMUTE: u16 = 0x01;
+
+/// `MAX_ROWID`.
+const MAX_ROWID: i64 = i64::MAX;
+
+/// `CACHE_STALE` counterpart: valid cache counters are always odd.
+const CACHE_CTR_START: u32 = 1;
+
+/// A `RowSet` object (rowset.c) held by a register.
+#[derive(Default)]
+struct RowSet {
+    /// Entries not yet merged into a batch-test set or read.
+    pending: Vec<i64>,
+    /// `pForest`: entries of earlier batches, for `OP_RowSetTest`.
+    forest: BTreeSet<i64>,
+    /// `iBatch`.
+    batch: i32,
+    /// Sorted entries being read by `OP_RowSetRead`.
+    read: Option<(Vec<i64>, usize)>,
+}
+
+/// The run-time state of one execution of a [`Vdbe`] program.
+pub struct VdbeExec<'v> {
+    /// The program.
+    pub p: &'v Vdbe,
+    /// `aMem[]`.
+    pub a_mem: Vec<Mem>,
+    /// `pc`.
+    pub pc: i32,
+    /// `nChange`.
+    pub n_change: i64,
+    /// Start and length of the current result row in `a_mem`.
+    pub result: (usize, usize),
+    /// `apCsr[]`.
+    pub cursors: Vec<Option<Box<VdbeCursor>>>,
+    /// `iCompare`.
+    pub i_compare: i32,
+    /// `errorAction` (`OE_*`) of the last `OP_Halt` with an error.
+    pub error_action: u8,
+    /// `rc` of the halting instruction (`SQLITE_OK` = 0 on success).
+    pub rc: i32,
+    /// True once the program has halted (successfully or not).
+    pub halted: bool,
+    /// `minWriteFileFormat`.
+    pub min_write_file_format: u8,
+    /// `nFkConstraint`: immediate foreign-key violations counted by
+    /// `OP_FkCounter`.
+    pub n_fk_constraint: i64,
+    /// The change count saved by the last `OP_ResetCount`
+    /// (`sqlite3VdbeSetChanges`), for the caller to publish.
+    pub reset_changes: Option<i64>,
+    /// `cacheCtr`.
+    cache_ctr: u32,
+    /// `OP_Once` flags by instruction address.
+    once: Vec<bool>,
+    /// `RowSet` objects by register.
+    rowsets: BTreeMap<usize, RowSet>,
+    /// Scratch for `OP_MakeRecord`.
+    rec_buf: Vec<u8>,
+    /// Scratch serial types for `OP_MakeRecord`.
+    st_buf: Vec<u32>,
+    /// Scratch unpacked record.
+    unpacked: Vec<Mem>,
+    /// PRNG state for random rowids.
+    rng: u64,
+}
+
+/// `p->apCsr[i]`, borrowing only the cursor array.
+macro_rules! cur {
+    ($cs:expr, $i:expr) => {
+        $cs.get_mut($i as usize)
+            .and_then(|c| c.as_deref_mut())
+            .ok_or_else(|| Error::Error(format!("vm: cursor {} is not open", $i)))?
+    };
+}
+
+fn corrupt() -> Error {
+    Error::Corrupt("database disk image is malformed".into())
+}
+
+#[inline]
+fn main_pg<'a>(main: &'a PagerRef) -> &'a dyn PageSource {
+    match main {
+        PagerRef::Read(p) => *p,
+        PagerRef::Write(w) => &**w,
+    }
+}
+
+#[inline]
+fn cur_pg<'a>(eph: &'a Option<Box<WritePager>>, main: &'a PagerRef) -> &'a dyn PageSource {
+    match eph {
+        Some(w) => &**w,
+        None => main_pg(main),
+    }
+}
+
+fn write_pager<'a>(
+    eph: &'a mut Option<Box<WritePager>>,
+    main: &'a mut PagerRef,
+) -> Result<&'a mut WritePager> {
+    match eph {
+        Some(w) => Ok(&mut **w),
+        None => match main {
+            PagerRef::Write(w) => Ok(&mut **w),
+            PagerRef::Read(_) => Err(Error::Error("attempt to write a readonly database".into())),
+        },
+    }
+}
+
+/// A fresh private in-memory database for an ephemeral table or index.
+fn ephemeral_pager() -> Result<Box<WritePager>> {
+    use crate::vfs::Vfs;
+    let vfs = crate::vfs::memory::MemoryVfs::new();
+    let file = vfs.open("ephemeral", crate::vfs::OpenFlags::READ_WRITE_CREATE)?;
+    Ok(Box::new(WritePager::create(file, None, 4096)?))
+}
+
+/// Two distinct registers, mutably.
+#[inline]
+fn two(a: &mut [Mem], i: usize, j: usize) -> (&mut Mem, &mut Mem) {
+    debug_assert!(i != j);
+    if i < j {
+        let (x, y) = a.split_at_mut(j);
+        (&mut x[i], &mut y[0])
+    } else {
+        let (x, y) = a.split_at_mut(i);
+        (&mut y[0], &mut x[j])
+    }
+}
+
+fn p4_bytes(p4: &P4) -> Option<&[u8]> {
+    match p4 {
+        P4::Static(s) => Some(s.as_bytes()),
+        P4::Dynamic(v) => Some(v),
+        _ => None,
+    }
+}
+
+#[inline]
+fn p4_int(p4: &P4) -> i32 {
+    match p4 {
+        P4::Int32(i) => *i,
+        _ => 0,
+    }
+}
+
+/// `sqlite3VdbeBooleanValue` with an integer `ifNull` (0/1/2).
+fn bool_value3(m: &Mem, if_null: i32) -> i32 {
+    if m.flags & (MEM_INT | MEM_INTREAL) != 0 {
+        return (m.i != 0) as i32;
+    }
+    if m.flags & MEM_NULL != 0 {
+        return if_null;
+    }
+    (m.real_value() != 0.0) as i32
+}
+
+/// `filterHash`.
+fn filter_hash(a_mem: &[Mem], op: &VdbeOp) -> u64 {
+    let mut h: u64 = 0;
+    let start = op.p3 as usize;
+    for m in &a_mem[start..start + p4_int(&op.p4).max(0) as usize] {
+        if m.flags & (MEM_INT | MEM_INTREAL) != 0 {
+            h = h.wrapping_add(m.i as u64);
+        } else if m.flags & MEM_REAL != 0 {
+            h = h.wrapping_add(m.int_value() as u64);
+        } else if m.flags & (MEM_STR | MEM_BLOB) != 0 {
+            h = h.wrapping_add(4093 + (m.flags & (MEM_STR | MEM_BLOB)) as u64);
+        }
+    }
+    h
+}
+
+/// `sqlite3VdbeFinishMoveto`.
+fn finish_moveto(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
+    let pg = cur_pg(&c.eph, main);
+    let res = c.bt.table_moveto(pg, c.moveto_target, false)?;
+    if res != 0 {
+        return Err(corrupt());
+    }
+    c.deferred_moveto = false;
+    c.cache_status = CACHE_STALE;
+    Ok(())
+}
+
+/// `sqlite3VdbeHandleMovedCursor`.
+fn handle_moved(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
+    let pg = cur_pg(&c.eph, main);
+    let different = c.bt.cursor_restore(pg)?;
+    c.cache_status = CACHE_STALE;
+    if different {
+        c.null_row = true;
+    }
+    Ok(())
+}
+
+/// `sqlite3VdbeCursorRestore`.
+fn cursor_restore(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
+    if c.e_cur_type == CURTYPE_BTREE && c.bt.has_moved() && c.bt.e_state != CURSOR_INVALID {
+        handle_moved(c, main)?;
+    }
+    Ok(())
+}
+
+/// The column type of a STRICT table column (`eCType`): 0 ANY, 1 BLOB,
+/// 2 INT, 3 INTEGER, 4 REAL, 5 TEXT.
+fn strict_ctype(t: Option<&str>) -> u8 {
+    match t.map(|s| s.to_ascii_uppercase()) {
+        Some(s) if s == "BLOB" => 1,
+        Some(s) if s == "INT" => 2,
+        Some(s) if s == "INTEGER" => 3,
+        Some(s) if s == "REAL" => 4,
+        Some(s) if s == "TEXT" => 5,
+        _ => 0,
+    }
+}
+
+/// `vdbeMemTypeName`.
+fn mem_type_name(m: &Mem) -> &'static str {
+    match m.value_type() {
+        1 => "INT",
+        2 => "REAL",
+        3 => "TEXT",
+        4 => "BLOB",
+        _ => "NULL",
+    }
+}
+
+impl<'v> VdbeExec<'v> {
+    /// `sqlite3VdbeMakeReady` + `sqlite3VdbeRewind`.
+    pub fn new(p: &'v Vdbe) -> VdbeExec<'v> {
+        let mut cursors = Vec::new();
+        cursors.resize_with(p.n_cursor.max(0) as usize, || None);
+        VdbeExec {
+            p,
+            a_mem: alloc::vec![Mem::default(); p.n_mem.max(1) as usize],
+            pc: 0,
+            n_change: 0,
+            result: (0, 0),
+            cursors,
+            i_compare: 0,
+            error_action: 0,
+            rc: 0,
+            halted: false,
+            min_write_file_format: 255,
+            n_fk_constraint: 0,
+            reset_changes: None,
+            cache_ctr: CACHE_CTR_START,
+            once: alloc::vec![false; p.a_op.len()],
+            rowsets: BTreeMap::new(),
+            rec_buf: Vec::new(),
+            st_buf: Vec::new(),
+            unpacked: Vec::new(),
+            rng: 0x2545_f491_4f6c_dd1d,
+        }
+    }
+
+    /// The registers of the current result row (`pResultRow`).
+    pub fn result_row(&self) -> &[Mem] {
+        &self.a_mem[self.result.0..self.result.0 + self.result.1]
+    }
+
+    /// `sqlite3VdbeExec`: run until the next result row or halt.
+    pub fn step(&mut self, env: &mut VdbeEnv) -> Result<StepResult> {
+        if self.halted {
+            return Ok(StepResult::Done);
+        }
+        match self.exec(env) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                self.halted = true;
+                if self.rc == 0 {
+                    self.rc = e.code();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn alloc_cursor(&mut self, i: i32, c: VdbeCursor) -> &mut VdbeCursor {
+        let i = i as usize;
+        if self.cursors.len() <= i {
+            self.cursors.resize_with(i + 1, || None);
+        }
+        self.cursors[i] = Some(Box::new(c));
+        self.cursors[i].as_deref_mut().unwrap()
+    }
+
+    /// `saveAllCursors`: save every other cursor on b-tree `root` of the
+    /// main database before it is written.
+    fn save_all_cursors(&mut self, main: &PagerRef, root: u32, except: usize) -> Result<()> {
+        let pg = main_pg(main);
+        for (j, c) in self.cursors.iter_mut().enumerate() {
+            if j == except {
+                continue;
+            }
+            if let Some(c) = c.as_deref_mut()
+                && c.e_cur_type == CURTYPE_BTREE
+                && c.eph.is_none()
+                && c.bt.root == root
+            {
+                c.bt.save_position(pg)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn next_random(&mut self) -> i64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        (x >> 1) as i64
+    }
+
+    fn halt_error(&mut self, op: &VdbeOp) -> Error {
+        let code = op.p1;
+        let msg: String = if op.p3 > 0 && matches!(op.p4, P4::NotUsed) {
+            let m = &mut self.a_mem[op.p3 as usize];
+            if m.flags & (MEM_STR | MEM_BLOB) == 0 && m.flags & MEM_NULL == 0 {
+                m.stringify(false);
+            }
+            String::from_utf8_lossy(&m.z).into_owned()
+        } else if op.p5 != 0 {
+            const AZ: [&str; 4] = ["NOT NULL", "UNIQUE", "CHECK", "FOREIGN KEY"];
+            let mut s = format!(
+                "{} constraint failed",
+                AZ.get(op.p5 as usize - 1).copied().unwrap_or("")
+            );
+            if let Some(b) = p4_bytes(&op.p4) {
+                s.push_str(": ");
+                s.push_str(&String::from_utf8_lossy(b));
+            }
+            s
+        } else {
+            p4_bytes(&op.p4)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default()
+        };
+        self.rc = code;
+        self.error_action = op.p2 as u8;
+        self.halted = true;
+        if code & 0xff == 19 {
+            Error::ConstraintCode(msg, code)
+        } else if code & 0xff == 11 {
+            Error::Corrupt(msg)
+        } else {
+            Error::Error(msg)
+        }
+    }
+
+    #[allow(clippy::cognitive_complexity)]
+    fn exec(&mut self, env: &mut VdbeEnv) -> Result<StepResult> {
+        let a_op: &'v [VdbeOp] = &self.p.a_op;
+        loop {
+            let pc = self.pc as usize;
+            let op = a_op
+                .get(pc)
+                .ok_or_else(|| Error::Error("vm: program counter out of range".into()))?;
+            self.pc += 1;
+            match op.opcode {
+                OP_Init => {
+                    self.pc = op.p2;
+                }
+                OP_Goto => {
+                    self.pc = op.p2;
+                }
+                OP_Gosub => {
+                    self.a_mem[op.p1 as usize].set_int(pc as i64);
+                    self.pc = op.p2;
+                }
+                OP_Return => {
+                    let m = &self.a_mem[op.p1 as usize];
+                    if m.flags & MEM_INT != 0 {
+                        self.pc = m.i as i32 + 1;
+                    }
+                }
+                OP_InitCoroutine => {
+                    self.a_mem[op.p1 as usize].set_int(op.p3 as i64 - 1);
+                    if op.p2 != 0 {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_EndCoroutine => {
+                    let m = &mut self.a_mem[op.p1 as usize];
+                    let caller = a_op.get(m.i as usize).ok_or_else(corrupt)?;
+                    m.flags = MEM_UNDEFINED;
+                    self.pc = caller.p2;
+                }
+                OP_Yield => {
+                    let m = &mut self.a_mem[op.p1 as usize];
+                    m.flags = MEM_INT;
+                    let dest = m.i;
+                    m.i = pc as i64;
+                    self.pc = dest as i32 + 1;
+                }
+                OP_HaltIfNull => {
+                    if self.a_mem[op.p3 as usize].flags & MEM_NULL != 0 {
+                        return Err(self.halt_error(op));
+                    }
+                }
+                OP_Halt => {
+                    if op.p1 != 0 {
+                        return Err(self.halt_error(op));
+                    }
+                    self.halted = true;
+                    self.rc = 0;
+                    self.error_action = op.p2 as u8;
+                    return Ok(StepResult::Done);
+                }
+                OP_Integer => self.a_mem[op.p2 as usize].set_int(op.p1 as i64),
+                OP_Int64 => {
+                    let v = ((op.p3 as i64) << 32) | (op.p1 as u32 as i64);
+                    self.a_mem[op.p2 as usize].set_int(v);
+                }
+                OP_Real => {
+                    let v = ((op.p3 as u64) << 32) | (op.p1 as u32 as u64);
+                    let m = &mut self.a_mem[op.p2 as usize];
+                    m.r = f64::from_bits(v);
+                    m.flags = MEM_REAL;
+                }
+                OP_String8 | OP_String => {
+                    let z = p4_bytes(&op.p4).unwrap_or(b"");
+                    let blob = op.opcode == OP_String
+                        && op.p3 > 0
+                        && self.a_mem[op.p3 as usize].i == op.p5 as i64;
+                    let m = &mut self.a_mem[op.p2 as usize];
+                    m.set_str(z);
+                    if blob {
+                        m.flags = MEM_BLOB;
+                    }
+                }
+                OP_BeginSubrtn | OP_Null => {
+                    let f = if op.p1 != 0 {
+                        MEM_NULL | MEM_CLEARED
+                    } else {
+                        MEM_NULL
+                    };
+                    let mut i = op.p2;
+                    loop {
+                        self.a_mem[i as usize].flags = f;
+                        i += 1;
+                        if i > op.p3 {
+                            break;
+                        }
+                    }
+                }
+                OP_SoftNull => {
+                    let m = &mut self.a_mem[op.p1 as usize];
+                    m.flags = (m.flags & !(MEM_UNDEFINED | MEM_AFFMASK)) | MEM_NULL;
+                }
+                OP_Blob => {
+                    let m = &mut self.a_mem[op.p2 as usize];
+                    match p4_bytes(&op.p4) {
+                        Some(b) => {
+                            let n = (op.p1.max(0) as usize).min(b.len());
+                            m.set_blob(&b[..n]);
+                        }
+                        None => {
+                            m.z.clear();
+                            m.z.resize(op.p1.max(0) as usize, 0);
+                            m.flags = MEM_BLOB;
+                        }
+                    }
+                }
+                OP_Variable => {
+                    let v = env.vars.get(op.p1 as usize - 1).unwrap_or(&Value::Null);
+                    let m = &mut self.a_mem[op.p2 as usize];
+                    m.set_value(v);
+                    m.flags |= MEM_FROMBIND;
+                }
+                OP_Move => {
+                    for k in 0..op.p3.max(1) as usize {
+                        let (from, to) = (op.p1 as usize + k, op.p2 as usize + k);
+                        let (a, b) = two(&mut self.a_mem, from, to);
+                        core::mem::swap(a, b);
+                        a.flags = MEM_NULL;
+                    }
+                }
+                OP_Copy => {
+                    for k in 0..=op.p3.max(0) as usize {
+                        let (from, to) = (op.p1 as usize + k, op.p2 as usize + k);
+                        let (a, b) = two(&mut self.a_mem, from, to);
+                        b.copy_from(a);
+                        if op.p5 & 0x0002 != 0 {
+                            b.flags &= !MEM_SUBTYPE;
+                        }
+                    }
+                }
+                OP_SCopy => {
+                    let (a, b) = two(&mut self.a_mem, op.p1 as usize, op.p2 as usize);
+                    b.copy_from(a);
+                }
+                OP_IntCopy => {
+                    let v = self.a_mem[op.p1 as usize].i;
+                    self.a_mem[op.p2 as usize].set_int(v);
+                }
+                OP_FkCheck => {
+                    if self.n_fk_constraint > 0 {
+                        self.error_action = crate::vm::schema::OE_ABORT;
+                        self.rc = 787;
+                        return Err(Error::ConstraintCode(
+                            "FOREIGN KEY constraint failed".into(),
+                            787,
+                        ));
+                    }
+                }
+                OP_FkCounter => {
+                    if op.p1 != 0 {
+                        return Err(Error::Unsupported("vm: deferred foreign keys"));
+                    }
+                    self.n_fk_constraint += op.p2 as i64;
+                }
+                OP_FkIfZero => {
+                    if op.p1 != 0 {
+                        return Err(Error::Unsupported("vm: deferred foreign keys"));
+                    }
+                    if self.n_fk_constraint == 0 {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_ResultRow => {
+                    self.cache_ctr = (self.cache_ctr + 2) | 1;
+                    self.result = (op.p1 as usize, op.p2 as usize);
+                    return Ok(StepResult::Row);
+                }
+                OP_Concat => {
+                    let (p1, p2, p3) = (op.p1 as usize, op.p2 as usize, op.p3 as usize);
+                    if (self.a_mem[p1].flags | self.a_mem[p2].flags) & MEM_NULL != 0 {
+                        self.a_mem[p3].set_null();
+                        continue;
+                    }
+                    for &r in &[p1, p2] {
+                        let m = &mut self.a_mem[r];
+                        let f = m.flags;
+                        if f & (MEM_STR | MEM_BLOB) == 0 {
+                            m.stringify(false);
+                            m.flags &= !MEM_STR;
+                            // Keep the rendering in `z` but restore the type.
+                            m.flags |= f & MEM_TYPEMASK;
+                        } else if f & MEM_ZERO != 0 {
+                            m.expand_blob();
+                        }
+                    }
+                    let mut buf = core::mem::take(&mut self.rec_buf);
+                    buf.clear();
+                    buf.extend_from_slice(&self.a_mem[p2].z);
+                    buf.extend_from_slice(&self.a_mem[p1].z);
+                    let out = &mut self.a_mem[p3];
+                    core::mem::swap(&mut out.z, &mut buf);
+                    self.rec_buf = buf;
+                    mem_set_type_flag(out, MEM_STR);
+                    out.flags |= MEM_TERM;
+                }
+                OP_Add | OP_Subtract | OP_Multiply | OP_Divide | OP_Remainder => {
+                    self.arith(op);
+                }
+                OP_CollSeq => {
+                    if op.p1 != 0 {
+                        self.a_mem[op.p1 as usize].set_int(0);
+                    }
+                }
+                OP_BitAnd | OP_BitOr | OP_ShiftLeft | OP_ShiftRight => {
+                    let (m1, m2) = (&self.a_mem[op.p1 as usize], &self.a_mem[op.p2 as usize]);
+                    if (m1.flags | m2.flags) & MEM_NULL != 0 {
+                        self.a_mem[op.p3 as usize].set_null();
+                        continue;
+                    }
+                    let mut i_a = m2.int_value();
+                    let i_b = m1.int_value();
+                    if op.opcode == OP_BitAnd {
+                        i_a &= i_b;
+                    } else if op.opcode == OP_BitOr {
+                        i_a |= i_b;
+                    } else if i_b != 0 {
+                        let mut opc = op.opcode;
+                        let mut i_b = i_b;
+                        if i_b < 0 {
+                            opc = if opc == OP_ShiftLeft {
+                                OP_ShiftRight
+                            } else {
+                                OP_ShiftLeft
+                            };
+                            i_b = if i_b > -64 { -i_b } else { 64 };
+                        }
+                        if i_b >= 64 {
+                            i_a = if i_a >= 0 || opc == OP_ShiftLeft {
+                                0
+                            } else {
+                                -1
+                            };
+                        } else {
+                            let u = i_a as u64;
+                            if opc == OP_ShiftLeft {
+                                i_a = (u << i_b) as i64;
+                            } else {
+                                let mut u = u >> i_b;
+                                if i_a < 0 {
+                                    u |= (0xffff_ffff_ffff_ffffu64) << (64 - i_b);
+                                }
+                                i_a = u as i64;
+                            }
+                        }
+                    }
+                    self.a_mem[op.p3 as usize].set_int(i_a);
+                }
+                OP_AddImm => {
+                    let m = &mut self.a_mem[op.p1 as usize];
+                    m.integerify();
+                    m.i = m.i.wrapping_add(op.p2 as i64);
+                }
+                OP_MustBeInt => {
+                    let m = &mut self.a_mem[op.p1 as usize];
+                    if m.flags & MEM_INT == 0 {
+                        m.apply_affinity(SQLITE_AFF_NUMERIC);
+                        if m.flags & MEM_INT == 0 {
+                            if op.p2 == 0 {
+                                return Err(Error::Error("datatype mismatch".into()));
+                            }
+                            self.pc = op.p2;
+                            continue;
+                        }
+                    }
+                    mem_set_type_flag(m, MEM_INT);
+                }
+                OP_RealAffinity => {
+                    let m = &mut self.a_mem[op.p1 as usize];
+                    if m.flags & (MEM_INT | MEM_INTREAL) != 0 {
+                        m.realify();
+                    }
+                }
+                OP_Cast => {
+                    let m = &mut self.a_mem[op.p1 as usize];
+                    m.expand_blob();
+                    m.cast(op.p2 as u8);
+                }
+                OP_Eq | OP_Ne | OP_Lt | OP_Le | OP_Gt | OP_Ge => {
+                    if self.compare_op(op) {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_ElseEq => {
+                    if self.i_compare == 0 {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_Permutation => {}
+                OP_Compare => {
+                    let ki = match &op.p4 {
+                        P4::KeyInfo(k) => k.clone(),
+                        _ => return Err(corrupt()),
+                    };
+                    let perm: Option<&[u32]> = if op.p5 & OPFLAG_PERMUTE != 0 {
+                        match pc.checked_sub(1).map(|i| &a_op[i].p4) {
+                            Some(P4::IntArray(a)) => Some(a),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let (p1, p2) = (op.p1 as usize, op.p2 as usize);
+                    for i in 0..op.p3.max(0) as usize {
+                        let idx = perm.map_or(i, |a| a[i] as usize);
+                        let coll = ki.a_coll.get(i).and_then(|c| c.as_ref());
+                        let flags = ki.a_sort_flags.get(i).copied().unwrap_or(0);
+                        let (m1, m2) = (&self.a_mem[p1 + idx], &self.a_mem[p2 + idx]);
+                        let mut c = sqlite3_mem_compare(m1, m2, coll);
+                        self.i_compare = c;
+                        if c != 0 {
+                            if flags & KEYINFO_ORDER_BIGNULL != 0
+                                && (m1.flags & MEM_NULL != 0 || m2.flags & MEM_NULL != 0)
+                            {
+                                c = -c;
+                            }
+                            if flags & KEYINFO_ORDER_DESC != 0 {
+                                c = -c;
+                            }
+                            self.i_compare = c;
+                            break;
+                        }
+                    }
+                }
+                OP_Jump => {
+                    self.pc = if self.i_compare < 0 {
+                        op.p1
+                    } else if self.i_compare == 0 {
+                        op.p2
+                    } else {
+                        op.p3
+                    };
+                }
+                OP_And | OP_Or => {
+                    const AND: [u8; 9] = [0, 0, 0, 0, 1, 2, 0, 2, 2];
+                    const OR: [u8; 9] = [0, 1, 2, 1, 1, 1, 2, 1, 2];
+                    let v1 = bool_value3(&self.a_mem[op.p1 as usize], 2);
+                    let v2 = bool_value3(&self.a_mem[op.p2 as usize], 2);
+                    let k = (v1 * 3 + v2) as usize;
+                    let v = if op.opcode == OP_And { AND[k] } else { OR[k] };
+                    let out = &mut self.a_mem[op.p3 as usize];
+                    if v == 2 {
+                        mem_set_type_flag(out, MEM_NULL);
+                    } else {
+                        out.i = v as i64;
+                        mem_set_type_flag(out, MEM_INT);
+                    }
+                }
+                OP_IsTrue => {
+                    let v = self.a_mem[op.p1 as usize].boolean_value(op.p3 != 0) as i64
+                        ^ p4_int(&op.p4) as i64;
+                    self.a_mem[op.p2 as usize].set_int(v);
+                }
+                OP_Not => {
+                    let m = &self.a_mem[op.p1 as usize];
+                    if m.flags & MEM_NULL == 0 {
+                        let v = !m.boolean_value(false) as i64;
+                        self.a_mem[op.p2 as usize].set_int(v);
+                    } else {
+                        self.a_mem[op.p2 as usize].set_null();
+                    }
+                }
+                OP_BitNot => {
+                    let m = &self.a_mem[op.p1 as usize];
+                    if m.flags & MEM_NULL == 0 {
+                        let v = !m.int_value();
+                        self.a_mem[op.p2 as usize].set_int(v);
+                    } else {
+                        self.a_mem[op.p2 as usize].set_null();
+                    }
+                }
+                OP_Once => {
+                    if self.once[pc] {
+                        self.pc = op.p2;
+                    } else {
+                        self.once[pc] = true;
+                    }
+                }
+                OP_If => {
+                    if self.a_mem[op.p1 as usize].boolean_value(op.p3 != 0) {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_IfNot => {
+                    if !self.a_mem[op.p1 as usize].boolean_value(op.p3 == 0) {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_IsNull => {
+                    if self.a_mem[op.p1 as usize].flags & MEM_NULL != 0 {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_NotNull => {
+                    if self.a_mem[op.p1 as usize].flags & MEM_NULL == 0 {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_ZeroOrNull => {
+                    if self.a_mem[op.p1 as usize].flags & MEM_NULL != 0
+                        || self.a_mem[op.p3 as usize].flags & MEM_NULL != 0
+                    {
+                        self.a_mem[op.p2 as usize].set_null();
+                    } else {
+                        self.a_mem[op.p2 as usize].set_int(0);
+                    }
+                }
+                OP_IsType => {
+                    let type_mask: u16 = if op.p1 >= 0 {
+                        let c = cur!(self.cursors, op.p1);
+                        if (op.p3 as u32) < c.n_hdr_parsed as u32 {
+                            let t = c.a_type[op.p3 as usize];
+                            if t >= 12 {
+                                if t & 1 != 0 { 0x04 } else { 0x08 }
+                            } else {
+                                const MASK: [u16; 12] = [
+                                    0x10, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x2, 0x01, 0x01,
+                                    0x10, 0x10,
+                                ];
+                                MASK[t as usize]
+                            }
+                        } else {
+                            1 << (p4_int(&op.p4) - 1)
+                        }
+                    } else {
+                        1 << (self.a_mem[op.p3 as usize].value_type() - 1)
+                    };
+                    if type_mask & op.p5 != 0 {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_IfNullRow => {
+                    let null_row = self
+                        .cursors
+                        .get(op.p1 as usize)
+                        .and_then(|c| c.as_deref())
+                        .is_some_and(|c| c.null_row);
+                    if null_row {
+                        self.a_mem[op.p3 as usize].set_null();
+                        self.pc = op.p2;
+                    }
+                }
+                OP_Column => self.op_column(op, env)?,
+                OP_TypeCheck => self.op_type_check(op)?,
+                OP_Affinity => {
+                    let aff = p4_bytes(&op.p4).unwrap_or(b"");
+                    for (r, &a) in (op.p1 as usize..).zip(aff.iter()) {
+                        if a == 0 {
+                            break;
+                        }
+                        let m = &mut self.a_mem[r];
+                        m.apply_affinity(a);
+                        if a == SQLITE_AFF_REAL && m.flags & MEM_INT != 0 {
+                            if (-140737488355328..=140737488355327).contains(&m.i) {
+                                m.flags |= MEM_INTREAL;
+                                m.flags &= !MEM_INT;
+                            } else {
+                                m.r = m.i as f64;
+                                m.flags |= MEM_REAL;
+                                m.flags &= !(MEM_INT | MEM_STR);
+                            }
+                        }
+                    }
+                }
+                OP_MakeRecord => {
+                    let (p1, n) = (op.p1 as usize, op.p2 as usize);
+                    if let Some(aff) = p4_bytes(&op.p4) {
+                        for (k, &a) in aff.iter().enumerate() {
+                            if a == 0 || k >= n {
+                                break;
+                            }
+                            let m = &mut self.a_mem[p1 + k];
+                            m.apply_affinity(a);
+                            if a == SQLITE_AFF_REAL && m.flags & MEM_INT != 0 {
+                                m.flags |= MEM_INTREAL;
+                                m.flags &= !MEM_INT;
+                            }
+                        }
+                    }
+                    make_record(
+                        &mut self.a_mem[p1..p1 + n],
+                        self.min_write_file_format,
+                        &mut self.st_buf,
+                        &mut self.rec_buf,
+                    );
+                    let out = &mut self.a_mem[op.p3 as usize];
+                    core::mem::swap(&mut out.z, &mut self.rec_buf);
+                    out.flags = MEM_BLOB;
+                }
+                OP_Count => {
+                    let c = cur!(self.cursors, op.p1);
+                    let pg = cur_pg(&c.eph, &env.main);
+                    let n = c.bt.count(pg)?;
+                    c.cache_status = CACHE_STALE;
+                    self.a_mem[op.p2 as usize].set_int(n);
+                }
+                OP_Transaction => {
+                    if op.p1 != 0 {
+                        return Err(Error::Unsupported("vm: attached/temp databases"));
+                    }
+                    if op.p2 != 0 && matches!(env.main, PagerRef::Read(_)) {
+                        return Err(Error::Error("attempt to write a readonly database".into()));
+                    }
+                    let h = main_pg(&env.main).header();
+                    if op.p5 != 0 && h.schema_cookie != op.p3 as u32 {
+                        return Err(Error::Error("database schema has changed".into()));
+                    }
+                }
+                OP_ReadCookie => {
+                    if op.p1 != 0 {
+                        return Err(Error::Unsupported("vm: attached/temp databases"));
+                    }
+                    let h = main_pg(&env.main).header();
+                    let v = match op.p3 {
+                        1 => h.schema_cookie,
+                        2 => h.schema_format,
+                        3 => h.default_cache_size,
+                        4 => h.largest_root_page,
+                        5 => match h.text_encoding {
+                            TextEncoding::Utf8 => 1,
+                            TextEncoding::Utf16Le => 2,
+                            TextEncoding::Utf16Be => 3,
+                        },
+                        6 => h.user_version,
+                        7 => h.incremental_vacuum,
+                        8 => h.application_id,
+                        _ => 0,
+                    };
+                    self.a_mem[op.p2 as usize].set_int(v as i32 as i64);
+                }
+                OP_SetCookie => {
+                    if op.p1 != 0 {
+                        return Err(Error::Unsupported("vm: attached/temp databases"));
+                    }
+                    let PagerRef::Write(wp) = &mut env.main else {
+                        return Err(Error::Error("attempt to write a readonly database".into()));
+                    };
+                    let h = wp.header_mut();
+                    let v = op.p3 as u32;
+                    match op.p2 {
+                        1 => h.schema_cookie = v,
+                        2 => h.schema_format = v,
+                        3 => h.default_cache_size = v,
+                        4 => h.largest_root_page = v,
+                        6 => h.user_version = v,
+                        7 => h.incremental_vacuum = v,
+                        8 => h.application_id = v,
+                        _ => return Err(Error::Unsupported("vm: SetCookie field")),
+                    }
+                }
+                OP_ReopenIdx | OP_OpenRead | OP_OpenWrite => {
+                    if op.opcode == OP_ReopenIdx
+                        && let Some(Some(c)) = self.cursors.get_mut(op.p1 as usize)
+                        && c.bt.root == op.p2 as u32
+                    {
+                        c.bt.clear();
+                        c.null_row = true;
+                        c.cache_status = CACHE_STALE;
+                        c.seek_eq = op.p5 & OPFLAG_SEEKEQ != 0;
+                        continue;
+                    }
+                    if op.p3 != 0 {
+                        return Err(Error::Unsupported("vm: attached/temp databases"));
+                    }
+                    let h = main_pg(&env.main).header();
+                    if h.text_encoding != TextEncoding::Utf8 {
+                        return Err(Error::Unsupported("vm: UTF-16 database"));
+                    }
+                    if op.opcode == OP_OpenWrite {
+                        let ff = h.schema_format.min(255) as u8;
+                        if ff < self.min_write_file_format {
+                            self.min_write_file_format = ff;
+                        }
+                    }
+                    let mut root = op.p2 as u32;
+                    if op.p5 & OPFLAG_P2ISREG != 0 {
+                        let m = &mut self.a_mem[op.p2 as usize];
+                        m.integerify();
+                        root = m.i as u32;
+                    }
+                    let (ki, n_field) = match &op.p4 {
+                        P4::KeyInfo(k) => (Some(k.clone()), k.n_all_field),
+                        P4::Int32(n) => (None, *n as u16),
+                        _ => (None, 0),
+                    };
+                    let mut c =
+                        VdbeCursor::new(CURTYPE_BTREE, op.p3, n_field, BtCursor::new(root, ki));
+                    c.seek_eq = op.p5 & OPFLAG_SEEKEQ != 0;
+                    self.alloc_cursor(op.p1, c);
+                }
+                OP_OpenEphemeral | OP_OpenAutoindex => {
+                    if op.p3 > 0 {
+                        let m = &mut self.a_mem[op.p3 as usize];
+                        m.z.clear();
+                    }
+                    let ki = match &op.p4 {
+                        P4::KeyInfo(k) => Some(k.clone()),
+                        _ => None,
+                    };
+                    let wp = ephemeral_pager()?;
+                    self.open_ephemeral(op.p1, op.p2 as u16, ki, wp)?;
+                    let c = cur!(self.cursors, op.p1);
+                    if op.opcode == OP_OpenAutoindex {
+                        c.seek_eq = true;
+                    }
+                }
+                OP_SorterOpen => {
+                    let ki = match &op.p4 {
+                        P4::KeyInfo(k) => Some(k.clone()),
+                        _ => return Err(corrupt()),
+                    };
+                    let mut c =
+                        VdbeCursor::new(CURTYPE_SORTER, -1, op.p2 as u16, BtCursor::new(0, ki));
+                    c.sorter = Some(Sorter::default());
+                    self.alloc_cursor(op.p1, c);
+                }
+                OP_SequenceTest => {
+                    let c = cur!(self.cursors, op.p1);
+                    c.seq_count += 1;
+                    if c.seq_count == 1 {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_OpenPseudo => {
+                    let mut c =
+                        VdbeCursor::new(CURTYPE_PSEUDO, -1, op.p3 as u16, BtCursor::new(0, None));
+                    c.null_row = true;
+                    c.seek_result = op.p2;
+                    c.is_table = true;
+                    self.alloc_cursor(op.p1, c);
+                }
+                OP_Close => {
+                    if let Some(c) = self.cursors.get_mut(op.p1 as usize) {
+                        *c = None;
+                    }
+                }
+                OP_ColumnsUsed | OP_SeekScan | OP_CursorHint | OP_Noop | OP_Explain
+                | OP_Abortable | OP_ReleaseReg | OP_TableLock | OP_Trace | OP_CursorLock
+                | OP_CursorUnlock | OP_DbLock | OP_NoWriter | OP_Expire => {}
+                OP_SeekLT | OP_SeekLE | OP_SeekGE | OP_SeekGT => {
+                    if self.op_seek(op, env)? {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_SeekHit => {
+                    let c = cur!(self.cursors, op.p1);
+                    if (c.seek_hit as i32) < op.p2 {
+                        c.seek_hit = op.p2 as u16;
+                    } else if (c.seek_hit as i32) > op.p3 {
+                        c.seek_hit = op.p3 as u16;
+                    }
+                }
+                OP_IfNoHope | OP_NoConflict | OP_NotFound | OP_Found => {
+                    if op.opcode == OP_IfNoHope
+                        && cur!(self.cursors, op.p1).seek_hit as i32 >= p4_int(&op.p4)
+                    {
+                        continue;
+                    }
+                    if self.op_found(op, env)? {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_SeekRowid | OP_NotExists => {
+                    let m = &self.a_mem[op.p3 as usize];
+                    let key = if op.opcode == OP_SeekRowid && m.flags & (MEM_INT | MEM_INTREAL) == 0
+                    {
+                        let mut x = m.clone();
+                        x.apply_affinity(SQLITE_AFF_NUMERIC);
+                        if x.flags & MEM_INT == 0 {
+                            self.pc = op.p2;
+                            continue;
+                        }
+                        x.i
+                    } else {
+                        m.i
+                    };
+                    let c = cur!(self.cursors, op.p1);
+                    let pg = cur_pg(&c.eph, &env.main);
+                    let res = c.bt.table_moveto(pg, key, false)?;
+                    c.moveto_target = key;
+                    c.null_row = false;
+                    c.cache_status = CACHE_STALE;
+                    c.deferred_moveto = false;
+                    c.seek_result = res;
+                    if res != 0 {
+                        if op.p2 == 0 {
+                            return Err(corrupt());
+                        }
+                        self.pc = op.p2;
+                    }
+                }
+                OP_Sequence => {
+                    let c = cur!(self.cursors, op.p1);
+                    let v = c.seq_count;
+                    c.seq_count += 1;
+                    self.a_mem[op.p2 as usize].set_int(v);
+                }
+                OP_NewRowid => self.op_new_rowid(op, env)?,
+                OP_Insert => self.op_insert(op, env)?,
+                OP_Delete => self.op_delete(op, env)?,
+                OP_ResetCount => {
+                    self.reset_changes = Some(self.n_change);
+                    self.n_change = 0;
+                }
+                OP_SorterCompare => {
+                    let c = cur!(self.cursors, op.p1);
+                    let s = c.sorter.as_ref().ok_or_else(corrupt)?;
+                    let ki = c.key_info.clone().ok_or_else(corrupt)?;
+                    let cur = s.records.get(s.pos).ok_or_else(corrupt)?;
+                    let n_key = p4_int(&op.p4).max(0) as usize;
+                    record_unpack(&ki, cur, &mut self.unpacked);
+                    let res = if self.unpacked[..n_key.min(self.unpacked.len())]
+                        .iter()
+                        .any(|m| m.flags & MEM_NULL != 0)
+                    {
+                        -1
+                    } else {
+                        let n = n_key.min(self.unpacked.len()) as u16;
+                        let mut r = UnpackedRecord::new(&ki, &self.unpacked, n, 0);
+                        let v = &mut self.a_mem[op.p3 as usize];
+                        v.expand_blob();
+                        sqlite3_vdbe_record_compare(&v.z, &mut r)
+                    };
+                    if res != 0 {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_SorterData => {
+                    let c = cur!(self.cursors, op.p1);
+                    let s = c.sorter.as_ref().ok_or_else(corrupt)?;
+                    let rec = s.records.get(s.pos).ok_or_else(corrupt)?;
+                    let out = &mut self.a_mem[op.p2 as usize];
+                    out.set_blob(rec);
+                    if let Some(Some(pc3)) = self.cursors.get_mut(op.p3 as usize) {
+                        pc3.cache_status = CACHE_STALE;
+                    }
+                }
+                OP_RowData => {
+                    let c = cur!(self.cursors, op.p1);
+                    cursor_restore(c, &env.main)?;
+                    let pg = cur_pg(&c.eph, &env.main);
+                    let out = &mut self.a_mem[op.p2 as usize];
+                    c.bt.payload_into(pg, &mut out.z)?;
+                    out.flags = MEM_BLOB;
+                }
+                OP_Rowid => {
+                    let c = cur!(self.cursors, op.p1);
+                    let v = if c.null_row {
+                        None
+                    } else if c.deferred_moveto {
+                        Some(c.moveto_target)
+                    } else {
+                        cursor_restore(c, &env.main)?;
+                        if c.null_row {
+                            None
+                        } else {
+                            Some(c.bt.integer_key()?)
+                        }
+                    };
+                    match v {
+                        Some(v) => self.a_mem[op.p2 as usize].set_int(v),
+                        None => self.a_mem[op.p2 as usize].set_null(),
+                    }
+                }
+                OP_NullRow => {
+                    if self.cursors.get(op.p1 as usize).is_none_or(|c| c.is_none()) {
+                        let mut c = VdbeCursor::new(CURTYPE_PSEUDO, -1, 1, BtCursor::new(0, None));
+                        c.seek_result = 0;
+                        c.is_table = true;
+                        self.alloc_cursor(op.p1, c);
+                    }
+                    let c = cur!(self.cursors, op.p1);
+                    c.null_row = true;
+                    c.cache_status = CACHE_STALE;
+                    if c.e_cur_type == CURTYPE_BTREE {
+                        c.bt.clear();
+                    }
+                }
+                OP_SeekEnd | OP_Last => {
+                    let c = cur!(self.cursors, op.p1);
+                    if op.opcode == OP_SeekEnd {
+                        c.seek_result = -1;
+                        if c.bt.e_state == CURSOR_VALID {
+                            continue;
+                        }
+                    }
+                    let pg = cur_pg(&c.eph, &env.main);
+                    let empty = c.bt.last(pg)?;
+                    c.null_row = empty;
+                    c.deferred_moveto = false;
+                    c.cache_status = CACHE_STALE;
+                    if op.p2 > 0 && empty {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_IfSizeBetween => {
+                    let c = cur!(self.cursors, op.p1);
+                    let pg = cur_pg(&c.eph, &env.main);
+                    let n = c.bt.count(pg)?;
+                    let sz: i64 = if n == 0 { -1 } else { log_est(n as u64) as i64 };
+                    if sz >= op.p3 as i64 && sz <= p4_int(&op.p4) as i64 {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_SorterSort | OP_Sort | OP_Rewind => {
+                    let c = cur!(self.cursors, op.p1);
+                    let empty = if c.e_cur_type == CURTYPE_SORTER {
+                        let ki = c.key_info.clone().ok_or_else(corrupt)?;
+                        let s = c.sorter.as_mut().ok_or_else(corrupt)?;
+                        s.sort(&ki);
+                        s.records.is_empty()
+                    } else {
+                        let pg = cur_pg(&c.eph, &env.main);
+                        let e = c.bt.first(pg)?;
+                        c.deferred_moveto = false;
+                        c.cache_status = CACHE_STALE;
+                        e
+                    };
+                    c.null_row = empty;
+                    if op.p2 > 0 && empty {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_IfEmpty => {
+                    let c = cur!(self.cursors, op.p1);
+                    let pg = cur_pg(&c.eph, &env.main);
+                    let nonempty = c.bt.move_to_root(pg)?;
+                    if !nonempty {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_SorterNext | OP_Next | OP_Prev => {
+                    let c = cur!(self.cursors, op.p1);
+                    let ok = if c.e_cur_type == CURTYPE_SORTER {
+                        let s = c.sorter.as_mut().ok_or_else(corrupt)?;
+                        s.pos += 1;
+                        s.pos < s.records.len()
+                    } else {
+                        let pg = cur_pg(&c.eph, &env.main);
+                        if op.opcode == OP_Prev {
+                            c.bt.previous(pg)?
+                        } else {
+                            c.bt.next(pg)?
+                        }
+                    };
+                    c.cache_status = CACHE_STALE;
+                    c.null_row = !ok;
+                    if ok {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_SorterInsert => {
+                    let m = &mut self.a_mem[op.p2 as usize];
+                    m.expand_blob();
+                    let rec = m.z.clone();
+                    let c = cur!(self.cursors, op.p1);
+                    c.sorter.as_mut().ok_or_else(corrupt)?.records.push(rec);
+                }
+                OP_IdxInsert => self.op_idx_insert(op, env)?,
+                OP_IdxDelete => self.op_idx_delete(op, env)?,
+                OP_DeferredSeek | OP_IdxRowid => {
+                    let c = cur!(self.cursors, op.p1);
+                    cursor_restore(c, &env.main)?;
+                    if !c.null_row {
+                        let pg = cur_pg(&c.eph, &env.main);
+                        let mut buf = core::mem::take(&mut self.rec_buf);
+                        c.bt.payload_into(pg, &mut buf)?;
+                        let rowid = sqlite3_vdbe_idx_rowid(&buf)?;
+                        self.rec_buf = buf;
+                        if op.opcode == OP_DeferredSeek {
+                            let map = match &op.p4 {
+                                P4::IntArray(a) => a.clone(),
+                                _ => Vec::new(),
+                            };
+                            let t = cur!(self.cursors, op.p3);
+                            t.null_row = false;
+                            t.moveto_target = rowid;
+                            t.deferred_moveto = true;
+                            t.cache_status = CACHE_STALE;
+                            t.a_alt_map = map;
+                            t.alt_cursor = Some(op.p1 as usize);
+                        } else {
+                            self.a_mem[op.p2 as usize].set_int(rowid);
+                        }
+                    } else {
+                        self.a_mem[op.p2 as usize].set_null();
+                    }
+                }
+                OP_FinishSeek => {
+                    let c = cur!(self.cursors, op.p1);
+                    if c.deferred_moveto {
+                        finish_moveto(c, &env.main)?;
+                    }
+                }
+                OP_IdxLE | OP_IdxGT | OP_IdxLT | OP_IdxGE => {
+                    let c = cur!(self.cursors, op.p1);
+                    cursor_restore(c, &env.main)?;
+                    let ki = c.key_info.clone().ok_or_else(corrupt)?;
+                    let pg = cur_pg(&c.eph, &env.main);
+                    let mut buf = core::mem::take(&mut self.rec_buf);
+                    c.bt.payload_into(pg, &mut buf)?;
+                    if buf.is_empty() {
+                        return Err(corrupt());
+                    }
+                    let n = p4_int(&op.p4) as u16;
+                    let p3 = op.p3 as usize;
+                    let default_rc = if op.opcode < OP_IdxLT { -1 } else { 0 };
+                    let mut r = UnpackedRecord::new(&ki, &self.a_mem[p3..], n, default_rc);
+                    let mut res = sqlite3_vdbe_record_compare(&buf, &mut r);
+                    self.rec_buf = buf;
+                    if (op.opcode & 1) == (OP_IdxLT & 1) {
+                        res = -res;
+                    } else {
+                        res += 1;
+                    }
+                    if res > 0 {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_Destroy => {
+                    if op.p3 != 0 {
+                        return Err(Error::Unsupported("vm: attached/temp databases"));
+                    }
+                    let PagerRef::Write(wp) = &mut env.main else {
+                        return Err(Error::Error("attempt to write a readonly database".into()));
+                    };
+                    if wp.header().largest_root_page != 0 {
+                        return Err(Error::Unsupported("vm: OP_Destroy in auto-vacuum database"));
+                    }
+                    crate::btree::index_writer::free_tree(wp, op.p1 as u32)?;
+                    self.a_mem[op.p2 as usize].set_int(0);
+                }
+                OP_Clear => {
+                    if op.p2 != 0 {
+                        return Err(Error::Unsupported("vm: attached/temp databases"));
+                    }
+                    let root = op.p1 as u32;
+                    self.save_all_cursors(&env.main, root, usize::MAX)?;
+                    let n = self.clear_root(&mut env.main, root, op.p3 != 0)?;
+                    if op.p3 != 0 {
+                        self.n_change += n;
+                        if op.p3 > 0 {
+                            let m = &mut self.a_mem[op.p3 as usize];
+                            m.i = m.i.wrapping_add(n);
+                        }
+                    }
+                }
+                OP_ResetSorter => {
+                    let c = cur!(self.cursors, op.p1);
+                    if c.e_cur_type == CURTYPE_SORTER {
+                        if let Some(s) = c.sorter.as_mut() {
+                            s.records.clear();
+                            s.pos = 0;
+                        }
+                    } else {
+                        let ki = c.key_info.clone();
+                        let n_field = c.n_field;
+                        let wp = ephemeral_pager()?;
+                        self.open_ephemeral(op.p1, n_field, ki, wp)?;
+                    }
+                }
+                OP_CreateBtree => {
+                    if op.p1 != 0 {
+                        return Err(Error::Unsupported("vm: attached/temp databases"));
+                    }
+                    let PagerRef::Write(wp) = &mut env.main else {
+                        return Err(Error::Error("attempt to write a readonly database".into()));
+                    };
+                    let root = if op.p3 & 1 != 0 {
+                        crate::btree::create_table_root(wp)?
+                    } else {
+                        crate::btree::index_writer::create_index_root(wp)?
+                    };
+                    self.a_mem[op.p2 as usize].set_int(root as i64);
+                }
+                OP_RowSetAdd => {
+                    let v = self.a_mem[op.p2 as usize].i;
+                    self.rowset(op.p1 as usize).pending.push(v);
+                }
+                OP_RowSetRead => {
+                    let r = op.p1 as usize;
+                    let val = if self.a_mem[r].flags & MEM_BLOB != 0 {
+                        self.rowsets.get_mut(&r).and_then(|rs| {
+                            if rs.read.is_none() {
+                                let mut v = core::mem::take(&mut rs.pending);
+                                v.extend(rs.forest.iter().copied());
+                                v.sort_unstable();
+                                v.dedup();
+                                rs.forest.clear();
+                                rs.read = Some((v, 0));
+                            }
+                            let (v, i) = rs.read.as_mut().unwrap();
+                            let out = v.get(*i).copied();
+                            *i += 1;
+                            out
+                        })
+                    } else {
+                        None
+                    };
+                    match val {
+                        Some(v) => self.a_mem[op.p3 as usize].set_int(v),
+                        None => {
+                            self.rowsets.remove(&r);
+                            self.a_mem[r].set_null();
+                            self.pc = op.p2;
+                        }
+                    }
+                }
+                OP_RowSetTest => {
+                    let i_set = p4_int(&op.p4);
+                    let v = self.a_mem[op.p3 as usize].i;
+                    let rs = self.rowset(op.p1 as usize);
+                    if i_set != 0 {
+                        if i_set != rs.batch {
+                            for x in rs.pending.drain(..) {
+                                rs.forest.insert(x);
+                            }
+                            rs.batch = i_set;
+                        }
+                        if rs.forest.contains(&v) {
+                            self.pc = op.p2;
+                            continue;
+                        }
+                    }
+                    if i_set >= 0 {
+                        rs.pending.push(v);
+                    }
+                }
+                OP_IfPos => {
+                    let m = &mut self.a_mem[op.p1 as usize];
+                    if m.i > 0 {
+                        m.i -= op.p3 as i64;
+                        self.pc = op.p2;
+                    }
+                }
+                OP_OffsetLimit => {
+                    let x = self.a_mem[op.p1 as usize].i;
+                    let y = self.a_mem[op.p3 as usize].i;
+                    let v = if x <= 0 {
+                        -1
+                    } else {
+                        x.checked_add(y.max(0)).unwrap_or(-1)
+                    };
+                    self.a_mem[op.p2 as usize].set_int(v);
+                }
+                OP_IfNotZero => {
+                    let m = &mut self.a_mem[op.p1 as usize];
+                    if m.i != 0 {
+                        if m.i > 0 {
+                            m.i -= 1;
+                        }
+                        self.pc = op.p2;
+                    }
+                }
+                OP_DecrJumpZero => {
+                    let m = &mut self.a_mem[op.p1 as usize];
+                    if m.i > i64::MIN {
+                        m.i -= 1;
+                    }
+                    if m.i == 0 {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_MemMax => {
+                    let (a, b) = two(&mut self.a_mem, op.p1 as usize, op.p2 as usize);
+                    a.integerify();
+                    b.integerify();
+                    if a.i < b.i {
+                        a.i = b.i;
+                    }
+                }
+                OP_Pagecount => {
+                    let n = main_pg(&env.main).page_count();
+                    self.a_mem[op.p2 as usize].set_int(n as i64);
+                }
+                OP_ClrSubtype => {
+                    self.a_mem[op.p1 as usize].flags &= !MEM_SUBTYPE;
+                }
+                OP_GetSubtype => {
+                    let m = &self.a_mem[op.p1 as usize];
+                    let v = (m.flags & MEM_SUBTYPE != 0).then_some(m.e_subtype as i64);
+                    match v {
+                        Some(v) => self.a_mem[op.p2 as usize].set_int(v),
+                        None => self.a_mem[op.p2 as usize].set_null(),
+                    }
+                }
+                OP_SetSubtype => {
+                    let m = &self.a_mem[op.p1 as usize];
+                    let v = (m.flags & MEM_NULL == 0).then(|| m.int_value());
+                    let out = &mut self.a_mem[op.p2 as usize];
+                    match v {
+                        Some(v) => {
+                            out.e_subtype = (v & 0xff) as u8;
+                            out.flags |= MEM_SUBTYPE;
+                        }
+                        None => out.flags &= !MEM_SUBTYPE,
+                    }
+                }
+                OP_Filter | OP_FilterAdd => {
+                    let h = filter_hash(&self.a_mem, op);
+                    let m = &mut self.a_mem[op.p1 as usize];
+                    m.expand_blob();
+                    let n = m.z.len() as u64 * 8;
+                    if n == 0 {
+                        continue;
+                    }
+                    let h = h % n;
+                    let (byte, bit) = ((h / 8) as usize, 1u8 << (h & 7));
+                    if op.opcode == OP_FilterAdd {
+                        m.z[byte] |= bit;
+                    } else if m.z[byte] & bit == 0 {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_Stale => {
+                    cur!(self.cursors, op.p1).cache_status = CACHE_STALE;
+                }
+                OP_Offset => return Err(Error::Unsupported("vm: opcode Offset")),
+                OP_Function | OP_PureFunc => {
+                    return Err(Error::Unsupported("vm: opcode Function"));
+                }
+                OP_AggStep | OP_AggStep1 | OP_AggInverse | OP_AggValue | OP_AggFinal => {
+                    return Err(Error::Unsupported("vm: opcode Agg*"));
+                }
+                OP_OpenDup => return Err(Error::Unsupported("vm: opcode OpenDup")),
+                OP_RowCell => return Err(Error::Unsupported("vm: opcode RowCell")),
+                OP_IFindKey => return Err(Error::Unsupported("vm: opcode IFindKey")),
+                OP_Program | OP_Param => {
+                    return Err(Error::Unsupported("vm: opcode Program (triggers)"));
+                }
+                _ => {
+                    return Err(Error::Unsupported("vm: opcode not implemented"));
+                }
+            }
+        }
+    }
+
+    fn rowset(&mut self, reg: usize) -> &mut RowSet {
+        let m = &mut self.a_mem[reg];
+        if m.flags & MEM_BLOB == 0 {
+            m.z.clear();
+            m.flags = MEM_BLOB;
+            self.rowsets.insert(reg, RowSet::default());
+        }
+        self.rowsets.entry(reg).or_default()
+    }
+
+    fn open_ephemeral(
+        &mut self,
+        i: i32,
+        n_field: u16,
+        ki: Option<Rc<KeyInfo>>,
+        mut wp: Box<WritePager>,
+    ) -> Result<()> {
+        let root = if ki.is_some() {
+            crate::btree::index_writer::create_index_root(&mut wp)?
+        } else {
+            1
+        };
+        let mut c = VdbeCursor::new(CURTYPE_BTREE, -1, n_field, BtCursor::new(root, ki));
+        c.is_ephemeral = true;
+        c.eph = Some(wp);
+        c.null_row = true;
+        self.alloc_cursor(i, c);
+        Ok(())
+    }
+
+    /// `sqlite3BtreeClearTable`, returning the number of rows (table) or
+    /// entries (index) removed when `count` is set.
+    fn clear_root(&mut self, main: &mut PagerRef, root: u32, count: bool) -> Result<i64> {
+        let pg = main_pg(main);
+        let page = crate::btree::page::BtreePage::parse(pg.page(root)?)?;
+        let is_table = page.page_type().is_table();
+        let n = if count {
+            let ki = if is_table {
+                None
+            } else {
+                Some(Rc::new(KeyInfo::alloc(0, 0)))
+            };
+            BtCursor::new(root, ki).count(pg)?
+        } else {
+            0
+        };
+        let PagerRef::Write(wp) = main else {
+            return Err(Error::Error("attempt to write a readonly database".into()));
+        };
+        if is_table {
+            crate::btree::clear_table(wp, root)?;
+        } else {
+            crate::btree::index_writer::clear_index(wp, root)?;
+        }
+        Ok(n)
+    }
+
+    /// `OP_Add` .. `OP_Remainder`.
+    fn arith(&mut self, op: &VdbeOp) {
+        let (p1, p2) = (op.p1 as usize, op.p2 as usize);
+        let opc = op.opcode;
+        let t1 = self.a_mem[p1].flags;
+        let t2 = self.a_mem[p2].flags;
+        let int_math = |i_a: i64, i_b: i64| -> Option<Option<i64>> {
+            // Some(Some(v)) result, Some(None) NULL, None -> fp_math.
+            match opc {
+                OP_Add => i_b.checked_add(i_a).map(Some),
+                OP_Subtract => i_b.checked_sub(i_a).map(Some),
+                OP_Multiply => i_b.checked_mul(i_a).map(Some),
+                OP_Divide => {
+                    if i_a == 0 {
+                        Some(None)
+                    } else if i_a == -1 && i_b == i64::MIN {
+                        None
+                    } else {
+                        Some(Some(i_b / i_a))
+                    }
+                }
+                _ => {
+                    if i_a == 0 {
+                        Some(None)
+                    } else {
+                        let i_a = if i_a == -1 { 1 } else { i_a };
+                        Some(Some(i_b % i_a))
+                    }
+                }
+            }
+        };
+        let mut try_int = t1 & t2 & MEM_INT != 0;
+        if !try_int {
+            if (t1 | t2) & MEM_NULL != 0 {
+                self.a_mem[op.p3 as usize].set_null();
+                return;
+            }
+            let n1 = self.a_mem[p1].numeric_type();
+            let n2 = self.a_mem[p2].numeric_type();
+            try_int = n1 & n2 & MEM_INT != 0;
+        }
+        if try_int {
+            match int_math(self.a_mem[p1].i, self.a_mem[p2].i) {
+                Some(Some(v)) => {
+                    let out = &mut self.a_mem[op.p3 as usize];
+                    out.i = v;
+                    mem_set_type_flag(out, MEM_INT);
+                    return;
+                }
+                Some(None) => {
+                    self.a_mem[op.p3 as usize].set_null();
+                    return;
+                }
+                None => {}
+            }
+        }
+        // fp_math
+        let r_a = self.a_mem[p1].real_value();
+        let r_b = self.a_mem[p2].real_value();
+        let r = match opc {
+            OP_Add => r_b + r_a,
+            OP_Subtract => r_b - r_a,
+            OP_Multiply => r_b * r_a,
+            OP_Divide => {
+                if r_a == 0.0 {
+                    self.a_mem[op.p3 as usize].set_null();
+                    return;
+                }
+                r_b / r_a
+            }
+            _ => {
+                let i_a = self.a_mem[p1].int_value();
+                let i_b = self.a_mem[p2].int_value();
+                if i_a == 0 {
+                    self.a_mem[op.p3 as usize].set_null();
+                    return;
+                }
+                let i_a = if i_a == -1 { 1 } else { i_a };
+                (i_b % i_a) as f64
+            }
+        };
+        let out = &mut self.a_mem[op.p3 as usize];
+        if r.is_nan() {
+            out.set_null();
+        } else {
+            out.r = r;
+            mem_set_type_flag(out, MEM_REAL);
+        }
+    }
+
+    /// `OP_Eq` .. `OP_Ge`: returns whether to jump.
+    fn compare_op(&mut self, op: &VdbeOp) -> bool {
+        // (LT, EQ, GT) jump tables per opcode.
+        let (lt, eq, gt) = match op.opcode {
+            OP_Eq => (false, true, false),
+            OP_Ne => (true, false, true),
+            OP_Lt => (true, false, false),
+            OP_Le => (true, true, false),
+            OP_Gt => (false, false, true),
+            _ => (false, true, true),
+        };
+        let (p1, p3) = (op.p1 as usize, op.p3 as usize);
+        let p5 = op.p5 as u8;
+        let flags1 = self.a_mem[p1].flags;
+        let mut flags3 = self.a_mem[p3].flags;
+        if flags1 & flags3 & MEM_INT != 0 {
+            let (a, b) = (self.a_mem[p3].i, self.a_mem[p1].i);
+            if a > b {
+                if gt {
+                    return true;
+                }
+                self.i_compare = 1;
+            } else if a < b {
+                if lt {
+                    return true;
+                }
+                self.i_compare = -1;
+            } else {
+                if eq {
+                    return true;
+                }
+                self.i_compare = 0;
+            }
+            return false;
+        }
+        let res;
+        let mut flags1 = flags1;
+        if (flags1 | flags3) & MEM_NULL != 0 {
+            if p5 & SQLITE_NULLEQ != 0 {
+                res = if flags1 & flags3 & MEM_NULL != 0 && flags3 & MEM_CLEARED == 0 {
+                    0
+                } else if flags3 & MEM_NULL != 0 {
+                    -1
+                } else {
+                    1
+                };
+            } else {
+                if p5 & SQLITE_JUMPIFNULL != 0 {
+                    return true;
+                }
+                self.i_compare = 1;
+                return false;
+            }
+        } else {
+            let affinity = p5 & SQLITE_AFF_MASK;
+            if affinity >= SQLITE_AFF_NUMERIC {
+                if (flags1 | flags3) & MEM_STR != 0 {
+                    if flags1 & (MEM_INT | MEM_INTREAL | MEM_REAL | MEM_STR) == MEM_STR {
+                        self.a_mem[p1].apply_numeric_affinity(false);
+                        flags3 = self.a_mem[p3].flags;
+                    }
+                    if flags3 & (MEM_INT | MEM_INTREAL | MEM_REAL | MEM_STR) == MEM_STR {
+                        self.a_mem[p3].apply_numeric_affinity(false);
+                    }
+                }
+            } else if affinity == SQLITE_AFF_TEXT && (flags1 | flags3) & MEM_STR != 0 {
+                if flags1 & MEM_STR != 0 {
+                    self.a_mem[p1].flags &= !(MEM_INT | MEM_REAL | MEM_INTREAL);
+                } else if flags1 & (MEM_INT | MEM_REAL | MEM_INTREAL) != 0 {
+                    self.a_mem[p1].stringify(true);
+                    flags1 = (self.a_mem[p1].flags & !MEM_TYPEMASK) | (flags1 & MEM_TYPEMASK);
+                    if p1 == p3 {
+                        flags3 = flags1 | MEM_STR;
+                    }
+                }
+                if flags3 & MEM_STR != 0 {
+                    self.a_mem[p3].flags &= !(MEM_INT | MEM_REAL | MEM_INTREAL);
+                } else if flags3 & (MEM_INT | MEM_REAL | MEM_INTREAL) != 0 {
+                    self.a_mem[p3].stringify(true);
+                    flags3 = (self.a_mem[p3].flags & !MEM_TYPEMASK) | (flags3 & MEM_TYPEMASK);
+                }
+            }
+            let coll = match &op.p4 {
+                P4::CollSeq(c) => Some(c),
+                _ => None,
+            };
+            res = sqlite3_mem_compare(&self.a_mem[p3], &self.a_mem[p1], coll);
+        }
+        let jump = if res < 0 {
+            lt
+        } else if res == 0 {
+            eq
+        } else {
+            gt
+        };
+        self.i_compare = res;
+        // Undo any changes made by applyAffinity() to the input registers.
+        self.a_mem[p3].flags = flags3;
+        self.a_mem[p1].flags = flags1;
+        jump
+    }
+
+    /// `OP_Column`.
+    fn op_column(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        let mut ci = op.p1;
+        let mut p2 = op.p2 as usize;
+        let p3 = op.p3 as usize;
+        let cache_ctr = self.cache_ctr;
+        loop {
+            let a_mem = &mut self.a_mem;
+            let c = self
+                .cursors
+                .get_mut(ci as usize)
+                .and_then(|c| c.as_deref_mut())
+                .ok_or_else(|| Error::Error("vm: cursor is not open".into()))?;
+            if c.e_cur_type == CURTYPE_PSEUDO || c.cache_status != cache_ctr {
+                if c.null_row {
+                    if c.e_cur_type == CURTYPE_PSEUDO && c.seek_result > 0 {
+                        let reg = &a_mem[c.seek_result as usize];
+                        c.row.page = None;
+                        c.row.buf.clear();
+                        c.row.buf.extend_from_slice(&reg.z);
+                        if reg.flags & MEM_ZERO != 0 {
+                            let n = c.row.buf.len() + reg.i.max(0) as usize;
+                            c.row.buf.resize(n, 0);
+                        }
+                        c.payload_size = c.row.buf.len() as u32;
+                    } else {
+                        a_mem[p3].set_null();
+                        return Ok(());
+                    }
+                } else {
+                    if c.deferred_moveto {
+                        if let Some(&m) = c.a_alt_map.get(p2)
+                            && m > 0
+                            && let Some(alt) = c.alt_cursor
+                        {
+                            ci = alt as i32;
+                            p2 = m as usize - 1;
+                            continue;
+                        }
+                        finish_moveto(c, &env.main)?;
+                    } else if c.bt.has_moved() {
+                        handle_moved(c, &env.main)?;
+                        continue;
+                    }
+                    let pg = cur_pg(&c.eph, &env.main);
+                    let (page, pl) = c.bt.payload_info(pg.usable_size())?;
+                    if pl.overflow == 0 {
+                        if pl.local_offset + pl.local_len > page.data().len() {
+                            return Err(corrupt());
+                        }
+                        c.row.page = Some(page.clone());
+                        c.row.start = pl.local_offset;
+                        c.row.len = pl.local_len;
+                    } else {
+                        let data = crate::btree::cursor::read_payload(pg, page.data(), &pl)?;
+                        c.row.page = None;
+                        c.row.buf = data;
+                    }
+                    c.payload_size = pl.total_len as u32;
+                }
+                c.cache_status = cache_ctr;
+                let row = c.row.row();
+                let (hdr, n) = if row.is_empty() {
+                    (0, 0)
+                } else {
+                    get_varint32(row)
+                };
+                c.a_offset.clear();
+                c.a_offset.push(hdr);
+                c.a_type.clear();
+                c.i_hdr_offset = n as u32;
+                c.n_hdr_parsed = 0;
+                if hdr > c.payload_size && (hdr > 98307 || hdr > c.payload_size) {
+                    return Err(corrupt());
+                }
+            } else if c.e_cur_type == CURTYPE_BTREE && c.bt.has_moved() {
+                handle_moved(c, &env.main)?;
+                continue;
+            }
+
+            if (c.n_hdr_parsed as usize) <= p2 {
+                let end_hdr = c.a_offset[0] as usize;
+                if (c.i_hdr_offset as usize) < end_hdr {
+                    let row = c.row.row();
+                    if end_hdr > row.len() {
+                        return Err(corrupt());
+                    }
+                    let mut i = c.n_hdr_parsed as usize;
+                    let mut offset64 = c.a_offset[i] as u64;
+                    let mut z = c.i_hdr_offset as usize;
+                    c.a_type.truncate(i);
+                    c.a_offset.truncate(i + 1);
+                    loop {
+                        let (tt, n) = get_varint32(&row[z..end_hdr]);
+                        z += n;
+                        c.a_type.push(tt);
+                        offset64 += serial_type_len(tt) as u64;
+                        c.a_offset.push(offset64 as u32);
+                        i += 1;
+                        if !(i <= p2 && z < end_hdr) {
+                            break;
+                        }
+                    }
+                    let psz = c.payload_size as u64;
+                    if (z >= end_hdr && (z > end_hdr || offset64 != psz)) || offset64 > psz {
+                        if c.a_offset[0] == 0 {
+                            i = 0;
+                            z = end_hdr;
+                        } else {
+                            return Err(corrupt());
+                        }
+                    }
+                    c.n_hdr_parsed = i as u16;
+                    c.i_hdr_offset = z as u32;
+                }
+                if (c.n_hdr_parsed as usize) <= p2 {
+                    let dest = &mut a_mem[p3];
+                    match &op.p4 {
+                        P4::Mem(m) => dest.copy_from(m),
+                        _ => dest.set_null(),
+                    }
+                    return Ok(());
+                }
+            }
+            let t = c.a_type[p2];
+            let off = c.a_offset[p2] as usize;
+            let row = c.row.row();
+            let len = serial_type_len(t) as usize;
+            if off + len > row.len() {
+                return Err(corrupt());
+            }
+            let dest = &mut a_mem[p3];
+            if t == 10 {
+                dest.flags = MEM_NULL | MEM_ZERO;
+                dest.i = 0;
+                dest.z.clear();
+            } else {
+                serial_get(&row[off..], t, dest);
+            }
+            return Ok(());
+        }
+    }
+
+    /// `OP_TypeCheck`.
+    fn op_type_check(&mut self, op: &VdbeOp) -> Result<()> {
+        let tab: &Rc<Table> = match &op.p4 {
+            P4::Table(t) => t,
+            _ => return Err(corrupt()),
+        };
+        let (mut i, n_col) = if op.p3 < 2 {
+            (0usize, tab.a_col.len())
+        } else {
+            let i = op.p3 as usize - 2;
+            (i, i + 1)
+        };
+        let mut r = op.p1 as usize;
+        while i < n_col {
+            let col = &tab.a_col[i];
+            if col.col_flags & COLFLAG_GENERATED != 0 && op.p3 < 2 {
+                if col.col_flags & COLFLAG_VIRTUAL != 0 {
+                    i += 1;
+                    continue;
+                }
+                if op.p3 != 0 {
+                    r += 1;
+                    i += 1;
+                    continue;
+                }
+            }
+            let m = &mut self.a_mem[r];
+            m.apply_affinity(col.affinity);
+            if m.flags & MEM_NULL == 0 {
+                let ct = strict_ctype(col.z_type.as_deref());
+                let bad = match ct {
+                    1 => m.flags & MEM_BLOB == 0,
+                    2 | 3 => m.flags & MEM_INT == 0,
+                    5 => m.flags & MEM_STR == 0,
+                    4 => {
+                        if m.flags & MEM_INT != 0 {
+                            if (-140737488355328..=140737488355327).contains(&m.i) && op.p3 < 2 {
+                                m.flags |= MEM_INTREAL;
+                                m.flags &= !(MEM_INT | MEM_STR);
+                            } else {
+                                m.r = m.i as f64;
+                                m.flags |= MEM_REAL;
+                                m.flags &= !(MEM_INT | MEM_STR);
+                            }
+                            false
+                        } else {
+                            m.flags & (MEM_REAL | MEM_INTREAL) == 0
+                        }
+                    }
+                    _ => false,
+                };
+                if bad {
+                    const STD: [&str; 6] = ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"];
+                    self.rc = 3091;
+                    return Err(Error::ConstraintCode(
+                        format!(
+                            "cannot store {} value in {} column {}.{}",
+                            mem_type_name(m),
+                            STD[ct as usize],
+                            tab.name,
+                            col.name
+                        ),
+                        3091,
+                    ));
+                }
+            }
+            r += 1;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// `OP_SeekLT` .. `OP_SeekGT`: returns whether to jump to P2.
+    fn op_seek(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<bool> {
+        let mut oc = op.opcode;
+        let p3 = op.p3 as usize;
+        let i = op.p1 as usize;
+        let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
+        c.null_row = false;
+        c.deferred_moveto = false;
+        c.cache_status = CACHE_STALE;
+        let mut eq_only = false;
+        let mut res: i32;
+        let pg = cur_pg(&c.eph, &env.main);
+        if c.is_table {
+            let m = &mut self.a_mem[p3];
+            let flags3 = m.flags;
+            if flags3 & (MEM_INT | MEM_REAL | MEM_INTREAL | MEM_STR) == MEM_STR {
+                m.apply_numeric_affinity(false);
+            }
+            let i_key = m.int_value();
+            let new_type = m.flags;
+            m.flags = flags3;
+            if new_type & (MEM_INT | MEM_INTREAL) == 0 {
+                if new_type & MEM_REAL == 0 {
+                    if new_type & MEM_NULL != 0 || oc >= OP_SeekGE {
+                        return Ok(true);
+                    }
+                    let empty = c.bt.last(pg)?;
+                    return Ok(empty);
+                }
+                let cmp = sqlite3_int_float_compare(i_key, m.r);
+                if cmp > 0 {
+                    if (oc & 1) == (OP_SeekGT & 1) {
+                        oc -= 1;
+                    }
+                } else if cmp < 0 && (oc & 1) == (OP_SeekLT & 1) {
+                    oc += 1;
+                }
+            }
+            res = c.bt.table_moveto(pg, i_key, false)?;
+            c.moveto_target = i_key;
+        } else {
+            if c.seek_eq {
+                eq_only = true;
+            }
+            let ki = c.key_info.clone().ok_or_else(corrupt)?;
+            let n = p4_int(&op.p4) as u16;
+            let default_rc = if (1 & (oc.wrapping_sub(OP_SeekLT))) != 0 {
+                -1
+            } else {
+                1
+            };
+            let mut r = UnpackedRecord::new(&ki, &self.a_mem[p3..], n, default_rc);
+            res = c.bt.index_moveto(pg, &mut r)?;
+            if eq_only && !r.eq_seen {
+                return Ok(true);
+            }
+        }
+        if oc >= OP_SeekGE {
+            if res < 0 || (res == 0 && oc == OP_SeekGT) {
+                res = if c.bt.next(pg)? { 0 } else { 1 };
+            } else {
+                res = 0;
+            }
+        } else if res > 0 || (res == 0 && oc == OP_SeekLT) {
+            res = if c.bt.previous(pg)? { 0 } else { 1 };
+        } else {
+            res = c.bt.eof() as i32;
+        }
+        if res != 0 {
+            return Ok(true);
+        }
+        if eq_only {
+            // Skip the following OP_IdxGT/OP_IdxLT.
+            self.pc += 1;
+        }
+        Ok(false)
+    }
+
+    /// `OP_IfNoHope`/`OP_NoConflict`/`OP_NotFound`/`OP_Found`: returns
+    /// whether to jump to P2.
+    fn op_found(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<bool> {
+        let i = op.p1 as usize;
+        let p3 = op.p3 as usize;
+        let n = p4_int(&op.p4);
+        let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
+        let ki = c.key_info.clone().ok_or_else(corrupt)?;
+        let pg = cur_pg(&c.eph, &env.main);
+        let mut take_jump = false;
+        let res = if n > 0 {
+            let mems = &self.a_mem[p3..];
+            if op.opcode == OP_NoConflict {
+                take_jump = mems[..n as usize].iter().any(|m| m.flags & MEM_NULL != 0);
+            }
+            let mut r = UnpackedRecord::new(&ki, mems, n as u16, 0);
+            c.bt.index_moveto(pg, &mut r)?
+        } else {
+            let m = &mut self.a_mem[p3];
+            m.expand_blob();
+            record_unpack(&ki, &m.z, &mut self.unpacked);
+            if op.opcode == OP_NoConflict {
+                take_jump = self.unpacked.iter().any(|m| m.flags & MEM_NULL != 0);
+            }
+            let nf = self.unpacked.len() as u16;
+            let mut r = UnpackedRecord::new(&ki, &self.unpacked, nf, 0);
+            c.bt.index_moveto(pg, &mut r)?
+        };
+        c.seek_result = res;
+        let exists = res == 0;
+        c.null_row = !exists;
+        c.deferred_moveto = false;
+        c.cache_status = CACHE_STALE;
+        if op.opcode == OP_Found {
+            return Ok(exists);
+        }
+        if take_jump || !exists {
+            return Ok(true);
+        }
+        if op.opcode == OP_IfNoHope {
+            c.seek_hit = n as u16;
+        }
+        Ok(false)
+    }
+
+    /// `OP_NewRowid`.
+    fn op_new_rowid(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        let c = cur!(self.cursors, op.p1);
+        let pg = cur_pg(&c.eph, &env.main);
+        let mut use_random = false;
+        let mut v: i64;
+        if c.bt.last(pg)? {
+            v = 1;
+        } else {
+            v = c.bt.integer_key()?;
+            if v == MAX_ROWID {
+                use_random = true;
+            } else {
+                v += 1;
+            }
+        }
+        c.deferred_moveto = false;
+        c.cache_status = CACHE_STALE;
+        if op.p3 != 0 {
+            let m = &mut self.a_mem[op.p3 as usize];
+            m.integerify();
+            if m.i == MAX_ROWID || use_random {
+                return Err(Error::Error("database or disk is full".into()));
+            }
+            if v < m.i + 1 {
+                v = m.i + 1;
+            }
+            m.i = v;
+        }
+        if use_random {
+            let mut found = false;
+            for _ in 0..100 {
+                let cand = (self.next_random() & 0x7fff_ffff_ffff_ffff).max(1);
+                let c = cur!(self.cursors, op.p1);
+                let pg = cur_pg(&c.eph, &env.main);
+                if c.bt.table_moveto(pg, cand, false)? != 0 {
+                    v = cand;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(Error::Error("database or disk is full".into()));
+            }
+        }
+        self.a_mem[op.p2 as usize].set_int(v);
+        Ok(())
+    }
+
+    /// `OP_Insert`.
+    fn op_insert(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        if op.p5 & OPFLAG_ISNOOP != 0 {
+            return Ok(());
+        }
+        let key = self.a_mem[op.p3 as usize].i;
+        if op.p5 & OPFLAG_NCHANGE != 0 {
+            self.n_change += 1;
+            if op.p5 & OPFLAG_LASTROWID != 0 {
+                env.last_insert_rowid.set(key);
+            }
+        }
+        let i = op.p1 as usize;
+        let (root, is_main) = {
+            let c = cur!(self.cursors, op.p1);
+            (c.bt.root, c.eph.is_none())
+        };
+        if is_main {
+            self.save_all_cursors(&env.main, root, i)?;
+        }
+        let data = &mut self.a_mem[op.p2 as usize];
+        data.expand_blob();
+        let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
+        let wp = write_pager(&mut c.eph, &mut env.main)?;
+        let payload: &[u8] = if data.flags & (MEM_STR | MEM_BLOB) != 0 {
+            &data.z
+        } else {
+            &[]
+        };
+        crate::btree::insert_table(wp, root, key, payload)?;
+        c.bt.save_key(key, None);
+        c.deferred_moveto = false;
+        c.cache_status = CACHE_STALE;
+        Ok(())
+    }
+
+    /// `OP_Delete`.
+    fn op_delete(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        if op.p2 as u16 & OPFLAG_ISNOOP != 0 {
+            return Ok(());
+        }
+        let i = op.p1 as usize;
+        let (root, is_main) = {
+            let c = cur!(self.cursors, op.p1);
+            if c.deferred_moveto {
+                finish_moveto(c, &env.main)?;
+            }
+            cursor_restore(c, &env.main)?;
+            if c.bt.e_state != CURSOR_VALID {
+                return Err(corrupt());
+            }
+            (c.bt.root, c.eph.is_none())
+        };
+        // The key of the entry under the cursor.
+        let mut key_buf = core::mem::take(&mut self.rec_buf);
+        let rowid = {
+            let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
+            if c.bt.is_intkey() {
+                c.bt.integer_key()?
+            } else {
+                let pg = cur_pg(&c.eph, &env.main);
+                c.bt.payload_into(pg, &mut key_buf)?;
+                0
+            }
+        };
+        if is_main {
+            self.save_all_cursors(&env.main, root, i)?;
+        }
+        let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
+        let wp = write_pager(&mut c.eph, &mut env.main)?;
+        if c.bt.is_intkey() {
+            crate::btree::delete_table(wp, root, rowid)?;
+            c.bt.save_key(rowid, None);
+        } else {
+            crate::btree::index_writer::delete_index(wp, root, &key_buf, &c.colls, &c.descs)?;
+            c.bt.save_key(0, Some(&key_buf));
+        }
+        self.rec_buf = key_buf;
+        c.cache_status = CACHE_STALE;
+        c.seek_result = 0;
+        if op.p2 as u16 & OPFLAG_NCHANGE != 0 {
+            self.n_change += 1;
+        }
+        Ok(())
+    }
+
+    /// `OP_IdxInsert`.
+    fn op_idx_insert(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        let i = op.p1 as usize;
+        if op.p5 & OPFLAG_NCHANGE != 0 {
+            self.n_change += 1;
+        }
+        let (root, is_main) = {
+            let c = cur!(self.cursors, op.p1);
+            (c.bt.root, c.eph.is_none())
+        };
+        if is_main {
+            self.save_all_cursors(&env.main, root, i)?;
+        }
+        let key = &mut self.a_mem[op.p2 as usize];
+        key.expand_blob();
+        let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
+        let wp = write_pager(&mut c.eph, &mut env.main)?;
+        crate::btree::index_writer::insert_index(wp, root, &key.z, &c.colls, &c.descs)?;
+        c.bt.save_key(0, Some(&key.z));
+        c.cache_status = CACHE_STALE;
+        Ok(())
+    }
+
+    /// `OP_IdxDelete`.
+    fn op_idx_delete(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        let i = op.p1 as usize;
+        let (root, is_main, res) = {
+            let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
+            let ki = c.key_info.clone().ok_or_else(corrupt)?;
+            let pg = cur_pg(&c.eph, &env.main);
+            let mut r = UnpackedRecord::new(&ki, &self.a_mem[op.p2 as usize..], op.p5, 0);
+            let res = c.bt.index_moveto(pg, &mut r)?;
+            (c.bt.root, c.eph.is_none(), res)
+        };
+        if res == 0 {
+            let mut key_buf = core::mem::take(&mut self.rec_buf);
+            {
+                let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
+                let pg = cur_pg(&c.eph, &env.main);
+                c.bt.payload_into(pg, &mut key_buf)?;
+            }
+            if is_main {
+                self.save_all_cursors(&env.main, root, i)?;
+            }
+            let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
+            let wp = write_pager(&mut c.eph, &mut env.main)?;
+            crate::btree::index_writer::delete_index(wp, root, &key_buf, &c.colls, &c.descs)?;
+            c.bt.save_key(0, Some(&key_buf));
+            self.rec_buf = key_buf;
+        } else {
+            // `sqlite3VdbeFindIndexKey` is only for expression indexes (not
+            // ported), so a missing key is corruption.
+            self.rc = 779;
+            return Err(Error::Corrupt("index corruption".into()));
+        }
+        let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
+        c.cache_status = CACHE_STALE;
+        c.seek_result = 0;
+        Ok(())
+    }
+}
+
+impl Sorter {
+    /// `sqlite3VdbeSorterRewind`: sort the records on the key fields. Equal
+    /// keys come out newest first, as from SQLite's in-memory merge sort.
+    pub fn sort(&mut self, ki: &KeyInfo) {
+        self.pos = 0;
+        self.records.reverse();
+        let mut scratch: Vec<Mem> = Vec::new();
+        self.records.sort_by(|a, b| {
+            record_unpack(ki, b, &mut scratch);
+            let n = (ki.n_key_field as usize).min(scratch.len()) as u16;
+            let mut r = UnpackedRecord::new(ki, &scratch, n, 0);
+            sqlite3_vdbe_record_compare(a, &mut r).cmp(&0)
+        });
+    }
+}
+
+/// `sqlite3LogEst`.
+fn log_est(mut x: u64) -> i16 {
+    const A: [i16; 8] = [0, 2, 3, 5, 6, 7, 8, 9];
+    let mut y: i16 = 40;
+    if x < 8 {
+        if x < 2 {
+            return 0;
+        }
+        while x < 8 {
+            y -= 10;
+            x <<= 1;
+        }
+    } else {
+        while x > 255 {
+            y += 40;
+            x >>= 4;
+        }
+        while x > 15 {
+            y += 10;
+            x >>= 1;
+        }
+    }
+    A[(x & 7) as usize] + y - 10
+}
+
+#[cfg(test)]
+#[path = "exec_tests.rs"]
+mod tests;

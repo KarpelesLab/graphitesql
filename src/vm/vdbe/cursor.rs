@@ -1,0 +1,801 @@
+//! Cursors: `VdbeCursor` (vdbeInt.h) and a port of the `BtCursor`
+//! navigation of btree.c (`moveToRoot`, `moveToChild`, `moveToParent`,
+//! `sqlite3BtreeFirst/Last/Next/Previous`, `sqlite3BtreeTableMoveto`,
+//! `sqlite3BtreeIndexMoveto`, save/restore of the cursor position).
+//!
+//! A `BtCursor` holds a stack of parsed page snapshots. Pages are
+//! reference-counted and the write pager is copy-on-write, so a snapshot stays
+//! internally consistent after a write but no longer reflects the tree: before
+//! a b-tree is modified every other cursor on it is *saved*
+//! ([`BtCursor::save_position`]) and restored lazily by a key seek, exactly
+//! like `saveAllCursors` / `restoreCursorPosition` in btree.c. Writes
+//! themselves go through `crate::btree`'s keyed insert/delete functions; the
+//! writing cursor saves the written key afterwards.
+
+use super::mem::Mem;
+use super::record::{UnpackedRecord, record_unpack, sqlite3_vdbe_record_compare};
+use crate::btree::cursor::read_payload;
+use crate::btree::page::{BtreePage, PageType, Payload};
+use crate::error::{Error, Result};
+use crate::pager::{PageSource, WritePager};
+use crate::value::Collation;
+use crate::vm::schema::{KEYINFO_ORDER_DESC, KeyInfo};
+use alloc::boxed::Box;
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+
+/// `CURSOR_VALID`.
+pub const CURSOR_VALID: u8 = 0;
+/// `CURSOR_INVALID`.
+pub const CURSOR_INVALID: u8 = 1;
+/// `CURSOR_SKIPNEXT`.
+pub const CURSOR_SKIPNEXT: u8 = 2;
+/// `CURSOR_REQUIRESEEK`.
+pub const CURSOR_REQUIRESEEK: u8 = 3;
+/// `CURSOR_FAULT`.
+pub const CURSOR_FAULT: u8 = 4;
+
+/// `BTCURSOR_MAX_DEPTH`.
+const BTCURSOR_MAX_DEPTH: usize = 20;
+
+fn corrupt(what: &str) -> Error {
+    Error::Corrupt(alloc::format!("database disk image is malformed ({what})"))
+}
+
+/// A b-tree cursor (`struct BtCursor`).
+pub struct BtCursor {
+    /// `pgnoRoot`.
+    pub root: u32,
+    /// `pKeyInfo`: `None` for a table (intkey) b-tree.
+    pub key_info: Option<Rc<KeyInfo>>,
+    /// `eState`.
+    pub e_state: u8,
+    /// `skipNext`.
+    pub skip_next: i32,
+    /// `BTCF_AtLast`.
+    at_last: bool,
+    /// `apPage[]` + `pPage`, each with its `aiIdx[]`/`ix`.
+    stack: Vec<(BtreePage, usize)>,
+    /// `nKey`: saved rowid (table) or key length (index).
+    n_key: i64,
+    /// `pKey`: saved index key (`None` when nothing is saved).
+    p_key: Option<Vec<u8>>,
+}
+
+impl BtCursor {
+    /// A cursor on the b-tree rooted at `root` (`sqlite3BtreeCursor`).
+    pub fn new(root: u32, key_info: Option<Rc<KeyInfo>>) -> BtCursor {
+        BtCursor {
+            root,
+            key_info,
+            e_state: CURSOR_INVALID,
+            skip_next: 0,
+            at_last: false,
+            stack: Vec::new(),
+            n_key: 0,
+            p_key: None,
+        }
+    }
+
+    /// Whether this cursor is on a table (intkey) b-tree.
+    #[inline]
+    pub fn is_intkey(&self) -> bool {
+        self.key_info.is_none()
+    }
+
+    /// `sqlite3BtreeClearCursor`.
+    pub fn clear(&mut self) {
+        self.stack.clear();
+        self.p_key = None;
+        self.e_state = CURSOR_INVALID;
+        self.at_last = false;
+    }
+
+    #[inline]
+    fn page(&self) -> &BtreePage {
+        &self.stack.last().expect("cursor has a page").0
+    }
+
+    /// `pCur->ix`.
+    #[inline]
+    pub fn ix(&self) -> usize {
+        self.stack.last().map_or(0, |e| e.1)
+    }
+
+    #[inline]
+    fn set_ix(&mut self, ix: usize) {
+        if let Some(e) = self.stack.last_mut() {
+            e.1 = ix;
+        }
+    }
+
+    fn load(&self, pg: &dyn PageSource, pgno: u32) -> Result<BtreePage> {
+        if pgno == 0 || pgno > pg.page_count() {
+            return Err(corrupt("page number out of range"));
+        }
+        let bp = BtreePage::parse(pg.page(pgno)?)?;
+        if bp.page_type().is_table() != self.is_intkey() {
+            return Err(corrupt("b-tree page of the wrong kind"));
+        }
+        Ok(bp)
+    }
+
+    /// `moveToRoot`: returns `Ok(false)` for `SQLITE_EMPTY`.
+    pub fn move_to_root(&mut self, pg: &dyn PageSource) -> Result<bool> {
+        if self.e_state >= CURSOR_REQUIRESEEK {
+            if self.e_state == CURSOR_FAULT {
+                return Err(corrupt("cursor fault"));
+            }
+            self.clear();
+        }
+        if self.stack.is_empty() {
+            if self.root == 0 {
+                self.e_state = CURSOR_INVALID;
+                return Ok(false);
+            }
+            let root = self.load(pg, self.root)?;
+            self.stack.push((root, 0));
+        } else {
+            self.stack.truncate(1);
+        }
+        self.set_ix(0);
+        self.at_last = false;
+        let p = self.page();
+        if p.num_cells() > 0 {
+            self.e_state = CURSOR_VALID;
+            Ok(true)
+        } else if !p.page_type().is_leaf() {
+            if self.root != 1 {
+                return Err(corrupt("empty interior root"));
+            }
+            let sub = p.right_pointer();
+            self.e_state = CURSOR_VALID;
+            self.move_to_child(pg, sub)?;
+            Ok(true)
+        } else {
+            self.e_state = CURSOR_INVALID;
+            Ok(false)
+        }
+    }
+
+    /// `moveToChild`.
+    fn move_to_child(&mut self, pg: &dyn PageSource, pgno: u32) -> Result<()> {
+        if self.stack.len() >= BTCURSOR_MAX_DEPTH {
+            return Err(corrupt("b-tree too deep"));
+        }
+        let child = self.load(pg, pgno)?;
+        if child.num_cells() < 1 {
+            return Err(corrupt("empty child page"));
+        }
+        self.stack.push((child, 0));
+        Ok(())
+    }
+
+    /// `moveToParent`.
+    #[inline]
+    fn move_to_parent(&mut self) {
+        self.stack.pop();
+    }
+
+    /// `moveToLeftmost`.
+    fn move_to_leftmost(&mut self, pg: &dyn PageSource) -> Result<()> {
+        while !self.page().page_type().is_leaf() {
+            let c = self.page().child_pointer(self.ix())?;
+            self.move_to_child(pg, c)?;
+        }
+        Ok(())
+    }
+
+    /// `moveToRightmost`.
+    fn move_to_rightmost(&mut self, pg: &dyn PageSource) -> Result<()> {
+        while !self.page().page_type().is_leaf() {
+            let n = self.page().num_cells();
+            let c = self.page().right_pointer();
+            self.set_ix(n);
+            self.move_to_child(pg, c)?;
+        }
+        let n = self.page().num_cells();
+        self.set_ix(n - 1);
+        Ok(())
+    }
+
+    /// `sqlite3BtreeFirst`: `Ok(true)` if the table is empty.
+    pub fn first(&mut self, pg: &dyn PageSource) -> Result<bool> {
+        if self.move_to_root(pg)? {
+            self.move_to_leftmost(pg)?;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// `sqlite3BtreeLast`: `Ok(true)` if the table is empty.
+    pub fn last(&mut self, pg: &dyn PageSource) -> Result<bool> {
+        if self.e_state == CURSOR_VALID && self.at_last {
+            return Ok(false);
+        }
+        if self.move_to_root(pg)? {
+            self.move_to_rightmost(pg)?;
+            self.at_last = true;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// `sqlite3BtreeEof`.
+    #[inline]
+    pub fn eof(&self) -> bool {
+        self.e_state != CURSOR_VALID
+    }
+
+    /// `sqlite3BtreeNext`: `Ok(false)` is `SQLITE_DONE`.
+    pub fn next(&mut self, pg: &dyn PageSource) -> Result<bool> {
+        self.at_last = false;
+        if self.e_state != CURSOR_VALID {
+            self.restore(pg)?;
+            if self.e_state == CURSOR_INVALID {
+                return Ok(false);
+            }
+            if self.e_state == CURSOR_SKIPNEXT {
+                self.e_state = CURSOR_VALID;
+                if self.skip_next > 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        let ix = self.ix() + 1;
+        self.set_ix(ix);
+        let (n, leaf) = {
+            let p = self.page();
+            (p.num_cells(), p.page_type().is_leaf())
+        };
+        if ix >= n {
+            if !leaf {
+                let c = self.page().right_pointer();
+                self.move_to_child(pg, c)?;
+                self.move_to_leftmost(pg)?;
+                return Ok(true);
+            }
+            loop {
+                if self.stack.len() == 1 {
+                    self.e_state = CURSOR_INVALID;
+                    return Ok(false);
+                }
+                self.move_to_parent();
+                if self.ix() < self.page().num_cells() {
+                    break;
+                }
+            }
+            if self.is_intkey() {
+                return self.next(pg);
+            }
+            return Ok(true);
+        }
+        if !leaf {
+            self.move_to_leftmost(pg)?;
+        }
+        Ok(true)
+    }
+
+    /// `sqlite3BtreePrevious`: `Ok(false)` is `SQLITE_DONE`.
+    pub fn previous(&mut self, pg: &dyn PageSource) -> Result<bool> {
+        self.at_last = false;
+        if self.e_state != CURSOR_VALID {
+            self.restore(pg)?;
+            if self.e_state == CURSOR_INVALID {
+                return Ok(false);
+            }
+            if self.e_state == CURSOR_SKIPNEXT {
+                self.e_state = CURSOR_VALID;
+                if self.skip_next < 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        if !self.page().page_type().is_leaf() {
+            let c = self.page().child_pointer(self.ix())?;
+            self.move_to_child(pg, c)?;
+            self.move_to_rightmost(pg)?;
+            return Ok(true);
+        }
+        while self.ix() == 0 {
+            if self.stack.len() == 1 {
+                self.e_state = CURSOR_INVALID;
+                return Ok(false);
+            }
+            self.move_to_parent();
+        }
+        let ix = self.ix() - 1;
+        self.set_ix(ix);
+        if self.is_intkey() && !self.page().page_type().is_leaf() {
+            return self.previous(pg);
+        }
+        Ok(true)
+    }
+
+    /// `sqlite3BtreeTableMoveto`: position near `int_key`; returns `*pRes`.
+    pub fn table_moveto(
+        &mut self,
+        pg: &dyn PageSource,
+        int_key: i64,
+        bias_right: bool,
+    ) -> Result<i32> {
+        if self.e_state == CURSOR_VALID && self.page().page_type().is_leaf() {
+            let cur = self.page().table_leaf_rowid(self.ix())?;
+            if cur == int_key {
+                return Ok(0);
+            }
+            if cur < int_key && self.at_last {
+                return Ok(-1);
+            }
+        }
+        if !self.move_to_root(pg)? {
+            return Ok(-1);
+        }
+        loop {
+            let p = self.page();
+            let leaf = p.page_type() == PageType::LeafTable;
+            let n = p.num_cells();
+            let mut lwr: i64 = 0;
+            let mut upr: i64 = n as i64 - 1;
+            let mut idx: i64 = if bias_right { upr } else { upr >> 1 };
+            let c;
+            loop {
+                let k = if leaf {
+                    p.table_leaf_rowid(idx as usize)?
+                } else {
+                    p.table_interior_key(idx as usize)?
+                };
+                if k < int_key {
+                    lwr = idx + 1;
+                    if lwr > upr {
+                        c = -1;
+                        break;
+                    }
+                } else if k > int_key {
+                    upr = idx - 1;
+                    if lwr > upr {
+                        c = 1;
+                        break;
+                    }
+                } else {
+                    if leaf {
+                        self.set_ix(idx as usize);
+                        return Ok(0);
+                    }
+                    lwr = idx;
+                    c = 0;
+                    break;
+                }
+                idx = (lwr + upr) >> 1;
+            }
+            if leaf {
+                self.set_ix(idx as usize);
+                return Ok(c);
+            }
+            let lwr = lwr as usize;
+            let child = p.child_pointer(lwr)?;
+            self.set_ix(lwr);
+            self.move_to_child(pg, child)?;
+        }
+    }
+
+    /// Compare index cell `idx` of the current page with `key`.
+    fn index_cell_compare(
+        &self,
+        pg: &dyn PageSource,
+        idx: usize,
+        key: &mut UnpackedRecord,
+        scratch: &mut Vec<u8>,
+    ) -> Result<i32> {
+        let p = self.page();
+        let cell = p.index_cell(idx, pg.usable_size())?;
+        let pl = cell.payload;
+        if pl.overflow == 0 {
+            let rec = p
+                .data()
+                .get(pl.local_offset..pl.local_offset + pl.local_len)
+                .ok_or_else(|| corrupt("index cell"))?;
+            Ok(sqlite3_vdbe_record_compare(rec, key))
+        } else {
+            *scratch = read_payload(pg, p.data(), &pl)?;
+            Ok(sqlite3_vdbe_record_compare(scratch, key))
+        }
+    }
+
+    /// `sqlite3BtreeIndexMoveto`: position near `key`; returns `*pRes`.
+    pub fn index_moveto(&mut self, pg: &dyn PageSource, key: &mut UnpackedRecord) -> Result<i32> {
+        key.err_code = 0;
+        if !self.move_to_root(pg)? {
+            return Ok(-1);
+        }
+        let mut scratch = Vec::new();
+        loop {
+            let n = self.page().num_cells();
+            let leaf = self.page().page_type().is_leaf();
+            let mut lwr: i64 = 0;
+            let mut upr: i64 = n as i64 - 1;
+            let mut idx: i64 = upr >> 1;
+            let mut c;
+            loop {
+                c = self.index_cell_compare(pg, idx as usize, key, &mut scratch)?;
+                if key.err_code != 0 {
+                    return Err(corrupt("index record"));
+                }
+                if c < 0 {
+                    lwr = idx + 1;
+                } else if c > 0 {
+                    upr = idx - 1;
+                } else {
+                    self.set_ix(idx as usize);
+                    return Ok(0);
+                }
+                if lwr > upr {
+                    break;
+                }
+                idx = (lwr + upr) >> 1;
+            }
+            if leaf {
+                self.set_ix(idx as usize);
+                return Ok(c);
+            }
+            let lwr = lwr as usize;
+            let child = self.page().child_pointer(lwr)?;
+            self.set_ix(lwr);
+            self.move_to_child(pg, child)?;
+        }
+    }
+
+    /// `sqlite3BtreeIntegerKey`: the rowid at the cursor (table b-tree).
+    pub fn integer_key(&self) -> Result<i64> {
+        self.page().table_leaf_rowid(self.ix())
+    }
+
+    /// The current cell's payload location and page (`getCellInfo`).
+    pub fn payload_info(&self, usable: usize) -> Result<(&BtreePage, Payload)> {
+        let p = self.page();
+        let pl = if self.is_intkey() {
+            p.table_leaf_cell(self.ix(), usable)?.payload
+        } else {
+            p.index_cell(self.ix(), usable)?.payload
+        };
+        Ok((p, pl))
+    }
+
+    /// Copy the whole payload at the cursor into `out` (`sqlite3BtreePayload`).
+    pub fn payload_into(&self, pg: &dyn PageSource, out: &mut Vec<u8>) -> Result<()> {
+        let (p, pl) = self.payload_info(pg.usable_size())?;
+        out.clear();
+        if pl.overflow == 0 {
+            out.extend_from_slice(
+                p.data()
+                    .get(pl.local_offset..pl.local_offset + pl.local_len)
+                    .ok_or_else(|| corrupt("cell payload"))?,
+            );
+        } else {
+            *out = read_payload(pg, p.data(), &pl)?;
+        }
+        Ok(())
+    }
+
+    /// `saveCursorPosition` (for a valid cursor) or `btreeReleaseAllCursorPages`
+    /// (otherwise): called before the b-tree under the cursor is modified.
+    pub fn save_position(&mut self, pg: &dyn PageSource) -> Result<()> {
+        if self.e_state == CURSOR_VALID || self.e_state == CURSOR_SKIPNEXT {
+            if self.e_state == CURSOR_SKIPNEXT {
+                self.e_state = CURSOR_VALID;
+            } else {
+                self.skip_next = 0;
+            }
+            if self.is_intkey() {
+                self.n_key = self.integer_key()?;
+            } else {
+                let mut k = Vec::new();
+                self.payload_into(pg, &mut k)?;
+                self.n_key = k.len() as i64;
+                self.p_key = Some(k);
+            }
+            self.stack.clear();
+            self.e_state = CURSOR_REQUIRESEEK;
+        } else if self.e_state == CURSOR_INVALID {
+            self.stack.clear();
+        }
+        self.at_last = false;
+        Ok(())
+    }
+
+    /// Record that the cursor is logically at rowid `rowid` (table) or key
+    /// `key` (index) after a write, to be re-seeked lazily.
+    pub fn save_key(&mut self, rowid: i64, key: Option<&[u8]>) {
+        self.stack.clear();
+        self.at_last = false;
+        self.skip_next = 0;
+        self.n_key = rowid;
+        self.p_key = key.map(|k| k.to_vec());
+        self.e_state = CURSOR_REQUIRESEEK;
+    }
+
+    /// `btreeRestoreCursorPosition` (when `eState >= REQUIRESEEK`).
+    pub fn restore(&mut self, pg: &dyn PageSource) -> Result<()> {
+        if self.e_state < CURSOR_REQUIRESEEK {
+            return Ok(());
+        }
+        if self.e_state == CURSOR_FAULT {
+            return Err(corrupt("cursor fault"));
+        }
+        self.e_state = CURSOR_INVALID;
+        self.stack.clear();
+        let skip = if let Some(k) = self.p_key.take() {
+            let ki = self.key_info.clone().ok_or_else(|| corrupt("saved key"))?;
+            let mut mems: Vec<Mem> = Vec::new();
+            record_unpack(&ki, &k, &mut mems);
+            if mems.is_empty() || mems.len() > ki.n_all_field as usize {
+                return Err(corrupt("saved index key"));
+            }
+            let n = mems.len() as u16;
+            let mut r = UnpackedRecord::new(&ki, &mems, n, 0);
+            self.index_moveto(pg, &mut r)?
+        } else {
+            self.table_moveto(pg, self.n_key, false)?
+        };
+        if skip != 0 {
+            self.skip_next = skip;
+        }
+        if self.skip_next != 0 && self.e_state == CURSOR_VALID {
+            self.e_state = CURSOR_SKIPNEXT;
+        }
+        Ok(())
+    }
+
+    /// `sqlite3BtreeCursorHasMoved`.
+    #[inline]
+    pub fn has_moved(&self) -> bool {
+        self.e_state != CURSOR_VALID
+    }
+
+    /// `sqlite3BtreeCursorRestore`: returns `*pDifferentRow`.
+    pub fn cursor_restore(&mut self, pg: &dyn PageSource) -> Result<bool> {
+        self.restore(pg)?;
+        Ok(self.e_state != CURSOR_VALID)
+    }
+
+    /// `sqlite3BtreeCount`: the number of entries in the b-tree.
+    pub fn count(&mut self, pg: &dyn PageSource) -> Result<i64> {
+        self.clear();
+        if self.root == 0 {
+            return Ok(0);
+        }
+        let mut total: i64 = 0;
+        let mut todo: Vec<u32> = alloc::vec![self.root];
+        while let Some(pgno) = todo.pop() {
+            if todo.len() > 1_000_000 {
+                return Err(corrupt("b-tree loop"));
+            }
+            let p = self.load(pg, pgno)?;
+            let n = p.num_cells();
+            if p.page_type().is_leaf() || !self.is_intkey() {
+                total += n as i64;
+            }
+            if !p.page_type().is_leaf() {
+                for i in 0..=n {
+                    todo.push(p.child_pointer(i)?);
+                }
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// `CURTYPE_BTREE`.
+pub const CURTYPE_BTREE: u8 = 0;
+/// `CURTYPE_SORTER`.
+pub const CURTYPE_SORTER: u8 = 1;
+/// `CURTYPE_VTAB` (unsupported).
+pub const CURTYPE_VTAB: u8 = 2;
+/// `CURTYPE_PSEUDO`.
+pub const CURTYPE_PSEUDO: u8 = 3;
+
+/// `CACHE_STALE`.
+pub const CACHE_STALE: u32 = 0;
+
+/// The sorter (`VdbeSorter`): an in-memory list of records sorted with
+/// `sqlite3VdbeRecordCompare` on the key fields.
+#[derive(Default)]
+pub struct Sorter {
+    /// Inserted records.
+    pub records: Vec<Vec<u8>>,
+    /// Read position after `SorterSort`.
+    pub pos: usize,
+}
+
+/// Where the cached row of `OP_Column` lives.
+#[derive(Default)]
+pub struct RowCache {
+    /// The page the (local) payload is on; `None` when it is in `buf`.
+    pub page: Option<BtreePage>,
+    /// Byte offset of the payload within `page`.
+    pub start: usize,
+    /// Payload length.
+    pub len: usize,
+    /// Payload copy for overflowing cells and pseudo cursors.
+    pub buf: Vec<u8>,
+}
+
+impl RowCache {
+    /// The cached record bytes.
+    #[inline]
+    pub fn row(&self) -> &[u8] {
+        match &self.page {
+            Some(p) => &p.data()[self.start..self.start + self.len],
+            None => &self.buf,
+        }
+    }
+}
+
+/// A VDBE cursor (`struct VdbeCursor`).
+pub struct VdbeCursor {
+    /// `eCurType`.
+    pub e_cur_type: u8,
+    /// `iDb` (-1 for ephemeral/sorter/pseudo).
+    pub i_db: i32,
+    /// `nullRow`.
+    pub null_row: bool,
+    /// `deferredMoveto`.
+    pub deferred_moveto: bool,
+    /// `isTable`.
+    pub is_table: bool,
+    /// `isEphemeral`.
+    pub is_ephemeral: bool,
+    /// `seekHit`.
+    pub seek_hit: u16,
+    /// The `BTREE_SEEK_EQ` cursor hint (`OPFLAG_SEEKEQ`).
+    pub seek_eq: bool,
+    /// `seqCount`.
+    pub seq_count: i64,
+    /// `movetoTarget`.
+    pub moveto_target: i64,
+    /// `pAltCursor` (cursor number).
+    pub alt_cursor: Option<usize>,
+    /// `aAltMap`.
+    pub a_alt_map: Vec<u32>,
+    /// `seekResult` (for pseudo cursors: the data register).
+    pub seek_result: i32,
+    /// `cacheStatus` (`CACHE_STALE` when the header cache is invalid).
+    pub cache_status: u32,
+    /// `nField`.
+    pub n_field: u16,
+    /// `nHdrParsed`.
+    pub n_hdr_parsed: u16,
+    /// `szRow`/`payloadSize` of the cached row.
+    pub payload_size: u32,
+    /// `iHdrOffset`.
+    pub i_hdr_offset: u32,
+    /// `aType[]`.
+    pub a_type: Vec<u32>,
+    /// `aOffset[]` (`aOffset[0]` is the header size).
+    pub a_offset: Vec<u32>,
+    /// The cached row.
+    pub row: RowCache,
+    /// `pKeyInfo`.
+    pub key_info: Option<Rc<KeyInfo>>,
+    /// The b-tree cursor (`uc.pCursor`).
+    pub bt: BtCursor,
+    /// The private database of an ephemeral table.
+    pub eph: Option<Box<WritePager>>,
+    /// Per-column collations/directions for the index writer.
+    pub colls: Vec<Collation>,
+    /// Per-column `DESC` flags for the index writer.
+    pub descs: Vec<bool>,
+    /// The sorter (`uc.pSorter`).
+    pub sorter: Option<Sorter>,
+}
+
+impl VdbeCursor {
+    /// `allocateCursor`.
+    pub fn new(e_cur_type: u8, i_db: i32, n_field: u16, bt: BtCursor) -> VdbeCursor {
+        let key_info = bt.key_info.clone();
+        let (colls, descs) = match &key_info {
+            Some(ki) => (
+                ki.a_coll
+                    .iter()
+                    .map(|c| c.as_ref().map_or(Collation::Binary, |c| c.coll))
+                    .collect(),
+                ki.a_sort_flags
+                    .iter()
+                    .map(|f| f & KEYINFO_ORDER_DESC != 0)
+                    .collect(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        VdbeCursor {
+            e_cur_type,
+            i_db,
+            null_row: true,
+            deferred_moveto: false,
+            is_table: key_info.is_none(),
+            is_ephemeral: false,
+            seek_hit: 0,
+            seek_eq: false,
+            seq_count: 0,
+            moveto_target: 0,
+            alt_cursor: None,
+            a_alt_map: Vec::new(),
+            seek_result: 0,
+            cache_status: CACHE_STALE,
+            n_field,
+            n_hdr_parsed: 0,
+            payload_size: 0,
+            i_hdr_offset: 0,
+            a_type: Vec::new(),
+            a_offset: Vec::new(),
+            row: RowCache::default(),
+            key_info,
+            bt,
+            eph: None,
+            colls,
+            descs,
+            sorter: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::record::encode_record;
+    use crate::value::Value;
+    use crate::vfs::Vfs;
+
+    fn mem_db() -> WritePager {
+        let vfs = crate::vfs::memory::MemoryVfs::new();
+        let file = vfs
+            .open("db", crate::vfs::OpenFlags::READ_WRITE_CREATE)
+            .unwrap();
+        WritePager::create(file, None, 512).unwrap()
+    }
+
+    #[test]
+    fn table_navigation_multi_level() {
+        let mut wp = mem_db();
+        let root = crate::btree::create_table_root(&mut wp).unwrap();
+        let big = alloc::vec![7u8; 60];
+        for i in 1..=500i64 {
+            let rec = encode_record(&[Value::Integer(i * 2), Value::Blob(big.clone())]);
+            crate::btree::insert_table(&mut wp, root, i * 2, &rec).unwrap();
+        }
+        let mut c = BtCursor::new(root, None);
+        assert!(!c.first(&wp).unwrap());
+        let mut n = 0;
+        let mut prev = 0;
+        loop {
+            let k = c.integer_key().unwrap();
+            assert!(k > prev);
+            prev = k;
+            n += 1;
+            if !c.next(&wp).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(n, 500);
+        assert!(!c.last(&wp).unwrap());
+        assert_eq!(c.integer_key().unwrap(), 1000);
+        let mut m = 1;
+        while c.previous(&wp).unwrap() {
+            m += 1;
+        }
+        assert_eq!(m, 500);
+        assert_eq!(c.table_moveto(&wp, 500, false).unwrap(), 0);
+        assert_eq!(c.integer_key().unwrap(), 500);
+        let r = c.table_moveto(&wp, 501, false).unwrap();
+        let k = c.integer_key().unwrap();
+        assert!((r < 0 && k == 500) || (r > 0 && k == 502));
+        assert_eq!(c.count(&wp).unwrap(), 500);
+        // Save/restore across a delete of the current row.
+        c.table_moveto(&wp, 500, false).unwrap();
+        c.save_position(&wp).unwrap();
+        crate::btree::delete_table(&mut wp, root, 500).unwrap();
+        assert!(c.next(&wp).unwrap());
+        assert_eq!(c.integer_key().unwrap(), 502);
+    }
+}
