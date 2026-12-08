@@ -415,6 +415,11 @@ pub fn sqlite3_expr_compare(a: Option<&Expr>, b: Option<&Expr>, i_tab: i32) -> i
             {
                 return 2;
             }
+            if let (Some(wa), Some(wb)) = (a.y_win.as_deref(), b.y_win.as_deref())
+                && super::window::sqlite3_window_compare(wa, wb, true) != 0
+            {
+                return 2;
+            }
         }
         _ => {
             if a.u_token.is_some() && b.u_token.is_some() && a.u_token != b.u_token {
@@ -883,7 +888,19 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
             }
             TK_FUNCTION => return expr_code_function(p, x, target),
             TK_AGG_FUNCTION | TK_AGG_COLUMN => {
-                return Err(Error::Unsupported("vm: aggregate functions"));
+                if let Some(r) = super::aggregate::expr_code_agg(p, x, target)? {
+                    return Ok(r);
+                }
+                // A TK_AGG_COLUMN in direct mode: fall through into TK_COLUMN.
+                let tab = x.y_tab.clone().expect("column has table");
+                return sqlite3_expr_code_get_column(
+                    p,
+                    &tab,
+                    x.i_column as i32,
+                    x.i_table,
+                    target,
+                    x.op2,
+                );
             }
             TK_IN => {
                 let dest_if_false = p.make_label();

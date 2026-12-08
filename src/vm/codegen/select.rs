@@ -121,9 +121,9 @@ struct RowLoadInfo {
 
 /// `struct SortCtx`: information about the ORDER BY clause.
 #[derive(Debug, Default)]
-struct SortCtx {
+pub(super) struct SortCtx {
     /// `pOrderBy`: the ORDER BY (or GROUP BY) clause.
-    p_order_by: Option<ExprList>,
+    pub(super) p_order_by: Option<ExprList>,
     /// `nOBSat`: number of ORDER BY terms satisfied by indices.
     n_ob_sat: i32,
     /// `iECursor`: cursor number for the sorter.
@@ -133,7 +133,7 @@ struct SortCtx {
     /// `labelBkOut`: start label for the block-output subroutine.
     label_bk_out: i32,
     /// `addrSortIndex`: address of the `OP_SorterOpen` or `OP_OpenEphemeral`.
-    addr_sort_index: i32,
+    pub(super) addr_sort_index: i32,
     /// `labelDone`: jump here when done, ex: LIMIT reached.
     label_done: i32,
     /// `labelOBLopt`: jump here when the sorter is full.
@@ -152,9 +152,9 @@ impl SortCtx {
 
 /// `struct DistinctCtx`: information on how to process the DISTINCT keyword.
 #[derive(Debug, Default, Clone, Copy)]
-struct DistinctCtx {
+pub(super) struct DistinctCtx {
     /// `isTnct`: 0 (not DISTINCT), 1 (DISTINCT), 2 (DISTINCT and ORDER BY).
-    is_tnct: u8,
+    pub(super) is_tnct: u8,
     /// `eTnctType`: one of the `WHERE_DISTINCT_*` operators.
     e_tnct_type: u8,
     /// `tabTnct`: ephemeral table used for DISTINCT processing.
@@ -169,11 +169,7 @@ struct DistinctCtx {
 
 /// Reject the parts of a SELECT this port does not handle yet.
 fn check_supported(s: &ast::Select) -> Result<()> {
-    if !s.ctes.is_empty()
-        || !s.group_by.is_empty()
-        || s.having.is_some()
-        || !s.window_defs.is_empty()
-    {
+    if !s.ctes.is_empty() || !s.window_defs.is_empty() {
         return Err(Error::Unsupported("vm: SELECT shape not ported"));
     }
     if let Some(f) = &s.from
@@ -257,6 +253,20 @@ fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Result<Select>
     if let Some(w) = &s.where_clause {
         sel.p_where = Some(expr_from_ast(w, &mut p.vars)?);
     }
+    // groupby_opt / having_opt (aggregates area).
+    if !s.group_by.is_empty() {
+        let mut gb = ExprList::default();
+        for e in &s.group_by {
+            gb.append(expr_from_ast(e, &mut p.vars)?);
+        }
+        sel.p_group_by = Some(gb);
+    }
+    if let Some(h) = &s.having {
+        sel.p_having = Some(expr_from_ast(h, &mut p.vars)?);
+    }
+    // sqlite3SelectNew: `selId = ++pParse->nSelect`.
+    p.agg.n_select += 1;
+    sel.sel_id = p.agg.n_select;
     Ok(sel)
 }
 
@@ -311,24 +321,90 @@ fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
     Ok(())
 }
 
-/// Resolve the result list and WHERE clause of one query core
-/// (`resolveSelectStep`, the per-term part).
-fn resolve_select_core(p: &mut Parse, sel: &mut Select) -> Result<()> {
+/// Resolve the names of one query core (`resolveSelectStep`, the
+/// per-term part): the result list, HAVING, WHERE, the ORDER BY of a
+/// singleton SELECT (`order_by`) and GROUP BY, setting `SF_Aggregate`.
+fn resolve_select_core(
+    p: &mut Parse,
+    sel: &mut Select,
+    order_by: Option<&mut ExprList>,
+) -> Result<()> {
+    use super::resolve::{
+        NC_AllowAgg, NC_AllowWin, NC_HasAgg, NC_MinMaxAgg, NC_OrderAgg, NC_UEList, NC_Where,
+    };
     let mut src = core::mem::take(&mut sel.p_src);
-    {
+    let saved_e_list = p.agg.p_e_list.take();
+    let r = (|| -> Result<u32> {
         let mut nc = NameContext {
             p_src_list: Some(&mut src),
-            nc_flags: 0,
+            nc_flags: NC_AllowAgg | NC_AllowWin,
         };
         for it in &mut sel.p_e_list.a {
             sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)?;
         }
-        if let Some(w) = &mut sel.p_where {
-            nc.nc_flags |= super::resolve::NC_Where;
-            sqlite3_resolve_expr_names(p, &mut nc, w)?;
+        nc.nc_flags &= !NC_AllowWin;
+        // No aggregate in the result set and no GROUP BY: no aggregates
+        // anywhere else either.
+        if sel.p_group_by.is_some() || nc.nc_flags & NC_HasAgg != 0 {
+            sel.sel_flags |= SF_Aggregate | (nc.nc_flags & (NC_MinMaxAgg | NC_OrderAgg));
+        } else {
+            nc.nc_flags &= !NC_AllowAgg;
         }
-    }
+        // The result set is visible to the other clauses by AS-name.
+        p.agg.p_e_list = Some(sel.p_e_list.clone());
+        nc.nc_flags |= NC_UEList;
+        if let Some(h) = &mut sel.p_having {
+            if sel.sel_flags & SF_Aggregate == 0 {
+                let msg = String::from("HAVING clause on a non-aggregate query");
+                p.error_msg(msg.clone());
+                return Err(Error::Error(msg));
+            }
+            sqlite3_resolve_expr_names(p, &mut nc, h)?;
+        }
+        if let Some(w) = &mut sel.p_where {
+            nc.nc_flags |= NC_Where;
+            sqlite3_resolve_expr_names(p, &mut nc, w)?;
+            nc.nc_flags &= !NC_Where;
+        }
+        Ok(nc.nc_flags | NC_AllowAgg | NC_AllowWin)
+    })();
     sel.p_src = src;
+    let nc_flags = match r {
+        Ok(f) => f,
+        Err(e) => {
+            p.agg.p_e_list = saved_e_list;
+            return Err(e);
+        }
+    };
+    let r = (|| -> Result<()> {
+        if let Some(ob) = order_by {
+            resolve_order_group_by(p, sel, ob, "ORDER", nc_flags)?;
+        }
+        if let Some(mut gb) = sel.p_group_by.take() {
+            let r = resolve_order_group_by(
+                p,
+                sel,
+                &mut gb,
+                "GROUP",
+                nc_flags & !super::resolve::NC_AllowWin,
+            );
+            sel.p_group_by = Some(gb);
+            r?;
+            if sel
+                .p_group_by
+                .as_ref()
+                .is_some_and(|gb| gb.a.iter().any(|it| it.p_expr.has(EP_Agg)))
+            {
+                let msg =
+                    String::from("aggregate functions are not allowed in the GROUP BY clause");
+                p.error_msg(msg.clone());
+                return Err(Error::Error(msg));
+            }
+        }
+        Ok(())
+    })();
+    p.agg.p_e_list = saved_e_list;
+    r?;
     from::sqlite3_select_check_on_clauses(p, sel)?;
     from::sqlite3_simplify_outer_joins(sel)?;
     from::sqlite3_propagate_constants(p, sel)?;
@@ -469,6 +545,7 @@ fn resolve_order_group_by(
     sel: &mut Select,
     order_by: &mut ExprList,
     z_type: &str,
+    nc_flags: u32,
 ) -> Result<()> {
     let n_result = sel.p_e_list.n_expr();
     for i in 0..order_by.a.len() {
@@ -500,18 +577,13 @@ fn resolve_order_group_by(
         let rc = {
             let mut nc = NameContext {
                 p_src_list: Some(&mut src),
-                nc_flags: 0,
+                nc_flags,
             };
             sqlite3_resolve_expr_names(p, &mut nc, &mut order_by.a[i].p_expr)
         };
         sel.p_src = src;
-        if rc.is_err() {
-            // Result-set aliases inside ORDER BY expressions (NC_UEList)
-            // are not resolved by this port yet.
-            p.z_err_msg = None;
-            return Err(Error::Unsupported("vm: ORDER BY term not resolvable"));
-        }
-        if order_by.a[i].p_expr.has(EP_HasFunc | EP_Subquery) {
+        rc?;
+        if order_by.a[i].p_expr.has(EP_Subquery) {
             return Err(Error::Unsupported("vm: functions / subqueries"));
         }
         for (j, it) in sel.p_e_list.a.iter().enumerate() {
@@ -761,10 +833,12 @@ pub fn sqlite3_select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
         }
     }
     for i in (0..n).rev() {
-        resolve_select_core(p, &mut arms[i])?;
         if !is_compound && let Some(mut ob) = order_by.take() {
-            resolve_order_group_by(p, &mut arms[i], &mut ob, "ORDER")?;
+            let r = resolve_select_core(p, &mut arms[i], Some(&mut ob));
             order_by = Some(ob);
+            r?;
+        } else {
+            resolve_select_core(p, &mut arms[i], None)?;
         }
         if i + 1 < n && arms[i].p_e_list.n_expr() != arms[i + 1].p_e_list.n_expr() {
             let (f, op) = (arms[i + 1].sel_flags, arms[i + 1].op);
@@ -835,7 +909,7 @@ fn expr_nn_coll_seq(p: &Parse, e: &Expr) -> Result<CollSeq> {
 }
 
 /// `sqlite3KeyInfoFromExprList`.
-fn sqlite3_key_info_from_expr_list(
+pub(super) fn sqlite3_key_info_from_expr_list(
     p: &Parse,
     list: &ExprList,
     i_start: usize,
@@ -905,7 +979,7 @@ fn code_offset(p: &mut Parse, i_offset: i32, i_continue: i32) {
 }
 
 /// `codeDistinct`.
-fn code_distinct(
+pub(super) fn code_distinct(
     p: &mut Parse,
     e_tnct_type: u8,
     i_tab: i32,
@@ -948,7 +1022,12 @@ fn code_distinct(
 }
 
 /// `fixDistinctOpenEph`.
-fn fix_distinct_open_eph(p: &mut Parse, e_tnct_type: u8, i_val: i32, i_open_eph_addr: i32) {
+pub(super) fn fix_distinct_open_eph(
+    p: &mut Parse,
+    e_tnct_type: u8,
+    i_val: i32,
+    i_open_eph_addr: i32,
+) {
     if p.z_err_msg.is_none()
         && (e_tnct_type == WHERE_DISTINCT_UNIQUE || e_tnct_type == WHERE_DISTINCT_ORDERED)
     {
@@ -1121,7 +1200,7 @@ fn push_onto_sorter(
 /// `src_tab >= 0` pulls the row from that cursor instead of evaluating the
 /// result expressions.
 #[allow(clippy::too_many_arguments)]
-fn select_inner_loop(
+pub(super) fn select_inner_loop(
     p: &mut Parse,
     sel: &mut Select,
     src_tab: i32,
@@ -1589,21 +1668,21 @@ pub fn sqlite3_select(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) ->
         ..DistinctCtx::default()
     };
 
-    // DISTINCT with an identical ORDER BY becomes a GROUP BY.
+    // DISTINCT with an identical ORDER BY becomes a GROUP BY
+    // (tag-select-0500).
     if sel.sel_flags & (SF_Distinct | SF_Aggregate) == SF_Distinct
-        && s_sort
-            .p_order_by
-            .as_ref()
-            .is_some_and(|ob| ob.a.len() == sel.p_e_list.a.len())
+        && copy_sort_order(&mut sel.p_e_list, s_sort.p_order_by.as_ref())
+        && expr_list_compare(&sel.p_e_list, s_sort.p_order_by.as_ref().expect("ORDER BY")) == 0
     {
-        let mut e_list = sel.p_e_list.clone();
-        copy_sort_order(&mut e_list, s_sort.p_order_by.as_ref());
-        if expr_list_compare(&e_list, s_sort.p_order_by.as_ref().unwrap()) == 0 {
-            return Err(Error::Unsupported("vm: DISTINCT as GROUP BY"));
+        sel.sel_flags &= !SF_Distinct;
+        let mut gb = sel.p_e_list.clone();
+        for (i, it) in gb.a.iter_mut().enumerate() {
+            it.i_order_by_col = i as u16 + 1;
         }
-    }
-    if is_agg {
-        return Err(Error::Unsupported("vm: aggregate queries"));
+        sel.p_group_by = Some(gb);
+        sel.sel_flags |= SF_Aggregate;
+        // isTnct keeps the original SF_Distinct setting.
+        s_distinct.is_tnct = 2;
     }
 
     // The ORDER BY sorting index (made a no-op later if not needed).
@@ -1657,6 +1736,17 @@ pub fn sqlite3_select(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) ->
         s_distinct.e_tnct_type = WHERE_DISTINCT_NOOP;
     }
 
+    if is_agg || sel.p_group_by.is_some() {
+        // Aggregate functions, a GROUP BY clause, or both (aggregates area).
+        super::aggregate::sqlite3_select_aggregate(p, sel, dest, &mut s_sort, &mut s_distinct)?;
+        if s_sort.p_order_by.is_some() {
+            let n = sel.p_e_list.n_expr();
+            generate_sort_tail(p, sel, &s_sort, n, dest)?;
+        }
+        p.resolve_label(i_end);
+        return Ok(());
+    }
+
     // No aggregates and no GROUP BY.
     let wctrl_flags = (sel.sel_flags & SF_FixedLimit) as u16;
     let r = select_where_begin(
@@ -1708,7 +1798,7 @@ pub fn sqlite3_select(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) ->
 }
 
 /// `sqlite3CopySortOrder`.
-fn copy_sort_order(p1: &mut ExprList, p2: Option<&ExprList>) -> bool {
+pub(super) fn copy_sort_order(p1: &mut ExprList, p2: Option<&ExprList>) -> bool {
     match p2 {
         Some(p2) if p1.a.len() == p2.a.len() => {
             for (a, b) in p1.a.iter_mut().zip(&p2.a) {
@@ -1721,7 +1811,7 @@ fn copy_sort_order(p1: &mut ExprList, p2: Option<&ExprList>) -> bool {
 }
 
 /// `sqlite3ExprListCompare(pA, pB, -1)`.
-fn expr_list_compare(a: &ExprList, b: &ExprList) -> i32 {
+pub(super) fn expr_list_compare(a: &ExprList, b: &ExprList) -> i32 {
     if a.a.len() != b.a.len() {
         return 1;
     }

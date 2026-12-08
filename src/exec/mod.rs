@@ -46,7 +46,7 @@ mod vm_route;
 pub(crate) use vm_route::{VmStream, mem_to_value};
 mod where_plan;
 mod window;
-mod window_agg;
+pub(crate) mod window_agg;
 
 use crate::btree::{
     IndexCursor, TableCursor, clear_index, clear_table, create_index_root, create_table_root,

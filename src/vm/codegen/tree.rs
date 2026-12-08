@@ -71,6 +71,8 @@ pub const TK_NULLS: u8 = 83;
 pub const TK_CAST: u8 = 36;
 pub const TK_EXISTS: u8 = 20;
 pub const TK_RAISE: u8 = 72;
+pub const TK_ORDER: u8 = 146;
+pub const TK_FILTER: u8 = 167;
 
 // Expr.flags (EP_*).
 pub const EP_OuterON: u32 = 0x000001;
@@ -146,6 +148,13 @@ pub struct Expr {
     /// `w.iJoin` (joins/planner): the right-hand cursor of the join whose
     /// ON/USING clause this node came from (`EP_OuterON`/`EP_InnerON`).
     pub w_i_join: i32,
+    // --- aggregates/window functions area (codegen::aggregate, window) ---
+    /// `pAggInfo`: 1 + the index of the `AggInfo` (in `Parse::agg`) this
+    /// `TK_AGG_COLUMN`/`TK_AGG_FUNCTION` node belongs to; 0 = none.
+    pub p_agg_info: u32,
+    /// `y.pWin` when `EP_WinFunc`: the window (or FILTER-only window) of a
+    /// function call.
+    pub y_win: Option<Box<super::window::Window>>,
 }
 
 impl Expr {
@@ -349,6 +358,9 @@ pub struct Select {
     pub p_prior: Option<Box<Select>>,
     /// `nSelectRow`: estimated number of result rows (LogEst).
     pub n_select_row: i16,
+    // --- aggregates area ---
+    /// `selId`: unique identifier number (`++pParse->nSelect`).
+    pub sel_id: u32,
 }
 
 /// `SF_Distinct`.
@@ -747,9 +759,6 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
             over,
             ..
         } => {
-            if filter.is_some() || !order_by.is_empty() || over.is_some() {
-                return Err(unsupported("vm: FILTER / ORDER BY / OVER on a function"));
-            }
             // `idj LP STAR RP` and `idj LP RP` both have no argument list.
             let list = if *star || args.is_empty() {
                 None
@@ -760,7 +769,26 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
                 }
                 Some(list)
             };
-            expr_function(list, name, *distinct)?
+            let mut f = expr_function(list, name, *distinct)?;
+            // `ORDER BY sortlist` is parsed before `filter_over`.
+            let ob = if order_by.is_empty() {
+                None
+            } else {
+                let mut ob = ExprList::default();
+                for t in order_by {
+                    ob.a.push(sort_item_from_ast(t, vars)?);
+                }
+                Some(ob)
+            };
+            if filter.is_some() || over.is_some() {
+                let win =
+                    super::window::filter_over_from_ast(filter.as_deref(), over.as_ref(), vars)?;
+                super::window::sqlite3_window_attach(&mut f, win)?;
+            }
+            if let Some(ob) = ob {
+                expr_add_function_order_by(&mut f, ob)?;
+            }
+            f
         }
         A::InList {
             expr,
@@ -837,4 +865,50 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
         | A::Cast { .. }
         | A::Collate { .. } => unreachable!("spine node"),
     })
+}
+
+/// One `sortlist` item (`sqlite3ExprListSetSortOrder`).
+pub fn sort_item_from_ast(t: &ast::OrderTerm, vars: &mut VarList) -> Result<ExprListItem> {
+    let e = expr_from_ast(&t.expr, vars)?;
+    let i_sort_order: u8 = u8::from(t.descending);
+    let mut sort_flags = i_sort_order;
+    let mut b_nulls = false;
+    if let Some(first) = t.nulls_first {
+        b_nulls = true;
+        let e_nulls: u8 = if first { 0 } else { 1 };
+        if i_sort_order != e_nulls {
+            // KEYINFO_ORDER_BIGNULL
+            sort_flags |= 0x02;
+        }
+    }
+    Ok(ExprListItem {
+        p_expr: e,
+        sort_flags,
+        b_nulls,
+        ..ExprListItem::default()
+    })
+}
+
+/// `sqlite3ExprAddFunctionOrderBy`: attach `ORDER BY` to an aggregate call
+/// as a `TK_ORDER` node in `pLeft`.
+fn expr_add_function_order_by(e: &mut Expr, ob: ExprList) -> Result<()> {
+    if e.x_list.as_ref().is_none_or(|l| l.a.is_empty()) {
+        // Ignore ORDER BY on zero-argument aggregates.
+        return Ok(());
+    }
+    if e.has(EP_WinFunc) && e.y_win.as_ref().is_some_and(|w| w.e_frm_type != TK_FILTER) {
+        // sqlite3ExprOrderByAggregateError
+        let name = e.u_token.clone().unwrap_or_default();
+        return Err(Error::Error(alloc::format!(
+            "ORDER BY may not be used with non-aggregate {name}()"
+        )));
+    }
+    if ob.a.len() > 2000 {
+        return Err(Error::Error("too many terms in ORDER BY clause".into()));
+    }
+    let mut o = Expr::leaf(TK_ORDER);
+    o.flags = 0;
+    o.x_list = Some(ob);
+    e.p_left = Some(Box::new(o));
+    Ok(())
 }

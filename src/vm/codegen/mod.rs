@@ -6,6 +6,7 @@
 //! of the statement is not ported yet (the caller then falls back to the
 //! legacy engine).
 
+pub mod aggregate;
 pub mod autoinc;
 pub mod build;
 pub mod delete;
@@ -19,6 +20,7 @@ pub mod select;
 pub mod tree;
 pub mod update;
 pub mod upsert;
+pub mod window;
 
 use crate::error::{Error, Result};
 use crate::sql::ast::Statement;
@@ -79,6 +81,9 @@ pub struct Parse {
     /// INSERT package: AUTOINCREMENT and RETURNING state (`pAinc`,
     /// `u1.d.pReturning`).
     pub ins: insert::InsertParse,
+    /// Aggregates area: the `AggInfo` objects, the `NC_UEList` result set
+    /// and `nSelect`.
+    pub agg: aggregate::AggParse,
 }
 
 impl Parse {
@@ -104,6 +109,7 @@ impl Parse {
             schema,
             z_err_msg: None,
             ins: insert::InsertParse::default(),
+            agg: aggregate::AggParse::default(),
         };
         p.v.add_op2(OP_Init, 0, 1);
         p

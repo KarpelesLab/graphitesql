@@ -143,6 +143,9 @@ pub struct VdbeExec<'v> {
     unpacked: Vec<Mem>,
     /// PRNG state for random rowids.
     rng: u64,
+    // --- aggregates area (exec_agg) ---
+    /// Aggregate contexts (`MEM_Agg`) by accumulator register.
+    pub(crate) agg_ctx: BTreeMap<usize, super::exec_agg::AggCtx>,
 }
 
 /// `p->apCsr[i]`, borrowing only the cursor array.
@@ -332,6 +335,7 @@ impl<'v> VdbeExec<'v> {
             st_buf: Vec::new(),
             unpacked: Vec::new(),
             rng: 0x2545_f491_4f6c_dd1d,
+            agg_ctx: BTreeMap::new(),
         }
     }
 
@@ -1560,9 +1564,8 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_Offset => return Err(Error::Unsupported("vm: opcode Offset")),
                 OP_Function | OP_PureFunc => self.op_function(op, env)?,
-                OP_AggStep | OP_AggStep1 | OP_AggInverse | OP_AggValue | OP_AggFinal => {
-                    return Err(Error::Unsupported("vm: opcode Agg*"));
-                }
+                OP_AggStep | OP_AggStep1 | OP_AggInverse => self.op_agg_step(op, env)?,
+                OP_AggValue | OP_AggFinal => self.op_agg_final(op, env)?,
                 OP_OpenDup => return Err(Error::Unsupported("vm: opcode OpenDup")),
                 OP_RowCell => return Err(Error::Unsupported("vm: opcode RowCell")),
                 OP_IFindKey => return Err(Error::Unsupported("vm: opcode IFindKey")),

@@ -25,6 +25,25 @@ pub struct NameContext<'a> {
 /// `NC_Where`: resolving the WHERE clause of a SELECT.
 pub const NC_Where: u32 = 0x100000;
 
+/// `sqlite3ErrorMsg` during name resolution: the latest message wins, and
+/// the error is counted (`pParse->nErr`), so the next node that reaches the
+/// end of `resolveExprStep` aborts the walk.
+fn set_error(p: &mut Parse, msg: String) {
+    p.z_err_msg = Some(msg);
+    p.agg.n_nc_err += 1;
+}
+
+/// `sqlite3ErrorMsg` + `pNC->nNcErr++`: record an error and let the walk
+/// go on.
+fn nc_error(p: &mut Parse, msg: String) {
+    set_error(p, msg);
+}
+
+/// The error of an aborted resolution: the current message.
+fn pending_error(p: &Parse) -> Error {
+    Error::Error(p.z_err_msg.clone().unwrap_or_default())
+}
+
 /// `lookupName`: resolve the `TK_ID` node `e` (with an optional table
 /// qualifier in `p_left`).
 fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> {
@@ -87,6 +106,41 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
             e.aff_expr = SQLITE_AFF_INTEGER;
         }
     }
+    // A result-set alias (`SELECT a+b AS x … WHERE x<10`): aggregates area.
+    if cnt == 0 && nc.nc_flags & NC_UEList != 0 && z_tab.is_none() {
+        let found = p.agg.p_e_list.as_ref().and_then(|el| {
+            el.a.iter().position(|it| {
+                it.e_e_name == ENAME_NAME
+                    && it
+                        .z_e_name
+                        .as_deref()
+                        .is_some_and(|z| z.eq_ignore_ascii_case(&z_col))
+            })
+        });
+        if let Some(j) = found {
+            let el = p.agg.p_e_list.as_ref().expect("alias list");
+            let p_orig = el.a[j].p_expr.clone();
+            let z_as = el.a[j].z_e_name.clone().unwrap_or_default();
+            if nc.nc_flags & NC_AllowAgg == 0 && p_orig.has(EP_Agg) {
+                let msg = format!("misuse of aliased aggregate {z_as}");
+                set_error(p, msg.clone());
+                return Err(Error::Error(msg));
+            }
+            if p_orig.has(EP_Win) && nc.nc_flags & NC_AllowWin == 0 {
+                let msg = format!("misuse of aliased window function {z_as}");
+                set_error(p, msg.clone());
+                return Err(Error::Error(msg));
+            }
+            if sqlite3_expr_vector_size(&p_orig) != 1 {
+                let msg = String::from("row value misused");
+                set_error(p, msg.clone());
+                return Err(Error::Error(msg));
+            }
+            // resolveAlias
+            *e = p_orig;
+            return Ok(());
+        }
+    }
     if cnt == 0 && z_tab.is_none() {
         if e.has(EP_DblQuoted) {
             e.op = TK_STRING;
@@ -115,8 +169,9 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
             Some(t) => format!("{z_err}: {t}.{z_col}"),
             None => format!("{z_err}: {z_col}"),
         };
-        p.error_msg(msg.clone());
-        return Err(Error::Error(msg));
+        // sqlite3ErrorMsg + pTopNC->nNcErr++, then WRC_Abort.
+        nc_error(p, msg);
+        return Err(pending_error(p));
     }
     e.p_left = None;
     e.p_right = None;
@@ -148,6 +203,11 @@ pub const NC_IdxExpr: u32 = 0x000020;
 pub const NC_SelfRef: u32 = 0x00002e;
 /// `NC_Subquery`.
 pub const NC_Subquery: u32 = 0x000040;
+/// `NC_UEList`: `p.agg.p_e_list` holds the result set, whose AS-names
+/// may be referenced (`uNC.pEList`).
+pub const NC_UEList: u32 = 0x000080;
+/// `NC_InAggFunc`: true if analyzing arguments to an agg func.
+pub const NC_InAggFunc: u32 = 0x020000;
 /// `NC_MinMaxAgg`: min/max aggregates seen.
 pub const NC_MinMaxAgg: u32 = 0x001000;
 /// `NC_AllowWin`: window functions are allowed here.
@@ -194,11 +254,12 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
                 if n == 2 {
                     e.i_table = expr_probability(&e.x_list.as_ref().expect("args").a[1].p_expr);
                     if e.i_table < 0 {
-                        let msg = format!(
-                            "second argument to {z_id}() must be a constant between 0.0 and 1.0"
+                        nc_error(
+                            p,
+                            format!(
+                                "second argument to {z_id}() must be a constant between 0.0 and 1.0"
+                            ),
                         );
-                        p.error_msg(msg.clone());
-                        return Err(Error::Error(msg));
                     }
                 } else {
                     // unlikely(X) == likelihood(X, 0.0625); likely(X) ==
@@ -230,49 +291,106 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
             }
         }
     }
+    let p_win_is = super::window::is_window_func(e);
     let is_win_flag = p_def
         .as_ref()
         .is_some_and(|d| d.func_flags & SQLITE_FUNC_WINDOW != 0);
-    if (is_agg && nc.nc_flags & NC_AllowAgg == 0) || (is_agg && is_win_flag) {
-        if is_win_flag {
-            let msg = format!("misuse of window function {z_id}()");
-            p.error_msg(msg.clone());
-            return Err(Error::Error(msg));
-        }
-        // "misuse of aggregate function X()": aggregate contexts belong to
-        // the SELECT port; until a caller allows them the legacy engine
-        // handles (and reports) the statement.
-        return Err(Error::Unsupported(
-            "vm: aggregate function outside an aggregate context",
-        ));
+    if let Some(def) = p_def.as_ref()
+        && !def.x_value
+        && p_win_is
+    {
+        nc_error(p, format!("{z_id}() may not be used as a window function"));
+    } else if (is_agg && nc.nc_flags & NC_AllowAgg == 0)
+        || (is_agg && is_win_flag && !p_win_is)
+        || (is_agg && p_win_is && nc.nc_flags & NC_AllowWin == 0)
+    {
+        let z_type = if is_win_flag || p_win_is {
+            "window"
+        } else {
+            "aggregate"
+        };
+        nc_error(p, format!("misuse of {z_type} function {z_id}()"));
+        is_agg = false;
     } else if no_such_func != 0 {
         // "no such function: X". Application-defined functions registered on
         // the connection are not in the VM's catalogue yet: the legacy
         // engine resolves them (or reports the error).
         return Err(Error::Unsupported("vm: no such (built-in) function"));
     } else if wrong_num_args {
-        let msg = format!("wrong number of arguments to function {z_id}()");
-        p.error_msg(msg.clone());
-        return Err(Error::Error(msg));
+        nc_error(p, format!("wrong number of arguments to function {z_id}()"));
+    } else if !is_agg && e.has(EP_WinFunc) {
+        nc_error(
+            p,
+            format!("FILTER may not be used with non-aggregate {z_id}()"),
+        );
+    } else if !is_agg && e.p_left.is_some() {
+        // sqlite3ExprOrderByAggregateError
+        nc_error(
+            p,
+            format!("ORDER BY may not be used with non-aggregate {z_id}()"),
+        );
     }
     if is_agg {
-        // Window functions may not be arguments of aggregate functions.
-        nc.nc_flags &= !(NC_AllowWin | NC_AllowAgg);
+        // Window functions may not be arguments of aggregate functions, nor
+        // of other window functions; aggregates may be arguments of window
+        // functions.
+        nc.nc_flags &= !(NC_AllowWin | if p_win_is { 0 } else { NC_AllowAgg });
     }
-    if let Some(list) = e.x_list.as_mut() {
-        for it in &mut list.a {
-            resolve_expr_step(p, nc, &mut it.p_expr)?;
+    walk_expr_list(p, nc, e.x_list.as_mut())?;
+    if is_agg {
+        walk_expr_list(
+            p,
+            nc,
+            e.p_left.as_deref_mut().and_then(|o| o.x_list.as_mut()),
+        )?;
+        if p_win_is && p.agg.n_nc_err == 0 {
+            // sqlite3WindowUpdate / sqlite3WindowLink (window.c).
+            return Err(Error::Unsupported("vm: window functions"));
         }
-    }
-    if is_agg {
+        if p_win_is {
+            nc.nc_flags |= saved_allow_flags;
+            return Ok(());
+        }
         let def = p_def.as_ref().expect("aggregate def");
         e.op = TK_AGG_FUNCTION;
         e.op2 = 0;
+        if let Some(f) = e
+            .y_win
+            .as_deref_mut()
+            .and_then(|w| w.p_filter.as_deref_mut())
+        {
+            // sqlite3WalkExpr(pWalker, pWin->pFilter): result ignored.
+            ignore_abort(resolve_expr_step(p, nc, f))?;
+        }
         nc.nc_flags |= NC_HasAgg
             | ((def.func_flags ^ SQLITE_FUNC_ANYORDER)
                 & (SQLITE_FUNC_MINMAX | SQLITE_FUNC_ANYORDER));
+        nc.nc_flags |= saved_allow_flags;
     }
-    nc.nc_flags |= saved_allow_flags;
+    Ok(())
+}
+
+/// A walk result whose `WRC_Abort` the caller ignores (the error stays
+/// recorded); anything not a resolution error still propagates.
+fn ignore_abort(r: Result<()>) -> Result<()> {
+    match r {
+        Err(Error::Error(_)) => Ok(()),
+        r => r,
+    }
+}
+
+/// `sqlite3WalkExprList` from the `TK_FUNCTION` case, whose result
+/// `resolveExprStep` ignores: an abort stops this list only.
+fn walk_expr_list(p: &mut Parse, nc: &mut NameContext, list: Option<&mut ExprList>) -> Result<()> {
+    if let Some(list) = list {
+        for it in &mut list.a {
+            match resolve_expr_step(p, nc, &mut it.p_expr) {
+                Ok(()) => {}
+                Err(Error::Error(_)) => break,
+                Err(e) => return Err(e),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -339,12 +457,16 @@ fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
                 };
                 if n_left != n_right {
                     let msg = String::from("row value misused");
-                    p.error_msg(msg.clone());
+                    set_error(p, msg.clone());
                     return Err(Error::Error(msg));
                 }
             }
         }
         _ => {}
+    }
+    // `return pParse->nErr ? WRC_Abort : WRC_Continue;`
+    if p.agg.n_nc_err > 0 {
+        return Err(pending_error(p));
     }
     if let Some(l) = e.p_left.as_deref_mut() {
         resolve_expr_step(p, nc, l)?;
@@ -365,7 +487,13 @@ fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
 pub fn sqlite3_resolve_expr_names(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> {
     let saved_has_agg = nc.nc_flags & (NC_HasAgg | NC_MinMaxAgg | NC_HasWin | NC_OrderAgg);
     nc.nc_flags &= !(NC_HasAgg | NC_MinMaxAgg | NC_HasWin | NC_OrderAgg);
-    resolve_expr_step(p, nc, e)?;
+    let saved_err = core::mem::take(&mut p.agg.n_nc_err);
+    let r = resolve_expr_step(p, nc, e);
+    let n_err = core::mem::replace(&mut p.agg.n_nc_err, saved_err);
+    r?;
+    if n_err > 0 {
+        return Err(pending_error(p));
+    }
     if nc.nc_flags & NC_HasAgg != 0 {
         e.flags |= EP_Agg;
     }
