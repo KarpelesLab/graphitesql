@@ -252,9 +252,79 @@ fn busy_source_and_locked_destination() {
     dest.execute("BEGIN").unwrap();
     assert!(Backup::new(&mut dest, "main", &src, "main").is_err());
     dest.execute("COMMIT").unwrap();
-    // Only `main` is supported.
-    assert!(Backup::new(&mut dest, "aux", &src, "main").is_err());
+    // An unknown database name.
+    assert_eq!(
+        Backup::new(&mut dest, "aux", &src, "main")
+            .err()
+            .unwrap()
+            .to_string(),
+        "error: unknown database aux"
+    );
     drop(dest);
     drop(dest_peer);
     assert_integrity(&dp);
+}
+
+/// Any schema name works on either side (backup.c `findBtree`): attached
+/// databases and `temp`, which is created on demand as a destination and
+/// reads as empty as a source.
+#[test]
+fn attached_and_temp_databases() {
+    let (ap, bp) = (tmp("att_src.db"), tmp("att_dst.db"));
+    let mut a = Connection::open_memory().unwrap();
+    a.execute(&format!("ATTACH '{}' AS aux", ap.display()))
+        .unwrap();
+    a.execute_batch(
+        "CREATE TABLE aux.t(id INTEGER PRIMARY KEY, v TEXT);
+         INSERT INTO aux.t SELECT value, 'v' || value FROM generate_series(1, 400);
+         CREATE TEMP TABLE tt(x); INSERT INTO tt VALUES('temp row');",
+    )
+    .unwrap();
+    let mut b = Connection::open_memory().unwrap();
+    b.execute(&format!("ATTACH '{}' AS other", bp.display()))
+        .unwrap();
+    b.execute("CREATE TABLE other.junk(x)").unwrap();
+    // aux (attached) -> other (attached), incrementally.
+    {
+        let mut bk = Backup::new(&mut b, "other", &a, "aux").unwrap();
+        while bk.step(3).unwrap() == BackupStep::More {}
+        bk.finish().unwrap();
+    }
+    assert_eq!(
+        b.query("SELECT count(*), max(v) FROM other.t")
+            .unwrap()
+            .rows[0],
+        [Value::Integer(400), Value::Text("v99".into())]
+    );
+    assert!(b.query("SELECT * FROM other.junk").is_err());
+    // temp (source) -> main; main -> temp (destination, created on demand).
+    {
+        let mut bk = Backup::new(&mut b, "main", &a, "temp").unwrap();
+        assert_eq!(bk.step(-1).unwrap(), BackupStep::Done);
+    }
+    assert_eq!(
+        b.query("SELECT x FROM main.tt").unwrap().rows[0][0],
+        Value::Text("temp row".into())
+    );
+    let mut c = Connection::open_memory().unwrap();
+    {
+        let mut bk = Backup::new(&mut c, "temp", &b, "other").unwrap();
+        assert_eq!(bk.step(-1).unwrap(), BackupStep::Done);
+    }
+    assert_eq!(
+        c.query("SELECT count(*) FROM temp.t").unwrap().rows[0][0],
+        Value::Integer(400)
+    );
+    // A temp source that does not exist yet is an empty database.
+    let fresh = Connection::open_memory().unwrap();
+    {
+        let mut bk = Backup::new(&mut c, "temp", &fresh, "temp").unwrap();
+        assert_eq!(bk.step(-1).unwrap(), BackupStep::Done);
+    }
+    assert!(c.query("SELECT * FROM temp.t").is_err());
+    drop(b);
+    assert_integrity(&bp);
+    if let Some(out) = sqlite3(&bp, "SELECT count(*) FROM t;") {
+        assert_eq!(out, "400\n");
+    }
 }

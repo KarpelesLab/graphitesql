@@ -18,13 +18,17 @@
 //! * the destination's schema cookie becomes its old value + 1, and a WAL
 //!   destination keeps WAL format bytes.
 //!
-//! Only the `main` database of each connection can be backed up.
+//! Either side may name any database of its connection: `main`, `temp`, or
+//! an attached database (`backup.c`'s `findBtree`). A `temp` database that does
+//! not exist yet reads as empty on the source side and is created on the
+//! destination side.
 
-use super::{Backend, Connection};
+use super::{AttachedDb, Backend, Connection, DbRef};
 use crate::error::{Error, Result};
 use crate::pager::PageSource;
 use crate::schema::Schema;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The outcome of one [`Backup::step`].
@@ -57,14 +61,59 @@ pub struct BackupState {
     /// The destination's schema cookie when it was locked.
     dest_cookie: u32,
     done: bool,
+    /// The destination database's schema name.
+    dest_name: String,
+    /// The source database's schema name.
+    src_name: String,
 }
 
-fn check_name(name: &str) -> Result<()> {
-    if name.eq_ignore_ascii_case("main") {
-        Ok(())
-    } else {
-        Err(Error::Error(format!("unknown database {name}")))
+/// Resolve a backup database name (`findBtree`): `main`, `temp`/`temporary`
+/// or an attached name; anything else is `unknown database <name>`.
+fn find_db(conn: &Connection, name: &str) -> Result<DbRef> {
+    conn.resolve_db(Some(name))
+        .map_err(|_| Error::Error(format!("unknown database {name}")))
+}
+
+/// The backend holding `db`, or `None` for a `temp` database not created yet.
+fn backend_of(conn: &Connection, db: DbRef) -> Option<&Backend> {
+    match db {
+        DbRef::Main => Some(&conn.backend),
+        DbRef::Temp => conn.temp_db.as_ref().map(|t| &t.backend),
+        DbRef::Attached(i) => conn.attached.get(i).map(|d| &d.backend),
     }
+}
+
+/// Whether `db` is an in-memory database (empty file name).
+fn is_memory(conn: &Connection, db: DbRef) -> bool {
+    match db {
+        DbRef::Main => conn.main_file.is_empty(),
+        DbRef::Temp => false,
+        DbRef::Attached(i) => conn.attached.get(i).is_some_and(|d| d.file.is_empty()),
+    }
+}
+
+/// The destination database's backend and schema slot, creating `temp` on
+/// first use.
+fn dest_parts<'c>(
+    dest: &'c mut Connection,
+    name: &str,
+) -> Result<(&'c mut Backend, &'c mut Schema, bool)> {
+    let db = find_db(dest, name)?;
+    let mem = is_memory(dest, db);
+    if db == DbRef::Temp {
+        dest.ensure_temp()?;
+    }
+    Ok(match db {
+        DbRef::Main => (&mut dest.backend, &mut dest.schema, mem),
+        DbRef::Temp => {
+            let t: &mut AttachedDb = dest.temp_db.as_mut().expect("temp db created above");
+            (&mut t.backend, &mut t.schema, mem)
+        }
+        DbRef::Attached(i) => {
+            let d = &mut dest.attached[i];
+            (&mut d.backend, &mut d.schema, mem)
+        }
+    })
 }
 
 /// The change counter (header bytes 24..28) of the source as it stands now —
@@ -84,17 +133,18 @@ impl BackupState {
         src: &Connection,
         src_name: &str,
     ) -> Result<Self> {
-        check_name(dest_name)?;
-        check_name(src_name)?;
-        if !matches!(dest.backend, Backend::Write(_)) {
+        let d = find_db(dest, dest_name)?;
+        find_db(src, src_name)?;
+        if backend_of(dest, d).is_some_and(|b| !matches!(b, Backend::Write(_))) {
             return Err(Error::Error("attempt to write a readonly database".into()));
         }
         if dest.in_tx || dest.open_savepoints > 0 {
             return Err(Error::Error("destination database is in use".into()));
         }
-        let _ = src;
         Ok(BackupState {
             next: 1,
+            dest_name: String::from(dest_name),
+            src_name: String::from(src_name),
             ..BackupState::default()
         })
     }
@@ -120,14 +170,23 @@ impl BackupState {
         if self.done {
             return Ok(true);
         }
+        let src_db = find_db(src, &self.src_name)?;
         // A source mid write-transaction cannot be read consistently.
-        if let Backend::Write(w) = &src.backend
+        if let Some(Backend::Write(w)) = backend_of(src, src_db)
             && w.resident_dirty_pages() > 0
         {
             return Err(Error::Busy);
         }
         src.revalidate_read_caches();
-        let source = src.backend.source();
+        // A `temp` source not created yet is an empty database.
+        let empty;
+        let source: &dyn PageSource = match backend_of(src, src_db) {
+            Some(b) => b.source(),
+            None => {
+                empty = Connection::open_memory()?;
+                empty.backend.source()
+            }
+        };
         let cc = change_counter(source);
         if self.src_cc.is_some() && self.src_cc != cc {
             // Modified since the copy began: start over (backup.c restarts).
@@ -138,9 +197,10 @@ impl BackupState {
         let src_ps = source.header().page_size as usize;
 
         if !self.dest_locked {
-            let mem_nonempty = dest.main_file.is_empty()
-                && (dest.backend.source().page_count() > 1 || !dest.schema.objects().is_empty());
-            let w = dest.backend.writer()?;
+            let (backend, schema, mem) = dest_parts(dest, &self.dest_name)?;
+            let mem_nonempty =
+                mem && (backend.source().page_count() > 1 || !schema.objects().is_empty());
+            let w = backend.writer()?;
             let dest_ps = w.header().page_size as usize;
             if src_ps != dest_ps && (w.wal_mode() || mem_nonempty) {
                 return Err(Error::Error("attempt to write a readonly database".into()));
@@ -150,7 +210,11 @@ impl BackupState {
             self.dest_locked = true;
         }
 
-        let nsrc = source.page_count();
+        let nsrc = if src_db == DbRef::Temp && src.temp_db.is_none() {
+            0
+        } else {
+            source.page_count()
+        };
         let mut copied = 0i64;
         while (n_pages < 0 || copied < n_pages as i64) && self.next <= nsrc {
             let page = source.page(self.next)?;
@@ -185,7 +249,8 @@ impl BackupState {
             let fresh = Connection::open_memory_with_page_size(src_ps as u32)?;
             image.push(fresh.backend.source().page(1)?.data().to_vec());
         }
-        let wal = matches!(&dest.backend, Backend::Write(w) if w.wal_mode());
+        let (backend, schema, _) = dest_parts(dest, &self.dest_name)?;
+        let wal = matches!(&*backend, Backend::Write(w) if w.wal_mode());
         {
             let p1 = &mut image[0];
             p1[40..44].copy_from_slice(&self.dest_cookie.wrapping_add(1).to_be_bytes());
@@ -194,14 +259,14 @@ impl BackupState {
                 p1[19] = 2;
             }
         }
-        let w = dest.backend.writer()?;
+        let w = backend.writer()?;
         if w.header().page_size as usize == src_ps {
             w.stage_image(&image)?;
             w.commit()?;
         } else {
             w.replace_image_with_page_size(image, src_ps)?;
         }
-        dest.schema = Schema::read(dest.backend.source())?;
+        *schema = Schema::read(backend.source())?;
         Ok(())
     }
 
@@ -209,7 +274,9 @@ impl BackupState {
     /// changing it (`sqlite3_backup_finish` before `SQLITE_DONE`).
     pub fn abort(&mut self, dest: &mut Connection) {
         if self.dest_locked && !self.done {
-            if let Ok(w) = dest.backend.writer() {
+            if let Ok((backend, _, _)) = dest_parts(dest, &self.dest_name)
+                && let Ok(w) = backend.writer()
+            {
                 w.rollback();
             }
             self.dest_locked = false;
@@ -224,7 +291,8 @@ impl BackupState {
 /// one commit when the last page is copied; a source modified between steps
 /// restarts the copy; the destination adopts the source page size (refused for
 /// a WAL or non-empty in-memory destination, like SQLite); the destination's
-/// schema cookie is bumped. Only the `main` databases can be copied.
+/// schema cookie is bumped. Either side may name `main`, `temp` or an attached
+/// database.
 ///
 /// ```
 /// use graphitesql::{Backup, BackupStep, Connection};
@@ -248,8 +316,8 @@ pub struct Backup<'a> {
 
 impl<'a> Backup<'a> {
     /// Prepare to copy `src`'s `src_name` database into `dest`'s `dest_name`
-    /// database (both must be `"main"`). Nothing is copied until
-    /// [`step`](Self::step).
+    /// database (each `"main"`, `"temp"` or an attached database's name).
+    /// Nothing is copied until [`step`](Self::step).
     ///
     /// # Errors
     /// An unknown database name, a read-only destination, or a destination

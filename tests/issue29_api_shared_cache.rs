@@ -136,3 +136,74 @@ fn named_shared_memory_databases() {
     let again = Connection::open_shared_memory("g29_named").unwrap();
     assert!(again.query("SELECT * FROM t").is_err());
 }
+
+/// SQLite shares one page cache between shared-cache connections, so a
+/// `read_uncommitted` reader sees the writer's uncommitted rows (a dirty
+/// read) — and stops seeing them once the writer rolls back. (Python's
+/// sqlite3 on `file:x?mode=memory&cache=shared` prints the same counts.)
+#[test]
+fn read_uncommitted_sees_uncommitted_rows() {
+    let cache = SharedCache::new();
+    let mut a = Connection::open_shared(&cache).unwrap();
+    let mut b = Connection::open_shared(&cache).unwrap();
+    a.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES(1);")
+        .unwrap();
+    b.execute("PRAGMA read_uncommitted = 1").unwrap();
+    let sum = |b: &Connection| b.query("SELECT count(*), sum(x) FROM t").unwrap().rows[0].clone();
+    a.execute("BEGIN").unwrap();
+    for i in 2..=500 {
+        a.execute(&format!("INSERT INTO t VALUES({i})")).unwrap();
+    }
+    assert_eq!(sum(&b), [Value::Integer(500), Value::Integer(125250)]);
+    a.execute("UPDATE t SET x = -x WHERE x < 3").unwrap();
+    assert_eq!(sum(&b), [Value::Integer(500), Value::Integer(125244)]);
+    a.execute("ROLLBACK").unwrap();
+    assert_eq!(sum(&b), [Value::Integer(1), Value::Integer(1)]);
+    // A committed transaction stays visible.
+    a.execute("BEGIN").unwrap();
+    a.execute("INSERT INTO t VALUES(5)").unwrap();
+    assert_eq!(sum(&b), [Value::Integer(2), Value::Integer(6)]);
+    a.execute("COMMIT").unwrap();
+    assert_eq!(sum(&b), [Value::Integer(2), Value::Integer(6)]);
+    // Without read_uncommitted the table lock still applies.
+    b.execute("PRAGMA read_uncommitted = 0").unwrap();
+    a.execute("BEGIN").unwrap();
+    a.execute("INSERT INTO t VALUES(7)").unwrap();
+    assert_eq!(
+        locked(b.query("SELECT count(*) FROM t")),
+        "database table is locked: t"
+    );
+    a.execute("COMMIT").unwrap();
+    assert_eq!(sum(&b), [Value::Integer(3), Value::Integer(13)]);
+}
+
+/// `query()` (a `&self` call) picks up schema changes made by another
+/// connection, as SQLite re-reads the schema when its cookie moved.
+#[test]
+fn query_sees_other_connections_schema_changes() {
+    let cache = SharedCache::new();
+    let mut a = Connection::open_shared(&cache).unwrap();
+    let b = Connection::open_shared(&cache).unwrap();
+    a.execute_batch("CREATE TABLE n(y); INSERT INTO n VALUES(7);")
+        .unwrap();
+    assert_eq!(
+        b.query("SELECT y FROM n").unwrap().rows[0][0],
+        Value::Integer(7)
+    );
+    a.execute_batch("DROP TABLE n; CREATE TABLE m(z); INSERT INTO m VALUES(8);")
+        .unwrap();
+    assert!(b.query("SELECT y FROM n").is_err());
+    assert_eq!(
+        b.query("SELECT z FROM m").unwrap().rows[0][0],
+        Value::Integer(8)
+    );
+    a.execute("CREATE INDEX mz ON m(z)").unwrap();
+    assert_eq!(
+        b.query("SELECT count(*) FROM sqlite_schema").unwrap().rows[0][0],
+        Value::Integer(2)
+    );
+    assert_eq!(
+        b.query("SELECT z FROM m WHERE z = 8").unwrap().rows[0][0],
+        Value::Integer(8)
+    );
+}

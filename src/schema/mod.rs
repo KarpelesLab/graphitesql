@@ -21,13 +21,14 @@ use crate::format::record::decode_record;
 use crate::pager::PageSource;
 use crate::sql::ast::Statement;
 use crate::value::Value;
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::RefCell;
+use core::cell::{OnceCell, RefCell};
 
 /// The page number of the `sqlite_schema` table b-tree root.
 pub const SCHEMA_ROOT_PAGE: u32 = 1;
@@ -100,6 +101,8 @@ pub struct Schema {
     /// is still current (SQLite's `schemaIsValid` check) and need not be
     /// re-read. See [`is_current`](Self::is_current).
     cookie: u32,
+    /// A newer catalog that supersedes this one (see [`supersede`](Schema::supersede)).
+    newer: OnceCell<Box<Schema>>,
 }
 
 impl Schema {
@@ -119,6 +122,7 @@ impl Schema {
             parsed: RefCell::default(),
             memo: RefCell::default(),
             cookie: pager.header().schema_cookie,
+            newer: OnceCell::new(),
         })
     }
 
@@ -128,18 +132,19 @@ impl Schema {
     /// a caller can skip re-reading `sqlite_schema` after a statement that left
     /// it alone.
     pub fn is_current(&self, pager: &dyn PageSource) -> bool {
-        self.cookie == pager.header().schema_cookie
+        self.cur().cookie == pager.header().schema_cookie
     }
 
     /// Parse one of this catalog's `CREATE …` statements (`sql` is normally a
     /// [`SchemaObject::sql`]), memoized so repeated lookups of the same table,
     /// index, view, or trigger share one parse. Errors are not cached.
     pub fn parse_sql(&self, sql: &str) -> Result<Rc<Statement>> {
-        if let Some(stmt) = self.parsed.borrow().get(sql) {
+        if let Some(stmt) = self.cur().parsed.borrow().get(sql) {
             return Ok(Rc::clone(stmt));
         }
         let stmt = Rc::new(crate::sql::parse_one(sql)?);
-        self.parsed
+        self.cur()
+            .parsed
             .borrow_mut()
             .insert(String::from(sql), Rc::clone(&stmt));
         Ok(stmt)
@@ -151,13 +156,14 @@ impl Schema {
     /// the memo). Errors are not cached. A key reused with a different `T` is
     /// treated as a miss and overwritten.
     pub fn memo<T: Any>(&self, key: &str, build: impl FnOnce() -> Result<T>) -> Result<Rc<T>> {
-        if let Some(v) = self.memo.borrow().get(key)
+        if let Some(v) = self.cur().memo.borrow().get(key)
             && let Ok(t) = Rc::clone(v).downcast::<T>()
         {
             return Ok(t);
         }
         let v = Rc::new(build()?);
-        self.memo
+        self.cur()
+            .memo
             .borrow_mut()
             .insert(String::from(key), Rc::clone(&v) as Rc<dyn Any>);
         Ok(v)
@@ -167,12 +173,12 @@ impl Schema {
     /// catalog that derived metadata depends on, e.g. a newly registered
     /// collating sequence).
     pub fn clear_memo(&self) {
-        self.memo.borrow_mut().clear();
+        self.cur().memo.borrow_mut().clear();
     }
 
     /// All objects, in `sqlite_schema` (rowid) order.
     pub fn objects(&self) -> &[SchemaObject] {
-        &self.objects
+        &self.cur().objects
     }
 
     /// Find a table by name. Like SQLite, names match ASCII case-insensitively.
@@ -187,15 +193,45 @@ impl Schema {
 
     /// All indexes attached to the named table.
     pub fn indexes_on<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a SchemaObject> + 'a {
-        self.objects.iter().filter(move |o| {
+        self.cur().objects.iter().filter(move |o| {
             o.obj_type == ObjectType::Index && o.tbl_name.eq_ignore_ascii_case(table)
         })
     }
 
     fn find(&self, ty: ObjectType, name: &str) -> Option<&SchemaObject> {
-        self.objects
+        self.cur()
+            .objects
             .iter()
             .find(|o| o.obj_type == ty && o.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The newest catalog in the supersession chain (see
+    /// [`supersede`](Self::supersede)); `self` when none was installed.
+    fn cur(&self) -> &Schema {
+        let mut s = self;
+        while let Some(n) = s.newer.get() {
+            s = n;
+        }
+        s
+    }
+
+    /// Replace this catalog through a shared reference: every accessor from
+    /// now on answers from `newer`. Used when another connection sharing the
+    /// cache changed the schema and the statement about to run only has
+    /// `&Connection` (SQLite re-reads the schema before preparing it). The
+    /// superseded catalogs stay allocated until the owner next assigns a fresh
+    /// `Schema`, so references handed out earlier remain valid.
+    pub fn supersede(&self, newer: Schema) {
+        let mut s = self;
+        loop {
+            match s.newer.get() {
+                Some(n) => s = n,
+                None => {
+                    let _ = s.newer.set(Box::new(newer));
+                    return;
+                }
+            }
+        }
     }
 }
 

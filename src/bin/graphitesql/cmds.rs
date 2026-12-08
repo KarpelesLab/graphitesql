@@ -162,7 +162,7 @@ pub fn needs_db(full: &str) -> bool {
             | "stats"
             | "testcase"
             | "timer"
-            | "trace"
+            | "connection"
             | "version"
             | "vfsinfo"
             | "vfslist"
@@ -196,12 +196,12 @@ const DBCONFIG: [(&str, bool); 21] = [
     ("writable_schema", false),
 ];
 
-fn first_text(conn: &Connection, sql: &str) -> Option<String> {
+pub(crate) fn first_text(conn: &Connection, sql: &str) -> Option<String> {
     let r = conn.query(sql).ok()?;
     r.rows.first().map(|row| text_of(row.first()))
 }
 
-fn first_int(conn: &Connection, sql: &str) -> i64 {
+pub(crate) fn first_int(conn: &Connection, sql: &str) -> i64 {
     first_text(conn, sql)
         .and_then(|s| leading_int(&s))
         .unwrap_or(0)
@@ -369,23 +369,7 @@ impl Shell {
                     }
                 }
             }
-            "log" => {
-                if n_arg != 2 {
-                    eprintln!("Usage: .log FILENAME");
-                    1
-                } else {
-                    let mut z = args[1].as_str();
-                    if self.safe_mode && z != "on" && z != "off" {
-                        println!("cannot set .log to anything other than \"on\" or \"off\"");
-                        z = "off";
-                    }
-                    if z == "on" {
-                        z = "stdout";
-                    }
-                    self.log = (z != "off").then(|| z.to_string());
-                    0
-                }
-            }
+            "log" => self.dot_cmd_log(args),
             "binary" => {
                 if n_arg != 2 {
                     eprintln!("Usage: .binary on|off");
@@ -396,6 +380,9 @@ impl Shell {
             }
             "breakpoint" | "progress" | "wheretrace" | "iotrace" => 0,
             "recover" => self.dot_cmd_recover(conn, args),
+            "trace" => self.dot_cmd_trace(args),
+            "auth" => self.dot_cmd_auth(conn, args),
+            "connection" => self.dot_cmd_connection(conn, args),
             "excel" | "www" => {
                 eprintln!(
                     "Error: .{full} is not supported by graphitesql (no system browser/spreadsheet hook)"
@@ -403,8 +390,7 @@ impl Shell {
                 1
             }
             "archive" | "load" | "expert" | "imposter" | "session" | "filectrl" | "intck"
-            | "selftest" | "testctrl" | "unmodule" | "connection" | "auth" | "fullschema"
-            | "trace" => {
+            | "selftest" | "testctrl" | "unmodule" | "fullschema" => {
                 if matches!(full, "archive" | "load") {
                     self.fail_if_safe_mode(&format!("cannot run .{} in safe mode", args[0]));
                 }
@@ -419,20 +405,6 @@ impl Shell {
     fn dot_cmd_more(&mut self, conn: &mut Connection, full: &str, args: &[String]) -> Option<i32> {
         let rc = match full {
             "fullschema" => self.dot_cmd_fullschema(conn, args),
-            "auth" if args.len() != 2 => {
-                eprintln!("Usage: .auth ON|OFF");
-                1
-            }
-            "auth" => {
-                if boolean_value(&args[1]) {
-                    super::ext::install_auth_trace(conn, self.safe_mode_persist);
-                } else if self.safe_mode_persist {
-                    super::ext::install_safe_auth(conn);
-                } else {
-                    conn.clear_authorizer();
-                }
-                0
-            }
             "testctrl" => {
                 // The informational subset: no test-control hooks exist here.
                 if args.len() < 2 {
@@ -1114,20 +1086,11 @@ ORDER BY (CASE WHEN {g} THEN f.[table] ELSE s.name END)",
 
     /// `.fullschema ?--indent?`: the schema plus the `sqlite_stat*` content.
     fn dot_cmd_fullschema(&mut self, conn: &mut Connection, args: &[String]) -> i32 {
-        let mut schema_args = vec![String::from("schema")];
-        let mut i = 1;
-        while i < args.len() {
-            if args[i] == "--indent" || args[i] == "-indent" {
-                schema_args.push(String::from("--indent"));
-            } else {
-                eprintln!("Usage: .fullschema ?--indent?");
-                return 1;
-            }
-            i += 1;
+        let indent = args.len() == 2 && super::option_match(&args[1], "indent");
+        if args.len() != 1 && !indent {
+            eprintln!("Usage: .fullschema ?--indent?");
+            return 1;
         }
-        let _ = schema_args;
-        // `shell_format_schema(..., --indent)` is not modelled; the text is
-        // emitted as stored (like `.schema`).
         let rc = match conn.query(
             "SELECT sql FROM (SELECT sql sql, type type, name name, rowid x FROM sqlite_schema \
              UNION ALL SELECT sql, type, name, rowid FROM sqlite_temp_schema) \
@@ -1136,7 +1099,10 @@ ORDER BY (CASE WHEN {g} THEN f.[table] ELSE s.name END)",
         ) {
             Ok(r) => {
                 for row in &r.rows {
-                    let sql = super::complete_sql(&text_of(row.first()), 8);
+                    let sql = super::format_schema(
+                        &super::complete_sql(&text_of(row.first()), 8),
+                        indent as i64,
+                    );
                     let _ = writeln!(self.out, "{sql};");
                 }
                 0
@@ -1170,160 +1136,6 @@ ORDER BY (CASE WHEN {g} THEN f.[table] ELSE s.name END)",
             let _ = writeln!(self.out, "ANALYZE sqlite_schema;");
         }
         rc
-    }
-
-    /// `.recover`: emit SQL that rebuilds the database from what can be read.
-    /// graphitesql reads the database through its normal b-tree layer, so
-    /// this recovers every readable table (not pages the C recovery
-    /// extension would salvage from a corrupt file).
-    fn dot_cmd_recover(&mut self, conn: &mut Connection, args: &[String]) -> i32 {
-        let mut unsafe_ = false;
-        let mut no_rowids = false;
-        let mut i = 1;
-        while i < args.len() {
-            let a = args[i].as_str();
-            let z = a
-                .strip_prefix("--")
-                .or_else(|| a.strip_prefix('-'))
-                .unwrap_or(a);
-            match z {
-                "ignore-freelist" => {}
-                "no-rowids" => no_rowids = true,
-                "unsafe" => unsafe_ = true,
-                "lost-and-found" if i + 1 < args.len() => i += 1,
-                _ => {
-                    eprintln!("unexpected option: {a}");
-                    let (h, _) = show_help(Some("recover"));
-                    let _ = self.out.write_all(h.as_bytes());
-                    return 1;
-                }
-            }
-            i += 1;
-        }
-        let mut out = String::new();
-        out.push_str(".dbconfig defensive off\n");
-        if !unsafe_ {
-            out.push_str(".safe\n");
-        }
-        out.push_str("BEGIN;\nPRAGMA writable_schema = on;\nPRAGMA foreign_keys = off;\n");
-        let enc = first_text(conn, "PRAGMA encoding").unwrap_or_else(|| "UTF-8".into());
-        out.push_str(&format!("PRAGMA encoding = '{enc}';\n"));
-        for p in ["page_size", "auto_vacuum", "user_version", "application_id"] {
-            let v = first_text(conn, &format!("PRAGMA {p}")).unwrap_or_default();
-            out.push_str(&format!("PRAGMA {p} = '{v}';\n"));
-        }
-        let Ok(objs) = conn.query("SELECT type, name, tbl_name, sql FROM sqlite_schema") else {
-            eprintln!("Error: unable to read the database schema");
-            return 1;
-        };
-        let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
-        // Phase 1 (`recoverWriteSchema1`): tables (sqlite_sequence first) and
-        // UNIQUE indexes, in schema order.
-        let mut phase1: Vec<(bool, &Vec<Value>)> = Vec::new();
-        let mut later = String::new();
-        for row in &objs.rows {
-            let ty = text_of(row.first());
-            let sql = text_of(row.get(3));
-            if !ext::str_glob("CREATE *", &sql) {
-                continue;
-            }
-            let unique_idx = ty == "index" && ext::str_like("%unique%", &sql);
-            if ty == "table" || unique_idx {
-                phase1.push((ty == "table", row));
-            } else {
-                later.push_str(&format!("{sql};\n"));
-            }
-        }
-        phase1.sort_by_key(|(tbl, row)| (!*tbl, text_of(row.get(1)) != "sqlite_sequence"));
-        let mut tables: Vec<String> = Vec::new();
-        for (is_tbl, row) in &phase1 {
-            let name = text_of(row.get(1));
-            let sql = text_of(row.get(3));
-            let virt = ext::str_like("create virtual%", &sql);
-            if virt {
-                out.push_str(&format!(
-                    "INSERT INTO sqlite_schema VALUES('table', {0}, {0}, 0, {1});\n",
-                    q(&name),
-                    q(&sql)
-                ));
-            } else {
-                out.push_str(&format!("{sql};\n"));
-                if *is_tbl {
-                    tables.push(name);
-                }
-            }
-        }
-        // The data (`recoverWriteData`), sqlite_sequence last.
-        tables.sort_by_key(|t| t == "sqlite_sequence");
-        for name in &tables {
-            let Ok(info) = conn.query(&format!(
-                "SELECT name, pk, type FROM pragma_table_info({})",
-                q(name)
-            )) else {
-                continue;
-            };
-            let cols: Vec<String> = info.rows.iter().map(|r| text_of(r.first())).collect();
-            let pks: Vec<&Vec<Value>> = info
-                .rows
-                .iter()
-                .filter(|r| matches!(r.get(1), Some(Value::Integer(p)) if *p > 0))
-                .collect();
-            let ipk = pks.len() == 1 && text_of(pks[0].get(2)).eq_ignore_ascii_case("integer");
-            let without_rowid = first_int(
-                conn,
-                &format!(
-                    "SELECT count(*) FROM pragma_table_list WHERE wr AND name={}",
-                    q(name)
-                ),
-            ) > 0;
-            let use_rowid = !without_rowid && !ipk;
-            let ident = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
-            let mut collist: Vec<String> = Vec::new();
-            let mut sel: Vec<String> = Vec::new();
-            if use_rowid {
-                collist.push("_rowid_".into());
-                sel.push(
-                    if no_rowids {
-                        "quote(NULL)"
-                    } else {
-                        "quote(_rowid_)"
-                    }
-                    .into(),
-                );
-            }
-            for c in &cols {
-                collist.push(q(c));
-                sel.push(format!("quote({})", ident(c)));
-            }
-            let order = if without_rowid {
-                ""
-            } else {
-                " ORDER BY _rowid_"
-            };
-            let Ok(data) = conn.query(&format!(
-                "SELECT {} FROM {}{order}",
-                sel.join(", "),
-                ident(name)
-            )) else {
-                continue;
-            };
-            if name == "sqlite_sequence" {
-                out.push_str("DELETE FROM sqlite_sequence;\n");
-            }
-            for r in &data.rows {
-                let vals: Vec<String> = r.iter().map(|v| text_of(Some(v))).collect();
-                out.push_str(&format!(
-                    "INSERT OR IGNORE INTO {}({}) VALUES ({});\n",
-                    q(name),
-                    collist.join(", "),
-                    vals.join(", ")
-                ));
-            }
-        }
-        out.push_str(&later);
-        out.push_str("PRAGMA writable_schema = off;\nCOMMIT;\n");
-        let _ = self.out.write_all(out.as_bytes());
-        0
     }
 
     /// `process_sqliterc`: run `-init FILE`, else `~/.sqliterc` (or the XDG

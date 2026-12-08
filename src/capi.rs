@@ -48,6 +48,82 @@ pub const SQLITE_NOMEM: c_int = 7;
 pub const SQLITE_RANGE: c_int = 25;
 pub const SQLITE_TOOBIG: c_int = 18;
 pub const SQLITE_MISUSE: c_int = 21;
+pub const SQLITE_INTERNAL: c_int = 2;
+pub const SQLITE_PERM: c_int = 3;
+pub const SQLITE_INTERRUPT: c_int = 9;
+pub const SQLITE_IOERR: c_int = 10;
+pub const SQLITE_CORRUPT: c_int = 11;
+pub const SQLITE_NOTFOUND: c_int = 12;
+pub const SQLITE_FULL: c_int = 13;
+pub const SQLITE_CANTOPEN: c_int = 14;
+pub const SQLITE_PROTOCOL: c_int = 15;
+pub const SQLITE_SCHEMA: c_int = 17;
+pub const SQLITE_CONSTRAINT: c_int = 19;
+pub const SQLITE_MISMATCH: c_int = 20;
+pub const SQLITE_NOLFS: c_int = 22;
+pub const SQLITE_AUTH: c_int = 23;
+pub const SQLITE_FORMAT: c_int = 24;
+pub const SQLITE_NOTADB: c_int = 26;
+pub const SQLITE_NOTICE: c_int = 27;
+pub const SQLITE_WARNING: c_int = 28;
+pub const SQLITE_ABORT_ROLLBACK: c_int = SQLITE_ABORT | (2 << 8);
+pub const SQLITE_CONSTRAINT_CHECK: c_int = SQLITE_CONSTRAINT | (1 << 8);
+pub const SQLITE_CONSTRAINT_FOREIGNKEY: c_int = SQLITE_CONSTRAINT | (3 << 8);
+pub const SQLITE_CONSTRAINT_NOTNULL: c_int = SQLITE_CONSTRAINT | (5 << 8);
+pub const SQLITE_CONSTRAINT_PRIMARYKEY: c_int = SQLITE_CONSTRAINT | (6 << 8);
+pub const SQLITE_CONSTRAINT_TRIGGER: c_int = SQLITE_CONSTRAINT | (7 << 8);
+pub const SQLITE_CONSTRAINT_UNIQUE: c_int = SQLITE_CONSTRAINT | (8 << 8);
+pub const SQLITE_CONSTRAINT_ROWID: c_int = SQLITE_CONSTRAINT | (10 << 8);
+pub const SQLITE_CONSTRAINT_DATATYPE: c_int = SQLITE_CONSTRAINT | (12 << 8);
+
+/// The extended result code SQLite reports for an engine error
+/// (`sqlite3_extended_errcode`); its low byte is the primary code. Every
+/// code the engine distinguishes is reported: the shared-cache table lock
+/// (`SQLITE_LOCKED_SHAREDCACHE`), a rolled-back blob (`SQLITE_ABORT_ROLLBACK`),
+/// every `SQLITE_CONSTRAINT_*` kind (as [`crate::Error::extended_code`]
+/// carries it), read-only
+/// writes (`SQLITE_READONLY`), busy transaction control (`SQLITE_BUSY`), and the
+/// primary codes [`crate::Error::code`] maps (`MISMATCH`, `TOOBIG`, `NOTADB`,
+/// `CORRUPT`, `IOERR`, `CANTOPEN`, ...).
+pub fn extended_code(e: &crate::Error) -> c_int {
+    use crate::Error as E;
+    match e {
+        E::Locked(_) => SQLITE_LOCKED_SHAREDCACHE,
+        E::Abort(m) if m == "abort due to ROLLBACK" => SQLITE_ABORT_ROLLBACK,
+        // The engine carries the exact `SQLITE_CONSTRAINT_*` code.
+        e if e.is_constraint() => e.extended_code(),
+        E::Error(m) | E::ErrorAt(m, _) => match m.as_str() {
+            "attempt to write a readonly database" => SQLITE_READONLY,
+            "interrupted" => SQLITE_INTERRUPT,
+            "database or disk is full" => SQLITE_FULL,
+            "out of memory" => SQLITE_NOMEM,
+            "authorization denied" | "not authorized" => SQLITE_AUTH,
+            "database is locked" => SQLITE_BUSY,
+            m if m.ends_with(" - SQL statements in progress") => SQLITE_BUSY,
+            m if m.starts_with("not authorized") => SQLITE_AUTH,
+            _ => e.code(),
+        },
+        other => other.code(),
+    }
+}
+
+/// SQLite's `sqlite3_errmsg` text for an engine error: the bare message,
+/// without the `Display` prefix (`error: `, `SQL error: `, ...).
+fn errmsg_of(e: &crate::Error) -> String {
+    use crate::Error as E;
+    match e {
+        E::Error(m)
+        | E::ErrorAt(m, _)
+        | E::Parse(m)
+        | E::ParseAt(m, _)
+        | E::Abort(m)
+        | E::Locked(m)
+        | E::Constraint(m)
+        | E::ConstraintCode(m, _) => m.clone(),
+        E::Busy => "database is locked".into(),
+        other => other.to_string(),
+    }
+}
 
 /// SQLite's `SQLITE_MAX_LENGTH`: the largest blob a `zeroblob` may materialize.
 const CAPI_MAX_BLOB_LEN: c_longlong = 1_000_000_000;
@@ -116,18 +192,12 @@ impl sqlite3 {
         self.error_offset = -1;
     }
     /// Record an engine error, capturing its token byte offset (a syntax error
-    /// carries one, like `sqlite3_error_offset`) when present.
-    /// Returns the primary result code. The extended code is kept for
-    /// `sqlite3_extended_errcode`: `SQLITE_LOCKED_SHAREDCACHE` for a
-    /// shared-cache table lock, the exact `SQLITE_CONSTRAINT_*` code for a
-    /// constraint violation, otherwise `SQLITE_ERROR`.
+    /// carries one, like `sqlite3_error_offset`) when present. The extended
+    /// code ([`extended_code`]) is kept for `sqlite3_extended_errcode`; the
+    /// primary code (its low byte) is returned.
     fn set_error_e(&mut self, e: &crate::Error) -> c_int {
-        let ext = match e {
-            crate::Error::Locked(_) => SQLITE_LOCKED_SHAREDCACHE,
-            e if e.is_constraint() => e.extended_code(),
-            _ => SQLITE_ERROR,
-        };
-        self.set_error(ext, &e.to_string());
+        let ext = extended_code(e);
+        self.set_error(ext, &errmsg_of(e));
         self.error_offset = e.parse_offset().map_or(-1, |o| o as c_int);
         ext & 0xff
     }
@@ -635,10 +705,7 @@ pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
     unsafe { &*db }.conn.is_autocommit() as c_int
 }
 
-/// The most recent error's extended result code: `SQLITE_LOCKED_SHAREDCACHE`
-/// (262) for a shared-cache lock, the exact `SQLITE_CONSTRAINT_*` code for a
-/// constraint violation (see [`crate::Error::extended_code`]), else the
-/// primary code.
+/// The extended result code of the most recent error (see [`extended_code`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
     if db.is_null() {
@@ -659,17 +726,43 @@ pub unsafe extern "C" fn sqlite3_busy_timeout(_db: *mut sqlite3, _ms: c_int) -> 
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_interrupt(_db: *mut sqlite3) {}
 
-/// English text for a primary result code (like `sqlite3_errstr`).
+/// English text for a result code, primary or extended (`sqlite3ErrStr`).
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_errstr(rc: c_int) -> *const c_char {
     let s: &CStr = match rc {
-        SQLITE_OK => c"not an error",
-        SQLITE_ERROR => c"SQL logic error",
-        SQLITE_NOMEM => c"out of memory",
-        SQLITE_RANGE => c"column index out of range",
+        SQLITE_ABORT_ROLLBACK => c"abort due to ROLLBACK",
         SQLITE_ROW => c"another row available",
         SQLITE_DONE => c"no more rows available",
-        _ => c"unknown error",
+        _ => match rc & 0xff {
+            SQLITE_OK => c"not an error",
+            SQLITE_ERROR => c"SQL logic error",
+            SQLITE_INTERNAL => c"unknown error",
+            SQLITE_PERM => c"access permission denied",
+            SQLITE_ABORT => c"query aborted",
+            SQLITE_BUSY => c"database is locked",
+            SQLITE_LOCKED => c"database table is locked",
+            SQLITE_NOMEM => c"out of memory",
+            SQLITE_READONLY => c"attempt to write a readonly database",
+            SQLITE_INTERRUPT => c"interrupted",
+            SQLITE_IOERR => c"disk I/O error",
+            SQLITE_CORRUPT => c"database disk image is malformed",
+            SQLITE_NOTFOUND => c"unknown operation",
+            SQLITE_FULL => c"database or disk is full",
+            SQLITE_CANTOPEN => c"unable to open database file",
+            SQLITE_PROTOCOL => c"locking protocol",
+            SQLITE_SCHEMA => c"database schema has changed",
+            SQLITE_TOOBIG => c"string or blob too big",
+            SQLITE_CONSTRAINT => c"constraint failed",
+            SQLITE_MISMATCH => c"datatype mismatch",
+            SQLITE_MISUSE => c"bad parameter or other API misuse",
+            SQLITE_NOLFS => c"large file support is disabled",
+            SQLITE_AUTH => c"authorization denied",
+            SQLITE_RANGE => c"column index out of range",
+            SQLITE_NOTADB => c"file is not a database",
+            SQLITE_NOTICE => c"notification message",
+            SQLITE_WARNING => c"warning message",
+            _ => c"unknown error",
+        },
     };
     s.as_ptr()
 }
@@ -733,7 +826,7 @@ pub unsafe extern "C" fn sqlite3_exec(
                 }
                 Err(e) => {
                     let rc = db.set_error_e(&e);
-                    unsafe { write_errmsg(errmsg, &e.to_string()) };
+                    unsafe { write_errmsg(errmsg, &errmsg_of(&e)) };
                     return rc;
                 }
             }
@@ -773,7 +866,7 @@ pub unsafe extern "C" fn sqlite3_exec(
             }
             Err(e) => {
                 let rc = db.set_error_e(&e);
-                unsafe { write_errmsg(errmsg, &e.to_string()) };
+                unsafe { write_errmsg(errmsg, &errmsg_of(&e)) };
                 return rc;
             }
         }
@@ -2188,15 +2281,11 @@ pub struct sqlite3_backup {
 }
 
 fn backup_err_code(e: &crate::Error) -> c_int {
-    match e {
-        crate::Error::Busy => SQLITE_BUSY,
-        crate::Error::Error(m) if m == "attempt to write a readonly database" => SQLITE_READONLY,
-        other => other.code(),
-    }
+    extended_code(e) & 0xff
 }
 
 /// Start a backup from `source`'s database `source_name` to `dest`'s
-/// `dest_name` (both `main`). Returns NULL, leaving the error on `dest`, for an
+/// `dest_name` (`main`, `temp` or attached). Returns NULL, leaving the error on `dest`, for an
 /// unknown database, the same connection on both sides, or a destination with
 /// an open transaction.
 #[unsafe(no_mangle)]
@@ -2325,17 +2414,7 @@ pub struct sqlite3_blob {
 
 /// Record a blob error on `db` and return its result code.
 fn blob_error(db: &mut sqlite3, e: &crate::Error) -> c_int {
-    let rc = match e {
-        crate::Error::Abort(_) => SQLITE_ABORT,
-        crate::Error::Error(m) if m == "attempt to write a readonly database" => SQLITE_READONLY,
-        other => other.code(),
-    };
-    // `sqlite3_errmsg` carries SQLite's bare message (no Display prefix).
-    match e {
-        crate::Error::Error(m) | crate::Error::Abort(m) => db.set_error(rc, m),
-        other => db.set_error(rc, &other.to_string()),
-    }
-    rc
+    db.set_error_e(e)
 }
 
 #[unsafe(no_mangle)]
@@ -2353,8 +2432,9 @@ pub unsafe extern "C" fn sqlite3_blob_open(
     }
     unsafe { *pp_blob = core::ptr::null_mut() };
     let db_ref = unsafe { &mut *db };
+    // A NULL schema searches temp, main, then attached databases (like an
+    // unqualified table name in `sqlite3LocateTable`).
     let zdb = unsafe { cstr(z_db) };
-    let zdb = if zdb.is_empty() { "main" } else { zdb };
     let table = unsafe { cstr(z_table) };
     let column = unsafe { cstr(z_column) };
     match crate::Blob::open(&db_ref.conn, zdb, table, column, i_row, flags != 0) {
@@ -2445,10 +2525,17 @@ pub unsafe extern "C" fn sqlite3_blob_reopen(blob: *mut sqlite3_blob, i_row: c_l
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_blob_close(blob: *mut sqlite3_blob) -> c_int {
-    if !blob.is_null() {
-        drop(unsafe { Box::from_raw(blob) });
+    if blob.is_null() {
+        return SQLITE_OK;
     }
-    SQLITE_OK
+    let b = unsafe { Box::from_raw(blob) };
+    let db = unsafe { &mut *b.db };
+    // Finalizing the blob statement commits the implicit transaction a
+    // writable handle held in autocommit mode.
+    match b.blob.finish(&mut db.conn) {
+        Ok(()) => SQLITE_OK,
+        Err(e) => blob_error(db, &e),
+    }
 }
 
 // --- memory -------------------------------------------------------------------

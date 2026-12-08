@@ -17,14 +17,35 @@
 //!   SQLite exactly; graphite-specific opcodes (`Compare`, `GroupStep`, …) keep
 //!   their own names;
 //! * `BEGIN`/`COMMIT`/`ROLLBACK` match SQLite's `AutoCommit` programs exactly;
+//! * DML and DDL whose program SQLite derives from the schema alone match it
+//!   exactly, operands and comments included (checked against the real
+//!   `sqlite3`'s `bytecode()` function) — on a rowid table in `main` without
+//!   triggers, `CHECK`/`NOT NULL`/`UNIQUE`/foreign-key enforcement,
+//!   generated columns, `AUTOINCREMENT` or `STRICT` typing:
+//!   - `INSERT INTO t [(cols)] VALUES (…)` — one row of literals (numbers,
+//!     strings, `NULL`, `TRUE`/`FALSE`), on a table without indexes or column
+//!     defaults, an `INTEGER PRIMARY KEY` value being an integer literal;
+//!   - `DELETE FROM t WHERE rowid = N` (or the `INTEGER PRIMARY KEY` column)
+//!     on a table without indexes, and an unconditional `DELETE FROM t`;
+//!   - `UPDATE t SET c = <literal>, … WHERE rowid = N` on a table without
+//!     indexes or column defaults, not assigning the `INTEGER PRIMARY KEY`;
+//!   - `CREATE TABLE` (with or without `IF NOT EXISTS`) in `main` whose
+//!     constraints create no automatic index (no `UNIQUE` or non-`INTEGER`
+//!     `PRIMARY KEY`) and no `AUTOINCREMENT`, `WITHOUT ROWID` or `AS SELECT`;
 //! * every other statement lists the cursors it opens (`OpenRead` /
 //!   `OpenWrite` with the b-tree root) around a `Noop` whose comment names the
 //!   operation graphite performs natively.
 
-use super::{Connection, QueryResult, Statement, Value};
+use super::eval::Affinity;
+use super::{Connection, QueryResult, Statement, TableMeta, Value};
 use crate::error::Result;
-use crate::sql::ast::{InsertSource, Select};
+use crate::schema::ObjectType;
+use crate::sql::ast::{
+    BinaryOp, ColumnConstraint, CreateTable, Delete, Expr, Insert, InsertSource, Literal,
+    OnConflict, Select, TableConstraint, UnaryOp, Update,
+};
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -141,16 +162,12 @@ fn translate(opcode: &str, detail: &str, shift: i64) -> Insn {
     let reg = |k: &str| int(k) + 1;
     let target = |k: &str| int(k) + shift;
     match opcode {
-        "Integer" => {
-            let (v, d) = (int("value"), reg("dest"));
-            insn("Integer", v, d, 0).comment(format!("r[{d}]={v}"))
-        }
+        "Integer" => int_insn(int("value"), reg("dest")),
         "Real" => {
-            let d = reg("dest");
-            let v = get("value").unwrap_or("0").to_string();
-            insn("Real", 0, d, 0)
-                .p4(v.clone())
-                .comment(format!("r[{d}]={v}"))
+            let v = get("value")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            real_insn(v, reg("dest"))
         }
         "Str" => {
             let d = reg("dest");
@@ -227,18 +244,118 @@ fn translate(opcode: &str, detail: &str, shift: i64) -> Insn {
     }
 }
 
+/// `Integer` (a 32-bit value) or `Int64` — SQLite 3.55 keeps a 64-bit operand
+/// inline, its low half in `p1` and its high half in `p3`.
+fn int_insn(v: i64, dest: i64) -> Insn {
+    if let Ok(small) = i32::try_from(v) {
+        insn("Integer", small as i64, dest, 0).comment(format!("r[{dest}]={v}"))
+    } else {
+        insn("Int64", v as i32 as i64, dest, (v >> 32) as i32 as i64)
+            .comment(format!("r[{dest}]={v}"))
+    }
+}
+
+/// `Real`, the value's bits inline (low half `p1`, high half `p3`) and the
+/// comment in SQLite's `%.16g`.
+fn real_insn(v: f64, dest: i64) -> Insn {
+    let bits = v.to_bits() as i64;
+    let text = match super::datetime::printf(&[Value::Text("%.16g".into()), Value::Real(v)]) {
+        Value::Text(t) => t.to_string(),
+        _ => String::new(),
+    };
+    insn("Real", bits as i32 as i64, dest, (bits >> 32) as i32 as i64)
+        .comment(format!("r[{dest}]={text}"))
+}
+
+/// The instruction loading literal `e` into register `dest`, if `e` is a
+/// literal SQLite codes inline (`sqlite3ExprCodeTarget`).
+fn literal_insn(e: &Expr, dest: i64) -> Option<Insn> {
+    match e {
+        Expr::Literal(Literal::Integer(v)) => Some(int_insn(*v, dest)),
+        Expr::Literal(Literal::Boolean(b)) => Some(int_insn(*b as i64, dest)),
+        Expr::Literal(Literal::Real(v)) => Some(real_insn(*v, dest)),
+        Expr::Literal(Literal::Null) => {
+            Some(insn("Null", 0, dest, 0).comment(format!("r[{dest}]=NULL")))
+        }
+        Expr::Literal(Literal::Str(t)) if !t.contains('\0') => Some(
+            insn("String8", 0, dest, 0)
+                .p4(t.clone())
+                .comment(format!("r[{dest}]='{t}'")),
+        ),
+        Expr::Unary {
+            op: UnaryOp::Negate,
+            expr,
+        } => match &**expr {
+            Expr::Literal(Literal::Integer(v)) => Some(int_insn(v.wrapping_neg(), dest)),
+            Expr::Literal(Literal::Real(v)) => Some(real_insn(-v, dest)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An integer literal's value (for a rowid key).
+fn int_literal(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Literal(Literal::Integer(v)) => Some(*v),
+        Expr::Unary {
+            op: UnaryOp::Negate,
+            expr,
+        } => match &**expr {
+            Expr::Literal(Literal::Integer(v)) => Some(v.wrapping_neg()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `MakeRecord`'s affinity string: one letter per column (`A` BLOB … `E`
+/// REAL), trailing BLOBs dropped (`sqlite3TableAffinity`).
+fn affinity_string(meta: &TableMeta) -> Option<String> {
+    let mut s: String = meta
+        .columns
+        .iter()
+        .map(|c| match c.affinity {
+            Affinity::Blob => 'A',
+            Affinity::Text => 'B',
+            Affinity::Numeric => 'C',
+            Affinity::Integer => 'D',
+            Affinity::Real => 'E',
+        })
+        .collect();
+    while s.ends_with('A') {
+        s.pop();
+    }
+    (!s.is_empty()).then_some(s)
+}
+
+/// SQLite's `MakeRecord` comment.
+fn mkrec_comment(dest: i64, start: i64, n: i64) -> String {
+    if n == 1 {
+        format!("r[{dest}]=mkrec(r[{start}])")
+    } else {
+        format!("r[{dest}]=mkrec(r[{start}..{}])", start + n - 1)
+    }
+}
+
 impl Connection {
-    /// The `EXPLAIN` listing for `stmt` (see the module docs).
-    pub(super) fn explain_program(&self, stmt: &Statement) -> Result<QueryResult> {
-        let program = match stmt {
-            Statement::Begin => autocommit_program(0, 0),
-            Statement::Commit => autocommit_program(1, 0),
-            Statement::Rollback => autocommit_program(1, 1),
-            Statement::Select(sel) => match self.compiled_select_listing(sel) {
-                Some(p) => p,
-                None => self.generic_program(stmt),
-            },
-            _ => self.generic_program(stmt),
+    /// The `EXPLAIN` listing for `stmt` (see the module docs); `sql` is the
+    /// text of the whole `EXPLAIN …` statement.
+    pub(super) fn explain_program(&self, stmt: &Statement, sql: &str) -> Result<QueryResult> {
+        let exact = match stmt {
+            Statement::Begin => Some(autocommit_program(0, 0)),
+            Statement::Commit => Some(autocommit_program(1, 0)),
+            Statement::Rollback => Some(autocommit_program(1, 1)),
+            Statement::Select(sel) => self.compiled_select_listing(sel),
+            Statement::Insert(ins) => self.insert_listing(ins),
+            Statement::Delete(d) => self.delete_listing(d),
+            Statement::Update(u) => self.update_listing(u),
+            Statement::CreateTable(ct) => self.create_table_listing(ct, sql),
+            _ => None,
+        };
+        let program = match exact {
+            Some(p) => p,
+            None => self.generic_program(stmt),
         };
         Ok(QueryResult {
             columns: ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
@@ -277,6 +394,475 @@ impl Connection {
         Some((obj.rootpage as i64, ncols))
     }
 
+    /// The metadata of a plain `main` rowid table whose DML SQLite codes
+    /// without constraint, trigger or foreign-key logic (see the module docs);
+    /// `None` otherwise.
+    fn plain_dml_table(
+        &self,
+        schema: &Option<String>,
+        name: &str,
+    ) -> Option<(Rc<TableMeta>, String)> {
+        if schema
+            .as_deref()
+            .is_some_and(|s| !s.eq_ignore_ascii_case("main"))
+            || self
+                .temp_db
+                .as_ref()
+                .is_some_and(|t| t.schema.table(name).is_some())
+            || self.foreign_keys
+        {
+            return None;
+        }
+        let obj = self
+            .schema
+            .objects()
+            .iter()
+            .find(|o| o.obj_type == ObjectType::Table && o.name.eq_ignore_ascii_case(name))?;
+        let tname = obj.name.clone();
+        let sql = obj.sql.as_deref()?;
+        if sql
+            .trim_start()
+            .get(..14)
+            .is_some_and(|p| p.eq_ignore_ascii_case("create virtual"))
+        {
+            return None;
+        }
+        let meta = self.table_meta(&tname, None).ok()?;
+        let has_triggers =
+            self.schema.objects().iter().any(|o| {
+                o.obj_type == ObjectType::Trigger && o.tbl_name.eq_ignore_ascii_case(&tname)
+            });
+        let plain = !meta.without_rowid
+            && !has_triggers
+            && !meta.autoincrement
+            && meta.strict_types.is_none()
+            && meta.checks.is_empty()
+            && meta
+                .unique
+                .iter()
+                .all(|(cols, ..)| meta.ipk.is_some_and(|i| cols.as_slice() == [i]))
+            && meta
+                .not_null
+                .iter()
+                .enumerate()
+                .all(|(i, n)| n.is_none() || meta.ipk == Some(i))
+            && meta.generated.iter().all(Option::is_none)
+            && meta.ipk_on_conflict == OnConflict::Abort;
+        plain.then_some((meta, tname))
+    }
+
+    /// Whether `table` has any index.
+    fn has_index(&self, table: &str) -> bool {
+        self.schema.indexes_on(table).next().is_some()
+    }
+
+    fn open_write(meta: &TableMeta, name: &str, cursor: i64) -> Insn {
+        let root = meta.root as i64;
+        insn("OpenWrite", cursor, root, 0)
+            .p4(meta.columns.len().to_string())
+            .comment(format!("root={root} iDb=0; {name}"))
+    }
+
+    /// `rowid = N` / `N = rowid` (or the `INTEGER PRIMARY KEY` column) with an
+    /// integer literal `N`.
+    fn rowid_eq(meta: &TableMeta, e: &Expr) -> Option<i64> {
+        let Expr::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+        } = e
+        else {
+            return None;
+        };
+        let is_key = |e: &Expr| match e {
+            Expr::Column {
+                table: None,
+                column,
+                ..
+            } => {
+                ["rowid", "oid", "_rowid_"]
+                    .iter()
+                    .any(|r| column.eq_ignore_ascii_case(r))
+                    && !meta
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(column))
+                    || meta
+                        .ipk
+                        .is_some_and(|i| meta.columns[i].name.eq_ignore_ascii_case(column))
+            }
+            _ => false,
+        };
+        if is_key(left) {
+            int_literal(right)
+        } else if is_key(right) {
+            int_literal(left)
+        } else {
+            None
+        }
+    }
+
+    /// Append the trailer — `Transaction`, the factored constants `init`, and
+    /// `Goto 0 1` — and patch the `Init` jump.
+    fn finish_with(&self, mut out: Vec<Insn>, init: Vec<Insn>, stmt_journal: bool) -> Vec<Insn> {
+        let start = out.len() as i64;
+        out[0].p2 = start;
+        out[0].comment = Some(format!("Start at {start}"));
+        out.push(
+            insn("Transaction", 0, 1, self.schema_cookie())
+                .p4("0")
+                .p5(1)
+                .comment(format!("usesStmtJournal={}", stmt_journal as i64)),
+        );
+        out.extend(init);
+        out.push(insn("Goto", 0, 1, 0));
+        out
+    }
+
+    /// `INSERT INTO t [(cols)] VALUES (literals)` (`sqlite3Insert`).
+    fn insert_listing(&self, ins: &Insert) -> Option<Vec<Insn>> {
+        if !ins.ctes.is_empty()
+            || !ins.upsert.is_empty()
+            || !ins.returning.is_empty()
+            || ins.on_conflict_explicit
+        {
+            return None;
+        }
+        let InsertSource::Values(rows) = &ins.source else {
+            return None;
+        };
+        let [row] = rows.as_slice() else {
+            return None;
+        };
+        let (meta, tname) = self.plain_dml_table(&ins.schema, &ins.table)?;
+        if self.has_index(&tname) || meta.defaults.iter().any(Option::is_some) {
+            return None;
+        }
+        let n = meta.columns.len();
+        // The VALUES item each table column receives.
+        let mut source: Vec<Option<&Expr>> = alloc::vec![None; n];
+        if ins.columns.is_empty() {
+            if row.len() != n {
+                return None;
+            }
+            for (i, e) in row.iter().enumerate() {
+                source[i] = Some(e);
+            }
+        } else {
+            if row.len() != ins.columns.len() {
+                return None;
+            }
+            for (name, e) in ins.columns.iter().zip(row) {
+                let i = meta
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))?;
+                if source[i].replace(e).is_some() {
+                    return None;
+                }
+            }
+        }
+        let n = n as i64;
+        let rec = n + 2;
+        let mut out = alloc::vec![insn("Init", 0, 0, 0), Self::open_write(&meta, &tname, 0)];
+        let mut init = Vec::new();
+        for (i, src) in source.iter().enumerate() {
+            let reg = 2 + i as i64;
+            if meta.ipk == Some(i) {
+                out.push(insn("SoftNull", reg, 0, 0).comment(format!("r[{reg}]=NULL")));
+            } else if let Some(e) = src {
+                out.push(literal_insn(e, reg)?);
+            } else {
+                init.push(insn("Null", 0, reg, 0).comment(format!("r[{reg}]=NULL")));
+            }
+        }
+        let explicit_key = meta.ipk.and_then(|i| source[i]);
+        let p5 = if let Some(key) = explicit_key {
+            int_literal(key)?;
+            out.push(literal_insn(key, 1)?);
+            let at = out.len() as i64;
+            out.push(
+                insn("NotNull", 1, at + 2, 0).comment(format!("if r[1]!=NULL goto {}", at + 2)),
+            );
+            out.push(insn("NewRowid", 0, 1, 0).comment("r[1]=rowid"));
+            out.push(insn("MustBeInt", 1, 0, 0));
+            out.push(insn("Noop", 0, 0, 0).comment("uniqueness check for ROWID"));
+            let at = out.len() as i64;
+            out.push(insn("NotExists", 0, at + 2, 1).comment("intkey=r[1]"));
+            let ipk = meta.ipk.expect("explicit key implies an IPK");
+            out.push(
+                insn("Halt", 1555, 2, 0)
+                    .p4(format!("{}.{}", tname, meta.columns[ipk].name))
+                    .p5(2),
+            );
+            49
+        } else {
+            out.push(insn("NewRowid", 0, 1, 0).comment("r[1]=rowid"));
+            57
+        };
+        let mut mk = insn("MakeRecord", 2, n, rec).comment(mkrec_comment(rec, 2, n));
+        mk.p4 = affinity_string(&meta);
+        out.push(mk);
+        out.push(
+            insn("Insert", 0, rec, 1)
+                .p4(tname.clone())
+                .p5(p5)
+                .comment(format!("intkey=r[1] data=r[{rec}]")),
+        );
+        out.push(insn("Halt", 0, 0, 0));
+        Some(self.finish_with(out, init, false))
+    }
+
+    /// `DELETE FROM t` (the truncate optimization) or `DELETE FROM t WHERE
+    /// rowid = N` (`sqlite3DeleteFrom`).
+    fn delete_listing(&self, d: &Delete) -> Option<Vec<Insn>> {
+        if !d.ctes.is_empty()
+            || !d.returning.is_empty()
+            || d.limit.is_some()
+            || !d.order_by.is_empty()
+            || d.alias.is_some()
+            || d.index_hint.is_some()
+        {
+            return None;
+        }
+        let (meta, tname) = self.plain_dml_table(&d.schema, &d.table)?;
+        let mut out = alloc::vec![insn("Init", 0, 0, 0)];
+        match &d.where_clause {
+            None => {
+                out.push(insn("Clear", meta.root as i64, 0, -1).p4(tname.clone()));
+                let mut roots: Vec<i64> = self
+                    .schema
+                    .indexes_on(&tname)
+                    .map(|o| o.rootpage as i64)
+                    .collect();
+                roots.reverse();
+                for r in roots {
+                    out.push(insn("Clear", r, 0, 0));
+                }
+            }
+            Some(w) => {
+                let key = Self::rowid_eq(&meta, w)?;
+                if self.has_index(&tname) {
+                    return None;
+                }
+                out.push(insn("Null", 0, 1, 0).comment("r[1]=NULL"));
+                out.push(Self::open_write(&meta, &tname, 0));
+                out.push(int_insn(key, 2));
+                out.push(insn("SeekRowid", 0, 7, 2).comment("intkey=r[2]"));
+                out.push(insn("Rowid", 0, 3, 0).comment(format!("r[3]={}.rowid", tname)));
+                out.push(insn("Delete", 0, 1, 0).p4(tname.clone()));
+            }
+        }
+        out.push(insn("Halt", 0, 0, 0));
+        Some(self.finish_with(out, Vec::new(), false))
+    }
+
+    /// `UPDATE t SET c = <literal>, … WHERE rowid = N` (`sqlite3Update`, the
+    /// one-pass rowid form).
+    fn update_listing(&self, u: &Update) -> Option<Vec<Insn>> {
+        if !u.ctes.is_empty()
+            || !u.returning.is_empty()
+            || u.limit.is_some()
+            || !u.order_by.is_empty()
+            || u.alias.is_some()
+            || u.index_hint.is_some()
+            || u.from.is_some()
+            || !u.row_assignments.is_empty()
+            || u.on_conflict_explicit
+        {
+            return None;
+        }
+        let (meta, tname) = self.plain_dml_table(&u.schema, &u.table)?;
+        if self.has_index(&tname) || meta.defaults.iter().any(Option::is_some) {
+            return None;
+        }
+        let key = Self::rowid_eq(&meta, u.where_clause.as_ref()?)?;
+        let n = meta.columns.len();
+        let mut set: Vec<Option<&Expr>> = alloc::vec![None; n];
+        for (name, e) in &u.assignments {
+            let i = meta
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(name))?;
+            if meta.ipk == Some(i) || set[i].replace(e).is_some() {
+                return None;
+            }
+        }
+        let n = n as i64;
+        let key_reg = n + 3;
+        let mut body = Vec::new();
+        for (i, e) in set.iter().enumerate() {
+            let reg = 3 + i as i64;
+            if meta.ipk == Some(i) {
+                body.push(insn("Null", 0, reg, 0).comment(format!("r[{reg}]=NULL")));
+            } else if let Some(e) = e {
+                body.push(literal_insn(e, reg)?);
+            } else {
+                body.push(
+                    insn("Column", 0, i as i64, reg)
+                        .comment(format!("r[{reg}]= cursor 0 column {i}")),
+                );
+                if meta.columns[i].affinity == Affinity::Real {
+                    body.push(insn("RealAffinity", reg, 0, 0));
+                }
+            }
+        }
+        let halt = 8 + body.len() as i64 + 3;
+        let mut out = alloc::vec![
+            insn("Init", 0, 0, 0),
+            insn("Null", 0, 1, 2).comment("r[1..2]=NULL"),
+            insn("Noop", 1, 0, 1),
+            Self::open_write(&meta, &tname, 0),
+            int_insn(key, key_reg),
+            insn("SeekRowid", 0, 7, key_reg).comment(format!("intkey=r[{key_reg}]")),
+            insn("Rowid", 0, 2, 0).comment("r[2]= rowid of 0"),
+            insn("IsNull", 2, halt, 0).comment(format!("if r[2]==NULL goto {halt}")),
+        ];
+        out.extend(body);
+        let mut mk = insn("MakeRecord", 3, n, 1).comment(mkrec_comment(1, 3, n));
+        mk.p4 = affinity_string(&meta);
+        out.push(mk);
+        out.push(insn("Delete", 0, 68, 2).p4(tname.clone()));
+        out.push(
+            insn("Insert", 0, 1, 2)
+                .p4(tname.clone())
+                .p5(5)
+                .comment("intkey=r[2] data=r[1]"),
+        );
+        out.push(insn("Halt", 0, 0, 0));
+        Some(self.finish_with(out, Vec::new(), false))
+    }
+
+    /// `CREATE TABLE` whose constraints create no automatic index
+    /// (`sqlite3StartTable` + `sqlite3EndTable`).
+    fn create_table_listing(&self, ct: &CreateTable, sql: &str) -> Option<Vec<Insn>> {
+        if ct
+            .schema
+            .as_deref()
+            .is_some_and(|s| !s.eq_ignore_ascii_case("main"))
+            || ct.without_rowid
+            || ct.as_select.is_some()
+            || ct.bad_table_option.is_some()
+            || self
+                .schema
+                .objects()
+                .iter()
+                .any(|o| o.name.eq_ignore_ascii_case(&ct.name))
+        {
+            return None;
+        }
+        let is_integer = |c: &crate::sql::ast::ColumnDef| {
+            c.type_name
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("integer"))
+        };
+        let mut pks = 0;
+        for c in &ct.columns {
+            for k in &c.constraints {
+                match k {
+                    ColumnConstraint::Unique(_) => return None,
+                    ColumnConstraint::PrimaryKey {
+                        descending,
+                        autoincrement,
+                        ..
+                    } => {
+                        if !is_integer(c) || *descending || *autoincrement {
+                            return None;
+                        }
+                        pks += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for k in &ct.constraints {
+            match k {
+                TableConstraint::Unique(..) => return None,
+                TableConstraint::PrimaryKey(cols, _) => {
+                    let [(name, false)] = cols.as_slice() else {
+                        return None;
+                    };
+                    if !ct
+                        .columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(name) && is_integer(c))
+                    {
+                        return None;
+                    }
+                    pks += 1;
+                }
+                _ => {}
+            }
+        }
+        if pks > 1 {
+            return None;
+        }
+        // The stored text: the statement after `EXPLAIN`, normalized like the
+        // executed `CREATE TABLE` (`CREATE TABLE <name>…`).
+        let toks = crate::sql::token::tokenize(sql).ok()?;
+        let inner = sql[toks.get(1)?.start..].trim_end();
+        let text = super::canonical_schema_sql("CREATE TABLE ", inner);
+        let cookie = self.schema_cookie();
+        let enc = match self.backend.source().header().text_encoding {
+            crate::format::TextEncoding::Utf8 => 1,
+            crate::format::TextEncoding::Utf16Le => 2,
+            crate::format::TextEncoding::Utf16Be => 3,
+        };
+        let name = ct.name.clone();
+        // The placeholder record's 6 bytes; SQLite displays them as text,
+        // which stops at the first NUL.
+        let blob = String::from("\u{6}");
+        let out = alloc::vec![
+            insn("Init", 0, 0, 0),
+            insn("ReadCookie", 0, 3, 2),
+            insn("If", 3, 5, 0),
+            insn("SetCookie", 0, 2, 4),
+            insn("SetCookie", 0, 5, enc),
+            insn("CreateBtree", 0, 2, 1).comment("r[2]=root iDb=0 flags=1"),
+            insn("OpenWrite", 0, 1, 0).p4("5").comment("root=1 iDb=0"),
+            insn("NewRowid", 0, 1, 0).comment("r[1]=rowid"),
+            insn("Blob", 6, 3, 0)
+                .p4(blob.clone())
+                .comment(format!("r[3]={blob} (len=6)")),
+            insn("Insert", 0, 3, 1)
+                .p5(8)
+                .comment("intkey=r[1] data=r[3]"),
+            insn("Close", 0, 0, 0),
+            insn("Close", 0, 0, 0),
+            insn("Null", 0, 4, 5).comment("r[4..5]=NULL"),
+            insn("Noop", 2, 0, 4),
+            insn("OpenWrite", 1, 1, 0)
+                .p4("5")
+                .comment("root=1 iDb=0; sqlite_master"),
+            insn("SeekRowid", 1, 17, 1).comment("intkey=r[1]"),
+            insn("Rowid", 1, 5, 0).comment("r[5]= rowid of 1"),
+            insn("IsNull", 5, 26, 0).comment("if r[5]==NULL goto 26"),
+            insn("String8", 0, 6, 0).p4("table").comment("r[6]='table'"),
+            insn("String8", 0, 7, 0)
+                .p4(name.clone())
+                .comment(format!("r[7]='{name}'")),
+            insn("String8", 0, 8, 0)
+                .p4(name.clone())
+                .comment(format!("r[8]='{name}'")),
+            insn("Copy", 2, 9, 0).comment("r[9]=r[2]"),
+            insn("String8", 0, 10, 0)
+                .p4(text.clone())
+                .comment(format!("r[10]='{text}'")),
+            insn("MakeRecord", 6, 5, 4)
+                .p4("BBBDB")
+                .comment("r[4]=mkrec(r[6..10])"),
+            insn("Delete", 1, 68, 5),
+            insn("Insert", 1, 4, 5).comment("intkey=r[5] data=r[4]"),
+            insn("SetCookie", 0, 1, cookie + 1),
+            insn("ParseSchema", 0, 0, 0).p4(format!(
+                "tbl_name='{}' AND type!='trigger'",
+                name.replace('\'', "''")
+            )),
+            insn("Halt", 0, 0, 0),
+        ];
+        Some(self.finish_with(out, Vec::new(), true))
+    }
+
     /// Translate graphite's compiled VDBE program for `sel`, if it compiles.
     fn compiled_select_listing(&self, sel: &Select) -> Option<Vec<Insn>> {
         let prog = self.compile_select_program(sel).ok()?;
@@ -307,7 +893,39 @@ impl Connection {
             uses_table = true;
         }
         let shift = out.len() as i64;
-        for (_, op, detail) in &rows {
+        // SQLite codes a negated integer literal as one `Integer -N`; graphite
+        // loads `N` and negates it. Fold the pair when no jump could target
+        // the removed instruction (a straight-line program).
+        let straight = !rows.iter().any(|(_, _, d)| d.contains("target"));
+        let mut skip = false;
+        for (i, (_, op, detail)) in rows.iter().enumerate() {
+            if core::mem::take(&mut skip) {
+                continue;
+            }
+            if straight
+                && op == "Integer"
+                && let Some((_, "Negate", next)) =
+                    rows.get(i + 1).map(|(a, o, d)| (a, o.as_str(), d))
+            {
+                let f = debug_fields(detail);
+                let g = debug_fields(next);
+                let field = |v: &[(String, String)], k: &str| {
+                    v.iter()
+                        .find(|(n, _)| n == k)
+                        .and_then(|(_, x)| x.parse::<i64>().ok())
+                };
+                if let (Some(v), Some(d), Some(r), Some(e)) = (
+                    field(&f, "value"),
+                    field(&f, "dest"),
+                    field(&g, "reg"),
+                    field(&g, "dest"),
+                ) && d == r
+                {
+                    out.push(int_insn(v.wrapping_neg(), e + 1));
+                    skip = true;
+                    continue;
+                }
+            }
             out.push(translate(op, detail, shift));
         }
         if out.last().map(|i| i.opcode.as_str()) != Some("Halt") {

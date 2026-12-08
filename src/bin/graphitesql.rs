@@ -74,6 +74,10 @@ mod ext;
 mod funcs;
 #[path = "graphitesql/help.rs"]
 mod help;
+#[path = "graphitesql/hooks.rs"]
+mod hooks;
+#[path = "graphitesql/recover.rs"]
+mod recover;
 
 // --- Display modes (`aModeInfo`) ---------------------------------------------
 
@@ -417,6 +421,127 @@ fn first_statement_len(z: &str) -> (usize, bool) {
         pos = end;
     }
     (b.len(), false)
+}
+
+/// `wsToEol`: only whitespace (or a `--` comment) up to the end of the line.
+fn ws_to_eol(z: &[u8]) -> bool {
+    for (i, &c) in z.iter().enumerate() {
+        if c == b'\n' {
+            return true;
+        }
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        return c == b'-' && z.get(i + 1) == Some(&b'-');
+    }
+    true
+}
+
+/// `shell_format_schema(SQL, FLAGS)` (`shellFormatSchema`): with bit 0x01 set,
+/// the `.schema --indent` pretty-printing — whitespace collapsed, then (for a
+/// statement of 79+ bytes) one column definition per line and each `AND` of a
+/// partial index's `WHERE` on its own line.
+fn format_schema(sql: &str, flags: i64) -> String {
+    if flags & 0x01 == 0 {
+        return sql.to_string();
+    }
+    if sql.is_empty() {
+        return String::new();
+    }
+    let starts = |p: &str| {
+        sql.len() >= p.len() && sql.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+    };
+    if starts("CREATE VIEW") || starts("CREATE TRIG") {
+        return sql.to_string();
+    }
+    let is_index = starts("CREATE INDEX") || starts("CREATE UNIQUE INDEX");
+    let is_space = |c: u8| c.is_ascii_whitespace() || c == 0x0b;
+    // Collapse runs of whitespace (and whitespace around parentheses).
+    let src = sql.as_bytes();
+    let mut z: Vec<u8> = Vec::with_capacity(src.len());
+    let mut i = 0;
+    while i < src.len() && is_space(src[i]) {
+        i += 1;
+    }
+    for &c in &src[i..] {
+        if is_space(c) {
+            if let Some(last) = z.last_mut() {
+                if *last == b'\r' {
+                    *last = b'\n';
+                }
+                if is_space(*last) || *last == b'(' {
+                    continue;
+                }
+            }
+        } else if (c == b'(' || c == b')') && z.last().is_some_and(|&l| is_space(l)) {
+            z.pop();
+        }
+        z.push(c);
+    }
+    while z.last().is_some_and(|&l| is_space(l)) {
+        z.pop();
+    }
+    let mut out: Vec<u8> = Vec::new();
+    if z.len() >= 79 {
+        let mut buf: Vec<u8> = Vec::new();
+        let (mut n_paren, mut n_line) = (0i32, 0);
+        let mut c_end = 0u8;
+        let mut is_where = false;
+        let at = |k: usize| z.get(k).copied().unwrap_or(0);
+        let word = |k: usize, w: &str| {
+            z.len() >= k + w.len()
+                && z[k..k + w.len()].eq_ignore_ascii_case(w.as_bytes())
+                && !(at(k + w.len()).is_ascii_alphanumeric() || at(k + w.len()) == b'_')
+        };
+        let mut i = 0;
+        while i < z.len() {
+            let c = z[i];
+            if c == c_end {
+                c_end = 0;
+            } else if c_end != 0 {
+            } else if c == b'"' || c == b'\'' || c == b'`' {
+                c_end = c;
+            } else if c == b'[' {
+                c_end = b']';
+            } else if c == b'-' && at(i + 1) == b'-' {
+                c_end = b'\n';
+            } else if c == b'(' {
+                n_paren += 1;
+            } else if c == b')' {
+                n_paren -= 1;
+                if n_line > 0 && n_paren == 0 && !buf.is_empty() && !is_where {
+                    out.append(&mut buf);
+                    out.push(b'\n');
+                }
+            } else if (c == b'w' || c == b'W') && n_paren == 0 && is_index && word(i, "WHERE") {
+                is_where = true;
+            } else if is_where && (c == b'A' || c == b'a') && n_paren == 0 && word(i, "AND") {
+                out.append(&mut buf);
+                out.extend_from_slice(b"\n    ");
+            }
+            buf.push(c);
+            if n_paren == 1
+                && c_end == 0
+                && (c == b'(' || c == b'\n' || (c == b',' && !ws_to_eol(&z[i + 1..])))
+                && !is_where
+            {
+                if c == b'\n' {
+                    buf.pop();
+                }
+                out.append(&mut buf);
+                out.extend_from_slice(b"\n  ");
+                n_line += 1;
+                while i + 1 < z.len() && is_space(z[i + 1]) {
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
+        out.append(&mut buf);
+    } else {
+        out = z;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// `shell_complete_sql(SQL, FLAGS)`.
@@ -1091,6 +1216,7 @@ fn main() {
         );
         rc = (e > 0) as i32;
     }
+    shell.close_all();
     std::process::exit(rc);
 }
 
@@ -1246,7 +1372,24 @@ struct Shell {
     /// `.crlf`.
     crlf: bool,
     /// `.log` destination.
-    log: Option<String>,
+    log_out: Option<hooks::HookOut>,
+    /// `.trace` destination, event mask (of the active connection) and
+    /// `--expanded`.
+    trace_out: Option<hooks::HookOut>,
+    trace_mask: u32,
+    trace_expanded: bool,
+    /// The running statement's trace text, its start (ms), and whether its
+    /// `SQLITE_TRACE_STMT` line was written.
+    trace_pending: Option<String>,
+    trace_started: Option<i64>,
+    trace_stmt_done: bool,
+    /// `.auth on` is installed on the active connection.
+    auth_on: bool,
+    /// `.connection` slots (the active one's entry is a placeholder).
+    aux: Vec<hooks::AuxSlot>,
+    aux_active: usize,
+    /// `temp.sqlite_parameters` exists (`.parameter set`/`init`).
+    params_table: bool,
     /// `.dbconfig` settings changed from their defaults.
     dbconfig: Vec<(String, bool)>,
 }
@@ -1299,7 +1442,17 @@ impl Shell {
             testing_mode: false,
             backslash: false,
             crlf: false,
-            log: None,
+            log_out: None,
+            trace_out: None,
+            trace_mask: 0,
+            trace_expanded: false,
+            trace_pending: None,
+            trace_started: None,
+            trace_stmt_done: false,
+            auth_on: false,
+            aux: Vec::new(),
+            aux_active: 0,
+            params_table: false,
             dbconfig: Vec::new(),
         }
     }
@@ -1510,6 +1663,30 @@ impl Shell {
                 ));
             }
             Ok(dualrep(&args[0]))
+        });
+        conn.register_function("shell_format_schema", |args| match args {
+            [v, f] => {
+                let flags = match f {
+                    Value::Integer(i) => *i,
+                    Value::Real(r) => *r as i64,
+                    Value::Text(t) => leading_int(t.as_str()).unwrap_or(0),
+                    _ => 0,
+                };
+                if flags & 1 == 0 {
+                    return Ok(v.clone());
+                }
+                // A NULL `sql` (an automatic index) formats as '' — which
+                // `.schema --indent` then prints as an empty line.
+                let text = if matches!(v, Value::Null) {
+                    String::new()
+                } else {
+                    qrf_text(v)
+                };
+                Ok(Value::Text(format_schema(&text, flags).into()))
+            }
+            _ => Err(graphitesql::Error::Error(
+                "wrong number of arguments to function shell_format_schema()".into(),
+            )),
         });
         conn.register_function("shell_complete_sql", |args| match args {
             [Value::Null] | [Value::Null, _] => Ok(Value::Null),
@@ -1749,6 +1926,8 @@ impl Shell {
             search_from = off + stmt.len();
             if let Err(e) = self.run_one(conn, stmt) {
                 let rest = &sql[off..];
+                let prepare = is_prepare_error(&e, &raw_error_message(&e), rest);
+                self.log_error(&e, prepare, rest, stmt);
                 return Err(classify_error(rest, &e));
             }
         }
@@ -1756,6 +1935,17 @@ impl Shell {
     }
 
     fn run_one(&mut self, conn: &mut Connection, sql: &str) -> graphitesql::Result<()> {
+        self.trace_begin(conn, sql);
+        let r = self.run_one_inner(conn, sql);
+        let ran = match &r {
+            Ok(()) => true,
+            Err(e) => !is_prepare_error(e, &raw_error_message(e), sql),
+        };
+        self.trace_end(ran);
+        r
+    }
+
+    fn run_one_inner(&mut self, conn: &mut Connection, sql: &str) -> graphitesql::Result<()> {
         let params = self.bind_params(sql);
         self.auto_eqp(conn, sql, &params);
         // A `PRAGMA name = value` setter must go through `execute`; see the
@@ -1839,6 +2029,8 @@ impl Shell {
 
     /// Render one statement's result through the QRF and write it out.
     fn emit_result(&mut self, conn: &Connection, sql: &str, result: &QueryResult) {
+        self.trace_step();
+        self.trace_rows(result.rows.len());
         let explain = explain_kind(sql);
         let spec = self.exec_spec(explain);
         let bytes = format_result(conn, &spec, result, explain);
@@ -2939,9 +3131,10 @@ impl Shell {
         let mut name: Option<&str> = None;
         let mut nosys = false;
         let mut debug = false;
+        let mut indent = false;
         for a in &args[1..] {
             if option_match(a, "indent") {
-                // `--indent` reformatting is not modelled; output is unindented.
+                indent = true;
             } else if option_match(a, "debug") {
                 debug = true;
             } else if option_match(a, "nosys") {
@@ -2977,9 +3170,14 @@ impl Shell {
                 );
             }
         }
-        let mut sql = String::from(
-            "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL",
-        );
+        // With --indent, `shell_format_schema` turns a NULL `sql` (an automatic
+        // index) into '', which passes the C shell's `sql IS NOT NULL` filter
+        // and prints as an empty line.
+        let mut sql = String::from(if indent {
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE 1"
+        } else {
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL"
+        });
         if let Some(z) = name {
             let col = if z.contains('.') {
                 "lower('main.'||tbl_name)"
@@ -3009,11 +3207,15 @@ impl Shell {
                 dbg.push_str(div);
                 div = " UNION ALL ";
                 if db.eq_ignore_ascii_case("main") {
-                    dbg.push_str("SELECT shell_format_schema(shell_add_schema(sql,NULL,name),0)");
+                    dbg.push_str(&format!(
+                        "SELECT shell_format_schema(shell_add_schema(sql,NULL,name),{})",
+                        indent as i32
+                    ));
                 } else {
                     dbg.push_str(&format!(
-                        "SELECT shell_format_schema(shell_add_schema(sql,'{}',name),0)",
-                        db.replace('\'', "''")
+                        "SELECT shell_format_schema(shell_add_schema(sql,'{}',name),{})",
+                        db.replace('\'', "''"),
+                        indent as i32
                     ));
                 }
                 i_schema += 1;
@@ -3060,7 +3262,11 @@ impl Shell {
             let nm = text_of(row.get(1));
             let s = text_of(row.get(3));
             let _ = ty;
-            let added = add_schema_name(conn, &s, None, &nm);
+            let added = if matches!(row.get(3), Some(Value::Null) | None) {
+                String::new()
+            } else {
+                format_schema(&add_schema_name(conn, &s, None, &nm), indent as i64)
+            };
             rows.push(vec![Value::Text(complete_sql(&added, 1).into())]);
         }
         let mut spec = self.mode.spec.clone();
@@ -3852,7 +4058,11 @@ impl Shell {
 /// located); a step-time error is a plain `Error`. `sql` is the text from the
 /// failing statement to the end of the input group.
 fn classify_error(sql: &str, e: &graphitesql::Error) -> (String, String) {
-    let msg = raw_error_message(e);
+    let mut msg = raw_error_message(e);
+    if msg.starts_with("not authorized") {
+        // `save_err_msg` appends a result code above SQLITE_ERROR.
+        msg.push_str(" (23)");
+    }
     if is_prepare_error(e, &msg, sql) {
         let off = e
             .parse_offset()
@@ -4753,6 +4963,8 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 return !sql.to_ascii_uppercase().contains("VIRTUAL TABLE");
             }
             const PREPARE_PREFIXES: &[&str] = &[
+                // The authorizer runs while the statement is prepared.
+                "not authorized",
                 "no such column",
                 "no such table",
                 "no such function",

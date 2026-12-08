@@ -274,6 +274,16 @@ pub fn show_help(pattern: Option<&str>) -> (String, usize) {
 /// Scan a statement for bind parameters with SQLite's numbering; index 0 is
 /// parameter 1. `Some(":name")` for named parameters, `None` for `?`/`?NNN`.
 pub fn scan_params(sql: &str) -> Vec<Option<String>> {
+    scan_param_spans(sql).0
+}
+
+/// A parameter token's `(start, end, slot)`: its byte span and 1-based slot.
+pub type ParamSpan = (usize, usize, usize);
+
+/// [`scan_params`] plus where each parameter token sits: `(start, end, slot)`
+/// byte spans (slot 1-based), for `sqlite3_expanded_sql`.
+pub fn scan_param_spans(sql: &str) -> (Vec<Option<String>>, Vec<ParamSpan>) {
+    let mut spans = Vec::new();
     let b = sql.as_bytes();
     let mut i = 0;
     let mut next_auto = 1usize;
@@ -313,6 +323,7 @@ pub fn scan_params(sql: &str) -> Vec<Option<String>> {
                 i += 2;
             }
             b'?' => {
+                let tok = i;
                 i += 1;
                 let start = i;
                 while i < b.len() && b[i].is_ascii_digit() {
@@ -325,9 +336,11 @@ pub fn scan_params(sql: &str) -> Vec<Option<String>> {
                     {
                         ensure(&mut slots, num);
                         next_auto = next_auto.max(num + 1);
+                        spans.push((tok, i, num));
                     }
                 } else {
                     ensure(&mut slots, next_auto);
+                    spans.push((tok, i, next_auto));
                     next_auto += 1;
                 }
             }
@@ -341,17 +354,21 @@ pub fn scan_params(sql: &str) -> Vec<Option<String>> {
                 }
                 if i > nstart {
                     let name = &sql[start..i];
-                    if !slots.iter().any(|s| s.as_deref() == Some(name)) {
-                        ensure(&mut slots, next_auto);
-                        slots[next_auto - 1] = Some(name.to_string());
-                        next_auto += 1;
+                    match slots.iter().position(|s| s.as_deref() == Some(name)) {
+                        Some(k) => spans.push((start, i, k + 1)),
+                        None => {
+                            ensure(&mut slots, next_auto);
+                            slots[next_auto - 1] = Some(name.to_string());
+                            spans.push((start, i, next_auto));
+                            next_auto += 1;
+                        }
                     }
                 }
             }
             _ => i += 1,
         }
     }
-    slots
+    (slots, spans)
 }
 
 /// `sqlite3_strlike("_NAN", zVar, 0)` and friends: a sigil plus `NAN`/`INF`.
@@ -408,7 +425,7 @@ impl Shell {
     /// instead of exiting. Returns whether the requested database opened.
     pub(crate) fn open_db(&mut self, conn: &mut Connection, keepalive: bool) -> bool {
         if self.db_open {
-            if self.safe_mode_persist {
+            if self.safe_mode_persist && !self.auth_on {
                 install_safe_auth(conn);
             }
             return true;
@@ -551,6 +568,11 @@ impl Shell {
         }
         let _ = sz_max;
         // Close the existing database.
+        if self.db_open {
+            self.trace_close(self.trace_mask);
+        }
+        self.trace_mask = 0;
+        self.auth_on = false;
         *conn = Connection::open_memory().expect("in-memory database");
         self.db_open = false;
         self.filename.clear();
@@ -756,6 +778,7 @@ impl Shell {
         let sub = args.get(1).map(String::as_str);
         if n_arg == 2 && sub == Some("clear") {
             self.params.clear();
+            self.params_table = false;
         } else if n_arg == 2 && sub == Some("list") {
             let len = self
                 .params
@@ -773,7 +796,9 @@ impl Shell {
                 let _ = self.out.write_all(buf.as_bytes());
             }
         } else if n_arg == 2 && sub == Some("init") {
+            self.params_table = true;
         } else if n_arg == 4 && sub == Some("set") {
+            self.params_table = true;
             let key = args[2].clone();
             let expr = &args[3];
             let sql = format!("SELECT {expr}");
@@ -951,7 +976,7 @@ impl Shell {
 }
 
 /// `quote(v)` as rendered by the engine.
-fn quote_value(conn: &Connection, v: &Value) -> String {
+pub(crate) fn quote_value(conn: &Connection, v: &Value) -> String {
     let p = Params {
         positional: vec![v.clone()],
         named: Vec::new(),
@@ -1011,6 +1036,11 @@ impl Shell {
 
 /// `safeModeAuth`: block ATTACH and file-touching functions.
 pub fn install_safe_auth(conn: &Connection) {
+    conn.set_authorizer(|op, _a1, a2, _a3, _a4| safe_auth(op, a2));
+}
+
+/// The decision of `safeModeAuth` for one request (recording any violation).
+pub fn safe_auth(op: i32, a2: Option<&str>) -> i32 {
     const PROHIBITED: [&str; 8] = [
         "edit",
         "fts3_tokenizer",
@@ -1021,120 +1051,27 @@ pub fn install_safe_auth(conn: &Connection) {
         "zipfile",
         "zipfile_cds",
     ];
-    conn.set_authorizer(|op, _a1, a2, _a3, _a4| {
-        match op {
-            24 => {
+    match op {
+        24 => {
+            SAFE_VIOLATION.with(|v| {
+                v.borrow_mut()
+                    .get_or_insert_with(|| "cannot run ATTACH in safe mode".into());
+            });
+            return 1;
+        }
+        31 => {
+            if let Some(f) = a2
+                && let Some(p) = PROHIBITED.iter().find(|p| p.eq_ignore_ascii_case(f))
+            {
                 SAFE_VIOLATION.with(|v| {
-                    v.borrow_mut()
-                        .get_or_insert_with(|| "cannot run ATTACH in safe mode".into());
+                    v.borrow_mut().get_or_insert_with(|| {
+                        format!("cannot use the {p}() function in safe mode")
+                    });
                 });
                 return 1;
             }
-            31 => {
-                if let Some(f) = a2
-                    && let Some(p) = PROHIBITED.iter().find(|p| p.eq_ignore_ascii_case(f))
-                {
-                    SAFE_VIOLATION.with(|v| {
-                        v.borrow_mut().get_or_insert_with(|| {
-                            format!("cannot use the {p}() function in safe mode")
-                        });
-                    });
-                    return 1;
-                }
-            }
-            _ => {}
         }
-        0
-    });
-}
-
-/// The authorizer action names, indexed by code (the shell's `azAction`).
-const AUTH_ACTIONS: [&str; 34] = [
-    "",
-    "CREATE_INDEX",
-    "CREATE_TABLE",
-    "CREATE_TEMP_INDEX",
-    "CREATE_TEMP_TABLE",
-    "CREATE_TEMP_TRIGGER",
-    "CREATE_TEMP_VIEW",
-    "CREATE_TRIGGER",
-    "CREATE_VIEW",
-    "DELETE",
-    "DROP_INDEX",
-    "DROP_TABLE",
-    "DROP_TEMP_INDEX",
-    "DROP_TEMP_TABLE",
-    "DROP_TEMP_TRIGGER",
-    "DROP_TEMP_VIEW",
-    "DROP_TRIGGER",
-    "DROP_VIEW",
-    "INSERT",
-    "PRAGMA",
-    "READ",
-    "SELECT",
-    "TRANSACTION",
-    "UPDATE",
-    "ATTACH",
-    "DETACH",
-    "ALTER_TABLE",
-    "REINDEX",
-    "ANALYZE",
-    "CREATE_VTABLE",
-    "DROP_VTABLE",
-    "FUNCTION",
-    "SAVEPOINT",
-    "RECURSIVE",
-];
-
-/// `.auth on`: the shell's `shellAuth`, printing every authorizer call as
-/// `authorizer: ACTION 'arg' … -> OK` (and still enforcing safe mode).
-pub fn install_auth_trace(conn: &Connection, safe: bool) {
-    let q = |s: Option<&str>| match s {
-        Some(s) => format!("'{}'", s.replace('\'', "''")),
-        None => "NULL".to_string(),
-    };
-    conn.set_authorizer(move |op, a1, a2, a3, a4| {
-        let name = AUTH_ACTIONS.get(op as usize).copied().unwrap_or("");
-        let line = format!(
-            "authorizer: {name} {} {} {} {} -> OK\n",
-            q(a1),
-            q(a2),
-            q(a3),
-            q(a4)
-        );
-        super::cli_stdout(line.as_bytes());
-        if safe {
-            match op {
-                24 => {
-                    SAFE_VIOLATION.with(|v| {
-                        v.borrow_mut()
-                            .get_or_insert_with(|| "cannot run ATTACH in safe mode".into());
-                    });
-                }
-                31 => {
-                    const PROHIBITED: [&str; 8] = [
-                        "edit",
-                        "fts3_tokenizer",
-                        "load_extension",
-                        "readfile",
-                        "realpath",
-                        "writefile",
-                        "zipfile",
-                        "zipfile_cds",
-                    ];
-                    if let Some(f) = a2
-                        && let Some(p) = PROHIBITED.iter().find(|p| p.eq_ignore_ascii_case(f))
-                    {
-                        SAFE_VIOLATION.with(|v| {
-                            v.borrow_mut().get_or_insert_with(|| {
-                                format!("cannot use the {p}() function in safe mode")
-                            });
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-        0
-    });
+        _ => {}
+    }
+    0
 }

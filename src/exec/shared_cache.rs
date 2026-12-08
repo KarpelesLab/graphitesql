@@ -20,13 +20,23 @@
 //!   `database schema is locked: main` until the change commits;
 //! * committed data is visible to every connection.
 //!
-//! Each connection keeps its own pager, so — unlike SQLite, whose connections
-//! share one page cache — a `read_uncommitted` reader skips the locks but
-//! still reads the last *committed* content of a table being written.
+//! Like SQLite's single `BtShared` page cache, the connections share their
+//! pages: the connection holding the write transaction publishes its
+//! uncommitted pages at each statement boundary, and every other connection
+//! reads through them (see [`crate::pager::SharedPageView`]). The table locks
+//! keep ordinary readers off the tables being written, so only a
+//! `PRAGMA read_uncommitted = 1` reader — which skips the read locks —
+//! observes uncommitted rows (a *dirty read*), exactly as in SQLite.
+//!
+//! The schema is shared the same way: every statement — including a `&self`
+//! [`query`](Connection::query) — first re-checks the schema cookie and
+//! re-reads the catalog when another connection changed it.
 
-use super::{Connection, Statement};
+use super::{Backend, Connection, Statement};
 use crate::error::{Error, Result};
+use crate::pager::SharedPageView;
 use crate::vfs::memory::MemoryVfs;
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -42,6 +52,40 @@ struct Inner {
     writer: Cell<Option<u64>>,
     /// Table locks: `(connection, lower-cased table, is_write)`.
     locks: RefCell<Vec<(u64, String, bool)>>,
+    /// The writing connection's uncommitted pages, as of its last statement.
+    dirty: RefCell<Option<Dirty>>,
+}
+
+/// The uncommitted state of the shared page cache.
+struct Dirty {
+    /// The connection that staged it (it reads its own pager instead).
+    owner: u64,
+    pages: BTreeMap<u32, Rc<Vec<u8>>>,
+    page_count: u32,
+}
+
+/// One connection's view of the shared page cache's uncommitted pages.
+struct View {
+    inner: Rc<Inner>,
+    id: u64,
+}
+
+impl View {
+    fn with<R>(&self, f: impl FnOnce(&Dirty) -> Option<R>) -> Option<R> {
+        match &*self.inner.dirty.borrow() {
+            Some(d) if d.owner != self.id => f(d),
+            _ => None,
+        }
+    }
+}
+
+impl SharedPageView for View {
+    fn page(&self, number: u32) -> Option<Rc<Vec<u8>>> {
+        self.with(|d| d.pages.get(&number).cloned())
+    }
+    fn page_count(&self) -> Option<u32> {
+        self.with(|d| Some(d.page_count))
+    }
 }
 
 /// A shared-cache in-memory database: every [`Connection`] opened on it with
@@ -92,6 +136,7 @@ impl SharedCache {
                 next_id: Cell::new(1),
                 writer: Cell::new(None),
                 locks: RefCell::new(Vec::new()),
+                dirty: RefCell::new(None),
             }),
         }
     }
@@ -120,6 +165,11 @@ impl Member {
         if self.inner.writer.get() == Some(self.id) {
             self.inner.writer.set(None);
         }
+        let mut dirty = self.inner.dirty.borrow_mut();
+        if dirty.as_ref().is_some_and(|d| d.owner == self.id) {
+            *dirty = None;
+        }
+        drop(dirty);
         self.inner
             .locks
             .borrow_mut()
@@ -161,6 +211,12 @@ impl Connection {
         c.main_file = String::new();
         let id = cache.inner.next_id.get();
         cache.inner.next_id.set(id + 1);
+        if let Backend::Write(w) = &mut c.backend {
+            w.set_shared_view(Some(Rc::new(View {
+                inner: cache.inner.clone(),
+                id,
+            })));
+        }
         let cookie = c.live_schema_cookie();
         c.shared_cache = Some(Member {
             inner: cache.inner.clone(),
@@ -222,9 +278,7 @@ impl Connection {
     /// automatically by re-preparing on `SQLITE_SCHEMA`).
     ///
     /// Connections on a [`SharedCache`] do it automatically at the start of
-    /// every [`execute`](Self::execute)-family call; a `&self`
-    /// [`query`](Self::query) cannot replace the catalog, so call this first
-    /// when another connection may have changed the schema. A no-op inside an
+    /// every statement, [`query`](Self::query) included. A no-op inside an
     /// open transaction. Returns whether the catalog was reloaded.
     ///
     /// # Errors
@@ -244,6 +298,27 @@ impl Connection {
         Ok(true)
     }
 
+    /// The `&self` form of [`refresh_schema`](Self::refresh_schema), run before
+    /// a read statement on a shared cache: a catalog another connection
+    /// changed is superseded in place (see [`Schema::supersede`]).
+    ///
+    /// [`Schema::supersede`]: crate::schema::Schema::supersede
+    pub(super) fn shared_cache_refresh_ref(&self) -> Result<()> {
+        let Some(m) = &self.shared_cache else {
+            return Ok(());
+        };
+        if !self.is_autocommit() || self.exec_depth.get() != 0 {
+            return Ok(());
+        }
+        let live = self.live_schema_cookie();
+        if m.cookie.get() != live {
+            self.schema
+                .supersede(crate::schema::Schema::read(self.backend.source())?);
+            m.cookie.set(live);
+        }
+        Ok(())
+    }
+
     /// Note this connection's own schema change (its catalog is current).
     pub(super) fn shared_cache_note_schema(&self) {
         if let Some(m) = &self.shared_cache {
@@ -254,9 +329,9 @@ impl Connection {
     /// Shared-cache admission for one statement about to run: take the write
     /// transaction and the target's write lock for a writing statement.
     pub(super) fn shared_cache_admit(&self, stmt: &Statement) -> Result<()> {
-        let Some(m) = &self.shared_cache else {
+        if self.shared_cache.is_none() {
             return Ok(());
-        };
+        }
         // Transaction control never needs the schema (a reader can always end
         // its transaction).
         if !matches!(
@@ -286,7 +361,16 @@ impl Connection {
             | Statement::Reindex { .. } => Some(String::from(SCHEMA)),
             _ => None,
         };
-        let Some(target) = target else {
+        match target {
+            Some(t) => self.shared_cache_write(t),
+            None => Ok(()),
+        }
+    }
+
+    /// Take the shared cache's write transaction and a write lock on `target`
+    /// (a lower-cased table name, or the schema).
+    pub(super) fn shared_cache_write(&self, target: String) -> Result<()> {
+        let Some(m) = &self.shared_cache else {
             return Ok(());
         };
         // One write transaction per shared cache (sqlite3BtreeBeginTrans).
@@ -337,13 +421,27 @@ impl Connection {
         Ok(())
     }
 
-    /// Statement end: outside a transaction every lock is released.
+    /// Statement end: outside a transaction every lock is released; a
+    /// connection still holding the write transaction publishes its
+    /// uncommitted pages to the shared page cache.
     pub(super) fn shared_cache_end(&self) {
-        if let Some(m) = &self.shared_cache
-            && self.is_autocommit()
-            && self.exec_depth.get() == 0
-        {
+        let Some(m) = &self.shared_cache else {
+            return;
+        };
+        if self.exec_depth.get() != 0 {
+            return;
+        }
+        if self.autocommit_due() {
             m.release();
+        } else if m.inner.writer.get() == Some(m.id)
+            && let Backend::Write(w) = &self.backend
+        {
+            let (pages, page_count) = w.staged_pages();
+            *m.inner.dirty.borrow_mut() = (!pages.is_empty()).then(|| Dirty {
+                owner: m.id,
+                pages: pages.into_iter().collect(),
+                page_count,
+            });
         }
     }
 }

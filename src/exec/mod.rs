@@ -504,7 +504,7 @@ pub struct Connection {
     /// entries never need invalidating. See [`parse_cached`](Self::parse_cached).
     stmt_cache: core::cell::RefCell<Vec<(String, Statement)>>,
     /// Open incremental-BLOB handles ([`Blob`]), expired when their row changes.
-    blob_watch: core::cell::RefCell<Vec<alloc::rc::Weak<blob::BlobWatch>>>,
+    blob_watch: blob::BlobRegistry,
     /// Membership in a shared-cache in-memory database ([`SharedCache`]), whose
     /// table locks this connection's statements honor. `None` otherwise.
     shared_cache: Option<shared_cache::Member>,
@@ -782,7 +782,7 @@ impl Connection {
             defensive: core::cell::Cell::new(false),
             exec_depth: core::cell::Cell::new(0),
             stmt_cache: core::cell::RefCell::new(Vec::new()),
-            blob_watch: core::cell::RefCell::new(Vec::new()),
+            blob_watch: blob::BlobRegistry::default(),
             shared_cache: None,
             read_uncommitted: core::cell::Cell::new(false),
         })
@@ -866,7 +866,7 @@ impl Connection {
             defensive: core::cell::Cell::new(false),
             exec_depth: core::cell::Cell::new(0),
             stmt_cache: core::cell::RefCell::new(Vec::new()),
-            blob_watch: core::cell::RefCell::new(Vec::new()),
+            blob_watch: blob::BlobRegistry::default(),
             shared_cache: None,
             read_uncommitted: core::cell::Cell::new(false),
         })
@@ -993,9 +993,9 @@ impl Connection {
                 "cannot restore into a connection with an active transaction".into(),
             ));
         }
-        let fresh = Connection::deserialize(bytes)?;
-        self.backend = fresh.backend;
-        self.schema = fresh.schema;
+        let mut fresh = Connection::deserialize(bytes)?;
+        core::mem::swap(&mut self.backend, &mut fresh.backend);
+        core::mem::swap(&mut self.schema, &mut fresh.schema);
         self.last_insert_rowid.set(0);
         self.changes.set(0);
         Ok(())
@@ -1040,6 +1040,19 @@ impl Connection {
     }
 
     /// Run a single `SELECT` and return all rows.
+    ///
+    /// Also answers `PRAGMA`s and `EXPLAIN` / `EXPLAIN QUERY PLAN` of any
+    /// statement (which is never executed). A plain `EXPLAIN` lists a program
+    /// in SQLite's eight columns (`addr, opcode, p1, p2, p3, p4, p5,
+    /// comment`). graphitesql does not run SQLite's VDBE, so the listing equals
+    /// SQLite's byte-for-byte only where SQLite's program follows from the
+    /// schema alone: constant and single-table `SELECT`s, `BEGIN`/`COMMIT`/
+    /// `ROLLBACK`, single-row literal `INSERT … VALUES`, `DELETE`/`UPDATE` of
+    /// one row by rowid (or of every row, for `DELETE`), and `CREATE TABLE`
+    /// without automatic indexes — on plain rowid tables without indexes,
+    /// triggers, constraints or column defaults where it matters. Any other
+    /// statement gets SQLite's program skeleton (`Init`, the cursors opened,
+    /// a `Noop` naming the native operation, `Halt`, `Transaction`, `Goto`).
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
         self.query_params(sql, &Params::default())
     }
@@ -1105,8 +1118,8 @@ impl Connection {
 
     /// Plain `EXPLAIN <statement>`: a bytecode listing in SQLite's eight-column
     /// shape for any statement (see the `explain` module).
-    fn explain_bytecode(&self, stmt: &Statement) -> Result<QueryResult> {
-        self.explain_program(stmt)
+    fn explain_bytecode(&self, stmt: &Statement, sql: &str) -> Result<QueryResult> {
+        self.explain_program(stmt, sql)
     }
 
     /// Rewrite `sel`'s top-level expressions, replacing every provably
@@ -4402,6 +4415,7 @@ impl Connection {
         let stmt = self.parse_cached(sql)?;
         if self.shared_cache.is_some() {
             self.shared_cache_schema_check()?;
+            self.shared_cache_refresh_ref()?;
         }
         let _dqs = self.dqs_scope(&stmt);
         // A statement `query` rejects (non-SELECT) is not prepared, so it is
@@ -4442,7 +4456,7 @@ impl Connection {
                 if query_plan {
                     self.explain_query_plan(&stmt, params)
                 } else {
-                    self.explain_bytecode(&stmt)
+                    self.explain_bytecode(&stmt, sql)
                 }
             }
             _ => Err(Error::Unsupported(
@@ -6581,7 +6595,7 @@ impl Connection {
         let _ = self.backend.writer()?.release_savepoint(SP);
         let _ = self.rollback_to_attached(SP);
         let _ = self.release_attached(SP);
-        if !self.in_tx && self.open_savepoints == 0 {
+        if self.autocommit_due() {
             self.backend.writer()?.rollback();
             self.rollback_attached()?;
         }
@@ -6654,6 +6668,9 @@ impl Connection {
 
     /// Like [`execute`](Self::execute) but with bound parameters.
     pub fn execute_params(&mut self, sql: &str, params: &Params) -> Result<usize> {
+        if self.exec_depth.get() == 0 {
+            self.settle_blob_tx()?;
+        }
         self.exec_depth.set(self.exec_depth.get() + 1);
         let r = if self.shared_cache.is_some() {
             let r = (if self.exec_depth.get() == 1 {
@@ -6723,6 +6740,7 @@ impl Connection {
                         "cannot commit - no transaction is active".into(),
                     ));
                 }
+                self.blob_tx_guard("commit transaction")?;
                 // Deferred foreign keys are verified here. On violation the
                 // transaction stays open (SQLite leaves it active so the caller
                 // can repair the data and COMMIT again) — nothing is committed.
@@ -6763,6 +6781,7 @@ impl Connection {
                 // reverts only writes made after this point) leaves it intact. Do
                 // the same for insert-only tables; the appended segment is written
                 // before the savepoint marker, so it survives a rollback to it.
+                self.blob_tx_guard("open savepoint")?;
                 #[cfg(feature = "fts5")]
                 self.fts5_flush_txn(false)?;
                 self.backend.writer()?.savepoint(name);
@@ -6771,6 +6790,7 @@ impl Connection {
                 return Ok(0);
             }
             Statement::Release(name) => {
+                self.blob_tx_guard("release savepoint")?;
                 self.backend.writer()?.release_savepoint(name)?;
                 self.release_attached(name)?;
                 self.open_savepoints = self.backend.writer()?.savepoint_depth();
@@ -6804,6 +6824,7 @@ impl Connection {
             }
             Statement::RollbackTo(name) => {
                 self.backend.writer()?.rollback_to_savepoint(name)?;
+                self.abort_write_blobs();
                 self.rollback_to_attached(name)?;
                 self.open_savepoints = self.backend.writer()?.savepoint_depth();
                 // Discard the fts5 pending postings made since the last flush; the
@@ -6821,6 +6842,7 @@ impl Connection {
                     ));
                 }
                 self.backend.writer()?.rollback();
+                self.abort_write_blobs();
                 // Cross-database transaction: roll back the temp + attached
                 // databases too, discarding their staged changes.
                 self.rollback_attached()?;
@@ -7330,7 +7352,7 @@ impl Connection {
             | Statement::RollbackTo(_) => unreachable!(),
         };
 
-        if !self.in_tx && self.open_savepoints == 0 {
+        if self.autocommit_due() {
             // Autocommit: this statement is its own transaction. Fire the commit
             // hook when it wrote changes; a veto converts the implicit commit into
             // a rollback (the statement's changes are discarded).
@@ -7436,7 +7458,7 @@ impl Connection {
                 self.changes.set(affected as i64);
                 self.total_changes
                     .set(self.total_changes.get() + affected as i64);
-                if !self.in_tx && self.open_savepoints == 0 {
+                if self.autocommit_due() {
                     // Autocommit write: fire the commit hook (a veto rolls the
                     // statement's changes back instead of committing).
                     if self.backend.writer()?.resident_dirty_pages() > 0 && self.fire_commit_hook()
@@ -7471,7 +7493,7 @@ impl Connection {
                     // `OR FAIL`: keep what was changed before the failure.
                     let _ = self.backend.writer()?.release_savepoint(SP);
                     let _ = self.release_attached(SP);
-                    if !self.in_tx && self.open_savepoints == 0 {
+                    if self.autocommit_due() {
                         self.backend.writer()?.commit()?;
                         self.schema = Schema::read(self.backend.source())?;
                     }
@@ -7481,7 +7503,7 @@ impl Connection {
                     let _ = self.backend.writer()?.release_savepoint(SP);
                     let _ = self.rollback_to_attached(SP);
                     let _ = self.release_attached(SP);
-                    if !self.in_tx && self.open_savepoints == 0 {
+                    if self.autocommit_due() {
                         // Outside a transaction the rolled-back statement leaves
                         // nothing to commit; drop any other staged state too.
                         self.backend.writer()?.rollback();

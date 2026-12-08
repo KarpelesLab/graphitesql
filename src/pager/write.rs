@@ -127,6 +127,22 @@ impl CheckpointMode {
     }
 }
 
+/// Another connection's uncommitted pages, as seen through a shared page
+/// cache (SQLite's shared-cache mode, where every connection reads the one
+/// `BtShared` pager — dirty pages included). Installed with
+/// [`WritePager::set_shared_view`]; consulted on the read path after this
+/// pager's own staged pages and before the file.
+pub trait SharedPageView {
+    /// The uncommitted image of page `number`, if another connection holds one.
+    fn page(&self, number: u32) -> Option<Rc<Vec<u8>>>;
+    /// The other connection's uncommitted page count, while it has one.
+    fn page_count(&self) -> Option<u32>;
+}
+
+/// Staged page images by page number, shared without copying (see
+/// [`WritePager::staged_pages`]).
+pub type StagedPages = Vec<(u32, Rc<Vec<u8>>)>;
+
 /// A writable pager over a database file, with an optional journal file.
 pub struct WritePager {
     file: Box<dyn File>,
@@ -220,6 +236,9 @@ pub struct WritePager {
     /// this field (it clears the cache on lock transitions instead). A `Cell`
     /// because the read path runs through `&self`.
     read_cache_token: Cell<Option<u32>>,
+    /// Shared-cache mode: the page cache's uncommitted pages of the connection
+    /// holding the write transaction (see [`SharedPageView`]). `None` otherwise.
+    shared_view: Option<Rc<dyn SharedPageView>>,
 }
 
 /// A snapshot of the pager's staged state captured by `SAVEPOINT`.
@@ -356,6 +375,7 @@ impl WritePager {
             secure_delete: false,
             read_cache: RefCell::new(PageCache::new(pcache::DEFAULT_CACHE_SIZE, page_size)),
             read_cache_token: Cell::new(None),
+            shared_view: None,
         })
     }
 
@@ -448,6 +468,7 @@ impl WritePager {
                 page_size as usize,
             )),
             read_cache_token: Cell::new(None),
+            shared_view: None,
         };
         // Page 1: db header (0..100) + an empty table-leaf b-tree at offset 100.
         let mut page1 = vec![0u8; page_size as usize];
@@ -536,10 +557,31 @@ impl WritePager {
         self.secure_delete
     }
 
+    /// Install (or remove) the shared-cache view of another connection's
+    /// uncommitted pages (see [`SharedPageView`]).
+    pub fn set_shared_view(&mut self, view: Option<Rc<dyn SharedPageView>>) {
+        self.shared_view = view;
+    }
+
+    /// This pager's staged (uncommitted) pages and logical page count, shared
+    /// without copying — what a shared page cache exposes to the other
+    /// connections on it.
+    pub fn staged_pages(&self) -> (StagedPages, u32) {
+        let pages = self
+            .overlay
+            .iter()
+            .map(|(n, p)| (*n, Rc::clone(p)))
+            .collect();
+        (pages, self.page_count.get())
+    }
+
     /// [`read_page`](Self::read_page), sharing the buffer when possible.
     fn read_page_rc(&self, number: u32) -> Result<Rc<Vec<u8>>> {
         if let Some(bytes) = self.overlay.get(&number) {
             return Ok(Rc::clone(bytes));
+        }
+        if let Some(bytes) = self.shared_view.as_ref().and_then(|v| v.page(number)) {
+            return Ok(bytes);
         }
         // In WAL mode, the newest committed version of a page (up to this
         // connection's pinned snapshot) may live in the shared wal-index; any page
@@ -2821,6 +2863,11 @@ impl PageSource for WritePager {
         // While a write transaction is staged (overlay non-empty) the logical
         // count is authoritative — the writer is mid-transaction over its own
         // pages. Outside WAL, the logical count as before.
+        if self.overlay.is_empty()
+            && let Some(n) = self.shared_view.as_ref().and_then(|v| v.page_count())
+        {
+            return n;
+        }
         match &self.wal {
             Some(w) if self.overlay.is_empty() => w.db_size.get(),
             _ => self.page_count.get(),

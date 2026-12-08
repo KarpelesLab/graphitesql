@@ -1050,6 +1050,42 @@ int main(void) {
     sqlite3_close(b);
   }
 
+  /* Issue #29: extended result codes and blob transaction semantics. */
+  {
+    sqlite3 *m = NULL;
+    sqlite3_open(":memory:", &m);
+    sqlite3_exec(m, "CREATE TABLE u(a UNIQUE, b NOT NULL, c CHECK(c > 0), d BLOB);"
+                    "INSERT INTO u VALUES(1, 1, 1, x'0102');", NULL, NULL, NULL);
+    rc = sqlite3_exec(m, "INSERT INTO u VALUES(1, 1, 1, NULL)", NULL, NULL, NULL);
+    CHECK("unique -> CONSTRAINT", rc == SQLITE_CONSTRAINT &&
+          sqlite3_extended_errcode(m) == SQLITE_CONSTRAINT_UNIQUE &&
+          sqlite3_errcode(m) == SQLITE_CONSTRAINT);
+    CHECK("unique errmsg", strcmp(sqlite3_errmsg(m), "UNIQUE constraint failed: u.a") == 0);
+    sqlite3_exec(m, "INSERT INTO u VALUES(2, NULL, 1, NULL)", NULL, NULL, NULL);
+    CHECK("not null ext", sqlite3_extended_errcode(m) == SQLITE_CONSTRAINT_NOTNULL);
+    sqlite3_exec(m, "INSERT INTO u VALUES(3, 1, 0, NULL)", NULL, NULL, NULL);
+    CHECK("check ext", sqlite3_extended_errcode(m) == SQLITE_CONSTRAINT_CHECK);
+    sqlite3_exec(m, "SELECT 1 LIMIT 'x'", NULL, NULL, NULL);
+    CHECK("mismatch ext", sqlite3_extended_errcode(m) == SQLITE_MISMATCH);
+    CHECK("errstr extended", strcmp(sqlite3_errstr(SQLITE_CONSTRAINT_UNIQUE), "constraint failed") == 0 &&
+          strcmp(sqlite3_errstr(SQLITE_ABORT_ROLLBACK), "abort due to ROLLBACK") == 0 &&
+          strcmp(sqlite3_errstr(SQLITE_BUSY), "database is locked") == 0);
+    /* A writable blob holds the transaction: COMMIT is refused (BUSY),
+       ROLLBACK aborts the handle (SQLITE_ABORT_ROLLBACK). */
+    sqlite3_blob *bl = NULL;
+    CHECK("blob open rw", sqlite3_blob_open(m, NULL, "u", "d", 1, 1, &bl) == SQLITE_OK);
+    sqlite3_exec(m, "BEGIN", NULL, NULL, NULL);
+    CHECK("commit with blob -> BUSY",
+          sqlite3_exec(m, "COMMIT", NULL, NULL, NULL) == SQLITE_BUSY &&
+          strcmp(sqlite3_errmsg(m), "cannot commit transaction - SQL statements in progress") == 0);
+    sqlite3_exec(m, "ROLLBACK", NULL, NULL, NULL);
+    char one[1];
+    CHECK("blob after rollback -> ABORT", sqlite3_blob_read(bl, one, 1, 0) == SQLITE_ABORT &&
+          sqlite3_extended_errcode(m) == SQLITE_ABORT_ROLLBACK);
+    CHECK("blob close", sqlite3_blob_close(bl) == SQLITE_OK);
+    sqlite3_close(m);
+  }
+
   sqlite3_close(db);
 
   printf(failures ? "\n%d FAILURE(S)\n" : "\nALL PASS\n", failures);
