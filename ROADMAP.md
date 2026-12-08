@@ -76,6 +76,40 @@ route to it as their codegen lands and passes the parity gates
 results vs `sqlite3` and integrity_check). Once every statement runs on it, the
 tree-walker and the custom-op VM in `src/exec` are deleted.
 
+**VM port status (2026-12-09).** Opt-in via `Connection::set_use_vm(true)` /
+`GRAPHITESQL_VM=1`; anything the VM declines (`Error::Unsupported`) still runs on
+the legacy engine (`src/exec/vm_route.rs`). Ported to SQLite's VDBE programs:
+
+- SELECT: expressions/functions, ORDER BY/LIMIT/DISTINCT, compounds, aggregates
+  (GROUP BY/HAVING, min/max optimisation), window functions (every frame type and
+  EXCLUDE), subqueries/views/CTEs (co-routines, flattening, recursive CTEs,
+  IN/EXISTS/scalar), the N-way join planner (LEFT/RIGHT/FULL, automatic indexes,
+  LIKE/OR/IN, stat1 costs) and EXPLAIN QUERY PLAN.
+- DML: INSERT (multi-row, conflict modes, UPSERT), UPDATE (incl. `FROM` and
+  row-value `SET`), DELETE, RETURNING,
+  generated columns, partial/expression indexes, WITHOUT ROWID, AUTOINCREMENT,
+  triggers (OP_Program) and foreign keys.
+- DDL/control: CREATE/DROP TABLE/INDEX/VIEW/TRIGGER, CREATE TABLE AS SELECT,
+  ALTER TABLE (ADD/RENAME/DROP COLUMN, RENAME TO, with the `sqlite_rename_*`
+  functions over parser token positions), REINDEX, VACUUM [INTO], ATTACH/DETACH, transactions and
+  savepoints, ANALYZE (stat1), auto-vacuum root-page moves on DROP, and pragma.c
+  (introspection pragmas, `integrity_check`/`quick_check`, `foreign_key_check`,
+  header and connection-setting pragmas).
+- Planner: partial and expression indexes, WITHOUT ROWID scans/seeks, vector
+  `IN (SELECT)` index loops, IN-subroutine reuse.
+- Runtime: prepared programs, C API row-at-a-time stepping, schema reload,
+  shared-cache table locks (OP_TableLock), the pre-update hook (sessions).
+- The whole test suite passes with `GRAPHITESQL_VM=1`.
+
+Still legacy-only (the next steps): a few SELECT shapes (subquery push-down
+and materialisation variants, vector `(a,b) = (SELECT …)` in WHERE),
+UPDATE … FROM over a join, GROUP BY over an expression index, ALTER on virtual
+tables / attached or temp schemas, `compile_options`/`collation_list`/
+`max_page_count`, and transaction control on shared-cache connections. Then:
+VM performance at or above SQLite on speedtest1 (about 1.15x of sqlite's time
+as of 2026-12-09, from 1.96x), VM on by default, and deletion of the legacy
+executor.
+
 Why a VDBE and not a tree-walker (the original rationale, unchanged): SQLite's
 observable semantics — evaluation order, type coercion, `NULL` handling, which
 rows a query returns and in what order, authorizer/collation/user-function call
