@@ -162,9 +162,9 @@ pub fn expr_commute(p: &Parse, e: &mut Expr) -> Result<()> {
     Ok(())
 }
 
-/// `exprMightBeIndexed` (expression indexes are not in the VM schema):
-/// the cursor and column of a plain column reference.
-fn expr_might_be_indexed(e: &Expr, op: u8) -> Option<(i32, i32)> {
+/// `exprMightBeIndexed`: the cursor and column of a column reference, or
+/// `(cursor, XN_EXPR)` when `e` is the key expression of an index.
+fn expr_might_be_indexed(p: &Parse, src: &SrcList, e: &Expr, op: u8) -> Option<(i32, i32)> {
     let mut e = e;
     if e.op == TK_VECTOR
         && (TK_GT..=TK_GE).contains(&op)
@@ -173,10 +173,33 @@ fn expr_might_be_indexed(e: &Expr, op: u8) -> Option<(i32, i32)> {
         e = &l.a[0].p_expr;
     }
     if e.op == TK_COLUMN {
-        Some((e.i_table, e.i_column as i32))
-    } else {
-        None
+        return Some((e.i_table, e.i_column as i32));
     }
+    // exprMightBeIndexed2: the first FROM term with an index on `e`.
+    for item in &src.a {
+        let Some(tab) = &item.p_tab else { continue };
+        for ix in &tab.p_index {
+            if ix.a_col_expr.is_empty() {
+                continue;
+            }
+            let Some(x) = index_exprs(p, ix) else {
+                continue;
+            };
+            for (i, &c) in ix.ai_column[..ix.n_key_col as usize].iter().enumerate() {
+                if c != XN_EXPR {
+                    continue;
+                }
+                if let Some(Some(c)) = x.a_col_expr.get(i)
+                    && super::where_::sqlite3_expr_compare_skip(Some(e), Some(c), item.i_cursor)
+                        == 0
+                    && !sqlite3_expr_is_constant(c)
+                {
+                    return Some((item.i_cursor, XN_EXPR as i32));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// `sqlite3ExprCollSeqMatch`.
@@ -301,10 +324,10 @@ pub fn expr_analyze(
             {
                 left = &l.a[(t.i_field - 1) as usize].p_expr;
             }
-            let left_cc = expr_might_be_indexed(left, op);
+            let left_cc = expr_might_be_indexed(p, cx.src, left, op);
             let right_cc = right
-                .filter(|r| !r.has(EP_FixedCol))
-                .and_then(|r| expr_might_be_indexed(r, op));
+                .and_then(|r| expr_might_be_indexed(p, cx.src, r, op))
+                .filter(|_| !right.is_some_and(|r| r.has(EP_FixedCol)));
             if let Some((c, col)) = left_cc {
                 t.left_cursor = c;
                 t.left_column = col;
@@ -420,11 +443,19 @@ pub fn expr_analyze(
     } else if e.op == TK_IN
         && wc.a[idx_term].i_field == 0
         && e.left().op == TK_VECTOR
-        && e.x_select.is_some()
+        && e.x_select.as_ref().is_some_and(|s| {
+            (s.p_prior.is_none() || s.sel_flags & SF_Values != 0) && s.p_win.is_empty()
+        })
         && wc.op == TK_AND
     {
-        // Vector IN (SELECT ...): needs subqueries.
-        return Err(Error::Unsupported("vm: vector IN terms"));
+        // One virtual term per field of the vector IN, each sharing the
+        // term's expression (the parent stands in for C's `pExpr` pointer).
+        for i in 0..sqlite3_expr_vector_size(e.left()) {
+            let i_new = where_clause_insert(wc, cx.n_uid, e.clone(), TERM_VIRTUAL | TERM_SLICE);
+            wc.a[i_new].i_field = i + 1;
+            expr_analyze(p, cx, wc, i_new)?;
+            mark_term_as_child(wc, i_new, idx_term);
+        }
     }
     wc.a[idx_term].prereq_right |= extra_right;
     Ok(())

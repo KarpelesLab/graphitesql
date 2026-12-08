@@ -167,22 +167,17 @@ fn without_rowid_seek_serves_order() {
     }
 }
 
-/// A seek served by a *secondary* index is not elided: the walk is not the PK's
-/// clustered order this slice models, so the sorter is kept (rows still right).
+/// A seek served by a *secondary* index: its entries carry the PRIMARY KEY
+/// columns after the indexed ones, so `WHERE y=2` walks `iy` in `x` order and
+/// SQLite elides the sorter; the VM planner matches.
 #[test]
-fn without_rowid_seek_declines_non_pk_order() {
+fn without_rowid_seek_on_secondary_index_order() {
     if !have_sqlite() {
         return;
     }
-    // Secondary index on `y`: `WHERE y=2` seeks `iy`, walking `y`'s order, not
-    // the PK's — graphite keeps the sorter for `ORDER BY x`.
     let sec = "CREATE TABLE w(x,y,z, PRIMARY KEY(x,y)) WITHOUT ROWID; \
         CREATE INDEX iy ON w(y); INSERT INTO w VALUES(2,1,9),(1,2,8),(3,2,7);";
-    assert!(g_eqp(sec, "SELECT * FROM w WHERE y=2 ORDER BY x").contains("ORDER BY"));
-    assert_eq!(
-        g_rows(sec, "SELECT * FROM w WHERE y=2 ORDER BY x"),
-        sqlite_rows(sec, "SELECT * FROM w WHERE y=2 ORDER BY x")
-    );
+    check(sec, "SELECT * FROM w WHERE y=2 ORDER BY x");
 }
 
 /// A `DESC` PRIMARY KEY now orders the clustered b-tree descending (byte-compat

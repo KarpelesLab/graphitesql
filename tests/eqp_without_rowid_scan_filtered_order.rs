@@ -173,14 +173,9 @@ fn without_rowid_filtered_scan_declines() {
     if !have_sqlite() {
         return;
     }
-    // The index's leading column `q` is constrained — graphite seeks the index
-    // and keeps the sorter (the index-vs-scan choice is a separate, pre-existing
-    // divergence; the point here is graphite does not wrongly elide).
-    assert!(g_eqp(INDEXED, "SELECT * FROM w WHERE q>2 ORDER BY x, y").contains("ORDER BY"));
-    assert_eq!(
-        g_rows(INDEXED, "SELECT * FROM w WHERE q>2 ORDER BY x, y"),
-        sqlite_rows(INDEXED, "SELECT * FROM w WHERE q>2 ORDER BY x, y")
-    );
+    // The index's leading column `q` is constrained, but SQLite prefers the
+    // PK-ordered scan that elides the sorter; the VM planner agrees.
+    check(INDEXED, "SELECT * FROM w WHERE q>2 ORDER BY x, y");
     // An internal pinned-column skip: `y` (pinned) sits between `x` and `z` in
     // the ORDER BY, so SQLite keeps a partial "LAST TERM" sorter graphite does
     // not model — graphite keeps its full sorter, rows still correct.

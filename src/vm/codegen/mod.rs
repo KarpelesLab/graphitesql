@@ -118,6 +118,9 @@ pub struct Parse {
     /// DDL area: the statement text and connection facts the DDL compilers
     /// read (`sNameToken`, `u1.cr`, `db->flags`, …).
     pub ddl: ddl::DdlParse,
+    /// Planner package 2: `pIdxEpr`, `pIdxPartExpr` and the resolved
+    /// expressions of the partial / expression indexes being planned.
+    pub wh: crate::vm::planner::WhereParse,
 }
 
 impl Parse {
@@ -152,6 +155,7 @@ impl Parse {
             trig: trigger::TriggerParse::default(),
             nested: 0,
             ddl: ddl::DdlParse::default(),
+            wh: crate::vm::planner::WhereParse::default(),
         };
         p.vars.schema = Some(p.schema.clone());
         p.v.add_op2(OP_Init, 0, 1);

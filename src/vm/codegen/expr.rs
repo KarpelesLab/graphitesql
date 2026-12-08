@@ -745,6 +745,13 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
             p.v.add_op2(OP_Null, 0, target);
             return Ok(target);
         };
+        // Planner package 2: an indexed expression read from its index.
+        if !p.wh.p_idx_epr.is_empty()
+            && !x.has(EP_Leaf)
+            && let Some(r) = crate::vm::planner::sqlite3_indexed_expr_lookup(p, x, target)?
+        {
+            return Ok(r);
+        }
         let mut reg_free1 = 0;
         let mut reg_free2 = 0;
         let mut in_reg = target;
@@ -757,6 +764,12 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
                 if i_tab < 0 {
                     // iSelfTab (DML package 2: generated columns).
                     return super::generated::code_self_tab_column(p, x, target);
+                }
+                // Planner package 2: a column fixed by a partial index.
+                if !p.wh.p_idx_part_expr.is_empty()
+                    && let Some(r) = crate::vm::planner::expr_partidx_expr_lookup(p, x, target)?
+                {
+                    return Ok(r);
                 }
                 let tab = x.y_tab.clone().expect("column has table");
                 return sqlite3_expr_code_get_column(

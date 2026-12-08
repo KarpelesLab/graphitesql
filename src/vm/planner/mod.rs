@@ -17,10 +17,16 @@
 //! This file holds the shared structures, `sqlite3WhereBegin` and
 //! `sqlite3WhereEnd`.
 //!
-//! Not ported yet (the statement falls back with `Unsupported`): IN
-//! operators driving an index, the multi-index OR optimization
-//! (`WHERE_MULTI_OR` coding), skip-scan coding, LIKE ranges, RIGHT/FULL
-//! JOIN, virtual tables, STAT4.
+//! Partial indexes (`whereUsablePartialIndex`, `wherePartIdxExpr`),
+//! indexes on expressions (`Parse.pIdxEpr`, `whereIndexExprTrans` via
+//! `sqlite3IndexedExprLookup`) and WITHOUT ROWID tables are planned and
+//! coded as in where.c.
+//!
+//! Not ported yet (the statement falls back with `Unsupported`): vector
+//! comparisons against a sub-select (`(a,b) = (SELECT ...)`, which needs
+//! `TK_SELECT_COLUMN`) and vector rowid ranges, virtual tables, STAT4, GROUP BY over an expression index
+//! (select.c's `optimizeAggregateUseOfIndexedExpr`) and indexes on VIRTUAL
+//! generated columns.
 
 pub mod explain;
 pub mod where_;
@@ -514,9 +520,6 @@ pub struct WhereInfo {
     pub levels: Vec<WhereLevel>,
     /// The next unused [`TermRef`].
     pub n_uid: u32,
-    /// Terms of `wc` whose `IN (...)` list `codeINTerm` materialized in a
-    /// subroutine (`EP_Subrtn` on the term's expression).
-    pub in_rhs_subrtn: Vec<usize>,
 }
 
 impl WhereInfo {
@@ -686,9 +689,12 @@ pub fn sqlite3_where_begin(
     } else {
         for item in &p_tab_list.a {
             w.mask_set.create_mask(item.i_cursor);
-            if item.p_tab.is_none() {
+            let Some(tab) = &item.p_tab else {
                 return Err(Error::Unsupported("vm: FROM term without a table"));
-            }
+            };
+            // The key expressions and WHERE clauses of partial and
+            // expression indexes, for exprAnalyze and the loop builder.
+            load_index_exprs(p, tab)?;
         }
     }
 
@@ -729,7 +735,7 @@ pub fn sqlite3_where_begin(
 
     // Construct the WhereLoop objects.
     if n_tab_list != 1 || !where_::where_short_cut(p, &mut w)? {
-        where_::where_loop_add_all(p, &mut w)?;
+        where_::where_loop_add_all(p, &mut w, p_select)?;
         where_::where_path_solver(p, &mut w, 0)?;
         if w.p_order_by.is_some() {
             where_::where_interstage_heuristic(&mut w);
@@ -771,7 +777,11 @@ pub fn sqlite3_where_begin(
             } else {
                 ONEPASS_MULTI
             };
-            if ws & WHERE_IDX_ONLY != 0 {
+            let has_rowid = p_tab_list.a[0]
+                .p_tab
+                .as_ref()
+                .is_some_and(|t| t.has_rowid());
+            if has_rowid && ws & WHERE_IDX_ONLY != 0 {
                 if wctrl_flags & WHERE_ONEPASS_MULTIROW != 0 {
                     b_fordelete = OPFLAG_FORDELETE;
                 }
@@ -781,6 +791,7 @@ pub fn sqlite3_where_begin(
     }
 
     // Open all tables and indexes.
+    let n_idx_epr0 = p.wh.p_idx_epr.len();
     for ii in 0..n_tab_list {
         let i_from = w.levels[ii].i_from as usize;
         let item = &p_tab_list.a[i_from];
@@ -837,7 +848,12 @@ pub fn sqlite3_where_begin(
             let ix = w.levels[ii].w_loop.p_index.clone().expect("indexed loop");
             let mut op = OP_OpenRead;
             let i_index_cur;
-            if w.e_one_pass != ONEPASS_OFF {
+            if !tab.has_rowid() && ix.is_primary_key() && wctrl_flags & WHERE_OR_SUBCLAUSE != 0 {
+                // One term of an OR-optimization using the PRIMARY KEY of a
+                // WITHOUT ROWID table: no separate index cursor.
+                i_index_cur = w.levels[ii].i_tab_cur;
+                op = 0;
+            } else if w.e_one_pass != ONEPASS_OFF {
                 let pos = tab
                     .p_index
                     .iter()
@@ -852,20 +868,28 @@ pub fn sqlite3_where_begin(
             } else {
                 i_index_cur = p.n_tab;
                 p.n_tab += 1;
+                if ix.b_has_expr {
+                    where_::where_add_indexed_expr(p, &ix, &tab, i_index_cur, item)?;
+                }
+                if ix.p_part_idx_where.is_some() && item.jointype & JT_RIGHT == 0 {
+                    where_::where_part_idx_expr(p, &ix, &tab, i_index_cur, item)?;
+                }
             }
             w.levels[ii].i_idx_cur = i_index_cur;
-            p.v.add_op3(op, i_index_cur, ix.tnum as i32, i_db);
-            sqlite3_vdbe_set_p4_key_info(p, &ix)?;
-            if lp_flags & WHERE_CONSTRAINT != 0
-                && lp_flags & (WHERE_COLUMN_RANGE | WHERE_SKIPSCAN) == 0
-                && lp_flags & WHERE_BIGNULL_SORT == 0
-                && lp_flags & WHERE_IN_SEEKSCAN == 0
-                && w.wctrl_flags & WHERE_ORDERBY_MIN == 0
-                && w.e_distinct != WHERE_DISTINCT_ORDERED
-            {
-                p.v.change_p5(OPFLAG_SEEKEQ);
+            if op != 0 {
+                p.v.add_op3(op, i_index_cur, ix.tnum as i32, i_db);
+                sqlite3_vdbe_set_p4_key_info(p, &ix)?;
+                if lp_flags & WHERE_CONSTRAINT != 0
+                    && lp_flags & (WHERE_COLUMN_RANGE | WHERE_SKIPSCAN) == 0
+                    && lp_flags & WHERE_BIGNULL_SORT == 0
+                    && lp_flags & WHERE_IN_SEEKSCAN == 0
+                    && w.wctrl_flags & WHERE_ORDERBY_MIN == 0
+                    && w.e_distinct != WHERE_DISTINCT_ORDERED
+                {
+                    p.v.change_p5(OPFLAG_SEEKEQ);
+                }
+                p.v.comment(ix.name.clone());
             }
-            p.v.comment(ix.name.clone());
         }
         if i_db >= 0 {
             p.code_verify_schema(i_db);
@@ -880,23 +904,34 @@ pub fn sqlite3_where_begin(
             p.n_mem += 1;
             rj.reg_return = p.n_mem;
             p.v.add_op2(OP_Null, 0, rj.reg_return);
-            if !tab.has_rowid() {
-                return Err(Error::Unsupported("vm: WITHOUT ROWID"));
+            let b_bloomable = if tab.has_rowid() {
+                let addr = p.v.add_op2(OP_OpenEphemeral, rj.i_match, 1);
+                let mut ki = KeyInfo::alloc(1, 0);
+                ki.a_coll[0] = None;
+                ki.a_sort_flags[0] = 0;
+                p.v.change_p4(addr, P4::KeyInfo(Rc::new(ki)));
+                true
+            } else {
+                let pk = tab.pk_index().expect("WITHOUT ROWID PRIMARY KEY").clone();
+                p.v.add_op2(OP_OpenEphemeral, rj.i_match, pk.n_key_col as i32);
+                sqlite3_vdbe_set_p4_key_info(p, &pk)?;
+                where_::index_bloomable(&pk, pk.n_key_col as usize)
+            };
+            if b_bloomable {
+                p.n_mem += 1;
+                rj.reg_bloom = p.n_mem;
+                p.v.add_op2(OP_Blob, 65536, rj.reg_bloom);
             }
-            let addr = p.v.add_op2(OP_OpenEphemeral, rj.i_match, 1);
-            let mut ki = KeyInfo::alloc(1, 0);
-            ki.a_coll[0] = None;
-            ki.a_sort_flags[0] = 0;
-            p.v.change_p4(addr, P4::KeyInfo(Rc::new(ki)));
-            p.n_mem += 1;
-            rj.reg_bloom = p.n_mem;
-            p.v.add_op2(OP_Blob, 65536, rj.reg_bloom);
             w.levels[ii].w_loop.ws_flags &= !WHERE_IDX_ONLY;
             // RIGHT JOIN output order needs an actual sort.
             w.n_ob_sat = 0;
             w.e_distinct = WHERE_DISTINCT_UNORDERED;
             w.levels[ii].p_rj = Some(rj);
         }
+    }
+    if p.wh.p_idx_epr.len() > n_idx_epr0 && p_select.is_some_and(|s| s.p_group_by.is_some()) {
+        // optimizeAggregateUseOfIndexedExpr (select.c) is not ported.
+        return Err(Error::Unsupported("vm: GROUP BY over an expression index"));
     }
     w.i_top = p.v.current_addr();
 
@@ -1128,6 +1163,15 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
         } else {
             w.i_end_where
         };
+        if idx.b_has_expr {
+            disable_indexed_exprs(p, level.i_idx_cur);
+        }
+        let pk = if tab.has_rowid() {
+            None
+        } else {
+            tab.pk_index().cloned()
+        };
+        let mut rewrite_explain = false;
         let mut k = level.addr_body + 1;
         while k < last {
             let op = p.v.get_op(k);
@@ -1136,7 +1180,11 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
                 continue;
             }
             if op.opcode == OP_Column || op.opcode == OP_Offset {
-                let x = idx.table_column_to_index(op.p2 as i16);
+                let x = match &pk {
+                    Some(pk) => pk.ai_column[op.p2 as usize],
+                    None => tab.storage_column_to_table(op.p2 as i16),
+                };
+                let x = idx.table_column_to_index(x);
                 if x >= 0 {
                     op.p2 = x;
                     op.p1 = level.i_idx_cur;
@@ -1146,13 +1194,23 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
                         p.error_msg(msg.clone());
                         return Err(Error::Error(msg));
                     }
+                    // Not a covering index after all: rewrite the plan line.
                     lp.ws_flags &= !WHERE_EXPRIDX;
+                    rewrite_explain = true;
                 }
             } else if op.opcode == OP_Rowid {
                 op.p1 = level.i_idx_cur;
                 op.opcode = OP_IdxRowid;
             } else if op.opcode == OP_IfNullRow {
                 op.p1 = level.i_idx_cur;
+            }
+        }
+        if rewrite_explain && p.explain == 2 {
+            // sqlite3WhereAddExplainText on the loop's OP_Explain.
+            let addr = w.levels[i_lvl].addr_body - 1;
+            if p.v.get_op(addr).opcode == OP_Explain {
+                let z = wherecode::where_explain_text(&w, i_lvl, w.wctrl_flags);
+                p.v.change_p4(addr, P4::Dynamic(z.into_bytes()));
             }
         }
     }
@@ -1190,4 +1248,203 @@ pub fn translate_column_to_copy(
     }
 }
 
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
+
+// ---------------------------------------------------------------------
+// Partial and expression indexes: `Parse.pIdxEpr`, `Parse.pIdxPartExpr`.
+// ---------------------------------------------------------------------
+
+/// One entry of `Parse.pIdxEpr` or `Parse.pIdxPartExpr` (`struct
+/// IndexedExpr`).
+#[derive(Debug, Clone)]
+pub struct IndexedExpr {
+    /// `pExpr`: the indexed expression (`pIdxEpr`) or the constant that
+    /// replaces a column (`pIdxPartExpr`).
+    pub p_expr: Expr,
+    /// `iDataCur`: the table cursor (-1 once disabled).
+    pub i_data_cur: i32,
+    /// `iIdxCur`: the index cursor.
+    pub i_idx_cur: i32,
+    /// `iIdxCol`: the index column (`pIdxEpr`) or the table column
+    /// (`pIdxPartExpr`).
+    pub i_idx_col: i32,
+    /// `bMaybeNullRow`: the index may be on the NULL row of an outer join.
+    pub b_maybe_null_row: bool,
+    /// `aff`.
+    pub aff: u8,
+    /// `zIdxName`.
+    pub z_idx_name: String,
+}
+
+/// The key expressions (`aColExpr`) and the WHERE clause (`pPartIdxWhere`)
+/// of an index, resolved against its table as `sqlite3ResolveSelfReference`
+/// does (column references carry `iTable == -1`).
+#[derive(Debug, Default)]
+pub struct IndexExprs {
+    /// `aColExpr->a[i].pExpr` for each `XN_EXPR` column (else `None`).
+    pub a_col_expr: Vec<Option<Expr>>,
+    /// `pPartIdxWhere`.
+    pub p_part_idx_where: Option<Expr>,
+}
+
+/// The planner's part of `Parse` (planner package 2).
+#[derive(Debug, Default)]
+pub struct WhereParse {
+    /// `pIdxEpr` (the list head is the last element).
+    pub p_idx_epr: Vec<IndexedExpr>,
+    /// `pIdxPartExpr` (the list head is the last element).
+    pub p_idx_part_expr: Vec<IndexedExpr>,
+    /// The resolved expressions of the partial and expression indexes of
+    /// the tables being planned (keyed by the index object).
+    pub idx_exprs: Vec<(Rc<Index>, Rc<IndexExprs>)>,
+}
+
+/// The resolved expressions of index `ix`, when it is a partial or an
+/// expression index whose table [`load_index_exprs`] has seen.
+pub fn index_exprs(p: &Parse, ix: &Index) -> Option<Rc<IndexExprs>> {
+    p.wh.idx_exprs
+        .iter()
+        .find(|(i, _)| core::ptr::eq(&**i, ix))
+        .map(|(_, x)| x.clone())
+}
+
+/// Resolve the key expressions and WHERE clauses of the partial and
+/// expression indexes of `tab` (done once per statement).
+pub fn load_index_exprs(p: &mut Parse, tab: &Table) -> Result<()> {
+    use crate::vm::codegen::delete::index_self_expr;
+    use crate::vm::codegen::resolve::{NC_IdxExpr, NC_PartIdx};
+    for ix in &tab.p_index {
+        if ix.a_col_expr.is_empty() && ix.p_part_idx_where.is_none() {
+            continue;
+        }
+        if p.wh.idx_exprs.iter().any(|(i, _)| Rc::ptr_eq(i, ix)) {
+            continue;
+        }
+        let mut x = IndexExprs::default();
+        for (j, &c) in ix.ai_column.iter().enumerate() {
+            let e = match ix.a_col_expr.get(j) {
+                Some(Some(ae)) if c == XN_EXPR => {
+                    Some(index_self_expr(p, tab, ae, -1, NC_IdxExpr)?)
+                }
+                _ => None,
+            };
+            x.a_col_expr.push(e);
+        }
+        if let Some(w) = &ix.p_part_idx_where {
+            x.p_part_idx_where = Some(index_self_expr(p, tab, w, -1, NC_PartIdx)?);
+        }
+        p.wh.idx_exprs.push((ix.clone(), Rc::new(x)));
+    }
+    Ok(())
+}
+
+/// `indexedExprCompare`: whether `e` differs from the indexed expression.
+fn indexed_expr_compare(ie: &IndexedExpr, e: &Expr, i_data_cur: i32) -> bool {
+    if sqlite3_expr_compare(Some(e), Some(&ie.p_expr), i_data_cur) != 0 {
+        return true;
+    }
+    let expr_aff = sqlite3_expr_affinity(e);
+    (expr_aff <= SQLITE_AFF_BLOB && ie.aff != SQLITE_AFF_BLOB)
+        || (expr_aff == SQLITE_AFF_TEXT && ie.aff != SQLITE_AFF_TEXT)
+        || (expr_aff >= SQLITE_AFF_NUMERIC && ie.aff != SQLITE_AFF_NUMERIC)
+}
+
+/// `sqlite3IndexedExprLookup`: when `e` is an indexed expression of
+/// `Parse.pIdxEpr`, read it from the index into `target`.
+pub fn sqlite3_indexed_expr_lookup(p: &mut Parse, e: &Expr, target: i32) -> Result<Option<i32>> {
+    for i in (0..p.wh.p_idx_epr.len()).rev() {
+        let ie = &p.wh.p_idx_epr[i];
+        let mut i_data_cur = ie.i_data_cur;
+        if i_data_cur < 0 {
+            continue;
+        }
+        if p.i_self_tab != 0 {
+            if ie.i_data_cur != p.i_self_tab - 1 {
+                continue;
+            }
+            i_data_cur = -1;
+        }
+        if indexed_expr_compare(ie, e, i_data_cur) {
+            continue;
+        }
+        // Never read a constant from an index (it may be coded outside the
+        // loop that uses the index).
+        if sqlite3_expr_is_constant(e) {
+            return Ok(None);
+        }
+        let ie = ie.clone();
+        let comment = alloc::format!("{} expr-column {}", ie.z_idx_name, ie.i_idx_col);
+        if ie.b_maybe_null_row {
+            // On the NULL row of an outer join, compute the expression.
+            let addr = p.v.current_addr();
+            p.v.add_op3(OP_IfNullRow, ie.i_idx_cur, addr + 3, target);
+            p.v.add_op3(OP_Column, ie.i_idx_cur, ie.i_idx_col, target);
+            p.v.comment(comment);
+            p.v.goto(0);
+            let saved = core::mem::take(&mut p.wh.p_idx_epr);
+            let r = sqlite3_expr_code(p, e, target);
+            p.wh.p_idx_epr = saved;
+            r?;
+            p.v.jump_here(addr + 2);
+        } else {
+            p.v.add_op3(OP_Column, ie.i_idx_cur, ie.i_idx_col, target);
+            p.v.comment(comment);
+        }
+        return Ok(Some(target));
+    }
+    Ok(None)
+}
+
+/// `exprPartidxExprLookup`: when column `e` is fixed to a constant by the
+/// WHERE clause of the partial index driving its loop, code that constant.
+pub fn expr_partidx_expr_lookup(p: &mut Parse, e: &Expr, i_target: i32) -> Result<Option<i32>> {
+    for i in (0..p.wh.p_idx_part_expr.len()).rev() {
+        let ie = &p.wh.p_idx_part_expr[i];
+        if e.i_column as i32 != ie.i_idx_col || e.i_table != ie.i_data_cur {
+            continue;
+        }
+        let ie = ie.clone();
+        if expr_has_function(&ie.p_expr) {
+            // sqlite3ExprCanReturnSubtype (OP_ClrSubtype) is not ported.
+            return Err(Error::Unsupported(
+                "vm: partial-index constant with a function",
+            ));
+        }
+        let mut addr = 0;
+        let ok_const_factor = p.ok_const_factor;
+        if ie.b_maybe_null_row {
+            // OP_IfNullRow can overwrite the result register: recompute.
+            addr = p.v.add_op1(OP_IfNullRow, ie.i_idx_cur);
+            p.ok_const_factor = false;
+        }
+        let ret = sqlite3_expr_code_target(p, Some(&ie.p_expr), i_target)?;
+        p.v.add_op4(OP_Affinity, ret, 1, 0, P4::Dynamic(alloc::vec![ie.aff]));
+        if addr != 0 {
+            p.ok_const_factor = ok_const_factor;
+            p.v.jump_here(addr);
+            p.v.change_p3(addr, ret);
+        }
+        return Ok(Some(ret));
+    }
+    Ok(None)
+}
+
+/// Whether `e` calls a function anywhere.
+fn expr_has_function(e: &Expr) -> bool {
+    e.op == TK_FUNCTION
+        || e.p_left.as_deref().is_some_and(expr_has_function)
+        || e.p_right.as_deref().is_some_and(expr_has_function)
+        || e.x_list
+            .as_ref()
+            .is_some_and(|l| l.a.iter().any(|it| expr_has_function(&it.p_expr)))
+}
+
+/// `disableIndexedExprs`: the loop owning index cursor `i_idx_cur` ended.
+pub fn disable_indexed_exprs(p: &mut Parse, i_idx_cur: i32) {
+    for ie in &mut p.wh.p_idx_epr {
+        if ie.i_idx_cur == i_idx_cur {
+            ie.i_data_cur = -1;
+            ie.i_idx_cur = -1;
+        }
+    }
+}

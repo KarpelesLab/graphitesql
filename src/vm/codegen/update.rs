@@ -193,14 +193,6 @@ pub fn sqlite3_update_impl(
     if p.nested == 0 {
         check_update_table(&tab)?;
     }
-    if !tab.has_rowid() {
-        // The program is ported (and matches EXPLAIN when compiled), but the
-        // VM's OP_IdxInsert compares whole records, so the new PRIMARY KEY
-        // entry would not replace the old one with the same key: keep
-        // WITHOUT ROWID updates on the legacy engine until it compares the
-        // nKeyField prefix like sqlite3BtreeInsert.
-        return Err(Error::Unsupported("vm: UPDATE of a WITHOUT ROWID table"));
-    }
     p.v.b_is_reader = false;
     // Triggers/FK area: sqlite3TriggersExist (the RETURNING trigger
     // included, also for an UPSERT's DO UPDATE). `change_names` is the
@@ -500,7 +492,9 @@ pub fn sqlite3_update_impl(
             n_key = n_pk;
             reg_key = i_pk;
         } else {
-            let aff = sqlite3_index_affinity_str(&tab, k);
+            // P4 length nPk: only the PRIMARY KEY columns' affinities.
+            let mut aff = sqlite3_index_affinity_str(&tab, k);
+            aff.truncate(n_pk as usize);
             p.v.add_op4(OP_MakeRecord, i_pk, n_pk, reg_key, P4::Dynamic(aff));
             p.v.add_op4_int(OP_IdxInsert, i_eph, reg_key, i_pk, n_pk);
         }

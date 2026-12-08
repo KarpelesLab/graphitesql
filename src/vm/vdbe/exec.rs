@@ -2354,12 +2354,45 @@ impl<'v> VdbeExec<'v> {
         if is_main {
             self.save_all_cursors(&env.main, root, i)?;
         }
-        let key = &mut self.a_mem[op.p2 as usize];
-        key.expand_blob();
+        self.a_mem[op.p2 as usize].expand_blob();
+        let (mems_before, mems_after) = self.a_mem.split_at_mut(op.p2 as usize);
+        let key = &mems_after[0];
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
         let wp = write_pager(&mut c.eph, &mut env.main)?;
         c.row.page = None;
-        let seek = (op.p5 & super::OPFLAG_USESEEKRESULT != 0).then_some(c.seek_result);
+        let mut seek = (op.p5 & super::OPFLAG_USESEEKRESULT != 0).then_some(c.seek_result);
+        // `sqlite3BtreeInsert` with `x.nMem = P4`: unless the seek result
+        // already places the cursor, seek on the P4-field prefix in
+        // registers P3.. (only the nKeyCol PRIMARY KEY columns of a WITHOUT
+        // ROWID table) and overwrite an entry with an equal prefix.
+        let n = p4_int(&op.p4);
+        let placed = matches!(seek, Some(l) if l != 0) && c.bt.e_state == CURSOR_VALID;
+        if n > 0
+            && !placed
+            && let Some(ki) = c.key_info.clone()
+        {
+            let p3 = op.p3 as usize;
+            let mems: &[Mem] = if p3 < mems_before.len() {
+                &mems_before[p3..]
+            } else {
+                &mems_after[p3 - mems_before.len()..]
+            };
+            let mut r = UnpackedRecord::new(&ki, mems, n as u16, 0);
+            let res = c.bt.index_moveto(&*wp, &mut r)?;
+            if res == 0 {
+                let mut old = core::mem::take(&mut self.rec_buf);
+                c.bt.payload_into(&*wp, &mut old)?;
+                if old != key.z {
+                    c.bt.delete_index_entry(wp, &old, &c.colls, &c.descs)?;
+                    seek = None;
+                } else {
+                    seek = Some(0);
+                }
+                self.rec_buf = old;
+            } else {
+                seek = Some(res);
+            }
+        }
         c.bt.insert_index_entry(wp, &key.z, &c.colls, &c.descs, seek, &mut self.unpacked)?;
         c.cache_status = CACHE_STALE;
         Ok(())

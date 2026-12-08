@@ -117,18 +117,22 @@ pub fn where_explain_text(w: &WhereInfo, i_level: usize, wctrl_flags: u16) -> St
     );
     if flags & (WHERE_IPK | WHERE_VIRTUALTABLE) == 0 {
         let idx = lp.p_index.as_ref().expect("index");
-        let z_fmt = if flags & WHERE_PARTIALIDX != 0 {
-            "AUTOMATIC PARTIAL COVERING INDEX".into()
+        let z_fmt = if !tab.has_rowid() && idx.is_primary_key() {
+            is_search.then(|| "PRIMARY KEY".into())
+        } else if flags & WHERE_PARTIALIDX != 0 {
+            Some("AUTOMATIC PARTIAL COVERING INDEX".into())
         } else if flags & WHERE_AUTO_INDEX != 0 {
-            "AUTOMATIC COVERING INDEX".into()
+            Some("AUTOMATIC COVERING INDEX".into())
         } else if flags & (WHERE_IDX_ONLY | WHERE_EXPRIDX) != 0 {
-            alloc::format!("COVERING INDEX {}", idx.name)
+            Some(alloc::format!("COVERING INDEX {}", idx.name))
         } else {
-            alloc::format!("INDEX {}", idx.name)
+            Some(alloc::format!("INDEX {}", idx.name))
         };
-        s.push_str(" USING ");
-        s.push_str(&z_fmt);
-        explain_index_range(&mut s, lp, tab);
+        if let Some(z_fmt) = z_fmt {
+            s.push_str(" USING ");
+            s.push_str(&z_fmt);
+            explain_index_range(&mut s, lp, tab);
+        }
     } else if flags & WHERE_IPK != 0 && flags & WHERE_CONSTRAINT != 0 {
         let z_rowid = "rowid";
         s.push_str(&alloc::format!(" USING INTEGER PRIMARY KEY ({z_rowid}"));
@@ -295,23 +299,6 @@ fn code_expr_or_vector(p: &mut Parse, e: &Expr, i_reg: i32, n_reg: i32) -> Resul
     }
 }
 
-/// A term whose `IN (...)` list was already materialized by `codeINTerm`:
-/// SQLite codes it again by reusing that subroutine (`OP_Once`, `OP_Gosub`,
-/// `OP_OpenDup` of the ephemeral table), which needs cursors sharing one
-/// ephemeral b-tree. A filter (`noop_ok`, `sqlite3ExprCodeIN`) with at most
-/// two values compares them directly (`IN_INDEX_NOOP`) and reuses nothing.
-fn check_in_rhs_reuse(w: &WhereInfo, k: usize, e: &Expr, noop_ok: bool) -> Result<()> {
-    if noop_ok && e.x_list.as_ref().is_some_and(|l| l.n_expr() <= 2) {
-        return Ok(());
-    }
-    if w.in_rhs_subrtn.contains(&k) {
-        return Err(Error::Unsupported(
-            "vm: reuse of an IN subroutine (OpenDup)",
-        ));
-    }
-    Ok(())
-}
-
 /// `codeINTerm`: set up a loop over the values of an `X IN (...)` term,
 /// leaving the current value in `i_target`.
 fn code_in_term(
@@ -331,33 +318,43 @@ fn code_in_term(
         b_rev = !b_rev;
     }
     let x = w.wc.a[k].p_expr.clone();
-    let uid = w.wc.a[k].uid;
-    // A vector IN drives several index columns from one expression; only
-    // its first column codes the loop.
-    if lp.a_l_term[..i_eq].contains(&uid) {
+    // `pLoop->aLTerm[i]->pExpr==pX`: the terms of one vector IN share
+    // their parent's expression.
+    let key = in_expr_key(&w.wc, w.wc.a[k].uid);
+    let same = |wc: &WhereClause, r: TermRef| r != TERM_NONE && in_expr_key(wc, r) == key;
+    if lp.a_l_term[..i_eq].iter().any(|&r| same(&w.wc, r)) {
         disable_term(w, i_level, k);
         return Ok(());
     }
-    // Subqueries area: a one-column IN (SELECT ...) loops over the
-    // subquery's ephemeral table (or an index found by sqlite3FindInIndex);
-    // the vector form (removeUnindexableInClauseTerms) is not ported.
-    if x.x_select
-        .as_ref()
-        .is_some_and(|s| s.p_e_list.n_expr() != 1)
-    {
-        return Err(Error::Unsupported("vm: vector IN (SELECT ...)"));
-    }
-    check_in_rhs_reuse(w, k, &x, false)?;
-    if !x.has(EP_VarSelect)
-        && p.i_self_tab == 0
-        && (x.x_select.is_some()
-            || x.x_list
-                .as_ref()
-                .is_some_and(|l| l.a.iter().all(|it| sqlite3_expr_is_constant(&it.p_expr))))
-    {
-        w.in_rhs_subrtn.push(k);
-    }
-    let (e_type, i_tab) = sqlite3_find_in_index(p, &x, IN_INDEX_LOOP, None, None)?;
+    let n_eq = lp.a_l_term[i_eq..]
+        .iter()
+        .filter(|&&r| same(&w.wc, r))
+        .count();
+    let mut ai_map: Vec<i32> = Vec::new();
+    let (e_type, i_tab) = if x.x_select.as_ref().is_none_or(|s| s.p_e_list.n_expr() == 1) {
+        let r = sqlite3_find_in_index(p, &x, IN_INDEX_LOOP, None, None)?;
+        // `x` is a copy of the term's expression: hand its EP_Subrtn state
+        // back so a later coding of the term reuses the subroutine
+        // (OP_OpenDup).
+        copy_subrtn_state(&x, &w.wc.a[k].p_expr);
+        r
+    } else {
+        let fields: Vec<usize> = lp.a_l_term[i_eq..]
+            .iter()
+            .filter(|&&r| same(&w.wc, r))
+            .map(|&r| (w.wc.a[tix(&w.wc, r)].i_field - 1) as usize)
+            .collect();
+        let x_mod = remove_unindexable_in_clause_terms(p, &x, &fields);
+        if n_eq > 1 {
+            w.levels[i_level].w_loop.ws_flags &= !WHERE_IN_SEEKSCAN;
+        }
+        let n_col = x
+            .x_select
+            .as_ref()
+            .map_or(0, |s| s.p_e_list.n_expr() as usize);
+        ai_map = alloc::vec![0; n_col];
+        sqlite3_find_in_index(p, &x_mod, IN_INDEX_LOOP, None, Some(&mut ai_map))?
+    };
     if e_type == IN_INDEX_INDEX_DESC {
         b_rev = !b_rev;
     }
@@ -371,15 +368,18 @@ fn code_in_term(
         level.w_loop.ws_flags |= WHERE_IN_EARLYOUT;
     }
     let lbl_null = p.make_label();
+    let mut i_map = 0;
     for (i, &r) in lp.a_l_term.iter().enumerate().skip(i_eq) {
-        if r != uid {
+        if !same(&w.wc, r) {
             continue;
         }
         let i_out = i_target + (i - i_eq) as i32;
         let addr_in_top = if e_type == IN_INDEX_ROWID {
             p.v.add_op2(OP_Rowid, i_tab, i_out)
         } else {
-            p.v.add_op3(OP_Column, i_tab, 0, i_out)
+            let i_col = ai_map.get(i_map).copied().unwrap_or(0);
+            i_map += 1;
+            p.v.add_op3(OP_Column, i_tab, i_col, i_out)
         };
         p.v.add_op2(OP_IsNull, i_out, lbl_null);
         let p_in = if i == i_eq {
@@ -436,6 +436,24 @@ fn code_equality_term(
     Ok(i_reg)
 }
 
+/// `sqlite3IndexAffinityStr`, with the affinity of the key expressions of
+/// an expression index.
+fn index_affinity_str(p: &Parse, tab: &Table, idx: &Index) -> Vec<u8> {
+    let mut z = sqlite3_index_affinity_str(tab, idx);
+    if !idx.a_col_expr.is_empty()
+        && let Some(x) = index_exprs(p, idx)
+    {
+        for (i, a) in z.iter_mut().enumerate() {
+            if idx.ai_column[i] == XN_EXPR
+                && let Some(Some(e)) = x.a_col_expr.get(i)
+            {
+                *a = sqlite3_expr_affinity(e).clamp(SQLITE_AFF_BLOB, SQLITE_AFF_NUMERIC);
+            }
+        }
+    }
+    z
+}
+
 /// `codeAllEqualityTerms`: returns `(regBase, zAff)`.
 fn code_all_equality_terms(
     p: &mut Parse,
@@ -454,7 +472,7 @@ fn code_all_equality_terms(
         .expect("table");
     let reg_base = p.n_mem + 1;
     p.n_mem += n_eq + n_extra_reg;
-    let mut z_aff = sqlite3_index_affinity_str(&tab, &idx);
+    let mut z_aff = index_affinity_str(p, &tab, &idx);
     if n_skip > 0 {
         let i_idx_cur = w.levels[i_level].i_idx_cur;
         p.v.add_op3(OP_Null, 0, reg_base, reg_base + n_skip - 1);
@@ -640,6 +658,24 @@ fn find_no_match_continuation(p: &mut Parse, w: &mut WhereInfo, i_level: usize) 
         }
     }
     w.levels[i_parent].addr_cont
+}
+
+/// `whereApplyPartialIndexConstraints`: `truth` (the WHERE clause of the
+/// partial index driving the loop) holds, so the terms it implies are coded.
+fn where_apply_partial_index_constraints(truth: &Expr, i_tab_cur: i32, wc: &mut WhereClause) {
+    let mut truth = truth;
+    while truth.op == TK_AND {
+        where_apply_partial_index_constraints(truth.left(), i_tab_cur, wc);
+        truth = truth.right();
+    }
+    for t in &mut wc.a {
+        if t.wt_flags & TERM_CODED != 0 {
+            continue;
+        }
+        if sqlite3_expr_compare(Some(&t.p_expr), Some(truth), i_tab_cur) == 0 {
+            t.wt_flags |= TERM_CODED;
+        }
+    }
 }
 
 /// `whereLoopIsOneRow`.
@@ -1020,7 +1056,19 @@ pub fn sqlite3_where_code_one_loop_start(
         }
         let omit_table = lp.ws_flags & WHERE_IDX_ONLY != 0
             && w.wctrl_flags & (WHERE_OR_SUBCLAUSE | WHERE_RIGHT_JOIN) == 0;
-        if !omit_table {
+        if !omit_table && !tab.has_rowid() {
+            if i_cur != i_idx_cur {
+                // Seek the PRIMARY KEY b-tree of the WITHOUT ROWID table.
+                let pk = tab.pk_index().expect("WITHOUT ROWID PRIMARY KEY").clone();
+                let n_pk = pk.n_key_col as i32;
+                let i_rowid_reg = p.get_temp_range(n_pk);
+                for (j, &c) in pk.ai_column[..n_pk as usize].iter().enumerate() {
+                    let k = idx.table_column_to_index(c);
+                    p.v.add_op3(OP_Column, i_idx_cur, k, i_rowid_reg + j as i32);
+                }
+                p.v.add_op4_int(OP_NotFound, i_cur, addr_cont, i_rowid_reg, n_pk);
+            }
+        } else if !omit_table {
             // codeDeferredSeek
             w.b_deferred_seek = true;
             p.v.add_op3(OP_DeferredSeek, i_idx_cur, 0, i_cur);
@@ -1043,8 +1091,17 @@ pub fn sqlite3_where_code_one_loop_start(
                 p.v.change_p4(a, P4::IntArray(ai[1..].to_vec()));
             }
         }
+        if w.levels[i_level].i_left_join == 0 {
+            // A partial index driving the loop makes the WHERE terms its
+            // own WHERE clause implies redundant (not for outer joins).
+            if w.levels[i_level].p_rj.is_none()
+                && let Some(part) = index_exprs(p, &idx).and_then(|x| x.p_part_idx_where.clone())
+            {
+                where_apply_partial_index_constraints(&part, i_cur, &mut w.wc);
+            }
+        }
         let n_in = w.levels[i_level].a_in_loop.len();
-        let one_row = n_in > 0 && where_loop_is_one_row(w, &lp);
+        let one_row = n_in > 0 && reg_bignull == 0 && where_loop_is_one_row(w, &lp);
         let level = &mut w.levels[i_level];
         level.op = if lp.ws_flags & WHERE_ONEROW != 0 || one_row {
             OP_Noop
@@ -1099,12 +1156,20 @@ pub fn sqlite3_where_code_one_loop_start(
         };
 
         if w.wctrl_flags & WHERE_DUPLICATES_OK == 0 {
-            if !tab.has_rowid() {
-                return Err(Error::Unsupported("vm: WITHOUT ROWID"));
+            if tab.has_rowid() {
+                p.n_mem += 1;
+                reg_rowset = p.n_mem;
+                p.v.add_op2(OP_Null, 0, reg_rowset);
+            } else {
+                let pk = tab.pk_index().expect("WITHOUT ROWID PRIMARY KEY").clone();
+                reg_rowset = p.n_tab;
+                p.n_tab += 1;
+                let a =
+                    p.v.add_op2(OP_OpenEphemeral, reg_rowset, pk.n_key_col as i32);
+                // The PRIMARY KEY set has no plan line of its own.
+                p.sq.eqp_ephemeral.push(a);
+                sqlite3_vdbe_set_p4_key_info(p, &pk)?;
             }
-            p.n_mem += 1;
-            reg_rowset = p.n_mem;
-            p.v.add_op2(OP_Null, 0, reg_rowset);
             p.n_mem += 1;
             reg_rowid = p.n_mem;
         }
@@ -1164,12 +1229,55 @@ pub fn sqlite3_where_code_one_loop_start(
                 i_cov_cur,
             )?;
             sqlite3_where_explain_one_scan(p, &sub, 0, 0);
+            // C shares the pAndExpr nodes between the sub-WHEREs, so an IN
+            // subroutine the first one codes is reused (OP_OpenDup) by the
+            // next: carry its EP_Subrtn state back from the coded terms.
+            if let Some(a) = &p_and_expr {
+                let mut conj = Vec::new();
+                and_conjuncts(a.p_right.as_deref(), &mut conj);
+                for t in &sub.wc.a {
+                    for &c in &conj {
+                        if crate::vm::codegen::expr::sqlite3_expr_compare(
+                            Some(&t.p_expr),
+                            Some(c),
+                            -1,
+                        ) == 0
+                        {
+                            copy_subrtn_state(&t.p_expr, c);
+                        }
+                    }
+                }
+            }
             let mut jmp1 = 0;
             if w.wctrl_flags & WHERE_DUPLICATES_OK == 0 {
                 let i_set = if ii == n_or - 1 { -1 } else { ii as i32 };
-                sqlite3_expr_code_get_column_of_table(p, &tab, i_cur, -1, reg_rowid)?;
-                jmp1 =
-                    p.v.add_op4_int(OP_RowSetTest, reg_rowset, 0, reg_rowid, i_set);
+                if tab.has_rowid() {
+                    sqlite3_expr_code_get_column_of_table(p, &tab, i_cur, -1, reg_rowid)?;
+                    jmp1 =
+                        p.v.add_op4_int(OP_RowSetTest, reg_rowset, 0, reg_rowid, i_set);
+                } else {
+                    let pk = tab.pk_index().expect("WITHOUT ROWID PRIMARY KEY").clone();
+                    let n_pk = pk.n_key_col as i32;
+                    // Read the PK into an array of temp registers.
+                    let r = p.get_temp_range(n_pk);
+                    for i_pk in 0..n_pk {
+                        let i_col = pk.ai_column[i_pk as usize] as i32;
+                        sqlite3_expr_code_get_column_of_table(p, &tab, i_cur, i_col, r + i_pk)?;
+                    }
+                    // Skip a key already in the temp table; record it unless
+                    // no later sub-WHERE tests for it.
+                    if i_set != 0 {
+                        jmp1 = p.v.add_op4_int(OP_Found, reg_rowset, 0, r, n_pk);
+                    }
+                    if i_set >= 0 {
+                        p.v.add_op3(OP_MakeRecord, r, n_pk, reg_rowid);
+                        p.v.add_op4_int(OP_IdxInsert, reg_rowset, reg_rowid, r, n_pk);
+                        if i_set != 0 {
+                            p.v.change_p5(OPFLAG_USESEEKRESULT);
+                        }
+                    }
+                    p.release_temp_range(r, n_pk);
+                }
             }
             p.v.add_op2(OP_Gosub, reg_return, i_loop_body);
             if jmp1 != 0 {
@@ -1185,6 +1293,11 @@ pub fn sqlite3_where_code_one_loop_start(
                         (Some(a), Some(b)) => Rc::ptr_eq(a, b) || a.name == b.name,
                         _ => false,
                     })
+                && (tab.has_rowid()
+                    || !sub_loop
+                        .p_index
+                        .as_ref()
+                        .is_some_and(|x| x.is_primary_key()))
             {
                 p_cov = sub_loop.p_index.clone();
             } else {
@@ -1267,9 +1380,9 @@ pub fn sqlite3_where_code_one_loop_start(
                     skip_like_addr = p.v.add_op1(op, (x >> 1) as i32);
                 }
             }
-            check_in_rhs_reuse(w, k, &t.p_expr, true)?;
             let e = t.p_expr.clone();
             sqlite3_expr_if_false(p, &e, addr_cont, SQLITE_JUMPIFNULL)?;
+            copy_subrtn_state(&e, &w.wc.a[k].p_expr);
             if skip_like_addr != 0 {
                 p.v.jump_here(skip_like_addr);
             }
@@ -1320,11 +1433,7 @@ pub fn sqlite3_where_code_one_loop_start(
         if a.p_expr.has(EP_Collate) {
             continue;
         }
-        if a.e_operator & WO_IN != 0 && a.p_expr.x_select.is_some() {
-            return Err(Error::Unsupported("vm: transitive IN (SELECT)"));
-        }
         // `sEAlt` is a struct copy, so it keeps the term's EP_Subrtn.
-        check_in_rhs_reuse(w, alt, &a.p_expr, true)?;
         let mut s_e_alt = a.p_expr.clone();
         s_e_alt.p_left = e_left;
         sqlite3_expr_if_false(p, &s_e_alt, addr_cont, SQLITE_JUMPIFNULL)?;
@@ -1333,10 +1442,21 @@ pub fn sqlite3_where_code_one_loop_start(
 
     // RIGHT JOIN: record that the current row has been matched.
     if let Some(rj) = w.levels[i_level].p_rj.clone() {
-        let r = p.get_temp_range(2);
-        let i_tab_cur = w.levels[i_level].i_tab_cur;
-        sqlite3_expr_code_get_column_of_table(p, &tab, i_tab_cur, -1, r + 1)?;
-        let n_pk = 1;
+        let (r, n_pk);
+        if tab.has_rowid() {
+            r = p.get_temp_range(2);
+            let i_tab_cur = w.levels[i_level].i_tab_cur;
+            sqlite3_expr_code_get_column_of_table(p, &tab, i_tab_cur, -1, r + 1)?;
+            n_pk = 1;
+        } else {
+            let pk = tab.pk_index().expect("WITHOUT ROWID PRIMARY KEY").clone();
+            n_pk = pk.n_key_col as i32;
+            r = p.get_temp_range(n_pk + 1);
+            for i_pk in 0..n_pk {
+                let i_col = pk.ai_column[i_pk as usize] as i32;
+                sqlite3_expr_code_get_column_of_table(p, &tab, i_cur, i_col, r + 1 + i_pk)?;
+            }
+        }
         let jmp1 = p.v.add_op4_int(OP_Found, rj.i_match, 0, r + 1, n_pk);
         p.v.comment(alloc::format!("match against {}", tab.name));
         p.v.add_op3(OP_MakeRecord, r + 1, n_pk, r);
@@ -1376,9 +1496,9 @@ pub fn sqlite3_where_code_one_loop_start(
             if item.jointype & JT_LTORJ != 0 {
                 continue;
             }
-            check_in_rhs_reuse(w, k, &t.p_expr, true)?;
             let e = t.p_expr.clone();
             sqlite3_expr_if_false(p, &e, addr_cont, SQLITE_JUMPIFNULL)?;
+            copy_subrtn_state(&e, &w.wc.a[k].p_expr);
             w.wc.a[k].wt_flags |= TERM_CODED;
         }
     }
@@ -1445,9 +1565,20 @@ pub fn sqlite3_where_right_join_loop(
     let i_cur = w.levels[i_level].i_tab_cur;
     p.n_mem += 1;
     let r = p.n_mem;
-    let n_pk = 1;
+    let n_pk;
     let addr_cont = sub.i_continue;
-    sqlite3_expr_code_get_column_of_table(p, &tab, i_cur, -1, r)?;
+    if tab.has_rowid() {
+        sqlite3_expr_code_get_column_of_table(p, &tab, i_cur, -1, r)?;
+        n_pk = 1;
+    } else {
+        let pk = tab.pk_index().expect("WITHOUT ROWID PRIMARY KEY").clone();
+        n_pk = pk.n_key_col as i32;
+        p.n_mem += n_pk - 1;
+        for i_pk in 0..n_pk {
+            let i_col = pk.ai_column[i_pk as usize] as i32;
+            sqlite3_expr_code_get_column_of_table(p, &tab, i_cur, i_col, r + i_pk)?;
+        }
+    }
     if rj.reg_bloom != 0 {
         let a = p.v.current_addr() + 2;
         p.v.add_op4_int(OP_Filter, rj.reg_bloom, a, r, n_pk);
@@ -1465,4 +1596,135 @@ pub fn sqlite3_where_right_join_loop(
     sqlite3_where_end(p, sub)?;
     super::where_::sqlite3_vdbe_explain_pop(p);
     Ok(())
+}
+
+/// Copy the `EP_Subrtn` state of the IN operators coded in `from` onto the
+/// matching nodes of its structural twin `to` (which a C pointer to the
+/// same node would have seen).
+fn copy_subrtn_state(from: &Expr, to: &Expr) {
+    if from.op != to.op {
+        return;
+    }
+    if from.sub.done.get() && !to.sub.done.get() {
+        to.sub.done.set(true);
+        to.sub.reg_return.set(from.sub.reg_return.get());
+        to.sub.i_addr.set(from.sub.i_addr.get());
+        to.sub.i_table.set(from.sub.i_table.get());
+    }
+    if let (Some(a), Some(b)) = (&from.p_left, &to.p_left) {
+        copy_subrtn_state(a, b);
+    }
+    if let (Some(a), Some(b)) = (&from.p_right, &to.p_right) {
+        copy_subrtn_state(a, b);
+    }
+    if let (Some(a), Some(b)) = (&from.x_list, &to.x_list) {
+        for (x, y) in a.a.iter().zip(b.a.iter()) {
+            copy_subrtn_state(&x.p_expr, &y.p_expr);
+        }
+    }
+}
+
+/// The operands of the `TK_AND` tree `e`.
+fn and_conjuncts<'a>(e: Option<&'a Expr>, out: &mut Vec<&'a Expr>) {
+    let Some(e) = e else { return };
+    if e.op == TK_AND {
+        and_conjuncts(e.p_left.as_deref(), out);
+        and_conjuncts(e.p_right.as_deref(), out);
+    } else {
+        out.push(e);
+    }
+}
+
+/// The identity of a term's `pExpr` for `codeINTerm`: the virtual terms of
+/// a vector IN (`u.x.iField > 0`) share their parent's expression.
+pub(super) fn in_expr_key(wc: &WhereClause, r: TermRef) -> TermRef {
+    let t = &wc.a[tix(wc, r)];
+    if t.i_field > 0 && t.i_parent >= 0 {
+        wc.a[t.i_parent as usize].uid
+    } else {
+        r
+    }
+}
+
+/// `removeUnindexableInClauseTerms`: a copy of the vector IN `x` keeping
+/// only the fields (`fields`, 0-based, in index order) that drive the loop.
+fn remove_unindexable_in_clause_terms(p: &mut Parse, x: &Expr, fields: &[usize]) -> Expr {
+    let mut new = x.clone();
+    let mut first = true;
+    let mut new_left: Option<Expr> = None;
+    let mut sel = new.x_select.as_deref_mut();
+    let mut clear_subrtn = false;
+    while let Some(s) = sel {
+        let orig_rhs = core::mem::take(&mut s.p_e_list);
+        let n_orig = orig_rhs.a.len();
+        let mut rhs = ExprList::default();
+        let mut lhs: Vec<Expr> = Vec::new();
+        let mut taken = alloc::vec![false; n_orig];
+        for &f in fields {
+            if f != rhs.a.len() {
+                clear_subrtn = true;
+            }
+            if f >= n_orig || taken[f] {
+                continue; // Duplicate PK column
+            }
+            taken[f] = true;
+            let mut item = orig_rhs.a[f].clone();
+            item.i_order_by_col = (f + 1) as u16;
+            rhs.a.push(item);
+            if first && let Some(l) = x.left().x_list.as_ref() {
+                lhs.push(l.a[f].p_expr.clone());
+            }
+        }
+        if rhs.a.len() < n_orig {
+            clear_subrtn = true;
+        }
+        adjust_order_by_col(s.p_order_by.as_mut(), &rhs);
+        adjust_order_by_col(s.p_group_by.as_mut(), &rhs);
+        for it in &mut rhs.a {
+            it.i_order_by_col = 0;
+        }
+        s.p_e_list = rhs;
+        s.sel_id = crate::vm::codegen::subquery::next_sel_id(p);
+        if first {
+            new_left = Some(if lhs.len() == 1 {
+                lhs.pop().expect("one field")
+            } else {
+                let mut v = x.left().clone();
+                let mut list = ExprList::default();
+                for e in lhs {
+                    list.a.push(ExprListItem {
+                        p_expr: e,
+                        ..Default::default()
+                    });
+                }
+                v.x_list = Some(list);
+                v
+            });
+        }
+        first = false;
+        sel = s.p_prior.as_deref_mut();
+    }
+    if clear_subrtn {
+        new.sub.done.set(false);
+    }
+    if let Some(l) = new_left {
+        new.p_left = Some(Box::new(l));
+    }
+    new
+}
+
+/// `adjustOrderByCol`.
+fn adjust_order_by_col(order_by: Option<&mut ExprList>, e_list: &ExprList) {
+    let Some(ob) = order_by else { return };
+    for it in &mut ob.a {
+        let t = it.i_order_by_col;
+        if t == 0 {
+            continue;
+        }
+        it.i_order_by_col = e_list
+            .a
+            .iter()
+            .position(|e| e.i_order_by_col == t)
+            .map_or(0, |j| (j + 1) as u16);
+    }
 }

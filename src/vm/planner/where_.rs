@@ -282,7 +282,7 @@ impl WhereScan {
                 s.z_coll_name = Some(ix.coll_name(j).into());
             } else if i_column == XN_EXPR as i32 {
                 // whereScanInitIndexExpr
-                let Some(e) = index_col_expr(ix, j) else {
+                let Some(e) = index_col_expr(p, ix, j) else {
                     return Ok((s, None));
                 };
                 s.idxaff = sqlite3_expr_affinity(&e);
@@ -424,8 +424,8 @@ impl WhereScan {
 
 /// The key expression of column `j` of an expression index
 /// (`pIdx->aColExpr->a[j].pExpr`), resolved against the index's table.
-pub fn index_col_expr(_ix: &Index, _j: usize) -> Option<Expr> {
-    None
+pub fn index_col_expr(p: &Parse, ix: &Index, j: usize) -> Option<Expr> {
+    index_exprs(p, ix).and_then(|x| x.a_col_expr.get(j).cloned().flatten())
 }
 
 /// `sqlite3ExprCompareSkip`.
@@ -897,6 +897,8 @@ fn where_range_vector_len(
 pub struct Builder<'a> {
     p: &'a Parse,
     w: &'a WhereInfo,
+    /// `pWInfo->pSelect`.
+    p_select: Option<&'a Select>,
     /// `pWInfo->pLoops`.
     pub loops: Vec<WhereLoop>,
     i_plan_limit: u32,
@@ -1321,9 +1323,6 @@ impl Builder<'_> {
         let wc = chain[0];
         let item = &w.p_tab_list.a[n_new.i_tab as usize];
         let tab = item.p_tab.clone().expect("table");
-        if !tab.has_rowid() {
-            return Err(Error::Unsupported("vm: WITHOUT ROWID"));
-        }
         let mut r_size = tab.n_row_log_est;
 
         // Automatic indexes.
@@ -1381,6 +1380,13 @@ impl Builder<'_> {
                 .cloned()
                 .ok_or(Error::Unsupported("vm: INDEXED BY an unknown index"))?;
             probes.push(ix);
+        } else if !tab.has_rowid() {
+            // A WITHOUT ROWID table: its PRIMARY KEY index is the table.
+            if item.not_indexed {
+                probes.push(tab.pk_index().expect("WITHOUT ROWID PRIMARY KEY").clone());
+            } else {
+                probes.extend(tab.p_index.iter().cloned());
+            }
         } else {
             probes.push(Rc::new(ipk_index(&tab)));
             if !item.not_indexed {
@@ -1389,8 +1395,11 @@ impl Builder<'_> {
         }
         for (i_sort_idx, probe) in probes.into_iter().enumerate() {
             let i_sort_idx = (i_sort_idx + 1) as u8;
-            if probe.p_part_idx_where.is_some() || probe.b_has_expr {
-                return Err(Error::Unsupported("vm: partial / expression indexes"));
+            if probe.p_part_idx_where.is_some()
+                && !self.where_usable_partial_index(wc, item, &probe)?
+            {
+                // Partial index inappropriate for this query.
+                continue;
             }
             r_size = probe.ai_row_log_est[0];
             n_new.n_eq = 0;
@@ -1404,7 +1413,7 @@ impl Builder<'_> {
             n_new.prereq = m_prereq;
             n_new.n_out = r_size;
             n_new.p_index = Some(probe.clone());
-            let b = index_might_help_with_order_by(w, &probe, item.i_cursor);
+            let b = index_might_help_with_order_by(self.p, w, &probe, item.i_cursor);
             n_new.sub_order_by = None;
             if probe.idx_type == SQLITE_IDXTYPE_IPK {
                 n_new.ws_flags = WHERE_IPK;
@@ -1432,14 +1441,46 @@ impl Builder<'_> {
                     n_new.ws_flags = WHERE_IDX_ONLY | WHERE_INDEXED;
                     0
                 } else {
-                    let m = item.col_used & probe.col_not_idxed;
+                    let mut m = item.col_used & probe.col_not_idxed;
+                    // WHERE terms that the partial index's WHERE clause
+                    // implies are not evaluated (not for outer joins).
+                    let mut part_wc = false;
+                    if w.wctrl_flags & WHERE_OR_SUBCLAUSE == 0
+                        && let Some(part) =
+                            index_exprs(self.p, &probe).and_then(|x| x.p_part_idx_where.clone())
+                    {
+                        where_part_idx_expr_mask(self.p, &tab, &part, &mut m)?;
+                        if item.jointype & (JT_LEFT | JT_LTORJ | JT_RIGHT) == 0
+                            && chain.len() == 1
+                            && core::ptr::eq(chain[0], &w.wc)
+                        {
+                            part_wc = true;
+                        }
+                    }
                     n_new.ws_flags = WHERE_INDEXED;
                     if m == 0 {
-                        n_new.ws_flags = WHERE_IDX_ONLY | WHERE_INDEXED;
+                        if tab.has_rowid() || w.has_select {
+                            n_new.ws_flags = WHERE_IDX_ONLY | WHERE_INDEXED;
+                        }
+                    } else if m == TOPBIT
+                        || (probe.b_has_expr && !index_has_vcol(&tab, &probe))
+                        || part_wc
+                    {
+                        let is_cov = self.where_is_covering_index(
+                            &probe,
+                            item.i_cursor,
+                            if part_wc { Some(wc) } else { None },
+                        );
+                        if is_cov != 0 {
+                            m = 0;
+                            n_new.ws_flags |= is_cov;
+                        }
                     }
                     m
                 };
-                if b || item.z_indexed_by.is_some()
+                if b || !tab.has_rowid()
+                    || probe.p_part_idx_where.is_some()
+                    || item.z_indexed_by.is_some()
                     || (m == 0
                         && !probe.b_unordered
                         && probe.sz_idx_row < tab.sz_tab_row
@@ -1465,12 +1506,17 @@ impl Builder<'_> {
                         n_new.r_run = sqlite3_log_est_add(n_new.r_run, n_lookup);
                     }
                     self.output_adjust(chain, n_new, r_size);
-                    if item.from_exists {
-                        n_new.n_out = 0;
-                    }
-                    let tmpl = n_new.clone();
-                    if !self.insert(&tmpl) {
-                        return Ok(());
+                    if item.jointype & JT_RIGHT != 0 && !probe.a_col_expr.is_empty() {
+                        // No SCAN of an index-on-expression in a RIGHT
+                        // JOIN (the no-match loop may not position it).
+                    } else {
+                        if item.from_exists {
+                            n_new.n_out = 0;
+                        }
+                        let tmpl = n_new.clone();
+                        if !self.insert(&tmpl) {
+                            return Ok(());
+                        }
                     }
                     n_new.n_out = r_size;
                 }
@@ -1578,11 +1624,16 @@ impl Builder<'_> {
 }
 
 /// `whereLoopAddAll`.
-pub fn where_loop_add_all(p: &mut Parse, w: &mut WhereInfo) -> Result<()> {
+pub fn where_loop_add_all(
+    p: &mut Parse,
+    w: &mut WhereInfo,
+    p_select: Option<&Select>,
+) -> Result<()> {
     let loops = {
         let mut b = Builder {
             p,
             w,
+            p_select,
             loops: Vec::new(),
             i_plan_limit: SQLITE_QUERY_PLANNER_LIMIT,
             or_set: None,
@@ -1714,12 +1765,15 @@ fn where_loop_is_no_better(cand: &WhereLoop, base: &WhereLoop) -> bool {
 }
 
 /// `indexMightHelpWithOrderBy`: whether `idx` might be useful in
-/// implementing the ORDER BY clause of `w` (expression indexes are not
-/// planned by this port).
-fn index_might_help_with_order_by(w: &WhereInfo, idx: &Index, i_cursor: i32) -> bool {
+/// implementing the ORDER BY clause of `w`.
+fn index_might_help_with_order_by(p: &Parse, w: &WhereInfo, idx: &Index, i_cursor: i32) -> bool {
+    if idx.b_unordered {
+        return false;
+    }
     let Some(ob) = &w.p_order_by else {
         return false;
     };
+    let exprs = index_exprs(p, idx);
     for it in &ob.a {
         let e = sqlite3_expr_skip_collate_and_likely(&it.p_expr);
         if (e.op == TK_COLUMN || e.op == TK_AGG_COLUMN) && e.i_table == i_cursor {
@@ -1728,6 +1782,17 @@ fn index_might_help_with_order_by(w: &WhereInfo, idx: &Index, i_cursor: i32) -> 
             }
             if idx.ai_column[..idx.n_key_col as usize].contains(&e.i_column) {
                 return true;
+            }
+        } else if let Some(x) = &exprs {
+            for (jj, &c) in idx.ai_column[..idx.n_key_col as usize].iter().enumerate() {
+                if c != XN_EXPR {
+                    continue;
+                }
+                if let Some(Some(c)) = x.a_col_expr.get(jj)
+                    && sqlite3_expr_compare_skip(Some(e), Some(c), i_cursor) == 0
+                {
+                    return true;
+                }
             }
         }
     }
@@ -1931,6 +1996,9 @@ fn where_path_satisfies_order_by(
                 let Some(ix) = lp.p_index.clone() else {
                     return Ok(0);
                 };
+                if ix.b_unordered {
+                    return Ok(0);
+                }
                 n_key_col = ix.n_key_col;
                 n_column = ix.n_column;
                 is_order_distinct = ix.is_unique() && lp.ws_flags & WHERE_SKIPSCAN == 0;
@@ -1951,9 +2019,11 @@ fn where_path_satisfies_order_by(
                         }
                         continue;
                     } else if e_op & WO_IN != 0
-                        && lp.a_l_term[j + 1..lp.n_eq as usize]
-                            .iter()
-                            .any(|&r| tix(&w.wc, r) == k)
+                        && lp.a_l_term[j + 1..lp.n_eq as usize].iter().any(|&r| {
+                            r != TERM_NONE
+                                && super::wherecode::in_expr_key(&w.wc, r)
+                                    == super::wherecode::in_expr_key(&w.wc, lp.a_l_term[j])
+                        })
                     {
                         b_once = false;
                     }
@@ -1997,15 +2067,21 @@ fn where_path_satisfies_order_by(
                     if wctrl_flags & (WHERE_GROUPBY | WHERE_DISTINCTBY) == 0 {
                         b_once = false;
                     }
-                    // Expression indexes (iColumn == XN_EXPR) are not
-                    // planned by this port.
-                    if i_column < XN_ROWID
-                        || (e.op != TK_COLUMN && e.op != TK_AGG_COLUMN)
-                        || e.i_table != i_cur
-                        || e.i_column != i_column
-                    {
-                        i += 1;
-                        continue;
+                    if i_column >= XN_ROWID {
+                        if (e.op != TK_COLUMN && e.op != TK_AGG_COLUMN)
+                            || e.i_table != i_cur
+                            || e.i_column != i_column
+                        {
+                            i += 1;
+                            continue;
+                        }
+                    } else {
+                        let ix = p_index.as_ref().expect("index");
+                        let ix_expr = index_col_expr(p, ix, j);
+                        if sqlite3_expr_compare_skip(Some(e), ix_expr.as_ref(), i_cur) != 0 {
+                            i += 1;
+                            continue;
+                        }
                     }
                     if i_column != XN_ROWID {
                         let coll = expr_nn_coll_name(p, &order_by.a[i].p_expr)?;
@@ -2418,9 +2494,6 @@ pub fn where_short_cut(p: &mut Parse, w: &mut WhereInfo) -> Result<bool> {
     if item.z_indexed_by.is_some() || item.not_indexed {
         return Ok(false);
     }
-    if !tab.has_rowid() {
-        return Err(Error::Unsupported("vm: WITHOUT ROWID"));
-    }
     let i_cur = item.i_cursor;
     let wc = &w.wc;
     let mut lp = WhereLoop::default();
@@ -2536,7 +2609,7 @@ pub fn where_omit_noop_join(w: &mut WhereInfo, mut not_ready: Bitmask) -> Bitmas
 }
 
 /// `sqlite3IndexBloomable`: the first `n` columns use BINARY.
-fn index_bloomable(ix: &Index, n: usize) -> bool {
+pub fn index_bloomable(ix: &Index, n: usize) -> bool {
     (0..n).all(|i| ix.coll_name(i).eq_ignore_ascii_case("BINARY"))
 }
 
@@ -2691,6 +2764,7 @@ pub fn construct_automatic_index(
     let tab = item.p_tab.clone().expect("table");
     let mut n_key_col = 0usize;
     let mut idx_cols: Bitmask = 0;
+    let mut pk_cols: Bitmask = 0;
     let mut p_partial: Option<Expr> = None;
     let mut l_terms: Vec<TermRef> = Vec::new();
     for t in &w.wc.a {
@@ -2714,6 +2788,29 @@ pub fn construct_automatic_index(
                 l_terms.push(t.uid);
                 n_key_col += 1;
                 idx_cols |= c_mask;
+                // WITHOUT ROWID: the PRIMARY KEY columns keep each entry
+                // unique when their collation is the PK's.
+                if !tab.has_rowid()
+                    && i_col < BMS - 1
+                    && tab.a_col[i_col as usize].col_flags & COLFLAG_PRIMKEY != 0
+                {
+                    let pk = tab.pk_index().expect("WITHOUT ROWID PRIMARY KEY");
+                    let x = sqlite3_expr_compare_coll_seq(p, &t.p_expr)?;
+                    let mut b_ok = true;
+                    if let Some(x) = x.filter(|c| !c.name.eq_ignore_ascii_case("BINARY")) {
+                        for i_pk in 0..pk.n_key_col as usize {
+                            if pk.ai_column[i_pk] as i32 == i_col
+                                && !pk.coll_name(i_pk).eq_ignore_ascii_case(&x.name)
+                            {
+                                b_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if b_ok {
+                        pk_cols |= c_mask;
+                    }
+                }
             }
         }
     }
@@ -2723,8 +2820,25 @@ pub fn construct_automatic_index(
         lp.a_l_term = l_terms;
         lp.ws_flags = WHERE_COLUMN_EQ | WHERE_IDX_ONLY | WHERE_INDEXED | WHERE_AUTO_INDEX;
     }
-    let extra_cols = item.col_used & (!idx_cols | maskbit(BMS - 1));
-    let b_high_cols = item.col_used & maskbit(BMS - 1) != 0;
+    let mut extra_cols = item.col_used & (!idx_cols | maskbit(BMS - 1));
+    let mut b_high_cols = item.col_used & maskbit(BMS - 1) != 0;
+    if !tab.has_rowid() {
+        // Every PRIMARY KEY column is in pkCols or extraCols (a key column
+        // not in pkCols is added again, with BINARY collation).
+        for (i, c) in tab.a_col.iter().enumerate() {
+            if c.col_flags & COLFLAG_PRIMKEY == 0 {
+                continue;
+            }
+            if i as i32 >= BMS - 1 {
+                b_high_cols = true;
+                break;
+            }
+            if pk_cols & maskbit(i as i32) != 0 {
+                continue;
+            }
+            extra_cols |= maskbit(i as i32);
+        }
+    }
     let mx_bit_col = (BMS - 1).min(tab.n_col());
     for i in 0..mx_bit_col {
         if extra_cols & maskbit(i) != 0 {
@@ -2773,8 +2887,10 @@ pub fn construct_automatic_index(
             az_coll.push(None);
         }
     }
-    ai_column.push(XN_ROWID);
-    az_coll.push(None);
+    if tab.has_rowid() {
+        ai_column.push(XN_ROWID);
+        az_coll.push(None);
+    }
     let n_column = ai_column.len();
     let mut col_not_idxed: u64 = 0;
     let _ = &mut col_not_idxed;
@@ -2786,7 +2902,8 @@ pub fn construct_automatic_index(
         ai_row_log_est: vec![0; n_column + 1],
         ai_column,
         az_coll,
-        n_key_col: n_key_col as u16,
+        // sqlite3AllocateIndexObject: nKeyCol is nColumn-1.
+        n_key_col: (n_column - 1) as u16,
         n_column: n_column as u16,
         on_error: OE_NONE,
         idx_type: SQLITE_IDXTYPE_APPDEF,
@@ -2870,4 +2987,475 @@ pub fn construct_automatic_index(
     p.release_temp_reg(reg_record);
     p.v.jump_here(addr_init);
     Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Partial indexes and indexes on expressions.
+// ---------------------------------------------------------------------
+
+/// `pIdx->bHasVCol`: some key column is a VIRTUAL generated column.
+pub fn index_has_vcol(tab: &Table, ix: &Index) -> bool {
+    ix.ai_column
+        .iter()
+        .any(|&j| j >= 0 && tab.a_col[j as usize].col_flags & COLFLAG_VIRTUAL != 0)
+}
+
+/// `exprImpliesNotNull`.
+fn expr_implies_not_null(p: &Expr, nn: &Expr, i_tab: i32, seen_not: bool) -> bool {
+    if sqlite3_expr_compare(Some(p), Some(nn), i_tab) == 0 {
+        return nn.op != TK_NULL;
+    }
+    match p.op {
+        TK_IN => {
+            if seen_not && p.x_select.is_some() {
+                return false;
+            }
+            expr_implies_not_null(p.left(), nn, i_tab, true)
+        }
+        TK_BETWEEN => {
+            if seen_not {
+                return false;
+            }
+            let l = p.x_list.as_ref().expect("BETWEEN bounds");
+            expr_implies_not_null(&l.a[0].p_expr, nn, i_tab, true)
+                || expr_implies_not_null(&l.a[1].p_expr, nn, i_tab, true)
+                || expr_implies_not_null(p.left(), nn, i_tab, true)
+        }
+        TK_EQ | TK_NE | TK_LT | TK_LE | TK_GT | TK_GE | TK_PLUS | TK_MINUS | TK_BITOR
+        | TK_LSHIFT | TK_RSHIFT | TK_CONCAT | TK_STAR | TK_REM | TK_BITAND | TK_SLASH => {
+            let seen_not = seen_not || !matches!(p.op, TK_STAR | TK_REM | TK_BITAND | TK_SLASH);
+            if expr_implies_not_null(p.right(), nn, i_tab, seen_not) {
+                return true;
+            }
+            expr_implies_not_null(p.left(), nn, i_tab, seen_not)
+        }
+        TK_SPAN | TK_COLLATE | TK_UPLUS | TK_UMINUS => {
+            expr_implies_not_null(p.left(), nn, i_tab, seen_not)
+        }
+        TK_TRUTH => {
+            if seen_not || p.op2 != TK_IS {
+                return false;
+            }
+            expr_implies_not_null(p.left(), nn, i_tab, true)
+        }
+        TK_BITNOT | TK_NOT => expr_implies_not_null(p.left(), nn, i_tab, true),
+        _ => false,
+    }
+}
+
+/// `sqlite3ExprIsNotTrue`.
+fn expr_is_not_true(e: &Expr) -> bool {
+    if e.op == TK_NULL {
+        return true;
+    }
+    if e.op == TK_TRUEFALSE && !sqlite3_expr_truth_value(e) {
+        return true;
+    }
+    expr_is_integer(e) == Some(0)
+}
+
+/// `sqlite3ExprIsIIF`.
+fn expr_is_iif(e: &Expr) -> bool {
+    if e.op == TK_FUNCTION {
+        let z = e.u_token.as_deref().unwrap_or("");
+        if !z.starts_with(['i', 'I']) {
+            return false;
+        }
+        let Some(l) = &e.x_list else { return false };
+        let Some(def) = crate::vm::codegen::func::sqlite3_find_function(z, l.n_expr()) else {
+            return false;
+        };
+        if def.func_flags & crate::vm::codegen::func::SQLITE_FUNC_INLINE == 0
+            || def.i_arg != crate::vm::codegen::func::INLINEFUNC_iif
+        {
+            return false;
+        }
+    } else if e.op == TK_CASE {
+        if e.p_left.is_some() {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    let Some(l) = &e.x_list else { return false };
+    l.n_expr() == 2 || (l.n_expr() == 3 && expr_is_not_true(&l.a[2].p_expr))
+}
+
+/// `sqlite3ExprImpliesExpr`: `e1` true proves `e2` true (columns of `e2`
+/// with `iTable < 0` stand for cursor `i_tab`).
+pub fn sqlite3_expr_implies_expr(e1: &Expr, e2: &Expr, i_tab: i32) -> bool {
+    if sqlite3_expr_compare(Some(e1), Some(e2), i_tab) == 0 {
+        return true;
+    }
+    if e2.op == TK_OR
+        && (sqlite3_expr_implies_expr(e1, e2.left(), i_tab)
+            || sqlite3_expr_implies_expr(e1, e2.right(), i_tab))
+    {
+        return true;
+    }
+    if e2.op == TK_NOTNULL && expr_implies_not_null(e1, e2.left(), i_tab, false) {
+        return true;
+    }
+    if expr_is_iif(e1) {
+        let a0 = &e1.x_list.as_ref().expect("iif arguments").a[0].p_expr;
+        return sqlite3_expr_implies_expr(a0, e2, i_tab);
+    }
+    false
+}
+
+/// `whereUsablePartialIndex`.
+fn where_usable_partial_index(i_tab: i32, jointype: u8, wc: &WhereClause, mut w: &Expr) -> bool {
+    if jointype & JT_LTORJ != 0 {
+        return false;
+    }
+    while w.op == TK_AND {
+        if !where_usable_partial_index(i_tab, jointype, wc, w.left()) {
+            return false;
+        }
+        w = w.right();
+    }
+    wc.a.iter().any(|t| {
+        let e = &t.p_expr;
+        (!e.has(EP_OuterON) || e.w_i_join == i_tab)
+            && (jointype & JT_OUTER == 0 || e.has(EP_OuterON))
+            && sqlite3_expr_implies_expr(e, w, i_tab)
+            && !sqlite3_expr_implies_expr(e, w, -1)
+            && t.wt_flags & TERM_VNULL == 0
+    })
+}
+
+/// The `column = constant` terms of a partial index's WHERE clause that
+/// `wherePartIdxExpr` uses: `(column, constant, column affinity)`, in the
+/// order the C recursion visits them.
+fn part_idx_const_terms(
+    p: &Parse,
+    tab: &Table,
+    part: &Expr,
+    out: &mut Vec<(i16, Expr, u8)>,
+) -> Result<()> {
+    let mut part = part;
+    if part.op == TK_AND {
+        part_idx_const_terms(p, tab, part.right(), out)?;
+        part = part.left();
+    }
+    if part.op != TK_EQ && part.op != TK_IS {
+        return Ok(());
+    }
+    let left = part.left();
+    let right = part.right();
+    if left.op != TK_COLUMN || !sqlite3_expr_is_constant(right) {
+        return Ok(());
+    }
+    let coll = sqlite3_expr_compare_coll_seq(p, part)?;
+    if !coll
+        .as_ref()
+        .is_none_or(|c| c.name.eq_ignore_ascii_case("BINARY"))
+    {
+        return Ok(());
+    }
+    if left.i_column < 0 {
+        return Ok(());
+    }
+    let aff_left = tab.a_col[left.i_column as usize].affinity;
+    if aff_left < SQLITE_AFF_TEXT {
+        return Ok(());
+    }
+    let aff_right = sqlite3_expr_affinity(right);
+    if aff_right != 0 && aff_right != aff_left {
+        return Ok(());
+    }
+    out.push((left.i_column, right.clone(), aff_left));
+    Ok(())
+}
+
+/// `wherePartIdxExpr` for the covering-index check (`pMask`): clear the
+/// bits of the columns the partial index's WHERE clause fixes to a constant.
+fn where_part_idx_expr_mask(p: &Parse, tab: &Table, part: &Expr, m: &mut Bitmask) -> Result<()> {
+    let mut terms = Vec::new();
+    part_idx_const_terms(p, tab, part, &mut terms)?;
+    for (i_col, _, _) in terms {
+        if (i_col as i32) < BMS - 1 {
+            *m &= !maskbit(i_col as i32);
+        }
+    }
+    Ok(())
+}
+
+/// `wherePartIdxExpr` for a loop driven by partial index `ix` (cursor
+/// `i_idx_cur`): the columns its WHERE clause fixes to a constant are coded
+/// as that constant (`Parse.pIdxPartExpr`).
+pub fn where_part_idx_expr(
+    p: &mut Parse,
+    ix: &Index,
+    tab: &Table,
+    i_idx_cur: i32,
+    item: &SrcItem,
+) -> Result<()> {
+    let Some(part) = index_exprs(p, ix).and_then(|x| x.p_part_idx_where.clone()) else {
+        return Ok(());
+    };
+    let mut terms = Vec::new();
+    part_idx_const_terms(p, tab, &part, &mut terms)?;
+    let b_null_row = item.jointype & (JT_LEFT | JT_LTORJ) != 0;
+    for (i_col, right, aff) in terms {
+        let e = if tab.tab_flags & TF_STRICT != 0 {
+            let col = &tab.a_col[i_col as usize];
+            let mut c = Expr::pexpr(TK_CAST, Some(right), None);
+            c.u_token = Some(col.z_type.clone().unwrap_or_default());
+            c
+        } else {
+            right
+        };
+        p.wh.p_idx_part_expr.push(IndexedExpr {
+            p_expr: e,
+            i_data_cur: item.i_cursor,
+            i_idx_cur,
+            i_idx_col: i32::from(i_col),
+            b_maybe_null_row: b_null_row,
+            aff,
+            z_idx_name: ix.name.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// `whereAddIndexedExpr`: the expressions of index `ix` (cursor
+/// `i_idx_cur`) are read from the index (`Parse.pIdxEpr`).
+pub fn where_add_indexed_expr(
+    p: &mut Parse,
+    ix: &Index,
+    tab: &Table,
+    i_idx_cur: i32,
+    item: &SrcItem,
+) -> Result<()> {
+    let exprs = index_exprs(p, ix);
+    for i in 0..ix.n_column as usize {
+        let j = ix.ai_column[i];
+        let e = if j == XN_EXPR {
+            match exprs
+                .as_ref()
+                .and_then(|x| x.a_col_expr.get(i).cloned().flatten())
+            {
+                Some(e) => e,
+                None => return Err(Error::Unsupported("vm: unresolved index expression")),
+            }
+        } else if j >= 0 && tab.a_col[j as usize].col_flags & COLFLAG_VIRTUAL != 0 {
+            return Err(Error::Unsupported("vm: index on a VIRTUAL column"));
+        } else {
+            continue;
+        };
+        if sqlite3_expr_is_constant(&e) {
+            continue;
+        }
+        let aff = sqlite3_expr_affinity(&e).clamp(SQLITE_AFF_BLOB, SQLITE_AFF_NUMERIC);
+        p.wh.p_idx_epr.push(IndexedExpr {
+            p_expr: e,
+            i_data_cur: item.i_cursor,
+            i_idx_cur,
+            i_idx_col: i as i32,
+            b_maybe_null_row: item.jointype & (JT_LEFT | JT_LTORJ | JT_RIGHT) != 0,
+            aff,
+            z_idx_name: ix.name.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// `struct CoveringIndexCheck` and the `whereIsCoveringIndex` walker.
+struct CoveringIndexCheck<'a> {
+    idx: &'a Index,
+    exprs: Option<Rc<IndexExprs>>,
+    i_tab_cur: i32,
+    /// The terms of `pWC` (as nodes of the SELECT tree), when `pIdx` is a
+    /// partial index whose implied terms are ignored.
+    terms: Vec<*const Expr>,
+    b_expr: bool,
+    b_unidx: bool,
+}
+
+impl CoveringIndexCheck<'_> {
+    /// `whereTermImpliedByPartialIndex`.
+    fn term_implied_by_partial_index(&self, e: &Expr) -> bool {
+        if !self.terms.contains(&(e as *const Expr)) {
+            return false;
+        }
+        let Some(mut part) = self
+            .exprs
+            .as_ref()
+            .and_then(|x| x.p_part_idx_where.as_ref())
+        else {
+            return false;
+        };
+        while part.op == TK_AND {
+            if sqlite3_expr_compare(Some(e), Some(part.right()), self.i_tab_cur) == 0 {
+                return true;
+            }
+            part = part.left();
+        }
+        sqlite3_expr_compare(Some(e), Some(part), self.i_tab_cur) == 0
+    }
+
+    /// `exprIsCoveredByIndex`.
+    fn expr_is_covered_by_index(&self, e: &Expr) -> bool {
+        let Some(x) = &self.exprs else { return false };
+        (0..self.idx.n_column as usize).any(|i| {
+            self.idx.ai_column[i] == XN_EXPR
+                && x.a_col_expr
+                    .get(i)
+                    .and_then(|c| c.as_ref())
+                    .is_some_and(|c| sqlite3_expr_compare(Some(e), Some(c), self.i_tab_cur) == 0)
+        })
+    }
+
+    /// `sqlite3WalkExpr` with `whereIsCoveringIndexWalkCallback`: true to
+    /// abort.
+    fn walk_expr(&mut self, e: &Expr) -> bool {
+        if !self.terms.is_empty() && self.term_implied_by_partial_index(e) {
+            return false;
+        }
+        if e.op == TK_COLUMN || e.op == TK_AGG_COLUMN {
+            if e.i_table == self.i_tab_cur
+                && !self.idx.ai_column[..self.idx.n_column as usize].contains(&e.i_column)
+            {
+                self.b_unidx = true;
+                return true;
+            }
+        } else if self.idx.b_has_expr && self.expr_is_covered_by_index(e) {
+            self.b_expr = true;
+            return false;
+        }
+        if e.y_win.is_some() {
+            // Window definitions are not walked by this port: assume the
+            // worst (always safe).
+            self.b_unidx = true;
+            return true;
+        }
+        if let Some(l) = &e.p_left
+            && self.walk_expr(l)
+        {
+            return true;
+        }
+        if let Some(r) = &e.p_right
+            && self.walk_expr(r)
+        {
+            return true;
+        }
+        if let Some(s) = &e.x_select {
+            return self.walk_select(s);
+        }
+        if let Some(l) = &e.x_list {
+            return self.walk_list(l);
+        }
+        false
+    }
+
+    fn walk_list(&mut self, l: &ExprList) -> bool {
+        l.a.iter().any(|it| self.walk_expr(&it.p_expr))
+    }
+
+    /// `sqlite3WalkSelect` (`sqlite3SelectWalkNoop`).
+    fn walk_select(&mut self, s: &Select) -> bool {
+        let mut s = Some(s);
+        while let Some(x) = s {
+            if self.walk_list(&x.p_e_list)
+                || x.p_where.as_ref().is_some_and(|e| self.walk_expr(e))
+                || x.p_group_by.as_ref().is_some_and(|l| self.walk_list(l))
+                || x.p_having.as_ref().is_some_and(|e| self.walk_expr(e))
+                || x.p_order_by.as_ref().is_some_and(|l| self.walk_list(l))
+                || x.p_limit.as_ref().is_some_and(|(l, o)| {
+                    self.walk_expr(l) || o.as_ref().is_some_and(|o| self.walk_expr(o))
+                })
+            {
+                return true;
+            }
+            for item in &x.p_src.a {
+                if let Some(sub) = &item.p_select
+                    && self.walk_select(sub)
+                {
+                    return true;
+                }
+            }
+            s = x.p_prior.as_deref();
+        }
+        false
+    }
+}
+
+/// The nodes of the SELECT tree that are the terms `sqlite3WhereSplit`
+/// makes of `e` (after `sqlite3ExprSkipCollateAndLikely`): C compares
+/// `pWC->a[i].pExpr` with tree nodes by address.
+fn where_term_nodes(e: &Expr, out: &mut Vec<*const Expr>) {
+    let e2 = sqlite3_expr_skip_collate_and_likely(e);
+    if e2.op != TK_AND {
+        out.push(e2 as *const Expr);
+    } else {
+        if let Some(l) = &e2.p_left {
+            where_term_nodes(l, out);
+        }
+        if let Some(r) = &e2.p_right {
+            where_term_nodes(r, out);
+        }
+    }
+}
+
+impl Builder<'_> {
+    /// `whereUsablePartialIndex` for index `ix` of FROM term `item`.
+    fn where_usable_partial_index(
+        &self,
+        wc: &WhereClause,
+        item: &SrcItem,
+        ix: &Index,
+    ) -> Result<bool> {
+        let Some(part) = index_exprs(self.p, ix).and_then(|x| x.p_part_idx_where.clone()) else {
+            return Err(Error::Unsupported("vm: unresolved partial index WHERE"));
+        };
+        Ok(where_usable_partial_index(
+            item.i_cursor,
+            item.jointype,
+            wc,
+            &part,
+        ))
+    }
+
+    /// `whereIsCoveringIndex`: 0, `WHERE_IDX_ONLY` or `WHERE_EXPRIDX`.
+    fn where_is_covering_index(
+        &self,
+        idx: &Index,
+        i_tab_cur: i32,
+        pwc: Option<&WhereClause>,
+    ) -> u32 {
+        let Some(sel) = self.p_select else {
+            return 0;
+        };
+        if !idx.b_has_expr
+            && pwc.is_none()
+            && idx.ai_column[..idx.n_column as usize]
+                .iter()
+                .all(|&c| (c as i32) < BMS - 1)
+        {
+            return 0;
+        }
+        let mut terms = Vec::new();
+        if pwc.is_some()
+            && let Some(e) = &sel.p_where
+        {
+            where_term_nodes(e, &mut terms);
+        }
+        let mut ck = CoveringIndexCheck {
+            idx,
+            exprs: index_exprs(self.p, idx),
+            i_tab_cur,
+            terms,
+            b_expr: false,
+            b_unidx: false,
+        };
+        ck.walk_select(sel);
+        if ck.b_unidx {
+            0
+        } else if ck.b_expr {
+            WHERE_EXPRIDX
+        } else {
+            WHERE_IDX_ONLY
+        }
+    }
 }

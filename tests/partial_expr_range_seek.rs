@@ -40,10 +40,11 @@ fn partial_index_range_seek() {
     c.execute("INSERT INTO t VALUES (1,10),(2,20),(3,30),(4,40),(5,50)")
         .unwrap();
     // The partial predicate `a>2` is guaranteed by the WHERE, so the range on the
-    // indexed column `b` seeks the partial index.
+    // indexed column `b` seeks the partial index; since 3.51 the `a>2` term the
+    // index implies needs no table column, so the index covers the query.
     assert_eq!(
         detail(&c, "EXPLAIN QUERY PLAN SELECT b FROM t WHERE a>2 AND b>25"),
-        "SEARCH t USING INDEX ip (b>?)"
+        "SEARCH t USING COVERING INDEX ip (b>?)"
     );
     assert_eq!(
         ints(&c, "SELECT b FROM t WHERE a>2 AND b>25 ORDER BY b"),
@@ -55,7 +56,7 @@ fn partial_index_range_seek() {
             &c,
             "EXPLAIN QUERY PLAN SELECT b FROM t WHERE a>2 AND b>15 AND b<45"
         ),
-        "SEARCH t USING INDEX ip (b>? AND b<?)"
+        "SEARCH t USING COVERING INDEX ip (b>? AND b<?)"
     );
     assert_eq!(
         ints(&c, "SELECT b FROM t WHERE a>2 AND b>15 AND b<45 ORDER BY b"),
@@ -123,7 +124,7 @@ fn partial_index_in_seek() {
             &c,
             "EXPLAIN QUERY PLAN SELECT b FROM t WHERE a>2 AND b IN (20,30,40)"
         ),
-        "SEARCH t USING INDEX ip (b=?)"
+        "SEARCH t USING COVERING INDEX ip (b=?)"
     );
     assert_eq!(
         ints(

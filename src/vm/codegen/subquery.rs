@@ -49,8 +49,8 @@ pub const TF_NoVisibleRowid: u32 = 0x0000_0200;
 pub const TF_IsView: u32 = 0x8000_0000;
 
 /// Whether the VM runs `OP_OpenDup` (a second cursor on an ephemeral
-/// table): until it does, plans that need it are left to the legacy engine.
-pub const VM_HAS_OPEN_DUP: bool = false;
+/// table) for a reused `IN` subroutine.
+pub const VM_HAS_OPEN_DUP: bool = true;
 
 /// One enclosing name context (`NameContext` reached through `pNext`).
 #[derive(Debug, Default)]
