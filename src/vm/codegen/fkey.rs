@@ -102,7 +102,7 @@ type FkIndex = (Option<Rc<Index>>, Option<Vec<i32>>);
 
 /// `sqlite3FkLocateIndex`. `Ok(None)` when no index fits and triggers are
 /// disabled; otherwise that is the "foreign key mismatch" error.
-fn sqlite3_fk_locate_index(
+pub(crate) fn sqlite3_fk_locate_index(
     p: &mut Parse,
     parent: &Table,
     fk: &FKey,

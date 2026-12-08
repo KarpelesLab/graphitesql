@@ -73,6 +73,8 @@ pub struct DdlExec {
     /// Output: the program changed the catalog (`OP_ParseSchema`,
     /// `OP_DropTable`, …): the caller reloads its schema.
     pub schema_changed: bool,
+    /// `ANALYZE`: the `StatAccum` objects `stat_init` allocated.
+    pub stat_accums: alloc::vec::Vec<super::exec_analyze::StatAccum>,
 }
 
 impl Default for DdlExec {
@@ -82,6 +84,7 @@ impl Default for DdlExec {
             journal_mode: "delete",
             request: None,
             schema_changed: false,
+            stat_accums: alloc::vec::Vec::new(),
         }
     }
 }
@@ -235,6 +238,54 @@ impl VdbeExec<'_> {
         self.a_mem[op.p2 as usize].set_str(self.ddl.journal_mode.as_bytes());
         Ok(())
     }
+}
+
+/// `btreeDropTable` on an auto-vacuum database (the `OP_Destroy` of
+/// `destroyRootPage`): free b-tree `i_table`; unless it is the last root
+/// page, move the last root page (`BTREE_LARGEST_ROOT_PAGE`) into its slot
+/// (`relocatePage`) and free the old location. Returns the page number that
+/// moved (`*piMoved`, 0 when none), which the program then fixes in
+/// `sqlite_schema`. The pointer map is rebuilt from the b-tree forest when
+/// the transaction commits.
+pub(super) fn btree_drop_table_autovacuum(
+    wp: &mut crate::pager::WritePager,
+    i_table: u32,
+) -> Result<i64> {
+    use crate::btree::page::BtreePage;
+    let max_root = wp.header().largest_root_page;
+    if i_table < 2 || i_table > max_root {
+        return Err(Error::Corrupt(alloc::format!(
+            "OP_Destroy of page {i_table} beyond the largest root page {max_root}"
+        )));
+    }
+    let moved = if i_table == max_root {
+        crate::btree::index_writer::free_tree(wp, i_table)?;
+        0
+    } else {
+        // sqlite3BtreeClearTable: free everything below the root.
+        let is_table = BtreePage::parse(wp.page(i_table)?)?.page_type().is_table();
+        if is_table {
+            crate::btree::clear_table(wp, i_table)?;
+        } else {
+            crate::btree::index_writer::clear_index(wp, i_table)?;
+        }
+        // relocatePage(pMove = maxRootPgno → iTable), then freePage(pMove).
+        let bytes = wp.read_page(max_root)?;
+        wp.write_page(i_table, bytes)?;
+        wp.free_page(max_root)?;
+        i64::from(max_root)
+    };
+    // The new largest root page skips the pending-byte and pointer-map
+    // pages.
+    let usable = wp.usable_size() as u32;
+    let page_size = wp.header().page_size.max(1);
+    let pending = (0x4000_0000u64 / u64::from(page_size) + 1) as u32;
+    let mut new_max = max_root - 1;
+    while new_max == pending || crate::btree::ptrmap::is_ptrmap_page(usable, new_max) {
+        new_max -= 1;
+    }
+    wp.header_mut().largest_root_page = new_max;
+    Ok(moved)
 }
 
 /// Whether `op` calls the internal `sqlite_attach` / `sqlite_detach`.

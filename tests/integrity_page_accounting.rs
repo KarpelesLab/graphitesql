@@ -207,11 +207,20 @@ fn error_limit_argument() {
     d[32..40].fill(0); // orphan every freelist page (many problems)
     std::fs::write(&db, &d).unwrap();
 
-    let full = query(g, &db, "PRAGMA integrity_check");
-    assert!(full.lines().count() > 1, "need several problems: {full}");
-    let capped = query(g, &db, "PRAGMA integrity_check(1)");
-    assert_eq!(capped.lines().count(), 1, "cap not honored: {capped}");
-    assert_eq!(capped, full.lines().next().unwrap());
+    // The page-level messages, without the `*** in database main ***`
+    // header SQLite's program (and so the VM's) puts before them.
+    let msgs = |s: &str| -> Vec<String> {
+        s.lines()
+            .filter(|l| !l.starts_with("*** in database"))
+            .map(str::to_string)
+            .collect()
+    };
+    let full = msgs(&query(g, &db, "PRAGMA integrity_check"));
+    assert!(full.len() > 1, "need several problems: {full:?}");
+    let capped = msgs(&query(g, &db, "PRAGMA integrity_check(1)"));
+    assert_eq!(capped.len(), 1, "cap not honored: {capped:?}");
+    let capped = capped[0].clone();
+    assert_eq!(capped, full[0]);
     if sqlite3_available() {
         // sqlite returns its page-level report as ONE row (newline-separated);
         // with a cap of 1 it, too, keeps only the first message.

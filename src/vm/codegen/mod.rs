@@ -8,6 +8,7 @@
 
 pub mod aggregate;
 pub mod alter;
+pub mod analyze;
 pub mod attach;
 pub mod autoinc;
 pub mod build;
@@ -276,6 +277,15 @@ impl Parse {
             self.v
                 .comment(alloc::format!("usesStmtJournal={}", i32::from(sj)));
             self.v.uses_stmt_journal = sj;
+        }
+        // DDL area: the TEMP database (schema cookie 0, generation 0).
+        if self.cookie_mask & 2 != 0 {
+            let w = ((self.write_mask >> 1) & 1) as i32;
+            self.v.add_op4_int(OP_Transaction, 1, w, 0, 0);
+            self.v.change_p5(1);
+            let sj = self.may_abort && self.is_multi_write;
+            self.v
+                .comment(alloc::format!("usesStmtJournal={}", i32::from(sj)));
         }
         autoinc::sqlite3_autoincrement_begin(&mut self);
         if let Some(list) = self.p_const_expr.take() {

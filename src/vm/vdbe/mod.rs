@@ -7,8 +7,10 @@
 pub mod cursor;
 pub mod exec;
 pub mod exec_agg;
+pub mod exec_analyze;
 pub mod exec_ddl;
 pub mod exec_func;
+pub mod exec_pragma;
 pub mod mem;
 pub mod record;
 pub mod vdbeaux;

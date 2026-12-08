@@ -28,7 +28,7 @@ mod dqs;
 pub mod eval;
 mod explain;
 pub mod func;
-mod integrity;
+pub(crate) mod integrity;
 mod join_seek;
 pub mod json;
 mod live_seek;

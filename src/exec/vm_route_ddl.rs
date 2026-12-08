@@ -92,6 +92,30 @@ fn is_ddl_kind(stmt: &Statement) -> bool {
 }
 
 impl Connection {
+    /// The journal mode `OP_JournalMode` reports (the legacy getter's
+    /// answer).
+    fn vm_journal_mode(&self) -> &'static str {
+        let p = Pragma {
+            schema: None,
+            name: String::from("journal_mode"),
+            value: None,
+        };
+        let mode = self.run_pragma(&p).ok().and_then(|r| {
+            r.rows.first().and_then(|row| row.first()).map(|v| match v {
+                Value::Text(t) => String::from_utf8_lossy(t.as_bytes()).into_owned(),
+                _ => String::new(),
+            })
+        });
+        match mode.as_deref() {
+            Some("wal") => "wal",
+            Some("memory") => "memory",
+            Some("persist") => "persist",
+            Some("off") => "off",
+            Some("truncate") => "truncate",
+            _ => "delete",
+        }
+    }
+
     /// Compile `stmt` (whose text is `sql`) with the VM code generator,
     /// passing the DDL context: `None` when the VM cannot take it.
     pub(super) fn vm_prepare_ddl(
@@ -123,8 +147,51 @@ impl Connection {
             return None;
         }
         let cookie = self.backend.source().header().schema_cookie;
-        let schema = vm::schema::VmSchema::of(&self.schema, cookie).ok()?;
+        let mut schema = vm::schema::VmSchema::of(&self.schema, cookie).ok()?;
+        // The statistics, for the nested statements that plan a WHERE.
+        if schema.has_stat {
+            for rows in self.vm_stat1_loaded().iter() {
+                schema = Rc::new(schema.with_stat1(rows));
+            }
+        }
+        // A pragma whose program carries a value of the connection: read it
+        // (sqlite3Pragma reads `db` at compile time).
+        let pragma_rows = match stmt {
+            Statement::Pragma(pr)
+                if vm::codegen::pragma::pragma_reads_connection(&pr.name, pr.value.is_some()) =>
+            {
+                let bare = Pragma {
+                    schema: None,
+                    name: pr.name.clone(),
+                    value: None,
+                };
+                Some(self.run_pragma(&bare).ok()?.rows)
+            }
+            _ => None,
+        };
+        // ANALYZE reads `db->nAnalysisLimit`.
+        let analysis_limit = if let Statement::Analyze(_) = stmt {
+            let q = Pragma {
+                schema: None,
+                name: String::from("analysis_limit"),
+                value: None,
+            };
+            match self
+                .run_pragma(&q)
+                .ok()?
+                .rows
+                .first()
+                .and_then(|r| r.first())
+            {
+                Some(Value::Integer(n)) => i32::try_from(*n).ok()?,
+                _ => return None,
+            }
+        } else {
+            0
+        };
         let ctx = DdlParse {
+            pragma_rows,
+            analysis_limit,
             z_sql: Some(statement_text(sql, explain)),
             main_readonly: !matches!(self.backend, Backend::Write(_)),
             objects: self.schema.objects().to_vec(),
@@ -254,6 +321,7 @@ impl Connection {
             row_changes: None,
         };
         let mut exec = VdbeExec::new(&prog);
+        exec.ddl.journal_mode = self.vm_journal_mode();
         let mut rows = alloc::vec::Vec::new();
         let r = loop {
             match exec.step(&mut env) {
@@ -304,6 +372,7 @@ impl Connection {
                     | Statement::Reindex { .. }
                     | Statement::Attach { .. }
                     | Statement::Detach(_)
+                    | Statement::Analyze(_)
             ) && !is_header_pragma_write(stmt)
             || !matches!(self.backend, Backend::Write(_))
             || self.foreign_keys
@@ -353,6 +422,9 @@ impl Connection {
                 | Statement::CreateView(_)
                 | Statement::CreateTrigger(_)
         );
+        // ANALYZE: OP_LoadAnalysis reloads the statistics, each load
+        // starting from the estimates the previous one left.
+        let stat_loads = matches!(stmt, Statement::Analyze(_)).then(|| self.vm_stat1_loaded());
         let r = (|| {
             self.backend.writer()?.savepoint(SP);
             let r = self.vm_run_ddl_program(&prog).and_then(|_| {
@@ -364,6 +436,9 @@ impl Connection {
             });
             if r.is_ok() {
                 let _ = self.backend.writer()?.release_savepoint(SP);
+                if let Some(loaded) = &stat_loads {
+                    self.vm_stats_changed(loaded);
+                }
                 return r;
             }
             let _ = self.backend.writer()?.rollback_to_savepoint(SP);

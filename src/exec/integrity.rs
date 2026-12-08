@@ -48,7 +48,7 @@ fn be_u32(buf: &[u8], at: usize) -> u32 {
 /// auto-vacuum header expectations, and every b-tree root, then finish with
 /// [`check_never_used`](Self::check_never_used). All problem messages append to
 /// the caller's list, capped at its `max_err` (SQLite's `mxErr`).
-pub(super) struct PageAccounting<'a> {
+pub(crate) struct PageAccounting<'a> {
     src: &'a dyn PageSource,
     /// Total pages in the database (`IntegrityCk.nCkPage`).
     n_page: u32,
@@ -81,7 +81,7 @@ impl<'a> PageAccounting<'a> {
     /// another in-process connection may have committed since this
     /// connection's parsed-header snapshot was taken, and the page cache — but
     /// not that snapshot — is revalidated at statement boundaries.
-    pub(super) fn new(src: &'a dyn PageSource, max_err: usize) -> PageAccounting<'a> {
+    pub(crate) fn new(src: &'a dyn PageSource, max_err: usize) -> PageAccounting<'a> {
         let n_page = src.page_count();
         let header = src.header();
         let (freelist_trunk, freelist_count, largest_root_page, incremental_vacuum) =
@@ -157,7 +157,7 @@ impl<'a> PageAccounting<'a> {
     /// Walk the freelist from the database header, marking every trunk and
     /// leaf page and verifying the traversal covers exactly the header's
     /// `freelist_count` pages (SQLite's `checkList(isFreeList=1)` call).
-    pub(super) fn check_freelist(&mut self, problems: &mut Vec<String>) {
+    pub(crate) fn check_freelist(&mut self, problems: &mut Vec<String>) {
         let (trunk, count) = (self.freelist_trunk, self.freelist_count);
         self.check_list(true, trunk, count, "Freelist: ", problems);
     }
@@ -166,7 +166,7 @@ impl<'a> PageAccounting<'a> {
     /// in auto-vacuum mode the header's largest-root-page field must equal the
     /// largest root in the catalog; outside it the incremental-vacuum flag must
     /// be clear.
-    pub(super) fn check_rootpage_header(&mut self, max_root: u32, problems: &mut Vec<String>) {
+    pub(crate) fn check_rootpage_header(&mut self, max_root: u32, problems: &mut Vec<String>) {
         if self.auto_vacuum {
             if max_root != self.largest_root_page {
                 self.push(
@@ -264,7 +264,7 @@ impl<'a> PageAccounting<'a> {
     /// plus whole-file accounting — every page of the tree and every overflow
     /// chain hanging off its cells is marked in the shared bitmap (SQLite's
     /// per-root `checkTreePage` call, including the root ptrmap check).
-    pub(super) fn check_tree(&mut self, root: u32, label: &str, problems: &mut Vec<String>) {
+    pub(crate) fn check_tree(&mut self, root: u32, label: &str, problems: &mut Vec<String>) {
         if self.auto_vacuum && root > 1 {
             self.check_ptrmap(
                 root,
@@ -407,7 +407,7 @@ impl<'a> PageAccounting<'a> {
     /// that no traversal marked is reported `Page N: never used` — except
     /// pointer-map pages under auto-vacuum, which are expected to be unmarked
     /// (and conversely must never be referenced by a tree).
-    pub(super) fn check_never_used(&mut self, problems: &mut Vec<String>) {
+    pub(crate) fn check_never_used(&mut self, problems: &mut Vec<String>) {
         for pg in 1..=self.n_page {
             if self.full(problems) {
                 break;

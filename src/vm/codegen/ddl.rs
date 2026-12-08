@@ -67,7 +67,8 @@ pub struct DdlParse {
     /// `db->flags & SQLITE_LegacyFileFmt`.
     pub legacy_file_fmt: bool,
     /// The main database is in auto-vacuum mode (`OP_Destroy` may move a
-    /// root page, which `exec` does not port yet).
+    /// root page; `destroyRootPage`'s nested `UPDATE` then fixes
+    /// `sqlite_schema`).
     pub auto_vacuum: bool,
     /// `u1.cr.regRowid`: the `sqlite_schema` rowid of the table under
     /// construction.
@@ -79,6 +80,12 @@ pub struct DdlParse {
     /// Every object of the main schema (`tblHash`, `idxHash`, `trigHash`),
     /// including those the VM's own schema does not model.
     pub objects: Vec<SchemaObject>,
+    /// `PRAGMA`: the connection's answer for a pragma whose program returns
+    /// a value `sqlite3Pragma` reads from `db` at compile time (see
+    /// `pragma::pragma_reads_connection`), one entry per result row.
+    pub pragma_rows: Option<Vec<Vec<crate::value::Value>>>,
+    /// `db->nAnalysisLimit` (`PRAGMA analysis_limit`), for `ANALYZE`.
+    pub analysis_limit: i32,
 }
 
 impl Default for DdlParse {
@@ -93,6 +100,8 @@ impl Default for DdlParse {
             reg_root: 0,
             addr_cr_tab: 0,
             objects: Vec::new(),
+            pragma_rows: None,
+            analysis_limit: 0,
         }
     }
 }
@@ -123,6 +132,7 @@ pub fn sqlite3_prepare_ddl(p: &mut Parse, stmt: &Statement) -> Result<()> {
         Statement::Alter(a) => super::alter::sqlite3_alter(p, a)?,
         Statement::Attach { file, name } => super::attach::sqlite3_attach(p, file, name)?,
         Statement::Detach(name) => super::attach::sqlite3_detach(p, name)?,
+        Statement::Analyze(name) => super::analyze::sqlite3_analyze(p, name.as_deref())?,
         Statement::Reindex { schema, name } => {
             sqlite3_reindex(p, schema.as_deref(), name.as_deref())?
         }
@@ -848,11 +858,6 @@ pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result
     let tab = if is_view {
         None
     } else {
-        if p.ddl.auto_vacuum {
-            return Err(Error::Unsupported(
-                "vm: OP_Destroy in an auto-vacuum database",
-            ));
-        }
         // The table as sqlite3InitCallback builds it (tables with
         // triggers are absent from the VM schema, so rebuild it here).
         let not_modelled = || Error::Unsupported("vm: DROP of a table not modelled");
@@ -941,11 +946,6 @@ pub fn sqlite3_drop_index(p: &mut Parse, d: &ast::Drop) -> Result<()> {
     // An index of a UNIQUE / PRIMARY KEY constraint cannot be dropped.
     if obj.sql.is_none() {
         return Err(Error::Unsupported("vm: constraint index"));
-    }
-    if p.ddl.auto_vacuum {
-        return Err(Error::Unsupported(
-            "vm: OP_Destroy in an auto-vacuum database",
-        ));
     }
     p.begin_write_operation(true, i_db);
     sqlite3_nested_parse(

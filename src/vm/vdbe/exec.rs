@@ -198,7 +198,7 @@ fn write_pager<'a>(
 }
 
 /// A fresh private in-memory database for an ephemeral table or index.
-fn ephemeral_pager() -> Result<Box<WritePager>> {
+pub(super) fn ephemeral_pager() -> Result<Box<WritePager>> {
     use crate::vfs::Vfs;
     let vfs = crate::vfs::memory::MemoryVfs::new();
     let file = vfs.open("ephemeral", crate::vfs::OpenFlags::READ_WRITE_CREATE)?;
@@ -1001,6 +1001,7 @@ impl<'v> VdbeExec<'v> {
                         _ => return Err(Error::Unsupported("vm: SetCookie field")),
                     }
                 }
+                OP_OpenRead if op.p3 == 1 => self.op_open_read_temp(op)?,
                 OP_ReopenIdx | OP_OpenRead | OP_OpenWrite => {
                     if op.opcode == OP_ReopenIdx
                         && let Some(Some(c)) = self.cursors.get_mut(op.p1 as usize)
@@ -1378,11 +1379,13 @@ impl<'v> VdbeExec<'v> {
                     let PagerRef::Write(wp) = &mut env.main else {
                         return Err(Error::Error("attempt to write a readonly database".into()));
                     };
-                    if wp.header().largest_root_page != 0 {
-                        return Err(Error::Unsupported("vm: OP_Destroy in auto-vacuum database"));
-                    }
-                    crate::btree::index_writer::free_tree(wp, op.p1 as u32)?;
-                    self.a_mem[op.p2 as usize].set_int(0);
+                    let moved = if wp.header().largest_root_page != 0 {
+                        super::exec_ddl::btree_drop_table_autovacuum(wp, op.p1 as u32)?
+                    } else {
+                        crate::btree::index_writer::free_tree(wp, op.p1 as u32)?;
+                        0
+                    };
+                    self.a_mem[op.p2 as usize].set_int(moved);
                 }
                 OP_Clear => {
                     if op.p2 != 0 {
@@ -1575,12 +1578,16 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_Offset => return Err(Error::Unsupported("vm: opcode Offset")),
                 OP_Function if super::exec_ddl::is_attach_call(op) => self.op_attach(op)?,
+                OP_Function if super::exec_analyze::is_stat_call(op) => self.op_stat_func(op)?,
+                // The statistics are reloaded by the caller after ANALYZE.
+                OP_LoadAnalysis => {}
                 OP_Function | OP_PureFunc => self.op_function(op, env)?,
                 OP_AggStep | OP_AggStep1 | OP_AggInverse => self.op_agg_step(op, env)?,
                 OP_AggValue | OP_AggFinal => self.op_agg_final(op, env)?,
                 OP_OpenDup => self.op_open_dup(op)?,
                 OP_RowCell => return Err(Error::Unsupported("vm: opcode RowCell")),
-                OP_IFindKey => return Err(Error::Unsupported("vm: opcode IFindKey")),
+                OP_IFindKey => self.op_ifind_key(op),
+                OP_IntegrityCk => self.op_integrity_ck(op, env)?,
                 OP_Program => {
                     if self.op_program(op, pc as i32, env)? {
                         a_op = self.cur_ops();
@@ -1611,7 +1618,7 @@ impl<'v> VdbeExec<'v> {
         self.rowsets.entry(reg).or_default()
     }
 
-    fn open_ephemeral(
+    pub(super) fn open_ephemeral(
         &mut self,
         i: i32,
         n_field: u16,
