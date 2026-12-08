@@ -1,8 +1,8 @@
 //! Error and result types.
 //!
 //! graphitesql mirrors SQLite's primary result codes so that callers familiar
-//! with SQLite get predictable, recognizable errors. The extended result codes
-//! will be layered on as the engine grows (tracked in `ROADMAP.md`).
+//! with SQLite get predictable, recognizable errors; [`Error::extended_code`]
+//! adds SQLite's extended constraint codes.
 
 use alloc::string::String;
 use core::fmt;
@@ -35,8 +35,16 @@ pub enum Error {
     Busy,
     /// Access permission denied (`SQLITE_PERM` / `SQLITE_CANTOPEN`).
     CantOpen(String),
-    /// A constraint violation (`SQLITE_CONSTRAINT`).
+    /// A constraint violation (`SQLITE_CONSTRAINT`). The message names the
+    /// constraint the way SQLite's `errmsg` does; [`Error::extended_code`]
+    /// derives the extended code from it (`NOT NULL` → 1299, `CHECK` → 275, …).
     Constraint(String),
+    /// A constraint violation (`SQLITE_CONSTRAINT`) whose extended result code
+    /// the message alone does not determine — a `PRIMARY KEY` or rowid conflict
+    /// (worded like a `UNIQUE` one, as in SQLite) or a trigger's `RAISE()` with
+    /// arbitrary text. The `i32` is the exact extended code (e.g.
+    /// `SQLITE_CONSTRAINT_PRIMARYKEY` = 1555); the message is SQLite's `errmsg`.
+    ConstraintCode(String, i32),
     /// SQL could not be tokenized or parsed, or a logic error in SQL
     /// (`SQLITE_ERROR`, surfaced separately for clearer diagnostics).
     Parse(String),
@@ -83,14 +91,49 @@ impl Error {
             | Error::Parse(_)
             | Error::ParseAt(..)
             | Error::Unsupported(_) => 1, // SQLITE_ERROR
-            Error::Corrupt(_) => 11,    // SQLITE_CORRUPT
-            Error::Io(_) => 10,         // SQLITE_IOERR
-            Error::Busy => 5,           // SQLITE_BUSY
-            Error::CantOpen(_) => 14,   // SQLITE_CANTOPEN
-            Error::Constraint(_) => 19, // SQLITE_CONSTRAINT
-            Error::Abort(_) => 4,       // SQLITE_ABORT
-            Error::Locked(_) => 6,      // SQLITE_LOCKED
+            Error::Corrupt(_) => 11,  // SQLITE_CORRUPT
+            Error::Io(_) => 10,       // SQLITE_IOERR
+            Error::Busy => 5,         // SQLITE_BUSY
+            Error::CantOpen(_) => 14, // SQLITE_CANTOPEN
+            Error::Constraint(_) | Error::ConstraintCode(..) => 19, // SQLITE_CONSTRAINT
+            Error::Abort(_) => 4,     // SQLITE_ABORT
+            Error::Locked(_) => 6,    // SQLITE_LOCKED
         }
+    }
+
+    /// The SQLite *extended* result code for this error (what
+    /// `sqlite3_extended_errcode` reports): for a constraint violation one of
+    /// `SQLITE_CONSTRAINT_CHECK` (275), `_FOREIGNKEY` (787), `_NOTNULL` (1299),
+    /// `_PRIMARYKEY` (1555), `_TRIGGER` (1811), `_UNIQUE` (2067), `_ROWID`
+    /// (2579) or `_DATATYPE` (3091), else the plain constraint code; for every
+    /// other error the same value as [`code`](Self::code).
+    pub fn extended_code(&self) -> i32 {
+        match self {
+            Error::ConstraintCode(_, c) => *c,
+            Error::Constraint(m) => {
+                let starts = |p: &str| m.starts_with(p);
+                if starts("UNIQUE constraint failed") {
+                    2067
+                } else if starts("NOT NULL constraint failed") {
+                    1299
+                } else if starts("CHECK constraint failed") {
+                    275
+                } else if starts("FOREIGN KEY constraint failed") {
+                    787
+                } else if starts("cannot store ") {
+                    3091
+                } else {
+                    19
+                }
+            }
+            _ => self.code(),
+        }
+    }
+
+    /// Whether this is a constraint violation (`SQLITE_CONSTRAINT`, either
+    /// [`Constraint`](Self::Constraint) or [`ConstraintCode`](Self::ConstraintCode)).
+    pub fn is_constraint(&self) -> bool {
+        matches!(self, Error::Constraint(_) | Error::ConstraintCode(..))
     }
 
     /// The byte offset of the offending token within the parsed SQL, when known (a
@@ -118,7 +161,7 @@ impl fmt::Display for Error {
             // constraint failed: t.a`, `CHECK constraint failed: …`, a `RAISE()`
             // string, the STRICT `cannot store …` text), matching sqlite's
             // `errmsg` verbatim — so no redundant outer prefix is added.
-            Error::Constraint(m) => write!(f, "{m}"),
+            Error::Constraint(m) | Error::ConstraintCode(m, _) => write!(f, "{m}"),
             Error::Parse(m) | Error::ParseAt(m, _) => write!(f, "SQL error: {m}"),
             Error::Unsupported(m) => write!(f, "not yet implemented: {m}"),
             // SQLite's own message, verbatim (like `Constraint`).
@@ -150,5 +193,10 @@ mod tests {
         );
         assert_eq!(Error::Error("no such column: x".to_string()).code(), 1);
         assert_eq!(Error::Constraint("UNIQUE …".to_string()).code(), 19);
+        let pk = Error::ConstraintCode("UNIQUE constraint failed: t.a".to_string(), 1555);
+        assert_eq!((pk.code(), pk.extended_code()), (19, 1555));
+        let nn = Error::Constraint("NOT NULL constraint failed: t.a".to_string());
+        assert_eq!(nn.extended_code(), 1299);
+        assert_eq!(Error::Busy.extended_code(), 5);
     }
 }

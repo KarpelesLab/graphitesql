@@ -175,8 +175,7 @@ impl Schema {
         &self.objects
     }
 
-    /// Find a table by name (case-sensitive for now; SQLite folds ASCII case —
-    /// tracked for Phase 9).
+    /// Find a table by name. Like SQLite, names match ASCII case-insensitively.
     pub fn table(&self, name: &str) -> Option<&SchemaObject> {
         self.find(ObjectType::Table, name)
     }
@@ -188,15 +187,15 @@ impl Schema {
 
     /// All indexes attached to the named table.
     pub fn indexes_on<'a>(&'a self, table: &'a str) -> impl Iterator<Item = &'a SchemaObject> + 'a {
-        self.objects
-            .iter()
-            .filter(move |o| o.obj_type == ObjectType::Index && o.tbl_name == table)
+        self.objects.iter().filter(move |o| {
+            o.obj_type == ObjectType::Index && o.tbl_name.eq_ignore_ascii_case(table)
+        })
     }
 
     fn find(&self, ty: ObjectType, name: &str) -> Option<&SchemaObject> {
         self.objects
             .iter()
-            .find(|o| o.obj_type == ty && o.name == name)
+            .find(|o| o.obj_type == ty && o.name.eq_ignore_ascii_case(name))
     }
 }
 

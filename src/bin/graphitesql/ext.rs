@@ -441,6 +441,10 @@ impl Shell {
         // Like the sqlite3 shell, run in defensive mode (shadow tables
         // read-only) unless started with `--unsafe-testing`.
         conn.set_defensive(!crate::UNSAFE_TESTING.with(|u| u.get()));
+        // The sqlite3 shell is built with SQLITE_DQS=0: a new connection takes
+        // no double-quoted string literals (`.dbconfig dqs_dml on` enables).
+        conn.set_dqs_dml(false);
+        conn.set_dqs_ddl(false);
         self.register_functions(conn);
         if self.safe_mode_persist {
             install_safe_auth(conn);
@@ -1039,6 +1043,97 @@ pub fn install_safe_auth(conn: &Connection) {
                 }
             }
             _ => {}
+        }
+        0
+    });
+}
+
+/// The authorizer action names, indexed by code (the shell's `azAction`).
+const AUTH_ACTIONS: [&str; 34] = [
+    "",
+    "CREATE_INDEX",
+    "CREATE_TABLE",
+    "CREATE_TEMP_INDEX",
+    "CREATE_TEMP_TABLE",
+    "CREATE_TEMP_TRIGGER",
+    "CREATE_TEMP_VIEW",
+    "CREATE_TRIGGER",
+    "CREATE_VIEW",
+    "DELETE",
+    "DROP_INDEX",
+    "DROP_TABLE",
+    "DROP_TEMP_INDEX",
+    "DROP_TEMP_TABLE",
+    "DROP_TEMP_TRIGGER",
+    "DROP_TEMP_VIEW",
+    "DROP_TRIGGER",
+    "DROP_VIEW",
+    "INSERT",
+    "PRAGMA",
+    "READ",
+    "SELECT",
+    "TRANSACTION",
+    "UPDATE",
+    "ATTACH",
+    "DETACH",
+    "ALTER_TABLE",
+    "REINDEX",
+    "ANALYZE",
+    "CREATE_VTABLE",
+    "DROP_VTABLE",
+    "FUNCTION",
+    "SAVEPOINT",
+    "RECURSIVE",
+];
+
+/// `.auth on`: the shell's `shellAuth`, printing every authorizer call as
+/// `authorizer: ACTION 'arg' … -> OK` (and still enforcing safe mode).
+pub fn install_auth_trace(conn: &Connection, safe: bool) {
+    let q = |s: Option<&str>| match s {
+        Some(s) => format!("'{}'", s.replace('\'', "''")),
+        None => "NULL".to_string(),
+    };
+    conn.set_authorizer(move |op, a1, a2, a3, a4| {
+        let name = AUTH_ACTIONS.get(op as usize).copied().unwrap_or("");
+        let line = format!(
+            "authorizer: {name} {} {} {} {} -> OK\n",
+            q(a1),
+            q(a2),
+            q(a3),
+            q(a4)
+        );
+        super::cli_stdout(line.as_bytes());
+        if safe {
+            match op {
+                24 => {
+                    SAFE_VIOLATION.with(|v| {
+                        v.borrow_mut()
+                            .get_or_insert_with(|| "cannot run ATTACH in safe mode".into());
+                    });
+                }
+                31 => {
+                    const PROHIBITED: [&str; 8] = [
+                        "edit",
+                        "fts3_tokenizer",
+                        "load_extension",
+                        "readfile",
+                        "realpath",
+                        "writefile",
+                        "zipfile",
+                        "zipfile_cds",
+                    ];
+                    if let Some(f) = a2
+                        && let Some(p) = PROHIBITED.iter().find(|p| p.eq_ignore_ascii_case(f))
+                    {
+                        SAFE_VIOLATION.with(|v| {
+                            v.borrow_mut().get_or_insert_with(|| {
+                                format!("cannot use the {p}() function in safe mode")
+                            });
+                        });
+                    }
+                }
+                _ => {}
+            }
         }
         0
     });

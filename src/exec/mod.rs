@@ -14,12 +14,16 @@
 //! (the `-wal` overlay is detected automatically).
 
 mod auth_func;
+mod auth_seq;
 mod backup;
 mod blob;
+mod canon_names;
+mod constraint_code;
 mod correlated_seek;
 mod cte_limit;
 pub mod datetime;
 mod defensive;
+mod dqs;
 pub mod eval;
 mod explain;
 pub mod func;
@@ -32,6 +36,7 @@ mod raw_sql;
 mod rename_join_check;
 mod shared_cache;
 mod stat4;
+mod udaf_rowmajor;
 pub mod vdbe;
 mod where_plan;
 mod window;
@@ -307,6 +312,15 @@ pub struct Connection {
     /// `no_std` builds (which have no entropy source) — non-determinism that no
     /// differential test can observe either way.
     rng_state: core::cell::Cell<u64>,
+    /// The current group's row-major user-aggregate values (see
+    /// `udaf_rowmajor`).
+    udaf_cache: core::cell::RefCell<Vec<(Expr, Value)>>,
+    /// `SQLITE_DBCONFIG_DQS_DML` / `_DDL`: whether a double-quoted identifier
+    /// that names no column is a string literal in DML / DDL statements.
+    dqs_dml: core::cell::Cell<bool>,
+    dqs_ddl: core::cell::Cell<bool>,
+    /// The setting in force for the running statement (see `dqs`).
+    dqs_now: core::cell::Cell<bool>,
     /// `PRAGMA cache_size` setting, round-tripped verbatim (a positive value is a
     /// page count, a negative value is KiB; default −2000). graphite keeps every
     /// page resident, so this is reported back but does not bound a real cache.
@@ -465,8 +479,9 @@ pub struct Connection {
     #[allow(clippy::type_complexity)]
     rollback_hook: core::cell::RefCell<Option<Box<dyn FnMut()>>>,
     /// The authorizer callback, the equivalent of `sqlite3_set_authorizer`:
-    /// consulted while preparing a statement with the action code and up to two
-    /// action-specific string arguments (e.g. table and column). Returning
+    /// consulted while preparing a statement with the action code, two
+    /// action-specific string arguments (e.g. table and column), the database
+    /// name and the trigger / view context. Returning
     /// [`SQLITE_DENY`](AuthResult::Deny) rejects the statement; `SQLITE_OK` allows
     /// it. `None` when unset.
     #[allow(clippy::type_complexity)]
@@ -498,8 +513,7 @@ pub struct Connection {
     read_uncommitted: core::cell::Cell<bool>,
 }
 
-/// SQLite authorizer action codes (a subset covering the statement-level
-/// operations graphitesql authorizes). Passed to the callback registered with
+/// SQLite authorizer action codes, passed to the callback registered with
 /// [`Connection::set_authorizer`].
 #[allow(missing_docs)]
 pub mod auth_action {
@@ -531,6 +545,11 @@ pub mod auth_action {
     pub const DROP_VTABLE: i32 = 30;
     pub const FUNCTION: i32 = 31;
     pub const SAVEPOINT: i32 = 32;
+    pub const DROP_TEMP_INDEX: i32 = 12;
+    pub const DROP_TEMP_TABLE: i32 = 13;
+    pub const DROP_TEMP_TRIGGER: i32 = 14;
+    pub const DROP_TEMP_VIEW: i32 = 15;
+    pub const RECURSIVE: i32 = 33;
 }
 
 /// The result of an authorizer callback (`SQLITE_OK` / `SQLITE_DENY` /
@@ -542,8 +561,8 @@ pub enum AuthResult {
     /// Reject the whole statement with an authorization error (`SQLITE_DENY`, 1).
     Deny = 1,
     /// Disallow this action without failing the statement (`SQLITE_IGNORE`, 2).
-    /// graphitesql treats it like `Deny` for the statement-level actions it
-    /// authorizes (the read-column NULL substitution is not modeled).
+    /// graphitesql accepts it for a column read or function call (the NULL
+    /// substitution is not modeled) and treats it like `Deny` otherwise.
     Ignore = 2,
 }
 
@@ -722,6 +741,10 @@ impl Connection {
             swap_active: core::cell::Cell::new(None),
             vtab_registry: VTabRegistry::with_builtins(),
             rng_state: core::cell::Cell::new(initial_rng_seed()),
+            udaf_cache: core::cell::RefCell::default(),
+            dqs_dml: core::cell::Cell::new(true),
+            dqs_ddl: core::cell::Cell::new(true),
+            dqs_now: core::cell::Cell::new(true),
             cache_size: core::cell::Cell::new(-2000),
             dv_counter: core::cell::Cell::new(1),
             dv_seen_cc: core::cell::Cell::new(None),
@@ -802,6 +825,10 @@ impl Connection {
             swap_active: core::cell::Cell::new(None),
             vtab_registry: VTabRegistry::with_builtins(),
             rng_state: core::cell::Cell::new(initial_rng_seed()),
+            udaf_cache: core::cell::RefCell::default(),
+            dqs_dml: core::cell::Cell::new(true),
+            dqs_ddl: core::cell::Cell::new(true),
+            dqs_now: core::cell::Cell::new(true),
             cache_size: core::cell::Cell::new(-2000),
             dv_counter: core::cell::Cell::new(1),
             dv_seen_cc: core::cell::Cell::new(None),
@@ -4376,7 +4403,15 @@ impl Connection {
         if self.shared_cache.is_some() {
             self.shared_cache_schema_check()?;
         }
-        self.run_authorizer(&stmt)?;
+        let _dqs = self.dqs_scope(&stmt);
+        // A statement `query` rejects (non-SELECT) is not prepared, so it is
+        // not authorized either (the caller re-runs it through `execute`).
+        if matches!(
+            stmt,
+            Statement::Select(_) | Statement::Pragma(_) | Statement::Explain { .. }
+        ) {
+            self.run_authorizer(&stmt)?;
+        }
         self.check_defensive(&stmt)?;
         // A bare autocommit `SELECT` takes a transient cross-process `Shared` lock for
         // the duration of the read (ROADMAP C9b-3), so a foreign process mid-write
@@ -6442,25 +6477,23 @@ impl Connection {
 
     /// Register an authorizer callback — the equivalent of
     /// `sqlite3_set_authorizer`. While preparing each statement the callback is
-    /// consulted with an [action code](auth_action) and up to two action-specific
+    /// consulted with an [action code](auth_action), two action-specific
     /// string arguments (e.g. a table and column, or a pragma name and value),
-    /// plus the database name and the triggering trigger name (currently always
-    /// `Some("main")` and `None`). Returning `SQLITE_DENY` (1) rejects the whole
-    /// statement with an authorization error; `SQLITE_OK` (0) allows it.
-    /// `SQLITE_IGNORE` (2) is treated like `SQLITE_DENY` for the statement-level
-    /// actions authorized here.
+    /// the database name, and the innermost trigger or view the action comes
+    /// from — the same calls, with the same arguments and in the same order, as
+    /// SQLite makes (what the sqlite3 shell prints under `.auth on`): a `READ`
+    /// per resolved column, a `FUNCTION` per function call, the nested
+    /// `sqlite_master` writes of DDL, the compiled trigger programs of DML.
+    /// Not reproduced: the internal statements of `ALTER TABLE` and `VACUUM`,
+    /// and the `FUNCTION` checks SQLite makes when it codes a read of a column
+    /// whose `DEFAULT` calls a function.
     ///
-    /// graphitesql authorizes the *statement-level* action of each statement
-    /// (`SELECT` / `INSERT` / `UPDATE` / `DELETE`, the `CREATE`/`DROP` family,
-    /// `ALTER`, `TRANSACTION`, `SAVEPOINT`, `PRAGMA`, `ATTACH`/`DETACH`,
-    /// `ANALYZE`, `REINDEX`) with its primary object name, plus a `READ` action
-    /// naming the table of a single-table `SELECT`, and a `FUNCTION` action
-    /// (arg2 = function name, database `None`) for every SQL function the
-    /// statement calls — including a column `DEFAULT`'s functions when the table
-    /// is created and when an `INSERT` falls back on that default. A denied
-    /// function fails with `not authorized to use function: NAME`. Per-column
-    /// `READ` granularity is not modeled — enough to build a read-only or
-    /// per-table/operation/function sandbox, which is the common use.
+    /// Returning `SQLITE_DENY` (1) rejects the whole statement (`access to
+    /// tbl.col is prohibited` for a `READ`, `not authorized to use function:
+    /// NAME` for a `FUNCTION`, else `not authorized`); `SQLITE_OK` (0) allows
+    /// it. `SQLITE_IGNORE` (2) of a `READ` or `FUNCTION` is accepted (SQLite
+    /// would substitute NULL, which is not modeled) and of any other action
+    /// rejects the statement.
     ///
     /// The callback is detached while it runs so it cannot recurse.
     pub fn set_authorizer<F>(&self, cb: F)
@@ -6571,25 +6604,6 @@ impl Connection {
         *self.authorizer.borrow_mut() = None;
     }
 
-    /// Consult the authorizer for one action; `Err` (not authorized) when it
-    /// returns a non-zero code (`DENY`/`IGNORE`). A no-op returning `Ok` when no
-    /// authorizer is set. Detaches the callback while it runs so it cannot recurse.
-    fn authorize(&self, action: i32, arg1: Option<&str>, arg2: Option<&str>) -> Result<()> {
-        let taken = self.authorizer.borrow_mut().take();
-        let Some(mut cb) = taken else { return Ok(()) };
-        let rc = cb(action, arg1, arg2, Some("main"), None);
-        let mut slot = self.authorizer.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(cb);
-        }
-        drop(slot);
-        if rc == AuthResult::Ok as i32 {
-            Ok(())
-        } else {
-            Err(Error::Error("not authorized".into()))
-        }
-    }
-
     /// Whether an authorizer is currently registered (a cheap pre-check so the
     /// classification walk is skipped entirely on the common no-authorizer path).
     fn has_authorizer(&self) -> bool {
@@ -6599,74 +6613,10 @@ impl Connection {
     /// Authorize a parsed statement before it runs, firing the authorizer for its
     /// statement-level action(s). Returns the authorization error on a denial.
     fn run_authorizer(&self, stmt: &Statement) -> Result<()> {
-        use auth_action as a;
         if !self.has_authorizer() {
             return Ok(());
         }
-        match stmt {
-            Statement::Select(sel) => {
-                self.authorize(a::SELECT, None, None)?;
-                // A single-table SELECT also emits a `READ` for the table it reads
-                // (arg2 left empty — per-column granularity for joins/subqueries is
-                // not modeled), so a sandbox can deny reads of a specific table.
-                if let Some(from) = &sel.from
-                    && from.joins.is_empty()
-                    && from.first.subquery.is_none()
-                    && from.first.tvf_args.is_none()
-                    && !from.first.name.is_empty()
-                {
-                    self.authorize(a::READ, Some(&from.first.name), Some(""))?;
-                }
-            }
-            Statement::Insert(ins) => self.authorize(a::INSERT, Some(&ins.table), None)?,
-            Statement::Delete(del) => self.authorize(a::DELETE, Some(&del.table), None)?,
-            Statement::Update(upd) => {
-                for (col, _) in &upd.assignments {
-                    self.authorize(a::UPDATE, Some(&upd.table), Some(col))?;
-                }
-            }
-            Statement::CreateTable(ct) => self.authorize(a::CREATE_TABLE, Some(&ct.name), None)?,
-            Statement::CreateIndex(ci) => {
-                self.authorize(a::CREATE_INDEX, Some(&ci.name), Some(&ci.table))?
-            }
-            Statement::CreateView(cv) => self.authorize(a::CREATE_VIEW, Some(&cv.name), None)?,
-            Statement::CreateTrigger(ctr) => {
-                self.authorize(a::CREATE_TRIGGER, Some(&ctr.name), Some(&ctr.table))?
-            }
-            Statement::CreateVirtualTable(cvt) => {
-                self.authorize(a::CREATE_VTABLE, Some(&cvt.name), None)?
-            }
-            Statement::Drop(d) => {
-                let code = match d.kind {
-                    sql::ast::DropKind::Table => a::DROP_TABLE,
-                    sql::ast::DropKind::Index => a::DROP_INDEX,
-                    sql::ast::DropKind::View => a::DROP_VIEW,
-                    sql::ast::DropKind::Trigger => a::DROP_TRIGGER,
-                };
-                self.authorize(code, Some(&d.name), None)?;
-            }
-            Statement::Alter(al) => self.authorize(a::ALTER_TABLE, Some(&al.table), None)?,
-            Statement::Pragma(p) => self.authorize(a::PRAGMA, Some(&p.name), None)?,
-            Statement::Begin => self.authorize(a::TRANSACTION, Some("BEGIN"), None)?,
-            Statement::Commit => self.authorize(a::TRANSACTION, Some("COMMIT"), None)?,
-            Statement::Rollback => self.authorize(a::TRANSACTION, Some("ROLLBACK"), None)?,
-            Statement::Savepoint(name) => {
-                self.authorize(a::SAVEPOINT, Some("BEGIN"), Some(name))?
-            }
-            Statement::Release(name) => {
-                self.authorize(a::SAVEPOINT, Some("RELEASE"), Some(name))?
-            }
-            Statement::RollbackTo(name) => {
-                self.authorize(a::SAVEPOINT, Some("ROLLBACK"), Some(name))?
-            }
-            Statement::Attach { .. } => self.authorize(a::ATTACH, None, None)?,
-            Statement::Detach(name) => self.authorize(a::DETACH, Some(name), None)?,
-            Statement::Analyze(_) => self.authorize(a::ANALYZE, None, None)?,
-            Statement::Reindex { .. } => self.authorize(a::REINDEX, None, None)?,
-            // EXPLAIN / VACUUM and any other statement are not separately authorized.
-            _ => {}
-        }
-        self.authorize_functions(stmt)
+        self.run_auth_sequence(stmt)
     }
 
     /// Fire the update hook (if any) for one row change. Takes the callback out
@@ -6719,6 +6669,7 @@ impl Connection {
         } else {
             self.execute_params_inner(sql, params)
         };
+        let r = r.map_err(|e| self.classify_constraint(e));
         self.exec_depth.set(self.exec_depth.get() - 1);
         self.shared_cache_end();
         // Record the on-disk change counter this connection's own statement left
@@ -6733,6 +6684,19 @@ impl Connection {
 
     fn execute_params_inner(&mut self, sql: &str, params: &Params) -> Result<usize> {
         let stmt = self.parse_cached(sql)?;
+        let prev_dqs = self.dqs_now.get();
+        self.dqs_enter(&stmt);
+        let r = self.execute_parsed_stmt(stmt, sql, params);
+        self.dqs_now.set(prev_dqs);
+        r
+    }
+
+    fn execute_parsed_stmt(
+        &mut self,
+        stmt: Statement,
+        sql: &str,
+        params: &Params,
+    ) -> Result<usize> {
         self.run_authorizer(&stmt)?;
         self.check_defensive(&stmt)?;
         // Statement boundary: like the read path (`query_params`), drop any read
@@ -6779,7 +6743,7 @@ impl Connection {
                     self.defer_foreign_keys.set(false);
                     self.schema = Schema::read(self.backend.source())?;
                     self.fire_rollback_hook();
-                    return Ok(0);
+                    return Err(commit_hook_veto());
                 }
                 self.backend.writer()?.commit()?;
                 // Cross-database transaction: commit the temp + attached
@@ -6825,6 +6789,8 @@ impl Connection {
                         self.rollback_attached()?;
                         self.schema = Schema::read(self.backend.source())?;
                         self.fire_rollback_hook();
+                        self.defer_foreign_keys.set(false);
+                        return Err(commit_hook_veto());
                     } else {
                         self.backend.writer()?.commit()?;
                         self.commit_attached()?;
@@ -7021,6 +6987,31 @@ impl Connection {
                     DropKind::View => "view",
                     DropKind::Trigger => "trigger",
                 };
+                // An unqualified view / index / trigger resolves like a table:
+                // temp first, then main, then attached databases.
+                let ty = match s.kind {
+                    DropKind::Table => None,
+                    DropKind::Index => Some(crate::schema::ObjectType::Index),
+                    DropKind::View => Some(crate::schema::ObjectType::View),
+                    DropKind::Trigger => Some(crate::schema::ObjectType::Trigger),
+                };
+                if s.schema.is_none()
+                    && let Some(ty) = ty
+                {
+                    let has = |sc: &Schema| {
+                        sc.objects()
+                            .iter()
+                            .any(|o| o.obj_type == ty && o.name.eq_ignore_ascii_case(&s.name))
+                    };
+                    if self.temp_db.as_ref().is_some_and(|t| has(&t.schema)) {
+                        return Ok(DbRef::Temp);
+                    }
+                    if !has(&self.schema)
+                        && let Some(i) = self.attached.iter().position(|d| has(&d.schema))
+                    {
+                        return Ok(DbRef::Attached(i));
+                    }
+                }
                 self.resolve_db_or_missing(s.schema.as_deref(), &s.name, noun)
             }
             Statement::Alter(a) => {
@@ -7178,7 +7169,8 @@ impl Connection {
         }
     }
 
-    fn exec_parsed(&mut self, stmt: Statement, sql: &str, params: &Params) -> Result<usize> {
+    fn exec_parsed(&mut self, mut stmt: Statement, sql: &str, params: &Params) -> Result<usize> {
+        self.canonicalize_target_name(&mut stmt);
         // `PRAGMA query_only = ON` makes the connection read-only: any statement
         // that would open a write transaction (DML, every CREATE/DROP/ALTER,
         // VACUUM, ANALYZE) fails here before it runs, while reads, PRAGMAs, and
@@ -7346,6 +7338,7 @@ impl Connection {
                 self.backend.writer()?.rollback();
                 self.schema = Schema::read(self.backend.source())?;
                 self.fire_rollback_hook();
+                return Err(commit_hook_veto());
             } else {
                 self.backend.writer()?.commit()?;
                 // Refresh the catalog from the committed image.
@@ -7451,6 +7444,7 @@ impl Connection {
                         self.backend.writer()?.rollback();
                         self.schema = Schema::read(self.backend.source())?;
                         self.fire_rollback_hook();
+                        return Err(commit_hook_veto());
                     } else {
                         self.backend.writer()?.commit()?;
                         // DML leaves the catalog alone unless it bumped the
@@ -7506,7 +7500,25 @@ impl Connection {
     /// effects). Errors on `SELECT`/DDL — use [`query`](Self::query) or
     /// [`execute`](Self::execute) for those.
     pub fn execute_returning(&mut self, sql: &str, params: &Params) -> Result<QueryResult> {
+        self.execute_returning_inner(sql, params)
+            .map_err(|e| self.classify_constraint(e))
+    }
+
+    fn execute_returning_inner(&mut self, sql: &str, params: &Params) -> Result<QueryResult> {
         let stmt = self.parse_cached(sql)?;
+        let prev_dqs = self.dqs_now.get();
+        self.dqs_enter(&stmt);
+        let r = self.execute_returning_stmt(stmt, sql, params);
+        self.dqs_now.set(prev_dqs);
+        r
+    }
+
+    fn execute_returning_stmt(
+        &mut self,
+        stmt: Statement,
+        sql: &str,
+        params: &Params,
+    ) -> Result<QueryResult> {
         self.run_authorizer(&stmt)?;
         self.check_defensive(&stmt)?;
         let returning: &[ResultColumn] = match &stmt {
@@ -7520,7 +7532,7 @@ impl Connection {
             }
         };
         if returning.is_empty() {
-            self.execute_params(sql, params)?;
+            self.without_authorizer(|c| c.execute_params(sql, params))?;
             return Ok(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
@@ -7547,7 +7559,8 @@ impl Connection {
             }
         };
         self.returning_rows.borrow_mut().clear();
-        self.execute_params(sql, params)?;
+        // Already authorized above: the inner run must not re-consult it.
+        self.without_authorizer(|c| c.execute_params(sql, params))?;
         let rows = core::mem::take(&mut *self.returning_rows.borrow_mut());
         Ok(QueryResult { columns, rows })
     }
@@ -8207,11 +8220,9 @@ impl Connection {
 
     /// Whether every key column of `idx` is declared `NOT NULL` in its table.
     fn stat4_key_cols_not_null(&self, idx: &IndexMeta) -> Option<bool> {
-        let obj = self
-            .schema
-            .objects()
-            .iter()
-            .find(|o| o.name == idx.name && o.obj_type == crate::schema::ObjectType::Index)?;
+        let obj = self.schema.objects().iter().find(|o| {
+            o.name.eq_ignore_ascii_case(&idx.name) && o.obj_type == crate::schema::ObjectType::Index
+        })?;
         let meta = self.table_meta(&obj.tbl_name, None).ok()?;
         Some(idx.cols.iter().all(|&c| meta.not_null[c].is_some()))
     }
@@ -8351,7 +8362,7 @@ impl Connection {
     fn table_namespace_conflict(&self, name: &str) -> Option<Error> {
         use crate::schema::ObjectType;
         let obj = self.schema.objects().iter().find(|o| {
-            o.name == name
+            o.name.eq_ignore_ascii_case(name)
                 && matches!(
                     o.obj_type,
                     ObjectType::Table | ObjectType::View | ObjectType::Index
@@ -8378,6 +8389,11 @@ impl Connection {
     /// restored so a non-deterministic call (`random()` is legal in a CHECK)
     /// leaves no observable side effect. Column resolution is validated separately
     /// (and first), matching sqlite for the common single-fault expression.
+    /// Whether `lname` (lowercase) names a registered user scalar function.
+    fn is_user_function(&self, lname: &str) -> bool {
+        self.functions.contains_key(lname) || self.conn_functions.contains_key(lname)
+    }
+
     fn reject_unresolved_functions(&self, e: &Expr) -> Result<()> {
         let params = Params::default();
         let ctx = EvalCtx::rowless(&params).with_subqueries(self);
@@ -8420,7 +8436,16 @@ impl Connection {
                 let null_args: Vec<Expr> = core::iter::repeat_with(|| Expr::Literal(Literal::Null))
                     .take(args.len())
                     .collect();
-                if let Err(Error::Error(m)) = func::eval_scalar(name, &null_args, *star, &ctx)
+                // A registered user function must never be called outside real
+                // execution (SQLite resolves it by name only), so dry-resolve it
+                // without the connection: a builtin of the same name still
+                // checks its arity, and falling through to "no such function"
+                // just means the user function is the one that resolves.
+                let user = self.is_user_function(&lname);
+                let rowless = EvalCtx::rowless(&params);
+                let dry = if user { &rowless } else { &ctx };
+                if let Err(Error::Error(m)) = func::eval_scalar(name, &null_args, *star, dry)
+                    && !(user && m.starts_with("no such function: "))
                     && (m.starts_with("no such function: ")
                         || m.starts_with("wrong number of arguments to function "))
                 {
@@ -8450,6 +8475,10 @@ impl Connection {
     /// means the name is known). The RNG is snapshotted and restored so a
     /// non-deterministic builtin leaves no observable side effect.
     fn scalar_function_exists(&self, name: &str, nargs: usize, star: bool) -> bool {
+        // Never call a user function to find out (see `reject_unresolved_functions`).
+        if self.is_user_function(&name.to_ascii_lowercase()) {
+            return true;
+        }
         let params = Params::default();
         let ctx = EvalCtx::rowless(&params).with_subqueries(self);
         let null_args: Vec<Expr> = core::iter::repeat_with(|| Expr::Literal(Literal::Null))
@@ -8679,10 +8708,10 @@ impl Connection {
             for k in &c.constraints {
                 let bad = match k {
                     ColumnConstraint::Check(e, _) => {
-                        unknown_column_ref(e, &known, true, Some(&ct.name))
+                        unknown_column_ref(e, &known, true, Some(&ct.name), self.dqs_now.get())
                     }
                     ColumnConstraint::Generated { expr, .. } => {
-                        unknown_column_ref(expr, &known, false, Some(&ct.name))
+                        unknown_column_ref(expr, &known, false, Some(&ct.name), self.dqs_now.get())
                     }
                     _ => None,
                 };
@@ -8711,7 +8740,7 @@ impl Connection {
                 // `CURRENT_*`, and (deterministic or not) function calls, but not a
                 // reference to any column. Reject at CREATE like sqlite.
                 if let ColumnConstraint::Default(e, _) = k
-                    && unknown_column_ref(e, &[], false, None).is_some()
+                    && unknown_column_ref(e, &[], false, None, false).is_some()
                 {
                     return Err(Error::Error(format!(
                         "default value of column [{}] is not constant",
@@ -8738,7 +8767,9 @@ impl Connection {
         }
         for tc in &ct.constraints {
             if let TableConstraint::Check(e, _) = tc {
-                if let Some(col) = unknown_column_ref(e, &known, true, Some(&ct.name)) {
+                if let Some(col) =
+                    unknown_column_ref(e, &known, true, Some(&ct.name), self.dqs_now.get())
+                {
                     return Err(Error::Error(format!("no such column: {col}")));
                 }
                 self.reject_unresolved_functions(e)?;
@@ -10774,7 +10805,7 @@ impl Connection {
                     Ok(_) => Ok(()),
                     // Only a constraint violation is a changeset conflict; any
                     // other error propagates unchanged.
-                    Err(e @ Error::Constraint(_)) => {
+                    Err(e) if e.is_constraint() => {
                         // Classify: a colliding primary key is CONFLICT, any
                         // other constraint (secondary UNIQUE / NOT NULL / CHECK)
                         // is CONSTRAINT.
@@ -10805,7 +10836,7 @@ impl Connection {
                                     Ok(_) => Ok(()),
                                     // A row that also collides on a secondary
                                     // UNIQUE index is a separate CONSTRAINT.
-                                    Err(e2 @ Error::Constraint(_)) => {
+                                    Err(e2) if e2.is_constraint() => {
                                         let a2 = on_conflict(CT::Constraint);
                                         capture(a2);
                                         match a2 {
@@ -10966,7 +10997,7 @@ impl Connection {
                             },
                         ) {
                             Ok(_) => Ok(()),
-                            Err(e @ Error::Constraint(_)) => {
+                            Err(e) if e.is_constraint() => {
                                 let a2 = on_conflict(CT::Constraint);
                                 capture(a2);
                                 match a2 {
@@ -11929,7 +11960,8 @@ impl Connection {
             "rollback" => self.stmt_rollback_tx.set(true),
             _ => {} // "abort" — the default statement rollback
         }
-        Err(Error::Constraint(msg))
+        // SQLITE_CONSTRAINT_TRIGGER: the text is arbitrary, so carry the code.
+        Err(Error::ConstraintCode(msg, 1811))
     }
 
     /// The AUTOINCREMENT high-water mark stored for `table` in `sqlite_sequence`,
@@ -11970,6 +12002,27 @@ impl Connection {
             None => self.next_rowid(root)?,
         };
         insert_table(self.backend.writer()?, root, rid, &rec)?;
+        Ok(())
+    }
+
+    /// Rename `old`'s `sqlite_sequence` row (high-water mark `seq`) to `new`,
+    /// keeping its rowid.
+    fn rename_sequence(&mut self, old: &str, new: &str, seq: i64) -> Result<()> {
+        let Some(seq_obj) = self.schema.table("sqlite_sequence") else {
+            return Ok(());
+        };
+        let root = seq_obj.rootpage;
+        let meta = self.table_meta("sqlite_sequence", None)?;
+        let rid = self
+            .scan_table(&meta)?
+            .into_iter()
+            .find(|(_, v)| matches!(&v[0], Value::Text(t) if t == old))
+            .map(|(rid, _)| rid);
+        if let Some(rid) = rid {
+            let rec = encode_record(&[Value::Text(new.into()), Value::Integer(seq)]);
+            delete_table(self.backend.writer()?, root, rid)?;
+            insert_table(self.backend.writer()?, root, rid, &rec)?;
+        }
         Ok(())
     }
 
@@ -14191,7 +14244,7 @@ impl Connection {
         // collision differently from a duplicate index ("there is already a table
         // named X", and it says "table" even when X is a view).
         if self.schema.objects().iter().any(|o| {
-            o.name == ci.name
+            o.name.eq_ignore_ascii_case(&ci.name)
                 && matches!(
                     o.obj_type,
                     crate::schema::ObjectType::Table | crate::schema::ObjectType::View
@@ -14230,7 +14283,9 @@ impl Connection {
                 Expr::Collate { expr, .. } => expr.as_ref(),
                 other => other,
             };
-            if let Some(col) = unknown_column_ref(key, &known, false, Some(&ci.table)) {
+            if let Some(col) =
+                unknown_column_ref(key, &known, false, Some(&ci.table), self.dqs_now.get())
+            {
                 return Err(Error::Error(format!("no such column: {col}")));
             }
             self.reject_unresolved_functions(key)?;
@@ -14267,7 +14322,9 @@ impl Connection {
                     "subqueries prohibited in partial index WHERE clauses".into(),
                 ));
             }
-            if let Some(col) = unknown_column_ref(p, &known, true, Some(&ci.table)) {
+            if let Some(col) =
+                unknown_column_ref(p, &known, true, Some(&ci.table), self.dqs_now.get())
+            {
                 return Err(Error::Error(format!("no such column: {col}")));
             }
             self.reject_unresolved_functions(p)?;
@@ -16726,13 +16783,18 @@ impl Connection {
             .schema
             .objects()
             .iter()
-            .find(|o| o.obj_type == want && o.name == d.name)
+            .find(|o| o.obj_type == want && o.name.eq_ignore_ascii_case(&d.name))
             .cloned();
         let Some(obj) = target else {
             // SQLite's table↔view confusion hint when a same-named object of the
             // other kind exists. This fires even with `IF EXISTS` — that clause
             // suppresses a *missing* object, not a *wrong-type* one.
-            if let Some(other) = self.schema.objects().iter().find(|o| o.name == d.name) {
+            if let Some(other) = self
+                .schema
+                .objects()
+                .iter()
+                .find(|o| o.name.eq_ignore_ascii_case(&d.name))
+            {
                 match (d.kind, other.obj_type) {
                     (DropKind::Table, ObjectType::View) => {
                         return Err(Error::Error(format!(
@@ -16935,7 +16997,7 @@ impl Connection {
                         // A column `DEFAULT` must be constant — no column reference —
                         // exactly as on `CREATE TABLE`.
                         ColumnConstraint::Default(e, _)
-                            if unknown_column_ref(e, &[], false, None).is_some() =>
+                            if unknown_column_ref(e, &[], false, None, false).is_some() =>
                         {
                             return Err(Error::Error(format!(
                                 "default value of column [{}] is not constant",
@@ -17025,10 +17087,21 @@ impl Connection {
                             );
                         }
                         true
-                    } else if is_text(&cols[2], &old) {
+                    } else if matches!(&cols[2], Value::Text(t) if t.as_str().eq_ignore_ascii_case(&old)) {
                         // Dependent index/trigger/view: repoint, and rewrite an
                         // index's `ON` clause / a trigger's body to the new name.
+                        // (A trigger's `tbl_name` keeps the `ON` spelling as
+                        // written, so it matches case-insensitively.)
                         cols[2] = Value::Text(new_name.clone().into());
+                        // An automatic index follows the table's name
+                        // (`sqlite_autoindex_<new>_N`), like SQLite's rename.
+                        if is_text(&cols[0], "index")
+                            && let Value::Text(n) = &cols[1]
+                            && let Some(rest) = n.as_str().strip_prefix("sqlite_autoindex_")
+                            && let Some(suffix) = rest.get(old.len()..)
+                        {
+                            cols[1] = Value::Text(format!("sqlite_autoindex_{new_name}{suffix}").into());
+                        }
                         if is_text(&cols[0], "index") {
                             // Repoint the index's `ON <table>` to the new name in
                             // place (preserving the rest), like SQLite.
@@ -17109,6 +17182,11 @@ impl Connection {
                         false
                     }
                 })?;
+                // SQLite also repoints the AUTOINCREMENT row
+                // (`UPDATE sqlite_sequence SET name=new WHERE name=old`).
+                if let Some(seq) = self.sequence_value(&old)? {
+                    self.rename_sequence(&old, &new_name, seq)?;
+                }
             }
             AlterAction::RenameColumn { old, new, new_text } => {
                 let pos = ct
@@ -28457,6 +28535,7 @@ impl Connection {
                         walk_shallow_columns(expr, &mut |schema, table, column, quoted| {
                             if missing.is_none()
                                 && !column_resolves_scoped(outer_cols, schema, table, column)
+                                && !self.dqs_string(table, quoted)
                             {
                                 missing = Some(eval::no_such_column(schema, table, column, quoted));
                             }
@@ -28528,7 +28607,9 @@ impl Connection {
                 {
                     return;
                 }
-                missing = Some(eval::no_such_column(schema, table, column, quoted));
+                if !self.dqs_string(table, quoted) {
+                    missing = Some(eval::no_such_column(schema, table, column, quoted));
+                }
             });
         }
         if let Some(e) = missing {
@@ -29538,6 +29619,33 @@ impl Connection {
         } else {
             sel
         };
+        // `SELECT DISTINCT <cols> … ORDER BY <the same cols>` runs as a GROUP BY
+        // in SQLite (select.c turns the DISTINCT into a GROUP BY on the result
+        // list): sort, then compare neighbours. Only a user collation can
+        // observe the difference, so the rewrite is applied just then.
+        let as_grouped;
+        let sel = if sel.distinct
+            && sel.group_by.is_empty()
+            && !window::has_window(sel)
+            && !self.has_aggregate(sel)
+            && sel.order_by.len() == sel.columns.len()
+            && sel.order_by.iter().zip(&sel.columns).all(|(o, c)| {
+                matches!(c, ResultColumn::Expr { expr, .. } if *expr == o.expr)
+                    && positional_int(&o.expr).is_none()
+            })
+            && self
+                .output_collations(sel, &columns, params)
+                .iter()
+                .any(|c| matches!(c, crate::value::Collation::Custom(_)))
+        {
+            let mut g = sel.clone();
+            g.distinct = false;
+            g.group_by = sel.order_by.iter().map(|o| o.expr.clone()).collect();
+            as_grouped = g;
+            &as_grouped
+        } else {
+            sel
+        };
 
         let aggregated = !sel.group_by.is_empty() || self.has_aggregate(sel);
         // A HAVING clause requires an aggregate *context*: a GROUP BY, or an
@@ -29587,6 +29695,9 @@ impl Connection {
             // `order_satisfied_by_scan` here.
             let scan_order = if is_plain_windowed {
                 None
+            } else if aggregated && !windowed_agg && group_sort_dirs(sel).is_some() {
+                // The groups already came out in ORDER BY order.
+                Some(false)
             } else {
                 self.order_satisfied_by_scan(sel, params)
             };
@@ -29595,8 +29706,10 @@ impl Connection {
                 Some(false) => {}
                 None => {
                     let colls = self.order_collations(sel, &columns, params);
-                    // Stable sort by the precomputed sort keys, each under its collation.
-                    out.sort_by(|a, b| {
+                    // Sort by the precomputed sort keys, each under its
+                    // collation, with SQLite's sorter (a user collation sees
+                    // exactly SQLite's comparisons).
+                    out = crate::util::sorter::sqlite_sort_by(core::mem::take(&mut out), |a, b| {
                         for (i, term) in sel.order_by.iter().enumerate() {
                             let ord = cmp_order(
                                 &a.sort_keys[i],
@@ -30259,7 +30372,8 @@ impl Connection {
                         && table.is_none_or(|t| c.table.eq_ignore_ascii_case(t))
                 })
                 .count();
-            (n == 0).then(|| eval::no_such_column(schema, table, column, quoted))
+            (n == 0 && !self.dqs_string(table, quoted))
+                .then(|| eval::no_such_column(schema, table, column, quoted))
         };
 
         let mut missing: Option<Error> = None;
@@ -30344,7 +30458,7 @@ impl Connection {
                 break;
             }
             walk_shallow_columns(e, &mut |schema, table, column, quoted| {
-                if missing.is_none() && !is_datetime_kw(column) {
+                if missing.is_none() && !is_datetime_kw(column) && !self.dqs_string(table, quoted) {
                     missing = Some(eval::no_such_column(schema, table, column, quoted));
                 }
             });
@@ -30368,7 +30482,9 @@ impl Connection {
                 if missing.is_some() || is_datetime_kw(column) {
                     return;
                 }
-                if table.is_some() || !aliases.iter().any(|a| a.eq_ignore_ascii_case(column)) {
+                if (table.is_some() || !aliases.iter().any(|a| a.eq_ignore_ascii_case(column)))
+                    && !self.dqs_string(table, quoted)
+                {
                     missing = Some(eval::no_such_column(schema, table, column, quoted));
                 }
             });
@@ -30501,7 +30617,10 @@ impl Connection {
                 break;
             }
             walk_shallow_columns(e, &mut |schema, table, column, quoted| {
-                if missing.is_none() && !column_resolves_scoped(columns, schema, table, column) {
+                if missing.is_none()
+                    && !column_resolves_scoped(columns, schema, table, column)
+                    && !self.dqs_string(table, quoted)
+                {
                     missing = Some(eval::no_such_column(schema, table, column, quoted));
                 }
             });
@@ -30517,7 +30636,9 @@ impl Connection {
                 if table.is_none() && aliases.iter().any(|a| a.eq_ignore_ascii_case(column)) {
                     return;
                 }
-                if !column_resolves_scoped(columns, schema, table, column) {
+                if !column_resolves_scoped(columns, schema, table, column)
+                    && !self.dqs_string(table, quoted)
+                {
                     missing = Some(eval::no_such_column(schema, table, column, quoted));
                 }
             });
@@ -30619,7 +30740,10 @@ impl Connection {
                 break;
             }
             walk_shallow_columns(e, &mut |schema, table, column, quoted| {
-                if missing.is_none() && !resolves(schema, table, column) {
+                if missing.is_none()
+                    && !resolves(schema, table, column)
+                    && !self.dqs_string(table, quoted)
+                {
                     missing = Some(eval::no_such_column(schema, table, column, quoted));
                 }
             });
@@ -30633,11 +30757,12 @@ impl Connection {
                     return;
                 }
                 if table.is_some() {
-                    if !resolves(schema, table, column) {
+                    if !resolves(schema, table, column) && !self.dqs_string(table, quoted) {
                         missing = Some(eval::no_such_column(schema, table, column, quoted));
                     }
                 } else if !aliases.iter().any(|a| a.eq_ignore_ascii_case(column))
                     && !resolves(None, None, column)
+                    && !self.dqs_string(None, quoted)
                 {
                     missing = Some(eval::no_such_column(None, None, column, quoted));
                 }
@@ -30788,7 +30913,10 @@ impl Connection {
                 break;
             }
             walk_shallow_columns(e, &mut |schema, table, column, quoted| {
-                if missing.is_none() && !resolves(schema, table, column) {
+                if missing.is_none()
+                    && !resolves(schema, table, column)
+                    && !self.dqs_string(table, quoted)
+                {
                     missing = Some(eval::no_such_column(schema, table, column, quoted));
                 }
             });
@@ -30802,11 +30930,12 @@ impl Connection {
                     return;
                 }
                 if table.is_some() {
-                    if !resolves(schema, table, column) {
+                    if !resolves(schema, table, column) && !self.dqs_string(table, quoted) {
                         missing = Some(eval::no_such_column(schema, table, column, quoted));
                     }
                 } else if !aliases.iter().any(|a| a.eq_ignore_ascii_case(column))
                     && !resolves(None, None, column)
+                    && !self.dqs_string(None, quoted)
                 {
                     missing = Some(eval::no_such_column(None, None, column, quoted));
                 }
@@ -30865,7 +30994,9 @@ impl Connection {
                 if let Some(sch) = schema
                     && !(allow_schema && sch.eq_ignore_ascii_case(target_db))
                 {
-                    *missing = Some(eval::no_such_column(schema, tbl, col, quoted));
+                    if !self.dqs_string(tbl, quoted) {
+                        *missing = Some(eval::no_such_column(schema, tbl, col, quoted));
+                    }
                     return;
                 }
                 if matches!(
@@ -30879,7 +31010,9 @@ impl Connection {
                 ) {
                     return;
                 }
-                if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(col)) {
+                if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(col))
+                    && !self.dqs_string(tbl, quoted)
+                {
                     *missing = Some(eval::no_such_column(schema, tbl, col, quoted));
                 }
             });
@@ -32201,7 +32334,7 @@ impl Connection {
                             let (schema, _) = self.db_parts(db);
                             schema.objects().iter().any(|o| {
                                 matches!(o.obj_type, ObjectType::Table | ObjectType::View)
-                                    && o.name == tref.name
+                                    && o.name.eq_ignore_ascii_case(&tref.name)
                             })
                         }
                         Err(_) => false,
@@ -39615,51 +39748,49 @@ impl Connection {
                 .map(|g| eval::key_collation(g, &cctx))
                 .collect()
         };
-        let mut group_keys: Vec<Vec<Value>> = Vec::new();
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        for (i, r) in rows.iter().enumerate() {
-            let ctx = r.ctx(columns, params).with_subqueries(self);
-            let mut key = Vec::new();
-            for g in &group_by {
-                key.push(eval::eval(g, &ctx)?);
-            }
-            match group_keys
-                .iter()
-                .position(|k| rows_equal_coll(k, &key, &group_colls))
-            {
-                Some(idx) => groups[idx].push(i),
-                None => {
-                    group_keys.push(key);
-                    groups.push(alloc::vec![i]);
-                }
-            }
-        }
-        // No GROUP BY but aggregates present => a single group over all rows
-        // (which yields one row even when there are zero input rows).
-        if sel.group_by.is_empty() {
-            groups = alloc::vec![(0..rows.len()).collect()];
+        // Like SQLite: evaluate every row's key, sort the keys with the sorter
+        // (ascending under each key's collation, NULLs first — or in the
+        // ORDER BY's directions when the ORDER BY is the GROUP BY, which then
+        // needs no sort of its own), then start a new group wherever a key
+        // differs from the previous row's (`OP_Compare`). Rows of a group keep
+        // their scan order. No GROUP BY => one group over all rows (a row even
+        // for zero input rows).
+        let groups: Vec<Vec<usize>> = if sel.group_by.is_empty() {
+            alloc::vec![(0..rows.len()).collect()]
         } else {
-            // SQLite emits grouped rows ordered by the GROUP BY keys (ascending,
-            // under each key's collation, NULLs first) — its grouping is done via
-            // a sort. An explicit ORDER BY re-sorts later; with none, this is the
-            // order. Reorder the groups (and their keys) to match.
-            let mut order: Vec<usize> = (0..groups.len()).collect();
-            order.sort_by(|&i, &j| {
+            let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(rows.len());
+            for (i, r) in rows.iter().enumerate() {
+                let ctx = r.ctx(columns, params).with_subqueries(self);
+                let mut key = Vec::with_capacity(group_by.len());
+                for g in &group_by {
+                    key.push(eval::eval(g, &ctx)?);
+                }
+                keyed.push((key, i));
+            }
+            let dirs = group_sort_dirs(sel);
+            let keyed = crate::util::sorter::sqlite_sort_by(keyed, |a, b| {
                 for (k, coll) in group_colls.iter().enumerate() {
-                    let ord =
-                        crate::value::cmp_values_coll(&group_keys[i][k], &group_keys[j][k], *coll);
+                    let (desc, nf) = dirs.as_ref().map_or((false, None), |d| d[k]);
+                    let ord = cmp_order(&a.0[k], &b.0[k], desc, nf, *coll);
                     if ord != core::cmp::Ordering::Equal {
                         return ord;
                     }
                 }
                 core::cmp::Ordering::Equal
             });
-            let mut sorted = Vec::with_capacity(groups.len());
-            for i in order {
-                sorted.push(core::mem::take(&mut groups[i]));
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut prev: Option<Vec<Value>> = None;
+            for (key, i) in keyed {
+                match &prev {
+                    Some(p) if rows_equal_coll(p, &key, &group_colls) => {
+                        groups.last_mut().expect("a group is open").push(i);
+                    }
+                    _ => groups.push(alloc::vec![i]),
+                }
+                prev = Some(key);
             }
-            groups = sorted;
-        }
+            groups
+        };
 
         let labels = self.output_labels(sel, columns);
         // SQLite's bare-column rule: with exactly one min()/max(), bare columns
@@ -39683,6 +39814,18 @@ impl Connection {
                 .unwrap_or(&empty)
                 .ctx(columns, params)
                 .with_subqueries(self);
+            // User aggregates step row-major, all together, like SQLite.
+            let agg_exprs: Vec<&Expr> = sel
+                .columns
+                .iter()
+                .filter_map(|c| match c {
+                    ResultColumn::Expr { expr, .. } => Some(expr),
+                    _ => None,
+                })
+                .chain(sel.order_by.iter().map(|o| &o.expr))
+                .chain(sel.having.as_ref())
+                .collect();
+            let _udaf = self.udaf_rowmajor_scope(&agg_exprs, columns, &rows, group, params)?;
 
             // Compute the output row, substituting aggregate calls with values.
             let mut values = Vec::new();
@@ -40201,6 +40344,9 @@ impl Connection {
             } if func::is_aggregate_call(name, args.len(), *star)
                 || self.aggregates.contains_key(&name.to_ascii_lowercase()) =>
             {
+                if let Some(v) = self.udaf_cached(expr) {
+                    return Ok(Expr::Literal(value_to_literal(v)));
+                }
                 // `FILTER (WHERE …)` narrows the group's rows before aggregating.
                 let filtered;
                 let group = match filter {
@@ -40675,10 +40821,13 @@ impl Connection {
                 Some(r) => Value::Real(r),
                 None => Value::Null,
             },
+            // SQLite's `minmaxStep` compares (best so far, new value) — a user
+            // collation sees that argument order.
             "min" => vals
                 .into_iter()
                 .reduce(|a, b| {
-                    if crate::value::cmp_values_coll(&b, &a, arg_coll) == core::cmp::Ordering::Less
+                    if crate::value::cmp_values_coll(&a, &b, arg_coll)
+                        == core::cmp::Ordering::Greater
                     {
                         b
                     } else {
@@ -40689,8 +40838,7 @@ impl Connection {
             "max" => vals
                 .into_iter()
                 .reduce(|a, b| {
-                    if crate::value::cmp_values_coll(&b, &a, arg_coll)
-                        == core::cmp::Ordering::Greater
+                    if crate::value::cmp_values_coll(&a, &b, arg_coll) == core::cmp::Ordering::Less
                     {
                         b
                     } else {
@@ -40857,6 +41005,21 @@ impl Connection {
                     alias,
                     source,
                 } => {
+                    // A DQS string literal (`SELECT "abc"`) is labelled by its
+                    // source text, quotes included, like any other expression.
+                    if alias.is_none()
+                        && let Expr::Column {
+                            table: None,
+                            column,
+                            quoted,
+                            ..
+                        } = expr
+                        && self.dqs_string(None, *quoted)
+                        && !columns.iter().any(|c| c.name.eq_ignore_ascii_case(column))
+                    {
+                        labels.push(source.clone().unwrap_or_else(|| format!("\"{column}\"")));
+                        continue;
+                    }
                     labels.push(result_column_label(expr, alias, source));
                 }
             }
@@ -43083,10 +43246,17 @@ fn unknown_column_ref(
     known: &[String],
     allow_rowid: bool,
     self_table: Option<&str>,
+    dqs: bool,
 ) -> Option<String> {
     let mut bad: Option<String> = None;
     window::visit(e, &mut |n| {
-        if let Expr::Column { table, column, .. } = n {
+        if let Expr::Column {
+            table,
+            column,
+            quoted,
+            ..
+        } = n
+        {
             if bad.is_some() {
                 return;
             }
@@ -43097,10 +43267,16 @@ fn unknown_column_ref(
                 && (known.iter().any(|c| c.eq_ignore_ascii_case(column))
                     || (allow_rowid && eval::is_rowid_alias(column)));
             if !resolves {
-                bad = Some(match table {
-                    Some(q) => alloc::format!("{q}.{column}"),
-                    None => column.clone(),
-                });
+                bad = match table {
+                    Some(q) => Some(alloc::format!("{q}.{column}")),
+                    // An unresolved double-quoted name is a string literal under
+                    // DQS, else reported with SQLite's hint.
+                    None if *quoted && dqs => None,
+                    None if *quoted => Some(alloc::format!(
+                        "\"{column}\" - should this be a string literal in single-quotes?"
+                    )),
+                    None => Some(column.clone()),
+                };
             }
         }
     });
@@ -44579,6 +44755,9 @@ impl eval::Subqueries for Connection {
     fn case_sensitive_like(&self) -> bool {
         self.case_sensitive_like
     }
+    fn dqs_literal(&self) -> bool {
+        self.dqs_now.get()
+    }
     fn next_random(&self) -> i64 {
         // SplitMix64: advance a 64-bit counter by the golden-ratio increment,
         // then avalanche. Good distribution, tiny state, no_std-friendly, and
@@ -44891,6 +45070,13 @@ impl eval::Subqueries for Connection {
 }
 
 /// Whether a value is the given text (used to match `sqlite_schema` columns).
+/// A commit vetoed by the commit hook: SQLite rolls the transaction back and
+/// fails the statement with `SQLITE_CONSTRAINT_COMMITHOOK` (531), whose
+/// message is the generic `constraint failed`.
+fn commit_hook_veto() -> Error {
+    Error::ConstraintCode(String::from("constraint failed"), 531)
+}
+
 fn is_text(v: &Value, s: &str) -> bool {
     matches!(v, Value::Text(t) if t == s)
 }
@@ -48975,6 +49161,26 @@ fn rows_equal(a: &[Value], b: &[Value]) -> bool {
 
 /// Like [`rows_equal`] but comparing column `i` under collation `colls[i]`
 /// (missing entries default to `BINARY`).
+/// When an aggregate query's `ORDER BY` lists exactly its `GROUP BY` terms,
+/// SQLite sorts the groups in the `ORDER BY`'s directions and drops the
+/// `ORDER BY` sort (select.c: the GROUP BY inherits the ORDER BY's sort
+/// flags). Returns those per-term `(descending, nulls_first)` flags.
+fn group_sort_dirs(sel: &Select) -> Option<Vec<(bool, Option<bool>)>> {
+    (!sel.group_by.is_empty()
+        && sel.order_by.len() == sel.group_by.len()
+        && sel
+            .order_by
+            .iter()
+            .zip(&sel.group_by)
+            .all(|(o, g)| o.expr == *g && positional_int(g).is_none()))
+    .then(|| {
+        sel.order_by
+            .iter()
+            .map(|o| (o.descending, o.nulls_first))
+            .collect()
+    })
+}
+
 fn rows_equal_coll(a: &[Value], b: &[Value], colls: &[crate::value::Collation]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).enumerate().all(|(i, (x, y))| {

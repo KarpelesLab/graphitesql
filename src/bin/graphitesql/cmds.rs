@@ -306,7 +306,7 @@ impl Shell {
             "databases" => self.dot_cmd_databases(conn),
             "dbinfo" => self.dot_cmd_dbinfo(conn, args),
             "dbtotxt" => self.dot_cmd_dbtotxt(conn),
-            "dbconfig" => self.dot_cmd_dbconfig(args),
+            "dbconfig" => self.dot_cmd_dbconfig(conn, args),
             "lint" => self.dot_cmd_lint(conn, args),
             "sha3sum" => self.dot_cmd_sha3sum(conn, args),
             "stats" => self.dot_cmd_stats(args),
@@ -419,6 +419,20 @@ impl Shell {
     fn dot_cmd_more(&mut self, conn: &mut Connection, full: &str, args: &[String]) -> Option<i32> {
         let rc = match full {
             "fullschema" => self.dot_cmd_fullschema(conn, args),
+            "auth" if args.len() != 2 => {
+                eprintln!("Usage: .auth ON|OFF");
+                1
+            }
+            "auth" => {
+                if boolean_value(&args[1]) {
+                    super::ext::install_auth_trace(conn, self.safe_mode_persist);
+                } else if self.safe_mode_persist {
+                    super::ext::install_safe_auth(conn);
+                } else {
+                    conn.clear_authorizer();
+                }
+                0
+            }
             "testctrl" => {
                 // The informational subset: no test-control hooks exist here.
                 if args.len() < 2 {
@@ -657,7 +671,7 @@ impl Shell {
     }
 
     /// `.dbconfig ?op? ?val?` (settings are reported, not enforced).
-    fn dot_cmd_dbconfig(&mut self, args: &[String]) -> i32 {
+    fn dot_cmd_dbconfig(&mut self, conn: &Connection, args: &[String]) -> i32 {
         let mut out = String::new();
         let mut found = false;
         for (name, dflt) in DBCONFIG {
@@ -667,6 +681,12 @@ impl Shell {
             let key = name.to_string();
             if args.len() >= 3 {
                 let v = boolean_value(&args[2]);
+                // The double-quoted-string settings are live engine options.
+                match name {
+                    "dqs_dml" => conn.set_dqs_dml(v),
+                    "dqs_ddl" => conn.set_dqs_ddl(v),
+                    _ => {}
+                }
                 match self.dbconfig.iter_mut().find(|(k, _)| *k == key) {
                     Some(e) => e.1 = v,
                     None => self.dbconfig.push((key.clone(), v)),

@@ -117,12 +117,14 @@ impl sqlite3 {
     }
     /// Record an engine error, capturing its token byte offset (a syntax error
     /// carries one, like `sqlite3_error_offset`) when present.
-    /// Returns the primary result code (`SQLITE_LOCKED` for a shared-cache
-    /// table lock, whose extended code `SQLITE_LOCKED_SHAREDCACHE` is kept for
-    /// `sqlite3_extended_errcode`; otherwise `SQLITE_ERROR`).
+    /// Returns the primary result code. The extended code is kept for
+    /// `sqlite3_extended_errcode`: `SQLITE_LOCKED_SHAREDCACHE` for a
+    /// shared-cache table lock, the exact `SQLITE_CONSTRAINT_*` code for a
+    /// constraint violation, otherwise `SQLITE_ERROR`.
     fn set_error_e(&mut self, e: &crate::Error) -> c_int {
         let ext = match e {
             crate::Error::Locked(_) => SQLITE_LOCKED_SHAREDCACHE,
+            e if e.is_constraint() => e.extended_code(),
             _ => SQLITE_ERROR,
         };
         self.set_error(ext, &e.to_string());
@@ -633,9 +635,10 @@ pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
     unsafe { &*db }.conn.is_autocommit() as c_int
 }
 
-/// The extended result code of the most recent error. Only
-/// `SQLITE_LOCKED_SHAREDCACHE` (262) is distinguished from its primary code;
-/// every other error reports its primary code.
+/// The most recent error's extended result code: `SQLITE_LOCKED_SHAREDCACHE`
+/// (262) for a shared-cache lock, the exact `SQLITE_CONSTRAINT_*` code for a
+/// constraint violation (see [`crate::Error::extended_code`]), else the
+/// primary code.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
     if db.is_null() {
@@ -4096,6 +4099,14 @@ pub unsafe extern "C" fn sqlite3_db_config(
     // SQLITE_DBCONFIG_DEFENSIVE is enforced by the engine.
     if op == 1010 {
         db.conn.set_defensive(db.dbconfig & bit != 0);
+    }
+    // SQLITE_DBCONFIG_DQS_DML (1013) / _DQS_DDL (1014): double-quoted string
+    // literals, also enforced by the engine.
+    if op == 1013 {
+        db.conn.set_dqs_dml(db.dbconfig & bit != 0);
+    }
+    if op == 1014 {
+        db.conn.set_dqs_ddl(db.dbconfig & bit != 0);
     }
     if !p_res.is_null() {
         unsafe { *p_res = (db.dbconfig & bit != 0) as c_int };

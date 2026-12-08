@@ -1595,6 +1595,15 @@ fn emit_group_fold(
     repr_cols: &[usize],
     agg_specs: &[AggCallSpec],
 ) -> Result<()> {
+    // A user collation can observe how groups are formed; the tree-walker
+    // groups with SQLite's sort-then-compare-neighbours sequence, this hashed
+    // fold does not.
+    if group_key_collations(c, group_keys)
+        .iter()
+        .any(|k| matches!(k, Collation::Custom(_)))
+    {
+        return Err(Error::Unsupported("VDBE: GROUP BY under a user collation"));
+    }
     let bounds = c.cursor_boundaries.clone();
     // Contiguous registers: one per grouping column, then one per bare-column
     // representative (loaded per row, but only the group's first-seen row's values
@@ -2280,7 +2289,7 @@ fn compile_group_select(
             start: out_start,
             count,
             target: 0,
-            collations: c.distinct_collations(projections),
+            collations: c.distinct_collations(projections)?,
         });
         Some(at)
     } else {
@@ -2947,6 +2956,9 @@ pub fn compile_table_select_opts(
                     .unwrap_or_default()
             })
             .collect();
+        if colls.iter().any(|k| matches!(k, Collation::Custom(_))) {
+            return Err(Error::Unsupported("VDBE: DISTINCT under a user collation"));
+        }
         let at = c.ops.len();
         c.ops.push(Op::DistinctCheck {
             start: 0,
@@ -3319,6 +3331,9 @@ pub fn compile_join2(
                     .unwrap_or_default()
             })
             .collect();
+        if colls.iter().any(|k| matches!(k, Collation::Custom(_))) {
+            return Err(Error::Unsupported("VDBE: DISTINCT under a user collation"));
+        }
         let at = c.ops.len();
         c.ops.push(Op::DistinctCheck {
             start: 0,
@@ -3797,7 +3812,7 @@ pub fn compile_left_join2(
             start: 0,
             count,
             target: 0,
-            collations: c.distinct_collations(&projections),
+            collations: c.distinct_collations(&projections)?,
         });
         Some(at)
     } else {
@@ -3865,7 +3880,7 @@ pub fn compile_left_join2(
             start: 0,
             count,
             target: 0,
-            collations: c.distinct_collations(&projections),
+            collations: c.distinct_collations(&projections)?,
         });
         Some(at)
     } else {
@@ -4022,7 +4037,7 @@ fn emit_output_row(
             start: 0,
             count,
             target: 0,
-            collations: c.distinct_collations(projections),
+            collations: c.distinct_collations(projections)?,
         });
         Some(at)
     } else {
@@ -5152,15 +5167,21 @@ impl Compiler {
     /// `BINARY` — the same resolution `build_sort_keys` uses for an `ORDER BY`
     /// term. Passed to `Op::DistinctCheck` so a `NOCASE`/`RTRIM`/custom-collation
     /// (or explicitly `COLLATE`d) output column dedups under its collation.
-    fn distinct_collations(&self, projections: &[(Expr, String)]) -> Vec<Collation> {
-        projections
+    fn distinct_collations(&self, projections: &[(Expr, String)]) -> Result<Vec<Collation>> {
+        let colls: Vec<Collation> = projections
             .iter()
             .map(|(e, _)| {
                 self.explicit_collation(e)
                     .or_else(|| self.col_collation(e))
                     .unwrap_or_default()
             })
-            .collect()
+            .collect();
+        // A user collation observes the dedup's comparisons; the tree-walker
+        // reproduces SQLite's sequence where it can (DISTINCT + ORDER BY).
+        if colls.iter().any(|c| matches!(c, Collation::Custom(_))) {
+            return Err(Error::Unsupported("VDBE: DISTINCT under a user collation"));
+        }
+        Ok(colls)
     }
 
     /// Compile a non-constant `LIMIT`/`OFFSET` count into a register: a *rowless*
@@ -6479,21 +6500,24 @@ fn run_rows_multi_impl(
                 sorter.push((keys, row));
             }
             Op::SorterSort { keys } => {
-                sorter.sort_by(|a, b| {
-                    for (i, k) in keys.iter().enumerate() {
-                        let ord = crate::exec::cmp_order(
-                            &a.0[i],
-                            &b.0[i],
-                            k.descending,
-                            k.nulls_first,
-                            k.collation,
-                        );
-                        if ord != core::cmp::Ordering::Equal {
-                            return ord;
+                // SQLite's own merge order, so a user collation sees exactly
+                // SQLite's comparisons.
+                sorter =
+                    crate::util::sorter::sqlite_sort_by(core::mem::take(&mut sorter), |a, b| {
+                        for (i, k) in keys.iter().enumerate() {
+                            let ord = crate::exec::cmp_order(
+                                &a.0[i],
+                                &b.0[i],
+                                k.descending,
+                                k.nulls_first,
+                                k.collation,
+                            );
+                            if ord != core::cmp::Ordering::Equal {
+                                return ord;
+                            }
                         }
-                    }
-                    core::cmp::Ordering::Equal
-                });
+                        core::cmp::Ordering::Equal
+                    });
             }
             Op::SorterRewind { target } => {
                 scursor = 0;
@@ -6978,7 +7002,8 @@ fn finalize_agg(kind: AggKind, acc: AggAcc) -> Result<Value> {
         AggKind::Min => vals
             .into_iter()
             .reduce(|a, b| {
-                if crate::value::cmp_values_coll(&b, &a, collation) == Ordering::Less {
+                // SQLite's minmaxStep compares (best, new).
+                if crate::value::cmp_values_coll(&a, &b, collation) == Ordering::Greater {
                     b
                 } else {
                     a
@@ -6988,7 +7013,7 @@ fn finalize_agg(kind: AggKind, acc: AggAcc) -> Result<Value> {
         AggKind::Max => vals
             .into_iter()
             .reduce(|a, b| {
-                if crate::value::cmp_values_coll(&b, &a, collation) == Ordering::Greater {
+                if crate::value::cmp_values_coll(&a, &b, collation) == Ordering::Less {
                     b
                 } else {
                     a

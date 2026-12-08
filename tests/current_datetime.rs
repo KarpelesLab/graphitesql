@@ -48,7 +48,14 @@ fn current_keywords_as_column_defaults() {
 
 #[test]
 fn quoted_identifier_is_still_a_column() {
-    // A double-quoted `"current_date"` is an identifier (column), not the keyword.
+    // A double-quoted `"current_date"` is an identifier (column), not the
+    // keyword: unresolved, it is the string 'current_date' under the default
+    // double-quoted-string fallback, else an unknown column.
     let c = Connection::open_memory().unwrap();
+    assert_eq!(
+        c.query("SELECT \"current_date\"").unwrap().rows,
+        [[Value::Text("current_date".into())]]
+    );
+    c.set_dqs_dml(false);
     assert!(c.query("SELECT \"current_date\"").is_err());
 }

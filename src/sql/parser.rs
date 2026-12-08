@@ -520,13 +520,10 @@ impl Parser {
                 // for the schema reprint.
                 _ => Expr::Literal(Literal::Str(w)),
             },
-            Some(Token::Ident(name)) => Expr::Column {
-                schema: None,
-                table: None,
-                column: name,
-                quoted: true,
-                span: Span::none(),
-            },
+            // A quoted identifier (`DEFAULT "x"`, `DEFAULT [x]`) is a string
+            // too: SQLite's grammar (`DEFAULT scantok id`) makes any `id` a
+            // TK_STRING, independent of the double-quoted-string setting.
+            Some(Token::Ident(name)) => Expr::Literal(Literal::Str(name)),
             _ => return Err(self.syntax_error(bad)),
         };
         Ok(match sign {

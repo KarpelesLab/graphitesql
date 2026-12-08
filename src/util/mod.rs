@@ -10,4 +10,5 @@ pub mod ieee754;
 pub mod percentile;
 pub mod regex;
 pub mod sha;
+pub mod sorter;
 pub mod varint;

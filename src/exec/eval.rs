@@ -79,6 +79,12 @@ pub trait Subqueries {
     fn case_sensitive_like(&self) -> bool {
         false
     }
+    /// Whether an unresolved double-quoted bare identifier (`"abc"`) is SQLite's
+    /// legacy string literal in the running statement (the `SQLITE_DBCONFIG_
+    /// DQS_DML` / `DQS_DDL` setting that applies). Default `false`.
+    fn dqs_literal(&self) -> bool {
+        false
+    }
     /// `total_changes()` — rows modified since the connection opened.
     fn total_changes(&self) -> i64 {
         0
@@ -454,6 +460,11 @@ impl<'a> EvalCtx<'a> {
             && let Some(score) = self.rowid.and_then(|r| self.subqueries?.fts5_rank(r))
         {
             return Ok(Value::Real(score?));
+        }
+        // SQLite's double-quoted-string fallback: a `"name"` that resolves to
+        // no column anywhere is the string literal 'name' (resolve.c).
+        if quoted && table.is_none() && self.subqueries.is_some_and(|s| s.dqs_literal()) {
+            return Ok(Value::Text(name.into()));
         }
         Err(no_such_column(schema, table, name, quoted))
     }

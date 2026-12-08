@@ -94,14 +94,28 @@ fn commit_hook_veto_converts_commit_to_rollback() {
     c.register_commit_hook(|| 1);
     c.execute("BEGIN").unwrap();
     c.execute("INSERT INTO t VALUES(1)").unwrap();
-    c.execute("COMMIT").unwrap();
+    // Like SQLite, the vetoed COMMIT fails with SQLITE_CONSTRAINT_COMMITHOOK.
+    let e = c.execute("COMMIT").unwrap_err();
+    assert_eq!(
+        (e.extended_code(), e.to_string().as_str()),
+        (531, "constraint failed")
+    );
+    assert!(c.is_autocommit());
     // The insert was rolled back, and the rollback hook fired.
     assert_eq!(count(&c), 0);
     assert_eq!(rollbacks.get(), 1);
     // An autocommit write is likewise vetoed.
-    c.execute("INSERT INTO t VALUES(2)").unwrap();
+    let e = c.execute("INSERT INTO t VALUES(2)").unwrap_err();
+    assert_eq!(e.extended_code(), 531);
     assert_eq!(count(&c), 0);
     assert_eq!(rollbacks.get(), 2);
+    // So is the RELEASE that ends an implicit savepoint transaction.
+    c.execute("SAVEPOINT s").unwrap();
+    c.execute("INSERT INTO t VALUES(2)").unwrap();
+    assert_eq!(c.execute("RELEASE s").unwrap_err().extended_code(), 531);
+    assert!(c.is_autocommit());
+    assert_eq!(count(&c), 0);
+    assert_eq!(rollbacks.get(), 3);
     // Removing the veto lets writes through again.
     c.remove_commit_hook();
     c.execute("INSERT INTO t VALUES(3)").unwrap();

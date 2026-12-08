@@ -25,6 +25,10 @@ fn sqlite3_available() -> bool {
 /// run in order; the error from the last one is returned).
 fn err_msg(sql: &str) -> String {
     let mut c = Connection::open_memory().unwrap();
+    // The sqlite3 shell is built without double-quoted string literals
+    // (SQLITE_DQS=0); the library default accepts them.
+    c.set_dqs_dml(false);
+    c.set_dqs_ddl(false);
     let mut last = String::new();
     for stmt in sql.split(';').filter(|s| !s.trim().is_empty()) {
         // A SELECT goes through `query`; everything else through `execute`.

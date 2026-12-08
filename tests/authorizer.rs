@@ -1,9 +1,7 @@
 //! `Connection::set_authorizer` — the engine equivalent of
-//! `sqlite3_set_authorizer`. graphitesql authorizes the statement-level action of
-//! each statement (with its primary object name), enough to build a read-only or
-//! per-table/operation sandbox. `SQLITE_DENY` rejects the statement; `SQLITE_OK`
-//! allows it. The `sqlite3` CLI cannot exercise the C-API authorizer, so the
-//! oracle is SQLite's action-code contract, asserted directly.
+//! `sqlite3_set_authorizer`. `SQLITE_DENY` rejects the statement; `SQLITE_OK`
+//! allows it. The exact call sequence is checked against the sqlite3 shell's
+//! `.auth on` output in `issue29_authorizer_sequence.rs`.
 
 #![cfg(feature = "std")]
 
@@ -81,9 +79,9 @@ fn action_codes_are_reported() {
     let _ = c.query("SELECT x FROM t WHERE x > 0").unwrap();
     let _ = c.execute("UPDATE t SET x = 5 WHERE x = 1").unwrap();
     let seen = log.borrow();
-    // A single-table SELECT reports SELECT then a READ naming the table.
+    // A SELECT reports SELECT then a READ of each column it uses.
     assert!(seen.contains(&(act::SELECT, None, None)));
-    assert!(seen.contains(&(act::READ, Some("t".into()), Some(String::new()))));
+    assert!(seen.contains(&(act::READ, Some("t".into()), Some("x".into()))));
     // UPDATE reports the table and the assigned column.
     assert!(seen.contains(&(act::UPDATE, Some("t".into()), Some("x".into()))));
 }
