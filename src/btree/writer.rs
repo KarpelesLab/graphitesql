@@ -1131,6 +1131,48 @@ fn write_cell_content_start(buf: &mut [u8], at: usize, content: usize, page_size
     let _ = page_size;
 }
 
+/// The largest rowid in the table b-tree at `root` (`None` when the table is
+/// empty), found by following right-child pointers down to the last leaf and
+/// decoding only its last cell's rowid — the cheap descent `OP_NewRowid` makes
+/// through `sqlite3BtreeLast`. Falls back to a full cursor for the unusual
+/// shape of an empty non-root leaf.
+pub(crate) fn table_max_rowid(src: &dyn PageSource, root: u32) -> Result<Option<i64>> {
+    let usable = src.usable_size();
+    let mut page_no = root;
+    for _ in 0..20 {
+        let page = src.page(page_no)?;
+        let d = page.data();
+        let body = if page_no == 1 { 100 } else { 0 };
+        match cellops::page_type(*d.get(body).unwrap_or(&0))? {
+            PageType::InteriorTable => {
+                let r = d.get(body + 8..body + 12).ok_or_else(short_page)?;
+                page_no = u32::from_be_bytes([r[0], r[1], r[2], r[3]]);
+            }
+            PageType::LeafTable => {
+                let n = cellops::num_cells(d, body);
+                if n == 0 {
+                    if page_no == root {
+                        return Ok(None);
+                    }
+                    break; // an empty non-root leaf: let the cursor sort it out
+                }
+                let pc = cellops::cell_ptr(d, body, 8, n - 1, usable)?;
+                let tail = d.get(pc..usable).ok_or_else(short_page)?;
+                let (_, n1) = varint::decode(tail).ok_or_else(short_page)?;
+                let (rowid, _) = varint::decode(&tail[n1..]).ok_or_else(short_page)?;
+                return Ok(Some(rowid as i64));
+            }
+            _ => return Err(Error::Corrupt("table b-tree contains an index page".into())),
+        }
+    }
+    let mut cur = super::TableCursor::new(src, root);
+    Ok(if cur.last()? {
+        Some(cur.rowid()?)
+    } else {
+        None
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

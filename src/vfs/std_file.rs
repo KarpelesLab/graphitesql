@@ -1,8 +1,8 @@
 //! A [`Vfs`] backed by real files via `std::fs` (feature `std`).
 //!
-//! Positioned I/O is implemented portably with `Seek` + `Read`/`Write` behind a
-//! `Mutex`, so reads can take `&self` while remaining correct across platforms
-//! and without any `unsafe` or platform-specific `FileExt`.
+//! Positioned I/O uses the safe `std::os::unix::fs::FileExt` (`pread`/`pwrite`)
+//! on unix and falls back to `Seek` + `Read`/`Write` elsewhere, behind a
+//! `Mutex` so reads can take `&self` — no `unsafe` either way.
 
 use super::{File, LockLevel, LockState, OpenFlags, Vfs};
 use crate::error::{Error, Result};
@@ -37,6 +37,7 @@ impl AtomicLockLevel {
         self.0.store(level as u8, Ordering::Relaxed);
     }
 }
+#[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -270,6 +271,14 @@ impl Drop for StdFile {
 
 impl File for StdFile {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        // One positioned `pread` on unix (what SQLite's `seekAndRead` issues)
+        // instead of a `lseek` + `read` pair.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.with(|f| f.read_exact_at(buf, offset))
+        }
+        #[cfg(not(unix))]
         self.with(|f| {
             f.seek(SeekFrom::Start(offset))?;
             f.read_exact(buf)
@@ -277,6 +286,12 @@ impl File for StdFile {
     }
 
     fn write_all_at(&mut self, buf: &[u8], offset: u64) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.with(|f| f.write_all_at(buf, offset))
+        }
+        #[cfg(not(unix))]
         self.with(|f| {
             f.seek(SeekFrom::Start(offset))?;
             f.write_all(buf)

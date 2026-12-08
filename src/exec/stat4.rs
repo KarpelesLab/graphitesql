@@ -9,9 +9,12 @@
 //! integer lists and `sample` records match the real `sqlite3` (STAT4 build)
 //! byte-for-byte.
 //!
-//! The caller (see `Connection::exec_analyze`) is responsible for turning each
-//! index into the [`Stat4Entry`] list this module consumes and for serializing
-//! the resulting [`Stat4Sample`]s into `sqlite_stat4` rows.
+//! The caller (see `Connection::exec_analyze`) walks each index b-tree in key
+//! order, feeds every entry's sample columns (the key columns followed by the
+//! trailing rowid or primary-key columns — exactly what SQLite serializes into
+//! the `sample` column) to a [`StatAccum`] along with the leftmost changed
+//! column, and serializes the resulting [`Stat4Sample`]s into `sqlite_stat4`
+//! rows.
 
 use crate::format::record::encode_record;
 use crate::value::Value;
@@ -20,20 +23,6 @@ use alloc::vec::Vec;
 
 /// Default number of samples SQLite keeps per index (`SQLITE_STAT4_SAMPLES`).
 const STAT4_SAMPLES: usize = 24;
-
-/// One entry of an index, in index-storage order, as fed to the accumulator.
-///
-/// `sample` is the ordered list of the index's *sample columns* — the key
-/// columns followed by the trailing rowid (rowid tables) or the primary-key
-/// columns (WITHOUT ROWID tables). This is exactly what SQLite serializes into
-/// the `sample` column, so it is passed through [`encode_record`] verbatim.
-///
-/// (SQLite also carries the row's rowid so `stat_get` can re-seek the table to
-/// re-read the sample columns; because we keep those column values here
-/// directly, no rowid is needed.)
-pub(crate) struct Stat4Entry {
-    pub sample: Vec<Value>,
-}
 
 /// A finished STAT4 sample, ready to be written as a `sqlite_stat4` row.
 pub(crate) struct Stat4Sample {
@@ -95,7 +84,7 @@ impl Sample {
 /// The STAT4 accumulator: a faithful port of `struct StatAccum` plus its three
 /// SQL functions. Fed one index's entries in storage order, then queried for the
 /// finished samples.
-struct StatAccum {
+pub(crate) struct StatAccum {
     n_col: usize,
     n_row: u64,
     n_psample: u64,
@@ -114,7 +103,7 @@ impl StatAccum {
     /// Port of `statInit(N, K, C, L)` with `L`==0 (no scan limit). `n_col` is the
     /// number of sample columns (key + rowid/pk); `n_est` is the estimated row
     /// count (== the actual count here, since we scan the whole index).
-    fn new(n_col: usize, n_est: u64) -> Self {
+    pub(crate) fn new(n_col: usize, n_est: u64) -> Self {
         let mx_sample = STAT4_SAMPLES;
         let n_psample = n_est / (mx_sample as u64 / 3 + 1) + 1;
         // iPrn = 0x689e962d*nCol ^ 0xd0944565*nEst  (all 32-bit wrapping)
@@ -286,7 +275,7 @@ impl StatAccum {
     /// Port of `stat_push(P, iChng, R)`. `sample_values` are the index's
     /// sample-column values for this row (attached so the record can be built
     /// later without re-seeking the table).
-    fn push(&mut self, i_chng: usize, sample_values: Vec<Value>) {
+    pub(crate) fn push(&mut self, i_chng: usize, sample_values: Vec<Value>) {
         if self.n_row == 0 {
             for e in self.current.an_eq.iter_mut() {
                 *e = 1;
@@ -333,7 +322,7 @@ impl StatAccum {
 
     /// Port of the tail of `stat_get(STAT_GET_ROWID)`: flush the final
     /// `samplePushPrevious(0)` and produce the finished, rowid-ordered samples.
-    fn finish(mut self) -> Vec<Stat4Sample> {
+    pub(crate) fn finish(mut self) -> Vec<Stat4Sample> {
         // stat_get's first ROWID call runs samplePushPrevious(p, 0).
         self.sample_push_previous(0);
         self.a
@@ -679,43 +668,4 @@ pub(crate) fn range_scan_est(
         lower_extracted,
         upper_extracted,
     })
-}
-
-/// Run the STAT4 accumulator over one index's `entries` (already in index-storage
-/// order) and return the finished samples in `sqlite_stat4` row order. `n_col` is
-/// the number of sample columns (key + rowid/pk); `n_col_test` is the number of
-/// leading columns tested for a change between consecutive entries (SQLite's
-/// `nColTest`). Returns an empty vector when there are no entries (an empty index
-/// contributes no `sqlite_stat4` rows).
-pub(crate) fn collect_samples(
-    entries: &[Stat4Entry],
-    n_col: usize,
-    n_col_test: usize,
-    cmp: impl Fn(&[Value], &[Value], usize) -> core::cmp::Ordering,
-) -> Vec<Stat4Sample> {
-    if entries.is_empty() {
-        return Vec::new();
-    }
-    let mut acc = StatAccum::new(n_col, entries.len() as u64);
-    let mut prev: Option<&Stat4Entry> = None;
-    for e in entries {
-        // iChng = leftmost tested column that differs from the previous entry.
-        // If none differ (all tested columns equal), iChng = n_col_test.
-        let i_chng = match prev {
-            None => 0,
-            Some(p) => {
-                let mut c = n_col_test;
-                for i in 0..n_col_test {
-                    if cmp(&p.sample, &e.sample, i + 1) != core::cmp::Ordering::Equal {
-                        c = i;
-                        break;
-                    }
-                }
-                c
-            }
-        };
-        acc.push(i_chng, e.sample.clone());
-        prev = Some(e);
-    }
-    acc.finish()
 }

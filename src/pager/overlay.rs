@@ -132,12 +132,21 @@ impl Overlay {
         if idx >= self.undo.len() {
             return;
         }
+        if idx == 0 {
+            // No enclosing savepoint: the pre-images are simply discarded.
+            self.undo.clear();
+            return;
+        }
         let released: Vec<UndoLog> = self.undo.drain(idx..).collect();
-        if let Some(parent) = self.undo.last_mut() {
-            for log in released {
-                for (n, old) in log {
-                    parent.entry(n).or_insert(old);
-                }
+        let parent = self.undo.last_mut().expect("idx > 0");
+        for log in released {
+            if parent.is_empty() {
+                // Nothing recorded yet: adopt the log wholesale.
+                *parent = log;
+                continue;
+            }
+            for (n, old) in log {
+                parent.entry(n).or_insert(old);
             }
         }
     }

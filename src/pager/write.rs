@@ -2360,7 +2360,8 @@ impl WritePager {
     }
 
     /// Replace the entire database file with a freshly-built, compact `image`
-    /// (page 1 first, carrying the new header). Used by `VACUUM`. Bypasses the
+    /// (page 1 first, carrying the new header). Used by `VACUUM INTO` and backup
+    /// onto a fresh/page-size-changing destination. Bypasses the
     /// rollback journal — the rebuild is all-or-nothing on success. In WAL mode
     /// the image is written to the main file and the WAL is reset empty.
     pub fn replace_image(&mut self, image: Vec<Vec<u8>>) -> Result<()> {
@@ -2612,15 +2613,27 @@ impl WritePager {
     /// leaves a count of 0 (an empty, ignorable journal) rather than a header that
     /// promises records that were never written.
     fn write_journal(&mut self) -> Result<()> {
-        // Collect originals of pages being overwritten (those already on disk).
+        // Collect originals of pages being overwritten (those already on disk),
+        // plus every on-disk page the commit's truncation will cut off: a crash
+        // after the truncate must be able to restore them (backup.c journals the
+        // truncated tail the same way before shrinking the destination).
+        let disk = self.disk_pages.get();
+        let keep = self.page_count.get();
         let mut originals: Vec<(u32, Vec<u8>)> = Vec::new();
-        for &n in self.overlay.keys() {
-            if n <= self.disk_pages.get() {
-                let mut buf = vec![0u8; self.page_size];
-                self.file
-                    .read_exact_at(&mut buf, (n as u64 - 1) * self.page_size as u64)?;
-                originals.push((n, buf));
-            }
+        let tail = (keep.saturating_add(1)..=disk).filter(|n| !self.overlay.contains_key(n));
+        let mut pages: Vec<u32> = self
+            .overlay
+            .keys()
+            .copied()
+            .filter(|&n| n <= disk)
+            .chain(tail)
+            .collect();
+        pages.sort_unstable();
+        for n in pages {
+            let mut buf = vec![0u8; self.page_size];
+            self.file
+                .read_exact_at(&mut buf, (n as u64 - 1) * self.page_size as u64)?;
+            originals.push((n, buf));
         }
         // A per-transaction nonce: deterministic (no RNG dependency) but varying
         // commit-to-commit via the change counter, so a stale page left over from

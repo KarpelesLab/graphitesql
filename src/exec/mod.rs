@@ -7675,18 +7675,15 @@ impl Connection {
     /// `VACUUM`: rebuild the database into a fresh, compact image (no free pages,
     /// defragmented b-trees) and replace the file. Implemented by replaying the
     /// stored `CREATE` statements and re-inserting all rows into a throwaway
-    /// in-memory database, then copying its pages over. A no-op for read-only
-    /// backends.
+    /// in-memory database, then copying its pages over the main database inside
+    /// one journaled (or WAL-appended) write transaction, so a crash mid-VACUUM
+    /// recovers to the old image. A no-op for read-only backends.
     fn exec_vacuum(&mut self, into: Option<&Expr>) -> Result<()> {
         use crate::schema::ObjectType;
         // In-place VACUUM on a read-only backend is a no-op; `VACUUM … INTO`
         // only reads the source, so it proceeds regardless of the backend.
         if into.is_none() && !matches!(self.backend, Backend::Write(_)) {
             return Ok(());
-        }
-        // Flush any WAL frames into the main image first (in-place rewrite only).
-        if into.is_none() && self.backend.wal_mode() {
-            self.backend.writer()?.checkpoint()?;
         }
         let user_version = self.backend.source().header().user_version;
 
@@ -7859,17 +7856,34 @@ impl Connection {
             return self.vacuum_write_into(expr, image);
         }
 
-        // Plain `VACUUM`: copy the compact image's pages over the current file.
-        self.backend.writer()?.replace_image(image)?;
-
-        // Preserve user_version across the rebuild.
-        if user_version != 0 {
-            self.backend.writer()?.header_mut().user_version = user_version;
-            // Re-stamp page 1 via a commit.
-            let mut page1 = self.backend.writer()?.read_page(1)?;
-            self.backend.writer()?.header().write_to(&mut page1)?;
-            self.backend.writer()?.write_page(1, page1)?;
-            self.backend.writer()?.commit()?;
+        // Plain `VACUUM`: copy the compact image over the main database inside
+        // an ordinary write transaction (vacuum.c's `sqlite3BtreeCopyFile`), so
+        // the commit is journaled — or appended to the WAL — like any other and
+        // a crash mid-VACUUM recovers to the pre-VACUUM database.
+        let old = self.backend.source().header().clone();
+        let w = self.backend.writer()?;
+        if let Err(e) = w.stage_image(&image) {
+            w.rollback();
+            return Err(e);
+        }
+        // vacuum.c's `aCopy[]`: carry the meta values over, bumping the schema
+        // cookie so every other connection reloads its schema. The change
+        // counter continues from the original (the commit increments it), so a
+        // sibling's cache can never mistake the new image for the old one.
+        let h = w.header_mut();
+        h.schema_cookie = old.schema_cookie.wrapping_add(1);
+        h.default_cache_size = old.default_cache_size;
+        h.text_encoding = old.text_encoding;
+        h.user_version = user_version;
+        h.application_id = old.application_id;
+        h.change_counter = old.change_counter;
+        // The journal mode (file-format bytes 18/19: 2 = WAL) is the file's,
+        // not the scratch image's.
+        h.read_version = old.read_version;
+        h.write_version = old.write_version;
+        if let Err(e) = w.commit() {
+            w.rollback();
+            return Err(e);
         }
         self.schema = Schema::read(self.backend.source())?;
         Ok(())
@@ -8029,24 +8043,16 @@ impl Connection {
             }
         };
 
-        // Compute the new stat rows up front (read-only phase).
+        // Compute the new stat rows up front (read-only phase): one pass over
+        // each index b-tree in key order (analyze.c's per-index loop), with no
+        // table scan and no sorting.
         let mut new_rows: Vec<(String, Option<String>, String)> = Vec::new();
         // Accumulated `sqlite_stat4` rows: (tbl, idx, neq, nlt, ndlt, sample-bytes).
         let mut stat4_rows: Vec<(String, String, String, String, String, Vec<u8>)> = Vec::new();
         for tname in &analyze {
             let meta = self.table_meta(tname, None)?;
-            // Keep rowids for rowid tables — the STAT4 `sample` records reference the
-            // rowid, and the sample columns include it as the trailing entry.
-            let (rows, rowids): (Vec<Vec<Value>>, Vec<i64>) = if meta.without_rowid {
-                (self.scan_without_rowid(&meta)?, Vec::new())
-            } else {
-                let (rid, vals): (Vec<i64>, Vec<Vec<Value>>) =
-                    self.scan_table(&meta)?.into_iter().unzip();
-                (vals, rid)
-            };
-            let n = rows.len();
             let indexes = self.indexes_of(tname)?;
-            // A local helper to push one index's STAT4 samples.
+            let pk = Self::wr_pk_cols(&meta).to_vec();
             let mut push_stat4 = |idx_name: &str, samples: Vec<crate::exec::stat4::Stat4Sample>| {
                 for s in samples {
                     stat4_rows.push((
@@ -8059,34 +8065,76 @@ impl Connection {
                     ));
                 }
             };
-            if indexes.is_empty() && !meta.without_rowid {
-                if n > 0 {
-                    new_rows.push((tname.clone(), None, alloc::format!("{n}")));
+            // The table's own row count is recorded only when no full
+            // (non-partial) index already implies it.
+            let mut need_table_cnt = !meta.without_rowid;
+            for idx in indexes.iter() {
+                if idx.partial.is_none() {
+                    need_table_cnt = false;
                 }
-            } else if n > 0 {
-                for idx in indexes.iter() {
-                    let stat = index_stat_string(&idx.cols, &idx.collations, &rows);
+                // The stored columns: key terms, then the trailing rowid (rowid
+                // table) or the PK columns not already in the key (WITHOUT ROWID).
+                let n_key = match &idx.key_exprs {
+                    Some(e) => e.len(),
+                    None => idx.cols.len(),
+                };
+                let mut colls = idx.collations.clone();
+                colls.resize(n_key, crate::value::Collation::default());
+                if meta.without_rowid {
+                    let (_, trailing_colls, _) =
+                        wr_trailing_pk(&idx.cols, &idx.collations, &pk, &meta);
+                    colls.extend(trailing_colls);
+                } else {
+                    colls.push(crate::value::Collation::default());
+                }
+                let n_col = colls.len();
+                // Distinct-test columns (`nColTest`): a UNIQUE index whose key
+                // columns are all NOT NULL is distinct on the key alone;
+                // otherwise all but the last stored column.
+                let uniq_not_null = idx.unique
+                    && idx.key_exprs.is_none()
+                    && idx.cols.iter().all(|&c| meta.not_null[c].is_some());
+                let n_col_test = if uniq_not_null {
+                    n_key.saturating_sub(1)
+                } else {
+                    n_col - 1
+                };
+                // Expression indexes contribute no STAT4 samples here.
+                let (n, stat, samples) = self.analyze_index_btree(
+                    idx.root,
+                    n_key,
+                    n_col_test,
+                    &colls,
+                    idx.key_exprs.is_none(),
+                )?;
+                // A partial index is always recorded (even `0 0`); a full one
+                // only when non-empty.
+                if n > 0 || idx.partial.is_some() {
                     new_rows.push((tname.clone(), Some(idx.name.clone()), stat));
-                    // STAT4 samples for this index. Expression indexes are skipped
-                    // (SQLite records their column values via a different path).
-                    if idx.key_exprs.is_none() {
-                        let samples = if meta.without_rowid {
-                            self.stat4_for_wr_index(&meta, idx, &rows)
-                        } else {
-                            self.stat4_for_rowid_index(idx, &rows, &rowids)
-                        };
-                        push_stat4(&idx.name, samples);
-                    }
                 }
-                // The WITHOUT ROWID primary-key index is stored as the table b-tree
-                // (no `CREATE INDEX` object), so it is not in `indexes` above. SQLite
-                // records it (last in the index list) in both sqlite_stat1 and
-                // sqlite_stat4 under the *table* name; do the same.
-                if meta.without_rowid
-                    && let Some((stat, samples)) = self.stat4_for_wr_pk(&meta, &rows)
-                {
+                push_stat4(&idx.name, samples);
+            }
+            if meta.without_rowid && !pk.is_empty() {
+                // The WITHOUT ROWID primary-key index is the table b-tree itself
+                // (no `CREATE INDEX` object). SQLite records it (last in the
+                // index list) in both sqlite_stat1 and sqlite_stat4 under the
+                // *table* name; it is unique and NOT NULL on the whole key.
+                let colls = wr_storage_collations(&meta)[..pk.len()].to_vec();
+                let n_test = pk.len() - 1;
+                let (n, stat, samples) =
+                    self.analyze_index_btree(meta.root, pk.len(), n_test, &colls, true)?;
+                if n > 0 {
                     new_rows.push((tname.clone(), Some(tname.clone()), stat));
                     push_stat4(tname, samples);
+                }
+            }
+            if need_table_cnt {
+                let n = crate::btree::index_writer::btree_entry_count(
+                    self.backend.source(),
+                    meta.root,
+                )?;
+                if n > 0 {
+                    new_rows.push((tname.clone(), None, alloc::format!("{n}")));
                 }
             }
         }
@@ -8170,207 +8218,73 @@ impl Connection {
         Ok(())
     }
 
-    /// Build the `sqlite_stat4` samples for one plain-column index on a *rowid*
-    /// table, mirroring SQLite's STAT4 accumulator. `rows` are the table's rows in
-    /// arbitrary order with `rowids` aligned; the index entries are formed, sorted
-    /// into index-storage order (key columns honouring collation and `DESC`, then
-    /// rowid ascending), and fed to [`stat4::collect_samples`].
-    fn stat4_for_rowid_index(
+    /// One pass over an index-shaped b-tree (an index, or a WITHOUT ROWID
+    /// table's clustered PK b-tree) in key order — analyze.c's per-index loop.
+    /// Each entry's stored columns are compared with the previous entry's under
+    /// `colls` to find the leftmost changed column, which feeds both the
+    /// `sqlite_stat1` distinct-prefix counts over the first `n_key` columns and
+    /// (when `stat4`) the STAT4 accumulator over all `colls.len()` sample columns
+    /// with `n_col_test` tested columns. Returns `(entries, stat1, samples)`.
+    fn analyze_index_btree(
         &self,
-        idx: &IndexMeta,
-        rows: &[Vec<Value>],
-        rowids: &[i64],
-    ) -> Vec<crate::exec::stat4::Stat4Sample> {
-        use crate::exec::stat4::Stat4Entry;
-        let n_key = idx.cols.len();
-        // Sample columns = key columns followed by the trailing rowid.
-        let n_col = n_key + 1;
-        // Distinct-test columns: a UNIQUE index whose key columns are all NOT NULL
-        // is distinct on the key alone (`nKeyCol-1`); otherwise all but the
-        // trailing rowid (`nCol-1`).
-        let uniq_not_null = idx.unique && self.stat4_key_cols_not_null(idx).unwrap_or(false);
-        let n_col_test = if uniq_not_null {
-            n_key.saturating_sub(1)
-        } else {
-            n_col - 1
-        };
-
-        let mut entries: Vec<Stat4Entry> = rows
-            .iter()
-            .zip(rowids.iter())
-            .map(|(r, &rid)| {
-                let mut sample: Vec<Value> = idx.cols.iter().map(|&c| r[c].clone()).collect();
-                sample.push(Value::Integer(rid));
-                Stat4Entry { sample }
-            })
-            .collect();
-
-        // Sort into index-storage order: key columns (collation + DESC), then rowid
-        // ascending as the final tiebreak.
-        let colls = idx.collations.clone();
-        let descs = idx.descending.clone();
-        entries.sort_by(|a, b| {
-            for i in 0..n_key {
-                let coll = colls.get(i).copied().unwrap_or_default();
-                let mut ord = crate::value::cmp_values_coll(&a.sample[i], &b.sample[i], coll);
-                if descs.get(i).copied().unwrap_or(false) {
-                    ord = ord.reverse();
+        root: u32,
+        n_key: usize,
+        n_col_test: usize,
+        colls: &[crate::value::Collation],
+        stat4: bool,
+    ) -> Result<(u64, String, Vec<crate::exec::stat4::Stat4Sample>)> {
+        let src = self.backend.source();
+        let n = crate::btree::index_writer::btree_entry_count(src, root)?;
+        let n_col = colls.len();
+        let mut distinct = alloc::vec![0u64; n_key];
+        let mut acc = (stat4 && n > 0).then(|| crate::exec::stat4::StatAccum::new(n_col, n));
+        if n > 0 {
+            let enc = src.header().text_encoding;
+            let m = n_key.max(n_col_test).min(n_col);
+            let mut prev: Option<Vec<Value>> = None;
+            let mut cur = IndexCursor::new(src, root);
+            while let Some(rec) = cur.next_ref()? {
+                let mut vals = decode_record(&rec, enc)?;
+                vals.resize(n_col, Value::Null);
+                let fd = match &prev {
+                    None => 0,
+                    Some(p) => (0..m)
+                        .find(|&i| crate::value::cmp_values_coll(&p[i], &vals[i], colls[i]).is_ne())
+                        .unwrap_or(m),
+                };
+                for d in distinct.iter_mut().skip(fd) {
+                    *d += 1;
                 }
-                if ord != core::cmp::Ordering::Equal {
-                    return ord;
+                if let Some(a) = acc.as_mut() {
+                    let i_chng = if prev.is_none() {
+                        0
+                    } else {
+                        fd.min(n_col_test)
+                    };
+                    a.push(i_chng, vals.clone());
                 }
+                prev = Some(vals);
             }
-            // Trailing rowid, always ascending.
-            crate::value::cmp_values(&a.sample[n_key], &b.sample[n_key])
-        });
-
-        // Comparison used for the distinct (`iChng`) test: leftmost `len` key
-        // columns under their collations (NULL == NULL). DESC does not affect
-        // equality.
-        let colls2 = idx.collations.clone();
-        crate::exec::stat4::collect_samples(&entries, n_col, n_col_test, move |a, b, len| {
-            for i in 0..len {
-                let coll = colls2.get(i).copied().unwrap_or_default();
-                let ord = crate::value::cmp_values_coll(&a[i], &b[i], coll);
-                if ord != core::cmp::Ordering::Equal {
-                    return ord;
-                }
+        }
+        // `statGet(STAT_GET_STAT1)`: the row count, then per key prefix the
+        // average number of rows sharing it (rounded up; 2 is reported as 1 when
+        // the prefix is nearly unique).
+        let mut stat = alloc::format!("{n}");
+        for d in distinct {
+            let distinct = d.max(1);
+            let mut avg = n.div_ceil(distinct);
+            if avg == 2 && n * 10 <= distinct * 11 {
+                avg = 1;
             }
-            core::cmp::Ordering::Equal
-        })
-    }
-
-    /// Whether every key column of `idx` is declared `NOT NULL` in its table.
-    fn stat4_key_cols_not_null(&self, idx: &IndexMeta) -> Option<bool> {
-        let obj = self.schema.objects().iter().find(|o| {
-            o.name.eq_ignore_ascii_case(&idx.name) && o.obj_type == crate::schema::ObjectType::Index
-        })?;
-        let meta = self.table_meta(&obj.tbl_name, None).ok()?;
-        Some(idx.cols.iter().all(|&c| meta.not_null[c].is_some()))
+            stat.push(' ');
+            stat.push_str(&avg.to_string());
+        }
+        Ok((n, stat, acc.map(|a| a.finish()).unwrap_or_default()))
     }
 
     /// The primary-key column positions of a WITHOUT ROWID table, in key order.
     fn wr_pk_cols(meta: &TableMeta) -> &[usize] {
         &meta.storage_order[..meta.pk_len]
-    }
-
-    /// Build the STAT4 samples for a secondary index on a WITHOUT ROWID table. The
-    /// index's full stored columns are its declared key columns followed by any
-    /// primary-key columns not already present (SQLite's `pIdx->nColumn`). The
-    /// `sample` record holds those column values in that order.
-    fn stat4_for_wr_index(
-        &self,
-        meta: &TableMeta,
-        idx: &IndexMeta,
-        rows: &[Vec<Value>],
-    ) -> Vec<crate::exec::stat4::Stat4Sample> {
-        use crate::exec::stat4::Stat4Entry;
-        let pk = Self::wr_pk_cols(meta);
-        // Full column list: key columns, then the trailing PK columns not already
-        // in the key (SQLite's collation-aware `isDupColumn` dedup — the same
-        // shape the on-disk index records use, see `wr_trailing_pk`).
-        let (trailing_pk, trailing_colls, trailing_descs) =
-            wr_trailing_pk(&idx.cols, &idx.collations, pk, meta);
-        let mut full_cols: Vec<usize> = idx.cols.clone();
-        full_cols.extend_from_slice(&trailing_pk);
-        let n_key = idx.cols.len();
-        let n_col = full_cols.len();
-        // Per full-column collation and DESC (only key columns carry a declared
-        // direction; the appended PK columns inherit the PK's direction, but they
-        // are only ever a tiebreak here and their bytes are plain either way).
-        let mut colls: Vec<crate::value::Collation> = idx.collations.clone();
-        colls.extend(trailing_colls);
-        let mut descs: Vec<bool> = idx.descending.clone();
-        descs.extend(trailing_descs);
-        // Distinct-test columns: a UNIQUE index all-NOT-NULL is unique on the key
-        // alone; otherwise all but the last stored column.
-        let uniq_not_null = idx.unique && idx.cols.iter().all(|&c| meta.not_null[c].is_some());
-        let n_col_test = if uniq_not_null {
-            n_key.saturating_sub(1)
-        } else {
-            n_col - 1
-        };
-
-        let mut entries: Vec<Stat4Entry> = rows
-            .iter()
-            .map(|r| {
-                let sample: Vec<Value> = full_cols.iter().map(|&c| r[c].clone()).collect();
-                Stat4Entry { sample }
-            })
-            .collect();
-
-        Self::sort_and_collect(&mut entries, n_col, n_col_test, &colls, &descs)
-    }
-
-    /// Build the STAT4 samples (and the sqlite_stat1 `stat` string) for the
-    /// primary-key index of a WITHOUT ROWID table, recorded under the table name.
-    fn stat4_for_wr_pk(
-        &self,
-        meta: &TableMeta,
-        rows: &[Vec<Value>],
-    ) -> Option<(String, Vec<crate::exec::stat4::Stat4Sample>)> {
-        use crate::exec::stat4::Stat4Entry;
-        let pk = Self::wr_pk_cols(meta);
-        if pk.is_empty() {
-            return None;
-        }
-        let n_col = pk.len();
-        let colls: Vec<crate::value::Collation> =
-            pk.iter().map(|&c| meta.columns[c].collation).collect();
-        let descs: Vec<bool> = meta.pk_descending.clone();
-        // The PK index is unique on the whole key and its columns are NOT NULL, so
-        // nColTest = nKeyCol - 1.
-        let n_col_test = n_col.saturating_sub(1);
-        let stat = index_stat_string(pk, &colls, rows);
-
-        let mut entries: Vec<Stat4Entry> = rows
-            .iter()
-            .map(|r| {
-                let sample: Vec<Value> = pk.iter().map(|&c| r[c].clone()).collect();
-                Stat4Entry { sample }
-            })
-            .collect();
-
-        let samples = Self::sort_and_collect(&mut entries, n_col, n_col_test, &colls, &descs);
-        Some((stat, samples))
-    }
-
-    /// Sort `entries` into index-storage order (the `n_col` stored columns
-    /// honouring per-column collation and `DESC`) and run the STAT4 accumulator.
-    /// Shared by the WITHOUT ROWID index and primary-key paths.
-    fn sort_and_collect(
-        entries: &mut [crate::exec::stat4::Stat4Entry],
-        n_col: usize,
-        n_col_test: usize,
-        colls: &[crate::value::Collation],
-        descs: &[bool],
-    ) -> Vec<crate::exec::stat4::Stat4Sample> {
-        entries.sort_by(|a, b| {
-            for i in 0..n_col {
-                let coll = colls.get(i).copied().unwrap_or_default();
-                let mut ord = crate::value::cmp_values_coll(&a.sample[i], &b.sample[i], coll);
-                // Only the leading key columns carry a meaningful DESC; the appended
-                // tiebreak PK columns also honour their direction.
-                if descs.get(i).copied().unwrap_or(false) {
-                    ord = ord.reverse();
-                }
-                if ord != core::cmp::Ordering::Equal {
-                    return ord;
-                }
-            }
-            core::cmp::Ordering::Equal
-        });
-        let colls2 = colls.to_vec();
-        crate::exec::stat4::collect_samples(entries, n_col, n_col_test, move |a, b, len| {
-            for i in 0..len {
-                let coll = colls2.get(i).copied().unwrap_or_default();
-                let ord = crate::value::cmp_values_coll(&a[i], &b[i], coll);
-                if ord != core::cmp::Ordering::Equal {
-                    return ord;
-                }
-            }
-            core::cmp::Ordering::Equal
-        })
     }
 
     // ---- DDL / DML ----------------------------------------------------------
@@ -12172,11 +12086,6 @@ impl Connection {
             next_auto = next_auto.max(seq + 1);
         }
         let mut affected = 0;
-        let mut replaced = false;
-        // A REPLACE conflict-delete removes the old row's index entries itself
-        // (`delete_row_cascade`); only triggers / FK actions, which may write
-        // this table behind the statement's back, still force the rebuild.
-        let replace_rebuilds = self.foreign_keys || self.table_has_triggers(&ins.table);
         for row_exprs in &rows {
             // Every supplied row must match the target column count (DEFAULT
             // VALUES is the one exception — it supplies an empty row meaning
@@ -12400,7 +12309,6 @@ impl Connection {
                                 params,
                             )? {
                                 affected += 1;
-                                replaced = true; // index entries changed; rebuild
                             }
                             continue;
                         }
@@ -12437,9 +12345,9 @@ impl Connection {
                                     None,
                                 );
                             }
+                            // Removes the row's index entries in place too.
                             self.delete_row_cascade(&ins.table, &meta, cr, params)?;
                         }
-                        replaced |= replace_rebuilds;
                     }
                 }
             }
@@ -12501,15 +12409,6 @@ impl Connection {
             if high > self.sequence_value(&ins.table)?.unwrap_or(i64::MIN) {
                 self.set_sequence(&ins.table, high)?;
             }
-        }
-        // REPLACE removed rows whose index entries were maintained incrementally;
-        // rebuild from the final table state to be safe. The delete of each
-        // conflicting row can leave an empty non-root leaf in the table b-tree
-        // (SQLite's balancer would merge it); compact it away first, exactly as
-        // the UPDATE and DELETE paths do, or the file is left malformed.
-        if replaced {
-            self.compact_table(&meta)?;
-            self.rebuild_indexes(&meta, &indexes)?;
         }
         // An OR REPLACE conflict-delete may have cascaded into child tables.
         self.drain_cascade_compact()?;
@@ -12638,6 +12537,20 @@ impl Connection {
         let record = self.encode_table_record(meta, &new_full);
         delete_table(self.backend.writer()?, meta.root, existing_rowid)?;
         insert_table(self.backend.writer()?, meta.root, new_rowid, &record)?;
+        // Move the row's index entries in place (SQLite's per-index
+        // OP_IdxDelete + OP_IdxInsert); rebuild only if an old entry is missing.
+        let indexes = self.indexes_of(table)?;
+        if !indexes.is_empty()
+            && !self.update_index_entries(
+                meta,
+                &indexes,
+                None,
+                (&old_row, existing_rowid),
+                (&new_full, new_rowid),
+            )?
+        {
+            self.rebuild_indexes(meta, &indexes)?;
+        }
         self.record_session_change(
             table,
             meta,
@@ -13745,6 +13658,76 @@ impl Connection {
         Ok(())
     }
 
+    /// The new values of rowid-table row `rowid` under `upd`'s SET clause,
+    /// evaluated against `old_row` (extended with the matched `UPDATE … FROM`
+    /// row): assignments are simultaneous, so every SET expression sees the
+    /// original row. Affinity applied and generated columns recomputed.
+    #[allow(clippy::too_many_arguments)]
+    fn rowid_update_values(
+        &self,
+        meta: &TableMeta,
+        upd: &Update,
+        rowid: i64,
+        old_row: &[Value],
+        matched_from: Option<&[Value]>,
+        combined_columns: &[ColumnInfo],
+        params: &Params,
+    ) -> Result<Vec<Value>> {
+        let mut values = old_row.to_vec();
+        for (col, expr) in &upd.assignments {
+            let pos = meta
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(col))
+                .ok_or_else(|| Error::Error(format!("no such column: {col}")))?;
+            if meta.is_generated(pos) {
+                return Err(Error::Error(format!(
+                    "cannot UPDATE generated column \"{col}\""
+                )));
+            }
+            let new = match matched_from {
+                Some(fr) => {
+                    let mut combined = old_row.to_vec();
+                    combined.extend_from_slice(fr);
+                    let ctx = row_ctx(&combined, combined_columns, Some(rowid), params)
+                        .with_subqueries(self);
+                    eval::eval(expr, &ctx)?
+                }
+                None => {
+                    let ctx =
+                        row_ctx(old_row, &meta.columns, Some(rowid), params).with_subqueries(self);
+                    eval::eval(expr, &ctx)?
+                }
+            };
+            values[pos] = new;
+        }
+        if !upd.row_assignments.is_empty() {
+            // The same (possibly FROM-combined) original-row context the
+            // per-expr assignments used, then each row-value subquery.
+            let combined_row;
+            let (ctx_row, ctx_cols): (&[Value], &[ColumnInfo]) = match matched_from {
+                Some(fr) => {
+                    let mut c = old_row.to_vec();
+                    c.extend_from_slice(fr);
+                    combined_row = c;
+                    (&combined_row, combined_columns)
+                }
+                None => (old_row, &meta.columns),
+            };
+            let ctx = row_ctx(ctx_row, ctx_cols, Some(rowid), params).with_subqueries(self);
+            self.apply_row_subquery_assignments(
+                &upd.row_assignments,
+                &meta.columns,
+                Some(meta),
+                &ctx,
+                &mut values,
+            )?;
+        }
+        apply_column_affinity(meta, &mut values);
+        self.materialize_generated(meta, &mut values, params)?;
+        Ok(values)
+    }
+
     fn exec_update(&mut self, upd: &Update, params: &Params) -> Result<usize> {
         // A leading `WITH` exposes its CTEs to the SET/WHERE/FROM subqueries.
         if upd.ctes.is_empty() {
@@ -13979,64 +13962,20 @@ impl Connection {
         // snapshot — `UPDATE t SET b=(SELECT sum(b) FROM t)` uses the original sum
         // for every row, exactly like sqlite — rather than observing rows updated
         // earlier in the same statement. Writes happen in the second pass below.
-        let mut prepared: Vec<(i64, Vec<Value>, Vec<Value>)> = Vec::with_capacity(targets.len());
-        for (rowid, mut values, matched_from) in targets {
-            let old_row = values.clone();
-            for (col, expr) in &upd.assignments {
-                let pos = meta
-                    .columns
-                    .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(col))
-                    .ok_or_else(|| Error::Error(format!("no such column: {col}")))?;
-                if meta.is_generated(pos) {
-                    return Err(Error::Error(format!(
-                        "cannot UPDATE generated column \"{col}\""
-                    )));
-                }
-                // SQLite evaluates every SET expression against the ORIGINAL row
-                // (assignments are simultaneous): `SET a=b, b=a` swaps. Evaluate
-                // against `old_row`, not the progressively-mutated `values`.
-                let new = match &matched_from {
-                    Some(fr) => {
-                        let mut combined = old_row.clone();
-                        combined.extend_from_slice(fr);
-                        let ctx = row_ctx(&combined, &combined_columns, Some(rowid), params)
-                            .with_subqueries(self);
-                        eval::eval(expr, &ctx)?
-                    }
-                    None => {
-                        let ctx = row_ctx(&old_row, &meta.columns, Some(rowid), params)
-                            .with_subqueries(self);
-                        eval::eval(expr, &ctx)?
-                    }
-                };
-                values[pos] = new;
-            }
-            if !upd.row_assignments.is_empty() {
-                // Build the same (possibly FROM-combined) original-row context the
-                // per-expr assignments used, then run each row-value subquery.
-                let combined_row;
-                let (ctx_row, ctx_cols): (&[Value], &[ColumnInfo]) = match &matched_from {
-                    Some(fr) => {
-                        let mut c = old_row.clone();
-                        c.extend_from_slice(fr);
-                        combined_row = c;
-                        (&combined_row, &combined_columns)
-                    }
-                    None => (&old_row, &meta.columns),
-                };
-                let ctx = row_ctx(ctx_row, ctx_cols, Some(rowid), params).with_subqueries(self);
-                self.apply_row_subquery_assignments(
-                    &upd.row_assignments,
-                    &meta.columns,
-                    Some(&meta),
-                    &ctx,
-                    &mut values,
-                )?;
-            }
-            apply_column_affinity(&meta, &mut values);
-            self.materialize_generated(&meta, &mut values, params)?;
-            prepared.push((rowid, old_row, values));
+        #[allow(clippy::type_complexity)]
+        let mut prepared: Vec<(i64, Vec<Value>, Vec<Value>, Option<Vec<Value>>)> =
+            Vec::with_capacity(targets.len());
+        for (rowid, old_row, matched_from) in targets {
+            let values = self.rowid_update_values(
+                &meta,
+                upd,
+                rowid,
+                &old_row,
+                matched_from.as_deref(),
+                &combined_columns,
+                params,
+            )?;
+            prepared.push((rowid, old_row, values, matched_from));
         }
 
         // An AFTER UPDATE trigger firing for an *earlier* row may modify a *later*
@@ -14054,7 +13993,11 @@ impl Connection {
         // Index entries move row by row; triggers, FK actions, or a missing
         // entry fall back to the full rebuild at the end.
         let has_triggers = self.table_has_triggers(&upd.table);
-        let mut upd_rebuild = self.foreign_keys || has_triggers;
+        let mut upd_rebuild = false;
+        // Whether a row may be deleted or rewritten behind this loop's back —
+        // by an `OR REPLACE` conflict-delete, a trigger, or an FK action — so
+        // each row must be re-read before it is updated.
+        let mut may_shift = has_triggers || self.foreign_keys;
         // Which indexes / uniqueness constraints this UPDATE can possibly
         // affect: like SQLite (`indexColumnIsBeingUpdated`), an index none of
         // whose key columns is assigned keeps its entry, and a UNIQUE constraint
@@ -14085,7 +14028,31 @@ impl Connection {
                 .unique
                 .iter()
                 .any(|(set, _, _)| set.iter().any(|&c| col_changed[c]));
-        for (rowid, old_row, mut values) in prepared {
+        for (rowid, old_row, values, matched_from) in prepared {
+            // Like SQLite's two-pass UPDATE (`OP_NotExists` on each collected
+            // rowid), skip a row an earlier row's `OR REPLACE` / trigger / FK
+            // action deleted, and recompute the SET values of one that was
+            // rewritten meanwhile (e.g. another row moved onto this rowid).
+            let (old_row, mut values) = if may_shift {
+                match self.read_row(&meta, rowid)? {
+                    None => continue,
+                    Some(cur) if cur != old_row => {
+                        let v = self.rowid_update_values(
+                            &meta,
+                            upd,
+                            rowid,
+                            &cur,
+                            matched_from.as_deref(),
+                            &combined_columns,
+                            params,
+                        )?;
+                        (cur, v)
+                    }
+                    Some(_) => (old_row, values),
+                }
+            } else {
+                (old_row, values)
+            };
             // An UPDATE of the INTEGER PRIMARY KEY (the rowid) must leave it an
             // integer; NULL or a non-integer (after affinity) is a datatype
             // mismatch — a hard error checked before NOT NULL (which would else
@@ -14118,12 +14085,6 @@ impl Connection {
                     }
                     Err(e) => return Err(e),
                 }
-            }
-            // Foreign keys: this row as a child must still point at a parent, and
-            // as a parent it must propagate referenced-key changes to children.
-            self.check_fk_child(&upd.table, &meta, &values)?;
-            if self.foreign_keys {
-                self.enforce_parent_change(&upd.table, &old_row, Some(&values), params)?;
             }
             // New rowid if the IPK column was changed, else unchanged.
             let new_rowid = match meta.ipk {
@@ -14189,18 +14150,22 @@ impl Connection {
                 ConflictOutcome::Skip => continue,
                 ConflictOutcome::Error(oc, m) => return Err(self.conflict_error(oc, &m)),
                 ConflictOutcome::Replace(rows) => {
+                    // Delete each conflicting row — its index entries and its FK
+                    // `ON DELETE` actions included, as SQLite's REPLACE does (no
+                    // DELETE triggers: those need `recursive_triggers`).
                     for cr in rows {
-                        match self.read_row(&meta, cr)? {
-                            Some(gone) => {
-                                if !self.remove_index_entries(&meta, &indexes, &gone, cr)? {
-                                    upd_rebuild = true;
-                                }
-                            }
-                            None => upd_rebuild = true,
-                        }
-                        delete_table(self.backend.writer()?, meta.root, cr)?;
+                        self.delete_row_cascade(&upd.table, &meta, cr, params)?;
                     }
+                    may_shift = true;
                 }
+            }
+            // Foreign keys, after any `OR REPLACE` deletions (as update.c codes
+            // sqlite3FkCheck / sqlite3FkActions after the constraint checks):
+            // this row as a child must still point at a parent, and as a parent
+            // it propagates referenced-key changes to its children.
+            self.check_fk_child(&upd.table, &meta, &values)?;
+            if self.foreign_keys {
+                self.enforce_parent_change(&upd.table, &old_row, Some(&values), params)?;
             }
             let new_full = values.clone();
             let record = self.encode_table_record(&meta, &new_full);
@@ -24004,15 +23969,13 @@ impl Connection {
 
     /// The next rowid to assign for the table b-tree at `root` (max + 1, or 1).
     fn next_rowid(&self, root: u32) -> Result<i64> {
-        let mut cur = TableCursor::new(self.backend.source(), root);
-        if cur.last()? {
+        match crate::btree::writer::table_max_rowid(self.backend.source(), root)? {
             // Saturate so a table whose largest rowid is already `i64::MAX` does
             // not overflow here; `auto_rowid` then detects the exhausted range
             // (the saturated candidate is itself occupied) and either fails an
             // AUTOINCREMENT table or picks a random free rowid, like sqlite.
-            Ok(cur.rowid()?.saturating_add(1))
-        } else {
-            Ok(1)
+            Some(max) => Ok(max.saturating_add(1)),
+            None => Ok(1),
         }
     }
 
@@ -35010,29 +34973,24 @@ impl Connection {
         Ok(planned)
     }
 
-    /// The existing rows colliding with `values` when the ONLY collision is on
-    /// the clustered PRIMARY KEY (no unique secondary index collides), found by
-    /// seeks. `None` means some other uniqueness source collides (or nothing
-    /// does), and the caller must use the authoritative full scan.
-    fn wr_pk_only_collision(
+    /// The live rows `values` collides with on the PRIMARY KEY or a UNIQUE
+    /// index, found by seeks alone: the clustered PK b-tree, then each unique
+    /// index by its key columns — an index hit is mapped back to its row through
+    /// the index record's PK columns (key columns plus the trailing PK) and a
+    /// clustered re-seek. Each row appears once. Requires the secondary indexes
+    /// to be current (not stale).
+    fn wr_seek_conflict_rows(
         &self,
         meta: &TableMeta,
         values: &[Value],
         params: &Params,
         indexes: &[IndexMeta],
-    ) -> Result<Option<Vec<Vec<Value>>>> {
-        let src = self.backend.source();
-        let realified = realify_columns_for_storage(meta, values);
-        let pk_key: Vec<Value> = meta.storage_order[..meta.pk_len]
-            .iter()
-            .map(|&c| realified[c].clone())
-            .collect();
-        let pk_colls = wr_storage_collations(meta)[..meta.pk_len].to_vec();
-        let found =
-            crate::btree::index_seek_records(src, meta.root, &pk_key, &pk_colls, meta.pk_descs())?;
-        if found.is_empty() {
-            return Ok(None);
+    ) -> Result<Vec<Vec<Value>>> {
+        let mut out: Vec<Vec<Value>> = Vec::new();
+        if let Some(r) = self.wr_fetch_by_pk(meta, values)? {
+            out.push(r);
         }
+        let pk_cols = meta.storage_order[..meta.pk_len].to_vec();
         for idx in indexes.iter().filter(|i| i.unique) {
             if !self.row_in_index(idx, meta, values, None, params)? {
                 continue;
@@ -35041,25 +34999,41 @@ impl Connection {
             if key.iter().any(|v| matches!(v, Value::Null)) {
                 continue;
             }
-            if !crate::btree::index_seek_records(
-                src,
+            let hits = crate::btree::index_seek_records(
+                self.backend.source(),
                 idx.root,
                 &key,
                 &idx.collations,
                 idx.seek_descs(),
-            )?
-            .is_empty()
-            {
-                return Ok(None);
+            )?;
+            if hits.is_empty() {
+                continue;
+            }
+            let (trailing, _, _) = wr_trailing_pk(&idx.cols, &idx.collations, &pk_cols, meta);
+            for h in hits {
+                let mut probe = alloc::vec![Value::Null; meta.columns.len()];
+                for (i, &c) in idx.cols.iter().enumerate() {
+                    if let Some(v) = h.get(i) {
+                        probe[c] = v.clone();
+                    }
+                }
+                for (t, &c) in trailing.iter().enumerate() {
+                    if let Some(v) = h.get(idx.cols.len() + t) {
+                        probe[c] = v.clone();
+                    }
+                }
+                let Some(r) = self.wr_fetch_by_pk(meta, &probe)? else {
+                    return Err(Error::Corrupt(format!(
+                        "index {} entry has no table row",
+                        idx.name
+                    )));
+                };
+                if !out.iter().any(|o| Self::wr_same_pk(meta, o, &r)) {
+                    out.push(r);
+                }
             }
         }
-        let mut rows = Vec::with_capacity(found.len());
-        for storage in found {
-            let mut row = unpermute_row(meta, storage);
-            self.compute_generated(meta, &mut row, &Params::default())?;
-            rows.push(row);
-        }
-        Ok(Some(rows))
+        Ok(out)
     }
 
     fn exec_insert_without_rowid(
@@ -35090,14 +35064,12 @@ impl Connection {
                 .collect::<Result<_>>()?
         };
         let pk = &meta.storage_order[..meta.pk_len];
-        // Secondary indexes are maintained incrementally per inserted row (below);
-        // only a REPLACE / upsert rewrite — which rebuilds the clustered table but
-        // not its indexes — forces the full `rebuild_wr_indexes` at statement end.
-        // This keeps a bulk WITHOUT ROWID load O(n·log n) instead of rebuilding
-        // every index on every statement (O(n²) across many single-row inserts).
+        // Secondary indexes are maintained incrementally per row (below), as are
+        // the deletions a REPLACE / upsert makes; only a missing index entry
+        // (`stale`) forces the full `rebuild_wr_indexes` at statement end.
         let secondary_indexes = self.indexes_of(&ins.table)?;
         let has_insert_triggers = self.has_row_triggers(&ins.table, TrigEvent::Insert);
-        let mut did_rewrite = false;
+        let mut stale = false;
         let mut affected = 0;
         for row_exprs in rows {
             if !is_default_values && row_exprs.len() != target.len() {
@@ -35152,34 +35124,24 @@ impl Connection {
             }
 
             // Reject a duplicate primary key, an inline UNIQUE constraint, or a
-            // standalone UNIQUE index (incl. partial). Collect colliding rows so
-            // REPLACE can rebuild without them. Seeks each uniqueness source
-            // instead of scanning the whole table on every row (see
-            // `wr_find_collisions`); `!did_rewrite` guards that the incrementally
-            // maintained indexes are still current.
-            // A collision solely on the PRIMARY KEY (the common `REPLACE INTO`
-            // of an existing key) is resolved from the seeked row alone, without
-            // materializing the table; an upsert clause rewrites from the full
-            // scan, so it keeps the general path.
-            let pk_only = if !did_rewrite && ins.upsert.is_empty() {
-                self.wr_pk_only_collision(meta, &values, params, &secondary_indexes)?
-            } else {
-                None
-            };
-            let seeked = pk_only.is_some();
-            let (existing, collide) = match pk_only {
-                Some(rows) => {
-                    let n = rows.len();
-                    (rows, (0..n).collect())
-                }
-                None => self.wr_find_collisions(
+            // standalone UNIQUE index (incl. partial). The colliding rows are
+            // found by SEEKING each uniqueness source (the clustered PK b-tree
+            // and every unique index, mapped back to its row through the
+            // trailing PK) instead of scanning the table; only stale indexes
+            // fall back to the authoritative scan.
+            let (existing, collide) = if stale {
+                self.wr_find_collisions(
                     &ins.table,
                     meta,
                     &values,
                     params,
                     &secondary_indexes,
-                    !did_rewrite,
-                )?,
+                    false,
+                )?
+            } else {
+                let rows = self.wr_seek_conflict_rows(meta, &values, params, &secondary_indexes)?;
+                let n = rows.len();
+                (rows, (0..n).collect())
             };
             if !collide.is_empty() {
                 // An `ON CONFLICT … DO …` upsert clause intercepts the conflict when
@@ -35203,6 +35165,8 @@ impl Connection {
                             if self.wr_upsert_do_update(
                                 &ins.table,
                                 meta,
+                                &secondary_indexes,
+                                &mut stale,
                                 existing,
                                 ci,
                                 &values,
@@ -35212,7 +35176,6 @@ impl Connection {
                                 params,
                             )? {
                                 affected += 1;
-                                did_rewrite = true; // rewrote the clustered table
                             }
                             continue;
                         }
@@ -35235,7 +35198,7 @@ impl Connection {
                     ConflictOutcome::Error(oc, m) => return Err(self.conflict_error(oc, &m)),
                     ConflictOutcome::Skip => continue,
                     ConflictOutcome::Replace(positions) => {
-                        // Rebuild without the conflicting row(s), then insert.
+                        // Remove the conflicting row(s), then insert.
                         // Record each removed row as a session DELETE (a same-PK
                         // REPLACE coalesces DELETE+INSERT into an UPDATE; a
                         // different-PK conflict yields a DELETE + this INSERT).
@@ -35254,38 +35217,23 @@ impl Connection {
                                 );
                             }
                         }
-                        if seeked {
-                            // `existing` holds only the colliding rows: delete
-                            // each from the clustered b-tree and its secondary
-                            // indexes in place.
-                            let scolls = wr_storage_collations(meta);
-                            for &ci in &del {
-                                let old = &existing[ci];
-                                let rec = encode_record(&permute_row(meta, old));
-                                let w = self.backend.writer()?;
-                                if !delete_index(w, meta.root, &rec, &scolls, meta.pk_descs())? {
-                                    return Err(Error::Corrupt(
-                                        "WITHOUT ROWID row vanished during REPLACE".into(),
-                                    ));
-                                }
-                                if !self.wr_remove_row_indexes(
-                                    meta,
-                                    &secondary_indexes,
-                                    old,
-                                    params,
-                                )? {
-                                    did_rewrite = true; // stale entry: rebuild at end
-                                }
+                        // Delete each conflicting row from the clustered
+                        // b-tree and its secondary indexes in place.
+                        for &ci in &del {
+                            let gone = self.wr_remove_live_row(
+                                meta,
+                                &secondary_indexes,
+                                &existing[ci],
+                                params,
+                                &mut stale,
+                            )?;
+                            // The REPLACE-delete fires the row's FK `ON DELETE`
+                            // actions, as on the rowid path.
+                            if let Some(gone) = gone
+                                && self.foreign_keys
+                            {
+                                self.enforce_parent_change(&ins.table, &gone, None, params)?;
                             }
-                        } else {
-                            let kept: Vec<Vec<Value>> = existing
-                                .into_iter()
-                                .enumerate()
-                                .filter(|(i, _)| !del.contains(i))
-                                .map(|(_, r)| r)
-                                .collect();
-                            self.rewrite_without_rowid(meta, kept.into_iter())?;
-                            did_rewrite = true;
                         }
                     }
                 }
@@ -35307,10 +35255,10 @@ impl Connection {
                 &scolls,
                 meta.pk_descs(),
             )?;
-            // Maintain the secondary indexes incrementally for this new row. After
-            // a rewrite the incremental state is stale, so we stop and let the
-            // statement-end `rebuild_wr_indexes` restore all indexes from the table.
-            if !did_rewrite {
+            // Maintain the secondary indexes incrementally for this new row. Once
+            // stale, stop and let the statement-end `rebuild_wr_indexes` restore
+            // all indexes from the table.
+            if !stale {
                 self.wr_insert_row_indexes(meta, &secondary_indexes, &values, params)?;
             }
             self.record_session_change(
@@ -35341,9 +35289,9 @@ impl Connection {
             }
             affected += 1;
         }
-        // Only a rewrite (REPLACE / upsert DO UPDATE) invalidates the incremental
-        // index maintenance done above; otherwise the indexes are already current.
-        if affected > 0 && did_rewrite {
+        // Only a missing index entry invalidates the incremental index
+        // maintenance done above; otherwise the indexes are already current.
+        if stale {
             self.rebuild_wr_indexes(meta, &ins.table)?;
         }
         Ok(affected)
@@ -35360,6 +35308,8 @@ impl Connection {
         &mut self,
         table: &str,
         meta: &TableMeta,
+        indexes: &[IndexMeta],
+        stale: &mut bool,
         existing: Vec<Vec<Value>>,
         target: usize,
         proposed: &[Value],
@@ -35447,17 +35397,20 @@ impl Connection {
         check_not_null(meta, &new_row)?;
         self.check_strict_types(meta, &new_row)?;
         self.check_constraints(meta, &new_row, None, params)?;
-        // The updated row must not collide with any OTHER existing row on the PK,
-        // an inline UNIQUE, or a standalone unique index.
-        for (i, r) in existing.iter().enumerate() {
-            if i == target {
-                continue;
-            }
-            if unique_match(meta, r, &new_row)
-                || self.wr_index_collision(table, meta, r, &new_row, params)?
-            {
-                let m = self.wr_conflict_message(table, meta, r, &new_row, params)?;
-                return Err(Error::Constraint(m));
+        // The updated row must not collide with any OTHER live row on the PK,
+        // an inline UNIQUE, or a standalone unique index: seeks decide, and only
+        // an actual collision (or stale indexes) reads the table to report it.
+        if *stale || self.wr_update_collides(meta, indexes, &old_row, &new_row, params)? {
+            for r in self.scan_without_rowid(meta)? {
+                if Self::wr_same_pk(meta, &r, &old_row) {
+                    continue;
+                }
+                if unique_match(meta, &r, &new_row)
+                    || self.wr_index_collision(table, meta, &r, &new_row, params)?
+                {
+                    let m = self.wr_conflict_message(table, meta, &r, &new_row, params)?;
+                    return Err(Error::Constraint(m));
+                }
             }
         }
         self.record_session_change(
@@ -35468,9 +35421,15 @@ impl Connection {
             Some(&old_row),
             Some(&new_row),
         );
-        let mut rebuilt = existing;
-        rebuilt[target] = new_row.clone();
-        self.rewrite_without_rowid(meta, rebuilt.into_iter())?;
+        // Foreign keys, as for any UPDATE: the row as a child must still point
+        // at a parent, and a changed parent key propagates to its children.
+        self.check_fk_child(table, meta, &new_row)?;
+        if self.foreign_keys {
+            self.enforce_parent_change(table, &old_row, Some(&new_row), params)?;
+        }
+        // Rewrite the row in place: drop its old entries, store the new ones.
+        self.wr_remove_live_row(meta, indexes, &old_row, params, stale)?;
+        self.wr_store_row(meta, indexes, &new_row, params, *stale)?;
         if has_update_triggers {
             self.fire_triggers(
                 table,
@@ -35489,100 +35448,343 @@ impl Connection {
         Ok(true)
     }
 
-    /// DELETE from a WITHOUT ROWID table: keep non-matching rows, rebuild.
+    /// The candidate rows a WITHOUT ROWID `DELETE`/`UPDATE` must consider (a
+    /// superset of the `WHERE` matches): a clustered PRIMARY KEY seek / IN-list /
+    /// range walk when the `WHERE` constrains the leading PK column(s) — the
+    /// same seeks the SELECT path uses — else every row. In PK order.
+    fn wr_dml_candidates(
+        &self,
+        meta: &TableMeta,
+        where_clause: Option<&Expr>,
+        hint: Option<&IndexHint>,
+        params: &Params,
+    ) -> Result<Vec<Vec<Value>>> {
+        if let Some(w) = where_clause
+            && !matches!(hint, Some(IndexHint::NotIndexed))
+        {
+            let sel = Select {
+                ctes: Vec::new(),
+                compound: Vec::new(),
+                distinct: false,
+                columns: Vec::new(),
+                from: None,
+                where_clause: Some(w.clone()),
+                group_by: Vec::new(),
+                having: None,
+                window_defs: Vec::new(),
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                values_rows: 0,
+            };
+            let seeked = match self.try_without_rowid_pk_seek(meta, &sel, params)? {
+                Some(r) => Some(r),
+                None => match self.try_without_rowid_pk_in(meta, &sel, params)? {
+                    Some(r) => {
+                        // The IN walk follows list order; SQLite visits the
+                        // rows in b-tree (clustered key) order.
+                        let mut rows: Vec<Vec<Value>> = r.into_iter().map(|r| r.values).collect();
+                        let colls = wr_storage_collations(meta);
+                        let descs = meta.pk_descs();
+                        rows.sort_by(|a, b| {
+                            let (ka, kb) = (Self::wr_pk_key(meta, a), Self::wr_pk_key(meta, b));
+                            for (i, (x, y)) in ka.iter().zip(&kb).enumerate() {
+                                let o = crate::value::cmp_values_coll(x, y, colls[i]);
+                                let o = if descs.get(i).copied().unwrap_or(false) {
+                                    o.reverse()
+                                } else {
+                                    o
+                                };
+                                if o.is_ne() {
+                                    return o;
+                                }
+                            }
+                            core::cmp::Ordering::Equal
+                        });
+                        return Ok(rows);
+                    }
+                    None => self.try_without_rowid_pk_range(meta, &sel, params)?,
+                },
+            };
+            if let Some(rows) = seeked {
+                return Ok(rows.into_iter().map(|r| r.values).collect());
+            }
+        }
+        self.scan_without_rowid(meta)
+    }
+
+    /// The clustered-key values (storage order, realified) of WITHOUT ROWID row
+    /// `row` (declared order).
+    fn wr_pk_key(meta: &TableMeta, row: &[Value]) -> Vec<Value> {
+        let realified = realify_columns_for_storage(meta, row);
+        meta.storage_order[..meta.pk_len]
+            .iter()
+            .map(|&c| realified[c].clone())
+            .collect()
+    }
+
+    /// Whether two WITHOUT ROWID rows have the same PRIMARY KEY (under the
+    /// clustered b-tree's collations).
+    fn wr_same_pk(meta: &TableMeta, a: &[Value], b: &[Value]) -> bool {
+        let colls = wr_storage_collations(meta);
+        meta.storage_order[..meta.pk_len]
+            .iter()
+            .zip(&colls)
+            .all(|(&c, &coll)| crate::value::cmp_values_coll(&a[c], &b[c], coll).is_eq())
+    }
+
+    /// The live row whose PRIMARY KEY equals `row`'s, re-read from the clustered
+    /// b-tree (declared order, generated columns computed), or `None` when no
+    /// such row exists any more.
+    fn wr_fetch_by_pk(&self, meta: &TableMeta, row: &[Value]) -> Result<Option<Vec<Value>>> {
+        let key = Self::wr_pk_key(meta, row);
+        let colls = wr_storage_collations(meta)[..meta.pk_len].to_vec();
+        let found = crate::btree::index_seek_records(
+            self.backend.source(),
+            meta.root,
+            &key,
+            &colls,
+            meta.pk_descs(),
+        )?;
+        match found.into_iter().next() {
+            Some(storage) => {
+                let mut r = unpermute_row(meta, storage);
+                self.compute_generated(meta, &mut r, &Params::default())?;
+                Ok(Some(r))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Remove the live row whose PRIMARY KEY equals `row`'s from the clustered
+    /// b-tree and every secondary index, in place (SQLite's `OP_IdxDelete` per
+    /// b-tree). Returns the removed row, or `None` when it no longer exists.
+    /// Sets `*stale` when a secondary entry was missing (the caller then
+    /// rebuilds the indexes at statement end).
+    fn wr_remove_live_row(
+        &mut self,
+        meta: &TableMeta,
+        indexes: &[IndexMeta],
+        row: &[Value],
+        params: &Params,
+        stale: &mut bool,
+    ) -> Result<Option<Vec<Value>>> {
+        let Some(current) = self.wr_fetch_by_pk(meta, row)? else {
+            return Ok(None);
+        };
+        let rec = encode_record(&permute_row(meta, &current));
+        let scolls = wr_storage_collations(meta);
+        let w = self.backend.writer()?;
+        if !delete_index(w, meta.root, &rec, &scolls, meta.pk_descs())? {
+            return Err(Error::Corrupt(
+                "WITHOUT ROWID row vanished during delete".into(),
+            ));
+        }
+        if !*stale && !self.wr_remove_row_indexes(meta, indexes, &current, params)? {
+            *stale = true;
+        }
+        Ok(Some(current))
+    }
+
+    /// Store WITHOUT ROWID row `row` in the clustered b-tree and (unless the
+    /// indexes are already `stale`) every secondary index.
+    fn wr_store_row(
+        &mut self,
+        meta: &TableMeta,
+        indexes: &[IndexMeta],
+        row: &[Value],
+        params: &Params,
+        stale: bool,
+    ) -> Result<()> {
+        let rec = encode_record(&permute_row(meta, row));
+        let scolls = wr_storage_collations(meta);
+        insert_index(
+            self.backend.writer()?,
+            meta.root,
+            &rec,
+            &scolls,
+            meta.pk_descs(),
+        )?;
+        if !stale {
+            self.wr_insert_row_indexes(meta, indexes, row, params)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `new_row` would collide with some live row OTHER than `old_row`
+    /// (the row being updated, still stored) on the PRIMARY KEY or a UNIQUE
+    /// index, decided by seeks only: the clustered PK b-tree, then each unique
+    /// index by its key columns, ignoring the entries `old_row` itself owns.
+    fn wr_update_collides(
+        &self,
+        meta: &TableMeta,
+        indexes: &[IndexMeta],
+        old_row: &[Value],
+        new_row: &[Value],
+        params: &Params,
+    ) -> Result<bool> {
+        let src = self.backend.source();
+        let enc = src.header().text_encoding;
+        let pk_colls = wr_storage_collations(meta)[..meta.pk_len].to_vec();
+        let found = crate::btree::index_seek_records(
+            src,
+            meta.root,
+            &Self::wr_pk_key(meta, new_row),
+            &pk_colls,
+            meta.pk_descs(),
+        )?;
+        // A PK match is the row itself exactly when the key did not change.
+        if !found.is_empty() && !Self::wr_same_pk(meta, old_row, new_row) {
+            return Ok(true);
+        }
+        let mut own: Vec<(u32, Vec<Value>)> = Vec::new();
+        for (root, key, _, _) in self.wr_row_index_entries(meta, indexes, old_row, params)? {
+            own.push((root, decode_record(&key, enc)?));
+        }
+        for idx in indexes.iter().filter(|i| i.unique) {
+            if !self.row_in_index(idx, meta, new_row, None, params)? {
+                continue;
+            }
+            let key = self.index_key_values(idx, meta, new_row, 0, params)?;
+            if key.iter().any(|v| matches!(v, Value::Null)) {
+                continue;
+            }
+            let hits = crate::btree::index_seek_records(
+                src,
+                idx.root,
+                &key,
+                &idx.collations,
+                idx.seek_descs(),
+            )?;
+            let mine = own.iter().find(|(r, _)| *r == idx.root).map(|(_, v)| v);
+            if hits.iter().any(|h| Some(h) != mine) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// DELETE from a WITHOUT ROWID table, one row at a time (SQLite's two-pass
+    /// delete): collect the `WHERE` matches (via a PK seek when the `WHERE`
+    /// allows one), then for each re-seek the row by its PRIMARY KEY — skipping
+    /// one a trigger already removed — and drop it from the clustered b-tree
+    /// and each secondary index in place.
     fn exec_delete_without_rowid(
         &mut self,
         del: &Delete,
         meta: &TableMeta,
         params: &Params,
     ) -> Result<usize> {
-        let all = self.scan_without_rowid(meta)?;
-        let mut kept = Vec::new();
-        // Deleted rows are held so their referential actions can fire after the
-        // table is rewritten without them (mirroring the rowid path, which
-        // removes the parent row first, then enforces — so a `SET DEFAULT` that
-        // names the just-deleted key correctly sees it gone).
+        let candidates = self.wr_dml_candidates(
+            meta,
+            del.where_clause.as_ref(),
+            del.index_hint.as_ref(),
+            params,
+        )?;
+        let mut matched = Vec::new();
+        for row in candidates {
+            let hit = match &del.where_clause {
+                Some(p) => {
+                    let ctx = row_ctx(&row, &meta.columns, None, params).with_subqueries(self);
+                    eval::truth(&eval::eval(p, &ctx)?) == Some(true)
+                }
+                None => true,
+            };
+            if hit {
+                matched.push(row);
+            }
+        }
+        if matched.is_empty() {
+            return Ok(0);
+        }
+        let indexes = self.indexes_of(&del.table)?;
+        let mut stale = false;
+        // Deleted rows are held so their referential actions can fire after all
+        // of them are gone (mirroring the rowid path, which removes the parent
+        // rows first, then enforces — so a `SET DEFAULT` that names a
+        // just-deleted key correctly sees it gone).
         let mut victims: Vec<Vec<Value>> = Vec::new();
         // A WITHOUT ROWID table has no rowid; SQLite's triggers see `NEW`/`OLD`
         // columns but no rowid, so a synthetic 0 is passed (never surfaced).
         let has_triggers = self.has_row_triggers(&del.table, TrigEvent::Delete);
-        for row in all {
-            let keep = match &del.where_clause {
-                Some(p) => {
-                    let ctx = row_ctx(&row, &meta.columns, None, params).with_subqueries(self);
-                    eval::truth(&eval::eval(p, &ctx)?) != Some(true)
-                }
-                None => false,
-            };
-            if keep {
-                kept.push(row);
-            } else {
+        for row in matched {
+            let row = if has_triggers {
+                // An earlier row's trigger may have changed or removed this one.
+                let Some(row) = self.wr_fetch_by_pk(meta, &row)? else {
+                    continue;
+                };
                 // BEFORE DELETE fires ahead of the row's removal; `RAISE(IGNORE)`
-                // spares it. (Interleaved BEFORE/AFTER per row matches SQLite's
-                // ordering for the common logging case; the single physical
-                // rewrite is deferred to statement end.)
-                if has_triggers {
-                    self.fire_triggers(
-                        &del.table,
-                        TrigEvent::Delete,
-                        TriggerTiming::Before,
-                        &meta.columns,
-                        Some((&row, 0)),
-                        None,
-                        params,
-                        None,
-                    )?;
-                    if self.raise_ignore.replace(false) {
-                        kept.push(row);
-                        continue;
-                    }
-                }
-                if !del.returning.is_empty() {
-                    self.collect_returning(&del.returning, meta, &row, None, params)?;
-                }
-                self.record_session_change(
+                // spares it.
+                self.fire_triggers(
                     &del.table,
-                    meta,
-                    crate::session::ChangeOp::Delete,
-                    0,
-                    Some(&row),
+                    TrigEvent::Delete,
+                    TriggerTiming::Before,
+                    &meta.columns,
+                    Some((&row, 0)),
                     None,
-                );
-                if has_triggers {
-                    self.fire_triggers(
-                        &del.table,
-                        TrigEvent::Delete,
-                        TriggerTiming::After,
-                        &meta.columns,
-                        Some((&row, 0)),
-                        None,
-                        params,
-                        None,
-                    )?;
+                    params,
+                    None,
+                )?;
+                if self.raise_ignore.replace(false) {
+                    continue;
                 }
-                victims.push(row);
+                row
+            } else {
+                row
+            };
+            let Some(row) = self.wr_remove_live_row(meta, &indexes, &row, params, &mut stale)?
+            else {
+                continue; // the BEFORE trigger deleted it itself
+            };
+            if !del.returning.is_empty() {
+                self.collect_returning(&del.returning, meta, &row, None, params)?;
             }
+            self.record_session_change(
+                &del.table,
+                meta,
+                crate::session::ChangeOp::Delete,
+                0,
+                Some(&row),
+                None,
+            );
+            if has_triggers {
+                self.fire_triggers(
+                    &del.table,
+                    TrigEvent::Delete,
+                    TriggerTiming::After,
+                    &meta.columns,
+                    Some((&row, 0)),
+                    None,
+                    params,
+                    None,
+                )?;
+            }
+            victims.push(row);
+        }
+        if stale {
+            self.rebuild_wr_indexes(meta, &del.table)?;
         }
         let deleted = victims.len();
-        if deleted > 0 {
-            self.rewrite_without_rowid(meta, kept.into_iter())?;
-            self.rebuild_wr_indexes(meta, &del.table)?;
-            // This table may be a parent: propagate the deletes to referencing
-            // children (CASCADE / SET NULL / SET DEFAULT / RESTRICT). A referenced
-            // child may itself be WITHOUT ROWID — `enforce_parent_change` →
-            // `apply_fk_action` dispatches on the child's storage kind.
-            if self.foreign_keys {
-                for old in &victims {
-                    self.enforce_parent_change(&del.table, old, None, params)?;
-                }
-                // A cascade may have emptied leaves in rowid child tables.
-                self.drain_cascade_compact()?;
+        // This table may be a parent: propagate the deletes to referencing
+        // children (CASCADE / SET NULL / SET DEFAULT / RESTRICT). A referenced
+        // child may itself be WITHOUT ROWID — `enforce_parent_change` →
+        // `apply_fk_action` dispatches on the child's storage kind.
+        if deleted > 0 && self.foreign_keys {
+            for old in &victims {
+                self.enforce_parent_change(&del.table, old, None, params)?;
             }
+            // A cascade may have emptied leaves in rowid child tables.
+            self.drain_cascade_compact()?;
         }
         Ok(deleted)
     }
 
-    /// UPDATE a WITHOUT ROWID table: recompute matching rows, rebuild.
+    /// UPDATE a WITHOUT ROWID table, one row at a time (SQLite's two-pass
+    /// update): collect the `WHERE` matches first (via a PK seek when the
+    /// `WHERE` allows one), then for each re-seek the row by its PRIMARY KEY (an
+    /// earlier row's `OR REPLACE` or trigger may have removed or replaced it),
+    /// compute the new row, check it, and rewrite it in place — its clustered
+    /// entry and its secondary-index entries — so later rows see the change.
     fn exec_update_without_rowid(
         &mut self,
         upd: &Update,
@@ -35590,7 +35792,7 @@ impl Connection {
         params: &Params,
     ) -> Result<usize> {
         // UPDATE … FROM: materialize the extra tables once (mirrors the rowid
-        // path). Each target row joins to the first FROM-row combination passing
+        // path). Each target row joins to the FROM-row combination passing
         // WHERE, and that row's columns are visible to SET/WHERE.
         let from_data: Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)> = match &upd.from {
             Some(fc) => {
@@ -35621,35 +35823,22 @@ impl Connection {
             Some((cols, _)) => meta.columns.iter().chain(cols).cloned().collect(),
             None => Vec::new(),
         };
-        let all = self.scan_without_rowid(meta)?;
-        let has_update_triggers = self.has_row_triggers(&upd.table, TrigEvent::Update);
-        // The columns the SET clause changes, for `UPDATE OF col …` trigger
-        // filtering (SQLite fires such a trigger only when one of its columns is
-        // assigned).
-        let changed_cols: Vec<String> = upd.assignments.iter().map(|(c, _)| c.clone()).collect();
-        // `out` starts as the original rows and is updated in place, in scan
-        // order. SQLite updates a WITHOUT ROWID table one row at a time and checks
-        // uniqueness immediately after each write, so a *transient* duplicate — one
-        // that exists mid-statement even if the final rows are all distinct (e.g.
-        // swapping two UNIQUE values) — is rejected. Checking each new row against
-        // the current `out` state (earlier matches already updated, later ones
-        // still original) reproduces that; a batch check of only the final state
-        // would miss it.
-        let mut out = all.clone();
-        // Rows deleted by an `UPDATE OR REPLACE` whose new key collided with them.
-        let mut removed = alloc::vec![false; all.len()];
-        let mut affected = 0;
-        // RETURNING rows are held back until the update fully succeeds, so an
-        // aborted UPDATE emits nothing.
-        let mut returned: Vec<Vec<Value>> = Vec::new();
-        for i in 0..all.len() {
-            // A row already deleted by an earlier `OR REPLACE` cannot be updated.
-            if removed[i] {
-                continue;
-            }
-            // Match the row (and, under FROM, capture the joined row that satisfies
-            // WHERE — those columns feed the SET expressions).
-            let (matches, matched_from) = match &from_data {
+        // Pass 1: the matching rows (and, under FROM, the joined row whose
+        // columns feed the SET expressions). A FROM clause's WHERE may name the
+        // other tables' columns, so only a plain UPDATE seeks the PK.
+        let candidates = if from_data.is_some() {
+            self.scan_without_rowid(meta)?
+        } else {
+            self.wr_dml_candidates(
+                meta,
+                upd.where_clause.as_ref(),
+                upd.index_hint.as_ref(),
+                params,
+            )?
+        };
+        let mut matched: Vec<(Vec<Value>, Option<Vec<Value>>)> = Vec::new();
+        for cand in candidates {
+            let (hit, matched_from) = match &from_data {
                 Some((_, from_rows)) => {
                     // When several FROM rows match one target row, SQLite's WITHOUT
                     // ROWID path updates the clustered row once per match, so the
@@ -35658,7 +35847,7 @@ impl Connection {
                     // unaffected). This differs from the rowid path's first-match.
                     let mut mf = None;
                     for fr in from_rows {
-                        let mut combined = all[i].clone();
+                        let mut combined = cand.clone();
                         combined.extend_from_slice(fr);
                         let ok = match &upd.where_clause {
                             Some(p) => {
@@ -35678,7 +35867,7 @@ impl Connection {
                     let m = match &upd.where_clause {
                         Some(p) => {
                             let ctx =
-                                row_ctx(&all[i], &meta.columns, None, params).with_subqueries(self);
+                                row_ctx(&cand, &meta.columns, None, params).with_subqueries(self);
                             eval::truth(&eval::eval(p, &ctx)?) == Some(true)
                         }
                         None => true,
@@ -35686,13 +35875,35 @@ impl Connection {
                     (m, None)
                 }
             };
-            if !matches {
-                continue;
+            if hit {
+                matched.push((cand, matched_from));
             }
+        }
+        if matched.is_empty() {
+            return Ok(0);
+        }
+        let indexes = self.indexes_of(&upd.table)?;
+        let mut stale = false;
+        let has_update_triggers = self.has_row_triggers(&upd.table, TrigEvent::Update);
+        // The columns the SET clause changes, for `UPDATE OF col …` trigger
+        // filtering (SQLite fires such a trigger only when one of its columns is
+        // assigned).
+        let changed_cols: Vec<String> = upd.assignments.iter().map(|(c, _)| c.clone()).collect();
+        let mut affected = 0;
+        // RETURNING rows are held back until the update fully succeeds, so an
+        // aborted UPDATE emits nothing.
+        let mut returned: Vec<Vec<Value>> = Vec::new();
+        // Pass 2: one row at a time against the live table.
+        for (cand, matched_from) in matched {
+            // Re-seek by PRIMARY KEY: a row an earlier `OR REPLACE` deleted is
+            // skipped, and one that took over this key is what gets updated (as
+            // SQLite's PK re-seek does).
+            let Some(original) = self.wr_fetch_by_pk(meta, &cand)? else {
+                continue;
+            };
             // Assignments are simultaneous: evaluate every SET expression against
             // the original row (extended with the matched FROM row), not the
             // progressively-mutated one.
-            let original = all[i].clone();
             let mut row = original.clone();
             let (eval_row, eval_cols): (Vec<Value>, &[ColumnInfo]) = match &matched_from {
                 Some(fr) => {
@@ -35745,6 +35956,10 @@ impl Connection {
                 if self.raise_ignore.replace(false) {
                     continue;
                 }
+                // The trigger may have deleted the row itself.
+                if self.wr_fetch_by_pk(meta, &original)?.is_none() {
+                    continue;
+                }
             }
             // PRIMARY KEY columns are implicitly NOT NULL in a WITHOUT ROWID table
             // (a NULL would corrupt the clustered key); sqlite rejects an UPDATE
@@ -35760,49 +35975,70 @@ impl Connection {
             check_not_null(meta, &row)?;
             self.check_strict_types(meta, &row)?;
             self.check_constraints(meta, &row, None, params)?;
-            // Immediate uniqueness check against the current state of every OTHER
-            // (live) row (see the note on `out` above): reject transient
-            // duplicates. Resolved in SQLite's constraint-check order; `UPDATE OR
-            // IGNORE` skips a conflicting row, `UPDATE OR REPLACE` deletes the
-            // row(s) it collides with, then applies the update. `Violation::rows`
-            // are positions into `out`.
-            let violations = self.wr_conflicts_ordered(
-                &upd.table,
-                meta,
-                &row,
-                &out,
-                |p| p == i || removed[p],
-                params,
-            )?;
-            let override_oc = upd.on_conflict_explicit.then_some(upd.on_conflict);
-            match self.resolve_conflict(&violations, override_oc, meta) {
-                ConflictOutcome::None => {}
-                ConflictOutcome::Error(oc, m) => return Err(self.conflict_error(oc, &m)),
-                ConflictOutcome::Skip => continue,
-                ConflictOutcome::Replace(positions) => {
-                    for p in positions {
-                        let j = p as usize;
-                        removed[j] = true;
-                        self.record_session_change(
-                            &upd.table,
-                            meta,
-                            crate::session::ChangeOp::Delete,
-                            0,
-                            Some(&out[j]),
-                            None,
-                        );
+            // Immediate uniqueness check against the live table (earlier rows of
+            // this statement already rewritten), so a *transient* duplicate is
+            // rejected as SQLite does. Seeks decide whether anything collides;
+            // only an actual collision (or stale indexes) reads the table to
+            // resolve it in SQLite's constraint-check order. `UPDATE OR IGNORE`
+            // skips a conflicting row, `UPDATE OR REPLACE` deletes the row(s) it
+            // collides with, then applies the update.
+            let collides =
+                stale || self.wr_update_collides(meta, &indexes, &original, &row, params)?;
+            let mut replaced: Vec<Vec<Value>> = Vec::new();
+            if collides {
+                let existing = self.scan_without_rowid(meta)?;
+                let violations = self.wr_conflicts_ordered(
+                    &upd.table,
+                    meta,
+                    &row,
+                    &existing,
+                    |p| Self::wr_same_pk(meta, &existing[p], &original),
+                    params,
+                )?;
+                let override_oc = upd.on_conflict_explicit.then_some(upd.on_conflict);
+                match self.resolve_conflict(&violations, override_oc, meta) {
+                    ConflictOutcome::None => {}
+                    ConflictOutcome::Error(oc, m) => return Err(self.conflict_error(oc, &m)),
+                    ConflictOutcome::Skip => continue,
+                    ConflictOutcome::Replace(positions) => {
+                        replaced = positions
+                            .into_iter()
+                            .map(|p| existing[p as usize].clone())
+                            .collect();
+                    }
+                }
+            }
+            for r in &replaced {
+                if let Some(gone) =
+                    self.wr_remove_live_row(meta, &indexes, r, params, &mut stale)?
+                {
+                    self.record_session_change(
+                        &upd.table,
+                        meta,
+                        crate::session::ChangeOp::Delete,
+                        0,
+                        Some(&gone),
+                        None,
+                    );
+                    // The REPLACE-delete fires the row's FK `ON DELETE` actions.
+                    if self.foreign_keys {
+                        self.enforce_parent_change(&upd.table, &gone, None, params)?;
                     }
                 }
             }
             // Foreign keys (same as the rowid UPDATE path): this row as a child
             // must still point at an existing parent, and as a parent it must
-            // propagate a referenced-key change to its children. Enforced before
-            // the deferred whole-table rewrite, so `parent_has_key` (used by a
-            // child's SET DEFAULT re-check) still sees this table's pre-update key.
+            // propagate a referenced-key change to its children. Enforced after the
+            // `OR REPLACE` deletions (as update.c orders them) but before the
+            // row is rewritten, so `parent_has_key` (used by a child's SET
+            // DEFAULT re-check) still sees this table's pre-update key.
             self.check_fk_child(&upd.table, meta, &row)?;
             if self.foreign_keys {
                 self.enforce_parent_change(&upd.table, &original, Some(&row), params)?;
             }
+            // Rewrite the row in place: drop the old entries, store the new.
+            self.wr_remove_live_row(meta, &indexes, &original, params, &mut stale)?;
+            self.wr_store_row(meta, &indexes, &row, params, stale)?;
             if !upd.returning.is_empty() {
                 returned.push(row.clone());
             }
@@ -35814,8 +36050,8 @@ impl Connection {
                 Some(&original),
                 Some(&row),
             );
-            // AFTER UPDATE fires once the new row is committed to `out` (per row,
-            // interleaved, like the rowid path). The physical rewrite is deferred.
+            // AFTER UPDATE fires once the new row is stored (per row,
+            // interleaved, like the rowid path).
             if has_update_triggers {
                 self.fire_triggers(
                     &upd.table,
@@ -35828,25 +36064,17 @@ impl Connection {
                     Some(&changed_cols),
                 )?;
             }
-            out[i] = row;
             affected += 1;
         }
         for r in &returned {
             self.collect_returning(&upd.returning, meta, r, None, params)?;
         }
-        if affected > 0 {
-            // Drop any rows an `OR REPLACE` deleted before rewriting.
-            let kept = out
-                .into_iter()
-                .enumerate()
-                .filter(|(i, _)| !removed[*i])
-                .map(|(_, r)| r);
-            self.rewrite_without_rowid(meta, kept)?;
+        if stale {
             self.rebuild_wr_indexes(meta, &upd.table)?;
-            // A cascade to a rowid child may have emptied its leaves.
-            if self.foreign_keys {
-                self.drain_cascade_compact()?;
-            }
+        }
+        // A cascade to a rowid child may have emptied its leaves.
+        if affected > 0 && self.foreign_keys {
+            self.drain_cascade_compact()?;
         }
         Ok(affected)
     }
@@ -48167,59 +48395,6 @@ fn index_key(cols: &[usize], values: &[Value], rowid: i64) -> Vec<u8> {
     let mut key: Vec<Value> = cols.iter().map(|&p| values[p].clone()).collect();
     key.push(Value::Integer(rowid));
     encode_record(&key)
-}
-
-/// Build the `sqlite_stat1` `stat` string for an index over `rows`: `nRow`
-/// followed by, for each leftmost prefix length `K`, an estimate of how many
-/// rows an equality query on the first `K` columns matches. Matching SQLite's
-/// `statGet`, the estimate for `D` distinct prefixes is `I = (nRow + D - 1) / D`
-/// (i.e. `nRow/D` rounded up), except that an `I` of exactly 2 is pulled back to
-/// 1 when it is barely above 1.0 (`nRow*10 <= D*11`). Collation-aware.
-fn index_stat_string(
-    cols: &[usize],
-    colls: &[crate::value::Collation],
-    rows: &[Vec<Value>],
-) -> String {
-    let n = rows.len() as u64;
-    let mut tuples: Vec<Vec<Value>> = rows
-        .iter()
-        .map(|r| cols.iter().map(|&c| r[c].clone()).collect())
-        .collect();
-    tuples.sort_by(|a, b| stat_prefix_cmp(a, b, colls, cols.len()));
-    let mut s = alloc::format!("{n}");
-    for k in 1..=cols.len() {
-        let mut distinct = 1u64; // n > 0 guaranteed by the caller
-        for w in tuples.windows(2) {
-            if stat_prefix_cmp(&w[0], &w[1], colls, k) != core::cmp::Ordering::Equal {
-                distinct += 1;
-            }
-        }
-        let mut avg = n.div_ceil(distinct);
-        if avg == 2 && n * 10 <= distinct * 11 {
-            avg = 1;
-        }
-        s.push(' ');
-        s.push_str(&avg.to_string());
-    }
-    s
-}
-
-/// Compare the leftmost `len` columns of two index tuples under per-column
-/// collations (used to count distinct prefixes for `ANALYZE`).
-fn stat_prefix_cmp(
-    a: &[Value],
-    b: &[Value],
-    colls: &[crate::value::Collation],
-    len: usize,
-) -> core::cmp::Ordering {
-    for i in 0..len {
-        let coll = colls.get(i).copied().unwrap_or_default();
-        let ord = crate::value::cmp_values_coll(&a[i], &b[i], coll);
-        if ord != core::cmp::Ordering::Equal {
-            return ord;
-        }
-    }
-    core::cmp::Ordering::Equal
 }
 
 /// Which scanned row (index into `existing`) an `ON CONFLICT … DO …` clause
