@@ -111,6 +111,17 @@ const CORPUS: &[&str] = &[
     "select x, group_concat(y) from u group by x order by x",
     "select json_group_object(z, x) from u",
     "select count(*), x from u",
+    // joins + GROUP BY + ORDER BY on an aggregate (ties keep sorter order)
+    "select u.z, sum(t.a) as s from t join u on t.a = u.x group by u.z order by s desc",
+    "select u.z, sum(t.a) as s from t join u on t.a = u.x group by u.z order by s desc, u.z",
+    "select t.c, count(*) as n from t join u on t.a = u.x group by t.c order by n desc",
+    "select t.c, count(*) from t join u on t.a = u.x group by t.c order by count(*), t.c desc",
+    "select t.b, max(u.y) m from t, u where t.a = u.x group by t.b order by m",
+    "select t.b, max(u.y) m from t left join u on t.a = u.x group by t.b order by m desc",
+    "select u.x, group_concat(t.c) from u join t on t.a = u.x group by u.x order by 2",
+    "select t.a, total(u.y) tt from t join u on u.x = t.a group by t.a having tt > 1 order by tt desc limit 2",
+    "select count(*), u.z from t join u on t.a = u.x group by u.z order by 1 desc, 2",
+    "select t.a, count(u.x) from t left join u on t.a = u.x group by t.a order by 2 desc, 1",
 ];
 
 /// Queries whose results must match.
@@ -180,6 +191,17 @@ const QUERIES: &[&str] = &[
     "select n, sum(n) from v group by n having sum(n) > 1",
     "select count(*), b from t group by b having b > 2",
     "select x, sum(y) from u group by x having x in (1,2,3) and sum(y) > 1",
+    // joins + GROUP BY + ORDER BY on an aggregate (ties keep sorter order)
+    "select u.z, sum(t.a) as s from t join u on t.a = u.x group by u.z order by s desc",
+    "select u.z, sum(t.a) as s from t join u on t.a = u.x group by u.z order by s desc, u.z",
+    "select t.c, count(*) as n from t join u on t.a = u.x group by t.c order by n desc",
+    "select t.c, count(*) from t join u on t.a = u.x group by t.c order by count(*), t.c desc",
+    "select t.b, max(u.y) m from t, u where t.a = u.x group by t.b order by m",
+    "select t.b, max(u.y) m from t left join u on t.a = u.x group by t.b order by m desc",
+    "select u.x, group_concat(t.c) from u join t on t.a = u.x group by u.x order by 2",
+    "select t.a, total(u.y) tt from t join u on u.x = t.a group by t.a having tt > 1 order by tt desc limit 2",
+    "select count(*), u.z from t join u on t.a = u.x group by u.z order by 1 desc, 2",
+    "select t.a, count(u.x) from t left join u on t.a = u.x group by t.a order by 2 desc, 1",
 ];
 
 /// Rows loaded before the queries run.

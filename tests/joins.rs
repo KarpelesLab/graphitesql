@@ -41,9 +41,11 @@ fn inner_join_with_aggregate() {
         .query(
             "SELECT users.name, sum(orders.amount) AS total \
              FROM users JOIN orders ON users.id = orders.user_id \
-             GROUP BY users.name ORDER BY total DESC",
+             GROUP BY users.name ORDER BY total DESC, users.name",
         )
         .unwrap();
+    // Both totals are 30: without the `users.name` tiebreaker the order of
+    // the tie is unspecified (sqlite3 3.55.0 emits grace before ada).
     assert_eq!(r.rows.len(), 2);
     assert_eq!(r.rows[0][0], Value::Text("ada".into()));
     assert_eq!(r.rows[0][1], Value::Integer(30)); // 10 + 20
