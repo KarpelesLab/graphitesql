@@ -506,9 +506,8 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_String8 | OP_String => {
                     let z = p4_bytes(&op.p4).unwrap_or(b"");
-                    let blob = op.opcode == OP_String
-                        && op.p3 > 0
-                        && self.a_mem[op.p3 as usize].i == op.p5 as i64;
+                    // OP_String8 becomes OP_String on first use in C.
+                    let blob = op.p3 > 0 && self.a_mem[op.p3 as usize].i == op.p5 as i64;
                     let m = &mut self.a_mem[op.p2 as usize];
                     m.set_str(z);
                     if blob {

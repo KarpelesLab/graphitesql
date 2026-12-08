@@ -91,8 +91,17 @@ pub fn sqlite3_src_list_single(
     let (not_indexed, z_indexed_by) = match hint {
         None => (false, None),
         Some(ast::IndexHint::NotIndexed) => (true, None),
-        Some(ast::IndexHint::IndexedBy(_)) => {
-            return Err(Error::Unsupported("vm: INDEXED BY"));
+        Some(ast::IndexHint::IndexedBy(z)) => {
+            // sqlite3IndexedByLookup (planner package); an unknown index
+            // ("no such index") is reported by the legacy engine.
+            match tab
+                .p_index
+                .iter()
+                .find(|ix| ix.name.eq_ignore_ascii_case(z))
+            {
+                Some(ix) => (false, Some(ix.name.clone())),
+                None => return Err(Error::Unsupported("vm: INDEXED BY an unknown index")),
+            }
         }
     };
     let i_cursor = p.n_tab;

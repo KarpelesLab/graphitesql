@@ -325,9 +325,14 @@ fn left_join_never_reordered() {
     // exact order comparison brittle across planners).
     let sql = "SELECT u.x,v.q,w.s FROM u JOIN v ON u.x=v.p LEFT JOIN w ON u.x=w.r";
     assert_rows_multiset(HUB, sql);
-    // u remains the driver (declaration order — no reorder).
+    // The LEFT JOIN's right table stays after its left operands; sqlite (and the
+    // VM's WHERE planner) still reorders the inner u/v pair to drive from v.
     let c = graphite(HUB, true);
-    assert_eq!(graphite_plan(&c, sql)[0], "SCAN u");
+    assert_eq!(graphite_plan(&c, sql)[0], "SCAN v");
+    assert_eq!(
+        graphite_plan(&c, sql).last().map(String::as_str),
+        Some("SCAN w LEFT-JOIN")
+    );
 }
 
 #[test]

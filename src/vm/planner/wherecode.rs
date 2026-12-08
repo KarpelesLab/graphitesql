@@ -4,7 +4,7 @@
 use super::where_::{expr_covered_by_index, expr_is_table_constant, sqlite3_where_find_term, tix};
 use super::*;
 use crate::vm::codegen::build::{add_affinity_op, sqlite3_index_affinity_str};
-use crate::vm::vdbe::SQLITE_STMTSTATUS_FULLSCAN_STEP;
+use crate::vm::vdbe::{OPFLAG_USESEEKRESULT, SQLITE_STMTSTATUS_FULLSCAN_STEP};
 use alloc::string::String;
 
 /// `explainIndexColumnName`.
@@ -154,15 +154,27 @@ pub fn where_explain_text(w: &WhereInfo, i_level: usize, wctrl_flags: u16) -> St
     s
 }
 
-/// `sqlite3WhereExplainOneScan`: the OP_Explain is only emitted for
-/// `EXPLAIN QUERY PLAN` (`pParse->explain==2`), which the VM does not
-/// produce yet; plain EXPLAIN and normal execution get no opcode.
+/// `sqlite3WhereExplainOneScan`: the `OP_Explain` of one loop, for
+/// `EXPLAIN QUERY PLAN` (`pParse->explain==2`). Returns its address, or 0.
 pub fn sqlite3_where_explain_one_scan(
-    _p: &mut Parse,
-    _w: &WhereInfo,
-    _i_level: usize,
-    _wctrl_flags: u16,
-) {
+    p: &mut Parse,
+    w: &WhereInfo,
+    i_level: usize,
+    wctrl_flags: u16,
+) -> i32 {
+    if p.explain != 2 {
+        return 0;
+    }
+    let lp = &w.levels[i_level].w_loop;
+    if lp.ws_flags & WHERE_MULTI_OR != 0 || wctrl_flags & WHERE_OR_SUBCLAUSE != 0 {
+        return 0;
+    }
+    let addr = p.v.current_addr();
+    let ret =
+        p.v.add_op3(OP_Explain, addr, p.addr_explain, lp.r_run as i32);
+    let z = where_explain_text(w, i_level, wctrl_flags);
+    p.v.change_p4(ret, P4::Dynamic(z.into_bytes()));
+    ret
 }
 
 /// `sqlite3WhereExplainBloomFilter` (always emitted).
@@ -190,7 +202,8 @@ pub fn sqlite3_where_explain_bloom_filter(p: &mut Parse, w: &WhereInfo, i_level:
     }
     s.push(')');
     let addr = p.v.current_addr();
-    p.v.add_op4(OP_Explain, addr, 0, 0, P4::Dynamic(s.into_bytes()));
+    let parent = p.addr_explain;
+    p.v.add_op4(OP_Explain, addr, parent, 0, P4::Dynamic(s.into_bytes()));
 }
 
 /// `disableTerm`.
@@ -224,6 +237,18 @@ fn disable_term(w: &mut WhereInfo, i_level: usize, mut k: usize) {
     }
 }
 
+/// `whereLikeOptimizationStringFixup`: a LIKE-optimization bound becomes a
+/// BLOB on the second pass of the LIKE loop.
+fn like_string_fixup(p: &mut Parse, w: &WhereInfo, i_level: usize, k: usize) {
+    if w.wc.a[k].wt_flags & TERM_LIKEOPT != 0 {
+        let cntr = w.levels[i_level].i_like_rep_cntr;
+        let addr = p.v.current_addr() - 1;
+        let op = p.v.get_op(addr);
+        op.p3 = (cntr >> 1) as i32;
+        op.p5 = (cntr & 1) as u16;
+    }
+}
+
 /// `codeApplyAffinity`.
 fn code_apply_affinity(p: &mut Parse, mut base: i32, mut n: i32, z_aff: &[u8]) {
     let mut z = z_aff;
@@ -249,12 +274,144 @@ fn update_range_affinity(right: &Expr, a: &mut u8) {
     }
 }
 
-/// `codeEqualityTerm` (`==`, `IS`, `IS NULL`; IN is not ported).
+/// `updateRangeAffinityStr`.
+fn update_range_affinity_str(right: &Expr, n: i32, z_aff: &mut [u8]) {
+    for (i, a) in z_aff.iter_mut().enumerate().take(n.max(0) as usize) {
+        let e = crate::vm::codegen::expr::sqlite3_vector_field_subexpr(right, i);
+        update_range_affinity(e, a);
+    }
+}
+
+/// `codeExprOrVector` (no sub-selects on the VM).
+fn code_expr_or_vector(p: &mut Parse, e: &Expr, i_reg: i32, n_reg: i32) -> Result<()> {
+    if sqlite3_expr_is_vector(e) {
+        let list = e
+            .x_list
+            .as_ref()
+            .ok_or(Error::Unsupported("vm: vector sub-select range"))?;
+        for i in 0..n_reg {
+            let x = list.a[i as usize].p_expr.clone();
+            sqlite3_expr_code(p, &x, i_reg + i)?;
+        }
+        Ok(())
+    } else {
+        sqlite3_expr_code(p, e, i_reg)
+    }
+}
+
+/// A term whose `IN (...)` list was already materialized by `codeINTerm`:
+/// SQLite codes it again by reusing that subroutine (`OP_Once`, `OP_Gosub`,
+/// `OP_OpenDup` of the ephemeral table), which needs cursors sharing one
+/// ephemeral b-tree. A filter (`noop_ok`, `sqlite3ExprCodeIN`) with at most
+/// two values compares them directly (`IN_INDEX_NOOP`) and reuses nothing.
+fn check_in_rhs_reuse(w: &WhereInfo, k: usize, e: &Expr, noop_ok: bool) -> Result<()> {
+    if noop_ok && e.x_list.as_ref().is_some_and(|l| l.n_expr() <= 2) {
+        return Ok(());
+    }
+    if w.in_rhs_subrtn.contains(&k) {
+        return Err(Error::Unsupported(
+            "vm: reuse of an IN subroutine (OpenDup)",
+        ));
+    }
+    Ok(())
+}
+
+/// `codeINTerm`: set up a loop over the values of an `X IN (...)` term,
+/// leaving the current value in `i_target`.
+fn code_in_term(
+    p: &mut Parse,
+    w: &mut WhereInfo,
+    i_level: usize,
+    k: usize,
+    i_eq: usize,
+    mut b_rev: bool,
+    i_target: i32,
+) -> Result<()> {
+    let lp = w.levels[i_level].w_loop.clone();
+    if lp.ws_flags & WHERE_VIRTUALTABLE == 0
+        && let Some(ix) = &lp.p_index
+        && ix.a_sort_order[i_eq] != 0
+    {
+        b_rev = !b_rev;
+    }
+    let x = w.wc.a[k].p_expr.clone();
+    let uid = w.wc.a[k].uid;
+    // A vector IN drives several index columns from one expression; only
+    // its first column codes the loop.
+    if lp.a_l_term[..i_eq].contains(&uid) {
+        disable_term(w, i_level, k);
+        return Ok(());
+    }
+    if x.x_select.is_some() {
+        return Err(Error::Unsupported("vm: IN (SELECT ...)"));
+    }
+    check_in_rhs_reuse(w, k, &x, false)?;
+    if !x.has(EP_VarSelect)
+        && p.i_self_tab == 0
+        && x.x_list
+            .as_ref()
+            .is_some_and(|l| l.a.iter().all(|it| sqlite3_expr_is_constant(&it.p_expr)))
+    {
+        w.in_rhs_subrtn.push(k);
+    }
+    let (e_type, i_tab) = sqlite3_find_in_index(p, &x, IN_INDEX_LOOP, None, None)?;
+    if e_type == IN_INDEX_INDEX_DESC {
+        b_rev = !b_rev;
+    }
+    p.v.add_op2(if b_rev { OP_Last } else { OP_Rewind }, i_tab, 0);
+    let level = &mut w.levels[i_level];
+    level.w_loop.ws_flags |= WHERE_IN_ABLE;
+    if level.a_in_loop.is_empty() {
+        level.addr_nxt = p.make_label();
+    }
+    if i_eq > 0 && level.w_loop.ws_flags & WHERE_IN_SEEKSCAN == 0 {
+        level.w_loop.ws_flags |= WHERE_IN_EARLYOUT;
+    }
+    let lbl_null = p.make_label();
+    for (i, &r) in lp.a_l_term.iter().enumerate().skip(i_eq) {
+        if r != uid {
+            continue;
+        }
+        let i_out = i_target + (i - i_eq) as i32;
+        let addr_in_top = if e_type == IN_INDEX_ROWID {
+            p.v.add_op2(OP_Rowid, i_tab, i_out)
+        } else {
+            p.v.add_op3(OP_Column, i_tab, 0, i_out)
+        };
+        p.v.add_op2(OP_IsNull, i_out, lbl_null);
+        let p_in = if i == i_eq {
+            InLoop {
+                i_cur: i_tab,
+                addr_in_top,
+                i_base: if i_eq > 0 { i_target - i as i32 } else { 0 },
+                n_prefix: i_eq as i32,
+                lbl_null,
+                e_end_loop_op: if b_rev { OP_Prev } else { OP_Next },
+            }
+        } else {
+            InLoop {
+                addr_in_top,
+                e_end_loop_op: OP_Noop,
+                ..InLoop::default()
+            }
+        };
+        w.levels[i_level].a_in_loop.push(p_in);
+    }
+    let level = &w.levels[i_level];
+    if i_eq > 0 && level.w_loop.ws_flags & (WHERE_IN_SEEKSCAN | WHERE_VIRTUALTABLE) == 0 {
+        p.v.add_op3(OP_SeekHit, level.i_idx_cur, 0, i_eq as i32);
+    }
+    Ok(())
+}
+
+/// `codeEqualityTerm`.
 fn code_equality_term(
     p: &mut Parse,
     w: &mut WhereInfo,
     i_level: usize,
     k: usize,
+    i_eq: usize,
+    b_rev: bool,
     i_target: i32,
 ) -> Result<i32> {
     let x = &w.wc.a[k].p_expr;
@@ -265,7 +422,8 @@ fn code_equality_term(
         p.v.add_op2(OP_Null, 0, i_target);
         i_target
     } else {
-        return Err(Error::Unsupported("vm: IN operator driving a loop"));
+        code_in_term(p, w, i_level, k, i_eq, b_rev, i_target)?;
+        i_target
     };
     if w.levels[i_level].w_loop.ws_flags & WHERE_TRANSCONS == 0
         || w.wc.a[k].e_operator & WO_EQUIV == 0
@@ -280,13 +438,12 @@ fn code_all_equality_terms(
     p: &mut Parse,
     w: &mut WhereInfo,
     i_level: usize,
+    b_rev: bool,
     n_extra_reg: i32,
 ) -> Result<(i32, Vec<u8>)> {
     let lp = w.levels[i_level].w_loop.clone();
     let n_eq = lp.n_eq as i32;
-    if lp.n_skip > 0 {
-        return Err(Error::Unsupported("vm: skip-scan"));
-    }
+    let n_skip = lp.n_skip as i32;
     let idx = lp.p_index.clone().expect("index");
     let tab = w.p_tab_list.a[w.levels[i_level].i_from as usize]
         .p_tab
@@ -295,9 +452,28 @@ fn code_all_equality_terms(
     let reg_base = p.n_mem + 1;
     p.n_mem += n_eq + n_extra_reg;
     let mut z_aff = sqlite3_index_affinity_str(&tab, &idx);
-    for j in 0..n_eq as usize {
+    if n_skip > 0 {
+        let i_idx_cur = w.levels[i_level].i_idx_cur;
+        p.v.add_op3(OP_Null, 0, reg_base, reg_base + n_skip - 1);
+        p.v.add_op1(if b_rev { OP_Last } else { OP_Rewind }, i_idx_cur);
+        p.v.comment(alloc::format!("begin skip-scan on {}", idx.name));
+        let j = p.v.add_op0(OP_Goto);
+        w.levels[i_level].addr_skip = p.v.add_op4_int(
+            if b_rev { OP_SeekLT } else { OP_SeekGT },
+            i_idx_cur,
+            0,
+            reg_base,
+            n_skip,
+        );
+        p.v.jump_here(j);
+        for j in 0..n_skip {
+            p.v.add_op3(OP_Column, i_idx_cur, j, reg_base + j);
+            p.v.comment(explain_index_column_name(&idx, &tab, j as usize));
+        }
+    }
+    for j in n_skip as usize..n_eq as usize {
         let k = tix(&w.wc, lp.a_l_term[j]);
-        let r1 = code_equality_term(p, w, i_level, k, reg_base + j as i32)?;
+        let r1 = code_equality_term(p, w, i_level, k, j, b_rev, reg_base + j as i32)?;
         if r1 != reg_base + j as i32 {
             p.v.add_op2(OP_Copy, r1, reg_base + j as i32);
         }
@@ -346,12 +522,12 @@ fn filter_pull_down(
         if w.levels[i_level].w_loop.ws_flags & WHERE_IPK != 0 {
             let k = tix(&w.wc, w.levels[i_level].w_loop.a_l_term[0]);
             let reg_rowid = p.get_temp_reg();
-            let reg_rowid = code_equality_term(p, w, i_level, k, reg_rowid)?;
+            let reg_rowid = code_equality_term(p, w, i_level, k, 0, false, reg_rowid)?;
             p.v.add_op2(OP_MustBeInt, reg_rowid, addr_nxt);
             p.v.add_op4_int(OP_Filter, reg_filter, addr_nxt, reg_rowid, 1);
         } else {
             let n_eq = w.levels[i_level].w_loop.n_eq as i32;
-            let (r1, z_aff) = code_all_equality_terms(p, w, i_level, 0)?;
+            let (r1, z_aff) = code_all_equality_terms(p, w, i_level, false, 0)?;
             code_apply_affinity(p, r1, n_eq, &z_aff);
             p.v.add_op4_int(OP_Filter, reg_filter, addr_nxt, r1, n_eq);
         }
@@ -359,6 +535,28 @@ fn filter_pull_down(
         w.levels[i_level].addr_brk = saved_addr_brk;
     }
     Ok(())
+}
+
+/// `sqlite3TableColumnToStorage`.
+fn table_column_to_storage(tab: &Table, i_col: i16) -> i16 {
+    if i_col < 0 || !tab.a_col.iter().any(|c| c.col_flags & COLFLAG_VIRTUAL != 0) {
+        return i_col;
+    }
+    let i = i_col as usize;
+    let n = tab.a_col[..i]
+        .iter()
+        .filter(|c| c.col_flags & COLFLAG_VIRTUAL == 0)
+        .count();
+    if tab.a_col[i].col_flags & COLFLAG_VIRTUAL != 0 {
+        let n_nv_col = tab
+            .a_col
+            .iter()
+            .filter(|c| c.col_flags & COLFLAG_VIRTUAL == 0)
+            .count();
+        (n_nv_col + i - n) as i16
+    } else {
+        n as i16
+    }
 }
 
 /// `whereExprIsReady`.
@@ -469,11 +667,6 @@ pub fn sqlite3_where_code_one_loop_start(
     let i_cur = item.i_cursor;
     w.levels[i_level].not_ready = not_ready & !w.mask_set.get_mask(i_cur);
     let b_rev = (w.rev_mask >> i_level) & 1 != 0;
-    if lp.ws_flags & (WHERE_COLUMN_IN | WHERE_MULTI_OR | WHERE_SKIPSCAN) != 0 {
-        return Err(Error::Unsupported(
-            "vm: IN / multi-index OR / skip-scan loops",
-        ));
-    }
 
     let addr_brk = w.levels[i_level].addr_brk;
     w.levels[i_level].addr_nxt = addr_brk;
@@ -494,7 +687,7 @@ pub fn sqlite3_where_code_one_loop_start(
         let k = tix(&w.wc, lp.a_l_term[0]);
         p.n_mem += 1;
         let i_release_reg = p.n_mem;
-        let i_rowid_reg = code_equality_term(p, w, i_level, k, i_release_reg)?;
+        let i_rowid_reg = code_equality_term(p, w, i_level, k, 0, b_rev, i_release_reg)?;
         if i_rowid_reg != i_release_reg {
             p.release_temp_reg(i_release_reg);
         }
@@ -599,7 +792,12 @@ pub fn sqlite3_where_code_one_loop_start(
             p_range_end = Some(k);
             n_extra_reg = n_extra_reg.max(n_top);
             if w.wc.a[k].wt_flags & TERM_LIKEOPT != 0 {
-                return Err(Error::Unsupported("vm: LIKE optimization"));
+                // iLikeRepCntr stores 2x the counter register; the bottom
+                // bit is the search order (ASC or DESC).
+                p.n_mem += 1;
+                let desc = idx.a_sort_order[n_eq as usize] != 0;
+                w.levels[i_level].i_like_rep_cntr =
+                    ((p.n_mem as u32) << 1) | u32::from(b_rev ^ desc);
             }
             if p_range_start.is_none() {
                 let jc = idx.ai_column[n_eq as usize];
@@ -608,20 +806,61 @@ pub fn sqlite3_where_code_one_loop_start(
                 }
             }
         }
-        if lp.ws_flags & WHERE_BIGNULL_SORT != 0 {
-            return Err(Error::Unsupported("vm: NULLS FIRST/LAST scans"));
+        // WHERE_BIGNULL_SORT: separate ordered scans of the NULL and the
+        // non-NULL entries of column nEq.
+        let mut reg_bignull = 0;
+        if lp.ws_flags & (WHERE_TOP_LIMIT | WHERE_BTM_LIMIT) == 0
+            && lp.ws_flags & WHERE_IN_SEEKSCAN == 0
+            && lp.ws_flags & WHERE_BIGNULL_SORT != 0
+        {
+            n_extra_reg = 1;
+            b_seek_past_null = true;
+            p.n_mem += 1;
+            reg_bignull = p.n_mem;
+            w.levels[i_level].reg_bignull = reg_bignull;
+            if w.levels[i_level].i_left_join != 0 {
+                p.v.add_op2(OP_Integer, 0, reg_bignull);
+            }
+            w.levels[i_level].addr_bignull = p.make_label();
         }
         if (n_eq as u16) < idx.n_column && b_rev == (idx.a_sort_order[n_eq as usize] == 0) {
             core::mem::swap(&mut p_range_end, &mut p_range_start);
             core::mem::swap(&mut b_seek_past_null, &mut b_stop_at_null);
             core::mem::swap(&mut n_btm, &mut n_top);
         }
-        let (reg_base, mut z_start_aff) = code_all_equality_terms(p, w, i_level, n_extra_reg)?;
+        if (i_level > 0 || w.wctrl_flags & WHERE_OR_SUBCLAUSE != 0)
+            && lp.ws_flags & WHERE_IN_SEEKSCAN != 0
+        {
+            // OP_SeekScan must not see a valid row on the first iteration.
+            p.v.add_op1(OP_NullRow, i_idx_cur);
+        }
+        let (reg_base, mut z_start_aff) =
+            code_all_equality_terms(p, w, i_level, b_rev, n_extra_reg)?;
+        // codeINTerm updates the loop flags.
+        let lp = w.levels[i_level].w_loop.clone();
+        if w.levels[i_level].i_like_rep_cntr != 0 {
+            // The LIKE optimization loop needs an addrNxt label, as IN
+            // scans do.
+            if w.levels[i_level].addr_nxt == w.levels[i_level].addr_brk {
+                w.levels[i_level].addr_nxt = p.make_label();
+            }
+            p.v.add_op2(
+                OP_Integer,
+                1,
+                (w.levels[i_level].i_like_rep_cntr >> 1) as i32,
+            );
+            p.v.comment("LIKE loop counter");
+            w.levels[i_level].addr_like_rep = p.v.current_addr();
+        }
         let mut z_end_aff: Option<Vec<u8>> = None;
         if n_top != 0 {
             z_end_aff = Some(z_start_aff[n_eq as usize..].to_vec());
         }
-        let addr_nxt = w.levels[i_level].addr_nxt;
+        let addr_nxt = if reg_bignull != 0 {
+            w.levels[i_level].addr_bignull
+        } else {
+            w.levels[i_level].addr_nxt
+        };
         if addr_miss == 0 {
             addr_miss = addr_nxt;
         }
@@ -637,19 +876,25 @@ pub fn sqlite3_where_code_one_loop_start(
         let mut n_constraint = n_eq;
         if let Some(k) = p_range_start {
             let right = w.wc.a[k].p_expr.right().clone();
-            if sqlite3_expr_is_vector(&right) {
-                return Err(Error::Unsupported("vm: vector index range"));
-            }
-            sqlite3_expr_code(p, &right, reg_base + n_eq)?;
+            code_expr_or_vector(p, &right, reg_base + n_eq, n_btm)?;
+            like_string_fixup(p, w, i_level, k);
             if w.wc.a[k].wt_flags & TERM_VNULL == 0 && sqlite3_expr_can_be_null(&right) {
                 p.v.add_op2(OP_IsNull, reg_base + n_eq, addr_nxt);
             }
-            update_range_affinity(&right, &mut z_start_aff[n_eq as usize]);
+            update_range_affinity_str(&right, n_btm, &mut z_start_aff[n_eq as usize..]);
             n_constraint += n_btm;
-            disable_term(w, i_level, k);
+            if sqlite3_expr_is_vector(&right) {
+                start_eq = true;
+            } else {
+                disable_term(w, i_level, k);
+            }
             b_seek_past_null = false;
         } else if b_seek_past_null {
             start_eq = false;
+            p.v.add_op2(OP_Null, 0, reg_base + n_eq);
+            start_constraints = true;
+            n_constraint += 1;
+        } else if reg_bignull != 0 {
             p.v.add_op2(OP_Null, 0, reg_base + n_eq);
             start_constraints = true;
             n_constraint += 1;
@@ -660,41 +905,107 @@ pub fn sqlite3_where_code_one_loop_start(
             n_constraint - i32::from(b_seek_past_null),
             &z_start_aff,
         );
-        let reg_filter = w.levels[i_level].reg_filter;
+        // The skip-scan prologue already positioned the cursor.
+        let skip_seek = lp.n_skip > 0 && n_constraint == lp.n_skip as i32;
+        if !skip_seek && reg_bignull != 0 {
+            p.v.add_op2(OP_Integer, 1, reg_bignull);
+            p.v.comment("NULL-scan pass ctr");
+        }
+        let reg_filter = if skip_seek {
+            0
+        } else {
+            w.levels[i_level].reg_filter
+        };
         if reg_filter != 0 {
             p.v.add_op4_int(OP_Filter, reg_filter, addr_miss, reg_base, n_eq);
             filter_pull_down(p, w, i_level, addr_nxt, not_ready)?;
         }
         let op = A_START_OP
             [((start_constraints as usize) << 2) + ((start_eq as usize) << 1) + b_rev as usize];
-        p.v.add_op4_int(op, i_idx_cur, addr_miss, reg_base, n_constraint);
+        let mut addr_seek_scan = 0;
+        if !skip_seek && lp.ws_flags & WHERE_IN_SEEKSCAN != 0 && op == OP_SeekGE {
+            // TUNING: steps tried before a seek, from the size of the btree.
+            addr_seek_scan =
+                p.v.add_op1(OP_SeekScan, (idx.ai_row_log_est[0] as i32 + 9) / 10);
+            if p_range_start.is_some() || p_range_end.is_some() {
+                p.v.change_p5(1);
+                let a = p.v.current_addr() + 1;
+                p.v.get_op(addr_seek_scan).p2 = a;
+                addr_seek_scan = 0;
+            }
+        }
+        if !skip_seek {
+            p.v.add_op4_int(op, i_idx_cur, addr_miss, reg_base, n_constraint);
+            if reg_bignull != 0 {
+                let a = p.v.current_addr() + 2;
+                p.v.add_op2(OP_Goto, 0, a);
+                let op = A_START_OP[usize::from(n_constraint > 1) * 4 + 2 + b_rev as usize];
+                p.v.add_op4_int(
+                    op,
+                    i_idx_cur,
+                    addr_nxt,
+                    reg_base,
+                    n_constraint - i32::from(start_eq),
+                );
+            }
+        }
 
         n_constraint = n_eq;
         if let Some(k) = p_range_end {
             let right = w.wc.a[k].p_expr.right().clone();
-            if sqlite3_expr_is_vector(&right) {
-                return Err(Error::Unsupported("vm: vector index range"));
-            }
-            sqlite3_expr_code(p, &right, reg_base + n_eq)?;
+            code_expr_or_vector(p, &right, reg_base + n_eq, n_top)?;
+            like_string_fixup(p, w, i_level, k);
             if w.wc.a[k].wt_flags & TERM_VNULL == 0 && sqlite3_expr_can_be_null(&right) {
                 p.v.add_op2(OP_IsNull, reg_base + n_eq, addr_nxt);
             }
             if let Some(za) = &mut z_end_aff {
-                update_range_affinity(&right, &mut za[0]);
+                update_range_affinity_str(&right, n_top, za);
                 let za = za.clone();
                 code_apply_affinity(p, reg_base + n_eq, n_top, &za);
             }
             n_constraint += n_top;
-            disable_term(w, i_level, k);
+            if sqlite3_expr_is_vector(&right) {
+                end_eq = true;
+            } else {
+                disable_term(w, i_level, k);
+            }
         } else if b_stop_at_null {
-            p.v.add_op2(OP_Null, 0, reg_base + n_eq);
-            end_eq = false;
+            if reg_bignull == 0 {
+                p.v.add_op2(OP_Null, 0, reg_base + n_eq);
+                end_eq = false;
+            }
             n_constraint += 1;
         }
         w.levels[i_level].p2 = p.v.current_addr();
         if n_constraint != 0 {
+            if reg_bignull != 0 {
+                // Skip the end-of-range check during the NULL-scan.
+                let a = p.v.current_addr() + 3;
+                p.v.add_op2(OP_IfNot, reg_bignull, a);
+                p.v.comment("If NULL-scan 2nd pass");
+            }
             let op = A_END_OP[(b_rev as usize) * 2 + end_eq as usize];
             p.v.add_op4_int(op, i_idx_cur, addr_nxt, reg_base, n_constraint);
+            if addr_seek_scan != 0 {
+                p.v.jump_here(addr_seek_scan);
+            }
+        }
+        if reg_bignull != 0 {
+            // During a NULL-scan, stop at the end of the NULLs.
+            let a = p.v.current_addr() + 2;
+            p.v.add_op2(OP_If, reg_bignull, a);
+            p.v.comment("If NULL-scan 1st pass");
+            let op = A_END_OP[(b_rev as usize) * 2 + b_seek_past_null as usize];
+            p.v.add_op4_int(
+                op,
+                i_idx_cur,
+                addr_nxt,
+                reg_base,
+                n_constraint + i32::from(b_seek_past_null),
+            );
+        }
+        if lp.ws_flags & WHERE_IN_EARLYOUT != 0 {
+            p.v.add_op3(OP_SeekHit, i_idx_cur, n_eq, n_eq);
         }
         let omit_table = lp.ws_flags & WHERE_IDX_ONLY != 0
             && w.wctrl_flags & (WHERE_OR_SUBCLAUSE | WHERE_RIGHT_JOIN) == 0;
@@ -703,7 +1014,22 @@ pub fn sqlite3_where_code_one_loop_start(
             w.b_deferred_seek = true;
             p.v.add_op3(OP_DeferredSeek, i_idx_cur, 0, i_cur);
             if w.wctrl_flags & (WHERE_OR_SUBCLAUSE | WHERE_RIGHT_JOIN) != 0 && p.write_mask == 0 {
-                return Err(Error::Unsupported("vm: deferred seek column map"));
+                // Map table columns to index columns (P4_INTARRAY).
+                let n_col = tab.a_col.len();
+                let mut ai = alloc::vec![0u32; n_col + 1];
+                ai[0] = n_col as u32;
+                for (i, &x1) in idx.ai_column[..idx.n_column as usize - 1]
+                    .iter()
+                    .enumerate()
+                {
+                    if x1 >= 0 {
+                        let x2 = table_column_to_storage(&tab, x1);
+                        ai[x2 as usize + 1] = i as u32 + 1;
+                    }
+                }
+                // P4::IntArray omits the leading element count.
+                let a = p.v.current_addr() - 1;
+                p.v.change_p4(a, P4::IntArray(ai[1..].to_vec()));
             }
         }
         let n_in = w.levels[i_level].a_in_loop.len();
@@ -724,6 +1050,150 @@ pub fn sqlite3_where_code_one_loop_start(
         }
         if !omit_table {
             p_idx = Some(idx);
+        }
+    } else if lp.ws_flags & WHERE_MULTI_OR != 0 {
+        // Case 5: two or more separately indexed terms connected by OR.
+        p.n_tab += 1;
+        let i_cov_cur = p.n_tab - 1;
+        p.n_mem += 1;
+        let reg_return = p.n_mem;
+        let mut reg_rowset = 0;
+        let mut reg_rowid = 0;
+        let i_loop_body = p.make_label();
+        let mut untested_terms = false;
+        let k_term = tix(&w.wc, lp.a_l_term[0]);
+        let or_wc = w.wc.a[k_term]
+            .or_info
+            .as_ref()
+            .expect("OR term info")
+            .wc
+            .clone();
+        w.levels[i_level].op = OP_Return;
+        w.levels[i_level].p1 = reg_return;
+
+        // The table being scanned in a[0] and the not-ready tables after it.
+        let or_tab = if w.levels.len() > 1 {
+            let mut t = w.p_tab_list.clone();
+            t.a.clear();
+            t.a.push(item.clone());
+            for k in i_level + 1..w.levels.len() {
+                t.a.push(w.p_tab_list.a[w.levels[k].i_from as usize].clone());
+            }
+            t
+        } else {
+            w.p_tab_list.clone()
+        };
+
+        if w.wctrl_flags & WHERE_DUPLICATES_OK == 0 {
+            if !tab.has_rowid() {
+                return Err(Error::Unsupported("vm: WITHOUT ROWID"));
+            }
+            p.n_mem += 1;
+            reg_rowset = p.n_mem;
+            p.v.add_op2(OP_Null, 0, reg_rowset);
+            p.n_mem += 1;
+            reg_rowid = p.n_mem;
+        }
+        let i_ret_init = p.v.add_op2(OP_Integer, 0, reg_return);
+
+        // "(x1 OR x2 OR ...) AND y": evaluate each xN AND y.
+        let mut p_and_expr: Option<Expr> = None;
+        if w.wc.a.len() > 1 {
+            for i_term in 0..w.wc.a.len() {
+                if i_term == k_term {
+                    continue;
+                }
+                let t = &w.wc.a[i_term];
+                if t.wt_flags & (TERM_VIRTUAL | TERM_CODED | TERM_SLICE) != 0 {
+                    continue;
+                }
+                if t.e_operator & WO_ALL == 0 {
+                    continue;
+                }
+                if t.p_expr.has(EP_Subquery) {
+                    continue;
+                }
+                if !where_expr_is_ready(w, &w.levels[i_level], &item, &t.p_expr) {
+                    continue;
+                }
+                let e = t.p_expr.clone();
+                p_and_expr = crate::vm::codegen::from::sqlite3_expr_and(p_and_expr, Some(e));
+            }
+            if let Some(a) = p_and_expr.take() {
+                // No AND short-circuit (the C `TK_AND|0x10000`).
+                p_and_expr = Some(Expr::pexpr(TK_AND, None, Some(a)));
+            }
+        }
+
+        super::where_::sqlite3_vdbe_explain(p, 1, String::from("MULTI-INDEX OR"));
+        let mut p_cov: Option<Rc<Index>> = None;
+        let n_or = or_wc.a.len();
+        for (ii, or_term) in or_wc.a.iter().enumerate() {
+            if or_term.left_cursor != i_cur && or_term.e_operator & WO_AND == 0 {
+                continue;
+            }
+            let mut or_expr = or_term.p_expr.clone();
+            if let Some(a) = &p_and_expr {
+                let mut a = a.clone();
+                a.p_left = Some(Box::new(or_expr));
+                or_expr = a;
+            }
+            super::where_::sqlite3_vdbe_explain(p, 1, alloc::format!("INDEX {}", ii + 1));
+            let sub = sqlite3_where_begin(
+                p,
+                &or_tab,
+                Some(&or_expr),
+                None,
+                None,
+                None,
+                WHERE_OR_SUBCLAUSE,
+                i_cov_cur,
+            )?;
+            sqlite3_where_explain_one_scan(p, &sub, 0, 0);
+            let mut jmp1 = 0;
+            if w.wctrl_flags & WHERE_DUPLICATES_OK == 0 {
+                let i_set = if ii == n_or - 1 { -1 } else { ii as i32 };
+                sqlite3_expr_code_get_column_of_table(p, &tab, i_cur, -1, reg_rowid)?;
+                jmp1 =
+                    p.v.add_op4_int(OP_RowSetTest, reg_rowset, 0, reg_rowid, i_set);
+            }
+            p.v.add_op2(OP_Gosub, reg_return, i_loop_body);
+            if jmp1 != 0 {
+                p.v.jump_here(jmp1);
+            }
+            if sub.untested_terms {
+                untested_terms = true;
+            }
+            let sub_loop = &sub.levels[0].w_loop;
+            if sub_loop.ws_flags & WHERE_INDEXED != 0
+                && (ii == 0
+                    || match (&sub_loop.p_index, &p_cov) {
+                        (Some(a), Some(b)) => Rc::ptr_eq(a, b) || a.name == b.name,
+                        _ => false,
+                    })
+            {
+                p_cov = sub_loop.p_index.clone();
+            } else {
+                p_cov = None;
+            }
+            if sub.uses_deferred_seek() {
+                w.b_deferred_seek = true;
+            }
+            sqlite3_where_end(p, sub)?;
+            super::where_::sqlite3_vdbe_explain_pop(p);
+        }
+        super::where_::sqlite3_vdbe_explain_pop(p);
+        if p_cov.is_some() {
+            w.levels[i_level].i_idx_cur = i_cov_cur;
+        }
+        w.levels[i_level].p_covering_idx = p_cov;
+        let here = p.v.current_addr();
+        p.v.get_op(i_ret_init).p1 = here;
+        p.v.goto(w.levels[i_level].addr_brk);
+        p.resolve_label(i_loop_body);
+        w.levels[i_level].p2 = p.v.current_addr();
+        if !untested_terms {
+            disable_term(w, i_level, k_term);
         }
     } else {
         // Case 6: a full table scan.
@@ -769,11 +1239,22 @@ pub fn sqlite3_where_code_one_loop_start(
                 }
                 continue;
             }
+            let mut skip_like_addr = 0;
             if t.wt_flags & TERM_LIKECOND != 0 {
-                return Err(Error::Unsupported("vm: LIKE optimization"));
+                // The range search guarantees the LIKE for strings; only the
+                // BLOB pass evaluates it.
+                let x = w.levels[i_level].i_like_rep_cntr;
+                if x > 0 {
+                    let op = if x & 1 != 0 { OP_IfNot } else { OP_If };
+                    skip_like_addr = p.v.add_op1(op, (x >> 1) as i32);
+                }
             }
+            check_in_rhs_reuse(w, k, &t.p_expr, true)?;
             let e = t.p_expr.clone();
             sqlite3_expr_if_false(p, &e, addr_cont, SQLITE_JUMPIFNULL)?;
+            if skip_like_addr != 0 {
+                p.v.jump_here(skip_like_addr);
+            }
             w.wc.a[k].wt_flags |= TERM_CODED;
         }
         i_loop = i_next;
@@ -824,16 +1305,47 @@ pub fn sqlite3_where_code_one_loop_start(
         if a.e_operator & WO_IN != 0 && a.p_expr.x_select.is_some() {
             return Err(Error::Unsupported("vm: transitive IN (SELECT)"));
         }
+        // `sEAlt` is a struct copy, so it keeps the term's EP_Subrtn.
+        check_in_rhs_reuse(w, alt, &a.p_expr, true)?;
         let mut s_e_alt = a.p_expr.clone();
         s_e_alt.p_left = e_left;
         sqlite3_expr_if_false(p, &s_e_alt, addr_cont, SQLITE_JUMPIFNULL)?;
         w.wc.a[alt].wt_flags |= TERM_CODED;
     }
 
+    // RIGHT JOIN: record that the current row has been matched.
+    if let Some(rj) = w.levels[i_level].p_rj.clone() {
+        let r = p.get_temp_range(2);
+        let i_tab_cur = w.levels[i_level].i_tab_cur;
+        sqlite3_expr_code_get_column_of_table(p, &tab, i_tab_cur, -1, r + 1)?;
+        let n_pk = 1;
+        let jmp1 = p.v.add_op4_int(OP_Found, rj.i_match, 0, r + 1, n_pk);
+        p.v.comment(alloc::format!("match against {}", tab.name));
+        p.v.add_op3(OP_MakeRecord, r + 1, n_pk, r);
+        p.v.add_op4_int(OP_IdxInsert, rj.i_match, r, r + 1, n_pk);
+        if rj.reg_bloom != 0 {
+            p.v.add_op4_int(OP_FilterAdd, rj.reg_bloom, 0, r + 1, n_pk);
+            p.v.change_p5(OPFLAG_USESEEKRESULT);
+        }
+        p.v.jump_here(jmp1);
+        p.release_temp_range(r, n_pk + 1);
+    }
+
+    let has_rj = w.levels[i_level].p_rj.is_some();
     if w.levels[i_level].i_left_join != 0 {
         w.levels[i_level].addr_first = p.v.current_addr();
         p.v.add_op2(OP_Integer, 1, w.levels[i_level].i_left_join);
         p.v.comment("record LEFT JOIN hit");
+    }
+    if has_rj {
+        // A subroutine for all interior loops of the RIGHT JOIN, also
+        // invoked for the unmatched rows at the end.
+        let reg_return = w.levels[i_level].p_rj.as_ref().expect("rj").reg_return;
+        p.v.add_op2(OP_BeginSubrtn, 0, reg_return);
+        let a = p.v.current_addr();
+        w.levels[i_level].p_rj.as_mut().expect("rj").addr_subrtn = a;
+    }
+    if w.levels[i_level].i_left_join != 0 || has_rj {
         // code_outer_join_constraints:
         for k in 0..w.wc.n_base {
             let t = &w.wc.a[k];
@@ -846,10 +1358,93 @@ pub fn sqlite3_where_code_one_loop_start(
             if item.jointype & JT_LTORJ != 0 {
                 continue;
             }
+            check_in_rhs_reuse(w, k, &t.p_expr, true)?;
             let e = t.p_expr.clone();
             sqlite3_expr_if_false(p, &e, addr_cont, SQLITE_JUMPIFNULL)?;
             w.wc.a[k].wt_flags |= TERM_CODED;
         }
     }
     Ok(w.levels[i_level].not_ready)
+}
+
+/// `sqlite3WhereRightJoinLoop`: the loop over the rows of the right
+/// operand of a RIGHT JOIN that matched nothing, with every table to its
+/// left set to NULL.
+pub fn sqlite3_where_right_join_loop(
+    p: &mut Parse,
+    w: &mut WhereInfo,
+    i_level: usize,
+) -> Result<()> {
+    let rj = w.levels[i_level].p_rj.clone().expect("right join");
+    let i_from = w.levels[i_level].i_from as usize;
+    let item = w.p_tab_list.a[i_from].clone();
+    let tab = item.p_tab.clone().expect("table");
+    super::where_::sqlite3_vdbe_explain(p, 1, alloc::format!("RIGHT-JOIN {}", tab.name));
+    let mut m_all: Bitmask = 0;
+    for lv in &w.levels[..i_level] {
+        m_all |= lv.w_loop.mask_self;
+        p.v.add_op1(OP_NullRow, lv.i_tab_cur);
+        let i_idx_cur = lv.i_idx_cur;
+        if i_idx_cur != 0 {
+            p.v.add_op1(OP_NullRow, i_idx_cur);
+        }
+    }
+    let mut p_sub_where: Option<Expr> = None;
+    if item.jointype & JT_LTORJ == 0 {
+        m_all |= w.levels[i_level].w_loop.mask_self;
+        for t in &w.wc.a {
+            if t.wt_flags & (TERM_VIRTUAL | TERM_SLICE) != 0 && t.e_operator != WO_ROWVAL {
+                break;
+            }
+            if t.prereq_all & !m_all != 0 {
+                continue;
+            }
+            if t.p_expr.has(EP_OuterON | EP_InnerON) {
+                continue;
+            }
+            p_sub_where =
+                crate::vm::codegen::from::sqlite3_expr_and(p_sub_where, Some(t.p_expr.clone()));
+        }
+    }
+    if w.levels[i_level].i_idx_cur != 0 {
+        p.v.add_op1(OP_NullRow, w.levels[i_level].i_idx_cur);
+    }
+    let mut from = w.p_tab_list.clone();
+    from.a.clear();
+    let mut it = item.clone();
+    it.jointype = 0;
+    from.a.push(it);
+    let sub = sqlite3_where_begin(
+        p,
+        &from,
+        p_sub_where.as_ref(),
+        None,
+        None,
+        None,
+        WHERE_RIGHT_JOIN,
+        0,
+    )?;
+    let i_cur = w.levels[i_level].i_tab_cur;
+    p.n_mem += 1;
+    let r = p.n_mem;
+    let n_pk = 1;
+    let addr_cont = sub.i_continue;
+    sqlite3_expr_code_get_column_of_table(p, &tab, i_cur, -1, r)?;
+    if rj.reg_bloom != 0 {
+        let a = p.v.current_addr() + 2;
+        p.v.add_op4_int(OP_Filter, rj.reg_bloom, a, r, n_pk);
+    }
+    p.v.add_op4_int(OP_Found, rj.i_match, addr_cont, r, n_pk);
+    let r2 = p.get_temp_reg();
+    p.v.add_op3(OP_MakeRecord, r, n_pk, r2);
+    p.v.add_op4_int(OP_IdxInsert, rj.i_match, r2, r, n_pk);
+    p.release_temp_reg(r2);
+    if rj.reg_bloom != 0 {
+        p.v.add_op4_int(OP_FilterAdd, rj.reg_bloom, 0, r, n_pk);
+        p.v.change_p5(OPFLAG_USESEEKRESULT);
+    }
+    p.v.add_op2(OP_Gosub, rj.reg_return, rj.addr_subrtn);
+    sqlite3_where_end(p, sub)?;
+    super::where_::sqlite3_vdbe_explain_pop(p);
+    Ok(())
 }

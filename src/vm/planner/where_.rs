@@ -37,9 +37,40 @@ pub fn est_log(n: LogEst) -> LogEst {
     }
 }
 
-/// `sqlite3VdbeExplain`: only emitted for `EXPLAIN QUERY PLAN`
-/// (`pParse->explain==2`), which the VM does not produce yet.
-pub fn sqlite3_vdbe_explain(_p: &mut Parse, _b_push: u8, _z: String) {}
+/// `sqlite3VdbeExplain`: an `OP_Explain` (only for `EXPLAIN QUERY PLAN`,
+/// `pParse->explain==2`; the reference build does not enable scan status
+/// by default). Returns its address, or 0.
+pub fn sqlite3_vdbe_explain(p: &mut Parse, b_push: u8, z: String) -> i32 {
+    if p.explain != 2 {
+        return 0;
+    }
+    let i_this = p.v.current_addr();
+    let addr = p.v.add_op4(
+        OP_Explain,
+        i_this,
+        p.addr_explain,
+        0,
+        P4::Dynamic(z.into_bytes()),
+    );
+    if b_push != 0 {
+        p.addr_explain = i_this;
+    }
+    addr
+}
+
+/// `sqlite3VdbeExplainParent`.
+pub fn sqlite3_vdbe_explain_parent(p: &mut Parse) -> i32 {
+    if p.addr_explain == 0 {
+        return 0;
+    }
+    let a = p.addr_explain;
+    p.v.get_op(a).p2
+}
+
+/// `sqlite3VdbeExplainPop`.
+pub fn sqlite3_vdbe_explain_pop(p: &mut Parse) {
+    p.addr_explain = sqlite3_vdbe_explain_parent(p);
+}
 
 /// `sqlite3ExprIsInteger` (no bound-parameter lookup).
 fn expr_is_integer(mut e: &Expr) -> Option<i32> {
@@ -132,7 +163,13 @@ pub fn tix(wc: &WhereClause, r: TermRef) -> usize {
 
 /// `struct WhereScan`: iterates the terms of a clause that constrain one
 /// column, following `WO_EQUIV` equivalence classes.
+///
+/// A scan runs over a *clause chain*: `chain[0]` is `pWC` and each next
+/// element its `pOuter` (the OR / AND sub-clauses of the multi-index OR
+/// optimization see the terms of their enclosing clauses). Matches are
+/// `(clause, term)` index pairs into the chain.
 pub struct WhereScan {
+    ci: usize,
     k: usize,
     i_equiv: usize,
     n_equiv: usize,
@@ -141,19 +178,89 @@ pub struct WhereScan {
     idxaff: u8,
     z_coll_name: Option<String>,
     op_mask: u16,
+    /// `pIdxExpr`: the key expression of an expression-index column.
+    p_idx_expr: Option<Expr>,
+}
+
+/// `whereRightSubexprIsColumn`.
+fn where_right_subexpr_is_column(e: &Expr) -> Option<&Expr> {
+    e.p_right
+        .as_deref()
+        .map(sqlite3_expr_skip_collate_and_likely)
+        .filter(|x| x.op == TK_COLUMN && !x.has(EP_FixedCol))
+}
+
+/// `whereVectorTermCollSeq`.
+fn where_vector_term_coll_seq(p: &Parse, x: &Expr) -> Result<Option<CollSeq>> {
+    if x.op == TK_IN {
+        return sqlite3_expr_compare_coll_seq(p, x);
+    }
+    let mut l = sqlite3_vector_field_coll_expr(x.left(), 0);
+    let mut r = sqlite3_vector_field_coll_expr(x.right(), 0);
+    if x.has(EP_Commuted) {
+        core::mem::swap(&mut l, &mut r);
+    }
+    sqlite3_binary_compare_coll_seq(p, l, Some(r))
+}
+
+/// `indexInAffinityOk`: the collating-sequence name of an IN term that is
+/// compatible with an index column of affinity `idxaff`.
+fn index_in_affinity_ok(p: &Parse, t: &WhereTerm, idxaff: u8) -> Result<Option<String>> {
+    let x = &t.p_expr;
+    let tmp;
+    let x = if let Some(sel) = &x.x_select {
+        let mut i_field = 0;
+        let left = if sqlite3_expr_is_vector(x.left()) {
+            i_field = (t.i_field - 1) as usize;
+            x.left().x_list.as_ref().expect("vector").a[i_field]
+                .p_expr
+                .clone()
+        } else {
+            x.left().clone()
+        };
+        tmp = Expr {
+            op: TK_EQ,
+            p_left: Some(Box::new(left)),
+            p_right: Some(Box::new(sel.p_e_list.a[i_field].p_expr.clone())),
+            ..Expr::default()
+        };
+        &tmp
+    } else {
+        x
+    };
+    if sqlite3_index_affinity_ok(x, idxaff) {
+        let c = sqlite3_expr_compare_coll_seq(p, x)?;
+        return Ok(Some(c.map_or_else(|| String::from("BINARY"), |c| c.name)));
+    }
+    Ok(None)
 }
 
 impl WhereScan {
-    /// `whereScanInit`: returns the scanner and its first match.
+    /// `whereScanInit` over a single clause: returns the scanner and its
+    /// first match (a term index of `wc`).
     pub fn init(
         p: &Parse,
         wc: &WhereClause,
         i_cur: i32,
-        mut i_column: i32,
+        i_column: i32,
         op_mask: u16,
         idx: Option<(&Index, &Table)>,
     ) -> Result<(WhereScan, Option<usize>)> {
+        let (s, m) = Self::init_chain(p, &[wc], i_cur, i_column, op_mask, idx)?;
+        Ok((s, m.map(|(_, k)| k)))
+    }
+
+    /// `whereScanInit` over a clause chain.
+    pub fn init_chain(
+        p: &Parse,
+        chain: &[&WhereClause],
+        i_cur: i32,
+        mut i_column: i32,
+        op_mask: u16,
+        idx: Option<(&Index, &Table)>,
+    ) -> Result<(WhereScan, Option<(usize, usize)>)> {
         let mut s = WhereScan {
+            ci: 0,
             k: 0,
             i_equiv: 1,
             n_equiv: 1,
@@ -162,6 +269,7 @@ impl WhereScan {
             idxaff: 0,
             z_coll_name: None,
             op_mask,
+            p_idx_expr: None,
         };
         s.ai_cur[0] = i_cur;
         if let Some((ix, tab)) = idx {
@@ -173,13 +281,22 @@ impl WhereScan {
                 s.idxaff = tab.a_col[i_column as usize].affinity;
                 s.z_coll_name = Some(ix.coll_name(j).into());
             } else if i_column == XN_EXPR as i32 {
-                return Ok((s, None));
+                // whereScanInitIndexExpr
+                let Some(e) = index_col_expr(ix, j) else {
+                    return Ok((s, None));
+                };
+                s.idxaff = sqlite3_expr_affinity(&e);
+                s.p_idx_expr = Some(e);
+                s.z_coll_name = Some(ix.coll_name(j).into());
+                s.ai_column[0] = XN_EXPR as i32;
+                let first = s.next_chain(p, chain)?;
+                return Ok((s, first));
             }
         } else if i_column == XN_EXPR as i32 {
             return Ok((s, None));
         }
         s.ai_column[0] = i_column;
-        let first = s.next(p, wc)?;
+        let first = s.next_chain(p, chain)?;
         Ok((s, first))
     }
 
@@ -188,27 +305,39 @@ impl WhereScan {
         self.i_equiv
     }
 
-    /// `whereScanNext`.
+    /// `whereScanNext` over a single clause.
     pub fn next(&mut self, p: &Parse, wc: &WhereClause) -> Result<Option<usize>> {
+        Ok(self.next_chain(p, &[wc])?.map(|(_, k)| k))
+    }
+
+    /// `whereScanNext` over a clause chain.
+    pub fn next_chain(
+        &mut self,
+        p: &Parse,
+        chain: &[&WhereClause],
+    ) -> Result<Option<(usize, usize)>> {
         let mut k = self.k;
+        let mut ci = self.ci;
         loop {
             let i_column = self.ai_column[self.i_equiv - 1];
             let i_cur = self.ai_cur[self.i_equiv - 1];
-            while k < wc.a.len() {
-                let t = &wc.a[k];
-                if t.left_cursor == i_cur
-                    && t.left_column == i_column
-                    && i_column != XN_EXPR as i32
-                    && (self.i_equiv <= 1 || !t.p_expr.has(EP_OuterON))
-                {
-                    if t.e_operator & WO_EQUIV != 0 && self.n_equiv < self.ai_cur.len() {
-                        let x = t
-                            .p_expr
-                            .p_right
-                            .as_deref()
-                            .map(sqlite3_expr_skip_collate_and_likely)
-                            .filter(|x| x.op == TK_COLUMN && !x.has(EP_FixedCol));
-                        if let Some(x) = x
+            loop {
+                let wc = chain[ci];
+                while k < wc.a.len() {
+                    let t = &wc.a[k];
+                    if t.left_cursor == i_cur
+                        && t.left_column == i_column
+                        && (i_column != XN_EXPR as i32
+                            || sqlite3_expr_compare_skip(
+                                t.p_expr.p_left.as_deref(),
+                                self.p_idx_expr.as_ref(),
+                                i_cur,
+                            ) == 0)
+                        && (self.i_equiv <= 1 || !t.p_expr.has(EP_OuterON))
+                    {
+                        if t.e_operator & WO_EQUIV != 0
+                            && self.n_equiv < self.ai_cur.len()
+                            && let Some(x) = where_right_subexpr_is_column(&t.p_expr)
                             && self.equiv_coll_ok(p, t)?
                         {
                             let n = self.n_equiv;
@@ -221,53 +350,61 @@ impl WhereScan {
                                 self.n_equiv += 1;
                             }
                         }
-                    }
-                    if t.e_operator & self.op_mask != 0 {
-                        let mut ok = true;
-                        if let Some(zc) = &self.z_coll_name
-                            && t.e_operator & WO_ISNULL == 0
-                        {
-                            let x = &t.p_expr;
-                            if t.e_operator & WO_IN != 0 {
-                                return Err(Error::Unsupported("vm: IN constraints"));
-                            }
-                            if !sqlite3_index_affinity_ok(x, self.idxaff) {
-                                ok = false;
-                            } else {
-                                if x.left().op == TK_VECTOR {
-                                    return Err(Error::Unsupported("vm: vector constraints"));
-                                }
-                                let c = sqlite3_expr_compare_coll_seq(p, x)?;
-                                let name = c.as_ref().map_or("BINARY", |c| c.name.as_str());
-                                if !name.eq_ignore_ascii_case(zc) {
+                        if t.e_operator & self.op_mask != 0 {
+                            let mut ok = true;
+                            if let Some(zc) = &self.z_coll_name
+                                && t.e_operator & WO_ISNULL == 0
+                            {
+                                let x = &t.p_expr;
+                                let name = if t.e_operator & WO_IN != 0 {
+                                    index_in_affinity_ok(p, t, self.idxaff)?
+                                } else if !sqlite3_index_affinity_ok(x, self.idxaff) {
+                                    None
+                                } else {
+                                    let c = if x.left().op == TK_VECTOR {
+                                        where_vector_term_coll_seq(p, x)?
+                                    } else {
+                                        sqlite3_expr_compare_coll_seq(p, x)?
+                                    };
+                                    Some(c.map_or_else(|| String::from("BINARY"), |c| c.name))
+                                };
+                                if !name.is_some_and(|n| n.eq_ignore_ascii_case(zc)) {
                                     ok = false;
                                 }
                             }
-                        }
-                        if ok
-                            && t.e_operator & (WO_EQ | WO_IS) != 0
-                            && let Some(x) = &t.p_expr.p_right
-                            && x.op == TK_COLUMN
-                            && x.i_table == self.ai_cur[0]
-                            && x.i_column as i32 == self.ai_column[0]
-                        {
-                            ok = false;
-                        }
-                        if ok {
-                            self.k = k + 1;
-                            return Ok(Some(k));
+                            if ok
+                                && t.e_operator & (WO_EQ | WO_IS) != 0
+                                && let Some(x) = &t.p_expr.p_right
+                                && x.op == TK_COLUMN
+                                && x.i_table == self.ai_cur[0]
+                                && x.i_column as i32 == self.ai_column[0]
+                            {
+                                ok = false;
+                            }
+                            if ok {
+                                self.ci = ci;
+                                self.k = k + 1;
+                                return Ok(Some((ci, k)));
+                            }
                         }
                     }
+                    k += 1;
                 }
-                k += 1;
+                ci += 1;
+                k = 0;
+                if ci >= chain.len() {
+                    break;
+                }
             }
             if self.i_equiv >= self.n_equiv {
                 break;
             }
+            ci = 0;
             k = 0;
             self.i_equiv += 1;
         }
-        self.k = k;
+        self.ci = ci.min(chain.len() - 1);
+        self.k = chain[self.ci].a.len();
         Ok(None)
     }
 
@@ -283,6 +420,21 @@ impl WhereScan {
             Some(z) => name.eq_ignore_ascii_case(z),
         })
     }
+}
+
+/// The key expression of column `j` of an expression index
+/// (`pIdx->aColExpr->a[j].pExpr`), resolved against the index's table.
+pub fn index_col_expr(_ix: &Index, _j: usize) -> Option<Expr> {
+    None
+}
+
+/// `sqlite3ExprCompareSkip`.
+pub fn sqlite3_expr_compare_skip(a: Option<&Expr>, b: Option<&Expr>, i_tab: i32) -> i32 {
+    sqlite3_expr_compare(
+        a.map(sqlite3_expr_skip_collate),
+        b.map(sqlite3_expr_skip_collate),
+        i_tab,
+    )
 }
 
 /// `sqlite3WhereFindTerm`.
@@ -471,6 +623,8 @@ fn ipk_index(tab: &Table) -> Index {
         a_col_expr: Vec::new(),
         has_stat1: false,
         col_not_idxed: 0,
+        b_unordered: false,
+        no_skip_scan: false,
     }
 }
 
@@ -575,24 +729,199 @@ fn where_loop_find_lesser(loops: &[WhereLoop], start: usize, t: &WhereLoop) -> O
     Some(loops.len())
 }
 
-/// The `WhereLoopBuilder`.
+/// `N_OR_COST`.
+const N_OR_COST: usize = 3;
+
+/// `struct WhereOrCost`.
+#[derive(Clone, Copy, Debug)]
+pub struct WhereOrCost {
+    prereq: Bitmask,
+    r_run: LogEst,
+    n_out: LogEst,
+}
+
+/// `whereOrInsert`: add a cost to a `WhereOrSet` (at most [`N_OR_COST`]).
+fn where_or_insert(set: &mut Vec<WhereOrCost>, prereq: Bitmask, r_run: LogEst, n_out: LogEst) {
+    let mut slot = None;
+    for (i, p) in set.iter().enumerate() {
+        if r_run <= p.r_run && prereq & p.prereq == prereq {
+            slot = Some(i);
+            break;
+        }
+        if p.r_run <= r_run && p.prereq & prereq == p.prereq {
+            return;
+        }
+    }
+    let i = match slot {
+        Some(i) => i,
+        None => {
+            if set.len() < N_OR_COST {
+                set.push(WhereOrCost {
+                    prereq,
+                    r_run,
+                    n_out,
+                });
+                set.len() - 1
+            } else {
+                let mut m = 0;
+                for i in 1..set.len() {
+                    if set[m].r_run < set[i].r_run {
+                        m = i;
+                    }
+                }
+                if set[m].r_run <= r_run {
+                    return;
+                }
+                set[m].n_out = n_out;
+                m
+            }
+        }
+    };
+    let p = &mut set[i];
+    p.prereq = prereq;
+    p.r_run = r_run;
+    if p.n_out > n_out {
+        p.n_out = n_out;
+    }
+}
+
+/// The term with id `r` in a clause chain.
+pub fn chain_term<'c>(chain: &[&'c WhereClause], r: TermRef) -> &'c WhereTerm {
+    for wc in chain {
+        let i = r as usize;
+        if i < wc.a.len() && wc.a[i].uid == r {
+            return &wc.a[i];
+        }
+        if let Some(t) = wc.a.iter().find(|t| t.uid == r) {
+            return t;
+        }
+    }
+    panic!("term of the clause chain")
+}
+
+/// `exprNodePatternLengthEst` / `estLikePatternLength`: the length of the
+/// longest string literal of `e`, counted as a LIKE (`like`) or GLOB
+/// pattern.
+fn est_like_pattern_length(e: &Expr, like: bool) -> i32 {
+    let mut sz = 0;
+    if e.op == TK_STRING {
+        let z = e.u_token.as_deref().unwrap_or("").as_bytes();
+        let (c1, c2, c3) = if like {
+            (b'%', b'_', 0)
+        } else {
+            (b'*', b'?', b'[')
+        };
+        let mut i = 0;
+        let mut n = 0;
+        while i < z.len() {
+            let c = z[i];
+            i += 1;
+            if c == c3 {
+                if i < z.len() {
+                    i += 1;
+                }
+                while i < z.len() && z[i] != b']' {
+                    i += 1;
+                }
+            } else if c != c1 && c != c2 {
+                n += 1;
+            }
+        }
+        sz = n;
+    }
+    for c in [e.p_left.as_deref(), e.p_right.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        sz = sz.max(est_like_pattern_length(c, like));
+    }
+    if let Some(l) = &e.x_list {
+        for it in &l.a {
+            sz = sz.max(est_like_pattern_length(&it.p_expr, like));
+        }
+    }
+    sz
+}
+
+/// `whereRangeVectorLen`.
+fn where_range_vector_len(
+    p: &Parse,
+    i_cur: i32,
+    idx: &Index,
+    tab: &Table,
+    n_eq: usize,
+    t: &WhereTerm,
+) -> Result<u16> {
+    let e = &t.p_expr;
+    let n_cmp = (sqlite3_expr_vector_size(e.left()) as usize).min(idx.n_column as usize - n_eq);
+    let mut i = 1;
+    while i < n_cmp {
+        let lhs = &e.left().x_list.as_ref().expect("vector").a[i].p_expr;
+        let r = e.right();
+        let rhs = if let Some(sel) = &r.x_select {
+            &sel.p_e_list.a[i].p_expr
+        } else {
+            &r.x_list.as_ref().expect("vector").a[i].p_expr
+        };
+        if lhs.op != TK_COLUMN
+            || lhs.i_table != i_cur
+            || lhs.i_column != idx.ai_column[i + n_eq]
+            || idx.a_sort_order[i + n_eq] != idx.a_sort_order[n_eq]
+        {
+            break;
+        }
+        let aff = sqlite3_compare_affinity(rhs, sqlite3_expr_affinity(lhs));
+        let idxaff = tab.column_affinity(lhs.i_column as i32);
+        if aff != idxaff {
+            break;
+        }
+        let mut rhs = sqlite3_vector_field_coll_expr(e.right(), i);
+        let mut lhs = lhs;
+        if e.has(EP_Commuted) {
+            core::mem::swap(&mut rhs, &mut lhs);
+        }
+        let Some(c) = sqlite3_binary_compare_coll_seq(p, lhs, Some(rhs))? else {
+            break;
+        };
+        if !c.name.eq_ignore_ascii_case(idx.coll_name(i + n_eq)) {
+            break;
+        }
+        i += 1;
+    }
+    Ok(i as u16)
+}
+
+/// The `WhereLoopBuilder`. The clause being planned (`pWC` and its
+/// `pOuter` chain) is passed to each method as a clause chain, so that the
+/// OR sub-builders of `whereLoopAddOr` can plan sub-clauses.
 pub struct Builder<'a> {
     p: &'a Parse,
     w: &'a WhereInfo,
     /// `pWInfo->pLoops`.
     pub loops: Vec<WhereLoop>,
     i_plan_limit: u32,
+    /// `pOrSet`: when set, only the costs of the loops are recorded.
+    or_set: Option<Vec<WhereOrCost>>,
 }
 
 impl Builder<'_> {
     /// `whereLoopInsert`.
     fn insert(&mut self, t: &WhereLoop) -> bool {
         if self.i_plan_limit == 0 {
+            if let Some(s) = &mut self.or_set {
+                s.clear();
+            }
             return false;
         }
         self.i_plan_limit -= 1;
         let mut t = t.clone();
         where_loop_adjust_cost(&self.loops, &mut t);
+        if let Some(s) = &mut self.or_set {
+            if !t.a_l_term.is_empty() {
+                where_or_insert(s, t.prereq, t.r_run, t.n_out);
+            }
+            return true;
+        }
         let Some(i) = where_loop_find_lesser(&self.loops, 0, &t) else {
             return true;
         };
@@ -625,16 +954,16 @@ impl Builder<'_> {
         true
     }
 
-    /// `whereLoopOutputAdjust`.
-    fn output_adjust(&self, lp: &mut WhereLoop, n_row: LogEst) {
+    /// `whereLoopOutputAdjust` (`pWC` is `chain[0]`).
+    fn output_adjust(&self, chain: &[&WhereClause], lp: &mut WhereLoop, n_row: LogEst) {
         let w = self.w;
         if w.p_tab_list.a.len() <= 1 && w.p_order_by.is_none() {
             return;
         }
-        let wc = &w.wc;
+        let wc = chain[0];
         let not_allowed = !(lp.prereq | lp.mask_self);
         let mut i_reduce: LogEst = 0;
-        for t in &wc.a[..wc.n_base] {
+        for (i, t) in wc.a[..wc.n_base].iter().enumerate() {
             if t.prereq_all & not_allowed != 0 {
                 continue;
             }
@@ -653,8 +982,8 @@ impl Builder<'_> {
                     found = true;
                     break;
                 }
-                let px = &wc.a[tix(wc, x)];
-                if px.i_parent >= 0 && wc.a[px.i_parent as usize].uid == t.uid {
+                let px = chain_term(chain, x);
+                if px.i_parent >= 0 && px.i_parent as usize == i {
                     found = true;
                     break;
                 }
@@ -672,15 +1001,30 @@ impl Builder<'_> {
                 lp.n_out += t.truth_prob;
             } else {
                 lp.n_out -= 1;
+                let e = &t.p_expr;
                 // TERM_HIGHTRUTH is 0 without STAT4.
                 if t.e_operator & (WO_EQ | WO_IS) != 0 {
-                    let k = match t.p_expr.p_right.as_deref().and_then(expr_is_integer) {
+                    let k = match e.p_right.as_deref().and_then(expr_is_integer) {
                         Some(k) if (-1..=1).contains(&k) => 10,
                         _ => 20,
                     };
                     if i_reduce < k {
                         // TERM_HEURTRUTH only matters for STAT4.
                         i_reduce = k;
+                    }
+                } else if e.has(EP_InfixFunc) && e.op == TK_FUNCTION {
+                    let z = e.u_token.as_deref().unwrap_or("");
+                    let like = z.eq_ignore_ascii_case("like");
+                    if like
+                        || ["match", "glob", "regexp"]
+                            .iter()
+                            .any(|n| z.eq_ignore_ascii_case(n))
+                    {
+                        let rhs = &e.x_list.as_ref().expect("LIKE arguments").a[0].p_expr;
+                        let sz = est_like_pattern_length(rhs, like);
+                        if sz > 0 {
+                            lp.n_out -= (sz * 2) as LogEst;
+                        }
                     }
                 }
             }
@@ -691,13 +1035,11 @@ impl Builder<'_> {
     }
 
     /// `whereRangeScanEst` (no STAT4).
-    fn range_scan_est(&self, btm: Option<usize>, top: Option<usize>, lp: &mut WhereLoop) {
-        let wc = &self.w.wc;
+    fn range_scan_est(&self, btm: Option<&WhereTerm>, top: Option<&WhereTerm>, lp: &mut WhereLoop) {
         let mut n_out = lp.n_out as i32;
-        let adjust = |t: Option<usize>, n: i32| -> i32 {
+        let adjust = |t: Option<&WhereTerm>, n: i32| -> i32 {
             match t {
-                Some(k) => {
-                    let term = &wc.a[k];
+                Some(term) => {
                     if term.truth_prob <= 0 {
                         n + term.truth_prob as i32
                     } else if term.wt_flags & TERM_VNULL == 0 {
@@ -712,8 +1054,8 @@ impl Builder<'_> {
         let mut n_new = adjust(btm, n_out);
         n_new = adjust(top, n_new);
         if let (Some(l), Some(u)) = (btm, top)
-            && wc.a[l].truth_prob > 0
-            && wc.a[u].truth_prob > 0
+            && l.truth_prob > 0
+            && u.truth_prob > 0
         {
             n_new -= 20;
         }
@@ -728,8 +1070,10 @@ impl Builder<'_> {
     }
 
     /// `whereLoopAddBtreeIndex`.
+    #[allow(clippy::too_many_arguments)]
     fn add_btree_index(
         &mut self,
+        chain: &[&WhereClause],
         item: &SrcItem,
         tab: &Table,
         probe: &Rc<Index>,
@@ -742,12 +1086,14 @@ impl Builder<'_> {
         } else {
             WO_EQ | WO_IN | WO_GT | WO_GE | WO_LT | WO_LE | WO_ISNULL | WO_IS
         };
-        let _ = &mut op_mask;
+        if probe.b_unordered {
+            op_mask &= !(WO_GT | WO_GE | WO_LT | WO_LE);
+        }
         let saved = n_new.clone();
         let saved_n_eq = saved.n_eq as usize;
-        let (mut scan, mut cur) = WhereScan::init(
+        let (mut scan, mut cur) = WhereScan::init_chain(
             p,
-            &self.w.wc,
+            chain,
             item.i_cursor,
             saved_n_eq as i32,
             op_mask,
@@ -756,10 +1102,10 @@ impl Builder<'_> {
         n_new.r_setup = 0;
         let r_size = probe.ai_row_log_est[0];
         let r_log_size = est_log(r_size);
-        while let Some(k) = cur {
+        while let Some((ci, k)) = cur {
             let i_equiv = scan.i_equiv();
-            let term = self.w.wc.a[k].clone();
-            cur = scan.next(p, &self.w.wc)?;
+            let term = &chain[ci].a[k];
+            cur = scan.next_chain(p, chain)?;
             let e_op = term.e_operator;
             let mut n_in: LogEst = 0;
             if (e_op == WO_ISNULL || term.wt_flags & TERM_VNULL != 0)
@@ -774,7 +1120,7 @@ impl Builder<'_> {
                 continue;
             }
             if item.jointype & (JT_LEFT | JT_LTORJ | JT_RIGHT) != 0
-                && !constraint_compatible_with_outer_join(&term, item)
+                && !constraint_compatible_with_outer_join(term, item)
             {
                 continue;
             }
@@ -786,8 +1132,8 @@ impl Builder<'_> {
             n_new.a_l_term.push(term.uid);
             n_new.prereq = (saved.prereq | term.prereq_right) & !n_new.mask_self;
 
-            let mut btm: Option<usize> = None;
-            let mut top: Option<usize> = None;
+            let mut btm: Option<&WhereTerm> = None;
+            let mut top: Option<&WhereTerm> = None;
             if e_op & WO_IN != 0 {
                 let e = &term.p_expr;
                 if e.x_select.is_some() {
@@ -795,8 +1141,8 @@ impl Builder<'_> {
                     let mut b_redundant = false;
                     for &x in &n_new.a_l_term[..n_new.a_l_term.len() - 1] {
                         if x != TERM_NONE {
-                            // The same IN expression on another column.
-                            let o = &self.w.wc.a[tix(&self.w.wc, x)];
+                            // The same (vector) IN expression on another column.
+                            let o = chain_term(chain, x);
                             if o.e_operator & WO_IN != 0
                                 && o.i_parent == term.i_parent
                                 && o.i_parent >= 0
@@ -818,7 +1164,16 @@ impl Builder<'_> {
                     n_in = sqlite3_log_est(l.a.len() as u64);
                 }
                 if probe.has_stat1 && r_log_size >= 10 {
-                    return Err(Error::Unsupported("vm: IN cost with sqlite_stat1"));
+                    let m = row_log_est(probe, saved_n_eq);
+                    let log_k = est_log(n_in);
+                    let x = m + log_k + 10 - (n_in + r_log_size);
+                    if x >= 0 {
+                        // Prefers the indexed lookup.
+                    } else if n_in_mul < 2 {
+                        n_new.ws_flags |= WHERE_IN_SEEKSCAN;
+                    } else {
+                        continue;
+                    }
                 }
                 n_new.ws_flags |= WHERE_COLUMN_IN;
             } else if e_op & (WO_EQ | WO_IS) != 0 {
@@ -842,25 +1197,29 @@ impl Builder<'_> {
             } else if e_op & WO_ISNULL != 0 {
                 n_new.ws_flags |= WHERE_COLUMN_NULL;
             } else {
-                if term.p_expr.left().op == TK_VECTOR {
-                    return Err(Error::Unsupported("vm: vector range constraints"));
-                }
-                let n_vec_len = 1;
+                let n_vec_len =
+                    where_range_vector_len(p, item.i_cursor, probe, tab, saved_n_eq, term)?;
                 if e_op & (WO_GT | WO_GE) != 0 {
                     n_new.ws_flags |= WHERE_COLUMN_RANGE | WHERE_BTM_LIMIT;
                     n_new.n_btm = n_vec_len;
-                    btm = Some(k);
+                    btm = Some(term);
                     top = None;
                     if term.wt_flags & TERM_LIKEOPT != 0 {
-                        return Err(Error::Unsupported("vm: LIKE optimization"));
+                        // LIKE-optimization range constraints are used in
+                        // pairs: the upper bound is the next term.
+                        let t2 = &chain[ci].a[k + 1];
+                        top = Some(t2);
+                        n_new.a_l_term.push(t2.uid);
+                        n_new.ws_flags |= WHERE_TOP_LIMIT;
+                        n_new.n_top = 1;
                     }
                 } else {
                     n_new.ws_flags |= WHERE_COLUMN_RANGE | WHERE_TOP_LIMIT;
                     n_new.n_top = n_vec_len;
-                    top = Some(k);
+                    top = Some(term);
                     if n_new.ws_flags & WHERE_BTM_LIMIT != 0 {
                         let r = n_new.a_l_term[n_new.a_l_term.len() - 2];
-                        btm = Some(tix(&self.w.wc, r));
+                        btm = Some(chain_term(chain, r));
                     }
                 }
             }
@@ -894,7 +1253,7 @@ impl Builder<'_> {
             let n_out_unadjusted = n_new.n_out;
             n_new.r_run += n_in_mul + n_in;
             n_new.n_out += n_in_mul + n_in;
-            self.output_adjust(n_new, r_size);
+            self.output_adjust(chain, n_new, r_size);
             let tmpl = n_new.clone();
             if !self.insert(&tmpl) {
                 return Ok(());
@@ -908,7 +1267,7 @@ impl Builder<'_> {
                 && n_new.n_eq < probe.n_column
                 && (n_new.n_eq < probe.n_key_col || probe.idx_type != SQLITE_IDXTYPE_PRIMARYKEY)
             {
-                self.add_btree_index(item, tab, probe, n_in_mul + n_in, n_new)?;
+                self.add_btree_index(chain, item, tab, probe, n_in_mul + n_in, n_new)?;
             }
             n_new.n_out = saved.n_out;
         }
@@ -920,31 +1279,58 @@ impl Builder<'_> {
         n_new.ws_flags = saved.ws_flags;
         n_new.n_out = saved.n_out;
         n_new.a_l_term.truncate(saved.a_l_term.len());
-        // Skip-scan needs sqlite_stat1 (hasStat1), which is not loaded.
+
+        // Skip-scan: no constraints on the left-most index columns, and
+        // enough repeats of them (sqlite_stat1).
+        if saved_n_eq == saved.n_skip as usize
+            && saved_n_eq + 1 < probe.n_key_col as usize
+            && saved_n_eq == n_new.a_l_term.len()
+            && !probe.no_skip_scan
+            && probe.has_stat1
+            && row_log_est(probe, saved_n_eq + 1) >= 42
+        {
+            n_new.n_eq += 1;
+            n_new.n_skip += 1;
+            n_new.a_l_term.push(TERM_NONE);
+            n_new.ws_flags |= WHERE_SKIPSCAN;
+            let mut n_iter = row_log_est(probe, saved_n_eq) - row_log_est(probe, saved_n_eq + 1);
+            n_new.n_out -= n_iter;
+            n_iter += 5;
+            self.add_btree_index(chain, item, tab, probe, n_iter + n_in_mul, n_new)?;
+            n_new.n_out = saved.n_out;
+            n_new.n_eq = saved.n_eq;
+            n_new.n_skip = saved.n_skip;
+            n_new.ws_flags = saved.ws_flags;
+            n_new.a_l_term.truncate(saved.a_l_term.len());
+        }
         Ok(())
     }
 
     /// `whereLoopAddBtree`.
-    fn add_btree(&mut self, n_new: &mut WhereLoop, m_prereq: Bitmask) -> Result<()> {
+    fn add_btree(
+        &mut self,
+        chain: &[&WhereClause],
+        n_new: &mut WhereLoop,
+        m_prereq: Bitmask,
+    ) -> Result<()> {
         let w = self.w;
+        let wc = chain[0];
         let item = &w.p_tab_list.a[n_new.i_tab as usize];
         let tab = item.p_tab.clone().expect("table");
-        if item.z_indexed_by.is_some() {
-            return Err(Error::Unsupported("vm: INDEXED BY"));
-        }
         if !tab.has_rowid() {
             return Err(Error::Unsupported("vm: WITHOUT ROWID"));
         }
         let mut r_size = tab.n_row_log_est;
 
         // Automatic indexes.
-        if w.wctrl_flags & (WHERE_RIGHT_JOIN | WHERE_OR_SUBCLAUSE) == 0
+        if self.or_set.is_none()
+            && w.wctrl_flags & (WHERE_RIGHT_JOIN | WHERE_OR_SUBCLAUSE) == 0
             && item.z_indexed_by.is_none()
             && !item.not_indexed
             && item.jointype & JT_RIGHT == 0
         {
             let r_log_size = est_log(r_size);
-            for t in &w.wc.a {
+            for t in &wc.a {
                 if t.prereq_right & n_new.mask_self != 0 {
                     continue;
                 }
@@ -970,9 +1356,20 @@ impl Builder<'_> {
         }
 
         let mut probes: Vec<Rc<Index>> = Vec::new();
-        probes.push(Rc::new(ipk_index(&tab)));
-        if !item.not_indexed {
-            probes.extend(tab.p_index.iter().cloned());
+        if let Some(z) = &item.z_indexed_by {
+            // An INDEXED BY clause specifies a particular index to use.
+            let ix = tab
+                .p_index
+                .iter()
+                .find(|ix| ix.name.eq_ignore_ascii_case(z))
+                .cloned()
+                .ok_or(Error::Unsupported("vm: INDEXED BY an unknown index"))?;
+            probes.push(ix);
+        } else {
+            probes.push(Rc::new(ipk_index(&tab)));
+            if !item.not_indexed {
+                probes.extend(tab.p_index.iter().cloned());
+            }
         }
         for (i_sort_idx, probe) in probes.into_iter().enumerate() {
             let i_sort_idx = (i_sort_idx + 1) as u8;
@@ -996,7 +1393,7 @@ impl Builder<'_> {
                 n_new.ws_flags = WHERE_IPK;
                 n_new.i_sort_idx = if b { i_sort_idx } else { 0 };
                 n_new.r_run = r_size + 16;
-                self.output_adjust(n_new, r_size);
+                self.output_adjust(chain, n_new, r_size);
                 let tmpl = n_new.clone();
                 if !self.insert(&tmpl) {
                     return Ok(());
@@ -1014,9 +1411,11 @@ impl Builder<'_> {
                     }
                     m
                 };
-                if b || (m == 0
-                    && probe.sz_idx_row < tab.sz_tab_row
-                    && w.wctrl_flags & WHERE_ONEPASS_DESIRED == 0)
+                if b || item.z_indexed_by.is_some()
+                    || (m == 0
+                        && !probe.b_unordered
+                        && probe.sz_idx_row < tab.sz_tab_row
+                        && w.wctrl_flags & WHERE_ONEPASS_DESIRED == 0)
                 {
                     n_new.i_sort_idx = if b { i_sort_idx } else { 0 };
                     n_new.r_run = r_size + 1 + (15 * probe.sz_idx_row) / tab.sz_tab_row;
@@ -1037,7 +1436,7 @@ impl Builder<'_> {
                         }
                         n_new.r_run = sqlite3_log_est_add(n_new.r_run, n_lookup);
                     }
-                    self.output_adjust(n_new, r_size);
+                    self.output_adjust(chain, n_new, r_size);
                     let tmpl = n_new.clone();
                     if !self.insert(&tmpl) {
                         return Ok(());
@@ -1045,7 +1444,103 @@ impl Builder<'_> {
                     n_new.n_out = r_size;
                 }
             }
-            self.add_btree_index(item, &tab, &probe, 0, n_new)?;
+            self.add_btree_index(chain, item, &tab, &probe, 0, n_new)?;
+        }
+        Ok(())
+    }
+
+    /// `whereLoopAddOr`.
+    fn add_or(
+        &mut self,
+        chain: &[&WhereClause],
+        n_new: &mut WhereLoop,
+        m_prereq: Bitmask,
+    ) -> Result<()> {
+        let w = self.w;
+        let item = &w.p_tab_list.a[n_new.i_tab as usize];
+        let i_cur = item.i_cursor;
+        if item.jointype & JT_RIGHT != 0 {
+            return Ok(());
+        }
+        let wc = chain[0];
+        for t in &wc.a {
+            if t.e_operator & WO_OR == 0 {
+                continue;
+            }
+            let or_info = t.or_info.as_ref().expect("OR term info");
+            if or_info.indexable & n_new.mask_self == 0 {
+                continue;
+            }
+            if t.p_expr.has(EP_OuterON) && t.p_expr.w_i_join != i_cur {
+                continue;
+            }
+            let mut s_sum: Vec<WhereOrCost> = Vec::new();
+            let mut once = true;
+            for or_term in &or_info.wc.a {
+                let temp;
+                let mut sub: Vec<&WhereClause> = Vec::with_capacity(chain.len() + 1);
+                if or_term.e_operator & WO_AND != 0 {
+                    sub.push(or_term.and_info.as_deref().expect("AND info"));
+                } else if or_term.left_cursor == i_cur {
+                    temp = WhereClause {
+                        op: TK_AND,
+                        has_or: false,
+                        n_base: 1,
+                        a: vec![or_term.clone()],
+                    };
+                    sub.push(&temp);
+                } else {
+                    continue;
+                }
+                sub.extend_from_slice(chain);
+                // sSubBuild = *pBuilder; sSubBuild.pOrSet = &sCur;
+                let saved_or_set = self.or_set.replace(Vec::new());
+                let saved_limit = self.i_plan_limit;
+                let r1 = self.add_btree(&sub, n_new, m_prereq);
+                let r2 = r1.and_then(|()| self.add_or(&sub, n_new, m_prereq));
+                let s_cur = self.or_set.take().unwrap_or_default();
+                self.or_set = saved_or_set;
+                self.i_plan_limit = saved_limit;
+                r2?;
+                if s_cur.is_empty() {
+                    s_sum.clear();
+                    break;
+                } else if once {
+                    s_sum = s_cur;
+                    once = false;
+                } else {
+                    let prev = core::mem::take(&mut s_sum);
+                    for a in &prev {
+                        for b in &s_cur {
+                            where_or_insert(
+                                &mut s_sum,
+                                a.prereq | b.prereq,
+                                sqlite3_log_est_add(a.r_run, b.r_run),
+                                sqlite3_log_est_add(a.n_out, b.n_out),
+                            );
+                        }
+                    }
+                }
+            }
+            n_new.a_l_term = vec![t.uid];
+            n_new.ws_flags = WHERE_MULTI_OR;
+            n_new.r_setup = 0;
+            n_new.i_sort_idx = 0;
+            n_new.n_eq = 0;
+            n_new.n_btm = 0;
+            n_new.n_top = 0;
+            n_new.n_distinct_col = 0;
+            n_new.p_index = None;
+            for c in &s_sum {
+                // TUNING: the smallest possible penalty over the sum.
+                n_new.r_run = c.r_run + 1;
+                n_new.n_out = c.n_out;
+                n_new.prereq = c.prereq;
+                let tmpl = n_new.clone();
+                if !self.insert(&tmpl) {
+                    return Ok(());
+                }
+            }
         }
         Ok(())
     }
@@ -1059,18 +1554,18 @@ pub fn where_loop_add_all(p: &mut Parse, w: &mut WhereInfo) -> Result<()> {
             w,
             loops: Vec::new(),
             i_plan_limit: SQLITE_QUERY_PLANNER_LIMIT,
+            or_set: None,
         };
+        let chain: [&WhereClause; 1] = [&w.wc];
         let mut m_prereq: Bitmask = 0;
         let mut m_prior: Bitmask = 0;
         let mut b_first_past_rj = false;
         let mut has_right_cross_join = false;
+        let mut n_new = WhereLoop::default();
         for i_tab in 0..w.levels.len() {
             let item = &w.p_tab_list.a[i_tab];
-            let mut n_new = WhereLoop {
-                i_tab: i_tab as u8,
-                mask_self: w.mask_set.get_mask(item.i_cursor),
-                ..WhereLoop::default()
-            };
+            n_new.i_tab = i_tab as u8;
+            n_new.mask_self = w.mask_set.get_mask(item.i_cursor);
             b.i_plan_limit += SQLITE_QUERY_PLANNER_LIMIT_INCR;
             if b_first_past_rj || item.jointype & (JT_OUTER | JT_CROSS | JT_LTORJ) != 0 {
                 if item.jointype & (JT_LTORJ | JT_CROSS) != 0 {
@@ -1081,9 +1576,9 @@ pub fn where_loop_add_all(p: &mut Parse, w: &mut WhereInfo) -> Result<()> {
             } else if !has_right_cross_join {
                 m_prereq = 0;
             }
-            b.add_btree(&mut n_new, m_prereq)?;
+            b.add_btree(&chain, &mut n_new, m_prereq)?;
             if w.wc.has_or {
-                return Err(Error::Unsupported("vm: multi-index OR"));
+                b.add_or(&chain, &mut n_new, m_prereq)?;
             }
             m_prior |= n_new.mask_self;
         }
@@ -1920,19 +2415,147 @@ pub fn where_omit_noop_join(w: &mut WhereInfo, mut not_ready: Bitmask) -> Bitmas
     not_ready
 }
 
-/// `whereCheckIfBloomFilterIsUseful`: Bloom filters on SEARCH loops need
-/// `sqlite_stat1` (`TF_HasStat1`), which the VM does not load, so this
-/// never fires.
-pub fn where_check_if_bloom_filter_is_useful(_w: &mut WhereInfo) {}
+/// `sqlite3IndexBloomable`: the first `n` columns use BINARY.
+fn index_bloomable(ix: &Index, n: usize) -> bool {
+    (0..n).all(|i| ix.coll_name(i).eq_ignore_ascii_case("BINARY"))
+}
 
-/// `sqlite3ConstructBloomFilter` (unreachable without `sqlite_stat1`).
+/// `sqlite3WhereLoopBloomable`.
+pub fn where_loop_bloomable(lp: &WhereLoop) -> bool {
+    if lp.ws_flags & WHERE_IPK != 0 {
+        return true;
+    }
+    if lp.ws_flags & WHERE_INDEXED == 0 {
+        return false;
+    }
+    lp.p_index
+        .as_ref()
+        .is_some_and(|ix| index_bloomable(ix, lp.n_eq as usize))
+}
+
+/// `sqlite3LogEstToInt`.
+pub fn sqlite3_log_est_to_int(x: LogEst) -> u64 {
+    let mut n = (x % 10) as u64;
+    let x = x / 10;
+    if n >= 5 {
+        n -= 2;
+    } else if n >= 1 {
+        n -= 1;
+    }
+    if x > 60 {
+        return i64::MAX as u64;
+    }
+    if x >= 3 {
+        (n + 8) << (x - 3)
+    } else {
+        (n + 8) >> (3 - x)
+    }
+}
+
+/// `whereCheckIfBloomFilterIsUseful`: mark SEARCH loops into tables whose
+/// size is known from `sqlite_stat1` and that are probed more often than
+/// they have rows.
+pub fn where_check_if_bloom_filter_is_useful(w: &mut WhereInfo) {
+    let mut n_search: LogEst = 0;
+    for i in 0..w.levels.len() {
+        let req = WHERE_SELFCULL | WHERE_COLUMN_EQ;
+        let i_tab = w.levels[i].w_loop.i_tab as usize;
+        let tab = w.p_tab_list.a[i_tab].p_tab.clone().expect("table");
+        if tab.tab_flags & TF_HAS_STAT1 == 0 {
+            break;
+        }
+        let lp = &mut w.levels[i].w_loop;
+        if i >= 1
+            && lp.ws_flags & req == req
+            && where_loop_bloomable(lp)
+            && n_search > tab.n_row_log_est
+        {
+            lp.ws_flags |= WHERE_BLOOMFILTER;
+            lp.ws_flags &= !WHERE_IDX_ONLY;
+        }
+        n_search += lp.n_out;
+    }
+}
+
+/// `sqlite3ConstructBloomFilter`.
 pub fn sqlite3_construct_bloom_filter(
-    _p: &mut Parse,
-    _w: &mut WhereInfo,
-    _i_level: usize,
-    _not_ready: Bitmask,
+    p: &mut Parse,
+    w: &mut WhereInfo,
+    mut i_level: usize,
+    not_ready: Bitmask,
 ) -> Result<()> {
-    Err(Error::Unsupported("vm: Bloom filter on a SEARCH loop"))
+    let addr_once = p.v.add_op0(OP_Once);
+    loop {
+        wherecode::sqlite3_where_explain_bloom_filter(p, w, i_level);
+        let addr_cont = p.make_label();
+        let i_cur = w.levels[i_level].i_tab_cur;
+        p.n_mem += 1;
+        let reg_filter = p.n_mem;
+        w.levels[i_level].reg_filter = reg_filter;
+        let i_src = w.levels[i_level].i_from as usize;
+        let tab = w.p_tab_list.a[i_src].p_tab.clone().expect("table");
+        let sz = sqlite3_log_est_to_int(tab.n_row_log_est).clamp(10_000, 10_000_000);
+        p.v.add_op2(OP_Blob, sz as i32, reg_filter);
+        let addr_top = p.v.add_op1(OP_Rewind, i_cur);
+        for k in 0..w.wc.a.len() {
+            let t = &w.wc.a[k];
+            if t.wt_flags & TERM_VIRTUAL == 0
+                && expr_is_single_table_constraint(&t.p_expr, &w.p_tab_list, i_src)
+            {
+                let e = t.p_expr.clone();
+                sqlite3_expr_if_false(p, &e, addr_cont, SQLITE_JUMPIFNULL)?;
+            }
+        }
+        let lp = w.levels[i_level].w_loop.clone();
+        if lp.ws_flags & WHERE_IPK != 0 {
+            let r1 = p.get_temp_reg();
+            p.v.add_op2(OP_Rowid, i_cur, r1);
+            p.v.add_op4_int(OP_FilterAdd, reg_filter, 0, r1, 1);
+            p.release_temp_reg(r1);
+        } else {
+            let idx = lp.p_index.clone().expect("index");
+            let n = lp.n_eq as i32;
+            let r1 = p.get_temp_range(n);
+            for jj in 0..n {
+                crate::vm::codegen::delete::sqlite3_expr_code_load_index_column(
+                    p,
+                    &idx,
+                    &tab,
+                    i_cur,
+                    jj as usize,
+                    r1 + jj,
+                )?;
+            }
+            p.v.add_op4_int(OP_FilterAdd, reg_filter, 0, r1, n);
+            p.release_temp_range(r1, n);
+        }
+        p.resolve_label(addr_cont);
+        p.v.add_op2(OP_Next, i_cur, addr_top + 1);
+        p.v.jump_here(addr_top);
+        w.levels[i_level].w_loop.ws_flags &= !WHERE_BLOOMFILTER;
+        loop {
+            i_level += 1;
+            if i_level >= w.levels.len() {
+                break;
+            }
+            let item = &w.p_tab_list.a[w.levels[i_level].i_from as usize];
+            if item.jointype & (JT_LEFT | JT_LTORJ) != 0 {
+                continue;
+            }
+            let lp = &w.levels[i_level].w_loop;
+            if lp.prereq & not_ready != 0 {
+                continue;
+            }
+            if lp.ws_flags & (WHERE_BLOOMFILTER | WHERE_COLUMN_IN) == WHERE_BLOOMFILTER {
+                break;
+            }
+        }
+        if i_level >= w.levels.len() {
+            break;
+        }
+    }
+    p.v.jump_here(addr_once);
+    Ok(())
 }
 
 /// `constructAutomaticIndex`.
@@ -2055,6 +2678,8 @@ pub fn construct_automatic_index(
         a_col_expr: Vec::new(),
         has_stat1: false,
         col_not_idxed,
+        b_unordered: false,
+        no_skip_scan: false,
     });
     w.levels[i_level].w_loop.p_index = Some(idx.clone());
 

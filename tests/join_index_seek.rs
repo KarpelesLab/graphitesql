@@ -183,13 +183,18 @@ fn nocase_index_seek_reevaluates_on_with_binary() {
         .unwrap();
     c.execute("INSERT INTO t VALUES(10,'foo'),(20,'bar'),(30,'FOO')")
         .unwrap();
-    // The seek path is chosen (EQP shows the index).
+    // sqlite's plan: the NOCASE index cannot serve the BINARY comparison, so it
+    // drives from u and builds an automatic index on t.
     assert_eq!(
         detail(
             &c,
             "EXPLAIN QUERY PLAN SELECT t.a,u.n FROM t JOIN u ON t.uk=u.k"
         ),
-        ["SCAN t", "SEARCH u USING INDEX iuk (k=?)"]
+        [
+            "SCAN u",
+            "BLOOM FILTER ON t (uk=?)",
+            "SEARCH t USING AUTOMATIC COVERING INDEX (uk=?)"
+        ]
     );
     let r = rows(
         &c,

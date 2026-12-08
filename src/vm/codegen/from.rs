@@ -188,6 +188,24 @@ fn unset_join_expr(e: &mut Expr, i_table: i32, nullable: bool) {
     }
 }
 
+/// `clearOuterOnExpr`: drop the outer-join marks of the terms of `iTable`.
+fn clear_outer_on_expr(e: &mut Expr, i_table: i32) {
+    if e.has(EP_OuterON) && e.w_i_join == i_table {
+        e.flags &= !(EP_OuterON | EP_InnerON);
+    }
+    if let Some(l) = &mut e.x_list {
+        for it in &mut l.a {
+            clear_outer_on_expr(&mut it.p_expr, i_table);
+        }
+    }
+    if let Some(l) = e.p_left.as_deref_mut() {
+        clear_outer_on_expr(l, i_table);
+    }
+    if let Some(r) = e.p_right.as_deref_mut() {
+        clear_outer_on_expr(r, i_table);
+    }
+}
+
 /// `sqlite3ColumnIndex`.
 fn column_index(item: &SrcItem, z: &str) -> Option<usize> {
     item.p_tab.as_ref().and_then(|t| t.column_index(z))
@@ -246,7 +264,14 @@ pub fn sqlite3_process_join(p: &mut Parse, sel: &mut Select) -> Result<()> {
                 };
                 let mut e1 = create_column_expr(&mut sel.p_src, i_left, i_left_col);
                 if sel.p_src.a[0].jointype & JT_LTORJ != 0 {
-                    return Err(Error::Unsupported("vm: USING with RIGHT / FULL JOIN"));
+                    e1.flags |= EP_CanBeNull;
+                    // Several left tables with the column: a coalesce() of
+                    // them (not ported).
+                    if i_left < i
+                        && table_and_column_index(&sel.p_src, i_left + 1, i, z_name).is_some()
+                    {
+                        return Err(Error::Unsupported("vm: USING chain with RIGHT / FULL JOIN"));
+                    }
                 } else if sel.p_src.a[i + 1].jointype & JT_LEFT != 0 {
                     e1.flags |= EP_CanBeNull;
                 }
@@ -284,9 +309,6 @@ pub fn select_expand_join_star(
         {
             continue;
         }
-        if item.jointype & JT_LTORJ != 0 {
-            return Err(Error::Unsupported("vm: * with RIGHT / FULL JOIN"));
-        }
         for c in &tab.a_col {
             table_seen = true;
             if i > 0
@@ -300,10 +322,21 @@ pub fn select_expand_join_star(
             }
             let mut r = Expr::leaf(TK_ID);
             r.u_token = Some(c.name.clone());
-            let mut q = Expr::leaf(TK_ID);
-            q.u_token = Some(z_tab_name.clone());
-            r.p_left = Some(alloc::boxed::Box::new(q));
-            r.flags &= !EP_Leaf;
+            // A USING column of a RIGHT JOIN stays unqualified, so that it
+            // resolves to the table that has a value (inAnyUsingClause).
+            let unqualified = item.jointype & JT_LTORJ != 0
+                && z_t_name.is_none()
+                && src.a[i + 1..].iter().any(|it| {
+                    it.using
+                        .as_ref()
+                        .is_some_and(|u| u.iter().any(|n| n.eq_ignore_ascii_case(&c.name)))
+                });
+            if !unqualified {
+                let mut q = Expr::leaf(TK_ID);
+                q.u_token = Some(z_tab_name.clone());
+                r.p_left = Some(alloc::boxed::Box::new(q));
+                r.flags &= !EP_Leaf;
+            }
             out.a.push(ExprListItem {
                 p_expr: r,
                 z_e_name: Some(c.name.clone()),
@@ -489,13 +522,50 @@ pub fn sqlite3_simplify_outer_joins(sel: &mut Select) -> Result<()> {
                 item.jointype & JT_LTORJ != 0,
             )
         {
-            if item.jointype & JT_LTORJ != 0 || item.jointype & JT_RIGHT != 0 {
-                return Err(Error::Unsupported("vm: RIGHT / FULL JOIN"));
-            }
+            let jt = item.jointype;
             let cur = item.i_cursor;
-            sel.p_src.a[i].jointype &= !(JT_LEFT | JT_OUTER);
-            if let Some(w) = &mut sel.p_where {
-                unset_join_expr(w, cur, false);
+            if jt & JT_LEFT != 0 {
+                if jt & JT_RIGHT != 0 {
+                    // FULL JOIN simplifies to RIGHT JOIN.
+                    sel.p_src.a[i].jointype &= !JT_LEFT;
+                } else {
+                    sel.p_src.a[i].jointype &= !(JT_LEFT | JT_OUTER);
+                    if let Some(w) = &mut sel.p_where {
+                        unset_join_expr(w, cur, false);
+                    }
+                }
+            }
+            if jt & JT_LTORJ != 0 {
+                for j in i + 1..sel.p_src.a.len() {
+                    let jt2 = sel.p_src.a[j].jointype;
+                    if jt2 & JT_RIGHT != 0 {
+                        if jt2 & JT_LEFT != 0 {
+                            // FULL JOIN simplifies to LEFT JOIN.
+                            sel.p_src.a[j].jointype &= !JT_RIGHT;
+                        } else {
+                            // RIGHT JOIN simplifies to JOIN.
+                            sel.p_src.a[j].jointype &= !(JT_RIGHT | JT_OUTER);
+                            let c2 = sel.p_src.a[j].i_cursor;
+                            if let Some(w) = &mut sel.p_where {
+                                unset_join_expr(w, c2, true);
+                            }
+                        }
+                    }
+                }
+                for j in (0..sel.p_src.a.len()).rev() {
+                    sel.p_src.a[j].jointype &= !JT_LTORJ;
+                    let jt2 = sel.p_src.a[j].jointype;
+                    if jt2 & (JT_LEFT | JT_RIGHT) == 0 {
+                        let c2 = sel.p_src.a[j].i_cursor;
+                        if let Some(w) = &mut sel.p_where {
+                            clear_outer_on_expr(w, c2);
+                        }
+                        // unwrapIfNullRow: no subquery flattening on the VM.
+                    }
+                    if jt2 & JT_RIGHT != 0 {
+                        break;
+                    }
+                }
             }
         }
     }

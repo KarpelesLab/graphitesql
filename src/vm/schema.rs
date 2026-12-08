@@ -324,6 +324,11 @@ pub struct Index {
     pub has_stat1: bool,
     /// `colNotIdxed` bitmask (`recomputeColumnsNotIndexed`).
     pub col_not_idxed: u64,
+    // --- planner package (sqlite_stat1 options, analyze.c) ---
+    /// `bUnordered`: the `unordered` stat1 option (use only for equality).
+    pub b_unordered: bool,
+    /// `noSkipScan`: the `noskipscan` stat1 option.
+    pub no_skip_scan: bool,
 }
 
 impl Index {
@@ -485,6 +490,9 @@ pub struct VmSchema {
     /// `sqlite_stat1`/`sqlite_stat4` exist: the planner's statistics-driven
     /// paths are not ported, so planning refuses.
     pub has_stat: bool,
+    // --- planner package ---
+    /// The `sqlite_stat1` statistics are applied ([`VmSchema::with_stat1`]).
+    pub stat1_loaded: bool,
 }
 
 impl VmSchema {
@@ -580,6 +588,7 @@ fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
         schema_cookie: cookie,
         unported: broken,
         has_stat,
+        stat1_loaded: false,
     })
 }
 
@@ -896,6 +905,8 @@ fn new_index(
         a_col_expr: Vec::new(),
         has_stat1: false,
         col_not_idxed: 0,
+        b_unordered: false,
+        no_skip_scan: false,
     };
     sqlite3_default_row_est(&mut ix, t.n_row_log_est);
     // recomputeColumnsNotIndexed
@@ -972,4 +983,137 @@ fn create_index_from_ast(t: &Table, ci: &ast::CreateIndex, tnum: u32) -> Option<
     );
     ix.sz_idx_row = index_width(t, &ix);
     Some(ix)
+}
+
+// --- planner package: sqlite_stat1 loading (analyze.c) ---
+
+/// `TF_HasStat1`: `nRowLogEst` comes from `sqlite_stat1`.
+pub const TF_HAS_STAT1: u32 = 0x0000_0010;
+
+/// `sqlite3GetInt32` of the leading digits of `z` (0 when out of range).
+fn atoi_prefix(z: &[u8]) -> i32 {
+    let mut v: i64 = 0;
+    for &c in z.iter().take_while(|c| c.is_ascii_digit()) {
+        v = v * 10 + i64::from(c - b'0');
+        if v > i64::from(i32::MAX) {
+            return 0;
+        }
+    }
+    v as i32
+}
+
+/// `decodeIntArray` without STAT4: fill `a_log` with the LogEst of the
+/// leading integers of `z`, then apply the `unordered`, `sz=N` and
+/// `noskipscan` options. Returns `(bUnordered, noSkipScan, szIdxRow)`.
+fn decode_int_array(z: &[u8], a_log: &mut [LogEst], mut sz_row: LogEst) -> (bool, bool, LogEst) {
+    let mut i = 0;
+    let mut p = 0;
+    while p < z.len() && i < a_log.len() {
+        let mut v: u64 = 0;
+        while p < z.len() && z[p].is_ascii_digit() {
+            v = v.wrapping_mul(10).wrapping_add(u64::from(z[p] - b'0'));
+            p += 1;
+        }
+        a_log[i] = sqlite3_log_est(v);
+        if p < z.len() && z[p] == b' ' {
+            p += 1;
+        }
+        i += 1;
+    }
+    let (mut unordered, mut no_skip) = (false, false);
+    while p < z.len() {
+        let rest = &z[p..];
+        if rest.starts_with(b"unordered") {
+            unordered = true;
+        } else if rest.starts_with(b"sz=") && rest.get(3).is_some_and(u8::is_ascii_digit) {
+            let sz = atoi_prefix(&rest[3..]).max(2);
+            sz_row = sqlite3_log_est(sz as u64);
+        } else if rest.starts_with(b"noskipscan") {
+            no_skip = true;
+        }
+        while p < z.len() && z[p] != b' ' {
+            p += 1;
+        }
+        while p < z.len() && z[p] == b' ' {
+            p += 1;
+        }
+    }
+    (unordered, no_skip, sz_row)
+}
+
+/// One `sqlite_stat1` row: `(tbl, idx, stat)`.
+pub type Stat1Row = (Option<String>, Option<String>, Option<String>);
+
+impl VmSchema {
+    /// `sqlite3AnalysisLoad`: a copy of this schema with the statistics of
+    /// the `sqlite_stat1` rows (in table order) applied. STAT4 is not
+    /// compiled in the reference build, so `sqlite_stat4` is ignored.
+    pub fn with_stat1(&self, rows: &[Stat1Row]) -> VmSchema {
+        let mut tables: Vec<Table> = self.tables.iter().map(|t| (**t).clone()).collect();
+        for t in &mut tables {
+            t.tab_flags &= !TF_HAS_STAT1;
+            for ix in &mut t.p_index {
+                Rc::make_mut(ix).has_stat1 = false;
+            }
+        }
+        for (tbl, idx, stat) in rows {
+            let (Some(tbl), Some(stat)) = (tbl, stat) else {
+                continue;
+            };
+            let Some(t) = tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(tbl)) else {
+                continue;
+            };
+            let z = stat.as_bytes();
+            match idx {
+                None => {
+                    let mut a = [t.n_row_log_est];
+                    let (_, _, sz) = decode_int_array(z, &mut a, t.sz_tab_row);
+                    t.n_row_log_est = a[0];
+                    t.sz_tab_row = sz;
+                    t.tab_flags |= TF_HAS_STAT1;
+                }
+                Some(iname) => {
+                    // `sqlite3FindIndex` (a rowid table has no PRIMARY KEY
+                    // index object to match `tbl == idx`).
+                    let Some(ix) = t
+                        .p_index
+                        .iter_mut()
+                        .find(|ix| ix.name.eq_ignore_ascii_case(iname))
+                    else {
+                        continue;
+                    };
+                    let ix = Rc::make_mut(ix);
+                    let n_col = ix.n_key_col as usize + 1;
+                    ix.ai_row_log_est.resize(n_col, 0);
+                    let (u, n, sz) = decode_int_array(z, &mut ix.ai_row_log_est, ix.sz_idx_row);
+                    ix.b_unordered = u;
+                    ix.no_skip_scan = n;
+                    ix.sz_idx_row = sz;
+                    ix.has_stat1 = true;
+                    if ix.p_part_idx_where.is_none() {
+                        t.n_row_log_est = ix.ai_row_log_est[0];
+                        t.tab_flags |= TF_HAS_STAT1;
+                    }
+                }
+            }
+        }
+        for t in &mut tables {
+            for i in 0..t.p_index.len() {
+                if !t.p_index[i].has_stat1 {
+                    // sqlite3DefaultRowEst raises the table estimate to 1000
+                    // rows when part of the statistics are guessed.
+                    t.n_row_log_est = t.n_row_log_est.max(99);
+                    let n = t.n_row_log_est;
+                    sqlite3_default_row_est(Rc::make_mut(&mut t.p_index[i]), n);
+                }
+            }
+        }
+        VmSchema {
+            tables: tables.into_iter().map(Rc::new).collect(),
+            schema_cookie: self.schema_cookie,
+            unported: self.unported.clone(),
+            has_stat: self.has_stat,
+            stat1_loaded: true,
+        }
+    }
 }

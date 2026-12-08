@@ -22,6 +22,7 @@
 //! (`WHERE_MULTI_OR` coding), skip-scan coding, LIKE ranges, RIGHT/FULL
 //! JOIN, virtual tables, STAT4.
 
+pub mod explain;
 pub mod where_;
 pub mod wherecode;
 pub mod whereexpr;
@@ -510,6 +511,9 @@ pub struct WhereInfo {
     pub levels: Vec<WhereLevel>,
     /// The next unused [`TermRef`].
     pub n_uid: u32,
+    /// Terms of `wc` whose `IN (...)` list `codeINTerm` materialized in a
+    /// subroutine (`EP_Subrtn` on the term's expression).
+    pub in_rhs_subrtn: Vec<usize>,
 }
 
 impl WhereInfo {
@@ -623,7 +627,7 @@ pub fn sqlite3_where_begin(
     mut wctrl_flags: u16,
     i_aux_arg: i32,
 ) -> Result<WhereInfo> {
-    if p.schema.has_stat {
+    if p.schema.has_stat && !p.schema.stat1_loaded {
         // sqlite_stat1 / sqlite_stat4 are not loaded into the VM schema.
         return Err(Error::Unsupported("vm: planning with sqlite_stat tables"));
     }
@@ -858,7 +862,31 @@ pub fn sqlite3_where_begin(
             p.code_verify_schema(i_db);
         }
         if item.jointype & JT_RIGHT != 0 {
-            return Err(Error::Unsupported("vm: RIGHT / FULL JOIN"));
+            // The right-join match table and its Bloom filter.
+            let mut rj = WhereRightJoin {
+                i_match: p.n_tab,
+                ..WhereRightJoin::default()
+            };
+            p.n_tab += 1;
+            p.n_mem += 1;
+            rj.reg_return = p.n_mem;
+            p.v.add_op2(OP_Null, 0, rj.reg_return);
+            if !tab.has_rowid() {
+                return Err(Error::Unsupported("vm: WITHOUT ROWID"));
+            }
+            let addr = p.v.add_op2(OP_OpenEphemeral, rj.i_match, 1);
+            let mut ki = KeyInfo::alloc(1, 0);
+            ki.a_coll[0] = None;
+            ki.a_sort_flags[0] = 0;
+            p.v.change_p4(addr, P4::KeyInfo(Rc::new(ki)));
+            p.n_mem += 1;
+            rj.reg_bloom = p.n_mem;
+            p.v.add_op2(OP_Blob, 65536, rj.reg_bloom);
+            w.levels[ii].w_loop.ws_flags &= !WHERE_IDX_ONLY;
+            // RIGHT JOIN output order needs an actual sort.
+            w.n_ob_sat = 0;
+            w.e_distinct = WHERE_DISTINCT_UNORDERED;
+            w.levels[ii].p_rj = Some(rj);
         }
     }
     w.i_top = p.v.current_addr();
@@ -889,7 +917,15 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
     let n_level = w.levels.len();
     for i in (0..n_level).rev() {
         if w.levels[i].p_rj.is_some() {
-            return Err(Error::Unsupported("vm: RIGHT / FULL JOIN"));
+            // End the subroutine that forms the interior of the RIGHT JOIN
+            // table's loop.
+            p.resolve_label(w.levels[i].addr_cont);
+            w.levels[i].addr_cont = p.make_label();
+            let end = p.v.current_addr();
+            let rj = w.levels[i].p_rj.as_mut().expect("right join");
+            rj.end_subrtn = end;
+            let (reg_return, addr_subrtn) = (rj.reg_return, rj.addr_subrtn);
+            p.v.add_op3(OP_Return, reg_return, addr_subrtn, 1);
         }
         let level = &w.levels[i];
         let lp = &level.w_loop;
@@ -984,6 +1020,9 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
             }
         }
         p.resolve_label(level.addr_brk);
+        if let Some(rj) = &level.p_rj {
+            p.v.add_op3(OP_Return, rj.reg_return, 0, 1);
+        }
         if level.addr_skip != 0 {
             p.v.goto(level.addr_skip);
             let name = lp
@@ -1030,7 +1069,13 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
         }
     }
 
-    for level in &mut w.levels {
+    for i_lvl in 0..w.levels.len() {
+        if w.levels[i_lvl].p_rj.is_some() {
+            // Output the unmatched rows of the right operand.
+            wherecode::sqlite3_where_right_join_loop(p, &mut w, i_lvl)?;
+            continue;
+        }
+        let level = &mut w.levels[i_lvl];
         let item = &w.p_tab_list.a[level.i_from as usize];
         let tab = item.p_tab.clone().expect("resolved FROM term");
         let lp = &mut level.w_loop;

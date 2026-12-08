@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::vm::codegen::tree::Select;
+use alloc::string::String;
 
 /// `whereClauseInsert`: append `e` (after `sqlite3ExprSkipCollateAndLikely`)
 /// as a new term; returns its index.
@@ -366,11 +367,7 @@ pub fn expr_analyze(
                 wc.a[idx_term].p_expr = alt;
                 continue;
             }
-            if prereq_all != 0 {
-                // exprAnalyzeOrTerm (OR-to-IN, two-way combination and the
-                // multi-index OR optimization) is not ported.
-                return Err(Error::Unsupported("vm: OR terms in WHERE"));
-            }
+            expr_analyze_or_term(p, cx, wc, idx_term)?;
         } else if op == TK_NOTNULL {
             let e = wc.a[idx_term].p_expr.clone();
             let l = e.left();
@@ -388,26 +385,45 @@ pub fn expr_analyze(
                 wc.a[i_new].prereq_all = wc.a[idx_term].prereq_all;
             }
         } else if op == TK_FUNCTION && wc.op == TK_AND {
-            let z = wc.a[idx_term].p_expr.u_token.as_deref().unwrap_or("");
-            if ["like", "glob", "regexp", "match"]
-                .iter()
-                .any(|n| z.eq_ignore_ascii_case(n))
-            {
-                return Err(Error::Unsupported("vm: LIKE/GLOB optimization"));
+            let e = wc.a[idx_term].p_expr.clone();
+            if let Some((str1, is_complete, no_case)) = is_like_or_glob(&e)? {
+                expr_analyze_like(p, cx, wc, idx_term, &e, str1, is_complete, no_case)?;
             }
         }
         break;
     }
 
-    // Vector == / IS terms are split into one term per field.
-    let e = &wc.a[idx_term].p_expr;
-    if (e.op == TK_EQ || e.op == TK_IS)
-        && (e.left().op == TK_VECTOR || e.left().op == TK_SELECT)
+    // tag-20220128a: a vector == or IS term is split into one term per
+    // field, which completely replace the original.
+    let e = wc.a[idx_term].p_expr.clone();
+    let n_left = if e.op == TK_EQ || e.op == TK_IS {
+        sqlite3_expr_vector_size(e.left())
+    } else {
+        0
+    };
+    if n_left > 1
+        && sqlite3_expr_vector_size(e.right()) == n_left
+        && (!e.left().has(EP_xIsSelect) || !e.right().has(EP_xIsSelect))
         && wc.op == TK_AND
     {
-        return Err(Error::Unsupported("vm: vector comparison terms"));
-    }
-    if e.op == TK_IN && e.left().op == TK_VECTOR {
+        for i in 0..n_left as usize {
+            let l = sqlite3_expr_for_vector_field(e.left(), i)?;
+            let r = sqlite3_expr_for_vector_field(e.right(), i)?;
+            let mut ne = Expr::pexpr(e.op, Some(l), Some(r));
+            transfer_join_markings(&mut ne, &e);
+            let i_new = where_clause_insert(wc, cx.n_uid, ne, TERM_DYNAMIC | TERM_SLICE);
+            expr_analyze(p, cx, wc, i_new)?;
+        }
+        let t = &mut wc.a[idx_term];
+        t.wt_flags |= TERM_CODED | TERM_VIRTUAL;
+        t.e_operator = WO_ROWVAL;
+    } else if e.op == TK_IN
+        && wc.a[idx_term].i_field == 0
+        && e.left().op == TK_VECTOR
+        && e.x_select.is_some()
+        && wc.op == TK_AND
+    {
+        // Vector IN (SELECT ...): needs subqueries.
         return Err(Error::Unsupported("vm: vector IN terms"));
     }
     wc.a[idx_term].prereq_right |= extra_right;
@@ -424,6 +440,507 @@ pub fn sqlite3_where_expr_analyze(p: &mut Parse, w: &mut WhereInfo) -> Result<()
     };
     for i in (0..w.wc.a.len()).rev() {
         expr_analyze(p, &mut cx, &mut w.wc, i)?;
+    }
+    Ok(())
+}
+
+/// `sqlite3WhereExprAnalyze` on an arbitrary clause (the OR / AND
+/// sub-clauses of `exprAnalyzeOrTerm`).
+fn where_clause_analyze(
+    p: &mut Parse,
+    cx: &mut AnalyzeCtx<'_>,
+    wc: &mut WhereClause,
+) -> Result<()> {
+    for i in (0..wc.a.len()).rev() {
+        expr_analyze(p, cx, wc, i)?;
+    }
+    Ok(())
+}
+
+/// `sqlite3ExprForVectorField` (vectors that are not subqueries).
+pub fn sqlite3_expr_for_vector_field(v: &Expr, i: usize) -> Result<Expr> {
+    if v.op == TK_SELECT || v.has(EP_xIsSelect) {
+        return Err(Error::Unsupported("vm: vector subquery fields"));
+    }
+    if v.op == TK_VECTOR {
+        return Ok(v.x_list.as_ref().expect("vector list").a[i].p_expr.clone());
+    }
+    Ok(v.clone())
+}
+
+/// `isNumericPrefix`: whether `z` (a LIKE prefix) could be the prefix of
+/// the text rendering of a number.
+fn is_numeric_prefix(z: &[u8], b_has_space: bool) -> bool {
+    use crate::util::fpdecode::atof;
+    let pos = |z: &[u8]| (atof(z).1 as i32) > 0;
+    if pos(z) {
+        return true;
+    }
+    if b_has_space {
+        let mut t = z.to_vec();
+        t.push(b'0');
+        if pos(&t) {
+            return true;
+        }
+    }
+    let z = if z.first() == Some(&b'-') { &z[1..] } else { z };
+    let n = z.len();
+    n > 0 && n <= 3 && z.eq_ignore_ascii_case(&b"inf"[..n])
+}
+
+/// `sqlite3IsLikeFunction`: the wildcards (`matchAll`, `matchOne`,
+/// `matchSet`, escape) and the no-case flag of a LIKE-type call.
+fn sqlite3_is_like_function(e: &Expr) -> Option<([u8; 4], bool)> {
+    use crate::vm::codegen::func::{SQLITE_FUNC_CASE, SQLITE_FUNC_LIKE, sqlite3_find_function};
+    let list = e.x_list.as_ref()?;
+    let n_expr = list.a.len();
+    let def = sqlite3_find_function(e.u_token.as_deref()?, n_expr as i32)?;
+    if def.func_flags & SQLITE_FUNC_LIKE == 0 {
+        return None;
+    }
+    // compareInfo: globInfo for the case-sensitive GLOB, likeInfoNorm for
+    // LIKE (`PRAGMA case_sensitive_like` connections do not use the VM).
+    let no_case = def.func_flags & SQLITE_FUNC_CASE == 0;
+    let mut wc: [u8; 4] = if no_case {
+        [b'%', b'_', 0, 0]
+    } else {
+        [b'*', b'?', b'[', 0]
+    };
+    if n_expr >= 3 {
+        let esc = &list.a[2].p_expr;
+        if esc.op != TK_STRING {
+            return None;
+        }
+        let z = esc.u_token.as_deref().unwrap_or("").as_bytes();
+        if z.len() != 1 || z[0] == wc[0] || z[0] == wc[1] {
+            return None;
+        }
+        wc[3] = z[0];
+    }
+    Some((wc, no_case))
+}
+
+/// `sqlite3Utf8Read` of the character starting at `z[0]`: the code point and
+/// its length in bytes.
+fn utf8_read(z: &[u8]) -> (u32, usize) {
+    let c = z[0] as u32;
+    if c < 0xc0 {
+        return (c, 1);
+    }
+    // sqlite3Utf8Trans1
+    let mut c = match c - 0xc0 {
+        x if x < 0x20 => x,
+        x if x < 0x30 => x - 0x20,
+        x if x < 0x38 => x - 0x30,
+        x => x - 0x38,
+    };
+    let mut i = 1;
+    while i < z.len() && z[i] & 0xc0 == 0x80 {
+        c = (c << 6) + (z[i] & 0x3f) as u32;
+        i += 1;
+    }
+    if c < 0x80 || c & 0xFFFF_F800 == 0xD800 || c & 0xFFFF_FFFE == 0xFFFE {
+        c = 0xFFFD;
+    }
+    (c, i)
+}
+
+/// `isLikeOrGlob`: for a LIKE/GLOB that can be optimized with inequality
+/// constraints, the pattern prefix (a `TK_STRING`), `isComplete` and
+/// `noCase`.
+fn is_like_or_glob(e: &Expr) -> Result<Option<(Expr, bool, bool)>> {
+    let Some((wc, no_case)) = sqlite3_is_like_function(e) else {
+        return Ok(None);
+    };
+    let list = e.x_list.as_ref().expect("LIKE arguments");
+    let left = &list.a[1].p_expr;
+    let right = sqlite3_expr_skip_collate(&list.a[0].p_expr);
+    // A bound parameter's value is not known when the statement is prepared
+    // (no pReprepare), so only a string literal qualifies.
+    if right.op != TK_STRING {
+        return Ok(None);
+    }
+    let z = right.u_token.as_deref().unwrap_or("").as_bytes();
+    let at = |i: usize| z.get(i).copied().unwrap_or(0);
+    let mut cnt = 0usize;
+    let mut c;
+    loop {
+        c = at(cnt);
+        if c == 0 || c == wc[0] || c == wc[1] || c == wc[2] {
+            break;
+        }
+        cnt += 1;
+        if c == wc[3] && at(cnt) > 0 && at(cnt) < 0x80 {
+            cnt += 1;
+        } else if c >= 0x80 {
+            let (u, len) = utf8_read(&z[cnt - 1..]);
+            if c == 0xff || u >= 0xfffd || u == 0x7ff || u == 0xd7ff {
+                cnt -= 1;
+                break;
+            }
+            cnt = cnt - 1 + len;
+        }
+    }
+    if !((cnt > 1 || (cnt > 0 && z[0] != wc[3])) && z[cnt - 1] != 255) {
+        return Ok(None);
+    }
+    // A "complete" match if the pattern ends with "*" or "%".
+    let is_complete = c == wc[0] && at(cnt + 1) == 0;
+    // The pattern prefix, escapes removed.
+    let mut prefix: Vec<u8> = Vec::with_capacity(cnt);
+    let mut i = 0;
+    while i < cnt {
+        if z[i] == wc[3] {
+            i += 1;
+        }
+        prefix.push(at(i));
+        i += 1;
+    }
+    if left.op != TK_COLUMN || sqlite3_expr_affinity(left) != SQLITE_AFF_TEXT {
+        let b_has_space = prefix.len() < z.len();
+        let mut x = is_numeric_prefix(&prefix, b_has_space);
+        if !x {
+            let n = prefix.len();
+            prefix[n - 1] = prefix[n - 1].wrapping_add(1);
+            x = is_numeric_prefix(&prefix, b_has_space);
+            prefix[n - 1] = prefix[n - 1].wrapping_sub(1);
+        }
+        if x {
+            return Ok(None);
+        }
+    }
+    let Ok(token) = String::from_utf8(prefix) else {
+        return Err(Error::Unsupported("vm: LIKE prefix is not UTF-8"));
+    };
+    let mut s = Expr::leaf(TK_STRING);
+    s.u_token = Some(token);
+    Ok(Some((s, is_complete, no_case)))
+}
+
+/// `sqlite3ExprAddCollateString`.
+pub fn expr_add_collate_string(e: Expr, z_coll: &str) -> Expr {
+    let mut c = Expr::pexpr(TK_COLLATE, Some(e), None);
+    c.u_token = Some(z_coll.into());
+    c.flags |= EP_Collate | EP_Skip;
+    c
+}
+
+/// The LIKE-optimization part of `exprAnalyze`: `x LIKE 'aBc%'` gets the
+/// virtual terms `x>='ABC' AND x<'abd'`.
+#[allow(clippy::too_many_arguments)]
+fn expr_analyze_like(
+    p: &mut Parse,
+    cx: &mut AnalyzeCtx<'_>,
+    wc: &mut WhereClause,
+    idx_term: usize,
+    e: &Expr,
+    str1: Expr,
+    mut is_complete: bool,
+    no_case: bool,
+) -> Result<()> {
+    let wt_flags = TERM_LIKEOPT | TERM_VIRTUAL | TERM_DYNAMIC;
+    let left = e.x_list.as_ref().expect("LIKE arguments").a[1]
+        .p_expr
+        .clone();
+    let mut s1 = str1.u_token.clone().unwrap_or_default().into_bytes();
+    let mut s2 = s1.clone();
+    if no_case {
+        wc.a[idx_term].wt_flags |= TERM_LIKE;
+        for i in 0..s1.len() {
+            let c = s1[i];
+            s1[i] = c.to_ascii_uppercase();
+            s2[i] = c.to_ascii_lowercase();
+        }
+    }
+    let mut pc = s2.len() - 1;
+    if no_case {
+        if s2[pc] == b'A' - 1 {
+            is_complete = false;
+        }
+        s2[pc] = s2[pc].to_ascii_lowercase();
+    }
+    // Increment the value of the last utf8 character in the prefix.
+    while s2[pc] == 0xBF && pc > 0 {
+        s2[pc] = 0x80;
+        pc -= 1;
+    }
+    s2[pc] = s2[pc].wrapping_add(1);
+    let (Ok(z1), Ok(z2)) = (String::from_utf8(s1), String::from_utf8(s2)) else {
+        return Err(Error::Unsupported("vm: LIKE bound is not UTF-8"));
+    };
+    let mut str1 = str1;
+    str1.u_token = Some(z1);
+    let mut str2 = Expr::leaf(TK_STRING);
+    str2.u_token = Some(z2);
+    let z_coll = if no_case { "NOCASE" } else { "BINARY" };
+    let mut e1 = Expr::pexpr(
+        TK_GE,
+        Some(expr_add_collate_string(left.clone(), z_coll)),
+        Some(str1),
+    );
+    transfer_join_markings(&mut e1, e);
+    let idx_new1 = where_clause_insert(wc, cx.n_uid, e1, wt_flags);
+    let mut e2 = Expr::pexpr(
+        TK_LT,
+        Some(expr_add_collate_string(left, z_coll)),
+        Some(str2),
+    );
+    transfer_join_markings(&mut e2, e);
+    let idx_new2 = where_clause_insert(wc, cx.n_uid, e2, wt_flags);
+    expr_analyze(p, cx, wc, idx_new1)?;
+    expr_analyze(p, cx, wc, idx_new2)?;
+    if is_complete {
+        mark_term_as_child(wc, idx_new1, idx_term);
+        mark_term_as_child(wc, idx_new2, idx_term);
+    }
+    Ok(())
+}
+
+/// `whereNthSubterm`.
+fn where_nth_subterm(t: &WhereTerm, n: usize) -> Option<&WhereTerm> {
+    if t.e_operator != WO_AND {
+        return if n == 0 { Some(t) } else { None };
+    }
+    t.and_info.as_ref().and_then(|w| w.a.get(n))
+}
+
+/// `whereCombineDisjuncts`.
+fn where_combine_disjuncts(
+    p: &mut Parse,
+    cx: &mut AnalyzeCtx<'_>,
+    wc: &mut WhereClause,
+    one: &WhereTerm,
+    two: &WhereTerm,
+) -> Result<()> {
+    let mut e_op = one.e_operator | two.e_operator;
+    if (one.wt_flags | two.wt_flags) & (TERM_VNULL | TERM_LIKEOPT) != 0 {
+        return Ok(());
+    }
+    let m = WO_EQ | WO_LT | WO_LE | WO_GT | WO_GE;
+    if one.e_operator & m == 0 || two.e_operator & m == 0 {
+        return Ok(());
+    }
+    if e_op & (WO_EQ | WO_LT | WO_LE) != e_op && e_op & (WO_EQ | WO_GT | WO_GE) != e_op {
+        return Ok(());
+    }
+    let (a, b) = (&one.p_expr, &two.p_expr);
+    if sqlite3_expr_compare(a.p_left.as_deref(), b.p_left.as_deref(), -1) != 0 {
+        return Ok(());
+    }
+    if sqlite3_expr_compare(a.p_right.as_deref(), b.p_right.as_deref(), -1) != 0 {
+        return Ok(());
+    }
+    if a.has(EP_Commuted) != b.has(EP_Commuted) {
+        return Ok(());
+    }
+    if e_op & e_op.wrapping_sub(1) != 0 {
+        e_op = if e_op & (WO_LT | WO_LE) != 0 {
+            WO_LE
+        } else {
+            WO_GE
+        };
+    }
+    let mut ne = a.clone();
+    let mut op = TK_EQ;
+    while e_op != WO_EQ << (op - TK_EQ) {
+        op += 1;
+    }
+    ne.op = op;
+    let i_new = where_clause_insert(wc, cx.n_uid, ne, TERM_VIRTUAL | TERM_DYNAMIC);
+    expr_analyze(p, cx, wc, i_new)
+}
+
+/// Whether two optional collating-sequence names are the same `CollSeq`.
+fn same_coll(a: &Option<String>, b: &Option<String>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// `exprAnalyzeOrTerm`: analyze an OR term for the OR-to-IN conversion
+/// (case 1), the two-way disjunct combination (case 2) and the multi-index
+/// OR optimization (case 3).
+fn expr_analyze_or_term(
+    p: &mut Parse,
+    cx: &mut AnalyzeCtx<'_>,
+    wc: &mut WhereClause,
+    idx_term: usize,
+) -> Result<()> {
+    let e = wc.a[idx_term].p_expr.clone();
+    wc.a[idx_term].wt_flags |= TERM_ORINFO;
+    let mut or_wc = WhereClause::default();
+    sqlite3_where_split(&mut or_wc, cx.n_uid, Some(&e), TK_OR);
+    where_clause_analyze(p, cx, &mut or_wc)?;
+
+    // The set of tables that might satisfy cases 1 or 3.
+    let mut indexable: Bitmask = !0;
+    let mut chng_to_in: Bitmask = !0;
+    let n = or_wc.a.len();
+    let mut k = 0;
+    while k < n && indexable != 0 {
+        let t = &or_wc.a[k];
+        if t.e_operator & WO_SINGLE == 0 {
+            chng_to_in = 0;
+            let mut and_wc = WhereClause::default();
+            let te = t.p_expr.clone();
+            sqlite3_where_split(&mut and_wc, cx.n_uid, Some(&te), TK_AND);
+            where_clause_analyze(p, cx, &mut and_wc)?;
+            let mut b: Bitmask = 0;
+            for at in &and_wc.a {
+                if allowed_op(at.p_expr.op) || at.e_operator == WO_AUX {
+                    b |= cx.ms.get_mask(at.left_cursor);
+                }
+            }
+            indexable &= b;
+            let t = &mut or_wc.a[k];
+            t.and_info = Some(Box::new(and_wc));
+            t.wt_flags |= TERM_ANDINFO;
+            t.e_operator = WO_AND;
+            t.left_cursor = -1;
+        } else if t.wt_flags & TERM_COPIED != 0 {
+            // Revisited with the corresponding TERM_VIRTUAL term.
+        } else {
+            let mut b = cx.ms.get_mask(t.left_cursor);
+            if t.wt_flags & TERM_VIRTUAL != 0 {
+                let other = &or_wc.a[t.i_parent as usize];
+                b |= cx.ms.get_mask(other.left_cursor);
+            }
+            indexable &= b;
+            if t.e_operator & WO_EQ == 0 {
+                chng_to_in = 0;
+            } else {
+                chng_to_in &= b;
+            }
+        }
+        k += 1;
+    }
+
+    // Record the set of tables that satisfy case 3.
+    {
+        let t = &mut wc.a[idx_term];
+        t.e_operator = WO_OR;
+        t.left_cursor = -1;
+    }
+    if indexable != 0 {
+        wc.has_or = true;
+    }
+
+    // Case 2: a two-way OR.
+    if indexable != 0 && or_wc.a.len() == 2 {
+        let mut i_one = 0;
+        while let Some(one) = where_nth_subterm(&or_wc.a[0], i_one) {
+            i_one += 1;
+            let one = one.clone();
+            let mut i_two = 0;
+            while let Some(two) = where_nth_subterm(&or_wc.a[1], i_two) {
+                i_two += 1;
+                let two = two.clone();
+                where_combine_disjuncts(p, cx, wc, &one, &two)?;
+            }
+        }
+    }
+
+    // Case 1: the OR-to-IN conversion.
+    let mut new_in: Option<Expr> = None;
+    if chng_to_in != 0 {
+        let mut ok_to_chng_to_in = false;
+        let mut i_column = -1;
+        let mut i_cursor = -1;
+        let mut p_left: Option<Expr> = None;
+        let n = or_wc.a.len();
+        let mut j = 0;
+        while j < 2 && !ok_to_chng_to_in {
+            let mut i = 0;
+            let mut found = false;
+            while i < n {
+                let t = &mut or_wc.a[i];
+                t.wt_flags &= !TERM_OK;
+                if t.left_cursor == i_cursor {
+                    i += 1;
+                    continue;
+                }
+                if chng_to_in & cx.ms.get_mask(t.left_cursor) == 0 {
+                    i += 1;
+                    continue;
+                }
+                i_column = t.left_column;
+                i_cursor = t.left_cursor;
+                p_left = t.p_expr.p_left.as_deref().cloned();
+                found = true;
+                break;
+            }
+            if !found {
+                break;
+            }
+            ok_to_chng_to_in = true;
+            while i < n && ok_to_chng_to_in {
+                let t = &mut or_wc.a[i];
+                if t.left_cursor != i_cursor {
+                    t.wt_flags &= !TERM_OK;
+                } else if t.left_column != i_column
+                    || (i_column == XN_EXPR as i32
+                        && sqlite3_expr_compare(t.p_expr.p_left.as_deref(), p_left.as_ref(), -1)
+                            != 0)
+                {
+                    ok_to_chng_to_in = false;
+                } else {
+                    let aff_right = sqlite3_expr_affinity(t.p_expr.right());
+                    let aff_left = sqlite3_expr_affinity(t.p_expr.left());
+                    if aff_right != 0 && aff_right != aff_left {
+                        ok_to_chng_to_in = false;
+                    } else {
+                        t.wt_flags |= TERM_OK;
+                    }
+                }
+                i += 1;
+            }
+            j += 1;
+        }
+        if ok_to_chng_to_in {
+            let mut list = ExprList::default();
+            let mut left: Option<Expr> = None;
+            let mut coll: Option<String> = None;
+            let mut mismatch = false;
+            for t in &or_wc.a {
+                if t.wt_flags & TERM_OK == 0 {
+                    continue;
+                }
+                list.append(t.p_expr.right().clone());
+                let c = sqlite3_expr_compare_coll_seq(p, &t.p_expr)?.map(|c| c.name);
+                if left.is_none() {
+                    left = Some(t.p_expr.left().clone());
+                    coll = c;
+                } else if !same_coll(&coll, &c) {
+                    mismatch = true;
+                    break;
+                }
+            }
+            if !mismatch && let Some(l) = left {
+                let l_coll = sqlite3_expr_coll_seq(p, &l)?.map(|c| c.name);
+                let mut dup = l;
+                if let Some(cn) = &coll
+                    && !same_coll(&l_coll, &coll)
+                {
+                    dup = expr_add_collate_string(dup, cn);
+                }
+                let mut ne = Expr::pexpr(TK_IN, Some(dup), None);
+                ne.x_list = Some(list);
+                ne.set_height_and_flags();
+                new_in = Some(ne);
+            }
+        }
+    }
+    wc.a[idx_term].or_info = Some(Box::new(WhereOrInfo {
+        wc: or_wc,
+        indexable,
+    }));
+    if let Some(mut ne) = new_in {
+        transfer_join_markings(&mut ne, &e);
+        let i_new = where_clause_insert(wc, cx.n_uid, ne, TERM_VIRTUAL | TERM_DYNAMIC);
+        expr_analyze(p, cx, wc, i_new)?;
+        mark_term_as_child(wc, i_new, idx_term);
     }
     Ok(())
 }

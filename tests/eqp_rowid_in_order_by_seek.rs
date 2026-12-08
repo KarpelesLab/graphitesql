@@ -140,12 +140,8 @@ fn secondary_index_in_order_by_is_deferred() {
         return;
     }
 
-    // Deferred case (documented in ROADMAP): a *secondary* index IN + ORDER BY on that
-    // column. sqlite seeks the index in value order and elides the sort; graphite
-    // seeks in list order and still builds the temp b-tree. The rows come out in the
-    // same (correct, sorted) order either way — only the plan differs. This test is a
-    // tripwire: the row assertion guards correctness now, and the EQP assertion will
-    // fail (prompting an update) when the secondary-index elision is implemented.
+    // A *secondary* index IN + ORDER BY on that column: sqlite (and the VM's WHERE
+    // planner) seeks the index in value order and elides the sort.
     let full = "CREATE TABLE t(a, b); CREATE INDEX ia ON t(a); \
                 INSERT INTO t VALUES(5,'x'),(1,'y'),(3,'z'),(5,'w');";
     for q in [
@@ -159,10 +155,10 @@ fn secondary_index_in_order_by_is_deferred() {
             sqlite_rows(&format!("{full} {q};")),
             "row order diverged for {q}"
         );
-        // graphite still sorts; sqlite elides via the ordered covering index.
+        // Both elide the sort via the ordered covering index.
         assert!(
-            g_eqp(&c, q).contains("TEMP B-TREE"),
-            "expected graphite to still build the temp b-tree (deferred) for {q}"
+            !g_eqp(&c, q).contains("TEMP B-TREE"),
+            "expected graphite to elide the temp b-tree for {q}"
         );
         assert!(
             !sqlite_eqp(full, q).contains("TEMP B-TREE"),

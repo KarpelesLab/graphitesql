@@ -185,8 +185,13 @@ impl Connection {
             // SQLITE_IgnoreChecks is not passed to the code generator.
             return None;
         }
+        // planner package: the LIKE optimization is planned for the default
+        // (case-insensitive) `like`; PRAGMA case_sensitive_like re-registers it.
+        if self.case_sensitive_like {
+            return None;
+        }
         let cookie = self.backend.source().header().schema_cookie;
-        let schema = vm::schema::VmSchema::of(&self.schema, cookie).ok()?;
+        let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
         match vm::codegen::sqlite3_prepare(stmt, Rc::clone(&schema)) {
             Ok(prog) => Some(Ok(prog)),
             Err(crate::error::Error::Unsupported(_)) => None,
@@ -261,11 +266,115 @@ impl Connection {
             .ok()
     }
 
+    /// planner package: ANALYZE ran, so reload the statistics and drop the VM
+    /// programs planned with the old ones (`OP_LoadAnalysis` and the
+    /// statement expiry that follows it). Like SQLite, a direct write to
+    /// `sqlite_stat1` is not seen until then (or the next schema load).
+    ///
+    /// `before` is [`vm_stat1_loaded`](Self::vm_stat1_loaded) from before
+    /// ANALYZE ran: each load starts from the in-memory estimates the previous
+    /// one left (`sqlite3AnalysisLoad` does not reset `nRowLogEst`).
+    pub(super) fn vm_stats_changed(&self, before: &[Vec<vm::schema::Stat1Row>]) {
+        let mut loads = before.to_vec();
+        loads.push(self.vm_stat1_rows());
+        let cookie = self.backend.source().header().schema_cookie;
+        *self.vm_stat_loads.borrow_mut() = Some((cookie, Rc::new(loads)));
+        self.schema.clear_memo();
+    }
+
+    /// planner package: the `sqlite_stat1` loads (`sqlite3AnalysisLoad`, at
+    /// schema load and on every ANALYZE) oldest first. A schema change made
+    /// elsewhere (a new cookie) reloads the schema, and with it the
+    /// statistics, from scratch.
+    pub(super) fn vm_stat1_loaded(&self) -> Rc<Vec<Vec<vm::schema::Stat1Row>>> {
+        let cookie = self.backend.source().header().schema_cookie;
+        if let Some((c, loads)) = &*self.vm_stat_loads.borrow()
+            && *c == cookie
+        {
+            return Rc::clone(loads);
+        }
+        let loads = Rc::new(alloc::vec![self.vm_stat1_rows()]);
+        *self.vm_stat_loads.borrow_mut() = Some((cookie, Rc::clone(&loads)));
+        loads
+    }
+
+    /// planner package: `schema` with the statistics loaded into it.
+    fn vm_with_stats(&self, schema: Rc<vm::schema::VmSchema>) -> Rc<vm::schema::VmSchema> {
+        if !schema.has_stat {
+            return schema;
+        }
+        let loads = self.vm_stat1_loaded();
+        let mut loads = loads.iter();
+        let Some(first) = loads.next() else {
+            return schema;
+        };
+        let mut s = schema.with_stat1(first);
+        for rows in loads {
+            s = s.with_stat1(rows);
+        }
+        Rc::new(s)
+    }
+
+    /// planner package: the `(tbl, idx, stat)` rows of `sqlite_stat1`
+    /// (`sqlite3AnalysisLoad` reads them on every schema load).
+    fn vm_stat1_rows(&self) -> Vec<vm::schema::Stat1Row> {
+        let text = |v: Option<&Value>| match v {
+            Some(Value::Text(t)) => Some(String::from_utf8_lossy(t.as_bytes()).into_owned()),
+            Some(Value::Integer(i)) => Some(alloc::format!("{i}")),
+            _ => None,
+        };
+        if self.schema.table("sqlite_stat1").is_none() {
+            return Vec::new();
+        }
+        let Ok(meta) = self.table_meta("sqlite_stat1", None) else {
+            return Vec::new();
+        };
+        let Ok(rows) = self.scan_table(&meta) else {
+            return Vec::new();
+        };
+        rows.iter()
+            .map(|(_, v)| (text(v.first()), text(v.get(1)), text(v.get(2))))
+            .collect()
+    }
+
     /// Whether `sql` compiles on the VM (so with the VM enabled it runs there
     /// rather than on the legacy executor). Testing aid for the parity suites.
     #[doc(hidden)]
     pub fn vm_compiles(&self, sql: &str) -> bool {
         crate::sql::parse_one(sql).is_ok_and(|s| self.vm_prepare(&s).is_some())
+    }
+
+    /// planner package: whether `EXPLAIN QUERY PLAN sql` comes from the VM.
+    /// Testing aid for the parity suites.
+    #[doc(hidden)]
+    pub fn vm_eqp_compiles(&self, sql: &str) -> bool {
+        crate::sql::parse_one(sql).is_ok_and(|s| self.vm_explain_query_plan(&s).is_some())
+    }
+
+    /// planner package: the VM's `EXPLAIN QUERY PLAN` of `stmt`, when it
+    /// compiles there and its plan lines are all ported.
+    pub(super) fn vm_explain_query_plan(&self, stmt: &Statement) -> Option<QueryResult> {
+        self.vm_prepare(stmt)?;
+        let cookie = self.backend.source().header().schema_cookie;
+        let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
+        let plan = vm::planner::explain::sqlite3_prepare_eqp(stmt, schema).ok()?;
+        Some(QueryResult {
+            columns: ["id", "parent", "notused", "detail"]
+                .iter()
+                .map(|s| String::from(*s))
+                .collect(),
+            rows: plan
+                .into_iter()
+                .map(|(id, parent, notused, detail)| {
+                    alloc::vec![
+                        Value::Integer(id.into()),
+                        Value::Integer(parent.into()),
+                        Value::Integer(notused.into()),
+                        Value::Text(detail.as_str().into()),
+                    ]
+                })
+                .collect(),
+        })
     }
 
     /// The VM's `EXPLAIN` listing of `stmt`, when it compiles.

@@ -84,6 +84,11 @@ pub struct Parse {
     /// Aggregates area: the `AggInfo` objects, the `NC_UEList` result set
     /// and `nSelect`.
     pub agg: aggregate::AggParse,
+    // --- planner package (EXPLAIN QUERY PLAN) ---
+    /// `explain`: 2 while coding for `EXPLAIN QUERY PLAN`.
+    pub explain: u8,
+    /// `addrExplain`: address of the current (parent) `OP_Explain`.
+    pub addr_explain: i32,
 }
 
 impl Parse {
@@ -110,6 +115,8 @@ impl Parse {
             z_err_msg: None,
             ins: insert::InsertParse::default(),
             agg: aggregate::AggParse::default(),
+            explain: 0,
+            addr_explain: 0,
         };
         p.v.add_op2(OP_Init, 0, 1);
         p

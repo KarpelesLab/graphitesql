@@ -526,7 +526,14 @@ pub struct Connection {
     /// `PRAGMA read_uncommitted`: in shared-cache mode, read tables another
     /// connection has write-locked instead of failing with `SQLITE_LOCKED`.
     read_uncommitted: core::cell::Cell<bool>,
+    /// planner package: the `sqlite_stat1` loads (`sqlite3AnalysisLoad`) since
+    /// the schema with this cookie was loaded, oldest first. See
+    /// [`vm_stat1_loaded`](Self::vm_stat1_loaded).
+    vm_stat_loads: core::cell::RefCell<Option<VmStatLoads>>,
 }
+
+/// planner package: `(schema cookie, sqlite_stat1 loads)`.
+type VmStatLoads = (u32, Rc<Vec<Vec<crate::vm::schema::Stat1Row>>>);
 
 /// SQLite authorizer action codes, passed to the callback registered with
 /// [`Connection::set_authorizer`].
@@ -805,6 +812,7 @@ impl Connection {
             blob_watch: blob::BlobRegistry::default(),
             shared_cache: None,
             read_uncommitted: core::cell::Cell::new(false),
+            vm_stat_loads: core::cell::RefCell::new(None),
         })
     }
 
@@ -892,6 +900,7 @@ impl Connection {
             blob_watch: blob::BlobRegistry::default(),
             shared_cache: None,
             read_uncommitted: core::cell::Cell::new(false),
+            vm_stat_loads: core::cell::RefCell::new(None),
         })
     }
 
@@ -7442,7 +7451,10 @@ impl Connection {
                 0
             }
             Statement::Analyze(target) => {
-                self.exec_analyze(target.as_deref())?;
+                let loaded = self.vm_stat1_loaded();
+                let r = self.exec_analyze(target.as_deref());
+                self.vm_stats_changed(&loaded);
+                r?;
                 0
             }
             Statement::Attach { file, name } => {
@@ -20518,6 +20530,9 @@ impl Connection {
     /// *actual* execution plan (it does not reorder joins), matching SQLite's
     /// format for the single-table SCAN/SEARCH cases.
     fn explain_query_plan(&self, stmt: &Statement, params: &Params) -> Result<QueryResult> {
+        if let Some(r) = self.vm_explain_query_plan(stmt) {
+            return Ok(r);
+        }
         let mut details: Vec<(i64, i64, String)> = Vec::new();
         let mut next_id = 1i64;
         match stmt {

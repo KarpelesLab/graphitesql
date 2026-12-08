@@ -204,18 +204,15 @@ fn partial_sort_reports_last_terms() {
 #[test]
 fn ambiguous_index_choice_falls_back_to_a_sort() {
     let mut c = setup();
-    // A second index whose leading column `a` is also eq-seekable makes the
-    // executor's choice ambiguous, so the conservative optimization stands down
-    // and sorts (results still correct).
+    // With a second index whose leading column `a` is also eq-seekable, sqlite
+    // (and the VM's WHERE planner) still picks iu(a, b), which delivers the
+    // ORDER BY without a sort.
     c.execute("CREATE INDEX iu2 ON u(a, c)").unwrap();
     let p = plan(
         &c,
         "EXPLAIN QUERY PLAN SELECT c FROM u WHERE a=1 ORDER BY b",
     );
-    assert!(
-        p.iter().any(|s| s.contains("USE TEMP B-TREE")),
-        "expected a sort, got {p:?}"
-    );
+    assert_eq!(p, ["SEARCH u USING INDEX iu (a=?)"], "got {p:?}");
     assert_eq!(
         texts(&c, "SELECT c FROM u WHERE a=1 ORDER BY b"),
         ["w", "y", "x"]
