@@ -60,6 +60,10 @@ impl Connection {
             // Name resolution across schemas and the authorizer are not ported.
             return None;
         }
+        if self.ignore_check_constraints && matches!(stmt, Statement::Insert(_)) {
+            // SQLITE_IgnoreChecks is not passed to the code generator.
+            return None;
+        }
         let cookie = self.backend.source().header().schema_cookie;
         let schema = vm::schema::VmSchema::of(&self.schema, cookie).ok()?;
         vm::codegen::sqlite3_prepare(stmt, Rc::clone(&schema)).ok()
@@ -166,7 +170,7 @@ impl Connection {
             return None;
         }
         let explicit = match stmt {
-            Statement::Insert(i) => i.on_conflict_explicit || !i.returning.is_empty(),
+            Statement::Insert(_) => false,
             // UPDATE OR <conflict>: OR FAIL / OR ROLLBACK are honoured through
             // the halting OP_Halt's P2 below (update/delete package).
             Statement::Update(u) => !u.returning.is_empty(),
@@ -194,9 +198,13 @@ impl Connection {
             last_insert_rowid: last,
         };
         let mut exec = VdbeExec::new(&prog);
+        let mut ret_rows: Vec<Vec<Value>> = Vec::new();
         let r = loop {
             match exec.step(&mut env) {
-                Ok(StepResult::Row) => {}
+                // RETURNING rows (insert package).
+                Ok(StepResult::Row) => {
+                    ret_rows.push(exec.result_row().iter().map(mem_to_value).collect());
+                }
                 Ok(StepResult::Done) => break Ok(exec.n_change as usize),
                 Err(e) => {
                     // OP_Halt's P2 (`OE_*`) picks the statement-failure policy.
@@ -209,6 +217,10 @@ impl Connection {
                 }
             }
         };
+        // RETURNING rows are only kept when the statement succeeded.
+        if r.is_ok() && !ret_rows.is_empty() {
+            self.returning_rows.borrow_mut().extend(ret_rows);
+        }
         Some(r)
     }
 }

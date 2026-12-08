@@ -1,25 +1,44 @@
-//! INSERT code generation (insert.c): `sqlite3Insert` for a single-row
-//! `VALUES` list (or `DEFAULT VALUES`) into a rowid table, with
-//! `sqlite3GenerateConstraintChecks` and `sqlite3CompleteInsertion`.
+//! INSERT code generation (insert.c): `sqlite3Insert` with its four
+//! templates (single-row `VALUES` / `DEFAULT VALUES`, the multi-row `VALUES`
+//! co-routine of `sqlite3MultiValues`, the intermediate-table template 4 used
+//! with RETURNING, and the `xferOptimization` transfer of
+//! `INSERT INTO t1 SELECT * FROM t2`), `sqlite3GenerateConstraintChecks`
+//! (NOT NULL with every conflict mode, CHECK constraints, the rowid and
+//! UNIQUE checks with ABORT/FAIL/ROLLBACK/IGNORE/REPLACE and upsert), STRICT
+//! type checks, `sqlite3CompleteInsertion` and `sqlite3OpenTableAndIndices`.
+//! AUTOINCREMENT lives in `autoinc.rs`, RETURNING in `returning.rs`, the
+//! UPSERT helpers in `upsert.rs`.
 //!
-//! Not ported yet (`Unsupported`): `INSERT … SELECT`, multi-row `VALUES`
-//! (SQLite's `sqlite3MultiValues` co-routine), UPSERT, `RETURNING`, explicit
-//! `OR <conflict>` clauses, REPLACE resolution, triggers, foreign keys,
-//! AUTOINCREMENT, CHECK constraints, STRICT tables.
+//! Not ported yet (`Unsupported`): `INSERT … SELECT` that does not take the
+//! transfer optimization (needs `sqlite3Select` with an `SRT_Coroutine`
+//! destination), multi-row `VALUES` that SQLite compiles as a `UNION ALL`
+//! compound (non-constant rows, CAST / COLLATE in the first row), `WITH`,
+//! triggers (the schema refuses tables with triggers), foreign-key actions,
+//! generated columns, partial / expression indexes and WITHOUT ROWID tables
+//! (the VM schema does not model them yet), the `DO UPDATE` arm of an upsert.
 
 use super::Parse;
+use super::autoinc::{auto_inc_begin, auto_inc_step, sqlite3_autoincrement_end};
 use super::build::*;
+use super::delete::{sqlite3_generate_row_delete, sqlite3_generate_row_index_delete};
 use super::expr::*;
 use super::is_rowid_name;
 use super::resolve::{NameContext, sqlite3_resolve_expr_names};
+use super::returning::{Returning, code_returning_trigger};
 use super::tree::*;
+use super::upsert::{
+    Upsert, sqlite3_upsert_analyze_target, sqlite3_upsert_do_update, sqlite3_upsert_next_is_ipk,
+    sqlite3_upsert_of_index,
+};
 use crate::error::{Error, Result};
 use crate::sql::ast;
 use crate::vm::opcodes::*;
+use crate::vm::planner::ONEPASS_OFF;
 use crate::vm::schema::*;
 use crate::vm::vdbe::*;
 use alloc::format;
 use alloc::rc::Rc;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -37,8 +56,21 @@ pub const SQLITE_CONSTRAINT_ROWID: i32 = 19 | (10 << 8);
 pub const P5_ConstraintNotNull: u16 = 1;
 /// `P5_ConstraintUnique`.
 pub const P5_ConstraintUnique: u16 = 2;
+/// `P5_ConstraintCheck`.
+pub const P5_ConstraintCheck: u16 = 3;
 
-/// The table shapes the DML compilers handle.
+/// The INSERT-package state of a [`Parse`] (`Parse.pAinc` / `usesAinc`,
+/// `Parse.bReturning` / `u1.d.pReturning`).
+#[derive(Debug, Default)]
+pub struct InsertParse {
+    /// `pAinc`: one entry per AUTOINCREMENT table written (`usesAinc` is
+    /// `!a_ainc.is_empty()`).
+    pub a_ainc: Vec<super::autoinc::AutoincInfo>,
+    /// `u1.d.pReturning` (`bReturning` is `is_some()`).
+    pub p_returning: Option<Returning>,
+}
+
+/// The table shapes the DELETE/UPDATE compilers handle.
 pub fn check_dml_table(tab: &Table) -> Result<()> {
     if !tab.has_rowid()
         || tab.tab_flags & (TF_STRICT | TF_AUTOINCREMENT | TF_HAS_GENERATED) != 0
@@ -55,6 +87,36 @@ pub fn check_dml_table(tab: &Table) -> Result<()> {
         return Err(Error::Unsupported("vm: DML on internal tables"));
     }
     Ok(())
+}
+
+/// The table shapes [`sqlite3_insert`] handles (STRICT, AUTOINCREMENT and
+/// CHECK constraints are ported; foreign keys only matter with enforcement
+/// on, which the router keeps on the legacy engine).
+fn check_insert_table(tab: &Table) -> Result<()> {
+    if !tab.has_rowid()
+        || tab.tab_flags & TF_HAS_GENERATED != 0
+        || tab
+            .p_index
+            .iter()
+            .any(|i| i.p_part_idx_where.is_some() || i.b_has_expr)
+    {
+        return Err(Error::Unsupported("vm: INSERT table shape not ported"));
+    }
+    if tab.name.len() >= 7 && tab.name[..7].eq_ignore_ascii_case("sqlite_") {
+        return Err(Error::Unsupported("vm: DML on internal tables"));
+    }
+    Ok(())
+}
+
+/// The `OE_*` code of an `OR <conflict>` clause.
+pub fn on_conflict_code(oc: ast::OnConflict) -> u8 {
+    match oc {
+        ast::OnConflict::Rollback => OE_ROLLBACK,
+        ast::OnConflict::Abort => OE_ABORT,
+        ast::OnConflict::Fail => OE_FAIL,
+        ast::OnConflict::Ignore => OE_IGNORE,
+        ast::OnConflict::Replace => OE_REPLACE,
+    }
 }
 
 /// `sqlite3HaltConstraint`.
@@ -74,7 +136,7 @@ pub fn sqlite3_halt_constraint(p: &mut Parse, err_code: i32, on_error: u8, msg: 
 
 /// `sqlite3UniqueConstraint`.
 pub fn sqlite3_unique_constraint(p: &mut Parse, on_error: u8, tab: &Table, idx: &Index) {
-    let mut msg = alloc::string::String::new();
+    let mut msg = String::new();
     for j in 0..idx.n_key_col as usize {
         if j > 0 {
             msg.push_str(", ");
@@ -104,9 +166,36 @@ pub fn sqlite3_rowid_constraint(p: &mut Parse, on_error: u8, tab: &Table) {
     sqlite3_halt_constraint(p, rc, on_error, &msg, P5_ConstraintUnique);
 }
 
+/// `pTab->nNVCol`: the number of non-virtual columns.
+fn n_nv_col(tab: &Table) -> i32 {
+    tab.a_col
+        .iter()
+        .filter(|c| c.col_flags & COLFLAG_VIRTUAL == 0)
+        .count() as i32
+}
+
 /// `sqlite3TableAffinity`: `i_reg == 0` sets the P4 of the preceding
-/// `OP_MakeRecord`.
-pub fn sqlite3_table_affinity(p: &mut Parse, tab: &Table, i_reg: i32) {
+/// `OP_MakeRecord` (or, for a STRICT table, inserts an `OP_TypeCheck`
+/// before it).
+pub fn sqlite3_table_affinity(p: &mut Parse, tab: &Rc<Table>, i_reg: i32) {
+    if tab.tab_flags & TF_STRICT != 0 {
+        p.may_abort();
+        if i_reg == 0 {
+            // Turn the previous OP_MakeRecord into an OP_TypeCheck and
+            // re-add the OP_MakeRecord after it.
+            p.v.append_p4(P4::Table(tab.clone()));
+            let prev = p.v.get_last_op();
+            prev.opcode = OP_TypeCheck;
+            let p3 = prev.p3;
+            prev.p3 = 0;
+            let (p1, p2) = (prev.p1, prev.p2);
+            p.v.add_op3(OP_MakeRecord, p1, p2, p3);
+        } else {
+            p.v.add_op2(OP_TypeCheck, i_reg, n_nv_col(tab));
+            p.v.append_p4(P4::Table(tab.clone()));
+        }
+        return;
+    }
     let z = sqlite3_table_affinity_str(tab);
     if z.is_empty() {
         return;
@@ -157,14 +246,14 @@ pub fn sqlite3_open_table_and_indices(
     Ok((n, i_data_cur, i_idx_cur))
 }
 
-/// `sqlite3GenerateConstraintChecks` for the ported subset (no REPLACE, no
-/// upsert, no CHECK, no triggers). `a_reg_idx[i] == 0` skips index `i`;
+/// `sqlite3GenerateConstraintChecks` without upsert, for callers that do
+/// not need `*pbMayReplace` (UPDATE). `a_reg_idx[i] == 0` skips index `i`;
 /// `a_reg_idx[nIdx]` receives the table record. `ai_chng` (UPDATE) marks
 /// unchanged columns with a negative entry.
 #[allow(clippy::too_many_arguments)]
 pub fn sqlite3_generate_constraint_checks(
     p: &mut Parse,
-    tab: &Table,
+    tab: &Rc<Table>,
     a_reg_idx: &[i32],
     i_data_cur: i32,
     i_idx_cur: i32,
@@ -175,48 +264,281 @@ pub fn sqlite3_generate_constraint_checks(
     ignore_dest: i32,
     ai_chng: Option<&[i32]>,
 ) -> Result<()> {
-    let is_update = reg_old_data != 0;
-    let mut b_affinity_done = false;
-    // NOT NULL constraints.
-    for (i, col) in tab.a_col.iter().enumerate() {
-        let mut on_error = col.not_null;
-        if on_error == OE_NONE || i as i16 == tab.i_pkey {
-            continue;
-        }
-        if let Some(ch) = ai_chng
-            && ch[i] < 0
-        {
-            continue;
-        }
-        if override_error != OE_DEFAULT {
-            on_error = override_error;
-        } else if on_error == OE_DEFAULT {
-            on_error = OE_ABORT;
-        }
-        let i_reg = i as i32 + reg_new_data + 1;
-        match on_error {
-            OE_ABORT | OE_ROLLBACK | OE_FAIL => {
-                if on_error == OE_ABORT {
-                    p.may_abort();
+    let mut may_replace = false;
+    sqlite3_generate_constraint_checks_full(
+        p,
+        tab,
+        a_reg_idx,
+        i_data_cur,
+        i_idx_cur,
+        reg_new_data,
+        reg_old_data,
+        pk_chng,
+        override_error,
+        ignore_dest,
+        &mut may_replace,
+        ai_chng,
+        None,
+    )
+}
+
+/// `sqlite3ExprReferencesUpdatedColumn`: whether `e` uses a column changed
+/// by the UPDATE (`ai_chng[i] >= 0`), or the rowid when `chng_rowid`.
+pub fn sqlite3_expr_references_updated_column(e: &Expr, ai_chng: &[i32], chng_rowid: bool) -> bool {
+    fn walk(e: &Expr, ai_chng: &[i32], code: &mut u8) {
+        if e.op == TK_COLUMN {
+            if e.i_column >= 0 {
+                if ai_chng[e.i_column as usize] >= 0 {
+                    *code |= 1;
                 }
-                p.v.add_op3(
-                    OP_HaltIfNull,
-                    SQLITE_CONSTRAINT_NOTNULL,
-                    on_error as i32,
-                    i_reg,
-                );
-                p.v.append_p4(P4::Dynamic(
-                    format!("{}.{}", tab.name, col.name).into_bytes(),
-                ));
-                p.v.change_p5(P5_ConstraintNotNull);
+            } else {
+                *code |= 2;
             }
-            OE_IGNORE => {
-                p.v.add_op2(OP_IsNull, i_reg, ignore_dest);
+        }
+        if let Some(l) = &e.p_left {
+            walk(l, ai_chng, code);
+        }
+        if let Some(r) = &e.p_right {
+            walk(r, ai_chng, code);
+        }
+        if let Some(list) = &e.x_list {
+            for it in &list.a {
+                walk(&it.p_expr, ai_chng, code);
             }
-            _ => return Err(Error::Unsupported("vm: NOT NULL ON CONFLICT REPLACE")),
         }
     }
-    // The rowid uniqueness check.
+    let mut code = 0u8;
+    walk(e, ai_chng, &mut code);
+    if !chng_rowid {
+        code &= !2;
+    }
+    code != 0
+}
+
+/// A CHECK constraint of `tab`, resolved against the table itself
+/// (`sqlite3ResolveSelfReference` with `NC_IsCheck`: the table's cursor is
+/// -1, so columns are read through `Parse.iSelfTab`).
+pub fn resolve_check_expr(p: &mut Parse, tab: &Rc<Table>, i: usize) -> Result<Expr> {
+    let n_var = p.vars.n_var;
+    let mut e = expr_from_ast(&tab.checks[i], &mut p.vars)?;
+    if p.vars.n_var != n_var {
+        return Err(Error::Unsupported("vm: parameters in CHECK"));
+    }
+    let mut src = SrcList {
+        a: vec![SrcItem {
+            z_name: tab.name.clone(),
+            p_tab: Some(tab.clone()),
+            i_cursor: -1,
+            ..SrcItem::default()
+        }],
+    };
+    let mut nc = NameContext {
+        p_src_list: Some(&mut src),
+        nc_flags: 0,
+    };
+    sqlite3_resolve_expr_names(p, &mut nc, &mut e)?;
+    if e.has(EP_Subquery) {
+        return Err(Error::Unsupported("vm: subqueries in CHECK"));
+    }
+    Ok(e)
+}
+
+/// `sqlite3GenerateConstraintChecks` (insert.c). See the C comment for the
+/// meaning of every argument; `pb_may_replace` receives `seenReplace`.
+///
+/// The "replace triggers" recheck (`regTrigCnt`) only exists with DELETE
+/// triggers or foreign-key enforcement, neither of which reaches the VM.
+#[allow(clippy::too_many_arguments)]
+pub fn sqlite3_generate_constraint_checks_full(
+    p: &mut Parse,
+    tab: &Rc<Table>,
+    a_reg_idx: &[i32],
+    i_data_cur: i32,
+    i_idx_cur: i32,
+    reg_new_data: i32,
+    reg_old_data: i32,
+    pk_chng: bool,
+    mut override_error: u8,
+    ignore_dest: i32,
+    pb_may_replace: &mut bool,
+    ai_chng: Option<&[i32]>,
+    mut p_upsert: Option<&mut [Upsert]>,
+) -> Result<()> {
+    if !tab.has_rowid() {
+        return Err(Error::Unsupported("vm: WITHOUT ROWID constraint checks"));
+    }
+    let is_update = reg_old_data != 0;
+    let n_col = tab.n_col() as usize;
+    let mut b_affinity_done = false;
+    let mut seen_replace = false;
+    let mut upsert_ipk_return = 0;
+    let mut upsert_ipk_delay = 0;
+    let mut ipk_top = 0;
+    let mut ipk_bottom = 0;
+    // The ON CONFLICT clause that applies to the current constraint
+    // (`pUpsertClause`), as an index into the upsert list.
+    let mut p_upsert_clause: Option<usize> = None;
+
+    // Test all NOT NULL constraints.
+    if tab.a_col.iter().any(|c| c.not_null != OE_NONE) {
+        let mut b2nd_pass = false;
+        let mut n_seen_replace = 0;
+        let n_generated = 0;
+        loop {
+            for i in 0..n_col {
+                let col = &tab.a_col[i];
+                let mut on_error = col.not_null;
+                if on_error == OE_NONE {
+                    continue;
+                }
+                if i as i16 == tab.i_pkey {
+                    continue;
+                }
+                if let Some(ch) = ai_chng
+                    && ch[i] < 0
+                {
+                    continue;
+                }
+                if override_error != OE_DEFAULT {
+                    on_error = override_error;
+                } else if on_error == OE_DEFAULT {
+                    on_error = OE_ABORT;
+                }
+                if on_error == OE_REPLACE {
+                    if b2nd_pass || col.default.is_none() {
+                        on_error = OE_ABORT;
+                    }
+                } else if b2nd_pass {
+                    continue;
+                }
+                let i_reg = i as i32 + reg_new_data + 1;
+                match on_error {
+                    OE_REPLACE => {
+                        let addr1 = p.v.add_op1(OP_NotNull, i_reg);
+                        n_seen_replace += 1;
+                        let d = sqlite3_column_expr(p, tab, i)?;
+                        match d {
+                            Some(d) => sqlite3_expr_code_copy(p, &d, i_reg)?,
+                            None => {
+                                p.v.add_op2(OP_Null, 0, i_reg);
+                            }
+                        }
+                        p.v.jump_here(addr1);
+                    }
+                    OE_ABORT | OE_ROLLBACK | OE_FAIL => {
+                        if on_error == OE_ABORT {
+                            p.may_abort();
+                        }
+                        let col = &tab.a_col[i];
+                        p.v.add_op3(
+                            OP_HaltIfNull,
+                            SQLITE_CONSTRAINT_NOTNULL,
+                            on_error as i32,
+                            i_reg,
+                        );
+                        p.v.append_p4(P4::Dynamic(
+                            format!("{}.{}", tab.name, col.name).into_bytes(),
+                        ));
+                        p.v.change_p5(P5_ConstraintNotNull);
+                    }
+                    _ => {
+                        p.v.add_op2(OP_IsNull, i_reg, ignore_dest);
+                    }
+                }
+            }
+            if n_generated == 0 && n_seen_replace == 0 {
+                break;
+            }
+            if b2nd_pass {
+                break;
+            }
+            b2nd_pass = true;
+        }
+    }
+
+    // Test all CHECK constraints.
+    if !tab.checks.is_empty() {
+        p.i_self_tab = -(reg_new_data + 1);
+        let mut on_error = if override_error != OE_DEFAULT {
+            override_error
+        } else {
+            OE_ABORT
+        };
+        for i in 0..tab.checks.len() {
+            let e = resolve_check_expr(p, tab, i)?;
+            if let Some(ch) = ai_chng
+                && !sqlite3_expr_references_updated_column(&e, ch, pk_chng)
+            {
+                continue;
+            }
+            if !b_affinity_done {
+                sqlite3_table_affinity(p, tab, reg_new_data + 1);
+                b_affinity_done = true;
+            }
+            let all_ok = p.make_label();
+            sqlite3_expr_if_true(p, &e, all_ok, SQLITE_JUMPIFNULL)?;
+            if on_error == OE_IGNORE {
+                p.v.goto(ignore_dest);
+            } else {
+                let z_name = tab.check_names.get(i).cloned().unwrap_or_default();
+                if on_error == OE_REPLACE {
+                    on_error = OE_ABORT;
+                }
+                sqlite3_halt_constraint(
+                    p,
+                    SQLITE_CONSTRAINT_CHECK,
+                    on_error,
+                    &z_name,
+                    P5_ConstraintCheck,
+                );
+            }
+            p.resolve_label(all_ok);
+        }
+        p.i_self_tab = 0;
+    }
+
+    // The order in which the UNIQUE indexes are visited (`sIdxIter`):
+    // `(index, ix)` pairs.
+    let mut idx_iter: Vec<usize> = (0..tab.p_index.len()).collect();
+    if let Some(ups) = p_upsert.as_deref() {
+        if ups[0].p_upsert_target.is_none() {
+            // A single ON CONFLICT clause without a conflict target.
+            if !ups[0].is_do_update {
+                // DO NOTHING: every uniqueness resolution becomes IGNORE.
+                override_error = OE_IGNORE;
+                p_upsert = None;
+            } else {
+                override_error = OE_UPDATE;
+            }
+        } else if !tab.p_index.is_empty() {
+            // Visit the indexes named by ON CONFLICT clauses first, in
+            // clause order.
+            let n_idx = tab.p_index.len();
+            let mut b_used = vec![false; n_idx];
+            idx_iter.clear();
+            for term in ups {
+                if term.p_upsert_target.is_none() {
+                    break;
+                }
+                let Some(jj) = term.p_upsert_idx else {
+                    continue; // ON CONFLICT for the IPK
+                };
+                if b_used[jj] {
+                    continue;
+                }
+                b_used[jj] = true;
+                idx_iter.push(jj);
+            }
+            for (jj, used) in b_used.iter().enumerate() {
+                if !used {
+                    idx_iter.push(jj);
+                }
+            }
+        }
+    }
+
+    // If the rowid is changing, make sure the new rowid does not already
+    // exist in the table.
     if pk_chng {
         let addr_rowid_ok = p.make_label();
         let mut on_error = tab.key_conf;
@@ -224,6 +546,34 @@ pub fn sqlite3_generate_constraint_checks(
             on_error = override_error;
         } else if on_error == OE_DEFAULT {
             on_error = OE_ABORT;
+        }
+        if let Some(ups) = p_upsert.as_deref() {
+            p_upsert_clause = sqlite3_upsert_of_index(ups, None);
+            if let Some(c) = p_upsert_clause {
+                if !ups[c].is_do_update {
+                    on_error = OE_IGNORE;
+                } else {
+                    on_error = OE_UPDATE;
+                    if !b_affinity_done {
+                        sqlite3_table_affinity(p, tab, reg_new_data + 1);
+                        b_affinity_done = true;
+                    }
+                }
+            }
+            if p_upsert_clause != Some(0) {
+                // The first ON CONFLICT clause targets something other than
+                // the IPK: jump ahead to it and come back here afterwards.
+                upsert_ipk_delay = p.v.add_op0(OP_Goto);
+            }
+        }
+        if on_error == OE_REPLACE && on_error != override_error && !tab.p_index.is_empty() {
+            if upsert_ipk_delay != 0 {
+                ipk_top = upsert_ipk_delay + 1;
+                upsert_ipk_delay = 0;
+            } else {
+                ipk_top = p.v.add_op0(OP_Goto) + 1;
+            }
+            p.v.comment("defer IPK REPLACE until last");
         }
         if is_update {
             p.v.add_op3(OP_Eq, reg_new_data, addr_rowid_ok, reg_old_data);
@@ -233,21 +583,46 @@ pub fn sqlite3_generate_constraint_checks(
         p.v.add_op3(OP_NotExists, i_data_cur, addr_rowid_ok, reg_new_data);
         match on_error {
             OE_ROLLBACK | OE_ABORT | OE_FAIL => sqlite3_rowid_constraint(p, on_error, tab),
-            OE_IGNORE => {
+            OE_REPLACE => {
+                // No replace triggers: let the coming OP_Insert overwrite the
+                // row; the OP_Delete only fires the pre-update hook.
+                p.v.add_op2(OP_Delete, i_data_cur, OPFLAG_ISNOOP as i32);
+                p.v.append_p4(P4::Table(tab.clone()));
+                if !tab.p_index.is_empty() {
+                    p.multi_write();
+                    sqlite3_generate_row_index_delete(p, tab, i_data_cur, i_idx_cur, None, -1)?;
+                }
+                seen_replace = true;
+            }
+            OE_UPDATE | OE_IGNORE => {
+                if on_error == OE_UPDATE {
+                    let ups = p_upsert.as_deref_mut().expect("upsert");
+                    sqlite3_upsert_do_update(p, ups, tab, None, i_data_cur)?;
+                }
                 p.v.goto(ignore_dest);
             }
-            OE_REPLACE => return Err(Error::Unsupported("vm: REPLACE conflict resolution")),
             _ => sqlite3_rowid_constraint(p, OE_ABORT, tab),
         }
         p.resolve_label(addr_rowid_ok);
+        if ipk_top != 0 {
+            ipk_bottom = p.v.add_op0(OP_Goto);
+            p.v.jump_here(ipk_top - 1);
+        } else if p_upsert.is_some() && p_upsert_clause != Some(0) {
+            upsert_ipk_return = p.v.add_op0(OP_Goto);
+        }
     }
-    // UNIQUE and index constraints.
-    let mut ix = 0usize;
-    while ix < tab.p_index.len() {
+
+    // Test all UNIQUE constraints, computing the new index records as we go.
+    for &ix in &idx_iter {
         let idx = tab.p_index[ix].clone();
         if a_reg_idx[ix] == 0 {
-            ix += 1;
             continue;
+        }
+        if let Some(ups) = p_upsert.as_deref() {
+            p_upsert_clause = sqlite3_upsert_of_index(ups, Some(ix));
+            if upsert_ipk_delay != 0 && p_upsert_clause == Some(0) {
+                p.v.jump_here(upsert_ipk_delay);
+            }
         }
         let addr_unique_ok = p.make_label();
         if !b_affinity_done {
@@ -256,25 +631,26 @@ pub fn sqlite3_generate_constraint_checks(
         }
         p.v.noop_comment(format!("prep index {}", idx.name));
         let i_this_cur = i_idx_cur + ix as i32;
+        if idx.p_part_idx_where.is_some() || idx.b_has_expr {
+            return Err(Error::Unsupported("vm: partial / expression indexes"));
+        }
         let reg_idx = a_reg_idx[ix] + 1;
         for (i, &i_field) in idx.ai_column.iter().enumerate().take(idx.n_column as usize) {
-            if i_field == -1 || i_field == tab.i_pkey {
+            if i_field == XN_ROWID || i_field == tab.i_pkey {
                 p.v.add_op2(OP_IntCopy, reg_new_data, reg_idx + i as i32);
                 p.v.comment("rowid");
-            } else if i_field >= 0 {
+            } else {
                 let x = i_field as i32 + reg_new_data + 1;
                 p.v.add_op2(OP_SCopy, x, reg_idx + i as i32);
                 p.v.comment(tab.a_col[i_field as usize].name.clone());
-            } else {
-                return Err(Error::Unsupported("vm: expression indexes"));
             }
         }
         p.v.add_op3(OP_MakeRecord, reg_idx, idx.n_column as i32, a_reg_idx[ix]);
         p.v.comment(format!("for {}", idx.name));
+
         let mut on_error = idx.on_error;
         if on_error == OE_NONE {
             p.resolve_label(addr_unique_ok);
-            ix += 1;
             continue;
         }
         if override_error != OE_DEFAULT {
@@ -282,6 +658,14 @@ pub fn sqlite3_generate_constraint_checks(
         } else if on_error == OE_DEFAULT {
             on_error = OE_ABORT;
         }
+        if let (Some(c), Some(ups)) = (p_upsert_clause, p_upsert.as_deref()) {
+            on_error = if ups[c].is_do_update {
+                OE_UPDATE
+            } else {
+                OE_IGNORE
+            };
+        }
+
         p.v.add_op4_int(
             OP_NoConflict,
             i_this_cur,
@@ -289,7 +673,8 @@ pub fn sqlite3_generate_constraint_checks(
             reg_idx,
             idx.n_key_col as i32,
         );
-        let reg_r = p.get_temp_range(1);
+        let n_pk_field = 1;
+        let reg_r = p.get_temp_range(n_pk_field);
         if is_update || on_error == OE_REPLACE {
             p.v.add_op2(OP_IdxRowid, i_this_cur, reg_r);
             if is_update {
@@ -299,20 +684,54 @@ pub fn sqlite3_generate_constraint_checks(
         }
         match on_error {
             OE_ROLLBACK | OE_ABORT | OE_FAIL => sqlite3_unique_constraint(p, on_error, tab, &idx),
-            OE_IGNORE => {
+            OE_UPDATE | OE_IGNORE => {
+                if on_error == OE_UPDATE {
+                    let ups = p_upsert.as_deref_mut().expect("upsert");
+                    sqlite3_upsert_do_update(p, ups, tab, Some(ix), i_idx_cur + ix as i32)?;
+                }
                 p.v.goto(ignore_dest);
             }
-            _ => return Err(Error::Unsupported("vm: REPLACE conflict resolution")),
+            _ => {
+                sqlite3_generate_row_delete(
+                    p,
+                    tab,
+                    i_data_cur,
+                    i_idx_cur,
+                    reg_r,
+                    n_pk_field,
+                    false,
+                    ONEPASS_OFF,
+                    i_this_cur,
+                )?;
+                seen_replace = true;
+            }
         }
         p.resolve_label(addr_unique_ok);
-        p.release_temp_range(reg_r, 1);
-        ix += 1;
+        p.release_temp_range(reg_r, n_pk_field);
+        if let (Some(c), Some(ups)) = (p_upsert_clause, p_upsert.as_deref())
+            && upsert_ipk_return != 0
+            && sqlite3_upsert_next_is_ipk(ups, c)
+        {
+            p.v.goto(upsert_ipk_delay + 1);
+            p.v.jump_here(upsert_ipk_return);
+            upsert_ipk_return = 0;
+        }
     }
+
+    // If the IPK constraint is a REPLACE, run it last.
+    if ipk_top != 0 {
+        p.v.goto(ipk_top);
+        p.v.comment("Do IPK REPLACE");
+        p.v.jump_here(ipk_bottom);
+    }
+
+    // Generate the table record.
     let reg_rec = a_reg_idx[tab.p_index.len()];
-    p.v.add_op3(OP_MakeRecord, reg_new_data + 1, tab.n_col(), reg_rec);
+    p.v.add_op3(OP_MakeRecord, reg_new_data + 1, n_nv_col(tab), reg_rec);
     if !b_affinity_done {
         sqlite3_table_affinity(p, tab, 0);
     }
+    *pb_may_replace = seen_replace;
     Ok(())
 }
 
@@ -332,6 +751,10 @@ pub fn sqlite3_complete_insertion(
     let mut i = 0;
     for idx in &tab.p_index {
         if a_reg_idx[i] != 0 {
+            if idx.p_part_idx_where.is_some() || (update_flags != 0 && idx.b_has_expr) {
+                let addr = p.v.current_addr() + 2;
+                p.v.add_op2(OP_IsNull, a_reg_idx[i], addr);
+            }
             let pik_flags = if use_seek_result {
                 OPFLAG_USESEEKRESULT
             } else {
@@ -397,43 +820,222 @@ fn code_factorable_opt(p: &mut Parse, e: Option<&Expr>, target: i32) -> Result<(
     }
 }
 
+/// `sqlite3ExprListIsConstant` on a not-yet-resolved row of a multi-row
+/// `VALUES` (`exprNodeIsConstant` with `eCode == 1`). Function calls are
+/// treated as non-constant (their `SQLITE_FUNC_CONSTANT` flag is not
+/// consulted), which only makes the caller decline.
+fn expr_is_constant_unresolved(e: &Expr) -> bool {
+    match e.op {
+        TK_FUNCTION | TK_AGG_FUNCTION | TK_ID | TK_COLUMN | TK_AGG_COLUMN | TK_IF_NULL_ROW
+        | TK_REGISTER | TK_RAISE | TK_SELECT | TK_EXISTS => return false,
+        _ => {}
+    }
+    if e.has(EP_xIsSelect | EP_Subquery) {
+        return false;
+    }
+    if let Some(l) = &e.p_left
+        && !expr_is_constant_unresolved(l)
+    {
+        return false;
+    }
+    if let Some(r) = &e.p_right
+        && !expr_is_constant_unresolved(r)
+    {
+        return false;
+    }
+    if let Some(list) = &e.x_list {
+        return list
+            .a
+            .iter()
+            .all(|it| expr_is_constant_unresolved(&it.p_expr));
+    }
+    true
+}
+
+/// The co-routine of a multi-row `VALUES` clause (`sqlite3MultiValues` /
+/// `sqlite3MultiValuesEnd`), coded while the statement is parsed.
+struct MultiValues {
+    /// `pSubq->regReturn`.
+    reg_return: i32,
+    /// `pSubq->regResult`.
+    reg_result: i32,
+    /// Number of values per row.
+    n_expr: usize,
+}
+
+/// `sqlite3MultiValues` for every row after the first, then
+/// `sqlite3MultiValuesEnd`. Returns `Unsupported` where SQLite builds a
+/// `UNION ALL` compound instead of the co-routine.
+fn code_multi_values(p: &mut Parse, rows: &[Vec<ast::Expr>]) -> Result<MultiValues> {
+    let mut first: Vec<Expr> = Vec::with_capacity(rows[0].len());
+    for e in &rows[0] {
+        first.push(expr_from_ast(e, &mut p.vars)?);
+    }
+    let n_expr = first.len();
+    let mut mv: Option<MultiValues> = None;
+    let mut addr_fill_sub = 0;
+    for row in &rows[1..] {
+        let mut r: Vec<Expr> = Vec::with_capacity(row.len());
+        for e in row {
+            r.push(expr_from_ast(e, &mut p.vars)?);
+        }
+        // Conditions (c)..(e) of sqlite3MultiValues.
+        let row_const = r.iter().all(expr_is_constant_unresolved);
+        let row_coll = r.iter().any(|e| e.has(EP_Collate));
+        let first_bad = mv.is_none()
+            && (!first
+                .iter()
+                .all(|e| expr_is_constant_unresolved(e) && sqlite3_expr_affinity(e) == 0)
+                || first.iter().any(|e| e.has(EP_Collate)));
+        if !row_const || row_coll || first_bad {
+            return Err(Error::Unsupported("vm: VALUES as a UNION ALL compound"));
+        }
+        if mv.is_none() {
+            // Start the co-routine and code the first row into it
+            // (`sqlite3Select` of the first row with SRT_Coroutine).
+            addr_fill_sub = p.v.current_addr() + 1;
+            let reg_return = p.alloc_mem();
+            p.v.add_op3(OP_InitCoroutine, reg_return, 0, addr_fill_sub);
+            let i_sdst = p.n_mem + 3;
+            p.n_mem += 2 + n_expr as i32;
+            // sqlite3SelectPrep: resolve the first row (no FROM clause).
+            let mut list = ExprList::default();
+            for mut e in first.drain(..) {
+                let mut nc = NameContext {
+                    p_src_list: None,
+                    nc_flags: 0,
+                };
+                sqlite3_resolve_expr_names(p, &mut nc, &mut e)?;
+                list.append(e);
+            }
+            // selectInnerLoop with SRT_Coroutine.
+            let n_result_col = list.n_expr();
+            if i_sdst + n_result_col > p.n_mem {
+                p.n_mem += n_result_col;
+            }
+            sqlite3_expr_code_expr_list(p, &list, i_sdst, 0, SQLITE_ECEL_DUP)?;
+            p.v.add_op1(OP_Yield, reg_return);
+            mv = Some(MultiValues {
+                reg_return,
+                reg_result: i_sdst,
+                n_expr,
+            });
+        }
+        let m = mv.as_ref().expect("co-routine");
+        if r.len() != m.n_expr {
+            return Err(Error::Error(
+                "all VALUES must have the same number of terms".to_string(),
+            ));
+        }
+        let mut list = ExprList::default();
+        for e in r {
+            list.append(e);
+        }
+        sqlite3_expr_code_expr_list(p, &list, m.reg_result, 0, 0)?;
+        p.v.add_op1(OP_Yield, m.reg_return);
+    }
+    let m = mv.expect("at least two rows");
+    // sqlite3MultiValuesEnd
+    p.end_coroutine(m.reg_return);
+    p.v.jump_here(addr_fill_sub - 1);
+    Ok(m)
+}
+
+/// Where the rows of an INSERT come from, after the parse-time actions.
+enum InsertData {
+    /// A single-row `VALUES` list (`pList`), or `DEFAULT VALUES` (`None`).
+    List(Option<Vec<Expr>>),
+    /// The multi-row `VALUES` co-routine.
+    Multi(MultiValues),
+    /// `INSERT … SELECT`.
+    Select,
+}
+
 /// `sqlite3Insert`.
 pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
-    if !s.ctes.is_empty()
-        || !s.upsert.is_empty()
-        || !s.returning.is_empty()
-        || s.on_conflict_explicit
-    {
-        return Err(Error::Unsupported("vm: INSERT clause not ported"));
+    if !s.ctes.is_empty() {
+        return Err(Error::Unsupported("vm: WITH on INSERT"));
     }
-    let mut p_list: Option<Vec<Expr>> = match &s.source {
+    // The parse.y actions, in source order (variable numbering follows it).
+    let on_error = if s.on_conflict_explicit {
+        on_conflict_code(s.on_conflict)
+    } else {
+        OE_DEFAULT
+    };
+    let mut data = match &s.source {
         ast::InsertSource::Values(rows) if rows.len() == 1 => {
             let mut v = Vec::new();
             for e in &rows[0] {
                 v.push(expr_from_ast(e, &mut p.vars)?);
             }
-            Some(v)
+            InsertData::List(Some(v))
         }
-        ast::InsertSource::DefaultValues => None,
-        _ => return Err(Error::Unsupported("vm: INSERT source not ported")),
+        ast::InsertSource::Values(rows) if rows.len() > 1 => {
+            InsertData::Multi(code_multi_values(p, rows)?)
+        }
+        ast::InsertSource::Values(_) => {
+            return Err(Error::Unsupported("vm: empty VALUES"));
+        }
+        ast::InsertSource::DefaultValues => InsertData::List(None),
+        ast::InsertSource::Select(sel) => {
+            if sel.values_rows > 0 {
+                return Err(Error::Unsupported("vm: INSERT … SELECT of VALUES"));
+            }
+            InsertData::Select
+        }
     };
+    let mut upserts = super::upsert::upserts_from_ast(p, &s.upsert)?;
+    if !s.returning.is_empty() {
+        super::returning::sqlite3_add_returning(p, &s.returning)?;
+    }
+
     let src = sqlite3_src_list_single(p, &s.table, s.schema.as_deref(), None, None)?;
     // sqlite3SrcListLookup allocates no cursor for INSERT; undo it.
     p.n_tab = 0;
-    let tab = src.a[0].p_tab.clone().expect("table");
-    check_dml_table(&tab)?;
-    let on_error = OE_DEFAULT;
+    let mut tab_list = src;
+    let tab = tab_list.a[0].p_tab.clone().expect("table");
+    check_insert_table(&tab)?;
+    // sqlite3TriggersExist: only the RETURNING trigger can exist here.
+    let has_trigger = p.ins.p_returning.is_some();
     p.v.b_is_reader = false;
-    p.begin_write_operation(false, 0);
+    let has_select = !matches!(data, InsertData::List(_));
+    p.begin_write_operation(has_select || has_trigger, 0);
 
-    let reg_ins = p.n_mem + 1;
-    let reg_rowid = reg_ins;
+    // The transfer optimization (template 2).
+    if s.columns.is_empty()
+        && let ast::InsertSource::Select(sel) = &s.source
+        && !has_trigger
+    {
+        if xfer_optimization(p, &tab, sel, on_error)? {
+            if !upserts.is_empty() {
+                return Err(Error::Unsupported("vm: upsert with the xfer optimization"));
+            }
+            sqlite3_autoincrement_end(p);
+            return Ok(());
+        }
+        return Err(Error::Unsupported(
+            "vm: INSERT … SELECT (needs sqlite3Select into a co-routine)",
+        ));
+    }
+    if matches!(data, InsertData::Select) {
+        return Err(Error::Unsupported(
+            "vm: INSERT … SELECT (needs sqlite3Select into a co-routine)",
+        ));
+    }
+
+    // AUTOINCREMENT: the sequence counter register.
+    let reg_autoinc = auto_inc_begin(p, &tab)?;
+
+    // Registers for the rowid and the values of the new row.
+    let mut reg_ins = p.n_mem + 1;
+    let mut reg_rowid = reg_ins;
     p.n_mem += tab.n_col() + 1;
-    let reg_data = reg_rowid + 1;
+    let mut reg_data = reg_rowid + 1;
 
+    let n_col = tab.n_col() as usize;
     let mut ipk_column: i32 = -1;
     let mut a_tab_col_map: Vec<i32> = Vec::new();
-    let n_col = tab.n_col() as usize;
+    let mut b_id_list_in_order = true;
     if !s.columns.is_empty() {
         a_tab_col_map = vec![0; n_col];
         for (i, name) in s.columns.iter().enumerate() {
@@ -442,6 +1044,9 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
                     if a_tab_col_map[j] == 0 {
                         a_tab_col_map[j] = i as i32 + 1;
                     }
+                    if i != j {
+                        b_id_list_in_order = false;
+                    }
                     if j as i16 == tab.i_pkey {
                         ipk_column = i as i32;
                     }
@@ -449,6 +1054,7 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
                 None => {
                     if is_rowid_name(name) {
                         ipk_column = i as i32;
+                        b_id_list_in_order = false;
                     } else {
                         return Err(Error::Error(format!(
                             "table {} has no column named {}",
@@ -459,22 +1065,61 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             }
         }
     }
-    // Resolve the VALUES expressions (no table context).
-    let n_column = match &mut p_list {
-        Some(list) => {
-            let mut nc = NameContext {
-                p_src_list: None,
-                nc_flags: 0,
-            };
-            for e in list.iter_mut() {
-                sqlite3_resolve_expr_names(p, &mut nc, e)?;
-                if e.has(EP_HasFunc | EP_Subquery) {
-                    return Err(Error::Unsupported("vm: functions / subqueries"));
-                }
+
+    // Figure out how many columns of data are supplied.
+    let mut src_tab = -1;
+    let mut use_temp_table = false;
+    let mut reg_from_select = 0;
+    let mut i_sd_parm = 0;
+    let n_column: usize = match &mut data {
+        InsertData::Multi(m) => {
+            i_sd_parm = m.reg_return;
+            reg_from_select = m.reg_result;
+            let n = m.n_expr;
+            if b_id_list_in_order && n == n_col {
+                reg_data = reg_from_select;
+                reg_rowid = reg_data - 1;
+                reg_ins = reg_rowid;
             }
-            list.len()
+            // readsTable() is false: the VALUES rows are constants.
+            if has_trigger {
+                use_temp_table = true;
+            }
+            if use_temp_table {
+                // Template 4: copy the co-routine's rows into a temp table.
+                src_tab = p.n_tab;
+                p.n_tab += 1;
+                let reg_rec = p.get_temp_reg();
+                let reg_temp_rowid = p.get_temp_reg();
+                p.v.add_op2(OP_OpenEphemeral, src_tab, n as i32);
+                let addr_l = p.v.add_op1(OP_Yield, i_sd_parm);
+                p.v.add_op3(OP_MakeRecord, reg_from_select, n as i32, reg_rec);
+                p.v.add_op2(OP_NewRowid, src_tab, reg_temp_rowid);
+                p.v.add_op3(OP_Insert, src_tab, reg_rec, reg_temp_rowid);
+                p.v.goto(addr_l);
+                p.v.jump_here(addr_l);
+                p.release_temp_reg(reg_rec);
+                p.release_temp_reg(reg_temp_rowid);
+            }
+            n
         }
-        None => 0,
+        InsertData::List(list) => match list {
+            Some(list) => {
+                let mut nc = NameContext {
+                    p_src_list: None,
+                    nc_flags: 0,
+                };
+                for e in list.iter_mut() {
+                    sqlite3_resolve_expr_names(p, &mut nc, e)?;
+                    if e.has(EP_HasFunc | EP_Subquery) {
+                        return Err(Error::Unsupported("vm: functions / subqueries"));
+                    }
+                }
+                list.len()
+            }
+            None => 0,
+        },
+        InsertData::Select => unreachable!("handled above"),
     };
     if s.columns.is_empty() && n_column > 0 {
         ipk_column = tab.i_pkey as i32;
@@ -493,6 +1138,7 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         )));
     }
 
+    // Open the table and all its indexes.
     let (n_idx, i_data_cur, i_idx_cur) =
         sqlite3_open_table_and_indices(p, &tab, OP_OpenWrite, 0, -1, None)?;
     let mut a_reg_idx = Vec::with_capacity(n_idx as usize + 1);
@@ -504,7 +1150,35 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
     p.n_mem += 1;
     a_reg_idx.push(p.n_mem);
 
-    // Compute the new row's column values.
+    // UPSERT: analyze the conflict targets.
+    if !upserts.is_empty() {
+        tab_list.a[0].i_cursor = i_data_cur;
+        for u in upserts.iter_mut() {
+            u.reg_data = reg_data;
+            u.i_data_cur = i_data_cur;
+            u.i_idx_cur = i_idx_cur;
+        }
+        sqlite3_upsert_analyze_target(p, &mut tab_list, &mut upserts)?;
+        for u in upserts.iter_mut() {
+            u.p_upsert_src = Some(tab_list.clone());
+        }
+    }
+
+    // The top of the insertion loop.
+    let mut addr_ins_top = 0;
+    let mut addr_cont = 0;
+    if use_temp_table {
+        addr_ins_top = p.v.add_op1(OP_Rewind, src_tab);
+        addr_cont = p.v.current_addr();
+    } else if has_select {
+        addr_ins_top = p.v.add_op1(OP_Yield, i_sd_parm);
+        addr_cont = addr_ins_top;
+        if ipk_column >= 0 {
+            p.v.add_op2(OP_Copy, reg_from_select + ipk_column, reg_rowid);
+        }
+    }
+
+    // Compute the data of the ordinary columns.
     let mut i_reg_store = reg_data;
     #[allow(clippy::needless_range_loop)] // mirrors insert.c's column loop
     for i in 0..n_col {
@@ -530,36 +1204,66 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         } else {
             i
         };
-        let x = p_list.as_ref().expect("values")[k].clone();
-        let y = sqlite3_expr_code_target(p, Some(&x), i_reg_store)?;
-        if y != i_reg_store {
-            p.v.add_op2(OP_SCopy, y, i_reg_store);
+        if use_temp_table {
+            p.v.add_op3(OP_Column, src_tab, k as i32, i_reg_store);
+        } else if has_select {
+            if reg_from_select != reg_data {
+                p.v.add_op2(OP_SCopy, reg_from_select + k as i32, i_reg_store);
+            }
+        } else {
+            let InsertData::List(Some(list)) = &data else {
+                unreachable!("values list")
+            };
+            let x = list[k].clone();
+            let y = sqlite3_expr_code_target(p, Some(&x), i_reg_store)?;
+            if y != i_reg_store {
+                let op = if x.has(EP_Subquery) {
+                    OP_Copy
+                } else {
+                    OP_SCopy
+                };
+                p.v.add_op2(op, y, i_reg_store);
+            }
         }
         i_reg_store += 1;
     }
 
     let end_of_loop = p.make_label();
+    // Compute the new rowid.
     let mut append_flag = false;
     if ipk_column >= 0 {
-        let ipk = p_list.as_ref().expect("values")[ipk_column as usize].clone();
-        if ipk.op == TK_NULL {
-            p.v.add_op3(OP_NewRowid, i_data_cur, reg_rowid, 0);
-            append_flag = true;
+        if use_temp_table {
+            p.v.add_op3(OP_Column, src_tab, ipk_column, reg_rowid);
+        } else if has_select {
+            // Already copied at the top of the loop.
         } else {
-            sqlite3_expr_code(p, &ipk, reg_rowid)?;
+            let InsertData::List(Some(list)) = &data else {
+                unreachable!("values list")
+            };
+            let ipk = list[ipk_column as usize].clone();
+            if ipk.op == TK_NULL {
+                p.v.add_op3(OP_NewRowid, i_data_cur, reg_rowid, reg_autoinc);
+                append_flag = true;
+            } else {
+                sqlite3_expr_code(p, &ipk, reg_rowid)?;
+            }
         }
         if !append_flag {
             let addr1 = p.v.add_op1(OP_NotNull, reg_rowid);
-            p.v.add_op3(OP_NewRowid, i_data_cur, reg_rowid, 0);
+            p.v.add_op3(OP_NewRowid, i_data_cur, reg_rowid, reg_autoinc);
             p.v.jump_here(addr1);
             p.v.add_op1(OP_MustBeInt, reg_rowid);
             p.may_abort();
         }
     } else {
-        p.v.add_op3(OP_NewRowid, i_data_cur, reg_rowid, 0);
+        p.v.add_op3(OP_NewRowid, i_data_cur, reg_rowid, reg_autoinc);
         append_flag = true;
     }
-    sqlite3_generate_constraint_checks(
+    auto_inc_step(p, reg_autoinc, reg_rowid);
+
+    // Constraint checks and the insertion.
+    let mut is_replace = false;
+    sqlite3_generate_constraint_checks_full(
         p,
         &tab,
         &a_reg_idx,
@@ -570,8 +1274,16 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         ipk_column >= 0,
         on_error,
         end_of_loop,
+        &mut is_replace,
         None,
+        if upserts.is_empty() {
+            None
+        } else {
+            Some(&mut upserts)
+        },
     )?;
+    // No trigger sub-programs exist, so the seek result is always usable.
+    let b_use_seek = true;
     sqlite3_complete_insertion(
         p,
         &tab,
@@ -581,8 +1293,297 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         &a_reg_idx,
         0,
         append_flag,
-        true,
+        b_use_seek,
     );
+
+    // AFTER triggers: the RETURNING trigger.
+    if has_trigger {
+        code_returning_trigger(p, &tab, reg_data - 2 - tab.n_col())?;
+    }
+
+    // The bottom of the insertion loop.
     p.resolve_label(end_of_loop);
+    if use_temp_table {
+        p.v.add_op2(OP_Next, src_tab, addr_cont);
+        p.v.jump_here(addr_ins_top);
+        p.v.add_op1(OP_Close, src_tab);
+    } else if has_select {
+        p.v.goto(addr_cont);
+        p.v.jump_here(addr_ins_top);
+    }
+
+    sqlite3_autoincrement_end(p);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The transfer optimization.
+
+/// The `eCType` of a STRICT column (`COLTYPE_*`: 0 = none/ANY, then BLOB,
+/// INT, INTEGER, REAL, TEXT).
+fn col_ctype(c: &Column) -> u8 {
+    let Some(z) = c.z_type.as_deref() else {
+        return 0;
+    };
+    const NAMES: [&str; 6] = ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"];
+    NAMES
+        .iter()
+        .position(|n| n.eq_ignore_ascii_case(z))
+        .map_or(0, |i| i as u8)
+}
+
+/// `sqlite3ColumnColl` compared with `sqlite3_stricmp` (NULL == NULL).
+fn same_coll(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        _ => false,
+    }
+}
+
+/// `xferCompatibleIndex`.
+fn xfer_compatible_index(dest: &Index, src: &Index) -> bool {
+    if dest.n_key_col != src.n_key_col || dest.n_column != src.n_column {
+        return false;
+    }
+    if dest.on_error != src.on_error {
+        return false;
+    }
+    for i in 0..src.n_column as usize {
+        if src.ai_column[i] != dest.ai_column[i] {
+            return false;
+        }
+        if src.ai_column[i] == XN_EXPR && src.a_col_expr.get(i) != dest.a_col_expr.get(i) {
+            return false;
+        }
+        if src.a_sort_order[i] != dest.a_sort_order[i] {
+            return false;
+        }
+        if !src.coll_name(i).eq_ignore_ascii_case(dest.coll_name(i)) {
+            return false;
+        }
+    }
+    src.p_part_idx_where == dest.p_part_idx_where
+}
+
+/// Whether an (unresolved) CHECK expression mentions a rowid alias of a
+/// table without an INTEGER PRIMARY KEY (`xferCheckRowid`).
+fn ast_references_rowid(e: &ast::Expr, tab: &Table) -> bool {
+    if let ast::Expr::Column { column, .. } = e
+        && tab.column_index(column).is_none()
+        && is_rowid_name(column)
+    {
+        return true;
+    }
+    let mut found = false;
+    e.for_each_child(|x| found |= ast_references_rowid(x, tab));
+    found
+}
+
+/// `xferCompatibleCheck`.
+fn xfer_compatible_check(dest: &Table, src: &Table) -> bool {
+    if src.checks != dest.checks {
+        return false;
+    }
+    if dest.i_pkey < 0 && dest.checks.iter().any(|e| ast_references_rowid(e, dest)) {
+        return false;
+    }
+    true
+}
+
+/// `xferOptimization`: try `INSERT INTO dest SELECT * FROM src`. Returns
+/// `Ok(true)` when the transfer code was generated and is the whole
+/// statement; `Ok(false)` when the general path must run instead (in which
+/// case nothing has been emitted: the "only if the destination is empty"
+/// variant is reported as `Unsupported` by the caller's fallback, since
+/// that path needs the general INSERT … SELECT code after it).
+fn xfer_optimization(
+    p: &mut Parse,
+    dest: &Rc<Table>,
+    sel: &ast::Select,
+    mut on_error: u8,
+) -> Result<bool> {
+    if !sel.ctes.is_empty() {
+        return Ok(false);
+    }
+    if on_error == OE_DEFAULT {
+        if dest.i_pkey >= 0 {
+            on_error = dest.key_conf;
+        }
+        if on_error == OE_DEFAULT {
+            on_error = OE_ABORT;
+        }
+    }
+    let Some(from) = &sel.from else {
+        return Ok(false);
+    };
+    if !from.joins.is_empty() {
+        return Ok(false);
+    }
+    let item = &from.first;
+    if item.subquery.is_some() || item.tvf_args.is_some() {
+        return Ok(false);
+    }
+    if matches!(item.index_hint, Some(ast::IndexHint::IndexedBy(_))) {
+        return Ok(false);
+    }
+    if sel.where_clause.is_some()
+        || !sel.order_by.is_empty()
+        || !sel.group_by.is_empty()
+        || sel.limit.is_some()
+        || !sel.compound.is_empty()
+        || sel.distinct
+        || sel.having.is_some()
+        || !sel.window_defs.is_empty()
+    {
+        return Ok(false);
+    }
+    if sel.columns.len() != 1 || !matches!(sel.columns[0], ast::ResultColumn::Wildcard) {
+        return Ok(false);
+    }
+    // The semantic checks.
+    if let Some(s) = &item.schema
+        && !s.eq_ignore_ascii_case("main")
+    {
+        return Err(Error::Unsupported("vm: attached / temp schemas"));
+    }
+    let src = match p.schema.find_table(&item.name) {
+        Some(t) => t.clone(),
+        None => {
+            if p.schema.has_unported(&item.name) {
+                return Err(Error::Unsupported("vm: table shape not ported"));
+            }
+            return Ok(false);
+        }
+    };
+    if src.tnum == dest.tnum {
+        return Ok(false);
+    }
+    if dest.has_rowid() != src.has_rowid() {
+        return Ok(false);
+    }
+    if dest.n_col() != src.n_col() || dest.i_pkey != src.i_pkey {
+        return Ok(false);
+    }
+    if dest.tab_flags & TF_STRICT != 0 {
+        if src.tab_flags & TF_STRICT == 0 {
+            return Ok(false);
+        }
+        for (d, s) in dest.a_col.iter().zip(&src.a_col) {
+            let (dt, st) = (col_ctype(d), col_ctype(s));
+            if dt == 0 || dt == st || (dt == 2 && st == 3) || (dt == 3 && st == 2) {
+                continue;
+            }
+            return Ok(false);
+        }
+    }
+    for (i, (dc, sc)) in dest.a_col.iter().zip(&src.a_col).enumerate() {
+        if dc.col_flags & COLFLAG_GENERATED != sc.col_flags & COLFLAG_GENERATED {
+            return Ok(false);
+        }
+        if dc.col_flags & COLFLAG_GENERATED != 0 && dc.generated != sc.generated {
+            return Ok(false);
+        }
+        if dc.affinity != sc.affinity {
+            return Ok(false);
+        }
+        if !same_coll(dc.z_coll.as_deref(), sc.z_coll.as_deref()) {
+            return Ok(false);
+        }
+        if dc.not_null != OE_NONE && sc.not_null == OE_NONE {
+            return Ok(false);
+        }
+        if dc.col_flags & COLFLAG_GENERATED == 0 && i > 0 {
+            match (&dc.default, &sc.default) {
+                (None, None) => {}
+                (Some(_), Some(_)) if dc.default_text == sc.default_text => {}
+                _ => return Ok(false),
+            }
+        }
+    }
+    let mut dest_has_unique_idx = false;
+    for di in &dest.p_index {
+        if di.is_unique() {
+            dest_has_unique_idx = true;
+        }
+        let Some(si) = src.p_index.iter().find(|si| xfer_compatible_index(di, si)) else {
+            return Ok(false);
+        };
+        if si.tnum == di.tnum {
+            return Ok(false);
+        }
+    }
+    if !dest.checks.is_empty() && !xfer_compatible_check(dest, &src) {
+        return Ok(false);
+    }
+    let needs_empty_dest = (dest.i_pkey < 0 && !dest.p_index.is_empty())
+        || dest_has_unique_idx
+        || (on_error != OE_ABORT && on_error != OE_ROLLBACK);
+    if needs_empty_dest {
+        // The transfer only works into an empty table; otherwise SQLite
+        // falls through to the general INSERT … SELECT path.
+        return Ok(false);
+    }
+
+    // Generate the transfer.
+    p.code_verify_schema(0);
+    let i_src = p.n_tab;
+    p.n_tab += 1;
+    let i_dest = p.n_tab;
+    p.n_tab += 1;
+    let reg_autoinc = auto_inc_begin(p, dest)?;
+    let reg_data = p.get_temp_reg();
+    p.v.add_op2(OP_Null, 0, reg_data);
+    let reg_rowid = p.get_temp_reg();
+    sqlite3_open_table(p, i_dest, 0, dest, OP_OpenWrite);
+    sqlite3_open_table(p, i_src, 0, &src, OP_OpenRead);
+    let empty_src_test = p.v.add_op2(OP_Rewind, i_src, 0);
+    let addr1;
+    if dest.i_pkey >= 0 {
+        addr1 = p.v.add_op2(OP_Rowid, i_src, reg_rowid);
+        let addr2 = p.v.add_op3(OP_NotExists, i_dest, 0, reg_rowid);
+        sqlite3_rowid_constraint(p, on_error, dest);
+        p.v.jump_here(addr2);
+        auto_inc_step(p, reg_autoinc, reg_rowid);
+    } else if dest.p_index.is_empty() {
+        addr1 = p.v.add_op2(OP_NewRowid, i_dest, reg_rowid);
+    } else {
+        addr1 = p.v.add_op2(OP_Rowid, i_src, reg_rowid);
+    }
+    let ins_flags = OPFLAG_NCHANGE | OPFLAG_LASTROWID | OPFLAG_APPEND;
+    p.v.add_op3(OP_RowData, i_src, reg_data, 1);
+    p.v.add_op3(OP_Insert, i_dest, reg_data, reg_rowid);
+    let addr = p.v.current_addr() - 1;
+    p.v.change_p4(addr, P4::Table(dest.clone()));
+    p.v.change_p5(ins_flags);
+    p.v.add_op2(OP_Next, i_src, addr1);
+    p.v.add_op2(OP_Close, i_src, 0);
+    p.v.add_op2(OP_Close, i_dest, 0);
+    for di in &dest.p_index {
+        let si = src
+            .p_index
+            .iter()
+            .find(|si| xfer_compatible_index(di, si))
+            .expect("checked above")
+            .clone();
+        p.v.add_op3(OP_OpenRead, i_src, si.tnum as i32, 0);
+        sqlite3_vdbe_set_p4_key_info(p, &si)?;
+        p.v.comment(si.name.clone());
+        p.v.add_op3(OP_OpenWrite, i_dest, di.tnum as i32, 0);
+        sqlite3_vdbe_set_p4_key_info(p, di)?;
+        p.v.change_p5(OPFLAG_BULKCSR);
+        p.v.comment(di.name.clone());
+        let a1 = p.v.add_op2(OP_Rewind, i_src, 0);
+        p.v.add_op3(OP_RowData, i_src, reg_data, 1);
+        p.v.add_op2(OP_IdxInsert, i_dest, reg_data);
+        p.v.change_p5(OPFLAG_APPEND);
+        p.v.add_op2(OP_Next, i_src, a1 + 1);
+        p.v.jump_here(a1);
+        p.v.add_op2(OP_Close, i_src, 0);
+        p.v.add_op2(OP_Close, i_dest, 0);
+    }
+    p.v.jump_here(empty_src_test);
+    p.release_temp_reg(reg_rowid);
+    p.release_temp_reg(reg_data);
+    Ok(true)
 }

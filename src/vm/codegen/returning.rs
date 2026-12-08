@@ -1,0 +1,250 @@
+//! RETURNING (trigger.c / build.c): `sqlite3AddReturning`,
+//! `codeReturningTrigger` and the `sqlite3FinishCoding` parts that open the
+//! RETURNING ephemeral table and replay its rows as results.
+//!
+//! In SQLite the RETURNING clause is a special TEMP AFTER trigger whose
+//! single step is coded in-line: every changed row's RETURNING values are
+//! stored in an ephemeral table (cursor `iRetCur`), and only once the
+//! statement has made all its changes are they read back with
+//! `OP_ResultRow`.
+
+use super::Parse;
+use super::expr::*;
+use super::resolve::{NameContext, sqlite3_resolve_expr_names};
+use super::tree::*;
+use crate::error::{Error, Result};
+use crate::sql::ast;
+use crate::vm::opcodes::*;
+use crate::vm::schema::*;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// `struct Returning`.
+#[derive(Debug, Clone, Default)]
+pub struct Returning {
+    /// `pReturnEL`: the RETURNING list, as parsed (not yet expanded).
+    pub p_return_el: ExprList,
+    /// `nRetCol`: number of result columns (0 until coded).
+    pub n_ret_col: i32,
+    /// `iRetCur`: the ephemeral table.
+    pub i_ret_cur: i32,
+    /// `iRetReg`: first register of the result row.
+    pub i_ret_reg: i32,
+}
+
+/// `sqlite3AddReturning`: record the RETURNING list (parse time).
+pub fn sqlite3_add_returning(p: &mut Parse, list: &[ast::ResultColumn]) -> Result<()> {
+    let mut el = ExprList::default();
+    for rc in list {
+        match rc {
+            ast::ResultColumn::Wildcard => {
+                el.a.push(ExprListItem {
+                    p_expr: Expr::leaf(TK_ASTERISK),
+                    ..ExprListItem::default()
+                });
+            }
+            ast::ResultColumn::TableWildcard(_) => {
+                return Err(Error::Error(
+                    "RETURNING may not use \"TABLE.*\" wildcards".into(),
+                ));
+            }
+            ast::ResultColumn::Expr {
+                expr,
+                alias,
+                source,
+            } => {
+                let e = expr_from_ast(expr, &mut p.vars)?;
+                let (z, kind) = match alias {
+                    Some(a) => (Some(a.clone()), ENAME_NAME),
+                    None => (source.clone(), ENAME_SPAN),
+                };
+                el.a.push(ExprListItem {
+                    p_expr: e,
+                    z_e_name: z,
+                    e_e_name: kind,
+                    ..ExprListItem::default()
+                });
+            }
+        }
+    }
+    p.ins.p_returning = Some(Returning {
+        p_return_el: el,
+        ..Returning::default()
+    });
+    Ok(())
+}
+
+/// `sqlite3ExpandReturning`: copy the list, expanding `*` to every column.
+fn sqlite3_expand_returning(list: &ExprList, tab: &Table) -> ExprList {
+    let mut out = ExprList::default();
+    for it in &list.a {
+        if it.p_expr.op == TK_ASTERISK {
+            for col in &tab.a_col {
+                if col.col_flags & COLFLAG_HIDDEN != 0 {
+                    continue;
+                }
+                let mut e = Expr::leaf(TK_ID);
+                e.u_token = Some(col.name.clone());
+                out.a.push(ExprListItem {
+                    p_expr: e,
+                    z_e_name: Some(col.name.clone()),
+                    e_e_name: ENAME_NAME,
+                    ..ExprListItem::default()
+                });
+            }
+        } else {
+            out.a.push(it.clone());
+        }
+    }
+    out
+}
+
+/// Turn the column references of a resolved RETURNING expression into
+/// `TK_REGISTER` nodes reading the NEW.* (or OLD.*) row (the
+/// `NC_UBaseReg` branch of `lookupName`).
+fn to_base_reg(e: &mut Expr, i_cursor: i32, reg_base: i32, n_col: i32) {
+    if e.op == TK_COLUMN && e.i_table == i_cursor {
+        let i_col = e.i_column as i32;
+        e.op = TK_REGISTER;
+        e.op2 = TK_COLUMN;
+        // pExpr->iTable is 1 (NEW) for INSERT/UPDATE: iBaseReg +
+        // (nCol+1)*1 + storage(iCol) + 1.
+        e.i_table = reg_base + (n_col + 1) + i_col + 1;
+    }
+    if let Some(l) = e.p_left.as_deref_mut() {
+        to_base_reg(l, i_cursor, reg_base, n_col);
+    }
+    if let Some(r) = e.p_right.as_deref_mut() {
+        to_base_reg(r, i_cursor, reg_base, n_col);
+    }
+    if let Some(list) = e.x_list.as_mut() {
+        for it in &mut list.a {
+            to_base_reg(&mut it.p_expr, i_cursor, reg_base, n_col);
+        }
+    }
+}
+
+/// The result column names of the RETURNING list
+/// (`sqlite3GenerateColumnNames` with short names).
+fn returning_column_names(list: &ExprList) -> Vec<String> {
+    list.a
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            let e = &it.p_expr;
+            if it.z_e_name.is_some() && it.e_e_name == ENAME_NAME {
+                return it.z_e_name.clone().unwrap_or_default();
+            }
+            if e.op == TK_COLUMN
+                && let Some(tab) = &e.y_tab
+            {
+                let mut i_col = e.i_column as i32;
+                if i_col < 0 {
+                    i_col = tab.i_pkey as i32;
+                }
+                return if i_col < 0 {
+                    String::from("rowid")
+                } else {
+                    tab.a_col[i_col as usize].name.clone()
+                };
+            }
+            it.z_e_name
+                .clone()
+                .unwrap_or_else(|| alloc::format!("column{}", i + 1))
+        })
+        .collect()
+}
+
+/// `codeReturningTrigger`: store the RETURNING values of the row in
+/// registers `reg_in..` (the trigger's OLD.*/NEW.* layout) into the
+/// RETURNING ephemeral table.
+pub fn code_returning_trigger(p: &mut Parse, tab: &Rc<Table>, reg_in: i32) -> Result<()> {
+    let Some(ret) = p.ins.p_returning.clone() else {
+        return Ok(());
+    };
+    // sqlite3SelectPrep of "SELECT <list> FROM tab": assigns the FROM item
+    // a cursor and resolves the names (errors surface here), then
+    // sqlite3GenerateColumnNames.
+    let i_cursor = p.n_tab;
+    p.n_tab += 1;
+    let mut src = SrcList {
+        a: alloc::vec![SrcItem {
+            z_name: tab.name.clone(),
+            p_tab: Some(tab.clone()),
+            i_cursor,
+            ..SrcItem::default()
+        }],
+    };
+    let mut prep = sqlite3_expand_returning(&ret.p_return_el, tab);
+    for it in &mut prep.a {
+        let mut nc = NameContext {
+            p_src_list: Some(&mut src),
+            nc_flags: 0,
+        };
+        sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)?;
+        if it.p_expr.has(EP_HasFunc | EP_Subquery) {
+            return Err(Error::Unsupported(
+                "vm: functions / subqueries in RETURNING",
+            ));
+        }
+    }
+    p.v.a_col_name = returning_column_names(&prep);
+
+    let mut new_list = prep;
+    let mut r = ret;
+    if r.n_ret_col == 0 {
+        r.n_ret_col = new_list.n_expr();
+        r.i_ret_cur = p.n_tab;
+        p.n_tab += 1;
+    }
+    for it in &mut new_list.a {
+        to_base_reg(&mut it.p_expr, i_cursor, reg_in, tab.n_col());
+    }
+    let n_col = new_list.n_expr();
+    let reg = p.n_mem + 1;
+    p.n_mem += n_col + 2;
+    r.i_ret_reg = reg;
+    for (i, it) in new_list.a.iter().enumerate() {
+        let e = &it.p_expr;
+        sqlite3_expr_code_factorable(p, e, reg + i as i32)?;
+        if sqlite3_expr_affinity(e) == SQLITE_AFF_REAL {
+            p.v.add_op1(OP_RealAffinity, reg + i as i32);
+        }
+    }
+    p.v.add_op3(OP_MakeRecord, reg, n_col, reg + n_col);
+    p.v.add_op2(OP_NewRowid, r.i_ret_cur, reg + n_col + 1);
+    p.v.add_op3(OP_Insert, r.i_ret_cur, reg + n_col, reg + n_col + 1);
+    p.ins.p_returning = Some(r);
+    Ok(())
+}
+
+/// The RETURNING part of `sqlite3FinishCoding` that precedes the final
+/// `OP_Halt`: read the stored rows back as results.
+pub fn sqlite3_finish_returning_rows(p: &mut Parse) {
+    let Some(r) = p.ins.p_returning.clone() else {
+        return;
+    };
+    if r.n_ret_col == 0 {
+        return;
+    }
+    p.v.add_op0(OP_FkCheck);
+    let addr_rewind = p.v.add_op1(OP_Rewind, r.i_ret_cur);
+    for i in 0..r.n_ret_col {
+        p.v.add_op3(OP_Column, r.i_ret_cur, i, r.i_ret_reg + i);
+    }
+    p.v.add_op2(OP_ResultRow, r.i_ret_reg, r.n_ret_col);
+    p.v.add_op2(OP_Next, r.i_ret_cur, addr_rewind + 1);
+    p.v.jump_here(addr_rewind);
+}
+
+/// The RETURNING part of `sqlite3FinishCoding` after the constant
+/// expressions: open the ephemeral table.
+pub fn sqlite3_finish_returning_open(p: &mut Parse) {
+    if let Some(r) = &p.ins.p_returning
+        && r.n_ret_col != 0
+    {
+        let (cur, n) = (r.i_ret_cur, r.n_ret_col);
+        p.v.add_op2(OP_OpenEphemeral, cur, n);
+    }
+}

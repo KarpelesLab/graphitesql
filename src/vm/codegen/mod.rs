@@ -6,15 +6,18 @@
 //! of the statement is not ported yet (the caller then falls back to the
 //! legacy engine).
 
+pub mod autoinc;
 pub mod build;
 pub mod delete;
 pub mod expr;
 pub mod from;
 pub mod insert;
 pub mod resolve;
+pub mod returning;
 pub mod select;
 pub mod tree;
 pub mod update;
+pub mod upsert;
 
 use crate::error::{Error, Result};
 use crate::sql::ast::Statement;
@@ -72,6 +75,9 @@ pub struct Parse {
     pub schema: Rc<VmSchema>,
     /// `nErr` + `zErrMsg`.
     pub z_err_msg: Option<String>,
+    /// INSERT package: AUTOINCREMENT and RETURNING state (`pAinc`,
+    /// `u1.d.pReturning`).
+    pub ins: insert::InsertParse,
 }
 
 impl Parse {
@@ -96,6 +102,7 @@ impl Parse {
             vars: VarList::default(),
             schema,
             z_err_msg: None,
+            ins: insert::InsertParse::default(),
         };
         p.v.add_op2(OP_Init, 0, 1);
         p
@@ -208,6 +215,7 @@ impl Parse {
         if let Some(m) = self.z_err_msg.take() {
             return Err(Error::Error(m));
         }
+        returning::sqlite3_finish_returning_rows(&mut self);
         self.v.add_op0(OP_Halt);
         self.v.jump_here(0);
         if self.cookie_mask & 1 != 0 {
@@ -220,12 +228,14 @@ impl Parse {
                 .comment(alloc::format!("usesStmtJournal={}", i32::from(sj)));
             self.v.uses_stmt_journal = sj;
         }
+        autoinc::sqlite3_autoincrement_begin(&mut self);
         if let Some(list) = self.p_const_expr.take() {
             self.ok_const_factor = false;
             for item in &list.a {
                 expr::sqlite3_expr_code(&mut self, &item.p_expr, item.i_const_expr_reg)?;
             }
         }
+        returning::sqlite3_finish_returning_open(&mut self);
         self.v.goto(1);
         if let Some(m) = self.z_err_msg.take() {
             return Err(Error::Error(m));

@@ -203,6 +203,9 @@ pub struct Column {
     pub default: Option<ast::Expr>,
     /// Generated-column expression, as parsed.
     pub generated: Option<ast::Expr>,
+    /// INSERT package: the verbatim DEFAULT text (the `TK_SPAN` token the
+    /// transfer optimization compares).
+    pub default_text: Option<String>,
 }
 
 /// A table (`struct Table`).
@@ -232,6 +235,9 @@ pub struct Table {
     pub checks: Vec<ast::Expr>,
     /// Whether the table has foreign keys (`pFKey`).
     pub has_fkeys: bool,
+    /// INSERT package: the `zEName` of each CHECK constraint (its name, or
+    /// the expression's source text), parallel to `checks`.
+    pub check_names: Vec<String>,
 }
 
 impl Table {
@@ -596,6 +602,7 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
         i_db: 0,
         checks: Vec::new(),
         has_fkeys: false,
+        check_names: Vec::new(),
     };
     // Pending UNIQUE/PRIMARY KEY indexes, in the order the parser meets them.
     enum Pending {
@@ -622,6 +629,7 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
             z_coll: None,
             default: None,
             generated: None,
+            default_text: None,
         };
         for c in &cd.constraints {
             match c {
@@ -640,12 +648,18 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
                 ColumnConstraint::Unique(oc) => {
                     pending.push(Pending::Unique(vec![(cd.name.clone(), false)], *oc))
                 }
-                ColumnConstraint::Default(e, _) => col.default = Some(e.clone()),
+                ColumnConstraint::Default(e, text) => {
+                    col.default = Some(e.clone());
+                    col.default_text = text.clone();
+                }
                 ColumnConstraint::Collate(z) => {
                     col.z_coll = Some(z.clone());
                     col.col_flags |= COLFLAG_HASCOLL;
                 }
-                ColumnConstraint::Check(e, _) => t.checks.push(e.clone()),
+                ColumnConstraint::Check(e, label) => {
+                    t.checks.push(e.clone());
+                    t.check_names.push(label.clone().unwrap_or_default());
+                }
                 ColumnConstraint::References(_) => t.has_fkeys = true,
                 ColumnConstraint::Generated { expr, stored } => {
                     col.generated = Some(expr.clone());
@@ -666,7 +680,10 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
                 pending.push(Pending::Pk(cols.clone(), *oc, false))
             }
             TableConstraint::Unique(cols, oc) => pending.push(Pending::Unique(cols.clone(), *oc)),
-            TableConstraint::Check(e, _) => t.checks.push(e.clone()),
+            TableConstraint::Check(e, label) => {
+                t.checks.push(e.clone());
+                t.check_names.push(label.clone().unwrap_or_default());
+            }
             TableConstraint::ForeignKey(_) => t.has_fkeys = true,
         }
     }
@@ -714,6 +731,23 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
             Pending::Unique(cols, oc) => {
                 let ix = autoindex(&t, &cols, oc, SQLITE_IDXTYPE_UNIQUE)?;
                 add_unique_index(&mut t, ix);
+            }
+        }
+    }
+    // sqlite3EndTable for a STRICT table (insert package): ANY columns
+    // take BLOB affinity, and non-IPK PRIMARY KEY columns become NOT NULL.
+    if t.tab_flags & TF_STRICT != 0 {
+        let ipk = t.i_pkey;
+        for (ii, col) in t.a_col.iter_mut().enumerate() {
+            if col
+                .z_type
+                .as_deref()
+                .is_some_and(|z| z.eq_ignore_ascii_case("ANY"))
+            {
+                col.affinity = SQLITE_AFF_BLOB;
+            }
+            if col.col_flags & COLFLAG_PRIMKEY != 0 && ipk != ii as i16 && col.not_null == OE_NONE {
+                col.not_null = OE_ABORT;
             }
         }
     }
