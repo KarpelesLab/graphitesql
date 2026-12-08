@@ -26,7 +26,7 @@ use alloc::boxed::Box;
 impl Connection {
     /// The current value, affinity and collation of the outer-scope column
     /// `table.name` (innermost frame first), mirroring `resolve_outer`.
-    fn outer_column(
+    pub(super) fn outer_column(
         &self,
         table: Option<&str>,
         name: &str,

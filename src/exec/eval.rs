@@ -686,7 +686,15 @@ fn column_collation_of(e: &Expr, ctx: &EvalCtx) -> Option<Collation> {
                     .and_then(|s| s.resolve_outer_collation(table.as_deref(), column))
             })
         }
-        Expr::Paren(inner) | Expr::Collate { expr: inner, .. } => column_collation_of(inner, ctx),
+        // `sqlite3ExprCollSeq` looks through a unary `+` and a CAST to the
+        // column's collation (`+a = 'x'` compares under `a`'s collation).
+        Expr::Paren(inner)
+        | Expr::Collate { expr: inner, .. }
+        | Expr::Unary {
+            op: UnaryOp::Identity,
+            expr: inner,
+        }
+        | Expr::Cast { expr: inner, .. } => column_collation_of(inner, ctx),
         _ => None,
     }
 }
@@ -880,16 +888,29 @@ pub fn eval(expr: &Expr, ctx: &EvalCtx) -> Result<Value> {
             let ea = expr_affinity(expr, ctx);
             let (vl, lo) = apply_comparison_affinity(v.clone(), ea, lo, expr_affinity(low, ctx));
             let (vh, hi) = apply_comparison_affinity(v, ea, hi, expr_affinity(high, ctx));
-            let ge = matches!(
-                crate::value::cmp_values_coll(&vl, &lo, resolve_collation(expr, low, ctx)),
-                Ordering::Greater | Ordering::Equal
-            );
-            let le = matches!(
-                crate::value::cmp_values_coll(&vh, &hi, resolve_collation(expr, high, ctx)),
-                Ordering::Less | Ordering::Equal
-            );
-            let within = ge && le;
-            Ok(bool_value(within != *negated))
+            // A NULL bound makes its comparison NULL; the two combine with
+            // three-valued AND (`3 BETWEEN NULL AND 2` is false, `… AND 4` NULL).
+            let ge = (!matches!(lo, Value::Null)).then(|| {
+                matches!(
+                    crate::value::cmp_values_coll(&vl, &lo, resolve_collation(expr, low, ctx)),
+                    Ordering::Greater | Ordering::Equal
+                )
+            });
+            let le = (!matches!(hi, Value::Null)).then(|| {
+                matches!(
+                    crate::value::cmp_values_coll(&vh, &hi, resolve_collation(expr, high, ctx)),
+                    Ordering::Less | Ordering::Equal
+                )
+            });
+            let within = match (ge, le) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+            Ok(match within {
+                Some(w) => bool_value(w != *negated),
+                None => Value::Null,
+            })
         }
         Expr::Case {
             operand,

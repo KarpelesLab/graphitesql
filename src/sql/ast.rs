@@ -339,6 +339,9 @@ pub struct Join {
     /// `USING (col, …)`: join on equality of the named columns, which are then
     /// coalesced into a single output column each (mutually exclusive with `on`).
     pub using: Vec<String>,
+    /// Written `CROSS JOIN`: an inner join SQLite's planner never reorders
+    /// (the left table always stays the outer loop).
+    pub cross: bool,
 }
 
 /// One `ORDER BY` term.

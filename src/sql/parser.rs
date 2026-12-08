@@ -1302,11 +1302,13 @@ impl Parser {
                     on: None,
                     natural: false,
                     using: Vec::new(),
+                    cross: false,
                 });
                 continue;
             }
             // An optional `NATURAL` prefixes the join type.
             let natural = self.eat_kw("natural");
+            let mut cross = false;
             let kind = if self.eat_kw("left") {
                 let _ = self.eat_kw("outer");
                 self.expect_kw("join")?;
@@ -1319,7 +1321,11 @@ impl Parser {
                 let _ = self.eat_kw("outer");
                 self.expect_kw("join")?;
                 JoinKind::Full
-            } else if self.eat_kw("inner") || self.eat_kw("cross") {
+            } else if self.eat_kw("inner") {
+                self.expect_kw("join")?;
+                JoinKind::Inner
+            } else if self.eat_kw("cross") {
+                cross = true;
                 self.expect_kw("join")?;
                 JoinKind::Inner
             } else if self.eat_kw("join") {
@@ -1363,6 +1369,7 @@ impl Parser {
                 on,
                 natural,
                 using,
+                cross,
             });
         }
         Ok(FromClause { first, joins })

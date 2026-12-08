@@ -27,11 +27,13 @@ mod integrity;
 mod join_seek;
 pub mod json;
 mod live_seek;
+mod nested_join;
 mod raw_sql;
 mod rename_join_check;
 mod shared_cache;
 mod stat4;
 pub mod vdbe;
+mod where_plan;
 mod window;
 mod window_agg;
 
@@ -198,6 +200,11 @@ pub struct Connection {
     /// A stack of enclosing query rows, innermost last. A correlated subquery
     /// pushes its evaluation row here so its body can resolve outer columns.
     outer_scope: core::cell::RefCell<Vec<OuterFrame>>,
+    /// Recently planned joins (see `where_plan`), validated on each use.
+    join_plan_cache: core::cell::RefCell<Vec<where_plan::PlanCacheEntry>>,
+    /// Set by a scalar / `EXISTS` subquery for the `run_core` it starts: only
+    /// the first row is consumed (SQLite adds an implicit `LIMIT 1`).
+    subquery_first_row: core::cell::Cell<bool>,
     /// Whether foreign-key constraints are enforced (`PRAGMA foreign_keys`).
     /// Off by default, matching SQLite.
     foreign_keys: bool,
@@ -330,9 +337,8 @@ pub struct Connection {
     /// When non-zero, freed pages are zeroed (the pager honors it); a
     /// per-connection runtime setting, not persisted in the file.
     secure_delete: core::cell::Cell<i64>,
-    /// `PRAGMA automatic_index` (default on). graphite's planner never builds
-    /// transient automatic indexes, so the flag is inert; it is stored and
-    /// reported back like sqlite for drop-in compatibility.
+    /// `PRAGMA automatic_index` (default on). The join planner (`where_plan`)
+    /// models automatic indexes, so it stands down while this is off.
     automatic_index: core::cell::Cell<bool>,
     /// `PRAGMA cell_size_check` (default off). graphite already validates btree
     /// cells on every read, so the flag is inert; it is stored and reported back
@@ -691,6 +697,8 @@ impl Connection {
             in_tx: false,
             cte_env: core::cell::RefCell::new(Vec::new()),
             outer_scope: core::cell::RefCell::new(Vec::new()),
+            join_plan_cache: core::cell::RefCell::new(Vec::new()),
+            subquery_first_row: core::cell::Cell::new(false),
             foreign_keys: false,
             case_sensitive_like: false,
             query_only: false,
@@ -769,6 +777,8 @@ impl Connection {
             in_tx: false,
             cte_env: core::cell::RefCell::new(Vec::new()),
             outer_scope: core::cell::RefCell::new(Vec::new()),
+            join_plan_cache: core::cell::RefCell::new(Vec::new()),
+            subquery_first_row: core::cell::Cell::new(false),
             foreign_keys: false,
             case_sensitive_like: false,
             query_only: false,
@@ -2243,6 +2253,7 @@ impl Connection {
             on: Some(on.clone()),
             natural: false,
             using: Vec::new(),
+            cross: false,
         };
         let compound = Select {
             ctes: Vec::new(),
@@ -5325,14 +5336,15 @@ impl Connection {
         if let Some(o) = self.schema.objects().iter().find(|o| {
             o.obj_type == crate::schema::ObjectType::View && o.name.eq_ignore_ascii_case(&tref.name)
         }) {
-            if let Some(Ok(Statement::CreateView(cv))) = o.sql.as_deref().map(sql::parse_one) {
+            let parsed = self.schema.parse_sql(o.sql.as_deref()?).ok()?;
+            if let Statement::CreateView(cv) = &*parsed {
                 return self.resolved_view_columns(&cv.select);
             }
             return None;
         }
         let obj = self.schema.table(&tref.name)?;
-        let stmt = self.schema.parse_sql(obj.sql.as_deref()?).ok()?;
-        let Statement::CreateTable(ct) = &*stmt else {
+        let parsed = self.schema.parse_sql(obj.sql.as_deref()?).ok()?;
+        let Statement::CreateTable(ct) = &*parsed else {
             return None;
         };
         Some(
@@ -26743,7 +26755,8 @@ impl Connection {
     /// back to a size of `1` per column.
     fn table_col_szests(&self, table: &str) -> Option<Vec<u32>> {
         let obj = self.schema.table(table)?;
-        let Ok(Statement::CreateTable(ct)) = sql::parse_one(obj.sql.as_deref()?) else {
+        let parsed = self.schema.parse_sql(obj.sql.as_deref()?).ok()?;
+        let Statement::CreateTable(ct) = &*parsed else {
             return None;
         };
         Some(
@@ -28959,6 +28972,8 @@ impl Connection {
     }
 
     fn run_core(&self, sel: &Select, params: &Params) -> Result<QueryResult> {
+        // Consumed by this query block only (nested blocks start unset).
+        let first_row_only = self.subquery_first_row.replace(false);
         // A `FROM`-less wildcard projection (`SELECT *` / `SELECT X.*` with no
         // table) is a prepare-time error in SQLite — `no tables specified` /
         // `no such table: X` — with the highest resolution precedence (it wins
@@ -29009,7 +29024,14 @@ impl Connection {
         // as `SELECT b FROM t WHERE a=?1` must not read every row. Such a block
         // skips the VDBE attempt (and its parameter substitution) and goes
         // straight to the tree-walker, the reference engine — same result.
+        // An inner join of plain tables is planned with SQLite's cost model
+        // (`where_plan`) and streamed as nested loops (`nested_join`), which
+        // also reproduces SQLite's row order for the unordered join. Planned on
+        // the statement as written (before the comma-join ON promotion below,
+        // which would distort the term analysis).
+        let join_plan = self.plan_inner_join(sel, params);
         if self.use_vdbe.get()
+            && join_plan.is_none()
             && self.outer_scope.borrow().is_empty()
             && !self.vdbe_single_table_seeks(sel, params)
         {
@@ -29102,13 +29124,12 @@ impl Connection {
         // fold can seek/hash it (the equality stays in WHERE, so results are
         // identical). All later uses of `sel` see the rewritten form. Unqualified
         // equalities (`WHERE x = y`) resolve via each source's column names.
-        let promo_tables = sel
-            .from
-            .as_ref()
-            // `promote_comma_join_ons` only rewrites a FROM with joins.
-            .filter(|f| !f.joins.is_empty())
-            .map(|f| self.comma_join_table_columns(f))
-            .unwrap_or_default();
+        // `promote_comma_join_ons` only rewrites a FROM with joins; a planned
+        // join streams its own nested loops and needs no promotion.
+        let promo_tables = match (&sel.from, &join_plan) {
+            (Some(f), None) if !f.joins.is_empty() => self.comma_join_table_columns(f),
+            _ => Vec::new(),
+        };
         let rewritten;
         let sel = match promote_comma_join_ons(sel, &promo_tables) {
             Some(r) => {
@@ -29170,7 +29191,27 @@ impl Connection {
             });
         }
 
-        let (columns, input_rows) = self.scan_source(sel, params)?;
+        let joined = match &join_plan {
+            Some(plan) => {
+                let mut cap = self.join_row_cap(sel, params);
+                if first_row_only
+                    && sel.limit.is_none()
+                    && sel.offset.is_none()
+                    && sel.having.is_none()
+                    && !self.has_aggregate(sel)
+                {
+                    cap = Some(1);
+                }
+                self.run_join_plan(plan, params, cap)?
+                    .map(|rows| (plan.columns.clone(), rows))
+            }
+            None => None,
+        };
+        let prefiltered = joined.is_some();
+        let (columns, input_rows) = match joined {
+            Some(j) => j,
+            None => self.scan_source(sel, params)?,
+        };
 
         // FTS5 relevance: if this query references `rank` / `bm25()` over an `fts5`
         // table, build its query context (and bm25 corpus, if ranked) now and
@@ -29423,7 +29464,7 @@ impl Connection {
         // Apply WHERE.
         let mut rows: Vec<InputRow> = Vec::new();
         for r in input_rows {
-            if let Some(pred) = &sel.where_clause {
+            if let Some(pred) = sel.where_clause.as_ref().filter(|_| !prefiltered) {
                 let ctx = r.ctx(&columns, params).with_subqueries(self);
                 if eval::truth(&eval::eval(pred, &ctx)?) != Some(true) {
                     continue;
@@ -33563,6 +33604,7 @@ impl Connection {
                             on: from.joins[e.join_idx].on.clone(),
                             natural: false,
                             using: Vec::new(),
+                            cross: false,
                         };
                         // rowid seek `0` (cheapest) < secondary-index / clustered-PK
                         // seek `1` < materialised scan `2`.
@@ -33666,6 +33708,7 @@ impl Connection {
                         on: from.joins[ji].on.clone(),
                         natural: false,
                         using: Vec::new(),
+                        cross: false,
                     }
                 })
                 .collect(),
@@ -44496,6 +44539,16 @@ impl IndexMeta {
 impl Connection {
     /// Run `body` with `outer`'s row pushed as a correlation frame, then pop it
     /// (even on error). The subquery runs with the outer query's parameters.
+    /// Run a scalar / `EXISTS` subquery, of which only the first row is used:
+    /// a plain query block may stop producing rows after it.
+    fn run_select_first_row(&self, sel: &Select, params: &Params) -> Result<QueryResult> {
+        let simple = sel.ctes.is_empty() && sel.compound.is_empty();
+        self.subquery_first_row.set(simple);
+        let r = self.run_select(sel, params);
+        self.subquery_first_row.set(false);
+        r
+    }
+
     fn with_outer_frame<T>(
         &self,
         outer: &EvalCtx,
@@ -44669,7 +44722,7 @@ impl eval::Subqueries for Connection {
     }
     fn scalar(&self, select: &Select, outer: &EvalCtx) -> Result<Value> {
         self.with_outer_frame(outer, |params| {
-            let r = self.run_select(select, params)?;
+            let r = self.run_select_first_row(select, params)?;
             // A scalar subquery must yield exactly one column; sqlite rejects
             // `(SELECT 1, 2)` ("sub-select returns 2 columns - expected 1") rather
             // than silently taking the first. (Row-value / `IN` subqueries use the
@@ -44747,7 +44800,7 @@ impl eval::Subqueries for Connection {
 
     fn exists(&self, select: &Select, outer: &EvalCtx) -> Result<bool> {
         self.with_outer_frame(outer, |params| {
-            Ok(!self.run_select(select, params)?.rows.is_empty())
+            Ok(!self.run_select_first_row(select, params)?.rows.is_empty())
         })
     }
 
