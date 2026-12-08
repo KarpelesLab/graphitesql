@@ -127,6 +127,11 @@ pub struct AggParse {
     /// Errors recorded (`pParse->nErr`) by the name-resolution walk in
     /// progress.
     pub n_nc_err: u32,
+    /// `pNC->pWinSelect` of the query being resolved (window functions
+    /// area).
+    pub win_sel: Option<super::window::WinSelectCtx>,
+    /// Window identities handed out so far (`Window::i_win`).
+    pub n_win: u32,
 }
 
 /// The `TK_AGG_COLUMN` / `TK_AGG_FUNCTION` cases of
@@ -978,7 +983,7 @@ fn expr_group_by_operand_unsafe(p: &Parse, e: &Expr, gb: &ExprList) -> Result<bo
 
 /// `sqlite3ExprIsConstantOrGroupBy` (`exprNodeIsConstantOrGroupBy` +
 /// `exprNodeIsConstant` with eCode 1).
-fn is_constant_or_group_by(p: &Parse, e: &Expr, gb: &ExprList) -> Result<bool> {
+pub(super) fn is_constant_or_group_by(p: &Parse, e: &Expr, gb: &ExprList) -> Result<bool> {
     if expr_is_binary_group_by_term(p, e, gb)? {
         return Ok(true);
     }

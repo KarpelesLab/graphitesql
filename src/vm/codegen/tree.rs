@@ -433,6 +433,15 @@ pub struct Select {
     // --- subqueries area ---
     /// `pWith`: the WITH clause attached to this select.
     pub p_with: Option<alloc::rc::Rc<With>>,
+    // --- window functions area (codegen::window) ---
+    /// `pWinDefn`: the WINDOW clause, in source order.
+    pub p_win_defn: Vec<super::window::Window>,
+    /// `pWin`: identities (`Window::i_win`) of the window functions to
+    /// process for this SELECT, head first (`sqlite3WindowLink` prepends).
+    pub p_win: Vec<u32>,
+    /// The windows of `p_win`, set up by `sqlite3WindowRewrite` (head
+    /// first): what `sqlite3WindowCodeInit` / `sqlite3WindowCodeStep` read.
+    pub p_win_obj: Vec<super::window::Window>,
 }
 
 /// One common table expression (`struct Cte`).
@@ -485,6 +494,10 @@ pub const SF_PushDown: u32 = 0x1000000;
 pub const SF_CopyCte: u32 = 0x4000000;
 /// `SF_OrderByReqd`: the ORDER BY clause may not be omitted.
 pub const SF_OrderByReqd: u32 = 0x8000000;
+/// `SF_WinRewrite`: the window-function rewrite has been done.
+pub const SF_WinRewrite: u32 = 0x0100000;
+/// `SF_MultiPart`: has multiple incompatible PARTITIONs.
+pub const SF_MultiPart: u32 = 0x2000000;
 /// `SF_UpdateFrom`.
 pub const SF_UpdateFrom: u32 = 0x10000000;
 /// `SF_Correlated`: references the outer context.
@@ -627,6 +640,27 @@ fn expr_add_select(mut e: Expr, sel: Select) -> Expr {
     e.flags |= EP_xIsSelect | EP_Subquery;
     e.set_height_and_flags();
     e
+}
+
+/// The offset argument of `lag()` / `lead()` as written: graphite's parser
+/// wraps it in a `CASE WHEN CAST(x AS INTEGER) = CAST(x AS REAL) THEN x
+/// ELSE 1e15 END` guard for the legacy engine.
+fn unwrap_lag_lead_offset_guard(a: &ast::Expr) -> &ast::Expr {
+    match a {
+        ast::Expr::Case {
+            operand: None,
+            when_then,
+            else_result: Some(els),
+        } if when_then.len() == 1
+            && matches!(
+                **els,
+                ast::Expr::Literal(ast::Literal::Integer(1_000_000_000_000_000))
+            ) =>
+        {
+            &when_then[0].1
+        }
+        _ => a,
+    }
 }
 
 /// Build an [`Expr`] from an AST expression (the parse.y actions).
@@ -922,7 +956,14 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
                 None
             } else {
                 let mut list = ExprList::default();
-                for a in args {
+                let lag_lead = over.is_some()
+                    && (name.eq_ignore_ascii_case("lag") || name.eq_ignore_ascii_case("lead"));
+                for (i, a) in args.iter().enumerate() {
+                    let a = if lag_lead && i == 1 {
+                        unwrap_lag_lead_offset_guard(a)
+                    } else {
+                        a
+                    };
                     list.append(expr_from_ast(a, vars)?);
                 }
                 Some(list)

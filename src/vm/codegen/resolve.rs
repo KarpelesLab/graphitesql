@@ -169,7 +169,9 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
                 set_error(p, msg.clone());
                 return Err(Error::Error(msg));
             }
-            // resolveAlias
+            // resolveAlias: sqlite3ExprDup makes new (unlinked) windows.
+            let mut p_orig = p_orig;
+            super::window::window_clear_ids(&mut p_orig);
             *e = p_orig;
             return Ok(());
         }
@@ -387,8 +389,31 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
             e.p_left.as_deref_mut().and_then(|o| o.x_list.as_mut()),
         )?;
         if p_win_is && p.agg.n_nc_err == 0 {
-            // sqlite3WindowUpdate / sqlite3WindowLink (window.c).
-            return Err(Error::Unsupported("vm: window functions"));
+            // sqlite3WindowUpdate, then the window's own expressions, then
+            // sqlite3WindowLink (window.c).
+            let def = p_def.clone().expect("window function def");
+            let defn = p
+                .agg
+                .win_sel
+                .as_ref()
+                .map(|c| c.defn.clone())
+                .unwrap_or_default();
+            let w = e.y_win.as_deref_mut().expect("window");
+            if let Err(msg) = super::window::sqlite3_window_update(&defn, w, &def) {
+                set_error(p, msg);
+            }
+            walk_expr_list(p, nc, w.p_partition.as_mut())?;
+            walk_expr_list(p, nc, w.p_order_by.as_mut())?;
+            if let Some(f) = w.p_filter.as_deref_mut() {
+                ignore_abort(resolve_expr_step(p, nc, f))?;
+            }
+            w.i_win = match p.agg.win_sel.as_mut() {
+                Some(ctx) => super::window::sqlite3_window_link(ctx, &mut p.agg.n_win, w),
+                None => 0,
+            };
+            nc.nc_flags |= NC_HasWin;
+            nc.nc_flags |= saved_allow_flags;
+            return Ok(());
         }
         if p_win_is {
             nc.nc_flags |= saved_allow_flags;
@@ -604,6 +629,9 @@ pub fn sqlite3_resolve_expr_names(p: &mut Parse, nc: &mut NameContext, e: &mut E
     }
     if nc.nc_flags & NC_HasAgg != 0 {
         e.flags |= EP_Agg;
+    }
+    if nc.nc_flags & NC_HasWin != 0 {
+        e.flags |= EP_Win;
     }
     nc.nc_flags |= saved_has_agg;
     Ok(())

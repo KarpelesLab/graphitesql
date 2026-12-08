@@ -1173,7 +1173,14 @@ fn code_vector_compare(p: &mut Parse, e: &Expr, dest: i32, op: u8, p5: u8) -> Re
 fn expr_code_function(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
     use super::func::*;
     if e.has(EP_WinFunc) {
-        return Err(Error::Unsupported("vm: window functions"));
+        // The result of a window function, computed by the window code
+        // (sqlite3WindowCodeStep) of the rewritten query.
+        return match e.y_win.as_deref() {
+            Some(w) if w.reg_result != 0 => Ok(w.reg_result),
+            _ => Err(Error::Unsupported(
+                "vm: window function outside a rewritten query",
+            )),
+        };
     }
     if p.ok_const_factor && sqlite3_expr_is_constant_not_join(e) {
         // SQL functions can be expensive: run constant calls just once.
@@ -1737,7 +1744,14 @@ fn sqlite3_expr_check_in(p: &mut Parse, e: &Expr) -> Result<()> {
             return Err(Error::Error(msg));
         }
     } else if n_vector != 1 {
-        let msg = alloc::string::String::from("row value misused");
+        // sqlite3VectorErrorMsg
+        let msg = match &e.left().x_select {
+            Some(sub) if e.left().op == TK_SELECT => format!(
+                "sub-select returns {} columns - expected 1",
+                sub.p_e_list.n_expr()
+            ),
+            _ => alloc::string::String::from("row value misused"),
+        };
         p.error_msg(msg.clone());
         return Err(Error::Error(msg));
     }

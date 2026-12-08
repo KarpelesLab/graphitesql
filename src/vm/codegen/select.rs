@@ -169,9 +169,6 @@ pub(super) struct DistinctCtx {
 
 /// Reject the parts of a SELECT this port does not handle yet.
 fn check_supported(s: &ast::Select) -> Result<()> {
-    if !s.window_defs.is_empty() {
-        return Err(Error::Unsupported("vm: SELECT shape not ported"));
-    }
     if let Some(f) = &s.from
         && (f.first.tvf_args.is_some() || f.joins.iter().any(|j| j.table.tvf_args.is_some()))
     {
@@ -252,6 +249,10 @@ pub(crate) fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Res
     if let Some(h) = &s.having {
         sel.p_having = Some(expr_from_ast(h, &mut p.vars)?);
     }
+    // window_clause (window functions area).
+    if !s.window_defs.is_empty() {
+        sel.p_win_defn = super::window::window_defn_from_ast(&s.window_defs, &mut p.vars)?;
+    }
     Ok(sel)
 }
 
@@ -317,6 +318,27 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
 /// per-term part): the result list, HAVING, WHERE, the ORDER BY of a
 /// singleton SELECT (`order_by`) and GROUP BY, setting `SF_Aggregate`.
 fn resolve_select_core(
+    p: &mut Parse,
+    sel: &mut Select,
+    order_by: Option<&mut ExprList>,
+) -> Result<()> {
+    // `sNC.pWinSelect = p`: the windows of this query link to it.
+    let ctx = super::window::WinSelectCtx {
+        defn: sel.p_win_defn.clone(),
+        ..Default::default()
+    };
+    let saved = p.agg.win_sel.replace(ctx);
+    let r = resolve_select_core_body(p, sel, order_by);
+    let ctx = core::mem::replace(&mut p.agg.win_sel, saved).expect("window context");
+    sel.p_win = ctx.linked.iter().map(|(id, _)| *id).collect();
+    if ctx.multi_part {
+        sel.sel_flags |= SF_MultiPart;
+    }
+    r
+}
+
+/// The body of [`resolve_select_core`].
+fn resolve_select_core_body(
     p: &mut Parse,
     sel: &mut Select,
     order_by: Option<&mut ExprList>,
@@ -408,7 +430,7 @@ fn resolve_select_core(
 /// `sqlite3ExprIsInteger(p, &v, 0, bRSI)`. graphite's parser folds a
 /// negative integer literal into one `TK_INTEGER`; it is the
 /// `TK_UMINUS`-over-`EP_IntValue` form of SQLite when it fits in an `int`.
-fn expr_is_integer(mut e: &Expr, b_rsi: bool) -> Option<i32> {
+pub(super) fn expr_is_integer(mut e: &Expr, b_rsi: bool) -> Option<i32> {
     let mut sign = 1i64;
     loop {
         if e.op == TK_INTEGER && e.has(EP_IntValue) {
@@ -490,7 +512,9 @@ fn expr_add_collate_string(e: Expr, z: &str) -> Expr {
 /// `resolveAlias`: turn `e` into a copy of result column `i_col`, keeping a
 /// COLLATE on `e`.
 fn resolve_alias(e_list: &ExprList, i_col: usize, e: &mut Expr) {
-    let dup = e_list.a[i_col].p_expr.clone();
+    let mut dup = e_list.a[i_col].p_expr.clone();
+    // sqlite3ExprDup: the windows of the copy are new, unlinked objects.
+    super::window::window_clear_ids(&mut dup);
     *e = if e.op == TK_COLLATE {
         let z = e.u_token.clone().unwrap_or_default();
         expr_add_collate_string(dup, &z)
@@ -1767,6 +1791,8 @@ fn sqlite3_select_body(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -
     if dest.e_dest == SRT_Output {
         generate_column_names(p, sel);
     }
+    // Window functions area: move the query into a FROM-clause subquery.
+    super::window::sqlite3_window_rewrite(p, sel)?;
     let is_agg = sel.sel_flags & SF_Aggregate != 0;
     // Subqueries area: OUTER JOIN strength reduction, ORDER BY elimination
     // in and flattening of FROM-clause subqueries (tag-select-0200).
@@ -1878,6 +1904,10 @@ fn sqlite3_select_body(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -
 
     // No aggregates and no GROUP BY.
     let wctrl_flags = (sel.sel_flags & SF_FixedLimit) as u16;
+    let has_win = !sel.p_win_obj.is_empty();
+    if has_win {
+        super::window::sqlite3_window_code_init(p, sel)?;
+    }
     let r = select_where_begin(
         p,
         sel,
@@ -1905,18 +1935,44 @@ fn sqlite3_select_body(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -
         p.v.change_to_noop(s_sort.addr_sort_index);
     }
     let w = r.w;
-    let (i_cont, i_brk) = (w.continue_label(), w.break_label());
-    select_inner_loop(
-        p,
-        sel,
-        -1,
-        Some(&mut s_sort),
-        Some(&s_distinct),
-        dest,
-        i_cont,
-        i_brk,
-    )?;
-    sqlite3_where_end(p, w)?;
+    if has_win {
+        let addr_gosub = p.make_label();
+        let i_cont = p.make_label();
+        let i_break = p.make_label();
+        let reg_gosub = p.alloc_mem();
+        super::window::sqlite3_window_code_step(p, sel, w, reg_gosub, addr_gosub)?;
+        p.v.add_op2(OP_Goto, 0, i_break);
+        p.resolve_label(addr_gosub);
+        p.v.noop_comment("inner-loop subroutine");
+        s_sort.label_ob_lopt = 0;
+        select_inner_loop(
+            p,
+            sel,
+            -1,
+            Some(&mut s_sort),
+            Some(&s_distinct),
+            dest,
+            i_cont,
+            i_break,
+        )?;
+        p.resolve_label(i_cont);
+        p.v.add_op1(OP_Return, reg_gosub);
+        p.v.comment("end inner-loop subroutine");
+        p.resolve_label(i_break);
+    } else {
+        let (i_cont, i_brk) = (w.continue_label(), w.break_label());
+        select_inner_loop(
+            p,
+            sel,
+            -1,
+            Some(&mut s_sort),
+            Some(&s_distinct),
+            dest,
+            i_cont,
+            i_brk,
+        )?;
+        sqlite3_where_end(p, w)?;
+    }
 
     if s_sort.p_order_by.is_some() {
         let n = sel.p_e_list.n_expr();
@@ -2539,6 +2595,11 @@ fn generate_with_recursive_query(
     sel: &mut Select,
     p_dest: &mut SelectDest,
 ) -> Result<()> {
+    if !sel.p_win.is_empty() {
+        let msg = String::from("cannot use window functions in recursive queries");
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
     let n_col = sel.p_e_list.n_expr();
     let addr_break = p.make_label();
     sel.n_select_row = 320;

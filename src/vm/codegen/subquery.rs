@@ -1261,8 +1261,14 @@ fn subst_expr(p: &Parse, x: &mut SubstContext, e: &mut Expr) -> Result<()> {
     } else if let Some(l) = &mut e.x_list {
         subst_expr_list(p, x, Some(l))?;
     }
-    if e.has(EP_WinFunc) {
-        return Err(Error::Unsupported("vm: window functions"));
+    if e.has(EP_WinFunc)
+        && let Some(w) = e.y_win.as_deref_mut()
+    {
+        if let Some(f) = w.p_filter.as_deref_mut() {
+            subst_expr(p, x, f)?;
+        }
+        subst_expr_list(p, x, w.p_partition.as_mut())?;
+        subst_expr_list(p, x, w.p_order_by.as_mut())?;
     }
     Ok(())
 }
@@ -1387,6 +1393,9 @@ fn flatten_subquery(p: &mut Parse, sel: &mut Select, i_from: usize, is_agg: bool
     let item = &sel.p_src.a[i_from];
     let i_parent = item.i_cursor;
     let sub = item.p_select.as_deref().expect("subquery");
+    if !sel.p_win.is_empty() || !sub.p_win.is_empty() {
+        return Ok(false); // (25)
+    }
     if sub.p_limit.is_some() && sel.p_limit.is_some() {
         return Ok(false); // (13)
     }
@@ -1445,8 +1454,9 @@ fn flatten_subquery(p: &mut Parse, sel: &mut Select, i_from: usize, is_agg: bool
             if x.sel_flags & (SF_Distinct | SF_Aggregate) != 0
                 || (x.p_prior.is_some() && x.op != TK_ALL)
                 || x.p_src.a.is_empty()
+                || !x.p_win.is_empty()
             {
-                return Ok(false); // (17b) (17a) (17c)
+                return Ok(false); // (17b) (17a) (17c) (17e)
             }
             if i_from > 0 && x.p_src.a[0].jointype & JT_LTORJ != 0 {
                 return Ok(false); // (17g) (27b)
@@ -1740,8 +1750,8 @@ fn push_down_where_terms(
         return Ok(0);
     };
     let item = &src.a[i_src];
-    if subq.sel_flags & SF_Recursive != 0 {
-        return Ok(0); // (2); SF_MultiPart is never set here
+    if subq.sel_flags & (SF_Recursive | SF_MultiPart) != 0 {
+        return Ok(0); // (2) (11)
     }
     if item.jointype & (JT_LTORJ | JT_RIGHT) != 0 {
         return Ok(0); // (10)
@@ -1757,6 +1767,9 @@ fn push_down_where_terms(
                 not_union_all = true;
                 b_collapse = true;
             }
+            if !x.p_win.is_empty() {
+                return Ok(0); // (6b)
+            }
         }
         if not_union_all {
             for x in select_arms(subq) {
@@ -1768,8 +1781,13 @@ fn push_down_where_terms(
                 }
             }
         }
-    } else if subq.sel_flags & SF_Distinct != 0 {
-        b_collapse = true;
+    } else {
+        if super::window::select_head_window(subq).is_some_and(|w| w.p_partition.is_none()) {
+            return Ok(0);
+        }
+        if subq.sel_flags & SF_Distinct != 0 {
+            b_collapse = true;
+        }
     }
     if subq.p_limit.is_some() {
         return Ok(0); // (3)
@@ -1814,6 +1832,14 @@ fn push_down_where_terms(
             p_c_list: Some(&c_list),
         };
         subst_expr(p, &mut x, &mut new)?;
+        if let Some(hw) = super::window::select_head_window(s) {
+            // pushDownWindowCheck: restriction (6c).
+            let part = hw.p_partition.unwrap_or_default();
+            if !super::aggregate::is_constant_or_group_by(p, &new, &part)? {
+                n_chng -= 1;
+                break;
+            }
+        }
         if s.sel_flags & SF_Aggregate != 0 {
             s.p_having = super::from::sqlite3_expr_and(s.p_having.take(), Some(new));
         } else {
@@ -1836,6 +1862,9 @@ fn disable_unused_subquery_result_columns(item: &SrcItem, sub: &mut Select) -> u
             return 0;
         }
         if x.p_prior.is_some() && x.op != TK_ALL {
+            return 0;
+        }
+        if !x.p_win.is_empty() {
             return 0;
         }
     }

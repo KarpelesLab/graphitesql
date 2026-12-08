@@ -150,6 +150,9 @@ pub struct VdbeExec<'v> {
     pub prog: program::ProgramState,
     /// DDL area: transaction / schema state (`exec_ddl`).
     pub ddl: super::exec_ddl::DdlExec,
+    /// `OP_OpenDup` groups (window functions): cursor -> the cursor whose
+    /// ephemeral table it duplicates.
+    pub(crate) eph_dups: BTreeMap<usize, usize>,
 }
 
 /// `p->apCsr[i]`, borrowing only the cursor array.
@@ -342,6 +345,7 @@ impl<'v> VdbeExec<'v> {
             agg_ctx: BTreeMap::new(),
             prog: program::ProgramState::default(),
             ddl: super::exec_ddl::DdlExec::default(),
+            eph_dups: BTreeMap::new(),
         }
     }
 
@@ -367,7 +371,7 @@ impl<'v> VdbeExec<'v> {
         }
     }
 
-    fn alloc_cursor(&mut self, i: i32, c: VdbeCursor) -> &mut VdbeCursor {
+    pub(super) fn alloc_cursor(&mut self, i: i32, c: VdbeCursor) -> &mut VdbeCursor {
         let i = i as usize;
         if self.cursors.len() <= i {
             self.cursors.resize_with(i + 1, || None);
@@ -449,6 +453,9 @@ impl<'v> VdbeExec<'v> {
                 .get(pc)
                 .ok_or_else(|| Error::Error("vm: program counter out of range".into()))?;
             self.pc += 1;
+            if !self.eph_dups.is_empty() {
+                self.claim_dup_eph(op)?;
+            }
             match op.opcode {
                 OP_Init => {
                     self.pc = op.p2;
@@ -1571,7 +1578,7 @@ impl<'v> VdbeExec<'v> {
                 OP_Function | OP_PureFunc => self.op_function(op, env)?,
                 OP_AggStep | OP_AggStep1 | OP_AggInverse => self.op_agg_step(op, env)?,
                 OP_AggValue | OP_AggFinal => self.op_agg_final(op, env)?,
-                OP_OpenDup => return Err(Error::Unsupported("vm: opcode OpenDup")),
+                OP_OpenDup => self.op_open_dup(op)?,
                 OP_RowCell => return Err(Error::Unsupported("vm: opcode RowCell")),
                 OP_IFindKey => return Err(Error::Unsupported("vm: opcode IFindKey")),
                 OP_Program => {

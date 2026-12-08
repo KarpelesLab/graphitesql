@@ -15,15 +15,19 @@
 //! `sqlite3SkipAccumulatorLoad`: the preceding `OP_CollSeq`'s register is
 //! set to 1 so the bare columns of the row are not loaded.
 
+use super::cursor::{BtCursor, CACHE_STALE, CURTYPE_BTREE, VdbeCursor};
 use super::exec::{VdbeEnv, VdbeExec};
-use super::mem::{MEM_AGG, MEM_NULL, MEM_STR, MEM_SUBTYPE, Mem, sqlite3_mem_compare};
+use super::mem::{
+    MEM_AGG, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, MEM_SUBTYPE, Mem,
+    sqlite3_mem_compare,
+};
 use super::{P4, VdbeOp};
 use crate::error::{Error, Result};
 use crate::exec::eval::{DecimalSumAcc, PercentileAcc, SumState};
 use crate::exec::window_agg::GroupConcat;
 use crate::value::Value;
-use crate::vm::codegen::func::SQLITE_RESULT_SUBTYPE;
-use crate::vm::opcodes::OP_CollSeq;
+use crate::vm::codegen::func::{SQLITE_FUNC_WINDOW, SQLITE_RESULT_SUBTYPE};
+use crate::vm::opcodes::*;
 use crate::vm::schema::{CollSeq, FuncDef};
 use alloc::vec::Vec;
 
@@ -71,9 +75,65 @@ pub(crate) enum AggCtx {
     JsonObject {
         /// `jsonb_group_object`.
         blob: bool,
-        /// `(label, value)` pairs.
-        items: Vec<(alloc::string::String, crate::exec::json::Json)>,
+        /// `(label, value)` pairs; a NULL label keeps an (omitted)
+        /// placeholder entry, so that xInverse removes the right one.
+        items: Vec<(Option<alloc::string::String>, crate::exec::json::Json)>,
     },
+    // --- the built-in window functions (window.c) ---
+    /// `row_number()`.
+    RowNumber(i64),
+    /// `struct CallCount` of `dense_rank()`, `rank()`, `percent_rank()`,
+    /// `cume_dist()`.
+    CallCount {
+        /// Which function.
+        kind: WinKind,
+        /// `nValue`.
+        n_value: i64,
+        /// `nStep`.
+        n_step: i64,
+        /// `nTotal`.
+        n_total: i64,
+    },
+    /// `struct NtileCtx`.
+    Ntile {
+        /// `nTotal`.
+        n_total: i64,
+        /// `nParam`.
+        n_param: i64,
+        /// `iRow`.
+        i_row: i64,
+    },
+    /// `struct LastValueCtx`.
+    LastValue {
+        /// `pVal`.
+        val: Option<Mem>,
+        /// `nVal`.
+        n_val: i64,
+    },
+    /// `struct NthValueCtx` of `nth_value()` / `first_value()`.
+    NthValue {
+        /// `first_value()` rather than `nth_value()`.
+        first: bool,
+        /// `nStep`.
+        n_step: i64,
+        /// `pValue`.
+        value: Option<Mem>,
+    },
+    /// `lead()` / `lag()` (`noopStepFunc` / `noopValueFunc`).
+    Noop,
+}
+
+/// The `struct CallCount` window functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WinKind {
+    /// `dense_rank()`.
+    DenseRank,
+    /// `rank()`.
+    Rank,
+    /// `percent_rank()`.
+    PercentRank,
+    /// `cume_dist()`.
+    CumeDist,
 }
 
 impl AggCtx {
@@ -99,6 +159,36 @@ impl AggCtx {
                 blob: name.starts_with("jsonb"),
                 items: Vec::new(),
             },
+            _ if def.func_flags & SQLITE_FUNC_WINDOW != 0 => {
+                let cc = |kind| AggCtx::CallCount {
+                    kind,
+                    n_value: 0,
+                    n_step: 0,
+                    n_total: 0,
+                };
+                match name {
+                    "row_number" => AggCtx::RowNumber(0),
+                    "dense_rank" => cc(WinKind::DenseRank),
+                    "rank" => cc(WinKind::Rank),
+                    "percent_rank" => cc(WinKind::PercentRank),
+                    "cume_dist" => cc(WinKind::CumeDist),
+                    "ntile" => AggCtx::Ntile {
+                        n_total: 0,
+                        n_param: 0,
+                        i_row: 0,
+                    },
+                    "last_value" => AggCtx::LastValue {
+                        val: None,
+                        n_val: 0,
+                    },
+                    "nth_value" | "first_value" => AggCtx::NthValue {
+                        first: name == "first_value",
+                        n_step: 0,
+                        value: None,
+                    },
+                    _ => AggCtx::Noop,
+                }
+            }
             _ => match crate::util::percentile::PercentileKind::from_name(name) {
                 Some(k) => AggCtx::Percentile(PercentileAcc::new(k)),
                 None => return Err(Error::Unsupported("vm: aggregate function body")),
@@ -152,9 +242,87 @@ impl AggCtx {
             AggCtx::JsonObject { items, .. } => {
                 if argv[0].flags & MEM_NULL == 0 {
                     let k = crate::exec::eval::to_text(&argv[0].to_value());
-                    items.push((k, json_of(&argv[1])));
+                    items.push((Some(k), json_of(&argv[1])));
+                } else {
+                    items.push((None, crate::exec::json::Json::Null));
                 }
             }
+            AggCtx::RowNumber(n) => *n += 1,
+            AggCtx::CallCount {
+                kind,
+                n_value,
+                n_step,
+                n_total,
+            } => match kind {
+                WinKind::DenseRank => *n_step = 1,
+                WinKind::Rank => {
+                    *n_step += 1;
+                    if *n_value == 0 {
+                        *n_value = *n_step;
+                    }
+                }
+                WinKind::PercentRank | WinKind::CumeDist => *n_total += 1,
+            },
+            AggCtx::Ntile {
+                n_total, n_param, ..
+            } => {
+                let mut err = false;
+                if *n_total == 0 {
+                    *n_param = argv[0].int_value();
+                    err = *n_param <= 0;
+                }
+                *n_total += 1;
+                if err {
+                    return Err(Error::Error(
+                        "argument of ntile must be a positive integer".into(),
+                    ));
+                }
+            }
+            AggCtx::LastValue { val, n_val } => {
+                let mut m = Mem::default();
+                m.copy_from(&argv[0]);
+                *val = Some(m);
+                *n_val += 1;
+            }
+            AggCtx::NthValue {
+                first: true, value, ..
+            } => {
+                if value.is_none() {
+                    let mut m = Mem::default();
+                    m.copy_from(&argv[0]);
+                    *value = Some(m);
+                }
+            }
+            AggCtx::NthValue { n_step, value, .. } => {
+                const ERR: &str = "second argument to nth_value must be a positive integer";
+                // sqlite3_value_numeric_type
+                let mut a1 = Mem::default();
+                a1.copy_from(&argv[1]);
+                if a1.flags & MEM_STR != 0 && a1.flags & (MEM_INT | MEM_REAL | MEM_INTREAL) == 0 {
+                    a1.apply_numeric_affinity(false);
+                }
+                let i_val = match a1.value_type() {
+                    1 => a1.int_value(),
+                    2 => {
+                        let f = a1.real_value();
+                        if super::mem::sqlite3_real_to_i64(f) as f64 != f {
+                            return Err(Error::Error(ERR.into()));
+                        }
+                        f as i64
+                    }
+                    _ => return Err(Error::Error(ERR.into())),
+                };
+                if i_val <= 0 {
+                    return Err(Error::Error(ERR.into()));
+                }
+                *n_step += 1;
+                if i_val == *n_step {
+                    let mut m = Mem::default();
+                    m.copy_from(&argv[0]);
+                    *value = Some(m);
+                }
+            }
+            AggCtx::Noop => {}
         }
         Ok(false)
     }
@@ -186,13 +354,23 @@ impl AggCtx {
                     items.remove(0);
                 }
             }
+            AggCtx::CallCount { n_step, .. } => *n_step += 1,
+            AggCtx::Ntile { i_row, .. } => *i_row += 1,
+            AggCtx::LastValue { val, n_val } => {
+                *n_val -= 1;
+                if *n_val == 0 {
+                    *val = None;
+                }
+            }
+            AggCtx::NthValue { .. } | AggCtx::Noop => {}
             _ => return Err(Error::Unsupported("vm: xInverse of this aggregate")),
         }
         Ok(())
     }
 
-    /// `xValue` / `xFinalize`: the current result into `out`.
-    fn value(&self, out: &mut Mem) -> Result<()> {
+    /// `xValue` (`b_fin` false) / `xFinalize`: the current result into
+    /// `out`. The built-in window functions' xValue may update the context.
+    fn value(&mut self, out: &mut Mem, b_fin: bool) -> Result<()> {
         match self {
             AggCtx::Count(n) => out.set_int(*n),
             AggCtx::Sum(kind, st) => match kind {
@@ -218,11 +396,88 @@ impl AggCtx {
                 let j = crate::exec::json::Json::Object(
                     items
                         .iter()
-                        .map(|(k, v)| (k.clone(), None, v.clone()))
+                        .filter_map(|(k, v)| k.clone().map(|k| (k, None, v.clone())))
                         .collect(),
                 );
                 json_result(out, j, *blob);
             }
+            AggCtx::RowNumber(n) => out.set_int(*n),
+            AggCtx::CallCount {
+                kind,
+                n_value,
+                n_step,
+                n_total,
+            } => match kind {
+                WinKind::DenseRank => {
+                    if *n_step != 0 {
+                        *n_value += 1;
+                        *n_step = 0;
+                    }
+                    out.set_int(*n_value);
+                }
+                WinKind::Rank => {
+                    out.set_int(*n_value);
+                    *n_value = 0;
+                }
+                WinKind::PercentRank => {
+                    *n_value = *n_step;
+                    if *n_total > 1 {
+                        out.set_real(*n_value as f64 / (*n_total - 1) as f64);
+                    } else {
+                        out.set_real(0.0);
+                    }
+                }
+                WinKind::CumeDist => {
+                    let r = *n_step as f64 / *n_total as f64;
+                    if r.is_nan() {
+                        out.set_null();
+                    } else {
+                        out.set_real(r);
+                    }
+                }
+            },
+            AggCtx::Ntile {
+                n_total,
+                n_param,
+                i_row,
+            } => {
+                if *n_param > 0 {
+                    let n_size = i64::from((*n_total / *n_param) as i32);
+                    if n_size == 0 {
+                        out.set_int(*i_row + 1);
+                    } else {
+                        let n_large = *n_total - *n_param * n_size;
+                        let i_small = n_large * (n_size + 1);
+                        if *i_row < i_small {
+                            out.set_int(1 + *i_row / (n_size + 1));
+                        } else {
+                            out.set_int(1 + n_large + (*i_row - i_small) / n_size);
+                        }
+                    }
+                } else {
+                    out.set_null();
+                }
+            }
+            AggCtx::LastValue { val, .. } => {
+                match val.as_ref() {
+                    Some(v) => out.copy_from(v),
+                    None => out.set_null(),
+                }
+                if b_fin {
+                    *val = None;
+                }
+            }
+            AggCtx::NthValue { value, .. } => {
+                // nth_valueValueFunc / first_valueValueFunc are no-ops.
+                match value.as_ref() {
+                    Some(v) if b_fin => out.copy_from(v),
+                    _ => out.set_null(),
+                }
+                if b_fin {
+                    *value = None;
+                }
+            }
+            AggCtx::Noop => out.set_null(),
         }
         Ok(())
     }
@@ -291,17 +546,17 @@ impl VdbeExec<'_> {
             return Err(Error::Error("vm: OP_AggFinal without P4_FUNCDEF".into()));
         };
         let p1 = op.p1 as usize;
-        let fresh;
+        let mut fresh;
         let ctx = if self.a_mem[p1].flags & MEM_AGG != 0
-            && let Some(c) = self.agg_ctx.get(&p1)
+            && let Some(c) = self.agg_ctx.get_mut(&p1)
         {
             c
         } else {
             fresh = AggCtx::new(def)?;
-            &fresh
+            &mut fresh
         };
         let mut out = Mem::default();
-        ctx.value(&mut out)?;
+        ctx.value(&mut out, op.p3 == 0)?;
         if def.func_flags & SQLITE_RESULT_SUBTYPE == 0 {
             out.flags &= !MEM_SUBTYPE;
         }
@@ -312,6 +567,155 @@ impl VdbeExec<'_> {
             // sqlite3VdbeMemFinalize: the context is released.
             self.agg_ctx.remove(&p1);
             self.a_mem[p1] = out;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------
+// OP_OpenDup: several cursors on one ephemeral table (window functions).
+// ---------------------------------------------------------------------
+
+/// Whether `opcode` uses `P1` as a cursor number.
+fn op_uses_cursor_p1(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        OP_Rewind
+            | OP_Last
+            | OP_Next
+            | OP_Prev
+            | OP_Column
+            | OP_Rowid
+            | OP_RowData
+            | OP_Delete
+            | OP_Insert
+            | OP_NewRowid
+            | OP_SeekRowid
+            | OP_NotExists
+            | OP_SeekGE
+            | OP_SeekGT
+            | OP_SeekLE
+            | OP_SeekLT
+            | OP_ResetSorter
+            | OP_IdxInsert
+            | OP_IdxDelete
+            | OP_NullRow
+            | OP_Close
+            | OP_Found
+            | OP_NotFound
+            | OP_NoConflict
+            | OP_Sequence
+            | OP_Count
+    )
+}
+
+/// Whether `opcode` modifies the b-tree of its cursor.
+fn op_writes_cursor_p1(opcode: u8) -> bool {
+    matches!(
+        opcode,
+        OP_Insert | OP_Delete | OP_IdxInsert | OP_IdxDelete | OP_ResetSorter
+    )
+}
+
+impl VdbeExec<'_> {
+    /// `case OP_OpenDup`: cursor `P1` on the same ephemeral table as cursor
+    /// `P2`.
+    ///
+    /// The private database of an ephemeral table is owned by one cursor
+    /// (`VdbeCursor::eph`); the cursors of a duplicate group hand it to
+    /// whichever member is about to be used (see [`Self::claim_dup_eph`]).
+    pub(crate) fn op_open_dup(&mut self, op: &VdbeOp) -> Result<()> {
+        let p2 = op.p2 as usize;
+        let (root, ki, n_field) = match self.cursors.get(p2).and_then(|c| c.as_deref()) {
+            Some(c) if c.is_ephemeral && c.e_cur_type == CURTYPE_BTREE => {
+                (c.bt.root, c.key_info.clone(), c.n_field)
+            }
+            _ => {
+                return Err(Error::Error(
+                    "vm: OP_OpenDup of a non-ephemeral cursor".into(),
+                ));
+            }
+        };
+        let group = self.eph_dups.get(&p2).copied().unwrap_or(p2);
+        let mut c = VdbeCursor::new(CURTYPE_BTREE, -1, n_field, BtCursor::new(root, ki));
+        c.is_ephemeral = true;
+        c.null_row = true;
+        self.alloc_cursor(op.p1, c);
+        self.eph_dups.insert(op.p1 as usize, group);
+        Ok(())
+    }
+
+    /// Before an opcode on a cursor of an `OP_OpenDup` group: give the
+    /// group's ephemeral database to that cursor, and before a write save
+    /// the positions of the other members (`saveAllCursors`).
+    pub(crate) fn claim_dup_eph(&mut self, op: &VdbeOp) -> Result<()> {
+        if !op_uses_cursor_p1(op.opcode) {
+            return Ok(());
+        }
+        let cur = op.p1 as usize;
+        let group = match self.eph_dups.get(&cur) {
+            Some(g) => *g,
+            None if self.eph_dups.values().any(|g| *g == cur) => cur,
+            None => return Ok(()),
+        };
+        let mut members: Vec<usize> = alloc::vec![group];
+        members.extend(
+            self.eph_dups
+                .iter()
+                .filter(|(_, g)| **g == group)
+                .map(|(c, _)| *c),
+        );
+        let holds = |cs: &[Option<alloc::boxed::Box<VdbeCursor>>], i: usize| {
+            cs.get(i)
+                .and_then(|c| c.as_deref())
+                .is_some_and(|c| c.eph.is_some())
+        };
+        if !holds(&self.cursors, cur) {
+            let Some(&from) = members.iter().find(|&&m| holds(&self.cursors, m)) else {
+                return Ok(());
+            };
+            let eph = self.cursors[from]
+                .as_deref_mut()
+                .expect("cursor")
+                .eph
+                .take();
+            match self.cursors.get_mut(cur).and_then(|c| c.as_deref_mut()) {
+                Some(c) => c.eph = eph,
+                None => self.cursors[from].as_deref_mut().expect("cursor").eph = eph,
+            }
+        }
+        if op.opcode == OP_Close {
+            // Keep the database with another member of the group.
+            let eph = self.cursors[cur].as_deref_mut().and_then(|c| c.eph.take());
+            if let Some(&to) = members
+                .iter()
+                .find(|&&m| m != cur && self.cursors.get(m).is_some_and(|c| c.is_some()))
+            {
+                self.cursors[to].as_deref_mut().expect("cursor").eph = eph;
+            }
+            self.eph_dups.remove(&cur);
+            return Ok(());
+        }
+        if op_writes_cursor_p1(op.opcode) {
+            let Some(eph) = self.cursors[cur].as_deref_mut().and_then(|c| c.eph.take()) else {
+                return Ok(());
+            };
+            for &m in &members {
+                if m == cur {
+                    continue;
+                }
+                if let Some(c) = self.cursors.get_mut(m).and_then(|c| c.as_deref_mut()) {
+                    if op.opcode == OP_ResetSorter {
+                        // sqlite3BtreeClearTable: the table is emptied.
+                        c.bt = BtCursor::new(c.bt.root, c.key_info.clone());
+                        c.null_row = true;
+                    } else {
+                        c.bt.save_position(&*eph)?;
+                    }
+                    c.cache_status = CACHE_STALE;
+                }
+            }
+            self.cursors[cur].as_deref_mut().expect("cursor").eph = Some(eph);
         }
         Ok(())
     }
