@@ -137,6 +137,16 @@ fn constant(r: &mut Rng) -> String {
 }
 
 fn gen_query(r: &mut Rng) -> String {
+    gen_query_shape(r, false)
+}
+
+/// Joins that also carry `IN` lists and `OR` terms (OR-to-IN conversion,
+/// multi-index OR scans, combined disjuncts).
+fn gen_query_wide(r: &mut Rng) -> String {
+    gen_query_shape(r, true)
+}
+
+fn gen_query_shape(r: &mut Rng, wide: bool) -> String {
     let names = ["a", "b", "c", "d", "e"];
     let n = 2 + r.below(3);
     let mut tabs: Vec<(String, String)> = Vec::new(); // (table, alias)
@@ -157,7 +167,13 @@ fn gen_query(r: &mut Rng) -> String {
         let j = r.below(i);
         let lhs = col(r, i, &tabs);
         let rhs = col(r, j, &tabs);
-        let term = match r.below(10) {
+        let term = match r.below(if wide { 13 } else { 10 }) {
+            10 => format!("({lhs} = {rhs} OR {lhs} = {})", constant(r)),
+            11 => {
+                let other = col(r, i, &tabs);
+                format!("({lhs} = {rhs} OR {other} < {rhs})")
+            }
+            12 => format!("{lhs} IN ({rhs}, {}, {})", constant(r), constant(r)),
             0 => format!("{lhs} < {rhs}"),
             1 => format!("+{lhs} = {rhs}"),
             2 => format!("{lhs} = {rhs} + 1"),
@@ -177,7 +193,15 @@ fn gen_query(r: &mut Rng) -> String {
         let i = r.below(n);
         let c = col(r, i, &tabs);
         let k = constant(r);
-        let term = match r.below(7) {
+        let term = match r.below(if wide { 11 } else { 7 }) {
+            7 => format!("{c} IN ({k}, {}, {})", constant(r), constant(r)),
+            8 => format!("({c} = {k} OR {c} > {})", constant(r)),
+            9 => {
+                let j = r.below(n);
+                let d = col(r, j, &tabs);
+                format!("({c} = {k} OR {d} = {})", constant(r))
+            }
+            10 => format!("({c} < {k} OR {c} = {k})"),
             0 => format!("{c} > {k}"),
             1 => format!("{c} <= {k}"),
             2 => format!("{c} BETWEEN {k} AND {}", constant(r)),
@@ -273,32 +297,47 @@ fn render(result: &graphitesql::QueryResult) -> String {
 /// A correlated scalar / `EXISTS` subquery over one table, inside a
 /// one-table outer query.
 fn gen_correlated(r: &mut Rng) -> String {
+    gen_correlated_shape(r, false)
+}
+
+/// Correlated subqueries including the shapes the planner historically
+/// declined: a join inside the subquery, the same outer column in two
+/// terms, an outer column against the NOCASE `b.y`, and `IN` / `OR` terms.
+fn gen_correlated_wide(r: &mut Rng) -> String {
+    gen_correlated_shape(r, true)
+}
+
+fn gen_correlated_shape(r: &mut Rng, wide: bool) -> String {
     let names = ["a", "b", "c", "d", "e"];
     let outer = r.pick(&names).to_string();
     let ocol = |r: &mut Rng| format!("t0.{}", r.pick(columns(&outer)));
-    // One inner table: the planner declines a join inside a correlated
-    // subquery (and the historical path does not reproduce SQLite there).
-    let n_in = 1;
+    let n_in = if wide { 1 + r.below(2) } else { 1 };
     let inner: Vec<String> = (0..n_in).map(|_| r.pick(&names).to_string()).collect();
     let icol = |r: &mut Rng, i: usize| format!("u{i}.{}", r.pick(columns(&inner[i])));
     let mut terms: Vec<String> = Vec::new();
-    // The correlation. Shapes the planner declines (the same outer column
-    // in two terms; an outer column against the NOCASE `b.y`) are left out:
-    // the historical path does not reproduce SQLite's row choice for them.
+    // The correlation.
     let mut outer_used: Vec<String> = Vec::new();
     for _ in 0..1 + r.below(2) {
         let i = r.below(n_in);
         let (a, b) = (icol(r, i), ocol(r));
-        if outer_used.contains(&b) || (inner[i] == "b" && a.ends_with(".y")) {
+        if !wide && (outer_used.contains(&b) || (inner[i] == "b" && a.ends_with(".y"))) {
             continue;
         }
         outer_used.push(b.clone());
-        terms.push(match r.below(9) {
+        let n_shapes = if wide { 13 } else { 9 };
+        terms.push(match r.below(n_shapes) {
             0 => format!("{a} < {b}"),
             1 => format!("{a} BETWEEN {b} AND {b} + 2"),
             2 => format!("{a} = {b} + 0"),
             3 => format!("5 + {a} = {b}"),
             4 => format!("{b} >= {a}"),
+            9 => format!("{a} IN ({b}, {}, {})", constant(r), constant(r)),
+            10 => format!("({a} = {b} OR {a} = {})", constant(r)),
+            11 => {
+                let c = icol(r, i);
+                format!("({a} = {b} OR {c} > {b})")
+            }
+            12 => format!("{a} IN ({b})"),
             _ => format!("{a} = {b}"),
         });
     }
@@ -310,9 +349,12 @@ fn gen_correlated(r: &mut Rng) -> String {
         let i = r.below(n_in);
         let c = icol(r, i);
         let k = constant(r);
-        terms.push(match r.below(3) {
+        let n_shapes = if wide { 5 } else { 3 };
+        terms.push(match r.below(n_shapes) {
             0 => format!("{c} > {k}"),
             1 => format!("{c} IS NOT NULL"),
+            3 => format!("{c} IN ({k}, {})", constant(r)),
+            4 => format!("({c} = {k} OR {c} < {})", constant(r)),
             _ => format!("{c} = {k}"),
         });
     }
@@ -363,12 +405,27 @@ fn join_order_matches_sqlite3() {
 }
 
 #[test]
+fn join_order_wide_shapes_match_sqlite3() {
+    run_corpus(gen_query_wide, 0x7a3c_5e1d_0b92_f468, 700, "wide joins");
+}
+
+#[test]
 fn correlated_subqueries_match_sqlite3() {
     run_corpus(
         gen_correlated,
         0x0f1e_2d3c_4b5a_6978,
         500,
         "correlated subqueries",
+    );
+}
+
+#[test]
+fn correlated_subquery_wide_shapes_match_sqlite3() {
+    run_corpus(
+        gen_correlated_wide,
+        0x5eed_c044_e1a7_ed00,
+        500,
+        "wide correlated subqueries",
     );
 }
 
@@ -472,6 +529,83 @@ fn run_corpus(make: fn(&mut Rng) -> String, default_seed: u64, default_n: usize,
             failures.len(),
             queries.len(),
             shown.join("\n")
+        );
+    }
+}
+
+/// A join whose selective constraint is a bound parameter on the second
+/// table is planned (driven from that table, seeking the other) exactly as
+/// with a literal, on both engines: the same rows as the literal form, which
+/// matches `sqlite3`, and no full scan per row.
+#[test]
+fn bound_parameter_join_is_planned() {
+    let mut db = Connection::open_memory().unwrap();
+    db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, c TEXT)")
+        .unwrap();
+    db.execute("CREATE TABLE u(id INTEGER PRIMARY KEY, t_a INT)")
+        .unwrap();
+    db.execute("CREATE INDEX t_a ON t(a)").unwrap();
+    db.execute("BEGIN").unwrap();
+    for i in 1..=3000 {
+        db.execute(&format!("INSERT INTO t VALUES({i},{},'c{i}')", i % 500))
+            .unwrap();
+        db.execute(&format!("INSERT INTO u VALUES({i},{})", (i * 7) % 500))
+            .unwrap();
+    }
+    db.execute("COMMIT").unwrap();
+    let params = graphitesql::exec::eval::Params {
+        positional: vec![Value::Integer(1234)],
+        named: Vec::new(),
+    };
+    let have_cli = Command::new("sqlite3").arg("--version").output().is_ok();
+    for sql in [
+        "SELECT t.c FROM u JOIN t ON t.a=u.t_a WHERE u.id=?1",
+        "SELECT t.c FROM t JOIN u ON t.a=u.t_a WHERE u.id=?1",
+        "SELECT t.c FROM t, u WHERE t.a=u.t_a AND u.id=?1",
+    ] {
+        let lit = sql.replace("?1", "1234");
+        for vdbe in [false, true] {
+            db.set_use_vdbe(vdbe);
+            let start = std::time::Instant::now();
+            let bound = render(&db.query_params(sql, &params).unwrap());
+            // Scanning a 3000-row table per outer row would take far longer.
+            assert!(
+                start.elapsed() < std::time::Duration::from_millis(500),
+                "{sql}: the bound parameter defeated the seek"
+            );
+            assert_eq!(bound, render(&db.query(&lit).unwrap()), "{sql}");
+        }
+        db.set_use_vdbe(false);
+        if !have_cli {
+            continue;
+        }
+        let script = format!(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, c TEXT);
+             CREATE TABLE u(id INTEGER PRIMARY KEY, t_a INT);
+             CREATE INDEX t_a ON t(a);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
+             INSERT INTO t SELECT i, i%500, 'c'||i FROM n;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
+             INSERT INTO u SELECT i, (i*7)%500 FROM n;
+             {lit};\n"
+        );
+        let mut child = Command::new("sqlite3")
+            .arg(":memory:")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            render(&db.query(&lit).unwrap()).trim_end(),
+            String::from_utf8_lossy(&out.stdout).trim_end(),
+            "{lit}"
         );
     }
 }

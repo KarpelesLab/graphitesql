@@ -37,24 +37,30 @@ use alloc::vec::Vec;
 pub(super) type LogEst = i16;
 
 // WhereTerm.eOperator bits (`WO_*`).
+const WO_IN: u16 = 0x0001;
 const WO_EQ: u16 = 0x0002;
 const WO_LT: u16 = 0x0004;
 const WO_LE: u16 = 0x0008;
 const WO_GT: u16 = 0x0010;
 const WO_GE: u16 = 0x0020;
+const WO_OR: u16 = 0x0200;
+const WO_AND: u16 = 0x0400;
 const WO_EQUIV: u16 = 0x0800;
+const WO_SINGLE: u16 = 0x01ff;
 const WO_ALL: u16 = 0x3fff;
 const WO_RANGE: u16 = WO_LT | WO_LE | WO_GT | WO_GE;
 
 // WhereLoop.wsFlags bits (`WHERE_*`).
 const WHERE_COLUMN_EQ: u32 = 0x0000_0001;
 const WHERE_COLUMN_RANGE: u32 = 0x0000_0002;
+const WHERE_COLUMN_IN: u32 = 0x0000_0004;
 const WHERE_TOP_LIMIT: u32 = 0x0000_0010;
 const WHERE_BTM_LIMIT: u32 = 0x0000_0020;
 const WHERE_IDX_ONLY: u32 = 0x0000_0040;
 const WHERE_IPK: u32 = 0x0000_0100;
 const WHERE_INDEXED: u32 = 0x0000_0200;
 const WHERE_ONEROW: u32 = 0x0000_1000;
+const WHERE_MULTI_OR: u32 = 0x0000_2000;
 const WHERE_AUTO_INDEX: u32 = 0x0000_4000;
 const WHERE_UNQ_WANTED: u32 = 0x0001_0000;
 const WHERE_TRANSCONS: u32 = 0x0020_0000;
@@ -242,6 +248,117 @@ struct Term<'a> {
     like_len: Option<i32>,
     /// `TERM_VNULL`: the virtual `x>NULL` term of an `x IS NOT NULL`.
     vnull: bool,
+    /// A `WO_IN` term's right-hand list.
+    in_list: Option<Vec<&'a Expr>>,
+    /// The WHERE clause (`WhereClause`) the term belongs to: 0 is the
+    /// statement's; others are OR / AND sub-clauses (see [`Clause`]).
+    wc: usize,
+    /// The term's expression (a virtual comparison copy: its parent's). For
+    /// a sub-clause term this is what the OR optimization filters with.
+    expr: Option<&'a Expr>,
+    /// The comparison's left operand after any in-place commute
+    /// (`pExpr->pLeft`).
+    lexpr: Option<&'a Expr>,
+    /// `EP_Commuted`.
+    commuted: bool,
+    /// `TERM_COPIED`: a commuted virtual copy of this term exists.
+    copied: bool,
+    /// `allowedOp(pExpr->op)`: a comparison, `IN`, `IS` or `IS NULL`.
+    allowed_op: bool,
+    /// A `WO_OR` term: its sub-clause and `WhereOrInfo.indexable`.
+    or_wc: Option<usize>,
+    indexable: u64,
+    /// A `WO_AND` subterm of an OR: its sub-clause.
+    and_wc: Option<usize>,
+}
+
+/// A `WhereClause` other than the statement's: an OR term's disjuncts, or
+/// one disjunct's conjuncts.
+struct Clause {
+    /// `pOuter`: the clause whose terms a scan of this one also sees.
+    outer: Option<usize>,
+    /// `op == TK_AND` (BETWEEN and LIKE are only split in an AND clause).
+    and: bool,
+}
+
+/// The terms a loop builder scans (`WhereLoopBuilder.pWC`): a clause (then
+/// its outer clauses), or the single-term clause `whereLoopAddOr` builds
+/// around one disjunct (then `outer`).
+#[derive(Clone, Copy)]
+enum View {
+    Clause(usize),
+    Single(usize, usize),
+}
+
+/// `WhereOrCost`.
+#[derive(Clone, Copy)]
+struct OrCost {
+    prereq: u64,
+    r_run: LogEst,
+    n_out: LogEst,
+}
+
+/// Where `whereLoopInsert` puts a loop: the loop list, or (inside
+/// `whereLoopAddOr`) only its cost into a `WhereOrSet`.
+enum Sink<'s> {
+    Loops(&'s mut Vec<WLoop>),
+    Or(&'s mut Vec<OrCost>),
+}
+
+impl Sink<'_> {
+    fn insert(&mut self, lp: WLoop) {
+        match self {
+            Sink::Loops(l) => insert_loop(l, lp),
+            Sink::Or(set) => {
+                if !lp.lterms.is_empty() {
+                    or_insert(set, lp.prereq, lp.r_run, lp.n_out);
+                }
+            }
+        }
+    }
+}
+
+/// `whereOrInsert` (`N_OR_COST` = 3).
+fn or_insert(set: &mut Vec<OrCost>, prereq: u64, r_run: LogEst, n_out: LogEst) {
+    let mut at = None;
+    for (i, p) in set.iter().enumerate() {
+        if r_run <= p.r_run && prereq & p.prereq == prereq {
+            at = Some(i);
+            break;
+        }
+        if p.r_run <= r_run && p.prereq & prereq == p.prereq {
+            return;
+        }
+    }
+    let i = match at {
+        Some(i) => i,
+        None if set.len() < 3 => {
+            set.push(OrCost {
+                prereq,
+                r_run,
+                n_out,
+            });
+            set.len() - 1
+        }
+        None => {
+            let mut m = 0;
+            for i in 1..set.len() {
+                if set[m].r_run > set[i].r_run {
+                    m = i;
+                }
+            }
+            if set[m].r_run <= r_run {
+                return;
+            }
+            m
+        }
+    };
+    let p = &mut set[i];
+    p.prereq = prereq;
+    p.r_run = r_run;
+    if p.n_out > n_out {
+        p.n_out = n_out;
+    }
 }
 
 /// Which access a loop uses.
@@ -253,6 +370,8 @@ enum Probe {
     Index(usize),
     /// An automatic (transient) index.
     Auto,
+    /// `WHERE_MULTI_OR`: one scan per disjunct of an OR term.
+    Or,
 }
 
 /// A `WhereLoop`.
@@ -279,6 +398,8 @@ pub(super) enum Access {
     FullScan,
     /// Seek one rowid.
     RowidEq(Expr),
+    /// Seek each rowid of an `IN` list, in ascending order.
+    RowidIn(Vec<Expr>),
     /// Scan a rowid range (each bound: value expression, operator).
     RowidRange(Option<(Expr, CmpOp)>, Option<(Expr, CmpOp)>),
     /// Scan an index: equality values for the leading `eq.len()` columns, then an
@@ -286,11 +407,15 @@ pub(super) enum Access {
     /// full (covering) index scan.
     Index {
         index: usize,
-        eq: Vec<(Expr, Option<Affinity>)>,
+        eq: Vec<EqKey>,
         lo: Option<Bound>,
         hi: Option<Bound>,
         covering: bool,
     },
+    /// `WHERE_MULTI_OR`: for each disjunct in turn, its own scan of the
+    /// table (`sub`), keeping the rows the disjunct (`filter`) accepts that
+    /// no earlier disjunct produced (the RowSet).
+    MultiOr(Vec<(Expr, Access)>),
     /// Probe an automatic index (`constructAutomaticIndex`): a covering index
     /// keyed by every equality the outer levels can drive, then the table's
     /// other used columns (BINARY), then the rowid — which is also the order
@@ -300,6 +425,24 @@ pub(super) enum Access {
         keys: Vec<(usize, Expr, Option<Affinity>, Collation)>,
         /// The remaining used columns, in column order.
         extras: Vec<usize>,
+    },
+}
+
+/// The value(s) an index scan's leading equality column is constrained to.
+#[derive(Debug)]
+pub(super) enum EqKey {
+    /// `column = value` (the affinity applied to the value first).
+    One(Expr, Option<Affinity>),
+    /// `column IN (list)`: each distinct value in turn, in the index
+    /// column's order (`codeEqualityTerm` over the ephemeral IN index).
+    In {
+        list: Vec<Expr>,
+        /// The affinity of the ephemeral index (the column's, REAL as NUMERIC).
+        aff: Option<Affinity>,
+        /// The column's collation (the IN comparison's).
+        coll: Collation,
+        /// A DESC index column: the list is walked in descending order.
+        desc: bool,
     },
 }
 
@@ -334,6 +477,91 @@ pub(super) struct JoinPlan {
     pub levels: Vec<Level>,
     /// The combined (declared-order) column list of the join.
     pub columns: Vec<ColumnInfo>,
+    /// `pWInfo->nRowOut`.
+    pub n_row_out: LogEst,
+}
+
+/// The parser's rewrite of `x [NOT] IN (constant)` into `x = +constant`
+/// (negated: `NOT (x = +constant)`), over the AND/OR structure the planner
+/// analyzes. `None` when nothing changes.
+fn rewrite_in1(e: &Expr) -> Option<Expr> {
+    match e {
+        Expr::Paren(x) => rewrite_in1(x).map(|x| Expr::Paren(Box::new(x))),
+        Expr::Binary {
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            left,
+            right,
+        } => {
+            let (l, r) = (rewrite_in1(left), rewrite_in1(right));
+            if l.is_none() && r.is_none() {
+                return None;
+            }
+            Some(Expr::Binary {
+                op: *op,
+                left: Box::new(l.unwrap_or_else(|| (**left).clone())),
+                right: Box::new(r.unwrap_or_else(|| (**right).clone())),
+            })
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+            candidate_affinity: None,
+        } if list.len() == 1
+            && parse_constant(&list[0])
+            && !has_collate(&list[0])
+            && !matches!(**expr, Expr::RowValue(_)) =>
+        {
+            let eq = Expr::Binary {
+                op: BinaryOp::Eq,
+                left: expr.clone(),
+                right: Box::new(Expr::Unary {
+                    op: UnaryOp::Identity,
+                    expr: Box::new(list[0].clone()),
+                }),
+            };
+            Some(if *negated {
+                Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(eq),
+                }
+            } else {
+                eq
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `sqlite3ExprIsConstant` as the parser sees an expression (before name
+/// resolution: no column, function or subquery is constant yet).
+fn parse_constant(e: &Expr) -> bool {
+    match e {
+        Expr::Literal(_) | Expr::Parameter(_) => true,
+        Expr::Paren(x) | Expr::Unary { expr: x, .. } | Expr::Cast { expr: x, .. } => {
+            parse_constant(x)
+        }
+        Expr::Collate { expr, .. } => parse_constant(expr),
+        Expr::IsNull { expr, .. } => parse_constant(expr),
+        Expr::Binary { left, right, .. } => parse_constant(left) && parse_constant(right),
+        Expr::Between {
+            expr, low, high, ..
+        } => parse_constant(expr) && parse_constant(low) && parse_constant(high),
+        Expr::InList { expr, list, .. } => parse_constant(expr) && list.iter().all(parse_constant),
+        Expr::Case {
+            operand,
+            when_then,
+            else_result,
+        } => {
+            operand.as_deref().is_none_or(parse_constant)
+                && when_then
+                    .iter()
+                    .all(|(w, t)| parse_constant(w) && parse_constant(t))
+                && else_result.as_deref().is_none_or(parse_constant)
+        }
+        Expr::RowValue(v) => v.iter().all(parse_constant),
+        _ => false,
+    }
 }
 
 /// Flatten a top-level `AND` (through parentheses) into its conjuncts.
@@ -350,6 +578,35 @@ fn split_and<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
         }
         _ => out.push(e),
     }
+}
+
+/// Flatten an `OR` (through parentheses) into its disjuncts, in order.
+fn split_or<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::Paren(x) => split_or(x, out),
+        Expr::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+        } => {
+            split_or(left, out);
+            split_or(right, out);
+        }
+        _ => out.push(e),
+    }
+}
+
+/// Whether an `OR` tree has an always-true/false operand (which
+/// `sqlite3ExprSimplifiedAndOr` would fold away).
+fn or_has_constant(e: &Expr) -> bool {
+    let mut d = Vec::new();
+    split_or(e, &mut d);
+    d.iter().any(|x| {
+        matches!(
+            unparen(x),
+            Expr::Literal(Literal::Integer(_) | Literal::Boolean(_))
+        )
+    })
 }
 
 fn unparen(mut e: &Expr) -> &Expr {
@@ -502,6 +759,62 @@ impl Scope<'_> {
         Some((Aff::of(aff), coll))
     }
 
+    /// Whether an outer column reference is an INTEGER PRIMARY KEY (SQLite's
+    /// `iColumn < 0`, so no collation): `None` when the outer frame cannot
+    /// tell (it records no table identity, only the source database), else
+    /// decided from every `main` table with a column of that name.
+    fn outer_ipk(&self, e: &Expr) -> Option<bool> {
+        let conn = self.outer?;
+        let Expr::Column { table, column, .. } = e else {
+            return None;
+        };
+        let scope = conn.outer_scope.borrow();
+        let mut info = None;
+        for frame in scope.iter().rev() {
+            if let Some(c) = frame.columns.iter().find(|c| {
+                c.name.eq_ignore_ascii_case(column)
+                    && table
+                        .as_deref()
+                        .is_none_or(|t| c.table.eq_ignore_ascii_case(t))
+            }) {
+                info = Some(c.clone());
+                break;
+            }
+            if eval::is_rowid_alias(column) && frame.rowid.is_some() {
+                return Some(true);
+            }
+        }
+        let info = info?;
+        if info.schema.as_deref() != Some("main") {
+            return None;
+        }
+        let (mut yes, mut no) = (false, false);
+        for obj in conn.schema.objects() {
+            if obj.obj_type != crate::schema::ObjectType::Table {
+                continue;
+            }
+            let Ok(meta) = conn.table_meta(&obj.name, None) else {
+                return None;
+            };
+            if let Some(ci) = meta
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(column))
+            {
+                if meta.ipk == Some(ci) {
+                    yes = true;
+                } else {
+                    no = true;
+                }
+            }
+        }
+        match (yes, no) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+
     /// Resolve a column reference to `(table, column)`; `Err` for an
     /// unresolvable, ambiguous or otherwise unsupported reference.
     fn resolve(&self, e: &Expr) -> PResult<ColRef> {
@@ -606,9 +919,64 @@ struct Analysis<'a, 't> {
     facts: Option<&'a core::cell::RefCell<Vec<(Expr, bool)>>>,
     /// Cleared when the plan bakes in a parameter's value (not cacheable).
     cacheable: Option<&'a core::cell::Cell<bool>>,
+    /// Only estimating `nRowOut` (see [`Connection::block_rows_out`]): a
+    /// subquery inside an `EXISTS` term is an opaque operand.
+    estimate: bool,
+    /// `pWInfo->pOrderBy != 0` (ORDER BY, GROUP BY or DISTINCT).
+    has_order: bool,
+    /// `WHERE_WANT_DISTINCT`.
+    distinct: bool,
+    /// The sub-clauses (index 0, the statement's own clause, is a placeholder).
+    clauses: Vec<Clause>,
+    /// Tables that count as constants (not in the mask set): the outer
+    /// levels of an OR sub-plan (see [`Analysis::or_access`]).
+    mask_out: u64,
+    /// `pTabList->nSrc <= 1`: `whereLoopOutputAdjust` does nothing (without
+    /// an ORDER BY).
+    single_table: bool,
 }
 
 impl<'a> Analysis<'a, '_> {
+    /// `sqlite3WhereGetMask` for a table (`0` for a constant one).
+    fn tab_mask(&self, t: usize) -> u64 {
+        if t < 64 {
+            (1u64 << t) & !self.mask_out
+        } else {
+            0
+        }
+    }
+
+    /// The terms of a view's own clause, in order (`pWC->a`).
+    fn view_terms(&self, v: View) -> Vec<usize> {
+        match v {
+            View::Single(k, _) => alloc::vec![k],
+            View::Clause(c) => (0..self.terms.len())
+                .filter(|&k| self.terms[k].wc == c)
+                .collect(),
+        }
+    }
+
+    /// Every term a scan through view `v` sees: its own, then each outer
+    /// clause's (`whereScanNext` following `pWC->pOuter`).
+    fn view_chain(&self, v: View) -> Vec<usize> {
+        let mut out = self.view_terms(v);
+        let mut next = match v {
+            View::Single(_, o) => Some(o),
+            View::Clause(c) => self.clauses[c].outer,
+        };
+        while let Some(c) = next {
+            out.extend(self.view_terms(View::Clause(c)));
+            next = self.clauses[c].outer;
+        }
+        out
+    }
+
+    /// A fresh term in the clause of term `of`.
+    fn child_term(&self, of: usize, virt: bool, parent: Option<usize>) -> Term<'a> {
+        let mut t = blank_term(virt, parent);
+        t.wc = self.terms[of].wc;
+        t
+    }
     /// `sqlite3WhereExprUsage`: the tables `e` references. A constant-propagated
     /// column counts as its constant (no table).
     fn usage(&self, e: &'a Expr) -> PResult<u64> {
@@ -631,6 +999,11 @@ impl<'a> Analysis<'a, '_> {
                     Err(_) => bad = true,
                 }
             }
+            // Only an `EXISTS` operand is modelled (as depending on every
+            // table), and only when estimating.
+            Expr::Exists { .. } if self.estimate => {
+                mask |= u64::MAX >> (64 - self.scope.tables.len().min(64));
+            }
             Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSelect { .. } => bad = true,
             Expr::Parameter(crate::sql::token::Param::Anonymous) => bad = true,
             Expr::Function {
@@ -646,7 +1019,11 @@ impl<'a> Analysis<'a, '_> {
             Expr::RowValue(_) => bad = true,
             _ => {}
         });
-        if bad { Err(Decline) } else { Ok(mask) }
+        if bad {
+            Err(Decline)
+        } else {
+            Ok(mask & !self.mask_out)
+        }
     }
 
     /// `!sqlite3ExprCanBeNull(e)`: a non-NULL literal or a NOT NULL / rowid
@@ -728,6 +1105,25 @@ impl<'a> Analysis<'a, '_> {
 
     /// `sqlite3BinaryCompareCollSeq(left, right)`.
     fn compare_coll(&self, left: &Expr, right: &Expr) -> PResult<Collation> {
+        Ok(self.compare_coll_seq(left, right)?.unwrap_or_default())
+    }
+
+    /// `sqlite3BinaryCompareCollSeq`: `None` when neither operand has a
+    /// collation (no COLLATE, and no column other than a rowid) — distinct
+    /// from an explicit BINARY where SQLite compares `CollSeq` pointers.
+    fn compare_coll_seq(&self, left: &Expr, right: &Expr) -> PResult<Option<Collation>> {
+        self.compare_coll_seq_as(left, right, false)
+    }
+
+    /// [`Analysis::compare_coll_seq`], reading an outer INTEGER column as an
+    /// INTEGER PRIMARY KEY (no collation) when `outer_int_ipk` (the outer
+    /// frame does not say which it is).
+    fn compare_coll_seq_as(
+        &self,
+        left: &Expr,
+        right: &Expr,
+        outer_int_ipk: bool,
+    ) -> PResult<Option<Collation>> {
         fn explicit(e: &Expr) -> Option<&str> {
             match e {
                 Expr::Collate { collation, .. } => Some(collation),
@@ -737,10 +1133,10 @@ impl<'a> Analysis<'a, '_> {
         }
         let named = |n: &str| crate::value::resolve_collation_name(n).ok_or(Decline);
         if let Some(n) = explicit(left) {
-            return named(n);
+            return named(n).map(Some);
         }
         if let Some(n) = explicit(right) {
-            return named(n);
+            return named(n).map(Some);
         }
         // As `eval::resolve_collation`: the column's collation, looking through
         // parentheses, COLLATE, unary `+` and CAST.
@@ -759,9 +1155,17 @@ impl<'a> Analysis<'a, '_> {
             // A rowid / INTEGER PRIMARY KEY column has no collation
             // (`iColumn < 0`), so the other operand's applies.
             if matches!(x, Expr::Column { .. }) {
-                if let Some((_, c)) = self.scope.outer_ref(x) {
+                if let Some((a, c)) = self.scope.outer_ref(x) {
                     // An outer BINARY may really be "no collation" (an outer
                     // INTEGER PRIMARY KEY): flag it for the check below.
+                    match self.scope.outer_ipk(x) {
+                        Some(true) => return None,
+                        Some(false) => return Some(c),
+                        None => {}
+                    }
+                    if outer_int_ipk && a == Aff::Integer && c == Collation::Binary {
+                        return None;
+                    }
                     return Some(c);
                 }
                 self.scope
@@ -784,7 +1188,9 @@ impl<'a> Analysis<'a, '_> {
             {
                 x = i;
             }
-            self.scope.outer_ref(x)
+            self.scope
+                .outer_ref(x)
+                .filter(|_| self.scope.outer_ipk(x).is_none())
         };
         // Whether an outer BINARY INTEGER column is an INTEGER PRIMARY KEY (no
         // collation) is not known here; that only matters when the other
@@ -794,7 +1200,7 @@ impl<'a> Analysis<'a, '_> {
         {
             return Err(Decline);
         }
-        Ok(col(left).or_else(|| col(right)).unwrap_or_default())
+        Ok(col(left).or_else(|| col(right)))
     }
 
     /// `sqlite3ExprIsInteger(p, &k, pParse, 1)` with `-1 <= k <= 1`.
@@ -882,7 +1288,9 @@ impl<'a> Analysis<'a, '_> {
             t.lhs_aff = l_aff;
             t.rhs_aff = r_aff;
             t.rhs = Some(right);
+            t.lexpr = Some(left);
             t.right_col = rcol_unfixed;
+            t.allowed_op = true;
         }
         if let Some(lc) = lcol {
             let t = &mut self.terms[idx];
@@ -903,6 +1311,11 @@ impl<'a> Analysis<'a, '_> {
                 let lcol_unfixed = lcol.filter(|_| !self.is_fixed(left));
                 let small = self.small_int(left);
                 let parent_conj = idx;
+                self.terms[idx].copied = true;
+                let (wc, expr, flipped) = {
+                    let t = &self.terms[idx];
+                    (t.wc, t.expr, !t.commuted)
+                };
                 self.push(Term {
                     virt: true,
                     parent: Some(parent_conj),
@@ -920,6 +1333,16 @@ impl<'a> Analysis<'a, '_> {
                     rhs_small_int: small,
                     like_len: None,
                     vnull: false,
+                    in_list: None,
+                    wc,
+                    expr,
+                    lexpr: Some(right),
+                    commuted: flipped,
+                    copied: false,
+                    allowed_op: true,
+                    or_wc: None,
+                    indexable: 0,
+                    and_wc: None,
                 });
             } else {
                 // Commute the term in place: `5 = x` becomes `x = 5`.
@@ -930,6 +1353,8 @@ impl<'a> Analysis<'a, '_> {
                 t.prereq_right = prereq_left;
                 t.op = Some(commuted);
                 t.rhs = Some(left);
+                t.lexpr = Some(right);
+                t.commuted = !t.commuted;
                 t.right_col = None;
                 t.lhs_aff = r_aff;
                 t.rhs_aff = l_aff;
@@ -937,6 +1362,291 @@ impl<'a> Analysis<'a, '_> {
             }
         }
         Ok(())
+    }
+
+    /// `exprAnalyze` for `lhs IN (list)` stored at term `idx` (a list of two
+    /// or more values: the parser turns a one-constant list into `lhs =
+    /// +value`, see [`rewrite_in1`]).
+    fn analyze_in(
+        &mut self,
+        idx: usize,
+        lhs: &'a Expr,
+        list: Vec<&'a Expr>,
+        coll: Option<Collation>,
+    ) -> PResult<()> {
+        if matches!(unparen(lhs), Expr::RowValue(_)) {
+            return Err(Decline);
+        }
+        let prereq_left = self.usage(lhs)?;
+        let mut prereq_right = 0;
+        for x in &list {
+            prereq_right |= self.usage(x)?;
+        }
+        let op_mask = if prereq_right & prereq_left == 0 {
+            WO_ALL
+        } else {
+            WO_EQUIV
+        };
+        let null = Expr::Literal(Literal::Null);
+        let coll = match coll {
+            Some(c) => c,
+            None => self.compare_coll(lhs, &null)?,
+        };
+        if matches!(coll, Collation::Custom(_)) {
+            return Err(Decline);
+        }
+        let l_aff = self.expr_aff(lhs);
+        let lcol = self.indexed_col(lhs)?;
+        let t = &mut self.terms[idx];
+        t.prereq_right = prereq_right;
+        t.prereq_all = prereq_left | prereq_right;
+        t.coll = coll;
+        // comparisonAffinity of an IN list: the left operand's, else BLOB.
+        t.cmp_aff = if l_aff == Aff::None { Aff::Blob } else { l_aff };
+        t.lhs_aff = l_aff;
+        t.op = None;
+        t.rhs = None;
+        t.left = lcol;
+        t.e_op = if lcol.is_some() { WO_IN & op_mask } else { 0 };
+        t.in_list = Some(list);
+        t.lexpr = Some(lhs);
+        t.allowed_op = true;
+        Ok(())
+    }
+
+    /// A new (sub-)clause.
+    fn new_clause(&mut self, outer: Option<usize>, and: bool) -> usize {
+        self.clauses.push(Clause { outer, and });
+        self.clauses.len() - 1
+    }
+
+    /// Add `exprs` as the base terms of clause `wc` and analyze them (last
+    /// first, as `sqlite3WhereExprAnalyze`). Returns their term indices.
+    fn add_clause_terms(&mut self, wc: usize, exprs: &[&'a Expr]) -> PResult<Vec<usize>> {
+        let mut ids = Vec::with_capacity(exprs.len());
+        for x in exprs {
+            let mut t = blank_term(false, None);
+            t.wc = wc;
+            t.expr = Some(x);
+            ids.push(self.push(t));
+        }
+        for (i, x) in exprs.iter().enumerate().rev() {
+            self.analyze(ids[i], x)?;
+        }
+        Ok(ids)
+    }
+
+    /// `exprAnalyzeOrTerm` for the OR term at `idx`.
+    fn analyze_or(&mut self, idx: usize, e: &'a Expr) -> PResult<()> {
+        let prereq_all = self.usage(e)?;
+        let s = self.new_clause(None, false);
+        let mut subs = Vec::new();
+        split_or(e, &mut subs);
+        self.add_clause_terms(s, &subs)?;
+        let wc = self.terms[idx].wc;
+        let members: Vec<usize> = self.view_terms(View::Clause(s));
+        let mut indexable = !0u64;
+        let mut chng_to_in = !0u64;
+        for &k in &members {
+            if indexable == 0 {
+                break;
+            }
+            if self.terms[k].e_op & WO_SINGLE == 0 {
+                chng_to_in = 0;
+                let a = self.new_clause(Some(wc), true);
+                let mut parts = Vec::new();
+                split_and(self.terms[k].expr.ok_or(Decline)?, &mut parts);
+                self.add_clause_terms(a, &parts)?;
+                {
+                    let t = &mut self.terms[k];
+                    t.and_wc = Some(a);
+                    t.e_op = WO_AND;
+                    t.left = None;
+                }
+                let mut b = 0u64;
+                for j in self.view_terms(View::Clause(a)) {
+                    let t = &self.terms[j];
+                    if t.allowed_op
+                        && let Some((tab, _)) = t.left
+                    {
+                        b |= self.tab_mask(tab);
+                    }
+                }
+                indexable &= b;
+            } else if self.terms[k].copied {
+                // Covered by its commuted copy.
+            } else {
+                let t = &self.terms[k];
+                let mut b = t.left.map_or(0, |(tab, _)| self.tab_mask(tab));
+                if t.virt
+                    && let Some(p) = t.parent
+                {
+                    b |= self.terms[p].left.map_or(0, |(tab, _)| self.tab_mask(tab));
+                }
+                indexable &= b;
+                if t.e_op & WO_EQ == 0 {
+                    chng_to_in = 0;
+                } else {
+                    chng_to_in &= b;
+                }
+            }
+        }
+        {
+            let t = &mut self.terms[idx];
+            t.prereq_all = prereq_all;
+            t.prereq_right = 0;
+            t.e_op = WO_OR;
+            t.left = None;
+            t.op = None;
+            t.or_wc = Some(s);
+            t.indexable = indexable;
+        }
+        // `x<5 OR x=5` also yields a virtual `x<=5`.
+        if indexable != 0 && members.len() == 2 {
+            let nth = |an: &Self, k: usize| -> Vec<usize> {
+                match an.terms[k].and_wc {
+                    Some(a) => an.view_terms(View::Clause(a)),
+                    None => alloc::vec![k],
+                }
+            };
+            for one in nth(self, members[0]) {
+                for two in nth(self, members[1]) {
+                    self.combine_disjuncts(wc, one, two)?;
+                }
+            }
+        }
+        if chng_to_in != 0 {
+            self.or_to_in(idx, &members, chng_to_in)?;
+        }
+        Ok(())
+    }
+
+    /// `whereCombineDisjuncts`.
+    fn combine_disjuncts(&mut self, wc: usize, one: usize, two: usize) -> PResult<()> {
+        const CMP: u16 = WO_EQ | WO_LT | WO_LE | WO_GT | WO_GE;
+        let (a, b) = (&self.terms[one], &self.terms[two]);
+        if a.vnull || b.vnull || a.e_op & CMP == 0 || b.e_op & CMP == 0 {
+            return Ok(());
+        }
+        let mut e_op = a.e_op | b.e_op;
+        if e_op & (WO_EQ | WO_LT | WO_LE) != e_op && e_op & (WO_EQ | WO_GT | WO_GE) != e_op {
+            return Ok(());
+        }
+        let (Some(al), Some(ar), Some(bl), Some(br)) = (a.lexpr, a.rhs, b.lexpr, b.rhs) else {
+            return Ok(());
+        };
+        if unparen(al) != unparen(bl) || unparen(ar) != unparen(br) || a.commuted != b.commuted {
+            return Ok(());
+        }
+        if e_op & (e_op - 1) != 0 {
+            e_op = if e_op & (WO_LT | WO_LE) != 0 {
+                WO_LE
+            } else {
+                WO_GE
+            };
+        }
+        let op = match e_op {
+            WO_EQ => CmpOp::Eq,
+            WO_LT => CmpOp::Lt,
+            WO_LE => CmpOp::Le,
+            WO_GT => CmpOp::Gt,
+            _ => CmpOp::Ge,
+        };
+        let commuted = a.commuted;
+        let mut t = blank_term(true, None);
+        t.wc = wc;
+        t.commuted = commuted;
+        let k = self.push(t);
+        self.analyze_cmp(k, op, al, ar)
+    }
+
+    /// `exprAnalyzeOrTerm` case 1: `x=A OR x=B OR …` on one column also
+    /// yields a virtual `x IN (A, B, …)` child of the OR term `idx`.
+    fn or_to_in(&mut self, idx: usize, members: &[usize], chng: u64) -> PResult<()> {
+        let mut ok_flags = alloc::vec![false; members.len()];
+        let mut ok = false;
+        let mut cur: Option<usize> = None;
+        let mut column = 0i32;
+        for _pass in 0..2 {
+            if ok {
+                break;
+            }
+            let mut start = None;
+            for (i, &k) in members.iter().enumerate() {
+                ok_flags[i] = false;
+                let t = &self.terms[k];
+                let Some((tab, col)) = t.left else { continue };
+                if Some(tab) == cur {
+                    continue;
+                }
+                if chng & self.tab_mask(tab) == 0 {
+                    continue;
+                }
+                cur = Some(tab);
+                column = col;
+                start = Some(i);
+                break;
+            }
+            let Some(start) = start else { break };
+            ok = true;
+            for (i, &k) in members.iter().enumerate().skip(start) {
+                if !ok {
+                    break;
+                }
+                let t = &self.terms[k];
+                match t.left {
+                    Some((tab, _)) if Some(tab) != cur => ok_flags[i] = false,
+                    Some((_, col)) if col != column => ok = false,
+                    None => ok = false,
+                    Some(_) => {
+                        let aff_r = t.rhs.map_or(Aff::None, |r| self.expr_aff(r));
+                        let aff_l = t.lexpr.map_or(Aff::None, |l| self.expr_aff(l));
+                        if aff_r != Aff::None && aff_r != aff_l {
+                            ok = false;
+                        } else {
+                            ok_flags[i] = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !ok {
+            return Ok(());
+        }
+        let mut list = Vec::new();
+        let mut left: Option<&'a Expr> = None;
+        let mut coll = (None, None);
+        for (i, &k) in members.iter().enumerate() {
+            if !ok_flags[i] {
+                continue;
+            }
+            let t = &self.terms[k];
+            let (Some(l), Some(r)) = (t.lexpr, t.rhs) else {
+                return Err(Decline);
+            };
+            // `sqlite3ExprCompareCollSeq`: in the original operand order. An
+            // outer INTEGER column may or may not be an INTEGER PRIMARY KEY
+            // (no collation): both readings are tracked.
+            let (a, b) = if t.commuted { (r, l) } else { (l, r) };
+            let this = (
+                self.compare_coll_seq_as(a, b, false)?,
+                self.compare_coll_seq_as(a, b, true)?,
+            );
+            list.push(r);
+            match left {
+                None => {
+                    left = Some(l);
+                    coll = this;
+                }
+                Some(_) if this.0 != coll.0 && this.1 != coll.1 => return Ok(()),
+                // The readings disagree on whether the collations match.
+                Some(_) if this.0 != coll.0 || this.1 != coll.1 => return Err(Decline),
+                Some(_) => {}
+            }
+        }
+        let Some(lhs) = left else { return Ok(()) };
+        let k = self.push(self.child_term(idx, true, Some(idx)));
+        self.analyze_in(k, lhs, list, Some(coll.0.unwrap_or_default()))
     }
 
     /// `termIsEquivalence` for `left op right` (both operands columns).
@@ -987,7 +1697,11 @@ impl<'a> Analysis<'a, '_> {
                     return self.analyze_cmp(idx, cop, left, right);
                 }
                 match op {
-                    BinaryOp::Or | BinaryOp::Is | BinaryOp::IsNot => return Err(Decline),
+                    // `sqlite3ExprSimplifiedAndOr` (an always-true/false
+                    // operand) is not modelled.
+                    BinaryOp::Or if or_has_constant(e) => return Err(Decline),
+                    BinaryOp::Or if !has_collate(e) => return self.analyze_or(idx, e),
+                    BinaryOp::Is | BinaryOp::IsNot => return Err(Decline),
                     BinaryOp::Like | BinaryOp::Glob => {
                         self.check_like(left, right)?;
                         self.analyze_opaque(idx, e)?;
@@ -1004,10 +1718,10 @@ impl<'a> Analysis<'a, '_> {
                 low,
                 high,
                 negated: false,
-            } => {
+            } if self.clauses[self.terms[idx].wc].and => {
                 self.analyze_opaque(idx, e)?;
                 for (cop, bound) in [(CmpOp::Ge, low), (CmpOp::Le, high)] {
-                    let child = self.push(blank_term(true, Some(idx)));
+                    let child = self.push(self.child_term(idx, true, Some(idx)));
                     self.analyze_cmp(child, cop, expr, bound)?;
                 }
                 Ok(())
@@ -1021,11 +1735,12 @@ impl<'a> Analysis<'a, '_> {
                 // `x IS NOT NULL` also yields a virtual `x>NULL` range term
                 // (TERM_VNULL) on a non-rowid column.
                 self.analyze_opaque(idx, e)?;
+                self.terms[idx].allowed_op = true;
                 if matches!(unparen(expr), Expr::Column { .. }) {
                     let c = self.scope.resolve(unparen(expr))?;
                     if c.1 >= 0 && !self.fixed.contains_key(&node_id(unparen(expr))) {
                         let aff = self.scope.col_aff(c);
-                        let mut t = blank_term(true, Some(idx));
+                        let mut t = self.child_term(idx, true, Some(idx));
                         t.left = Some(c);
                         t.e_op = WO_GT;
                         t.prereq_all = self.terms[idx].prereq_all;
@@ -1039,6 +1754,12 @@ impl<'a> Analysis<'a, '_> {
                 }
                 Ok(())
             }
+            Expr::InList {
+                expr,
+                list,
+                negated: false,
+                candidate_affinity: None,
+            } if !list.is_empty() => self.analyze_in(idx, expr, list.iter().collect(), None),
             Expr::InList { .. } | Expr::IsNull { .. } | Expr::InSelect { .. } => Err(Decline),
             Expr::Function { name, args, .. } => {
                 let n = name.to_ascii_lowercase();
@@ -1089,6 +1810,16 @@ fn blank_term<'a>(virt: bool, parent: Option<usize>) -> Term<'a> {
         rhs_small_int: false,
         like_len: None,
         vnull: false,
+        in_list: None,
+        wc: 0,
+        expr: None,
+        lexpr: None,
+        commuted: false,
+        copied: false,
+        allowed_op: false,
+        or_wc: None,
+        indexable: 0,
+        and_wc: None,
     }
 }
 
@@ -1271,29 +2002,11 @@ impl Connection {
         // A correlated subquery (run once per outer row) is planned even over
         // a single table: its plan is cached and its scan stops early.
         let correlated = !self.outer_scope.borrow().is_empty();
-        // (A join inside a correlated subquery is not modelled: SQLite's
-        // choice there also depends on the enclosing loop's estimates.)
-        if from.joins.is_empty() != correlated || from.joins.len() > 63 {
+        if (from.joins.is_empty() && !correlated) || !self.plannable_context(sel) {
             return None;
         }
-        // SQLite never reorders across a CROSS JOIN; not modelled.
-        if from.joins.iter().any(|j| j.cross) {
-            return None;
-        }
-        // Context the port does not model.
-        if self.temp_db.is_some()
-            || !self.attached.is_empty()
-            || self.read_default.get() != DbRef::Main
-            || !self.cte_env.borrow().is_empty()
-            || !sel.ctes.is_empty()
-            || !sel.compound.is_empty()
-            || self.case_sensitive_like
-            || !self.automatic_index.get()
-            || self.schema.table("sqlite_stat1").is_some()
-            || self.schema.table("sqlite_stat4").is_some()
-        {
-            return None;
-        }
+        // `aFrom[0].nRow`: the enclosing loops' row estimate, when known.
+        let n_row0 = self.query_loop_base().map(|q| q.min(48));
         let names: Vec<&str> = core::iter::once(&from.first)
             .chain(from.joins.iter().map(|j| &j.table))
             .map(|t| t.name.as_str())
@@ -1302,6 +2015,7 @@ impl Connection {
             let cache = self.join_plan_cache.borrow();
             for e in cache.iter() {
                 if e.sel == *sel
+                    && e.n_row0 == n_row0
                     && e.n_aggregates == self.aggregates.len()
                     && self.outer_sig_matches(&e.outer_sig)
                     && self.schema_sig_matches(&names, &e.schema_sig)
@@ -1316,7 +2030,7 @@ impl Connection {
         let facts = core::cell::RefCell::new(Vec::new());
         let cacheable = core::cell::Cell::new(true);
         let plan = self
-            .plan_inner_join_uncached(sel, params, &facts, &cacheable)
+            .plan_inner_join_uncached(sel, params, &facts, &cacheable, n_row0, None)
             .map(Rc::new);
         if cacheable.get() {
             let mut cache = self.join_plan_cache.borrow_mut();
@@ -1325,6 +2039,7 @@ impl Connection {
             }
             cache.push(PlanCacheEntry {
                 sel: sel.clone(),
+                n_row0,
                 n_aggregates: self.aggregates.len(),
                 outer_sig: self.outer_sig(),
                 schema_sig: self.schema_sig(&names),
@@ -1333,6 +2048,86 @@ impl Connection {
             });
         }
         plan
+    }
+
+    /// Whether the statement context is one the port models at all.
+    fn plannable_context(&self, sel: &Select) -> bool {
+        let Some(from) = sel.from.as_ref() else {
+            return false;
+        };
+        // SQLite never reorders across a CROSS JOIN; not modelled.
+        !(from.joins.len() > 63
+            || from.joins.iter().any(|j| j.cross)
+            || self.temp_db.is_some()
+            || !self.attached.is_empty()
+            || self.read_default.get() != DbRef::Main
+            || !self.cte_env.borrow().is_empty()
+            || !sel.ctes.is_empty()
+            || !sel.compound.is_empty()
+            || self.case_sensitive_like
+            || !self.automatic_index.get()
+            || self.schema.table("sqlite_stat1").is_some()
+            || self.schema.table("sqlite_stat4").is_some())
+    }
+
+    /// `pParse->nQueryLoop` for a query block about to be planned: `None`
+    /// when the enclosing context's row estimate is not modelled.
+    fn query_loop_base(&self) -> Option<LogEst> {
+        match self.query_loop.get() {
+            QueryLoop::Top => self.outer_scope.borrow().is_empty().then_some(0),
+            QueryLoop::Known(n) => Some(n),
+            QueryLoop::Unknown => None,
+        }
+    }
+
+    /// Enter query block `sel` (whose join plan, if any, is `plan`): until the
+    /// returned guard drops, subqueries see `nQueryLoop` increased by this
+    /// block's `nRowOut` (`sqlite3WhereBegin`). Only a block with expression
+    /// subqueries has anything to propagate it to.
+    pub(super) fn enter_query_block(
+        &self,
+        sel: &Select,
+        params: &Params,
+        plan: Option<&JoinPlan>,
+    ) -> Option<QueryLoopGuard<'_>> {
+        if !block_has_subquery(sel) {
+            return None;
+        }
+        let prev = self.query_loop.get();
+        let next = match self.query_loop_base() {
+            Some(q) => match self.block_rows_out(sel, params, plan) {
+                Some(r) => QueryLoop::Known(q.saturating_add(r)),
+                None => QueryLoop::Unknown,
+            },
+            None => QueryLoop::Unknown,
+        };
+        self.query_loop.set(next);
+        Some(QueryLoopGuard { conn: self, prev })
+    }
+
+    /// `pWInfo->nRowOut` of query block `sel`, when the port can tell.
+    fn block_rows_out(
+        &self,
+        sel: &Select,
+        params: &Params,
+        plan: Option<&JoinPlan>,
+    ) -> Option<LogEst> {
+        // A FROM-less block runs no WHERE loop.
+        if sel.from.is_none() {
+            return Some(0);
+        }
+        if let Some(p) = plan {
+            return Some(p.n_row_out);
+        }
+        if !self.plannable_context(sel) {
+            return None;
+        }
+        let n_row0 = self.query_loop_base()?.min(48);
+        let facts = core::cell::RefCell::new(Vec::new());
+        let cacheable = core::cell::Cell::new(true);
+        let est = core::cell::Cell::new(None);
+        self.plan_inner_join_uncached(sel, params, &facts, &cacheable, Some(n_row0), Some(&est));
+        est.get()
     }
 
     /// The enclosing-scope columns a correlated plan resolved against: per
@@ -1417,24 +2212,27 @@ impl Connection {
         params: &Params,
         facts: &core::cell::RefCell<Vec<(Expr, bool)>>,
         cacheable: &core::cell::Cell<bool>,
+        n_row0: Option<LogEst>,
+        est: Option<&core::cell::Cell<Option<LogEst>>>,
     ) -> Option<JoinPlan> {
         let from = sel.from.as_ref()?;
         let correlated = !self.outer_scope.borrow().is_empty();
+        // Estimating `nRowOut` only (`est`): the block is not executed from
+        // this plan, so shapes the executor does not handle are fine.
+        let estimate = est.is_some();
+        // `pOrderBy` as `sqlite3WhereBegin` sees it (ORDER BY, GROUP BY or a
+        // DISTINCT result set).
+        let has_order = sel.distinct || !sel.order_by.is_empty() || !sel.group_by.is_empty();
         // Query shapes whose output order depends on more than the join order
         // (or whose planning involves ORDER BY / DISTINCT handling).
-        if sel.distinct
-            || !sel.order_by.is_empty()
-            || !sel.group_by.is_empty()
-            || !sel.window_defs.is_empty()
-            || super::window::has_window(sel)
-        {
-            return None;
-        }
         let aggregate = self.has_aggregate(sel);
-        if aggregate && self.select_has_order_sensitive_aggregate(sel) {
-            return None;
-        }
-        if sel.having.is_some() && !aggregate {
+        if !estimate
+            && (has_order
+                || !sel.window_defs.is_empty()
+                || super::window::has_window(sel)
+                || (aggregate && self.select_has_order_sensitive_aggregate(sel))
+                || (sel.having.is_some() && !aggregate))
+        {
             return None;
         }
         for j in &from.joins {
@@ -1580,7 +2378,9 @@ impl Connection {
                         Err(_) if scope.outer_ref(x).is_some() => {}
                         Err(_) => *bad = true,
                     },
-                    Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSelect { .. } => *bad = true,
+                    Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSelect { .. } => {
+                        *bad |= !estimate;
+                    }
                     Expr::Parameter(crate::sql::token::Param::Anonymous) => *bad = true,
                     _ => {}
                 });
@@ -1630,7 +2430,7 @@ impl Connection {
                         sub = true;
                     }
                 });
-                if sub {
+                if sub && !estimate {
                     return None;
                 }
             }
@@ -1639,7 +2439,7 @@ impl Connection {
             }
             // An aggregate query's bare (non-aggregated) columns take their value
             // from a row that depends on the join order.
-            if aggregate {
+            if aggregate && !estimate {
                 for rc in &sel.columns {
                     if let ResultColumn::Expr { expr, .. } = rc {
                         if self.has_bare_column(expr) {
@@ -1660,47 +2460,76 @@ impl Connection {
 
         // The WHERE clause: WHERE conjuncts, then each ON's (sqlite3ProcessJoin
         // appends the ON terms to the WHERE).
+        // (As the parser leaves them: `x IN (constant)` is `x = +constant`.)
+        let where_rw = sel.where_clause.as_ref().and_then(rewrite_in1);
+        let on_rw: Vec<Option<Expr>> = from
+            .joins
+            .iter()
+            .map(|j| j.on.as_ref().and_then(rewrite_in1))
+            .collect();
         let mut conj_exprs: Vec<&Expr> = Vec::new();
-        if let Some(w) = &sel.where_clause {
+        if let Some(w) = where_rw.as_ref().or(sel.where_clause.as_ref()) {
             split_and(w, &mut conj_exprs);
         }
-        for j in &from.joins {
-            if let Some(on) = &j.on {
+        for (j, rw) in from.joins.iter().zip(&on_rw) {
+            if let Some(on) = rw.as_ref().or(j.on.as_ref()) {
                 split_and(on, &mut conj_exprs);
             }
         }
-        // SQLite treats an outer column as a column of its own: two `inner =
-        // outer` terms on the same outer column chain into an equivalence
-        // class between inner columns (`whereScanNext`). Not modelled.
+        // SQLite treats an outer column as a column of its own: once a
+        // `column = outer` term is a transitive equivalence
+        // (`termIsEquivalence`: both sides columns, compatible affinities),
+        // another equality on that outer column also constrains the inner
+        // column (`whereScanNext` following the class). Not modelled.
         if correlated {
             let scope = Scope {
                 tables: &tables,
                 outer: Some(self),
             };
-            let mut seen: Vec<(String, String)> = Vec::new();
+            let col_aff = |x: &Expr| -> Option<Aff> {
+                if !matches!(x, Expr::Column { .. }) {
+                    return None;
+                }
+                if let Some((a, _)) = scope.outer_ref(x) {
+                    return Some(a);
+                }
+                scope.resolve(x).ok().map(|c| scope.col_aff(c))
+            };
+            // Per outer column: comparisons seen, and whether one may be an
+            // equivalence.
+            let mut seen: Vec<((String, String), usize, bool)> = Vec::new();
             for c in &conj_exprs {
-                let Expr::Binary {
-                    op: BinaryOp::Eq | BinaryOp::Is,
-                    left,
-                    right,
-                } = unparen(c)
-                else {
+                let Expr::Binary { op, left, right } = unparen(c) else {
                     continue;
                 };
-                for x in [skip_collate(left), skip_collate(right)] {
-                    if let Expr::Column { table, column, .. } = x
-                        && scope.outer_ref(x).is_some()
-                    {
-                        let key = (
-                            table.as_deref().unwrap_or("").to_ascii_lowercase(),
-                            column.to_ascii_lowercase(),
-                        );
-                        if seen.contains(&key) {
-                            return None;
+                if !matches!(op, BinaryOp::Eq | BinaryOp::Is) {
+                    continue;
+                }
+                let (l, r) = (skip_collate(left), skip_collate(right));
+                for (x, other) in [(l, r), (r, l)] {
+                    let Expr::Column { table, column, .. } = x else {
+                        continue;
+                    };
+                    let Some((aff, _)) = scope.outer_ref(x) else {
+                        continue;
+                    };
+                    let equiv =
+                        col_aff(other).is_some_and(|o| o == aff || (o.numeric() && aff.numeric()));
+                    let key = (
+                        table.as_deref().unwrap_or("").to_ascii_lowercase(),
+                        column.to_ascii_lowercase(),
+                    );
+                    match seen.iter_mut().find(|e| e.0 == key) {
+                        Some(e) => {
+                            e.1 += 1;
+                            e.2 |= equiv;
                         }
-                        seen.push(key);
+                        None => seen.push((key, 1, equiv)),
                     }
                 }
+            }
+            if seen.iter().any(|e| e.1 >= 2 && e.2) {
+                return None;
             }
         }
 
@@ -1717,11 +2546,22 @@ impl Connection {
             reduce_null: true,
             facts: Some(facts),
             cacheable: Some(cacheable),
+            estimate,
+            has_order,
+            distinct: sel.distinct,
+            clauses: alloc::vec![Clause {
+                outer: None,
+                and: true,
+            }],
+            mask_out: 0,
+            single_table: tables.len() <= 1,
         };
         an.propagate_constants().ok()?;
         let n_base = an.conj.len();
-        for _ in 0..n_base {
-            an.terms.push(blank_term(false, None));
+        for i in 0..n_base {
+            let mut t = blank_term(false, None);
+            t.expr = Some(an.conj[i]);
+            an.terms.push(t);
         }
         for i in (0..n_base).rev() {
             let e = an.conj[i];
@@ -1731,26 +2571,40 @@ impl Connection {
         // Build the loops and solve.
         let mut loops: Vec<WLoop> = Vec::new();
         for t in 0..tables.len() {
-            an.add_btree(t, &mut loops);
+            an.add_btree(t, View::Clause(0), &mut Sink::Loops(&mut loops), true);
+            an.add_or(t, View::Clause(0), &mut Sink::Loops(&mut loops));
         }
-        // A subquery is planned with `aFrom[0].nRow = MIN(nQueryLoop, 48)`,
-        // the enclosing loop's row estimate, which this port does not track.
-        // Accept the plan only when it is the same across that whole range.
-        let path = if correlated {
-            let mut chosen: Option<Vec<usize>> = None;
-            for n_row in [0, 3, 10, 20, 30, 40, 48] {
-                let mut l = loops.clone();
-                let p = an.solve(&mut l, n_row)?;
-                let sig: Vec<usize> = p.clone();
-                match &chosen {
-                    None => chosen = Some(sig),
-                    Some(c) if *c == sig => {}
-                    Some(_) => return None,
-                }
-            }
-            an.solve(&mut loops, 48)?
+        if let Some(est) = est {
+            est.set(an.estimate_rows_out(&mut loops, n_row0?));
+            return None;
+        }
+        // A block is planned with `aFrom[0].nRow = MIN(nQueryLoop, 48)`, the
+        // enclosing loops' row estimate. When that is not known, accept the
+        // plan only when it is the same across that whole range.
+        let short_cut = if tables.len() == 1 {
+            an.short_cut()
         } else {
-            an.solve(&mut loops, 0)?
+            None
+        };
+        let (path, n_row_out) = match (short_cut, n_row0) {
+            (Some(lp), _) => {
+                loops = alloc::vec![lp];
+                (alloc::vec![0], 1)
+            }
+            (None, Some(n)) => an.solve(&mut loops, n)?,
+            (None, None) => {
+                let mut chosen: Option<Vec<usize>> = None;
+                for n_row in [0, 3, 10, 20, 30, 40, 48] {
+                    let mut l = loops.clone();
+                    let (p, _) = an.solve(&mut l, n_row)?;
+                    match &chosen {
+                        None => chosen = Some(p),
+                        Some(c) if *c == p => {}
+                        Some(_) => return None,
+                    }
+                }
+                an.solve(&mut loops, 48)?
+            }
         };
 
         // Turn the solution into executable levels.
@@ -1772,6 +2626,15 @@ impl Connection {
                 reduce_null: false,
                 facts: None,
                 cacheable: None,
+                estimate: false,
+                has_order,
+                distinct: sel.distinct,
+                clauses: alloc::vec![Clause {
+                    outer: None,
+                    and: true,
+                }],
+                mask_out: 0,
+                single_table: tables.len() <= 1,
             };
             let mut v = Vec::with_capacity(n_base);
             for e in &an.conj {
@@ -1824,6 +2687,7 @@ impl Connection {
             constant_filters,
             levels,
             columns,
+            n_row_out,
         })
     }
 
@@ -1831,6 +2695,31 @@ impl Connection {
     /// `OFFSET` for a non-aggregate query (whose output rows are exactly the
     /// joined rows, in order), else `None` (no cap). Any evaluation problem
     /// also yields `None`; the tail reports it.
+    /// Whether `sel`'s WHERE is a constant (literals, parameters and
+    /// operators only) that is not true, so the loop runs no row.
+    pub(super) fn where_is_constant_false(&self, sel: &Select, params: &Params) -> bool {
+        fn constant(e: &Expr) -> bool {
+            match e {
+                Expr::Literal(_) | Expr::Parameter(_) => true,
+                Expr::Paren(x) | Expr::Unary { expr: x, .. } | Expr::Cast { expr: x, .. } => {
+                    constant(x)
+                }
+                Expr::Binary { left, right, .. } => constant(left) && constant(right),
+                _ => false,
+            }
+        }
+        let Some(w) = &sel.where_clause else {
+            return false;
+        };
+        if !constant(w) {
+            return false;
+        }
+        match eval::eval(w, &EvalCtx::rowless(params)) {
+            Ok(v) => eval::truth(&v) != Some(true),
+            Err(_) => false,
+        }
+    }
+
     pub(super) fn join_row_cap(&self, sel: &Select, params: &Params) -> Option<usize> {
         let limit = sel.limit.as_ref()?;
         if self.has_aggregate(sel) || sel.having.is_some() {
@@ -2033,6 +2922,7 @@ impl<'a> Analysis<'a, '_> {
     /// rowid).
     fn scan(
         &self,
+        view: View,
         tab: usize,
         col: i32,
         op_mask: u16,
@@ -2041,9 +2931,11 @@ impl<'a> Analysis<'a, '_> {
         let mut equiv: Vec<ColRef> = alloc::vec![(tab, col)];
         let mut out = Vec::new();
         let mut i_equiv = 0;
+        let chain = self.view_chain(view);
         while i_equiv < equiv.len() {
             let (cur, column) = equiv[i_equiv];
-            for (k, t) in self.terms.iter().enumerate() {
+            for &k in &chain {
+                let t = &self.terms[k];
                 if t.left != Some((cur, column)) {
                     continue;
                 }
@@ -2080,16 +2972,15 @@ impl<'a> Analysis<'a, '_> {
     }
 
     /// `whereLoopOutputAdjust`.
-    fn output_adjust(&self, lp: &mut WLoop, n_row: LogEst) {
-        // Skipped for a single-table FROM without ORDER BY (ORDER BY is
-        // never planned here).
-        if self.scope.tables.len() <= 1 {
+    fn output_adjust(&self, view: View, lp: &mut WLoop, n_row: LogEst) {
+        // Skipped for a single-table FROM without ORDER BY.
+        if self.single_table && !self.has_order {
             return;
         }
         let not_allowed = !(lp.prereq | lp.mask_self);
         let mut i_reduce: LogEst = 0;
-        let n_base = self.conj.len();
-        for (k, t) in self.terms.iter().enumerate().take(n_base) {
+        for k in self.view_terms(view) {
+            let t = &self.terms[k];
             if t.prereq_all & not_allowed != 0 {
                 continue;
             }
@@ -2124,14 +3015,15 @@ impl<'a> Analysis<'a, '_> {
     }
 
     /// `whereLoopAddBtree` for table `tab` (rowid table, no INDEXED BY).
-    fn add_btree(&self, tab: usize, loops: &mut Vec<WLoop>) {
+    fn add_btree(&self, tab: usize, view: View, sink: &mut Sink, auto: bool) {
         let t = &self.scope.tables[tab];
         let mask_self = 1u64 << tab;
         let r_size: LogEst = 200;
-        // Automatic indexes.
-        {
+        // Automatic indexes (not for an OR sub-plan).
+        if auto {
             let r_log_size = est_log(r_size);
-            for (k, term) in self.terms.iter().enumerate() {
+            for k in self.view_terms(view) {
+                let term = &self.terms[k];
                 if term.prereq_right & mask_self != 0 {
                     continue;
                 }
@@ -2157,7 +3049,7 @@ impl<'a> Analysis<'a, '_> {
                     n_top: 0,
                     lterms: alloc::vec![k],
                 };
-                insert_loop(loops, lp);
+                sink.insert(lp);
             }
         }
         // The rowid "index" first, then the real indexes.
@@ -2183,8 +3075,8 @@ impl<'a> Analysis<'a, '_> {
                 Probe::Ipk => {
                     lp.ws = WHERE_IPK;
                     lp.r_run = r_size + 16;
-                    self.output_adjust(&mut lp, r_size);
-                    insert_loop(loops, lp.clone());
+                    self.output_adjust(view, &mut lp, r_size);
+                    sink.insert(lp.clone());
                     lp.n_out = r_size;
                     lp.r_run = 0;
                 }
@@ -2200,13 +3092,13 @@ impl<'a> Analysis<'a, '_> {
                         // Full scan via a covering index.
                         let mut full = lp.clone();
                         full.r_run = r_size + 1 + (15 * ix.sz_idx_row) / t.sz_tab_row;
-                        self.output_adjust(&mut full, r_size);
-                        insert_loop(loops, full);
+                        self.output_adjust(view, &mut full, r_size);
+                        sink.insert(full);
                     }
                 }
-                Probe::Auto => unreachable!(),
+                Probe::Auto | Probe::Or => unreachable!(),
             }
-            self.add_btree_index(tab, probe, &mut lp, 0, loops);
+            self.add_btree_index(view, tab, probe, &mut lp, 0, sink);
         }
     }
 
@@ -2234,17 +3126,18 @@ impl<'a> Analysis<'a, '_> {
     /// `lp.n_eq` equalities (and any lower bound) already in `lp`.
     fn add_btree_index(
         &self,
+        view: View,
         tab: usize,
         probe: Probe,
         lp: &mut WLoop,
         n_in_mul: LogEst,
-        loops: &mut Vec<WLoop>,
+        sink: &mut Sink,
     ) {
         let t = &self.scope.tables[tab];
         let op_mask = if lp.ws & WHERE_BTM_LIMIT != 0 {
             WO_LT | WO_LE
         } else {
-            WO_EQ | WO_RANGE
+            WO_EQ | WO_IN | WO_RANGE
         };
         let saved = lp.clone();
         // The probe's shape.
@@ -2283,7 +3176,7 @@ impl<'a> Analysis<'a, '_> {
                     .all(|&c| t.meta.not_null.get(c).is_some_and(|n| n.is_some()));
                 unique_onerow = ix.meta.unique && (n_key_col == 1 || all_not_null);
             }
-            Probe::Auto => return,
+            Probe::Auto | Probe::Or => return,
         }
         // An IPK column found through the index's key maps to the rowid.
         let scan_col = if column_at >= 0 && Some(column_at as usize) == t.meta.ipk {
@@ -2299,7 +3192,7 @@ impl<'a> Analysis<'a, '_> {
                 .not_null
                 .get(column_at as usize)
                 .is_some_and(|n| n.is_some());
-        for (k, depth) in self.scan(tab, scan_col, op_mask, idx_check) {
+        for (k, depth) in self.scan(view, tab, scan_col, op_mask, idx_check) {
             let term = &self.terms[k];
             if term.vnull && col_not_null {
                 continue;
@@ -2317,7 +3210,12 @@ impl<'a> Analysis<'a, '_> {
             let e_op = term.e_op;
             let mut p_btm: Option<usize> = None;
             let mut p_top: Option<usize> = None;
-            if e_op & WO_EQ != 0 {
+            let mut n_in: LogEst = 0;
+            if e_op & WO_IN != 0 {
+                let n = term.in_list.as_ref().map_or(0, |l| l.len());
+                n_in = super::logest(n as u64);
+                lp.ws |= WHERE_COLUMN_IN;
+            } else if e_op & WO_EQ != 0 {
                 lp.ws |= WHERE_COLUMN_EQ;
                 let i_col = column_at;
                 if i_col < 0 || (n_in_mul == 0 && saved.n_eq as usize == n_key_col - 1) {
@@ -2387,27 +3285,198 @@ impl<'a> Analysis<'a, '_> {
                 lp.r_run = logest_add(lp.r_run, lp.n_out + 16);
             }
             let n_out_unadjusted = lp.n_out;
-            lp.r_run += n_in_mul;
-            lp.n_out += n_in_mul;
+            lp.r_run += n_in_mul + n_in;
+            lp.n_out += n_in_mul + n_in;
             let mut adjusted = lp.clone();
-            self.output_adjust(&mut adjusted, r_size);
+            self.output_adjust(view, &mut adjusted, r_size);
             lp.n_out = adjusted.n_out;
-            insert_loop(loops, adjusted);
+            sink.insert(adjusted);
             if lp.ws & WHERE_COLUMN_RANGE != 0 {
                 lp.n_out = saved.n_out;
             } else {
                 lp.n_out = n_out_unadjusted;
             }
             if lp.ws & WHERE_TOP_LIMIT == 0 && (lp.n_eq as usize) < n_column {
-                self.add_btree_index(tab, probe, lp, n_in_mul, loops);
+                self.add_btree_index(view, tab, probe, lp, n_in_mul + n_in, sink);
             }
             lp.n_out = saved.n_out;
         }
         *lp = saved;
     }
 
-    /// `wherePathSolver` with no ORDER BY. Returns the chosen loop per level.
-    fn solve(&self, loops: &mut [WLoop], n_row0: LogEst) -> Option<Vec<usize>> {
+    /// `whereLoopAddOr`: a `WHERE_MULTI_OR` loop for each indexable OR term
+    /// of `view`'s clause, costed as the sum of each disjunct's best loops.
+    fn add_or(&self, tab: usize, view: View, sink: &mut Sink) {
+        let mask_self = 1u64 << tab;
+        let outer_of = match view {
+            View::Clause(c) => c,
+            View::Single(_, o) => o,
+        };
+        for k in self.view_terms(view) {
+            let term = &self.terms[k];
+            let Some(or_wc) = term.or_wc else { continue };
+            if term.e_op & WO_OR == 0 || term.indexable & mask_self == 0 {
+                continue;
+            }
+            let mut sum: Vec<OrCost> = Vec::new();
+            let mut once = true;
+            for s in self.view_terms(View::Clause(or_wc)) {
+                let sub = &self.terms[s];
+                let sv = if let Some(a) = sub.and_wc {
+                    View::Clause(a)
+                } else if sub.left.is_some_and(|(t, _)| t == tab) {
+                    View::Single(s, outer_of)
+                } else {
+                    continue;
+                };
+                let mut cur: Vec<OrCost> = Vec::new();
+                self.add_btree(tab, sv, &mut Sink::Or(&mut cur), false);
+                self.add_or(tab, sv, &mut Sink::Or(&mut cur));
+                if cur.is_empty() {
+                    sum.clear();
+                    break;
+                } else if once {
+                    sum = cur;
+                    once = false;
+                } else {
+                    let prev = core::mem::take(&mut sum);
+                    for a in &prev {
+                        for b in &cur {
+                            or_insert(
+                                &mut sum,
+                                a.prereq | b.prereq,
+                                logest_add(a.r_run, b.r_run),
+                                logest_add(a.n_out, b.n_out),
+                            );
+                        }
+                    }
+                }
+            }
+            for c in sum {
+                sink.insert(WLoop {
+                    tab,
+                    mask_self,
+                    prereq: c.prereq,
+                    r_setup: 0,
+                    r_run: c.r_run + 1,
+                    n_out: c.n_out,
+                    ws: WHERE_MULTI_OR,
+                    probe: Probe::Or,
+                    n_eq: 0,
+                    n_btm: 0,
+                    n_top: 0,
+                    lterms: alloc::vec![k],
+                });
+            }
+        }
+    }
+
+    /// The access for a `WHERE_MULTI_OR` loop at a level whose outer levels
+    /// read the tables `ready`: each disjunct (or commuted copy) on this table
+    /// re-planned as its own one-table WHERE — the disjunct AND every other
+    /// term already evaluable — as `sqlite3WhereBegin(WHERE_OR_SUBCLAUSE)`
+    /// does when the loop is coded.
+    fn or_access(&self, lp: &WLoop, ready: u64) -> Option<Access> {
+        let tab = lp.tab;
+        let or_term = lp.lterms[0];
+        let or_wc = self.terms[or_term].or_wc?;
+        let avail = ready | lp.mask_self;
+        // pAndExpr: the other indexable, evaluable statement terms.
+        let mut and_terms: Vec<&'a Expr> = Vec::new();
+        for k in self.view_terms(View::Clause(0)) {
+            let t = &self.terms[k];
+            if k == or_term || t.virt || t.e_op & WO_ALL == 0 || t.prereq_all & !avail != 0 {
+                continue;
+            }
+            and_terms.push(t.expr?);
+        }
+        let n_tables = self.scope.tables.len();
+        let not_ready = !avail & (u64::MAX >> (64 - n_tables.min(64)));
+        let mut subs = Vec::new();
+        for s in self.view_terms(View::Clause(or_wc)) {
+            let sub = &self.terms[s];
+            if !(sub.and_wc.is_some() || sub.left.is_some_and(|(t, _)| t == tab)) {
+                continue;
+            }
+            let filter = sub.expr?;
+            let mut conj = Vec::new();
+            split_and(filter, &mut conj);
+            conj.extend(and_terms.iter().copied());
+            let mut an = Analysis {
+                scope: Scope {
+                    tables: self.scope.tables,
+                    outer: self.scope.outer,
+                },
+                conj: conj.clone(),
+                fixed: self.fixed.clone(),
+                terms: Vec::new(),
+                params: self.params,
+                conn: self.conn,
+                reduce_null: true,
+                facts: self.facts,
+                cacheable: self.cacheable,
+                estimate: false,
+                has_order: false,
+                distinct: false,
+                clauses: alloc::vec![Clause {
+                    outer: None,
+                    and: true,
+                }],
+                mask_out: ready,
+                single_table: not_ready == 0,
+            };
+            an.add_clause_terms(0, &conj).ok()?;
+            let mut loops = Vec::new();
+            an.add_btree(tab, View::Clause(0), &mut Sink::Loops(&mut loops), false);
+            an.add_or(tab, View::Clause(0), &mut Sink::Loops(&mut loops));
+            // The one-level path solver: the cheapest usable loop.
+            let mut best: Option<usize> = None;
+            for (i, w) in loops.iter().enumerate() {
+                if w.prereq != 0 {
+                    continue;
+                }
+                if let Some(b) = best {
+                    let p = &loops[b];
+                    if p.r_run < w.r_run
+                        || (p.r_run == w.r_run && p.n_out < w.n_out)
+                        || (p.r_run == w.r_run
+                            && p.n_out == w.n_out
+                            && loop_is_no_better(&self.scope, w, p))
+                    {
+                        continue;
+                    }
+                }
+                best = Some(i);
+            }
+            let w = &loops[best?];
+            // The sub-WHERE codes only the disjunct's terms already
+            // evaluable here; the others stay "untested", and the OR term
+            // itself is checked once its tables are read.
+            let mut parts = Vec::new();
+            split_and(filter, &mut parts);
+            let mut gate: Option<Expr> = None;
+            for x in parts {
+                if self.usage(x).ok()? & !avail != 0 {
+                    continue;
+                }
+                gate = Some(match gate {
+                    None => x.clone(),
+                    Some(g) => Expr::Binary {
+                        op: BinaryOp::And,
+                        left: Box::new(g),
+                        right: Box::new(x.clone()),
+                    },
+                });
+            }
+            let gate = gate.unwrap_or(Expr::Literal(Literal::Integer(1)));
+            subs.push((gate, an.access_for(w, ready)?));
+        }
+        Some(Access::MultiOr(subs))
+    }
+
+    /// `wherePathSolver` with no ORDER BY. Returns the chosen loop per level
+    /// and the path's row estimate (`nRowOut`).
+    fn solve(&self, loops: &mut [WLoop], n_row0: LogEst) -> Option<(Vec<usize>, LogEst)> {
         let n_loop = self.scope.tables.len();
         let mx_choice = if n_loop <= 1 {
             1
@@ -2530,7 +3599,93 @@ impl<'a> Analysis<'a, '_> {
                 best = i;
             }
         }
-        Some(from.swap_remove(best).loops)
+        let p = from.swap_remove(best);
+        Some((p.loops, p.n_row))
+    }
+
+    /// `whereShortCut` for a single-table block: a rowid equality, or else an
+    /// equality on every column of a UNIQUE index, against values that do
+    /// not depend on the table. The loop it would plan.
+    fn short_cut(&self) -> Option<WLoop> {
+        let t = &self.scope.tables[0];
+        let first = |col: i32, check: Option<(Aff, Collation)>| -> Option<usize> {
+            self.scan(View::Clause(0), 0, col, WO_EQ, check)
+                .into_iter()
+                .map(|(k, _)| k)
+                .find(|&k| self.terms[k].prereq_right == 0)
+        };
+        let mut lp = WLoop {
+            tab: 0,
+            mask_self: 1,
+            prereq: 0,
+            r_setup: 0,
+            r_run: 33,
+            n_out: 1,
+            ws: WHERE_COLUMN_EQ | WHERE_IPK | WHERE_ONEROW,
+            probe: Probe::Ipk,
+            n_eq: 1,
+            n_btm: 0,
+            n_top: 0,
+            lterms: Vec::new(),
+        };
+        if let Some(k) = first(-1, None) {
+            lp.lterms.push(k);
+            return Some(lp);
+        }
+        for (i, ix) in t.indexes.iter().enumerate() {
+            if !ix.meta.unique || ix.n_key_col() > 3 {
+                continue;
+            }
+            let mut lterms = Vec::new();
+            for j in 0..ix.n_key_col() {
+                let col = ix.column(j);
+                let (col, check) = if Some(col as usize) == t.meta.ipk {
+                    (-1, None)
+                } else {
+                    (col, Some((ix.col_aff[j], ix.meta.collations[j])))
+                };
+                match first(col, check) {
+                    Some(k) => lterms.push(k),
+                    None => break,
+                }
+            }
+            if lterms.len() != ix.n_key_col() {
+                continue;
+            }
+            lp.ws = WHERE_COLUMN_EQ | WHERE_ONEROW | WHERE_INDEXED;
+            if t.col_used & ix.col_not_idxed == 0 {
+                lp.ws |= WHERE_IDX_ONLY;
+            }
+            lp.probe = Probe::Index(i);
+            lp.n_eq = lterms.len() as u16;
+            lp.r_run = 39;
+            lp.lterms = lterms;
+            return Some(lp);
+        }
+        None
+    }
+
+    /// `nRowOut` of the block, when it does not depend on what the port does
+    /// not model (the ORDER BY-aware path choice): `whereShortCut`'s single
+    /// row, the solver's path without ORDER BY, or else any path's estimate
+    /// when every path's is at least 48 (the `nQueryLoop` cap).
+    fn estimate_rows_out(&self, loops: &mut [WLoop], n_row0: LogEst) -> Option<LogEst> {
+        if self.scope.tables.len() == 1 && self.short_cut().is_some() {
+            return Some(1);
+        }
+        let distinct: LogEst = if self.distinct { 30 } else { 0 };
+        if !self.has_order {
+            return Some(self.solve(loops, n_row0)?.1);
+        }
+        let mut lb = n_row0 as i32;
+        for t in 0..self.scope.tables.len() {
+            lb += loops
+                .iter()
+                .filter(|l| l.tab == t)
+                .map(|l| l.n_out as i32)
+                .min()?;
+        }
+        (lb - distinct as i32 >= 48).then(|| (lb - distinct as i32) as LogEst)
     }
 
     /// `computeMxChoice`, including the star-query cost adjustment.
@@ -2598,12 +3753,16 @@ impl<'a> Analysis<'a, '_> {
             super::vdbe::side_comparison_affinity(term.rhs_aff.to_eval(), term.lhs_aff.to_eval())
         };
         let op_of = |k: usize| self.terms[k].op;
+        if lp.ws & WHERE_MULTI_OR != 0 {
+            return self.or_access(lp, ready_before);
+        }
         if lp.ws & WHERE_AUTO_INDEX != 0 {
             // Every term that can drive the index once the outer levels are
             // bound, first per column, in WHERE-clause order.
             let mut keys = Vec::new();
             let mut idx_cols = 0u64;
-            for (k, term) in self.terms.iter().enumerate() {
+            for k in self.view_terms(View::Clause(0)) {
+                let term = &self.terms[k];
                 if term.prereq_right & !ready_before != 0
                     || !self.term_can_drive_index(term, lp.tab)
                 {
@@ -2637,9 +3796,25 @@ impl<'a> Analysis<'a, '_> {
                 CmpOp::Eq => return None,
             }
         }
+        // An `IN` term's list, each value with constants propagated.
+        let in_list = |k: usize| -> Option<Option<Vec<Expr>>> {
+            match &self.terms[k].in_list {
+                None => Some(None),
+                Some(l) => {
+                    let mut v = Vec::with_capacity(l.len());
+                    for e in l {
+                        v.push(self.owned_rhs(e)?);
+                    }
+                    Some(Some(v))
+                }
+            }
+        };
         match lp.probe {
             Probe::Ipk => {
                 if n_eq == 1 {
+                    if let Some(list) = in_list(lp.lterms[0])? {
+                        return Some(Access::RowidIn(list));
+                    }
                     Some(Access::RowidEq(rhs(lp.lterms[0])?))
                 } else if lo.is_some() || hi.is_some() {
                     let b = |k: Option<usize>| -> Option<Option<(Expr, CmpOp)>> {
@@ -2655,8 +3830,24 @@ impl<'a> Analysis<'a, '_> {
             }
             Probe::Index(i) => {
                 let mut eq = Vec::with_capacity(n_eq);
-                for &k in &lp.lterms[..n_eq] {
-                    eq.push((rhs(k)?, probe_aff(k)));
+                for (j, &k) in lp.lterms[..n_eq].iter().enumerate() {
+                    match in_list(k)? {
+                        Some(list) => {
+                            let ix = &t.indexes[i];
+                            let aff = match ix.col_aff.get(j).copied().unwrap_or(Aff::Integer) {
+                                Aff::None | Aff::Blob => None,
+                                Aff::Real => Some(Affinity::Numeric),
+                                a => a.to_eval(),
+                            };
+                            eq.push(EqKey::In {
+                                list,
+                                aff,
+                                coll: self.terms[k].coll,
+                                desc: ix.meta.descending.get(j).copied().unwrap_or(false),
+                            });
+                        }
+                        None => eq.push(EqKey::One(rhs(k)?, probe_aff(k))),
+                    }
                 }
                 let b = |k: Option<usize>| -> Option<Option<Bound>> {
                     let Some(k) = k else { return Some(None) };
@@ -2683,7 +3874,7 @@ impl<'a> Analysis<'a, '_> {
                     covering: lp.ws & WHERE_IDX_ONLY != 0,
                 })
             }
-            Probe::Auto => None,
+            Probe::Auto | Probe::Or => None,
         }
     }
 
@@ -2767,6 +3958,68 @@ fn param_is_small_int(p: &Expr, params: &Params) -> bool {
     matches!(eval::eval(p, &ctx), Ok(Value::Integer(v)) if (0..=1).contains(&v))
 }
 
+/// SQLite's `pParse->nQueryLoop`: the estimated number of times the code
+/// being planned runs, i.e. the summed `nRowOut` of the enclosing query
+/// blocks' WHERE loops. A block is planned with `aFrom[0].nRow =
+/// MIN(nQueryLoop, 48)`, which can change a subquery's join order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QueryLoop {
+    /// No query block is running: a statement's outermost level.
+    Top,
+    Known(LogEst),
+    /// Inside a block whose row estimate the port does not model.
+    Unknown,
+}
+
+/// Restores `nQueryLoop` when a query block ends (see
+/// [`Connection::enter_query_block`]).
+pub(super) struct QueryLoopGuard<'c> {
+    conn: &'c Connection,
+    prev: QueryLoop,
+}
+
+impl Drop for QueryLoopGuard<'_> {
+    fn drop(&mut self) {
+        self.conn.query_loop.set(self.prev);
+    }
+}
+
+/// Whether a query block has an expression subquery (scalar, `EXISTS` or
+/// `IN (SELECT …)`) that would be planned inside its loops.
+fn block_has_subquery(sel: &Select) -> bool {
+    let mut hit = false;
+    let mut look = |e: &Expr| {
+        super::window::visit(e, &mut |x| {
+            hit |= matches!(
+                x,
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSelect { .. }
+            );
+        });
+    };
+    for rc in &sel.columns {
+        if let ResultColumn::Expr { expr, .. } = rc {
+            look(expr);
+        }
+    }
+    for e in sel
+        .where_clause
+        .iter()
+        .chain(sel.having.iter())
+        .chain(sel.group_by.iter())
+        .chain(sel.order_by.iter().map(|o| &o.expr))
+    {
+        look(e);
+    }
+    if let Some(f) = &sel.from {
+        for j in &f.joins {
+            if let Some(on) = &j.on {
+                look(on);
+            }
+        }
+    }
+    hit
+}
+
 /// One enclosing-scope frame as a cached correlated plan saw it.
 pub(super) struct OuterSigFrame {
     cols: Vec<(String, String, Affinity, Collation)>,
@@ -2777,6 +4030,8 @@ pub(super) struct OuterSigFrame {
 pub(super) struct PlanCacheEntry {
     /// The statement as written.
     sel: Select,
+    /// `aFrom[0].nRow` the plan was solved with (`None`: unknown).
+    n_row0: Option<LogEst>,
     /// `aggregates.len()` at plan time (a newly registered aggregate can change
     /// how the statement is classified).
     n_aggregates: usize,

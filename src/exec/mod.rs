@@ -37,6 +37,7 @@ mod raw_sql;
 mod rename_join_check;
 mod shared_cache;
 mod stat4;
+mod topn;
 mod udaf_rowmajor;
 pub mod vdbe;
 mod where_plan;
@@ -206,8 +207,14 @@ pub struct Connection {
     /// A stack of enclosing query rows, innermost last. A correlated subquery
     /// pushes its evaluation row here so its body can resolve outer columns.
     outer_scope: core::cell::RefCell<Vec<OuterFrame>>,
+    /// The column list of the last outer frame pushed, reused while the next
+    /// frame describes the same columns (one per outer row).
+    frame_cols: core::cell::RefCell<Option<Rc<[ColumnInfo]>>>,
     /// Recently planned joins (see `where_plan`), validated on each use.
     join_plan_cache: core::cell::RefCell<Vec<where_plan::PlanCacheEntry>>,
+    /// SQLite's `pParse->nQueryLoop` for the query block being run (see
+    /// `where_plan::QueryLoop`).
+    query_loop: core::cell::Cell<where_plan::QueryLoop>,
     /// Set by a scalar / `EXISTS` subquery for the `run_core` it starts: only
     /// the first row is consumed (SQLite adds an implicit `LIMIT 1`).
     subquery_first_row: core::cell::Cell<bool>,
@@ -691,7 +698,9 @@ struct CteBinding {
 
 /// A snapshot of an enclosing query's current row, for correlated subqueries.
 struct OuterFrame {
-    columns: Vec<ColumnInfo>,
+    /// Shared between the frames of successive outer rows (see
+    /// [`Connection::frame_columns`]).
+    columns: Rc<[ColumnInfo]>,
     row: Vec<Value>,
     rowid: Option<i64>,
 }
@@ -717,7 +726,9 @@ impl Connection {
             in_tx: false,
             cte_env: core::cell::RefCell::new(Vec::new()),
             outer_scope: core::cell::RefCell::new(Vec::new()),
+            frame_cols: core::cell::RefCell::new(None),
             join_plan_cache: core::cell::RefCell::new(Vec::new()),
+            query_loop: core::cell::Cell::new(where_plan::QueryLoop::Top),
             subquery_first_row: core::cell::Cell::new(false),
             foreign_keys: false,
             case_sensitive_like: false,
@@ -801,7 +812,9 @@ impl Connection {
             in_tx: false,
             cte_env: core::cell::RefCell::new(Vec::new()),
             outer_scope: core::cell::RefCell::new(Vec::new()),
+            frame_cols: core::cell::RefCell::new(None),
             join_plan_cache: core::cell::RefCell::new(Vec::new()),
+            query_loop: core::cell::Cell::new(where_plan::QueryLoop::Top),
             subquery_first_row: core::cell::Cell::new(false),
             foreign_keys: false,
             case_sensitive_like: false,
@@ -11519,9 +11532,9 @@ impl Connection {
                 schema: None,
                 hidden: false,
             })
-            .collect();
+            .collect::<Vec<_>>();
         self.outer_scope.borrow_mut().push(OuterFrame {
-            columns,
+            columns: Rc::from(columns),
             row: values.to_vec(),
             rowid: Some(rowid),
         });
@@ -29200,10 +29213,13 @@ impl Connection {
         // the statement as written (before the comma-join ON promotion below,
         // which would distort the term analysis).
         let join_plan = self.plan_inner_join(sel, params);
+        // Subqueries run inside this block's loops (`nQueryLoop`).
+        let _query_loop = self.enter_query_block(sel, params, join_plan.as_deref());
         if self.use_vdbe.get()
             && join_plan.is_none()
             && self.outer_scope.borrow().is_empty()
             && !self.vdbe_single_table_seeks(sel, params)
+            && !self.where_is_constant_false(sel, params)
         {
             // No params → run the VDBE on `sel` directly. With params, substitute
             // the explicit (`?N`/`:name`) ones into the compiled expressions so the
@@ -29777,46 +29793,6 @@ impl Connection {
         // (sole ORDER BY term = rowid / INTEGER PRIMARY KEY) skips the sort —
         // just reversing for DESC — matching sqlite's plain SCAN with no temp
         // b-tree.
-        if !sel.order_by.is_empty() {
-            // For a plain-window query the rows were produced by the base scan in
-            // rowid order (the window rewrite hid the window calls, so the scan-
-            // order shortcut can no longer tell), so always sort — never trust
-            // `order_satisfied_by_scan` here.
-            let scan_order = if is_plain_windowed {
-                None
-            } else if aggregated && !windowed_agg && group_sort_dirs(sel).is_some() {
-                // The groups already came out in ORDER BY order.
-                Some(false)
-            } else {
-                self.order_satisfied_by_scan(sel, params)
-            };
-            match scan_order {
-                Some(true) => out.reverse(),
-                Some(false) => {}
-                None => {
-                    let colls = self.order_collations(sel, &columns, params);
-                    // Sort by the precomputed sort keys, each under its
-                    // collation, with SQLite's sorter (a user collation sees
-                    // exactly SQLite's comparisons).
-                    out = crate::util::sorter::sqlite_sort_by(core::mem::take(&mut out), |a, b| {
-                        for (i, term) in sel.order_by.iter().enumerate() {
-                            let ord = cmp_order(
-                                &a.sort_keys[i],
-                                &b.sort_keys[i],
-                                term.descending,
-                                term.nulls_first,
-                                colls[i],
-                            );
-                            if ord != core::cmp::Ordering::Equal {
-                                return ord;
-                            }
-                        }
-                        core::cmp::Ordering::Equal
-                    });
-                }
-            }
-        }
-
         // OFFSET / LIMIT.
         let offset = match &sel.offset {
             Some(e) => must_be_int(eval::eval(
@@ -29837,6 +29813,54 @@ impl Connection {
             }
             None => None,
         };
+        if !sel.order_by.is_empty() {
+            // For a plain-window query the rows were produced by the base scan in
+            // rowid order (the window rewrite hid the window calls, so the scan-
+            // order shortcut can no longer tell), so always sort — never trust
+            // `order_satisfied_by_scan` here.
+            let scan_order = if is_plain_windowed {
+                None
+            } else if aggregated && !windowed_agg && group_sort_dirs(sel).is_some() {
+                // The groups already came out in ORDER BY order.
+                Some(false)
+            } else {
+                self.order_satisfied_by_scan(sel, params)
+            };
+            // Only the first OFFSET+LIMIT rows of the order are kept.
+            let keep = limit.map_or(usize::MAX, |n| n.saturating_add(offset));
+            match scan_order {
+                Some(true) => out.reverse(),
+                Some(false) => {}
+                None => {
+                    let colls = self.order_collations(sel, &columns, params);
+                    // Sort by the precomputed sort keys, each under its
+                    // collation, with SQLite's sorter (a user collation sees
+                    // exactly SQLite's comparisons).
+                    let cmp = |a: &OutRow, b: &OutRow| {
+                        for (i, term) in sel.order_by.iter().enumerate() {
+                            let ord = cmp_order(
+                                &a.sort_keys[i],
+                                &b.sort_keys[i],
+                                term.descending,
+                                term.nulls_first,
+                                colls[i],
+                            );
+                            if ord != core::cmp::Ordering::Equal {
+                                return ord;
+                            }
+                        }
+                        core::cmp::Ordering::Equal
+                    };
+                    if keep < out.len() {
+                        // With a LIMIT, only the rows up to the cut are ordered.
+                        topn::sort_prefix(&mut out, keep, cmp);
+                    } else {
+                        out = crate::util::sorter::sqlite_sort_by(core::mem::take(&mut out), cmp);
+                    }
+                }
+            }
+        }
+
         let mut final_rows: Vec<Vec<Value>> =
             out.into_iter().skip(offset).map(|r| r.values).collect();
         if let Some(n) = limit {
@@ -31462,6 +31486,11 @@ impl Connection {
             for col in &mut first_meta.columns {
                 col.schema = Some(db_label.clone());
             }
+            // A constant false WHERE (`WHERE 0`) reads no row: SQLite tests it
+            // once, ahead of the loop.
+            if self.where_is_constant_false(sel, params) {
+                return Ok((first_meta.columns, Vec::new()));
+            }
             if first_meta.without_rowid {
                 // A leading-PK equality or range seeks the clustered b-tree; else
                 // scan.
@@ -31519,10 +31548,24 @@ impl Connection {
             if let Some(s) = self.order_index_scan(sel, params) {
                 let src = self.backend.source();
                 let encoding = src.header().text_encoding;
+                // With nothing between the walk and `LIMIT` (no WHERE, grouping,
+                // DISTINCT or windows), the walk stops after LIMIT+OFFSET rows.
+                let cap = (!s.descending
+                    && s.sorted_suffix == 0
+                    && sel.where_clause.is_none()
+                    && sel.group_by.is_empty()
+                    && !sel.distinct
+                    && sel.compound.is_empty()
+                    && !window::has_window(sel))
+                .then(|| self.join_row_cap(sel, params))
+                .flatten()
+                .unwrap_or(usize::MAX);
                 if s.covering {
                     let mut icur = IndexCursor::new(src, s.root);
                     let mut input_rows = Vec::new();
-                    while let Some(payload) = icur.next()? {
+                    while input_rows.len() < cap
+                        && let Some(payload) = icur.next()?
+                    {
                         let rec = decode_record(&payload, encoding)?;
                         // The record is `(indexed col values…, rowid)`.
                         let rowid = match rec.get(s.cols.len()) {
@@ -31544,8 +31587,9 @@ impl Connection {
                     }
                     return Ok((first_meta.columns, input_rows));
                 }
-                let rowids =
+                let mut rowids =
                     crate::btree::index_range_rowids(src, s.root, None, None, &s.colls, &[])?;
+                rowids.truncate(cap);
                 let mut cur = TableCursor::new(src, first_meta.root);
                 let mut input_rows = Vec::with_capacity(rowids.len());
                 for rid in rowids {
@@ -41929,7 +41973,7 @@ impl LiveSubqueryEval<'_> {
             _ => None,
         });
         self.conn.outer_scope.borrow_mut().push(OuterFrame {
-            columns: self.columns.to_vec(),
+            columns: self.conn.frame_columns(self.columns),
             row,
             rowid,
         });
@@ -45070,13 +45114,36 @@ impl Connection {
         r
     }
 
+    /// `columns` as a shared list, reusing the previous frame's when equal so
+    /// a correlated subquery does not copy its outer columns per row.
+    fn frame_columns(&self, columns: &[ColumnInfo]) -> Rc<[ColumnInfo]> {
+        let same = |a: &ColumnInfo, b: &ColumnInfo| {
+            a.name == b.name
+                && a.table == b.table
+                && a.schema == b.schema
+                && a.affinity == b.affinity
+                && a.collation == b.collation
+                && a.hidden == b.hidden
+        };
+        let mut cache = self.frame_cols.borrow_mut();
+        if let Some(c) = cache.as_ref()
+            && c.len() == columns.len()
+            && c.iter().zip(columns).all(|(a, b)| same(a, b))
+        {
+            return c.clone();
+        }
+        let fresh: Rc<[ColumnInfo]> = Rc::from(columns);
+        *cache = Some(fresh.clone());
+        fresh
+    }
+
     fn with_outer_frame<T>(
         &self,
         outer: &EvalCtx,
         body: impl FnOnce(&Params) -> Result<T>,
     ) -> Result<T> {
         self.outer_scope.borrow_mut().push(OuterFrame {
-            columns: outer.columns.to_vec(),
+            columns: self.frame_columns(outer.columns),
             row: outer.row.to_vec(),
             rowid: outer.rowid,
         });
@@ -45384,7 +45451,7 @@ impl eval::Subqueries for Connection {
                     return Some(eval::Affinity::Integer);
                 }
             }
-            for col in &frame.columns {
+            for col in frame.columns.iter() {
                 if col.name.eq_ignore_ascii_case(name)
                     && table.is_none_or(|t| col.table.eq_ignore_ascii_case(t))
                 {
@@ -45402,7 +45469,7 @@ impl eval::Subqueries for Connection {
     ) -> Option<crate::value::Collation> {
         let scope = self.outer_scope.borrow();
         for frame in scope.iter().rev() {
-            for col in &frame.columns {
+            for col in frame.columns.iter() {
                 if col.name.eq_ignore_ascii_case(name)
                     && table.is_none_or(|t| col.table.eq_ignore_ascii_case(t))
                 {

@@ -43,7 +43,17 @@ pub fn is_aggregate(name: &str) -> bool {
 /// Whether a *specific call* is an aggregate. `min`/`max` are scalar with 2+
 /// arguments and aggregate with exactly one (or `*`), matching SQLite.
 pub fn is_aggregate_call(name: &str, nargs: usize, star: bool) -> bool {
-    match name.to_ascii_lowercase().as_str() {
+    // Lowercased on the stack: this runs for every function call of every
+    // query block, and no aggregate name is longer than 20 bytes.
+    let bytes = name.as_bytes();
+    let mut buf = [0u8; 20];
+    let Some(lower) = buf.get_mut(..bytes.len()) else {
+        return false;
+    };
+    for (d, s) in lower.iter_mut().zip(bytes) {
+        *d = s.to_ascii_lowercase();
+    }
+    match core::str::from_utf8(lower).unwrap_or("") {
         "count" | "sum" | "total" | "avg" | "group_concat" | "string_agg" => true,
         // The JSON group aggregates have no scalar counterpart, so they are
         // aggregates at any argument count — a wrong count must reach the

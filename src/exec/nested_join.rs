@@ -9,7 +9,7 @@
 //! where all of its tables are bound, so a seek only has to return a *superset*
 //! of the matching rows: correctness never rests on the seek bounds.
 
-use super::where_plan::{Access, Bound, CmpOp, JoinPlan};
+use super::where_plan::{Access, Bound, CmpOp, EqKey, JoinPlan};
 use super::{Connection, InputRow, TableMeta, promote_real_columns};
 use crate::btree::cursor::{TableCursor, read_payload};
 use crate::btree::page::{BtreePage, PageType};
@@ -104,6 +104,37 @@ struct Exec<'a> {
     preds: Vec<Pred>,
     /// Seek-probe expressions that are bare columns: `(node address, slot)`.
     probe_slots: Vec<(usize, usize)>,
+    /// Per level, the `MultiOr` accesses being run (outermost first, as an
+    /// OR sub-plan may itself be an OR scan): the current disjunct's gate
+    /// and the rowids produced so far (SQLite's RowSet).
+    or_stack: Vec<Vec<(&'a Expr, alloc::collections::BTreeSet<i64>)>>,
+}
+
+/// Every seek-probe expression of an access path.
+fn collect_probes<'p>(access: &'p Access, probes: &mut Vec<&'p Expr>) {
+    match access {
+        Access::RowidEq(e) => probes.push(e),
+        Access::RowidIn(list) => probes.extend(list.iter()),
+        Access::RowidRange(lo, hi) => {
+            probes.extend(lo.iter().chain(hi.iter()).map(|b| &b.0));
+        }
+        Access::Index { eq, lo, hi, .. } => {
+            for k in eq {
+                match k {
+                    EqKey::One(e, _) => probes.push(e),
+                    EqKey::In { list, .. } => probes.extend(list.iter()),
+                }
+            }
+            probes.extend(lo.iter().chain(hi.iter()).map(|b| &b.expr));
+        }
+        Access::Auto { keys, .. } => probes.extend(keys.iter().map(|k| &k.1)),
+        Access::MultiOr(subs) => {
+            for (_, sub) in subs {
+                collect_probes(sub, probes);
+            }
+        }
+        Access::FullScan => {}
+    }
 }
 
 impl Connection {
@@ -133,22 +164,12 @@ impl Connection {
             full: plan.levels.iter().map(|_| None).collect(),
             preds: Vec::new(),
             probe_slots: Vec::new(),
+            or_stack: plan.levels.iter().map(|_| Vec::new()).collect(),
         };
         ex.preds = plan.conjuncts.iter().map(|c| ex.compile(c)).collect();
         let mut probes: Vec<&Expr> = Vec::new();
         for lv in &plan.levels {
-            match &lv.access {
-                Access::RowidEq(e) => probes.push(e),
-                Access::RowidRange(lo, hi) => {
-                    probes.extend(lo.iter().chain(hi.iter()).map(|b| &b.0));
-                }
-                Access::Index { eq, lo, hi, .. } => {
-                    probes.extend(eq.iter().map(|x| &x.0));
-                    probes.extend(lo.iter().chain(hi.iter()).map(|b| &b.expr));
-                }
-                Access::Auto { keys, .. } => probes.extend(keys.iter().map(|k| &k.1)),
-                Access::FullScan => {}
-            }
+            collect_probes(&lv.access, &mut probes);
         }
         for e in probes {
             if let Some(slot) = ex.slot_of(e) {
@@ -173,7 +194,7 @@ impl Connection {
     }
 }
 
-impl Exec<'_> {
+impl<'a> Exec<'a> {
     fn ctx(&self) -> EvalCtx<'_> {
         EvalCtx {
             row: &self.row,
@@ -573,6 +594,22 @@ impl Exec<'_> {
         if let Some(rs) = t.rowid_slot {
             self.row[rs] = Value::Integer(rowid);
         }
+        // A MULTI_OR scan: each running disjunct's gate must hold, and the
+        // row must not have come from an earlier disjunct.
+        for j in 0..self.or_stack[li].len() {
+            let gate = self.or_stack[li][j].0;
+            if !matches!(gate, Expr::Literal(_)) {
+                let v = eval::eval(gate, &self.ctx())?;
+                if eval::truth(&v) != Some(true) {
+                    return Ok(true);
+                }
+            }
+        }
+        for j in (0..self.or_stack[li].len()).rev() {
+            if !self.or_stack[li][j].1.insert(rowid) {
+                return Ok(true);
+            }
+        }
         for &c in &lv.filters {
             if !self.test(c)? {
                 return Ok(true);
@@ -586,6 +623,120 @@ impl Exec<'_> {
             rowid: None,
         });
         Ok(self.max.is_none_or(|m| self.out.len() < m))
+    }
+
+    /// Scan level `li`'s index `index` for the entries whose leading columns
+    /// equal `key`, within the optional range `first..last` (stored-key order:
+    /// value, inclusive) on the next column. `false` once the output cap is
+    /// reached.
+    fn index_scan(
+        &mut self,
+        li: usize,
+        index: usize,
+        covering: bool,
+        key: Vec<Value>,
+        first: Option<(Value, bool)>,
+        last: Option<(Value, bool)>,
+    ) -> Result<bool> {
+        let plan = self.plan;
+        let lv = &plan.levels[li];
+        let ix = &plan.tables[lv.tab].indexes[index].meta;
+        let mk = |b: Option<(Value, bool)>| -> (Vec<Value>, bool) {
+            let mut k = key.clone();
+            match b {
+                Some((v, inc)) => {
+                    k.push(v);
+                    (k, inc)
+                }
+                None => (k, true),
+            }
+        };
+        let (lower, lower_inc) = mk(first);
+        let (upper, upper_inc) = mk(last);
+        let colls: &[Collation] = &ix.collations;
+        let descs: &[bool] = &ix.descending;
+        let walker = IndexWalk {
+            src: self.src,
+            enc: self.enc,
+            usable: self.usable,
+            lower: (!lower.is_empty()).then_some((&lower[..], lower_inc)),
+            upper: (!upper.is_empty()).then_some((&upper[..], upper_inc)),
+            colls,
+            descs,
+        };
+        let root = ix.root;
+        let tab = lv.tab;
+        // `walk` also stops at the upper bound; only a `false` from
+        // `emit` (the output cap) stops the whole join.
+        let mut keep = true;
+        walker.walk(root, &mut |bytes| {
+            // A non-covering entry only needs its trailing rowid.
+            let rec = if covering || self.enc != TextEncoding::Utf8 {
+                decode_record(bytes, self.enc)?
+            } else {
+                match Fields::new(bytes).and_then(Fields::last) {
+                    Some(Field::Int(r)) => alloc::vec![Value::Integer(r)],
+                    _ => decode_record(bytes, self.enc)?,
+                }
+            };
+            let Some(Value::Integer(rowid)) = rec.last().cloned() else {
+                return Err(Error::Corrupt("index entry without a rowid".into()));
+            };
+            let values = if covering {
+                let t = &plan.tables[tab];
+                let ix = &t.indexes[index].meta;
+                let mut v = alloc::vec![Value::Null; t.meta.columns.len()];
+                for (j, &c) in ix.cols.iter().enumerate() {
+                    if let Some(x) = rec.get(j) {
+                        v[c] = x.clone();
+                    }
+                }
+                promote_real_columns(&t.meta, &mut v);
+                if let Some(ipk) = t.meta.ipk {
+                    v[ipk] = Value::Integer(rowid);
+                }
+                v
+            } else {
+                match self.fetch(li, rowid)? {
+                    Some(v) => v,
+                    None => return Ok(true),
+                }
+            };
+            keep = self.emit(li, rowid, &values)?;
+            Ok(keep)
+        })?;
+        Ok(keep)
+    }
+
+    /// The distinct non-NULL values of an `IN` list as its ephemeral index
+    /// holds them: with `aff` applied, ordered by `coll` (descending for a
+    /// DESC index column), the last of several equal values kept.
+    fn in_values(
+        &self,
+        list: &[Expr],
+        aff: Option<Affinity>,
+        coll: Collation,
+        desc: bool,
+    ) -> Result<Vec<Value>> {
+        let mut vals = Vec::with_capacity(list.len());
+        for e in list {
+            let v = self.value(e, aff)?;
+            if v != Value::Null {
+                vals.push(v);
+            }
+        }
+        vals.sort_by(|a, b| cmp_values_coll(a, b, coll));
+        let mut out: Vec<Value> = Vec::with_capacity(vals.len());
+        for v in vals {
+            match out.last_mut() {
+                Some(l) if cmp_values_coll(l, &v, coll) == Ordering::Equal => *l = v,
+                _ => out.push(v),
+            }
+        }
+        if desc {
+            out.reverse();
+        }
+        Ok(out)
     }
 
     fn meta(&self, li: usize) -> &TableMeta {
@@ -606,8 +757,34 @@ impl Exec<'_> {
     /// Run level `li` for the current outer rows.
     fn level(&mut self, li: usize) -> Result<bool> {
         let plan = self.plan;
+        self.run_access(li, &plan.levels[li].access)
+    }
+
+    /// Read level `li`'s table through `access` for the current outer rows.
+    fn run_access(&mut self, li: usize, access: &'a Access) -> Result<bool> {
+        let plan = self.plan;
         let lv = &plan.levels[li];
-        match &lv.access {
+        match access {
+            Access::MultiOr(subs) => {
+                let depth = self.or_stack[li].len();
+                let mut res = Ok(true);
+                for (gate, sub) in subs {
+                    if self.or_stack[li].len() == depth {
+                        self.or_stack[li].push((gate, Default::default()));
+                    } else {
+                        self.or_stack[li][depth].0 = gate;
+                    }
+                    match self.run_access(li, sub) {
+                        Ok(true) => {}
+                        other => {
+                            res = other;
+                            break;
+                        }
+                    }
+                }
+                self.or_stack[li].truncate(depth);
+                res
+            }
             Access::FullScan => {
                 if li == 0 {
                     let root = self.meta(li).root;
@@ -640,6 +817,25 @@ impl Exec<'_> {
                     Some(payload) => self.emit_record(li, rowid, &payload),
                     None => Ok(true),
                 }
+            }
+            Access::RowidIn(list) => {
+                let mut ids = Vec::with_capacity(list.len());
+                for e in list {
+                    if let Some(r) = rowid_value(self.value(e, None)?) {
+                        ids.push(r);
+                    }
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                let root = self.meta(li).root;
+                for rowid in ids {
+                    if let Some(payload) = rowid_payload(self.src, root, rowid, self.usable)?
+                        && !self.emit_record(li, rowid, &payload)?
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
             Access::RowidRange(lo, hi) => {
                 let mut start = None;
@@ -675,15 +871,33 @@ impl Exec<'_> {
                 covering,
             } => {
                 let ix = &plan.tables[lv.tab].indexes[*index].meta;
-                let mut key = Vec::with_capacity(eq.len() + 1);
-                for (e, aff) in eq {
-                    let v = self.value(e, *aff)?;
-                    if v == Value::Null {
-                        return Ok(true);
+                // Each equality column's value(s), in the order the scan
+                // visits them.
+                let mut choices: Vec<Vec<Value>> = Vec::with_capacity(eq.len());
+                for k in eq {
+                    match k {
+                        EqKey::One(e, aff) => {
+                            let v = self.value(e, *aff)?;
+                            if v == Value::Null {
+                                return Ok(true);
+                            }
+                            choices.push(alloc::vec![v]);
+                        }
+                        EqKey::In {
+                            list,
+                            aff,
+                            coll,
+                            desc,
+                        } => {
+                            let vals = self.in_values(list, *aff, *coll, *desc)?;
+                            if vals.is_empty() {
+                                return Ok(true);
+                            }
+                            choices.push(vals);
+                        }
                     }
-                    key.push(v);
                 }
-                let n_eq = key.len();
+                let n_eq = choices.len();
                 let bound =
                     |me: &Self, b: &Option<Bound>| -> Result<Option<Option<(Value, bool)>>> {
                         match b {
@@ -708,72 +922,31 @@ impl Exec<'_> {
                 // Bounds in stored-key order: a DESC range column swaps them.
                 let desc = ix.descending.get(n_eq).copied().unwrap_or(false);
                 let (first, last) = if desc { (hi_v, lo_v) } else { (lo_v, hi_v) };
-                let mk = |b: Option<(Value, bool)>| -> (Vec<Value>, bool) {
-                    let mut k = key.clone();
-                    match b {
-                        Some((v, inc)) => {
-                            k.push(v);
-                            (k, inc)
-                        }
-                        None => (k, true),
+                // Every combination of the equality values, the last column
+                // varying fastest (nested IN loops).
+                let mut at = alloc::vec![0usize; n_eq];
+                loop {
+                    let key: Vec<Value> = choices
+                        .iter()
+                        .zip(&at)
+                        .map(|(c, &i)| c[i].clone())
+                        .collect();
+                    if !self.index_scan(li, *index, *covering, key, first.clone(), last.clone())? {
+                        return Ok(false);
                     }
-                };
-                let (lower, lower_inc) = mk(first);
-                let (upper, upper_inc) = mk(last);
-                let colls: &[Collation] = &ix.collations;
-                let descs: &[bool] = &ix.descending;
-                let walker = IndexWalk {
-                    src: self.src,
-                    enc: self.enc,
-                    usable: self.usable,
-                    lower: (!lower.is_empty()).then_some((&lower[..], lower_inc)),
-                    upper: (!upper.is_empty()).then_some((&upper[..], upper_inc)),
-                    colls,
-                    descs,
-                };
-                let root = ix.root;
-                let covering = *covering;
-                let tab = lv.tab;
-                // `walk` also stops at the upper bound; only a `false` from
-                // `emit` (the output cap) stops the whole join.
-                let mut keep = true;
-                walker.walk(root, &mut |bytes| {
-                    // A non-covering entry only needs its trailing rowid.
-                    let rec = if covering || self.enc != TextEncoding::Utf8 {
-                        decode_record(bytes, self.enc)?
-                    } else {
-                        match Fields::new(bytes).and_then(Fields::last) {
-                            Some(Field::Int(r)) => alloc::vec![Value::Integer(r)],
-                            _ => decode_record(bytes, self.enc)?,
+                    let mut j = n_eq;
+                    loop {
+                        if j == 0 {
+                            return Ok(true);
                         }
-                    };
-                    let Some(Value::Integer(rowid)) = rec.last().cloned() else {
-                        return Err(Error::Corrupt("index entry without a rowid".into()));
-                    };
-                    let values = if covering {
-                        let t = &plan.tables[tab];
-                        let ix = &t.indexes[*index].meta;
-                        let mut v = alloc::vec![Value::Null; t.meta.columns.len()];
-                        for (j, &c) in ix.cols.iter().enumerate() {
-                            if let Some(x) = rec.get(j) {
-                                v[c] = x.clone();
-                            }
+                        j -= 1;
+                        at[j] += 1;
+                        if at[j] < choices[j].len() {
+                            break;
                         }
-                        promote_real_columns(&t.meta, &mut v);
-                        if let Some(ipk) = t.meta.ipk {
-                            v[ipk] = Value::Integer(rowid);
-                        }
-                        v
-                    } else {
-                        match self.fetch(li, rowid)? {
-                            Some(v) => v,
-                            None => return Ok(true),
-                        }
-                    };
-                    keep = self.emit(li, rowid, &values)?;
-                    Ok(keep)
-                })?;
-                Ok(keep)
+                        at[j] = 0;
+                    }
+                }
             }
             Access::Auto { keys, extras } => {
                 if self.auto[li].is_none() {
