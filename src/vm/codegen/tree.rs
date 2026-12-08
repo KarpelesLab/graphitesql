@@ -364,6 +364,19 @@ fn unsupported(what: &'static str) -> Error {
     Error::Unsupported(what)
 }
 
+/// Native-stack guard for the code generator's recursive walks over an
+/// expression tree (tree building, name resolution, expression codegen).
+/// SQLite bounds these recursions only by `SQLITE_MAX_EXPR_DEPTH`, which the
+/// parser already enforces; our frames (especially unoptimized) can still
+/// exhaust a small host stack first. Past the budget (see
+/// `crate::util::stack`) the statement is reported `Unsupported`, so the
+/// router hands it to the legacy engine, which applies its own budget —
+/// failing cleanly instead of overflowing the native stack.
+#[inline]
+pub fn check_stack() -> Result<()> {
+    crate::util::stack::check().map_err(|_| unsupported("vm: expression nested too deeply"))
+}
+
 /// `sqlite3PExprIsNull` (parse.y): `ISNULL`/`NOTNULL` of a literal folds
 /// to the integer 0/1.
 fn pexpr_is_null(op: u8, left: Expr) -> Expr {
@@ -459,8 +472,144 @@ pub fn expr_function(list: Option<ExprList>, name: &str, distinct: bool) -> Resu
 }
 
 /// Build an [`Expr`] from an AST expression (the parse.y actions).
+///
+/// Native-stack note: SQLite builds the tree in its LALR parser, without
+/// recursion. Here the single-operand spine of `e` — parentheses, unary
+/// operators, `COLLATE`, `CAST`, `ISNULL`/`NOTNULL`, and the *left* operand
+/// of binary operators (`a+a+…+a` is left-deep) — is walked iteratively and
+/// built bottom-up by `expr_wrap_from_ast`, so only right operands,
+/// argument lists and other children recurse. The per-node work lives in
+/// separate non-inlined functions so this recursive frame stays small.
 pub fn expr_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
-    use ast::{BinaryOp as B, Expr as A, Literal as L, UnaryOp as U};
+    use ast::Expr as A;
+    check_stack()?; // native-stack guard (see `check_stack`)
+    let mut spine: Vec<&ast::Expr> = Vec::new();
+    let mut cur = e;
+    loop {
+        match cur {
+            A::Paren(inner) => cur = inner,
+            A::Unary { expr, .. }
+            | A::IsNull { expr, .. }
+            | A::Cast { expr, .. }
+            | A::Collate { expr, .. } => {
+                spine.push(cur);
+                cur = expr;
+            }
+            A::Binary { left, .. } => {
+                spine.push(cur);
+                cur = left;
+            }
+            _ => break,
+        }
+    }
+    let mut x = expr_node_from_ast(cur, vars)?;
+    while let Some(node) = spine.pop() {
+        x = expr_wrap_from_ast(node, x, vars)?;
+    }
+    Ok(x)
+}
+
+/// One spine level of [`expr_from_ast`]: build the node `e` over its
+/// already-built operand `x` (the left operand of a binary operator).
+#[inline(never)]
+fn expr_wrap_from_ast(e: &ast::Expr, x: Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::{BinaryOp as B, Expr as A, UnaryOp as U};
+    Ok(match e {
+        A::Unary { op, .. } => match op {
+            U::Negate => Expr::pexpr(TK_UMINUS, Some(x), None),
+            U::Identity => Expr::pexpr(TK_UPLUS, Some(x), None),
+            U::Not => Expr::pexpr(TK_NOT, Some(x), None),
+            U::BitNot => Expr::pexpr(TK_BITNOT, Some(x), None),
+        },
+        A::Binary { op, right, .. } => {
+            let l = x;
+            let r = expr_from_ast(right, vars)?;
+            let tk = match op {
+                B::Or => TK_OR,
+                B::And => TK_AND,
+                B::Eq => TK_EQ,
+                B::NotEq => TK_NE,
+                B::Lt => TK_LT,
+                B::LtEq => TK_LE,
+                B::Gt => TK_GT,
+                B::GtEq => TK_GE,
+                B::Is => TK_IS,
+                B::IsNot => TK_ISNOT,
+                B::Add => TK_PLUS,
+                B::Sub => TK_MINUS,
+                B::Mul => TK_STAR,
+                B::Div => TK_SLASH,
+                B::Mod => TK_REM,
+                B::Concat => TK_CONCAT,
+                B::BitAnd => TK_BITAND,
+                B::BitOr => TK_BITOR,
+                B::LShift => TK_LSHIFT,
+                B::RShift => TK_RSHIFT,
+                B::Like | B::Glob => {
+                    // `A LIKE B` (likeop): `like(B, A)` with EP_InfixFunc.
+                    let name = if matches!(op, B::Like) {
+                        "like"
+                    } else {
+                        "glob"
+                    };
+                    let mut list = ExprList::default();
+                    list.append(r);
+                    list.append(l);
+                    let mut f = expr_function(Some(list), name, false)?;
+                    f.flags |= EP_InfixFunc;
+                    return Ok(f);
+                }
+                B::JsonExtract | B::JsonExtractText => {
+                    // `A -> B` (PTR): the function `->`(A, B).
+                    let name = if matches!(op, B::JsonExtract) {
+                        "->"
+                    } else {
+                        "->>"
+                    };
+                    let mut list = ExprList::default();
+                    list.append(l);
+                    list.append(r);
+                    return expr_function(Some(list), name, false);
+                }
+            };
+            // binaryToUnaryIfNull: `x IS NULL` → TK_ISNULL, `x IS NOT NULL`
+            // → TK_NOTNULL.
+            if (tk == TK_IS || tk == TK_ISNOT) && r.op == TK_NULL {
+                let u = if tk == TK_IS { TK_ISNULL } else { TK_NOTNULL };
+                return Ok(pexpr_is_null(u, l));
+            }
+            // sqlite3ExprAnd: an AND with a literal-false operand folds to 0.
+            if tk == TK_AND
+                && (l.flags | r.flags) & (EP_OuterON | EP_InnerON | EP_IsFalse | EP_HasFunc)
+                    == EP_IsFalse
+            {
+                return Ok(Expr::int(0));
+            }
+            Expr::pexpr(tk, Some(l), Some(r))
+        }
+        A::IsNull { negated, .. } => {
+            pexpr_is_null(if *negated { TK_NOTNULL } else { TK_ISNULL }, x)
+        }
+        A::Cast { type_name, .. } => {
+            let mut c = Expr::pexpr(TK_CAST, Some(x), None);
+            c.u_token = Some(type_name.clone());
+            c
+        }
+        A::Collate { collation, .. } => {
+            // sqlite3ExprAddCollateToken
+            let mut c = Expr::pexpr(TK_COLLATE, Some(x), None);
+            c.u_token = Some(collation.clone());
+            c.flags |= EP_Collate | EP_Skip;
+            c
+        }
+        _ => unreachable!("not a spine node"),
+    })
+}
+
+/// [`expr_from_ast`] for a node that is not on an operand spine.
+#[inline(never)]
+fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::{Expr as A, Literal as L};
     Ok(match e {
         A::Literal(l) => match l {
             L::Null => Expr::leaf(TK_NULL),
@@ -538,85 +687,6 @@ pub fn expr_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
             }
             c
         }
-        A::Unary { op, expr } => {
-            let x = expr_from_ast(expr, vars)?;
-            match op {
-                U::Negate => Expr::pexpr(TK_UMINUS, Some(x), None),
-                U::Identity => Expr::pexpr(TK_UPLUS, Some(x), None),
-                U::Not => Expr::pexpr(TK_NOT, Some(x), None),
-                U::BitNot => Expr::pexpr(TK_BITNOT, Some(x), None),
-            }
-        }
-        A::Binary { op, left, right } => {
-            let l = expr_from_ast(left, vars)?;
-            let r = expr_from_ast(right, vars)?;
-            let tk = match op {
-                B::Or => TK_OR,
-                B::And => TK_AND,
-                B::Eq => TK_EQ,
-                B::NotEq => TK_NE,
-                B::Lt => TK_LT,
-                B::LtEq => TK_LE,
-                B::Gt => TK_GT,
-                B::GtEq => TK_GE,
-                B::Is => TK_IS,
-                B::IsNot => TK_ISNOT,
-                B::Add => TK_PLUS,
-                B::Sub => TK_MINUS,
-                B::Mul => TK_STAR,
-                B::Div => TK_SLASH,
-                B::Mod => TK_REM,
-                B::Concat => TK_CONCAT,
-                B::BitAnd => TK_BITAND,
-                B::BitOr => TK_BITOR,
-                B::LShift => TK_LSHIFT,
-                B::RShift => TK_RSHIFT,
-                B::Like | B::Glob => {
-                    // `A LIKE B` (likeop): `like(B, A)` with EP_InfixFunc.
-                    let name = if matches!(op, B::Like) {
-                        "like"
-                    } else {
-                        "glob"
-                    };
-                    let mut list = ExprList::default();
-                    list.append(r);
-                    list.append(l);
-                    let mut f = expr_function(Some(list), name, false)?;
-                    f.flags |= EP_InfixFunc;
-                    return Ok(f);
-                }
-                B::JsonExtract | B::JsonExtractText => {
-                    // `A -> B` (PTR): the function `->`(A, B).
-                    let name = if matches!(op, B::JsonExtract) {
-                        "->"
-                    } else {
-                        "->>"
-                    };
-                    let mut list = ExprList::default();
-                    list.append(l);
-                    list.append(r);
-                    return expr_function(Some(list), name, false);
-                }
-            };
-            // binaryToUnaryIfNull: `x IS NULL` → TK_ISNULL, `x IS NOT NULL`
-            // → TK_NOTNULL.
-            if (tk == TK_IS || tk == TK_ISNOT) && r.op == TK_NULL {
-                let u = if tk == TK_IS { TK_ISNULL } else { TK_NOTNULL };
-                return Ok(pexpr_is_null(u, l));
-            }
-            // sqlite3ExprAnd: an AND with a literal-false operand folds to 0.
-            if tk == TK_AND
-                && (l.flags | r.flags) & (EP_OuterON | EP_InnerON | EP_IsFalse | EP_HasFunc)
-                    == EP_IsFalse
-            {
-                return Ok(Expr::int(0));
-            }
-            Expr::pexpr(tk, Some(l), Some(r))
-        }
-        A::IsNull { expr, negated } => {
-            let x = expr_from_ast(expr, vars)?;
-            pexpr_is_null(if *negated { TK_NOTNULL } else { TK_ISNULL }, x)
-        }
         A::Between {
             expr,
             low,
@@ -665,21 +735,6 @@ pub fn expr_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
                 ..Expr::default()
             };
             c.set_height_and_flags();
-            c
-        }
-        A::Cast { expr, type_name } => {
-            let x = expr_from_ast(expr, vars)?;
-            let mut c = Expr::pexpr(TK_CAST, Some(x), None);
-            c.u_token = Some(type_name.clone());
-            c
-        }
-        A::Paren(inner) => expr_from_ast(inner, vars)?,
-        A::Collate { expr, collation } => {
-            // sqlite3ExprAddCollateToken
-            let x = expr_from_ast(expr, vars)?;
-            let mut c = Expr::pexpr(TK_COLLATE, Some(x), None);
-            c.u_token = Some(collation.clone());
-            c.flags |= EP_Collate | EP_Skip;
             c
         }
         A::Function {
@@ -774,5 +829,12 @@ pub fn expr_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
         A::Subquery(_) | A::Exists { .. } | A::InSelect { .. } => {
             return Err(unsupported("vm: subqueries"));
         }
+        // Spine nodes are built by `expr_wrap_from_ast`.
+        A::Paren(_)
+        | A::Unary { .. }
+        | A::Binary { .. }
+        | A::IsNull { .. }
+        | A::Cast { .. }
+        | A::Collate { .. } => unreachable!("spine node"),
     })
 }

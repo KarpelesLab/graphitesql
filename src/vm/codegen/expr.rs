@@ -693,6 +693,7 @@ pub fn sqlite3_expr_to_register(e: &mut Expr, i_reg: i32) {
 /// `sqlite3ExprCodeTarget`: code `e`, preferably into `target`; returns the
 /// register holding the result.
 pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) -> Result<i32> {
+    super::tree::check_stack()?; // native-stack guard (see `check_stack`)
     let mut e = e;
     // expr_code_doover
     loop {
@@ -1850,6 +1851,7 @@ pub fn sqlite3_expr_if_true(
     dest: i32,
     mut jump_if_null: u8,
 ) -> Result<()> {
+    super::tree::check_stack()?; // native-stack guard (see `check_stack`)
     let mut reg_free1 = 0;
     let mut reg_free2 = 0;
     let mut op = e.op;
@@ -1951,6 +1953,7 @@ pub fn sqlite3_expr_if_false(
     dest: i32,
     mut jump_if_null: u8,
 ) -> Result<()> {
+    super::tree::check_stack()?; // native-stack guard (see `check_stack`)
     let mut reg_free1 = 0;
     let mut reg_free2 = 0;
     // op = ((pExpr->op+(TK_ISNULL&1))^1)-(TK_ISNULL&1)

@@ -135,6 +135,23 @@ impl Schema {
         self.cur().cookie == pager.header().schema_cookie
     }
 
+    /// The schema cookie this catalog was loaded at (SQLite's
+    /// `DbSchema.schema_cookie`, compared against the file by `schemaIsValid` /
+    /// `OP_Transaction`).
+    pub fn cookie(&self) -> u32 {
+        self.cur().cookie
+    }
+
+    /// Stamp this freshly read catalog with the cookie read from page 1 of the
+    /// file it was loaded from. A pager's parsed header can lag the file
+    /// between transactions (it is refreshed when a write lock is taken), while
+    /// page 1 itself is read fresh; recording the page-1 cookie keeps a reload
+    /// done at a read-transaction start from looking stale forever.
+    pub fn with_cookie(mut self, cookie: u32) -> Schema {
+        self.cookie = cookie;
+        self
+    }
+
     /// Parse one of this catalog's `CREATE …` statements (`sql` is normally a
     /// [`SchemaObject::sql`]), memoized so repeated lookups of the same table,
     /// index, view, or trigger share one parse. Errors are not cached.

@@ -35,6 +35,7 @@ mod live_seek;
 mod nested_join;
 mod raw_sql;
 mod rename_join_check;
+mod schema_reload;
 mod shared_cache;
 mod stat4;
 mod topn;
@@ -4494,6 +4495,13 @@ impl Connection {
         // Statement boundary: drop any read cache that a foreign commit has made
         // stale, so this statement sees the newest committed data (ROADMAP C8c-2).
         self.revalidate_read_caches();
+        // ...and re-read a catalog another connection's DDL made stale.
+        if let Err(e) = self.check_schema_cookie() {
+            if took_transient && let Backend::Write(w) = &self.backend {
+                w.end_autocommit_read();
+            }
+            return Err(e);
+        }
         let result = match stmt {
             Statement::Select(sel) => {
                 self.ensure_read_txn_lock()?;
@@ -6801,6 +6809,9 @@ impl Connection {
         // (`pagerSharedLock`). A no-op mid-transaction (the write lock owns
         // coherency then).
         self.revalidate_read_caches();
+        // Re-read a catalog another connection's DDL made stale (SQLite's
+        // schema-cookie check at transaction start).
+        self.check_schema_cookie_mut()?;
         // Transaction control is handled directly (no autocommit around it).
         match &stmt {
             Statement::Begin => {
@@ -7325,6 +7336,10 @@ impl Connection {
         // `CREATE … IF NOT EXISTS` needlessly contend (and re-fail an open under load).
         if statement_writes_db(&stmt) && !self.stmt_is_noop_ddl(&stmt) {
             self.backend.writer()?.begin_write()?;
+            // Now that no foreign commit can intervene, re-check the schema
+            // cookie (`OP_Transaction` p5): DDL that landed since the
+            // statement-boundary check must not leave us on stale root pages.
+            self.check_schema_cookie_mut()?;
         }
         if is_dml {
             self.stmt_keep_partial.set(false);
@@ -43492,10 +43507,10 @@ fn consumed_collations(e: &Expr) -> Result<()> {
             top_collation(low)?;
             top_collation(high)
         }
-        Expr::InList { expr, list, .. } => {
-            top_collation(expr)?;
-            list.iter().try_for_each(top_collation)
-        }
+        // `x IN (list)` compares with x's collation only (sqlite3ExprCodeIN /
+        // sqlite3CodeRhsOfIN take `sqlite3ExprCollSeq(pLeft)`), so a COLLATE
+        // on a list item is never looked up.
+        Expr::InList { expr, .. } => top_collation(expr),
         Expr::InSelect { expr, .. } => top_collation(expr),
         // `CASE x WHEN y` compares x to each y.
         Expr::Case {

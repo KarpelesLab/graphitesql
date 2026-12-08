@@ -82,6 +82,7 @@ fn parse_tokens(mut parser: Parser) -> Result<Vec<Statement>> {
             break;
         }
         parser.max_param = 0; // parameters are numbered per statement
+        parser.param_names.clear();
         parser.register_ref = None; // `#N` diagnostics are per statement too
         parser.depth.set(STMT_BASE_DEPTH);
         let result = parser.statement().and_then(|stmt| {
@@ -338,6 +339,11 @@ struct Parser {
     /// index is fixed by parse position rather than evaluation order (which would
     /// mis-map under AND/OR short-circuit). Reset per statement in [`parse`].
     max_param: u32,
+    /// Named parameters seen so far in the CURRENT statement. SQLite gives a
+    /// name its number on first appearance (one greater than the largest so
+    /// far), so names take part in the numbering of a later bare `?`
+    /// (`SELECT :a, ?` numbers `?` as 2). Reset with [`max_param`](Self::max_param).
+    param_names: Vec<String>,
     /// True while parsing the statements of a `CREATE TRIGGER … BEGIN … END`
     /// body. SQLite's trigger-step grammar forbids the `ORDER BY`/`LIMIT`
     /// row-limit extension on a body `UPDATE`/`DELETE`, so those are flagged only
@@ -463,6 +469,7 @@ impl Parser {
             last_h: 0,
             deep: None,
             max_param: 0,
+            param_names: Vec::new(),
             in_trigger_body: false,
             trigger_body_err: None,
             trigger_body_err_temp: None,
@@ -1248,15 +1255,22 @@ impl Parser {
             || self.check_kw("delete")
     }
 
-    /// Inside a `CREATE TRIGGER` body, the trigger-step grammar has no room for
-    /// the `UPDATE`/`DELETE` row-limit extension, so a leading `ORDER BY`/`LIMIT`
-    /// there is a `near "ORDER"`/`near "LIMIT": syntax error` (keyword echoed
-    /// verbatim). Recorded — not thrown — so target-resolution errors still win.
-    fn note_trigger_body_row_limit(&mut self) {
-        if self.in_trigger_body && (self.check_kw("order") || self.check_kw("limit")) {
+    /// The `UPDATE`/`DELETE … ORDER BY … LIMIT` row-limit extension exists only
+    /// in builds with `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`; stock sqlite3 (the
+    /// oracle) is built without it, so a leading `ORDER BY`/`LIMIT` after the
+    /// statement is a `near "ORDER"`/`near "LIMIT": syntax error` (keyword echoed
+    /// verbatim, offset at that token). Inside a `CREATE TRIGGER` body the error
+    /// is recorded — not thrown — so target-resolution errors still win (the
+    /// body is then parsed on as before).
+    fn note_trigger_body_row_limit(&mut self) -> Result<()> {
+        if self.check_kw("order") || self.check_kw("limit") {
+            if !self.in_trigger_body {
+                return Err(self.syntax_error(self.pos));
+            }
             let msg = self.near_msg(self.pos);
             self.record_trigger_body_err(msg);
         }
+        Ok(())
     }
 
     /// A non-TEMP trigger body's `INSERT`/`UPDATE`/`DELETE` may not
@@ -2068,7 +2082,7 @@ impl Parser {
             let msg = self.near_msg(idx);
             self.record_trigger_body_err(msg);
         }
-        self.note_trigger_body_row_limit();
+        self.note_trigger_body_row_limit()?;
         let (order_by, limit, offset) = self.order_limit_offset()?;
         self.note_trigger_body_qualified_target(&schema);
         Ok(Update {
@@ -2116,7 +2130,7 @@ impl Parser {
             let msg = self.near_msg(idx);
             self.record_trigger_body_err(msg);
         }
-        self.note_trigger_body_row_limit();
+        self.note_trigger_body_row_limit()?;
         let (order_by, limit, offset) = self.order_limit_offset()?;
         self.note_trigger_body_qualified_target(&schema);
         Ok(Delete {
@@ -3316,10 +3330,11 @@ impl Parser {
             }
             return Expr::Literal(Literal::Null);
         }
-        // Number parameters by parse position (SQLite's rule) so a bare `?`
-        // binds to a fixed index regardless of evaluation order: a bare `?`
-        // becomes one greater than the largest number assigned so far; `?N` and
-        // named params just update / leave that maximum.
+        // Number parameters by parse position (SQLite's rule,
+        // `sqlite3ExprAssignVarNumber`) so a bare `?` binds to a fixed index
+        // regardless of evaluation order: a bare `?` becomes one greater than
+        // the largest number assigned so far; `?N` raises that maximum, and a
+        // named param takes the next number on its first appearance.
         let p = match p {
             crate::sql::token::Param::Anonymous => {
                 self.max_param += 1;
@@ -3329,7 +3344,13 @@ impl Parser {
                 self.max_param = self.max_param.max(n);
                 crate::sql::token::Param::Numbered(n)
             }
-            named => named,
+            crate::sql::token::Param::Named(name) => {
+                if !self.param_names.contains(&name) {
+                    self.max_param += 1;
+                    self.param_names.push(name.clone());
+                }
+                crate::sql::token::Param::Named(name)
+            }
         };
         Expr::Parameter(p)
     }

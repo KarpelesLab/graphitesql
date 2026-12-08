@@ -278,6 +278,7 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
 
 /// `resolveExprStep`: resolve `e` and (unless pruned) its children.
 fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> {
+    super::tree::check_stack()?; // native-stack guard (see `check_stack`)
     match e.op {
         TK_ID => return lookup_name(p, nc, e),
         TK_FUNCTION => return resolve_function(p, nc, e),

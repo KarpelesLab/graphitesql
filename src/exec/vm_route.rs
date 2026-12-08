@@ -141,6 +141,12 @@ impl Connection {
     /// reload of `sqlite3Reprepare` / `sqlite3Init` after another connection
     /// changed the schema). Returns `false` when it cannot be reloaded.
     fn vm_sync_schema(&self) -> bool {
+        if self.shared_cache.is_none() {
+            // The page-1 schema-cookie check of `schema_reload` (also run at
+            // every statement start); replacing the catalog drops its
+            // program cache.
+            return self.check_schema_cookie().is_ok();
+        }
         let source = self.backend.source();
         if self.schema.is_current(source) {
             return true;
@@ -156,6 +162,17 @@ impl Connection {
 
     /// Compile `stmt` with the VM code generator, if every part is ported.
     fn vm_prepare(&self, stmt: &Statement) -> Option<Vdbe> {
+        self.vm_compile(stmt).and_then(Result::ok)
+    }
+
+    /// Compile `stmt` with the VM code generator (error routing): `None` when
+    /// the VM cannot take it — a precondition below or an
+    /// [`Error::Unsupported`](crate::error::Error::Unsupported) from the code
+    /// generator (an unported branch) — so the legacy executor runs it;
+    /// `Some(Err(e))` for a real SQL error the code generator raised (`no such
+    /// collation sequence`, …), which is SQLite's answer for the statement and
+    /// is returned as is rather than retried on legacy.
+    fn vm_compile(&self, stmt: &Statement) -> Option<Result<Vdbe>> {
         if !self.vm_possible() {
             return None;
         }
@@ -170,35 +187,77 @@ impl Connection {
         }
         let cookie = self.backend.source().header().schema_cookie;
         let schema = vm::schema::VmSchema::of(&self.schema, cookie).ok()?;
-        vm::codegen::sqlite3_prepare(stmt, Rc::clone(&schema)).ok()
+        match vm::codegen::sqlite3_prepare(stmt, Rc::clone(&schema)) {
+            Ok(prog) => Some(Ok(prog)),
+            Err(crate::error::Error::Unsupported(_)) => None,
+            // The VM's catalogue does not model `sqlite_schema`, virtual and
+            // eponymous tables (`dbstat`, …) yet, so its "no such table" is
+            // not authoritative: the legacy engine resolves the name or
+            // reports the same error.
+            Err(crate::error::Error::Error(m)) if m.starts_with("no such table: ") => None,
+            // Name-resolution errors: the VM's wording is not complete yet
+            // (`*` expansion's `main.t.a` qualifier, the double-quoted-string
+            // hint) and the legacy engine attaches SQLite's error offset; it
+            // reports the same error for the statement.
+            // A wrong arity is reported with the call's source offset (the
+            // CLI's caret), which the VM's tree does not carry yet.
+            Err(crate::error::Error::Error(m))
+                if m.starts_with("no such column: ")
+                    || m.starts_with("ambiguous column name: ")
+                    || m.starts_with("wrong number of arguments to function ") =>
+            {
+                None
+            }
+            Err(e) => Some(Err(e)),
+        }
     }
 
     /// The prepared program of `stmt` (`sqlite3_prepare` once, then reused),
-    /// or `None` when it does not compile on the VM. `matches` tells whether
-    /// a cached statement is `stmt`; `make` builds the owned statement on a
-    /// miss. See [`VmStmtCache`].
+    /// with [`vm_compile`](Self::vm_compile)'s routing: `None` when it does
+    /// not compile on the VM (remembered, so the legacy engine runs it
+    /// without recompiling), `Some(Err)` for a real SQL error (never cached:
+    /// the next execution reports it again, like a failed
+    /// `sqlite3_prepare`). `matches` tells whether a cached statement is
+    /// `stmt`; `make` builds the owned statement on a miss. See
+    /// [`VmStmtCache`].
     fn vm_prepare_cached(
         &self,
         matches: impl Fn(&Statement) -> bool,
         make: impl FnOnce() -> Statement,
-    ) -> Option<Rc<Vdbe>> {
+    ) -> Option<Result<Rc<Vdbe>>> {
         if !self.vm_possible() || !self.vm_sync_schema() {
             return None;
         }
         let cache = self.vm_stmt_cache()?;
         if let Some(hit) = cache.lookup(&matches) {
-            return hit;
+            return hit.map(Ok);
         }
         let stmt = make();
-        let prog = self.vm_prepare(&stmt).map(Rc::new);
-        cache.insert(stmt, prog.clone());
-        prog
+        match self.vm_compile(&stmt) {
+            None => {
+                cache.insert(stmt, None);
+                None
+            }
+            Some(Ok(prog)) => {
+                let prog = Rc::new(prog);
+                cache.insert(stmt, Some(Rc::clone(&prog)));
+                Some(Ok(prog))
+            }
+            Some(Err(e)) => Some(Err(e)),
+        }
     }
 
-    /// The program cache of the current catalog.
+    /// The program cache of the current catalog. Keyed by the header's
+    /// schema cookie too, which the cached programs' `OP_Transaction` checks:
+    /// the pager's header can catch up with the file (at the next write lock)
+    /// after the catalog was already reloaded from page 1, and programs
+    /// compiled against the older header cookie must then be prepared again.
     fn vm_stmt_cache(&self) -> Option<Rc<VmStmtCache>> {
+        let cookie = self.backend.source().header().schema_cookie;
         self.schema
-            .memo("vm:stmts", || Ok(VmStmtCache::default()))
+            .memo(&alloc::format!("vm:stmts:{cookie}"), || {
+                Ok(VmStmtCache::default())
+            })
             .ok()
     }
 
@@ -267,10 +326,13 @@ impl Connection {
         if !self.use_vm() {
             return None;
         }
-        let prog = self.vm_prepare_cached(
+        let prog = match self.vm_prepare_cached(
             |s| matches!(s, Statement::Select(c) if c == sel),
             || Statement::Select(sel.clone()),
-        )?;
+        )? {
+            Ok(prog) => prog,
+            Err(e) => return Some(Err(e)),
+        };
         let r = self.vm_run_select(&prog, params)?;
         if r.is_ok()
             && sql.len() <= VmStmtCache::MAX_TEXT
@@ -392,7 +454,10 @@ impl Connection {
         if !matches!(self.backend, Backend::Write(_)) {
             return None;
         }
-        let prog = self.vm_prepare_cached(|s| s == stmt, || stmt.clone())?;
+        let prog = match self.vm_prepare_cached(|s| s == stmt, || stmt.clone())? {
+            Ok(prog) => prog,
+            Err(e) => return Some(Err(e)),
+        };
         self.stmt_keep_partial.set(false);
         self.stmt_rollback_tx.set(false);
         let vars = Self::vm_bind(&prog, params);
@@ -551,10 +616,13 @@ impl Connection {
         });
         let prog = match (reuse, sel) {
             (Some(p), _) => Some(Rc::clone(&p.prog)),
-            (None, Some(sel)) => self.vm_prepare_cached(
-                |s| matches!(s, Statement::Select(c) if *c == sel),
-                || Statement::Select(sel.clone()),
-            ),
+            // A compile error is reported by the materialising path.
+            (None, Some(sel)) => self
+                .vm_prepare_cached(
+                    |s| matches!(s, Statement::Select(c) if *c == sel),
+                    || Statement::Select(sel.clone()),
+                )
+                .and_then(Result::ok),
             (None, None) => {
                 // Prepared against an older schema: start over.
                 self.vm_stream_end(&mut stream);

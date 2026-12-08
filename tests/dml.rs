@@ -350,48 +350,31 @@ fn params(i: i64) -> graphitesql::exec::eval::Params {
     }
 }
 
+/// `UPDATE`/`DELETE … ORDER BY … LIMIT` is the update/delete-limit extension,
+/// which stock sqlite3 (built without `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`)
+/// rejects as a syntax error at the `ORDER`/`LIMIT` token; so does graphite,
+/// leaving the table untouched.
 #[test]
-fn delete_update_with_order_by_limit() {
-    let sqlite = Command::new("sqlite3").arg("--version").output().is_ok();
-    let path = temp_path("dml_limit.db");
-    let _ = std::fs::remove_file(&path);
-    {
-        let mut c = Connection::create(&path).unwrap();
-        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")
-            .unwrap();
-        c.execute("CREATE INDEX iv ON t(v)").unwrap();
-        c.execute("INSERT INTO t(v) VALUES (5),(3),(8),(1),(9),(2),(7)")
-            .unwrap();
-
-        // UPDATE the two largest to 0.
-        c.execute("UPDATE t SET v = 0 ORDER BY v DESC LIMIT 2")
-            .unwrap();
-        let r = c.query("SELECT count(*) FROM t WHERE v = 0").unwrap();
-        assert_eq!(r.rows[0][0], Value::Integer(2));
-
-        // DELETE the two smallest non-zero rows.
-        c.execute("DELETE FROM t WHERE v > 0 ORDER BY v LIMIT 2")
-            .unwrap();
-        // Started with 7 rows; 0 deleted by update, 2 deleted now -> 5 left.
-        let r = c.query("SELECT count(*) FROM t").unwrap();
-        assert_eq!(r.rows[0][0], Value::Integer(5));
-
-        // OFFSET form.
-        c.execute("DELETE FROM t ORDER BY id LIMIT 1 OFFSET 2")
-            .unwrap();
-        let r = c.query("SELECT count(*) FROM t").unwrap();
-        assert_eq!(r.rows[0][0], Value::Integer(4));
+fn delete_update_with_order_by_limit_is_a_syntax_error() {
+    let mut c = Connection::open_memory().unwrap();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")
+        .unwrap();
+    c.execute("INSERT INTO t(v) VALUES (5),(3),(8)").unwrap();
+    for (sql, near, at) in [
+        ("UPDATE t SET v = 0 ORDER BY v DESC LIMIT 2", "ORDER", 19),
+        ("DELETE FROM t WHERE v > 0 ORDER BY v LIMIT 2", "ORDER", 26),
+        ("DELETE FROM t LIMIT 1 OFFSET 2", "LIMIT", 14),
+    ] {
+        match c.execute(sql) {
+            Err(graphitesql::Error::ParseAt(m, off)) => {
+                assert_eq!(m, format!("near \"{near}\": syntax error"), "{sql}");
+                assert_eq!(off, at, "{sql}");
+            }
+            other => panic!("{sql}: expected a syntax error, got {other:?}"),
+        }
     }
-    if sqlite {
-        let out = Command::new("sqlite3")
-            .arg(&path)
-            .arg("PRAGMA integrity_check;")
-            .output()
-            .unwrap();
-        assert!(String::from_utf8_lossy(&out.stdout).contains("ok"));
-    }
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(format!("{path}-journal"));
+    let r = c.query("SELECT count(*) FROM t WHERE v > 0").unwrap();
+    assert_eq!(r.rows[0][0], Value::Integer(3));
 }
 
 #[test]

@@ -367,7 +367,6 @@ fn unknown_collation_rejected_when_consumed_in_a_query() {
         "SELECT 1 ORDER BY 1 COLLATE bogus",
         "SELECT 'a' COLLATE bogus = 'a'",
         "SELECT 'a' GROUP BY 'a' COLLATE bogus",
-        "SELECT 'a' IN ('a' COLLATE bogus)",
         "SELECT 'a' COLLATE bogus IN ('a')",
         "SELECT DISTINCT 'a' COLLATE bogus",
         "SELECT max('a' COLLATE bogus)",
@@ -386,6 +385,9 @@ fn unknown_collation_rejected_when_consumed_in_a_query() {
         "SELECT 'a' COLLATE bogus",
         "SELECT 'a' COLLATE bogus || 'b'",
         "SELECT length('a' COLLATE bogus)",
+        // `x IN (list)` uses x's collation only; a list item's is never
+        // looked up (sqlite3 returns 1 here).
+        "SELECT 'a' IN ('a' COLLATE bogus)",
     ] {
         assert!(c.query(q).is_ok(), "{q} should not error");
     }

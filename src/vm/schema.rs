@@ -490,7 +490,13 @@ pub struct VmSchema {
 impl VmSchema {
     /// The memoized VM schema of `schema`.
     pub fn of(schema: &Schema, cookie: u32) -> Result<Rc<VmSchema>> {
-        schema.memo("vm:schema", || build_schema(schema, cookie))
+        // Keyed by the cookie too: the programs' OP_Transaction checks it
+        // against the pager's header, which can move under an unchanged
+        // catalog (a reload done at a read-transaction start, before the
+        // header is refreshed by the next write lock).
+        schema.memo(&alloc::format!("vm:schema:{cookie}"), || {
+            build_schema(schema, cookie)
+        })
     }
 
     /// `sqlite3FindTable` (main database only).
