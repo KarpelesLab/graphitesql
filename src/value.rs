@@ -383,6 +383,23 @@ pub fn cmp_text(x: &str, y: &str, coll: Collation) -> Ordering {
 /// Like [`cmp_values`] but applying `coll` to text-vs-text comparison.
 pub fn cmp_values_coll(a: &Value, b: &Value, coll: Collation) -> Ordering {
     match (a, b) {
+        // The built-in collations compare bytes, so non-UTF-8 text (whose `&str`
+        // view is empty) must be compared through its raw bytes.
+        (Value::Text(x), Value::Text(y)) if !matches!(coll, Collation::Custom(_)) => {
+            let (x, y) = (x.as_bytes(), y.as_bytes());
+            match coll {
+                Collation::NoCase => x
+                    .iter()
+                    .map(|b| b.to_ascii_lowercase())
+                    .cmp(y.iter().map(|b| b.to_ascii_lowercase())),
+                Collation::RTrim => {
+                    let t =
+                        |s: &'_ [u8]| s.len() - s.iter().rev().take_while(|&&b| b == b' ').count();
+                    x[..t(x)].cmp(&y[..t(y)])
+                }
+                _ => x.cmp(y),
+            }
+        }
         (Value::Text(x), Value::Text(y)) => cmp_text(x, y, coll),
         _ => cmp_values(a, b),
     }

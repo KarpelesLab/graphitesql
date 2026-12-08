@@ -511,9 +511,11 @@ int main(void) {
     sqlite3_open(":memory:", &dst);
     sqlite3_backup *bk = sqlite3_backup_init(dst, "main", src, "main");
     CHECK("backup_init non-NULL", bk != NULL);
-    CHECK("backup_pagecount positive", sqlite3_backup_pagecount(bk) > 0);
+    /* Like SQLite, the counts are only known after the first step. */
+    CHECK("backup_pagecount 0 before step", sqlite3_backup_pagecount(bk) == 0);
     int rc = sqlite3_backup_step(bk, -1);
     CHECK("backup_step -> DONE", rc == SQLITE_DONE);
+    CHECK("backup_pagecount positive", sqlite3_backup_pagecount(bk) > 0);
     CHECK("backup_remaining 0 when done", sqlite3_backup_remaining(bk) == 0);
     CHECK("backup_finish OK", sqlite3_backup_finish(bk) == SQLITE_OK);
     /* The destination now holds the source's table. */
@@ -523,6 +525,20 @@ int main(void) {
     CHECK("backup copied 3 rows", sqlite3_column_int(bs, 0) == 3);
     CHECK("backup copied values (sum 60)", sqlite3_column_int(bs, 1) == 60);
     sqlite3_finalize(bs);
+    /* Incremental: one page per step, then a same-connection error. */
+    sqlite3_exec(src, "CREATE TABLE big(x); INSERT INTO big SELECT randomblob(100) FROM "
+                 "(WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500) "
+                 "SELECT i FROM n)",
+                 NULL, NULL, NULL);
+    bk = sqlite3_backup_init(dst, "main", src, "main");
+    int steps = 0;
+    while ((rc = sqlite3_backup_step(bk, 1)) == SQLITE_OK) steps++;
+    CHECK("incremental backup DONE", rc == SQLITE_DONE);
+    CHECK("incremental backup stepped per page", steps + 1 == sqlite3_backup_pagecount(bk));
+    CHECK("incremental backup_finish OK", sqlite3_backup_finish(bk) == SQLITE_OK);
+    CHECK("incremental backup content", strcmp(scalar_text(dst, "SELECT count(*) FROM big"), "500") == 0);
+    CHECK("backup to self refused", sqlite3_backup_init(src, "main", src, "main") == NULL);
+    CHECK("backup unknown db refused", sqlite3_backup_init(dst, "nosuch", src, "main") == NULL);
     sqlite3_close(src);
     sqlite3_close(dst);
   }
@@ -583,6 +599,25 @@ int main(void) {
     const unsigned char *got = (const unsigned char *)sqlite3_column_blob(chk, 0);
     CHECK("blob write persisted", sqlite3_column_bytes(chk, 0) == 4 && got[1] == 0x55 && got[0] == 0xaa);
     sqlite3_finalize(chk);
+  }
+
+  /* Issue #29: vdbeblob.c semantics — read-only writes, expiry, open errors. */
+  {
+    sqlite3_blob *ro = NULL;
+    CHECK("blob_open ro", sqlite3_blob_open(db, "main", "blobs", "data", 1, 0, &ro) == SQLITE_OK);
+    unsigned char x = 1;
+    CHECK("blob_write ro -> READONLY", sqlite3_blob_write(ro, &x, 1, 0) == SQLITE_READONLY);
+    sqlite3_exec(db, "UPDATE blobs SET data = data WHERE id = 1", NULL, NULL, NULL);
+    CHECK("blob_read after row update -> ABORT", sqlite3_blob_read(ro, rb, 1, 0) == SQLITE_ABORT);
+    CHECK("blob_bytes 0 when aborted", sqlite3_blob_bytes(ro) == 0);
+    CHECK("blob_reopen revives", sqlite3_blob_reopen(ro, 1) == SQLITE_OK && sqlite3_blob_bytes(ro) == 4);
+    CHECK("blob_reopen missing row", sqlite3_blob_reopen(ro, 99) == SQLITE_ERROR &&
+          strcmp(sqlite3_errmsg(db), "no such rowid: 99") == 0);
+    sqlite3_blob_close(ro);
+    sqlite3_blob *bad = NULL;
+    CHECK("blob_open null value", sqlite3_blob_open(db, "main", "blobs", "id", 1, 0, &bad) == SQLITE_ERROR);
+    CHECK("blob_open missing column msg", sqlite3_blob_open(db, "main", "blobs", "nope", 1, 0, &bad) == SQLITE_ERROR &&
+          strcmp(sqlite3_errmsg(db), "no such column: \"nope\"") == 0);
   }
 
   /* sqlite3_complete: statement-completeness for REPL-style consumers. */
@@ -973,6 +1008,46 @@ int main(void) {
     CHECK("realloc keeps data", a != NULL && ((char *)a)[9] == 'z' && sqlite3_msize(a) >= 100);
     sqlite3_free(a);
     CHECK("malloc(0) is NULL", sqlite3_malloc(0) == NULL);
+  }
+
+  {
+    /* Issue #29: SQL text is a byte string; non-UTF-8 bytes in a literal pass
+       through verbatim (prepare and exec). */
+    sqlite3 *m = NULL;
+    sqlite3_open(":memory:", &m);
+    sqlite3_stmt *st = NULL;
+    rc = sqlite3_prepare_v2(m, "SELECT hex('\xff\xfe'), '\xff'", -1, &st, NULL);
+    CHECK("prepare non-utf8", rc == SQLITE_OK && st != NULL);
+    CHECK("non-utf8 step", sqlite3_step(st) == SQLITE_ROW);
+    CHECK("non-utf8 hex", strcmp((const char *)sqlite3_column_text(st, 0), "FFFE") == 0);
+    CHECK("non-utf8 bytes", sqlite3_column_bytes(st, 1) == 1 &&
+          ((const unsigned char *)sqlite3_column_text(st, 1))[0] == 0xff);
+    CHECK("sqlite3_sql keeps bytes", strcmp(sqlite3_sql(st), "SELECT hex('\xff\xfe'), '\xff'") == 0);
+    sqlite3_finalize(st);
+    rc = sqlite3_exec(m, "CREATE TABLE b(x); INSERT INTO b VALUES('\xc3\x28');", NULL, NULL, NULL);
+    CHECK("exec non-utf8", rc == SQLITE_OK);
+    CHECK("exec non-utf8 stored", strcmp(scalar_text(m, "SELECT hex(x) FROM b"), "C328") == 0);
+    sqlite3_close(m);
+  }
+
+  /* Issue #29: shared-cache in-memory databases with table locks. */
+  {
+    sqlite3 *a = NULL, *b = NULL;
+    CHECK("open shared a", sqlite3_open_v2("file:g29cap?mode=memory&cache=shared", &a, 0x46, NULL) == SQLITE_OK);
+    CHECK("open shared b", sqlite3_open_v2("file:g29cap?mode=memory&cache=shared", &b, 0x46, NULL) == SQLITE_OK);
+    sqlite3_exec(a, "CREATE TABLE t(x); INSERT INTO t VALUES(1); BEGIN; INSERT INTO t VALUES(2);", NULL, NULL, NULL);
+    sqlite3_stmt *st = NULL;
+    sqlite3_prepare_v2(b, "SELECT count(*) FROM t", -1, &st, NULL);
+    CHECK("shared read of write-locked table -> LOCKED", sqlite3_step(st) == SQLITE_LOCKED);
+    CHECK("shared errmsg", strcmp(sqlite3_errmsg(b), "database table is locked: t") == 0);
+    CHECK("shared extended code 262", sqlite3_extended_errcode(b) == SQLITE_LOCKED_SHAREDCACHE &&
+          sqlite3_errcode(b) == SQLITE_LOCKED);
+    sqlite3_finalize(st);
+    CHECK("shared second writer -> LOCKED", sqlite3_exec(b, "INSERT INTO t VALUES(3)", NULL, NULL, NULL) == SQLITE_LOCKED);
+    sqlite3_exec(a, "COMMIT", NULL, NULL, NULL);
+    CHECK("shared commit visible", strcmp(scalar_text(b, "SELECT count(*) FROM t"), "2") == 0);
+    sqlite3_close(a);
+    sqlite3_close(b);
   }
 
   sqlite3_close(db);

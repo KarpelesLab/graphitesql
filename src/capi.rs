@@ -117,9 +117,17 @@ impl sqlite3 {
     }
     /// Record an engine error, capturing its token byte offset (a syntax error
     /// carries one, like `sqlite3_error_offset`) when present.
-    fn set_error_e(&mut self, e: &crate::Error) {
-        self.set_error(SQLITE_ERROR, &e.to_string());
+    /// Returns the primary result code (`SQLITE_LOCKED` for a shared-cache
+    /// table lock, whose extended code `SQLITE_LOCKED_SHAREDCACHE` is kept for
+    /// `sqlite3_extended_errcode`; otherwise `SQLITE_ERROR`).
+    fn set_error_e(&mut self, e: &crate::Error) -> c_int {
+        let ext = match e {
+            crate::Error::Locked(_) => SQLITE_LOCKED_SHAREDCACHE,
+            _ => SQLITE_ERROR,
+        };
+        self.set_error(ext, &e.to_string());
         self.error_offset = e.parse_offset().map_or(-1, |o| o as c_int);
+        ext & 0xff
     }
     fn clear_error(&mut self) {
         self.errcode = SQLITE_OK;
@@ -132,6 +140,10 @@ impl sqlite3 {
 pub struct sqlite3_stmt {
     db: *mut sqlite3,
     sql: String,
+    /// The statement's original bytes when they are not valid UTF-8 (`sql` then
+    /// holds their same-length UTF-8 shadow). Executed through the byte API so
+    /// non-UTF-8 string literals keep their exact bytes, as in SQLite.
+    raw: Option<Vec<u8>>,
     params: Params,
     /// Materialized rows for a row-producing statement (set on first `step`).
     result: Option<QueryResult>,
@@ -290,6 +302,15 @@ fn scan_params(sql: &str) -> Vec<Option<String>> {
 // --- helpers ------------------------------------------------------------------
 
 /// Borrow a C string as `&str`; empty on NULL/invalid UTF-8.
+/// The bytes of a NUL-terminated C string (without the NUL), not required to be
+/// UTF-8; empty for NULL.
+unsafe fn cbytes<'a>(p: *const c_char) -> &'a [u8] {
+    if p.is_null() {
+        return &[];
+    }
+    unsafe { CStr::from_ptr(p) }.to_bytes()
+}
+
 unsafe fn cstr<'a>(p: *const c_char) -> &'a str {
     if p.is_null() {
         return "";
@@ -409,9 +430,30 @@ pub extern "C" fn sqlite3_os_end() -> c_int {
 
 // --- open / close -------------------------------------------------------------
 
+/// The shared-cache in-memory database name a `file:` URI selects —
+/// `file::memory:?cache=shared` or `file:NAME?mode=memory&cache=shared` — if
+/// it is one.
+fn shared_memory_name(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("file:")?;
+    let (name, query) = rest.split_once('?')?;
+    let mut shared = false;
+    let mut memory = name == ":memory:";
+    for kv in query.split('&') {
+        match kv.split_once('=') {
+            Some(("cache", "shared")) => shared = true,
+            Some(("mode", "memory")) => memory = true,
+            _ => {}
+        }
+    }
+    (shared && memory).then_some(name)
+}
+
 fn open_connection(path: &str) -> Result<Connection, String> {
     if path.is_empty() || path == ":memory:" {
         return Connection::open_memory().map_err(|e| e.to_string());
+    }
+    if let Some(name) = shared_memory_name(path) {
+        return Connection::open_shared_memory(name).map_err(|e| e.to_string());
     }
     // Open if it exists, else create — SQLite's default behaviour.
     match Connection::open(path) {
@@ -437,7 +479,8 @@ pub unsafe extern "C" fn sqlite3_open_v2(
     }
     let path = unsafe { cstr(filename) };
     // `sqlite3_db_filename` reports "" for a temp/in-memory database, else the path.
-    let stored_name = if path.is_empty() || path == ":memory:" {
+    let stored_name = if path.is_empty() || path == ":memory:" || shared_memory_name(path).is_some()
+    {
         String::new()
     } else {
         path.to_string()
@@ -516,7 +559,7 @@ pub unsafe extern "C" fn sqlite3_errcode(db: *mut sqlite3) -> c_int {
     if db.is_null() {
         return SQLITE_ERROR;
     }
-    unsafe { &*db }.errcode
+    unsafe { &*db }.errcode & 0xff
 }
 
 /// The byte offset of the most recent error's offending token within the SQL, or
@@ -590,11 +633,15 @@ pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
     unsafe { &*db }.conn.is_autocommit() as c_int
 }
 
-/// This shim does not model SQLite's extended result codes, so this returns the
-/// primary code (identical to `sqlite3_errcode`).
+/// The extended result code of the most recent error. Only
+/// `SQLITE_LOCKED_SHAREDCACHE` (262) is distinguished from its primary code;
+/// every other error reports its primary code.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
-    unsafe { sqlite3_errcode(db) }
+    if db.is_null() {
+        return SQLITE_ERROR;
+    }
+    unsafe { &*db }.errcode
 }
 
 /// No-op: locking is process-local, so a connection never sees a busy file lock
@@ -642,12 +689,51 @@ pub unsafe extern "C" fn sqlite3_exec(
     }
     let db = unsafe { &mut *db };
     db.clear_error();
-    let sql = unsafe { cstr(sql) };
+    let bytes = unsafe { cbytes(sql) };
+    // Non-UTF-8 bytes are split on the same-length shadow, and each statement
+    // then runs from its raw bytes (see `sqlite3_prepare_v2`).
+    let shadow = crate::sql::token::utf8_shadow(bytes);
+    let sql = shadow.as_str();
+    let is_raw = shadow.as_bytes() != bytes;
 
     // Run each `;`-separated statement in turn (SQLite's exec loops over the tail).
     for stmt in split_statements(sql) {
         let stmt = stmt.trim();
         if stmt.is_empty() {
+            continue;
+        }
+        let off = stmt.as_ptr() as usize - sql.as_ptr() as usize;
+        let raw = &bytes[off..off + stmt.len()];
+        if is_raw && core::str::from_utf8(raw).is_err() {
+            let outcome = if is_row_producer(stmt) {
+                db.conn.query_bytes(raw).map(Some)
+            } else if has_returning(stmt) {
+                db.conn
+                    .execute_returning_bytes(raw, &Params::default())
+                    .map(Some)
+            } else {
+                db.conn.execute_bytes(raw).map(|n| {
+                    db.changes = n as c_int;
+                    None
+                })
+            };
+            match outcome {
+                Ok(maybe_qr) => {
+                    db.last_insert_rowid = db.conn.last_insert_rowid();
+                    if let Some(qr) = maybe_qr
+                        && let Some(cb) = callback
+                        && invoke_exec_callback(cb, arg, &qr) != SQLITE_OK
+                    {
+                        db.set_error(SQLITE_ERROR, "callback requested abort");
+                        return SQLITE_ERROR;
+                    }
+                }
+                Err(e) => {
+                    let rc = db.set_error_e(&e);
+                    unsafe { write_errmsg(errmsg, &e.to_string()) };
+                    return rc;
+                }
+            }
             continue;
         }
         // Three cases: a pure reader (SELECT/… — rows for the callback, `changes`
@@ -683,10 +769,9 @@ pub unsafe extern "C" fn sqlite3_exec(
                 }
             }
             Err(e) => {
-                let msg = e.to_string();
-                db.set_error(SQLITE_ERROR, &msg);
-                unsafe { write_errmsg(errmsg, &msg) };
-                return SQLITE_ERROR;
+                let rc = db.set_error_e(&e);
+                unsafe { write_errmsg(errmsg, &e.to_string()) };
+                return rc;
             }
         }
     }
@@ -788,17 +873,24 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
     let db_ref = unsafe { &mut *db };
     db_ref.clear_error();
 
-    // Honour an explicit byte length; otherwise NUL-terminated.
-    let full = unsafe { cstr(sql) };
-    let text = if n_byte < 0 {
+    // Honour an explicit byte length; otherwise NUL-terminated. The SQL is a
+    // byte string: non-UTF-8 bytes (legal inside literals, identifiers and
+    // comments) are carried through via the shadow text + raw bytes pair.
+    let full = unsafe { cbytes(sql) };
+    let bytes = if n_byte < 0 {
         full
     } else {
         let n = (n_byte as usize).min(full.len());
         &full[..n]
     };
+    let shadow = crate::sql::token::utf8_shadow(bytes);
+    let text = shadow.as_str();
 
     // SQLite compiles ONE statement and points pz_tail at the rest.
     let (head, tail_off) = first_statement(text);
+    let raw = (shadow.as_bytes() != bytes)
+        .then(|| bytes[..head.len()].to_vec())
+        .filter(|r| core::str::from_utf8(r).is_err());
     if !pz_tail.is_null() {
         // Point into the caller's buffer at the tail offset.
         unsafe { *pz_tail = sql.add(tail_off) };
@@ -812,6 +904,7 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         db,
         param_names: scan_params(head),
         sql: head.to_string(),
+        raw,
         params: Params::default(),
         result: None,
         cur: None,
@@ -842,42 +935,45 @@ fn ensure_executed(stmt: &mut sqlite3_stmt) -> c_int {
     let db = unsafe { &mut *stmt.db };
     if is_row_producer(&stmt.sql) {
         // Pure read: SELECT/WITH/VALUES/PRAGMA/EXPLAIN.
-        match db.conn.query_params(&stmt.sql, &stmt.params) {
+        let r = match &stmt.raw {
+            Some(raw) => db.conn.query_params_bytes(raw, &stmt.params),
+            None => db.conn.query_params(&stmt.sql, &stmt.params),
+        };
+        match r {
             Ok(qr) => {
                 stmt.result = Some(qr);
                 SQLITE_OK
             }
-            Err(e) => {
-                db.set_error_e(&e);
-                SQLITE_ERROR
-            }
+            Err(e) => db.set_error_e(&e),
         }
     } else if has_returning(&stmt.sql) {
         // INSERT/UPDATE/DELETE … RETURNING: a mutation that also yields rows.
-        match db.conn.execute_returning(&stmt.sql, &stmt.params) {
+        let r = match &stmt.raw {
+            Some(raw) => db.conn.execute_returning_bytes(raw, &stmt.params),
+            None => db.conn.execute_returning(&stmt.sql, &stmt.params),
+        };
+        match r {
             Ok(qr) => {
                 db.changes = qr.rows.len() as c_int;
                 db.last_insert_rowid = db.conn.last_insert_rowid();
                 stmt.result = Some(qr);
                 SQLITE_OK
             }
-            Err(e) => {
-                db.set_error_e(&e);
-                SQLITE_ERROR
-            }
+            Err(e) => db.set_error_e(&e),
         }
     } else {
         // Plain mutation/DDL.
-        match db.conn.execute_params(&stmt.sql, &stmt.params) {
+        let r = match &stmt.raw {
+            Some(raw) => db.conn.execute_params_bytes(raw, &stmt.params),
+            None => db.conn.execute_params(&stmt.sql, &stmt.params),
+        };
+        match r {
             Ok(n) => {
                 db.changes = n as c_int;
                 db.last_insert_rowid = db.conn.last_insert_rowid();
                 SQLITE_OK
             }
-            Err(e) => {
-                db.set_error_e(&e);
-                SQLITE_ERROR
-            }
+            Err(e) => db.set_error_e(&e),
         }
     }
 }
@@ -888,8 +984,9 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
         return SQLITE_ERROR;
     }
     let stmt = unsafe { &mut *stmt };
-    if ensure_executed(stmt) != SQLITE_OK {
-        return SQLITE_ERROR;
+    let rc = ensure_executed(stmt);
+    if rc != SQLITE_OK {
+        return rc;
     }
     match &stmt.result {
         // Row-producer: walk the materialized rows.
@@ -955,7 +1052,11 @@ pub unsafe extern "C" fn sqlite3_sql(stmt: *mut sqlite3_stmt) -> *const c_char {
         return core::ptr::null();
     }
     let stmt = unsafe { &mut *stmt };
-    let c = CString::new(stmt.sql.as_str()).unwrap_or_default();
+    let c = match &stmt.raw {
+        Some(raw) => CString::new(raw.clone()),
+        None => CString::new(stmt.sql.as_str()),
+    }
+    .unwrap_or_default();
     let p = c.as_ptr();
     stmt.sql_cstr = Some(c);
     p
@@ -2064,211 +2165,203 @@ pub unsafe extern "C" fn sqlite3_set_authorizer(
 
 // --- online backup ------------------------------------------------------------
 //
-// SQLite's backup API streams pages from a source database to a destination a
-// chunk at a time. graphitesql materializes the whole database image, so this
-// copies the source's serialized image into the destination in one step (any
-// positive `nPage` — or -1 for "all" — completes it). API-compatible and correct
-// for a whole-database backup; the destination holds the copy in memory (persist
-// it with a subsequent write if the destination is file-backed). Only the `main`
-// database of each side is supported (the schema-name arguments are ignored).
+// A thin shim over the engine's `BackupState` (see `graphitesql::Backup`), which
+// follows backup.c: the destination is write-locked from the first step and
+// replaced by one commit when the last page is copied, a source modified
+// between steps restarts the copy, and the destination adopts the source page
+// size (SQLITE_READONLY for a WAL / non-empty in-memory destination when the
+// sizes differ). Only the `main` database of each side is supported.
+
+pub const SQLITE_BUSY: c_int = 5;
+pub const SQLITE_READONLY: c_int = 8;
 
 /// An in-progress backup. Mirrors the opaque `sqlite3_backup`.
 pub struct sqlite3_backup {
     dest: *mut sqlite3,
-    image: Vec<u8>,
-    page_count: c_int,
-    done: bool,
+    src: *mut sqlite3,
+    state: crate::exec::BackupState,
+    /// The last step's error code (0 if none), reported by `backup_finish`.
+    rc: c_int,
 }
 
-/// Start a backup from `source`'s `main` database to `dest`'s. Snapshots the
-/// source image now; returns NULL on a NULL handle or a serialization failure.
-/// The schema-name arguments are accepted but only `main` is copied.
+fn backup_err_code(e: &crate::Error) -> c_int {
+    match e {
+        crate::Error::Busy => SQLITE_BUSY,
+        crate::Error::Error(m) if m == "attempt to write a readonly database" => SQLITE_READONLY,
+        other => other.code(),
+    }
+}
+
+/// Start a backup from `source`'s database `source_name` to `dest`'s
+/// `dest_name` (both `main`). Returns NULL, leaving the error on `dest`, for an
+/// unknown database, the same connection on both sides, or a destination with
+/// an open transaction.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_backup_init(
     dest: *mut sqlite3,
-    _dest_name: *const c_char,
+    dest_name: *const c_char,
     source: *mut sqlite3,
-    _source_name: *const c_char,
+    source_name: *const c_char,
 ) -> *mut sqlite3_backup {
     if dest.is_null() || source.is_null() {
         return core::ptr::null_mut();
     }
-    let src = unsafe { &*source };
-    let image = match src.conn.serialize() {
-        Ok(b) => b,
-        Err(_) => return core::ptr::null_mut(),
+    let dname = unsafe { cstr(dest_name) };
+    let sname = unsafe { cstr(source_name) };
+    if dest == source {
+        unsafe { &mut *dest }.set_error(SQLITE_ERROR, "source and destination must be distinct");
+        return core::ptr::null_mut();
+    }
+    let state = {
+        let (d, s) = unsafe { (&*dest, &*source) };
+        crate::exec::BackupState::new(
+            &d.conn,
+            if dname.is_empty() { "main" } else { dname },
+            &s.conn,
+            if sname.is_empty() { "main" } else { sname },
+        )
     };
-    // The page size is a big-endian u16 at offset 16 (the value 1 means 65536).
-    let page_size = match image.get(16..18) {
-        Some(&[hi, lo]) => match u32::from(u16::from_be_bytes([hi, lo])) {
-            1 => 65536,
-            n => n.max(512) as usize,
-        },
-        _ => 4096,
-    };
-    let page_count = (image.len() / page_size) as c_int;
-    Box::into_raw(Box::new(sqlite3_backup {
-        dest,
-        image,
-        page_count,
-        done: false,
-    }))
+    match state {
+        Ok(state) => Box::into_raw(Box::new(sqlite3_backup {
+            dest,
+            src: source,
+            state,
+            rc: SQLITE_OK,
+        })),
+        Err(e) => {
+            let d = unsafe { &mut *dest };
+            blob_error(d, &e);
+            core::ptr::null_mut()
+        }
+    }
 }
 
-/// Copy the (remaining) database. `n_page` is honored loosely: any positive value
-/// or -1 copies the whole image and returns `SQLITE_DONE`; a further call also
-/// returns `SQLITE_DONE`. Returns `SQLITE_ERROR` if the destination cannot be
-/// restored (e.g. it has an open transaction).
+/// Copy up to `n_page` pages (all if negative). Returns `SQLITE_OK` while pages
+/// remain, `SQLITE_DONE` when complete, else an error code (`SQLITE_BUSY`,
+/// `SQLITE_READONLY`, ...).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_backup_step(p: *mut sqlite3_backup, _n_page: c_int) -> c_int {
+pub unsafe extern "C" fn sqlite3_backup_step(p: *mut sqlite3_backup, n_page: c_int) -> c_int {
     if p.is_null() {
-        return SQLITE_ERROR;
+        return SQLITE_MISUSE;
     }
     let p = unsafe { &mut *p };
-    if p.done {
-        return SQLITE_DONE;
-    }
-    if p.dest.is_null() {
+    if p.dest.is_null() || p.src.is_null() {
         return SQLITE_ERROR;
     }
-    let dest = unsafe { &mut *p.dest };
-    match dest.conn.restore_from(&p.image) {
-        Ok(()) => {
-            p.done = true;
+    let (dest, src) = unsafe { (&mut *p.dest, &*p.src) };
+    match p.state.step(&mut dest.conn, &src.conn, n_page) {
+        Ok(true) => {
+            p.rc = SQLITE_DONE;
             SQLITE_DONE
         }
-        Err(_) => SQLITE_ERROR,
+        Ok(false) => {
+            p.rc = SQLITE_OK;
+            SQLITE_OK
+        }
+        Err(e) => {
+            let rc = backup_err_code(&e);
+            p.rc = rc;
+            rc
+        }
     }
 }
 
-/// Finish a backup, freeing the handle. Returns `SQLITE_OK`.
+/// Finish a backup, freeing the handle. An incomplete backup is abandoned (the
+/// destination is left unchanged and unlocked). Returns `SQLITE_OK`, or the
+/// error of the last step (busy/locked are not errors here, as in SQLite).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_backup_finish(p: *mut sqlite3_backup) -> c_int {
-    if !p.is_null() {
-        drop(unsafe { Box::from_raw(p) });
+    if p.is_null() {
+        return SQLITE_OK;
     }
-    SQLITE_OK
+    let mut b = unsafe { Box::from_raw(p) };
+    if !b.dest.is_null() {
+        b.state.abort(&mut unsafe { &mut *b.dest }.conn);
+    }
+    match b.rc {
+        SQLITE_OK | SQLITE_DONE | SQLITE_BUSY | 6 => SQLITE_OK,
+        rc => rc,
+    }
 }
 
-/// The number of pages still to be backed up (0 once complete).
+/// The number of pages still to be backed up, as of the last step.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_backup_remaining(p: *mut sqlite3_backup) -> c_int {
     if p.is_null() {
         return 0;
     }
-    let p = unsafe { &*p };
-    if p.done { 0 } else { p.page_count }
+    unsafe { &*p }.state.remaining() as c_int
 }
 
-/// The total number of pages in the source database.
+/// The total number of pages in the source, as of the last step.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_backup_pagecount(p: *mut sqlite3_backup) -> c_int {
     if p.is_null() {
         return 0;
     }
-    unsafe { &*p }.page_count
+    unsafe { &*p }.state.pagecount() as c_int
 }
 
 // --- incremental BLOB I/O -----------------------------------------------------
 //
-// SQLite streams a single cell's bytes from disk; graphitesql's value model
-// materializes whole cells, so this handle buffers the cell (fetched on open,
-// flushed on close for a writable handle). API-compatible and correct, but
-// buffered rather than truly streaming.
+// A thin shim over `graphitesql::Blob` (vdbeblob.c semantics: SQLite's open
+// errors, SQLITE_ABORT once the row changes, SQLITE_READONLY for a write
+// through a read-only handle, no resizing).
+
+pub const SQLITE_ABORT: c_int = 4;
+/// `SQLITE_LOCKED`: a shared-cache table lock conflict.
+pub const SQLITE_LOCKED: c_int = 6;
+/// `SQLITE_LOCKED_SHAREDCACHE`, the extended code of a table lock conflict.
+pub const SQLITE_LOCKED_SHAREDCACHE: c_int = SQLITE_LOCKED | (1 << 8);
 
 /// An open BLOB handle. Mirrors the opaque `sqlite3_blob`.
 pub struct sqlite3_blob {
     db: *mut sqlite3,
-    table: String,
-    column: String,
-    rowid: c_longlong,
-    buf: Vec<u8>,
-    /// True if the source cell held text (write-back preserves the class).
-    was_text: bool,
-    dirty: bool,
-    readonly: bool,
+    blob: crate::Blob,
 }
 
-/// Quote an identifier for interpolation (`"` doubled), like SQLite.
-fn quote_ident(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        if ch == '"' {
-            out.push('"');
-        }
-        out.push(ch);
-    }
-    out.push('"');
-    out
-}
-
-/// Fetch the target cell's bytes and text-ness, or `None` if the row is absent.
-fn blob_fetch(
-    db: &mut sqlite3,
-    table: &str,
-    column: &str,
-    rowid: c_longlong,
-) -> Option<(Vec<u8>, bool)> {
-    let sql = format!(
-        "SELECT {} FROM {} WHERE rowid = ?1",
-        quote_ident(column),
-        quote_ident(table)
-    );
-    let params = Params {
-        positional: vec![Value::Integer(rowid)],
-        named: Vec::new(),
+/// Record a blob error on `db` and return its result code.
+fn blob_error(db: &mut sqlite3, e: &crate::Error) -> c_int {
+    let rc = match e {
+        crate::Error::Abort(_) => SQLITE_ABORT,
+        crate::Error::Error(m) if m == "attempt to write a readonly database" => SQLITE_READONLY,
+        other => other.code(),
     };
-    match db.conn.query_params(&sql, &params) {
-        Ok(qr) if !qr.rows.is_empty() => {
-            let v = &qr.rows[0][0];
-            let was_text = matches!(v, Value::Text(_));
-            Some((value_to_text(v).unwrap_or_default(), was_text))
-        }
-        Ok(_) => None,
-        Err(e) => {
-            db.set_error_e(&e);
-            None
-        }
+    // `sqlite3_errmsg` carries SQLite's bare message (no Display prefix).
+    match e {
+        crate::Error::Error(m) | crate::Error::Abort(m) => db.set_error(rc, m),
+        other => db.set_error(rc, &other.to_string()),
     }
+    rc
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_blob_open(
     db: *mut sqlite3,
-    _z_db: *const c_char,
+    z_db: *const c_char,
     z_table: *const c_char,
     z_column: *const c_char,
     i_row: c_longlong,
     flags: c_int,
     pp_blob: *mut *mut sqlite3_blob,
 ) -> c_int {
-    if db.is_null() || pp_blob.is_null() {
-        return SQLITE_ERROR;
+    if db.is_null() || pp_blob.is_null() || z_table.is_null() || z_column.is_null() {
+        return SQLITE_MISUSE;
     }
     unsafe { *pp_blob = core::ptr::null_mut() };
     let db_ref = unsafe { &mut *db };
-    let table = unsafe { cstr(z_table) }.to_string();
-    let column = unsafe { cstr(z_column) }.to_string();
-    let (buf, was_text) = match blob_fetch(db_ref, &table, &column, i_row) {
-        Some(x) => x,
-        None => {
-            db_ref.set_error(SQLITE_ERROR, "no such rowid");
-            return SQLITE_ERROR;
+    let zdb = unsafe { cstr(z_db) };
+    let zdb = if zdb.is_empty() { "main" } else { zdb };
+    let table = unsafe { cstr(z_table) };
+    let column = unsafe { cstr(z_column) };
+    match crate::Blob::open(&db_ref.conn, zdb, table, column, i_row, flags != 0) {
+        Ok(blob) => {
+            db_ref.clear_error();
+            unsafe { *pp_blob = Box::into_raw(Box::new(sqlite3_blob { db, blob })) };
+            SQLITE_OK
         }
-    };
-    let blob = Box::new(sqlite3_blob {
-        db,
-        table,
-        column,
-        rowid: i_row,
-        buf,
-        was_text,
-        dirty: false,
-        readonly: flags == 0,
-    });
-    unsafe { *pp_blob = Box::into_raw(blob) };
-    SQLITE_OK
+        Err(e) => blob_error(db_ref, &e),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2276,7 +2369,7 @@ pub unsafe extern "C" fn sqlite3_blob_bytes(blob: *mut sqlite3_blob) -> c_int {
     if blob.is_null() {
         return 0;
     }
-    unsafe { &*blob }.buf.len() as c_int
+    unsafe { &*blob }.blob.len() as c_int
 }
 
 #[unsafe(no_mangle)]
@@ -2286,16 +2379,25 @@ pub unsafe extern "C" fn sqlite3_blob_read(
     n: c_int,
     offset: c_int,
 ) -> c_int {
-    if blob.is_null() || z.is_null() || n < 0 || offset < 0 {
+    if blob.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let b = unsafe { &mut *blob };
+    let db = unsafe { &mut *b.db };
+    if n < 0 || offset < 0 || (n > 0 && z.is_null()) {
+        db.set_error(SQLITE_ERROR, "SQL logic error");
         return SQLITE_ERROR;
     }
-    let blob = unsafe { &*blob };
-    let (off, n) = (offset as usize, n as usize);
-    if off + n > blob.buf.len() {
-        return SQLITE_ERROR;
+    let mut buf = vec![0u8; n as usize];
+    match b.blob.read_at(&db.conn, &mut buf, offset as usize) {
+        Ok(()) => {
+            if n > 0 {
+                unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), z as *mut u8, buf.len()) };
+            }
+            SQLITE_OK
+        }
+        Err(e) => blob_error(db, &e),
     }
-    unsafe { core::ptr::copy_nonoverlapping(blob.buf[off..].as_ptr(), z as *mut u8, n) };
-    SQLITE_OK
 }
 
 #[unsafe(no_mangle)]
@@ -2305,86 +2407,45 @@ pub unsafe extern "C" fn sqlite3_blob_write(
     n: c_int,
     offset: c_int,
 ) -> c_int {
-    if blob.is_null() || z.is_null() || n < 0 || offset < 0 {
+    if blob.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let b = unsafe { &mut *blob };
+    let db = unsafe { &mut *b.db };
+    if n < 0 || offset < 0 || (n > 0 && z.is_null()) {
+        db.set_error(SQLITE_ERROR, "SQL logic error");
         return SQLITE_ERROR;
     }
-    let blob = unsafe { &mut *blob };
-    if blob.readonly {
-        return SQLITE_ERROR;
+    let data: &[u8] = if n == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(z as *const u8, n as usize) }
+    };
+    match b.blob.write_at(&mut db.conn, data, offset as usize) {
+        Ok(()) => SQLITE_OK,
+        Err(e) => blob_error(db, &e),
     }
-    let (off, n) = (offset as usize, n as usize);
-    // A BLOB handle cannot change the cell's size.
-    if off + n > blob.buf.len() {
-        return SQLITE_ERROR;
-    }
-    let src = unsafe { core::slice::from_raw_parts(z as *const u8, n) };
-    blob.buf[off..off + n].copy_from_slice(src);
-    blob.dirty = true;
-    SQLITE_OK
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_blob_reopen(blob: *mut sqlite3_blob, i_row: c_longlong) -> c_int {
     if blob.is_null() {
-        return SQLITE_ERROR;
+        return SQLITE_MISUSE;
     }
-    // Flush any pending write for the current row, then re-fetch the new one.
-    let _ = unsafe { blob_flush(blob) };
-    let blob = unsafe { &mut *blob };
-    let db = unsafe { &mut *blob.db };
-    match blob_fetch(db, &blob.table, &blob.column, i_row) {
-        Some((buf, was_text)) => {
-            blob.rowid = i_row;
-            blob.buf = buf;
-            blob.was_text = was_text;
-            blob.dirty = false;
-            SQLITE_OK
-        }
-        None => SQLITE_ERROR,
-    }
-}
-
-/// Write a dirty writable blob back to its cell, preserving the storage class.
-unsafe fn blob_flush(blob: *mut sqlite3_blob) -> c_int {
-    let blob = unsafe { &mut *blob };
-    if !blob.dirty || blob.readonly {
-        return SQLITE_OK;
-    }
-    let value = if blob.was_text {
-        Value::Text(String::from_utf8_lossy(&blob.buf).into_owned().into())
-    } else {
-        Value::Blob(blob.buf.clone())
-    };
-    let sql = format!(
-        "UPDATE {} SET {} = ?1 WHERE rowid = ?2",
-        quote_ident(&blob.table),
-        quote_ident(&blob.column)
-    );
-    let params = Params {
-        positional: vec![value, Value::Integer(blob.rowid)],
-        named: Vec::new(),
-    };
-    let db = unsafe { &mut *blob.db };
-    match db.conn.execute_params(&sql, &params) {
-        Ok(_) => {
-            blob.dirty = false;
-            SQLITE_OK
-        }
-        Err(e) => {
-            db.set_error_e(&e);
-            SQLITE_ERROR
-        }
+    let b = unsafe { &mut *blob };
+    let db = unsafe { &mut *b.db };
+    match b.blob.reopen(&db.conn, i_row) {
+        Ok(()) => SQLITE_OK,
+        Err(e) => blob_error(db, &e),
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_blob_close(blob: *mut sqlite3_blob) -> c_int {
-    if blob.is_null() {
-        return SQLITE_OK;
+    if !blob.is_null() {
+        drop(unsafe { Box::from_raw(blob) });
     }
-    let rc = unsafe { blob_flush(blob) };
-    drop(unsafe { Box::from_raw(blob) });
-    rc
+    SQLITE_OK
 }
 
 // --- memory -------------------------------------------------------------------

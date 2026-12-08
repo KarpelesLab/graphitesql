@@ -10,4 +10,4 @@ pub mod parser;
 pub mod print;
 pub mod token;
 
-pub use parser::{parse, parse_one};
+pub use parser::{parse, parse_bytes, parse_one, parse_one_bytes};

@@ -115,7 +115,8 @@ pub mod vtab;
 
 pub use error::{Error, Result};
 pub use exec::{
-    AggregateFactory, AggregateFunction, Connection, QueryResult, ScalarFunction, UpdateOp,
+    AggregateFactory, AggregateFunction, Backup, BackupStep, Blob, Connection, QueryResult,
+    ScalarFunction, SharedCache, UpdateOp,
 };
 pub use session::{Changeset, ConflictAction, ConflictType, Rebaser, Session};
 

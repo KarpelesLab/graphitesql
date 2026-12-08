@@ -30,7 +30,28 @@ const BP_COLLATE: u8 = 110; // postfix COLLATE binds tighter than any operator
 /// Parse a SQL string into a list of statements (split on `;`).
 pub fn parse(sql: &str) -> Result<Vec<Statement>> {
     let tokens = tokenize(sql)?;
-    let mut parser = Parser::new(tokens, sql);
+    parse_tokens(Parser::new(tokens, sql))
+}
+
+/// Parse SQL given as raw bytes, which need not be valid UTF-8: SQLite accepts
+/// arbitrary bytes inside string literals (kept verbatim in the resulting text
+/// value), quoted identifiers and comments. Valid UTF-8 input parses exactly as
+/// [`parse`]. A string literal holding non-UTF-8 bytes is represented as
+/// `CAST(x'…' AS TEXT)`, the byte-preserving way to spell such a text value.
+pub fn parse_bytes(sql: &[u8]) -> Result<Vec<Statement>> {
+    match core::str::from_utf8(sql) {
+        Ok(s) => parse(s),
+        Err(_) => {
+            let shadow = crate::sql::token::utf8_shadow(sql);
+            let tokens = crate::sql::token::tokenize_bytes(&shadow, sql)?;
+            let mut parser = Parser::new(tokens, &shadow);
+            parser.raw = Some(sql.to_vec());
+            parse_tokens(parser)
+        }
+    }
+}
+
+fn parse_tokens(mut parser: Parser) -> Result<Vec<Statement>> {
     let mut statements = Vec::new();
     loop {
         while parser.eat(&Token::Semicolon) {}
@@ -164,9 +185,27 @@ fn lag_lead_offset_guard(off: Expr) -> Expr {
     }
 }
 
+/// A string literal whose bytes are not valid UTF-8, spelled as
+/// `CAST(x'…' AS TEXT)`: the cast preserves the bytes exactly, yielding the same
+/// text value SQLite produces for the literal.
+fn raw_text_literal(bytes: Vec<u8>) -> Expr {
+    Expr::Cast {
+        expr: Box::new(Expr::Literal(Literal::Blob(bytes))),
+        type_name: String::from("TEXT"),
+    }
+}
+
 /// Parse exactly one statement, erroring if there is trailing input.
 pub fn parse_one(sql: &str) -> Result<Statement> {
-    let mut stmts = parse(sql)?;
+    one_statement(parse(sql)?)
+}
+
+/// [`parse_one`] for raw byte SQL (see [`parse_bytes`]).
+pub fn parse_one_bytes(sql: &[u8]) -> Result<Statement> {
+    one_statement(parse_bytes(sql)?)
+}
+
+fn one_statement(mut stmts: Vec<Statement>) -> Result<Statement> {
     match stmts.len() {
         1 => Ok(stmts.pop().unwrap()),
         0 => Err(Error::Parse("empty statement".into())),
@@ -215,6 +254,9 @@ struct Parser {
     /// The original SQL text, for slicing verbatim spans (e.g. result-column
     /// names of unaliased expressions).
     source: String,
+    /// The original bytes when the SQL was not valid UTF-8 (`source` is then its
+    /// same-length UTF-8 shadow — see [`crate::sql::token::utf8_shadow`]).
+    raw: Option<Vec<u8>>,
     pos: usize,
     /// Current recursive-descent nesting depth (guarded by [`MAX_PARSE_DEPTH`]).
     ///
@@ -277,6 +319,7 @@ impl Parser {
         Parser {
             tokens,
             source: String::from(source),
+            raw: None,
             pos: 0,
             depth: alloc::rc::Rc::new(core::cell::Cell::new(0)),
             max_param: 0,
@@ -459,6 +502,7 @@ impl Parser {
             Some(Token::Int2Pow63) => Expr::Literal(Literal::Real(9223372036854775808.0)),
             Some(Token::Float(f)) => Expr::Literal(Literal::Real(f)),
             Some(Token::Str(s)) => Expr::Literal(Literal::Str(s)),
+            Some(Token::RawStr(b)) => raw_text_literal(b),
             Some(Token::Blob(b)) => Expr::Literal(Literal::Blob(b)),
             Some(Token::Word(w)) => match w.to_ascii_lowercase().as_str() {
                 "null" => Expr::Literal(Literal::Null),
@@ -1204,7 +1248,10 @@ impl Parser {
             self.pos.checked_sub(1).and_then(|i| self.tokens.get(i)),
         ) {
             (Some(start), Some(last)) if last.end <= self.source.len() && start <= last.end => {
-                Some(String::from(&self.source[start..last.end]))
+                Some(match &self.raw {
+                    None => String::from(&self.source[start..last.end]),
+                    Some(raw) => String::from_utf8_lossy(&raw[start..last.end]).into_owned(),
+                })
             }
             _ => None,
         };
@@ -1452,6 +1499,7 @@ impl Parser {
             }
             Some(Token::Ident(i)) => Ok(i),
             Some(Token::Str(s)) => Ok(s),
+            Some(Token::RawStr(b)) => Ok(String::from_utf8_lossy(&b).into_owned()),
             None => Err(Error::Parse("incomplete input".into())),
             _ => Err(self.syntax_error(self.pos - 1)),
         }
@@ -2701,6 +2749,7 @@ impl Parser {
             Some(Token::Int2Pow63) => Ok(Expr::Literal(Literal::Real(9223372036854775808.0))),
             Some(Token::Float(f)) => Ok(Expr::Literal(Literal::Real(f))),
             Some(Token::Str(s)) => Ok(Expr::Literal(Literal::Str(s))),
+            Some(Token::RawStr(b)) => Ok(raw_text_literal(b)),
             Some(Token::Blob(b)) => Ok(Expr::Literal(Literal::Blob(b))),
             Some(Token::Param(p)) => {
                 // A `#N` variable (`#` followed by a digit) is a register

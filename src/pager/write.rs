@@ -2365,6 +2365,55 @@ impl WritePager {
         Ok(())
     }
 
+    /// Stage a complete replacement database `image` (page 1 first) as the
+    /// content of the current write transaction — the destination side of an
+    /// online backup. Every page goes through the overlay (so the commit is
+    /// journaled / appended to the WAL like any other), pages past the image's
+    /// end are dropped, and the header is adopted from the image's page 1. The
+    /// image must use this pager's page size. Nothing is durable until
+    /// [`commit`](Self::commit); [`rollback`](Self::rollback) discards it.
+    pub fn stage_image(&mut self, image: &[Vec<u8>]) -> Result<()> {
+        if image.is_empty() || image.iter().any(|p| p.len() != self.page_size) {
+            return Err(Error::Error("invalid backup image".into()));
+        }
+        self.acquire_write_intent()?;
+        for (i, p) in image.iter().enumerate() {
+            self.overlay.insert(i as u32 + 1, p.clone());
+        }
+        let n = image.len() as u32;
+        let extra: Vec<u32> = self.overlay.keys().copied().filter(|&k| k > n).collect();
+        for k in extra {
+            self.overlay.remove(&k);
+        }
+        self.page_count.set(n);
+        self.header = DatabaseHeader::parse(&image[0])?;
+        Ok(())
+    }
+
+    /// [`replace_image`](Self::replace_image) with a possibly different page
+    /// size: the pager adopts `page_size` (the image's). Used when an online
+    /// backup copies a database with another page size over a rollback-journal
+    /// (or still empty in-memory) destination, which SQLite allows. Refused in
+    /// WAL mode, where SQLite cannot change the page size either.
+    pub fn replace_image_with_page_size(
+        &mut self,
+        image: Vec<Vec<u8>>,
+        page_size: usize,
+    ) -> Result<()> {
+        if page_size != self.page_size {
+            if self.wal.is_some() {
+                return Err(Error::Error("attempt to write a readonly database".into()));
+            }
+            self.page_size = page_size;
+            *self.read_cache.borrow_mut() = PageCache::new(-2000, page_size);
+        }
+        self.overlay.clear();
+        self.savepoints.clear();
+        self.replace_image(image)?;
+        self.release_locks();
+        Ok(())
+    }
+
     /// Attach to the shared wal-index for this database (used on open, ROADMAP
     /// C9c). The **on-disk `-wal` is authoritative**: it is always parsed to
     /// establish the committed state (so a reopen after a crash trusts the disk,

@@ -361,14 +361,16 @@ fn aliased_table() {
 
 #[test]
 fn plain_explain_lists_bytecode() {
-    // Plain `EXPLAIN <select>` (B8) now compiles the query to graphite's VDBE
-    // program and lists it as (addr, opcode, detail) rows.
+    // Plain `EXPLAIN <select>` lists the program in SQLite's eight-column shape.
     let c = setup();
     let r = c.query("EXPLAIN SELECT * FROM t").unwrap();
-    assert_eq!(r.columns, ["addr", "opcode", "detail"]);
+    assert_eq!(
+        r.columns,
+        ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
+    );
     assert!(!r.rows.is_empty());
-    // A shape the VDBE cannot compile to a program still reports an error.
-    assert!(c.query("EXPLAIN SELECT * FROM t, t AS t2").is_err());
+    // A shape graphite's VDBE does not compile still gets a (skeleton) listing.
+    assert!(c.query("EXPLAIN SELECT * FROM t, t AS t2").is_ok());
 }
 
 #[test]

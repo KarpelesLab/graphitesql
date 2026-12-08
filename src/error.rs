@@ -52,6 +52,13 @@ pub enum Error {
     /// Not a SQLite code; it exists so the engine can fail loudly and
     /// specifically while under construction rather than silently misbehave.
     Unsupported(&'static str),
+    /// An operation was aborted (`SQLITE_ABORT`), e.g. I/O on an incremental
+    /// [`Blob`](crate::Blob) handle whose row was modified since it was opened.
+    Abort(String),
+    /// A table or the schema is locked by another connection sharing the same
+    /// cache (`SQLITE_LOCKED`; extended code `SQLITE_LOCKED_SHAREDCACHE`, 262).
+    /// The message is SQLite's, e.g. `database table is locked: t`.
+    Locked(String),
 }
 
 impl Error {
@@ -81,6 +88,8 @@ impl Error {
             Error::Busy => 5,           // SQLITE_BUSY
             Error::CantOpen(_) => 14,   // SQLITE_CANTOPEN
             Error::Constraint(_) => 19, // SQLITE_CONSTRAINT
+            Error::Abort(_) => 4,       // SQLITE_ABORT
+            Error::Locked(_) => 6,      // SQLITE_LOCKED
         }
     }
 
@@ -112,6 +121,8 @@ impl fmt::Display for Error {
             Error::Constraint(m) => write!(f, "{m}"),
             Error::Parse(m) | Error::ParseAt(m, _) => write!(f, "SQL error: {m}"),
             Error::Unsupported(m) => write!(f, "not yet implemented: {m}"),
+            // SQLite's own message, verbatim (like `Constraint`).
+            Error::Abort(m) | Error::Locked(m) => write!(f, "{m}"),
         }
     }
 }

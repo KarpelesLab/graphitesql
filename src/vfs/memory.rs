@@ -39,12 +39,23 @@ struct FileEntry {
 #[derive(Default, Clone)]
 pub struct MemoryVfs {
     files: Rc<RefCell<BTreeMap<String, FileEntry>>>,
+    /// When set, file locks are no-ops: the handles' users coordinate access
+    /// themselves (shared-cache connections use table-level locks instead).
+    unlocked: bool,
 }
 
 impl MemoryVfs {
     /// Create an empty in-memory file system.
     pub fn new() -> MemoryVfs {
         MemoryVfs::default()
+    }
+
+    /// An in-memory file system whose files take no locks (shared-cache mode).
+    pub(crate) fn new_unlocked() -> MemoryVfs {
+        MemoryVfs {
+            unlocked: true,
+            ..MemoryVfs::default()
+        }
     }
 }
 
@@ -71,6 +82,7 @@ impl Vfs for MemoryVfs {
             locks: entry.locks,
             wal_index: entry.wal_index,
             level: Cell::new(LockLevel::Unlocked),
+            unlocked: self.unlocked,
         }))
     }
 
@@ -95,6 +107,8 @@ pub struct MemoryFile {
     /// The lock level this handle currently holds. A `Cell` so `lock`/`unlock`
     /// can take `&self` (see [`File::lock`]).
     level: Cell<LockLevel>,
+    /// Locks are no-ops (see `MemoryVfs::new_unlocked`).
+    unlocked: bool,
 }
 
 impl Drop for MemoryFile {
@@ -148,6 +162,9 @@ impl File for MemoryFile {
     }
 
     fn lock(&self, level: LockLevel) -> Result<()> {
+        if self.unlocked {
+            return Ok(());
+        }
         self.locks.borrow_mut().acquire(self.level.get(), level)?;
         if level > self.level.get() {
             self.level.set(level);
@@ -156,6 +173,9 @@ impl File for MemoryFile {
     }
 
     fn unlock(&self, level: LockLevel) -> Result<()> {
+        if self.unlocked {
+            return Ok(());
+        }
         self.locks.borrow_mut().release(self.level.get(), level);
         if level < self.level.get() {
             self.level.set(level);
@@ -164,6 +184,9 @@ impl File for MemoryFile {
     }
 
     fn check_reserved_lock(&self) -> Result<bool> {
+        if self.unlocked {
+            return Ok(false);
+        }
         Ok(self.locks.borrow().has_write_intent())
     }
 

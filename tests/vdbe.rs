@@ -477,7 +477,10 @@ fn explain_lists_vdbe_bytecode() {
     c.execute("CREATE TABLE t(a, b)").unwrap();
 
     let r = c.query("EXPLAIN SELECT 1 + 2").unwrap();
-    assert_eq!(r.columns, vec!["addr", "opcode", "detail"]);
+    assert_eq!(
+        r.columns,
+        vec!["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
+    );
     assert!(!r.rows.is_empty());
     // Addresses are 0..n in order.
     for (i, row) in r.rows.iter().enumerate() {
@@ -498,7 +501,8 @@ fn explain_lists_vdbe_bytecode() {
     assert!(consts.contains(&"Integer".to_string()));
     assert!(consts.contains(&"Arith".to_string()));
     assert!(consts.contains(&"ResultRow".to_string()));
-    assert_eq!(consts.last().unwrap(), "Halt");
+    assert!(consts.contains(&"Halt".to_string()));
+    assert_eq!(consts.last().unwrap(), "Goto");
 
     // A table scan compiles to a Rewind/Column/Next loop.
     let scan = opcodes("EXPLAIN SELECT a FROM t WHERE a > 1");
@@ -509,8 +513,8 @@ fn explain_lists_vdbe_bytecode() {
         );
     }
 
-    // A shape the VDBE cannot compile reports Unsupported (no bytecode).
-    assert!(c.query("EXPLAIN SELECT a FROM t, t AS t2").is_err());
+    // A shape the VDBE cannot compile still lists a skeleton program.
+    assert!(c.query("EXPLAIN SELECT a FROM t, t AS t2").is_ok());
 }
 
 #[test]

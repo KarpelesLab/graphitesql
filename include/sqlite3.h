@@ -17,6 +17,11 @@ typedef unsigned long long int sqlite3_uint64;
 /* Result codes */
 #define SQLITE_OK      0
 #define SQLITE_ERROR   1
+#define SQLITE_ABORT   4
+#define SQLITE_BUSY    5
+#define SQLITE_LOCKED  6
+#define SQLITE_READONLY 8
+#define SQLITE_LOCKED_SHAREDCACHE (SQLITE_LOCKED | (1<<8))
 #define SQLITE_NOMEM   7
 #define SQLITE_RANGE  25
 #define SQLITE_ROW   100

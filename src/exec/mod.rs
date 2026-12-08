@@ -14,17 +14,22 @@
 //! (the `-wal` overlay is detected automatically).
 
 mod auth_func;
+mod backup;
+mod blob;
 mod correlated_seek;
 mod cte_limit;
 pub mod datetime;
 mod defensive;
 pub mod eval;
+mod explain;
 pub mod func;
 mod integrity;
 mod join_seek;
 pub mod json;
 mod live_seek;
+mod raw_sql;
 mod rename_join_check;
+mod shared_cache;
 mod stat4;
 pub mod vdbe;
 mod window;
@@ -52,6 +57,12 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use eval::{ColumnInfo, EvalCtx, Params};
+
+#[doc(hidden)]
+pub use backup::BackupState;
+pub use backup::{Backup, BackupStep};
+pub use blob::Blob;
+pub use shared_cache::SharedCache;
 
 /// The result of a query: column labels and the materialized rows.
 #[derive(Debug, Clone, PartialEq)]
@@ -471,6 +482,14 @@ pub struct Connection {
     /// re-tokenizing and re-parsing it. Parsing depends only on the text, so
     /// entries never need invalidating. See [`parse_cached`](Self::parse_cached).
     stmt_cache: core::cell::RefCell<Vec<(String, Statement)>>,
+    /// Open incremental-BLOB handles ([`Blob`]), expired when their row changes.
+    blob_watch: core::cell::RefCell<Vec<alloc::rc::Weak<blob::BlobWatch>>>,
+    /// Membership in a shared-cache in-memory database ([`SharedCache`]), whose
+    /// table locks this connection's statements honor. `None` otherwise.
+    shared_cache: Option<shared_cache::Member>,
+    /// `PRAGMA read_uncommitted`: in shared-cache mode, read tables another
+    /// connection has write-locked instead of failing with `SQLITE_LOCKED`.
+    read_uncommitted: core::cell::Cell<bool>,
 }
 
 /// SQLite authorizer action codes (a subset covering the statement-level
@@ -732,6 +751,9 @@ impl Connection {
             defensive: core::cell::Cell::new(false),
             exec_depth: core::cell::Cell::new(0),
             stmt_cache: core::cell::RefCell::new(Vec::new()),
+            blob_watch: core::cell::RefCell::new(Vec::new()),
+            shared_cache: None,
+            read_uncommitted: core::cell::Cell::new(false),
         })
     }
 
@@ -807,6 +829,9 @@ impl Connection {
             defensive: core::cell::Cell::new(false),
             exec_depth: core::cell::Cell::new(0),
             stmt_cache: core::cell::RefCell::new(Vec::new()),
+            blob_watch: core::cell::RefCell::new(Vec::new()),
+            shared_cache: None,
+            read_uncommitted: core::cell::Cell::new(false),
         })
     }
 
@@ -1041,31 +1066,10 @@ impl Connection {
         )
     }
 
-    /// Plain `EXPLAIN <select>` (Track B, B8): compile the query to graphite's
-    /// VDBE bytecode and return the program listing as `(addr, opcode, detail)`
-    /// rows. Returns `Unsupported` for a query shape the VDBE cannot compile.
+    /// Plain `EXPLAIN <statement>`: a bytecode listing in SQLite's eight-column
+    /// shape for any statement (see the `explain` module).
     fn explain_bytecode(&self, stmt: &Statement) -> Result<QueryResult> {
-        let Statement::Select(sel) = stmt else {
-            return Err(Error::Unsupported(
-                "EXPLAIN: only SELECT is compiled to bytecode",
-            ));
-        };
-        let prog = self.compile_select_program(sel)?;
-        let rows = prog
-            .explain_rows()
-            .into_iter()
-            .map(|(addr, opcode, detail)| {
-                alloc::vec![
-                    Value::Integer(addr as i64),
-                    Value::Text(opcode.into()),
-                    Value::Text(detail.into()),
-                ]
-            })
-            .collect();
-        Ok(QueryResult {
-            columns: alloc::vec!["addr".into(), "opcode".into(), "detail".into()],
-            rows,
-        })
+        self.explain_program(stmt)
     }
 
     /// Rewrite `sel`'s top-level expressions, replacing every provably
@@ -4358,6 +4362,9 @@ impl Connection {
     /// Like [`query`](Self::query) but with bound parameters.
     pub fn query_params(&self, sql: &str, params: &Params) -> Result<QueryResult> {
         let stmt = self.parse_cached(sql)?;
+        if self.shared_cache.is_some() {
+            self.shared_cache_schema_check()?;
+        }
         self.run_authorizer(&stmt)?;
         self.check_defensive(&stmt)?;
         // A bare autocommit `SELECT` takes a transient cross-process `Shared` lock for
@@ -4399,6 +4406,7 @@ impl Connection {
         if took_transient && let Backend::Write(w) = &self.backend {
             w.end_autocommit_read();
         }
+        self.shared_cache_end();
         result
     }
 
@@ -4611,7 +4619,10 @@ impl Connection {
                 "secure_delete",
                 Value::Integer(self.secure_delete.get()),
             )),
-            "read_uncommitted" => Ok(single("read_uncommitted", Value::Integer(0))),
+            "read_uncommitted" => Ok(single(
+                "read_uncommitted",
+                Value::Integer(self.read_uncommitted.get() as i64),
+            )),
             // Inert in graphite (cells are validated on every read regardless),
             // but stored and echoed so the round-trip matches sqlite.
             "cell_size_check" => {
@@ -6682,8 +6693,22 @@ impl Connection {
     /// Like [`execute`](Self::execute) but with bound parameters.
     pub fn execute_params(&mut self, sql: &str, params: &Params) -> Result<usize> {
         self.exec_depth.set(self.exec_depth.get() + 1);
-        let r = self.execute_params_inner(sql, params);
+        let r = if self.shared_cache.is_some() {
+            let r = (if self.exec_depth.get() == 1 {
+                self.refresh_schema().map(|_| ())
+            } else {
+                Ok(())
+            })
+            .and_then(|()| self.parse_cached(sql))
+            .and_then(|stmt| self.shared_cache_admit(&stmt))
+            .and_then(|()| self.execute_params_inner(sql, params));
+            self.shared_cache_note_schema();
+            r
+        } else {
+            self.execute_params_inner(sql, params)
+        };
         self.exec_depth.set(self.exec_depth.get() - 1);
+        self.shared_cache_end();
         // Record the on-disk change counter this connection's own statement left
         // behind, so `PRAGMA data_version` does not mistake our own writes for a
         // foreign modification (sqlite's `SQLITE_FCNTL_DATA_VERSION` only tracks
@@ -9063,6 +9088,11 @@ impl Connection {
             if let Some(e) = &p.value {
                 self.case_sensitive_like = pragma_truth(e, params);
             }
+        } else if p.name.eq_ignore_ascii_case("read_uncommitted") {
+            // Honored by shared-cache table locking (see `SharedCache`).
+            if let Some(e) = &p.value {
+                self.read_uncommitted.set(pragma_truth(e, params));
+            }
         } else if p.name.eq_ignore_ascii_case("query_only") {
             // `ON` puts the connection in read-only mode: any write statement then
             // fails with `attempt to write a readonly database` (gated in
@@ -11010,6 +11040,8 @@ impl Connection {
         old_row: Option<&[Value]>,
         new_row: Option<&[Value]>,
     ) {
+        // Open blob handles on this row expire (SQLITE_ABORT on further I/O).
+        self.expire_blobs(table, rowid);
         // The update hook fires for every row change, independent of whether a
         // session is recording. (record_session_change is called at every DML
         // row-change site, so it is the natural universal notification point.)
@@ -20325,7 +20357,14 @@ impl Connection {
                 }
                 _ => {}
             },
-            _ => return Err(Error::Unsupported("EXPLAIN QUERY PLAN for this statement")),
+            // `CREATE TABLE … AS SELECT` plans its query; every other statement
+            // kind has an empty plan in SQLite (no rows, not an error).
+            Statement::CreateTable(ct) => {
+                if let Some(sel) = &ct.as_select {
+                    self.eqp_select(sel, 0, &mut next_id, &mut details, params)?;
+                }
+            }
+            _ => {}
         }
         Ok(QueryResult {
             columns: alloc::vec![
@@ -40783,6 +40822,9 @@ impl Connection {
     }
 
     fn table_meta(&self, name: &str, alias: Option<&str>) -> Result<Rc<TableMeta>> {
+        if self.shared_cache.is_some() {
+            self.shared_cache_read(name)?;
+        }
         self.table_meta_in(&self.schema, name, alias)
     }
 

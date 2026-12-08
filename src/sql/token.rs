@@ -35,6 +35,11 @@ pub enum Token {
     Float(f64),
     /// A string literal (already unescaped).
     Str(String),
+    /// A string literal whose (unescaped) bytes are **not** valid UTF-8 — only
+    /// produced when tokenizing raw byte SQL ([`tokenize_bytes`]). SQLite accepts
+    /// arbitrary bytes inside a string literal and the resulting text value keeps
+    /// them verbatim.
+    RawStr(Vec<u8>),
     /// A blob literal from `x'…'`.
     Blob(Vec<u8>),
     /// A bound parameter (`?`, `?12`, `:name`, `@name`, `$name`, `#name`).
@@ -121,9 +126,44 @@ pub fn tokenize(sql: &str) -> Result<Vec<Spanned>> {
     Tokenizer::new(sql).run()
 }
 
+/// The UTF-8 "shadow" of raw SQL bytes: every byte of an invalid UTF-8 sequence
+/// is replaced by `_`, keeping the length (and so every byte offset) identical.
+///
+/// SQLite's tokenizer treats every byte `>= 0x80` as an identifier character,
+/// and `_` is one too, so the shadow lexes into the same token boundaries as the
+/// raw bytes. The shadow drives spans and diagnostics; the token *contents*
+/// (string literals, identifiers) are taken from the raw bytes.
+pub fn utf8_shadow(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for chunk in raw.utf8_chunks() {
+        out.push_str(chunk.valid());
+        for _ in chunk.invalid() {
+            out.push('_');
+        }
+    }
+    out
+}
+
+/// Tokenize SQL given as raw bytes, which need not be valid UTF-8 (SQLite
+/// accepts arbitrary bytes inside string literals, quoted identifiers and
+/// comments). `shadow` must be [`utf8_shadow`]`(raw)`. String literals whose
+/// bytes are not valid UTF-8 become [`Token::RawStr`]; identifiers containing
+/// such bytes are converted lossily.
+pub fn tokenize_bytes(shadow: &str, raw: &[u8]) -> Result<Vec<Spanned>> {
+    debug_assert_eq!(shadow.len(), raw.len());
+    let mut t = Tokenizer::new(shadow);
+    if shadow.as_bytes() != raw {
+        t.raw = Some(raw);
+    }
+    t.run()
+}
+
 struct Tokenizer<'a> {
     src: &'a str,
     bytes: &'a [u8],
+    /// The original bytes when they differ from `src` (non-UTF-8 input; `src`
+    /// is then the [`utf8_shadow`]). `None` for ordinary `&str` input.
+    raw: Option<&'a [u8]>,
     pos: usize,
     /// Byte offset where the token currently being lexed began. Used to render
     /// a lexing failure as SQLite's `unrecognized token: "<source slice>"`.
@@ -135,8 +175,18 @@ impl<'a> Tokenizer<'a> {
         Tokenizer {
             src,
             bytes: src.as_bytes(),
+            raw: None,
             pos: 0,
             tok_start: 0,
+        }
+    }
+
+    /// The source text of `start..end`: the exact slice for UTF-8 input, a lossy
+    /// rendering of the raw bytes otherwise.
+    fn text(&self, start: usize, end: usize) -> String {
+        match self.raw {
+            None => String::from(&self.src[start..end]),
+            Some(raw) => String::from_utf8_lossy(&raw[start..end]).into_owned(),
         }
     }
 
@@ -183,7 +233,7 @@ impl<'a> Tokenizer<'a> {
         Error::ParseAt(
             alloc::format!(
                 "unrecognized token: \"{}\"",
-                &self.src[self.tok_start..self.pos]
+                self.text(self.tok_start, self.pos)
             ),
             self.tok_start,
         )
@@ -347,7 +397,7 @@ impl<'a> Tokenizer<'a> {
         while matches!(self.peek(), Some(c) if is_ident_continue(c)) {
             self.pos += 1;
         }
-        Token::Word(String::from(&self.src[start..self.pos]))
+        Token::Word(self.text(start, self.pos))
     }
 
     fn quoted_ident(&mut self, quote: u8) -> Result<Token> {
@@ -363,7 +413,7 @@ impl<'a> Tokenizer<'a> {
                 // input; unterminated is TK_ILLEGAL spanning the whole run.
                 None | Some(0) => return Err(self.unrecognized()),
                 Some(c) if c == quote => {
-                    s.push_str(&self.src[seg..self.pos]);
+                    s.push_str(&self.text(seg, self.pos));
                     self.pos += 1;
                     if self.peek() == Some(quote) {
                         s.push(quote as char); // doubled quote = escaped quote
@@ -386,7 +436,7 @@ impl<'a> Tokenizer<'a> {
                 break;
             }
             if c == b']' {
-                let s = String::from(&self.src[start..self.pos]);
+                let s = self.text(start, self.pos);
                 self.pos += 1;
                 return Ok(Token::Ident(s));
             }
@@ -399,20 +449,26 @@ impl<'a> Tokenizer<'a> {
 
     fn string_literal(&mut self) -> Result<Token> {
         self.pos += 1; // opening quote
-        let mut s = String::new();
+        // Collect the bytes between escapes — the original bytes for byte input,
+        // so non-UTF-8 content survives verbatim.
+        let src: &[u8] = self.raw.unwrap_or(self.bytes);
+        let mut s: Vec<u8> = Vec::new();
         let mut seg = self.pos;
         loop {
             match self.peek() {
                 None | Some(0) => return Err(self.unrecognized()),
                 Some(b'\'') => {
-                    s.push_str(&self.src[seg..self.pos]);
+                    s.extend_from_slice(&src[seg..self.pos]);
                     self.pos += 1;
                     if self.peek() == Some(b'\'') {
-                        s.push('\''); // doubled quote = escaped quote
+                        s.push(b'\''); // doubled quote = escaped quote
                         self.pos += 1;
                         seg = self.pos;
                     } else {
-                        return Ok(Token::Str(s));
+                        return Ok(match String::from_utf8(s) {
+                            Ok(s) => Token::Str(s),
+                            Err(e) => Token::RawStr(e.into_bytes()),
+                        });
                     }
                 }
                 Some(_) => self.pos += 1,
@@ -653,7 +709,7 @@ impl<'a> Tokenizer<'a> {
                 }
                 let mut name = String::new();
                 name.push(sigil as char);
-                name.push_str(&self.src[start..self.pos]);
+                name.push_str(&self.text(start, self.pos));
                 Ok(Token::Param(Param::Named(name)))
             }
         }
