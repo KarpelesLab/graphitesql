@@ -379,7 +379,11 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
     let mut p_def = sqlite3_find_function(&z_id, n);
     match &p_def {
         None => {
-            if sqlite3_find_function(&z_id, -2).is_none() {
+            // pDef = sqlite3FindFunction(.., -2, ..): kept, so a windowed
+            // known scalar still reports "may not be used as a window
+            // function" before "wrong number of arguments".
+            p_def = sqlite3_find_function(&z_id, -2);
+            if p_def.is_none() {
                 no_such_func = 1;
             } else {
                 wrong_num_args = true;
