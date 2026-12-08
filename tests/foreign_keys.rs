@@ -2,7 +2,7 @@
 
 #![cfg(feature = "std")]
 
-use graphitesql::{Connection, Error, Value};
+use graphitesql::{Connection, Value};
 
 #[test]
 fn fk_applies_parent_key_affinity() {
@@ -25,7 +25,7 @@ fn fk_applies_parent_key_affinity() {
     // a non-numeric text value cannot match an INTEGER parent key.
     assert!(matches!(
         c.execute("INSERT INTO c VALUES ('x')"),
-        Err(Error::Constraint(_))
+        Err(e) if e.is_constraint()
     ));
     // parent change matches the text child via the same affinity → CASCADE delete.
     c.execute("DELETE FROM p WHERE id=1").unwrap();
@@ -56,7 +56,7 @@ fn fk_uses_parent_key_collation() {
     // a different letter still does not match.
     assert!(matches!(
         c.execute("INSERT INTO c VALUES ('b')"),
-        Err(Error::Constraint(_))
+        Err(e) if e.is_constraint()
     ));
     // CASCADE matches the child under the parent collation.
     c.execute("DELETE FROM p WHERE id='A'").unwrap();
@@ -124,7 +124,10 @@ fn insert_requires_parent() {
         .unwrap();
     // Missing parent is rejected.
     let err = c.execute("INSERT INTO child(id,pid,v) VALUES (3,99,30)");
-    assert!(matches!(err, Err(Error::Constraint(_))), "got {err:?}");
+    assert!(
+        err.as_ref().is_err_and(|e| e.is_constraint()),
+        "got {err:?}"
+    );
 }
 
 #[test]
@@ -143,7 +146,10 @@ fn delete_restrict_default() {
         .unwrap();
     // NO ACTION (default): deleting a referenced parent fails.
     let err = c.execute("DELETE FROM parent WHERE id = 1");
-    assert!(matches!(err, Err(Error::Constraint(_))), "got {err:?}");
+    assert!(
+        err.as_ref().is_err_and(|e| e.is_constraint()),
+        "got {err:?}"
+    );
     // An unreferenced parent can be deleted.
     c.execute("DELETE FROM parent WHERE id = 2").unwrap();
 }
@@ -220,7 +226,10 @@ fn composite_key() {
         .unwrap();
     // No parent (9,9): rejected.
     let err = c.execute("INSERT INTO c VALUES (13,9,9)");
-    assert!(matches!(err, Err(Error::Constraint(_))), "got {err:?}");
+    assert!(
+        err.as_ref().is_err_and(|e| e.is_constraint()),
+        "got {err:?}"
+    );
     // Deleting (1,1) cascades only to child 10.
     c.execute("DELETE FROM p WHERE a = 1 AND b = 1").unwrap();
     let r = c.query("SELECT id FROM c ORDER BY id").unwrap();
@@ -249,7 +258,10 @@ fn self_referential_cascade() {
         .unwrap();
     // A self-referential orphan is still rejected.
     let err = c.execute("INSERT INTO node VALUES (5,99)");
-    assert!(matches!(err, Err(Error::Constraint(_))), "got {err:?}");
+    assert!(
+        err.as_ref().is_err_and(|e| e.is_constraint()),
+        "got {err:?}"
+    );
     // Deleting 1 cascades to 2 and 4, then 2 cascades to 3 — table empties.
     c.execute("DELETE FROM node WHERE id = 1").unwrap();
     let r = c.query("SELECT id FROM node ORDER BY id").unwrap();
@@ -373,7 +385,7 @@ fn deferred_fk_still_violated_fails_at_commit_and_keeps_tx_open() {
     c.execute("BEGIN").unwrap();
     c.execute("INSERT INTO child VALUES(1, 100)").unwrap();
     // Still no parent 100 → COMMIT fails on the deferred constraint.
-    assert!(matches!(c.execute("COMMIT"), Err(Error::Constraint(_))));
+    assert!(c.execute("COMMIT").is_err_and(|e| e.is_constraint()));
     // SQLite leaves the transaction active so it can be repaired and retried.
     c.execute("INSERT INTO parent VALUES(100)").unwrap();
     c.execute("COMMIT").unwrap();
@@ -493,6 +505,6 @@ fn insert_or_replace_fires_on_delete_actions() {
     c.execute("INSERT INTO c VALUES (1)").unwrap();
     assert!(matches!(
         c.execute("INSERT OR REPLACE INTO p VALUES (1)"),
-        Err(Error::Constraint(_))
+        Err(e) if e.is_constraint()
     ));
 }

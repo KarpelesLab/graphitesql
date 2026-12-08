@@ -119,7 +119,7 @@ impl Backend {
 /// frames on the heap. A runaway (or maliciously deep) recursive trigger would
 /// therefore overflow the native stack and *abort the process* long before it
 /// reached 1000. We instead cap the depth well below that point so it errors
-/// cleanly with SQLite's `too many levels of trigger recursion` message.
+/// cleanly with SQLite's `triggers nested too deep` message.
 ///
 /// The cap is chosen to stay safe even on a small (2 MiB) thread stack — the
 /// kind a Tokio/thread-pool worker gets by default. Debug builds carry much
@@ -9538,11 +9538,53 @@ impl Connection {
                 Some(k) => k,
                 None => continue, // a NULL column => constraint satisfied
             };
+            // A self-referential key satisfied by the row itself (fkLookupParent
+            // compares the new row's own parent key before probing the table).
+            if fk.ref_table.eq_ignore_ascii_case(table)
+                && Self::row_is_own_parent(meta, &fk, &key, values)?
+            {
+                continue;
+            }
             if !self.parent_has_key(&fk, &key)? {
                 return Err(Error::Constraint("FOREIGN KEY constraint failed".into()));
             }
         }
         Ok(())
+    }
+
+    /// Whether `values` (a row of the self-referencing `fk`'s table) holds,
+    /// in its parent key columns, the child key `key` it points at.
+    fn row_is_own_parent(
+        meta: &TableMeta,
+        fk: &ForeignKey,
+        key: &[Value],
+        values: &[Value],
+    ) -> Result<bool> {
+        for (n, k) in fk.ref_columns.iter().zip(key) {
+            let Some(p) = meta
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(n))
+            else {
+                return Ok(false);
+            };
+            let Some(v) = values.get(p) else {
+                return Ok(false);
+            };
+            let (pv, kv) = eval::apply_comparison_affinity(
+                v.clone(),
+                Some(meta.columns[p].affinity),
+                k.clone(),
+                None,
+            );
+            if matches!(pv, Value::Null)
+                || crate::value::cmp_values_coll(&pv, &kv, meta.columns[p].collation)
+                    != core::cmp::Ordering::Equal
+            {
+                return Ok(false);
+            }
+        }
+        Ok(fk.ref_columns.len() == key.len())
     }
 
     /// Verify every `DEFERRABLE INITIALLY DEFERRED` foreign key across all tables
@@ -9803,7 +9845,7 @@ impl Connection {
         // recursion (triggers may fire cascades and vice-versa) and surface
         // SQLite's message rather than aborting the process.
         if self.fk_depth.get() + self.trigger_depth.get() >= MAX_TRIGGER_DEPTH {
-            return Err(Error::Error("too many levels of trigger recursion".into()));
+            return Err(Error::Error("triggers nested too deep".into()));
         }
         // Mark writes made by this FK action as indirect for any active session
         // (SQLite's preupdate depth is non-zero inside FK-action sub-programs).
@@ -9895,9 +9937,13 @@ impl Connection {
             return Ok(());
         }
         match action {
-            FkAction::NoAction | FkAction::Restrict => {
-                Err(Error::Constraint("FOREIGN KEY constraint failed".into()))
-            }
+            FkAction::NoAction => Err(Error::Constraint("FOREIGN KEY constraint failed".into())),
+            // SQLite codes RESTRICT as an action trigger running
+            // RAISE(ABORT, ...): SQLITE_CONSTRAINT_TRIGGER, not _FOREIGNKEY.
+            FkAction::Restrict => Err(Error::ConstraintCode(
+                "FOREIGN KEY constraint failed".into(),
+                1811,
+            )),
             FkAction::Cascade if new_parent.is_none() => {
                 // DELETE CASCADE: delete the matching child rows (recursively).
                 for rowid in matches {
@@ -10022,9 +10068,13 @@ impl Connection {
         params: &Params,
     ) -> Result<()> {
         match action {
-            FkAction::NoAction | FkAction::Restrict => {
-                Err(Error::Constraint("FOREIGN KEY constraint failed".into()))
-            }
+            FkAction::NoAction => Err(Error::Constraint("FOREIGN KEY constraint failed".into())),
+            // SQLite codes RESTRICT as an action trigger running
+            // RAISE(ABORT, ...): SQLITE_CONSTRAINT_TRIGGER, not _FOREIGNKEY.
+            FkAction::Restrict => Err(Error::ConstraintCode(
+                "FOREIGN KEY constraint failed".into(),
+                1811,
+            )),
             FkAction::Cascade if new_parent.is_none() => {
                 // DELETE CASCADE: cascade each matched row to its own dependents
                 // first (this may recurse — under a self-referential FK, back into
@@ -11516,11 +11566,11 @@ impl Connection {
     ) -> Result<bool> {
         // The total trigger-recursion depth is capped ([`MAX_TRIGGER_DEPTH`])
         // regardless of the recursive_triggers setting; exceeding it is an error
-        // (SQLite's "too many levels of trigger recursion"), not silent
+        // (SQLite's "triggers nested too deep"), not silent
         // truncation — and, crucially, not a native stack overflow.
         let depth = self.trigger_depth.get();
         if depth >= MAX_TRIGGER_DEPTH {
-            return Err(Error::Error("too many levels of trigger recursion".into()));
+            return Err(Error::Error("triggers nested too deep".into()));
         }
         let mut trigs = self.triggers_for(table, kind, timing)?;
         // An `UPDATE OF col, …` trigger fires only when one of its named columns

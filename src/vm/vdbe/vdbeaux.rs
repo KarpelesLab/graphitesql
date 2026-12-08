@@ -230,9 +230,26 @@ impl Vdbe {
     /// instruction — `addr, opcode, p1, p2, p3, p4, p5, comment` — with `p4`
     /// and `comment` `None` when empty (SQL NULL).
     pub fn list(&self) -> Vec<ExplainRow> {
-        self.a_op
-            .iter()
-            .enumerate()
+        // sqlite3VdbeNextOpcode: the main program, then every sub-program
+        // in the order its first OP_Program is listed (triggers area).
+        let mut progs: Vec<&[VdbeOp]> = alloc::vec![&self.a_op];
+        let mut seen: Vec<usize> = Vec::new();
+        let mut k = 0;
+        while k < progs.len() {
+            for op in progs[k] {
+                if let P4::SubProgram(i) = op.p4
+                    && !seen.contains(&i)
+                    && let Some(sp) = self.a_sub.get(i)
+                {
+                    seen.push(i);
+                    progs.push(&sp.a_op);
+                }
+            }
+            k += 1;
+        }
+        progs
+            .into_iter()
+            .flat_map(|ops| ops.iter().enumerate())
             .map(|(i, op)| {
                 let p4 = sqlite3_vdbe_display_p4(op);
                 let comment = sqlite3_vdbe_display_comment(op, &p4);

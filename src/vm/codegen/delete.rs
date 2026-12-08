@@ -240,22 +240,24 @@ pub fn sqlite3_generate_row_index_delete(
     Ok(())
 }
 
-/// `sqlite3GenerateRowDelete` (no foreign keys). The only trigger that can
-/// exist is the RETURNING one (`p_trigger`): an AFTER trigger reading the
-/// OLD.* registers.
+/// `sqlite3GenerateRowDelete`: delete the row the `i_data_cur` cursor
+/// (or the key `i_pk..`) points at, firing the DELETE triggers of
+/// `p_trigger` (the RETURNING one included) and the foreign-key processing.
 #[allow(clippy::too_many_arguments)]
 pub fn sqlite3_generate_row_delete(
     p: &mut Parse,
     tab: &Rc<Table>,
-    p_trigger: bool,
+    p_trigger: Option<&super::trigger::TriggerList>,
     i_data_cur: i32,
     i_idx_cur: i32,
     i_pk: i32,
     n_pk: i32,
     count: bool,
+    onconf: u8,
     e_mode: u8,
-    i_idx_no_seek: i32,
+    mut i_idx_no_seek: i32,
 ) -> Result<()> {
+    use super::trigger::*;
     let i_label = p.make_label();
     let op_seek = if tab.has_rowid() {
         OP_NotExists
@@ -265,17 +267,49 @@ pub fn sqlite3_generate_row_delete(
     if e_mode == ONEPASS_OFF {
         p.v.add_op4_int(op_seek, i_data_cur, i_label, i_pk, n_pk);
     }
+    // The OLD.* registers, the BEFORE triggers and the child-side FK
+    // checks.
     let mut i_old = 0;
-    if p_trigger {
-        // The RETURNING trigger uses every OLD.* column (mask 0xffffffff).
+    if super::fkey::sqlite3_fk_required(p, tab, None, false)? != 0 || p_trigger.is_some() {
+        let mut mask = sqlite3_trigger_colmask(
+            p,
+            p_trigger,
+            None,
+            false,
+            TRIGGER_BEFORE | TRIGGER_AFTER,
+            tab,
+            onconf,
+        )?;
+        mask |= super::fkey::sqlite3_fk_oldmask(p, tab)?;
         i_old = p.n_mem + 1;
         p.n_mem += 1 + tab.n_col();
         p.v.add_op2(OP_Copy, i_pk, i_old);
         for i_col in 0..tab.n_col() {
-            let kk = tab.column_to_storage(i_col as i16) as i32;
-            sqlite3_expr_code_get_column_of_table(p, tab, i_data_cur, i_col, i_old + kk + 1)?;
+            if mask == 0xffff_ffff || (i_col <= 31 && mask & (1u32 << i_col) != 0) {
+                let kk = tab.column_to_storage(i_col as i16) as i32;
+                sqlite3_expr_code_get_column_of_table(p, tab, i_data_cur, i_col, i_old + kk + 1)?;
+            }
         }
-        // No BEFORE trigger: nothing is coded between here and the delete.
+        let addr_start = p.v.current_addr();
+        if let Some(list) = p_trigger {
+            sqlite3_code_row_trigger(
+                p,
+                list,
+                TK_DELETE,
+                None,
+                TRIGGER_BEFORE,
+                tab,
+                i_old,
+                onconf,
+                i_label,
+            )?;
+        }
+        // The BEFORE triggers may have moved the cursor or deleted the row.
+        if addr_start < p.v.current_addr() {
+            p.v.add_op4_int(op_seek, i_data_cur, i_label, i_pk, n_pk);
+            i_idx_no_seek = -1;
+        }
+        super::fkey::sqlite3_fk_check(p, tab, i_old, 0, None, false)?;
     }
     sqlite3_generate_row_index_delete(p, tab, i_data_cur, i_idx_cur, None, i_idx_no_seek)?;
     p.v.add_op2(
@@ -295,21 +329,30 @@ pub fn sqlite3_generate_row_delete(
         p5 |= OPFLAG_SAVEPOSITION;
     }
     p.v.change_p5(p5);
-    if p_trigger {
-        super::returning::code_returning_trigger(p, tab, i_old, false)?;
+    // The foreign-key actions and the AFTER triggers.
+    super::fkey::sqlite3_fk_actions(p, tab, None, i_old, None, false)?;
+    if let Some(list) = p_trigger {
+        sqlite3_code_row_trigger(
+            p,
+            list,
+            TK_DELETE,
+            None,
+            TRIGGER_AFTER,
+            tab,
+            i_old,
+            onconf,
+            i_label,
+        )?;
     }
     p.resolve_label(i_label);
     Ok(())
 }
 
-/// The table shapes DELETE handles: any table without triggers or
-/// foreign keys that the user may modify (`sqlite3IsReadOnly`). Unlike
-/// INSERT/UPDATE, a DELETE does not care about CHECK, NOT NULL, STRICT,
-/// AUTOINCREMENT or stored generated columns.
+/// The table shapes DELETE handles: any table that the user may modify
+/// (`sqlite3IsReadOnly`). Unlike INSERT/UPDATE, a DELETE does not care
+/// about CHECK, NOT NULL, STRICT, AUTOINCREMENT or stored generated
+/// columns.
 fn check_delete_table(tab: &Table) -> Result<()> {
-    if tab.has_fkeys {
-        return Err(Error::Unsupported("vm: DELETE table shape not ported"));
-    }
     if tab.name.len() >= 7 && tab.name[..7].eq_ignore_ascii_case("sqlite_") {
         return Err(Error::Unsupported("vm: DML on internal tables"));
     }
@@ -332,6 +375,8 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         Some(w) => Some(expr_from_ast(w, &mut p.vars)?),
         None => None,
     };
+    // (triggers area: a trigger sub-parse codes several statements)
+    let n_tab0 = p.n_tab;
     let mut src = if p_where.is_none() && s.returning.is_empty() {
         sqlite3_src_list_single_dml(
             p,
@@ -349,12 +394,14 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
             s.index_hint.as_ref(),
         )?
     };
-    p.n_tab = 0;
+    p.n_tab = n_tab0;
     let tab = src.a[0].p_tab.clone().expect("table");
     check_delete_table(&tab)?;
-    // No FKs (checked above); the RETURNING trigger is the only trigger.
-    let p_trigger = p.ins.p_returning.is_some();
-    let mut b_complex = p_trigger;
+    // Triggers/FK area: sqlite3TriggersExist + sqlite3FkRequired.
+    let (p_trigger, _) =
+        super::trigger::sqlite3_triggers_exist(p, &tab, super::trigger::TK_DELETE, None);
+    let mut b_complex =
+        p_trigger.is_some() || (super::fkey::sqlite3_fk_required(p, &tab, None, false)? != 0);
     p.v.b_is_reader = false;
 
     // Assign cursor numbers to the table and all its indices.
@@ -543,12 +590,13 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     sqlite3_generate_row_delete(
         p,
         &tab,
-        p_trigger,
+        p_trigger.as_ref(),
         i_data_cur,
         i_idx_cur,
         i_key,
         n_key,
         true,
+        OE_DEFAULT,
         e_one_pass,
         ai_cur_one_pass[1],
     )?;

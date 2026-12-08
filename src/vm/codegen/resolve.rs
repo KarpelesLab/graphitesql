@@ -132,6 +132,13 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
         // `pMatch` names an item of the level just searched.
         p_match = None;
     }
+    // Triggers area: a new.* / old.* reference (TK_TRIGGER).
+    if cnt == 0 && super::trigger::lookup_trigger_name(p, e, z_tab.as_deref(), &z_col) {
+        e.p_left = None;
+        e.flags |= EP_Leaf;
+        e.op = super::trigger::TK_TRIGGER;
+        return Ok(());
+    }
     // A result-set alias (`SELECT a+b AS x … WHERE x<10`): aggregates area.
     if cnt == 0 && nc.nc_flags & NC_UEList != 0 && z_tab.is_none() {
         let found = p.agg.p_e_list.as_ref().and_then(|el| {

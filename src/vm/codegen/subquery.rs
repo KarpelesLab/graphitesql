@@ -285,6 +285,7 @@ pub fn ephemeral_table(name: String, a_col: Vec<Column>, tab_flags: u32) -> Tabl
         checks: Vec::new(),
         has_fkeys: false,
         check_names: Vec::new(),
+        p_fkey: Vec::new(),
     }
 }
 

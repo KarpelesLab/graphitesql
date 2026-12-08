@@ -188,10 +188,11 @@ impl Connection {
         }
         let cookie = self.backend.source().header().schema_cookie;
         let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
-        match vm::codegen::sqlite3_prepare_flags(
+        match vm::codegen::sqlite3_prepare_db(
             stmt,
             Rc::clone(&schema),
             self.ignore_check_constraints,
+            self.vm_db_flags(),
         ) {
             Ok(prog) => Some(Ok(prog)),
             Err(crate::error::Error::Unsupported(_)) => None,
@@ -262,7 +263,12 @@ impl Connection {
         self.schema
             // SQLITE_IgnoreChecks changes the programs (DML package 2).
             .memo(
-                &alloc::format!("vm:stmts:{cookie}:{}", self.ignore_check_constraints),
+                &alloc::format!(
+                    "vm:stmts:{cookie}:{}:{}",
+                    self.ignore_check_constraints,
+                    // Triggers/FK area: the db->flags the programs depend on.
+                    self.vm_db_flags()
+                ),
                 || Ok(VmStmtCache::default()),
             )
             .ok()
@@ -337,6 +343,24 @@ impl Connection {
         rows.iter()
             .map(|(_, v)| (text(v.first()), text(v.get(1)), text(v.get(2))))
             .collect()
+    }
+
+    /// Triggers/FK area: the `db->flags` bits the code generator reads.
+    fn vm_db_flags(&self) -> u32 {
+        use vm::codegen::trigger::{SQLITE_DeferFKs, SQLITE_ForeignKeys, SQLITE_RecTriggers};
+        let mut f = 0;
+        if self.recursive_triggers {
+            f |= SQLITE_RecTriggers;
+        }
+        if self.foreign_keys {
+            f |= SQLITE_ForeignKeys;
+        }
+        // SQLite clears SQLITE_DeferFKs at every commit: it only acts inside
+        // a transaction.
+        if self.defer_foreign_keys.get() && (self.in_tx || self.open_savepoints > 0) {
+            f |= SQLITE_DeferFKs;
+        }
+        f
     }
 
     /// Whether `sql` compiles on the VM (so with the VM enabled it runs there
@@ -546,9 +570,8 @@ impl Connection {
     /// Run an INSERT / UPDATE / DELETE on the VM, if enabled and compilable.
     /// Returns the number of changed rows.
     pub(super) fn vm_dml(&mut self, stmt: &Statement, params: &Params) -> Option<Result<usize>> {
-        if !self.use_vm() || self.foreign_keys || self.session.borrow().is_some() {
-            // FK enforcement and sessions (the pre-update hook) are
-            // legacy-only.
+        if !self.use_vm() || self.session.borrow().is_some() {
+            // Sessions (the pre-update hook) are legacy-only.
             return None;
         }
         let explicit = match stmt {
@@ -600,6 +623,10 @@ impl Connection {
             row_changes: record.then_some(&mut changes),
         };
         let mut exec = VdbeExec::new(&prog);
+        // Triggers/FK area: deferred keys are checked at the end of an
+        // autocommit statement (COMMIT re-checks them otherwise).
+        exec.prog.autocommit = !self.in_tx && self.open_savepoints == 0;
+        exec.prog.defer_fks = self.defer_foreign_keys.get() && !exec.prog.autocommit;
         let mut ret_rows: Vec<Vec<Value>> = Vec::new();
         let r = loop {
             match exec.step(&mut env) {
@@ -619,6 +646,10 @@ impl Connection {
                 }
             }
         };
+        // Triggers/FK area: rows changed by trigger sub-programs count in
+        // total_changes() (sqlite3VdbeSetChanges on each frame return).
+        self.total_changes
+            .set(self.total_changes.get() + exec.prog.n_sub_change);
         drop(exec);
         for (code, tab, rowid) in changes {
             self.expire_blobs(&tab.name, rowid);

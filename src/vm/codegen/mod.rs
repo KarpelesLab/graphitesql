@@ -12,6 +12,7 @@ pub mod build;
 pub mod cte;
 pub mod delete;
 pub mod expr;
+pub mod fkey;
 pub mod from;
 pub mod func;
 pub mod generated;
@@ -21,6 +22,7 @@ pub mod returning;
 pub mod select;
 pub mod subquery;
 pub mod tree;
+pub mod trigger;
 pub mod update;
 pub mod upsert;
 pub mod window;
@@ -101,6 +103,9 @@ pub struct Parse {
     /// Subqueries area: WITH stack, enclosing name contexts, IN-RHS
     /// subroutine signatures.
     pub sq: subquery::SubqueryParse,
+    /// Triggers/FK area: trigger sub-program state (`pTriggerTab`,
+    /// `pTriggerPrg`, `oldmask`/`newmask`, `db->flags`, …).
+    pub trig: trigger::TriggerParse,
 }
 
 impl Parse {
@@ -132,6 +137,7 @@ impl Parse {
             gen_cols: generated::GenParse::default(),
             ignore_checks: false,
             sq: subquery::SubqueryParse::default(),
+            trig: trigger::TriggerParse::default(),
         };
         p.vars.schema = Some(p.schema.clone());
         p.v.add_op2(OP_Init, 0, 1);
@@ -276,6 +282,7 @@ impl Parse {
         self.v.n_var = self.vars.n_var;
         self.v.az_var = self.vars.names.clone();
         self.v.resolve_p2_values(&self.labels);
+        trigger::sqlite3_finish_triggers(&mut self)?;
         Ok(self.v)
     }
 }
@@ -295,8 +302,21 @@ pub fn sqlite3_prepare_flags(
     schema: Rc<VmSchema>,
     ignore_checks: bool,
 ) -> Result<Vdbe> {
+    sqlite3_prepare_db(stmt, schema, ignore_checks, 0)
+}
+
+/// [`sqlite3_prepare_flags`] plus the `db->flags` bits the trigger and
+/// foreign-key code generators read (`trigger::SQLITE_RecTriggers`,
+/// `SQLITE_ForeignKeys`, `SQLITE_DeferFKs`).
+pub fn sqlite3_prepare_db(
+    stmt: &Statement,
+    schema: Rc<VmSchema>,
+    ignore_checks: bool,
+    db_flags: u32,
+) -> Result<Vdbe> {
     let mut p = Parse::new(schema);
     p.ignore_checks = ignore_checks;
+    p.trig.db_flags = db_flags;
     match stmt {
         Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s)?,
         Statement::Insert(i) => insert::sqlite3_insert(&mut p, i)?,

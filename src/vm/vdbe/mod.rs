@@ -49,8 +49,10 @@ pub enum P4 {
     Table(Rc<Table>),
     /// `P4_INDEX`.
     Index(Rc<Index>),
-    /// `P4_SUBPROGRAM` (trigger programs).
-    SubProgram(Rc<Vdbe>),
+    /// `P4_SUBPROGRAM` (trigger programs): the index of the sub-program in
+    /// the top-level program's [`Vdbe::a_sub`] (the C code points at a
+    /// `SubProgram` linked into the top-level `Vdbe`).
+    SubProgram(usize),
     /// `P4_FUNCCTX`: the `sqlite3_context` of an `OP_Function` /
     /// `OP_PureFunc` (expressions/functions area): the function and the
     /// number of arguments of this call (`pCtx->argc`).
@@ -105,6 +107,25 @@ pub struct Vdbe {
     pub n_var: i32,
     /// `azVar` names for `?NNN`/`:name` parameters (`Parse.pVList`), by index-1.
     pub az_var: Vec<Option<String>>,
+    // -- triggers/foreign-keys area --
+    /// `pProgram` list (`sqlite3VdbeLinkSubProgram`): the trigger and
+    /// foreign-key action sub-programs, referenced by `P4::SubProgram`.
+    pub a_sub: Vec<SubProgram>,
+}
+
+/// A trigger sub-program (`struct SubProgram`, vdbeInt.h), run by
+/// `OP_Program` in its own frame of registers and cursors.
+#[derive(Debug, Clone, Default)]
+pub struct SubProgram {
+    /// `aOp[]`.
+    pub a_op: Vec<VdbeOp>,
+    /// `nMem`: registers used by the sub-program.
+    pub n_mem: i32,
+    /// `nCsr`: cursors used by the sub-program.
+    pub n_csr: i32,
+    /// `token`: identifies the trigger (or foreign-key action) the program
+    /// implements, for the recursive-trigger check of `OP_Program`.
+    pub token: usize,
 }
 
 /// `OPFLAG_NCHANGE`: `OP_Insert`/`OP_Delete` count the change.

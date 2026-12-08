@@ -96,7 +96,10 @@ pub fn sqlite3_expr_coll_seq(_p: &Parse, e: &Expr) -> Result<Option<CollSeq>> {
         if op == TK_REGISTER {
             op = p.op2;
         }
-        if (op == TK_AGG_COLUMN && p.y_tab.is_some()) || op == TK_COLUMN {
+        if (op == TK_AGG_COLUMN && p.y_tab.is_some())
+            || op == TK_COLUMN
+            || op == super::trigger::TK_TRIGGER
+        {
             if p.i_column >= 0
                 && let Some(t) = &p.y_tab
             {
@@ -965,7 +968,10 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
             TK_SELECT_COLUMN => {
                 return Err(Error::Unsupported("vm: subqueries"));
             }
-            TK_RAISE => return Err(Error::Unsupported("vm: RAISE (trigger programs)")),
+            TK_RAISE => return super::trigger::code_raise(p, x, target),
+            super::trigger::TK_TRIGGER => {
+                return Ok(super::trigger::code_trigger_column(p, x, target));
+            }
             _ => return Err(Error::Unsupported("vm: expression form not ported")),
         }
         p.release_temp_reg(reg_free1);

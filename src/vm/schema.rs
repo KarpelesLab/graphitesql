@@ -260,6 +260,10 @@ pub struct Table {
     /// INSERT package: the `zEName` of each CHECK constraint (its name, or
     /// the expression's source text), parallel to `checks`.
     pub check_names: Vec<String>,
+    // -- triggers/foreign-keys area (fkey.c) --
+    /// `pFKey`: the foreign keys of this (child) table, in `pFKey` list
+    /// order (the reverse of declaration order).
+    pub p_fkey: Vec<Rc<FKey>>,
 }
 
 impl Table {
@@ -552,6 +556,15 @@ pub struct VmSchema {
     // --- planner package ---
     /// The `sqlite_stat1` statistics are applied ([`VmSchema::with_stat1`]).
     pub stat1_loaded: bool,
+    // -- triggers/foreign-keys area (trigger.c) --
+    /// Every trigger of the schema on a modelled table, in `sqlite_schema`
+    /// order (`sqlite3TriggerList` walks it backwards: each trigger loaded
+    /// is prepended to `pTab->pTrigger`).
+    pub triggers: Vec<Rc<Trigger>>,
+    /// Lower-cased names of the parent tables of foreign keys declared on
+    /// tables this port does not model (`sqlite3FkReferences` would miss
+    /// them, so FK code generation declines for those parents).
+    pub fk_unmodelled_parents: Vec<String>,
     /// Subqueries area: the views of the schema (`TABTYP_VIEW` tables),
     /// whose names are also listed in `unported` so that statements other
     /// than SELECT keep refusing them.
@@ -612,6 +625,7 @@ fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
     let mut tables: Vec<Table> = Vec::new();
     let mut broken: Vec<String> = Vec::new();
     let mut views: Vec<VmView> = Vec::new();
+    let mut fk_unmodelled_parents: Vec<String> = Vec::new();
     for obj in schema.objects() {
         match obj.obj_type {
             ObjectType::Table => {
@@ -622,7 +636,10 @@ fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
                 if let Statement::CreateTable(ct) = &*stmt {
                     match start_table(ct, obj.rootpage) {
                         Some(t) => tables.push(t),
-                        None => broken.push(obj.name.to_ascii_lowercase()),
+                        None => {
+                            broken.push(obj.name.to_ascii_lowercase());
+                            fk_unmodelled_parents.extend(ast_fk_parents(ct));
+                        }
                     }
                 }
             }
@@ -659,8 +676,8 @@ fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
                     }
                 }
             }
-            // Triggers are not ported: statements touching the table refuse.
-            ObjectType::Trigger => broken.push(obj.tbl_name.to_ascii_lowercase()),
+            // Triggers/FK area: triggers are built once every table is.
+            ObjectType::Trigger => {}
             ObjectType::View => {
                 broken.push(obj.name.to_ascii_lowercase());
                 // Subqueries area: SELECT expands views.
@@ -677,10 +694,18 @@ fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
             }
         }
     }
+    // Triggers/FK area: the parents keyed by a child dropped here.
+    for t in &tables {
+        if broken.contains(&t.name.to_ascii_lowercase()) {
+            fk_unmodelled_parents.extend(t.p_fkey.iter().map(|k| k.z_to.to_ascii_lowercase()));
+        }
+    }
     tables.retain(|t| !broken.contains(&t.name.to_ascii_lowercase()));
     let has_stat = tables.iter().any(|t| {
         t.name.eq_ignore_ascii_case("sqlite_stat1") || t.name.eq_ignore_ascii_case("sqlite_stat4")
     });
+    // Triggers/FK area: the triggers of the modelled tables.
+    let triggers = build_triggers(schema, &tables);
     Ok(VmSchema {
         tables: tables.into_iter().map(Rc::new).collect(),
         schema_cookie: cookie,
@@ -688,6 +713,8 @@ fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
         has_stat,
         stat1_loaded: false,
         views,
+        triggers,
+        fk_unmodelled_parents,
     })
 }
 
@@ -737,6 +764,7 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
         checks: Vec::new(),
         has_fkeys: false,
         check_names: Vec::new(),
+        p_fkey: Vec::new(),
     };
     let mut pending: Vec<Pending> = Vec::new();
     for cd in &ct.columns {
@@ -800,7 +828,17 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
                     t.checks.push(e.clone());
                     t.check_names.push(label.clone().unwrap_or_default());
                 }
-                ColumnConstraint::References(_) => t.has_fkeys = true,
+                ColumnConstraint::References(fk) => {
+                    t.has_fkeys = true;
+                    // sqlite3CreateForeignKey: prepend to pFKey.
+                    // A column constraint keys on that column (`iFrom` is
+                    // `nCol-1`).
+                    let mut k = fkey_from_ast(fk, &t.name);
+                    if k.child_cols.is_empty() {
+                        k.child_cols.push(cd.name.clone());
+                    }
+                    t.p_fkey.insert(0, Rc::new(k));
+                }
                 ColumnConstraint::Generated { expr, stored } => {
                     // sqlite3AddGenerated: "error in generated column" after
                     // a DEFAULT, or on a PRIMARY KEY column.
@@ -830,7 +868,10 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
                 t.checks.push(e.clone());
                 t.check_names.push(label.clone().unwrap_or_default());
             }
-            TableConstraint::ForeignKey(_) => t.has_fkeys = true,
+            TableConstraint::ForeignKey(fk) => {
+                t.has_fkeys = true;
+                t.p_fkey.insert(0, Rc::new(fkey_from_ast(fk, &t.name)));
+            }
         }
     }
     // The `fg.sortFlags` of the INTEGER PRIMARY KEY term (`iPkSortOrder`).
@@ -1442,6 +1483,238 @@ impl VmSchema {
             has_stat: self.has_stat,
             stat1_loaded: true,
             views: self.views.clone(),
+            triggers: self.triggers.clone(),
+            fk_unmodelled_parents: self.fk_unmodelled_parents.clone(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Triggers/foreign-keys area: `Trigger`, `TriggerStep` and `FKey`.
+
+/// `TRIGGER_BEFORE`.
+pub const TRIGGER_BEFORE: u8 = 1;
+/// `TRIGGER_AFTER`.
+pub const TRIGGER_AFTER: u8 = 2;
+
+/// One statement of a trigger body (`struct TriggerStep`).
+#[derive(Debug, Clone)]
+pub struct TriggerStep {
+    /// The statement (`op`, `pSrc`, `pWhere`, `pExprList`, `pSelect`, …).
+    pub stmt: Statement,
+    /// `zSpan`: the statement's text, whitespace folded to spaces
+    /// (`triggerSpanDup`); empty when it could not be recovered.
+    pub z_span: String,
+}
+
+/// A trigger (`struct Trigger`).
+#[derive(Debug, Clone)]
+pub struct Trigger {
+    /// `zName` (`None` for the action of a foreign key).
+    pub z_name: Option<String>,
+    /// `table`: the table the trigger is attached to.
+    pub table: String,
+    /// `op`: one of `TK_INSERT`, `TK_UPDATE`, `TK_DELETE`
+    /// (`crate::vm::codegen::trigger`).
+    pub op: u8,
+    /// `tr_tm`: `TRIGGER_BEFORE` or `TRIGGER_AFTER` (INSTEAD OF triggers are
+    /// on views, which are not modelled).
+    pub tr_tm: u8,
+    /// `pWhen`.
+    pub p_when: Option<ast::Expr>,
+    /// `pColumns`: the `UPDATE OF` column list.
+    pub p_columns: Option<Vec<String>>,
+    /// `step_list`.
+    pub step_list: Vec<TriggerStep>,
+    /// The identity of the trigger (the C code compares `Trigger*`
+    /// pointers; also `SubProgram.token`).
+    pub token: usize,
+}
+
+/// `OE_Restrict`.
+pub const OE_RESTRICT: u8 = 7;
+/// `OE_SetNull`.
+pub const OE_SETNULL: u8 = 8;
+/// `OE_SetDflt`.
+pub const OE_SETDFLT: u8 = 9;
+/// `OE_Cascade`.
+pub const OE_CASCADE: u8 = 10;
+
+/// A foreign key (`struct FKey`), as declared on the child table.
+#[derive(Debug, Clone)]
+pub struct FKey {
+    /// `zTo`: the parent table.
+    pub z_to: String,
+    /// The child columns, as written (`aCol[].iFrom` is resolved against
+    /// the child table by the code generator).
+    pub child_cols: Vec<String>,
+    /// `aCol[].zCol`: the parent columns, as written (empty: the parent's
+    /// PRIMARY KEY).
+    pub parent_cols: Vec<String>,
+    /// `isDeferred`.
+    pub is_deferred: bool,
+    /// `aAction[0]` (ON DELETE) and `aAction[1]` (ON UPDATE): `OE_*`.
+    pub a_action: [u8; 2],
+    /// `pFrom->zName`: the child table.
+    pub z_from: String,
+}
+
+fn fk_action_code(a: ast::FkAction) -> u8 {
+    match a {
+        ast::FkAction::NoAction => OE_NONE,
+        ast::FkAction::Restrict => OE_RESTRICT,
+        ast::FkAction::Cascade => OE_CASCADE,
+        ast::FkAction::SetNull => OE_SETNULL,
+        ast::FkAction::SetDefault => OE_SETDFLT,
+    }
+}
+
+/// `sqlite3CreateForeignKey`.
+fn fkey_from_ast(fk: &ast::ForeignKey, z_from: &str) -> FKey {
+    FKey {
+        z_to: fk.ref_table.clone(),
+        child_cols: fk.columns.clone(),
+        parent_cols: fk.ref_columns.clone(),
+        is_deferred: fk.initially_deferred,
+        a_action: [fk_action_code(fk.on_delete), fk_action_code(fk.on_update)],
+        z_from: z_from.to_string(),
+    }
+}
+
+/// The statements of a trigger body, as `(start, end)` byte offsets into the
+/// `CREATE TRIGGER` text (the `scanpt` positions: from the first token of
+/// the step to the `;` that ends it).
+fn trigger_step_spans(sql: &str) -> Vec<(usize, usize)> {
+    use crate::sql::token::{Token, tokenize};
+    let Ok(toks) = tokenize(sql) else {
+        return Vec::new();
+    };
+    let is_kw = |t: &Token, k: &str| matches!(t, Token::Word(w) if w.eq_ignore_ascii_case(k));
+    let Some(begin) = toks.iter().position(|t| is_kw(&t.token, "begin")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut i = begin + 1;
+    while i < toks.len() {
+        if is_kw(&toks[i].token, "end")
+            && (i + 1 == toks.len() || matches!(toks[i + 1].token, Token::Semicolon))
+        {
+            break;
+        }
+        let start = toks[i].start;
+        let mut depth = 0i32;
+        while i < toks.len() {
+            match toks[i].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Semicolon if depth <= 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        let end = toks.get(i).map_or(sql.len(), |t| t.start);
+        out.push((start, end));
+        i += 1;
+    }
+    out
+}
+
+/// `triggerSpanDup`: the text of a step, trimmed, every whitespace
+/// character turned into a space.
+fn trigger_span_dup(z: &str) -> String {
+    let sp = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c');
+    z.trim_matches(sp)
+        .chars()
+        .map(|c| if sp(c) { ' ' } else { c })
+        .collect()
+}
+
+/// The `sqlite3FinishTrigger` half of loading the schema: every trigger on
+/// a modelled table.
+fn build_triggers(schema: &Schema, tables: &[Table]) -> Vec<Rc<Trigger>> {
+    use crate::vm::codegen::trigger::{TK_DELETE, TK_INSERT, TK_UPDATE};
+    let mut out: Vec<Rc<Trigger>> = Vec::new();
+    for obj in schema.objects() {
+        if obj.obj_type != ObjectType::Trigger {
+            continue;
+        }
+        let Some(sql) = &obj.sql else { continue };
+        let Ok(stmt) = schema.parse_sql(sql) else {
+            continue;
+        };
+        let Statement::CreateTrigger(ct) = &*stmt else {
+            continue;
+        };
+        if ct
+            .schema
+            .as_deref()
+            .is_some_and(|s| !s.eq_ignore_ascii_case("main"))
+            || !tables
+                .iter()
+                .any(|t| t.name.eq_ignore_ascii_case(&ct.table))
+        {
+            continue;
+        }
+        let tr_tm = match ct.timing {
+            ast::TriggerTiming::Before => TRIGGER_BEFORE,
+            ast::TriggerTiming::After => TRIGGER_AFTER,
+            ast::TriggerTiming::InsteadOf => continue,
+        };
+        let (op, p_columns) = match &ct.event {
+            ast::TriggerEvent::Insert => (TK_INSERT, None),
+            ast::TriggerEvent::Delete => (TK_DELETE, None),
+            ast::TriggerEvent::Update(cols) => (
+                TK_UPDATE,
+                if cols.is_empty() {
+                    None
+                } else {
+                    Some(cols.clone())
+                },
+            ),
+        };
+        let spans = trigger_step_spans(sql);
+        let step_list = ct
+            .body
+            .iter()
+            .enumerate()
+            .map(|(i, s)| TriggerStep {
+                stmt: s.clone(),
+                z_span: spans
+                    .get(i)
+                    .and_then(|&(a, b)| sql.get(a..b))
+                    .map(trigger_span_dup)
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let token = out.len() + 1;
+        out.push(Rc::new(Trigger {
+            z_name: Some(ct.name.clone()),
+            table: ct.table.clone(),
+            op,
+            tr_tm,
+            p_when: ct.when.clone(),
+            p_columns,
+            step_list,
+            token,
+        }));
+    }
+    out
+}
+
+/// The parent tables named by the foreign keys of `ct` (lower-cased).
+fn ast_fk_parents(ct: &ast::CreateTable) -> Vec<String> {
+    let mut out = Vec::new();
+    for cd in &ct.columns {
+        for c in &cd.constraints {
+            if let ColumnConstraint::References(fk) = c {
+                out.push(fk.ref_table.to_ascii_lowercase());
+            }
+        }
+    }
+    for c in &ct.constraints {
+        if let TableConstraint::ForeignKey(fk) = c {
+            out.push(fk.ref_table.to_ascii_lowercase());
+        }
+    }
+    out
 }

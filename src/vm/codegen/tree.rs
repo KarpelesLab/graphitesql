@@ -905,6 +905,10 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
             over,
             ..
         } => {
+            if name == "raise" {
+                // Triggers area: the parser's canonical form of RAISE(...).
+                return super::trigger::raise_from_ast(args, vars);
+            }
             // `idj LP STAR RP` and `idj LP RP` both have no argument list.
             let list = if *star || args.is_empty() {
                 None

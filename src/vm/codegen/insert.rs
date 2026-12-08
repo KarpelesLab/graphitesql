@@ -27,7 +27,7 @@ use super::expr::*;
 use super::generated::sqlite3_compute_generated_columns;
 use super::is_rowid_name;
 use super::resolve::{NC_IdxExpr, NC_IsCheck, NC_PartIdx, NameContext, sqlite3_resolve_expr_names};
-use super::returning::{Returning, code_returning_trigger};
+use super::returning::Returning;
 use super::tree::*;
 use super::upsert::{
     Upsert, sqlite3_upsert_analyze_target, sqlite3_upsert_do_update, sqlite3_upsert_next_is_ipk,
@@ -78,7 +78,6 @@ pub fn check_dml_table(tab: &Table) -> Result<()> {
     if !tab.has_rowid()
         || tab.tab_flags & (TF_STRICT | TF_AUTOINCREMENT | TF_HAS_GENERATED) != 0
         || !tab.checks.is_empty()
-        || tab.has_fkeys
         || tab
             .p_index
             .iter()
@@ -341,8 +340,6 @@ pub fn resolve_check_expr(p: &mut Parse, tab: &Rc<Table>, i: usize) -> Result<Ex
 /// `sqlite3GenerateConstraintChecks` (insert.c). See the C comment for the
 /// meaning of every argument; `pb_may_replace` receives `seenReplace`.
 ///
-/// The "replace triggers" recheck (`regTrigCnt`) only exists with DELETE
-/// triggers or foreign-key enforcement, neither of which reaches the VM.
 #[allow(clippy::too_many_arguments)]
 pub fn sqlite3_generate_constraint_checks_full(
     p: &mut Parse,
@@ -550,6 +547,47 @@ pub fn sqlite3_generate_constraint_checks_full(
         }
     }
 
+    // Triggers/FK area: the "replace triggers" recheck. A REPLACE conflict
+    // that deletes a row through DELETE triggers (recursive_triggers) or
+    // foreign-key actions may change the table behind the checks already
+    // done, so `reg_trig_cnt` counts those deletes and every uniqueness
+    // check is run again after them.
+    let mut p_trigger: Option<super::trigger::TriggerList> = None;
+    let mut reg_trig_cnt = 0;
+    let mut lbl_recheck_ok = 0;
+    let mut addr_recheck = 0;
+    let mut n_replace_trig = 0;
+    {
+        use super::trigger::{SQLITE_ForeignKeys, SQLITE_RecTriggers, TK_DELETE};
+        let flags = p.trig.db_flags;
+        if flags & (SQLITE_RecTriggers | SQLITE_ForeignKeys) != 0 {
+            let fk = super::fkey::sqlite3_fk_required(p, tab, None, false)? != 0;
+            let mut need = if flags & SQLITE_RecTriggers != 0 {
+                p_trigger = super::trigger::sqlite3_triggers_exist(p, tab, TK_DELETE, None).0;
+                p_trigger.is_some() || fk
+            } else {
+                fk
+            };
+            // Only a possible ON CONFLICT REPLACE deletion matters.
+            if need
+                && override_error != OE_REPLACE
+                && (override_error != OE_DEFAULT
+                    || ((!pk_chng || pk_pos.is_some() || tab.key_conf != OE_REPLACE)
+                        && !tab.p_index.iter().any(|i| i.on_error == OE_REPLACE)))
+            {
+                need = false;
+            }
+            if need {
+                p.n_mem += 1;
+                reg_trig_cnt = p.n_mem;
+                p.v.add_op2(OP_Integer, 0, reg_trig_cnt);
+                p.v.comment("trigger count");
+                lbl_recheck_ok = p.make_label();
+                addr_recheck = lbl_recheck_ok;
+            }
+        }
+    }
+
     // If the rowid is changing, make sure the new rowid does not already
     // exist in the table.
     if pk_chng && pk_pos.is_none() {
@@ -597,13 +635,33 @@ pub fn sqlite3_generate_constraint_checks_full(
         match on_error {
             OE_ROLLBACK | OE_ABORT | OE_FAIL => sqlite3_rowid_constraint(p, on_error, tab),
             OE_REPLACE => {
-                // No replace triggers: let the coming OP_Insert overwrite the
-                // row; the OP_Delete only fires the pre-update hook.
-                p.v.add_op2(OP_Delete, i_data_cur, OPFLAG_ISNOOP as i32);
-                p.v.append_p4(P4::Table(tab.clone()));
-                if !tab.p_index.is_empty() {
+                if reg_trig_cnt != 0 {
+                    // Delete the row through its triggers / FK actions.
                     p.multi_write();
-                    sqlite3_generate_row_index_delete(p, tab, i_data_cur, i_idx_cur, None, -1)?;
+                    sqlite3_generate_row_delete(
+                        p,
+                        tab,
+                        p_trigger.as_ref(),
+                        i_data_cur,
+                        i_idx_cur,
+                        reg_new_data,
+                        1,
+                        false,
+                        OE_REPLACE,
+                        ONEPASS_SINGLE,
+                        -1,
+                    )?;
+                    p.v.add_op2(OP_AddImm, reg_trig_cnt, 1);
+                    n_replace_trig += 1;
+                } else {
+                    // Let the coming OP_Insert overwrite the row; the
+                    // OP_Delete only fires the pre-update hook.
+                    p.v.add_op2(OP_Delete, i_data_cur, OPFLAG_ISNOOP as i32);
+                    p.v.append_p4(P4::Table(tab.clone()));
+                    if !tab.p_index.is_empty() {
+                        p.multi_write();
+                        sqlite3_generate_row_index_delete(p, tab, i_data_cur, i_idx_cur, None, -1)?;
+                    }
                 }
                 seen_replace = true;
             }
@@ -714,7 +772,7 @@ pub fn sqlite3_generate_constraint_checks_full(
         }
 
         // Check to see if the new index entry will be unique.
-        p.v.add_op4_int(
+        let addr_conflict_ck = p.v.add_op4_int(
             OP_NoConflict,
             i_this_cur,
             addr_unique_ok,
@@ -786,6 +844,8 @@ pub fn sqlite3_generate_constraint_checks_full(
             }
         }
 
+        let n_conflict_ck = p.v.current_addr() - addr_conflict_ck;
+
         // Generate code that executes if the new index entry is not unique.
         match on_error {
             OE_ROLLBACK | OE_ABORT | OE_FAIL => sqlite3_unique_constraint(p, on_error, tab, &idx),
@@ -797,15 +857,23 @@ pub fn sqlite3_generate_constraint_checks_full(
                 p.v.goto(ignore_dest);
             }
             _ => {
+                if reg_trig_cnt != 0 {
+                    p.multi_write();
+                    n_replace_trig += 1;
+                }
+                if p_trigger.is_some() && is_update {
+                    p.v.add_op1(OP_CursorLock, i_data_cur);
+                }
                 sqlite3_generate_row_delete(
                     p,
                     tab,
-                    false,
+                    p_trigger.as_ref(),
                     i_data_cur,
                     i_idx_cur,
                     reg_r,
                     n_pk_field,
                     false,
+                    OE_REPLACE,
                     if pk_pos == Some(ix) {
                         ONEPASS_SINGLE
                     } else {
@@ -813,8 +881,41 @@ pub fn sqlite3_generate_constraint_checks_full(
                     },
                     i_this_cur,
                 )?;
+                if p_trigger.is_some() && is_update {
+                    p.v.add_op1(OP_CursorUnlock, i_data_cur);
+                }
                 seen_replace = true;
             }
+        }
+        if reg_trig_cnt != 0 {
+            p.v.add_op2(OP_AddImm, reg_trig_cnt, 1);
+            let addr_bypass = p.v.add_op0(OP_Goto);
+            p.v.comment("bypass recheck");
+            // Run after all constraint checks, if and only if one or more
+            // replace triggers fired.
+            p.resolve_label(lbl_recheck_ok);
+            lbl_recheck_ok = p.make_label();
+            if idx.p_part_idx_where.is_some() {
+                // Bypass the recheck if this partial index does not hold
+                // the row.
+                p.v.add_op2(OP_IsNull, reg_idx - 1, lbl_recheck_ok);
+            }
+            // Copy the conflict check, jumping to the next recheck instead.
+            for k in 0..n_conflict_ck {
+                let x = p.v.a_op[(addr_conflict_ck + k) as usize].clone();
+                if x.opcode != OP_IdxRowid || is_update {
+                    let p2 = if OPCODE_PROPERTY[x.opcode as usize] & OPFLG_JUMP != 0 {
+                        lbl_recheck_ok
+                    } else {
+                        x.p2
+                    };
+                    p.v.add_op4(x.opcode, x.p1, p2, x.p3, x.p4.clone());
+                    p.v.change_p5(x.p5);
+                }
+            }
+            // If the retest fails, abort.
+            sqlite3_unique_constraint(p, OE_ABORT, tab, &idx);
+            p.v.jump_here(addr_bypass);
         }
         p.resolve_label(addr_unique_ok);
         if reg_r != reg_idx {
@@ -835,6 +936,24 @@ pub fn sqlite3_generate_constraint_checks_full(
         p.v.goto(ipk_top);
         p.v.comment("Do IPK REPLACE");
         p.v.jump_here(ipk_bottom);
+    }
+
+    // Recheck all uniqueness constraints after replace triggers have run.
+    if n_replace_trig != 0 {
+        p.v.add_op2(OP_IfNot, reg_trig_cnt, lbl_recheck_ok);
+        if pk_pos.is_none() {
+            if is_update {
+                p.v.add_op3(OP_Eq, reg_new_data, addr_recheck, reg_old_data);
+                p.v.change_p5(SQLITE_NOTNULL as u16);
+            }
+            p.v.add_op3(OP_NotExists, i_data_cur, addr_recheck, reg_new_data);
+            sqlite3_rowid_constraint(p, OE_ABORT, tab);
+        } else {
+            p.v.goto(addr_recheck);
+        }
+    }
+    if reg_trig_cnt != 0 {
+        p.resolve_label(lbl_recheck_ok);
     }
 
     // Generate the table record.
@@ -1133,15 +1252,19 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         super::returning::sqlite3_add_returning(p, &s.returning)?;
     }
 
+    // (triggers area: a trigger sub-parse codes several statements)
+    let n_tab0 = p.n_tab;
     let src = sqlite3_src_list_single_dml(p, &s.table, s.schema.as_deref(), None, None)?;
     // sqlite3SrcListLookup allocates no cursor for INSERT; undo it.
-    p.n_tab = 0;
+    p.n_tab = n_tab0;
     let mut tab_list = src;
     let tab = tab_list.a[0].p_tab.clone().expect("table");
     check_insert_table(&tab)?;
     let without_rowid = !tab.has_rowid();
-    // sqlite3TriggersExist: only the RETURNING trigger can exist here.
-    let has_trigger = p.ins.p_returning.is_some();
+    // Triggers area: sqlite3TriggersExist (the RETURNING trigger included).
+    let (p_trigger, tmask) =
+        super::trigger::sqlite3_triggers_exist(p, &tab, super::trigger::TK_INSERT, None);
+    let has_trigger = p_trigger.is_some();
     p.v.b_is_reader = false;
     let has_select = !matches!(data, InsertData::List(_));
     p.begin_write_operation(has_select || has_trigger, 0);
@@ -1444,6 +1567,47 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
     }
 
     let end_of_loop = p.make_label();
+    // Triggers area: run the BEFORE triggers.
+    if tmask & TRIGGER_BEFORE != 0 {
+        let reg_cols = p.get_temp_range(tab.n_col() + 1);
+        // The NEW.* row; a NULL INTEGER PRIMARY KEY is -1 here.
+        if ipk_column < 0 {
+            p.v.add_op2(OP_Integer, -1, reg_cols);
+        } else {
+            if use_temp_table {
+                p.v.add_op3(OP_Column, src_tab, ipk_column, reg_cols);
+            } else {
+                let InsertData::List(Some(list)) = &data else {
+                    unreachable!("values list")
+                };
+                let ipk = list[ipk_column as usize].clone();
+                sqlite3_expr_code(p, &ipk, reg_cols)?;
+            }
+            let addr1 = p.v.add_op1(OP_NotNull, reg_cols);
+            p.v.add_op2(OP_Integer, -1, reg_cols);
+            p.v.jump_here(addr1);
+            p.v.add_op1(OP_MustBeInt, reg_cols);
+            p.may_abort();
+        }
+        p.v.add_op3(OP_Copy, reg_rowid + 1, reg_cols + 1, tab.n_nv_col() - 1);
+        // The generated columns of the NEW.* row.
+        if tab.tab_flags & TF_HAS_GENERATED != 0 {
+            sqlite3_compute_generated_columns(p, reg_cols + 1, &tab)?;
+        }
+        sqlite3_table_affinity(p, &tab, reg_cols + 1);
+        super::trigger::sqlite3_code_row_trigger(
+            p,
+            p_trigger.as_ref().expect("triggers"),
+            super::trigger::TK_INSERT,
+            None,
+            TRIGGER_BEFORE,
+            &tab,
+            reg_cols - tab.n_col() - 1,
+            on_error,
+            end_of_loop,
+        )?;
+        p.release_temp_range(reg_cols, tab.n_col() + 1);
+    }
     // Compute the new rowid.
     let mut append_flag = false;
     if ipk_column >= 0 {
@@ -1505,8 +1669,10 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             Some(&mut upserts)
         },
     )?;
-    // No trigger sub-programs exist, so the seek result is always usable.
-    let b_use_seek = true;
+    // Triggers/FK area: the foreign-key checks; the seek result is unusable
+    // after a REPLACE when sub-programs (which may move cursors) exist.
+    super::fkey::sqlite3_fk_check(p, &tab, 0, reg_ins, None, false)?;
+    let b_use_seek = !is_replace || !super::trigger::sqlite3_vdbe_has_sub_program(p);
     sqlite3_complete_insertion(
         p,
         &tab,
@@ -1519,9 +1685,19 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         b_use_seek,
     );
 
-    // AFTER triggers: the RETURNING trigger.
-    if has_trigger {
-        code_returning_trigger(p, &tab, reg_data - 2 - tab.n_col(), true)?;
+    // Triggers area: the AFTER triggers (the RETURNING trigger included).
+    if let Some(list) = &p_trigger {
+        super::trigger::sqlite3_code_row_trigger(
+            p,
+            list,
+            super::trigger::TK_INSERT,
+            None,
+            TRIGGER_AFTER,
+            &tab,
+            reg_data - 2 - tab.n_col(),
+            on_error,
+            end_of_loop,
+        )?;
     }
 
     // The bottom of the insertion loop.
@@ -1758,6 +1934,10 @@ fn xfer_optimization(
         }
     }
     if !dest.checks.is_empty() && !xfer_compatible_check(dest, &src) {
+        return Ok(false);
+    }
+    // Triggers/FK area: no transfer while foreign key processing is needed.
+    if super::fkey::sqlite3_fk_required(p, dest, None, false)? != 0 {
         return Ok(false);
     }
     let needs_empty_dest = (dest.i_pkey < 0 && !dest.p_index.is_empty())

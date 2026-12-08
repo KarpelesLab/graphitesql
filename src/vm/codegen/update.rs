@@ -13,7 +13,7 @@
 //!
 //! Not ported yet (`Unsupported`): `UPDATE … FROM` (`updateFromSelect`,
 //! needs sqlite3Select into an ephemeral table), `SET (a, b) = (SELECT …)`,
-//! `WITH`, triggers other than RETURNING, foreign keys, views.
+//! `WITH`, views.
 
 use super::Parse;
 use super::autoinc::sqlite3_autoincrement_end;
@@ -51,9 +51,6 @@ fn on_conflict_code(oc: ast::OnConflict) -> u8 {
 
 /// The table shapes UPDATE handles.
 fn check_update_table(tab: &Table) -> Result<()> {
-    if tab.has_fkeys {
-        return Err(Error::Unsupported("vm: UPDATE table shape not ported"));
-    }
     if tab.name.len() >= 7 && tab.name[..7].eq_ignore_ascii_case("sqlite_") {
         return Err(Error::Unsupported("vm: DML on internal tables"));
     }
@@ -161,6 +158,8 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         Some(w) => Some(expr_from_ast(w, &mut p.vars)?),
         None => None,
     };
+    // (triggers area: a trigger sub-parse codes several statements)
+    let n_tab0 = p.n_tab;
     let src = sqlite3_src_list_single(
         p,
         &s.table,
@@ -168,16 +167,13 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         s.alias.as_deref(),
         s.index_hint.as_ref(),
     )?;
-    p.n_tab = 0;
+    p.n_tab = n_tab0;
     sqlite3_update_impl(p, src, changes, p_where, on_error, None)
 }
 
 /// `sqlite3Update` (update.c). `p_upsert` is the ON CONFLICT clause whose
 /// `DO UPDATE` is being coded (`sqlite3UpsertDoUpdate`): the cursors are
 /// already open and positioned on the conflicting row.
-///
-/// The only trigger that can exist is the RETURNING one (an AFTER
-/// trigger); foreign keys keep the statement on the legacy engine.
 pub fn sqlite3_update_impl(
     p: &mut Parse,
     mut src: SrcList,
@@ -197,10 +193,16 @@ pub fn sqlite3_update_impl(
         return Err(Error::Unsupported("vm: UPDATE of a WITHOUT ROWID table"));
     }
     p.v.b_is_reader = false;
-    // sqlite3TriggersExist: the RETURNING trigger (also for an UPSERT's DO
-    // UPDATE), an AFTER trigger.
-    let p_trigger = p.ins.p_returning.is_some();
-    let tmask_before = false;
+    // Triggers/FK area: sqlite3TriggersExist (the RETURNING trigger
+    // included, also for an UPSERT's DO UPDATE). `change_names` is the
+    // pChanges column list checkColumnOverlap compares.
+    let change_names: Vec<String> = changes.iter().map(|c| c.0.clone()).collect();
+    let (p_trigger, tmask) = super::trigger::sqlite3_triggers_exist(
+        p,
+        &tab,
+        super::trigger::TK_UPDATE,
+        Some(&change_names),
+    );
 
     // Allocate cursors for the table and for all indices.
     let i_base_cur = p.n_tab;
@@ -305,13 +307,19 @@ pub fn sqlite3_update_impl(
     // The SET expressions are not used inside the WHERE loop.
     src.a[0].col_used = 0;
 
+    // Triggers/FK area: sqlite3FkRequired.
+    let has_fk = super::fkey::sqlite3_fk_required(p, &tab, Some(&a_x_ref), chng_key)?;
+
     // Registers for the indexes that change.
     let mut b_replace = on_error == OE_REPLACE;
     let mut a_reg_idx: Vec<i32> = Vec::with_capacity(n_idx + 1);
     for (n, idx) in tab.p_index.iter().enumerate() {
         let mut reg = 0;
         let is_pk = pk.as_ref().is_some_and(|k| Rc::ptr_eq(k, idx));
-        if chng_key || is_pk || index_where_clause_might_change(p, &tab, idx, &a_x_ref, chng_rowid)?
+        if chng_key
+            || has_fk > 1
+            || is_pk
+            || index_where_clause_might_change(p, &tab, idx, &a_x_ref, chng_rowid)?
         {
             p.n_mem += 1;
             reg = p.n_mem;
@@ -341,7 +349,7 @@ pub fn sqlite3_update_impl(
         a_to_open.iter_mut().for_each(|x| *x = true);
     }
 
-    p.begin_write_operation(p_trigger, 0);
+    p.begin_write_operation(p_trigger.is_some() || has_fk != 0, 0);
 
     // Allocate the required registers. regRowSet and aRegIdx[nAllIdx] share
     // a register until the two-pass algorithm needs its own.
@@ -350,11 +358,11 @@ pub fn sqlite3_update_impl(
     let reg_old_rowid = p.n_mem;
     let mut reg_new_rowid = reg_old_rowid;
     let mut reg_old = 0;
-    if chng_pk || p_trigger {
+    if chng_pk || p_trigger.is_some() || has_fk != 0 {
         reg_old = p.n_mem + 1;
         p.n_mem += n_col as i32;
     }
-    if chng_key || p_trigger {
+    if chng_key || p_trigger.is_some() || has_fk != 0 {
         p.n_mem += 1;
         reg_new_rowid = p.n_mem;
     }
@@ -422,7 +430,8 @@ pub fn sqlite3_update_impl(
         // Begin the database scan. A multi-row one-pass strategy is not
         // considered when something might disrupt the scan cursor.
         let mut flags = WHERE_ONEPASS_DESIRED;
-        if !p_trigger
+        if p_trigger.is_none()
+            && has_fk == 0
             && !chng_key
             && !b_replace
             && !p_where.as_ref().is_some_and(|w| w.has(EP_Subquery))
@@ -547,14 +556,29 @@ pub fn sqlite3_update_impl(
         p.may_abort();
     }
 
-    // The old content of the row, when the PRIMARY KEY changes or a trigger
-    // reads OLD.*. The RETURNING trigger of an UPSERT is an INSERT
-    // trigger: sqlite3TriggerColmask finds no OLD.* columns for it.
-    if chng_pk || p_trigger {
-        let all_old = p_trigger && p_upsert.is_none();
+    // The old content of the row, when the PRIMARY KEY changes, a trigger
+    // reads OLD.* or the foreign keys need it.
+    if chng_pk || has_fk != 0 || p_trigger.is_some() {
+        let mut oldmask = if has_fk != 0 {
+            super::fkey::sqlite3_fk_oldmask(p, &tab)?
+        } else {
+            0
+        };
+        oldmask |= super::trigger::sqlite3_trigger_colmask(
+            p,
+            p_trigger.as_ref(),
+            Some(&change_names),
+            false,
+            TRIGGER_BEFORE | TRIGGER_AFTER,
+            &tab,
+            on_error,
+        )?;
         for i in 0..n_col {
             let k = tab.column_to_storage(i as i16) as i32 + reg_old;
-            if all_old || tab.a_col[i].col_flags & COLFLAG_PRIMKEY != 0 {
+            if oldmask == 0xffff_ffff
+                || (i < 32 && oldmask & (1u32 << i) != 0)
+                || tab.a_col[i].col_flags & COLFLAG_PRIMKEY != 0
+            {
                 sqlite3_expr_code_get_column_of_table(p, &tab, i_data_cur, i as i32, k)?;
             } else {
                 p.v.add_op2(OP_Null, 0, k);
@@ -565,7 +589,28 @@ pub fn sqlite3_update_impl(
         }
     }
 
-    // The new row's content.
+    // The new row's content. With BEFORE triggers, unchanged columns not
+    // read through NEW.* are left NULL (they are reloaded after the
+    // triggers).
+    let mut newmask = super::trigger::sqlite3_trigger_colmask(
+        p,
+        p_trigger.as_ref(),
+        Some(&change_names),
+        true,
+        TRIGGER_BEFORE,
+        &tab,
+        on_error,
+    )?;
+    if newmask != 0 && tab.tab_flags & TF_HAS_GENERATED != 0 {
+        // A BEFORE trigger reading a generated column through new.* may
+        // need any column.
+        for (i, col) in tab.a_col.iter().enumerate() {
+            if col.col_flags & COLFLAG_GENERATED != 0 && newmask & (1u32 << i.min(31)) != 0 {
+                newmask = 0xffff_ffff;
+                break;
+            }
+        }
+    }
     let mut k = reg_new;
     for i in 0..n_col {
         let col_flags = tab.a_col[i].col_flags;
@@ -580,17 +625,55 @@ pub fn sqlite3_update_impl(
             if j >= 0 {
                 let e = changes[j as usize].1.clone();
                 sqlite3_expr_code(p, &e, k)?;
-            } else {
-                // No BEFORE trigger: always load the unchanged column.
-                debug_assert!(!tmask_before);
+            } else if tmask & TRIGGER_BEFORE == 0 || i > 31 || newmask & (1u32 << i) != 0 {
                 sqlite3_expr_code_get_column_of_table(p, &tab, i_data_cur, i as i32, k)?;
                 b_finish_seek = false;
+            } else {
+                p.v.add_op2(OP_Null, 0, k);
             }
         }
         k += 1;
     }
     if tab.tab_flags & TF_HAS_GENERATED != 0 {
         sqlite3_compute_generated_columns(p, reg_new, &tab)?;
+    }
+
+    // Triggers area: fire the BEFORE UPDATE triggers.
+    if tmask & TRIGGER_BEFORE != 0 {
+        sqlite3_table_affinity(p, &tab, reg_new);
+        super::trigger::sqlite3_code_row_trigger(
+            p,
+            p_trigger.as_ref().expect("triggers"),
+            super::trigger::TK_UPDATE,
+            Some(&change_names),
+            TRIGGER_BEFORE,
+            &tab,
+            reg_old_rowid,
+            on_error,
+            label_continue,
+        )?;
+        // The trigger may have deleted the row: go to the next one.
+        if pk.is_some() {
+            p.v.add_op4_int(OP_NotFound, i_data_cur, label_continue, reg_key, n_key);
+        } else {
+            p.v.add_op3(OP_NotExists, i_data_cur, label_continue, reg_old_rowid);
+        }
+        // Or modified it: reload the columns the UPDATE does not set.
+        let mut k = reg_new;
+        for i in 0..n_col {
+            let col_flags = tab.a_col[i].col_flags;
+            if col_flags & COLFLAG_GENERATED != 0 {
+                if col_flags & COLFLAG_VIRTUAL != 0 {
+                    k -= 1;
+                }
+            } else if a_x_ref[i] < 0 && i as i16 != tab.i_pkey {
+                sqlite3_expr_code_get_column_of_table(p, &tab, i_data_cur, i as i32, k)?;
+            }
+            k += 1;
+        }
+        if tab.tab_flags & TF_HAS_GENERATED != 0 {
+            sqlite3_compute_generated_columns(p, reg_new, &tab)?;
+        }
     }
 
     // Constraint checks.
@@ -619,6 +702,11 @@ pub fn sqlite3_update_impl(
         }
     }
 
+    // Triggers/FK area: the foreign-key checks of the old row.
+    if has_fk != 0 {
+        super::fkey::sqlite3_fk_check(p, &tab, reg_old_rowid, 0, Some(&a_x_ref), chng_key)?;
+    }
+
     // Delete the index entries of the current record.
     sqlite3_generate_row_index_delete(p, &tab, i_data_cur, i_idx_cur, Some(&a_reg_idx), -1)?;
     if b_finish_seek {
@@ -629,13 +717,23 @@ pub fn sqlite3_update_impl(
     p.v.add_op3(
         OP_Delete,
         i_data_cur,
-        (OPFLAG_ISUPDATE | if chng_key { 0 } else { OPFLAG_ISNOOP }) as i32,
+        (OPFLAG_ISUPDATE
+            | if has_fk > 1 || chng_key {
+                0
+            } else {
+                OPFLAG_ISNOOP
+            }) as i32,
         reg_new_rowid,
     );
     if e_one_pass == ONEPASS_MULTI {
         p.v.change_p5(OPFLAG_SAVEPOSITION);
     }
     p.v.append_p4(P4::Table(tab.clone()));
+
+    // Triggers/FK area: the foreign-key checks of the new row.
+    if has_fk != 0 {
+        super::fkey::sqlite3_fk_check(p, &tab, 0, reg_new_rowid, Some(&a_x_ref), chng_key)?;
+    }
 
     // Insert the new index entries and the new record.
     let update_flags = OPFLAG_ISUPDATE
@@ -656,9 +754,30 @@ pub fn sqlite3_update_impl(
         false,
     );
 
-    // AFTER triggers: the RETURNING trigger.
-    if p_trigger {
-        super::returning::code_returning_trigger(p, &tab, reg_old_rowid, true)?;
+    // Triggers/FK area: the ON UPDATE actions of the keys referring to the
+    // row, then the AFTER triggers (the RETURNING trigger included).
+    if has_fk != 0 {
+        super::fkey::sqlite3_fk_actions(
+            p,
+            &tab,
+            Some(&change_names),
+            reg_old_rowid,
+            Some(&a_x_ref),
+            chng_key,
+        )?;
+    }
+    if let Some(list) = &p_trigger {
+        super::trigger::sqlite3_code_row_trigger(
+            p,
+            list,
+            super::trigger::TK_UPDATE,
+            Some(&change_names),
+            TRIGGER_AFTER,
+            &tab,
+            reg_old_rowid,
+            on_error,
+            label_continue,
+        )?;
     }
 
     // Repeat with the next record to update.

@@ -146,6 +146,8 @@ pub struct VdbeExec<'v> {
     // --- aggregates area (exec_agg) ---
     /// Aggregate contexts (`MEM_Agg`) by accumulator register.
     pub(crate) agg_ctx: BTreeMap<usize, super::exec_agg::AggCtx>,
+    /// Triggers/FK area: sub-program frames and FK counters (`exec_program`).
+    pub prog: program::ProgramState,
 }
 
 /// `p->apCsr[i]`, borrowing only the cursor array.
@@ -336,6 +338,7 @@ impl<'v> VdbeExec<'v> {
             unpacked: Vec::new(),
             rng: 0x2545_f491_4f6c_dd1d,
             agg_ctx: BTreeMap::new(),
+            prog: program::ProgramState::default(),
         }
     }
 
@@ -386,7 +389,7 @@ impl<'v> VdbeExec<'v> {
                 c.bt.save_position(pg)?;
             }
         }
-        Ok(())
+        self.save_frame_cursors(pg, root)
     }
 
     fn next_random(&mut self) -> i64 {
@@ -436,7 +439,7 @@ impl<'v> VdbeExec<'v> {
 
     #[allow(clippy::cognitive_complexity)]
     fn exec(&mut self, env: &mut VdbeEnv) -> Result<StepResult> {
-        let a_op: &'v [VdbeOp] = &self.p.a_op;
+        let mut a_op: &'v [VdbeOp] = self.cur_ops();
         loop {
             let pc = self.pc as usize;
             let op = a_op
@@ -485,6 +488,10 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Halt => {
+                    if self.op_halt_program(op, env)? {
+                        a_op = self.cur_ops();
+                        continue;
+                    }
                     if op.p1 != 0 {
                         return Err(self.halt_error(op));
                     }
@@ -589,17 +596,9 @@ impl<'v> VdbeExec<'v> {
                         ));
                     }
                 }
-                OP_FkCounter => {
-                    if op.p1 != 0 {
-                        return Err(Error::Unsupported("vm: deferred foreign keys"));
-                    }
-                    self.n_fk_constraint += op.p2 as i64;
-                }
+                OP_FkCounter => self.op_fk_counter(op),
                 OP_FkIfZero => {
-                    if op.p1 != 0 {
-                        return Err(Error::Unsupported("vm: deferred foreign keys"));
-                    }
-                    if self.n_fk_constraint == 0 {
+                    if self.op_fk_if_zero(op) {
                         self.pc = op.p2;
                     }
                 }
@@ -1141,6 +1140,7 @@ impl<'v> VdbeExec<'v> {
                 OP_Insert => self.op_insert(op, env)?,
                 OP_Delete => self.op_delete(op, env)?,
                 OP_ResetCount => {
+                    self.reset_count_program();
                     self.reset_changes = Some(self.n_change);
                     self.n_change = 0;
                 }
@@ -1568,9 +1568,12 @@ impl<'v> VdbeExec<'v> {
                 OP_OpenDup => return Err(Error::Unsupported("vm: opcode OpenDup")),
                 OP_RowCell => return Err(Error::Unsupported("vm: opcode RowCell")),
                 OP_IFindKey => return Err(Error::Unsupported("vm: opcode IFindKey")),
-                OP_Program | OP_Param => {
-                    return Err(Error::Unsupported("vm: opcode Program (triggers)"));
+                OP_Program => {
+                    if self.op_program(op, pc as i32, env)? {
+                        a_op = self.cur_ops();
+                    }
                 }
+                OP_Param => self.op_param(op)?,
                 _ => {
                     return Err(Error::Unsupported("vm: opcode not implemented"));
                 }
@@ -2419,3 +2422,6 @@ fn log_est(mut x: u64) -> i16 {
 #[cfg(test)]
 #[path = "exec_tests.rs"]
 mod tests;
+
+#[path = "exec_program.rs"]
+mod program;
