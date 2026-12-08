@@ -17,6 +17,57 @@ use super::page::{PageType, payload_split};
 use crate::error::{Error, Result};
 use crate::util::varint;
 
+/// The bytes of one cell moved by a rebalance: either borrowed from the page
+/// it was read from (a shared, reference-counted page buffer plus a range —
+/// no copy) or an owned buffer (a cell being inserted).
+#[derive(Clone, Debug)]
+pub(crate) enum CellBytes {
+    /// A freshly built cell.
+    Owned(alloc::vec::Vec<u8>),
+    /// `data[start..start + len]` of a page buffer.
+    Page {
+        data: alloc::rc::Rc<alloc::vec::Vec<u8>>,
+        start: usize,
+        len: usize,
+    },
+}
+
+impl CellBytes {
+    /// An empty owned cell (a placeholder key).
+    pub(crate) fn empty() -> CellBytes {
+        CellBytes::Owned(alloc::vec::Vec::new())
+    }
+
+    /// The bytes `range` of `page` (which must be in bounds).
+    pub(crate) fn of_page(page: &super::page::BtreePage, bytes: &[u8]) -> CellBytes {
+        let data = page.data_rc();
+        let start = bytes.as_ptr() as usize - data.as_ptr() as usize;
+        debug_assert!(start + bytes.len() <= data.len());
+        CellBytes::Page {
+            data: alloc::rc::Rc::clone(data),
+            start,
+            len: bytes.len(),
+        }
+    }
+}
+
+impl core::ops::Deref for CellBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            CellBytes::Owned(v) => v,
+            CellBytes::Page { data, start, len } => &data[*start..*start + *len],
+        }
+    }
+}
+
+impl From<alloc::vec::Vec<u8>> for CellBytes {
+    fn from(v: alloc::vec::Vec<u8>) -> CellBytes {
+        CellBytes::Owned(v)
+    }
+}
+
 #[inline]
 fn get2(d: &[u8], at: usize) -> usize {
     ((d[at] as usize) << 8) | d[at + 1] as usize

@@ -14,7 +14,7 @@
 //! the parent and growing a new root when the root itself splits. Index-tree
 //! maintenance is handled in Phase 7.
 
-use super::cellops;
+use super::cellops::{self, CellBytes};
 use super::page::{BtreePage, PageType, payload_split};
 use crate::error::{Error, Result};
 use crate::pager::{PageSource, WritePager};
@@ -23,7 +23,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 /// A leaf cell in logical form: its rowid and its raw on-page bytes.
-type LeafCell = (i64, Vec<u8>);
+type LeafCell = (i64, CellBytes);
 
 /// An interior-table cell in logical form: a left-child page and its separator
 /// rowid.
@@ -370,7 +370,13 @@ fn balance_quick(wp: &mut WritePager, slot: &LeafSlot, cell: &[u8]) -> Result<bo
     }
     let page_size = usable + wp.header().reserved_space as usize;
     let new_page = wp.allocate_page()?;
-    let buf = serialize_leaf(page_size, usable, 0, &[(0, cell.to_vec())], None)?;
+    let buf = serialize_leaf(
+        page_size,
+        usable,
+        0,
+        &[(0, CellBytes::Owned(cell.to_vec()))],
+        None,
+    )?;
     wp.write_page(new_page, buf)?;
     let d = wp.page_mut(parent)?;
     let pn = cellops::num_cells(d, 0);
@@ -733,8 +739,8 @@ fn insert_rec(
         PageType::LeafTable => {
             let mut cells = read_leaf_cells(&bt, usable)?;
             match cells.binary_search_by(|(r, _)| r.cmp(&rowid)) {
-                Ok(pos) => cells[pos] = (rowid, cell), // replace existing rowid
-                Err(pos) => cells.insert(pos, (rowid, cell)),
+                Ok(pos) => cells[pos] = (rowid, cell.into()), // replace existing rowid
+                Err(pos) => cells.insert(pos, (rowid, cell.into())),
             }
             if leaf_fits(&cells, body, usable) {
                 let header_prefix = page_one_prefix(page_no, &bt);
@@ -750,6 +756,30 @@ fn insert_rec(
         }
         PageType::InteriorTable => {
             let n = bt.num_cells();
+            // Descend at the first divider whose key >= rowid, else the right
+            // child (binary search; the page is only materialized when the
+            // child reports a change).
+            let (mut lo, mut hi) = (0usize, n);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let d = match bt.table_key(mid) {
+                    Some(k) => k,
+                    None => bt.table_interior_key(mid)?,
+                };
+                if d < rowid {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let p = lo;
+            let child = bt.child_pointer(p)?;
+            drop(bt);
+            let up = insert_rec(wp, child, rowid, cell, depth + 1)?;
+            if let Up::Fit = up {
+                return Ok(Up::Fit); // this page is unchanged
+            }
+            let bt = BtreePage::parse(wp.page(page_no)?)?;
             let mut children: Vec<u32> = Vec::with_capacity(n + 1);
             let mut dividers: Vec<i64> = Vec::with_capacity(n);
             for i in 0..n {
@@ -760,17 +790,8 @@ fn insert_rec(
             let prefix = page_one_prefix(page_no, &bt);
             drop(bt);
 
-            // Descend at the first divider whose key >= rowid, else the right child.
-            let mut p = n;
-            for (i, d) in dividers.iter().enumerate() {
-                if rowid <= *d {
-                    p = i;
-                    break;
-                }
-            }
-
-            match insert_rec(wp, children[p], rowid, cell, depth + 1)? {
-                Up::Fit => return Ok(Up::Fit), // this page is unchanged
+            match up {
+                Up::Fit => return Ok(Up::Fit),
                 Up::LeafOverfull(child_cells) => {
                     balance_leaf_into(
                         wp,
@@ -1090,9 +1111,13 @@ fn reserialize(
 fn read_leaf_cells(bt: &BtreePage, usable: usize) -> Result<Vec<LeafCell>> {
     let mut cells = Vec::with_capacity(bt.num_cells());
     for i in 0..bt.num_cells() {
-        let rowid = bt.table_leaf_cell(i, usable)?.rowid;
-        let raw = bt.raw_table_leaf_cell(i, usable)?.to_vec();
-        cells.push((rowid, raw));
+        let raw = bt.raw_table_leaf_cell(i, usable)?;
+        // Layout: varint payload length, varint rowid, ...
+        let (_, n1) = varint::decode(raw)
+            .ok_or_else(|| Error::Corrupt("truncated leaf payload length".into()))?;
+        let (rowid, _) = varint::decode_i64(&raw[n1..])
+            .ok_or_else(|| Error::Corrupt("truncated leaf rowid".into()))?;
+        cells.push((rowid, CellBytes::of_page(bt, raw)));
     }
     Ok(cells)
 }

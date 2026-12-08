@@ -1325,21 +1325,18 @@ impl<'v> VdbeExec<'v> {
                     cursor_restore(c, &env.main)?;
                     if !c.null_row {
                         let pg = cur_pg(&c.eph, &env.main);
-                        let mut buf = core::mem::take(&mut self.rec_buf);
-                        c.bt.payload_into(pg, &mut buf)?;
-                        let rowid = sqlite3_vdbe_idx_rowid(&buf)?;
-                        self.rec_buf = buf;
+                        let rowid =
+                            c.bt.with_payload(pg, &mut self.rec_buf, sqlite3_vdbe_idx_rowid)??;
                         if op.opcode == OP_DeferredSeek {
-                            let map = match &op.p4 {
-                                P4::IntArray(a) => a.clone(),
-                                _ => Vec::new(),
-                            };
                             let t = cur!(self.cursors, op.p3);
                             t.null_row = false;
                             t.moveto_target = rowid;
                             t.deferred_moveto = true;
                             t.cache_status = CACHE_STALE;
-                            t.a_alt_map = map;
+                            t.a_alt_map.clear();
+                            if let P4::IntArray(a) = &op.p4 {
+                                t.a_alt_map.extend_from_slice(a);
+                            }
                             t.alt_cursor = Some(op.p1 as usize);
                         } else {
                             self.a_mem[op.p2 as usize].set_int(rowid);
@@ -1357,19 +1354,20 @@ impl<'v> VdbeExec<'v> {
                 OP_IdxLE | OP_IdxGT | OP_IdxLT | OP_IdxGE => {
                     let c = cur!(self.cursors, op.p1);
                     cursor_restore(c, &env.main)?;
-                    let ki = c.key_info.clone().ok_or_else(corrupt)?;
+                    let ki = c.key_info.as_deref().ok_or_else(corrupt)?;
                     let pg = cur_pg(&c.eph, &env.main);
-                    let mut buf = core::mem::take(&mut self.rec_buf);
-                    c.bt.payload_into(pg, &mut buf)?;
-                    if buf.is_empty() {
-                        return Err(corrupt());
-                    }
                     let n = p4_int(&op.p4) as u16;
                     let p3 = op.p3 as usize;
                     let default_rc = if op.opcode < OP_IdxLT { -1 } else { 0 };
-                    let mut r = UnpackedRecord::new(&ki, &self.a_mem[p3..], n, default_rc);
-                    let mut res = sqlite3_vdbe_record_compare(&buf, &mut r);
-                    self.rec_buf = buf;
+                    let a_mem = &self.a_mem;
+                    let res = c.bt.with_payload(pg, &mut self.rec_buf, |buf| {
+                        if buf.is_empty() {
+                            return None;
+                        }
+                        let mut r = UnpackedRecord::new(ki, &a_mem[p3..], n, default_rc);
+                        Some(sqlite3_vdbe_record_compare(buf, &mut r))
+                    })?;
+                    let mut res = res.ok_or_else(corrupt)?;
                     if (op.opcode & 1) == (OP_IdxLT & 1) {
                         res = -res;
                     } else {

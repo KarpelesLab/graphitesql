@@ -324,7 +324,10 @@ impl BtCursor {
         bias_right: bool,
     ) -> Result<i32> {
         if self.e_state == CURSOR_VALID && self.page().page_type().is_leaf() {
-            let cur = self.page().table_leaf_rowid(self.ix())?;
+            let cur = match self.page().table_key(self.ix()) {
+                Some(k) => k,
+                None => self.page().table_leaf_rowid(self.ix())?,
+            };
             if cur == int_key {
                 return Ok(0);
             }
@@ -344,10 +347,10 @@ impl BtCursor {
             let mut idx: i64 = if bias_right { upr } else { upr >> 1 };
             let c;
             loop {
-                let k = if leaf {
-                    p.table_leaf_rowid(idx as usize)?
-                } else {
-                    p.table_interior_key(idx as usize)?
+                let k = match p.table_key(idx as usize) {
+                    Some(k) => k,
+                    None if leaf => p.table_leaf_rowid(idx as usize)?,
+                    None => p.table_interior_key(idx as usize)?,
                 };
                 if k < int_key {
                     lwr = idx + 1;
@@ -392,7 +395,11 @@ impl BtCursor {
         scratch: &mut Vec<u8>,
     ) -> Result<i32> {
         let p = self.page();
-        let cell = p.index_cell(idx, pg.usable_size())?;
+        let usable = pg.usable_size();
+        if let Some(rec) = p.index_cell_local(idx, usable) {
+            return Ok(sqlite3_vdbe_record_compare(rec, key));
+        }
+        let cell = p.index_cell(idx, usable)?;
         let pl = cell.payload;
         if pl.overflow == 0 {
             let rec = p
@@ -451,18 +458,48 @@ impl BtCursor {
 
     /// `sqlite3BtreeIntegerKey`: the rowid at the cursor (table b-tree).
     pub fn integer_key(&self) -> Result<i64> {
-        self.page().table_leaf_rowid(self.ix())
+        let p = self.page();
+        if p.page_type() == PageType::LeafTable
+            && let Some(k) = p.table_key(self.ix())
+        {
+            return Ok(k);
+        }
+        p.table_leaf_rowid(self.ix())
     }
 
     /// The current cell's payload location and page (`getCellInfo`).
     pub fn payload_info(&self, usable: usize) -> Result<(&BtreePage, Payload)> {
         let p = self.page();
+        if let Some(pl) = p.local_payload(self.ix(), usable) {
+            return Ok((p, pl));
+        }
         let pl = if self.is_intkey() {
             p.table_leaf_cell(self.ix(), usable)?.payload
         } else {
             p.index_cell(self.ix(), usable)?.payload
         };
         Ok((p, pl))
+    }
+
+    /// Run `f` over the whole payload at the cursor: borrowed straight from
+    /// the page when it has no overflow, else assembled in `scratch`.
+    #[inline]
+    pub fn with_payload<R>(
+        &self,
+        pg: &dyn PageSource,
+        scratch: &mut Vec<u8>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R> {
+        let (p, pl) = self.payload_info(pg.usable_size())?;
+        if pl.overflow == 0 {
+            let rec = p
+                .data()
+                .get(pl.local_offset..pl.local_offset + pl.local_len)
+                .ok_or_else(|| corrupt("cell payload"))?;
+            return Ok(f(rec));
+        }
+        *scratch = read_payload(pg, p.data(), &pl)?;
+        Ok(f(scratch))
     }
 
     /// Copy the whole payload at the cursor into `out` (`sqlite3BtreePayload`).
@@ -693,14 +730,15 @@ impl BtCursor {
         seek: Option<i32>,
         scratch: &mut Vec<Mem>,
     ) -> Result<()> {
-        let loc = match seek {
-            Some(loc) if loc != 0 && self.e_state == CURSOR_VALID => Some(loc),
-            _ => self.seek_record(&*wp, record, scratch)?,
+        let (loc, fresh) = match seek {
+            Some(loc) if loc != 0 && self.e_state == CURSOR_VALID => (Some(loc), false),
+            _ => (self.seek_record(&*wp, record, scratch)?, true),
         };
         let hint = loc.and_then(|l| self.index_leaf_hint(l));
         let leaf = self.stack.pop();
-        let placed =
-            crate::btree::index_writer::insert_index_at(wp, self.root, record, colls, descs, hint)?;
+        let placed = crate::btree::index_writer::insert_index_hinted(
+            wp, self.root, record, colls, descs, hint, fresh,
+        )?;
         match (placed, hint, leaf) {
             (true, Some(h), Some(_)) => {
                 let page = self.load(&*wp, h.page)?;

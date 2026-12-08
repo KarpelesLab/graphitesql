@@ -29,10 +29,9 @@
 //!
 //! # LRU policy
 //!
-//! Recency is tracked with a monotonically increasing tick stamped on every
-//! access (insert or hit). Eviction scans for the entry with the smallest tick.
-//! Capacities are small (hundreds to a few thousand pages by default), so a
-//! linear scan on the rare eviction path is cheap and keeps the structure
+//! Recency is tracked with a doubly-linked list threaded through a slab of
+//! entries: every access (insert or hit) moves the entry to the front and
+//! eviction takes the tail, both in O(1). The structure stays
 //! dependency-free and `no_std`-friendly.
 
 use alloc::collections::BTreeMap;
@@ -42,19 +41,36 @@ use alloc::vec::Vec;
 /// SQLite's default `cache_size`: `-2000`, i.e. ~2 MiB of page cache.
 pub const DEFAULT_CACHE_SIZE: i64 = -2000;
 
-/// One cached page: its bytes plus the recency tick of its last access.
+/// Sentinel "no slot" link of the recency list.
+const NIL: usize = usize::MAX;
+
+/// One cached page: its bytes plus its links in the recency list.
 struct Entry {
+    number: u32,
     data: Rc<Vec<u8>>,
-    last_used: u64,
+    /// Next more-recently-used slot (`NIL` at the MRU end).
+    newer: usize,
+    /// Next less-recently-used slot (`NIL` at the LRU end).
+    older: usize,
 }
 
 /// A bounded LRU cache of clean page images, keyed by 1-based page number.
+///
+/// Entries live in a slab (`slots`) threaded on a doubly-linked recency list,
+/// so a hit, an insert and an eviction are all O(log n) map work plus O(1)
+/// list relinking (no scan for the least-recently-used page).
 pub struct PageCache {
-    map: BTreeMap<u32, Entry>,
+    /// Page number → slot in `slots`.
+    map: BTreeMap<u32, usize>,
+    slots: Vec<Entry>,
+    /// Free slots of `slots`.
+    free: Vec<usize>,
+    /// Most-recently-used slot.
+    head: usize,
+    /// Least-recently-used slot.
+    tail: usize,
     /// Maximum number of resident pages. Always `>= 1`.
     capacity: usize,
-    /// Monotonic recency clock; each access takes the next value.
-    clock: u64,
     /// Number of [`get`](Self::get) calls served from a resident page. Purely
     /// observational (used by tests to prove the cache is doing work); never
     /// affects behavior.
@@ -73,8 +89,11 @@ impl PageCache {
     pub fn new(cache_size: i64, page_size: usize) -> PageCache {
         PageCache {
             map: BTreeMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: NIL,
+            tail: NIL,
             capacity: capacity_for(cache_size, page_size),
-            clock: 0,
             hits: 0,
             misses: 0,
         }
@@ -102,20 +121,43 @@ impl PageCache {
         self.map.is_empty()
     }
 
-    /// Next recency tick.
-    fn tick(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
+    /// Unlink slot `i` from the recency list.
+    fn unlink(&mut self, i: usize) {
+        let (newer, older) = (self.slots[i].newer, self.slots[i].older);
+        if newer == NIL {
+            self.head = older;
+        } else {
+            self.slots[newer].older = older;
+        }
+        if older == NIL {
+            self.tail = newer;
+        } else {
+            self.slots[older].newer = newer;
+        }
+    }
+
+    /// Link slot `i` at the most-recently-used end.
+    fn push_front(&mut self, i: usize) {
+        self.slots[i].newer = NIL;
+        self.slots[i].older = self.head;
+        if self.head != NIL {
+            self.slots[self.head].newer = i;
+        } else {
+            self.tail = i;
+        }
+        self.head = i;
     }
 
     /// Look up page `number`, marking it most-recently-used on a hit.
     pub fn get(&mut self, number: u32) -> Option<Rc<Vec<u8>>> {
-        let t = self.tick();
-        match self.map.get_mut(&number) {
-            Some(entry) => {
-                entry.last_used = t;
+        match self.map.get(&number) {
+            Some(&i) => {
+                if self.head != i {
+                    self.unlink(i);
+                    self.push_front(i);
+                }
                 self.hits = self.hits.wrapping_add(1);
-                Some(Rc::clone(&entry.data))
+                Some(Rc::clone(&self.slots[i].data))
             }
             None => {
                 self.misses = self.misses.wrapping_add(1);
@@ -137,46 +179,76 @@ impl PageCache {
     ///
     /// Only clean pages may be inserted — see the module docs.
     pub fn insert(&mut self, number: u32, data: Rc<Vec<u8>>) {
-        let t = self.tick();
-        // Make room for a genuinely new key (refreshing an existing key does not
-        // grow the resident set).
-        if !self.map.contains_key(&number) {
-            while self.map.len() >= self.capacity {
-                if !self.evict_one() {
-                    break;
-                }
+        if let Some(&i) = self.map.get(&number) {
+            // Refreshing an existing key does not grow the resident set.
+            self.slots[i].data = data;
+            if self.head != i {
+                self.unlink(i);
+                self.push_front(i);
+            }
+            return;
+        }
+        while self.map.len() >= self.capacity {
+            if !self.evict_one() {
+                break;
             }
         }
-        self.map.insert(number, Entry { data, last_used: t });
+        let e = Entry {
+            number,
+            data,
+            newer: NIL,
+            older: NIL,
+        };
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.slots[i] = e;
+                i
+            }
+            None => {
+                self.slots.push(e);
+                self.slots.len() - 1
+            }
+        };
+        self.push_front(i);
+        self.map.insert(number, i);
+    }
+
+    /// Release slot `i` (already removed from the map).
+    fn release(&mut self, i: usize) {
+        self.unlink(i);
+        // Drop the page bytes now rather than when the slot is reused.
+        self.slots[i].data = Rc::new(Vec::new());
+        self.free.push(i);
     }
 
     /// Drop a single cached page if present (e.g. it just became dirty, or its
     /// on-disk contents changed). A no-op if the page is not resident.
     pub fn invalidate(&mut self, number: u32) {
-        self.map.remove(&number);
+        if let Some(i) = self.map.remove(&number) {
+            self.release(i);
+        }
     }
 
     /// Drop every cached page (e.g. after a commit or a geometry change makes the
     /// whole snapshot potentially stale).
     pub fn clear(&mut self) {
         self.map.clear();
+        self.slots.clear();
+        self.free.clear();
+        self.head = NIL;
+        self.tail = NIL;
     }
 
     /// Evict the single least-recently-used entry. Returns `false` if the cache
     /// is empty (nothing to evict).
     fn evict_one(&mut self) -> bool {
-        let victim = self
-            .map
-            .iter()
-            .min_by_key(|(_, e)| e.last_used)
-            .map(|(&n, _)| n);
-        match victim {
-            Some(n) => {
-                self.map.remove(&n);
-                true
-            }
-            None => false,
+        if self.tail == NIL {
+            return false;
         }
+        let i = self.tail;
+        self.map.remove(&self.slots[i].number);
+        self.release(i);
+        true
     }
 
     /// Evict least-recently-used entries until the resident set fits the

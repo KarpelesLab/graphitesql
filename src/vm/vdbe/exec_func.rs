@@ -14,7 +14,9 @@
 //! reports the value as carrying it.
 
 use super::exec::{VdbeEnv, VdbeExec};
-use super::mem::{MEM_STR, MEM_SUBTYPE};
+use super::mem::{
+    MEM_BLOB, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, MEM_SUBTYPE, MEM_ZERO,
+};
 use super::{P4, VdbeOp};
 use crate::error::{Error, Result};
 use crate::exec::eval::{self, EvalCtx, Params};
@@ -72,6 +74,60 @@ impl VdbeExec<'_> {
         };
         let argc = *argc as usize;
         let p2 = op.p2 as usize;
+        // likeFunc (func.c) over two text operands: match the register bytes
+        // directly (what the evaluator's `like` does after its conversions).
+        if argc == 2 && def.name == "like" {
+            let (pat, txt) = (&self.a_mem[p2], &self.a_mem[p2 + 1]);
+            let text_only = |f: u16| {
+                f & MEM_STR != 0
+                    && f & (MEM_NULL | MEM_BLOB | MEM_INT | MEM_INTREAL | MEM_REAL) == 0
+            };
+            if text_only(pat.flags) && text_only(txt.flags) {
+                let m = eval::like_match_escape_bytes(
+                    &pat.z,
+                    &txt.z,
+                    None,
+                    env.func_host.is_some_and(|s| s.case_sensitive_like()),
+                );
+                let out = &mut self.a_mem[op.p3 as usize];
+                out.set_int(m as i64);
+                out.flags &= !MEM_SUBTYPE;
+                return Ok(());
+            }
+        }
+        // lengthFunc (func.c) of a NULL, text or blob register.
+        if argc == 1 && def.name == "length" {
+            let m = &self.a_mem[p2];
+            let f = m.flags;
+            let n = if f & MEM_NULL != 0 {
+                None
+            } else if f & (MEM_INT | MEM_INTREAL | MEM_REAL | MEM_ZERO) != 0 {
+                Some(-1)
+            } else if f & MEM_BLOB != 0 {
+                Some(m.z.len() as i64)
+            } else if f & MEM_STR != 0 {
+                // Characters up to the first NUL (UTF-8 lead bytes).
+                let mut n = 0i64;
+                for &b in &m.z {
+                    if b == 0 {
+                        break;
+                    }
+                    n += i64::from((b & 0xc0) != 0x80);
+                }
+                Some(n)
+            } else {
+                Some(-1)
+            };
+            if n != Some(-1) {
+                let out = &mut self.a_mem[op.p3 as usize];
+                match n {
+                    Some(n) => out.set_int(n),
+                    None => out.set_null(),
+                }
+                out.flags &= !MEM_SUBTYPE;
+                return Ok(());
+            }
+        }
         let mut positional = Vec::with_capacity(argc);
         let mut args = Vec::with_capacity(argc);
         for i in 0..argc {

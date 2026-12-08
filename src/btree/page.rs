@@ -175,6 +175,11 @@ impl BtreePage {
         self.body_offset
     }
 
+    /// The shared page buffer (cheap to clone).
+    pub(crate) fn data_rc(&self) -> &alloc::rc::Rc<alloc::vec::Vec<u8>> {
+        self.page.rc()
+    }
+
     /// The raw page bytes.
     pub fn data(&self) -> &[u8] {
         self.page.data()
@@ -342,6 +347,138 @@ impl BtreePage {
         Ok(IndexCell {
             left_child,
             payload,
+        })
+    }
+
+    /// The local record bytes of index cell `i` when the whole payload is on
+    /// this page (the binary-search hot path of an index seek). `None` when
+    /// the cell spills to overflow pages or is malformed: the caller then
+    /// takes [`index_cell`](Self::index_cell), which reports the details.
+    #[inline]
+    pub fn index_cell_local(&self, i: usize, usable: usize) -> Option<&[u8]> {
+        if i >= self.num_cells {
+            return None;
+        }
+        let data = self.data();
+        let interior = self.page_type == PageType::InteriorIndex;
+        let ptr = self.body_offset + if interior { 12 } else { 8 } + 2 * i;
+        let off = be_u16(data.get(ptr..ptr + 2)?, 0) as usize;
+        let key_off = off + if interior { 4 } else { 0 };
+        let b0 = *data.get(key_off)?;
+        let (plen, n1) = if b0 < 0x80 {
+            (b0 as usize, 1)
+        } else {
+            let (v, n) = varint::decode(data.get(key_off..)?)?;
+            (v as usize, n)
+        };
+        // maxLocal of an index page (`payload_split`): no overflow below it.
+        if plen > (usable.saturating_sub(12) * 64 / 255).saturating_sub(23) {
+            return None;
+        }
+        let start = key_off + n1;
+        data.get(start..start + plen)
+    }
+
+    /// The integer key of cell `i` of a table page (the rowid of a leaf cell,
+    /// the separator of an interior cell): the unchecked-shape fast path of
+    /// [`table_leaf_rowid`](Self::table_leaf_rowid) /
+    /// [`table_interior_key`](Self::table_interior_key) for binary searches.
+    /// `None` on an index page or a malformed cell (the checked functions
+    /// then report it).
+    #[inline]
+    pub fn table_key(&self, i: usize) -> Option<i64> {
+        if i >= self.num_cells {
+            return None;
+        }
+        let data = self.data();
+        let (hdr, leaf) = match self.page_type {
+            PageType::LeafTable => (8, true),
+            PageType::InteriorTable => (12, false),
+            _ => return None,
+        };
+        let ptr = self.body_offset + hdr + 2 * i;
+        let off = be_u16(data.get(ptr..ptr + 2)?, 0) as usize;
+        if off >= data.len() {
+            return None;
+        }
+        let mut at = off;
+        if leaf {
+            // Skip the payload-length varint.
+            let mut n = 0;
+            loop {
+                let b = *data.get(at + n)?;
+                n += 1;
+                if b < 0x80 || n == 9 {
+                    break;
+                }
+            }
+            at += n;
+        } else {
+            at += 4;
+        }
+        let b0 = *data.get(at)?;
+        if b0 < 0x80 {
+            return Some(b0 as i64);
+        }
+        varint::decode_i64(data.get(at..)?).map(|(v, _)| v)
+    }
+
+    /// The [`Payload`] of cell `i` of a table-leaf or index page when it has
+    /// no overflow (the common case of reading a row). `None` when it spills
+    /// or is malformed (or on an interior-table page): the caller then takes
+    /// the checked [`table_leaf_cell`](Self::table_leaf_cell) /
+    /// [`index_cell`](Self::index_cell) path.
+    #[inline]
+    pub fn local_payload(&self, i: usize, usable: usize) -> Option<Payload> {
+        if i >= self.num_cells {
+            return None;
+        }
+        let data = self.data();
+        let (hdr, skip, max_local) = match self.page_type {
+            PageType::LeafTable => (8, 0, usable.saturating_sub(35)),
+            PageType::LeafIndex => (
+                8,
+                0,
+                (usable.saturating_sub(12) * 64 / 255).saturating_sub(23),
+            ),
+            PageType::InteriorIndex => (
+                12,
+                4,
+                (usable.saturating_sub(12) * 64 / 255).saturating_sub(23),
+            ),
+            PageType::InteriorTable => return None,
+        };
+        let ptr = self.body_offset + hdr + 2 * i;
+        let mut at = be_u16(data.get(ptr..ptr + 2)?, 0) as usize + skip;
+        let b0 = *data.get(at)?;
+        let plen = if b0 < 0x80 {
+            at += 1;
+            b0 as usize
+        } else {
+            let (v, n) = varint::decode(data.get(at..)?)?;
+            at += n;
+            v as usize
+        };
+        if self.page_type == PageType::LeafTable {
+            // Skip the rowid varint.
+            let mut n = 0;
+            loop {
+                let b = *data.get(at + n)?;
+                n += 1;
+                if b < 0x80 || n == 9 {
+                    break;
+                }
+            }
+            at += n;
+        }
+        if plen > max_local || at + plen > data.len() {
+            return None;
+        }
+        Some(Payload {
+            total_len: plen,
+            local_offset: at,
+            local_len: plen,
+            overflow: 0,
         })
     }
 

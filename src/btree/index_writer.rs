@@ -15,7 +15,7 @@
 //! `DELETE`/`UPDATE` rebuilds the affected index ([`free_tree`] + repopulate),
 //! which is simple and keeps `integrity_check` happy at some cost in work.
 
-use super::cellops;
+use super::cellops::{self, CellBytes};
 use super::page::{BtreePage, PageType, payload_split};
 use super::writer::{page_one_prefix, write_overflow_chain};
 use crate::btree::cursor::read_payload;
@@ -34,7 +34,7 @@ use core::cmp::Ordering;
 /// later descents) and its on-page record-cell bytes. Unlike a table b-tree,
 /// an index split *promotes* an entry — it lives only in the parent interior
 /// cell, not in any child leaf.
-type IdxKey = (Vec<u8>, Vec<u8>); // (full record, record-cell bytes)
+type IdxKey = (Vec<u8>, CellBytes); // (full record, record-cell bytes)
 
 /// A node split bubbling up to the parent. The over-full page was repacked into
 /// the original page (reused, keeping its page number) plus one or more brand-new
@@ -183,9 +183,27 @@ pub fn insert_index_at(
     descs: &[bool],
     hint: Option<IdxLeafHint>,
 ) -> Result<bool> {
+    insert_index_hinted(wp, root, record, colls, descs, hint, false)
+}
+
+/// [`insert_index_at`]; with `trusted` the hint comes from a seek of
+/// `record` made just now on an unmodified tree (`sqlite3BtreeInsert` after
+/// `sqlite3BtreeIndexMoveto`), so it is used without re-checking it.
+pub(crate) fn insert_index_hinted(
+    wp: &mut WritePager,
+    root: u32,
+    record: &[u8],
+    colls: &[Collation],
+    descs: &[bool],
+    hint: Option<IdxLeafHint>,
+    trusted: bool,
+) -> Result<bool> {
     if let Some(h) = hint {
-        let cmp = RecordCmp::new(wp.header().text_encoding, colls, descs);
-        if hint_holds(wp, &h, record, &cmp).unwrap_or(false) {
+        let holds = trusted || {
+            let cmp = RecordCmp::new(wp.header().text_encoding, colls, descs);
+            hint_holds(wp, &h, record, &cmp).unwrap_or(false)
+        };
+        if holds {
             if h.exists {
                 return Ok(true);
             }
@@ -458,7 +476,13 @@ fn index_balance_quick(
     }
     let page_size = usable + wp.header().reserved_space as usize;
     let new_page = wp.allocate_page()?;
-    let buf = serialize_index_leaf(page_size, usable, 0, &[(Vec::new(), rcell.to_vec())], None)?;
+    let buf = serialize_index_leaf(
+        page_size,
+        usable,
+        0,
+        &[(Vec::new(), CellBytes::Owned(rcell.to_vec()))],
+        None,
+    )?;
     wp.write_page(new_page, buf)?;
     // Drop the promoted cell from the old leaf (its overflow chain, if any, now
     // belongs to the divider).
@@ -834,6 +858,21 @@ fn delete_rec(
             let bt = BtreePage::parse(wp.page(page_no)?)?;
             let body = 0; // index pages are never page 1
             let found = search_index_page(wp, bt.data(), kind, target, cmp, usable)?;
+            // Not on this page: only the child changes unless it reports a
+            // rebalance, so materialize this page only then.
+            let child = match found {
+                Ok(_) => 0,
+                Err(p) => bt.child_pointer(p)?,
+            };
+            drop(bt);
+            let early = match found {
+                Ok(_) => None,
+                Err(p) => match delete_rec(wp, child, target, cmp, depth + 1, rebuild)? {
+                    IdxUp::Fit => return Ok(IdxUp::Fit),
+                    st => Some((p, st)),
+                },
+            };
+            let bt = BtreePage::parse(wp.page(page_no)?)?;
             let (cells, right) = read_interior(wp, &bt, usable)?;
             let old_ov = match found {
                 Ok(i) => cellops::cell_overflow(bt.data(), 0, kind, i, usable)?,
@@ -848,18 +887,16 @@ fn delete_rec(
                 dividers.push((full, rc));
             }
             children.push(right);
-            let (p, status) = match found {
-                Ok(i) => {
+            let (p, status) = match (found, early) {
+                (Ok(i), _) => {
                     // Replace divider i by the largest entry of child i's subtree.
                     let (pred, st) = delete_max(wp, children[i], depth + 1)?;
                     dividers[i] = pred;
                     free_chain(wp, old_ov)?;
                     (i, st)
                 }
-                Err(p) => match delete_rec(wp, children[p], target, cmp, depth + 1, rebuild)? {
-                    IdxUp::Fit => return Ok(IdxUp::Fit),
-                    st => (p, st),
-                },
+                (Err(_), Some(e)) => e,
+                (Err(_), None) => unreachable!("descended above"),
             };
             // An unbalanceable empty leaf leaves the tree valid but needing a
             // rebuild; this page must still be rewritten (its divider may have
@@ -878,7 +915,7 @@ fn delete_rec(
                 IdxUp::Split(s) => adopt_split(&mut children, &mut dividers, p, s),
             }
             finish_interior(
-                wp, page_no, body, page_size, usable, &children, &dividers, prefix,
+                wp, page_no, body, page_size, usable, &children, dividers, prefix,
             )
         }
         _ => Err(Error::Corrupt("delete from a non-index b-tree".into())),
@@ -920,7 +957,7 @@ fn delete_max(wp: &mut WritePager, page_no: u32, depth: u32) -> Result<(IdxKey, 
             } else {
                 IdxUp::Fit
             };
-            Ok(((full, rcell), st))
+            Ok(((full, rcell.into()), st))
         }
         PageType::InteriorIndex => {
             let (cells, right) = read_interior(wp, &bt, usable)?;
@@ -947,7 +984,7 @@ fn delete_max(wp: &mut WritePager, page_no: u32, depth: u32) -> Result<(IdxKey, 
                 IdxUp::Split(s) => adopt_split(&mut children, &mut dividers, p, s),
             }
             let st = finish_interior(
-                wp, page_no, 0, page_size, usable, &children, &dividers, prefix,
+                wp, page_no, 0, page_size, usable, &children, dividers, prefix,
             )?;
             Ok((entry, st))
         }
@@ -1086,8 +1123,8 @@ pub(super) fn build_index_rcell(wp: &mut WritePager, record: &[u8]) -> Result<Ve
     Ok(cell)
 }
 
-type LeafEntry = (Vec<u8>, Vec<u8>); // (full record, record-cell bytes)
-type InteriorEntry = (u32, Vec<u8>, Vec<u8>); // (left child, full record, record-cell bytes)
+type LeafEntry = (Vec<u8>, CellBytes); // (full record, record-cell bytes)
+type InteriorEntry = (u32, Vec<u8>, CellBytes); // (left child, full record, record-cell bytes)
 
 /// What a level of the recursion reports to its caller.
 enum IdxUp {
@@ -1141,7 +1178,7 @@ fn insert_rec(
                 Err(pos) => pos,
             };
             let mut entries = read_leaf(wp, &bt, usable)?;
-            entries.insert(pos, (target.to_vec(), rcell));
+            entries.insert(pos, (target.to_vec(), rcell.into()));
             if leaf_fits(&entries, body, usable) {
                 let prefix = page_one_prefix(page_no, &bt);
                 let buf =
@@ -1155,6 +1192,28 @@ fn insert_rec(
             }
         }
         PageType::InteriorIndex => {
+            // Descend at the first divider whose record > target, else the right
+            // child. Return early on an exact match (already present). The page
+            // is only materialized when the child reports a change.
+            let cmp = RecordCmp::new(enc, colls, descs);
+            let p = match search_index_page(
+                wp,
+                bt.data(),
+                PageType::InteriorIndex,
+                target,
+                &cmp,
+                usable,
+            )? {
+                Ok(_) => return Ok(IdxUp::Fit),
+                Err(p) => p,
+            };
+            let child = bt.child_pointer(p)?;
+            drop(bt);
+            let up = insert_rec(wp, child, target, rcell, colls, descs, depth + 1)?;
+            if let IdxUp::Fit = up {
+                return Ok(IdxUp::Fit); // this page is unchanged
+            }
+            let bt = BtreePage::parse(wp.page(page_no)?)?;
             let (cells, right) = read_interior(wp, &bt, usable)?;
             let mut children: Vec<u32> = Vec::with_capacity(cells.len() + 1);
             let mut dividers: Vec<IdxKey> = Vec::with_capacity(cells.len());
@@ -1166,22 +1225,8 @@ fn insert_rec(
             let prefix = page_one_prefix(page_no, &bt);
             drop(bt);
 
-            // Descend at the first divider whose record > target, else the right
-            // child. Return early on an exact match (already present).
-            let cmp = RecordCmp::new(enc, colls, descs);
-            let (mut lo, mut hi) = (0usize, dividers.len());
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                match cmp.cmp(target, &dividers[mid].0)? {
-                    Ordering::Less => hi = mid,
-                    Ordering::Greater => lo = mid + 1,
-                    Ordering::Equal => return Ok(IdxUp::Fit),
-                }
-            }
-            let p = lo;
-
-            match insert_rec(wp, children[p], target, rcell, colls, descs, depth + 1)? {
-                IdxUp::Fit => return Ok(IdxUp::Fit), // this page is unchanged
+            match up {
+                IdxUp::Fit => unreachable!("handled above"),
                 IdxUp::LeafOverfull(child_entries) => {
                     balance_leaf_into(
                         wp,
@@ -1197,7 +1242,7 @@ fn insert_rec(
             }
 
             finish_interior(
-                wp, page_no, body, page_size, usable, &children, &dividers, prefix,
+                wp, page_no, body, page_size, usable, &children, dividers, prefix,
             )
         }
         _ => Err(Error::Corrupt("insert into a non-index b-tree".into())),
@@ -1241,12 +1286,12 @@ fn finish_interior(
     page_size: usize,
     usable: usize,
     children: &[u32],
-    dividers: &[IdxKey],
+    dividers: Vec<IdxKey>,
     prefix: Option<Vec<u8>>,
 ) -> Result<IdxUp> {
     let mut cells: Vec<InteriorEntry> = Vec::with_capacity(dividers.len());
-    for i in 0..dividers.len() {
-        cells.push((children[i], dividers[i].0.clone(), dividers[i].1.clone()));
+    for (i, (full, rc)) in dividers.into_iter().enumerate() {
+        cells.push((children[i], full, rc));
     }
     let right = *children.last().expect("interior always has a right child");
 
@@ -1276,7 +1321,7 @@ fn finish_interior(
         let key = if k < seps.len() {
             seps[k].clone()
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), CellBytes::empty())
         };
         siblings.push((key, pg));
     }
@@ -1305,11 +1350,12 @@ fn balance_leaf_into(
     // entries that separate them (child pointer already stripped — leaf-index
     // divider records carry no child pointer).
     let old_pages: Vec<u32> = children[w0..w0 + n_old].to_vec();
-    let mut pooled: Vec<LeafEntry> = Vec::new();
+    let mut pooled: Vec<LeafEntry> = Vec::with_capacity(child_entries.len() * n_old + n_old);
     let mut cnt_old: Vec<usize> = Vec::with_capacity(n_old);
+    let mut child_entries = Some(child_entries);
     for (offset, &pg) in old_pages.iter().enumerate() {
         if w0 + offset == p {
-            pooled.extend(child_entries.iter().cloned());
+            pooled.extend(child_entries.take().into_iter().flatten());
         } else {
             let bt = BtreePage::parse(wp.page(pg)?)?;
             pooled.extend(read_leaf(wp, &bt, usable)?);
@@ -1442,7 +1488,7 @@ fn read_leaf(wp: &WritePager, bt: &BtreePage, usable: usize) -> Result<Vec<LeafE
     let _ = wp;
     let mut out = Vec::with_capacity(bt.num_cells());
     for i in 0..bt.num_cells() {
-        let rcell = bt.raw_index_record_cell(i, usable)?.to_vec();
+        let rcell = CellBytes::of_page(bt, bt.raw_index_record_cell(i, usable)?);
         out.push((Vec::new(), rcell));
     }
     Ok(out)
@@ -1482,12 +1528,14 @@ fn read_interior(
     bt: &BtreePage,
     usable: usize,
 ) -> Result<(Vec<InteriorEntry>, u32)> {
+    let _ = wp;
     let mut out = Vec::with_capacity(bt.num_cells());
     for i in 0..bt.num_cells() {
-        let cell = bt.index_cell(i, usable)?;
-        let full = read_payload(wp, bt.data(), &cell.payload)?;
-        let rcell = bt.raw_index_record_cell(i, usable)?.to_vec();
-        out.push((cell.left_child, full, rcell));
+        let left_child = bt.child_pointer(i)?;
+        let rcell = CellBytes::of_page(bt, bt.raw_index_record_cell(i, usable)?);
+        // The full record is left empty, as in [`read_leaf`]: only the few
+        // entries a balance promotes are materialized ([`entry_full`]).
+        out.push((left_child, Vec::new(), rcell));
     }
     Ok((out, bt.right_pointer()))
 }
@@ -1636,16 +1684,15 @@ fn serialize_index_interior(
     let ptr_end = ptr_base + 2 * cells.len();
     let mut content = usable;
     for (i, (child, _, rcell)) in cells.iter().enumerate() {
-        let mut cell = Vec::with_capacity(4 + rcell.len());
-        cell.extend_from_slice(&child.to_be_bytes());
-        cell.extend_from_slice(rcell);
-        if content < cell.len() || content - cell.len() < ptr_end {
+        let len = 4 + rcell.len();
+        if content < len || content - len < ptr_end {
             return Err(Error::Corrupt(
                 "index interior page overflow while serializing".into(),
             ));
         }
-        content -= cell.len();
-        buf[content..content + cell.len()].copy_from_slice(&cell);
+        content -= len;
+        buf[content..content + 4].copy_from_slice(&child.to_be_bytes());
+        buf[content + 4..content + len].copy_from_slice(rcell);
         let p = ptr_base + 2 * i;
         buf[p] = (content >> 8) as u8;
         buf[p + 1] = content as u8;
@@ -1793,7 +1840,13 @@ mod tests {
     fn interior_cells(lens: &[usize]) -> Vec<InteriorEntry> {
         lens.iter()
             .enumerate()
-            .map(|(i, &l)| (i as u32 + 100, alloc::vec![i as u8], alloc::vec![0u8; l]))
+            .map(|(i, &l)| {
+                (
+                    i as u32 + 100,
+                    alloc::vec![i as u8],
+                    alloc::vec![0u8; l].into(),
+                )
+            })
             .collect()
     }
 
