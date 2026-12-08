@@ -125,6 +125,30 @@ fn cte_limit() {
     }
 }
 
+/// `SQLITE_LIMIT_CTES` also applies to a `WITH`-prefixed INSERT / UPDATE /
+/// DELETE (an UPDATE/DELETE target already holds a cursor when the CTEs are
+/// expanded), checked before the statement's other errors.
+#[test]
+fn cte_limit_dml() {
+    if !sqlite3_available() {
+        return;
+    }
+    let qs = "WITH a AS (SELECT 1), b AS (SELECT 2), c AS (SELECT 3) INSERT INTO t SELECT * FROM a,b,c;\n\
+              WITH a AS (SELECT 1), b AS (SELECT 2) INSERT INTO t SELECT 1;\n\
+              WITH a AS (SELECT 1), b AS (SELECT 2) INSERT INTO t SELECT * FROM a;\n\
+              WITH a AS (SELECT 1), b AS (SELECT 2) INSERT INTO t SELECT * FROM a, b;\n\
+              WITH a AS (SELECT 1),b AS (SELECT 2) INSERT INTO t VALUES((SELECT * FROM a)), ((SELECT * FROM b));\n\
+              WITH a AS (SELECT 1) DELETE FROM t WHERE x IN (SELECT * FROM a);\n\
+              WITH a AS (SELECT 1), b AS (SELECT 2) DELETE FROM t WHERE x IN (SELECT * FROM a) OR x IN (SELECT * FROM b);\n\
+              WITH a AS (SELECT 1) UPDATE t SET x=(SELECT * FROM a);\n\
+              WITH a AS (SELECT 1),b AS (SELECT 2) UPDATE t SET x=(SELECT * FROM a)+(SELECT * FROM b);\n\
+              WITH a AS (SELECT 5) UPDATE t SET x=a.y FROM (SELECT * FROM a) AS a(y);\n\
+              SELECT * FROM t ORDER BY x;\n";
+    for n in 0..6 {
+        same(&format!("CREATE TABLE t(x);\n.limit ctes {n}\n{qs}"));
+    }
+}
+
 #[test]
 fn defensive_shadow_tables() {
     if !sqlite3_available() {

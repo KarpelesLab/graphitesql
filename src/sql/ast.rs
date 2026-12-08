@@ -878,8 +878,254 @@ impl PartialEq for Span {
     }
 }
 
+impl Expr {
+    /// Call `f` on each direct operand of this expression, in source order —
+    /// not descending into nested `SELECT`s, nor into a function's `FILTER`,
+    /// aggregate `ORDER BY` or window specification.
+    pub fn for_each_child<'a>(&'a self, mut f: impl FnMut(&'a Expr)) {
+        match self {
+            Expr::Unary { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Paren(expr)
+            | Expr::Collate { expr, .. }
+            | Expr::InSelect { expr, .. } => f(expr),
+            Expr::Binary { left, right, .. } => {
+                f(left);
+                f(right);
+            }
+            Expr::Function { args: items, .. } | Expr::RowValue(items) => {
+                items.iter().for_each(f);
+            }
+            Expr::InList { expr, list, .. } => {
+                f(expr);
+                list.iter().for_each(f);
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                f(expr);
+                f(low);
+                f(high);
+            }
+            Expr::Case {
+                operand,
+                when_then,
+                else_result,
+            } => {
+                if let Some(o) = operand {
+                    f(o);
+                }
+                for (w, t) in when_then {
+                    f(w);
+                    f(t);
+                }
+                if let Some(e) = else_result {
+                    f(e);
+                }
+            }
+            Expr::Literal(_)
+            | Expr::Parameter(_)
+            | Expr::Column { .. }
+            | Expr::Subquery(_)
+            | Expr::Exists { .. } => {}
+        }
+    }
+}
+
+/// A field-for-field clone, written out by hand so that the recursive path —
+/// through the operators that nest thousands deep within SQLite's limits —
+/// runs through a small stack frame even in unoptimized builds (the derived
+/// impl's frame holds temporaries for every variant at once).
+impl Clone for Expr {
+    fn clone(&self) -> Self {
+        match self {
+            Expr::Binary { op, left, right } => Expr::Binary {
+                op: *op,
+                left: left.clone(),
+                right: right.clone(),
+            },
+            Expr::Unary { op, expr } => Expr::Unary {
+                op: *op,
+                expr: expr.clone(),
+            },
+            Expr::Paren(e) => Expr::Paren(e.clone()),
+            _ => self.clone_other(),
+        }
+    }
+}
+
+impl Expr {
+    /// [`Clone::clone`] for the variants not handled inline there.
+    #[inline(never)]
+    fn clone_other(&self) -> Self {
+        match self {
+            Expr::Literal(l) => Expr::Literal(l.clone()),
+            Expr::Parameter(p) => Expr::Parameter(p.clone()),
+            Expr::Column {
+                schema,
+                table,
+                column,
+                quoted,
+                span,
+            } => Expr::Column {
+                schema: schema.clone(),
+                table: table.clone(),
+                column: column.clone(),
+                quoted: *quoted,
+                span: *span,
+            },
+            Expr::Unary { op, expr } => Expr::Unary {
+                op: *op,
+                expr: expr.clone(),
+            },
+            Expr::Binary { op, left, right } => Expr::Binary {
+                op: *op,
+                left: left.clone(),
+                right: right.clone(),
+            },
+            Expr::Function {
+                name,
+                distinct,
+                args,
+                star,
+                filter,
+                order_by,
+                over,
+                span,
+            } => Expr::Function {
+                name: name.clone(),
+                distinct: *distinct,
+                args: args.clone(),
+                star: *star,
+                filter: filter.clone(),
+                order_by: order_by.clone(),
+                over: over.clone(),
+                span: *span,
+            },
+            Expr::IsNull { expr, negated } => Expr::IsNull {
+                expr: expr.clone(),
+                negated: *negated,
+            },
+            Expr::InList {
+                expr,
+                list,
+                negated,
+                candidate_affinity,
+            } => Expr::InList {
+                expr: expr.clone(),
+                list: list.clone(),
+                negated: *negated,
+                candidate_affinity: candidate_affinity.clone(),
+            },
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => Expr::Between {
+                expr: expr.clone(),
+                low: low.clone(),
+                high: high.clone(),
+                negated: *negated,
+            },
+            Expr::Case {
+                operand,
+                when_then,
+                else_result,
+            } => Expr::Case {
+                operand: operand.clone(),
+                when_then: when_then.clone(),
+                else_result: else_result.clone(),
+            },
+            Expr::Cast { expr, type_name } => Expr::Cast {
+                expr: expr.clone(),
+                type_name: type_name.clone(),
+            },
+            Expr::Paren(e) => Expr::Paren(e.clone()),
+            Expr::RowValue(items) => Expr::RowValue(items.clone()),
+            Expr::Collate { expr, collation } => Expr::Collate {
+                expr: expr.clone(),
+                collation: collation.clone(),
+            },
+            Expr::Subquery(s) => Expr::Subquery(s.clone()),
+            Expr::Exists { select, negated } => Expr::Exists {
+                select: select.clone(),
+                negated: *negated,
+            },
+            Expr::InSelect {
+                expr,
+                select,
+                negated,
+            } => Expr::InSelect {
+                expr: expr.clone(),
+                select: select.clone(),
+                negated: *negated,
+            },
+        }
+    }
+}
+
+/// Like [`try_walk_shallow`], but also descending into a function call's
+/// `FILTER` predicate and aggregate `ORDER BY` terms (after its arguments).
+pub fn try_walk_operands<'a, E>(
+    e: &'a Expr,
+    f: &mut impl FnMut(&'a Expr) -> core::result::Result<(), E>,
+) -> core::result::Result<(), E> {
+    let mut stack: Vec<&'a Expr> = Vec::new();
+    let mut next = Some(e);
+    while let Some(n) = next.take().or_else(|| stack.pop()) {
+        f(n)?;
+        let start = stack.len();
+        n.for_each_child(|c| stack.push(c));
+        if let Expr::Function {
+            filter, order_by, ..
+        } = n
+        {
+            stack.extend(filter.as_deref());
+            stack.extend(order_by.iter().map(|t| &t.expr));
+        }
+        stack[start..].reverse();
+    }
+    Ok(())
+}
+
+/// [`walk_shallow`] with a fallible visitor: stops at (and returns) the first
+/// error, in pre-order.
+pub fn try_walk_shallow<'a, E>(
+    e: &'a Expr,
+    f: &mut impl FnMut(&'a Expr) -> core::result::Result<(), E>,
+) -> core::result::Result<(), E> {
+    let mut stack: Vec<&'a Expr> = Vec::new();
+    let mut next = Some(e);
+    while let Some(n) = next.take().or_else(|| stack.pop()) {
+        f(n)?;
+        let start = stack.len();
+        n.for_each_child(|c| stack.push(c));
+        stack[start..].reverse();
+    }
+    Ok(())
+}
+
+/// Visit `e` and every sub-expression reachable through
+/// [`Expr::for_each_child`] in pre-order, without native recursion — so an
+/// arbitrarily deep tree costs heap, not stack.
+pub fn walk_shallow<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
+    // The root is visited without touching the (lazily allocated) stack, so
+    // walking a leaf never allocates.
+    let mut stack: Vec<&'a Expr> = Vec::new();
+    let mut next = Some(e);
+    while let Some(n) = next.take().or_else(|| stack.pop()) {
+        f(n);
+        let start = stack.len();
+        n.for_each_child(|c| stack.push(c));
+        // Children were pushed in source order; visit the first one next.
+        stack[start..].reverse();
+    }
+}
+
 /// A scalar expression.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Expr {
     /// A literal value.
     Literal(Literal),

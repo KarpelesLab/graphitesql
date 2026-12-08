@@ -140,9 +140,11 @@ impl Error {
     /// [`ParseAt`](Error::ParseAt) syntax error or an [`ErrorAt`](Error::ErrorAt)
     /// located resolution error) — the equivalent of SQLite's
     /// `sqlite3_error_offset`. `None` for every other error, including a `Parse`
-    /// without a locatable token (`incomplete input`).
+    /// without a locatable token (`incomplete input`), and an `ErrorAt` whose
+    /// offset is `usize::MAX` — an error SQLite itself reports with no position.
     pub fn parse_offset(&self) -> Option<usize> {
         match self {
+            Error::ErrorAt(_, usize::MAX) => None,
             Error::ParseAt(_, off) | Error::ErrorAt(_, off) => Some(*off),
             _ => None,
         }

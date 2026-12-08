@@ -8,11 +8,14 @@
 //! frame order, so the incremental value is identical to a from-scratch fold.
 //! Frames whose start also advances (sliding `ROWS`/`RANGE`/`GROUPS` frames)
 //! remove the departing rows with [`RunAgg::inverse`] — SQLite's `xInverse` —
-//! reproducing SQLite's results exactly, including its sticky REAL-ness.
+//! reproducing SQLite's results exactly, including its sticky REAL-ness,
+//! `min`/`max`'s ephemeral index and `group_concat`'s separator bookkeeping.
+
+use alloc::vec::Vec;
 
 use crate::error::Result;
 use crate::exec::eval::{self, SumState};
-use crate::value::Value;
+use crate::value::{Collation, Value};
 
 /// The running state of one built-in aggregate over a growing frame.
 #[derive(Debug, Clone)]
@@ -21,8 +24,28 @@ pub(crate) enum RunAgg {
     Count { star: bool, n: i64 },
     /// `sum` / `total` / `avg`.
     Sum { kind: SumKind, st: SumState },
-    /// `min` (`max` false) / `max` (`max` true): the running extreme.
-    MinMax { max: bool, best: Option<Value> },
+    /// `min` (`max` false) / `max` (`max` true) over a frame that starts at
+    /// `UNBOUNDED PRECEDING`: SQLite's `minmaxStep`, which keeps the first of
+    /// equal values.
+    MinMax {
+        max: bool,
+        coll: Collation,
+        best: Option<Value>,
+    },
+    /// `min` / `max` over a frame whose start moves: SQLite keeps the frame's
+    /// non-NULL arguments in an ephemeral index keyed by `(value, sequence)`
+    /// (descending values for `min`) and reads its last entry — so among equal
+    /// values the most recently added one is returned, and `xInverse` deletes
+    /// the oldest equal entry.
+    MinMaxIndex {
+        max: bool,
+        coll: Collation,
+        /// `(value, sequence)` in ascending value order, then by sequence.
+        entries: Vec<(Value, u64)>,
+        seq: u64,
+    },
+    /// `group_concat` / `string_agg` (`GroupConcatCtx` in `func.c`).
+    GroupConcat(GroupConcat),
 }
 
 /// Which finalization a [`RunAgg::Sum`] applies.
@@ -33,10 +56,118 @@ pub(crate) enum SumKind {
     Avg,
 }
 
+/// The state of `group_concat(X [, SEP])`, a byte-for-byte model of SQLite's
+/// `GroupConcatCtx`: the accumulated text, how many values it holds, and the
+/// length of each separator so `xInverse` can strip the oldest value together
+/// with the separator after it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GroupConcat {
+    buf: Vec<u8>,
+    /// Non-NULL values currently accumulated (`nAccum`).
+    n_accum: usize,
+    /// The separator length assumed between values until one differs
+    /// (`nFirstSepLength`).
+    first_sep_len: usize,
+    /// Per-separator lengths, once one differed (`pnSepLengths`).
+    sep_lens: Option<Vec<usize>>,
+    /// Whether a value was appended since the accumulator last held none
+    /// (`str.mxAlloc != 0`): the next value then gets a separator.
+    started: bool,
+}
+
+/// The bytes of `v`'s text form (`sqlite3_value_text`).
+fn text_bytes(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Text(t) => t.as_bytes().to_vec(),
+        Value::Blob(b) => b.clone(),
+        other => eval::to_text(other).into_bytes(),
+    }
+}
+
+impl GroupConcat {
+    /// `groupConcatStep`.
+    pub(crate) fn step(&mut self, args: &[Value]) {
+        let Some(v) = args.first().filter(|v| !matches!(v, Value::Null)) else {
+            return;
+        };
+        let first_term = !self.started;
+        self.started = true;
+        if args.len() < 2 {
+            if first_term {
+                self.first_sep_len = 1;
+            } else {
+                self.buf.push(b',');
+            }
+        } else if first_term {
+            self.first_sep_len = match &args[1] {
+                Value::Null => 0,
+                sep => text_bytes(sep).len(),
+            };
+        } else {
+            let n_sep = match &args[1] {
+                Value::Null => 0,
+                sep => {
+                    let s = text_bytes(sep);
+                    self.buf.extend_from_slice(&s);
+                    s.len()
+                }
+            };
+            if n_sep != self.first_sep_len || self.sep_lens.is_some() {
+                let lens = self.sep_lens.get_or_insert_with(
+                    || alloc::vec![self.first_sep_len; self.n_accum.saturating_sub(1)],
+                );
+                lens.resize(self.n_accum.saturating_sub(1), self.first_sep_len);
+                lens.push(n_sep);
+            }
+        }
+        self.n_accum += 1;
+        self.buf.extend_from_slice(&text_bytes(v));
+    }
+
+    /// `groupConcatInverse`: drop the oldest value and the separator after it.
+    pub(crate) fn inverse(&mut self, args: &[Value]) {
+        let Some(v) = args.first().filter(|v| !matches!(v, Value::Null)) else {
+            return;
+        };
+        let mut n = text_bytes(v).len();
+        self.n_accum = self.n_accum.saturating_sub(1);
+        match &mut self.sep_lens {
+            Some(lens) => {
+                if self.n_accum > 0 && !lens.is_empty() {
+                    n += lens.remove(0);
+                }
+            }
+            // Removing the only value harmlessly over-counts.
+            None => n += self.first_sep_len,
+        }
+        if n >= self.buf.len() {
+            self.buf.clear();
+        } else {
+            self.buf.drain(..n);
+        }
+        if self.n_accum == 0 {
+            self.started = false;
+            self.sep_lens = None;
+        }
+    }
+
+    /// `groupConcatValue`: NULL once no value is accumulated.
+    pub(crate) fn value(&self) -> Value {
+        if self.n_accum == 0 {
+            Value::Null
+        } else {
+            Value::Text(crate::value::Text::from_bytes(self.buf.clone()))
+        }
+    }
+}
+
 impl RunAgg {
     /// A fresh running state for the built-in aggregate `lname` (lower-case), or
-    /// `None` when it has no incremental form here.
-    pub(crate) fn new(lname: &str, star: bool) -> Option<Self> {
+    /// `None` when it has no incremental form here. `coll` is the collation of
+    /// the first argument (`min`/`max` compare under it); `sliding` is set when
+    /// the frame's start is not `UNBOUNDED PRECEDING` (SQLite's `min`/`max` then
+    /// switch to their ephemeral index).
+    pub(crate) fn new(lname: &str, star: bool, coll: Collation, sliding: bool) -> Option<Self> {
         Some(match lname {
             "count" => RunAgg::Count { star, n: 0 },
             "sum" => RunAgg::Sum {
@@ -51,14 +182,18 @@ impl RunAgg {
                 kind: SumKind::Avg,
                 st: SumState::new(),
             },
-            "min" => RunAgg::MinMax {
-                max: false,
+            "min" | "max" if sliding => RunAgg::MinMaxIndex {
+                max: lname == "max",
+                coll,
+                entries: Vec::new(),
+                seq: 0,
+            },
+            "min" | "max" => RunAgg::MinMax {
+                max: lname == "max",
+                coll,
                 best: None,
             },
-            "max" => RunAgg::MinMax {
-                max: true,
-                best: None,
-            },
+            "group_concat" | "string_agg" => RunAgg::GroupConcat(GroupConcat::default()),
             _ => return None,
         })
     }
@@ -79,12 +214,12 @@ impl RunAgg {
                     st.step(v);
                 }
             }
-            RunAgg::MinMax { max, best } => {
+            RunAgg::MinMax { max, coll, best } => {
                 if let Some(v) = v {
                     let replace = match best {
                         None => true,
                         Some(b) => {
-                            let o = eval::compare(v, b);
+                            let o = cmp(v, b, *coll);
                             if *max {
                                 o == core::cmp::Ordering::Greater
                             } else {
@@ -97,19 +232,33 @@ impl RunAgg {
                     }
                 }
             }
+            RunAgg::MinMaxIndex {
+                coll, entries, seq, ..
+            } => {
+                if let Some(v) = v {
+                    *seq += 1;
+                    // After every entry not greater than `v` (equal values stay
+                    // in sequence order).
+                    let at = entries.partition_point(|(e, _)| cmp(e, v, *coll).is_le());
+                    entries.insert(at, (v.clone(), *seq));
+                }
+            }
+            RunAgg::GroupConcat(gc) => gc.step(args),
         }
     }
 
     /// Whether this aggregate can remove rows from the front of its frame
-    /// ([`inverse`](Self::inverse)) — SQLite's `xInverse`. `min`/`max` cannot.
+    /// ([`inverse`](Self::inverse)) — SQLite's `xInverse`. The plain `min`/
+    /// `max` fold cannot (SQLite never needs it to: its frame start is fixed).
     pub(crate) fn has_inverse(&self) -> bool {
         !matches!(self, RunAgg::MinMax { .. })
     }
 
     /// Remove one frame row previously passed to [`step`](Self::step) — the
     /// `xInverse` of `count` / `sum` / `total` / `avg` (`countInverse` /
-    /// `sumInverse`), so a sliding frame costs O(1) per row instead of a
-    /// re-fold. Only valid when [`has_inverse`](Self::has_inverse).
+    /// `sumInverse`), `group_concat`, and the `min`/`max` index delete, so a
+    /// sliding frame costs no re-fold. Only valid when
+    /// [`has_inverse`](Self::has_inverse).
     pub(crate) fn inverse(&mut self, args: &[Value]) {
         let v = args.first().filter(|v| !matches!(v, Value::Null));
         match self {
@@ -124,8 +273,19 @@ impl RunAgg {
                 }
             }
             RunAgg::MinMax { .. } => {
-                debug_assert!(false, "min/max have no inverse");
+                debug_assert!(false, "the plain min/max fold has no inverse");
             }
+            RunAgg::MinMaxIndex { coll, entries, .. } => {
+                // `OP_SeekGE` on the value alone, then `OP_Delete`: the oldest
+                // entry equal to `v`.
+                if let Some(v) = v {
+                    let at = entries.partition_point(|(e, _)| cmp(e, v, *coll).is_lt());
+                    if at < entries.len() {
+                        entries.remove(at);
+                    }
+                }
+            }
+            RunAgg::GroupConcat(gc) => gc.inverse(args),
         }
     }
 
@@ -139,6 +299,32 @@ impl RunAgg {
                 SumKind::Avg => st.avg().map(Value::Real).unwrap_or(Value::Null),
             },
             RunAgg::MinMax { best, .. } => best.clone().unwrap_or(Value::Null),
+            RunAgg::MinMaxIndex {
+                max, coll, entries, ..
+            } => {
+                // The index's last entry: the greatest value for `max`; for
+                // `min` (a descending index) the least value — in both cases
+                // the latest-added of equal values.
+                let pick = if *max {
+                    entries.last()
+                } else {
+                    match entries.first() {
+                        Some((least, _)) => {
+                            let run =
+                                entries.partition_point(|(e, _)| cmp(e, least, *coll).is_le());
+                            entries.get(run - 1)
+                        }
+                        None => None,
+                    }
+                };
+                pick.map(|(v, _)| v.clone()).unwrap_or(Value::Null)
+            }
+            RunAgg::GroupConcat(gc) => gc.value(),
         })
     }
+}
+
+/// Compare two non-NULL values under `coll` (`sqlite3MemCompare`).
+fn cmp(a: &Value, b: &Value, coll: Collation) -> core::cmp::Ordering {
+    super::cmp_order(a, b, false, None, coll)
 }

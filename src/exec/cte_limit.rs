@@ -36,6 +36,124 @@ pub(super) fn check(sel: &Select, limit: i32, view: &dyn Fn(&str) -> Option<Sele
     w.select(sel, false)
 }
 
+/// Run the `too many CTEs` check over an `INSERT` / `UPDATE` / `DELETE`.
+///
+/// SQLite resolves a DML statement's expressions — and the `WITH` clause in
+/// front of it — through the same CTE expander as a query. An `UPDATE` or
+/// `DELETE` has already given its target table a cursor by then (and an
+/// `UPDATE … FROM` its extra sources); an `INSERT`'s source query or `VALUES`
+/// rows are expanded before the target is opened. The statement is modelled as
+/// an equivalent query and checked with [`check`].
+pub(super) fn check_dml(
+    stmt: &crate::sql::ast::Statement,
+    limit: i32,
+    view: &dyn Fn(&str) -> Option<Select>,
+) -> Result<()> {
+    use crate::sql::ast::{FromClause, InsertSource, Join, JoinKind, Statement};
+    // The target takes a cursor but is never a CTE or view: a schema-qualified
+    // empty name matches neither.
+    let target = || TableRef {
+        name: alloc::string::String::new(),
+        schema: Some(alloc::string::String::new()),
+        alias: None,
+        subquery: None,
+        index_hint: None,
+        tvf_args: None,
+    };
+    let column = |e: &Expr| ResultColumn::Expr {
+        expr: e.clone(),
+        alias: None,
+        source: None,
+    };
+    let empty = || Select {
+        ctes: Vec::new(),
+        compound: Vec::new(),
+        distinct: false,
+        columns: Vec::new(),
+        from: None,
+        where_clause: None,
+        group_by: Vec::new(),
+        having: None,
+        window_defs: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        values_rows: 0,
+    };
+    let sel = match stmt {
+        Statement::Insert(ins) => {
+            if ins.ctes.is_empty() {
+                return Ok(());
+            }
+            match &ins.source {
+                InsertSource::Select(s) => {
+                    let mut s = (**s).clone();
+                    let mut ctes = ins.ctes.clone();
+                    ctes.append(&mut s.ctes);
+                    s.ctes = ctes;
+                    s
+                }
+                InsertSource::Values(rows) => {
+                    let mut s = empty();
+                    s.ctes = ins.ctes.clone();
+                    s.columns = rows.iter().flatten().map(column).collect();
+                    s
+                }
+                InsertSource::DefaultValues => return Ok(()),
+            }
+        }
+        Statement::Update(upd) => {
+            if upd.ctes.is_empty() {
+                return Ok(());
+            }
+            let mut s = empty();
+            s.ctes = upd.ctes.clone();
+            let mut joins = Vec::new();
+            if let Some(f) = &upd.from {
+                for t in core::iter::once(&f.first).chain(f.joins.iter().map(|j| &j.table)) {
+                    joins.push(Join {
+                        kind: JoinKind::Inner,
+                        table: t.clone(),
+                        on: None,
+                        natural: false,
+                        using: Vec::new(),
+                        cross: false,
+                    });
+                }
+                for j in &f.joins {
+                    s.columns.extend(j.on.iter().map(column));
+                }
+            }
+            s.from = Some(FromClause {
+                first: target(),
+                joins,
+            });
+            s.columns
+                .extend(upd.assignments.iter().map(|(_, e)| column(e)));
+            for (_, sub) in &upd.row_assignments {
+                s.columns.push(column(&Expr::Subquery(sub.clone())));
+            }
+            s.where_clause = upd.where_clause.clone();
+            s
+        }
+        Statement::Delete(del) => {
+            if del.ctes.is_empty() {
+                return Ok(());
+            }
+            let mut s = empty();
+            s.ctes = del.ctes.clone();
+            s.from = Some(FromClause {
+                first: target(),
+                joins: Vec::new(),
+            });
+            s.where_clause = del.where_clause.clone();
+            s
+        }
+        _ => return Ok(()),
+    };
+    check(&sel, limit, view)
+}
+
 /// Whether the statement mentions a `WITH` anywhere (else no check can fire).
 fn uses_cte(sel: &Select) -> bool {
     if !sel.ctes.is_empty() {

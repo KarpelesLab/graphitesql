@@ -29,8 +29,31 @@ const BP_COLLATE: u8 = 110; // postfix COLLATE binds tighter than any operator
 
 /// Parse a SQL string into a list of statements (split on `;`).
 pub fn parse(sql: &str) -> Result<Vec<Statement>> {
+    parse_with_limits(sql, ParseLimits::default())
+}
+
+/// [`parse`] under a connection's own parse-time [`ParseLimits`].
+pub(crate) fn parse_with_limits(sql: &str, limits: ParseLimits) -> Result<Vec<Statement>> {
+    parse_one_with_limits_deep(sql, limits).map(|(v, _)| v)
+}
+
+fn parse_one_with_limits_deep(sql: &str, limits: ParseLimits) -> Result<(Vec<Statement>, bool)> {
     let tokens = tokenize(sql)?;
-    parse_tokens(Parser::new(tokens, sql))
+    let mut parser = Parser::new(tokens, sql);
+    parser.limits = limits;
+    let deep = alloc::rc::Rc::new(core::cell::Cell::new(false));
+    parser.deep = Some(alloc::rc::Rc::clone(&deep));
+    let stmts = parse_tokens(parser)?;
+    Ok((stmts, deep.get()))
+}
+
+/// [`parse_one`] under a connection's own parse-time [`ParseLimits`]. Also
+/// reports whether the statement nests deeply (expression height or parser
+/// depth in the hundreds) — such a tree is better not copied around (e.g.
+/// into a statement cache).
+pub(crate) fn parse_one_with_limits(sql: &str, limits: ParseLimits) -> Result<(Statement, bool)> {
+    let (stmts, deep) = parse_one_with_limits_deep(sql, limits)?;
+    Ok((one_statement(stmts)?, deep))
 }
 
 /// Parse SQL given as raw bytes, which need not be valid UTF-8: SQLite accepts
@@ -60,10 +83,12 @@ fn parse_tokens(mut parser: Parser) -> Result<Vec<Statement>> {
         }
         parser.max_param = 0; // parameters are numbered per statement
         parser.register_ref = None; // `#N` diagnostics are per statement too
+        parser.depth.set(STMT_BASE_DEPTH);
         let result = parser.statement().and_then(|stmt| {
             if !parser.at_end() && !parser.check(&Token::Semicolon) {
                 Err(parser.err("expected ';' or end of input after statement"))
             } else {
+                crate::sql::depth::check_statement(&stmt, parser.limits.expr_depth)?;
                 Ok(stmt)
             }
         });
@@ -232,22 +257,57 @@ fn temp_object_schema(schema: Option<String>, unqualified_msg: &str) -> Result<O
     }
 }
 
-/// Maximum recursion depth for nested expressions and sub-selects.
+/// The parse-time limits SQLite enforces while building the parse tree.
 ///
-/// The parser is recursive descent, so an attacker-supplied string with very
-/// deep nesting (e.g. hundreds of `(`, `NOT`, or `CASE`) would otherwise
-/// overflow the native stack and abort the process. SQLite caps the same way
-/// via `SQLITE_MAX_EXPR_DEPTH` (default 1000), but its parse frames are tiny C
-/// frames; ours carry large `Expr`/`Select` values by value, so each level
-/// costs far more stack. We therefore cap well below the point where parsing
-/// would overflow even a small (2 MiB) thread stack, while still admitting far
-/// more nesting than any realistic query needs. Past the limit, parsing fails
-/// cleanly with [`Error::Parse`] instead of crashing the process.
+/// - `expr_depth` (`SQLITE_LIMIT_EXPR_DEPTH`): the maximum expression-tree
+///   height, checked as each node is built — `Expression tree is too large
+///   (maximum depth N)`. Parentheses add no height (SQLite builds no node for
+///   them); every operator, function, `CASE`, `CAST`, `COLLATE` and subquery
+///   adds one. The same limit bounds the *sum* of the heights of the enclosing
+///   expressions of a nested subquery (SQLite's name resolver accumulates
+///   `Parse.nHeight` as it descends), which is what limits nested scalar
+///   subqueries to a few dozen levels.
+/// - `parser_depth` (`SQLITE_LIMIT_PARSER_DEPTH`): the maximum depth of the
+///   LALR parser stack — `Recursion limit`. The recursive-descent parser
+///   emulates the stack depth each nested construct costs in SQLite's
+///   grammar (one entry per open parenthesis, three per nested function call,
+///   …), so nesting is refused at the same point.
+/// - `compound_select` (`SQLITE_LIMIT_COMPOUND_SELECT`): the maximum number of
+///   arms in one compound `SELECT` — `too many terms in compound SELECT`.
 ///
-/// The cap also protects the downstream binder/planner/evaluator, which recurse
-/// over the parsed AST and (for nested sub-selects especially) use even more
-/// stack per level than the parser does.
-const MAX_PARSE_DEPTH: usize = 30;
+/// Together these bound the depth of every tree the parser produces, which is
+/// what keeps the recursive passes over it (name resolution, planning,
+/// evaluation, `Clone`/`Drop`) inside the native stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParseLimits {
+    /// `SQLITE_LIMIT_EXPR_DEPTH` (`<= 0` disables the check).
+    pub expr_depth: i32,
+    /// `SQLITE_LIMIT_PARSER_DEPTH`.
+    pub parser_depth: i32,
+    /// `SQLITE_LIMIT_COMPOUND_SELECT` (`<= 0` disables the check).
+    pub compound_select: i32,
+}
+
+impl Default for ParseLimits {
+    fn default() -> Self {
+        let d = &crate::limits::DEFAULTS;
+        ParseLimits {
+            expr_depth: d[crate::limits::EXPR_DEPTH as usize],
+            parser_depth: d[crate::limits::PARSER_DEPTH as usize],
+            compound_select: d[crate::limits::COMPOUND_SELECT as usize],
+        }
+    }
+}
+
+/// Emulated LALR stack depth at the start of every statement: the initial
+/// state entry, the reduced (empty) `explain` prefix, plus one entry reserved
+/// for the innermost leaf token, which SQLite shifts before reducing it.
+const STMT_BASE_DEPTH: usize = 3;
+
+/// Expression height / parser depth past which a statement counts as deeply
+/// nested (see [`parse_one_with_limits`]).
+const DEEP_HEIGHT: u32 = 100;
+const DEEP_PARSER_DEPTH: usize = 300;
 
 struct Parser {
     tokens: Vec<Spanned>,
@@ -258,11 +318,21 @@ struct Parser {
     /// same-length UTF-8 shadow — see [`crate::sql::token::utf8_shadow`]).
     raw: Option<Vec<u8>>,
     pos: usize,
-    /// Current recursive-descent nesting depth (guarded by [`MAX_PARSE_DEPTH`]).
+    /// Emulated depth of SQLite's LALR parser stack at the current position
+    /// (see [`ParseLimits::parser_depth`]).
     ///
-    /// Shared via [`Rc`] so a [`DepthGuard`] can decrement it on drop without
+    /// Shared via [`Rc`] so a [`DepthGuard`] can restore it on drop without
     /// borrowing the parser, which stays mutably borrowed during recursion.
     depth: alloc::rc::Rc<core::cell::Cell<usize>>,
+    /// Parse-time limits.
+    limits: ParseLimits,
+    /// SQLite expression height (`Expr.nHeight`) of the expression most
+    /// recently returned by an expression-parsing method — a side channel that
+    /// lets each new node's height be derived from its children's without
+    /// re-walking them. A `SELECT` parse leaves its `heightOfSelect` here.
+    last_h: u32,
+    /// Set once the parse nests deeply (see [`parse_one_with_limits`]).
+    deep: Option<alloc::rc::Rc<core::cell::Cell<bool>>>,
     /// Largest positional parameter number assigned so far in the CURRENT
     /// statement. A bare `?` is numbered one greater (SQLite's rule), so its
     /// index is fixed by parse position rather than evaluation order (which would
@@ -302,16 +372,83 @@ struct RegisterRef {
     trigger_idx: usize,
 }
 
-/// Decrements the parser's depth counter when dropped, so recursion accounting
+/// Restores the parser's emulated stack depth when dropped, so the accounting
 /// stays balanced across every exit path (including the `?` operator).
 struct DepthGuard {
     depth: alloc::rc::Rc<core::cell::Cell<usize>>,
+    prev: usize,
 }
 
 impl core::ops::Drop for DepthGuard {
     fn drop(&mut self) {
-        self.depth.set(self.depth.get() - 1);
+        self.depth.set(self.prev);
     }
+}
+
+/// Whether `e` is SQLite's `EP_IsFalse` integer literal `0` — the operand that
+/// lets `sqlite3ExprAnd` fold a whole `AND` to `0` at parse time.
+fn is_false_literal(e: &Expr) -> bool {
+    matches!(e, Expr::Literal(Literal::Integer(0)))
+}
+
+/// Whether `e` contains a function call outside any subquery (SQLite's
+/// propagated `EP_HasFunc` flag), which blocks the parse-time `AND` fold.
+fn has_func(e: &Expr) -> bool {
+    let mut found = false;
+    crate::sql::ast::walk_shallow(e, &mut |n| {
+        if matches!(n, Expr::Function { .. }) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// `sqlite3PExprIsNull`: `x ISNULL` / `x NOTNULL` where `x` is a non-NULL
+/// literal (under any `+`/`-` prefixes) folds to the integer `0`/`1` at parse
+/// time, so a chain of them never grows the tree.
+fn fold_is_null(expr: Expr, negated: bool) -> Expr {
+    let mut p = &expr;
+    while let Expr::Unary {
+        op: UnaryOp::Negate | UnaryOp::Identity,
+        expr,
+    } = p
+    {
+        p = expr;
+    }
+    match p {
+        Expr::Literal(
+            Literal::Integer(_) | Literal::Real(_) | Literal::Str(_) | Literal::Blob(_),
+        ) => Expr::Literal(Literal::Integer(i64::from(negated))),
+        _ => Expr::IsNull {
+            expr: Box::new(expr),
+            negated,
+        },
+    }
+}
+
+/// An operator waiting for its right-hand operand in the iterative Pratt loop
+/// of [`Parser::expr_bp`].
+enum Pending {
+    /// A prefix operator.
+    Unary(UnaryOp),
+    /// `left OP …`, with the left operand's height.
+    Binary(Expr, u32, BinaryOp),
+    /// `left MATCH|REGEXP …` (function sugar), optionally negated.
+    FuncOp(Expr, u32, &'static str, bool),
+    /// `left NOT GLOB …`.
+    NotGlob(Expr, u32),
+    /// An open parenthesis; the row-value items before the current one and
+    /// their maximum height.
+    Paren(Vec<Expr>, u32),
+}
+
+/// One suspended level of [`Parser::expr_bp`]: what to build once the operand
+/// is complete, the binding power to resume with, and the emulated parser-
+/// stack depth the level occupies.
+struct Frame {
+    pending: Pending,
+    min_bp: u8,
+    cost: usize,
 }
 
 impl Parser {
@@ -321,7 +458,10 @@ impl Parser {
             source: String::from(source),
             raw: None,
             pos: 0,
-            depth: alloc::rc::Rc::new(core::cell::Cell::new(0)),
+            depth: alloc::rc::Rc::new(core::cell::Cell::new(STMT_BASE_DEPTH)),
+            limits: ParseLimits::default(),
+            last_h: 0,
+            deep: None,
             max_param: 0,
             in_trigger_body: false,
             trigger_body_err: None,
@@ -372,18 +512,59 @@ impl Parser {
         }
     }
 
-    /// Enter one level of recursion, erroring if the nesting limit is exceeded.
-    /// The returned guard decrements the counter when dropped, so every exit
-    /// path (including `?`) is balanced.
-    fn enter(&self) -> Result<DepthGuard> {
-        let d = self.depth.get();
-        if d >= MAX_PARSE_DEPTH {
-            return Err(Error::Parse("expression or query nesting too deep".into()));
-        }
-        self.depth.set(d + 1);
+    /// Push `cost` entries onto the emulated parser stack for the duration of
+    /// a nested construct, failing with SQLite's `Recursion limit` once the
+    /// stack would exceed [`ParseLimits::parser_depth`]. The returned guard
+    /// restores the previous depth when dropped, so every exit path (including
+    /// `?`) is balanced.
+    fn enter(&self, cost: usize) -> Result<DepthGuard> {
+        let d0 = self.depth.get();
+        self.at_depth(d0, cost)
+    }
+
+    /// Set the emulated parser-stack depth to `d0 + extra` — a clause of a
+    /// query whose expressions sit `extra` entries above the query's start
+    /// depth `d0` — until the returned guard drops.
+    fn at_depth(&self, d0: usize, extra: usize) -> Result<DepthGuard> {
+        let prev = self.depth.get();
+        self.set_depth(d0 + extra)?;
         Ok(DepthGuard {
             depth: alloc::rc::Rc::clone(&self.depth),
+            prev,
         })
+    }
+
+    /// Set the emulated parser-stack depth, checking the limit.
+    fn set_depth(&self, d: usize) -> Result<()> {
+        if d > DEEP_PARSER_DEPTH
+            && let Some(deep) = &self.deep
+        {
+            deep.set(true);
+        }
+        if d > self.limits.parser_depth.max(0) as usize {
+            return Err(Error::Parse("Recursion limit".into()));
+        }
+        self.depth.set(d);
+        Ok(())
+    }
+
+    /// Record `h` as the height of the expression just built (see
+    /// [`Parser::last_h`]), failing with SQLite's `Expression tree is too large`
+    /// once it exceeds [`ParseLimits::expr_depth`].
+    fn set_h(&mut self, h: u32) -> Result<()> {
+        let max = self.limits.expr_depth;
+        if max > 0 && h > max as u32 {
+            return Err(Error::Parse(format!(
+                "Expression tree is too large (maximum depth {max})"
+            )));
+        }
+        self.last_h = h;
+        if h > DEEP_HEIGHT
+            && let Some(d) = &self.deep
+        {
+            d.set(true);
+        }
+        Ok(())
     }
 
     fn at_end(&self) -> bool {
@@ -760,9 +941,10 @@ impl Parser {
     fn with_prefixed(&mut self) -> Result<Statement> {
         // Consume the CTE list once, then route by the keyword that follows it:
         // a `SELECT`/`VALUES` body, or an `INSERT … SELECT` the CTEs attach to.
-        let _guard = self.enter()?;
         self.expect_kw("with")?;
         let ctes = self.parse_cte_list()?;
+        // The statement body sits above `WITH wqlist` on the parser stack.
+        let _guard = self.enter(2)?;
         // In a trigger body, `WITH` may only prefix a SELECT/VALUES; a
         // WITH-prefixed INSERT/REPLACE/UPDATE/DELETE is a `near "<kw>": syntax
         // error` echoing the DML keyword (not `WITH`). Recorded, first-wins.
@@ -885,7 +1067,10 @@ impl Parser {
                 None
             };
             self.expect(&Token::LParen)?;
-            let select = Box::new(self.select()?);
+            // `WITH [wqlist COMMA] withnm eidlist_opt wqas LP select`.
+            let guard = self.enter(if ctes.is_empty() { 5 } else { 7 })?;
+            let select = self.select_boxed()?;
+            drop(guard);
             self.expect(&Token::RParen)?;
             ctes.push(Cte {
                 name,
@@ -900,13 +1085,24 @@ impl Parser {
         Ok(ctes)
     }
 
+    /// [`Parser::select`], boxed straight away: a `Select` is large, and the
+    /// callers that nest (subqueries) sit on the recursion path, so keeping it
+    /// out of their frames keeps deep nesting cheap.
+    #[inline(never)]
+    fn select_boxed(&mut self) -> Result<Box<Select>> {
+        Ok(Box::new(self.select()?))
+    }
+
+    /// Parse a (possibly `WITH`-prefixed) query, leaving its SQLite
+    /// `heightOfSelect` in [`Parser::last_h`].
+    #[inline(never)]
     fn select(&mut self) -> Result<Select> {
-        let _guard = self.enter()?;
-        let ctes = if self.eat_kw("with") {
-            self.parse_cte_list()?
-        } else {
-            Vec::new()
-        };
+        if !self.eat_kw("with") {
+            return self.select_body();
+        }
+        let ctes = self.parse_cte_list()?;
+        // `WITH wqlist selectnowith`.
+        let _guard = self.enter(2)?;
         let mut sel = self.select_body()?;
         sel.ctes = ctes;
         Ok(sel)
@@ -915,17 +1111,28 @@ impl Parser {
     /// Parse a SELECT/VALUES query body — the query core(s), any compound
     /// continuations, and the trailing `ORDER BY`/`LIMIT`/`OFFSET` — without a
     /// leading `WITH` clause (the caller attaches CTEs to the returned select).
+    #[inline(never)]
     fn select_body(&mut self) -> Result<Select> {
+        crate::util::stack::check()?;
         // First query core, then any compound continuations (left-associative).
         // Track whether the *last* core parsed is a `VALUES` clause: SQLite's
         // grammar attaches `ORDER BY`/`LIMIT` only to the `SELECT` form of a query
         // core, never the `VALUES` form, so a trailing `VALUES` core leaves no slot
         // for them (`VALUES (1),(2) ORDER BY 1` is `near "ORDER": syntax error`).
+        let d0 = self.depth.get();
         let mut last_is_values = self.check_kw("values");
         let mut outer = self.select_core()?;
+        // SQLite's `heightOfSelect`: the tallest expression of any arm.
+        let mut h = self.last_h;
+        let mut terms = 1usize;
         while let Some(op) = self.compound_op() {
             last_is_values = self.check_kw("values");
+            // `selectnowith multiselect_op oneselect`.
+            let g = self.at_depth(d0, 2)?;
             let right = self.select_core()?;
+            drop(g);
+            h = h.max(self.last_h);
+            terms += 1;
             outer.compound.push((op, right));
         }
 
@@ -936,21 +1143,34 @@ impl Parser {
         }
 
         // Trailing ORDER BY / LIMIT / OFFSET apply to the whole (compound) query.
+        // On the parser stack these sit above `SELECT distinct selcollist from
+        // where_opt groupby_opt having_opt` (+ `ORDER BY` / `orderby_opt LIMIT`).
         if self.eat_kw("order") {
             self.expect_kw("by")?;
+            let g = self.at_depth(d0, 9)?;
             outer.order_by.push(self.order_term()?);
+            h = h.max(self.last_h);
+            drop(g);
             while self.eat(&Token::Comma) {
+                let _g = self.at_depth(d0, 11)?;
                 outer.order_by.push(self.order_term()?);
+                h = h.max(self.last_h);
             }
         }
         if self.eat_kw("limit") {
+            let g = self.at_depth(d0, 9)?;
             outer.limit = Some(self.expr()?);
+            h = h.max(self.last_h);
+            drop(g);
+            let _g = self.at_depth(d0, 11)?;
             if self.eat_kw("offset") {
                 outer.offset = Some(self.expr()?);
+                h = h.max(self.last_h);
             } else if self.eat(&Token::Comma) {
                 // `LIMIT offset, count` form.
                 outer.offset = outer.limit.take();
                 outer.limit = Some(self.expr()?);
+                h = h.max(self.last_h);
             }
         }
 
@@ -978,6 +1198,13 @@ impl Parser {
                 "{clause} clause should come after {op} not before"
             )));
         }
+        // `SQLITE_LIMIT_COMPOUND_SELECT`, which SQLite does not apply to a
+        // compound ending in a (multi-row) `VALUES` clause.
+        let max_terms = self.limits.compound_select;
+        if max_terms > 0 && terms > max_terms as usize && !last_is_values {
+            return Err(Error::Parse("too many terms in compound SELECT".into()));
+        }
+        self.last_h = h;
         Ok(outer)
     }
 
@@ -1095,10 +1322,12 @@ impl Parser {
     /// Parse a single query core: `SELECT … FROM … WHERE … GROUP BY … HAVING …`
     /// (no `WITH`, compound, `ORDER BY`, or `LIMIT` — those are handled by the
     /// enclosing [`select`](Self::select)).
+    #[inline(never)]
     fn select_core(&mut self) -> Result<Select> {
         if self.check_kw("values") {
             return self.values_core();
         }
+        let d0 = self.depth.get();
         self.expect_kw("select")?;
         let distinct = if self.eat_kw("distinct") {
             true
@@ -1107,19 +1336,36 @@ impl Parser {
             false
         };
 
+        // Each clause's expressions sit above `SELECT distinct …` on SQLite's
+        // parser stack; the query's height (`heightOfSelect`) is that of its
+        // tallest result / WHERE / GROUP BY / HAVING expression.
+        let mut h = 0;
         let mut columns = Vec::new();
-        columns.push(self.result_column()?);
-        while self.eat(&Token::Comma) {
+        {
+            // `SELECT distinct sclp scanpt expr`.
+            let _g = self.at_depth(d0, 4)?;
+            self.last_h = 0;
             columns.push(self.result_column()?);
+            h = h.max(self.last_h);
+            while self.eat(&Token::Comma) {
+                self.last_h = 0;
+                columns.push(self.result_column()?);
+                h = h.max(self.last_h);
+            }
         }
 
         let from = if self.eat_kw("from") {
+            // `SELECT distinct selcollist FROM`.
+            let _g = self.at_depth(d0, 4)?;
             Some(self.tables_clause()?)
         } else {
             None
         };
         let where_clause = if self.eat_kw("where") {
-            Some(self.expr()?)
+            let _g = self.at_depth(d0, 5)?;
+            let e = self.expr()?;
+            h = h.max(self.last_h);
+            Some(e)
         } else {
             None
         };
@@ -1127,15 +1373,22 @@ impl Parser {
         let mut having = None;
         if self.eat_kw("group") {
             self.expect_kw("by")?;
+            let g = self.at_depth(d0, 7)?;
             group_by.push(self.expr()?);
+            h = h.max(self.last_h);
+            drop(g);
             while self.eat(&Token::Comma) {
+                let _g = self.at_depth(d0, 9)?;
                 group_by.push(self.expr()?);
+                h = h.max(self.last_h);
             }
         }
         // HAVING may appear without GROUP BY (the whole result is one group),
         // matching SQLite.
         if self.eat_kw("having") {
+            let _g = self.at_depth(d0, 7)?;
             having = Some(self.expr()?);
+            h = h.max(self.last_h);
         }
 
         // `WINDOW name AS (spec), …` named-window definitions.
@@ -1153,6 +1406,7 @@ impl Parser {
             resolve_window_def_chains(&mut window_defs)?;
         }
 
+        self.last_h = h;
         Ok(Select {
             ctes: Vec::new(),
             compound: Vec::new(),
@@ -1173,13 +1427,19 @@ impl Parser {
     /// Parse a `VALUES (…), (…), …` query, desugared to a `SELECT` of the first
     /// row `UNION ALL`-ed with the rest. Columns are named `column1`, `column2`,
     /// … as SQLite does.
+    #[inline(never)]
     fn values_core(&mut self) -> Result<Select> {
         self.expect_kw("values")?;
         let mut rows = Vec::new();
         rows.push(self.value_row()?);
+        let mut h = self.last_h;
         while self.eat(&Token::Comma) {
+            // `values COMMA LP nexprlist`.
+            let _g = self.enter(2)?;
             rows.push(self.value_row()?);
+            h = h.max(self.last_h);
         }
+        self.last_h = h;
         let make = |exprs: Vec<Expr>| -> Select {
             let columns = exprs
                 .into_iter()
@@ -1219,6 +1479,7 @@ impl Parser {
         Ok(core)
     }
 
+    #[inline(never)]
     fn result_column(&mut self) -> Result<ResultColumn> {
         if self.eat(&Token::Star) {
             return Ok(ResultColumn::Wildcard);
@@ -1287,6 +1548,7 @@ impl Parser {
         Ok(None)
     }
 
+    #[inline(never)]
     fn tables_clause(&mut self) -> Result<FromClause> {
         let first = self.table_ref()?;
         let mut joins = Vec::new();
@@ -1346,6 +1608,8 @@ impl Parser {
                         "a NATURAL join may not have an ON or USING clause".into(),
                     ));
                 }
+                // `stl_prefix nm dbnm as ON expr`.
+                let _g = self.enter(5)?;
                 on = Some(self.expr()?);
             } else if self.eat_kw("using") {
                 if natural {
@@ -1372,18 +1636,22 @@ impl Parser {
         Ok(FromClause { first, joins })
     }
 
+    #[inline(never)]
     fn table_ref(&mut self) -> Result<TableRef> {
         if self.eat(&Token::LParen) {
+            // `stl_prefix LP` on the parser stack.
+            let guard = self.enter(2)?;
             // A derived table: `(SELECT …) [AS] alias`.
             if self.check_kw("select") || self.check_kw("with") || self.check_kw("values") {
-                let select = self.select()?;
+                let select = self.select_boxed()?;
+                drop(guard);
                 self.expect(&Token::RParen)?;
                 let alias = self.opt_alias()?;
                 return Ok(TableRef {
                     name: String::new(),
                     schema: None,
                     alias,
-                    subquery: Some(Box::new(select)),
+                    subquery: Some(select),
                     index_hint: None,
                     tvf_args: None,
                 });
@@ -1395,6 +1663,7 @@ impl Parser {
             // the executor's flat join model does not represent yet, so we let
             // it surface as a parse error rather than mis-parse it.
             let mut inner = self.table_ref()?;
+            drop(guard);
             self.expect(&Token::RParen)?;
             // An alias written outside the parens overrides any inner one.
             if let Some(alias) = self.opt_alias()? {
@@ -1415,6 +1684,8 @@ impl Parser {
         }
         // A table-valued function: `name(args)` as a FROM source.
         let tvf_args = if self.eat(&Token::LParen) {
+            // `stl_prefix nm dbnm LP exprlist`.
+            let _g = self.enter(4)?;
             let mut args = Vec::new();
             if !self.check(&Token::RParen) {
                 args.push(self.expr()?);
@@ -1560,7 +1831,7 @@ impl Parser {
             self.expect_kw("values")?;
             InsertSource::DefaultValues
         } else if self.check_kw("select") || self.check_kw("with") {
-            InsertSource::Select(Box::new(self.select()?))
+            InsertSource::Select(self.select_boxed()?)
         } else {
             self.expect_kw("values")?;
             let mut rows = Vec::new();
@@ -1669,14 +1940,26 @@ impl Parser {
         Ok(cols)
     }
 
+    /// A parenthesized `VALUES` row, leaving the maximum height of its
+    /// expressions in [`Parser::last_h`].
     fn value_row(&mut self) -> Result<Vec<Expr>> {
         self.expect(&Token::LParen)?;
+        let d0 = self.depth.get();
         let mut row = Vec::new();
-        row.push(self.expr()?);
-        while self.eat(&Token::Comma) {
+        let mut h = 0;
+        {
+            // `VALUES LP expr`, then `VALUES LP nexprlist COMMA expr`.
+            let _g = self.at_depth(d0, 2)?;
             row.push(self.expr()?);
+            h = h.max(self.last_h);
+        }
+        while self.eat(&Token::Comma) {
+            let _g = self.at_depth(d0, 4)?;
+            row.push(self.expr()?);
+            h = h.max(self.last_h);
         }
         self.expect(&Token::RParen)?;
+        self.last_h = h;
         Ok(row)
     }
 
@@ -1731,9 +2014,9 @@ impl Parser {
                 self.expect(&Token::Eq)?;
                 self.expect(&Token::LParen)?;
                 if self.check_kw("select") || self.check_kw("values") || self.check_kw("with") {
-                    let select = self.select()?;
+                    let select = self.select_boxed()?;
                     self.expect(&Token::RParen)?;
-                    row_assignments.push((cols, Box::new(select)));
+                    row_assignments.push((cols, select));
                 } else {
                     let mut exprs = alloc::vec![self.expr()?];
                     while self.eat(&Token::Comma) {
@@ -2024,7 +2307,7 @@ impl Parser {
             self.expect(&Token::RParen)?;
         }
         self.expect_kw("as")?;
-        let select = Box::new(self.select()?);
+        let select = self.select_boxed()?;
         Ok(CreateView {
             if_not_exists,
             schema,
@@ -2120,7 +2403,7 @@ impl Parser {
         let (schema, name) = self.qualified_name()?;
         // `CREATE TABLE name AS SELECT …`.
         if self.eat_kw("as") {
-            let select = self.select()?;
+            let select = self.select_boxed()?;
             return Ok(CreateTable {
                 if_not_exists,
                 name,
@@ -2130,7 +2413,7 @@ impl Parser {
                 bad_table_option: None,
                 without_rowid: false,
                 strict: false,
-                as_select: Some(Box::new(select)),
+                as_select: Some(select),
             });
         }
         self.expect(&Token::LParen)?;
@@ -2662,199 +2945,447 @@ impl Parser {
         self.expr_bp(0)
     }
 
+    /// Parse an expression onto the end of `list` — keeping the (large)
+    /// expression value out of the caller's frame, which matters for the
+    /// callers on the nesting path (function arguments, `IN` lists).
+    #[inline(never)]
+    fn push_expr(&mut self, list: &mut Vec<Expr>) -> Result<()> {
+        let e = self.expr()?;
+        list.push(e);
+        Ok(())
+    }
+
+    /// Parse an expression whose operators all bind at least as tightly as
+    /// `min_bp`, leaving its SQLite height in [`Parser::last_h`].
+    ///
+    /// Prefix operators, parentheses and binary-operator chains — the
+    /// constructs that can nest thousands deep within SQLite's limits — are
+    /// handled iteratively with an explicit stack of suspended [`Frame`]s, so
+    /// they cost no native stack. Only the other constructs (function calls,
+    /// `CASE`, `CAST`, `IN`, `BETWEEN`, `LIKE`, subqueries) recurse, and their
+    /// nesting is bounded by the emulated parser-stack limit.
     fn expr_bp(&mut self, min_bp: u8) -> Result<Expr> {
-        let _guard = self.enter()?;
-        let mut left = self.prefix()?;
+        crate::util::stack::check()?;
+        let base = self.depth.get();
+        // Restores the emulated parser-stack depth on every exit path.
+        let _restore = DepthGuard {
+            depth: alloc::rc::Rc::clone(&self.depth),
+            prev: base,
+        };
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut cur_min = min_bp;
         loop {
-            // A postfix COLLATE binds tighter than any binary operator. The
-            // common case (`col COLLATE NOCASE = x`) is absorbed by
-            // `primary_collate`, but a COLLATE trailing a closed infix construct
-            // (`x IN (…) COLLATE C`, `x IN (SELECT …) COLLATE C`) lands here —
-            // SQLite's grammar then applies it to the whole expression.
-            if BP_COLLATE >= min_bp && self.check_kw("collate") {
+            if self.push_prefix(&mut stack, &mut cur_min)? {
+                continue;
+            }
+            if let Some(e) = self.operand_primary(&mut stack, &mut cur_min)? {
+                return Ok(e);
+            }
+        }
+    }
+
+    /// An operand position of [`Parser::expr_bp`] holding a primary
+    /// expression: parse it and run [`Parser::expr_reduce`]. Returns the
+    /// finished expression once the whole one is complete.
+    #[inline(never)]
+    fn operand_primary(
+        &mut self,
+        stack: &mut Vec<Frame>,
+        cur_min: &mut u8,
+    ) -> Result<Option<Expr>> {
+        let left = self.primary()?;
+        self.expr_reduce(stack, cur_min, left)
+    }
+
+    /// At an operand position of [`Parser::expr_bp`], push a prefix operator
+    /// or open parenthesis as a suspended frame. Returns whether one was
+    /// pushed. Out of line (and off the native recursion path, which runs
+    /// through [`Parser::operand_primary`]) so the frames on that path stay
+    /// small.
+    #[inline(never)]
+    fn push_prefix(&mut self, stack: &mut Vec<Frame>, cur_min: &mut u8) -> Result<bool> {
+        {
+            let (pending, cost, bp) = match self.peek() {
+                // `-9223372036854775808` (possibly after whitespace) is exactly
+                // i64::MIN — `primary` folds it into an integer literal.
+                Some(Token::Minus)
+                    if matches!(
+                        self.tokens.get(self.pos + 1).map(|s| &s.token),
+                        Some(Token::Int2Pow63)
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Some(Token::Minus) => {
+                    self.pos += 1;
+                    (Pending::Unary(UnaryOp::Negate), 1, BP_UNARY)
+                }
+                Some(Token::Plus) => {
+                    self.pos += 1;
+                    (Pending::Unary(UnaryOp::Identity), 1, BP_UNARY)
+                }
+                Some(Token::BitNot) => {
+                    self.pos += 1;
+                    (Pending::Unary(UnaryOp::BitNot), 1, BP_UNARY)
+                }
+                Some(Token::Word(w)) if w.eq_ignore_ascii_case("not") => {
+                    self.pos += 1;
+                    (Pending::Unary(UnaryOp::Not), 1, BP_NOT_PREFIX)
+                }
+                Some(Token::LParen)
+                    if !matches!(
+                        self.tokens.get(self.pos + 1).map(|s| &s.token),
+                        Some(Token::Word(w)) if w.eq_ignore_ascii_case("select")
+                            || w.eq_ignore_ascii_case("with")
+                            || w.eq_ignore_ascii_case("values")
+                    ) =>
+                {
+                    self.pos += 1;
+                    (Pending::Paren(Vec::new(), 0), 1, 0)
+                }
+                _ => return Ok(false),
+            };
+            self.set_depth(self.depth.get() + cost)?;
+            stack.push(Frame {
+                pending,
+                min_bp: *cur_min,
+                cost,
+            });
+            *cur_min = bp;
+            Ok(true)
+        }
+    }
+
+    /// The infix half of [`Parser::expr_bp`]: extend the complete operand
+    /// `left` (height in [`Parser::last_h`]) with postfix and infix operators,
+    /// reducing suspended frames as their operands complete. Returns the
+    /// finished expression once the stack is empty, or `None` after pushing a
+    /// frame that awaits a new operand.
+    #[inline(never)]
+    fn expr_reduce(
+        &mut self,
+        stack: &mut Vec<Frame>,
+        cur_min: &mut u8,
+        mut left: Expr,
+    ) -> Result<Option<Expr>> {
+        let mut lh = self.last_h;
+        loop {
+            // A postfix COLLATE binds tighter than any binary operator, so it
+            // applies to the operand just completed (`x COLLATE NOCASE = y`,
+            // `(…) COLLATE C`, `x IN (…) COLLATE C`).
+            if BP_COLLATE >= *cur_min && self.check_kw("collate") {
                 self.pos += 1;
                 let collation = self.ident()?;
                 left = Expr::Collate {
                     expr: Box::new(left),
                     collation,
                 };
+                lh += 1;
+                self.set_h(lh)?;
                 continue;
             }
-            let Some((op, bp)) = self.peek_infix() else {
-                break;
-            };
-            if bp < min_bp {
-                break;
-            }
-            left = self.infix(left, op, bp)?;
-        }
-        Ok(left)
-    }
-
-    fn prefix(&mut self) -> Result<Expr> {
-        match self.peek() {
-            Some(Token::Minus) => {
-                self.pos += 1;
-                // `-9223372036854775808` (possibly after whitespace) is exactly
-                // i64::MIN — fold it into an integer literal like SQLite, rather
-                // than negating the real that `2^63` would otherwise produce.
-                if matches!(self.peek(), Some(Token::Int2Pow63)) {
-                    self.pos += 1;
-                    return Ok(Expr::Literal(Literal::Integer(i64::MIN)));
-                }
-                Ok(Expr::Unary {
-                    op: UnaryOp::Negate,
-                    expr: Box::new(self.expr_bp(BP_UNARY)?),
-                })
-            }
-            Some(Token::Plus) => {
-                self.pos += 1;
-                Ok(Expr::Unary {
-                    op: UnaryOp::Identity,
-                    expr: Box::new(self.expr_bp(BP_UNARY)?),
-                })
-            }
-            Some(Token::BitNot) => {
-                self.pos += 1;
-                Ok(Expr::Unary {
-                    op: UnaryOp::BitNot,
-                    expr: Box::new(self.expr_bp(BP_UNARY)?),
-                })
-            }
-            Some(Token::Word(w)) if w.eq_ignore_ascii_case("not") => {
-                self.pos += 1;
-                Ok(Expr::Unary {
-                    op: UnaryOp::Not,
-                    expr: Box::new(self.expr_bp(BP_NOT_PREFIX)?),
-                })
-            }
-            _ => self.primary_collate(),
-        }
-    }
-
-    /// A primary expression, with any trailing `COLLATE name` postfix applied
-    /// (COLLATE binds tighter than every operator).
-    fn primary_collate(&mut self) -> Result<Expr> {
-        let mut e = self.primary()?;
-        while self.eat_kw("collate") {
-            let collation = self.ident()?;
-            e = Expr::Collate {
-                expr: Box::new(e),
-                collation,
-            };
-        }
-        Ok(e)
-    }
-
-    fn primary(&mut self) -> Result<Expr> {
-        match self.advance() {
-            Some(Token::Integer(i)) => Ok(Expr::Literal(Literal::Integer(i))),
-            // `2^63` used positively is a real, like any i64-overflowing integer.
-            Some(Token::Int2Pow63) => Ok(Expr::Literal(Literal::Real(9223372036854775808.0))),
-            Some(Token::Float(f)) => Ok(Expr::Literal(Literal::Real(f))),
-            Some(Token::Str(s)) => Ok(Expr::Literal(Literal::Str(s))),
-            Some(Token::RawStr(b)) => Ok(raw_text_literal(b)),
-            Some(Token::Blob(b)) => Ok(Expr::Literal(Literal::Blob(b))),
-            Some(Token::Param(p)) => {
-                // A `#N` variable (`#` followed by a digit) is a register
-                // reference (parse.y `expr ::= VARIABLE`), valid only in a
-                // nested parse — which user SQL never is. sqlite raises
-                // `near "#N": syntax error` from the reduce action but keeps
-                // processing the triggering token; emulate by recording the
-                // error and continuing with a placeholder expression, resolved
-                // by `apply_register_ref` once the statement parse settles.
-                if let crate::sql::token::Param::Named(name) = &p
-                    && name.as_bytes().first() == Some(&b'#')
-                    && name.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
-                {
-                    if self.register_ref.is_none() {
-                        let s = &self.tokens[self.pos - 1];
-                        self.register_ref = Some(RegisterRef {
-                            msg: format!("near \"{}\": syntax error", &self.source[s.start..s.end]),
-                            offset: s.start,
-                            trigger_idx: self.pos,
-                        });
+            if let Some((op, bp)) = self.peek_infix()
+                && bp >= *cur_min
+            {
+                // Operators whose right operand is a plain sub-expression are
+                // suspended on the explicit stack; the rest parse their own
+                // operands (bounded recursion).
+                let (pending, cost) = match op {
+                    InfixOp::Binary(b) => {
+                        self.pos += 1;
+                        (Pending::Binary(left, lh, b), 2)
                     }
-                    return Ok(Expr::Literal(Literal::Null));
-                }
-                // Number parameters by parse position (SQLite's rule) so a bare
-                // `?` binds to a fixed index regardless of evaluation order: a
-                // bare `?` becomes one greater than the largest number assigned so
-                // far; `?N` and named params just update / leave that maximum.
-                let p = match p {
-                    crate::sql::token::Param::Anonymous => {
-                        self.max_param += 1;
-                        crate::sql::token::Param::Numbered(self.max_param)
-                    }
-                    crate::sql::token::Param::Numbered(n) => {
-                        self.max_param = self.max_param.max(n);
-                        crate::sql::token::Param::Numbered(n)
-                    }
-                    named => named,
-                };
-                Ok(Expr::Parameter(p))
-            }
-            Some(Token::LParen) => {
-                if self.check_kw("select") || self.check_kw("with") || self.check_kw("values") {
-                    let sel = self.select()?;
-                    self.expect(&Token::RParen)?;
-                    Ok(Expr::Subquery(Box::new(sel)))
-                } else {
-                    let first = self.expr()?;
-                    if self.eat(&Token::Comma) {
-                        // A row value `(a, b, …)`.
-                        let mut items = alloc::vec![first];
-                        items.push(self.expr()?);
-                        while self.eat(&Token::Comma) {
-                            items.push(self.expr()?);
+                    InfixOp::Is => {
+                        self.pos += 1; // IS
+                        let negated = self.eat_kw("not");
+                        if self.eat_kw("null") {
+                            left = fold_is_null(left, negated);
+                            lh = if matches!(left, Expr::Literal(_)) {
+                                1
+                            } else {
+                                lh + 1
+                            };
+                            self.set_h(lh)?;
+                            continue;
                         }
-                        self.expect(&Token::RParen)?;
-                        Ok(Expr::RowValue(items))
+                        // `IS [NOT] DISTINCT FROM` is null-aware (in)equality:
+                        // `IS DISTINCT FROM` == `IS NOT`, `IS NOT DISTINCT
+                        // FROM` == `IS`.
+                        let distinct = self.eat_kw("distinct");
+                        if distinct {
+                            self.expect_kw("from")?;
+                        }
+                        let equality = if distinct { negated } else { !negated };
+                        let b = if equality {
+                            BinaryOp::Is
+                        } else {
+                            BinaryOp::IsNot
+                        };
+                        let cost = 2 + usize::from(negated) + 2 * usize::from(distinct);
+                        (Pending::Binary(left, lh, b), cost)
+                    }
+                    InfixOp::Func { name, negated } => {
+                        self.pos += 1; // the operator keyword
+                        (Pending::FuncOp(left, lh, name, negated), 2)
+                    }
+                    InfixOp::NotPrefixed
+                        if matches!(
+                            self.tokens.get(self.pos + 1).map(|s| &s.token),
+                            Some(Token::Word(w)) if w.eq_ignore_ascii_case("glob")
+                                || w.eq_ignore_ascii_case("match")
+                                || w.eq_ignore_ascii_case("regexp")
+                        ) =>
+                    {
+                        self.pos += 1; // NOT
+                        let Some(Token::Word(w)) = self.advance() else {
+                            unreachable!("checked above");
+                        };
+                        let pending = if w.eq_ignore_ascii_case("glob") {
+                            Pending::NotGlob(left, lh)
+                        } else if w.eq_ignore_ascii_case("match") {
+                            Pending::FuncOp(left, lh, "match", true)
+                        } else {
+                            Pending::FuncOp(left, lh, "regexp", true)
+                        };
+                        (pending, 3)
+                    }
+                    _ => {
+                        self.last_h = lh;
+                        left = self.infix(left, op, bp)?;
+                        lh = self.last_h;
+                        continue;
+                    }
+                };
+                self.set_depth(self.depth.get() + cost)?;
+                stack.push(Frame {
+                    pending,
+                    min_bp: *cur_min,
+                    cost,
+                });
+                *cur_min = bp + 1;
+                return Ok(None);
+            }
+            // No operator extends `left`: it completes the innermost frame.
+            let Some(frame) = stack.pop() else {
+                self.last_h = lh;
+                return Ok(Some(left));
+            };
+            self.depth.set(self.depth.get() - frame.cost);
+            *cur_min = frame.min_bp;
+            match frame.pending {
+                Pending::Unary(op) => {
+                    left = Expr::Unary {
+                        op,
+                        expr: Box::new(left),
+                    };
+                    lh += 1;
+                }
+                Pending::Binary(l, h, b) => {
+                    // `sqlite3ExprAnd`: an AND with a literal `0` operand and no
+                    // function call on either side folds to `0` at parse time.
+                    if b == BinaryOp::And
+                        && (is_false_literal(&l) || is_false_literal(&left))
+                        && !has_func(&l)
+                        && !has_func(&left)
+                    {
+                        left = Expr::Literal(Literal::Integer(0));
+                        lh = 1;
                     } else {
-                        self.expect(&Token::RParen)?;
-                        Ok(Expr::Paren(Box::new(first)))
+                        left = Expr::Binary {
+                            op: b,
+                            left: Box::new(l),
+                            right: Box::new(left),
+                        };
+                        lh = lh.max(h) + 1;
+                    }
+                }
+                Pending::FuncOp(l, h, name, negated) => {
+                    left = self.func_operator(name, l, left, negated)?;
+                    lh = lh.max(h) + 1 + u32::from(negated);
+                }
+                Pending::NotGlob(l, h) => {
+                    left = Expr::Unary {
+                        op: UnaryOp::Not,
+                        expr: Box::new(Expr::Binary {
+                            op: BinaryOp::Glob,
+                            left: Box::new(l),
+                            right: Box::new(left),
+                        }),
+                    };
+                    lh = lh.max(h) + 2;
+                }
+                Pending::Paren(mut items, h) => {
+                    if self.eat(&Token::Comma) {
+                        // Another row-value item: `LP nexprlist COMMA expr`.
+                        items.push(left);
+                        let cost = 3;
+                        self.set_depth(self.depth.get() + cost)?;
+                        stack.push(Frame {
+                            pending: Pending::Paren(items, h.max(lh)),
+                            min_bp: *cur_min,
+                            cost,
+                        });
+                        *cur_min = 0;
+                        return Ok(None);
+                    }
+                    self.expect(&Token::RParen)?;
+                    if items.is_empty() {
+                        // Parentheses build no node in SQLite (no height), and
+                        // redundant ones collapse: `((x))` is `(x)`.
+                        if !matches!(left, Expr::Paren(_)) {
+                            left = Expr::Paren(Box::new(left));
+                        }
+                    } else {
+                        // A row value `(a, b, …)` (a `TK_VECTOR` node).
+                        items.push(left);
+                        left = Expr::RowValue(items);
+                        lh = lh.max(h) + 1;
                     }
                 }
             }
-            Some(Token::Ident(name)) => {
+            self.set_h(lh)?;
+        }
+    }
+
+    /// A primary (operand) expression other than a prefix operator or a
+    /// parenthesized expression, which [`Parser::expr_bp`] handles itself.
+    /// Leaves the expression's height in [`Parser::last_h`].
+    ///
+    /// This sits on the native recursion path of every nested function call,
+    /// `CASE`, `CAST` and subquery, so it is kept a thin dispatcher (a small
+    /// stack frame even in debug builds); the bulkier arms live out of line.
+    #[inline(never)]
+    fn primary(&mut self) -> Result<Expr> {
+        self.last_h = 1;
+        let Some(tok) = self.advance() else {
+            return Err(Error::Parse("incomplete input".into()));
+        };
+        match tok {
+            Token::Integer(i) => Ok(Expr::Literal(Literal::Integer(i))),
+            // `-9223372036854775808` (possibly after whitespace) is exactly
+            // i64::MIN — fold it into an integer literal like SQLite, rather
+            // than negating the real that `2^63` would otherwise produce.
+            // (SQLite's tree still holds the minus: height 2.) `expr_bp` only
+            // leaves a minus to this point when `2^63` follows.
+            Token::Minus => {
+                self.expect(&Token::Int2Pow63)?;
+                self.last_h = 2;
+                Ok(Expr::Literal(Literal::Integer(i64::MIN)))
+            }
+            // `2^63` used positively is a real, like any i64-overflowing integer.
+            Token::Int2Pow63 => Ok(Expr::Literal(Literal::Real(9223372036854775808.0))),
+            Token::Float(f) => Ok(Expr::Literal(Literal::Real(f))),
+            Token::Str(s) => Ok(Expr::Literal(Literal::Str(s))),
+            Token::RawStr(b) => {
+                self.last_h = 2;
+                Ok(raw_text_literal(b))
+            }
+            Token::Blob(b) => Ok(Expr::Literal(Literal::Blob(b))),
+            Token::Param(p) => Ok(self.param_expr(p)),
+            // `expr_bp` only leaves a parenthesized *query* to this point.
+            Token::LParen => self.paren_subquery(),
+            Token::Ident(name) => {
                 let dq = self.prev_is_double_quoted();
                 self.after_name(name, true, dq)
             }
-            Some(Token::Word(w)) => {
-                let lw = w.to_ascii_lowercase();
-                match lw.as_str() {
-                    "null" => Ok(Expr::Literal(Literal::Null)),
-                    "true" => Ok(Expr::Literal(Literal::Boolean(true))),
-                    "false" => Ok(Expr::Literal(Literal::Boolean(false))),
-                    // SQL date/time keywords (UTC), equivalent to the
-                    // `date`/`time`/`datetime` functions on `'now'`.
-                    "current_date" => Ok(now_datetime_fn("date")),
-                    "current_time" => Ok(now_datetime_fn("time")),
-                    "current_timestamp" => Ok(now_datetime_fn("datetime")),
-                    "case" => self.case_expr(),
-                    "cast" => self.cast_expr(),
-                    "raise" if self.check(&Token::LParen) => self.raise_expr(),
-                    "exists" => {
-                        self.expect(&Token::LParen)?;
-                        let sel = self.select()?;
-                        self.expect(&Token::RParen)?;
-                        Ok(Expr::Exists {
-                            select: Box::new(sel),
-                            negated: false,
-                        })
-                    }
-                    // `ALL`/`DISTINCT` are quantifiers, valid only after `SELECT`
-                    // or as the first token inside an aggregate call. In any other
-                    // (expression-operand) position SQLite rejects them as reserved
-                    // keywords, e.g. `1 > ALL (SELECT …)` → `near "ALL"`.
-                    "all" | "distinct" => Err(self.syntax_error(self.pos - 1)),
-                    _ if is_reserved_keyword(&lw) => Err(self.syntax_error(self.pos - 1)),
-                    _ => self.after_name(w, false, false),
-                }
-            }
-            None => Err(Error::Parse("incomplete input".into())),
+            Token::Word(w) => self.word_primary(w),
             _ => Err(self.syntax_error(self.pos - 1)),
         }
+    }
+
+    /// A bound parameter (`?`, `?N`, `:name`, …) just consumed by [`primary`].
+    #[inline(never)]
+    fn param_expr(&mut self, p: crate::sql::token::Param) -> Expr {
+        // A `#N` variable (`#` followed by a digit) is a register reference
+        // (parse.y `expr ::= VARIABLE`), valid only in a nested parse — which
+        // user SQL never is. sqlite raises `near "#N": syntax error` from the
+        // reduce action but keeps processing the triggering token; emulate by
+        // recording the error and continuing with a placeholder expression,
+        // resolved by `apply_register_ref` once the statement parse settles.
+        if let crate::sql::token::Param::Named(name) = &p
+            && name.as_bytes().first() == Some(&b'#')
+            && name.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+        {
+            if self.register_ref.is_none() {
+                let s = &self.tokens[self.pos - 1];
+                self.register_ref = Some(RegisterRef {
+                    msg: format!("near \"{}\": syntax error", &self.source[s.start..s.end]),
+                    offset: s.start,
+                    trigger_idx: self.pos,
+                });
+            }
+            return Expr::Literal(Literal::Null);
+        }
+        // Number parameters by parse position (SQLite's rule) so a bare `?`
+        // binds to a fixed index regardless of evaluation order: a bare `?`
+        // becomes one greater than the largest number assigned so far; `?N` and
+        // named params just update / leave that maximum.
+        let p = match p {
+            crate::sql::token::Param::Anonymous => {
+                self.max_param += 1;
+                crate::sql::token::Param::Numbered(self.max_param)
+            }
+            crate::sql::token::Param::Numbered(n) => {
+                self.max_param = self.max_param.max(n);
+                crate::sql::token::Param::Numbered(n)
+            }
+            named => named,
+        };
+        Expr::Parameter(p)
+    }
+
+    /// `( select )` as a scalar subquery; the `(` is consumed.
+    #[inline(never)]
+    fn paren_subquery(&mut self) -> Result<Expr> {
+        let guard = self.enter(1)?; // `LP select`
+        let sel = self.select_boxed()?;
+        drop(guard);
+        self.expect(&Token::RParen)?;
+        self.set_h(self.last_h + 1)?;
+        Ok(Expr::Subquery(sel))
+    }
+
+    /// A primary expression introduced by the bare word `w` (just consumed):
+    /// a keyword literal or construct, or a column / function name.
+    #[inline(never)]
+    fn word_primary(&mut self, w: String) -> Result<Expr> {
+        let lw = w.to_ascii_lowercase();
+        match lw.as_str() {
+            "null" => Ok(Expr::Literal(Literal::Null)),
+            "true" => Ok(Expr::Literal(Literal::Boolean(true))),
+            "false" => Ok(Expr::Literal(Literal::Boolean(false))),
+            // SQL date/time keywords (UTC), equivalent to the
+            // `date`/`time`/`datetime` functions on `'now'`.
+            "current_date" => Ok(now_datetime_fn("date")),
+            "current_time" => Ok(now_datetime_fn("time")),
+            "current_timestamp" => Ok(now_datetime_fn("datetime")),
+            "case" => self.case_expr(),
+            "cast" => self.cast_expr(),
+            "raise" if self.check(&Token::LParen) => self.raise_expr(),
+            "exists" => self.exists_expr(),
+            // `ALL`/`DISTINCT` are quantifiers, valid only after `SELECT`
+            // or as the first token inside an aggregate call. In any other
+            // (expression-operand) position SQLite rejects them as reserved
+            // keywords, e.g. `1 > ALL (SELECT …)` → `near "ALL"`.
+            "all" | "distinct" => Err(self.syntax_error(self.pos - 1)),
+            _ if is_reserved_keyword(&lw) => Err(self.syntax_error(self.pos - 1)),
+            _ => self.after_name(w, false, false),
+        }
+    }
+
+    /// `EXISTS ( select )`; the `EXISTS` is consumed.
+    #[inline(never)]
+    fn exists_expr(&mut self) -> Result<Expr> {
+        self.expect(&Token::LParen)?;
+        let guard = self.enter(2)?; // `EXISTS LP select`
+        let sel = self.select_boxed()?;
+        drop(guard);
+        self.expect(&Token::RParen)?;
+        self.set_h(self.last_h + 1)?;
+        Ok(Expr::Exists {
+            select: sel,
+            negated: false,
+        })
     }
 
     /// Continue parsing after a name: `name`, `tbl.col`, or `func(args)`.
@@ -2863,6 +3394,7 @@ impl Parser {
     /// parsing — a quoted name is never a function). `dq` narrows that to the
     /// *double-quote* form specifically, which is the only one SQLite flags as a
     /// possible string-literal typo when the bare name fails to resolve.
+    #[inline(never)]
     fn after_name(&mut self, name: String, quoted: bool, dq: bool) -> Result<Expr> {
         // Span of the bare name token (already consumed, at `pos-1`), captured
         // before any further tokens are eaten so a bare column reference keeps
@@ -2875,6 +3407,9 @@ impl Parser {
             let mut schema = None;
             let mut table = name;
             let mut column = self.ident()?;
+            // SQLite builds `tbl.col` as a `TK_DOT` node over two names (height
+            // 2), and `schema.tbl.col` as two of them (height 3).
+            self.last_h = 2;
             // A third dotted part means `schema.table.column`: keep the database
             // qualifier so resolution can verify it names the table's actual
             // database (SQLite rejects a mismatched qualifier even when the named
@@ -2883,6 +3418,7 @@ impl Parser {
                 schema = Some(table);
                 table = column;
                 column = self.ident()?;
+                self.last_h = 3;
             }
             // A table-qualified reference never gets the string-literal hint.
             // The column name was the last token consumed, so `pos-1` spans it.
@@ -2903,22 +3439,14 @@ impl Parser {
         })
     }
 
+    /// A function call `name(…)`; the `(` is consumed. Parses the argument
+    /// list (the part that nests) here and leaves the rest to
+    /// [`Parser::finish_function_call`], keeping this frame small.
+    #[inline(never)]
     fn function_call(&mut self, name: String, name_span: Span) -> Result<Expr> {
         if self.eat(&Token::Star) {
             self.expect(&Token::RParen)?;
-            let filter = self.filter_clause()?;
-            let over = self.window_over()?;
-            reject_filter_on_nonaggregate_window(&name, &filter, &over)?;
-            return Ok(Expr::Function {
-                name,
-                distinct: false,
-                args: Vec::new(),
-                star: true,
-                filter,
-                order_by: Vec::new(),
-                over,
-                span: name_span,
-            });
+            return self.finish_function_call(name, name_span, false, None, 1);
         }
         let distinct = self.eat_kw("distinct");
         // `ALL` is the (default) opposite of `DISTINCT`; accept and ignore it so
@@ -2929,12 +3457,52 @@ impl Parser {
             let _ = self.eat_kw("all");
         }
         let mut args = Vec::new();
+        let mut h = 0;
         if !self.check(&Token::RParen) {
-            args.push(self.expr()?);
+            let d0 = self.depth.get();
+            // `idj LP distinct expr`, then `idj LP distinct nexprlist COMMA expr`.
+            let g = self.at_depth(d0, 3)?;
+            self.push_expr(&mut args)?;
+            h = self.last_h;
+            drop(g);
             while self.eat(&Token::Comma) {
-                args.push(self.expr()?);
+                let _g = self.at_depth(d0, 5)?;
+                self.push_expr(&mut args)?;
+                h = h.max(self.last_h);
             }
         }
+        self.finish_function_call(name, name_span, distinct, Some(args), h + 1)
+    }
+
+    /// The tail of [`Parser::function_call`] after its arguments (`args` is
+    /// `None` for `name(*)`): an aggregate `ORDER BY`, the closing `)`, any
+    /// `FILTER`/`OVER`, and the `iif`/`lag`/`lead` rewrites. `h` is the call's
+    /// height.
+    #[inline(never)]
+    fn finish_function_call(
+        &mut self,
+        name: String,
+        name_span: Span,
+        distinct: bool,
+        args: Option<Vec<Expr>>,
+        h: u32,
+    ) -> Result<Expr> {
+        let Some(mut args) = args else {
+            let filter = self.filter_clause()?;
+            let over = self.window_over()?;
+            reject_filter_on_nonaggregate_window(&name, &filter, &over)?;
+            self.set_h(h)?;
+            return Ok(Expr::Function {
+                name,
+                distinct: false,
+                args: Vec::new(),
+                star: true,
+                filter,
+                order_by: Vec::new(),
+                over,
+                span: name_span,
+            });
+        };
         // `ORDER BY …` inside an aggregate call (e.g. `group_concat(x ORDER BY y)`).
         let mut order_by = Vec::new();
         if self.eat_kw("order") {
@@ -2948,6 +3516,7 @@ impl Parser {
         let filter = self.filter_clause()?;
         let over = self.window_over()?;
         reject_filter_on_nonaggregate_window(&name, &filter, &over)?;
+        self.set_h(h)?;
         // SQLite implements `iif(...)`/`if(...)` as a CASE expression: the
         // arguments are `(when, then)` pairs with an optional trailing ELSE,
         // evaluated with short-circuit semantics so an untaken branch is never
@@ -3170,28 +3739,46 @@ impl Parser {
         }
     }
 
+    #[inline(never)]
     fn case_expr(&mut self) -> Result<Expr> {
+        let d0 = self.depth.get();
+        let mut h = 0;
         let operand = if !self.check_kw("when") {
-            Some(Box::new(self.expr()?))
+            let _g = self.at_depth(d0, 1)?; // `CASE expr`
+            let e = self.expr()?;
+            h = self.last_h;
+            Some(Box::new(e))
         } else {
             None
         };
         let mut when_then = Vec::new();
         while self.eat_kw("when") {
+            // `CASE case_operand [case_exprlist] WHEN expr THEN expr`.
+            let extra = if when_then.is_empty() { 3 } else { 4 };
+            let g = self.at_depth(d0, extra)?;
             let cond = self.expr()?;
+            h = h.max(self.last_h);
+            drop(g);
             self.expect_kw("then")?;
+            let g = self.at_depth(d0, extra + 2)?;
             let result = self.expr()?;
+            h = h.max(self.last_h);
+            drop(g);
             when_then.push((cond, result));
         }
         if when_then.is_empty() {
             return Err(self.err("CASE requires at least one WHEN"));
         }
         let else_result = if self.eat_kw("else") {
-            Some(Box::new(self.expr()?))
+            let _g = self.at_depth(d0, 4)?; // `CASE case_operand case_exprlist ELSE`
+            let e = self.expr()?;
+            h = h.max(self.last_h);
+            Some(Box::new(e))
         } else {
             None
         };
         self.expect_kw("end")?;
+        self.set_h(h + 1)?;
         Ok(Expr::Case {
             operand,
             when_then,
@@ -3199,9 +3786,13 @@ impl Parser {
         })
     }
 
+    #[inline(never)]
     fn cast_expr(&mut self) -> Result<Expr> {
         self.expect(&Token::LParen)?;
+        let guard = self.enter(2)?; // `CAST LP expr`
         let expr = Box::new(self.expr()?);
+        drop(guard);
+        let h = self.last_h + 1;
         self.expect_kw("as")?;
         // A type name is zero or more bare words, optionally followed by a size
         // suffix `(n[,m])` (e.g. `VARCHAR(10)`, `DECIMAL(10,2)`). Only the words
@@ -3222,6 +3813,7 @@ impl Parser {
             }
         }
         self.expect(&Token::RParen)?;
+        self.set_h(h)?;
         Ok(Expr::Cast { expr, type_name })
     }
 
@@ -3230,15 +3822,19 @@ impl Parser {
     /// function call whose first argument is the lower-cased action keyword and
     /// whose optional second argument is the message; the executor recognizes this
     /// shape and turns it into the appropriate abort/ignore behavior.
+    #[inline(never)]
     fn raise_expr(&mut self) -> Result<Expr> {
         self.expect(&Token::LParen)?;
         let action = self.ident()?.to_ascii_lowercase();
         let mut args = alloc::vec![Expr::Literal(Literal::Str(action.clone()))];
+        let mut h = 1;
         match action.as_str() {
             "ignore" => {}
             "abort" | "fail" | "rollback" => {
                 self.expect(&Token::Comma)?;
+                let _g = self.enter(4)?; // `RAISE LP raisetype COMMA expr`
                 let msg = self.expr()?;
+                h = self.last_h + 1;
                 args.push(msg);
             }
             _ => {
@@ -3246,6 +3842,7 @@ impl Parser {
             }
         }
         self.expect(&Token::RParen)?;
+        self.set_h(h)?;
         Ok(Expr::Function {
             name: String::from("raise"),
             distinct: false,
@@ -3315,105 +3912,53 @@ impl Parser {
         Some(op)
     }
 
-    fn infix(&mut self, left: Expr, op: InfixOp, bp: u8) -> Result<Expr> {
+    /// Apply one of the infix operators [`Parser::expr_reduce`] does not
+    /// suspend on its explicit stack — those that parse their own right-hand
+    /// operands — to `left`, whose height is in [`Parser::last_h`]. Leaves the
+    /// result's height there.
+    #[inline(never)]
+    fn infix(&mut self, left: Expr, op: InfixOp, _bp: u8) -> Result<Expr> {
+        let lh = self.last_h;
+        self.pos += 1; // the operator keyword
         match op {
-            InfixOp::Binary(b) => {
-                self.pos += 1;
-                // Left-associative: right side binds at bp+1.
-                let right = self.expr_bp(bp + 1)?;
-                Ok(Expr::Binary {
-                    op: b,
-                    left: Box::new(left),
-                    right: Box::new(right),
-                })
-            }
-            InfixOp::Is => {
-                self.pos += 1; // IS
-                let negated = self.eat_kw("not");
-                if self.eat_kw("null") {
-                    return Ok(Expr::IsNull {
-                        expr: Box::new(left),
-                        negated,
-                    });
-                }
-                // `IS [NOT] DISTINCT FROM` is null-aware (in)equality: `IS DISTINCT
-                // FROM` == `IS NOT`, `IS NOT DISTINCT FROM` == `IS`.
-                let distinct = self.eat_kw("distinct");
-                if distinct {
-                    self.expect_kw("from")?;
-                }
-                let right = self.expr_bp(bp + 1)?;
-                let equality = if distinct { negated } else { !negated };
-                Ok(Expr::Binary {
-                    op: if equality {
-                        BinaryOp::Is
-                    } else {
-                        BinaryOp::IsNot
-                    },
-                    left: Box::new(left),
-                    right: Box::new(right),
-                })
-            }
-            InfixOp::IsNullKw { negated } => {
-                self.pos += 1;
-                Ok(Expr::IsNull {
-                    expr: Box::new(left),
-                    negated,
-                })
-            }
-            InfixOp::In { negated } => {
-                self.pos += 1; // IN
-                self.parse_in(left, negated)
-            }
-            InfixOp::Between { negated } => {
-                self.pos += 1; // BETWEEN
-                self.parse_between(left, negated)
-            }
-            InfixOp::Like { negated } => {
-                self.pos += 1; // LIKE
-                self.parse_like(left, negated)
-            }
-            InfixOp::Func { name, negated } => {
-                self.pos += 1; // the operator keyword
-                let right = self.expr_bp(bp + 1)?;
-                self.func_operator(name, left, right, negated)
-            }
+            InfixOp::IsNullKw { negated } => self.is_null_node(left, lh, negated),
+            InfixOp::In { negated } => self.parse_in(left, lh, negated),
+            InfixOp::Between { negated } => self.parse_between(left, lh, negated),
+            InfixOp::Like { negated } => self.parse_like(left, lh, negated),
             InfixOp::NotPrefixed => {
-                // NOT IN / NOT LIKE / NOT GLOB / NOT BETWEEN
-                self.pos += 1; // NOT
+                // NOT IN / NOT LIKE / NOT BETWEEN / NOT NULL (NOT GLOB / MATCH /
+                // REGEXP are suspended by `expr_reduce`).
                 if self.eat_kw("in") {
-                    self.parse_in(left, true)
+                    self.parse_in(left, lh, true)
                 } else if self.eat_kw("between") {
-                    self.parse_between(left, true)
+                    self.parse_between(left, lh, true)
                 } else if self.eat_kw("like") {
-                    self.parse_like(left, true)
-                } else if self.eat_kw("glob") {
-                    let right = self.expr_bp(bp + 1)?;
-                    Ok(Expr::Unary {
-                        op: UnaryOp::Not,
-                        expr: Box::new(Expr::Binary {
-                            op: BinaryOp::Glob,
-                            left: Box::new(left),
-                            right: Box::new(right),
-                        }),
-                    })
-                } else if self.eat_kw("match") {
-                    let right = self.expr_bp(bp + 1)?;
-                    self.func_operator("match", left, right, true)
-                } else if self.eat_kw("regexp") {
-                    let right = self.expr_bp(bp + 1)?;
-                    self.func_operator("regexp", left, right, true)
+                    self.parse_like(left, lh, true)
                 } else if self.eat_kw("null") {
                     // `expr NOT NULL` is the postfix form of `expr IS NOT NULL`.
-                    Ok(Expr::IsNull {
-                        expr: Box::new(left),
-                        negated: true,
-                    })
+                    self.is_null_node(left, lh, true)
                 } else {
                     Err(self.err("expected IN/LIKE/GLOB/BETWEEN/NULL after NOT"))
                 }
             }
+            // Handled (suspended) by `expr_reduce`, never routed here.
+            InfixOp::Binary(_) | InfixOp::Is | InfixOp::Func { .. } => {
+                Err(self.syntax_error(self.pos - 1))
+            }
         }
+    }
+
+    /// `left ISNULL` / `left NOTNULL` (and `IS [NOT] NULL`), folded like
+    /// SQLite's `sqlite3PExprIsNull`; `lh` is `left`'s height.
+    #[inline(never)]
+    fn is_null_node(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
+        let e = fold_is_null(left, negated);
+        self.set_h(if matches!(e, Expr::Literal(_)) {
+            1
+        } else {
+            lh + 1
+        })?;
+        Ok(e)
     }
 
     /// Build the function-call sugar `left OP right` ⇒ `name(right, left)`
@@ -3442,10 +3987,19 @@ impl Parser {
     /// Parse the right-hand side of `text LIKE pattern [ESCAPE c]`. Without
     /// `ESCAPE` this is `BinaryOp::Like`; with it, the SQLite 3-argument
     /// `like(pattern, text, escape)` function form. `NOT LIKE` wraps in `NOT`.
-    fn parse_like(&mut self, left: Expr, negated: bool) -> Result<Expr> {
+    /// `lh` is `left`'s height.
+    #[inline(never)]
+    fn parse_like(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
+        let d0 = self.depth.get();
+        let g = self.at_depth(d0, 2)?; // `expr likeop expr`
         let pattern = self.expr_bp(BP_EQ + 1)?;
+        drop(g);
+        let mut h = lh.max(self.last_h);
         let escape = if self.eat_kw("escape") {
-            Some(self.expr_bp(BP_EQ + 1)?)
+            let _g = self.at_depth(d0, 4)?; // `expr likeop expr ESCAPE expr`
+            let e = self.expr_bp(BP_EQ + 1)?;
+            h = h.max(self.last_h);
+            Some(e)
         } else {
             None
         };
@@ -3466,6 +4020,7 @@ impl Parser {
                 span: Span::none(),
             },
         };
+        self.set_h(h + 1 + u32::from(negated))?;
         if negated {
             Ok(Expr::Unary {
                 op: UnaryOp::Not,
@@ -3476,28 +4031,57 @@ impl Parser {
         }
     }
 
-    fn parse_in(&mut self, left: Expr, negated: bool) -> Result<Expr> {
+    /// `left [NOT] IN ( … )`; `lh` is `left`'s height.
+    #[inline(never)]
+    fn parse_in(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
         self.expect(&Token::LParen)?;
+        let d0 = self.depth.get();
         // `IN (SELECT …)` / `IN (VALUES …)` / `IN (WITH …)` (all query bodies) vs
         // `IN (v1, v2, …)` (an expression list). A `VALUES` clause is a query in
         // SQLite's grammar, so it parses through `select()` like a SELECT.
         if self.check_kw("select") || self.check_kw("with") || self.check_kw("values") {
-            let sel = self.select()?;
+            let g = self.at_depth(d0, 3)?; // `expr in_op LP select`
+            let sel = self.select_boxed()?;
+            drop(g);
             self.expect(&Token::RParen)?;
+            self.set_h(lh.max(self.last_h) + 1 + u32::from(negated))?;
             return Ok(Expr::InSelect {
                 expr: Box::new(left),
-                select: Box::new(sel),
+                select: sel,
                 negated,
             });
         }
         let mut list = Vec::new();
+        let mut eh = 0;
         if !self.check(&Token::RParen) {
-            list.push(self.expr()?);
+            // `expr in_op LP expr`, then `expr in_op LP nexprlist COMMA expr`.
+            let g = self.at_depth(d0, 3)?;
+            self.push_expr(&mut list)?;
+            eh = self.last_h;
+            drop(g);
             while self.eat(&Token::Comma) {
-                list.push(self.expr()?);
+                let _g = self.at_depth(d0, 5)?;
+                self.push_expr(&mut list)?;
+                eh = eh.max(self.last_h);
             }
         }
         self.expect(&Token::RParen)?;
+        // Heights of the trees SQLite builds: `x IN ()` folds to a constant
+        // (or `const AND/OR x` when `x` holds a function); a single constant
+        // element becomes `x == +elem`; a single subquery element becomes
+        // `x IN (subquery)`; else a `TK_IN` over the list. `NOT` adds a node.
+        let h = match list.as_slice() {
+            [] if has_func(&left) => lh.max(1) + 1,
+            [] => 1,
+            [e] if !matches!(left, Expr::RowValue(_))
+                && crate::sql::depth::in_rhs_is_constant(e) =>
+            {
+                lh.max(eh + 1) + 1
+            }
+            [Expr::Subquery(_)] => lh.max(eh - 1) + 1,
+            _ => lh.max(eh) + 1,
+        };
+        self.set_h(h + u32::from(negated))?;
         Ok(Expr::InList {
             expr: Box::new(left),
             list,
@@ -3506,11 +4090,21 @@ impl Parser {
         })
     }
 
-    fn parse_between(&mut self, left: Expr, negated: bool) -> Result<Expr> {
+    /// `left [NOT] BETWEEN low AND high`; `lh` is `left`'s height.
+    #[inline(never)]
+    fn parse_between(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
+        let d0 = self.depth.get();
         // Operands bind tighter than AND so BETWEEN's AND is not the boolean one.
+        let g = self.at_depth(d0, 2)?; // `expr between_op expr`
         let low = self.expr_bp(BP_BIT)?;
+        drop(g);
+        let mut h = lh.max(self.last_h);
         self.expect_kw("and")?;
+        let g = self.at_depth(d0, 4)?; // `expr between_op expr AND expr`
         let high = self.expr_bp(BP_BIT)?;
+        drop(g);
+        h = h.max(self.last_h);
+        self.set_h(h + 1 + u32::from(negated))?;
         Ok(Expr::Between {
             expr: Box::new(left),
             low: Box::new(low),

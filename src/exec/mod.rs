@@ -18,6 +18,7 @@ mod auth_seq;
 mod backup;
 mod blob;
 mod canon_names;
+mod caret;
 mod constraint_code;
 mod correlated_seek;
 mod cte_limit;
@@ -1135,38 +1136,54 @@ impl Connection {
     /// remains).
     fn fold_vdbe_subqueries(&self, sel: &Select) -> Option<Select> {
         let mut changed = false;
+        // Nothing to fold (the common case): skip copying the query.
+        let roots = sel
+            .columns
+            .iter()
+            .filter_map(|rc| match rc {
+                sql::ast::ResultColumn::Expr { expr, .. } => Some(expr),
+                _ => None,
+            })
+            .chain(&sel.where_clause)
+            .chain(&sel.having)
+            .chain(&sel.group_by)
+            .chain(sel.order_by.iter().map(|o| &o.expr))
+            .chain(&sel.limit)
+            .chain(&sel.offset)
+            .chain(
+                sel.from
+                    .iter()
+                    .flat_map(|f| f.joins.iter().filter_map(|j| j.on.as_ref())),
+            );
+        if !roots.into_iter().any(Self::has_subquery_node) {
+            return None;
+        }
         let mut out = sel.clone();
         for rc in &mut out.columns {
             if let sql::ast::ResultColumn::Expr { expr, .. } = rc {
-                *expr = self.fold_subquery_expr(expr, &mut changed);
+                self.fold_subqueries_in_place(expr, &mut changed);
             }
         }
-        if let Some(w) = out.where_clause.take() {
-            out.where_clause = Some(self.fold_subquery_expr(&w, &mut changed));
-        }
-        if let Some(h) = out.having.take() {
-            out.having = Some(self.fold_subquery_expr(&h, &mut changed));
-        }
-        for g in &mut out.group_by {
-            *g = self.fold_subquery_expr(g, &mut changed);
-        }
-        for o in &mut out.order_by {
-            o.expr = self.fold_subquery_expr(&o.expr, &mut changed);
-        }
-        // A non-correlated scalar subquery in `LIMIT`/`OFFSET` folds to its
-        // constant, which the VDBE's `fold_const_int` then accepts (it otherwise
-        // bails on any non-constant LIMIT/OFFSET). Parity-safe: the value comes
-        // from running the subquery, and a non-integer fold still falls back.
-        if let Some(l) = out.limit.take() {
-            out.limit = Some(self.fold_subquery_expr(&l, &mut changed));
-        }
-        if let Some(o) = out.offset.take() {
-            out.offset = Some(self.fold_subquery_expr(&o, &mut changed));
+        for e in out
+            .where_clause
+            .iter_mut()
+            .chain(&mut out.having)
+            .chain(&mut out.group_by)
+            .chain(out.order_by.iter_mut().map(|o| &mut o.expr))
+            // A non-correlated scalar subquery in `LIMIT`/`OFFSET` folds to its
+            // constant, which the VDBE's `fold_const_int` then accepts (it
+            // otherwise bails on any non-constant LIMIT/OFFSET). Parity-safe: the
+            // value comes from running the subquery, and a non-integer fold
+            // still falls back.
+            .chain(&mut out.limit)
+            .chain(&mut out.offset)
+        {
+            self.fold_subqueries_in_place(e, &mut changed);
         }
         if let Some(from) = &mut out.from {
             for j in &mut from.joins {
-                if let Some(on) = j.on.take() {
-                    j.on = Some(self.fold_subquery_expr(&on, &mut changed));
+                if let Some(on) = &mut j.on {
+                    self.fold_subqueries_in_place(on, &mut changed);
                 }
             }
         }
@@ -1286,151 +1303,128 @@ impl Connection {
         found
     }
 
-    /// Recursively rebuild `e`, folding any foldable scalar/`EXISTS` subquery into
-    /// a literal and otherwise descending into sub-expressions. A subquery that is
-    /// not foldable is left in place (so the VDBE compiler still falls back).
-    fn fold_subquery_expr(&self, e: &Expr, changed: &mut bool) -> Expr {
+    /// Fold, in place, every foldable scalar/`EXISTS`/`IN (SELECT …)` subquery in
+    /// `e` into a literal (or value list), setting `changed` when one folds. A
+    /// subquery that is not foldable is left in place (so the VDBE compiler still
+    /// falls back). Iterative, so an expression as deep as SQLite allows costs no
+    /// native stack.
+    fn fold_subqueries_in_place(&self, e: &mut Expr, changed: &mut bool) {
+        use sql::ast::Expr as E;
+        let mut stack: Vec<&mut Expr> = alloc::vec![e];
+        while let Some(n) = stack.pop() {
+            if matches!(n, E::Subquery(_) | E::Exists { .. } | E::InSelect { .. }) {
+                if let Some(folded) = self.fold_subquery_node(n, changed) {
+                    *n = folded;
+                } else {
+                    continue;
+                }
+            }
+            match n {
+                E::Unary { expr, .. }
+                | E::IsNull { expr, .. }
+                | E::Cast { expr, .. }
+                | E::Paren(expr)
+                | E::Collate { expr, .. } => stack.push(expr),
+                E::Binary { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                E::InList { expr, list, .. } => {
+                    stack.push(expr);
+                    stack.extend(list.iter_mut());
+                }
+                E::Between {
+                    expr, low, high, ..
+                } => {
+                    stack.push(expr);
+                    stack.push(low);
+                    stack.push(high);
+                }
+                E::Case {
+                    operand,
+                    when_then,
+                    else_result,
+                } => {
+                    stack.extend(operand.iter_mut().map(|o| &mut **o));
+                    for (w, t) in when_then {
+                        stack.push(w);
+                        stack.push(t);
+                    }
+                    stack.extend(else_result.iter_mut().map(|x| &mut **x));
+                }
+                E::RowValue(items) => stack.extend(items.iter_mut()),
+                // A function call: fold within ordinary arguments and the
+                // `FILTER` predicate. A windowed call (`OVER (…)`) is left
+                // untouched (its frame exprs are not in the VDBE's grammar
+                // anyway).
+                E::Function {
+                    args, filter, over, ..
+                } if over.is_none() => {
+                    stack.extend(args.iter_mut());
+                    stack.extend(filter.iter_mut().map(|f| &mut **f));
+                }
+                // Literals, parameters, columns, windowed calls: nothing to fold.
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether `e` holds a subquery [`Self::fold_subqueries_in_place`] might fold.
+    fn has_subquery_node(e: &Expr) -> bool {
+        let mut found = false;
+        sql::ast::walk_shallow(e, &mut |n| {
+            found |= matches!(
+                n,
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSelect { .. }
+            ) || matches!(
+                n,
+                Expr::Function {
+                    filter: Some(_),
+                    over: None,
+                    ..
+                }
+            );
+        });
+        found
+    }
+
+    /// The replacement for a foldable subquery node `e` (`Subquery`, `Exists` or
+    /// `InSelect`), or `None` to leave it in place.
+    fn fold_subquery_node(&self, e: &mut Expr, changed: &mut bool) -> Option<Expr> {
         use sql::ast::Expr as E;
         match e {
-            E::Subquery(sel2) => match self.eval_foldable_scalar(sel2) {
-                Some(v) => {
-                    // A scalar subquery carries its result column's affinity into a
-                    // comparison (`untyped = (SELECT int_col …)` coerces the left
-                    // side numerically); a bare literal has none. Keep it via an
-                    // identity `CAST` when the value already has that storage
-                    // class, else leave the subquery unfolded.
-                    use eval::Affinity as A;
-                    let ty = match (eval::Subqueries::column_affinity(self, sel2), &v) {
-                        (None, _) => None,
-                        (Some(_), Value::Null) => None,
-                        (Some(A::Integer), Value::Integer(_)) => Some("INTEGER"),
-                        (Some(A::Real), Value::Real(_)) => Some("REAL"),
-                        (Some(A::Text), Value::Text(_)) => Some("TEXT"),
-                        (Some(A::Blob), Value::Blob(_)) => Some("BLOB"),
-                        _ => return e.clone(),
-                    };
-                    *changed = true;
-                    let lit = E::Literal(value_to_literal(v));
-                    match ty {
-                        None => lit,
-                        Some(t) => E::Cast {
-                            expr: alloc::boxed::Box::new(lit),
-                            type_name: t.into(),
-                        },
-                    }
-                }
-                None => e.clone(),
-            },
-            E::Exists { select, negated } => match self.eval_foldable_exists(select) {
-                Some(found) => {
-                    *changed = true;
-                    E::Literal(Literal::Integer((found ^ *negated) as i64))
-                }
-                None => e.clone(),
-            },
-            E::Unary { op, expr } => E::Unary {
-                op: *op,
-                expr: alloc::boxed::Box::new(self.fold_subquery_expr(expr, changed)),
-            },
-            E::Binary { op, left, right } => E::Binary {
-                op: *op,
-                left: alloc::boxed::Box::new(self.fold_subquery_expr(left, changed)),
-                right: alloc::boxed::Box::new(self.fold_subquery_expr(right, changed)),
-            },
-            E::IsNull { expr, negated } => E::IsNull {
-                expr: alloc::boxed::Box::new(self.fold_subquery_expr(expr, changed)),
-                negated: *negated,
-            },
-            E::InList {
-                expr,
-                list,
-                negated,
-                candidate_affinity,
-            } => E::InList {
-                expr: alloc::boxed::Box::new(self.fold_subquery_expr(expr, changed)),
-                list: list
-                    .iter()
-                    .map(|x| self.fold_subquery_expr(x, changed))
-                    .collect(),
-                negated: *negated,
-                candidate_affinity: candidate_affinity.clone(),
-            },
-            E::Between {
-                expr,
-                low,
-                high,
-                negated,
-            } => E::Between {
-                expr: alloc::boxed::Box::new(self.fold_subquery_expr(expr, changed)),
-                low: alloc::boxed::Box::new(self.fold_subquery_expr(low, changed)),
-                high: alloc::boxed::Box::new(self.fold_subquery_expr(high, changed)),
-                negated: *negated,
-            },
-            E::Case {
-                operand,
-                when_then,
-                else_result,
-            } => E::Case {
-                operand: operand
-                    .as_ref()
-                    .map(|o| alloc::boxed::Box::new(self.fold_subquery_expr(o, changed))),
-                when_then: when_then
-                    .iter()
-                    .map(|(w, t)| {
-                        (
-                            self.fold_subquery_expr(w, changed),
-                            self.fold_subquery_expr(t, changed),
-                        )
-                    })
-                    .collect(),
-                else_result: else_result
-                    .as_ref()
-                    .map(|x| alloc::boxed::Box::new(self.fold_subquery_expr(x, changed))),
-            },
-            E::Cast { expr, type_name } => E::Cast {
-                expr: alloc::boxed::Box::new(self.fold_subquery_expr(expr, changed)),
-                type_name: type_name.clone(),
-            },
-            E::Paren(inner) => E::Paren(alloc::boxed::Box::new(
-                self.fold_subquery_expr(inner, changed),
-            )),
-            E::Collate { expr, collation } => E::Collate {
-                expr: alloc::boxed::Box::new(self.fold_subquery_expr(expr, changed)),
-                collation: collation.clone(),
-            },
-            E::RowValue(items) => E::RowValue(
-                items
-                    .iter()
-                    .map(|x| self.fold_subquery_expr(x, changed))
-                    .collect(),
-            ),
-            // A function call: fold within ordinary arguments and the `FILTER`
-            // predicate. A windowed call (`OVER (…)`) is left untouched (its frame
-            // exprs are not in the VDBE's grammar anyway).
-            E::Function {
-                name,
-                distinct,
-                args,
-                star,
-                filter,
-                order_by,
-                over,
-                ..
-            } if over.is_none() => E::Function {
-                name: name.clone(),
-                distinct: *distinct,
-                args: args
-                    .iter()
-                    .map(|a| self.fold_subquery_expr(a, changed))
-                    .collect(),
-                star: *star,
-                filter: filter
-                    .as_ref()
-                    .map(|f| alloc::boxed::Box::new(self.fold_subquery_expr(f, changed))),
-                order_by: order_by.clone(),
-                over: None,
-                span: Span::none(),
-            },
+            E::Subquery(sel2) => {
+                let v = self.eval_foldable_scalar(sel2)?;
+                // A scalar subquery carries its result column's affinity into a
+                // comparison (`untyped = (SELECT int_col …)` coerces the left
+                // side numerically); a bare literal has none. Keep it via an
+                // identity `CAST` when the value already has that storage
+                // class, else leave the subquery unfolded.
+                use eval::Affinity as A;
+                let ty = match (eval::Subqueries::column_affinity(self, sel2), &v) {
+                    (None, _) => None,
+                    (Some(_), Value::Null) => None,
+                    (Some(A::Integer), Value::Integer(_)) => Some("INTEGER"),
+                    (Some(A::Real), Value::Real(_)) => Some("REAL"),
+                    (Some(A::Text), Value::Text(_)) => Some("TEXT"),
+                    (Some(A::Blob), Value::Blob(_)) => Some("BLOB"),
+                    _ => return None,
+                };
+                *changed = true;
+                let lit = E::Literal(value_to_literal(v));
+                Some(match ty {
+                    None => lit,
+                    Some(t) => E::Cast {
+                        expr: alloc::boxed::Box::new(lit),
+                        type_name: t.into(),
+                    },
+                })
+            }
+            E::Exists { select, negated } => {
+                let found = self.eval_foldable_exists(select)?;
+                *changed = true;
+                Some(E::Literal(Literal::Integer((found ^ *negated) as i64)))
+            }
             // `IN (SELECT …)`: fold to an `IN (list)` of the materialized candidate
             // values when the subquery is self-contained (non-correlated). A
             // *computed* candidate column carries NONE affinity / BINARY collation,
@@ -1446,23 +1440,23 @@ impl Connection {
                 expr,
                 select,
                 negated,
-            } => match self.eval_foldable_in_select(select) {
-                Some((values, candidate_affinity)) => {
-                    *changed = true;
-                    E::InList {
-                        expr: alloc::boxed::Box::new(self.fold_subquery_expr(expr, changed)),
-                        list: values
-                            .into_iter()
-                            .map(|v| E::Literal(value_to_literal(v)))
-                            .collect(),
-                        negated: *negated,
-                        candidate_affinity,
-                    }
-                }
-                None => e.clone(),
-            },
-            // Literals, parameters, columns, windowed calls: nothing to fold.
-            _ => e.clone(),
+            } => {
+                let (values, candidate_affinity) = self.eval_foldable_in_select(select)?;
+                *changed = true;
+                // The left operand moves into the list form (and is folded in
+                // turn as the caller descends into it).
+                let left = core::mem::replace(&mut **expr, E::Literal(Literal::Null));
+                Some(E::InList {
+                    expr: alloc::boxed::Box::new(left),
+                    list: values
+                        .into_iter()
+                        .map(|v| E::Literal(value_to_literal(v)))
+                        .collect(),
+                    negated: *negated,
+                    candidate_affinity,
+                })
+            }
+            _ => None,
         }
     }
 
@@ -2316,6 +2310,7 @@ impl Connection {
     /// Compile and run a parsed `SELECT` through the VDBE engine, or `Unsupported`
     /// when its shape is outside the spike's grammar (so callers fall back).
     fn run_select_vdbe(&self, sel: &Select) -> Result<QueryResult> {
+        crate::util::stack::check()?;
         // The VDBE resolves table names in the `main` schema only
         // (`table_meta`). Whenever an attached or `temp` database is in scope, or
         // a non-main database is the current resolution default, or a source is
@@ -4402,8 +4397,9 @@ impl Connection {
             }
             return Ok(cache[0].1.clone());
         }
-        let stmt = sql::parse_one(sql)?;
-        if sql.len() <= MAX_LEN {
+        let (stmt, deep) = sql::parser::parse_one_with_limits(sql, self.parse_limits())?;
+        // A deeply nested tree is not worth a copy per execution.
+        if sql.len() <= MAX_LEN && !deep {
             cache.truncate(CAPACITY - 1);
             cache.insert(0, (String::from(sql), stmt.clone()));
         }
@@ -4412,6 +4408,32 @@ impl Connection {
 
     /// Like [`query`](Self::query) but with bound parameters.
     pub fn query_params(&self, sql: &str, params: &Params) -> Result<QueryResult> {
+        crate::util::stack::enter();
+        self.query_params_inner(sql, params)
+            .map_err(|e| self.locate_error(sql, e))
+    }
+
+    /// Give a position-less name-resolution error the source offset SQLite
+    /// reports for it ([`caret::locate`]).
+    fn locate_error(&self, sql: &str, e: Error) -> Error {
+        match &e {
+            Error::Error(m)
+                if m.starts_with("no such column: ")
+                    || m.starts_with("ambiguous column name: ")
+                    || m.starts_with("parameters prohibited in ")
+                    || m.starts_with("subqueries prohibited in ")
+                    || m.starts_with("the \".\" operator prohibited in ") =>
+            {
+                match sql::parse_one(sql) {
+                    Ok(stmt) => caret::locate(&stmt, sql, e),
+                    Err(_) => e,
+                }
+            }
+            _ => e,
+        }
+    }
+
+    fn query_params_inner(&self, sql: &str, params: &Params) -> Result<QueryResult> {
         let stmt = self.parse_cached(sql)?;
         if self.shared_cache.is_some() {
             self.shared_cache_schema_check()?;
@@ -6540,8 +6562,20 @@ impl Connection {
             }
             all[i] = v;
             self.limits.set(all);
+            // Parse-time limits shape what the statement cache holds.
+            self.stmt_cache.borrow_mut().clear();
         }
         old
+    }
+
+    /// The parse-time limits (`EXPR_DEPTH`, `PARSER_DEPTH`, `COMPOUND_SELECT`).
+    fn parse_limits(&self) -> sql::parser::ParseLimits {
+        let l = self.limits.get();
+        sql::parser::ParseLimits {
+            expr_depth: l[crate::limits::EXPR_DEPTH as usize],
+            parser_depth: l[crate::limits::PARSER_DEPTH as usize],
+            compound_select: l[crate::limits::COMPOUND_SELECT as usize],
+        }
     }
 
     /// The current value of limit category `id` (a [`crate::limits`] constant).
@@ -6552,6 +6586,18 @@ impl Connection {
     /// `SQLITE_LIMIT_CTES`: reject a `SELECT` whose CTE expansion would reach
     /// the limit (`too many CTEs`), counting cursors as SQLite's expander does.
     fn check_cte_limit(&self, sel: &Select) -> Result<()> {
+        self.check_cte_limit_with(|limit, view| cte_limit::check(sel, limit, view))
+    }
+
+    /// [`Self::check_cte_limit`] for a WITH-prefixed `INSERT`/`UPDATE`/`DELETE`.
+    fn check_cte_limit_dml(&self, stmt: &Statement) -> Result<()> {
+        self.check_cte_limit_with(|limit, view| cte_limit::check_dml(stmt, limit, view))
+    }
+
+    fn check_cte_limit_with(
+        &self,
+        run: impl FnOnce(i32, &dyn Fn(&str) -> Option<Select>) -> Result<()>,
+    ) -> Result<()> {
         let limit = self.limit_value(crate::limits::CTES);
         let view = |name: &str| -> Option<Select> {
             let sql = self
@@ -6564,7 +6610,7 @@ impl Connection {
                 _ => None,
             }
         };
-        cte_limit::check(sel, limit, &view)
+        run(limit, &view)
     }
 
     /// `SQLITE_LIMIT_SCHEMA`: after a schema-extending statement, the active
@@ -6671,6 +6717,7 @@ impl Connection {
         if self.exec_depth.get() == 0 {
             self.settle_blob_tx()?;
         }
+        crate::util::stack::enter();
         self.exec_depth.set(self.exec_depth.get() + 1);
         let r = if self.shared_cache.is_some() {
             let r = (if self.exec_depth.get() == 1 {
@@ -6696,7 +6743,7 @@ impl Connection {
         // stable counter, so this is a cheap no-op there.
         let cc = self.backend.source().header().change_counter;
         self.dv_seen_cc.set(Some(cc));
-        r
+        r.map_err(|e| self.locate_error(sql, e))
     }
 
     fn execute_params_inner(&mut self, sql: &str, params: &Params) -> Result<usize> {
@@ -6716,6 +6763,7 @@ impl Connection {
     ) -> Result<usize> {
         self.run_authorizer(&stmt)?;
         self.check_defensive(&stmt)?;
+        self.check_cte_limit_dml(&stmt)?;
         // Statement boundary: like the read path (`query_params`), drop any read
         // cache a foreign commit has made stale and refresh the durable page
         // bound before this statement touches pages — SQLite re-checks the file
@@ -7001,6 +7049,24 @@ impl Connection {
             }
             Statement::Delete(s) => {
                 self.resolve_db_or_missing(s.schema.as_deref(), &s.table, "table")
+            }
+            // An unqualified `DROP TRIGGER`/`DROP INDEX` finds a temp object
+            // first (`unqualified_db` only knows tables).
+            Statement::Drop(s)
+                if s.schema.is_none()
+                    && matches!(s.kind, DropKind::Trigger | DropKind::Index)
+                    && self.temp_db.as_ref().is_some_and(|t| {
+                        t.schema.objects().iter().any(|o| {
+                            o.name.eq_ignore_ascii_case(&s.name)
+                                && matches!(
+                                    (o.obj_type, s.kind),
+                                    (crate::schema::ObjectType::Trigger, DropKind::Trigger)
+                                        | (crate::schema::ObjectType::Index, DropKind::Index)
+                                )
+                        })
+                    }) =>
+            {
+                Ok(DbRef::Temp)
             }
             Statement::Drop(s) => {
                 let noun = match s.kind {
@@ -7469,6 +7535,7 @@ impl Connection {
                         return Err(commit_hook_veto());
                     } else {
                         self.backend.writer()?.commit()?;
+                        self.commit_other_dirty()?;
                         // DML leaves the catalog alone unless it bumped the
                         // schema cookie (e.g. creating `sqlite_sequence`), so
                         // keep the current one — and its parsed-SQL cache —
@@ -7495,6 +7562,7 @@ impl Connection {
                     let _ = self.release_attached(SP);
                     if self.autocommit_due() {
                         self.backend.writer()?.commit()?;
+                        self.commit_other_dirty()?;
                         self.schema = Schema::read(self.backend.source())?;
                     }
                 } else {
@@ -8584,15 +8652,13 @@ impl Connection {
         for c in &ct.columns {
             for k in &c.constraints {
                 match k {
-                    ColumnConstraint::Check(e, _) if expr_has_subquery(e) => {
-                        return Err(Error::Error(
-                            "subqueries prohibited in CHECK constraints".into(),
-                        ));
+                    ColumnConstraint::Check(e, _) => {
+                        reject_subquery_or_param(e, "CHECK constraints")?;
                     }
-                    ColumnConstraint::Generated { expr, .. } if expr_has_subquery(expr) => {
-                        return Err(Error::Error(
-                            "subqueries prohibited in generated columns".into(),
-                        ));
+                    ColumnConstraint::Generated { expr, .. }
+                        if expr_has_subquery(expr) || !expr_is_nondeterministic(expr) =>
+                    {
+                        reject_subquery_or_param(expr, "generated columns")?;
                     }
                     ColumnConstraint::Generated { expr, .. } if expr_is_nondeterministic(expr) => {
                         // A prepare-time error; SQLite 3.55 records no error
@@ -8624,11 +8690,7 @@ impl Connection {
         }
         for tc in &ct.constraints {
             if let TableConstraint::Check(e, _) = tc {
-                if expr_has_subquery(e) {
-                    return Err(Error::Error(
-                        "subqueries prohibited in CHECK constraints".into(),
-                    ));
-                }
+                reject_subquery_or_param(e, "CHECK constraints")?;
                 if let Some(name) = first_aggregate_call_name(e) {
                     return Err(Error::Error(format!(
                         "misuse of aggregate function {name}()"
@@ -8676,7 +8738,8 @@ impl Connection {
                 // `CURRENT_*`, and (deterministic or not) function calls, but not a
                 // reference to any column. Reject at CREATE like sqlite.
                 if let ColumnConstraint::Default(e, _) = k
-                    && unknown_column_ref(e, &[], false, None, false).is_some()
+                    && (unknown_column_ref(e, &[], false, None, false).is_some()
+                        || expr_has_parameter(e))
                 {
                     return Err(Error::Error(format!(
                         "default value of column [{}] is not constant",
@@ -11324,14 +11387,19 @@ impl Connection {
             &active,
             &mut out,
         );
-        if let Some(t) = &self.temp_db {
-            self.collect_triggers(t.schema.objects(), table, kind, timing, other, &mut out);
-        }
         // SQLite keeps a per-table trigger list that prepends on creation, so
         // triggers of the same event/timing fire in REVERSE creation order
         // (most-recently-created first). `objects()` is in creation order, so
         // reverse to match.
         out.reverse();
+        // TEMP triggers on a table of another database are not on that list:
+        // `sqlite3TriggerList` puts them in front of it, in creation order.
+        if let Some(t) = &self.temp_db {
+            let mut temp = Vec::new();
+            self.collect_triggers(t.schema.objects(), table, kind, timing, other, &mut temp);
+            temp.append(&mut out);
+            out = temp;
+        }
         Ok(out)
     }
 
@@ -11736,8 +11804,17 @@ impl Connection {
     /// signalling the caller to stop the remaining trigger programs.
     fn run_one_trigger_body(&mut self, trig: &CreateTrigger, params: &Params) -> Result<bool> {
         let schema = trig.schema.as_deref();
+        let temp = schema.is_some_and(|s| s.eq_ignore_ascii_case("temp"));
         for stmt in &trig.body {
             match stmt {
+                // A TEMP trigger's step names resolve across databases (temp,
+                // then main, then attached — `sqlite3TriggerStepSrc` gives them
+                // no schema), so a step may write a database other than the one
+                // the firing write has swapped into the active slot.
+                Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) if temp => {
+                    let n = self.exec_temp_trigger_step(stmt, params)?;
+                    self.bump_total_changes(n);
+                }
                 // A trigger-body row change counts toward `total_changes()` (but
                 // NOT `changes()`, which reports only the outer statement's direct
                 // rows). Nested triggers add their own rows the same way, so the
@@ -11773,6 +11850,85 @@ impl Connection {
             }
         }
         Ok(false)
+    }
+
+    /// Run one `INSERT`/`UPDATE`/`DELETE` step of a TEMP trigger against the
+    /// database its target resolves to from the connection's unswapped view,
+    /// swapping that database into the active slot for the step (and restoring
+    /// the firing write's own swap afterwards, even on error).
+    fn exec_temp_trigger_step(&mut self, stmt: &Statement, params: &Params) -> Result<usize> {
+        let outer = self.swap_active.replace(None);
+        let prev_write = self.write_target.replace(DbRef::Main);
+        if let Some(o) = outer {
+            self.swap_db(o);
+        }
+        let r = self.exec_trigger_step_in_target(stmt, params);
+        if let Some(o) = outer {
+            self.swap_db(o);
+        }
+        self.swap_active.set(outer);
+        self.write_target.set(prev_write);
+        // A schema qualifier on the target survives into its missing-table error.
+        let qual = match stmt {
+            Statement::Insert(s) => s.schema.as_deref().map(|q| (q, &s.table)),
+            Statement::Update(s) => s.schema.as_deref().map(|q| (q, &s.table)),
+            Statement::Delete(s) => s.schema.as_deref().map(|q| (q, &s.table)),
+            _ => None,
+        };
+        match qual {
+            Some((q, name)) => r.map_err(|e| Self::qualify_missing(Some(q), name, e)),
+            None => r,
+        }
+    }
+
+    fn exec_trigger_step_in_target(&mut self, stmt: &Statement, params: &Params) -> Result<usize> {
+        let target = self.target_db(stmt)?;
+        if target != DbRef::Main {
+            self.swap_db(target);
+            self.swap_active.set(Some(target));
+            self.write_target.set(target);
+        }
+        // The firing statement took only its own database's write lock.
+        let r = match self.backend.writer().and_then(|w| w.begin_write()) {
+            Err(e) => Err(e),
+            Ok(()) => match stmt {
+                Statement::Insert(ins) => self.exec_insert(ins, params),
+                Statement::Update(u) => self.exec_update(u, params),
+                Statement::Delete(d) => self.exec_delete(d, params),
+                _ => unreachable!("trigger DML step"),
+            },
+        };
+        if target != DbRef::Main {
+            self.swap_active.set(None);
+            self.swap_db(target);
+        }
+        r
+    }
+
+    /// Commit the temp / attached databases that hold staged changes: at an
+    /// autocommit statement end, a TEMP trigger may have written a database
+    /// other than the statement's own target.
+    fn commit_other_dirty(&mut self) -> Result<()> {
+        if let Some(t) = &mut self.temp_db
+            && let Ok(w) = t.backend.writer()
+            && w.resident_dirty_pages() > 0
+        {
+            w.commit()?;
+            if !t.schema.is_current(t.backend.source()) {
+                t.schema = Schema::read(t.backend.source())?;
+            }
+        }
+        for d in &mut self.attached {
+            if let Ok(w) = d.backend.writer()
+                && w.resident_dirty_pages() > 0
+            {
+                w.commit()?;
+                if !d.schema.is_current(d.backend.source()) {
+                    d.schema = Schema::read(d.backend.source())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Evaluate a trigger-body `SELECT` for a `RAISE(…)` call. A bare
@@ -11827,6 +11983,7 @@ impl Connection {
     /// `RAISE(…)` call, or one selected by a `CASE` branch. Other expressions are
     /// side-effect free here and are skipped.
     fn eval_raise_expr(&self, expr: &Expr, params: &Params) -> Result<()> {
+        crate::util::stack::check()?;
         match expr {
             Expr::Function { name, args, .. } if name.eq_ignore_ascii_case("raise") => {
                 self.fire_raise(args, params)
@@ -14275,6 +14432,7 @@ impl Connection {
             {
                 return Err(Error::Error(format!("no such column: {col}")));
             }
+            reject_subquery_or_param(key, "index expressions")?;
             self.reject_unresolved_functions(key)?;
             if expr_is_nondeterministic(key) {
                 return Err(Error::Error(
@@ -14304,11 +14462,7 @@ impl Connection {
         // non-deterministic function (its own `… partial index WHERE clauses`
         // wording), then aggregate- and then window-function misuse.
         if let Some(p) = &ci.where_clause {
-            if expr_has_subquery(p) {
-                return Err(Error::Error(
-                    "subqueries prohibited in partial index WHERE clauses".into(),
-                ));
-            }
+            reject_subquery_or_param(p, "partial index WHERE clauses")?;
             if let Some(col) =
                 unknown_column_ref(p, &known, true, Some(&ci.table), self.dqs_now.get())
             {
@@ -20886,6 +21040,7 @@ impl Connection {
         out: &mut Vec<(i64, i64, String)>,
         params: &Params,
     ) -> Result<()> {
+        crate::util::stack::check()?;
         if hi == 0 {
             return self.eqp_select(&arms[0], parent, next_id, out, params);
         }
@@ -24444,6 +24599,11 @@ impl Connection {
             .iter()
             .map(|t| eval::key_collation(&t.expr, &kctx))
             .collect();
+        // `min`/`max` compare their argument under its collation.
+        let arg_coll = args
+            .first()
+            .map(|e| eval::key_collation(e, &kctx))
+            .unwrap_or_default();
 
         // Partition rows by partition key, preserving first-seen order.
         let mut partitions: Vec<Vec<usize>> = Vec::new();
@@ -24499,6 +24659,7 @@ impl Connection {
                 &ord_keys,
                 &ord_colls,
                 &arg_vals,
+                arg_coll,
                 &passes,
                 spec,
                 &mut result,
@@ -24518,11 +24679,19 @@ impl Connection {
         ord_keys: &[Vec<Value>],
         ord_colls: &[crate::value::Collation],
         arg_vals: &[Vec<Value>],
+        arg_coll: crate::value::Collation,
         passes: &[bool],
         spec: &WindowSpec,
         result: &mut [Value],
     ) -> Result<()> {
         let m = ordered.len();
+        // SQLite's `min`/`max` switch to an ephemeral index (and `xInverse`)
+        // when the frame start is not `UNBOUNDED PRECEDING`.
+        let sliding = spec
+            .frame
+            .as_ref()
+            .is_some_and(|f| !matches!(f.start, FrameBound::UnboundedPreceding));
+        let new_run = || window_agg::RunAgg::new(lname, star, arg_coll, sliding);
         // Peer-group id per ordered position (for RANGE/GROUPS frames).
         let mut gid = alloc::vec![0usize; m];
         for q in 1..m {
@@ -24678,9 +24847,7 @@ impl Connection {
                 // A running built-in aggregate (no EXCLUDE): extend the previous
                 // row's fold when this frame starts at the same position and ends
                 // no earlier; otherwise fold this frame afresh.
-                _ if exclude == FrameExclude::NoOthers
-                    && window_agg::RunAgg::new(lname, star).is_some() =>
-                {
+                _ if exclude == FrameExclude::NoOthers && new_run().is_some() => {
                     let (fstart, fend) = frame_of(p);
                     let fend = fend.max(fstart);
                     let (from, mut acc) = match run.take() {
@@ -24695,10 +24862,7 @@ impl Connection {
                             }
                             (e.max(fstart), acc)
                         }
-                        _ => (
-                            fstart,
-                            window_agg::RunAgg::new(lname, star).expect("checked above"),
-                        ),
+                        _ => (fstart, new_run().expect("checked above")),
                     };
                     for k in from..fend {
                         if passes[ordered[k]] {
@@ -24717,7 +24881,7 @@ impl Connection {
                         .filter(|&&k| passes[ordered[k]])
                         .map(|&k| &arg_vals[ordered[k]])
                         .collect();
-                    match window_aggregate(lname, star, &frame) {
+                    match window_aggregate(lname, star, arg_coll, &frame) {
                         Ok(v) => v,
                         // A user-registered aggregate used as a window function:
                         // drive it over the frame with a fresh accumulator (the
@@ -28229,75 +28393,13 @@ impl Connection {
     /// carries its own scope — and arity-check each. See
     /// [`Self::reject_invalid_in_subquery_arity`].
     fn walk_in_subquery_arity(&self, e: &Expr, cols: &[ColumnInfo]) -> Result<()> {
-        match e {
-            Expr::InSelect { expr, select, .. } => {
-                self.check_in_subquery_arity(expr, select, cols)?;
-                // The LHS shares this scope, so a further `IN` nested in it is
-                // still resolvable here; the subquery body is not descended.
-                self.walk_in_subquery_arity(expr, cols)?;
-            }
-            Expr::Unary { expr, .. } => self.walk_in_subquery_arity(expr, cols)?,
-            Expr::Binary { left, right, .. } => {
-                self.walk_in_subquery_arity(left, cols)?;
-                self.walk_in_subquery_arity(right, cols)?;
-            }
-            Expr::Function {
-                args,
-                filter,
-                order_by,
-                ..
-            } => {
-                for a in args {
-                    self.walk_in_subquery_arity(a, cols)?;
-                }
-                if let Some(flt) = filter {
-                    self.walk_in_subquery_arity(flt, cols)?;
-                }
-                for t in order_by {
-                    self.walk_in_subquery_arity(&t.expr, cols)?;
-                }
-            }
-            Expr::IsNull { expr, .. } => self.walk_in_subquery_arity(expr, cols)?,
-            Expr::InList { expr, list, .. } => {
-                self.walk_in_subquery_arity(expr, cols)?;
-                for a in list {
-                    self.walk_in_subquery_arity(a, cols)?;
-                }
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.walk_in_subquery_arity(expr, cols)?;
-                self.walk_in_subquery_arity(low, cols)?;
-                self.walk_in_subquery_arity(high, cols)?;
-            }
-            Expr::Case {
-                operand,
-                when_then,
-                else_result,
-            } => {
-                if let Some(o) = operand {
-                    self.walk_in_subquery_arity(o, cols)?;
-                }
-                for (w, t) in when_then {
-                    self.walk_in_subquery_arity(w, cols)?;
-                    self.walk_in_subquery_arity(t, cols)?;
-                }
-                if let Some(el) = else_result {
-                    self.walk_in_subquery_arity(el, cols)?;
-                }
-            }
-            Expr::Cast { expr, .. } => self.walk_in_subquery_arity(expr, cols)?,
-            Expr::Collate { expr, .. } => self.walk_in_subquery_arity(expr, cols)?,
-            Expr::Paren(inner) => self.walk_in_subquery_arity(inner, cols)?,
-            Expr::RowValue(items) => {
-                for it in items {
-                    self.walk_in_subquery_arity(it, cols)?;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
+        // Iterative (the tree can be as deep as SQLite allows). The LHS of an
+        // `IN (SELECT)` shares this scope, so a further `IN` nested in it is
+        // still resolvable here; the subquery body is not descended.
+        sql::ast::try_walk_operands(e, &mut |n| match n {
+            Expr::InSelect { expr, select, .. } => self.check_in_subquery_arity(expr, select, cols),
+            _ => Ok(()),
+        })
     }
 
     /// Arity-check one `lhs IN (select)`: the LHS arity is its row-value width (a
@@ -28662,6 +28764,7 @@ impl Connection {
         cols: &[ColumnInfo],
         in_cmp: bool,
     ) -> Result<()> {
+        crate::util::stack::check()?;
         match e {
             Expr::Subquery(select) => {
                 if !in_cmp {
@@ -28823,6 +28926,7 @@ impl Connection {
     /// [`Self::walk_row_value_misuse_operand`] instead. See
     /// [`Self::reject_row_value_misuse`].
     fn walk_row_value_misuse(&self, e: &Expr, cols: &[ColumnInfo]) -> Result<()> {
+        crate::util::stack::check()?;
         match e {
             Expr::RowValue(_) => {
                 // A bare row value in a scalar position.
@@ -31329,9 +31433,10 @@ impl Connection {
             // place and the query scans, exactly as before.
             let seek_where;
             let sel = match &sel.where_clause {
-                Some(w) => {
+                Some(w) if Self::has_subquery_node(w) => {
                     let mut changed = false;
-                    let fw = self.fold_subquery_expr(w, &mut changed);
+                    let mut fw = w.clone();
+                    self.fold_subqueries_in_place(&mut fw, &mut changed);
                     if changed {
                         let mut s = sel.clone();
                         s.where_clause = Some(fw);
@@ -31341,7 +31446,7 @@ impl Connection {
                         sel
                     }
                 }
-                None => sel,
+                _ => sel,
             };
             let mut first_meta = Rc::unwrap_or_clone(
                 self.table_meta(&from.first.name, from.first.alias.as_deref())
@@ -40581,6 +40686,7 @@ impl Connection {
         group: &[usize],
         params: &Params,
     ) -> Result<Expr> {
+        crate::util::stack::check()?;
         Ok(match expr {
             Expr::Function {
                 name,
@@ -42535,6 +42641,7 @@ fn schema_table_meta(label: &str) -> TableMeta {
 /// `GROUP BY`/`DISTINCT` keys, `IN`/`BETWEEN`, `CASE x WHEN`, and `min`/`max`.
 /// Nested subqueries are not walked here — they validate themselves when run.
 fn validate_used_collations(sel: &Select) -> Result<()> {
+    crate::util::stack::check()?;
     for (_, arm) in &sel.compound {
         validate_used_collations(arm)?;
     }
@@ -42667,7 +42774,7 @@ fn validate_unambiguous_columns(
             if a.hidden || sources_named(&a.table) < 2 {
                 continue;
             }
-            if let Some(b) = columns[i + 1..].iter().find(|b| {
+            if columns[i + 1..].iter().any(|b| {
                 !b.hidden
                     && a.name.eq_ignore_ascii_case(&b.name)
                     && a.table.eq_ignore_ascii_case(&b.table)
@@ -42685,8 +42792,8 @@ fn validate_unambiguous_columns(
                 // for a derived table / CTE that has no database (`*.x.a`).
                 return Err(Error::Error(alloc::format!(
                     "ambiguous column name: {}.{}",
-                    qualify_wildcard(&b.table),
-                    b.name
+                    qualify_wildcard(&a.table),
+                    a.name
                 )));
             }
         }
@@ -43014,6 +43121,7 @@ fn reject_scopeless_column_ref(e: &Expr) -> Result<()> {
 /// descended — SQLite analyzes a CTE lazily, so an unreferenced `WITH c AS
 /// (SELECT *)` is accepted.
 fn reject_fromless_wildcard(sel: &Select) -> Result<()> {
+    crate::util::stack::check()?;
     if sel.from.is_none() {
         for c in &sel.columns {
             match c {
@@ -43274,18 +43382,20 @@ fn first_ambiguous_in_scopes(sel: &Select, scopes: &[Option<Vec<ColumnInfo>>]) -
 
 /// Validate the top-level explicit `COLLATE` (through redundant parens) of an
 /// expression used directly as a comparison/ordering key.
-fn top_collation(e: &Expr) -> Result<()> {
-    match e {
-        Expr::Collate { collation, expr } => {
-            if crate::value::resolve_collation_name(collation).is_none() {
-                return Err(Error::Error(format!(
-                    "no such collation sequence: {collation}"
-                )));
+fn top_collation(mut e: &Expr) -> Result<()> {
+    loop {
+        match e {
+            Expr::Collate { collation, expr } => {
+                if crate::value::resolve_collation_name(collation).is_none() {
+                    return Err(Error::Error(format!(
+                        "no such collation sequence: {collation}"
+                    )));
+                }
+                e = expr;
             }
-            top_collation(expr)
+            Expr::Paren(inner) => e = inner,
+            _ => return Ok(()),
         }
-        Expr::Paren(inner) => top_collation(inner),
-        _ => Ok(()),
     }
 }
 
@@ -43295,94 +43405,51 @@ fn top_collation(e: &Expr) -> Result<()> {
 /// argument, a bare projection) is not consumed and so is left unvalidated, as in
 /// sqlite. Nested subqueries are not descended into.
 fn consumed_collations(e: &Expr) -> Result<()> {
-    match e {
-        Expr::Binary { op, left, right } => {
-            if matches!(
-                op,
+    // Iterative: the tree can be as deep as SQLite's expression-depth limit.
+    sql::ast::try_walk_shallow(e, &mut |n| match n {
+        Expr::Binary {
+            op:
                 BinaryOp::Eq
-                    | BinaryOp::NotEq
-                    | BinaryOp::Lt
-                    | BinaryOp::LtEq
-                    | BinaryOp::Gt
-                    | BinaryOp::GtEq
-            ) {
-                top_collation(left)?;
-                top_collation(right)?;
-            }
-            consumed_collations(left)?;
-            consumed_collations(right)?;
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq,
+            left,
+            right,
+        } => {
+            top_collation(left)?;
+            top_collation(right)
         }
         Expr::Between {
             expr, low, high, ..
         } => {
             top_collation(expr)?;
             top_collation(low)?;
-            top_collation(high)?;
-            consumed_collations(expr)?;
-            consumed_collations(low)?;
-            consumed_collations(high)?;
+            top_collation(high)
         }
         Expr::InList { expr, list, .. } => {
             top_collation(expr)?;
-            consumed_collations(expr)?;
-            for it in list {
-                top_collation(it)?;
-                consumed_collations(it)?;
-            }
+            list.iter().try_for_each(top_collation)
         }
-        Expr::InSelect { expr, .. } => {
-            top_collation(expr)?;
-            consumed_collations(expr)?;
-        }
+        Expr::InSelect { expr, .. } => top_collation(expr),
+        // `CASE x WHEN y` compares x to each y.
         Expr::Case {
-            operand,
+            operand: Some(o),
             when_then,
-            else_result,
+            ..
         } => {
-            if let Some(o) = operand {
-                // `CASE x WHEN y` compares x to each y.
-                top_collation(o)?;
-                consumed_collations(o)?;
-                for (w, t) in when_then {
-                    top_collation(w)?;
-                    consumed_collations(w)?;
-                    consumed_collations(t)?;
-                }
-            } else {
-                for (w, t) in when_then {
-                    consumed_collations(w)?;
-                    consumed_collations(t)?;
-                }
-            }
-            if let Some(er) = else_result {
-                consumed_collations(er)?;
-            }
+            top_collation(o)?;
+            when_then.iter().try_for_each(|(w, _)| top_collation(w))
         }
-        Expr::Function { name, args, .. } => {
-            // min()/max() (scalar or aggregate) compare their arguments.
-            let lname = name.to_ascii_lowercase();
-            if matches!(lname.as_str(), "min" | "max") {
-                for a in args {
-                    top_collation(a)?;
-                }
-            }
-            for a in args {
-                consumed_collations(a)?;
-            }
+        // min()/max() (scalar or aggregate) compare their arguments.
+        Expr::Function { name, args, .. }
+            if name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max") =>
+        {
+            args.iter().try_for_each(top_collation)
         }
-        Expr::Unary { expr, .. }
-        | Expr::Paren(expr)
-        | Expr::IsNull { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. } => consumed_collations(expr)?,
-        Expr::RowValue(items) => {
-            for it in items {
-                consumed_collations(it)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+        _ => Ok(()),
+    })
 }
 
 /// The first explicit `COLLATE <name>` in `e` whose name is not a known
@@ -43678,6 +43745,34 @@ fn validate_upsert_columns(
 /// Whether `e` contains a subquery (scalar `(SELECT …)`, `EXISTS`, or `IN
 /// (SELECT …)`) anywhere — SQLite forbids these in CHECK constraints and
 /// generated-column expressions.
+/// SQLite's `notValidImpl` for a schema expression (CHECK, generated column,
+/// index key, partial-index WHERE): the first subquery or bound parameter `e`
+/// holds, in resolver (pre-)order, as the `… prohibited in <what>` error.
+fn reject_subquery_or_param(e: &Expr, what: &str) -> Result<()> {
+    let mut first: Option<&'static str> = None;
+    window::visit(e, &mut |n| {
+        if first.is_none() {
+            first = match n {
+                Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSelect { .. } => {
+                    Some("subqueries")
+                }
+                Expr::Parameter(_) => Some("parameters"),
+                _ => None,
+            };
+        }
+    });
+    match first {
+        Some(kind) => Err(Error::Error(format!("{kind} prohibited in {what}"))),
+        None => Ok(()),
+    }
+}
+
+fn expr_has_parameter(e: &Expr) -> bool {
+    let mut found = false;
+    window::visit(e, &mut |n| found |= matches!(n, Expr::Parameter(_)));
+    found
+}
+
 fn expr_has_subquery(e: &Expr) -> bool {
     let mut found = false;
     window::visit(e, &mut |n| {
@@ -46527,7 +46622,12 @@ fn ntile_bucket(p: usize, m: usize, buckets: i64) -> i64 {
 
 /// Evaluate an aggregate window function over a frame of per-row argument
 /// values, matching `compute_aggregate`'s numeric semantics.
-fn window_aggregate(lname: &str, star: bool, frame: &[&Vec<Value>]) -> Result<Value> {
+fn window_aggregate(
+    lname: &str,
+    star: bool,
+    coll: crate::value::Collation,
+    frame: &[&Vec<Value>],
+) -> Result<Value> {
     // The percentile family as a window function: recompute over the current
     // frame's rows. Each frame row carries the call's evaluated arguments —
     // `row[0]` the value, `row[1]` the fraction (for the two-argument forms).
@@ -46579,40 +46679,17 @@ fn window_aggregate(lname: &str, star: bool, frame: &[&Vec<Value>]) -> Result<Va
             Some(r) => Value::Real(r),
             None => Value::Null,
         },
-        "min" => vals
-            .into_iter()
-            .reduce(|a, b| {
-                if eval::compare(&b, &a) == core::cmp::Ordering::Less {
-                    b
-                } else {
-                    a
-                }
-            })
-            .unwrap_or(Value::Null),
-        "max" => vals
-            .into_iter()
-            .reduce(|a, b| {
-                if eval::compare(&b, &a) == core::cmp::Ordering::Greater {
-                    b
-                } else {
-                    a
-                }
-            })
-            .unwrap_or(Value::Null),
-        "group_concat" | "string_agg" => {
-            if vals.is_empty() {
-                Value::Null
-            } else {
-                // The optional 2nd argument is the separator (default ","), the
-                // same for every row of the frame.
-                let sep = frame
-                    .first()
-                    .and_then(|r| r.get(1))
-                    .map(eval::to_text)
-                    .unwrap_or_else(|| String::from(","));
-                let parts: Vec<String> = vals.iter().map(eval::to_text).collect();
-                Value::Text(parts.join(&sep).into())
+        // A fresh fold over the frame (SQLite's `windowFullScan` steps a
+        // new accumulator): the first of equal values, under the argument's
+        // collation; each value after the first preceded by its own row's
+        // separator.
+        "min" | "max" | "group_concat" | "string_agg" => {
+            let mut acc = window_agg::RunAgg::new(lname, star, coll, false)
+                .ok_or(Error::Unsupported("window function"))?;
+            for row in frame {
+                acc.step(row);
             }
+            acc.value()?
         }
         _ => return Err(Error::Unsupported("window function")),
     })

@@ -4064,10 +4064,14 @@ fn classify_error(sql: &str, e: &graphitesql::Error) -> (String, String) {
         msg.push_str(" (23)");
     }
     if is_prepare_error(e, &msg, sql) {
+        // An error SQLite reports with no position (`sqlite3_error_offset` is
+        // -1, e.g. a bad column in a join's `ON`) gets no caret.
+        let unplaced = matches!(e, graphitesql::Error::ErrorAt(_, usize::MAX));
         let off = e
             .parse_offset()
             .filter(|&o| o <= sql.len())
-            .or_else(|| error_offending_token(&msg).and_then(|t| locate_offending(sql, t)));
+            .or_else(|| error_offending_token(&msg).and_then(|t| locate_offending(sql, t)))
+            .filter(|_| !unplaced);
         match off {
             Some(off) => (
                 String::from("Parse error"),
@@ -5000,6 +5004,7 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 "foreign key on ",
                 "number of columns in foreign key",
                 "parameters prohibited",
+                "subqueries prohibited",
                 "no query solution",
                 // A TVF whose required first argument is missing/unusable is a
                 // prepare-time error (`SELECT * FROM generate_series()`).

@@ -218,7 +218,8 @@ int main(void) {
   sqlite3_free(emsg);
 
   /* sqlite3_error_offset: a syntax error reports the offending token's byte
-   * offset (the repeated `=` in `===`); a resolution error reports -1. The shim
+   * offset (the repeated `=` in `===`); a resolution error reports the offset
+   * of the unresolved name (as SQLite does since 3.41). The shim
    * parses lazily, so the error surfaces at step. */
   const char *serr_sql = "SELECT 1 FROM t WHERE score === 1";
   sqlite3_stmt *serr = NULL;
@@ -232,7 +233,7 @@ int main(void) {
   rc = sqlite3_prepare_v2(db, "SELECT nope FROM t", -1, &rerr, NULL);
   CHECK("resolution error prepares (lazy)", rc == SQLITE_OK && rerr != NULL);
   CHECK("no-such-column -> ERROR at step", sqlite3_step(rerr) == SQLITE_ERROR);
-  CHECK("error_offset -1 for a resolution error", sqlite3_error_offset(db) == -1);
+  CHECK("error_offset points at the unresolved column", sqlite3_error_offset(db) == 7);
   sqlite3_finalize(rerr);
 
   /* Blob round-trip. */

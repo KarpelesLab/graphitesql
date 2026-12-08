@@ -6,6 +6,7 @@
 //! get precise control over error messages and operator precedence.
 
 pub mod ast;
+pub(crate) mod depth;
 pub mod parser;
 pub mod print;
 pub mod token;

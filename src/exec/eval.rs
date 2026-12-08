@@ -720,6 +720,7 @@ pub fn key_collation(e: &Expr, ctx: &EvalCtx) -> Collation {
 
 /// Evaluate `expr` against `ctx`.
 pub fn eval(expr: &Expr, ctx: &EvalCtx) -> Result<Value> {
+    crate::util::stack::check()?;
     match expr {
         Expr::Literal(lit) => Ok(literal_value(lit)),
         Expr::Parameter(p) => {

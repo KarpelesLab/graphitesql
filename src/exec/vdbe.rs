@@ -5199,6 +5199,7 @@ impl Compiler {
 
     /// Compile `expr` so its value lands in register `dest`.
     fn compile_expr_into(&mut self, expr: &Expr, dest: usize) -> Result<()> {
+        crate::util::stack::check()?;
         // A bound sub-expression (a grouping-column ref or aggregate call in the
         // grouped HAVING/ORDER BY path) is already materialized in a register.
         if let Some(&(_, src)) = self.bindings.iter().find(|(e, _)| e == expr) {

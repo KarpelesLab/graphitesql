@@ -1,0 +1,394 @@
+//! Source positions for name-resolution errors (`sqlite3_error_offset`).
+//!
+//! SQLite records the offending expression's position when it reports `no such
+//! column` / `ambiguous column name` — the shell's `^--- error here` caret
+//! points at it. Resolution here happens far from the parser, so the error is
+//! raised position-less and [`locate`] attaches the offset afterwards, from the
+//! spans the parser left on the statement's column references:
+//!
+//! * the earliest reference in the statement spelled exactly as the message
+//!   names it (a table name in `FROM` or a same-named column under another
+//!   qualifier is not a match, unlike a plain text search);
+//! * an ambiguity that arose from expanding `*` / `t.*` (the message then
+//!   names `db.table.column`, which is not in the text) points at the star;
+//! * a reference inside a join's `ON` carries no position in SQLite (the term
+//!   is moved into the `WHERE` without one), so none is reported.
+//!
+//! The schema-expression errors `parameters prohibited in …` and `the "."
+//! operator prohibited in …` point at the first parameter / dotted reference.
+
+use alloc::vec::Vec;
+
+use crate::error::Error;
+use crate::sql::ast::{
+    Expr, FromClause, InsertSource, ResultColumn, Select, Statement, UpsertAction, WindowSpec,
+};
+
+/// Marks an error SQLite reports with no position (`sqlite3_error_offset` is
+/// -1): the shell then prints no caret, rather than guessing one.
+pub(crate) const NO_OFFSET: usize = usize::MAX;
+
+/// Attach the source offset of the offending reference to a position-less
+/// `no such column` / `ambiguous column name` error raised for `stmt`, parsed
+/// from `sql`. Any other error is returned unchanged.
+pub(super) fn locate(stmt: &Statement, sql: &str, e: Error) -> Error {
+    let Error::Error(msg) = &e else { return e };
+    let off = if msg.starts_with("parameters prohibited in ") {
+        first_parameter(sql)
+    } else if msg.starts_with("subqueries prohibited in ") {
+        // SQLite places `x IN (SELECT …)` at its left operand, and has no
+        // position for a scalar or `EXISTS` subquery.
+        let mut refs = Refs::default();
+        refs.statement(stmt);
+        match refs.subqueries.first() {
+            Some(Expr::InSelect { expr, .. }) => {
+                let mut start: Option<(usize, usize)> = None;
+                crate::sql::ast::walk_shallow(expr, &mut |n| {
+                    if let Expr::Column {
+                        schema,
+                        table,
+                        span,
+                        ..
+                    } = n
+                        && let Some((s, _)) = span.0
+                        && start.is_none_or(|(b, _)| (s as usize) < b)
+                    {
+                        let quals = usize::from(table.is_some()) + usize::from(schema.is_some());
+                        start = Some((s as usize, quals));
+                    }
+                });
+                Some(start.map_or(NO_OFFSET, |(s, q)| qualifier_start(sql, s, q)))
+            }
+            _ => Some(NO_OFFSET),
+        }
+    } else if msg.starts_with("the \".\" operator prohibited in ") {
+        let mut refs = Refs::default();
+        refs.statement(stmt);
+        refs.columns
+            .iter()
+            .filter_map(|(c, _, _)| match c {
+                Expr::Column {
+                    schema,
+                    table: Some(_),
+                    span,
+                    ..
+                } => span
+                    .0
+                    .map(|(s, _)| (s as usize, 1 + usize::from(schema.is_some()))),
+                _ => None,
+            })
+            .min_by_key(|&(s, _)| s)
+            .map(|(s, quals)| qualifier_start(sql, s, quals))
+    } else {
+        locate_column(stmt, sql, msg)
+    };
+    match off {
+        Some(off) => {
+            let Error::Error(msg) = e else { unreachable!() };
+            Error::ErrorAt(msg, off)
+        }
+        None => e,
+    }
+}
+
+/// [`locate`] for `no such column` / `ambiguous column name`.
+fn locate_column(stmt: &Statement, sql: &str, msg: &str) -> Option<usize> {
+    let rest = msg
+        .strip_prefix("no such column: ")
+        .or_else(|| msg.strip_prefix("ambiguous column name: "))?;
+    let name = rest.split(" - ").next().unwrap_or(rest);
+    let mut refs = Refs::default();
+    refs.statement(stmt);
+    refs.columns
+        .iter()
+        .filter(|(c, _, _)| spelled(c, name))
+        .filter_map(|(c, on, rank)| match c {
+            Expr::Column { span, .. } => span.0.map(|(s, _)| (rank, s as usize, *on)),
+            _ => None,
+        })
+        .min_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)))
+        .map(|(_, s, on)| {
+            if on {
+                NO_OFFSET
+            } else {
+                // The span covers the column name; SQLite points at the start
+                // of the whole dotted reference.
+                qualifier_start(sql, s, name.matches('.').count())
+            }
+        })
+        .or_else(|| {
+            // `*`-expanded ambiguity names `db.table.column` / `*.alias.column`.
+            (msg.starts_with("ambiguous") && name.matches('.').count() == 2 && refs.wildcard)
+                .then(|| first_wildcard(sql))
+                .flatten()
+        })
+}
+
+/// The byte offset of the first bound parameter in `sql`.
+fn first_parameter(sql: &str) -> Option<usize> {
+    let toks = crate::sql::token::tokenize(sql).ok()?;
+    toks.iter()
+        .find(|t| matches!(t.token, crate::sql::token::Token::Param(_)))
+        .map(|t| t.start)
+}
+
+/// Whether column reference `c` is written as the message's `name`.
+fn spelled(c: &Expr, name: &str) -> bool {
+    let Expr::Column {
+        schema,
+        table,
+        column,
+        quoted,
+        ..
+    } = c
+    else {
+        return false;
+    };
+    let mut want = alloc::string::String::new();
+    for q in [schema, table].into_iter().flatten() {
+        want.push_str(q);
+        want.push('.');
+    }
+    if *quoted {
+        want.push('"');
+        want.push_str(column);
+        want.push('"');
+    } else {
+        want.push_str(column);
+    }
+    want.eq_ignore_ascii_case(name)
+}
+
+/// Step back from the column-name token at `start` over `quals` preceding
+/// `qualifier .` pairs.
+fn qualifier_start(sql: &str, start: usize, quals: usize) -> usize {
+    if quals == 0 {
+        return start;
+    }
+    let Ok(toks) = crate::sql::token::tokenize(sql) else {
+        return start;
+    };
+    match toks.iter().position(|t| t.start == start) {
+        Some(i) if i >= 2 * quals => toks[i - 2 * quals].start,
+        _ => start,
+    }
+}
+
+/// The byte offset of the first result-column `*` in `sql` (a star after
+/// `SELECT` / `DISTINCT` / `ALL` / `,` / `.`, i.e. not a multiplication or
+/// `count(*)`).
+fn first_wildcard(sql: &str) -> Option<usize> {
+    use crate::sql::token::Token;
+    let toks = crate::sql::token::tokenize(sql).ok()?;
+    let mut prev: Option<&Token> = None;
+    for t in &toks {
+        let (tok, start) = (&t.token, &t.start);
+        if matches!(tok, Token::Star)
+            && match prev {
+                Some(Token::Comma | Token::Dot) => true,
+                Some(Token::Word(w)) => ["select", "distinct", "all"]
+                    .iter()
+                    .any(|k| w.eq_ignore_ascii_case(k)),
+                _ => false,
+            }
+        {
+            return Some(*start);
+        }
+        prev = Some(tok);
+    }
+    None
+}
+
+/// Every column reference of a statement (subqueries included), each flagged
+/// with whether it sits in a join's `ON` constraint.
+#[derive(Default)]
+struct Refs<'a> {
+    /// Each reference, whether it is in an `ON`, and its resolution rank.
+    columns: Vec<(&'a Expr, bool, Vec<usize>)>,
+    /// The rank of the compound arm (or `VALUES` row) being walked: SQLite
+    /// resolves a compound's arms last-to-first (its `pPrior` chain).
+    rank: Vec<usize>,
+    /// Subquery expressions (scalar, `EXISTS`, `IN (SELECT …)`), in walk order.
+    subqueries: Vec<&'a Expr>,
+    wildcard: bool,
+}
+
+impl<'a> Refs<'a> {
+    fn statement(&mut self, stmt: &'a Statement) {
+        match stmt {
+            Statement::Select(s) => self.select(s),
+            Statement::CreateTable(ct) => {
+                use crate::sql::ast::{ColumnConstraint, TableConstraint};
+                for c in &ct.columns {
+                    for k in &c.constraints {
+                        match k {
+                            ColumnConstraint::Check(e, _)
+                            | ColumnConstraint::Default(e, _)
+                            | ColumnConstraint::Generated { expr: e, .. } => self.expr(e, false),
+                            _ => {}
+                        }
+                    }
+                }
+                for tc in &ct.constraints {
+                    if let TableConstraint::Check(e, _) = tc {
+                        self.expr(e, false);
+                    }
+                }
+            }
+            Statement::CreateIndex(ci) => {
+                ci.columns.iter().for_each(|t| self.expr(&t.expr, false));
+                self.opt(ci.where_clause.as_ref());
+            }
+            Statement::Explain { stmt, .. } => self.statement(stmt),
+            Statement::Insert(ins) => {
+                for c in &ins.ctes {
+                    self.select(&c.select);
+                }
+                match &ins.source {
+                    InsertSource::Select(s) => self.select(s),
+                    InsertSource::Values(rows) => {
+                        for (i, row) in rows.iter().enumerate() {
+                            self.rank.push(rows.len() - 1 - i);
+                            row.iter().for_each(|e| self.expr(e, false));
+                            self.rank.pop();
+                        }
+                    }
+                    InsertSource::DefaultValues => {}
+                }
+                for u in &ins.upsert {
+                    self.opt(u.target_where.as_ref());
+                    if let UpsertAction::Update {
+                        assignments,
+                        where_clause,
+                    } = &u.action
+                    {
+                        assignments.iter().for_each(|(_, e)| self.expr(e, false));
+                        self.opt(where_clause.as_ref());
+                    }
+                }
+                self.result_columns(&ins.returning);
+            }
+            Statement::Update(u) => {
+                for c in &u.ctes {
+                    self.select(&c.select);
+                }
+                u.assignments.iter().for_each(|(_, e)| self.expr(e, false));
+                for (_, s) in &u.row_assignments {
+                    self.select(s);
+                }
+                if let Some(f) = &u.from {
+                    self.from(f);
+                }
+                self.opt(u.where_clause.as_ref());
+                u.order_by.iter().for_each(|t| self.expr(&t.expr, false));
+                self.opt(u.limit.as_ref());
+                self.opt(u.offset.as_ref());
+                self.result_columns(&u.returning);
+            }
+            Statement::Delete(d) => {
+                for c in &d.ctes {
+                    self.select(&c.select);
+                }
+                self.opt(d.where_clause.as_ref());
+                d.order_by.iter().for_each(|t| self.expr(&t.expr, false));
+                self.opt(d.limit.as_ref());
+                self.opt(d.offset.as_ref());
+                self.result_columns(&d.returning);
+            }
+            _ => {}
+        }
+    }
+
+    fn opt(&mut self, e: Option<&'a Expr>) {
+        if let Some(e) = e {
+            self.expr(e, false);
+        }
+    }
+
+    fn result_columns(&mut self, cols: &'a [ResultColumn]) {
+        for c in cols {
+            match c {
+                ResultColumn::Expr { expr, .. } => self.expr(expr, false),
+                _ => self.wildcard = true,
+            }
+        }
+    }
+
+    fn from(&mut self, f: &'a FromClause) {
+        for t in core::iter::once(&f.first).chain(f.joins.iter().map(|j| &j.table)) {
+            if let Some(s) = &t.subquery {
+                self.select(s);
+            }
+            t.tvf_args
+                .iter()
+                .flatten()
+                .for_each(|e| self.expr(e, false));
+        }
+        for j in &f.joins {
+            if let Some(on) = &j.on {
+                self.expr(on, true);
+            }
+        }
+    }
+
+    fn window(&mut self, w: &'a WindowSpec) {
+        w.partition_by.iter().for_each(|e| self.expr(e, false));
+        w.order_by.iter().for_each(|t| self.expr(&t.expr, false));
+    }
+
+    fn select(&mut self, sel: &'a Select) {
+        for c in &sel.ctes {
+            self.select(&c.select);
+        }
+        let arms: Vec<&'a Select> = core::iter::once(sel)
+            .chain(sel.compound.iter().map(|(_, a)| a))
+            .collect();
+        let n = arms.len();
+        for (i, arm) in arms.into_iter().enumerate() {
+            self.rank.push(n - 1 - i);
+            self.result_columns(&arm.columns);
+            if let Some(f) = &arm.from {
+                self.from(f);
+            }
+            self.opt(arm.where_clause.as_ref());
+            arm.group_by.iter().for_each(|e| self.expr(e, false));
+            self.opt(arm.having.as_ref());
+            for (_, w) in &arm.window_defs {
+                self.window(w);
+            }
+            self.rank.pop();
+        }
+        sel.order_by.iter().for_each(|t| self.expr(&t.expr, false));
+        self.opt(sel.limit.as_ref());
+        self.opt(sel.offset.as_ref());
+    }
+
+    /// Collect the column references of `e` (iteratively: the tree may be as
+    /// deep as SQLite allows), descending into its subqueries.
+    fn expr(&mut self, e: &'a Expr, on: bool) {
+        let mut subs: Vec<&'a Select> = Vec::new();
+        let mut windows: Vec<&'a WindowSpec> = Vec::new();
+        let _ = crate::sql::ast::try_walk_operands(e, &mut |n| {
+            match n {
+                Expr::Column { .. } => self.columns.push((n, on, self.rank.clone())),
+                Expr::Subquery(s) => {
+                    self.subqueries.push(n);
+                    subs.push(s)
+                }
+                Expr::Exists { select, .. } | Expr::InSelect { select, .. } => {
+                    self.subqueries.push(n);
+                    subs.push(select)
+                }
+                Expr::Function { over: Some(w), .. } => windows.push(w),
+                _ => {}
+            }
+            Ok::<(), ()>(())
+        });
+        for w in windows {
+            self.window(w);
+        }
+        for s in subs {
+            self.select(s);
+        }
+    }
+}

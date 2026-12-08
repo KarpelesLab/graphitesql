@@ -11,4 +11,5 @@ pub mod percentile;
 pub mod regex;
 pub mod sha;
 pub mod sorter;
+pub(crate) mod stack;
 pub mod varint;

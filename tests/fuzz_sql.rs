@@ -130,40 +130,44 @@ fn malformed_sql_strings_error_not_panic() {
 #[test]
 fn deeply_nested_input_is_rejected_not_overflowed() {
     let c = Connection::open_memory().unwrap();
-    // Depths far beyond the parser's recursion cap. Each MUST be rejected with an
-    // `Err` rather than overflowing the (small, default) test-thread stack.
+    // Nesting up to and far beyond SQLite's limits (expression height 1000,
+    // parser stack 2500). Within the limits a statement may succeed (as in
+    // SQLite) or fail cleanly once the native-stack budget is spent; beyond
+    // them it MUST be rejected — and never overflow the (2 MiB, default)
+    // test-thread stack.
     for depth in [50usize, 200, 1000, 5000, 20000] {
-        must_err(
-            &c,
+        let check = |sql: &str, what: &str| {
+            if depth >= 5000 {
+                must_err(&c, sql, &format!("{what}-{depth}"));
+            } else {
+                let _ = c.query(sql);
+            }
+        };
+        check(
             &format!("SELECT {}1{}", "(".repeat(depth), ")".repeat(depth)),
-            &format!("paren-{depth}"),
+            "paren",
         );
-        must_err(
-            &c,
-            &format!("SELECT {}1", "NOT ".repeat(depth)),
-            &format!("not-{depth}"),
-        );
-        must_err(
-            &c,
-            &format!("SELECT {}1", "-".repeat(depth)),
-            &format!("neg-{depth}"),
-        );
-        must_err(
-            &c,
+        check(&format!("SELECT {}1", "NOT ".repeat(depth)), "not");
+        check(&format!("SELECT {}1", "-".repeat(depth)), "neg");
+        check(&format!("SELECT {}1", "1+".repeat(depth)), "plus");
+        check(
             &format!("SELECT {}1{}", "abs(".repeat(depth), ")".repeat(depth)),
-            &format!("func-{depth}"),
+            "func",
         );
-        must_err(
-            &c,
+        check(
             &format!("SELECT {}1 END", "CASE WHEN 1 THEN ".repeat(depth)),
-            &format!("case-{depth}"),
+            "case",
         );
         // Deeply nested sub-selects (the heaviest path for the later phases).
         let mut sub = String::from("SELECT 1");
         for _ in 0..depth {
             sub = format!("SELECT * FROM ({sub})");
         }
-        must_err(&c, &sub, &format!("subq-{depth}"));
+        check(&sub, "subq");
+        check(
+            &format!("SELECT {}1{}", "(SELECT ".repeat(depth), ")".repeat(depth)),
+            "scalar",
+        );
     }
 }
 
