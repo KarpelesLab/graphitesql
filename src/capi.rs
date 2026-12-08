@@ -47,6 +47,7 @@ pub const SQLITE_ERROR: c_int = 1;
 pub const SQLITE_NOMEM: c_int = 7;
 pub const SQLITE_RANGE: c_int = 25;
 pub const SQLITE_TOOBIG: c_int = 18;
+pub const SQLITE_MISUSE: c_int = 21;
 
 /// SQLite's `SQLITE_MAX_LENGTH`: the largest blob a `zeroblob` may materialize.
 const CAPI_MAX_BLOB_LEN: c_longlong = 1_000_000_000;
@@ -75,12 +76,12 @@ pub const SQLITE_UTF8: c_int = 1;
 pub const SQLITE_STATIC: isize = 0;
 pub const SQLITE_TRANSIENT: isize = -1;
 
-const LIBVERSION: &CStr = c"3.50.4";
-const LIBVERSION_NUMBER: c_int = 3_050_004;
-/// The upstream `sqlite3_sourceid()` string for 3.50.4 (the differential oracle
+const LIBVERSION: &CStr = c"3.55.0";
+const LIBVERSION_NUMBER: c_int = 3_055_000;
+/// The upstream `sqlite3_sourceid()` string for 3.55.0 (the differential oracle
 /// version this shim targets), reported verbatim for API compatibility.
 const SOURCEID: &CStr =
-    c"2025-07-30 19:33:53 4d8adfb30e03f9cf27f800a2c1ba3c48fb4ca1b08b0f5ed59a4d5ecbf45ealt1";
+    c"2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985";
 
 /// A database connection. Mirrors the opaque `sqlite3` handle.
 pub struct sqlite3 {
@@ -104,6 +105,8 @@ pub struct sqlite3 {
     /// Raw pointers to the connection's live prepared statements, in creation
     /// order — pushed on prepare, removed on finalize. Powers `sqlite3_next_stmt`.
     stmts: Vec<*mut sqlite3_stmt>,
+    /// The boolean `SQLITE_DBCONFIG_*` settings (bit `op - 1002`).
+    dbconfig: u32,
 }
 
 impl sqlite3 {
@@ -366,7 +369,7 @@ pub extern "C" fn sqlite3_libversion_number() -> c_int {
     LIBVERSION_NUMBER
 }
 
-/// The `sqlite3_sourceid()` build identifier (matches the 3.50.4 oracle).
+/// The `sqlite3_sourceid()` build identifier (matches the 3.55.0 oracle).
 #[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_sourceid() -> *const c_char {
     SOURCEID.as_ptr()
@@ -454,6 +457,7 @@ pub unsafe extern "C" fn sqlite3_open_v2(
                 filename: fname,
                 readonly,
                 stmts: Vec::new(),
+                dbconfig: DBCONFIG_DEFAULTS,
             });
             unsafe { *pp_db = Box::into_raw(db) };
             SQLITE_OK
@@ -471,6 +475,7 @@ pub unsafe extern "C" fn sqlite3_open_v2(
                 filename: fname,
                 readonly,
                 stmts: Vec::new(),
+                dbconfig: DBCONFIG_DEFAULTS,
             });
             db.set_error(SQLITE_ERROR, &msg);
             unsafe { *pp_db = Box::into_raw(db) };
@@ -732,8 +737,8 @@ unsafe fn write_errmsg(errmsg: *mut *mut c_char, msg: &str) {
     if errmsg.is_null() {
         return;
     }
-    let c = CString::new(msg).unwrap_or_default();
-    unsafe { *errmsg = c.into_raw() };
+    let msg = msg.split('\0').next().unwrap_or("");
+    unsafe { *errmsg = heap_cstr(msg.as_bytes()) };
 }
 
 // --- prepare / step / finalize ------------------------------------------------
@@ -2384,14 +2389,6 @@ pub unsafe extern "C" fn sqlite3_blob_close(blob: *mut sqlite3_blob) -> c_int {
 
 // --- memory -------------------------------------------------------------------
 
-/// Free memory handed to the caller by this library (`errmsg` from `exec`).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_free(p: *mut c_void) {
-    if !p.is_null() {
-        drop(unsafe { CString::from_raw(p as *mut c_char) });
-    }
-}
-
 // --- sqlite3_get_table / sqlite3_free_table -----------------------------------
 //
 // A faithful port of `src/table.c`. The result is a single flat `char**` block:
@@ -2408,8 +2405,8 @@ pub unsafe extern "C" fn sqlite3_free(p: *mut c_void) {
 // Allocation scheme (see also `sqlite3_free_table`): the block is a
 // `Box<[*mut c_char]>` of length `nData == 1 + nColumn*(nRow+1)`. Slot 0 stores
 // `nData` itself (as a pointer), exactly like SQLite's `azResult[-1]`; the
-// remaining slots hold each cell string via `CString::into_raw` (so an individual
-// cell is also freeable by this shim's `sqlite3_free`), or NULL. We hand the
+// remaining slots hold each cell string in a `sqlite3_malloc64` buffer (so an
+// individual cell is also freeable by `sqlite3_free`), or NULL. We hand the
 // caller `block.add(1)`. `sqlite3_free_table` recovers the block by stepping back
 // one slot, reads `nData` = the block length, frees each non-NULL cell string,
 // then reconstructs and drops the boxed slice — so get_table and free_table are
@@ -2513,7 +2510,10 @@ pub unsafe extern "C" fn sqlite3_get_table(
     block.push(n_data as *mut c_char);
     for c in cells {
         match c {
-            Some(bytes) => block.push(CString::new(bytes).unwrap_or_default().into_raw()),
+            Some(bytes) => {
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                block.push(heap_cstr(&bytes[..end]))
+            }
             None => block.push(core::ptr::null_mut()),
         }
     }
@@ -2543,9 +2543,7 @@ pub unsafe extern "C" fn sqlite3_free_table(az_result: *mut *mut c_char) {
     let n_data = unsafe { *base } as usize;
     for i in 1..n_data {
         let cell = unsafe { *base.add(i) };
-        if !cell.is_null() {
-            drop(unsafe { CString::from_raw(cell) });
-        }
+        unsafe { sqlite3_free(cell as *mut c_void) };
     }
     let slice = core::ptr::slice_from_raw_parts_mut(base, n_data);
     drop(unsafe { Box::from_raw(slice) });
@@ -2862,20 +2860,17 @@ fn strip_ws_comments(s: &str) -> &str {
     &s[i.min(s.len())..]
 }
 
-/// `sqlite3_complete`: true if `sql` is one or more complete statements — i.e. it
-/// contains a top-level `;` and only whitespace/comments follow the last one.
-/// (The `CREATE TRIGGER … BEGIN … END;` nuance, where inner `;` don't terminate,
-/// is not modelled — an inner `;` is treated as a terminator.)
+/// `sqlite3_complete`: true if `sql` ends with a `;` that terminates a
+/// statement — not one inside a string, identifier, comment, or an unfinished
+/// `CREATE TRIGGER … BEGIN … END` body (the 3.55 `complete.c` state machine).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_complete(sql: *const c_char) -> c_int {
-    let s = unsafe { cstr(sql) };
-    let mut rest = s;
-    let mut saw_semi = false;
-    while let Some(end) = statement_end(rest) {
-        saw_semi = true;
-        rest = &rest[end..];
+    if sql.is_null() {
+        return 0;
     }
-    (saw_semi && strip_ws_comments(rest).is_empty()) as c_int
+    // SAFETY: `sql` is NUL-terminated per the API contract.
+    let bytes = unsafe { CStr::from_ptr(sql) }.to_bytes();
+    crate::util::complete::complete(bytes) as c_int
 }
 
 /// `sqlite3_complete16`: the UTF-16 form of [`sqlite3_complete`]. Decodes the
@@ -3332,7 +3327,8 @@ pub unsafe extern "C" fn sqlite3_expanded_sql(stmt: *mut sqlite3_stmt) -> *mut c
         }
     }
     out.push_str(&sql[last..]);
-    CString::new(out).unwrap_or_default().into_raw()
+    let end = out.find('\0').unwrap_or(out.len());
+    heap_cstr(&out.as_bytes()[..end])
 }
 
 /// Case-insensitive check that `s` begins with the ASCII keyword `kw` on a word
@@ -3559,8 +3555,12 @@ const SQLITE_LIMIT_LIKE_PATTERN_LENGTH: c_int = 8;
 const SQLITE_LIMIT_VARIABLE_NUMBER: c_int = 9;
 const SQLITE_LIMIT_TRIGGER_DEPTH: c_int = 10;
 const SQLITE_LIMIT_WORKER_THREADS: c_int = 11;
+const SQLITE_LIMIT_PARSER_DEPTH: c_int = 12;
+const SQLITE_LIMIT_SCHEMA: c_int = 13;
+const SQLITE_LIMIT_TRIGGER_STEPS: c_int = 14;
+const SQLITE_LIMIT_CTES: c_int = 15;
 
-/// The compile-time default for a `sqlite3_limit` category (from SQLite 3.50.4's
+/// The compile-time default for a `sqlite3_limit` category (from SQLite 3.55.0's
 /// default `SQLITE_MAX_*`), or -1 for an unknown id.
 fn limit_default(id: c_int) -> c_int {
     match id {
@@ -3570,12 +3570,16 @@ fn limit_default(id: c_int) -> c_int {
         SQLITE_LIMIT_EXPR_DEPTH => 1000,
         SQLITE_LIMIT_COMPOUND_SELECT => 500,
         SQLITE_LIMIT_VDBE_OP => 250_000_000,
-        SQLITE_LIMIT_FUNCTION_ARG => 127,
+        SQLITE_LIMIT_FUNCTION_ARG => 1000,
         SQLITE_LIMIT_ATTACHED => 10,
         SQLITE_LIMIT_LIKE_PATTERN_LENGTH => 50000,
         SQLITE_LIMIT_VARIABLE_NUMBER => 32766,
         SQLITE_LIMIT_TRIGGER_DEPTH => 1000,
         SQLITE_LIMIT_WORKER_THREADS => 0,
+        SQLITE_LIMIT_PARSER_DEPTH => 2500,
+        SQLITE_LIMIT_SCHEMA => 10_000_000,
+        SQLITE_LIMIT_TRIGGER_STEPS => 65000,
+        SQLITE_LIMIT_CTES => 50000,
         _ => -1,
     }
 }
@@ -3647,3 +3651,441 @@ pub extern "C" fn sqlite3_mutex_leave(_m: *mut sqlite3_mutex) {}
 pub extern "C" fn sqlite3_mutex_try(_m: *mut sqlite3_mutex) -> c_int {
     SQLITE_OK
 }
+
+// --- heap (sqlite3_malloc family) ----------------------------------------------
+//
+// Every buffer this library hands to a caller for release with `sqlite3_free`
+// comes from `sqlite3_malloc64`: a 16-byte header recording the usable size
+// precedes the returned pointer, so `sqlite3_free`/`sqlite3_realloc`/
+// `sqlite3_msize` can reconstruct the allocation layout.
+
+const HEAP_HDR: usize = 16;
+
+fn heap_layout(n: usize) -> Option<std::alloc::Layout> {
+    std::alloc::Layout::from_size_align(n.checked_add(HEAP_HDR)?, HEAP_HDR).ok()
+}
+
+/// `sqlite3_malloc64`: `n` bytes (NULL for `n == 0` or on failure).
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_malloc64(n: u64) -> *mut c_void {
+    if n == 0 || n > i64::MAX as u64 {
+        return core::ptr::null_mut();
+    }
+    let Some(layout) = heap_layout(n as usize) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: the layout has a non-zero size.
+    let base = unsafe { std::alloc::alloc(layout) };
+    if base.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `base` is valid for HEAP_HDR + n bytes and 16-aligned.
+    unsafe {
+        (base as *mut usize).write(n as usize);
+        base.add(HEAP_HDR) as *mut c_void
+    }
+}
+
+/// `sqlite3_malloc`: as [`sqlite3_malloc64`]; a non-positive size yields NULL.
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_malloc(n: c_int) -> *mut c_void {
+    if n <= 0 {
+        return core::ptr::null_mut();
+    }
+    sqlite3_malloc64(n as u64)
+}
+
+/// `sqlite3_msize`: the usable size of a buffer from [`sqlite3_malloc64`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_msize(p: *mut c_void) -> u64 {
+    if p.is_null() {
+        return 0;
+    }
+    // SAFETY: `p` came from `sqlite3_malloc64`, which stores the size in the
+    // header immediately before it.
+    unsafe { ((p as *mut u8).sub(HEAP_HDR) as *const usize).read() as u64 }
+}
+
+/// Free memory handed to the caller by this library (`sqlite3_malloc64`
+/// buffers: error messages, `sqlite3_expanded_sql`, `sqlite3_str_finish`,
+/// `sqlite3_serialize`, ...).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_free(p: *mut c_void) {
+    if p.is_null() {
+        return;
+    }
+    // SAFETY: as in `sqlite3_msize`; the layout is rebuilt from the header.
+    unsafe {
+        let base = (p as *mut u8).sub(HEAP_HDR);
+        let n = (base as *const usize).read();
+        if let Some(layout) = heap_layout(n) {
+            std::alloc::dealloc(base, layout);
+        }
+    }
+}
+
+/// `sqlite3_realloc64`: resize `p` to `n` bytes (malloc when `p` is NULL, free
+/// and return NULL when `n` is 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_realloc64(p: *mut c_void, n: u64) -> *mut c_void {
+    if p.is_null() {
+        return sqlite3_malloc64(n);
+    }
+    if n == 0 {
+        unsafe { sqlite3_free(p) };
+        return core::ptr::null_mut();
+    }
+    let q = sqlite3_malloc64(n);
+    if q.is_null() {
+        return q;
+    }
+    // SAFETY: both buffers are valid for the copied length.
+    unsafe {
+        let old = sqlite3_msize(p) as usize;
+        core::ptr::copy_nonoverlapping(p as *const u8, q as *mut u8, old.min(n as usize));
+        sqlite3_free(p);
+    }
+    q
+}
+
+/// `sqlite3_realloc`: as [`sqlite3_realloc64`]; a negative size frees.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_realloc(p: *mut c_void, n: c_int) -> *mut c_void {
+    unsafe { sqlite3_realloc64(p, n.max(0) as u64) }
+}
+
+/// A NUL-terminated copy of `bytes` in a `sqlite3_malloc64` buffer.
+fn heap_cstr(bytes: &[u8]) -> *mut c_char {
+    let p = sqlite3_malloc64(bytes.len() as u64 + 1) as *mut u8;
+    if !p.is_null() {
+        // SAFETY: `p` holds len+1 bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            *p.add(bytes.len()) = 0;
+        }
+    }
+    p as *mut c_char
+}
+
+// --- sqlite3_incomplete -----------------------------------------------------------
+
+/// `sqlite3_incomplete`: `SQLITE_OK` (0) for complete input, `SQLITE_EMPTY`
+/// (16) for whitespace/comments only, `SQLITE_MISUSE` for NULL, otherwise a
+/// packed description of what would complete the input (see
+/// `util::complete::incomplete`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_incomplete(sql: *const c_char) -> i64 {
+    if sql.is_null() {
+        return SQLITE_MISUSE as i64;
+    }
+    // SAFETY: `sql` is a NUL-terminated string per the API contract.
+    let bytes = unsafe { CStr::from_ptr(sql) }.to_bytes();
+    crate::util::complete::incomplete(bytes)
+}
+
+// --- sqlite3_str ------------------------------------------------------------------
+
+/// A dynamic string (`sqlite3_str*`). Only the non-variadic methods exist
+/// (`sqlite3_str_appendf`/`vappendf` need C varargs).
+pub struct sqlite3_str {
+    buf: Vec<u8>,
+    err: c_int,
+}
+
+/// `sqlite3_str_new`: a new, empty dynamic string.
+#[unsafe(no_mangle)]
+pub extern "C" fn sqlite3_str_new(_db: *mut sqlite3) -> *mut sqlite3_str {
+    Box::into_raw(Box::new(sqlite3_str {
+        buf: Vec::new(),
+        err: SQLITE_OK,
+    }))
+}
+
+/// `sqlite3_str_append`: append `n` bytes of `z`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_append(p: *mut sqlite3_str, z: *const c_char, n: c_int) {
+    let Some(s) = (unsafe { p.as_mut() }) else {
+        return;
+    };
+    if z.is_null() || n <= 0 || s.err != SQLITE_OK {
+        return;
+    }
+    // SAFETY: the caller guarantees `z` holds `n` bytes.
+    s.buf
+        .extend_from_slice(unsafe { core::slice::from_raw_parts(z as *const u8, n as usize) });
+}
+
+/// `sqlite3_str_appendall`: append the NUL-terminated string `z`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_appendall(p: *mut sqlite3_str, z: *const c_char) {
+    let Some(s) = (unsafe { p.as_mut() }) else {
+        return;
+    };
+    if z.is_null() || s.err != SQLITE_OK {
+        return;
+    }
+    // SAFETY: `z` is NUL-terminated.
+    s.buf
+        .extend_from_slice(unsafe { CStr::from_ptr(z) }.to_bytes());
+}
+
+/// `sqlite3_str_appendchar`: append `n` copies of `c`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_appendchar(p: *mut sqlite3_str, n: c_int, c: c_char) {
+    let Some(s) = (unsafe { p.as_mut() }) else {
+        return;
+    };
+    if n > 0 && s.err == SQLITE_OK {
+        s.buf.extend(core::iter::repeat_n(c as u8, n as usize));
+    }
+}
+
+/// `sqlite3_str_reset`: discard the accumulated text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_reset(p: *mut sqlite3_str) {
+    if let Some(s) = unsafe { p.as_mut() } {
+        s.buf.clear();
+    }
+}
+
+/// `sqlite3_str_truncate`: shorten the text to `n` bytes (no-op if longer).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_truncate(p: *mut sqlite3_str, n: c_int) {
+    if let Some(s) = unsafe { p.as_mut() }
+        && n >= 0
+        && (n as usize) < s.buf.len()
+    {
+        s.buf.truncate(n as usize);
+    }
+}
+
+/// `sqlite3_str_errcode`: the sticky error (`SQLITE_OK` here).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_errcode(p: *mut sqlite3_str) -> c_int {
+    match unsafe { p.as_ref() } {
+        Some(s) => s.err,
+        None => SQLITE_NOMEM,
+    }
+}
+
+/// `sqlite3_str_length`: the accumulated length in bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_length(p: *mut sqlite3_str) -> c_int {
+    unsafe { p.as_ref() }.map_or(0, |s| s.buf.len() as c_int)
+}
+
+/// `sqlite3_str_value`: a pointer to the current NUL-terminated text, valid
+/// until the next change to the string; NULL if nothing has been appended.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_value(p: *mut sqlite3_str) -> *mut c_char {
+    let Some(s) = (unsafe { p.as_mut() }) else {
+        return core::ptr::null_mut();
+    };
+    if s.buf.is_empty() {
+        return core::ptr::null_mut();
+    }
+    s.buf.push(0);
+    let ptr = s.buf.as_mut_ptr() as *mut c_char;
+    s.buf.pop();
+    ptr
+}
+
+/// `sqlite3_str_finish`: destroy the object, returning its text in a
+/// `sqlite3_malloc64` buffer (NULL if empty).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_finish(p: *mut sqlite3_str) -> *mut c_char {
+    if p.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `p` came from `sqlite3_str_new`.
+    let s = unsafe { Box::from_raw(p) };
+    if s.buf.is_empty() || s.err != SQLITE_OK {
+        return core::ptr::null_mut();
+    }
+    heap_cstr(&s.buf)
+}
+
+/// `sqlite3_str_free`: destroy the object and its text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_str_free(p: *mut sqlite3_str) {
+    if !p.is_null() {
+        // SAFETY: `p` came from `sqlite3_str_new`.
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+
+/// `sqlite3_result_str` flags.
+pub const SQLITE_COPY: c_int = 0;
+pub const SQLITE_XFER: c_int = 1;
+pub const SQLITE_FINISH: c_int = 2;
+
+/// `sqlite3_result_str`: make the dynamic string the function result.
+/// `SQLITE_COPY` leaves it unchanged, `SQLITE_XFER` resets it, and
+/// `SQLITE_FINISH` also frees it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_str(
+    ctx: *mut sqlite3_context,
+    p: *mut sqlite3_str,
+    flags: c_int,
+) {
+    let Some(s) = (unsafe { p.as_mut() }) else {
+        if let Some(c) = unsafe { ctx.as_mut() } {
+            c.error = Some(String::from("out of memory"));
+        }
+        return;
+    };
+    if let Some(c) = unsafe { ctx.as_mut() } {
+        c.result = Value::Text(String::from_utf8_lossy(&s.buf).into_owned().into());
+    }
+    match flags {
+        SQLITE_XFER => s.buf.clear(),
+        SQLITE_FINISH => unsafe { sqlite3_str_free(p) },
+        _ => {}
+    }
+}
+
+// --- serialize / deserialize ----------------------------------------------------
+
+pub const SQLITE_SERIALIZE_NOCOPY: c_uint = 0x001;
+pub const SQLITE_DESERIALIZE_FREEONCLOSE: c_uint = 1;
+pub const SQLITE_DESERIALIZE_RESIZEABLE: c_uint = 2;
+pub const SQLITE_DESERIALIZE_READONLY: c_uint = 4;
+
+fn is_main_schema(schema: *const c_char) -> bool {
+    schema.is_null() || unsafe { CStr::from_ptr(schema) }.to_bytes() == b"main"
+}
+
+/// `sqlite3_serialize`: the database image of schema `main` in a
+/// `sqlite3_malloc64` buffer. Returns NULL (with `*piSize` = -1) for another
+/// schema or when the image cannot be read (an I/O error), and NULL with the
+/// size set for `SQLITE_SERIALIZE_NOCOPY` (no in-memory image to share).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_serialize(
+    db: *mut sqlite3,
+    schema: *const c_char,
+    pi_size: *mut i64,
+    flags: c_uint,
+) -> *mut u8 {
+    unsafe {
+        if !pi_size.is_null() {
+            *pi_size = -1;
+        }
+    }
+    let Some(db) = (unsafe { db.as_mut() }) else {
+        return core::ptr::null_mut();
+    };
+    if !is_main_schema(schema) {
+        return core::ptr::null_mut();
+    }
+    let Ok(bytes) = db.conn.serialize() else {
+        return core::ptr::null_mut();
+    };
+    unsafe {
+        if !pi_size.is_null() {
+            *pi_size = bytes.len() as i64;
+        }
+    }
+    if flags & SQLITE_SERIALIZE_NOCOPY != 0 || bytes.is_empty() {
+        return core::ptr::null_mut();
+    }
+    let p = sqlite3_malloc64(bytes.len() as u64) as *mut u8;
+    if !p.is_null() {
+        // SAFETY: `p` holds bytes.len() bytes.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
+    }
+    p
+}
+
+/// `sqlite3_deserialize`: replace schema `main` with the `sz_db`-byte image at
+/// `data` (copied). `SQLITE_DESERIALIZE_FREEONCLOSE` frees `data` here.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_deserialize(
+    db: *mut sqlite3,
+    schema: *const c_char,
+    data: *mut u8,
+    sz_db: i64,
+    _sz_buf: i64,
+    flags: c_uint,
+) -> c_int {
+    let Some(db) = (unsafe { db.as_mut() }) else {
+        return SQLITE_MISUSE;
+    };
+    let rc = if !is_main_schema(schema) || data.is_null() || sz_db < 0 {
+        SQLITE_ERROR
+    } else {
+        // SAFETY: the caller guarantees `data` holds `sz_db` bytes.
+        let image = unsafe { core::slice::from_raw_parts(data, sz_db as usize) };
+        match Connection::deserialize(image) {
+            Ok(c) => {
+                db.conn = c;
+                SQLITE_OK
+            }
+            Err(e) => {
+                db.errmsg = CString::new(e.to_string()).ok();
+                SQLITE_ERROR
+            }
+        }
+    };
+    if flags & SQLITE_DESERIALIZE_FREEONCLOSE != 0 {
+        unsafe { sqlite3_free(data as *mut c_void) };
+    }
+    rc
+}
+
+// --- sqlite3_db_config ------------------------------------------------------------
+
+pub const SQLITE_DBCONFIG_MAINDBNAME: c_int = 1000;
+pub const SQLITE_DBCONFIG_LOOKASIDE: c_int = 1001;
+pub const SQLITE_DBCONFIG_FP_DIGITS: c_int = 1023;
+pub const SQLITE_DBCONFIG_VDBE_TRACE: c_int = 1024;
+
+/// `sqlite3_db_config` for the `int, int*` boolean options
+/// (`SQLITE_DBCONFIG_ENABLE_FKEY` .. `SQLITE_DBCONFIG_ENABLE_COMMENTS`): each
+/// setting is remembered per connection and reported back through `p_res`.
+/// `SQLITE_DBCONFIG_FP_DIGITS` is a deliberate no-op that returns
+/// `SQLITE_ERROR` (as in 3.55), and `SQLITE_DBCONFIG_VDBE_TRACE` — available
+/// only in debug builds of SQLite — is likewise `SQLITE_ERROR`.
+///
+/// The C prototype is variadic; Rust cannot define a variadic function on
+/// stable, so this takes the `(int, int*)` pair as fixed parameters. On the
+/// System V x86-64, AAPCS64 (non-Apple) and Windows x64 calling conventions
+/// integer/pointer variadic arguments are passed exactly like fixed ones, so
+/// callers of the variadic prototype interoperate.
+#[cfg(not(target_vendor = "apple"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_config(
+    db: *mut sqlite3,
+    op: c_int,
+    onoff: c_int,
+    p_res: *mut c_int,
+) -> c_int {
+    let Some(db) = (unsafe { db.as_mut() }) else {
+        return SQLITE_MISUSE;
+    };
+    if !(1002..=1022).contains(&op) {
+        return SQLITE_ERROR;
+    }
+    let bit = 1u32 << (op - 1002);
+    if onoff > 0 {
+        db.dbconfig |= bit;
+    } else if onoff == 0 {
+        db.dbconfig &= !bit;
+    }
+    if !p_res.is_null() {
+        unsafe { *p_res = (db.dbconfig & bit != 0) as c_int };
+    }
+    SQLITE_OK
+}
+
+/// The SQLite defaults of the boolean `SQLITE_DBCONFIG_*` options, one bit per
+/// op starting at `SQLITE_DBCONFIG_ENABLE_FKEY` (1002): triggers, views,
+/// double-quoted strings in DML/DDL, trusted schema, attach create/write and
+/// comments are on by default.
+const DBCONFIG_DEFAULTS: u32 = (1 << (1003 - 1002))
+    | (1 << (1013 - 1002))
+    | (1 << (1014 - 1002))
+    | (1 << (1015 - 1002))
+    | (1 << (1017 - 1002))
+    | (1 << (1020 - 1002))
+    | (1 << (1021 - 1002))
+    | (1 << (1022 - 1002));

@@ -171,6 +171,9 @@ fn matches_sqlite_cli() {
         let s = String::from_utf8_lossy(out);
         let first = s.lines().next().unwrap_or("").to_string();
         let first = first
+            .rsplit(" command line argument: ")
+            .next()
+            .unwrap_or_default()
             .trim_start_matches("Error: in prepare, ")
             .trim_start_matches("Error: ")
             .trim_start_matches("error: ")

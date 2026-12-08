@@ -33,8 +33,14 @@ fn run(bin: &str, sql: &str) -> String {
             continue;
         }
         let s = line
-            .strip_prefix("Error: in prepare, ")
-            .or_else(|| line.strip_prefix("Error: stepping, "))
+            .split_once(" command line argument: ")
+            .map(|p| p.1)
+            .or_else(|| line.strip_prefix("Error: in prepare, "))
+            .or_else(|| {
+                line.split_once(" command line argument: ")
+                    .map(|p| p.1)
+                    .or_else(|| line.strip_prefix("Error: stepping, "))
+            })
             .or_else(|| line.strip_prefix("Error: SQL error: "))
             .or_else(|| line.strip_prefix("Error: "))
             .unwrap_or(line);

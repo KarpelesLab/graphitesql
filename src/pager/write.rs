@@ -421,7 +421,7 @@ impl WritePager {
             incremental_vacuum,
             application_id: 0,
             version_valid_for: 1,
-            sqlite_version_number: 3_053_002,
+            sqlite_version_number: 3_055_000,
         };
         let mut wp = WritePager {
             file,

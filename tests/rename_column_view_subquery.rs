@@ -312,7 +312,9 @@ fn rename_column_rewrites_nested_subquery_refs_in_view() {
     let strip = |s: &str| -> String {
         s.lines()
             .map(|l| {
-                l.strip_prefix("Error: stepping, ")
+                l.split_once(" command line argument: ")
+                    .map(|p| p.1)
+                    .or_else(|| l.strip_prefix("Error: stepping, "))
                     .or_else(|| l.strip_prefix("Error: error: "))
                     .or_else(|| l.strip_prefix("Runtime error near line 1: "))
                     .or_else(|| l.strip_prefix("Error: "))

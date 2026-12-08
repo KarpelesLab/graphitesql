@@ -30,8 +30,14 @@ fn norm(s: &str) -> String {
     s.lines()
         .filter(|l| !l.trim_start().starts_with("CREATE TABLE") && !l.contains("error here"))
         .map(|l| {
-            l.strip_prefix("Error: in prepare, ")
-                .or_else(|| l.strip_prefix("Error: stepping, "))
+            l.split_once(" command line argument: ")
+                .map(|p| p.1)
+                .or_else(|| l.strip_prefix("Error: in prepare, "))
+                .or_else(|| {
+                    l.split_once(" command line argument: ")
+                        .map(|p| p.1)
+                        .or_else(|| l.strip_prefix("Error: stepping, "))
+                })
                 .or_else(|| l.strip_prefix("Error: error: "))
                 .or_else(|| l.strip_prefix("Error: SQL error: "))
                 .or_else(|| l.strip_prefix("Error: "))

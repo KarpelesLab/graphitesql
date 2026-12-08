@@ -126,7 +126,7 @@ pub const SQLITE_FILE_FORMAT: u32 = 3;
 
 /// The SQLite release whose documented behavior graphitesql tracks as its
 /// compatibility target. See `ATTRIBUTION.md`.
-pub const TARGET_SQLITE_VERSION: &str = "3.53.2";
+pub const TARGET_SQLITE_VERSION: &str = "3.55.0";
 
 /// The value returned by the `sqlite_source_id()` SQL function.
 ///

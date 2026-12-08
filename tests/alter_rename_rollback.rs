@@ -29,7 +29,9 @@ fn out(bin: &str, sql: &str) -> String {
 fn strip(s: &str) -> String {
     s.lines()
         .map(|l| {
-            l.strip_prefix("Error: stepping, ")
+            l.split_once(" command line argument: ")
+                .map(|p| p.1)
+                .or_else(|| l.strip_prefix("Error: stepping, "))
                 .or_else(|| l.strip_prefix("Error: error: "))
                 .or_else(|| l.strip_prefix("Runtime error near line 1: "))
                 .or_else(|| l.strip_prefix("Error: "))

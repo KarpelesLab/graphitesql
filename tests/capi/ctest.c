@@ -116,6 +116,29 @@ static int deny_writes_cb(void *arg, int action, const char *a1, const char *a2,
   return SQLITE_OK;
 }
 
+/* A UDF returning "<arg>" built with sqlite3_str + sqlite3_result_str. */
+static void str_fn(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+  (void)argc;
+  sqlite3_str *p = sqlite3_str_new(NULL);
+  sqlite3_str_appendchar(p, 1, '<');
+  sqlite3_str_appendall(p, (const char *)sqlite3_value_text(argv[0]));
+  sqlite3_str_appendchar(p, 1, '>');
+  sqlite3_result_str(ctx, p, SQLITE_FINISH);
+}
+
+/* The first column of the first row of `sql` as text (static buffer). */
+static const char *scalar_text(sqlite3 *db, const char *sql) {
+  static char buf[256];
+  sqlite3_stmt *st = NULL;
+  buf[0] = 0;
+  if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+    const unsigned char *t = sqlite3_column_text(st, 0);
+    snprintf(buf, sizeof buf, "%s", t ? (const char *)t : "");
+  }
+  sqlite3_finalize(st);
+  return buf;
+}
+
 int main(void) {
   sqlite3 *db = NULL;
   int rc = sqlite3_open(":memory:", &db);
@@ -580,10 +603,13 @@ int main(void) {
     sqlite3_finalize(rw);
   }
 
-  CHECK("version string", strcmp(sqlite3_libversion(), "3.50.4") == 0);
+  CHECK("version string", strcmp(sqlite3_libversion(), "3.55.0") == 0);
+  CHECK("version number", sqlite3_libversion_number() == 3055000);
+  CHECK("version macro", strcmp(SQLITE_VERSION, sqlite3_libversion()) == 0);
+  CHECK("source id macro", strcmp(SQLITE_SOURCE_ID, sqlite3_sourceid()) == 0);
 
   /* Library info / lifecycle. */
-  CHECK("sourceid prefix", strncmp(sqlite3_sourceid(), "2025-07-30 19:33:53", 19) == 0);
+  CHECK("sourceid prefix", strncmp(sqlite3_sourceid(), "2026-12-07 14:18:39", 19) == 0);
   CHECK("threadsafe nonzero", sqlite3_threadsafe() != 0);
   CHECK("initialize OK", sqlite3_initialize() == SQLITE_OK);
   CHECK("shutdown OK", sqlite3_shutdown() == SQLITE_OK);
@@ -865,6 +891,81 @@ int main(void) {
     CHECK("mutex_try OK", sqlite3_mutex_try(m) == SQLITE_OK);
     sqlite3_mutex_leave(m);
     sqlite3_mutex_free(m);
+  }
+
+  /* 3.55 additions: limits, sqlite3_incomplete, sqlite3_str, result_str,
+     db_config, serialize/deserialize, the malloc family. */
+  CHECK("limit FUNCTION_ARG default", sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, -1) == 1000);
+  CHECK("limit PARSER_DEPTH default", sqlite3_limit(db, SQLITE_LIMIT_PARSER_DEPTH, -1) == 2500);
+  CHECK("limit SCHEMA default", sqlite3_limit(db, SQLITE_LIMIT_SCHEMA, -1) == 10000000);
+  CHECK("limit TRIGGER_STEPS default", sqlite3_limit(db, SQLITE_LIMIT_TRIGGER_STEPS, -1) == 65000);
+  CHECK("limit CTES default", sqlite3_limit(db, SQLITE_LIMIT_CTES, -1) == 50000);
+
+  CHECK("incomplete: complete", sqlite3_incomplete("SELECT 1;") == SQLITE_OK);
+  CHECK("incomplete: empty", sqlite3_incomplete("  -- hi\n") == SQLITE_EMPTY);
+  CHECK("incomplete: NULL", sqlite3_incomplete(NULL) == SQLITE_MISUSE);
+  CHECK("incomplete: open quote", ((sqlite3_incomplete("SELECT 'a") >> 16) & 0xff) == '\'');
+  CHECK("incomplete: parens", (sqlite3_incomplete("SELECT (1") >> 32) == 1);
+  CHECK("complete: trigger body", sqlite3_complete(
+      "CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1;") == 0);
+  CHECK("complete: trigger end", sqlite3_complete(
+      "CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END;") == 1);
+
+  {
+    sqlite3_str *p = sqlite3_str_new(db);
+    sqlite3_str_appendall(p, "abc");
+    sqlite3_str_append(p, "defgh", 2);
+    sqlite3_str_appendchar(p, 3, 'x');
+    CHECK("str length", sqlite3_str_length(p) == 8);
+    CHECK("str value", strcmp(sqlite3_str_value(p), "abcdexxx") == 0);
+    sqlite3_str_truncate(p, 4);
+    CHECK("str truncate", strcmp(sqlite3_str_value(p), "abcd") == 0);
+    CHECK("str errcode", sqlite3_str_errcode(p) == SQLITE_OK);
+    char *z = sqlite3_str_finish(p);
+    CHECK("str finish", z && strcmp(z, "abcd") == 0 && sqlite3_msize(z) >= 5);
+    sqlite3_free(z);
+    sqlite3_str *e = sqlite3_str_new(db);
+    CHECK("str finish empty is NULL", sqlite3_str_finish(e) == NULL);
+  }
+  CHECK("create_function str_fn", sqlite3_create_function(db, "str_fn", 1, SQLITE_UTF8, NULL,
+                                                          str_fn, NULL, NULL) == SQLITE_OK);
+  CHECK("result_str", strcmp(scalar_text(db, "SELECT str_fn('q')"), "<q>") == 0);
+
+  {
+    int v = -1;
+    CHECK("db_config FKEY default", sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, -1, &v) == SQLITE_OK && v == 0);
+    CHECK("db_config FKEY on", sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, 1, &v) == SQLITE_OK && v == 1);
+    CHECK("db_config TRIGGER default", sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_TRIGGER, -1, &v) == SQLITE_OK && v == 1);
+    v = 42;
+    CHECK("db_config FP_DIGITS no-op", sqlite3_db_config(db, SQLITE_DBCONFIG_FP_DIGITS, 5, &v) == SQLITE_ERROR && v == 42);
+    CHECK("db_config VDBE_TRACE (release)", sqlite3_db_config(db, SQLITE_DBCONFIG_VDBE_TRACE, 1, &v) == SQLITE_ERROR);
+  }
+
+  {
+    sqlite3 *m = NULL;
+    sqlite3_int64 sz = 0;
+    sqlite3_open(":memory:", &m);
+    sqlite3_exec(m, "CREATE TABLE s(x); INSERT INTO s VALUES(7);", NULL, NULL, NULL);
+    unsigned char *img = sqlite3_serialize(m, "main", &sz, 0);
+    CHECK("serialize image", img != NULL && sz > 0 && sz % 512 == 0 && memcmp(img, "SQLite format 3", 15) == 0);
+    sqlite3_int64 sz2 = 0;
+    CHECK("serialize unknown schema", sqlite3_serialize(m, "nosuch", &sz2, 0) == NULL && sz2 == -1);
+    sqlite3 *d = NULL;
+    sqlite3_open(":memory:", &d);
+    CHECK("deserialize", sqlite3_deserialize(d, "main", img, sz, sz, SQLITE_DESERIALIZE_FREEONCLOSE) == SQLITE_OK);
+    CHECK("deserialized content", strcmp(scalar_text(d, "SELECT x FROM s"), "7") == 0);
+    sqlite3_close(d);
+    sqlite3_close(m);
+  }
+
+  {
+    void *a = sqlite3_malloc(10);
+    CHECK("malloc", a != NULL && sqlite3_msize(a) >= 10);
+    memset(a, 'z', 10);
+    a = sqlite3_realloc(a, 100);
+    CHECK("realloc keeps data", a != NULL && ((char *)a)[9] == 'z' && sqlite3_msize(a) >= 100);
+    sqlite3_free(a);
+    CHECK("malloc(0) is NULL", sqlite3_malloc(0) == NULL);
   }
 
   sqlite3_close(db);

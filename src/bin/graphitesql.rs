@@ -1,112 +1,995 @@
 //! `graphitesql` — an interactive shell over the graphitesql engine, modeled on
-//! the `sqlite3` command-line tool.
+//! the `sqlite3` command-line tool (version 3.55).
 //!
 //! Usage:
 //!
 //! ```text
-//! graphitesql                 # in-memory database, interactive
-//! graphitesql FILE            # open (or create) FILE, interactive
-//! graphitesql FILE "SQL..."   # run SQL against FILE and exit
-//! graphitesql :memory: "SQL"  # run SQL in memory and exit
+//! graphitesql [OPTIONS] [FILE] [SQL|.CMD|SCRIPT.sql ...]
 //! ```
 //!
-//! Interactive input accepts SQL statements terminated by `;` (across multiple
-//! lines) and a handful of `.dot` commands (`.help` lists them). Query results
-//! print in SQLite's default "list" mode: columns joined by `|`, one row per
-//! line. Other output modes (`.mode csv|column|line|tabs|quote|insert|json`),
-//! result redirection (`.output`/`.once`), CSV import (`.import`), and a handful
-//! of settings (`.separator`, `.nullvalue`, `.echo`, `.changes`) match the
-//! `sqlite3` shell byte-for-byte.
+//! Input lines ending a complete statement (per `sqlite3_incomplete()`) run as
+//! one group; lines starting with `.` are dot-commands. Every query result is
+//! rendered by a port of SQLite's Query Result Formatter (`qrf`), configured by
+//! `.mode` and friends exactly as in the C shell, so output matches `sqlite3`
+//! byte-for-byte.
+
+#[path = "graphitesql/qrf.rs"]
+mod qrf;
 
 use graphitesql::{Connection, QueryResult, Value};
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 
-/// Output rendering mode, mirroring the `sqlite3` shell's `.mode`. Only the
-/// modes the graphite shell supports are represented; an unknown mode is
-/// rejected like SQLite. `tabs` is `List` with a tab column separator, so it has
-/// no distinct variant here.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    /// `list`/`tabs` — columns joined by the column separator, rows by the row
-    /// separator.
-    List,
-    /// `csv` — RFC-4180 quoting.
-    Csv,
-    /// `column` — left-justified fixed-width columns, two-space gaps.
-    Column,
-    /// `line` — one `name = value` per line, a blank line between rows.
-    Line,
-    /// `quote` — SQL literals separated by the column separator.
-    Quote,
-    /// `insert TABLE` — an `INSERT INTO TABLE VALUES(...)` per row.
-    Insert,
-    /// `json` — a JSON array of one object per row.
-    Json,
-    /// `markdown` — a GitHub-flavored Markdown table (always with a header).
-    Markdown,
-    /// `box` — a Unicode box-drawing table (always with a header).
-    Box,
-    /// `table` — an ASCII-art table (`+`/`-`/`|`, always with a header).
-    Table,
-    /// `html` — `<TR>`/`<TD>` table rows (header via `<TH>` when `.headers`).
-    Html,
-    /// `tcl` — each cell a Tcl/C-quoted string, separated by the column
-    /// separator (a space by default); header row only when `.headers` is on.
-    Tcl,
+// --- Output capture (`cli_output_capture`) ----------------------------------
+//
+// Between `.testcase` and `.check`, everything the shell writes to stdout or
+// stderr is captured instead of printed. All console output in this program
+// goes through `cli_stdout`/`cli_stderr` (the `println!`/`eprintln!` family is
+// shadowed below) so that capture works uniformly.
+
+thread_local! {
+    static CAPTURE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+/// Append to the capture buffer if active; returns whether it was captured.
+fn capture(b: &[u8]) -> bool {
+    CAPTURE.with(|c| match c.borrow_mut().as_mut() {
+        Some(v) => {
+            v.extend_from_slice(b);
+            true
+        }
+        None => false,
+    })
+}
+
+fn cli_stdout(b: &[u8]) {
+    if !capture(b) {
+        let mut o = io::stdout().lock();
+        let _ = o.write_all(b);
+        let _ = o.flush();
+    }
+}
+
+fn cli_stderr(b: &[u8]) {
+    if !capture(b) {
+        let _ = io::stderr().write_all(b);
+    }
+}
+
+macro_rules! println {
+    () => { $crate::cli_stdout(b"\n") };
+    ($($t:tt)*) => { $crate::cli_stdout(format!("{}\n", format_args!($($t)*)).as_bytes()) };
+}
+macro_rules! eprintln {
+    () => { $crate::cli_stderr(b"\n") };
+    ($($t:tt)*) => { $crate::cli_stderr(format!("{}\n", format_args!($($t)*)).as_bytes()) };
+}
+
+// --- Display modes (`aModeInfo`) ---------------------------------------------
+
+const MODE_ASCII: u8 = 0;
+const MODE_BOX: u8 = 1;
+const MODE_COLUMN: u8 = 3;
+const MODE_CSV: u8 = 5;
+const MODE_HTML: u8 = 6;
+const MODE_INSERT: u8 = 7;
+const MODE_JSON: u8 = 10;
+const MODE_LINE: u8 = 11;
+const MODE_LIST: u8 = 12;
+const MODE_MARKDOWN: u8 = 13;
+const MODE_PSQL: u8 = 15;
+const MODE_QBOX: u8 = 16;
+const MODE_QUOTE: u8 = 17;
+const MODE_SPLIT: u8 = 18;
+const MODE_TABLE: u8 = 19;
+const MODE_TABS: u8 = 20;
+const MODE_BATCH: u8 = 50;
+const MODE_TTY: u8 = 51;
+const MODE_USER: u8 = 75;
+const MODE_N_USER: usize = 25;
+
+const MFLG_ECHO: u8 = 0x01;
+const MFLG_HDR: u8 = 0x04;
+
+const DFLT_CHAR_LIMIT: i32 = 300;
+const DFLT_LINE_LIMIT: i32 = 5;
+const DFLT_TITLE_LIMIT: i32 = 20;
+const DFLT_MULTI_INSERT: u32 = 3000;
+
+/// `aModeStr`: separator / NULL strings referenced by index from the table.
+const MODE_STR: [Option<&str>; 14] = [
+    None,
+    Some("\n"),
+    Some("|"),
+    Some(" "),
+    Some(","),
+    Some("\r\n"),
+    Some("\x1e"),
+    Some("\x1f"),
+    Some("\t"),
+    Some(""),
+    Some("NULL"),
+    Some("null"),
+    Some("\"\""),
+    Some(": "),
+];
+
+/// One row of `aModeInfo`.
+struct ModeInfo {
+    name: &'static str,
+    csep: u8,
+    rsep: u8,
+    null: u8,
+    text: u8,
+    hdr: u8,
+    blob: u8,
+    b_hdr: u8,
+    style: u8,
+    cx: u8,
+    flg: u8,
+}
+
+macro_rules! mi {
+    ($n:expr, $c:expr, $r:expr, $nl:expr, $t:expr, $h:expr, $b:expr, $bh:expr, $s:expr, $cx:expr, $f:expr) => {
+        ModeInfo {
+            name: $n,
+            csep: $c,
+            rsep: $r,
+            null: $nl,
+            text: $t,
+            hdr: $h,
+            blob: $b,
+            b_hdr: $bh,
+            style: $s,
+            cx: $cx,
+            flg: $f,
+        }
+    };
+}
+
+const MODE_INFO: [ModeInfo; 23] = [
+    mi!("ascii", 7, 6, 9, 1, 1, 0, 1, 12, 0, 0),
+    mi!("box", 0, 0, 9, 1, 1, 0, 3, 1, 2, 0),
+    mi!("c", 4, 1, 10, 5, 5, 4, 1, 12, 0, 0),
+    mi!("column", 0, 0, 9, 1, 1, 0, 3, 2, 2, 0),
+    mi!("count", 0, 0, 0, 0, 0, 0, 0, 3, 0, 0),
+    mi!("csv", 4, 5, 9, 3, 3, 0, 1, 12, 0, 0),
+    mi!("html", 0, 0, 11, 4, 4, 0, 3, 7, 0, 0),
+    mi!("insert", 0, 0, 10, 2, 2, 0, 1, 8, 0, 0),
+    mi!("jatom", 4, 1, 11, 6, 6, 0, 1, 12, 0, 0),
+    mi!("jobject", 0, 1, 11, 6, 6, 0, 0, 10, 0, 0),
+    mi!("json", 0, 0, 11, 6, 6, 0, 0, 9, 0, 0),
+    mi!("line", 13, 1, 9, 1, 1, 0, 0, 11, 1, 0),
+    mi!("list", 2, 1, 9, 1, 1, 0, 1, 12, 0, 0),
+    mi!("markdown", 0, 0, 9, 1, 1, 0, 3, 13, 2, 0),
+    mi!("off", 0, 0, 0, 0, 0, 0, 0, 14, 0, 0),
+    mi!("psql", 0, 0, 9, 1, 1, 0, 3, 19, 2, 5),
+    mi!("qbox", 0, 0, 10, 2, 1, 0, 3, 1, 2, 0),
+    mi!("quote", 4, 1, 10, 2, 2, 0, 1, 12, 0, 0),
+    mi!("split", 0, 0, 9, 1, 1, 0, 1, 2, 2, 2),
+    mi!("table", 0, 0, 9, 1, 1, 0, 3, 19, 2, 0),
+    mi!("tabs", 8, 1, 9, 3, 3, 0, 1, 12, 0, 0),
+    mi!("tcl", 3, 1, 12, 5, 5, 4, 1, 12, 0, 0),
+    mi!("www", 0, 0, 11, 4, 4, 0, 3, 7, 0, 0),
+];
+
+const ESC_NAMES: [&str; 4] = ["auto", "off", "ascii", "symbol"];
+const QUOTE_NAMES: [&str; 8] = ["off", "off", "sql", "csv", "html", "tcl", "json", "relaxed"];
+
+/// All the parameters that determine how query results render (`Mode`).
+#[derive(Clone, Default)]
+struct ModeState {
+    auto_explain: bool,
+    auto_screen_width: bool,
+    m_flags: u8,
+    e_mode: u8,
+    spec: qrf::Spec,
+}
+
+impl ModeState {
+    /// `modeFree`: reset everything except `autoExplain`.
+    fn reset(&mut self) {
+        let ae = self.auto_explain;
+        *self = ModeState::default();
+        self.auto_explain = ae;
+    }
+}
+
+/// `pickStr`: the index of `arg` among `choices`, or an error message listing
+/// them (`should be a, b, or c`).
+fn pick_str(arg: &str, choices: &[&str]) -> Result<usize, String> {
+    if let Some(i) = choices.iter().position(|c| *c == arg) {
+        return Ok(i);
+    }
+    let mut msg = String::from("should be");
+    let n = choices.len();
+    for (i, c) in choices.iter().enumerate() {
+        if i + 1 == n && n > 1 {
+            msg.push_str(", or");
+        } else if i > 0 {
+            msg.push(',');
+        }
+        msg.push(' ');
+        msg.push_str(c);
+    }
+    Err(msg)
+}
+
+/// `optionMatch`: `-opt` or `--opt`.
+fn option_match(z: &str, opt: &str) -> bool {
+    let Some(z) = z.strip_prefix('-') else {
+        return false;
+    };
+    z.strip_prefix('-').unwrap_or(z) == opt
+}
+
+/// `integerValue`: decimal/hex integer with an optional KiB/MB/... suffix.
+fn integer_value(z: &str) -> i64 {
+    let mut s = z.as_bytes();
+    let mut neg = false;
+    if let Some(r) = s.strip_prefix(b"-") {
+        neg = true;
+        s = r;
+    } else if let Some(r) = s.strip_prefix(b"+") {
+        s = r;
+    }
+    let mut v: u64 = 0;
+    let mut i = 0;
+    let mut overflow = false;
+    if s.starts_with(b"0x") {
+        i = 2;
+        while i < s.len() && s[i].is_ascii_hexdigit() {
+            if v > 0x0fff_ffff_ffff_ffff {
+                overflow = true;
+                break;
+            }
+            v = (v << 4) + (s[i] as char).to_digit(16).unwrap() as u64;
+            i += 1;
+        }
+    } else {
+        while i < s.len() && s[i].is_ascii_digit() {
+            if v >= 922337203685477580 && (v > 922337203685477580 || s[i] >= b'8') {
+                overflow = true;
+                break;
+            }
+            v = v * 10 + (s[i] - b'0') as u64;
+            i += 1;
+        }
+    }
+    if overflow {
+        return if neg { i64::MIN } else { i64::MAX };
+    }
+    let rest = std::str::from_utf8(&s[i..]).unwrap_or("");
+    const MULT: [(&str, u64); 9] = [
+        ("KiB", 1024),
+        ("MiB", 1024 * 1024),
+        ("GiB", 1024 * 1024 * 1024),
+        ("KB", 1000),
+        ("MB", 1_000_000),
+        ("GB", 1_000_000_000),
+        ("K", 1000),
+        ("M", 1_000_000),
+        ("G", 1_000_000_000),
+    ];
+    for (suf, m) in MULT {
+        if rest.eq_ignore_ascii_case(suf) {
+            if u64::MAX / m < v || v * m > i64::MAX as u64 {
+                return if neg { i64::MIN } else { i64::MAX };
+            }
+            v *= m;
+            break;
+        }
+    }
+    if v > i64::MAX as u64 {
+        return if neg { i64::MIN } else { i64::MAX };
+    }
+    if neg { -(v as i64) } else { v as i64 }
+}
+
+/// `booleanValue`.
+fn boolean_value(z: &str) -> bool {
+    let b = z.as_bytes();
+    let i = if b.starts_with(b"0x") {
+        2 + b[2..].iter().take_while(|c| c.is_ascii_hexdigit()).count()
+    } else {
+        b.iter().take_while(|c| c.is_ascii_digit()).count()
+    };
+    if i > 0 && i == b.len() {
+        return (integer_value(z) & 0xffff_ffff) != 0;
+    }
+    if z.eq_ignore_ascii_case("on") || z.eq_ignore_ascii_case("yes") {
+        return true;
+    }
+    if z.eq_ignore_ascii_case("off") || z.eq_ignore_ascii_case("no") {
+        return false;
+    }
+    eprintln!("ERROR: Not a boolean value: \"{z}\". Assuming \"no\".");
+    false
+}
+
+/// SQLite's `%r` ordinal: `1st`, `2nd`, `3rd`, `4th`, `11th`, `21st`, ...
+fn ordinal(n: i64) -> String {
+    let suffix = if (n % 100) / 10 == 1 {
+        "th"
+    } else {
+        match n % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        }
+    };
+    format!("{n}{suffix}")
+}
+
+/// `quoteChar`: whether an identifier needs double quotes.
+fn needs_quote(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
+        return true;
+    }
+    if !b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+        return true;
+    }
+    qrf::is_keyword(name)
+}
+
+/// The attached schema names (`PRAGMA database_list`).
+fn database_names(conn: &Connection) -> Vec<String> {
+    conn.query("PRAGMA database_list")
+        .map(|r| r.rows.iter().map(|row| text_of(row.get(1))).collect())
+        .unwrap_or_else(|_| vec![String::from("main")])
+}
+
+/// Always double-quote an identifier.
+fn quote_ident_dq(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// `appendText(..., quoteChar(name))`.
+fn quote_ident_auto(name: &str) -> String {
+    if needs_quote(name) {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    } else {
+        name.to_string()
+    }
+}
+
+/// `appendCompletion`: the text needed to complete `base` (`0x01`: include
+/// the final `;`, `0x04`: assume a trailing newline).
+fn append_completion(out: &mut String, base: &str, flags: u32) {
+    let r = graphitesql::util::complete::incomplete(base.as_bytes());
+    let cc = ((r >> 16) & 0xff) as u8;
+    let n_paren = (r >> 32) as i32;
+    let e_semi = (r >> 8) & 0xff;
+    let e_stat = r & 0xff;
+    let b_semi = flags & 0x01 != 0;
+    match cc {
+        0 => {}
+        b'-' => {
+            if flags & 0x04 == 0 {
+                out.push('\n');
+            }
+        }
+        b'/' => out.push_str("*/"),
+        c => out.push(c as char),
+    }
+    for _ in 0..n_paren.max(0) {
+        out.push(')');
+    }
+    if e_stat == 0 || e_stat == 16 {
+        return;
+    }
+    match e_semi {
+        1 => {
+            if b_semi {
+                out.push(';');
+            }
+        }
+        2 => out.push_str(if b_semi { "END;" } else { "END" }),
+        3 => out.push_str(if b_semi { ";END;" } else { ";END" }),
+        _ => {}
+    }
+}
+
+/// `firstStatementLen`: bytes in the first complete statement of `z` (with its
+/// `;`), and whether such a complete prefix exists.
+fn first_statement_len(z: &str) -> (usize, bool) {
+    let b = z.as_bytes();
+    let mut pos = 0;
+    while let Some(off) = b[pos..].iter().position(|&c| c == b';') {
+        let end = pos + off + 1;
+        if graphitesql::util::complete::complete(&b[..end]) {
+            return (end, true);
+        }
+        pos = end;
+    }
+    (b.len(), false)
+}
+
+/// `shell_complete_sql(SQL, FLAGS)`.
+fn complete_sql(sql: &str, flags: u32) -> String {
+    let flags = flags & 0xf;
+    if flags & 0x08 != 0 {
+        let (mut n, complete) = first_statement_len(sql);
+        if complete && flags & 0x01 == 0 {
+            n -= 1;
+        }
+        let first = &sql[..n];
+        let mut out = String::new();
+        if flags & 0x02 == 0 {
+            out.push_str(first);
+        }
+        append_completion(&mut out, first, flags & 0x05);
+        out
+    } else {
+        let mut out = String::new();
+        if flags & 0x02 == 0 {
+            out.push_str(sql);
+        }
+        append_completion(&mut out, sql, flags & 0x05);
+        out
+    }
+}
+
+/// `line_is_complete`: complete SQL, or complete SQL followed by whitespace.
+fn line_is_complete(sql: &str) -> bool {
+    let x = graphitesql::util::complete::incomplete(sql.as_bytes());
+    if x == 0 || x == 0x10 {
+        return true;
+    }
+    if x == 0x2d0001 {
+        let mut s = String::from(sql);
+        s.push('\n');
+        let x = graphitesql::util::complete::incomplete(s.as_bytes());
+        return x == 0 || x == 0x10;
+    }
+    false
+}
+
+/// `line_is_all_whitespace`: only whitespace and comments.
+fn line_is_all_whitespace(z: &str) -> bool {
+    let b = z.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() || c == 0x0b {
+            i += 1;
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                i += 1;
+            }
+            if i >= b.len() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if c == b'-' && b.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            if i >= b.len() {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// `isScriptFile`: an existing `*.sql`/`*.txt`/`*.clitest` that is not a
+/// database file.
+fn is_script_file(z: &str) -> bool {
+    let Ok(md) = std::fs::metadata(z) else {
+        return false;
+    };
+    if !md.is_file() || md.len() == 0 {
+        return false;
+    }
+    if md.len() % 512 == 0
+        && let Ok(mut f) = File::open(z)
+    {
+        let mut hdr = [0u8; 16];
+        if std::io::Read::read_exact(&mut f, &mut hdr).is_ok() && &hdr == b"SQLite format 3\0" {
+            return false;
+        }
+    }
+    let lower = z.to_ascii_lowercase();
+    lower.ends_with(".sql") || lower.ends_with(".txt") || lower.ends_with(".clitest")
+}
+
+/// `isHereDoc`: `<<MARK`.
+fn is_here_doc(z: &str) -> bool {
+    z.len() > 2 && z.starts_with("<<")
+}
+
+/// The column-wide screen width used for `--sw auto` (the C shell asks the
+/// terminal; without a TTY ioctl we honor `$COLUMNS` for a terminal and fall
+/// back to SQLite's default of 80).
+fn screen_width() -> i32 {
+    if io::stdout().is_terminal()
+        && let Some(w) = std::env::var("COLUMNS")
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+        && w > 0
+    {
+        return w;
+    }
+    80
+}
+
+/// `sqlite3_stmt_isexplain()` from the statement text: 2 for `EXPLAIN QUERY
+/// PLAN`, 1 for `EXPLAIN`, else 0.
+fn explain_kind(sql: &str) -> u8 {
+    let mut words = sql
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty());
+    if !words
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("explain"))
+    {
+        return 0;
+    }
+    if words
+        .next()
+        .is_some_and(|w| w.eq_ignore_ascii_case("query"))
+        && words.next().is_some_and(|w| w.eq_ignore_ascii_case("plan"))
+    {
+        2
+    } else {
+        1
+    }
+}
+
+/// `resolve_backslashes` for a double-quoted dot-command argument.
+fn resolve_backslashes(z: &str) -> String {
+    let b = z.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' && i + 1 < b.len() {
+            i += 1;
+            let c = b[i];
+            match c {
+                b'a' => out.push(7),
+                b'b' => out.push(8),
+                b't' => out.push(b'\t'),
+                b'n' => out.push(b'\n'),
+                b'v' => out.push(0x0b),
+                b'f' => out.push(0x0c),
+                b'r' => out.push(b'\r'),
+                b'"' => out.push(b'"'),
+                b'\'' => out.push(b'\''),
+                b'\\' => out.push(b'\\'),
+                b'x' => {
+                    let mut v = 0u8;
+                    let mut k = 0;
+                    while k < 2 && i + 1 < b.len() && b[i + 1].is_ascii_hexdigit() {
+                        i += 1;
+                        v = v * 16 + (b[i] as char).to_digit(16).unwrap() as u8;
+                        k += 1;
+                    }
+                    out.push(v);
+                }
+                b'0'..=b'7' => {
+                    let mut v = (c - b'0') as u32;
+                    let mut k = 1;
+                    while k < 3 && i + 1 < b.len() && (b'0'..=b'7').contains(&b[i + 1]) {
+                        i += 1;
+                        v = v * 8 + (b[i] - b'0') as u32;
+                        k += 1;
+                    }
+                    out.push(v as u8);
+                }
+                _ => {
+                    out.push(b'\\');
+                    out.push(c);
+                }
+            }
+            i += 1;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A parsed dot-command line (`p->dot`).
+#[derive(Default)]
+struct DotArgs {
+    orig: String,
+    args: Vec<String>,
+    ofst: Vec<usize>,
+}
+
+/// `parseDotCmdArgs`: split a dot-command into arguments (skipping the leading
+/// `.`; a trailing `;` is dropped; `'…'`/`"…"` quoting, with backslash escapes
+/// in double quotes).
+fn parse_dot_args(line: &str) -> DotArgs {
+    let mut z = line.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    if let Some(s) = z.strip_suffix(';') {
+        z = s.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    }
+    let b = z.as_bytes();
+    let mut h = 1usize;
+    let mut d = DotArgs {
+        orig: line.to_string(),
+        ..Default::default()
+    };
+    while h < b.len() {
+        while h < b.len() && b[h].is_ascii_whitespace() {
+            h += 1;
+        }
+        if h >= b.len() {
+            break;
+        }
+        if b[h] == b'\'' || b[h] == b'"' {
+            let delim = b[h];
+            h += 1;
+            let start = h;
+            while h < b.len() && b[h] != delim {
+                if b[h] == b'\\' && delim == b'"' && h + 1 < b.len() {
+                    h += 1;
+                }
+                h += 1;
+            }
+            let raw = &z[start..h.min(b.len())];
+            d.args.push(if delim == b'"' {
+                resolve_backslashes(raw)
+            } else {
+                raw.to_string()
+            });
+            d.ofst.push(start);
+            if h < b.len() {
+                h += 1;
+            }
+        } else {
+            let start = h;
+            while h < b.len() && !b[h].is_ascii_whitespace() {
+                h += 1;
+            }
+            d.args.push(z[start..h].to_string());
+            d.ofst.push(start);
+            if h < b.len() {
+                h += 1;
+            }
+        }
+    }
+    d
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let argv: Vec<String> = std::env::args().collect();
+    let stdin_interactive = io::stdin().is_terminal();
+    let stdout_console = io::stdout().is_terminal();
 
-    // First argument (if any) is the database path; each remaining argument is an
-    // independent one-shot SQL batch, run in order then exit. The `sqlite3` CLI
-    // runs each trailing argument as its own statement(s), so `db "SELECT 1"
-    // "SELECT 2"` executes both even though neither ends in `;` — joining them
-    // into one string would instead splice `1SELECT` into a syntax error.
-    let (path, scripts) = match args.split_first() {
-        None => (String::from(":memory:"), &[][..]),
-        Some((db, rest)) => (db.clone(), rest),
-    };
+    // First pass: find the database name, the commands, and the options that
+    // must be known before the database opens.
+    let mut db_name: Option<String> = None;
+    let mut cmds: Vec<(String, usize)> = Vec::new();
+    let mut opts_end = argv.len();
+    let mut bail = false;
+    let mut interactive = stdin_interactive;
+    let mut read_stdin = true;
+    let mut verbose = false;
+    let mut test_mode = false;
+    let mut i = 1;
+    while i < argv.len() {
+        let z = &argv[i];
+        if !z.starts_with('-') || i > opts_end {
+            let b = z.as_bytes();
+            if db_name.is_none()
+                && !test_mode
+                && (b.first() != Some(&b'.') || !b.get(1).is_some_and(|c| c.is_ascii_lowercase()))
+                && !is_script_file(z)
+            {
+                db_name = Some(z.clone());
+            } else {
+                read_stdin = false;
+                interactive = false;
+                cmds.push((z.clone(), i));
+            }
+            i += 1;
+            continue;
+        }
+        let o = z.strip_prefix("--").map(|s| format!("-{s}"));
+        let o = o.as_deref().unwrap_or(z);
+        match o {
+            "-" => opts_end = i,
+            "-separator" | "-nullvalue" | "-newline" | "-cmd" | "-init" | "-escape" | "-vfs"
+            | "-heap" | "-mmap" | "-screenwidth" | "-maxsize" | "-memtrace" | "-pcachetrace"
+            | "-vfstrace" => i += 1,
+            "-pagecache" | "-lookaside" | "-threadsafe" | "-nonce" | "-cmdline-edit" => i += 2,
+            "-batch" => interactive = false,
+            "-interactive" => interactive = true,
+            "-bail" => bail = true,
+            "-v" => verbose = true,
+            "-runtests" => test_mode = true,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if test_mode {
+        let mut n_err = 0;
+        let mut n_test = 0;
+        let mut n_script = 0;
+        for (c, _) in &cmds {
+            run_test_script(&argv[0], c, &mut n_err, &mut n_test);
+            n_script += 1;
+        }
+        cli_stdout(
+            format!(
+                "{:<24} tests {:5}   errors {:5}   scripts {:5}\n",
+                "TOTAL", n_test, n_err, n_script
+            )
+            .as_bytes(),
+        );
+        std::process::exit((n_err > 0) as i32);
+    }
+
+    let path = db_name.unwrap_or_else(|| String::from(":memory:"));
+    let mut shell = Shell::new();
+    shell.bail = bail;
+    shell.verbose = verbose;
+    shell.filename = path.clone();
+    shell.mode.auto_explain = true;
+    shell.mode_default(stdin_interactive || stdout_console);
 
     let mut conn = match open(&path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("Error: unable to open {path:?}: {e}");
+            eprintln!("Error: unable to open database \"{path}\": {e}");
             std::process::exit(1);
         }
     };
+    shell.register_functions(&mut conn);
 
-    let mut shell = Shell::new();
-    shell.filename = path.clone();
-
-    if !scripts.is_empty() {
-        // One-shot mode: run each argument batch, exiting non-zero on the first
-        // error (like the `sqlite3` shell). A trailing argument that starts with
-        // `.` is a dot-command (`sqlite3 db .dump`, `.schema`, `.tables`), not
-        // SQL — route it to the dot-command handler rather than the parser, which
-        // would otherwise reject it with `near ".": syntax error`.
-        for sql in scripts {
-            if sql.trim_start().starts_with('.') {
-                if shell.dot_command(&mut conn, sql.trim()) {
-                    return; // `.quit` / `.exit`
+    // Second pass: apply the remaining options in order.
+    let mut i = 1;
+    let mut rc = 0;
+    while i < argv.len() {
+        let z = &argv[i];
+        if !z.starts_with('-') || i >= opts_end {
+            i += 1;
+            continue;
+        }
+        let o = z.strip_prefix("--").map(|s| format!("-{s}"));
+        let o = o.as_deref().unwrap_or(z).to_string();
+        let next = |i: &mut usize| -> String {
+            *i += 1;
+            match argv.get(*i) {
+                Some(v) => v.clone(),
+                None => {
+                    eprintln!("{}: Error: missing argument to {}", argv[0], argv[*i - 1]);
+                    std::process::exit(1);
                 }
-                continue;
             }
-            if let Err((e, stmt, _line)) = shell.run_sql_batch(&mut conn, sql, 1) {
-                eprintln!("{}", render_cli_error(&stmt, &e));
+        };
+        match o.as_str() {
+            "-init" => i += 1,
+            "-html" => shell.mode_change(MODE_HTML),
+            "-list" => shell.mode_change(MODE_LIST),
+            "-quote" => shell.mode_change(MODE_QUOTE),
+            "-line" => shell.mode_change(MODE_LINE),
+            "-column" => shell.mode_change(MODE_COLUMN),
+            "-json" => shell.mode_change(MODE_JSON),
+            "-markdown" => shell.mode_change(MODE_MARKDOWN),
+            "-table" => shell.mode_change(MODE_TABLE),
+            "-psql" => shell.mode_change(MODE_PSQL),
+            "-box" => shell.mode_change(MODE_BOX),
+            "-csv" => {
+                shell.mode_change(MODE_CSV);
+                shell.mode_set_limit(Some("off"));
+            }
+            "-ascii" => shell.mode_change(MODE_ASCII),
+            "-tabs" => shell.mode_change(MODE_TABS),
+            "-escape" if i + 1 < argv.len() => {
+                i += 1;
+                let e = &argv[i];
+                match ESC_NAMES.iter().position(|n| n.eq_ignore_ascii_case(e)) {
+                    Some(k) => shell.mode.spec.esc = k as u8,
+                    None => {
+                        eprintln!(
+                            "unknown control character escape mode \"{e}\" - choices: auto off ascii symbol"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "-separator" => shell.mode.spec.col_sep = Some(next(&mut i)),
+            "-newline" => shell.mode.spec.row_sep = Some(next(&mut i)),
+            "-nullvalue" => shell.mode.spec.null = Some(next(&mut i)),
+            "-header" => {
+                shell.mode.spec.titles = qrf::ALWAYS;
+                shell.mode.m_flags |= MFLG_HDR;
+            }
+            "-noheader" => {
+                shell.mode.spec.titles = qrf::NO;
+                shell.mode.m_flags |= MFLG_HDR;
+            }
+            "-echo" => shell.mode.m_flags |= MFLG_ECHO,
+            "-bail" | "-batch" | "-interactive" | "-noinit" | "-v" | "-utf8" | "-no-utf8"
+            | "-no-rowid-in-view" | "-readonly" | "-nofollow" | "-exclusive" | "-ifexists"
+            | "-append" | "-deserialize" | "-zip" | "-eqp" | "-eqpfull" | "-stats"
+            | "-scanstats" | "-backslash" | "-unsafe-testing" | "-unsafe" | "-runtests"
+            | "-test-parse" | "-" => {}
+            "-safe" => {
+                SAFE_MODE.with(|s| s.set(true));
+                shell.safe_mode = true;
+                shell.safe_mode_persist = true;
+            }
+            "-maxsize" | "-screenwidth" | "-heap" | "-mmap" | "-memtrace" | "-pcachetrace"
+            | "-vfs" | "-vfstrace" => i += 1,
+            "-pagecache" | "-lookaside" | "-threadsafe" | "-nonce" | "-cmdline-edit" => i += 2,
+            "-version" => {
+                println!(
+                    "{} {} (64-bit)",
+                    graphitesql::TARGET_SQLITE_VERSION,
+                    graphitesql::TARGET_SQLITE_SOURCE_ID
+                );
+                return;
+            }
+            "-help" => {
+                eprintln!(
+                    "Usage: {} [OPTIONS] [FILENAME [SQL...]]\nFILENAME is the name of an SQLite database. A new database is created\nif the file does not previously exist. Defaults to :memory:.",
+                    argv[0]
+                );
+                std::process::exit(1);
+            }
+            "-cmd" => {
+                if i == argv.len() - 1 {
+                    break;
+                }
+                let c = next(&mut i);
+                shell.in_file = Some(String::from("cmdline"));
+                if c.starts_with('.') {
+                    let r = shell.do_meta_command(&mut conn, &c);
+                    if r == 2 {
+                        return;
+                    }
+                    if r != 0 && shell.bail {
+                        std::process::exit(r);
+                    }
+                } else {
+                    let r = shell.run_one_sql_line(&mut conn, &c, i);
+                    shell.pop_once();
+                    if r != 0 && shell.bail {
+                        std::process::exit(1);
+                    }
+                }
+            }
+            _ => {
+                eprintln!("{}: Error: unknown option: {}", argv[0], z);
+                eprintln!("Use -help for a list of options.");
                 std::process::exit(1);
             }
         }
-        // Non-interactive: a dot-command (or SQL) error exits non-zero, matching
-        // the piped-input path.
-        if shell.had_error {
-            std::process::exit(1);
-        }
-        return;
+        i += 1;
     }
 
-    shell.repl(&mut conn, &path);
+    if !read_stdin {
+        for (c, idx) in &cmds {
+            shell.echo_group_input(c);
+            if is_script_file(c) {
+                let res = match File::open(c) {
+                    Ok(f) => {
+                        let r = Box::new(BufReader::new(f));
+                        shell.process_input(&mut conn, r, c, false)
+                    }
+                    Err(_) => 1,
+                };
+                if res != 0 && shell.bail {
+                    break;
+                }
+                if shell.exit_requested {
+                    break;
+                }
+            } else if c.starts_with('.') {
+                shell.in_file = Some(String::from("<cmdline>"));
+                shell.err_prefix = Some(format!("argv[{idx}]:"));
+                let r = shell.do_meta_command(&mut conn, c);
+                shell.err_prefix = None;
+                if r != 0 {
+                    rc = if r == 2 { 0 } else { r };
+                    break;
+                }
+            } else {
+                shell.in_file = Some(String::from("cmdline"));
+                let r = shell.run_one_sql_line(&mut conn, c, *idx);
+                shell.pop_once();
+                if r != 0 {
+                    rc = r;
+                    break;
+                }
+            }
+            shell.pop_output();
+        }
+    } else if interactive {
+        println!(
+            "SQLite version {} {} (graphitesql)\nEnter \".help\" for usage hints.",
+            graphitesql::TARGET_SQLITE_VERSION,
+            &graphitesql::TARGET_SQLITE_SOURCE_ID[..19]
+        );
+        if path == ":memory:" && argv.len() == 1 {
+            println!(
+                "Connected to a transient in-memory database.\nUse \".open FILENAME\" to reopen on a persistent database."
+            );
+        }
+        rc = shell.process_input(&mut conn, Box::new(io::stdin().lock()), "<stdin>", true);
+    } else {
+        rc = shell.process_input(&mut conn, Box::new(io::stdin().lock()), "<stdin>", false);
+    }
+    shell.pop_output();
+    if shell.n_test_run > 0 {
+        let (n, e) = (shell.n_test_run, shell.n_test_err);
+        cli_stdout(
+            format!(
+                "{n} test{} run with {e} error{}\n",
+                if n == 1 { "" } else { "s" },
+                if e == 1 { "" } else { "s" }
+            )
+            .as_bytes(),
+        );
+        rc = (e > 0) as i32;
+    }
+    std::process::exit(rc);
+}
+
+/// `runShellSubprocess` for `--runtests`: run one test script in a child
+/// shell and tally the `N tests run with M errors` summary it prints.
+fn run_test_script(argv0: &str, script: &str, n_err: &mut i64, n_test: &mut i64) {
+    let tail = script.rsplit('/').next().unwrap_or(script);
+    cli_stdout(format!("{tail:<24} ").as_bytes());
+    if !is_script_file(script) {
+        cli_stdout(b"not an SQL script\n");
+        *n_err += 1;
+        return;
+    }
+    let out = std::process::Command::new(argv0)
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let Ok(o) = out else {
+        cli_stdout(b"cannot start subprocess\n");
+        *n_err += 1;
+        return;
+    };
+    let text = String::from_utf8_lossy(&o.stdout);
+    for line in text.lines() {
+        let Some(p) = line.find(" run with ") else {
+            continue;
+        };
+        let rest = &line[p + 10..];
+        if !line.starts_with(|c: char| c.is_ascii_digit())
+            || !rest.starts_with(|c: char| c.is_ascii_digit())
+        {
+            continue;
+        }
+        let n = leading_int(line).unwrap_or(0);
+        let m = leading_int(rest).unwrap_or(0);
+        if m == 0 {
+            cli_stdout(format!("tests {n:5}\n").as_bytes());
+        } else {
+            cli_stdout(format!("tests {n:5}   errors {m:5}\n").as_bytes());
+        }
+        *n_err += m;
+        *n_test += n;
+        return;
+    }
+    cli_stdout(b"did not complete\n");
+    *n_err += 1;
 }
 
 /// Open `path`: `:memory:` (or empty) for in-memory, an existing file read/write,
@@ -123,7 +1006,7 @@ fn open(path: &str) -> graphitesql::Result<Connection> {
 
 /// Where a shell writes query output. `.output FILE`/`.once FILE` redirect here.
 enum Sink {
-    /// The default: the process's standard output.
+    /// The default: the process's standard output (subject to capture).
     Stdout,
     /// A file opened by `.output FILE`/`.once FILE` (or `/dev/null` for
     /// `.output off`).
@@ -133,7 +1016,10 @@ enum Sink {
 impl Write for Sink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Sink::Stdout => io::stdout().write(buf),
+            Sink::Stdout => {
+                cli_stdout(buf);
+                Ok(buf.len())
+            }
             Sink::File(f) => f.write(buf),
         }
     }
@@ -145,254 +1031,508 @@ impl Write for Sink {
     }
 }
 
+const MX_IF: usize = 10;
+
 struct Shell {
-    /// Whether to print a header row before query results (`.headers on`, or a
-    /// side effect of `.mode column`).
-    headers: bool,
-    /// Set once `.headers on|off` is used explicitly; suppresses the implicit
-    /// header-on that `.mode column` would otherwise apply.
-    header_set: bool,
-    /// The active output mode (`.mode`). Defaults to `list`.
-    mode: Mode,
-    /// The column separator (`.separator COL` / mode default). `|` by default.
-    col_sep: String,
-    /// The row separator (`.separator … ROW` / mode default). `\n` by default,
-    /// `\r\n` for CSV.
-    row_sep: String,
-    /// The string printed for a NULL value (`.nullvalue`). Empty by default.
-    null_value: String,
-    /// The target table name for `.mode insert TABLE` (default `table`).
-    insert_table: String,
-    /// Echo each SQL statement group before running it (`.echo on`).
-    echo: bool,
-    /// Print a `changes: N   total_changes: M` line after each SQL group
-    /// (`.changes on`).
+    /// The current display mode.
+    mode: ModeState,
+    /// `.mode --once`: settings to restore after the next SQL.
+    mode_stack: Vec<ModeState>,
+    n_pop_mode: bool,
+    /// `.mode --tag NAME` saved modes.
+    saved_modes: Vec<(String, ModeState)>,
+    /// `.changes on`.
     count_changes: bool,
-    /// Stop (exit non-zero) after the first error (`.bail on`). Off by default,
-    /// matching SQLite: errors are reported and execution continues.
     bail: bool,
-    /// Whether any statement error has occurred. In non-interactive (piped) mode
-    /// SQLite exits non-zero if any error happened, even with `.bail off`.
-    had_error: bool,
-    /// Running total of rows changed by DML, for `.changes` `total_changes`.
+    verbose: bool,
     total_changes: u64,
-    /// Rows changed by the most recent DML statement, for `.changes` `changes`.
     last_changes: u64,
     /// The current output sink; `.output`/`.once` redirect it.
     out: Sink,
-    /// True while a `.once` redirect is active: the sink reverts to stdout after
-    /// the next SQL group that produces output.
-    once: bool,
-    /// The SQLite mode name as last set (for `.show`), e.g. `list`, `box`.
-    mode_name: String,
-    /// The current output target's name (for `.show`): `stdout` or a file path.
+    /// A `.once` redirect is pending reset.
+    n_pop_output: bool,
     out_name: String,
-    /// The database file path (for `.show`'s `filename` line).
     filename: String,
+    /// The current input source name (`p->zInFile`).
+    in_file: Option<String>,
+    lineno: i64,
+    err_prefix: Option<String>,
+    exit_requested: bool,
+    // `.if` state.
+    m_if: u32,
+    m_else: u32,
+    m_if_true: u32,
+    n_if_level: usize,
+    n_if_at_start: usize,
+    ln_if: [i64; MX_IF],
+    ln_else: [i64; MX_IF],
+    // Safe mode.
+    safe_mode: bool,
+    safe_mode_persist: bool,
+    // `.testcase` / `.check`.
+    testcase: String,
+    n_test_run: i64,
+    n_test_err: i64,
+    /// The stack of active input sources (innermost last).
+    readers: Vec<Box<dyn BufRead>>,
+    dot: DotArgs,
 }
 
 impl Shell {
     fn new() -> Self {
         Shell {
-            headers: false,
-            header_set: false,
-            mode: Mode::List,
-            col_sep: String::from("|"),
-            row_sep: String::from("\n"),
-            null_value: String::new(),
-            insert_table: String::from("table"),
-            echo: false,
+            mode: ModeState::default(),
+            mode_stack: Vec::new(),
+            n_pop_mode: false,
+            saved_modes: Vec::new(),
             count_changes: false,
             bail: false,
-            had_error: false,
+            verbose: false,
             total_changes: 0,
             last_changes: 0,
             out: Sink::Stdout,
-            once: false,
-            mode_name: String::from("list"),
-            out_name: String::from("stdout"),
+            n_pop_output: false,
+            out_name: String::new(),
             filename: String::from(":memory:"),
+            in_file: None,
+            lineno: 0,
+            err_prefix: None,
+            exit_requested: false,
+            m_if: 0,
+            m_else: 0,
+            m_if_true: 0,
+            n_if_level: 0,
+            n_if_at_start: 0,
+            ln_if: [0; MX_IF],
+            ln_else: [0; MX_IF],
+            safe_mode: false,
+            safe_mode_persist: false,
+            testcase: String::new(),
+            n_test_run: 0,
+            n_test_err: 0,
+            readers: Vec::new(),
+            dot: DotArgs::default(),
         }
     }
 
-    fn repl(&mut self, conn: &mut Connection, path: &str) {
-        let interactive = io::stdin().is_terminal();
-        if interactive {
-            eprintln!("graphitesql shell — connected to {path}");
-            eprintln!(
-                "Enter SQL statements ending in ';'. \".help\" for commands, \".quit\" to exit."
-            );
-        }
-        let stdin = io::stdin();
-        let mut buffer = String::new();
-        // 1-based input line counter, and the line at which the current buffer began
-        // — used to render `… near line N …` errors like the SQLite shell.
-        let mut input_line = 0usize;
-        let mut group_start_line = 1usize;
-
-        loop {
-            if interactive {
-                let prompt = if buffer.is_empty() {
-                    "graphitesql> "
-                } else {
-                    "        ...> "
-                };
-                print!("{prompt}");
-                let _ = io::stdout().flush();
+    /// `modeChange`.
+    fn mode_change(&mut self, e_mode: u8) {
+        if (e_mode as usize) < MODE_INFO.len() {
+            let pi = &MODE_INFO[e_mode as usize];
+            let m = &mut self.mode;
+            m.e_mode = e_mode;
+            if pi.csep != 0 {
+                m.spec.col_sep = MODE_STR[pi.csep as usize].map(String::from);
             }
-
-            let mut line = String::new();
-            match stdin.lock().read_line(&mut line) {
-                Ok(0) => break, // EOF
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("Error reading input: {e}");
-                    break;
-                }
+            if pi.rsep != 0 {
+                m.spec.row_sep = MODE_STR[pi.rsep as usize].map(String::from);
             }
-            input_line += 1;
-
-            let trimmed = line.trim();
-            // Dot-commands are only recognized at the start of a fresh buffer.
-            if buffer.is_empty() && trimmed.starts_with('.') {
-                // With `.echo on`, SQLite echoes every input line — dot-commands
-                // included — before running it (the command turning echo on is not
-                // itself echoed, since echo was still off when it was read).
-                if self.echo {
-                    let _ = writeln!(io::stdout(), "{trimmed}");
-                }
-                if self.dot_command(conn, trimmed) {
-                    break;
-                }
-                continue;
+            if pi.null != 0 {
+                m.spec.null = MODE_STR[pi.null as usize].map(String::from);
             }
-
-            // Remember the line the current statement group begins on.
-            if buffer.is_empty() {
-                group_start_line = input_line;
+            m.spec.text = pi.text;
+            m.spec.blob = pi.blob;
+            if m.m_flags & MFLG_HDR == 0 {
+                m.spec.titles = pi.b_hdr;
             }
-            buffer.push_str(&line);
-            // Execute once the accumulated input forms a complete statement — a `;`
-            // that is not inside a trigger `BEGIN … END` / `CASE … END` block.
-            if input_is_complete(&buffer) {
-                let sql = std::mem::take(&mut buffer);
-                self.run_group(conn, &sql, group_start_line);
+            m.spec.title = pi.hdr;
+            m.spec.border = if pi.flg & 1 != 0 { qrf::NO } else { qrf::AUTO };
+            if pi.flg & 2 != 0 {
+                m.spec.split_column = qrf::YES;
+                m.auto_screen_width = true;
+            } else {
+                m.spec.split_column = qrf::NO;
             }
-        }
-        // At EOF, run any statement left unterminated by a `;` — SQLite completes
-        // the buffer at end-of-input (so `SELECT 1` with no trailing `;` still
-        // runs). A comment-/whitespace-only remainder is discarded, not run.
-        if has_sql_content(&buffer) {
-            self.run_group(conn, &buffer, group_start_line);
-        }
-        // Non-interactive (piped) input: exit non-zero if any error occurred,
-        // matching SQLite — even with `.bail off`, a failed statement makes the
-        // shell exit with a failure code so scripts can detect it.
-        if !interactive && self.had_error {
-            std::process::exit(1);
+            m.spec.row_count = if pi.flg & 4 != 0 { qrf::YES } else { qrf::NO };
+        } else if e_mode >= MODE_USER && ((e_mode - MODE_USER) as usize) < self.saved_modes.len() {
+            self.mode = self.saved_modes[(e_mode - MODE_USER) as usize].1.clone();
+        } else if e_mode == MODE_BATCH {
+            let f = self.mode.m_flags;
+            self.mode.reset();
+            self.mode_change(MODE_LIST);
+            self.mode_set_limit(Some("off"));
+            self.mode.m_flags = f;
+        } else if e_mode == MODE_TTY {
+            let f = self.mode.m_flags;
+            self.mode.reset();
+            self.mode_change(MODE_QBOX);
+            let m = &mut self.mode;
+            m.auto_screen_width = true;
+            m.spec.text = qrf::TEXT_RELAXED;
+            m.spec.char_limit = DFLT_CHAR_LIMIT;
+            m.spec.line_limit = DFLT_LINE_LIMIT;
+            m.spec.text_jsonb = qrf::YES;
+            m.spec.title_limit = DFLT_TITLE_LIMIT;
+            m.spec.multi_insert = DFLT_MULTI_INSERT;
+            m.m_flags = f;
         }
     }
 
-    /// Process lines from `reader` exactly as the interactive loop does (minus the
-    /// prompts): a line beginning a fresh buffer with `.` is a dot-command, others
-    /// accumulate into an SQL statement that runs at each terminating `;`. Used by
-    /// the `.read` command. Returns `true` if a `.quit`/`.exit` was reached.
-    fn feed_reader(&mut self, conn: &mut Connection, reader: &mut impl BufRead) -> bool {
-        let mut buffer = String::new();
-        let mut input_line = 0usize;
-        let mut group_start_line = 1usize;
-        loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) => {
-                    eprintln!("Error reading input: {e}");
-                    break;
-                }
-            }
-            input_line += 1;
-            let trimmed = line.trim();
-            if buffer.is_empty() && trimmed.starts_with('.') {
-                if self.echo {
-                    let _ = writeln!(io::stdout(), "{trimmed}");
-                }
-                if self.dot_command(conn, trimmed) {
-                    return true;
-                }
-                continue;
-            }
-            if buffer.is_empty() {
-                group_start_line = input_line;
-            }
-            buffer.push_str(&line);
-            if input_is_complete(&buffer) {
-                let sql = std::mem::take(&mut buffer);
-                self.run_group(conn, &sql, group_start_line);
-            }
-        }
-        // Run a final statement left unterminated by `;` at EOF (see `repl`).
-        if has_sql_content(&buffer) {
-            self.run_group(conn, &buffer, group_start_line);
-        }
-        false
+    /// `modeDefault`: TTY mode for an interactive session, else batch.
+    fn mode_default(&mut self, tty: bool) {
+        self.mode.auto_explain = true;
+        self.mode_change(if tty { MODE_TTY } else { MODE_BATCH });
     }
 
-    /// Run one accumulated input group (which may hold several `;`-separated
-    /// statements): echo it if `.echo on`, execute it, then honor `.changes` and
-    /// the pending `.once` redirect exactly as SQLite's per-line handling does.
-    fn run_group(&mut self, conn: &mut Connection, sql: &str, start_line: usize) {
-        if self.echo {
-            // SQLite echoes the input group verbatim (trailing newline trimmed).
-            let mut out = io::stdout();
-            let _ = writeln!(out, "{}", sql.trim_end_matches('\n'));
+    /// `modeFind`.
+    fn mode_find(&self, name: &str) -> Option<u8> {
+        if let Some(i) = MODE_INFO.iter().position(|m| m.name == name) {
+            return Some(i as u8);
         }
-        if let Err((e, stmt, line)) = self.run_sql_batch(conn, sql, start_line) {
-            // Match the SQLite shell's script/piped rendering: `Parse error near
-            // line N: <msg>` (with a source line + caret for a locatable token) for a
-            // prepare-time error, or `Runtime error near line N: <msg> (<code>)` for a
-            // step-time one. (The one-shot `-arg` path uses the different
-            // `Error: in prepare,`/`stepping,` wording; see `render_cli_error`.)
-            eprintln!("{}", render_script_error(&stmt, &e, line));
-            self.had_error = true;
-            if self.bail {
-                std::process::exit(1);
+        if let Some(i) = self.saved_modes.iter().position(|(t, _)| t == name) {
+            return Some(MODE_USER + i as u8);
+        }
+        match name {
+            "batch" => Some(MODE_BATCH),
+            "tty" => Some(MODE_TTY),
+            _ => None,
+        }
+    }
+
+    /// `modeSetLimit`: `on`, `off`, or `L,C[,T]`. Returns false if malformed.
+    fn mode_set_limit(&mut self, arg: Option<&str>) -> bool {
+        let s = &mut self.mode.spec;
+        match arg {
+            Some("on") => {
+                s.line_limit = DFLT_LINE_LIMIT;
+                s.char_limit = DFLT_CHAR_LIMIT;
+                s.title_limit = DFLT_TITLE_LIMIT;
+            }
+            None | Some("off") => {
+                s.line_limit = 0;
+                s.char_limit = 0;
+                s.title_limit = 0;
+            }
+            Some(z) => {
+                let parts: Vec<&str> = z.split(',').collect();
+                let mut nums = Vec::new();
+                for p in parts.iter().take(3) {
+                    match leading_int(p) {
+                        Some(v) => nums.push(v),
+                        None => break,
+                    }
+                }
+                if nums.len() < 2 || nums.iter().any(|&v| v < 0) {
+                    return false;
+                }
+                s.line_limit = nums[0].min(0x7fff) as i32;
+                s.char_limit = nums[1].min(i32::MAX as i64) as i32;
+                if nums.len() == 3 {
+                    s.title_limit = nums[2].min(0x7fff) as i32;
+                }
             }
         }
-        if self.count_changes {
-            let mut out = io::stdout();
-            let _ = writeln!(
-                out,
-                "changes: {}   total_changes: {}",
-                self.last_changes, self.total_changes
-            );
+        true
+    }
+
+    /// Undo a `.mode --once` after the SQL it covered.
+    fn pop_once(&mut self) {
+        if self.n_pop_mode {
+            if let Some(m) = self.mode_stack.pop() {
+                self.mode = m;
+            }
+            self.n_pop_mode = false;
         }
-        // A `.once FILE` redirect covers exactly the next output-producing SQL
-        // group, then reverts to stdout.
-        if self.once {
+    }
+
+    /// `output_reset` for a pending `.once`.
+    fn pop_output(&mut self) {
+        if self.n_pop_output {
             self.out = Sink::Stdout;
-            self.once = false;
+            self.out_name.clear();
+            self.n_pop_output = false;
         }
     }
 
-    /// Run one or more `;`-separated statements.
-    #[allow(clippy::result_large_err)]
-    fn run_sql_batch(
+    /// `echo_group_input`: echo input when `.echo on` (never captured).
+    fn echo_group_input(&mut self, z: &str) {
+        if self.mode.m_flags & MFLG_ECHO != 0 {
+            let saved = CAPTURE.with(|c| c.borrow_mut().take());
+            let _ = self.out.write_all(format!("{z}\n").as_bytes());
+            let _ = self.out.flush();
+            CAPTURE.with(|c| *c.borrow_mut() = saved);
+        }
+    }
+
+    /// Register the SQL functions the C shell adds to every connection.
+    fn register_functions(&self, conn: &mut Connection) {
+        let mut names = std::collections::HashSet::new();
+        for q in [
+            "PRAGMA compile_options",
+            "PRAGMA module_list",
+            "PRAGMA function_list",
+        ] {
+            if let Ok(r) = conn.query(q) {
+                for row in &r.rows {
+                    names.insert(text_of(row.first()).to_ascii_lowercase());
+                }
+            }
+        }
+        conn.register_function("capable", move |args| {
+            if args.len() != 1 {
+                return Err(graphitesql::Error::Error(
+                    "wrong number of arguments to function capable()".into(),
+                ));
+            }
+            Ok(match &args[0] {
+                Value::Null => Value::Null,
+                v => Value::Integer(capable_check(&qrf_text(v), &names) as i64),
+            })
+        });
+        let filename = self.filename.clone();
+        conn.register_function("shell_prompt_test", move |args| {
+            if args.is_empty() {
+                return Ok(Value::Null);
+            }
+            let prior = args
+                .get(1)
+                .filter(|v| !matches!(v, Value::Null))
+                .map(qrf_text)
+                .filter(|s| !s.is_empty());
+            let raw = |cont: bool| -> String {
+                if let Some(p) = PROMPTS.with(|x| x.borrow()[cont as usize].clone()) {
+                    return p;
+                }
+                let env = if cont { "SQLITE_PS2" } else { "SQLITE_PS1" };
+                std::env::var(env).unwrap_or_else(|_| default_prompt(cont).to_string())
+            };
+            let prompt = match &args[0] {
+                Value::Null => raw(prior.is_some()),
+                v => qrf_text(v),
+            };
+            let fname = match args.get(2) {
+                Some(Value::Null) | None => filename.clone(),
+                Some(v) => qrf_text(v),
+            };
+            let main = raw(false);
+            let ctx = PromptCtx {
+                filename: &fname,
+                in_txn: false,
+                main_prompt: &main,
+            };
+            Ok(Value::Text(
+                expand_prompt(&ctx, prior.as_deref(), &prompt).into(),
+            ))
+        });
+        conn.register_function("dualrep", |args| {
+            if args.len() != 1 {
+                return Err(graphitesql::Error::Error(
+                    "wrong number of arguments to function dualrep()".into(),
+                ));
+            }
+            Ok(dualrep(&args[0]))
+        });
+        conn.register_function("shell_complete_sql", |args| match args {
+            [Value::Null] | [Value::Null, _] => Ok(Value::Null),
+            [v] => Ok(Value::Text(complete_sql(&qrf_text(v), 0).into())),
+            [v, f] => {
+                let flags = match f {
+                    Value::Integer(i) => *i as u32,
+                    Value::Real(r) => *r as i64 as u32,
+                    Value::Text(t) => leading_int(t.as_str()).unwrap_or(0) as u32,
+                    _ => 0,
+                };
+                Ok(Value::Text(complete_sql(&qrf_text(v), flags).into()))
+            }
+            _ => Err(graphitesql::Error::Error(
+                "wrong number of arguments to function shell_complete_sql()".into(),
+            )),
+        });
+    }
+
+    /// Read input from `reader` and process it (`process_input`). Returns 1 if
+    /// any error occurred.
+    fn process_input(
         &mut self,
         conn: &mut Connection,
-        sql: &str,
-        start_line: usize,
-    ) -> Result<(), (graphitesql::Error, String, usize)> {
-        // Track where each statement begins within the group so an error can name
-        // the input line (`… near line N …`), like the SQLite shell. Statements are
-        // located sequentially so a repeated statement text still maps to its own
-        // occurrence; the line is the group's start plus the newlines that precede it.
+        reader: Box<dyn BufRead>,
+        src: &str,
+        interactive: bool,
+    ) -> i32 {
+        self.readers.push(reader);
+        let saved_in_file = self.in_file.replace(src.to_string());
+        let saved_lineno = self.lineno;
+        self.lineno = 0;
+        let saved_if_start = self.n_if_at_start;
+        self.n_if_at_start = self.n_if_level;
+        let mut err_cnt = 0;
+        let mut sql = String::new();
+        let mut startline = 0i64;
+        let mut has_semi = false;
+        loop {
+            if !(err_cnt == 0 || !self.bail || interactive) {
+                break;
+            }
+            let _ = self.out.flush();
+            if interactive {
+                let p = self.prompt(conn, &sql);
+                let _ = io::stdout().write_all(p.as_bytes());
+                let _ = io::stdout().flush();
+            }
+            let Some(line) = self.read_line() else {
+                if interactive {
+                    println!();
+                }
+                break;
+            };
+            self.lineno += 1;
+            if sql.is_empty() && line_is_all_whitespace(&line) {
+                self.echo_group_input(&line);
+                continue;
+            }
+            if sql.is_empty() && (line.starts_with('.') || line.starts_with('#')) {
+                self.echo_group_input(&line);
+                if line.starts_with('.') && (self.m_if == 0 || always_run(&line)) {
+                    let rc = self.do_meta_command(conn, &line);
+                    if rc == 2 {
+                        self.n_if_level = self.n_if_at_start;
+                        self.exit_requested = true;
+                        break;
+                    } else if rc != 0 {
+                        err_cnt += 1;
+                    }
+                    if self.exit_requested {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if line.contains(';') {
+                has_semi = true;
+            }
+            if sql.is_empty() {
+                sql.push_str(line.trim_start_matches(|c: char| c.is_ascii_whitespace()));
+                startline = self.lineno;
+            } else {
+                sql.push('\n');
+                sql.push_str(&line);
+            }
+            if !sql.is_empty() && has_semi && line_is_complete(&sql) {
+                let group = std::mem::take(&mut sql);
+                self.echo_group_input(&group);
+                if self.m_if == 0 {
+                    err_cnt += self.run_one_sql_line(conn, &group, startline as usize);
+                }
+                self.pop_output();
+                self.pop_once();
+                self.safe_mode = self.safe_mode_persist;
+                has_semi = false;
+            } else if !sql.is_empty() && line_is_all_whitespace(&sql) {
+                let group = std::mem::take(&mut sql);
+                self.echo_group_input(&group);
+            }
+        }
+        if !sql.is_empty() && !self.exit_requested {
+            self.echo_group_input(&sql.clone());
+            if self.m_if == 0 {
+                err_cnt += self.run_one_sql_line(conn, &sql, startline as usize);
+            }
+            self.pop_once();
+        }
+        while self.n_if_level > self.n_if_at_start {
+            self.n_if_level -= 1;
+            let ii = self.n_if_level;
+            eprintln!("{}:{}: unterminated .if", src, self.ln_if[ii]);
+            self.m_if &= !(1 << ii);
+            self.m_else &= !(1 << ii);
+            self.m_if_true &= !(1 << ii);
+            err_cnt += 1;
+        }
+        self.in_file = saved_in_file;
+        self.lineno = saved_lineno;
+        self.n_if_at_start = saved_if_start;
+        self.readers.pop();
+        (err_cnt > 0) as i32
+    }
+
+    /// One input line without its line terminator, or `None` at EOF.
+    fn read_line(&mut self) -> Option<String> {
+        let reader = self.readers.last_mut()?;
+        let mut buf = Vec::new();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => None,
+            Ok(_) => {
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                    if buf.last() == Some(&b'\r') {
+                        buf.pop();
+                    }
+                }
+                Some(String::from_utf8_lossy(&buf).into_owned())
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// The raw prompt string (`prompt_string`).
+    fn prompt_string(&self, continuation: bool) -> String {
+        let idx = continuation as usize;
+        if let Some(p) = PROMPTS.with(|x| x.borrow()[idx].clone()) {
+            return p;
+        }
+        let env = if continuation {
+            "SQLITE_PS2"
+        } else {
+            "SQLITE_PS1"
+        };
+        if let Ok(p) = std::env::var(env) {
+            return p;
+        }
+        default_prompt(continuation).to_string()
+    }
+
+    /// The expanded interactive prompt; `prior` is the pending input.
+    fn prompt(&self, conn: &Connection, prior: &str) -> String {
+        let main = self.prompt_string(false);
+        let ctx = PromptCtx {
+            filename: &self.filename,
+            in_txn: !conn.is_autocommit(),
+            main_prompt: &main,
+        };
+        if prior.is_empty() {
+            expand_prompt(&ctx, None, &main)
+        } else {
+            expand_prompt(&ctx, Some(prior), &self.prompt_string(true))
+        }
+    }
+
+    /// `runOneSqlLine`: run a group of SQL text; report any error with the
+    /// location prefix for the current input source. Returns 1 on error.
+    fn run_one_sql_line(&mut self, conn: &mut Connection, sql: &str, startline: usize) -> i32 {
+        match self.shell_exec(conn, sql) {
+            Ok(()) => {
+                if self.count_changes {
+                    println!(
+                        "changes: {}   total_changes: {}",
+                        self.last_changes, self.total_changes
+                    );
+                }
+                0
+            }
+            Err((ty, tail)) => {
+                let src = self.in_file.clone();
+                let prefix = match src.as_deref() {
+                    Some("cmdline") => {
+                        format!(
+                            "{ty} in {} command line argument:",
+                            ordinal(startline as i64)
+                        )
+                    }
+                    Some("<stdin>") | None => format!("{ty} near line {startline}:"),
+                    Some(f) => format!("{ty} near line {startline} of {f}:"),
+                };
+                eprintln!("{prefix} {tail}");
+                1
+            }
+        }
+    }
+
+    /// `shell_exec`: run each statement of `sql`, rendering results. On error
+    /// returns `(error type, message with any source context)`.
+    fn shell_exec(&mut self, conn: &mut Connection, sql: &str) -> Result<(), (String, String)> {
         let mut search_from = 0usize;
         for stmt_raw in split_statements(sql) {
             let stmt = stmt_raw.trim();
-            // Skip a chunk with no SQL (blank, or only comments) — SQLite runs the
-            // statements around it and ignores it, rather than raising an `empty
-            // statement` error (e.g. `SELECT 1; /* c */; SELECT 2`).
             if !has_sql_content(stmt) {
                 continue;
             }
@@ -401,79 +1541,52 @@ impl Shell {
                 .map(|p| search_from + p)
                 .unwrap_or(search_from);
             search_from = off + stmt.len();
-            let line = start_line + sql[..off].bytes().filter(|&b| b == b'\n').count();
-            // On error, carry the source from the failing statement to the END of
-            // the input buffer (not just this statement) and its line, so the
-            // caller renders SQLite's caret context — which echoes the whole
-            // prepared buffer, `; …`-trailing statements included — like the shell.
             if let Err(e) = self.run_one(conn, stmt) {
-                return Err((e, sql[off..].to_string(), line));
+                let rest = &sql[off..];
+                return Err(classify_error(rest, &e));
             }
         }
         Ok(())
     }
 
     fn run_one(&mut self, conn: &mut Connection, sql: &str) -> graphitesql::Result<()> {
-        // A `PRAGMA name = value` setter must go through `execute` (`&mut self`):
-        // `query` takes `&self` and cannot mutate connection state, so routing a
-        // setter through it would silently no-op (e.g. `PRAGMA foreign_keys=ON`).
-        // Getter pragmas (`PRAGMA foreign_keys`, `PRAGMA table_info(t)`) have no
-        // `=` and still return rows via `query`.
-        // `returns_rows`/`is_pragma_setter` are first-word heuristics and can
-        // misroute: a `WITH …`-prefixed statement may be DML (INSERT/UPDATE/
-        // DELETE), and `EXPLAIN` returns rows. When the engine reports the wrong
-        // method was used, retry with the other one.
+        // A `PRAGMA name = value` setter must go through `execute`; see the
+        // routing notes on `returns_rows`/`is_pragma_setter`.
         if returns_rows(sql) && !is_pragma_setter(sql) {
             match conn.query(sql) {
-                // EXPLAIN QUERY PLAN renders as SQLite's `QUERY PLAN` tree rather
-                // than the raw (id, parent, notused, detail) rows.
-                Ok(result) if is_explain_query_plan(sql) => self.print_eqp_tree(&result),
-                Ok(result) => self.print_result(&result),
+                Ok(result) => self.emit_result(conn, sql, &result),
                 Err(graphitesql::Error::Unsupported(m)) if m.contains("use execute()") => {
-                    // A `WITH …`-prefixed DML statement was misrouted to query();
-                    // run it as a mutation. If it also has RETURNING, project the
-                    // rows via execute_returning rather than discarding them.
                     if has_returning(sql) {
                         let result = conn
                             .execute_returning(sql, &graphitesql::exec::eval::Params::default())?;
-                        self.print_result(&result);
+                        self.emit_result(conn, sql, &result);
                     } else {
-                        self.record_changes(conn.execute(sql)?);
+                        let n = conn.execute(sql)?;
+                        self.record_changes(n);
                     }
                 }
                 Err(e) => return Err(e),
             }
         } else if has_returning(sql) {
-            // INSERT/UPDATE/DELETE … RETURNING mutates *and* projects rows; run it
-            // via execute_returning and print the projected rows.
             let result =
                 conn.execute_returning(sql, &graphitesql::exec::eval::Params::default())?;
             self.record_changes(result.rows.len());
-            self.print_result(&result);
+            self.emit_result(conn, sql, &result);
         } else {
             match conn.execute(sql) {
                 Ok(n) => {
-                    // SQLite's `changes()`/`total_changes()` only count rows
-                    // modified by INSERT/UPDATE/DELETE; DDL and other statements
-                    // leave the counters untouched (the previous DML value
-                    // persists), so only record for DML here.
                     if is_dml(sql) {
                         self.record_changes(n);
                     }
-                    // `PRAGMA journal_mode = X` is a setter that still reports the
-                    // resulting journal mode — SQLite prints it (e.g. `wal`, or
-                    // `memory` for an in-memory database that cannot change it).
-                    // The side effect ran through execute(); read the mode back via
-                    // the getter and print it, matching SQLite's output.
                     if let Some(getter) = pragma_setter_result_query(sql)
                         && let Ok(result) = conn.query(&getter)
                     {
-                        self.print_result(&result);
+                        self.emit_result(conn, sql, &result);
                     }
                 }
                 Err(graphitesql::Error::Unsupported(m)) if m.contains("use query()") => {
                     let result = conn.query(sql)?;
-                    self.print_result(&result);
+                    self.emit_result(conn, sql, &result);
                 }
                 Err(e) => return Err(e),
             }
@@ -487,824 +1600,1783 @@ impl Shell {
         self.total_changes += n as u64;
     }
 
-    /// Print a query result in the active output mode. A result with zero rows
-    /// prints nothing at all — not even a header — because the `sqlite3` CLI emits
-    /// headers/framing from its per-row callback, which never fires for an empty
-    /// result.
-    fn print_result(&mut self, result: &QueryResult) {
-        if result.rows.is_empty() {
-            return;
+    /// The per-statement QRF spec (`shell_exec`'s copy of `p->mode.spec`).
+    fn exec_spec(&self, explain: u8) -> qrf::Spec {
+        let mut spec = self.mode.spec.clone();
+        let style = MODE_INFO[self.mode.e_mode as usize % MODE_INFO.len()].style;
+        if self.mode.auto_screen_width {
+            spec.screen_width = screen_width();
         }
-        match self.mode {
-            Mode::List => self.print_list(result),
-            Mode::Csv => self.print_csv(result),
-            Mode::Column => self.print_column(result),
-            Mode::Line => self.print_line(result),
-            Mode::Quote => self.print_quote(result),
-            Mode::Insert => self.print_insert(result),
-            Mode::Json => self.print_json(result),
-            Mode::Markdown => self.print_markdown(result),
-            Mode::Box => self.print_boxed(result, BOX_CHARS),
-            Mode::Table => self.print_boxed(result, TABLE_CHARS),
-            Mode::Html => self.print_html(result),
-            Mode::Tcl => self.print_tcl(result),
+        if spec.blob == qrf::BLOB_AUTO
+            && !matches!(
+                style,
+                qrf::STYLE_JSON | qrf::STYLE_JOBJECT | qrf::STYLE_INSERT | qrf::STYLE_HTML
+            )
+        {
+            spec.blob = match spec.text {
+                qrf::TEXT_RELAXED | qrf::TEXT_SQL => qrf::BLOB_SQL,
+                qrf::TEXT_JSON => qrf::BLOB_JSON,
+                _ => qrf::BLOB_TEXT,
+            };
         }
-    }
-
-    /// `tcl` mode: each cell rendered as a Tcl/C-quoted string (`output_c_string`),
-    /// cells joined by the column separator, one row per line. The header row is
-    /// emitted only when `.headers` is on; an empty result set prints nothing.
-    fn print_tcl(&mut self, result: &QueryResult) {
-        if result.rows.is_empty() || result.columns.is_empty() {
-            return;
-        }
-        let ncol = result.columns.len();
-        let col_sep = self.col_sep.clone();
-        let row_sep = self.row_sep.clone();
-        let mut out: Vec<u8> = Vec::new();
-        if self.headers {
-            for (i, c) in result.columns.iter().enumerate() {
-                if i > 0 {
-                    out.extend_from_slice(col_sep.as_bytes());
-                }
-                tcl_string(c.as_bytes(), &mut out);
-            }
-            out.extend_from_slice(row_sep.as_bytes());
-        }
-        for r in &result.rows {
-            for i in 0..ncol {
-                if i > 0 {
-                    out.extend_from_slice(col_sep.as_bytes());
-                }
-                let mut bytes: Vec<u8> = Vec::new();
-                match r.get(i) {
-                    Some(Value::Null) | None => bytes.extend_from_slice(self.null_value.as_bytes()),
-                    Some(v) => render_text_cell(v, &mut bytes),
-                }
-                tcl_string(&bytes, &mut out);
-            }
-            out.extend_from_slice(row_sep.as_bytes());
-        }
-        let _ = self.out.write_all(&out);
-    }
-
-    /// `html` mode: one `<TR>` per row, cells in `<TD>` (or `<TH>` for the
-    /// header, emitted only when `.headers` is on). HTML-special characters are
-    /// escaped. An empty result set prints nothing, matching SQLite.
-    fn print_html(&mut self, result: &QueryResult) {
-        if result.rows.is_empty() || result.columns.is_empty() {
-            return;
-        }
-        let mut out = String::new();
-        let row = |out: &mut String, cells: &[String], tag: &str| {
-            out.push_str("<TR>");
-            for (i, c) in cells.iter().enumerate() {
-                if i > 0 {
-                    out.push('\n');
-                }
-                out.push('<');
-                out.push_str(tag);
-                out.push('>');
-                html_escape(c, out);
-                out.push_str("</");
-                out.push_str(tag);
-                out.push('>');
-            }
-            out.push_str("\n</TR>\n");
-        };
-        if self.headers {
-            row(&mut out, &result.columns, "TH");
-        }
-        let ncol = result.columns.len();
-        for r in &result.rows {
-            let cells: Vec<String> = (0..ncol)
-                .map(|i| match r.get(i) {
-                    Some(Value::Null) | None => self.null_value.clone(),
-                    Some(v) => display_cell(v),
-                })
-                .collect();
-            row(&mut out, &cells, "TD");
-        }
-        let _ = self.out.write_all(out.as_bytes());
-    }
-
-    /// Cells (as displayed) and per-column display widths (character counts),
-    /// shared by the `markdown`/`box`/`table` renderers.
-    fn boxed_cells(&self, result: &QueryResult) -> (Vec<Vec<String>>, Vec<usize>) {
-        let ncol = result.columns.len();
-        let cells: Vec<Vec<String>> = result
-            .rows
-            .iter()
-            .map(|row| {
-                (0..ncol)
-                    .map(|i| match row.get(i) {
-                        Some(Value::Null) | None => self.null_value.clone(),
-                        Some(v) => escape_display_str(&display_cell(v)),
-                    })
-                    .collect()
-            })
-            .collect();
-        let mut width: Vec<usize> = result.columns.iter().map(|c| c.chars().count()).collect();
-        for row in &cells {
-            for (i, c) in row.iter().enumerate() {
-                width[i] = width[i].max(c.chars().count());
-            }
-        }
-        (cells, width)
-    }
-
-    /// `markdown` mode: a GitHub-flavored Markdown table. Always includes a
-    /// header row and its `|---|` separator (independent of `.headers`); an
-    /// empty result set prints nothing, matching SQLite.
-    fn print_markdown(&mut self, result: &QueryResult) {
-        if result.rows.is_empty() || result.columns.is_empty() {
-            return;
-        }
-        let (cells, width) = self.boxed_cells(result);
-        let mut out = String::new();
-        let row = |out: &mut String, cols: &[String], center: bool| {
-            out.push('|');
-            for (i, c) in cols.iter().enumerate() {
-                out.push(' ');
-                if center {
-                    pad_center(c, width[i], out);
-                } else {
-                    pad_str(c, width[i], out);
-                }
-                out.push_str(" |");
-            }
-            out.push('\n');
-        };
-        row(&mut out, &result.columns, true);
-        out.push('|');
-        for &w in &width {
-            for _ in 0..w + 2 {
-                out.push('-');
-            }
-            out.push('|');
-        }
-        out.push('\n');
-        for r in &cells {
-            row(&mut out, r, false);
-        }
-        let _ = self.out.write_all(out.as_bytes());
-    }
-
-    /// `box`/`table` mode: a bordered table (Unicode box-drawing or ASCII art).
-    /// Always includes a header (independent of `.headers`); an empty result set
-    /// prints nothing, matching SQLite.
-    fn print_boxed(&mut self, result: &QueryResult, c: BoxChars) {
-        if result.rows.is_empty() || result.columns.is_empty() {
-            return;
-        }
-        let (cells, width) = self.boxed_cells(result);
-        let mut out = String::new();
-        let border = |out: &mut String, l: char, mid: char, r: char| {
-            out.push(l);
-            for (i, &w) in width.iter().enumerate() {
-                for _ in 0..w + 2 {
-                    out.push(c.horiz);
-                }
-                out.push(if i == width.len() - 1 { r } else { mid });
-            }
-            out.push('\n');
-        };
-        let data_row = |out: &mut String, cols: &[String], center: bool| {
-            out.push(c.vert);
-            for (i, cell) in cols.iter().enumerate() {
-                out.push(' ');
-                if center {
-                    pad_center(cell, width[i], out);
-                } else {
-                    pad_str(cell, width[i], out);
-                }
-                out.push(' ');
-                out.push(c.vert);
-            }
-            out.push('\n');
-        };
-        border(&mut out, c.tl, c.tm, c.tr);
-        data_row(&mut out, &result.columns, true);
-        border(&mut out, c.ml, c.mm, c.mr);
-        for row in &cells {
-            data_row(&mut out, row, false);
-        }
-        border(&mut out, c.bl, c.bm, c.br);
-        let _ = self.out.write_all(out.as_bytes());
-    }
-
-    /// List/tabs mode: header (optional) then one row per line, cells joined by
-    /// the column separator, terminated by the row separator. A NULL renders as
-    /// the `.nullvalue` string; TEXT/BLOB stop at the first NUL (C-string
-    /// semantics), matching the `sqlite3` CLI.
-    fn print_list(&mut self, result: &QueryResult) {
-        // `list`/`tabs` apply SQLite's default control-character display escaping
-        // (`^X`); `ascii` mode (same `Mode::List`, distinguished by its name) is
-        // for machine parsing and sends bytes verbatim.
-        let escape = self.mode_name != "ascii";
-        let mut line: Vec<u8> = Vec::new();
-        let emit = |line: &mut Vec<u8>, raw: &[u8]| {
-            if escape {
-                push_display_escaped(raw, line);
+        spec.style = if explain > 0 && self.mode.auto_explain {
+            if explain == 1 {
+                qrf::STYLE_EXPLAIN
             } else {
-                line.extend_from_slice(raw);
+                qrf::STYLE_EQP
             }
-        };
-        if self.headers {
-            for (i, c) in result.columns.iter().enumerate() {
-                if i > 0 {
-                    line.extend_from_slice(self.col_sep.as_bytes());
-                }
-                emit(&mut line, c.as_bytes());
-            }
-            line.extend_from_slice(self.row_sep.as_bytes());
-        }
-        for row in &result.rows {
-            for (i, v) in row.iter().enumerate() {
-                if i > 0 {
-                    line.extend_from_slice(self.col_sep.as_bytes());
-                }
-                let mut cell = Vec::new();
-                render_list_cell(v, &self.null_value, &mut cell);
-                emit(&mut line, &cell);
-            }
-            line.extend_from_slice(self.row_sep.as_bytes());
-        }
-        let _ = self.out.write_all(&line);
-    }
-
-    /// CSV mode: RFC-4180 quoting per field, `\r\n` row terminator (unless the
-    /// row separator was overridden). NULL renders as the `.nullvalue` string,
-    /// unquoted.
-    fn print_csv(&mut self, result: &QueryResult) {
-        let mut buf: Vec<u8> = Vec::new();
-        if self.headers {
-            for (i, c) in result.columns.iter().enumerate() {
-                if i > 0 {
-                    buf.extend_from_slice(self.col_sep.as_bytes());
-                }
-                csv_field(c.as_bytes(), &self.col_sep, &mut buf);
-            }
-            buf.extend_from_slice(self.row_sep.as_bytes());
-        }
-        for row in &result.rows {
-            for (i, v) in row.iter().enumerate() {
-                if i > 0 {
-                    buf.extend_from_slice(self.col_sep.as_bytes());
-                }
-                match v {
-                    Value::Null => buf.extend_from_slice(self.null_value.as_bytes()),
-                    _ => {
-                        let mut cell = Vec::new();
-                        render_text_cell(v, &mut cell);
-                        csv_field(&cell, &self.col_sep, &mut buf);
-                    }
-                }
-            }
-            buf.extend_from_slice(self.row_sep.as_bytes());
-        }
-        let _ = self.out.write_all(&buf);
-    }
-
-    /// Column mode: compute each column's display width as the max of its header
-    /// and cell widths (in characters), print a header + dashes row (when headers
-    /// are on), then left-justify each cell padded to its column width, joined by
-    /// two spaces. NULL uses the `.nullvalue` string.
-    fn print_column(&mut self, result: &QueryResult) {
-        let ncol = result.columns.len();
-        if ncol == 0 {
-            return;
-        }
-        // Cell text for every column of every row (as displayed, with control
-        // characters caret-escaped so widths account for the expansion).
-        let cells: Vec<Vec<String>> = result
-            .rows
-            .iter()
-            .map(|row| {
-                (0..ncol)
-                    .map(|i| match row.get(i) {
-                        Some(Value::Null) | None => self.null_value.clone(),
-                        Some(v) => escape_display_str(&display_cell(v)),
-                    })
-                    .collect()
-            })
-            .collect();
-        let mut width: Vec<usize> = result.columns.iter().map(|c| c.chars().count()).collect();
-        for row in &cells {
-            for (i, c) in row.iter().enumerate() {
-                let w = c.chars().count();
-                if w > width[i] {
-                    width[i] = w;
-                }
-            }
-        }
-        let mut out: Vec<u8> = Vec::new();
-        if self.headers {
-            for (i, c) in result.columns.iter().enumerate() {
-                pad_to(c, width[i], &mut out);
-                out.extend_from_slice(if i == ncol - 1 { b"\n" } else { b"  " });
-            }
-            for (i, &w) in width.iter().enumerate().take(ncol) {
-                out.extend(std::iter::repeat_n(b'-', w));
-                out.extend_from_slice(if i == ncol - 1 { b"\n" } else { b"  " });
-            }
-        }
-        for row in &cells {
-            for (i, c) in row.iter().enumerate() {
-                pad_to(c, width[i], &mut out);
-                out.extend_from_slice(if i == ncol - 1 { b"\n" } else { b"  " });
-            }
-        }
-        let _ = self.out.write_all(&out);
-    }
-
-    /// Line mode: for each row, one `<name> = <value>` per column (name
-    /// right-justified to the widest column name), a blank line between rows.
-    fn print_line(&mut self, result: &QueryResult) {
-        // SQLite's line mode right-justifies each column name to a width that is
-        // at least 5 (its floor) and at least the longest column name.
-        let width = result
-            .columns
-            .iter()
-            .map(|c| c.chars().count())
-            .max()
-            .unwrap_or(0)
-            .max(5);
-        let mut out: Vec<u8> = Vec::new();
-        for (r, row) in result.rows.iter().enumerate() {
-            if r > 0 {
-                out.push(b'\n');
-            }
-            for (i, name) in result.columns.iter().enumerate() {
-                let pad = width.saturating_sub(name.chars().count());
-                out.extend(std::iter::repeat_n(b' ', pad));
-                out.extend_from_slice(name.as_bytes());
-                out.extend_from_slice(b" = ");
-                match row.get(i) {
-                    Some(Value::Null) | None => {
-                        push_display_escaped(self.null_value.as_bytes(), &mut out)
-                    }
-                    Some(v) => {
-                        let mut cell = Vec::new();
-                        render_text_cell(v, &mut cell);
-                        push_display_escaped(&cell, &mut out);
-                    }
-                }
-                out.push(b'\n');
-            }
-        }
-        let _ = self.out.write_all(&out);
-    }
-
-    /// Quote mode: header (quoted) then rows of SQL literals joined by the column
-    /// separator. NULL → `NULL`, text → `'...'`, integers/reals as-is (reals via
-    /// `%!.20g`), blobs → `X'..'`.
-    fn print_quote(&mut self, result: &QueryResult) {
-        let mut out: Vec<u8> = Vec::new();
-        if self.headers {
-            for (i, c) in result.columns.iter().enumerate() {
-                if i > 0 {
-                    out.extend_from_slice(self.col_sep.as_bytes());
-                }
-                let mut s = String::new();
-                quote_text(c, &mut s);
-                out.extend_from_slice(s.as_bytes());
-            }
-            out.extend_from_slice(self.row_sep.as_bytes());
-        }
-        for row in &result.rows {
-            for (i, v) in row.iter().enumerate() {
-                if i > 0 {
-                    out.extend_from_slice(self.col_sep.as_bytes());
-                }
-                let mut s = String::new();
-                quote_value_with(v, real_inf, &mut s);
-                out.extend_from_slice(s.as_bytes());
-            }
-            out.extend_from_slice(self.row_sep.as_bytes());
-        }
-        let _ = self.out.write_all(&out);
-    }
-
-    /// Insert mode: an `INSERT INTO <table>(cols...) VALUES(...);` per row. The
-    /// column list is only emitted when headers are on (as SQLite does).
-    fn print_insert(&mut self, result: &QueryResult) {
-        let mut out: Vec<u8> = Vec::new();
-        // Insert mode quotes the table and column names with SQLite's
-        // keyword-aware rule (a bare identifier that is also a keyword — e.g.
-        // `NULL` — is quoted); `ident_smart` implements exactly that.
-        let table = graphitesql::sql::print::ident_smart(&self.insert_table);
-        let collist = if self.headers {
-            let cols = result
-                .columns
-                .iter()
-                .map(|c| graphitesql::sql::print::ident_smart(c))
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("({cols})")
         } else {
-            String::new()
+            style
         };
-        for row in &result.rows {
-            let mut line = format!("INSERT INTO {table}{collist} VALUES(");
-            for (i, v) in row.iter().enumerate() {
-                if i > 0 {
-                    line.push(',');
-                }
-                quote_value_with(v, real_sentinel, &mut line);
-            }
-            line.push_str(");\n");
-            out.extend_from_slice(line.as_bytes());
-        }
-        let _ = self.out.write_all(&out);
+        spec
     }
 
-    /// JSON mode: a JSON array of objects, one object per row. NULL → `null`,
-    /// integers as digits, reals via `%!.20g` (`±9.0e+999` for infinities), text
-    /// and blobs via JSON string escaping.
-    fn print_json(&mut self, result: &QueryResult) {
-        let mut out: Vec<u8> = Vec::new();
-        out.push(b'[');
-        for (r, row) in result.rows.iter().enumerate() {
-            if r == 0 {
-                out.push(b'{');
+    /// Render one statement's result through the QRF and write it out.
+    fn emit_result(&mut self, conn: &Connection, sql: &str, result: &QueryResult) {
+        let explain = explain_kind(sql);
+        let spec = self.exec_spec(explain);
+        let bytes = format_result(conn, &spec, result, explain);
+        let _ = self.out.write_all(&bytes);
+    }
+
+    /// `shellErrorLocation`.
+    fn error_location(&self) -> String {
+        if let Some(p) = &self.err_prefix {
+            return p.clone();
+        }
+        match self.in_file.as_deref() {
+            None | Some("<stdin>") => format!("line {}:", self.lineno),
+            Some(f) => format!("{f}:{}:", self.lineno),
+        }
+    }
+
+    /// `dotCmdError`.
+    fn dot_cmd_error(&self, i_arg: Option<usize>, brief: Option<&str>, detail: Option<&str>) {
+        let loc = self.error_location();
+        if let (Some(brief), Some(i)) = (brief, i_arg)
+            && i < self.dot.args.len()
+        {
+            let i = self.dot.ofst[i];
+            let n_prompt = brief.len() + 5;
+            eprintln!("{loc} {}", self.dot.orig);
+            if i > n_prompt {
+                eprintln!("{loc} {:w$}{brief} ---^", "", w = 1 + i - n_prompt);
             } else {
-                out.extend_from_slice(b",\n{");
+                eprintln!("{loc} {:w$}^--- {brief}", "", w = i);
             }
-            for (i, v) in row.iter().enumerate() {
-                let name = result.columns.get(i).map(String::as_str).unwrap_or("");
-                json_string(name.as_bytes(), &mut out);
-                out.push(b':');
-                json_value(v, &mut out);
-                if i + 1 < row.len() {
-                    out.push(b',');
-                }
-            }
-            out.push(b'}');
         }
-        out.extend_from_slice(b"]\n");
-        let _ = self.out.write_all(&out);
+        if let Some(d) = detail {
+            eprintln!("{loc} {d}");
+        }
     }
 
-    /// Render an EXPLAIN QUERY PLAN result as SQLite's `QUERY PLAN` tree. The
-    /// rows are `(id, parent, notused, detail)`; children link to their parent's
-    /// `id` (top-level rows have parent 0). The last child of a node uses `` `-- ``
-    /// (others `|--`), with `   ` / `|  ` continuation indent.
-    fn print_eqp_tree(&mut self, result: &QueryResult) {
-        let nodes: Vec<(i64, i64, String)> = result
-            .rows
-            .iter()
-            .filter_map(|r| {
-                let id = match r.first() {
-                    Some(Value::Integer(i)) => *i,
-                    _ => return None,
-                };
-                let parent = match r.get(1) {
-                    Some(Value::Integer(i)) => *i,
-                    _ => return None,
-                };
-                let detail = match r.last() {
-                    Some(Value::Text(s)) => String::from(s.as_str()),
-                    _ => String::new(),
-                };
-                Some((id, parent, detail))
-            })
-            .collect();
-        let mut out: Vec<u8> = Vec::new();
-        let _ = writeln!(out, "QUERY PLAN");
-        render_eqp(&mut out, &nodes, 0, "");
-        let _ = self.out.write_all(&out);
+    /// `failIfSafeMode`: in safe mode, report and exit.
+    fn fail_if_safe_mode(&self, msg: &str) {
+        if self.safe_mode {
+            eprintln!("{} {msg}", self.error_location());
+            std::process::exit(1);
+        }
     }
 
-    /// Handle a `.dot` command. Returns `true` if the shell should exit.
-    fn dot_command(&mut self, conn: &mut Connection, line: &str) -> bool {
-        let args = tokenize_dot(line);
-        let cmd = args.first().map(String::as_str).unwrap_or("");
-        let arg = args.get(1).map(String::as_str);
-        match cmd {
-            ".quit" | ".exit" => return true,
-            ".help" => print_help(),
-            ".tables" => {
-                // Tables and views, excluding internal `sqlite_*`; an optional
-                // argument is used verbatim as a `LIKE` pattern on the name.
-                let mut sql = String::from(
-                    "SELECT name FROM sqlite_master \
-                     WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%'",
-                );
-                if let Some(pat) = arg {
-                    sql.push_str(&format!(" AND name LIKE '{}'", pat.replace('\'', "''")));
-                }
-                print_columnar(collect_names(conn, &sql));
+    /// `do_meta_command`: run a dot-command. Returns 0 (ok), 1 (error) or 2
+    /// (exit).
+    fn do_meta_command(&mut self, conn: &mut Connection, line: &str) -> i32 {
+        self.dot = parse_dot_args(line);
+        let args = self.dot.args.clone();
+        if args.is_empty() {
+            return 0;
+        }
+        let cmd = args[0].as_str();
+        let n = cmd.len();
+        let c = cmd.as_bytes()[0];
+        let pre = |full: &str| full.starts_with(cmd);
+        let n_arg = args.len();
+        let mut rc = 0;
+        if c == b'b' && n >= 3 && pre("bail") {
+            if n_arg == 2 {
+                self.bail = boolean_value(&args[1]);
+            } else {
+                eprintln!("Usage: .bail on|off");
+                rc = 1;
             }
-            ".indexes" | ".indices" => {
-                // Every index (including auto-created UNIQUE/PK indexes); an
-                // optional argument filters by owning table via `LIKE`.
-                let mut sql = String::from("SELECT name FROM sqlite_master WHERE type='index'");
-                if let Some(pat) = arg {
-                    sql.push_str(&format!(" AND tbl_name LIKE '{}'", pat.replace('\'', "''")));
+        } else if c == b'b' && n >= 3 && (pre("backup") || pre("save")) || cmd == "save" {
+            self.fail_if_safe_mode(&format!("cannot run .{cmd} in safe mode"));
+            match args.get(1..).filter(|a| !a.is_empty()) {
+                None => {
+                    eprintln!("Usage: .backup ?DB? FILENAME");
+                    rc = 1;
                 }
-                print_columnar(collect_names(conn, &sql));
-            }
-            ".schema" => {
-                use graphitesql::schema::ObjectType;
-                for obj in conn.schema().objects() {
-                    if arg.is_none_or(|name| name == obj.name)
-                        && let Some(sql) = &obj.sql
-                    {
-                        let base = schema_create_line(sql);
-                        // SQLite's `.schema` annotates a view with its output
-                        // column names on a trailing comment line.
-                        if obj.obj_type == ObjectType::View {
-                            println!(
-                                "{base}\n/* {}({}) */;",
-                                obj.name,
-                                view_columns(conn, &obj.name)
-                            );
-                        } else {
-                            println!("{base};");
-                        }
-                    }
-                }
-            }
-            ".headers" => match arg {
-                Some(a) => {
-                    self.headers = boolean_value(a);
-                    self.header_set = true;
-                }
-                None => eprintln!("Usage: .headers on|off"),
-            },
-            ".mode" => self.set_mode(&args),
-            ".separator" => match (args.get(1), args.get(2)) {
-                (Some(col), row) => {
-                    self.col_sep = col.clone();
-                    if let Some(r) = row {
-                        self.row_sep = r.clone();
-                    }
-                }
-                _ => eprintln!("Usage: .separator COL ?ROW?"),
-            },
-            ".nullvalue" => match arg {
-                Some(v) => self.null_value = v.to_string(),
-                None => eprintln!("Usage: .nullvalue STRING"),
-            },
-            ".echo" => match arg {
-                Some(a) => self.echo = boolean_value(a),
-                None => eprintln!("Usage: .echo on|off"),
-            },
-            ".changes" => match arg {
-                Some(a) => self.count_changes = boolean_value(a),
-                None => eprintln!("Usage: .changes on|off"),
-            },
-            ".bail" => match arg {
-                Some(a) => self.bail = boolean_value(a),
-                None => eprintln!("Usage: .bail on|off"),
-            },
-            ".output" | ".once" => self.set_output(cmd, &args),
-            ".databases" => {
-                // `<name>: <file-or-""> r/w` per attached database (from
-                // `PRAGMA database_list`). The shell opens read/write, and no
-                // transaction is active while a dot-command runs, so the mode is
-                // always `r/w` with no transaction annotation here.
-                if let Ok(r) = conn.query("PRAGMA database_list") {
-                    for row in &r.rows {
-                        let name = match row.get(1) {
-                            Some(Value::Text(s)) => s.as_str(),
-                            _ => "",
-                        };
-                        let file = match row.get(2) {
-                            Some(Value::Text(s)) if !s.is_empty() => s.as_str(),
-                            _ => "\"\"",
-                        };
-                        println!("{name}: {file} r/w");
-                    }
-                }
-            }
-            ".dump" => dump_database(conn),
-            ".import" => self.import(conn, &args),
-            ".read" => {
-                // The filename is the first token after `.read`.
-                match arg {
-                    None => eprintln!("Usage: .read FILE"),
-                    Some(file) => match File::open(file) {
-                        Ok(f) => {
-                            let mut r = BufReader::new(f);
-                            if self.feed_reader(conn, &mut r) {
-                                return true; // a `.quit` inside the file exits
+                Some(rest) => {
+                    let file = rest.last().unwrap();
+                    match conn.serialize() {
+                        Ok(bytes) => {
+                            if let Err(e) = std::fs::write(file, &bytes) {
+                                eprintln!("Error: cannot open \"{file}\": {e}");
+                                rc = 1;
                             }
                         }
-                        Err(_) => eprintln!("Error: cannot open \"{file}\""),
-                    },
-                }
-            }
-            ".print" => {
-                // Echo the arguments, space-separated (SQLite's `.print`).
-                println!("{}", args[1..].join(" "));
-            }
-            ".show" => self.show_settings(),
-            ".backup" | ".save" => {
-                // `.backup ?DB? FILE` / `.save FILE` — write a serialized copy of
-                // the database to FILE. graphite serializes `main`; a leading DB
-                // argument (always `main` here) is accepted and ignored.
-                match args.get(1..).filter(|a| !a.is_empty()) {
-                    None => eprintln!("Usage: .backup ?DB? FILE"),
-                    Some(rest) => {
-                        let file = rest.last().unwrap();
-                        match conn.serialize() {
-                            Ok(bytes) => {
-                                if let Err(e) = std::fs::write(file, &bytes) {
-                                    eprintln!("Error: cannot write \"{file}\": {e}");
-                                }
-                            }
-                            Err(e) => eprintln!("Error: {e}"),
+                        Err(e) => {
+                            eprintln!("Error: {e}");
+                            rc = 1;
                         }
                     }
                 }
             }
-            other => eprintln!("Unknown command: {other}. Try \".help\"."),
-        }
-        false
-    }
-
-    /// Apply a `.mode` command. Mode names accept unambiguous prefixes (as
-    /// SQLite's `.mode col` does). Sets the mode-specific column/row separators
-    /// and, for `column`, enables headers unless `.headers` was set explicitly.
-    fn set_mode(&mut self, args: &[String]) {
-        // Positional args after `.mode`: the mode name, then (for insert) a table
-        // name. `--`-options are accepted-and-ignored for compatibility.
-        let mut positional = args[1..].iter().filter(|a| !a.starts_with('-'));
-        let Some(name) = positional.next() else {
-            // Bare `.mode` — leave the mode unchanged (SQLite reports it; we no-op
-            // to avoid a spurious differential line).
-            return;
-        };
-        let tabname = positional.next();
-        let m = name.to_ascii_lowercase();
-        let matches = |full: &str| !m.is_empty() && full.starts_with(m.as_str());
-        if matches("list") {
-            self.mode = Mode::List;
-            self.mode_name = String::from("list");
-            self.col_sep = String::from("|");
-            self.row_sep = String::from("\n");
-        } else if matches("csv") {
-            self.mode = Mode::Csv;
-            self.mode_name = String::from("csv");
-            self.col_sep = String::from(",");
-            self.row_sep = String::from("\r\n");
-        } else if matches("columns") {
-            self.mode = Mode::Column;
-            self.mode_name = String::from("column");
-            if !self.header_set {
-                self.headers = true;
+        } else if c == b'c' && n >= 3 && pre("changes") {
+            if n_arg == 2 {
+                self.count_changes = boolean_value(&args[1]);
+            } else {
+                eprintln!("Usage: .changes on|off");
+                rc = 1;
             }
-            self.row_sep = String::from("\n");
-        } else if matches("lines") {
-            self.mode = Mode::Line;
-            self.mode_name = String::from("line");
-            self.row_sep = String::from("\n");
-        } else if matches("tabs") {
-            // `tabs` is list mode with a tab separator; SQLite's `.show` reports
-            // it as `list` (there is no distinct internal tabs mode).
-            self.mode = Mode::List;
-            self.mode_name = String::from("list");
-            self.col_sep = String::from("\t");
-        } else if matches("quote") {
-            self.mode = Mode::Quote;
-            self.mode_name = String::from("quote");
-            self.col_sep = String::from(",");
-            self.row_sep = String::from("\n");
-        } else if matches("insert") {
-            self.mode = Mode::Insert;
-            self.mode_name = String::from("insert");
-            self.insert_table = tabname.cloned().unwrap_or_else(|| String::from("table"));
-        } else if matches("json") {
-            self.mode = Mode::Json;
-            self.mode_name = String::from("json");
-        } else if matches("markdown") {
-            self.mode = Mode::Markdown;
-            self.mode_name = String::from("markdown");
-            self.row_sep = String::from("\n");
-        } else if matches("box") {
-            self.mode = Mode::Box;
-            self.mode_name = String::from("box");
-            self.row_sep = String::from("\n");
-        } else if matches("table") {
-            self.mode = Mode::Table;
-            self.mode_name = String::from("table");
-            self.row_sep = String::from("\n");
-        } else if matches("html") {
-            self.mode = Mode::Html;
-            self.mode_name = String::from("html");
-        } else if matches("tcl") {
-            self.mode = Mode::Tcl;
-            self.mode_name = String::from("tcl");
-            self.col_sep = String::from(" ");
-            self.row_sep = String::from("\n");
-        } else if matches("ascii") {
-            // ASCII mode is list mode with the unit/record separators.
-            self.mode = Mode::List;
-            self.mode_name = String::from("ascii");
-            self.col_sep = String::from("\x1f");
-            self.row_sep = String::from("\x1e");
+        } else if c == b'c' && n >= 3 && pre("check") {
+            rc = self.dot_cmd_check();
+        } else if c == b'd' && n > 1 && pre("databases") {
+            if let Ok(r) = conn.query("PRAGMA database_list") {
+                for row in &r.rows {
+                    let name = match row.get(1) {
+                        Some(Value::Text(s)) => s.as_str().to_string(),
+                        _ => String::new(),
+                    };
+                    let file = match row.get(2) {
+                        Some(Value::Text(s)) if !s.is_empty() => s.as_str().to_string(),
+                        _ => String::from("\"\""),
+                    };
+                    let _ = writeln!(self.out, "{name}: {file} r/w");
+                }
+            }
+        } else if c == b'd' && n == 8 && cmd == "diskused" {
+            rc = self.dot_cmd_diskused(conn, &args);
+        } else if c == b'd' && pre("dump") {
+            rc = self.dot_cmd_dump(conn, &args);
+        } else if c == b'e' && pre("echo") {
+            if n_arg == 2 {
+                if boolean_value(&args[1]) {
+                    self.mode.m_flags |= MFLG_ECHO;
+                } else {
+                    self.mode.m_flags &= !MFLG_ECHO;
+                }
+            } else {
+                eprintln!("Usage: .echo on|off");
+                rc = 1;
+            }
+        } else if cmd == "elseif" {
+            rc = self.dot_cmd_elseif(conn);
+        } else if cmd == "else" {
+            rc = self.dot_cmd_else();
+        } else if cmd == "endif" {
+            rc = self.dot_cmd_endif();
+        } else if c == b'e' && pre("exit") {
+            let code = if n_arg >= 2 {
+                integer_value(&args[1]) as i32
+            } else {
+                0
+            };
+            if n_arg >= 2 {
+                std::process::exit(code);
+            }
+            return 2;
+        } else if c == b'h' && pre("headers") {
+            if n_arg == 2 {
+                if args[1] == "always" {
+                    self.mode.spec.titles = qrf::ALWAYS;
+                } else {
+                    self.mode.spec.titles = if boolean_value(&args[1]) {
+                        qrf::YES
+                    } else {
+                        qrf::NO
+                    };
+                }
+                self.mode.m_flags |= MFLG_HDR;
+                self.mode.spec.title = MODE_INFO[self.mode.e_mode as usize].hdr;
+            } else {
+                eprintln!("Usage: .headers off|on|always");
+                rc = 1;
+            }
+        } else if c == b'h' && pre("help") {
+            print_help();
+        } else if cmd == "if" {
+            rc = self.dot_cmd_if(conn);
+        } else if c == b'i' && pre("import") {
+            self.fail_if_safe_mode("cannot run .import in safe mode");
+            rc = self.import(conn, &args);
+        } else if c == b'i' && (pre("indices") || pre("indexes")) {
+            rc = self.dot_cmd_indexes(conn, &args);
+        } else if c == b'm' && pre("mode") {
+            rc = self.dot_cmd_mode();
+        } else if c == b'n' && pre("nullvalue") {
+            if n_arg == 2 {
+                self.mode.spec.null = Some(args[1].clone());
+            } else {
+                eprintln!("Usage: .nullvalue STRING");
+                rc = 1;
+            }
+        } else if c == b'o' && n >= 2 && (pre("output") || pre("once")) {
+            rc = self.set_output(cmd, &args);
+        } else if c == b'p' && n >= 3 && pre("print") {
+            let _ = writeln!(self.out, "{}", args[1..].join(" "));
+        } else if c == b'p' && pre("prompt") {
+            if n_arg >= 2 {
+                PROMPTS.with(|x| x.borrow_mut()[0] = Some(args[1].clone()));
+            }
+            if n_arg >= 3 {
+                PROMPTS.with(|x| x.borrow_mut()[1] = Some(args[2].clone()));
+            }
+        } else if c == b'q' && pre("quit") {
+            return 2;
+        } else if c == b'r' && n == 4 && cmd == "read" {
+            rc = self.dot_cmd_read(conn, &args);
+        } else if cmd == "safe" {
+            SAFE_MODE.with(|s| s.set(true));
+            self.safe_mode = true;
+            self.safe_mode_persist = true;
+        } else if c == b's' && pre("schema") {
+            rc = self.dot_cmd_schema(conn, &args);
+        } else if c == b's' && pre("separator") {
+            if !(2..=3).contains(&n_arg) {
+                eprintln!("Usage: .separator COL ?ROW?");
+                rc = 1;
+            }
+            if n_arg >= 2 {
+                self.mode.spec.col_sep = Some(args[1].clone());
+            }
+            if n_arg >= 3 {
+                self.mode.spec.row_sep = Some(args[2].clone());
+            }
+        } else if c == b's' && pre("show") {
+            if n_arg != 1 {
+                eprintln!("Usage: .show");
+                rc = 1;
+            } else {
+                self.show_settings();
+            }
+        } else if c == b't' && n > 1 && pre("tables") {
+            rc = self.dot_cmd_tables(conn, &args);
+        } else if cmd == "testcase" {
+            rc = self.dot_cmd_testcase();
+        } else if c == b'v' && pre("version") {
+            let _ = writeln!(
+                self.out,
+                "SQLite {} {}",
+                graphitesql::TARGET_SQLITE_VERSION,
+                graphitesql::TARGET_SQLITE_SOURCE_ID
+            );
+        } else if c == b'w' && pre("width") {
+            self.mode.spec.widths = args[1..]
+                .iter()
+                .map(|a| integer_value(a).clamp(-qrf::MAX_WIDTH, qrf::MAX_WIDTH) as i16)
+                .collect();
         } else {
             eprintln!(
-                "Error: mode should be one of: ascii box column csv html insert \
-                 json line list markdown qbox quote table tabs tcl"
+                "Error: unknown command or invalid arguments:  \"{cmd}\". Enter \".help\" for help"
             );
+            rc = 1;
         }
+        if self.n_pop_output && !matches!(cmd, "once") {
+            // `.once` takes effect for the next SQL, not this command.
+        }
+        self.safe_mode = self.safe_mode_persist;
+        rc
     }
 
-    /// Apply `.output`/`.once`: redirect subsequent (or the next) SQL output to a
-    /// file. `.output` with no file (or `off`/`stdout`) reverts to stdout. Only
-    /// plain file targets are supported (no `-bom`/`-x`/pipe modes).
-    fn set_output(&mut self, cmd: &str, args: &[String]) {
-        let once = cmd == ".once";
-        // First non-option positional argument is the file target.
+    /// `.mode` (`dotCmdMode`).
+    fn dot_cmd_mode(&mut self) -> i32 {
+        let args = self.dot.args.clone();
+        let n_arg = args.len();
+        let mut i_mode: Option<usize> = None;
+        let mut chng = false;
+        let mut b_all = false;
+        let mut i = 1;
+        macro_rules! need_arg {
+            () => {
+                if i + 1 >= n_arg {
+                    self.dot_cmd_error(Some(i), Some("missing argument"), None);
+                    return 1;
+                }
+            };
+        }
+        while i < n_arg {
+            let raw = args[i].as_str();
+            let z = if raw.starts_with("--") {
+                &raw[1..]
+            } else {
+                raw
+            };
+            let found = if !z.starts_with('-') && i_mode.is_none() {
+                self.mode_find(raw)
+            } else {
+                None
+            };
+            if let Some(e) = found {
+                i_mode = Some(i);
+                self.mode_change(e);
+                if i + 1 < n_arg && !args[i + 1].starts_with('-') {
+                    i += 1;
+                    self.mode.spec.table_name = Some(args[i].clone());
+                }
+                chng = true;
+            } else if option_match(z, "align") {
+                need_arg!();
+                i += 1;
+                let mut n_err = 0;
+                self.mode.spec.aligns = args[i]
+                    .bytes()
+                    .take(0x3fff)
+                    .map(|c| match c {
+                        b'l' | b'L' => qrf::ALIGN_LEFT,
+                        b'c' | b'C' => qrf::ALIGN_CENTER,
+                        b'r' | b'R' => qrf::ALIGN_RIGHT,
+                        _ => {
+                            n_err += 1;
+                            0
+                        }
+                    })
+                    .collect();
+                chng = true;
+                if n_err > 0 {
+                    self.dot_cmd_error(
+                        Some(i),
+                        Some("bad alignment string"),
+                        Some("Should contain only characters L, C, and R."),
+                    );
+                    return 1;
+                }
+            } else if z == "-blob" || z == "-blob-quote" {
+                i += 1;
+                if i >= n_arg {
+                    self.dot_cmd_error(Some(i - 1), Some("missing argument"), None);
+                    return 1;
+                }
+                match pick_str(
+                    &args[i],
+                    &["auto", "text", "sql", "hex", "tcl", "json", "size"],
+                ) {
+                    Ok(k) => self.mode.spec.blob = k as u8,
+                    Err(e) => self.dot_cmd_error(Some(i), Some("unknown blob format"), Some(&e)),
+                }
+                chng = true;
+            } else if option_match(z, "border") {
+                i += 1;
+                if i >= n_arg {
+                    self.dot_cmd_error(Some(i - 1), Some("missing argument"), None);
+                    return 1;
+                }
+                match pick_str(&args[i], &["auto", "off", "on"]) {
+                    Ok(k) => self.mode.spec.border = k as u8,
+                    Err(e) => self.dot_cmd_error(Some(i), Some("unknown border"), Some(&e)),
+                }
+                chng = true;
+            } else if let Ok(k) = pick_str(
+                z,
+                &["-charlimit", "-linelimit", "-titlelimit", "-multiinsert"],
+            ) {
+                need_arg!();
+                i += 1;
+                let w = integer_value(&args[i]);
+                let s = &mut self.mode.spec;
+                match k {
+                    0 => s.char_limit = w.clamp(0, i32::MAX as i64) as i32,
+                    1 => s.line_limit = w.clamp(0, 0x7fff) as i32,
+                    2 => s.title_limit = w.clamp(0, 0x7fff) as i32,
+                    _ => s.multi_insert = w.clamp(0, i32::MAX as i64) as u32,
+                }
+                chng = true;
+            } else if let Ok(k) = pick_str(z, &["-tablename", "-rowsep", "-colsep", "-null"]) {
+                need_arg!();
+                i += 1;
+                let v = Some(args[i].clone());
+                let s = &mut self.mode.spec;
+                match k {
+                    0 => s.table_name = v,
+                    1 => s.row_sep = v,
+                    2 => s.col_sep = v,
+                    _ => s.null = v,
+                }
+                chng = true;
+            } else if option_match(z, "escape") {
+                i += 1;
+                if i >= n_arg {
+                    self.dot_cmd_error(Some(i - 1), Some("missing argument"), None);
+                    return 1;
+                }
+                match pick_str(&args[i], &ESC_NAMES) {
+                    Ok(k) => self.mode.spec.esc = k as u8,
+                    Err(e) => {
+                        self.dot_cmd_error(Some(i), Some("unknown escape type"), Some(&e));
+                        return 1;
+                    }
+                }
+                chng = true;
+            } else if option_match(z, "limits") {
+                i += 1;
+                if i >= n_arg {
+                    self.dot_cmd_error(Some(i - 1), Some("missing argument"), None);
+                    return 1;
+                }
+                if !self.mode_set_limit(Some(&args[i])) {
+                    self.dot_cmd_error(
+                        Some(i),
+                        Some("bad argument"),
+                        Some("Should be \"on\" or \"off\" or \"L,C,T\" where L, C, and T are unsigned integers"),
+                    );
+                    return 1;
+                }
+                chng = true;
+            } else if option_match(z, "list") {
+                let mut s = String::from("available modes:");
+                for m in &MODE_INFO {
+                    s.push(' ');
+                    s.push_str(m.name);
+                }
+                for (t, _) in &self.saved_modes {
+                    s.push(' ');
+                    s.push_str(t);
+                }
+                s.push_str(" batch tty\n");
+                let _ = self.out.write_all(s.as_bytes());
+                chng = true;
+            } else if option_match(z, "once") {
+                if !self.n_pop_mode {
+                    self.mode_stack.push(self.mode.clone());
+                    self.n_pop_mode = true;
+                }
+            } else if option_match(z, "noquote") {
+                self.mode.spec.text = qrf::TEXT_PLAIN;
+                self.mode.spec.blob = qrf::BLOB_AUTO;
+                chng = true;
+            } else if option_match(z, "quote") {
+                const Q: [&str; 12] = [
+                    "off", "on", "sql", "csv", "html", "tcl", "json", "relaxed", "no", "yes", "0",
+                    "1",
+                ];
+                let zq = args.get(i + 1);
+                let mut k = zq.and_then(|q| Q.iter().position(|x| x == q));
+                if let Some(kk) = k {
+                    i += 1;
+                    if kk >= 8 {
+                        k = Some(kk & 1);
+                    }
+                } else if let Some(q) = zq
+                    && !q.starts_with('-')
+                    && (i_mode.is_some() || self.mode_find(q).is_none())
+                {
+                    let e = pick_str(q, &Q[..8]).unwrap_err();
+                    self.dot_cmd_error(Some(i + 1), Some("unknown"), Some(&e));
+                    return 1;
+                } else {
+                    k = Some(1);
+                }
+                let s = &mut self.mode.spec;
+                match k.unwrap_or(1) {
+                    1 => {
+                        s.null = Some(String::from("NULL"));
+                        s.text = qrf::TEXT_SQL;
+                    }
+                    2 => s.text = qrf::TEXT_SQL,
+                    3 => s.text = qrf::TEXT_CSV,
+                    4 => s.text = qrf::TEXT_HTML,
+                    5 => s.text = qrf::TEXT_TCL,
+                    6 => s.text = qrf::TEXT_JSON,
+                    7 => s.text = qrf::TEXT_RELAXED,
+                    _ => s.text = qrf::TEXT_PLAIN,
+                }
+                chng = true;
+            } else if option_match(z, "ifmt") || option_match(z, "fpfmt") {
+                let is_int = option_match(z, "ifmt");
+                need_arg!();
+                i += 1;
+                let a = &args[i];
+                if a.is_empty() || a == "auto" {
+                    if is_int {
+                        self.mode.spec.ifmt = None;
+                    } else {
+                        self.mode.spec.fpfmt = None;
+                    }
+                } else if qrf::ckformat(a) != if is_int { 1 } else { 2 } {
+                    self.dot_cmd_error(
+                        Some(i),
+                        Some(if is_int {
+                            "not a valid integer format"
+                        } else {
+                            "not a valid floating-point format"
+                        }),
+                        None,
+                    );
+                    return 1;
+                } else if is_int {
+                    self.mode.spec.ifmt = Some(a.clone());
+                } else {
+                    self.mode.spec.fpfmt = Some(a.clone());
+                }
+                chng = true;
+            } else if option_match(z, "reset") {
+                let e = self.mode.e_mode;
+                let echo = self.mode.m_flags & MFLG_ECHO;
+                self.mode.reset();
+                self.mode_change(e);
+                self.mode.m_flags = echo;
+                chng = true;
+            } else if option_match(z, "rowcount") {
+                need_arg!();
+                i += 1;
+                self.mode.spec.row_count = if boolean_value(&args[i]) {
+                    qrf::YES
+                } else {
+                    qrf::NO
+                };
+                chng = true;
+            } else if option_match(z, "screenwidth") || option_match(z, "sw") {
+                i += 1;
+                if i >= n_arg {
+                    self.dot_cmd_error(Some(i - 1), Some("missing argument"), None);
+                    return 1;
+                }
+                match args[i].as_str() {
+                    "off" => {
+                        self.mode.auto_screen_width = false;
+                        self.mode.spec.screen_width = 0;
+                    }
+                    "auto" => self.mode.auto_screen_width = true,
+                    a => {
+                        self.mode.auto_screen_width = false;
+                        self.mode.spec.screen_width =
+                            integer_value(a).clamp(0, qrf::MAX_WIDTH) as i32;
+                    }
+                }
+                chng = true;
+            } else if option_match(z, "tag") {
+                need_arg!();
+                i += 1;
+                let tag = args[i].clone();
+                if tag.is_empty() || tag.starts_with('-') {
+                    self.dot_cmd_error(Some(i), Some("invalid mode tag"), None);
+                    return 1;
+                }
+                if self.mode_find(&tag).is_some() {
+                    self.dot_cmd_error(Some(i), Some("mode already exists"), None);
+                    return 1;
+                }
+                if self.saved_modes.len() >= MODE_N_USER {
+                    self.dot_cmd_error(Some(i - 1), Some("cannot add more modes"), None);
+                    return 1;
+                }
+                self.saved_modes.push((tag, self.mode.clone()));
+                chng = true;
+            } else if option_match(z, "textjsonb") {
+                need_arg!();
+                i += 1;
+                self.mode.spec.text_jsonb = if boolean_value(&args[i]) {
+                    qrf::YES
+                } else {
+                    qrf::NO
+                };
+                chng = true;
+            } else if option_match(z, "titles") || option_match(z, "title") {
+                need_arg!();
+                i += 1;
+                let choices = [
+                    "off", "on", "always", "auto", "plain", "sql", "csv", "html", "tcl", "json",
+                ];
+                let k = match pick_str(&args[i], &choices) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        self.dot_cmd_error(Some(i), Some("bad --titles value"), Some(&e));
+                        return 1;
+                    }
+                };
+                self.mode.m_flags &= !MFLG_HDR;
+                let info = &MODE_INFO[self.mode.e_mode as usize];
+                if k <= 2 {
+                    self.mode.spec.titles = qrf::NO + k as u8;
+                } else if k == 3 {
+                    self.mode.spec.title = info.hdr;
+                    self.mode.spec.titles = info.b_hdr;
+                } else {
+                    self.mode.spec.title = (k - 4) as u8 + qrf::TEXT_PLAIN;
+                    if self.mode.spec.titles == qrf::NO {
+                        self.mode.spec.titles = qrf::ALWAYS;
+                    }
+                }
+                chng = true;
+            } else if option_match(z, "widths") || option_match(z, "width") {
+                need_arg!();
+                i += 1;
+                let zw = args[i].as_bytes();
+                let mut widths = Vec::new();
+                let mut p = 0;
+                while p < zw.len() && zw[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                while p < zw.len() {
+                    let neg = zw[p] == b'-' && zw.get(p + 1).is_some_and(u8::is_ascii_digit);
+                    let mut k = neg as usize;
+                    let mut w: i64 = 0;
+                    let mut nd = 0;
+                    while p + k < zw.len() && zw[p + k].is_ascii_digit() {
+                        w = w * 10 + (zw[p + k] - b'0') as i64;
+                        if w > qrf::MAX_WIDTH {
+                            self.dot_cmd_error(
+                                Some(i + 1),
+                                Some("width too big"),
+                                Some(&format!("Maximum column width is {}", qrf::MAX_WIDTH)),
+                            );
+                            return 1;
+                        }
+                        nd += 1;
+                        k += 1;
+                    }
+                    if nd == 0 {
+                        self.dot_cmd_error(
+                            Some(i + 1),
+                            Some("syntax error"),
+                            Some("should be a comma-separated list if integers"),
+                        );
+                        return 1;
+                    }
+                    widths.push(if neg { -w } else { w } as i16);
+                    p += k;
+                    if p < zw.len() && zw[p] == b',' {
+                        p += 1;
+                    }
+                    while p < zw.len() && zw[p].is_ascii_whitespace() {
+                        p += 1;
+                    }
+                }
+                self.mode.spec.widths = widths;
+                chng = true;
+            } else if option_match(z, "wrap") {
+                need_arg!();
+                i += 1;
+                self.mode.spec.wrap =
+                    integer_value(&args[i]).clamp(-qrf::MAX_WIDTH, qrf::MAX_WIDTH) as i32;
+                chng = true;
+            } else if option_match(z, "ww") {
+                self.mode.spec.word_wrap = qrf::YES;
+                chng = true;
+            } else if option_match(z, "wordwrap") {
+                need_arg!();
+                i += 1;
+                self.mode.spec.word_wrap = if boolean_value(&args[i]) {
+                    qrf::YES
+                } else {
+                    qrf::NO
+                };
+                chng = true;
+            } else if option_match(z, "v") || option_match(z, "verbose") {
+                b_all = true;
+            } else if z.starts_with('-') {
+                self.dot_cmd_error(
+                    Some(i),
+                    Some("bad option"),
+                    Some("Use \".help .mode\" for more info"),
+                );
+                return 1;
+            } else {
+                self.dot_cmd_error(
+                    Some(i),
+                    Some(if i_mode.is_some() {
+                        "bad argument"
+                    } else {
+                        "unknown mode"
+                    }),
+                    Some("Use \".help .mode\" for more info"),
+                );
+                return 1;
+            }
+            i += 1;
+        }
+        if !chng || b_all {
+            let d = self.mode_description(b_all);
+            let _ = writeln!(self.out, ".mode {d}");
+        }
+        0
+    }
+
+    /// The text after `.mode ` describing the current settings.
+    fn mode_description(&self, b_all: bool) -> String {
+        let m = &self.mode;
+        let s = &m.spec;
+        let pi = &MODE_INFO[m.e_mode as usize];
+        let mut d = String::new();
+        if self.n_pop_mode {
+            d.push_str("--once ");
+        }
+        d.push_str(pi.name);
+        if b_all || (!s.aligns.is_empty() && pi.cx == 2) {
+            d.push_str(" --align \"");
+            for a in &s.aligns {
+                d.push(b"LLCR"[(*a & 3) as usize] as char);
+            }
+            d.push('"');
+        }
+        if b_all || (s.border == qrf::NO) != (pi.flg & 1 != 0) {
+            d.push_str(if s.border == qrf::NO {
+                " --border off"
+            } else {
+                " --border on"
+            });
+        }
+        if b_all || s.blob != qrf::BLOB_AUTO {
+            const B: [&str; 7] = ["auto", "text", "sql", "hex", "tcl", "json", "size"];
+            d.push_str(" --blob-quote ");
+            d.push_str(B[s.blob as usize % 7]);
+        }
+        let c_string = |z: &str| {
+            let mut v = Vec::new();
+            tcl_string(z.as_bytes(), &mut v);
+            String::from_utf8_lossy(&v).into_owned()
+        };
+        let setting = MODE_STR[pi.csep as usize];
+        if b_all || setting.is_some_and(|z| Some(z) != s.col_sep.as_deref()) {
+            d.push_str(" --colsep ");
+            d.push_str(&c_string(s.col_sep.as_deref().unwrap_or("")));
+        }
+        if b_all || s.esc != qrf::ESC_AUTO {
+            d.push_str(" --escape ");
+            d.push_str(ESC_NAMES[s.esc as usize % 4]);
+        }
+        if b_all || s.fpfmt.is_some() {
+            d.push_str(" --fpfmt ");
+            d.push_str(s.fpfmt.as_deref().unwrap_or("auto"));
+        }
+        if b_all || s.ifmt.is_some() {
+            d.push_str(" --ifmt ");
+            d.push_str(s.ifmt.as_deref().unwrap_or("auto"));
+        }
+        if b_all
+            || (s.line_limit > 0 && pi.cx > 0)
+            || s.char_limit > 0
+            || (s.title_limit > 0 && pi.cx > 0)
+        {
+            if s.line_limit == 0 && s.char_limit == 0 && s.title_limit == 0 {
+                d.push_str(" --limits off");
+            } else if s.line_limit == DFLT_LINE_LIMIT
+                && s.char_limit == DFLT_CHAR_LIMIT
+                && s.title_limit == DFLT_TITLE_LIMIT
+            {
+                d.push_str(" --limits on");
+            } else {
+                d.push_str(&format!(
+                    " --limits {},{},{}",
+                    s.line_limit, s.char_limit, s.title_limit
+                ));
+            }
+        }
+        if b_all {
+            d.push_str(&format!(" --multiinsert {}", s.multi_insert));
+        }
+        let setting = MODE_STR[pi.null as usize];
+        if b_all || setting.is_some_and(|z| Some(z) != s.null.as_deref()) {
+            d.push_str(" --null ");
+            d.push_str(&c_string(s.null.as_deref().unwrap_or("")));
+        }
+        if b_all || (pi.text != s.text && (pi.text > 1 || s.text > 1)) {
+            d.push_str(" --quote ");
+            d.push_str(QUOTE_NAMES[s.text as usize % 8]);
+        }
+        if b_all || ((s.row_count == qrf::YES) != (pi.flg & 4 != 0)) {
+            d.push_str(if s.row_count == qrf::YES {
+                " --rowcount on"
+            } else {
+                " --rowcount off"
+            });
+        }
+        let setting = MODE_STR[pi.rsep as usize];
+        if b_all || setting.is_some_and(|z| Some(z) != s.row_sep.as_deref()) {
+            d.push_str(" --rowsep ");
+            d.push_str(&c_string(s.row_sep.as_deref().unwrap_or("")));
+        }
+        if b_all || (pi.cx != 0 && (s.screen_width > 0 || m.auto_screen_width)) {
+            if m.auto_screen_width {
+                d.push_str(" --sw auto");
+            } else {
+                d.push_str(&format!(" --sw {}", s.screen_width));
+            }
+        }
+        if b_all || m.e_mode == MODE_INSERT {
+            d.push_str(" --tablename ");
+            d.push_str(&c_string(s.table_name.as_deref().unwrap_or("")));
+        }
+        if b_all || s.text_jsonb != 0 {
+            d.push_str(if s.text_jsonb == qrf::YES {
+                " --textjsonb on"
+            } else {
+                " --textjsonb off"
+            });
+        }
+        let k = self.mode_title_dsply(b_all);
+        match k {
+            1 => d.push_str(" --titles off"),
+            2 => d.push_str(" --titles on"),
+            3 => d.push_str(" --titles always"),
+            4 | 5 => {
+                const T: [&str; 6] = ["plain", "sql", "csv", "html", "tcl", "json"];
+                d.push_str(" --titles ");
+                d.push_str(T[(s.title as usize).saturating_sub(1) % 6]);
+                if k == 5 {
+                    d.push_str(" --titles always");
+                }
+            }
+            _ => {}
+        }
+        if !s.widths.is_empty() && (b_all || pi.cx == 2) {
+            let w: Vec<String> = s.widths.iter().map(|w| w.to_string()).collect();
+            d.push_str(" --widths ");
+            d.push_str(&w.join(","));
+        } else if b_all {
+            d.push_str(" --widths \"\"");
+        }
+        if b_all || (pi.cx > 0 && s.word_wrap != 0) {
+            if b_all {
+                d.push_str(if s.word_wrap == qrf::YES {
+                    " --wordwrap on"
+                } else {
+                    " --wordwrap off"
+                });
+            }
+            if s.wrap != 0 {
+                d.push_str(&format!(" --wrap {}", s.wrap));
+            }
+            if !b_all {
+                d.push_str(" --ww");
+            }
+        }
+        d
+    }
+
+    /// `modeTitleDsply`.
+    fn mode_title_dsply(&self, b_all: bool) -> u32 {
+        let pi = &MODE_INFO[self.mode.e_mode as usize];
+        let mut bt = self.mode.spec.titles;
+        let mut et = self.mode.spec.title;
+        let bh = pi.b_hdr;
+        let eh = pi.hdr;
+        let mut v: u64 = 0x0133_0133_1122_0102;
+        if bh == 0 {
+            return 0;
+        }
+        if et == 0 {
+            et = eh;
+        }
+        if bt == 0 {
+            bt = bh;
+        }
+        if et != eh {
+            v >>= 32;
+        }
+        if bt != bh {
+            v >>= 16;
+        }
+        if bt < 2 {
+            v >>= 8;
+        }
+        if !b_all {
+            v >>= 4;
+        }
+        let mut v = (v & 3) as u32;
+        if self.mode.spec.titles == qrf::ALWAYS {
+            if v == 3 {
+                v = 5;
+            }
+            if v == 2 {
+                v = 3;
+            }
+        } else if v == 3 {
+            v = 4;
+        }
+        v
+    }
+
+    /// `.output` / `.once`.
+    fn set_output(&mut self, cmd: &str, args: &[String]) -> i32 {
+        let once = cmd.starts_with("on");
+        self.fail_if_safe_mode(&format!("cannot run .{cmd} in safe mode"));
         let target = args[1..].iter().find(|a| !a.starts_with('-'));
+        self.pop_output();
         match target.map(String::as_str) {
             None | Some("stdout") => {
+                if once {
+                    eprintln!("Usage: .once FILE");
+                    return 1;
+                }
                 self.out = Sink::Stdout;
-                self.out_name = String::from("stdout");
-                self.once = false;
+                self.out_name.clear();
             }
             Some("off") => {
-                // `.output off` discards output.
-                match File::create("/dev/null") {
-                    Ok(f) => self.out = Sink::File(f),
-                    Err(_) => self.out = Sink::Stdout,
+                if let Ok(f) = File::create("/dev/null") {
+                    self.out = Sink::File(f);
                 }
-                self.out_name = String::from("stdout");
-                self.once = false;
+                self.out_name = String::from("off");
             }
             Some(file) => match File::create(file) {
                 Ok(f) => {
                     self.out = Sink::File(f);
                     self.out_name = file.to_string();
-                    self.once = once;
+                    self.n_pop_output = once;
                 }
-                Err(e) => {
-                    eprintln!("Error: cannot open \"{file}\": {e}");
+                Err(_) => {
+                    eprintln!("Error: cannot write to \"{file}\"");
                     self.out = Sink::Stdout;
-                    self.out_name = String::from("stdout");
-                    self.once = false;
+                    self.out_name.clear();
+                    return 1;
                 }
             },
         }
+        0
     }
 
-    /// Print the current shell settings, matching SQLite's `.show`. Output goes
-    /// to the current sink (so a `.output` redirect captures it). Settings
-    /// graphite does not model (`eqp`/`explain`/`stats`/`width`) are shown at
-    /// SQLite's defaults.
+    /// `.show`.
     fn show_settings(&mut self) {
-        // The column-family modes append the column wrap options to the name.
-        let modestr = match self.mode_name.as_str() {
-            m @ ("column" | "markdown" | "box" | "table") => {
-                format!("{m} --wrap 60 --wordwrap off --noquote")
-            }
-            m => m.to_string(),
-        };
-        // Quote a separator/NULL value exactly as SQLite does (`output_c_string`).
-        let q = |s: &str| {
+        let m = &self.mode;
+        let s = &m.spec;
+        let azbool = ["off", "on"];
+        let c_string = |z: &str| {
             let mut v = Vec::new();
-            tcl_string(s.as_bytes(), &mut v);
+            tcl_string(z.as_bytes(), &mut v);
             String::from_utf8_lossy(&v).into_owned()
         };
-        let onoff = |b: bool| if b { "on" } else { "off" };
-        let lines = [
-            format!("{:>12}: {}", "echo", onoff(self.echo)),
-            format!("{:>12}: {}", "eqp", "off"),
-            format!("{:>12}: {}", "explain", "auto"),
-            format!("{:>12}: {}", "headers", onoff(self.headers)),
-            format!("{:>12}: {}", "mode", modestr),
-            format!("{:>12}: {}", "nullvalue", q(&self.null_value)),
-            format!("{:>12}: {}", "output", self.out_name),
-            format!("{:>12}: {}", "colseparator", q(&self.col_sep)),
-            format!("{:>12}: {}", "rowseparator", q(&self.row_sep)),
-            format!("{:>12}: {}", "stats", "off"),
-            format!("{:>12}: {}", "width", ""),
-            format!("{:>12}: {}", "filename", self.filename),
-        ];
         let mut buf = String::new();
-        for l in &lines {
-            buf.push_str(l);
-            buf.push('\n');
+        let mut line = |k: &str, v: &str| {
+            buf.push_str(&format!("{k:>12.12}: {v}\n"));
+        };
+        line("echo", azbool[(m.m_flags & MFLG_ECHO != 0) as usize]);
+        line("eqp", "off");
+        line("explain", if m.auto_explain { "auto" } else { "off" });
+        line(
+            "headers",
+            if s.titles == qrf::ALWAYS {
+                "always"
+            } else {
+                azbool[(s.titles == qrf::YES) as usize]
+            },
+        );
+        line("mode", MODE_INFO[m.e_mode as usize].name);
+        line("nullvalue", &c_string(s.null.as_deref().unwrap_or("")));
+        line(
+            "output",
+            if self.out_name.is_empty() {
+                "stdout"
+            } else {
+                &self.out_name
+            },
+        );
+        line(
+            "colseparator",
+            &c_string(s.col_sep.as_deref().unwrap_or("")),
+        );
+        line(
+            "rowseparator",
+            &c_string(s.row_sep.as_deref().unwrap_or("")),
+        );
+        line("stats", "off");
+        let mut w = String::new();
+        for x in &s.widths {
+            w.push_str(&format!("{x} "));
         }
+        line("width", &w);
+        line("filename", &self.filename);
         let _ = self.out.write_all(buf.as_bytes());
     }
 
-    /// Implement `.import FILE TABLE`: read `FILE` field-by-field using the CSV
+    /// Run a name-listing query in `split` mode (`.tables`, `.indexes`).
+    fn run_split(&mut self, conn: &Connection, sql: &str) {
+        let saved = self.mode.clone();
+        self.mode_change(MODE_SPLIT);
+        if let Ok(r) = conn.query(sql) {
+            self.emit_result(conn, sql, &r);
+        }
+        self.mode = saved;
+    }
+
+    /// `.tables ?PATTERN?`.
+    fn dot_cmd_tables(&mut self, conn: &Connection, args: &[String]) -> i32 {
+        let mut sql = String::new();
+        let dbs: Vec<String> = conn
+            .query("PRAGMA database_list")
+            .map(|r| {
+                r.rows
+                    .iter()
+                    .filter_map(|row| match row.get(1) {
+                        Some(Value::Text(t)) => Some(t.as_str().to_string()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|_| vec![String::from("main")]);
+        for db in &dbs {
+            if !sql.is_empty() {
+                sql.push_str(" UNION ALL ");
+            }
+            if db.eq_ignore_ascii_case("main") {
+                sql.push_str("SELECT name FROM ");
+            } else {
+                sql.push_str(&format!(
+                    "SELECT '{}'||'.'||name FROM ",
+                    db.replace('\'', "''")
+                ));
+            }
+            sql.push_str(&format!(
+                "\"{}\".sqlite_schema WHERE type IN ('table','view')   AND name NOT LIKE 'sqlite__%' ESCAPE '_'",
+                db.replace('"', "\"\"")
+            ));
+            if let Some(p) = args.get(1) {
+                sql.push_str(&format!(" AND name LIKE '{}'", p.replace('\'', "''")));
+            }
+        }
+        sql.push_str(" ORDER BY 1");
+        self.run_split(conn, &sql);
+        0
+    }
+
+    /// `.indexes ?PATTERN?` (with `--all`, `--sys`, `--expr`).
+    fn dot_cmd_indexes(&mut self, conn: &Connection, args: &[String]) -> i32 {
+        let mut all = false;
+        let mut sys = false;
+        let mut expr = false;
+        let mut debug = false;
+        let mut pattern: Option<&str> = None;
+        for (i, a) in args.iter().enumerate().skip(1) {
+            if let Some(z) = a.strip_prefix('-') {
+                let z = z.strip_prefix('-').unwrap_or(z);
+                match z {
+                    "all" | "a" => all = true,
+                    "sys" => {
+                        sys = true;
+                        all = false;
+                    }
+                    "expr" => {
+                        expr = true;
+                        all = false;
+                    }
+                    "debug" => debug = true,
+                    _ => {
+                        self.dot_cmd_error(Some(i), Some("unknown option"), None);
+                        return 1;
+                    }
+                }
+            } else if pattern.is_none() {
+                pattern = Some(a);
+            } else {
+                self.dot_cmd_error(Some(i), Some("unknown argument"), None);
+                return 1;
+            }
+        }
+        let mut sql = String::from(
+            "SELECT if(t.schema='main',i.name,t.schema||'.'||i.name)\nFROM pragma_table_list t, pragma_index_list(t.name,t.schema) i\n",
+        );
+        let mut sep = "WHERE";
+        if expr {
+            all = false;
+            sql.push_str(&format!(
+                "{sep} (EXISTS(SELECT 1 FROM pragma_index_xinfo(i.name) WHERE cid=-2)\n       OR\n       EXISTS(SELECT cid FROM pragma_table_xinfo(t.name) WHERE hidden=2 INTERSECT  SELECT cid FROM pragma_index_info(i.name)))\n"
+            ));
+            sep = "AND";
+        }
+        if sys {
+            sql.push_str(&format!(
+                "{sep} i.name LIKE 'sqlite__autoindex__%' ESCAPE '_'\n"
+            ));
+            sep = "AND";
+        } else if !all {
+            sql.push_str(&format!("{sep} i.name NOT LIKE 'sqlite__%' ESCAPE '_'\n"));
+            sep = "AND";
+        }
+        if let Some(p) = pattern {
+            sql.push_str(&format!(
+                "{sep} i.name LIKE '%{}%'\n",
+                p.replace('\'', "''")
+            ));
+        }
+        sql.push_str("ORDER BY 1");
+        if debug {
+            println!("{sql};");
+        } else {
+            // The engine's `pragma_index_list(T,'temp')` errors when no temp
+            // schema exists yet (SQLite's is always present), so only join the
+            // schemas that are actually attached.
+            let exec_sql = sql.replacen(
+                "FROM pragma_table_list t,",
+                "FROM (SELECT * FROM pragma_table_list WHERE schema IN (SELECT name FROM pragma_database_list)) t,",
+                1,
+            );
+            self.run_split(conn, &exec_sql);
+        }
+        0
+    }
+
+    /// `.schema ?--indent? ?--nosys? ?PATTERN?`.
+    fn dot_cmd_schema(&mut self, conn: &Connection, args: &[String]) -> i32 {
+        let mut name: Option<&str> = None;
+        let mut nosys = false;
+        let mut debug = false;
+        for a in &args[1..] {
+            if option_match(a, "indent") {
+                // `--indent` reformatting is not modelled; output is unindented.
+            } else if option_match(a, "debug") {
+                debug = true;
+            } else if option_match(a, "nosys") {
+                nosys = true;
+            } else if a.starts_with('-') {
+                eprintln!("Unknown option: \"{a}\"");
+                return 1;
+            } else if name.is_none() {
+                name = Some(a);
+            } else {
+                eprintln!("Usage: .schema ?--indent? ?--nosys? ?LIKE-PATTERN?");
+                return 1;
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(z) = name {
+            let lz = z.to_ascii_lowercase();
+            let is_schema = matches!(
+                lz.as_str(),
+                "sqlite_master" | "sqlite_schema" | "sqlite_temp_master" | "sqlite_temp_schema"
+            );
+            if is_schema {
+                let temp = if lz.starts_with("sqlite_t") {
+                    "temp."
+                } else {
+                    ""
+                };
+                out.extend_from_slice(
+                    format!(
+                        "CREATE TABLE {temp}sqlite_schema (\n  type text,\n  name text,\n  tbl_name text,\n  rootpage integer,\n  sql text\n);\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+        let mut sql = String::from(
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL",
+        );
+        if let Some(z) = name {
+            let col = if z.contains('.') {
+                "lower('main.'||tbl_name)"
+            } else {
+                "lower(tbl_name)"
+            };
+            let glob = z.contains(['*', '?', '[']);
+            let q = z.replace('\'', "''");
+            if glob {
+                sql.push_str(&format!(" AND {col} GLOB '{q}'"));
+            } else {
+                sql.push_str(&format!(" AND {col} LIKE '{q}' ESCAPE '\\'"));
+            }
+        }
+        if nosys {
+            sql.push_str(" AND name NOT LIKE 'sqlite__%' ESCAPE '_'");
+        }
+        sql.push_str(" ORDER BY rowid");
+        if debug {
+            // The statement the C shell would run (its `shell_*` helper
+            // functions are applied in Rust here).
+            let mut dbg = String::from("SELECT shell_complete_sql(sql,1) FROM");
+            let mut div = "(";
+            let mut i_schema = 0;
+            for db in database_names(conn) {
+                i_schema += 1;
+                dbg.push_str(div);
+                div = " UNION ALL ";
+                if db.eq_ignore_ascii_case("main") {
+                    dbg.push_str("SELECT shell_format_schema(shell_add_schema(sql,NULL,name),0)");
+                } else {
+                    dbg.push_str(&format!(
+                        "SELECT shell_format_schema(shell_add_schema(sql,'{}',name),0)",
+                        db.replace('\'', "''")
+                    ));
+                }
+                i_schema += 1;
+                dbg.push_str(&format!(
+                    " AS sql, type, tbl_name, name, rowid, {i_schema} AS snum, '{}' as sname FROM \"{}\".sqlite_schema",
+                    db.replace('\'', "''"),
+                    db.replace('"', "\"\"")
+                ));
+            }
+            if name.is_some() {
+                dbg.push_str(" UNION ALL SELECT shell_module_schema(name), 'table', name, name, name, 9e+99, 'main' FROM pragma_module_list");
+            }
+            dbg.push_str(") WHERE ");
+            if let Some(z) = name {
+                if z.contains('.') {
+                    dbg.push_str("lower(format('%%s.%%s',sname,tbl_name))");
+                } else {
+                    dbg.push_str("lower(tbl_name)");
+                }
+                let q = z.replace('\'', "''");
+                if z.contains(['*', '?', '[']) {
+                    dbg.push_str(&format!(" GLOB '{q}' AND "));
+                } else {
+                    dbg.push_str(&format!(" LIKE '{q}' ESCAPE '\\' AND "));
+                }
+            }
+            if nosys {
+                dbg.push_str(" name NOT LIKE 'sqlite__%' ESCAPE '_' AND ");
+            }
+            dbg.push_str("sql IS NOT NULL ORDER BY snum, rowid");
+            let _ = writeln!(self.out, "SQL: {dbg};");
+            return 0;
+        }
+        let r = match conn.query(&sql) {
+            Ok(r) => r,
+            Err(_) => {
+                eprintln!("Error: querying schema information");
+                return 1;
+            }
+        };
+        let mut rows = Vec::new();
+        for row in &r.rows {
+            let ty = text_of(row.first());
+            let nm = text_of(row.get(1));
+            let s = text_of(row.get(3));
+            let _ = ty;
+            let added = add_schema_name(conn, &s, None, &nm);
+            rows.push(vec![Value::Text(complete_sql(&added, 1).into())]);
+        }
+        let mut spec = self.mode.spec.clone();
+        spec.style = qrf::STYLE_LIST;
+        spec.titles = qrf::NO;
+        spec.text = qrf::TEXT_PLAIN;
+        spec.char_limit = 0;
+        spec.row_sep = Some(String::from("\n"));
+        let cols = vec![String::from("sql")];
+        let res = QueryResult {
+            columns: cols,
+            rows,
+        };
+        out.extend_from_slice(&format_result(conn, &spec, &res, 0));
+        let _ = self.out.write_all(&out);
+        0
+    }
+
+    /// `.dump ?OPTIONS? ?LIKE-PATTERN ...?`.
+    fn dot_cmd_dump(&mut self, conn: &mut Connection, args: &[String]) -> i32 {
+        let mut data_only = false;
+        let mut nosys = false;
+        let mut likes: Vec<String> = Vec::new();
+        for (i, a) in args.iter().enumerate().skip(1) {
+            if let Some(z) = a.strip_prefix('-') {
+                let z = z.strip_prefix('-').unwrap_or(z);
+                match z {
+                    "preserve-rowids" => {}
+                    "data-only" => data_only = true,
+                    "nosys" => nosys = true,
+                    _ => {
+                        self.dot_cmd_error(Some(i), Some("unknown option"), None);
+                        return 1;
+                    }
+                }
+            } else {
+                likes.push(a.clone());
+            }
+        }
+        let name_ok = |name: &str| -> bool {
+            likes.is_empty()
+                || likes.iter().any(|p| {
+                    let q = format!(
+                        "SELECT '{}' LIKE '{}' ESCAPE '\\'",
+                        name.replace('\'', "''"),
+                        p.replace('\'', "''")
+                    );
+                    matches!(
+                        conn.query(&q)
+                            .ok()
+                            .and_then(|r| r.rows.first().and_then(|x| x.first().cloned())),
+                        Some(Value::Integer(1))
+                    )
+                })
+        };
+        let mut out: Vec<u8> = Vec::new();
+        if !data_only {
+            out.extend_from_slice(b"PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n");
+        }
+        let schema = conn
+            .query("SELECT name, type, sql, tbl_name FROM sqlite_schema WHERE sql NOT NULL ORDER BY tbl_name='sqlite_sequence', rowid")
+            .map(|r| r.rows)
+            .unwrap_or_default();
+        let mut n_err = 0;
+        let mut writable = false;
+        for row in schema.iter().filter(|r| text_of(r.get(1)) == "table") {
+            let table = text_of(row.first());
+            if !name_ok(&table) {
+                continue;
+            }
+            let sql = complete_sql(&text_of(row.get(2)), 8);
+            if table == "sqlite_sequence" && !nosys {
+                let nonempty = matches!(
+                    conn.query("SELECT count(*) FROM sqlite_sequence").ok().and_then(|r| r.rows.first().and_then(|x| x.first().cloned())),
+                    Some(Value::Integer(n)) if n > 0
+                );
+                if nonempty {
+                    if !writable {
+                        out.extend_from_slice(b"PRAGMA writable_schema=ON;\n");
+                        writable = true;
+                    }
+                    out.extend_from_slice(
+                        b"CREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq);\nDELETE FROM sqlite_sequence;\n",
+                    );
+                }
+            } else if table.starts_with("sqlite_stat") && table.chars().count() == 12 && !nosys {
+                if !data_only {
+                    out.extend_from_slice(b"ANALYZE sqlite_schema;\n");
+                }
+            } else if table.starts_with("sqlite_") {
+                continue;
+            } else if data_only {
+            } else if sql.starts_with("CREATE VIRTUAL TABLE") {
+                if !writable {
+                    out.extend_from_slice(b"PRAGMA writable_schema=ON;\n");
+                    writable = true;
+                }
+                out.extend_from_slice(
+                    format!(
+                        "INSERT INTO sqlite_schema(type,name,tbl_name,rootpage,sql)VALUES('table','{0}','{0}',0,'{1}');\n",
+                        table.replace('\'', "''"),
+                        sql.replace('\'', "''")
+                    )
+                    .as_bytes(),
+                );
+                continue;
+            } else if sql.starts_with("CREATE TABLE '") || sql.starts_with("CREATE TABLE \"") {
+                out.extend_from_slice(
+                    format!("CREATE TABLE IF NOT EXISTS {};\n", &sql[13..]).as_bytes(),
+                );
+            } else {
+                out.extend_from_slice(format!("{sql};\n").as_bytes());
+            }
+            // Table content as INSERT statements via the QRF insert style.
+            let xinfo = format!(
+                "SELECT name FROM pragma_table_xinfo('{}') WHERE hidden NOT IN (1,2,3)",
+                table.replace('\'', "''")
+            );
+            let cols: Vec<String> = match conn.query(&xinfo) {
+                Ok(r) => r.rows.iter().map(|r| text_of(r.first())).collect(),
+                Err(_) => {
+                    n_err += 1;
+                    continue;
+                }
+            };
+            if cols.is_empty() {
+                continue;
+            }
+            let sel = format!(
+                "SELECT {} FROM {}",
+                cols.iter()
+                    .map(|c| quote_ident_auto(c))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                quote_ident_auto(&table)
+            );
+            match conn.query(&sel) {
+                Ok(res) => {
+                    let mut spec = self.mode.spec.clone();
+                    spec.style = qrf::STYLE_INSERT;
+                    spec.table_name = Some(table.clone());
+                    spec.text = qrf::TEXT_SQL;
+                    spec.blob = qrf::BLOB_SQL;
+                    spec.titles = qrf::NO;
+                    spec.char_limit = 0;
+                    spec.text_jsonb = qrf::NO;
+                    spec.ifmt = None;
+                    spec.fpfmt = None;
+                    out.extend_from_slice(&format_result(conn, &spec, &res, 0));
+                }
+                Err(_) => n_err += 1,
+            }
+        }
+        let mut tail: Vec<u8> = Vec::new();
+        if !data_only {
+            let mut rest: Vec<&Vec<Value>> = schema
+                .iter()
+                .filter(|r| matches!(text_of(r.get(1)).as_str(), "index" | "trigger" | "view"))
+                .filter(|r| name_ok(&text_of(r.first())))
+                .collect();
+            // ORDER BY type COLLATE NOCASE DESC (stable within a type).
+            rest.sort_by_key(|r| std::cmp::Reverse(text_of(r.get(1))));
+            for r in rest {
+                let z = complete_sql(&text_of(r.get(2)), 8);
+                tail.extend_from_slice(z.as_bytes());
+                if z.contains("--") {
+                    tail.extend_from_slice(b"\n;\n");
+                } else {
+                    tail.extend_from_slice(b";\n");
+                }
+            }
+        }
+        out.extend_from_slice(&tail);
+        if writable {
+            out.extend_from_slice(b"PRAGMA writable_schema=OFF;\n");
+        }
+        if !data_only {
+            out.extend_from_slice(if n_err > 0 {
+                b";\nROLLBACK; -- due to errors\n" as &[u8]
+            } else {
+                b"COMMIT;\n"
+            });
+        }
+        let _ = self.out.write_all(&out);
+        (n_err > 0) as i32
+    }
+
+    /// `.diskused`: per-object space used, via the `diskused()` extension
+    /// function (not available in this build).
+    fn dot_cmd_diskused(&mut self, _conn: &Connection, _args: &[String]) -> i32 {
+        eprintln!("Error: no such function: diskused");
+        1
+    }
+
+    /// `.read FILE`.
+    fn dot_cmd_read(&mut self, conn: &mut Connection, args: &[String]) -> i32 {
+        if self.m_if != 0 {
+            if args.len() == 2 && is_here_doc(&args[1]) {
+                self.capture_here_doc(&args[1][2..]);
+            }
+            return 0;
+        }
+        if args.len() != 2 {
+            eprintln!("Usage: .read FILE");
+            return 1;
+        }
+        if !is_here_doc(&args[1]) {
+            self.fail_if_safe_mode("cannot run .read in safe mode");
+        }
+        let saved_lineno = self.lineno;
+        let rc = if is_here_doc(&args[1]) {
+            let script = self.capture_here_doc(&args[1][2..]);
+            let r = Box::new(io::Cursor::new(script.into_bytes()));
+            self.process_input(conn, r, "<heredoc>", false)
+        } else {
+            match File::open(&args[1]) {
+                Ok(f) => {
+                    let r = Box::new(BufReader::new(f));
+                    self.process_input(conn, r, &args[1].clone(), false)
+                }
+                Err(_) => {
+                    eprintln!("Error: cannot open \"{}\"", args[1]);
+                    1
+                }
+            }
+        };
+        self.lineno = saved_lineno;
+        rc
+    }
+
+    /// `captureHereDoc`: read lines up to one beginning with `term`.
+    fn capture_here_doc(&mut self, term: &str) -> String {
+        let mut s = String::new();
+        while let Some(line) = self.read_line() {
+            self.lineno += 1;
+            if line.starts_with(term) {
+                break;
+            }
+            s.push_str(&line);
+            s.push('\n');
+        }
+        s
+    }
+
+    /// `.testcase ?--error-prefix TEXT? NAME`.
+    fn dot_cmd_testcase(&mut self) -> i32 {
+        let args = self.dot.args.clone();
+        let mut name: Option<String> = None;
+        let mut i = 1;
+        while i < args.len() {
+            let z = &args[i];
+            let z = if z.starts_with("--") && z.len() > 2 {
+                &z[1..]
+            } else {
+                z
+            };
+            if option_match(z, "error-prefix") {
+                if i + 1 >= args.len() {
+                    self.dot_cmd_error(Some(i), Some("missing argument"), None);
+                    return 1;
+                }
+                i += 1;
+                self.err_prefix = (!args[i].is_empty()).then(|| args[i].clone());
+            } else if name.is_some() {
+                self.dot_cmd_error(Some(i), Some("unknown option"), None);
+                return 1;
+            } else {
+                name = Some(args[i].clone());
+            }
+            i += 1;
+        }
+        self.pop_output();
+        CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+        self.testcase = name.unwrap_or_else(|| {
+            format!(
+                "{}:{}",
+                self.in_file.clone().unwrap_or_default(),
+                self.lineno
+            )
+        });
+        0
+    }
+
+    /// `.check ?OPTIONS? PATTERN`.
+    fn dot_cmd_check(&mut self) -> i32 {
+        let args = self.dot.args.clone();
+        let n_arg = args.len();
+        if self.m_if != 0 {
+            if n_arg > 0 && is_here_doc(&args[n_arg - 1]) {
+                self.capture_here_doc(&args[n_arg - 1][2..]);
+            }
+            return 0;
+        }
+        if self.testcase.is_empty() {
+            self.dot_cmd_error(Some(0), Some("no .testcase is active"), None);
+            return 1;
+        }
+        let i_start = self.lineno;
+        let mut keep = false;
+        let mut b_not = false;
+        let mut e_check = 0usize;
+        let mut pattern = String::new();
+        let mut i_pat = None;
+        for (i, a) in args.iter().enumerate().skip(1) {
+            let z = if a.starts_with("--") && a.len() > 2 {
+                &a[1..]
+            } else {
+                a.as_str()
+            };
+            if z == "-keep" {
+                keep = true;
+            } else if z == "-show" {
+                let cap = CAPTURE.with(|c| c.borrow().clone()).unwrap_or_default();
+                let _ = io::stdout().write_all(&cap);
+                keep = true;
+            } else if let Some(k) = z.strip_prefix('-').and_then(|o| {
+                [
+                    "glob", "exact", "regexp", "any", "nowhere", "allglob", "notglob", "not",
+                ]
+                .iter()
+                .position(|x| *x == o)
+            }) {
+                if k == 7 {
+                    b_not = !b_not;
+                } else if e_check == 0 || e_check == k + 1 {
+                    e_check = k + 1;
+                } else {
+                    self.reset_capture();
+                    self.dot_cmd_error(Some(i), Some("incompatible with prior options"), None);
+                    return 1;
+                }
+            } else {
+                if !pattern.is_empty() {
+                    pattern.push(' ');
+                } else {
+                    i_pat = Some(i);
+                }
+                pattern.push_str(a);
+            }
+        }
+        let test = CAPTURE.with(|c| c.borrow().clone()).unwrap_or_default();
+        let test = String::from_utf8_lossy(&test).into_owned();
+        self.n_test_run += 1;
+        if is_here_doc(&pattern) {
+            let term = pattern[2..].to_string();
+            pattern = self.capture_here_doc(&term);
+        }
+        let trim = |s: &str| {
+            s.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b')
+                .to_string()
+        };
+        let mut is_ok = match e_check {
+            1 | 6 | 7 => {
+                let p = trim(&pattern);
+                let t = test.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+                let glob = if e_check == 6 { p } else { format!("*{p}*") };
+                let ok = testcase_glob(glob.as_bytes(), t.as_bytes());
+                if e_check == 7 { !ok } else { ok }
+            }
+            2 => test == pattern,
+            3 => {
+                match graphitesql::util::regex::regexp_match(pattern.as_bytes(), test.as_bytes()) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.reset_capture();
+                        self.n_test_err += 1;
+                        self.dot_cmd_error(
+                            i_pat,
+                            Some("bad regexp"),
+                            Some(&format!("bad regular expression: {e}")),
+                        );
+                        return 1;
+                    }
+                }
+            }
+            4 => test.contains(&pattern),
+            5 => !test.contains(&pattern),
+            _ => {
+                let p = trim(&pattern);
+                let t = trim(&test);
+                p.len() == t.len()
+                    && p.bytes()
+                        .zip(t.bytes())
+                        .all(|(a, b)| a == b || (is_c_space(a) && is_c_space(b)))
+            }
+        };
+        if b_not {
+            is_ok = !is_ok;
+        }
+        let in_file = self.in_file.clone().unwrap_or_default();
+        if !is_ok {
+            let dl = "\u{256d}\u{2500}";
+            let dr = "\u{2500}\u{256e}";
+            let ul = "\u{2570}\u{2500}";
+            let ur = "\u{2500}\u{256f}";
+            let l14 = "\u{2500}".repeat(14);
+            let l11 = "\u{2500}".repeat(11);
+            let l13 = "\u{2500}".repeat(13);
+            let mut msg = format!(
+                "{in_file}:{i_start}: .check failed for testcase {}\n",
+                self.testcase
+            );
+            if pattern.ends_with('\n') {
+                msg.push_str(&format!(
+                    "{dl}{l11} Expected {l11}{dr}\n{pattern}{ul}{l11} Expected {l11}{ur}\n"
+                ));
+            } else {
+                msg.push_str(&format!("Expected: [{pattern}]\n"));
+            }
+            if test.ends_with('\n') {
+                msg.push_str(&format!(
+                    "{dl}{l13} Got {l14}{dr}\n{test}{ul}{l13} Got {l14}{ur}\n"
+                ));
+            } else {
+                msg.push_str(&format!("Got:      [{test}]\n"));
+            }
+            self.n_test_err += 1;
+            let _ = io::stderr().write_all(msg.as_bytes());
+        } else if self.verbose {
+            let _ = io::stdout().write_all(
+                format!("{in_file}:{i_start}: testcase {} ok\n", self.testcase).as_bytes(),
+            );
+        }
+        if !keep {
+            self.reset_capture();
+            self.testcase.clear();
+        }
+        0
+    }
+
+    /// End output capture (`output_reset`).
+    fn reset_capture(&mut self) {
+        CAPTURE.with(|c| *c.borrow_mut() = None);
+    }
+
+    /// `sqlExprIsTrue`.
+    fn sql_expr_is_true(&self, conn: &Connection, expr: &str) -> bool {
+        match conn.query(&format!("SELECT {expr}")) {
+            Ok(r) => match r.rows.first().and_then(|x| x.first()) {
+                Some(Value::Integer(i)) => *i != 0,
+                Some(Value::Real(f)) => *f != 0.0,
+                Some(Value::Text(t)) => leading_real(t.as_str()) != 0.0,
+                Some(Value::Blob(b)) => leading_real(&String::from_utf8_lossy(b)) != 0.0,
+                _ => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    fn dot_cmd_if(&mut self, conn: &Connection) -> i32 {
+        if self.n_if_level == MX_IF {
+            self.dot_cmd_error(Some(0), None, Some(".if nested too deep"));
+            return 1;
+        }
+        let jj = self.n_if_level;
+        self.n_if_level += 1;
+        let expr = self.dot.orig.get(3..).unwrap_or("").to_string();
+        if self.sql_expr_is_true(conn, &expr) {
+            self.m_if_true |= 1 << jj;
+        } else {
+            self.m_if |= 1 << jj;
+        }
+        self.ln_if[jj] = self.lineno;
+        0
+    }
+
+    fn dot_cmd_elseif(&mut self, conn: &Connection) -> i32 {
+        if self.n_if_level == 0 || self.n_if_level - 1 < self.n_if_at_start {
+            self.dot_cmd_error(Some(0), None, Some(".elseif with no .if"));
+            return 1;
+        }
+        let jj = self.n_if_level - 1;
+        if self.m_else & (1 << jj) != 0 {
+            self.dot_cmd_error(
+                Some(0),
+                None,
+                Some(&format!(
+                    ".elseif follows a .else on line {}",
+                    self.ln_else[jj]
+                )),
+            );
+            self.m_if |= 1 << jj;
+            return 1;
+        }
+        if self.m_if_true & (1 << jj) != 0 {
+            self.m_if |= 1 << jj;
+        } else {
+            let expr = self.dot.orig.get(7..).unwrap_or("").to_string();
+            if self.sql_expr_is_true(conn, &expr) {
+                self.m_if &= !(1 << jj);
+                self.m_if_true |= 1 << jj;
+            } else {
+                self.m_if |= 1 << jj;
+            }
+        }
+        0
+    }
+
+    fn dot_cmd_else(&mut self) -> i32 {
+        if self.n_if_level <= self.n_if_at_start {
+            self.dot_cmd_error(Some(0), None, Some(".else without a .if"));
+            return 1;
+        }
+        let ii = self.n_if_level - 1;
+        if self.m_else & (1 << ii) != 0 {
+            self.dot_cmd_error(
+                Some(0),
+                None,
+                Some(&format!("already saw a .else at line {}", self.ln_else[ii])),
+            );
+            return 1;
+        }
+        if self.m_if_true & (1 << ii) != 0 {
+            self.m_if |= 1 << ii;
+        } else {
+            self.m_if &= !(1 << ii);
+        }
+        self.m_else |= 1 << ii;
+        self.ln_else[ii] = self.lineno;
+        0
+    }
+
+    fn dot_cmd_endif(&mut self) -> i32 {
+        if self.n_if_level <= self.n_if_at_start {
+            self.dot_cmd_error(Some(0), None, Some(".endif without a .if"));
+            return 1;
+        }
+        self.n_if_level -= 1;
+        let l = self.n_if_level;
+        self.m_if &= !(1 << l);
+        self.m_else &= !(1 << l);
+        self.m_if_true &= !(1 << l);
+        0
+    }
     /// reader (respecting the current `.separator`/mode), then insert rows into
     /// `TABLE`, creating it from the first row's field values as column names when
     /// it does not already exist (matching the `sqlite3` shell). Column-count
     /// mismatches emit the same `FILE:LINE: expected N columns…` warnings on
     /// stderr as SQLite.
-    fn import(&mut self, conn: &mut Connection, args: &[String]) {
+    fn import(&mut self, conn: &mut Connection, args: &[String]) -> i32 {
         // Positional args: FILE then TABLE. `--csv`/`--ascii`/`--skip N` alter
         // the separators; we support `--csv` and `--skip`.
         let mut file: Option<&str> = None;
         let mut table: Option<&str> = None;
-        let mut col_sep = self.col_sep.clone();
-        let mut row_sep = self.row_sep.clone();
+        let mut col_sep = self.mode.spec.col_sep.clone().unwrap_or_default();
+        let mut row_sep = self.mode.spec.row_sep.clone().unwrap_or_default();
         let mut skip = 0usize;
         let mut i = 1;
         while i < args.len() {
@@ -1337,17 +3409,8 @@ impl Shell {
                 "ERROR: missing {} argument. Usage:\n.import FILE TABLE",
                 if file.is_none() { "FILE" } else { "TABLE" }
             );
-            return;
+            return 1;
         };
-        // When importing in CSV mode with the default `\r\n` output row
-        // separator, SQLite permanently switches the row separator to `\n` (so
-        // input and output separators need not be maintained separately). Mirror
-        // that persistent mutation before deriving the single-byte reader
-        // separators.
-        if self.mode == Mode::Csv && row_sep == "\r\n" {
-            self.row_sep = String::from("\n");
-            row_sep = String::from("\n");
-        }
         // The reader needs single-byte separators; strip any leading `\r` of a
         // `\r\n` row separator (SQLite also strips a trailing `\r` from each
         // field so CRLF input parses correctly).
@@ -1357,7 +3420,7 @@ impl Shell {
             Ok(d) => d,
             Err(_) => {
                 eprintln!("Error: cannot open \"{file}\"");
-                return;
+                return 1;
             }
         };
         let mut reader = CsvReader::new(&data, col_sep, row_sep);
@@ -1387,7 +3450,7 @@ impl Shell {
             }
             if cols.is_empty() {
                 eprintln!("{file}: empty file");
-                return;
+                return 1;
             }
             let coldefs = cols
                 .iter()
@@ -1397,7 +3460,7 @@ impl Shell {
             let create = format!("CREATE TABLE {}({coldefs})", quote_ident_dq(table));
             if let Err(e) = conn.execute(&create) {
                 eprintln!("{create} failed:\n{e}");
-                return;
+                return 1;
             }
         }
         // Determine the target table's column count.
@@ -1413,7 +3476,7 @@ impl Shell {
             })
             .unwrap_or(0);
         if ncol == 0 {
-            return;
+            return 0;
         }
         let qtable = quote_ident_dq(table);
         loop {
@@ -1497,6 +3560,545 @@ impl Shell {
                 break;
             }
         }
+        0
+    }
+}
+
+/// Classify an engine error the way `runOneSqlLine` presents it: a
+/// prepare-time error is a `Parse error` whose message is followed by the
+/// `shell_error_context` caret block (when the offending token can be
+/// located); a step-time error is a plain `Error`. `sql` is the text from the
+/// failing statement to the end of the input group.
+fn classify_error(sql: &str, e: &graphitesql::Error) -> (String, String) {
+    let msg = raw_error_message(e);
+    if is_prepare_error(e, &msg, sql) {
+        let off = e
+            .parse_offset()
+            .filter(|&o| o <= sql.len())
+            .or_else(|| error_offending_token(&msg).and_then(|t| locate_offending(sql, t)));
+        match off {
+            Some(off) => (
+                String::from("Parse error"),
+                format!("{msg}\n{}", caret_block(sql, off)),
+            ),
+            None => (String::from("Parse error"), msg),
+        }
+    } else {
+        (String::from("Error"), msg)
+    }
+}
+
+/// Render `result` with `spec` through the QRF.
+fn format_result(
+    conn: &Connection,
+    spec: &qrf::Spec,
+    result: &QueryResult,
+    explain: u8,
+) -> Vec<u8> {
+    let jsonb = |b: &[u8]| -> Option<Vec<u8>> {
+        let mut hex = String::with_capacity(b.len() * 2);
+        for c in b {
+            hex.push_str(&format!("{c:02x}"));
+        }
+        match conn.query(&format!("SELECT json(x'{hex}')")) {
+            Ok(r) => match r.rows.first().and_then(|x| x.first()) {
+                Some(Value::Text(t)) => Some(t.as_str().as_bytes().to_vec()),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    };
+    qrf::Qrf::new(spec, &result.columns, explain, Some(&jsonb)).run(&result.rows)
+}
+
+/// The text of an optional value (`""` for NULL/absent).
+fn text_of(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => qrf_text(v),
+    }
+}
+
+/// `sqlite3_value_text` of a value.
+fn qrf_text(v: &Value) -> String {
+    qrf::value_text(v)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
+}
+
+/// Leading integer of `z` (after optional whitespace/sign), if any digits.
+fn leading_int(z: &str) -> Option<i64> {
+    let t = z.trim_start();
+    let (neg, d) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let n = d.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 {
+        return None;
+    }
+    let v: i64 = d[..n].parse().unwrap_or(i64::MAX);
+    Some(if neg { -v } else { v })
+}
+
+/// Leading real number of `z` (SQLite's text→REAL affinity), `0.0` if none.
+fn leading_real(z: &str) -> f64 {
+    let t = z.trim_start();
+    let b = t.as_bytes();
+    let mut i = 0;
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+        i += 1;
+    }
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'-' || b[j] == b'+') {
+            j += 1;
+        }
+        if j < b.len() && b[j].is_ascii_digit() {
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    t[..i].parse().unwrap_or(0.0)
+}
+
+/// `IsSpace`.
+fn is_c_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// `alwaysRun`: dot-commands processed even in a false `.if` leg.
+fn always_run(line: &str) -> bool {
+    for cmd in [".if", ".elseif", ".else", ".endif", ".check", ".read"] {
+        if let Some(rest) = line.strip_prefix(cmd)
+            && rest.bytes().next().is_none_or(is_c_space)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `testcase_glob`: GLOB with `#` matching an optionally signed integer and a
+/// space matching any run of whitespace.
+fn testcase_glob(glob: &[u8], z: &[u8]) -> bool {
+    let at = |s: &[u8], i: usize| s.get(i).copied().unwrap_or(0);
+    let mut g = 0usize;
+    let mut zi = 0usize;
+    loop {
+        let c = at(glob, g);
+        if c == 0 {
+            break;
+        }
+        g += 1;
+        if is_c_space(c) {
+            if !is_c_space(at(z, zi)) {
+                return false;
+            }
+            while is_c_space(at(glob, g)) {
+                g += 1;
+            }
+            while is_c_space(at(z, zi)) {
+                zi += 1;
+            }
+        } else if c == b'*' {
+            let mut c = at(glob, g);
+            g += 1;
+            while c == b'*' || c == b'?' {
+                if c == b'?' {
+                    if at(z, zi) == 0 {
+                        return false;
+                    }
+                    zi += 1;
+                }
+                c = at(glob, g);
+                g += 1;
+            }
+            if c == 0 {
+                return true;
+            }
+            if c == b'[' || c == b'#' || is_c_space(c) {
+                while at(z, zi) != 0 && !testcase_glob(&glob[g - 1..], &z[zi..]) {
+                    zi += 1;
+                }
+                return at(z, zi) != 0;
+            }
+            loop {
+                let mut c2 = at(z, zi);
+                if c2 == 0 {
+                    return false;
+                }
+                zi += 1;
+                while c2 != c {
+                    c2 = at(z, zi);
+                    if c2 == 0 {
+                        return false;
+                    }
+                    zi += 1;
+                }
+                if testcase_glob(&glob[g..], &z[zi..]) {
+                    return true;
+                }
+            }
+        } else if c == b'?' {
+            if at(z, zi) == 0 {
+                return false;
+            }
+            zi += 1;
+        } else if c == b'[' {
+            let mut prior_c = 0u8;
+            let mut seen = false;
+            let mut invert = false;
+            let c = at(z, zi);
+            if c == 0 {
+                return false;
+            }
+            zi += 1;
+            let mut c2 = at(glob, g);
+            g += 1;
+            if c2 == b'^' {
+                invert = true;
+                c2 = at(glob, g);
+                g += 1;
+            }
+            if c2 == b']' {
+                if c == b']' {
+                    seen = true;
+                }
+                c2 = at(glob, g);
+                g += 1;
+            }
+            while c2 != 0 && c2 != b']' {
+                if c2 == b'-' && at(glob, g) != b']' && at(glob, g) != 0 && prior_c > 0 {
+                    c2 = at(glob, g);
+                    g += 1;
+                    if c >= prior_c && c <= c2 {
+                        seen = true;
+                    }
+                    prior_c = 0;
+                } else {
+                    if c == c2 {
+                        seen = true;
+                    }
+                    prior_c = c2;
+                }
+                c2 = at(glob, g);
+                g += 1;
+            }
+            if c2 == 0 || seen == invert {
+                return false;
+            }
+        } else if c == b'#' {
+            if (at(z, zi) == b'-' || at(z, zi) == b'+') && at(z, zi + 1).is_ascii_digit() {
+                zi += 1;
+            }
+            if !at(z, zi).is_ascii_digit() {
+                return false;
+            }
+            zi += 1;
+            while at(z, zi).is_ascii_digit() {
+                zi += 1;
+            }
+        } else {
+            if c != at(z, zi) {
+                return false;
+            }
+            zi += 1;
+        }
+    }
+    while is_c_space(at(z, zi)) {
+        zi += 1;
+    }
+    at(z, zi) == 0
+}
+
+/// `shell_add_schema(SQL, SCHEMA, NAME)`: qualify a `CREATE …` statement with
+/// its schema, truncate to the first statement, complete it with `;`, and for
+/// a view append a `/* name(cols) */` comment.
+fn add_schema_name(conn: &Connection, sql: &str, schema: Option<&str>, name: &str) -> String {
+    const PREFIX: [&str; 6] = [
+        "TABLE",
+        "INDEX",
+        "UNIQUE INDEX",
+        "VIEW",
+        "TRIGGER",
+        "VIRTUAL TABLE",
+    ];
+    let Some(after) = sql.strip_prefix("CREATE ") else {
+        return sql.to_string();
+    };
+    for p in PREFIX {
+        if after.starts_with(p) && after.as_bytes().get(p.len()) == Some(&b' ') {
+            let n = p.len() + 7;
+            let mut out = match schema {
+                Some(s) if needs_quote(s) && !s.eq_ignore_ascii_case("temp") => {
+                    format!(
+                        "{} \"{}\".{}",
+                        &sql[..n],
+                        s.replace('"', "\"\""),
+                        &sql[n + 1..]
+                    )
+                }
+                Some(s) => format!("{} {}.{}", &sql[..n], s, &sql[n + 1..]),
+                None => sql.to_string(),
+            };
+            let (len, complete) = first_statement_len(&out);
+            let _ = complete;
+            out.truncate(len);
+            let base = out.clone();
+            append_completion(&mut out, &base, 1);
+            if p == "VIEW"
+                && let Some(fake) = fake_schema(conn, schema, name)
+            {
+                out.push_str(&format!("\n/* {fake} */"));
+            }
+            return out;
+        }
+    }
+    sql.to_string()
+}
+
+/// `shellFakeSchema`: `name(col,...)` for a view, or `None` if it has no
+/// columns.
+fn fake_schema(conn: &Connection, schema: Option<&str>, name: &str) -> Option<String> {
+    let q = format!(
+        "PRAGMA \"{}\".table_info='{}'",
+        schema.unwrap_or("main").replace('"', "\"\""),
+        name.replace('\'', "''")
+    );
+    let r = conn.query(&q).ok()?;
+    if r.rows.is_empty() {
+        return None;
+    }
+    let mut s = String::new();
+    if let Some(sc) = schema {
+        if needs_quote(sc) && !sc.eq_ignore_ascii_case("temp") {
+            s.push_str(&quote_ident_auto(sc));
+        } else {
+            s.push_str(sc);
+        }
+        s.push('.');
+    }
+    s.push_str(&quote_ident_auto(name));
+    let mut div = '(';
+    for row in &r.rows {
+        s.push(div);
+        div = ',';
+        s.push_str(&quote_ident_auto(&text_of(row.get(1))));
+    }
+    s.push(')');
+    while s.contains("*/") {
+        s = s.replacen("*/", "**", 1);
+    }
+    Some(s)
+}
+
+/// `capable(X)`: whether the named feature is available. `names` holds the
+/// lowercased compile options, module names, and function names.
+fn capable_check(z: &str, names: &std::collections::HashSet<String>) -> bool {
+    let lz = z.to_ascii_lowercase();
+    if lz == "unsafe" && !SAFE_MODE.with(|s| s.get()) {
+        return true;
+    }
+    if lz == "unsafe-testing" {
+        return false;
+    }
+    let (key, invert) = match lz.as_str() {
+        "vtab" => ("omit_virtualtable", true),
+        "fkey" => ("omit_foreign_key", true),
+        "load_ext" => ("omit_load_extension", true),
+        _ => (lz.as_str(), false),
+    };
+    // The only VFS names graphitesql exposes.
+    let res = matches!(key, "unix" | "memdb") || names.contains(key);
+    res != invert
+}
+
+thread_local! {
+    /// `.prompt` overrides (main, continuation).
+    static PROMPTS: RefCell<[Option<String>; 2]> = const { RefCell::new([None, None]) };
+}
+
+thread_local! {
+    static SAFE_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `dualrep(X)`: returns X (the dual representation is unobservable here).
+fn dualrep(v: &Value) -> Value {
+    v.clone()
+}
+
+/// Prompt-expansion inputs (`expand_prompt`'s view of the shell state).
+struct PromptCtx<'a> {
+    filename: &'a str,
+    in_txn: bool,
+    main_prompt: &'a str,
+}
+
+/// `expand_prompt`: expand the `/X` escapes of a prompt string. `prior` is
+/// the pending (incomplete) input for a continuation prompt.
+fn expand_prompt(ctx: &PromptCtx<'_>, prior: Option<&str>, prompt: &str) -> String {
+    let z = prompt.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut m_off: u32 = 0;
+    let mut idx_space: Option<usize> = None;
+    let mut i = 0;
+    let fname = |memory: Option<&str>| -> Option<String> {
+        let f = ctx.filename;
+        if f.is_empty() || f == ":memory:" {
+            memory.map(String::from)
+        } else {
+            Some(f.to_string())
+        }
+    };
+    while i < z.len() {
+        if z[i] != b'/' {
+            if m_off == 0 {
+                out.push(z[i]);
+            }
+            i += 1;
+            continue;
+        }
+        let Some(&c) = z.get(i + 1) else {
+            break;
+        };
+        i += 2;
+        match c {
+            b'/' => {
+                if m_off == 0 {
+                    out.push(b'/');
+                }
+            }
+            b'0'..=b'7' => {
+                let mut v = (c - b'0') as u32;
+                let mut k = 1;
+                while k < 3 && i < z.len() && (b'0'..=b'7').contains(&z[i]) {
+                    v = v * 8 + (z[i] - b'0') as u32;
+                    i += 1;
+                    k += 1;
+                }
+                if m_off == 0 {
+                    out.push(v as u8);
+                }
+            }
+            b'e' => {
+                if m_off == 0 {
+                    out.push(0x1b);
+                }
+            }
+            b'A' | b'V' | b'v' => {
+                if m_off == 0 {
+                    let s = match c {
+                        b'A' => String::from("SQLite"),
+                        b'V' => String::from(graphitesql::TARGET_SQLITE_VERSION),
+                        _ => {
+                            let v = graphitesql::TARGET_SQLITE_VERSION;
+                            v.rfind('.').map_or(v, |p| &v[..p]).to_string()
+                        }
+                    };
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            b':' => m_off ^= 1,
+            b';' => m_off >>= 1,
+            b'x' => m_off = (m_off << 1) | (!ctx.in_txn) as u32,
+            b'r' => m_off = (m_off << 1) | 1,
+            b'm' => m_off = (m_off << 1) | fname(None).is_some() as u32,
+            b'f' | b'F' | b'~' => {
+                if m_off == 0 {
+                    let full = fname(Some("memory")).unwrap_or_default();
+                    let mut zf = full.as_str();
+                    if c == b'f' {
+                        if let Some(p) = zf.rfind('/')
+                            && p + 1 < zf.len()
+                        {
+                            zf = &zf[p + 1..];
+                        }
+                    } else if c == b'~'
+                        && let Ok(home) = std::env::var("HOME")
+                        && home.len() < zf.len()
+                        && zf.starts_with(&home)
+                    {
+                        out.push(b'~');
+                        zf = &zf[home.len()..];
+                    }
+                    out.extend_from_slice(zf.as_bytes());
+                }
+            }
+            b'h' | b'H' => {
+                if m_off == 0 {
+                    let mut h = std::fs::read_to_string("/etc/hostname")
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|_| String::from("?"));
+                    if c == b'h'
+                        && let Some(p) = h.find('.')
+                    {
+                        h.truncate(p);
+                    }
+                    out.extend_from_slice(h.as_bytes());
+                }
+            }
+            b'u' => {
+                if m_off == 0 {
+                    let u = std::env::var("USER")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| std::env::var("LOGNAME").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| String::from("?"));
+                    out.extend_from_slice(u.as_bytes());
+                }
+            }
+            b'C' => {
+                if m_off == 0 {
+                    let mut s = String::new();
+                    append_completion(&mut s, prior.unwrap_or(""), 0x5);
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            b'B' => {
+                if m_off == 0 {
+                    idx_space = Some(out.len());
+                }
+            }
+            b'D' => {}
+            _ => out.extend_from_slice(format!("UNKNOWN(\"/{}\")", c as char).as_bytes()),
+        }
+    }
+    if let Some(idx) = idx_space
+        && prior.is_some_and(|p| !p.is_empty())
+    {
+        let other = expand_prompt(ctx, None, ctx.main_prompt);
+        let w_other = qrf::wcswidth(other.as_bytes());
+        let w_this = qrf::wcswidth(&out);
+        if w_other > w_this {
+            let n = (w_other - w_this) as usize;
+            let tail = out.split_off(idx);
+            out.extend(std::iter::repeat_n(b' ', n));
+            out.extend_from_slice(&tail);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The default prompt strings (`shellPromptAppDef`).
+fn default_prompt(continuation: bool) -> &'static str {
+    let no_color = std::env::var_os("NO_COLOR").is_some();
+    match (continuation, no_color) {
+        (false, true) => "/A-/v /f-> ",
+        (false, false) => "/e[1;32m/A-/v /e[1;/x33/:36/;m/m/e[3m/;/f/;/e[0m-> ",
+        (true, true) => "/B/C-> ",
+        (true, false) => "/B/e[1;/x33/:36/;m/C/e[0m-> ",
     }
 }
 
@@ -1644,463 +4246,6 @@ impl<'a> CsvReader<'a> {
     }
 }
 
-/// Tokenize a `.dot` command line the way SQLite's shell does: split on
-/// whitespace; a single-quoted token is literal until the closing `'`; a
-/// double-quoted token honors backslash escapes (`\n`, `\t`, `\\`, `\"`, …).
-fn tokenize_dot(line: &str) -> Vec<String> {
-    let bytes = line.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let mut tok = Vec::new();
-        let delim = bytes[i];
-        if delim == b'\'' || delim == b'"' {
-            i += 1;
-            while i < bytes.len() && bytes[i] != delim {
-                if delim == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                    tok.push(unescape_byte(bytes[i]));
-                } else {
-                    tok.push(bytes[i]);
-                }
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1; // closing delim
-            }
-        } else {
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-                tok.push(bytes[i]);
-                i += 1;
-            }
-        }
-        out.push(String::from_utf8_lossy(&tok).into_owned());
-    }
-    out
-}
-
-/// Map a backslash-escaped byte inside a double-quoted dot-command token to its
-/// literal value (`\n` → newline, etc.). Unknown escapes pass through.
-fn unescape_byte(c: u8) -> u8 {
-    match c {
-        b'a' => 0x07,
-        b'b' => 0x08,
-        b't' => b'\t',
-        b'n' => b'\n',
-        b'v' => 0x0b,
-        b'f' => 0x0c,
-        b'r' => b'\r',
-        other => other,
-    }
-}
-
-/// Parse a boolean argument the way SQLite's `booleanValue` does: `on`/`yes`/a
-/// non-zero number → true; `off`/`no`/zero → false. Anything else warns and is
-/// treated as false.
-fn boolean_value(s: &str) -> bool {
-    if let Ok(n) = s.parse::<i64>() {
-        return n != 0;
-    }
-    match s.to_ascii_lowercase().as_str() {
-        "on" | "yes" => true,
-        "off" | "no" => false,
-        _ => {
-            eprintln!("ERROR: Not a boolean value: \"{s}\". Assuming \"no\".");
-            false
-        }
-    }
-}
-
-/// Emit the whole database as a stream of SQL text, matching `sqlite3`'s `.dump`:
-/// a `PRAGMA foreign_keys=OFF;` / `BEGIN TRANSACTION;` header, each table's
-/// `CREATE` followed by an `INSERT` per row, then the indexes/triggers/views, and
-/// a closing `COMMIT;`. Internal `sqlite_*` objects and the auto-created
-/// `sqlite_autoindex_*` indexes (which have no backing SQL) are skipped, as in
-/// SQLite.
-fn dump_database(conn: &Connection) {
-    println!("PRAGMA foreign_keys=OFF;");
-    println!("BEGIN TRANSACTION;");
-    // Pass 1: tables, each immediately followed by its data.
-    for obj in conn.schema().objects() {
-        if obj.obj_type != graphitesql::schema::ObjectType::Table {
-            continue;
-        }
-        if obj.name.starts_with("sqlite_") {
-            continue;
-        }
-        let Some(sql) = &obj.sql else { continue };
-        println!("{};", schema_create_line(sql));
-        // `INSERT ... VALUES(...)` targets only the stored columns — a generated
-        // column (`hidden` 2 = virtual, 3 = stored) has no value to write — so
-        // select exactly those, in declared order, rather than `SELECT *`.
-        let xinfo = format!(
-            "SELECT name FROM pragma_table_xinfo('{}') WHERE hidden NOT IN (2,3)",
-            obj.name.replace('\'', "''")
-        );
-        let col_names: Vec<String> = match conn.query(&xinfo) {
-            Ok(r) => r
-                .rows
-                .iter()
-                .filter_map(|row| match row.first() {
-                    Some(Value::Text(s)) => Some(String::from(s.as_str())),
-                    _ => None,
-                })
-                .collect(),
-            Err(_) => continue,
-        };
-        if col_names.is_empty() {
-            continue;
-        }
-        let select_list = col_names
-            .iter()
-            .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sel = format!(
-            "SELECT {select_list} FROM \"{}\"",
-            obj.name.replace('"', "\"\"")
-        );
-        if let Ok(result) = conn.query(&sel) {
-            for row in &result.rows {
-                let mut line = format!("INSERT INTO {} VALUES(", quote_ident_if_needed(&obj.name));
-                for (i, v) in row.iter().enumerate() {
-                    if i > 0 {
-                        line.push(',');
-                    }
-                    dump_value_into(v, &mut line);
-                }
-                line.push_str(");");
-                println!("{line}");
-            }
-        }
-    }
-    // AUTOINCREMENT tables keep a high-water mark in `sqlite_sequence`; SQLite
-    // dumps that table's rows (right after the user tables) so the sequence is
-    // restored on reload. There is no CREATE — it is auto-created on demand.
-    if conn.schema().table("sqlite_sequence").is_some()
-        && let Ok(result) = conn.query("SELECT name, seq FROM sqlite_sequence")
-    {
-        for row in &result.rows {
-            let mut line = String::from("INSERT INTO sqlite_sequence VALUES(");
-            for (i, v) in row.iter().enumerate() {
-                if i > 0 {
-                    line.push(',');
-                }
-                dump_value_into(v, &mut line);
-            }
-            line.push_str(");");
-            println!("{line}");
-        }
-    }
-    // Pass 2: indexes, triggers, and views, after all table data. SQLite emits
-    // them `ORDER BY type COLLATE NOCASE DESC` — i.e. views, then triggers, then
-    // indexes — preserving creation (rowid) order within each type.
-    use graphitesql::schema::ObjectType;
-    let type_rank = |t: ObjectType| match t {
-        ObjectType::View => 0,
-        ObjectType::Trigger => 1,
-        ObjectType::Index => 2,
-        ObjectType::Table => 3,
-    };
-    let mut rest: Vec<_> = conn
-        .schema()
-        .objects()
-        .iter()
-        .filter(|o| !matches!(o.obj_type, ObjectType::Table) && !o.name.starts_with("sqlite_"))
-        .collect();
-    rest.sort_by_key(|o| type_rank(o.obj_type));
-    for obj in rest {
-        if let Some(sql) = &obj.sql {
-            println!("{sql};");
-        }
-    }
-    println!("COMMIT;");
-}
-
-/// Collect the single-column text results of `sql` (a name-listing query).
-fn collect_names(conn: &Connection, sql: &str) -> Vec<String> {
-    match conn.query(sql) {
-        Ok(r) => r
-            .rows
-            .iter()
-            .filter_map(|row| match row.first() {
-                Some(Value::Text(s)) => Some(String::from(s.as_str())),
-                _ => None,
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
-/// Print names in SQLite's `.tables`/`.indexes` columnar layout: sorted (byte
-/// order), laid out column-major into `80/(maxlen+2)` columns each `maxlen` wide,
-/// left-justified, with a two-space gap between columns. Nothing is printed for an
-/// empty list.
-fn print_columnar(mut names: Vec<String>) {
-    if names.is_empty() {
-        return;
-    }
-    names.sort();
-    let maxlen = names.iter().map(String::len).max().unwrap_or(0);
-    let n_col = (80 / (maxlen + 2)).max(1);
-    let n_row = names.len().div_ceil(n_col);
-    for i in 0..n_row {
-        let mut line = String::new();
-        let mut j = i;
-        while j < names.len() {
-            if j >= n_row {
-                line.push_str("  ");
-            }
-            line.push_str(&format!("{:<maxlen$}", names[j]));
-            j += n_row;
-        }
-        println!("{line}");
-    }
-}
-
-/// The comma-separated output column names of a view, for SQLite's `.schema`
-/// `/* view(cols) */` annotation. Empty (so the comment is `/* v() */`) if the
-/// view cannot be introspected.
-fn view_columns(conn: &Connection, name: &str) -> String {
-    conn.query(&format!(
-        "SELECT name FROM pragma_table_info('{}')",
-        name.replace('\'', "''")
-    ))
-    .map(|r| {
-        r.rows
-            .iter()
-            .filter_map(|row| match row.first() {
-                Some(Value::Text(s)) => Some(String::from(s.as_str())),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join(",")
-    })
-    .unwrap_or_default()
-}
-
-/// Rewrite a `CREATE TABLE` statement the way SQLite's shell prints it in
-/// `.schema`/`.dump`: when the table name is quoted (`CREATE TABLE "…"` or
-/// `CREATE TABLE '…'`), it inserts `IF NOT EXISTS` (SQLite's `printSchemaLine`).
-/// Every other statement — a simple-named table, or an index/view/trigger — is
-/// emitted verbatim.
-fn schema_create_line(sql: &str) -> String {
-    let after = sql.strip_prefix("CREATE TABLE ");
-    match after {
-        Some(rest) if rest.starts_with('"') || rest.starts_with('\'') => {
-            format!("CREATE TABLE IF NOT EXISTS {rest}")
-        }
-        _ => sql.to_string(),
-    }
-}
-
-/// Quote an identifier for the `INSERT INTO <name>` line only when SQLite would:
-/// a name that is a plain identifier (letters, digits, `_`, not starting with a
-/// digit) is emitted bare; anything else is `"`-quoted with internal quotes
-/// doubled.
-fn quote_ident_if_needed(name: &str) -> String {
-    let plain = !name.is_empty()
-        && !name.as_bytes()[0].is_ascii_digit()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if plain {
-        name.to_string()
-    } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
-    }
-}
-
-/// Always double-quote an identifier (used where SQLite unconditionally quotes,
-/// e.g. `.import`'s `CREATE TABLE`/`INSERT` targets).
-fn quote_ident_dq(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// Render one value the way `.dump` does (distinct from list mode and from
-/// `quote()`): NULL bare, integers as-is, a real as SQLite's `%!.20g`
-/// (round-trip decimal), text single-quoted with `''` escaping, and a blob as
-/// `X'<lowercase hex>'`.
-fn dump_value_into(v: &Value, out: &mut String) {
-    match v {
-        Value::Null => out.push_str("NULL"),
-        Value::Integer(i) => out.push_str(&i.to_string()),
-        Value::Real(r) if r.is_finite() => out.push_str(&graphitesql::util::fpdecode::format(
-            *r,
-            20,
-            graphitesql::util::fpdecode::XType::Generic,
-            true,
-            false,
-        )),
-        // A non-finite real dumps as SQLite's sentinel literal.
-        Value::Real(r) => out.push_str(if *r < 0.0 { "-9.0e+999" } else { "9.0e+999" }),
-        Value::Text(s) => {
-            out.push('\'');
-            out.push_str(&s.replace('\'', "''"));
-            out.push('\'');
-        }
-        Value::Blob(b) => {
-            out.push_str("X'");
-            for byte in b {
-                out.push_str(&format!("{byte:02x}"));
-            }
-            out.push('\'');
-        }
-    }
-}
-
-/// The finite `%!.20g` round-trip rendering of a real.
-fn real_g(r: f64) -> String {
-    graphitesql::util::fpdecode::format(
-        r,
-        20,
-        graphitesql::util::fpdecode::XType::Generic,
-        true,
-        false,
-    )
-}
-
-/// A real for JSON/insert modes: `%!.20g` when finite, else SQLite's
-/// `±9.0e+999` sentinel.
-fn real_sentinel(r: f64) -> String {
-    if r.is_finite() {
-        real_g(r)
-    } else if r < 0.0 {
-        String::from("-9.0e+999")
-    } else {
-        String::from("9.0e+999")
-    }
-}
-
-/// A real for `quote` mode: `%!.20g` when finite, else `Inf`/`-Inf` (what C's
-/// `%!.20g` renders for an infinity).
-fn real_inf(r: f64) -> String {
-    if r.is_finite() {
-        real_g(r)
-    } else if r < 0.0 {
-        String::from("-Inf")
-    } else {
-        String::from("Inf")
-    }
-}
-
-/// Render a value as an SQL literal for a given real-rendering policy (quote mode
-/// uses `Inf`/`-Inf` for non-finite reals; insert mode uses the `±9.0e+999`
-/// sentinel). NULL → `NULL`, integer → digits, text → `'...'` (quotes doubled),
-/// blob → `X'<hex>'`.
-fn quote_value_with(v: &Value, real: fn(f64) -> String, out: &mut String) {
-    match v {
-        Value::Null => out.push_str("NULL"),
-        Value::Integer(i) => out.push_str(&i.to_string()),
-        Value::Real(r) => out.push_str(&real(*r)),
-        Value::Text(s) => quote_text(s, out),
-        Value::Blob(b) => {
-            out.push_str("X'");
-            for byte in b {
-                out.push_str(&format!("{byte:02x}"));
-            }
-            out.push('\'');
-        }
-    }
-}
-
-/// Render a text string as an SQL string literal (`'...'`, quotes doubled).
-fn quote_text(s: &str, out: &mut String) {
-    out.push('\'');
-    out.push_str(&s.replace('\'', "''"));
-    out.push('\'');
-}
-
-/// The plain display string of a scalar value in tabular modes (column/etc.):
-/// integers/text as-is, reals via the engine's canonical rendering, blobs as
-/// their raw bytes (lossily as text). NULL is handled by the caller.
-fn display_cell(v: &Value) -> String {
-    match v {
-        Value::Null => String::new(),
-        Value::Integer(i) => i.to_string(),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
-        Value::Text(s) => {
-            let b = s.as_bytes();
-            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-            String::from_utf8_lossy(&b[..end]).into_owned()
-        }
-        Value::Blob(b) => {
-            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-            String::from_utf8_lossy(&b[..end]).into_owned()
-        }
-    }
-}
-
-/// Left-justify `s` into `out`, padded with spaces to `width` display
-/// characters. If `s` is already at least `width` chars, no padding is added.
-fn pad_to(s: &str, width: usize, out: &mut Vec<u8>) {
-    out.extend_from_slice(s.as_bytes());
-    let n = s.chars().count();
-    out.extend(std::iter::repeat_n(b' ', width.saturating_sub(n)));
-}
-
-/// Append `bytes` to `out`, applying SQLite's default control-character display
-/// escaping (`SHELL_ESC_ASCII`): a control byte `c ≤ 0x1f` other than tab,
-/// newline, or the `\r` of a `\r\n` is rendered as `^` followed by `c + 0x40`
-/// (so `\x02` → `^B`); a NUL ends the (C-string) value. All other bytes,
-/// including valid UTF-8 and `\x7f`, pass through verbatim.
-fn push_display_escaped(bytes: &[u8], out: &mut Vec<u8>) {
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == 0 {
-            break;
-        }
-        let is_crlf_cr = c == 0x0d && bytes.get(i + 1) == Some(&0x0a);
-        if c <= 0x1f && c != b'\t' && c != b'\n' && !is_crlf_cr {
-            out.push(b'^');
-            out.push(0x40 + c);
-        } else {
-            out.push(c);
-        }
-        i += 1;
-    }
-}
-
-/// Apply [`push_display_escaped`] to `s` and return the result as a `String`
-/// (the escaping only emits ASCII `^X` and passes other bytes through, so the
-/// result stays valid UTF-8). Used by the width-aligned display modes, which
-/// must escape *before* computing column widths.
-fn escape_display_str(s: &str) -> String {
-    let mut out = Vec::new();
-    push_display_escaped(s.as_bytes(), &mut out);
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
-/// Left-justify `s` to `width` display characters, appending to a `String`.
-fn pad_str(s: &str, width: usize, out: &mut String) {
-    out.push_str(s);
-    let n = s.chars().count();
-    for _ in 0..width.saturating_sub(n) {
-        out.push(' ');
-    }
-}
-
-/// Center `s` within `width` display characters (left-biased when the padding
-/// is odd), appending to a `String`. Matches the header justification of
-/// SQLite's `markdown`/`box`/`table` output.
-fn pad_center(s: &str, width: usize, out: &mut String) {
-    let n = s.chars().count();
-    let pad = width.saturating_sub(n);
-    let left = pad / 2;
-    for _ in 0..left {
-        out.push(' ');
-    }
-    out.push_str(s);
-    for _ in 0..pad - left {
-        out.push(' ');
-    }
-}
-
 /// Append `z`'s bytes to `out` as a Tcl/C-quoted string (`"…"`), matching
 /// SQLite's `output_c_string`: `"`/`\` and the `\t\n\r\f` escapes, other control
 /// bytes and lone high bytes as `\ooo` (3-digit octal), and valid UTF-8
@@ -2163,198 +4308,6 @@ fn tcl_string(z: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
-/// Append `s` to `out`, escaping the HTML-special characters SQLite's `html`
-/// mode escapes (`<`, `>`, `&`, `"`, `'`).
-fn html_escape(s: &str, out: &mut String) {
-    for ch in s.chars() {
-        match ch {
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-}
-
-/// The eleven border glyphs of a `box`/`table`-style bordered table.
-#[derive(Clone, Copy)]
-struct BoxChars {
-    tl: char,
-    tm: char,
-    tr: char,
-    ml: char,
-    mm: char,
-    mr: char,
-    bl: char,
-    bm: char,
-    br: char,
-    horiz: char,
-    vert: char,
-}
-
-/// Unicode box-drawing glyphs (`.mode box`).
-const BOX_CHARS: BoxChars = BoxChars {
-    tl: '┌',
-    tm: '┬',
-    tr: '┐',
-    ml: '├',
-    mm: '┼',
-    mr: '┤',
-    bl: '└',
-    bm: '┴',
-    br: '┘',
-    horiz: '─',
-    vert: '│',
-};
-
-/// ASCII-art glyphs (`.mode table`).
-const TABLE_CHARS: BoxChars = BoxChars {
-    tl: '+',
-    tm: '+',
-    tr: '+',
-    ml: '+',
-    mm: '+',
-    mr: '+',
-    bl: '+',
-    bm: '+',
-    br: '+',
-    horiz: '-',
-    vert: '|',
-};
-
-/// Render a value's bytes for a CSV/line/list cell (not the NULL case — the
-/// caller substitutes `.nullvalue`). TEXT/BLOB stop at the first NUL, as the
-/// `sqlite3` CLI's C-string rendering does.
-fn render_text_cell(v: &Value, out: &mut Vec<u8>) {
-    match v {
-        Value::Null => {}
-        Value::Integer(i) => out.extend_from_slice(i.to_string().as_bytes()),
-        Value::Real(r) => {
-            out.extend_from_slice(graphitesql::exec::eval::format_real(*r).as_bytes())
-        }
-        Value::Text(s) => {
-            let b = s.as_bytes();
-            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-            out.extend_from_slice(&b[..end]);
-        }
-        Value::Blob(b) => {
-            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-            out.extend_from_slice(&b[..end]);
-        }
-    }
-}
-
-/// Render a list-mode cell (NULL → the `.nullvalue` string, else `render_text_cell`).
-fn render_list_cell(v: &Value, null_value: &str, out: &mut Vec<u8>) {
-    match v {
-        Value::Null => out.extend_from_slice(null_value.as_bytes()),
-        _ => render_text_cell(v, out),
-    }
-}
-
-/// Append `field`'s CSV encoding to `out`, quoting per SQLite's rule: a field is
-/// `"`-quoted (with internal `"` doubled) if it is empty, contains any byte that
-/// needs quoting (control chars, space, `"`, `'`, or high bytes ≥ 0x80), or
-/// contains the (possibly multi-byte) column separator.
-fn csv_field(field: &[u8], col_sep: &str, out: &mut Vec<u8>) {
-    let needs = field.is_empty()
-        || field.iter().any(|&b| csv_needs_quote(b))
-        || (!col_sep.is_empty() && contains(field, col_sep.as_bytes()));
-    if needs {
-        out.push(b'"');
-        for &b in field {
-            if b == b'"' {
-                out.push(b'"');
-            }
-            out.push(b);
-        }
-        out.push(b'"');
-    } else {
-        out.extend_from_slice(field);
-    }
-}
-
-/// Whether `b` forces CSV quoting, per SQLite's `needCsvQuote[]` table: every
-/// byte `< 0x20`, space, `"`, `'`, and every byte `>= 0x7f`.
-fn csv_needs_quote(b: u8) -> bool {
-    b <= 0x20 || b == b'"' || b == b'\'' || b >= 0x7f
-}
-
-/// Whether `haystack` contains `needle` as a contiguous byte substring.
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
-/// Append a JSON string literal (`"..."`) for `z`'s bytes, matching SQLite's
-/// `output_json_string`: `"`/`\` and the standard `\b\f\n\r\t` escapes, control
-/// bytes `<= 0x1f` and lone high bytes `>= 0x7f` as `\u00xx`. Valid UTF-8
-/// multibyte sequences pass through unescaped.
-fn json_string(z: &[u8], out: &mut Vec<u8>) {
-    out.push(b'"');
-    let mut i = 0;
-    while i < z.len() {
-        let c = z[i];
-        match c {
-            b'"' => {
-                out.extend_from_slice(b"\\\"");
-                i += 1;
-            }
-            b'\\' => {
-                out.extend_from_slice(b"\\\\");
-                i += 1;
-            }
-            0x08 => {
-                out.extend_from_slice(b"\\b");
-                i += 1;
-            }
-            0x0c => {
-                out.extend_from_slice(b"\\f");
-                i += 1;
-            }
-            b'\n' => {
-                out.extend_from_slice(b"\\n");
-                i += 1;
-            }
-            b'\r' => {
-                out.extend_from_slice(b"\\r");
-                i += 1;
-            }
-            b'\t' => {
-                out.extend_from_slice(b"\\t");
-                i += 1;
-            }
-            0x00..=0x1f => {
-                out.extend_from_slice(format!("\\u{c:04x}").as_bytes());
-                i += 1;
-            }
-            0x20..=0x7e => {
-                out.push(c);
-                i += 1;
-            }
-            _ => {
-                // A byte >= 0x7f: if it starts a valid UTF-8 sequence, copy the
-                // whole sequence verbatim; otherwise escape this byte as \u00xx.
-                match utf8_seq_len(z, i) {
-                    Some(len) => {
-                        out.extend_from_slice(&z[i..i + len]);
-                        i += len;
-                    }
-                    None => {
-                        out.extend_from_slice(format!("\\u{c:04x}").as_bytes());
-                        i += 1;
-                    }
-                }
-            }
-        }
-    }
-    out.push(b'"');
-}
-
 /// If a valid UTF-8 multibyte sequence starts at `z[i]`, return its length
 /// (2..=4); otherwise `None`. Used by `json_string` to pass real text through
 /// unescaped while escaping stray high bytes (e.g. from blobs).
@@ -2379,32 +4332,6 @@ fn utf8_seq_len(z: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// Render a value for JSON mode: NULL → `null`, integer → digits, real →
-/// `%!.20g` (`±9.0e+999` for infinities), text/blob → JSON string.
-fn json_value(v: &Value, out: &mut Vec<u8>) {
-    match v {
-        Value::Null => out.extend_from_slice(b"null"),
-        Value::Integer(i) => out.extend_from_slice(i.to_string().as_bytes()),
-        Value::Real(r) => out.extend_from_slice(real_sentinel(*r).as_bytes()),
-        Value::Text(s) => json_string(s.as_bytes(), out),
-        Value::Blob(b) => json_string(b, out),
-    }
-}
-
-/// Recursively render the children of `parent` in an EXPLAIN QUERY PLAN tree.
-fn render_eqp(out: &mut dyn Write, nodes: &[(i64, i64, String)], parent: i64, prefix: &str) {
-    let children: Vec<&(i64, i64, String)> =
-        nodes.iter().filter(|(_, p, _)| *p == parent).collect();
-    let last_i = children.len().wrapping_sub(1);
-    for (i, (id, _, detail)) in children.iter().enumerate() {
-        let last = i == last_i;
-        let connector = if last { "`--" } else { "|--" };
-        let _ = writeln!(out, "{prefix}{connector}{detail}");
-        let child_prefix = format!("{prefix}{}", if last { "   " } else { "|  " });
-        render_eqp(out, nodes, *id, &child_prefix);
-    }
-}
-
 /// Whether a statement produces a result set worth printing.
 fn returns_rows(sql: &str) -> bool {
     let word = sql
@@ -2417,18 +4344,6 @@ fn returns_rows(sql: &str) -> bool {
         word.as_str(),
         "SELECT" | "PRAGMA" | "WITH" | "VALUES" | "EXPLAIN"
     )
-}
-
-/// Whether `sql` is an `EXPLAIN QUERY PLAN …` statement (rendered as a tree).
-fn is_explain_query_plan(sql: &str) -> bool {
-    let mut words = sql.split_whitespace();
-    words
-        .next()
-        .is_some_and(|w| w.eq_ignore_ascii_case("explain"))
-        && words
-            .next()
-            .is_some_and(|w| w.eq_ignore_ascii_case("query"))
-        && words.next().is_some_and(|w| w.eq_ignore_ascii_case("plan"))
 }
 
 /// Whether `sql` is a data-modification statement (INSERT/UPDATE/DELETE/REPLACE,
@@ -2846,64 +4761,6 @@ fn caret_block(src: &str, off: usize) -> String {
     format!("  {shown}\n{caret}")
 }
 
-fn render_cli_error(sql: &str, e: &graphitesql::Error) -> String {
-    let msg = raw_error_message(e);
-    if is_prepare_error(e, &msg, sql) {
-        // Prefer the parser's exact byte offset (a syntax error carries it, like
-        // `sqlite3_error_offset`) so the caret is right even for a repeated token
-        // (`===`); fall back to locating the message's token by text for errors
-        // without an offset (resolution errors, etc.).
-        let off = e
-            .parse_offset()
-            .filter(|&o| o <= sql.len())
-            .or_else(|| error_offending_token(&msg).and_then(|t| locate_offending(sql, t)));
-        if let Some(off) = off {
-            return format!("Error: in prepare, {msg}\n{}", caret_block(sql, off));
-        }
-        return format!("Error: in prepare, {msg}");
-    }
-    // Step-time: append the extended result code unless it is SQLITE_ERROR (1).
-    let code = e.code();
-    if code != 1 {
-        format!("Error: stepping, {msg} ({code})")
-    } else {
-        format!("Error: stepping, {msg}")
-    }
-}
-
-/// Render an error the way the SQLite CLI does when running a *script* (piped stdin,
-/// `.read`, or interactive): `Parse error near line N: <msg>` — with the offending
-/// statement (whitespace-collapsed) and a `^--- error here` caret when the message
-/// names a locatable token — for a prepare-time error, or `Runtime error near line
-/// N: <msg>[ (<code>)]` for a step-time error. `line` is the 1-based input line the
-/// failing statement begins on. This is the script analogue of [`render_cli_error`]
-/// (which uses the one-shot `-arg` wording).
-fn render_script_error(sql: &str, e: &graphitesql::Error, line: usize) -> String {
-    let msg = raw_error_message(e);
-    if is_prepare_error(e, &msg, sql) {
-        // `caret_block` maps whitespace to spaces in place (length-preserving), so
-        // the parser's byte offset stays valid even for a multi-line statement;
-        // fall back to text-locating the token for errors that carry no offset.
-        let off = e
-            .parse_offset()
-            .filter(|&o| o <= sql.len())
-            .or_else(|| error_offending_token(&msg).and_then(|t| locate_offending(sql, t)));
-        if let Some(off) = off {
-            return format!(
-                "Parse error near line {line}: {msg}\n{}",
-                caret_block(sql, off)
-            );
-        }
-        return format!("Parse error near line {line}: {msg}");
-    }
-    let code = e.code();
-    if code != 1 {
-        format!("Runtime error near line {line}: {msg} ({code})")
-    } else {
-        format!("Runtime error near line {line}: {msg}")
-    }
-}
-
 fn is_pragma_setter(sql: &str) -> bool {
     let rest = sql.trim_start();
     let mut words = rest.split(|c: char| !c.is_ascii_alphabetic());
@@ -3120,104 +4977,4 @@ fn split_statements(sql: &str) -> Vec<String> {
         out.push(cur);
     }
     out
-}
-
-/// Whether the accumulated line-reader `buffer` ends with a *complete* statement:
-/// a `;` terminator that is not inside a `BEGIN … END` trigger body or `CASE …
-/// END` block. The interactive/piped line reader uses this to decide when to hand
-/// the buffer to the engine, so a multi-line `CREATE TRIGGER … BEGIN INSERT …;
-/// … END;` is not cut at the first `;` in its body (which produced an
-/// `incomplete input` error when loading a schema via `graphitesql db < file`).
-///
-/// Mirrors the block-nesting rules of `split_statements` — they must stay in
-/// sync: a *leading* `BEGIN`/`END` is a transaction statement (depth unchanged),
-/// only a mid-statement `BEGIN`/`CASE` opens a block.
-fn input_is_complete(buffer: &str) -> bool {
-    if !buffer.trim_end().ends_with(';') {
-        return false;
-    }
-    let mut in_str = false;
-    let mut depth: u32 = 0;
-    // Real (non-comment, non-whitespace) content in the current statement before
-    // the current word — decides whether a `BEGIN` opens a trigger body. Reset at
-    // each depth-0 `;`. Comments are skipped so a `-- note` before a transaction
-    // `BEGIN` (or a `'`/`;` inside that comment) does not mislead the classifier.
-    let mut has_content = false;
-    let mut word = String::new();
-    let mut chars = buffer.chars().peekable();
-    let classify = |word: &mut String, has_content: bool, depth: &mut u32| {
-        match word.to_ascii_uppercase().as_str() {
-            "BEGIN" => {
-                if has_content {
-                    *depth += 1;
-                }
-            }
-            "CASE" => *depth += 1,
-            "END" => *depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        word.clear();
-    };
-    while let Some(c) = chars.next() {
-        if in_str {
-            if c == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
-                } else {
-                    in_str = false;
-                }
-            }
-            continue;
-        }
-        // Skip `--` line and `/* */` block comments (no tokens inside them).
-        if c == '-' && chars.peek() == Some(&'-') {
-            if !word.is_empty() {
-                classify(&mut word, has_content, &mut depth);
-                has_content = true;
-            }
-            for n in chars.by_ref() {
-                if n == '\n' {
-                    break;
-                }
-            }
-            continue;
-        }
-        if c == '/' && chars.peek() == Some(&'*') {
-            if !word.is_empty() {
-                classify(&mut word, has_content, &mut depth);
-                has_content = true;
-            }
-            chars.next(); // the `*`
-            while let Some(cc) = chars.next() {
-                if cc == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
-                    break;
-                }
-            }
-            continue;
-        }
-        if c.is_alphabetic() || c == '_' {
-            word.push(c);
-            continue;
-        }
-        if !word.is_empty() {
-            classify(&mut word, has_content, &mut depth);
-            has_content = true;
-        }
-        match c {
-            '\'' => {
-                in_str = true;
-                has_content = true;
-            }
-            ';' if depth == 0 => has_content = false,
-            c if c.is_whitespace() => {}
-            _ => has_content = true,
-        }
-    }
-    if !word.is_empty() {
-        classify(&mut word, has_content, &mut depth);
-    }
-    // The buffer ends with `;` (checked above); it terminates a statement only
-    // when no trigger/CASE block is still open.
-    depth == 0
 }

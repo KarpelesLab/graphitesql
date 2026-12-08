@@ -63,7 +63,10 @@ fn matches_sqlite_cli() {
         let err = String::from_utf8_lossy(&out.stderr);
         let line = err.lines().next().unwrap_or("");
         // Normalize the CLI's wrapper prefixes / library message prefix.
-        line.trim_start_matches("Error: in prepare, ")
+        line.rsplit(" command line argument: ")
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches("Error: in prepare, ")
             .trim_start_matches("Error: ")
             .trim_start_matches("error: ")
             .to_string()

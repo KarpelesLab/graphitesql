@@ -68,6 +68,7 @@ fn sqlite_error_text(sql: &str) -> Option<String> {
     if err.is_empty() {
         return None;
     }
+    let err = err.rsplit(" command line argument: ").next().unwrap_or(err);
     let msg = err.strip_prefix("Error: ").unwrap_or(err);
     let msg = msg.strip_prefix("in prepare, ").unwrap_or(msg);
     Some(msg.to_string())

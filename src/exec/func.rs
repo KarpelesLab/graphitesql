@@ -953,7 +953,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             out
         }
         // The SQLite release graphitesql tracks and writes into new file headers
-        // (`SQLITE_VERSION_NUMBER` 3_053_002 = 3.53.2).
+        // (`SQLITE_VERSION_NUMBER` 3_055_000 = 3.55.0).
         "sqlite_version" => {
             arity(&lname, args, 0)?;
             Value::Text(crate::TARGET_SQLITE_VERSION.into())

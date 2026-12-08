@@ -53,6 +53,57 @@ typedef unsigned long long int sqlite3_uint64;
 #define SQLITE_LIMIT_VARIABLE_NUMBER      9
 #define SQLITE_LIMIT_TRIGGER_DEPTH       10
 #define SQLITE_LIMIT_WORKER_THREADS      11
+#define SQLITE_LIMIT_PARSER_DEPTH        12
+#define SQLITE_LIMIT_SCHEMA              13
+#define SQLITE_LIMIT_TRIGGER_STEPS       14
+#define SQLITE_LIMIT_CTES                15
+
+#define SQLITE_VERSION        "3.55.0"
+#define SQLITE_VERSION_NUMBER 3055000
+#define SQLITE_SOURCE_ID      "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985"
+
+/* sqlite3_db_config options */
+#define SQLITE_DBCONFIG_MAINDBNAME            1000
+#define SQLITE_DBCONFIG_LOOKASIDE             1001
+#define SQLITE_DBCONFIG_ENABLE_FKEY           1002
+#define SQLITE_DBCONFIG_ENABLE_TRIGGER        1003
+#define SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER 1004
+#define SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION 1005
+#define SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE      1006
+#define SQLITE_DBCONFIG_ENABLE_QPSG           1007
+#define SQLITE_DBCONFIG_TRIGGER_EQP           1008
+#define SQLITE_DBCONFIG_RESET_DATABASE        1009
+#define SQLITE_DBCONFIG_DEFENSIVE             1010
+#define SQLITE_DBCONFIG_WRITABLE_SCHEMA       1011
+#define SQLITE_DBCONFIG_LEGACY_ALTER_TABLE    1012
+#define SQLITE_DBCONFIG_DQS_DML               1013
+#define SQLITE_DBCONFIG_DQS_DDL               1014
+#define SQLITE_DBCONFIG_ENABLE_VIEW           1015
+#define SQLITE_DBCONFIG_LEGACY_FILE_FORMAT    1016
+#define SQLITE_DBCONFIG_TRUSTED_SCHEMA        1017
+#define SQLITE_DBCONFIG_STMT_SCANSTATUS       1018
+#define SQLITE_DBCONFIG_REVERSE_SCANORDER     1019
+#define SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE  1020
+#define SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE   1021
+#define SQLITE_DBCONFIG_ENABLE_COMMENTS       1022
+#define SQLITE_DBCONFIG_FP_DIGITS             1023
+#define SQLITE_DBCONFIG_VDBE_TRACE            1024
+#define SQLITE_DBCONFIG_MAX                   1024
+
+/* sqlite3_serialize / sqlite3_deserialize flags */
+#define SQLITE_SERIALIZE_NOCOPY        0x001
+#define SQLITE_DESERIALIZE_FREEONCLOSE 1
+#define SQLITE_DESERIALIZE_RESIZEABLE  2
+#define SQLITE_DESERIALIZE_READONLY    4
+
+/* sqlite3_result_str flags */
+#define SQLITE_COPY   0
+#define SQLITE_XFER   1
+#define SQLITE_FINISH 2
+
+/* Additional result codes */
+#define SQLITE_MISUSE 21
+#define SQLITE_EMPTY  16
 
 /* bind_text/blob destructor sentinels */
 #define SQLITE_STATIC      ((void(*)(void*))0)
@@ -300,6 +351,37 @@ int sqlite3_keyword_name(int i, const char **pzName, int *pnName);
 int sqlite3_keyword_check(const char *zName, int nName);
 
 void sqlite3_free(void *p);
+void *sqlite3_malloc(int n);
+void *sqlite3_malloc64(sqlite3_uint64 n);
+void *sqlite3_realloc(void *p, int n);
+void *sqlite3_realloc64(void *p, sqlite3_uint64 n);
+sqlite3_uint64 sqlite3_msize(void *p);
+
+sqlite3_int64 sqlite3_incomplete(const char *sql);
+
+/* Dynamic strings (the printf-style appendf/vappendf are not provided) */
+typedef struct sqlite3_str sqlite3_str;
+sqlite3_str *sqlite3_str_new(sqlite3 *db);
+char *sqlite3_str_finish(sqlite3_str *p);
+void sqlite3_str_free(sqlite3_str *p);
+void sqlite3_str_append(sqlite3_str *p, const char *zIn, int N);
+void sqlite3_str_appendall(sqlite3_str *p, const char *zIn);
+void sqlite3_str_appendchar(sqlite3_str *p, int N, char C);
+void sqlite3_str_reset(sqlite3_str *p);
+void sqlite3_str_truncate(sqlite3_str *p, int N);
+int sqlite3_str_errcode(sqlite3_str *p);
+int sqlite3_str_length(sqlite3_str *p);
+char *sqlite3_str_value(sqlite3_str *p);
+void sqlite3_result_str(sqlite3_context *ctx, sqlite3_str *p, int flags);
+
+unsigned char *sqlite3_serialize(sqlite3 *db, const char *zSchema,
+                                 sqlite3_int64 *piSize, unsigned int mFlags);
+int sqlite3_deserialize(sqlite3 *db, const char *zSchema, unsigned char *pData,
+                        sqlite3_int64 szDb, sqlite3_int64 szBuf, unsigned mFlags);
+
+#if !defined(__APPLE__)
+int sqlite3_db_config(sqlite3 *db, int op, ...);
+#endif
 
 #ifdef __cplusplus
 }

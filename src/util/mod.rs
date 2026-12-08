@@ -2,6 +2,7 @@
 
 pub mod base64;
 pub mod base85;
+pub mod complete;
 pub mod decimal;
 pub mod float;
 pub mod fpdecode;

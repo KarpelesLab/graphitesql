@@ -175,6 +175,7 @@ fn parallel_tuple_width_mismatch_matches_sqlite() {
             .unwrap();
         let sq = String::from_utf8_lossy(&out.stderr);
         let mut sq = sq.trim();
+        sq = sq.rsplit(" command line argument: ").next().unwrap_or(sq);
         sq = sq.strip_prefix("Error: ").unwrap_or(sq);
         sq = sq.strip_prefix("in prepare, ").unwrap_or(sq);
         assert_eq!(body, sq);

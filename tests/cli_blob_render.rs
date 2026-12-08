@@ -1,8 +1,8 @@
 //! In list mode the `graphitesql` shell prints a BLOB (and a TEXT value with an
-//! embedded NUL) as its raw bytes up to the first NUL — exactly as the sqlite3
-//! CLI does, which hands the value to C string routines. `SELECT x'48656c6c6f'`
-//! prints `Hello` (not `48656c6c6f`); `x'410042'` and `'A'||char(0)||'B'` print
-//! `A`. Previously the shell rendered blobs as hex digits.
+//! embedded NUL) as its raw bytes, exactly as the sqlite3 CLI does.
+//! `SELECT x'48656c6c6f'` prints `Hello` (not `48656c6c6f`); a TEXT value is
+//! cut at its first NUL (`'A'||char(0)||'B'` prints `A`), while a BLOB keeps its
+//! zero bytes (3.54+), shown escaped as `^@`.
 
 #![cfg(feature = "std")]
 
@@ -20,14 +20,14 @@ fn run_bytes(sql: &str) -> Vec<u8> {
 }
 
 #[test]
-fn blob_prints_raw_bytes_to_first_nul() {
+fn blob_prints_raw_bytes_with_nul_escaped() {
     // "Hello" as a blob prints as text, not hex.
     assert_eq!(run_bytes("SELECT x'48656c6c6f'"), b"Hello\n");
-    // Truncated at the first NUL.
-    assert_eq!(run_bytes("SELECT x'410042'"), b"A\n");
-    // A blob that is all/leading NUL prints nothing (just the newline).
-    assert_eq!(run_bytes("SELECT zeroblob(3)"), b"\n");
-    assert_eq!(run_bytes("SELECT x'00ff00'"), b"\n");
+    // Since 3.54 an unformatted BLOB keeps its zero bytes, which the default
+    // control-character escaping then displays as `^@`.
+    assert_eq!(run_bytes("SELECT x'410042'"), b"A^@B\n");
+    assert_eq!(run_bytes("SELECT zeroblob(3)"), b"^@^@^@\n");
+    assert_eq!(run_bytes("SELECT x'00ff00'"), b"^@\xff^@\n");
 }
 
 #[test]
@@ -83,8 +83,8 @@ fn list_mode_escapes_control_chars_like_sqlite() {
     }
 }
 
-/// `ascii` mode does not escape (it uses the unit/record separators for machine
-/// parsing) — the raw control byte survives. Fed on stdin, since dot-commands
+/// `ascii` mode uses the unit/record separators; as of 3.55 the value itself
+/// still gets the default control-character escaping. Fed on stdin, since dot-commands
 /// are not parsed from a single one-shot SQL argument.
 #[test]
 fn ascii_mode_does_not_escape() {
@@ -103,5 +103,5 @@ fn ascii_mode_does_not_escape() {
         .write_all(b".mode ascii\nSELECT x'02';")
         .unwrap();
     let out = child.wait_with_output().unwrap().stdout;
-    assert_eq!(out, b"\x02\x1e");
+    assert_eq!(out, b"^B\x1e");
 }
