@@ -341,6 +341,14 @@ pub struct Select {
     pub i_limit: i32,
     /// `iOffset`.
     pub i_offset: i32,
+    // --- SELECT processing (select.c) ---
+    /// `op`: `TK_SELECT`, or the compound operator joining this SELECT to
+    /// `p_prior` (`TK_UNION`, `TK_ALL`, `TK_EXCEPT`, `TK_INTERSECT`).
+    pub op: u8,
+    /// `pPrior`: the SELECT to the left of a compound operator.
+    pub p_prior: Option<Box<Select>>,
+    /// `nSelectRow`: estimated number of result rows (LogEst).
+    pub n_select_row: i16,
 }
 
 /// `SF_Distinct`.

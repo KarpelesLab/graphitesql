@@ -469,9 +469,6 @@ pub fn sqlite3_where_code_one_loop_start(
     let i_cur = item.i_cursor;
     w.levels[i_level].not_ready = not_ready & !w.mask_set.get_mask(i_cur);
     let b_rev = (w.rev_mask >> i_level) & 1 != 0;
-    if b_rev {
-        return Err(Error::Unsupported("vm: reverse-order scans"));
-    }
     if lp.ws_flags & (WHERE_COLUMN_IN | WHERE_MULTI_OR | WHERE_SKIPSCAN) != 0 {
         return Err(Error::Unsupported(
             "vm: IN / multi-index OR / skip-scan loops",
@@ -525,6 +522,9 @@ pub fn sqlite3_where_code_one_loop_start(
         if lp.ws_flags & WHERE_TOP_LIMIT != 0 {
             p_end = Some(tix(&w.wc, lp.a_l_term[j]));
         }
+        if b_rev {
+            core::mem::swap(&mut p_start, &mut p_end);
+        }
         let mut test_op = OP_Noop;
         let mut mem_end_value = 0;
         if let Some(ks) = p_start {
@@ -541,7 +541,8 @@ pub fn sqlite3_where_code_one_loop_start(
             p.v.comment("pk");
             p.release_temp_reg(r_temp);
         } else {
-            p.v.add_op2(OP_Rewind, i_cur, w.levels[i_level].addr_halt);
+            let op = if b_rev { OP_Last } else { OP_Rewind };
+            p.v.add_op2(op, i_cur, w.levels[i_level].addr_halt);
         }
         if let Some(ke) = p_end {
             let x = w.wc.a[ke].p_expr.clone();
@@ -551,16 +552,17 @@ pub fn sqlite3_where_code_one_loop_start(
             p.n_mem += 1;
             mem_end_value = p.n_mem;
             sqlite3_expr_code(p, x.right(), mem_end_value)?;
-            test_op = if x.op == TK_LT || x.op == TK_GT {
-                OP_Ge
-            } else {
-                OP_Gt
+            test_op = match (x.op == TK_LT || x.op == TK_GT, b_rev) {
+                (true, false) => OP_Ge,
+                (true, true) => OP_Le,
+                (false, false) => OP_Gt,
+                (false, true) => OP_Lt,
             };
             disable_term(w, i_level, ke);
         }
         let start = p.v.current_addr();
         let level = &mut w.levels[i_level];
-        level.op = OP_Next;
+        level.op = if b_rev { OP_Prev } else { OP_Next };
         level.p1 = i_cur;
         level.p2 = start;
         if test_op != OP_Noop {
@@ -726,9 +728,10 @@ pub fn sqlite3_where_code_one_loop_start(
     } else {
         // Case 6: a full table scan.
         let addr_halt = w.levels[i_level].addr_halt;
-        let a = p.v.add_op2(OP_Rewind, i_cur, addr_halt);
+        let a =
+            p.v.add_op2(if b_rev { OP_Last } else { OP_Rewind }, i_cur, addr_halt);
         let level = &mut w.levels[i_level];
-        level.op = OP_Next;
+        level.op = if b_rev { OP_Prev } else { OP_Next };
         level.p1 = i_cur;
         level.p2 = 1 + a;
         level.p5 = SQLITE_STMTSTATUS_FULLSCAN_STEP;

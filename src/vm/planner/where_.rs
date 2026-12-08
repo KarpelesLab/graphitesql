@@ -1,7 +1,7 @@
 //! where.c: the `WhereLoop` builder and cost model, the N-way join solver,
 //! and the automatic-index constructor.
 
-use super::whereexpr::sqlite3_where_expr_list_usage;
+use super::whereexpr::{sqlite3_where_expr_list_usage, sqlite3_where_expr_usage};
 use super::*;
 use crate::vm::codegen::delete::sqlite3_generate_index_key;
 use alloc::string::String;
@@ -974,7 +974,8 @@ impl Builder<'_> {
         if !item.not_indexed {
             probes.extend(tab.p_index.iter().cloned());
         }
-        for probe in probes {
+        for (i_sort_idx, probe) in probes.into_iter().enumerate() {
+            let i_sort_idx = (i_sort_idx + 1) as u8;
             if probe.p_part_idx_where.is_some() || probe.b_has_expr {
                 return Err(Error::Unsupported("vm: partial / expression indexes"));
             }
@@ -990,10 +991,10 @@ impl Builder<'_> {
             n_new.prereq = m_prereq;
             n_new.n_out = r_size;
             n_new.p_index = Some(probe.clone());
-            // indexMightHelpWithOrderBy: no ORDER BY reaches the planner.
-            let b = false;
+            let b = index_might_help_with_order_by(w, &probe, item.i_cursor);
             if probe.idx_type == SQLITE_IDXTYPE_IPK {
                 n_new.ws_flags = WHERE_IPK;
+                n_new.i_sort_idx = if b { i_sort_idx } else { 0 };
                 n_new.r_run = r_size + 16;
                 self.output_adjust(n_new, r_size);
                 let tmpl = n_new.clone();
@@ -1017,6 +1018,7 @@ impl Builder<'_> {
                     && probe.sz_idx_row < tab.sz_tab_row
                     && w.wctrl_flags & WHERE_ONEPASS_DESIRED == 0)
                 {
+                    n_new.i_sort_idx = if b { i_sort_idx } else { 0 };
                     n_new.r_run = r_size + 1 + (15 * probe.sz_idx_row) / tab.sz_tab_row;
                     if m != 0 {
                         let mut n_lookup = r_size + 16;
@@ -1177,6 +1179,334 @@ fn where_loop_is_no_better(cand: &WhereLoop, base: &WhereLoop) -> bool {
     }
 }
 
+/// `indexMightHelpWithOrderBy`: whether `idx` might be useful in
+/// implementing the ORDER BY clause of `w` (expression indexes are not
+/// planned by this port).
+fn index_might_help_with_order_by(w: &WhereInfo, idx: &Index, i_cursor: i32) -> bool {
+    let Some(ob) = &w.p_order_by else {
+        return false;
+    };
+    for it in &ob.a {
+        let e = sqlite3_expr_skip_collate_and_likely(&it.p_expr);
+        if (e.op == TK_COLUMN || e.op == TK_AGG_COLUMN) && e.i_table == i_cursor {
+            if e.i_column < 0 {
+                return true;
+            }
+            if idx.ai_column[..idx.n_key_col as usize].contains(&e.i_column) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The collating-sequence name of `e` (`sqlite3ExprNNCollSeq(...)->zName`).
+fn expr_nn_coll_name(p: &Parse, e: &Expr) -> Result<String> {
+    Ok(sqlite3_expr_coll_seq(p, e)?.map_or_else(|| String::from("BINARY"), |c| c.name))
+}
+
+/// `wherePathSatisfiesOrderBy`: how many terms of `order_by` (an ORDER BY,
+/// GROUP BY or DISTINCT list) the path `path` plus the loop `last` deliver
+/// in order: `N > 0` terms, `0`, or `-1` (not known yet). Loops are
+/// indices into `w.p_loops`; `nDistinctCol` and `WHERE_BIGNULL_SORT` are
+/// recorded on them as in SQLite.
+#[allow(clippy::too_many_arguments)]
+fn where_path_satisfies_order_by(
+    p: &Parse,
+    w: &mut WhereInfo,
+    order_by: &ExprList,
+    path: &[usize],
+    wctrl_flags: u16,
+    n_loop: usize,
+    last: usize,
+    rev_mask: &mut Bitmask,
+) -> Result<i8> {
+    let n_order_by = order_by.a.len();
+    if n_order_by > BMS as usize - 1 {
+        return Ok(0);
+    }
+    let mut is_order_distinct = true;
+    let ob_done: Bitmask = maskbit(n_order_by as i32) - 1;
+    let mut ob_sat: Bitmask = 0;
+    let mut order_distinct_mask: Bitmask = 0;
+    let mut ready: Bitmask = 0;
+    let mut eq_op_mask = WO_EQ | WO_IS | WO_ISNULL;
+    if wctrl_flags & (WHERE_ORDERBY_LIMIT | WHERE_ORDERBY_MAX | WHERE_ORDERBY_MIN) != 0 {
+        eq_op_mask |= WO_IN;
+    }
+    let mut prev: Option<usize> = None;
+    let mut i_loop = 0usize;
+    while is_order_distinct && ob_sat < ob_done && i_loop <= n_loop {
+        if let Some(pl) = prev {
+            ready |= w.p_loops[pl].mask_self;
+        }
+        let li = if i_loop < n_loop {
+            let li = path[i_loop];
+            if wctrl_flags & WHERE_ORDERBY_LIMIT != 0 {
+                prev = Some(li);
+                i_loop += 1;
+                continue;
+            }
+            li
+        } else {
+            last
+        };
+        prev = Some(li);
+        let lp = w.p_loops[li].clone();
+        let item = &w.p_tab_list.a[lp.i_tab as usize];
+        let i_cur = item.i_cursor;
+        let tab = item.p_tab.clone().expect("table");
+
+        // ORDER BY terms that are columns of this loop's table constrained
+        // by X IS NULL or X=? referencing outer loops only.
+        for (i, ob) in order_by.a.iter().enumerate() {
+            if maskbit(i as i32) & ob_sat != 0 {
+                continue;
+            }
+            let e = sqlite3_expr_skip_collate_and_likely(&ob.p_expr);
+            if e.op != TK_COLUMN && e.op != TK_AGG_COLUMN {
+                continue;
+            }
+            if e.i_table != i_cur {
+                continue;
+            }
+            let Some(k) = sqlite3_where_find_term(
+                p,
+                &w.wc,
+                i_cur,
+                i32::from(e.i_column),
+                !ready,
+                eq_op_mask,
+                None,
+            )?
+            else {
+                continue;
+            };
+            let t = &w.wc.a[k];
+            if t.e_operator == WO_IN && !lp.a_l_term.contains(&t.uid) {
+                continue;
+            }
+            if t.e_operator & (WO_EQ | WO_IS) != 0 && e.i_column >= 0 {
+                let coll1 = expr_nn_coll_name(p, &ob.p_expr)?;
+                let Some(coll2) = sqlite3_expr_compare_coll_seq(p, &t.p_expr)? else {
+                    continue;
+                };
+                if !coll1.eq_ignore_ascii_case(&coll2.name) {
+                    continue;
+                }
+                let aff_right = sqlite3_expr_affinity(t.p_expr.right());
+                if aff_right != 0 && aff_right != sqlite3_expr_affinity(t.p_expr.left()) {
+                    continue;
+                }
+            }
+            ob_sat |= maskbit(i as i32);
+        }
+
+        if lp.ws_flags & WHERE_ONEROW == 0 {
+            let p_index: Option<Rc<Index>>;
+            let n_key_col: u16;
+            let n_column: u16;
+            if lp.ws_flags & WHERE_IPK != 0 {
+                // wherePathMatchSubqueryOB is not reached: FROM subqueries
+                // are not planned by this port.
+                n_column = 1;
+                p_index = None;
+                n_key_col = 1;
+            } else {
+                let Some(ix) = lp.p_index.clone() else {
+                    return Ok(0);
+                };
+                n_key_col = ix.n_key_col;
+                n_column = ix.n_column;
+                is_order_distinct = ix.is_unique() && lp.ws_flags & WHERE_SKIPSCAN == 0;
+                p_index = Some(ix);
+            }
+
+            let mut rev = 0u8;
+            let mut rev_set = false;
+            let mut distinct_columns = false;
+            for j in 0..n_column as usize {
+                let mut b_once = true;
+                if j < lp.n_eq as usize && j >= lp.n_skip as usize {
+                    let k = tix(&w.wc, lp.a_l_term[j]);
+                    let e_op = w.wc.a[k].e_operator;
+                    if e_op & eq_op_mask != 0 {
+                        if e_op & (WO_ISNULL | WO_IS) != 0 {
+                            is_order_distinct = false;
+                        }
+                        continue;
+                    } else if e_op & WO_IN != 0
+                        && lp.a_l_term[j + 1..lp.n_eq as usize]
+                            .iter()
+                            .any(|&r| tix(&w.wc, r) == k)
+                    {
+                        b_once = false;
+                    }
+                }
+
+                // The table column and sort order of the j-th index column.
+                let (i_column, rev_idx) = match &p_index {
+                    Some(ix) => {
+                        let mut c = ix.ai_column[j];
+                        if c == tab.i_pkey {
+                            c = XN_ROWID;
+                        }
+                        (c, ix.a_sort_order[j] & KEYINFO_ORDER_DESC)
+                    }
+                    None => (XN_ROWID, 0),
+                };
+
+                // An unconstrained column that might be NULL means that
+                // this loop is not well-ordered (tag-20210426-1).
+                if is_order_distinct {
+                    if i_column >= 0
+                        && j >= lp.n_eq as usize
+                        && tab.a_col[i_column as usize].not_null == 0
+                    {
+                        is_order_distinct = false;
+                    }
+                    if i_column == XN_EXPR {
+                        is_order_distinct = false;
+                    }
+                }
+
+                // Find the ORDER BY term for the j-th index column.
+                let mut is_match = false;
+                let mut i = 0usize;
+                while b_once && i < n_order_by {
+                    if maskbit(i as i32) & ob_sat != 0 {
+                        i += 1;
+                        continue;
+                    }
+                    let e = sqlite3_expr_skip_collate_and_likely(&order_by.a[i].p_expr);
+                    if wctrl_flags & (WHERE_GROUPBY | WHERE_DISTINCTBY) == 0 {
+                        b_once = false;
+                    }
+                    // Expression indexes (iColumn == XN_EXPR) are not
+                    // planned by this port.
+                    if i_column < XN_ROWID
+                        || (e.op != TK_COLUMN && e.op != TK_AGG_COLUMN)
+                        || e.i_table != i_cur
+                        || e.i_column != i_column
+                    {
+                        i += 1;
+                        continue;
+                    }
+                    if i_column != XN_ROWID {
+                        let coll = expr_nn_coll_name(p, &order_by.a[i].p_expr)?;
+                        let ix = p_index.as_ref().expect("index");
+                        if !coll.eq_ignore_ascii_case(ix.coll_name(j)) {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    if wctrl_flags & WHERE_DISTINCTBY != 0 {
+                        w.p_loops[li].n_distinct_col = j as u16 + 1;
+                    }
+                    is_match = true;
+                    break;
+                }
+                if is_match && wctrl_flags & WHERE_GROUPBY == 0 {
+                    // The sort order must be compatible in an ORDER BY.
+                    let sf = order_by.a[i].sort_flags & KEYINFO_ORDER_DESC;
+                    if rev_set {
+                        if (rev ^ rev_idx) != sf {
+                            is_match = false;
+                        }
+                    } else {
+                        rev = rev_idx ^ sf;
+                        if rev != 0 {
+                            *rev_mask |= maskbit(i_loop as i32);
+                        }
+                        rev_set = true;
+                    }
+                }
+                if is_match && order_by.a[i].sort_flags & KEYINFO_ORDER_BIGNULL != 0 {
+                    let ix_ok = match &p_index {
+                        Some(ix) => {
+                            j < n_key_col as usize || tab.has_rowid() || !ix.is_primary_key()
+                        }
+                        None => true,
+                    };
+                    if j == lp.n_eq as usize && ix_ok {
+                        w.p_loops[li].ws_flags |= WHERE_BIGNULL_SORT;
+                    } else {
+                        is_match = false;
+                    }
+                }
+                if is_match {
+                    if i_column == XN_ROWID {
+                        distinct_columns = true;
+                    }
+                    ob_sat |= maskbit(i as i32);
+                } else {
+                    if j < n_key_col as usize {
+                        is_order_distinct = false;
+                    }
+                    break;
+                }
+            }
+            if distinct_columns {
+                is_order_distinct = true;
+            }
+        }
+
+        // Mark off any other ORDER BY terms that reference this loop.
+        if is_order_distinct {
+            order_distinct_mask |= lp.mask_self;
+            for (i, ob) in order_by.a.iter().enumerate() {
+                if maskbit(i as i32) & ob_sat != 0 {
+                    continue;
+                }
+                let m_term = sqlite3_where_expr_usage(&mut w.mask_set, Some(&ob.p_expr));
+                if m_term == 0 && !sqlite3_expr_is_constant(&ob.p_expr) {
+                    continue;
+                }
+                if m_term & !order_distinct_mask == 0 {
+                    ob_sat |= maskbit(i as i32);
+                }
+            }
+        }
+        i_loop += 1;
+    }
+    if ob_sat == ob_done {
+        return Ok(n_order_by as i8);
+    }
+    if !is_order_distinct {
+        for i in (1..n_order_by).rev() {
+            let m = maskbit(i as i32) - 1;
+            if ob_sat & m == m {
+                return Ok(i as i8);
+            }
+        }
+        return Ok(0);
+    }
+    Ok(-1)
+}
+
+/// `whereSortingCost`: the cost of sorting `n_row` rows on `n_order_by`
+/// keys of which the first `n_sorted` are already in order.
+fn where_sorting_cost(w: &WhereInfo, mut n_row: LogEst, n_order_by: i32, n_sorted: i32) -> LogEst {
+    let n_col = sqlite3_log_est(((w.n_select_cols + 59) / 30) as u64);
+    let mut r_sort_cost = n_row + n_col;
+    if n_sorted > 0 {
+        r_sort_cost += sqlite3_log_est(((n_order_by - n_sorted) * 100 / n_order_by) as u64) - 66;
+    }
+    if w.wctrl_flags & WHERE_USE_LIMIT != 0 {
+        r_sort_cost += 10;
+        if n_sorted != 0 {
+            r_sort_cost += 6;
+        }
+        if w.i_limit < n_row {
+            n_row = w.i_limit;
+        }
+    } else if w.wctrl_flags & WHERE_WANT_DISTINCT != 0 && n_row > 10 {
+        n_row -= 10;
+    }
+    r_sort_cost += est_log(n_row);
+    r_sort_cost
+}
+
 /// `struct WherePath`.
 #[derive(Clone, Default)]
 struct WherePath {
@@ -1189,7 +1519,7 @@ struct WherePath {
     a_loop: Vec<usize>,
 }
 
-/// `wherePathSolver` (no ORDER BY: `nOrderBy == 0`).
+/// `wherePathSolver`.
 pub fn where_path_solver(p: &mut Parse, w: &mut WhereInfo, n_row_est: LogEst) -> Result<()> {
     let n_loop = w.levels.len();
     let mx_choice = if n_loop <= 1 {
@@ -1199,23 +1529,27 @@ pub fn where_path_solver(p: &mut Parse, w: &mut WhereInfo, n_row_est: LogEst) ->
     } else {
         compute_mx_choice(w)
     };
-    let n_order_by = if w.p_order_by.is_none() || n_row_est == 0 {
-        0
-    } else {
-        return Err(Error::Unsupported("vm: ORDER BY in the planner"));
+    let order_by = w.p_order_by.clone();
+    let n_order_by = match &order_by {
+        Some(ob) if n_row_est != 0 => ob.a.len(),
+        _ => 0,
     };
-    let _ = n_order_by;
+    let mut a_sort_cost: Vec<LogEst> = vec![0; n_order_by];
     let mut a_from = vec![WherePath {
         n_row: p.n_query_loop.min(48),
         ..WherePath::default()
     }];
+    if n_order_by != 0 {
+        a_from[0].is_ordered = if n_loop > 0 { -1 } else { n_order_by as i8 };
+    }
     let mut mx_cost: LogEst = 0;
     let mut mx_unsort: LogEst = 0;
     let mut mx_i = 0usize;
     for i_loop in 0..n_loop {
         let mut a_to: Vec<WherePath> = Vec::new();
         for from in &a_from {
-            for (li, lp) in w.p_loops.iter().enumerate() {
+            for li in 0..w.p_loops.len() {
+                let lp = &w.p_loops[li];
                 if lp.prereq & !from.mask_loop != 0 {
                     continue;
                 }
@@ -1232,10 +1566,41 @@ pub fn where_path_solver(p: &mut Parse, w: &mut WhereInfo, n_row_est: LogEst) ->
                 r_unsort = sqlite3_log_est_add(r_unsort, from.r_unsort);
                 let n_out = from.n_row + lp.n_out;
                 let mask_new = from.mask_loop | lp.mask_self;
-                let is_ordered = from.is_ordered;
-                let rev_mask = from.rev_loop;
-                let r_cost = r_unsort;
-                r_unsort -= 2;
+                let mut is_ordered = from.is_ordered;
+                let rev_mask;
+                if is_ordered < 0 {
+                    let mut m = 0;
+                    let ob = order_by.as_ref().expect("ORDER BY");
+                    let flags = w.wctrl_flags;
+                    is_ordered = where_path_satisfies_order_by(
+                        p,
+                        w,
+                        ob,
+                        &from.a_loop,
+                        flags,
+                        i_loop,
+                        li,
+                        &mut m,
+                    )?;
+                    rev_mask = m;
+                } else {
+                    rev_mask = from.rev_loop;
+                }
+                let r_cost;
+                if is_ordered >= 0 && (is_ordered as usize) < n_order_by {
+                    let k = is_ordered as usize;
+                    if a_sort_cost[k] == 0 {
+                        a_sort_cost[k] =
+                            where_sorting_cost(w, n_row_est, n_order_by as i32, is_ordered as i32);
+                    }
+                    // TUNING: a small extra penalty for sorting.
+                    r_cost = sqlite3_log_est_add(r_unsort, a_sort_cost[k]) + 3;
+                } else {
+                    r_cost = r_unsort;
+                    // TUNING: a slight bias to no-sort plans.
+                    r_unsort -= 2;
+                }
+                let lp = &w.p_loops[li];
                 let mut jj = a_to
                     .iter()
                     .position(|t| {
@@ -1299,7 +1664,100 @@ pub fn where_path_solver(p: &mut Parse, w: &mut WhereInfo, n_row_est: LogEst) ->
         p.error_msg(msg.clone());
         return Err(Error::Error(msg));
     }
-    let from = &a_from[0];
+    let from = a_from.swap_remove(0);
+
+    // SQLite runs these checks on the chosen path's loops, which it shares
+    // with the levels: do them before the loops are copied into the levels.
+    let (prefix, last) = if n_loop > 0 {
+        (from.a_loop[..n_loop - 1].to_vec(), from.a_loop[n_loop - 1])
+    } else {
+        (Vec::new(), 0)
+    };
+    if w.wctrl_flags & WHERE_WANT_DISTINCT != 0
+        && w.wctrl_flags & WHERE_DISTINCTBY == 0
+        && w.e_distinct == WHERE_DISTINCT_NOOP
+        && n_row_est != 0
+    {
+        let rs = w.p_result_set.clone().unwrap_or_default();
+        let mut not_used = 0;
+        let rc = where_path_satisfies_order_by(
+            p,
+            w,
+            &rs,
+            &prefix,
+            WHERE_DISTINCTBY,
+            n_loop - 1,
+            last,
+            &mut not_used,
+        )?;
+        if rc >= 0 && rc as usize == rs.a.len() {
+            w.e_distinct = WHERE_DISTINCT_ORDERED;
+        }
+    }
+    w.b_ordered_inner_loop = false;
+    if let Some(ob) = &order_by {
+        let n_ob = ob.a.len();
+        w.n_ob_sat = from.is_ordered;
+        if w.wctrl_flags & WHERE_DISTINCTBY != 0 {
+            if from.is_ordered >= 0 && from.is_ordered as usize == n_ob {
+                w.e_distinct = WHERE_DISTINCT_ORDERED;
+            }
+        } else {
+            w.rev_mask = from.rev_loop;
+            if w.n_ob_sat <= 0 {
+                w.n_ob_sat = 0;
+                if n_loop > 0 {
+                    let ws_flags = w.p_loops[last].ws_flags;
+                    if ws_flags & WHERE_ONEROW == 0
+                        && ws_flags & (WHERE_IPK | WHERE_COLUMN_IN) != (WHERE_IPK | WHERE_COLUMN_IN)
+                    {
+                        let mut m = 0;
+                        let rc = where_path_satisfies_order_by(
+                            p,
+                            w,
+                            ob,
+                            &prefix,
+                            WHERE_ORDERBY_LIMIT,
+                            n_loop - 1,
+                            last,
+                            &mut m,
+                        )?;
+                        if rc >= 0 && rc as usize == n_ob {
+                            w.b_ordered_inner_loop = true;
+                            w.rev_mask = m;
+                        }
+                    }
+                }
+            } else if n_loop > 0
+                && w.n_ob_sat == 1
+                && w.wctrl_flags & (WHERE_ORDERBY_MIN | WHERE_ORDERBY_MAX) != 0
+            {
+                w.b_ordered_inner_loop = true;
+            }
+        }
+        if w.wctrl_flags & WHERE_SORTBYGROUP != 0
+            && w.n_ob_sat >= 0
+            && w.n_ob_sat as usize == n_ob
+            && n_loop > 0
+        {
+            let mut rev_mask = 0;
+            let n_order = where_path_satisfies_order_by(
+                p,
+                w,
+                ob,
+                &prefix,
+                0,
+                n_loop - 1,
+                last,
+                &mut rev_mask,
+            )?;
+            if n_order >= 0 && n_order as usize == n_ob {
+                w.sorted = true;
+                w.rev_mask = rev_mask;
+            }
+        }
+    }
+
     for i_loop in 0..n_loop {
         let lp = w.p_loops[from.a_loop[i_loop]].clone();
         let level = &mut w.levels[i_loop];
@@ -1307,13 +1765,33 @@ pub fn where_path_solver(p: &mut Parse, w: &mut WhereInfo, n_row_est: LogEst) ->
         level.i_tab_cur = w.p_tab_list.a[lp.i_tab as usize].i_cursor;
         level.w_loop = lp;
     }
-    w.b_ordered_inner_loop = false;
     w.n_row_out = from.n_row;
     Ok(())
 }
 
-/// `whereInterstageHeuristic` (only reached with an ORDER BY).
-pub fn where_interstage_heuristic(_w: &mut WhereInfo) {}
+/// `whereInterstageHeuristic`: after the first solver run, disable the
+/// unconstrained loops of every leading level that the first solution
+/// drives with an equality constraint, so that the second (ORDER BY aware)
+/// run keeps those constraints.
+pub fn where_interstage_heuristic(w: &mut WhereInfo) {
+    for i in 0..w.levels.len() {
+        let p = &w.levels[i].w_loop;
+        if p.ws_flags & (WHERE_COLUMN_EQ | WHERE_COLUMN_NULL | WHERE_COLUMN_IN) != 0 {
+            let i_tab = p.i_tab;
+            for lp in &mut w.p_loops {
+                if lp.i_tab != i_tab {
+                    continue;
+                }
+                if lp.ws_flags & (WHERE_CONSTRAINT | WHERE_AUTO_INDEX) != 0 {
+                    continue;
+                }
+                lp.prereq = Bitmask::MAX;
+            }
+        } else {
+            break;
+        }
+    }
+}
 
 /// `whereShortCut`.
 pub fn where_short_cut(p: &mut Parse, w: &mut WhereInfo) -> Result<bool> {

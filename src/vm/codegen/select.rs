@@ -1,5 +1,11 @@
-//! SELECT code generation (select.c): the simple, non-aggregate,
-//! single-source path of `sqlite3Select`.
+//! SELECT code generation (select.c): `sqlite3Select` for non-aggregate
+//! queries — the inner loop and every result destination
+//! (`selectInnerLoop`), ORDER BY through the sorter or a top-N ephemeral
+//! index (`pushOntoSorter`, `generateSortTail`), LIMIT/OFFSET
+//! (`computeLimitRegisters`), DISTINCT (`codeDistinct`), and compound
+//! SELECTs (`multiSelect`, `multiSelectByMerge`) — plus the ORDER BY name
+//! resolution of resolve.c that they depend on (`resolveOrderGroupBy`,
+//! `resolveCompoundOrderBy`).
 
 use super::Parse;
 use super::expr::*;
@@ -9,25 +15,90 @@ use super::tree::*;
 use crate::error::{Error, Result};
 use crate::sql::ast;
 use crate::vm::opcodes::*;
-use crate::vm::planner::{sqlite3_where_begin, sqlite3_where_end};
+use crate::vm::planner::{WHERE_WANT_DISTINCT, WhereInfo, sqlite3_where_begin, sqlite3_where_end};
+use crate::vm::schema::{
+    CollSeq, KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, KeyInfo, SQLITE_NULLEQ, sqlite3_log_est,
+};
+use crate::vm::vdbe::{BTREE_UNORDERED, OPFLAG_APPEND, OPFLAG_PERMUTE, OPFLAG_USESEEKRESULT, P4};
+use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+// Result destinations (`SRT_*`, sqliteInt.h). The values matter: the
+// `IgnorableDistinct`/`IgnorableOrderby` tests compare them.
+/// `SRT_Exists`: store 1 if the result is not empty.
+pub const SRT_Exists: u8 = 1;
+/// `SRT_Discard`: do not save the results anywhere.
+pub const SRT_Discard: u8 = 2;
+/// `SRT_DistFifo`: like `SRT_Fifo`, but unique results only.
+pub const SRT_DistFifo: u8 = 3;
+/// `SRT_DistQueue`: like `SRT_Queue`, but unique results only.
+pub const SRT_DistQueue: u8 = 4;
+/// `SRT_Queue`: store result in a queue.
+pub const SRT_Queue: u8 = 5;
+/// `SRT_Fifo`: store result as data with an automatic rowid.
+pub const SRT_Fifo: u8 = 6;
 /// `SRT_Output`: return rows to the caller.
-pub const SRT_Output: u8 = 9;
+pub const SRT_Output: u8 = 7;
+/// `SRT_Mem`: store result in a memory cell.
+pub const SRT_Mem: u8 = 8;
+/// `SRT_Set`: store results as keys in an index.
+pub const SRT_Set: u8 = 9;
+/// `SRT_EphemTab`: create a transient table and store like `SRT_Table`.
+pub const SRT_EphemTab: u8 = 10;
+/// `SRT_Coroutine`: generate a single row of result per `OP_Yield`.
+pub const SRT_Coroutine: u8 = 11;
+/// `SRT_Table`: store result as data with an automatic rowid.
+pub const SRT_Table: u8 = 12;
+/// `SRT_Upfrom`: store result as data with rowid (UPDATE ... FROM).
+pub const SRT_Upfrom: u8 = 13;
 
-/// `struct SelectDest` (the destinations ported so far).
-#[derive(Debug, Clone, Copy)]
+/// `WHERE_DISTINCT_NOOP`: DISTINCT keyword not used.
+pub const WHERE_DISTINCT_NOOP: u8 = 0;
+/// `WHERE_DISTINCT_UNIQUE`: no duplicates.
+pub const WHERE_DISTINCT_UNIQUE: u8 = 1;
+/// `WHERE_DISTINCT_ORDERED`: all duplicates are adjacent.
+pub const WHERE_DISTINCT_ORDERED: u8 = 2;
+/// `WHERE_DISTINCT_UNORDERED`: duplicates are scattered.
+pub const WHERE_DISTINCT_UNORDERED: u8 = 3;
+
+/// `SORTFLAG_UseSorter`: use the sorter (`OP_SorterOpen`), not an index.
+const SORTFLAG_UseSorter: u8 = 0x01;
+
+// Compound operators and `TK_LIMIT` (parse.h).
+/// `TK_UNION`.
+pub const TK_UNION: u8 = 135;
+/// `TK_ALL` (`UNION ALL`).
+pub const TK_ALL: u8 = 136;
+/// `TK_EXCEPT`.
+pub const TK_EXCEPT: u8 = 137;
+/// `TK_INTERSECT`.
+pub const TK_INTERSECT: u8 = 138;
+
+/// `SF_Compound`: part of a compound query.
+pub const SF_Compound: u32 = 0x0000100;
+/// `SF_FixedLimit`: `nSelectRow` set by a constant LIMIT.
+pub const SF_FixedLimit: u32 = 0x0004000;
+
+/// `struct SelectDest`: how to dispose of the result of a SELECT.
+#[derive(Debug, Clone, Default)]
 pub struct SelectDest {
     /// `eDest` (`SRT_*`).
     pub e_dest: u8,
-    /// `iSDParm`.
+    /// `iSDParm`: a cursor, register or other parameter of the destination.
     pub i_sd_parm: i32,
+    /// `iSDParm2`: a second parameter (`SRT_Set` Bloom filter, ...).
+    pub i_sd_parm2: i32,
     /// `iSdst`: first register of the result.
     pub i_sdst: i32,
-    /// `nSdst`.
+    /// `nSdst`: number of result registers.
     pub n_sdst: i32,
+    /// `zAffSdst`: affinity string for `SRT_Set`.
+    pub z_aff_sdst: Option<Vec<u8>>,
+    /// `pOrderBy`: key columns for `SRT_Queue` and `SRT_DistQueue`.
+    pub p_order_by: Option<ExprList>,
 }
 
 /// `sqlite3SelectDestInit`.
@@ -35,23 +106,73 @@ pub fn sqlite3_select_dest_init(e_dest: u8, i_parm: i32) -> SelectDest {
     SelectDest {
         e_dest,
         i_sd_parm: i_parm,
-        i_sdst: 0,
-        n_sdst: 0,
+        ..SelectDest::default()
     }
 }
+
+/// `struct RowLoadInfo`: what `innerLoopLoadRow` needs to load a row.
+#[derive(Debug, Clone, Copy)]
+struct RowLoadInfo {
+    /// `regResult`.
+    reg_result: i32,
+    /// `ecelFlags`.
+    ecel_flags: u8,
+}
+
+/// `struct SortCtx`: information about the ORDER BY clause.
+#[derive(Debug, Default)]
+struct SortCtx {
+    /// `pOrderBy`: the ORDER BY (or GROUP BY) clause.
+    p_order_by: Option<ExprList>,
+    /// `nOBSat`: number of ORDER BY terms satisfied by indices.
+    n_ob_sat: i32,
+    /// `iECursor`: cursor number for the sorter.
+    i_e_cursor: i32,
+    /// `regReturn`: register holding block-output return address.
+    reg_return: i32,
+    /// `labelBkOut`: start label for the block-output subroutine.
+    label_bk_out: i32,
+    /// `addrSortIndex`: address of the `OP_SorterOpen` or `OP_OpenEphemeral`.
+    addr_sort_index: i32,
+    /// `labelDone`: jump here when done, ex: LIMIT reached.
+    label_done: i32,
+    /// `labelOBLopt`: jump here when the sorter is full.
+    label_ob_lopt: i32,
+    /// `sortFlags`: zero or more `SORTFLAG_*` bits.
+    sort_flags: u8,
+    /// `pDeferredRowLoad`: deferred row loading info, or `None`.
+    p_deferred_row_load: Option<RowLoadInfo>,
+}
+
+impl SortCtx {
+    fn order_by(&self) -> &ExprList {
+        self.p_order_by.as_ref().expect("sorter has an ORDER BY")
+    }
+}
+
+/// `struct DistinctCtx`: information on how to process the DISTINCT keyword.
+#[derive(Debug, Default, Clone, Copy)]
+struct DistinctCtx {
+    /// `isTnct`: 0 (not DISTINCT), 1 (DISTINCT), 2 (DISTINCT and ORDER BY).
+    is_tnct: u8,
+    /// `eTnctType`: one of the `WHERE_DISTINCT_*` operators.
+    e_tnct_type: u8,
+    /// `tabTnct`: ephemeral table used for DISTINCT processing.
+    tab_tnct: i32,
+    /// `addrTnct`: address of the `OP_OpenEphemeral` opcode for `tabTnct`.
+    addr_tnct: i32,
+}
+
+// ---------------------------------------------------------------------
+// Preparation: parse actions, `selectExpander`, name resolution.
+// ---------------------------------------------------------------------
 
 /// Reject the parts of a SELECT this port does not handle yet.
 fn check_supported(s: &ast::Select) -> Result<()> {
     if !s.ctes.is_empty()
-        || !s.compound.is_empty()
-        || s.distinct
         || !s.group_by.is_empty()
         || s.having.is_some()
         || !s.window_defs.is_empty()
-        || !s.order_by.is_empty()
-        || s.limit.is_some()
-        || s.offset.is_some()
-        || s.values_rows > 0
     {
         return Err(Error::Unsupported("vm: SELECT shape not ported"));
     }
@@ -67,16 +188,29 @@ fn check_supported(s: &ast::Select) -> Result<()> {
     Ok(())
 }
 
-/// `sqlite3SelectPrep` for the supported shape: build the `Select`, expand
-/// `*` (`selectExpander`) and resolve names (`sqlite3ResolveSelectNames`).
-fn select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
+/// The parse actions for one query core (`sqlite3SelectNew`): the result
+/// list (with `*` kept as `TK_ASTERISK` until `selectExpander`) and WHERE.
+/// Expressions are built left to right so parameters number as in SQLite.
+fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Result<Select> {
     check_supported(s)?;
-    let mut sel = Select::default();
-    if let Some(f) = &s.from {
-        // The FROM clause and its joins (planner/joins area: from.rs).
-        sel.p_src = from::sqlite3_src_list_from_ast(p, f)?;
+    let mut sel = Select {
+        op: TK_SELECT,
+        ..Select::default()
+    };
+    if s.distinct {
+        sel.sel_flags |= SF_Distinct;
     }
-    // selectExpander
+    if is_values {
+        sel.sel_flags |= SF_Values;
+    }
+    if let Some(f) = &s.from {
+        // sqlite3SrcListAppendFromTerm: the FROM clause and its joins
+        // (planner/joins area: from.rs). Cursors are assigned later, by
+        // selectExpander (sqlite3SrcListAssignCursors).
+        let n_tab = p.n_tab;
+        sel.p_src = from::sqlite3_src_list_from_ast(p, f)?;
+        p.n_tab = n_tab;
+    }
     for rc in &s.columns {
         match rc {
             ast::ResultColumn::Wildcard | ast::ResultColumn::TableWildcard(_)
@@ -89,30 +223,11 @@ fn select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
                 from::select_expand_join_star(&sel.p_src, q, &mut sel.p_e_list)?;
             }
             ast::ResultColumn::Wildcard | ast::ResultColumn::TableWildcard(_) => {
+                let mut e = Expr::leaf(TK_ASTERISK);
                 if let ast::ResultColumn::TableWildcard(q) = rc {
-                    let ok = sel.p_src.a.first().is_some_and(|it| {
-                        let name = it.z_alias.as_deref().unwrap_or(&it.z_name);
-                        name.eq_ignore_ascii_case(q)
-                    });
-                    if !ok {
-                        let msg = format!("no such table: {q}");
-                        return Err(Error::Error(msg));
-                    }
+                    e.u_token = Some(q.clone());
                 }
-                let Some(item) = sel.p_src.a.first() else {
-                    return Err(Error::Error("no tables specified".to_string()));
-                };
-                let tab = item.p_tab.clone().expect("resolved table");
-                for col in &tab.a_col {
-                    let mut e = Expr::leaf(TK_ID);
-                    e.u_token = Some(col.name.clone());
-                    sel.p_e_list.a.push(ExprListItem {
-                        p_expr: e,
-                        z_e_name: Some(col.name.clone()),
-                        e_e_name: ENAME_TAB,
-                        ..ExprListItem::default()
-                    });
-                }
+                sel.p_e_list.append(e);
             }
             ast::ResultColumn::Expr {
                 expr,
@@ -120,7 +235,10 @@ fn select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
                 source,
             } => {
                 let e = expr_from_ast(expr, &mut p.vars)?;
+                // A VALUES row has no column names (the parser of graphite
+                // names them `columnN`, which SQLite derives later).
                 let (z, kind) = match alias {
+                    Some(_) if is_values => (None, ENAME_NAME),
                     Some(a) => (Some(a.clone()), ENAME_NAME),
                     None => (source.clone(), ENAME_SPAN),
                 };
@@ -139,8 +257,63 @@ fn select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
     if let Some(w) = &s.where_clause {
         sel.p_where = Some(expr_from_ast(w, &mut p.vars)?);
     }
-    from::sqlite3_process_join(p, &mut sel)?;
-    // sqlite3ResolveSelectNames
+    Ok(sel)
+}
+
+/// `selectExpander` for one query core: open the FROM clause (assigning
+/// cursors) and expand `*` / `table.*`.
+fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
+    // sqlite3SrcListAssignCursors
+    for it in &mut sel.p_src.a {
+        it.i_cursor = p.n_tab;
+        p.n_tab += 1;
+    }
+    from::sqlite3_process_join(p, sel)?;
+    if !sel.p_e_list.a.iter().any(|it| it.p_expr.op == TK_ASTERISK) {
+        return Ok(());
+    }
+    let old = core::mem::take(&mut sel.p_e_list);
+    for item in old.a {
+        if item.p_expr.op != TK_ASTERISK {
+            sel.p_e_list.a.push(item);
+            continue;
+        }
+        if sel.p_src.a.len() > 1 {
+            let q = item.p_expr.u_token.as_deref();
+            from::select_expand_join_star(&sel.p_src, q, &mut sel.p_e_list)?;
+            continue;
+        }
+        if let Some(q) = &item.p_expr.u_token {
+            let ok = sel.p_src.a.first().is_some_and(|it| {
+                let name = it.z_alias.as_deref().unwrap_or(&it.z_name);
+                name.eq_ignore_ascii_case(q)
+            });
+            if !ok {
+                let msg = format!("no such table: {q}");
+                return Err(Error::Error(msg));
+            }
+        }
+        let Some(it) = sel.p_src.a.first() else {
+            return Err(Error::Error("no tables specified".to_string()));
+        };
+        let tab = it.p_tab.clone().expect("resolved table");
+        for col in &tab.a_col {
+            let mut e = Expr::leaf(TK_ID);
+            e.u_token = Some(col.name.clone());
+            sel.p_e_list.a.push(ExprListItem {
+                p_expr: e,
+                z_e_name: Some(col.name.clone()),
+                e_e_name: ENAME_NAME,
+                ..ExprListItem::default()
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the result list and WHERE clause of one query core
+/// (`resolveSelectStep`, the per-term part).
+fn resolve_select_core(p: &mut Parse, sel: &mut Select) -> Result<()> {
     let mut src = core::mem::take(&mut sel.p_src);
     {
         let mut nc = NameContext {
@@ -156,19 +329,475 @@ fn select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
         }
     }
     sel.p_src = src;
-    from::sqlite3_select_check_on_clauses(p, &sel)?;
-    from::sqlite3_simplify_outer_joins(&mut sel)?;
-    from::sqlite3_propagate_constants(p, &mut sel)?;
+    from::sqlite3_select_check_on_clauses(p, sel)?;
+    from::sqlite3_simplify_outer_joins(sel)?;
+    from::sqlite3_propagate_constants(p, sel)?;
     for it in &sel.p_e_list.a {
         if it.p_expr.has(EP_Subquery) {
             return Err(Error::Unsupported("vm: functions / subqueries"));
         }
     }
-    Ok(sel)
+    Ok(())
 }
 
-/// `sqlite3GenerateColumnNames` (short column names, the default).
+/// `sqlite3ExprIsInteger(p, &v, 0, bRSI)`. graphite's parser folds a
+/// negative integer literal into one `TK_INTEGER`; it is the
+/// `TK_UMINUS`-over-`EP_IntValue` form of SQLite when it fits in an `int`.
+fn expr_is_integer(mut e: &Expr, b_rsi: bool) -> Option<i32> {
+    let mut sign = 1i64;
+    loop {
+        if e.op == TK_INTEGER && e.has(EP_IntValue) {
+            if b_rsi && e.op2 != 0 {
+                return None;
+            }
+            return Some((e.i_value * sign) as i32);
+        }
+        if e.op == TK_INTEGER && e.i_value < 0 && e.i_value >= -(i32::MAX as i64) {
+            return Some((e.i_value * sign) as i32);
+        }
+        match e.op {
+            TK_UPLUS => e = e.left(),
+            TK_UMINUS => {
+                sign = -sign;
+                e = e.left();
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// `%r`: an ordinal number (1st, 2nd, 3rd, 4th, ..., 11th, 12th, 13th).
+fn ordinal(n: i32) -> String {
+    let suffix = match (n % 100, n % 10) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// Record and return a name-resolution error.
+fn resolve_error(p: &mut Parse, msg: String) -> Error {
+    p.error_msg(msg.clone());
+    Error::Error(msg)
+}
+
+/// `resolveOutOfRangeError`.
+fn resolve_out_of_range_error(p: &mut Parse, z_type: &str, i: i32, mx: i32) -> Error {
+    resolve_error(
+        p,
+        format!(
+            "{} {z_type} BY term out of range - should be between 1 and {mx}",
+            ordinal(i)
+        ),
+    )
+}
+
+/// `resolveAsName`: the 1-based result column whose AS-name is the
+/// identifier `e`, or 0.
+fn resolve_as_name(e_list: &ExprList, e: &Expr) -> u16 {
+    if e.op == TK_ID && e.p_left.is_none() {
+        let z_col = e.u_token.as_deref().unwrap_or("");
+        for (i, it) in e_list.a.iter().enumerate() {
+            if it.e_e_name == ENAME_NAME
+                && it
+                    .z_e_name
+                    .as_deref()
+                    .is_some_and(|z| z.eq_ignore_ascii_case(z_col))
+            {
+                return i as u16 + 1;
+            }
+        }
+    }
+    0
+}
+
+/// `sqlite3ExprAddCollateString`.
+fn expr_add_collate_string(e: Expr, z: &str) -> Expr {
+    let mut c = Expr::pexpr(TK_COLLATE, Some(e), None);
+    c.u_token = Some(z.to_string());
+    c.flags |= EP_Collate | EP_Skip;
+    c
+}
+
+/// `resolveAlias`: turn `e` into a copy of result column `i_col`, keeping a
+/// COLLATE on `e`.
+fn resolve_alias(e_list: &ExprList, i_col: usize, e: &mut Expr) {
+    let dup = e_list.a[i_col].p_expr.clone();
+    *e = if e.op == TK_COLLATE {
+        let z = e.u_token.clone().unwrap_or_default();
+        expr_add_collate_string(dup, &z)
+    } else {
+        dup
+    };
+}
+
+/// `sqlite3ResolveOrderGroupBy`: convert every term that refers to a result
+/// column into a copy of that column.
+fn sqlite3_resolve_order_group_by(
+    p: &mut Parse,
+    e_list: &ExprList,
+    order_by: &mut ExprList,
+    z_type: &str,
+) -> Result<()> {
+    if order_by.a.len() > 2000 {
+        return Err(resolve_error(
+            p,
+            format!("too many terms in {z_type} BY clause"),
+        ));
+    }
+    let n = e_list.n_expr();
+    for i in 0..order_by.a.len() {
+        let c = order_by.a[i].i_order_by_col as i32;
+        if c != 0 {
+            if c > n {
+                return Err(resolve_out_of_range_error(p, z_type, i as i32 + 1, n));
+            }
+            resolve_alias(e_list, c as usize - 1, &mut order_by.a[i].p_expr);
+        }
+    }
+    Ok(())
+}
+
+/// `resolveOrderGroupBy`: resolve the ORDER BY (or GROUP BY) terms of a
+/// singleton SELECT. Names that this port's resolver cannot bind (result
+/// aliases used inside an expression) make the statement `Unsupported`.
+fn resolve_order_group_by(
+    p: &mut Parse,
+    sel: &mut Select,
+    order_by: &mut ExprList,
+    z_type: &str,
+) -> Result<()> {
+    let n_result = sel.p_e_list.n_expr();
+    for i in 0..order_by.a.len() {
+        let e2 = sqlite3_expr_skip_collate_and_likely(&order_by.a[i].p_expr);
+        if !z_type.starts_with('G') {
+            let i_col = resolve_as_name(&sel.p_e_list, e2);
+            if i_col > 0 {
+                order_by.a[i].i_order_by_col = i_col;
+                continue;
+            }
+        }
+        if e2.op == TK_INTEGER && !e2.has(EP_IntValue) && expr_is_integer(e2, true).is_none() {
+            return Err(Error::Unsupported("vm: ORDER BY big integer"));
+        }
+        if let Some(i_col) = expr_is_integer(e2, true) {
+            if !(1..=0xffff).contains(&i_col) {
+                return Err(resolve_out_of_range_error(
+                    p,
+                    z_type,
+                    i as i32 + 1,
+                    n_result,
+                ));
+            }
+            order_by.a[i].i_order_by_col = i_col as u16;
+            continue;
+        }
+        order_by.a[i].i_order_by_col = 0;
+        let mut src = core::mem::take(&mut sel.p_src);
+        let rc = {
+            let mut nc = NameContext {
+                p_src_list: Some(&mut src),
+                nc_flags: 0,
+            };
+            sqlite3_resolve_expr_names(p, &mut nc, &mut order_by.a[i].p_expr)
+        };
+        sel.p_src = src;
+        if rc.is_err() {
+            // Result-set aliases inside ORDER BY expressions (NC_UEList)
+            // are not resolved by this port yet.
+            p.z_err_msg = None;
+            return Err(Error::Unsupported("vm: ORDER BY term not resolvable"));
+        }
+        if order_by.a[i].p_expr.has(EP_HasFunc | EP_Subquery) {
+            return Err(Error::Unsupported("vm: functions / subqueries"));
+        }
+        for (j, it) in sel.p_e_list.a.iter().enumerate() {
+            if sqlite3_expr_compare(Some(&order_by.a[i].p_expr), Some(&it.p_expr), -1) == 0 {
+                order_by.a[i].i_order_by_col = j as u16 + 1;
+            }
+        }
+    }
+    sqlite3_resolve_order_group_by(p, &sel.p_e_list, order_by, z_type)
+}
+
+/// `resolveOrderByTermToExprList`: match the (unresolved) ORDER BY term `e`
+/// of a compound against the result set of `sel`; 1-based column or 0.
+fn resolve_order_by_term_to_expr_list(p: &mut Parse, sel: &mut Select, e: &Expr) -> u16 {
+    let mut dup = e.clone();
+    let mut src = core::mem::take(&mut sel.p_src);
+    let rc = {
+        let mut nc = NameContext {
+            p_src_list: Some(&mut src),
+            nc_flags: 0,
+        };
+        sqlite3_resolve_expr_names(p, &mut nc, &mut dup)
+    };
+    sel.p_src = src;
+    // db->suppressErr: a failed resolution is just "no match".
+    p.z_err_msg = None;
+    if rc.is_err() {
+        return 0;
+    }
+    for (i, it) in sel.p_e_list.a.iter().enumerate() {
+        if sqlite3_expr_compare(Some(&it.p_expr), Some(&dup), -1) < 2 {
+            return i as u16 + 1;
+        }
+    }
+    0
+}
+
+/// `resolveCompoundOrderBy`: turn every ORDER BY term of a compound into the
+/// integer number of a result column, matching the arms left to right.
+/// `arms` is leftmost first.
+fn resolve_compound_order_by(
+    p: &mut Parse,
+    arms: &mut [Select],
+    order_by: &mut ExprList,
+) -> Result<()> {
+    if order_by.a.len() > 2000 {
+        return Err(resolve_error(
+            p,
+            "too many terms in ORDER BY clause".to_string(),
+        ));
+    }
+    for it in &mut order_by.a {
+        it.done = false;
+    }
+    let mut more_to_do = true;
+    let mut k = 0;
+    while k < arms.len() && more_to_do {
+        more_to_do = false;
+        let n_expr = arms[k].p_e_list.n_expr();
+        for i in 0..order_by.a.len() {
+            if order_by.a[i].done {
+                continue;
+            }
+            let e = sqlite3_expr_skip_collate_and_likely(&order_by.a[i].p_expr).clone();
+            if e.op == TK_INTEGER && !e.has(EP_IntValue) && expr_is_integer(&e, true).is_none() {
+                return Err(Error::Unsupported("vm: ORDER BY big integer"));
+            }
+            let i_col = if let Some(c) = expr_is_integer(&e, true) {
+                if c <= 0 || c > n_expr {
+                    return Err(resolve_out_of_range_error(p, "ORDER", i as i32 + 1, n_expr));
+                }
+                c as u16
+            } else {
+                let c = resolve_as_name(&arms[k].p_e_list, &e);
+                if c > 0 {
+                    c
+                } else {
+                    resolve_order_by_term_to_expr_list(p, &mut arms[k], &e)
+                }
+            };
+            if i_col > 0 {
+                // Convert the term into the integer iCol, keeping COLLATE.
+                let new = Expr::int(i_col as i32);
+                let item = &mut order_by.a[i];
+                if item.p_expr.op == TK_COLLATE && item.p_expr.has(EP_Skip) {
+                    let mut parent = &mut item.p_expr;
+                    while parent.left().op == TK_COLLATE && parent.left().has(EP_Skip) {
+                        parent = parent.p_left.as_deref_mut().expect("collate operand");
+                    }
+                    parent.p_left = Some(Box::new(new));
+                } else {
+                    item.p_expr = new;
+                }
+                item.i_order_by_col = i_col;
+                item.done = true;
+            } else {
+                more_to_do = true;
+            }
+        }
+        k += 1;
+    }
+    for (i, it) in order_by.a.iter().enumerate() {
+        if !it.done {
+            return Err(resolve_error(
+                p,
+                format!(
+                    "{} ORDER BY term does not match any column in the result set",
+                    ordinal(i as i32 + 1)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `sqlite3SelectOpName`.
+pub fn sqlite3_select_op_name(id: u8) -> &'static str {
+    match id {
+        TK_ALL => "UNION ALL",
+        TK_INTERSECT => "INTERSECT",
+        TK_EXCEPT => "EXCEPT",
+        _ => "UNION",
+    }
+}
+
+/// `sqlite3SelectWrongNumTermsError`.
+fn select_wrong_num_terms_error(p: &mut Parse, sel_flags: u32, op: u8) -> Error {
+    let msg = if sel_flags & SF_Values != 0 {
+        "all VALUES must have the same number of terms".to_string()
+    } else {
+        format!(
+            "SELECTs to the left and right of {} do not have the same number of result columns",
+            sqlite3_select_op_name(op)
+        )
+    };
+    resolve_error(p, msg)
+}
+
+/// Build an `ExprList` ORDER BY item (`sqlite3ExprListSetSortOrder`).
+fn order_term_from_ast(p: &mut Parse, t: &ast::OrderTerm) -> Result<ExprListItem> {
+    let e = expr_from_ast(&t.expr, &mut p.vars)?;
+    let i_sort_order: u8 = u8::from(t.descending);
+    let mut sort_flags = i_sort_order;
+    let mut b_nulls = false;
+    if let Some(first) = t.nulls_first {
+        b_nulls = true;
+        let e_nulls: u8 = if first { 0 } else { 1 };
+        if i_sort_order != e_nulls {
+            sort_flags |= KEYINFO_ORDER_BIGNULL;
+        }
+    }
+    Ok(ExprListItem {
+        p_expr: e,
+        sort_flags,
+        b_nulls,
+        ..ExprListItem::default()
+    })
+}
+
+/// Whether `e` contains a parameter (used to keep `LIMIT ?, ?` numbering
+/// honest: graphite's AST does not record which of LIMIT/OFFSET came first).
+fn ast_has_param(e: &ast::Expr) -> bool {
+    format!("{e:?}").contains("Parameter")
+}
+
+/// `sqlite3SelectPrep` for a (possibly compound) SELECT statement: build the
+/// `Select` objects (parse actions), expand them (`sqlite3SelectExpand`,
+/// rightmost arm first, as `sqlite3WalkSelect` visits them) and resolve
+/// names (`sqlite3ResolveSelectNames`). Returns the rightmost `Select`, its
+/// `p_prior` chain holding the arms to its left.
+pub fn sqlite3_select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
+    if s.values_rows > 1 {
+        // Multi-row VALUES: the co-routine of `sqlite3MultiValues`.
+        return Err(Error::Unsupported("vm: multi-row VALUES"));
+    }
+    // The arms, leftmost first, with their operators.
+    let mut arms_ast: Vec<(&ast::Select, u8)> = Vec::with_capacity(1 + s.compound.len());
+    arms_ast.push((s, TK_SELECT));
+    for (op, r) in &s.compound {
+        if !r.compound.is_empty() || r.values_rows > 1 || !r.order_by.is_empty() {
+            return Err(Error::Unsupported("vm: nested compound arm"));
+        }
+        let tk = match op {
+            ast::CompoundOp::Union => TK_UNION,
+            ast::CompoundOp::UnionAll => TK_ALL,
+            ast::CompoundOp::Intersect => TK_INTERSECT,
+            ast::CompoundOp::Except => TK_EXCEPT,
+        };
+        arms_ast.push((r, tk));
+    }
+    let is_compound = arms_ast.len() > 1;
+    // Parse actions, left to right.
+    let mut arms: Vec<Select> = Vec::with_capacity(arms_ast.len());
+    for (a, op) in &arms_ast {
+        let mut sel = select_new(p, a, a.values_rows > 0)?;
+        sel.op = *op;
+        if is_compound {
+            sel.sel_flags |= SF_Compound;
+        }
+        arms.push(sel);
+    }
+    let mut order_by: Option<ExprList> = None;
+    if !s.order_by.is_empty() {
+        let mut list = ExprList::default();
+        for t in &s.order_by {
+            list.a.push(order_term_from_ast(p, t)?);
+        }
+        order_by = Some(list);
+    }
+    if let (Some(l), Some(o)) = (&s.limit, &s.offset)
+        && ast_has_param(l)
+        && ast_has_param(o)
+    {
+        return Err(Error::Unsupported("vm: LIMIT/OFFSET parameters"));
+    }
+    let p_limit = match &s.limit {
+        Some(l) => {
+            let left = expr_from_ast(l, &mut p.vars)?;
+            let right = match &s.offset {
+                Some(o) => Some(expr_from_ast(o, &mut p.vars)?),
+                None => None,
+            };
+            Some((left, right))
+        }
+        None => None,
+    };
+    // sqlite3SelectExpand: the walker visits the rightmost arm first.
+    for i in (0..arms.len()).rev() {
+        select_expander(p, &mut arms[i])?;
+    }
+    // sqlite3ResolveSelectNames.
+    let n = arms.len();
+    let mut p_limit = p_limit;
+    if let Some((l, o)) = &mut p_limit {
+        let mut nc = NameContext {
+            p_src_list: None,
+            nc_flags: 0,
+        };
+        sqlite3_resolve_expr_names(p, &mut nc, l)?;
+        if let Some(o) = o {
+            sqlite3_resolve_expr_names(p, &mut nc, o)?;
+        }
+        if l.has(EP_HasFunc | EP_Subquery)
+            || o.as_ref().is_some_and(|o| o.has(EP_HasFunc | EP_Subquery))
+        {
+            return Err(Error::Unsupported("vm: functions / subqueries"));
+        }
+    }
+    for i in (0..n).rev() {
+        resolve_select_core(p, &mut arms[i])?;
+        if !is_compound && let Some(mut ob) = order_by.take() {
+            resolve_order_group_by(p, &mut arms[i], &mut ob, "ORDER")?;
+            order_by = Some(ob);
+        }
+        if i + 1 < n && arms[i].p_e_list.n_expr() != arms[i + 1].p_e_list.n_expr() {
+            let (f, op) = (arms[i + 1].sel_flags, arms[i + 1].op);
+            return Err(select_wrong_num_terms_error(p, f, op));
+        }
+    }
+    if is_compound && let Some(mut ob) = order_by.take() {
+        resolve_compound_order_by(p, &mut arms, &mut ob)?;
+        order_by = Some(ob);
+    }
+    // Link the arms: the rightmost owns ORDER BY and LIMIT.
+    let mut it = arms.into_iter();
+    let mut cur = it.next().expect("at least one arm");
+    for mut next in it {
+        next.p_prior = Some(Box::new(cur));
+        cur = next;
+    }
+    cur.p_order_by = order_by;
+    cur.p_limit = p_limit;
+    Ok(cur)
+}
+
+/// `sqlite3GenerateColumnNames` (short column names, the default): names
+/// come from the leftmost arm of a compound.
 fn generate_column_names(p: &mut Parse, sel: &Select) {
+    if !p.v.a_col_name.is_empty() {
+        // pParse->colNamesSet
+        return;
+    }
+    let mut sel = sel;
+    while let Some(prior) = &sel.p_prior {
+        sel = prior;
+    }
     let mut names = Vec::with_capacity(sel.p_e_list.a.len());
     for (i, it) in sel.p_e_list.a.iter().enumerate() {
         let e = &it.p_expr;
@@ -196,16 +825,331 @@ fn generate_column_names(p: &mut Parse, sel: &Select) {
     p.v.a_col_name = names;
 }
 
-/// `innerLoopLoadRow` / `selectInnerLoop` for `SRT_Output` (no sorter, no
-/// DISTINCT, no OFFSET).
+// ---------------------------------------------------------------------
+// Code generation helpers.
+// ---------------------------------------------------------------------
+
+/// `sqlite3ExprNNCollSeq`: the collating sequence of `e`, BINARY if none.
+fn expr_nn_coll_seq(p: &Parse, e: &Expr) -> Result<CollSeq> {
+    Ok(sqlite3_expr_coll_seq(p, e)?.unwrap_or_else(CollSeq::binary))
+}
+
+/// `sqlite3KeyInfoFromExprList`.
+fn sqlite3_key_info_from_expr_list(
+    p: &Parse,
+    list: &ExprList,
+    i_start: usize,
+    n_extra: usize,
+) -> Result<KeyInfo> {
+    let n_expr = list.a.len();
+    let mut ki = KeyInfo::alloc(n_expr - i_start, n_extra + 1);
+    for i in i_start..n_expr {
+        let it = &list.a[i];
+        ki.a_coll[i - i_start] = Some(expr_nn_coll_seq(p, &it.p_expr)?);
+        ki.a_sort_flags[i - i_start] = it.sort_flags;
+    }
+    Ok(ki)
+}
+
+/// `sqlite3ExprCodeMove`.
+fn sqlite3_expr_code_move(p: &mut Parse, i_from: i32, i_to: i32, n_reg: i32) {
+    p.v.add_op3(OP_Move, i_from, i_to, n_reg);
+}
+
+/// `computeLimitRegisters`.
+fn compute_limit_registers(p: &mut Parse, sel: &mut Select, i_break: i32) -> Result<()> {
+    if sel.i_limit != 0 {
+        return Ok(());
+    }
+    let Some((limit, offset)) = sel.p_limit.clone() else {
+        return Ok(());
+    };
+    let i_limit = p.alloc_mem();
+    sel.i_limit = i_limit;
+    if let Some(n) = expr_is_integer(&limit, false) {
+        p.v.add_op2(OP_Integer, n, i_limit);
+        p.v.comment("LIMIT counter");
+        if n == 0 {
+            p.v.goto(i_break);
+        } else if n >= 0 && sel.n_select_row > sqlite3_log_est(n as u64) {
+            sel.n_select_row = sqlite3_log_est(n as u64);
+            sel.sel_flags |= SF_FixedLimit;
+        }
+    } else {
+        sqlite3_expr_code(p, &limit, i_limit)?;
+        p.v.add_op1(OP_MustBeInt, i_limit);
+        p.v.comment("LIMIT counter");
+        p.may_abort();
+        p.v.add_op2(OP_IfNot, i_limit, i_break);
+    }
+    if let Some(off) = offset {
+        let i_offset = p.alloc_mem();
+        sel.i_offset = i_offset;
+        p.n_mem += 1; // the extra register for limit+offset
+        sqlite3_expr_code(p, &off, i_offset)?;
+        p.v.add_op1(OP_MustBeInt, i_offset);
+        p.may_abort();
+        p.v.comment("OFFSET counter");
+        p.v.add_op3(OP_OffsetLimit, i_limit, i_offset + 1, i_offset);
+        p.v.comment("LIMIT+OFFSET");
+    }
+    Ok(())
+}
+
+/// `codeOffset`.
+fn code_offset(p: &mut Parse, i_offset: i32, i_continue: i32) {
+    if i_offset > 0 {
+        p.v.add_op3(OP_IfPos, i_offset, i_continue, 1);
+        p.v.comment("OFFSET");
+    }
+}
+
+/// `codeDistinct`.
+fn code_distinct(
+    p: &mut Parse,
+    e_tnct_type: u8,
+    i_tab: i32,
+    addr_repeat: i32,
+    e_list: &ExprList,
+    reg_elem: i32,
+) -> Result<i32> {
+    let n_result_col = e_list.n_expr();
+    let mut i_ret = 0;
+    match e_tnct_type {
+        WHERE_DISTINCT_ORDERED => {
+            let reg_prev = p.n_mem + 1;
+            i_ret = reg_prev;
+            p.n_mem += n_result_col;
+            let i_jump = p.v.current_addr() + n_result_col;
+            for i in 0..n_result_col {
+                let coll = sqlite3_expr_coll_seq(p, &e_list.a[i as usize].p_expr)?;
+                if i < n_result_col - 1 {
+                    p.v.add_op3(OP_Ne, reg_elem + i, i_jump, reg_prev + i);
+                } else {
+                    p.v.add_op3(OP_Eq, reg_elem + i, addr_repeat, reg_prev + i);
+                }
+                p.v.change_p4(-1, coll.map_or(P4::NotUsed, P4::CollSeq));
+                p.v.change_p5(SQLITE_NULLEQ as u16);
+            }
+            p.v.add_op3(OP_Copy, reg_elem, reg_prev, n_result_col - 1);
+        }
+        WHERE_DISTINCT_UNIQUE => {}
+        _ => {
+            let r1 = p.get_temp_reg();
+            p.v.add_op4_int(OP_Found, i_tab, addr_repeat, reg_elem, n_result_col);
+            p.v.add_op3(OP_MakeRecord, reg_elem, n_result_col, r1);
+            p.v.add_op4_int(OP_IdxInsert, i_tab, r1, reg_elem, n_result_col);
+            p.v.change_p5(OPFLAG_USESEEKRESULT);
+            p.release_temp_reg(r1);
+            i_ret = i_tab;
+        }
+    }
+    Ok(i_ret)
+}
+
+/// `fixDistinctOpenEph`.
+fn fix_distinct_open_eph(p: &mut Parse, e_tnct_type: u8, i_val: i32, i_open_eph_addr: i32) {
+    if p.z_err_msg.is_none()
+        && (e_tnct_type == WHERE_DISTINCT_UNIQUE || e_tnct_type == WHERE_DISTINCT_ORDERED)
+    {
+        p.v.change_to_noop(i_open_eph_addr);
+        if i_open_eph_addr + 1 < p.v.current_addr()
+            && p.v.get_op(i_open_eph_addr + 1).opcode == OP_Explain
+        {
+            p.v.change_to_noop(i_open_eph_addr + 1);
+        }
+        if e_tnct_type == WHERE_DISTINCT_ORDERED {
+            let op = p.v.get_op(i_open_eph_addr);
+            op.opcode = OP_Null;
+            op.p1 = 1;
+            op.p2 = i_val;
+        }
+    }
+}
+
+/// `innerLoopLoadRow`.
+fn inner_loop_load_row(p: &mut Parse, sel: &Select, info: RowLoadInfo) -> Result<()> {
+    sqlite3_expr_code_expr_list(p, &sel.p_e_list, info.reg_result, 0, info.ecel_flags)?;
+    Ok(())
+}
+
+/// `makeSorterRecord`.
+fn make_sorter_record(
+    p: &mut Parse,
+    sort: &mut SortCtx,
+    sel: &Select,
+    reg_base: i32,
+    n_base: i32,
+) -> Result<i32> {
+    let n_ob_sat = sort.n_ob_sat;
+    let reg_out = p.alloc_mem();
+    if let Some(info) = sort.p_deferred_row_load {
+        inner_loop_load_row(p, sel, info)?;
+    }
+    p.v.add_op3(
+        OP_MakeRecord,
+        reg_base + n_ob_sat,
+        n_base - n_ob_sat,
+        reg_out,
+    );
+    Ok(reg_out)
+}
+
+/// `pushOntoSorter`.
+#[allow(clippy::too_many_arguments)]
+fn push_onto_sorter(
+    p: &mut Parse,
+    sort: &mut SortCtx,
+    sel: &Select,
+    reg_data: i32,
+    reg_orig_data: i32,
+    n_data: i32,
+    n_prefix_reg: i32,
+) -> Result<()> {
+    let b_seq = i32::from(sort.sort_flags & SORTFLAG_UseSorter == 0);
+    let n_expr = sort.order_by().n_expr();
+    let n_base = n_expr + b_seq + n_data;
+    let n_ob_sat = sort.n_ob_sat;
+    let mut reg_record = 0;
+    let mut i_skip = 0;
+    let reg_base = if n_prefix_reg != 0 {
+        reg_data - n_prefix_reg
+    } else {
+        let r = p.n_mem + 1;
+        p.n_mem += n_base;
+        r
+    };
+    let i_limit = if sel.i_offset != 0 {
+        sel.i_offset + 1
+    } else {
+        sel.i_limit
+    };
+    sort.label_done = p.make_label();
+    let ob = sort.order_by().clone();
+    let flags = SQLITE_ECEL_DUP
+        | if reg_orig_data != 0 {
+            SQLITE_ECEL_REF
+        } else {
+            0
+        };
+    sqlite3_expr_code_expr_list(p, &ob, reg_base, reg_orig_data, flags)?;
+    if b_seq != 0 {
+        p.v.add_op2(OP_Sequence, sort.i_e_cursor, reg_base + n_expr);
+    }
+    if n_prefix_reg == 0 && n_data > 0 {
+        sqlite3_expr_code_move(p, reg_data, reg_base + n_expr + b_seq, n_data);
+    }
+    if n_ob_sat > 0 {
+        reg_record = make_sorter_record(p, sort, sel, reg_base, n_base)?;
+        let reg_prev_key = p.n_mem + 1;
+        p.n_mem += n_ob_sat;
+        let n_key = n_expr - n_ob_sat + b_seq;
+        let addr_first = if b_seq != 0 {
+            p.v.add_op1(OP_IfNot, reg_base + n_expr)
+        } else {
+            p.v.add_op1(OP_SequenceTest, sort.i_e_cursor)
+        };
+        p.v.add_op3(OP_Compare, reg_prev_key, reg_base, n_ob_sat);
+        let addr_sort_index = sort.addr_sort_index;
+        let old_ki = match &p.v.get_op(addr_sort_index).p4 {
+            P4::KeyInfo(k) => (**k).clone(),
+            _ => return Err(Error::Unsupported("vm: sorter without KeyInfo")),
+        };
+        p.v.get_op(addr_sort_index).p2 = n_key + n_data;
+        let mut pki = old_ki.clone();
+        for f in pki.a_sort_flags.iter_mut().take(pki.n_key_field as usize) {
+            *f = 0;
+        }
+        p.v.change_p4(-1, P4::KeyInfo(Rc::new(pki)));
+        let new_ki = sqlite3_key_info_from_expr_list(
+            p,
+            &ob,
+            n_ob_sat as usize,
+            (old_ki.n_all_field - old_ki.n_key_field - 1) as usize,
+        )?;
+        p.v.get_op(addr_sort_index).p4 = P4::KeyInfo(Rc::new(new_ki));
+        let addr_jmp = p.v.current_addr();
+        p.v.add_op3(OP_Jump, addr_jmp + 1, 0, addr_jmp + 1);
+        sort.label_bk_out = p.make_label();
+        sort.reg_return = p.alloc_mem();
+        p.v.add_op2(OP_Gosub, sort.reg_return, sort.label_bk_out);
+        p.v.add_op1(OP_ResetSorter, sort.i_e_cursor);
+        if i_limit != 0 {
+            p.v.add_op2(OP_IfNot, i_limit, sort.label_done);
+        }
+        p.v.jump_here(addr_first);
+        sqlite3_expr_code_move(p, reg_base, reg_prev_key, n_ob_sat);
+        p.v.jump_here(addr_jmp);
+    }
+    if i_limit != 0 {
+        let i_csr = sort.i_e_cursor;
+        let a = p.v.current_addr() + 4;
+        p.v.add_op2(OP_IfNotZero, i_limit, a);
+        p.v.add_op2(OP_Last, i_csr, 0);
+        i_skip =
+            p.v.add_op4_int(OP_IdxLE, i_csr, 0, reg_base + n_ob_sat, n_expr - n_ob_sat);
+        p.v.add_op1(OP_Delete, i_csr);
+    }
+    if reg_record == 0 {
+        reg_record = make_sorter_record(p, sort, sel, reg_base, n_base)?;
+    }
+    let op = if sort.sort_flags & SORTFLAG_UseSorter != 0 {
+        OP_SorterInsert
+    } else {
+        OP_IdxInsert
+    };
+    p.v.add_op4_int(
+        op,
+        sort.i_e_cursor,
+        reg_record,
+        reg_base + n_ob_sat,
+        n_base - n_ob_sat,
+    );
+    if i_skip != 0 {
+        let to = if sort.label_ob_lopt != 0 {
+            sort.label_ob_lopt
+        } else {
+            p.v.current_addr()
+        };
+        p.v.change_p2(i_skip, to);
+    }
+    Ok(())
+}
+
+/// `selectInnerLoop`: code the inside of the inner loop of a SELECT.
+///
+/// `src_tab >= 0` pulls the row from that cursor instead of evaluating the
+/// result expressions.
+#[allow(clippy::too_many_arguments)]
 fn select_inner_loop(
     p: &mut Parse,
-    sel: &Select,
+    sel: &mut Select,
+    src_tab: i32,
+    mut sort: Option<&mut SortCtx>,
+    distinct: Option<&DistinctCtx>,
     dest: &mut SelectDest,
-    _i_continue: i32,
+    i_continue: i32,
+    i_break: i32,
 ) -> Result<()> {
-    let n_result_col = sel.p_e_list.n_expr();
+    let e_dest = dest.e_dest;
+    let i_parm = dest.i_sd_parm;
+    let mut n_prefix_reg = 0;
+    let has_distinct = distinct.map_or(WHERE_DISTINCT_NOOP, |d| d.e_tnct_type);
+    if sort.as_ref().is_some_and(|s| s.p_order_by.is_none()) {
+        sort = None;
+    }
+    if sort.is_none() && has_distinct == 0 {
+        code_offset(p, sel.i_offset, i_continue);
+    }
+    let mut n_result_col = sel.p_e_list.n_expr();
     if dest.i_sdst == 0 {
+        if let Some(s) = sort.as_deref() {
+            n_prefix_reg = s.order_by().n_expr();
+            if s.sort_flags & SORTFLAG_UseSorter == 0 {
+                n_prefix_reg += 1;
+            }
+            p.n_mem += n_prefix_reg;
+        }
         dest.i_sdst = p.n_mem + 1;
         p.n_mem += n_result_col;
     } else if dest.i_sdst + n_result_col > p.n_mem {
@@ -213,41 +1157,1136 @@ fn select_inner_loop(
     }
     dest.n_sdst = n_result_col;
     let reg_result = dest.i_sdst;
-    let ecel_flags = if dest.e_dest == SRT_Output {
-        SQLITE_ECEL_DUP
-    } else {
-        0
-    };
-    sqlite3_expr_code_expr_list(p, &sel.p_e_list, reg_result, 0, ecel_flags)?;
-    match dest.e_dest {
-        SRT_Output => {
-            p.v.add_op2(OP_ResultRow, reg_result, n_result_col);
+    let mut reg_orig = reg_result;
+    if src_tab >= 0 {
+        for i in 0..n_result_col {
+            p.v.add_op3(OP_Column, src_tab, i, reg_result + i);
+            let z = sel.p_e_list.a[i as usize]
+                .z_e_name
+                .clone()
+                .unwrap_or_default();
+            p.v.comment(z);
         }
-        _ => return Err(Error::Unsupported("vm: SELECT destination")),
+    } else if e_dest != SRT_Exists || has_distinct != 0 {
+        let mut ecel_flags = if e_dest == SRT_Mem || e_dest == SRT_Output || e_dest == SRT_Coroutine
+        {
+            SQLITE_ECEL_DUP
+        } else {
+            0
+        };
+        if let Some(s) = sort.as_deref()
+            && has_distinct == 0
+            && e_dest != SRT_EphemTab
+            && e_dest != SRT_Table
+        {
+            ecel_flags |= SQLITE_ECEL_OMITREF | SQLITE_ECEL_REF;
+            let ob = s.order_by();
+            for i in s.n_ob_sat..ob.n_expr() {
+                let j = ob.a[i as usize].i_order_by_col as i32;
+                if j > 0 {
+                    sel.p_e_list.a[j as usize - 1].i_order_by_col = (i + 1 - s.n_ob_sat) as u16;
+                }
+            }
+            for it in &sel.p_e_list.a {
+                if it.i_order_by_col > 0 {
+                    n_result_col -= 1;
+                    reg_orig = 0;
+                }
+            }
+        }
+        let info = RowLoadInfo {
+            reg_result,
+            ecel_flags,
+        };
+        if sel.i_limit != 0 && ecel_flags & SQLITE_ECEL_OMITREF != 0 && n_prefix_reg > 0 {
+            let s = sort.as_deref_mut().expect("sorter");
+            s.p_deferred_row_load = Some(info);
+            reg_orig = 0;
+        } else {
+            inner_loop_load_row(p, sel, info)?;
+        }
     }
+
+    // DISTINCT: skip rows seen before.
+    if has_distinct != 0 {
+        let d = distinct.expect("distinct context");
+        let i_tab = code_distinct(
+            p,
+            d.e_tnct_type,
+            d.tab_tnct,
+            i_continue,
+            &sel.p_e_list,
+            reg_result,
+        )?;
+        fix_distinct_open_eph(p, d.e_tnct_type, i_tab, d.addr_tnct);
+        if sort.is_none() {
+            code_offset(p, sel.i_offset, i_continue);
+        }
+    }
+
+    match e_dest {
+        SRT_Fifo | SRT_DistFifo | SRT_Table | SRT_EphemTab => {
+            let r1 = p.get_temp_range(n_prefix_reg + 1);
+            p.v.add_op3(OP_MakeRecord, reg_result, n_result_col, r1 + n_prefix_reg);
+            if e_dest == SRT_DistFifo {
+                let addr = p.v.current_addr() + 4;
+                p.v.add_op4_int(OP_Found, i_parm + 1, addr, r1, 0);
+                p.v.add_op4_int(OP_IdxInsert, i_parm + 1, r1, reg_result, n_result_col);
+            }
+            if let Some(s) = sort.as_deref_mut() {
+                push_onto_sorter(p, s, sel, r1 + n_prefix_reg, reg_orig, 1, n_prefix_reg)?;
+            } else {
+                let r2 = p.get_temp_reg();
+                p.v.add_op2(OP_NewRowid, i_parm, r2);
+                p.v.add_op3(OP_Insert, i_parm, r1, r2);
+                p.v.change_p5(OPFLAG_APPEND);
+                p.release_temp_reg(r2);
+            }
+            p.release_temp_range(r1, n_prefix_reg + 1);
+        }
+        SRT_Upfrom => {
+            if let Some(s) = sort.as_deref_mut() {
+                push_onto_sorter(p, s, sel, reg_result, reg_orig, n_result_col, n_prefix_reg)?;
+            } else {
+                let i2 = dest.i_sd_parm2;
+                let r1 = p.get_temp_reg();
+                p.v.add_op2(OP_IsNull, reg_result, i_break);
+                p.v.add_op3(
+                    OP_MakeRecord,
+                    reg_result + i32::from(i2 < 0),
+                    n_result_col - i32::from(i2 < 0),
+                    r1,
+                );
+                if i2 < 0 {
+                    p.v.add_op3(OP_Insert, i_parm, r1, reg_result);
+                } else {
+                    p.v.add_op4_int(OP_IdxInsert, i_parm, r1, reg_result, i2);
+                }
+            }
+        }
+        SRT_Set => {
+            if let Some(s) = sort.as_deref_mut() {
+                push_onto_sorter(p, s, sel, reg_result, reg_orig, n_result_col, n_prefix_reg)?;
+                dest.i_sd_parm2 = 0;
+            } else {
+                let r1 = p.get_temp_reg();
+                let aff = dest.z_aff_sdst.clone().unwrap_or_default();
+                p.v.add_op4(
+                    OP_MakeRecord,
+                    reg_result,
+                    n_result_col,
+                    r1,
+                    P4::Dynamic(aff),
+                );
+                p.v.add_op4_int(OP_IdxInsert, i_parm, r1, reg_result, n_result_col);
+                if dest.i_sd_parm2 != 0 {
+                    p.v.add_op4_int(OP_FilterAdd, dest.i_sd_parm2, 0, reg_result, n_result_col);
+                }
+                p.release_temp_reg(r1);
+            }
+        }
+        SRT_Exists => {
+            p.v.add_op2(OP_Integer, 1, i_parm);
+        }
+        SRT_Mem => {
+            if let Some(s) = sort.as_deref_mut() {
+                push_onto_sorter(p, s, sel, reg_result, reg_orig, n_result_col, n_prefix_reg)?;
+                dest.i_sd_parm = reg_result;
+            } else if reg_result != i_parm {
+                p.v.add_op3(OP_Copy, reg_result, i_parm, n_result_col - 1);
+            }
+        }
+        SRT_Coroutine | SRT_Output => {
+            if let Some(s) = sort.as_deref_mut() {
+                push_onto_sorter(p, s, sel, reg_result, reg_orig, n_result_col, n_prefix_reg)?;
+            } else if e_dest == SRT_Coroutine {
+                p.v.add_op1(OP_Yield, dest.i_sd_parm);
+            } else {
+                p.v.add_op2(OP_ResultRow, reg_result, n_result_col);
+            }
+        }
+        SRT_DistQueue | SRT_Queue => {
+            let so = dest
+                .p_order_by
+                .clone()
+                .ok_or(Error::Unsupported("vm: queue without ORDER BY"))?;
+            let n_key = so.n_expr();
+            let r1 = p.get_temp_reg();
+            let r2 = p.get_temp_range(n_key + 2);
+            let r3 = r2 + n_key + 1;
+            let mut addr_test = 0;
+            if e_dest == SRT_DistQueue {
+                addr_test =
+                    p.v.add_op4_int(OP_Found, i_parm + 1, 0, reg_result, n_result_col);
+            }
+            p.v.add_op3(OP_MakeRecord, reg_result, n_result_col, r3);
+            if e_dest == SRT_DistQueue {
+                p.v.add_op2(OP_IdxInsert, i_parm + 1, r3);
+                p.v.change_p5(OPFLAG_USESEEKRESULT);
+            }
+            for i in 0..n_key {
+                let c = so.a[i as usize].i_order_by_col as i32;
+                p.v.add_op2(OP_SCopy, reg_result + c - 1, r2 + i);
+            }
+            p.v.add_op2(OP_Sequence, i_parm, r2 + n_key);
+            p.v.add_op3(OP_MakeRecord, r2, n_key + 2, r1);
+            p.v.add_op4_int(OP_IdxInsert, i_parm, r1, r2, n_key + 2);
+            if addr_test != 0 {
+                p.v.jump_here(addr_test);
+            }
+            p.release_temp_reg(r1);
+            p.release_temp_range(r2, n_key + 2);
+        }
+        _ => {
+            // SRT_Discard
+        }
+    }
+
+    // Jump to the end of the loop if the LIMIT is reached (a sorter limits
+    // its own output).
+    if sort.is_none() && sel.i_limit != 0 {
+        p.v.add_op2(OP_DecrJumpZero, sel.i_limit, i_break);
+    }
+    Ok(())
+}
+
+/// `generateSortTail`: after the loop, run the sorter and output its rows.
+fn generate_sort_tail(
+    p: &mut Parse,
+    sel: &Select,
+    sort: &SortCtx,
+    mut n_column: i32,
+    dest: &mut SelectDest,
+) -> Result<()> {
+    let addr_break = sort.label_done;
+    let addr_continue = p.make_label();
+    let ob = sort.order_by();
+    let e_dest = dest.e_dest;
+    let i_parm = dest.i_sd_parm;
+    let a_out_ex = &sel.p_e_list.a;
+    let n_key = ob.n_expr() - sort.n_ob_sat;
+    if sort.label_bk_out != 0 {
+        p.v.add_op2(OP_Gosub, sort.reg_return, sort.label_bk_out);
+        p.v.goto(addr_break);
+        p.resolve_label(sort.label_bk_out);
+    }
+    let i_tab = sort.i_e_cursor;
+    let (reg_row, reg_rowid);
+    if e_dest == SRT_Output || e_dest == SRT_Coroutine || e_dest == SRT_Mem {
+        if e_dest == SRT_Mem && sel.i_offset != 0 {
+            p.v.add_op2(OP_Null, 0, dest.i_sdst);
+        }
+        reg_rowid = 0;
+        reg_row = dest.i_sdst;
+    } else {
+        reg_rowid = p.get_temp_reg();
+        if e_dest == SRT_EphemTab || e_dest == SRT_Table {
+            reg_row = p.get_temp_reg();
+            n_column = 0;
+        } else {
+            reg_row = p.get_temp_range(n_column);
+        }
+    }
+    let addr;
+    let i_sort_tab;
+    let b_seq;
+    if sort.sort_flags & SORTFLAG_UseSorter != 0 {
+        let reg_sort_out = p.alloc_mem();
+        i_sort_tab = p.n_tab;
+        p.n_tab += 1;
+        let mut addr_once = 0;
+        if sort.label_bk_out != 0 {
+            addr_once = p.v.add_op0(OP_Once);
+        }
+        p.v.add_op3(
+            OP_OpenPseudo,
+            i_sort_tab,
+            reg_sort_out,
+            n_key + 1 + n_column,
+        );
+        if addr_once != 0 {
+            p.v.jump_here(addr_once);
+        }
+        addr = 1 + p.v.add_op2(OP_SorterSort, i_tab, addr_break);
+        p.v.add_op3(OP_SorterData, i_tab, reg_sort_out, i_sort_tab);
+        b_seq = 0;
+    } else {
+        addr = 1 + p.v.add_op2(OP_Sort, i_tab, addr_break);
+        code_offset(p, sel.i_offset, addr_continue);
+        i_sort_tab = i_tab;
+        b_seq = 1;
+        if sel.i_offset > 0 {
+            p.v.add_op2(OP_AddImm, sel.i_limit, -1);
+        }
+    }
+    let mut i_col = n_key + b_seq - 1;
+    for it in a_out_ex.iter().take(n_column as usize) {
+        if it.i_order_by_col == 0 {
+            i_col += 1;
+        }
+    }
+    for i in (0..n_column).rev() {
+        let it = &a_out_ex[i as usize];
+        let i_read = if it.i_order_by_col != 0 {
+            it.i_order_by_col as i32 - 1
+        } else {
+            let r = i_col;
+            i_col -= 1;
+            r
+        };
+        p.v.add_op3(OP_Column, i_sort_tab, i_read, reg_row + i);
+        let z = it.z_e_name.clone().unwrap_or_default();
+        p.v.comment(z);
+    }
+    match e_dest {
+        SRT_Table | SRT_EphemTab => {
+            p.v.add_op3(OP_Column, i_sort_tab, n_key + b_seq, reg_row);
+            p.v.add_op2(OP_NewRowid, i_parm, reg_rowid);
+            p.v.add_op3(OP_Insert, i_parm, reg_row, reg_rowid);
+            p.v.change_p5(OPFLAG_APPEND);
+        }
+        SRT_Set => {
+            let aff = dest.z_aff_sdst.clone().unwrap_or_default();
+            p.v.add_op4(
+                OP_MakeRecord,
+                reg_row,
+                n_column,
+                reg_rowid,
+                P4::Dynamic(aff),
+            );
+            p.v.add_op4_int(OP_IdxInsert, i_parm, reg_rowid, reg_row, n_column);
+        }
+        SRT_Mem => {}
+        SRT_Upfrom => {
+            let i2 = dest.i_sd_parm2;
+            let r1 = p.get_temp_reg();
+            p.v.add_op3(
+                OP_MakeRecord,
+                reg_row + i32::from(i2 < 0),
+                n_column - i32::from(i2 < 0),
+                r1,
+            );
+            if i2 < 0 {
+                p.v.add_op3(OP_Insert, i_parm, r1, reg_row);
+            } else {
+                p.v.add_op4_int(OP_IdxInsert, i_parm, r1, reg_row, i2);
+            }
+        }
+        _ => {
+            if e_dest == SRT_Output {
+                p.v.add_op2(OP_ResultRow, dest.i_sdst, n_column);
+            } else {
+                p.v.add_op1(OP_Yield, dest.i_sd_parm);
+            }
+        }
+    }
+    if reg_rowid != 0 {
+        if e_dest == SRT_Set {
+            p.release_temp_range(reg_row, n_column);
+        } else {
+            p.release_temp_reg(reg_row);
+        }
+        p.release_temp_reg(reg_rowid);
+    }
+    p.resolve_label(addr_continue);
+    if sort.sort_flags & SORTFLAG_UseSorter != 0 {
+        p.v.add_op2(OP_SorterNext, i_tab, addr);
+    } else {
+        p.v.add_op2(OP_Next, i_tab, addr);
+    }
+    if sort.reg_return != 0 {
+        p.v.add_op1(OP_Return, sort.reg_return);
+    }
+    p.resolve_label(addr_break);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// The planner interface.
+// ---------------------------------------------------------------------
+
+/// What `sqlite3WhereBegin` reports back to `sqlite3Select`.
+struct WhereResult {
+    w: WhereInfo,
+    /// `sqlite3WhereIsOrdered`.
+    n_ob_sat: i32,
+    /// `sqlite3WhereIsDistinct`.
+    e_distinct: u8,
+}
+
+/// `sqlite3WhereBegin(pParse, pTabList, pWhere, pOrderBy, pResultSet, p,
+/// wctrlFlags, p->nSelectRow)` for a SELECT.
+fn select_where_begin(
+    p: &mut Parse,
+    sel: &Select,
+    order_by: Option<&ExprList>,
+    want_distinct: bool,
+    wctrl_flags: u16,
+) -> Result<WhereResult> {
+    let flags = wctrl_flags
+        | if want_distinct {
+            WHERE_WANT_DISTINCT
+        } else {
+            0
+        };
+    let w = sqlite3_where_begin(
+        p,
+        &sel.p_src,
+        sel.p_where.as_ref(),
+        order_by,
+        Some(&sel.p_e_list),
+        Some(sel),
+        flags,
+        i32::from(sel.n_select_row),
+    )?;
+    let n_ob_sat = w.is_ordered();
+    let e_distinct = w.is_distinct();
+    Ok(WhereResult {
+        w,
+        n_ob_sat,
+        e_distinct,
+    })
+}
+
+// ---------------------------------------------------------------------
+// sqlite3Select.
+// ---------------------------------------------------------------------
+
+/// `sqlite3Select`: code the (prepared) SELECT `sel` into `dest`.
+pub fn sqlite3_select(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -> Result<()> {
+    // Compound SELECTs recurse once per arm; past the native-stack budget
+    // leave the statement to the legacy engine.
+    if crate::util::stack::check().is_err() {
+        return Err(Error::Unsupported("vm: SELECT nested too deeply"));
+    }
+    // IgnorableDistinct(pDest): these destinations ignore ORDER BY too.
+    if dest.e_dest <= SRT_DistQueue {
+        if sel.p_order_by.is_some() {
+            sel.p_order_by = None; // selectOmitOrderBy
+        }
+        let limit_no_offset = sel.p_limit.as_ref().is_some_and(|l| l.1.is_none());
+        if (dest.e_dest != SRT_Exists || limit_no_offset)
+            && (dest.e_dest != SRT_Discard || sel.p_limit.is_none())
+        {
+            sel.sel_flags &= !SF_Distinct;
+        }
+    }
+    if dest.e_dest == SRT_Output {
+        generate_column_names(p, sel);
+    }
+    let is_agg = sel.sel_flags & SF_Aggregate != 0;
+    let mut s_sort = SortCtx {
+        p_order_by: sel.p_order_by.clone(),
+        ..SortCtx::default()
+    };
+
+    if sel.p_prior.is_some() {
+        return multi_select(p, sel, dest);
+    }
+
+    let mut s_distinct = DistinctCtx {
+        is_tnct: u8::from(sel.sel_flags & SF_Distinct != 0),
+        ..DistinctCtx::default()
+    };
+
+    // DISTINCT with an identical ORDER BY becomes a GROUP BY.
+    if sel.sel_flags & (SF_Distinct | SF_Aggregate) == SF_Distinct
+        && s_sort
+            .p_order_by
+            .as_ref()
+            .is_some_and(|ob| ob.a.len() == sel.p_e_list.a.len())
+    {
+        let mut e_list = sel.p_e_list.clone();
+        copy_sort_order(&mut e_list, s_sort.p_order_by.as_ref());
+        if expr_list_compare(&e_list, s_sort.p_order_by.as_ref().unwrap()) == 0 {
+            return Err(Error::Unsupported("vm: DISTINCT as GROUP BY"));
+        }
+    }
+    if is_agg {
+        return Err(Error::Unsupported("vm: aggregate queries"));
+    }
+
+    // The ORDER BY sorting index (made a no-op later if not needed).
+    if let Some(ob) = &s_sort.p_order_by {
+        let ki = sqlite3_key_info_from_expr_list(p, ob, 0, sel.p_e_list.a.len())?;
+        s_sort.i_e_cursor = p.n_tab;
+        p.n_tab += 1;
+        s_sort.addr_sort_index = p.v.add_op4(
+            OP_OpenEphemeral,
+            s_sort.i_e_cursor,
+            ob.n_expr() + 1 + sel.p_e_list.n_expr(),
+            0,
+            P4::KeyInfo(Rc::new(ki)),
+        );
+    } else {
+        s_sort.addr_sort_index = -1;
+    }
+
+    if dest.e_dest == SRT_EphemTab {
+        p.v.add_op2(OP_OpenEphemeral, dest.i_sd_parm, sel.p_e_list.n_expr());
+    }
+
+    // The limiter.
+    let i_end = p.make_label();
+    if sel.sel_flags & SF_FixedLimit == 0 {
+        sel.n_select_row = 320;
+    }
+    if sel.p_limit.is_some() {
+        compute_limit_registers(p, sel, i_end)?;
+    }
+    if sel.i_limit == 0 && s_sort.addr_sort_index >= 0 {
+        p.v.change_opcode(s_sort.addr_sort_index, OP_SorterOpen);
+        s_sort.sort_flags |= SORTFLAG_UseSorter;
+    }
+
+    // The ephemeral index for the distinct set.
+    if sel.sel_flags & SF_Distinct != 0 {
+        s_distinct.tab_tnct = p.n_tab;
+        p.n_tab += 1;
+        let ki = sqlite3_key_info_from_expr_list(p, &sel.p_e_list, 0, 0)?;
+        s_distinct.addr_tnct = p.v.add_op4(
+            OP_OpenEphemeral,
+            s_distinct.tab_tnct,
+            0,
+            0,
+            P4::KeyInfo(Rc::new(ki)),
+        );
+        p.v.change_p5(BTREE_UNORDERED);
+        s_distinct.e_tnct_type = WHERE_DISTINCT_UNORDERED;
+    } else {
+        s_distinct.e_tnct_type = WHERE_DISTINCT_NOOP;
+    }
+
+    // No aggregates and no GROUP BY.
+    let wctrl_flags = (sel.sel_flags & SF_FixedLimit) as u16;
+    let r = select_where_begin(
+        p,
+        sel,
+        s_sort.p_order_by.as_ref(),
+        s_distinct.is_tnct != 0,
+        wctrl_flags,
+    )?;
+    if r.w.n_row_out < sel.n_select_row {
+        sel.n_select_row = r.w.n_row_out;
+        if dest.e_dest <= SRT_DistQueue && dest.e_dest >= SRT_DistFifo {
+            sel.n_select_row -= 30;
+        }
+    }
+    if s_distinct.is_tnct != 0 && r.e_distinct != 0 {
+        s_distinct.e_tnct_type = r.e_distinct;
+    }
+    if let Some(ob) = &s_sort.p_order_by {
+        s_sort.n_ob_sat = r.n_ob_sat;
+        s_sort.label_ob_lopt = r.w.order_by_limit_opt_label();
+        if s_sort.n_ob_sat == ob.n_expr() {
+            s_sort.p_order_by = None;
+        }
+    }
+    if s_sort.addr_sort_index >= 0 && s_sort.p_order_by.is_none() {
+        p.v.change_to_noop(s_sort.addr_sort_index);
+    }
+    let w = r.w;
+    let (i_cont, i_brk) = (w.continue_label(), w.break_label());
+    select_inner_loop(
+        p,
+        sel,
+        -1,
+        Some(&mut s_sort),
+        Some(&s_distinct),
+        dest,
+        i_cont,
+        i_brk,
+    )?;
+    sqlite3_where_end(p, w)?;
+
+    if s_sort.p_order_by.is_some() {
+        let n = sel.p_e_list.n_expr();
+        generate_sort_tail(p, sel, &s_sort, n, dest)?;
+    }
+    p.resolve_label(i_end);
+    Ok(())
+}
+
+/// `sqlite3CopySortOrder`.
+fn copy_sort_order(p1: &mut ExprList, p2: Option<&ExprList>) -> bool {
+    match p2 {
+        Some(p2) if p1.a.len() == p2.a.len() => {
+            for (a, b) in p1.a.iter_mut().zip(&p2.a) {
+                a.sort_flags = b.sort_flags & KEYINFO_ORDER_DESC;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `sqlite3ExprListCompare(pA, pB, -1)`.
+fn expr_list_compare(a: &ExprList, b: &ExprList) -> i32 {
+    if a.a.len() != b.a.len() {
+        return 1;
+    }
+    for (x, y) in a.a.iter().zip(&b.a) {
+        if x.sort_flags != y.sort_flags {
+            return 1;
+        }
+        if sqlite3_expr_compare(Some(&x.p_expr), Some(&y.p_expr), -1) != 0 {
+            return 1;
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------
+// Compound SELECT.
+// ---------------------------------------------------------------------
+
+/// `multiSelectCollSeq`: the collating sequence of column `i_col` of the
+/// compound ending at `sel` (the leftmost arm that has one).
+fn multi_select_coll_seq(p: &Parse, sel: &Select, i_col: usize) -> Result<Option<CollSeq>> {
+    let mut ret = match &sel.p_prior {
+        Some(prior) => multi_select_coll_seq(p, prior, i_col)?,
+        None => None,
+    };
+    if ret.is_none()
+        && i_col < sel.p_e_list.a.len()
+        && (sel.sel_flags & SF_Values == 0 || sel.p_src.a.is_empty())
+    {
+        ret = sqlite3_expr_coll_seq(p, &sel.p_e_list.a[i_col].p_expr)?;
+    }
+    Ok(ret)
+}
+
+/// `multiSelectByMergeKeyInfo`: the KeyInfo for a compound's ORDER BY;
+/// also adds the implied COLLATE to every ORDER BY term.
+fn multi_select_by_merge_key_info(p: &Parse, sel: &mut Select, n_extra: usize) -> Result<KeyInfo> {
+    let mut ob = sel.p_order_by.take().unwrap_or_default();
+    let n = ob.a.len();
+    let mut ki = KeyInfo::alloc(n + n_extra, 1);
+    for i in 0..n {
+        let coll = if ob.a[i].p_expr.flags & EP_Collate != 0 {
+            sqlite3_expr_coll_seq(p, &ob.a[i].p_expr)?
+        } else {
+            let c = multi_select_coll_seq(p, sel, ob.a[i].i_order_by_col as usize - 1)?
+                .unwrap_or_else(CollSeq::binary);
+            let t = core::mem::take(&mut ob.a[i].p_expr);
+            ob.a[i].p_expr = expr_add_collate_string(t, &c.name);
+            Some(c)
+        };
+        ki.a_coll[i] = coll;
+        ki.a_sort_flags[i] = ob.a[i].sort_flags;
+    }
+    sel.p_order_by = Some(ob);
+    Ok(ki)
+}
+
+/// `selectIsUnionAll`.
+fn select_is_union_all(sel: &Select) -> bool {
+    let mut s = sel;
+    while let Some(prior) = &s.p_prior {
+        if s.op != TK_ALL {
+            return false;
+        }
+        s = prior;
+    }
+    true
+}
+
+/// `selectIsUnionAndUnionAll`.
+fn select_is_union_and_union_all(sel: &Select) -> bool {
+    let mut s = sel.p_prior.as_deref().expect("compound");
+    while s.p_prior.is_some() && s.op == TK_UNION {
+        s = s.p_prior.as_deref().expect("compound");
+    }
+    select_is_union_all(s)
+}
+
+/// `unionWithLimitOne`.
+fn union_with_limit_one(sel: &Select) -> bool {
+    if sel.op != TK_UNION {
+        return false;
+    }
+    match &sel.p_limit {
+        Some((l, None)) => expr_is_integer(l, false) == Some(1),
+        _ => false,
+    }
+}
+
+/// `multiSelect`: code a compound SELECT (`sel` is the rightmost arm).
+fn multi_select(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Result<()> {
+    let mut dest = p_dest.clone();
+    if dest.e_dest == SRT_EphemTab {
+        p.v.add_op2(OP_OpenEphemeral, dest.i_sd_parm, sel.p_e_list.n_expr());
+        dest.e_dest = SRT_Table;
+    }
+    if sel.sel_flags & SF_MultiValue != 0 {
+        return Err(Error::Unsupported("vm: multi-row VALUES"));
+    }
+    if sel.p_order_by.is_some() {
+        return multi_select_by_merge(p, sel, p_dest);
+    } else if !select_is_union_all(sel)
+        && !(union_with_limit_one(sel) && select_is_union_and_union_all(sel))
+    {
+        // EXCEPT, INTERSECT and UNION always merge: invent an ORDER BY 1.
+        let mut ob = ExprList::default();
+        ob.append(Expr::int(1));
+        ob.a[0].i_order_by_col = 1;
+        sel.p_order_by = Some(ob);
+        return multi_select_by_merge(p, sel, p_dest);
+    }
+    // UNION ALL without ORDER BY (or UNION with LIMIT 1): run the left
+    // compound, then this arm.
+    let mut prior = sel.p_prior.take().expect("compound");
+    prior.i_limit = sel.i_limit;
+    prior.i_offset = sel.i_offset;
+    prior.p_limit = sel.p_limit.clone();
+    let rc = sqlite3_select(p, &mut prior, &mut dest);
+    prior.p_limit = None;
+    rc?;
+    sel.i_limit = prior.i_limit;
+    sel.i_offset = prior.i_offset;
+    let mut addr = 0;
+    if sel.i_limit != 0 {
+        addr = p.v.add_op1(OP_IfNot, sel.i_limit);
+        p.v.comment("Jump ahead if LIMIT reached");
+        if sel.i_offset != 0 {
+            p.v.add_op3(OP_OffsetLimit, sel.i_limit, sel.i_offset + 1, sel.i_offset);
+        }
+    }
+    let rc = sqlite3_select(p, sel, &mut dest);
+    sel.n_select_row =
+        crate::vm::planner::sqlite3_log_est_add(sel.n_select_row, prior.n_select_row);
+    sel.p_prior = Some(prior);
+    rc?;
+    if let Some((l, _)) = &sel.p_limit
+        && let Some(n) = expr_is_integer(l, false)
+        && n > 0
+        && sel.n_select_row > sqlite3_log_est(n as u64)
+    {
+        sel.n_select_row = sqlite3_log_est(n as u64);
+    }
+    if addr != 0 {
+        p.v.jump_here(addr);
+    }
+    p_dest.i_sdst = dest.i_sdst;
+    p_dest.n_sdst = dest.n_sdst;
+    p_dest.i_sd_parm2 = dest.i_sd_parm2;
+    Ok(())
+}
+
+/// `generateOutputSubroutine`: the subroutine of `multiSelectByMerge` that
+/// outputs the current row of coroutine `p_in`.
+#[allow(clippy::too_many_arguments)]
+fn generate_output_subroutine(
+    p: &mut Parse,
+    sel: &Select,
+    p_in: &SelectDest,
+    dest: &mut SelectDest,
+    reg_return: i32,
+    reg_prev: i32,
+    key_info: Option<&Rc<KeyInfo>>,
+    i_break: i32,
+) -> Result<i32> {
+    let addr = p.v.current_addr();
+    let i_continue = p.make_label();
+    if reg_prev != 0 {
+        let addr1 = p.v.add_op1(OP_IfNot, reg_prev);
+        let ki = key_info.expect("dedup key info").clone();
+        let addr2 = p.v.add_op4(
+            OP_Compare,
+            p_in.i_sdst,
+            reg_prev + 1,
+            p_in.n_sdst,
+            P4::KeyInfo(ki),
+        );
+        p.v.add_op3(OP_Jump, addr2 + 2, i_continue, addr2 + 2);
+        p.v.jump_here(addr1);
+        p.v.add_op3(OP_Copy, p_in.i_sdst, reg_prev + 1, p_in.n_sdst - 1);
+        p.v.add_op2(OP_Integer, 1, reg_prev);
+    }
+    code_offset(p, sel.i_offset, i_continue);
+    match dest.e_dest {
+        SRT_Fifo | SRT_DistFifo | SRT_Table | SRT_EphemTab => {
+            let r1 = p.get_temp_reg();
+            let r2 = p.get_temp_reg();
+            let i_parm = dest.i_sd_parm;
+            p.v.add_op3(OP_MakeRecord, p_in.i_sdst, p_in.n_sdst, r1);
+            if dest.e_dest == SRT_DistFifo {
+                p.v.add_op4_int(OP_IdxInsert, i_parm + 1, r1, p_in.i_sdst, p_in.n_sdst);
+            }
+            p.v.add_op2(OP_NewRowid, i_parm, r2);
+            p.v.add_op3(OP_Insert, i_parm, r1, r2);
+            p.v.change_p5(OPFLAG_APPEND);
+            p.release_temp_reg(r2);
+            p.release_temp_reg(r1);
+        }
+        SRT_Exists => {
+            p.v.add_op2(OP_Integer, 1, dest.i_sd_parm);
+        }
+        SRT_Set => {
+            let r1 = p.get_temp_reg();
+            let aff = dest.z_aff_sdst.clone().unwrap_or_default();
+            p.v.add_op4(
+                OP_MakeRecord,
+                p_in.i_sdst,
+                p_in.n_sdst,
+                r1,
+                P4::Dynamic(aff),
+            );
+            p.v.add_op4_int(OP_IdxInsert, dest.i_sd_parm, r1, p_in.i_sdst, p_in.n_sdst);
+            if dest.i_sd_parm2 > 0 {
+                p.v.add_op4_int(OP_FilterAdd, dest.i_sd_parm2, 0, p_in.i_sdst, p_in.n_sdst);
+            }
+            p.release_temp_reg(r1);
+        }
+        SRT_Mem => {
+            sqlite3_expr_code_move(p, p_in.i_sdst, dest.i_sd_parm, p_in.n_sdst);
+        }
+        SRT_Coroutine => {
+            if dest.i_sdst == 0 {
+                dest.i_sdst = p.get_temp_range(p_in.n_sdst);
+                dest.n_sdst = p_in.n_sdst;
+            }
+            sqlite3_expr_code_move(p, p_in.i_sdst, dest.i_sdst, p_in.n_sdst);
+            p.v.add_op1(OP_Yield, dest.i_sd_parm);
+        }
+        SRT_DistQueue | SRT_Queue => {
+            let so = dest
+                .p_order_by
+                .clone()
+                .ok_or(Error::Unsupported("vm: queue without ORDER BY"))?;
+            let n_key = so.n_expr();
+            let i_parm = dest.i_sd_parm;
+            let r1 = p.get_temp_reg();
+            let r2 = p.get_temp_range(n_key + 2);
+            let r3 = r2 + n_key + 1;
+            p.v.add_op3(OP_MakeRecord, p_in.i_sdst, p_in.n_sdst, r3);
+            if dest.e_dest == SRT_DistQueue {
+                p.v.add_op2(OP_IdxInsert, i_parm + 1, r3);
+            }
+            for ii in 0..n_key {
+                let c = so.a[ii as usize].i_order_by_col as i32;
+                p.v.add_op2(OP_SCopy, p_in.i_sdst + c - 1, r2 + ii);
+            }
+            p.v.add_op2(OP_Sequence, i_parm, r2 + n_key);
+            p.v.add_op3(OP_MakeRecord, r2, n_key + 2, r1);
+            p.v.add_op4_int(OP_IdxInsert, i_parm, r1, r2, n_key + 2);
+            p.release_temp_reg(r1);
+            p.release_temp_range(r2, n_key + 2);
+        }
+        SRT_Discard => {}
+        _ => {
+            p.v.add_op2(OP_ResultRow, p_in.i_sdst, p_in.n_sdst);
+        }
+    }
+    if sel.i_limit != 0 {
+        p.v.add_op2(OP_DecrJumpZero, sel.i_limit, i_break);
+    }
+    p.resolve_label(i_continue);
+    p.v.add_op1(OP_Return, reg_return);
+    Ok(addr)
+}
+
+/// Split the compound chain ending at `sel` into the right group (from
+/// `sel` down to the split point, which keeps no prior) and the left group
+/// (returned): the `pSplit->pPrior = 0` of `multiSelectByMerge`.
+/// `depth` is how many `p_prior` links separate `sel` from `pSplit`.
+fn detach_prior_at(sel: &mut Select, depth: usize) -> Box<Select> {
+    if depth == 0 {
+        sel.p_prior.take().expect("compound")
+    } else {
+        detach_prior_at(sel.p_prior.as_deref_mut().expect("compound"), depth - 1)
+    }
+}
+
+/// Undo [`detach_prior_at`].
+fn reattach_prior_at(sel: &mut Select, depth: usize, prior: Box<Select>) {
+    if depth == 0 {
+        sel.p_prior = Some(prior);
+    } else {
+        reattach_prior_at(
+            sel.p_prior.as_deref_mut().expect("compound"),
+            depth - 1,
+            prior,
+        );
+    }
+}
+
+/// `multiSelectByMerge`: code a compound SELECT with an ORDER BY as two
+/// co-routines merged in order.
+fn multi_select_by_merge(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Result<()> {
+    let label_end = p.make_label();
+    let label_cmpr = p.make_label();
+    let op = sel.op;
+    let mut n_order_by = sel.p_order_by.as_ref().map_or(0, |o| o.a.len());
+
+    // For operators other than UNION ALL (anywhere to the left), make the
+    // ORDER BY cover every result column.
+    let needs_all = {
+        let mut s: Option<&Select> = Some(sel);
+        while let Some(x) = s {
+            if x.op != TK_ALL {
+                break;
+            }
+            s = x.p_prior.as_deref();
+        }
+        s.is_some_and(|x| x.p_prior.is_some())
+    };
+    if needs_all {
+        let n_expr = sel.p_e_list.n_expr();
+        let ob = sel.p_order_by.as_mut().expect("ORDER BY");
+        for i in 1..=n_expr {
+            if !ob.a.iter().any(|it| it.i_order_by_col as i32 == i) {
+                ob.append(Expr::int(i));
+                ob.a[n_order_by].i_order_by_col = i as u16;
+                n_order_by += 1;
+            }
+        }
+    }
+
+    // The comparison permutation.
+    let mut a_permute: Option<Vec<u32>> = None;
+    {
+        let ob = sel.p_order_by.as_ref().expect("ORDER BY");
+        let mut perm = Vec::with_capacity(n_order_by + 1);
+        perm.push(n_order_by as u32);
+        let mut b_keep = false;
+        for (i, it) in ob.a.iter().enumerate() {
+            let v = it.i_order_by_col as u32 - 1;
+            perm.push(v);
+            if v != i as u32 {
+                b_keep = true;
+            }
+        }
+        if b_keep {
+            a_permute = Some(perm);
+        }
+    }
+    let key_merge = Rc::new(multi_select_by_merge_key_info(p, sel, 1)?);
+
+    // Registers and KeyInfo for duplicate removal.
+    let (reg_prev, key_dup) = if op == TK_ALL {
+        (0, None)
+    } else {
+        let n_expr = sel.p_e_list.n_expr();
+        let reg_prev = p.n_mem + 1;
+        p.n_mem += n_expr + 1;
+        p.v.add_op2(OP_Integer, 0, reg_prev);
+        let mut kd = KeyInfo::alloc(n_expr as usize, 1);
+        let ob = sel.p_order_by.as_ref().expect("ORDER BY");
+        for (i, it) in ob.a.iter().enumerate() {
+            kd.a_coll[it.i_order_by_col as usize - 1] = key_merge.a_coll[i].clone();
+        }
+        (reg_prev, Some(Rc::new(kd)))
+    };
+
+    // Separate the left and the right query.
+    let mut n_select = 1;
+    if op == TK_ALL || op == TK_UNION {
+        let mut s: &Select = sel;
+        while let Some(prior) = &s.p_prior {
+            if s.op != op {
+                break;
+            }
+            n_select += 1;
+            s = prior;
+        }
+    }
+    // depth of pSplit below `sel`.
+    let split_depth = if n_select <= 3 {
+        0
+    } else {
+        let mut d = 0;
+        let mut i = 2;
+        while i < n_select {
+            d += 1;
+            i += 2;
+        }
+        d
+    };
+    let mut prior = detach_prior_at(sel, split_depth);
+    prior.p_order_by = sel.p_order_by.clone();
+    {
+        let mut ob = sel.p_order_by.take().expect("ORDER BY");
+        sqlite3_resolve_order_group_by(p, &sel.p_e_list, &mut ob, "ORDER")?;
+        sel.p_order_by = Some(ob);
+        let mut ob = prior.p_order_by.take().expect("ORDER BY");
+        sqlite3_resolve_order_group_by(p, &prior.p_e_list, &mut ob, "ORDER")?;
+        prior.p_order_by = Some(ob);
+    }
+
+    // The limit registers.
+    compute_limit_registers(p, sel, label_end)?;
+    let (reg_limit_a, reg_limit_b) =
+        if sel.i_limit != 0 && (op == TK_ALL || union_with_limit_one(sel)) {
+            let a = p.alloc_mem();
+            let b = p.alloc_mem();
+            let src = if sel.i_offset != 0 {
+                sel.i_offset + 1
+            } else {
+                sel.i_limit
+            };
+            p.v.add_op2(OP_Copy, src, a);
+            p.v.add_op2(OP_Copy, a, b);
+            (a, b)
+        } else {
+            (0, 0)
+        };
+    let saved_p_limit = sel.p_limit.take();
+
+    let reg_addr_a = p.alloc_mem();
+    let reg_addr_b = p.alloc_mem();
+    let reg_out_a = p.alloc_mem();
+    let reg_out_b = p.alloc_mem();
+    let mut dest_a = sqlite3_select_dest_init(SRT_Coroutine, reg_addr_a);
+    let mut dest_b = sqlite3_select_dest_init(SRT_Coroutine, reg_addr_b);
+
+    // Co-routine A: the left SELECT.
+    let addr_select_a = p.v.current_addr() + 1;
+    let addr1 = p.v.add_op3(OP_InitCoroutine, reg_addr_a, 0, addr_select_a);
+    p.v.comment("SUBR: next-A");
+    prior.i_limit = reg_limit_a;
+    sqlite3_select(p, &mut prior, &mut dest_a)?;
+    p.end_coroutine(reg_addr_a);
+    p.v.jump_here(addr1);
+
+    // Co-routine B: the right SELECT.
+    let addr_select_b = p.v.current_addr() + 1;
+    let addr1 = p.v.add_op3(OP_InitCoroutine, reg_addr_b, 0, addr_select_b);
+    p.v.comment("SUBR: next-B");
+    let saved_limit = sel.i_limit;
+    let saved_offset = sel.i_offset;
+    sel.i_limit = reg_limit_b;
+    sel.i_offset = 0;
+    sqlite3_select(p, sel, &mut dest_b)?;
+    sel.i_limit = saved_limit;
+    sel.i_offset = saved_offset;
+    p.end_coroutine(reg_addr_b);
+
+    // outA / outB.
+    p.v.noop_comment("SUBR: out-A");
+    let addr_out_a = generate_output_subroutine(
+        p,
+        sel,
+        &dest_a,
+        p_dest,
+        reg_out_a,
+        reg_prev,
+        key_dup.as_ref(),
+        label_end,
+    )?;
+    let mut addr_out_b = 0;
+    if op == TK_ALL || op == TK_UNION {
+        p.v.noop_comment("SUBR: out-B");
+        addr_out_b = generate_output_subroutine(
+            p,
+            sel,
+            &dest_b,
+            p_dest,
+            reg_out_b,
+            reg_prev,
+            key_dup.as_ref(),
+            label_end,
+        )?;
+    }
+
+    // EofA.
+    let (addr_eof_a, addr_eof_a_no_b);
+    if op == TK_EXCEPT || op == TK_INTERSECT {
+        addr_eof_a = label_end;
+        addr_eof_a_no_b = label_end;
+    } else {
+        p.v.noop_comment("SUBR: eof-A");
+        addr_eof_a = p.v.add_op2(OP_Gosub, reg_out_b, addr_out_b);
+        p.v.comment("out-B");
+        addr_eof_a_no_b = p.v.add_op2(OP_Yield, reg_addr_b, label_end);
+        p.v.comment("next-B");
+        p.v.goto(addr_eof_a);
+        sel.n_select_row =
+            crate::vm::planner::sqlite3_log_est_add(sel.n_select_row, prior.n_select_row);
+    }
+
+    // EofB.
+    let addr_eof_b;
+    if op == TK_INTERSECT {
+        addr_eof_b = addr_eof_a;
+        if sel.n_select_row > prior.n_select_row {
+            sel.n_select_row = prior.n_select_row;
+        }
+    } else {
+        p.v.noop_comment("SUBR: eof-B");
+        addr_eof_b = p.v.add_op2(OP_Gosub, reg_out_a, addr_out_a);
+        p.v.comment("out-A");
+        p.v.add_op2(OP_Yield, reg_addr_a, label_end);
+        p.v.comment("next-A");
+        p.v.goto(addr_eof_b);
+    }
+
+    // A<B.
+    let mut addr_alt_b = p.v.add_op2(OP_Gosub, reg_out_a, addr_out_a);
+    p.v.comment("out-A");
+    p.v.add_op2(OP_Yield, reg_addr_a, addr_eof_a);
+    p.v.comment("next-A");
+    p.v.goto(label_cmpr);
+
+    // A==B.
+    let addr_aeq_b = if op == TK_ALL {
+        addr_alt_b
+    } else if op == TK_INTERSECT {
+        let a = addr_alt_b;
+        addr_alt_b += 1;
+        a
+    } else {
+        addr_alt_b + 1
+    };
+
+    // A>B.
+    let mut addr_agt_b = p.v.current_addr();
+    if op == TK_ALL || op == TK_UNION {
+        p.v.add_op2(OP_Gosub, reg_out_b, addr_out_b);
+        p.v.comment("out-B");
+        p.v.add_op2(OP_Yield, reg_addr_b, addr_eof_b);
+        p.v.comment("next-B");
+        p.v.goto(label_cmpr);
+    } else {
+        addr_agt_b += 1;
+    }
+
+    // Initialization.
+    p.v.jump_here(addr1);
+    p.v.add_op2(OP_Yield, reg_addr_a, addr_eof_a_no_b);
+    p.v.comment("next-A");
+    p.v.add_op2(OP_Yield, reg_addr_b, addr_eof_b);
+    p.v.comment("next-B");
+
+    // The merge loop.
+    if let Some(perm) = &a_permute {
+        p.v.add_op4(OP_Permutation, 0, 0, 0, P4::IntArray(perm[1..].to_vec()));
+    }
+    p.resolve_label(label_cmpr);
+    p.v.add_op4(
+        OP_Compare,
+        dest_a.i_sdst,
+        dest_b.i_sdst,
+        n_order_by as i32,
+        P4::KeyInfo(key_merge),
+    );
+    if a_permute.is_some() {
+        p.v.change_p5(OPFLAG_PERMUTE);
+    }
+    p.v.add_op3(OP_Jump, addr_alt_b, addr_aeq_b, addr_agt_b);
+    p.resolve_label(label_end);
+
+    // Reassemble the compound.
+    prior.p_order_by = None;
+    reattach_prior_at(sel, split_depth, prior);
+    sel.p_limit = saved_p_limit;
     Ok(())
 }
 
 /// `sqlite3Select` for a top-level SELECT statement (`SRT_Output`).
 pub fn sqlite3_select_stmt(p: &mut Parse, s: &ast::Select) -> Result<()> {
-    let sel = select_prep(p, s)?;
-    generate_column_names(p, &sel);
+    let mut sel = sqlite3_select_prep(p, s)?;
     let mut dest = sqlite3_select_dest_init(SRT_Output, 0);
     p.v.b_is_reader = true;
-    let i_end = p.make_label();
-    let w = sqlite3_where_begin(
-        p,
-        &sel.p_src,
-        sel.p_where.as_ref(),
-        None,
-        Some(&sel.p_e_list),
-        Some(&sel),
-        0,
-        0,
-    )?;
-    let i_cont = w.continue_label();
-    select_inner_loop(p, &sel, &mut dest, i_cont)?;
-    sqlite3_where_end(p, w)?;
-    p.resolve_label(i_end);
-    Ok(())
+    sqlite3_select(p, &mut sel, &mut dest)
 }

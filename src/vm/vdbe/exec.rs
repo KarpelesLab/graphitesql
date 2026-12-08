@@ -1381,10 +1381,14 @@ impl<'v> VdbeExec<'v> {
                             s.pos = 0;
                         }
                     } else {
+                        // sqlite3BtreeClearTable: the cursor (and its
+                        // OP_Sequence counter) survives.
                         let ki = c.key_info.clone();
                         let n_field = c.n_field;
+                        let seq_count = c.seq_count;
                         let wp = ephemeral_pager()?;
                         self.open_ephemeral(op.p1, n_field, ki, wp)?;
+                        cur!(self.cursors, op.p1).seq_count = seq_count;
                     }
                 }
                 OP_CreateBtree => {
@@ -2347,10 +2351,11 @@ impl<'v> VdbeExec<'v> {
 
 impl Sorter {
     /// `sqlite3VdbeSorterRewind`: sort the records on the key fields. Equal
-    /// keys come out newest first, as from SQLite's in-memory merge sort.
+    /// keys keep their insertion order, as from SQLite's in-memory merge
+    /// sort (`vdbeSorterSort` merges each older record ahead of the newer
+    /// ones it ties with).
     pub fn sort(&mut self, ki: &KeyInfo) {
         self.pos = 0;
-        self.records.reverse();
         let mut scratch: Vec<Mem> = Vec::new();
         self.records.sort_by(|a, b| {
             record_unpack(ki, b, &mut scratch);

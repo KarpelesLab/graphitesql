@@ -720,11 +720,6 @@ pub fn sqlite3_where_begin(
         }
     }
 
-    if w.p_order_by.is_some() {
-        // wherePathSatisfiesOrderBy is not ported yet.
-        return Err(Error::Unsupported("vm: ORDER BY / DISTINCT in the planner"));
-    }
-
     // Construct the WhereLoop objects.
     if n_tab_list != 1 || !where_::where_short_cut(p, &mut w)? {
         where_::where_loop_add_all(p, &mut w)?;
