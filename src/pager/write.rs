@@ -15,6 +15,7 @@
 //! read-your-writes consistent. It implements [`PageSource`], so the existing
 //! b-tree cursors and schema reader work over it unchanged.
 
+use super::overlay::Overlay;
 use super::pcache::{self, PageCache};
 use super::wal::{SharedWalIndex, WalSnapshot};
 use super::{Page, PageSource};
@@ -150,7 +151,7 @@ pub struct WritePager {
     /// Logical page count including not-yet-flushed allocations. A `Cell` for
     /// the same statement-boundary refresh reason as [`disk_pages`](Self::disk_pages).
     page_count: Cell<u32>,
-    overlay: BTreeMap<u32, Vec<u8>>,
+    overlay: Overlay,
     /// The `-wal` file handle, when one was supplied (file-backed databases).
     wal_file: Option<Box<dyn File>>,
     /// WAL runtime state; `Some` when the database is in WAL mode.
@@ -224,7 +225,10 @@ pub struct WritePager {
 /// A snapshot of the pager's staged state captured by `SAVEPOINT`.
 struct Savepoint {
     name: String,
-    overlay: BTreeMap<u32, Vec<u8>>,
+    /// Whether nothing was staged when the savepoint opened (it then
+    /// represents exactly the committed state). The staged pages themselves
+    /// are restored from the [`Overlay`]'s per-savepoint undo log.
+    overlay_was_empty: bool,
     header: DatabaseHeader,
     page_count: u32,
 }
@@ -342,7 +346,7 @@ impl WritePager {
             page_size,
             disk_pages: Cell::new(pages),
             page_count: Cell::new(page_count),
-            overlay: BTreeMap::new(),
+            overlay: Overlay::new(),
             wal_file,
             wal,
             held: Cell::new(crate::vfs::LockLevel::Unlocked),
@@ -431,7 +435,7 @@ impl WritePager {
             page_size: page_size as usize,
             disk_pages: Cell::new(0),
             page_count: Cell::new(1),
-            overlay: BTreeMap::new(),
+            overlay: Overlay::new(),
             wal_file,
             wal: None,
             held: Cell::new(crate::vfs::LockLevel::Unlocked),
@@ -497,8 +501,45 @@ impl WritePager {
     /// before — the read-only path stays correct even if the exec layer never calls
     /// the revalidation hook.
     pub fn read_page(&self, number: u32) -> Result<Vec<u8>> {
+        let rc = self.read_page_rc(number)?;
+        Ok(Rc::try_unwrap(rc).unwrap_or_else(|rc| rc.as_ref().clone()))
+    }
+
+    /// Run `f` over the current bytes of page `number` without copying them
+    /// when the page is staged or cached (the common case on the write path).
+    pub fn with_page<R>(&self, number: u32, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
         if let Some(bytes) = self.overlay.get(&number) {
-            return Ok(bytes.clone());
+            return Ok(f(bytes));
+        }
+        let rc = self.read_page_rc(number)?;
+        Ok(f(&rc))
+    }
+
+    /// Mutable access to page `number` for an in-place edit: stages it in the
+    /// overlay (reading it first if needed) and records its pre-image for any
+    /// open savepoint, exactly as a [`write_page`](Self::write_page) of the
+    /// edited bytes would.
+    pub fn page_mut(&mut self, number: u32) -> Result<&mut Vec<u8>> {
+        self.acquire_write_intent()?;
+        if !self.overlay.contains_key(&number) {
+            let bytes = self.read_page(number)?;
+            self.overlay.insert(number, bytes);
+        }
+        Ok(self
+            .overlay
+            .get_mut(number)
+            .expect("page staged just above"))
+    }
+
+    /// Whether `PRAGMA secure_delete` is on (freed cell bytes must be zeroed).
+    pub fn secure_delete(&self) -> bool {
+        self.secure_delete
+    }
+
+    /// [`read_page`](Self::read_page), sharing the buffer when possible.
+    fn read_page_rc(&self, number: u32) -> Result<Rc<Vec<u8>>> {
+        if let Some(bytes) = self.overlay.get(&number) {
+            return Ok(Rc::clone(bytes));
         }
         // In WAL mode, the newest committed version of a page (up to this
         // connection's pinned snapshot) may live in the shared wal-index; any page
@@ -513,7 +554,7 @@ impl WritePager {
                 .index
                 .with(|ix| ix.find_frame(number, w.snapshot.get().mx_frame))
             {
-                return Ok(bytes);
+                return Ok(Rc::new(bytes));
             }
             let db_size = w.db_size.get();
             if number == 0 || number > db_size {
@@ -522,7 +563,7 @@ impl WritePager {
             let mut buf = vec![0u8; self.page_size];
             self.file
                 .read_exact_at(&mut buf, (number as u64 - 1) * self.page_size as u64)?;
-            return Ok(buf);
+            return Ok(Rc::new(buf));
         }
         if number == 0 || number > self.disk_pages.get() {
             return Err(Error::Corrupt(format!("page {number} out of range")));
@@ -533,19 +574,18 @@ impl WritePager {
         let cacheable = self.held.get() >= crate::vfs::LockLevel::Reserved
             || self.read_cache_token.get().is_some();
         if cacheable && let Some(bytes) = self.read_cache.borrow_mut().get(number) {
-            return Ok(bytes.as_ref().clone());
+            return Ok(bytes);
         }
         let mut buf = vec![0u8; self.page_size];
         self.file
             .read_exact_at(&mut buf, (number as u64 - 1) * self.page_size as u64)?;
+        let data = Rc::new(buf);
         if cacheable {
-            let data = Rc::new(buf);
             self.read_cache
                 .borrow_mut()
                 .insert(number, Rc::clone(&data));
-            return Ok(data.as_ref().clone());
         }
-        Ok(buf)
+        Ok(data)
     }
 
     /// Revalidate the clean read cache against the database's on-disk **change
@@ -994,7 +1034,7 @@ impl WritePager {
         self.committed_header = hdr;
         let pc = self.page_count.get();
         for sp in &mut self.savepoints {
-            if sp.overlay.is_empty() {
+            if sp.overlay_was_empty {
                 sp.header = self.header.clone();
                 sp.page_count = pc;
             }
@@ -1654,7 +1694,7 @@ impl WritePager {
 
     /// Discard all staged changes (ROLLBACK).
     pub fn rollback(&mut self) {
-        self.overlay.clear();
+        self.overlay.reset();
         // `header` was mutated in place during the transaction (freelist
         // trunk/count, `largest_root_page`, `user_version`, …); restore it to the
         // last committed state. Skipping this leaves a stale freelist pointer that
@@ -1673,9 +1713,10 @@ impl WritePager {
 
     /// Open a savepoint, snapshotting the current staged state.
     pub fn savepoint(&mut self, name: &str) {
+        self.overlay.push_savepoint();
         self.savepoints.push(Savepoint {
             name: String::from(name),
-            overlay: self.overlay.clone(),
+            overlay_was_empty: self.overlay.is_empty(),
             header: self.header.clone(),
             page_count: self.page_count.get(),
         });
@@ -1696,6 +1737,7 @@ impl WritePager {
         {
             Some(idx) => {
                 self.savepoints.truncate(idx);
+                self.overlay.release(idx);
                 Ok(())
             }
             None => Err(Error::Error(format!("no such savepoint: {name}"))),
@@ -1711,8 +1753,8 @@ impl WritePager {
             .rposition(|s| s.name.eq_ignore_ascii_case(name))
         {
             Some(idx) => {
+                self.overlay.rollback_to(idx);
                 let snap = &self.savepoints[idx];
-                self.overlay = snap.overlay.clone();
                 self.header = snap.header.clone();
                 self.page_count.set(snap.page_count);
                 self.savepoints.truncate(idx + 1);
@@ -1744,7 +1786,7 @@ impl WritePager {
         self.header.change_counter = self.header.change_counter.wrapping_add(1);
         self.header.size_in_pages = self.page_count.get();
         self.header.version_valid_for = self.header.change_counter;
-        let mut page1 = self.overlay.get(&1).cloned().unwrap_or(self.read_page(1)?);
+        let mut page1 = self.read_page(1)?;
         self.header.write_to(&mut page1)?;
         self.overlay.insert(1, page1);
 
@@ -1755,9 +1797,7 @@ impl WritePager {
 
         // 2. Write all dirty pages, then make sure the file is exactly sized.
         let page_size = self.page_size as u64;
-        let pages: Vec<(u32, Vec<u8>)> =
-            self.overlay.iter().map(|(k, v)| (*k, v.clone())).collect();
-        for (n, bytes) in &pages {
+        for (n, bytes) in self.overlay.iter() {
             self.file.write_all_at(bytes, (*n as u64 - 1) * page_size)?;
         }
         self.file
@@ -1774,7 +1814,7 @@ impl WritePager {
         // The header just became durable: it is now the committed state a later
         // ROLLBACK must restore to.
         self.committed_header = self.header.clone();
-        self.overlay.clear();
+        self.overlay.reset();
         // The main file's contents just changed under the clean read cache; drop
         // it so subsequent reads re-fetch the committed bytes.
         self.read_cache.borrow_mut().clear();
@@ -1849,7 +1889,7 @@ impl WritePager {
         if self.header.read_version != 2 || self.header.write_version != 2 {
             self.header.read_version = 2;
             self.header.write_version = 2;
-            let mut page1 = self.overlay.get(&1).cloned().unwrap_or(self.read_page(1)?);
+            let mut page1 = self.read_page(1)?;
             self.header.write_to(&mut page1)?;
             self.overlay.insert(1, page1);
             self.commit()?; // journaled commit of the header change
@@ -1892,12 +1932,12 @@ impl WritePager {
         self.header.change_counter = self.header.change_counter.wrapping_add(1);
         self.header.size_in_pages = self.page_count.get();
         self.header.version_valid_for = self.header.change_counter;
-        let mut page1 = self.overlay.get(&1).cloned().unwrap_or(self.read_page(1)?);
+        let mut page1 = self.read_page(1)?;
         self.header.write_to(&mut page1)?;
         self.overlay.insert(1, page1);
 
         let page_size = self.page_size;
-        let pages: Vec<(u32, Vec<u8>)> =
+        let pages: Vec<(u32, Rc<Vec<u8>>)> =
             self.overlay.iter().map(|(k, v)| (*k, v.clone())).collect();
         let new_count = self.page_count.get();
         let wal = self.wal.as_mut().expect("wal mode");
@@ -1977,7 +2017,7 @@ impl WritePager {
             file.write_all_at(&frame, offset)?;
             offset += frame_len as u64;
             cksum = (c0, c1);
-            appended.push((*page_no, db_size, data.clone(), offset, cksum));
+            appended.push((*page_no, db_size, data.to_vec(), offset, cksum));
         }
         file.sync()?;
 
@@ -1995,7 +2035,7 @@ impl WritePager {
         // The header just became durable in the WAL: it is now the committed
         // state a later ROLLBACK must restore to.
         self.committed_header = self.header.clone();
-        self.overlay.clear();
+        self.overlay.reset();
         self.savepoints.clear();
         // WAL writers serialize via the write-intent lock taken in write_page;
         // readers stay concurrent. Release it now that the frames are durable.
@@ -2615,7 +2655,7 @@ impl WritePager {
 
 impl PageSource for WritePager {
     fn page(&self, number: u32) -> Result<Page> {
-        Ok(Page::from_bytes(number, self.read_page(number)?))
+        Ok(Page::from_rc(number, self.read_page_rc(number)?))
     }
     fn header(&self) -> &DatabaseHeader {
         &self.header

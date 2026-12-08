@@ -14,6 +14,7 @@
 //! the parent and growing a new root when the root itself splits. Index-tree
 //! maintenance is handled in Phase 7.
 
+use super::cellops;
 use super::page::{BtreePage, PageType, payload_split};
 use crate::error::{Error, Result};
 use crate::pager::{PageSource, WritePager};
@@ -60,68 +61,385 @@ pub fn create_table_root(wp: &mut WritePager) -> Result<u32> {
 /// Insert (or replace) a row `(rowid, payload)` into the table b-tree at `root`.
 pub fn insert_table(wp: &mut WritePager, root: u32, rowid: i64, payload: &[u8]) -> Result<()> {
     let cell = build_leaf_cell(wp, rowid, payload)?;
+    if insert_table_in_place(wp, root, rowid, &cell)? {
+        return Ok(());
+    }
     match insert_rec(wp, root, rowid, cell, 0)? {
         Up::Fit => {}
         Up::Split(split) => grow_root(wp, root, split)?,
         // The root itself is a leaf that overflowed: deepen the tree (SQLite's
         // `balance_deeper`) and redistribute its cells across the new children.
         Up::LeafOverfull(cells) => deepen_leaf_root(wp, root, cells)?,
+        Up::Rebuild => return Err(Error::Corrupt("unexpected rebuild on insert".into())),
     }
     Ok(())
+}
+
+/// Where a rowid lands in a table b-tree: the leaf page, the cell index, and
+/// whether a cell with that rowid already exists there.
+struct LeafSlot {
+    page: u32,
+    body: usize,
+    idx: usize,
+    exists: bool,
+    /// The leaf's parent page and whether the leaf is its right-most child
+    /// (`None` when the leaf is the root).
+    parent: Option<(u32, bool)>,
+}
+
+/// Descend the table b-tree at `root` to the leaf that owns `rowid`, reading
+/// pages without copying them (binary search at every level, like SQLite's
+/// `sqlite3BtreeTableMoveto`).
+fn seek_table_leaf(wp: &WritePager, root: u32, rowid: i64) -> Result<LeafSlot> {
+    let usable = wp.usable_size();
+    let mut page_no = root;
+    let mut parent = None;
+    for _ in 0..20 {
+        let body = if page_no == 1 {
+            crate::format::header::HEADER_LEN
+        } else {
+            0
+        };
+        let step = wp.with_page(
+            page_no,
+            |d| -> Result<core::result::Result<(u32, bool), LeafSlot>> {
+                let kind = cellops::page_type(*d.get(body).ok_or_else(short_page)?)?;
+                let hdr = cellops::header_len(kind);
+                let n = cellops::num_cells(d, body);
+                if body + hdr + 2 * n > usable {
+                    return Err(Error::Corrupt("cell pointer array past page".into()));
+                }
+                match kind {
+                    PageType::InteriorTable => {
+                        // First cell whose key >= rowid; else the right child.
+                        let (mut lo, mut hi) = (0usize, n);
+                        while lo < hi {
+                            let mid = (lo + hi) / 2;
+                            let pc = cellops::cell_ptr(d, body, hdr, mid, usable)?;
+                            let (key, _) = varint::decode_i64(&d[pc + 4..usable])
+                                .ok_or_else(|| Error::Corrupt("bad interior key".into()))?;
+                            if key < rowid {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        let child = if lo < n {
+                            let pc = cellops::cell_ptr(d, body, hdr, lo, usable)?;
+                            u32::from_be_bytes([d[pc], d[pc + 1], d[pc + 2], d[pc + 3]])
+                        } else {
+                            u32::from_be_bytes([
+                                d[body + 8],
+                                d[body + 9],
+                                d[body + 10],
+                                d[body + 11],
+                            ])
+                        };
+                        Ok(Ok((child, lo == n)))
+                    }
+                    PageType::LeafTable => {
+                        let (mut lo, mut hi) = (0usize, n);
+                        let mut exists = false;
+                        while lo < hi {
+                            let mid = (lo + hi) / 2;
+                            let pc = cellops::cell_ptr(d, body, hdr, mid, usable)?;
+                            let (_, n1) = varint::decode(&d[pc..usable])
+                                .ok_or_else(|| Error::Corrupt("bad leaf cell".into()))?;
+                            let (key, _) = varint::decode_i64(&d[pc + n1..usable])
+                                .ok_or_else(|| Error::Corrupt("bad leaf rowid".into()))?;
+                            match key.cmp(&rowid) {
+                                core::cmp::Ordering::Less => lo = mid + 1,
+                                core::cmp::Ordering::Greater => hi = mid,
+                                core::cmp::Ordering::Equal => {
+                                    lo = mid;
+                                    exists = true;
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(Err(LeafSlot {
+                            page: page_no,
+                            body,
+                            idx: lo,
+                            exists,
+                            parent: None,
+                        }))
+                    }
+                    _ => Err(Error::Corrupt("table b-tree contains an index page".into())),
+                }
+            },
+        )??;
+        match step {
+            Ok((child, is_right)) => {
+                parent = Some((page_no, is_right));
+                page_no = child;
+            }
+            Err(mut slot) => {
+                slot.parent = parent;
+                return Ok(slot);
+            }
+        }
+    }
+    Err(Error::Corrupt("b-tree depth limit exceeded".into()))
+}
+
+fn short_page() -> Error {
+    Error::Corrupt("page too small for b-tree header".into())
+}
+
+/// The common insert: the target leaf has room for the new cell, so add it in
+/// place (SQLite's `insertCell` without a following `balance`). Returns
+/// `false` — having changed nothing — when the rowid already exists or the
+/// leaf is full; the caller then takes the rebalancing path.
+fn insert_table_in_place(wp: &mut WritePager, root: u32, rowid: i64, cell: &[u8]) -> Result<bool> {
+    let usable = wp.usable_size();
+    let slot = seek_table_leaf(wp, root, rowid)?;
+    if slot.exists {
+        return Ok(false);
+    }
+    let fits = wp.with_page(slot.page, |d| {
+        cellops::fits(d, slot.body, PageType::LeafTable, usable, cell.len())
+    })??;
+    if !fits {
+        return balance_quick(wp, &slot, cell);
+    }
+    let d = wp.page_mut(slot.page)?;
+    cellops::insert_cell(d, slot.body, PageType::LeafTable, slot.idx, cell, usable)
+}
+
+/// SQLite's `balance_quick`: an append past the last cell of a full leaf that
+/// is its parent's right-most child (the shape of every ascending-rowid
+/// insert) gets a brand-new right sibling holding only the new cell, and the
+/// parent gains a divider for the old leaf. No cells move, so the old leaf
+/// stays full. Returns `false` (nothing changed) when the shape does not
+/// apply or the parent has no room for the divider.
+fn balance_quick(wp: &mut WritePager, slot: &LeafSlot, cell: &[u8]) -> Result<bool> {
+    let usable = wp.usable_size();
+    let Some((parent, true)) = slot.parent else {
+        return Ok(false);
+    };
+    if parent == 1 {
+        return Ok(false);
+    }
+    // Divider: old leaf's page + its largest rowid.
+    let (n, max_key) = wp.with_page(slot.page, |d| -> Result<(usize, i64)> {
+        let n = cellops::num_cells(d, slot.body);
+        if n == 0 {
+            return Ok((0, 0));
+        }
+        let pc = cellops::cell_ptr(d, slot.body, 8, n - 1, usable)?;
+        let (_, n1) =
+            varint::decode(&d[pc..usable]).ok_or_else(|| Error::Corrupt("bad leaf cell".into()))?;
+        let (key, _) = varint::decode_i64(&d[pc + n1..usable])
+            .ok_or_else(|| Error::Corrupt("bad leaf rowid".into()))?;
+        Ok((n, key))
+    })??;
+    if n == 0 || slot.idx != n {
+        return Ok(false);
+    }
+    let mut divider = Vec::with_capacity(4 + varint::MAX_LEN);
+    divider.extend_from_slice(&slot.page.to_be_bytes());
+    let mut vbuf = [0u8; varint::MAX_LEN];
+    let vl = varint::encode_i64(max_key, &mut vbuf);
+    divider.extend_from_slice(&vbuf[..vl]);
+    let pfits = wp.with_page(parent, |d| {
+        cellops::fits(d, 0, PageType::InteriorTable, usable, divider.len())
+    })??;
+    if !pfits {
+        return Ok(false);
+    }
+    let page_size = usable + wp.header().reserved_space as usize;
+    let new_page = wp.allocate_page()?;
+    let buf = serialize_leaf(page_size, usable, 0, &[(0, cell.to_vec())], None)?;
+    wp.write_page(new_page, buf)?;
+    let d = wp.page_mut(parent)?;
+    let pn = cellops::num_cells(d, 0);
+    if !cellops::insert_cell(d, 0, PageType::InteriorTable, pn, &divider, usable)? {
+        return Err(Error::Corrupt(
+            "parent lost room during balance_quick".into(),
+        ));
+    }
+    d[8..12].copy_from_slice(&new_page.to_be_bytes());
+    Ok(true)
+}
+
+/// SQLite rebalances a page after a delete once more than two thirds of it is
+/// free (`balance()`: `nFree > usableSize*2/3`).
+pub(crate) fn underfull(free: usize, usable: usize) -> bool {
+    free > usable * 2 / 3
 }
 
 /// Delete the row with `rowid` from the table b-tree at `root`, if present.
 /// Returns whether a row was removed.
 ///
-/// Rewrites the containing leaf without the cell and returns any overflow pages
-/// the row used to the freelist. (Leaf/interior pages are not merged on delete,
-/// so an emptied leaf is left in place — valid, just not maximally compact.)
+/// The cell is dropped from its leaf in place (SQLite's `dropCell`) and any
+/// overflow pages it used go back to the freelist. If that leaves a non-root
+/// leaf more than two-thirds empty, it is rebalanced with its siblings
+/// (SQLite's `balance_nonroot`), which merges pages as the tree shrinks, and a
+/// root left with a single child absorbs it (`balance_shallower`).
 pub fn delete_table(wp: &mut WritePager, root: u32, rowid: i64) -> Result<bool> {
-    // Locate the leaf containing rowid by descending the tree.
-    let mut page_no = root;
+    let usable = wp.usable_size();
+    let slot = seek_table_leaf(wp, root, rowid)?;
+    if !slot.exists {
+        return Ok(false);
+    }
+    let overflow = wp.with_page(slot.page, |d| -> Result<u32> {
+        let pc = cellops::cell_ptr(d, slot.body, 8, slot.idx, usable)?;
+        let size = cellops::cell_size(d, pc, PageType::LeafTable, usable)?;
+        let (plen, _) =
+            varint::decode(&d[pc..usable]).ok_or_else(|| Error::Corrupt("bad cell".into()))?;
+        let (_, ov) = payload_split(PageType::LeafTable, usable, plen as usize);
+        Ok(if ov {
+            u32::from_be_bytes([
+                d[pc + size - 4],
+                d[pc + size - 3],
+                d[pc + size - 2],
+                d[pc + size - 1],
+            ])
+        } else {
+            0
+        })
+    })??;
+    let secure = wp.secure_delete();
+    let rebalance = {
+        let d = wp.page_mut(slot.page)?;
+        cellops::drop_cell(d, slot.body, PageType::LeafTable, slot.idx, usable, secure)?;
+        slot.page != root
+            && (cellops::num_cells(d, slot.body) == 0
+                || underfull(
+                    cellops::free_space(d, slot.body, PageType::LeafTable, usable)?,
+                    usable,
+                ))
+    };
+    free_overflow_chain(wp, overflow)?;
+    if rebalance {
+        match rebalance_rec(wp, root, rowid, 0)? {
+            Up::Fit => {}
+            Up::Split(split) => grow_root(wp, root, split)?,
+            Up::LeafOverfull(_) => {
+                return Err(Error::Corrupt("delete rebalance reached the root".into()));
+            }
+            Up::Rebuild => rebuild_table(wp, root)?,
+        }
+        collapse_root(wp, root)?;
+    }
+    Ok(true)
+}
+
+/// Rebalance the (already shrunk) leaf on the path to `rowid` with its
+/// siblings, propagating any interior split up the path.
+fn rebalance_rec(wp: &mut WritePager, page_no: u32, rowid: i64, depth: u32) -> Result<Up> {
+    if depth >= 20 {
+        return Err(Error::Corrupt("b-tree depth limit exceeded".into()));
+    }
+    let page = wp.page(page_no)?;
+    let body = page.body_offset();
+    let bt = BtreePage::parse(page)?;
+    let usable = wp.usable_size();
+    let page_size = usable + wp.header().reserved_space as usize;
+    match bt.page_type() {
+        PageType::LeafTable => Ok(Up::LeafOverfull(read_leaf_cells(&bt, usable)?)),
+        PageType::InteriorTable => {
+            let n = bt.num_cells();
+            let mut children: Vec<u32> = Vec::with_capacity(n + 1);
+            let mut dividers: Vec<i64> = Vec::with_capacity(n);
+            for i in 0..n {
+                children.push(bt.child_pointer(i)?);
+                dividers.push(bt.table_interior_key(i)?);
+            }
+            children.push(bt.right_pointer());
+            let prefix = page_one_prefix(page_no, &bt);
+            drop(bt);
+            let p = dividers.iter().position(|d| rowid <= *d).unwrap_or(n);
+            match rebalance_rec(wp, children[p], rowid, depth + 1)? {
+                Up::Fit => return Ok(Up::Fit),
+                Up::Rebuild => return Ok(Up::Rebuild),
+                Up::LeafOverfull(cells) => {
+                    let empty = cells.is_empty();
+                    if !balance_leaf_into(wp, &mut children, &mut dividers, p, cells, depth == 0)? {
+                        // Too few cells to keep this parent valid: an underfull
+                        // leaf may stay, an empty one forces a rebuild.
+                        return Ok(if empty { Up::Rebuild } else { Up::Fit });
+                    }
+                }
+                Up::Split(s) => adopt_split(&mut children, &mut dividers, p, s),
+            }
+            finish_interior(
+                wp, page_no, body, page_size, usable, &children, &dividers, prefix,
+            )
+        }
+        _ => Err(Error::Corrupt("delete from a non-table b-tree".into())),
+    }
+}
+
+/// `balance_shallower`: a root interior page left without cells (one child)
+/// absorbs that child's content, when it fits (page 1 has 100 fewer bytes).
+fn collapse_root(wp: &mut WritePager, root: u32) -> Result<()> {
+    let usable = wp.usable_size();
+    let page_size = usable + wp.header().reserved_space as usize;
     loop {
-        let page = wp.page(page_no)?;
+        let page = wp.page(root)?;
         let body = page.body_offset();
         let bt = BtreePage::parse(page)?;
-        let usable = wp.usable_size();
-        let page_size = usable + wp.header().reserved_space as usize;
-        match bt.page_type() {
+        if bt.page_type() != PageType::InteriorTable || bt.num_cells() != 0 {
+            return Ok(());
+        }
+        let prefix = page_one_prefix(root, &bt);
+        let child = bt.right_pointer();
+        let cbt = BtreePage::parse(wp.page(child)?)?;
+        let buf = match cbt.page_type() {
             PageType::LeafTable => {
-                let mut cells = read_leaf_cells(&bt, usable)?;
-                let Some(pos) = cells.iter().position(|(r, _)| *r == rowid) else {
-                    return Ok(false);
-                };
-                // Collect this row's overflow chain so we can reclaim it.
-                let mut overflow = 0u32;
-                for i in 0..bt.num_cells() {
-                    let cell = bt.table_leaf_cell(i, usable)?;
-                    if cell.rowid == rowid {
-                        overflow = cell.payload.overflow;
-                        break;
-                    }
+                let cells = read_leaf_cells(&cbt, usable)?;
+                if !leaf_fits(&cells, body, usable) {
+                    return Ok(());
                 }
-                cells.remove(pos);
-                let header_prefix = page_one_prefix(page_no, &bt);
-                let buf =
-                    serialize_leaf(page_size, usable, body, &cells, header_prefix.as_deref())?;
-                wp.write_page(page_no, buf)?;
-                free_overflow_chain(wp, overflow)?;
-                return Ok(true);
+                serialize_leaf(page_size, usable, body, &cells, prefix.as_deref())?
             }
             PageType::InteriorTable => {
-                let n = bt.num_cells();
-                let mut next = bt.right_pointer();
+                let n = cbt.num_cells();
+                let mut cells = Vec::with_capacity(n);
                 for i in 0..n {
-                    if rowid <= bt.table_interior_key(i)? {
-                        next = bt.child_pointer(i)?;
-                        break;
-                    }
+                    cells.push((cbt.child_pointer(i)?, cbt.table_interior_key(i)?));
                 }
-                page_no = next;
+                if !interior_fits(&cells, body, usable) {
+                    return Ok(());
+                }
+                serialize_interior(
+                    page_size,
+                    usable,
+                    body,
+                    &cells,
+                    cbt.right_pointer(),
+                    prefix.as_deref(),
+                )?
             }
-            _ => return Err(Error::Corrupt("delete from a non-table b-tree".into())),
+            _ => return Err(Error::Corrupt("table root over a non-table page".into())),
+        };
+        drop(cbt);
+        wp.write_page(root, buf)?;
+        wp.free_page(child)?;
+    }
+}
+
+/// Last-resort repair: rebuild the table b-tree at `root` compactly from its
+/// current rows (root page number kept).
+fn rebuild_table(wp: &mut WritePager, root: u32) -> Result<()> {
+    let mut rows: Vec<(i64, Vec<u8>)> = Vec::new();
+    {
+        let mut cur = super::TableCursor::new(wp, root);
+        let mut ok = cur.first()?;
+        while ok {
+            rows.push((cur.rowid()?, cur.payload()?));
+            ok = cur.next()?;
         }
     }
+    // `payload()` reassembles overflow content; drop the old chains with the
+    // tree and let the inserts write fresh ones.
+    clear_table(wp, root)?;
+    for (rowid, payload) in &rows {
+        insert_table(wp, root, *rowid, payload)?;
+    }
+    Ok(())
 }
 
 /// Empty a table b-tree while keeping its root page number stable: free every
@@ -247,6 +565,9 @@ enum Up {
     LeafOverfull(Vec<LeafCell>),
     /// An interior page split (rare, deep trees) and bubbled a separator up.
     Split(Split),
+    /// A delete left an empty leaf that could not be rebalanced locally; the
+    /// whole tree must be rebuilt (rare fallback).
+    Rebuild,
 }
 
 fn insert_rec(
@@ -311,9 +632,17 @@ fn insert_rec(
             match insert_rec(wp, children[p], rowid, cell, depth + 1)? {
                 Up::Fit => return Ok(Up::Fit), // this page is unchanged
                 Up::LeafOverfull(child_cells) => {
-                    balance_leaf_into(wp, &mut children, &mut dividers, p, child_cells)?;
+                    balance_leaf_into(
+                        wp,
+                        &mut children,
+                        &mut dividers,
+                        p,
+                        child_cells,
+                        depth == 0,
+                    )?;
                 }
                 Up::Split(s) => adopt_split(&mut children, &mut dividers, p, s),
+                Up::Rebuild => return Ok(Up::Rebuild),
             }
 
             finish_interior(
@@ -423,7 +752,8 @@ fn balance_leaf_into(
     dividers: &mut Vec<i64>,
     p: usize,
     child_cells: Vec<LeafCell>,
-) -> Result<()> {
+    parent_is_root: bool,
+) -> Result<bool> {
     let (w0, n_old) = super::balance::sibling_window(p, children.len());
     let usable = wp.usable_size();
 
@@ -442,13 +772,25 @@ fn balance_leaf_into(
         cnt_old.push(pooled.len());
     }
 
-    let (pages, new_dividers) = balance_leaf_pooled(wp, &old_pages, &pooled, &cnt_old)?;
+    // A non-root parent must keep at least one divider (SQLite never leaves a
+    // non-root interior page empty), so when the window spans all of its
+    // children the pool must stay split across at least two pages.
+    let min_pages = if !parent_is_root && n_old == children.len() {
+        2
+    } else {
+        1
+    };
+    let Some((pages, new_dividers)) =
+        balance_leaf_pooled(wp, &old_pages, &pooled, &cnt_old, min_pages)?
+    else {
+        return Ok(false);
+    };
 
     // Splice: window children -> new pages; the n_old-1 internal window dividers
     // -> the new dividers.
     children.splice(w0..w0 + n_old, pages);
     dividers.splice(w0..w0 + n_old - 1, new_dividers);
-    Ok(())
+    Ok(true)
 }
 
 /// Redistribute a pool of table-leaf cells across the right number of pages,
@@ -462,11 +804,20 @@ fn balance_leaf_pooled(
     old_pages: &[u32],
     pooled: &[LeafCell],
     cnt_old: &[usize],
-) -> Result<(Vec<u32>, Vec<i64>)> {
+    min_pages: usize,
+) -> Result<Option<(Vec<u32>, Vec<i64>)>> {
+    // Every new page must hold at least one cell (an empty non-root leaf is
+    // unreadable to SQLite); refuse, changing nothing, if the pool is too small.
+    if pooled.len() < min_pages.max(1) {
+        return Ok(None);
+    }
     let usable = wp.usable_size();
     let page_size = usable + wp.header().reserved_space as usize;
     let sz: Vec<usize> = pooled.iter().map(|(_, c)| c.len()).collect();
-    let cnt_new = super::balance::distribute(&sz, cnt_old, true, true, usable);
+    let mut cnt_new = super::balance::distribute(&sz, cnt_old, true, true, usable);
+    if cnt_new.len() < min_pages {
+        cnt_new = alloc::vec![pooled.len() / 2, pooled.len()];
+    }
     let n_new = cnt_new.len();
     let n_old = old_pages.len();
 
@@ -492,7 +843,7 @@ fn balance_leaf_pooled(
         }
         start = end;
     }
-    Ok((kept, dividers))
+    Ok(Some((kept, dividers)))
 }
 
 /// The root leaf overflowed: deepen the tree by one level (SQLite's
@@ -515,7 +866,8 @@ fn deepen_leaf_root(wp: &mut WritePager, root: u32, cells: Vec<LeafCell>) -> Res
     // allocating the child, then balance_nonroot reusing it).
     let child0 = wp.allocate_page()?;
     let cnt_old = vec![cells.len()];
-    let (pages, dividers) = balance_leaf_pooled(wp, &[child0], &cells, &cnt_old)?;
+    let (pages, dividers) = balance_leaf_pooled(wp, &[child0], &cells, &cnt_old, 1)?
+        .ok_or_else(|| Error::Corrupt("deepen of an empty root".into()))?;
 
     // The root becomes an interior node over the new leaves.
     let mut icells: Vec<(u32, i64)> = Vec::with_capacity(dividers.len());
@@ -847,6 +1199,47 @@ mod tests {
             "tree fragmented: {} pages for {n} rows",
             wp.page_count()
         );
+    }
+
+    /// Delete every row of a deep small-page table in scrambled order: rows
+    /// stay ordered, overflow chains are reclaimed, and the tree shrinks back
+    /// to its root (sibling merges + root collapse).
+    #[test]
+    fn deep_tree_delete_all_merges_back_to_root() {
+        let mut wp = wp_sized(512);
+        let root = new_table_root(&mut wp);
+        let n: i64 = 3001;
+        for i in 0..n {
+            let rowid = (i.wrapping_mul(104729)).rem_euclid(n) + 1;
+            let big = if rowid % 97 == 0 {
+                2000
+            } else {
+                (rowid % 40) as usize
+            };
+            let rec = encode_record(&[Value::Integer(rowid), Value::Blob(alloc::vec![7u8; big])]);
+            insert_table(&mut wp, root, rowid, &rec).unwrap();
+        }
+        let peak = wp.page_count();
+        for i in 0..n {
+            let rowid = (i.wrapping_mul(7919)).rem_euclid(n) + 1;
+            assert!(delete_table(&mut wp, root, rowid).unwrap());
+            assert!(!delete_table(&mut wp, root, rowid).unwrap());
+            if i % 500 == 0 {
+                let mut cur = TableCursor::new(&wp, root);
+                let (mut prev, mut count) = (0i64, 0i64);
+                let mut ok = cur.first().unwrap();
+                while ok {
+                    let rid = cur.rowid().unwrap();
+                    assert!(rid > prev);
+                    prev = rid;
+                    count += 1;
+                    ok = cur.next().unwrap();
+                }
+                assert_eq!(count, n - i - 1);
+            }
+        }
+        // Page 1 + the root remain; everything else is free.
+        assert_eq!(wp.header().freelist_count + 2, peak);
     }
 
     #[test]

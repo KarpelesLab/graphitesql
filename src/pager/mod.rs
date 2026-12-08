@@ -24,6 +24,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+mod overlay;
 pub mod pcache;
 pub mod wal;
 pub mod write;
@@ -48,6 +49,11 @@ impl Page {
             number,
             data: Rc::new(data),
         }
+    }
+
+    /// Build a page sharing an existing reference-counted buffer.
+    pub(crate) fn from_rc(number: u32, data: Rc<Vec<u8>>) -> Page {
+        Page { number, data }
     }
 
     /// This page's 1-based number.

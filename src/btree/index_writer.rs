@@ -15,6 +15,7 @@
 //! `DELETE`/`UPDATE` rebuilds the affected index ([`free_tree`] + repopulate),
 //! which is simple and keeps `integrity_check` happy at some cost in work.
 
+use super::cellops;
 use super::page::{BtreePage, PageType, payload_split};
 use super::writer::{page_one_prefix, write_overflow_chain};
 use crate::btree::cursor::read_payload;
@@ -24,6 +25,7 @@ use crate::format::record::decode_record;
 use crate::pager::{PageSource, WritePager};
 use crate::util::varint;
 use crate::value::{Collation, Value, cmp_values_coll};
+use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -450,12 +452,656 @@ pub fn insert_index(
     descs: &[bool],
 ) -> Result<()> {
     let rcell = build_index_rcell(wp, record)?;
+    match insert_index_in_place(wp, root, record, &rcell, colls, descs)? {
+        InPlace::Done => return Ok(()),
+        InPlace::Fallback => {}
+    }
     match insert_rec(wp, root, record, rcell, colls, descs, 0)? {
         IdxUp::Fit => {}
         IdxUp::Split(split) => grow_root(wp, root, split)?,
         // The root itself is a leaf that overflowed: deepen the tree and
         // redistribute its entries across the new children.
         IdxUp::LeafOverfull(entries) => deepen_leaf_root(wp, root, entries)?,
+        IdxUp::Rebuild => return Err(Error::Corrupt("unexpected rebuild on insert".into())),
+    }
+    Ok(())
+}
+
+enum InPlace {
+    /// The entry was inserted (or was already present).
+    Done,
+    /// The target leaf is full: take the rebalancing path.
+    Fallback,
+}
+
+/// Where an index key lands: an exact match (already present) or the leaf
+/// page/cell index it should be inserted at.
+enum IdxSlot {
+    /// An equal entry exists: cell `idx` of `page` (a leaf or interior page).
+    Found { page: u32, idx: usize, leaf: bool },
+    /// No equal entry: it belongs at cell `idx` of leaf `page`.
+    Missing { page: u32, idx: usize },
+}
+
+/// The full record of index cell `i` on page `d` — borrowed straight from the
+/// page when it has no overflow, else reassembled.
+fn index_cell_record<'a>(
+    wp: &WritePager,
+    d: &'a [u8],
+    kind: PageType,
+    i: usize,
+    usable: usize,
+) -> Result<Cow<'a, [u8]>> {
+    let hdr = cellops::header_len(kind);
+    let pc = cellops::cell_ptr(d, 0, hdr, i, usable)?;
+    let key_off = if kind == PageType::InteriorIndex {
+        pc + 4
+    } else {
+        pc
+    };
+    let (plen, n1) = varint::decode(d.get(key_off..usable).unwrap_or(&[]))
+        .ok_or_else(|| Error::Corrupt("bad index cell".into()))?;
+    let plen = plen as usize;
+    let start = key_off + n1;
+    let (local, ov) = payload_split(kind, usable, plen);
+    if start + local + if ov { 4 } else { 0 } > usable {
+        return Err(Error::Corrupt("index cell past page".into()));
+    }
+    if !ov {
+        return Ok(Cow::Borrowed(&d[start..start + local]));
+    }
+    let overflow = u32::from_be_bytes([
+        d[start + local],
+        d[start + local + 1],
+        d[start + local + 2],
+        d[start + local + 3],
+    ]);
+    let payload = super::page::Payload {
+        total_len: plen,
+        local_offset: start,
+        local_len: local,
+        overflow,
+    };
+    Ok(Cow::Owned(read_payload(wp, d, &payload)?))
+}
+
+/// Binary-search page `d` for `target`: `Ok(i)` on an exact match at cell
+/// `i`, else `Err(i)` with the first cell greater than `target`.
+fn search_index_page(
+    wp: &WritePager,
+    d: &[u8],
+    kind: PageType,
+    target: &[u8],
+    cmp: &RecordCmp,
+    usable: usize,
+) -> Result<core::result::Result<usize, usize>> {
+    let n = cellops::num_cells(d, 0);
+    if cellops::header_len(kind) + 2 * n > usable {
+        return Err(Error::Corrupt("cell pointer array past page".into()));
+    }
+    let (mut lo, mut hi) = (0usize, n);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let rec = index_cell_record(wp, d, kind, mid, usable)?;
+        match cmp.cmp(target, &rec)? {
+            Ordering::Less => hi = mid,
+            Ordering::Greater => lo = mid + 1,
+            Ordering::Equal => return Ok(Ok(mid)),
+        }
+    }
+    Ok(Err(lo))
+}
+
+fn seek_index_leaf(wp: &WritePager, root: u32, target: &[u8], cmp: &RecordCmp) -> Result<IdxSlot> {
+    let usable = wp.usable_size();
+    let mut page_no = root;
+    for _ in 0..20 {
+        let step = wp.with_page(page_no, |d| -> Result<core::result::Result<u32, IdxSlot>> {
+            let kind = cellops::page_type(d[0])?;
+            let found = search_index_page(wp, d, kind, target, cmp, usable)?;
+            match (kind, found) {
+                (_, Ok(idx)) => Ok(Err(IdxSlot::Found {
+                    page: page_no,
+                    idx,
+                    leaf: kind == PageType::LeafIndex,
+                })),
+                (PageType::LeafIndex, Err(idx)) => Ok(Err(IdxSlot::Missing { page: page_no, idx })),
+                (PageType::InteriorIndex, Err(idx)) => {
+                    let n = cellops::num_cells(d, 0);
+                    let child = if idx < n {
+                        let pc = cellops::cell_ptr(d, 0, 12, idx, usable)?;
+                        u32::from_be_bytes([d[pc], d[pc + 1], d[pc + 2], d[pc + 3]])
+                    } else {
+                        u32::from_be_bytes([d[8], d[9], d[10], d[11]])
+                    };
+                    Ok(Ok(child))
+                }
+                _ => Err(Error::Corrupt("index b-tree contains a table page".into())),
+            }
+        })??;
+        match step {
+            Ok(child) => page_no = child,
+            Err(slot) => return Ok(slot),
+        }
+    }
+    Err(Error::Corrupt("b-tree depth limit exceeded".into()))
+}
+
+/// The common index insert: binary-search down to the target leaf and, when it
+/// has room, add the cell in place (SQLite's `insertCell` with no `balance`).
+fn insert_index_in_place(
+    wp: &mut WritePager,
+    root: u32,
+    record: &[u8],
+    rcell: &[u8],
+    colls: &[Collation],
+    descs: &[bool],
+) -> Result<InPlace> {
+    let usable = wp.usable_size();
+    let cmp = RecordCmp::new(wp.header().text_encoding, colls, descs);
+    let (page, idx) = match seek_index_leaf(wp, root, record, &cmp)? {
+        IdxSlot::Found { .. } => return Ok(InPlace::Done),
+        IdxSlot::Missing { page, idx } => (page, idx),
+    };
+    let fits = wp.with_page(page, |d| {
+        cellops::fits(d, 0, PageType::LeafIndex, usable, rcell.len())
+    })??;
+    if !fits {
+        return Ok(InPlace::Fallback);
+    }
+    let d = wp.page_mut(page)?;
+    if cellops::insert_cell(d, 0, PageType::LeafIndex, idx, rcell, usable)? {
+        Ok(InPlace::Done)
+    } else {
+        Ok(InPlace::Fallback)
+    }
+}
+
+/// Field-by-field comparison of two encoded records in index order, without
+/// decoding them into `Value`s where avoidable (SQLite's
+/// `sqlite3VdbeRecordCompare`). Equivalent to [`cmp_records`].
+struct RecordCmp<'a> {
+    enc: TextEncoding,
+    colls: &'a [Collation],
+    descs: &'a [bool],
+}
+
+impl<'a> RecordCmp<'a> {
+    fn new(enc: TextEncoding, colls: &'a [Collation], descs: &'a [bool]) -> Self {
+        RecordCmp { enc, colls, descs }
+    }
+
+    fn cmp(&self, a: &[u8], b: &[u8]) -> Result<Ordering> {
+        if self.enc != TextEncoding::Utf8
+            || self.colls.iter().any(|c| matches!(c, Collation::Custom(_)))
+        {
+            return cmp_records(a, b, self.enc, self.colls, self.descs);
+        }
+        let mut fa = Fields::new(a)?;
+        let mut fb = Fields::new(b)?;
+        let mut i = 0usize;
+        loop {
+            let (x, y) = match (fa.next()?, fb.next()?) {
+                (Some(x), Some(y)) => (x, y),
+                (None, None) => return Ok(Ordering::Equal),
+                (None, Some(_)) => return Ok(Ordering::Less),
+                (Some(_), None) => return Ok(Ordering::Greater),
+            };
+            let coll = self.colls.get(i).copied().unwrap_or_default();
+            let o = cmp_fields(x, y, coll);
+            let o = if self.descs.get(i).copied().unwrap_or(false) {
+                o.reverse()
+            } else {
+                o
+            };
+            if o != Ordering::Equal {
+                return Ok(o);
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Iterator over `(serial type, body bytes)` of a record's fields.
+struct Fields<'a> {
+    rec: &'a [u8],
+    hdr: usize,
+    hdr_end: usize,
+    body: usize,
+}
+
+impl<'a> Fields<'a> {
+    fn new(rec: &'a [u8]) -> Result<Self> {
+        let (h, n) =
+            varint::decode(rec).ok_or_else(|| Error::Corrupt("bad record header".into()))?;
+        let h = h as usize;
+        if h > rec.len() || h < n {
+            return Err(Error::Corrupt("bad record header length".into()));
+        }
+        Ok(Fields {
+            rec,
+            hdr: n,
+            hdr_end: h,
+            body: h,
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<(u64, &'a [u8])>> {
+        if self.hdr >= self.hdr_end {
+            return Ok(None);
+        }
+        let (st, n) = varint::decode(&self.rec[self.hdr..self.hdr_end])
+            .ok_or_else(|| Error::Corrupt("bad serial type".into()))?;
+        self.hdr += n;
+        let len = crate::value::SerialType(st)
+            .content_len()
+            .ok_or_else(|| Error::Corrupt("reserved serial type".into()))?;
+        let end = self.body + len;
+        if end > self.rec.len() {
+            return Err(Error::Corrupt("record body too short".into()));
+        }
+        let body = &self.rec[self.body..end];
+        self.body = end;
+        Ok(Some((st, body)))
+    }
+}
+
+/// Decode a numeric (or NULL) field; never allocates.
+fn numeric_field(st: u64, b: &[u8]) -> Value {
+    let int = |n: usize| -> i64 {
+        let mut v: u64 = 0;
+        for &x in &b[..n] {
+            v = (v << 8) | u64::from(x);
+        }
+        let shift = 64 - 8 * n as u32;
+        ((v << shift) as i64) >> shift
+    };
+    match st {
+        1 => Value::Integer(int(1)),
+        2 => Value::Integer(int(2)),
+        3 => Value::Integer(int(3)),
+        4 => Value::Integer(int(4)),
+        5 => Value::Integer(int(6)),
+        6 => Value::Integer(int(8)),
+        7 => Value::Real(f64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ])),
+        8 => Value::Integer(0),
+        9 => Value::Integer(1),
+        _ => Value::Null,
+    }
+}
+
+/// Compare two UTF-8 record fields under `coll` (built-in collations only).
+fn cmp_fields(x: (u64, &[u8]), y: (u64, &[u8]), coll: Collation) -> Ordering {
+    fn class(st: u64) -> u8 {
+        match st {
+            0 => 0,
+            1..=9 => 1,
+            s if s >= 12 && s % 2 == 0 => 3,
+            _ => 2,
+        }
+    }
+    let (cx, cy) = (class(x.0), class(y.0));
+    if cx != cy {
+        return cx.cmp(&cy);
+    }
+    match cx {
+        0 => Ordering::Equal,
+        1 => crate::value::cmp_values(&numeric_field(x.0, x.1), &numeric_field(y.0, y.1)),
+        3 => x.1.cmp(y.1),
+        _ => match coll {
+            Collation::NoCase => {
+                x.1.iter()
+                    .map(|b| b.to_ascii_lowercase())
+                    .cmp(y.1.iter().map(|b| b.to_ascii_lowercase()))
+            }
+            Collation::RTrim => trim_spaces(x.1).cmp(trim_spaces(y.1)),
+            _ => x.1.cmp(y.1),
+        },
+    }
+}
+
+fn trim_spaces(b: &[u8]) -> &[u8] {
+    let mut end = b.len();
+    while end > 0 && b[end - 1] == b' ' {
+        end -= 1;
+    }
+    &b[..end]
+}
+
+/// Remove the index entry equal to `record` (indexed columns + trailing rowid)
+/// from the index b-tree at `root`. Returns whether it was present.
+///
+/// A leaf entry is dropped in place (SQLite's `dropCell`); a leaf left more
+/// than two-thirds empty is rebalanced with its siblings. An entry living on
+/// an interior page is replaced by its in-order predecessor (the largest entry
+/// of its left subtree), exactly as SQLite's `sqlite3BtreeDelete` does.
+pub fn delete_index(
+    wp: &mut WritePager,
+    root: u32,
+    record: &[u8],
+    colls: &[Collation],
+    descs: &[bool],
+) -> Result<bool> {
+    let usable = wp.usable_size();
+    let cmp = RecordCmp::new(wp.header().text_encoding, colls, descs);
+    match seek_index_leaf(wp, root, record, &cmp)? {
+        IdxSlot::Missing { .. } => return Ok(false),
+        IdxSlot::Found {
+            page,
+            idx,
+            leaf: true,
+        } => {
+            let ov = wp.with_page(page, |d| {
+                cellops::cell_overflow(d, 0, PageType::LeafIndex, idx, usable)
+            })??;
+            let secure = wp.secure_delete();
+            let rebalance = {
+                let d = wp.page_mut(page)?;
+                cellops::drop_cell(d, 0, PageType::LeafIndex, idx, usable, secure)?;
+                page != root
+                    && (cellops::num_cells(d, 0) == 0
+                        || super::writer::underfull(
+                            cellops::free_space(d, 0, PageType::LeafIndex, usable)?,
+                            usable,
+                        ))
+            };
+            free_chain(wp, ov)?;
+            if !rebalance {
+                return Ok(true);
+            }
+        }
+        IdxSlot::Found { leaf: false, .. } => {}
+    }
+    let mut rebuild = false;
+    match delete_rec(wp, root, record, &cmp, 0, &mut rebuild)? {
+        IdxUp::Fit | IdxUp::Rebuild => {}
+        IdxUp::Split(split) => grow_root(wp, root, split)?,
+        IdxUp::LeafOverfull(_) => {
+            return Err(Error::Corrupt(
+                "index delete rebalance reached the root".into(),
+            ));
+        }
+    }
+    collapse_index_root(wp, root)?;
+    if rebuild {
+        rebuild_index(wp, root, colls, descs)?;
+    }
+    Ok(true)
+}
+
+/// Make the index (or `WITHOUT ROWID`) b-tree at `root` hold exactly
+/// `records`, touching only the entries that differ from its current content
+/// (deletes first, then inserts) instead of clearing and refilling the tree.
+pub fn replace_index_contents(
+    wp: &mut WritePager,
+    root: u32,
+    mut records: Vec<Vec<u8>>,
+    colls: &[Collation],
+    descs: &[bool],
+) -> Result<()> {
+    let mut old = Vec::new();
+    {
+        let mut cur = super::IndexCursor::new(wp, root);
+        while let Some(r) = cur.next()? {
+            old.push(r);
+        }
+    }
+    old.sort_unstable();
+    records.sort_unstable();
+    records.dedup();
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut to_del: Vec<&[u8]> = Vec::new();
+    let mut to_ins: Vec<&[u8]> = Vec::new();
+    while i < old.len() || j < records.len() {
+        match (old.get(i), records.get(j)) {
+            (Some(a), Some(b)) if a == b => {
+                i += 1;
+                j += 1;
+            }
+            (Some(a), Some(b)) if a < b => {
+                to_del.push(a);
+                i += 1;
+            }
+            (Some(a), None) => {
+                to_del.push(a);
+                i += 1;
+            }
+            (_, Some(b)) => {
+                to_ins.push(b);
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    for r in &to_del {
+        if !delete_index(wp, root, r, colls, descs)? {
+            // The tree disagrees with its own scan (cannot happen on a sound
+            // tree): fall back to a full refill.
+            clear_index(wp, root)?;
+            for r in &records {
+                insert_index(wp, root, r, colls, descs)?;
+            }
+            return Ok(());
+        }
+    }
+    for r in &to_ins {
+        insert_index(wp, root, r, colls, descs)?;
+    }
+    Ok(())
+}
+
+/// Does a leaf with these entries need rebalancing after losing one?
+fn leaf_needs_balance(wp: &WritePager, page_no: u32, usable: usize) -> Result<bool> {
+    wp.with_page(page_no, |d| -> Result<bool> {
+        Ok(cellops::num_cells(d, 0) == 0
+            || super::writer::underfull(
+                cellops::free_space(d, 0, PageType::LeafIndex, usable)?,
+                usable,
+            ))
+    })?
+}
+
+/// The slow delete path: rebalance the leaf the entry was dropped from, or
+/// remove an interior entry by promoting its predecessor.
+fn delete_rec(
+    wp: &mut WritePager,
+    page_no: u32,
+    target: &[u8],
+    cmp: &RecordCmp,
+    depth: u32,
+    rebuild: &mut bool,
+) -> Result<IdxUp> {
+    if depth >= 20 {
+        return Err(Error::Corrupt("b-tree depth limit exceeded".into()));
+    }
+    let usable = wp.usable_size();
+    let page_size = usable + wp.header().reserved_space as usize;
+    let kind = wp.with_page(page_no, |d| cellops::page_type(d[0]))??;
+    match kind {
+        PageType::LeafIndex => {
+            // Reached after the fast path already dropped the entry (or, from a
+            // corrupt-free tree, finds and drops it now).
+            let found = wp.with_page(page_no, |d| {
+                search_index_page(wp, d, kind, target, cmp, usable)
+            })??;
+            if let Ok(idx) = found {
+                let ov =
+                    wp.with_page(page_no, |d| cellops::cell_overflow(d, 0, kind, idx, usable))??;
+                let secure = wp.secure_delete();
+                cellops::drop_cell(wp.page_mut(page_no)?, 0, kind, idx, usable, secure)?;
+                free_chain(wp, ov)?;
+            }
+            if depth == 0 || !leaf_needs_balance(wp, page_no, usable)? {
+                return Ok(IdxUp::Fit);
+            }
+            let bt = BtreePage::parse(wp.page(page_no)?)?;
+            Ok(IdxUp::LeafOverfull(read_leaf(wp, &bt, usable)?))
+        }
+        PageType::InteriorIndex => {
+            let bt = BtreePage::parse(wp.page(page_no)?)?;
+            let body = 0; // index pages are never page 1
+            let found = search_index_page(wp, bt.data(), kind, target, cmp, usable)?;
+            let (cells, right) = read_interior(wp, &bt, usable)?;
+            let old_ov = match found {
+                Ok(i) => cellops::cell_overflow(bt.data(), 0, kind, i, usable)?,
+                Err(_) => 0,
+            };
+            let prefix = page_one_prefix(page_no, &bt);
+            drop(bt);
+            let mut children: Vec<u32> = Vec::with_capacity(cells.len() + 1);
+            let mut dividers: Vec<IdxKey> = Vec::with_capacity(cells.len());
+            for (c, full, rc) in cells {
+                children.push(c);
+                dividers.push((full, rc));
+            }
+            children.push(right);
+            let (p, status) = match found {
+                Ok(i) => {
+                    // Replace divider i by the largest entry of child i's subtree.
+                    let (pred, st) = delete_max(wp, children[i], depth + 1)?;
+                    dividers[i] = pred;
+                    free_chain(wp, old_ov)?;
+                    (i, st)
+                }
+                Err(p) => match delete_rec(wp, children[p], target, cmp, depth + 1, rebuild)? {
+                    IdxUp::Fit => return Ok(IdxUp::Fit),
+                    st => (p, st),
+                },
+            };
+            // An unbalanceable empty leaf leaves the tree valid but needing a
+            // rebuild; this page must still be rewritten (its divider may have
+            // been replaced), so record the need rather than returning early.
+            match status {
+                IdxUp::Fit => {}
+                IdxUp::Rebuild => *rebuild = true,
+                IdxUp::LeafOverfull(entries) => {
+                    let empty = entries.is_empty();
+                    if !balance_leaf_into(wp, &mut children, &mut dividers, p, entries, depth == 0)?
+                        && empty
+                    {
+                        *rebuild = true;
+                    }
+                }
+                IdxUp::Split(s) => adopt_split(&mut children, &mut dividers, p, s),
+            }
+            finish_interior(
+                wp, page_no, body, page_size, usable, &children, &dividers, prefix,
+            )
+        }
+        _ => Err(Error::Corrupt("delete from a non-index b-tree".into())),
+    }
+}
+
+/// Remove and return the largest entry of the subtree at `page_no` (never a
+/// root), along with that subtree's rebalance status.
+fn delete_max(wp: &mut WritePager, page_no: u32, depth: u32) -> Result<(IdxKey, IdxUp)> {
+    if depth >= 20 {
+        return Err(Error::Corrupt("b-tree depth limit exceeded".into()));
+    }
+    let usable = wp.usable_size();
+    let page_size = usable + wp.header().reserved_space as usize;
+    let bt = BtreePage::parse(wp.page(page_no)?)?;
+    let n = bt.num_cells();
+    match bt.page_type() {
+        PageType::LeafIndex => {
+            if n == 0 {
+                return Err(Error::Corrupt("empty index leaf".into()));
+            }
+            let cell = bt.index_cell(n - 1, usable)?;
+            let full = read_payload(wp, bt.data(), &cell.payload)?;
+            let rcell = bt.raw_index_record_cell(n - 1, usable)?.to_vec();
+            drop(bt);
+            // The entry moves up with its overflow chain intact.
+            let secure = wp.secure_delete();
+            cellops::drop_cell(
+                wp.page_mut(page_no)?,
+                0,
+                PageType::LeafIndex,
+                n - 1,
+                usable,
+                secure,
+            )?;
+            let st = if leaf_needs_balance(wp, page_no, usable)? {
+                let bt = BtreePage::parse(wp.page(page_no)?)?;
+                IdxUp::LeafOverfull(read_leaf(wp, &bt, usable)?)
+            } else {
+                IdxUp::Fit
+            };
+            Ok(((full, rcell), st))
+        }
+        PageType::InteriorIndex => {
+            let (cells, right) = read_interior(wp, &bt, usable)?;
+            let prefix = page_one_prefix(page_no, &bt);
+            drop(bt);
+            let mut children: Vec<u32> = Vec::with_capacity(cells.len() + 1);
+            let mut dividers: Vec<IdxKey> = Vec::with_capacity(cells.len());
+            for (c, full, rc) in cells {
+                children.push(c);
+                dividers.push((full, rc));
+            }
+            children.push(right);
+            let p = children.len() - 1;
+            let (entry, st) = delete_max(wp, right, depth + 1)?;
+            match st {
+                IdxUp::Fit => return Ok((entry, IdxUp::Fit)),
+                IdxUp::Rebuild => return Ok((entry, IdxUp::Rebuild)),
+                IdxUp::LeafOverfull(entries) => {
+                    let empty = entries.is_empty();
+                    if !balance_leaf_into(wp, &mut children, &mut dividers, p, entries, false)? {
+                        return Ok((entry, if empty { IdxUp::Rebuild } else { IdxUp::Fit }));
+                    }
+                }
+                IdxUp::Split(s) => adopt_split(&mut children, &mut dividers, p, s),
+            }
+            let st = finish_interior(
+                wp, page_no, 0, page_size, usable, &children, &dividers, prefix,
+            )?;
+            Ok((entry, st))
+        }
+        _ => Err(Error::Corrupt("delete from a non-index b-tree".into())),
+    }
+}
+
+/// `balance_shallower`: an index root left with no cells (a single child)
+/// takes over that child's content. Index roots are never page 1, so the
+/// child's bytes are copied verbatim.
+fn collapse_index_root(wp: &mut WritePager, root: u32) -> Result<()> {
+    loop {
+        let child = wp.with_page(root, |d| -> Result<Option<u32>> {
+            let kind = cellops::page_type(d[0])?;
+            Ok(
+                (kind == PageType::InteriorIndex && cellops::num_cells(d, 0) == 0)
+                    .then(|| u32::from_be_bytes([d[8], d[9], d[10], d[11]])),
+            )
+        })??;
+        let Some(child) = child else {
+            return Ok(());
+        };
+        let bytes = wp.read_page(child)?;
+        wp.write_page(root, bytes)?;
+        wp.free_page(child)?;
+    }
+}
+
+/// Last-resort repair: rebuild the index at `root` from its current entries.
+fn rebuild_index(
+    wp: &mut WritePager,
+    root: u32,
+    colls: &[Collation],
+    descs: &[bool],
+) -> Result<()> {
+    let mut recs = Vec::new();
+    {
+        let mut cur = super::IndexCursor::new(wp, root);
+        while let Some(r) = cur.next()? {
+            recs.push(r);
+        }
+    }
+    clear_index(wp, root)?;
+    for r in &recs {
+        insert_index(wp, root, r, colls, descs)?;
     }
     Ok(())
 }
@@ -561,6 +1207,9 @@ enum IdxUp {
     LeafOverfull(Vec<LeafEntry>),
     /// An interior page split (rare, deep trees) and bubbled an entry up.
     Split(IdxSplit),
+    /// A delete left an empty leaf that could not be rebalanced locally; the
+    /// whole index must be rebuilt (rare fallback).
+    Rebuild,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -588,28 +1237,24 @@ fn insert_rec(
 
     match bt.page_type() {
         PageType::LeafIndex => {
+            let cmp = RecordCmp::new(enc, colls, descs);
+            let pos = match search_index_page(
+                wp,
+                bt.data(),
+                PageType::LeafIndex,
+                target,
+                &cmp,
+                usable,
+            )? {
+                Ok(_) => return Ok(IdxUp::Fit), // already present
+                Err(pos) => pos,
+            };
             let mut entries = read_leaf(wp, &bt, usable)?;
-            let mut pos = entries.len();
-            for (i, (full, _)) in entries.iter().enumerate() {
-                match cmp_records(target, full, enc, colls, descs)? {
-                    Ordering::Less => {
-                        pos = i;
-                        break;
-                    }
-                    Ordering::Equal => return Ok(IdxUp::Fit), // already present
-                    Ordering::Greater => {}
-                }
-            }
             entries.insert(pos, (target.to_vec(), rcell));
             if leaf_fits(&entries, body, usable) {
                 let prefix = page_one_prefix(page_no, &bt);
-                let buf = serialize_index_leaf(
-                    page_size,
-                    usable,
-                    body,
-                    &rcells(&entries),
-                    prefix.as_deref(),
-                )?;
+                let buf =
+                    serialize_index_leaf(page_size, usable, body, &entries, prefix.as_deref())?;
                 wp.write_page(page_no, buf)?;
                 Ok(IdxUp::Fit)
             } else {
@@ -632,24 +1277,32 @@ fn insert_rec(
 
             // Descend at the first divider whose record > target, else the right
             // child. Return early on an exact match (already present).
-            let mut p = children.len() - 1;
-            for (i, (full, _)) in dividers.iter().enumerate() {
-                match cmp_records(target, full, enc, colls, descs)? {
-                    Ordering::Less => {
-                        p = i;
-                        break;
-                    }
+            let cmp = RecordCmp::new(enc, colls, descs);
+            let (mut lo, mut hi) = (0usize, dividers.len());
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                match cmp.cmp(target, &dividers[mid].0)? {
+                    Ordering::Less => hi = mid,
+                    Ordering::Greater => lo = mid + 1,
                     Ordering::Equal => return Ok(IdxUp::Fit),
-                    Ordering::Greater => {}
                 }
             }
+            let p = lo;
 
             match insert_rec(wp, children[p], target, rcell, colls, descs, depth + 1)? {
                 IdxUp::Fit => return Ok(IdxUp::Fit), // this page is unchanged
                 IdxUp::LeafOverfull(child_entries) => {
-                    balance_leaf_into(wp, &mut children, &mut dividers, p, child_entries)?;
+                    balance_leaf_into(
+                        wp,
+                        &mut children,
+                        &mut dividers,
+                        p,
+                        child_entries,
+                        depth == 0,
+                    )?;
                 }
                 IdxUp::Split(s) => adopt_split(&mut children, &mut dividers, p, s),
+                IdxUp::Rebuild => return Ok(IdxUp::Rebuild),
             }
 
             finish_interior(
@@ -752,7 +1405,8 @@ fn balance_leaf_into(
     dividers: &mut Vec<IdxKey>,
     p: usize,
     child_entries: Vec<LeafEntry>,
-) -> Result<()> {
+    parent_is_root: bool,
+) -> Result<bool> {
     let (w0, n_old) = super::balance::sibling_window(p, children.len());
     let usable = wp.usable_size();
 
@@ -775,11 +1429,22 @@ fn balance_leaf_into(
         }
     }
 
-    let (pages, new_dividers) = balance_leaf_pooled(wp, &old_pages, &pooled, &cnt_old)?;
+    // A non-root parent must keep at least one divider, so a window spanning
+    // all of its children must stay split across at least two pages.
+    let min_pages = if !parent_is_root && n_old == children.len() {
+        2
+    } else {
+        1
+    };
+    let Some((pages, new_dividers)) =
+        balance_leaf_pooled(wp, &old_pages, &pooled, &cnt_old, min_pages)?
+    else {
+        return Ok(false);
+    };
 
     children.splice(w0..w0 + n_old, pages);
     dividers.splice(w0..w0 + n_old - 1, new_dividers);
-    Ok(())
+    Ok(true)
 }
 
 /// Redistribute a pool of index-leaf entries (siblings interleaved with the
@@ -792,11 +1457,20 @@ fn balance_leaf_pooled(
     old_pages: &[u32],
     pooled: &[LeafEntry],
     cnt_old: &[usize],
-) -> Result<(Vec<u32>, Vec<IdxKey>)> {
+    min_pages: usize,
+) -> Result<Option<(Vec<u32>, Vec<IdxKey>)>> {
+    // Each new page needs an entry, plus one promoted divider between pages;
+    // refuse, changing nothing, if the pool is too small.
+    if pooled.len() < 2 * min_pages.max(1) - 1 {
+        return Ok(None);
+    }
     let usable = wp.usable_size();
     let page_size = usable + wp.header().reserved_space as usize;
     let sz: Vec<usize> = pooled.iter().map(|(_, c)| c.len()).collect();
-    let cnt_new = super::balance::distribute(&sz, cnt_old, true, false, usable);
+    let mut cnt_new = super::balance::distribute(&sz, cnt_old, true, false, usable);
+    if cnt_new.len() < min_pages {
+        cnt_new = vec![pooled.len() / 2, pooled.len()];
+    }
     let n_new = cnt_new.len();
     let n_old = old_pages.len();
 
@@ -815,14 +1489,14 @@ fn balance_leaf_pooled(
         // Page i owns pooled entries [start, end); the entry at `end` (when
         // present) is the boundary that is promoted to the parent, not stored.
         let slice = &pooled[start..end];
-        let buf = serialize_index_leaf(page_size, usable, 0, &rcells(slice), None)?;
+        let buf = serialize_index_leaf(page_size, usable, 0, slice, None)?;
         wp.write_page(kept[i], buf)?;
         if i < n_new - 1 {
-            new_dividers.push(pooled[end].clone());
+            new_dividers.push(entry_full(wp, &pooled[end], usable)?);
         }
         start = end + 1; // skip the promoted divider entry
     }
-    Ok((kept, new_dividers))
+    Ok(Some((kept, new_dividers)))
 }
 
 /// The root leaf overflowed: deepen the tree by one level and redistribute the
@@ -833,7 +1507,8 @@ fn deepen_leaf_root(wp: &mut WritePager, root: u32, entries: Vec<LeafEntry>) -> 
     let page_size = usable + wp.header().reserved_space as usize;
     let child0 = wp.allocate_page()?;
     let cnt_old = vec![entries.len()];
-    let (pages, dividers) = balance_leaf_pooled(wp, &[child0], &entries, &cnt_old)?;
+    let (pages, dividers) = balance_leaf_pooled(wp, &[child0], &entries, &cnt_old, 1)?
+        .ok_or_else(|| Error::Corrupt("deepen of an empty root".into()))?;
 
     let mut icells: Vec<InteriorEntry> = Vec::with_capacity(dividers.len());
     for (i, (full, rc)) in dividers.into_iter().enumerate() {
@@ -868,15 +1543,47 @@ fn grow_root(wp: &mut WritePager, root: u32, split: IdxSplit) -> Result<()> {
     Ok(())
 }
 
+/// A leaf's entries as `(full record, record cell)`. The full record is left
+/// empty (no record is ever empty) and only materialized by [`entry_full`]
+/// for the few entries a balance promotes, so a rebalance copies each cell
+/// once instead of also reassembling every payload.
 fn read_leaf(wp: &WritePager, bt: &BtreePage, usable: usize) -> Result<Vec<LeafEntry>> {
+    let _ = wp;
     let mut out = Vec::with_capacity(bt.num_cells());
     for i in 0..bt.num_cells() {
-        let cell = bt.index_cell(i, usable)?;
-        let full = read_payload(wp, bt.data(), &cell.payload)?;
         let rcell = bt.raw_index_record_cell(i, usable)?.to_vec();
-        out.push((full, rcell));
+        out.push((Vec::new(), rcell));
     }
     Ok(out)
+}
+
+/// The full record of a leaf entry, reassembling it from the record cell
+/// (following its overflow chain) when [`read_leaf`] left it unmaterialized.
+fn entry_full(wp: &WritePager, entry: &LeafEntry, usable: usize) -> Result<IdxKey> {
+    if !entry.0.is_empty() {
+        return Ok(entry.clone());
+    }
+    let rc = &entry.1;
+    let (plen, n1) =
+        varint::decode(rc).ok_or_else(|| Error::Corrupt("bad index record cell".into()))?;
+    let plen = plen as usize;
+    let (local, ov) = payload_split(PageType::LeafIndex, usable, plen);
+    if n1 + local + if ov { 4 } else { 0 } > rc.len() {
+        return Err(Error::Corrupt("short index record cell".into()));
+    }
+    let full = if ov {
+        let o = n1 + local;
+        let payload = super::page::Payload {
+            total_len: plen,
+            local_offset: n1,
+            local_len: local,
+            overflow: u32::from_be_bytes([rc[o], rc[o + 1], rc[o + 2], rc[o + 3]]),
+        };
+        read_payload(wp, rc, &payload)?
+    } else {
+        rc[n1..n1 + local].to_vec()
+    };
+    Ok((full, rc.clone()))
 }
 
 fn read_interior(
@@ -892,10 +1599,6 @@ fn read_interior(
         out.push((cell.left_child, full, rcell));
     }
     Ok((out, bt.right_pointer()))
-}
-
-fn rcells(entries: &[LeafEntry]) -> Vec<Vec<u8>> {
-    entries.iter().map(|(_, c)| c.clone()).collect()
 }
 
 fn cmp_records(
@@ -990,7 +1693,7 @@ fn serialize_index_leaf(
     page_size: usize,
     usable: usize,
     body: usize,
-    rcells: &[Vec<u8>],
+    entries: &[LeafEntry],
     header_prefix: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     // Buffer is the full `page_size`; content lays out only within `usable` so the
@@ -1004,9 +1707,9 @@ fn serialize_index_leaf(
     // the top of the usable area. They must not meet. `leaf_fits`/`balance`
     // guarantees a fitting list, but check defensively so a violation surfaces as
     // `Corrupt`, not a panic.
-    let ptr_end = ptr_base + 2 * rcells.len();
+    let ptr_end = ptr_base + 2 * entries.len();
     let mut content = usable;
-    for (i, cell) in rcells.iter().enumerate() {
+    for (i, (_, cell)) in entries.iter().enumerate() {
         if content < cell.len() || content - cell.len() < ptr_end {
             return Err(Error::Corrupt(
                 "index leaf page overflow while serializing".into(),
@@ -1019,7 +1722,7 @@ fn serialize_index_leaf(
         buf[p + 1] = content as u8;
     }
     buf[body] = 0x0a; // leaf index
-    put16(&mut buf, body + 3, rcells.len() as u16);
+    put16(&mut buf, body + 3, entries.len() as u16);
     put_ccs(&mut buf, body + 5, content);
     Ok(buf)
 }
@@ -1077,6 +1780,7 @@ fn put_ccs(buf: &mut [u8], at: usize, content: usize) {
 mod tests {
     use super::*;
     use crate::format::record::encode_record;
+    use crate::value::cmp_values;
     use crate::vfs::{OpenFlags, Vfs, memory::MemoryVfs};
 
     /// Insert index records with scrambled keys into a small-page tree so it
@@ -1113,6 +1817,43 @@ mod tests {
             "index fragmented: {} pages for {n} entries",
             wp.page_count()
         );
+    }
+
+    /// Insert scrambled keys into a deep small-page index, delete them all in
+    /// another scrambled order (exercising leaf drops, interior-entry
+    /// predecessor promotion and sibling merges), checking order throughout.
+    #[test]
+    fn deep_index_delete_all_shrinks_and_stays_ordered() {
+        let vfs = MemoryVfs::new();
+        let f = vfs.open("db", OpenFlags::READ_WRITE_CREATE).unwrap();
+        let mut wp = WritePager::create(f, None, 512).unwrap();
+        let root = create_index_root(&mut wp).unwrap();
+        let n: i64 = 3001;
+        let key = |i: i64| (i.wrapping_mul(104729)).rem_euclid(n);
+        let rec = |k: i64| {
+            encode_record(&[
+                Value::Text(alloc::format!("key-{k:05}-{}", "x".repeat((k % 7) as usize)).into()),
+                Value::Integer(k),
+            ])
+        };
+        for i in 0..n {
+            insert_index(&mut wp, root, &rec(key(i)), &[], &[]).unwrap();
+        }
+        let peak = wp.page_count();
+        for i in 0..n {
+            let k = (i.wrapping_mul(7919)).rem_euclid(n);
+            assert!(delete_index(&mut wp, root, &rec(k), &[], &[]).unwrap());
+            assert!(!delete_index(&mut wp, root, &rec(k), &[], &[]).unwrap());
+            if i % 500 == 0 || i == n - 1 {
+                let recs = index_range_records(&wp, root, None, None, &[], &[]).unwrap();
+                assert_eq!(recs.len(), (n - i - 1) as usize);
+                for w in recs.windows(2) {
+                    assert!(cmp_values(&w[0][0], &w[1][0]) == Ordering::Less);
+                }
+            }
+        }
+        // Every page but the root went back to the freelist.
+        assert_eq!(wp.header().freelist_count + 2, peak);
     }
 
     fn interior_cells(lens: &[usize]) -> Vec<InteriorEntry> {

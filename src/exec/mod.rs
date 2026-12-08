@@ -28,7 +28,7 @@ mod window_agg;
 
 use crate::btree::{
     IndexCursor, TableCursor, clear_index, clear_table, create_index_root, create_table_root,
-    delete_table, free_tree, insert_index, insert_table, table_has_empty_leaf,
+    delete_index, delete_table, free_tree, insert_index, insert_table, table_has_empty_leaf,
 };
 use crate::error::{Error, Result};
 use crate::format::record::{decode_record, encode_record};
@@ -9462,7 +9462,13 @@ impl Connection {
         self.cascade_compact.borrow_mut().insert(table.to_string());
         let indexes = self.indexes_of(table)?;
         if !indexes.is_empty() {
-            self.rebuild_indexes(meta, &indexes)?;
+            let removed = match &old {
+                Some(old) => self.remove_index_entries(meta, &indexes, old, rowid)?,
+                None => false,
+            };
+            if !removed {
+                self.rebuild_indexes(meta, &indexes)?;
+            }
         }
         // Record the FK-action delete for an active session (indirect, since
         // `fk_depth > 0` here). Skipped for the non-FK caller (INSERT OR
@@ -10626,6 +10632,14 @@ impl Connection {
         any(TriggerTiming::Before) || any(TriggerTiming::After)
     }
 
+    /// Whether `table` has any trigger at all (which may write to the table
+    /// while a DML statement is iterating it).
+    fn table_has_triggers(&self, table: &str) -> bool {
+        [TrigEvent::Insert, TrigEvent::Update, TrigEvent::Delete]
+            .into_iter()
+            .any(|e| self.has_row_triggers(table, e))
+    }
+
     fn triggers_for(
         &self,
         table: &str,
@@ -11395,6 +11409,10 @@ impl Connection {
         }
         let mut affected = 0;
         let mut replaced = false;
+        // A REPLACE conflict-delete removes the old row's index entries itself
+        // (`delete_row_cascade`); only triggers / FK actions, which may write
+        // this table behind the statement's back, still force the rebuild.
+        let replace_rebuilds = self.foreign_keys || self.table_has_triggers(&ins.table);
         for row_exprs in &rows {
             // Every supplied row must match the target column count (DEFAULT
             // VALUES is the one exception — it supplies an empty row meaning
@@ -11647,7 +11665,7 @@ impl Connection {
                             }
                             self.delete_row_cascade(&ins.table, &meta, cr, params)?;
                         }
-                        replaced = true;
+                        replaced |= replace_rebuilds;
                     }
                 }
             }
@@ -12778,7 +12796,13 @@ impl Connection {
             return self.exec_delete_without_rowid(del, &meta, params);
         }
         let indexes = self.indexes_of(&del.table)?;
-        let mut victims = self.matching_rowids(&meta, del.where_clause.as_ref(), params)?;
+        let mut victims = self.matching_rowids(
+            &meta,
+            &del.table,
+            del.index_hint.as_ref(),
+            del.where_clause.as_ref(),
+            params,
+        )?;
         if !del.order_by.is_empty() || del.limit.is_some() || del.offset.is_some() {
             victims = self.order_limit_rowids(
                 &meta,
@@ -12790,6 +12814,10 @@ impl Connection {
             )?;
         }
         let mut deleted = 0;
+        // Index entries are removed row by row; any irregularity (a missing
+        // entry, or triggers/FK actions that may touch this table behind our
+        // back) falls back to the full rebuild at the end.
+        let mut rebuild = self.foreign_keys || self.table_has_triggers(&del.table);
         for rowid in &victims {
             let old = self.read_row(&meta, *rowid)?;
             if let Some(old) = &old {
@@ -12819,6 +12847,17 @@ impl Connection {
             // still present. The action still matches children by the saved `old`
             // key, so removing the parent first does not affect which rows it hits.
             delete_table(self.backend.writer()?, meta.root, *rowid)?;
+            // Maintain the indexes even when a final rebuild is already due,
+            // so statements fired by triggers / FK actions mid-loop seek a
+            // consistent index.
+            match &old {
+                Some(old) => {
+                    if !self.remove_index_entries(&meta, &indexes, old, *rowid)? {
+                        rebuild = true;
+                    }
+                }
+                None => rebuild = true,
+            }
             if let Some(old) = &old {
                 self.record_session_change(
                     &del.table,
@@ -12848,7 +12887,7 @@ impl Connection {
                 )?;
             }
         }
-        if deleted > 0 {
+        if deleted > 0 && rebuild {
             self.compact_table(&meta)?;
             self.rebuild_indexes(&meta, &indexes)?;
         }
@@ -13038,7 +13077,37 @@ impl Connection {
         };
         // Collect (rowid, current values, matched FROM row) for matching rows.
         let mut targets: Vec<(i64, Vec<Value>, Option<Vec<Value>>)> = Vec::new();
-        {
+        let seek = match &from_data {
+            None => self.dml_candidate_rowids(
+                &meta,
+                &upd.table,
+                upd.index_hint.as_ref(),
+                upd.where_clause.as_ref(),
+                params,
+            )?,
+            Some(_) => None,
+        };
+        if let Some(cands) = seek {
+            let mut cur = TableCursor::new(self.backend.source(), meta.root);
+            let encoding = self.backend.source().header().text_encoding;
+            for rowid in cands {
+                if !cur.seek(rowid)? {
+                    continue;
+                }
+                let values = self.decode_full_row(&meta, rowid, &cur.payload()?, encoding)?;
+                let matches = match &upd.where_clause {
+                    Some(p) => {
+                        let ctx = row_ctx(&values, &meta.columns, Some(rowid), params)
+                            .with_subqueries(self);
+                        eval::truth(&eval::eval(p, &ctx)?) == Some(true)
+                    }
+                    None => true,
+                };
+                if matches {
+                    targets.push((rowid, values, None));
+                }
+            }
+        } else {
             let mut cur = TableCursor::new(self.backend.source(), meta.root);
             let encoding = self.backend.source().header().text_encoding;
             let mut ok = cur.first()?;
@@ -13184,6 +13253,9 @@ impl Connection {
             .triggers_for(&upd.table, TrigEvent::Update, TriggerTiming::After)?
             .is_empty();
         let mut affected = 0;
+        // Index entries move row by row; triggers, FK actions, or a missing
+        // entry fall back to the full rebuild at the end.
+        let mut upd_rebuild = self.foreign_keys || self.table_has_triggers(&upd.table);
         for (rowid, old_row, mut values) in prepared {
             // An UPDATE of the INTEGER PRIMARY KEY (the rowid) must leave it an
             // integer; NULL or a non-integer (after affinity) is a datatype
@@ -13282,6 +13354,14 @@ impl Connection {
                 ConflictOutcome::Error(oc, m) => return Err(self.conflict_error(oc, &m)),
                 ConflictOutcome::Replace(rows) => {
                     for cr in rows {
+                        match self.read_row(&meta, cr)? {
+                            Some(gone) => {
+                                if !self.remove_index_entries(&meta, &indexes, &gone, cr)? {
+                                    upd_rebuild = true;
+                                }
+                            }
+                            None => upd_rebuild = true,
+                        }
                         delete_table(self.backend.writer()?, meta.root, cr)?;
                     }
                 }
@@ -13290,6 +13370,19 @@ impl Connection {
             let record = self.encode_table_record(&meta, &new_full);
             delete_table(self.backend.writer()?, meta.root, rowid)?;
             insert_table(self.backend.writer()?, meta.root, new_rowid, &record)?;
+            // A BEFORE trigger may have rewritten the stored row, so `old_row`
+            // no longer names its index entries: rebuild instead.
+            if before_fired {
+                upd_rebuild = true;
+            }
+            if !self.update_index_entries(
+                &meta,
+                &indexes,
+                (&old_row, rowid),
+                (&new_full, new_rowid),
+            )? {
+                upd_rebuild = true;
+            }
             self.record_session_change(
                 &upd.table,
                 &meta,
@@ -13313,7 +13406,7 @@ impl Connection {
             }
             affected += 1;
         }
-        if affected > 0 {
+        if affected > 0 && upd_rebuild {
             self.compact_table(&meta)?;
             self.rebuild_indexes(&meta, &indexes)?;
         }
@@ -22613,6 +22706,71 @@ impl Connection {
         }
     }
 
+    /// Incrementally remove row `rowid` (column `values`) from every index of
+    /// its table, as SQLite's `OP_IdxDelete` does. Returns `false` if some
+    /// expected entry was missing — the caller then rebuilds the indexes.
+    fn remove_index_entries(
+        &mut self,
+        tmeta: &TableMeta,
+        indexes: &[IndexMeta],
+        values: &[Value],
+        rowid: i64,
+    ) -> Result<bool> {
+        let no_params = Params::default();
+        let mut all_found = true;
+        for idx in indexes {
+            if !self.row_in_index(idx, tmeta, values, Some(rowid), &no_params)? {
+                continue;
+            }
+            let key = self.index_key_bytes(idx, tmeta, values, rowid, &no_params)?;
+            all_found &= delete_index(
+                self.backend.writer()?,
+                idx.root,
+                &key,
+                &idx.collations,
+                idx.seek_descs(),
+            )?;
+        }
+        Ok(all_found)
+    }
+
+    /// Incrementally move a row's index entries from its `old` image to its
+    /// `new` one (an UPDATE), skipping indexes whose key is unchanged.
+    /// Returns `false` if an old entry was missing (caller rebuilds).
+    fn update_index_entries(
+        &mut self,
+        tmeta: &TableMeta,
+        indexes: &[IndexMeta],
+        old: (&[Value], i64),
+        new: (&[Value], i64),
+    ) -> Result<bool> {
+        let no_params = Params::default();
+        let mut all_found = true;
+        for idx in indexes {
+            let old_key = if self.row_in_index(idx, tmeta, old.0, Some(old.1), &no_params)? {
+                Some(self.index_key_bytes(idx, tmeta, old.0, old.1, &no_params)?)
+            } else {
+                None
+            };
+            let new_key = if self.row_in_index(idx, tmeta, new.0, Some(new.1), &no_params)? {
+                Some(self.index_key_bytes(idx, tmeta, new.0, new.1, &no_params)?)
+            } else {
+                None
+            };
+            if old_key == new_key {
+                continue;
+            }
+            let w = self.backend.writer()?;
+            if let Some(k) = &old_key {
+                all_found &= delete_index(w, idx.root, k, &idx.collations, idx.seek_descs())?;
+            }
+            if let Some(k) = &new_key {
+                insert_index(w, idx.root, k, &idx.collations, idx.seek_descs())?;
+            }
+        }
+        Ok(all_found)
+    }
+
     /// Rebuild every index of a table in place (used after DELETE/UPDATE).
     fn rebuild_indexes(&mut self, tmeta: &TableMeta, indexes: &[IndexMeta]) -> Result<()> {
         if indexes.is_empty() {
@@ -22708,12 +22866,30 @@ impl Connection {
     fn matching_rowids(
         &self,
         meta: &TableMeta,
+        table: &str,
+        hint: Option<&IndexHint>,
         pred: Option<&Expr>,
         params: &Params,
     ) -> Result<Vec<i64>> {
         let mut out = Vec::new();
         let mut cur = TableCursor::new(self.backend.source(), meta.root);
         let encoding = self.backend.source().header().text_encoding;
+        if let Some(cands) = self.dml_candidate_rowids(meta, table, hint, pred, params)? {
+            for rowid in cands {
+                if !cur.seek(rowid)? {
+                    continue;
+                }
+                let values = self.decode_full_row(meta, rowid, &cur.payload()?, encoding)?;
+                let ctx =
+                    row_ctx(&values, &meta.columns, Some(rowid), params).with_subqueries(self);
+                if let Some(p) = pred
+                    && eval::truth(&eval::eval(p, &ctx)?) == Some(true)
+                {
+                    out.push(rowid);
+                }
+            }
+            return Ok(out);
+        }
         let mut ok = cur.first()?;
         while ok {
             let rowid = cur.rowid()?;
@@ -22732,6 +22908,30 @@ impl Connection {
             ok = cur.next()?;
         }
         Ok(out)
+    }
+
+    /// A rowid/index seek for a DML `WHERE` (SQLite's `WHERE`-planned
+    /// UPDATE/DELETE loops): the candidate rowids — a superset of the matches,
+    /// in ascending rowid order so rows are visited exactly as a full scan
+    /// would — or `None` when the predicate is not seekable. Callers re-apply
+    /// the full predicate to every candidate.
+    fn dml_candidate_rowids(
+        &self,
+        meta: &TableMeta,
+        table: &str,
+        hint: Option<&IndexHint>,
+        pred: Option<&Expr>,
+        params: &Params,
+    ) -> Result<Option<Vec<i64>>> {
+        let Some(pred) = pred else {
+            return Ok(None);
+        };
+        let Some(mut rowids) = self.predicate_rowids(meta, table, hint, pred, params)? else {
+            return Ok(None);
+        };
+        rowids.sort_unstable();
+        rowids.dedup();
+        Ok(Some(rowids))
     }
 
     /// The next rowid to assign for the table b-tree at `root` (max + 1, or 1).
@@ -33559,10 +33759,47 @@ impl Connection {
         if indexes.is_empty() {
             return Ok(());
         }
+        let planned = self.wr_row_index_entries(meta, indexes, values, params)?;
+        let w = self.backend.writer()?;
+        for (root, key, colls, descs) in &planned {
+            insert_index(w, *root, key, colls, descs)?;
+        }
+        Ok(())
+    }
+
+    /// Remove one row's entries from every secondary index of a WITHOUT ROWID
+    /// table (the inverse of [`wr_insert_row_indexes`](Self::wr_insert_row_indexes)).
+    /// Returns false when an expected entry was missing, so the caller can fall
+    /// back to a full index rebuild.
+    fn wr_remove_row_indexes(
+        &mut self,
+        meta: &TableMeta,
+        indexes: &[IndexMeta],
+        values: &[Value],
+        params: &Params,
+    ) -> Result<bool> {
+        let planned = self.wr_row_index_entries(meta, indexes, values, params)?;
+        let w = self.backend.writer()?;
+        let mut all = true;
+        for (root, key, colls, descs) in &planned {
+            all &= delete_index(w, *root, key, colls, descs)?;
+        }
+        Ok(all)
+    }
+
+    /// Each secondary-index entry `(root, key record, collations, descs)` that
+    /// row `values` contributes (a partial index the row is not in adds none),
+    /// computed before any writer borrow.
+    #[allow(clippy::type_complexity)]
+    fn wr_row_index_entries(
+        &self,
+        meta: &TableMeta,
+        indexes: &[IndexMeta],
+        values: &[Value],
+        params: &Params,
+    ) -> Result<Vec<(u32, Vec<u8>, Vec<crate::value::Collation>, Vec<bool>)>> {
         let pk_cols = meta.storage_order[..meta.pk_len].to_vec();
         let realified = realify_columns_for_storage(meta, values);
-        // Precompute each included index's key + comparison metadata before taking
-        // the writer borrow (a partial index this row is not in adds no entry).
         type PlannedEntry = (u32, Vec<u8>, Vec<crate::value::Collation>, Vec<bool>);
         let mut planned: Vec<PlannedEntry> = Vec::new();
         for idx in indexes {
@@ -33578,11 +33815,59 @@ impl Connection {
             let key = wr_index_key(&idx.cols, &trailing_pk, &realified);
             planned.push((idx.root, key, key_colls, descs));
         }
-        let w = self.backend.writer()?;
-        for (root, key, colls, descs) in &planned {
-            insert_index(w, *root, key, colls, descs)?;
+        Ok(planned)
+    }
+
+    /// The existing rows colliding with `values` when the ONLY collision is on
+    /// the clustered PRIMARY KEY (no unique secondary index collides), found by
+    /// seeks. `None` means some other uniqueness source collides (or nothing
+    /// does), and the caller must use the authoritative full scan.
+    fn wr_pk_only_collision(
+        &self,
+        meta: &TableMeta,
+        values: &[Value],
+        params: &Params,
+        indexes: &[IndexMeta],
+    ) -> Result<Option<Vec<Vec<Value>>>> {
+        let src = self.backend.source();
+        let realified = realify_columns_for_storage(meta, values);
+        let pk_key: Vec<Value> = meta.storage_order[..meta.pk_len]
+            .iter()
+            .map(|&c| realified[c].clone())
+            .collect();
+        let pk_colls = wr_storage_collations(meta)[..meta.pk_len].to_vec();
+        let found =
+            crate::btree::index_seek_records(src, meta.root, &pk_key, &pk_colls, meta.pk_descs())?;
+        if found.is_empty() {
+            return Ok(None);
         }
-        Ok(())
+        for idx in indexes.iter().filter(|i| i.unique) {
+            if !self.row_in_index(idx, meta, values, None, params)? {
+                continue;
+            }
+            let key = self.index_key_values(idx, meta, values, 0, params)?;
+            if key.iter().any(|v| matches!(v, Value::Null)) {
+                continue;
+            }
+            if !crate::btree::index_seek_records(
+                src,
+                idx.root,
+                &key,
+                &idx.collations,
+                idx.seek_descs(),
+            )?
+            .is_empty()
+            {
+                return Ok(None);
+            }
+        }
+        let mut rows = Vec::with_capacity(found.len());
+        for storage in found {
+            let mut row = unpermute_row(meta, storage);
+            self.compute_generated(meta, &mut row, &Params::default())?;
+            rows.push(row);
+        }
+        Ok(Some(rows))
     }
 
     fn exec_insert_without_rowid(
@@ -33680,14 +33965,30 @@ impl Connection {
             // instead of scanning the whole table on every row (see
             // `wr_find_collisions`); `!did_rewrite` guards that the incrementally
             // maintained indexes are still current.
-            let (existing, collide) = self.wr_find_collisions(
-                &ins.table,
-                meta,
-                &values,
-                params,
-                &secondary_indexes,
-                !did_rewrite,
-            )?;
+            // A collision solely on the PRIMARY KEY (the common `REPLACE INTO`
+            // of an existing key) is resolved from the seeked row alone, without
+            // materializing the table; an upsert clause rewrites from the full
+            // scan, so it keeps the general path.
+            let pk_only = if !did_rewrite && ins.upsert.is_empty() {
+                self.wr_pk_only_collision(meta, &values, params, &secondary_indexes)?
+            } else {
+                None
+            };
+            let seeked = pk_only.is_some();
+            let (existing, collide) = match pk_only {
+                Some(rows) => {
+                    let n = rows.len();
+                    (rows, (0..n).collect())
+                }
+                None => self.wr_find_collisions(
+                    &ins.table,
+                    meta,
+                    &values,
+                    params,
+                    &secondary_indexes,
+                    !did_rewrite,
+                )?,
+            };
             if !collide.is_empty() {
                 // An `ON CONFLICT … DO …` upsert clause intercepts the conflict when
                 // it targets the constraint the row collides on (a bare `ON CONFLICT`
@@ -33761,14 +34062,39 @@ impl Connection {
                                 );
                             }
                         }
-                        let kept: Vec<Vec<Value>> = existing
-                            .into_iter()
-                            .enumerate()
-                            .filter(|(i, _)| !del.contains(i))
-                            .map(|(_, r)| r)
-                            .collect();
-                        self.rewrite_without_rowid(meta, kept.into_iter())?;
-                        did_rewrite = true;
+                        if seeked {
+                            // `existing` holds only the colliding rows: delete
+                            // each from the clustered b-tree and its secondary
+                            // indexes in place.
+                            let scolls = wr_storage_collations(meta);
+                            for &ci in &del {
+                                let old = &existing[ci];
+                                let rec = encode_record(&permute_row(meta, old));
+                                let w = self.backend.writer()?;
+                                if !delete_index(w, meta.root, &rec, &scolls, meta.pk_descs())? {
+                                    return Err(Error::Corrupt(
+                                        "WITHOUT ROWID row vanished during REPLACE".into(),
+                                    ));
+                                }
+                                if !self.wr_remove_row_indexes(
+                                    meta,
+                                    &secondary_indexes,
+                                    old,
+                                    params,
+                                )? {
+                                    did_rewrite = true; // stale entry: rebuild at end
+                                }
+                            }
+                        } else {
+                            let kept: Vec<Vec<Value>> = existing
+                                .into_iter()
+                                .enumerate()
+                                .filter(|(i, _)| !del.contains(i))
+                                .map(|(_, r)| r)
+                                .collect();
+                            self.rewrite_without_rowid(meta, kept.into_iter())?;
+                            did_rewrite = true;
+                        }
                     }
                 }
             }
@@ -34346,12 +34672,10 @@ impl Connection {
         let scolls = wr_storage_collations(meta);
         let descs = meta.pk_descs().to_vec();
         let w = self.backend.writer()?;
-        clear_index(w, meta.root)?;
-        for rec in &records {
-            // WITHOUT ROWID clustered PK: honour the PK's per-column directions
-            // (same slice as every other insert/seek on this root).
-            insert_index(w, meta.root, rec, &scolls, &descs)?;
-        }
+        // WITHOUT ROWID clustered PK: honour the PK's per-column directions
+        // (same slice as every other insert/seek on this root). Only rows that
+        // actually changed are rewritten.
+        crate::btree::replace_index_contents(w, meta.root, records, &scolls, &descs)?;
         Ok(())
     }
 
@@ -34386,20 +34710,17 @@ impl Connection {
             key_colls.extend(trailing_colls);
             let mut descs = idx.seek_descs().to_vec();
             wr_extend_descs(&mut descs, &idx.collations, &trailing_descs);
-            clear_index(w, idx.root)?;
-            for &i in ks {
-                insert_index(
-                    w,
-                    idx.root,
-                    &wr_index_key(
+            let keys: Vec<Vec<u8>> = ks
+                .iter()
+                .map(|&i| {
+                    wr_index_key(
                         &idx.cols,
                         &trailing_pk,
                         &realify_columns_for_storage(meta, &rows[i]),
-                    ),
-                    &key_colls,
-                    &descs,
-                )?;
-            }
+                    )
+                })
+                .collect();
+            crate::btree::replace_index_contents(w, idx.root, keys, &key_colls, &descs)?;
         }
         Ok(())
     }

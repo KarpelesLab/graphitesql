@@ -10,6 +10,7 @@
 //! Phase 6.
 
 mod balance;
+mod cellops;
 pub mod cursor;
 pub mod index_writer;
 pub mod page;
@@ -18,8 +19,9 @@ pub mod writer;
 
 pub use cursor::{IndexCursor, TableCursor};
 pub use index_writer::{
-    clear_index, create_index_root, free_tree, index_range_records, index_range_rowids,
-    index_seek_records, index_seek_rowids, insert_index,
+    clear_index, create_index_root, delete_index, free_tree, index_range_records,
+    index_range_rowids, index_seek_records, index_seek_rowids, insert_index,
+    replace_index_contents,
 };
 pub use page::{BtreePage, IndexCell, PageType, Payload, TableLeafCell};
 pub use writer::{
