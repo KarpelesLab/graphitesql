@@ -167,7 +167,9 @@ impl Connection {
         }
         let explicit = match stmt {
             Statement::Insert(i) => i.on_conflict_explicit || !i.returning.is_empty(),
-            Statement::Update(u) => u.on_conflict_explicit || !u.returning.is_empty(),
+            // UPDATE OR <conflict>: OR FAIL / OR ROLLBACK are honoured through
+            // the halting OP_Halt's P2 below (update/delete package).
+            Statement::Update(u) => !u.returning.is_empty(),
             Statement::Delete(d) => !d.returning.is_empty(),
             _ => return None,
         };
@@ -196,7 +198,15 @@ impl Connection {
             match exec.step(&mut env) {
                 Ok(StepResult::Row) => {}
                 Ok(StepResult::Done) => break Ok(exec.n_change as usize),
-                Err(e) => break Err(e),
+                Err(e) => {
+                    // OP_Halt's P2 (`OE_*`) picks the statement-failure policy.
+                    match exec.error_action {
+                        vm::schema::OE_FAIL => self.stmt_keep_partial.set(true),
+                        vm::schema::OE_ROLLBACK => self.stmt_rollback_tx.set(true),
+                        _ => {}
+                    }
+                    break Err(e);
+                }
             }
         };
         Some(r)
