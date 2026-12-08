@@ -53,9 +53,14 @@ fn breaking_rename_is_rejected_and_rolled_back() {
     // and roll back (the table column keeps its old name). We dump the whole schema
     // so the rejected-and-unchanged table + view are compared too.
     let cases = [
-        // USING(col) join whose column vanishes → "cannot join using …".
+        // USING(col) join on the renamed column → since 3.55 refused up front:
+        // "cannot rename a because it appears in a USING clause of VIEW v".
         "CREATE TABLE t(a,b); CREATE TABLE u(a,c); \
          CREATE VIEW v AS SELECT * FROM t JOIN u USING(a); \
+         ALTER TABLE t RENAME COLUMN a TO aa; SELECT type,name,sql FROM sqlite_master",
+        // NATURAL JOIN on the renamed column → since 3.55 refused up front:
+        // "cannot rename a because it participates in a NATURAL JOIN in VIEW v".
+        "CREATE TABLE t(a,b); CREATE TABLE u(a,c); CREATE VIEW v AS SELECT * FROM t NATURAL JOIN u; \
          ALTER TABLE t RENAME COLUMN a TO aa; SELECT type,name,sql FROM sqlite_master",
         // Derived table in main position projecting the renamed column, consumed →
         // "no such column: a".
@@ -69,7 +74,7 @@ fn breaking_rename_is_rejected_and_rolled_back() {
         let s = strip(&out("sqlite3", sql));
         let gr = strip(&out(g, sql));
         assert!(
-            s.contains("after rename:"),
+            s.contains("after rename:") || s.contains("cannot rename"),
             "sqlite should reject: {sql}\n{s}"
         );
         // The rolled-back schema (table col unchanged) + the identical error line.
@@ -92,9 +97,9 @@ fn valid_rename_is_accepted() {
         // Alias collision — span-precise rewrite keeps the alias, renames the ref.
         "CREATE TABLE t(a,b); CREATE VIEW v AS SELECT b AS a, a FROM t; \
          ALTER TABLE t RENAME COLUMN a TO aa; SELECT type,name,sql FROM sqlite_master",
-        // NATURAL JOIN degrades to a cross-join (still resolves) — not a break.
+        // A NATURAL JOIN not involving the renamed column is untouched.
         "CREATE TABLE t(a,b); CREATE TABLE u(a,c); CREATE VIEW v AS SELECT * FROM t NATURAL JOIN u; \
-         ALTER TABLE t RENAME COLUMN a TO aa; SELECT type,name,sql FROM sqlite_master",
+         ALTER TABLE t RENAME COLUMN b TO bb; SELECT type,name,sql FROM sqlite_master",
         // Cross-source subquery graphite rewrites.
         "CREATE TABLE t(a,b); CREATE TABLE u(c); \
          CREATE VIEW v AS SELECT c FROM u WHERE c IN (SELECT a FROM t); \

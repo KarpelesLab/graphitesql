@@ -134,6 +134,10 @@ impl Decimal {
                 n_frac += i_exp;
             }
         }
+        // A zero value is never negative (3.55 `decimal_new_from_text`).
+        if digits.iter().all(|&d| d == 0) {
+            sign = false;
+        }
 
         Decimal {
             sign,
@@ -269,32 +273,81 @@ impl Decimal {
         }
     }
 
-    /// Compare two decimals, returning `-1`, `0`, or `+1`. Mirrors
-    /// `decimal_cmp`.
-    ///
-    /// Note this compares the *stored* representations, so trailing zeros make a
-    /// value compare greater (`1.0` > `1`) — matching SQLite exactly.
+    /// Compare two decimals, returning `-1`, `0`, or `+1`. Mirrors 3.55's
+    /// `decimal_cmp`: trailing fractional zeros and leading integer zeros are
+    /// ignored, so `1.0` equals `1`.
     pub fn compare(&self, other: &Decimal) -> i32 {
+        let trim = |d: &Decimal| -> (Vec<u8>, i64) {
+            let mut digits = d.digits.clone();
+            let mut n_frac = d.n_frac;
+            while n_frac > 0 && digits.last() == Some(&0) {
+                digits.pop();
+                n_frac -= 1;
+            }
+            (digits, n_frac)
+        };
         if self.sign != other.sign {
             return if self.sign { -1 } else { 1 };
         }
+        let (mut a, mut b) = (trim(self), trim(other));
         // For two negatives, comparing magnitudes reverses the result, so swap.
-        let (a, b) = if self.sign {
-            (other, self)
-        } else {
-            (self, other)
+        if self.sign {
+            core::mem::swap(&mut a, &mut b);
+        }
+        let lead = |d: &(Vec<u8>, i64)| -> i64 {
+            let int_len = d.0.len() as i64 - d.1;
+            let mut i = 0i64;
+            while i < int_len && d.0[i as usize] == 0 {
+                i += 1;
+            }
+            i
         };
-        let n_a_sig = a.digits.len() as i64 - a.n_frac;
-        let n_b_sig = b.digits.len() as i64 - b.n_frac;
+        let (ia, ib) = (lead(&a), lead(&b));
+        let n_a_sig = a.0.len() as i64 - a.1 - ia;
+        let n_b_sig = b.0.len() as i64 - b.1 - ib;
         if n_a_sig != n_b_sig {
             return sgn(n_a_sig - n_b_sig);
         }
-        let n = a.digits.len().min(b.digits.len());
-        let rc = cmp_digits(&a.digits[..n], &b.digits[..n]);
+        let ra = &a.0[ia as usize..];
+        let rb = &b.0[ib as usize..];
+        let n = ra.len().min(rb.len());
+        let rc = cmp_digits(&ra[..n], &rb[..n]);
         if rc != 0 {
             return sgn(rc as i64);
         }
-        sgn(a.digits.len() as i64 - b.digits.len() as i64)
+        sgn(ra.len() as i64 - rb.len() as i64)
+    }
+
+    /// Round to `n` significant digits (half away from zero), mirroring
+    /// `decimal_round`: digits past the `n`-th significant one become zeros
+    /// (they are kept, so the scale is unchanged). `n < 1` is a no-op.
+    pub fn round(&mut self, n: i64) {
+        if n < 1 || self.digits.len() as i64 <= n {
+            return;
+        }
+        let n_zero = self.digits.iter().take_while(|&&d| d == 0).count();
+        let n = n as usize + n_zero;
+        if self.digits.len() <= n {
+            return;
+        }
+        if self.digits[n] >= 5 {
+            if self.digits[..n].iter().all(|&d| d == 9) {
+                let (len, frac) = (self.digits.len() as i64, self.n_frac);
+                // A new leading 0 absorbs the carry; like SQLite, `n` is not
+                // adjusted (every kept digit is 9, so the result is the same).
+                self.expand(len + 1, frac);
+            }
+            self.digits[n - 1] += 1;
+            let mut i = n - 1;
+            while i > 0 && self.digits[i] > 9 {
+                self.digits[i] = 0;
+                self.digits[i - 1] += 1;
+                i -= 1;
+            }
+        }
+        for d in &mut self.digits[n..] {
+            *d = 0;
+        }
     }
 
     /// Render the canonical decimal text, mirroring `decimal_result`.
@@ -305,7 +358,9 @@ impl Decimal {
     pub fn to_decimal_string(&self) -> String {
         let n_digit = self.digits.len() as i64;
         let mut sign = self.sign;
-        if n_digit == 0 || (n_digit == 1 && self.digits[0] == 0) {
+        // Negative zero renders as `0` (3.55 clears the sign of any all-zero
+        // value, not just a single-digit one).
+        if self.digits.iter().all(|&d| d == 0) {
             sign = false;
         }
         let mut z = String::with_capacity(self.digits.len() + 4);
@@ -348,10 +403,18 @@ impl Decimal {
     /// (`e+00`, `e-03`, `e+38`, `e+123`). Trailing significand zeros are dropped;
     /// a zero value renders as `+0.0e+00`.
     pub fn to_sci_string(&self) -> String {
+        self.to_sci_string_n(0)
+    }
+
+    /// [`to_sci_string`](Self::to_sci_string) keeping at least `keep` digits
+    /// (trailing zeros within the first `keep` digits are not dropped), as
+    /// `decimal_exp(X, N)` does.
+    pub fn to_sci_string_n(&self, keep: i64) -> String {
+        let keep = keep.max(0);
         let orig_n_digit = self.digits.len() as i64;
         // Drop trailing zeros from the significand.
         let mut n_digit = orig_n_digit;
-        while n_digit > 0 && self.digits[(n_digit - 1) as usize] == 0 {
+        while n_digit > keep && self.digits[(n_digit - 1) as usize] == 0 {
             n_digit -= 1;
         }
         // Count leading zeros.
@@ -471,7 +534,8 @@ impl Decimal {
         let r = if is_neg { -r } else { r };
         let a = r.to_bits() as i64;
         let (m, e): (i64, i32);
-        if a == 0 {
+        if a == 0 || a == i64::MIN {
+            // +0.0 or -0.0 (`r < 0.0` is false for -0.0, so its sign bit stays).
             m = 0;
             e = 0;
         } else {
@@ -609,9 +673,8 @@ mod tests {
         assert_eq!(sub("0", "0.0001"), "-0.0001");
         assert_eq!(sub("3.3", "1.1"), "2.2");
         assert_eq!(sub("1", "1"), "0");
-        // sqlite keeps the negative sign on a multi-digit zero result (the
-        // sign is only cleared when nDigit<=1), so this is "-0", not "0".
-        assert_eq!(sub("-1", "-1"), "-0");
+        // 3.55 clears the sign of any zero result.
+        assert_eq!(sub("-1", "-1"), "0");
         assert_eq!(sub("10", "20"), "-10");
     }
 
@@ -632,14 +695,14 @@ mod tests {
     fn comparison() {
         assert_eq!(cmp("10", "9"), 1);
         assert_eq!(cmp("9", "10"), -1);
-        // decimal_cmp is a total order on the *stored* digit arrays, so extra
-        // trailing zeros compare as greater — "1.0" > "1". Matches sqlite.
-        assert_eq!(cmp("1.0", "1"), 1);
+        // 3.55: trailing fractional zeros no longer affect the comparison.
+        assert_eq!(cmp("1.0", "1"), 0);
         assert_eq!(cmp("1.0", "1.0"), 0);
         assert_eq!(cmp("-5", "3"), -1);
         assert_eq!(cmp("-5", "-3"), -1);
-        assert_eq!(cmp("0.10", "0.1"), 1);
-        assert_eq!(cmp("100.00", "100"), 1);
+        assert_eq!(cmp("0.10", "0.1"), 0);
+        assert_eq!(cmp("100.00", "100"), 0);
+        assert_eq!(cmp("1.5", "1.49"), 1);
     }
 
     fn sci(a: &str) -> String {

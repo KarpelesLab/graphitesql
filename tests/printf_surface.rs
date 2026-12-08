@@ -314,11 +314,35 @@ fn unknown_conversions_truncate() {
 }
 
 #[test]
-fn huge_width_returns_empty() {
-    // Past SQLITE_MAX_LENGTH the field is rejected and the whole result is "".
-    diff_all(&[
-        "printf('%2000000000d', 1)",
+fn huge_width_is_too_big() {
+    // Past SQLITE_MAX_LENGTH the result is rejected: SQLite 3.55 raises
+    // "string or blob too big" (SQLITE_TOOBIG) rather than returning "".
+    if !sqlite3_available() {
+        eprintln!("sqlite3 CLI not found; skipping");
+        return;
+    }
+    for e in [
         "printf('%1000000000d', 1)",
+        "printf('%.999999999d', 1)",
+        "printf('%1000000000J', 'a')",
+    ] {
+        let c = Connection::open_memory().unwrap();
+        let err = c.query(&format!("SELECT {e}")).unwrap_err().to_string();
+        assert!(err.contains("string or blob too big"), "{e}: {err}");
+        let o = Command::new("sqlite3")
+            .arg(":memory:")
+            .arg(format!("SELECT length({e});"))
+            .output()
+            .unwrap();
+        assert!(o.stdout.is_empty(), "{e}: sqlite3 printed a result");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("string or blob too big"),
+            "{e}: sqlite3 did not report TOOBIG"
+        );
+    }
+    diff_all(&[
+        // A width that wraps past 2^31 is masked to 31 bits (here 0).
+        "printf('%2147483648d', 1)",
         "length(printf('%999999999d', 1))",
         "length(printf('%1000d', 1))",
         "length(printf('%.100000f', 1.5))",

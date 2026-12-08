@@ -1,9 +1,10 @@
 //! SQLite's date/time functions accept a bare `HH:MM[:SS[.FFF]]` modifier (with
 //! an optional leading `+`/`-`) that adds a signed time-of-day to the value.
 //! graphite's `apply_time_shift` required a leading sign, so an unsigned `'12:00'`
-//! wrongly returned NULL; it also missed SQLite's whole-day drop, so `'24:00'`
-//! added a day instead of nothing and `'24:30'` should add 30 minutes. Verified
-//! byte-for-byte against the sqlite3 3.50.4 CLI (found by a date-modifier fuzzer).
+//! wrongly returned NULL. SQLite drops the whole-day part of the shift, except
+//! that (since 3.55) exactly `'24:00'` adds a full day, and `24:MM` with a
+//! nonzero minute/second is no longer a valid time (NULL). Verified byte-for-byte
+//! against the sqlite3 CLI (found by a date-modifier fuzzer).
 
 #![cfg(feature = "std")]
 
@@ -37,9 +38,9 @@ fn hh_mm_time_shift_modifier_matches_sqlite() {
         "-03:00",     // explicit -
         "01:30",      // unsigned, rolls the clock
         "23:59",      // rolls to the next day
-        "24:00",      // whole day dropped -> no change
-        "24:30",      // whole day dropped -> +30 minutes
-        "24:59",      // -> +59 minutes
+        "24:00",      // exactly 24:00 -> +1 day (3.55)
+        "24:30",      // 24:MM with MM != 0 is invalid -> NULL (3.55)
+        "24:59",      // -> NULL
         "00:00:00.5", // fractional seconds
         "23:59:59",   // seconds
         "-00:00:01",  // -1 second, crosses midnight backwards

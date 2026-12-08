@@ -260,8 +260,8 @@ fn group_bbox_aggregate() {
             "INSERT INTO u VALUES(NULL),('garbage')",
         ],
         &[
-            // A group of a NULL and a non-`[` text: NULL is skipped, the text
-            // contributes a zero bbox (SQLite's rc-OK-but-no-polygon quirk).
+            // A group of a NULL and a non-`[` text: both are skipped (3.55; the
+            // text used to contribute a zero bbox), so the result is NULL.
             "SELECT hex(geopoly_group_bbox(g)) FROM u",
             "SELECT geopoly_group_bbox(g) IS NULL FROM u WHERE 0", // empty -> NULL
         ],

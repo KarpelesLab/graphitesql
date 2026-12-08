@@ -211,16 +211,16 @@ fn domain_errors_are_null() {
     }
 }
 
-/// Accuracy: the 15-significant-digit rendering now matches SQLite for cases the
+/// Accuracy: the 17-significant-digit rendering matches SQLite for cases the
 /// old ~1-ulp-low `exp`/`pow` rendered differently. Strings are observed
-/// `sqlite3` 3.50.4 output.
+/// `sqlite3` 3.55.0 output.
 #[test]
 fn rendering_matches_sqlite() {
     let c = Connection::open_memory().unwrap();
-    assert_eq!(text(&c, "SELECT exp(1)"), "2.71828182845905");
-    assert_eq!(text(&c, "SELECT exp(709)"), "8.21840746155497e+307");
-    assert_eq!(text(&c, "SELECT pow(2, 0.5)"), "1.4142135623731");
-    assert_eq!(text(&c, "SELECT pow(0.5, -0.5)"), "1.4142135623731");
+    assert_eq!(text(&c, "SELECT exp(1)"), "2.7182818284590451");
+    assert_eq!(text(&c, "SELECT exp(709)"), "8.2184074615549724e+307");
+    assert_eq!(text(&c, "SELECT pow(2, 0.5)"), "1.4142135623730952");
+    assert_eq!(text(&c, "SELECT pow(0.5, -0.5)"), "1.4142135623730952");
     assert_eq!(text(&c, "SELECT exp(710)"), "Inf");
     assert_eq!(text(&c, "SELECT sinh(-800)"), "-Inf");
 }
@@ -229,10 +229,10 @@ fn rendering_matches_sqlite() {
 #[test]
 fn atan2_signed_zero_matches_sqlite() {
     let c = Connection::open_memory().unwrap();
-    assert_eq!(text(&c, "SELECT atan2(-0.0, -1)"), "-3.14159265358979");
-    assert_eq!(text(&c, "SELECT atan2(0.0, -1)"), "3.14159265358979");
-    assert_eq!(text(&c, "SELECT atan2(0.0, -0.0)"), "3.14159265358979");
-    assert_eq!(text(&c, "SELECT atan2(-0.0, -0.0)"), "-3.14159265358979");
+    assert_eq!(text(&c, "SELECT atan2(-0.0, -1)"), "-3.1415926535897931");
+    assert_eq!(text(&c, "SELECT atan2(0.0, -1)"), "3.1415926535897931");
+    assert_eq!(text(&c, "SELECT atan2(0.0, -0.0)"), "3.1415926535897931");
+    assert_eq!(text(&c, "SELECT atan2(-0.0, -0.0)"), "-3.1415926535897931");
 }
 
 #[test]

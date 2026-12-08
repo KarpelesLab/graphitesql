@@ -13,7 +13,7 @@
 //! driven conversion is refined in Phase 9.
 
 use crate::error::{Error, Result};
-use crate::sql::ast::{BinaryOp, Expr, Literal, Select, UnaryOp};
+use crate::sql::ast::{BinaryOp, Expr, Literal, ResultColumn, Select, UnaryOp};
 use crate::sql::token::Param;
 use crate::value::Value;
 use alloc::string::{String, ToString};
@@ -909,8 +909,19 @@ pub fn eval(expr: &Expr, ctx: &EvalCtx) -> Result<Value> {
                 }
                 set.push(row.swap_remove(0));
             }
-            // Membership uses the left operand's collation, as in SQLite.
-            let coll = key_collation(expr, ctx);
+            // Membership collation follows `sqlite3BinaryCompareCollSeq(x, y)`
+            // with `y` the subquery's result expression: x's explicit COLLATE,
+            // else y's explicit COLLATE, else x's column collation.
+            let rhs_explicit = match select.columns.first() {
+                Some(ResultColumn::Expr { expr: re, .. }) if select.compound.is_empty() => {
+                    explicit_collation(re)
+                }
+                _ => None,
+            };
+            let coll = explicit_collation(expr)
+                .or(rhs_explicit)
+                .or_else(|| column_collation_of(expr, ctx))
+                .unwrap_or_default();
             // SQLite applies a comparison affinity to each `x IN (SELECT y)` test,
             // derived from x's affinity and the subquery column y's affinity (no
             // conversion if either side has NONE affinity — that is why this is not
@@ -1295,16 +1306,12 @@ fn eval_in(
     if matches!(v, Value::Null) {
         return Ok(Value::Null);
     }
-    // SQLite rewrites a single-element `x IN (y)` to `x = y`, so an explicit
-    // `COLLATE` on that one element applies (`'a' IN ('A' COLLATE NOCASE)` is
-    // true). A multi-element list instead uses the left operand's collation only
-    // — per-element `COLLATE` is ignored there (`'a' IN ('x','A' COLLATE NOCASE)`
-    // is false).
-    let coll = if list.len() == 1 {
-        resolve_collation(expr, &list[0], ctx)
-    } else {
-        key_collation(expr, ctx)
-    };
+    // An IN list compares with the left operand's collation only — a
+    // per-element `COLLATE` (or an element column's collation) is ignored. As of
+    // 3.55 SQLite rewrites a single-element `x IN (y)` to `x = y` only when `y`
+    // is a constant *without* `COLLATE`, where the two rules agree, so
+    // `'a' IN ('A' COLLATE NOCASE)` is false.
+    let coll = key_collation(expr, ctx);
     // Pre-comparison affinity: the left operand's affinity is pushed onto a bare
     // literal list element, so `i IN ('10','20')` numerically coerces the text
     // elements when `i` has numeric affinity (mirrors `=`).
@@ -1753,8 +1760,28 @@ pub(crate) fn parse_decimal_f64(t: &str) -> Option<f64> {
         // A SQLite numeric literal begins with a digit or a decimal point;
         // anything else ("inf", "nan", "0x…" — Rust rejects hex anyway) is not a
         // number to SQLite.
-        Some(c) if c.is_ascii_digit() || *c == b'.' => t.parse::<f64>().ok(),
+        Some(c) if c.is_ascii_digit() || *c == b'.' => crate::util::fpdecode::parse_f64(t),
         _ => None,
+    }
+}
+
+/// `sqlite3AtoF`'s infinity word: optional leading whitespace, an optional
+/// sign, then exactly `inf` (any case) ending the string.
+fn parse_inf_word(s: &str) -> Option<f64> {
+    let t = s.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (neg, body) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    if body.eq_ignore_ascii_case("inf") {
+        Some(if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        })
+    } else {
+        None
     }
 }
 
@@ -1809,6 +1836,11 @@ fn parse_int_prefix(s: &str) -> i64 {
 }
 
 fn parse_number(s: &str) -> Value {
+    // 3.55's `sqlite3AtoF` reads `[ws][+-]Inf` (case-insensitive, nothing after
+    // it — not even whitespace) as an infinity.
+    if let Some(r) = parse_inf_word(s) {
+        return Value::Real(r);
+    }
     let t = s.trim();
     if let Ok(i) = t.parse::<i64>() {
         return Value::Integer(i);
@@ -1857,7 +1889,7 @@ fn parse_number(s: &str) -> Value {
     let prefix = &t[..end];
     if let Ok(i) = prefix.parse::<i64>() {
         Value::Integer(i)
-    } else if let Ok(f) = prefix.parse::<f64>() {
+    } else if let Some(f) = crate::util::fpdecode::parse_f64(prefix) {
         Value::Real(f)
     } else {
         Value::Integer(0)
@@ -2329,68 +2361,16 @@ pub fn to_text(v: &Value) -> String {
     }
 }
 
-/// Format a real the way SQLite renders doubles in text contexts: the C
-/// `%!.15g` style — 15 significant digits, scientific notation when the decimal
-/// exponent is `< -4` or `>= 15`, trailing zeros trimmed, always with a decimal
-/// point (`N.0`) and a two-digit signed exponent (`1.0e+20`).
+/// Format a real the way SQLite renders doubles in text contexts:
+/// `vdbeMemRenderNum`'s `%!.17g` (17 significant digits, shortened when a
+/// shorter form round-trips; scientific notation when the decimal exponent is
+/// `< -4` or `>= 17`; always with a decimal point and a two-digit signed
+/// exponent, e.g. `1.0e+20`). An infinity renders as `Inf`/`-Inf`.
 pub fn format_real(r: f64) -> String {
     if r.is_nan() {
         return String::new();
     }
-    if !r.is_finite() {
-        // SQLite's text rendering of an infinity is `Inf`/`-Inf` (its `quote()`
-        // instead uses `±9.0e+999` — see `quote_value`).
-        return if r < 0.0 {
-            String::from("-Inf")
-        } else {
-            String::from("Inf")
-        };
-    }
-    if r == 0.0 {
-        return String::from("0.0");
-    }
-    let neg = r < 0.0;
-    let a = crate::util::float::abs(r);
-
-    // 15 significant digits in scientific form: "D.DDDDDDDDDDDDDDe<exp>".
-    let sci = alloc::format!("{:.14e}", a);
-    let (mant, exp_str) = sci.split_once('e').expect("scientific format has 'e'");
-    let exp: i32 = exp_str.parse().expect("valid exponent");
-    let digits: String = mant.chars().filter(|c| *c != '.').collect(); // 15 digits
-
-    let body = if !(-4..15).contains(&exp) {
-        // Scientific.
-        let frac = digits[1..].trim_end_matches('0');
-        let mantissa = if frac.is_empty() {
-            alloc::format!("{}.0", &digits[0..1])
-        } else {
-            alloc::format!("{}.{}", &digits[0..1], frac)
-        };
-        let sign = if exp < 0 { '-' } else { '+' };
-        alloc::format!("{mantissa}e{sign}{:02}", exp.abs())
-    } else if exp >= 0 {
-        // Fixed, value >= 1: (exp+1) integer digits.
-        let int_len = (exp + 1) as usize;
-        let int_part = &digits[..int_len];
-        let frac = digits[int_len..].trim_end_matches('0');
-        if frac.is_empty() {
-            alloc::format!("{int_part}.0")
-        } else {
-            alloc::format!("{int_part}.{frac}")
-        }
-    } else {
-        // Fixed, value < 1: leading zeros then the digits.
-        let lead = (-(exp + 1)) as usize;
-        let mut frac = String::new();
-        for _ in 0..lead {
-            frac.push('0');
-        }
-        frac.push_str(&digits);
-        let frac = frac.trim_end_matches('0');
-        alloc::format!("0.{frac}")
-    };
-
-    if neg { alloc::format!("-{body}") } else { body }
+    crate::util::fpdecode::real_to_text(r)
 }
 
 // ---- LIKE / GLOB ------------------------------------------------------------
@@ -2689,15 +2669,15 @@ mod tests {
     fn real_formatting() {
         assert_eq!(format_real(3.0), "3.0");
         assert_eq!(format_real(2.5), "2.5");
-        // %.15g compatibility with sqlite.
-        assert_eq!(format_real(35.0 / 3.0), "11.6666666666667");
-        assert_eq!(format_real(1.0 / 3.0), "0.333333333333333");
+        // %!.17g compatibility with sqlite 3.55.
+        assert_eq!(format_real(35.0 / 3.0), "11.666666666666666");
+        assert_eq!(format_real(1.0 / 3.0), "0.33333333333333332");
         assert_eq!(format_real(0.1), "0.1");
-        assert_eq!(format_real(0.1 + 0.2), "0.3");
+        assert_eq!(format_real(0.1 + 0.2), "0.30000000000000004");
         assert_eq!(format_real(1e20), "1.0e+20");
         assert_eq!(format_real(1e-10), "1.0e-10");
-        assert_eq!(format_real(1e15), "1.0e+15");
-        assert_eq!(format_real(1e14), "100000000000000.0");
+        assert_eq!(format_real(1e17), "1.0e+17");
+        assert_eq!(format_real(1e16), "10000000000000000.0");
         assert_eq!(format_real(0.0001), "0.0001");
         assert_eq!(format_real(0.00001), "1.0e-05");
         assert_eq!(format_real(-2.5), "-2.5");

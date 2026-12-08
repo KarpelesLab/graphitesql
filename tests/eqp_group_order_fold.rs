@@ -173,10 +173,10 @@ fn order_by_keeps_sorter_when_term_escapes_key() {
     }
 }
 
-/// A `DISTINCT` b-tree is ascending-only: an ascending ordinal/position folds, but any
-/// `DESC` term brings the sorter back.
+/// Since SQLite 3.55 a `DISTINCT` b-tree folds an ORDER BY over the same columns in
+/// either direction (it used to be ascending-only).
 #[test]
-fn distinct_btree_folds_ascending_only() {
+fn distinct_btree_folds_any_direction() {
     if !have_sqlite() {
         return;
     }

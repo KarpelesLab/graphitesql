@@ -96,6 +96,9 @@ impl Json {
             Json::Bool(true) => "true",
             Json::Bool(false) => "false",
             Json::Int(..) => "integer",
+            // An integer literal too large for i64 is held as its nearest real
+            // but still reports (and JSONB-encodes) as an integer (3.55).
+            Json::Real(_, Some(t)) if is_big_int_token(t) => "integer",
             Json::Real(..) => "real",
             Json::Str(..) => "text",
             Json::Array(_) => "array",
@@ -168,6 +171,7 @@ impl Json {
                 // FLOAT tag; a JSON5-only form (a leading/trailing `.`) keeps its
                 // raw text under FLOAT5.
                 match src {
+                    Some(t) if is_big_int_token(t) => push_jsonb(out, JSONB_INT, t.as_bytes()),
                     Some(t) if is_strict_json_number(t) => {
                         push_jsonb(out, JSONB_FLOAT, t.as_bytes())
                     }
@@ -1487,6 +1491,12 @@ impl Parser<'_> {
     }
 }
 
+/// Whether `t` is a strict integer literal (`-?(0|[1-9]\d*)`), the source form
+/// of a [`Json::Real`] that holds an integer too large for an `i64`.
+fn is_big_int_token(t: &str) -> bool {
+    !t.bytes().any(|c| matches!(c, b'.' | b'e' | b'E')) && is_strict_json_number(t)
+}
+
 /// Whether `t` is a *strict* RFC-8259 number — `-?(0|[1-9]\d*)(\.\d+)?([eE][-+]?\d+)?`.
 /// Only such numbers keep their verbatim text in JSON output; JSON5-only forms
 /// (leading `+`, leading/trailing `.`, hex) are normalized by the caller.
@@ -1610,7 +1620,7 @@ fn json5_to_json_text(body: &str) -> String {
 /// leading `+`, which it rejects, so strip it first.
 fn parse_json5_real(tok: &str) -> Option<f64> {
     let tok = tok.strip_prefix('+').unwrap_or(tok);
-    tok.parse::<f64>().ok()
+    crate::util::fpdecode::parse_f64(tok)
 }
 
 /// Navigate a JSON value by a SQLite path expression to a node for reading, or

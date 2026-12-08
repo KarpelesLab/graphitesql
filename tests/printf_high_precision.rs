@@ -61,10 +61,17 @@ fn sixteen_significant_digits_are_kept() {
 #[test]
 fn bang_flag_uses_full_precision() {
     let c = Connection::open_memory().unwrap();
-    // The `!` flag lifts the 16-digit cap, exposing the true stored value.
+    // The `!` flag lifts the 16-digit cap (to 20), exposing the true stored
+    // value. Precision exactly 17 is special since 3.55: it shortens to the
+    // round-trip form when the 17-digit tail is `…000x`/`…99x`.
+    assert_eq!(text(&c, "SELECT printf('%!.17g', 0.1)"), "0.1");
     assert_eq!(
-        text(&c, "SELECT printf('%!.17g', 0.1)"),
-        "0.10000000000000001"
+        text(&c, "SELECT printf('%!.18g', 0.1)"),
+        "0.100000000000000006"
+    );
+    assert_eq!(
+        text(&c, "SELECT printf('%!.20g', 0.1)"),
+        "0.1000000000000000056"
     );
     // Ordinary (non-bang) high precision still caps.
     assert_eq!(text(&c, "SELECT printf('%.17g', 0.1)"), "0.1");

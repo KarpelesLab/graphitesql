@@ -82,6 +82,8 @@ fn compound_order_by_renders_merge() {
         // Every operator uses MERGE when a trailing ORDER BY is present — even
         // UNION ALL (which otherwise streams without a sorter).
         "SELECT a FROM t UNION SELECT x FROM u ORDER BY 1",
+        "SELECT * FROM t UNION SELECT * FROM u ORDER BY 1",
+        "SELECT * FROM t INTERSECT SELECT * FROM u",
         "SELECT a FROM t UNION ALL SELECT x FROM u ORDER BY 1",
         "SELECT a FROM t INTERSECT SELECT x FROM u ORDER BY 1",
         "SELECT a FROM t EXCEPT SELECT x FROM u ORDER BY 1",
@@ -173,15 +175,13 @@ fn compound_merge_fragile_shapes_decline() {
     // Shapes graphite declines rather than mis-render: an explicit COLLATE (SQLite
     // uses a CO-ROUTINE+materialize plan instead), an explicit NULLS ordering
     // (diverges from our per-arm sort choice), a non-column expression term (no
-    // result-set position), and a `*` projection (output column count unresolved
-    // here). A partial cover now *renders* (see the render test above).
+    // result-set position). A partial cover and a `*` projection now *render*.
     let g = env!("CARGO_BIN_EXE_graphitesql");
     for q in [
         "SELECT a FROM t UNION SELECT x FROM u ORDER BY 1 COLLATE NOCASE",
         "SELECT a FROM t UNION SELECT x FROM u ORDER BY a COLLATE NOCASE",
         "SELECT a FROM t UNION SELECT x FROM u ORDER BY 1 NULLS LAST",
         "SELECT a FROM t UNION SELECT x FROM u ORDER BY a+0",
-        "SELECT * FROM t UNION SELECT * FROM u ORDER BY 1",
     ] {
         let got = raw(g, BASE, q);
         assert!(

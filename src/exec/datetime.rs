@@ -1,13 +1,14 @@
 //! Date/time functions and `printf`/`format`.
 //!
-//! This is a faithful, dependency-free port of the core of SQLite's `date.c`.
-//! Time values are represented internally as an integer Julian Day number scaled
-//! to milliseconds (`ijd = JD * 86_400_000`), exactly as upstream does, so the
+//! This is a faithful, dependency-free port of SQLite's `date.c` (3.55). Time
+//! values are represented internally as an integer Julian Day number scaled to
+//! milliseconds (`ijd = JD * 86_400_000`), exactly as upstream does, so the
 //! arithmetic — and therefore the formatted output — matches `sqlite3`.
 //!
 //! Everything is computed in **UTC**. The `localtime`/`utc` modifiers require a
 //! timezone database, which graphitesql intentionally does not depend on; they
-//! are treated as no-ops (UTC). All other behavior mirrors SQLite, and the
+//! behave as SQLite does when the process timezone is UTC (the value is
+//! renormalized but not shifted). All other behavior mirrors SQLite, and the
 //! results are verified differentially against the real `sqlite3` CLI.
 //!
 //! The current time (`'now'`, the no-argument forms) needs a clock, which a
@@ -15,15 +16,17 @@
 //! than a wrong answer. With the `std` feature a real clock is wired in.
 
 use super::eval;
-use crate::util::float;
 use crate::value::Value;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The largest Julian-day value (in ms) SQLite will represent: the end of year
-/// 9999. A computation that pushes `ijd` past this (or below 0) yields SQL NULL,
-/// mirroring SQLite's `validJulianDay`.
+/// 9999 (`INT_464269060799999`). A computation that pushes `ijd` past this (or
+/// below 0) yields SQL NULL, mirroring SQLite's `validJulianDay`.
 const JD_MAX: i64 = 464_269_060_799_999;
+
+/// `iJD` of the Unix epoch, 1970-01-01 00:00:00.
+const UNIX_EPOCH_IJD: i64 = 210_866_760_000_000;
 
 /// A parsed date/time, mirroring SQLite's `DateTime` struct.
 #[derive(Clone, Copy, Default)]
@@ -32,27 +35,139 @@ struct DateTime {
     y: i32,   // year
     m: i32,   // month (1-12)
     d: i32,   // day (1-31)
-    h: i32,   // hour (0-23)
+    h: i32,   // hour (0-24)
     min: i32, // minute (0-59)
-    s: f64,   // seconds, including fractional part
     tz: i32,  // timezone offset in minutes
+    s: f64,   // seconds, including fractional part
     valid_jd: bool,
     valid_ymd: bool,
     valid_hms: bool,
-    valid_tz: bool,
-    raw_s: bool,    // the value came in as a bare number (for `unixepoch`)
-    subsec: bool,   // a `subsec`/`subsecond` modifier was applied (render ms)
     n_floor: i32,   // days the day-of-month overflowed (for the `floor` modifier)
-    is_error: bool, // an unrepresentable computation occurred (permanently NULL)
+    raw_s: bool,    // raw numeric value stored in `s`
+    is_error: bool, // an overflow has occurred (permanently NULL)
+    subsec: bool,   // display subsecond precision (`useSubsec`)
+    is_utc: bool,   // time is known to be UTC
+    is_local: bool, // time is known to be localtime
+}
+
+/// `validJulianDay`.
+fn valid_julian_day(ijd: i64) -> bool {
+    (0..=JD_MAX).contains(&ijd)
+}
+
+/// `sqlite3Isspace`: ASCII space and `\t\n\v\f\r`.
+fn is_space(b: u8) -> bool {
+    b == b' ' || (0x09..=0x0d).contains(&b)
+}
+
+/// Byte at `i`, or 0 past the end (C NUL-terminated string semantics).
+fn at(z: &[u8], i: usize) -> u8 {
+    z.get(i).copied().unwrap_or(0)
+}
+
+/// Read exactly `n` ASCII digits at `i` (one `getDigits` field) and check the
+/// value is within `[min, max]`.
+fn digits(z: &[u8], i: usize, n: usize, min: i32, max: i32) -> Option<i32> {
+    let mut val = 0i32;
+    for k in 0..n {
+        let b = at(z, i + k);
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + (b - b'0') as i32;
+    }
+    (min..=max).contains(&val).then_some(val)
+}
+
+/// `daysOfMonth`.
+fn days_of_month(y: i32, m: i32) -> i32 {
+    if (1u32.wrapping_shl(m as u32)) & 0x15aa != 0 {
+        31
+    } else if m != 2 {
+        30
+    } else if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
+        29
+    } else {
+        28
+    }
+}
+
+/// Port of `sqlite3AtoF`, returning the value only when the whole string is a
+/// valid number (the C function's "positive return" case). Leading and trailing
+/// whitespace is ignored; `Inf` (optionally signed, no trailing text) is
+/// accepted as infinity.
+fn ato_f(s: &str) -> Option<f64> {
+    let z = s.as_bytes();
+    let mut i = 0;
+    while i < z.len() && is_space(z[i]) {
+        i += 1;
+    }
+    let start = i;
+    let mut neg = false;
+    if at(z, i) == b'-' || at(z, i) == b'+' {
+        neg = at(z, i) == b'-';
+        i += 1;
+    }
+    let int_start = i;
+    while at(z, i).is_ascii_digit() {
+        i += 1;
+    }
+    let seen_digit = i > int_start;
+    if at(z, i) == b'.' {
+        i += 1;
+        let frac_start = i;
+        while at(z, i).is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start && !seen_digit {
+            return None;
+        }
+    } else if !seen_digit {
+        return if z[i..].eq_ignore_ascii_case(b"Inf") {
+            Some(if neg {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            })
+        } else {
+            None
+        };
+    }
+    if at(z, i) == b'e' || at(z, i) == b'E' {
+        let mut j = i + 1;
+        if at(z, j) == b'-' || at(z, j) == b'+' {
+            j += 1;
+        }
+        if !at(z, j).is_ascii_digit() {
+            return None;
+        }
+        while at(z, j).is_ascii_digit() {
+            j += 1;
+        }
+        i = j;
+    }
+    let end = i;
+    while i < z.len() && is_space(z[i]) {
+        i += 1;
+    }
+    if i != z.len() {
+        return None;
+    }
+    // Strip the sign and reapply it; the magnitude converts exactly like
+    // `sqlite3AtoF` (via `sqlite3Fp10Convert2`).
+    let body = &s[if end > start && (z[start] == b'+' || z[start] == b'-') {
+        start + 1
+    } else {
+        start
+    }..end];
+    let v = crate::util::fpdecode::parse_f64(body)?;
+    Some(if neg { -v } else { v })
 }
 
 impl DateTime {
     /// Port of `datetimeError`: mark the value permanently invalid. SQLite
-    /// `memset`s the struct and sets `isError`; once set nothing clears it, so
-    /// every render yields NULL even if a later modifier rebuilds an in-range
-    /// `ijd` from the reset (year-0) fields. This is why an out-of-range input
-    /// (a raw Julian-day number past year 9999, e.g. a Unix timestamp used
-    /// without `unixepoch`) stays NULL through any modifier chain.
+    /// `memset`s the struct and sets `isError`; once set nothing clears it
+    /// (other than the `utc` modifier's own reset), so the value renders NULL.
     fn datetime_error(&mut self) {
         *self = DateTime {
             is_error: true,
@@ -60,10 +175,11 @@ impl DateTime {
         };
     }
 
+    /// `clearYMD_HMS_TZ`.
     fn clear_ymd_hms_tz(&mut self) {
         self.valid_ymd = false;
         self.valid_hms = false;
-        self.valid_tz = false;
+        self.tz = 0;
     }
 
     /// Port of `computeJD`: derive `ijd` from Y/M/D (+ H/M/S/TZ).
@@ -71,65 +187,58 @@ impl DateTime {
         if self.valid_jd {
             return;
         }
-        let (mut year, mut month, day) = if self.valid_ymd {
-            (self.y, self.m, self.d)
+        let (mut y, mut m, d);
+        if self.valid_ymd {
+            y = self.y;
+            m = self.m;
+            d = self.d;
         } else {
-            (2000, 1, 1)
-        };
-        // SQLite (`computeJD`) flags an out-of-range year as an error, which
-        // ultimately makes the value NULL; we mark `ijd` out of bounds so the
-        // `validJulianDay` check in `is_date` rejects it. This also keeps the
-        // intermediate products below from overflowing.
-        if !(-4713..=9999).contains(&year) || self.raw_s {
+            // No YMD specified: assume 2000-01-01; a bare `24:00` time is
+            // the start of the following day.
+            y = 2000;
+            m = 1;
+            if self.valid_hms && self.h == 24 {
+                self.h = 0;
+                d = 2;
+            } else {
+                d = 1;
+            }
+        }
+        if !(-4713..=9999).contains(&y) || self.raw_s {
             self.datetime_error();
             return;
         }
-        if month <= 2 {
-            year -= 1;
-            month += 12;
+        if m <= 2 {
+            y -= 1;
+            m += 12;
         }
-        // Widen to i64: the products stay well within range for the bounded year
-        // above, but a transient pre-check year (before the modifier renormalizes
-        // it) could otherwise overflow i32.
-        let year = year as i64;
-        let month = month as i64;
-        let a = year / 100;
-        let b = 2 - a + a / 4;
-        let x1 = 36525 * (year + 4716) / 100;
-        let x2 = 306001 * (month + 1) / 10000;
-        self.ijd = (((x1 + x2 + day as i64 + b) as f64 - 1524.5) * 86_400_000.0) as i64;
+        let (y, m, d) = (y as i64, m as i64, d as i64);
+        let a = (y + 4800) / 100;
+        let b = 38 - a + a / 4;
+        let x1 = 36525 * (y + 4716) / 100;
+        let x2 = 306_001 * (m + 1) / 10000;
+        self.ijd = (((x1 + x2 + d + b) as f64 - 1524.5) * 86_400_000.0) as i64;
         self.valid_jd = true;
         if self.valid_hms {
             self.ijd += self.h as i64 * 3_600_000
                 + self.min as i64 * 60_000
                 + (self.s * 1000.0 + 0.5) as i64;
-            if self.valid_tz {
+            if self.tz != 0 {
                 self.ijd -= self.tz as i64 * 60_000;
                 self.valid_ymd = false;
                 self.valid_hms = false;
-                self.valid_tz = false;
+                self.tz = 0;
+                self.is_utc = true;
+                self.is_local = false;
             }
         }
     }
 
-    /// Port of `computeFloor`: from the current Y/M/D, count how many days the
-    /// day-of-month overflows the month's length. Stored in `n_floor` so the
-    /// `floor` modifier can roll the date back to the end of the month.
+    /// Port of `computeFloor`: how many days the day-of-month overflows the
+    /// month's length (consumed by the `floor` modifier).
     fn compute_floor(&mut self) {
-        let m = self.m;
-        let d = self.d;
-        self.n_floor = if d <= 28 {
-            0
-        } else if (1 << m) & 0x15aa != 0 {
-            // Months with 31 days (and the low bits SQLite masks): no overflow.
-            0
-        } else if m != 2 {
-            i32::from(d == 31)
-        } else if self.y % 4 != 0 || (self.y % 100 == 0 && self.y % 400 != 0) {
-            d - 28
-        } else {
-            d - 29
-        };
+        let mx = days_of_month(self.y, self.m);
+        self.n_floor = if self.d > mx { self.d - mx } else { 0 };
     }
 
     /// Port of `computeYMD`.
@@ -141,19 +250,16 @@ impl DateTime {
             self.y = 2000;
             self.m = 1;
             self.d = 1;
-        } else if !(0..=JD_MAX).contains(&self.ijd) {
-            // A valid-but-out-of-range JD (e.g. arithmetic ran past year 9999)
-            // is a permanent error, exactly as SQLite's `computeYMD` treats
-            // `!validJulianDay(iJD)`.
+        } else if !valid_julian_day(self.ijd) {
             self.datetime_error();
             return;
         } else {
             let z = ((self.ijd + 43_200_000) / 86_400_000) as i32;
-            let mut a = ((z as f64 - 1_867_216.25) / 36_524.25) as i32;
-            a = z + 1 + a - a / 4;
+            let alpha = ((z as f64 + 32044.75) / 36524.25) as i32 - 52;
+            let a = z + 1 + alpha - ((alpha + 100) / 4) + 25;
             let b = a + 1524;
             let c = ((b as f64 - 122.1) / 365.25) as i32;
-            let d = 36525 * (c & 32767) / 100;
+            let d = (36525 * (c & 32767)) / 100;
             let e = ((b - d) as f64 / 30.6001) as i32;
             let x1 = (30.6001 * e as f64) as i32;
             self.d = b - d - x1;
@@ -169,260 +275,223 @@ impl DateTime {
             return;
         }
         self.compute_jd();
-        let mut s = ((self.ijd + 43_200_000) % 86_400_000) as i32;
-        self.s = s as f64 / 1000.0;
-        s = self.s as i32;
-        self.s -= s as f64;
-        self.h = s / 3600;
-        s -= self.h * 3600;
-        self.min = s / 60;
-        self.s += (s - self.min * 60) as f64;
-        self.valid_hms = true;
-        // Once the HMS has been derived from the JD, the value is no longer a
-        // "raw number in the seconds field": clear `raw_s` so a later
-        // `compute_jd` (after a modifier drops `valid_jd`) rebuilds from Y/M/D
-        // instead of tripping the `raw_s` guard and invalidating to NULL. This
-        // mirrors SQLite's `computeHMS`, which clears `p->rawS`.
+        let day_ms = ((self.ijd + 43_200_000) % 86_400_000) as i32;
+        self.s = (day_ms % 60000) as f64 / 1000.0;
+        let day_min = day_ms / 60000;
+        self.min = day_min % 60;
+        self.h = day_min / 60;
         self.raw_s = false;
+        self.valid_hms = true;
     }
 
     fn compute_ymd_hms(&mut self) {
         self.compute_ymd();
         self.compute_hms();
     }
+
+    /// `daysAfterJan01`.
+    fn days_after_jan01(&self) -> i32 {
+        let mut jan01 = *self;
+        jan01.valid_jd = false;
+        jan01.m = 1;
+        jan01.d = 1;
+        jan01.compute_jd();
+        ((self.ijd - jan01.ijd + 43_200_000) / 86_400_000) as i32
+    }
+
+    /// `daysAfterMonday`: 0 = Monday … 6 = Sunday.
+    fn days_after_monday(&self) -> i32 {
+        (((self.ijd + 43_200_000) / 86_400_000) % 7) as i32
+    }
+
+    /// `daysAfterSunday`: 0 = Sunday … 6 = Saturday.
+    fn days_after_sunday(&self) -> i32 {
+        (((self.ijd + 129_600_000) / 86_400_000) % 7) as i32
+    }
+
+    /// The Thursday of the ISO week containing `self` (for `%G`/`%g`/`%V`).
+    fn iso_thursday(&self) -> DateTime {
+        let mut y = *self;
+        y.ijd += (3 - self.days_after_monday()) as i64 * 86_400_000;
+        y.valid_ymd = false;
+        y.compute_ymd();
+        y
+    }
 }
 
-/// Set the date from a bare number, treated as a Julian day (port of
-/// `setRawDateNumber`).
-fn set_raw_date_number(p: &mut DateTime, r: f64) {
-    p.s = r;
-    p.raw_s = true;
-    if (0.0..5_373_484.5).contains(&r) {
-        p.ijd = (r * 86_400_000.0 + 0.5) as i64;
-        p.valid_jd = true;
-    }
-}
-
-/// Parse `YYYY-MM-DD[ T]HH:MM[:SS[.SSS]][tz]`, or just a date, into `p`.
-fn parse_yyyy_mm_dd(z: &str, p: &mut DateTime) -> bool {
-    let bytes = z.as_bytes();
-    let mut i = 0;
-    let neg = if bytes.first() == Some(&b'-') {
-        i = 1;
-        true
-    } else {
-        false
-    };
-    // year: exactly 4 digits (SQLite `40f`); month/day exactly 2.
-    let (year, ni) = read_exact(bytes, i, 4);
-    let Some(year) = year else { return false };
-    i = ni;
-    if bytes.get(i) != Some(&b'-') {
-        return false;
-    }
-    i += 1;
-    let (month, ni) = read_exact(bytes, i, 2);
-    let Some(month) = month else { return false };
-    i = ni;
-    if bytes.get(i) != Some(&b'-') {
-        return false;
-    }
-    i += 1;
-    let (day, ni) = read_exact(bytes, i, 2);
-    let Some(day) = day else { return false };
-    i = ni;
-    // SQLite validates the month (1-12) and day (1-31); a day that overflows the
-    // month (e.g. Feb 30) is accepted here and normalized later via the Julian-day
-    // round-trip. Out-of-range components make the whole value NULL.
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return false;
-    }
-    // optional time, after a separator
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'T' || bytes[i] == b't') {
-        i += 1;
-    }
-    if i < bytes.len() {
-        if !parse_hh_mm_ss(&z[i..], p) {
-            return false;
-        }
-    } else {
-        p.valid_hms = false;
-        p.valid_tz = false;
-    }
-    p.valid_jd = false;
-    p.valid_ymd = true;
-    p.y = if neg { -year } else { year };
-    p.m = month;
-    p.d = day;
-    p.compute_floor();
-    true
-}
-
-/// Parse `HH:MM[:SS[.SSS]][tz]` into `p`.
-fn parse_hh_mm_ss(z: &str, p: &mut DateTime) -> bool {
-    let bytes = z.as_bytes();
-    let mut i = 0;
-    // SQLite `20c:20e`: hour 2 digits (0-24), minute 2 digits (0-59).
-    let (h, ni) = read_exact(bytes, i, 2);
-    let Some(h) = h else { return false };
-    i = ni;
-    if bytes.get(i) != Some(&b':') {
-        return false;
-    }
-    i += 1;
-    let (min, ni) = read_exact(bytes, i, 2);
-    let Some(min) = min else { return false };
-    i = ni;
-    let mut sec = 0.0;
-    if bytes.get(i) == Some(&b':') {
-        i += 1;
-        // `20e`: seconds 2 digits (0-59); the fractional `.FFF` is separate.
-        let (s, ni) = read_exact(bytes, i, 2);
-        let Some(s) = s else { return false };
-        i = ni;
-        sec = s as f64;
-        if bytes.get(i) == Some(&b'.') {
-            i += 1;
-            let start = i;
-            let mut scale = 1.0;
-            let mut frac = 0.0;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                scale *= 10.0;
-                frac = frac * 10.0 + (bytes[i] - b'0') as f64;
-                i += 1;
-            }
-            if i == start {
-                return false;
-            }
-            // Truncate to at most 3 fractional digits, matching sqlite's
-            // `parseHhMmSs` (`if( ms>0.999 ) ms = 0.999`). Without this a value
-            // like `.9999` would round up on the later `(s*1000 + 0.5)` step and
-            // spill into the next second, rendering an impossible `:60` field;
-            // sqlite truncates instead (`.9999` → `.999`).
-            let mut ms = frac / scale;
-            if ms > 0.999 {
-                ms = 0.999;
-            }
-            sec += ms;
-        }
-    }
-    // SQLite range-checks the clock fields: hour 0-24, minute 0-59, second in
-    // [0, 60). Out-of-range makes the whole value NULL.
-    if !(0..=24).contains(&h) || !(0..=59).contains(&min) || !(0.0..60.0).contains(&sec) {
-        return false;
-    }
-    p.valid_jd = false;
-    p.valid_hms = true;
-    p.h = h;
-    p.min = min;
-    p.s = sec;
-    // optional timezone
-    parse_timezone(z, i, p)
-}
-
-/// Parse a trailing timezone (`Z`, `+HH:MM`, `-HH:MM`) starting at byte `i`.
-fn parse_timezone(z: &str, mut i: usize, p: &mut DateTime) -> bool {
-    let bytes = z.as_bytes();
-    while i < bytes.len() && bytes[i] == b' ' {
+/// Port of `parseTimezone`. Returns `true` on success.
+fn parse_timezone(z: &[u8], mut i: usize, p: &mut DateTime) -> bool {
+    while is_space(at(z, i)) {
         i += 1;
     }
     p.tz = 0;
-    p.valid_tz = false;
-    if i >= bytes.len() {
-        return true;
-    }
-    let sign = match bytes[i] {
+    let sgn = match at(z, i) {
+        b'-' => -1,
+        b'+' => 1,
         b'Z' | b'z' => {
             i += 1;
-            p.valid_tz = true;
-            return i == bytes.len();
+            p.is_local = false;
+            p.is_utc = true;
+            while is_space(at(z, i)) {
+                i += 1;
+            }
+            return at(z, i) == 0;
         }
-        b'+' => 1,
-        b'-' => -1,
-        _ => return false,
+        c => return c == 0,
     };
     i += 1;
-    // SQLite `20b:20e`: tz hour 2 digits (0-14), tz minute 2 digits (0-59).
-    let (th, ni) = read_exact(bytes, i, 2);
-    let Some(th) = th.filter(|h| (0..=14).contains(h)) else {
+    let Some(hr) = digits(z, i, 2, 0, 14) else {
         return false;
     };
-    i = ni;
-    if bytes.get(i) != Some(&b':') {
+    if at(z, i + 2) != b':' {
         return false;
     }
-    i += 1;
-    let (tm, ni) = read_exact(bytes, i, 2);
-    let Some(tm) = tm.filter(|m| (0..=59).contains(m)) else {
+    let Some(mn) = digits(z, i + 3, 2, 0, 59) else {
         return false;
     };
-    i = ni;
-    p.tz = sign * (th * 60 + tm);
-    p.valid_tz = true;
-    i == bytes.len()
-}
-
-/// Read **exactly** `len` ASCII digits as an int (port of SQLite's `getDigits`,
-/// whose `40f`/`21a`/… specs read a fixed digit count). Returns the value and the
-/// new index, or `None` if fewer than `len` digits are present. The `min`/`max`
-/// bounds are checked by the caller.
-fn read_exact(bytes: &[u8], start: usize, len: usize) -> (Option<i32>, usize) {
-    let mut val: i32 = 0;
-    for k in 0..len {
-        match bytes.get(start + k) {
-            Some(b) if b.is_ascii_digit() => val = val * 10 + (b - b'0') as i32,
-            _ => return (None, start),
-        }
+    i += 5;
+    p.tz = sgn * (mn + hr * 60);
+    if p.tz == 0 {
+        p.is_local = false;
+        p.is_utc = true;
     }
-    (Some(val), start + len)
+    while is_space(at(z, i)) {
+        i += 1;
+    }
+    at(z, i) == 0
 }
 
-/// Parse a `Value` into a `DateTime` (port of `parseDateOrTime`). Returns `None`
-/// on `NULL` / unparseable input or the unsupported `'now'`.
-fn parse_value(v: &Value) -> Option<DateTime> {
-    let mut p = DateTime::default();
-    match v {
-        Value::Null => None,
-        Value::Integer(i) => {
-            set_raw_date_number(&mut p, *i as f64);
-            Some(p)
-        }
-        Value::Real(r) => {
-            set_raw_date_number(&mut p, *r);
-            Some(p)
-        }
-        Value::Text(s) => {
-            // SQLite passes the raw text to the parsers (no trim): a date/time
-            // shape with leading whitespace is rejected, while the numeric
-            // fallback (`parse_float`) tolerates surrounding whitespace itself.
-            let z = s.as_str();
-            if parse_yyyy_mm_dd(z, &mut p) || parse_hh_mm_ss(z, &mut p) {
-                Some(p)
-            } else if z.eq_ignore_ascii_case("now") {
-                set_to_now(&mut p).then_some(p)
-            } else if let Some(r) = parse_float(z) {
-                set_raw_date_number(&mut p, r);
-                Some(p)
-            } else {
-                None
+/// Port of `parseHhMmSs`: `HH:MM[:SS[.FFFF]]`, optionally followed by a
+/// timezone when `allow_tz`. Returns `true` on success.
+fn parse_hh_mm_ss(z: &[u8], p: &mut DateTime, allow_tz: bool) -> bool {
+    let Some(h) = digits(z, 0, 2, 0, 24) else {
+        return false;
+    };
+    if at(z, 2) != b':' {
+        return false;
+    }
+    let Some(m) = digits(z, 3, 2, 0, 59) else {
+        return false;
+    };
+    let mut i = 5;
+    let mut s = 0;
+    let mut ms = 0.0;
+    if at(z, i) == b':' {
+        i += 1;
+        let Some(sv) = digits(z, i, 2, 0, 59) else {
+            return false;
+        };
+        s = sv;
+        i += 2;
+        if at(z, i) == b'.' && at(z, i + 1).is_ascii_digit() {
+            let mut scale = 1.0;
+            i += 1;
+            while at(z, i).is_ascii_digit() {
+                ms = ms * 10.0 + (z[i] - b'0') as f64;
+                scale *= 10.0;
+                i += 1;
+            }
+            ms /= scale;
+            // Truncate to avoid sub-millisecond rounding into the next second.
+            if ms > 0.999 {
+                ms = 0.999;
             }
         }
-        Value::Blob(_) => None,
     }
+    // `24:00[:00]` is the only valid time with hour 24.
+    if h == 24 && (m != 0 || s != 0 || ms != 0.0) {
+        return false;
+    }
+    p.valid_jd = false;
+    p.raw_s = false;
+    p.valid_hms = true;
+    p.h = h;
+    p.min = m;
+    p.s = s as f64 + ms;
+    if !allow_tz {
+        // Whitespace may follow a time shift, but no timezone.
+        while is_space(at(z, i)) {
+            i += 1;
+        }
+        return at(z, i) == 0;
+    }
+    parse_timezone(z, i, p)
 }
 
-/// Set `p` to the current UTC time. Requires a clock, available only with the
-/// `std` feature; returns `false` (=> NULL) otherwise.
+/// Port of `parseYyyyMmDd`: `YYYY-MM-DD[( |T)HH:MM[:SS[.FFF]]][tz]`.
+fn parse_yyyy_mm_dd(z: &[u8], p: &mut DateTime) -> bool {
+    let (neg, mut i) = if at(z, 0) == b'-' {
+        (true, 1)
+    } else {
+        (false, 0)
+    };
+    let Some(mut y) = digits(z, i, 4, 0, 14712) else {
+        return false;
+    };
+    if at(z, i + 4) != b'-' {
+        return false;
+    }
+    let Some(mut m) = digits(z, i + 5, 2, 1, 12) else {
+        return false;
+    };
+    if at(z, i + 7) != b'-' {
+        return false;
+    }
+    let Some(mut d) = digits(z, i + 8, 2, 1, 31) else {
+        return false;
+    };
+    if neg {
+        y = -y;
+    }
+    i += 10;
+    while is_space(at(z, i)) || at(z, i) == b'T' {
+        i += 1;
+    }
+    if parse_hh_mm_ss(&z[i.min(z.len())..], p, true) {
+        if p.h == 24 {
+            // `YYYY-MM-DD 24:00` is midnight at the start of the next day.
+            let mx = days_of_month(y, m);
+            p.h = 0;
+            d += 1;
+            if d > mx {
+                d -= mx;
+                m += 1;
+                if m > 12 {
+                    m = 1;
+                    y += 1;
+                }
+            }
+        }
+    } else if at(z, i) == 0 {
+        p.valid_hms = false;
+    } else {
+        return false;
+    }
+    p.valid_jd = false;
+    p.valid_ymd = true;
+    p.y = y;
+    p.m = m;
+    p.d = d;
+    p.compute_floor();
+    if p.tz != 0 {
+        p.compute_jd();
+    }
+    true
+}
+
+/// Set `p` to the current UTC time (`setDateTimeToCurrent`). Requires a clock,
+/// available only with the `std` feature; returns `false` (=> NULL) otherwise.
 fn set_to_now(p: &mut DateTime) -> bool {
     match current_ijd() {
-        Some(ijd) => {
-            p.clear_ymd_hms_tz();
+        Some(ijd) if ijd > 0 => {
             p.ijd = ijd;
             p.valid_jd = true;
-            p.raw_s = false;
+            p.is_utc = true;
+            p.is_local = false;
+            p.clear_ymd_hms_tz();
             true
         }
-        None => false,
+        _ => false,
     }
 }
 
@@ -433,7 +502,7 @@ fn current_ijd() -> Option<i64> {
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_millis() as i64;
-    Some(ms + 210_866_760_000_000)
+    Some(ms + UNIX_EPOCH_IJD)
 }
 
 #[cfg(not(feature = "std"))]
@@ -441,464 +510,549 @@ fn current_ijd() -> Option<i64> {
     None
 }
 
-fn parse_float(s: &str) -> Option<f64> {
-    let t = s.trim();
-    if t.is_empty() {
-        return None;
+/// Port of `setRawDateNumber`: a bare number, a Julian day if in range.
+fn set_raw_date_number(p: &mut DateTime, r: f64) {
+    p.s = r;
+    p.raw_s = true;
+    if (0.0..5_373_484.5).contains(&r) {
+        p.ijd = (r * 86_400_000.0 + 0.5) as i64;
+        p.valid_jd = true;
     }
-    t.parse::<f64>().ok()
 }
 
-/// Apply one modifier string (port of the common cases of `parseModifier`).
-/// `idx` is the 1-based position of the modifier in the argument list (the first
-/// modifier is 1), used by SQLite to forbid `auto`/`julianday`/`unixepoch`
-/// anywhere but the very first modifier. Returns `false` if the modifier is
-/// unrecognized/invalid.
-fn apply_modifier(p: &mut DateTime, m: &str, idx: usize) -> bool {
-    // SQLite does NOT trim modifiers: it switches on the first byte and matches
-    // the keyword exactly (`sqlite3_stricmp`), so any leading or trailing
-    // whitespace makes the whole modifier — and the date — invalid. Only the
-    // numeric `±N unit` and `weekday N` forms tolerate *internal* whitespace, and
-    // they handle it themselves below.
-    let lower = m.to_ascii_lowercase();
-    match lower.as_str() {
-        // Timezone modifiers: no tz database, so the conversion is a value no-op.
-        // SQLite nonetheless recomputes the Julian day and clears the Y/M/D +
-        // clock fields (`computeJD` then `clearYMD_HMS_TZ`, or the `utc` guess
-        // loop's `memset`), which normalizes an out-of-range parsed field:
-        // `2024-02-30` -> `2024-03-01`, `2024-06-15 24:00:00` -> the next day. A
-        // bare value with no modifier keeps such fields verbatim, but a `utc`/
-        // `localtime` modifier forces the normalization — so match that here.
-        "utc" | "localtime" => {
-            p.compute_jd();
-            p.clear_ymd_hms_tz();
-            true
-        }
-        "unixepoch" => {
-            // Only valid as the first modifier, and only on a raw number.
-            if idx > 1 || !p.raw_s {
-                return false;
-            }
-            let r = p.s * 1000.0 + 210_866_760_000_000.0;
-            if (0.0..464_269_060_800_000.0).contains(&r) {
-                p.clear_ymd_hms_tz();
-                p.ijd = (r + 0.5) as i64;
-                p.valid_jd = true;
-                p.raw_s = false;
+/// Port of `parseDateOrTime`. Returns `true` on success.
+fn parse_date_or_time(z: &str, p: &mut DateTime) -> bool {
+    let b = z.as_bytes();
+    if parse_yyyy_mm_dd(b, p) || parse_hh_mm_ss(b, p, true) {
+        true
+    } else if z.eq_ignore_ascii_case("now") {
+        set_to_now(p)
+    } else if let Some(r) = ato_f(z) {
+        set_raw_date_number(p, r);
+        true
+    } else if z.eq_ignore_ascii_case("subsec") || z.eq_ignore_ascii_case("subsecond") {
+        p.subsec = true;
+        set_to_now(p)
+    } else {
+        false
+    }
+}
+
+/// Port of `toLocaltime` for a process running in UTC: the value is not
+/// shifted, but its fields are re-derived exactly as the C code does.
+fn to_localtime(p: &mut DateTime) {
+    p.compute_jd();
+    if !valid_julian_day(p.ijd) {
+        p.datetime_error();
+        return;
+    }
+    let mut x = *p;
+    x.valid_ymd = false;
+    x.valid_hms = false;
+    x.compute_ymd_hms();
+    p.y = x.y;
+    p.m = x.m;
+    p.d = x.d;
+    p.h = x.h;
+    p.min = x.min;
+    p.s = (x.s as i32) as f64 + (p.ijd % 1000) as f64 * 0.001;
+    p.valid_ymd = true;
+    p.valid_hms = true;
+    p.valid_jd = false;
+    p.raw_s = false;
+    p.tz = 0;
+    p.is_error = false;
+}
+
+/// Port of `autoAdjustDate`.
+fn auto_adjust_date(p: &mut DateTime) {
+    if !p.raw_s || p.valid_jd {
+        p.raw_s = false;
+    } else if p.s >= -210_866_760_000.0 && p.s <= 253_402_300_799.0 {
+        let r = p.s * 1000.0 + UNIX_EPOCH_IJD as f64;
+        p.clear_ymd_hms_tz();
+        p.ijd = (r + 0.5) as i64;
+        p.valid_jd = true;
+        p.raw_s = false;
+    }
+}
+
+/// `aXformType`: unit name, magnitude limit (a C `float`), ms-per-unit / 1000.
+const XFORM: [(&str, f32, f32); 6] = [
+    ("second", 4.6427e14, 1.0),
+    ("minute", 7.7379e12, 60.0),
+    ("hour", 1.2897e11, 3600.0),
+    ("day", 5_373_485.0, 86400.0),
+    ("month", 176_546.0, 2_592_000.0),
+    ("year", 14713.0, 31_536_000.0),
+];
+
+/// Case-insensitive ASCII prefix test (`sqlite3_strnicmp(z, prefix, n)==0`).
+fn has_prefix_ci(z: &str, prefix: &str) -> bool {
+    z.len() >= prefix.len() && z.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Port of `parseModifier`. `idx` is the 1-based argument index of the
+/// modifier (SQLite only allows `auto`/`julianday`/`unixepoch` at 1). Returns
+/// `true` on success.
+fn parse_modifier(p: &mut DateTime, z: &str, idx: usize) -> bool {
+    let zb = z.as_bytes();
+    match at(zb, 0).to_ascii_lowercase() {
+        b'a' => {
+            if z.eq_ignore_ascii_case("auto") {
+                if idx > 1 {
+                    return false;
+                }
+                auto_adjust_date(p);
                 return true;
             }
             false
         }
-        "julianday" => {
-            // Force the raw number to be interpreted as a Julian day (default);
-            // only valid as the first modifier.
-            if idx > 1 {
-                return false;
+        b'c' => {
+            if z.eq_ignore_ascii_case("ceiling") {
+                p.compute_jd();
+                p.clear_ymd_hms_tz();
+                p.n_floor = 0;
+                return true;
             }
-            if p.raw_s {
-                p.raw_s = false;
-            }
-            true
+            false
         }
-        "auto" => {
-            // Only valid as the first modifier.
-            if idx > 1 {
+        b'e' => {
+            // `end of day|month|year`: the last millisecond of the period.
+            if !has_prefix_ci(z, "end of ") {
                 return false;
             }
-            if p.raw_s {
-                // < 5373484.5 days => already a JD; otherwise a unix timestamp.
-                if p.s >= 0.0 && p.s < 5_373_484.5 {
+            if !p.valid_jd && !p.valid_ymd && !p.valid_hms {
+                return false;
+            }
+            let unit = &z[7..];
+            p.compute_ymd();
+            p.valid_hms = true;
+            p.h = 23;
+            p.min = 59;
+            p.s = 59.999;
+            p.raw_s = false;
+            p.tz = 0;
+            p.valid_jd = false;
+            if unit.eq_ignore_ascii_case("month") {
+                p.d = days_of_month(p.y, p.m);
+                p.n_floor = 0;
+                true
+            } else if unit.eq_ignore_ascii_case("year") {
+                p.m = 12;
+                p.d = 31;
+                p.n_floor = 0;
+                true
+            } else {
+                unit.eq_ignore_ascii_case("day")
+            }
+        }
+        b'f' => {
+            if z.eq_ignore_ascii_case("floor") {
+                p.compute_jd();
+                p.ijd -= p.n_floor as i64 * 86_400_000;
+                p.n_floor = 0;
+                p.clear_ymd_hms_tz();
+                return true;
+            }
+            false
+        }
+        b'j' => {
+            if z.eq_ignore_ascii_case("julianday") {
+                if idx > 1 {
+                    return false;
+                }
+                if p.valid_jd && p.raw_s {
                     p.raw_s = false;
-                } else {
-                    return apply_modifier(p, "unixepoch", idx);
+                    return true;
                 }
             }
-            true
+            false
         }
-        "start of day" => {
+        b'l' => {
+            if z.eq_ignore_ascii_case("localtime") {
+                if !p.is_local {
+                    to_localtime(p);
+                }
+                p.is_utc = false;
+                p.is_local = true;
+                return true;
+            }
+            false
+        }
+        b'u' => {
+            if z.eq_ignore_ascii_case("unixepoch") && p.raw_s {
+                if idx > 1 {
+                    return false;
+                }
+                let r = p.s * 1000.0 + UNIX_EPOCH_IJD as f64;
+                if (0.0..464_269_060_800_000.0).contains(&r) {
+                    p.clear_ymd_hms_tz();
+                    p.ijd = (r + 0.5) as i64;
+                    p.valid_jd = true;
+                    p.raw_s = false;
+                    return true;
+                }
+                false
+            } else if z.eq_ignore_ascii_case("utc") {
+                if !p.is_utc {
+                    // In a UTC process the localtime->utc guess loop converges
+                    // immediately on the original Julian day.
+                    let subsec = p.subsec;
+                    p.compute_jd();
+                    let guess = p.ijd;
+                    if !valid_julian_day(guess) {
+                        p.datetime_error();
+                        return true;
+                    }
+                    *p = DateTime {
+                        ijd: guess,
+                        valid_jd: true,
+                        is_utc: true,
+                        subsec,
+                        ..DateTime::default()
+                    };
+                }
+                true
+            } else {
+                false
+            }
+        }
+        b'w' => {
+            // `weekday N` / `weekday -N`: move forward (or, with a `-`,
+            // backward) to the next occurrence of weekday N (0 = Sunday); a
+            // no-op if already on that weekday.
+            if !has_prefix_ci(z, "weekday ") {
+                return false;
+            }
+            let rest = &z[8..];
+            let Some(r) = ato_f(rest) else {
+                return false;
+            };
+            if !(-6.0..=6.0).contains(&r) {
+                return false;
+            }
+            let n = r as i32;
+            if !(r == 0.0 || r.to_bits() == (n as f64).to_bits()) {
+                return false;
+            }
             p.compute_ymd_hms();
-            p.s = 0.0;
-            p.min = 0;
-            p.h = 0;
+            p.tz = 0;
             p.valid_jd = false;
-            p.valid_hms = true;
-            p.valid_tz = false;
             p.compute_jd();
-            true
-        }
-        "start of month" => {
-            // `compute_ymd_hms` (not just `compute_ymd`) so `raw_s` is cleared
-            // for a bare-number input, matching SQLite's `computeYMD_HMS` here.
-            p.compute_ymd_hms();
-            p.d = 1;
-            p.s = 0.0;
-            p.min = 0;
-            p.h = 0;
-            p.valid_jd = false;
-            p.valid_hms = true;
-            p.valid_tz = false;
-            p.compute_jd();
-            true
-        }
-        "start of year" => {
-            p.compute_ymd_hms();
-            p.m = 1;
-            p.d = 1;
-            p.s = 0.0;
-            p.min = 0;
-            p.h = 0;
-            p.valid_jd = false;
-            p.valid_hms = true;
-            p.valid_tz = false;
-            p.compute_jd();
-            true
-        }
-        "ceiling" => {
-            // Day-of-month overflow rolls forward (the default); a near no-op
-            // that just finalizes the JD and clears the floor counter.
-            p.compute_jd();
+            let mut zd = ((p.ijd + 129_600_000) / 86_400_000) % 7;
+            let n = n.abs() as i64;
+            if zd != n {
+                if zd > n {
+                    zd -= 7;
+                }
+                p.ijd += (n - zd) * 86_400_000;
+                if rest.contains('-') {
+                    p.ijd -= 7 * 86_400_000;
+                }
+            }
             p.clear_ymd_hms_tz();
             p.n_floor = 0;
             true
         }
-        "floor" => {
-            // Day-of-month overflow rolls *back* to the end of the month: undo
-            // the `n_floor` days that the most recent parse / month-add overflowed.
-            p.compute_jd();
-            p.ijd -= p.n_floor as i64 * 86_400_000;
-            p.clear_ymd_hms_tz();
-            true
-        }
-        "subsec" | "subsecond" => {
-            // Make `datetime()`/`time()` render milliseconds; a no-op for `date()`.
-            p.subsec = true;
-            true
-        }
-        _ => apply_numeric_modifier(p, m, &lower),
-    }
-}
-
-/// Handle `±N units`, `weekday N`, and `±HH:MM[:SS]` modifiers.
-fn apply_numeric_modifier(p: &mut DateTime, orig: &str, lower: &str) -> bool {
-    // `weekday N`: exactly the prefix `"weekday "` (one space), then a number in
-    // [0,7) that is integer-valued. SQLite's `sqlite3AtoF` tolerates a leading
-    // `+`/whitespace and trailing whitespace, and accepts `3.0` (== 3) but not
-    // `3.5`.
-    if let Some(rest) = lower.strip_prefix("weekday ") {
-        let Some(r) = parse_float(rest) else {
-            return false;
-        };
-        if !(0.0..7.0).contains(&r) || r != float::trunc(r) {
-            return false;
-        }
-        let n = r as i64;
-        p.compute_ymd_hms();
-        p.valid_jd = false;
-        p.compute_jd();
-        let mut z = (p.ijd + 129_600_000) / 86_400_000 % 7; // 0 = Sunday
-        if z > n {
-            z -= 7;
-        }
-        p.ijd += (n - z) * 86_400_000;
-        p.clear_ymd_hms_tz();
-        return true;
-    }
-
-    // The `(+|-)YYYY-MM-DD[ HH:MM]` calendar-offset form. Only attempted when the
-    // text starts with a sign and has the right shape; falls through to the
-    // `±N unit` / `±HH:MM` forms otherwise.
-    if (orig.starts_with('+') || orig.starts_with('-')) && apply_ymd_offset(p, orig) {
-        return true;
-    }
-
-    // Parse a leading signed number, stopping at the first space or colon (so an
-    // embedded space — `+1 day` — splits number from unit, while `+1day` does
-    // not and is rejected as a malformed unit).
-    let bytes = orig.as_bytes();
-    let mut i = 0;
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-        i += 1;
-    }
-    if i == 0 || (i == 1 && !bytes[0].is_ascii_digit()) {
-        return false;
-    }
-    // `±HH:MM[:SS]` time-shift form.
-    if bytes.get(i) == Some(&b':') {
-        return apply_time_shift(p, orig);
-    }
-    let Some(r) = parse_float(&orig[..i]) else {
-        return false;
-    };
-    // The unit name follows after optional internal spaces; SQLite skips the
-    // whitespace, then requires the *rest* to be exactly the unit name (no
-    // trailing whitespace) of length 3..=10 with an optional plural `s`.
-    let unit_field = &orig[i..];
-    let unit_trimmed = unit_field.trim_start();
-    if unit_trimmed.len() == unit_field.len() && !unit_field.is_empty() {
-        // No separating space at all (`+1day`): SQLite rejects this.
-        return false;
-    }
-    let unit = unit_trimmed.to_ascii_lowercase();
-    let rounder = if r < 0.0 { -0.5 } else { 0.5 };
-    // SQLite rejects an out-of-range magnitude (`r > -rLimit && r < rLimit`)
-    // before applying the transform, so e.g. `+1e10 days` is NULL rather than an
-    // overflow. The limits mirror `aXformType[].rLimit` in `date.c`.
-    let limit = match unit.as_str() {
-        "second" | "seconds" => 4.6427e14_f64,
-        "minute" | "minutes" => 7.7379e12,
-        "hour" | "hours" => 1.2897e11,
-        "day" | "days" => 5_373_485.0,
-        "month" | "months" => 176_546.0,
-        "year" | "years" => 14713.0,
-        _ => return false,
-    };
-    if !(-limit < r && r < limit) {
-        return false;
-    }
-    p.n_floor = 0;
-    match unit.as_str() {
-        "day" | "days" => {
-            p.compute_jd();
-            p.ijd += (r * 86_400_000.0 + rounder) as i64;
-            p.clear_ymd_hms_tz();
-        }
-        "hour" | "hours" => {
-            p.compute_jd();
-            p.ijd += (r * 3_600_000.0 + rounder) as i64;
-            p.clear_ymd_hms_tz();
-        }
-        "minute" | "minutes" => {
-            p.compute_jd();
-            p.ijd += (r * 60_000.0 + rounder) as i64;
-            p.clear_ymd_hms_tz();
-        }
-        "second" | "seconds" => {
-            p.compute_jd();
-            p.ijd += (r * 1000.0 + rounder) as i64;
-            p.clear_ymd_hms_tz();
-        }
-        "month" | "months" => {
-            p.compute_ymd_hms();
-            p.m += r as i32;
-            let x = if p.m > 0 {
-                (p.m - 1) / 12
+        b's' => {
+            if !has_prefix_ci(z, "start of ") {
+                if z.eq_ignore_ascii_case("subsec") || z.eq_ignore_ascii_case("subsecond") {
+                    p.subsec = true;
+                    return true;
+                }
+                return false;
+            }
+            if !p.valid_jd && !p.valid_ymd && !p.valid_hms {
+                return false;
+            }
+            let unit = &z[9..];
+            p.compute_ymd();
+            p.valid_hms = true;
+            p.h = 0;
+            p.min = 0;
+            p.s = 0.0;
+            p.raw_s = false;
+            p.tz = 0;
+            p.valid_jd = false;
+            if unit.eq_ignore_ascii_case("month") {
+                p.d = 1;
+                p.n_floor = 0;
+                true
+            } else if unit.eq_ignore_ascii_case("year") {
+                p.m = 1;
+                p.d = 1;
+                p.n_floor = 0;
+                true
             } else {
-                (p.m - 12) / 12
-            };
-            p.y += x;
-            p.m -= x * 12;
-            p.compute_floor();
-            p.valid_jd = false;
-            p.compute_jd();
-            let frac = r - float::trunc(r);
-            if frac != 0.0 {
-                p.ijd += (frac * 30.0 * 86_400_000.0 + rounder) as i64;
+                unit.eq_ignore_ascii_case("day")
             }
-            // Renormalize an overflowed day (e.g. Feb 31 -> Mar 2) from the JD.
-            p.clear_ymd_hms_tz();
         }
-        "year" | "years" => {
-            p.compute_ymd_hms();
-            p.y += r as i32;
-            p.compute_floor();
-            p.valid_jd = false;
-            p.compute_jd();
-            let frac = r - float::trunc(r);
-            if frac != 0.0 {
-                p.ijd += (frac * 365.0 * 86_400_000.0 + rounder) as i64;
-            }
-            p.clear_ymd_hms_tz();
-        }
-        _ => return false,
+        b'+' | b'-' | b'0'..=b'9' => parse_numeric_modifier(p, z),
+        _ => false,
     }
-    true
 }
 
-/// Apply the `(+|-)YYYY-MM-DD[ HH:MM]` calendar-offset modifier (port of the
-/// `z[n]=='-'` branch of SQLite's numeric `parseModifier`). Adds (or subtracts)
-/// whole years, months (0-11) and days (0-30), with the optional ` HH:MM` tail
-/// adding a time-of-day shift. Returns `false` if `orig` is not this shape.
-fn apply_ymd_offset(p: &mut DateTime, orig: &str) -> bool {
-    let bytes = orig.as_bytes();
-    let sign = bytes[0];
-    // Find the extent of the leading number, stopping at `:` or whitespace, and
-    // detecting the embedded `-` separators that mark the YMD form.
+/// The numeric branch of `parseModifier`: `±YYYY-MM-DD[ HH:MM[:SS]]`,
+/// `[±]HH:MM[:SS[.FFF]]`, and `±NNN unit`.
+fn parse_numeric_modifier(p: &mut DateTime, z: &str) -> bool {
+    let zb = z.as_bytes();
+    let z0 = zb[0];
     let mut n = 1;
-    let mut dash_at = None;
-    while n < bytes.len() {
-        let c = bytes[n];
-        if c == b':' || c == b' ' {
+    while n < zb.len() {
+        let c = zb[n];
+        if c == b':' || is_space(c) {
             break;
         }
-        if c == b'-' {
-            // `40f-21a-21d`: a `-` after a 4- or 5-digit year marks the YMD form.
-            if (n == 5 || n == 6) && dash_at.is_none() {
-                dash_at = Some(n);
-            }
+        if c == b'-'
+            && ((n == 5 && digits(zb, 1, 4, 0, 14712).is_some())
+                || (n == 6 && digits(zb, 1, 5, 0, 14712).is_some()))
+        {
+            break;
         }
         n += 1;
     }
-    // Width of the year field: 4 (`+YYYY-`) or 5 (`+YYYYY-`); anything else is
-    // not the calendar-offset form.
-    let Some(dash) = dash_at else { return false };
-    let year_w = dash - 1;
-    if year_w != 4 && year_w != 5 {
-        return false;
-    }
-    // Parse `YYYY-MM-DD` (each of MM/DD exactly two digits).
-    let head = &orig[1..n];
-    let parts: Vec<&str> = head.split('-').collect();
-    if parts.len() != 3 || parts[1].len() != 2 || parts[2].len() != 2 {
-        return false;
-    }
-    let (Ok(yy), Ok(mm), Ok(dd)) = (
-        parts[0].parse::<i32>(),
-        parts[1].parse::<i32>(),
-        parts[2].parse::<i32>(),
-    ) else {
+    let Some(r) = ato_f(&z[..n]) else {
         return false;
     };
-    if mm >= 12 || dd >= 31 {
-        return false;
+    // `z` (as an index into `zb`) and `z2`, mirroring the C pointers.
+    let mut zi = 0usize;
+    let mut z2 = 0usize;
+    if at(zb, n) == b'-' {
+        // `(+|-)YYYY-MM-DD`: add/subtract years, months (0-11), days (0-30).
+        if z0 != b'+' && z0 != b'-' {
+            return false;
+        }
+        let yw = n - 1;
+        let Some(y) = digits(zb, 1, yw, 0, 14712) else {
+            return false;
+        };
+        if at(zb, n) != b'-' {
+            return false;
+        }
+        let Some(mm) = digits(zb, n + 1, 2, 0, 12) else {
+            return false;
+        };
+        if at(zb, n + 3) != b'-' {
+            return false;
+        }
+        let Some(mut dd) = digits(zb, n + 4, 2, 0, 31) else {
+            return false;
+        };
+        if n == 6 {
+            zi += 1;
+        }
+        if mm >= 12 || dd >= 31 {
+            return false;
+        }
+        p.compute_ymd_hms();
+        p.valid_jd = false;
+        if z0 == b'-' {
+            p.y -= y;
+            p.m -= mm;
+            dd = -dd;
+        } else {
+            p.y += y;
+            p.m += mm;
+        }
+        let x = if p.m > 0 {
+            (p.m - 1) / 12
+        } else {
+            (p.m - 12) / 12
+        };
+        p.y += x;
+        p.m -= x * 12;
+        p.compute_floor();
+        p.compute_jd();
+        p.valid_hms = false;
+        p.valid_ymd = false;
+        p.ijd += dd as i64 * 86_400_000;
+        if at(zb, zi + 11) == 0 {
+            return true;
+        }
+        if is_space(at(zb, zi + 11))
+            && digits(zb, zi + 12, 2, 0, 24).is_some()
+            && at(zb, zi + 14) == b':'
+            && digits(zb, zi + 15, 2, 0, 59).is_some()
+        {
+            z2 = zi + 12;
+            n = 2;
+        } else {
+            return false;
+        }
     }
-    p.compute_ymd_hms();
-    p.valid_jd = false;
-    let d_shift = if sign == b'-' {
-        p.y -= yy;
-        p.m -= mm;
-        -dd
-    } else {
-        p.y += yy;
-        p.m += mm;
-        dd
-    };
-    let x = if p.m > 0 {
-        (p.m - 1) / 12
-    } else {
-        (p.m - 12) / 12
-    };
-    p.y += x;
-    p.m -= x * 12;
-    p.compute_floor();
-    p.compute_jd();
-    p.valid_hms = false;
-    p.valid_ymd = false;
-    p.ijd += d_shift as i64 * 86_400_000;
-    // Optional ` HH:MM` time-of-day tail.
-    if n >= bytes.len() {
+    if at(zb, z2 + n) == b':' {
+        // `[±]HH:MM[:SS[.FFF]]`: shift by the time of day; exactly `24:00`
+        // shifts by a whole day.
+        let time_only = z2 == zi;
+        if !at(zb, z2).is_ascii_digit() {
+            z2 += 1;
+        }
+        let mut tx = DateTime::default();
+        if !parse_hh_mm_ss(&zb[z2.min(zb.len())..], &mut tx, false) {
+            return false;
+        }
+        let is24hr = tx.h == 24;
+        tx.compute_jd();
+        tx.ijd -= 43_200_000;
+        let day = tx.ijd / 86_400_000;
+        tx.ijd -= day * 86_400_000;
+        if is24hr {
+            tx.ijd += 86_400_000;
+        }
+        if z0 == b'-' {
+            tx.ijd = -tx.ijd;
+        }
+        p.compute_jd();
+        p.clear_ymd_hms_tz();
+        p.ijd += tx.ijd;
+        if time_only {
+            p.n_floor = 0;
+        }
         return true;
     }
-    if bytes[n] != b' ' {
+
+    // `±NNN unit`.
+    let mut ui = zi + n;
+    while is_space(at(zb, ui)) {
+        ui += 1;
+    }
+    let unit = &zb[ui.min(zb.len())..];
+    let mut un = unit.len();
+    if !(3..=10).contains(&un) {
         return false;
     }
-    let mut tx = DateTime::default();
-    if !parse_hh_mm_ss(&orig[n + 1..], &mut tx) {
-        return false;
+    if unit[un - 1].eq_ignore_ascii_case(&b's') {
+        un -= 1;
     }
-    // Reuse the `±HH:MM` shift, with the sign of the whole modifier.
-    let ms = tx.h as i64 * 3_600_000 + tx.min as i64 * 60_000 + (tx.s * 1000.0 + 0.5) as i64;
     p.compute_jd();
-    if sign == b'-' {
-        p.ijd -= ms;
-    } else {
-        p.ijd += ms;
+    let rounder = if r < 0.0 { -0.5 } else { 0.5 };
+    p.n_floor = 0;
+    let mut r = r;
+    let mut ok = false;
+    for (i, (name, limit, xform)) in XFORM.iter().enumerate() {
+        let limit = *limit as f64;
+        if name.len() == un
+            && name.as_bytes().eq_ignore_ascii_case(&unit[..un])
+            && r > -limit
+            && r < limit
+        {
+            match i {
+                4 => {
+                    // Months: add whole months to M, then the fraction as days.
+                    p.compute_ymd_hms();
+                    p.m += r as i32;
+                    let x = if p.m > 0 {
+                        (p.m - 1) / 12
+                    } else {
+                        (p.m - 12) / 12
+                    };
+                    p.y += x;
+                    p.m -= x * 12;
+                    p.compute_floor();
+                    p.valid_jd = false;
+                    r -= (r as i32) as f64;
+                }
+                5 => {
+                    p.compute_ymd_hms();
+                    p.y += r as i32;
+                    p.compute_floor();
+                    p.valid_jd = false;
+                    r -= (r as i32) as f64;
+                }
+                _ => {}
+            }
+            p.compute_jd();
+            p.ijd += (r * 1000.0 * *xform as f64 + rounder) as i64;
+            ok = true;
+            break;
+        }
     }
     p.clear_ymd_hms_tz();
-    true
+    ok
 }
 
-/// Apply a `±HH:MM[:SS]` time-shift modifier.
-fn apply_time_shift(p: &mut DateTime, orig: &str) -> bool {
-    let bytes = orig.as_bytes();
-    // The sign is optional: SQLite's `parseModifier` reaches this branch for
-    // `[+-]HH:MM[:SS[.FFF]]`, and a bare `HH:MM` (no sign) adds the time-of-day.
-    let (sign, rest) = match bytes.first() {
-        Some(b'+') => (1_i64, &orig[1..]),
-        Some(b'-') => (-1_i64, &orig[1..]),
-        _ => (1_i64, orig),
-    };
-    let mut tmp = DateTime::default();
-    if !parse_hh_mm_ss(rest, &mut tmp) {
-        return false;
+/// SQLite reads text arguments as NUL-terminated C strings.
+fn c_text(v: &Value) -> Option<String> {
+    if matches!(v, Value::Null) {
+        return None;
     }
-    // SQLite drops the whole-day part of the parsed time before applying it (it
-    // extracts the time-of-day from a Julian day), so `24:00` adds nothing and
-    // `24:30` adds 30 minutes.
-    let ms = (tmp.h as i64 * 3_600_000 + tmp.min as i64 * 60_000 + (tmp.s * 1000.0 + 0.5) as i64)
-        % 86_400_000;
-    p.compute_jd();
-    p.ijd += sign * ms;
-    p.clear_ymd_hms_tz();
-    true
+    let mut s = eval::to_text(v);
+    if let Some(nul) = s.find('\0') {
+        s.truncate(nul);
+    }
+    Some(s)
 }
 
-/// Parse the `(timevalue, modifier, ...)` argument list into a finished
-/// `DateTime`. Returns `None` if any part is NULL/invalid.
+/// Port of `isDate`: parse the `(timevalue, modifier, ...)` argument list into
+/// a finished `DateTime`. Returns `None` if any part is NULL/invalid.
 fn is_date(args: &[Value]) -> Option<DateTime> {
-    // No time value => current time ("now"), matching `date()`/`time()`/etc.
-    let mut p = match args.first() {
-        Some(v) => parse_value(v)?,
-        None => {
-            let mut p = DateTime::default();
-            if !set_to_now(&mut p) {
+    let mut p = DateTime::default();
+    let Some(first) = args.first() else {
+        return set_to_now(&mut p).then_some(p);
+    };
+    match first {
+        Value::Integer(i) => set_raw_date_number(&mut p, *i as f64),
+        Value::Real(r) => set_raw_date_number(&mut p, *r),
+        v => {
+            let z = c_text(v)?;
+            if !parse_date_or_time(&z, &mut p) {
                 return None;
             }
-            p
         }
-    };
-    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
-    for (idx, m) in rest.iter().enumerate() {
-        let Value::Text(ms) = m else { return None };
-        // `idx + 1` is the 1-based modifier position, matching SQLite's argv index
-        // (the first modifier is 1), which `auto`/`julianday`/`unixepoch` require.
-        if !apply_modifier(&mut p, ms, idx + 1) {
+    }
+    for (i, m) in args[1..].iter().enumerate() {
+        let z = c_text(m)?;
+        if !parse_modifier(&mut p, &z, i + 1) || p.is_error {
             return None;
         }
     }
     p.compute_jd();
-    // SQLite's date functions return NULL once a computation runs outside the
-    // representable Julian-day window (year 0..=9999). This is a check on the
-    // Julian day itself, not on Y/M/D: `datetime('9999-12-31 24:00:00')` is NULL
-    // even though its stored day is 31, because the +24h pushes the JD past the
-    // ceiling. Mirrors `validJulianDay` in SQLite's `date.c`. `is_error` is the
-    // sticky `datetimeError` flag — a modifier chain may have rebuilt an in-range
-    // `ijd` from the reset fields, but the value stays NULL.
-    if p.is_error || !(0..=JD_MAX).contains(&p.ijd) {
+    if p.is_error || !valid_julian_day(p.ijd) {
         return None;
     }
-    // SQLite only re-derives Y/M/D from the Julian day in the no-modifier case
-    // when the parsed day overflows its month (`D > 28`), e.g.
-    // `date('2024-02-30')` -> `2024-03-01`. A modifier path leaves YMD invalid
-    // (the modifier clears it), so `compute_ymd` rebuilds it from the JD then.
-    // Crucially, a valid in-range day that merely carries a `24:00:00` clock
-    // (`datetime('2000-01-01 24:00:00')`) is *not* rolled into the next day — the
-    // Y/M/D and the clock fields are both printed exactly as parsed.
-    if args.len() == 1 && p.valid_ymd && p.d > 28 {
+    if p.valid_ymd && p.d > 28 {
+        // Normalize an overflowed YYYY-MM-DD (2023-02-31 -> 2023-03-03).
         p.valid_ymd = false;
     }
-    p.compute_ymd();
     Some(p)
 }
 
 // ---- output formatting ------------------------------------------------------
 
+/// `YYYY-MM-DD` (or `-YYYY-MM-DD`), as `dateFunc`/`appendYear` render it.
 fn fmt_date(p: &mut DateTime) -> String {
     p.compute_ymd();
-    if p.y < 0 || p.y > 9999 {
-        alloc::format!("{:+05}-{:02}-{:02}", p.y, p.m, p.d)
-    } else {
-        alloc::format!("{:04}-{:02}-{:02}", p.y, p.m, p.d)
-    }
+    let y = p.y.abs();
+    alloc::format!(
+        "{}{}{}{}{}-{}{}-{}{}",
+        if p.y < 0 { "-" } else { "" },
+        (y / 1000) % 10,
+        (y / 100) % 10,
+        (y / 10) % 10,
+        y % 10,
+        (p.m / 10) % 10,
+        p.m % 10,
+        (p.d / 10) % 10,
+        p.d % 10
+    )
 }
 
+/// `HH:MM:SS` or, with `subsec`, `HH:MM:SS.SSS` (as `timeFunc` renders it).
 fn fmt_time(p: &mut DateTime) -> String {
     p.compute_hms();
     if p.subsec {
-        // `subsec`/`subsecond`: render seconds as `SS.SSS` (e.g. `45.000`).
-        alloc::format!("{:02}:{:02}:{:06.3}", p.h, p.min, p.s)
+        let s = (1000.0 * p.s + 0.5) as i32;
+        alloc::format!(
+            "{:02}:{:02}:{}{}.{}{}{}",
+            p.h,
+            p.min,
+            (s / 10000) % 10,
+            (s / 1000) % 10,
+            (s / 100) % 10,
+            (s / 10) % 10,
+            s % 10
+        )
     } else {
         alloc::format!("{:02}:{:02}:{:02}", p.h, p.min, p.s as i32)
     }
@@ -924,6 +1078,7 @@ pub fn time(args: &[Value]) -> Value {
 pub fn datetime(args: &[Value]) -> Value {
     match is_date(args) {
         Some(mut p) => {
+            p.compute_ymd_hms();
             Value::Text(alloc::format!("{} {}", fmt_date(&mut p), fmt_time(&mut p)).into())
         }
         None => Value::Null,
@@ -944,11 +1099,10 @@ pub fn julianday(args: &[Value]) -> Value {
 pub fn unixepoch(args: &[Value]) -> Value {
     match is_date(args) {
         Some(p) => {
-            let ms = p.ijd - 210_866_760_000_000;
             if p.subsec {
-                Value::Real(ms as f64 / 1000.0)
+                Value::Real((p.ijd - UNIX_EPOCH_IJD) as f64 / 1000.0)
             } else {
-                Value::Integer(ms / 1000)
+                Value::Integer(p.ijd / 1000 - UNIX_EPOCH_IJD / 1000)
             }
         }
         None => Value::Null,
@@ -962,16 +1116,12 @@ pub fn unixepoch(args: &[Value]) -> Value {
 /// sign by ordering them, then carry the calendar breakdown month-by-month so
 /// that uneven month lengths and leap years come out exactly as upstream.
 pub fn timediff(a: &Value, b: &Value) -> Value {
-    // Both operands must parse as a single date/time value (no modifiers).
-    let Some(mut d1) = parse_value(a) else {
+    let Some(mut d1) = is_date(core::slice::from_ref(a)) else {
         return Value::Null;
     };
-    let Some(mut d2) = parse_value(b) else {
+    let Some(mut d2) = is_date(core::slice::from_ref(b)) else {
         return Value::Null;
     };
-    // Like `isDate`, finish both operands to a valid Julian day before reading.
-    d1.compute_jd();
-    d2.compute_jd();
     d1.compute_ymd_hms();
     d2.compute_ymd_hms();
 
@@ -980,7 +1130,6 @@ pub fn timediff(a: &Value, b: &Value) -> Value {
     const BIAS: i64 = 148_699_540_800_000;
     let (sign, mut y, mut m);
     if d1.ijd >= d2.ijd {
-        // d1 >= d2: carry d2 up toward d1 by whole years then whole months.
         sign = '+';
         y = d1.y - d2.y;
         if y != 0 {
@@ -998,7 +1147,6 @@ pub fn timediff(a: &Value, b: &Value) -> Value {
             d2.valid_jd = false;
             d2.compute_jd();
         }
-        // Back off a month at a time until d2 no longer overshoots d1.
         while d1.ijd < d2.ijd {
             m -= 1;
             if m < 0 {
@@ -1016,7 +1164,6 @@ pub fn timediff(a: &Value, b: &Value) -> Value {
         d1.ijd -= d2.ijd;
         d1.ijd += BIAS;
     } else {
-        // d1 < d2: pull d2 down toward d1 by whole years then whole months.
         sign = '-';
         y = d2.y - d1.y;
         if y != 0 {
@@ -1034,7 +1181,6 @@ pub fn timediff(a: &Value, b: &Value) -> Value {
             d2.valid_jd = false;
             d2.compute_jd();
         }
-        // Step d2 forward a month at a time until it no longer undershoots d1.
         while d1.ijd > d2.ijd {
             m -= 1;
             if m < 0 {
@@ -1053,9 +1199,7 @@ pub fn timediff(a: &Value, b: &Value) -> Value {
         d1.ijd += BIAS;
     }
 
-    d1.valid_ymd = false;
-    d1.valid_hms = false;
-    d1.valid_tz = false;
+    d1.clear_ymd_hms_tz();
     d1.compute_ymd_hms();
 
     Value::Text(
@@ -1075,18 +1219,14 @@ pub fn timediff(a: &Value, b: &Value) -> Value {
 
 /// `strftime(format, timevalue, modifier, ...)`.
 pub fn strftime(args: &[Value]) -> Value {
-    // Only the format is required: `strftime('%Y')` defaults the time-value to
-    // 'now', exactly like `date()`/`time()`/`datetime()`. `is_date(&[])` (the
-    // empty modifier slice when a single arg is given) supplies the "now" default.
     let Some(fmt) = args.first() else {
         return Value::Null;
     };
     // SQLite coerces a non-text format to text (`strftime(123)` -> "123",
     // `strftime(x'41')` -> "A"); only a NULL format yields NULL.
-    if matches!(fmt, Value::Null) {
+    let Some(fmt) = c_text(fmt) else {
         return Value::Null;
-    }
-    let fmt = eval::to_text(fmt);
+    };
     let Some(mut p) = is_date(&args[1..]) else {
         return Value::Null;
     };
@@ -1096,697 +1236,867 @@ pub fn strftime(args: &[Value]) -> Value {
     }
 }
 
-/// Render an `strftime` format. Returns `None` (SQL NULL) if the format contains
-/// any specifier SQLite does not recognize — SQLite aborts the whole conversion
-/// rather than emitting the unknown `%X` literally.
-fn render_strftime(fmt: &str, p: &mut DateTime) -> Option<String> {
-    p.compute_ymd_hms();
+/// `appendYear`: at least 4 digits, `-` prefixed when negative.
+fn append_year(out: &mut String, y: i32) {
+    if y < 0 {
+        out.push_str(&alloc::format!("-{:04}", -y));
+    } else {
+        out.push_str(&alloc::format!("{y:04}"));
+    }
+}
+
+/// Render an `strftime` format (port of `strftimeFunc`). Returns `None` (SQL
+/// NULL) if the format contains any specifier SQLite does not recognize.
+fn render_strftime(fmt: &str, x: &mut DateTime) -> Option<String> {
+    x.compute_jd();
+    x.compute_ymd_hms();
+    let x = *x;
     let mut out = String::new();
-    let mut chars = fmt.chars().peekable();
+    let mut chars = fmt.chars();
     while let Some(c) = chars.next() {
         if c != '%' {
             out.push(c);
             continue;
         }
-        match chars.next() {
-            Some('d') => out.push_str(&alloc::format!("{:02}", p.d)),
-            Some('e') => out.push_str(&alloc::format!("{:2}", p.d)),
-            Some('f') => {
-                let sec = p.s;
-                out.push_str(&alloc::format!("{:06.3}", sec));
+        let cf = chars.next()?;
+        match cf {
+            'd' => out.push_str(&alloc::format!("{:02}", x.d)),
+            'e' => out.push_str(&alloc::format!("{:2}", x.d)),
+            'f' => {
+                let s = if x.s > 59.999 { 59.999 } else { x.s };
+                out.push_str(&alloc::format!("{s:06.3}"));
             }
-            Some('F') => out.push_str(&fmt_date(p)),
-            Some('H') => out.push_str(&alloc::format!("{:02}", p.h)),
-            Some('I') => {
-                let h12 = ((p.h + 11) % 12) + 1;
-                out.push_str(&alloc::format!("{:02}", h12));
+            'F' => {
+                append_year(&mut out, x.y);
+                out.push_str(&alloc::format!("-{:02}-{:02}", x.m, x.d));
             }
-            Some('j') => out.push_str(&alloc::format!("{:03}", day_of_year(p))),
-            // `%J` renders the Julian day with 16 significant digits (`%.16g`),
-            // higher precision than julianday()'s default real formatting — a
-            // SQLite quirk (e.g. `2460477.024259259`, but `2460477` at noon).
-            Some('J') => out.push_str(&crate::util::fpdecode::format(
-                p.ijd as f64 / 86_400_000.0,
+            'G' | 'g' => {
+                let y = x.iso_thursday();
+                if cf == 'g' {
+                    out.push_str(&alloc::format!("{:02}", y.y.abs() % 100));
+                } else {
+                    append_year(&mut out, y.y);
+                }
+            }
+            'H' => out.push_str(&alloc::format!("{:02}", x.h)),
+            'k' => out.push_str(&alloc::format!("{:2}", x.h)),
+            'I' | 'l' => {
+                let mut h = x.h;
+                if h > 12 {
+                    h -= 12;
+                }
+                if h == 0 {
+                    h = 12;
+                }
+                if cf == 'I' {
+                    out.push_str(&alloc::format!("{h:02}"));
+                } else {
+                    out.push_str(&alloc::format!("{h:2}"));
+                }
+            }
+            'j' => out.push_str(&alloc::format!("{:03}", x.days_after_jan01() + 1)),
+            // `%J` renders the Julian day as `%.16g`.
+            'J' => out.push_str(&crate::util::fpdecode::format(
+                x.ijd as f64 / 86_400_000.0,
                 16,
                 crate::util::fpdecode::XType::Generic,
                 false,
                 false,
             )),
-            Some('k') => out.push_str(&alloc::format!("{:2}", p.h)),
-            Some('l') => {
-                let h12 = ((p.h + 11) % 12) + 1;
-                out.push_str(&alloc::format!("{:2}", h12));
-            }
-            Some('m') => out.push_str(&alloc::format!("{:02}", p.m)),
-            Some('M') => out.push_str(&alloc::format!("{:02}", p.min)),
-            Some('p') => out.push_str(if p.h >= 12 { "PM" } else { "AM" }),
-            Some('P') => out.push_str(if p.h >= 12 { "pm" } else { "am" }),
-            Some('R') => out.push_str(&alloc::format!("{:02}:{:02}", p.h, p.min)),
-            Some('s') => {
-                let total_ms = p.ijd - 210_866_760_000_000;
-                let secs = total_ms / 1000;
-                if p.subsec {
-                    // The `subsec`/`subsecond` modifier renders %s with millisecond
-                    // precision (`<secs>.mmm`), as SQLite does.
-                    out.push_str(&alloc::format!("{}.{:03}", secs, (total_ms % 1000).abs()));
+            'm' => out.push_str(&alloc::format!("{:02}", x.m)),
+            'M' => out.push_str(&alloc::format!("{:02}", x.min)),
+            'p' => out.push_str(if x.h >= 12 { "PM" } else { "AM" }),
+            'P' => out.push_str(if x.h >= 12 { "pm" } else { "am" }),
+            'R' => out.push_str(&alloc::format!("{:02}:{:02}", x.h, x.min)),
+            's' => {
+                if x.subsec {
+                    let v = (x.ijd - UNIX_EPOCH_IJD) as f64 / 1000.0;
+                    out.push_str(&alloc::format!("{v:.3}"));
                 } else {
-                    out.push_str(&alloc::format!("{}", secs));
+                    out.push_str(&alloc::format!("{}", x.ijd / 1000 - UNIX_EPOCH_IJD / 1000));
                 }
             }
-            Some('S') => out.push_str(&alloc::format!("{:02}", p.s as i32)),
-            Some('T') => out.push_str(&alloc::format!("{:02}:{:02}:{:02}", p.h, p.min, p.s as i32)),
-            Some('u') => {
-                let mut wd = ((p.ijd + 129_600_000) / 86_400_000 % 7) as i32; // 0=Sun
-                if wd == 0 {
-                    wd = 7;
-                }
-                out.push_str(&alloc::format!("{}", wd));
+            'S' => out.push_str(&alloc::format!("{:02}", x.s as i32)),
+            'T' => out.push_str(&alloc::format!("{:02}:{:02}:{:02}", x.h, x.min, x.s as i32)),
+            'u' | 'w' => {
+                let d = x.days_after_sunday();
+                out.push_str(&alloc::format!(
+                    "{}",
+                    if d == 0 && cf == 'u' { 7 } else { d }
+                ));
             }
-            Some('w') => {
-                let wd = (p.ijd + 129_600_000) / 86_400_000 % 7; // 0=Sun
-                out.push_str(&alloc::format!("{}", wd));
+            'U' => out.push_str(&alloc::format!(
+                "{:02}",
+                (x.days_after_jan01() - x.days_after_sunday() + 7) / 7
+            )),
+            'V' => {
+                let y = x.iso_thursday();
+                out.push_str(&alloc::format!("{:02}", y.days_after_jan01() / 7 + 1));
             }
-            Some('U') => {
-                // Week of year, Sunday as the first day (00-53): weeks before the
-                // first Sunday are week 00. `(yday0 + 7 - wday_sun0) / 7`.
-                let yday0 = day_of_year(p) - 1;
-                let wday = (p.ijd + 129_600_000) / 86_400_000 % 7; // 0 = Sunday
-                out.push_str(&alloc::format!("{:02}", (yday0 + 7 - wday) / 7));
-            }
-            Some('W') => {
-                let mut y0 = *p;
-                y0.valid_jd = false;
-                y0.m = 1;
-                y0.d = 1;
-                y0.h = 0;
-                y0.min = 0;
-                y0.s = 0.0;
-                y0.valid_ymd = true;
-                y0.valid_hms = true;
-                y0.compute_jd();
-                let nday = (p.ijd - y0.ijd + 43_200_000) / 86_400_000;
-                let wd = (p.ijd + 129_600_000) / 86_400_000 % 7;
-                let wn = (nday + 7 - (if wd != 0 { wd - 1 } else { 6 })) / 7;
-                out.push_str(&alloc::format!("{:02}", wn));
-            }
-            Some('Y') => out.push_str(&alloc::format!("{:04}", p.y)),
-            Some('G') => {
-                let (iy, _) = iso_week_date(p);
-                out.push_str(&alloc::format!("{iy:04}"));
-            }
-            Some('g') => {
-                let (iy, _) = iso_week_date(p);
-                out.push_str(&alloc::format!("{:02}", iy.rem_euclid(100)));
-            }
-            Some('V') => {
-                let (_, iw) = iso_week_date(p);
-                out.push_str(&alloc::format!("{iw:02}"));
-            }
-            Some('%') => out.push('%'),
-            // An unrecognized specifier (or a trailing `%`) aborts the whole
-            // conversion to NULL, matching SQLite.
-            Some(_) | None => return None,
+            'W' => out.push_str(&alloc::format!(
+                "{:02}",
+                (x.days_after_jan01() - x.days_after_monday() + 7) / 7
+            )),
+            'Y' => append_year(&mut out, x.y),
+            '%' => out.push('%'),
+            _ => return None,
         }
     }
     Some(out)
 }
 
-/// Day of year (1-366) for `p`, normalizing to midnight.
-fn day_of_year(p: &DateTime) -> i64 {
-    let midnight = |m: i32, d: i32| {
-        let mut x = *p;
-        x.valid_jd = false;
-        x.m = m;
-        x.d = d;
-        x.h = 0;
-        x.min = 0;
-        x.s = 0.0;
-        x.valid_ymd = true;
-        x.valid_hms = true;
-        x.compute_jd();
-        x.ijd
-    };
-    ((midnight(p.m, p.d) - midnight(1, 1) + 43_200_000) / 86_400_000) + 1
-}
-
-/// ISO weekday of `p`: Monday = 1 … Sunday = 7.
-fn iso_weekday(p: &DateTime) -> i32 {
-    let wd = ((p.ijd + 129_600_000) / 86_400_000 % 7) as i32; // 0 = Sunday
-    if wd == 0 { 7 } else { wd }
-}
-
-/// ISO 8601 week-date `(year, week)` for `p`. Week 1 is the week (Mon–Sun)
-/// containing the year's first Thursday; days before it belong to the last week
-/// of the previous ISO year, and late-December days can belong to week 1 of the
-/// next ISO year.
-fn iso_week_date(p: &DateTime) -> (i32, i32) {
-    // Whether ISO year `y` has 53 weeks (the standard "long year" predicate).
-    let long_year = |y: i64| {
-        let f =
-            |y: i64| (y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400)).rem_euclid(7);
-        f(y) == 4 || f(y - 1) == 3
-    };
-    let doy = day_of_year(p);
-    let dow = iso_weekday(p) as i64;
-    let week = (doy - dow + 10) / 7;
-    let y = p.y as i64;
-    let (iy, iw) = if week < 1 {
-        (y - 1, if long_year(y - 1) { 53 } else { 52 })
-    } else if week > if long_year(y) { 53 } else { 52 } {
-        (y + 1, 1)
-    } else {
-        (y, week)
-    };
-    (iy as i32, iw as i32)
-}
-
 // ---- printf / format --------------------------------------------------------
 
-/// SQLite's total-output ceiling (`SQLITE_MAX_LENGTH`, default 1e9). A field
-/// whose width or precision would push the result to or past this returns the
-/// empty string, exactly as SQLite's `sqlite3_str` does on `SQLITE_TOOBIG`.
-const PRINTF_LIMIT: usize = 1_000_000_000;
+/// SQLite's total-output ceiling (`SQLITE_LIMIT_LENGTH`, default 1e9). Growing
+/// the result to this many bytes (or allocating a conversion buffer larger than
+/// it) is `SQLITE_TOOBIG`.
+const PRINTF_LIMIT: i64 = 1_000_000_000;
 
 /// SQLite caps the fractional precision of the floating-point conversions
-/// (`%f`/`%e`/`%g`) at 1e8, independent of the 1e9 total-output ceiling: a
-/// `%.999999999f` of `1.0` renders `"1."` + 1e8 zeros (length 100000002), not
-/// ~1e9 digits. Clamping to the same value keeps graphite byte-identical *and*
-/// stops it from trying to materialize a billion digits (which hangs).
-const PRINTF_FLOAT_PRECISION_LIMIT: usize = 100_000_000;
+/// (`%f`/`%e`/`%g`) at 1e8 (`SQLITE_FP_PRECISION_LIMIT`).
+const PRINTF_FLOAT_PRECISION_LIMIT: i64 = 100_000_000;
 
-/// Insert `,` thousands separators into the integer part of a formatted number,
-/// preserving a leading sign (`+`/`-`/space) and any fractional `.xxx` tail.
-fn group_thousands(s: &str) -> String {
-    let (sign, rest) = match s.strip_prefix(['+', '-', ' ']) {
-        Some(r) => (&s[..1], r),
-        None => ("", s),
-    };
-    let dot = rest.find('.').unwrap_or(rest.len());
-    let (int_part, frac) = rest.split_at(dot);
-    let n = int_part.len();
-    let mut grouped = String::with_capacity(n + n / 3);
-    for (idx, ch) in int_part.chars().enumerate() {
-        if idx > 0 && (n - idx) % 3 == 0 {
-            grouped.push(',');
+/// `etBUFSIZE` (`SQLITE_PRINT_BUF_SIZE`).
+const ET_BUFSIZE: i64 = 70;
+
+/// The result of `printf` overflowed `SQLITE_LIMIT_LENGTH` (`SQLITE_TOOBIG`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrintfTooBig;
+
+/// The output accumulator (`sqlite3_str` / `StrAccum`): once it overflows the
+/// length limit it is in a sticky error state and further appends are dropped.
+struct StrAccum {
+    out: Vec<u8>,
+    too_big: bool,
+}
+
+impl StrAccum {
+    /// Room check for appending `n` more bytes (`sqlite3StrAccumEnlarge`).
+    fn reserve(&mut self, n: i64) -> bool {
+        if self.too_big {
+            return false;
         }
-        grouped.push(ch);
-    }
-    alloc::format!("{sign}{grouped}{frac}")
-}
-
-/// Count the characters in `bytes` with SQLite's lenient `SKIP_UTF8` stepping
-/// (each byte that is not a UTF-8 continuation byte starts a character). For valid
-/// UTF-8 / ASCII this equals `str::chars().count()`; for a non-UTF-8 `%s` argument
-/// it counts leniently instead of going through a lossy decode.
-fn printf_char_count(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|&&b| (b & 0xc0) != 0x80).count()
-}
-
-/// Truncate `bytes` to at most `n` characters (lenient `SKIP_UTF8` units), for the
-/// precision of a `%s`/`%z` conversion over possibly-non-UTF-8 text.
-fn printf_truncate_chars(bytes: &[u8], n: usize) -> alloc::vec::Vec<u8> {
-    let mut count = 0;
-    let mut i = 0;
-    while i < bytes.len() && count < n {
-        i += 1;
-        while i < bytes.len() && (bytes[i] & 0xc0) == 0x80 {
-            i += 1;
+        if self.out.len() as i64 + n + 1 > PRINTF_LIMIT {
+            self.too_big = true;
+            self.out.clear();
+            return false;
         }
-        count += 1;
+        true
     }
-    bytes[..i].to_vec()
-}
 
-/// Apply an optional character-precision to `bytes` (for the `%q`/`%Q`/`%w`
-/// conversions, whose precision limits the number of *input* characters consumed
-/// before escaping).
-fn printf_prec_bytes(bytes: &[u8], prec: Option<usize>) -> alloc::vec::Vec<u8> {
-    match prec {
-        Some(p) => printf_truncate_chars(bytes, p),
-        None => bytes.to_vec(),
-    }
-}
-
-/// SQL-escape `bytes` by doubling every occurrence of `q` (SQLite's byte-oriented
-/// `et_SQLESCAPE` — `%q`/`%Q` double `'`, `%w` doubles `"`). Operating on raw
-/// bytes keeps a non-UTF-8 argument exact.
-fn printf_escape_byte(bytes: &[u8], q: u8) -> alloc::vec::Vec<u8> {
-    let mut out = alloc::vec::Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        if b == q {
-            out.push(q);
+    fn append(&mut self, b: &[u8]) {
+        if self.reserve(b.len() as i64) {
+            self.out.extend_from_slice(b);
         }
-        out.push(b);
     }
-    out
+
+    fn append_char(&mut self, n: i64, c: u8) {
+        if n > 0 && self.reserve(n) {
+            self.out.resize(self.out.len() + n as usize, c);
+        }
+    }
+
+    /// `printfTempBuf`: a conversion needing a scratch buffer of `n` bytes.
+    fn temp_buf(&mut self, n: i64) -> bool {
+        if self.too_big {
+            return false;
+        }
+        if n > PRINTF_LIMIT {
+            self.too_big = true;
+            self.out.clear();
+            return false;
+        }
+        true
+    }
 }
 
-/// SQLite's `printf`/`format`, mirroring `sqlite3_str_vappendf`: the C
-/// conversions `%d %i %u %f %e %E %g %G %x %X %o %s %c %%` plus SQLite's
-/// extensions `%q %Q %w %z`, the flags `- + space 0 # ,` and `!`, numeric or
-/// `*` width and precision (including integer minimum-digit precision and the
-/// `#` alternate form).
-///
-/// The output is accumulated as bytes so a `%s`/`%z` argument whose text is not
-/// valid UTF-8 is emitted verbatim rather than through a lossy decode; every
-/// other conversion produces ASCII, so the valid-UTF-8 output is byte-identical.
+/// `printf` argument cursor (`PrintfArguments`): missing arguments read as
+/// 0 / 0.0 / NULL.
+struct PrintfArgs<'a> {
+    args: &'a [Value],
+    used: usize,
+}
+
+impl PrintfArgs<'_> {
+    fn next(&mut self) -> Option<&Value> {
+        let v = self.args.get(self.used);
+        if v.is_some() {
+            self.used += 1;
+        }
+        v
+    }
+    fn int(&mut self) -> i64 {
+        self.next().map_or(0, eval::to_int_value)
+    }
+    fn double(&mut self) -> f64 {
+        self.next().map_or(0.0, eval::to_f64)
+    }
+    /// `sqlite3_value_text` as a C string: `None` for NULL, else the bytes up
+    /// to the first NUL.
+    fn text(&mut self) -> Option<Vec<u8>> {
+        match self.next() {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(c_bytes(v)),
+        }
+    }
+}
+
+/// A value's text bytes, cut at the first NUL (C string semantics).
+fn c_bytes(v: &Value) -> Vec<u8> {
+    let mut b = eval::text_bytes(v);
+    if let Some(nul) = b.iter().position(|&c| c == 0) {
+        b.truncate(nul);
+    }
+    b
+}
+
+/// Count the UTF-8 continuation bytes in `b` (used to convert byte widths to
+/// character widths under the `!` flag).
+fn continuation_bytes(b: &[u8]) -> i64 {
+    b.iter().filter(|&&c| (c & 0xc0) == 0x80).count() as i64
+}
+
+/// The conversion classes of `printf.c` that SQL's `printf()` can reach.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Conv {
+    Decimal { signed: bool },
+    Radix,
+    Pointer,
+    Ordinal,
+    Float(crate::util::fpdecode::XType),
+    Size,
+    Percent,
+    Char,
+    Str,
+    EscapeQ { quoted: bool },
+    EscapeW,
+    Json { quoted: bool },
+}
+
+/// SQLite's `printf`/`format`, a port of `sqlite3_str_vappendf` in its
+/// `SQLITE_PRINTF_SQLFUNC` mode (SQLite 3.55). Overflowing the length limit
+/// yields the empty string here; [`printf_checked`] reports it instead.
 pub fn printf(args: &[Value]) -> Value {
-    if args.is_empty() {
-        return Value::Null;
-    }
-    let Value::Text(fmt) = &args[0] else {
-        return Value::Null;
+    printf_checked(args).unwrap_or_else(|_| Value::Text(crate::value::Text::from_bytes(Vec::new())))
+}
+
+/// [`printf`], returning `Err(PrintfTooBig)` when the result would exceed
+/// `SQLITE_LIMIT_LENGTH` (SQLite raises "string or blob too big").
+pub fn printf_checked(args: &[Value]) -> Result<Value, PrintfTooBig> {
+    let Some(fmt) = args.first() else {
+        return Ok(Value::Null);
     };
-    let mut out: Vec<u8> = Vec::new();
-    let mut arg_idx = 1usize;
-    let bytes: Vec<char> = fmt.chars().collect();
-    let mut i = 0;
-    // Set on any width/precision overflow; SQLite returns the empty string.
-    let mut too_big = false;
-    let mut cbuf = [0u8; 4];
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c != '%' {
-            out.extend_from_slice(c.encode_utf8(&mut cbuf).as_bytes());
-            i += 1;
-            continue;
-        }
-        i += 1;
-        if i >= bytes.len() {
-            // A `%` that is the final character of the format string — with no
-            // conversion specifier following — is emitted literally by SQLite
-            // (`printf('%')` → "%", `printf('abc%')` → "abc%"). A `%` followed
-            // by flags/width that then runs off the end (`%5`, `%-`) still
-            // produces nothing, handled by the conversion path below.
-            out.push(b'%');
-            break;
-        }
-        if bytes[i] == '%' {
-            out.push(b'%');
-            i += 1;
-            continue;
-        }
-        // flags
-        let mut left = false;
-        let mut zero = false;
-        let mut plus = false;
-        let mut space = false;
-        let mut alt = false;
-        let mut comma = false;
-        let mut bang = false;
-        loop {
-            match bytes.get(i) {
-                Some('-') => left = true,
-                Some('0') => zero = true,
-                Some('+') => plus = true,
-                Some(' ') => space = true,
-                Some('#') => alt = true,
-                Some(',') => comma = true, // thousands grouping (SQLite extension)
-                Some('!') => bang = true,  // alt-form-2: trim trailing zeros
-                _ => break,
-            }
-            i += 1;
-        }
-        // width — a `*` takes it from the next argument (a negative value means
-        // left-justify). A `,` here (after width) is not a flag and makes the
-        // whole conversion fail in SQLite; we honour that below.
-        let mut width = 0usize;
-        if bytes.get(i) == Some(&'*') {
-            i += 1;
-            let wv = eval::to_int_value(&args.get(arg_idx).cloned().unwrap_or(Value::Null));
-            arg_idx += 1;
-            if wv < 0 {
-                left = true;
-                width = wv.unsigned_abs() as usize;
-            } else {
-                width = wv as usize;
-            }
-        } else {
-            while let Some(d) = bytes.get(i).filter(|c| c.is_ascii_digit()) {
-                width = width
-                    .saturating_mul(10)
-                    .saturating_add((*d as u8 - b'0') as usize);
+    if matches!(fmt, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let f = c_bytes(fmt);
+    let mut acc = StrAccum {
+        out: Vec::new(),
+        too_big: false,
+    };
+    let mut ap = PrintfArgs {
+        args: &args[1..],
+        used: 0,
+    };
+    vappendf(&mut acc, &f, &mut ap);
+    if acc.too_big {
+        return Err(PrintfTooBig);
+    }
+    Ok(Value::Text(crate::value::Text::from_bytes(acc.out)))
+}
+
+/// The body of `sqlite3_str_vappendf`.
+fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
+    use crate::util::fpdecode::XType;
+    let mut i = 0usize;
+    while i < f.len() {
+        if f[i] != b'%' {
+            let start = i;
+            while i < f.len() && f[i] != b'%' {
                 i += 1;
             }
-        }
-        // A comma following the width (e.g. `%12,d`) is rejected by SQLite — the
-        // comma is only valid in the flags position, never after the width — so
-        // the whole result becomes the empty string.
-        if bytes.get(i) == Some(&',') {
-            too_big = true; // reuse the "fail -> empty string" path
-            break;
-        }
-        // precision — likewise `.*` takes it from the next argument.
-        let mut prec: Option<usize> = None;
-        if bytes.get(i) == Some(&'.') {
-            i += 1;
-            if bytes.get(i) == Some(&'*') {
-                i += 1;
-                let pv = eval::to_int_value(&args.get(arg_idx).cloned().unwrap_or(Value::Null));
-                arg_idx += 1;
-                // SQLite uses the *magnitude* of a `.*` precision — a negative
-                // argument behaves like its absolute value (`%.*f` with -2 is
-                // `%.2f`), not like an omitted precision (C) nor a clamp to 0.
-                prec = Some(pv.unsigned_abs() as usize);
-            } else {
-                let mut p = 0usize;
-                while let Some(d) = bytes.get(i).filter(|c| c.is_ascii_digit()) {
-                    p = p
-                        .saturating_mul(10)
-                        .saturating_add((*d as u8 - b'0') as usize);
-                    i += 1;
-                }
-                prec = Some(p);
-            }
-        }
-        // The `l`/`ll` length modifiers are accepted and ignored (graphite
-        // formats integers as i64 regardless), matching SQLite, which supports
-        // `%ld`/`%lld` but not `%hd`.
-        while bytes.get(i) == Some(&'l') {
-            i += 1;
-        }
-        let Some(&conv) = bytes.get(i) else { break };
-        i += 1;
-        let next = |idx: &mut usize| -> Value {
-            let v = args.get(*idx).cloned().unwrap_or(Value::Null);
-            *idx += 1;
-            v
-        };
-        // Bound the field: width/precision past SQLITE_MAX_LENGTH yield "".
-        if width >= PRINTF_LIMIT || prec.is_some_and(|p| p >= PRINTF_LIMIT) {
-            too_big = true;
-            break;
-        }
-        // SQLite clamps the fractional precision of the float conversions at 1e8
-        // (see `PRINTF_FLOAT_PRECISION_LIMIT`); a larger precision produces the
-        // same bytes as 1e8 rather than ~1e9 digits. Only the float arms are
-        // affected — integer/string precision keeps its meaning.
-        let prec = match conv {
-            'f' | 'e' | 'E' | 'g' | 'G' => prec.map(|p| p.min(PRINTF_FLOAT_PRECISION_LIMIT)),
-            _ => prec,
-        };
-        // Whether this conversion zero-pads on the left of the numeric digits.
-        let numeric = matches!(
-            conv,
-            'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'f' | 'e' | 'E' | 'g' | 'G'
-        );
-        // The string conversions emit the argument's raw text bytes (verbatim for
-        // a non-UTF-8 value): %s/%z as-is, %q/%Q/%w SQL-escaped by doubling the
-        // relevant quote byte over the raw bytes (SQLite's byte-oriented
-        // et_SQLESCAPE), %c the first *character*'s bytes repeated. Every other
-        // conversion produces ASCII, formatted as a `String` and turned to bytes.
-        let body: Vec<u8> = if matches!(conv, 's' | 'z' | 'q' | 'Q' | 'w' | 'c') {
-            let v = next(&mut arg_idx);
-            match conv {
-                's' | 'z' => {
-                    let b = crate::exec::eval::text_bytes(&v);
-                    match prec {
-                        Some(pr) => printf_truncate_chars(&b, pr),
-                        None => b,
-                    }
-                }
-                'c' => {
-                    // SQLite's %c emits the first *character* of the argument's text
-                    // (e.g. 104 -> "104" -> '1'; for `'é'` the two bytes `C3 A9`),
-                    // repeated `precision` times (min one); an empty/NULL argument
-                    // yields a NUL byte. Take the first lenient UTF-8 unit's raw
-                    // bytes so a multi-byte leading character is emitted whole.
-                    let b = if matches!(v, Value::Null) {
-                        alloc::vec::Vec::new()
-                    } else {
-                        crate::exec::eval::text_bytes(&v)
-                    };
-                    let first = if b.is_empty() {
-                        alloc::vec![0u8]
-                    } else {
-                        printf_truncate_chars(&b, 1)
-                    };
-                    first.repeat(prec.unwrap_or(1).max(1))
-                }
-                // The precision limits the number of *input* characters consumed;
-                // escaping is applied afterward so each quote still doubles.
-                'q' => match v {
-                    Value::Null => b"(NULL)".to_vec(),
-                    other => printf_escape_byte(
-                        &printf_prec_bytes(&crate::exec::eval::text_bytes(&other), prec),
-                        b'\'',
-                    ),
-                },
-                'Q' => match v {
-                    // Like %q but always wrapped in single quotes (never counted).
-                    Value::Null => b"NULL".to_vec(),
-                    other => {
-                        let esc = printf_escape_byte(
-                            &printf_prec_bytes(&crate::exec::eval::text_bytes(&other), prec),
-                            b'\'',
-                        );
-                        let mut out = alloc::vec::Vec::with_capacity(esc.len() + 2);
-                        out.push(b'\'');
-                        out.extend_from_slice(&esc);
-                        out.push(b'\'');
-                        out
-                    }
-                },
-                'w' => match v {
-                    Value::Null => b"(NULL)".to_vec(),
-                    other => printf_escape_byte(
-                        &printf_prec_bytes(&crate::exec::eval::text_bytes(&other), prec),
-                        b'"',
-                    ),
-                },
-                _ => unreachable!(),
-            }
-        } else {
-            let s: String = match conv {
-                'd' | 'i' => int_body(eval::to_int_value(&next(&mut arg_idx)), prec, plus, space),
-                'u' => int_unsigned(
-                    eval::to_int_value(&next(&mut arg_idx)) as u64,
-                    10,
-                    false,
-                    prec,
-                    alt,
-                ),
-                'x' => int_unsigned(
-                    eval::to_int_value(&next(&mut arg_idx)) as u64,
-                    16,
-                    false,
-                    prec,
-                    alt,
-                ),
-                'X' => int_unsigned(
-                    eval::to_int_value(&next(&mut arg_idx)) as u64,
-                    16,
-                    true,
-                    prec,
-                    alt,
-                ),
-                'o' => int_unsigned(
-                    eval::to_int_value(&next(&mut arg_idx)) as u64,
-                    8,
-                    false,
-                    prec,
-                    alt,
-                ),
-                'f' | 'e' | 'E' | 'g' | 'G' => {
-                    // Every float conversion renders through the port of
-                    // SQLite's own `FpDecode` machinery (`printf.c`'s
-                    // etFLOAT/etEXP/etGENERIC arm): 16 significant digits (26
-                    // under the `!` flag), `#`/`!` decimal-point and
-                    // trailing-zero handling, inline `,` grouping, and the `0`
-                    // flag's numeric rendering of infinities.
-                    let f = eval::to_f64(&next(&mut arg_idx));
-                    let xtype = match conv {
-                        'f' => crate::util::fpdecode::XType::Float,
-                        'e' | 'E' => crate::util::fpdecode::XType::Exp,
-                        _ => crate::util::fpdecode::XType::Generic,
-                    };
-                    if f.is_nan() {
-                        // NaN is plain text ("null" under the `0` flag) that is
-                        // never signed or zero-padded, only space-justified.
-                        let body = if zero { "null" } else { "NaN" };
-                        zero = false;
-                        String::from(body)
-                    } else {
-                        let mut body = crate::util::fpdecode::printf_float(
-                            f,
-                            prec.unwrap_or(6) as i32,
-                            xtype,
-                            bang,
-                            alt,
-                            comma,
-                            zero,
-                        );
-                        if matches!(conv, 'E' | 'G') {
-                            body = body.replace('e', "E");
-                        }
-                        with_sign(body, plus, space)
-                    }
-                }
-                // `%q`/`%Q`/`%w` are handled in the byte branch above.
-                _ => {
-                    // Unknown conversion (e.g. `%y`): SQLite discards the directive
-                    // and stops formatting the rest of the string.
-                    break;
-                }
-            };
-            s.into_bytes()
-        };
-        // SQLite still honours the `0` flag for integers when a precision is
-        // given (unlike C): `%05.3d` of 7 is `00007` — precision sets the minimum
-        // digit count and the `0` flag then zero-pads to the field width.
-        let zero_pad = zero && numeric;
-        // The float conversions weave `,` separators in during rendering
-        // (`printf_float`), like SQLite; only the integer conversions group
-        // here, post-hoc.
-        let grouped = comma && matches!(conv, 'd' | 'i');
-        // The `,` flag groups the integer part in threes. With zero-padding the
-        // grouping is applied *after* the zero-fill to the field width (so the
-        // commas fall between the pad zeros and the result may exceed `width`);
-        // otherwise it groups first and then space-pads.
-        let body: Vec<u8> = if grouped && zero_pad && width > printf_char_count(&body) {
-            // Zero-pad the magnitude (after any sign) up to the field width, then
-            // group. `grouped` implies a numeric (ASCII) body, so read it as str.
-            let bs = core::str::from_utf8(&body).unwrap_or("");
-            let (sign, mag) = match bs.strip_prefix(['+', '-', ' ']) {
-                Some(r) => (&bs[..1], r),
-                None => ("", bs),
-            };
-            let pad = width - printf_char_count(&body);
-            let padded = alloc::format!("{sign}{}{mag}", "0".repeat(pad));
-            group_thousands(&padded).into_bytes()
-        } else if grouped {
-            group_thousands(core::str::from_utf8(&body).unwrap_or("")).into_bytes()
-        } else {
-            body
-        };
-        // Once comma-grouping has consumed the zero-padding above, fall back to
-        // ordinary (space) justification for any residual width.
-        let zero_pad = zero_pad && !grouped;
-        // For integer conversions SQLite lets the `0` flag override `-` (so
-        // `%-010d` of 7 is `0000000007`); for floats/strings, `-` wins. So an
-        // integer zero-pad takes priority over left-justification.
-        let is_int = matches!(conv, 'd' | 'i' | 'u' | 'x' | 'X' | 'o');
-        let zero_wins = zero_pad && (is_int || !left);
-        // For `#` zero-padding, the alternate-form prefix (`0x`/`0X`, or a
-        // leading octal `0`) is emitted before the zero-fill and is *not* counted
-        // toward the field width (matching C/SQLite).
-        let alt_prefix_len = if alt && zero_pad {
-            match conv {
-                'x' | 'X' if body.starts_with(b"0x") || body.starts_with(b"0X") => 2,
-                'o' if body.first() == Some(&b'0') => 1,
-                _ => 0,
-            }
-        } else {
-            0
-        };
-        // apply width/justification
-        let len = printf_char_count(&body);
-        // Zero-pad reaches `width` digits *after* the alt prefix; space-pad
-        // counts the whole body.
-        let effective = if zero_wins { len - alt_prefix_len } else { len };
-        if width > effective {
-            if (out.len() + width + alt_prefix_len) >= PRINTF_LIMIT {
-                too_big = true;
+            acc.append(&f[start..i]);
+            if i >= f.len() {
                 break;
             }
-            let pad = width - effective;
-            if zero_wins {
-                // zero-pad after any sign and the alternate-form prefix (numeric,
-                // so ASCII bytes).
-                let (sign, rest): (&[u8], &[u8]) =
-                    if matches!(body.first().copied(), Some(b'-' | b'+' | b' ')) {
-                        (&body[..1], &body[1..])
-                    } else {
-                        (&[], &body[..])
-                    };
-                let (prefix, rest) = rest.split_at(alt_prefix_len.min(rest.len()));
-                out.extend_from_slice(sign);
-                out.extend_from_slice(prefix);
-                out.resize(out.len() + pad, b'0');
-                out.extend_from_slice(rest);
-            } else if left {
-                out.extend_from_slice(&body);
-                out.resize(out.len() + pad, b' ');
-            } else {
-                out.resize(out.len() + pad, b' ');
-                out.extend_from_slice(&body);
-            }
-        } else {
-            out.extend_from_slice(&body);
         }
-        if out.len() >= PRINTF_LIMIT {
-            too_big = true;
+        // `f[i]` is '%'.
+        i += 1;
+        let mut c = at(f, i);
+        if c == 0 {
+            acc.append(b"%");
             break;
         }
-    }
-    if too_big {
-        return Value::Text(crate::value::Text::from_bytes(Vec::new()));
-    }
-    Value::Text(crate::value::Text::from_bytes(out))
-}
-
-/// Format a signed integer for `%d`/`%i`: apply a minimum-digit precision
-/// (zero-padding the magnitude) and the sign flags.
-fn int_body(n: i64, prec: Option<usize>, plus: bool, space: bool) -> String {
-    let mag = n.unsigned_abs();
-    let mut digits = alloc::format!("{mag}");
-    // Precision 0 with value 0 still prints "0" in SQLite (unlike C, which emits
-    // nothing); otherwise precision is the minimum number of digits.
-    if let Some(p) = prec {
-        while digits.len() < p {
-            digits.insert(0, '0');
+        let mut flag_leftjustify = false;
+        let mut flag_prefix = 0u8;
+        let mut flag_alternateform = false;
+        let mut flag_altform2 = false;
+        let mut flag_zeropad = false;
+        let mut c_thousand = false;
+        let mut width: i64 = 0;
+        let mut precision: i64 = -1;
+        loop {
+            let mut done = false;
+            match c {
+                b'-' => flag_leftjustify = true,
+                b'+' => flag_prefix = b'+',
+                b' ' => flag_prefix = b' ',
+                b'#' => flag_alternateform = true,
+                b'!' => flag_altform2 = true,
+                b'0' => flag_zeropad = true,
+                b',' => c_thousand = true,
+                b'l' => {
+                    i += 1;
+                    c = at(f, i);
+                    if c == b'l' {
+                        i += 1;
+                        c = at(f, i);
+                    }
+                    done = true;
+                }
+                b'1'..=b'9' => {
+                    let mut wx = (c - b'0') as u32;
+                    loop {
+                        i += 1;
+                        c = at(f, i);
+                        if !c.is_ascii_digit() {
+                            break;
+                        }
+                        wx = wx.wrapping_mul(10).wrapping_add((c - b'0') as u32);
+                    }
+                    width = (wx & 0x7fff_ffff) as i64;
+                    if c != b'.' && c != b'l' {
+                        done = true;
+                    } else {
+                        i -= 1;
+                    }
+                }
+                b'*' => {
+                    width = ap.int() as i32 as i64;
+                    if width < 0 {
+                        flag_leftjustify = true;
+                        width = if width >= -2_147_483_647 { -width } else { 0 };
+                    }
+                    let nc = at(f, i + 1);
+                    if nc != b'.' && nc != b'l' {
+                        i += 1;
+                        c = at(f, i);
+                        done = true;
+                    }
+                }
+                b'.' => {
+                    i += 1;
+                    c = at(f, i);
+                    if c == b'*' {
+                        precision = ap.int() as i32 as i64;
+                        if precision < 0 {
+                            precision = if precision >= -2_147_483_647 {
+                                -precision
+                            } else {
+                                -1
+                            };
+                        }
+                        i += 1;
+                        c = at(f, i);
+                    } else {
+                        let mut px = 0u32;
+                        while c.is_ascii_digit() {
+                            px = px.wrapping_mul(10).wrapping_add((c - b'0') as u32);
+                            i += 1;
+                            c = at(f, i);
+                        }
+                        precision = (px & 0x7fff_ffff) as i64;
+                    }
+                    if c == b'l' {
+                        i -= 1;
+                    } else {
+                        done = true;
+                    }
+                }
+                _ => done = true,
+            }
+            if done {
+                break;
+            }
+            i += 1;
+            c = at(f, i);
+            if c == 0 {
+                break;
+            }
+        }
+        // `i` now indexes the conversion character `c`.
+        i += 1;
+        // (base, uppercase digits, `#` prefix, prefix size)
+        let (conv, base, upper, alt_prefix): (Conv, u64, bool, &[u8]) = match c {
+            b'd' | b'i' => (Conv::Decimal { signed: true }, 10, false, b""),
+            b'u' => (Conv::Decimal { signed: false }, 10, false, b""),
+            b'x' => (Conv::Radix, 16, false, b"0x"),
+            b'X' => (Conv::Radix, 16, true, b"0X"),
+            b'o' => (Conv::Radix, 8, false, b"0"),
+            b'p' => (Conv::Pointer, 16, true, b"0x"),
+            b'r' => (Conv::Ordinal, 10, false, b""),
+            b'f' => (Conv::Float(XType::Float), 0, false, b""),
+            b'e' => (Conv::Float(XType::Exp), 0, false, b""),
+            b'E' => (Conv::Float(XType::Exp), 0, true, b""),
+            b'g' => (Conv::Float(XType::Generic), 0, false, b""),
+            b'G' => (Conv::Float(XType::Generic), 0, true, b""),
+            b'n' => (Conv::Size, 0, false, b""),
+            b'%' => (Conv::Percent, 0, false, b""),
+            b'c' => (Conv::Char, 0, false, b""),
+            b's' | b'z' => (Conv::Str, 0, false, b""),
+            b'q' => (Conv::EscapeQ { quoted: false }, 0, false, b""),
+            b'Q' => (Conv::EscapeQ { quoted: true }, 0, false, b""),
+            b'w' => (Conv::EscapeW, 0, false, b""),
+            b'j' => (Conv::Json { quoted: false }, 0, false, b""),
+            b'J' => (Conv::Json { quoted: true }, 0, false, b""),
+            // `%T`/`%S` are internal-only, and anything else is invalid: SQLite
+            // stops formatting here, keeping what was rendered so far.
+            _ => return,
+        };
+        // The rendered field (`bufpt`/`length`), padded to `width` below.
+        let field: Vec<u8> = match conv {
+            Conv::Decimal { .. } | Conv::Radix | Conv::Pointer | Conv::Ordinal => {
+                if !matches!(conv, Conv::Decimal { .. }) {
+                    c_thousand = false;
+                }
+                let signed = matches!(conv, Conv::Decimal { signed: true } | Conv::Ordinal);
+                let (mut longvalue, prefix): (u64, u8) = if signed {
+                    let v = ap.int();
+                    if v < 0 {
+                        (v.unsigned_abs(), b'-')
+                    } else {
+                        (v as u64, flag_prefix)
+                    }
+                } else {
+                    (ap.int() as u64, 0)
+                };
+                if longvalue == 0 {
+                    flag_alternateform = false;
+                }
+                if flag_zeropad {
+                    if flag_alternateform {
+                        // Since 3.55 the `0`/`0x` prefix counts toward the width.
+                        width -= alt_prefix.len() as i64;
+                    }
+                    let adj = i64::from(prefix != 0);
+                    if precision < width - adj {
+                        precision = width - adj;
+                    }
+                }
+                if precision >= ET_BUFSIZE - 10 - ET_BUFSIZE / 3 {
+                    let mut n = precision + 10;
+                    if c_thousand {
+                        n += precision / 3;
+                    }
+                    if !acc.temp_buf(n) {
+                        return;
+                    }
+                }
+                let mut digits: Vec<u8> = Vec::new();
+                let cset: &[u8; 16] = if upper {
+                    b"0123456789ABCDEF"
+                } else {
+                    b"0123456789abcdef"
+                };
+                let ordinal = if conv == Conv::Ordinal {
+                    let mut x = (longvalue % 10) as usize;
+                    if x >= 4 || (longvalue / 10) % 10 == 1 {
+                        x = 0;
+                    }
+                    Some(&b"thstndrd"[x * 2..x * 2 + 2])
+                } else {
+                    None
+                };
+                loop {
+                    digits.push(cset[(longvalue % base) as usize]);
+                    longvalue /= base;
+                    if longvalue == 0 {
+                        break;
+                    }
+                }
+                digits.reverse();
+                if let Some(suffix) = ordinal {
+                    digits.extend_from_slice(suffix);
+                }
+                let mut length = digits.len() as i64;
+                if precision > length {
+                    let mut padded = alloc::vec![b'0'; (precision - length) as usize];
+                    padded.extend_from_slice(&digits);
+                    digits = padded;
+                    length = precision;
+                }
+                if c_thousand {
+                    let mut grouped = Vec::with_capacity(digits.len() + digits.len() / 3);
+                    for (k, &d) in digits.iter().enumerate() {
+                        if k > 0 && (length - k as i64) % 3 == 0 {
+                            grouped.push(b',');
+                        }
+                        grouped.push(d);
+                    }
+                    digits = grouped;
+                }
+                let mut field = Vec::with_capacity(digits.len() + 3);
+                if flag_alternateform {
+                    field.extend_from_slice(alt_prefix);
+                }
+                if prefix != 0 {
+                    field.push(prefix);
+                }
+                field.extend_from_slice(&digits);
+                field
+            }
+            Conv::Float(xtype) => {
+                let realvalue = ap.double();
+                if precision < 0 {
+                    precision = 6;
+                }
+                if precision > PRINTF_FLOAT_PRECISION_LIMIT {
+                    precision = PRINTF_FLOAT_PRECISION_LIMIT;
+                }
+                let mut body = crate::util::fpdecode::printf_float(
+                    realvalue,
+                    precision as i32,
+                    xtype,
+                    flag_altform2,
+                    flag_alternateform,
+                    c_thousand,
+                    flag_zeropad,
+                )
+                .into_bytes();
+                if upper {
+                    for b in body.iter_mut() {
+                        if *b == b'e' {
+                            *b = b'E';
+                        }
+                    }
+                }
+                if realvalue.is_nan() {
+                    // "NaN" / "null": plain text, space-justified only.
+                    body
+                } else if realvalue.is_infinite() && !flag_zeropad {
+                    // "-Inf", or "Inf" with any `+`/space prefix flag.
+                    if !body.starts_with(b"-") && flag_prefix != 0 {
+                        body.insert(0, flag_prefix);
+                    }
+                    body
+                } else {
+                    let neg = body.first() == Some(&b'-');
+                    if neg {
+                        body.remove(0);
+                    }
+                    let prefix = if neg {
+                        // `%#f` suppresses the minus sign of a value that
+                        // displays as zero (unless `+` is also given).
+                        let shows_zero = body.iter().all(|&b| matches!(b, b'0' | b'.' | b','));
+                        if flag_alternateform
+                            && flag_prefix == 0
+                            && xtype == XType::Float
+                            && shows_zero
+                        {
+                            0
+                        } else {
+                            b'-'
+                        }
+                    } else {
+                        flag_prefix
+                    };
+                    // The conversion renders straight into the accumulator,
+                    // which must first grow to hold the whole field.
+                    let int_digits = body
+                        .iter()
+                        .take_while(|b| b.is_ascii_digit() || **b == b',')
+                        .filter(|b| b.is_ascii_digit())
+                        .count() as i64;
+                    let is_exp = body.contains(&b'e') || body.contains(&b'E');
+                    let e2 = if is_exp { 0 } else { int_digits - 1 };
+                    let mut need = e2.max(0) + precision + width + 10;
+                    if c_thousand && e2 > 0 {
+                        need += (e2 + 2) / 3;
+                    }
+                    if !acc.reserve(need) {
+                        return;
+                    }
+                    let length = body.len() as i64 + i64::from(prefix != 0);
+                    let pad = (width - length).max(0) as usize;
+                    let mut field = Vec::with_capacity(length as usize + pad);
+                    if pad > 0 && !flag_leftjustify && !flag_zeropad {
+                        field.resize(pad, b' ');
+                    }
+                    if prefix != 0 {
+                        field.push(prefix);
+                    }
+                    if pad > 0 && !flag_leftjustify && flag_zeropad {
+                        field.resize(field.len() + pad, b'0');
+                    }
+                    field.extend_from_slice(&body);
+                    if pad > 0 && flag_leftjustify {
+                        field.resize(field.len() + pad, b' ');
+                    }
+                    acc.append(&field);
+                    continue;
+                }
+            }
+            Conv::Size => {
+                // `%n` stores nothing from SQL and consumes no argument.
+                continue;
+            }
+            Conv::Percent => b"%".to_vec(),
+            Conv::Char => {
+                let mut buf: Vec<u8> = match ap.text() {
+                    Some(t) => {
+                        let first = at(&t, 0);
+                        let mut b = alloc::vec![first];
+                        if (first & 0xc0) == 0xc0 {
+                            let mut k = 1;
+                            while b.len() < 4 && (at(&t, k) & 0xc0) == 0x80 {
+                                b.push(t[k]);
+                                k += 1;
+                            }
+                        }
+                        b
+                    }
+                    None => alloc::vec![0u8],
+                };
+                if precision > 1 {
+                    width -= precision - 1;
+                    if width > 1 && !flag_leftjustify {
+                        acc.append_char(width - 1, b' ');
+                        width = 0;
+                    }
+                    let copies = precision - 1;
+                    if !acc.reserve(buf.len() as i64 * copies) {
+                        return;
+                    }
+                    let one = buf.clone();
+                    for _ in 0..copies {
+                        acc.out.extend_from_slice(&one);
+                    }
+                }
+                // `%c` always measures its width in characters.
+                if width > 0 {
+                    width += continuation_bytes(&buf);
+                }
+                core::mem::take(&mut buf)
+            }
+            Conv::Str => {
+                let s = ap.text().unwrap_or_default();
+                let length = if precision >= 0 {
+                    if flag_altform2 {
+                        // `precision` characters (SQLITE_SKIP_UTF8 steps).
+                        let mut k = 0usize;
+                        let mut p = precision;
+                        while p > 0 && k < s.len() {
+                            p -= 1;
+                            let lead = s[k];
+                            k += 1;
+                            if lead >= 0xc0 {
+                                while k < s.len() && (s[k] & 0xc0) == 0x80 {
+                                    k += 1;
+                                }
+                            }
+                        }
+                        k
+                    } else {
+                        (precision as usize).min(s.len())
+                    }
+                } else {
+                    s.len()
+                };
+                let field = s[..length].to_vec();
+                if flag_altform2 && width > 0 {
+                    width += continuation_bytes(&field);
+                }
+                field
+            }
+            Conv::EscapeQ { .. } | Conv::EscapeW => {
+                let q = if conv == Conv::EscapeW { b'"' } else { b'\'' };
+                let is_q = conv == (Conv::EscapeQ { quoted: false });
+                let is_cap_q = conv == (Conv::EscapeQ { quoted: true });
+                let arg = ap.text();
+                let mut need_quote = 0;
+                let escarg: Vec<u8> = match arg {
+                    None => {
+                        if is_cap_q {
+                            b"NULL".to_vec()
+                        } else {
+                            b"(NULL)".to_vec()
+                        }
+                    }
+                    Some(t) => {
+                        if is_cap_q {
+                            need_quote = 1;
+                        }
+                        t
+                    }
+                };
+                if conv == Conv::EscapeW {
+                    flag_alternateform = false;
+                }
+                // The precision is the number of input bytes (characters
+                // under `!`) to consume.
+                let mut k = precision;
+                let mut n: i64 = 0;
+                let mut ii = 0usize;
+                while k != 0 && ii < escarg.len() {
+                    let ch = escarg[ii];
+                    if ch == q {
+                        n += 1;
+                    }
+                    if flag_altform2 && (ch & 0xc0) == 0xc0 {
+                        while (at(&escarg, ii + 1) & 0xc0) == 0x80 {
+                            ii += 1;
+                        }
+                    }
+                    ii += 1;
+                    k -= 1;
+                }
+                let consumed = ii.min(escarg.len());
+                if flag_alternateform {
+                    // `%#q`: unistr()-style backslash escapes for control
+                    // characters and backslash; `%#Q` only if a control
+                    // character is present (then wrapped in `unistr('...')`).
+                    let src = &escarg[..consumed];
+                    let n_back = src.iter().filter(|&&b| b == b'\\').count() as i64;
+                    let n_ctrl = src.iter().filter(|&&b| b <= 0x1f).count() as i64;
+                    if n_ctrl != 0 || is_q {
+                        n += n_back + 5 * n_ctrl;
+                        if is_cap_q {
+                            n += 10;
+                            need_quote = 2;
+                        }
+                    } else {
+                        flag_alternateform = false;
+                    }
+                }
+                n += consumed as i64 + 3;
+                if n > ET_BUFSIZE && !acc.temp_buf(n) {
+                    return;
+                }
+                let mut b: Vec<u8> = Vec::with_capacity(n as usize);
+                if need_quote == 2 {
+                    b.extend_from_slice(b"unistr('");
+                } else if need_quote == 1 {
+                    b.push(b'\'');
+                }
+                for &ch in &escarg[..consumed] {
+                    if flag_alternateform {
+                        if ch == q {
+                            b.push(ch);
+                            b.push(ch);
+                        } else if ch == b'\\' {
+                            b.extend_from_slice(b"\\\\");
+                        } else if ch <= 0x1f {
+                            b.extend_from_slice(b"\\u00");
+                            b.push(if ch >= 0x10 { b'1' } else { b'0' });
+                            b.push(b"0123456789abcdef"[(ch & 0xf) as usize]);
+                        } else {
+                            b.push(ch);
+                        }
+                    } else {
+                        b.push(ch);
+                        if ch == q {
+                            b.push(ch);
+                        }
+                    }
+                }
+                if need_quote != 0 {
+                    b.push(b'\'');
+                    if need_quote == 2 {
+                        b.push(b')');
+                    }
+                }
+                if flag_altform2 && width > 0 {
+                    width += continuation_bytes(&b);
+                }
+                b
+            }
+            Conv::Json { quoted } => {
+                // `%j`/`%J`: the argument as a JSON string literal (without /
+                // with the surrounding quotes; `%J` of NULL is `null`).
+                let i_start = acc.out.len();
+                let mut j: Vec<u8> = Vec::new();
+                match ap.text() {
+                    None => {
+                        if quoted {
+                            j.extend_from_slice(b"null");
+                        }
+                    }
+                    Some(esc) => {
+                        if quoted {
+                            j.push(b'"');
+                        }
+                        let mut px: i64 = precision;
+                        if px < 0 {
+                            px = 0x7fff_ffff;
+                        } else if flag_altform2 {
+                            // Convert the precision from code points to bytes.
+                            let mut k: i64 = 0;
+                            while k < px && at(&esc, k as usize) != 0 {
+                                if (esc[k as usize] & 0xc0) == 0x80 {
+                                    px += 1;
+                                }
+                                k += 1;
+                            }
+                            if k == px {
+                                while (at(&esc, px as usize) & 0xc0) == 0x80 {
+                                    px += 1;
+                                }
+                            }
+                        }
+                        let end = (px.min(esc.len() as i64)) as usize;
+                        for &ch in &esc[..end] {
+                            if ch <= 0x1f || ch == b'"' || ch == b'\\' {
+                                j.push(b'\\');
+                                if ch > 0x1f {
+                                    j.push(ch);
+                                } else if ((1u32 << ch) & 0x3700) != 0 {
+                                    j.push(b"btn?fr"[(ch - 8) as usize]);
+                                } else {
+                                    j.extend_from_slice(b"u00");
+                                    j.push(b"0123456789abcdef"[(ch >> 4) as usize]);
+                                    j.push(b"0123456789abcdef"[(ch & 0xf) as usize]);
+                                }
+                            } else {
+                                j.push(ch);
+                            }
+                        }
+                        if quoted {
+                            j.push(b'"');
+                        }
+                    }
+                }
+                acc.append(&j);
+                if width > 0 && !acc.too_big {
+                    let n = (acc.out.len() - i_start) as i64;
+                    let mut len = n;
+                    if flag_altform2 && n > 0 {
+                        len -= continuation_bytes(&acc.out[i_start..]);
+                    }
+                    if width > len {
+                        let sp = width - len;
+                        acc.append_char(sp, b' ');
+                        if !flag_leftjustify && n > 0 && !acc.too_big {
+                            acc.out[i_start..].rotate_right(sp as usize);
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+        // Pad the field to `width` bytes.
+        let pad = width - field.len() as i64;
+        if pad > 0 {
+            if !flag_leftjustify {
+                acc.append_char(pad, b' ');
+            }
+            acc.append(&field);
+            if flag_leftjustify {
+                acc.append_char(pad, b' ');
+            }
+        } else {
+            acc.append(&field);
         }
     }
-    let mut s = digits;
-    if n < 0 {
-        s.insert(0, '-');
-    } else if plus {
-        s.insert(0, '+');
-    } else if space {
-        s.insert(0, ' ');
-    }
-    s
-}
-
-/// Format an unsigned integer for `%u`/`%x`/`%X`/`%o`: minimum-digit precision
-/// and, with `#`, the alternate-form prefix (`0x`/`0X` for hex, leading `0` for
-/// octal — never on a zero value).
-fn int_unsigned(n: u64, base: u32, upper: bool, prec: Option<usize>, alt: bool) -> String {
-    let mut digits = match base {
-        16 if upper => alloc::format!("{n:X}"),
-        16 => alloc::format!("{n:x}"),
-        8 => alloc::format!("{n:o}"),
-        _ => alloc::format!("{n}"),
-    };
-    if let Some(p) = prec {
-        while digits.len() < p {
-            digits.insert(0, '0');
-        }
-    }
-    if alt && n != 0 {
-        match base {
-            16 if upper => digits.insert_str(0, "0X"),
-            16 => digits.insert_str(0, "0x"),
-            // SQLite's octal `#` always prepends a single `0` (e.g. `%#.5o` of 8
-            // is `000010`), regardless of any precision zero-padding.
-            8 => digits.insert(0, '0'),
-            _ => {}
-        }
-    }
-    digits
-}
-
-/// Prepend the `+`/space sign flag to a formatted non-negative number (a leading
-/// `-` is already present for negatives).
-fn with_sign(mut s: String, plus: bool, space: bool) -> String {
-    if !s.starts_with('-') {
-        if plus {
-            s.insert(0, '+');
-        } else if space {
-            s.insert(0, ' ');
-        }
-    }
-    s
 }
 
 #[cfg(test)]

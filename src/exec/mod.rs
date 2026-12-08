@@ -21,6 +21,7 @@ mod integrity;
 mod join_seek;
 pub mod json;
 mod live_seek;
+mod rename_join_check;
 mod stat4;
 pub mod vdbe;
 mod window;
@@ -1403,6 +1404,11 @@ impl Connection {
         let sql::ast::ResultColumn::Expr { expr, .. } = &sel2.columns[0] else {
             return None;
         };
+        // An explicit `COLLATE` on the candidate can decide the comparison's
+        // collation (`sqlite3BinaryCompareCollSeq`), which an IN list ignores.
+        if matches!(expr, Expr::Collate { .. }) {
+            return None;
+        }
         // A bare-column candidate must carry its column's affinity into the
         // comparison; resolve the single output column's origin affinity (bail
         // only when the origin is unresolvable). The candidate column's COLLATION
@@ -5655,19 +5661,48 @@ impl Connection {
     fn pragma_integrity_check(&self, p: &Pragma) -> Result<QueryResult> {
         use crate::schema::ObjectType;
         let single = |v: Value| QueryResult {
-            columns: alloc::vec![String::from("integrity_check")],
+            columns: alloc::vec![String::from(
+                if p.name.eq_ignore_ascii_case("quick_check") {
+                    "quick_check"
+                } else {
+                    "integrity_check"
+                }
+            )],
             rows: alloc::vec![alloc::vec![v]],
         };
         // `PRAGMA integrity_check(N)` caps the report at N messages; a
         // non-positive or non-integer argument keeps sqlite's default of 100.
         let mut max_err: usize = 100;
-        if let Some(e) = &p.value
-            && let Ok(v) = eval::eval(e, &EvalCtx::rowless(&Params::default()))
-            && let Value::Integer(n) = v
-            && n > 0
-        {
-            max_err = n as usize;
+        // A non-integer argument names the one table to check
+        // (`sqlite3LocateTable`: an unknown name is an error).
+        let mut only_table: Option<String> = None;
+        if let Some(e) = &p.value {
+            let as_name = match e {
+                Expr::Column {
+                    table: None,
+                    column,
+                    ..
+                } => Some(column.clone()),
+                Expr::Literal(Literal::Str(s)) if s.trim().parse::<i32>().is_err() => {
+                    Some(s.clone())
+                }
+                _ => None,
+            };
+            if let Some(name) = as_name {
+                let Some(o) = self.schema.objects().iter().find(|o| {
+                    o.obj_type == ObjectType::Table && o.name.eq_ignore_ascii_case(&name)
+                }) else {
+                    return Err(Error::Error(alloc::format!("no such table: {name}")));
+                };
+                only_table = Some(o.name.clone());
+            } else if let Ok(v) = eval::eval(e, &EvalCtx::rowless(&Params::default()))
+                && let Value::Integer(n) = v
+                && n > 0
+            {
+                max_err = n as usize;
+            }
         }
+        let is_quick = p.name.eq_ignore_ascii_case("quick_check");
         let tables: Vec<String> = self
             .schema
             .objects()
@@ -5684,6 +5719,7 @@ impl Connection {
                     )
             })
             .map(|o| o.name.clone())
+            .filter(|n| only_table.as_ref().is_none_or(|t| t == n))
             .collect();
 
         let mut problems = Vec::new();
@@ -5696,7 +5732,22 @@ impl Connection {
         // shared reference bitmap, then sweep for pages never reached. This is
         // what catches cross-tree damage: a page claimed by two trees, a live
         // page also on the freelist, or an orphaned (leaked) page.
-        if src.page_count() > 0 {
+        if let Some(t) = &only_table {
+            // A single-table check walks only that table's b-trees (no freelist
+            // or orphan-page accounting, as with SQLite's partial `aRoot`).
+            if src.page_count() > 0 {
+                let mut acct = integrity::PageAccounting::new(src, max_err);
+                for o in self.schema.objects() {
+                    if o.rootpage > 0
+                        && (o.name.eq_ignore_ascii_case(t)
+                            || (o.obj_type == ObjectType::Index
+                                && o.tbl_name.eq_ignore_ascii_case(t)))
+                    {
+                        acct.check_tree(o.rootpage, &o.name, &mut problems);
+                    }
+                }
+            }
+        } else if src.page_count() > 0 {
             let mut acct = integrity::PageAccounting::new(src, max_err);
             let mut roots: Vec<(u32, String)> = alloc::vec![(1, String::from("sqlite_schema"))];
             for o in self.schema.objects() {
@@ -5712,8 +5763,26 @@ impl Connection {
             acct.check_never_used(&mut problems);
         }
 
+        // SQLite reports every *non-partial* index count mismatch first (one
+        // pass over all tables), then per table the row-level findings and its
+        // partial-index counts. Tables are visited in `tblHash` order, which for
+        // a small schema (fewer than 10 tables, counting sqlite_schema) is the
+        // reverse of load order.
+        let mut tables = tables;
+        let n_hashed = self
+            .schema
+            .objects()
+            .iter()
+            .filter(|o| o.obj_type == ObjectType::Table)
+            .count()
+            + 1;
+        if n_hashed < 10 {
+            tables.reverse();
+        }
+        let mut count_problems: Vec<String> = Vec::new();
+        let mut row_problems: Vec<String> = Vec::new();
         for table in &tables {
-            if problems.len() >= max_err {
+            if problems.len() + count_problems.len() + row_problems.len() >= max_err {
                 break;
             }
             let meta = self.table_meta(table, None)?;
@@ -5732,8 +5801,41 @@ impl Connection {
                 Ok(rows) => rows,
                 Err(_) => continue,
             };
+            // 3.55: a WITHOUT ROWID table's rows must be in strictly ascending
+            // PRIMARY KEY order (checked by quick_check too).
+            if meta.without_rowid && meta.pk_len > 0 {
+                for w in rows.windows(2) {
+                    let mut ord = core::cmp::Ordering::Equal;
+                    for k in 0..meta.pk_len {
+                        let col = meta.storage_order[k];
+                        let o = crate::value::cmp_values_coll(
+                            &w[0][col],
+                            &w[1][col],
+                            meta.columns[col].collation,
+                        );
+                        let o = if meta.pk_descending.get(k) == Some(&true) {
+                            o.reverse()
+                        } else {
+                            o
+                        };
+                        if o != core::cmp::Ordering::Equal {
+                            ord = o;
+                            break;
+                        }
+                    }
+                    if ord != core::cmp::Ordering::Less {
+                        row_problems
+                            .push(alloc::format!("row not in PRIMARY KEY order for {}", table));
+                    }
+                }
+            }
             let no_params = Params::default();
             for idx in self.indexes_of(table)? {
+                // quick_check skips the partial-index entry counts (they need the
+                // per-row predicate evaluation it omits).
+                if is_quick && idx.partial.is_some() {
+                    continue;
+                }
                 let expected = rows
                     .iter()
                     .filter_map(|r| self.row_in_index(&idx, &meta, r, None, &no_params).ok())
@@ -5755,10 +5857,17 @@ impl Connection {
                     }
                 }
                 if !unreadable && got != expected {
-                    problems.push(alloc::format!("wrong # of entries in index {}", idx.name));
+                    let msg = alloc::format!("wrong # of entries in index {}", idx.name);
+                    if idx.partial.is_some() {
+                        row_problems.push(msg);
+                    } else {
+                        count_problems.push(msg);
+                    }
                 }
             }
         }
+        problems.extend(count_problems);
+        problems.extend(row_problems);
 
         // FTS5 self-content tables: verify the inverted index still matches the
         // documents in `%_content` (sqlite's `xIntegrity` → "malformed inverted
@@ -5774,7 +5883,11 @@ impl Connection {
             Ok(single(Value::Text("ok".into())))
         } else {
             Ok(QueryResult {
-                columns: alloc::vec![String::from("integrity_check")],
+                columns: alloc::vec![String::from(if is_quick {
+                    "quick_check"
+                } else {
+                    "integrity_check"
+                })],
                 rows: problems
                     .into_iter()
                     .map(|p| alloc::vec![Value::Text(p.into())])
@@ -16243,6 +16356,9 @@ impl Connection {
         // rolls back with `error in view … after rename: …` if any no longer
         // resolves (ROADMAP A-alter-2). Snapshot the staged schema first.
         let rename_col = matches!(&a.action, AlterAction::RenameColumn { .. });
+        if let AlterAction::RenameColumn { old, new, .. } = &a.action {
+            self.rename_column_prechecks(&a.table, &ct, old, new)?;
+        }
         if rename_col {
             self.backend.writer()?.savepoint(ALTER_SAVEPOINT);
         }
@@ -16280,6 +16396,10 @@ impl Connection {
                         }
                         _ => {}
                     }
+                }
+                // 3.55: a rowid table can't gain a column named rowid/oid/_rowid_.
+                if !ct.without_rowid && rename_join_check::is_rowid_name(&cd.name) {
+                    return Err(Error::Error(format!("cannot add rowid alias: {}", cd.name)));
                 }
                 let not_null = cd
                     .constraints
@@ -16898,6 +17018,10 @@ impl Connection {
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| Error::Error(format!("no such column: \"{name}\"")))?;
+        // 3.55: a rowid table's rowid alias names can't be dropped.
+        if !ct.without_rowid && rename_join_check::is_rowid_name(name) {
+            return Err(Error::Error(format!("cannot drop rowid alias: {name}")));
+        }
         // SQLite refuses in a fixed order with specific messages. A column-level
         // PRIMARY KEY/UNIQUE (and an INTEGER PRIMARY KEY, or any column named by a
         // table-level PRIMARY KEY) is rejected outright; everything else is
@@ -20160,6 +20284,19 @@ impl Connection {
             }
             None => sel,
         };
+        // SQLite's `exprAnalyze` replaces a WHERE term `X OR <false>` / `<false> OR
+        // X` by `X` (and `X OR <true>` by `<true>`) before planning
+        // (`sqlite3ExprSimplifiedAndOr`), so `a=1 OR FALSE` still seeks.
+        let simplified;
+        let sel = match sel.where_clause.as_ref().and_then(simplify_where_or_terms) {
+            Some(w) => {
+                let mut c = sel.clone();
+                c.where_clause = Some(w);
+                simplified = c;
+                &simplified
+            }
+            None => sel,
+        };
         // A positional `GROUP BY` / `ORDER BY` term out of range is a prepare-time
         // error in SQLite — reported the same for `EXPLAIN QUERY PLAN` as for the
         // executed statement. `run_core` runs this check (after wildcard expansion);
@@ -20205,6 +20342,23 @@ impl Connection {
         // model, so decline when one is present (a bare `LIMIT`/`OFFSET` keeps the
         // plain tree, so it is allowed).
         if !real_compound.is_empty() {
+            // SQLite 3.55 `multiSelect`: a compound with any UNION / INTERSECT /
+            // EXCEPT operator and no ORDER BY always runs by merge, with an
+            // invented `ORDER BY 1` (extended to every column by the merge) —
+            // except a `UNION … LIMIT 1` (no OFFSET) preceded only by UNIONs and
+            // then UNION ALLs, which runs every arm as `UNION ALL`.
+            let ops: Vec<CompoundOp> = real_compound.iter().map(|(op, _)| *op).collect();
+            let has_dedup = ops.iter().any(|op| !matches!(op, CompoundOp::UnionAll));
+            let limit_one = compound_union_limit_one(sel, &ops);
+            if sel.order_by.is_empty() && has_dedup && !limit_one {
+                let mut synth = sel.clone();
+                synth.order_by = alloc::vec![OrderTerm {
+                    expr: Expr::Literal(Literal::Integer(1)),
+                    descending: false,
+                    nulls_first: None,
+                }];
+                return self.eqp_select(&synth, parent, next_id, out, params);
+            }
             if !sel.order_by.is_empty() {
                 // A trailing `ORDER BY` on the whole compound switches SQLite to a
                 // `MERGE (<OP>)` plan: each arm is rendered with the `ORDER BY`
@@ -20230,7 +20384,15 @@ impl Connection {
                     if sel.columns.iter().any(|c| {
                         matches!(c, ResultColumn::Wildcard | ResultColumn::TableWildcard(_))
                     }) {
-                        0
+                        // Resolve the wildcard's width by preparing the head arm.
+                        let mut probe = sel.clone();
+                        probe.compound.truncate(value_arm_count);
+                        probe.order_by = Vec::new();
+                        probe.limit = Some(Expr::Literal(Literal::Integer(0)));
+                        probe.offset = None;
+                        self.run_select(&probe, params)
+                            .map(|r| r.columns.len())
+                            .unwrap_or(0)
                     } else {
                         sel.columns.len()
                     };
@@ -20294,8 +20456,14 @@ impl Connection {
                         }
                     }
                 }
-                let no_values = sel.values_rows == 0
-                    && real_compound.iter().all(|(_, arm)| arm.values_rows == 0);
+                // A leading multi-row `VALUES` clause is a merge arm of its own
+                // (a folded `SCAN N-ROW VALUES CLAUSE` plus its sort); single-row
+                // `VALUES` arms are plain constant rows.
+                let no_values = (sel.values_rows <= 1 || values_renderable)
+                    && real_compound.iter().all(|(_, arm)| {
+                        arm.values_rows <= 1
+                            || !values_clause_has_subquery(arm, arm.values_rows - 1)
+                    });
                 if resolvable && no_values {
                     // A trailing `ORDER BY` turns the compound into a `MERGE` plan: each
                     // arm streams pre-sorted and the merge key is the explicit `ORDER BY`
@@ -20314,7 +20482,10 @@ impl Connection {
                     });
                     let full_order: Vec<OrderTerm> =
                         pos_order.iter().cloned().chain(uncovered).collect();
-                    let is_dedup = |op: &CompoundOp| !matches!(op, CompoundOp::UnionAll);
+                    // 3.55 `multiSelectByMerge` extends the ORDER BY to every
+                    // column whenever any operator in the chain de-duplicates, so
+                    // the collation of every column reaches each sub-compound.
+                    let is_dedup = |_: &CompoundOp| has_dedup;
                     let order_for = |full: bool| -> Vec<OrderTerm> {
                         if full {
                             full_order.clone()
@@ -20327,7 +20498,7 @@ impl Connection {
                     // shared `WITH` clause.
                     let mut arms: Vec<Select> = Vec::with_capacity(real_compound.len() + 1);
                     let mut first = sel.clone();
-                    first.compound = Vec::new();
+                    first.compound.truncate(value_arm_count);
                     first.order_by = order_for(real_compound.iter().any(|(op, _)| is_dedup(op)));
                     first.limit = None;
                     first.offset = None;
@@ -20340,7 +20511,8 @@ impl Connection {
                         if arm.ctes.is_empty() {
                             arm.ctes = sel.ctes.clone();
                         }
-                        arm.compound = Vec::new();
+                        // Keep only a multi-row VALUES arm's own extra rows.
+                        arm.compound.truncate(arm.values_rows.saturating_sub(1));
                         arm.order_by = order_for(arm_full);
                         arm.limit = None;
                         arm.offset = None;
@@ -20378,6 +20550,7 @@ impl Connection {
             }
             for (op, arm) in real_compound {
                 let detail = match op {
+                    CompoundOp::Union if limit_one => "UNION ALL",
                     CompoundOp::Union => "UNION USING TEMP B-TREE",
                     CompoundOp::UnionAll => "UNION ALL",
                     CompoundOp::Intersect => "INTERSECT USING TEMP B-TREE",
@@ -20406,6 +20579,12 @@ impl Connection {
                 ));
             }
             push_values_node(next_id, out, parent);
+            // A merge arm's pushed-in ORDER BY sorts the folded rows.
+            if !sel.order_by.is_empty() {
+                let id = *next_id;
+                *next_id += 1;
+                out.push((id, parent, String::from("USE TEMP B-TREE FOR ORDER BY")));
+            }
             return Ok(());
         }
         let Some(from) = &sel.from else {
@@ -20760,7 +20939,17 @@ impl Connection {
                     ResultColumn::Wildcard | ResultColumn::TableWildcard(_) => false,
                 })
                 && !sel.where_clause.as_ref().is_some_and(expr_has_subquery);
-            if let (Some(label), true, true) = (co_label, body_is_const_row, outer_adds_no_nodes) {
+            // A plain outer `ORDER BY` over a constant-row co-routine still sorts
+            // (one trailing temp b-tree) — e.g. a merge arm `SELECT * FROM c`
+            // with the compound's ORDER BY pushed in.
+            let outer_sort_only = !outer_adds_no_nodes
+                && sel.where_clause.is_none()
+                && self.eqp_materialized_outer_render(sel) == Some(("SCAN", Some("ORDER BY")));
+            if let (Some(label), true, true) = (
+                co_label,
+                body_is_const_row,
+                outer_adds_no_nodes || outer_sort_only,
+            ) {
                 let co_id = *next_id;
                 *next_id += 1;
                 out.push((co_id, parent, alloc::format!("CO-ROUTINE {label}")));
@@ -20770,6 +20959,11 @@ impl Connection {
                 let scan_id = *next_id;
                 *next_id += 1;
                 out.push((scan_id, parent, alloc::format!("SCAN {label}")));
+                if outer_sort_only {
+                    let tid = *next_id;
+                    *next_id += 1;
+                    out.push((tid, parent, String::from("USE TEMP B-TREE FOR ORDER BY")));
+                }
                 return Ok(());
             }
             // A *flattenable* body: SQLite merges the subquery into the outer
@@ -21064,9 +21258,70 @@ impl Connection {
                     // The body's `COMPOUND QUERY` subtree renders as the
                     // co-routine node's child via the normal compound path.
                     self.eqp_select(sub, co_id, next_id, out, params)?;
+                    // 3.55: an outer DISTINCT over a leading run of the merge-run
+                    // body's (already ordered, de-duplicated) columns is satisfied
+                    // by that order, and SQLite renders no outer scan at all.
+                    let ops: Vec<CompoundOp> = real.iter().map(|(op, _)| *op).collect();
+                    let cte_cols = sel
+                        .ctes
+                        .iter()
+                        .find(|c| from_cte && c.name.eq_ignore_ascii_case(name))
+                        .map(|c| c.columns.as_slice())
+                        .filter(|c| !c.is_empty());
+                    if trailing == Some("DISTINCT") && !compound_union_limit_one(sub, &ops) {
+                        let mut probe = sel.clone();
+                        probe.order_by = match sel.columns.as_slice() {
+                            [ResultColumn::Wildcard] => alloc::vec![OrderTerm {
+                                expr: Expr::Literal(Literal::Integer(1)),
+                                descending: false,
+                                nulls_first: None,
+                            }],
+                            cols => cols
+                                .iter()
+                                .map(|c| match c {
+                                    ResultColumn::Expr {
+                                        expr, alias: None, ..
+                                    } => Some(OrderTerm {
+                                        expr: expr.clone(),
+                                        descending: false,
+                                        nulls_first: None,
+                                    }),
+                                    _ => None,
+                                })
+                                .collect::<Option<Vec<_>>>()
+                                .unwrap_or_default(),
+                        };
+                        if outer_order_is_body_prefix(&probe, sub, name, cte_cols) {
+                            return Ok(());
+                        }
+                    }
                     let scan_id = *next_id;
                     *next_id += 1;
                     out.push((scan_id, parent, alloc::format!("{outer_kw} {name}")));
+                    // 3.55 runs such a body by merge with an invented `ORDER BY`
+                    // over every column, so an outer ORDER BY on a leading run of
+                    // its columns (ascending) needs no extra sort.
+                    let trailing = trailing.filter(|lbl| {
+                        let as_order = match *lbl {
+                            "ORDER BY" => sel.clone(),
+                            "GROUP BY" => {
+                                let mut g = sel.clone();
+                                g.order_by = sel
+                                    .group_by
+                                    .iter()
+                                    .map(|e| OrderTerm {
+                                        expr: e.clone(),
+                                        descending: false,
+                                        nulls_first: None,
+                                    })
+                                    .collect();
+                                g
+                            }
+                            _ => return true,
+                        };
+                        compound_union_limit_one(sub, &ops)
+                            || !outer_order_is_body_prefix(&as_order, sub, name, cte_cols)
+                    });
                     if let Some(lbl) = trailing {
                         let tid = *next_id;
                         *next_id += 1;
@@ -21299,14 +21554,26 @@ impl Connection {
                 else if let Some((name, _, _)) = self.covering_scan(sel, &meta, params) {
                     alloc::format!("SCAN {label} USING COVERING INDEX {name}")
                 } else {
-                    self.eqp_access(
+                    let d = self.eqp_access(
                         &label,
                         &from.first.name,
                         &meta,
                         sel.where_clause.as_ref(),
                         Some(sel),
                         params,
-                    )?
+                    )?;
+                    // 3.55 `whereLoopAddBtree`: `NOT INDEXED` on a WITHOUT ROWID
+                    // table keeps only its primary key, so a secondary-index seek
+                    // becomes a full scan.
+                    if meta.without_rowid
+                        && matches!(from.first.index_hint, Some(IndexHint::NotIndexed))
+                        && d.starts_with(&alloc::format!("SEARCH {label} USING "))
+                        && !d.contains(" USING PRIMARY KEY")
+                    {
+                        alloc::format!("SCAN {label}")
+                    } else {
+                        d
+                    }
                 }
             } else if self.two_table_rowid_inner_swap(from).is_some() {
                 // Cost-based two-table rowid-inner swap (in lockstep with the
@@ -21488,9 +21755,14 @@ impl Connection {
                 *next_id += 1;
                 out.push((list_id, parent, String::from("LIST SUBQUERY 1")));
                 self.eqp_select(body, list_id, next_id, out, params)?;
-                let bloom_id = *next_id;
-                *next_id += 1;
-                out.push((bloom_id, list_id, String::from("CREATE BLOOM FILTER")));
+                // 3.55 `sqlite3FindInIndex`: only a membership test
+                // (`IN_INDEX_MEMBERSHIP`) gets a Bloom filter; an IN that drives
+                // the seek loop (`IN_INDEX_LOOP`) does not.
+                if nonseek_case {
+                    let bloom_id = *next_id;
+                    *next_id += 1;
+                    out.push((bloom_id, list_id, String::from("CREATE BLOOM FILTER")));
+                }
             }
         }
         // Cost-based two-table rowid-inner swap (in lockstep with the executor):
@@ -21983,12 +22255,13 @@ impl Connection {
     /// column is a plain column that is indexed: a secondary index leading with
     /// the column renders `USING INDEX <name> FOR IN-OPERATOR`; the rowid /
     /// INTEGER PRIMARY KEY renders `USING ROWID SEARCH ON TABLE <table> FOR
-    /// IN-OPERATOR`. Any `WHERE`/`GROUP BY`/`HAVING`/`DISTINCT`/`LIMIT`/`OFFSET`,
-    /// a join, a compound/CTE, an expression projection, or an unindexed column
-    /// disqualifies it (→ `None`, so the caller keeps the `LIST SUBQUERY` form).
+    /// IN-OPERATOR`. Any `WHERE`/`GROUP BY`/`HAVING`/`LIMIT`/`OFFSET`, a join, a
+    /// compound/CTE, an expression projection, or an unindexed column disqualifies
+    /// it (→ `None`, so the caller keeps the `LIST SUBQUERY` form). A `DISTINCT`
+    /// is irrelevant to set membership and, since 3.55 (`isCandidateForInOpt`),
+    /// no longer disqualifies.
     fn in_operator_index_node(&self, body: &Select) -> Option<String> {
-        if body.distinct
-            || body.where_clause.is_some()
+        if body.where_clause.is_some()
             || !body.group_by.is_empty()
             || body.having.is_some()
             || body.limit.is_some()
@@ -24902,8 +25175,8 @@ impl Connection {
     /// The returned `bool` is `suppress_order_by`: `true` iff the query's `ORDER
     /// BY` key list is *exactly* the grouping key list and the grouping b-tree
     /// already delivers that order. `GROUP BY` can be walked either direction (any
-    /// per-column ASC/DESC); a `DISTINCT` b-tree is ascending-only (all terms must
-    /// be ASC). Either way the default NULL ordering must be in force (no explicit
+    /// per-column ASC/DESC), and since 3.55 so
+    /// can a `DISTINCT` b-tree. Either way the default NULL ordering must be in force (no explicit
     /// `NULLS`). When the `ORDER BY` contains a term we cannot resolve to a plain
     /// column of this table (positional, alias, expression, `COLLATE`), we return
     /// `None` entirely — declining the whole node — rather than risk a plan that
@@ -24989,8 +25262,8 @@ impl Connection {
         // node — exactly when every term names a grouping key column (directly, by
         // 1-based position, or through an output alias), the resolved term list equals
         // the key list, and each term's sort options are compatible: a GROUP BY b-tree
-        // can be walked to honor any per-column ASC/DESC (even mixed), while a DISTINCT
-        // b-tree is ascending-only; either way the NULL placement must be the default
+        // can be walked to honor any per-column ASC/DESC (even mixed), and (3.55) so
+        // can a DISTINCT b-tree; either way the NULL placement must be the default
         // for that term's direction (ASC ⇒ NULLS FIRST, DESC ⇒ NULLS LAST). Any
         // deviation simply leaves the ORDER BY node in place — it never declines the
         // grouping node.
@@ -25046,7 +25319,7 @@ impl Connection {
             let mut ok = true;
             for term in &sel.order_by {
                 let nulls_default = redundant_nulls(term);
-                if !nulls_default || (kind == "DISTINCT" && term.descending) {
+                if !nulls_default {
                     ok = false;
                     break;
                 }
@@ -28301,13 +28574,15 @@ impl Connection {
         // expose it to `rank`/`bm25()`/`highlight()` during projection and ORDER BY.
         // The guard restores any outer query's context (and clears it for a
         // non-FTS5 query) when this scope ends.
+        // (The context is built *before* borrowing the cell: building it may run
+        // nested queries that consult `fts5_rank` themselves.)
         #[cfg(feature = "fts5")]
-        let _fts5_rank_guard = Fts5RankGuard {
-            conn: self,
-            prev: core::mem::replace(
-                &mut *self.fts5_rank.borrow_mut(),
-                self.fts5_query_ctx(sel, &columns, &input_rows, params),
-            ),
+        let _fts5_rank_guard = {
+            let ctx = self.fts5_query_ctx(sel, &columns, &input_rows, params);
+            Fts5RankGuard {
+                conn: self,
+                prev: core::mem::replace(&mut *self.fts5_rank.borrow_mut(), ctx),
+            }
         };
 
         // SQLite lets WHERE/GROUP BY/HAVING reference a SELECT-list alias, with a
@@ -31170,7 +31445,7 @@ impl Connection {
                 if lname == "json_tree" {
                     // The root row carries the path's final component as its key and
                     // its parent path in the `path` column.
-                    let (parent_path, key) = split_json_path(&root, &root_path, base_id as i64);
+                    let (parent_path, key) = split_json_path(&root, &root_path, base_off as i64);
                     json_tree_walk(
                         target,
                         key,
@@ -35390,12 +35665,6 @@ impl Connection {
 
                 let mut payload = 0i64;
                 let mut mx = 0i64;
-                // SQLite's dbstat reports an overflow page's `pgoffset` as the
-                // offset of the *previously visited* page (the owning leaf for a
-                // chain's first page, the prior chain page after) — an off-by-one
-                // in its statSizeAndOffset. `prev_pgno` reproduces that lag; it
-                // starts at the leaf and carries across this page's cells.
-                let mut prev_pgno = pgno;
                 // Sum local payload and emit overflow-page rows.
                 for i in 0..ncell {
                     let pl = match bp.page_type() {
@@ -35433,14 +35702,15 @@ impl Connection {
                                 Value::Integer(opayload),
                                 Value::Integer(ounused),
                                 Value::Integer(0),
-                                Value::Integer((prev_pgno as i64 - 1) * page_size),
+                                // Its own offset (3.55 fixed the earlier
+                                // report-the-previous-page lag).
+                                Value::Integer((ovfl as i64 - 1) * page_size),
                                 Value::Integer(page_size),
                             ],
                             rowid: None,
                         });
                         remaining = remaining.saturating_sub(cap);
                         iovfl += 1;
-                        prev_pgno = ovfl;
                         ovfl = next;
                     }
                 }
@@ -36755,6 +37025,41 @@ impl Connection {
             return self.fts5_rank_command(ins, rows, params);
         }
         let no_local = crate::vtab::fts5_no_local_content(arg_refs);
+        // 3.55 `sqlite3Fts5ConfigSetValue`: enabling secure-delete on a
+        // `contentless_delete=1` table is an error.
+        if first == "secure-delete" && ins.columns.len() == 2 {
+            let contentless_delete = arg_refs.iter().any(|a| {
+                a.split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("contentless_delete")
+                        && v.trim().trim_matches(|c| c == '\'' || c == '"').trim() == "1"
+                })
+            });
+            for row in rows {
+                let ctx = EvalCtx::rowless(params).with_subqueries(self);
+                let v = match row.get(1) {
+                    Some(e) => eval::eval(e, &ctx)?,
+                    None => Value::Null,
+                };
+                let n = match &v {
+                    Value::Integer(n) => Some(*n as i32),
+                    Value::Text(t) => t.trim().parse::<i64>().ok().map(|n| n as i32),
+                    _ => None,
+                };
+                match n {
+                    // A non-integer or negative value is a bad config key.
+                    None => return Err(Error::Error(String::from("SQL logic error"))),
+                    Some(n) if n < 0 => {
+                        return Err(Error::Error(String::from("SQL logic error")));
+                    }
+                    Some(n) if n > 0 && contentless_delete => {
+                        return Err(Error::Error(String::from(
+                            "'secure-delete' may not be used with a contentless_delete=1 table",
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
         match first.as_str() {
             // Segment-tuning config values (`t(t, rank)` form) and the flush/merge
             // maintenance commands have no effect on graphite's index: every write
@@ -39582,12 +39887,10 @@ impl Connection {
             for &i in group {
                 let ctx = rows[i].ctx(columns, params).with_subqueries(self);
                 let v = eval::eval(&args[0], &ctx)?;
-                // Each row contributes a bounding box (the polygon's, or an
-                // all-zero box for the SQLite "rc OK but no polygon" case);
-                // `Skip` rows leave the accumulator untouched, matching sqlite.
+                // Each valid polygon contributes its bounding box; `Skip` rows
+                // leave the accumulator untouched, matching sqlite.
                 let (mnx, mxx, mny, mxy) = match crate::geopoly::bbox_step(&v) {
                     crate::geopoly::BBoxStep::Poly(p) => p.bbox_coords(),
-                    crate::geopoly::BBoxStep::ZeroBox => (0.0, 0.0, 0.0, 0.0),
                     crate::geopoly::BBoxStep::Skip => continue,
                 };
                 acc = Some(match acc {
@@ -42214,6 +42517,145 @@ fn all_qualifiers_match(e: &Expr, bind: Option<&str>) -> bool {
 /// projection / predicate may only reference columns the source actually outputs
 /// — otherwise SQLite raises `no such column`, so the caller declines rather than
 /// mis-resolve the name against the flattened base table.
+/// `ExprAlwaysTrue` / `ExprAlwaysFalse`: a `TRUE`/`FALSE` keyword or a
+/// non-negative integer literal that fits in 32 bits (`EP_IsTrue`/`EP_IsFalse`
+/// are set by `sqlite3ExprAlloc` for such tokens).
+fn expr_always_bool(e: &Expr) -> Option<bool> {
+    match e {
+        Expr::Paren(inner) => expr_always_bool(inner),
+        Expr::Literal(Literal::Boolean(b)) => Some(*b),
+        Expr::Literal(Literal::Integer(n)) if (0..=i32::MAX as i64).contains(n) => Some(*n != 0),
+        _ => None,
+    }
+}
+
+/// Port of `sqlite3ExprSimplifiedAndOr` (recursing through `AND`/`OR` only).
+/// Returns `None` when nothing simplifies.
+fn simplified_and_or(e: &Expr) -> Option<Expr> {
+    if let Expr::Paren(inner) = e {
+        return simplified_and_or(inner);
+    }
+    let Expr::Binary { op, left, right } = e else {
+        return None;
+    };
+    let is_and = match op {
+        BinaryOp::And => true,
+        BinaryOp::Or => false,
+        _ => return None,
+    };
+    let r = simplified_and_or(right);
+    let l = simplified_and_or(left);
+    let rr = r.as_ref().unwrap_or(right);
+    let ll = l.as_ref().unwrap_or(left);
+    if expr_always_bool(ll) == Some(true) || expr_always_bool(rr) == Some(false) {
+        return Some(if is_and { rr.clone() } else { ll.clone() });
+    }
+    if expr_always_bool(rr) == Some(true) || expr_always_bool(ll) == Some(false) {
+        return Some(if is_and { ll.clone() } else { rr.clone() });
+    }
+    (r.is_some() || l.is_some()).then(|| Expr::Binary {
+        op: *op,
+        left: Box::new(ll.clone()),
+        right: Box::new(rr.clone()),
+    })
+}
+
+/// Apply [`simplified_and_or`] to every top-level `AND` conjunct of a WHERE that
+/// is an `OR` (as `exprAnalyze` does per WHERE term). `None` when unchanged.
+fn simplify_where_or_terms(w: &Expr) -> Option<Expr> {
+    match w {
+        Expr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => {
+            let l = simplify_where_or_terms(left);
+            let r = simplify_where_or_terms(right);
+            (l.is_some() || r.is_some()).then(|| Expr::Binary {
+                op: BinaryOp::And,
+                left: Box::new(l.unwrap_or_else(|| (**left).clone())),
+                right: Box::new(r.unwrap_or_else(|| (**right).clone())),
+            })
+        }
+        Expr::Paren(inner) => simplify_where_or_terms(inner),
+        Expr::Binary {
+            op: BinaryOp::Or, ..
+        } => simplified_and_or(w),
+        _ => None,
+    }
+}
+
+/// SQLite 3.55 `unionWithLimitOne(p) && selectIsUnionAndUnionAll(p)`: the
+/// rightmost operator is `UNION` with `LIMIT 1` and no `OFFSET`, preceded by
+/// zero or more `UNION`s and then only `UNION ALL`s. Such a compound runs every
+/// arm as `UNION ALL` instead of by merge. `ops` are the true compound
+/// operators, left to right.
+fn compound_union_limit_one(sel: &Select, ops: &[CompoundOp]) -> bool {
+    if !matches!(ops.last(), Some(CompoundOp::Union))
+        || sel.offset.is_some()
+        || !matches!(sel.limit, Some(Expr::Literal(Literal::Integer(1))))
+    {
+        return false;
+    }
+    let mut k = ops.len() - 1;
+    while k > 0 && ops[k - 1] == CompoundOp::Union {
+        k -= 1;
+    }
+    ops[..k].iter().all(|op| *op == CompoundOp::UnionAll)
+}
+
+/// Whether the outer `ORDER BY` of `sel` (a query over the compound body `sub`
+/// labelled `label`) names, in order and ascending, a leading run of the body's
+/// output columns — the order a merge-run body already delivers.
+/// `cte_cols` are a CTE's declared column names, which replace the body's.
+fn outer_order_is_body_prefix(
+    sel: &Select,
+    sub: &Select,
+    label: &str,
+    cte_cols: Option<&[String]>,
+) -> bool {
+    let outer_star = matches!(sel.columns.as_slice(), [ResultColumn::Wildcard]);
+    let names: Option<Vec<&str>> = match cte_cols {
+        Some(cols) => Some(cols.iter().map(String::as_str).collect()),
+        None => sub
+            .columns
+            .iter()
+            .map(|c| match c {
+                ResultColumn::Expr { alias: Some(a), .. } => Some(a.as_str()),
+                ResultColumn::Expr {
+                    expr: Expr::Column { column, .. },
+                    ..
+                } => Some(column.as_str()),
+                _ => None,
+            })
+            .collect(),
+    };
+    let Some(names) = names else {
+        return false;
+    };
+    !sel.order_by.is_empty()
+        && sel.order_by.len() <= names.len()
+        && sel.order_by.iter().enumerate().all(|(k, t)| {
+            !t.descending
+                && t.nulls_first.is_none()
+                && match &t.expr {
+                    Expr::Literal(Literal::Integer(n)) => outer_star && *n == k as i64 + 1,
+                    Expr::Column {
+                        schema: None,
+                        table,
+                        column,
+                        ..
+                    } => {
+                        table
+                            .as_deref()
+                            .is_none_or(|q| q.eq_ignore_ascii_case(label))
+                            && column.eq_ignore_ascii_case(names[k])
+                    }
+                    _ => false,
+                }
+        })
+}
+
 fn all_column_names_in(e: &Expr, names: &[String]) -> bool {
     let mut ok = true;
     window::visit(e, &mut |n| {
@@ -44396,60 +44838,70 @@ fn realify_columns_for_storage(meta: &TableMeta, values: &[Value]) -> Vec<Value>
     out
 }
 
-/// Split a `json_tree` root path (`$.a.b`, `$.a[2]`, `$[0]`) into the parent path
-/// reported in the `path` column and the final component reported as the root
-/// `key`. The bare root `$` yields `("$", None)`.
-///
-/// This is a port of SQLite's `jsonEachPathLength`: the split is placed at the
-/// last `.`/`[` whose prefix resolves to a container whose *first* child is
-/// exactly the target node (`target_id` is that node's reported `id`). Only then
-/// does the trailing component become the key; otherwise the whole suffix after
-/// `$.` becomes the key and `path` collapses to `$`. So `json_tree(J,'$.b[0]')`
-/// reports `key=0, path=$.b`, but `json_tree(J,'$.b[2]')` — where `b[2]` is *not*
-/// the array's first element — reports `key='b[2]', path=$`, matching SQLite's
-/// (quirky but authoritative) behaviour.
+/// Split a `json_tree` ROOT path into the root row's `path` column and `key`,
+/// following SQLite 3.55 (`jsonEachPathLength` / `JEACH_KEY`): the `path` is the
+/// longest proper prefix ending just before a `[` or `.` that itself resolves,
+/// and the key is the label (or array index) the lookup actually landed on —
+/// found here as the member of the document whose value sits at `target_off`.
 fn split_json_path(
     root: &crate::exec::json::Json,
     path: &str,
-    target_id: i64,
+    target_off: i64,
 ) -> (alloc::string::String, Option<Value>) {
     let bytes = path.as_bytes();
+    if bytes.len() <= 1 {
+        return (String::from(path), None); // the bare `$` root
+    }
     let mut j = bytes.len();
     while j > 1 {
         j -= 1;
         if (bytes[j] == b'[' || bytes[j] == b'.')
-            && let Some((node, voff, _)) = crate::exec::json::navigate_with_offset(root, &path[..j])
-            && voff as i64 + node.jsonb_header_bytes() as i64 == target_id
+            && crate::exec::json::navigate_with_offset(root, &path[..j]).is_some()
         {
             break;
         }
     }
-    if j >= bytes.len() {
-        return (String::from(path), None); // the bare `$` root
+    (
+        String::from(&path[..j]),
+        json_member_key_at(root, 0, target_off),
+    )
+}
+
+/// The key (object label or array index) of the member whose value starts at
+/// JSONB offset `target`, searching the subtree `node` that starts at `off`.
+fn json_member_key_at(node: &crate::exec::json::Json, off: i64, target: i64) -> Option<Value> {
+    use crate::exec::json::Json;
+    let mut at = off + node.jsonb_header_bytes() as i64;
+    match node {
+        Json::Object(members) => {
+            for (k, kraw, v) in members {
+                let voff = at + crate::exec::json::str_prov_jsonb_len(k, kraw) as i64;
+                let vlen = v.jsonb_len() as i64;
+                if voff == target {
+                    return Some(Value::Text(k.clone().into()));
+                }
+                if target > voff && target < voff + vlen {
+                    return json_member_key_at(v, voff, target);
+                }
+                at = voff + vlen;
+            }
+            None
+        }
+        Json::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                let vlen = v.jsonb_len() as i64;
+                if at == target {
+                    return Some(Value::Integer(i as i64));
+                }
+                if target > at && target < at + vlen {
+                    return json_member_key_at(v, at, target);
+                }
+                at += vlen;
+            }
+            None
+        }
+        _ => None,
     }
-    let parent = String::from(&path[..j]);
-    let key = if bytes[j] == b'[' {
-        // SQLite reads the leading integer with `sqlite3Atoi64`, which stops at
-        // the `]` — so a collapsed `$[1].c` yields key `1`, not the whole suffix.
-        let n: i64 = path[j + 1..]
-            .bytes()
-            .take_while(u8::is_ascii_digit)
-            .fold(0, |acc, b| acc * 10 + (b - b'0') as i64);
-        Value::Integer(n)
-    } else {
-        // `bytes[j] == '.'`: SQLite strips a surrounding pair of quotes only when
-        // the character right after the `.` is a `"` (taking `n-3` bytes); any
-        // other suffix — including a collapsed multi-segment tail like `b."x y"` —
-        // is the raw remainder verbatim.
-        let rest = &path[j + 1..];
-        let name = if rest.as_bytes().first() == Some(&b'"') && rest.len() >= 2 {
-            &rest[1..rest.len() - 1]
-        } else {
-            rest
-        };
-        Value::Text(String::from(name).into())
-    };
-    (parent, Some(key))
 }
 
 /// A node's location in the document's JSONB blob, threaded through the
@@ -46085,10 +46537,9 @@ fn rtree_cell_from_values(
 ///   normalized geopoly BLOB, the bbox is the polygon's exact f32 bounds (no
 ///   directional rounding — the vertices are already f32), and `a1..aN` are the
 ///   user column values;
-/// * text that never opens a `[` ring (e.g. `''`) → stored verbatim as `a0` with
-///   an all-zero bbox (SQLite's rc-OK-but-no-polygon path);
-/// * anything else (NULL, a number, a malformed BLOB, or a bracket-opened but
-///   malformed ring) → the error SQLite raises,
+/// * anything else (NULL, a number, a malformed BLOB, or any malformed text —
+///   since 3.55 including text that never opens a `[` ring) → the error SQLite
+///   raises,
 ///   `_shape does not contain a valid polygon`.
 fn geopoly_row_cell(rowid: i64, values: &[Value]) -> Result<(RtreeCell, Vec<Value>)> {
     let shape = values.first().cloned().unwrap_or(Value::Null);
@@ -46105,7 +46556,6 @@ fn geopoly_row_cell(rowid: i64, values: &[Value]) -> Result<(RtreeCell, Vec<Valu
                 Value::Blob(p.to_blob()),
             )
         }
-        crate::geopoly::BBoxStep::ZeroBox => (alloc::vec![0.0, 0.0, 0.0, 0.0], shape),
         crate::geopoly::BBoxStep::Skip => {
             return Err(Error::Error(String::from(
                 "_shape does not contain a valid polygon",

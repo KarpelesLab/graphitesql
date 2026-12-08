@@ -61,4 +61,23 @@ fn json_tree_root_key_path_matches_sqlite() {
         }
     }
     assert_eq!(out("sqlite3", &sql2), out(g, &sql2));
+
+    // SQLite 3.55: the root key is the label / index the lookup landed on, and
+    // `path` is the longest resolving prefix — quoted labels holding `.`,
+    // escaped quotes and `#-N` indexes included.
+    let doc3 = r#"{"a.b":{"c":1},"x y":[1,[2,3]],"q\"r":5}"#;
+    let mut sql3 = String::new();
+    for p in [
+        r#"$."a.b""#,
+        r#"$."a.b".c"#,
+        r#"$."x y"[1]"#,
+        r#"$."x y"[1][#-1]"#,
+        r#"$."x y"[#-1]"#,
+        r#"$."q\"r""#,
+    ] {
+        sql3.push_str(&format!(
+            "SELECT key,fullkey,path,parent,id FROM json_tree('{doc3}','{p}') ORDER BY id;"
+        ));
+    }
+    assert_eq!(out("sqlite3", &sql3), out(g, &sql3));
 }

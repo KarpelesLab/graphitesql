@@ -518,9 +518,9 @@ impl<'a> Tokenizer<'a> {
             return Ok(Token::Integer(v as i64));
         }
         if is_float {
-            text.parse::<f64>()
+            crate::util::fpdecode::parse_f64(&text)
                 .map(Token::Float)
-                .map_err(|_| self.unrecognized())
+                .ok_or_else(|| self.unrecognized())
         } else {
             match text.parse::<i64>() {
                 Ok(i) => Ok(Token::Integer(i)),
@@ -528,10 +528,9 @@ impl<'a> Tokenizer<'a> {
                 // i64::MIN, so the parser may fold a leading minus into an integer.
                 Err(_) if text == "9223372036854775808" => Ok(Token::Int2Pow63),
                 // Other integers that overflow i64 become floats, as in SQLite.
-                Err(_) => text
-                    .parse::<f64>()
+                Err(_) => crate::util::fpdecode::parse_f64(&text)
                     .map(Token::Float)
-                    .map_err(|_| self.unrecognized()),
+                    .ok_or_else(|| self.unrecognized()),
             }
         }
     }

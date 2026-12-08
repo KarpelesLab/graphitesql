@@ -39,6 +39,11 @@ fn run(bin: &str, sql: &str) -> String {
         ] {
             t = t.strip_prefix(prefix).unwrap_or(t);
         }
+        // 3.55 CLI: `Parse error in 2nd command line argument: …` /
+        // `Error in 2nd command line argument: …`.
+        if let Some((_, m)) = t.split_once(" command line argument: ") {
+            t = m;
+        }
         if let Some(rest) = t.strip_prefix("Parse error") {
             t = rest.split_once(": ").map_or(rest, |(_, m)| m);
         }

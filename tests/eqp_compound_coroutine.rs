@@ -78,9 +78,20 @@ fn compound_body_renders_coroutine() {
         "WITH c AS (SELECT a FROM t UNION SELECT x FROM u) SELECT * FROM c",
         "WITH c AS (SELECT a FROM t INTERSECT SELECT x FROM u) SELECT * FROM c",
         "WITH c AS (SELECT a FROM t EXCEPT SELECT x FROM u) SELECT * FROM c",
-        // One outer ORDER BY / GROUP BY / DISTINCT appends a temp-b-tree; a lone
-        // min/max makes the outer access a SEARCH; count(*) keeps the SCAN.
+        // One outer ORDER BY / GROUP BY / DISTINCT appends a temp-b-tree —
+        // except an ascending ORDER BY on a leading run of the body's columns,
+        // which the 3.55 merge-run body already delivers; a lone min/max makes
+        // the outer access a SEARCH; count(*) keeps the SCAN.
         "SELECT * FROM (SELECT a FROM t UNION SELECT x FROM u) s ORDER BY 1",
+        "SELECT * FROM (SELECT a FROM t UNION SELECT x FROM u) s ORDER BY 1 DESC",
+        "SELECT * FROM (SELECT a, b FROM t UNION SELECT x, y FROM u) s ORDER BY b",
+        "SELECT * FROM (SELECT a, b FROM t UNION SELECT x, y FROM u) s ORDER BY a, b",
+        "WITH c(p, q) AS (SELECT a, b FROM t INTERSECT SELECT x, y FROM u) SELECT * FROM c ORDER BY p",
+        // An outer DISTINCT on a leading run of the body's columns renders no
+        // outer scan at all (3.55); another column order keeps SCAN + DISTINCT.
+        "SELECT DISTINCT a FROM (SELECT a, b FROM t UNION SELECT x, y FROM u) s",
+        "SELECT DISTINCT b, a FROM (SELECT a, b FROM t UNION SELECT x, y FROM u) s",
+        "SELECT b, count(*) FROM (SELECT a, b FROM t UNION SELECT x, y FROM u) s GROUP BY b",
         "SELECT DISTINCT * FROM (SELECT a FROM t UNION SELECT x FROM u) s",
         "SELECT * FROM (SELECT a FROM t UNION SELECT x FROM u) s GROUP BY a",
         "SELECT max(a) FROM (SELECT a FROM t UNION SELECT x FROM u) s",

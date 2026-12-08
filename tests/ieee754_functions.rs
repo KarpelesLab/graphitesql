@@ -43,6 +43,19 @@ fn blob_conversions_and_inc() {
         one(&c, "SELECT ieee754_to_blob(1.0)"),
         Value::Blob(vec![0x3f, 0xf0, 0, 0, 0, 0, 0, 0])
     );
+    // Only an INTEGER or REAL argument converts (ieee754func_to_blob);
+    // NULL, text and blobs yield NULL.
+    for arg in ["NULL", "'x'", "'1.5'", "x'00'"] {
+        assert_eq!(
+            one(&c, &format!("SELECT ieee754_to_blob({arg})")),
+            Value::Null,
+            "{arg}"
+        );
+    }
+    assert_eq!(
+        one(&c, "SELECT ieee754_to_blob(1)"),
+        Value::Blob(vec![0x3f, 0xf0, 0, 0, 0, 0, 0, 0])
+    );
     assert_eq!(
         one(&c, "SELECT ieee754_from_blob(x'3ff0000000000000')"),
         Value::Real(1.0)

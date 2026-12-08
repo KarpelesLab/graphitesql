@@ -6,10 +6,11 @@
 //! `SELECT <col> FROM <table> [ORDER BY …]` whose single plain column is
 //! indexed: a secondary index leading with the column → `USING INDEX <name> FOR
 //! IN-OPERATOR`; the rowid / INTEGER PRIMARY KEY → `USING ROWID SEARCH ON TABLE
-//! <table> FOR IN-OPERATOR`. Any WHERE/LIMIT/DISTINCT/GROUP/join/expression, an
+//! <table> FOR IN-OPERATOR`. Any WHERE/LIMIT/GROUP/join/expression, an
 //! unindexed column, or an ambiguous multi-index choice keeps the `LIST
 //! SUBQUERY` form. EQP-only: the executed results are unaffected. Verified
-//! byte-for-byte against the sqlite3 3.50.4 CLI.
+//! byte-for-byte against the sqlite3 3.55.0 CLI (which ignores a `DISTINCT` on
+//! the subquery: it is irrelevant to set membership).
 
 #![cfg(feature = "std")]
 
@@ -61,11 +62,11 @@ fn for_in_operator_plan_matches_sqlite() {
         "SELECT * FROM w WHERE p IN (SELECT a FROM t)",
         "SELECT * FROM w WHERE p IN (SELECT rowid FROM t)",
         "SELECT * FROM w WHERE p NOT IN (SELECT a FROM t)",
+        "SELECT * FROM w WHERE p IN (SELECT DISTINCT b FROM t)", // DISTINCT ignored
         // Controls that keep the LIST SUBQUERY / bloom form:
         "SELECT * FROM w WHERE p IN (SELECT c FROM t)", // unindexed column
         "SELECT * FROM w WHERE p IN (SELECT b FROM t WHERE c > 0)", // WHERE
         "SELECT * FROM w WHERE p IN (SELECT b FROM t LIMIT 2)", // LIMIT
-        "SELECT * FROM w WHERE p IN (SELECT DISTINCT b FROM t)", // DISTINCT
         "SELECT * FROM w WHERE p IN (SELECT b + 1 FROM t)", // expression
         // Control: the IN column is itself index-seekable → outer SEARCH, RHS
         // stays a materialized LIST SUBQUERY (no FOR IN-OPERATOR).

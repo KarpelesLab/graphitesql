@@ -3,9 +3,9 @@
 //! side; these comparison-bearing constructs did not.
 //!
 //! SQLite's quirks, verified against the CLI:
-//!  - `IN`: a single-element list behaves like `x = y` (the element's `COLLATE`
-//!    applies), but a multi-element list uses the *left* operand's collation
-//!    only — per-element `COLLATE` is ignored there.
+//!  - `IN`: a list uses the *left* operand's collation only — per-element
+//!    `COLLATE` is ignored (since 3.55 also for a single-element list, which
+//!    is no longer rewritten to `x = y` when the element carries a `COLLATE`).
 //!  - `CASE x WHEN y`: each `WHEN` is an independent comparison, honoring an
 //!    explicit `COLLATE` on that `WHEN` (or on the base `x`).
 //!  - `BETWEEN`: each bound comparison honors a `COLLATE` on that bound.
@@ -24,8 +24,9 @@ fn b(c: &Connection, sql: &str) -> i64 {
 #[test]
 fn collate_in_list() {
     let c = Connection::open_memory().unwrap();
-    // Single-element list == `x = y`: the element's COLLATE applies.
-    assert_eq!(b(&c, "SELECT 'a' IN ('A' COLLATE NOCASE)"), 1);
+    // 3.55: a single-element list with a COLLATE is not rewritten to `=`, so
+    // the element's COLLATE is ignored like in any other list.
+    assert_eq!(b(&c, "SELECT 'a' IN ('A' COLLATE NOCASE)"), 0);
     assert_eq!(b(&c, "SELECT 'a' COLLATE NOCASE IN ('A')"), 1);
     assert_eq!(b(&c, "SELECT 'a' IN ('A')"), 0);
     // Multi-element list uses the LEFT operand's collation; a per-element COLLATE

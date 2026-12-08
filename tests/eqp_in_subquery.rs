@@ -68,11 +68,13 @@ fn in_subquery_list_subquery_matches_sqlite() {
         "SELECT * FROM t WHERE d IN (SELECT y FROM u)",
         "SELECT d FROM t WHERE d IN (SELECT y FROM u)",
         // B9a-seek: positive IN on a seekable column → SQLite SEARCHes per candidate,
-        // and graphite now renders that SEARCH + LIST SUBQUERY + bloom in lockstep.
+        // and graphite now renders that SEARCH + LIST SUBQUERY (no bloom in 3.55) in lockstep.
         "SELECT * FROM t WHERE b IN (SELECT y FROM u)", // secondary-index seek
         "SELECT * FROM t WHERE a IN (SELECT x FROM u)", // INTEGER PRIMARY KEY (by name)
         "SELECT * FROM t WHERE rowid IN (SELECT x FROM u)", // rowid alias
         "SELECT * FROM t WHERE b IN (SELECT y FROM u WHERE x>0)", // filtered body
+        // A seek-driving IN (IN_INDEX_LOOP) gets no Bloom filter in 3.55.
+        "SELECT * FROM t WHERE b IN (SELECT DISTINCT y FROM u)",
         "SELECT * FROM t WHERE b IN (SELECT y FROM u) AND c=5", // no competing seek (c unindexed)
     ] {
         assert_eq!(plan("sqlite3", BASE, q), plan(g, BASE, q), "plan for {q}");

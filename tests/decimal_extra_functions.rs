@@ -124,18 +124,16 @@ fn decimal_extra_functions_match_sqlite() {
     }
 }
 
-/// `decimal_pow2` with `|N|>20000` raises the same out-of-memory error as
-/// `decimal_add`'s NULL path (the value/library behavior matches the CLI; only
-/// the shell's trailing "(7)" result-code suffix differs, so this is asserted on
-/// graphite's output alone rather than diffed).
+/// `decimal_pow2` with `|N|>20000` yields NULL as of 3.55 (`decimalPow2`
+/// fails and no result is set); before, it raised an out-of-memory error.
 #[test]
-fn decimal_pow2_out_of_range_is_oom() {
+fn decimal_pow2_out_of_range_is_null() {
     let g = env!("CARGO_BIN_EXE_graphitesql");
     for q in ["SELECT decimal_pow2(20001)", "SELECT decimal_pow2(-20001)"] {
         let s = out(g, q);
-        assert!(
-            s.contains("out of memory"),
-            "expected out-of-memory error for {q}, got: {s}"
-        );
+        assert_eq!(s, "\n", "expected NULL for {q}, got: {s}");
+        if sqlite3_available() {
+            assert_eq!(out("sqlite3", q), s, "oracle mismatch for {q}");
+        }
     }
 }

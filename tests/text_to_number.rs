@@ -1,7 +1,8 @@
 //! SQLite's text→number coercion reads a decimal numeric prefix and does NOT
-//! recognise the word forms `inf`/`infinity`/`nan` (Rust's `f64::from_str`
-//! does). A numeric *overflow* like `1e400` is still a valid number → ±Inf.
-//! Matched against the `sqlite3` CLI.
+//! recognise the word forms `infinity`/`nan` (Rust's `f64::from_str` does).
+//! Since 3.55 `sqlite3AtoF` does accept exactly `[ws][+-]inf` (any case,
+//! nothing after it) as ±Inf in CAST/arithmetic. A numeric *overflow* like
+//! `1e400` is still a valid number → ±Inf. Matched against the `sqlite3` CLI.
 
 #![cfg(feature = "std")]
 
@@ -46,6 +47,9 @@ fn inf_and_nan_words_are_not_numbers() {
         "cast('nan' as real)",
         "cast('-inf' as real)",
         "cast('  -inf  ' as real)",
+        "cast('  -INF' as real)",
+        "cast('+Inf' as numeric)",
+        "typeof(cast('inf' as numeric))",
         "'inf' + 0",
         "abs('inf')",
         "sign('inf')",

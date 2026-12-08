@@ -54,7 +54,7 @@ impl GeoPoly {
     }
 
     /// Render the closed JSON ring `[[x,y],...,[x0,y0]]`. Each coordinate is
-    /// `%!g` of the value, exactly as SQLite's `geopoly_json` does.
+    /// `%!0.17g` of the value, exactly as SQLite 3.55's `geopoly_json` does.
     pub(crate) fn to_json(&self) -> String {
         let n = self.n_vertex();
         let mut s = String::from("[");
@@ -325,13 +325,8 @@ fn point_beneath_line(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> i
 /// Render a coordinate with SQLite's `%!g` (trim trailing zeros but keep one
 /// fractional digit), by reusing graphite's printf so it is byte-identical.
 fn fmt_bang_g(c: f32) -> String {
-    match crate::exec::datetime::printf(&[
-        Value::Text(String::from("%!g").into()),
-        Value::Real(c as f64),
-    ]) {
-        Value::Text(s) => String::from(s.as_str()),
-        _ => String::new(),
-    }
+    // SQLite 3.55 `geopolyJsonFunc` renders with `%!0.17g`.
+    crate::util::fpdecode::quote_real(c as f64)
 }
 
 /// Render a coordinate with plain `%g` (used by SVG, no forced `.0`).
@@ -366,13 +361,9 @@ pub(crate) fn parse_value(v: &Value) -> Option<GeoPoly> {
 pub(crate) enum BBoxStep {
     /// A valid polygon — fold its bounding box into the accumulator.
     Poly(GeoPoly),
-    /// Parse produced no polygon but left `rc == SQLITE_OK` (SQLite's
-    /// `geopolyParseJson` only sets an error once it has seen the opening `[`;
-    /// text that never starts with `[` returns rc OK). `geopolyBBox` then
-    /// zero-fills the coordinate array, so the step folds in an all-zero bbox.
-    ZeroBox,
-    /// Parse set `rc != SQLITE_OK` (a NULL/non-text value, a bad BLOB, or a
-    /// bracket-opened-but-malformed ring); the step skips the row entirely.
+    /// Parse set `rc != SQLITE_OK` (a NULL/non-text value, a bad BLOB, or any
+    /// malformed text — since SQLite 3.55 `geopolyParseJson` also fails text
+    /// that never opens a `[`); the step skips the row entirely.
     Skip,
 }
 
@@ -394,20 +385,7 @@ pub(crate) fn bbox_step(v: &Value) -> BBoxStep {
             let bytes = s.as_bytes();
             match parse_json(bytes) {
                 Some(p) => BBoxStep::Poly(p),
-                None => {
-                    // geopolyParseJson sets rc=SQLITE_ERROR only after consuming
-                    // the opening `[`. Text whose first non-space byte is not `[`
-                    // returns with rc still SQLITE_OK -> a zero bbox.
-                    let mut i = 0;
-                    while i < bytes.len() && is_geo_space(bytes[i]) {
-                        i += 1;
-                    }
-                    if bytes.get(i) == Some(&b'[') {
-                        BBoxStep::Skip
-                    } else {
-                        BBoxStep::ZeroBox
-                    }
-                }
+                None => BBoxStep::Skip,
             }
         }
         // A NULL or numeric value is the `else` type path: rc=SQLITE_ERROR, skip.

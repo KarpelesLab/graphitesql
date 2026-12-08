@@ -295,17 +295,13 @@ fn invalid_shape_is_rejected_or_stored_verbatim() {
         c.execute("INSERT INTO geo(_shape,l) VALUES('[[0,0],[1',x'')")
             .is_err()
     );
-    // Text that never opens a ring is stored verbatim with a zero bbox.
-    c.execute("INSERT INTO geo(_shape,l) VALUES('','e')")
-        .unwrap();
-    assert_eq!(
-        rows(&c, "SELECT typeof(_shape), _shape, l FROM geo"),
-        [vec![
-            Value::Text("text".into()),
-            Value::Text(String::new().into()),
-            Value::Text("e".into()),
-        ]]
+    // Since SQLite 3.55, text that never opens a ring is an error too (it used
+    // to be stored verbatim with a zero bbox).
+    assert!(
+        c.execute("INSERT INTO geo(_shape,l) VALUES('','e')")
+            .is_err()
     );
+    assert!(rows(&c, "SELECT _shape FROM geo").is_empty());
 }
 
 #[test]

@@ -71,6 +71,28 @@ const QUERIES: &[&str] = &[
     "SELECT decimal(NULL)",
     "SELECT decimal_mul('1.1', NULL)",
     "SELECT decimal_cmp('1.1', NULL)",
+    // 3.55: add/sub with a NULL operand return NULL (no more OOM error).
+    "SELECT decimal_add(NULL, '1')",
+    "SELECT decimal_sub('1', NULL)",
+    // 3.55: zero results are never negative.
+    "SELECT decimal_add('-1','1')",
+    "SELECT decimal_mul('-1','0')",
+    "SELECT decimal_exp('-0')",
+    "SELECT decimal(-0.0)",
+    // 3.55: decimal_cmp ignores trailing fractional / leading integer zeros.
+    "SELECT decimal_cmp('-1.0','-1')",
+    "SELECT decimal_cmp('007','7')",
+    "SELECT decimal_cmp('1.5','1.49')",
+    // 3.55: decimal(X, N) / decimal_exp(X, N) round to N significant digits.
+    "SELECT decimal('1.23456',3)",
+    "SELECT decimal_exp('1.23456',3)",
+    "SELECT decimal_exp('100',3)",
+    "SELECT decimal('0.000123456',2)",
+    "SELECT decimal('9.99',2)",
+    "SELECT decimal('-99.5',2)",
+    "SELECT decimal(1.5,0)",
+    "SELECT decimal(1.0/3, 5)",
+    "SELECT decimal_pow2(30000)",
 ];
 
 #[test]

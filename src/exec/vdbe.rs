@@ -5425,15 +5425,11 @@ impl Compiler {
                 candidate_affinity,
             } => {
                 let x = self.compile_expr(inner)?;
-                // SQLite's `IN` collation rule: a single-element list behaves like
-                // `x = elem` (the element's `COLLATE` applies); a multi-element list
-                // uses the LEFT operand's collation for every comparison, ignoring
-                // any per-element `COLLATE`.
-                let in_coll = if list.len() == 1 {
-                    self.compare_collation(inner, &list[0])
-                } else {
-                    self.col_collation(inner).unwrap_or_default()
-                };
+                // SQLite's `IN` collation rule: the LEFT operand's collation for
+                // every comparison, ignoring any per-element `COLLATE` (3.55 only
+                // rewrites a one-element list to `=` for a COLLATE-free constant,
+                // where both rules agree).
+                let in_coll = self.col_collation(inner).unwrap_or_default();
                 // When the router folded a bare-column `x IN (SELECT col)`, the
                 // candidate side contributes the SELECTed column's affinity (carried
                 // as a canonical type name). Use it as EVERY element's right-operand

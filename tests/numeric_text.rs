@@ -1,8 +1,9 @@
 //! Numeric text rendering and parsing, matched to the `sqlite3` CLI (3.50.4).
 //!
 //! Three behaviors verified byte-for-byte against sqlite:
-//!  1. `format_real` — the canonical real→text rendering (15 significant digits,
-//!     `%g`-style fixed/exponential switch, `Inf`/`0.0`). The shell now uses this.
+//!  1. `format_real` — the canonical real→text rendering (`%!.17g` since 3.55:
+//!     17 significant digits shortened to the round-trip form for `…000x`/`…99x`
+//!     tails, `%g`-style fixed/exponential switch, `Inf`/`0.0`).
 //!  2. CAST text→REAL takes the longest numeric prefix *including an exponent*
 //!     (`'3.5e2xyz'` → 350.0), not just the mantissa.
 //!  3. CAST text→INTEGER takes the leading *integer* prefix (`'2e2'` → 2, not
@@ -13,21 +14,22 @@
 use graphitesql::exec::eval::format_real;
 use graphitesql::{Connection, Value};
 
-/// Oracle values are the exact strings printed by `sqlite3` 3.50.4.
+/// Oracle values are the exact strings printed by `sqlite3` 3.55.0.
 #[test]
 fn format_real_matches_sqlite() {
-    // Whole-number reals keep a `.0`; ordinary reals print up to 15 sig digits.
+    // Whole-number reals keep a `.0`; ordinary reals print up to 17 sig digits.
     assert_eq!(format_real(1000000.0), "1000000.0");
     assert_eq!(format_real(123.456), "123.456");
-    assert_eq!(format_real(2.0 / 3.0), "0.666666666666667");
+    assert_eq!(format_real(2.0 / 3.0), "0.66666666666666663");
     assert_eq!(format_real(0.1), "0.1");
     assert_eq!(format_real(10000000000.5), "10000000000.5");
-    // Switch to exponential when the decimal exponent is >= 15 or < -4.
-    assert_eq!(format_real(1e15), "1.0e+15");
-    assert_eq!(format_real(1e16), "1.0e+16");
+    // Switch to exponential when the decimal exponent is >= 17 or < -4.
+    assert_eq!(format_real(1e15), "1000000000000000.0");
+    assert_eq!(format_real(1e16), "10000000000000000.0");
+    assert_eq!(format_real(1e17), "1.0e+17");
     assert_eq!(format_real(1e18), "1.0e+18");
     assert_eq!(format_real(1e20), "1.0e+20");
-    assert_eq!(format_real(1234567890123456.0), "1.23456789012346e+15");
+    assert_eq!(format_real(1234567890123456.0), "1234567890123456.0");
     assert_eq!(format_real(1.5e300), "1.5e+300");
     assert_eq!(format_real(1e308), "1.0e+308");
     assert_eq!(format_real(1e-5), "1.0e-05");
@@ -42,7 +44,7 @@ fn format_real_matches_sqlite() {
     // Integer overflow of `+` promotes to REAL, rendered in exponential form.
     assert_eq!(
         format_real(9223372036854775807.0 + 1.0),
-        "9.22337203685478e+18"
+        "9.2233720368547758e+18"
     );
 }
 

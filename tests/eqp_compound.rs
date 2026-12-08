@@ -4,12 +4,13 @@
 //! continuation — `UNION USING TEMP B-TREE`, `UNION ALL`, `INTERSECT USING TEMP
 //! B-TREE`, `EXCEPT USING TEMP B-TREE` — each parenting that arm's plan. graphite
 //! previously ignored the compound tail entirely and rendered only the first
-//! arm's `SCAN`. A trailing `ORDER BY` on the whole compound switches SQLite to a
-//! different `MERGE` plan — rendered for positional or bare named/alias terms,
-//! including a partial cover (the merge appends the uncovered columns per arm; see
-//! `tests/eqp_merge_compound.rs`); an explicit `COLLATE`, a `NULLS` ordering, a
-//! non-column expression term, or a `*` projection still decline here. A bare
-//! `LIMIT`/`OFFSET` (no `ORDER BY`) keeps the plain `COMPOUND QUERY` tree.
+//! arm's `SCAN`. Since SQLite 3.55 any compound with a `UNION` / `INTERSECT` /
+//! `EXCEPT` operator runs by merge even without an `ORDER BY` (an invented
+//! `ORDER BY 1`, extended to every column), so it renders a `MERGE (<OP>)` tree;
+//! only a pure `UNION ALL` chain, or a `UNION … LIMIT 1` preceded only by UNIONs
+//! then UNION ALLs (every arm rendered as `UNION ALL`), keeps the `COMPOUND
+//! QUERY` tree. An explicit `COLLATE`, a `NULLS` ordering, or a non-column
+//! expression term in a trailing `ORDER BY` still declines here.
 //!
 //! A multi-row `VALUES (…),(…),…` clause desugars internally to `UNION ALL` arms,
 //! but SQLite folds them into a single `SCAN N-ROW VALUES CLAUSE` node (a one-row
@@ -18,7 +19,7 @@
 //! `UNION`/`UNION ALL`/… boundaries still render as operator nodes. A row carrying
 //! a subquery switches SQLite to a plural `SCAN N CONSTANT ROWS` shape with
 //! interposed subquery nodes we don't model, so that declines cleanly. Verified vs
-//! the sqlite3 3.50.4 CLI.
+//! the sqlite3 3.55.0 CLI.
 
 #![cfg(feature = "std")]
 
@@ -65,8 +66,16 @@ fn compound_query_tree_matches_sqlite() {
         "SELECT a FROM t EXCEPT SELECT x FROM u",
         "SELECT a FROM t INTERSECT SELECT x FROM u",
         "SELECT 1 UNION SELECT 2",
-        // A bare LIMIT/OFFSET keeps the plain COMPOUND QUERY tree.
+        // A bare LIMIT/OFFSET still merges; UNION ... LIMIT 1 runs as UNION ALL.
         "SELECT * FROM t UNION SELECT * FROM u LIMIT 5",
+        "SELECT a FROM t UNION SELECT x FROM u LIMIT 1",
+        "SELECT a FROM t UNION SELECT x FROM u LIMIT 1 OFFSET 1",
+        "SELECT a, b FROM t UNION ALL SELECT x, y FROM u UNION SELECT a, b FROM t LIMIT 1",
+        "SELECT a FROM t UNION SELECT x FROM u UNION ALL SELECT a FROM t",
+        "SELECT a FROM t EXCEPT SELECT x FROM u UNION SELECT a FROM t LIMIT 1",
+        "VALUES(1,2),(3,4) UNION VALUES(5,6)",
+        "VALUES(1,2) UNION VALUES(3,4),(5,6)",
+        "SELECT * FROM t UNION SELECT * FROM u ORDER BY 1",
         "SELECT * FROM t UNION ALL SELECT * FROM u LIMIT 5 OFFSET 2",
         // Three arms: LEFT-MOST plus two operator nodes.
         "SELECT * FROM t UNION SELECT * FROM u UNION SELECT 9, 9",
@@ -130,12 +139,11 @@ fn order_by_on_a_compound_fragile_declines() {
     // A trailing ORDER BY makes sqlite emit a `MERGE (<OP>)` tree. graphite renders
     // it for positional or named terms, partial cover included (see
     // `tests/eqp_merge_compound.rs`); the shapes below still decline cleanly rather
-    // than mis-render — a `*` projection (output column count unresolved), an
-    // explicit `COLLATE` (sqlite uses a CO-ROUTINE+materialize plan), an explicit
-    // `NULLS` ordering, and a non-column expression term.
+    // than mis-render — an explicit `COLLATE` (sqlite uses a
+    // CO-ROUTINE+materialize plan), an explicit `NULLS` ordering, and a
+    // non-column expression term.
     let g = env!("CARGO_BIN_EXE_graphitesql");
     for q in [
-        "SELECT * FROM t UNION SELECT * FROM u ORDER BY 1",
         "SELECT a FROM t UNION SELECT x FROM u ORDER BY 1 COLLATE NOCASE",
         "SELECT a, b FROM t UNION SELECT x, y FROM u ORDER BY 1 NULLS LAST",
         "SELECT a FROM t UNION SELECT x FROM u ORDER BY a+0",

@@ -30,9 +30,10 @@ fn math_functions_numeric_type_args_match_sqlite() {
     let g = env!("CARGO_BIN_EXE_graphitesql");
 
     // Argument classes: integer, real, numeric text (int / real / scientific /
-    // padded), non-numeric text, empty text, blob, NULL.
+    // padded), non-numeric text, empty text, blob, NULL. (`'1e1'` rather than
+    // `'2e2'`: glibc's cos(200) is not correctly rounded, so it can't be matched.)
     let args = [
-        "4", "4.5", "'4'", "'4.5'", "'2e2'", "'  9  '", "'abc'", "''", "x'34'", "x'3132'", "NULL",
+        "4", "4.5", "'4'", "'4.5'", "'1e1'", "'  9  '", "'abc'", "''", "x'34'", "x'3132'", "NULL",
         "-1", "0",
     ];
     // `exp`/`sinh`/`cosh` are excluded: their values are byte-exact for small

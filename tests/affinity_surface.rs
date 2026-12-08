@@ -86,10 +86,30 @@ fn in_list_applies_comparison_affinity() {
     // A real BLOB literal never numerically matches a text/number list element.
     check(s, "SELECT b IN ('10') FROM t", "0");
     check(s, "SELECT i NOT IN ('5','15') FROM t", "1");
-    // Per-element COLLATE on a single-element list still applies; on a
-    // multi-element list it is ignored (left operand's collation wins).
-    check("", "SELECT 'a' IN ('A' COLLATE NOCASE)", "1");
+    // Per-element COLLATE is ignored on any IN list — the left operand's
+    // collation wins. (Before 3.55 a single-element list was rewritten to `=`
+    // even with a COLLATE, so the element's collation applied.)
+    check("", "SELECT 'a' IN ('A' COLLATE NOCASE)", "0");
     check("", "SELECT 'a' IN ('x','A' COLLATE NOCASE)", "0");
+    // A one-element non-constant list is not rewritten to `=` either: the left
+    // operand's (here: none -> BINARY) collation applies, not the column's.
+    let c = "CREATE TABLE t(x, y COLLATE NOCASE); INSERT INTO t VALUES('a','A');";
+    check(c, "SELECT 'a' IN (y) FROM t", "0");
+    check(c, "SELECT 'a' = y FROM t", "1");
+    // `x IN (SELECT …)`: the subquery result's explicit COLLATE beats the left
+    // column's implicit collation (sqlite3BinaryCompareCollSeq).
+    check(c, "SELECT x IN (SELECT 'A' COLLATE NOCASE) FROM t", "1");
+    check(
+        c,
+        "SELECT x IN (SELECT y COLLATE NOCASE FROM t) FROM t",
+        "1",
+    );
+    check(
+        c,
+        "SELECT x COLLATE BINARY IN (SELECT y COLLATE NOCASE FROM t) FROM t",
+        "0",
+    );
+    check(c, "SELECT x IN (SELECT y FROM t) FROM t", "0");
 }
 
 /// Pre-comparison affinity for `BETWEEN`: each of the two implied comparisons

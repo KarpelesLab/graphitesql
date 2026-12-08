@@ -89,9 +89,8 @@ fn not_indexed_plan_matches_sqlite() {
 
 #[test]
 fn without_rowid_not_indexed_unchanged() {
-    // SQLite serves a WITHOUT ROWID table's clustered PK — and even a covering
-    // secondary-index seek — under the hint, which graphite's ordinary path already
-    // renders; the collapse-to-SCAN handling must not touch it.
+    // SQLite serves a WITHOUT ROWID table's clustered PK under the hint; since
+    // 3.55 a secondary-index seek (even a covering one) collapses to a SCAN.
     if !sqlite3_available() {
         eprintln!("sqlite3 CLI not found; skipping");
         return;
@@ -101,6 +100,8 @@ fn without_rowid_not_indexed_unchanged() {
     for q in [
         "SELECT * FROM w NOT INDEXED WHERE k='a'",
         "SELECT * FROM w NOT INDEXED WHERE v=5",
+        "SELECT * FROM w NOT INDEXED WHERE v>5",
+        "SELECT * FROM w NOT INDEXED WHERE k='a' AND v=3",
     ] {
         assert_eq!(plan("sqlite3", base, q), plan(g, base, q), "plan for {q}");
     }

@@ -116,10 +116,10 @@ const FUNCTION_LIST: &[FunctionListEntry] = &[
     ("cosh", 's', 1),
     ("date", 's', -1),
     ("datetime", 's', -1),
-    ("decimal", 's', 1),
+    ("decimal", 's', -1),
     ("decimal_add", 's', 2),
     ("decimal_cmp", 's', 2),
-    ("decimal_exp", 's', 1),
+    ("decimal_exp", 's', -1),
     ("decimal_mul", 's', 2),
     ("decimal_pow2", 's', 1),
     ("decimal_sub", 's', 2),
@@ -828,7 +828,12 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         }
         "ieee754_to_blob" => {
             arity(&lname, args, 1)?;
-            Value::Blob(crate::util::ieee754::to_blob(real_arg(&v[0]).unwrap_or(0.0)).to_vec())
+            // Only an INTEGER or REAL argument converts; anything else is NULL.
+            match &v[0] {
+                Value::Integer(i) => Value::Blob(crate::util::ieee754::to_blob(*i as f64).to_vec()),
+                Value::Real(r) => Value::Blob(crate::util::ieee754::to_blob(*r).to_vec()),
+                _ => Value::Null,
+            }
         }
         "ieee754_inc" => {
             arity(&lname, args, 2)?;
@@ -1535,19 +1540,24 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         // Arbitrary-precision decimal arithmetic (SQLite's `decimal` extension).
-        "decimal" => {
-            arity(&lname, args, 1)?;
-            match decimal_from_value(&v[0]) {
-                Some(d) => Value::Text(d.to_decimal_string().into()),
-                None => Value::Null,
+        // `decimal(X [, N])` / `decimal_exp(X [, N])`: an optional N rounds to
+        // N significant digits (`decimal_round`); `decimal_exp` also keeps at
+        // least N digits in its scientific rendering.
+        "decimal" | "decimal_exp" => {
+            if v.is_empty() || v.len() > 2 {
+                return Err(wrong_arg_count(&lname));
             }
-        }
-        "decimal_exp" => {
-            arity(&lname, args, 1)?;
-            // Same value as `decimal(X)` (the `bTextOnly=0` interpretation), but
-            // rendered in scientific notation (`decimal_result_sci`).
-            match decimal_from_value(&v[0]) {
-                Some(d) => Value::Text(d.to_sci_string().into()),
+            let mut d = decimal_from_value(&v[0]);
+            let mut n = 0i64;
+            if v.len() == 2 {
+                n = decimal_safe_int(&v[1])?;
+                if let Some(d) = d.as_mut() {
+                    d.round(n);
+                }
+            }
+            match d {
+                Some(d) if lname == "decimal_exp" => Value::Text(d.to_sci_string_n(n).into()),
+                Some(d) => Value::Text(d.to_decimal_string().into()),
                 None => Value::Null,
             }
         }
@@ -1555,15 +1565,14 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             arity(&lname, args, 1)?;
             // `decimal_pow2(N)` acts only on an INTEGER argument; any other
             // storage class (text/real/blob/NULL) leaves the result unset → NULL.
-            // SQLite reads the argument with `sqlite3_value_int` (a 32-bit
-            // truncation) before its `|N|>20000` guard, and an out-of-range N
-            // makes `decimal_result_sci` see a NULL Decimal and raise the same
-            // out-of-memory error as `decimal_add`'s NULL path (not SQL NULL).
+            // N must fit in 32 bits (`decimalSafeInt`), and `|N| > 20000` yields
+            // NULL (`decimalPow2` fails, so no result is set).
             match &v[0] {
-                Value::Integer(n) => {
-                    match crate::util::decimal::Decimal::pow2((*n as i32) as i64) {
+                Value::Integer(_) => {
+                    let n = decimal_safe_int(&v[0])?;
+                    match crate::util::decimal::Decimal::pow2(n) {
                         Some(d) => Value::Text(d.to_sci_string().into()),
-                        None => return Err(Error::Error("out of memory".into())),
+                        None => Value::Null,
                     }
                 }
                 _ => Value::Null,
@@ -1584,7 +1593,8 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                     }
                     Value::Text(a.to_decimal_string().into())
                 }
-                _ => return Err(Error::Error("out of memory".into())),
+                // A NULL operand yields no Decimal, so no result is set: NULL.
+                _ => Value::Null,
             }
         }
         "decimal_mul" => {
@@ -1735,7 +1745,8 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                 None => Value::Null,
             }
         }
-        "printf" | "format" => super::datetime::printf(&v),
+        "printf" | "format" => super::datetime::printf_checked(&v)
+            .map_err(|_| Error::Error("string or blob too big".into()))?,
         _ => {
             // A user-defined function registered via `register_function`. Builtins
             // above take precedence; this fires only for an otherwise-unknown name.
@@ -2042,6 +2053,18 @@ fn soundex(s: &str) -> String {
 /// TEXT model is NUL-preserving (e.g. the JSON5 `\0` escape stores a real NUL
 /// character — see `tests/json5.rs`), and `length`/`unicode` count through it,
 /// so truncating TEXT here would be inconsistent with the rest of the engine.
+/// `decimalSafeInt`: the value as an `i64` (`sqlite3_value_int64`), which must
+/// fit in 32 bits.
+fn decimal_safe_int(v: &Value) -> Result<i64> {
+    let ii = eval::to_i64(v);
+    if !(-2147483648..=2147483647).contains(&ii) {
+        return Err(Error::Error(alloc::format!(
+            "value {ii} is too large: range limit -2147483648..+2147483647"
+        )));
+    }
+    Ok(ii)
+}
+
 /// Build a `Decimal` from a value the way SQLite's `decimal_new(_, bTextOnly=1)`
 /// does: every non-NULL input is parsed as decimal text (integers/reals via
 /// their text rendering, blobs as their raw bytes). NULL yields `None`, which

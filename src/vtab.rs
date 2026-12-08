@@ -3482,7 +3482,8 @@ impl Fts5Bm25 {
                 continue;
             }
             let norm = 1.0 - B + B * doc.dl / self.avgdl;
-            s += self.idf[t] * (f * (K1 + 1.0)) / (f + K1 * norm);
+            // Same association as `fts5Bm25Function`: idf * (num / den).
+            s += self.idf[t] * ((f * (K1 + 1.0)) / (f + K1 * norm));
         }
         -s
     }
