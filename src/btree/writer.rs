@@ -52,7 +52,7 @@ struct Split {
 pub fn create_table_root(wp: &mut WritePager) -> Result<u32> {
     let usable = wp.usable_size();
     let page_size = usable + wp.header().reserved_space as usize;
-    let root = wp.allocate_page()?;
+    let root = wp.allocate_root_page()?;
     let buf = serialize_leaf(page_size, usable, 0, &[], None)?;
     wp.write_page(root, buf)?;
     Ok(root)
@@ -503,7 +503,7 @@ pub fn table_has_empty_leaf(wp: &dyn PageSource, root: u32) -> Result<bool> {
 
 /// Build the on-page cell bytes for a table-leaf row, allocating overflow pages
 /// for any payload that does not fit locally.
-fn build_leaf_cell(wp: &mut WritePager, rowid: i64, payload: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn build_leaf_cell(wp: &mut WritePager, rowid: i64, payload: &[u8]) -> Result<Vec<u8>> {
     let usable = wp.usable_size();
     let (local_len, has_overflow) = payload_split(PageType::LeafTable, usable, payload.len());
 

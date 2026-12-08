@@ -48,6 +48,7 @@ use crate::vtab::{
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use eval::{ColumnInfo, EvalCtx, Params};
@@ -1132,7 +1133,7 @@ impl Connection {
                     && tr.tvf_args.is_none()
                     && let Ok(m) = self.table_meta(&tr.name, tr.alias.as_deref())
                 {
-                    cols.extend(m.columns);
+                    cols.extend(m.columns.iter().cloned());
                 }
             }
         }
@@ -1879,9 +1880,9 @@ impl Connection {
                         self.table_meta(&join.table.name, join.table.alias.as_deref()),
                     ) {
                         (Ok(fm), Ok(jm)) => {
-                            let mut cols = fm.columns;
+                            let mut cols = fm.columns.clone();
                             let left_width = cols.len();
-                            cols.extend(jm.columns);
+                            cols.extend(jm.columns.iter().cloned());
                             join_equi_cols(on, &cols, left_width).is_some()
                         }
                         _ => false,
@@ -2043,7 +2044,7 @@ impl Connection {
             return Ok(true);
         }
         // `<expr> IN (…)` walked via an expression index keyed by that expression.
-        for idx in &indexes {
+        for idx in indexes.iter() {
             let Some(exprs) = &idx.key_exprs else {
                 continue;
             };
@@ -3274,7 +3275,7 @@ impl Connection {
                         Ok(v) => v,
                         Err(_) => break 'seek,
                     };
-                    for idx in &inner_indexes {
+                    for idx in inner_indexes.iter() {
                         if idx.unique
                             && idx.partial.is_none()
                             && idx.key_exprs.is_none()
@@ -5399,7 +5400,7 @@ impl Connection {
                     // Automatic index: `pk` when its column set is the PRIMARY
                     // KEY's, otherwise a plain UNIQUE (`u`).
                     let cols = autoindex_number(&obj.name, &table)
-                        .and_then(|n| tmeta.as_ref().and_then(|m| m.unique.get(n - 1)))
+                        .and_then(|n| tmeta.as_ref().and_then(|m| m.autoindex_set(n)))
                         .map(|s| s.0.clone())
                         .unwrap_or_default();
                     let origin = if !pk_set.is_empty() && cols == pk_set {
@@ -5513,7 +5514,7 @@ impl Connection {
                 _ => Vec::new(),
             },
             None => autoindex_number(&obj.name, &obj.tbl_name)
-                .and_then(|n| tmeta.unique.get(n - 1))
+                .and_then(|n| tmeta.autoindex_set(n))
                 .map(|s| s.0.clone())
                 .unwrap_or_default()
                 .into_iter()
@@ -6003,7 +6004,7 @@ impl Connection {
                 }
             }
             let no_params = Params::default();
-            for idx in self.indexes_of(table)? {
+            for idx in self.indexes_of(table)?.iter() {
                 // quick_check skips the partial-index entry counts (they need the
                 // per-row predicate evaluation it omits).
                 if is_quick && idx.partial.is_some() {
@@ -6011,7 +6012,7 @@ impl Connection {
                 }
                 let expected = rows
                     .iter()
-                    .filter_map(|r| self.row_in_index(&idx, &meta, r, None, &no_params).ok())
+                    .filter_map(|r| self.row_in_index(idx, &meta, r, None, &no_params).ok())
                     .filter(|&keep| keep)
                     .count();
                 // Count the index b-tree's entries (an unreadable index tree was
@@ -6301,6 +6302,12 @@ impl Connection {
         F: Fn(&str, &str) -> core::cmp::Ordering + Send + 'static,
     {
         crate::value::register_collation(name, cmp);
+        // A newly registered name changes how a schema's `COLLATE <name>`
+        // resolves, so drop the memoized table/index metadata.
+        self.schema.clear_memo();
+        for db in self.attached.iter().chain(self.temp_db.as_ref()) {
+            db.schema.clear_memo();
+        }
     }
 
     /// Register a data-change notification callback — the equivalent of
@@ -7645,8 +7652,30 @@ impl Connection {
                     || table_names.contains(&alloc::format!("{name}_node")))
         };
 
-        // Build a compact copy in a throwaway in-memory database.
-        let mut tmp = Connection::open_memory()?;
+        // Build a compact copy in a throwaway in-memory database with the same
+        // page size and auto-vacuum mode (SQLite's VACUUM keeps both).
+        let (page_size, auto_vacuum, incremental) = {
+            let h = self.backend.source().header();
+            (
+                h.page_size,
+                h.largest_root_page != 0,
+                h.incremental_vacuum != 0,
+            )
+        };
+        let mut tmp = {
+            let vfs = crate::vfs::memory::MemoryVfs::new();
+            let main = vfs.open("main", OpenFlags::READ_WRITE_CREATE)?;
+            let mut db = WritePager::create(main, None, page_size)?;
+            db.commit()?;
+            Connection::from_pager(db)?
+        };
+        if auto_vacuum {
+            tmp.execute(if incremental {
+                "PRAGMA auto_vacuum=INCREMENTAL"
+            } else {
+                "PRAGMA auto_vacuum=FULL"
+            })?;
+        }
         // 1. Tables (this also recreates their automatic indexes). Skip a vtab's
         //    backing table — its `CREATE VIRTUAL TABLE` recreates it.
         for (ty, name, sql) in &objs {
@@ -7654,6 +7683,18 @@ impl Connection {
                 && !is_backing(name)
                 && let Some(s) = sql
             {
+                if name.len() >= 7 && name[..7].eq_ignore_ascii_case("sqlite_") {
+                    // An internal catalog table (`sqlite_sequence`, `sqlite_stat1`,
+                    // …): its name is reserved for user DDL, so create it through
+                    // the internal path — unless creating an AUTOINCREMENT table
+                    // above already made it (`sqlite_sequence`).
+                    if tmp.schema.table(name).is_none()
+                        && let Statement::CreateTable(ct) = sql::parse_one(s)?
+                    {
+                        tmp.exec_create_table(&ct, s)?;
+                    }
+                    continue;
+                }
                 tmp.execute(s)?;
             }
         }
@@ -7676,6 +7717,12 @@ impl Connection {
             {
                 continue;
             }
+            if !vtab_names.contains(name) {
+                // An ordinary table: copy its b-tree and every index's b-tree
+                // verbatim, in key order (SQLite's `xferOptimization`).
+                self.vacuum_copy_table(&mut tmp, name)?;
+                continue;
+            }
             let result = self.query(&alloc::format!("SELECT * FROM {}", quote(name)))?;
             let ncols = result.columns.len();
             if ncols == 0 {
@@ -7694,6 +7741,8 @@ impl Connection {
                 tmp.execute_params(&stmt, &params)?;
             }
         }
+        // Commit the raw b-tree copies (written straight to the pager).
+        tmp.backend.writer()?.commit()?;
         // 4. Views, then 5. triggers (last, so loading data didn't fire them).
         for (ty, _, sql) in &objs {
             if *ty == ObjectType::View
@@ -7735,6 +7784,54 @@ impl Connection {
             self.backend.writer()?.commit()?;
         }
         self.schema = Schema::read(self.backend.source())?;
+        Ok(())
+    }
+
+    /// VACUUM's data copy for one ordinary table: stream the table's b-tree (a
+    /// rowid table's `(rowid, record)` cells or a `WITHOUT ROWID` table's
+    /// clustered records) and each of its indexes' records, in key order and
+    /// byte for byte, into the freshly created (empty) same-named b-trees of
+    /// `tmp`, bulk-loading them bottom-up. This is SQLite's transfer
+    /// optimization: no row is decoded, re-evaluated, or searched for.
+    fn vacuum_copy_table(&self, tmp: &mut Connection, name: &str) -> Result<()> {
+        let src = self.backend.source();
+        let Some(src_obj) = self.schema.table(name) else {
+            return Ok(());
+        };
+        let Some(dst_root) = tmp.schema.table(name).map(|o| o.rootpage) else {
+            return Ok(());
+        };
+        let without_rowid = self.table_meta(name, None)?.without_rowid;
+        {
+            let w = tmp.backend.writer()?;
+            if without_rowid {
+                let mut cur = IndexCursor::new(src, src_obj.rootpage);
+                let mut it = core::iter::from_fn(|| cur.next().transpose());
+                crate::btree::bulk::bulk_load_index(w, dst_root, &mut it)?;
+            } else {
+                let mut cur = TableCursor::new(src, src_obj.rootpage);
+                let mut started = false;
+                let mut it = core::iter::from_fn(|| {
+                    let ok = if started { cur.next() } else { cur.first() };
+                    started = true;
+                    match ok {
+                        Ok(false) => None,
+                        Ok(true) => Some(cur.rowid().and_then(|r| Ok((r, cur.payload()?)))),
+                        Err(e) => Some(Err(e)),
+                    }
+                });
+                crate::btree::bulk::bulk_load_table(w, dst_root, &mut it)?;
+            }
+        }
+        for obj in self.schema.indexes_on(name) {
+            let Some(dst) = tmp.schema.index(&obj.name).map(|o| o.rootpage) else {
+                continue;
+            };
+            let w = tmp.backend.writer()?;
+            let mut cur = IndexCursor::new(src, obj.rootpage);
+            let mut it = core::iter::from_fn(|| cur.next().transpose());
+            crate::btree::bulk::bulk_load_index(w, dst, &mut it)?;
+        }
         Ok(())
     }
 
@@ -7879,7 +7976,7 @@ impl Connection {
                     new_rows.push((tname.clone(), None, alloc::format!("{n}")));
                 }
             } else if n > 0 {
-                for idx in &indexes {
+                for idx in indexes.iter() {
                     let stat = index_stat_string(&idx.cols, &idx.collations, &rows);
                     new_rows.push((tname.clone(), Some(idx.name.clone()), stat));
                     // STAT4 samples for this index. Expression indexes are skipped
@@ -8720,11 +8817,21 @@ impl Connection {
             Vec::new()
         };
         let mut schema_rowid = next + 1;
-        for (n, (set, _, _)) in unique.iter().enumerate() {
-            // The clustered PRIMARY KEY of a WITHOUT ROWID table gets no b-tree.
+        // SQLite numbers autoindexes in constraint order. The clustered PRIMARY
+        // KEY of a WITHOUT ROWID table gets no b-tree but still takes a number —
+        // except when declared in the `INTEGER PRIMARY KEY` form, which
+        // `sqlite3AddPrimaryKey` records as `iPKey` without creating an index.
+        let wr_ipk_unnumbered = ct.without_rowid && find_integer_primary_key(ct).is_some();
+        let mut n = 0usize;
+        for (set, _, _) in unique.iter() {
             if ct.without_rowid && *set == pk {
+                if !wr_ipk_unnumbered {
+                    n += 1;
+                }
                 continue;
             }
+            n += 1;
+            let n = n - 1;
             let idx_root = create_index_root(self.backend.writer()?)?;
             let idx_row = encode_record(&[
                 Value::Text("index".into()),
@@ -9216,7 +9323,7 @@ impl Connection {
         if !pk.is_empty() && same_set(&pk, &ref_cols) {
             return Ok(false);
         }
-        for idx in self.indexes_of(&fk.ref_table)? {
+        for idx in self.indexes_of(&fk.ref_table)?.iter() {
             if idx.unique && idx.partial.is_none() {
                 let names: Vec<String> = idx
                     .cols
@@ -9964,10 +10071,10 @@ impl Connection {
         delete_table(self.backend.writer()?, meta.root, rowid)?;
         // An `ON DELETE CASCADE` row deletion counts toward `total_changes()`.
         self.bump_total_changes(1);
-        // This delete can leave an empty leaf in the child b-tree; the top-level
-        // DML compacts it once the statement finishes (per-row compaction here
-        // would be O(rows²)).
-        self.cascade_compact.borrow_mut().insert(table.to_string());
+        // `delete_table` rebalances the leaf it shrinks (merging an emptied
+        // one away, like SQLite's `balance_nonroot`), so no post-statement
+        // compaction of this table is needed — queueing it for one walked the
+        // whole b-tree once per REPLACE / cascading delete.
         let indexes = self.indexes_of(table)?;
         if !indexes.is_empty() {
             let removed = match &old {
@@ -12109,8 +12216,18 @@ impl Connection {
             // Resolve UNIQUE / PRIMARY KEY (incl. rowid) conflicts in SQLite's
             // constraint-check order (so the winning action + named constraint
             // match when several differently-declared constraints are violated).
-            let violations =
-                self.find_conflicts_ordered(&ins.table, &meta, rowid, &values, None, params)?;
+            // A rowid just taken as the b-tree maximum + 1 (or a random pick
+            // verified free) cannot collide, unless a BEFORE INSERT trigger may
+            // have inserted it meanwhile: like SQLite's `OP_NewRowid`, skip the
+            // rowid probe then.
+            let rowid_free = rowid_auto
+                && !meta.autoincrement
+                && self
+                    .triggers_for(&ins.table, TrigEvent::Insert, TriggerTiming::Before)
+                    .is_ok_and(|t| t.is_empty());
+            let violations = self.find_conflicts_ordered_with(
+                &ins.table, &meta, rowid, rowid_free, &values, None, params,
+            )?;
             if !violations.is_empty() {
                 // An `ON CONFLICT … DO …` upsert clause intercepts the conflict,
                 // but only when the conflict is on the index it targets (a bare
@@ -12213,7 +12330,7 @@ impl Connection {
             // `last_insert_rowid()` tracks the most recent insert (a later insert
             // from an AFTER trigger overwrites this, matching SQLite).
             self.last_insert_rowid.set(rowid);
-            for idx in &indexes {
+            for idx in indexes.iter() {
                 if !self.row_in_index(idx, &meta, &index_values, Some(rowid), params)? {
                     continue; // partial index excludes this row
                 }
@@ -12547,12 +12664,14 @@ impl Connection {
         table: &str,
         meta: &TableMeta,
         rowid: i64,
+        rowid_free: bool,
         values: &[Value],
         params: &Params,
     ) -> Result<Vec<(i64, Vec<Value>)>> {
         let mut ids: alloc::collections::BTreeSet<i64> = alloc::collections::BTreeSet::new();
-        // A rowid / INTEGER PRIMARY KEY collision: seek the table b-tree by rowid.
-        if self.read_row(meta, rowid)?.is_some() {
+        // A rowid / INTEGER PRIMARY KEY collision: seek the table b-tree by rowid
+        // (unless the caller knows the rowid is unused).
+        if !rowid_free && self.read_row(meta, rowid)?.is_some() {
             ids.insert(rowid);
         }
         // Every UNIQUE index — the automatic indexes of the inline UNIQUE / PRIMARY
@@ -12600,7 +12719,24 @@ impl Connection {
         exclude: Option<i64>,
         params: &Params,
     ) -> Result<Vec<Violation>> {
-        let candidates = self.conflict_candidates(table, meta, rowid, values, params)?;
+        self.find_conflicts_ordered_with(table, meta, rowid, false, values, exclude, params)
+    }
+
+    /// [`find_conflicts_ordered`](Self::find_conflicts_ordered), skipping the
+    /// rowid probe when `rowid_free` (the rowid is known to be unused).
+    #[allow(clippy::too_many_arguments)]
+    fn find_conflicts_ordered_with(
+        &self,
+        table: &str,
+        meta: &TableMeta,
+        rowid: i64,
+        rowid_free: bool,
+        values: &[Value],
+        exclude: Option<i64>,
+        params: &Params,
+    ) -> Result<Vec<Violation>> {
+        let candidates =
+            self.conflict_candidates(table, meta, rowid, rowid_free, values, params)?;
         let live = |er: i64| Some(er) != exclude;
         let mut violations: Vec<Violation> = Vec::new();
 
@@ -13037,7 +13173,7 @@ impl Connection {
             s.sort_unstable();
             candidates.push((s, false));
         }
-        for idx in self.indexes_of(table)? {
+        for idx in self.indexes_of(table)?.iter() {
             if !idx.unique || idx.cols.is_empty() {
                 continue; // non-unique, or an expression index (no plain columns)
             }
@@ -13279,7 +13415,7 @@ impl Connection {
             // A base-table target's columns refine the alias check (a missing
             // `x.col` is rejected by name); a view/vtab target passes `None`.
             let cols = if !self.is_virtual_table(&d.table) && !self.is_view(&d.table) {
-                Some(self.table_meta(&d.table, None)?.columns)
+                Some(self.table_meta(&d.table, None)?.columns.clone())
             } else {
                 None
             };
@@ -13500,7 +13636,7 @@ impl Connection {
             // A base-table target's columns refine the alias check (a missing
             // `x.col` is rejected by name); a view/vtab target passes `None`.
             let cols = if !self.is_virtual_table(&u.table) && !self.is_view(&u.table) {
-                Some(self.table_meta(&u.table, None)?.columns)
+                Some(self.table_meta(&u.table, None)?.columns.clone())
             } else {
                 None
             };
@@ -13782,7 +13918,38 @@ impl Connection {
         let mut affected = 0;
         // Index entries move row by row; triggers, FK actions, or a missing
         // entry fall back to the full rebuild at the end.
-        let mut upd_rebuild = self.foreign_keys || self.table_has_triggers(&upd.table);
+        let has_triggers = self.table_has_triggers(&upd.table);
+        let mut upd_rebuild = self.foreign_keys || has_triggers;
+        // Which indexes / uniqueness constraints this UPDATE can possibly
+        // affect: like SQLite (`indexColumnIsBeingUpdated`), an index none of
+        // whose key columns is assigned keeps its entry, and a UNIQUE constraint
+        // over unassigned columns cannot newly collide (the row already
+        // satisfied it). Generated columns may change with any assignment, and
+        // expression / partial indexes are always treated as affected.
+        let col_changed: Vec<bool> = (0..meta.columns.len())
+            .map(|i| {
+                meta.is_generated(i)
+                    || changed
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&meta.columns[i].name))
+            })
+            .collect();
+        let idx_touched: Vec<bool> = indexes
+            .iter()
+            .map(|idx| {
+                idx.key_exprs.is_some()
+                    || idx.partial.is_some()
+                    || idx.cols.iter().any(|&c| col_changed[c])
+            })
+            .collect();
+        let unique_touched = indexes
+            .iter()
+            .zip(&idx_touched)
+            .any(|(idx, &t)| idx.unique && t)
+            || meta
+                .unique
+                .iter()
+                .any(|(set, _, _)| set.iter().any(|&c| col_changed[c]));
         for (rowid, old_row, mut values) in prepared {
             // An UPDATE of the INTEGER PRIMARY KEY (the rowid) must leave it an
             // integer; NULL or a non-integer (after affinity) is a datatype
@@ -13866,14 +14033,21 @@ impl Connection {
             // UNIQUE/PK conflict against any other row, resolved in SQLite's
             // constraint-check order. `UPDATE OR IGNORE` skips this row;
             // `UPDATE OR REPLACE` deletes the conflicting rows first.
-            let violations = self.find_conflicts_ordered(
-                &upd.table,
-                &meta,
-                new_rowid,
-                &values,
-                Some(rowid),
-                params,
-            )?;
+            // The row's own key columns are untouched (and no trigger edited
+            // it): it cannot newly collide, so skip the probe entirely.
+            let row_untouched = new_rowid == rowid && !before_fired && !has_triggers;
+            let violations = if row_untouched && !unique_touched {
+                Vec::new()
+            } else {
+                self.find_conflicts_ordered(
+                    &upd.table,
+                    &meta,
+                    new_rowid,
+                    &values,
+                    Some(rowid),
+                    params,
+                )?
+            };
             let override_oc = upd.on_conflict_explicit.then_some(upd.on_conflict);
             match self.resolve_conflict(&violations, override_oc, &meta) {
                 ConflictOutcome::None => {}
@@ -13905,6 +14079,7 @@ impl Connection {
             if !self.update_index_entries(
                 &meta,
                 &indexes,
+                row_untouched.then_some(&idx_touched[..]),
                 (&old_row, rowid),
                 (&new_full, new_rowid),
             )? {
@@ -14133,24 +14308,19 @@ impl Connection {
                 Vec::new()
             };
             wr_extend_descs(&mut key_descs, &colls, &trailing_descs);
-            let w = self.backend.writer()?;
-            let root = create_index_root(w)?;
-            for (row, &k) in rows.iter().zip(&keep) {
-                if k {
-                    insert_index(
-                        w,
-                        root,
-                        &wr_index_key(
-                            &cols,
-                            &trailing_pk,
-                            &realify_columns_for_storage(&tmeta, row),
-                        ),
-                        &key_colls,
-                        &key_descs,
-                    )?;
-                }
-            }
-            root
+            let keys: Vec<Vec<u8>> = rows
+                .iter()
+                .zip(&keep)
+                .filter(|&(_, &k)| k)
+                .map(|(row, _)| {
+                    wr_index_key(
+                        &cols,
+                        &trailing_pk,
+                        &realify_columns_for_storage(&tmeta, row),
+                    )
+                })
+                .collect();
+            crate::btree::build_index(self.backend.writer()?, keys, &key_colls, &key_descs)?
         } else {
             let rows = self.scan_table(&tmeta)?;
             // Precompute the key bytes of every included row (column values, or
@@ -14189,12 +14359,7 @@ impl Connection {
             if ci.unique && unique_index_conflict(&uniq, &colls) {
                 return Err(Error::Constraint(uniq_msg()));
             }
-            let w = self.backend.writer()?;
-            let root = create_index_root(w)?;
-            for key in &keys {
-                insert_index(w, root, key, &colls, &descs)?;
-            }
-            root
+            crate::btree::build_index(self.backend.writer()?, keys, &colls, &descs)?
         };
         let w = self.backend.writer()?;
         let schema_row = encode_record(&[
@@ -17528,15 +17693,30 @@ impl Connection {
             }
         }
 
-        // Read the rows, drop the column's value from each.
-        let new_rows: Vec<(i64, Vec<Value>)> = self
-            .scan_table(&meta)?
-            .into_iter()
-            .map(|(rid, mut vals)| {
-                vals.remove(pos);
-                (rid, vals)
-            })
-            .collect();
+        // Read the rows, drop the column's value from each. A WITHOUT ROWID
+        // table's rows live in its clustered index b-tree (no rowids).
+        type Rows = (Vec<(i64, Vec<Value>)>, Vec<Vec<Value>>);
+        let (new_rows, wr_rows): Rows = if meta.without_rowid {
+            let rows = self
+                .scan_without_rowid(&meta)?
+                .into_iter()
+                .map(|mut vals| {
+                    vals.remove(pos);
+                    vals
+                })
+                .collect();
+            (Vec::new(), rows)
+        } else {
+            let rows = self
+                .scan_table(&meta)?
+                .into_iter()
+                .map(|(rid, mut vals)| {
+                    vals.remove(pos);
+                    (rid, vals)
+                })
+                .collect();
+            (rows, Vec::new())
+        };
 
         // Update the schema's CREATE TABLE text.
         ct.columns.remove(pos);
@@ -17561,6 +17741,18 @@ impl Connection {
         })?;
         self.schema = Schema::read(self.backend.source())?;
         let new_meta = self.table_meta(&a.table, None)?;
+
+        if new_meta.without_rowid {
+            // Re-encode every row into the narrowed PK-first storage order, then
+            // rebuild the secondary indexes (their trailing-PK keys moved too).
+            self.rewrite_without_rowid(&new_meta, wr_rows.into_iter())?;
+            self.rebuild_wr_indexes(&new_meta, &a.table)?;
+            let w = self.backend.writer()?;
+            let cookie = w.header().schema_cookie.wrapping_add(1);
+            w.header_mut().schema_cookie = cookie;
+            self.schema = Schema::read(self.backend.source())?;
+            return Ok(());
+        }
 
         // Rewrite the table b-tree with the narrowed rows.
         clear_table(self.backend.writer()?, new_meta.root)?;
@@ -17874,7 +18066,7 @@ impl Connection {
             return Err(Error::Error(alloc::format!("no such index: {n}")));
         }
         let src = self.backend.source();
-        for idx in &indexes {
+        for idx in indexes.iter() {
             if let Some(IndexHint::IndexedBy(n)) = hint
                 && !idx.name.eq_ignore_ascii_case(n)
             {
@@ -18032,7 +18224,7 @@ impl Connection {
         {
             return Err(Error::Error(alloc::format!("no such index: {n}")));
         }
-        for idx in &indexes {
+        for idx in indexes.iter() {
             if let Some(IndexHint::IndexedBy(n)) = hint
                 && !idx.name.eq_ignore_ascii_case(n)
             {
@@ -18150,7 +18342,7 @@ impl Connection {
         // sqlite_stat4 samples (`Some(matched_rows)`), whether it covers, and its
         // key width — the inputs to the scan-vs-seek cost comparison below.
         let mut best_stat4: Option<(u64, bool, i16)> = None;
-        for idx in self.indexes_of(table_name)? {
+        for idx in self.indexes_of(table_name)?.iter() {
             if let Some(IndexHint::IndexedBy(n)) = hint
                 && !idx.name.eq_ignore_ascii_case(n)
             {
@@ -18192,7 +18384,7 @@ impl Connection {
             // stat1-present branch is touched, so databases without ANALYZE keep
             // the sentinel behaviour byte-for-byte.
             let stat4_est = stat1_row.and_then(|ai_row_est| {
-                self.stat4_equal_est(&idx, matched, eqs, is_null_cols, ai_row_est)
+                self.stat4_equal_est(idx, matched, eqs, is_null_cols, ai_row_est)
             });
             let est = stat4_est.unwrap_or(est);
             // A covering candidate holds every referenced column; `seek_index_covers`
@@ -18201,7 +18393,7 @@ impl Connection {
             let covering = sel
                 .map(|s| self.seek_index_covers(s, meta, &idx.cols, where_expr))
                 .unwrap_or(false);
-            let width = width_of(&idx);
+            let width = width_of(idx);
             // Sort key: est asc, covering-first (`!covering` asc), narrower width
             // asc, newest (root desc). Width models sqlite's per-row index cost
             // (a narrower index is cheaper to walk for the same matched rows), and
@@ -18216,7 +18408,7 @@ impl Connection {
                 Some((bk, _, _)) => key < *bk,
             };
             if take {
-                best = Some((key, idx, matched));
+                best = Some((key, idx.clone(), matched));
                 best_stat4 = stat4_est.map(|e| (e, covering, width));
             }
         }
@@ -18500,7 +18692,7 @@ impl Connection {
         // not port (it may prefer a *different, more selective* index rather than
         // fall back to a scan).
         let mut n_candidates = 0usize;
-        for idx in self.indexes_of(table_name)? {
+        for idx in self.indexes_of(table_name)?.iter() {
             if let Some(IndexHint::IndexedBy(n)) = hint
                 && !idx.name.eq_ignore_ascii_case(n)
             {
@@ -18528,7 +18720,7 @@ impl Connection {
             let key: RangeKey = if covering {
                 (
                     false,
-                    self.index_seek_width(table_name, &idx),
+                    self.index_seek_width(table_name, idx),
                     core::cmp::Reverse(idx.root),
                 )
             } else {
@@ -18536,7 +18728,7 @@ impl Connection {
             };
             if best_key.is_none_or(|bk| key < bk) {
                 best_key = Some(key);
-                best = Some(idx);
+                best = Some(idx.clone());
             }
         }
 
@@ -19024,13 +19216,13 @@ impl Connection {
         params: &Params,
     ) -> Result<Option<Vec<InputRow>>> {
         let hint = sel.from.as_ref().and_then(|f| f.first.index_hint.as_ref());
-        for idx in self.indexes_of(table_name)? {
+        for idx in self.indexes_of(table_name)?.iter() {
             if let Some(IndexHint::IndexedBy(n)) = hint
                 && !idx.name.eq_ignore_ascii_case(n)
             {
                 continue;
             }
-            if let Some((key, colls)) = self.partial_expr_seek(&idx, where_expr, meta, params)? {
+            if let Some((key, colls)) = self.partial_expr_seek(idx, where_expr, meta, params)? {
                 // Expression indexes don't map keys back to table columns, so they
                 // are never a covering seek here; fetch table rows by rowid (a
                 // superset re-filtered by `run_core`). Expression-index keys seek
@@ -19311,7 +19503,7 @@ impl Connection {
                 // has a range bound (and, for a partial index, whose predicate the
                 // WHERE guarantees). Always a non-covering fetch — `eqp_access`
                 // mirrors this in its partial/expression range fallback.
-                for idx in &indexes {
+                for idx in indexes.iter() {
                     if let Some(IndexHint::IndexedBy(n)) = hint
                         && !idx.name.eq_ignore_ascii_case(n)
                     {
@@ -19679,7 +19871,7 @@ impl Connection {
                     .map(|v| alloc::vec![aff.coerce(v.clone())])
                     .collect();
                 // A plain index whose leading column is the IN column.
-                for idx in &indexes {
+                for idx in indexes.iter() {
                     if !by_name(idx) || idx.partial.is_some() || idx.key_exprs.is_some() {
                         continue;
                     }
@@ -19705,7 +19897,7 @@ impl Connection {
                     }
                 }
                 // A3b: a partial index on the IN column with its predicate proven.
-                for idx in &indexes {
+                for idx in indexes.iter() {
                     if !by_name(idx) || idx.key_exprs.is_some() || idx.partial.is_none() {
                         continue;
                     }
@@ -19724,7 +19916,7 @@ impl Connection {
         }
 
         // A3b: an expression index keyed by `<expr>` with `<expr> IN (…)`.
-        for idx in &indexes {
+        for idx in indexes.iter() {
             if !by_name(idx) {
                 continue;
             }
@@ -19766,7 +19958,7 @@ impl Connection {
         col: usize,
         hint: Option<&IndexHint>,
     ) -> Result<Option<(u32, crate::value::Collation)>> {
-        for idx in &self.indexes_of(table_name)? {
+        for idx in self.indexes_of(table_name)?.iter() {
             if let Some(IndexHint::IndexedBy(n)) = hint
                 && !idx.name.eq_ignore_ascii_case(n)
             {
@@ -22159,7 +22351,7 @@ impl Connection {
                         alloc::vec![alloc::format!(
                             "SEARCH {label} USING INTEGER PRIMARY KEY (rowid=?){left_suffix}"
                         )],
-                        inner_meta.columns,
+                        inner_meta.columns.clone(),
                     )
                 } else if let Some((_, inner_meta, idx)) = self.index_join_seek(join, &left_columns)
                 {
@@ -22186,7 +22378,7 @@ impl Connection {
                             "SEARCH {label} USING {kind} {} ({col}=?){left_suffix}",
                             idx.name
                         )],
-                        inner_meta.columns,
+                        inner_meta.columns.clone(),
                     )
                 } else if let Some((_, inner_meta)) =
                     self.without_rowid_pk_join_seek(join, &left_columns)
@@ -22196,7 +22388,7 @@ impl Connection {
                         alloc::vec![alloc::format!(
                             "SEARCH {label} USING PRIMARY KEY ({col}=?){left_suffix}"
                         )],
-                        inner_meta.columns,
+                        inner_meta.columns.clone(),
                     )
                 } else {
                     let jcols = self.resolve_join_source(&join.table, params)?.0;
@@ -22793,7 +22985,7 @@ impl Connection {
             // A secondary index whose leading column(s) the WHERE constrains by
             // equality (matches try_without_rowid_index_seek). Its records carry
             // the PK columns, so covering accounts for idx.cols ∪ pk.
-            for idx in self.indexes_of(table)? {
+            for idx in self.indexes_of(table)?.iter() {
                 if idx.partial.is_some() || idx.key_exprs.is_some() {
                     continue;
                 }
@@ -22837,7 +23029,7 @@ impl Connection {
             let mut ranges: alloc::collections::BTreeMap<usize, RangeBound> =
                 alloc::collections::BTreeMap::new();
             collect_range_constraints(where_expr, &meta.columns, params, &mut ranges);
-            for idx in self.indexes_of(table)? {
+            for idx in self.indexes_of(table)?.iter() {
                 if idx.partial.is_some() || idx.key_exprs.is_some() {
                     continue;
                 }
@@ -22980,9 +23172,9 @@ impl Connection {
         // Partial / expression equality seek — in lockstep with the same
         // fallback in `try_index_lookup` (plain column indexes win first; this
         // fires only when none applied). `partial_expr_seek` proves eligibility.
-        for idx in self.indexes_of(table)? {
+        for idx in self.indexes_of(table)?.iter() {
             if self
-                .partial_expr_seek(&idx, where_expr, meta, params)?
+                .partial_expr_seek(idx, where_expr, meta, params)?
                 .is_some()
             {
                 let cond = match &idx.key_exprs {
@@ -23080,8 +23272,8 @@ impl Connection {
 
         // A3b: a partial or expression index range seek (mirrors the
         // `partial_expr_range` fallback in try_index_range; always non-covering).
-        for idx in self.indexes_of(table)? {
-            if let Some((bound, _)) = self.partial_expr_range(&idx, where_expr, meta, params) {
+        for idx in self.indexes_of(table)?.iter() {
+            if let Some((bound, _)) = self.partial_expr_range(idx, where_expr, meta, params) {
                 let cond = |name: &str| match (&bound.lower, &bound.upper) {
                     (Some(_), Some(_)) => alloc::format!("{name}>? AND {name}<?"),
                     (Some(_), None) => alloc::format!("{name}>?"),
@@ -23117,11 +23309,11 @@ impl Connection {
                 ));
             }
             // A3b: a partial index on the IN column with its predicate proven.
-            for idx in self.indexes_of(table)? {
+            for idx in self.indexes_of(table)?.iter() {
                 if idx.key_exprs.is_some() || idx.partial.is_none() {
                     continue;
                 }
-                if idx.cols.first() == Some(&col) && partial_pred_guaranteed(&idx, where_expr) {
+                if idx.cols.first() == Some(&col) && partial_pred_guaranteed(idx, where_expr) {
                     let name = &meta.columns[col].name;
                     return Ok(alloc::format!(
                         "SEARCH {label} USING INDEX {} ({name}=?)",
@@ -23131,14 +23323,14 @@ impl Connection {
             }
         }
         // A3b: an expression index keyed by `<expr>` with `<expr> IN (…)`.
-        for idx in self.indexes_of(table)? {
+        for idx in self.indexes_of(table)?.iter() {
             let Some(exprs) = &idx.key_exprs else {
                 continue;
             };
             let [key_expr] = exprs.as_slice() else {
                 continue;
             };
-            if partial_pred_guaranteed(&idx, where_expr)
+            if partial_pred_guaranteed(idx, where_expr)
                 && find_expr_in_values(key_expr, where_expr, params).is_some()
             {
                 return Ok(alloc::format!(
@@ -23197,7 +23389,16 @@ impl Connection {
         Ok(())
     }
 
-    fn indexes_of(&self, table: &str) -> Result<Vec<IndexMeta>> {
+    /// Every index on `table` (memoized in the schema catalog, like
+    /// [`table_meta`](Self::table_meta)).
+    fn indexes_of(&self, table: &str) -> Result<Rc<Vec<IndexMeta>>> {
+        let mut key = String::with_capacity(table.len() + 8);
+        key.push_str("idxs\0");
+        key.push_str(table);
+        self.schema.memo(&key, || self.build_indexes_of(table))
+    }
+
+    fn build_indexes_of(&self, table: &str) -> Result<Vec<IndexMeta>> {
         let tmeta = match self.schema.table(table) {
             Some(_) => self.table_meta(table, None)?,
             None => return Ok(Vec::new()),
@@ -23232,7 +23433,7 @@ impl Connection {
                 // Automatic index: its columns are the n-th UNIQUE/PK set.
                 None => {
                     if let Some(n) = autoindex_number(&obj.name, table)
-                        && let Some((cols, _, descs)) = tmeta.unique.get(n - 1)
+                        && let Some((cols, _, descs)) = tmeta.autoindex_set(n)
                     {
                         let collations = self.col_collations(&tmeta, cols);
                         // `descs` is populated per key column by
@@ -23423,17 +23624,23 @@ impl Connection {
 
     /// Incrementally move a row's index entries from its `old` image to its
     /// `new` one (an UPDATE), skipping indexes whose key is unchanged.
+    /// `touched`, when given (aligned with `indexes`), marks the indexes whose
+    /// key can have changed; the others are skipped without computing keys.
     /// Returns `false` if an old entry was missing (caller rebuilds).
     fn update_index_entries(
         &mut self,
         tmeta: &TableMeta,
         indexes: &[IndexMeta],
+        touched: Option<&[bool]>,
         old: (&[Value], i64),
         new: (&[Value], i64),
     ) -> Result<bool> {
         let no_params = Params::default();
         let mut all_found = true;
-        for idx in indexes {
+        for (i, idx) in indexes.iter().enumerate() {
+            if touched.is_some_and(|t| !t[i]) {
+                continue;
+            }
             let old_key = if self.row_in_index(idx, tmeta, old.0, Some(old.1), &no_params)? {
                 Some(self.index_key_bytes(idx, tmeta, old.0, old.1, &no_params)?)
             } else {
@@ -24914,7 +25121,7 @@ impl Connection {
         if seekable(lead) {
             return None;
         }
-        for idx in self.indexes_of(&t.name).ok()? {
+        for idx in self.indexes_of(&t.name).ok()?.iter() {
             if idx.partial.is_some() || idx.key_exprs.is_some() {
                 continue;
             }
@@ -25140,7 +25347,7 @@ impl Connection {
         // in order instead of walking `ia` and sorting `b`, matching sqlite.
         type OrderKey = (usize, bool, i16, core::cmp::Reverse<u32>);
         let mut best: Option<(OrderKey, OrderIndexScan)> = None;
-        for idx in self.indexes_of(&t.name).ok()? {
+        for idx in self.indexes_of(&t.name).ok()?.iter() {
             if idx.partial.is_some() || idx.key_exprs.is_some() {
                 continue;
             }
@@ -25218,17 +25425,17 @@ impl Connection {
             let key: OrderKey = (
                 sorted_suffix,
                 !covering,
-                self.index_seek_width(&t.name, &idx),
+                self.index_seek_width(&t.name, idx),
                 core::cmp::Reverse(idx.root),
             );
             if best.as_ref().is_none_or(|(bk, _)| key < *bk) {
                 best = Some((
                     key,
                     OrderIndexScan {
-                        name: idx.name,
+                        name: idx.name.clone(),
                         root: idx.root,
-                        colls: idx.collations,
-                        cols: idx.cols,
+                        colls: idx.collations.clone(),
+                        cols: idx.cols.clone(),
                         descending,
                         covering,
                         sorted_suffix,
@@ -25275,10 +25482,7 @@ impl Connection {
         let Ok(indexes) = self.indexes_of(&from.first.name) else {
             return 0;
         };
-        let Some(idx) = indexes
-            .into_iter()
-            .find(|i| i.name.eq_ignore_ascii_case(&name))
-        else {
+        let Some(idx) = indexes.iter().find(|i| i.name.eq_ignore_ascii_case(&name)) else {
             return 0;
         };
         let label = from.first.alias.as_deref().unwrap_or(&from.first.name);
@@ -25564,7 +25768,7 @@ impl Connection {
         // grouping b-tree — skip this bail.
         let first = key_cols[0];
         if !not_indexed && let Ok(indexes) = self.indexes_of(tname) {
-            for idx in indexes {
+            for idx in indexes.iter() {
                 if idx.partial.is_none()
                     && idx.key_exprs.is_none()
                     && idx.cols.first() == Some(&first)
@@ -25716,12 +25920,13 @@ impl Connection {
         let covering: Vec<_> = self
             .indexes_of(&t.name)
             .ok()?
-            .into_iter()
-            .filter(|idx| {
+            .iter()
+            .filter(|&idx| {
                 idx.partial.is_none()
                     && idx.key_exprs.is_none()
                     && self.query_cols_covered(sel, meta, &idx.cols)
             })
+            .cloned()
             .collect();
         // A `GROUP BY` / `DISTINCT` / `ORDER BY` query walks the index to produce
         // its keys in order (avoiding a full sort — for a partial sort the index
@@ -25823,12 +26028,13 @@ impl Connection {
         // cost choice `covering_scan` makes for a bare projection.
         self.indexes_of(&tref.name)
             .ok()?
-            .into_iter()
-            .filter(|idx| {
+            .iter()
+            .filter(|&idx| {
                 idx.partial.is_none()
                     && idx.key_exprs.is_none()
                     && self.table_cols_covered_by_index(sel, from, tref, meta, idx)
             })
+            .cloned()
             .map(|idx| {
                 let widx: u32 = idx.cols.iter().map(|&c| szest_of(c)).sum::<u32>() + 1;
                 (logest(u64::from(widx) * 4), idx)
@@ -29569,7 +29775,9 @@ impl Connection {
                     return Err(Error::Unsupported("VDBE window: non-plain source"));
                 }
                 rowid_source = true;
-                self.table_meta(&tref.name, tref.alias.as_deref())?.columns
+                self.table_meta(&tref.name, tref.alias.as_deref())?
+                    .columns
+                    .clone()
             }
         };
         let ncols = columns.len();
@@ -29658,7 +29866,7 @@ impl Connection {
                 return None;
             }
             let meta = self.table_meta(&tref.name, tref.alias.as_deref()).ok()?;
-            cols.extend(meta.columns);
+            cols.extend(meta.columns.iter().cloned());
         }
         Some(cols)
     }
@@ -29772,7 +29980,7 @@ impl Connection {
             Err(Error::Unsupported("VDBE window: non-plain join source"))
         } else {
             let meta = self.table_meta(&tref.name, tref.alias.as_deref())?;
-            Ok(meta.columns)
+            Ok(meta.columns.clone())
         }
     }
 
@@ -30897,11 +31105,12 @@ impl Connection {
                 }
                 None => sel,
             };
-            let mut first_meta = self
-                .table_meta(&from.first.name, from.first.alias.as_deref())
-                .map_err(|e| {
-                    Self::qualify_missing(from.first.schema.as_deref(), &from.first.name, e)
-                })?;
+            let mut first_meta = Rc::unwrap_or_clone(
+                self.table_meta(&from.first.name, from.first.alias.as_deref())
+                    .map_err(|e| {
+                        Self::qualify_missing(from.first.schema.as_deref(), &from.first.name, e)
+                    })?,
+            );
             // This fast path is only reached for a main-database base table (a
             // non-main source returned earlier); stamp the `main` origin so the
             // `*`-wildcard and correlated-subquery validators see the column's
@@ -32204,7 +32413,7 @@ impl Connection {
         &self,
         join: &Join,
         left_columns: &[ColumnInfo],
-    ) -> Option<(usize, TableMeta)> {
+    ) -> Option<(usize, Rc<TableMeta>)> {
         // Only plain INNER / LEFT joins with a single `ON` equality — never
         // NATURAL / USING / CROSS / RIGHT / FULL.
         if !matches!(join.kind, JoinKind::Inner | JoinKind::Left)
@@ -32278,7 +32487,7 @@ impl Connection {
         &self,
         join: &Join,
         left_columns: &[ColumnInfo],
-    ) -> Option<(usize, TableMeta, IndexMeta)> {
+    ) -> Option<(usize, Rc<TableMeta>, IndexMeta)> {
         if !matches!(join.kind, JoinKind::Inner | JoinKind::Left)
             || join.natural
             || !join.using.is_empty()
@@ -32333,9 +32542,12 @@ impl Connection {
         // partial, not expression). Pick the first such index by catalog order so
         // the choice is deterministic and matches the EQP emitter.
         let indexes = self.indexes_of(&tref.name).ok()?;
-        let idx = indexes.into_iter().find(|i| {
-            i.partial.is_none() && i.key_exprs.is_none() && i.cols.first() == Some(&inner_idx)
-        })?;
+        let idx = indexes
+            .iter()
+            .find(|i| {
+                i.partial.is_none() && i.key_exprs.is_none() && i.cols.first() == Some(&inner_idx)
+            })?
+            .clone();
         // SQLite's `sqlite3IndexAffinityOk`: an index seek for `inner = outer` is
         // only usable when the comparison's affinity is compatible with the index
         // column's affinity — otherwise seeking the raw key would MISS matches an
@@ -32362,7 +32574,7 @@ impl Connection {
         &self,
         join: &Join,
         left_columns: &[ColumnInfo],
-    ) -> Option<(usize, TableMeta)> {
+    ) -> Option<(usize, Rc<TableMeta>)> {
         if !matches!(join.kind, JoinKind::Inner | JoinKind::Left)
             || join.natural
             || !join.using.is_empty()
@@ -32582,9 +32794,7 @@ impl Connection {
         let has_stat4 = self
             .indexes_of(table_name)
             .ok()
-            .into_iter()
-            .flatten()
-            .any(|idx| self.stat4_samples(&idx.name).is_some());
+            .is_some_and(|v| v.iter().any(|idx| self.stat4_samples(&idx.name).is_some()));
         let scan_run = r_size + 16 - if has_stat4 { 2 } else { 0 };
         Some((scan_run, r_size))
     }
@@ -32625,7 +32835,8 @@ impl Connection {
         }
         // Leading column of a usable plain secondary index (non-partial,
         // non-expression) — the seek path `index_join_seek` exploits.
-        let idx = self.indexes_of(table_name).ok()?.into_iter().find(|i| {
+        let idxs = self.indexes_of(table_name).ok()?;
+        let idx = idxs.iter().find(|i| {
             i.partial.is_none() && i.key_exprs.is_none() && i.cols.first() == Some(&local)
         })?;
         // nOut = aiRowLogEst[1] (average rows per distinct leading key). Without a
@@ -32637,7 +32848,7 @@ impl Connection {
         let szests = self.table_col_szests(table_name).unwrap_or_default();
         let w_tab: u32 = szests.iter().copied().sum::<u32>() + 1;
         let sz_tab_row = logest(u64::from(w_tab) * 4).max(1) as i32;
-        let sz_idx_row = self.index_seek_width(table_name, &idx) as i32;
+        let sz_idx_row = self.index_seek_width(table_name, idx) as i32;
         let per_row = 1 + (15 * sz_idx_row) / sz_tab_row;
         let r_cost_idx = logest_add(r_log_size, n_out + per_row as i16);
         let r_run = logest_add(r_cost_idx, n_out + 16);
@@ -32713,7 +32924,10 @@ impl Connection {
     /// is `from.first`'s IPK column index. The reorder is EXECUTION-only — the
     /// produced columns and rows stay in DECLARED order (`[first cols, second
     /// cols]`), see [`exec_two_table_rowid_inner_swap`](Self::exec_two_table_rowid_inner_swap).
-    fn two_table_rowid_inner_swap(&self, from: &FromClause) -> Option<(usize, TableMeta, usize)> {
+    fn two_table_rowid_inner_swap(
+        &self,
+        from: &FromClause,
+    ) -> Option<(usize, Rc<TableMeta>, usize)> {
         if from.joins.len() != 1 {
             return None;
         }
@@ -32934,7 +33148,7 @@ impl Connection {
     fn two_table_index_inner_swap(
         &self,
         from: &FromClause,
-    ) -> Option<(usize, TableMeta, IndexMeta)> {
+    ) -> Option<(usize, Rc<TableMeta>, IndexMeta)> {
         if from.joins.len() != 1 {
             return None;
         }
@@ -33006,10 +33220,11 @@ impl Connection {
         let idx = self
             .indexes_of(&first_ref.name)
             .ok()?
-            .into_iter()
+            .iter()
             .find(|i| {
                 i.partial.is_none() && i.key_exprs.is_none() && i.cols.first() == Some(&first_local)
-            })?;
+            })?
+            .clone();
         // The index seek must be affinity-sound (sqlite's `sqlite3IndexAffinityOk`):
         // a NUMERIC comparison cannot seek a text/blob-stored index, so an INTEGER
         // driver key against `from.first`'s untyped/TEXT index column would miss
@@ -33124,7 +33339,7 @@ impl Connection {
         // Per-table metadata and the declared column layout, tracking each table's
         // column block `[start, start+width)` so an `ON`'s global column index maps
         // back to `(table, local)`.
-        let mut metas: Vec<TableMeta> = Vec::with_capacity(n);
+        let mut metas: Vec<Rc<TableMeta>> = Vec::with_capacity(n);
         let mut declared_cols: Vec<ColumnInfo> = Vec::new();
         let mut block_start: Vec<usize> = Vec::with_capacity(n);
         for tref in &trefs {
@@ -34030,9 +34245,10 @@ impl Connection {
                 .map_err(|e| Self::qualify_missing(tref.schema.as_deref(), &tref.name, e))?;
             return Ok((cols, input.into_iter().map(|r| r.values).collect()));
         }
-        let mut meta = self
-            .table_meta(&tref.name, tref.alias.as_deref())
-            .map_err(|e| Self::qualify_missing(tref.schema.as_deref(), &tref.name, e))?;
+        let mut meta = Rc::unwrap_or_clone(
+            self.table_meta(&tref.name, tref.alias.as_deref())
+                .map_err(|e| Self::qualify_missing(tref.schema.as_deref(), &tref.name, e))?,
+        );
         // A main-database base-table join source: stamp the `main` origin so the
         // `*`-wildcard ambiguity check distinguishes it from a same-named column
         // in another database (`SELECT * FROM t, aux.t`).
@@ -34187,7 +34403,7 @@ impl Connection {
         rid: i64,
         with_rowid: bool,
     ) -> Result<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
-        let mut meta = self.table_meta(&tref.name, tref.alias.as_deref())?;
+        let mut meta = Rc::unwrap_or_clone(self.table_meta(&tref.name, tref.alias.as_deref())?);
         let db_label = self.db_label(DbRef::Main);
         for col in &mut meta.columns {
             col.schema = Some(db_label.clone());
@@ -35389,7 +35605,7 @@ impl Connection {
         let pk_cols = meta.storage_order[..meta.pk_len].to_vec();
         // Precompute partial-index membership before the writer borrow.
         let mut keep: Vec<Vec<usize>> = Vec::with_capacity(indexes.len());
-        for idx in &indexes {
+        for idx in indexes.iter() {
             let mut ks = Vec::new();
             for (i, row) in rows.iter().enumerate() {
                 if self.row_in_index(idx, meta, row, None, &Params::default())? {
@@ -35679,7 +35895,7 @@ impl Connection {
         alias: Option<&str>,
     ) -> Result<(Vec<ColumnInfo>, Vec<InputRow>)> {
         let (schema, backend) = self.db_parts(db);
-        let mut meta = self.table_meta_in(schema, name, alias)?;
+        let mut meta = Rc::unwrap_or_clone(self.table_meta_in(schema, name, alias)?);
         // Stamp each base-table column with its database of origin so the
         // `*`-wildcard ambiguity check can tell `main.t.a` from `aux.t.a`.
         let db_label = self.db_label(db);
@@ -40515,13 +40731,38 @@ impl Connection {
         labels
     }
 
-    fn table_meta(&self, name: &str, alias: Option<&str>) -> Result<TableMeta> {
+    fn table_meta(&self, name: &str, alias: Option<&str>) -> Result<Rc<TableMeta>> {
         self.table_meta_in(&self.schema, name, alias)
     }
 
     /// Like [`table_meta`](Self::table_meta) but resolving `name` in an explicit
     /// schema catalog (the `main` schema or an attached database's).
-    fn table_meta_in(&self, schema: &Schema, name: &str, alias: Option<&str>) -> Result<TableMeta> {
+    ///
+    /// Memoized in the catalog (SQLite keeps its resolved `Table` objects in
+    /// the schema hash rather than re-deriving them per statement): the result
+    /// is a pure function of the catalog, which a schema change replaces.
+    fn table_meta_in(
+        &self,
+        schema: &Schema,
+        name: &str,
+        alias: Option<&str>,
+    ) -> Result<Rc<TableMeta>> {
+        let mut key = String::with_capacity(name.len() + 8);
+        key.push_str("tmeta\0");
+        key.push_str(name);
+        if let Some(a) = alias {
+            key.push('\0');
+            key.push_str(a);
+        }
+        schema.memo(&key, || self.build_table_meta(schema, name, alias))
+    }
+
+    fn build_table_meta(
+        &self,
+        schema: &Schema,
+        name: &str,
+        alias: Option<&str>,
+    ) -> Result<TableMeta> {
         // The schema catalog itself is queryable as `sqlite_schema` /
         // `sqlite_master` (a 5-column rowid table rooted at page 1).
         if is_main_schema_table(name) {
@@ -40701,6 +40942,7 @@ impl Connection {
             storage_order,
             pk_len,
             pk_descending,
+            wr_ipk_unnumbered: without_rowid && find_integer_primary_key(ct).is_some(),
             strict_types,
             autoincrement: ipk.is_some_and(|i| {
                 ct.columns[i].constraints.iter().any(|k| {
@@ -41017,6 +41259,7 @@ impl vdbe::SubqueryEval for LiveSubqueryEval<'_> {
     }
 }
 
+#[derive(Clone)]
 struct TableMeta {
     root: u32,
     columns: Vec<ColumnInfo>,
@@ -41062,6 +41305,10 @@ struct TableMeta {
     /// (via [`TableMeta::pk_descs`]) — the per-root consistency invariant. Empty
     /// for an ordinary rowid table.
     pk_descending: Vec<bool>,
+    /// A `WITHOUT ROWID` table whose PRIMARY KEY is declared in the `INTEGER
+    /// PRIMARY KEY` form: SQLite gives that PK no `sqlite_autoindex_*` number,
+    /// so the autoindex numbering skips it (see [`TableMeta::autoindex_set`]).
+    wr_ipk_unnumbered: bool,
     /// For a `STRICT` table, each column's rigid type and its declared type name
     /// (aligned with `columns`); `None` for an ordinary table. Drives write-time
     /// type checking.
@@ -41673,6 +41920,7 @@ fn schema_table_meta(label: &str) -> TableMeta {
         storage_order: Vec::new(),
         pk_len: 0,
         pk_descending: Vec::new(),
+        wr_ipk_unnumbered: false,
         strict_types: None,
         autoincrement: false,
     }
@@ -43886,6 +44134,16 @@ fn strict_column_type(type_name: Option<&str>) -> Option<StrictType> {
 }
 
 impl TableMeta {
+    /// The UNIQUE / PRIMARY KEY column set behind `sqlite_autoindex_<t>_<n>`.
+    fn autoindex_set(&self, n: usize) -> Option<&(Vec<usize>, OnConflict, Vec<bool>)> {
+        let i = n.checked_sub(1)?;
+        if !self.wr_ipk_unnumbered {
+            return self.unique.get(i);
+        }
+        let pk = &self.storage_order[..self.pk_len.min(self.storage_order.len())];
+        self.unique.iter().filter(|u| u.0 != pk).nth(i)
+    }
+
     /// Whether column `i` is a VIRTUAL generated column (computed, never stored).
     fn is_virtual(&self, i: usize) -> bool {
         matches!(self.generated[i], Some((_, false)))
@@ -44039,6 +44297,7 @@ struct OrderIndexScan {
     sorted_suffix: usize,
 }
 
+#[derive(Clone)]
 struct IndexMeta {
     /// The index name (as in `sqlite_schema`), used by `ANALYZE`.
     name: String,

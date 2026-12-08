@@ -26,6 +26,7 @@ use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::cell::RefCell;
 
 /// The page number of the `sqlite_schema` table b-tree root.
@@ -85,6 +86,15 @@ pub struct Schema {
     /// function of the text, and a catalog is immutable once read (a schema
     /// change re-reads a fresh `Schema`), so entries never go stale.
     parsed: RefCell<BTreeMap<String, Rc<Statement>>>,
+    /// Derived per-object metadata memoized by the query layer (a table's
+    /// resolved column/constraint description, its index list, …), keyed by a
+    /// caller-chosen string. Like [`parsed`](Self::parsed), every entry is a
+    /// pure function of this immutable catalog, so it lives exactly as long as
+    /// the catalog: a schema change re-reads a fresh `Schema` with an empty
+    /// memo (SQLite likewise keeps its `Table`/`Index` objects in the schema
+    /// hash and rebuilds them only on a schema reload). Type-erased so this
+    /// module need not know the executor's types.
+    memo: RefCell<BTreeMap<String, Rc<dyn Any>>>,
     /// The header's schema cookie when this catalog was read. SQLite bumps the
     /// cookie on every schema change, so a matching cookie means the catalog
     /// is still current (SQLite's `schemaIsValid` check) and need not be
@@ -107,6 +117,7 @@ impl Schema {
         Ok(Schema {
             objects,
             parsed: RefCell::default(),
+            memo: RefCell::default(),
             cookie: pager.header().schema_cookie,
         })
     }
@@ -132,6 +143,31 @@ impl Schema {
             .borrow_mut()
             .insert(String::from(sql), Rc::clone(&stmt));
         Ok(stmt)
+    }
+
+    /// Memoize a value derived from this catalog under `key`: return the
+    /// cached `Rc<T>` when present, else run `build`, cache, and return it.
+    /// `build` must be a pure function of this catalog (it may itself consult
+    /// the memo). Errors are not cached. A key reused with a different `T` is
+    /// treated as a miss and overwritten.
+    pub fn memo<T: Any>(&self, key: &str, build: impl FnOnce() -> Result<T>) -> Result<Rc<T>> {
+        if let Some(v) = self.memo.borrow().get(key)
+            && let Ok(t) = Rc::clone(v).downcast::<T>()
+        {
+            return Ok(t);
+        }
+        let v = Rc::new(build()?);
+        self.memo
+            .borrow_mut()
+            .insert(String::from(key), Rc::clone(&v) as Rc<dyn Any>);
+        Ok(v)
+    }
+
+    /// Drop every [`memo`](Self::memo) entry (for a change outside the
+    /// catalog that derived metadata depends on, e.g. a newly registered
+    /// collating sequence).
+    pub fn clear_memo(&self) {
+        self.memo.borrow_mut().clear();
     }
 
     /// All objects, in `sqlite_schema` (rowid) order.

@@ -204,14 +204,25 @@ fn range_scan(
 ) -> Result<bool> {
     let page = src.page(page_no)?;
     let bt = BtreePage::parse(page)?;
-    let record = |i: usize| -> Result<Vec<Value>> {
-        let cell = bt.index_cell(i, usable)?;
-        let full = read_payload(src, bt.data(), &cell.payload)?;
-        decode_record(&full, enc)
+    let record =
+        |i: usize| -> Result<Vec<Value>> { decode_record(&cell_record(src, &bt, i, usable)?, enc) };
+    // Skip straight to the first cell that is not below the lower bound (and,
+    // on an interior page, every left subtree before it) — SQLite seeks the
+    // range start rather than walking the index from its first entry. Every
+    // entry before that cell, and in the subtrees left of it, is below `lower`.
+    let start = match lower {
+        None => 0,
+        Some((lk, inc)) => first_cell_not(src, &bt, usable, &mut |r| {
+            Ok(match prefix_cmp_raw(lk, r, enc, colls, descs)? {
+                Ordering::Greater => true,
+                Ordering::Equal => !inc,
+                Ordering::Less => false,
+            })
+        })?,
     };
     match bt.page_type() {
         PageType::LeafIndex => {
-            for i in 0..bt.num_cells() {
+            for i in start..bt.num_cells() {
                 let rec = record(i)?;
                 if beyond_upper(upper, &rec, colls, descs) {
                     return Ok(false);
@@ -224,7 +235,7 @@ fn range_scan(
         }
         PageType::InteriorIndex => {
             let n = bt.num_cells();
-            for k in 0..n {
+            for k in start..n {
                 // Left child of cell k, then the interior cell (itself an entry).
                 if !range_scan(
                     src,
@@ -266,6 +277,117 @@ fn range_scan(
     }
 }
 
+/// The full record of index cell `i` of `bt` — borrowed from the page when it
+/// has no overflow, else reassembled from the overflow chain.
+fn cell_record<'a>(
+    src: &dyn PageSource,
+    bt: &'a BtreePage,
+    i: usize,
+    usable: usize,
+) -> Result<Cow<'a, [u8]>> {
+    let cell = bt.index_cell(i, usable)?;
+    let p = &cell.payload;
+    if p.overflow == 0 && p.local_len == p.total_len {
+        let d = bt.data();
+        return d
+            .get(p.local_offset..p.local_offset + p.local_len)
+            .map(Cow::Borrowed)
+            .ok_or_else(|| Error::Corrupt("index cell past page".into()));
+    }
+    Ok(Cow::Owned(read_payload(src, bt.data(), p)?))
+}
+
+/// Binary-search `bt` for the first cell for which `before` is false (`before`
+/// must be monotone: true for a leading run of cells, then false).
+fn first_cell_not(
+    src: &dyn PageSource,
+    bt: &BtreePage,
+    usable: usize,
+    before: &mut dyn FnMut(&[u8]) -> Result<bool>,
+) -> Result<usize> {
+    let (mut lo, mut hi) = (0usize, bt.num_cells());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if before(&cell_record(src, bt, mid, usable)?)? {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(lo)
+}
+
+/// Equality-prefix seek (SQLite's `sqlite3BtreeIndexMoveto` + `OP_IdxGT` loop):
+/// binary-search each page for the first entry whose leading columns are not
+/// below `key`, then walk forward while they equal it, handing each matching
+/// encoded record to `emit`. Comparisons run on the encoded records, so a page
+/// visit costs `O(log cells)` field compares and no decoding.
+#[allow(clippy::too_many_arguments)]
+fn seek_prefix_raw(
+    src: &dyn PageSource,
+    page_no: u32,
+    key: &[Value],
+    enc: TextEncoding,
+    usable: usize,
+    colls: &[Collation],
+    descs: &[bool],
+    emit: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let page = src.page(page_no)?;
+    let bt = BtreePage::parse(page)?;
+    let cmp = |rec: &[u8]| prefix_cmp_raw(key, rec, enc, colls, descs);
+    let n = bt.num_cells();
+    let mut i = first_cell_not(src, &bt, usable, &mut |r| Ok(cmp(r)? == Ordering::Greater))?;
+    match bt.page_type() {
+        PageType::LeafIndex => {
+            while i < n {
+                let rec = cell_record(src, &bt, i, usable)?;
+                if cmp(&rec)? != Ordering::Equal {
+                    break; // sorted: no further matches on this leaf
+                }
+                emit(&rec)?;
+                i += 1;
+            }
+            Ok(())
+        }
+        PageType::InteriorIndex => {
+            // Matches < cell[i] live in its left child.
+            seek_prefix_raw(
+                src,
+                bt.child_pointer(i)?,
+                key,
+                enc,
+                usable,
+                colls,
+                descs,
+                emit,
+            )?;
+            // Equal interior cells are themselves matches; descend the child to
+            // their right for further matches.
+            while i < n {
+                let rec = cell_record(src, &bt, i, usable)?;
+                if cmp(&rec)? != Ordering::Equal {
+                    break;
+                }
+                emit(&rec)?;
+                seek_prefix_raw(
+                    src,
+                    bt.child_pointer(i + 1)?,
+                    key,
+                    enc,
+                    usable,
+                    colls,
+                    descs,
+                    emit,
+                )?;
+                i += 1;
+            }
+            Ok(())
+        }
+        _ => Err(Error::Corrupt("index seek on a non-index b-tree".into())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn seek_prefix(
     src: &dyn PageSource,
@@ -277,63 +399,10 @@ fn seek_prefix(
     descs: &[bool],
     out: &mut Vec<i64>,
 ) -> Result<()> {
-    let page = src.page(page_no)?;
-    let bt = BtreePage::parse(page)?;
-    let record = |i: usize| -> Result<Vec<Value>> {
-        let cell = bt.index_cell(i, usable)?;
-        let full = read_payload(src, bt.data(), &cell.payload)?;
-        decode_record(&full, enc)
-    };
-    match bt.page_type() {
-        PageType::LeafIndex => {
-            for i in 0..bt.num_cells() {
-                let rec = record(i)?;
-                match prefix_cmp(key, &rec, colls, descs) {
-                    Ordering::Greater => continue,
-                    Ordering::Equal => out.push(rowid_of(&rec)),
-                    Ordering::Less => break, // sorted: no further matches on this leaf
-                }
-            }
-            Ok(())
-        }
-        PageType::InteriorIndex => {
-            let n = bt.num_cells();
-            let mut i = 0;
-            // Skip cells strictly less than the key.
-            while i < n && prefix_cmp(key, &record(i)?, colls, descs) == Ordering::Greater {
-                i += 1;
-            }
-            // Matches < cell[i] live in its left child.
-            seek_prefix(
-                src,
-                bt.child_pointer(i)?,
-                key,
-                enc,
-                usable,
-                colls,
-                descs,
-                out,
-            )?;
-            // Equal interior cells are themselves matches; descend the child to
-            // their right for further matches.
-            while i < n && prefix_cmp(key, &record(i)?, colls, descs) == Ordering::Equal {
-                out.push(rowid_of(&record(i)?));
-                seek_prefix(
-                    src,
-                    bt.child_pointer(i + 1)?,
-                    key,
-                    enc,
-                    usable,
-                    colls,
-                    descs,
-                    out,
-                )?;
-                i += 1;
-            }
-            Ok(())
-        }
-        _ => Err(Error::Corrupt("index seek on a non-index b-tree".into())),
-    }
+    seek_prefix_raw(src, page_no, key, enc, usable, colls, descs, &mut |rec| {
+        out.push(raw_rowid(rec)?);
+        Ok(())
+    })
 }
 
 /// As [`seek_prefix`], but collects the full matching records instead of their
@@ -349,59 +418,81 @@ fn seek_prefix_records(
     descs: &[bool],
     out: &mut Vec<Vec<Value>>,
 ) -> Result<()> {
-    let page = src.page(page_no)?;
-    let bt = BtreePage::parse(page)?;
-    let record = |i: usize| -> Result<Vec<Value>> {
-        let cell = bt.index_cell(i, usable)?;
-        let full = read_payload(src, bt.data(), &cell.payload)?;
-        decode_record(&full, enc)
-    };
-    match bt.page_type() {
-        PageType::LeafIndex => {
-            for i in 0..bt.num_cells() {
-                let rec = record(i)?;
-                match prefix_cmp(key, &rec, colls, descs) {
-                    Ordering::Greater => continue,
-                    Ordering::Equal => out.push(rec),
-                    Ordering::Less => break,
-                }
-            }
-            Ok(())
-        }
-        PageType::InteriorIndex => {
-            let n = bt.num_cells();
-            let mut i = 0;
-            while i < n && prefix_cmp(key, &record(i)?, colls, descs) == Ordering::Greater {
-                i += 1;
-            }
-            seek_prefix_records(
-                src,
-                bt.child_pointer(i)?,
-                key,
-                enc,
-                usable,
-                colls,
-                descs,
-                out,
-            )?;
-            while i < n && prefix_cmp(key, &record(i)?, colls, descs) == Ordering::Equal {
-                out.push(record(i)?);
-                seek_prefix_records(
-                    src,
-                    bt.child_pointer(i + 1)?,
-                    key,
-                    enc,
-                    usable,
-                    colls,
-                    descs,
-                    out,
-                )?;
-                i += 1;
-            }
-            Ok(())
-        }
-        _ => Err(Error::Corrupt("index seek on a non-index b-tree".into())),
+    seek_prefix_raw(src, page_no, key, enc, usable, colls, descs, &mut |rec| {
+        out.push(decode_record(rec, enc)?);
+        Ok(())
+    })
+}
+
+/// [`prefix_cmp`] against an *encoded* index record, comparing field by field
+/// without decoding (built-in collations over UTF-8); other encodings and
+/// custom collations decode the record and defer to [`prefix_cmp`].
+fn prefix_cmp_raw(
+    key: &[Value],
+    rec: &[u8],
+    enc: TextEncoding,
+    colls: &[Collation],
+    descs: &[bool],
+) -> Result<Ordering> {
+    if enc != TextEncoding::Utf8 || colls.iter().any(|c| matches!(c, Collation::Custom(_))) {
+        return Ok(prefix_cmp(key, &decode_record(rec, enc)?, colls, descs));
     }
+    let mut fields = Fields::new(rec)?;
+    for (i, k) in key.iter().enumerate() {
+        let Some((st, body)) = fields.next()? else {
+            break;
+        };
+        let coll = colls.get(i).copied().unwrap_or_default();
+        let o = cmp_value_field(k, st, body, coll);
+        let o = if descs.get(i).copied().unwrap_or(false) {
+            o.reverse()
+        } else {
+            o
+        };
+        if o != Ordering::Equal {
+            return Ok(o);
+        }
+    }
+    Ok(Ordering::Equal)
+}
+
+/// Compare a value against one UTF-8 record field under a built-in collation,
+/// in SQLite's cross-class order (NULL < numeric < TEXT < BLOB). Agrees with
+/// [`cmp_fields`] (the order the writer keeps the b-tree in).
+fn cmp_value_field(k: &Value, st: u64, body: &[u8], coll: Collation) -> Ordering {
+    let kc = match k {
+        Value::Null => 0u8,
+        Value::Integer(_) | Value::Real(_) => 1,
+        Value::Text(_) => 2,
+        Value::Blob(_) => 3,
+    };
+    let fc = field_class(st);
+    if kc != fc {
+        return kc.cmp(&fc);
+    }
+    match k {
+        Value::Null => Ordering::Equal,
+        Value::Integer(_) | Value::Real(_) => crate::value::cmp_values(k, &numeric_field(st, body)),
+        Value::Text(t) => cmp_text_bytes(t.as_bytes(), body, coll),
+        Value::Blob(b) => b.as_slice().cmp(body),
+    }
+}
+
+/// The trailing rowid of an encoded index record (0 if it is not an integer,
+/// like [`rowid_of`]).
+fn raw_rowid(rec: &[u8]) -> Result<i64> {
+    let mut fields = Fields::new(rec)?;
+    let mut last = None;
+    while let Some(f) = fields.next()? {
+        last = Some(f);
+    }
+    Ok(match last {
+        Some((st, body)) => match numeric_field(st, body) {
+            Value::Integer(i) => i,
+            _ => 0,
+        },
+        None => 0,
+    })
 }
 
 /// Compare a key against the leading columns of an index record. A `true` entry
@@ -432,11 +523,51 @@ fn rowid_of(rec: &[Value]) -> i64 {
     }
 }
 
+/// Build a new index b-tree holding `records` (index keys in any order): sort
+/// them into index order and bulk-load the tree bottom-up, as SQLite's
+/// `CREATE INDEX` does (sorter + `BTREE_BULKLOAD`), instead of searching the
+/// tree once per key. Keys that compare equal are stored once (as repeated
+/// [`insert_index`] calls would). Returns the new root page.
+pub fn build_index(
+    wp: &mut WritePager,
+    mut records: Vec<Vec<u8>>,
+    colls: &[Collation],
+    descs: &[bool],
+) -> Result<u32> {
+    let cmp = RecordCmp::new(wp.header().text_encoding, colls, descs);
+    let mut err = None;
+    records.sort_by(|a, b| match cmp.cmp(a, b) {
+        Ok(o) => o,
+        Err(e) => {
+            err.get_or_insert(e);
+            Ordering::Equal
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let mut dedup_err = None;
+    records.dedup_by(|b, a| match cmp.cmp(a, b) {
+        Ok(o) => o == Ordering::Equal,
+        Err(e) => {
+            dedup_err.get_or_insert(e);
+            false
+        }
+    });
+    if let Some(e) = dedup_err {
+        return Err(e);
+    }
+    let root = create_index_root(wp)?;
+    let mut it = records.into_iter().map(Ok);
+    super::bulk::bulk_load_index(wp, root, &mut it)?;
+    Ok(root)
+}
+
 /// Allocate an empty index b-tree (a single leaf page) and return its root.
 pub fn create_index_root(wp: &mut WritePager) -> Result<u32> {
     let usable = wp.usable_size();
     let page_size = usable + wp.header().reserved_space as usize;
-    let root = wp.allocate_page()?;
+    let root = wp.allocate_root_page()?;
     let buf = serialize_index_leaf(page_size, usable, 0, &[], None)?;
     wp.write_page(root, buf)?;
     Ok(root)
@@ -479,8 +610,14 @@ enum InPlace {
 enum IdxSlot {
     /// An equal entry exists: cell `idx` of `page` (a leaf or interior page).
     Found { page: u32, idx: usize, leaf: bool },
-    /// No equal entry: it belongs at cell `idx` of leaf `page`.
-    Missing { page: u32, idx: usize },
+    /// No equal entry: it belongs at cell `idx` of leaf `page`. `parent` is
+    /// the leaf's parent page and whether the leaf is its right-most child
+    /// (`None` when the leaf is the root).
+    Missing {
+        page: u32,
+        idx: usize,
+        parent: Option<(u32, bool)>,
+    },
 }
 
 /// The full record of index cell `i` on page `d` — borrowed straight from the
@@ -555,32 +692,46 @@ fn search_index_page(
 fn seek_index_leaf(wp: &WritePager, root: u32, target: &[u8], cmp: &RecordCmp) -> Result<IdxSlot> {
     let usable = wp.usable_size();
     let mut page_no = root;
+    let mut parent: Option<(u32, bool)> = None;
     for _ in 0..20 {
-        let step = wp.with_page(page_no, |d| -> Result<core::result::Result<u32, IdxSlot>> {
-            let kind = cellops::page_type(d[0])?;
-            let found = search_index_page(wp, d, kind, target, cmp, usable)?;
-            match (kind, found) {
-                (_, Ok(idx)) => Ok(Err(IdxSlot::Found {
-                    page: page_no,
-                    idx,
-                    leaf: kind == PageType::LeafIndex,
-                })),
-                (PageType::LeafIndex, Err(idx)) => Ok(Err(IdxSlot::Missing { page: page_no, idx })),
-                (PageType::InteriorIndex, Err(idx)) => {
-                    let n = cellops::num_cells(d, 0);
-                    let child = if idx < n {
-                        let pc = cellops::cell_ptr(d, 0, 12, idx, usable)?;
-                        u32::from_be_bytes([d[pc], d[pc + 1], d[pc + 2], d[pc + 3]])
-                    } else {
-                        u32::from_be_bytes([d[8], d[9], d[10], d[11]])
-                    };
-                    Ok(Ok(child))
+        let step = wp.with_page(
+            page_no,
+            |d| -> Result<core::result::Result<(u32, bool), IdxSlot>> {
+                let kind = cellops::page_type(d[0])?;
+                let found = search_index_page(wp, d, kind, target, cmp, usable)?;
+                match (kind, found) {
+                    (_, Ok(idx)) => Ok(Err(IdxSlot::Found {
+                        page: page_no,
+                        idx,
+                        leaf: kind == PageType::LeafIndex,
+                    })),
+                    (PageType::LeafIndex, Err(idx)) => Ok(Err(IdxSlot::Missing {
+                        page: page_no,
+                        idx,
+                        parent: None,
+                    })),
+                    (PageType::InteriorIndex, Err(idx)) => {
+                        let n = cellops::num_cells(d, 0);
+                        let child = if idx < n {
+                            let pc = cellops::cell_ptr(d, 0, 12, idx, usable)?;
+                            u32::from_be_bytes([d[pc], d[pc + 1], d[pc + 2], d[pc + 3]])
+                        } else {
+                            u32::from_be_bytes([d[8], d[9], d[10], d[11]])
+                        };
+                        Ok(Ok((child, idx == n)))
+                    }
+                    _ => Err(Error::Corrupt("index b-tree contains a table page".into())),
                 }
-                _ => Err(Error::Corrupt("index b-tree contains a table page".into())),
-            }
-        })??;
+            },
+        )??;
         match step {
-            Ok(child) => page_no = child,
+            Ok((child, is_right)) => {
+                parent = Some((page_no, is_right));
+                page_no = child;
+            }
+            Err(IdxSlot::Missing { page, idx, .. }) => {
+                return Ok(IdxSlot::Missing { page, idx, parent });
+            }
             Err(slot) => return Ok(slot),
         }
     }
@@ -599,15 +750,15 @@ fn insert_index_in_place(
 ) -> Result<InPlace> {
     let usable = wp.usable_size();
     let cmp = RecordCmp::new(wp.header().text_encoding, colls, descs);
-    let (page, idx) = match seek_index_leaf(wp, root, record, &cmp)? {
+    let (page, idx, parent) = match seek_index_leaf(wp, root, record, &cmp)? {
         IdxSlot::Found { .. } => return Ok(InPlace::Done),
-        IdxSlot::Missing { page, idx } => (page, idx),
+        IdxSlot::Missing { page, idx, parent } => (page, idx, parent),
     };
     let fits = wp.with_page(page, |d| {
         cellops::fits(d, 0, PageType::LeafIndex, usable, rcell.len())
     })??;
     if !fits {
-        return Ok(InPlace::Fallback);
+        return index_balance_quick(wp, page, idx, parent, rcell);
     }
     let d = wp.page_mut(page)?;
     if cellops::insert_cell(d, 0, PageType::LeafIndex, idx, rcell, usable)? {
@@ -615,6 +766,77 @@ fn insert_index_in_place(
     } else {
         Ok(InPlace::Fallback)
     }
+}
+
+/// The index-tree counterpart of SQLite's `balance_quick` (which SQLite only
+/// has for rowid tables): an entry appended past the end of a full leaf that
+/// is its parent's right-most child goes onto a brand-new right sibling, and the old
+/// leaf's last entry moves up into the parent as the divider between them. No
+/// other entry moves, so ascending inserts leave every leaf but the last full
+/// instead of rebalancing (and half-emptying) a sibling window per split.
+/// Returns [`InPlace::Fallback`], having changed nothing, when the shape does
+/// not apply or the parent has no room.
+fn index_balance_quick(
+    wp: &mut WritePager,
+    leaf: u32,
+    idx: usize,
+    parent: Option<(u32, bool)>,
+    rcell: &[u8],
+) -> Result<InPlace> {
+    let usable = wp.usable_size();
+    let Some((parent, true)) = parent else {
+        return Ok(InPlace::Fallback);
+    };
+    // The old leaf's last cell (record-cell bytes, overflow pointer included)
+    // becomes the parent divider; a leaf and an interior index cell share the
+    // same local-payload limit, so the bytes carry over unchanged.
+    let last = wp.with_page(leaf, |d| -> Result<Option<Vec<u8>>> {
+        let n = cellops::num_cells(d, 0);
+        if n < 2 || idx != n {
+            return Ok(None);
+        }
+        let pc = cellops::cell_ptr(d, 0, 8, n - 1, usable)?;
+        let tail = d.get(pc..usable).unwrap_or(&[]);
+        let (plen, n1) =
+            varint::decode(tail).ok_or_else(|| Error::Corrupt("bad index cell".into()))?;
+        let (local, ov) = payload_split(PageType::LeafIndex, usable, plen as usize);
+        let len = n1 + local + if ov { 4 } else { 0 };
+        let bytes = tail
+            .get(..len)
+            .ok_or_else(|| Error::Corrupt("index cell past page".into()))?;
+        Ok(Some(bytes.to_vec()))
+    })??;
+    let Some(last) = last else {
+        return Ok(InPlace::Fallback);
+    };
+    let mut divider = Vec::with_capacity(4 + last.len());
+    divider.extend_from_slice(&leaf.to_be_bytes());
+    divider.extend_from_slice(&last);
+    let pfits = wp.with_page(parent, |d| {
+        cellops::fits(d, 0, PageType::InteriorIndex, usable, divider.len())
+    })??;
+    if !pfits {
+        return Ok(InPlace::Fallback);
+    }
+    let page_size = usable + wp.header().reserved_space as usize;
+    let new_page = wp.allocate_page()?;
+    let buf = serialize_index_leaf(page_size, usable, 0, &[(Vec::new(), rcell.to_vec())], None)?;
+    wp.write_page(new_page, buf)?;
+    // Drop the promoted cell from the old leaf (its overflow chain, if any, now
+    // belongs to the divider).
+    let secure = wp.secure_delete();
+    let d = wp.page_mut(leaf)?;
+    let n = cellops::num_cells(d, 0);
+    cellops::drop_cell(d, 0, PageType::LeafIndex, n - 1, usable, secure)?;
+    let d = wp.page_mut(parent)?;
+    let pn = cellops::num_cells(d, 0);
+    if !cellops::insert_cell(d, 0, PageType::InteriorIndex, pn, &divider, usable)? {
+        return Err(Error::Corrupt(
+            "parent lost room during index balance_quick".into(),
+        ));
+    }
+    d[8..12].copy_from_slice(&new_page.to_be_bytes());
+    Ok(InPlace::Done)
 }
 
 /// Field-by-field comparison of two encoded records in index order, without
@@ -734,15 +956,7 @@ fn numeric_field(st: u64, b: &[u8]) -> Value {
 
 /// Compare two UTF-8 record fields under `coll` (built-in collations only).
 fn cmp_fields(x: (u64, &[u8]), y: (u64, &[u8]), coll: Collation) -> Ordering {
-    fn class(st: u64) -> u8 {
-        match st {
-            0 => 0,
-            1..=9 => 1,
-            s if s >= 12 && s % 2 == 0 => 3,
-            _ => 2,
-        }
-    }
-    let (cx, cy) = (class(x.0), class(y.0));
+    let (cx, cy) = (field_class(x.0), field_class(y.0));
     if cx != cy {
         return cx.cmp(&cy);
     }
@@ -750,15 +964,29 @@ fn cmp_fields(x: (u64, &[u8]), y: (u64, &[u8]), coll: Collation) -> Ordering {
         0 => Ordering::Equal,
         1 => crate::value::cmp_values(&numeric_field(x.0, x.1), &numeric_field(y.0, y.1)),
         3 => x.1.cmp(y.1),
-        _ => match coll {
-            Collation::NoCase => {
-                x.1.iter()
-                    .map(|b| b.to_ascii_lowercase())
-                    .cmp(y.1.iter().map(|b| b.to_ascii_lowercase()))
-            }
-            Collation::RTrim => trim_spaces(x.1).cmp(trim_spaces(y.1)),
-            _ => x.1.cmp(y.1),
-        },
+        _ => cmp_text_bytes(x.1, y.1, coll),
+    }
+}
+
+/// A serial type's comparison class: NULL 0, numeric 1, TEXT 2, BLOB 3.
+fn field_class(st: u64) -> u8 {
+    match st {
+        0 => 0,
+        1..=9 => 1,
+        s if s >= 12 && s % 2 == 0 => 3,
+        _ => 2,
+    }
+}
+
+/// Compare two UTF-8 TEXT bodies under a built-in collation.
+fn cmp_text_bytes(x: &[u8], y: &[u8], coll: Collation) -> Ordering {
+    match coll {
+        Collation::NoCase => x
+            .iter()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(y.iter().map(|b| b.to_ascii_lowercase())),
+        Collation::RTrim => trim_spaces(x).cmp(trim_spaces(y)),
+        _ => x.cmp(y),
     }
 }
 
@@ -1180,7 +1408,7 @@ fn free_chain(wp: &mut WritePager, mut first: u32) -> Result<()> {
     Ok(())
 }
 
-fn build_index_rcell(wp: &mut WritePager, record: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn build_index_rcell(wp: &mut WritePager, record: &[u8]) -> Result<Vec<u8>> {
     let usable = wp.usable_size();
     let (local, has_overflow) = payload_split(PageType::LeafIndex, usable, record.len());
     let mut cell = Vec::new();

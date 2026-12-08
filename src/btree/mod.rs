@@ -10,6 +10,7 @@
 //! Phase 6.
 
 mod balance;
+pub(crate) mod bulk;
 mod cellops;
 pub mod cursor;
 pub mod index_writer;
@@ -19,7 +20,7 @@ pub mod writer;
 
 pub use cursor::{IndexCursor, TableCursor};
 pub use index_writer::{
-    clear_index, create_index_root, delete_index, free_tree, index_range_records,
+    build_index, clear_index, create_index_root, delete_index, free_tree, index_range_records,
     index_range_rowids, index_seek_records, index_seek_rowids, insert_index,
     replace_index_contents,
 };

@@ -193,17 +193,20 @@ impl<'p> TableCursor<'p> {
             let page = BtreePage::parse(self.pager.page(page_no)?)?;
             if page.page_type().is_leaf() {
                 let n = page.num_cells();
-                // First cell whose rowid >= target.
-                let mut idx = 0;
-                let mut exact = false;
-                while idx < n {
-                    let rid = page.table_leaf_cell(idx, self.pager.usable_size())?.rowid;
-                    if rid >= target {
-                        exact = rid == target;
-                        break;
+                let usable = self.pager.usable_size();
+                // First cell whose rowid >= target (binary search, as SQLite's
+                // `sqlite3BtreeTableMoveto`).
+                let (mut lo, mut hi) = (0usize, n);
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if page.table_leaf_cell(mid, usable)?.rowid < target {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
                     }
-                    idx += 1;
                 }
+                let idx = lo;
+                let exact = idx < n && page.table_leaf_cell(idx, usable)?.rowid == target;
                 let past_end = idx >= n;
                 self.stack.push(Frame { page, idx });
                 if past_end {
@@ -216,14 +219,16 @@ impl<'p> TableCursor<'p> {
             } else {
                 // Interior table: descend at the first cell whose key >= target,
                 // else the right pointer.
-                let n = page.num_cells();
-                let mut i = 0;
-                while i < n {
-                    if target <= page.table_interior_key(i)? {
-                        break;
+                let (mut lo, mut hi) = (0usize, page.num_cells());
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if page.table_interior_key(mid)? < target {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
                     }
-                    i += 1;
                 }
+                let i = lo;
                 let child = page.child_pointer(i)?;
                 self.stack.push(Frame { page, idx: i });
                 page_no = child;

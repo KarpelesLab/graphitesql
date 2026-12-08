@@ -1109,6 +1109,102 @@ impl WritePager {
         }
     }
 
+    /// Allocate a page for a new b-tree root. Outside auto-vacuum this is
+    /// [`allocate_page`](Self::allocate_page). In auto-vacuum mode, like
+    /// SQLite's `btreeCreateTable`, the root goes right after the current
+    /// largest root (skipping ptrmap / lock-byte pages): the page there is
+    /// taken off the freelist, or, if it is a live non-root page, its content
+    /// moves to a freshly allocated page and the one reference to it is
+    /// re-pointed. Roots therefore stay packed at the front of the file, which
+    /// the commit-time truncator relies on (it never moves a root). The page
+    /// map is rebuilt at commit, so it is not touched here.
+    pub fn allocate_root_page(&mut self) -> Result<u32> {
+        let fresh = self.allocate_page()?;
+        if !self.auto_vacuum_on() {
+            return Ok(fresh);
+        }
+        let usable = self.usable_size() as u32;
+        let mut target = self.header.largest_root_page.max(1) + 1;
+        while self.is_reserved_layout_page(target, usable) {
+            target += 1;
+        }
+        let root = if target >= fresh {
+            fresh
+        } else {
+            let (want, max_root) = self.compute_want()?;
+            match want.get(&target) {
+                // Roots already reach past `target` (the header is stale): no
+                // packed slot to claim.
+                _ if max_root >= target => fresh,
+                Some(&(PtrmapType::FreePage, _)) => {
+                    if self.swap_free_page(target, fresh)? {
+                        target
+                    } else {
+                        fresh
+                    }
+                }
+                Some(&(
+                    kind @ (PtrmapType::Btree | PtrmapType::Overflow1 | PtrmapType::Overflow2),
+                    parent,
+                )) => {
+                    let contents = self.read_page(target)?;
+                    self.write_page(fresh, contents)?;
+                    self.fix_reference(kind, parent, target, fresh, usable)?;
+                    target
+                }
+                // A page not reachable from the schema yet (e.g. part of a tree
+                // created earlier in this statement): leave it alone.
+                _ => fresh,
+            }
+        };
+        self.write_page(root, vec![0u8; self.page_size])?;
+        if root > self.header.largest_root_page {
+            self.header.largest_root_page = root;
+        }
+        Ok(root)
+    }
+
+    /// Replace free page `target` on the freelist with `with` (a page the
+    /// caller owns), so `target` can be used. Returns `false` if `target` was
+    /// not found on the list.
+    fn swap_free_page(&mut self, target: u32, with: u32) -> Result<bool> {
+        let mut prev: Option<u32> = None;
+        let mut trunk = self.header.freelist_trunk;
+        let mut guard = self.header.freelist_count as u64 + 1;
+        while trunk != 0 && guard > 0 {
+            guard -= 1;
+            let mut tbytes = self.read_page(trunk)?;
+            if trunk == target {
+                // The trunk itself moves to `with`; re-point whoever named it.
+                self.write_page(with, tbytes)?;
+                match prev {
+                    None => self.header.freelist_trunk = with,
+                    Some(p) => {
+                        let mut pb = self.read_page(p)?;
+                        put32(&mut pb, 0, with);
+                        self.write_page(p, pb)?;
+                    }
+                }
+                return Ok(true);
+            }
+            let n = be32(&tbytes, 4) as usize;
+            for i in 0..n {
+                let off = 8 + 4 * i;
+                if off + 4 > tbytes.len() {
+                    break;
+                }
+                if be32(&tbytes, off) == target {
+                    put32(&mut tbytes, off, with);
+                    self.write_page(trunk, tbytes)?;
+                    return Ok(true);
+                }
+            }
+            prev = Some(trunk);
+            trunk = be32(&tbytes, 0);
+        }
+        Ok(false)
+    }
+
     /// Whether the database is in any auto-vacuum mode (FULL or INCREMENTAL).
     fn auto_vacuum_on(&self) -> bool {
         self.header.largest_root_page != 0
@@ -1327,6 +1423,13 @@ impl WritePager {
             self.header = saved_header;
             self.page_count.set(saved_count);
             return Ok(0);
+        }
+        // Dropping only trailing free pages changes nothing but the header and
+        // the page count; stage page 1 so the commit (which skips an empty
+        // overlay) still persists them and truncates the file.
+        if self.page_count.get() != before && self.overlay.is_empty() {
+            let p1 = self.read_page(1)?;
+            self.write_page(1, p1)?;
         }
         Ok(before - self.page_count.get())
     }
