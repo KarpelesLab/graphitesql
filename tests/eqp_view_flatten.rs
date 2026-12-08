@@ -100,8 +100,13 @@ fn non_flattenable_view_shapes_decline_without_crashing() {
             "{q} regressed to the malformed crash: {got:?}"
         );
         assert!(
-            got.contains("EXPLAIN QUERY PLAN for this query shape"),
-            "{q} should decline as unsupported, got {got:?}"
+            got.contains("EXPLAIN QUERY PLAN for this query shape")
+                // The VM now renders some of these byte-exactly (subqueries
+                // package): a plan identical to sqlite3's is accepted too.
+                || (got.is_empty()
+                    && sqlite3_available()
+                    && plan(g, BASE, q) == plan("sqlite3", BASE, q)),
+            "{q} should decline as unsupported or match sqlite3, got {got:?}"
         );
     }
 }

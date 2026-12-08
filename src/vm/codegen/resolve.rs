@@ -1,8 +1,9 @@
 //! Name resolution (resolve.c): bind identifiers to table columns.
 //!
 //! Ports `lookupName` and the parts of `resolveExprStep` this VM uses so far
-//! (one level of `NameContext`, no correlated subqueries, no result-alias
-//! references yet — those return `Unsupported`).
+//! (no result-alias references yet — those return `Unsupported`). The
+//! `NameContext.pNext` chain of subqueries is `Parse.sq.nc_stack`
+//! (subqueries area).
 
 use super::Parse;
 use super::expr::sqlite3_expr_vector_size;
@@ -45,66 +46,91 @@ fn pending_error(p: &Parse) -> Error {
 }
 
 /// `lookupName`: resolve the `TK_ID` node `e` (with an optional table
-/// qualifier in `p_left`).
+/// qualifier in `p_left`). The name contexts are searched from the
+/// innermost (`nc`) outward through the enclosing contexts of subqueries
+/// (`Parse.sq.nc_stack`, top = nearest), as the C `pNC->pNext` chain.
 fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> {
     let z_col = e.u_token.clone().unwrap_or_default();
     let z_tab: Option<String> = e.p_left.as_ref().and_then(|l| l.u_token.clone());
     let mut cnt = 0;
     let mut cnt_tab = 0;
     let mut p_match: Option<usize> = None;
-    if let Some(src) = nc.p_src_list.as_deref_mut() {
-        for (idx, item) in src.a.iter().enumerate() {
-            let Some(tab) = item.p_tab.clone() else {
-                continue;
-            };
-            if let Some(zt) = &z_tab {
-                let name = item.z_alias.as_deref().unwrap_or(&tab.name);
-                if !zt.eq_ignore_ascii_case(name) {
+    // The level of the matching context: 0 = `nc`, k = the k-th enclosing
+    // context (`nc_stack[len - k]`).
+    let n_outer = p.sq.nc_stack.len();
+    let mut level = 0;
+    loop {
+        let src: Option<&mut SrcList> = if level == 0 {
+            nc.p_src_list.as_deref_mut()
+        } else {
+            Some(&mut p.sq.nc_stack[n_outer - level].src)
+        };
+        if let Some(src) = src {
+            for (idx, item) in src.a.iter().enumerate() {
+                let Some(tab) = item.p_tab.clone() else {
                     continue;
-                }
-            }
-            if let Some(j) = tab.column_index(&z_col) {
-                if cnt > 0 {
-                    // USING columns of a join (planner/joins area).
-                    let in_using = item
-                        .using
-                        .as_ref()
-                        .is_some_and(|u| u.iter().any(|n| n.eq_ignore_ascii_case(&z_col)));
-                    if !in_using {
-                        // Two tables with the same column: ambiguous.
-                    } else if item.jointype & JT_RIGHT == 0 {
-                        // An INNER or LEFT JOIN: use the left-most table.
+                };
+                if let Some(zt) = &z_tab {
+                    let name = item.z_alias.as_deref().unwrap_or(&tab.name);
+                    if !zt.eq_ignore_ascii_case(name) {
                         continue;
-                    } else if item.jointype & JT_LEFT == 0 {
-                        // A RIGHT JOIN: use the right-most table.
-                        cnt = 0;
-                    } else {
-                        return Err(Error::Unsupported("vm: FULL JOIN USING column"));
                     }
                 }
-                cnt += 1;
-                p_match = Some(idx);
-                e.i_column = if j as i16 == tab.i_pkey { -1 } else { j as i16 };
+                if let Some(j) = tab.column_index(&z_col) {
+                    if cnt > 0 {
+                        // USING columns of a join (planner/joins area).
+                        let in_using = item
+                            .using
+                            .as_ref()
+                            .is_some_and(|u| u.iter().any(|n| n.eq_ignore_ascii_case(&z_col)));
+                        if !in_using {
+                            // Two tables with the same column: ambiguous.
+                        } else if item.jointype & JT_RIGHT == 0 {
+                            // An INNER or LEFT JOIN: use the left-most table.
+                            continue;
+                        } else if item.jointype & JT_LEFT == 0 {
+                            // A RIGHT JOIN: use the right-most table.
+                            cnt = 0;
+                        } else {
+                            return Err(Error::Unsupported("vm: FULL JOIN USING column"));
+                        }
+                    }
+                    cnt += 1;
+                    p_match = Some(idx);
+                    e.i_column = if j as i16 == tab.i_pkey { -1 } else { j as i16 };
+                }
+                if cnt == 0 && tab.tab_flags & super::subquery::TF_NoVisibleRowid == 0 {
+                    cnt_tab += 1;
+                    p_match = Some(idx);
+                }
             }
-            if cnt == 0 && tab.has_rowid() {
-                cnt_tab += 1;
-                p_match = Some(idx);
-            }
-        }
-        if let Some(m) = p_match {
-            let item = &src.a[m];
-            e.i_table = item.i_cursor;
-            e.y_tab = item.p_tab.clone();
-            if item.jointype & (JT_LEFT | JT_LTORJ) != 0 {
-                e.flags |= EP_CanBeNull;
+            if let Some(m) = p_match {
+                let item = &src.a[m];
+                e.i_table = item.i_cursor;
+                e.y_tab = item.p_tab.clone();
+                if item.jointype & (JT_LEFT | JT_LTORJ) != 0 {
+                    e.flags |= EP_CanBeNull;
+                }
             }
         }
         // Perhaps the name is a reference to the ROWID.
-        if cnt == 0 && cnt_tab >= 1 && p_match.is_some() && is_rowid_name(&z_col) {
+        if cnt == 0
+            && cnt_tab >= 1
+            && p_match.is_some()
+            && nc.nc_flags & (NC_IdxExpr | NC_GenCol) == 0
+            && is_rowid_name(&z_col)
+        {
             cnt = cnt_tab;
             e.i_column = -1;
             e.aff_expr = SQLITE_AFF_INTEGER;
         }
+        // Advance to the next name context.
+        if cnt > 0 || level == n_outer {
+            break;
+        }
+        level += 1;
+        // `pMatch` names an item of the level just searched.
+        p_match = None;
     }
     // A result-set alias (`SELECT a+b AS x … WHERE x<10`): aggregates area.
     if cnt == 0 && nc.nc_flags & NC_UEList != 0 && z_tab.is_none() {
@@ -176,7 +202,12 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
     e.p_left = None;
     e.p_right = None;
     e.flags |= EP_Leaf;
-    if let (Some(idx), Some(src)) = (p_match, nc.p_src_list.as_deref_mut()) {
+    let src = if level == 0 {
+        nc.p_src_list.as_deref_mut()
+    } else {
+        Some(&mut p.sq.nc_stack[n_outer - level].src)
+    };
+    if let (Some(idx), Some(src)) = (p_match, src) {
         let item = &mut src.a[idx];
         if e.i_column >= 0 {
             let n = (e.i_column as u32).min(63);
@@ -184,6 +215,11 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
         }
     }
     e.op = TK_COLUMN;
+    // Increment the nRef value on all name contexts from the innermost up
+    // to the one where the name matched (subqueries area).
+    for k in 1..=level {
+        p.sq.nc_stack[n_outer - k].n_ref += 1;
+    }
     Ok(())
 }
 
@@ -354,6 +390,15 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
         let def = p_def.as_ref().expect("aggregate def");
         e.op = TK_AGG_FUNCTION;
         e.op2 = 0;
+        // Subqueries area: an aggregate inside a subquery that belongs to
+        // an outer query (`sqlite3ReferencesSrcList` == 0, `op2` > 0) is not
+        // ported (nor are aggregate arguments holding subqueries there).
+        if !p.sq.nc_stack.is_empty() {
+            let src = nc.p_src_list.as_deref();
+            if agg_refs_src_list(e, src) == 0 {
+                return Err(Error::Unsupported("vm: aggregate of an outer query"));
+            }
+        }
         if let Some(f) = e
             .y_win
             .as_deref_mut()
@@ -368,6 +413,52 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
         nc.nc_flags |= saved_allow_flags;
     }
     Ok(())
+}
+
+/// `sqlite3ReferencesSrcList` (subqueries area, conservative): 1 if the
+/// arguments of the aggregate `e` reference a column of `src`, 0 if they
+/// only reference other (outer) tables, -1 if no column at all. Arguments
+/// holding a subquery count as outer references.
+fn agg_refs_src_list(e: &Expr, src: Option<&SrcList>) -> i32 {
+    fn walk(e: &Expr, src: Option<&SrcList>, code: &mut u8) {
+        if e.op == TK_COLUMN || e.op == TK_AGG_COLUMN {
+            if src.is_some_and(|s| s.a.iter().any(|it| it.i_cursor == e.i_table)) {
+                *code |= 1;
+            } else {
+                *code |= 2;
+            }
+        }
+        if e.x_select.is_some() {
+            *code |= 2;
+        }
+        for c in [e.p_left.as_deref(), e.p_right.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            walk(c, src, code);
+        }
+        if let Some(l) = &e.x_list {
+            for it in &l.a {
+                walk(&it.p_expr, src, code);
+            }
+        }
+    }
+    let mut code = 0u8;
+    if let Some(l) = &e.x_list {
+        for it in &l.a {
+            walk(&it.p_expr, src, &mut code);
+        }
+    }
+    if let Some(l) = e.p_left.as_deref() {
+        walk(l, src, &mut code);
+    }
+    if code & 1 != 0 {
+        1
+    } else if code != 0 {
+        0
+    } else {
+        -1
+    }
 }
 
 /// A walk result whose `WRC_Abort` the caller ignores (the error stays
@@ -400,8 +491,18 @@ fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
     match e.op {
         TK_ID => return lookup_name(p, nc, e),
         TK_FUNCTION => return resolve_function(p, nc, e),
-        TK_SELECT | TK_EXISTS => return Err(Error::Unsupported("vm: subqueries")),
-        TK_IN if e.x_select.is_some() => return Err(Error::Unsupported("vm: subqueries")),
+        TK_SELECT | TK_EXISTS => {
+            // Subqueries area.
+            return super::subquery::resolve_expr_subselect(p, nc, e);
+        }
+        TK_IN if e.x_select.is_some() => {
+            // The subquery first, then (the walker's children) the LHS.
+            super::subquery::resolve_expr_subselect(p, nc, e)?;
+            if let Some(l) = e.p_left.as_deref_mut() {
+                resolve_expr_step(p, nc, l)?;
+            }
+            return Ok(());
+        }
         TK_NOTNULL | TK_ISNULL => {
             // NOT NULL strength reduction (WHERE clause of a SELECT).
             if let Some(l) = e.p_left.as_deref_mut() {

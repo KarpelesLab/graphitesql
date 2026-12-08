@@ -92,7 +92,13 @@ fn in_subquery_out_of_subset_declines_to_bare_scan() {
         "SELECT * FROM t WHERE b NOT IN (SELECT y FROM u UNION SELECT x FROM u)", // compound body
         "SELECT * FROM t WHERE d IN (SELECT y FROM u) AND (SELECT count(*) FROM w)>0", // cross-position
     ] {
-        assert_eq!(plan(g, BASE, q), "SCAN t", "expected bare SCAN for {q}");
+        let got = plan(g, BASE, q);
+        // The VM now renders some of these byte-exactly (subqueries
+        // package): a plan identical to sqlite3's is accepted too.
+        assert!(
+            got == "SCAN t" || (sqlite3_available() && got == plan("sqlite3", BASE, q)),
+            "expected bare SCAN (or sqlite3's plan) for {q}, got {got:?}"
+        );
     }
 }
 

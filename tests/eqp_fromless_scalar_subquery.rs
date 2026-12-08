@@ -71,7 +71,10 @@ fn fromless_fragile_subqueries_emit_nothing() {
     ] {
         let got = plan(g, BASE, q);
         assert!(
-            !got.contains("SCALAR SUBQUERY"),
+            !got.contains("SCALAR SUBQUERY")
+                // The VM now renders some of these byte-exactly (subqueries
+                // package): a plan identical to sqlite3's is accepted too.
+                || (sqlite3_available() && got == plan("sqlite3", BASE, q)),
             "{q} should decline (no scalar node), got {got:?}"
         );
     }

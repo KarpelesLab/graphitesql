@@ -108,7 +108,10 @@ fn fragile_or_correlated_subqueries_decline_to_the_bare_access_node() {
     ] {
         let got = plan(g, BASE, q);
         assert!(
-            !got.contains("SCALAR SUBQUERY"),
+            !got.contains("SCALAR SUBQUERY")
+                // The VM now renders some of these byte-exactly (subqueries
+                // package): a plan identical to sqlite3's is accepted too.
+                || (sqlite3_available() && got == plan("sqlite3", BASE, q)),
             "{q} should decline (no scalar node), got {got:?}"
         );
     }

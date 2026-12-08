@@ -180,7 +180,7 @@ fn expr_might_be_indexed(e: &Expr, op: u8) -> Option<(i32, i32)> {
 }
 
 /// `sqlite3ExprCollSeqMatch`.
-fn expr_coll_seq_match(p: &Parse, a: &Expr, b: &Expr) -> Result<bool> {
+pub(crate) fn expr_coll_seq_match(p: &Parse, a: &Expr, b: &Expr) -> Result<bool> {
     let c1 = sqlite3_expr_coll_seq(p, a)?;
     let c2 = sqlite3_expr_coll_seq(p, b)?;
     let n1 = c1.as_ref().map_or("BINARY", |c| c.name.as_str());

@@ -129,8 +129,11 @@ fn from_values_edge_cases_decline() {
         let sql = format!("EXPLAIN QUERY PLAN {q}");
         let got = run(g, &sql);
         assert!(
-            got.contains("EXPLAIN QUERY PLAN for this query shape"),
-            "{q} should decline as unsupported, got {got:?}"
+            got.contains("EXPLAIN QUERY PLAN for this query shape")
+                // The VM now renders some of these byte-exactly (subqueries
+                // package): a plan identical to sqlite3's is accepted too.
+                || (sqlite3_available() && got == run("sqlite3", &sql)),
+            "{q} should decline as unsupported or match sqlite3, got {got:?}"
         );
     }
 }

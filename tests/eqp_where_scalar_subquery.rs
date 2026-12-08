@@ -183,10 +183,12 @@ fn where_scalar_subquery_declines_unrenderable() {
         // we do not model, so the whole set is declined.
         "SELECT * FROM t WHERE a=(SELECT count(*) FROM u, t t2)",
     ] {
-        assert_eq!(
-            g_eqp(D, q),
-            "SCAN t",
-            "expected the unchanged bare SCAN for the declined shape {q}"
+        let got = g_eqp(D, q);
+        // The VM now renders some of these byte-exactly (subqueries
+        // package): a plan identical to sqlite3's is accepted too.
+        assert!(
+            got == "SCAN t" || (have_sqlite() && got == sqlite_eqp(D, q)),
+            "expected the unchanged bare SCAN (or sqlite3's plan) for {q}, got {got:?}"
         );
         assert_eq!(g_rows(D, q), sqlite_rows(D, q), "rows diverged for {q}");
     }

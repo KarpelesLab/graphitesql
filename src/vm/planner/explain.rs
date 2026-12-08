@@ -80,6 +80,7 @@ pub fn sqlite3_prepare_eqp(stmt: &Statement, schema: Rc<VmSchema>) -> Result<Vec
         Statement::Update(u) => update::sqlite3_update(&mut p, u)?,
         _ => return Err(Error::Unsupported("vm: statement kind not ported")),
     }
+    let eqp_ephemeral = core::mem::take(&mut p.sq.eqp_ephemeral);
     let v = p.finish_coding()?;
     let dml = matches!(stmt, Statement::Delete(_) | Statement::Update(_));
     // The RIGHT JOIN match table (followed by its 64K Bloom filter blob)
@@ -90,10 +91,12 @@ pub fn sqlite3_prepare_eqp(stmt: &Statement, schema: Rc<VmSchema>) -> Result<Vec
                 .get(i + 1)
                 .is_some_and(|n| n.opcode == OP_Blob && n.p1 == 65536)
     };
+    // Subqueries area: ephemeral tables whose plan lines are ported.
+    let eqp_ok = |i: usize| eqp_ephemeral.contains(&(i as i32));
     if v.a_op
         .iter()
         .enumerate()
-        .any(|(i, op)| !rj_match(i) && op_has_unported_plan_line(op, dml))
+        .any(|(i, op)| !rj_match(i) && !eqp_ok(i) && op_has_unported_plan_line(op, dml))
     {
         return Err(Error::Unsupported("vm: EXPLAIN QUERY PLAN line not ported"));
     }

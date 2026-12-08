@@ -357,6 +357,9 @@ pub struct WhereLoop {
     pub n_skip: u16,
     /// `aLTerm[]` (`nLTerm` is `a_l_term.len()`).
     pub a_l_term: Vec<TermRef>,
+    /// Subqueries area: `u.btree.pOrderBy`, the ORDER BY of a FROM-clause
+    /// subquery scanned by this loop.
+    pub sub_order_by: Option<ExprList>,
 }
 
 /// `struct InLoop`.
@@ -792,7 +795,13 @@ pub fn sqlite3_where_begin(
             w.levels[ii - 1].addr_halt
         };
         let lp_flags = w.levels[ii].w_loop.ws_flags;
-        if (lp_flags & WHERE_IDX_ONLY == 0 && wctrl_flags & WHERE_OR_SUBCLAUSE == 0)
+        if tab.tab_flags
+            & (crate::vm::codegen::subquery::TF_Ephemeral | crate::vm::codegen::subquery::TF_IsView)
+            != 0
+        {
+            // Subqueries area: a subquery, CTE or view needs no cursor
+            // opened here (it is a co-routine or materialized).
+        } else if (lp_flags & WHERE_IDX_ONLY == 0 && wctrl_flags & WHERE_OR_SUBCLAUSE == 0)
             || item.jointype & (JT_LTORJ | JT_RIGHT) != 0
         {
             let op = if w.e_one_pass != ONEPASS_OFF {
@@ -894,6 +903,22 @@ pub fn sqlite3_where_begin(
     // Generate the code to do the search.
     for ii in 0..n_tab_list {
         let ws_flags = w.levels[ii].w_loop.ws_flags;
+        let src = &w.p_tab_list.a[w.levels[ii].i_from as usize];
+        if src.is_materialized {
+            // Subqueries area: run the materialization subroutine.
+            let (reg, addr, corr) = (
+                src.subq_reg_return,
+                src.subq_addr_fill_sub,
+                src.is_correlated,
+            );
+            let name = crate::vm::codegen::subquery::src_item_name(src);
+            let i_once = if corr { 0 } else { p.v.add_op0(OP_Once) };
+            p.v.add_op2(OP_Gosub, reg, addr);
+            p.v.comment(alloc::format!("materialize {name}"));
+            if i_once != 0 {
+                p.v.jump_here(i_once);
+            }
+        }
         if ws_flags & (WHERE_AUTO_INDEX | WHERE_BLOOMFILTER) != 0 {
             if ws_flags & WHERE_AUTO_INDEX != 0 {
                 where_::construct_automatic_index(p, &mut w, not_ready, ii)?;
@@ -957,6 +982,12 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
                     p.v.jump_here(addr_if_null);
                 }
             }
+        }
+        if w.p_tab_list.a[w.levels[i].i_from as usize].from_exists {
+            // Subqueries area: an EXISTS-to-JOIN loop breaks out of itself
+            // on its first row.
+            p.v.add_op2(OP_Goto, 0, w.levels[i].addr_brk);
+            p.v.comment(alloc::format!("EXISTS break {i}"));
         }
         let level = &w.levels[i];
         let lp = &level.w_loop;
@@ -1078,6 +1109,11 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
         let level = &mut w.levels[i_lvl];
         let item = &w.p_tab_list.a[level.i_from as usize];
         let tab = item.p_tab.clone().expect("resolved FROM term");
+        if item.via_coroutine {
+            // Subqueries area: a co-routine's columns are registers.
+            translate_column_to_copy(p, level.addr_body, level.i_tab_cur, item.subq_reg_result, 0);
+            continue;
+        }
         let lp = &mut level.w_loop;
         let p_idx = if lp.ws_flags & (WHERE_INDEXED | WHERE_IDX_ONLY) != 0 {
             lp.p_index.clone()
@@ -1123,6 +1159,35 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
     p.resolve_label(w.i_break);
     p.n_query_loop = w.saved_n_query_loop;
     Ok(())
+}
+
+/// `translateColumnToCopy`: turn the `OP_Column` / `OP_Rowid` reads of
+/// cursor `i_tab_cur` from `i_start` on into `OP_Copy` from the registers
+/// at `i_register` / `OP_Sequence` on `i_autoidx_cur`.
+pub fn translate_column_to_copy(
+    p: &mut Parse,
+    i_start: i32,
+    i_tab_cur: i32,
+    i_register: i32,
+    i_autoidx_cur: i32,
+) {
+    let i_end = p.v.current_addr();
+    for k in i_start..i_end {
+        let op = p.v.get_op(k);
+        if op.p1 != i_tab_cur {
+            continue;
+        }
+        if op.opcode == OP_Column {
+            op.opcode = OP_Copy;
+            op.p1 = op.p2 + i_register;
+            op.p2 = op.p3;
+            op.p3 = 0;
+            op.p5 = 2;
+        } else if op.opcode == OP_Rowid {
+            op.opcode = OP_Sequence;
+            op.p1 = i_autoidx_cur;
+        }
+    }
 }
 
 use alloc::string::ToString;

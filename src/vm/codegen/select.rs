@@ -169,25 +169,24 @@ pub(super) struct DistinctCtx {
 
 /// Reject the parts of a SELECT this port does not handle yet.
 fn check_supported(s: &ast::Select) -> Result<()> {
-    if !s.ctes.is_empty() || !s.window_defs.is_empty() {
+    if !s.window_defs.is_empty() {
         return Err(Error::Unsupported("vm: SELECT shape not ported"));
     }
     if let Some(f) = &s.from
-        && (f.first.subquery.is_some()
-            || f.first.tvf_args.is_some()
-            || f.joins
-                .iter()
-                .any(|j| j.table.subquery.is_some() || j.table.tvf_args.is_some()))
+        && (f.first.tvf_args.is_some() || f.joins.iter().any(|j| j.table.tvf_args.is_some()))
     {
-        return Err(Error::Unsupported("vm: subqueries in FROM"));
+        return Err(Error::Unsupported("vm: table-valued functions in FROM"));
     }
     Ok(())
 }
 
 /// The parse actions for one query core (`sqlite3SelectNew`): the result
-/// list (with `*` kept as `TK_ASTERISK` until `selectExpander`) and WHERE.
-/// Expressions are built left to right so parameters number as in SQLite.
-fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Result<Select> {
+/// list (with `*` kept as `TK_ASTERISK` until `selectExpander`), the FROM
+/// clause (subqueries in it parsed into `Select` trees), and WHERE.
+/// Expressions are built in source order so parameters and subquery
+/// `selId`s number as in SQLite. The caller assigns `sel_id` (after the
+/// ORDER BY / LIMIT of the last arm of a compound).
+pub(crate) fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Result<Select> {
     check_supported(s)?;
     let mut sel = Select {
         op: TK_SELECT,
@@ -199,25 +198,8 @@ fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Result<Select>
     if is_values {
         sel.sel_flags |= SF_Values;
     }
-    if let Some(f) = &s.from {
-        // sqlite3SrcListAppendFromTerm: the FROM clause and its joins
-        // (planner/joins area: from.rs). Cursors are assigned later, by
-        // selectExpander (sqlite3SrcListAssignCursors).
-        let n_tab = p.n_tab;
-        sel.p_src = from::sqlite3_src_list_from_ast(p, f)?;
-        p.n_tab = n_tab;
-    }
     for rc in &s.columns {
         match rc {
-            ast::ResultColumn::Wildcard | ast::ResultColumn::TableWildcard(_)
-                if sel.p_src.a.len() > 1 =>
-            {
-                let q = match rc {
-                    ast::ResultColumn::TableWildcard(q) => Some(q.as_str()),
-                    _ => None,
-                };
-                from::select_expand_join_star(&sel.p_src, q, &mut sel.p_e_list)?;
-            }
             ast::ResultColumn::Wildcard | ast::ResultColumn::TableWildcard(_) => {
                 let mut e = Expr::leaf(TK_ASTERISK);
                 if let ast::ResultColumn::TableWildcard(q) = rc {
@@ -248,6 +230,12 @@ fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Result<Select>
         }
     }
     if let Some(f) = &s.from {
+        // sqlite3SrcListAppendFromTerm: the FROM clause and its joins
+        // (planner/joins area: from.rs). Cursors are assigned later, by
+        // selectExpander (sqlite3SrcListAssignCursors).
+        let n_tab = p.n_tab;
+        sel.p_src = from::sqlite3_src_list_from_ast(p, f)?;
+        p.n_tab = n_tab;
         from::sqlite3_from_on_clauses(p, f, &mut sel.p_src)?;
     }
     if let Some(w) = &s.where_clause {
@@ -264,22 +252,24 @@ fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Result<Select>
     if let Some(h) = &s.having {
         sel.p_having = Some(expr_from_ast(h, &mut p.vars)?);
     }
-    // sqlite3SelectNew: `selId = ++pParse->nSelect`.
-    p.agg.n_select += 1;
-    sel.sel_id = p.agg.n_select;
     Ok(sel)
 }
 
 /// `selectExpander` for one query core: open the FROM clause (assigning
-/// cursors) and expand `*` / `table.*`.
-fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
-    // sqlite3SrcListAssignCursors
-    for it in &mut sel.p_src.a {
-        it.i_cursor = p.n_tab;
-        p.n_tab += 1;
+/// cursors, expanding subqueries, views and CTEs) and expand `*` /
+/// `table.*`.
+pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
+    if sel.sel_flags & SF_Expanded != 0 {
+        return Ok(());
     }
+    sel.sel_flags |= SF_Expanded;
+    // Subqueries area: selId renumbering of view copies, the WITH stack,
+    // sqlite3SrcListAssignCursors and the FROM-term lookups.
+    super::subquery::select_expander_from(p, sel)?;
+    from::sqlite3_natural_using(p, &mut sel.p_src)?;
     from::sqlite3_process_join(p, sel)?;
     if !sel.p_e_list.a.iter().any(|it| it.p_expr.op == TK_ASTERISK) {
+        super::subquery::select_set_complex_result(sel);
         return Ok(());
     }
     let old = core::mem::take(&mut sel.p_e_list);
@@ -295,7 +285,8 @@ fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
         }
         if let Some(q) = &item.p_expr.u_token {
             let ok = sel.p_src.a.first().is_some_and(|it| {
-                let name = it.z_alias.as_deref().unwrap_or(&it.z_name);
+                let tab = it.p_tab.as_ref().expect("resolved table");
+                let name = it.z_alias.as_deref().unwrap_or(&tab.name);
                 name.eq_ignore_ascii_case(q)
             });
             if !ok {
@@ -318,6 +309,7 @@ fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
             });
         }
     }
+    super::subquery::select_set_complex_result(sel);
     Ok(())
 }
 
@@ -332,6 +324,8 @@ fn resolve_select_core(
     use super::resolve::{
         NC_AllowAgg, NC_AllowWin, NC_HasAgg, NC_MinMaxAgg, NC_OrderAgg, NC_UEList, NC_Where,
     };
+    // Recursively resolve names in all subqueries in the FROM clause.
+    super::subquery::resolve_from_subqueries(p, sel)?;
     let mut src = core::mem::take(&mut sel.p_src);
     let saved_e_list = p.agg.p_e_list.take();
     let r = (|| -> Result<u32> {
@@ -406,13 +400,8 @@ fn resolve_select_core(
     p.agg.p_e_list = saved_e_list;
     r?;
     from::sqlite3_select_check_on_clauses(p, sel)?;
-    from::sqlite3_simplify_outer_joins(sel)?;
-    from::sqlite3_propagate_constants(p, sel)?;
-    for it in &sel.p_e_list.a {
-        if it.p_expr.has(EP_Subquery) {
-            return Err(Error::Unsupported("vm: functions / subqueries"));
-        }
-    }
+    // OUTER JOIN strength reduction and constant propagation run in
+    // sqlite3_select, after query flattening (subqueries area).
     Ok(())
 }
 
@@ -749,21 +738,60 @@ fn ast_has_param(e: &ast::Expr) -> bool {
     format!("{e:?}").contains("Parameter")
 }
 
-/// `sqlite3SelectPrep` for a (possibly compound) SELECT statement: build the
-/// `Select` objects (parse actions), expand them (`sqlite3SelectExpand`,
-/// rightmost arm first, as `sqlite3WalkSelect` visits them) and resolve
-/// names (`sqlite3ResolveSelectNames`). Returns the rightmost `Select`, its
-/// `p_prior` chain holding the arms to its left.
-pub fn sqlite3_select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
+/// Split a compound chain into its arms, leftmost first (the `pPrior`
+/// links are cleared).
+pub(crate) fn select_unlink(sel: Select) -> Vec<Select> {
+    let mut arms = Vec::new();
+    let mut cur = Some(Box::new(sel));
+    while let Some(mut s) = cur {
+        cur = s.p_prior.take();
+        arms.push(*s);
+    }
+    arms.reverse();
+    arms
+}
+
+/// Re-link arms (leftmost first) into a compound chain; returns the
+/// rightmost `Select`.
+pub(crate) fn select_relink(arms: Vec<Select>) -> Select {
+    let mut it = arms.into_iter();
+    let mut cur = it.next().expect("at least one arm");
+    for mut next in it {
+        next.p_prior = Some(Box::new(cur));
+        cur = next;
+    }
+    cur
+}
+
+/// The parse actions of a (possibly compound) SELECT (`select ::= WITH
+/// wqlist selectnowith`, `oneselect`, `multiselect_op`): the `Select` tree,
+/// rightmost arm on top holding ORDER BY, LIMIT and the WITH clause.
+/// `selId`s are assigned in the order the grammar reduces each select.
+pub fn sqlite3_select_parse(p: &mut Parse, s: &ast::Select) -> Result<Select> {
     if s.values_rows > 1 {
         // Multi-row VALUES: the co-routine of `sqlite3MultiValues`.
         return Err(Error::Unsupported("vm: multi-row VALUES"));
     }
+    // WITH: the CTE bodies are parsed first (subqueries area).
+    let with = super::cte::with_from_ast(p, &s.ctes)?;
+    let r = select_parse_body(p, s);
+    super::cte::with_parse_end(p, with.as_ref());
+    let mut sel = r?;
+    sel.p_with = with;
+    Ok(sel)
+}
+
+/// `selectnowith` + ORDER BY / LIMIT of [`sqlite3_select_parse`].
+fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
     // The arms, leftmost first, with their operators.
     let mut arms_ast: Vec<(&ast::Select, u8)> = Vec::with_capacity(1 + s.compound.len());
     arms_ast.push((s, TK_SELECT));
     for (op, r) in &s.compound {
-        if !r.compound.is_empty() || r.values_rows > 1 || !r.order_by.is_empty() {
+        if !r.compound.is_empty()
+            || r.values_rows > 1
+            || !r.order_by.is_empty()
+            || !r.ctes.is_empty()
+        {
             return Err(Error::Unsupported("vm: nested compound arm"));
         }
         let tk = match op {
@@ -775,13 +803,17 @@ pub fn sqlite3_select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
         arms_ast.push((r, tk));
     }
     let is_compound = arms_ast.len() > 1;
+    let n = arms_ast.len();
     // Parse actions, left to right.
-    let mut arms: Vec<Select> = Vec::with_capacity(arms_ast.len());
-    for (a, op) in &arms_ast {
+    let mut arms: Vec<Select> = Vec::with_capacity(n);
+    for (i, (a, op)) in arms_ast.iter().enumerate() {
         let mut sel = select_new(p, a, a.values_rows > 0)?;
         sel.op = *op;
         if is_compound {
             sel.sel_flags |= SF_Compound;
+        }
+        if i + 1 < n {
+            sel.sel_id = super::subquery::next_sel_id(p);
         }
         arms.push(sel);
     }
@@ -810,22 +842,78 @@ pub fn sqlite3_select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
         }
         None => None,
     };
-    // sqlite3SelectExpand: the walker visits the rightmost arm first.
-    for i in (0..arms.len()).rev() {
-        select_expander(p, &mut arms[i])?;
+    // The last oneselect is reduced after its ORDER BY and LIMIT.
+    arms[n - 1].sel_id = super::subquery::next_sel_id(p);
+    let mut cur = select_relink(arms);
+    cur.p_order_by = order_by;
+    cur.p_limit = p_limit;
+    Ok(cur)
+}
+
+/// `sqlite3SelectExpand`: walk the `Select` tree (rightmost arm first, as
+/// `sqlite3WalkSelect` does), running `selectExpander` on every arm, then
+/// expanding the subqueries of its expressions (the walker's expression
+/// pass), and popping the WITH clause after the leftmost arm.
+pub fn sqlite3_select_expand(p: &mut Parse, sel: &mut Select) -> Result<()> {
+    if crate::util::stack::check().is_err() {
+        return Err(Error::Unsupported("vm: SELECT nested too deeply"));
     }
-    // sqlite3ResolveSelectNames.
+    let with_depth = p.sq.with_stack.len();
+    let mut arms = select_unlink(core::mem::take(sel));
+    let mut r = Ok(());
+    for i in (0..arms.len()).rev() {
+        r = select_expander(p, &mut arms[i])
+            .and_then(|()| super::subquery::expand_expr_subqueries(p, &mut arms[i]));
+        if r.is_err() {
+            break;
+        }
+    }
+    // sqlite3SelectPopWith
+    p.sq.with_stack.truncate(with_depth);
+    *sel = select_relink(arms);
+    r
+}
+
+/// `sqlite3ResolveSelectNames` (`resolveSelectStep`): resolve every arm,
+/// rightmost first, then a compound's ORDER BY.
+pub fn sqlite3_resolve_select_names(p: &mut Parse, sel: &mut Select) -> Result<()> {
+    if sel.sel_flags & SF_Resolved != 0 {
+        return Ok(());
+    }
+    let mut order_by = sel.p_order_by.take();
+    let mut p_limit = sel.p_limit.take();
+    let mut arms = select_unlink(core::mem::take(sel));
+    let r = resolve_arms(p, &mut arms, &mut order_by, &mut p_limit);
+    *sel = select_relink(arms);
+    sel.p_order_by = order_by;
+    sel.p_limit = p_limit;
+    r
+}
+
+/// The body of [`sqlite3_resolve_select_names`] over the arms (leftmost
+/// first); ORDER BY and LIMIT belong to the rightmost arm.
+fn resolve_arms(
+    p: &mut Parse,
+    arms: &mut [Select],
+    order_by: &mut Option<ExprList>,
+    p_limit: &mut Option<(Expr, Option<Expr>)>,
+) -> Result<()> {
     let n = arms.len();
-    let mut p_limit = p_limit;
-    if let Some((l, o)) = &mut p_limit {
+    let is_compound = n > 1;
+    // The LIMIT / OFFSET may not refer to any names: an empty context.
+    if let Some((l, o)) = p_limit {
         let mut nc = NameContext {
             p_src_list: None,
             nc_flags: 0,
         };
-        sqlite3_resolve_expr_names(p, &mut nc, l)?;
-        if let Some(o) = o {
-            sqlite3_resolve_expr_names(p, &mut nc, o)?;
-        }
+        // No outer contexts either (`sNC.pNext == 0`).
+        let outer = core::mem::take(&mut p.sq.nc_stack);
+        let r = sqlite3_resolve_expr_names(p, &mut nc, l).and_then(|()| match o {
+            Some(o) => sqlite3_resolve_expr_names(p, &mut nc, o),
+            None => Ok(()),
+        });
+        p.sq.nc_stack = outer;
+        r?;
         if l.has(EP_HasFunc | EP_Subquery)
             || o.as_ref().is_some_and(|o| o.has(EP_HasFunc | EP_Subquery))
         {
@@ -833,9 +921,10 @@ pub fn sqlite3_select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
         }
     }
     for i in (0..n).rev() {
+        arms[i].sel_flags |= SF_Resolved;
         if !is_compound && let Some(mut ob) = order_by.take() {
             let r = resolve_select_core(p, &mut arms[i], Some(&mut ob));
-            order_by = Some(ob);
+            *order_by = Some(ob);
             r?;
         } else {
             resolve_select_core(p, &mut arms[i], None)?;
@@ -846,19 +935,30 @@ pub fn sqlite3_select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
         }
     }
     if is_compound && let Some(mut ob) = order_by.take() {
-        resolve_compound_order_by(p, &mut arms, &mut ob)?;
-        order_by = Some(ob);
+        let r = resolve_compound_order_by(p, arms, &mut ob);
+        *order_by = Some(ob);
+        r?;
     }
-    // Link the arms: the rightmost owns ORDER BY and LIMIT.
-    let mut it = arms.into_iter();
-    let mut cur = it.next().expect("at least one arm");
-    for mut next in it {
-        next.p_prior = Some(Box::new(cur));
-        cur = next;
-    }
-    cur.p_order_by = order_by;
-    cur.p_limit = p_limit;
-    Ok(cur)
+    Ok(())
+}
+
+/// `sqlite3SelectPrep` for a (possibly compound) SELECT statement: build the
+/// `Select` objects (parse actions), expand them (`sqlite3SelectExpand`),
+/// resolve names (`sqlite3ResolveSelectNames`) and give FROM-clause
+/// subqueries their column types (`sqlite3SelectAddTypeInfo`). Returns the
+/// rightmost `Select`, its `p_prior` chain holding the arms to its left.
+pub fn sqlite3_select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
+    let mut sel = sqlite3_select_parse(p, s)?;
+    sqlite3_select_prep_tree(p, &mut sel)?;
+    Ok(sel)
+}
+
+/// The expand / resolve / type-info half of `sqlite3SelectPrep`, for an
+/// already parsed `Select` tree.
+pub fn sqlite3_select_prep_tree(p: &mut Parse, sel: &mut Select) -> Result<()> {
+    sqlite3_select_expand(p, sel)?;
+    sqlite3_resolve_select_names(p, sel)?;
+    super::subquery::sqlite3_select_add_type_info(p, sel)
 }
 
 /// `sqlite3GenerateColumnNames` (short column names, the default): names
@@ -1360,6 +1460,11 @@ pub(super) fn select_inner_loop(
                 p.v.add_op4_int(OP_IdxInsert, i_parm, r1, reg_result, n_result_col);
                 if dest.i_sd_parm2 != 0 {
                     p.v.add_op4_int(OP_FilterAdd, dest.i_sd_parm2, 0, reg_result, n_result_col);
+                    crate::vm::planner::where_::sqlite3_vdbe_explain(
+                        p,
+                        0,
+                        String::from("CREATE BLOOM FILTER"),
+                    );
                 }
                 p.release_temp_reg(r1);
             }
@@ -1633,6 +1738,15 @@ fn select_where_begin(
 
 /// `sqlite3Select`: code the (prepared) SELECT `sel` into `dest`.
 pub fn sqlite3_select(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -> Result<()> {
+    let r = sqlite3_select_body(p, sel, dest);
+    // select_end: ExplainQueryPlanPop (subqueries area: closes the
+    // CO-ROUTINE / MATERIALIZE / SUBQUERY line of a nested select).
+    crate::vm::planner::where_::sqlite3_vdbe_explain_pop(p);
+    r
+}
+
+/// The body of [`sqlite3_select`].
+fn sqlite3_select_body(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -> Result<()> {
     // Compound SELECTs recurse once per arm; past the native-stack budget
     // leave the statement to the legacy engine.
     if crate::util::stack::check().is_err() {
@@ -1654,6 +1768,11 @@ pub fn sqlite3_select(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) ->
         generate_column_names(p, sel);
     }
     let is_agg = sel.sel_flags & SF_Aggregate != 0;
+    // Subqueries area: OUTER JOIN strength reduction, ORDER BY elimination
+    // in and flattening of FROM-clause subqueries (tag-select-0200).
+    if sel.p_prior.is_none() {
+        super::subquery::select_from_terms_simplify(p, sel, is_agg)?;
+    }
     let mut s_sort = SortCtx {
         p_order_by: sel.p_order_by.clone(),
         ..SortCtx::default()
@@ -1662,6 +1781,16 @@ pub fn sqlite3_select(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) ->
     if sel.p_prior.is_some() {
         return multi_select(p, sel, dest);
     }
+
+    // Subqueries area: existsToJoin (tag-select-0310).
+    if p.sq.b_has_exists {
+        super::subquery::exists_to_join(p, sel)?;
+    }
+    // WHERE-clause constant propagation (tag-select-0330).
+    from::sqlite3_propagate_constants(p, sel)?;
+    // Subqueries area: code the FROM-clause subqueries (tag-select-0400).
+    super::subquery::check_agg_from_subqueries(sel, is_agg)?;
+    super::subquery::select_code_from_subqueries(p, sel)?;
 
     let mut s_distinct = DistinctCtx {
         is_tnct: u8::from(sel.sel_flags & SF_Distinct != 0),
@@ -1903,6 +2032,10 @@ fn union_with_limit_one(sel: &Select) -> bool {
 
 /// `multiSelect`: code a compound SELECT (`sel` is the rightmost arm).
 fn multi_select(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Result<()> {
+    if p.explain == 2 {
+        // The COMPOUND QUERY / SETUP / RECURSIVE STEP plan lines.
+        return Err(Error::Unsupported("vm: EXPLAIN QUERY PLAN of a compound"));
+    }
     let mut dest = p_dest.clone();
     if dest.e_dest == SRT_EphemTab {
         p.v.add_op2(OP_OpenEphemeral, dest.i_sd_parm, sel.p_e_list.n_expr());
@@ -1910,6 +2043,13 @@ fn multi_select(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Res
     }
     if sel.sel_flags & SF_MultiValue != 0 {
         return Err(Error::Unsupported("vm: multi-row VALUES"));
+    }
+    if sel.sel_flags & SF_Recursive != 0 && has_anchor(sel) {
+        // Subqueries area: a recursive CTE.
+        let r = generate_with_recursive_query(p, sel, &mut dest);
+        p_dest.i_sdst = dest.i_sdst;
+        p_dest.n_sdst = dest.n_sdst;
+        return r;
     }
     if sel.p_order_by.is_some() {
         return multi_select_by_merge(p, sel, p_dest);
@@ -2025,6 +2165,11 @@ fn generate_output_subroutine(
             p.v.add_op4_int(OP_IdxInsert, dest.i_sd_parm, r1, p_in.i_sdst, p_in.n_sdst);
             if dest.i_sd_parm2 > 0 {
                 p.v.add_op4_int(OP_FilterAdd, dest.i_sd_parm2, 0, p_in.i_sdst, p_in.n_sdst);
+                crate::vm::planner::where_::sqlite3_vdbe_explain(
+                    p,
+                    0,
+                    String::from("CREATE BLOOM FILTER"),
+                );
             }
             p.release_temp_reg(r1);
         }
@@ -2379,4 +2524,172 @@ pub fn sqlite3_select_stmt(p: &mut Parse, s: &ast::Select) -> Result<()> {
     let mut dest = sqlite3_select_dest_init(SRT_Output, 0);
     p.v.b_is_reader = true;
     sqlite3_select(p, &mut sel, &mut dest)
+}
+
+// ---------------------------------------------------------------------
+// Subqueries area: recursive common table expressions.
+// ---------------------------------------------------------------------
+
+/// `generateWithRecursiveQuery`: code the recursive CTE body `sel` (a
+/// compound whose right-hand arms read the CTE itself) with a queue table:
+/// the setup arms fill the queue, then each row taken off it is output
+/// and fed to the recursive arms through the pseudo-table `Current`.
+fn generate_with_recursive_query(
+    p: &mut Parse,
+    sel: &mut Select,
+    p_dest: &mut SelectDest,
+) -> Result<()> {
+    let n_col = sel.p_e_list.n_expr();
+    let addr_break = p.make_label();
+    sel.n_select_row = 320;
+    compute_limit_registers(p, sel, addr_break)?;
+    let p_limit = sel.p_limit.take();
+    let reg_limit = sel.i_limit;
+    let reg_offset = sel.i_offset;
+    sel.i_limit = 0;
+    sel.i_offset = 0;
+    let p_order_by = sel.p_order_by.clone();
+
+    // Locate the cursor number of the Current table.
+    let i_current = sel
+        .p_src
+        .a
+        .iter()
+        .find(|it| it.is_recursive)
+        .map_or(0, |it| it.i_cursor);
+
+    let i_queue = p.n_tab;
+    p.n_tab += 1;
+    let mut i_distinct = 0;
+    let e_dest = if sel.op == TK_UNION {
+        i_distinct = p.n_tab;
+        p.n_tab += 1;
+        if p_order_by.is_some() {
+            SRT_DistQueue
+        } else {
+            SRT_DistFifo
+        }
+    } else if p_order_by.is_some() {
+        SRT_Queue
+    } else {
+        SRT_Fifo
+    };
+    let mut dest_queue = sqlite3_select_dest_init(e_dest, i_queue);
+
+    let reg_current = p.alloc_mem();
+    p.v.add_op3(OP_OpenPseudo, i_current, reg_current, n_col);
+    if let Some(ob) = &p_order_by {
+        let key_info = multi_select_by_merge_key_info(p, sel, 1)?;
+        p.v.add_op4(
+            OP_OpenEphemeral,
+            i_queue,
+            ob.n_expr() + 2,
+            0,
+            P4::KeyInfo(Rc::new(key_info)),
+        );
+        dest_queue.p_order_by = Some(ob.clone());
+    } else {
+        p.v.add_op2(OP_OpenEphemeral, i_queue, n_col);
+    }
+    p.v.comment("Queue table");
+    if i_distinct != 0 {
+        let mut key_info = KeyInfo::alloc(n_col as usize, 1);
+        for (i, c) in key_info.a_coll.iter_mut().enumerate().take(n_col as usize) {
+            *c = Some(multi_select_coll_seq(p, sel, i)?.unwrap_or_else(CollSeq::binary));
+        }
+        p.v.add_op4(
+            OP_OpenEphemeral,
+            i_distinct,
+            n_col,
+            0,
+            P4::KeyInfo(Rc::new(key_info)),
+        );
+    }
+    sel.p_order_by = None;
+
+    let r = (|| -> Result<()> {
+        // Find the left-most recursive arm (pFirstRec) and detach the
+        // setup arms (pSetup) from it.
+        let mut depth = 0usize;
+        {
+            let mut x: &mut Select = sel;
+            loop {
+                if x.sel_flags & SF_Aggregate != 0 {
+                    let msg = "recursive aggregate queries not supported".to_string();
+                    p.error_msg(msg.clone());
+                    return Err(Error::Error(msg));
+                }
+                x.op = TK_ALL;
+                let prior = x.p_prior.as_deref_mut().expect("setup query");
+                if prior.sel_flags & SF_Recursive == 0 {
+                    break;
+                }
+                x = prior;
+                depth += 1;
+            }
+        }
+        let first_rec = nth_prior(sel, depth);
+        let mut setup = first_rec.p_prior.take().expect("setup query");
+        let r = sqlite3_select(p, &mut setup, &mut dest_queue);
+        if let Err(e) = r {
+            nth_prior(sel, depth).p_prior = Some(setup);
+            return Err(e);
+        }
+        // Find the next row in the Queue and output that row.
+        let addr_top = p.v.add_op2(OP_Rewind, i_queue, addr_break);
+        // Transfer the next row in Queue over to Current.
+        p.v.add_op1(OP_Stale, i_current);
+        if let Some(ob) = &p_order_by {
+            p.v.add_op3(OP_Column, i_queue, ob.n_expr() + 1, reg_current);
+        } else {
+            p.v.add_op2(OP_RowData, i_queue, reg_current);
+        }
+        p.v.add_op1(OP_Delete, i_queue);
+        // Output the single row in Current.
+        let addr_cont = p.make_label();
+        code_offset(p, reg_offset, addr_cont);
+        let r = select_inner_loop(p, sel, i_current, None, None, p_dest, addr_cont, addr_break);
+        if let Err(e) = r {
+            nth_prior(sel, depth).p_prior = Some(setup);
+            return Err(e);
+        }
+        if reg_limit != 0 {
+            p.v.add_op2(OP_DecrJumpZero, reg_limit, addr_break);
+        }
+        p.resolve_label(addr_cont);
+        // Execute the recursive SELECT taking the single row in Current as
+        // the value for the recursive-table, and store the results in the
+        // Queue.
+        let r = sqlite3_select(p, sel, &mut dest_queue);
+        nth_prior(sel, depth).p_prior = Some(setup);
+        r?;
+        // Keep running the loop until the Queue is empty.
+        p.v.goto(addr_top);
+        p.resolve_label(addr_break);
+        Ok(())
+    })();
+    sel.p_order_by = p_order_by;
+    sel.p_limit = p_limit;
+    r
+}
+
+/// The `n`-th prior arm of `sel` (`sel` itself for 0).
+fn nth_prior(sel: &mut Select, n: usize) -> &mut Select {
+    let mut x = sel;
+    for _ in 0..n {
+        x = x.p_prior.as_deref_mut().expect("prior arm");
+    }
+    x
+}
+
+/// `hasAnchor`: whether the compound `sel` has a non-recursive arm.
+fn has_anchor(sel: &Select) -> bool {
+    let mut x = Some(sel);
+    while let Some(s) = x {
+        if s.sel_flags & SF_Recursive == 0 {
+            return true;
+        }
+        x = s.p_prior.as_deref();
+    }
+    false
 }

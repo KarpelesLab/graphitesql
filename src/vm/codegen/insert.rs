@@ -9,9 +9,9 @@
 //! AUTOINCREMENT lives in `autoinc.rs`, RETURNING in `returning.rs`, the
 //! UPSERT helpers in `upsert.rs`.
 //!
-//! Not ported yet (`Unsupported`): `INSERT … SELECT` that does not take the
-//! transfer optimization (needs `sqlite3Select` with an `SRT_Coroutine`
-//! destination), multi-row `VALUES` that SQLite compiles as a `UNION ALL`
+//! `INSERT … SELECT` runs the SELECT as a co-routine (subqueries area).
+//!
+//! Not ported yet (`Unsupported`): multi-row `VALUES` that SQLite compiles as a `UNION ALL`
 //! compound (non-constant rows, CAST / COLLATE in the first row), `WITH`,
 //! triggers (the schema refuses tables with triggers), foreign-key actions,
 //! generated columns, partial / expression indexes and WITHOUT ROWID tables
@@ -1083,14 +1083,19 @@ enum InsertData {
     List(Option<Vec<Expr>>),
     /// The multi-row `VALUES` co-routine.
     Multi(MultiValues),
-    /// `INSERT … SELECT`.
-    Select,
+    /// `INSERT … SELECT` (subqueries area), parsed.
+    Select(alloc::boxed::Box<Select>),
 }
 
 /// `sqlite3Insert`.
 pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
-    if !s.ctes.is_empty() {
-        return Err(Error::Unsupported("vm: WITH on INSERT"));
+    // Subqueries area: a WITH clause on the statement is pushed for the
+    // whole statement (`sqlite3WithPush(pParse, pWith, 1)`).
+    if let Some(w) = super::cte::with_from_ast(p, &s.ctes)? {
+        if !matches!(s.source, ast::InsertSource::Select(_)) {
+            return Err(Error::Unsupported("vm: WITH on INSERT … VALUES"));
+        }
+        p.sq.with_stack.push(w);
     }
     // The parse.y actions, in source order (variable numbering follows it).
     let on_error = if s.on_conflict_explicit {
@@ -1117,7 +1122,10 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             if sel.values_rows > 0 {
                 return Err(Error::Unsupported("vm: INSERT … SELECT of VALUES"));
             }
-            InsertData::Select
+            // Subqueries area: the parse action of the SELECT.
+            InsertData::Select(alloc::boxed::Box::new(super::select::sqlite3_select_parse(
+                p, sel,
+            )?))
         }
     };
     let mut upserts = super::upsert::upserts_from_ast(p, &s.upsert)?;
@@ -1142,22 +1150,13 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
     if s.columns.is_empty()
         && let ast::InsertSource::Select(sel) = &s.source
         && !has_trigger
+        && xfer_optimization(p, &tab, sel, on_error)?
     {
-        if xfer_optimization(p, &tab, sel, on_error)? {
-            if !upserts.is_empty() {
-                return Err(Error::Unsupported("vm: upsert with the xfer optimization"));
-            }
-            sqlite3_autoincrement_end(p);
-            return Ok(());
+        if !upserts.is_empty() {
+            return Err(Error::Unsupported("vm: upsert with the xfer optimization"));
         }
-        return Err(Error::Unsupported(
-            "vm: INSERT … SELECT (needs sqlite3Select into a co-routine)",
-        ));
-    }
-    if matches!(data, InsertData::Select) {
-        return Err(Error::Unsupported(
-            "vm: INSERT … SELECT (needs sqlite3Select into a co-routine)",
-        ));
+        sqlite3_autoincrement_end(p);
+        return Ok(());
     }
 
     // AUTOINCREMENT: the sequence counter register.
@@ -1266,7 +1265,44 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             }
             None => 0,
         },
-        InsertData::Select => unreachable!("handled above"),
+        InsertData::Select(sel) => {
+            // Subqueries area: run the SELECT as a co-routine (templates 3
+            // and 4).
+            super::select::sqlite3_select_prep_tree(p, sel)?;
+            let reg_yield = p.alloc_mem();
+            let addr_top = p.v.current_addr() + 1;
+            p.v.add_op3(OP_InitCoroutine, reg_yield, 0, addr_top);
+            let mut dest =
+                super::select::sqlite3_select_dest_init(super::select::SRT_Coroutine, reg_yield);
+            dest.i_sdst = if b_id_list_in_order { reg_data } else { 0 };
+            dest.n_sdst = tab.n_col();
+            super::select::sqlite3_select(p, sel, &mut dest)?;
+            reg_from_select = dest.i_sdst;
+            p.end_coroutine(reg_yield);
+            p.v.jump_here(addr_top - 1);
+            i_sd_parm = reg_yield;
+            let n = sel.p_e_list.n_expr() as usize;
+            if has_trigger || reads_table(p, &tab) {
+                use_temp_table = true;
+            }
+            if use_temp_table {
+                // Template 4: copy the co-routine's rows into a temp table.
+                src_tab = p.n_tab;
+                p.n_tab += 1;
+                let reg_rec = p.get_temp_reg();
+                let reg_temp_rowid = p.get_temp_reg();
+                p.v.add_op2(OP_OpenEphemeral, src_tab, n as i32);
+                let addr_l = p.v.add_op1(OP_Yield, i_sd_parm);
+                p.v.add_op3(OP_MakeRecord, reg_from_select, n as i32, reg_rec);
+                p.v.add_op2(OP_NewRowid, src_tab, reg_temp_rowid);
+                p.v.add_op3(OP_Insert, src_tab, reg_rec, reg_temp_rowid);
+                p.v.goto(addr_l);
+                p.v.jump_here(addr_l);
+                p.release_temp_reg(reg_rec);
+                p.release_temp_reg(reg_temp_rowid);
+            }
+            n
+        }
     };
     if s.columns.is_empty() && n_column > 0 {
         ipk_column = tab.i_pkey as i32;
@@ -1501,6 +1537,22 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
 
     sqlite3_autoincrement_end(p);
     Ok(())
+}
+
+/// `readsTable`: whether the program so far opens table `tab` (or one of
+/// its indexes) for reading (subqueries area: `INSERT … SELECT`).
+fn reads_table(p: &mut Parse, tab: &Table) -> bool {
+    let i_end = p.v.current_addr();
+    for i in 1..i_end {
+        let op = p.v.get_op(i);
+        if op.opcode == OP_OpenRead && op.p3 == tab.i_db {
+            let tnum = op.p2 as u32;
+            if tnum == tab.tnum || tab.p_index.iter().any(|ix| ix.tnum == tnum) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------

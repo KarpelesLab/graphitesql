@@ -59,6 +59,12 @@ pub fn sqlite3_expr_affinity(mut e: &Expr) -> u8 {
                 None => e.aff_expr,
             };
         }
+        if op == TK_SELECT
+            && let Some(sel) = &e.x_select
+        {
+            // Subqueries area.
+            return sqlite3_expr_affinity(&sel.p_e_list.a[0].p_expr);
+        }
         if op == TK_CAST {
             return sqlite3_affinity_type(e.u_token.as_deref().unwrap_or("")).0;
         }
@@ -286,6 +292,10 @@ fn expr_is_const(e: &Expr, e_code: u8) -> bool {
     if e_code == 2 && e.has(EP_OuterON) {
         return false;
     }
+    if e.x_select.is_some() {
+        // sqlite3SelectWalkFail: a subquery is never constant.
+        return false;
+    }
     match e.op {
         TK_FUNCTION => {
             if e.has(EP_WinFunc) {
@@ -431,6 +441,9 @@ pub fn sqlite3_expr_compare(a: Option<&Expr>, b: Option<&Expr>, i_tab: i32) -> i
         return 2;
     }
     if combined & EP_TokenOnly == 0 {
+        if combined & EP_xIsSelect != 0 {
+            return 2;
+        }
         if combined & EP_FixedCol == 0
             && sqlite3_expr_compare(a.p_left.as_deref(), b.p_left.as_deref(), i_tab) != 0
         {
@@ -800,11 +813,13 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
                     code_vector_compare(p, x, target, op, p5)?;
                     return Ok(in_reg);
                 }
-                if x.has(EP_Subquery) && p5 != SQLITE_NULLEQ {
-                    return Err(Error::Unsupported("vm: subquery operands"));
-                }
-                let r1 = sqlite3_expr_code_temp(p, left, &mut reg_free1)?;
-                let r2 = sqlite3_expr_code_temp(p, x.right(), &mut reg_free2)?;
+                let (r1, r2, addr_is_null) = if x.has(EP_Subquery) && p5 != SQLITE_NULLEQ {
+                    expr_compute_operands(p, x, &mut reg_free1, &mut reg_free2)?
+                } else {
+                    let r1 = sqlite3_expr_code_temp(p, left, &mut reg_free1)?;
+                    let r2 = sqlite3_expr_code_temp(p, x.right(), &mut reg_free2)?;
+                    (r1, r2, 0)
+                };
                 p.v.add_op2(OP_Integer, 1, in_reg);
                 let dest = p.v.current_addr() + 2;
                 code_compare(p, left, x.right(), op, r1, r2, dest, p5, x.has(EP_Commuted))?;
@@ -812,6 +827,12 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
                     p.v.add_op2(OP_Integer, 0, in_reg);
                 } else {
                     p.v.add_op3(OP_ZeroOrNull, r1, in_reg, r2);
+                    if addr_is_null != 0 {
+                        let a = p.v.current_addr() + 2;
+                        p.v.add_op2(OP_Goto, 0, a);
+                        p.v.jump_here(addr_is_null);
+                        p.v.add_op2(OP_Null, 0, in_reg);
+                    }
                 }
             }
             TK_AND | TK_OR => {
@@ -819,12 +840,21 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
             }
             TK_PLUS | TK_STAR | TK_MINUS | TK_REM | TK_BITAND | TK_BITOR | TK_SLASH | TK_LSHIFT
             | TK_RSHIFT | TK_CONCAT => {
-                if x.has(EP_Subquery) {
-                    return Err(Error::Unsupported("vm: subquery operands"));
-                }
-                let r1 = sqlite3_expr_code_temp(p, x.left(), &mut reg_free1)?;
-                let r2 = sqlite3_expr_code_temp(p, x.right(), &mut reg_free2)?;
+                let (r1, r2, addr_is_null) = if x.has(EP_Subquery) {
+                    expr_compute_operands(p, x, &mut reg_free1, &mut reg_free2)?
+                } else {
+                    let r1 = sqlite3_expr_code_temp(p, x.left(), &mut reg_free1)?;
+                    let r2 = sqlite3_expr_code_temp(p, x.right(), &mut reg_free2)?;
+                    (r1, r2, 0)
+                };
                 p.v.add_op3(op, r2, r1, target);
+                if addr_is_null != 0 {
+                    let a = p.v.current_addr() + 2;
+                    p.v.add_op2(OP_Goto, 0, a);
+                    p.v.jump_here(addr_is_null);
+                    p.v.add_op2(OP_Null, 0, target);
+                    p.v.comment("short-circut value");
+                }
             }
             TK_UMINUS => {
                 let left = x.left();
@@ -920,7 +950,19 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
                 p.error_msg(msg.clone());
                 return Err(Error::Error(msg));
             }
-            TK_SELECT | TK_EXISTS | TK_SELECT_COLUMN => {
+            TK_SELECT | TK_EXISTS => {
+                // Subqueries area.
+                if op == TK_SELECT {
+                    let n_col = x.x_select.as_ref().map_or(1, |s| s.p_e_list.n_expr());
+                    if n_col != 1 {
+                        let msg = super::subquery::subselect_error_msg(n_col, 1);
+                        p.error_msg(msg.clone());
+                        return Err(Error::Error(msg));
+                    }
+                }
+                return super::subquery::sqlite3_code_subselect(p, x);
+            }
+            TK_SELECT_COLUMN => {
                 return Err(Error::Unsupported("vm: subqueries"));
             }
             TK_RAISE => return Err(Error::Unsupported("vm: RAISE (trigger programs)")),
@@ -930,6 +972,33 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
         p.release_temp_reg(reg_free2);
         return Ok(in_reg);
     }
+}
+
+/// `exprComputeOperands` (subqueries area): code the two operands of a
+/// binary operator, the one holding a subquery second, with an `OP_IsNull`
+/// jump around it when the other operand is NULL. Returns `(r1, r2,
+/// addrIsNull)`.
+fn expr_compute_operands(
+    p: &mut Parse,
+    e: &Expr,
+    p_free1: &mut i32,
+    p_free2: &mut i32,
+) -> Result<(i32, i32, i32)> {
+    let (mut r2, mut addr_is_null) = (0, 0);
+    if expr_eval_rhs_first(e) && sqlite3_expr_can_be_null(e.right()) {
+        r2 = sqlite3_expr_code_temp(p, e.right(), p_free2)?;
+        addr_is_null = p.v.add_op1(OP_IsNull, r2);
+        p.v.comment("skip left operand");
+    }
+    let r1 = sqlite3_expr_code_temp(p, e.left(), p_free1)?;
+    if addr_is_null == 0 {
+        if e.right().has(EP_Subquery) && sqlite3_expr_can_be_null(e.left()) {
+            addr_is_null = p.v.add_op1(OP_IsNull, r1);
+            p.v.comment("skip right operand");
+        }
+        r2 = sqlite3_expr_code_temp(p, e.right(), p_free2)?;
+    }
+    Ok((r1, r2, addr_is_null))
 }
 
 /// The `TK_CASE` arm of `sqlite3ExprCodeTarget`.
@@ -1310,32 +1379,156 @@ fn expr_in_affinity(e: &Expr) -> alloc::vec::Vec<u8> {
     z
 }
 
-/// `sqlite3FindInIndex` for an `IN (list)` RHS (a subquery RHS is not
-/// ported): returns the `IN_INDEX_*` type and the cursor (`-1` for
-/// `IN_INDEX_NOOP`).
+/// `sqlite3FindInIndex`: find or create the b-tree holding the RHS of the
+/// IN operator `x`. Returns the `IN_INDEX_*` type and the cursor (`-1` for
+/// `IN_INDEX_NOOP`). An existing table or index serves a simple
+/// `IN (SELECT col FROM tab)` (subqueries area: `isCandidateForInOpt`).
 pub fn sqlite3_find_in_index(
     p: &mut Parse,
     x: &Expr,
     in_flags: u32,
-    pr_rhs_has_null: Option<&mut i32>,
-    ai_map: Option<&mut [i32]>,
+    mut pr_rhs_has_null: Option<&mut i32>,
+    mut ai_map: Option<&mut [i32]>,
 ) -> Result<(i32, i32)> {
-    if x.x_select.is_some() {
-        return Err(Error::Unsupported("vm: IN (SELECT ...)"));
-    }
+    let must_be_unique = in_flags & IN_INDEX_LOOP != 0;
     let mut i_tab = p.n_tab;
     p.n_tab += 1;
-    let e_type;
-    if in_flags & IN_INDEX_NOOP_OK != 0
+    let mut e_type = 0;
+    // A SELECT RHS that cannot hold NULLs needs no NULL test.
+    if pr_rhs_has_null.is_some()
+        && let Some(sel) = &x.x_select
+        && !sel
+            .p_e_list
+            .a
+            .iter()
+            .any(|it| sqlite3_expr_can_be_null(&it.p_expr))
+    {
+        pr_rhs_has_null = None;
+    }
+    // Check to see if an existing table or index can be used.
+    if let Some(sel) = super::subquery::is_candidate_for_in_opt(x) {
+        let tab = sel.p_src.a[0].p_tab.clone().expect("FROM table");
+        let e_list = &sel.p_e_list;
+        let n_expr = e_list.a.len();
+        let i_db = tab.i_db;
+        p.code_verify_schema(i_db);
+        if n_expr == 1 && e_list.a[0].p_expr.i_column < 0 {
+            // The "x IN (SELECT rowid FROM table)" case.
+            let i_addr = p.v.add_op0(OP_Once);
+            super::build::sqlite3_open_table(p, i_tab, i_db, &tab, OP_OpenRead);
+            e_type = IN_INDEX_ROWID;
+            crate::vm::planner::where_::sqlite3_vdbe_explain(
+                p,
+                0,
+                alloc::format!("USING ROWID SEARCH ON TABLE {} FOR IN-OPERATOR", tab.name),
+            );
+            p.v.jump_here(i_addr);
+        } else {
+            // The affinity of each comparison must be that of the column.
+            let mut affinity_ok = true;
+            for (i, it) in e_list.a.iter().enumerate() {
+                if !affinity_ok {
+                    break;
+                }
+                let lhs = sqlite3_vector_field_subexpr(x.left(), i);
+                let i_col = it.p_expr.i_column as i32;
+                let idxaff = tab.column_affinity(i_col);
+                let cmpaff = sqlite3_compare_affinity(lhs, idxaff);
+                match cmpaff {
+                    SQLITE_AFF_BLOB | SQLITE_AFF_TEXT => {}
+                    _ => affinity_ok = is_numeric_affinity(idxaff),
+                }
+            }
+            if affinity_ok {
+                for idx in &tab.p_index {
+                    if e_type != 0 {
+                        break;
+                    }
+                    let n_column = idx.n_column as usize;
+                    if n_column < n_expr || idx.p_part_idx_where.is_some() || n_column >= 63 {
+                        continue;
+                    }
+                    if must_be_unique
+                        && ((idx.n_key_col as usize) > n_expr
+                            || (n_column > n_expr && !idx.is_unique()))
+                    {
+                        continue;
+                    }
+                    let mut col_used: u64 = 0;
+                    let mut map = alloc::vec![0i32; n_expr];
+                    let mut i = 0;
+                    while i < n_expr {
+                        let lhs = sqlite3_vector_field_coll_expr(x.left(), i);
+                        let rhs = &e_list.a[i].p_expr;
+                        let req = sqlite3_binary_compare_coll_seq(p, lhs, Some(rhs))?;
+                        let mut j = 0;
+                        while j < n_expr {
+                            if idx.ai_column[j] != rhs.i_column {
+                                j += 1;
+                                continue;
+                            }
+                            if let Some(r) = &req
+                                && !r.name.eq_ignore_ascii_case(idx.coll_name(j))
+                            {
+                                j += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        if j == n_expr {
+                            break;
+                        }
+                        let m_col = 1u64 << j;
+                        if m_col & col_used != 0 {
+                            break;
+                        }
+                        col_used |= m_col;
+                        map[i] = j as i32;
+                        i += 1;
+                    }
+                    if col_used == (1u64 << n_expr) - 1 {
+                        // The index is usable.
+                        if let Some(m) = ai_map.as_deref_mut() {
+                            m[..n_expr].copy_from_slice(&map);
+                        }
+                        let i_addr = p.v.add_op0(OP_Once);
+                        crate::vm::planner::where_::sqlite3_vdbe_explain(
+                            p,
+                            0,
+                            alloc::format!("USING INDEX {} FOR IN-OPERATOR", idx.name),
+                        );
+                        p.v.add_op3(OP_OpenRead, i_tab, idx.tnum as i32, i_db);
+                        super::build::sqlite3_vdbe_set_p4_key_info(p, idx)?;
+                        p.v.comment(idx.name.clone());
+                        e_type = IN_INDEX_INDEX_ASC + i32::from(idx.a_sort_order[0]);
+                        if let Some(r) = pr_rhs_has_null.as_deref_mut() {
+                            p.n_mem += 1;
+                            *r = p.n_mem;
+                            if n_expr == 1 {
+                                sqlite3_set_has_null_flag(p, i_tab, *r, idx.a_sort_order[0]);
+                            }
+                        }
+                        p.v.jump_here(i_addr);
+                    }
+                }
+            }
+        }
+    }
+    // An IN list not worth an ephemeral table: a sequence of comparisons.
+    if e_type == 0
+        && in_flags & IN_INDEX_NOOP_OK != 0
+        && x.x_select.is_none()
         && (!sqlite3_in_rhs_is_constant(x) || x.x_list.as_ref().map_or(0, |l| l.n_expr()) <= 2)
     {
         p.n_tab -= 1;
         i_tab = -1;
         e_type = IN_INDEX_NOOP;
-    } else {
+    }
+    if e_type == 0 {
+        // Generate an ephemeral table.
         let saved_n_query_loop = p.n_query_loop;
         let mut r_may_have_null = 0;
-        let bloom_ok = in_flags & IN_INDEX_MEMBERSHIP != 0;
+        let mut bloom_ok = in_flags & IN_INDEX_MEMBERSHIP != 0;
         e_type = IN_INDEX_EPH;
         if in_flags & IN_INDEX_LOOP != 0 {
             p.n_query_loop = 0;
@@ -1344,13 +1537,23 @@ pub fn sqlite3_find_in_index(
             r_may_have_null = p.n_mem;
             *r = r_may_have_null;
         }
+        if !bloom_ok
+            && x.x_select
+                .as_ref()
+                .is_some_and(|s| s.sel_flags & SF_ClonedRhsIn != 0)
+        {
+            bloom_ok = true;
+        }
         sqlite3_code_rhs_of_in(p, x, i_tab, bloom_ok)?;
         if r_may_have_null != 0 {
             sqlite3_set_has_null_flag(p, i_tab, r_may_have_null, 0);
         }
         p.n_query_loop = saved_n_query_loop;
     }
-    if let Some(m) = ai_map {
+    if e_type != IN_INDEX_INDEX_ASC
+        && e_type != IN_INDEX_INDEX_DESC
+        && let Some(m) = ai_map
+    {
         for (i, v) in m.iter_mut().enumerate() {
             *v = i as i32;
         }
@@ -1358,64 +1561,157 @@ pub fn sqlite3_find_in_index(
     Ok((e_type, i_tab))
 }
 
-/// `sqlite3CodeRhsOfIN` for an `IN (list)` RHS: fill the ephemeral index
-/// `i_tab` with the list's values (once, in a subroutine, when they are all
-/// constant).
+/// `sqlite3CodeRhsOfIN`: fill the ephemeral index `i_tab` with the RHS of
+/// the IN operator `e` — the rows of a subquery (subqueries area) or the
+/// values of a list — once, in a subroutine, unless the RHS is correlated
+/// or not constant.
 pub fn sqlite3_code_rhs_of_in(
     p: &mut Parse,
     e: &Expr,
     i_tab: i32,
-    _allow_bloom: bool,
+    allow_bloom: bool,
 ) -> Result<()> {
-    if e.x_select.is_some() {
-        return Err(Error::Unsupported("vm: IN (SELECT ...)"));
-    }
+    let mut allow_bloom = allow_bloom;
     let mut addr_once = 0;
-    let mut sub: Option<(i32, i32)> = None; // (regReturn, iAddr)
+    let mut sig: Option<super::subquery::SubrtnSig> = None;
     if !e.has(EP_VarSelect) && p.i_self_tab == 0 {
-        // Reuse of the RHS is allowed: code it as a subroutine.
+        // Reuse of the RHS is allowed: compute a signature to find and
+        // reuse prior instances of the same IN operator.
+        if let Some(sel) = &e.x_select
+            && sel.sel_flags & SF_All == 0
+        {
+            sig = Some(super::subquery::SubrtnSig {
+                sel_id: sel.sel_id,
+                z_aff: expr_in_affinity(e),
+                ..Default::default()
+            });
+        }
+        if e.sub.done.get() || super::subquery::find_compatible_in_rhs_subrtn(p, e, sig.as_ref()) {
+            if !super::subquery::VM_HAS_OPEN_DUP {
+                return Err(Error::Unsupported("vm: reused IN subroutine (OP_OpenDup)"));
+            }
+            addr_once = p.v.add_op0(OP_Once);
+            p.v.add_op2(OP_Gosub, e.sub.reg_return.get(), e.sub.i_addr.get());
+            p.v.add_op2(OP_OpenDup, i_tab, e.sub.i_table.get());
+            p.v.jump_here(addr_once);
+            return Ok(());
+        }
+        // Begin coding the subroutine.
+        e.sub.done.set(true);
         let reg_return = p.alloc_mem();
+        e.sub.reg_return.set(reg_return);
         let i_addr = p.v.add_op2(OP_BeginSubrtn, 0, reg_return) + 1;
-        sub = Some((reg_return, i_addr));
+        e.sub.i_addr.set(i_addr);
+        if let Some(s) = sig.as_mut() {
+            s.b_complete = false;
+            s.i_addr = i_addr;
+            s.reg_return = reg_return;
+            s.i_table = i_tab;
+            p.sq.m_subrtn_sig = 1 << (s.sel_id & 7);
+            let z = alloc::format!(
+                "subrtnsig:{},{}",
+                s.sel_id,
+                alloc::string::String::from_utf8_lossy(&s.z_aff)
+            );
+            p.v.append_p4(P4::Dynamic(z.into_bytes()));
+        }
         addr_once = p.v.add_op0(OP_Once);
     }
     let left = e.left();
     let n_val = sqlite3_expr_vector_size(left);
+    e.sub.i_table.set(i_tab);
     let addr = p.v.add_op2(OP_OpenEphemeral, i_tab, n_val);
-    p.v.comment("RHS of IN operator");
+    // Subqueries area: this ephemeral table has its plan line (EQP).
+    p.sq.eqp_ephemeral.push(addr);
     let mut key_info = KeyInfo::alloc(n_val as usize, 1);
-    let list = e.x_list.as_ref().expect("IN list");
-    let mut affinity = sqlite3_expr_affinity(left);
-    if affinity <= SQLITE_AFF_NONE {
-        affinity = SQLITE_AFF_BLOB;
-    } else if affinity == SQLITE_AFF_REAL {
-        affinity = SQLITE_AFF_NUMERIC;
-    }
-    key_info.a_coll[0] = sqlite3_expr_coll_seq(p, left)?;
-    let r1 = p.get_temp_reg();
-    let r2 = p.get_temp_reg();
-    let aff_str = alloc::string::String::from(affinity as char);
-    for it in &list.a {
-        let e2 = &it.p_expr;
-        // A non-constant item: the RHS must be recomputed every time.
-        if addr_once != 0 && !sqlite3_expr_is_constant(e2) {
-            p.v.change_to_noop(addr_once - 1);
-            p.v.change_to_noop(addr_once);
-            sub = None;
-            addr_once = 0;
+    let mut key_info_set = false;
+    if let Some(sel) = &e.x_select {
+        // Case 1: expr IN (SELECT ...)
+        p.v.comment(alloc::format!("Result of SELECT {}", sel.sel_id));
+        crate::vm::planner::where_::sqlite3_vdbe_explain(
+            p,
+            1,
+            alloc::format!(
+                "{}LIST SUBQUERY {}",
+                if addr_once != 0 { "" } else { "CORRELATED " },
+                sel.sel_id
+            ),
+        );
+        if sel.p_e_list.n_expr() == n_val {
+            let mut dest = super::select::sqlite3_select_dest_init(super::select::SRT_Set, i_tab);
+            dest.z_aff_sdst = Some(expr_in_affinity(e));
+            for i in 0..n_val as usize {
+                let pe = sqlite3_vector_field_coll_expr(left, i);
+                let coll = sqlite3_binary_compare_coll_seq(p, pe, Some(&sel.p_e_list.a[i].p_expr))?;
+                if coll
+                    .as_ref()
+                    .is_some_and(|c| !super::subquery::coll_is_binary(c))
+                {
+                    allow_bloom = false;
+                }
+                key_info.a_coll[i] = coll;
+            }
+            let mut addr_bloom = 0;
+            if addr_once != 0 && allow_bloom {
+                let reg_bloom = p.alloc_mem();
+                addr_bloom = p.v.add_op2(OP_Blob, 10000, reg_bloom);
+                p.v.comment("Bloom filter");
+                dest.i_sd_parm2 = reg_bloom;
+                p.v.change_p4(addr, P4::KeyInfo(alloc::rc::Rc::new(key_info.clone())));
+                key_info_set = true;
+            }
+            let mut copy = (**sel).clone();
+            copy.i_limit = 0;
+            super::select::sqlite3_select(p, &mut copy, &mut dest)?;
+            if addr_bloom != 0 {
+                // The Bloom filter's register in P3 of the OP_Once.
+                p.v.get_op(addr_once).p3 = dest.i_sd_parm2;
+                if dest.i_sd_parm2 == 0 {
+                    // Keep an unused Bloom filter small.
+                    p.v.get_op(addr_bloom).p1 = 10;
+                }
+            }
         }
-        sqlite3_expr_code(p, e2, r1)?;
-        p.v.add_op4_str(OP_MakeRecord, r1, 1, r2, &aff_str);
-        p.v.add_op4_int(OP_IdxInsert, i_tab, r2, r1, 1);
+    } else {
+        // Case 2: expr IN (exprlist)
+        p.v.comment("RHS of IN operator");
+        let list = e.x_list.as_ref().expect("IN list");
+        let mut affinity = sqlite3_expr_affinity(left);
+        if affinity <= SQLITE_AFF_NONE {
+            affinity = SQLITE_AFF_BLOB;
+        } else if affinity == SQLITE_AFF_REAL {
+            affinity = SQLITE_AFF_NUMERIC;
+        }
+        key_info.a_coll[0] = sqlite3_expr_coll_seq(p, left)?;
+        let r1 = p.get_temp_reg();
+        let r2 = p.get_temp_reg();
+        let aff_str = alloc::string::String::from(affinity as char);
+        for it in &list.a {
+            let e2 = &it.p_expr;
+            // A non-constant item: the RHS must be recomputed every time.
+            if addr_once != 0 && !sqlite3_expr_is_constant(e2) {
+                p.v.change_to_noop(addr_once - 1);
+                p.v.change_to_noop(addr_once);
+                e.sub.done.set(false);
+                addr_once = 0;
+            }
+            sqlite3_expr_code(p, e2, r1)?;
+            p.v.add_op4_str(OP_MakeRecord, r1, 1, r2, &aff_str);
+            p.v.add_op4_int(OP_IdxInsert, i_tab, r2, r1, 1);
+        }
+        p.release_temp_reg(r1);
+        p.release_temp_reg(r2);
     }
-    p.release_temp_reg(r1);
-    p.release_temp_reg(r2);
-    p.v.change_p4(addr, P4::KeyInfo(alloc::rc::Rc::new(key_info)));
+    if let Some(s) = sig {
+        super::subquery::subrtn_sig_complete(p, s);
+    }
+    if !key_info_set {
+        p.v.change_p4(addr, P4::KeyInfo(alloc::rc::Rc::new(key_info)));
+    }
     if addr_once != 0 {
         p.v.add_op1(OP_NullRow, i_tab);
         p.v.jump_here(addr_once);
-        let (reg_return, i_addr) = sub.expect("subroutine");
-        p.v.add_op3(OP_Return, reg_return, i_addr, 1);
+        p.v.add_op3(OP_Return, e.sub.reg_return.get(), e.sub.i_addr.get(), 1);
         p.clear_temp_reg_cache();
     }
     Ok(())
@@ -1558,7 +1854,14 @@ pub fn sqlite3_expr_code_in(
         p.v.add_op0(OP_Goto)
     } else {
         if dest_if_false == dest_if_null {
-            // Combine steps 3 and 5 (no Bloom filter for a list RHS).
+            // Combine steps 3 and 5.
+            if e.sub.done.get() {
+                let p3 = p.v.get_op(e.sub.i_addr.get()).p3;
+                if p3 > 0 {
+                    // The Bloom filter of the RHS (tag-202407032019).
+                    p.v.add_op4_int(OP_Filter, p3, dest_if_false, r_lhs, n_vector as i32);
+                }
+            }
             p.v.add_op4_int(OP_NotFound, i_tab, dest_if_false, r_lhs, n_vector as i32);
             p.v.comment("end IN expr");
             return Ok(());
@@ -1591,9 +1894,12 @@ pub fn sqlite3_expr_code_in(
     for (i, &m) in ai_map.iter().enumerate() {
         let r3 = p.get_temp_reg();
         let pe = sqlite3_vector_field_coll_expr(left, i);
-        // "The collating sequence used for expressions of the form
-        // x IN (y, z, ...) is the collating sequence of x."
-        let p_coll = sqlite3_expr_coll_seq(p, pe)?;
+        let p_coll = match &e.x_select {
+            Some(sel) => sqlite3_binary_compare_coll_seq(p, pe, Some(&sel.p_e_list.a[i].p_expr))?,
+            // "The collating sequence used for expressions of the form
+            // x IN (y, z, ...) is the collating sequence of x."
+            None => sqlite3_expr_coll_seq(p, pe)?,
+        };
         p.v.add_op3(OP_Column, i_tab, m, r3);
         p.v.add_op4(
             OP_Ne,
@@ -1913,11 +2219,13 @@ pub fn sqlite3_expr_if_true(
                 op = if op == TK_IS { TK_EQ } else { TK_NE };
                 jump_if_null = SQLITE_NULLEQ;
             }
-            if e.has(EP_Subquery) && jump_if_null != SQLITE_NULLEQ {
-                return Err(Error::Unsupported("vm: subquery operands"));
-            }
-            let r1 = sqlite3_expr_code_temp(p, e.left(), &mut reg_free1)?;
-            let r2 = sqlite3_expr_code_temp(p, e.right(), &mut reg_free2)?;
+            let (r1, r2, addr_is_null) = if e.has(EP_Subquery) && jump_if_null != SQLITE_NULLEQ {
+                expr_compute_operands(p, e, &mut reg_free1, &mut reg_free2)?
+            } else {
+                let r1 = sqlite3_expr_code_temp(p, e.left(), &mut reg_free1)?;
+                let r2 = sqlite3_expr_code_temp(p, e.right(), &mut reg_free2)?;
+                (r1, r2, 0)
+            };
             code_compare(
                 p,
                 e.left(),
@@ -1929,6 +2237,13 @@ pub fn sqlite3_expr_if_true(
                 jump_if_null,
                 e.has(EP_Commuted),
             )?;
+            if addr_is_null != 0 {
+                if jump_if_null != 0 {
+                    p.v.change_p2(addr_is_null, dest);
+                } else {
+                    p.v.jump_here(addr_is_null);
+                }
+            }
         }
         TK_ISNULL | TK_NOTNULL => {
             let r1 = sqlite3_expr_code_temp(p, e.left(), &mut reg_free1)?;
@@ -2016,11 +2331,13 @@ pub fn sqlite3_expr_if_false(
                 op = if e.op == TK_IS { TK_NE } else { TK_EQ };
                 jump_if_null = SQLITE_NULLEQ;
             }
-            if e.has(EP_Subquery) && jump_if_null != SQLITE_NULLEQ {
-                return Err(Error::Unsupported("vm: subquery operands"));
-            }
-            let r1 = sqlite3_expr_code_temp(p, e.left(), &mut reg_free1)?;
-            let r2 = sqlite3_expr_code_temp(p, e.right(), &mut reg_free2)?;
+            let (r1, r2, addr_is_null) = if e.has(EP_Subquery) && jump_if_null != SQLITE_NULLEQ {
+                expr_compute_operands(p, e, &mut reg_free1, &mut reg_free2)?
+            } else {
+                let r1 = sqlite3_expr_code_temp(p, e.left(), &mut reg_free1)?;
+                let r2 = sqlite3_expr_code_temp(p, e.right(), &mut reg_free2)?;
+                (r1, r2, 0)
+            };
             code_compare(
                 p,
                 e.left(),
@@ -2032,6 +2349,13 @@ pub fn sqlite3_expr_if_false(
                 jump_if_null,
                 e.has(EP_Commuted),
             )?;
+            if addr_is_null != 0 {
+                if jump_if_null != 0 {
+                    p.v.change_p2(addr_is_null, dest);
+                } else {
+                    p.v.jump_here(addr_is_null);
+                }
+            }
         }
         TK_ISNULL | TK_NOTNULL => {
             let r1 = sqlite3_expr_code_temp(p, e.left(), &mut reg_free1)?;

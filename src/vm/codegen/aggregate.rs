@@ -301,6 +301,81 @@ fn analyze_agg_function(p: &mut Parse, ai: usize, e: &mut Expr) -> Result<()> {
     Ok(())
 }
 
+/// `analyzeAggregate` below a subquery (`walkerDepth > 0`, subqueries
+/// area): columns of the aggregate query's FROM clause (correlated
+/// references) become aggregate columns. Aggregates of an outer query
+/// inside a subquery (`op2 == walkerDepth`) are refused by name
+/// resolution, so no `TK_AGG_FUNCTION` here belongs to this `AggInfo`.
+fn analyze_subselect(p: &mut Parse, ai: usize, src: &SrcList, sel: &mut Select) -> Result<()> {
+    fn walk(p: &mut Parse, ai: usize, src: &SrcList, e: &mut Expr) -> Result<()> {
+        if matches!(e.op, TK_IF_NULL_ROW | TK_AGG_COLUMN | TK_COLUMN)
+            && src.a.iter().any(|it| it.i_cursor == e.i_table)
+        {
+            find_or_create_agg_info_column(p, ai, e)?;
+        }
+        if e.has(EP_TokenOnly | EP_Leaf) {
+            return Ok(());
+        }
+        if let Some(l) = e.p_left.as_deref_mut() {
+            walk(p, ai, src, l)?;
+        }
+        if let Some(r) = e.p_right.as_deref_mut() {
+            walk(p, ai, src, r)?;
+        }
+        if let Some(sel) = e.x_select.as_deref_mut() {
+            analyze_subselect(p, ai, src, sel)?;
+        }
+        if let Some(list) = e.x_list.as_mut() {
+            for it in &mut list.a {
+                walk(p, ai, src, &mut it.p_expr)?;
+            }
+        }
+        if e.y_win.is_some() {
+            return Err(Error::Unsupported("vm: window function in a subquery"));
+        }
+        Ok(())
+    }
+    let mut cur = Some(sel);
+    while let Some(s) = cur {
+        for it in &mut s.p_e_list.a {
+            walk(p, ai, src, &mut it.p_expr)?;
+        }
+        // sqlite3WalkSelectExpr order: WHERE, GROUP BY, HAVING, ORDER BY.
+        if let Some(e) = s.p_where.as_mut() {
+            walk(p, ai, src, e)?;
+        }
+        if let Some(l) = s.p_group_by.as_mut() {
+            for it in &mut l.a {
+                walk(p, ai, src, &mut it.p_expr)?;
+            }
+        }
+        if let Some(e) = s.p_having.as_mut() {
+            walk(p, ai, src, e)?;
+        }
+        if let Some(l) = s.p_order_by.as_mut() {
+            for it in &mut l.a {
+                walk(p, ai, src, &mut it.p_expr)?;
+            }
+        }
+        if let Some((l, o)) = s.p_limit.as_mut() {
+            walk(p, ai, src, l)?;
+            if let Some(o) = o {
+                walk(p, ai, src, o)?;
+            }
+        }
+        for it in &mut s.p_src.a {
+            if let Some(on) = it.p_on.as_mut() {
+                walk(p, ai, src, on)?;
+            }
+            if let Some(sub) = it.p_select.as_deref_mut() {
+                analyze_subselect(p, ai, src, sub)?;
+            }
+        }
+        cur = s.p_prior.as_deref_mut();
+    }
+    Ok(())
+}
+
 /// `analyzeAggregate` + the `sqlite3WalkExpr` traversal (`walkExpr`).
 fn analyze_walk(
     p: &mut Parse,
@@ -329,8 +404,10 @@ fn analyze_walk(
     if let Some(r) = e.p_right.as_deref_mut() {
         return analyze_walk(p, ai, src, in_agg_func, r);
     }
-    if e.x_select.is_some() {
-        return Err(Error::Unsupported("vm: subquery in an aggregate query"));
+    if let Some(sel) = e.x_select.as_deref_mut() {
+        // Subqueries area: the walker descends into the subquery
+        // (walkerDepth > 0).
+        return analyze_subselect(p, ai, src, sel);
     }
     if let Some(list) = e.x_list.as_mut() {
         for it in &mut list.a {
@@ -756,7 +833,9 @@ fn is_simple_count(p: &Parse, sel: &Select, ai: usize) -> Option<Rc<Table>> {
         || sel.p_src.a.len() != 1
         || info.a_func.len() != 1
         || sel.p_having.is_some()
+        || sel.p_src.a[0].p_select.is_some()
     {
+        // (`fg.isSubquery`: subqueries area.)
         return None;
     }
     let tab = sel.p_src.a[0].p_tab.clone()?;

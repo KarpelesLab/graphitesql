@@ -155,6 +155,26 @@ pub struct Expr {
     /// `y.pWin` when `EP_WinFunc`: the window (or FILTER-only window) of a
     /// function call.
     pub y_win: Option<Box<super::window::Window>>,
+    // --- subqueries area (expr.c sqlite3CodeSubselect / sqlite3CodeRhsOfIN) ---
+    /// `EP_Subrtn` + `y.sub` and the code-generation-time `iTable` of a
+    /// `TK_SELECT`/`TK_EXISTS`/`TK_IN` subquery node. The code generator
+    /// sees expressions through shared references, so this state lives in
+    /// cells (a clone copies it, as `sqlite3ExprDup` copies `y.sub`).
+    pub sub: SubrtnState,
+}
+
+/// `EP_Subrtn` and `Expr.y.sub` (subqueries area).
+#[derive(Debug, Clone, Default)]
+pub struct SubrtnState {
+    /// `EP_Subrtn`: the node has been coded as a subroutine.
+    pub done: core::cell::Cell<bool>,
+    /// `y.sub.regReturn`.
+    pub reg_return: core::cell::Cell<i32>,
+    /// `y.sub.iAddr`.
+    pub i_addr: core::cell::Cell<i32>,
+    /// `iTable` as set by code generation: the result register of a
+    /// scalar subquery, or the RHS cursor of an `IN`.
+    pub i_table: core::cell::Cell<i32>,
 }
 
 impl Expr {
@@ -301,6 +321,55 @@ pub struct SrcItem {
     pub p_on: Option<Expr>,
     /// `fg.isOn`.
     pub is_on: bool,
+    // --- subqueries area (select.c FROM-clause subqueries, views, CTEs) ---
+    /// `u4.pSubq->pSelect` (`fg.isSubquery`): the subquery, expanded view or
+    /// CTE body this term reads from.
+    pub p_select: Option<Box<Select>>,
+    /// `u4.pSubq->regReturn`: the co-routine / materialization subroutine
+    /// return register.
+    pub subq_reg_return: i32,
+    /// `u4.pSubq->addrFillSub`: address of the subroutine (0 = not coded).
+    pub subq_addr_fill_sub: i32,
+    /// `u4.pSubq->regResult`: first register of a co-routine's result row.
+    pub subq_reg_result: i32,
+    /// `fg.viaCoroutine`.
+    pub via_coroutine: bool,
+    /// `fg.isMaterialized`.
+    pub is_materialized: bool,
+    /// `fg.isCorrelated`.
+    pub is_correlated: bool,
+    /// `fg.isCte` + `u2.pCteUse`.
+    pub cte_use: Option<alloc::rc::Rc<core::cell::RefCell<CteUse>>>,
+    /// `fg.isRecursive`: the recursive self-reference of a recursive CTE.
+    pub is_recursive: bool,
+    /// `fg.fromExists`: comes from a `WHERE EXISTS(...)` (existsToJoin).
+    pub from_exists: bool,
+    /// `fg.notCte`: this item may not match a CTE.
+    pub not_cte: bool,
+}
+
+/// `M10d_Yes`: AS MATERIALIZED.
+pub const M10d_Yes: u8 = 0;
+/// `M10d_Any`: no hint.
+pub const M10d_Any: u8 = 1;
+/// `M10d_No`: AS NOT MATERIALIZED.
+pub const M10d_No: u8 = 2;
+
+/// `struct CteUse`: information shared by all uses of one CTE.
+#[derive(Debug, Clone, Default)]
+pub struct CteUse {
+    /// `nUse`: number of uses of this CTE.
+    pub n_use: i32,
+    /// `addrM9e`: start of the subroutine to compute the materialization.
+    pub addr_m9e: i32,
+    /// `regRtn`: return address register for the subroutine.
+    pub reg_rtn: i32,
+    /// `iCur`: ephemeral table holding the materialization.
+    pub i_cur: i32,
+    /// `nRowEst`: estimated number of rows in the table.
+    pub n_row_est: i16,
+    /// `eM10d`: the `M10d_*` hint.
+    pub e_m10d: u8,
 }
 
 /// `JT_INNER`: any kind of inner or cross join.
@@ -361,7 +430,67 @@ pub struct Select {
     // --- aggregates area ---
     /// `selId`: unique identifier number (`++pParse->nSelect`).
     pub sel_id: u32,
+    // --- subqueries area ---
+    /// `pWith`: the WITH clause attached to this select.
+    pub p_with: Option<alloc::rc::Rc<With>>,
 }
+
+/// One common table expression (`struct Cte`).
+#[derive(Debug, Clone)]
+pub struct Cte {
+    /// `zName`.
+    pub z_name: String,
+    /// `pCols`: explicit column names.
+    pub p_cols: Option<Vec<String>>,
+    /// `pSelect`: the (parsed, unexpanded) body.
+    pub p_select: Select,
+    /// `eM10d`.
+    pub e_m10d: u8,
+    /// `pUse`: usage information, shared by every reference.
+    pub p_use: core::cell::RefCell<Option<alloc::rc::Rc<core::cell::RefCell<CteUse>>>>,
+    /// `zCteErr`: error message for circular references (in use).
+    pub z_cte_err: core::cell::Cell<Option<&'static str>>,
+}
+
+/// A WITH clause (`struct With`).
+#[derive(Debug, Clone, Default)]
+pub struct With {
+    /// `a[]`.
+    pub a: Vec<Cte>,
+    /// `bView`: belongs to the outermost SELECT of a view.
+    pub b_view: bool,
+}
+
+/// `SF_All`: includes the ALL keyword.
+pub const SF_All: u32 = 0x0000002;
+/// `SF_Resolved`.
+pub const SF_Resolved: u32 = 0x0000004;
+/// `SF_Expanded`.
+pub const SF_Expanded: u32 = 0x0000040;
+/// `SF_HasTypeInfo`.
+pub const SF_HasTypeInfo: u32 = 0x0000080;
+/// `SF_NestedFrom`.
+pub const SF_NestedFrom: u32 = 0x0000800;
+/// `SF_MinMaxAgg`.
+pub const SF_MinMaxAgg: u32 = 0x0001000;
+/// `SF_Recursive`: the recursive part of a recursive CTE.
+pub const SF_Recursive: u32 = 0x0002000;
+/// `SF_ComplexResult`: result contains subquery or function.
+pub const SF_ComplexResult: u32 = 0x0040000;
+/// `SF_View`: SELECT statement is a view.
+pub const SF_View: u32 = 0x0200000;
+/// `SF_PushDown`: modified by WHERE-clause push-down.
+pub const SF_PushDown: u32 = 0x1000000;
+/// `SF_CopyCte`: SELECT statement is a copy of a CTE.
+pub const SF_CopyCte: u32 = 0x4000000;
+/// `SF_OrderByReqd`: the ORDER BY clause may not be omitted.
+pub const SF_OrderByReqd: u32 = 0x8000000;
+/// `SF_UpdateFrom`.
+pub const SF_UpdateFrom: u32 = 0x10000000;
+/// `SF_Correlated`: references the outer context.
+pub const SF_Correlated: u32 = 0x20000000;
+/// `SF_ClonedRhsIn`: cloned RHS of an IN operator.
+pub const SF_ClonedRhsIn: u32 = 0x0000020;
 
 /// `SF_Distinct`.
 pub const SF_Distinct: u32 = 0x0000001;
@@ -414,6 +543,15 @@ pub struct VarList {
     pub n_var: i32,
     /// Names by variable number - 1 (`None` for `?`/`?NNN`).
     pub names: Vec<Option<String>>,
+    // --- subqueries area: parser state needed to build subqueries while
+    // converting expressions ---
+    /// `Parse.nSelect`: `selId` counter.
+    pub n_select: u32,
+    /// The schema (to parse a subquery's FROM clause).
+    pub schema: Option<Rc<crate::vm::schema::VmSchema>>,
+    /// Names of the CTEs in scope of the select being parsed (a FROM name
+    /// matching one is resolved by `selectExpander`).
+    pub cte_names: Vec<String>,
 }
 
 impl VarList {
@@ -481,6 +619,14 @@ pub fn expr_function(list: Option<ExprList>, name: &str, distinct: bool) -> Resu
         e.flags |= EP_Distinct;
     }
     Ok(e)
+}
+
+/// `sqlite3PExprAddSelect`: attach `sel` to `e` (subqueries area).
+fn expr_add_select(mut e: Expr, sel: Select) -> Expr {
+    e.x_select = Some(Box::new(sel));
+    e.flags |= EP_xIsSelect | EP_Subquery;
+    e.set_height_and_flags();
+    e
 }
 
 /// Build an [`Expr`] from an AST expression (the parse.y actions).
@@ -854,8 +1000,35 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
             v.x_list = Some(list);
             v
         }
-        A::Subquery(_) | A::Exists { .. } | A::InSelect { .. } => {
-            return Err(unsupported("vm: subqueries"));
+        A::Subquery(sub) => {
+            // `expr ::= LP select RP`
+            let sel = crate::vm::codegen::subquery::parse_subselect(vars, sub)?;
+            expr_add_select(Expr::pexpr(TK_SELECT, None, None), sel)
+        }
+        A::Exists { select, negated } => {
+            // `expr ::= EXISTS LP select RP` (NOT EXISTS is a TK_NOT).
+            let sel = crate::vm::codegen::subquery::parse_subselect(vars, select)?;
+            let e = expr_add_select(Expr::pexpr(TK_EXISTS, None, None), sel);
+            if *negated {
+                Expr::pexpr(TK_NOT, Some(e), None)
+            } else {
+                e
+            }
+        }
+        A::InSelect {
+            expr,
+            select,
+            negated,
+        } => {
+            // `expr ::= expr in_op LP select RP`
+            let a = expr_from_ast(expr, vars)?;
+            let sel = crate::vm::codegen::subquery::parse_subselect(vars, select)?;
+            let e = expr_add_select(Expr::pexpr(TK_IN, Some(a), None), sel);
+            if *negated {
+                Expr::pexpr(TK_NOT, Some(e), None)
+            } else {
+                e
+            }
         }
         // Spine nodes are built by `expr_wrap_from_ast`.
         A::Paren(_)

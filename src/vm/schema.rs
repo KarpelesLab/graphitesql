@@ -552,6 +552,31 @@ pub struct VmSchema {
     // --- planner package ---
     /// The `sqlite_stat1` statistics are applied ([`VmSchema::with_stat1`]).
     pub stat1_loaded: bool,
+    /// Subqueries area: the views of the schema (`TABTYP_VIEW` tables),
+    /// whose names are also listed in `unported` so that statements other
+    /// than SELECT keep refusing them.
+    pub views: Vec<VmView>,
+}
+
+/// A view (`Table` with `eTabType == TABTYP_VIEW`, `u.view.pSelect`),
+/// subqueries area.
+#[derive(Debug, Clone)]
+pub struct VmView {
+    /// `zName`.
+    pub name: String,
+    /// The `CREATE VIEW name(cols)` column list (`pCheck` of a view).
+    pub columns: Vec<String>,
+    /// `u.view.pSelect`, as parsed.
+    pub select: Rc<ast::Select>,
+}
+
+impl VmSchema {
+    /// The view named `name` (subqueries area).
+    pub fn find_view(&self, name: &str) -> Option<&VmView> {
+        self.views
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(name))
+    }
 }
 
 impl VmSchema {
@@ -586,6 +611,7 @@ impl VmSchema {
 fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
     let mut tables: Vec<Table> = Vec::new();
     let mut broken: Vec<String> = Vec::new();
+    let mut views: Vec<VmView> = Vec::new();
     for obj in schema.objects() {
         match obj.obj_type {
             ObjectType::Table => {
@@ -635,7 +661,20 @@ fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
             }
             // Triggers are not ported: statements touching the table refuse.
             ObjectType::Trigger => broken.push(obj.tbl_name.to_ascii_lowercase()),
-            ObjectType::View => broken.push(obj.name.to_ascii_lowercase()),
+            ObjectType::View => {
+                broken.push(obj.name.to_ascii_lowercase());
+                // Subqueries area: SELECT expands views.
+                if let Some(sql) = &obj.sql
+                    && let Ok(stmt) = schema.parse_sql(sql)
+                    && let Statement::CreateView(cv) = &*stmt
+                {
+                    views.push(VmView {
+                        name: obj.name.clone(),
+                        columns: cv.columns.clone(),
+                        select: Rc::new((*cv.select).clone()),
+                    });
+                }
+            }
         }
     }
     tables.retain(|t| !broken.contains(&t.name.to_ascii_lowercase()));
@@ -648,6 +687,7 @@ fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
         unported: broken,
         has_stat,
         stat1_loaded: false,
+        views,
     })
 }
 
@@ -1401,6 +1441,7 @@ impl VmSchema {
             unported: self.unported.clone(),
             has_stat: self.has_stat,
             stat1_loaded: true,
+            views: self.views.clone(),
         }
     }
 }

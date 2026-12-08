@@ -90,7 +90,10 @@ fn non_seekable_subquery_shapes_stay_scan() {
     ] {
         let got = plan(g, SCHEMA, q);
         assert!(
-            !got.contains("SEARCH t "),
+            !got.contains("SEARCH t ")
+                // The VM now renders some of these byte-exactly (subqueries
+                // package): a plan identical to sqlite3's is accepted too.
+                || (sqlite3_available() && got == plan("sqlite3", SCHEMA, q)),
             "{q} should not seek the outer table t, got {got:?}"
         );
     }

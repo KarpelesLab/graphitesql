@@ -1254,6 +1254,9 @@ impl Builder<'_> {
             n_new.r_run += n_in_mul + n_in;
             n_new.n_out += n_in_mul + n_in;
             self.output_adjust(chain, n_new, r_size);
+            if item.from_exists {
+                n_new.n_out = 0;
+            }
             let tmpl = n_new.clone();
             if !self.insert(&tmpl) {
                 return Ok(());
@@ -1288,6 +1291,7 @@ impl Builder<'_> {
             && !probe.no_skip_scan
             && probe.has_stat1
             && row_log_est(probe, saved_n_eq + 1) >= 42
+            && !item.from_exists
         {
             n_new.n_eq += 1;
             n_new.n_skip += 1;
@@ -1327,6 +1331,8 @@ impl Builder<'_> {
             && w.wctrl_flags & (WHERE_RIGHT_JOIN | WHERE_OR_SUBCLAUSE) == 0
             && item.z_indexed_by.is_none()
             && !item.not_indexed
+            && !item.is_correlated
+            && !item.is_recursive
             && item.jointype & JT_RIGHT == 0
         {
             let r_log_size = est_log(r_size);
@@ -1339,7 +1345,17 @@ impl Builder<'_> {
                     n_new.n_skip = 0;
                     n_new.p_index = None;
                     n_new.a_l_term = vec![t.uid];
-                    n_new.r_setup = r_log_size + r_size + 28;
+                    n_new.r_setup = r_log_size + r_size;
+                    if tab.tab_flags
+                        & (crate::vm::codegen::subquery::TF_Ephemeral
+                            | crate::vm::codegen::subquery::TF_IsView)
+                        == 0
+                    {
+                        n_new.r_setup += 28;
+                    } else {
+                        // Subqueries area: a subquery or view.
+                        n_new.r_setup -= 25;
+                    }
                     if n_new.r_setup < 0 {
                         n_new.r_setup = 0;
                     }
@@ -1389,11 +1405,23 @@ impl Builder<'_> {
             n_new.n_out = r_size;
             n_new.p_index = Some(probe.clone());
             let b = index_might_help_with_order_by(w, &probe, item.i_cursor);
+            n_new.sub_order_by = None;
             if probe.idx_type == SQLITE_IDXTYPE_IPK {
                 n_new.ws_flags = WHERE_IPK;
                 n_new.i_sort_idx = if b { i_sort_idx } else { 0 };
                 n_new.r_run = r_size + 16;
                 self.output_adjust(chain, n_new, r_size);
+                if let Some(sub) = item.p_select.as_deref() {
+                    // Subqueries area.
+                    if item.via_coroutine {
+                        n_new.ws_flags |= WHERE_COROUTINE;
+                    }
+                    if sub.sel_flags & SF_Recursive == 0 {
+                        n_new.sub_order_by = sub.p_order_by.clone();
+                    }
+                } else if item.from_exists {
+                    n_new.n_out = 0;
+                }
                 let tmpl = n_new.clone();
                 if !self.insert(&tmpl) {
                     return Ok(());
@@ -1437,6 +1465,9 @@ impl Builder<'_> {
                         n_new.r_run = sqlite3_log_est_add(n_new.r_run, n_lookup);
                     }
                     self.output_adjust(chain, n_new, r_size);
+                    if item.from_exists {
+                        n_new.n_out = 0;
+                    }
                     let tmpl = n_new.clone();
                     if !self.insert(&tmpl) {
                         return Ok(());
@@ -1573,6 +1604,14 @@ pub fn where_loop_add_all(p: &mut Parse, w: &mut WhereInfo) -> Result<()> {
                 }
                 m_prereq |= m_prior;
                 b_first_past_rj = item.jointype & JT_RIGHT != 0;
+            } else if item.from_exists {
+                // Subqueries area: joins that result from the EXISTS-to-JOIN
+                // optimization are not moved left of their dependencies.
+                for t in &w.wc.a[..w.wc.n_base] {
+                    if n_new.mask_self & t.prereq_all != 0 {
+                        m_prereq |= t.prereq_all & (n_new.mask_self - 1);
+                    }
+                }
             } else if !has_right_cross_join {
                 m_prereq = 0;
             }
@@ -1700,6 +1739,73 @@ fn expr_nn_coll_name(p: &Parse, e: &Expr) -> Result<String> {
     Ok(sqlite3_expr_coll_seq(p, e)?.map_or_else(|| String::from("BINARY"), |c| c.name))
 }
 
+/// `wherePathMatchSubqueryOB` (subqueries area): the ORDER BY terms that
+/// the ORDER BY of the subquery scanned by `lp` satisfies.
+#[allow(clippy::too_many_arguments)]
+fn where_path_match_subquery_ob(
+    p: &Parse,
+    lp: &WhereLoop,
+    i_loop: usize,
+    i_cur: i32,
+    order_by: &ExprList,
+    rev_mask: &mut Bitmask,
+    ob_sat: &mut Bitmask,
+    wctrl_flags: u16,
+) -> Result<bool> {
+    let sub_ob = lp.sub_order_by.as_ref().expect("subquery ORDER BY");
+    let mut i_ob = 0usize;
+    while maskbit(i_ob as i32) & *ob_sat != 0 {
+        i_ob += 1;
+    }
+    let mut rev = 0u8;
+    let mut j_sub = 0usize;
+    while j_sub < sub_ob.a.len() && i_ob < order_by.a.len() {
+        let item = &sub_ob.a[j_sub];
+        if item.i_order_by_col == 0 {
+            break;
+        }
+        let ob_expr = &order_by.a[i_ob].p_expr;
+        if ob_expr.op != TK_COLUMN && ob_expr.op != TK_AGG_COLUMN {
+            break;
+        }
+        if ob_expr.i_table != i_cur {
+            break;
+        }
+        if ob_expr.i_column as i32 != item.i_order_by_col as i32 - 1 {
+            break;
+        }
+        if !super::whereexpr::expr_coll_seq_match(p, ob_expr, &item.p_expr)? {
+            break;
+        }
+        if wctrl_flags & WHERE_GROUPBY == 0 {
+            let sf_ob = order_by.a[i_ob].sort_flags;
+            let sf_sub = item.sort_flags;
+            if sf_sub & KEYINFO_ORDER_BIGNULL != sf_ob & KEYINFO_ORDER_BIGNULL {
+                break;
+            }
+            let rev_idx = sf_sub & KEYINFO_ORDER_DESC;
+            if j_sub > 0 {
+                if rev ^ rev_idx != sf_ob & KEYINFO_ORDER_DESC {
+                    break;
+                }
+            } else {
+                rev = rev_idx ^ (sf_ob & KEYINFO_ORDER_DESC);
+                if rev != 0 {
+                    if lp.ws_flags & WHERE_COROUTINE != 0 {
+                        // Cannot run a co-routine in reverse order.
+                        break;
+                    }
+                    *rev_mask |= maskbit(i_loop as i32);
+                }
+            }
+        }
+        *ob_sat |= maskbit(i_ob as i32);
+        j_sub += 1;
+        i_ob += 1;
+    }
+    Ok(j_sub > 0)
+}
+
 /// `wherePathSatisfiesOrderBy`: how many terms of `order_by` (an ORDER BY,
 /// GROUP BY or DISTINCT list) the path `path` plus the loop `last` deliver
 /// in order: `N > 0` terms, `0`, or `-1` (not known yet). Loops are
@@ -1802,9 +1908,23 @@ fn where_path_satisfies_order_by(
             let n_key_col: u16;
             let n_column: u16;
             if lp.ws_flags & WHERE_IPK != 0 {
-                // wherePathMatchSubqueryOB is not reached: FROM subqueries
-                // are not planned by this port.
-                n_column = 1;
+                if lp.sub_order_by.is_some()
+                    && where_path_match_subquery_ob(
+                        p,
+                        &lp,
+                        i_loop,
+                        i_cur,
+                        order_by,
+                        rev_mask,
+                        &mut ob_sat,
+                        wctrl_flags,
+                    )?
+                {
+                    n_column = 0;
+                    is_order_distinct = false;
+                } else {
+                    n_column = 1;
+                }
                 p_index = None;
                 n_key_col = 1;
             } else {
@@ -2697,7 +2817,18 @@ pub fn construct_automatic_index(
     }
 
     let level = &w.levels[i_level];
-    let addr_top = p.v.add_op2(OP_Rewind, level.i_tab_cur, level.addr_halt);
+    let mut addr_counter = 0;
+    let addr_top = if item.via_coroutine {
+        // Subqueries area: fill the index from the co-routine.
+        let reg_yield = item.subq_reg_return;
+        addr_counter = p.v.add_op2(OP_Integer, 0, 0);
+        p.v.add_op3(OP_InitCoroutine, reg_yield, 0, item.subq_addr_fill_sub);
+        let a = p.v.add_op1(OP_Yield, reg_yield);
+        p.v.comment(alloc::format!("next row of {}", tab.name));
+        a
+    } else {
+        p.v.add_op2(OP_Rewind, level.i_tab_cur, level.addr_halt)
+    };
     let i_tab_cur = level.i_tab_cur;
     let mut i_continue = 0;
     if let Some(part) = &p_partial {
@@ -2723,10 +2854,18 @@ pub fn construct_automatic_index(
     if p_partial.is_some() {
         p.resolve_label(i_continue);
     }
-    p.v.add_op2(OP_Next, i_tab_cur, addr_top + 1);
-    p.v.change_p5(SQLITE_STMTSTATUS_AUTOINDEX);
-    if item.jointype & JT_LEFT != 0 {
+    if item.via_coroutine {
+        p.v.change_p2(addr_counter, reg_base + n_key_col as i32);
+        super::translate_column_to_copy(p, addr_top, i_tab_cur, item.subq_reg_result, i_idx_cur);
+        p.v.goto(addr_top);
+        w.p_tab_list.a[i_from].via_coroutine = false;
         p.v.jump_here(addr_top);
+    } else {
+        p.v.add_op2(OP_Next, i_tab_cur, addr_top + 1);
+        p.v.change_p5(SQLITE_STMTSTATUS_AUTOINDEX);
+        if item.jointype & JT_LEFT != 0 {
+            p.v.jump_here(addr_top);
+        }
     }
     p.release_temp_reg(reg_record);
     p.v.jump_here(addr_init);

@@ -21,13 +21,8 @@ fn explain_index_column_name(idx: &Index, tab: &Table, i: usize) -> String {
 
 /// `%S` of a `SrcItem`: the alias, else `[db.]name`.
 pub fn src_item_display(item: &SrcItem) -> String {
-    if let Some(a) = &item.z_alias {
-        return a.clone();
-    }
-    match &item.z_database {
-        Some(db) => alloc::format!("{db}.{}", item.z_name),
-        None => item.z_name.clone(),
-    }
+    // Subqueries area: `(subquery-N)` / `(join-N)` for unnamed subqueries.
+    crate::vm::codegen::subquery::src_item_name(item)
 }
 
 /// `explainAppendTerm`.
@@ -115,9 +110,10 @@ pub fn where_explain_text(w: &WhereInfo, i_level: usize, wctrl_flags: u16) -> St
         || (flags & WHERE_VIRTUALTABLE == 0 && lp.n_eq > 0)
         || wctrl_flags & (WHERE_ORDERBY_MIN | WHERE_ORDERBY_MAX) != 0;
     let mut s = alloc::format!(
-        "{} {}",
+        "{} {}{}",
         if is_search { "SEARCH" } else { "SCAN" },
-        src_item_display(item)
+        src_item_display(item),
+        if item.from_exists { " EXISTS" } else { "" }
     );
     if flags & (WHERE_IPK | WHERE_VIRTUALTABLE) == 0 {
         let idx = lp.p_index.as_ref().expect("index");
@@ -342,15 +338,22 @@ fn code_in_term(
         disable_term(w, i_level, k);
         return Ok(());
     }
-    if x.x_select.is_some() {
-        return Err(Error::Unsupported("vm: IN (SELECT ...)"));
+    // Subqueries area: a one-column IN (SELECT ...) loops over the
+    // subquery's ephemeral table (or an index found by sqlite3FindInIndex);
+    // the vector form (removeUnindexableInClauseTerms) is not ported.
+    if x.x_select
+        .as_ref()
+        .is_some_and(|s| s.p_e_list.n_expr() != 1)
+    {
+        return Err(Error::Unsupported("vm: vector IN (SELECT ...)"));
     }
     check_in_rhs_reuse(w, k, &x, false)?;
     if !x.has(EP_VarSelect)
         && p.i_self_tab == 0
-        && x.x_list
-            .as_ref()
-            .is_some_and(|l| l.a.iter().all(|it| sqlite3_expr_is_constant(&it.p_expr)))
+        && (x.x_select.is_some()
+            || x.x_list
+                .as_ref()
+                .is_some_and(|l| l.a.iter().all(|it| sqlite3_expr_is_constant(&it.p_expr))))
     {
         w.in_rhs_subrtn.push(k);
     }
@@ -682,7 +685,15 @@ pub fn sqlite3_where_code_one_loop_start(
     }
 
     let mut p_idx: Option<Rc<Index>> = None;
-    if lp.ws_flags & WHERE_IPK != 0 && lp.ws_flags & (WHERE_COLUMN_IN | WHERE_COLUMN_EQ) != 0 {
+    if item.via_coroutine {
+        // Case 1: a co-routine (subqueries area).
+        let reg_yield = item.subq_reg_return;
+        p.v.add_op3(OP_InitCoroutine, reg_yield, 0, item.subq_addr_fill_sub);
+        w.levels[i_level].p2 = p.v.add_op2(OP_Yield, reg_yield, addr_brk);
+        p.v.comment(alloc::format!("next row of {}", tab.name));
+        w.levels[i_level].op = OP_Goto;
+    } else if lp.ws_flags & WHERE_IPK != 0 && lp.ws_flags & (WHERE_COLUMN_IN | WHERE_COLUMN_EQ) != 0
+    {
         // Case 2: rowid == EXPR.
         let k = tix(&w.wc, lp.a_l_term[0]);
         p.n_mem += 1;
@@ -1072,10 +1083,13 @@ pub fn sqlite3_where_code_one_loop_start(
         w.levels[i_level].p1 = reg_return;
 
         // The table being scanned in a[0] and the not-ready tables after it.
-        let or_tab = if w.levels.len() > 1 {
+        let or_tab = if w.levels.len() > 1 || item.from_exists {
             let mut t = w.p_tab_list.clone();
             t.a.clear();
             t.a.push(item.clone());
+            // Subqueries area: the EXISTS early exit applies to this loop as
+            // a whole, not to the OR sub-loops.
+            t.a[0].from_exists = false;
             for k in i_level + 1..w.levels.len() {
                 t.a.push(w.p_tab_list.a[w.levels[k].i_from as usize].clone());
             }
@@ -1195,6 +1209,10 @@ pub fn sqlite3_where_code_one_loop_start(
         if !untested_terms {
             disable_term(w, i_level, k_term);
         }
+    } else if item.is_recursive {
+        // Case 6, subqueries area: the recursive table of a recursive CTE
+        // holds one row in a pseudo-cursor; no Rewind / Next.
+        w.levels[i_level].op = OP_Noop;
     } else {
         // Case 6: a full table scan.
         let addr_halt = w.levels[i_level].addr_halt;

@@ -37,11 +37,18 @@ fn join_type(j: &ast::Join) -> u8 {
 }
 
 /// One table term of the FROM clause (`sqlite3SrcListAppendFromTerm`).
+/// A subquery is parsed into its `Select` tree; a name that may be a CTE
+/// or a view is left unresolved (`p_tab == None`) for `selectExpander`
+/// (subqueries area).
 fn from_term(p: &mut Parse, t: &ast::TableRef) -> Result<SrcItem> {
-    if t.subquery.is_some() || t.tvf_args.is_some() {
-        return Err(Error::Unsupported(
-            "vm: subqueries / table functions in FROM",
-        ));
+    if t.tvf_args.is_some() {
+        return Err(Error::Unsupported("vm: table functions in FROM"));
+    }
+    if let Some(sub) = &t.subquery {
+        return super::subquery::src_item_subquery(p, sub, t);
+    }
+    if let Some(item) = super::subquery::src_item_deferred(p, t)? {
+        return Ok(item);
     }
     let mut l = sqlite3_src_list_single(
         p,
@@ -52,11 +59,13 @@ fn from_term(p: &mut Parse, t: &ast::TableRef) -> Result<SrcItem> {
     )?;
     let mut item = l.a.remove(0);
     item.z_database = t.schema.clone();
+    // Cursors are assigned by selectExpander (sqlite3SrcListAssignCursors).
+    item.i_cursor = -1;
     Ok(item)
 }
 
-/// Build the `SrcList` of a FROM clause: one item per table, cursors
-/// assigned left to right, and the join types shifted onto the right-hand
+/// Build the `SrcList` of a FROM clause: one item per table (cursors are
+/// assigned by `selectExpander`), and the join types shifted onto the right-hand
 /// operand (`sqlite3SrcListShiftJoinType`). ON clauses are converted later
 /// by [`sqlite3_from_on_clauses`], so that `?` parameters are numbered in
 /// source order.
@@ -77,29 +86,14 @@ pub fn sqlite3_src_list_from_ast(p: &mut Parse, f: &ast::FromClause) -> Result<S
         src.a.push(item);
     }
     src.a[0].jointype = 0;
-    // The NATURAL part of sqlite3ProcessJoin: synthesize the USING clause
-    // (done here so that `*` expansion sees it).
-    for i in 0..src.a.len() - 1 {
-        if src.a[i + 1].jointype & JT_NATURAL == 0 {
-            continue;
-        }
-        let j = &f.joins[i];
-        if !j.using.is_empty() || j.on.is_some() {
+    // The NATURAL part of sqlite3ProcessJoin needs the tables: it runs in
+    // selectExpander ([`sqlite3_natural_using`]). Its ON / USING check is
+    // a parse-time error.
+    for (i, j) in f.joins.iter().enumerate() {
+        if src.a[i + 1].jointype & JT_NATURAL != 0 && (!j.using.is_empty() || j.on.is_some()) {
             let msg = "a NATURAL join may not have an ON or USING clause".to_string();
             p.error_msg(msg.clone());
             return Err(Error::Error(msg));
-        }
-        let right_tab = src.a[i + 1].p_tab.clone().expect("table");
-        let mut using: Vec<String> = Vec::new();
-        for c in &right_tab.a_col {
-            if table_and_column_index(&src, 0, i, &c.name).is_some() {
-                using.push(c.name.clone());
-            }
-        }
-        if !using.is_empty() {
-            let r = &mut src.a[i + 1];
-            r.using = Some(using);
-            r.is_synth_using = true;
         }
     }
     let all = src.a.iter().fold(0u8, |a, it| a | it.jointype);
@@ -113,6 +107,30 @@ pub fn sqlite3_src_list_from_ast(p: &mut Parse, f: &ast::FromClause) -> Result<S
         }
     }
     Ok(src)
+}
+
+/// The NATURAL part of `sqlite3ProcessJoin`: synthesize the USING clause
+/// of every NATURAL join (run by `selectExpander`, once the FROM terms are
+/// resolved, so that `*` expansion sees it).
+pub fn sqlite3_natural_using(_p: &mut Parse, src: &mut SrcList) -> Result<()> {
+    for i in 0..src.a.len().saturating_sub(1) {
+        if src.a[i + 1].jointype & JT_NATURAL == 0 || src.a[i + 1].using.is_some() {
+            continue;
+        }
+        let right_tab = src.a[i + 1].p_tab.clone().expect("table");
+        let mut using: Vec<String> = Vec::new();
+        for c in &right_tab.a_col {
+            if table_and_column_index(src, 0, i, &c.name).is_some() {
+                using.push(c.name.clone());
+            }
+        }
+        if !using.is_empty() {
+            let r = &mut src.a[i + 1];
+            r.using = Some(using);
+            r.is_synth_using = true;
+        }
+    }
+    Ok(())
 }
 
 /// Convert the ON clauses of `f` into the `pOn` of each right-hand item.
@@ -160,6 +178,11 @@ pub fn sqlite3_set_join_expr(e: &mut Expr, i_table: i32, join_flag: u32) {
     if let Some(r) = e.p_right.as_deref_mut() {
         sqlite3_set_join_expr(r, i_table, join_flag);
     }
+}
+
+/// `unsetJoinExpr` (for the subqueries area's push-down).
+pub fn sqlite3_unset_join_expr(e: &mut Expr, i_table: i32, nullable: bool) {
+    unset_join_expr(e, i_table, nullable);
 }
 
 /// `unsetJoinExpr`.
@@ -514,6 +537,19 @@ pub fn sqlite3_expr_implies_non_null_row(e: Option<&Expr>, i_tab: i32, is_rj: bo
 /// join.
 pub fn sqlite3_simplify_outer_joins(sel: &mut Select) -> Result<()> {
     for i in 0..sel.p_src.a.len() {
+        simplify_outer_join_item(sel, i)?;
+    }
+    Ok(())
+}
+
+/// The OUTER JOIN strength reduction of `sqlite3Select` for FROM term `i`
+/// (tag-select-0220), run by the subqueries area's FROM-clause loop.
+pub fn sqlite3_simplify_outer_join_item(_p: &mut Parse, sel: &mut Select, i: usize) -> Result<()> {
+    simplify_outer_join_item(sel, i)
+}
+
+fn simplify_outer_join_item(sel: &mut Select, i: usize) -> Result<()> {
+    {
         let item = &sel.p_src.a[i];
         if item.jointype & (JT_LEFT | JT_LTORJ) != 0
             && sqlite3_expr_implies_non_null_row(

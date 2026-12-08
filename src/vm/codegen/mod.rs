@@ -9,6 +9,7 @@
 pub mod aggregate;
 pub mod autoinc;
 pub mod build;
+pub mod cte;
 pub mod delete;
 pub mod expr;
 pub mod from;
@@ -18,6 +19,7 @@ pub mod insert;
 pub mod resolve;
 pub mod returning;
 pub mod select;
+pub mod subquery;
 pub mod tree;
 pub mod update;
 pub mod upsert;
@@ -96,6 +98,9 @@ pub struct Parse {
     /// DML package 2: `db->flags & SQLITE_IgnoreChecks` (`PRAGMA
     /// ignore_check_constraints`): CHECK constraints are not coded.
     pub ignore_checks: bool,
+    /// Subqueries area: WITH stack, enclosing name contexts, IN-RHS
+    /// subroutine signatures.
+    pub sq: subquery::SubqueryParse,
 }
 
 impl Parse {
@@ -126,7 +131,9 @@ impl Parse {
             addr_explain: 0,
             gen_cols: generated::GenParse::default(),
             ignore_checks: false,
+            sq: subquery::SubqueryParse::default(),
         };
+        p.vars.schema = Some(p.schema.clone());
         p.v.add_op2(OP_Init, 0, 1);
         p
     }

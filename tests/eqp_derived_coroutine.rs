@@ -95,8 +95,11 @@ fn unrendered_derived_shapes_decline_without_crashing() {
             "{sql} regressed to the malformed crash: {got:?}"
         );
         assert!(
-            got.contains("EXPLAIN QUERY PLAN for this query shape"),
-            "{sql} should decline as unsupported, got {got:?}"
+            got.contains("EXPLAIN QUERY PLAN for this query shape")
+                // The VM now renders some of these byte-exactly (subqueries
+                // package): a plan identical to sqlite3's is fine too.
+                || (sqlite3_available() && got == run("sqlite3", sql)),
+            "{sql} should decline as unsupported or match sqlite3, got {got:?}"
         );
     }
 }
@@ -211,8 +214,11 @@ fn non_flattenable_outer_shapes_decline() {
             "{q} regressed to the malformed crash: {got:?}"
         );
         assert!(
-            got.contains("EXPLAIN QUERY PLAN for this query shape"),
-            "{q} should decline as unsupported, got {got:?}"
+            got.contains("EXPLAIN QUERY PLAN for this query shape")
+                // The VM now renders some of these byte-exactly (subqueries
+                // package): a plan identical to sqlite3's is fine too.
+                || (sqlite3_available() && got == run("sqlite3", &sql)),
+            "{q} should decline as unsupported or match sqlite3, got {got:?}"
         );
     }
 }
@@ -247,8 +253,11 @@ fn derived_table_combined_with_a_join_declines() {
             "{q} emitted a malformed empty-named node: {got:?}"
         );
         assert!(
-            got.contains("EXPLAIN QUERY PLAN for this query shape"),
-            "{q} should decline as unsupported, got {got:?}"
+            got.contains("EXPLAIN QUERY PLAN for this query shape")
+                // The VM now renders some of these byte-exactly (subqueries
+                // package): a plan identical to sqlite3's is fine too.
+                || (sqlite3_available() && got == run("sqlite3", &sql)),
+            "{q} should decline as unsupported or match sqlite3, got {got:?}"
         );
     }
 }

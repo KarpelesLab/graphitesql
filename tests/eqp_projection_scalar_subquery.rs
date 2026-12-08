@@ -192,8 +192,12 @@ fn projection_scalar_subquery_declines_unrenderable() {
         // numbering we do not model.
         "SELECT (SELECT count(*) FROM u) FROM t WHERE a>(SELECT min(x) FROM u)",
     ] {
+        let got = g_eqp(D, q);
         assert!(
-            !g_eqp(D, q).contains("SCALAR SUBQUERY"),
+            !got.contains("SCALAR SUBQUERY")
+                // The VM now renders some of these byte-exactly (subqueries
+                // package): a plan identical to sqlite3's is accepted too.
+                || (have_sqlite() && got == sqlite_eqp(D, q)),
             "expected no SCALAR SUBQUERY node for the declined shape {q}"
         );
         assert_eq!(g_rows(D, q), sqlite_rows(D, q), "rows diverged for {q}");
