@@ -66,6 +66,15 @@ macro_rules! eprintln {
     ($($t:tt)*) => { $crate::cli_stderr(format!("{}\n", format_args!($($t)*)).as_bytes()) };
 }
 
+#[path = "graphitesql/cmds.rs"]
+mod cmds;
+#[path = "graphitesql/ext.rs"]
+mod ext;
+#[path = "graphitesql/funcs.rs"]
+mod funcs;
+#[path = "graphitesql/help.rs"]
+mod help;
+
 // --- Display modes (`aModeInfo`) ---------------------------------------------
 
 const MODE_ASCII: u8 = 0;
@@ -181,6 +190,8 @@ const QUOTE_NAMES: [&str; 8] = ["off", "off", "sql", "csv", "html", "tcl", "json
 #[derive(Clone, Default)]
 struct ModeState {
     auto_explain: bool,
+    /// `.eqp` level (`AUTOEQP_*`).
+    auto_eqp: u8,
     auto_screen_width: bool,
     m_flags: u8,
     e_mode: u8,
@@ -511,19 +522,52 @@ fn is_here_doc(z: &str) -> bool {
     z.len() > 2 && z.starts_with("<<")
 }
 
-/// The column-wide screen width used for `--sw auto` (the C shell asks the
-/// terminal; without a TTY ioctl we honor `$COLUMNS` for a terminal and fall
-/// back to SQLite's default of 80).
+thread_local! {
+    /// `-screenwidth N` (`stdout_tty_width`); 0 means "ask the terminal".
+    static SCREEN_WIDTH: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// The terminal width, queried once.
+    static TTY_WIDTH: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `shellScreenWidth`: the `-screenwidth` value, else the width of the
+/// terminal on stdin/stdout/stderr, else 80. Without an ioctl (no `unsafe`),
+/// the terminal is asked via `stty size` on `/dev/tty`, then `$COLUMNS`.
 fn screen_width() -> i32 {
-    if io::stdout().is_terminal()
-        && let Some(w) = std::env::var("COLUMNS")
-            .ok()
-            .and_then(|s| s.parse::<i32>().ok())
-        && w > 0
-    {
+    let w = SCREEN_WIDTH.with(|w| w.get());
+    if w > 0 {
         return w;
     }
-    80
+    if !(io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal()) {
+        return 80;
+    }
+    if let Some(w) = TTY_WIDTH.with(|w| w.get()) {
+        return w;
+    }
+    let w = tty_columns().unwrap_or(80);
+    TTY_WIDTH.with(|c| c.set(Some(w)));
+    w
+}
+
+/// The controlling terminal's column count.
+fn tty_columns() -> Option<i32> {
+    if let Ok(tty) = File::open("/dev/tty")
+        && let Ok(out) = std::process::Command::new("stty")
+            .arg("size")
+            .stdin(tty)
+            .stderr(std::process::Stdio::null())
+            .output()
+        && let Some(c) = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse::<i32>().ok())
+        && c > 0
+    {
+        return Some(c);
+    }
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .filter(|&w| w > 0)
 }
 
 /// `sqlite3_stmt_isexplain()` from the statement text: 2 for `EXPLAIN QUERY
@@ -670,7 +714,7 @@ fn parse_dot_args(line: &str) -> DotArgs {
 
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
-    let stdin_interactive = io::stdin().is_terminal();
+    let mut stdin_interactive = io::stdin().is_terminal();
     let stdout_console = io::stdout().is_terminal();
 
     // First pass: find the database name, the commands, and the options that
@@ -679,11 +723,23 @@ fn main() {
     let mut cmds: Vec<(String, usize)> = Vec::new();
     let mut opts_end = argv.len();
     let mut bail = false;
-    let mut interactive = stdin_interactive;
     let mut read_stdin = true;
     let mut verbose = false;
     let mut test_mode = false;
+    let mut no_init = false;
+    let mut init_file: Option<String> = None;
+    let mut force_batch = false;
+    let mut shell = Shell::new();
     let mut i = 1;
+    let opt_value = |i: usize| -> String {
+        match argv.get(i) {
+            Some(v) => v.clone(),
+            None => {
+                eprintln!("{}: Error: missing argument to {}", argv[0], argv[i - 1]);
+                std::process::exit(1);
+            }
+        }
+    };
     while i < argv.len() {
         let z = &argv[i];
         if !z.starts_with('-') || i > opts_end {
@@ -696,7 +752,7 @@ fn main() {
                 db_name = Some(z.clone());
             } else {
                 read_stdin = false;
-                interactive = false;
+                stdin_interactive = false;
                 cmds.push((z.clone(), i));
             }
             i += 1;
@@ -706,15 +762,80 @@ fn main() {
         let o = o.as_deref().unwrap_or(z);
         match o {
             "-" => opts_end = i,
-            "-separator" | "-nullvalue" | "-newline" | "-cmd" | "-init" | "-escape" | "-vfs"
-            | "-heap" | "-mmap" | "-screenwidth" | "-maxsize" | "-memtrace" | "-pcachetrace"
-            | "-vfstrace" => i += 1,
-            "-pagecache" | "-lookaside" | "-threadsafe" | "-nonce" | "-cmdline-edit" => i += 2,
-            "-batch" => interactive = false,
-            "-interactive" => interactive = true,
+            "-separator" | "-nullvalue" | "-newline" | "-cmd" => {
+                i += 1;
+                opt_value(i);
+            }
+            "-init" => {
+                i += 1;
+                init_file = Some(opt_value(i));
+            }
+            "-batch" => {
+                stdin_interactive = false;
+                force_batch = true;
+            }
+            "-screenwidth" => {
+                i += 1;
+                let n = leading_int(opt_value(i).trim()).unwrap_or(0);
+                if n < 2 {
+                    eprintln!("minimum --screenwidth is 2");
+                    std::process::exit(1);
+                }
+                SCREEN_WIDTH.with(|w| w.set(n as i32));
+            }
+            "-heap" | "-mmap" | "-vfs" => {
+                i += 1;
+                let v = opt_value(i);
+                if o == "-vfs" && !matches!(v.as_str(), "unix" | "unix-none" | "unix-dotfile") {
+                    eprintln!("no such VFS: \"{v}\"");
+                    std::process::exit(1);
+                }
+            }
+            "-pagecache" | "-lookaside" | "-threadsafe" => {
+                i += 1;
+                opt_value(i);
+                if o != "-threadsafe" {
+                    i += 1;
+                    opt_value(i);
+                }
+            }
+            "-zip" => shell.open.mode = ext::OPEN_ZIPFILE,
+            "-append" => shell.open.mode = ext::OPEN_APPENDVFS,
+            "-deserialize" => shell.open.mode = ext::OPEN_DESERIALIZE,
+            "-maxsize" if i + 1 < argv.len() => {
+                i += 1;
+                shell.open.sz_max = integer_value(&argv[i]);
+            }
+            "-readonly" => shell.open.readonly = true,
+            "-nofollow" => shell.open.nofollow = true,
+            "-noinit" => no_init = true,
+            "-ifexists" => shell.open.no_create = true,
             "-bail" => bail = true,
             "-v" => verbose = true,
+            "-nonce" => {
+                i += 1;
+                shell.nonce = Some(opt_value(i));
+            }
+            "-unsafe-testing" | "-unsafe" => shell.testing_mode = true,
+            "-safe" => {
+                no_init = true;
+                SAFE_MODE.with(|s| s.set(true));
+                shell.safe_mode = true;
+                shell.safe_mode_persist = true;
+            }
+            "-escape" if i + 1 < argv.len() => i += 1,
+            "-cmdline-edit" => {
+                i += 1;
+                opt_value(i);
+            }
             "-runtests" => test_mode = true,
+            "-test-argv" => {
+                for (k, a) in argv.iter().enumerate() {
+                    println!("argv[{k}] = \"{a}\"");
+                }
+                return;
+            }
+            _ if o.starts_with("-A") => break,
             _ => {}
         }
         i += 1;
@@ -738,22 +859,25 @@ fn main() {
         std::process::exit((n_err > 0) as i32);
     }
 
+    let warn_inmemory = db_name.is_none() && argv.len() == 1;
     let path = db_name.unwrap_or_else(|| String::from(":memory:"));
-    let mut shell = Shell::new();
     shell.bail = bail;
     shell.verbose = verbose;
     shell.filename = path.clone();
     shell.mode.auto_explain = true;
-    shell.mode_default(stdin_interactive || stdout_console);
+    shell.mode_default(!force_batch && (stdin_interactive || stdout_console));
 
-    let mut conn = match open(&path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Error: unable to open database \"{path}\": {e}");
-            std::process::exit(1);
-        }
-    };
-    shell.register_functions(&mut conn);
+    // Open the database now if the file exists; otherwise defer the open (so a
+    // mistyped name does not create an empty file) until something needs it.
+    let mut conn = Connection::open_memory().expect("in-memory database");
+    if std::path::Path::new(&path).exists() {
+        shell.open_db(&mut conn, false);
+    }
+
+    // The initialization file (`-init FILE`, else ~/.sqliterc).
+    if !no_init {
+        shell.process_sqliterc(&mut conn, init_file.as_deref(), stdin_interactive);
+    }
 
     // Second pass: apply the remaining options in order.
     let mut i = 1;
@@ -819,18 +943,28 @@ fn main() {
                 shell.mode.m_flags |= MFLG_HDR;
             }
             "-echo" => shell.mode.m_flags |= MFLG_ECHO,
-            "-bail" | "-batch" | "-interactive" | "-noinit" | "-v" | "-utf8" | "-no-utf8"
-            | "-no-rowid-in-view" | "-readonly" | "-nofollow" | "-exclusive" | "-ifexists"
-            | "-append" | "-deserialize" | "-zip" | "-eqp" | "-eqpfull" | "-stats"
-            | "-scanstats" | "-backslash" | "-unsafe-testing" | "-unsafe" | "-runtests"
-            | "-test-parse" | "-" => {}
+            "-eqp" => shell.mode.auto_eqp = ext::AUTOEQP_ON,
+            "-eqpfull" => shell.mode.auto_eqp = ext::AUTOEQP_FULL,
+            "-stats" => shell.m_stats = 1,
+            "-scanstats" => shell.scanstats = 1,
+            "-backslash" => shell.backslash = true,
+            "-zip" => shell.open.mode = ext::OPEN_ZIPFILE,
+            "-append" => shell.open.mode = ext::OPEN_APPENDVFS,
+            "-deserialize" => shell.open.mode = ext::OPEN_DESERIALIZE,
+            "-maxsize" if i + 1 < argv.len() => i += 1,
+            "-readonly" => shell.open.readonly = true,
+            "-nofollow" => shell.open.nofollow = true,
+            "-ifexists" => shell.open.no_create = true,
+            "-interactive" => stdin_interactive = true,
+            "-bail" | "-batch" | "-noinit" | "-v" | "-utf8" | "-no-utf8" | "-no-rowid-in-view"
+            | "-exclusive" | "-unsafe-testing" | "-unsafe" | "-runtests" | "-test-parse" => {}
             "-safe" => {
                 SAFE_MODE.with(|s| s.set(true));
                 shell.safe_mode = true;
                 shell.safe_mode_persist = true;
             }
-            "-maxsize" | "-screenwidth" | "-heap" | "-mmap" | "-memtrace" | "-pcachetrace"
-            | "-vfs" | "-vfstrace" => i += 1,
+            "-screenwidth" | "-heap" | "-mmap" | "-memtrace" | "-pcachetrace" | "-vfs"
+            | "-vfstrace" | "-maxsize" => i += 1,
             "-pagecache" | "-lookaside" | "-threadsafe" | "-nonce" | "-cmdline-edit" => i += 2,
             "-version" => {
                 println!(
@@ -842,10 +976,11 @@ fn main() {
             }
             "-help" => {
                 eprintln!(
-                    "Usage: {} [OPTIONS] [FILENAME [SQL...]]\nFILENAME is the name of an SQLite database. A new database is created\nif the file does not previously exist. Defaults to :memory:.",
-                    argv[0]
+                    "Usage: {} [OPTIONS] [FILENAME [SQL...]]\nFILENAME is the name of an SQLite database. A new database is created\nif the file does not previously exist. Defaults to :memory:.\nOPTIONS include:\n{}",
+                    argv[0],
+                    help::OPTIONS.trim_end_matches('\n')
                 );
-                std::process::exit(1);
+                std::process::exit(0);
             }
             "-cmd" => {
                 if i == argv.len() - 1 {
@@ -856,7 +991,7 @@ fn main() {
                 if c.starts_with('.') {
                     let r = shell.do_meta_command(&mut conn, &c);
                     if r == 2 {
-                        return;
+                        std::process::exit(0);
                     }
                     if r != 0 && shell.bail {
                         std::process::exit(r);
@@ -864,10 +999,19 @@ fn main() {
                 } else {
                     let r = shell.run_one_sql_line(&mut conn, &c, i);
                     shell.pop_once();
+                    shell.pop_output();
                     if r != 0 && shell.bail {
                         std::process::exit(1);
                     }
                 }
+            }
+            _ if o.starts_with("-A") => {
+                if !cmds.is_empty() {
+                    eprintln!("Error: cannot mix regular SQL or dot-commands with \"{z}\"");
+                    std::process::exit(1);
+                }
+                eprintln!("Error: the .archive command is not supported by graphitesql");
+                std::process::exit(1);
             }
             _ => {
                 eprintln!("{}: Error: unknown option: {}", argv[0], z);
@@ -915,13 +1059,13 @@ fn main() {
             }
             shell.pop_output();
         }
-    } else if interactive {
+    } else if stdin_interactive {
         println!(
             "SQLite version {} {} (graphitesql)\nEnter \".help\" for usage hints.",
             graphitesql::TARGET_SQLITE_VERSION,
             &graphitesql::TARGET_SQLITE_SOURCE_ID[..19]
         );
-        if path == ":memory:" && argv.len() == 1 {
+        if warn_inmemory {
             println!(
                 "Connected to a transient in-memory database.\nUse \".open FILENAME\" to reopen on a persistent database."
             );
@@ -990,18 +1134,6 @@ fn run_test_script(argv0: &str, script: &str, n_err: &mut i64, n_test: &mut i64)
     }
     cli_stdout(b"did not complete\n");
     *n_err += 1;
-}
-
-/// Open `path`: `:memory:` (or empty) for in-memory, an existing file read/write,
-/// or a new file created on demand.
-fn open(path: &str) -> graphitesql::Result<Connection> {
-    if path.is_empty() || path == ":memory:" {
-        Connection::open_memory()
-    } else if std::path::Path::new(path).exists() {
-        Connection::open(path)
-    } else {
-        Connection::create(path)
-    }
 }
 
 /// Where a shell writes query output. `.output FILE`/`.once FILE` redirect here.
@@ -1076,6 +1208,40 @@ struct Shell {
     /// The stack of active input sources (innermost last).
     readers: Vec<Box<dyn BufRead>>,
     dot: DotArgs,
+    /// How the database opens (`openMode`/`openFlags`/`szMax`).
+    open: ext::OpenOpts,
+    /// Whether `conn` is the opened database (open is deferred until first use
+    /// when the file does not exist yet).
+    db_open: bool,
+    /// `.parameter` bindings, sorted by key (the `temp.sqlite_parameters` table).
+    params: Vec<(String, Value)>,
+    /// `.timer`: 0 off, 1 once, 2 on.
+    enable_timer: u8,
+    timer_begin: Option<(f64, (f64, f64))>,
+    /// Wall-clock seconds of the last timed statement (`$TIMER`).
+    prev_timer: f64,
+    /// `.eqp ... OUTPUTFILE`.
+    eqp_file: Option<String>,
+    /// A dot-command is running (suppresses `.eqp`).
+    in_dot_cmd: bool,
+    /// `-nonce STRING` / `.nonce`.
+    nonce: Option<String>,
+    /// `.stats` setting.
+    m_stats: u8,
+    /// `.scanstats` setting.
+    scanstats: u8,
+    /// `-unsafe-testing`.
+    testing_mode: bool,
+    /// `-backslash`: resolve C escapes in SQL input.
+    backslash: bool,
+    /// `.crlf`.
+    crlf: bool,
+    /// `.log` destination.
+    log: Option<String>,
+    /// `.dbconfig` settings changed from their defaults.
+    dbconfig: Vec<(String, bool)>,
+    /// `.limits` values changed from their defaults (by index).
+    limits: Vec<(usize, i64)>,
 }
 
 impl Shell {
@@ -1112,6 +1278,23 @@ impl Shell {
             n_test_err: 0,
             readers: Vec::new(),
             dot: DotArgs::default(),
+            open: ext::OpenOpts::default(),
+            db_open: false,
+            params: Vec::new(),
+            enable_timer: 0,
+            timer_begin: None,
+            prev_timer: 0.0,
+            eqp_file: None,
+            in_dot_cmd: false,
+            nonce: None,
+            m_stats: 0,
+            scanstats: 0,
+            testing_mode: false,
+            backslash: false,
+            crlf: false,
+            log: None,
+            dbconfig: Vec::new(),
+            limits: Vec::new(),
         }
     }
 
@@ -1338,6 +1521,7 @@ impl Shell {
                 "wrong number of arguments to function shell_complete_sql()".into(),
             )),
         });
+        funcs::register(conn, self.safe_mode);
     }
 
     /// Read input from `reader` and process it (`process_input`). Returns 1 if
@@ -1499,7 +1683,23 @@ impl Shell {
     /// `runOneSqlLine`: run a group of SQL text; report any error with the
     /// location prefix for the current input source. Returns 1 on error.
     fn run_one_sql_line(&mut self, conn: &mut Connection, sql: &str, startline: usize) -> i32 {
-        match self.shell_exec(conn, sql) {
+        self.open_db(conn, false);
+        let resolved;
+        let sql = if self.backslash {
+            resolved = resolve_backslashes(sql);
+            resolved.as_str()
+        } else {
+            sql
+        };
+        ext::SAFE_NOW.with(|s| s.set(self.safe_mode));
+        self.begin_timer();
+        let res = self.shell_exec(conn, sql);
+        self.end_timer();
+        if let Some(msg) = ext::SAFE_VIOLATION.with(|v| v.borrow_mut().take()) {
+            eprintln!("{} {msg}", self.error_location());
+            std::process::exit(1);
+        }
+        match res {
             Ok(()) => {
                 if self.count_changes {
                     println!(
@@ -1550,30 +1750,30 @@ impl Shell {
     }
 
     fn run_one(&mut self, conn: &mut Connection, sql: &str) -> graphitesql::Result<()> {
+        let params = self.bind_params(sql);
+        self.auto_eqp(conn, sql, &params);
         // A `PRAGMA name = value` setter must go through `execute`; see the
         // routing notes on `returns_rows`/`is_pragma_setter`.
         if returns_rows(sql) && !is_pragma_setter(sql) {
-            match conn.query(sql) {
+            match conn.query_params(sql, &params) {
                 Ok(result) => self.emit_result(conn, sql, &result),
                 Err(graphitesql::Error::Unsupported(m)) if m.contains("use execute()") => {
                     if has_returning(sql) {
-                        let result = conn
-                            .execute_returning(sql, &graphitesql::exec::eval::Params::default())?;
+                        let result = conn.execute_returning(sql, &params)?;
                         self.emit_result(conn, sql, &result);
                     } else {
-                        let n = conn.execute(sql)?;
+                        let n = conn.execute_params(sql, &params)?;
                         self.record_changes(n);
                     }
                 }
                 Err(e) => return Err(e),
             }
         } else if has_returning(sql) {
-            let result =
-                conn.execute_returning(sql, &graphitesql::exec::eval::Params::default())?;
+            let result = conn.execute_returning(sql, &params)?;
             self.record_changes(result.rows.len());
             self.emit_result(conn, sql, &result);
         } else {
-            match conn.execute(sql) {
+            match conn.execute_params(sql, &params) {
                 Ok(n) => {
                     if is_dml(sql) {
                         self.record_changes(n);
@@ -1585,7 +1785,7 @@ impl Shell {
                     }
                 }
                 Err(graphitesql::Error::Unsupported(m)) if m.contains("use query()") => {
-                    let result = conn.query(sql)?;
+                    let result = conn.query_params(sql, &params)?;
                     self.emit_result(conn, sql, &result);
                 }
                 Err(e) => return Err(e),
@@ -1686,12 +1886,33 @@ impl Shell {
         if args.is_empty() {
             return 0;
         }
-        let cmd = args[0].as_str();
+        let Some(full) = cmds::resolve(args[0].as_str()) else {
+            eprintln!(
+                "Error: unknown command or invalid arguments:  \"{}\". Enter \".help\" for help",
+                args[0]
+            );
+            self.safe_mode = self.safe_mode_persist;
+            return 1;
+        };
+        let cmd = full;
         let n = cmd.len();
         let c = cmd.as_bytes()[0];
-        let pre = |full: &str| full.starts_with(cmd);
+        let pre = |f: &str| f.starts_with(cmd);
         let n_arg = args.len();
         let mut rc = 0;
+        if cmds::needs_db(full) {
+            self.open_db(conn, false);
+        }
+        self.in_dot_cmd = true;
+        if let Some(r) = self.dot_cmd_ext(conn, full, &args) {
+            self.in_dot_cmd = false;
+            if r == -1 {
+                // `.nonce` accepted: skip the safe-mode reset below.
+                return 0;
+            }
+            self.safe_mode = self.safe_mode_persist;
+            return r;
+        }
         if c == b'b' && n >= 3 && pre("bail") {
             if n_arg == 2 {
                 self.bail = boolean_value(&args[1]);
@@ -1745,8 +1966,6 @@ impl Shell {
                     let _ = writeln!(self.out, "{name}: {file} r/w");
                 }
             }
-        } else if c == b'd' && n == 8 && cmd == "diskused" {
-            rc = self.dot_cmd_diskused(conn, &args);
         } else if c == b'd' && pre("dump") {
             rc = self.dot_cmd_dump(conn, &args);
         } else if c == b'e' && pre("echo") {
@@ -1827,9 +2046,7 @@ impl Shell {
         } else if c == b'r' && n == 4 && cmd == "read" {
             rc = self.dot_cmd_read(conn, &args);
         } else if cmd == "safe" {
-            SAFE_MODE.with(|s| s.set(true));
-            self.safe_mode = true;
-            self.safe_mode_persist = true;
+            rc = self.dot_cmd_safe(conn);
         } else if c == b's' && pre("schema") {
             rc = self.dot_cmd_schema(conn, &args);
         } else if c == b's' && pre("separator") {
@@ -1875,6 +2092,7 @@ impl Shell {
         if self.n_pop_output && !matches!(cmd, "once") {
             // `.once` takes effect for the next SQL, not this command.
         }
+        self.in_dot_cmd = false;
         self.safe_mode = self.safe_mode_persist;
         rc
     }
@@ -2527,6 +2745,7 @@ impl Shell {
 
     /// `.show`.
     fn show_settings(&mut self) {
+        let stats = self.stats_setting();
         let m = &self.mode;
         let s = &m.spec;
         let azbool = ["off", "on"];
@@ -2540,7 +2759,10 @@ impl Shell {
             buf.push_str(&format!("{k:>12.12}: {v}\n"));
         };
         line("echo", azbool[(m.m_flags & MFLG_ECHO != 0) as usize]);
-        line("eqp", "off");
+        line(
+            "eqp",
+            ["off", "on", "trigger", "full"][(m.auto_eqp & 3) as usize],
+        );
         line("explain", if m.auto_explain { "auto" } else { "off" });
         line(
             "headers",
@@ -2568,7 +2790,7 @@ impl Shell {
             "rowseparator",
             &c_string(s.row_sep.as_deref().unwrap_or("")),
         );
-        line("stats", "off");
+        line("stats", stats.trim_start());
         let mut w = String::new();
         for x in &s.widths {
             w.push_str(&format!("{x} "));
@@ -3020,11 +3242,6 @@ impl Shell {
 
     /// `.diskused`: per-object space used, via the `diskused()` extension
     /// function (not available in this build).
-    fn dot_cmd_diskused(&mut self, _conn: &Connection, _args: &[String]) -> i32 {
-        eprintln!("Error: no such function: diskused");
-        1
-    }
-
     /// `.read FILE`.
     fn dot_cmd_read(&mut self, conn: &mut Connection, args: &[String]) -> i32 {
         if self.m_if != 0 {

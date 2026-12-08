@@ -75,7 +75,7 @@ impl Backend {
     fn writer(&mut self) -> Result<&mut WritePager> {
         match self {
             Backend::Write(w) => Ok(w),
-            Backend::Read(_) => Err(Error::Error("database is read-only".into())),
+            Backend::Read(_) => Err(Error::Error("attempt to write a readonly database".into())),
         }
     }
     fn wal_mode(&self) -> bool {
@@ -346,6 +346,9 @@ pub struct Connection {
     /// [`register_function`](Self::register_function), keyed by lowercased name.
     /// Built-in functions take precedence; these fill otherwise-unknown names.
     functions: alloc::collections::BTreeMap<String, ScalarFunction>,
+    /// User-defined scalar functions that also receive the connection, registered
+    /// via [`register_function_with_conn`](Self::register_function_with_conn).
+    conn_functions: alloc::collections::BTreeMap<String, ConnScalarFunction>,
     /// User-defined aggregate functions registered via
     /// [`register_aggregate_function`](Self::register_aggregate_function), keyed by
     /// lowercased name. Built-in aggregates take precedence.
@@ -522,6 +525,11 @@ pub enum UpdateOp {
 /// [`Connection::register_function`].
 pub type ScalarFunction = Box<dyn Fn(&[Value]) -> Result<Value>>;
 
+/// A user-defined scalar function that is also handed the [`Connection`] it runs
+/// on (SQLite's `sqlite3_context_db_handle`), so it can run its own read-only
+/// queries. Registered with [`Connection::register_function_with_conn`].
+pub type ConnScalarFunction = Box<dyn Fn(&Connection, &[Value]) -> Result<Value>>;
+
 /// A user-defined aggregate's accumulator: `step` is called once per group row
 /// with the evaluated argument values, then `finalize` produces the result.
 /// A fresh accumulator is created (by the registered factory) for each group.
@@ -689,6 +697,7 @@ impl Connection {
             soft_heap_limit: core::cell::Cell::new(0),
             wal_autocheckpoint: core::cell::Cell::new(1000),
             functions: alloc::collections::BTreeMap::new(),
+            conn_functions: alloc::collections::BTreeMap::new(),
             aggregates: alloc::collections::BTreeMap::new(),
             #[cfg(feature = "fts5")]
             fts5_rank: core::cell::RefCell::new(None),
@@ -760,6 +769,7 @@ impl Connection {
             soft_heap_limit: core::cell::Cell::new(0),
             wal_autocheckpoint: core::cell::Cell::new(1000),
             functions: alloc::collections::BTreeMap::new(),
+            conn_functions: alloc::collections::BTreeMap::new(),
             aggregates: alloc::collections::BTreeMap::new(),
             #[cfg(feature = "fts5")]
             fts5_rank: core::cell::RefCell::new(None),
@@ -6067,8 +6077,25 @@ impl Connection {
         name: &str,
         f: impl Fn(&[Value]) -> Result<Value> + 'static,
     ) {
-        self.functions
-            .insert(name.to_ascii_lowercase(), Box::new(f));
+        let name = name.to_ascii_lowercase();
+        self.conn_functions.remove(&name);
+        self.functions.insert(name, Box::new(f));
+    }
+
+    /// Like [`register_function`](Self::register_function), but `f` also receives
+    /// the connection the statement runs on, so it can evaluate further queries
+    /// with [`query`](Self::query) — the equivalent of a C function calling
+    /// `sqlite3_context_db_handle` and preparing its own statements. Nested
+    /// queries see the connection's current state; they should be read-only.
+    /// Replaces any function of the same name registered either way.
+    pub fn register_function_with_conn(
+        &mut self,
+        name: &str,
+        f: impl Fn(&Connection, &[Value]) -> Result<Value> + 'static,
+    ) {
+        let name = name.to_ascii_lowercase();
+        self.functions.remove(&name);
+        self.conn_functions.insert(name, Box::new(f));
     }
 
     /// Register a user-defined aggregate function callable from SQL by `name`.
@@ -43819,7 +43846,10 @@ impl eval::Subqueries for Connection {
         z as i64
     }
     fn call_udf(&self, name: &str, args: &[Value]) -> Option<Result<Value>> {
-        self.functions.get(name).map(|f| f(args))
+        if let Some(f) = self.functions.get(name) {
+            return Some(f(args));
+        }
+        self.conn_functions.get(name).map(|f| f(self, args))
     }
     #[cfg(feature = "fts5")]
     fn fts5_bm25(&self, rowid: i64, weights: &[f64]) -> Option<f64> {
