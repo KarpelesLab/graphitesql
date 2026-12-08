@@ -114,6 +114,18 @@ pub(crate) fn mem_to_value(m: &Mem) -> Value {
     }
 }
 
+/// Whether `prog` (or one of its trigger programs) writes a WITHOUT ROWID
+/// table, whose pre-update hook calls the VM does not report.
+fn writes_without_rowid(prog: &Vdbe) -> bool {
+    let bad = |ops: &[vm::vdbe::VdbeOp]| {
+        ops.iter().any(|op| {
+            matches!(op.opcode, vm::opcodes::OP_Insert | vm::opcodes::OP_Delete)
+                && matches!(&op.p4, vm::vdbe::P4::Table(t) if !t.has_rowid())
+        })
+    };
+    bad(&prog.a_op) || prog.a_sub.iter().any(|s| bad(&s.a_op))
+}
+
 /// `SQLITE_SCHEMA` from `OP_Transaction`'s cookie check: the program was
 /// compiled against a stale schema and has done nothing yet.
 fn is_schema_changed(e: &crate::Error) -> bool {
@@ -191,6 +203,8 @@ impl Connection {
         let ctx = vm::codegen::PrepareCtx {
             ignore_checks: self.ignore_check_constraints,
             db_flags: self.vm_db_flags(),
+            sharable: self.shared_cache.is_some(),
+            pre_update_hook: self.session.borrow().is_some(),
             ..Default::default()
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
@@ -264,10 +278,15 @@ impl Connection {
             // SQLITE_IgnoreChecks changes the programs (DML package 2).
             .memo(
                 &alloc::format!(
-                    "vm:stmts:{cookie}:{}:{}",
+                    "vm:stmts:{cookie}:{}:{}:{}:{}",
                     self.ignore_check_constraints,
                     // Triggers/FK area: the db->flags the programs depend on.
-                    self.vm_db_flags()
+                    self.vm_db_flags(),
+                    // Shared-cache programs carry OP_TableLock.
+                    self.shared_cache.is_some(),
+                    // DELETE skips the truncate optimization under a
+                    // pre-update hook.
+                    self.session.borrow().is_some(),
                 ),
                 || Ok(VmStmtCache::default()),
             )
@@ -359,6 +378,12 @@ impl Connection {
         // a transaction.
         if self.defer_foreign_keys.get() && (self.in_tx || self.open_savepoints > 0) {
             f |= SQLITE_DeferFKs;
+        }
+        if self.dqs_dml() {
+            f |= vm::codegen::resolve::SQLITE_DqsDML;
+        }
+        if self.dqs_ddl() {
+            f |= vm::codegen::resolve::SQLITE_DqsDDL;
         }
         f
     }
@@ -460,8 +485,7 @@ impl Connection {
         sel: &Select,
         params: &Params,
     ) -> Option<Result<QueryResult>> {
-        // Shared-cache table locks (OP_TableLock) are legacy-only.
-        if !self.use_vm() || self.shared_cache.is_some() {
+        if !self.use_vm() {
             return None;
         }
         let prog = match self.vm_prepare_cached(
@@ -573,9 +597,7 @@ impl Connection {
     /// Run an INSERT / UPDATE / DELETE on the VM, if enabled and compilable.
     /// Returns the number of changed rows.
     pub(super) fn vm_dml(&mut self, stmt: &Statement, params: &Params) -> Option<Result<usize>> {
-        if !self.use_vm() || self.session.borrow().is_some() || self.shared_cache.is_some() {
-            // Sessions (the pre-update hook) and shared-cache table locks
-            // are legacy-only.
+        if !self.use_vm() {
             return None;
         }
         let explicit = match stmt {
@@ -596,6 +618,12 @@ impl Connection {
             Ok(prog) => prog,
             Err(e) => return Some(Err(e)),
         };
+        // A session records through the pre-update hook, which the VM
+        // reports for rowid tables only.
+        let hook = self.session.borrow().is_some();
+        if hook && writes_without_rowid(&prog) {
+            return None;
+        }
         self.stmt_keep_partial.set(false);
         self.stmt_rollback_tx.set(false);
         let vars = Self::vm_bind(&prog, params);
@@ -614,6 +642,9 @@ impl Connection {
             rng_state: &self.rng_state,
             case_sensitive_like: self.case_sensitive_like,
             functions: &self.functions,
+            shared_cache: self.shared_cache.as_ref(),
+            read_uncommitted: self.read_uncommitted.get(),
+            autocommit: self.is_autocommit(),
         };
         let w = match &mut self.backend {
             Backend::Write(w) => w.as_mut(),
@@ -631,6 +662,9 @@ impl Connection {
         // autocommit statement (COMMIT re-checks them otherwise).
         exec.prog.autocommit = !self.in_tx && self.open_savepoints == 0;
         exec.prog.defer_fks = self.defer_foreign_keys.get() && !exec.prog.autocommit;
+        if hook {
+            exec.hook.pre_update = Some(Vec::new());
+        }
         let mut ret_rows: Vec<Vec<Value>> = Vec::new();
         let r = loop {
             match exec.step(&mut env) {
@@ -654,7 +688,11 @@ impl Connection {
         // total_changes() (sqlite3VdbeSetChanges on each frame return).
         self.total_changes
             .set(self.total_changes.get() + exec.prog.n_sub_change);
+        let pre_updates = exec.hook.pre_update.take();
         drop(exec);
+        if let Some(calls) = pre_updates {
+            self.vm_session_record(calls);
+        }
         for (code, tab, rowid) in changes {
             self.expire_blobs(&tab.name, rowid);
             let op = match code {
@@ -678,6 +716,42 @@ impl Connection {
             self.returning_rows.borrow_mut().extend(ret_rows);
         }
         Some(r)
+    }
+
+    /// Deliver the VM's pre-update hook calls to the session recorder
+    /// (`sessionPreupdateHook`): the old and new rows are decoded as the
+    /// legacy engine decodes a stored row (defaults for columns added
+    /// later, the INTEGER PRIMARY KEY from the rowid, generated columns),
+    /// and a call made from a trigger or foreign-key action program
+    /// (`sqlite3_preupdate_depth() > 0`) is an indirect change.
+    fn vm_session_record(&self, calls: Vec<vm::vdbe::exec_hook::PreUpdate>) {
+        use crate::session::ChangeOp;
+        let encoding = self.backend.source().header().text_encoding;
+        for c in calls {
+            let Ok(meta) = self.table_meta(&c.tab.name, None) else {
+                continue;
+            };
+            let decode = |key: i64, rec: &Option<Vec<u8>>| {
+                rec.as_deref()
+                    .and_then(|r| self.decode_full_row(&meta, key, r, encoding).ok())
+            };
+            let old = decode(c.key1, &c.old);
+            let new = decode(c.key2, &c.new);
+            let op = match c.op {
+                SQLITE_INSERT => ChangeOp::Insert,
+                SQLITE_UPDATE => ChangeOp::Update,
+                _ => ChangeOp::Delete,
+            };
+            self.session_record_row(
+                &c.tab.name,
+                &meta,
+                op,
+                c.key1,
+                old.as_deref(),
+                new.as_deref(),
+                c.depth > 0,
+            );
+        }
     }
 
     #[cfg(feature = "capi")]
@@ -868,6 +942,11 @@ struct DmlFuncHost<'a> {
     rng_state: &'a core::cell::Cell<u64>,
     case_sensitive_like: bool,
     functions: &'a alloc::collections::BTreeMap<String, super::ScalarFunction>,
+    /// `OP_TableLock`: the shared cache, `PRAGMA read_uncommitted`, and
+    /// whether the connection is in autocommit mode.
+    shared_cache: Option<&'a super::shared_cache::Member>,
+    read_uncommitted: bool,
+    autocommit: bool,
 }
 
 impl super::eval::Subqueries for DmlFuncHost<'_> {
@@ -924,5 +1003,11 @@ impl super::eval::Subqueries for DmlFuncHost<'_> {
     }
     fn call_udf(&self, name: &str, args: &[Value]) -> Option<Result<Value>> {
         self.functions.get(name).map(|f| f(args))
+    }
+    fn table_lock(&self, table: &str, write: bool) -> Result<()> {
+        match self.shared_cache {
+            Some(m) => m.lock_table(table, write, self.read_uncommitted, self.autocommit),
+            None => Ok(()),
+        }
     }
 }

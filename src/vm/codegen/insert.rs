@@ -215,6 +215,8 @@ pub fn sqlite3_open_table_and_indices(
     i_base += 1;
     if tab.has_rowid() && a_to_open.is_none_or(|a| a[0]) {
         sqlite3_open_table(p, i_data_cur, 0, tab, op);
+    } else {
+        super::build::sqlite3_table_lock(p, 0, tab.tnum, op == OP_OpenWrite, &tab.name);
     }
     let i_idx_cur = i_base;
     let mut n = 0;

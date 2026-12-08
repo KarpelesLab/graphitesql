@@ -79,6 +79,13 @@ pub struct ProgramState {
     pub n_sub_change: i64,
 }
 
+impl ProgramState {
+    /// `nFrame`: the sub-program nesting depth (`sqlite3_preupdate_depth`).
+    pub fn depth(&self) -> usize {
+        self.frames.len()
+    }
+}
+
 impl<'v> VdbeExec<'v> {
     /// The instructions of the program now running (`p->aOp`).
     pub(super) fn cur_ops(&self) -> &'v [VdbeOp] {

@@ -10,14 +10,82 @@ use crate::vm::schema::*;
 use crate::vm::vdbe::P4;
 use alloc::format;
 use alloc::rc::Rc;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+/// `struct TableLock`: one shared-cache table lock a statement takes.
+#[derive(Debug, Clone)]
+pub struct TableLock {
+    /// `iDb`.
+    pub i_db: i32,
+    /// `iTab`: the table's root page.
+    pub i_tab: u32,
+    /// `isWriteLock`.
+    pub is_write_lock: bool,
+    /// `zLockName`.
+    pub z_lock_name: String,
+}
+
+/// The table-lock state of a [`Parse`] (`aTableLock` of the top-level
+/// parse, plus `sqlite3BtreeSharable` of the main database).
+#[derive(Debug, Default)]
+pub struct TableLocks {
+    /// `sqlite3BtreeSharable(db->aDb[0].pBt)`: the connection is on a
+    /// shared cache. Ordinary connections take no table locks, so their
+    /// programs carry no `OP_TableLock`.
+    pub sharable: bool,
+    /// `aTableLock`, in the order the locks were first requested.
+    pub a: Vec<TableLock>,
+}
+
+/// `sqlite3TableLock` / `lockTable` (build.c): record that the statement
+/// needs a (read or write) lock on table `i_tab`, coded as an
+/// `OP_TableLock` by `codeTableLocks` in `sqlite3FinishCoding`.
+pub fn sqlite3_table_lock(p: &mut Parse, i_db: i32, i_tab: u32, is_write_lock: bool, z_name: &str) {
+    if i_db == 1 || !p.table_locks.sharable {
+        return;
+    }
+    if let Some(l) = p
+        .table_locks
+        .a
+        .iter_mut()
+        .find(|l| l.i_db == i_db && l.i_tab == i_tab)
+    {
+        l.is_write_lock |= is_write_lock;
+        return;
+    }
+    p.table_locks.a.push(TableLock {
+        i_db,
+        i_tab,
+        is_write_lock,
+        z_lock_name: z_name.to_string(),
+    });
+}
+
+/// `codeTableLocks` (build.c).
+pub fn code_table_locks(p: &mut Parse) {
+    for l in core::mem::take(&mut p.table_locks.a) {
+        p.v.add_op4(
+            crate::vm::opcodes::OP_TableLock,
+            l.i_db,
+            l.i_tab as i32,
+            i32::from(l.is_write_lock),
+            P4::Dynamic(l.z_lock_name.into_bytes()),
+        );
+    }
+}
+
 /// `sqlite3OpenTable` (insert.c): open cursor `i_cur` on table `tab`.
-/// (`sqlite3TableLock` is a no-op: graphite has no shared cache locks.)
 ///
 /// A WITHOUT ROWID table opens its PRIMARY KEY index.
 pub fn sqlite3_open_table(p: &mut Parse, i_cur: i32, i_db: i32, tab: &Table, opcode: u8) {
+    sqlite3_table_lock(
+        p,
+        i_db,
+        tab.tnum,
+        opcode == crate::vm::opcodes::OP_OpenWrite,
+        &tab.name,
+    );
     if tab.has_rowid() {
         p.v.add_op4_int(opcode, i_cur, tab.tnum as i32, i_db, tab.n_nv_col());
         p.v.comment(tab.name.clone());

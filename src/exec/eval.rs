@@ -89,6 +89,12 @@ pub trait Subqueries {
     fn total_changes(&self) -> i64 {
         0
     }
+    /// The VM's `OP_TableLock`: take a shared-cache read or write lock on
+    /// `table` for the running statement (`sqlite3BtreeLockTable`). The
+    /// default (no shared cache) always succeeds.
+    fn table_lock(&self, _table: &str, _write: bool) -> Result<()> {
+        Ok(())
+    }
     /// One pseudo-random `i64`, advancing the connection's generator — backs
     /// `random()` and `randomblob()`. The default (no connection in scope, e.g.
     /// rowless constant evaluation) is a fixed 0.
@@ -1801,11 +1807,9 @@ pub fn cast(v: Value, type_name: &str) -> Value {
             Value::Text(s) => Value::Blob(s.as_bytes().to_vec()),
             other => Value::Blob(to_text(&other).into_bytes()),
         }
-    } else if aff.is_empty() {
-        // A type name with no affinity keyword leaves the value unchanged.
-        v
     } else {
-        // NUMERIC affinity. Text is converted, reducing an integral real to an
+        // NUMERIC affinity (also for an empty or unknown type name:
+        // `CAST('hi' AS)` is 0, as sqlite3AffinityType gives NUMERIC). Text is converted, reducing an integral real to an
         // integer (`'3.0'` -> 3); an existing REAL/INTEGER value is kept as-is
         // (`CAST(2.0 AS NUMERIC)` stays 2.0 — unlike NUMERIC *storage*).
         match v {

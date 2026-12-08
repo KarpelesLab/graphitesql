@@ -429,8 +429,9 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         sqlite3_resolve_expr_names(p, &mut nc, w)?;
     }
 
-    if p_where.is_none() && !b_complex {
+    if p_where.is_none() && !b_complex && !p.pre_update_hook {
         // The truncate optimization.
+        super::build::sqlite3_table_lock(p, 0, tab.tnum, true, &tab.name);
         if tab.has_rowid() {
             p.v.add_op4(OP_Clear, tab.tnum as i32, 0, -1, P4::Static(""));
             let addr = p.v.current_addr() - 1;

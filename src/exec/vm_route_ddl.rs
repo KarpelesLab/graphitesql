@@ -202,6 +202,8 @@ impl Connection {
             ignore_checks: self.ignore_check_constraints,
             db_flags: self.vm_db_flags(),
             ddl: ctx,
+            sharable: self.shared_cache.is_some(),
+            pre_update_hook: self.session.borrow().is_some(),
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
             Ok(prog) => Some(Ok(prog)),
@@ -377,6 +379,13 @@ impl Connection {
             || !matches!(self.backend, Backend::Write(_))
             || self.foreign_keys
             || self.session.borrow().is_some()
+        {
+            return None;
+        }
+        // SQLITE_LIMIT_TRIGGER_STEPS (`trigger … contains too many steps`)
+        // is checked by the legacy engine.
+        if let Statement::CreateTrigger(ct) = stmt
+            && ct.body.len() > self.limit_value(crate::limits::TRIGGER_STEPS).max(0) as usize
         {
             return None;
         }

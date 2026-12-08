@@ -843,6 +843,8 @@ pub fn sqlite3_where_begin(
             {
                 p.v.add_op2(OP_IfEmpty, item.i_cursor, w.i_break);
             }
+        } else {
+            crate::vm::codegen::build::sqlite3_table_lock(p, i_db, tab.tnum, false, &tab.name);
         }
         if lp_flags & WHERE_INDEXED != 0 {
             let ix = w.levels[ii].w_loop.p_index.clone().expect("indexed loop");

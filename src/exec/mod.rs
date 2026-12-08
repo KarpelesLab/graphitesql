@@ -11217,6 +11217,27 @@ impl Connection {
             };
             self.fire_update_hook(uop, table, rowid);
         }
+        // A change made while a trigger or FK action is running is *indirect*
+        // (SQLite's preupdate depth > 0); the session's own indirect mode is
+        // folded in inside `SessionState::record`.
+        let indirect = self.trigger_depth.get() > 0 || self.fk_depth.get() > 0;
+        self.session_record_row(table, meta, op, rowid, old_row, new_row, indirect);
+    }
+
+    /// The session-recording part of
+    /// [`record_session_change`](Self::record_session_change), with the
+    /// change's `indirect` flag given (the VM passes its pre-update depth).
+    #[allow(clippy::too_many_arguments)]
+    fn session_record_row(
+        &self,
+        table: &str,
+        meta: &TableMeta,
+        op: crate::session::ChangeOp,
+        rowid: i64,
+        old_row: Option<&[Value]>,
+        new_row: Option<&[Value]>,
+        indirect: bool,
+    ) {
         if self.session.borrow().is_none() {
             return;
         }
@@ -11249,11 +11270,6 @@ impl Connection {
             }
             Some(out)
         };
-
-        // A change made while a trigger or FK action is running is *indirect*
-        // (SQLite's preupdate depth > 0); the session's own indirect mode is
-        // folded in inside `SessionState::record`.
-        let indirect = self.trigger_depth.get() > 0 || self.fk_depth.get() > 0;
 
         match op {
             crate::session::ChangeOp::Insert => {
@@ -45267,6 +45283,9 @@ impl Connection {
 }
 
 impl eval::Subqueries for Connection {
+    fn table_lock(&self, table: &str, write: bool) -> Result<()> {
+        self.shared_cache_table_lock(table, write)
+    }
     fn last_insert_rowid(&self) -> i64 {
         self.last_insert_rowid.get()
     }

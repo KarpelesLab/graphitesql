@@ -77,6 +77,23 @@ const VDBE_QUERIES: &[&str] = &[
     "SELECT id FROM t WHERE id = 12345",
 ];
 
+/// Whether `q` selects a rowid alias (`rowid`/`_rowid_`/`oid`) of an
+/// INTEGER PRIMARY KEY table. SQLite names such a result column after the
+/// IPK column (`SELECT rowid FROM t` → `id`); the new VM (`GRAPHITESQL_VM=1`)
+/// does too, while the legacy engines name it as written — so the column
+/// names of these queries are not compared between engines (their rows are,
+/// and `live_scan_matches_sqlite3` checks the names against sqlite3 when the
+/// new VM runs).
+fn selects_rowid_alias(q: &str) -> bool {
+    let l = q.to_ascii_lowercase();
+    let proj = l.split(" from ").next().unwrap_or("");
+    proj.contains("rowid") || proj.contains(" oid")
+}
+
+fn new_vm() -> bool {
+    std::env::var("GRAPHITESQL_VM").is_ok_and(|v| v == "1")
+}
+
 fn setup() -> Connection {
     let mut c = Connection::open_memory().unwrap();
     for stmt in SCHEMA.split(';') {
@@ -100,7 +117,9 @@ fn live_scan_routes_and_matches_tree_walker() {
         let tw = c.query(q).unwrap();
         c.set_use_vdbe(true);
         assert_eq!(vdbe.rows, tw.rows, "VDBE vs tree-walker rows for `{q}`");
-        assert_eq!(vdbe.columns, tw.columns, "columns for `{q}`");
+        if !selects_rowid_alias(q) {
+            assert_eq!(vdbe.columns, tw.columns, "columns for `{q}`");
+        }
     }
 }
 
@@ -116,12 +135,20 @@ fn live_scan_matches_sqlite3() {
     let g = env!("CARGO_BIN_EXE_graphitesql");
     for q in VDBE_QUERIES {
         let full = format!("{SCHEMA} {q}");
+        // The new VM's column names match SQLite's: compare the headers too.
+        let header: &[&str] = if new_vm() { &["-header"] } else { &[] };
         let sq = Command::new("sqlite3")
+            .args(header)
             .arg(":memory:")
             .arg(&full)
             .output()
             .unwrap();
-        let gr = Command::new(g).arg(":memory:").arg(&full).output().unwrap();
+        let gr = Command::new(g)
+            .args(header)
+            .arg(":memory:")
+            .arg(&full)
+            .output()
+            .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&sq.stdout),
             String::from_utf8_lossy(&gr.stdout),
@@ -188,6 +215,8 @@ fn live_scan_larger_table_matches_tree_walker() {
         let tw = c.query(q).unwrap();
         c.set_use_vdbe(true);
         assert_eq!(vdbe.rows, tw.rows, "large-table rows for `{q}`");
-        assert_eq!(vdbe.columns, tw.columns, "large-table columns for `{q}`");
+        if !selects_rowid_alias(q) {
+            assert_eq!(vdbe.columns, tw.columns, "large-table columns for `{q}`");
+        }
     }
 }

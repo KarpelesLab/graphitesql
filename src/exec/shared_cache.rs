@@ -184,6 +184,59 @@ impl Member {
             .any(|(c, t, w)| *c != self.id && t == table && (*w || !write_only))
     }
 
+    /// Take the shared cache's write transaction and a write lock on
+    /// `target` (a lower-cased table name, or the schema).
+    fn lock_write(&self, target: String) -> Result<()> {
+        // One write transaction per shared cache (sqlite3BtreeBeginTrans).
+        match self.inner.writer.get() {
+            Some(w) if w != self.id => return Err(locked("database table is locked".into())),
+            _ => {}
+        }
+        if self.other_holds(&target, false) {
+            return Err(locked(alloc::format!("database table is locked: {target}")));
+        }
+        self.inner.writer.set(Some(self.id));
+        self.add_lock(target, true);
+        Ok(())
+    }
+
+    /// The read check for `table`: fail if another connection has it (or
+    /// the schema) write-locked; inside a transaction (`!autocommit`), take
+    /// a read lock. `read_uncommitted` skips the table check.
+    fn lock_read(&self, table: &str, read_uncommitted: bool, autocommit: bool) -> Result<()> {
+        if self.other_holds(SCHEMA, true) {
+            return Err(locked("database schema is locked: main".into()));
+        }
+        if read_uncommitted {
+            return Ok(());
+        }
+        let t = table.to_ascii_lowercase();
+        if self.other_holds(&t, true) {
+            return Err(locked(alloc::format!("database table is locked: {table}")));
+        }
+        if !autocommit {
+            self.add_lock(t, false);
+            self.add_lock(String::from(SCHEMA), false);
+        }
+        Ok(())
+    }
+
+    /// `sqlite3BtreeLockTable` for the VM's `OP_TableLock`: a write lock,
+    /// or the read check of [`lock_read`](Self::lock_read).
+    pub(super) fn lock_table(
+        &self,
+        table: &str,
+        write: bool,
+        read_uncommitted: bool,
+        autocommit: bool,
+    ) -> Result<()> {
+        if write {
+            self.lock_write(table.to_ascii_lowercase())
+        } else {
+            self.lock_read(table, read_uncommitted, autocommit)
+        }
+    }
+
     fn add_lock(&self, table: String, write: bool) {
         let mut locks = self.inner.locks.borrow_mut();
         if let Some(l) = locks
@@ -370,20 +423,23 @@ impl Connection {
     /// Take the shared cache's write transaction and a write lock on `target`
     /// (a lower-cased table name, or the schema).
     pub(super) fn shared_cache_write(&self, target: String) -> Result<()> {
-        let Some(m) = &self.shared_cache else {
-            return Ok(());
-        };
-        // One write transaction per shared cache (sqlite3BtreeBeginTrans).
-        match m.inner.writer.get() {
-            Some(w) if w != m.id => return Err(locked("database table is locked".into())),
-            _ => {}
+        match &self.shared_cache {
+            Some(m) => m.lock_write(target),
+            None => Ok(()),
         }
-        if m.other_holds(&target, false) {
-            return Err(locked(alloc::format!("database table is locked: {target}")));
+    }
+
+    /// The VM's `OP_TableLock` (see [`Member::lock_table`]).
+    pub(super) fn shared_cache_table_lock(&self, table: &str, write: bool) -> Result<()> {
+        match &self.shared_cache {
+            Some(m) => m.lock_table(
+                table,
+                write,
+                self.read_uncommitted.get(),
+                self.is_autocommit(),
+            ),
+            None => Ok(()),
         }
-        m.inner.writer.set(Some(m.id));
-        m.add_lock(target, true);
-        Ok(())
     }
 
     /// Every statement needs the schema: fail while another connection holds
@@ -401,24 +457,10 @@ impl Connection {
     /// resolves a main-schema table): fail if another connection has it (or
     /// the schema) write-locked; inside a transaction, take a read lock.
     pub(super) fn shared_cache_read(&self, table: &str) -> Result<()> {
-        let Some(m) = &self.shared_cache else {
-            return Ok(());
-        };
-        if m.other_holds(SCHEMA, true) {
-            return Err(locked("database schema is locked: main".into()));
+        match &self.shared_cache {
+            Some(m) => m.lock_read(table, self.read_uncommitted.get(), self.is_autocommit()),
+            None => Ok(()),
         }
-        if self.read_uncommitted.get() {
-            return Ok(());
-        }
-        let t = table.to_ascii_lowercase();
-        if m.other_holds(&t, true) {
-            return Err(locked(alloc::format!("database table is locked: {table}")));
-        }
-        if !self.is_autocommit() {
-            m.add_lock(t, false);
-            m.add_lock(String::from(SCHEMA), false);
-        }
-        Ok(())
     }
 
     /// Statement end: outside a transaction every lock is released; a

@@ -178,7 +178,7 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
         }
     }
     if cnt == 0 && z_tab.is_none() {
-        if e.has(EP_DblQuoted) {
+        if e.has(EP_DblQuoted) && are_double_quoted_strings_enabled(p, nc) {
             e.op = TK_STRING;
             e.y_tab = None;
             e.flags &= !EP_DblQuoted;
@@ -203,6 +203,9 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
         };
         let msg = match &z_tab {
             Some(t) => format!("{z_err}: {t}.{z_col}"),
+            None if cnt == 0 && e.has(EP_DblQuoted) => {
+                format!("{z_err}: \"{z_col}\" - should this be a string literal in single-quotes?")
+            }
             None => format!("{z_err}: {z_col}"),
         };
         // sqlite3ErrorMsg + pTopNC->nNcErr++, then WRC_Abort.
@@ -231,6 +234,20 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
         p.sq.nc_stack[n_outer - k].n_ref += 1;
     }
     Ok(())
+}
+
+/// `SQLITE_DqsDDL` (`db->flags`): double-quoted strings allowed in DDL.
+pub const SQLITE_DqsDDL: u32 = 0x2000_0000;
+/// `SQLITE_DqsDML` (`db->flags`): double-quoted strings allowed in DML.
+pub const SQLITE_DqsDML: u32 = 0x4000_0000;
+
+/// `areDoubleQuotedStringsEnabled`. Expressions read from the schema
+/// (CHECK, generated columns, index expressions and partial-index WHEREs,
+/// all resolved under an `NC_SelfRef` flag here) were accepted when the
+/// schema was created or loaded (`db->init.busy`), so they always allow the
+/// fallback; everything else is DML (`SQLITE_DqsDML`).
+fn are_double_quoted_strings_enabled(p: &Parse, nc: &NameContext) -> bool {
+    nc.nc_flags & NC_SelfRef != 0 || p.trig.db_flags & SQLITE_DqsDML != 0
 }
 
 /// `NC_AllowAgg`: aggregate functions are allowed here.

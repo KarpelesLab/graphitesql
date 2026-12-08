@@ -153,6 +153,8 @@ pub struct VdbeExec<'v> {
     /// `OP_OpenDup` groups (window functions): cursor -> the cursor whose
     /// ephemeral table it duplicates.
     pub(crate) eph_dups: BTreeMap<usize, usize>,
+    /// The pre-update hook's calls (`exec_hook`).
+    pub hook: super::exec_hook::HookState,
 }
 
 /// `p->apCsr[i]`, borrowing only the cursor array.
@@ -177,7 +179,10 @@ fn main_pg<'a>(main: &'a PagerRef) -> &'a dyn PageSource {
 }
 
 #[inline]
-fn cur_pg<'a>(eph: &'a Option<Box<WritePager>>, main: &'a PagerRef) -> &'a dyn PageSource {
+pub(super) fn cur_pg<'a>(
+    eph: &'a Option<Box<WritePager>>,
+    main: &'a PagerRef,
+) -> &'a dyn PageSource {
     match eph {
         Some(w) => &**w,
         None => main_pg(main),
@@ -262,7 +267,7 @@ fn filter_hash(a_mem: &[Mem], op: &VdbeOp) -> u64 {
 }
 
 /// `sqlite3VdbeFinishMoveto`.
-fn finish_moveto(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
+pub(super) fn finish_moveto(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
     let pg = cur_pg(&c.eph, main);
     let res = c.bt.table_moveto(pg, c.moveto_target, false)?;
     if res != 0 {
@@ -285,7 +290,7 @@ fn handle_moved(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
 }
 
 /// `sqlite3VdbeCursorRestore`.
-fn cursor_restore(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
+pub(super) fn cursor_restore(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
     if c.e_cur_type == CURTYPE_BTREE && c.bt.has_moved() && c.bt.e_state != CURSOR_INVALID {
         handle_moved(c, main)?;
     }
@@ -346,6 +351,7 @@ impl<'v> VdbeExec<'v> {
             prog: program::ProgramState::default(),
             ddl: super::exec_ddl::DdlExec::default(),
             eph_dups: BTreeMap::new(),
+            hook: super::exec_hook::HookState::default(),
         }
     }
 
@@ -1089,8 +1095,9 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_ColumnsUsed | OP_SeekScan | OP_CursorHint | OP_Noop | OP_Explain
-                | OP_Abortable | OP_ReleaseReg | OP_TableLock | OP_Trace | OP_CursorLock
-                | OP_CursorUnlock | OP_DbLock | OP_NoWriter | OP_Expire => {}
+                | OP_Abortable | OP_ReleaseReg | OP_Trace | OP_CursorLock | OP_CursorUnlock
+                | OP_DbLock | OP_NoWriter | OP_Expire => {}
+                OP_TableLock => super::exec_lock::op_table_lock(op, env)?,
                 OP_SeekLT | OP_SeekLE | OP_SeekGE | OP_SeekGT => {
                     if self.op_seek(op, env)? {
                         self.pc = op.p2;
@@ -2246,6 +2253,9 @@ impl<'v> VdbeExec<'v> {
 
     /// `OP_Insert`.
     fn op_insert(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        if self.hook.pre_update.is_some() {
+            self.pre_update_insert(op, op.p5 & super::OPFLAG_ISUPDATE != 0);
+        }
         if op.p5 & OPFLAG_ISNOOP != 0 {
             return Ok(());
         }
@@ -2291,6 +2301,9 @@ impl<'v> VdbeExec<'v> {
 
     /// `OP_Delete`.
     fn op_delete(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        if self.hook.pre_update.is_some() {
+            self.pre_update_delete(op, op.p2 as u16 & super::OPFLAG_ISUPDATE != 0, env)?;
+        }
         if op.p2 as u16 & OPFLAG_ISNOOP != 0 {
             return Ok(());
         }
@@ -2434,23 +2447,6 @@ impl<'v> VdbeExec<'v> {
         c.cache_status = CACHE_STALE;
         c.seek_result = 0;
         Ok(())
-    }
-}
-
-impl Sorter {
-    /// `sqlite3VdbeSorterRewind`: sort the records on the key fields. Equal
-    /// keys keep their insertion order, as from SQLite's in-memory merge
-    /// sort (`vdbeSorterSort` merges each older record ahead of the newer
-    /// ones it ties with).
-    pub fn sort(&mut self, ki: &KeyInfo) {
-        self.pos = 0;
-        let mut scratch: Vec<Mem> = Vec::new();
-        self.records.sort_by(|a, b| {
-            record_unpack(ki, b, &mut scratch);
-            let n = (ki.n_key_field as usize).min(scratch.len()) as u16;
-            let mut r = UnpackedRecord::new(ki, &scratch, n, 0);
-            sqlite3_vdbe_record_compare(a, &mut r).cmp(&0)
-        });
     }
 }
 

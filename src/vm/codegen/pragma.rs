@@ -664,6 +664,16 @@ fn pragma_header_value(
 /// `sqlite3LocateTable(pParse, LOCATE_NOERR, z, zDb)` for the pragmas:
 /// `Ok(None)` for a missing table; `Unsupported` for an object the VM
 /// schema does not model (views, virtual tables, the catalog tables).
+/// Whether `name` is an eponymous virtual table (usable without
+/// `CREATE VIRTUAL TABLE`).
+fn is_eponymous_vtab(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    matches!(
+        l.as_str(),
+        "dbstat" | "json_each" | "json_tree" | "jsonb_each" | "jsonb_tree" | "generate_series"
+    ) || l.starts_with("pragma_")
+}
+
 fn locate_table_noerr(p: &Parse, z: &str) -> Result<Option<Rc<Table>>> {
     match p.schema.find_table(z) {
         Some(t) => Ok(Some(Rc::clone(t))),
@@ -672,6 +682,11 @@ fn locate_table_noerr(p: &Parse, z: &str) -> Result<Option<Rc<Table>>> {
         {
             Err(Error::Unsupported("vm: PRAGMA on an unmodelled table"))
         }
+        // An eponymous virtual table (`dbstat`, `json_each`, `pragma_*`, …),
+        // which the VM's catalog does not model.
+        None if is_eponymous_vtab(z) => Err(Error::Unsupported(
+            "vm: PRAGMA on an eponymous virtual table",
+        )),
         None => Ok(None),
     }
 }

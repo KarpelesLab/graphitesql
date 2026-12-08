@@ -569,6 +569,8 @@ pub fn sqlite3_fk_check(
                     *c = -1;
                 }
             }
+            // A shared-cache advisory read lock on the parent table.
+            super::build::sqlite3_table_lock(p, p_to.i_db, p_to.tnum, false, &p_to.name);
             p.n_tab += 1;
             if reg_old != 0 {
                 // A row is removed from the child table: if its parent is

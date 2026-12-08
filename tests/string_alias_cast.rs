@@ -39,11 +39,15 @@ fn string_literal_table_alias() {
 }
 
 #[test]
-fn empty_cast_type_is_a_noop() {
+fn empty_cast_type_is_numeric() {
     let c = Connection::open_memory().unwrap();
-    // `CAST(x AS)` with no type name leaves the value unchanged (matches sqlite).
+    // `CAST(x AS)` with no type name applies NUMERIC affinity, like an
+    // unknown type name (sqlite3 3.55: `CAST('hi' AS)` is the integer 0,
+    // `CAST(x'41' AS)` too, `CAST(2.0 AS)` stays 2.0).
     assert_eq!(one(&c, "SELECT CAST(1 AS)"), Value::Integer(1));
-    assert_eq!(one(&c, "SELECT CAST('hi' AS)"), Value::Text("hi".into()));
+    assert_eq!(one(&c, "SELECT CAST('hi' AS)"), Value::Integer(0));
+    assert_eq!(one(&c, "SELECT CAST(x'41' AS)"), Value::Integer(0));
+    assert_eq!(one(&c, "SELECT CAST(2.0 AS)"), Value::Real(2.0));
     // An unknown type name still applies NUMERIC affinity ('x' -> 0, 3.7 stays).
     assert_eq!(one(&c, "SELECT CAST('x' AS BANANA)"), Value::Integer(0));
     assert_eq!(one(&c, "SELECT CAST(3.7 AS BANANA)"), Value::Real(3.7));

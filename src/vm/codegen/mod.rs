@@ -121,6 +121,11 @@ pub struct Parse {
     /// Planner package 2: `pIdxEpr`, `pIdxPartExpr` and the resolved
     /// expressions of the partial / expression indexes being planned.
     pub wh: crate::vm::planner::WhereParse,
+    /// Shared-cache table locks (`nTableLock` / `aTableLock`).
+    pub table_locks: build::TableLocks,
+    /// `db->xPreUpdateCallback != 0` (a session is recording): DELETE
+    /// does not use the truncate optimization.
+    pub pre_update_hook: bool,
 }
 
 impl Parse {
@@ -156,8 +161,12 @@ impl Parse {
             nested: 0,
             ddl: ddl::DdlParse::default(),
             wh: crate::vm::planner::WhereParse::default(),
+            table_locks: build::TableLocks::default(),
+            pre_update_hook: false,
         };
         p.vars.schema = Some(p.schema.clone());
+        // The default `db->flags` the code generators read: DQS on.
+        p.trig.db_flags = resolve::SQLITE_DqsDML | resolve::SQLITE_DqsDDL;
         p.v.add_op2(OP_Init, 0, 1);
         p
     }
@@ -291,6 +300,7 @@ impl Parse {
             self.v
                 .comment(alloc::format!("usesStmtJournal={}", i32::from(sj)));
         }
+        build::code_table_locks(&mut self);
         autoinc::sqlite3_autoincrement_begin(&mut self);
         if let Some(list) = self.p_const_expr.take() {
             self.ok_const_factor = false;
@@ -319,7 +329,11 @@ impl Parse {
 /// `schema` is the main database's catalog. Returns `Unsupported` for any
 /// statement (or part of one) not yet ported.
 pub fn sqlite3_prepare(stmt: &Statement, schema: Rc<VmSchema>) -> Result<Vdbe> {
-    sqlite3_prepare_ctx(stmt, schema, PrepareCtx::default())
+    let ctx = PrepareCtx {
+        db_flags: resolve::SQLITE_DqsDML | resolve::SQLITE_DqsDDL,
+        ..PrepareCtx::default()
+    };
+    sqlite3_prepare_ctx(stmt, schema, ctx)
 }
 
 /// The connection state that changes the generated code (the parts of
@@ -336,6 +350,11 @@ pub struct PrepareCtx {
     /// code generators read (`trigger::SQLITE_RecTriggers`,
     /// `SQLITE_ForeignKeys`, `SQLITE_DeferFKs`).
     pub db_flags: u32,
+    /// `sqlite3BtreeSharable` of the main database: the connection is on a
+    /// shared cache, so statements take table locks (`OP_TableLock`).
+    pub sharable: bool,
+    /// `db->xPreUpdateCallback != 0`.
+    pub pre_update_hook: bool,
 }
 
 /// [`sqlite3_prepare`] with the connection state of `ctx`.
@@ -348,6 +367,8 @@ pub fn sqlite3_prepare_ctx(
     p.ignore_checks = ctx.ignore_checks;
     p.trig.db_flags = ctx.db_flags;
     p.ddl = ctx.ddl;
+    p.table_locks.sharable = ctx.sharable;
+    p.pre_update_hook = ctx.pre_update_hook;
     match stmt {
         Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s)?,
         Statement::Insert(i) => insert::sqlite3_insert(&mut p, i)?,

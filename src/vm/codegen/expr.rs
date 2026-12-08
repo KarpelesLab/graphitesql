@@ -1461,6 +1461,7 @@ pub fn sqlite3_find_in_index(
         let n_expr = e_list.a.len();
         let i_db = tab.i_db;
         p.code_verify_schema(i_db);
+        super::build::sqlite3_table_lock(p, i_db, tab.tnum, false, &tab.name);
         if n_expr == 1 && e_list.a[0].p_expr.i_column < 0 {
             // The "x IN (SELECT rowid FROM table)" case.
             let i_addr = p.v.add_op0(OP_Once);

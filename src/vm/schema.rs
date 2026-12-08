@@ -641,6 +641,9 @@ fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
                             fk_unmodelled_parents.extend(ast_fk_parents(ct));
                         }
                     }
+                } else {
+                    // A virtual table: not modelled.
+                    broken.push(obj.name.to_ascii_lowercase());
                 }
             }
             ObjectType::Index => {

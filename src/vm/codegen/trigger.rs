@@ -331,6 +331,7 @@ fn code_row_trigger(
     sub.n_query_loop = p.n_query_loop;
     sub.trig.db_flags = p.trig.db_flags;
     sub.ignore_checks = p.ignore_checks;
+    sub.pre_update_hook = p.pre_update_hook;
     sub.trig.p_trigger_tab = Some(tab.clone());
     sub.trig.e_trigger_op = trig.op;
     sub.trig.is_sub = true;
@@ -340,12 +341,15 @@ fn code_row_trigger(
     sub.trig.chain.push(trig.token);
     sub.trig.a_trigger_prg = core::mem::take(&mut p.trig.a_trigger_prg);
     sub.trig.a_sub = core::mem::take(&mut p.trig.a_sub);
+    // sqlite3TableLock records its locks on the top-level parse.
+    sub.table_locks = core::mem::take(&mut p.table_locks);
 
     let r = code_row_trigger_body(&mut sub, trig, tab, orconf);
 
     // Hand the top-level state back.
     p.trig.a_trigger_prg = core::mem::take(&mut sub.trig.a_trigger_prg);
     p.trig.a_sub = core::mem::take(&mut sub.trig.a_sub);
+    p.table_locks = core::mem::take(&mut sub.table_locks);
     p.cookie_mask |= sub.cookie_mask;
     p.write_mask |= sub.write_mask;
     p.is_multi_write |= sub.is_multi_write;

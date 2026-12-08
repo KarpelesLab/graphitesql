@@ -1408,6 +1408,7 @@ pub(super) fn sqlite3_select_aggregate(
         let i_csr = p.n_tab;
         p.n_tab += 1;
         p.code_verify_schema(i_db);
+        super::build::sqlite3_table_lock(p, i_db, tab.tnum, false, &tab.name);
         let mut p_best = if tab.has_rowid() {
             None
         } else {

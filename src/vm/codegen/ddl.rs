@@ -232,6 +232,7 @@ fn sqlite3_force_not_read_only(p: &mut Parse) {
 
 /// `sqlite3OpenSchemaTable`.
 fn sqlite3_open_schema_table(p: &mut Parse, i_db: i32) {
+    super::build::sqlite3_table_lock(p, i_db, SCHEMA_ROOT as u32, true, "sqlite_master");
     p.v.add_op4_int(OP_OpenWrite, 0, SCHEMA_ROOT, i_db, 5);
     if p.n_tab == 0 {
         p.n_tab = 1;
@@ -575,6 +576,15 @@ pub fn sqlite3_create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> 
         return Ok(());
     }
     for t in &ci.columns {
+        // `the "." operator prohibited in index expressions`
+        // (sqlite3ResolveNotValid) is the legacy engine's to report.
+        let mut dotted = false;
+        ast::walk_shallow(&t.expr, &mut |e| {
+            dotted |= matches!(e, ast::Expr::Column { table: Some(_), .. });
+        });
+        if dotted {
+            return Err(Error::Unsupported("vm: qualified column in an index"));
+        }
         if let ast::Expr::Collate { collation, .. } = &t.expr
             && crate::vm::schema::sqlite3_locate_coll_seq(collation).is_none()
         {
@@ -613,6 +623,8 @@ fn sqlite3_refill_index(
     mem_root_page: i32,
 ) -> Result<()> {
     let i_db = 0;
+    // Require a write-lock on the table to perform this operation.
+    super::build::sqlite3_table_lock(p, i_db, tab.tnum, true, &tab.name);
     let i_tab = p.n_tab;
     p.n_tab += 1;
     let i_idx = p.n_tab;
