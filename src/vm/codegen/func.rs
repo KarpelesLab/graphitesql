@@ -126,6 +126,8 @@ const PURE_DATE: u32 = B | SQLITE_FUNC_SLOCHNG | SQLITE_FUNC_CONSTANT;
 const INLINE: u32 = B | SQLITE_FUNC_INLINE | SQLITE_FUNC_CONSTANT;
 /// `TEST_FUNC`.
 const TEST: u32 = INLINE | SQLITE_FUNC_INTERNAL | SQLITE_FUNC_TEST;
+/// `INTERNAL_FUNCTION` (sqliteInt.h): the ALTER TABLE helpers.
+const ALTER_INTERNAL: u32 = B | SQLITE_FUNC_DIRECT | SQLITE_FUNC_INTERNAL | SQLITE_FUNC_CONSTANT;
 /// `MFUNCTION`.
 const MFUNCTION: u32 = FUNCTION;
 /// `LIKEFUNC`.
@@ -333,6 +335,12 @@ static BUILTINS: &[Entry] = &[
     ("jsonb_group_array", 1, WAGG | SQLITE_SUBTYPE | SQLITE_RESULT_SUBTYPE | SQLITE_FUNC_CONSTANT, JSON_BLOB, WAgg),
     ("json_group_object", 2, WAGG | SQLITE_SUBTYPE | SQLITE_RESULT_SUBTYPE | SQLITE_FUNC_CONSTANT, 0, WAgg),
     ("jsonb_group_object", 2, WAGG | SQLITE_SUBTYPE | SQLITE_RESULT_SUBTYPE | SQLITE_FUNC_CONSTANT, JSON_BLOB, WAgg),
+    // alter.c sqlite3AlterFunctions() (INTERNAL_FUNCTION)
+    ("sqlite_rename_column", 9, ALTER_INTERNAL, 0, Scalar),
+    ("sqlite_rename_table", 7, ALTER_INTERNAL, 0, Scalar),
+    ("sqlite_rename_test", 7, ALTER_INTERNAL, 0, Scalar),
+    ("sqlite_drop_column", 3, ALTER_INTERNAL, 0, Scalar),
+    ("sqlite_rename_quotefix", 2, ALTER_INTERNAL, 0, Scalar),
 ];
 
 /// `sqlite3_create_function` flags of an application function: `UTF8`, plus

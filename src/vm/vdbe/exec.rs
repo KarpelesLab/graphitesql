@@ -1008,6 +1008,8 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_OpenRead if op.p3 == 1 => self.op_open_read_temp(op)?,
+                // ALTER TABLE's rewrite of the (empty) TEMP schema table.
+                OP_OpenWrite if op.p3 == 1 && op.p2 == 1 => self.op_open_read_temp(op)?,
                 OP_ReopenIdx | OP_OpenRead | OP_OpenWrite => {
                     if op.opcode == OP_ReopenIdx
                         && let Some(Some(c)) = self.cursors.get_mut(op.p1 as usize)
@@ -1584,6 +1586,9 @@ impl<'v> VdbeExec<'v> {
                 OP_Offset => return Err(Error::Unsupported("vm: opcode Offset")),
                 OP_Function if super::exec_ddl::is_attach_call(op) => self.op_attach(op)?,
                 OP_Function if super::exec_analyze::is_stat_call(op) => self.op_stat_func(op)?,
+                OP_Function if matches!(&op.p4, P4::FuncCtx(d, _) if crate::vm::rename::is_rename_func(&d.name)) => {
+                    self.op_rename_func(op, env)?
+                }
                 // The statistics are reloaded by the caller after ANALYZE.
                 OP_LoadAnalysis => {}
                 OP_Function | OP_PureFunc => self.op_function(op, env)?,

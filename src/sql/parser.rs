@@ -74,7 +74,23 @@ pub fn parse_bytes(sql: &[u8]) -> Result<Vec<Statement>> {
     }
 }
 
+/// `renameParseSql`'s `sqlite3RunParser` in `PARSE_MODE_RENAME`: parse the
+/// single schema statement `sql`, also returning the `RenameToken` list that
+/// maps the name strings of the tree to their source tokens.
+pub(crate) fn parse_rename(sql: &str) -> Result<(Statement, Vec<RenameToken>)> {
+    let tokens = tokenize(sql)?;
+    let mut parser = Parser::new(tokens, sql);
+    parser.rename = Some(Vec::new());
+    let stmts = parse_tokens_in(&mut parser)?;
+    let list = parser.rename.take().unwrap_or_default();
+    Ok((one_statement(stmts)?, list))
+}
+
 fn parse_tokens(mut parser: Parser) -> Result<Vec<Statement>> {
+    parse_tokens_in(&mut parser)
+}
+
+fn parse_tokens_in(parser: &mut Parser) -> Result<Vec<Statement>> {
     let mut statements = Vec::new();
     loop {
         while parser.eat(&Token::Semicolon) {}
@@ -377,6 +393,26 @@ struct Parser {
     /// VM DDL area: this is a nested parse (`sqlite3NestedParse`), where a
     /// `#N` register reference is an expression (`TK_REGISTER`).
     nested: bool,
+    /// ALTER area: `PARSE_MODE_RENAME` — the `RenameToken` list
+    /// (`Parse.pRename`) that [`parse_rename`] builds; `None` in a normal
+    /// parse, which then records nothing.
+    rename: Option<Vec<RenameToken>>,
+}
+
+/// A `RenameToken` (alter.c): the source token a name string of the parse
+/// tree was created from. The parse-tree element is identified by the heap
+/// address of its `String`, the counterpart of the C `const void *p` (the
+/// address of an `Expr`, or of a `zName` buffer): it is unique while the
+/// tree is alive, and a clone of the string gets a new address, exactly as a
+/// duplicated C object is not in the map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RenameToken {
+    /// `p`: the address of the name's bytes (`str::as_ptr`).
+    pub key: usize,
+    /// `t.z`: byte offset of the token in the SQL text.
+    pub start: u32,
+    /// `t.z + t.n`: byte offset just past the token.
+    pub end: u32,
 }
 
 /// A recorded `#N` register-reference diagnostic (see [`Parser::register_ref`]).
@@ -488,6 +524,29 @@ impl Parser {
             trigger_body_err_temp: None,
             register_ref: None,
             nested: false,
+            rename: None,
+        }
+    }
+
+    /// `sqlite3RenameTokenMap`: in rename mode, remember that the name `s`
+    /// was created from token `idx`. A newer mapping of the same address
+    /// replaces an older one (the older string was freed). Empty names have
+    /// no address of their own and are not mapped.
+    fn rename_map(&mut self, s: &str, idx: usize) {
+        if let Some(list) = &mut self.rename
+            && !s.is_empty()
+            && let Some(t) = self.tokens.get(idx)
+        {
+            let key = s.as_ptr() as usize;
+            let tok = RenameToken {
+                key,
+                start: t.start as u32,
+                end: t.end as u32,
+            };
+            match list.iter_mut().find(|r| r.key == key) {
+                Some(r) => *r = tok,
+                None => list.push(tok),
+            }
         }
     }
 
@@ -770,9 +829,13 @@ impl Parser {
                 if is_reserved_name(&w.to_ascii_lowercase()) {
                     return Err(self.syntax_error(self.pos - 1));
                 }
+                self.rename_map(&w, self.pos - 1);
                 Ok(w)
             }
-            Some(Token::Ident(i)) => Ok(i),
+            Some(Token::Ident(i)) => {
+                self.rename_map(&i, self.pos - 1);
+                Ok(i)
+            }
             None => Err(Error::Parse("incomplete input".into())),
             _ => Err(self.syntax_error(self.pos - 1)),
         }
@@ -1797,6 +1860,13 @@ impl Parser {
     /// a string literal in a name position — its FTS5 shadow tables are stored as
     /// `CREATE TABLE 'fts_data'(…)` — so a `Str` token is taken as the name too.
     fn object_name(&mut self) -> Result<String> {
+        let name = self.object_name_token()?;
+        self.rename_map(&name, self.pos - 1);
+        Ok(name)
+    }
+
+    /// [`object_name`](Self::object_name) without the rename-mode mapping.
+    fn object_name_token(&mut self) -> Result<String> {
         match self.advance() {
             Some(Token::Word(w)) => {
                 // A reserved keyword cannot name a schema object (`CREATE TABLE
@@ -3449,6 +3519,9 @@ impl Parser {
         // before any further tokens are eaten so a bare column reference keeps
         // its exact source position for `RENAME COLUMN`.
         let name_span = self.prev_span();
+        if let Some(i) = self.pos.checked_sub(1) {
+            self.rename_map(&name, i);
+        }
         if !quoted && self.eat(&Token::LParen) {
             return self.function_call(name, name_span);
         }

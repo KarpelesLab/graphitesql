@@ -135,6 +135,7 @@
 pub mod codegen;
 pub mod opcodes;
 pub mod planner;
+pub mod rename;
 pub mod schema;
 pub mod vdbe;
 

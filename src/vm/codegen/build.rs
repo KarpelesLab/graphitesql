@@ -178,6 +178,12 @@ pub fn sqlite3_src_list_single_dml(
     alias: Option<&str>,
     hint: Option<&ast::IndexHint>,
 ) -> Result<SrcList> {
+    // ALTER TABLE's nested statements over the TEMP schema table.
+    let (name, schema) = if super::ddl::nested_temp_schema_name(p, schema, name) {
+        ("sqlite_temp_master", None)
+    } else {
+        (name, schema)
+    };
     if let Some(s) = schema
         && !s.eq_ignore_ascii_case("main")
     {

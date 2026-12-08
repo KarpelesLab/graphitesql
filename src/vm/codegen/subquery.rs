@@ -480,6 +480,11 @@ pub fn sqlite3_subquery_column_types(
 /// `sqlite3LocateTableItem` + the view branch of `selectExpander`: an
 /// ordinary table, or a view expanded into a subquery.
 fn locate_table_item(p: &mut Parse, item: &mut SrcItem) -> Result<()> {
+    // ALTER TABLE's nested statements over the TEMP schema table.
+    if super::ddl::nested_temp_schema_name(p, item.z_database.as_deref(), &item.z_name) {
+        item.z_database = None;
+        item.z_name = String::from("sqlite_temp_master");
+    }
     if let Some(db) = &item.z_database
         && !db.eq_ignore_ascii_case("main")
     {

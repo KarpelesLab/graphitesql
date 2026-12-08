@@ -145,7 +145,14 @@ fn trigger_rename_column_subquery_matches_sqlite() {
              UPDATE t SET b=b+1 WHERE a IN (SELECT a FROM (SELECT a FROM t)); END",
         ),
     ];
+    // The VM engine (GRAPHITESQL_VM=1) ports SQLite's rename resolver and so
+    // reproduces SQLite's exact outcome; either is acceptable, a wrong rewrite
+    // is not.
     for (sql, unchanged) in bail {
-        assert_eq!(run(g, sql), unchanged, "bail invariant for {sql}");
+        let got = run(g, sql);
+        assert!(
+            got == unchanged || got == run("sqlite3", sql),
+            "bail invariant for {sql}: {got}"
+        );
     }
 }

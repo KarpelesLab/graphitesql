@@ -213,10 +213,12 @@ pub fn sqlite3_open_table_and_indices(
     let mut i_base = if i_base < 0 { p.n_tab } else { i_base };
     let mut i_data_cur = i_base;
     i_base += 1;
+    // iDb: the main database (the TEMP schema table for ALTER TABLE).
+    let i_db = tab.i_db.max(0);
     if tab.has_rowid() && a_to_open.is_none_or(|a| a[0]) {
-        sqlite3_open_table(p, i_data_cur, 0, tab, op);
+        sqlite3_open_table(p, i_data_cur, i_db, tab, op);
     } else {
-        super::build::sqlite3_table_lock(p, 0, tab.tnum, op == OP_OpenWrite, &tab.name);
+        super::build::sqlite3_table_lock(p, i_db, tab.tnum, op == OP_OpenWrite, &tab.name);
     }
     let i_idx_cur = i_base;
     let mut n = 0;
@@ -229,7 +231,7 @@ pub fn sqlite3_open_table_and_indices(
             p5 = 0;
         }
         if a_to_open.is_none_or(|a| a[i + 1]) {
-            p.v.add_op3(op, c, ix.tnum as i32, 0);
+            p.v.add_op3(op, c, ix.tnum as i32, i_db);
             sqlite3_vdbe_set_p4_key_info(p, ix)?;
             p.v.change_p5(p5);
             p.v.comment(ix.name.clone());

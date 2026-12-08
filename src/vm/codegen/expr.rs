@@ -1226,7 +1226,7 @@ fn expr_code_function(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
     let n_farg = e.x_list.as_ref().map_or(0, |l| l.n_expr());
     let z_id = e.u_token.as_deref().unwrap_or("");
     let def = match sqlite3_find_function(z_id, n_farg) {
-        Some(d) if !d.x_finalize && d.func_flags & SQLITE_FUNC_INTERNAL == 0 => d,
+        Some(d) if !d.x_finalize && (d.func_flags & SQLITE_FUNC_INTERNAL == 0 || p.nested > 0) => d,
         _ => {
             let msg = format!("unknown function: {z_id}()");
             p.error_msg(msg.clone());

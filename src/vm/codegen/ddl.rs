@@ -215,6 +215,28 @@ fn check_object_name(z: &str) -> Result<()> {
     Ok(())
 }
 
+/// ALTER TABLE area: inside a nested parse, `temp.sqlite_master` /
+/// `sqlite_temp_schema` / `sqlite_temp_master` name the TEMP schema table
+/// (`sqlite3FindTable`'s schema-table aliases), which the nested parse
+/// adds to the catalog as `sqlite_temp_master` (TEMP database 1).
+pub(super) fn nested_temp_schema_name(p: &Parse, schema: Option<&str>, name: &str) -> bool {
+    let is = |z: &str, names: &[&str]| names.iter().any(|n| z.eq_ignore_ascii_case(n));
+    p.nested > 0
+        && match schema {
+            Some(s) if s.eq_ignore_ascii_case("temp") => is(
+                name,
+                &[
+                    "sqlite_master",
+                    "sqlite_schema",
+                    "sqlite_temp_master",
+                    "sqlite_temp_schema",
+                ],
+            ),
+            None => is(name, &["sqlite_temp_master", "sqlite_temp_schema"]),
+            _ => false,
+        }
+}
+
 /// Only the main database is reachable from the VM.
 pub(super) fn check_main_schema(schema: Option<&str>) -> Result<()> {
     match schema {
@@ -283,6 +305,11 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
     let save_schema = Rc::clone(&p.schema);
     let mut tables = save_schema.tables.clone();
     tables.push(Rc::new(schema_table()?));
+    // ALTER TABLE area: the TEMP schema table, `temp.sqlite_master`.
+    let mut temp_master = schema_table()?;
+    temp_master.name = String::from("sqlite_temp_master");
+    temp_master.i_db = 1;
+    tables.push(Rc::new(temp_master));
     p.schema = Rc::new(VmSchema {
         tables,
         schema_cookie: save_schema.schema_cookie,
@@ -301,6 +328,19 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
         Statement::Update(u) => super::update::sqlite3_update(p, u),
         Statement::Delete(d) => super::delete::sqlite3_delete_from(p, d),
         Statement::CreateTable(ct) => sqlite3_create_table(p, ct),
+        Statement::Select(s) => {
+            // ALTER TABLE's renameTestSchema: `pParse->colNamesSet = 1`, so
+            // the nested SELECT names no result columns (`SRT_Output`).
+            let unset = p.v.a_col_name.is_empty();
+            if unset {
+                p.v.a_col_name.push(String::new());
+            }
+            let r = super::select::sqlite3_select_stmt(p, s);
+            if unset {
+                p.v.a_col_name.clear();
+            }
+            r
+        }
         _ => Err(Error::Unsupported("vm: nested statement kind")),
     };
     p.nested -= 1;

@@ -597,7 +597,7 @@ pub fn sqlite3_update_impl(
         a_to_open.iter_mut().for_each(|x| *x = true);
     }
 
-    p.begin_write_operation(p_trigger.is_some() || has_fk != 0, 0);
+    p.begin_write_operation(p_trigger.is_some() || has_fk != 0, tab.i_db.max(0));
 
     // Allocate the required registers. regRowSet and aRegIdx[nAllIdx] share
     // a register until the two-pass algorithm needs its own.

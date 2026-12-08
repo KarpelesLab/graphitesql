@@ -207,7 +207,13 @@ impl Connection {
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
             Ok(prog) => Some(Ok(prog)),
-            Err(Error::Unsupported(_)) => None,
+            Err(Error::Unsupported(_m)) => {
+                #[cfg(feature = "std")]
+                if std::env::var_os("GRAPHITESQL_VM_TRACE").is_some() {
+                    std::eprintln!("vm: DDL not compiled: {_m}");
+                }
+                None
+            }
             Err(e) => Some(Err(e)),
         }
     }
@@ -249,6 +255,15 @@ impl Connection {
     /// inputs set from the connection. Returns the program's DDL outputs.
     fn vm_run_ddl_program(&mut self, prog: &Vdbe) -> Result<vm::vdbe::exec_ddl::DdlExec> {
         let auto_commit = !self.in_tx && self.open_savepoints == 0;
+        // The `db->flags` the ALTER TABLE functions read. graphitesql keeps
+        // `legacy_alter_table` and `writable_schema` off.
+        let rename_flags = vm::rename::RenameFlags {
+            legacy_alter: false,
+            foreign_keys: self.foreign_keys,
+            writable_schema: false,
+            dqs_dml: self.dqs_dml(),
+            dqs_ddl: self.dqs_ddl(),
+        };
         let vars: [Value; 0] = [];
         let last = &self.last_insert_rowid;
         // SQL functions and `OP_TableLock` (shared cache) reach the
@@ -277,6 +292,7 @@ impl Connection {
         };
         let mut exec = VdbeExec::new(prog);
         exec.ddl.auto_commit = auto_commit;
+        exec.ddl.rename_flags = rename_flags;
         // A recording session sees the rows the program changes through
         // the pre-update hook (`sqlite_stat1` maintenance, for instance).
         if self.session.borrow().is_some() {
@@ -489,7 +505,13 @@ impl Connection {
         match r {
             // An unported opcode branch: the statement savepoint undid the
             // program's writes, so the legacy engine runs the statement.
-            Err(Error::Unsupported(_)) => None,
+            Err(Error::Unsupported(_m)) => {
+                #[cfg(feature = "std")]
+                if std::env::var_os("GRAPHITESQL_VM_TRACE").is_some() {
+                    std::eprintln!("vm: DDL fell back at run time: {_m}");
+                }
+                None
+            }
             r => Some(r),
         }
     }

@@ -75,6 +75,14 @@ pub struct DdlExec {
     pub schema_changed: bool,
     /// `ANALYZE`: the `StatAccum` objects `stat_init` allocated.
     pub stat_accums: alloc::vec::Vec<super::exec_analyze::StatAccum>,
+    // ALTER TABLE area (added at the end).
+    /// Input: the `db->flags` bits the ALTER TABLE functions read.
+    pub rename_flags: crate::vm::rename::RenameFlags,
+    /// The in-memory schema the ALTER TABLE functions see: read from the
+    /// database at the first call and again after each `OP_ParseSchema`
+    /// (the catalog of the connection, which the program's own
+    /// `sqlite_schema` writes do not change until then).
+    pub rename_schema: Option<alloc::rc::Rc<crate::schema::Schema>>,
 }
 
 impl Default for DdlExec {
@@ -85,6 +93,8 @@ impl Default for DdlExec {
             request: None,
             schema_changed: false,
             stat_accums: alloc::vec::Vec::new(),
+            rename_flags: Default::default(),
+            rename_schema: None,
         }
     }
 }
@@ -227,6 +237,32 @@ impl VdbeExec<'_> {
     /// `OP_DropTrigger`: the catalog is re-read by the caller.
     pub(super) fn op_schema_changed(&mut self) {
         self.ddl.schema_changed = true;
+        self.ddl.rename_schema = None;
+    }
+
+    /// `case OP_Function` of the ALTER TABLE functions of alter.c
+    /// ([`crate::vm::rename`]), which read the connection's schema.
+    pub(super) fn op_rename_func(&mut self, op: &VdbeOp, env: &super::exec::VdbeEnv) -> Result<()> {
+        let P4::FuncCtx(def, n_arg) = &op.p4 else {
+            return Err(Error::Unsupported("vm: ALTER function call"));
+        };
+        let schema = match &self.ddl.rename_schema {
+            Some(s) => s.clone(),
+            None => {
+                let s = alloc::rc::Rc::new(match &env.main {
+                    super::exec::PagerRef::Read(p) => crate::schema::Schema::read(*p)?,
+                    super::exec::PagerRef::Write(w) => crate::schema::Schema::read(&**w)?,
+                });
+                self.ddl.rename_schema = Some(s.clone());
+                s
+            }
+        };
+        let args: alloc::vec::Vec<crate::value::Value> = (0..*n_arg)
+            .map(|i| self.a_mem[(op.p2 + i) as usize].to_value())
+            .collect();
+        let v = crate::vm::rename::call(&def.name, &args, &schema, self.ddl.rename_flags)?;
+        self.a_mem[op.p3 as usize].set_value(&v);
+        Ok(())
     }
 
     /// `case OP_JournalMode` with `P3 == PAGER_JOURNALMODE_QUERY` (the form

@@ -422,7 +422,7 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
             } else {
                 e.op2 = (nc.nc_flags & NC_SelfRef) as u8;
             }
-            if def.func_flags & SQLITE_FUNC_INTERNAL != 0 {
+            if def.func_flags & SQLITE_FUNC_INTERNAL != 0 && p.nested == 0 {
                 // Internal-use-only functions are invisible to name
                 // resolution outside nested parses.
                 no_such_func = 2;
