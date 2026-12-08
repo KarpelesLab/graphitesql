@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 use crate::vm::schema::SQLITE_AFF_INTEGER;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 /// `struct NameContext` (single level).
 pub struct NameContext<'a> {
@@ -422,15 +423,6 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
         let def = p_def.as_ref().expect("aggregate def");
         e.op = TK_AGG_FUNCTION;
         e.op2 = 0;
-        // Subqueries area: an aggregate inside a subquery that belongs to
-        // an outer query (`sqlite3ReferencesSrcList` == 0, `op2` > 0) is not
-        // ported (nor are aggregate arguments holding subqueries there).
-        if !p.sq.nc_stack.is_empty() {
-            let src = nc.p_src_list.as_deref();
-            if agg_refs_src_list(e, src) == 0 {
-                return Err(Error::Unsupported("vm: aggregate of an outer query"));
-            }
-        }
         if let Some(f) = e
             .y_win
             .as_deref_mut()
@@ -439,50 +431,160 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
             // sqlite3WalkExpr(pWalker, pWin->pFilter): result ignored.
             ignore_abort(resolve_expr_step(p, nc, f))?;
         }
-        nc.nc_flags |= NC_HasAgg
-            | ((def.func_flags ^ SQLITE_FUNC_ANYORDER)
-                & (SQLITE_FUNC_MINMAX | SQLITE_FUNC_ANYORDER));
+        // Find the name context the aggregate belongs to: the innermost
+        // one whose FROM clause its arguments reference (`pNC2`). `op2`
+        // counts the SELECTs between (the walker depth at which the outer
+        // query's sqlite3ExprAnalyzeAggregates meets it).
+        let n_outer = p.sq.nc_stack.len();
+        let mut level = 0;
+        loop {
+            let src = if level == 0 {
+                nc.p_src_list.as_deref()
+            } else {
+                Some(&p.sq.nc_stack[n_outer - level].src)
+            };
+            if sqlite3_references_src_list(e, src) != 0 {
+                break;
+            }
+            let nested = if level == 0 {
+                0
+            } else {
+                p.sq.nc_stack[n_outer - level].n_nested_select
+            };
+            e.op2 = e.op2.wrapping_add(1 + nested as u8);
+            if level == n_outer {
+                level += 1;
+                break;
+            }
+            level += 1;
+        }
+        if level <= n_outer {
+            let flags = NC_HasAgg
+                | ((def.func_flags ^ SQLITE_FUNC_ANYORDER)
+                    & (SQLITE_FUNC_MINMAX | SQLITE_FUNC_ANYORDER));
+            if level == 0 {
+                nc.nc_flags |= flags;
+            } else {
+                let f = &mut p.sq.nc_stack[n_outer - level];
+                e.op2 = e.op2.wrapping_add(f.n_nested_select as u8);
+                f.nc_flags |= flags;
+            }
+        }
         nc.nc_flags |= saved_allow_flags;
     }
     Ok(())
 }
 
-/// `sqlite3ReferencesSrcList` (subqueries area, conservative): 1 if the
-/// arguments of the aggregate `e` reference a column of `src`, 0 if they
-/// only reference other (outer) tables, -1 if no column at all. Arguments
-/// holding a subquery count as outer references.
-fn agg_refs_src_list(e: &Expr, src: Option<&SrcList>) -> i32 {
-    fn walk(e: &Expr, src: Option<&SrcList>, code: &mut u8) {
+/// `sqlite3ReferencesSrcList`: 1 if the arguments (and ORDER BY, FILTER)
+/// of the aggregate `e` reference a table of `src`, 0 if they reference a
+/// table that is neither in `src` nor defined in a subquery of `e` itself,
+/// -1 if they reference no table at all (or only tables of their own
+/// subqueries).
+pub fn sqlite3_references_src_list(e: &Expr, src: Option<&SrcList>) -> i32 {
+    /// `exprRefToSrcList` + `selectRefEnter` / `selectRefLeave`.
+    fn walk(e: &Expr, src: Option<&SrcList>, exclude: &mut Vec<i32>, code: &mut u8) {
         if e.op == TK_COLUMN || e.op == TK_AGG_COLUMN {
             if src.is_some_and(|s| s.a.iter().any(|it| it.i_cursor == e.i_table)) {
                 *code |= 1;
-            } else {
+            } else if !exclude.contains(&e.i_table) {
                 *code |= 2;
             }
         }
-        if e.x_select.is_some() {
-            *code |= 2;
+        if e.has(EP_TokenOnly | EP_Leaf) {
+            return;
         }
         for c in [e.p_left.as_deref(), e.p_right.as_deref()]
             .into_iter()
             .flatten()
         {
-            walk(c, src, code);
+            walk(c, src, exclude, code);
         }
         if let Some(l) = &e.x_list {
             for it in &l.a {
-                walk(&it.p_expr, src, code);
+                walk(&it.p_expr, src, exclude, code);
+            }
+        }
+        if let Some(sel) = e.x_select.as_deref() {
+            walk_select(sel, src, exclude, code);
+        }
+        if let Some(w) = e.y_win.as_deref() {
+            for l in [w.p_partition.as_ref(), w.p_order_by.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                for it in &l.a {
+                    walk(&it.p_expr, src, exclude, code);
+                }
+            }
+            for x in [
+                w.p_filter.as_deref(),
+                w.p_start.as_deref(),
+                w.p_end.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                walk(x, src, exclude, code);
             }
         }
     }
-    let mut code = 0u8;
-    if let Some(l) = &e.x_list {
-        for it in &l.a {
-            walk(&it.p_expr, src, &mut code);
+    /// `sqlite3WalkSelect` with `selectRefEnter` / `selectRefLeave`.
+    fn walk_select(sel: &Select, src: Option<&SrcList>, exclude: &mut Vec<i32>, code: &mut u8) {
+        let mut cur = Some(sel);
+        while let Some(s) = cur {
+            let n0 = exclude.len();
+            exclude.extend(s.p_src.a.iter().map(|it| it.i_cursor));
+            for it in &s.p_e_list.a {
+                walk(&it.p_expr, src, exclude, code);
+            }
+            if let Some(w) = &s.p_where {
+                walk(w, src, exclude, code);
+            }
+            for l in [s.p_group_by.as_ref(), s.p_order_by.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                for it in &l.a {
+                    walk(&it.p_expr, src, exclude, code);
+                }
+            }
+            if let Some(h) = &s.p_having {
+                walk(h, src, exclude, code);
+            }
+            if let Some((l, o)) = &s.p_limit {
+                walk(l, src, exclude, code);
+                if let Some(o) = o {
+                    walk(o, src, exclude, code);
+                }
+            }
+            for it in &s.p_src.a {
+                if let Some(on) = &it.p_on {
+                    walk(on, src, exclude, code);
+                }
+                if let Some(sub) = it.p_select.as_deref() {
+                    walk_select(sub, src, exclude, code);
+                }
+            }
+            exclude.truncate(n0);
+            cur = s.p_prior.as_deref();
         }
     }
-    if let Some(l) = e.p_left.as_deref() {
-        walk(l, src, &mut code);
+    let mut code = 0u8;
+    let mut exclude = Vec::new();
+    if let Some(l) = &e.x_list {
+        for it in &l.a {
+            walk(&it.p_expr, src, &mut exclude, &mut code);
+        }
+    }
+    if let Some(l) = e.p_left.as_deref().and_then(|o| o.x_list.as_ref()) {
+        for it in &l.a {
+            walk(&it.p_expr, src, &mut exclude, &mut code);
+        }
+    }
+    if e.has(EP_WinFunc)
+        && let Some(f) = e.y_win.as_deref().and_then(|w| w.p_filter.as_deref())
+    {
+        walk(f, src, &mut exclude, &mut code);
     }
     if code & 1 != 0 {
         1

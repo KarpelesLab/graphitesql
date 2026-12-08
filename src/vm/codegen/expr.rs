@@ -1062,7 +1062,7 @@ fn expr_code_vector(p: &mut Parse, e: &Expr, pi_freeable: &mut i32) -> Result<i3
     }
     *pi_freeable = 0;
     if e.op == TK_SELECT {
-        return Err(Error::Unsupported("vm: subqueries"));
+        return super::subquery::sqlite3_code_subselect(p, e);
     }
     let i_result = p.n_mem + 1;
     p.n_mem += n_result;
@@ -1074,30 +1074,45 @@ fn expr_code_vector(p: &mut Parse, e: &Expr, pi_freeable: &mut i32) -> Result<i3
 }
 
 /// `exprVectorRegister`: the register holding field `i_field` of the vector
-/// `v` (coding it if `v` is a `TK_VECTOR`), and the field's expression.
+/// `v` (coding it if `v` is a `TK_VECTOR`; a subquery's result starts at
+/// `reg_select`), and the field's expression. A subquery field is wrapped
+/// in a temporary `TK_SELECT_COLUMN` node: the comparison uses its
+/// affinity but not its collating sequence.
 fn expr_vector_register<'e>(
     p: &mut Parse,
     v: &'e Expr,
     i_field: usize,
+    mut reg_select: i32,
     p_reg_free: &mut i32,
-) -> Result<(i32, &'e Expr)> {
-    let op = v.op;
+) -> Result<(i32, alloc::borrow::Cow<'e, Expr>)> {
+    let mut op = v.op;
     if op == TK_REGISTER {
         if v.op2 == TK_SELECT {
-            return Err(Error::Unsupported("vm: subqueries"));
+            op = TK_SELECT;
+            reg_select = v.i_table;
+        } else {
+            return Ok((
+                v.i_table + i_field as i32,
+                alloc::borrow::Cow::Borrowed(sqlite3_vector_field_subexpr(v, i_field)),
+            ));
         }
-        return Ok((
-            v.i_table + i_field as i32,
-            sqlite3_vector_field_subexpr(v, i_field),
-        ));
     }
     if op == TK_SELECT {
-        return Err(Error::Unsupported("vm: subqueries"));
+        let sel = v.x_select.as_deref().expect("subquery");
+        let tmp = Expr {
+            op: TK_SELECT_COLUMN,
+            i_column: i_field as i16,
+            i_table: sel.p_e_list.n_expr(),
+            // sqlite3ExprAffinity(TK_SELECT_COLUMN): the field's affinity.
+            aff_expr: sqlite3_expr_affinity(&sel.p_e_list.a[i_field].p_expr),
+            ..Expr::default()
+        };
+        return Ok((reg_select + i_field as i32, alloc::borrow::Cow::Owned(tmp)));
     }
     if op == TK_VECTOR {
         let e = &v.x_list.as_ref().expect("vector list").a[i_field].p_expr;
         let r = sqlite3_expr_code_temp(p, e, p_reg_free)?;
-        return Ok((r, e));
+        return Ok((r, alloc::borrow::Cow::Borrowed(e)));
     }
     Err(Error::Unsupported("vm: vector operand"))
 }
@@ -1122,9 +1137,17 @@ fn code_vector_compare(p: &mut Parse, e: &Expr, dest: i32, op: u8, p5: u8) -> Re
         TK_NE => TK_EQ,
         o => o,
     };
-    if left.op == TK_SELECT || right.op == TK_SELECT {
-        return Err(Error::Unsupported("vm: subqueries"));
-    }
+    // exprCodeSubselect
+    let reg_left = if left.op == TK_SELECT {
+        super::subquery::sqlite3_code_subselect(p, left)?
+    } else {
+        0
+    };
+    let reg_right = if right.op == TK_SELECT {
+        super::subquery::sqlite3_code_subselect(p, right)?
+    } else {
+        0
+    };
     p.v.add_op2(OP_Integer, 1, dest);
     let mut addr_cmp = 0;
     let mut i = 0usize;
@@ -1134,10 +1157,10 @@ fn code_vector_compare(p: &mut Parse, e: &Expr, dest: i32, op: u8, p5: u8) -> Re
         if addr_cmp != 0 {
             p.v.jump_here(addr_cmp);
         }
-        let (r1, pl) = expr_vector_register(p, left, i, &mut reg_free1)?;
-        let (r2, pr) = expr_vector_register(p, right, i, &mut reg_free2)?;
+        let (r1, pl) = expr_vector_register(p, left, i, reg_left, &mut reg_free1)?;
+        let (r2, pr) = expr_vector_register(p, right, i, reg_right, &mut reg_free2)?;
         addr_cmp = p.v.current_addr();
-        code_compare(p, pl, pr, opx, r1, r2, addr_done, p5, is_commuted)?;
+        code_compare(p, &pl, &pr, opx, r1, r2, addr_done, p5, is_commuted)?;
         p.release_temp_reg(reg_free1);
         p.release_temp_reg(reg_free2);
         if (opx == TK_LT || opx == TK_GT) && (i as i32) < n_left - 1 {

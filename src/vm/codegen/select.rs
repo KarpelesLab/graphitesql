@@ -787,15 +787,403 @@ pub(crate) fn select_relink(arms: Vec<Select>) -> Select {
     cur
 }
 
+/// `VarList::mv_mode`: `sqlite3MultiValues` may not code a co-routine here
+/// (an expression subquery, parsed apart from the statement's program, or
+/// a statement whose parse-time code would land elsewhere than in SQLite):
+/// a VALUES clause that SQLite codes as one makes the statement
+/// `Unsupported`.
+pub const MV_NO_COROUTINE: u8 = 0;
+/// `VarList::mv_mode`: the co-routine method is available (the program is
+/// being parsed, as in `sqlite3RunParser`).
+pub const MV_COROUTINE: u8 = 1;
+/// `VarList::mv_mode`: always the `UNION ALL` method (`db->init.busy`: the
+/// schema's views and triggers).
+pub const MV_UNION_ALL: u8 = 2;
+
+/// The program-building state of a [`Parse`]: what the parse-time code of
+/// VALUES co-routines (`sqlite3MultiValues`) writes to.
+#[derive(Debug, Clone, Default)]
+pub struct ParseCode {
+    v: crate::vm::vdbe::Vdbe,
+    labels: crate::vm::vdbe::vdbeaux::Labels,
+    n_mem: i32,
+    a_temp_reg: Vec<i32>,
+    n_range_reg: i32,
+    i_range_reg: i32,
+    ok_const_factor: bool,
+    p_const_expr: Option<ExprList>,
+}
+
+/// Exchange the program-building state of `p` with `c`.
+fn parse_code_swap(p: &mut Parse, c: &mut ParseCode) {
+    core::mem::swap(&mut p.v, &mut c.v);
+    core::mem::swap(&mut p.labels, &mut c.labels);
+    core::mem::swap(&mut p.n_mem, &mut c.n_mem);
+    core::mem::swap(&mut p.a_temp_reg, &mut c.a_temp_reg);
+    core::mem::swap(&mut p.n_range_reg, &mut c.n_range_reg);
+    core::mem::swap(&mut p.i_range_reg, &mut c.i_range_reg);
+    core::mem::swap(&mut p.ok_const_factor, &mut c.ok_const_factor);
+    core::mem::swap(&mut p.p_const_expr, &mut c.p_const_expr);
+}
+
+/// Run the parse actions `f` of a statement: VALUES co-routines are coded
+/// into the statement's program as the parser meets them (also from the
+/// scratch parses of expression subqueries).
+pub(crate) fn sqlite3_run_parser<T>(
+    p: &mut Parse,
+    f: impl FnOnce(&mut Parse) -> Result<T>,
+) -> Result<T> {
+    let mut c = ParseCode::default();
+    parse_code_swap(p, &mut c);
+    p.vars.main_code = Some(Box::new(c));
+    let mode = core::mem::replace(&mut p.vars.mv_mode, MV_COROUTINE);
+    let r = f(p);
+    p.vars.mv_mode = mode;
+    let mut c = p.vars.main_code.take().expect("statement program");
+    parse_code_swap(p, &mut c);
+    r
+}
+
+/// Run `f` on the statement's program (see [`sqlite3_run_parser`]).
+fn with_main_code<T>(p: &mut Parse, f: impl FnOnce(&mut Parse) -> Result<T>) -> Result<T> {
+    let Some(mut c) = p.vars.main_code.take() else {
+        return Err(Error::Unsupported(
+            "vm: VALUES co-routine outside the statement's parse",
+        ));
+    };
+    parse_code_swap(p, &mut c);
+    let r = f(p);
+    parse_code_swap(p, &mut c);
+    p.vars.main_code = Some(c);
+    r
+}
+
+/// `exprNodeIsConstant` with `eCode == 6` (`sqlite3ExprListIsConstant`)
+/// on a not-yet-resolved expression; `TK_ID` `true` / `false` become
+/// `TK_TRUEFALSE` (`sqlite3ExprIdToTrueFalse`).
+fn expr_is_const6(e: &mut Expr) -> bool {
+    match e.op {
+        TK_FUNCTION => {
+            if e.has(EP_WinFunc) {
+                return false;
+            }
+            if e.has(EP_ConstFunc) {
+                return expr_children_const6(e);
+            }
+            // exprNodeIsConstantFunction
+            let n = e.x_list.as_ref().map_or(0, |l| l.n_expr());
+            if let Some(l) = e.x_list.as_mut()
+                && !l.a.iter_mut().all(|it| expr_is_const6(&mut it.p_expr))
+            {
+                return false;
+            }
+            let name = e.u_token.clone().unwrap_or_default();
+            return super::func::sqlite3_find_function(&name, n).is_some_and(|d| {
+                !d.x_finalize
+                    && d.func_flags
+                        & (super::func::SQLITE_FUNC_CONSTANT | super::func::SQLITE_FUNC_SLOCHNG)
+                        != 0
+            });
+        }
+        TK_ID => {
+            let z = e.u_token.clone().unwrap_or_default();
+            if e.p_left.is_none()
+                && !e.has(EP_DblQuoted)
+                && (z.eq_ignore_ascii_case("true") || z.eq_ignore_ascii_case("false"))
+            {
+                e.op = TK_TRUEFALSE;
+                e.flags |= if z.eq_ignore_ascii_case("true") {
+                    EP_IsTrue
+                } else {
+                    EP_IsFalse
+                };
+                return true;
+            }
+            return false;
+        }
+        TK_COLUMN | TK_AGG_FUNCTION | TK_AGG_COLUMN | TK_IF_NULL_ROW | TK_REGISTER | TK_RAISE
+        | TK_IS | TK_ISNOT => return false,
+        _ => {}
+    }
+    // sqlite3SelectWalkFail: a subquery is never constant.
+    if e.x_select.is_some() {
+        return false;
+    }
+    expr_children_const6(e)
+}
+
+/// The children of [`expr_is_const6`].
+fn expr_children_const6(e: &mut Expr) -> bool {
+    if e.has(EP_TokenOnly | EP_Leaf) {
+        return true;
+    }
+    if let Some(l) = e.p_left.as_deref_mut()
+        && !expr_is_const6(l)
+    {
+        return false;
+    }
+    if let Some(r) = e.p_right.as_deref_mut()
+        && !expr_is_const6(r)
+    {
+        return false;
+    }
+    if let Some(l) = e.x_list.as_mut() {
+        return l.a.iter_mut().all(|it| expr_is_const6(&mut it.p_expr));
+    }
+    true
+}
+
+/// `sqlite3ExprListIsConstant`.
+fn expr_list_is_constant_unresolved(list: &mut ExprList) -> bool {
+    list.a.iter_mut().all(|it| expr_is_const6(&mut it.p_expr))
+}
+
+/// `exprListIsNoAffinity`.
+fn expr_list_is_no_affinity(list: &mut ExprList) -> bool {
+    expr_list_is_constant_unresolved(list)
+        && list
+            .a
+            .iter()
+            .all(|it| sqlite3_expr_affinity(&it.p_expr) == 0)
+}
+
+/// `exprListHasCollate`.
+fn expr_list_has_collate(list: &ExprList) -> bool {
+    list.a.iter().any(|it| it.p_expr.has(EP_Collate))
+}
+
+/// `sqlite3MultiValuesEnd`: finish the co-routine of a VALUES clause coded
+/// by [`sqlite3_multi_values`], if any.
+fn sqlite3_multi_values_end(p: &mut Parse, val: &Select) -> Result<()> {
+    if let Some(item) = val.p_src.a.first()
+        && item.p_select.is_some()
+    {
+        let (reg, addr) = (item.subq_reg_return, item.subq_addr_fill_sub);
+        with_main_code(p, |p| {
+            p.end_coroutine(reg);
+            p.v.jump_here(addr - 1);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// `sqlite3Select(pParse, pLeft, &dest)` of `sqlite3MultiValues` for the
+/// first row of a VALUES co-routine (`SRT_Coroutine`, `iSdst` preset). The
+/// row is constant (condition (d)), so the select has no FROM clause and
+/// codes to its result expressions and an `OP_Yield`.
+fn code_values_first_row(
+    p: &mut Parse,
+    left: &mut Select,
+    i_sdst: i32,
+    reg_return: i32,
+) -> Result<()> {
+    // sqlite3SelectPrep: no FROM clause, no outer name context.
+    left.sel_flags |= SF_Expanded | SF_Resolved;
+    for it in &mut left.p_e_list.a {
+        let mut nc = NameContext {
+            p_src_list: None,
+            nc_flags: 0,
+        };
+        let ncs = core::mem::take(&mut p.sq.nc_stack);
+        let r = sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr);
+        p.sq.nc_stack = ncs;
+        r?;
+    }
+    // selectInnerLoop, SRT_Coroutine.
+    let n_result_col = left.p_e_list.n_expr();
+    if i_sdst + n_result_col > p.n_mem {
+        p.n_mem += n_result_col;
+    }
+    sqlite3_expr_code_expr_list(p, &left.p_e_list, i_sdst, 0, SQLITE_ECEL_DUP)?;
+    p.v.add_op1(OP_Yield, reg_return);
+    Ok(())
+}
+
+/// `sqlite3MultiValues`: add the row `row` to the VALUES clause `left`
+/// (its rows so far), either as one more `UNION ALL` arm or by coding it
+/// into the clause's co-routine (started here at the second row).
+fn sqlite3_multi_values(p: &mut Parse, mut left: Select, mut row: ExprList) -> Result<Select> {
+    let union_all = p.vars.b_has_with
+        || p.vars.mv_mode == MV_UNION_ALL
+        || !expr_list_is_constant_unresolved(&mut row)
+        || (left.p_src.a.is_empty() && !expr_list_is_no_affinity(&mut left.p_e_list))
+        || expr_list_has_collate(&row)
+        || (left.p_src.a.is_empty() && expr_list_has_collate(&left.p_e_list));
+    if union_all {
+        // The co-routine method cannot be used: UNION ALL.
+        let mut f = SF_Values | SF_MultiValue;
+        if !left.p_src.a.is_empty() {
+            sqlite3_multi_values_end(p, &left)?;
+            f = SF_Values;
+        } else if left.p_prior.is_some() {
+            f &= left.sel_flags;
+        }
+        let mut sel = Select {
+            op: TK_ALL,
+            sel_flags: f,
+            p_e_list: row,
+            ..Select::default()
+        };
+        sel.sel_id = super::subquery::next_sel_id(p);
+        left.sel_flags &= !SF_MultiValue;
+        sel.p_prior = Some(Box::new(left));
+        return Ok(sel);
+    }
+    if p.vars.mv_mode != MV_COROUTINE {
+        return Err(Error::Unsupported(
+            "vm: VALUES co-routine outside the statement's parse",
+        ));
+    }
+    with_main_code(p, |p| multi_values_coroutine(p, left, row))
+}
+
+/// The co-routine method of [`sqlite3_multi_values`].
+fn multi_values_coroutine(p: &mut Parse, mut left: Select, row: ExprList) -> Result<Select> {
+    if left.p_src.a.is_empty() {
+        // Start the co-routine and create the Select that reads it.
+        let mut ret = Select {
+            op: left.op,
+            sel_flags: SF_Values,
+            ..Select::default()
+        };
+        ret.sel_id = super::subquery::next_sel_id(p);
+        ret.p_e_list.append(Expr::leaf(TK_ASTERISK));
+        ret.p_prior = left.p_prior.take();
+        left.op = TK_SELECT;
+        let addr_fill_sub = p.v.current_addr() + 1;
+        let reg_return = p.alloc_mem();
+        p.v.add_op3(OP_InitCoroutine, reg_return, 0, addr_fill_sub);
+        // Two unused registers before the co-routine's output (for
+        // sqlite3Insert).
+        let i_sdst = p.n_mem + 3;
+        p.n_mem += 2 + left.p_e_list.n_expr();
+        left.sel_flags |= SF_MultiValue;
+        code_values_first_row(p, &mut left, i_sdst, reg_return)?;
+        ret.p_src.a.push(SrcItem {
+            via_coroutine: true,
+            i_cursor: -1,
+            values_n_row: 2,
+            p_select: Some(Box::new(left)),
+            subq_addr_fill_sub: addr_fill_sub,
+            subq_reg_return: reg_return,
+            subq_reg_result: i_sdst,
+            ..SrcItem::default()
+        });
+        left = ret;
+    } else {
+        left.p_src.a[0].values_n_row += 1;
+    }
+    let item = &left.p_src.a[0];
+    let sub = item.p_select.as_deref().expect("co-routine select");
+    if sub.p_e_list.n_expr() != row.n_expr() {
+        return Err(select_wrong_num_terms_error(p, sub.sel_flags, sub.op));
+    }
+    let (reg_result, reg_return) = (item.subq_reg_result, item.subq_reg_return);
+    sqlite3_expr_code_expr_list(p, &row, reg_result, 0, 0)?;
+    p.v.add_op1(OP_Yield, reg_return);
+    Ok(left)
+}
+
+/// The rows of the VALUES clause `s` (`values_rows > 1`): `s` itself and
+/// its first `values_rows - 1` compound arms.
+fn values_rows_of(s: &ast::Select) -> Vec<&ast::Select> {
+    let mut rows = Vec::with_capacity(s.values_rows);
+    rows.push(s);
+    rows.extend(s.compound.iter().take(s.values_rows - 1).map(|(_, r)| r));
+    rows
+}
+
+/// The parse actions of a multi-row VALUES clause: `values ::= VALUES LP
+/// nexprlist RP`, `mvalues ::= values COMMA LP nexprlist RP` (and
+/// `mvalues COMMA …`), `oneselect ::= mvalues`.
+fn values_parse(p: &mut Parse, rows: &[&ast::Select]) -> Result<Select> {
+    values_parse_with(p, rows.len(), |p, i| {
+        Ok(select_new(p, rows[i], true)?.p_e_list)
+    })
+}
+
+/// [`values_parse`] over `n` rows, `row(p, i)` running the parse actions
+/// of row `i` (`nexprlist`).
+fn values_parse_with(
+    p: &mut Parse,
+    n: usize,
+    mut row: impl FnMut(&mut Parse, usize) -> Result<ExprList>,
+) -> Result<Select> {
+    let mut left = Select {
+        op: TK_SELECT,
+        sel_flags: SF_Values,
+        p_e_list: row(p, 0)?,
+        ..Select::default()
+    };
+    left.sel_id = super::subquery::next_sel_id(p);
+    for i in 1..n {
+        let r = row(p, i)?;
+        left = sqlite3_multi_values(p, left, r)?;
+    }
+    sqlite3_multi_values_end(p, &left)?;
+    Ok(left)
+}
+
+/// The `select` of `INSERT … VALUES (…), (…), …` (`rows.len() > 1`): the
+/// VALUES co-routine (a `SELECT * FROM` it, see `sqlite3MultiValues`) or a
+/// `UNION ALL` compound. A trigger's steps were parsed with the schema
+/// (`db->init.busy`): always `UNION ALL` there.
+pub(crate) fn sqlite3_insert_values_parse(
+    p: &mut Parse,
+    rows: &[Vec<ast::Expr>],
+) -> Result<Select> {
+    let row = |p: &mut Parse, i: usize| -> Result<ExprList> {
+        let mut list = ExprList::default();
+        for e in &rows[i] {
+            let x = expr_from_ast(e, &mut p.vars)?;
+            list.a.push(ExprListItem {
+                p_expr: x,
+                e_e_name: ENAME_NAME,
+                ..ExprListItem::default()
+            });
+        }
+        Ok(list)
+    };
+    if p.trig.p_trigger_tab.is_some() {
+        let mode = core::mem::replace(&mut p.vars.mv_mode, MV_UNION_ALL);
+        let r = values_parse_with(p, rows.len(), row);
+        p.vars.mv_mode = mode;
+        r
+    } else {
+        sqlite3_run_parser(p, |p| values_parse_with(p, rows.len(), row))
+    }
+}
+
+/// The parse action of the `select` of `INSERT … SELECT` (see
+/// [`sqlite3_insert_values_parse`] for the VALUES co-routines in it).
+pub(crate) fn sqlite3_insert_select_parse(p: &mut Parse, s: &ast::Select) -> Result<Select> {
+    if p.trig.p_trigger_tab.is_some() {
+        let mode = core::mem::replace(&mut p.vars.mv_mode, MV_UNION_ALL);
+        let r = sqlite3_select_parse(p, s);
+        p.vars.mv_mode = mode;
+        r
+    } else {
+        sqlite3_run_parser(p, |p| sqlite3_select_parse(p, s))
+    }
+}
+
+/// `parserDoubleLinkSelect`: flag every arm of a compound `SF_Compound`.
+fn parser_double_link_select(sel: &mut Select) {
+    if sel.p_prior.is_some() {
+        let mut cur = Some(sel);
+        while let Some(s) = cur {
+            s.sel_flags |= SF_Compound;
+            cur = s.p_prior.as_deref_mut();
+        }
+    }
+}
+
 /// The parse actions of a (possibly compound) SELECT (`select ::= WITH
 /// wqlist selectnowith`, `oneselect`, `multiselect_op`): the `Select` tree,
 /// rightmost arm on top holding ORDER BY, LIMIT and the WITH clause.
 /// `selId`s are assigned in the order the grammar reduces each select.
 pub fn sqlite3_select_parse(p: &mut Parse, s: &ast::Select) -> Result<Select> {
-    if s.values_rows > 1 {
-        // Multi-row VALUES: the co-routine of `sqlite3MultiValues`.
-        return Err(Error::Unsupported("vm: multi-row VALUES"));
-    }
     // WITH: the CTE bodies are parsed first (subqueries area).
     let with = super::cte::with_from_ast(p, &s.ctes)?;
     let r = select_parse_body(p, s);
@@ -805,42 +1193,91 @@ pub fn sqlite3_select_parse(p: &mut Parse, s: &ast::Select) -> Result<Select> {
     Ok(sel)
 }
 
+/// One `oneselect` of a compound, as the parser met it.
+enum OneSelect<'a> {
+    /// `SELECT …` or a single-row `VALUES`.
+    Core(&'a ast::Select),
+    /// A multi-row `VALUES` clause (its rows).
+    Values(Vec<&'a ast::Select>),
+}
+
 /// `selectnowith` + ORDER BY / LIMIT of [`sqlite3_select_parse`].
 fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
     // The arms, leftmost first, with their operators.
-    let mut arms_ast: Vec<(&ast::Select, u8)> = Vec::with_capacity(1 + s.compound.len());
-    arms_ast.push((s, TK_SELECT));
-    for (op, r) in &s.compound {
-        if !r.compound.is_empty()
+    let mut arms_ast: Vec<(OneSelect, u8)> = Vec::with_capacity(1 + s.compound.len());
+    let mut rest = &s.compound[..];
+    if s.values_rows > 1 {
+        arms_ast.push((OneSelect::Values(values_rows_of(s)), TK_SELECT));
+        rest = &s.compound[(s.values_rows - 1).min(s.compound.len())..];
+    } else {
+        arms_ast.push((OneSelect::Core(s), TK_SELECT));
+    }
+    for (op, r) in rest {
+        let one = if r.values_rows > 1 && r.compound.len() == r.values_rows - 1 {
+            OneSelect::Values(values_rows_of(r))
+        } else if !r.compound.is_empty()
             || r.values_rows > 1
             || !r.order_by.is_empty()
             || !r.ctes.is_empty()
         {
             return Err(Error::Unsupported("vm: nested compound arm"));
-        }
+        } else {
+            OneSelect::Core(r)
+        };
         let tk = match op {
             ast::CompoundOp::Union => TK_UNION,
             ast::CompoundOp::UnionAll => TK_ALL,
             ast::CompoundOp::Intersect => TK_INTERSECT,
             ast::CompoundOp::Except => TK_EXCEPT,
         };
-        arms_ast.push((r, tk));
+        arms_ast.push((one, tk));
     }
-    let is_compound = arms_ast.len() > 1;
     let n = arms_ast.len();
-    // Parse actions, left to right.
-    let mut arms: Vec<Select> = Vec::with_capacity(n);
+    // Parse actions, left to right. `cur` is the compound so far.
+    let mut cur: Option<Select> = None;
     for (i, (a, op)) in arms_ast.iter().enumerate() {
-        let mut sel = select_new(p, a, a.values_rows > 0)?;
-        sel.op = *op;
-        if is_compound {
-            sel.sel_flags |= SF_Compound;
-        }
-        if i + 1 < n {
-            sel.sel_id = super::subquery::next_sel_id(p);
-        }
-        arms.push(sel);
+        let mut rhs = match a {
+            OneSelect::Core(a) => {
+                let mut sel = select_new(p, a, a.values_rows > 0)?;
+                if i + 1 < n {
+                    sel.sel_id = super::subquery::next_sel_id(p);
+                }
+                sel
+            }
+            OneSelect::Values(rows) => {
+                let mut v = values_parse(p, rows)?;
+                if i > 0 && v.p_prior.is_some() {
+                    // A compound right-hand side becomes a FROM-clause
+                    // subquery: `SELECT * FROM (rhs)`.
+                    parser_double_link_select(&mut v);
+                    let mut w = Select {
+                        op: TK_SELECT,
+                        ..Select::default()
+                    };
+                    w.p_e_list.append(Expr::leaf(TK_ASTERISK));
+                    w.p_src.a.push(SrcItem {
+                        p_select: Some(Box::new(v)),
+                        i_cursor: -1,
+                        ..SrcItem::default()
+                    });
+                    w.sel_id = super::subquery::next_sel_id(p);
+                    v = w;
+                }
+                v
+            }
+        };
+        cur = Some(match cur.take() {
+            None => rhs,
+            Some(mut lhs) => {
+                rhs.op = *op;
+                lhs.sel_flags &= !SF_MultiValue;
+                rhs.sel_flags &= !SF_MultiValue;
+                rhs.p_prior = Some(Box::new(lhs));
+                rhs
+            }
+        });
     }
+    let mut cur = cur.expect("at least one arm");
     let mut order_by: Option<ExprList> = None;
     if !s.order_by.is_empty() {
         let mut list = ExprList::default();
@@ -867,8 +1304,10 @@ fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
         None => None,
     };
     // The last oneselect is reduced after its ORDER BY and LIMIT.
-    arms[n - 1].sel_id = super::subquery::next_sel_id(p);
-    let mut cur = select_relink(arms);
+    if let (OneSelect::Core(_), _) = &arms_ast[n - 1] {
+        cur.sel_id = super::subquery::next_sel_id(p);
+    }
+    parser_double_link_select(&mut cur);
     cur.p_order_by = order_by;
     cur.p_limit = p_limit;
     Ok(cur)
@@ -1815,7 +2254,9 @@ fn sqlite3_select_body(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -
     // WHERE-clause constant propagation (tag-select-0330).
     from::sqlite3_propagate_constants(p, sel)?;
     // Subqueries area: code the FROM-clause subqueries (tag-select-0400).
-    super::subquery::check_agg_from_subqueries(sel, is_agg)?;
+    // Count()-of-VIEW optimization (tag-select-0350). `is_agg` keeps its
+    // value, as in C.
+    super::subquery::count_of_view_optimization(sel);
     super::subquery::select_code_from_subqueries(p, sel)?;
 
     let mut s_distinct = DistinctCtx {
@@ -2086,6 +2527,42 @@ fn union_with_limit_one(sel: &Select) -> bool {
     }
 }
 
+/// `multiSelectValues`: code a compound that is a multi-row VALUES clause
+/// (`SF_MultiValue`) as one `selectInnerLoop` per row, leftmost first. With
+/// a LIMIT (exactly 1: `SELECT (VALUES(1),(2))`) only the first row is
+/// coded. Returns false (`rc < 0`) for a row with window functions.
+fn multi_select_values(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -> Result<bool> {
+    let b_show_all = sel.p_limit.is_none();
+    let mut n_row = 1;
+    let mut s = Some(&*sel);
+    while let Some(x) = s {
+        if !x.p_win.is_empty() {
+            return Ok(false);
+        }
+        if x.p_prior.is_some() && b_show_all {
+            n_row += 1;
+        }
+        s = x.p_prior.as_deref();
+    }
+    let plural = if n_row == 1 { "" } else { "S" };
+    crate::vm::planner::where_::sqlite3_vdbe_explain(
+        p,
+        0,
+        format!("SCAN {n_row} CONSTANT ROW{plural}"),
+    );
+    let mut arms = select_unlink(core::mem::take(sel));
+    let mut r = Ok(());
+    for arm in arms.iter_mut() {
+        r = select_inner_loop(p, arm, -1, None, None, dest, 1, 1);
+        if r.is_err() || !b_show_all {
+            break;
+        }
+        arm.n_select_row = n_row as _;
+    }
+    *sel = select_relink(arms);
+    r.map(|()| true)
+}
+
 /// `multiSelect`: code a compound SELECT (`sel` is the rightmost arm).
 fn multi_select(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Result<()> {
     if p.explain == 2 {
@@ -2097,8 +2574,11 @@ fn multi_select(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Res
         p.v.add_op2(OP_OpenEphemeral, dest.i_sd_parm, sel.p_e_list.n_expr());
         dest.e_dest = SRT_Table;
     }
-    if sel.sel_flags & SF_MultiValue != 0 {
-        return Err(Error::Unsupported("vm: multi-row VALUES"));
+    if sel.sel_flags & SF_MultiValue != 0 && multi_select_values(p, sel, &mut dest)? {
+        p_dest.i_sdst = dest.i_sdst;
+        p_dest.n_sdst = dest.n_sdst;
+        p_dest.i_sd_parm2 = dest.i_sd_parm2;
+        return Ok(());
     }
     if sel.sel_flags & SF_Recursive != 0 && has_anchor(sel) {
         // Subqueries area: a recursive CTE.
@@ -2576,7 +3056,8 @@ fn multi_select_by_merge(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDes
 
 /// `sqlite3Select` for a top-level SELECT statement (`SRT_Output`).
 pub fn sqlite3_select_stmt(p: &mut Parse, s: &ast::Select) -> Result<()> {
-    let mut sel = sqlite3_select_prep(p, s)?;
+    let mut sel = sqlite3_run_parser(p, |p| sqlite3_select_parse(p, s))?;
+    sqlite3_select_prep_tree(p, &mut sel)?;
     let mut dest = sqlite3_select_dest_init(SRT_Output, 0);
     p.v.b_is_reader = true;
     sqlite3_select(p, &mut sel, &mut dest)

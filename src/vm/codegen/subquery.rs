@@ -61,6 +61,9 @@ pub struct NcFrame {
     pub n_ref: i32,
     /// `ncFlags`.
     pub nc_flags: u32,
+    /// `nNestedSelect`: FROM-clause subqueries being resolved with this
+    /// context as their outer context.
+    pub n_nested_select: u32,
 }
 
 /// `struct SubrtnSig`: the signature of an IN-operator RHS subroutine.
@@ -196,6 +199,9 @@ pub fn src_item_name(item: &SrcItem) -> String {
     }
     match &item.p_select {
         Some(sel) if sel.sel_flags & SF_NestedFrom != 0 => format!("(join-{})", sel.sel_id),
+        Some(sel) if sel.sel_flags & SF_MultiValue != 0 => {
+            format!("{}-ROW VALUES CLAUSE", item.values_n_row)
+        }
         Some(sel) => format!("(subquery-{})", sel.sel_id),
         None => String::new(),
     }
@@ -511,7 +517,12 @@ fn locate_table_item(p: &mut Parse, item: &mut SrcItem) -> Result<()> {
 fn parse_view_select(p: &mut Parse, view: &crate::vm::schema::VmView) -> Result<Select> {
     let saved_sel = p.vars.n_select;
     let saved_ctes = core::mem::take(&mut p.vars.cte_names);
+    // Parsed with the schema (`db->init.busy`): VALUES as UNION ALL.
+    let saved_mode = core::mem::replace(&mut p.vars.mv_mode, super::select::MV_UNION_ALL);
+    let saved_with = core::mem::replace(&mut p.vars.b_has_with, false);
     let r = sqlite3_select_parse(p, &view.select);
+    p.vars.mv_mode = saved_mode;
+    p.vars.b_has_with = saved_with;
     p.vars.cte_names = saved_ctes;
     p.vars.n_select = saved_sel;
     let sel = r?;
@@ -655,6 +666,19 @@ fn walk_expand(p: &mut Parse, e: &mut Expr) -> Result<()> {
 /// done here, as soon as each subquery is resolved, because resolved
 /// column references copy the table).
 pub fn resolve_from_subqueries(p: &mut Parse, sel: &mut Select) -> Result<()> {
+    // `if( pOuterNC ) pOuterNC->nNestedSelect++;`
+    if let Some(f) = p.sq.nc_stack.last_mut() {
+        f.n_nested_select += 1;
+    }
+    let r = resolve_from_subqueries_loop(p, sel);
+    if let Some(f) = p.sq.nc_stack.last_mut() {
+        f.n_nested_select = f.n_nested_select.saturating_sub(1);
+    }
+    r
+}
+
+/// The loop of [`resolve_from_subqueries`].
+fn resolve_from_subqueries_loop(p: &mut Parse, sel: &mut Select) -> Result<()> {
     for i in 0..sel.p_src.a.len() {
         let item = &mut sel.p_src.a[i];
         let Some(sub) = item.p_select.as_deref_mut() else {
@@ -790,6 +814,7 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
         src,
         n_ref: 0,
         nc_flags: nc.nc_flags,
+        n_nested_select: 0,
     });
     let sub = e.x_select.as_deref_mut().expect("subquery");
     let r = if sub.sel_flags & SF_Expanded == 0 {
@@ -801,6 +826,10 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
     if had_src && let Some(s) = nc.p_src_list.as_deref_mut() {
         *s = frame.src;
     }
+    // An aggregate of this (outer) context met inside the subquery
+    // (`pNC2->ncFlags |= NC_HasAgg|…` in resolveExprStep).
+    nc.nc_flags |= frame.nc_flags
+        & (super::resolve::NC_HasAgg | super::resolve::NC_MinMaxAgg | super::resolve::NC_OrderAgg);
     r?;
     if frame.n_ref != 0 {
         e.flags |= EP_VarSelect;
@@ -1042,7 +1071,7 @@ fn exists_to_join_walk(
         let mut sub = *w.x_select.take().expect("subquery");
         let mut map = alloc::vec![0i32; p.n_tab as usize + 2];
         map[0] = p.n_tab + 1;
-        renumber_cursors(p, &mut sub, &mut map);
+        renumber_cursors(p, &mut sub, &mut map, None);
         *w = Expr {
             op: TK_INTEGER,
             i_value: 1,
@@ -1080,9 +1109,9 @@ fn srclist_renumber_cursors(
     }
 }
 
-/// `renumberCursors` (`iExcept == -1`): give the FROM terms of `sel` new
+/// `renumberCursors`: give the FROM terms of `sel` (but `i_except`) new
 /// cursors and update every reference to them.
-fn renumber_cursors(p: &mut Parse, sel: &mut Select, map: &mut [i32]) {
+fn renumber_cursors(p: &mut Parse, sel: &mut Select, map: &mut [i32], i_except: Option<usize>) {
     fn map_cur(map: &[i32], c: &mut i32) {
         if *c >= 0 && *c < map[0] && map[*c as usize + 1] > 0 {
             *c = map[*c as usize + 1];
@@ -1144,7 +1173,7 @@ fn renumber_cursors(p: &mut Parse, sel: &mut Select, map: &mut [i32]) {
             x = s.p_prior.as_deref_mut();
         }
     }
-    srclist_renumber_cursors(p, map, &mut sel.p_src, None);
+    srclist_renumber_cursors(p, map, &mut sel.p_src, i_except);
     walk_s(map, sel);
 }
 
@@ -1484,14 +1513,71 @@ fn flatten_subquery(p: &mut Parse, sel: &mut Select, i_from: usize, is_agg: bool
                 return Ok(false);
             }
         }
-        // The compound-subquery flattening is not ported.
-        return Err(Error::Unsupported("vm: compound-subquery flattening"));
     }
 
-    // If we reach this point, flattening is permitted.
-    let sub_item = core::mem::take(&mut sel.p_src.a[i_from]);
-    let jointype = sub_item.jointype;
-    let mut sub = *sub_item.p_select.expect("subquery");
+    // If we reach this point, flattening is permitted. Detach the
+    // subquery (`sqlite3SubqueryDetach`); the FROM term stays (its cursor
+    // and join type) until replaced by the subquery's FROM terms.
+    let sub1 = {
+        let it = &mut sel.p_src.a[i_from];
+        it.p_tab = None;
+        it.z_name = String::new();
+        it.z_alias = None;
+        *it.p_select.take().expect("subquery")
+    };
+    let arms = super::select::select_unlink(sub1);
+    // findLeftmostExprlist: the collations of the compound's columns.
+    let c_list = arms[0].p_e_list.clone();
+    if arms.len() > 1 {
+        // The compound-subquery flattening: N-1 copies of the parent query
+        // (without ORDER BY / LIMIT) joined to its left by UNION ALL.
+        let mut map = if n_src > 1 {
+            let mut m = alloc::vec![0i32; p.n_tab as usize + 1];
+            m[0] = p.n_tab;
+            Some(m)
+        } else {
+            None
+        };
+        for _ in 1..arms.len() {
+            let order_by = sel.p_order_by.take();
+            let limit = sel.p_limit.take();
+            let prior = sel.p_prior.take();
+            let mut new = sel.clone();
+            sel.p_limit = limit;
+            sel.p_order_by = order_by;
+            sel.op = TK_ALL;
+            new.sel_id = next_sel_id(p);
+            if let Some(m) = map.as_mut() {
+                renumber_cursors(p, &mut new, m, Some(i_from));
+            }
+            new.p_prior = prior;
+            sel.p_prior = Some(Box::new(new));
+        }
+    }
+    // Move the FROM terms of each arm into its parent (the rightmost arm
+    // into `sel`, the others into the copies), substituting the arm's
+    // result expressions for references to the subquery.
+    let mut parent = Some(sel);
+    for sub in arms.into_iter().rev() {
+        let par = parent.take().expect("one parent per arm");
+        flatten_into_parent(p, par, sub, i_from, i_parent, is_outer_join, &c_list)?;
+        parent = par.p_prior.as_deref_mut();
+    }
+    Ok(true)
+}
+
+/// The per-parent loop of `flattenSubquery`: replace FROM term `i_from` of
+/// `parent` by the FROM clause of `sub` and substitute.
+fn flatten_into_parent(
+    p: &mut Parse,
+    parent: &mut Select,
+    mut sub: Select,
+    i_from: usize,
+    i_parent: i32,
+    is_outer_join: bool,
+    c_list: &ExprList,
+) -> Result<()> {
+    let jointype = parent.p_src.a[i_from].jointype;
     let sub_src = core::mem::take(&mut sub.p_src);
     let n_sub_src = sub_src.a.len();
     let i_new_parent = sub_src.a[0].i_cursor;
@@ -1504,20 +1590,20 @@ fn flatten_subquery(p: &mut Parse, sel: &mut Select, i_from: usize, is_agg: bool
         })
         .collect();
     moved[0].jointype |= jointype;
-    sel.p_src.a.splice(i_from..=i_from, moved);
+    parent.p_src.a.splice(i_from..=i_from, moved);
 
     if let Some(mut ob) = sub.p_order_by.take() {
         for it in &mut ob.a {
             it.i_order_by_col = 0;
         }
-        sel.p_order_by = Some(ob);
+        parent.p_order_by = Some(ob);
     }
     let mut p_where = sub.p_where.take();
     if is_outer_join && let Some(w) = &mut p_where {
         super::from::sqlite3_set_join_expr(w, i_new_parent, EP_OuterON);
     }
     if let Some(w) = p_where {
-        sel.p_where = Some(match sel.p_where.take() {
+        parent.p_where = Some(match parent.p_where.take() {
             Some(pw) => Expr::pexpr(TK_AND, Some(w), Some(pw)),
             None => w,
         });
@@ -1529,18 +1615,18 @@ fn flatten_subquery(p: &mut Parse, sel: &mut Select, i_from: usize, is_agg: bool
             is_outer_join,
             n_sel_depth: 0,
             p_e_list: Some(&sub.p_e_list),
-            p_c_list: Some(&sub.p_e_list),
+            p_c_list: Some(c_list),
         };
-        subst_select(p, &mut x, sel, false)?;
+        subst_select(p, &mut x, parent, false)?;
     }
-    sel.sel_flags |= sub.sel_flags & SF_Compound;
+    parent.sel_flags |= sub.sel_flags & SF_Compound;
     if let Some(l) = sub.p_limit.take() {
-        sel.p_limit = Some(l);
+        parent.p_limit = Some(l);
     }
     for i in 0..n_sub_src {
-        recompute_columns_used(sel, i + i_from);
+        recompute_columns_used(parent, i + i_from);
     }
-    Ok(true)
+    Ok(())
 }
 
 /// `compoundHasDifferentAffinities`.
@@ -2022,25 +2108,77 @@ fn code_materialize(p: &mut Parse, item: &mut SrcItem, sub: &mut Select, name: &
     Ok(())
 }
 
-/// `countOfViewOptimization` and aggregate queries over FROM-clause
-/// subqueries are not ported.
-pub fn check_agg_from_subqueries(sel: &Select, is_agg: bool) -> Result<()> {
-    // countOfViewOptimization (tag-select-0300) is not ported: refuse the
-    // `count(*)` over a single compound subquery it could rewrite.
-    if is_agg
-        && sel.p_e_list.n_expr() == 1
-        && sel.p_where.is_none()
-        && sel.p_having.is_none()
-        && sel.p_group_by.is_none()
-        && sel.p_order_by.is_none()
-        && sel.p_e_list.a[0].p_expr.op == TK_AGG_FUNCTION
-        && sel.p_src.a.len() == 1
-        && sel.p_src.a[0]
-            .p_select
-            .as_ref()
-            .is_some_and(|s| s.p_prior.is_some())
+/// `countOfViewOptimization` (tag-select-0350): rewrite
+///
+/// ```text
+/// SELECT count(*) FROM (SELECT … UNION ALL SELECT …)
+/// ```
+///
+/// as `SELECT (SELECT count(*) FROM arm1) + (SELECT count(*) FROM arm2)
+/// + …`, so each arm can use `OP_Count`. Returns whether it did.
+pub fn count_of_view_optimization(sel: &mut Select) -> bool {
+    if sel.sel_flags & SF_Aggregate == 0
+        || sel.p_e_list.n_expr() != 1
+        || sel.p_where.is_some()
+        || sel.p_having.is_some()
+        || sel.p_group_by.is_some()
+        || sel.p_order_by.is_some()
     {
-        return Err(Error::Unsupported("vm: count-of-view optimization"));
+        return false;
     }
-    Ok(())
+    let e = &sel.p_e_list.a[0].p_expr;
+    if e.op != TK_AGG_FUNCTION
+        || !e
+            .u_token
+            .as_deref()
+            .is_some_and(|z| z.eq_ignore_ascii_case("count"))
+        || e.x_list.is_some()
+        || sel.p_src.a.len() != 1
+        || e.has(EP_WinFunc)
+    {
+        return false;
+    }
+    let Some(sub) = sel.p_src.a[0].p_select.as_deref() else {
+        return false;
+    };
+    if sub.p_prior.is_none() || sub.sel_flags & SF_CopyCte != 0 {
+        return false;
+    }
+    let mut s1 = Some(sub);
+    while let Some(x) = s1 {
+        if (x.op != TK_ALL && x.p_prior.is_some())
+            || x.p_where.is_some()
+            || x.p_limit.is_some()
+            || x.sel_flags & (SF_Aggregate | SF_Distinct) != 0
+        {
+            return false;
+        }
+        s1 = x.p_prior.as_deref();
+    }
+    // It is OK to perform the transformation.
+    let p_count = core::mem::take(&mut sel.p_e_list.a[0].p_expr);
+    let sub = *sel.p_src.a[0].p_select.take().expect("subquery");
+    sel.p_src = SrcList::default();
+    let mut p_expr: Option<Expr> = None;
+    let mut cur = Some(Box::new(sub));
+    while let Some(mut s) = cur {
+        cur = s.p_prior.take();
+        s.sel_flags |= SF_Aggregate;
+        s.sel_flags &= !SF_Compound;
+        s.n_select_row = 0;
+        let mut list = ExprList::default();
+        list.append(p_count.clone());
+        s.p_e_list = list;
+        let mut term = Expr::pexpr(TK_SELECT, None, None);
+        term.x_select = Some(s);
+        term.flags |= EP_xIsSelect | EP_Subquery;
+        term.set_height_and_flags();
+        p_expr = Some(match p_expr.take() {
+            None => term,
+            Some(r) => Expr::pexpr(TK_PLUS, Some(term), Some(r)),
+        });
+    }
+    sel.p_e_list.a[0].p_expr = p_expr.expect("at least one arm");
+    sel.sel_flags &= !SF_Aggregate;
+    true
 }

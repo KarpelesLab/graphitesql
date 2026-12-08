@@ -41,7 +41,7 @@ use crate::vm::schema::*;
 use crate::vm::vdbe::*;
 use alloc::format;
 use alloc::rc::Rc;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -1078,38 +1078,6 @@ fn code_factorable_opt(p: &mut Parse, e: Option<&Expr>, target: i32) -> Result<(
     }
 }
 
-/// `sqlite3ExprListIsConstant` on a not-yet-resolved row of a multi-row
-/// `VALUES` (`exprNodeIsConstant` with `eCode == 1`). Function calls are
-/// treated as non-constant (their `SQLITE_FUNC_CONSTANT` flag is not
-/// consulted), which only makes the caller decline.
-fn expr_is_constant_unresolved(e: &Expr) -> bool {
-    match e.op {
-        TK_FUNCTION | TK_AGG_FUNCTION | TK_ID | TK_COLUMN | TK_AGG_COLUMN | TK_IF_NULL_ROW
-        | TK_REGISTER | TK_RAISE | TK_SELECT | TK_EXISTS => return false,
-        _ => {}
-    }
-    if e.has(EP_xIsSelect | EP_Subquery) {
-        return false;
-    }
-    if let Some(l) = &e.p_left
-        && !expr_is_constant_unresolved(l)
-    {
-        return false;
-    }
-    if let Some(r) = &e.p_right
-        && !expr_is_constant_unresolved(r)
-    {
-        return false;
-    }
-    if let Some(list) = &e.x_list {
-        return list
-            .a
-            .iter()
-            .all(|it| expr_is_constant_unresolved(&it.p_expr));
-    }
-    true
-}
-
 /// The co-routine of a multi-row `VALUES` clause (`sqlite3MultiValues` /
 /// `sqlite3MultiValuesEnd`), coded while the statement is parsed.
 struct MultiValues {
@@ -1119,84 +1087,6 @@ struct MultiValues {
     reg_result: i32,
     /// Number of values per row.
     n_expr: usize,
-}
-
-/// `sqlite3MultiValues` for every row after the first, then
-/// `sqlite3MultiValuesEnd`. Returns `Unsupported` where SQLite builds a
-/// `UNION ALL` compound instead of the co-routine.
-fn code_multi_values(p: &mut Parse, rows: &[Vec<ast::Expr>]) -> Result<MultiValues> {
-    let mut first: Vec<Expr> = Vec::with_capacity(rows[0].len());
-    for e in &rows[0] {
-        first.push(expr_from_ast(e, &mut p.vars)?);
-    }
-    let n_expr = first.len();
-    let mut mv: Option<MultiValues> = None;
-    let mut addr_fill_sub = 0;
-    for row in &rows[1..] {
-        let mut r: Vec<Expr> = Vec::with_capacity(row.len());
-        for e in row {
-            r.push(expr_from_ast(e, &mut p.vars)?);
-        }
-        // Conditions (c)..(e) of sqlite3MultiValues.
-        let row_const = r.iter().all(expr_is_constant_unresolved);
-        let row_coll = r.iter().any(|e| e.has(EP_Collate));
-        let first_bad = mv.is_none()
-            && (!first
-                .iter()
-                .all(|e| expr_is_constant_unresolved(e) && sqlite3_expr_affinity(e) == 0)
-                || first.iter().any(|e| e.has(EP_Collate)));
-        if !row_const || row_coll || first_bad {
-            return Err(Error::Unsupported("vm: VALUES as a UNION ALL compound"));
-        }
-        if mv.is_none() {
-            // Start the co-routine and code the first row into it
-            // (`sqlite3Select` of the first row with SRT_Coroutine).
-            addr_fill_sub = p.v.current_addr() + 1;
-            let reg_return = p.alloc_mem();
-            p.v.add_op3(OP_InitCoroutine, reg_return, 0, addr_fill_sub);
-            let i_sdst = p.n_mem + 3;
-            p.n_mem += 2 + n_expr as i32;
-            // sqlite3SelectPrep: resolve the first row (no FROM clause).
-            let mut list = ExprList::default();
-            for mut e in first.drain(..) {
-                let mut nc = NameContext {
-                    p_src_list: None,
-                    nc_flags: 0,
-                };
-                sqlite3_resolve_expr_names(p, &mut nc, &mut e)?;
-                list.append(e);
-            }
-            // selectInnerLoop with SRT_Coroutine.
-            let n_result_col = list.n_expr();
-            if i_sdst + n_result_col > p.n_mem {
-                p.n_mem += n_result_col;
-            }
-            sqlite3_expr_code_expr_list(p, &list, i_sdst, 0, SQLITE_ECEL_DUP)?;
-            p.v.add_op1(OP_Yield, reg_return);
-            mv = Some(MultiValues {
-                reg_return,
-                reg_result: i_sdst,
-                n_expr,
-            });
-        }
-        let m = mv.as_ref().expect("co-routine");
-        if r.len() != m.n_expr {
-            return Err(Error::Error(
-                "all VALUES must have the same number of terms".to_string(),
-            ));
-        }
-        let mut list = ExprList::default();
-        for e in r {
-            list.append(e);
-        }
-        sqlite3_expr_code_expr_list(p, &list, m.reg_result, 0, 0)?;
-        p.v.add_op1(OP_Yield, m.reg_return);
-    }
-    let m = mv.expect("at least two rows");
-    // sqlite3MultiValuesEnd
-    p.end_coroutine(m.reg_return);
-    p.v.jump_here(addr_fill_sub - 1);
-    Ok(m)
 }
 
 /// Where the rows of an INSERT come from, after the parse-time actions.
@@ -1214,9 +1104,6 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
     // Subqueries area: a WITH clause on the statement is pushed for the
     // whole statement (`sqlite3WithPush(pParse, pWith, 1)`).
     if let Some(w) = super::cte::with_from_ast(p, &s.ctes)? {
-        if !matches!(s.source, ast::InsertSource::Select(_)) {
-            return Err(Error::Unsupported("vm: WITH on INSERT … VALUES"));
-        }
         p.sq.with_stack.push(w);
     }
     // The parse.y actions, in source order (variable numbering follows it).
@@ -1234,7 +1121,19 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             InsertData::List(Some(v))
         }
         ast::InsertSource::Values(rows) if rows.len() > 1 => {
-            InsertData::Multi(code_multi_values(p, rows)?)
+            // Subqueries area: sqlite3MultiValues; the co-routine shape is
+            // read directly (`regFromSelect = pSubq->regResult`).
+            let sel = super::select::sqlite3_insert_values_parse(p, rows)?;
+            match sel.p_src.a.first() {
+                Some(it) if sel.p_prior.is_none() && it.via_coroutine => {
+                    InsertData::Multi(MultiValues {
+                        reg_return: it.subq_reg_return,
+                        reg_result: it.subq_reg_result,
+                        n_expr: it.p_select.as_ref().map_or(0, |s| s.p_e_list.a.len()),
+                    })
+                }
+                _ => InsertData::Select(alloc::boxed::Box::new(sel)),
+            }
         }
         ast::InsertSource::Values(_) => {
             return Err(Error::Unsupported("vm: empty VALUES"));
@@ -1245,9 +1144,9 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
                 return Err(Error::Unsupported("vm: INSERT … SELECT of VALUES"));
             }
             // Subqueries area: the parse action of the SELECT.
-            InsertData::Select(alloc::boxed::Box::new(super::select::sqlite3_select_parse(
-                p, sel,
-            )?))
+            InsertData::Select(alloc::boxed::Box::new(
+                super::select::sqlite3_insert_select_parse(p, sel)?,
+            ))
         }
     };
     let mut upserts = super::upsert::upserts_from_ast(p, &s.upsert)?;

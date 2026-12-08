@@ -346,6 +346,9 @@ pub struct SrcItem {
     pub from_exists: bool,
     /// `fg.notCte`: this item may not match a CTE.
     pub not_cte: bool,
+    /// Subqueries area (multi-row VALUES): `u1.nRow`, the number of rows
+    /// of the VALUES co-routine this term reads (`N-ROW VALUES CLAUSE`).
+    pub values_n_row: u32,
 }
 
 /// `M10d_Yes`: AS MATERIALIZED.
@@ -565,6 +568,16 @@ pub struct VarList {
     /// Names of the CTEs in scope of the select being parsed (a FROM name
     /// matching one is resolved by `selectExpander`).
     pub cte_names: Vec<String>,
+    /// Subqueries area (multi-row VALUES): `pParse->bHasWith`, a CTE name
+    /// was parsed earlier in the statement.
+    pub b_has_with: bool,
+    /// Subqueries area (multi-row VALUES): how `sqlite3MultiValues` may code
+    /// a VALUES clause here (`select::MV_*`).
+    pub mv_mode: u8,
+    /// Subqueries area (multi-row VALUES): the statement's program while
+    /// it is parsed, which VALUES co-routines are coded into (the scratch
+    /// parses of expression subqueries reach it through here).
+    pub main_code: Option<alloc::boxed::Box<super::select::ParseCode>>,
 }
 
 impl VarList {

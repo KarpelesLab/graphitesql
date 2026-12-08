@@ -306,74 +306,54 @@ fn analyze_agg_function(p: &mut Parse, ai: usize, e: &mut Expr) -> Result<()> {
     Ok(())
 }
 
-/// `analyzeAggregate` below a subquery (`walkerDepth > 0`, subqueries
-/// area): columns of the aggregate query's FROM clause (correlated
-/// references) become aggregate columns. Aggregates of an outer query
-/// inside a subquery (`op2 == walkerDepth`) are refused by name
-/// resolution, so no `TK_AGG_FUNCTION` here belongs to this `AggInfo`.
-fn analyze_subselect(p: &mut Parse, ai: usize, src: &SrcList, sel: &mut Select) -> Result<()> {
-    fn walk(p: &mut Parse, ai: usize, src: &SrcList, e: &mut Expr) -> Result<()> {
-        if matches!(e.op, TK_IF_NULL_ROW | TK_AGG_COLUMN | TK_COLUMN)
-            && src.a.iter().any(|it| it.i_cursor == e.i_table)
-        {
-            find_or_create_agg_info_column(p, ai, e)?;
-        }
-        if e.has(EP_TokenOnly | EP_Leaf) {
-            return Ok(());
-        }
-        if let Some(l) = e.p_left.as_deref_mut() {
-            walk(p, ai, src, l)?;
-        }
-        if let Some(r) = e.p_right.as_deref_mut() {
-            walk(p, ai, src, r)?;
-        }
-        if let Some(sel) = e.x_select.as_deref_mut() {
-            analyze_subselect(p, ai, src, sel)?;
-        }
-        if let Some(list) = e.x_list.as_mut() {
-            for it in &mut list.a {
-                walk(p, ai, src, &mut it.p_expr)?;
-            }
-        }
-        if e.y_win.is_some() {
-            return Err(Error::Unsupported("vm: window function in a subquery"));
-        }
-        Ok(())
-    }
+/// `analyzeAggregate` below a subquery (`walkerDepth == depth > 0`,
+/// subqueries area): columns of the aggregate query's FROM clause
+/// (correlated references) become aggregate columns, and an aggregate of
+/// this query met inside the subquery (`op2 == walkerDepth`) becomes one
+/// of its `aFunc[]`.
+fn analyze_subselect(
+    p: &mut Parse,
+    ai: usize,
+    src: &SrcList,
+    sel: &mut Select,
+    depth: u8,
+    in_agg_func: bool,
+) -> Result<()> {
+    let walk = |p: &mut Parse, e: &mut Expr| analyze_walk_depth(p, ai, src, in_agg_func, depth, e);
     let mut cur = Some(sel);
     while let Some(s) = cur {
         for it in &mut s.p_e_list.a {
-            walk(p, ai, src, &mut it.p_expr)?;
+            walk(p, &mut it.p_expr)?;
         }
         // sqlite3WalkSelectExpr order: WHERE, GROUP BY, HAVING, ORDER BY.
         if let Some(e) = s.p_where.as_mut() {
-            walk(p, ai, src, e)?;
+            walk(p, e)?;
         }
         if let Some(l) = s.p_group_by.as_mut() {
             for it in &mut l.a {
-                walk(p, ai, src, &mut it.p_expr)?;
+                walk(p, &mut it.p_expr)?;
             }
         }
         if let Some(e) = s.p_having.as_mut() {
-            walk(p, ai, src, e)?;
+            walk(p, e)?;
         }
         if let Some(l) = s.p_order_by.as_mut() {
             for it in &mut l.a {
-                walk(p, ai, src, &mut it.p_expr)?;
+                walk(p, &mut it.p_expr)?;
             }
         }
         if let Some((l, o)) = s.p_limit.as_mut() {
-            walk(p, ai, src, l)?;
+            walk(p, l)?;
             if let Some(o) = o {
-                walk(p, ai, src, o)?;
+                walk(p, o)?;
             }
         }
         for it in &mut s.p_src.a {
             if let Some(on) = it.p_on.as_mut() {
-                walk(p, ai, src, on)?;
+                walk(p, on)?;
             }
             if let Some(sub) = it.p_select.as_deref_mut() {
-                analyze_subselect(p, ai, src, sub)?;
+                analyze_subselect(p, ai, src, sub, depth + 1, in_agg_func)?;
             }
         }
         cur = s.p_prior.as_deref_mut();
@@ -389,13 +369,26 @@ fn analyze_walk(
     in_agg_func: bool,
     e: &mut Expr,
 ) -> Result<()> {
+    analyze_walk_depth(p, ai, src, in_agg_func, 0, e)
+}
+
+/// [`analyze_walk`] at walker depth `depth` (the number of SELECTs the
+/// walk has entered, `sqlite3WalkerDepthIncrease`).
+fn analyze_walk_depth(
+    p: &mut Parse,
+    ai: usize,
+    src: &SrcList,
+    in_agg_func: bool,
+    depth: u8,
+    e: &mut Expr,
+) -> Result<()> {
     match e.op {
         TK_IF_NULL_ROW | TK_AGG_COLUMN | TK_COLUMN => {
             if src.a.iter().any(|it| it.i_cursor == e.i_table) {
                 find_or_create_agg_info_column(p, ai, e)?;
             }
         }
-        TK_AGG_FUNCTION if !in_agg_func && e.op2 == 0 && e.p_agg_info == 0 => {
+        TK_AGG_FUNCTION if !in_agg_func && e.op2 == depth && e.p_agg_info == 0 => {
             return analyze_agg_function(p, ai, e);
         }
         _ => {}
@@ -403,20 +396,23 @@ fn analyze_walk(
     if e.has(EP_TokenOnly | EP_Leaf) {
         return Ok(());
     }
+    if depth > 0 && e.y_win.is_some() {
+        return Err(Error::Unsupported("vm: window function in a subquery"));
+    }
     if let Some(l) = e.p_left.as_deref_mut() {
-        analyze_walk(p, ai, src, in_agg_func, l)?;
+        analyze_walk_depth(p, ai, src, in_agg_func, depth, l)?;
     }
     if let Some(r) = e.p_right.as_deref_mut() {
-        return analyze_walk(p, ai, src, in_agg_func, r);
+        return analyze_walk_depth(p, ai, src, in_agg_func, depth, r);
     }
     if let Some(sel) = e.x_select.as_deref_mut() {
         // Subqueries area: the walker descends into the subquery
         // (walkerDepth > 0).
-        return analyze_subselect(p, ai, src, sel);
+        return analyze_subselect(p, ai, src, sel, depth + 1, in_agg_func);
     }
     if let Some(list) = e.x_list.as_mut() {
         for it in &mut list.a {
-            analyze_walk(p, ai, src, in_agg_func, &mut it.p_expr)?;
+            analyze_walk_depth(p, ai, src, in_agg_func, depth, &mut it.p_expr)?;
         }
     }
     if e.has(EP_WinFunc)
@@ -428,7 +424,7 @@ fn analyze_walk(
             .flatten()
         {
             for it in &mut l.a {
-                analyze_walk(p, ai, src, in_agg_func, &mut it.p_expr)?;
+                analyze_walk_depth(p, ai, src, in_agg_func, depth, &mut it.p_expr)?;
             }
         }
         for x in [
@@ -439,7 +435,7 @@ fn analyze_walk(
         .into_iter()
         .flatten()
         {
-            analyze_walk(p, ai, src, in_agg_func, x)?;
+            analyze_walk_depth(p, ai, src, in_agg_func, depth, x)?;
         }
     }
     Ok(())

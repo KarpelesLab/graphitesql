@@ -133,10 +133,15 @@ fn index_where_clause_might_change(
 /// `sqlite3Update` for an UPDATE statement: build the arguments and run
 /// [`sqlite3_update_impl`].
 pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
-    if !s.ctes.is_empty() || !s.row_assignments.is_empty() || s.from.is_some() {
+    if !s.row_assignments.is_empty() || s.from.is_some() {
         // `UPDATE … FROM` (updateFromSelect) and `SET (a, b) = (SELECT …)`
         // need sqlite3Select into an ephemeral table / subquery codegen.
         return Err(Error::Unsupported("vm: UPDATE clause not ported"));
+    }
+    // Subqueries area: `cmd ::= with UPDATE …` pushes the WITH clause for
+    // the whole statement (`sqlite3WithPush(pParse, C, 1)`).
+    if let Some(w) = super::cte::with_from_ast(p, &s.ctes)? {
+        p.sq.with_stack.push(w);
     }
     if !s.order_by.is_empty() || s.limit.is_some() || s.offset.is_some() {
         // A syntax error in the oracle (no SQLITE_ENABLE_UPDATE_DELETE_LIMIT).

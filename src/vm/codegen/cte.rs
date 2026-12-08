@@ -39,6 +39,8 @@ pub fn with_from_ast(p: &mut Parse, ctes: &[ast::Cte]) -> Result<Option<Rc<With>
     for c in ctes {
         p.vars.cte_names.push(c.name.clone());
     }
+    // `withnm ::= nm`: pParse->bHasWith = 1.
+    p.vars.b_has_with = true;
     let mut w = With::default();
     for c in ctes {
         // sqlite3WithAdd: "duplicate WITH table name: %s".

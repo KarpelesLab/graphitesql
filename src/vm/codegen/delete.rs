@@ -363,8 +363,10 @@ fn check_delete_table(tab: &Table) -> Result<()> {
 
 /// `sqlite3DeleteFrom`.
 pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
-    if !s.ctes.is_empty() {
-        return Err(Error::Unsupported("vm: DELETE clause not ported"));
+    // Subqueries area: `cmd ::= with DELETE FROM …` pushes the WITH clause
+    // for the whole statement (`sqlite3WithPush(pParse, C, 1)`).
+    if let Some(w) = super::cte::with_from_ast(p, &s.ctes)? {
+        p.sq.with_stack.push(w);
     }
     if !s.returning.is_empty() {
         super::returning::sqlite3_add_returning(p, &s.returning)?;
