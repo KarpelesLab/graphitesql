@@ -27,7 +27,9 @@ independently. Data flows top-to-bottom on writes and bottom-to-top on reads:
             │  sql::parser  parser  ──►  sql::ast            │  front end
             ├──────────────────────────────────────────────┤
             │  planner      query planning (join/index)      │
-            │  exec         iterator executor + VDBE          │  execution
+            │  codegen      AST  ──►  SQLite VDBE bytecode   │  compiler
+            ├──────────────────────────────────────────────┤
+            │  vdbe         SQLite's register VM + opcodes   │  execution
             │  func collate built-in functions, collations   │
             ├──────────────────────────────────────────────┤
             │  btree        table & index B-trees, cursors   │  data model
@@ -50,18 +52,37 @@ independently. Data flows top-to-bottom on writes and bottom-to-top on reads:
 | `value` / `record` | storage classes, serial types, affinity | `vdbemem.c`, `vdbeaux.c` |
 | `sql::token`       | tokenizer | `tokenize.c`, `keywordhash.h` |
 | `sql::parser`/`ast`| grammar → parse tree | `parse.y`, `expr.c`, `resolve.c` |
-| `exec`             | name resolution, execution, DDL/DML, triggers, functions, VDBE | `select.c`, `where.c`, `insert.c`, `vdbe.c` |
-| `planner` *(in `exec`)* | index selection, join order (partly cost-based) | `where.c`, `analyze.c` |
+| `vm` codegen       | parse tree → SQLite bytecode (the programs SQLite emits) | `build.c`, `select.c`, `expr.c`, `insert.c`, `update.c`, `delete.c`, `trigger.c`, `window.c`, `pragma.c` |
+| `vm` planner       | join order, index selection, query flattening | `where.c`, `wherecode.c`, `whereexpr.c`, `analyze.c` |
+| `vm` vdbe          | SQLite's register VM: opcodes, Mem, cursors, sorter | `vdbe.c`, `vdbeaux.c`, `vdbemem.c`, `vdbesort.c`, `opcodes.h` |
+| `exec` *(legacy)*  | the tree-walking executor + custom-op VM being retired | — |
 | `func` / `collate` | scalar/aggregate funcs, collations | `func.c`, `date.c`, `callback.c` |
 | `schema`           | parse `sqlite_schema`, build the catalog | `build.c`, `prepare.c` |
 | `api`              | `Connection`/`Statement` | `main.c`, `vdbeapi.c` |
 
-**Executor vs. bytecode.** The engine grew as an *operational, iterator-style*
-executor and now also has a **register VDBE** that most read queries route to
-by default (the tree-walker is the parity oracle and the fallback for shapes the
-VDBE hasn't taken over). Track B is finishing that migration — live storage
-cursors, correlated subqueries, and windows on the VDBE — plus the cost-model
-work that a bytecode planner unlocks.
+**Executor vs. bytecode — returning to the original design.** The project was
+specified from the start (2026-06-19 scaffold) as SQLite's architecture: a
+`codegen` layer compiling the AST to **SQLite's VDBE bytecode** and a `vdbe`
+register machine executing it. Phase 5 veered away from that, shipping an
+operational, iterator-style tree-walker (plus, later, a custom register VM with
+~106 graphite-specific ops) as a "pragmatic path". As of 2026-12-08 we are
+**returning to the original architecture**, now with an exact target: compile
+every statement to the same program SQLite 3.55 emits (SQLite's opcode set, its
+code generator's emission order and register allocation), so that `EXPLAIN`
+output is byte-identical to SQLite's, and execute it with a port of `vdbe.c`
+over graphitesql's btree/pager. The new engine lives in `src/vm/`; statements
+route to it as their codegen lands and passes the parity gates
+(`tests/vm_explain_parity.rs`: EXPLAIN rows vs the oracle; `tests/vm_result_parity.rs`:
+results vs `sqlite3` and integrity_check). Once every statement runs on it, the
+tree-walker and the custom-op VM in `src/exec` are deleted.
+
+Why a VDBE and not a tree-walker (the original rationale, unchanged): SQLite's
+observable semantics — evaluation order, type coercion, `NULL` handling, which
+rows a query returns and in what order, authorizer/collation/user-function call
+sequences — are defined operationally by the programs the VDBE runs; matching
+the model is the surest path to matching behavior. It separates what to compute
+(codegen/planner) from how to run it (vdbe), and makes `EXPLAIN` directly
+comparable to SQLite's.
 
 ---
 
