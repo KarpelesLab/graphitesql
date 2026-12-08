@@ -50,12 +50,15 @@ pub enum TextEncoding {
 }
 
 impl TextEncoding {
+    /// Decode the header's text-encoding field the way `sqlite3InitOne`
+    /// (prepare.c) does: only the low two bits are used, and 0 — the value a
+    /// fresh database has until its first schema write, e.g. after sqlite3's
+    /// `PRAGMA user_version=N` on an empty file — means UTF-8.
     fn from_code(code: u32) -> Result<TextEncoding> {
-        match code {
-            1 => Ok(TextEncoding::Utf8),
+        match code & 3 {
+            0 | 1 => Ok(TextEncoding::Utf8),
             2 => Ok(TextEncoding::Utf16Le),
-            3 => Ok(TextEncoding::Utf16Be),
-            other => Err(Error::Corrupt(format!("invalid text encoding {other}"))),
+            _ => Ok(TextEncoding::Utf16Be),
         }
     }
 
