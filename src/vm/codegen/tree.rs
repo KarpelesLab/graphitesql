@@ -142,6 +142,9 @@ pub struct Expr {
     pub y_tab: Option<Rc<Table>>,
     /// `y.nReg` for `TK_NULLS`.
     pub y_n_reg: i32,
+    /// `w.iJoin` (joins/planner): the right-hand cursor of the join whose
+    /// ON/USING clause this node came from (`EP_OuterON`/`EP_InnerON`).
+    pub w_i_join: i32,
 }
 
 impl Expr {
@@ -275,9 +278,37 @@ pub struct SrcItem {
     pub not_indexed: bool,
     /// `u1.zIndexedBy`.
     pub z_indexed_by: Option<String>,
-    /// `fg.jointype`.
+    /// `fg.jointype` (`JT_*`).
     pub jointype: u8,
+    /// `u4.zDatabase`: an explicit schema qualifier (`FROM main.t`).
+    pub z_database: Option<String>,
+    /// `fg.isUsing` + `u3.pUsing`: the `USING` column names.
+    pub using: Option<Vec<String>>,
+    /// `fg.isSynthUsing`: `using` was synthesized from `NATURAL`.
+    pub is_synth_using: bool,
+    /// `u3.pOn`: the `ON` expression (moved into the WHERE clause by
+    /// `sqlite3ProcessJoin`).
+    pub p_on: Option<Expr>,
+    /// `fg.isOn`.
+    pub is_on: bool,
 }
+
+/// `JT_INNER`: any kind of inner or cross join.
+pub const JT_INNER: u8 = 0x01;
+/// `JT_CROSS`: explicit use of the CROSS keyword.
+pub const JT_CROSS: u8 = 0x02;
+/// `JT_NATURAL`.
+pub const JT_NATURAL: u8 = 0x04;
+/// `JT_LEFT`: left outer join.
+pub const JT_LEFT: u8 = 0x08;
+/// `JT_RIGHT`: right outer join.
+pub const JT_RIGHT: u8 = 0x10;
+/// `JT_OUTER`: the OUTER keyword is present.
+pub const JT_OUTER: u8 = 0x20;
+/// `JT_LTORJ`: one of the LEFT operands of a RIGHT JOIN.
+pub const JT_LTORJ: u8 = 0x40;
+/// `JT_ERROR`.
+pub const JT_ERROR: u8 = 0x80;
 
 /// The `FROM` clause (`struct SrcList`).
 #[derive(Debug, Clone, Default)]

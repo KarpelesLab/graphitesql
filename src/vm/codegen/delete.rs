@@ -348,7 +348,16 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     let i_row_set = p.n_mem;
     p.v.add_op2(OP_Null, 0, i_row_set);
 
-    let w = sqlite3_where_begin(p, &src, p_where.as_ref(), wcf, i_tab_cur + 1)?;
+    let w = sqlite3_where_begin(
+        p,
+        &src,
+        p_where.as_ref(),
+        None,
+        None,
+        None,
+        wcf,
+        i_tab_cur + 1,
+    )?;
     let (e_one_pass, ai_cur_one_pass) = w.ok_one_pass();
     if e_one_pass != ONEPASS_SINGLE {
         p.multi_write();

@@ -9,6 +9,7 @@
 pub mod build;
 pub mod delete;
 pub mod expr;
+pub mod from;
 pub mod insert;
 pub mod resolve;
 pub mod select;

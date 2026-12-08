@@ -1,0 +1,686 @@
+//! The FROM clause of a SELECT (select.c / build.c): building the
+//! multi-table `SrcList` (`sqlite3SrcListAppendFromTerm`,
+//! `sqlite3SrcListShiftJoinType`), `sqlite3ProcessJoin` (NATURAL, USING and
+//! ON moved into the WHERE clause), the join part of `selectExpander`
+//! (`*` over several tables), `sqlite3SelectCheckOnClauses`, and the
+//! outer-join strength reduction of `sqlite3Select`.
+
+use super::Parse;
+use super::build::sqlite3_src_list_single;
+use super::tree::*;
+use crate::error::{Error, Result};
+use crate::sql::ast;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+/// The `JT_*` flags of one join operator (`sqlite3JoinType`).
+fn join_type(j: &ast::Join) -> u8 {
+    let mut jt = match j.kind {
+        ast::JoinKind::Inner => {
+            if j.cross {
+                JT_INNER | JT_CROSS
+            } else if j.natural {
+                0
+            } else {
+                JT_INNER
+            }
+        }
+        ast::JoinKind::Left => JT_LEFT | JT_OUTER,
+        ast::JoinKind::Right => JT_RIGHT | JT_OUTER,
+        ast::JoinKind::Full => JT_LEFT | JT_RIGHT | JT_OUTER,
+    };
+    if j.natural {
+        jt |= JT_NATURAL;
+    }
+    jt
+}
+
+/// One table term of the FROM clause (`sqlite3SrcListAppendFromTerm`).
+fn from_term(p: &mut Parse, t: &ast::TableRef) -> Result<SrcItem> {
+    if t.subquery.is_some() || t.tvf_args.is_some() {
+        return Err(Error::Unsupported(
+            "vm: subqueries / table functions in FROM",
+        ));
+    }
+    let mut l = sqlite3_src_list_single(
+        p,
+        &t.name,
+        t.schema.as_deref(),
+        t.alias.as_deref(),
+        t.index_hint.as_ref(),
+    )?;
+    let mut item = l.a.remove(0);
+    item.z_database = t.schema.clone();
+    Ok(item)
+}
+
+/// Build the `SrcList` of a FROM clause: one item per table, cursors
+/// assigned left to right, and the join types shifted onto the right-hand
+/// operand (`sqlite3SrcListShiftJoinType`). ON clauses are converted later
+/// by [`sqlite3_from_on_clauses`], so that `?` parameters are numbered in
+/// source order.
+pub fn sqlite3_src_list_from_ast(p: &mut Parse, f: &ast::FromClause) -> Result<SrcList> {
+    let mut src = SrcList::default();
+    src.a.push(from_term(p, &f.first)?);
+    for j in &f.joins {
+        let mut item = from_term(p, &j.table)?;
+        item.jointype = join_type(j);
+        if !j.using.is_empty() {
+            if j.on.is_some() {
+                let msg = "cannot have both ON and USING clauses in the same join".to_string();
+                p.error_msg(msg.clone());
+                return Err(Error::Error(msg));
+            }
+            item.using = Some(j.using.clone());
+        }
+        src.a.push(item);
+    }
+    src.a[0].jointype = 0;
+    // The NATURAL part of sqlite3ProcessJoin: synthesize the USING clause
+    // (done here so that `*` expansion sees it).
+    for i in 0..src.a.len() - 1 {
+        if src.a[i + 1].jointype & JT_NATURAL == 0 {
+            continue;
+        }
+        let j = &f.joins[i];
+        if !j.using.is_empty() || j.on.is_some() {
+            let msg = "a NATURAL join may not have an ON or USING clause".to_string();
+            p.error_msg(msg.clone());
+            return Err(Error::Error(msg));
+        }
+        let right_tab = src.a[i + 1].p_tab.clone().expect("table");
+        let mut using: Vec<String> = Vec::new();
+        for c in &right_tab.a_col {
+            if table_and_column_index(&src, 0, i, &c.name).is_some() {
+                using.push(c.name.clone());
+            }
+        }
+        if !using.is_empty() {
+            let r = &mut src.a[i + 1];
+            r.using = Some(using);
+            r.is_synth_using = true;
+        }
+    }
+    let all = src.a.iter().fold(0u8, |a, it| a | it.jointype);
+    if all & JT_RIGHT != 0 {
+        let mut i = src.a.len() - 1;
+        while i > 0 && src.a[i].jointype & JT_RIGHT == 0 {
+            i -= 1;
+        }
+        for it in &mut src.a[..i] {
+            it.jointype |= JT_LTORJ;
+        }
+    }
+    Ok(src)
+}
+
+/// Convert the ON clauses of `f` into the `pOn` of each right-hand item.
+pub fn sqlite3_from_on_clauses(
+    p: &mut Parse,
+    f: &ast::FromClause,
+    src: &mut SrcList,
+) -> Result<()> {
+    for (i, j) in f.joins.iter().enumerate() {
+        if let Some(on) = &j.on {
+            src.a[i + 1].p_on = Some(expr_from_ast(on, &mut p.vars)?);
+        }
+    }
+    Ok(())
+}
+
+/// `sqlite3ExprAnd`.
+pub fn sqlite3_expr_and(l: Option<Expr>, r: Option<Expr>) -> Option<Expr> {
+    match (l, r) {
+        (None, r) => r,
+        (l, None) => l,
+        (Some(l), Some(r)) => {
+            let f = l.flags | r.flags;
+            if f & (EP_OuterON | EP_InnerON | EP_IsFalse | EP_HasFunc) == EP_IsFalse {
+                Some(Expr::int(0))
+            } else {
+                Some(Expr::pexpr(TK_AND, Some(l), Some(r)))
+            }
+        }
+    }
+}
+
+/// `sqlite3SetJoinExpr`.
+pub fn sqlite3_set_join_expr(e: &mut Expr, i_table: i32, join_flag: u32) {
+    e.flags |= join_flag;
+    e.w_i_join = i_table;
+    if let Some(l) = &mut e.x_list {
+        for it in &mut l.a {
+            sqlite3_set_join_expr(&mut it.p_expr, i_table, join_flag);
+        }
+    }
+    if let Some(l) = e.p_left.as_deref_mut() {
+        sqlite3_set_join_expr(l, i_table, join_flag);
+    }
+    if let Some(r) = e.p_right.as_deref_mut() {
+        sqlite3_set_join_expr(r, i_table, join_flag);
+    }
+}
+
+/// `unsetJoinExpr`.
+fn unset_join_expr(e: &mut Expr, i_table: i32, nullable: bool) {
+    if i_table < 0 || (e.has(EP_OuterON) && e.w_i_join == i_table) {
+        e.flags &= !(EP_OuterON | EP_InnerON);
+        if i_table >= 0 {
+            e.flags |= EP_InnerON;
+        }
+    }
+    if e.op == TK_COLUMN && e.i_table == i_table && !nullable {
+        e.flags &= !EP_CanBeNull;
+    }
+    if e.op == TK_FUNCTION
+        && let Some(l) = &mut e.x_list
+    {
+        for it in &mut l.a {
+            unset_join_expr(&mut it.p_expr, i_table, nullable);
+        }
+    }
+    if let Some(l) = e.p_left.as_deref_mut() {
+        unset_join_expr(l, i_table, nullable);
+    }
+    if let Some(r) = e.p_right.as_deref_mut() {
+        unset_join_expr(r, i_table, nullable);
+    }
+}
+
+/// `sqlite3ColumnIndex`.
+fn column_index(item: &SrcItem, z: &str) -> Option<usize> {
+    item.p_tab.as_ref().and_then(|t| t.column_index(z))
+}
+
+/// `tableAndColumnIndex`.
+fn table_and_column_index(
+    src: &SrcList,
+    i_start: usize,
+    i_end: usize,
+    z_col: &str,
+) -> Option<(usize, usize)> {
+    (i_start..=i_end).find_map(|i| column_index(&src.a[i], z_col).map(|c| (i, c)))
+}
+
+/// `sqlite3CreateColumnExpr`.
+fn create_column_expr(src: &mut SrcList, i_src: usize, i_col: usize) -> Expr {
+    let item = &mut src.a[i_src];
+    let tab = item.p_tab.clone().expect("table");
+    let mut e = Expr::leaf(TK_COLUMN);
+    e.i_table = item.i_cursor;
+    if tab.i_pkey as i32 == i_col as i32 {
+        e.i_column = -1;
+    } else {
+        e.i_column = i_col as i16;
+        item.col_used |= 1u64 << i_col.min(63);
+    }
+    e.y_tab = Some(tab);
+    e
+}
+
+/// `sqlite3ProcessJoin`.
+pub fn sqlite3_process_join(p: &mut Parse, sel: &mut Select) -> Result<()> {
+    let n = sel.p_src.a.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    for i in 0..n - 1 {
+        let right = &sel.p_src.a[i + 1];
+        let right_tab = right.p_tab.clone().expect("table");
+        let join_flag = if right.jointype & JT_OUTER != 0 {
+            EP_OuterON
+        } else {
+            EP_InnerON
+        };
+        if let Some(using) = sel.p_src.a[i + 1].using.clone() {
+            for z_name in &using {
+                let i_right_col = right_tab.column_index(z_name);
+                let left = table_and_column_index(&sel.p_src, 0, i, z_name);
+                let (Some(i_right_col), Some((i_left, i_left_col))) = (i_right_col, left) else {
+                    let msg = format!(
+                        "cannot join using column {z_name} - column not present in both tables"
+                    );
+                    p.error_msg(msg.clone());
+                    return Err(Error::Error(msg));
+                };
+                let mut e1 = create_column_expr(&mut sel.p_src, i_left, i_left_col);
+                if sel.p_src.a[0].jointype & JT_LTORJ != 0 {
+                    return Err(Error::Unsupported("vm: USING with RIGHT / FULL JOIN"));
+                } else if sel.p_src.a[i + 1].jointype & JT_LEFT != 0 {
+                    e1.flags |= EP_CanBeNull;
+                }
+                let e2 = create_column_expr(&mut sel.p_src, i + 1, i_right_col);
+                let i_join = e2.i_table;
+                let mut eq = Expr::pexpr(TK_EQ, Some(e1), Some(e2));
+                eq.flags |= join_flag;
+                eq.w_i_join = i_join;
+                sel.p_where = sqlite3_expr_and(sel.p_where.take(), Some(eq));
+            }
+        } else if let Some(mut on) = sel.p_src.a[i + 1].p_on.take() {
+            let cur = sel.p_src.a[i + 1].i_cursor;
+            sqlite3_set_join_expr(&mut on, cur, join_flag);
+            sel.p_where = sqlite3_expr_and(sel.p_where.take(), Some(on));
+            sel.p_src.a[i + 1].is_on = true;
+        }
+    }
+    Ok(())
+}
+
+/// The `*` / `TABLE.*` expansion of `selectExpander` for a FROM clause
+/// with several tables: qualified `TABLE.COLUMN` references, omitting the
+/// right-hand USING columns of an unqualified `*`.
+pub fn select_expand_join_star(
+    src: &SrcList,
+    z_t_name: Option<&str>,
+    out: &mut ExprList,
+) -> Result<()> {
+    let mut table_seen = false;
+    for (i, item) in src.a.iter().enumerate() {
+        let tab = item.p_tab.as_ref().expect("table");
+        let z_tab_name = item.z_alias.clone().unwrap_or_else(|| tab.name.clone());
+        if let Some(t) = z_t_name
+            && !t.eq_ignore_ascii_case(&z_tab_name)
+        {
+            continue;
+        }
+        if item.jointype & JT_LTORJ != 0 {
+            return Err(Error::Unsupported("vm: * with RIGHT / FULL JOIN"));
+        }
+        for c in &tab.a_col {
+            table_seen = true;
+            if i > 0
+                && z_t_name.is_none()
+                && item
+                    .using
+                    .as_ref()
+                    .is_some_and(|u| u.iter().any(|n| n.eq_ignore_ascii_case(&c.name)))
+            {
+                continue;
+            }
+            let mut r = Expr::leaf(TK_ID);
+            r.u_token = Some(c.name.clone());
+            let mut q = Expr::leaf(TK_ID);
+            q.u_token = Some(z_tab_name.clone());
+            r.p_left = Some(alloc::boxed::Box::new(q));
+            r.flags &= !EP_Leaf;
+            out.a.push(ExprListItem {
+                p_expr: r,
+                z_e_name: Some(c.name.clone()),
+                e_e_name: ENAME_NAME,
+                ..ExprListItem::default()
+            });
+        }
+    }
+    if !table_seen {
+        let msg = match z_t_name {
+            Some(t) => format!("no such table: {t}"),
+            None => "no tables specified".to_string(),
+        };
+        return Err(Error::Error(msg));
+    }
+    Ok(())
+}
+
+/// `selectCheckOnClausesExpr` over the WHERE clause (one FROM level).
+fn check_on_expr(src: &SrcList, e: &Expr, i_join: i32) -> bool {
+    let mut i_join = i_join;
+    let has_right_join = src.a[0].jointype & JT_LTORJ != 0;
+    if (e.has(EP_OuterON) || (e.has(EP_InnerON) && has_right_join)) && i_join < 0 {
+        i_join = e.w_i_join;
+    }
+    if e.op == TK_COLUMN
+        && i_join >= 0
+        && let Some(ii) = src.a.iter().position(|it| it.i_cursor == e.i_table)
+        && src.a[..ii].iter().any(|it| it.i_cursor == i_join)
+    {
+        return false;
+    }
+    e.p_left
+        .as_deref()
+        .is_none_or(|l| check_on_expr(src, l, i_join))
+        && e.p_right
+            .as_deref()
+            .is_none_or(|r| check_on_expr(src, r, i_join))
+        && e.x_list
+            .as_ref()
+            .is_none_or(|l| l.a.iter().all(|it| check_on_expr(src, &it.p_expr, i_join)))
+}
+
+/// `sqlite3SelectCheckOnClauses`.
+pub fn sqlite3_select_check_on_clauses(p: &mut Parse, sel: &Select) -> Result<()> {
+    if sel.p_src.a.len() < 2 || !sel.p_src.a.iter().any(|it| it.is_on) {
+        return Ok(());
+    }
+    if let Some(w) = &sel.p_where
+        && !check_on_expr(&sel.p_src, w, -1)
+    {
+        let msg = "ON clause references tables to its right".to_string();
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    Ok(())
+}
+
+/// The walker of `sqlite3ExprImpliesNonNullRow`; returns true to abort.
+fn implies_not_null_row(e: &Expr, i_cur: i32, is_rj: bool, ecode: &mut bool) -> bool {
+    if e.has(EP_OuterON) {
+        return false;
+    }
+    if e.has(EP_InnerON) && is_rj {
+        return false;
+    }
+    match e.op {
+        TK_ISNOT | TK_ISNULL | TK_NOTNULL | TK_IS | TK_VECTOR | TK_FUNCTION | TK_TRUTH
+        | TK_CASE => {
+            return false;
+        }
+        TK_COLUMN => {
+            if e.i_table == i_cur {
+                *ecode = true;
+                return true;
+            }
+            return false;
+        }
+        TK_OR | TK_AND => {
+            both_imply(
+                e.p_left.as_deref(),
+                e.p_right.as_deref(),
+                i_cur,
+                is_rj,
+                ecode,
+            );
+            return false;
+        }
+        TK_IN => {
+            if e.x_list.as_ref().is_some_and(|l| !l.a.is_empty())
+                && let Some(l) = &e.p_left
+            {
+                walk(l, i_cur, is_rj, ecode);
+            }
+            return false;
+        }
+        TK_BETWEEN => {
+            if let Some(l) = &e.p_left {
+                walk(l, i_cur, is_rj, ecode);
+            }
+            let list = e.x_list.as_ref().expect("BETWEEN operands");
+            both_imply(
+                Some(&list.a[0].p_expr),
+                Some(&list.a[1].p_expr),
+                i_cur,
+                is_rj,
+                ecode,
+            );
+            return false;
+        }
+        _ => {}
+    }
+    // WRC_Continue: walk the children.
+    if let Some(l) = &e.p_left
+        && walk(l, i_cur, is_rj, ecode)
+    {
+        return true;
+    }
+    if let Some(r) = &e.p_right
+        && walk(r, i_cur, is_rj, ecode)
+    {
+        return true;
+    }
+    if let Some(list) = &e.x_list {
+        for it in &list.a {
+            if walk(&it.p_expr, i_cur, is_rj, ecode) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn walk(e: &Expr, i_cur: i32, is_rj: bool, ecode: &mut bool) -> bool {
+    implies_not_null_row(e, i_cur, is_rj, ecode) || *ecode
+}
+
+/// `bothImplyNotNullRow`.
+fn both_imply(e1: Option<&Expr>, e2: Option<&Expr>, i_cur: i32, is_rj: bool, ecode: &mut bool) {
+    if !*ecode {
+        if let Some(e1) = e1 {
+            walk(e1, i_cur, is_rj, ecode);
+        }
+        if *ecode {
+            *ecode = false;
+            if let Some(e2) = e2 {
+                walk(e2, i_cur, is_rj, ecode);
+            }
+        }
+    }
+}
+
+/// `sqlite3ExprImpliesNonNullRow`.
+pub fn sqlite3_expr_implies_non_null_row(e: Option<&Expr>, i_tab: i32, is_rj: bool) -> bool {
+    let Some(mut e) = e.map(super::expr::sqlite3_expr_skip_collate_and_likely) else {
+        return false;
+    };
+    if e.op == TK_NOTNULL {
+        e = e.left();
+    } else {
+        while e.op == TK_AND {
+            if sqlite3_expr_implies_non_null_row(e.p_left.as_deref(), i_tab, is_rj) {
+                return true;
+            }
+            e = e.right();
+        }
+    }
+    let mut ecode = false;
+    walk(e, i_tab, is_rj, &mut ecode);
+    ecode
+}
+
+/// The outer-join strength reduction of `sqlite3Select`: a LEFT JOIN whose
+/// right table the WHERE clause requires to be non-NULL becomes an inner
+/// join.
+pub fn sqlite3_simplify_outer_joins(sel: &mut Select) -> Result<()> {
+    for i in 0..sel.p_src.a.len() {
+        let item = &sel.p_src.a[i];
+        if item.jointype & (JT_LEFT | JT_LTORJ) != 0
+            && sqlite3_expr_implies_non_null_row(
+                sel.p_where.as_ref(),
+                item.i_cursor,
+                item.jointype & JT_LTORJ != 0,
+            )
+        {
+            if item.jointype & JT_LTORJ != 0 || item.jointype & JT_RIGHT != 0 {
+                return Err(Error::Unsupported("vm: RIGHT / FULL JOIN"));
+            }
+            let cur = item.i_cursor;
+            sel.p_src.a[i].jointype &= !(JT_LEFT | JT_OUTER);
+            if let Some(w) = &mut sel.p_where {
+                unset_join_expr(w, cur, false);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `struct WhereConst` of the constant-propagation optimization.
+struct WhereConst {
+    /// `mExcludeOn`.
+    m_exclude_on: u32,
+    /// `bHasAffBlob`.
+    b_has_aff_blob: bool,
+    /// `nChng`.
+    n_chng: usize,
+    /// `apExpr[]`: the COLUMN node (identity, cursor, column, affinity) and
+    /// its VALUE.
+    a: Vec<(*const Expr, i32, i16, u8, Expr)>,
+}
+
+/// `constInsert`.
+fn const_insert(p: &Parse, c: &mut WhereConst, col: &Expr, val: &Expr, e: &Expr) -> Result<()> {
+    if col.has(EP_FixedCol) {
+        return Ok(());
+    }
+    if super::expr::sqlite3_expr_affinity(val) != 0 {
+        return Ok(());
+    }
+    let coll = super::expr::sqlite3_expr_compare_coll_seq(p, e)?;
+    if coll.is_some_and(|c| !c.name.eq_ignore_ascii_case("BINARY")) {
+        return Ok(());
+    }
+    if has_function(val) {
+        // sqlite3ExprCanReturnSubtype is not ported.
+        return Err(Error::Unsupported("vm: constant propagation of a function"));
+    }
+    if c.a
+        .iter()
+        .any(|x| x.1 == col.i_table && x.2 == col.i_column)
+    {
+        return Ok(());
+    }
+    let aff = super::expr::sqlite3_expr_affinity(col);
+    if aff <= crate::vm::schema::SQLITE_AFF_BLOB {
+        c.b_has_aff_blob = true;
+    }
+    c.a.push((
+        col as *const Expr,
+        col.i_table,
+        col.i_column,
+        aff,
+        val.clone(),
+    ));
+    Ok(())
+}
+
+/// Whether `e` calls a function anywhere.
+fn has_function(e: &Expr) -> bool {
+    e.op == TK_FUNCTION
+        || e.p_left.as_deref().is_some_and(has_function)
+        || e.p_right.as_deref().is_some_and(has_function)
+        || e.x_list
+            .as_ref()
+            .is_some_and(|l| l.a.iter().any(|it| has_function(&it.p_expr)))
+}
+
+/// `findConstInWhere`.
+fn find_const_in_where(p: &Parse, c: &mut WhereConst, e: &Expr) -> Result<()> {
+    if e.has(c.m_exclude_on) {
+        return Ok(());
+    }
+    if e.op == TK_AND {
+        find_const_in_where(p, c, e.right())?;
+        return find_const_in_where(p, c, e.left());
+    }
+    if e.op != TK_EQ {
+        return Ok(());
+    }
+    let (l, r) = (e.left(), e.right());
+    if r.op == TK_COLUMN && super::expr::sqlite3_expr_is_constant(l) {
+        const_insert(p, c, r, l, e)?;
+    }
+    if l.op == TK_COLUMN && super::expr::sqlite3_expr_is_constant(r) {
+        const_insert(p, c, l, r, e)?;
+    }
+    Ok(())
+}
+
+/// `propagateConstantExprRewriteOne`: true for `WRC_Prune`.
+fn propagate_rewrite_one(c: &mut WhereConst, e: &mut Expr, ignore_aff_blob: bool) -> bool {
+    if e.op != TK_COLUMN {
+        return false;
+    }
+    if e.has(EP_FixedCol | c.m_exclude_on) {
+        return false;
+    }
+    for x in &c.a {
+        if core::ptr::eq(x.0, e) || x.1 != e.i_table || x.2 != e.i_column {
+            continue;
+        }
+        if ignore_aff_blob && x.3 <= crate::vm::schema::SQLITE_AFF_BLOB {
+            break;
+        }
+        c.n_chng += 1;
+        e.flags &= !EP_Leaf;
+        e.flags |= EP_FixedCol;
+        e.p_left = Some(alloc::boxed::Box::new(x.4.clone()));
+        break;
+    }
+    true
+}
+
+/// The walk of `propagateConstantExprRewrite`.
+fn propagate_rewrite(c: &mut WhereConst, e: &mut Expr) {
+    if c.b_has_aff_blob && ((TK_EQ..=TK_GE).contains(&e.op) || e.op == TK_IS) {
+        let ra = e
+            .p_right
+            .as_deref()
+            .map_or(0, super::expr::sqlite3_expr_affinity);
+        let la = e
+            .p_left
+            .as_deref()
+            .map_or(0, super::expr::sqlite3_expr_affinity);
+        if ra != crate::vm::schema::SQLITE_AFF_TEXT
+            && let Some(l) = e.p_left.as_deref_mut()
+        {
+            propagate_rewrite_one(c, l, false);
+        }
+        if la != crate::vm::schema::SQLITE_AFF_TEXT
+            && let Some(r) = e.p_right.as_deref_mut()
+        {
+            propagate_rewrite_one(c, r, false);
+        }
+    }
+    let ign = c.b_has_aff_blob;
+    if propagate_rewrite_one(c, e, ign) {
+        return;
+    }
+    if e.x_select.is_some() {
+        return;
+    }
+    if let Some(l) = e.p_left.as_deref_mut() {
+        propagate_rewrite(c, l);
+    }
+    if let Some(r) = e.p_right.as_deref_mut() {
+        propagate_rewrite(c, r);
+    }
+    if let Some(list) = &mut e.x_list {
+        for it in &mut list.a {
+            propagate_rewrite(c, &mut it.p_expr);
+        }
+    }
+}
+
+/// `propagateConstants` (called by `sqlite3Select` when the WHERE clause
+/// is an AND): substitute `col = constant` into the other uses of `col`.
+pub fn sqlite3_propagate_constants(p: &mut Parse, sel: &mut Select) -> Result<usize> {
+    if sel.p_where.as_ref().is_none_or(|w| w.op != TK_AND) {
+        return Ok(0);
+    }
+    let mut n_chng = 0;
+    loop {
+        let mut c = WhereConst {
+            m_exclude_on: if sel
+                .p_src
+                .a
+                .first()
+                .is_some_and(|it| it.jointype & JT_LTORJ != 0)
+            {
+                EP_InnerON | EP_OuterON
+            } else {
+                EP_OuterON
+            },
+            b_has_aff_blob: false,
+            n_chng: 0,
+            a: Vec::new(),
+        };
+        let w = sel.p_where.as_mut().expect("WHERE");
+        find_const_in_where(p, &mut c, w)?;
+        if !c.a.is_empty() {
+            propagate_rewrite(&mut c, w);
+            n_chng += c.n_chng;
+        }
+        if c.n_chng == 0 {
+            break;
+        }
+    }
+    Ok(n_chng)
+}

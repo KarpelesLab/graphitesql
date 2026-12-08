@@ -2,8 +2,8 @@
 //! single-source path of `sqlite3Select`.
 
 use super::Parse;
-use super::build::sqlite3_src_list_single;
 use super::expr::*;
+use super::from;
 use super::resolve::{NameContext, sqlite3_resolve_expr_names};
 use super::tree::*;
 use crate::error::{Error, Result};
@@ -56,9 +56,13 @@ fn check_supported(s: &ast::Select) -> Result<()> {
         return Err(Error::Unsupported("vm: SELECT shape not ported"));
     }
     if let Some(f) = &s.from
-        && (!f.joins.is_empty() || f.first.subquery.is_some() || f.first.tvf_args.is_some())
+        && (f.first.subquery.is_some()
+            || f.first.tvf_args.is_some()
+            || f.joins
+                .iter()
+                .any(|j| j.table.subquery.is_some() || j.table.tvf_args.is_some()))
     {
-        return Err(Error::Unsupported("vm: joins / subqueries in FROM"));
+        return Err(Error::Unsupported("vm: subqueries in FROM"));
     }
     Ok(())
 }
@@ -69,18 +73,21 @@ fn select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
     check_supported(s)?;
     let mut sel = Select::default();
     if let Some(f) = &s.from {
-        let t = &f.first;
-        sel.p_src = sqlite3_src_list_single(
-            p,
-            &t.name,
-            t.schema.as_deref(),
-            t.alias.as_deref(),
-            t.index_hint.as_ref(),
-        )?;
+        // The FROM clause and its joins (planner/joins area: from.rs).
+        sel.p_src = from::sqlite3_src_list_from_ast(p, f)?;
     }
     // selectExpander
     for rc in &s.columns {
         match rc {
+            ast::ResultColumn::Wildcard | ast::ResultColumn::TableWildcard(_)
+                if sel.p_src.a.len() > 1 =>
+            {
+                let q = match rc {
+                    ast::ResultColumn::TableWildcard(q) => Some(q.as_str()),
+                    _ => None,
+                };
+                from::select_expand_join_star(&sel.p_src, q, &mut sel.p_e_list)?;
+            }
             ast::ResultColumn::Wildcard | ast::ResultColumn::TableWildcard(_) => {
                 if let ast::ResultColumn::TableWildcard(q) = rc {
                     let ok = sel.p_src.a.first().is_some_and(|it| {
@@ -126,9 +133,13 @@ fn select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
             }
         }
     }
+    if let Some(f) = &s.from {
+        from::sqlite3_from_on_clauses(p, f, &mut sel.p_src)?;
+    }
     if let Some(w) = &s.where_clause {
         sel.p_where = Some(expr_from_ast(w, &mut p.vars)?);
     }
+    from::sqlite3_process_join(p, &mut sel)?;
     // sqlite3ResolveSelectNames
     let mut src = core::mem::take(&mut sel.p_src);
     {
@@ -140,10 +151,14 @@ fn select_prep(p: &mut Parse, s: &ast::Select) -> Result<Select> {
             sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)?;
         }
         if let Some(w) = &mut sel.p_where {
+            nc.nc_flags |= super::resolve::NC_Where;
             sqlite3_resolve_expr_names(p, &mut nc, w)?;
         }
     }
     sel.p_src = src;
+    from::sqlite3_select_check_on_clauses(p, &sel)?;
+    from::sqlite3_simplify_outer_joins(&mut sel)?;
+    from::sqlite3_propagate_constants(p, &mut sel)?;
     for it in &sel.p_e_list.a {
         if it.p_expr.has(EP_HasFunc | EP_Subquery) {
             return Err(Error::Unsupported("vm: functions / subqueries"));
@@ -220,7 +235,16 @@ pub fn sqlite3_select_stmt(p: &mut Parse, s: &ast::Select) -> Result<()> {
     let mut dest = sqlite3_select_dest_init(SRT_Output, 0);
     p.v.b_is_reader = true;
     let i_end = p.make_label();
-    let w = sqlite3_where_begin(p, &sel.p_src, sel.p_where.as_ref(), 0, 0)?;
+    let w = sqlite3_where_begin(
+        p,
+        &sel.p_src,
+        sel.p_where.as_ref(),
+        None,
+        Some(&sel.p_e_list),
+        Some(&sel),
+        0,
+        0,
+    )?;
     let i_cont = w.continue_label();
     select_inner_loop(p, &sel, &mut dest, i_cont)?;
     sqlite3_where_end(p, w)?;

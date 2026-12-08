@@ -300,7 +300,16 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
     if !chng_key && !b_replace && !p_where.as_ref().is_some_and(|w| w.has(EP_Subquery)) {
         flags |= WHERE_ONEPASS_MULTIROW;
     }
-    let w = sqlite3_where_begin(p, &src, p_where.as_ref(), flags, i_idx_cur)?;
+    let w = sqlite3_where_begin(
+        p,
+        &src,
+        p_where.as_ref(),
+        None,
+        None,
+        None,
+        flags,
+        i_idx_cur,
+    )?;
     // A one-pass strategy that might update more than one row may not be
     // used if any column of the index used for the scan is being updated.
     let (mut e_one_pass, ai_cur_one_pass) = w.ok_one_pass();

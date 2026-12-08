@@ -20,6 +20,9 @@ pub struct NameContext<'a> {
     pub nc_flags: u32,
 }
 
+/// `NC_Where`: resolving the WHERE clause of a SELECT.
+pub const NC_Where: u32 = 0x100000;
+
 /// `lookupName`: resolve the `TK_ID` node `e` (with an optional table
 /// qualifier in `p_left`).
 fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> {
@@ -41,20 +44,38 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
             }
             if let Some(j) = tab.column_index(&z_col) {
                 if cnt > 0 {
-                    // Two tables with the same column: ambiguous.
-                    cnt += 1;
-                    continue;
+                    // USING columns of a join (planner/joins area).
+                    let in_using = item
+                        .using
+                        .as_ref()
+                        .is_some_and(|u| u.iter().any(|n| n.eq_ignore_ascii_case(&z_col)));
+                    if !in_using {
+                        // Two tables with the same column: ambiguous.
+                    } else if item.jointype & JT_RIGHT == 0 {
+                        // An INNER or LEFT JOIN: use the left-most table.
+                        continue;
+                    } else if item.jointype & JT_LEFT == 0 {
+                        // A RIGHT JOIN: use the right-most table.
+                        cnt = 0;
+                    } else {
+                        return Err(Error::Unsupported("vm: FULL JOIN USING column"));
+                    }
                 }
                 cnt += 1;
                 p_match = Some(idx);
                 e.i_column = if j as i16 == tab.i_pkey { -1 } else { j as i16 };
-                e.y_tab = Some(tab.clone());
-                e.i_table = item.i_cursor;
-            } else if cnt == 0 && tab.has_rowid() {
+            }
+            if cnt == 0 && tab.has_rowid() {
                 cnt_tab += 1;
                 p_match = Some(idx);
-                e.y_tab = Some(tab.clone());
-                e.i_table = item.i_cursor;
+            }
+        }
+        if let Some(m) = p_match {
+            let item = &src.a[m];
+            e.i_table = item.i_cursor;
+            e.y_tab = item.p_tab.clone();
+            if item.jointype & (JT_LEFT | JT_LTORJ) != 0 {
+                e.flags |= EP_CanBeNull;
             }
         }
         // Perhaps the name is a reference to the ROWID.
@@ -135,6 +156,24 @@ pub fn sqlite3_resolve_expr_names(p: &mut Parse, nc: &mut NameContext, e: &mut E
             }
         }
         TK_SELECT => return Err(Error::Unsupported("vm: subqueries")),
+        TK_NOTNULL | TK_ISNULL => {
+            // NOT NULL strength reduction (WHERE clause of a SELECT).
+            if let Some(l) = e.p_left.as_deref_mut() {
+                sqlite3_resolve_expr_names(p, nc, l)?;
+            }
+            if e.p_left
+                .as_deref()
+                .is_some_and(super::expr::sqlite3_expr_can_be_null)
+                || nc.nc_flags & NC_Where == 0
+            {
+                return Ok(());
+            }
+            e.i_value = i64::from(e.op == TK_NOTNULL);
+            e.flags |= EP_IntValue;
+            e.op = TK_INTEGER;
+            e.p_left = None;
+            return Ok(());
+        }
         _ => {}
     }
     if let Some(l) = e.p_left.as_deref_mut() {
