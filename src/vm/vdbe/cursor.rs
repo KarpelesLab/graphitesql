@@ -62,6 +62,17 @@ pub struct BtCursor {
     n_key: i64,
     /// `pKey`: saved index key (`None` when nothing is saved).
     p_key: Option<Vec<u8>>,
+    /// The pages below the root that `moveToRoot` last released, by depth
+    /// (`spare[d - 1]` was at depth `d`), so that a following descent
+    /// through the same interior pages reuses them instead of fetching
+    /// them from the pager again. Only kept with
+    /// [`reuse_pages`](Self::reuse_pages).
+    spare: Vec<BtreePage>,
+    /// Whether nothing can modify the b-tree while the cursor is open
+    /// (a read-only statement), so released page snapshots stay current
+    /// and may be reused. Anything that saves the cursor position (a write
+    /// elsewhere) drops them.
+    pub reuse_pages: bool,
 }
 
 impl BtCursor {
@@ -76,7 +87,30 @@ impl BtCursor {
             stack: Vec::new(),
             n_key: 0,
             p_key: None,
+            spare: Vec::new(),
+            reuse_pages: false,
         }
+    }
+
+    /// [`new`](Self::new) reusing `self`'s page-stack allocation
+    /// (a cursor slot recycled across executions of a statement).
+    pub fn recycle(&mut self, root: u32, key_info: Option<Rc<KeyInfo>>) {
+        let mut stack = core::mem::take(&mut self.stack);
+        stack.clear();
+        let mut spare = core::mem::take(&mut self.spare);
+        spare.clear();
+        *self = BtCursor {
+            root,
+            key_info,
+            e_state: CURSOR_INVALID,
+            skip_next: 0,
+            at_last: false,
+            stack,
+            n_key: 0,
+            p_key: None,
+            spare,
+            reuse_pages: false,
+        };
     }
 
     /// Whether this cursor is on a table (intkey) b-tree.
@@ -88,6 +122,7 @@ impl BtCursor {
     /// `sqlite3BtreeClearCursor`.
     pub fn clear(&mut self) {
         self.stack.clear();
+        self.spare.clear();
         self.p_key = None;
         self.e_state = CURSOR_INVALID;
         self.at_last = false;
@@ -137,6 +172,10 @@ impl BtCursor {
             }
             let root = self.load(pg, self.root)?;
             self.stack.push((root, 0));
+        } else if self.reuse_pages {
+            self.spare.clear();
+            let below = self.stack.drain(1..).map(|(p, _)| p);
+            self.spare.extend(below);
         } else {
             self.stack.truncate(1);
         }
@@ -165,7 +204,14 @@ impl BtCursor {
         if self.stack.len() >= BTCURSOR_MAX_DEPTH {
             return Err(corrupt("b-tree too deep"));
         }
-        let child = self.load(pg, pgno)?;
+        let reused = match self.spare.get(self.stack.len() - 1) {
+            Some(p) if p.number() == pgno => Some(p.clone()),
+            _ => None,
+        };
+        let child = match reused {
+            Some(p) => p,
+            None => self.load(pg, pgno)?,
+        };
         if child.num_cells() < 1 {
             return Err(corrupt("empty child page"));
         }
@@ -331,13 +377,97 @@ impl BtCursor {
             if cur == int_key {
                 return Ok(0);
             }
-            if cur < int_key && self.at_last {
-                return Ok(-1);
+            if cur < int_key {
+                if self.at_last {
+                    return Ok(-1);
+                }
+                // `pCur->info.nKey+1 == intKey`: the next cell.
+                let ix = self.ix() + 1;
+                let p = self.page();
+                if ix < p.num_cells() {
+                    let next = match p.table_key(ix) {
+                        Some(k) => k,
+                        None => p.table_leaf_rowid(ix)?,
+                    };
+                    if next == int_key {
+                        self.set_ix(ix);
+                        return Ok(0);
+                    }
+                }
+            }
+            // The key falls inside the current leaf's key range (the
+            // `nKey+1 == intKey` / `sqlite3BtreeNext` shortcut of
+            // `sqlite3BtreeTableMoveto`, generalised): a descent from the
+            // root would end on this very leaf, so search it directly.
+            if self.leaf_covers(int_key)? {
+                return self.table_search_leaf(int_key, bias_right);
             }
         }
         if !self.move_to_root(pg)? {
             return Ok(-1);
         }
+        self.table_descend(pg, int_key, bias_right)
+    }
+
+    /// Whether the current (valid, leaf) table page holds keys on both sides
+    /// of `int_key` (inclusive), so `int_key`'s slot is on this leaf.
+    #[inline]
+    fn leaf_covers(&self, int_key: i64) -> Result<bool> {
+        let p = self.page();
+        let n = p.num_cells();
+        if n == 0 {
+            return Ok(false);
+        }
+        let key_at = |i: usize| match p.table_key(i) {
+            Some(k) => Ok(k),
+            None => p.table_leaf_rowid(i),
+        };
+        Ok(key_at(0)? <= int_key && int_key <= key_at(n - 1)?)
+    }
+
+    /// The leaf-level binary search of [`table_moveto`](Self::table_moveto)
+    /// on the current leaf page.
+    fn table_search_leaf(&mut self, int_key: i64, bias_right: bool) -> Result<i32> {
+        let p = self.page();
+        let n = p.num_cells();
+        let mut lwr: i64 = 0;
+        let mut upr: i64 = n as i64 - 1;
+        let mut idx: i64 = if bias_right { upr } else { upr >> 1 };
+        let c;
+        loop {
+            let k = match p.table_key(idx as usize) {
+                Some(k) => k,
+                None => p.table_leaf_rowid(idx as usize)?,
+            };
+            if k < int_key {
+                lwr = idx + 1;
+                if lwr > upr {
+                    c = -1;
+                    break;
+                }
+            } else if k > int_key {
+                upr = idx - 1;
+                if lwr > upr {
+                    c = 1;
+                    break;
+                }
+            } else {
+                c = 0;
+                break;
+            }
+            idx = (lwr + upr) >> 1;
+        }
+        self.set_ix(idx as usize);
+        Ok(c)
+    }
+
+    /// The descent of [`table_moveto`](Self::table_moveto) from the root.
+    fn table_descend(
+        &mut self,
+        pg: &dyn PageSource,
+        int_key: i64,
+        bias_right: bool,
+    ) -> Result<i32> {
         loop {
             let p = self.page();
             let leaf = p.page_type() == PageType::LeafTable;
@@ -457,6 +587,7 @@ impl BtCursor {
     }
 
     /// `sqlite3BtreeIntegerKey`: the rowid at the cursor (table b-tree).
+    #[inline]
     pub fn integer_key(&self) -> Result<i64> {
         let p = self.page();
         if p.page_type() == PageType::LeafTable
@@ -468,11 +599,21 @@ impl BtCursor {
     }
 
     /// The current cell's payload location and page (`getCellInfo`).
+    #[inline]
     pub fn payload_info(&self, usable: usize) -> Result<(&BtreePage, Payload)> {
         let p = self.page();
         if let Some(pl) = p.local_payload(self.ix(), usable) {
             return Ok((p, pl));
         }
+        self.payload_info_slow(usable)
+    }
+
+    /// [`payload_info`](Self::payload_info) of a cell with overflow pages
+    /// (or a malformed one).
+    #[cold]
+    #[inline(never)]
+    fn payload_info_slow(&self, usable: usize) -> Result<(&BtreePage, Payload)> {
+        let p = self.page();
         let pl = if self.is_intkey() {
             p.table_leaf_cell(self.ix(), usable)?.payload
         } else {
@@ -521,6 +662,7 @@ impl BtCursor {
     /// `saveCursorPosition` (for a valid cursor) or `btreeReleaseAllCursorPages`
     /// (otherwise): called before the b-tree under the cursor is modified.
     pub fn save_position(&mut self, pg: &dyn PageSource) -> Result<()> {
+        self.spare.clear();
         if self.e_state == CURSOR_VALID || self.e_state == CURSOR_SKIPNEXT {
             if self.e_state == CURSOR_SKIPNEXT {
                 self.e_state = CURSOR_VALID;
@@ -548,6 +690,7 @@ impl BtCursor {
     /// `key` (index) after a write, to be re-seeked lazily.
     pub fn save_key(&mut self, rowid: i64, key: Option<&[u8]>) {
         self.stack.clear();
+        self.spare.clear();
         self.at_last = false;
         self.skip_next = 0;
         self.n_key = rowid;
@@ -858,14 +1001,102 @@ pub const CURTYPE_PSEUDO: u8 = 3;
 /// `CACHE_STALE`.
 pub const CACHE_STALE: u32 = 0;
 
+/// `SORTER_TYPE_INTEGER`.
+pub(super) const SORTER_TYPE_INTEGER: u8 = 0x01;
+/// `SORTER_TYPE_TEXT`.
+pub(super) const SORTER_TYPE_TEXT: u8 = 0x02;
+/// `SORTER_TYPE_REAL`.
+pub(super) const SORTER_TYPE_REAL: u8 = 0x04;
+
 /// The sorter (`VdbeSorter`): an in-memory list of records sorted with
-/// `sqlite3VdbeRecordCompare` on the key fields.
+/// `sqlite3VdbeRecordCompare` on the key fields. The records are packed
+/// one after another in a single buffer (the sorter's `aMemory` arena).
 #[derive(Default)]
 pub struct Sorter {
-    /// Inserted records.
-    pub records: Vec<Vec<u8>>,
+    /// The record bytes.
+    pub(super) data: Vec<u8>,
+    /// `(offset, length)` of each record in `data`, in insertion order
+    /// until `SorterSort`, then in sorted order.
+    pub(super) recs: Vec<(usize, usize)>,
     /// Read position after `SorterSort`.
     pub pos: usize,
+    /// `typeMask`: which specialised comparison applies to every record's
+    /// first field (`SORTER_TYPE_*`; 0 = the general one).
+    pub(super) type_mask: u8,
+}
+
+impl Sorter {
+    /// `sqlite3VdbeSorterInit`: the specialised comparisons are possible
+    /// when the first field sorts with BINARY and without NULLS LAST, and
+    /// the record header always fits in one byte.
+    pub fn new(ki: &KeyInfo) -> Sorter {
+        let binary = ki
+            .a_coll
+            .first()
+            .is_none_or(|c| c.as_ref().is_none_or(|c| c.coll == Collation::Binary));
+        let type_mask = if ki.n_all_field < 13
+            && binary
+            && ki.a_sort_flags.first().copied().unwrap_or(0)
+                & crate::vm::schema::KEYINFO_ORDER_BIGNULL
+                == 0
+        {
+            SORTER_TYPE_INTEGER | SORTER_TYPE_TEXT | SORTER_TYPE_REAL
+        } else {
+            0
+        };
+        Sorter {
+            type_mask,
+            ..Sorter::default()
+        }
+    }
+
+    /// `sqlite3VdbeSorterWrite`: append a record.
+    pub fn push(&mut self, rec: &[u8]) {
+        let t = if rec.len() > 1 {
+            super::record::get_varint32(&rec[1..]).0
+        } else {
+            0
+        };
+        if t > 0 && t < 10 {
+            if t == 7 {
+                self.type_mask &= SORTER_TYPE_REAL;
+            } else {
+                self.type_mask &= SORTER_TYPE_INTEGER | SORTER_TYPE_REAL;
+            }
+        } else if t > 10 && t & 1 != 0 {
+            self.type_mask &= SORTER_TYPE_TEXT;
+        } else {
+            self.type_mask = 0;
+        }
+        self.recs.push((self.data.len(), rec.len()));
+        self.data.extend_from_slice(rec);
+    }
+
+    /// Record `i` (in sorted order after `SorterSort`).
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<&[u8]> {
+        let &(off, len) = self.recs.get(i)?;
+        self.data.get(off..off + len)
+    }
+
+    /// Number of records.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.recs.len()
+    }
+
+    /// Whether the sorter holds no record.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.recs.is_empty()
+    }
+
+    /// `sqlite3VdbeSorterReset`: drop every record.
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.recs.clear();
+        self.pos = 0;
+    }
 }
 
 /// Where the cached row of `OP_Column` lives.
@@ -996,6 +1227,99 @@ impl VdbeCursor {
             descs,
             sorter: None,
         }
+    }
+}
+
+impl VdbeCursor {
+    /// [`new`](Self::new) for a b-tree cursor in a recycled slot: every
+    /// field is reset as `new` sets it, but the buffers (`aType`/`aOffset`,
+    /// the row copy, the page stack, and the index writer's collation lists
+    /// when the `KeyInfo` is the same) keep their allocations — the reuse of
+    /// a statement's cursor memory across `sqlite3_reset`.
+    pub fn recycle(
+        &mut self,
+        e_cur_type: u8,
+        i_db: i32,
+        n_field: u16,
+        root: u32,
+        key_info: Option<Rc<KeyInfo>>,
+    ) {
+        let same_ki = match (&self.key_info, &key_info) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        let mut colls = core::mem::take(&mut self.colls);
+        let mut descs = core::mem::take(&mut self.descs);
+        if !same_ki {
+            colls.clear();
+            descs.clear();
+            if let Some(ki) = &key_info {
+                colls.extend(
+                    ki.a_coll
+                        .iter()
+                        .map(|c| c.as_ref().map_or(Collation::Binary, |c| c.coll)),
+                );
+                descs.extend(ki.a_sort_flags.iter().map(|f| f & KEYINFO_ORDER_DESC != 0));
+            }
+        }
+        let mut a_alt_map = core::mem::take(&mut self.a_alt_map);
+        a_alt_map.clear();
+        let mut a_type = core::mem::take(&mut self.a_type);
+        a_type.clear();
+        let mut a_offset = core::mem::take(&mut self.a_offset);
+        a_offset.clear();
+        let mut buf = core::mem::take(&mut self.row.buf);
+        buf.clear();
+        let mut bt = core::mem::replace(&mut self.bt, BtCursor::new(0, None));
+        bt.recycle(root, key_info.clone());
+        *self = VdbeCursor {
+            e_cur_type,
+            i_db,
+            null_row: true,
+            deferred_moveto: false,
+            is_table: key_info.is_none(),
+            is_ephemeral: false,
+            seek_hit: 0,
+            seek_eq: false,
+            seq_count: 0,
+            moveto_target: 0,
+            alt_cursor: None,
+            a_alt_map,
+            seek_result: 0,
+            cache_status: CACHE_STALE,
+            n_field,
+            n_hdr_parsed: 0,
+            payload_size: 0,
+            i_hdr_offset: 0,
+            a_type,
+            a_offset,
+            row: RowCache {
+                page: None,
+                start: 0,
+                len: 0,
+                buf,
+            },
+            key_info,
+            bt,
+            eph: None,
+            colls,
+            descs,
+            sorter: None,
+        };
+    }
+
+    /// Drop what a closed cursor must not keep (page snapshots, an
+    /// ephemeral database, sorter rows, large buffers) while keeping its
+    /// small buffers for [`recycle`](Self::recycle).
+    pub fn release(&mut self) {
+        self.bt.clear();
+        self.row.page = None;
+        if self.row.buf.capacity() > 4096 {
+            self.row.buf = Vec::new();
+        }
+        self.eph = None;
+        self.sorter = None;
     }
 }
 

@@ -124,6 +124,25 @@ impl GroupConcat {
         self.buf.extend_from_slice(&text_bytes(v));
     }
 
+    /// `groupConcatStep` of one non-NULL value (given as its text bytes)
+    /// with the default `,` separator: [`step`](Self::step) with a single
+    /// argument, without building a [`Value`].
+    pub(crate) fn step_one(&mut self, v: &[u8]) {
+        if self.buf.capacity() == 0 {
+            // `StrAccum` starts from a fixed-size buffer rather than growing
+            // from nothing.
+            self.buf.reserve(128);
+        }
+        if self.started {
+            self.buf.push(b',');
+        } else {
+            self.first_sep_len = 1;
+        }
+        self.started = true;
+        self.n_accum += 1;
+        self.buf.extend_from_slice(v);
+    }
+
     /// `groupConcatInverse`: drop the oldest value and the separator after it.
     pub(crate) fn inverse(&mut self, args: &[Value]) {
         let Some(v) = args.first().filter(|v| !matches!(v, Value::Null)) else {
@@ -149,6 +168,11 @@ impl GroupConcat {
             self.started = false;
             self.sep_lens = None;
         }
+    }
+
+    /// [`value`](Self::value) as bytes: `None` for NULL.
+    pub(crate) fn text(&self) -> Option<&[u8]> {
+        (self.n_accum != 0).then_some(&self.buf[..])
     }
 
     /// `groupConcatValue`: NULL once no value is accumulated.

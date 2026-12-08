@@ -16,7 +16,7 @@ use crate::vm::vdbe::Vdbe;
 #[cfg(feature = "capi")]
 use crate::vm::vdbe::cursor::{CACHE_STALE, CURTYPE_BTREE};
 use crate::vm::vdbe::exec::{
-    PagerRef, SQLITE_INSERT, SQLITE_UPDATE, StepResult, VdbeEnv, VdbeExec,
+    PagerRef, SQLITE_INSERT, SQLITE_UPDATE, StepResult, VdbeEnv, VdbeExec, VdbeScratch,
 };
 use crate::vm::vdbe::mem::{MEM_BLOB, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, Mem};
 use alloc::rc::Rc;
@@ -45,7 +45,21 @@ use super::QueryResult;
 struct VmStmtCache {
     entries: core::cell::RefCell<Vec<(Statement, Option<Rc<Vdbe>>)>>,
     texts: core::cell::RefCell<Vec<(String, TextKey, Rc<Vdbe>)>>,
+    /// Run-time allocations of finished executions (registers, cursors),
+    /// reused by the next ones — `sqlite3_reset` keeping a statement's
+    /// memory. Any program can take any entry.
+    scratch: core::cell::RefCell<Vec<VdbeScratch>>,
 }
+
+/// What, besides the catalog, the cached programs depend on (see
+/// [`Connection::vm_stmt_cache`]): the header's schema cookie, `PRAGMA
+/// ignore_check_constraints`, the `db->flags` the code generator reads,
+/// shared-cache mode and whether a pre-update hook is installed.
+type CacheKey = (u32, bool, u32, bool, bool);
+
+/// The program caches of one catalog, one per [`CacheKey`].
+#[derive(Default)]
+struct VmStmtCaches(core::cell::RefCell<Vec<(CacheKey, Rc<VmStmtCache>)>>);
 
 /// [`Connection::vm_text_key`].
 type TextKey = (ParseLimits, i32);
@@ -55,6 +69,25 @@ impl VmStmtCache {
     const CAPACITY: usize = 32;
     /// Longer texts are not indexed.
     const MAX_TEXT: usize = 4096;
+
+    /// Scratch entries kept.
+    const SCRATCH: usize = 4;
+
+    /// A start state for running `prog`, from the scratch pool.
+    fn exec<'v>(&self, prog: &'v Vdbe) -> VdbeExec<'v> {
+        let s = self.scratch.borrow_mut().pop().unwrap_or_default();
+        VdbeExec::with_scratch(prog, s)
+    }
+
+    /// Return a finished execution's allocations to the pool.
+    fn recycle(&self, exec: VdbeExec) {
+        if let Some(s) = exec.into_scratch() {
+            let mut pool = self.scratch.borrow_mut();
+            if pool.len() < Self::SCRATCH {
+                pool.push(s);
+            }
+        }
+    }
 
     fn lookup_text(&self, sql: &str, limits: TextKey) -> Option<Rc<Vdbe>> {
         let mut e = self.texts.borrow_mut();
@@ -291,24 +324,28 @@ impl Connection {
     /// after the catalog was already reloaded from page 1, and programs
     /// compiled against the older header cookie must then be prepared again.
     fn vm_stmt_cache(&self) -> Option<Rc<VmStmtCache>> {
-        let cookie = self.backend.source().header().schema_cookie;
-        self.schema
+        let key: CacheKey = (
+            self.backend.source().header().schema_cookie,
             // SQLITE_IgnoreChecks changes the programs (DML package 2).
-            .memo(
-                &alloc::format!(
-                    "vm:stmts:{cookie}:{}:{}:{}:{}",
-                    self.ignore_check_constraints,
-                    // Triggers/FK area: the db->flags the programs depend on.
-                    self.vm_db_flags(),
-                    // Shared-cache programs carry OP_TableLock.
-                    self.shared_cache.is_some(),
-                    // DELETE skips the truncate optimization under a
-                    // pre-update hook.
-                    self.session.borrow().is_some(),
-                ),
-                || Ok(VmStmtCache::default()),
-            )
-            .ok()
+            self.ignore_check_constraints,
+            // Triggers/FK area: the db->flags the programs depend on.
+            self.vm_db_flags(),
+            // Shared-cache programs carry OP_TableLock.
+            self.shared_cache.is_some(),
+            // DELETE skips the truncate optimization under a pre-update hook.
+            self.session.borrow().is_some(),
+        );
+        let caches = self
+            .schema
+            .memo("vm:stmts", || Ok(VmStmtCaches::default()))
+            .ok()?;
+        let mut v = caches.0.borrow_mut();
+        if let Some((_, c)) = v.iter().find(|(k, _)| *k == key) {
+            return Some(Rc::clone(c));
+        }
+        let c = Rc::new(VmStmtCache::default());
+        v.push((key, Rc::clone(&c)));
+        Some(c)
     }
 
     /// planner package: ANALYZE ran, so reload the statistics and drop the VM
@@ -495,6 +532,17 @@ impl Connection {
         })
     }
 
+    /// [`vm_bind`](Self::vm_bind) without copying when no name lookup is
+    /// needed: the positional values are the variables then (`OP_Variable`
+    /// reads a missing one as NULL).
+    fn vm_bind_ref<'p>(prog: &Vdbe, params: &'p Params, buf: &'p mut Vec<Value>) -> &'p [Value] {
+        if params.named.is_empty() || prog.az_var.iter().all(Option::is_none) {
+            return &params.positional;
+        }
+        *buf = Self::vm_bind(prog, params);
+        buf
+    }
+
     /// Bind `params` to the program's variables (`sqlite3_bind_*` by number;
     /// a named variable takes its named value, else the positional one).
     fn vm_bind(prog: &Vdbe, params: &Params) -> Vec<Value> {
@@ -531,7 +579,8 @@ impl Connection {
             Ok(prog) => prog,
             Err(e) => return Some(Err(e)),
         };
-        let r = self.vm_run_select(&prog, params)?;
+        let cache = self.vm_stmt_cache();
+        let r = self.vm_run_select(&prog, params, cache.as_deref())?;
         if r.is_ok()
             && sql.len() <= VmStmtCache::MAX_TEXT
             && let Some(cache) = self.vm_stmt_cache()
@@ -578,7 +627,7 @@ impl Connection {
             release();
             return None;
         }
-        let r = self.vm_run_select(&prog, params);
+        let r = self.vm_run_select(&prog, params, Some(&cache));
         release();
         r
     }
@@ -591,20 +640,29 @@ impl Connection {
 
     /// Run a prepared `SELECT` program to completion. `None` on
     /// `SQLITE_SCHEMA` (nothing ran; the catalog has been reloaded).
-    fn vm_run_select(&self, prog: &Vdbe, params: &Params) -> Option<Result<QueryResult>> {
-        let vars = Self::vm_bind(prog, params);
+    fn vm_run_select(
+        &self,
+        prog: &Vdbe,
+        params: &Params,
+        cache: Option<&VmStmtCache>,
+    ) -> Option<Result<QueryResult>> {
+        let mut bound = Vec::new();
+        let vars = Self::vm_bind_ref(prog, params, &mut bound);
         let pager = match &self.backend {
             Backend::Write(w) => PagerRef::Read(w.as_ref()),
             Backend::Read(r) => PagerRef::Read(r.as_ref()),
         };
         let mut env = VdbeEnv {
             main: pager,
-            vars: &vars,
+            vars,
             last_insert_rowid: &self.last_insert_rowid,
             func_host: Some(self),
             row_changes: None,
         };
-        let mut exec = VdbeExec::new(prog);
+        let mut exec = match cache {
+            Some(c) => c.exec(prog),
+            None => VdbeExec::new(prog),
+        };
         let mut rows = Vec::new();
         let r = loop {
             match exec.step(&mut env) {
@@ -615,6 +673,9 @@ impl Connection {
                 Err(e) => break Err(e),
             }
         };
+        if let Some(c) = cache {
+            c.recycle(exec);
+        }
         if let Err(e) = &r
             && is_schema_changed(e)
         {
@@ -654,6 +715,7 @@ impl Connection {
             Ok(prog) => prog,
             Err(e) => return Some(Err(e)),
         };
+        let cache = self.vm_stmt_cache();
         // A session records through the pre-update hook, which the VM
         // reports for rowid tables only.
         let hook = self.session.borrow().is_some();
@@ -662,7 +724,8 @@ impl Connection {
         }
         self.stmt_keep_partial.set(false);
         self.stmt_rollback_tx.set(false);
-        let vars = Self::vm_bind(&prog, params);
+        let mut bound = Vec::new();
+        let vars = Self::vm_bind_ref(&prog, params, &mut bound);
         // Row changes are recorded for the update hook and open blob handles
         // and reported once the program stops (the hook cannot reach the
         // connection while the program holds it).
@@ -688,12 +751,15 @@ impl Connection {
         };
         let mut env = VdbeEnv {
             main: PagerRef::Write(w),
-            vars: &vars,
+            vars,
             last_insert_rowid: last,
             func_host: Some(&host),
             row_changes: record.then_some(&mut changes),
         };
-        let mut exec = VdbeExec::new(&prog);
+        let mut exec = match &cache {
+            Some(c) => c.exec(&prog),
+            None => VdbeExec::new(&prog),
+        };
         // Triggers/FK area: deferred keys are checked at the end of an
         // autocommit statement (COMMIT re-checks them otherwise).
         exec.prog.autocommit = !self.in_tx && self.open_savepoints == 0;
@@ -725,7 +791,10 @@ impl Connection {
         self.total_changes
             .set(self.total_changes.get() + exec.prog.n_sub_change);
         let pre_updates = exec.hook.pre_update.take();
-        drop(exec);
+        match &cache {
+            Some(c) => c.recycle(exec),
+            None => drop(exec),
+        }
         if let Some(calls) = pre_updates {
             self.vm_session_record(calls);
         }

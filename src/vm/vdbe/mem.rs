@@ -59,6 +59,25 @@ pub const LARGEST_INT64: i64 = i64::MAX;
 /// `SMALLEST_INT64`.
 pub const SMALLEST_INT64: i64 = i64::MIN;
 
+/// The decimal text of `v` (`%lld`) written into `buf`, returned as a slice.
+pub fn i64_to_text(v: i64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut u = v.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if v < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..]
+}
+
 /// One register (`struct Mem`).
 #[derive(Debug, Clone, Default)]
 pub struct Mem {
@@ -87,6 +106,17 @@ impl Mem {
             flags: MEM_NULL,
             ..Mem::default()
         }
+    }
+
+    /// Back to the state of [`Mem::default`] (`MEM_Undefined`), keeping the
+    /// buffer's allocation.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.flags = MEM_UNDEFINED;
+        self.i = 0;
+        self.r = 0.0;
+        self.e_subtype = 0;
+        self.z.clear();
     }
 
     /// Rendering of a `P4_MEM` operand (`sqlite3VdbeDisplayP4`).

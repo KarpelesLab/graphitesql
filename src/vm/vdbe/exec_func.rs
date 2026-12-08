@@ -107,14 +107,9 @@ impl VdbeExec<'_> {
                 Some(m.z.len() as i64)
             } else if f & MEM_STR != 0 {
                 // Characters up to the first NUL (UTF-8 lead bytes).
-                let mut n = 0i64;
-                for &b in &m.z {
-                    if b == 0 {
-                        break;
-                    }
-                    n += i64::from((b & 0xc0) != 0x80);
-                }
-                Some(n)
+                let end = m.z.iter().position(|&b| b == 0).unwrap_or(m.z.len());
+                let n = m.z[..end].iter().filter(|&&b| (b & 0xc0) != 0x80).count();
+                Some(n as i64)
             } else {
                 Some(-1)
             };

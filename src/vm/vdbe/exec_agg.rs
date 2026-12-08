@@ -18,8 +18,8 @@
 use super::cursor::{BtCursor, CACHE_STALE, CURTYPE_BTREE, VdbeCursor};
 use super::exec::{VdbeEnv, VdbeExec};
 use super::mem::{
-    MEM_AGG, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, MEM_SUBTYPE, Mem,
-    sqlite3_mem_compare,
+    MEM_AGG, MEM_BLOB, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, MEM_SUBTYPE, MEM_ZERO,
+    Mem, sqlite3_mem_compare,
 };
 use super::{P4, VdbeOp};
 use crate::error::{Error, Result};
@@ -229,6 +229,25 @@ impl AggCtx {
                 }
             }
             AggCtx::GroupConcat(gc) => {
+                // groupConcatStep with the default separator: append the
+                // register's text form without building `Value`s.
+                if argv.len() == 1 {
+                    let m = &argv[0];
+                    let f = m.flags;
+                    if f & MEM_NULL != 0 {
+                        return Ok(false);
+                    }
+                    if f & MEM_INT != 0 {
+                        let mut buf = [0u8; 20];
+                        gc.step_one(super::mem::i64_to_text(m.i, &mut buf));
+                        return Ok(false);
+                    }
+                    if f & (MEM_STR | MEM_BLOB) != 0 && f & (MEM_ZERO | MEM_INTREAL | MEM_REAL) == 0
+                    {
+                        gc.step_one(&m.z);
+                        return Ok(false);
+                    }
+                }
                 let args: Vec<Value> = argv.iter().map(Mem::to_value).collect();
                 gc.step(&args);
             }
@@ -385,7 +404,10 @@ impl AggCtx {
                 Some(b) => out.copy_from(b),
                 None => out.set_null(),
             },
-            AggCtx::GroupConcat(gc) => out.set_value(&gc.value()),
+            AggCtx::GroupConcat(gc) => match gc.text() {
+                Some(t) => out.set_str(t),
+                None => out.set_null(),
+            },
             AggCtx::Percentile(acc) => out.set_value(&acc.finalize()?),
             AggCtx::DecimalSum(acc) => out.set_value(&acc.finalize()),
             AggCtx::JsonArray { blob, items } => {
@@ -517,19 +539,21 @@ impl VdbeExec<'_> {
             .and_then(|i| self.p.a_op.get(i))
             .filter(|prev| prev.opcode == OP_CollSeq);
         let coll = prev.and_then(|prev| match &prev.p4 {
-            P4::CollSeq(c) => Some(c.clone()),
+            P4::CollSeq(c) => Some(c),
             _ => None,
         });
-        if self.a_mem[p3].flags & MEM_AGG == 0 || !self.agg_ctx.contains_key(&p3) {
-            let ctx = AggCtx::new(def)?;
-            self.agg_ctx.insert(p3, ctx);
+        if self.agg_ctx.len() <= p3 {
+            self.agg_ctx.resize_with(p3 + 1, || None);
+        }
+        if self.a_mem[p3].flags & MEM_AGG == 0 || self.agg_ctx[p3].is_none() {
+            self.agg_ctx[p3] = Some(AggCtx::new(def)?);
             self.a_mem[p3].flags = MEM_AGG;
         }
-        let ctx = self.agg_ctx.get_mut(&p3).expect("aggregate context");
+        let ctx = self.agg_ctx[p3].as_mut().expect("aggregate context");
         let argv = &self.a_mem[p2..p2 + n];
         if op.p1 != 0 {
             ctx.inverse(argv)?;
-        } else if ctx.step(argv, coll.as_ref())? {
+        } else if ctx.step(argv, coll)? {
             // sqlite3SkipAccumulatorLoad
             if let Some(prev) = prev
                 && prev.p1 != 0
@@ -548,14 +572,20 @@ impl VdbeExec<'_> {
         let p1 = op.p1 as usize;
         let mut fresh;
         let ctx = if self.a_mem[p1].flags & MEM_AGG != 0
-            && let Some(c) = self.agg_ctx.get_mut(&p1)
+            && let Some(Some(c)) = self.agg_ctx.get_mut(p1)
         {
             c
         } else {
             fresh = AggCtx::new(def)?;
             &mut fresh
         };
-        let mut out = Mem::default();
+        // The result register's buffer is reused for the value.
+        let target = if op.p3 != 0 { op.p3 as usize } else { p1 };
+        let mut out = Mem {
+            z: core::mem::take(&mut self.a_mem[target].z),
+            ..Mem::default()
+        };
+        out.z.clear();
         ctx.value(&mut out, op.p3 == 0)?;
         if def.func_flags & SQLITE_RESULT_SUBTYPE == 0 {
             out.flags &= !MEM_SUBTYPE;
@@ -565,7 +595,9 @@ impl VdbeExec<'_> {
             self.a_mem[op.p3 as usize] = out;
         } else {
             // sqlite3VdbeMemFinalize: the context is released.
-            self.agg_ctx.remove(&p1);
+            if let Some(c) = self.agg_ctx.get_mut(p1) {
+                *c = None;
+            }
             self.a_mem[p1] = out;
         }
         Ok(())
