@@ -136,7 +136,6 @@ const CORPUS: &[&str] = &[
 const NOT_YET: &[&str] = &[
     "delete from pi where a = 1",
     "delete from pi where c > 5",
-    "delete from pi",
     "update pi set d = 3 where a = 1",
     "update pi set d = a + b",
     "update pi set d = 30 where a = 1",

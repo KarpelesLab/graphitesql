@@ -4,17 +4,25 @@
 //! `sqlite3UpsertDoUpdate`.
 //!
 //! The list of clauses is a slice (`pNextUpsert` is the next element).
-//! `DO UPDATE` is not ported yet: its code generation runs `sqlite3Update`
-//! in upsert mode, which `update.rs` does not offer, so
-//! [`sqlite3_upsert_do_update`] returns `Unsupported`.
+//! `DO UPDATE` runs `sqlite3Update` in upsert mode
+//! ([`super::update::sqlite3_update_impl`]); the `excluded.*` references
+//! of its SET and WHERE are turned into `TK_REGISTER` nodes before name
+//! resolution ([`upsert_rewrite_excluded`], the `NC_UUpsert` branch of
+//! `lookupName`).
 
 use super::Parse;
-use super::resolve::{NameContext, sqlite3_resolve_expr_names};
+use super::delete::index_self_expr;
+use super::expr::sqlite3_expr_compare;
+use super::is_rowid_name;
+use super::resolve::{NC_PartIdx, NameContext, sqlite3_resolve_expr_names};
 use super::tree::*;
 use crate::error::{Error, Result};
 use crate::sql::ast;
+use crate::vm::opcodes::*;
 use crate::vm::schema::*;
+use crate::vm::vdbe::P4;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -147,9 +155,15 @@ pub fn sqlite3_upsert_analyze_target(
             if target.a.len() != nn {
                 continue;
             }
-            if idx.p_part_idx_where.is_some() {
-                // Partial indexes are not modelled by the VM schema.
-                return Err(Error::Unsupported("vm: upsert on a partial index"));
+            if let Some(pw) = &idx.p_part_idx_where {
+                let Some(tw) = all[n_clause].p_upsert_target_where.clone() else {
+                    continue;
+                };
+                let i_cursor = tab_list.a[0].i_cursor;
+                let pe = index_self_expr(p, &tab, pw, -1, NC_PartIdx)?;
+                if sqlite3_expr_compare(Some(&tw), Some(&pe), i_cursor) != 0 {
+                    continue;
+                }
             }
             // Every index column must match some target term (a target
             // column without COLLATE matches any collation), and every
@@ -236,14 +250,108 @@ pub fn sqlite3_upsert_of_index(all: &[Upsert], idx: Option<usize>) -> Option<usi
         .position(|u| u.p_upsert_target.is_none() || u.p_upsert_idx == idx)
 }
 
-/// `sqlite3UpsertDoUpdate`: not ported yet (needs `sqlite3Update` in upsert
-/// mode from update.rs).
+/// The `excluded.*` branch of `lookupName` (`NC_UUpsert`): a reference to
+/// column `X` of the would-be-inserted row becomes a `TK_REGISTER` (with
+/// `op2 == TK_COLUMN`, keeping the column's affinity and collation)
+/// reading `regData + storage(X)`.
+pub fn upsert_rewrite_excluded(e: &mut Expr, tab: &Rc<Table>, reg_data: i32) {
+    if e.op == TK_ID
+        && e.p_left
+            .as_ref()
+            .and_then(|l| l.u_token.as_deref())
+            .is_some_and(|t| t.eq_ignore_ascii_case("excluded"))
+    {
+        let z = e.u_token.clone().unwrap_or_default();
+        let i_col: i16 = match tab.column_index(&z) {
+            Some(j) if j as i16 == tab.i_pkey => -1,
+            Some(j) => j as i16,
+            None if is_rowid_name(&z) && tab.tab_flags & TF_NO_VISIBLE_ROWID == 0 => -1,
+            // "no such column: excluded.X" from the resolver.
+            None => return,
+        };
+        e.op = TK_REGISTER;
+        e.op2 = TK_COLUMN;
+        e.i_column = i_col;
+        e.y_tab = Some(tab.clone());
+        e.i_table = reg_data + tab.column_to_storage(i_col) as i32;
+        e.p_left = None;
+        return;
+    }
+    if let Some(l) = e.p_left.as_deref_mut() {
+        upsert_rewrite_excluded(l, tab, reg_data);
+    }
+    if let Some(r) = e.p_right.as_deref_mut() {
+        upsert_rewrite_excluded(r, tab, reg_data);
+    }
+    if let Some(list) = e.x_list.as_mut() {
+        for it in &mut list.a {
+            upsert_rewrite_excluded(&mut it.p_expr, tab, reg_data);
+        }
+    }
+}
+
+/// `sqlite3UpsertDoUpdate`: code the `DO UPDATE` of the clause that
+/// applies to index `idx` (`None`: the rowid), whose conflicting entry is
+/// under cursor `i_cur`.
 pub fn sqlite3_upsert_do_update(
-    _p: &mut Parse,
-    _all: &mut [Upsert],
-    _tab: &Table,
-    _idx: Option<usize>,
-    _i_cur: i32,
+    p: &mut Parse,
+    all: &mut [Upsert],
+    tab: &Rc<Table>,
+    idx: Option<usize>,
+    i_cur: i32,
 ) -> Result<()> {
-    Err(Error::Unsupported("vm: ON CONFLICT DO UPDATE"))
+    let i_data_cur = all[0].i_data_cur;
+    let c = sqlite3_upsert_of_index(all, idx).expect("upsert clause");
+    p.v.noop_comment("Begin DO UPDATE of UPSERT");
+    if let Some(ix) = idx
+        && i_cur != i_data_cur
+    {
+        if tab.has_rowid() {
+            let reg_rowid = p.get_temp_reg();
+            p.v.add_op2(OP_IdxRowid, i_cur, reg_rowid);
+            p.v.add_op3(OP_SeekRowid, i_data_cur, 0, reg_rowid);
+            p.release_temp_reg(reg_rowid);
+        } else {
+            let pk = tab.pk_index().expect("PRIMARY KEY").clone();
+            let index = tab.p_index[ix].clone();
+            let n_pk = pk.n_key_col as i32;
+            let i_pk = p.n_mem + 1;
+            p.n_mem += n_pk;
+            for (i, &c) in pk.ai_column.iter().take(n_pk as usize).enumerate() {
+                let k = index.table_column_to_index(c);
+                p.v.add_op3(OP_Column, i_cur, k, i_pk + i as i32);
+                p.v.comment(format!("{}.{}", index.name, tab.a_col[c as usize].name));
+            }
+            let i = p.v.add_op4_int(OP_Found, i_data_cur, 0, i_pk, n_pk);
+            p.v.add_op4(
+                OP_Halt,
+                11, // SQLITE_CORRUPT
+                OE_ABORT as i32,
+                0,
+                P4::Static("corrupt database"),
+            );
+            p.may_abort();
+            p.v.jump_here(i);
+        }
+    }
+    let src = all[0].p_upsert_src.clone().expect("upsert source");
+    // excluded.* columns of type REAL need to be converted to a hard real.
+    let reg_data = all[0].reg_data;
+    for (i, col) in tab.a_col.iter().enumerate() {
+        if col.affinity == SQLITE_AFF_REAL {
+            let i_storage = reg_data + tab.column_to_storage(i as i16) as i32;
+            p.v.add_op1(OP_RealAffinity, i_storage);
+        }
+    }
+    let u = all[c].clone();
+    super::update::sqlite3_update_impl(
+        p,
+        src,
+        u.p_upsert_set.clone(),
+        u.p_upsert_where.clone(),
+        OE_ABORT,
+        Some(&u),
+    )?;
+    p.v.noop_comment("End DO UPDATE of UPSERT");
+    Ok(())
 }

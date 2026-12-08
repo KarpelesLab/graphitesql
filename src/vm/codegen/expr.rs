@@ -629,7 +629,13 @@ fn value_from_expr(e: &crate::sql::ast::Expr, aff: u8) -> Result<Option<Mem>> {
 /// `sqlite3ColumnDefault`.
 pub fn sqlite3_column_default(p: &mut Parse, tab: &Table, i: usize, i_reg: i32) -> Result<()> {
     let col = &tab.a_col[i];
-    if let Some(d) = &col.default
+    // sqlite3ColumnExpr: a generated column's expression stands in for the
+    // DEFAULT (DML package 2).
+    let d = match &col.generated {
+        Some(g) => super::generated::gen_value_expr(g),
+        None => col.default.as_ref(),
+    };
+    if let Some(d) = d
         && let Some(m) = value_from_expr(d, col.affinity)?
     {
         p.v.append_p4(P4::Mem(Box::new(m)));
@@ -652,10 +658,23 @@ pub fn sqlite3_expr_code_get_column_of_table(
         p.v.add_op2(OP_Rowid, i_tab_cur, reg_out);
         p.v.comment(format!("{}.rowid", tab.name));
     } else {
-        if tab.a_col[i_col as usize].col_flags & COLFLAG_VIRTUAL != 0 || !tab.has_rowid() {
-            return Err(Error::Unsupported("vm: generated / WITHOUT ROWID columns"));
-        }
-        p.v.add_op3(OP_Column, i_tab_cur, i_col, reg_out);
+        let x = if tab.a_col[i_col as usize].col_flags & COLFLAG_VIRTUAL != 0 {
+            return super::generated::code_virtual_column_of_table(
+                p,
+                tab,
+                i_tab_cur,
+                i_col as usize,
+                reg_out,
+            );
+        } else if !tab.has_rowid() {
+            let pk = tab
+                .pk_index()
+                .expect("WITHOUT ROWID table has a PRIMARY KEY");
+            pk.table_column_to_index(i_col as i16)
+        } else {
+            tab.column_to_storage(i_col as i16) as i32
+        };
+        p.v.add_op3(OP_Column, i_tab_cur, x, reg_out);
         sqlite3_column_default(p, tab, i_col as usize, reg_out)?;
     }
     Ok(())
@@ -720,25 +739,8 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
                     return Err(Error::Unsupported("vm: EP_FixedCol"));
                 }
                 if i_tab < 0 {
-                    if p.i_self_tab < 0 {
-                        let tab = x.y_tab.clone().expect("column has table");
-                        let i_col = x.i_column as i32;
-                        if i_col < 0 {
-                            return Ok(-1 - p.i_self_tab);
-                        }
-                        let col = &tab.a_col[i_col as usize];
-                        if col.col_flags & COLFLAG_GENERATED != 0 {
-                            return Err(Error::Unsupported("vm: generated columns"));
-                        }
-                        let i_src = i_col - p.i_self_tab;
-                        if col.affinity == SQLITE_AFF_REAL {
-                            p.v.add_op2(OP_SCopy, i_src, target);
-                            p.v.add_op1(OP_RealAffinity, target);
-                            return Ok(target);
-                        }
-                        return Ok(i_src);
-                    }
-                    return Err(Error::Unsupported("vm: index-expression self reference"));
+                    // iSelfTab (DML package 2: generated columns).
+                    return super::generated::code_self_tab_column(p, x, target);
                 }
                 let tab = x.y_tab.clone().expect("column has table");
                 return sqlite3_expr_code_get_column(

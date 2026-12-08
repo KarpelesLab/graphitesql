@@ -17,7 +17,7 @@ use super::Parse;
 use super::build::*;
 use super::expr::*;
 use super::insert::sqlite3_open_table_and_indices;
-use super::resolve::{NameContext, sqlite3_resolve_expr_names};
+use super::resolve::{NC_IdxExpr, NC_PartIdx, NameContext, sqlite3_resolve_expr_names};
 use super::tree::*;
 use crate::error::{Error, Result};
 use crate::sql::ast;
@@ -36,7 +36,16 @@ use alloc::vec;
 /// read of cursor `iCur`. Resolving directly against cursor `i_cur` yields
 /// the same program (the `iSelfTab > 0` branch of `sqlite3ExprCodeTarget`
 /// only substitutes the cursor number).
-pub fn index_self_expr(p: &mut Parse, tab: &Table, e: &ast::Expr, i_cur: i32) -> Result<Expr> {
+///
+/// `nc_flags` is the `NC_*` context (`NC_IdxExpr`, `NC_PartIdx`): it marks
+/// deterministic functions `OP_PureFunc`.
+pub fn index_self_expr(
+    p: &mut Parse,
+    tab: &Table,
+    e: &ast::Expr,
+    i_cur: i32,
+    nc_flags: u32,
+) -> Result<Expr> {
     let n_var = p.vars.n_var;
     let mut x = expr_from_ast(e, &mut p.vars)?;
     if p.vars.n_var != n_var {
@@ -52,7 +61,7 @@ pub fn index_self_expr(p: &mut Parse, tab: &Table, e: &ast::Expr, i_cur: i32) ->
     };
     let mut nc = NameContext {
         p_src_list: Some(&mut src),
-        nc_flags: 0,
+        nc_flags,
     };
     sqlite3_resolve_expr_names(p, &mut nc, &mut x)?;
     Ok(x)
@@ -76,7 +85,7 @@ pub fn sqlite3_expr_code_load_index_column(
             ));
         };
         // pParse->iSelfTab = iTabCur + 1; sqlite3ExprCodeCopy(); iSelfTab = 0
-        let e = index_self_expr(p, tab, ae, i_tab_cur)?;
+        let e = index_self_expr(p, tab, ae, i_tab_cur, NC_IdxExpr)?;
         return sqlite3_expr_code_copy(p, &e, reg_out);
     }
     sqlite3_expr_code_get_column_of_table(p, tab, i_tab_cur, i_tab_col as i32, reg_out)
@@ -133,7 +142,7 @@ pub fn sqlite3_generate_index_key_part(
     if let Some(label) = pi_part_idx_label {
         if let Some(w) = &idx.p_part_idx_where {
             *label = p.make_label();
-            let e = index_self_expr(p, tab, w, i_data_cur)?;
+            let e = index_self_expr(p, tab, w, i_data_cur, NC_PartIdx)?;
             sqlite3_expr_if_false(p, &e, *label, SQLITE_JUMPIFNULL)?;
             p_prior = None;
         } else {
@@ -187,10 +196,14 @@ pub fn sqlite3_generate_row_index_delete(
 ) -> Result<()> {
     let mut r1 = -1;
     let mut p_prior: Option<Rc<Index>> = None;
+    let without_rowid = !tab.has_rowid();
     for (i, idx) in tab.p_index.iter().enumerate() {
         if let Some(a) = a_reg_idx
             && a[i] == 0
         {
+            continue;
+        }
+        if without_rowid && idx.is_primary_key() {
             continue;
         }
         if i_idx_cur + i as i32 == i_idx_no_seek {
@@ -227,11 +240,14 @@ pub fn sqlite3_generate_row_index_delete(
     Ok(())
 }
 
-/// `sqlite3GenerateRowDelete` (no triggers, no foreign keys).
+/// `sqlite3GenerateRowDelete` (no foreign keys). The only trigger that can
+/// exist is the RETURNING one (`p_trigger`): an AFTER trigger reading the
+/// OLD.* registers.
 #[allow(clippy::too_many_arguments)]
 pub fn sqlite3_generate_row_delete(
     p: &mut Parse,
     tab: &Rc<Table>,
+    p_trigger: bool,
     i_data_cur: i32,
     i_idx_cur: i32,
     i_pk: i32,
@@ -241,8 +257,25 @@ pub fn sqlite3_generate_row_delete(
     i_idx_no_seek: i32,
 ) -> Result<()> {
     let i_label = p.make_label();
+    let op_seek = if tab.has_rowid() {
+        OP_NotExists
+    } else {
+        OP_NotFound
+    };
     if e_mode == ONEPASS_OFF {
-        p.v.add_op4_int(OP_NotExists, i_data_cur, i_label, i_pk, n_pk);
+        p.v.add_op4_int(op_seek, i_data_cur, i_label, i_pk, n_pk);
+    }
+    let mut i_old = 0;
+    if p_trigger {
+        // The RETURNING trigger uses every OLD.* column (mask 0xffffffff).
+        i_old = p.n_mem + 1;
+        p.n_mem += 1 + tab.n_col();
+        p.v.add_op2(OP_Copy, i_pk, i_old);
+        for i_col in 0..tab.n_col() {
+            let kk = tab.column_to_storage(i_col as i16) as i32;
+            sqlite3_expr_code_get_column_of_table(p, tab, i_data_cur, i_col, i_old + kk + 1)?;
+        }
+        // No BEFORE trigger: nothing is coded between here and the delete.
     }
     sqlite3_generate_row_index_delete(p, tab, i_data_cur, i_idx_cur, None, i_idx_no_seek)?;
     p.v.add_op2(
@@ -262,16 +295,19 @@ pub fn sqlite3_generate_row_delete(
         p5 |= OPFLAG_SAVEPOSITION;
     }
     p.v.change_p5(p5);
+    if p_trigger {
+        super::returning::code_returning_trigger(p, tab, i_old, false)?;
+    }
     p.resolve_label(i_label);
     Ok(())
 }
 
-/// The table shapes DELETE handles: any rowid table without triggers or
+/// The table shapes DELETE handles: any table without triggers or
 /// foreign keys that the user may modify (`sqlite3IsReadOnly`). Unlike
 /// INSERT/UPDATE, a DELETE does not care about CHECK, NOT NULL, STRICT,
 /// AUTOINCREMENT or stored generated columns.
 fn check_delete_table(tab: &Table) -> Result<()> {
-    if !tab.has_rowid() || tab.has_fkeys {
+    if tab.has_fkeys {
         return Err(Error::Unsupported("vm: DELETE table shape not ported"));
     }
     if tab.name.len() >= 7 && tab.name[..7].eq_ignore_ascii_case("sqlite_") {
@@ -282,8 +318,11 @@ fn check_delete_table(tab: &Table) -> Result<()> {
 
 /// `sqlite3DeleteFrom`.
 pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
-    if !s.ctes.is_empty() || !s.returning.is_empty() {
+    if !s.ctes.is_empty() {
         return Err(Error::Unsupported("vm: DELETE clause not ported"));
+    }
+    if !s.returning.is_empty() {
+        super::returning::sqlite3_add_returning(p, &s.returning)?;
     }
     if !s.order_by.is_empty() || s.limit.is_some() || s.offset.is_some() {
         // A syntax error in the oracle (no SQLITE_ENABLE_UPDATE_DELETE_LIMIT).
@@ -293,18 +332,29 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         Some(w) => Some(expr_from_ast(w, &mut p.vars)?),
         None => None,
     };
-    let mut src = sqlite3_src_list_single(
-        p,
-        &s.table,
-        s.schema.as_deref(),
-        s.alias.as_deref(),
-        s.index_hint.as_ref(),
-    )?;
+    let mut src = if p_where.is_none() && s.returning.is_empty() {
+        sqlite3_src_list_single_dml(
+            p,
+            &s.table,
+            s.schema.as_deref(),
+            s.alias.as_deref(),
+            s.index_hint.as_ref(),
+        )?
+    } else {
+        sqlite3_src_list_single(
+            p,
+            &s.table,
+            s.schema.as_deref(),
+            s.alias.as_deref(),
+            s.index_hint.as_ref(),
+        )?
+    };
     p.n_tab = 0;
     let tab = src.a[0].p_tab.clone().expect("table");
     check_delete_table(&tab)?;
-    // No triggers, no FKs (checked above): bComplex starts false.
-    let mut b_complex = false;
+    // No FKs (checked above); the RETURNING trigger is the only trigger.
+    let p_trigger = p.ins.p_returning.is_some();
+    let mut b_complex = p_trigger;
     p.v.b_is_reader = false;
 
     // Assign cursor numbers to the table and all its indices.
@@ -324,13 +374,19 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         sqlite3_resolve_expr_names(p, &mut nc, w)?;
     }
 
-    if p_where.is_none() {
+    if p_where.is_none() && !b_complex {
         // The truncate optimization.
-        p.v.add_op4(OP_Clear, tab.tnum as i32, 0, -1, P4::Static(""));
-        let addr = p.v.current_addr() - 1;
-        p.v.change_p4(addr, P4::Dynamic(tab.name.as_bytes().to_vec()));
+        if tab.has_rowid() {
+            p.v.add_op4(OP_Clear, tab.tnum as i32, 0, -1, P4::Static(""));
+            let addr = p.v.current_addr() - 1;
+            p.v.change_p4(addr, P4::Dynamic(tab.name.as_bytes().to_vec()));
+        }
         for idx in &tab.p_index {
-            p.v.add_op2(OP_Clear, idx.tnum as i32, 0);
+            if idx.is_primary_key() && !tab.has_rowid() {
+                p.v.add_op3(OP_Clear, idx.tnum as i32, 0, -1);
+            } else {
+                p.v.add_op2(OP_Clear, idx.tnum as i32, 0);
+            }
         }
         return Ok(());
     }
@@ -343,10 +399,36 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     if !b_complex {
         wcf |= WHERE_ONEPASS_MULTIROW;
     }
-    // A rowid table: initialize the RowSet to an empty set.
-    p.n_mem += 1;
-    let i_row_set = p.n_mem;
-    p.v.add_op2(OP_Null, 0, i_row_set);
+    let pk = if tab.has_rowid() {
+        None
+    } else {
+        tab.pk_index().cloned()
+    };
+    let mut i_row_set = 0;
+    let mut i_pk = 0;
+    let mut n_pk = 1;
+    let mut i_eph_cur = 0;
+    let mut addr_eph_open = 0;
+    match &pk {
+        None => {
+            // A rowid table: initialize the RowSet to an empty set.
+            p.n_mem += 1;
+            i_row_set = p.n_mem;
+            p.v.add_op2(OP_Null, 0, i_row_set);
+        }
+        Some(pk) => {
+            // An ephemeral table holding the PRIMARY KEY of every row to be
+            // deleted.
+            n_pk = pk.n_key_col as i32;
+            i_pk = p.n_mem + 1;
+            p.n_mem += n_pk;
+            i_eph_cur = p.n_tab;
+            p.n_tab += 1;
+            addr_eph_open = p.v.add_op2(OP_OpenEphemeral, i_eph_cur, n_pk);
+            let k = sqlite3_key_info_of_index(pk)?;
+            p.v.append_p4(P4::KeyInfo(Rc::new(k)));
+        }
+    }
 
     let w = sqlite3_where_begin(
         p,
@@ -366,12 +448,29 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         p.v.add_op1(OP_FinishSeek, i_tab_cur);
     }
 
-    // Extract the rowid of the current row.
-    p.n_mem += 1;
-    let i_key = p.n_mem;
-    sqlite3_expr_code_get_column_of_table(p, &tab, i_tab_cur, -1, i_key)?;
+    // Extract the rowid or PRIMARY KEY of the current row.
+    let mut i_key;
+    match &pk {
+        Some(pk) => {
+            for (i, &c) in pk.ai_column.iter().take(n_pk as usize).enumerate() {
+                sqlite3_expr_code_get_column_of_table(
+                    p,
+                    &tab,
+                    i_tab_cur,
+                    c as i32,
+                    i_pk + i as i32,
+                )?;
+            }
+            i_key = i_pk;
+        }
+        None => {
+            p.n_mem += 1;
+            i_key = p.n_mem;
+            sqlite3_expr_code_get_column_of_table(p, &tab, i_tab_cur, -1, i_key)?;
+        }
+    }
 
-    let n_key = 1;
+    let mut n_key = n_pk;
     let mut a_to_open = vec![true; n_idx as usize + 1];
     let mut addr_bypass = 0;
     let mut w = Some(w);
@@ -382,10 +481,26 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         if ai_cur_one_pass[1] >= 0 {
             a_to_open[(ai_cur_one_pass[1] - i_tab_cur) as usize] = false;
         }
+        if addr_eph_open != 0 {
+            p.v.change_to_noop(addr_eph_open);
+        }
         addr_bypass = p.make_label();
     } else {
-        // Add the rowid of the row to be deleted to the RowSet.
-        p.v.add_op2(OP_RowSetAdd, i_row_set, i_key);
+        match &pk {
+            Some(pk) => {
+                // Add the PRIMARY KEY of this row to the ephemeral table.
+                p.n_mem += 1;
+                i_key = p.n_mem;
+                n_key = 0;
+                let aff = sqlite3_index_affinity_str(&tab, pk);
+                p.v.add_op4(OP_MakeRecord, i_pk, n_pk, i_key, P4::Dynamic(aff));
+                p.v.add_op4_int(OP_IdxInsert, i_eph_cur, i_key, i_pk, n_pk);
+            }
+            None => {
+                // Add the rowid of the row to be deleted to the RowSet.
+                p.v.add_op2(OP_RowSetAdd, i_row_set, i_key);
+            }
+        }
         sqlite3_where_end(p, w.take().expect("where"))?;
     }
 
@@ -417,6 +532,9 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         if a_to_open[(i_data_cur - i_tab_cur) as usize] {
             p.v.add_op4_int(OP_NotFound, i_data_cur, addr_bypass, i_key, n_key);
         }
+    } else if pk.is_some() {
+        addr_loop = p.v.add_op1(OP_Rewind, i_eph_cur);
+        p.v.add_op2(OP_RowData, i_eph_cur, i_key);
     } else {
         addr_loop = p.v.add_op3(OP_RowSetRead, i_row_set, 0, i_key);
     }
@@ -425,6 +543,7 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     sqlite3_generate_row_delete(
         p,
         &tab,
+        p_trigger,
         i_data_cur,
         i_idx_cur,
         i_key,
@@ -438,6 +557,9 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     if e_one_pass != ONEPASS_OFF {
         p.resolve_label(addr_bypass);
         sqlite3_where_end(p, w.take().expect("where"))?;
+    } else if pk.is_some() {
+        p.v.add_op2(OP_Next, i_eph_cur, addr_loop + 1);
+        p.v.jump_here(addr_loop);
     } else {
         p.v.goto(addr_loop);
         p.v.jump_here(addr_loop);

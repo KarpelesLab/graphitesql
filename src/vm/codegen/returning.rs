@@ -101,26 +101,29 @@ fn sqlite3_expand_returning(list: &ExprList, tab: &Table) -> ExprList {
 }
 
 /// Turn the column references of a resolved RETURNING expression into
-/// `TK_REGISTER` nodes reading the NEW.* (or OLD.*) row (the
-/// `NC_UBaseReg` branch of `lookupName`).
-fn to_base_reg(e: &mut Expr, i_cursor: i32, reg_base: i32, n_col: i32) {
+/// `TK_REGISTER` nodes reading the NEW.* row (`is_new`, INSERT/UPDATE) or
+/// the OLD.* row (DELETE): the `NC_UBaseReg` branch of `lookupName`.
+fn to_base_reg(e: &mut Expr, i_cursor: i32, reg_base: i32, tab: &Table, is_new: bool) {
     if e.op == TK_COLUMN && e.i_table == i_cursor {
-        let i_col = e.i_column as i32;
+        let i_col = e.i_column;
         e.op = TK_REGISTER;
         e.op2 = TK_COLUMN;
-        // pExpr->iTable is 1 (NEW) for INSERT/UPDATE: iBaseReg +
-        // (nCol+1)*1 + storage(iCol) + 1.
-        e.i_table = reg_base + (n_col + 1) + i_col + 1;
+        // iBaseReg + (nCol+1)*iTable + storage(iCol) + 1, with iTable 1
+        // for NEW and 0 for OLD.
+        e.i_table = reg_base
+            + (tab.n_col() + 1) * i32::from(is_new)
+            + tab.column_to_storage(i_col) as i32
+            + 1;
     }
     if let Some(l) = e.p_left.as_deref_mut() {
-        to_base_reg(l, i_cursor, reg_base, n_col);
+        to_base_reg(l, i_cursor, reg_base, tab, is_new);
     }
     if let Some(r) = e.p_right.as_deref_mut() {
-        to_base_reg(r, i_cursor, reg_base, n_col);
+        to_base_reg(r, i_cursor, reg_base, tab, is_new);
     }
     if let Some(list) = e.x_list.as_mut() {
         for it in &mut list.a {
-            to_base_reg(&mut it.p_expr, i_cursor, reg_base, n_col);
+            to_base_reg(&mut it.p_expr, i_cursor, reg_base, tab, is_new);
         }
     }
 }
@@ -158,8 +161,13 @@ fn returning_column_names(list: &ExprList) -> Vec<String> {
 
 /// `codeReturningTrigger`: store the RETURNING values of the row in
 /// registers `reg_in..` (the trigger's OLD.*/NEW.* layout) into the
-/// RETURNING ephemeral table.
-pub fn code_returning_trigger(p: &mut Parse, tab: &Rc<Table>, reg_in: i32) -> Result<()> {
+/// RETURNING ephemeral table. `is_new` is `eTriggerOp != TK_DELETE`.
+pub fn code_returning_trigger(
+    p: &mut Parse,
+    tab: &Rc<Table>,
+    reg_in: i32,
+    is_new: bool,
+) -> Result<()> {
     let Some(ret) = p.ins.p_returning.clone() else {
         return Ok(());
     };
@@ -199,7 +207,7 @@ pub fn code_returning_trigger(p: &mut Parse, tab: &Rc<Table>, reg_in: i32) -> Re
         p.n_tab += 1;
     }
     for it in &mut new_list.a {
-        to_base_reg(&mut it.p_expr, i_cursor, reg_in, tab.n_col());
+        to_base_reg(&mut it.p_expr, i_cursor, reg_in, tab, is_new);
     }
     let n_col = new_list.n_expr();
     let reg = p.n_mem + 1;

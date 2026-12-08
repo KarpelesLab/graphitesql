@@ -1,30 +1,31 @@
-//! UPDATE code generation (update.c): `sqlite3Update` for rowid tables —
-//! the one-pass WHERE loop (single and multi-row), the two-pass loop over
-//! an ephemeral table of rowids, rowid-changing updates (`chngRowid`),
-//! `UPDATE OR <conflict>`, and index maintenance limited to the indexes
-//! whose columns (or partial-index WHERE clause) change. The oracle is
+//! UPDATE code generation (update.c): `sqlite3Update` — the one-pass
+//! WHERE loop (single and multi-row), the two-pass loop over an ephemeral
+//! table of rowids or PRIMARY KEYs (WITHOUT ROWID), rowid and PRIMARY KEY
+//! changes, `UPDATE OR <conflict>` including REPLACE, generated columns,
+//! CHECK/STRICT/NOT NULL constraints, partial and expression indexes,
+//! RETURNING, and the `DO UPDATE` of an UPSERT (`pUpsert`). The oracle is
 //! built with `SQLITE_ENABLE_PREUPDATE_HOOK`, so the old row is "deleted"
 //! with an `OP_Delete … OPFLAG_ISNOOP` before the new record is inserted
-//! (a real delete when the rowid changes).
+//! (a real delete when the key changes).
 //!
 //! The oracle has no `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`, so `UPDATE …
 //! ORDER BY/LIMIT` is a syntax error there; the VM declines it.
 //!
 //! Not ported yet (`Unsupported`): `UPDATE … FROM` (`updateFromSelect`,
-//! needs joins in select.c), row-value assignments, triggers, foreign keys,
-//! `RETURNING`, `WITH`, REPLACE conflict resolution (needs
-//! `sqlite3GenerateConstraintChecks`' `pbMayReplace`), generated columns,
-//! STRICT and CHECK tables, and changed partial/expression indexes (their
-//! constraint checks live in insert.c), WITHOUT ROWID tables, views.
+//! needs sqlite3Select into an ephemeral table), `SET (a, b) = (SELECT …)`,
+//! `WITH`, triggers other than RETURNING, foreign keys, views.
 
 use super::Parse;
+use super::autoinc::sqlite3_autoincrement_end;
 use super::build::*;
 use super::delete::{XN_EXPR, index_self_expr, sqlite3_generate_row_index_delete};
 use super::expr::*;
+use super::generated::{sqlite3_column_gen_expr, sqlite3_compute_generated_columns};
 use super::insert::*;
 use super::is_rowid_name;
-use super::resolve::{NameContext, sqlite3_resolve_expr_names};
+use super::resolve::{NC_IdxExpr, NC_PartIdx, NameContext, sqlite3_resolve_expr_names};
 use super::tree::*;
+use super::upsert::{Upsert, upsert_rewrite_excluded};
 use crate::error::{Error, Result};
 use crate::sql::ast;
 use crate::vm::opcodes::*;
@@ -32,6 +33,8 @@ use crate::vm::planner::*;
 use crate::vm::schema::*;
 use crate::vm::vdbe::*;
 use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -48,11 +51,7 @@ fn on_conflict_code(oc: ast::OnConflict) -> u8 {
 
 /// The table shapes UPDATE handles.
 fn check_update_table(tab: &Table) -> Result<()> {
-    if !tab.has_rowid()
-        || tab.tab_flags & (TF_STRICT | TF_HAS_GENERATED) != 0
-        || !tab.checks.is_empty()
-        || tab.has_fkeys
-    {
+    if tab.has_fkeys {
         return Err(Error::Unsupported("vm: UPDATE table shape not ported"));
     }
     if tab.name.len() >= 7 && tab.name[..7].eq_ignore_ascii_case("sqlite_") {
@@ -111,7 +110,7 @@ fn index_column_is_being_updated(
             "vm: expression index without expression",
         ));
     };
-    let e = index_self_expr(p, tab, ae, -1)?;
+    let e = index_self_expr(p, tab, ae, -1, NC_IdxExpr)?;
     Ok(sqlite3_expr_references_updated_column(
         &e, a_x_ref, chng_rowid,
     ))
@@ -128,19 +127,18 @@ fn index_where_clause_might_change(
     let Some(w) = &idx.p_part_idx_where else {
         return Ok(false);
     };
-    let e = index_self_expr(p, tab, w, -1)?;
+    let e = index_self_expr(p, tab, w, -1, NC_PartIdx)?;
     Ok(sqlite3_expr_references_updated_column(
         &e, a_x_ref, chng_rowid,
     ))
 }
 
-/// `sqlite3Update`.
+/// `sqlite3Update` for an UPDATE statement: build the arguments and run
+/// [`sqlite3_update_impl`].
 pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
-    if !s.ctes.is_empty()
-        || !s.row_assignments.is_empty()
-        || s.from.is_some()
-        || !s.returning.is_empty()
-    {
+    if !s.ctes.is_empty() || !s.row_assignments.is_empty() || s.from.is_some() {
+        // `UPDATE … FROM` (updateFromSelect) and `SET (a, b) = (SELECT …)`
+        // need sqlite3Select into an ephemeral table / subquery codegen.
         return Err(Error::Unsupported("vm: UPDATE clause not ported"));
     }
     if !s.order_by.is_empty() || s.limit.is_some() || s.offset.is_some() {
@@ -152,15 +150,18 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
     } else {
         OE_DEFAULT
     };
-    let mut changes: Vec<(alloc::string::String, Expr)> = Vec::new();
+    if !s.returning.is_empty() {
+        super::returning::sqlite3_add_returning(p, &s.returning)?;
+    }
+    let mut changes: Vec<(String, Expr)> = Vec::new();
     for (name, e) in &s.assignments {
         changes.push((name.clone(), expr_from_ast(e, &mut p.vars)?));
     }
-    let mut p_where = match &s.where_clause {
+    let p_where = match &s.where_clause {
         Some(w) => Some(expr_from_ast(w, &mut p.vars)?),
         None => None,
     };
-    let mut src = sqlite3_src_list_single(
+    let src = sqlite3_src_list_single(
         p,
         &s.table,
         s.schema.as_deref(),
@@ -168,17 +169,61 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         s.index_hint.as_ref(),
     )?;
     p.n_tab = 0;
+    sqlite3_update_impl(p, src, changes, p_where, on_error, None)
+}
+
+/// `sqlite3Update` (update.c). `p_upsert` is the ON CONFLICT clause whose
+/// `DO UPDATE` is being coded (`sqlite3UpsertDoUpdate`): the cursors are
+/// already open and positioned on the conflicting row.
+///
+/// The only trigger that can exist is the RETURNING one (an AFTER
+/// trigger); foreign keys keep the statement on the legacy engine.
+pub fn sqlite3_update_impl(
+    p: &mut Parse,
+    mut src: SrcList,
+    mut changes: Vec<(String, Expr)>,
+    mut p_where: Option<Expr>,
+    on_error: u8,
+    p_upsert: Option<&Upsert>,
+) -> Result<()> {
     let tab = src.a[0].p_tab.clone().expect("table");
     check_update_table(&tab)?;
+    if !tab.has_rowid() {
+        // The program is ported (and matches EXPLAIN when compiled), but the
+        // VM's OP_IdxInsert compares whole records, so the new PRIMARY KEY
+        // entry would not replace the old one with the same key: keep
+        // WITHOUT ROWID updates on the legacy engine until it compares the
+        // nKeyField prefix like sqlite3BtreeInsert.
+        return Err(Error::Unsupported("vm: UPDATE of a WITHOUT ROWID table"));
+    }
     p.v.b_is_reader = false;
+    // sqlite3TriggersExist: the RETURNING trigger (also for an UPSERT's DO
+    // UPDATE), an AFTER trigger.
+    let p_trigger = p.ins.p_returning.is_some();
+    let tmask_before = false;
 
     // Allocate cursors for the table and for all indices.
     let i_base_cur = p.n_tab;
-    let i_data_cur = i_base_cur;
+    let mut i_data_cur = i_base_cur;
     p.n_tab += 1;
-    let i_idx_cur = i_data_cur + 1;
+    let mut i_idx_cur = i_data_cur + 1;
+    let pk: Option<Rc<Index>> = if tab.has_rowid() {
+        None
+    } else {
+        tab.pk_index().cloned()
+    };
     let n_idx = tab.p_index.len();
-    p.n_tab += n_idx as i32;
+    for idx in &tab.p_index {
+        if pk.as_ref().is_some_and(|k| Rc::ptr_eq(k, idx)) {
+            i_data_cur = p.n_tab;
+        }
+        p.n_tab += 1;
+    }
+    if let Some(u) = p_upsert {
+        i_data_cur = u.i_data_cur;
+        i_idx_cur = u.i_idx_cur;
+        p.n_tab = i_base_cur;
+    }
     src.a[0].i_cursor = i_data_cur;
 
     let n_col = tab.n_col() as usize;
@@ -186,9 +231,20 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
     let mut a_to_open = vec![true; n_idx + 1];
 
     // Resolve the SET expressions; find the column each one changes.
+    let excluded_ok = p_upsert.is_some()
+        && !src.a[0]
+            .z_alias
+            .as_deref()
+            .unwrap_or(&src.a[0].z_name)
+            .eq_ignore_ascii_case("excluded");
     let mut chng_rowid = false;
+    let mut chng_pk = false;
     let mut i_rowid_expr: Option<usize> = None;
     for (i, (name, e)) in changes.iter_mut().enumerate() {
+        if excluded_ok {
+            let u = p_upsert.expect("upsert");
+            upsert_rewrite_excluded(e, &tab, u.reg_data);
+        }
         {
             let mut nc = NameContext {
                 p_src_list: Some(&mut src),
@@ -198,14 +254,21 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         }
         match tab.column_index(name) {
             Some(j) => {
+                let col = &tab.a_col[j];
                 if j as i16 == tab.i_pkey {
                     chng_rowid = true;
                     i_rowid_expr = Some(i);
+                } else if pk.is_some() && col.col_flags & COLFLAG_PRIMKEY != 0 {
+                    chng_pk = true;
+                } else if col.col_flags & COLFLAG_GENERATED != 0 {
+                    let msg = format!("cannot UPDATE generated column \"{}\"", col.name);
+                    p.error_msg(msg.clone());
+                    return Err(Error::Error(msg));
                 }
                 a_x_ref[j] = i as i32;
             }
             None => {
-                if is_rowid_name(name) {
+                if pk.is_none() && is_rowid_name(name) {
                     chng_rowid = true;
                     i_rowid_expr = Some(i);
                 } else {
@@ -216,8 +279,28 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
             }
         }
     }
-    // No WITHOUT ROWID tables, so chngPk is always 0.
-    let chng_key = chng_rowid;
+    let chng_key = chng_rowid || chng_pk;
+
+    // Mark generated columns as changing if their generator expressions
+    // reference changing columns.
+    if tab.tab_flags & TF_HAS_GENERATED != 0 {
+        loop {
+            let mut b_progress = false;
+            for i in 0..n_col {
+                if a_x_ref[i] >= 0 || tab.a_col[i].col_flags & COLFLAG_GENERATED == 0 {
+                    continue;
+                }
+                let e = sqlite3_column_gen_expr(p, &tab, i)?;
+                if sqlite3_expr_references_updated_column(&e, &a_x_ref, chng_rowid) {
+                    a_x_ref[i] = 99999;
+                    b_progress = true;
+                }
+            }
+            if !b_progress {
+                break;
+            }
+        }
+    }
 
     // The SET expressions are not used inside the WHERE loop.
     src.a[0].col_used = 0;
@@ -227,7 +310,9 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
     let mut a_reg_idx: Vec<i32> = Vec::with_capacity(n_idx + 1);
     for (n, idx) in tab.p_index.iter().enumerate() {
         let mut reg = 0;
-        if chng_key || index_where_clause_might_change(p, &tab, idx, &a_x_ref, chng_rowid)? {
+        let is_pk = pk.as_ref().is_some_and(|k| Rc::ptr_eq(k, idx));
+        if chng_key || is_pk || index_where_clause_might_change(p, &tab, idx, &a_x_ref, chng_rowid)?
+        {
             p.n_mem += 1;
             reg = p.n_mem;
             p.n_mem += idx.n_column as i32;
@@ -246,11 +331,6 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         }
         if reg == 0 {
             a_to_open[n + 1] = false;
-        } else if idx.p_part_idx_where.is_some() || idx.b_has_expr {
-            // The constraint checks of insert.rs do not handle these yet.
-            return Err(Error::Unsupported(
-                "vm: UPDATE of a partial/expression index",
-            ));
         }
         a_reg_idx.push(reg);
     }
@@ -261,7 +341,7 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         a_to_open.iter_mut().for_each(|x| *x = true);
     }
 
-    p.begin_write_operation(false, 0);
+    p.begin_write_operation(p_trigger, 0);
 
     // Allocate the required registers. regRowSet and aRegIdx[nAllIdx] share
     // a register until the two-pass algorithm needs its own.
@@ -269,7 +349,12 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
     p.n_mem += 1;
     let reg_old_rowid = p.n_mem;
     let mut reg_new_rowid = reg_old_rowid;
-    if chng_key {
+    let mut reg_old = 0;
+    if chng_pk || p_trigger {
+        reg_old = p.n_mem + 1;
+        p.n_mem += n_col as i32;
+    }
+    if chng_key || p_trigger {
         p.n_mem += 1;
         reg_new_rowid = p.n_mem;
     }
@@ -278,6 +363,10 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
 
     // Resolve the WHERE clause.
     if let Some(w) = &mut p_where {
+        if excluded_ok {
+            let u = p_upsert.expect("upsert");
+            upsert_rewrite_excluded(w, &tab, u.reg_data);
+        }
         let mut nc = NameContext {
             p_src_list: Some(&mut src),
             nc_flags: 0,
@@ -288,94 +377,165 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
     let label_break = p.make_label();
     let mut label_continue = label_break;
 
-    p.v.add_op3(OP_Null, 0, reg_row_set, reg_old_rowid);
-    let i_eph = p.n_tab;
-    p.n_tab += 1;
-    let addr_open = p.v.add_op3(OP_OpenEphemeral, i_eph, 0, reg_row_set);
-
-    // Begin the database scan. A multi-row one-pass strategy is not
-    // considered when something might disrupt the scan cursor: the rowid
-    // changes, REPLACE handlers, or subqueries in the WHERE clause.
-    let mut flags = WHERE_ONEPASS_DESIRED;
-    if !chng_key && !b_replace && !p_where.as_ref().is_some_and(|w| w.has(EP_Subquery)) {
-        flags |= WHERE_ONEPASS_MULTIROW;
+    let mut i_eph = 0;
+    let mut addr_open = 0;
+    let mut i_pk = 0;
+    let mut n_pk = 0;
+    let mut reg_key = 0;
+    let mut n_key = 0;
+    if tab.has_rowid() {
+        p.v.add_op3(OP_Null, 0, reg_row_set, reg_old_rowid);
+        i_eph = p.n_tab;
+        p.n_tab += 1;
+        addr_open = p.v.add_op3(OP_OpenEphemeral, i_eph, 0, reg_row_set);
+    } else {
+        let k = pk.as_ref().expect("PRIMARY KEY");
+        n_pk = k.n_key_col as i32;
+        i_pk = p.n_mem + 1;
+        p.n_mem += n_pk;
+        p.n_mem += 1;
+        reg_key = p.n_mem;
+        if p_upsert.is_none() {
+            let n_eph_col = n_pk;
+            i_eph = p.n_tab;
+            p.n_tab += 1;
+            p.v.add_op3(OP_Null, 0, i_pk, i_pk + n_pk - 1);
+            addr_open = p.v.add_op2(OP_OpenEphemeral, i_eph, n_eph_col);
+            let mut ki = sqlite3_key_info_of_index(k)?;
+            ki.n_all_field = n_eph_col as u16;
+            p.v.append_p4(P4::KeyInfo(Rc::new(ki)));
+        }
     }
-    let w = sqlite3_where_begin(
-        p,
-        &src,
-        p_where.as_ref(),
-        None,
-        None,
-        None,
-        flags,
-        i_idx_cur,
-    )?;
-    // A one-pass strategy that might update more than one row may not be
-    // used if any column of the index used for the scan is being updated.
-    let (mut e_one_pass, ai_cur_one_pass) = w.ok_one_pass();
-    let mut b_finish_seek = w.uses_deferred_seek();
-    if e_one_pass != ONEPASS_SINGLE {
-        p.multi_write();
-        if e_one_pass == ONEPASS_MULTI {
-            let i_cur = ai_cur_one_pass[1];
-            if i_cur >= 0 && i_cur != i_data_cur && a_to_open[(i_cur - i_base_cur) as usize] {
-                e_one_pass = ONEPASS_OFF;
+
+    let mut w = None;
+    let mut e_one_pass;
+    let mut ai_cur_one_pass = [-1, -1];
+    let mut b_finish_seek;
+    if p_upsert.is_some() {
+        // The cursors are already open and positioned on the row.
+        e_one_pass = ONEPASS_SINGLE;
+        if let Some(wh) = &p_where {
+            sqlite3_expr_if_false(p, wh, label_break, SQLITE_JUMPIFNULL)?;
+        }
+        b_finish_seek = false;
+    } else {
+        // Begin the database scan. A multi-row one-pass strategy is not
+        // considered when something might disrupt the scan cursor.
+        let mut flags = WHERE_ONEPASS_DESIRED;
+        if !p_trigger
+            && !chng_key
+            && !b_replace
+            && !p_where.as_ref().is_some_and(|w| w.has(EP_Subquery))
+        {
+            flags |= WHERE_ONEPASS_MULTIROW;
+        }
+        let wi = sqlite3_where_begin(
+            p,
+            &src,
+            p_where.as_ref(),
+            None,
+            None,
+            None,
+            flags,
+            i_idx_cur,
+        )?;
+        // A one-pass strategy that might update more than one row may not
+        // be used if any column of the index used for the scan changes.
+        let (e, ai) = wi.ok_one_pass();
+        e_one_pass = e;
+        ai_cur_one_pass = ai;
+        b_finish_seek = wi.uses_deferred_seek();
+        if e_one_pass != ONEPASS_SINGLE {
+            p.multi_write();
+            if e_one_pass == ONEPASS_MULTI {
+                let i_cur = ai_cur_one_pass[1];
+                if i_cur >= 0 && i_cur != i_data_cur && a_to_open[(i_cur - i_base_cur) as usize] {
+                    e_one_pass = ONEPASS_OFF;
+                }
             }
         }
+        w = Some(wi);
     }
 
-    // Read the rowid of the current row of the WHERE scan: into the
-    // ephemeral table (two-pass) or left in regOldRowid (one-pass).
-    p.v.add_op2(OP_Rowid, i_data_cur, reg_old_rowid);
-    if e_one_pass == ONEPASS_OFF {
-        p.n_mem += 1;
-        a_reg_idx[n_idx] = p.n_mem;
-        p.v.add_op3(OP_Insert, i_eph, reg_row_set, reg_old_rowid);
+    if tab.has_rowid() {
+        // Read the rowid of the current row of the WHERE scan: into the
+        // ephemeral table (two-pass) or left in regOldRowid (one-pass).
+        p.v.add_op2(OP_Rowid, i_data_cur, reg_old_rowid);
+        if e_one_pass == ONEPASS_OFF {
+            p.n_mem += 1;
+            a_reg_idx[n_idx] = p.n_mem;
+            p.v.add_op3(OP_Insert, i_eph, reg_row_set, reg_old_rowid);
+        } else {
+            p.v.change_to_noop(addr_open);
+        }
     } else {
-        p.v.change_to_noop(addr_open);
+        // Read the PRIMARY KEY of the current row.
+        let k = pk.as_ref().expect("PRIMARY KEY");
+        for (i, &c) in k.ai_column.iter().take(n_pk as usize).enumerate() {
+            sqlite3_expr_code_get_column_of_table(p, &tab, i_data_cur, c as i32, i_pk + i as i32)?;
+        }
+        if e_one_pass != ONEPASS_OFF {
+            if addr_open != 0 {
+                p.v.change_to_noop(addr_open);
+            }
+            n_key = n_pk;
+            reg_key = i_pk;
+        } else {
+            let aff = sqlite3_index_affinity_str(&tab, k);
+            p.v.add_op4(OP_MakeRecord, i_pk, n_pk, reg_key, P4::Dynamic(aff));
+            p.v.add_op4_int(OP_IdxInsert, i_eph, reg_key, i_pk, n_pk);
+        }
     }
 
-    let mut w = Some(w);
-    if e_one_pass != ONEPASS_MULTI {
-        sqlite3_where_end(p, w.take().expect("where"))?;
-    }
+    let mut addr_top = 0;
+    if p_upsert.is_none() {
+        if e_one_pass != ONEPASS_MULTI {
+            sqlite3_where_end(p, w.take().expect("where"))?;
+        }
 
-    // Open every index that needs updating.
-    if e_one_pass != ONEPASS_OFF {
-        if ai_cur_one_pass[0] >= 0 {
-            a_to_open[(ai_cur_one_pass[0] - i_base_cur) as usize] = false;
+        // Open every index that needs updating.
+        if e_one_pass != ONEPASS_OFF {
+            if ai_cur_one_pass[0] >= 0 {
+                a_to_open[(ai_cur_one_pass[0] - i_base_cur) as usize] = false;
+            }
+            if ai_cur_one_pass[1] >= 0 {
+                a_to_open[(ai_cur_one_pass[1] - i_base_cur) as usize] = false;
+            }
         }
-        if ai_cur_one_pass[1] >= 0 {
-            a_to_open[(ai_cur_one_pass[1] - i_base_cur) as usize] = false;
-        }
-    }
-    let addr_once =
-        if e_one_pass == ONEPASS_MULTI && (n_idx as i32 - i32::from(ai_cur_one_pass[1] >= 0)) > 0 {
+        let addr_once = if e_one_pass == ONEPASS_MULTI
+            && (n_idx as i32 - i32::from(ai_cur_one_pass[1] >= 0)) > 0
+        {
             p.v.add_op0(OP_Once)
         } else {
             0
         };
-    sqlite3_open_table_and_indices(p, &tab, OP_OpenWrite, 0, i_base_cur, Some(&a_to_open))?;
-    if addr_once != 0 {
-        p.v.jump_here_or_pop_inst(addr_once);
-    }
+        sqlite3_open_table_and_indices(p, &tab, OP_OpenWrite, 0, i_base_cur, Some(&a_to_open))?;
+        if addr_once != 0 {
+            p.v.jump_here_or_pop_inst(addr_once);
+        }
 
-    // Top of the update loop.
-    let mut addr_top = 0;
-    if e_one_pass != ONEPASS_OFF {
-        if ai_cur_one_pass[0] != i_data_cur && ai_cur_one_pass[1] != i_data_cur {
-            // Only a WITHOUT ROWID table gets here (pPk != 0).
-            return Err(Error::Unsupported("vm: WITHOUT ROWID UPDATE"));
-        }
-        if e_one_pass != ONEPASS_SINGLE {
+        // Top of the update loop.
+        if e_one_pass != ONEPASS_OFF {
+            if ai_cur_one_pass[0] != i_data_cur && ai_cur_one_pass[1] != i_data_cur {
+                p.v.add_op4_int(OP_NotFound, i_data_cur, label_break, reg_key, n_key);
+            }
+            if e_one_pass != ONEPASS_SINGLE {
+                label_continue = p.make_label();
+            }
+            let r = if pk.is_some() { reg_key } else { reg_old_rowid };
+            p.v.add_op2(OP_IsNull, r, label_break);
+        } else if pk.is_some() {
             label_continue = p.make_label();
+            p.v.add_op2(OP_Rewind, i_eph, label_break);
+            addr_top = p.v.current_addr();
+            p.v.add_op2(OP_RowData, i_eph, reg_key);
+            p.v.add_op4_int(OP_NotFound, i_data_cur, label_continue, reg_key, 0);
+        } else {
+            p.v.add_op2(OP_Rewind, i_eph, label_break);
+            label_continue = p.make_label();
+            addr_top = p.v.add_op2(OP_Rowid, i_eph, reg_old_rowid);
+            p.v.add_op3(OP_NotExists, i_data_cur, label_continue, reg_old_rowid);
         }
-        p.v.add_op2(OP_IsNull, reg_old_rowid, label_break);
-    } else {
-        p.v.add_op2(OP_Rewind, i_eph, label_break);
-        label_continue = p.make_label();
-        addr_top = p.v.add_op2(OP_Rowid, i_eph, reg_old_rowid);
-        p.v.add_op3(OP_NotExists, i_data_cur, label_continue, reg_old_rowid);
     }
 
     // The new rowid, when it changes.
@@ -387,26 +547,54 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         p.may_abort();
     }
 
-    // The new row's content.
-    for (i, (&j, k)) in a_x_ref.iter().zip(reg_new..).enumerate() {
-        if i as i16 == tab.i_pkey {
-            p.v.add_op2(OP_Null, 0, k);
-        } else if j >= 0 {
-            let e = changes[j as usize].1.clone();
-            sqlite3_expr_code(p, &e, k)?;
-        } else {
-            sqlite3_expr_code_get_column_of_table(p, &tab, i_data_cur, i as i32, k)?;
-            b_finish_seek = false;
+    // The old content of the row, when the PRIMARY KEY changes or a trigger
+    // reads OLD.*. The RETURNING trigger of an UPSERT is an INSERT
+    // trigger: sqlite3TriggerColmask finds no OLD.* columns for it.
+    if chng_pk || p_trigger {
+        let all_old = p_trigger && p_upsert.is_none();
+        for i in 0..n_col {
+            let k = tab.column_to_storage(i as i16) as i32 + reg_old;
+            if all_old || tab.a_col[i].col_flags & COLFLAG_PRIMKEY != 0 {
+                sqlite3_expr_code_get_column_of_table(p, &tab, i_data_cur, i as i32, k)?;
+            } else {
+                p.v.add_op2(OP_Null, 0, k);
+            }
+        }
+        if !chng_rowid && pk.is_none() {
+            p.v.add_op2(OP_Copy, reg_old_rowid, reg_new_rowid);
         }
     }
 
-    // Constraint checks.
-    if b_replace {
-        // C reads back `bReplace` from sqlite3GenerateConstraintChecks'
-        // pbMayReplace; the insert.rs port does not report it yet.
-        return Err(Error::Unsupported("vm: REPLACE in UPDATE"));
+    // The new row's content.
+    let mut k = reg_new;
+    for i in 0..n_col {
+        let col_flags = tab.a_col[i].col_flags;
+        if i as i16 == tab.i_pkey {
+            p.v.add_op2(OP_Null, 0, k);
+        } else if col_flags & COLFLAG_GENERATED != 0 {
+            if col_flags & COLFLAG_VIRTUAL != 0 {
+                k -= 1;
+            }
+        } else {
+            let j = a_x_ref[i];
+            if j >= 0 {
+                let e = changes[j as usize].1.clone();
+                sqlite3_expr_code(p, &e, k)?;
+            } else {
+                // No BEFORE trigger: always load the unchanged column.
+                debug_assert!(!tmask_before);
+                sqlite3_expr_code_get_column_of_table(p, &tab, i_data_cur, i as i32, k)?;
+                b_finish_seek = false;
+            }
+        }
+        k += 1;
     }
-    sqlite3_generate_constraint_checks(
+    if tab.tab_flags & TF_HAS_GENERATED != 0 {
+        sqlite3_compute_generated_columns(p, reg_new, &tab)?;
+    }
+
+    // Constraint checks.
+    sqlite3_generate_constraint_checks_full(
         p,
         &tab,
         &a_reg_idx,
@@ -417,11 +605,18 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         chng_key,
         on_error,
         label_continue,
+        &mut b_replace,
         Some(&a_x_ref),
+        None,
     )?;
-    // The constraint checks may have moved cursor iDataCur: reseek it.
+    // REPLACE handling or a changed key may have moved cursor iDataCur:
+    // reseek it.
     if b_replace || chng_key {
-        p.v.add_op3(OP_NotExists, i_data_cur, label_continue, reg_old_rowid);
+        if pk.is_some() {
+            p.v.add_op4_int(OP_NotFound, i_data_cur, label_continue, reg_key, n_key);
+        } else {
+            p.v.add_op3(OP_NotExists, i_data_cur, label_continue, reg_old_rowid);
+        }
     }
 
     // Delete the index entries of the current record.
@@ -429,7 +624,7 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
     if b_finish_seek {
         p.v.add_op1(OP_FinishSeek, i_data_cur);
     }
-    // Delete the old record when the rowid changes; otherwise a no-op
+    // Delete the old record when the key changes; otherwise a no-op
     // OP_Delete invokes the pre-update hook.
     p.v.add_op3(
         OP_Delete,
@@ -461,6 +656,11 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         false,
     );
 
+    // AFTER triggers: the RETURNING trigger.
+    if p_trigger {
+        super::returning::code_returning_trigger(p, &tab, reg_old_rowid, true)?;
+    }
+
     // Repeat with the next record to update.
     if e_one_pass == ONEPASS_SINGLE {
         // Nothing to do at end-of-loop for a single-pass.
@@ -472,5 +672,9 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         p.v.add_op2(OP_Next, i_eph, addr_top);
     }
     p.resolve_label(label_break);
+
+    if p_upsert.is_none() {
+        sqlite3_autoincrement_end(p);
+    }
     Ok(())
 }

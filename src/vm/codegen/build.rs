@@ -15,10 +15,23 @@ use alloc::vec::Vec;
 
 /// `sqlite3OpenTable` (insert.c): open cursor `i_cur` on table `tab`.
 /// (`sqlite3TableLock` is a no-op: graphite has no shared cache locks.)
+///
+/// A WITHOUT ROWID table opens its PRIMARY KEY index.
 pub fn sqlite3_open_table(p: &mut Parse, i_cur: i32, i_db: i32, tab: &Table, opcode: u8) {
-    debug_assert!(tab.has_rowid());
-    p.v.add_op4_int(opcode, i_cur, tab.tnum as i32, i_db, tab.n_col());
-    p.v.comment(tab.name.clone());
+    if tab.has_rowid() {
+        p.v.add_op4_int(opcode, i_cur, tab.tnum as i32, i_db, tab.n_nv_col());
+        p.v.comment(tab.name.clone());
+    } else {
+        let pk = tab
+            .pk_index()
+            .expect("WITHOUT ROWID table has a PRIMARY KEY");
+        p.v.add_op3(opcode, i_cur, pk.tnum as i32, i_db);
+        match sqlite3_key_info_of_index(pk) {
+            Ok(k) => p.v.append_p4(P4::KeyInfo(Rc::new(k))),
+            Err(e) => p.error_msg(e.to_string()),
+        }
+        p.v.comment(tab.name.clone());
+    }
 }
 
 /// `sqlite3VdbeSetP4KeyInfo`: set the last op's P4 to the index's KeyInfo.
@@ -67,7 +80,30 @@ pub fn sqlite3_primary_key_index(tab: &Table) -> Option<&Rc<Index>> {
 /// `sqlite3LocateTableItem` + `sqlite3SrcListAppend` for a single named
 /// main-database table: resolve `name` and allocate its cursor
 /// (`sqlite3SrcListAssignCursors`).
+///
+/// Tables the read path does not handle yet are refused here: a table with
+/// VIRTUAL generated columns and indexes (the covering-index rewrite of
+/// `sqlite3WhereEnd` does not map storage columns yet). DML that does not
+/// plan a scan uses [`sqlite3_src_list_single_dml`].
 pub fn sqlite3_src_list_single(
+    p: &mut Parse,
+    name: &str,
+    schema: Option<&str>,
+    alias: Option<&str>,
+    hint: Option<&ast::IndexHint>,
+) -> Result<SrcList> {
+    let l = sqlite3_src_list_single_dml(p, name, schema, alias, hint)?;
+    let tab = l.a[0].p_tab.as_ref().expect("table");
+    if tab.tab_flags & TF_HAS_VIRTUAL != 0 && !tab.p_index.is_empty() {
+        return Err(Error::Unsupported("vm: VIRTUAL columns with indexes"));
+    }
+    Ok(l)
+}
+
+/// [`sqlite3_src_list_single`] without the read-path restrictions, for the
+/// statements that never plan a scan of the table (INSERT, the truncate
+/// DELETE).
+pub fn sqlite3_src_list_single_dml(
     p: &mut Parse,
     name: &str,
     schema: Option<&str>,

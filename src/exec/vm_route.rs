@@ -181,10 +181,6 @@ impl Connection {
         if !self.vm_sync_schema() {
             return None;
         }
-        if self.ignore_check_constraints && matches!(stmt, Statement::Insert(_)) {
-            // SQLITE_IgnoreChecks is not passed to the code generator.
-            return None;
-        }
         // planner package: the LIKE optimization is planned for the default
         // (case-insensitive) `like`; PRAGMA case_sensitive_like re-registers it.
         if self.case_sensitive_like {
@@ -192,7 +188,11 @@ impl Connection {
         }
         let cookie = self.backend.source().header().schema_cookie;
         let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
-        match vm::codegen::sqlite3_prepare(stmt, Rc::clone(&schema)) {
+        match vm::codegen::sqlite3_prepare_flags(
+            stmt,
+            Rc::clone(&schema),
+            self.ignore_check_constraints,
+        ) {
             Ok(prog) => Some(Ok(prog)),
             Err(crate::error::Error::Unsupported(_)) => None,
             // The VM's catalogue does not model `sqlite_schema`, virtual and
@@ -260,9 +260,11 @@ impl Connection {
     fn vm_stmt_cache(&self) -> Option<Rc<VmStmtCache>> {
         let cookie = self.backend.source().header().schema_cookie;
         self.schema
-            .memo(&alloc::format!("vm:stmts:{cookie}"), || {
-                Ok(VmStmtCache::default())
-            })
+            // SQLITE_IgnoreChecks changes the programs (DML package 2).
+            .memo(
+                &alloc::format!("vm:stmts:{cookie}:{}", self.ignore_check_constraints),
+                || Ok(VmStmtCache::default()),
+            )
             .ok()
     }
 

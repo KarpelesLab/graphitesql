@@ -13,6 +13,7 @@ pub mod delete;
 pub mod expr;
 pub mod from;
 pub mod func;
+pub mod generated;
 pub mod insert;
 pub mod resolve;
 pub mod returning;
@@ -89,6 +90,12 @@ pub struct Parse {
     pub explain: u8,
     /// `addrExplain`: address of the current (parent) `OP_Explain`.
     pub addr_explain: i32,
+    /// DML package 2: the transient `COLFLAG_NOTAVAIL`/`COLFLAG_BUSY` bits
+    /// of generated columns being coded.
+    pub gen_cols: generated::GenParse,
+    /// DML package 2: `db->flags & SQLITE_IgnoreChecks` (`PRAGMA
+    /// ignore_check_constraints`): CHECK constraints are not coded.
+    pub ignore_checks: bool,
 }
 
 impl Parse {
@@ -117,6 +124,8 @@ impl Parse {
             agg: aggregate::AggParse::default(),
             explain: 0,
             addr_explain: 0,
+            gen_cols: generated::GenParse::default(),
+            ignore_checks: false,
         };
         p.v.add_op2(OP_Init, 0, 1);
         p
@@ -269,7 +278,18 @@ impl Parse {
 /// `schema` is the main database's catalog. Returns `Unsupported` for any
 /// statement (or part of one) not yet ported.
 pub fn sqlite3_prepare(stmt: &Statement, schema: Rc<VmSchema>) -> Result<Vdbe> {
+    sqlite3_prepare_flags(stmt, schema, false)
+}
+
+/// [`sqlite3_prepare`] with the connection flags that change the generated
+/// code: `ignore_checks` is `SQLITE_IgnoreChecks`.
+pub fn sqlite3_prepare_flags(
+    stmt: &Statement,
+    schema: Rc<VmSchema>,
+    ignore_checks: bool,
+) -> Result<Vdbe> {
     let mut p = Parse::new(schema);
+    p.ignore_checks = ignore_checks;
     match stmt {
         Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s)?,
         Statement::Insert(i) => insert::sqlite3_insert(&mut p, i)?,

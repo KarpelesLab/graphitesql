@@ -94,6 +94,14 @@ pub const TF_AUTOINCREMENT: u32 = 0x0000_0008;
 pub const TF_STRICT: u32 = 0x0001_0000;
 /// `TF_HasGenerated` (virtual or stored generated columns).
 pub const TF_HAS_GENERATED: u32 = 0x0000_0060;
+/// `TF_HasVirtual`: one or more VIRTUAL generated columns.
+pub const TF_HAS_VIRTUAL: u32 = 0x0000_0020;
+/// `TF_HasStored`: one or more STORED generated columns.
+pub const TF_HAS_STORED: u32 = 0x0000_0040;
+/// `TF_NoVisibleRowid`: no user-visible "rowid" column.
+pub const TF_NO_VISIBLE_ROWID: u32 = 0x0000_0200;
+/// `TF_HasNotNull`: contains NOT NULL constraints.
+pub const TF_HAS_NOT_NULL: u32 = 0x0000_0800;
 
 /// `COLFLAG_PRIMKEY`.
 pub const COLFLAG_PRIMKEY: u16 = 0x0001;
@@ -109,6 +117,12 @@ pub const COLFLAG_STORED: u16 = 0x0040;
 pub const COLFLAG_GENERATED: u16 = 0x0060;
 /// `COLFLAG_HASCOLL`.
 pub const COLFLAG_HASCOLL: u16 = 0x0200;
+/// `COLFLAG_NOTAVAIL`: STORED column not yet calculated.
+pub const COLFLAG_NOTAVAIL: u16 = 0x0080;
+/// `COLFLAG_BUSY`: blocks recursion on GENERATED columns.
+pub const COLFLAG_BUSY: u16 = 0x0100;
+/// `COLFLAG_NOINSERT`: `_HIDDEN`, `_STORED`, `_VIRTUAL`.
+pub const COLFLAG_NOINSERT: u16 = 0x0062;
 
 /// A collating sequence (`struct CollSeq`).
 #[derive(Debug, Clone, PartialEq)]
@@ -256,6 +270,51 @@ impl Table {
     /// `pTab->nCol`.
     pub fn n_col(&self) -> i32 {
         self.a_col.len() as i32
+    }
+    /// `pTab->nNVCol`: the number of non-VIRTUAL columns (the columns that
+    /// are stored in the record).
+    pub fn n_nv_col(&self) -> i32 {
+        self.a_col
+            .iter()
+            .filter(|c| c.col_flags & COLFLAG_VIRTUAL == 0)
+            .count() as i32
+    }
+    /// `sqlite3TableColumnToStorage`: the record field of column `i_col`
+    /// (VIRTUAL columns are numbered after all stored ones).
+    pub fn column_to_storage(&self, i_col: i16) -> i16 {
+        if self.tab_flags & TF_HAS_VIRTUAL == 0 || i_col < 0 {
+            return i_col;
+        }
+        let mut n: i16 = 0;
+        for c in &self.a_col[..i_col as usize] {
+            if c.col_flags & COLFLAG_VIRTUAL == 0 {
+                n += 1;
+            }
+        }
+        if self.a_col[i_col as usize].col_flags & COLFLAG_VIRTUAL != 0 {
+            self.n_nv_col() as i16 + i_col - n
+        } else {
+            n
+        }
+    }
+    /// `sqlite3StorageColumnToTable`: the inverse of
+    /// [`Table::column_to_storage`] for stored columns.
+    pub fn storage_column_to_table(&self, mut i_col: i16) -> i16 {
+        if self.tab_flags & TF_HAS_VIRTUAL != 0 {
+            let mut i = 0;
+            while i <= i_col as usize && i < self.a_col.len() {
+                if self.a_col[i].col_flags & COLFLAG_VIRTUAL != 0 {
+                    i_col += 1;
+                }
+                i += 1;
+            }
+        }
+        i_col
+    }
+    /// `sqlite3PrimaryKeyIndex`: the PRIMARY KEY index (a WITHOUT ROWID
+    /// table always has one).
+    pub fn pk_index(&self) -> Option<&Rc<Index>> {
+        self.p_index.iter().find(|i| i.is_primary_key())
     }
     /// `sqlite3TableColumnAffinity(pTab, iCol)`.
     pub fn column_affinity(&self, i_col: i32) -> u8 {
@@ -592,8 +651,9 @@ fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
     })
 }
 
-/// Prepend `ix` to `t.pIndex`, then move REPLACE indexes to the end (the tail
-/// of `sqlite3CreateIndex`).
+/// Link `ix` into `t.pIndex` the way the tail of `sqlite3CreateIndex` does:
+/// at the head of the list, except that a REPLACE index goes after the last
+/// non-REPLACE index (REPLACE indexes stay at the end of the list).
 fn link_index(t: &mut Table, ix: Index) {
     t.p_index.insert(0, Rc::new(ix));
     if let Some(pos) = t.p_index.iter().position(|i| i.on_error == OE_REPLACE) {
@@ -605,11 +665,22 @@ fn link_index(t: &mut Table, ix: Index) {
     }
 }
 
+/// A pending `sqlite3AddPrimaryKey` / UNIQUE constraint, in parse order.
+enum Pending {
+    /// `sqlite3AddPrimaryKey(pList, onError, autoInc, sortOrder)`: the key
+    /// columns with their `sortFlags`, the conflict action, AUTOINCREMENT,
+    /// and the `sortOrder` argument (the `PRIMARY KEY DESC` of a column
+    /// constraint; always ASC for a table constraint).
+    Pk(Vec<(String, bool)>, OnConflict, bool, bool),
+    /// A UNIQUE constraint.
+    Unique(Vec<(String, bool)>, OnConflict),
+}
+
 /// `sqlite3StartTable` + `sqlite3AddColumn` + constraints + `sqlite3EndTable`
 /// for a `CREATE TABLE` read from the schema. `None` for shapes not modelled
-/// yet (WITHOUT ROWID, AS SELECT).
+/// (AS SELECT) or definitions SQLite itself would reject.
 fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
-    if ct.without_rowid || ct.as_select.is_some() {
+    if ct.as_select.is_some() {
         return None;
     }
     let mut t = Table {
@@ -627,11 +698,6 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
         has_fkeys: false,
         check_names: Vec::new(),
     };
-    // Pending UNIQUE/PRIMARY KEY indexes, in the order the parser meets them.
-    enum Pending {
-        Pk(Vec<(String, bool)>, OnConflict, bool),
-        Unique(Vec<(String, bool)>, OnConflict),
-    }
     let mut pending: Vec<Pending> = Vec::new();
     for cd in &ct.columns {
         let (aff, sz) = match &cd.type_name {
@@ -654,6 +720,7 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
             generated: None,
             default_text: None,
         };
+        let mut is_pk = false;
         for c in &cd.constraints {
             match c {
                 ColumnConstraint::PrimaryKey {
@@ -661,10 +728,16 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
                     autoincrement,
                     on_conflict,
                 } => {
+                    if col.col_flags & COLFLAG_GENERATED != 0 {
+                        // "generated columns cannot be part of the PRIMARY KEY"
+                        return None;
+                    }
+                    is_pk = true;
                     pending.push(Pending::Pk(
                         vec![(cd.name.clone(), *descending)],
                         *on_conflict,
                         *autoincrement,
+                        *descending,
                     ));
                 }
                 ColumnConstraint::NotNull(oc) => col.not_null = on_error_code(*oc),
@@ -672,6 +745,10 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
                     pending.push(Pending::Unique(vec![(cd.name.clone(), false)], *oc))
                 }
                 ColumnConstraint::Default(e, text) => {
+                    if col.col_flags & COLFLAG_GENERATED != 0 {
+                        // "cannot use DEFAULT on a generated column"
+                        return None;
+                    }
                     col.default = Some(e.clone());
                     col.default_text = text.clone();
                 }
@@ -685,13 +762,19 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
                 }
                 ColumnConstraint::References(_) => t.has_fkeys = true,
                 ColumnConstraint::Generated { expr, stored } => {
-                    col.generated = Some(expr.clone());
-                    col.col_flags |= if *stored {
+                    // sqlite3AddGenerated: "error in generated column" after
+                    // a DEFAULT, or on a PRIMARY KEY column.
+                    if col.default.is_some() || is_pk {
+                        return None;
+                    }
+                    let e_type = if *stored {
                         COLFLAG_STORED
                     } else {
                         COLFLAG_VIRTUAL
                     };
-                    t.tab_flags |= TF_HAS_GENERATED;
+                    col.generated = Some(expr.clone());
+                    col.col_flags |= e_type;
+                    t.tab_flags |= e_type as u32;
                 }
             }
         }
@@ -700,7 +783,7 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
     for c in &ct.constraints {
         match c {
             TableConstraint::PrimaryKey(cols, oc) => {
-                pending.push(Pending::Pk(cols.clone(), *oc, false))
+                pending.push(Pending::Pk(cols.clone(), *oc, false, false))
             }
             TableConstraint::Unique(cols, oc) => pending.push(Pending::Unique(cols.clone(), *oc)),
             TableConstraint::Check(e, label) => {
@@ -710,55 +793,57 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
             TableConstraint::ForeignKey(_) => t.has_fkeys = true,
         }
     }
-    if t.tab_flags & TF_HAS_GENERATED != 0 {
-        return None;
-    }
+    // The `fg.sortFlags` of the INTEGER PRIMARY KEY term (`iPkSortOrder`).
+    let mut i_pk_sort_order = false;
     for p in pending {
         match p {
-            Pending::Pk(cols, oc, autoinc) => {
+            Pending::Pk(cols, oc, autoinc, sort_order) => {
                 // sqlite3AddPrimaryKey
                 if t.tab_flags & TF_HAS_PRIMARY_KEY != 0 {
                     return None;
                 }
                 t.tab_flags |= TF_HAS_PRIMARY_KEY;
+                let mut i_col = None;
                 for (name, _) in &cols {
-                    let i = t.column_index(name)?;
-                    t.a_col[i].col_flags |= COLFLAG_PRIMKEY;
+                    i_col = t.column_index(name);
+                    if let Some(i) = i_col {
+                        // makeColumnPartOfPrimaryKey
+                        if t.a_col[i].col_flags & COLFLAG_GENERATED != 0 {
+                            return None;
+                        }
+                        t.a_col[i].col_flags |= COLFLAG_PRIMKEY;
+                    }
                 }
-                let ipk_col = if cols.len() == 1 {
-                    t.column_index(&cols[0].0)
-                } else {
-                    None
-                };
-                let is_int = ipk_col.is_some_and(|i| {
-                    t.a_col[i]
-                        .z_type
-                        .as_deref()
-                        .is_some_and(|z| z.eq_ignore_ascii_case("INTEGER"))
-                });
-                if is_int && !cols[0].1 {
-                    t.i_pkey = ipk_col? as i16;
+                let is_int = cols.len() == 1
+                    && i_col.is_some_and(|i| {
+                        t.a_col[i]
+                            .z_type
+                            .as_deref()
+                            .is_some_and(|z| z.eq_ignore_ascii_case("INTEGER"))
+                    });
+                if is_int && !sort_order {
+                    t.i_pkey = i_col? as i16;
                     t.key_conf = on_error_code(oc);
                     if autoinc {
                         t.tab_flags |= TF_AUTOINCREMENT;
                     }
+                    i_pk_sort_order = cols[0].1;
+                } else if autoinc {
+                    // "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY"
+                    return None;
                 } else {
-                    if autoinc || (is_int && cols[0].1) {
-                        // "INTEGER PRIMARY KEY DESC" quirks: not modelled.
-                        return None;
-                    }
-                    let ix = autoindex(&t, &cols, oc, SQLITE_IDXTYPE_PRIMARYKEY)?;
+                    let ix = autoindex(&t, &cols, on_error_code(oc), SQLITE_IDXTYPE_PRIMARYKEY)?;
                     add_unique_index(&mut t, ix);
                 }
             }
             Pending::Unique(cols, oc) => {
-                let ix = autoindex(&t, &cols, oc, SQLITE_IDXTYPE_UNIQUE)?;
+                let ix = autoindex(&t, &cols, on_error_code(oc), SQLITE_IDXTYPE_UNIQUE)?;
                 add_unique_index(&mut t, ix);
             }
         }
     }
-    // sqlite3EndTable for a STRICT table (insert package): ANY columns
-    // take BLOB affinity, and non-IPK PRIMARY KEY columns become NOT NULL.
+    // sqlite3EndTable: STRICT tables. ANY columns take BLOB affinity, and
+    // non-IPK PRIMARY KEY columns become NOT NULL.
     if t.tab_flags & TF_STRICT != 0 {
         let ipk = t.i_pkey;
         for (ii, col) in t.a_col.iter_mut().enumerate() {
@@ -774,6 +859,20 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
             }
         }
     }
+    // sqlite3EndTable: WITHOUT ROWID tables.
+    if ct.without_rowid {
+        if t.tab_flags & TF_AUTOINCREMENT != 0 || t.tab_flags & TF_HAS_PRIMARY_KEY == 0 {
+            return None;
+        }
+        t.tab_flags |= TF_WITHOUT_ROWID | TF_NO_VISIBLE_ROWID;
+        convert_to_without_rowid_table(&mut t, i_pk_sort_order)?;
+    }
+    // sqlite3EndTable: a table needs at least one non-generated column.
+    if t.tab_flags & TF_HAS_GENERATED != 0
+        && t.a_col.iter().all(|c| c.col_flags & COLFLAG_GENERATED != 0)
+    {
+        return None;
+    }
     // estimateTableWidth
     let mut w: u64 = t.a_col.iter().map(|c| c.sz_est as u64).sum();
     if t.i_pkey < 0 {
@@ -786,6 +885,116 @@ fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
         Rc::make_mut(ix).sz_idx_row = w;
     }
     Some(t)
+}
+
+/// `isDupColumn`: whether one of the first `n_key` columns of `idx` is
+/// column `i_col` of the WITHOUT ROWID primary key `pk`, with the same
+/// collation.
+fn is_dup_column(idx: &Index, n_key: usize, pk: &Index, i_col: usize) -> bool {
+    let j = pk.ai_column[i_col];
+    (0..n_key).any(|i| {
+        idx.ai_column[i] == j && idx.coll_name(i).eq_ignore_ascii_case(pk.coll_name(i_col))
+    })
+}
+
+/// `recomputeColumnsNotIndexed`.
+fn recompute_columns_not_indexed(t: &Table, ix: &mut Index) {
+    let mut m: u64 = 0;
+    for &x in ix.ai_column.iter().rev() {
+        if x >= 0 && t.a_col[x as usize].col_flags & COLFLAG_VIRTUAL == 0 && x < 63 {
+            m |= 1u64 << x;
+        }
+    }
+    ix.col_not_idxed = !m;
+}
+
+/// `convertToWithoutRowidTable`: the PRIMARY KEY index becomes the table
+/// (it gets the table's root page and every stored column), and every other
+/// index's rowid tail is replaced by the PRIMARY KEY columns.
+fn convert_to_without_rowid_table(t: &mut Table, i_pk_sort_order: bool) -> Option<()> {
+    // Mark every PRIMARY KEY column as NOT NULL.
+    for col in t.a_col.iter_mut() {
+        if col.col_flags & COLFLAG_PRIMKEY != 0 && col.not_null == OE_NONE {
+            col.not_null = OE_ABORT;
+        }
+    }
+    t.tab_flags |= TF_HAS_NOT_NULL;
+    // Locate the PRIMARY KEY index, or create it for an INTEGER PRIMARY KEY.
+    if t.i_pkey >= 0 {
+        let name = t.a_col[t.i_pkey as usize].name.clone();
+        t.i_pkey = -1;
+        let ix = autoindex(
+            t,
+            &[(name, i_pk_sort_order)],
+            t.key_conf,
+            SQLITE_IDXTYPE_PRIMARYKEY,
+        )?;
+        add_unique_index(t, ix);
+    } else {
+        let pk = t.p_index.iter_mut().find(|i| i.is_primary_key())?;
+        let pk = Rc::make_mut(pk);
+        // Remove all redundant columns from the PRIMARY KEY.
+        let mut j = 1;
+        for i in 1..pk.n_key_col as usize {
+            if is_dup_column(pk, j, pk, i) {
+                pk.n_column -= 1;
+            } else {
+                pk.az_coll[j] = pk.az_coll[i].clone();
+                pk.a_sort_order[j] = pk.a_sort_order[i];
+                pk.ai_column[j] = pk.ai_column[i];
+                j += 1;
+            }
+        }
+        pk.n_key_col = j as u16;
+    }
+    let tnum = t.tnum;
+    let pk_pos = t.p_index.iter().position(|i| i.is_primary_key())?;
+    {
+        let pk = Rc::make_mut(&mut t.p_index[pk_pos]);
+        pk.is_covering = true;
+        pk.uniq_not_null = true;
+        pk.n_column = pk.n_key_col;
+        let n = pk.n_key_col as usize;
+        pk.ai_column.truncate(n);
+        pk.az_coll.truncate(n);
+        pk.a_sort_order.truncate(n);
+        pk.tnum = tnum;
+    }
+    let pk = (*t.p_index[pk_pos]).clone();
+    let n_pk = pk.n_key_col as usize;
+    // Replace the rowid tail of every other index with the PRIMARY KEY.
+    for ix in t.p_index.iter_mut() {
+        if ix.is_primary_key() {
+            continue;
+        }
+        let ix = Rc::make_mut(ix);
+        let n_key = ix.n_key_col as usize;
+        ix.ai_column.truncate(n_key);
+        ix.az_coll.truncate(n_key);
+        ix.a_sort_order.truncate(n_key);
+        for i in 0..n_pk {
+            if !is_dup_column(ix, n_key, &pk, i) {
+                ix.ai_column.push(pk.ai_column[i]);
+                ix.az_coll.push(pk.az_coll[i].clone());
+                // resizeIndexObject zero-fills aSortOrder (bAscKeyBug).
+                ix.a_sort_order.push(0);
+            }
+        }
+        ix.n_column = ix.ai_column.len() as u16;
+    }
+    // Add all table columns to the PRIMARY KEY index.
+    let mut pk = (*t.p_index[pk_pos]).clone();
+    for (i, col) in t.a_col.iter().enumerate() {
+        if !pk.ai_column.contains(&(i as i16)) && col.col_flags & COLFLAG_VIRTUAL == 0 {
+            pk.ai_column.push(i as i16);
+            pk.az_coll.push(col.z_coll.clone());
+            pk.a_sort_order.push(0);
+        }
+    }
+    pk.n_column = pk.ai_column.len() as u16;
+    recompute_columns_not_indexed(t, &mut pk);
+    t.p_index[pk_pos] = Rc::new(pk);
+    Some(())
 }
 
 /// The duplicate-UNIQUE check of `sqlite3CreateIndex` for constraint indexes,
@@ -831,76 +1040,74 @@ fn index_width(t: &Table, ix: &Index) -> LogEst {
 
 /// An automatic UNIQUE/PRIMARY KEY index (`sqlite3CreateIndex` with
 /// `pTblName == 0`).
-fn autoindex(t: &Table, cols: &[(String, bool)], oc: OnConflict, idx_type: u8) -> Option<Index> {
+fn autoindex(t: &Table, cols: &[(String, bool)], on_error: u8, idx_type: u8) -> Option<Index> {
     let n = t.p_index.len() + 1;
-    let terms: Vec<(i16, Option<String>, u8)> = cols
+    let terms: Vec<IndexTerm> = cols
         .iter()
         .map(|(name, desc)| {
             let j = t.column_index(name)?;
-            Some((j as i16, None, u8::from(*desc)))
+            Some(IndexTerm {
+                i_col: j as i16,
+                coll: None,
+                desc: *desc,
+                expr: None,
+            })
         })
         .collect::<Option<_>>()?;
-    let mut ix = new_index(
+    Some(new_index(
         t,
         format!("sqlite_autoindex_{}_{}", t.name, n),
         &terms,
-        on_error_code(oc),
+        on_error,
         idx_type,
         0,
-    );
-    ix.is_covering = false;
-    Some(ix)
+        None,
+        false,
+    ))
 }
 
-/// Shared core of `sqlite3CreateIndex` for plain column indexes: `terms` are
-/// `(column, explicit COLLATE, sort order)`.
+/// One term of an index definition for [`new_index`].
+struct IndexTerm {
+    /// The table column (`XN_EXPR` for an expression).
+    i_col: i16,
+    /// An explicit `COLLATE` on the term.
+    coll: Option<String>,
+    /// `DESC`.
+    desc: bool,
+    /// The whole term (`pList->a[i].pExpr`), kept for expression indexes.
+    expr: Option<ast::Expr>,
+}
+
+/// Shared core of `sqlite3CreateIndex`: build the index of `terms` on `t`
+/// (with the rowid, or the PRIMARY KEY of a WITHOUT ROWID table, appended).
+/// `from_create_index` is `pTblName != 0` (a `CREATE INDEX` statement).
+#[allow(clippy::too_many_arguments)]
 fn new_index(
     t: &Table,
     name: String,
-    terms: &[(i16, Option<String>, u8)],
+    terms: &[IndexTerm],
     on_error: u8,
     idx_type: u8,
     tnum: u32,
+    p_part_idx_where: Option<ast::Expr>,
+    from_create_index: bool,
 ) -> Index {
-    let mut ai_column = Vec::new();
-    let mut az_coll = Vec::new();
-    let mut a_sort_order = Vec::new();
-    let mut uniq_not_null = on_error != OE_NONE;
-    for (j, coll, so) in terms {
-        let mut j = *j;
-        if j < 0 {
-            j = t.i_pkey;
-        } else if t.a_col[j as usize].not_null == OE_NONE {
-            uniq_not_null = false;
-        }
-        ai_column.push(j);
-        az_coll.push(match coll {
-            Some(z) => Some(z.clone()),
-            None if j >= 0 => t.a_col[j as usize].z_coll.clone(),
-            None => None,
-        });
-        a_sort_order.push(*so);
-    }
-    let n_key_col = ai_column.len() as u16;
-    ai_column.push(XN_ROWID);
-    az_coll.push(None);
-    a_sort_order.push(0);
     let mut ix = Index {
         name,
         table_name: t.name.clone(),
         tnum,
-        n_column: ai_column.len() as u16,
-        ai_column,
-        az_coll,
-        a_sort_order,
+        ai_column: Vec::new(),
+        az_coll: Vec::new(),
+        a_sort_order: Vec::new(),
         ai_row_log_est: Vec::new(),
-        n_key_col,
+        n_key_col: terms.len() as u16,
+        n_column: 0,
         on_error,
         idx_type,
-        uniq_not_null,
+        uniq_not_null: on_error != OE_NONE,
         is_covering: false,
         sz_idx_row: 0,
-        p_part_idx_where: None,
+        p_part_idx_where,
         b_has_expr: false,
         a_col_expr: Vec::new(),
         has_stat1: false,
@@ -908,17 +1115,58 @@ fn new_index(
         b_unordered: false,
         no_skip_scan: false,
     };
-    sqlite3_default_row_est(&mut ix, t.n_row_log_est);
-    // recomputeColumnsNotIndexed
-    let mut m: u64 = 0;
-    for &x in ix.ai_column.iter().rev() {
-        if x >= 0 && t.a_col[x as usize].col_flags & COLFLAG_VIRTUAL == 0 && x < 63 {
-            m |= 1u64 << x;
+    for term in terms {
+        let mut j = term.i_col;
+        if j == XN_EXPR {
+            if ix.a_col_expr.is_empty() {
+                ix.a_col_expr = terms.iter().map(|x| x.expr.clone()).collect();
+            }
+            ix.uniq_not_null = false;
+            ix.b_has_expr = true;
+        } else if j < 0 {
+            j = t.i_pkey;
+        } else {
+            if t.a_col[j as usize].not_null == OE_NONE {
+                ix.uniq_not_null = false;
+            }
+            if t.a_col[j as usize].col_flags & COLFLAG_VIRTUAL != 0 {
+                // bHasVCol
+                ix.b_has_expr = true;
+            }
+        }
+        ix.ai_column.push(j);
+        ix.az_coll.push(match &term.coll {
+            Some(z) => Some(z.clone()),
+            None if j >= 0 => t.a_col[j as usize].z_coll.clone(),
+            None => None,
+        });
+        ix.a_sort_order.push(u8::from(term.desc));
+    }
+    // Append the table key: the PRIMARY KEY of a WITHOUT ROWID table, else
+    // the rowid.
+    let n_key = ix.n_key_col as usize;
+    match t.pk_index().filter(|_| !t.has_rowid()) {
+        Some(pk) => {
+            for j in 0..pk.n_key_col as usize {
+                if !is_dup_column(&ix, n_key, pk, j) {
+                    ix.ai_column.push(pk.ai_column[j]);
+                    ix.az_coll.push(pk.az_coll[j].clone());
+                    ix.a_sort_order.push(pk.a_sort_order[j]);
+                }
+            }
+        }
+        None => {
+            ix.ai_column.push(XN_ROWID);
+            ix.az_coll.push(None);
+            ix.a_sort_order.push(0);
         }
     }
-    ix.col_not_idxed = !m;
-    if ix.n_column as usize >= t.a_col.len() {
-        ix.is_covering = (0..t.a_col.len()).all(|j| ix.table_column_to_index(j as i16) >= 0);
+    ix.n_column = ix.ai_column.len() as u16;
+    sqlite3_default_row_est(&mut ix, t.n_row_log_est);
+    recompute_columns_not_indexed(t, &mut ix);
+    if from_create_index && ix.n_column as usize >= t.a_col.len() {
+        ix.is_covering = (0..t.a_col.len())
+            .all(|j| j as i16 == t.i_pkey || ix.table_column_to_index(j as i16) >= 0);
     }
     ix
 }
@@ -944,14 +1192,40 @@ pub fn sqlite3_default_row_est(ix: &mut Index, n_row_log_est: LogEst) {
     ix.ai_row_log_est = a;
 }
 
-/// `CREATE INDEX` read from the schema. `None` for expression or partial
-/// indexes (not modelled yet).
+/// Whether every column an (unresolved) index expression names exists in
+/// `t` (the `sqlite3ResolveSelfReference` of `sqlite3CreateIndex` fails
+/// otherwise).
+fn index_expr_resolves(t: &Table, e: &ast::Expr) -> bool {
+    if let ast::Expr::Column { table, column, .. } = e {
+        if table
+            .as_deref()
+            .is_some_and(|z| !z.eq_ignore_ascii_case(&t.name))
+        {
+            return false;
+        }
+        if t.column_index(column).is_none()
+            && !(crate::vm::codegen::is_rowid_name(column) && t.has_rowid())
+        {
+            return false;
+        }
+    }
+    let mut ok = true;
+    e.for_each_child(|x| ok &= index_expr_resolves(t, x));
+    ok
+}
+
+/// `CREATE INDEX` read from the schema (`sqlite3CreateIndex` with a table
+/// name): plain, expression (`XN_EXPR` + `aColExpr`) and partial
+/// (`pPartIdxWhere`) indexes.
 fn create_index_from_ast(t: &Table, ci: &ast::CreateIndex, tnum: u32) -> Option<Index> {
-    if ci.where_clause.is_some() {
+    if let Some(w) = &ci.where_clause
+        && !index_expr_resolves(t, w)
+    {
         return None;
     }
     let mut terms = Vec::new();
     for term in &ci.columns {
+        // sqlite3StringToId + sqlite3ExprSkipCollate
         let (e, coll) = match &term.expr {
             ast::Expr::Collate { expr, collation } => (&**expr, Some(collation.clone())),
             e => (e, None),
@@ -961,16 +1235,27 @@ fn create_index_from_ast(t: &Table, ci: &ast::CreateIndex, tnum: u32) -> Option<
                 table: None,
                 column,
                 ..
-            } => column,
-            ast::Expr::Literal(ast::Literal::Str(s)) => s,
-            _ => return None,
+            } => Some(column),
+            ast::Expr::Literal(ast::Literal::Str(s)) => Some(s),
+            _ => None,
         };
-        let j = match t.column_index(name) {
-            Some(j) => j as i16,
-            None if crate::vm::codegen::is_rowid_name(name) && t.i_pkey < 0 => return None,
-            None => return None,
+        let i_col = match name {
+            // An index on the rowid, or a column that does not exist: not
+            // modelled.
+            Some(name) => t.column_index(name)? as i16,
+            None => {
+                if !index_expr_resolves(t, e) {
+                    return None;
+                }
+                XN_EXPR
+            }
         };
-        terms.push((j, coll, u8::from(term.descending)));
+        terms.push(IndexTerm {
+            i_col,
+            coll,
+            desc: term.descending,
+            expr: Some(term.expr.clone()),
+        });
     }
     let on_error = if ci.unique { OE_ABORT } else { OE_NONE };
     let mut ix = new_index(
@@ -980,6 +1265,8 @@ fn create_index_from_ast(t: &Table, ci: &ast::CreateIndex, tnum: u32) -> Option<
         on_error,
         SQLITE_IDXTYPE_APPDEF,
         tnum,
+        ci.where_clause.clone(),
+        true,
     );
     ix.sz_idx_row = index_width(t, &ix);
     Some(ix)
