@@ -16,3 +16,10 @@ echo "compiling + linking ctest.c against libgraphitesql..."
 
 echo "running ctest..."
 LD_LIBRARY_PATH="$LIB" target/release/ctest
+echo "running ctest with SELECTs on the VM..."
+GRAPHITESQL_VM=1 LD_LIBRARY_PATH="$LIB" target/release/ctest
+
+echo "compiling + running vm_stream.c (VM row-at-a-time stepping)..."
+"$CC" -Wall -Wextra -Iinclude tests/capi/vm_stream.c -L"$LIB" -lgraphitesql \
+  -o target/release/vm_stream
+GRAPHITESQL_VM=1 LD_LIBRARY_PATH="$LIB" target/release/vm_stream

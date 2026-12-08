@@ -50,7 +50,18 @@ pub struct VdbeEnv<'a> {
     /// `sqlite3_context_db_handle` of `OP_Function`. `None` gives the
     /// connection-less defaults.
     pub func_host: Option<&'a dyn crate::exec::eval::Subqueries>,
+    /// (run-time area) Row changes for `db->xUpdateCallback` and incremental
+    /// blob expiry, recorded when `Some`: `(SQLITE_INSERT | SQLITE_UPDATE |
+    /// SQLITE_DELETE, table, rowid)` from `OP_Insert` / `OP_Delete`.
+    pub row_changes: Option<&'a mut Vec<(i32, Rc<Table>, i64)>>,
 }
+
+/// `SQLITE_DELETE` (an update-hook operation code).
+pub const SQLITE_DELETE: i32 = 9;
+/// `SQLITE_INSERT`.
+pub const SQLITE_INSERT: i32 = 18;
+/// `SQLITE_UPDATE`.
+pub const SQLITE_UPDATE: i32 = 23;
 
 /// Result of one `sqlite3_step` (`SQLITE_ROW` / `SQLITE_DONE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2230,10 +2241,19 @@ impl<'v> VdbeExec<'v> {
         } else {
             &[]
         };
-        crate::btree::insert_table(wp, root, key, payload)?;
-        c.bt.save_key(key, None);
+        c.row.page = None;
+        let seek = (op.p5 & super::OPFLAG_USESEEKRESULT != 0).then_some(c.seek_result);
+        c.bt.insert_table_row(wp, key, payload, seek)?;
         c.deferred_moveto = false;
         c.cache_status = CACHE_STALE;
+        if let (Some(changes), P4::Table(t)) = (env.row_changes.as_deref_mut(), &op.p4) {
+            let code = if op.p5 & super::OPFLAG_ISUPDATE != 0 {
+                SQLITE_UPDATE
+            } else {
+                SQLITE_INSERT
+            };
+            changes.push((code, Rc::clone(t), key));
+        }
         Ok(())
     }
 
@@ -2254,29 +2274,31 @@ impl<'v> VdbeExec<'v> {
             }
             (c.bt.root, c.eph.is_none())
         };
-        // The key of the entry under the cursor.
+        // The key of the index entry under the cursor.
         let mut key_buf = core::mem::take(&mut self.rec_buf);
-        let rowid = {
+        {
             let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
-            if c.bt.is_intkey() {
-                c.bt.integer_key()?
-            } else {
+            if !c.bt.is_intkey() {
                 let pg = cur_pg(&c.eph, &env.main);
                 c.bt.payload_into(pg, &mut key_buf)?;
-                0
             }
-        };
+        }
         if is_main {
             self.save_all_cursors(&env.main, root, i)?;
         }
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
         let wp = write_pager(&mut c.eph, &mut env.main)?;
+        c.row.page = None;
         if c.bt.is_intkey() {
-            crate::btree::delete_table(wp, root, rowid)?;
-            c.bt.save_key(rowid, None);
+            let rowid = c.bt.integer_key()?;
+            c.bt.delete_table_row(wp)?;
+            if op.p2 as u16 & OPFLAG_NCHANGE != 0
+                && let (Some(changes), P4::Table(t)) = (env.row_changes.as_deref_mut(), &op.p4)
+            {
+                changes.push((SQLITE_DELETE, Rc::clone(t), rowid));
+            }
         } else {
-            crate::btree::index_writer::delete_index(wp, root, &key_buf, &c.colls, &c.descs)?;
-            c.bt.save_key(0, Some(&key_buf));
+            c.bt.delete_index_entry(wp, &key_buf, &c.colls, &c.descs)?;
         }
         self.rec_buf = key_buf;
         c.cache_status = CACHE_STALE;
@@ -2304,8 +2326,9 @@ impl<'v> VdbeExec<'v> {
         key.expand_blob();
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
         let wp = write_pager(&mut c.eph, &mut env.main)?;
-        crate::btree::index_writer::insert_index(wp, root, &key.z, &c.colls, &c.descs)?;
-        c.bt.save_key(0, Some(&key.z));
+        c.row.page = None;
+        let seek = (op.p5 & super::OPFLAG_USESEEKRESULT != 0).then_some(c.seek_result);
+        c.bt.insert_index_entry(wp, &key.z, &c.colls, &c.descs, seek, &mut self.unpacked)?;
         c.cache_status = CACHE_STALE;
         Ok(())
     }
@@ -2333,8 +2356,8 @@ impl<'v> VdbeExec<'v> {
             }
             let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
             let wp = write_pager(&mut c.eph, &mut env.main)?;
-            crate::btree::index_writer::delete_index(wp, root, &key_buf, &c.colls, &c.descs)?;
-            c.bt.save_key(0, Some(&key_buf));
+            c.row.page = None;
+            c.bt.delete_index_entry(wp, &key_buf, &c.colls, &c.descs)?;
             self.rec_buf = key_buf;
         } else {
             // `sqlite3VdbeFindIndexKey` is only for expression indexes (not

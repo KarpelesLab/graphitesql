@@ -60,10 +60,43 @@ pub fn create_table_root(wp: &mut WritePager) -> Result<u32> {
 
 /// Insert (or replace) a row `(rowid, payload)` into the table b-tree at `root`.
 pub fn insert_table(wp: &mut WritePager, root: u32, rowid: i64, payload: &[u8]) -> Result<()> {
+    insert_table_at(wp, root, rowid, payload, None).map(|_| ())
+}
+
+/// [`insert_table`] with the leaf slot already known from a positioned cursor
+/// (SQLite's `sqlite3BtreeInsert` with `OPFLAG_USESEEKRESULT`: no re-descent
+/// from the root). The hint is checked against the leaf's neighbouring keys
+/// and ignored when it does not hold.
+///
+/// Returns `true` when the cell went into the hinted leaf at the hinted index
+/// without restructuring the tree (so a cursor there stays valid).
+pub fn insert_table_at(
+    wp: &mut WritePager,
+    root: u32,
+    rowid: i64,
+    payload: &[u8],
+    hint: Option<LeafSlot>,
+) -> Result<bool> {
     let cell = build_leaf_cell(wp, rowid, payload)?;
-    if insert_table_in_place(wp, root, rowid, &cell)? {
-        return Ok(());
+    let (slot, hinted) = match hint.filter(|h| slot_holds(wp, h, rowid).unwrap_or(false)) {
+        Some(h) => (h, true),
+        None => (seek_table_leaf(wp, root, rowid)?, false),
+    };
+    if place_table_cell(wp, &slot, &cell)? {
+        // `balance_quick` puts the cell on a new page.
+        let quick = !slot.exists
+            && wp.with_page(slot.page, |d| cellops::num_cells(d, slot.body))? == slot.idx;
+        return Ok(hinted && !quick);
     }
+    // A replaced row's overflow chain is released once the new cell is in.
+    let old_ovfl = if slot.exists {
+        let usable = wp.usable_size();
+        wp.with_page(slot.page, |d| {
+            cellops::cell_overflow(d, slot.body, PageType::LeafTable, slot.idx, usable)
+        })??
+    } else {
+        0
+    };
     match insert_rec(wp, root, rowid, cell, 0)? {
         Up::Fit => {}
         Up::Split(split) => grow_root(wp, root, split)?,
@@ -72,19 +105,66 @@ pub fn insert_table(wp: &mut WritePager, root: u32, rowid: i64, payload: &[u8]) 
         Up::LeafOverfull(cells) => deepen_leaf_root(wp, root, cells)?,
         Up::Rebuild => return Err(Error::Corrupt("unexpected rebuild on insert".into())),
     }
-    Ok(())
+    free_overflow_chain(wp, old_ovfl)?;
+    Ok(false)
 }
 
 /// Where a rowid lands in a table b-tree: the leaf page, the cell index, and
 /// whether a cell with that rowid already exists there.
-struct LeafSlot {
-    page: u32,
-    body: usize,
-    idx: usize,
-    exists: bool,
+#[derive(Debug, Clone, Copy)]
+pub struct LeafSlot {
+    /// The leaf page.
+    pub page: u32,
+    /// Offset of its b-tree header (100 on page 1).
+    pub body: usize,
+    /// The cell index the rowid has (or would have).
+    pub idx: usize,
+    /// Whether the cell at `idx` has exactly this rowid.
+    pub exists: bool,
     /// The leaf's parent page and whether the leaf is its right-most child
     /// (`None` when the leaf is the root).
-    parent: Option<(u32, bool)>,
+    pub parent: Option<(u32, bool)>,
+    /// Whether every page on the path from the root is its parent's
+    /// right-most child (the leaf holds the largest keys of the tree).
+    pub edge: bool,
+}
+
+/// Whether `slot` (from a cursor) is where `rowid` belongs: a leaf whose
+/// neighbouring keys bracket it. A cheap guard so a stale hint can never
+/// misorder the tree.
+fn slot_holds(wp: &WritePager, slot: &LeafSlot, rowid: i64) -> Result<bool> {
+    let usable = wp.usable_size();
+    wp.with_page(slot.page, |d| -> Result<bool> {
+        if cellops::page_type(*d.get(slot.body).ok_or_else(short_page)?)? != PageType::LeafTable {
+            return Ok(false);
+        }
+        let n = cellops::num_cells(d, slot.body);
+        let key_at = |i: usize| -> Result<i64> {
+            let pc = cellops::cell_ptr(d, slot.body, 8, i, usable)?;
+            let (_, n1) = varint::decode(&d[pc..usable])
+                .ok_or_else(|| Error::Corrupt("bad leaf cell".into()))?;
+            Ok(varint::decode_i64(&d[pc + n1..usable])
+                .ok_or_else(|| Error::Corrupt("bad leaf rowid".into()))?
+                .0)
+        };
+        if slot.exists {
+            return Ok(slot.idx < n && key_at(slot.idx)? == rowid);
+        }
+        if slot.idx > n || (slot.idx > 0 && key_at(slot.idx - 1)? >= rowid) {
+            return Ok(false);
+        }
+        if slot.idx < n && key_at(slot.idx)? <= rowid {
+            return Ok(false);
+        }
+        // A key before the leaf's first cell or past its last one belongs
+        // here only if no other leaf could hold it: trust that only when the
+        // slot is strictly inside the leaf, or the leaf is the root, or (for
+        // a key past the end) the leaf is on the right edge of the tree.
+        if slot.idx == 0 && n > 0 && slot.parent.is_some() {
+            return Ok(false);
+        }
+        Ok(slot.idx < n || slot.edge)
+    })?
 }
 
 /// Descend the table b-tree at `root` to the leaf that owns `rowid`, reading
@@ -94,6 +174,7 @@ fn seek_table_leaf(wp: &WritePager, root: u32, rowid: i64) -> Result<LeafSlot> {
     let usable = wp.usable_size();
     let mut page_no = root;
     let mut parent = None;
+    let mut edge = true;
     for _ in 0..20 {
         let body = if page_no == 1 {
             crate::format::header::HEADER_LEN
@@ -163,6 +244,7 @@ fn seek_table_leaf(wp: &WritePager, root: u32, rowid: i64) -> Result<LeafSlot> {
                             idx: lo,
                             exists,
                             parent: None,
+                            edge: true,
                         }))
                     }
                     _ => Err(Error::Corrupt("table b-tree contains an index page".into())),
@@ -172,10 +254,12 @@ fn seek_table_leaf(wp: &WritePager, root: u32, rowid: i64) -> Result<LeafSlot> {
         match step {
             Ok((child, is_right)) => {
                 parent = Some((page_no, is_right));
+                edge &= is_right;
                 page_no = child;
             }
             Err(mut slot) => {
                 slot.parent = parent;
+                slot.edge = edge;
                 return Ok(slot);
             }
         }
@@ -191,20 +275,56 @@ fn short_page() -> Error {
 /// place (SQLite's `insertCell` without a following `balance`). Returns
 /// `false` — having changed nothing — when the rowid already exists or the
 /// leaf is full; the caller then takes the rebalancing path.
-fn insert_table_in_place(wp: &mut WritePager, root: u32, rowid: i64, cell: &[u8]) -> Result<bool> {
+fn place_table_cell(wp: &mut WritePager, slot: &LeafSlot, cell: &[u8]) -> Result<bool> {
     let usable = wp.usable_size();
-    let slot = seek_table_leaf(wp, root, rowid)?;
     if slot.exists {
-        return Ok(false);
+        return overwrite_table_cell(wp, slot, cell);
     }
     let fits = wp.with_page(slot.page, |d| {
         cellops::fits(d, slot.body, PageType::LeafTable, usable, cell.len())
     })??;
     if !fits {
-        return balance_quick(wp, &slot, cell);
+        return balance_quick(wp, slot, cell);
     }
     let d = wp.page_mut(slot.page)?;
     cellops::insert_cell(d, slot.body, PageType::LeafTable, slot.idx, cell, usable)
+}
+
+/// Replace the existing cell at `slot` with `cell` without restructuring the
+/// tree (SQLite's `sqlite3BtreeInsert` on a matching key: `btreeOverwriteCell`
+/// when the sizes agree, else `dropCell` + `insertCell` on the same page).
+/// Returns `false` — having changed nothing — when the new cell does not fit
+/// in the leaf; the caller then takes the rebalancing path.
+fn overwrite_table_cell(wp: &mut WritePager, slot: &LeafSlot, cell: &[u8]) -> Result<bool> {
+    let usable = wp.usable_size();
+    let new_sz = cell.len().max(4);
+    let (pc, old_sz, free, old_ovfl) = wp.with_page(slot.page, |d| -> Result<_> {
+        let pc = cellops::cell_ptr(d, slot.body, 8, slot.idx, usable)?;
+        let old_sz = cellops::cell_size(d, pc, PageType::LeafTable, usable)?;
+        let free = cellops::free_space(d, slot.body, PageType::LeafTable, usable)?;
+        let ovfl = cellops::cell_overflow(d, slot.body, PageType::LeafTable, slot.idx, usable)?;
+        Ok((pc, old_sz, free, ovfl))
+    })??;
+    if old_sz == new_sz {
+        let d = wp.page_mut(slot.page)?;
+        d[pc..pc + cell.len()].copy_from_slice(cell);
+        d[pc + cell.len()..pc + new_sz].fill(0);
+    } else {
+        if free + old_sz < new_sz
+            || (slot.parent.is_some() && underfull(free + old_sz - new_sz, usable))
+        {
+            // Overfull, or shrunk enough that `balance()` would merge it.
+            return Ok(false);
+        }
+        let secure = wp.secure_delete();
+        let d = wp.page_mut(slot.page)?;
+        cellops::drop_cell(d, slot.body, PageType::LeafTable, slot.idx, usable, secure)?;
+        if !cellops::insert_cell(d, slot.body, PageType::LeafTable, slot.idx, cell, usable)? {
+            return Err(Error::Corrupt("leaf lost room during overwrite".into()));
+        }
+    }
+    free_overflow_chain(wp, old_ovfl)?;
+    Ok(true)
 }
 
 /// SQLite's `balance_quick`: an append past the last cell of a full leaf that
@@ -278,10 +398,30 @@ pub(crate) fn underfull(free: usize, usable: usize) -> bool {
 /// (SQLite's `balance_nonroot`), which merges pages as the tree shrinks, and a
 /// root left with a single child absorbs it (`balance_shallower`).
 pub fn delete_table(wp: &mut WritePager, root: u32, rowid: i64) -> Result<bool> {
+    delete_table_at(wp, root, rowid, None).map(|r| r.is_some())
+}
+
+/// [`delete_table`] with the leaf slot of `rowid` already known from a
+/// positioned cursor (SQLite's `sqlite3BtreeDelete`: no re-descent). The hint
+/// is checked and ignored when it does not hold.
+///
+/// Returns `None` when no row has that rowid, else `Some(true)` when the
+/// cell was dropped from the hinted leaf with no rebalancing (so a cursor
+/// there stays valid), `Some(false)` otherwise.
+pub fn delete_table_at(
+    wp: &mut WritePager,
+    root: u32,
+    rowid: i64,
+    hint: Option<LeafSlot>,
+) -> Result<Option<bool>> {
     let usable = wp.usable_size();
-    let slot = seek_table_leaf(wp, root, rowid)?;
+    let (slot, hinted) =
+        match hint.filter(|h| h.exists && slot_holds(wp, h, rowid).unwrap_or(false)) {
+            Some(h) => (h, true),
+            None => (seek_table_leaf(wp, root, rowid)?, false),
+        };
     if !slot.exists {
-        return Ok(false);
+        return Ok(None);
     }
     let overflow = wp.with_page(slot.page, |d| -> Result<u32> {
         let pc = cellops::cell_ptr(d, slot.body, 8, slot.idx, usable)?;
@@ -323,7 +463,7 @@ pub fn delete_table(wp: &mut WritePager, root: u32, rowid: i64) -> Result<bool> 
         }
         collapse_root(wp, root)?;
     }
-    Ok(true)
+    Ok(Some(hinted && !rebalance))
 }
 
 /// Rebalance the (already shrunk) leaf on the path to `rowid` with its

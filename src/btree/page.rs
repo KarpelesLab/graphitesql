@@ -165,6 +165,16 @@ impl BtreePage {
         self.right_pointer
     }
 
+    /// This page's number in the database file.
+    pub fn number(&self) -> u32 {
+        self.page.number()
+    }
+
+    /// Offset of the b-tree header (100 on page 1, else 0).
+    pub fn body_offset(&self) -> usize {
+        self.body_offset
+    }
+
     /// The raw page bytes.
     pub fn data(&self) -> &[u8] {
         self.page.data()

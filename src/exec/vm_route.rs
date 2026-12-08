@@ -9,10 +9,15 @@
 use super::{Backend, Connection, Params};
 use crate::error::Result;
 use crate::sql::ast::{Select, Statement};
+use crate::sql::parser::ParseLimits;
 use crate::value::{Text, Value};
 use crate::vm;
 use crate::vm::vdbe::Vdbe;
-use crate::vm::vdbe::exec::{PagerRef, StepResult, VdbeEnv, VdbeExec};
+#[cfg(feature = "capi")]
+use crate::vm::vdbe::cursor::{CACHE_STALE, CURTYPE_BTREE};
+use crate::vm::vdbe::exec::{
+    PagerRef, SQLITE_INSERT, SQLITE_UPDATE, StepResult, VdbeEnv, VdbeExec,
+};
 use crate::vm::vdbe::mem::{MEM_BLOB, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, Mem};
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -20,8 +25,75 @@ use alloc::vec::Vec;
 
 use super::QueryResult;
 
+/// The connection's prepared VM programs (the `sqlite3_stmt` reuse of
+/// `sqlite3_prepare` + `sqlite3_reset`): statements recently compiled on the
+/// VM, most recent first, with their programs (`None` = does not compile, so
+/// the legacy engine runs it without recompiling every time).
+///
+/// The cache lives in the schema's memo table, so any schema change (a new
+/// catalog read) drops every program, exactly like the schema-cookie check of
+/// `OP_Transaction` forcing `sqlite3Reprepare`; a program that still meets a
+/// stale cookie at run time reports "database schema has changed" before it
+/// has touched anything, and the router then reruns the statement on the
+/// legacy engine (which reloads the schema) — the next execution compiles
+/// against the new schema.
+///
+/// `SELECT` programs that ran are also indexed by their SQL text (with the
+/// parse limits it was parsed under), so re-running the same text skips
+/// parsing altogether ([`Connection::vm_query_fast`]).
+#[derive(Default)]
+struct VmStmtCache {
+    entries: core::cell::RefCell<Vec<(Statement, Option<Rc<Vdbe>>)>>,
+    texts: core::cell::RefCell<Vec<(String, TextKey, Rc<Vdbe>)>>,
+}
+
+/// [`Connection::vm_text_key`].
+type TextKey = (ParseLimits, i32);
+
+impl VmStmtCache {
+    /// Programs kept: a workload's hot statements.
+    const CAPACITY: usize = 32;
+    /// Longer texts are not indexed.
+    const MAX_TEXT: usize = 4096;
+
+    fn lookup_text(&self, sql: &str, limits: TextKey) -> Option<Rc<Vdbe>> {
+        let mut e = self.texts.borrow_mut();
+        let i = e.iter().position(|(s, l, _)| s == sql && *l == limits)?;
+        if i != 0 {
+            let hit = e.remove(i);
+            e.insert(0, hit);
+        }
+        Some(Rc::clone(&e[0].2))
+    }
+
+    fn insert_text(&self, sql: &str, limits: TextKey, prog: &Rc<Vdbe>) {
+        let mut e = self.texts.borrow_mut();
+        if e.iter().any(|(s, l, _)| s == sql && *l == limits) {
+            return;
+        }
+        e.truncate(Self::CAPACITY - 1);
+        e.insert(0, (String::from(sql), limits, Rc::clone(prog)));
+    }
+
+    fn lookup(&self, matches: &impl Fn(&Statement) -> bool) -> Option<Option<Rc<Vdbe>>> {
+        let mut e = self.entries.borrow_mut();
+        let i = e.iter().position(|(s, _)| matches(s))?;
+        if i != 0 {
+            let hit = e.remove(i);
+            e.insert(0, hit);
+        }
+        Some(e[0].1.clone())
+    }
+
+    fn insert(&self, stmt: Statement, prog: Option<Rc<Vdbe>>) {
+        let mut e = self.entries.borrow_mut();
+        e.truncate(Self::CAPACITY - 1);
+        e.insert(0, (stmt, prog));
+    }
+}
+
 /// Convert a result register to a [`Value`].
-fn mem_to_value(m: &Mem) -> Value {
+pub(crate) fn mem_to_value(m: &Mem) -> Value {
     let f = m.flags;
     if f & MEM_NULL != 0 {
         Value::Null
@@ -42,6 +114,12 @@ fn mem_to_value(m: &Mem) -> Value {
     }
 }
 
+/// `SQLITE_SCHEMA` from `OP_Transaction`'s cookie check: the program was
+/// compiled against a stale schema and has done nothing yet.
+fn is_schema_changed(e: &crate::Error) -> bool {
+    matches!(e, crate::Error::Error(m) if m == "database schema has changed")
+}
+
 impl Connection {
     /// Route supported statements to the VM (see the module docs).
     pub fn set_use_vm(&self, on: bool) {
@@ -53,11 +131,37 @@ impl Connection {
         vm::vm_enabled(self.use_vm.get())
     }
 
+    /// Whether the connection state lets statements run on the VM at all.
+    fn vm_possible(&self) -> bool {
+        // Name resolution across schemas and the authorizer are not ported.
+        self.attached.is_empty() && self.temp_db.is_none() && self.authorizer.borrow().is_none()
+    }
+
+    /// Make the catalog current with the file before compiling (the schema
+    /// reload of `sqlite3Reprepare` / `sqlite3Init` after another connection
+    /// changed the schema). Returns `false` when it cannot be reloaded.
+    fn vm_sync_schema(&self) -> bool {
+        let source = self.backend.source();
+        if self.schema.is_current(source) {
+            return true;
+        }
+        match crate::schema::Schema::read(source) {
+            Ok(s) => {
+                self.schema.supersede(s);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Compile `stmt` with the VM code generator, if every part is ported.
     fn vm_prepare(&self, stmt: &Statement) -> Option<Vdbe> {
-        if !self.attached.is_empty() || self.temp_db.is_some() || self.authorizer.borrow().is_some()
-        {
-            // Name resolution across schemas and the authorizer are not ported.
+        if !self.vm_possible() {
+            return None;
+        }
+        // The program's `OP_Transaction` cookie must be the cookie of the
+        // catalog it is compiled from.
+        if !self.vm_sync_schema() {
             return None;
         }
         if self.ignore_check_constraints && matches!(stmt, Statement::Insert(_)) {
@@ -67,6 +171,35 @@ impl Connection {
         let cookie = self.backend.source().header().schema_cookie;
         let schema = vm::schema::VmSchema::of(&self.schema, cookie).ok()?;
         vm::codegen::sqlite3_prepare(stmt, Rc::clone(&schema)).ok()
+    }
+
+    /// The prepared program of `stmt` (`sqlite3_prepare` once, then reused),
+    /// or `None` when it does not compile on the VM. `matches` tells whether
+    /// a cached statement is `stmt`; `make` builds the owned statement on a
+    /// miss. See [`VmStmtCache`].
+    fn vm_prepare_cached(
+        &self,
+        matches: impl Fn(&Statement) -> bool,
+        make: impl FnOnce() -> Statement,
+    ) -> Option<Rc<Vdbe>> {
+        if !self.vm_possible() || !self.vm_sync_schema() {
+            return None;
+        }
+        let cache = self.vm_stmt_cache()?;
+        if let Some(hit) = cache.lookup(&matches) {
+            return hit;
+        }
+        let stmt = make();
+        let prog = self.vm_prepare(&stmt).map(Rc::new);
+        cache.insert(stmt, prog.clone());
+        prog
+    }
+
+    /// The program cache of the current catalog.
+    fn vm_stmt_cache(&self) -> Option<Rc<VmStmtCache>> {
+        self.schema
+            .memo("vm:stmts", || Ok(VmStmtCache::default()))
+            .ok()
     }
 
     /// Whether `sql` compiles on the VM (so with the VM enabled it runs there
@@ -125,13 +258,81 @@ impl Connection {
     }
 
     /// Run a SELECT on the VM, if enabled and compilable.
-    pub(super) fn vm_query(&self, sel: &Select, params: &Params) -> Option<Result<QueryResult>> {
+    pub(super) fn vm_query(
+        &self,
+        sql: &str,
+        sel: &Select,
+        params: &Params,
+    ) -> Option<Result<QueryResult>> {
         if !self.use_vm() {
             return None;
         }
-        let stmt = Statement::Select(sel.clone());
-        let prog = self.vm_prepare(&stmt)?;
-        let vars = Self::vm_bind(&prog, params);
+        let prog = self.vm_prepare_cached(
+            |s| matches!(s, Statement::Select(c) if c == sel),
+            || Statement::Select(sel.clone()),
+        )?;
+        let r = self.vm_run_select(&prog, params)?;
+        if r.is_ok()
+            && sql.len() <= VmStmtCache::MAX_TEXT
+            && let Some(cache) = self.vm_stmt_cache()
+        {
+            cache.insert_text(sql, self.vm_text_key(), &prog);
+        }
+        Some(r)
+    }
+
+    /// The fast path of [`query`](Self::query) for a `SELECT` text whose VM
+    /// program is already prepared (an `sqlite3_stmt` re-run after
+    /// `sqlite3_reset`): no parse, no statement lookup. Takes and releases
+    /// the same locks as the general path. `None` means "use the general
+    /// path" (nothing has run).
+    pub(super) fn vm_query_fast(&self, sql: &str, params: &Params) -> Option<Result<QueryResult>> {
+        if !self.use_vm() || self.shared_cache.is_some() || !self.vm_possible() {
+            return None;
+        }
+        let cache = self.vm_stmt_cache()?;
+        let prog = cache.lookup_text(sql, self.vm_text_key())?;
+        let took_transient = if !self.in_tx
+            && self.open_savepoints == 0
+            && let Backend::Write(w) = &self.backend
+        {
+            match self.with_busy_retry(|| w.begin_autocommit_read()) {
+                Ok(t) => t,
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            false
+        };
+        let release = || {
+            if took_transient && let Backend::Write(w) = &self.backend {
+                w.end_autocommit_read();
+            }
+        };
+        self.revalidate_read_caches();
+        if let Err(e) = self.ensure_read_txn_lock() {
+            release();
+            return Some(Err(e));
+        }
+        // A foreign schema change since the program was cached: start over.
+        if !self.vm_sync_schema() || !self.vm_stmt_cache().is_some_and(|c| Rc::ptr_eq(&c, &cache)) {
+            release();
+            return None;
+        }
+        let r = self.vm_run_select(&prog, params);
+        release();
+        r
+    }
+
+    /// What, besides the text, decides whether a statement parses and passes
+    /// its pre-execution checks: the parse limits and the CTE limit.
+    fn vm_text_key(&self) -> TextKey {
+        (self.parse_limits(), self.limit_value(crate::limits::CTES))
+    }
+
+    /// Run a prepared `SELECT` program to completion. `None` on
+    /// `SQLITE_SCHEMA` (nothing ran; the catalog has been reloaded).
+    fn vm_run_select(&self, prog: &Vdbe, params: &Params) -> Option<Result<QueryResult>> {
+        let vars = Self::vm_bind(prog, params);
         let pager = match &self.backend {
             Backend::Write(w) => PagerRef::Read(w.as_ref()),
             Backend::Read(r) => PagerRef::Read(r.as_ref()),
@@ -141,8 +342,9 @@ impl Connection {
             vars: &vars,
             last_insert_rowid: &self.last_insert_rowid,
             func_host: Some(self),
+            row_changes: None,
         };
-        let mut exec = VdbeExec::new(&prog);
+        let mut exec = VdbeExec::new(prog);
         let mut rows = Vec::new();
         let r = loop {
             match exec.step(&mut env) {
@@ -153,6 +355,15 @@ impl Connection {
                 Err(e) => break Err(e),
             }
         };
+        if let Err(e) = &r
+            && is_schema_changed(e)
+        {
+            // `SQLITE_SCHEMA` before the program did anything: reload the
+            // catalog and let the legacy engine run this execution; the next
+            // one recompiles against the new schema.
+            self.vm_sync_schema();
+            return None;
+        }
         Some(r.map(|()| QueryResult {
             columns: prog.a_col_name.clone(),
             rows,
@@ -162,12 +373,9 @@ impl Connection {
     /// Run an INSERT / UPDATE / DELETE on the VM, if enabled and compilable.
     /// Returns the number of changed rows.
     pub(super) fn vm_dml(&mut self, stmt: &Statement, params: &Params) -> Option<Result<usize>> {
-        if !self.use_vm()
-            || self.foreign_keys
-            || self.update_hook.borrow().is_some()
-            || self.session.borrow().is_some()
-        {
-            // FK enforcement, the update hook and sessions are legacy-only.
+        if !self.use_vm() || self.foreign_keys || self.session.borrow().is_some() {
+            // FK enforcement and sessions (the pre-update hook) are
+            // legacy-only.
             return None;
         }
         let explicit = match stmt {
@@ -184,10 +392,15 @@ impl Connection {
         if !matches!(self.backend, Backend::Write(_)) {
             return None;
         }
-        let prog = self.vm_prepare(stmt)?;
+        let prog = self.vm_prepare_cached(|s| s == stmt, || stmt.clone())?;
         self.stmt_keep_partial.set(false);
         self.stmt_rollback_tx.set(false);
         let vars = Self::vm_bind(&prog, params);
+        // Row changes are recorded for the update hook and open blob handles
+        // and reported once the program stops (the hook cannot reach the
+        // connection while the program holds it).
+        let mut changes = Vec::new();
+        let record = self.update_hook.borrow().is_some() || self.blobs_open();
         let last = &self.last_insert_rowid;
         // The pager is borrowed mutably: SQL functions get the connection
         // services through a field-wise view of the connection instead.
@@ -208,6 +421,7 @@ impl Connection {
             vars: &vars,
             last_insert_rowid: last,
             func_host: Some(&host),
+            row_changes: record.then_some(&mut changes),
         };
         let mut exec = VdbeExec::new(&prog);
         let mut ret_rows: Vec<Vec<Value>> = Vec::new();
@@ -229,12 +443,205 @@ impl Connection {
                 }
             }
         };
+        drop(exec);
+        for (code, tab, rowid) in changes {
+            self.expire_blobs(&tab.name, rowid);
+            let op = match code {
+                SQLITE_INSERT => super::UpdateOp::Insert,
+                SQLITE_UPDATE => super::UpdateOp::Update,
+                _ => super::UpdateOp::Delete,
+            };
+            self.fire_update_hook(op, &tab.name, rowid);
+        }
+        if let Err(e) = &r
+            && is_schema_changed(e)
+        {
+            // `SQLITE_SCHEMA` before the program did anything: reload the
+            // catalog and let the legacy engine run this execution; the next
+            // one recompiles against the new schema.
+            self.vm_sync_schema();
+            return None;
+        }
         // RETURNING rows are only kept when the statement succeeded.
         if r.is_ok() && !ret_rows.is_empty() {
             self.returning_rows.borrow_mut().extend(ret_rows);
         }
         Some(r)
     }
+
+    #[cfg(feature = "capi")]
+    /// What a write through this connection changes: compared between the
+    /// steps of a [`VmStream`] to notice that another statement wrote while
+    /// the stream's cursors were parked.
+    fn vm_write_sig(&self) -> VmWriteSig {
+        let src = self.backend.source();
+        let h = src.header();
+        let dirty = match &self.backend {
+            Backend::Write(w) => w.resident_dirty_pages(),
+            Backend::Read(_) => 0,
+        };
+        (
+            self.total_changes.get(),
+            h.schema_cookie,
+            h.change_counter,
+            src.page_count(),
+            dirty,
+        )
+    }
+
+    #[cfg(feature = "capi")]
+    /// Start a `SELECT` on the VM for row-at-a-time stepping (the C API's
+    /// `sqlite3_step`): `None` when the VM is off or the statement does not
+    /// run there (the caller then uses the materialising path, which also
+    /// reports any error). Takes the same locks as [`query`](Self::query)
+    /// and keeps them until [`vm_stream_end`](Self::vm_stream_end).
+    pub(crate) fn vm_stream_start(
+        &self,
+        sql: &str,
+        params: &Params,
+        prev: Option<&VmStream>,
+    ) -> Option<Result<VmStream>> {
+        if !self.use_vm() || self.shared_cache.is_some() || !self.vm_possible() {
+            return None;
+        }
+        // A reset statement reruns its program unless the schema changed
+        // since it was prepared (its program cache is gone then).
+        let sel = if prev.is_some() {
+            None
+        } else {
+            let Ok(Statement::Select(sel)) = self.parse_cached(sql) else {
+                return None;
+            };
+            if self.check_cte_limit(&sel).is_err() {
+                return None;
+            }
+            Some(sel)
+        };
+        let took_transient = if !self.in_tx
+            && self.open_savepoints == 0
+            && let Backend::Write(w) = &self.backend
+        {
+            match self.with_busy_retry(|| w.begin_autocommit_read()) {
+                Ok(t) => t,
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            false
+        };
+        let mut stream = VmStream {
+            prog: Rc::new(Vdbe::default()),
+            cache: None,
+            vars: Vec::new(),
+            took_transient,
+            sig: (0, 0, 0, 0, 0),
+        };
+        self.revalidate_read_caches();
+        if let Err(e) = self.ensure_read_txn_lock() {
+            self.vm_stream_end(&mut stream);
+            return Some(Err(e));
+        }
+        let cache = if self.vm_sync_schema() {
+            self.vm_stmt_cache()
+        } else {
+            None
+        };
+        let reuse = prev.filter(|p| match (&p.cache, &cache) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        });
+        let prog = match (reuse, sel) {
+            (Some(p), _) => Some(Rc::clone(&p.prog)),
+            (None, Some(sel)) => self.vm_prepare_cached(
+                |s| matches!(s, Statement::Select(c) if *c == sel),
+                || Statement::Select(sel.clone()),
+            ),
+            (None, None) => {
+                // Prepared against an older schema: start over.
+                self.vm_stream_end(&mut stream);
+                return self.vm_stream_start(sql, params, None);
+            }
+        };
+        let Some(prog) = prog else {
+            self.vm_stream_end(&mut stream);
+            return None;
+        };
+        stream.vars = Self::vm_bind(&prog, params);
+        stream.prog = prog;
+        stream.cache = cache;
+        stream.sig = self.vm_write_sig();
+        Some(Ok(stream))
+    }
+
+    #[cfg(feature = "capi")]
+    /// One `sqlite3_step` of a [`VmStream`]'s program. If anything wrote to
+    /// the database since the previous step (another statement of this
+    /// connection), every b-tree cursor of the program first saves its
+    /// position and re-seeks lazily — `saveAllCursors` across statements.
+    pub(crate) fn vm_stream_step(
+        &self,
+        stream: &mut VmStream,
+        exec: &mut VdbeExec,
+    ) -> Result<StepResult> {
+        let sig = self.vm_write_sig();
+        let pager: &dyn crate::pager::PageSource = match &self.backend {
+            Backend::Write(w) => w.as_ref(),
+            Backend::Read(r) => r.as_ref(),
+        };
+        if sig != stream.sig {
+            stream.sig = sig;
+            for c in exec.cursors.iter_mut().flatten() {
+                if c.e_cur_type == CURTYPE_BTREE && c.eph.is_none() {
+                    c.bt.save_position(pager)?;
+                    c.row.page = None;
+                    c.cache_status = CACHE_STALE;
+                }
+            }
+        }
+        let mut env = VdbeEnv {
+            main: PagerRef::Read(pager),
+            vars: &stream.vars,
+            last_insert_rowid: &self.last_insert_rowid,
+            func_host: Some(self),
+            row_changes: None,
+        };
+        exec.step(&mut env)
+    }
+
+    #[cfg(feature = "capi")]
+    /// Release what [`vm_stream_start`](Self::vm_stream_start) took
+    /// (`sqlite3_reset` / `sqlite3_finalize` / the program halting).
+    /// Idempotent.
+    pub(crate) fn vm_stream_end(&self, stream: &mut VmStream) {
+        if core::mem::take(&mut stream.took_transient)
+            && let Backend::Write(w) = &self.backend
+        {
+            w.end_autocommit_read();
+        }
+    }
+}
+
+#[cfg(feature = "capi")]
+/// [`Connection::vm_write_sig`]: total changes, schema cookie, change
+/// counter, page count, dirty pages.
+type VmWriteSig = (i64, u32, u32, u32, usize);
+
+#[cfg(feature = "capi")]
+/// A `SELECT` stepped one row at a time on the VM (see
+/// [`Connection::vm_stream_start`]). The caller runs `prog` with a
+/// `VdbeExec` of its own and passes it to every
+/// [`Connection::vm_stream_step`].
+pub(crate) struct VmStream {
+    /// The prepared program (shared with the connection's program cache).
+    pub(crate) prog: Rc<Vdbe>,
+    /// The program cache `prog` came from: a different one means the
+    /// schema changed and the program must be prepared again.
+    cache: Option<Rc<VmStmtCache>>,
+    /// Bound parameter values (`Vdbe.aVar`).
+    pub(crate) vars: Vec<Value>,
+    /// Whether the transient autocommit read lock is held.
+    took_transient: bool,
+    /// [`Connection::vm_write_sig`] at the previous step.
+    sig: VmWriteSig,
 }
 
 /// The connection services SQL functions need while a write program runs

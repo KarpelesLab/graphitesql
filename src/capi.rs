@@ -243,10 +243,58 @@ pub struct sqlite3_stmt {
     /// column, owned by the statement and valid until the next
     /// `step`/`reset`/`finalize` (cleared alongside the text/blob scratch).
     value_scratch: Vec<Option<Box<sqlite3_value>>>,
+    /// A `SELECT` running on the VM, stepped one row per `sqlite3_step`
+    /// instead of materialising `result.rows` (`result` then only carries
+    /// the column names).
+    vm: Option<VmRun>,
+    /// The current row of `vm` (set while `step` has returned `SQLITE_ROW`).
+    vm_row: Option<Vec<Value>>,
+    /// The last finished VM run, whose program the next run reuses (a
+    /// prepared statement compiles once).
+    vm_prev: Option<crate::exec::VmStream>,
+    /// Whether the statement yields rows (`SELECT`/`PRAGMA`/…), by its
+    /// leading keyword.
+    row_producer: bool,
+    /// Whether it is an `INSERT/UPDATE/DELETE … RETURNING` (parsed once).
+    returning: bool,
+}
+
+/// A VM program in progress for one prepared statement: the run-time state
+/// (`exec`) borrows the program owned by `stream`.
+struct VmRun {
+    /// Declared first so it is dropped before the program it points into.
+    exec: crate::vm::vdbe::exec::VdbeExec<'static>,
+    stream: crate::exec::VmStream,
+}
+
+impl VmRun {
+    fn new(stream: crate::exec::VmStream) -> VmRun {
+        let prog: *const crate::vm::vdbe::Vdbe = alloc::rc::Rc::as_ptr(&stream.prog);
+        // SAFETY: the program lives in an `Rc` allocation owned by `stream`,
+        // which never moves or frees it while `stream` exists; `exec` is
+        // dropped before `stream` (field order) and never handed out, so the
+        // `'static` borrow cannot outlive the program.
+        let exec = crate::vm::vdbe::exec::VdbeExec::new(unsafe { &*prog });
+        VmRun { exec, stream }
+    }
 }
 
 impl sqlite3_stmt {
+    /// Stop a VM program in progress, releasing its locks.
+    fn vm_end(&mut self) {
+        self.vm_row = None;
+        if let Some(run) = self.vm.take() {
+            let VmRun { exec, mut stream } = run;
+            drop(exec);
+            if let Some(db) = unsafe { self.db.as_ref() } {
+                db.conn.vm_stream_end(&mut stream);
+            }
+            self.vm_prev = Some(stream);
+        }
+    }
+
     fn reset_run(&mut self) {
+        self.vm_end();
         self.result = None;
         self.cur = None;
         self.next = 0;
@@ -602,6 +650,12 @@ pub unsafe extern "C" fn sqlite3_open_v2(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
     if !db.is_null() {
+        // Release the locks of VM programs still in progress.
+        for &st in &unsafe { &*db }.stmts {
+            if let Some(st) = unsafe { st.as_mut() } {
+                st.vm_end();
+            }
+        }
         drop(unsafe { Box::from_raw(db) });
     }
     SQLITE_OK
@@ -1012,6 +1066,11 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         blob_scratch: Vec::new(),
         text16_scratch: Vec::new(),
         value_scratch: Vec::new(),
+        vm: None,
+        vm_row: None,
+        vm_prev: None,
+        row_producer: is_row_producer(head),
+        returning: !is_row_producer(head) && has_returning(head),
     });
     let raw = Box::into_raw(stmt);
     // Track the live statement for `sqlite3_next_stmt`.
@@ -1029,7 +1088,25 @@ fn ensure_executed(stmt: &mut sqlite3_stmt) -> c_int {
     }
     stmt.executed = true;
     let db = unsafe { &mut *stmt.db };
-    if is_row_producer(&stmt.sql) {
+    if stmt.row_producer {
+        // A SELECT the VM runs is stepped one row at a time.
+        if stmt.raw.is_none() {
+            match db
+                .conn
+                .vm_stream_start(&stmt.sql, &stmt.params, stmt.vm_prev.as_ref())
+            {
+                Some(Ok(stream)) => {
+                    stmt.result = Some(QueryResult {
+                        columns: stream.prog.a_col_name.clone(),
+                        rows: Vec::new(),
+                    });
+                    stmt.vm = Some(VmRun::new(stream));
+                    return SQLITE_OK;
+                }
+                Some(Err(e)) => return db.set_error_e(&e),
+                None => {}
+            }
+        }
         // Pure read: SELECT/WITH/VALUES/PRAGMA/EXPLAIN.
         let r = match &stmt.raw {
             Some(raw) => db.conn.query_params_bytes(raw, &stmt.params),
@@ -1042,7 +1119,7 @@ fn ensure_executed(stmt: &mut sqlite3_stmt) -> c_int {
             }
             Err(e) => db.set_error_e(&e),
         }
-    } else if has_returning(&stmt.sql) {
+    } else if stmt.returning {
         // INSERT/UPDATE/DELETE … RETURNING: a mutation that also yields rows.
         let r = match &stmt.raw {
             Some(raw) => db.conn.execute_returning_bytes(raw, &stmt.params),
@@ -1083,6 +1160,36 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
     let rc = ensure_executed(stmt);
     if rc != SQLITE_OK {
         return rc;
+    }
+    if let Some(run) = stmt.vm.as_mut() {
+        // Invalidate the previous row's text/blob/value scratch.
+        stmt.text_scratch.clear();
+        stmt.blob_scratch.clear();
+        stmt.text16_scratch.clear();
+        stmt.value_scratch.clear();
+        let db = unsafe { &mut *stmt.db };
+        return match db.conn.vm_stream_step(&mut run.stream, &mut run.exec) {
+            Ok(crate::vm::vdbe::exec::StepResult::Row) => {
+                let row = stmt.vm_row.get_or_insert_with(Vec::new);
+                row.clear();
+                row.extend(run.exec.result_row().iter().map(crate::exec::mem_to_value));
+                stmt.cur = Some(0);
+                SQLITE_ROW
+            }
+            Ok(crate::vm::vdbe::exec::StepResult::Done) => {
+                stmt.vm_end();
+                stmt.cur = None;
+                // The next `step` re-runs the statement (SQLite's automatic
+                // reset of a finished statement).
+                stmt.executed = false;
+                SQLITE_DONE
+            }
+            Err(e) => {
+                stmt.vm_end();
+                stmt.cur = None;
+                db.set_error_e(&e)
+            }
+        };
     }
     match &stmt.result {
         // Row-producer: walk the materialized rows.
@@ -1127,6 +1234,7 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
         if let Some(db) = unsafe { db.as_mut() } {
             db.stmts.retain(|&p| p != stmt);
         }
+        unsafe { &mut *stmt }.vm_end();
         drop(unsafe { Box::from_raw(stmt) });
     }
     SQLITE_OK
@@ -1166,6 +1274,12 @@ pub unsafe extern "C" fn sqlite3_sql(stmt: *mut sqlite3_stmt) -> *const c_char {
 fn bind_at(stmt: &mut sqlite3_stmt, idx: c_int, v: Value) -> c_int {
     if idx < 1 || idx as usize > stmt.param_names.len() {
         return SQLITE_RANGE;
+    }
+    // Column metadata (`sqlite3_column_count` before the first `step`) may
+    // have started the query already: rebinding before any row was stepped
+    // restarts it with the new values, as if it had not run.
+    if stmt.executed && stmt.cur.is_none() && stmt.next == 0 && stmt.row_producer {
+        stmt.reset_run();
     }
     let i = (idx - 1) as usize;
     match &stmt.param_names[i] {
@@ -1359,6 +1473,9 @@ pub unsafe extern "C" fn sqlite3_data_count(stmt: *mut sqlite3_stmt) -> c_int {
 
 fn stmt_cell(stmt: &sqlite3_stmt, col: c_int) -> Option<&Value> {
     let cur = stmt.cur?;
+    if let Some(row) = &stmt.vm_row {
+        return row.get(usize::try_from(col).ok()?);
+    }
     let qr = stmt.result.as_ref()?;
     let row = qr.rows.get(cur)?;
     row.get(col as usize)
@@ -1372,7 +1489,7 @@ pub unsafe extern "C" fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int 
     let stmt = unsafe { &mut *stmt };
     // Column metadata is available before the first `step` — but only a
     // row-producer has columns, and materializing it must not run a mutation.
-    if is_row_producer(&stmt.sql) {
+    if stmt.row_producer {
         let _ = ensure_executed(stmt);
     }
     match &stmt.result {
@@ -1387,7 +1504,7 @@ pub unsafe extern "C" fn sqlite3_column_name(stmt: *mut sqlite3_stmt, col: c_int
         return core::ptr::null();
     }
     let stmt = unsafe { &mut *stmt };
-    if is_row_producer(&stmt.sql) {
+    if stmt.row_producer {
         let _ = ensure_executed(stmt);
     }
     let name = match &stmt.result {
@@ -3042,7 +3159,7 @@ pub unsafe extern "C" fn sqlite3_stmt_readonly(stmt: *mut sqlite3_stmt) -> c_int
         return 1;
     }
     let stmt = unsafe { &*stmt };
-    (is_row_producer(&stmt.sql) && !has_returning(&stmt.sql)) as c_int
+    (stmt.row_producer && !has_returning(&stmt.sql)) as c_int
 }
 
 // --- ASCII case-insensitive string helpers (sqlite3StrICmp / patternCompare) ---

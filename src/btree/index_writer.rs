@@ -109,11 +109,122 @@ pub fn insert_index(
     colls: &[Collation],
     descs: &[bool],
 ) -> Result<()> {
+    insert_index_at(wp, root, record, colls, descs, None).map(|_| ())
+}
+
+/// Where a positioned index cursor sits, for a write without re-descending
+/// from the root (`sqlite3BtreeInsert` / `sqlite3BtreeDelete` on an index
+/// b-tree using the cursor's seek result).
+#[derive(Debug, Clone, Copy)]
+pub struct IdxLeafHint {
+    /// The leaf page.
+    pub page: u32,
+    /// The cell index the key has (or would have) on it.
+    pub idx: usize,
+    /// Whether cell `idx` is the key itself.
+    pub exists: bool,
+    /// The leaf's parent page and whether the leaf is its right-most child.
+    pub parent: Option<(u32, bool)>,
+    /// Whether the leaf is on the left edge of the tree (every page on the
+    /// path is its parent's left-most child).
+    pub left_edge: bool,
+    /// Whether the leaf is on the right edge of the tree.
+    pub right_edge: bool,
+}
+
+/// Whether `hint` is where `record` belongs (an existing equal cell, or a
+/// slot between two neighbours that bracket it): a cheap guard so a stale
+/// cursor can never misorder the tree.
+fn hint_holds(wp: &WritePager, hint: &IdxLeafHint, record: &[u8], cmp: &RecordCmp) -> Result<bool> {
+    let usable = wp.usable_size();
+    wp.with_page(hint.page, |d| -> Result<bool> {
+        if cellops::page_type(d[0])? != PageType::LeafIndex {
+            return Ok(false);
+        }
+        let n = cellops::num_cells(d, 0);
+        let kind = PageType::LeafIndex;
+        if hint.exists {
+            return Ok(
+                hint.idx < n && *index_cell_record(wp, d, kind, hint.idx, usable)? == *record
+            );
+        }
+        if hint.idx > n {
+            return Ok(false);
+        }
+        if hint.idx > 0 {
+            let prev = index_cell_record(wp, d, kind, hint.idx - 1, usable)?;
+            if cmp.cmp(record, &prev)? != Ordering::Greater {
+                return Ok(false);
+            }
+        } else if n > 0 && !hint.left_edge {
+            return Ok(false);
+        }
+        if hint.idx < n {
+            let next = index_cell_record(wp, d, kind, hint.idx, usable)?;
+            if cmp.cmp(record, &next)? != Ordering::Less {
+                return Ok(false);
+            }
+        } else if !hint.right_edge {
+            return Ok(false);
+        }
+        Ok(true)
+    })?
+}
+
+/// [`insert_index`] at a positioned cursor's leaf slot (checked, and
+/// ignored when it does not hold). Returns `true` when the cell went into
+/// the hinted leaf at the hinted index with no restructuring (so the cursor
+/// stays valid there).
+pub fn insert_index_at(
+    wp: &mut WritePager,
+    root: u32,
+    record: &[u8],
+    colls: &[Collation],
+    descs: &[bool],
+    hint: Option<IdxLeafHint>,
+) -> Result<bool> {
+    if let Some(h) = hint {
+        let cmp = RecordCmp::new(wp.header().text_encoding, colls, descs);
+        if hint_holds(wp, &h, record, &cmp).unwrap_or(false) {
+            if h.exists {
+                return Ok(true);
+            }
+            let usable = wp.usable_size();
+            let rcell = build_index_rcell(wp, record)?;
+            let fits = wp.with_page(h.page, |d| {
+                cellops::fits(d, 0, PageType::LeafIndex, usable, rcell.len())
+            })??;
+            if fits {
+                let d = wp.page_mut(h.page)?;
+                if cellops::insert_cell(d, 0, PageType::LeafIndex, h.idx, &rcell, usable)? {
+                    return Ok(true);
+                }
+            }
+            if let InPlace::Done = index_balance_quick(wp, h.page, h.idx, h.parent, &rcell)? {
+                return Ok(false);
+            }
+            insert_index_rebalancing(wp, root, record, rcell, colls, descs)?;
+            return Ok(false);
+        }
+    }
     let rcell = build_index_rcell(wp, record)?;
     match insert_index_in_place(wp, root, record, &rcell, colls, descs)? {
-        InPlace::Done => return Ok(()),
+        InPlace::Done => return Ok(false),
         InPlace::Fallback => {}
     }
+    insert_index_rebalancing(wp, root, record, rcell, colls, descs)?;
+    Ok(false)
+}
+
+/// The general insert: recursive descent with page splits and rebalancing.
+fn insert_index_rebalancing(
+    wp: &mut WritePager,
+    root: u32,
+    record: &[u8],
+    rcell: Vec<u8>,
+    colls: &[Collation],
+    descs: &[bool],
+) -> Result<()> {
     match insert_rec(wp, root, record, rcell, colls, descs, 0)? {
         IdxUp::Fit => {}
         IdxUp::Split(split) => grow_root(wp, root, split)?,
@@ -539,10 +650,35 @@ pub fn delete_index(
     colls: &[Collation],
     descs: &[bool],
 ) -> Result<bool> {
+    delete_index_at(wp, root, record, colls, descs, None).map(|r| r.is_some())
+}
+
+/// [`delete_index`] of the entry under a positioned cursor (the hint must
+/// name an existing leaf cell holding exactly `record`; it is checked and
+/// ignored otherwise). Returns `None` when no entry matched, else
+/// `Some(true)` when the cell was dropped from the hinted leaf with no
+/// rebalancing (so the cursor stays valid there), `Some(false)` otherwise.
+pub fn delete_index_at(
+    wp: &mut WritePager,
+    root: u32,
+    record: &[u8],
+    colls: &[Collation],
+    descs: &[bool],
+    hint: Option<IdxLeafHint>,
+) -> Result<Option<bool>> {
     let usable = wp.usable_size();
     let cmp = RecordCmp::new(wp.header().text_encoding, colls, descs);
-    match seek_index_leaf(wp, root, record, &cmp)? {
-        IdxSlot::Missing { .. } => return Ok(false),
+    let hinted = hint.filter(|h| h.exists && hint_holds(wp, h, record, &cmp).unwrap_or(false));
+    let slot = match hinted {
+        Some(h) => IdxSlot::Found {
+            page: h.page,
+            idx: h.idx,
+            leaf: true,
+        },
+        None => seek_index_leaf(wp, root, record, &cmp)?,
+    };
+    match slot {
+        IdxSlot::Missing { .. } => return Ok(None),
         IdxSlot::Found {
             page,
             idx,
@@ -564,7 +700,7 @@ pub fn delete_index(
             };
             free_chain(wp, ov)?;
             if !rebalance {
-                return Ok(true);
+                return Ok(Some(hinted.is_some()));
             }
         }
         IdxSlot::Found { leaf: false, .. } => {}
@@ -583,7 +719,7 @@ pub fn delete_index(
     if rebuild {
         rebuild_index(wp, root, colls, descs)?;
     }
-    Ok(true)
+    Ok(Some(false))
 }
 
 /// Make the index (or `WITHOUT ROWID`) b-tree at `root` hold exactly

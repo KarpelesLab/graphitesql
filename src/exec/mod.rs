@@ -41,6 +41,8 @@ mod topn;
 mod udaf_rowmajor;
 pub mod vdbe;
 mod vm_route;
+#[cfg(feature = "capi")]
+pub(crate) use vm_route::{VmStream, mem_to_value};
 mod where_plan;
 mod window;
 mod window_agg;
@@ -4456,6 +4458,9 @@ impl Connection {
     }
 
     fn query_params_inner(&self, sql: &str, params: &Params) -> Result<QueryResult> {
+        if let Some(r) = self.vm_query_fast(sql, params) {
+            return r;
+        }
         let stmt = self.parse_cached(sql)?;
         if self.shared_cache.is_some() {
             self.shared_cache_schema_check()?;
@@ -4493,7 +4498,7 @@ impl Connection {
             Statement::Select(sel) => {
                 self.ensure_read_txn_lock()?;
                 self.check_cte_limit(&sel)?;
-                match self.vm_query(&sel, params) {
+                match self.vm_query(sql, &sel, params) {
                     Some(r) => r,
                     None => self.run_select(&sel, params),
                 }

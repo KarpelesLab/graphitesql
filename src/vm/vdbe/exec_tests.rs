@@ -30,6 +30,7 @@ fn run_vars(v: &Vdbe, wp: &mut WritePager, vars: &[Value]) -> Result<Vec<Vec<Val
         vars,
         last_insert_rowid: &last,
         func_host: None,
+        row_changes: None,
     };
     let mut ex = VdbeExec::new(v);
     let mut rows = Vec::new();
@@ -189,6 +190,7 @@ fn insert_rows(wp: &mut WritePager, troot: i32, iroot: i32, n: i64) -> i64 {
         vars: &[],
         last_insert_rowid: &last,
         func_host: None,
+        row_changes: None,
     };
     let mut ex = VdbeExec::new(&v);
     assert_eq!(ex.step(&mut env).unwrap(), StepResult::Done);
@@ -298,6 +300,7 @@ fn table_and_index_write_read_delete() {
             vars: &[],
             last_insert_rowid: &last,
             func_host: None,
+            row_changes: None,
         };
         let mut ex = VdbeExec::new(&v);
         assert_eq!(ex.step(&mut env).unwrap(), StepResult::Done);

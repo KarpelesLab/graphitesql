@@ -46,6 +46,12 @@ pub(crate) struct BlobRegistry {
 }
 
 impl Connection {
+    /// Whether any blob handle may be open (so row changes must be reported
+    /// to [`expire_blobs`](Self::expire_blobs)).
+    pub(super) fn blobs_open(&self) -> bool {
+        !self.blob_watch.watches.borrow().is_empty()
+    }
+
     /// Expire every open blob handle on `table`'s row `rowid` (called for each
     /// row change). Cheap when no handle is open.
     pub(super) fn expire_blobs(&self, table: &str, rowid: i64) {
