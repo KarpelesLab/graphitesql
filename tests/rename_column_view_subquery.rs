@@ -304,7 +304,8 @@ fn rename_column_rewrites_nested_subquery_refs_in_view() {
         "CREATE TABLE t(a,b); CREATE TABLE u(a,c); \
          CREATE VIEW v AS SELECT a FROM (SELECT a FROM u) UNION SELECT a FROM (SELECT a FROM t); \
          ALTER TABLE t RENAME COLUMN a TO aa; SELECT sql FROM sqlite_schema WHERE name='v'",
-        // A `USING(col)` join whose column vanishes — a distinct error message.
+        // A `USING(col)` join on the renamed column — 3.55 refuses the rename with
+        // "cannot rename a because it appears in a USING clause of VIEW v".
         "CREATE TABLE t(a,b); CREATE TABLE u(a,c); \
          CREATE VIEW v AS SELECT * FROM t JOIN u USING(a); \
          ALTER TABLE t RENAME COLUMN a TO aa; SELECT sql FROM sqlite_schema WHERE name='v'",
@@ -327,7 +328,7 @@ fn rename_column_rewrites_nested_subquery_refs_in_view() {
         let s = strip(&out("sqlite3", sql));
         let g2 = strip(&out(g, sql));
         assert!(
-            s.contains("after rename:"),
+            s.contains("after rename:") || s.contains("appears in a USING clause"),
             "sqlite should reject: {sql}\n{s}"
         );
         assert_eq!(s, g2, "rename reject mismatch for {sql}");

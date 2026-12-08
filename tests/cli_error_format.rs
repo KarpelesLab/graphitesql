@@ -126,7 +126,7 @@ fn one_shot_error_rendering_matches_sqlite() {
         "INSERT INTO sqlite_temp_master VALUES(1,2,3,4,5)",
         "SELECT",
         // A non-deterministic function in a generated column / index expression /
-        // partial-index WHERE is a prepare-time error with a caret on the function.
+        // partial-index WHERE is a prepare-time error; 3.55 renders no caret for it.
         "CREATE TABLE t(a, b GENERATED ALWAYS AS (random()) STORED)",
         "CREATE TABLE t(a); CREATE INDEX ix ON t(random())",
         "CREATE TABLE t(a); CREATE INDEX ix ON t(a) WHERE a > random()",

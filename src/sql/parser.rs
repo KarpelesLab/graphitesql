@@ -235,6 +235,10 @@ struct Parser {
     /// rather than thrown so the executor can surface it only after resolving the
     /// trigger target (see [`ast::CreateTrigger::body_error`]). First-wins.
     trigger_body_err: Option<String>,
+    /// Like `trigger_body_err`, but ignoring the qualified-DML-target violation,
+    /// which SQLite only raises for a trigger that does not live in `temp` (see
+    /// [`ast::CreateTrigger::body_error_temp`]). First-wins.
+    trigger_body_err_temp: Option<String>,
     /// A `#N` register reference seen in an expression (`SELECT #1`). SQLite's
     /// grammar accepts these only in a *nested* parse, which user SQL never is;
     /// its `expr ::= VARIABLE` action raises `near "#N": syntax error` but the
@@ -278,6 +282,7 @@ impl Parser {
             max_param: 0,
             in_trigger_body: false,
             trigger_body_err: None,
+            trigger_body_err_temp: None,
             register_ref: None,
         }
     }
@@ -566,10 +571,9 @@ impl Parser {
         // trigger — so a missing-table/system-table/timing error still outranks
         // it. The recursive EXPLAIN parse below re-enters with the flag still set,
         // but first-wins keeps this outer keyword.
-        if self.in_trigger_body && self.trigger_body_err.is_none() && !self.at_trigger_step_start()
-        {
+        if self.in_trigger_body && !self.at_trigger_step_start() {
             let msg = self.near_msg(self.pos);
-            self.trigger_body_err = Some(msg);
+            self.record_trigger_body_err(msg);
         }
         if self.eat_kw("explain") {
             let query_plan = if self.eat_kw("query") {
@@ -943,8 +947,13 @@ impl Parser {
     /// time) lets [`exec`](crate::exec) surface it at the right precedence. The
     /// first violation in body source order wins. Outside a body this is a no-op.
     fn record_trigger_body_err(&mut self, msg: String) {
-        if self.in_trigger_body && self.trigger_body_err.is_none() {
-            self.trigger_body_err = Some(msg);
+        if self.in_trigger_body {
+            if self.trigger_body_err_temp.is_none() {
+                self.trigger_body_err_temp = Some(msg.clone());
+            }
+            if self.trigger_body_err.is_none() {
+                self.trigger_body_err = Some(msg);
+            }
         }
     }
 
@@ -976,23 +985,22 @@ impl Parser {
     /// there is a `near "ORDER"`/`near "LIMIT": syntax error` (keyword echoed
     /// verbatim). Recorded — not thrown — so target-resolution errors still win.
     fn note_trigger_body_row_limit(&mut self) {
-        if self.in_trigger_body
-            && self.trigger_body_err.is_none()
-            && (self.check_kw("order") || self.check_kw("limit"))
-        {
+        if self.in_trigger_body && (self.check_kw("order") || self.check_kw("limit")) {
             let msg = self.near_msg(self.pos);
             self.record_trigger_body_err(msg);
         }
     }
 
-    /// A trigger body's `INSERT`/`UPDATE`/`DELETE` may not schema-qualify its
-    /// target (the body runs in the trigger's own database). SQLite rejects it
-    /// with a fixed message; recorded for deferred surfacing, first-wins. A
-    /// qualified table in a *subquery* inside the body stays legal — only the DML
-    /// target passes through here.
+    /// A non-TEMP trigger body's `INSERT`/`UPDATE`/`DELETE` may not
+    /// schema-qualify its target (the body runs in the trigger's own database).
+    /// SQLite (`triggerStepAllocate`) rejects it with a fixed message when the
+    /// whole step has been parsed — so a syntax error inside the step (`near
+    /// "ORDER"`) outranks it; callers invoke this at the end of the step. A TEMP
+    /// trigger may qualify its targets, so this is recorded only in the non-temp
+    /// slot. A qualified table in a *subquery* inside the body stays legal.
     fn note_trigger_body_qualified_target(&mut self, schema: &Option<String>) {
-        if schema.is_some() {
-            self.record_trigger_body_err(
+        if schema.is_some() && self.in_trigger_body && self.trigger_body_err.is_none() {
+            self.trigger_body_err = Some(
                 "qualified table names are not allowed on INSERT, UPDATE, and \
                  DELETE statements within triggers"
                     .into(),
@@ -1487,7 +1495,6 @@ impl Parser {
         }
         self.expect_kw("into")?;
         let (schema, table) = self.qualified_name()?;
-        self.note_trigger_body_qualified_target(&schema);
         let mut columns = Vec::new();
         if self.eat(&Token::LParen) {
             columns.push(self.ident()?);
@@ -1519,6 +1526,7 @@ impl Parser {
             self.record_trigger_body_err("cannot use RETURNING in a trigger".into());
         }
         let returning = self.returning_clause()?;
+        self.note_trigger_body_qualified_target(&schema);
         Ok(Insert {
             ctes: Vec::new(),
             table,
@@ -1644,7 +1652,6 @@ impl Parser {
             OnConflict::Abort
         };
         let (schema, table) = self.qualified_name()?;
-        self.note_trigger_body_qualified_target(&schema);
         // Target-table alias `UPDATE t AS x SET …`. SQLite requires the explicit
         // `AS` keyword (a bare `UPDATE t x …` is a syntax error), so only consume
         // an alias when `AS` is present.
@@ -1728,6 +1735,7 @@ impl Parser {
         }
         self.note_trigger_body_row_limit();
         let (order_by, limit, offset) = self.order_limit_offset()?;
+        self.note_trigger_body_qualified_target(&schema);
         Ok(Update {
             ctes: Vec::new(),
             table,
@@ -1751,7 +1759,6 @@ impl Parser {
         self.expect_kw("delete")?;
         self.expect_kw("from")?;
         let (schema, table) = self.qualified_name()?;
-        self.note_trigger_body_qualified_target(&schema);
         // Target-table alias `DELETE FROM t AS x WHERE …`. SQLite requires the
         // explicit `AS` keyword (a bare `DELETE FROM t x …` is a syntax error).
         let alias = if self.eat_kw("as") {
@@ -1776,6 +1783,7 @@ impl Parser {
         }
         self.note_trigger_body_row_limit();
         let (order_by, limit, offset) = self.order_limit_offset()?;
+        self.note_trigger_body_qualified_target(&schema);
         Ok(Delete {
             ctes: Vec::new(),
             table,
@@ -1914,6 +1922,7 @@ impl Parser {
         // the body syntax error. Triggers do not nest, so set/clear suffices.
         let prev_in_body = self.in_trigger_body;
         let prev_body_err = self.trigger_body_err.take();
+        let prev_body_err_temp = self.trigger_body_err_temp.take();
         self.in_trigger_body = true;
         while !self.check_kw("end") && !self.at_end() {
             let stmt = self.statement()?;
@@ -1923,13 +1932,18 @@ impl Parser {
         }
         self.in_trigger_body = prev_in_body;
         let mut body_error = self.trigger_body_err.take();
+        let mut body_error_temp = self.trigger_body_err_temp.take();
         self.trigger_body_err = prev_body_err;
+        self.trigger_body_err_temp = prev_body_err_temp;
         // A trigger must have at least one step: an empty `BEGIN END` body is a
         // `near "END": syntax error` in SQLite. Like the other body-grammar errors
         // it is deferred (recorded, not thrown) so a missing-table / system-table /
         // timing error on the target still outranks it. `self.pos` is at `END` here.
         if body.is_empty() && body_error.is_none() {
             body_error = Some(self.near_msg(self.pos));
+        }
+        if body.is_empty() && body_error_temp.is_none() {
+            body_error_temp = Some(self.near_msg(self.pos));
         }
         self.expect_kw("end")?;
         Ok(CreateTrigger {
@@ -1942,6 +1956,7 @@ impl Parser {
             when,
             body,
             body_error,
+            body_error_temp,
         })
     }
 

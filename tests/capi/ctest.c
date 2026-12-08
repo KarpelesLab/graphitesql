@@ -865,7 +865,7 @@ int main(void) {
     sqlite3_close(ns);
   }
 
-  /* sqlite3_limit: reports SQLite defaults; setter is a no-op here. */
+  /* sqlite3_limit: reports SQLite defaults (the setter is checked below). */
   CHECK("limit LENGTH default", sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1) == 1000000000);
   CHECK("limit VARIABLE_NUMBER default", sqlite3_limit(db, SQLITE_LIMIT_VARIABLE_NUMBER, -1) == 32766);
   CHECK("limit ATTACHED default", sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, -1) == 10);
@@ -900,6 +900,13 @@ int main(void) {
   CHECK("limit SCHEMA default", sqlite3_limit(db, SQLITE_LIMIT_SCHEMA, -1) == 10000000);
   CHECK("limit TRIGGER_STEPS default", sqlite3_limit(db, SQLITE_LIMIT_TRIGGER_STEPS, -1) == 65000);
   CHECK("limit CTES default", sqlite3_limit(db, SQLITE_LIMIT_CTES, -1) == 50000);
+  /* The setter returns the prior value; a value over the hard bound clamps. */
+  CHECK("limit CTES set", sqlite3_limit(db, SQLITE_LIMIT_CTES, 1) == 50000);
+  CHECK("limit CTES enforced",
+        sqlite3_exec(db, "WITH a AS (SELECT 1) SELECT * FROM a", 0, 0, 0) == SQLITE_ERROR);
+  CHECK("limit CTES restore", sqlite3_limit(db, SQLITE_LIMIT_CTES, 50000) == 1);
+  CHECK("limit LENGTH min clamp", (sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 5),
+        sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 1000000000)) == 30);
 
   CHECK("incomplete: complete", sqlite3_incomplete("SELECT 1;") == SQLITE_OK);
   CHECK("incomplete: empty", sqlite3_incomplete("  -- hi\n") == SQLITE_EMPTY);

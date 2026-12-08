@@ -55,6 +55,15 @@ pub trait Subqueries {
         let _ = (table, name);
         None
     }
+    /// The declared collation of an outer (correlated) column, mirroring
+    /// [`Self::resolve_outer`]. A correlated column reference keeps its column's
+    /// collating sequence (BINARY when undeclared), so as the *left* operand of a
+    /// comparison inside the subquery it outranks the right column's collation,
+    /// as in SQLite. `None` when there is no such outer column.
+    fn resolve_outer_collation(&self, table: Option<&str>, name: &str) -> Option<Collation> {
+        let _ = (table, name);
+        None
+    }
     /// `last_insert_rowid()` — rowid of the most recently inserted row.
     fn last_insert_rowid(&self) -> i64 {
         0
@@ -618,7 +627,23 @@ fn explicit_collation(e: &Expr) -> Option<Collation> {
 
 fn column_collation_of(e: &Expr, ctx: &EvalCtx) -> Option<Collation> {
     match e {
-        Expr::Column { table, column, .. } => ctx.column_collation(table.as_deref(), column),
+        Expr::Column { table, column, .. } => {
+            ctx.column_collation(table.as_deref(), column).or_else(|| {
+                // A correlated reference to an outer column keeps that column's
+                // collation (mirrors `expr_affinity`'s outer fallback).
+                let in_row = ctx.columns.iter().any(|c| {
+                    c.name.eq_ignore_ascii_case(column)
+                        && table
+                            .as_deref()
+                            .is_none_or(|t| c.table.eq_ignore_ascii_case(t))
+                });
+                if in_row || (is_rowid_alias(column) && ctx.rowid.is_some()) {
+                    return None;
+                }
+                ctx.subqueries
+                    .and_then(|s| s.resolve_outer_collation(table.as_deref(), column))
+            })
+        }
         Expr::Paren(inner) | Expr::Collate { expr: inner, .. } => column_collation_of(inner, ctx),
         _ => None,
     }
@@ -1259,7 +1284,7 @@ fn eval_unary(op: UnaryOp, v: Value) -> Result<Value> {
         },
         UnaryOp::BitNot => match &v {
             Value::Null => Value::Null,
-            _ => Value::Integer(!to_i64(&v)),
+            _ => Value::Integer(!to_int_value(&v)),
         },
     })
 }
@@ -1442,8 +1467,8 @@ fn eval_binary(op: BinaryOp, l: Value, r: Value, case_sensitive_like: bool) -> R
             if matches!(l, Value::Null) || matches!(r, Value::Null) {
                 Value::Null
             } else {
-                let a = to_i64(&l);
-                let b = to_i64(&r);
+                let a = to_int_value(&l);
+                let b = to_int_value(&r);
                 Value::Integer(match op {
                     BitAnd => a & b,
                     BitOr => a | b,
@@ -1532,8 +1557,8 @@ pub fn bitwise_values(op: BinaryOp, l: &Value, r: &Value) -> Value {
     if matches!(l, Value::Null) || matches!(r, Value::Null) {
         return Value::Null;
     }
-    let a = to_i64(l);
-    let b = to_i64(r);
+    let a = to_int_value(l);
+    let b = to_int_value(r);
     Value::Integer(match op {
         BitAnd => a & b,
         BitOr => a | b,
@@ -1616,12 +1641,16 @@ fn arithmetic(op: BinaryOp, l: Value, r: Value) -> Value {
             // SQLite's `%` truncates both operands to integers, then takes the
             // integer remainder; the result is real because an operand is real
             // (e.g. `10.5 % 3` → `10 % 3` → `1.0`). A divisor that truncates to 0
-            // yields NULL.
-            let bi = b as i64;
+            // yields NULL. The truncation is `sqlite3VdbeIntValue` of the
+            // *original* operand: a text operand contributes its leading integer
+            // prefix (`'1e3' % 7` → `1 % 7`, `'inf' % 2` → `0 % 2`), not its full
+            // numeric value.
+            let _ = (a, b);
+            let bi = to_int_value(&r);
             if bi == 0 {
                 Value::Null
             } else {
-                Value::Real((a as i64).wrapping_rem(bi) as f64)
+                Value::Real(to_int_value(&l).wrapping_rem(bi) as f64)
             }
         }
         _ => unreachable!(),

@@ -101,6 +101,7 @@ pub mod format;
 #[cfg(feature = "fts5")]
 pub(crate) mod fts5_index;
 pub(crate) mod geopoly;
+pub mod limits;
 #[doc(hidden)]
 pub mod pager;
 #[doc(hidden)]

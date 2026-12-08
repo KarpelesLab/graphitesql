@@ -3542,55 +3542,16 @@ pub unsafe extern "C" fn sqlite3_result_value(
 
 // --- limits / memory / mutex (no-op or trivially-correct stubs) ----------------
 
-// `sqlite3_limit` category ids (subset of sqlite3.h) and their SQLite defaults.
-const SQLITE_LIMIT_LENGTH: c_int = 0;
-const SQLITE_LIMIT_SQL_LENGTH: c_int = 1;
-const SQLITE_LIMIT_COLUMN: c_int = 2;
-const SQLITE_LIMIT_EXPR_DEPTH: c_int = 3;
-const SQLITE_LIMIT_COMPOUND_SELECT: c_int = 4;
-const SQLITE_LIMIT_VDBE_OP: c_int = 5;
-const SQLITE_LIMIT_FUNCTION_ARG: c_int = 6;
-const SQLITE_LIMIT_ATTACHED: c_int = 7;
-const SQLITE_LIMIT_LIKE_PATTERN_LENGTH: c_int = 8;
-const SQLITE_LIMIT_VARIABLE_NUMBER: c_int = 9;
-const SQLITE_LIMIT_TRIGGER_DEPTH: c_int = 10;
-const SQLITE_LIMIT_WORKER_THREADS: c_int = 11;
-const SQLITE_LIMIT_PARSER_DEPTH: c_int = 12;
-const SQLITE_LIMIT_SCHEMA: c_int = 13;
-const SQLITE_LIMIT_TRIGGER_STEPS: c_int = 14;
-const SQLITE_LIMIT_CTES: c_int = 15;
-
-/// The compile-time default for a `sqlite3_limit` category (from SQLite 3.55.0's
-/// default `SQLITE_MAX_*`), or -1 for an unknown id.
-fn limit_default(id: c_int) -> c_int {
-    match id {
-        SQLITE_LIMIT_LENGTH => 1_000_000_000,
-        SQLITE_LIMIT_SQL_LENGTH => 1_000_000_000,
-        SQLITE_LIMIT_COLUMN => 2000,
-        SQLITE_LIMIT_EXPR_DEPTH => 1000,
-        SQLITE_LIMIT_COMPOUND_SELECT => 500,
-        SQLITE_LIMIT_VDBE_OP => 250_000_000,
-        SQLITE_LIMIT_FUNCTION_ARG => 1000,
-        SQLITE_LIMIT_ATTACHED => 10,
-        SQLITE_LIMIT_LIKE_PATTERN_LENGTH => 50000,
-        SQLITE_LIMIT_VARIABLE_NUMBER => 32766,
-        SQLITE_LIMIT_TRIGGER_DEPTH => 1000,
-        SQLITE_LIMIT_WORKER_THREADS => 0,
-        SQLITE_LIMIT_PARSER_DEPTH => 2500,
-        SQLITE_LIMIT_SCHEMA => 10_000_000,
-        SQLITE_LIMIT_TRIGGER_STEPS => 65000,
-        SQLITE_LIMIT_CTES => 50000,
-        _ => -1,
-    }
-}
-
-/// `sqlite3_limit`: report the current value of run-time limit `id`. This shim does
-/// not enforce limits, so the value is always the SQLite compile-time default and
-/// `new_val` is ignored (the call still returns the prior — i.e. default — value,
-/// as SQLite does). An unknown id returns -1.
+/// `sqlite3_limit`: query (and, for `new_val >= 0`, change) run-time limit `id`,
+/// returning its prior value — forwarded to [`Connection::limit`], which clamps
+/// to the hard bound and enforces the limits graphitesql implements. An unknown
+/// id (or a NULL handle) returns -1.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_limit(_db: *mut sqlite3, id: c_int, _new_val: c_int) -> c_int {
-    limit_default(id)
+pub unsafe extern "C" fn sqlite3_limit(db: *mut sqlite3, id: c_int, new_val: c_int) -> c_int {
+    if db.is_null() {
+        return -1;
+    }
+    unsafe { &*db }.conn.limit(id, new_val)
 }
 
 /// `sqlite3_soft_heap_limit64`: this shim tracks no allocations and enforces no
@@ -4070,6 +4031,10 @@ pub unsafe extern "C" fn sqlite3_db_config(
         db.dbconfig |= bit;
     } else if onoff == 0 {
         db.dbconfig &= !bit;
+    }
+    // SQLITE_DBCONFIG_DEFENSIVE is enforced by the engine.
+    if op == 1010 {
+        db.conn.set_defensive(db.dbconfig & bit != 0);
     }
     if !p_res.is_null() {
         unsafe { *p_res = (db.dbconfig & bit != 0) as c_int };

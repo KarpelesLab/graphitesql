@@ -438,6 +438,9 @@ impl Shell {
             }
         };
         self.db_open = true;
+        // Like the sqlite3 shell, run in defensive mode (shadow tables
+        // read-only) unless started with `--unsafe-testing`.
+        conn.set_defensive(!crate::UNSAFE_TESTING.with(|u| u.get()));
         self.register_functions(conn);
         if self.safe_mode_persist {
             install_safe_auth(conn);
@@ -995,9 +998,7 @@ impl Shell {
         self.safe_mode_persist = true;
         if self.db_open {
             for f in ["writefile", "zipfile", "tryeval", "expire"] {
-                conn.register_function(f, move |_| {
-                    Err(graphitesql::Error::Error(format!("no such function: {f}")))
-                });
+                conn.unregister_function(f);
             }
         }
         0

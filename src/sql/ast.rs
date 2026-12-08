@@ -759,6 +759,12 @@ pub struct CreateTrigger {
     /// the body is well-formed. Currently records the `UPDATE`/`DELETE` row-limit
     /// extension (`ORDER BY`/`LIMIT`), e.g. `near "ORDER": syntax error`.
     pub body_error: Option<String>,
+    /// [`body_error`](Self::body_error) as it applies when the trigger lives in
+    /// the `temp` database: identical except that a schema-qualified
+    /// `INSERT`/`UPDATE`/`DELETE` target is allowed (SQLite only forbids it in
+    /// non-TEMP triggers). Whether the trigger is TEMP may depend on where its
+    /// table lives, so the executor picks between the two.
+    pub body_error_temp: Option<String>,
 }
 
 /// What kind of object a `DROP` targets.

@@ -957,7 +957,8 @@ fn main() {
             "-ifexists" => shell.open.no_create = true,
             "-interactive" => stdin_interactive = true,
             "-bail" | "-batch" | "-noinit" | "-v" | "-utf8" | "-no-utf8" | "-no-rowid-in-view"
-            | "-exclusive" | "-unsafe-testing" | "-unsafe" | "-runtests" | "-test-parse" => {}
+            | "-exclusive" | "-unsafe" | "-runtests" | "-test-parse" => {}
+            "-unsafe-testing" => UNSAFE_TESTING.with(|u| u.set(true)),
             "-safe" => {
                 SAFE_MODE.with(|s| s.set(true));
                 shell.safe_mode = true;
@@ -1136,6 +1137,11 @@ fn run_test_script(argv0: &str, script: &str, n_err: &mut i64, n_test: &mut i64)
     *n_err += 1;
 }
 
+thread_local! {
+    /// Set by `--unsafe-testing`: open connections without defensive mode.
+    static UNSAFE_TESTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Where a shell writes query output. `.output FILE`/`.once FILE` redirect here.
 enum Sink {
     /// The default: the process's standard output (subject to capture).
@@ -1240,8 +1246,6 @@ struct Shell {
     log: Option<String>,
     /// `.dbconfig` settings changed from their defaults.
     dbconfig: Vec<(String, bool)>,
-    /// `.limits` values changed from their defaults (by index).
-    limits: Vec<(usize, i64)>,
 }
 
 impl Shell {
@@ -1294,7 +1298,6 @@ impl Shell {
             crlf: false,
             log: None,
             dbconfig: Vec::new(),
-            limits: Vec::new(),
         }
     }
 
@@ -2014,6 +2017,8 @@ impl Shell {
             }
         } else if c == b'h' && pre("help") {
             print_help();
+        } else if c == b'l' && n >= 5 && pre("limits") {
+            rc = self.dot_cmd_limits(conn, &args);
         } else if cmd == "if" {
             rc = self.dot_cmd_if(conn);
         } else if c == b'i' && pre("import") {
@@ -3329,6 +3334,63 @@ impl Shell {
             )
         });
         0
+    }
+
+    /// `.limits ?NAME? ?NEW-VALUE?` — list, show, or set run-time limits
+    /// (shell.c.in), via [`Connection::limit`].
+    fn dot_cmd_limits(&mut self, conn: &Connection, args: &[String]) -> i32 {
+        use graphitesql::limits as l;
+        const NAMES: &[(&str, i32)] = &[
+            ("length", l::LENGTH),
+            ("sql_length", l::SQL_LENGTH),
+            ("column", l::COLUMN),
+            ("expr_depth", l::EXPR_DEPTH),
+            ("parser_depth", l::PARSER_DEPTH),
+            ("compound_select", l::COMPOUND_SELECT),
+            ("vdbe_op", l::VDBE_OP),
+            ("function_arg", l::FUNCTION_ARG),
+            ("attached", l::ATTACHED),
+            ("like_pattern_length", l::LIKE_PATTERN_LENGTH),
+            ("variable_number", l::VARIABLE_NUMBER),
+            ("trigger_depth", l::TRIGGER_DEPTH),
+            ("worker_threads", l::WORKER_THREADS),
+            ("schema", l::SCHEMA),
+            ("trigger_steps", l::TRIGGER_STEPS),
+            ("ctes", l::CTES),
+        ];
+        match args.len() {
+            1 => {
+                for (name, id) in NAMES {
+                    let _ = writeln!(self.out, "{name:>20} {}", conn.limit(*id, -1));
+                }
+                0
+            }
+            2 | 3 => {
+                let want = args[1].to_ascii_lowercase();
+                let mut hit = NAMES.iter().filter(|(name, _)| name.starts_with(&want));
+                let Some(&(name, id)) = hit.next() else {
+                    eprintln!(
+                        "unknown limit: \"{}\"\nenter \".limits\" with no arguments for a list.",
+                        args[1]
+                    );
+                    return 1;
+                };
+                if hit.next().is_some() {
+                    eprintln!("ambiguous limit: \"{}\"", args[1]);
+                    return 1;
+                }
+                if args.len() == 3 {
+                    conn.limit(id, integer_value(&args[2]) as i32);
+                } else {
+                    let _ = writeln!(self.out, "{name:>20} {}", conn.limit(id, -1));
+                }
+                0
+            }
+            _ => {
+                eprintln!("Usage: .limit NAME ?NEW-VALUE?");
+                1
+            }
+        }
     }
 
     /// `.check ?OPTIONS? PATTERN`.
@@ -4736,6 +4798,10 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 "cannot use DEFAULT on a generated column",
                 "cannot use window functions in recursive",
                 "circular reference", // a mutually-recursive CTE cycle
+                "recursive aggregate queries not supported",
+                "multiple references to recursive table",
+                "multiple recursive references",
+                "recursive reference in a subquery",
                 // A qualified table name in a trigger-body INSERT/UPDATE/DELETE.
                 "qualified table names are not allowed",
                 "generated columns cannot",

@@ -6266,7 +6266,7 @@ fn run_rows_multi_impl(
             Op::BitNot { reg, dest } => {
                 regs[*dest] = match &regs[*reg] {
                     Value::Null => Value::Null,
-                    v => Value::Integer(!crate::exec::eval::to_i64(v)),
+                    v => Value::Integer(!crate::exec::eval::to_int_value(v)),
                 };
             }
             Op::Arith { op, lhs, rhs, dest } => {

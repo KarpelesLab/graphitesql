@@ -171,26 +171,6 @@ pub fn needs_db(full: &str) -> bool {
     )
 }
 
-/// `aLimit[]`: name and the default value graphitesql reports.
-const LIMITS: [(&str, i64); 16] = [
-    ("length", 1_000_000_000),
-    ("sql_length", 1_000_000_000),
-    ("column", 2000),
-    ("expr_depth", 1000),
-    ("parser_depth", 2500),
-    ("compound_select", 500),
-    ("vdbe_op", 250_000_000),
-    ("function_arg", 1000),
-    ("attached", 10),
-    ("like_pattern_length", 50000),
-    ("variable_number", 32766),
-    ("trigger_depth", 1000),
-    ("worker_threads", 0),
-    ("schema", 10_000_000),
-    ("trigger_steps", 65000),
-    ("ctes", 50000),
-];
-
 /// `aDbConfig[]` names with their defaults.
 const DBCONFIG: [(&str, bool); 21] = [
     ("attach_create", true),
@@ -327,7 +307,6 @@ impl Shell {
             "dbinfo" => self.dot_cmd_dbinfo(conn, args),
             "dbtotxt" => self.dot_cmd_dbtotxt(conn),
             "dbconfig" => self.dot_cmd_dbconfig(args),
-            "limits" => self.dot_cmd_limits(args),
             "lint" => self.dot_cmd_lint(conn, args),
             "sha3sum" => self.dot_cmd_sha3sum(conn, args),
             "stats" => self.dot_cmd_stats(args),
@@ -720,55 +699,6 @@ impl Shell {
                 Some("Enter \".dbconfig\" with no arguments for a list"),
             );
             return 1;
-        }
-        0
-    }
-
-    /// `.limits ?NAME? ?VALUE?` (values are recorded and reported).
-    fn dot_cmd_limits(&mut self, args: &[String]) -> i32 {
-        let get = |sh: &Shell, i: usize| -> i64 {
-            sh.limits
-                .iter()
-                .find(|(k, _)| *k == i)
-                .map(|(_, v)| *v)
-                .unwrap_or(LIMITS[i].1)
-        };
-        if args.len() == 1 {
-            for (i, (name, _)) in LIMITS.iter().enumerate() {
-                println!("{name:>20} {}", get(self, i));
-            }
-            return 0;
-        }
-        if args.len() > 3 {
-            eprintln!("Usage: .limit NAME ?NEW-VALUE?");
-            return 1;
-        }
-        let a = &args[1];
-        let mut hit: Option<usize> = None;
-        for (i, (name, _)) in LIMITS.iter().enumerate() {
-            if name.len() >= a.len() && name[..a.len()].eq_ignore_ascii_case(a) {
-                if hit.is_some() {
-                    eprintln!("ambiguous limit: \"{a}\"");
-                    return 1;
-                }
-                hit = Some(i);
-            }
-        }
-        let Some(i) = hit else {
-            eprintln!("unknown limit: \"{a}\"\nenter \".limits\" with no arguments for a list.");
-            return 1;
-        };
-        if args.len() == 3 {
-            let v = integer_value(&args[2]) as i32 as i64;
-            if v >= 0 {
-                let v = v.min(LIMITS[i].1.max(1));
-                match self.limits.iter_mut().find(|(k, _)| *k == i) {
-                    Some(e) => e.1 = v,
-                    None => self.limits.push((i, v)),
-                }
-            }
-        } else {
-            println!("{:>20} {}", LIMITS[i].0, get(self, i));
         }
         0
     }

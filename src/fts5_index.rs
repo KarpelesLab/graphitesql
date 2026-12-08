@@ -39,9 +39,44 @@ use crate::util::varint;
 /// Test-only counter of how many times [`lookup_term_rowids`] actually SERVED a
 /// query from the index (returned `Some`). In-crate unit tests read it to prove a
 /// bare-term `MATCH` took the index route rather than the document scan.
+///
+/// The count is kept **per thread** (with `std`): the test harness runs tests
+/// concurrently, and a process-wide counter let an unrelated test's FTS5 query
+/// land between another test's before/after reads, flaking its delta assertion.
 #[cfg(test)]
-pub(crate) static INDEX_ROUTE_HITS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+pub(crate) static INDEX_ROUTE_HITS: RouteHits = RouteHits;
+
+/// The handle behind [`INDEX_ROUTE_HITS`]; mirrors the `AtomicUsize` API the
+/// tests use (`load` / `fetch_add`), ignoring the ordering argument.
+#[cfg(test)]
+pub(crate) struct RouteHits;
+
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    static ROUTE_HITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, not(feature = "std")))]
+static ROUTE_HITS_GLOBAL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+impl RouteHits {
+    /// The current thread's hit count.
+    pub(crate) fn load(&self, _order: core::sync::atomic::Ordering) -> usize {
+        #[cfg(feature = "std")]
+        return ROUTE_HITS.with(|c| c.get());
+        #[cfg(not(feature = "std"))]
+        return ROUTE_HITS_GLOBAL.load(core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Add `n` to the current thread's hit count, returning the previous value.
+    pub(crate) fn fetch_add(&self, n: usize, _order: core::sync::atomic::Ordering) -> usize {
+        #[cfg(feature = "std")]
+        return ROUTE_HITS.with(|c| c.replace(c.get() + n));
+        #[cfg(not(feature = "std"))]
+        return ROUTE_HITS_GLOBAL.fetch_add(n, core::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// `FTS5_MAIN_PREFIX` — every term in the main index is stored prefixed with '0'.
 const MAIN_PREFIX: u8 = b'0';

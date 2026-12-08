@@ -13,8 +13,11 @@
 //! writable pager, an in-memory database, or — read-only — a WAL-mode database
 //! (the `-wal` overlay is detected automatically).
 
+mod auth_func;
 mod correlated_seek;
+mod cte_limit;
 pub mod datetime;
+mod defensive;
 pub mod eval;
 pub mod func;
 mod integrity;
@@ -452,6 +455,15 @@ pub struct Connection {
     authorizer: core::cell::RefCell<
         Option<Box<dyn FnMut(i32, Option<&str>, Option<&str>, Option<&str>, Option<&str>) -> i32>>,
     >,
+    /// Run-time limits (`sqlite3_limit`), indexed by [`crate::limits`] category.
+    limits: core::cell::Cell<[i32; crate::limits::N]>,
+    /// Defensive mode (`SQLITE_DBCONFIG_DEFENSIVE`): shadow tables are read-only
+    /// to ordinary SQL. See [`Connection::set_defensive`].
+    defensive: core::cell::Cell<bool>,
+    /// Nesting depth of [`Connection::execute_params`]: the engine's own
+    /// statements (a virtual table maintaining its shadow tables) run nested
+    /// and are exempt from defensive mode, like SQLite's `nVdbeExec` test.
+    exec_depth: core::cell::Cell<u32>,
     /// Recently parsed statement texts, most recent first — the analogue of
     /// reusing a prepared `sqlite3_stmt`: re-running the same SQL (a bound-
     /// parameter `INSERT` in a loop) clones the cached AST instead of
@@ -715,6 +727,9 @@ impl Connection {
             commit_hook: core::cell::RefCell::new(None),
             rollback_hook: core::cell::RefCell::new(None),
             authorizer: core::cell::RefCell::new(None),
+            limits: core::cell::Cell::new(crate::limits::DEFAULTS),
+            defensive: core::cell::Cell::new(false),
+            exec_depth: core::cell::Cell::new(0),
             stmt_cache: core::cell::RefCell::new(Vec::new()),
         })
     }
@@ -787,6 +802,9 @@ impl Connection {
             commit_hook: core::cell::RefCell::new(None),
             rollback_hook: core::cell::RefCell::new(None),
             authorizer: core::cell::RefCell::new(None),
+            limits: core::cell::Cell::new(crate::limits::DEFAULTS),
+            defensive: core::cell::Cell::new(false),
+            exec_depth: core::cell::Cell::new(0),
             stmt_cache: core::cell::RefCell::new(Vec::new()),
         })
     }
@@ -1085,6 +1103,119 @@ impl Connection {
         if changed { Some(out) } else { None }
     }
 
+    /// Whether any top-level expression of `sel` compares against a scalar
+    /// subquery whose result-column affinity changes the comparison
+    /// (`untyped = (SELECT intcol …)` must coerce the untyped side). The VDBE
+    /// compiler sees such a subquery as affinity-less, so only the tree-walker
+    /// gets it right (see the guard in [`Self::run_select_vdbe`]).
+    fn has_affine_subquery_comparison(&self, sel: &Select) -> bool {
+        use eval::Affinity as A;
+        use sql::ast::BinaryOp as B;
+        let mut exprs: Vec<&Expr> = Vec::new();
+        for rc in &sel.columns {
+            if let ResultColumn::Expr { expr, .. } = rc {
+                exprs.push(expr);
+            }
+        }
+        exprs.extend(sel.where_clause.iter());
+        exprs.extend(sel.having.iter());
+        exprs.extend(sel.group_by.iter());
+        exprs.extend(sel.order_by.iter().map(|o| &o.expr));
+        if let Some(from) = &sel.from {
+            exprs.extend(from.joins.iter().filter_map(|j| j.on.as_ref()));
+        }
+        // Plain-table FROM columns, to resolve the other operand's affinity.
+        let mut cols: Vec<ColumnInfo> = Vec::new();
+        if let Some(from) = &sel.from {
+            for tr in core::iter::once(&from.first).chain(from.joins.iter().map(|j| &j.table)) {
+                if tr.subquery.is_none()
+                    && tr.tvf_args.is_none()
+                    && let Ok(m) = self.table_meta(&tr.name, tr.alias.as_deref())
+                {
+                    cols.extend(m.columns);
+                }
+            }
+        }
+        // `Some(aff)` = known affinity (`None` inside = no affinity); outer `None`
+        // = unknown (treated conservatively).
+        let operand_aff = |e: &Expr| -> Option<Option<A>> {
+            match unparen(e) {
+                Expr::Column { table, column, .. } => cols
+                    .iter()
+                    .find(|c| {
+                        c.name.eq_ignore_ascii_case(column)
+                            && table
+                                .as_deref()
+                                .is_none_or(|t| c.table.eq_ignore_ascii_case(t))
+                    })
+                    .map(|c| Some(c.affinity)),
+                Expr::Collate { expr, .. } => match unparen(expr) {
+                    Expr::Column { .. } => None,
+                    _ => Some(None),
+                },
+                Expr::Cast { type_name, .. } => Some(Some(A::from_type(Some(type_name)))),
+                Expr::Subquery(_) => None,
+                _ => Some(None),
+            }
+        };
+        let numeric = |a: Option<A>| matches!(a, Some(A::Integer | A::Real | A::Numeric));
+        // Which coercion `apply_comparison_affinity` performs for (la, ra).
+        let effect = |la: Option<A>, ra: Option<A>| -> u8 {
+            if numeric(la) && !numeric(ra) {
+                1
+            } else if numeric(ra) && !numeric(la) {
+                2
+            } else if la == Some(A::Text) && ra.is_none() {
+                3
+            } else if ra == Some(A::Text) && la.is_none() {
+                4
+            } else {
+                0
+            }
+        };
+        let matters = |sub: &Expr, other: &Expr| -> bool {
+            let Expr::Subquery(s) = unparen(sub) else {
+                return false;
+            };
+            let Some(sa) = eval::Subqueries::column_affinity(self, s) else {
+                return false;
+            };
+            match operand_aff(other) {
+                None => true,
+                Some(la) => {
+                    // Coercing a TEXT-affinity column's value to TEXT (`effect`
+                    // 3: the affinity-less subquery side) is a no-op.
+                    let mut without = effect(la, None);
+                    if without == 3 && sa == A::Text {
+                        without = 0;
+                    }
+                    effect(la, Some(sa)) != without
+                }
+            }
+        };
+        let pair = |l: &Expr, r: &Expr| matters(l, r) || matters(r, l);
+        let mut found = false;
+        for e in exprs {
+            window::visit(e, &mut |n| {
+                if found {
+                    return;
+                }
+                found = match n {
+                    Expr::Binary {
+                        op: B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Is | B::IsNot,
+                        left,
+                        right,
+                    } => pair(left, right),
+                    Expr::Between {
+                        expr, low, high, ..
+                    } => pair(expr, low) || pair(expr, high),
+                    _ => false,
+                };
+            });
+        }
+        found
+    }
+
     /// Recursively rebuild `e`, folding any foldable scalar/`EXISTS` subquery into
     /// a literal and otherwise descending into sub-expressions. A subquery that is
     /// not foldable is left in place (so the VDBE compiler still falls back).
@@ -1093,8 +1224,30 @@ impl Connection {
         match e {
             E::Subquery(sel2) => match self.eval_foldable_scalar(sel2) {
                 Some(v) => {
+                    // A scalar subquery carries its result column's affinity into a
+                    // comparison (`untyped = (SELECT int_col …)` coerces the left
+                    // side numerically); a bare literal has none. Keep it via an
+                    // identity `CAST` when the value already has that storage
+                    // class, else leave the subquery unfolded.
+                    use eval::Affinity as A;
+                    let ty = match (eval::Subqueries::column_affinity(self, sel2), &v) {
+                        (None, _) => None,
+                        (Some(_), Value::Null) => None,
+                        (Some(A::Integer), Value::Integer(_)) => Some("INTEGER"),
+                        (Some(A::Real), Value::Real(_)) => Some("REAL"),
+                        (Some(A::Text), Value::Text(_)) => Some("TEXT"),
+                        (Some(A::Blob), Value::Blob(_)) => Some("BLOB"),
+                        _ => return e.clone(),
+                    };
                     *changed = true;
-                    E::Literal(value_to_literal(v))
+                    let lit = E::Literal(value_to_literal(v));
+                    match ty {
+                        None => lit,
+                        Some(t) => E::Cast {
+                            expr: alloc::boxed::Box::new(lit),
+                            type_name: t.into(),
+                        },
+                    }
                 }
                 None => e.clone(),
             },
@@ -2388,6 +2541,14 @@ impl Connection {
             }
             None => sel,
         };
+        // The VDBE compiler has no schema access, so it gives a remaining
+        // (unfolded) scalar subquery no affinity; SQLite compares against it with
+        // its result column's affinity. Defer such comparisons to the tree-walker.
+        if self.has_affine_subquery_comparison(sel) {
+            return Err(Error::Unsupported(
+                "VDBE: comparison with typed scalar subquery",
+            ));
+        }
         // Resolve a positional `GROUP BY N` (a bare integer literal) to the N-th
         // output column's expression — `GROUP BY 1` groups by the first result
         // column, not the constant `1` (SQLite). The VDBE group compiler bails on
@@ -4182,6 +4343,7 @@ impl Connection {
     pub fn query_params(&self, sql: &str, params: &Params) -> Result<QueryResult> {
         let stmt = self.parse_cached(sql)?;
         self.run_authorizer(&stmt)?;
+        self.check_defensive(&stmt)?;
         // A bare autocommit `SELECT` takes a transient cross-process `Shared` lock for
         // the duration of the read (ROADMAP C9b-3), so a foreign process mid-write
         // can't be read torn. Acquired *before* revalidating the cache so the
@@ -4203,6 +4365,7 @@ impl Connection {
         let result = match stmt {
             Statement::Select(sel) => {
                 self.ensure_read_txn_lock()?;
+                self.check_cte_limit(&sel)?;
                 self.run_select(&sel, params)
             }
             Statement::Pragma(p) => self.run_pragma(&p),
@@ -6082,6 +6245,18 @@ impl Connection {
         self.functions.insert(name, Box::new(f));
     }
 
+    /// Remove a scalar or aggregate SQL function registered on this connection
+    /// (the equivalent of `sqlite3_create_function` with NULL callbacks).
+    /// Returns whether a function was removed. Built-in functions are not
+    /// affected.
+    pub fn unregister_function(&mut self, name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        let a = self.functions.remove(&name).is_some();
+        let b = self.conn_functions.remove(&name).is_some();
+        let c = self.aggregates.remove(&name).is_some();
+        a || b || c
+    }
+
     /// Like [`register_function`](Self::register_function), but `f` also receives
     /// the connection the statement runs on, so it can evaluate further queries
     /// with [`query`](Self::query) — the equivalent of a C function calling
@@ -6233,9 +6408,13 @@ impl Connection {
     /// (`SELECT` / `INSERT` / `UPDATE` / `DELETE`, the `CREATE`/`DROP` family,
     /// `ALTER`, `TRANSACTION`, `SAVEPOINT`, `PRAGMA`, `ATTACH`/`DETACH`,
     /// `ANALYZE`, `REINDEX`) with its primary object name, plus a `READ` action
-    /// naming the table of a single-table `SELECT`. Per-column `READ` granularity
-    /// (and the `FUNCTION` code) is not modeled — enough to build a read-only or
-    /// per-table/operation sandbox, which is the common use.
+    /// naming the table of a single-table `SELECT`, and a `FUNCTION` action
+    /// (arg2 = function name, database `None`) for every SQL function the
+    /// statement calls — including a column `DEFAULT`'s functions when the table
+    /// is created and when an `INSERT` falls back on that default. A denied
+    /// function fails with `not authorized to use function: NAME`. Per-column
+    /// `READ` granularity is not modeled — enough to build a read-only or
+    /// per-table/operation/function sandbox, which is the common use.
     ///
     /// The callback is detached while it runs so it cannot recurse.
     pub fn set_authorizer<F>(&self, cb: F)
@@ -6243,6 +6422,102 @@ impl Connection {
         F: FnMut(i32, Option<&str>, Option<&str>, Option<&str>, Option<&str>) -> i32 + 'static,
     {
         *self.authorizer.borrow_mut() = Some(Box::new(cb));
+    }
+
+    /// Query or change a run-time limit — the equivalent of `sqlite3_limit`.
+    ///
+    /// `id` is one of the [`crate::limits`] categories. Returns the limit's
+    /// prior value (or -1 for an unknown `id`). A negative `new_val` leaves the
+    /// limit unchanged (a pure query); a value above the category's hard bound
+    /// is clamped to it. Enforced categories include
+    /// [`TRIGGER_STEPS`](crate::limits::TRIGGER_STEPS),
+    /// [`SCHEMA`](crate::limits::SCHEMA) and [`CTES`](crate::limits::CTES).
+    pub fn limit(&self, id: i32, new_val: i32) -> i32 {
+        use crate::limits;
+        if id < 0 || id as usize >= limits::N {
+            return -1;
+        }
+        let i = id as usize;
+        let mut all = self.limits.get();
+        let old = all[i];
+        if new_val >= 0 {
+            let mut v = new_val.min(limits::HARD[i]);
+            if id == limits::LENGTH && v < limits::MIN_LENGTH {
+                v = limits::MIN_LENGTH;
+            }
+            all[i] = v;
+            self.limits.set(all);
+        }
+        old
+    }
+
+    /// The current value of limit category `id` (a [`crate::limits`] constant).
+    pub(crate) fn limit_value(&self, id: i32) -> i32 {
+        self.limits.get()[id as usize]
+    }
+
+    /// `SQLITE_LIMIT_CTES`: reject a `SELECT` whose CTE expansion would reach
+    /// the limit (`too many CTEs`), counting cursors as SQLite's expander does.
+    fn check_cte_limit(&self, sel: &Select) -> Result<()> {
+        let limit = self.limit_value(crate::limits::CTES);
+        let view = |name: &str| -> Option<Select> {
+            let sql = self
+                .temp_db
+                .as_ref()
+                .and_then(|t| cte_limit::view_sql_in(&t.schema, name))
+                .or_else(|| cte_limit::view_sql_in(&self.schema, name))?;
+            match sql::parse_one(&sql).ok()? {
+                Statement::CreateView(cv) => Some(*cv.select),
+                _ => None,
+            }
+        };
+        cte_limit::check(sel, limit, &view)
+    }
+
+    /// `SQLITE_LIMIT_SCHEMA`: after a schema-extending statement, the active
+    /// database may hold at most `limit` objects, counting its own schema table
+    /// (SQLite's `tblHash + idxHash + trigHash`); else `too many schema objects`.
+    /// Run a `CREATE` and enforce `SQLITE_LIMIT_SCHEMA` on the result. Over
+    /// the limit, the statement is undone (SQLite raises the error while
+    /// reloading the schema inside the statement, so nothing is kept).
+    fn create_within_schema_limit(
+        &mut self,
+        create: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        if self.limit_value(crate::limits::SCHEMA)
+            >= crate::limits::HARD[crate::limits::SCHEMA as usize]
+        {
+            return create(self);
+        }
+        const SP: &str = "\u{0}graphite_ddl";
+        self.backend.writer()?.savepoint(SP);
+        self.savepoint_attached(SP)?;
+        let r = create(self).and_then(|()| self.check_schema_limit());
+        if r.is_ok() {
+            let _ = self.backend.writer()?.release_savepoint(SP);
+            let _ = self.release_attached(SP);
+            return r;
+        }
+        let _ = self.backend.writer()?.rollback_to_savepoint(SP);
+        let _ = self.backend.writer()?.release_savepoint(SP);
+        let _ = self.rollback_to_attached(SP);
+        let _ = self.release_attached(SP);
+        if !self.in_tx && self.open_savepoints == 0 {
+            self.backend.writer()?.rollback();
+            self.rollback_attached()?;
+        }
+        self.schema = Schema::read(self.backend.source())?;
+        r
+    }
+
+    fn check_schema_limit(&self) -> Result<()> {
+        let limit = self.limit_value(crate::limits::SCHEMA);
+        // Each catalog counts its objects plus its own schema table.
+        let over = |s: &Schema| s.objects().len() + 1 > limit.max(0) as usize;
+        if over(&self.schema) || self.temp_db.as_ref().is_some_and(|d| over(&d.schema)) {
+            return Err(Error::Error("too many schema objects".into()));
+        }
+        Ok(())
     }
 
     /// Remove any callback set by [`set_authorizer`](Self::set_authorizer).
@@ -6345,7 +6620,7 @@ impl Connection {
             // EXPLAIN / VACUUM and any other statement are not separately authorized.
             _ => {}
         }
-        Ok(())
+        self.authorize_functions(stmt)
     }
 
     /// Fire the update hook (if any) for one row change. Takes the callback out
@@ -6383,7 +6658,9 @@ impl Connection {
 
     /// Like [`execute`](Self::execute) but with bound parameters.
     pub fn execute_params(&mut self, sql: &str, params: &Params) -> Result<usize> {
+        self.exec_depth.set(self.exec_depth.get() + 1);
         let r = self.execute_params_inner(sql, params);
+        self.exec_depth.set(self.exec_depth.get() - 1);
         // Record the on-disk change counter this connection's own statement left
         // behind, so `PRAGMA data_version` does not mistake our own writes for a
         // foreign modification (sqlite's `SQLITE_FCNTL_DATA_VERSION` only tracks
@@ -6397,6 +6674,7 @@ impl Connection {
     fn execute_params_inner(&mut self, sql: &str, params: &Params) -> Result<usize> {
         let stmt = self.parse_cached(sql)?;
         self.run_authorizer(&stmt)?;
+        self.check_defensive(&stmt)?;
         // Statement boundary: like the read path (`query_params`), drop any read
         // cache a foreign commit has made stale and refresh the durable page
         // bound before this statement touches pages — SQLite re-checks the file
@@ -6899,24 +7177,26 @@ impl Connection {
         }
         let affected = match stmt {
             Statement::CreateTable(ct) => {
-                self.exec_create_table(&ct, ddl_text(sql))?;
+                self.create_within_schema_limit(|c| c.exec_create_table(&ct, ddl_text(sql)))?;
                 0
             }
             Statement::Insert(_) | Statement::Delete(_) | Statement::Update(_) => unreachable!(),
             Statement::CreateIndex(ci) => {
-                self.exec_create_index(&ci, ddl_text(sql))?;
+                self.create_within_schema_limit(|c| c.exec_create_index(&ci, ddl_text(sql)))?;
                 0
             }
             Statement::CreateView(cv) => {
-                self.exec_create_view(&cv, ddl_text(sql))?;
+                self.create_within_schema_limit(|c| c.exec_create_view(&cv, ddl_text(sql)))?;
                 0
             }
             Statement::CreateTrigger(ct) => {
-                self.exec_create_trigger(&ct, ddl_text(sql))?;
+                self.create_within_schema_limit(|c| c.exec_create_trigger(&ct, ddl_text(sql)))?;
                 0
             }
             Statement::CreateVirtualTable(cvt) => {
-                self.exec_create_virtual_table(&cvt, ddl_text(sql))?;
+                self.create_within_schema_limit(|c| {
+                    c.exec_create_virtual_table(&cvt, ddl_text(sql))
+                })?;
                 0
             }
             Statement::Drop(d) => {
@@ -7168,6 +7448,7 @@ impl Connection {
     pub fn execute_returning(&mut self, sql: &str, params: &Params) -> Result<QueryResult> {
         let stmt = self.parse_cached(sql)?;
         self.run_authorizer(&stmt)?;
+        self.check_defensive(&stmt)?;
         let returning: &[ResultColumn] = match &stmt {
             Statement::Insert(i) => &i.returning,
             Statement::Update(u) => &u.returning,
@@ -8199,13 +8480,11 @@ impl Connection {
                         ));
                     }
                     ColumnConstraint::Generated { expr, .. } if expr_is_nondeterministic(expr) => {
-                        let msg = "non-deterministic functions prohibited in generated columns";
-                        // SQLite reports this at prepare time with a caret on the
-                        // offending function; carry its source offset when known.
-                        return Err(match nondeterministic_fn_offset(expr) {
-                            Some(off) => Error::ErrorAt(msg.into(), off as usize),
-                            None => Error::Error(msg.into()),
-                        });
+                        // A prepare-time error; SQLite 3.55 records no error
+                        // offset for it, so the shell shows no caret.
+                        return Err(Error::Error(
+                            "non-deterministic functions prohibited in generated columns".into(),
+                        ));
                     }
                     _ => {}
                 }
@@ -10820,8 +11099,22 @@ impl Connection {
         // database), a body `UPDATE`/`DELETE` row-limit extension or `RETURNING`
         // (`near "ORDER"`/`near "RETURNING"`), and a body `INSERT … RETURNING`
         // (`cannot use RETURNING in a trigger`).
-        if let Some(msg) = &ct.body_error {
+        // A TEMP trigger (explicit, or one attached to a temp table) may
+        // schema-qualify its body DML targets.
+        let body_error = if self.swap_active.get() == Some(DbRef::Temp) {
+            &ct.body_error_temp
+        } else {
+            &ct.body_error
+        };
+        if let Some(msg) = body_error {
             return Err(Error::Error(msg.clone()));
+        }
+        // `SQLITE_LIMIT_TRIGGER_STEPS` (sqlite3FinishTrigger).
+        if ct.body.len() > self.limit_value(crate::limits::TRIGGER_STEPS).max(0) as usize {
+            return Err(Error::Error(format!(
+                "trigger \"{}\" contains too many steps",
+                ct.name.replace('"', "\"\"")
+            )));
         }
         let next = self.next_rowid(crate::schema::SCHEMA_ROOT_PAGE)?;
         let row = encode_record(&[
@@ -13707,11 +14000,9 @@ impl Connection {
             }
             self.reject_unresolved_functions(key)?;
             if expr_is_nondeterministic(key) {
-                let msg = "non-deterministic functions prohibited in index expressions";
-                return Err(match nondeterministic_fn_offset(key) {
-                    Some(off) => Error::ErrorAt(msg.into(), off as usize),
-                    None => Error::Error(msg.into()),
-                });
+                return Err(Error::Error(
+                    "non-deterministic functions prohibited in index expressions".into(),
+                ));
             }
             if let Some(name) = first_aggregate_call_name(key) {
                 return Err(Error::Error(format!(
@@ -13746,11 +14037,9 @@ impl Connection {
             }
             self.reject_unresolved_functions(p)?;
             if expr_is_nondeterministic(p) {
-                let msg = "non-deterministic functions prohibited in partial index WHERE clauses";
-                return Err(match nondeterministic_fn_offset(p) {
-                    Some(off) => Error::ErrorAt(msg.into(), off as usize),
-                    None => Error::Error(msg.into()),
-                });
+                return Err(Error::Error(
+                    "non-deterministic functions prohibited in partial index WHERE clauses".into(),
+                ));
             }
             if let Some(name) = first_aggregate_call_name(p) {
                 return Err(Error::Error(format!(
@@ -15790,27 +16079,29 @@ impl Connection {
             arms.push((Some(op), s));
         }
 
-        // Partition into leading anchor arms and trailing recursive arms.
-        let mut anchor: Vec<Select> = Vec::new();
-        let mut recursive: Vec<Select> = Vec::new();
-        let mut rec_distinct = false;
-        let mut in_rec = false;
-        for (op, s) in arms {
-            if !in_rec && references_name_select(&s, &cte.name) {
-                in_rec = true;
-                rec_distinct = matches!(op, Some(CompoundOp::Union));
-            }
-            if in_rec {
-                recursive.push(s);
-            } else {
-                anchor.push(s);
-            }
+        // Partition into leading anchor arms and trailing recursive arms the
+        // way SQLite's `resolveFromTermToCte` does: walking back from the last
+        // arm, the recursive terms are the trailing run of arms that name the
+        // CTE and are joined by the same UNION / UNION ALL as the last arm. Any
+        // other reference to the CTE (in an anchor arm, or when the last arm
+        // does not recurse at all) is a circular reference.
+        let last_op = arms.last().and_then(|(op, _)| *op);
+        let mut split = arms.len();
+        while split > 1
+            && arms[split - 1].0 == last_op
+            && matches!(last_op, Some(CompoundOp::Union | CompoundOp::UnionAll))
+            && references_name_select(&arms[split - 1].1, &cte.name)
+        {
+            split -= 1;
         }
-        if anchor.is_empty() {
-            // The recursive table appears already in the first arm, with no leading
-            // non-recursive anchor to seed the recursion (`WITH c AS (SELECT * FROM
-            // c) …`, or a recursive arm placed before the anchor). SQLite rejects
-            // this as a circular reference, naming the CTE.
+        let rec_distinct = matches!(last_op, Some(CompoundOp::Union));
+        let recursive: Vec<Select> = arms.split_off(split).into_iter().map(|(_, s)| s).collect();
+        let anchor: Vec<Select> = arms.into_iter().map(|(_, s)| s).collect();
+        if recursive.is_empty() || anchor.iter().any(|s| references_name_select(s, &cte.name)) {
+            // The recursive table appears in an anchor arm (`WITH c AS (SELECT *
+            // FROM c) …`, a recursive arm placed before the anchor, or followed
+            // by a non-recursive arm). SQLite rejects this as a circular
+            // reference, naming the CTE.
             return Err(Error::Error(alloc::format!(
                 "circular reference: {}",
                 cte.name
@@ -41505,8 +41796,25 @@ fn validate_unambiguous_columns(
         .iter()
         .any(|c| matches!(c, ResultColumn::Wildcard | ResultColumn::TableWildcard(_)));
     if has_wildcard {
+        // Only two FROM sources sharing one name can produce such a pair; a
+        // single derived table / CTE whose own result repeats a column name
+        // (`(SELECT 1 x, 2 x) b`) is not ambiguous under `*`.
+        let sources_named = |t: &str| {
+            sel.from
+                .iter()
+                .flat_map(|f| core::iter::once(&f.first).chain(f.joins.iter().map(|j| &j.table)))
+                // An unaliased subquery gets a unique internal name in SQLite.
+                .filter(|tr| tr.subquery.is_none() || tr.alias.is_some())
+                .filter(|tr| {
+                    tr.alias
+                        .as_deref()
+                        .unwrap_or(&tr.name)
+                        .eq_ignore_ascii_case(t)
+                })
+                .count()
+        };
         for (i, a) in columns.iter().enumerate() {
-            if a.hidden {
+            if a.hidden || sources_named(&a.table) < 2 {
                 continue;
             }
             if let Some(b) = columns[i + 1..].iter().find(|b| {
@@ -43547,26 +43855,6 @@ fn expr_is_nondeterministic(e: &Expr) -> bool {
     found
 }
 
-/// The source byte offset of the first non-deterministic function call in `e`
-/// (its name token), for the shell's error caret. `None` for a synthetic /
-/// span-less call. Mirrors [`expr_is_nondeterministic`].
-fn nondeterministic_fn_offset(e: &Expr) -> Option<u32> {
-    let mut off = None;
-    window::visit(e, &mut |n| {
-        if off.is_none()
-            && let Expr::Function { name, span, .. } = n
-            && matches!(
-                name.to_ascii_lowercase().as_str(),
-                "random" | "randomblob" | "last_insert_rowid" | "changes" | "total_changes"
-            )
-            && let Some((start, _)) = span.0
-        {
-            off = Some(start);
-        }
-    });
-    off
-}
-
 /// The rigid column type of a `STRICT` table column.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StrictType {
@@ -44119,6 +44407,24 @@ impl eval::Subqueries for Connection {
                     && table.is_none_or(|t| col.table.eq_ignore_ascii_case(t))
                 {
                     return Some(col.affinity);
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_outer_collation(
+        &self,
+        table: Option<&str>,
+        name: &str,
+    ) -> Option<crate::value::Collation> {
+        let scope = self.outer_scope.borrow();
+        for frame in scope.iter().rev() {
+            for col in &frame.columns {
+                if col.name.eq_ignore_ascii_case(name)
+                    && table.is_none_or(|t| col.table.eq_ignore_ascii_case(t))
+                {
+                    return Some(col.collation);
                 }
             }
         }
@@ -45535,9 +45841,14 @@ fn find_expr_in_values(key_expr: &Expr, e: &Expr, params: &Params) -> Option<Vec
             expr,
             list,
             negated: false,
-            ..
+            candidate_affinity,
         } => {
-            if list.is_empty() || !expr_eq_modulo_parens(expr, key_expr) {
+            // An expression index has no affinity, so a NUMERIC-affinity
+            // comparison (folded `IN (SELECT numeric_col)`) cannot seek it.
+            if list.is_empty()
+                || !expr_eq_modulo_parens(expr, key_expr)
+                || in_candidate_numeric(candidate_affinity.as_deref())
+            {
                 return None;
             }
             let mut vals = Vec::with_capacity(list.len());
@@ -46268,6 +46579,21 @@ fn eq_col_const(e: &Expr, columns: &[ColumnInfo], params: &Params) -> Option<(us
     Some((ci, v))
 }
 
+/// Whether a folded `IN (SELECT …)` candidate column carries numeric affinity
+/// (`candidate_affinity` is its canonical type name), making the membership test
+/// compare under NUMERIC affinity.
+fn in_candidate_numeric(candidate_affinity: Option<&str>) -> bool {
+    candidate_affinity.is_some_and(|t| is_numeric_affinity(eval::Affinity::from_type(Some(t))))
+}
+
+/// INTEGER / REAL / NUMERIC affinity.
+fn is_numeric_affinity(a: eval::Affinity) -> bool {
+    matches!(
+        a,
+        eval::Affinity::Integer | eval::Affinity::Real | eval::Affinity::Numeric
+    )
+}
+
 /// Find a top-level `column IN (const, const, …)` conjunct (not `NOT IN`, all
 /// list entries constant), returning the column index and the constant values.
 /// Used to drive per-value index seeks; only the first such term is returned.
@@ -46293,10 +46619,19 @@ fn find_in_constraint(
             expr,
             list,
             negated: false,
-            ..
+            candidate_affinity,
         } => {
             let ci = col_index(expr, columns)?;
             if list.is_empty() {
+                return None;
+            }
+            // A folded `c IN (SELECT numeric_col …)` compares under NUMERIC
+            // affinity; SQLite only seeks an index whose column affinity is
+            // numeric under it (`sqlite3IndexAffinityOk`), so a TEXT/BLOB column
+            // must scan (its stored '1.0' still matches the candidate 1).
+            if in_candidate_numeric(candidate_affinity.as_deref())
+                && !is_numeric_affinity(columns[ci].affinity)
+            {
                 return None;
             }
             let mut vals = Vec::with_capacity(list.len());

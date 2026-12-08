@@ -59,7 +59,8 @@ fn breaking_trigger_rename_is_rejected_and_rolled_back() {
         "CREATE TABLE t(a,b); CREATE TABLE log(x); \
          CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log SELECT a FROM (SELECT a FROM t); END; \
          ALTER TABLE t RENAME COLUMN a TO aa; SELECT type,name,sql FROM sqlite_master",
-        // USING(col) join whose column vanishes → cannot join using.
+        // USING(col) join on the renamed column → 3.55 refuses the rename up front
+        // ("cannot rename a because it appears in a USING clause within TRIGGER tr").
         "CREATE TABLE t(a,b); CREATE TABLE u(a,c); CREATE TABLE log(x); \
          CREATE TRIGGER tr AFTER INSERT ON u BEGIN INSERT INTO log SELECT b FROM t JOIN u USING(a); END; \
          ALTER TABLE t RENAME COLUMN a TO aa; SELECT type,name,sql FROM sqlite_master",
@@ -81,7 +82,7 @@ fn breaking_trigger_rename_is_rejected_and_rolled_back() {
         let s = strip(&out("sqlite3", sql));
         let gr = strip(&out(g, sql));
         assert!(
-            s.contains("after rename:"),
+            s.contains("after rename:") || s.contains("appears in a USING clause"),
             "sqlite should reject: {sql}\n{s}"
         );
         assert_eq!(s, gr, "reject/rollback mismatch for {sql}");
