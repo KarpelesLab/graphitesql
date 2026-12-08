@@ -148,6 +148,8 @@ pub struct VdbeExec<'v> {
     pub(crate) agg_ctx: BTreeMap<usize, super::exec_agg::AggCtx>,
     /// Triggers/FK area: sub-program frames and FK counters (`exec_program`).
     pub prog: program::ProgramState,
+    /// DDL area: transaction / schema state (`exec_ddl`).
+    pub ddl: super::exec_ddl::DdlExec,
 }
 
 /// `p->apCsr[i]`, borrowing only the cursor array.
@@ -339,6 +341,7 @@ impl<'v> VdbeExec<'v> {
             rng: 0x2545_f491_4f6c_dd1d,
             agg_ctx: BTreeMap::new(),
             prog: program::ProgramState::default(),
+            ddl: super::exec_ddl::DdlExec::default(),
         }
     }
 
@@ -935,6 +938,7 @@ impl<'v> VdbeExec<'v> {
                     c.cache_status = CACHE_STALE;
                     self.a_mem[op.p2 as usize].set_int(n);
                 }
+                OP_Transaction if op.p1 != 0 => self.op_transaction_aux(op)?,
                 OP_Transaction => {
                     if op.p1 != 0 {
                         return Err(Error::Unsupported("vm: attached/temp databases"));
@@ -947,6 +951,7 @@ impl<'v> VdbeExec<'v> {
                         return Err(Error::Error("database schema has changed".into()));
                     }
                 }
+                OP_ReadCookie if op.p3 == 0 || op.p3 == 15 => self.op_read_cookie_ddl(op, env)?,
                 OP_ReadCookie => {
                     if op.p1 != 0 {
                         return Err(Error::Unsupported("vm: attached/temp databases"));
@@ -1562,6 +1567,7 @@ impl<'v> VdbeExec<'v> {
                     cur!(self.cursors, op.p1).cache_status = CACHE_STALE;
                 }
                 OP_Offset => return Err(Error::Unsupported("vm: opcode Offset")),
+                OP_Function if super::exec_ddl::is_attach_call(op) => self.op_attach(op)?,
                 OP_Function | OP_PureFunc => self.op_function(op, env)?,
                 OP_AggStep | OP_AggStep1 | OP_AggInverse => self.op_agg_step(op, env)?,
                 OP_AggValue | OP_AggFinal => self.op_agg_final(op, env)?,
@@ -1574,6 +1580,13 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Param => self.op_param(op)?,
+                OP_AutoCommit => return self.op_auto_commit(op),
+                OP_Savepoint => self.op_savepoint(op),
+                OP_Vacuum => self.op_vacuum(op)?,
+                OP_JournalMode => self.op_journal_mode(op)?,
+                OP_ParseSchema | OP_DropTable | OP_DropIndex | OP_DropTrigger => {
+                    self.op_schema_changed()
+                }
                 _ => {
                     return Err(Error::Unsupported("vm: opcode not implemented"));
                 }

@@ -1031,11 +1031,12 @@ pub fn sqlite3_complete_insertion(
     if !tab.has_rowid() {
         return;
     }
-    let mut pik_flags = OPFLAG_NCHANGE;
-    pik_flags |= if update_flags != 0 {
-        update_flags
+    let mut pik_flags = if p.nested != 0 {
+        0
+    } else if update_flags != 0 {
+        OPFLAG_NCHANGE | update_flags
     } else {
-        OPFLAG_LASTROWID
+        OPFLAG_NCHANGE | OPFLAG_LASTROWID
     };
     if append_bias {
         pik_flags |= OPFLAG_APPEND;
@@ -1044,7 +1045,9 @@ pub fn sqlite3_complete_insertion(
         pik_flags |= OPFLAG_USESEEKRESULT;
     }
     p.v.add_op3(OP_Insert, i_data_cur, a_reg_idx[i], reg_new_data);
-    p.v.append_p4(P4::Table(tab.clone()));
+    if p.nested == 0 {
+        p.v.append_p4(P4::Table(tab.clone()));
+    }
     p.v.change_p5(pik_flags);
 }
 
@@ -1259,7 +1262,10 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
     p.n_tab = n_tab0;
     let mut tab_list = src;
     let tab = tab_list.a[0].p_tab.clone().expect("table");
-    check_insert_table(&tab)?;
+    // A nested parse (DDL area) writes the schema tables.
+    if p.nested == 0 {
+        check_insert_table(&tab)?;
+    }
     let without_rowid = !tab.has_rowid();
     // Triggers area: sqlite3TriggersExist (the RETURNING trigger included).
     let (p_trigger, tmask) =

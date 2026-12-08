@@ -7,6 +7,7 @@
 pub mod cursor;
 pub mod exec;
 pub mod exec_agg;
+pub mod exec_ddl;
 pub mod exec_func;
 pub mod mem;
 pub mod record;

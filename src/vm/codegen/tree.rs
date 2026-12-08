@@ -815,6 +815,14 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
                 f
             }
         },
+        // `#N` of a nested parse (parse.y `expr ::= VARIABLE`): a register.
+        A::Parameter(crate::sql::token::Param::Named(z))
+            if z.starts_with('#') && z.as_bytes().get(1).is_some_and(u8::is_ascii_digit) =>
+        {
+            let mut r = Expr::leaf(TK_REGISTER);
+            r.i_table = z[1..].parse().unwrap_or(0);
+            r
+        }
         A::Parameter(p) => {
             let mut v = Expr::leaf(TK_VARIABLE);
             v.i_column = vars.assign(p) as i16;

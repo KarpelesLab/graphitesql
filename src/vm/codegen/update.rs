@@ -158,7 +158,8 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         Some(w) => Some(expr_from_ast(w, &mut p.vars)?),
         None => None,
     };
-    // (triggers area: a trigger sub-parse codes several statements)
+    // `sqlite3SrcListLookup` assigns no cursor (DDL area: a nested parse
+    // starts with cursors already in use).
     let n_tab0 = p.n_tab;
     let src = sqlite3_src_list_single(
         p,
@@ -183,7 +184,10 @@ pub fn sqlite3_update_impl(
     p_upsert: Option<&Upsert>,
 ) -> Result<()> {
     let tab = src.a[0].p_tab.clone().expect("table");
-    check_update_table(&tab)?;
+    // A nested parse (DDL area) writes the schema tables.
+    if p.nested == 0 {
+        check_update_table(&tab)?;
+    }
     if !tab.has_rowid() {
         // The program is ported (and matches EXPLAIN when compiled), but the
         // VM's OP_IdxInsert compares whole records, so the new PRIMARY KEY
@@ -430,7 +434,8 @@ pub fn sqlite3_update_impl(
         // Begin the database scan. A multi-row one-pass strategy is not
         // considered when something might disrupt the scan cursor.
         let mut flags = WHERE_ONEPASS_DESIRED;
-        if p_trigger.is_none()
+        if p.nested == 0
+            && p_trigger.is_none()
             && has_fk == 0
             && !chng_key
             && !b_replace
@@ -728,7 +733,9 @@ pub fn sqlite3_update_impl(
     if e_one_pass == ONEPASS_MULTI {
         p.v.change_p5(OPFLAG_SAVEPOSITION);
     }
-    p.v.append_p4(P4::Table(tab.clone()));
+    if p.nested == 0 {
+        p.v.append_p4(P4::Table(tab.clone()));
+    }
 
     // Triggers/FK area: the foreign-key checks of the new row.
     if has_fk != 0 {

@@ -317,7 +317,9 @@ pub fn sqlite3_generate_row_delete(
         i_data_cur,
         if count { OPFLAG_NCHANGE as i32 } else { 0 },
     );
-    p.v.append_p4(P4::Table(tab.clone()));
+    if p.nested == 0 || tab.name.eq_ignore_ascii_case("sqlite_stat1") {
+        p.v.append_p4(P4::Table(tab.clone()));
+    }
     if e_mode != ONEPASS_OFF {
         p.v.change_p5(OPFLAG_AUXDELETE);
     }
@@ -375,7 +377,8 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         Some(w) => Some(expr_from_ast(w, &mut p.vars)?),
         None => None,
     };
-    // (triggers area: a trigger sub-parse codes several statements)
+    // `sqlite3SrcListLookup` assigns no cursor (DDL area: a nested parse
+    // starts with cursors already in use).
     let n_tab0 = p.n_tab;
     let mut src = if p_where.is_none() && s.returning.is_empty() {
         sqlite3_src_list_single_dml(
@@ -396,7 +399,10 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     };
     p.n_tab = n_tab0;
     let tab = src.a[0].p_tab.clone().expect("table");
-    check_delete_table(&tab)?;
+    // A nested parse (DDL area) writes the schema tables.
+    if p.nested == 0 {
+        check_delete_table(&tab)?;
+    }
     // Triggers/FK area: sqlite3TriggersExist + sqlite3FkRequired.
     let (p_trigger, _) =
         super::trigger::sqlite3_triggers_exist(p, &tab, super::trigger::TK_DELETE, None);
@@ -595,7 +601,7 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         i_idx_cur,
         i_key,
         n_key,
-        true,
+        p.nested == 0,
         OE_DEFAULT,
         e_one_pass,
         ai_cur_one_pass[1],

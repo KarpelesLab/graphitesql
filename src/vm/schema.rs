@@ -746,7 +746,7 @@ enum Pending {
 /// `sqlite3StartTable` + `sqlite3AddColumn` + constraints + `sqlite3EndTable`
 /// for a `CREATE TABLE` read from the schema. `None` for shapes not modelled
 /// (AS SELECT) or definitions SQLite itself would reject.
-fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
+pub(crate) fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
     if ct.as_select.is_some() {
         return None;
     }
@@ -1298,7 +1298,7 @@ fn index_expr_resolves(t: &Table, e: &ast::Expr) -> bool {
 /// `CREATE INDEX` read from the schema (`sqlite3CreateIndex` with a table
 /// name): plain, expression (`XN_EXPR` + `aColExpr`) and partial
 /// (`pPartIdxWhere`) indexes.
-fn create_index_from_ast(t: &Table, ci: &ast::CreateIndex, tnum: u32) -> Option<Index> {
+pub(crate) fn create_index_from_ast(t: &Table, ci: &ast::CreateIndex, tnum: u32) -> Option<Index> {
     if let Some(w) = &ci.where_clause
         && !index_expr_resolves(t, w)
     {

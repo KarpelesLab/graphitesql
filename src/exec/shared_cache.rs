@@ -336,7 +336,7 @@ impl Connection {
         // its transaction).
         if !matches!(
             stmt,
-            Statement::Begin
+            Statement::Begin(_)
                 | Statement::Commit
                 | Statement::Rollback
                 | Statement::Savepoint(_)

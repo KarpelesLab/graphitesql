@@ -38,8 +38,8 @@ pub enum Statement {
     Drop(Drop),
     /// An `ALTER TABLE` statement.
     Alter(Alter),
-    /// `BEGIN [TRANSACTION]`.
-    Begin,
+    /// `BEGIN [DEFERRED|IMMEDIATE|EXCLUSIVE] [TRANSACTION]`.
+    Begin(TransactionType),
     /// `COMMIT`/`END`.
     Commit,
     /// `ROLLBACK`.
@@ -95,6 +95,19 @@ pub enum Statement {
         /// The statement being explained.
         stmt: Box<Statement>,
     },
+}
+
+/// The transaction type of a `BEGIN` (`TK_DEFERRED` / `TK_IMMEDIATE` /
+/// `TK_EXCLUSIVE` in parse.y's `transtype`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransactionType {
+    /// `BEGIN` / `BEGIN DEFERRED`.
+    #[default]
+    Deferred,
+    /// `BEGIN IMMEDIATE`.
+    Immediate,
+    /// `BEGIN EXCLUSIVE`.
+    Exclusive,
 }
 
 /// A common table expression (`WITH name AS (select)`).

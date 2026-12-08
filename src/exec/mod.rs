@@ -44,6 +44,7 @@ pub mod vdbe;
 mod vm_route;
 #[cfg(feature = "capi")]
 pub(crate) use vm_route::{VmStream, mem_to_value};
+mod vm_route_ddl;
 mod where_plan;
 mod window;
 pub(crate) mod window_agg;
@@ -1152,6 +1153,9 @@ impl Connection {
     /// shape for any statement (see the `explain` module).
     fn explain_bytecode(&self, stmt: &Statement, sql: &str) -> Result<QueryResult> {
         if let Some(r) = self.vm_explain(stmt) {
+            return Ok(r);
+        }
+        if let Some(r) = self.vm_explain_ddl(stmt, sql) {
             return Ok(r);
         }
         self.explain_program(stmt, sql)
@@ -4520,7 +4524,10 @@ impl Connection {
                     None => self.run_select(&sel, params),
                 }
             }
-            Statement::Pragma(p) => self.run_pragma(&p),
+            Statement::Pragma(p) => match self.vm_query_pragma(&p) {
+                Some(r) => r,
+                None => self.run_pragma(&p),
+            },
             Statement::Explain { query_plan, stmt } => {
                 if query_plan {
                     self.explain_query_plan(&stmt, params)
@@ -6822,8 +6829,11 @@ impl Connection {
         // schema-cookie check at transaction start).
         self.check_schema_cookie_mut()?;
         // Transaction control is handled directly (no autocommit around it).
+        if let Some(r) = self.vm_route_txn(&stmt) {
+            r?;
+        }
         match &stmt {
-            Statement::Begin => {
+            Statement::Begin(_) => {
                 if self.in_tx {
                     return Err(Error::Error(
                         "cannot start a transaction within a transaction".into(),
@@ -7369,7 +7379,9 @@ impl Connection {
             }
             _ => {}
         }
+        let vm_affected = self.vm_route_ddl(&stmt, sql, params).transpose()?;
         let affected = match stmt {
+            _ if vm_affected.is_some() => vm_affected.unwrap_or_default(),
             Statement::CreateTable(ct) => {
                 self.create_within_schema_limit(|c| c.exec_create_table(&ct, ddl_text(sql)))?;
                 0
@@ -7467,7 +7479,7 @@ impl Connection {
             }
             Statement::Select(_) => return Err(Error::Unsupported("use query() for SELECT")),
             Statement::Explain { .. } => return Err(Error::Unsupported("use query() for EXPLAIN")),
-            Statement::Begin
+            Statement::Begin(_)
             | Statement::Commit
             | Statement::Rollback
             | Statement::Savepoint(_)

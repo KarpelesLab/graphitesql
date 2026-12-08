@@ -343,7 +343,7 @@ impl Connection {
     /// text of the whole `EXPLAIN …` statement.
     pub(super) fn explain_program(&self, stmt: &Statement, sql: &str) -> Result<QueryResult> {
         let exact = match stmt {
-            Statement::Begin => Some(autocommit_program(0, 0)),
+            Statement::Begin(_) => Some(autocommit_program(0, 0)),
             Statement::Commit => Some(autocommit_program(1, 0)),
             Statement::Rollback => Some(autocommit_program(1, 1)),
             Statement::Select(sel) => self.compiled_select_listing(sel),

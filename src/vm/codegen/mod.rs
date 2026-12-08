@@ -7,9 +7,12 @@
 //! legacy engine).
 
 pub mod aggregate;
+pub mod alter;
+pub mod attach;
 pub mod autoinc;
 pub mod build;
 pub mod cte;
+pub mod ddl;
 pub mod delete;
 pub mod expr;
 pub mod fkey;
@@ -17,14 +20,17 @@ pub mod from;
 pub mod func;
 pub mod generated;
 pub mod insert;
+pub mod pragma;
 pub mod resolve;
 pub mod returning;
 pub mod select;
 pub mod subquery;
 pub mod tree;
 pub mod trigger;
+pub mod txn;
 pub mod update;
 pub mod upsert;
+pub mod vacuum;
 pub mod window;
 
 use crate::error::{Error, Result};
@@ -106,6 +112,11 @@ pub struct Parse {
     /// Triggers/FK area: trigger sub-program state (`pTriggerTab`,
     /// `pTriggerPrg`, `oldmask`/`newmask`, `db->flags`, …).
     pub trig: trigger::TriggerParse,
+    /// DDL area: `nested` (the `sqlite3NestedParse` depth; 0 = top level).
+    pub nested: u8,
+    /// DDL area: the statement text and connection facts the DDL compilers
+    /// read (`sNameToken`, `u1.cr`, `db->flags`, …).
+    pub ddl: ddl::DdlParse,
 }
 
 impl Parse {
@@ -138,6 +149,8 @@ impl Parse {
             ignore_checks: false,
             sq: subquery::SubqueryParse::default(),
             trig: trigger::TriggerParse::default(),
+            nested: 0,
+            ddl: ddl::DdlParse::default(),
         };
         p.vars.schema = Some(p.schema.clone());
         p.v.add_op2(OP_Init, 0, 1);
@@ -292,37 +305,41 @@ impl Parse {
 /// `schema` is the main database's catalog. Returns `Unsupported` for any
 /// statement (or part of one) not yet ported.
 pub fn sqlite3_prepare(stmt: &Statement, schema: Rc<VmSchema>) -> Result<Vdbe> {
-    sqlite3_prepare_flags(stmt, schema, false)
+    sqlite3_prepare_ctx(stmt, schema, PrepareCtx::default())
 }
 
-/// [`sqlite3_prepare`] with the connection flags that change the generated
-/// code: `ignore_checks` is `SQLITE_IgnoreChecks`.
-pub fn sqlite3_prepare_flags(
-    stmt: &Statement,
-    schema: Rc<VmSchema>,
-    ignore_checks: bool,
-) -> Result<Vdbe> {
-    sqlite3_prepare_db(stmt, schema, ignore_checks, 0)
+/// The connection state that changes the generated code (the parts of
+/// `sqlite3 *db` the code generators read).
+#[derive(Debug, Clone, Default)]
+pub struct PrepareCtx {
+    /// `db->flags & SQLITE_IgnoreChecks` (`PRAGMA ignore_check_constraints`):
+    /// CHECK constraints are not coded.
+    pub ignore_checks: bool,
+    /// DDL area: the statement text and the catalog / connection facts the
+    /// schema-changing statements need.
+    pub ddl: ddl::DdlParse,
+    /// Triggers/FK area: the `db->flags` bits the trigger and foreign-key
+    /// code generators read (`trigger::SQLITE_RecTriggers`,
+    /// `SQLITE_ForeignKeys`, `SQLITE_DeferFKs`).
+    pub db_flags: u32,
 }
 
-/// [`sqlite3_prepare_flags`] plus the `db->flags` bits the trigger and
-/// foreign-key code generators read (`trigger::SQLITE_RecTriggers`,
-/// `SQLITE_ForeignKeys`, `SQLITE_DeferFKs`).
-pub fn sqlite3_prepare_db(
+/// [`sqlite3_prepare`] with the connection state of `ctx`.
+pub fn sqlite3_prepare_ctx(
     stmt: &Statement,
     schema: Rc<VmSchema>,
-    ignore_checks: bool,
-    db_flags: u32,
+    ctx: PrepareCtx,
 ) -> Result<Vdbe> {
     let mut p = Parse::new(schema);
-    p.ignore_checks = ignore_checks;
-    p.trig.db_flags = db_flags;
+    p.ignore_checks = ctx.ignore_checks;
+    p.trig.db_flags = ctx.db_flags;
+    p.ddl = ctx.ddl;
     match stmt {
         Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s)?,
         Statement::Insert(i) => insert::sqlite3_insert(&mut p, i)?,
         Statement::Delete(d) => delete::sqlite3_delete_from(&mut p, d)?,
         Statement::Update(u) => update::sqlite3_update(&mut p, u)?,
-        _ => return Err(Error::Unsupported("vm: statement kind not ported")),
+        _ => ddl::sqlite3_prepare_ddl(&mut p, stmt)?,
     }
     p.finish_coding()
 }

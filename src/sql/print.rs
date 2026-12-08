@@ -44,7 +44,7 @@ fn ident_is_bare(name: &str) -> bool {
 
 /// Whether `name` (compared case-insensitively) is one of SQLite's SQL keywords,
 /// the set `identPut` quotes. Verified exhaustively against sqlite3 3.50.4.
-fn is_keyword(name: &str) -> bool {
+pub(crate) fn is_keyword(name: &str) -> bool {
     /// SQLite's keyword list, lowercased and sorted for `binary_search`.
     const KEYWORDS: &[&str] = &[
         "abort",

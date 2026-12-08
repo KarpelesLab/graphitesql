@@ -2054,7 +2054,7 @@ impl<'c> Gen<'c> {
                     p.schema.as_deref(),
                 );
             }
-            Statement::Begin => self.push(a::TRANSACTION, Some("BEGIN"), None, None),
+            Statement::Begin(_) => self.push(a::TRANSACTION, Some("BEGIN"), None, None),
             Statement::Commit => self.push(a::TRANSACTION, Some("COMMIT"), None, None),
             Statement::Rollback => self.push(a::TRANSACTION, Some("ROLLBACK"), None, None),
             Statement::Savepoint(n) => self.push(a::SAVEPOINT, Some("BEGIN"), Some(n), None),

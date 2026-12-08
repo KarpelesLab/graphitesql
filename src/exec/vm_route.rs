@@ -188,12 +188,12 @@ impl Connection {
         }
         let cookie = self.backend.source().header().schema_cookie;
         let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
-        match vm::codegen::sqlite3_prepare_db(
-            stmt,
-            Rc::clone(&schema),
-            self.ignore_check_constraints,
-            self.vm_db_flags(),
-        ) {
+        let ctx = vm::codegen::PrepareCtx {
+            ignore_checks: self.ignore_check_constraints,
+            db_flags: self.vm_db_flags(),
+            ..Default::default()
+        };
+        match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
             Ok(prog) => Some(Ok(prog)),
             Err(crate::error::Error::Unsupported(_)) => None,
             // The VM's catalogue does not model `sqlite_schema`, virtual and
@@ -346,7 +346,7 @@ impl Connection {
     }
 
     /// Triggers/FK area: the `db->flags` bits the code generator reads.
-    fn vm_db_flags(&self) -> u32 {
+    pub(super) fn vm_db_flags(&self) -> u32 {
         use vm::codegen::trigger::{SQLITE_DeferFKs, SQLITE_ForeignKeys, SQLITE_RecTriggers};
         let mut f = 0;
         if self.recursive_triggers {
@@ -367,7 +367,9 @@ impl Connection {
     /// rather than on the legacy executor). Testing aid for the parity suites.
     #[doc(hidden)]
     pub fn vm_compiles(&self, sql: &str) -> bool {
-        crate::sql::parse_one(sql).is_ok_and(|s| self.vm_prepare(&s).is_some())
+        crate::sql::parse_one(sql).is_ok_and(|s| {
+            self.vm_prepare(&s).is_some() || self.vm_prepare_ddl(&s, sql, false).is_some()
+        })
     }
 
     /// planner package: whether `EXPLAIN QUERY PLAN sql` comes from the VM.

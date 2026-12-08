@@ -226,6 +226,16 @@ pub fn parse_one(sql: &str) -> Result<Statement> {
     one_statement(parse(sql)?)
 }
 
+/// Parse one statement of a nested parse (`sqlite3NestedParse`, the VM's
+/// code generator for DDL): `#N` is a register reference, kept as the
+/// parameter `Param::Named("#N")`.
+pub(crate) fn parse_nested(sql: &str) -> Result<Statement> {
+    let tokens = tokenize(sql)?;
+    let mut parser = Parser::new(tokens, sql);
+    parser.nested = true;
+    one_statement(parse_tokens(parser)?)
+}
+
 /// [`parse_one`] for raw byte SQL (see [`parse_bytes`]).
 pub fn parse_one_bytes(sql: &[u8]) -> Result<Statement> {
     one_statement(parse_bytes(sql)?)
@@ -364,6 +374,9 @@ struct Parser {
     /// so a syntax error raised at that same token replaces this one. Recorded
     /// (first-wins) and resolved by [`Parser::apply_register_ref`].
     register_ref: Option<RegisterRef>,
+    /// VM DDL area: this is a nested parse (`sqlite3NestedParse`), where a
+    /// `#N` register reference is an expression (`TK_REGISTER`).
+    nested: bool,
 }
 
 /// A recorded `#N` register-reference diagnostic (see [`Parser::register_ref`]).
@@ -474,6 +487,7 @@ impl Parser {
             trigger_body_err: None,
             trigger_body_err_temp: None,
             register_ref: None,
+            nested: false,
         }
     }
 
@@ -850,11 +864,18 @@ impl Parser {
             return Ok(Statement::Alter(self.alter()?));
         }
         if self.eat_kw("begin") {
-            let _ = self.eat_kw("deferred") || self.eat_kw("immediate") || self.eat_kw("exclusive");
+            let ty = if self.eat_kw("immediate") {
+                crate::sql::ast::TransactionType::Immediate
+            } else if self.eat_kw("exclusive") {
+                crate::sql::ast::TransactionType::Exclusive
+            } else {
+                let _ = self.eat_kw("deferred");
+                crate::sql::ast::TransactionType::Deferred
+            };
             if self.eat_kw("transaction") {
                 self.opt_transaction_name()?;
             }
-            return Ok(Statement::Begin);
+            return Ok(Statement::Begin(ty));
         }
         if self.eat_kw("commit") || self.eat_kw("end") {
             if self.eat_kw("transaction") {
@@ -3320,6 +3341,10 @@ impl Parser {
             && name.as_bytes().first() == Some(&b'#')
             && name.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
         {
+            if self.nested {
+                // A nested parse: the register reference is the expression.
+                return Expr::Parameter(p);
+            }
             if self.register_ref.is_none() {
                 let s = &self.tokens[self.pos - 1];
                 self.register_ref = Some(RegisterRef {
@@ -4571,7 +4596,7 @@ mod tests {
     #[test]
     fn drop_and_tx_and_pragma() {
         assert!(matches!(one("DROP TABLE IF EXISTS t"), Statement::Drop(_)));
-        assert!(matches!(one("BEGIN"), Statement::Begin));
+        assert!(matches!(one("BEGIN"), Statement::Begin(_)));
         assert!(matches!(one("COMMIT"), Statement::Commit));
         assert!(matches!(one("ROLLBACK"), Statement::Rollback));
         let Statement::Pragma(p) = one("PRAGMA page_size = 4096") else {
