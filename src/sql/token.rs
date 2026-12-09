@@ -31,6 +31,12 @@ pub enum Token {
     /// integer); negated, the parser folds it to `Integer(i64::MIN)`, matching
     /// SQLite's handling of the `-9223372036854775808` literal.
     Int2Pow63,
+    /// A hex integer literal that overflows 64 bits (the text, `_` separators
+    /// stripped). SQLite tokenizes it as an ordinary `TK_INTEGER` and only
+    /// rejects it when the expression is coded (`codeInteger`: "hex literal
+    /// too big: [-]0x…", the minus included when it is negated), so the
+    /// parser — which knows about a leading unary minus — reports it.
+    HexTooBig(String),
     /// A floating-point literal.
     Float(f64),
     /// A string literal (already unescaped).
@@ -565,13 +571,12 @@ impl<'a> Tokenizer<'a> {
             // A hex run that overflows 64 bits is a *recognized* literal that
             // SQLite rejects with a dedicated message (echoing the literal with
             // any `_` separators already stripped, since `sqlite3DequoteNumber`
-            // rewrites the token before `codeInteger` sees it). The error
-            // carries the literal's offset — sqlite's `%#T` records the
-            // expression offset, so its CLI carets the literal.
-            let v = u64::from_str_radix(&text[2..], 16).map_err(|_| {
-                Error::ParseAt(alloc::format!("hex literal too big: {text}"), start)
-            })?;
-            return Ok(Token::Integer(v as i64));
+            // rewrites the token before `codeInteger` sees it); the parser
+            // raises it at the literal's offset (`Token::HexTooBig`).
+            return Ok(match u64::from_str_radix(&text[2..], 16) {
+                Ok(v) => Token::Integer(v as i64),
+                Err(_) => Token::HexTooBig(text),
+            });
         }
         if is_float {
             crate::util::fpdecode::parse_f64(&text)
@@ -655,13 +660,12 @@ impl<'a> Tokenizer<'a> {
                 } else {
                     // SQLite bounds `?N` to `1 ..= SQLITE_MAX_VARIABLE_NUMBER`
                     // (32766 by default); anything else — including a value too
-                    // large for `u32` — is rejected at prepare time with this exact
-                    // message (no byte position, unlike other lex errors).
+                    // large for `u32` — is rejected by the parser's `expr ::=
+                    // VARIABLE` action (`sqlite3ExprAssignVarNumber`); the lexer
+                    // hands it over as the otherwise impossible `?0`.
                     match self.src[start..self.pos].parse::<u32>() {
                         Ok(n) if (1..=32766).contains(&n) => Ok(Token::Param(Param::Numbered(n))),
-                        _ => Err(Error::Parse(
-                            "variable number must be between ?1 and ?32766".into(),
-                        )),
+                        _ => Ok(Token::Param(Param::Numbered(0))),
                     }
                 }
             }

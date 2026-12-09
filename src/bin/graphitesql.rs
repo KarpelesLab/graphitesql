@@ -4070,7 +4070,16 @@ fn classify_error(sql: &str, e: &graphitesql::Error) -> (String, String) {
         let off = e
             .parse_offset()
             .filter(|&o| o <= sql.len())
-            .or_else(|| error_offending_token(&msg).and_then(|t| locate_offending(sql, t)))
+            // A parse error the parser reported without a position is
+            // positionless in SQLite too (`sqlite3_error_offset` is -1: e.g. a
+            // `#N` / `?N` error raised at the statement's terminator); only a
+            // name-resolution error the engine did not locate falls back to
+            // the first source occurrence of the identifier it names.
+            .or_else(|| {
+                (!matches!(e, graphitesql::Error::Parse(_)))
+                    .then(|| error_offending_token(&msg).and_then(|t| locate_offending(sql, t)))
+                    .flatten()
+            })
             .filter(|_| !unplaced);
         match off {
             Some(off) => (
@@ -4965,6 +4974,16 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
             // statement is available, so distinguish on whether it is the CREATE.
             if msg.starts_with("no such module") {
                 return !sql.to_ascii_uppercase().contains("VIRTUAL TABLE");
+            }
+            // VACUUM does its work (re-running the schema's DDL, e.g. an
+            // index with a missing collating sequence) inside OP_Vacuum; only
+            // its schema-name lookup happens at prepare.
+            if sql
+                .trim_start()
+                .get(..6)
+                .is_some_and(|k| k.eq_ignore_ascii_case("vacuum"))
+            {
+                return msg.starts_with("unknown database");
             }
             const PREPARE_PREFIXES: &[&str] = &[
                 // The authorizer runs while the statement is prepared.

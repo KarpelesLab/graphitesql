@@ -100,6 +100,8 @@ fn parse_tokens_in(parser: &mut Parser) -> Result<Vec<Statement>> {
         parser.max_param = 0; // parameters are numbered per statement
         parser.param_names.clear();
         parser.register_ref = None; // `#N` diagnostics are per statement too
+        parser.hex_err = None;
+        parser.hex_neg_lit = None;
         parser.depth.set(STMT_BASE_DEPTH);
         let result = parser.statement().and_then(|stmt| {
             if !parser.at_end() && !parser.check(&Token::Semicolon) {
@@ -109,6 +111,10 @@ fn parse_tokens_in(parser: &mut Parser) -> Result<Vec<Statement>> {
                 Ok(stmt)
             }
         });
+        let result = match (result, parser.hex_err.take()) {
+            (Ok(_), Some(e)) => Err(e),
+            (r, _) => r,
+        };
         statements.push(parser.apply_register_ref(result)?);
     }
     Ok(statements)
@@ -313,6 +319,12 @@ pub(crate) struct ParseLimits {
     pub parser_depth: i32,
     /// `SQLITE_LIMIT_COMPOUND_SELECT` (`<= 0` disables the check).
     pub compound_select: i32,
+    /// The connection has read its schema (`DBFLAG_EncodingFixed`). A
+    /// parse-action error (`#N`, an out-of-range `?N`) triggered by the
+    /// statement's terminator is raised after the `cmd` reduction; its byte
+    /// offset survives only when that reduction did not load the schema
+    /// (whose nested statements reset `errByteOffset`).
+    pub schema_read: bool,
 }
 
 impl Default for ParseLimits {
@@ -322,6 +334,7 @@ impl Default for ParseLimits {
             expr_depth: d[crate::limits::EXPR_DEPTH as usize],
             parser_depth: d[crate::limits::PARSER_DEPTH as usize],
             compound_select: d[crate::limits::COMPOUND_SELECT as usize],
+            schema_read: false,
         }
     }
 }
@@ -397,6 +410,15 @@ struct Parser {
     /// (`Parse.pRename`) that [`parse_rename`] builds; `None` in a normal
     /// parse, which then records nothing.
     rename: Option<Vec<RenameToken>>,
+    /// `codeInteger`'s "hex literal too big" for the statement being parsed:
+    /// SQLite raises it while *coding* the expression, so a syntax error
+    /// anywhere in the statement outranks it, and of several the last one
+    /// coded (here: the last in source order) wins. Resolved once the
+    /// statement parses (see [`parse_tokens_in`]).
+    hex_err: Option<Error>,
+    /// Token index of a hex literal whose negated error was already recorded
+    /// at its unary minus (so the literal itself records nothing).
+    hex_neg_lit: Option<usize>,
 }
 
 /// A `RenameToken` (alter.c): the source token a name string of the parse
@@ -525,6 +547,8 @@ impl Parser {
             register_ref: None,
             nested: false,
             rename: None,
+            hex_err: None,
+            hex_neg_lit: None,
         }
     }
 
@@ -587,7 +611,9 @@ impl Parser {
             }
             // On completion `self.pos` sits at the statement's terminating `;`
             // (or at the end of input).
-            Ok(_) if reg.trigger_idx >= self.pos => Err(Error::Parse(reg.msg.clone())),
+            Ok(_) if reg.trigger_idx >= self.pos && !self.limits.schema_read => {
+                Err(Error::Parse(reg.msg.clone()))
+            }
             Ok(_) => Err(Error::ParseAt(reg.msg.clone(), reg.offset)),
         }
     }
@@ -661,6 +687,50 @@ impl Parser {
             self.pos += 1;
         }
         t
+    }
+
+    /// `codeInteger`'s "hex literal too big: [-]0x…" for the hex literal at
+    /// token index `lit` (its offset is the literal's, like SQLite's `%#T`).
+    fn hex_too_big(&self, neg: bool, lit: usize) -> Error {
+        let s = &self.tokens[lit];
+        let text = match &s.token {
+            Token::HexTooBig(t) => t.clone(),
+            _ => self.source[s.start..s.end].replace('_', ""),
+        };
+        let sign = if neg { "-" } else { "" };
+        Error::ParseAt(alloc::format!("hex literal too big: {sign}{text}"), s.start)
+    }
+
+    /// At a prefix `-`: the token index of a hex literal it negates directly
+    /// when that literal cannot be negated — one over 64 bits, or
+    /// `0x8000000000000000` (`codeInteger` with `negFlag` and
+    /// `value==SMALLEST_INT64`). Parentheses build no node in SQLite's tree,
+    /// and a unary `-`/`+` over a `TK_UPLUS` node takes that node over
+    /// (parse.y), so `-(+(0x8000000000000000))` negates the literal itself.
+    /// The tokenizer yields `Integer(i64::MIN)` only for such a hex literal
+    /// (decimal `2^63` is `Int2Pow63`).
+    fn negated_hex_overflow(&self) -> Option<usize> {
+        let tok = |i: usize| self.tokens.get(i).map(|s| &s.token);
+        let mut i = self.pos + 1;
+        let mut depth = 0;
+        loop {
+            match tok(i) {
+                Some(Token::LParen) => depth += 1,
+                Some(Token::Plus) => {}
+                _ => break,
+            }
+            i += 1;
+        }
+        let lit = i;
+        if !matches!(
+            tok(lit),
+            Some(Token::HexTooBig(_) | Token::Integer(i64::MIN))
+        ) {
+            return None;
+        }
+        (1..=depth)
+            .all(|k| matches!(tok(lit + k), Some(Token::RParen)))
+            .then_some(lit)
     }
 
     /// Byte span of the most recently consumed token (`pos-1`), for attaching a
@@ -761,6 +831,9 @@ impl Parser {
         let term = match self.advance() {
             Some(Token::Integer(i)) => Expr::Literal(Literal::Integer(i)),
             Some(Token::Int2Pow63) => Expr::Literal(Literal::Real(9223372036854775808.0)),
+            Some(Token::HexTooBig(_)) => {
+                return Err(self.hex_too_big(matches!(sign, Some(UnaryOp::Negate)), self.pos - 1));
+            }
             Some(Token::Float(f)) => Expr::Literal(Literal::Real(f)),
             Some(Token::Str(s)) => Expr::Literal(Literal::Str(s)),
             Some(Token::RawStr(b)) => raw_text_literal(b),
@@ -3125,6 +3198,10 @@ impl Parser {
                     return Ok(false);
                 }
                 Some(Token::Minus) => {
+                    if let Some(lit) = self.negated_hex_overflow() {
+                        self.hex_err = Some(self.hex_too_big(true, lit));
+                        self.hex_neg_lit = Some(lit);
+                    }
                     self.pos += 1;
                     (Pending::Unary(UnaryOp::Negate), 1, BP_UNARY)
                 }
@@ -3382,6 +3459,14 @@ impl Parser {
             }
             // `2^63` used positively is a real, like any i64-overflowing integer.
             Token::Int2Pow63 => Ok(Expr::Literal(Literal::Real(9223372036854775808.0))),
+            Token::HexTooBig(_) => {
+                // Recorded (unless its unary minus already did), not raised:
+                // see `Parser::hex_err`. The placeholder is never coded.
+                if self.hex_neg_lit != Some(self.pos - 1) {
+                    self.hex_err = Some(self.hex_too_big(false, self.pos - 1));
+                }
+                Ok(Expr::Literal(Literal::Integer(0)))
+            }
             Token::Float(f) => Ok(Expr::Literal(Literal::Real(f))),
             Token::Str(s) => Ok(Expr::Literal(Literal::Str(s))),
             Token::RawStr(b) => {
@@ -3423,6 +3508,20 @@ impl Parser {
                 self.register_ref = Some(RegisterRef {
                     msg: format!("near \"{}\": syntax error", &self.source[s.start..s.end]),
                     offset: s.start,
+                    trigger_idx: self.pos,
+                });
+            }
+            return Expr::Literal(Literal::Null);
+        }
+        // `?N` outside `1..=SQLITE_MAX_VARIABLE_NUMBER` (the lexer's `?0`):
+        // `sqlite3ExprAssignVarNumber`'s error, raised from the same reduce
+        // action as the register reference above, so resolved the same way
+        // (it records the variable's offset for the caret).
+        if p == crate::sql::token::Param::Numbered(0) {
+            if self.register_ref.is_none() {
+                self.register_ref = Some(RegisterRef {
+                    msg: "variable number must be between ?1 and ?32766".into(),
+                    offset: self.tokens[self.pos - 1].start,
                     trigger_idx: self.pos,
                 });
             }

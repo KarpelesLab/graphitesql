@@ -733,15 +733,13 @@ impl Connection {
         if !self.use_vm() {
             return None;
         }
-        let explicit = match stmt {
-            Statement::Insert(_) => false,
-            // UPDATE OR <conflict>: OR FAIL / OR ROLLBACK are honoured through
-            // the halting OP_Halt's P2 below (update/delete package).
-            Statement::Update(u) => !u.returning.is_empty(),
-            Statement::Delete(d) => !d.returning.is_empty(),
-            _ => return None,
-        };
-        if explicit {
+        // UPDATE OR <conflict>: OR FAIL / OR ROLLBACK are honoured through
+        // the halting OP_Halt's P2 below (update/delete package); RETURNING
+        // rows are collected from the program's OP_ResultRow below.
+        if !matches!(
+            stmt,
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+        ) {
             return None;
         }
         if !matches!(self.backend, Backend::Write(_)) {

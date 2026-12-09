@@ -548,6 +548,12 @@ pub struct Connection {
     /// The `(action, arg1, arg2, database)` calls of the last authorizer run
     /// answered `SQLITE_IGNORE`.
     auth_ignores: core::cell::RefCell<Vec<AuthIgnore>>,
+    // -- CLI error offsets (compat tails) --
+    /// `DBFLAG_EncodingFixed`: a statement has read the schema
+    /// (`sqlite3ReadSchema`), which is what decides whether a parse-action
+    /// error located at a statement's terminator keeps its byte offset (see
+    /// `ParseLimits::schema_read`).
+    schema_read: core::cell::Cell<bool>,
 }
 
 /// An authorizer call answered `SQLITE_IGNORE`: `(action, arg1, arg2,
@@ -843,6 +849,7 @@ impl Connection {
             vm_unswapped: core::cell::Cell::new(false),
             auth_ignored: core::cell::Cell::new(false),
             auth_ignores: core::cell::RefCell::new(Vec::new()),
+            schema_read: core::cell::Cell::new(false),
         })
     }
 
@@ -935,6 +942,7 @@ impl Connection {
             vm_unswapped: core::cell::Cell::new(false),
             auth_ignored: core::cell::Cell::new(false),
             auth_ignores: core::cell::RefCell::new(Vec::new()),
+            schema_read: core::cell::Cell::new(false),
         })
     }
 
@@ -4469,6 +4477,20 @@ impl Connection {
             return Ok(cache[0].1.clone());
         }
         let (stmt, deep) = sql::parser::parse_one_with_limits(sql, self.parse_limits())?;
+        // The statement's `cmd` action reads the schema (`sqlite3ReadSchema`),
+        // except for the transaction-control and PRAGMA statements.
+        if !matches!(
+            stmt,
+            Statement::Pragma(_)
+                | Statement::Begin(_)
+                | Statement::Commit
+                | Statement::Rollback
+                | Statement::Savepoint(_)
+                | Statement::Release(_)
+                | Statement::RollbackTo(_)
+        ) {
+            self.schema_read.set(true);
+        }
         // A deeply nested tree is not worth a copy per execution.
         if sql.len() <= MAX_LEN && !deep {
             cache.truncate(CAPACITY - 1);
@@ -4979,8 +5001,10 @@ impl Connection {
     /// empty file path, as in SQLite.
     /// `PRAGMA table_list [(name)]`: one row per table/view across every
     /// database — `(schema, name, type, ncol, wr, strict)` — plus each
-    /// database's synthetic schema table. Row order is unspecified in sqlite
-    /// (hash order); we emit database order, then catalog order within each.
+    /// database's synthetic schema table. Rows come in database order, then
+    /// in SQLite's `tblHash` iteration order within each database (the schema
+    /// table inserted first, then every table and view in catalog order, as
+    /// `sqlite3InitOne` loads them).
     fn pragma_table_list(&self, p: &Pragma) -> Result<QueryResult> {
         use crate::schema::ObjectType;
         let filter = match &p.value {
@@ -5002,6 +5026,12 @@ impl Connection {
         let matches = |n: &str| filter.as_deref().is_none_or(|f| f.eq_ignore_ascii_case(n));
         let mut rows: Vec<Vec<Value>> = Vec::new();
         for (db_name, db, schema_tab) in &dbs {
+            if p.schema
+                .as_deref()
+                .is_some_and(|z| !z.eq_ignore_ascii_case(db_name))
+            {
+                continue;
+            }
             // `temp` may be listed before it has been created (no user objects).
             let objects: &[crate::schema::SchemaObject] =
                 if matches!(db, DbRef::Temp) && self.temp_db.is_none() {
@@ -5009,11 +5039,45 @@ impl Connection {
                 } else {
                     self.db_parts(*db).0.objects()
                 };
-            for obj in objects {
-                let typ = match obj.obj_type {
-                    ObjectType::Table => "table",
-                    ObjectType::View => "view",
-                    _ => continue,
+            // `tblHash` holds the schema table (under its legacy name) first,
+            // then the tables and views; `None` stands for the schema table.
+            let hashed: Vec<Option<&crate::schema::SchemaObject>> = core::iter::once(None)
+                .chain(
+                    objects
+                        .iter()
+                        .filter(|o| matches!(o.obj_type, ObjectType::Table | ObjectType::View))
+                        .map(Some),
+                )
+                .collect();
+            let legacy_schema_name = if matches!(db, DbRef::Temp) {
+                "sqlite_temp_master"
+            } else {
+                "sqlite_master"
+            };
+            let keys: Vec<&str> = hashed
+                .iter()
+                .map(|o| o.map_or(legacy_schema_name, |o| o.name.as_str()))
+                .collect();
+            for i in crate::vm::codegen::pragma::sqlite_hash_order(&keys) {
+                let Some(obj) = hashed[i] else {
+                    // The database's own schema table, matched by its
+                    // `tblHash` key (`sqlite_master` / `sqlite_temp_master`).
+                    if matches(legacy_schema_name) {
+                        rows.push(alloc::vec![
+                            Value::Text(db_name.clone().into()),
+                            Value::Text((*schema_tab).into()),
+                            Value::Text("table".into()),
+                            Value::Integer(5),
+                            Value::Integer(0),
+                            Value::Integer(0),
+                        ]);
+                    }
+                    continue;
+                };
+                let typ = if obj.obj_type == ObjectType::Table {
+                    "table"
+                } else {
+                    "view"
                 };
                 if !matches(&obj.name) {
                     continue;
@@ -5026,21 +5090,6 @@ impl Connection {
                     Value::Integer(ncol),
                     Value::Integer(wr),
                     Value::Integer(strict),
-                ]);
-            }
-            // The database's own schema table (also matchable as `sqlite_master`).
-            if matches(schema_tab)
-                || filter
-                    .as_deref()
-                    .is_some_and(|f| f.eq_ignore_ascii_case("sqlite_master"))
-            {
-                rows.push(alloc::vec![
-                    Value::Text(db_name.clone().into()),
-                    Value::Text((*schema_tab).into()),
-                    Value::Text("table".into()),
-                    Value::Integer(5),
-                    Value::Integer(0),
-                    Value::Integer(0),
                 ]);
             }
         }
@@ -6688,6 +6737,7 @@ impl Connection {
             expr_depth: l[crate::limits::EXPR_DEPTH as usize],
             parser_depth: l[crate::limits::PARSER_DEPTH as usize],
             compound_select: l[crate::limits::COMPOUND_SELECT as usize],
+            schema_read: self.schema_read.get(),
         }
     }
 

@@ -186,9 +186,12 @@ pub fn code_returning_trigger(
     };
     let mut prep = sqlite3_expand_returning(&ret.p_return_el, tab);
     for it in &mut prep.a {
+        // A SELECT's result list: aggregate and window functions are
+        // allowed here (their misuse is the second resolution's error), so
+        // a missing column is reported first, as in SQLite.
         let mut nc = NameContext {
             p_src_list: Some(&mut src),
-            nc_flags: 0,
+            nc_flags: super::resolve::NC_AllowAgg | super::resolve::NC_AllowWin,
         };
         sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)?;
         if it.p_expr.has(EP_HasFunc | EP_Subquery) {

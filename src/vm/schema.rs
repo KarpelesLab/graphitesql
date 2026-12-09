@@ -396,6 +396,12 @@ pub struct Index {
     pub b_unordered: bool,
     /// `noSkipScan`: the `noskipscan` stat1 option.
     pub no_skip_scan: bool,
+    // -- collations (lazy resolution) --
+    /// `bNoQuery`: the index names a collating sequence the connection does
+    /// not have, so the planner no longer uses it (set by
+    /// [`sqlite3_key_info_of_index`] on the catalog's copy; cleared only by a
+    /// schema reload, i.e. a fresh catalog).
+    pub b_no_query: core::cell::Cell<bool>,
 }
 
 impl Index {
@@ -423,7 +429,10 @@ impl Index {
     }
 }
 
-/// `sqlite3KeyInfoOfIndex`.
+/// `sqlite3KeyInfoOfIndex`. A collating sequence the connection does not
+/// have deactivates the index (`bNoQuery`), so that the prepare retries
+/// without it (`SQLITE_ERROR_RETRY`, see `codegen::sqlite3_prepare_ctx`);
+/// a statement that still needs the index then fails with the error.
 pub fn sqlite3_key_info_of_index(p_idx: &Index) -> Result<KeyInfo> {
     let n_col = p_idx.n_column as usize;
     let n_key = p_idx.n_key_col as usize;
@@ -435,10 +444,10 @@ pub fn sqlite3_key_info_of_index(p_idx: &Index) -> Result<KeyInfo> {
     for i in 0..n_col {
         k.a_coll[i] = match &p_idx.az_coll[i] {
             None => None,
-            Some(z) => Some(
-                sqlite3_locate_coll_seq(z)
-                    .ok_or_else(|| Error::Error(format!("no such collation sequence: {z}")))?,
-            ),
+            Some(z) => Some(sqlite3_locate_coll_seq(z).ok_or_else(|| {
+                p_idx.b_no_query.set(true);
+                Error::Error(format!("no such collation sequence: {z}"))
+            })?),
         };
         k.a_sort_flags[i] = p_idx.a_sort_order[i];
     }
@@ -1330,6 +1339,7 @@ fn new_index(
         col_not_idxed: 0,
         b_unordered: false,
         no_skip_scan: false,
+        b_no_query: core::cell::Cell::new(false),
     };
     for term in terms {
         let mut j = term.i_col;

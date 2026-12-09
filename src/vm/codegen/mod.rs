@@ -454,6 +454,36 @@ pub fn sqlite3_prepare_ctx(
     schema: Rc<VmSchema>,
     ctx: PrepareCtx,
 ) -> Result<Vdbe> {
+    // sqlite3LockAndPrepare: an index deactivated by a missing collating
+    // sequence (`bNoQuery`, set by sqlite3KeyInfoOfIndex on the catalog's
+    // copy) makes the prepare retry without it.
+    let mut n_retry = 0;
+    loop {
+        let before = n_no_query_indexes(&schema, &ctx.a_db);
+        let r = sqlite3_prepare_once(stmt, Rc::clone(&schema), ctx.clone());
+        match r {
+            Err(Error::Error(_) | Error::ErrorAt(..))
+                if n_retry < 25 && n_no_query_indexes(&schema, &ctx.a_db) != before =>
+            {
+                n_retry += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The number of deactivated (`bNoQuery`) indexes of the catalogs.
+fn n_no_query_indexes(schema: &VmSchema, a_db: &[VmDb]) -> usize {
+    core::iter::once(schema)
+        .chain(a_db.iter().map(|d| &*d.schema))
+        .flat_map(|s| s.tables.iter())
+        .flat_map(|t| t.p_index.iter())
+        .filter(|ix| ix.b_no_query.get())
+        .count()
+}
+
+/// One attempt of [`sqlite3_prepare_ctx`] (`sqlite3Prepare`).
+fn sqlite3_prepare_once(stmt: &Statement, schema: Rc<VmSchema>, ctx: PrepareCtx) -> Result<Vdbe> {
     let mut p = Parse::new(schema);
     p.ignore_checks = ctx.ignore_checks;
     p.trig.db_flags = ctx.db_flags;

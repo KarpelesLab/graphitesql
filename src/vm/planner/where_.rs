@@ -625,6 +625,7 @@ fn ipk_index(tab: &Table) -> Index {
         col_not_idxed: 0,
         b_unordered: false,
         no_skip_scan: false,
+        b_no_query: core::cell::Cell::new(false),
     }
 }
 
@@ -1404,6 +1405,9 @@ impl Builder<'_> {
                 && !self.where_usable_partial_index(wc, item, &probe)?
             {
                 // Partial index inappropriate for this query.
+                continue;
+            }
+            if probe.b_no_query.get() {
                 continue;
             }
             r_size = probe.ai_row_log_est[0];
@@ -2966,6 +2970,7 @@ pub fn construct_automatic_index(
         col_not_idxed,
         b_unordered: false,
         no_skip_scan: false,
+        b_no_query: core::cell::Cell::new(false),
     });
     w.levels[i_level].w_loop.p_index = Some(idx.clone());
 
