@@ -7,6 +7,11 @@
 //! invoked through the expression evaluator with the argument registers bound
 //! as `?1..?N`, so every built-in behaves exactly as it does elsewhere.
 //!
+//! Three kinds of `FuncDef` have their own bodies: a function a virtual
+//! table overloaded (`FuncDef::vtab_func`, from `xFindFunction`), which is
+//! called with a `VtabCtx`; a placeholder of `sqlite3_overload_function`,
+//! which fails; and the geopoly functions (`crate::vtab::vm_geopoly`).
+//!
 //! Subtypes: an argument register carrying the JSON subtype (`'J'`, set by
 //! a JSON function with `SQLITE_RESULT_SUBTYPE`) is passed as `json(?N)`, the
 //! form the built-ins recognise as JSON-subtyped; a result is given the JSON
@@ -15,7 +20,7 @@
 
 use super::exec::{VdbeEnv, VdbeExec};
 use super::mem::{
-    MEM_BLOB, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, MEM_SUBTYPE, MEM_ZERO,
+    MEM_BLOB, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, MEM_SUBTYPE, MEM_ZERO, Mem,
 };
 use super::{P4, VdbeOp};
 use crate::error::{Error, Result};
@@ -24,6 +29,7 @@ use crate::sql::ast;
 use crate::sql::token::Param;
 use crate::value::{Collation, Value, cmp_values_coll};
 use crate::vm::codegen::func::{SQLITE_FUNC_NEEDCOLL, SQLITE_RESULT_SUBTYPE};
+use crate::vm::codegen::vtab::VtabCtx;
 use crate::vm::opcodes::OP_CollSeq;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -106,6 +112,44 @@ impl VdbeExec<'_> {
                 out.flags &= !MEM_SUBTYPE;
                 return Ok(());
             }
+        }
+        // A function overloaded by a virtual table (xFindFunction): its
+        // xSFunc, with the connection the module reads through.
+        if let Some(f) = &def.vtab_func {
+            let args: Vec<Mem> = self.a_mem[p2..p2 + argc].to_vec();
+            let mut out = Mem::null();
+            let mut ctx = VtabCtx {
+                env,
+                db_names: &self.p.vtab_db_names,
+                on_conflict: 0,
+                nochange: false,
+                db_flags: self.p.vtab_db_flags,
+            };
+            (f.0)(&mut ctx, &args, &mut out)?;
+            self.a_mem[op.p3 as usize] = out;
+            return Ok(());
+        }
+        // The placeholder of sqlite3_overload_function (sqlite3InvalidFunction).
+        if crate::vm::codegen::func::is_overload_placeholder(def) {
+            return Err(Error::Error(alloc::format!(
+                "unable to use function {} in the requested context",
+                def.name
+            )));
+        }
+        // The fts5 SQL functions (fts5_main.c).
+        #[cfg(feature = "fts5")]
+        if let Some(f) = crate::vtab::vm_fts5::table::scalar_function(&def.name) {
+            let mut r = Mem::null();
+            f(&self.a_mem[p2..p2 + argc], &mut r)?;
+            self.a_mem[op.p3 as usize] = r;
+            return Ok(());
+        }
+        // The geopoly SQL functions (geopoly.c).
+        if let Some(f) = crate::vtab::vm_geopoly::scalar_function(&def.name) {
+            let mut r = Mem::null();
+            f(&self.a_mem[p2..p2 + argc], &mut r)?;
+            self.a_mem[op.p3 as usize] = r;
+            return Ok(());
         }
         // likeFunc (func.c) over two text operands: match the register bytes
         // directly (what the evaluator's `like` does after its conversions).

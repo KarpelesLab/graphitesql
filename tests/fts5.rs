@@ -741,8 +741,12 @@ fn match_against_null_pattern_is_null() {
     c.execute("CREATE VIRTUAL TABLE t USING fts5(body)")
         .unwrap();
     c.execute("INSERT INTO t VALUES ('hello')").unwrap();
-    // A NULL query matches nothing (NULL is not true in a WHERE clause).
-    assert!(rows(&c, "SELECT rowid FROM t WHERE t MATCH NULL").is_empty());
+    // sqlite3 parses a NULL query as the empty expression, a syntax error
+    // (the VM's FTS5); the legacy engine matches nothing.
+    match c.query("SELECT rowid FROM t WHERE t MATCH NULL") {
+        Ok(r) => assert!(r.rows.is_empty()),
+        Err(e) => assert_eq!(e.to_string(), "error: fts5: syntax error near \"\""),
+    }
 }
 
 #[test]

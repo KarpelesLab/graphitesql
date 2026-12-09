@@ -1295,6 +1295,18 @@ fn expr_code_function(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
     } else {
         0
     };
+    // Possibly overload the function if the first argument is a virtual
+    // table column (for the infix LIKE / GLOB / REGEXP / MATCH, the second
+    // argument: the left operand of `A glob B`, which is `glob(B,A)`).
+    let def = match &e.x_list {
+        Some(list) if n_farg >= 2 && e.has(EP_InfixFunc) => {
+            super::vtab::sqlite3_vtab_overload_function(def, n_farg, &list.a[1].p_expr)
+        }
+        Some(list) if n_farg > 0 => {
+            super::vtab::sqlite3_vtab_overload_function(def, n_farg, &list.a[0].p_expr)
+        }
+        _ => def,
+    };
     if def.func_flags & SQLITE_FUNC_NEEDCOLL != 0 {
         let coll = p_coll.unwrap_or_else(CollSeq::binary);
         p.v.add_op4(OP_CollSeq, 0, 0, 0, P4::CollSeq(coll));

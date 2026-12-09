@@ -1341,6 +1341,9 @@ impl super::eval::Subqueries for DmlFuncHost<'_> {
     fn call_udf(&self, name: &str, args: &[Value]) -> Option<Result<Value>> {
         self.functions.get(name).map(|f| f(args))
     }
+    fn vm_autocommit(&self) -> bool {
+        self.autocommit
+    }
     fn table_lock(&self, table: &str, write: bool) -> Result<()> {
         match self.shared_cache {
             Some(m) => m.lock_table(table, write, self.read_uncommitted, self.autocommit),

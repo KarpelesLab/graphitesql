@@ -202,6 +202,10 @@ pub struct FuncDef {
     pub x_finalize: bool,
     /// `xValue != 0`: usable as a window function.
     pub x_value: bool,
+    /// The `xSFunc` / `pUserData` that a virtual table's `xFindFunction`
+    /// substituted (`sqlite3VtabOverloadFunction`: this definition is then
+    /// an `SQLITE_FUNC_EPHEM` copy of the built-in one); `None` otherwise.
+    pub vtab_func: Option<crate::vm::codegen::vtab::VtabFuncRef>,
 }
 
 /// A table column (`struct Column`).

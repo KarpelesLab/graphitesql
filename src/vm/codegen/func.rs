@@ -106,6 +106,9 @@ enum K {
     /// `xFinalize` + `xValue` + `xInverse`: an aggregate usable as a window
     /// function.
     WAgg,
+    /// `xFinalize` without `xValue`: an aggregate that is not a window
+    /// function.
+    Agg,
 }
 
 /// One built-in table entry: name, `nArg`, `funcFlags`, `pUserData`, kind.
@@ -378,7 +381,54 @@ static APP_FUNCS: &[Entry] = &[
     ("sha1", 1, app(true, true), 0, Scalar),
     ("sha3", 1, app(true, true), 0, Scalar),
     ("sha3", 2, app(true, true), 0, Scalar),
+    ("fts5", 1, app(false, false), 0, Scalar),
+    ("fts5_insttoken", 1, app(false, true) | SQLITE_RESULT_SUBTYPE, 0, Scalar),
+    ("fts5_locale", 2, app(false, true) | SQLITE_RESULT_SUBTYPE | SQLITE_SUBTYPE, 0, Scalar),
+    ("fts5_source_id", 0, app(true, true), 0, Scalar),
+    // geopoly.c sqlite3_geopoly_init(): SQLITE_UTF8|SQLITE_DETERMINISTIC|
+    // SQLITE_INNOCUOUS, but geopoly_debug, SQLITE_UTF8|SQLITE_DIRECTONLY.
+    ("geopoly_area", 1, app(true, true), 0, Scalar),
+    ("geopoly_blob", 1, app(true, true), 0, Scalar),
+    ("geopoly_json", 1, app(true, true), 0, Scalar),
+    ("geopoly_svg", -1, app(true, true), 0, Scalar),
+    ("geopoly_within", 2, app(true, true), 0, Scalar),
+    ("geopoly_contains_point", 3, app(true, true), 0, Scalar),
+    ("geopoly_overlap", 2, app(true, true), 0, Scalar),
+    ("geopoly_debug", 1, app(false, false) | SQLITE_FUNC_DIRECT, 0, Scalar),
+    ("geopoly_bbox", 1, app(true, true), 0, Scalar),
+    ("geopoly_xform", 7, app(true, true), 0, Scalar),
+    ("geopoly_regular", 4, app(true, true), 0, Scalar),
+    ("geopoly_ccw", 1, app(true, true), 0, Scalar),
+    ("geopoly_group_bbox", 1, app(true, true), 0, Agg),
 ];
+
+/// The placeholders of `sqlite3_overload_function(db, zName, nArg)` (main.c):
+/// application functions with only `SQLITE_UTF8` (hence
+/// `SQLITE_FUNC_UNSAFE`) whose `xSFunc`, `sqlite3InvalidFunction`, fails
+/// with "unable to use function NAME in the requested context" — they exist
+/// so that a call resolves and a virtual table's `xFindFunction` can
+/// overload it (`sqlite3_vtab_overload_function`). `sqlite3_overload_function`
+/// registers a placeholder only when no function of that name accepts
+/// `nArg` arguments: an entry must not shadow one of `APP_FUNCS` or
+/// `BUILTINS`. (FTS5 registers `bm25`, `highlight`, `snippet` and
+/// `fts5_get_locale` here, with `nArg` -1.)
+#[rustfmt::skip]
+static OVERLOAD_FUNCS: &[Entry] = &[
+    ("bm25", -1, app(false, false), 0, Scalar),
+    ("fts5_get_locale", -1, app(false, false), 0, Scalar),
+    ("highlight", -1, app(false, false), 0, Scalar),
+    ("match", 2, app(false, false), 0, Scalar),
+    ("snippet", -1, app(false, false), 0, Scalar),
+];
+
+/// Whether `def` is a placeholder of `sqlite3_overload_function` that no
+/// virtual table overloaded: calling it is an error.
+pub fn is_overload_placeholder(def: &FuncDef) -> bool {
+    def.vtab_func.is_none()
+        && OVERLOAD_FUNCS
+            .iter()
+            .any(|e| e.1 == def.n_arg && e.0.eq_ignore_ascii_case(&def.name))
+}
 
 /// `matchQuality`: how well `(n_arg_def, flags)` matches a call with `n_arg`
 /// arguments (`-2` = any, existence check). 0 = no match.
@@ -420,9 +470,12 @@ fn best_in(table: &'static [Entry], z_name: &str, n_arg: i32) -> Option<&'static
 /// `sqlite3FindFunction(db, zName, nArg, SQLITE_UTF8, 0)`: the function
 /// definition that best matches a call of `z_name` with `n_arg` arguments
 /// (`-2`: any definition of that name), or `None`. Application functions
-/// (`APP_FUNCS`) are searched before the built-ins.
+/// (`APP_FUNCS`, then the `OVERLOAD_FUNCS` placeholders) are searched
+/// before the built-ins.
 pub fn sqlite3_find_function(z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
-    let e = best_in(APP_FUNCS, z_name, n_arg).or_else(|| best_in(BUILTINS, z_name, n_arg))?;
+    let e = best_in(APP_FUNCS, z_name, n_arg)
+        .or_else(|| best_in(OVERLOAD_FUNCS, z_name, n_arg))
+        .or_else(|| best_in(BUILTINS, z_name, n_arg))?;
     Some(Rc::new(FuncDef {
         name: e.0.to_string(),
         n_arg: e.1,
@@ -430,10 +483,16 @@ pub fn sqlite3_find_function(z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
         i_arg: e.3,
         x_finalize: e.4 != Scalar,
         x_value: e.4 == WAgg,
+        vtab_func: None,
     }))
 }
 
 /// Every built-in name (for diagnostics and tests).
 pub fn builtin_names() -> Vec<&'static str> {
-    BUILTINS.iter().chain(APP_FUNCS).map(|e| e.0).collect()
+    BUILTINS
+        .iter()
+        .chain(APP_FUNCS)
+        .chain(OVERLOAD_FUNCS)
+        .map(|e| e.0)
+        .collect()
 }

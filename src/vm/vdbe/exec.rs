@@ -546,6 +546,9 @@ impl<'v> VdbeExec<'v> {
                 if self.rc == 0 {
                     self.rc = e.code();
                 }
+                if self.vtab_began() {
+                    self.vtab_abort(env);
+                }
                 Err(e)
             }
         }

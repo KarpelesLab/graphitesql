@@ -197,6 +197,15 @@ pub trait Subqueries {
     ) -> Option<Result<Vec<Vec<Value>>>> {
         None
     }
+    /// `db->autoCommit` for the VM's virtual tables: whether the end of the
+    /// running statement commits (`xSync` / `xCommit` at `OP_Halt`).
+    fn vm_autocommit(&self) -> bool {
+        true
+    }
+    /// `db->nSavepoint` (the open SAVEPOINTs) for the VM's virtual tables.
+    fn vm_savepoint_depth(&self) -> i32 {
+        0
+    }
 }
 
 /// A column's type affinity (SQLite, `datatype3.html` §3).

@@ -10,6 +10,9 @@
 //! by step so the shadow tables written here are identical to SQLite's.
 //! The shadow-table statements of the C code (`pWriteNode`, `pReadRowid`,
 //! …) are the equivalent b-tree reads and writes (see `vm_shadow`).
+//!
+//! The `pub(super)` items are shared with the geopoly port (`vm_geopoly`),
+//! an R-Tree of two dimensions whose `_shape` is an auxiliary column.
 
 use super::vm_shadow::{self as sh, corrupt_vtab, quote_w};
 use crate::error::{Error, Result};
@@ -27,7 +30,7 @@ use alloc::vec::Vec;
 use core::cell::Cell as StdCell;
 
 const RTREE_MAX_DIMENSIONS: usize = 5;
-const RTREE_MAX_AUX_COLUMN: usize = 100;
+pub(super) const RTREE_MAX_AUX_COLUMN: usize = 100;
 const RTREE_MAXCELLS: usize = 51;
 const RTREE_MAX_DEPTH: i32 = 40;
 const RTREE_DEFAULT_ROWEST: i64 = 1_048_576;
@@ -35,9 +38,9 @@ const RTREE_DEFAULT_ROWEST: i64 = 1_048_576;
 const RTREE_MIN_ROWEST: i64 = 100;
 
 const RTREE_EQ: u8 = 0x41;
-const RTREE_LE: u8 = 0x42;
+pub(super) const RTREE_LE: u8 = 0x42;
 const RTREE_LT: u8 = 0x43;
-const RTREE_GE: u8 = 0x44;
+pub(super) const RTREE_GE: u8 = 0x44;
 const RTREE_GT: u8 = 0x45;
 const RTREE_MATCH: u8 = 0x46;
 const RTREE_TRUE: u8 = 0x3f;
@@ -50,36 +53,36 @@ const FULLY_WITHIN: u8 = 2;
 /// `sqlite3_value_type` codes.
 const SQLITE_INTEGER: i32 = 1;
 const SQLITE_FLOAT: i32 = 2;
-const SQLITE_NULL: i32 = 5;
+pub(super) const SQLITE_NULL: i32 = 5;
 
 /// What does not change for a connected table (`Rtree`'s settings).
 #[derive(Debug, Clone)]
-struct RtreeInfo {
+pub(super) struct RtreeInfo {
     /// `zName`.
-    z_name: String,
+    pub(super) z_name: String,
     /// The database of the table.
-    i_db: i32,
+    pub(super) i_db: i32,
     /// `eCoordType == RTREE_COORD_INT32`.
-    e_int: bool,
+    pub(super) e_int: bool,
     /// `nDim`.
-    n_dim: usize,
+    pub(super) n_dim: usize,
     /// `nDim2`.
-    n_dim2: usize,
+    pub(super) n_dim2: usize,
     /// `nAux`.
-    n_aux: usize,
+    pub(super) n_aux: usize,
     /// `nBytesPerCell`.
-    n_bytes_per_cell: usize,
+    pub(super) n_bytes_per_cell: usize,
     /// The declared column names (`sqlite3_column_name` of `SELECT *`).
-    col_names: Vec<String>,
+    pub(super) col_names: Vec<String>,
 }
 
 /// The shadow tables of the table as of a schema cookie: their roots and
 /// `iNodeSize`.
 #[derive(Debug, Clone, Copy)]
-struct Shadow {
+pub(super) struct Shadow {
     cookie: u32,
     node: u32,
-    rowid: u32,
+    pub(super) rowid: u32,
     parent: u32,
     node_size: usize,
 }
@@ -87,14 +90,14 @@ struct Shadow {
 /// `Rtree`: a connected R-Tree.
 #[derive(Debug)]
 pub(crate) struct Rtree {
-    info: Rc<RtreeInfo>,
+    pub(super) info: Rc<RtreeInfo>,
     /// `nRowEst`.
-    n_row_est: i64,
-    cache: Rc<StdCell<Option<Shadow>>>,
+    pub(super) n_row_est: i64,
+    pub(super) cache: Rc<StdCell<Option<Shadow>>>,
     /// Rows the shadow-table statements of the last `xCreate` / `xUpdate`
     /// changed: `rtree.c` runs them as statements, which count in
     /// `sqlite3_total_changes()`.
-    shadow_changes: StdCell<i64>,
+    pub(super) shadow_changes: StdCell<i64>,
 }
 
 /// The module definitions.
@@ -193,7 +196,7 @@ pub(crate) fn rtree_connect(a: &VtabArgs<'_>) -> Result<VtabConnect> {
 
 /// The shadow tables of `info` in `src` (cached by schema cookie);
 /// `getNodeSize` for a connected table.
-fn shadow_of(
+pub(super) fn shadow_of(
     info: &RtreeInfo,
     cache: &StdCell<Option<Shadow>>,
     src: &dyn PageSource,
@@ -241,7 +244,7 @@ fn shadow_of(
 // Node and cell helpers
 // ---------------------------------------------------------------------
 
-fn read_int16(p: &[u8]) -> i32 {
+pub(super) fn read_int16(p: &[u8]) -> i32 {
     i32::from(u16::from_be_bytes([p[0], p[1]]))
 }
 fn write_int16(p: &mut [u8], i: i32) {
@@ -259,9 +262,9 @@ fn ncell(data: &[u8]) -> usize {
 
 /// `RtreeCell`: the rowid and the raw (f32 or i32) coordinates.
 #[derive(Debug, Clone, Copy, Default)]
-struct RCell {
-    i_rowid: i64,
-    a_coord: [u32; RTREE_MAX_DIMENSIONS * 2],
+pub(super) struct RCell {
+    pub(super) i_rowid: i64,
+    pub(super) a_coord: [u32; RTREE_MAX_DIMENSIONS * 2],
 }
 
 impl RtreeInfo {
@@ -288,7 +291,7 @@ impl RtreeInfo {
         }
         c
     }
-    fn get_rowid(&self, data: &[u8], i_cell: usize) -> i64 {
+    pub(super) fn get_rowid(&self, data: &[u8], i_cell: usize) -> i64 {
         read_int64(&data[4 + self.n_bytes_per_cell * i_cell..])
     }
     fn overwrite_cell(&self, data: &mut [u8], c: &RCell, i_cell: usize) {
@@ -411,7 +414,7 @@ fn numeric_type(m: &mut Mem) -> i32 {
 }
 
 /// `sqlite3_value_nochange`.
-fn value_nochange(m: &Mem) -> bool {
+pub(super) fn value_nochange(m: &Mem) -> bool {
     m.flags & (MEM_NULL | MEM_ZERO) == (MEM_NULL | MEM_ZERO)
 }
 
@@ -498,10 +501,10 @@ struct Node {
 
 /// The `Rtree` state while one `xUpdate` runs: the node cache over the
 /// shadow tables of `wp`.
-struct Tree<'a> {
+pub(super) struct Tree<'a> {
     info: &'a RtreeInfo,
-    sh: Shadow,
-    wp: &'a mut WritePager,
+    pub(super) sh: Shadow,
+    pub(super) wp: &'a mut WritePager,
     nodes: Vec<Option<Node>>,
     /// `aHash`.
     hash: BTreeMap<i64, usize>,
@@ -538,7 +541,7 @@ impl Tree<'_> {
     // -- the shadow-table statements --
 
     /// `pReadRowid`.
-    fn read_rowid(&self, i_rowid: i64) -> Result<Option<i64>> {
+    pub(super) fn read_rowid(&self, i_rowid: i64) -> Result<Option<i64>> {
         Ok(
             sh::read_row(&*self.wp, self.sh.rowid, i_rowid)?.map(|c| match c.get(1) {
                 Some(Value::Integer(i)) => *i,
@@ -578,7 +581,7 @@ impl Tree<'_> {
     }
     /// `rowidWrite` (`pWriteRowid`, the upsert form with auxiliary
     /// columns). `None` binds NULL.
-    fn rowid_write(&mut self, i_rowid: Option<i64>, i_node: Option<i64>) -> Result<i64> {
+    pub(super) fn rowid_write(&mut self, i_rowid: Option<i64>, i_node: Option<i64>) -> Result<i64> {
         let nodeno = i_node.map_or(Value::Null, Value::Integer);
         if self.info.n_aux == 0 {
             return self.insert(self.sh.rowid, i_rowid, &[Value::Null, nodeno]);
@@ -703,7 +706,7 @@ impl Tree<'_> {
     }
 
     /// `nodeRelease`.
-    fn node_release(&mut self, p: Option<usize>) -> Result<()> {
+    pub(super) fn node_release(&mut self, p: Option<usize>) -> Result<()> {
         let Some(i) = p else {
             return Ok(());
         };
@@ -788,7 +791,7 @@ impl Tree<'_> {
     // -- insertion --
 
     /// `ChooseLeaf`.
-    fn choose_leaf(&mut self, p_cell: &RCell, i_height: i32) -> Result<usize> {
+    pub(super) fn choose_leaf(&mut self, p_cell: &RCell, i_height: i32) -> Result<usize> {
         let info = self.info;
         let mut node = self.node_acquire(1, None)?;
         let mut ii = 0;
@@ -889,7 +892,7 @@ impl Tree<'_> {
     }
 
     /// `rtreeInsertCell`.
-    fn insert_cell(&mut self, node: usize, p_cell: &RCell, i_height: i32) -> Result<()> {
+    pub(super) fn insert_cell(&mut self, node: usize, p_cell: &RCell, i_height: i32) -> Result<()> {
         if i_height > 0 {
             self.reparent_child(node, p_cell.i_rowid)?;
         }
@@ -1208,7 +1211,7 @@ impl Tree<'_> {
     }
 
     /// `rtreeDeleteRowid`.
-    fn delete_rowid(&mut self, i_delete: i64) -> Result<()> {
+    pub(super) fn delete_rowid(&mut self, i_delete: i64) -> Result<()> {
         let root = self.node_acquire(1, None)?;
         let r = self.delete_rowid_body(root, i_delete);
         // Free the removed nodes (pDeleted) whatever happened.
@@ -1261,8 +1264,49 @@ impl Rtree {
         shadow_of(&self.info, &self.cache, src)
     }
 
+    /// Run the body `f` of an `xUpdate` (`rtreeUpdate`, `geopolyUpdate`)
+    /// over the node cache of the table's shadow tables; the rowid of the
+    /// last shadow-table INSERT becomes `db->lastRowid`.
+    pub(super) fn with_tree<R>(
+        &self,
+        ctx: &mut VtabCtx<'_, '_>,
+        f: impl FnOnce(&mut Tree<'_>) -> Result<R>,
+    ) -> Result<R> {
+        let src = ctx.src(self.info.i_db).ok_or_else(corrupt_vtab)?;
+        let shadow = self.shadow(src)?;
+        let wp = ctx.writer(self.info.i_db)?;
+        let mut t = Tree {
+            info: &self.info,
+            sh: shadow,
+            wp,
+            nodes: Vec::new(),
+            hash: BTreeMap::new(),
+            deleted: Vec::new(),
+            i_depth: -1,
+            last_rowid: None,
+            n_changes: 0,
+        };
+        let r = f(&mut t);
+        let last = t.last_rowid;
+        self.shadow_changes.set(t.n_changes);
+        drop(t);
+        if let Some(l) = last {
+            ctx.env.last_insert_rowid.set(l);
+        }
+        r
+    }
+
+    /// A cursor of the table (`rtreeOpen`), as its concrete type.
+    pub(super) fn cursor(&self) -> RtreeCursor {
+        RtreeCursor {
+            info: self.info.clone(),
+            cache: self.cache.clone(),
+            ..RtreeCursor::default()
+        }
+    }
+
     /// `rtreeConstraintError`.
-    fn constraint_error(&self, i_col: usize) -> Error {
+    pub(super) fn constraint_error(&self, i_col: usize) -> Error {
         let name = |i: usize| self.info.col_names.get(i).cloned().unwrap_or_default();
         if i_col == 0 {
             Error::Constraint(alloc::format!(
@@ -1417,11 +1461,7 @@ impl VtabModule for Rtree {
     }
 
     fn open(&self) -> Result<Box<dyn VtabCursor>> {
-        Ok(Box::new(RtreeCursor {
-            info: self.info.clone(),
-            cache: self.cache.clone(),
-            ..RtreeCursor::default()
-        }))
+        Ok(Box::new(self.cursor()))
     }
 
     /// The `xCreate` half of `rtreeInit`: `getNodeSize` and the shadow
@@ -1476,28 +1516,7 @@ impl VtabModule for Rtree {
     /// `rtreeUpdate`.
     fn update(&self, ctx: &mut VtabCtx<'_, '_>, argv: &mut [Mem]) -> Result<i64> {
         let on_conflict = ctx.on_conflict;
-        let src = ctx.src(self.info.i_db).ok_or_else(corrupt_vtab)?;
-        let shadow = self.shadow(src)?;
-        let wp = ctx.writer(self.info.i_db)?;
-        let mut t = Tree {
-            info: &self.info,
-            sh: shadow,
-            wp,
-            nodes: Vec::new(),
-            hash: BTreeMap::new(),
-            deleted: Vec::new(),
-            i_depth: -1,
-            last_rowid: None,
-            n_changes: 0,
-        };
-        let r = self.update_tree(&mut t, on_conflict, argv);
-        let last = t.last_rowid;
-        self.shadow_changes.set(t.n_changes);
-        drop(t);
-        if let Some(l) = last {
-            ctx.env.last_insert_rowid.set(l);
-        }
-        r
+        self.with_tree(ctx, |t| self.update_tree(t, on_conflict, argv))
     }
 
     fn take_shadow_changes(&self) -> i64 {
@@ -1601,10 +1620,10 @@ enum Pt {
 
 /// `RtreeConstraint`.
 #[derive(Debug, Clone, Copy, Default)]
-struct Constraint {
-    op: u8,
-    i_coord: i32,
-    r_value: f64,
+pub(super) struct Constraint {
+    pub(super) op: u8,
+    pub(super) i_coord: i32,
+    pub(super) r_value: f64,
 }
 
 /// `rtreeSearchPointCompare`.
@@ -1626,15 +1645,15 @@ fn sp_compare(a: &SearchPoint, b: &SearchPoint) -> i32 {
 
 /// `RtreeCursor`.
 #[derive(Default)]
-struct RtreeCursor {
-    info: Rc<RtreeInfo>,
-    cache: Rc<StdCell<Option<Shadow>>>,
-    sh: Option<Shadow>,
-    at_eof: bool,
+pub(super) struct RtreeCursor {
+    pub(super) info: Rc<RtreeInfo>,
+    pub(super) cache: Rc<StdCell<Option<Shadow>>>,
+    pub(super) sh: Option<Shadow>,
+    pub(super) at_eof: bool,
     b_point: bool,
     s_point: SearchPoint,
     a_point: Vec<SearchPoint>,
-    constraints: Vec<Constraint>,
+    pub(super) constraints: Vec<Constraint>,
     /// The nodes read by this scan.
     nodes: BTreeMap<i64, Rc<Vec<u8>>>,
 }
@@ -1736,7 +1755,7 @@ impl RtreeCursor {
             None
         }
     }
-    fn node(&mut self, src: &dyn PageSource, id: i64) -> Result<Rc<Vec<u8>>> {
+    pub(super) fn node(&mut self, src: &dyn PageSource, id: i64) -> Result<Rc<Vec<u8>>> {
         if let Some(n) = self.nodes.get(&id) {
             return Ok(n.clone());
         }
@@ -1881,7 +1900,7 @@ impl RtreeCursor {
         Ok(())
     }
     /// `resetCursor`.
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.at_eof = false;
         self.b_point = false;
         self.s_point = SearchPoint::default();
@@ -1889,8 +1908,57 @@ impl RtreeCursor {
         self.constraints.clear();
         self.nodes.clear();
     }
+    /// The `idxNum==1` case of `rtreeFilter` (and `geopolyFilter`): the
+    /// lookup of the rowid `argv[0]` (`rtreeRowidEqValue` + `findLeafNode`).
+    pub(super) fn filter_rowid(
+        &mut self,
+        src: &dyn PageSource,
+        s: Shadow,
+        argv: &mut [Mem],
+    ) -> Result<()> {
+        let info = self.info.clone();
+        let mut leaf = None;
+        if let Some(a) = argv.first_mut() {
+            let e_type = numeric_type(a);
+            let i_rowid = a.int_value();
+            let eq = e_type == SQLITE_INTEGER
+                || (e_type == SQLITE_FLOAT && int_float_compare(i_rowid, a.real_value()) == 0);
+            if eq && let Some(cols) = sh::read_row(src, s.rowid, i_rowid)? {
+                let i_node = match cols.get(1) {
+                    Some(Value::Integer(i)) => *i,
+                    _ => 0,
+                };
+                let node = self.node(src, i_node)?;
+                leaf = Some((i_node, node, i_rowid));
+            }
+        }
+        if let Some((i_node, node, i_rowid)) = leaf {
+            let p = self.search_point_new(0.0, 0);
+            let i_cell = (0..ncell(&node))
+                .find(|&ii| info.get_rowid(&node, ii) == i_rowid)
+                .ok_or_else(corrupt_vtab)?;
+            let sp = self.pt(p);
+            sp.id = i_node;
+            sp.e_within = PARTLY_WITHIN;
+            sp.i_cell = i_cell as u8;
+        } else {
+            self.at_eof = true;
+        }
+        Ok(())
+    }
+    /// The end of `rtreeFilter` / `geopolyFilter`: push the root
+    /// (`rtreeSearchPointNew` at level `iDepth+1`) and step to the first
+    /// leaf cell that satisfies the constraints.
+    pub(super) fn start_scan(&mut self, src: &dyn PageSource, i_depth: i32) -> Result<()> {
+        let p = self.search_point_new(0.0, (i_depth + 1) as u8);
+        let sp = self.pt(p);
+        sp.id = 1;
+        sp.i_cell = 0;
+        sp.e_within = PARTLY_WITHIN;
+        self.step_to_leaf(src)
+    }
     /// The node and cell of the current row.
-    fn current(&mut self, src: &dyn PageSource) -> Result<Option<(Rc<Vec<u8>>, usize)>> {
+    pub(super) fn current(&mut self, src: &dyn PageSource) -> Result<Option<(Rc<Vec<u8>>, usize)>> {
         let Some(p) = self.first() else {
             return Ok(None);
         };
@@ -1921,34 +1989,7 @@ impl VtabCursor for RtreeCursor {
         let s = shadow_of(&info, &self.cache, src)?;
         self.sh = Some(s);
         if idx_num == 1 {
-            let mut leaf = None;
-            if let Some(a) = argv.first_mut() {
-                let e_type = numeric_type(a);
-                let i_rowid = a.int_value();
-                let eq = e_type == SQLITE_INTEGER
-                    || (e_type == SQLITE_FLOAT && int_float_compare(i_rowid, a.real_value()) == 0);
-                if eq && let Some(cols) = sh::read_row(src, s.rowid, i_rowid)? {
-                    let i_node = match cols.get(1) {
-                        Some(Value::Integer(i)) => *i,
-                        _ => 0,
-                    };
-                    let node = self.node(src, i_node)?;
-                    leaf = Some((i_node, node, i_rowid));
-                }
-            }
-            if let Some((i_node, node, i_rowid)) = leaf {
-                let p = self.search_point_new(0.0, 0);
-                let i_cell = (0..ncell(&node))
-                    .find(|&ii| info.get_rowid(&node, ii) == i_rowid)
-                    .ok_or_else(corrupt_vtab)?;
-                let sp = self.pt(p);
-                sp.id = i_node;
-                sp.e_within = PARTLY_WITHIN;
-                sp.i_cell = i_cell as u8;
-            } else {
-                self.at_eof = true;
-            }
-            return Ok(());
+            return self.filter_rowid(src, s, argv);
         }
         let root = self.node(src, 1)?;
         let i_depth = read_int16(&root);
@@ -1996,12 +2037,7 @@ impl VtabCursor for RtreeCursor {
                 self.constraints.push(p);
             }
         }
-        let p = self.search_point_new(0.0, (i_depth + 1) as u8);
-        let sp = self.pt(p);
-        sp.id = 1;
-        sp.i_cell = 0;
-        sp.e_within = PARTLY_WITHIN;
-        self.step_to_leaf(src)
+        self.start_scan(src, i_depth)
     }
 
     /// `rtreeNext`.

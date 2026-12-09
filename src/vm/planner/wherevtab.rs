@@ -52,6 +52,9 @@ fn is_auxiliary_vtab_operator(e: &Expr) -> (i32, u8, Option<Expr>, Option<Expr>)
         if l.a.len() != 2 {
             return (0, 0, None, None);
         }
+        // Built-in operators MATCH, GLOB, LIKE and REGEXP attach to a
+        // virtual table on their second argument (the left-hand operand of
+        // the infix form): `vtab_column MATCH expression`.
         let col = &l.a[1].p_expr;
         if expr_is_vtab(col) {
             let i = expr_is_like_operator(e);
@@ -59,7 +62,25 @@ fn is_auxiliary_vtab_operator(e: &Expr) -> (i32, u8, Option<Expr>, Option<Expr>)
                 return (1, i, Some(col.clone()), Some(l.a[0].p_expr.clone()));
             }
         }
-        // xFindFunction overloads: no built-in module has one.
+        // The first argument of an overloaded function for which
+        // xFindFunction returns at least SQLITE_INDEX_CONSTRAINT_FUNCTION:
+        // `OVERLOADED(vtab_column, expression)`. xFindFunction sees the
+        // name as written (any case).
+        let col = &l.a[0].p_expr;
+        if expr_is_vtab(col)
+            && let Some(vt) = col.y_tab.as_ref().and_then(|t| t.vtab.as_ref())
+            && let Some(f) = vt
+                .module
+                .find_function(2, e.u_token.as_deref().unwrap_or(""))
+            && f.rc >= i32::from(SQLITE_INDEX_CONSTRAINT_FUNCTION)
+        {
+            return (
+                1,
+                f.rc as u8,
+                Some(col.clone()),
+                Some(l.a[1].p_expr.clone()),
+            );
+        }
         return (0, 0, None, None);
     }
     if e.op >= TK_EQ {

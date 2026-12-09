@@ -107,21 +107,19 @@ impl GeoPoly {
     /// `Σ (x_i − x_{i+1})·(y_i + y_{i+1})·0.5`. Positive for CCW, negative for
     /// CW winding.
     ///
-    /// Precision detail: in C, `float − float` and `float + float` stay `float`
-    /// (the usual arithmetic conversions do not widen to `double`), and only the
-    /// `* 0.5` promotes the `float` product to `double`. Reproduce that exactly —
-    /// compute each `(x0−x1)`, `(y0+y1)` and their product in f32, then widen for
-    /// the `* 0.5` and the accumulation — otherwise the last few digits diverge.
+    /// SQLite 3.55 widens each coordinate to `double` before the subtraction
+    /// and the addition (`(double)GeoX(p,ii) - GeoX(p,ii+1)`), so the whole
+    /// sum is computed in f64.
     pub(crate) fn area(&self) -> f64 {
         let n = self.n_vertex();
         let mut area = 0.0f64;
+        let x = |i: usize| f64::from(self.x(i));
+        let y = |i: usize| f64::from(self.y(i));
         for i in 0..n - 1 {
-            let term = (self.x(i) - self.x(i + 1)) * (self.y(i) + self.y(i + 1));
-            area += term as f64 * 0.5;
+            area += (x(i) - x(i + 1)) * (y(i) + y(i + 1)) * 0.5;
         }
         // Final segment: last vertex back to the first.
-        let term = (self.x(n - 1) - self.x(0)) * (self.y(n - 1) + self.y(0));
-        area += term as f64 * 0.5;
+        area += (x(n - 1) - x(0)) * (y(n - 1) + y(0)) * 0.5;
         area
     }
 

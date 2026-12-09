@@ -26,6 +26,7 @@
 //! | [`src_item_vtab`] | the eponymous branch of `sqlite3LocateTable` for a FROM term |
 //! | [`sqlite3_where_tab_func_args`] | `sqlite3WhereTabFuncArgs` (whereexpr.c) |
 //! | [`sqlite3_where_add_limit`] | `sqlite3WhereAddLimit` (whereexpr.c) |
+//! | [`sqlite3_vtab_overload_function`] | `sqlite3VtabOverloadFunction` (vtab.c) |
 
 use super::Parse;
 use super::tree::*;
@@ -238,17 +239,78 @@ impl VtabCtx<'_, '_> {
     }
 }
 
+/// The implementation of an overloaded function (`xSFunc` + `pUserData` of
+/// `xFindFunction`): called by `OP_Function` with the connection (the
+/// databases the module reads), the arguments and the result register.
+pub type VtabFuncImpl = Rc<dyn Fn(&mut VtabCtx<'_, '_>, &[Mem], &mut Mem) -> Result<()>>;
+
 /// The result of `xFindFunction`: the function that replaces the
 /// built-in one for this virtual table, and the return code (1, or
 /// `SQLITE_INDEX_CONSTRAINT_FUNCTION`+ so that `xBestIndex` sees the call
 /// as a constraint).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VtabFunction {
-    /// The overloading implementation: the function's arguments and its
-    /// result register.
-    pub x_func: fn(&[Mem], &mut Mem) -> Result<()>,
+    /// The overloading implementation.
+    pub x_func: VtabFuncImpl,
     /// The return value of `xFindFunction`.
     pub rc: i32,
+}
+
+impl core::fmt::Debug for VtabFunction {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VtabFunction")
+            .field("rc", &self.rc)
+            .finish()
+    }
+}
+
+/// The overloading implementation attached to a `FuncDef`
+/// ([`crate::vm::schema::FuncDef::vtab_func`]): compared by identity, as C
+/// compares `xSFunc` pointers.
+#[derive(Clone)]
+pub struct VtabFuncRef(pub VtabFuncImpl);
+
+impl core::fmt::Debug for VtabFuncRef {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("VtabFuncRef(..)")
+    }
+}
+
+impl PartialEq for VtabFuncRef {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::addr_eq(Rc::as_ptr(&self.0), Rc::as_ptr(&other.0))
+    }
+}
+
+/// `sqlite3VtabOverloadFunction` (vtab.c): when `e` (the argument that
+/// controls overloading: the first, or the second of an infix
+/// `LIKE`/`GLOB`/`REGEXP`/`MATCH`) is a column of a virtual table whose
+/// module's `xFindFunction` overloads `def` for `n_arg` arguments, a copy
+/// of `def` (same name and `nArg`) flagged `SQLITE_FUNC_EPHEM` that calls
+/// the module's implementation; otherwise `def` itself.
+pub fn sqlite3_vtab_overload_function(
+    def: Rc<crate::vm::schema::FuncDef>,
+    n_arg: i32,
+    e: &Expr,
+) -> Rc<crate::vm::schema::FuncDef> {
+    if e.op != TK_COLUMN {
+        return def;
+    }
+    let Some(tab) = e.y_tab.as_ref() else {
+        return def;
+    };
+    let Some(vt) = tab.vtab.as_ref() else {
+        return def;
+    };
+    // xFindFunction is called with the (lower-case) name of the definition.
+    let f = match vt.module.find_function(n_arg, &def.name) {
+        Some(f) if f.rc != 0 => f,
+        _ => return def,
+    };
+    let mut new = (*def).clone();
+    new.func_flags |= super::func::SQLITE_FUNC_EPHEM;
+    new.vtab_func = Some(VtabFuncRef(f.x_func));
+    Rc::new(new)
 }
 
 /// One connected virtual table (`sqlite3_vtab` with its `sqlite3_module`).
@@ -330,6 +392,40 @@ pub trait VtabModule: core::fmt::Debug {
     /// module whose constructor reads it (rtree's `rtreeQueryStat1`);
     /// `None` when the statistics do not change it.
     fn with_stat1(&self, _rows: &[crate::vm::schema::Stat1Row]) -> Option<Box<dyn VtabModule>> {
+        None
+    }
+    /// Whether the table is part of the open transaction (`db->aVTrans`).
+    fn in_transaction(&self) -> bool {
+        false
+    }
+    /// `xCommit`.
+    fn commit(&self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
+        Ok(())
+    }
+    /// `xRollback`.
+    fn rollback(&self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
+        Ok(())
+    }
+    /// `xSavepoint`.
+    fn savepoint(&self, _ctx: &mut VtabCtx<'_, '_>, _i_savepoint: i32) -> Result<()> {
+        Ok(())
+    }
+    /// `xRelease`.
+    fn release(&self, _ctx: &mut VtabCtx<'_, '_>, _i_savepoint: i32) -> Result<()> {
+        Ok(())
+    }
+    /// `xRollbackTo`.
+    fn rollback_to(&self, _ctx: &mut VtabCtx<'_, '_>, _i_savepoint: i32) -> Result<()> {
+        Ok(())
+    }
+    /// `sqlite3_vtab_config(SQLITE_VTAB_CONSTRAINT_SUPPORT)` made by this
+    /// instance's constructor (`None`: the module's default).
+    fn constraint_support(&self) -> Option<bool> {
+        None
+    }
+    /// The instance as `Any` (for modules that find each other's tables,
+    /// like fts5vocab).
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
         None
     }
 }
@@ -530,13 +626,14 @@ pub fn sqlite3_vtab_connect(
         args,
         i_db,
     })?;
+    let b_constraint = c.module.constraint_support().unwrap_or(def.b_constraint);
     let mut tab = declare_vtab(z_tab, &c.decl)?;
     tab.i_db = i_db;
     tab.vtab = Some(Rc::new(VTable {
         z_mod_name: String::from(def.name),
         module: c.module,
         b_all_schemas: c.b_all_schemas,
-        b_constraint: def.b_constraint,
+        b_constraint,
         e_vtab_risk: def.e_vtab_risk,
         i_db,
         z_tab_name: String::from(z_tab),
@@ -984,7 +1081,7 @@ pub fn sqlite3_vtab_note_destroy(p: &mut Parse, vt: &Rc<VTable>) {
 }
 
 /// The virtual-table part of `sqlite3VdbeMakeReady`: a program that uses a
-/// virtual table keeps the database names (`db->aDb[].zDbSName`, which the
+/// virtual table (or calls a function a virtual table overloads) keeps the database names (`db->aDb[].zDbSName`, which the
 /// modules resolve schema arguments with) and the tables its `OP_VDestroy`
 /// drops.
 pub fn sqlite3_vtab_finish(p: &mut Parse) {
@@ -1003,7 +1100,8 @@ pub fn sqlite3_vtab_finish(p: &mut Parse) {
                 | OP_VFilter
                 | OP_VUpdate
                 | OP_VNext
-        )
+        ) || (matches!(o.opcode, OP_Function | OP_PureFunc)
+            && matches!(&o.p4, crate::vm::vdbe::P4::FuncCtx(d, _) if d.vtab_func.is_some()))
     });
     if uses_vtab {
         p.v.vtab_db_names = (0..p.n_db()).map(|i| String::from(p.db_name(i))).collect();
@@ -1124,4 +1222,58 @@ pub fn update_virtual_table(
         }
     }
     Ok(())
+}
+
+/// Compile a statement a module runs on its own database (the nested
+/// `sqlite3_prepare_v3` of a module method): the program is compiled
+/// against the current catalog of `src`, which it addresses as `main`.
+pub fn sqlite3_vtab_nested_prepare(
+    src: &dyn crate::pager::PageSource,
+    sql: &str,
+) -> Result<crate::vm::vdbe::Vdbe> {
+    let schema = crate::schema::Schema::read(src)?;
+    let cookie = src.header().schema_cookie;
+    let vs = crate::vm::schema::VmSchema::of(&schema, cookie)?;
+    let stmt = crate::sql::parse_one(sql)?;
+    super::sqlite3_prepare(&stmt, vs)
+}
+
+/// Run a program compiled by [`sqlite3_vtab_nested_prepare`] on database
+/// `i_db` of the module call's connection, with parameters `vars`: the
+/// result rows (at most `limit`).
+pub fn sqlite3_vtab_nested_run(
+    ctx: &mut VtabCtx<'_, '_>,
+    i_db: i32,
+    prog: &crate::vm::vdbe::Vdbe,
+    vars: &[crate::value::Value],
+    limit: Option<usize>,
+) -> Result<Vec<Vec<crate::value::Value>>> {
+    use crate::vm::vdbe::exec::{PagerRef, StepResult, VdbeExec};
+    let env = &mut *ctx.env;
+    let last = env.last_insert_rowid;
+    let host = env.func_host;
+    let main = match env.db_mut(i_db) {
+        PagerRef::Read(p) => PagerRef::Read(*p),
+        PagerRef::Write(w) => PagerRef::Write(w),
+    };
+    let mut sub = VdbeEnv {
+        main,
+        vars,
+        last_insert_rowid: last,
+        func_host: host,
+        row_changes: None,
+        aux: Vec::new(),
+    };
+    let mut exec = VdbeExec::new(prog);
+    let mut rows = Vec::new();
+    loop {
+        if limit.is_some_and(|n| rows.len() >= n) {
+            break;
+        }
+        match exec.step(&mut sub)? {
+            StepResult::Row => rows.push(exec.result_row().iter().map(Mem::to_value).collect()),
+            StepResult::Done => break,
+        }
+    }
+    Ok(rows)
 }

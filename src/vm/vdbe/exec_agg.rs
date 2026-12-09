@@ -64,6 +64,9 @@ pub(crate) enum AggCtx {
     Percentile(PercentileAcc),
     /// `decimal_sum` (decimal.c).
     DecimalSum(DecimalSumAcc),
+    /// `GeoBBox` of `geopoly_group_bbox` (geopoly.c): the bounding box so
+    /// far (`None` before the first polygon, `isInit==0`).
+    GeopolyBBox(Option<[f32; 4]>),
     /// `json_group_array` / `jsonb_group_array`: the elements so far.
     JsonArray {
         /// `jsonb_group_array`.
@@ -151,6 +154,7 @@ impl AggCtx {
             },
             "group_concat" | "string_agg" => AggCtx::GroupConcat(GroupConcat::default()),
             "decimal_sum" => AggCtx::DecimalSum(DecimalSumAcc::new()),
+            "geopoly_group_bbox" => AggCtx::GeopolyBBox(None),
             "json_group_array" | "jsonb_group_array" => AggCtx::JsonArray {
                 blob: name.starts_with("jsonb"),
                 items: Vec::new(),
@@ -209,6 +213,7 @@ impl AggCtx {
                     st.step(&argv[0].to_value());
                 }
             }
+            AggCtx::GeopolyBBox(acc) => crate::vtab::vm_geopoly::bbox_step(acc, &argv[0]),
             AggCtx::MinMax { max, best } => {
                 let arg = &argv[0];
                 if arg.flags & MEM_NULL != 0 {
@@ -410,6 +415,7 @@ impl AggCtx {
             },
             AggCtx::Percentile(acc) => out.set_value(&acc.finalize()?),
             AggCtx::DecimalSum(acc) => out.set_value(&acc.finalize()),
+            AggCtx::GeopolyBBox(acc) => crate::vtab::vm_geopoly::bbox_final(acc, out),
             AggCtx::JsonArray { blob, items } => {
                 let j = crate::exec::json::Json::Array(items.clone());
                 json_result(out, j, *blob);

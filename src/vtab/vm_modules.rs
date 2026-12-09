@@ -83,6 +83,11 @@ static MODULES: &[VtabModuleDef] = &[
     super::vm_dbstat::DBSTAT_MODULE,
     super::vm_rtree::RTREE_MODULE,
     super::vm_rtree::RTREE_I32_MODULE,
+    #[cfg(feature = "fts5")]
+    super::vm_fts5::table::FTS5_MODULE,
+    #[cfg(feature = "fts5")]
+    super::vm_fts5::vocab::FTS5VOCAB_MODULE,
+    super::vm_geopoly::GEOPOLY_MODULE,
 ];
 
 // ---------------------------------------------------------------------

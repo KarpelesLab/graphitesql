@@ -1,0 +1,838 @@
+//! [`VtabIo`]: the shadow-table statements of the FTS5 port run on the
+//! b-trees of the table's database, inside a module method of the VM
+//! (`VtabCtx`), plus the content-table reads of fts5_storage.c.
+//!
+//! The shadow tables are ordinary SQLite tables; the writes here produce
+//! exactly the rows the C module's statements produce (`%_data`,
+//! `%_content`, `%_docsize` keep the rowid alias column as NULL in the
+//! record; `%_idx` and `%_config` are WITHOUT ROWID b-trees keyed on their
+//! PRIMARY KEY). An external content table (`content=…`) is read through a
+//! nested statement compiled by the VM.
+
+use super::config::{FTS5_CONTENT_EXTERNAL, FTS5_CONTENT_NONE, FTS5_CONTENT_NORMAL, Fts5Config};
+use super::fts5_corrupt;
+use super::io::Fts5Io;
+use crate::btree::{IndexCursor, TableCursor};
+use crate::error::{Error, Result};
+use crate::format::header::TextEncoding;
+use crate::format::record::{decode_record, encode_record};
+use crate::pager::{PageSource, WritePager};
+use crate::value::{Collation, Text, Value};
+use crate::vm::codegen::vtab::VtabCtx;
+use crate::vtab::vm_shadow as sh;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
+
+/// The roots of a table's shadow tables as of a schema cookie (0 for a
+/// shadow table that does not exist).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Roots {
+    cookie: u32,
+    data: u32,
+    idx: u32,
+    config: u32,
+    content: u32,
+    docsize: u32,
+}
+
+/// The per-table cache of [`Roots`].
+#[derive(Debug, Default)]
+pub(crate) struct ShadowCache {
+    roots: Cell<Option<Roots>>,
+    /// The compiled nested statements on an external content table, by
+    /// schema cookie: `(cookie, sql) -> program`.
+    pub(crate) nested: RefCell<Vec<(u32, String, Rc<crate::vm::vdbe::Vdbe>)>>,
+}
+
+impl ShadowCache {
+    /// Forget the cached roots (the schema of the table changed).
+    pub fn reset(&self) {
+        self.roots.set(None);
+        self.nested.borrow_mut().clear();
+    }
+}
+
+/// The text value `z`.
+pub(crate) fn text(z: &[u8]) -> Value {
+    Value::Text(Text::from_bytes(z.to_vec()))
+}
+
+/// Shadow-table access for one module call.
+pub(crate) struct VtabIo<'c, 'a, 'e> {
+    /// The module call's connection.
+    pub ctx: &'c mut VtabCtx<'a, 'e>,
+    /// The table's database.
+    pub i_db: i32,
+    /// The table name (`zName`).
+    pub z_name: &'c str,
+    /// The shadow-table roots.
+    pub cache: &'c ShadowCache,
+}
+
+const BIN2: [Collation; 2] = [Collation::Binary, Collation::Binary];
+const ASC2: [bool; 2] = [false, false];
+
+impl<'c, 'a, 'e> VtabIo<'c, 'a, 'e> {
+    /// `db->aDb[iDb]` for reading.
+    pub fn src(&self) -> Result<&dyn PageSource> {
+        self.ctx
+            .src(self.i_db)
+            .ok_or_else(|| Error::Error(format!("no such table: {}_data", self.z_name)))
+    }
+
+    /// `db->aDb[iDb]` for writing.
+    pub fn wp(&mut self) -> Result<&mut WritePager> {
+        self.ctx.writer(self.i_db)
+    }
+
+    fn enc(&self) -> TextEncoding {
+        self.src()
+            .map(|s| s.header().text_encoding)
+            .unwrap_or(TextEncoding::Utf8)
+    }
+
+    /// The shadow-table roots (cached by schema cookie).
+    pub fn roots(&self) -> Result<Roots> {
+        let src = self.src()?;
+        let cookie = src.header().schema_cookie;
+        if let Some(r) = self.cache.roots.get()
+            && r.cookie == cookie
+        {
+            return Ok(r);
+        }
+        let rows = sh::master_rows(src)?;
+        let root = |suffix: &str| {
+            sh::table_root(&rows, &format!("{}_{}", self.z_name, suffix))
+                .or_else(|| index_root(&rows, &format!("{}_{}", self.z_name, suffix)))
+                .unwrap_or(0)
+        };
+        let r = Roots {
+            cookie,
+            data: root("data"),
+            idx: root("idx"),
+            config: root("config"),
+            content: root("content"),
+            docsize: root("docsize"),
+        };
+        self.cache.roots.set(Some(r));
+        Ok(r)
+    }
+
+    fn need(root: u32) -> Result<u32> {
+        if root == 0 {
+            Err(fts5_corrupt())
+        } else {
+            Ok(root)
+        }
+    }
+
+    /// Set `db->lastRowid` the way a nested INSERT into a rowid table does.
+    fn set_last_rowid(&mut self, rowid: i64) {
+        self.ctx.env.last_insert_rowid.set(rowid);
+    }
+
+    /// `sqlite3_last_insert_rowid`.
+    pub fn last_insert_rowid(&self) -> i64 {
+        self.ctx.env.last_insert_rowid.get()
+    }
+
+    /// `sqlite3_set_last_insert_rowid`.
+    pub fn set_last_insert_rowid(&mut self, v: i64) {
+        self.ctx.env.last_insert_rowid.set(v);
+    }
+
+    // ---------------------------------------------------------------
+    // rowid tables (%_content, %_docsize)
+    // ---------------------------------------------------------------
+
+    /// The record of row `rowid` of rowid table `root`.
+    pub fn read_rowid_table(&self, root: u32, rowid: i64) -> Result<Option<Vec<Value>>> {
+        let src = self.src()?;
+        sh::read_row(src, root, rowid)
+    }
+
+    /// `INSERT` (`b_replace == false`) or `REPLACE` of row `rowid` (`None`:
+    /// a new rowid) of rowid table `root`, whose record is `[NULL, cols…]`.
+    /// Returns the rowid; sets `lastRowid`.
+    pub fn insert_rowid_table(
+        &mut self,
+        root: u32,
+        rowid: Option<i64>,
+        cols: &[Value],
+        b_replace: bool,
+        z_table: &str,
+    ) -> Result<i64> {
+        let id = match rowid {
+            Some(r) => {
+                if !b_replace && sh::read_row(self.src()?, root, r)?.is_some() {
+                    let _ = z_table;
+                    return Err(Error::ConstraintCode(
+                        String::from("constraint failed"),
+                        1555,
+                    ));
+                }
+                r
+            }
+            None => sh::new_rowid(self.src()?, root)?,
+        };
+        let mut rec = Vec::with_capacity(cols.len() + 1);
+        rec.push(Value::Null);
+        rec.extend_from_slice(cols);
+        let wp = self.wp()?;
+        sh::write_row(wp, root, id, &rec)?;
+        self.set_last_rowid(id);
+        Ok(id)
+    }
+
+    /// `DELETE FROM … WHERE id=?` on rowid table `root`.
+    pub fn delete_rowid_table(&mut self, root: u32, rowid: i64) -> Result<()> {
+        let wp = self.wp()?;
+        sh::delete_row(wp, root, rowid)
+    }
+
+    /// `DELETE FROM …` (every row) of rowid table `root`.
+    pub fn clear_rowid_table(&mut self, root: u32) -> Result<()> {
+        let wp = self.wp()?;
+        crate::btree::clear_table(wp, root)
+    }
+
+    /// The rowids of rowid table `root` within `[lo, hi]`, ascending.
+    pub fn rowids_in(&self, root: u32, lo: i64, hi: i64) -> Result<Vec<i64>> {
+        let src = self.src()?;
+        let mut out = Vec::new();
+        if lo > hi {
+            return Ok(out);
+        }
+        let mut c = TableCursor::new(src, root);
+        c.seek(lo)?;
+        let mut ok = c.is_valid();
+        while ok {
+            let r = c.rowid()?;
+            if r > hi {
+                break;
+            }
+            out.push(r);
+            ok = c.next()?;
+        }
+        Ok(out)
+    }
+
+    /// The first row of rowid table `root` with a rowid `>= lo` (and `<=
+    /// hi`): its rowid and record.
+    pub fn first_row_from(&self, root: u32, lo: i64, hi: i64) -> Result<Option<(i64, Vec<Value>)>> {
+        let src = self.src()?;
+        let mut c = TableCursor::new(src, root);
+        c.seek(lo)?;
+        if !c.is_valid() {
+            return Ok(None);
+        }
+        let r = c.rowid()?;
+        if r > hi {
+            return Ok(None);
+        }
+        Ok(Some((r, decode_record(&c.payload()?, self.enc())?)))
+    }
+
+    /// `DELETE FROM %Q.'%q_idx'`.
+    pub fn clear_idx(&mut self) -> Result<()> {
+        let root = Self::need(self.roots()?.idx)?;
+        let wp = self.wp()?;
+        crate::btree::clear_index(wp, root)
+    }
+
+    /// `SELECT count(*) FROM %Q.'%q_%s'`.
+    pub fn count_rows(&self, suffix: &str) -> Result<i64> {
+        let r = self.roots()?;
+        let root = match suffix {
+            "content" => r.content,
+            "docsize" => r.docsize,
+            _ => r.data,
+        };
+        let root = Self::need(root)?;
+        sh::count_rows(self.src()?, root)
+    }
+
+    // ---------------------------------------------------------------
+    // WITHOUT ROWID helpers (%_idx, %_config)
+    // ---------------------------------------------------------------
+
+    /// Every record of index b-tree `root` whose decoded fields satisfy
+    /// `keep`, starting at the first record `before` says is not below.
+    fn idx_records(
+        &self,
+        root: u32,
+        mut before: impl FnMut(&[Value]) -> bool,
+        mut stop: impl FnMut(&[Value]) -> bool,
+    ) -> Result<Vec<Vec<Value>>> {
+        let src = self.src()?;
+        let enc = src.header().text_encoding;
+        let mut c = IndexCursor::new(src, root);
+        c.seek(|rec| Ok(before(&decode_record(rec, enc)?)))?;
+        let mut out = Vec::new();
+        while let Some(p) = c.next()? {
+            let v = decode_record(&p, enc)?;
+            if stop(&v) {
+                break;
+            }
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    fn idx_seg_rows(&self, root: u32, segid: i32) -> Result<Vec<Vec<Value>>> {
+        let s = i64::from(segid);
+        self.idx_records(root, |v| int_of(v.first()) < s, |v| int_of(v.first()) != s)
+    }
+}
+
+/// The root of the WITHOUT ROWID table `z_name`'s primary-key index: SQLite
+/// records it in `sqlite_schema` as the table's rootpage too.
+fn index_root(rows: &[sh::MasterRow], z_name: &str) -> Option<u32> {
+    rows.iter()
+        .find(|r| r.typ() == "table" && r.name().eq_ignore_ascii_case(z_name))
+        .map(|r| r.rootpage() as u32)
+}
+
+fn int_of(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Integer(i)) => *i,
+        Some(Value::Real(r)) => *r as i64,
+        _ => 0,
+    }
+}
+
+fn bytes_of(v: Option<&Value>) -> Vec<u8> {
+    match v {
+        Some(Value::Blob(b)) => b.clone(),
+        Some(Value::Text(t)) => t.as_bytes().to_vec(),
+        Some(Value::Integer(i)) => format!("{i}").into_bytes(),
+        _ => Vec::new(),
+    }
+}
+
+impl Fts5Io for VtabIo<'_, '_, '_> {
+    fn data_read(&mut self, id: i64) -> Result<Option<Vec<u8>>> {
+        let root = Self::need(self.roots()?.data)?;
+        Ok(self
+            .read_rowid_table(root, id)?
+            .map(|cols| match cols.get(1) {
+                Some(Value::Blob(b)) => b.clone(),
+                Some(Value::Text(t)) => t.as_bytes().to_vec(),
+                _ => Vec::new(),
+            }))
+    }
+
+    fn data_write(&mut self, id: i64, block: &[u8]) -> Result<()> {
+        let root = Self::need(self.roots()?.data)?;
+        self.insert_rowid_table(root, Some(id), &[Value::Blob(block.to_vec())], true, "data")?;
+        Ok(())
+    }
+
+    fn data_delete_range(&mut self, lo: i64, hi: i64) -> Result<()> {
+        let root = Self::need(self.roots()?.data)?;
+        for r in self.rowids_in(root, lo, hi)? {
+            self.delete_rowid_table(root, r)?;
+        }
+        Ok(())
+    }
+
+    fn idx_insert(&mut self, segid: i32, term: &[u8], pgno: i64) -> Result<()> {
+        let root = Self::need(self.roots()?.idx)?;
+        let s = i64::from(segid);
+        let exists = !self
+            .idx_records(
+                root,
+                |v| (int_of(v.first()), bytes_of(v.get(1))) < (s, term.to_vec()),
+                |v| !(int_of(v.first()) == s && bytes_of(v.get(1)) == term),
+            )?
+            .is_empty();
+        if exists {
+            return Err(Error::ConstraintCode(
+                format!(
+                    "UNIQUE constraint failed: {}_idx.segid, {}_idx.term",
+                    self.z_name, self.z_name
+                ),
+                1555,
+            ));
+        }
+        let rec = encode_record(&[
+            Value::Integer(s),
+            Value::Blob(term.to_vec()),
+            Value::Integer(pgno),
+        ]);
+        let wp = self.wp()?;
+        crate::btree::insert_index(wp, root, &rec, &BIN2, &ASC2)
+    }
+
+    fn idx_delete_segment(&mut self, segid: i32) -> Result<()> {
+        let root = Self::need(self.roots()?.idx)?;
+        let rows = self.idx_seg_rows(root, segid)?;
+        let wp = self.wp()?;
+        for v in rows {
+            crate::btree::delete_index(wp, root, &encode_record(&v), &BIN2, &ASC2)?;
+        }
+        Ok(())
+    }
+
+    fn idx_select(&mut self, segid: i32, term: &[u8]) -> Result<Option<i64>> {
+        let root = Self::need(self.roots()?.idx)?;
+        let s = i64::from(segid);
+        let rows = self.idx_records(
+            root,
+            |v| int_of(v.first()) < s,
+            |v| int_of(v.first()) != s || bytes_of(v.get(1)).as_slice() > term,
+        )?;
+        Ok(rows.last().map(|v| int_of(v.get(2))))
+    }
+
+    fn idx_next_select(&mut self, segid: i32, term: &[u8]) -> Result<Option<i64>> {
+        let root = Self::need(self.roots()?.idx)?;
+        let s = i64::from(segid);
+        let t = term.to_vec();
+        let rows = self.idx_records(
+            root,
+            |v| (int_of(v.first()), bytes_of(v.get(1))) <= (s, t.clone()),
+            |_| false,
+        )?;
+        Ok(rows
+            .first()
+            .filter(|v| int_of(v.first()) == s)
+            .map(|v| int_of(v.get(2))))
+    }
+
+    fn idx_delete_page(&mut self, segid: i32, pgno_half: i64) -> Result<()> {
+        let root = Self::need(self.roots()?.idx)?;
+        let rows = self.idx_seg_rows(root, segid)?;
+        let wp = self.wp()?;
+        for v in rows {
+            if int_of(v.get(2)) / 2 == pgno_half {
+                crate::btree::delete_index(wp, root, &encode_record(&v), &BIN2, &ASC2)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn idx_key_update(&mut self, term: &[u8], segid: i32, pgno_half: i64) -> Result<()> {
+        let root = Self::need(self.roots()?.idx)?;
+        let rows = self.idx_seg_rows(root, segid)?;
+        let hits: Vec<Vec<Value>> = rows
+            .iter()
+            .filter(|v| int_of(v.get(2)) / 2 == pgno_half)
+            .cloned()
+            .collect();
+        if hits.is_empty() {
+            return Ok(());
+        }
+        // UPDATE OR FAIL: a conflict with another row of the segment.
+        if rows
+            .iter()
+            .any(|v| bytes_of(v.get(1)) == term && int_of(v.get(2)) / 2 != pgno_half)
+        {
+            return Err(Error::ConstraintCode(
+                format!(
+                    "UNIQUE constraint failed: {}_idx.segid, {}_idx.term",
+                    self.z_name, self.z_name
+                ),
+                1555,
+            ));
+        }
+        let wp = self.wp()?;
+        for v in hits {
+            crate::btree::delete_index(wp, root, &encode_record(&v), &BIN2, &ASC2)?;
+            let mut nv = v.clone();
+            nv[1] = Value::Blob(term.to_vec());
+            crate::btree::insert_index(wp, root, &encode_record(&nv), &BIN2, &ASC2)?;
+        }
+        Ok(())
+    }
+
+    fn idx_clear_dlidx(&mut self, segid: i32, pgno_half: i64) -> Result<()> {
+        let root = Self::need(self.roots()?.idx)?;
+        let rows = self.idx_seg_rows(root, segid)?;
+        let wp = self.wp()?;
+        for v in rows {
+            let p = int_of(v.get(2));
+            if p / 2 == pgno_half && p & 1 != 0 {
+                crate::btree::delete_index(wp, root, &encode_record(&v), &BIN2, &ASC2)?;
+                let mut nv = v.clone();
+                nv[2] = Value::Integer(p & !1);
+                crate::btree::insert_index(wp, root, &encode_record(&nv), &BIN2, &ASC2)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn idx_segment_rows(&mut self, segid: i32) -> Result<Vec<(Vec<u8>, i64, i64)>> {
+        let root = Self::need(self.roots()?.idx)?;
+        Ok(self
+            .idx_seg_rows(root, segid)?
+            .into_iter()
+            .map(|v| {
+                let p = int_of(v.get(2));
+                (bytes_of(v.get(1)), p >> 1, p & 1)
+            })
+            .collect())
+    }
+
+    fn data_version(&mut self) -> Result<i64> {
+        Ok(i64::from(self.src()?.header().change_counter))
+    }
+
+    fn config_write(&mut self, key: &str, v: &Value) -> Result<()> {
+        let root = Self::need(self.roots()?.config)?;
+        let k = text(key.as_bytes());
+        let old = self.idx_records(
+            root,
+            |r| cmp_config_key(r.first(), &k) == core::cmp::Ordering::Less,
+            |r| cmp_config_key(r.first(), &k) != core::cmp::Ordering::Equal,
+        )?;
+        let wp = self.wp()?;
+        for r in old {
+            crate::btree::delete_index(wp, root, &encode_record(&r), &BIN2, &ASC2)?;
+        }
+        let rec = encode_record(&[k, v.clone()]);
+        crate::btree::insert_index(wp, root, &rec, &BIN2, &ASC2)
+    }
+
+    fn config_rows(&mut self) -> Result<Vec<(Value, Value)>> {
+        let root = Self::need(self.roots()?.config)?;
+        Ok(self
+            .idx_records(root, |_| false, |_| false)?
+            .into_iter()
+            .map(|mut r| {
+                r.resize(2, Value::Null);
+                let v = r.pop().unwrap_or(Value::Null);
+                let k = r.pop().unwrap_or(Value::Null);
+                (k, v)
+            })
+            .collect())
+    }
+
+    fn create_shadow_table(&mut self, suffix: &str, defn: &str, without_rowid: bool) -> Result<()> {
+        let z = format!("{}_{}", self.z_name, suffix);
+        let sql = format!(
+            "CREATE TABLE '{}'({}){}",
+            z.replace('\'', "''"),
+            defn,
+            if without_rowid { " WITHOUT ROWID" } else { "" }
+        );
+        let wp = self.wp()?;
+        let r = if without_rowid {
+            create_without_rowid(wp, &z, &sql)
+        } else {
+            sh::create_table(wp, &z, &sql).map(|_| ())
+        };
+        self.cache.reset();
+        r.map_err(|e| {
+            Error::Error(format!(
+                "fts5: error creating shadow table {}_{}: {}",
+                self.z_name,
+                suffix,
+                match e {
+                    Error::Error(m) => m,
+                    other => alloc::string::ToString::to_string(&other),
+                }
+            ))
+        })
+    }
+}
+
+/// The comparison of two `%_config` keys (`k` has no affinity: the record
+/// order of SQLite values, BINARY text).
+fn cmp_config_key(a: Option<&Value>, b: &Value) -> core::cmp::Ordering {
+    let a = a.cloned().unwrap_or(Value::Null);
+    crate::value::cmp_values_coll(&a, b, Collation::Binary)
+}
+
+/// A nested `CREATE TABLE … WITHOUT ROWID`: an index b-tree root recorded as
+/// the table's rootpage.
+fn create_without_rowid(wp: &mut WritePager, z_name: &str, z_sql: &str) -> Result<()> {
+    {
+        let rows = sh::master_rows(&*wp)?;
+        if rows
+            .iter()
+            .any(|r| r.typ() != "trigger" && r.name().eq_ignore_ascii_case(z_name))
+        {
+            return Err(Error::Error(format!("table \"{z_name}\" already exists")));
+        }
+    }
+    let root = crate::btree::create_index_root(wp)?;
+    let rowid = sh::new_rowid(&*wp, 1)?;
+    sh::write_row(
+        wp,
+        1,
+        rowid,
+        &[
+            sh::text("table"),
+            sh::text(z_name),
+            sh::text(z_name),
+            Value::Integer(i64::from(root)),
+            sh::text(z_sql),
+        ],
+    )?;
+    let h = wp.header_mut();
+    h.schema_cookie = h.schema_cookie.wrapping_add(1);
+    Ok(())
+}
+
+/// The content table of a configuration (`zContent` / `zContentExprlist`):
+/// which shadow table (or external table) the content statements read,
+/// and how its records map onto the expression list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentKind {
+    /// `%_content` (normal or contentless_unindexed tables).
+    Content,
+    /// `%_docsize` (a contentless table with columnsize=1): rowids only.
+    Docsize,
+    /// An external content table.
+    External,
+    /// No content table (`zContent == 0`).
+    None,
+}
+
+/// The content kind of `cfg`.
+pub(crate) fn content_kind(cfg: &Fts5Config) -> ContentKind {
+    if cfg.z_content.is_none() {
+        ContentKind::None
+    } else if cfg.e_content == FTS5_CONTENT_EXTERNAL {
+        ContentKind::External
+    } else if cfg.e_content == FTS5_CONTENT_NONE {
+        ContentKind::Docsize
+    } else {
+        ContentKind::Content
+    }
+}
+
+/// The `zContentExprlist` row (`[rowid, col0.., (l0..)]`) of a `%_content`
+/// / `%_docsize` record.
+pub(crate) fn content_row(
+    cfg: &Fts5Config,
+    kind: ContentKind,
+    rowid: i64,
+    rec: &[Value],
+) -> Vec<Value> {
+    let n = cfg.n_col as usize;
+    let mut out = Vec::with_capacity(1 + 2 * n);
+    out.push(Value::Integer(rowid));
+    if kind == ContentKind::Docsize {
+        return out;
+    }
+    let mut k = 1usize; // record field 0 is the rowid alias
+    let field = |k: usize| rec.get(k).cloned().unwrap_or(Value::Null);
+    for i in 0..n {
+        if cfg.e_content == FTS5_CONTENT_NORMAL || cfg.ab_unindexed[i] != 0 {
+            out.push(field(k));
+            k += 1;
+        } else {
+            out.push(Value::Null);
+        }
+    }
+    if cfg.e_content == FTS5_CONTENT_NORMAL && cfg.b_locale {
+        for i in 0..n {
+            if cfg.ab_unindexed[i] == 0 {
+                out.push(field(k));
+                k += 1;
+            } else {
+                out.push(Value::Null);
+            }
+        }
+    }
+    out
+}
+
+impl VtabIo<'_, '_, '_> {
+    /// The root of the content table of a `Content` / `Docsize` kind.
+    pub fn content_root(&self, kind: ContentKind) -> Result<u32> {
+        let r = self.roots()?;
+        Self::need(match kind {
+            ContentKind::Content => r.content,
+            ContentKind::Docsize => r.docsize,
+            _ => 0,
+        })
+    }
+
+    /// `FTS5_STMT_LOOKUP`: `SELECT <exprlist> FROM <content> T WHERE
+    /// T.<rowid>=?`.
+    pub fn content_lookup(&mut self, cfg: &Fts5Config, rowid: i64) -> Result<Option<Vec<Value>>> {
+        let kind = content_kind(cfg);
+        match kind {
+            ContentKind::Content | ContentKind::Docsize => {
+                let root = self.content_root(kind)?;
+                Ok(self
+                    .read_rowid_table(root, rowid)?
+                    .map(|rec| content_row(cfg, kind, rowid, &rec)))
+            }
+            ContentKind::External => {
+                let sql = format!(
+                    "SELECT {} FROM {} T WHERE T.{}=?",
+                    cfg.z_content_exprlist,
+                    cfg.z_content.as_deref().unwrap_or(""),
+                    super::config::quote_q(cfg.z_content_rowid.as_deref().unwrap_or("rowid"))
+                );
+                let rows = self.nested(cfg, &sql, &[Value::Integer(rowid)], Some(1))?;
+                Ok(rows.into_iter().next())
+            }
+            ContentKind::None => Err(fts5_corrupt()),
+        }
+    }
+
+    /// `FTS5_STMT_SCAN_ASC` / `_DESC` / `FTS5_STMT_SCAN`: the rows with a
+    /// rowid in `[lo, hi]`, in rowid order (`desc`: descending).
+    pub fn content_scan(
+        &mut self,
+        cfg: &Fts5Config,
+        lo: i64,
+        hi: i64,
+        desc: bool,
+        all: bool,
+    ) -> Result<Vec<Vec<Value>>> {
+        let kind = content_kind(cfg);
+        match kind {
+            ContentKind::Content | ContentKind::Docsize => {
+                let root = self.content_root(kind)?;
+                let (lo, hi) = if all { (i64::MIN, i64::MAX) } else { (lo, hi) };
+                let mut out = Vec::new();
+                let src = self.src()?;
+                let enc = src.header().text_encoding;
+                if lo <= hi {
+                    let mut c = TableCursor::new(src, root);
+                    c.seek(lo)?;
+                    let mut ok = c.is_valid();
+                    while ok {
+                        let r = c.rowid()?;
+                        if r > hi {
+                            break;
+                        }
+                        let rec = decode_record(&c.payload()?, enc)?;
+                        out.push(content_row(cfg, kind, r, &rec));
+                        ok = c.next()?;
+                    }
+                }
+                if desc {
+                    out.reverse();
+                }
+                Ok(out)
+            }
+            ContentKind::External => {
+                let content = cfg.z_content.as_deref().unwrap_or("");
+                let rid = super::config::quote_q(cfg.z_content_rowid.as_deref().unwrap_or("rowid"));
+                if all {
+                    let sql = format!("SELECT {} FROM {} AS T", cfg.z_content_exprlist, content);
+                    self.nested(cfg, &sql, &[], None)
+                } else {
+                    let sql = if desc {
+                        format!(
+                            "SELECT {} FROM {} T WHERE T.{rid} <= ? AND T.{rid} >= ? ORDER BY T.{rid} DESC",
+                            cfg.z_content_exprlist, content
+                        )
+                    } else {
+                        format!(
+                            "SELECT {} FROM {} T WHERE T.{rid} >= ? AND T.{rid} <= ? ORDER BY T.{rid} ASC",
+                            cfg.z_content_exprlist, content
+                        )
+                    };
+                    let (a, b) = if desc { (hi, lo) } else { (lo, hi) };
+                    self.nested(cfg, &sql, &[Value::Integer(a), Value::Integer(b)], None)
+                }
+            }
+            ContentKind::None => Err(fts5_corrupt()),
+        }
+    }
+
+    /// Run the nested statement `sql` on the table's database (compiled
+    /// once per schema cookie) with parameters `vars`, collecting at most
+    /// `limit` rows.
+    pub fn nested(
+        &mut self,
+        cfg: &Fts5Config,
+        sql: &str,
+        vars: &[Value],
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<Value>>> {
+        let cookie = self.src()?.header().schema_cookie;
+        let cached = self
+            .cache
+            .nested
+            .borrow()
+            .iter()
+            .find(|(c, s, _)| *c == cookie && s == sql)
+            .map(|(_, _, p)| Rc::clone(p));
+        let prog = match cached {
+            Some(p) => p,
+            None => {
+                // The statement names the table's database, so a missing
+                // table is reported with it.
+                let p = Rc::new(self.compile_nested(cfg, sql).map_err(|e| match e {
+                    Error::Error(m) | Error::ErrorAt(m, _) if m.starts_with("no such table: ") => {
+                        Error::Error(format!("no such table: {}.{}", cfg.z_db, &m[15..]))
+                    }
+                    e => e,
+                })?);
+                let mut n = self.cache.nested.borrow_mut();
+                n.retain(|(c, _, _)| *c == cookie);
+                n.push((cookie, String::from(sql), Rc::clone(&p)));
+                p
+            }
+        };
+        cfg.b_lock.set(cfg.b_lock.get() + 1);
+        let r = crate::vm::codegen::vtab::sqlite3_vtab_nested_run(
+            self.ctx, self.i_db, &prog, vars, limit,
+        );
+        cfg.b_lock.set(cfg.b_lock.get() - 1);
+        r
+    }
+
+    /// Compile a nested statement against the schema of the table's
+    /// database (named `main` in the program).
+    fn compile_nested(&self, cfg: &Fts5Config, sql: &str) -> Result<crate::vm::vdbe::Vdbe> {
+        // The statement names the table's database; the program runs on
+        // that database as `main`.
+        let z_db = super::config::quote_q(&cfg.z_db);
+        let sql = sql.replace(&format!("{z_db}."), "");
+        let sql = ids_double_quoted(&sql);
+        let src = self.src()?;
+        crate::vm::codegen::vtab::sqlite3_vtab_nested_prepare(src, &sql)
+    }
+}
+
+/// The single-quoted names of a content statement (`T.'id'`, `'src'`) as
+/// double-quoted identifiers (SQLite resolves a string in those positions
+/// as a name).
+fn ids_double_quoted(sql: &str) -> String {
+    let b = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\'' {
+            let mut j = i + 1;
+            let mut name = Vec::new();
+            while j < b.len() {
+                if b[j] == b'\'' {
+                    if b.get(j + 1) == Some(&b'\'') {
+                        name.push(b'\'');
+                        j += 2;
+                        continue;
+                    }
+                    break;
+                }
+                name.push(b[j]);
+                j += 1;
+            }
+            let n = String::from_utf8_lossy(&name).replace('"', "\"\"");
+            out.push('"');
+            out.push_str(&n);
+            out.push('"');
+            i = j + 1;
+        } else {
+            let start = i;
+            while i < b.len() && b[i] != b'\'' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+        }
+    }
+    out
+}

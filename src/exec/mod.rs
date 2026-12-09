@@ -45,6 +45,7 @@ mod vm_route;
 #[cfg(feature = "capi")]
 pub(crate) use vm_route::{VmStream, mem_to_value};
 mod vm_route_ddl;
+mod vm_vtab_txn;
 mod where_plan;
 mod window;
 pub(crate) mod window_agg;
@@ -7035,6 +7036,8 @@ impl Connection {
                 // same durable transaction. A no-op when no fts5 table was written.
                 #[cfg(feature = "fts5")]
                 self.fts5_flush_txn(true)?;
+                // The VM's virtual tables: `sqlite3VtabSync`.
+                self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Sync)?;
                 // The commit hook fires just before committing a *write*
                 // transaction; a non-zero return converts the COMMIT to a
                 // ROLLBACK (SQLite's `sqlite3_commit_hook` semantics).
@@ -7044,6 +7047,7 @@ impl Connection {
                     self.in_tx = false;
                     self.open_savepoints = 0;
                     self.defer_foreign_keys.set(false);
+                    self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Rollback)?;
                     self.schema = Schema::read(self.backend.source())?;
                     self.fire_rollback_hook();
                     return Err(commit_hook_veto());
@@ -7052,6 +7056,7 @@ impl Connection {
                 // Cross-database transaction: commit the temp + attached
                 // databases alongside main (a clean pager commit is a no-op).
                 self.commit_attached()?;
+                self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Commit)?;
                 self.in_tx = false;
                 self.open_savepoints = 0;
                 // `PRAGMA defer_foreign_keys` is per-transaction: SQLite clears it
@@ -7069,6 +7074,9 @@ impl Connection {
                 self.blob_tx_guard("open savepoint")?;
                 #[cfg(feature = "fts5")]
                 self.fts5_flush_txn(false)?;
+                // The VM's virtual tables: `sqlite3VtabSavepoint(BEGIN)`.
+                let depth = self.open_savepoints as i32;
+                self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Savepoint(depth))?;
                 self.backend.writer()?.savepoint(name);
                 self.savepoint_attached(name)?;
                 self.open_savepoints += 1;
@@ -7079,6 +7087,8 @@ impl Connection {
                 self.backend.writer()?.release_savepoint(name)?;
                 self.release_attached(name)?;
                 self.open_savepoints = self.backend.writer()?.savepoint_depth();
+                let depth = self.open_savepoints as i32;
+                self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Release(depth))?;
                 // Releasing the outermost savepoint of an implicit transaction
                 // finalizes it — verify deferred foreign keys first, then fire the
                 // commit hook (a veto converts the finalizing commit to a rollback).
@@ -7088,10 +7098,12 @@ impl Connection {
                     // transaction — flush the accumulated fts5 postings first.
                     #[cfg(feature = "fts5")]
                     self.fts5_flush_txn(true)?;
+                    self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Sync)?;
                     if self.backend.writer()?.resident_dirty_pages() > 0 && self.fire_commit_hook()
                     {
                         self.backend.writer()?.rollback();
                         self.rollback_attached()?;
+                        self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Rollback)?;
                         self.schema = Schema::read(self.backend.source())?;
                         self.fire_rollback_hook();
                         self.defer_foreign_keys.set(false);
@@ -7099,6 +7111,7 @@ impl Connection {
                     } else {
                         self.backend.writer()?.commit()?;
                         self.commit_attached()?;
+                        self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Commit)?;
                         self.schema = Schema::read(self.backend.source())?;
                     }
                     // Finalizing the implicit transaction returns to autocommit —
@@ -7116,6 +7129,8 @@ impl Connection {
                 // pager reverts any on-disk segments written after this savepoint.
                 #[cfg(feature = "fts5")]
                 self.fts5_rollback_to_txn();
+                let depth = self.open_savepoints as i32;
+                self.vm_vtab_txn(vm_vtab_txn::VtabTxn::RollbackTo(depth - 1))?;
                 // The schema may have reverted to the savepoint's state.
                 self.schema = Schema::read(self.backend.source())?;
                 return Ok(0);
@@ -7140,6 +7155,7 @@ impl Connection {
                 // there is nothing to undo — just drop the pending flush set.
                 #[cfg(feature = "fts5")]
                 self.fts5_discard_txn();
+                self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Rollback)?;
                 self.schema = Schema::read(self.backend.source())?;
                 // The rollback hook fires whenever a transaction is rolled back.
                 self.fire_rollback_hook();
@@ -45803,6 +45819,12 @@ impl eval::Subqueries for Connection {
     fn table_lock(&self, table: &str, write: bool) -> Result<()> {
         self.shared_cache_table_lock(table, write)
     }
+    fn vm_autocommit(&self) -> bool {
+        self.is_autocommit()
+    }
+    fn vm_savepoint_depth(&self) -> i32 {
+        self.open_savepoints as i32
+    }
     fn vtab_pragma_rows(
         &self,
         schema: Option<&str>,
@@ -53959,6 +53981,8 @@ mod fts5_index_route_tests {
     fn bare_term_match_takes_index_route() {
         let _guard = SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Connection::open_memory().unwrap();
+        // These assert the legacy engine's index route.
+        c.set_use_vm(false);
         c.execute("CREATE VIRTUAL TABLE t USING fts5(body)")
             .unwrap();
         for (i, body) in [
@@ -54000,6 +54024,8 @@ mod fts5_index_route_tests {
     fn non_bare_shapes_stay_on_scan() {
         let _guard = SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Connection::open_memory().unwrap();
+        // These assert the legacy engine's index route.
+        c.set_use_vm(false);
         c.execute("CREATE VIRTUAL TABLE t USING fts5(body)")
             .unwrap();
         for (i, body) in ["quick brown fox", "slow brown bear", "quick red fox"]
@@ -54056,6 +54082,8 @@ mod fts5_index_route_tests {
     fn two_term_phrase_match_takes_index_route() {
         let _guard = SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Connection::open_memory().unwrap();
+        // These assert the legacy engine's index route.
+        c.set_use_vm(false);
         c.execute("CREATE VIRTUAL TABLE t USING fts5(title, body)")
             .unwrap();
         // "quick brown" is adjacent in row 1 (title) and row 4 (body); rows 2/3 have
@@ -54122,6 +54150,8 @@ mod fts5_index_route_tests {
     fn k_term_phrase_match_takes_index_route() {
         let _guard = SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Connection::open_memory().unwrap();
+        // These assert the legacy engine's index route.
+        c.set_use_vm(false);
         c.execute("CREATE VIRTUAL TABLE t USING fts5(title, body)")
             .unwrap();
         // "quick brown fox" is consecutive in row 1 (title) and row 4 (body); row 2
@@ -54210,6 +54240,8 @@ mod fts5_index_route_tests {
     fn two_term_near_match_takes_index_route() {
         let _guard = SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Connection::open_memory().unwrap();
+        // These assert the legacy engine's index route.
+        c.set_use_vm(false);
         c.execute("CREATE VIRTUAL TABLE t USING fts5(title, body)")
             .unwrap();
         // a@pos / b@pos per column. Gaps: row1 adjacent (1), row2 gap 2, row3 gap 3,
@@ -54297,6 +54329,8 @@ mod fts5_index_route_tests {
     fn prefix_term_match_takes_index_route() {
         let _guard = SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Connection::open_memory().unwrap();
+        // These assert the legacy engine's index route.
+        c.set_use_vm(false);
         c.execute("CREATE VIRTUAL TABLE t USING fts5(title, body)")
             .unwrap();
         // terms beginning with "qu": quick(1,3 title), quiet(2 body); "fo": fox.
@@ -54362,6 +54396,8 @@ mod fts5_index_route_tests {
     fn bare_term_boolean_tree_match_takes_index_route() {
         let _guard = SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Connection::open_memory().unwrap();
+        // These assert the legacy engine's index route.
+        c.set_use_vm(false);
         c.execute("CREATE VIRTUAL TABLE t USING fts5(body)")
             .unwrap();
         // term presence by rowid:
@@ -54439,6 +54475,8 @@ mod fts5_index_route_tests {
     fn column_scoped_bare_term_match_takes_index_route() {
         let _guard = SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Connection::open_memory().unwrap();
+        // These assert the legacy engine's index route.
+        c.set_use_vm(false);
         c.execute("CREATE VIRTUAL TABLE t USING fts5(title, body)")
             .unwrap();
         // "fox" lands in title for rows 1,4; in body for rows 2,3; in both for 5.

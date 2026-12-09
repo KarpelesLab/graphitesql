@@ -93,6 +93,9 @@ use crate::value::Value;
 
 pub(crate) mod vm_dbpage;
 pub(crate) mod vm_dbstat;
+#[cfg(feature = "fts5")]
+pub(crate) mod vm_fts5;
+pub(crate) mod vm_geopoly;
 pub(crate) mod vm_modules;
 pub(crate) mod vm_rtree;
 pub(crate) mod vm_shadow;

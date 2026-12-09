@@ -53,6 +53,12 @@ impl VtabCursors {
     }
 }
 
+/// `db->autoCommit` as the connection reports it (a program run without a
+/// connection is in autocommit mode).
+fn vtab_autocommit(env: &VdbeEnv) -> bool {
+    env.func_host.is_none_or(|h| h.vm_autocommit())
+}
+
 /// The text of a register as `sqlite3_value_text` gives it (`None` for
 /// NULL).
 pub fn mem_text(m: &Mem) -> Option<String> {
@@ -197,7 +203,10 @@ impl VdbeExec<'_> {
         slot.cur.rowid(&mut ctx)
     }
 
-    /// `case OP_VBegin`: `sqlite3VtabBegin` (`xBegin` once per statement).
+    /// `case OP_VBegin`: `sqlite3VtabBegin` (`xBegin` once per statement),
+    /// with the `xSavepoint` calls of a statement inside a transaction
+    /// (`sqlite3VtabSavepoint(SAVEPOINT_BEGIN)` of `OP_Transaction` for a
+    /// statement journal, and of `sqlite3VtabBegin` under an open SAVEPOINT).
     pub(super) fn op_vbegin(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         let P4::Vtab(vt) = &op.p4 else {
             return Ok(());
@@ -205,6 +214,9 @@ impl VdbeExec<'_> {
         if self.vtab.began.iter().any(|b| Rc::ptr_eq(b, vt)) {
             return Ok(());
         }
+        let autocommit = vtab_autocommit(env);
+        let depth = env.func_host.map_or(0, |h| h.vm_savepoint_depth());
+        let stmt_journal = self.p.uses_stmt_journal && !autocommit;
         let mut ctx = VtabCtx {
             env,
             db_names: &self.p.vtab_db_names,
@@ -212,7 +224,13 @@ impl VdbeExec<'_> {
             nochange: false,
             db_flags: self.p.vtab_db_flags,
         };
+        let was_in_txn = vt.module.in_transaction();
         vt.module.begin(&mut ctx)?;
+        if stmt_journal {
+            vt.module.savepoint(&mut ctx, depth)?;
+        } else if !was_in_txn && depth > 0 {
+            vt.module.savepoint(&mut ctx, depth - 1)?;
+        }
         self.vtab.began.push(Rc::clone(vt));
         Ok(())
     }
@@ -223,10 +241,15 @@ impl VdbeExec<'_> {
         !self.vtab.began.is_empty()
     }
 
-    /// The `xSync` of every table the statement began (`sqlite3VtabSync`,
-    /// run when the statement's changes are committed).
+    /// The end of a successful statement for the tables it began: in
+    /// autocommit mode the statement commits (`sqlite3VtabSync` +
+    /// `sqlite3VtabCommit`); inside a transaction the tables stay part of
+    /// it (`db->aVTrans`) until COMMIT / ROLLBACK, and a statement journal
+    /// is released (`sqlite3VtabSavepoint(SAVEPOINT_RELEASE)`).
     pub(super) fn vtab_sync(&mut self, env: &mut VdbeEnv) -> Result<()> {
         let began = core::mem::take(&mut self.vtab.began);
+        let autocommit = vtab_autocommit(env);
+        let depth = env.func_host.map_or(0, |h| h.vm_savepoint_depth());
         for vt in &began {
             let mut ctx = VtabCtx {
                 env,
@@ -235,9 +258,38 @@ impl VdbeExec<'_> {
                 nochange: false,
                 db_flags: self.p.vtab_db_flags,
             };
-            vt.module.sync(&mut ctx)?;
+            if autocommit {
+                vt.module.sync(&mut ctx)?;
+                vt.module.commit(&mut ctx)?;
+            } else if self.p.uses_stmt_journal {
+                vt.module.release(&mut ctx, depth)?;
+            }
         }
         Ok(())
+    }
+
+    /// A failed statement: in autocommit mode the transaction rolls back
+    /// (`xRollback`); inside a transaction the statement journal does
+    /// (`xRollbackTo` + `xRelease` of `vdbeCloseStatement`).
+    pub(super) fn vtab_abort(&mut self, env: &mut VdbeEnv) {
+        let began = core::mem::take(&mut self.vtab.began);
+        let autocommit = vtab_autocommit(env);
+        let depth = env.func_host.map_or(0, |h| h.vm_savepoint_depth());
+        for vt in &began {
+            let mut ctx = VtabCtx {
+                env,
+                db_names: &self.p.vtab_db_names,
+                on_conflict: 0,
+                nochange: false,
+                db_flags: self.p.vtab_db_flags,
+            };
+            if autocommit {
+                let _ = vt.module.rollback(&mut ctx);
+            } else if self.p.uses_stmt_journal {
+                let _ = vt.module.rollback_to(&mut ctx, depth);
+                let _ = vt.module.release(&mut ctx, depth);
+            }
+        }
     }
 
     /// `case OP_VCreate`: `sqlite3VtabCallCreate` for the table named by
