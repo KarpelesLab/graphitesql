@@ -79,18 +79,25 @@ pub fn i64_to_text(v: i64, buf: &mut [u8; 20]) -> &[u8] {
 }
 
 /// One register (`struct Mem`).
+///
+/// The layout is fixed (`repr(C)`) so that `flags` sits at a 2-byte (not
+/// 4-byte) aligned offset: the compiler then reads it with a 2-byte load,
+/// the same width as every write of it. A wider load of a just-written
+/// `flags` (which the compiler may otherwise emit) cannot be served by
+/// store forwarding and stalls until the store reaches the cache.
 #[derive(Debug, Clone, Default)]
+#[repr(C)]
 pub struct Mem {
-    /// `flags`: `MEM_*` bits.
-    pub flags: u16,
+    /// `z`/`n`: string or blob bytes (UTF-8 text).
+    pub z: Vec<u8>,
     /// `u.i` (also `u.nZero` for `MEM_Zero` blobs).
     pub i: i64,
     /// `u.r`.
     pub r: f64,
-    /// `z`/`n`: string or blob bytes (UTF-8 text).
-    pub z: Vec<u8>,
     /// `eSubtype`.
     pub e_subtype: u8,
+    /// `flags`: `MEM_*` bits.
+    pub flags: u16,
 }
 
 /// `MemSetTypeFlag(p, f)`.
@@ -620,14 +627,14 @@ pub fn sqlite3_int_float_compare(i: i64, r: f64) -> i32 {
 /// (`vdbeCompareMemString` → `CollSeq.xCmp`).
 pub fn coll_compare(coll: &CollSeq, a: &[u8], b: &[u8]) -> i32 {
     let o = match coll.coll {
-        Collation::Binary => a.cmp(b),
+        Collation::Binary => bytes_cmp(a, b),
         Collation::NoCase => a
             .iter()
             .map(|c| c.to_ascii_lowercase())
             .cmp(b.iter().map(|c| c.to_ascii_lowercase())),
         Collation::RTrim => {
             let t = |s: &[u8]| s.len() - s.iter().rev().take_while(|&&c| c == b' ').count();
-            a[..t(a)].cmp(&b[..t(b)])
+            bytes_cmp(&a[..t(a)], &b[..t(b)])
         }
         c => crate::value::cmp_text(
             core::str::from_utf8(a).unwrap_or(""),
@@ -671,7 +678,32 @@ pub fn sqlite3_blob_compare(b1: &Mem, b2: &Mem) -> i32 {
             return (n1 - b2.i).signum() as i32;
         }
     }
-    ord_i32(b1.z.as_slice().cmp(b2.z.as_slice()))
+    ord_i32(bytes_cmp(&b1.z, &b2.z))
+}
+
+/// `memcmp(a, b, min(n1, n2))` (as an `Ordering`) for the common prefix of
+/// `a` and `b`. An empty prefix is decided here without calling `memcmp`:
+/// an empty `Vec`'s pointer is dangling, and the vectorised `memcmp` of
+/// some C libraries handles that with a masked load that the CPU completes
+/// through a slow microcode assist (hundreds of cycles per comparison).
+#[inline]
+pub fn memcmp_prefix(a: &[u8], b: &[u8]) -> Ordering {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return Ordering::Equal;
+    }
+    a[..n].cmp(&b[..n])
+}
+
+/// Byte-wise comparison of `a` and `b` (shorter first on a common
+/// prefix), without calling `memcmp` for an empty prefix
+/// ([`memcmp_prefix`]).
+#[inline]
+pub fn bytes_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    match memcmp_prefix(a, b) {
+        Ordering::Equal => a.len().cmp(&b.len()),
+        o => o,
+    }
 }
 
 /// `sqlite3MemCompare`.

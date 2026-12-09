@@ -46,11 +46,13 @@ impl PageType {
     }
 
     /// Whether this is a leaf (no children).
+    #[inline]
     pub fn is_leaf(self) -> bool {
         matches!(self, PageType::LeafIndex | PageType::LeafTable)
     }
 
     /// Whether this page belongs to a table b-tree (vs. an index b-tree).
+    #[inline]
     pub fn is_table(self) -> bool {
         matches!(self, PageType::InteriorTable | PageType::LeafTable)
     }
@@ -151,21 +153,25 @@ impl BtreePage {
     }
 
     /// This page's type.
+    #[inline]
     pub fn page_type(&self) -> PageType {
         self.page_type
     }
 
     /// Number of cells on this page.
+    #[inline]
     pub fn num_cells(&self) -> usize {
         self.num_cells
     }
 
     /// The right-most child pointer (interior pages only; 0 on leaves).
+    #[inline]
     pub fn right_pointer(&self) -> u32 {
         self.right_pointer
     }
 
     /// This page's number in the database file.
+    #[inline]
     pub fn number(&self) -> u32 {
         self.page.number()
     }
@@ -181,6 +187,7 @@ impl BtreePage {
     }
 
     /// The raw page bytes.
+    #[inline]
     pub fn data(&self) -> &[u8] {
         self.page.data()
     }
@@ -302,7 +309,46 @@ impl BtreePage {
     /// The raw "record cell" bytes of index cell `i`: the `varint(len)` + local
     /// payload (+ overflow pointer), i.e. everything after the optional 4-byte
     /// left-child pointer. Used by the writer to move index entries between pages.
+    #[inline]
     pub fn raw_index_record_cell(&self, i: usize, usable: usize) -> Result<&[u8]> {
+        match self.raw_index_record_cell_local(i, usable) {
+            Some(r) => Ok(r),
+            None => self.raw_index_record_cell_checked(i, usable),
+        }
+    }
+
+    /// The fast path of [`raw_index_record_cell`](Self::raw_index_record_cell):
+    /// a cell whose payload length is a one-byte varint and that has no
+    /// overflow (the record cell is then the length byte plus the payload).
+    /// `None` otherwise, or when anything is out of bounds (the checked path
+    /// then reports it).
+    #[inline]
+    fn raw_index_record_cell_local(&self, i: usize, usable: usize) -> Option<&[u8]> {
+        if i >= self.num_cells {
+            return None;
+        }
+        let interior = match self.page_type {
+            PageType::InteriorIndex => true,
+            PageType::LeafIndex => false,
+            _ => return None,
+        };
+        let data = self.data();
+        let ptr = self.body_offset + if interior { 12 } else { 8 } + 2 * i;
+        let off = be_u16(data.get(ptr..ptr + 2)?, 0) as usize;
+        let key_off = off + if interior { 4 } else { 0 };
+        let plen = *data.get(key_off)? as usize;
+        // A one-byte length below an index page's maxLocal: no overflow.
+        if plen >= 0x80 || plen > (usable.saturating_sub(12) * 64 / 255).saturating_sub(23) {
+            return None;
+        }
+        data.get(key_off..key_off + 1 + plen)
+    }
+
+    /// [`raw_index_record_cell`](Self::raw_index_record_cell) of any cell,
+    /// with every check.
+    #[cold]
+    #[inline(never)]
+    fn raw_index_record_cell_checked(&self, i: usize, usable: usize) -> Result<&[u8]> {
         if self.page_type.is_table() {
             return Err(Error::Corrupt("index record cell on a table page".into()));
         }

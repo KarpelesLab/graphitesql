@@ -4,6 +4,7 @@
 use super::mem::*;
 use crate::error::{Error, Result};
 use crate::util::varint;
+use crate::value::Collation;
 use crate::vm::schema::{KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, KeyInfo};
 use alloc::vec::Vec;
 
@@ -42,33 +43,25 @@ pub fn get_varint32(b: &[u8]) -> (u32, usize) {
     }
 }
 
-/// Big-endian integer of `n` bytes, sign-extended.
-#[inline]
-fn be_int(b: &[u8], n: usize) -> i64 {
-    let mut v: i64 = if b[0] & 0x80 != 0 { -1 } else { 0 };
-    for &x in &b[..n] {
-        v = (v << 8) | x as i64;
-    }
-    v
-}
-
-/// `vdbeRecordDecodeInt` / the integer arms of `sqlite3VdbeSerialGet`.
-#[inline]
+/// `vdbeRecordDecodeInt` / the integer arms of `sqlite3VdbeSerialGet`:
+/// the big-endian, sign-extended integer of serial type `serial_type`
+/// (1..=6, 8, 9; anything else is 0). `b` must hold the field's bytes.
+#[inline(always)]
 pub fn decode_int(serial_type: u32, b: &[u8]) -> i64 {
     match serial_type {
-        1 => be_int(b, 1),
-        2 => be_int(b, 2),
-        3 => be_int(b, 3),
-        4 => be_int(b, 4),
-        5 => be_int(b, 6),
-        6 => be_int(b, 8),
-        8 => 0,
+        1 => b[0] as i8 as i64,
+        2 => i16::from_be_bytes([b[0], b[1]]) as i64,
+        3 => ((i32::from_be_bytes([b[0], b[1], b[2], 0])) >> 8) as i64,
+        4 => i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as i64,
+        5 => (i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0])) >> 16,
+        6 => i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
         9 => 1,
         _ => 0,
     }
 }
 
 /// `sqlite3VdbeSerialGet`: decode one field into `dest`.
+#[inline]
 pub fn serial_get(b: &[u8], serial_type: u32, dest: &mut Mem) {
     match serial_type {
         0 | 10 | 11 => dest.set_null(),
@@ -205,18 +198,72 @@ pub struct UnpackedRecord<'a> {
     pub eq_seen: bool,
     /// `errCode`: non-zero on corruption.
     pub err_code: u8,
+    /// `r1`: the result when the record's first field is smaller than the
+    /// key's (`-1`, or `1` for a DESC first field). Set by
+    /// `find_compare`.
+    pub r1: i8,
+    /// `r2`: the result when the record's first field is larger.
+    pub r2: i8,
+    /// Which comparison `sqlite3VdbeFindCompare` picked: one of the
+    /// `CMP_*` constants.
+    pub cmp_kind: u8,
 }
+
+/// `sqlite3VdbeRecordCompare` (the general comparison).
+const CMP_GENERAL: u8 = 0;
+/// `vdbeRecordCompareInt`.
+const CMP_INT: u8 = 1;
+/// `vdbeRecordCompareString`.
+const CMP_STRING: u8 = 2;
 
 impl<'a> UnpackedRecord<'a> {
     /// A new key over `a_mem[..n_field]`.
     pub fn new(key_info: &'a KeyInfo, a_mem: &'a [Mem], n_field: u16, default_rc: i8) -> Self {
-        UnpackedRecord {
+        let mut r = UnpackedRecord {
             key_info,
             a_mem,
             n_field,
             default_rc,
             eq_seen: false,
             err_code: 0,
+            r1: -1,
+            r2: 1,
+            cmp_kind: CMP_GENERAL,
+        };
+        r.find_compare();
+        r
+    }
+
+    /// `sqlite3VdbeFindCompare`: pick the specialised comparison for a key
+    /// whose first field is an integer or a BINARY-collated string.
+    #[inline]
+    fn find_compare(&mut self) {
+        let ki = self.key_info;
+        if ki.n_all_field > 13 || self.n_field == 0 {
+            return;
+        }
+        let Some(first) = self.a_mem.first() else {
+            return;
+        };
+        let sort0 = ki.a_sort_flags.first().copied().unwrap_or(0);
+        if sort0 != 0 {
+            if sort0 & KEYINFO_ORDER_BIGNULL != 0 {
+                return;
+            }
+            self.r1 = 1;
+            self.r2 = -1;
+        }
+        let flags = first.flags;
+        if flags & MEM_INT != 0 {
+            self.cmp_kind = CMP_INT;
+        } else if flags & (MEM_REAL | MEM_INTREAL | MEM_NULL | MEM_BLOB) == 0
+            && flags & MEM_STR != 0
+            && ki
+                .a_coll
+                .first()
+                .is_none_or(|c| c.as_ref().is_none_or(|c| c.coll == Collation::Binary))
+        {
+            self.cmp_kind = CMP_STRING;
         }
     }
 }
@@ -259,14 +306,11 @@ pub fn record_unpack(key_info: &KeyInfo, rec: &[u8], out: &mut Vec<Mem>) {
 fn compare_text(key_info: &KeyInfo, i: usize, a: &[u8], b: &[u8]) -> i32 {
     match key_info.a_coll.get(i).and_then(|c| c.as_ref()) {
         Some(c) => coll_compare(c, a, b),
-        None => {
-            let n = a.len().min(b.len());
-            match a[..n].cmp(&b[..n]) {
-                core::cmp::Ordering::Less => -1,
-                core::cmp::Ordering::Greater => 1,
-                core::cmp::Ordering::Equal => (a.len() as i64 - b.len() as i64).signum() as i32,
-            }
-        }
+        None => match memcmp_prefix(a, b) {
+            core::cmp::Ordering::Less => -1,
+            core::cmp::Ordering::Greater => 1,
+            core::cmp::Ordering::Equal => (a.len() as i64 - b.len() as i64).signum() as i32,
+        },
     }
 }
 
@@ -274,7 +318,100 @@ fn compare_text(key_info: &KeyInfo, i: usize, a: &[u8], b: &[u8]) -> i32 {
 /// record `key1` against the unpacked key `p2`. Negative if `key1` is
 /// smaller, positive if larger; when all of `p2`'s fields match, returns
 /// `p2.default_rc` and sets `p2.eq_seen`.
+///
+/// This is the `xRecordCompare` that `sqlite3VdbeFindCompare` selected when
+/// the key was built: the integer / string fast paths
+/// (`vdbeRecordCompareInt`, `vdbeRecordCompareString`) or the general one.
+#[inline]
 pub fn sqlite3_vdbe_record_compare(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
+    match p2.cmp_kind {
+        CMP_INT => record_compare_int(key1, p2),
+        CMP_STRING => record_compare_string(key1, p2),
+        _ => record_compare_with_skip(key1, p2, false),
+    }
+}
+
+/// `vdbeRecordCompareInt`: the key's first field is an integer.
+#[inline]
+fn record_compare_int(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
+    let (Some(&h), Some(&serial_type)) = (key1.first(), key1.get(1)) else {
+        return record_compare_with_skip(key1, p2, false);
+    };
+    if h >= 0x80 {
+        return record_compare_with_skip(key1, p2, false);
+    }
+    let a = h as usize;
+    let lhs = match serial_type {
+        1..=6 => {
+            let len = SMALL_TYPE_SIZES[serial_type as usize] as usize;
+            if a + len > key1.len() {
+                return record_compare_with_skip(key1, p2, false);
+            }
+            decode_int(serial_type as u32, &key1[a..])
+        }
+        8 => 0,
+        9 => 1,
+        _ => return record_compare_with_skip(key1, p2, false),
+    };
+    let v = p2.a_mem[0].i;
+    if v > lhs {
+        p2.r1 as i32
+    } else if v < lhs {
+        p2.r2 as i32
+    } else if p2.n_field > 1 {
+        record_compare_with_skip(key1, p2, true)
+    } else {
+        p2.eq_seen = true;
+        p2.default_rc as i32
+    }
+}
+
+/// `vdbeRecordCompareString`: the key's first field is a BINARY string.
+#[inline]
+fn record_compare_string(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
+    let (Some(&h), Some(&t)) = (key1.first(), key1.get(1)) else {
+        return record_compare_with_skip(key1, p2, false);
+    };
+    if h >= 0x80 || t >= 0x80 {
+        // A multi-byte header size or serial type: the general path.
+        return record_compare_with_skip(key1, p2, false);
+    }
+    let serial_type = t as u32;
+    if serial_type < 12 {
+        p2.r1 as i32
+    } else if serial_type & 1 == 0 {
+        p2.r2 as i32
+    } else {
+        let sz_hdr = h as usize;
+        let n_str = ((serial_type - 12) / 2) as usize;
+        if sz_hdr + n_str > key1.len() {
+            p2.err_code = 11;
+            return 0;
+        }
+        let a = &key1[sz_hdr..sz_hdr + n_str];
+        let b = &p2.a_mem[0].z;
+        match memcmp_prefix(a, b) {
+            core::cmp::Ordering::Greater => p2.r2 as i32,
+            core::cmp::Ordering::Less => p2.r1 as i32,
+            core::cmp::Ordering::Equal => {
+                if n_str > b.len() {
+                    p2.r2 as i32
+                } else if n_str < b.len() {
+                    p2.r1 as i32
+                } else if p2.n_field > 1 {
+                    record_compare_with_skip(key1, p2, true)
+                } else {
+                    p2.eq_seen = true;
+                    p2.default_rc as i32
+                }
+            }
+        }
+    }
+}
+
+/// `sqlite3VdbeRecordCompareWithSkip`: the general comparison; with `skip`
+/// the first fields are known to be equal and are not compared again.
+fn record_compare_with_skip(key1: &[u8], p2: &mut UnpackedRecord, skip: bool) -> i32 {
     let n_key1 = key1.len();
     if n_key1 == 0 {
         p2.err_code = 11;
@@ -293,6 +430,22 @@ pub fn sqlite3_vdbe_record_compare(key1: &[u8], p2: &mut UnpackedRecord) -> i32 
     if p2.n_field == 0 {
         p2.eq_seen = true;
         return p2.default_rc as i32;
+    }
+    if skip {
+        // The tail of the loop below after an equal first field (which the
+        // caller compared), so the result is the same as without `skip`.
+        let (t, n) = get_varint32(&key1[idx1.min(n_key1)..]);
+        i = 1;
+        d1 += serial_type_len(t) as usize;
+        if d1 > n_key1 {
+            p2.eq_seen = true;
+            return p2.default_rc as i32;
+        }
+        idx1 += n;
+        if idx1 >= sz_hdr1 {
+            p2.err_code = 11;
+            return 0;
+        }
     }
     loop {
         let rhs = &p2.a_mem[i];
@@ -390,8 +543,7 @@ pub fn sqlite3_vdbe_record_compare(key1: &[u8], p2: &mut UnpackedRecord) -> i32 
                         rc = (n_str as i64 - rhs.i).signum() as i32;
                     }
                 } else {
-                    let n = n_str.min(rhs.n());
-                    rc = match a[..n].cmp(&rhs.z[..n]) {
+                    rc = match memcmp_prefix(a, &rhs.z) {
                         core::cmp::Ordering::Less => -1,
                         core::cmp::Ordering::Greater => 1,
                         core::cmp::Ordering::Equal => {
@@ -504,6 +656,68 @@ mod tests {
         let mut r = UnpackedRecord::new(&ki, &mems, mems.len() as u16, -1);
         assert_eq!(sqlite3_vdbe_record_compare(&out, &mut r), -1);
         assert!(r.eq_seen);
+    }
+
+    #[test]
+    fn fast_compares_match_general() {
+        let vals = [
+            Value::Null,
+            Value::Integer(0),
+            Value::Integer(1),
+            Value::Integer(-1),
+            Value::Integer(127),
+            Value::Integer(-129),
+            Value::Integer(40000),
+            Value::Integer(-9_000_000),
+            Value::Integer(1 << 33),
+            Value::Integer(-(1 << 45)),
+            Value::Integer(i64::MAX),
+            Value::Integer(i64::MIN),
+            Value::Real(0.5),
+            Value::Real(-1e10),
+            Value::Text("".into()),
+            Value::Text("a".into()),
+            Value::Text("ab".into()),
+            Value::Text("abc".into()),
+            Value::Text("b".into()),
+            Value::Blob(alloc::vec![]),
+            Value::Blob(alloc::vec![0x61, 0x62]),
+        ];
+        let tails = [
+            Value::Integer(3),
+            Value::Integer(7),
+            Value::Text("z".into()),
+        ];
+        for desc in [0u8, KEYINFO_ORDER_DESC] {
+            let mut ki = KeyInfo::alloc(2, 0);
+            ki.a_sort_flags[0] = desc;
+            for a in &vals {
+                for ta in &tails {
+                    let rec = encode_record(&[a.clone(), ta.clone()]);
+                    for b in &vals {
+                        for nf in 1..=2u16 {
+                            for tb in &tails {
+                                for drc in [-1i8, 0, 1] {
+                                    let mut mems = [Mem::default(), Mem::default()];
+                                    mems[0].set_value(b);
+                                    mems[1].set_value(tb);
+                                    let mut fast = UnpackedRecord::new(&ki, &mems, nf, drc);
+                                    let mut slow = UnpackedRecord::new(&ki, &mems, nf, drc);
+                                    slow.cmp_kind = CMP_GENERAL;
+                                    let x = sqlite3_vdbe_record_compare(&rec, &mut fast);
+                                    let y = sqlite3_vdbe_record_compare(&rec, &mut slow);
+                                    assert_eq!(
+                                        (x.signum(), fast.eq_seen, fast.err_code),
+                                        (y.signum(), slow.eq_seen, slow.err_code),
+                                        "{a:?},{ta:?} vs {b:?},{tb:?} nf={nf} desc={desc}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

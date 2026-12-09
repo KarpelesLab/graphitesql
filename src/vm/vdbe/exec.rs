@@ -587,6 +587,10 @@ impl<'v> VdbeExec<'v> {
                 && c.i_db.max(0) == i_db
             {
                 c.bt.save_position(pg)?;
+                // Drop the cached row's page too, so that the write does not
+                // have to copy it (the next OP_Column re-seeks anyway).
+                c.row.page = None;
+                c.cache_status = CACHE_STALE;
             }
         }
         self.save_frame_cursors(pg, i_db, root)
@@ -2106,7 +2110,7 @@ impl<'v> VdbeExec<'v> {
                         continue;
                     }
                     let pg = cur_pg(&c.eph, env.db(c.i_db));
-                    let (page, pl) = c.bt.payload_info(pg.usable_size())?;
+                    let (page, pl) = c.bt.payload_info(c.bt.usable())?;
                     if pl.overflow == 0 {
                         if pl.local_offset + pl.local_len > page.data().len() {
                             return Err(corrupt());

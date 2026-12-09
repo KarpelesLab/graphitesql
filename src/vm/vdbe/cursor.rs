@@ -73,6 +73,17 @@ pub struct BtCursor {
     /// and may be reused. Anything that saves the cursor position (a write
     /// elsewhere) drops them.
     pub reuse_pages: bool,
+    /// Whether the cursor still sits where its last
+    /// [`index_moveto`](Self::index_moveto) left it, on a leaf, with no
+    /// write to the b-tree since: the seek result then places an
+    /// `OP_IdxInsert` of the sought key without re-checking the slot
+    /// (`sqlite3BtreeInsert` trusting `seekResult`). Every other movement
+    /// or write clears it.
+    seek_valid: bool,
+    /// The database's usable page size, read from the pager whenever the
+    /// root page is loaded (so the row-reading paths need not ask the
+    /// pager for it on every row).
+    usable: usize,
 }
 
 impl BtCursor {
@@ -89,6 +100,8 @@ impl BtCursor {
             p_key: None,
             spare: Vec::new(),
             reuse_pages: false,
+            seek_valid: false,
+            usable: 0,
         }
     }
 
@@ -110,6 +123,8 @@ impl BtCursor {
             p_key: None,
             spare,
             reuse_pages: false,
+            seek_valid: false,
+            usable: 0,
         };
     }
 
@@ -121,6 +136,7 @@ impl BtCursor {
 
     /// `sqlite3BtreeClearCursor`.
     pub fn clear(&mut self) {
+        self.seek_valid = false;
         self.stack.clear();
         self.spare.clear();
         self.p_key = None;
@@ -159,6 +175,7 @@ impl BtCursor {
 
     /// `moveToRoot`: returns `Ok(false)` for `SQLITE_EMPTY`.
     pub fn move_to_root(&mut self, pg: &dyn PageSource) -> Result<bool> {
+        self.seek_valid = false;
         if self.e_state >= CURSOR_REQUIRESEEK {
             if self.e_state == CURSOR_FAULT {
                 return Err(corrupt("cursor fault"));
@@ -172,6 +189,7 @@ impl BtCursor {
             }
             let root = self.load(pg, self.root)?;
             self.stack.push((root, 0));
+            self.usable = pg.usable_size();
         } else if self.reuse_pages {
             self.spare.clear();
             let below = self.stack.drain(1..).map(|(p, _)| p);
@@ -278,7 +296,28 @@ impl BtCursor {
     }
 
     /// `sqlite3BtreeNext`: `Ok(false)` is `SQLITE_DONE`.
+    #[inline]
     pub fn next(&mut self, pg: &dyn PageSource) -> Result<bool> {
+        // The common case inline (as in C): a valid cursor on a leaf that
+        // has a next cell.
+        if self.e_state == CURSOR_VALID
+            && let Some((p, ix)) = self.stack.last_mut()
+            && *ix + 1 < p.num_cells()
+            && p.page_type().is_leaf()
+        {
+            *ix += 1;
+            self.seek_valid = false;
+            self.at_last = false;
+            return Ok(true);
+        }
+        self.next_slow(pg)
+    }
+
+    /// [`next`](Self::next) off the end of a page, or of a cursor that is
+    /// not valid (`btreeNext`).
+    #[inline(never)]
+    fn next_slow(&mut self, pg: &dyn PageSource) -> Result<bool> {
+        self.seek_valid = false;
         self.at_last = false;
         if self.e_state != CURSOR_VALID {
             self.restore(pg)?;
@@ -316,7 +355,7 @@ impl BtCursor {
                 }
             }
             if self.is_intkey() {
-                return self.next(pg);
+                return self.next_slow(pg);
             }
             return Ok(true);
         }
@@ -328,6 +367,7 @@ impl BtCursor {
 
     /// `sqlite3BtreePrevious`: `Ok(false)` is `SQLITE_DONE`.
     pub fn previous(&mut self, pg: &dyn PageSource) -> Result<bool> {
+        self.seek_valid = false;
         self.at_last = false;
         if self.e_state != CURSOR_VALID {
             self.restore(pg)?;
@@ -369,6 +409,7 @@ impl BtCursor {
         int_key: i64,
         bias_right: bool,
     ) -> Result<i32> {
+        self.seek_valid = false;
         if self.e_state == CURSOR_VALID && self.page().page_type().is_leaf() {
             let cur = match self.page().table_key(self.ix()) {
                 Some(k) => k,
@@ -516,19 +557,18 @@ impl BtCursor {
         }
     }
 
-    /// Compare index cell `idx` of the current page with `key`.
-    fn index_cell_compare(
+    /// Compare index cell `idx` of the current page with `key` (a cell
+    /// that spills to overflow pages, or a malformed one).
+    #[cold]
+    #[inline(never)]
+    fn index_cell_compare_slow(
         &self,
         pg: &dyn PageSource,
         idx: usize,
         key: &mut UnpackedRecord,
-        scratch: &mut Vec<u8>,
+        usable: usize,
     ) -> Result<i32> {
         let p = self.page();
-        let usable = pg.usable_size();
-        if let Some(rec) = p.index_cell_local(idx, usable) {
-            return Ok(sqlite3_vdbe_record_compare(rec, key));
-        }
         let cell = p.index_cell(idx, usable)?;
         let pl = cell.payload;
         if pl.overflow == 0 {
@@ -538,8 +578,8 @@ impl BtCursor {
                 .ok_or_else(|| corrupt("index cell"))?;
             Ok(sqlite3_vdbe_record_compare(rec, key))
         } else {
-            *scratch = read_payload(pg, p.data(), &pl)?;
-            Ok(sqlite3_vdbe_record_compare(scratch, key))
+            let buf = read_payload(pg, p.data(), &pl)?;
+            Ok(sqlite3_vdbe_record_compare(&buf, key))
         }
     }
 
@@ -549,16 +589,21 @@ impl BtCursor {
         if !self.move_to_root(pg)? {
             return Ok(-1);
         }
-        let mut scratch = Vec::new();
+        let usable = pg.usable_size();
         loop {
-            let n = self.page().num_cells();
-            let leaf = self.page().page_type().is_leaf();
+            let (n, leaf) = {
+                let p = self.page();
+                (p.num_cells(), p.page_type().is_leaf())
+            };
             let mut lwr: i64 = 0;
             let mut upr: i64 = n as i64 - 1;
             let mut idx: i64 = upr >> 1;
             let mut c;
             loop {
-                c = self.index_cell_compare(pg, idx as usize, key, &mut scratch)?;
+                c = match self.page().index_cell_local(idx as usize, usable) {
+                    Some(rec) => sqlite3_vdbe_record_compare(rec, key),
+                    None => self.index_cell_compare_slow(pg, idx as usize, key, usable)?,
+                };
                 if key.err_code != 0 {
                     return Err(corrupt("index record"));
                 }
@@ -577,6 +622,7 @@ impl BtCursor {
             }
             if leaf {
                 self.set_ix(idx as usize);
+                self.seek_valid = true;
                 return Ok(c);
             }
             let lwr = lwr as usize;
@@ -587,7 +633,7 @@ impl BtCursor {
     }
 
     /// `sqlite3BtreeIntegerKey`: the rowid at the cursor (table b-tree).
-    #[inline]
+    #[inline(always)]
     pub fn integer_key(&self) -> Result<i64> {
         let p = self.page();
         if p.page_type() == PageType::LeafTable
@@ -596,6 +642,13 @@ impl BtCursor {
             return Ok(k);
         }
         p.table_leaf_rowid(self.ix())
+    }
+
+    /// The usable page size of the cursor's database (valid while the
+    /// cursor holds a page).
+    #[inline]
+    pub fn usable(&self) -> usize {
+        self.usable
     }
 
     /// The current cell's payload location and page (`getCellInfo`).
@@ -631,7 +684,7 @@ impl BtCursor {
         scratch: &mut Vec<u8>,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R> {
-        let (p, pl) = self.payload_info(pg.usable_size())?;
+        let (p, pl) = self.payload_info(self.usable)?;
         if pl.overflow == 0 {
             let rec = p
                 .data()
@@ -645,7 +698,7 @@ impl BtCursor {
 
     /// Copy the whole payload at the cursor into `out` (`sqlite3BtreePayload`).
     pub fn payload_into(&self, pg: &dyn PageSource, out: &mut Vec<u8>) -> Result<()> {
-        let (p, pl) = self.payload_info(pg.usable_size())?;
+        let (p, pl) = self.payload_info(self.usable)?;
         out.clear();
         if pl.overflow == 0 {
             out.extend_from_slice(
@@ -662,6 +715,7 @@ impl BtCursor {
     /// `saveCursorPosition` (for a valid cursor) or `btreeReleaseAllCursorPages`
     /// (otherwise): called before the b-tree under the cursor is modified.
     pub fn save_position(&mut self, pg: &dyn PageSource) -> Result<()> {
+        self.seek_valid = false;
         self.spare.clear();
         if self.e_state == CURSOR_VALID || self.e_state == CURSOR_SKIPNEXT {
             if self.e_state == CURSOR_SKIPNEXT {
@@ -689,6 +743,7 @@ impl BtCursor {
     /// Record that the cursor is logically at rowid `rowid` (table) or key
     /// `key` (index) after a write, to be re-seeked lazily.
     pub fn save_key(&mut self, rowid: i64, key: Option<&[u8]>) {
+        self.seek_valid = false;
         self.stack.clear();
         self.spare.clear();
         self.at_last = false;
@@ -707,6 +762,7 @@ impl BtCursor {
             return Err(corrupt("cursor fault"));
         }
         self.e_state = CURSOR_INVALID;
+        self.seek_valid = false;
         self.stack.clear();
         let skip = if let Some(k) = self.p_key.take() {
             let ki = self.key_info.clone().ok_or_else(|| corrupt("saved key"))?;
@@ -774,6 +830,7 @@ impl BtCursor {
         payload: &[u8],
         seek: Option<i32>,
     ) -> Result<()> {
+        self.seek_valid = false;
         let loc = match seek {
             Some(loc) if loc != 0 && self.e_state == CURSOR_VALID => loc,
             _ => self.table_moveto(&*wp, key, false)?,
@@ -781,7 +838,7 @@ impl BtCursor {
         let hint = self.leaf_slot(loc);
         let at_last = self.at_last && loc < 0;
         // Release the leaf before editing it, so the pager need not copy it.
-        let leaf = self.stack.pop();
+        let leaf = self.stack.pop().map(|_| ());
         let placed = crate::btree::writer::insert_table_at(wp, self.root, key, payload, hint)?;
         match (placed, hint, leaf) {
             (true, Some(h), Some(_)) => {
@@ -801,9 +858,10 @@ impl BtCursor {
     /// rebalancing the cursor stays on it with `skipNext` set (so `Next` /
     /// `Prev` step to the right neighbour), else it saves the deleted key.
     pub fn delete_table_row(&mut self, wp: &mut WritePager) -> Result<()> {
+        self.seek_valid = false;
         let rowid = self.integer_key()?;
         let hint = self.leaf_slot(0);
-        let leaf = self.stack.pop();
+        let leaf = self.stack.pop().map(|_| ());
         let kept = crate::btree::writer::delete_table_at(wp, self.root, rowid, hint)?;
         match (kept, hint, leaf) {
             (Some(true), Some(h), Some(_)) => {
@@ -874,11 +932,12 @@ impl BtCursor {
         scratch: &mut Vec<Mem>,
     ) -> Result<()> {
         let (loc, fresh) = match seek {
-            Some(loc) if loc != 0 && self.e_state == CURSOR_VALID => (Some(loc), false),
+            Some(loc) if loc != 0 && self.e_state == CURSOR_VALID => (Some(loc), self.seek_valid),
             _ => (self.seek_record(&*wp, record, scratch)?, true),
         };
+        self.seek_valid = false;
         let hint = loc.and_then(|l| self.index_leaf_hint(l));
-        let leaf = self.stack.pop();
+        let leaf = self.stack.pop().map(|_| ());
         let placed = crate::btree::index_writer::insert_index_hinted(
             wp, self.root, record, colls, descs, hint, fresh,
         )?;
@@ -906,8 +965,9 @@ impl BtCursor {
         colls: &[Collation],
         descs: &[bool],
     ) -> Result<bool> {
+        self.seek_valid = false;
         let hint = self.index_leaf_hint(0);
-        let leaf = self.stack.pop();
+        let leaf = self.stack.pop().map(|_| ());
         let kept =
             crate::btree::index_writer::delete_index_at(wp, self.root, record, colls, descs, hint)?;
         match (kept, hint, leaf) {
