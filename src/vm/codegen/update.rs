@@ -830,7 +830,7 @@ pub fn sqlite3_update_impl(
             }
             addr_open = p.v.add_op2(OP_OpenEphemeral, i_eph, n_eph_col);
             if let Some(k) = pk.as_ref() {
-                let mut ki = sqlite3_key_info_of_index(k)?;
+                let mut ki = sqlite3_key_info_of_index(p, k)?;
                 ki.n_all_field = n_eph_col as u16;
                 p.v.append_p4(P4::KeyInfo(Rc::new(ki)));
             }

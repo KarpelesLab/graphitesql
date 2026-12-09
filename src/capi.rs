@@ -2250,50 +2250,130 @@ pub unsafe extern "C" fn sqlite3_result_error(
 
 type XCompare =
     Option<unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, *const c_void) -> c_int>;
+type XDestroy = Option<unsafe extern "C" fn(*mut c_void)>;
+type XCollNeeded = Option<unsafe extern "C" fn(*mut c_void, *mut sqlite3, c_int, *const c_char)>;
+type XCollNeeded16 = Option<unsafe extern "C" fn(*mut c_void, *mut sqlite3, c_int, *const c_void)>;
 
-/// Register a custom collating sequence callable as `COLLATE zName` in SQL. The
-/// comparison receives the two operands as byte buffers and returns
-/// negative/zero/positive like `memcmp`. Only UTF-8 (`eTextRep == SQLITE_UTF8`)
-/// is meaningful here. A NULL `xCompare` (deregistration) yields `SQLITE_ERROR`.
+pub const SQLITE_UTF16LE: c_int = 2;
+pub const SQLITE_UTF16BE: c_int = 3;
+pub const SQLITE_UTF16: c_int = 4;
+pub const SQLITE_ANY: c_int = 5;
+pub const SQLITE_UTF16_ALIGNED: c_int = 8;
+
+/// The application pointer of a collation and its destructor: `xDestroy(pArg)`
+/// runs when the last copy of the sequence goes (it was replaced or removed
+/// and no prepared program holds it any more, or the connection closed).
+struct CollArg {
+    arg: *mut c_void,
+    destroy: XDestroy,
+}
+
+impl Drop for CollArg {
+    fn drop(&mut self) {
+        if let Some(d) = self.destroy {
+            unsafe { d(self.arg) };
+        }
+    }
+}
+
+std::thread_local! {
+    /// While a collation-needed callback runs: the connection it was called
+    /// for and its registry, so that the `sqlite3_create_collation` the
+    /// callback makes registers straight into the registry (the connection
+    /// is in the middle of preparing a statement).
+    static COLL_NEEDED: core::cell::Cell<Option<(usize, *const crate::Collations)>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// `createCollation` (main.c): register, replace or (NULL `xCompare`) remove
+/// the sequence `name` for encoding `enc` on `db`.
+unsafe fn create_collation(
+    db: *mut sqlite3,
+    name: &str,
+    enc: c_int,
+    p_arg: *mut c_void,
+    x_compare: XCompare,
+    x_destroy: XDestroy,
+) -> c_int {
+    let enc2 = match enc {
+        SQLITE_UTF16 | SQLITE_UTF16_ALIGNED => {
+            if cfg!(target_endian = "little") {
+                SQLITE_UTF16LE
+            } else {
+                SQLITE_UTF16BE
+            }
+        }
+        e => e,
+    };
+    let enc = match enc2 {
+        SQLITE_UTF8 => crate::TextEncoding::Utf8,
+        SQLITE_UTF16LE => crate::TextEncoding::Utf16Le,
+        SQLITE_UTF16BE => crate::TextEncoding::Utf16Be,
+        _ => return SQLITE_MISUSE,
+    };
+    let coll = x_compare.map(|cmp| {
+        let ctx = CollArg {
+            arg: p_arg,
+            destroy: x_destroy,
+        };
+        crate::CustomCollation::with_encoding(name, enc, move |x: &[u8], y: &[u8]| {
+            let r = unsafe {
+                cmp(
+                    ctx.arg,
+                    x.len() as c_int,
+                    x.as_ptr() as *const c_void,
+                    y.len() as c_int,
+                    y.as_ptr() as *const c_void,
+                )
+            };
+            r.cmp(&0)
+        })
+    });
+    // Inside the collation-needed callback of this connection: register in
+    // the registry the callback was handed.
+    if let Some((cur, colls)) = COLL_NEEDED.with(|c| c.get())
+        && cur == db as usize
+    {
+        let colls = unsafe { &*colls };
+        match coll {
+            Some(c) => colls.add(c),
+            None => {
+                colls.remove_collation_encoding(name, enc);
+            }
+        }
+        return SQLITE_OK;
+    }
+    let db = unsafe { &mut *db };
+    match coll {
+        Some(c) => db.conn.add_collation(c),
+        None => {
+            db.conn.remove_collation_encoding(name, enc);
+        }
+    }
+    db.errcode = SQLITE_OK;
+    db.errmsg = None;
+    SQLITE_OK
+}
+
+/// Register a custom collating sequence callable as `COLLATE zName` in SQL on
+/// this connection. The comparison receives the two operands in encoding
+/// `eTextRep` (`SQLITE_UTF8`, `SQLITE_UTF16LE`, `SQLITE_UTF16BE`, or
+/// `SQLITE_UTF16` for the native order) and returns negative/zero/positive
+/// like `memcmp`. A NULL `xCompare` removes the registration.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_create_collation(
     db: *mut sqlite3,
     z_name: *const c_char,
-    _e_text_rep: c_int,
+    e_text_rep: c_int,
     p_arg: *mut c_void,
     x_compare: XCompare,
 ) -> c_int {
-    if db.is_null() {
-        return SQLITE_ERROR;
-    }
-    let db = unsafe { &mut *db };
-    let name = unsafe { cstr(z_name) }.to_string();
-    match x_compare {
-        Some(cmp) => {
-            // Capture the app pointer as an integer so the closure stays `Send`.
-            let arg = p_arg as usize;
-            db.conn.register_collation(&name, move |x: &str, y: &str| {
-                let xb = x.as_bytes();
-                let yb = y.as_bytes();
-                let r = unsafe {
-                    cmp(
-                        arg as *mut c_void,
-                        xb.len() as c_int,
-                        xb.as_ptr() as *const c_void,
-                        yb.len() as c_int,
-                        yb.as_ptr() as *const c_void,
-                    )
-                };
-                r.cmp(&0)
-            });
-            SQLITE_OK
-        }
-        None => SQLITE_ERROR,
-    }
+    unsafe { sqlite3_create_collation_v2(db, z_name, e_text_rep, p_arg, x_compare, None) }
 }
 
-/// Like `sqlite3_create_collation` with a destructor for the app pointer (which
-/// this shim never invokes, since collations live for the process); delegates.
+/// Like `sqlite3_create_collation`, with a destructor for the app pointer,
+/// called once the sequence is replaced or removed (and no longer used by a
+/// prepared statement) or the connection closes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_create_collation_v2(
     db: *mut sqlite3,
@@ -2301,9 +2381,98 @@ pub unsafe extern "C" fn sqlite3_create_collation_v2(
     e_text_rep: c_int,
     p_arg: *mut c_void,
     x_compare: XCompare,
-    _x_destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+    x_destroy: XDestroy,
 ) -> c_int {
-    unsafe { sqlite3_create_collation(db, z_name, e_text_rep, p_arg, x_compare) }
+    if db.is_null() || z_name.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let name = unsafe { cstr(z_name) }.to_string();
+    unsafe { create_collation(db, &name, e_text_rep, p_arg, x_compare, x_destroy) }
+}
+
+/// `sqlite3_create_collation` with the name in native-endian UTF-16.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_create_collation16(
+    db: *mut sqlite3,
+    z_name: *const c_void,
+    e_text_rep: c_int,
+    p_arg: *mut c_void,
+    x_compare: XCompare,
+) -> c_int {
+    if db.is_null() || z_name.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let name = unsafe { utf16_to_string(z_name, -1) };
+    unsafe { create_collation(db, &name, e_text_rep, p_arg, x_compare, None) }
+}
+
+/// Install the collation-needed callback for `db` (replacing any earlier one,
+/// including a `sqlite3_collation_needed16` one): when a statement being
+/// prepared names a collating sequence the connection lacks,
+/// `xCollNeeded(pArg, db, eTextRep, zName)` runs and may register it with
+/// `sqlite3_create_collation`. A NULL callback removes it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_collation_needed(
+    db: *mut sqlite3,
+    p_arg: *mut c_void,
+    x_coll_needed: XCollNeeded,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let dbp = db as usize;
+    let arg = p_arg as usize;
+    let conn = unsafe { &(*db).conn };
+    match x_coll_needed {
+        None => conn.clear_collation_needed(),
+        Some(cb) => conn.collation_needed(move |colls, enc, name| {
+            let Ok(z) = CString::new(name) else { return };
+            let enc = crate::collation::enc_code(enc) as c_int;
+            with_coll_needed(dbp, colls, || unsafe {
+                cb(arg as *mut c_void, dbp as *mut sqlite3, enc, z.as_ptr())
+            });
+        }),
+    }
+    SQLITE_OK
+}
+
+/// `sqlite3_collation_needed` with the name passed in native-endian UTF-16.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_collation_needed16(
+    db: *mut sqlite3,
+    p_arg: *mut c_void,
+    x_coll_needed16: XCollNeeded16,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let dbp = db as usize;
+    let arg = p_arg as usize;
+    let conn = unsafe { &(*db).conn };
+    match x_coll_needed16 {
+        None => conn.clear_collation_needed(),
+        Some(cb) => conn.collation_needed(move |colls, enc, name| {
+            let z = str_to_utf16_nul(name);
+            let enc = crate::collation::enc_code(enc) as c_int;
+            with_coll_needed(dbp, colls, || unsafe {
+                cb(
+                    arg as *mut c_void,
+                    dbp as *mut sqlite3,
+                    enc,
+                    z.as_ptr() as *const c_void,
+                )
+            });
+        }),
+    }
+    SQLITE_OK
+}
+
+/// Run a collation-needed callback with [`COLL_NEEDED`] set (and restored
+/// afterwards, for nested connections).
+fn with_coll_needed(db: usize, colls: &crate::Collations, f: impl FnOnce()) {
+    let prev = COLL_NEEDED.with(|c| c.replace(Some((db, colls as *const _))));
+    f();
+    COLL_NEEDED.with(|c| c.set(prev));
 }
 
 // --- UTF-16 entry points ------------------------------------------------------

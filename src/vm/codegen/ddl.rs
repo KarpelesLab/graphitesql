@@ -436,6 +436,7 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
     let save_vars = core::mem::take(&mut p.vars);
     p.vars.a_db = save_vars.a_db.clone();
     p.vars.like_case = save_vars.like_case;
+    p.vars.colls = save_vars.colls.clone();
     let save_schema = Rc::clone(&p.schema);
     let mut tables = save_schema.tables.clone();
     tables.push(Rc::new(schema_table()?));
@@ -653,7 +654,7 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
     // The parse actions, then sqlite3EndTable's checks.
     let mut attempts = Vec::new();
     let max_col = usize::try_from(p.ddl.column_limit).unwrap_or(0);
-    let built = crate::vm::schema::build_table(ct, 0, &mut attempts, true, max_col);
+    let built = crate::vm::schema::build_table(ct, 0, &mut attempts, Some(&*p), max_col);
     // An unknown table option stops the parse unless it is the last token
     // (then sqlite3EndTable runs too, and its error wins).
     let bad_option = ct.bad_table_option.as_deref().map(|o| {
@@ -1021,7 +1022,7 @@ fn create_index_resolve(p: &mut Parse, tab: &Rc<Table>, ci: &ast::CreateIndex) -
             _ => None,
         });
         if let Some(z) = z_coll
-            && crate::vm::schema::sqlite3_locate_coll_seq(&z).is_none()
+            && p.locate_coll_seq(&z).is_none()
         {
             let msg = format!("no such collation sequence: {z}");
             p.z_err_msg = Some(msg.clone());
@@ -1200,7 +1201,7 @@ fn sqlite3_refill_index(
     p.n_tab += 1;
     let i_idx = p.n_tab;
     p.n_tab += 1;
-    let key = Rc::new(sqlite3_key_info_of_index(ix)?);
+    let key = Rc::new(sqlite3_key_info_of_index(p, ix)?);
     let i_sorter = p.n_tab;
     p.n_tab += 1;
     p.v.add_op4(
@@ -2327,7 +2328,7 @@ pub fn sqlite3_reindex(p: &mut Parse, schema: Option<&str>, name: Option<&str>) 
             is_expr_idx = true;
             b_match = true;
         }
-        if z_db.is_none() && crate::vm::schema::sqlite3_locate_coll_seq(z).is_some() {
+        if z_db.is_none() && p.locate_coll_seq(z).is_some() {
             z_coll = Some(z);
             b_match = true;
         }

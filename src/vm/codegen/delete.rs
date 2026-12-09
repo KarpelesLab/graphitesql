@@ -523,7 +523,7 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
             i_eph_cur = p.n_tab;
             p.n_tab += 1;
             addr_eph_open = p.v.add_op2(OP_OpenEphemeral, i_eph_cur, n_pk);
-            let k = sqlite3_key_info_of_index(pk)?;
+            let k = sqlite3_key_info_of_index(p, pk)?;
             p.v.append_p4(P4::KeyInfo(Rc::new(k)));
         }
     }

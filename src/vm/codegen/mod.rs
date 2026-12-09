@@ -161,6 +161,13 @@ impl Parse {
         self.schema.enc.max(1)
     }
 
+    /// `sqlite3LocateCollSeq(pParse, zName)`: the connection's collating
+    /// sequence `name` for `ENC(db)` (asking the collation-needed callback
+    /// if it is missing), or `None`.
+    pub fn locate_coll_seq(&self, name: &str) -> Option<crate::vm::schema::CollSeq> {
+        crate::vm::schema::sqlite3_locate_coll_seq(self.vars.colls.as_deref(), self.enc(), name)
+    }
+
     /// `db->aDb[1..]` (schema-shapes area): TEMP, then the attached
     /// databases; empty for an empty TEMP only. Kept in the parser state
     /// ([`VarList::a_db`]) so that sub-parses see it.
@@ -445,12 +452,12 @@ fn apply_enc(v: &mut crate::vm::vdbe::Vdbe, enc: u8) {
     let fix = |ops: &mut [crate::vm::vdbe::VdbeOp]| {
         for op in ops {
             match &mut op.p4 {
-                P4::CollSeq(c) if c.coll == crate::value::Collation::Binary => c.enc = enc,
+                P4::CollSeq(c) if c.coll.is_binary() => c.enc = enc,
                 P4::KeyInfo(k) => {
                     let k = Rc::make_mut(k);
                     k.enc = enc;
                     for c in k.a_coll.iter_mut().flatten() {
-                        if c.coll == crate::value::Collation::Binary {
+                        if c.coll.is_binary() {
                             c.enc = enc;
                         }
                     }
@@ -523,6 +530,10 @@ pub struct PrepareCtx {
     /// The aggregate functions registered on the connection (lowercased
     /// names; see `VarList::app_aggs`).
     pub app_aggs: Vec<String>,
+    // collation registry (appended field):
+    /// The connection's collating sequences and collation-needed callback
+    /// (`db->aCollSeq`, `db->xCollNeeded`); `None`: the built-ins only.
+    pub colls: Option<Rc<crate::collation::Collations>>,
 }
 
 /// [`sqlite3_prepare`] with the connection state of `ctx`.
@@ -592,6 +603,7 @@ fn sqlite3_prepare_once(stmt: &Statement, schema: Rc<VmSchema>, ctx: PrepareCtx)
     if !ctx.app_aggs.is_empty() {
         p.vars.app_aggs = Some(Rc::new(ctx.app_aggs));
     }
+    p.vars.colls = ctx.colls;
     let r = match stmt {
         Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s),
         Statement::Insert(i) => insert::sqlite3_insert(&mut p, i),

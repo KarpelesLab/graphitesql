@@ -340,6 +340,7 @@ impl Connection {
             like_case: self.vm_like_case(),
             app_modules: self.vm_app_modules(),
             app_aggs: self.aggregates.keys().cloned().collect(),
+            colls: Some(self.vm_collations()),
             ..Default::default()
         };
         let prog = vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx)?;
@@ -561,6 +562,7 @@ impl Connection {
                 .collect(),
             app_aggs: self.aggregates.keys().cloned().collect(),
             a_db: self.vm_a_db().unwrap_or_default(),
+            colls: Some(self.vm_collations()),
             ..Default::default()
         };
         vm::codegen::sqlite3_prepare_ctx(&stmt, schema, ctx).map(|_| ())
@@ -594,8 +596,13 @@ impl Connection {
                 d.schema = d.schema.with_app_vtabs(&mods);
             }
         }
-        let plan =
-            vm::planner::explain::sqlite3_prepare_eqp_db(stmt, schema, a_db, self.vm_like_case())?;
+        let plan = vm::planner::explain::sqlite3_prepare_eqp_db(
+            stmt,
+            schema,
+            a_db,
+            self.vm_like_case(),
+            Some(self.vm_collations()),
+        )?;
         Ok(QueryResult {
             columns: ["id", "parent", "notused", "detail"]
                 .iter()

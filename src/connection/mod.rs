@@ -444,6 +444,11 @@ pub struct Connection {
     /// The main catalog as the failing ALTER TABLE program left it, before
     /// the statement rollback (installed as the stale schema).
     vm_stale_catalog: core::cell::RefCell<Option<Schema>>,
+    // Collations (field appended at the end):
+    /// The connection's collating sequences and collation-needed callback
+    /// (`db->aCollSeq`, `db->xCollNeeded`), shared with the statements it
+    /// prepares.
+    collations: Rc<crate::collation::Collations>,
 }
 
 /// planner package: `(schema cookie, sqlite_stat1 loads)`.
@@ -652,6 +657,7 @@ impl Connection {
             misc: Default::default(),
             vm_stale_main: core::cell::Cell::new(false),
             vm_stale_catalog: core::cell::RefCell::new(None),
+            collations: Default::default(),
         })
     }
 
@@ -731,6 +737,7 @@ impl Connection {
             misc: Default::default(),
             vm_stale_main: core::cell::Cell::new(false),
             vm_stale_catalog: core::cell::RefCell::new(None),
+            collations: Default::default(),
         })
     }
 
@@ -1244,27 +1251,119 @@ impl Connection {
             .insert(name.to_ascii_lowercase(), Box::new(factory));
     }
 
-    /// Register (or replace) a custom collating sequence callable as
-    /// `COLLATE <name>` in SQL — the equivalent of `sqlite3_create_collation`.
-    /// `cmp` compares two text values. Requires `std`.
+    /// Register (or replace) a collating sequence callable as `COLLATE <name>`
+    /// in SQL on **this connection** — `sqlite3_create_collation(db, name,
+    /// SQLITE_UTF8, …)`. `cmp` compares two text values (text that is not
+    /// valid UTF-8 reaches it through `String::from_utf8_lossy`). Names are
+    /// case-insensitive; registering a built-in name (`NOCASE`, …) overrides
+    /// it for explicit `COLLATE` uses on this connection.
     ///
-    /// The registry is process-global (shared across connections), so a name
-    /// registered here resolves in any connection; re-registering a name replaces
-    /// its function. A database whose schema declares a column/index
-    /// `COLLATE <name>` needs `<name>` registered before that schema is used.
-    #[cfg(feature = "std")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-    pub fn register_collation<F>(&mut self, name: &str, cmp: F)
+    /// Other connections (even to the same file) do not see it, as in SQLite.
+    /// A schema may name a sequence the connection lacks: only statements
+    /// that need it fail (`no such collation sequence: X`), unless the
+    /// [`collation_needed`](Self::collation_needed) callback supplies it.
+    /// Works in `no_std` builds.
+    pub fn create_collation<F>(&self, name: &str, cmp: F)
     where
-        F: Fn(&str, &str) -> core::cmp::Ordering + Send + 'static,
+        F: Fn(&str, &str) -> core::cmp::Ordering + 'static,
     {
-        crate::value::register_collation(name, cmp);
-        // A newly registered name changes how a schema's `COLLATE <name>`
-        // resolves, so drop the memoized table/index metadata.
+        self.add_collation(crate::collation::CustomCollation::new(name, cmp));
+    }
+
+    /// [`create_collation`](Self::create_collation) for a comparator that
+    /// takes the raw text bytes in encoding `enc` (`sqlite3_create_collation`
+    /// with `SQLITE_UTF16LE` / `SQLITE_UTF16BE` / `SQLITE_UTF8`): values are
+    /// translated to `enc` before each call. A name can be registered once
+    /// per encoding; the registration in the database's encoding is
+    /// preferred, else another one is used.
+    pub fn create_collation_with_encoding<F>(
+        &self,
+        name: &str,
+        enc: crate::collation::TextEncoding,
+        cmp: F,
+    ) where
+        F: Fn(&[u8], &[u8]) -> core::cmp::Ordering + 'static,
+    {
+        self.add_collation(crate::collation::CustomCollation::with_encoding(
+            name, enc, cmp,
+        ));
+    }
+
+    /// Register (or replace, by name and encoding) a prepared
+    /// [`CustomCollation`](crate::CustomCollation) on this connection.
+    pub fn add_collation(&self, coll: crate::collation::CustomCollation) {
+        self.collations.add(coll);
+        self.collations_changed();
+    }
+
+    /// Remove every registration of the collating sequence `name` from this
+    /// connection (`sqlite3_create_collation` with a NULL comparator).
+    /// Returns whether one was registered. The built-ins cannot be removed.
+    pub fn remove_collation(&self, name: &str) -> bool {
+        let removed = self.collations.remove_collation(name);
+        if removed {
+            self.collations_changed();
+        }
+        removed
+    }
+
+    /// Remove the registration of `name` for encoding `enc` only.
+    pub fn remove_collation_encoding(
+        &self,
+        name: &str,
+        enc: crate::collation::TextEncoding,
+    ) -> bool {
+        let removed = self.collations.remove_collation_encoding(name, enc);
+        if removed {
+            self.collations_changed();
+        }
+        removed
+    }
+
+    /// Install the collation-needed callback — `sqlite3_collation_needed`.
+    /// When a statement being prepared names a collating sequence this
+    /// connection does not have, `f` is called with the connection's
+    /// registry, the database's text encoding and the missing name; it may
+    /// register the sequence on the registry
+    /// ([`Collations::create_collation`](crate::Collations::create_collation)),
+    /// which the statement then uses. Replaces any previous callback.
+    pub fn collation_needed<F>(&self, f: F)
+    where
+        F: Fn(&crate::collation::Collations, crate::collation::TextEncoding, &str) + 'static,
+    {
+        self.collations.set_collation_needed(Some(Rc::new(f)));
+    }
+
+    /// Remove the collation-needed callback.
+    pub fn clear_collation_needed(&self) {
+        self.collations.set_collation_needed(None);
+    }
+
+    /// A changed sequence changes how a schema's `COLLATE <name>` resolves
+    /// (and invalidates the prepared programs, like SQLite's
+    /// `sqlite3ExpirePreparedStatements`): drop the memoized catalog data.
+    fn collations_changed(&self) {
         self.schema.clear_memo();
         for db in self.attached.iter().chain(self.temp_db.as_ref()) {
             db.schema.clear_memo();
         }
+    }
+
+    /// The registry handle the statements this connection prepares resolve
+    /// `COLLATE` names in.
+    pub(crate) fn vm_collations(&self) -> Rc<crate::collation::Collations> {
+        Rc::clone(&self.collations)
+    }
+
+    /// Register (or replace) a collating sequence on this connection — the
+    /// older spelling of [`create_collation`](Self::create_collation)
+    /// (which has no `Send` bound). Collations are per connection: other
+    /// connections do not see it.
+    pub fn register_collation<F>(&mut self, name: &str, cmp: F)
+    where
+        F: Fn(&str, &str) -> core::cmp::Ordering + Send + 'static,
+    {
+        self.create_collation(name, cmp);
     }
 
     /// Register a data-change notification callback — the equivalent of
@@ -2980,7 +3079,7 @@ impl Connection {
                     k.clone(),
                     None,
                 );
-                crate::value::cmp_values_coll(&pv, &kv, pmeta.columns[p].collation)
+                crate::value::cmp_values_coll_ref(&pv, &kv, &pmeta.columns[p].collation)
                     == core::cmp::Ordering::Equal
             }) {
                 return Ok(true);
@@ -4357,7 +4456,7 @@ impl Connection {
             .map(|c| ColumnInfo {
                 name: c.name.clone(),
                 affinity: crate::func::ops::Affinity::from_type(c.type_name.as_deref()),
-                collation: column_collation(c),
+                collation: column_collation(&self.collations, c),
                 hidden: false,
             })
             .collect();
@@ -4801,11 +4900,14 @@ fn reject_reserved_name(name: &str) -> Result<()> {
 
 /// The declared collating sequence of a column (`COLLATE name`), `BINARY` if
 /// none or unrecognized.
-fn column_collation(col: &ColumnDef) -> crate::value::Collation {
+fn column_collation(
+    colls: &crate::collation::Collations,
+    col: &ColumnDef,
+) -> crate::value::Collation {
     col.constraints
         .iter()
         .find_map(|c| match c {
-            ColumnConstraint::Collate(name) => crate::value::resolve_collation_name(name),
+            ColumnConstraint::Collate(name) => colls.locate(name, 1),
             _ => None,
         })
         .unwrap_or_default()

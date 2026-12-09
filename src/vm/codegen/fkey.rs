@@ -281,7 +281,7 @@ fn fk_lookup_parent(
                 let i_jump = p.v.current_addr() + n_col + 1;
                 for i in 0..n_col as usize {
                     // The KeyInfo just set resolved every collation.
-                    let coll = sqlite3_locate_coll_seq(idx.coll_name(i)).ok_or_else(|| {
+                    let coll = p.locate_coll_seq(idx.coll_name(i)).ok_or_else(|| {
                         Error::Error(format!("no such collation sequence: {}", idx.coll_name(i)))
                     })?;
                     let i_child = reg_temp + i as i32;

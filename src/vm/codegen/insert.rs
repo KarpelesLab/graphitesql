@@ -804,13 +804,12 @@ pub fn sqlite3_generate_constraint_checks_full(
                         let mut op = OP_Ne;
                         let reg_cmp = if idx.is_primary_key() { reg_idx } else { reg_r };
                         for i in 0..n_key {
-                            let coll =
-                                sqlite3_locate_coll_seq(pk.coll_name(i)).ok_or_else(|| {
-                                    Error::Error(format!(
-                                        "no such collation sequence: {}",
-                                        pk.coll_name(i)
-                                    ))
-                                })?;
+                            let coll = p.locate_coll_seq(pk.coll_name(i)).ok_or_else(|| {
+                                Error::Error(format!(
+                                    "no such collation sequence: {}",
+                                    pk.coll_name(i)
+                                ))
+                            })?;
                             if i == n_key - 1 {
                                 addr_jump = addr_unique_ok;
                                 op = OP_Eq;

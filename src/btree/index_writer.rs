@@ -24,7 +24,7 @@ use crate::format::TextEncoding;
 use crate::format::record::decode_record;
 use crate::pager::{PageSource, WritePager};
 use crate::util::varint;
-use crate::value::{Collation, Value, cmp_values_coll};
+use crate::value::{Collation, Value, cmp_values_coll_ref};
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -238,7 +238,7 @@ impl<'a> RecordCmp<'a> {
                 (None, Some(_)) => return Ok(Ordering::Less),
                 (Some(_), None) => return Ok(Ordering::Greater),
             };
-            let coll = self.colls.get(i).copied().unwrap_or_default();
+            let coll = self.colls.get(i).unwrap_or(&Collation::Binary);
             let o = cmp_fields(x, y, coll);
             let o = if self.descs.get(i).copied().unwrap_or(false) {
                 o.reverse()
@@ -327,7 +327,7 @@ fn numeric_field(st: u64, b: &[u8]) -> Value {
 }
 
 /// Compare two UTF-8 record fields under `coll` (built-in collations only).
-fn cmp_fields(x: (u64, &[u8]), y: (u64, &[u8]), coll: Collation) -> Ordering {
+fn cmp_fields(x: (u64, &[u8]), y: (u64, &[u8]), coll: &Collation) -> Ordering {
     let (cx, cy) = (field_class(x.0), field_class(y.0));
     if cx != cy {
         return cx.cmp(&cy);
@@ -353,7 +353,7 @@ fn field_class(st: u64) -> u8 {
 }
 
 /// Compare two UTF-8 TEXT bodies under a built-in collation.
-fn cmp_text_bytes(x: &[u8], y: &[u8], coll: Collation) -> Ordering {
+fn cmp_text_bytes(x: &[u8], y: &[u8], coll: &Collation) -> Ordering {
     match coll {
         Collation::NoCase => x
             .iter()
@@ -498,8 +498,8 @@ fn cmp_records(
     let va = decode_record(a, enc)?;
     let vb = decode_record(b, enc)?;
     for (i, (x, y)) in va.iter().zip(vb.iter()).enumerate() {
-        let c = colls.get(i).copied().unwrap_or_default();
-        let o = cmp_values_coll(x, y, c);
+        let c = colls.get(i).unwrap_or(&Collation::Binary);
+        let o = cmp_values_coll_ref(x, y, c);
         let o = if descs.get(i).copied().unwrap_or(false) {
             o.reverse()
         } else {

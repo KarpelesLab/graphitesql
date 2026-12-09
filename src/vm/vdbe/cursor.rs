@@ -1265,7 +1265,7 @@ impl Sorter {
         let binary = ki
             .a_coll
             .first()
-            .is_none_or(|c| c.as_ref().is_none_or(|c| c.coll == Collation::Binary));
+            .is_none_or(|c| c.as_ref().is_none_or(|c| c.coll.is_binary()));
         let type_mask = if ki.n_all_field < 13
             && binary
             && ki.a_sort_flags.first().copied().unwrap_or(0)
@@ -1421,7 +1421,7 @@ impl VdbeCursor {
             Some(ki) => (
                 ki.a_coll
                     .iter()
-                    .map(|c| c.as_ref().map_or(Collation::Binary, |c| c.coll))
+                    .map(|c| c.as_ref().map_or(Collation::Binary, |c| c.coll.clone()))
                     .collect(),
                 ki.a_sort_flags
                     .iter()
@@ -1488,7 +1488,7 @@ impl VdbeCursor {
                 self.colls.extend(
                     ki.a_coll
                         .iter()
-                        .map(|c| c.as_ref().map_or(Collation::Binary, |c| c.coll)),
+                        .map(|c| c.as_ref().map_or(Collation::Binary, |c| c.coll.clone())),
                 );
                 self.descs
                     .extend(ki.a_sort_flags.iter().map(|f| f & KEYINFO_ORDER_DESC != 0));

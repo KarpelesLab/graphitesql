@@ -236,7 +236,7 @@ pub fn cmp_key_to_record(
         }
         let field = &rec[body..body + len];
         body += len;
-        let coll = colls.get(i).copied().unwrap_or_default();
+        let coll = colls.get(i).unwrap_or(&crate::value::Collation::Binary);
         let o = cmp_value_to_field(k, serial, field, coll, encoding)?;
         let o = if descs.get(i).copied().unwrap_or(false) {
             o.reverse()
@@ -256,10 +256,10 @@ fn cmp_value_to_field(
     v: &Value,
     serial: SerialType,
     body: &[u8],
-    coll: crate::value::Collation,
+    coll: &crate::value::Collation,
     encoding: TextEncoding,
 ) -> Result<core::cmp::Ordering> {
-    use crate::value::{cmp_text, cmp_values_coll, int_float_cmp};
+    use crate::value::{cmp_text_bytes, cmp_values_coll_ref, int_float_cmp};
     use core::cmp::Ordering;
     // Storage-class rank: NULL < numeric < text < blob.
     let field_class = match serial.0 {
@@ -296,12 +296,11 @@ fn cmp_value_to_field(
             int_float_cmp(y, *x).reverse()
         }
         (Value::Text(x), _) if encoding == TextEncoding::Utf8 => {
-            // `cmp_values_coll` compares the `&str` views (non-UTF-8 text reads
-            // as the empty string there); mirror that exactly.
-            cmp_text(x, core::str::from_utf8(body).unwrap_or(""), coll)
+            // Like `cmp_values_coll`: the raw bytes, under `coll`.
+            cmp_text_bytes(x.as_bytes(), body, coll)
         }
         (Value::Blob(x), _) => x.as_slice().cmp(body),
-        _ => cmp_values_coll(v, &decode_value(serial, body, encoding)?, coll),
+        _ => cmp_values_coll_ref(v, &decode_value(serial, body, encoding)?, coll),
     })
 }
 

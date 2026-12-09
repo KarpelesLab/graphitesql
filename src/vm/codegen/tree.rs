@@ -679,6 +679,10 @@ pub struct VarList {
     /// names), which [`super::func::sqlite3_find_function_db`] finds after
     /// the built-ins.
     pub app_aggs: Option<Rc<Vec<String>>>,
+    // collation registry (appended field):
+    /// The connection's collating sequences (`db->aCollSeq`), which
+    /// [`super::Parse::locate_coll_seq`] resolves `COLLATE` names in.
+    pub colls: Option<Rc<crate::collation::Collations>>,
 }
 
 impl VarList {

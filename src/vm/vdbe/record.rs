@@ -4,7 +4,6 @@
 use super::mem::*;
 use crate::error::{Error, Result};
 use crate::util::varint;
-use crate::value::Collation;
 use crate::vm::schema::{KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, KeyInfo};
 use alloc::vec::Vec;
 
@@ -288,7 +287,7 @@ impl<'a> UnpackedRecord<'a> {
             && ki
                 .a_coll
                 .first()
-                .is_none_or(|c| c.as_ref().is_none_or(|c| c.coll == Collation::Binary))
+                .is_none_or(|c| c.as_ref().is_none_or(|c| c.coll.is_binary()))
         {
             self.cmp_kind = CMP_STRING;
         }
@@ -360,7 +359,7 @@ fn compare_text_utf16(
     b: &[u8],
 ) -> i32 {
     match coll {
-        Some(c) if c.coll != Collation::Binary => {
+        Some(c) if !c.coll.is_binary() => {
             let mut a8 = Vec::with_capacity(a.len());
             sqlite3_vdbe_mem_translate(a, enc, SQLITE_UTF8, &mut a8);
             coll_compare(c, &a8, b)

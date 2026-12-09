@@ -90,6 +90,38 @@ static int nocase_collation(void *arg, int nx, const void *x, int ny, const void
   return nx - ny;
 }
 
+/* sqlite3_create_collation_v2 destructor: counts calls on an int app pointer. */
+static void count_destroy(void *arg) { (*(int *)arg)++; }
+
+/* A UTF-16 collation: memcmp of the operands, and records that every operand
+   arrived as an even number of bytes (UTF-16). */
+static int utf16_odd = 0, utf16_calls = 0;
+static int memcmp16_collation(void *arg, int nx, const void *x, int ny, const void *y) {
+  (void)arg;
+  utf16_calls++;
+  if ((nx & 1) || (ny & 1)) utf16_odd = 1;
+  int n = nx < ny ? nx : ny;
+  int c = memcmp(x, y, (size_t)n);
+  return c ? c : nx - ny;
+}
+
+/* Collation-needed callbacks: register the requested name as REV. */
+static int needed_calls = 0, needed16_calls = 0;
+static char needed_name[64];
+static void coll_needed(void *arg, sqlite3 *db, int enc, const char *name) {
+  (void)arg; (void)enc;
+  needed_calls++;
+  snprintf(needed_name, sizeof needed_name, "%s", name);
+  if (strcmp(name, "lazyrev") == 0)
+    sqlite3_create_collation(db, name, SQLITE_UTF8, NULL, rev_collation);
+}
+static void coll_needed16(void *arg, sqlite3 *db, int enc, const void *name) {
+  (void)arg; (void)enc;
+  needed16_calls++;
+  /* Re-register under the same (UTF-16) name. */
+  sqlite3_create_collation16(db, name, SQLITE_UTF8, NULL, rev_collation);
+}
+
 /* Update-hook accounting for the test below. */
 static int uh_inserts = 0, uh_updates = 0, uh_deletes = 0;
 static long long uh_last_rowid = 0;
@@ -435,6 +467,83 @@ int main(void) {
   /* An unknown collation name still errors. */
   rc = sqlite3_exec(db, "SELECT 1 FROM c ORDER BY s COLLATE nope", NULL, NULL, NULL);
   CHECK("unknown collation still errors", rc == SQLITE_ERROR);
+  CHECK("unknown collation message",
+        strcmp(sqlite3_errmsg(db), "no such collation sequence: nope") == 0);
+
+  /* Collations are per connection: a second connection does not see REV. */
+  {
+    sqlite3 *db2 = NULL;
+    sqlite3_open(":memory:", &db2);
+    rc = sqlite3_exec(db2, "SELECT 'a' < 'b' COLLATE REV", NULL, NULL, NULL);
+    CHECK("collation is per connection", rc == SQLITE_ERROR);
+    /* The same name may mean something else there. */
+    sqlite3_create_collation(db2, "REV", SQLITE_UTF8, NULL, nocase_collation);
+    sqlite3_stmt *q = NULL;
+    sqlite3_prepare_v2(db2, "SELECT 'a' = 'A' COLLATE REV", -1, &q, NULL);
+    CHECK("same name, other comparator",
+          sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) == 1);
+    sqlite3_finalize(q);
+    sqlite3_close(db2);
+  }
+
+  /* Bad encodings are misuse; a NULL xCompare removes the registration and
+     the v2 destructor runs when it goes. */
+  {
+    static int destroyed = 0;
+    CHECK("create_collation SQLITE_ANY is misuse",
+          sqlite3_create_collation(db, "X", SQLITE_ANY, NULL, rev_collation) == SQLITE_MISUSE);
+    rc = sqlite3_create_collation_v2(db, "TMPREV", SQLITE_UTF8, &destroyed,
+                                     rev_collation, count_destroy);
+    CHECK("create_collation_v2", rc == SQLITE_OK);
+    rc = sqlite3_exec(db, "SELECT 1 FROM c ORDER BY s COLLATE TMPREV", NULL, NULL, NULL);
+    CHECK("v2 collation usable", rc == SQLITE_OK);
+    rc = sqlite3_create_collation(db, "TMPREV", SQLITE_UTF8, NULL, NULL);
+    CHECK("NULL xCompare removes", rc == SQLITE_OK);
+    CHECK("v2 destructor ran on removal", destroyed == 1);
+    rc = sqlite3_exec(db, "SELECT 1 FROM c ORDER BY s COLLATE TMPREV", NULL, NULL, NULL);
+    CHECK("removed collation errors", rc == SQLITE_ERROR);
+  }
+
+  /* A UTF-16 comparator is called with UTF-16 text. */
+  {
+    rc = sqlite3_create_collation(db, "M16", SQLITE_UTF16, NULL, memcmp16_collation);
+    CHECK("create_collation SQLITE_UTF16", rc == SQLITE_OK);
+    sqlite3_stmt *q = NULL;
+    /* UTF-16LE memcmp: 'a' = 61 00 sorts after U+0100 = 00 01. */
+    sqlite3_prepare_v2(db, "SELECT 'a' > char(256) COLLATE M16", -1, &q, NULL);
+    CHECK("UTF-16 comparator order",
+          sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) == 1);
+    sqlite3_finalize(q);
+    CHECK("UTF-16 comparator saw UTF-16", utf16_calls > 0 && !utf16_odd);
+  }
+
+  /* sqlite3_collation_needed: asked only for unknown names, and may register. */
+  {
+    sqlite3_collation_needed(db, NULL, coll_needed);
+    rc = sqlite3_exec(db, "SELECT 1 FROM c ORDER BY s COLLATE NOCASE", NULL, NULL, NULL);
+    CHECK("collation_needed not called for built-ins", rc == SQLITE_OK && needed_calls == 0);
+    sqlite3_stmt *q = NULL;
+    rc = sqlite3_prepare_v2(db, "SELECT s FROM c ORDER BY s COLLATE lazyrev", -1, &q, NULL);
+    CHECK("lazy collation orders",
+          rc == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW
+          && strcmp((const char *)sqlite3_column_text(q, 0), "banana") == 0);
+    CHECK("collation_needed registers on demand", needed_calls == 1
+          && strcmp(needed_name, "lazyrev") == 0);
+    sqlite3_finalize(q);
+    rc = sqlite3_exec(db, "SELECT 1 FROM c ORDER BY s COLLATE stillmissing", NULL, NULL, NULL);
+    CHECK("collation_needed miss still errors", rc == SQLITE_ERROR && needed_calls == 2);
+
+    sqlite3_collation_needed16(db, NULL, coll_needed16);
+    q = NULL;
+    rc = sqlite3_prepare_v2(db, "SELECT s FROM c ORDER BY s COLLATE lazy16", -1, &q, NULL);
+    CHECK("lazy16 collation orders",
+          rc == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW
+          && strcmp((const char *)sqlite3_column_text(q, 0), "banana") == 0);
+    CHECK("collation_needed16 + create_collation16", needed16_calls == 1
+          && needed_calls == 2);
+    sqlite3_finalize(q);
+    sqlite3_collation_needed(db, NULL, NULL);
+  }
 
   /* A user-defined aggregate registered as a window function: running sum of
      squares over an ORDER BY frame. Reuses sumsq_step/sumsq_final. */

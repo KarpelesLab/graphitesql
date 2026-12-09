@@ -55,6 +55,11 @@ typedef unsigned long long int sqlite3_uint64;
 
 /* Text encodings */
 #define SQLITE_UTF8 1
+#define SQLITE_UTF16LE 2
+#define SQLITE_UTF16BE 3
+#define SQLITE_UTF16 4
+#define SQLITE_ANY 5
+#define SQLITE_UTF16_ALIGNED 8
 
 /* sqlite3_open_v2 flags (subset) */
 #define SQLITE_OPEN_READONLY 0x00000001
@@ -252,6 +257,12 @@ int sqlite3_create_collation(sqlite3 *db, const char *zName, int eTextRep, void 
 int sqlite3_create_collation_v2(sqlite3 *db, const char *zName, int eTextRep, void *pArg,
     int (*xCompare)(void *, int, const void *, int, const void *),
     void (*xDestroy)(void *));
+int sqlite3_create_collation16(sqlite3 *db, const void *zName, int eTextRep, void *pArg,
+    int (*xCompare)(void *, int, const void *, int, const void *));
+int sqlite3_collation_needed(sqlite3 *db, void *pArg,
+    void (*xCollNeeded)(void *, sqlite3 *, int eTextRep, const char *));
+int sqlite3_collation_needed16(sqlite3 *db, void *pArg,
+    void (*xCollNeeded16)(void *, sqlite3 *, int eTextRep, const void *));
 
 int sqlite3_value_type(sqlite3_value *v);
 int sqlite3_value_int(sqlite3_value *v);

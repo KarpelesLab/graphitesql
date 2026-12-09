@@ -25,7 +25,7 @@ use super::{P4, VdbeOp};
 use crate::error::{Error, Result};
 use crate::func::ops as eval;
 use crate::func::{ScalarCtx, call_scalar, result_has_json_subtype};
-use crate::value::{Collation, Value, cmp_values_coll};
+use crate::value::{Collation, Value, cmp_values_coll_ref};
 use crate::vm::codegen::func::{SQLITE_FUNC_BUILTIN, SQLITE_FUNC_NEEDCOLL, SQLITE_RESULT_SUBTYPE};
 use crate::vm::codegen::vtab::VtabCtx;
 use crate::vm::opcodes::OP_CollSeq;
@@ -227,7 +227,7 @@ impl VdbeExec<'_> {
                 .and_then(|i| self.p.a_op.get(i))
                 .filter(|prev| prev.opcode == OP_CollSeq)
                 .and_then(|prev| match &prev.p4 {
-                    P4::CollSeq(c) => Some(c.coll),
+                    P4::CollSeq(c) => Some(c.coll.clone()),
                     _ => None,
                 })
                 .unwrap_or_default()
@@ -243,7 +243,7 @@ impl VdbeExec<'_> {
             } else if !args.is_empty() {
                 let mut best = 0;
                 for i in 1..args.len() {
-                    let cmp = match cmp_values_coll(&args[best], &args[i], coll) {
+                    let cmp = match cmp_values_coll_ref(&args[best], &args[i], &coll) {
                         core::cmp::Ordering::Less => -1,
                         core::cmp::Ordering::Equal => 0,
                         core::cmp::Ordering::Greater => 1,

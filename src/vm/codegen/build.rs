@@ -107,7 +107,7 @@ pub fn sqlite3_open_table(p: &mut Parse, i_cur: i32, i_db: i32, tab: &Table, opc
             .pk_index()
             .expect("WITHOUT ROWID table has a PRIMARY KEY");
         p.v.add_op3(opcode, i_cur, pk.tnum as i32, i_db);
-        match sqlite3_key_info_of_index(pk) {
+        match sqlite3_key_info_of_index(p, pk) {
             Ok(k) => p.v.append_p4(P4::KeyInfo(Rc::new(k))),
             Err(e) => p.error_msg(e.to_string()),
         }
@@ -117,7 +117,7 @@ pub fn sqlite3_open_table(p: &mut Parse, i_cur: i32, i_db: i32, tab: &Table, opc
 
 /// `sqlite3VdbeSetP4KeyInfo`: set the last op's P4 to the index's KeyInfo.
 pub fn sqlite3_vdbe_set_p4_key_info(p: &mut Parse, idx: &Index) -> Result<()> {
-    let k = sqlite3_key_info_of_index(idx)?;
+    let k = sqlite3_key_info_of_index(p, idx)?;
     p.v.append_p4(P4::KeyInfo(Rc::new(k)));
     Ok(())
 }

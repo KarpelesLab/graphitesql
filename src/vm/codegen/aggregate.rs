@@ -1594,7 +1594,7 @@ pub(super) fn sqlite3_select_aggregate(
         let i_root = p_best.as_ref().map_or(tab.tnum, |b| b.tnum);
         p.v.add_op4_int(OP_OpenRead, i_csr, i_root as i32, i_db, 1);
         if let Some(b) = &p_best {
-            let ki = sqlite3_key_info_of_index(b)?;
+            let ki = sqlite3_key_info_of_index(p, b)?;
             p.v.change_p4(-1, P4::KeyInfo(Rc::new(ki)));
         }
         assign_aggregate_registers(p, ai);

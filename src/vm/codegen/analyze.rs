@@ -12,9 +12,7 @@ use super::pragma::{HashTab, tbl_hash};
 use crate::error::{Error, Result};
 use crate::schema::ObjectType;
 use crate::vm::opcodes::*;
-use crate::vm::schema::{
-    FuncDef, Index, SQLITE_NULLEQ, Table, XN_EXPR, XN_ROWID, sqlite3_locate_coll_seq,
-};
+use crate::vm::schema::{FuncDef, Index, SQLITE_NULLEQ, Table, XN_EXPR, XN_ROWID};
 use crate::vm::vdbe::{OPFLAG_APPEND, P4};
 use alloc::format;
 use alloc::rc::Rc;
@@ -418,7 +416,8 @@ fn analyze_one_table(
             let mut a_goto_chng = Vec::with_capacity(n_col_test as usize);
             for i in 0..n_col_test {
                 // The key info of the index resolved these collations.
-                let coll = sqlite3_locate_coll_seq(idx.coll_name(i as usize))
+                let coll = p
+                    .locate_coll_seq(idx.coll_name(i as usize))
                     .ok_or_else(|| super::internal_error("ANALYZE collation"))?;
                 p.v.add_op2(OP_Integer, i, reg_chng);
                 p.v.add_op3(OP_Column, i_idx_cur, i, reg_temp);

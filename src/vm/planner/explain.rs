@@ -23,7 +23,7 @@ pub type EqpRow = (i32, i32, i32, String);
 
 /// Compile `stmt` for `EXPLAIN QUERY PLAN` and return its plan rows.
 pub fn sqlite3_prepare_eqp(stmt: &Statement, schema: Rc<VmSchema>) -> Result<Vec<EqpRow>> {
-    sqlite3_prepare_eqp_db(stmt, schema, Vec::new(), None)
+    sqlite3_prepare_eqp_db(stmt, schema, Vec::new(), None, None)
 }
 
 /// [`sqlite3_prepare_eqp`] with the other databases of the connection
@@ -33,10 +33,13 @@ pub fn sqlite3_prepare_eqp_db(
     schema: Rc<VmSchema>,
     a_db: Vec<crate::vm::codegen::VmDb>,
     like_case: Option<bool>,
+    colls: Option<Rc<crate::collation::Collations>>,
 ) -> Result<Vec<EqpRow>> {
     let mut p = Parse::new(schema);
     // PRAGMA case_sensitive_like's `like` (PrepareCtx::like_case).
     p.vars.like_case = like_case;
+    // The connection's collating sequences (PrepareCtx::colls).
+    p.vars.colls = colls;
     if !a_db.is_empty() {
         p.vars.a_db = Some(Rc::new(a_db));
     }

@@ -736,7 +736,7 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
         &copy,
         0,
         &mut alloc::vec::Vec::new(),
-        true,
+        Some(&*p),
         max_col,
     ) {
         Ok(t) => t,

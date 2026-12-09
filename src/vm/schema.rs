@@ -145,13 +145,25 @@ impl CollSeq {
     }
 }
 
-/// `sqlite3LocateCollSeq` / `sqlite3FindCollSeq`: the collating sequence
-/// named `name` (case-insensitive), or `None` if unknown.
-pub fn sqlite3_locate_coll_seq(name: &str) -> Option<CollSeq> {
-    let coll = crate::value::resolve_collation_name(name)?;
+/// `sqlite3LocateCollSeq` / `sqlite3GetCollSeq`: the collating sequence
+/// named `name` (case-insensitive) of a connection whose registry is
+/// `colls` and whose database encoding is `enc`, or `None` if unknown
+/// (after the collation-needed callback had its chance). The result
+/// carries the comparator; its `enc` is the encoding the comparator works
+/// in (`synthCollSeq` keeps the substitute's), UTF-8 for the built-ins
+/// (`apply_enc` moves BINARY to the database encoding).
+pub fn sqlite3_locate_coll_seq(
+    colls: Option<&crate::collation::Collations>,
+    enc: u8,
+    name: &str,
+) -> Option<CollSeq> {
+    let coll = crate::collation::locate(colls, name, enc)?;
     Some(CollSeq {
-        name: crate::value::collation_name(coll),
-        enc: 1,
+        name: String::from(coll.name()),
+        enc: match &coll {
+            Collation::Custom(c) => c.enc(),
+            _ => 1,
+        },
         coll,
     })
 }
@@ -436,7 +448,7 @@ impl Index {
 /// have deactivates the index (`bNoQuery`), so that the prepare retries
 /// without it (`SQLITE_ERROR_RETRY`, see `codegen::sqlite3_prepare_ctx`);
 /// a statement that still needs the index then fails with the error.
-pub fn sqlite3_key_info_of_index(p_idx: &Index) -> Result<KeyInfo> {
+pub fn sqlite3_key_info_of_index(p: &crate::vm::codegen::Parse, p_idx: &Index) -> Result<KeyInfo> {
     let n_col = p_idx.n_column as usize;
     let n_key = p_idx.n_key_col as usize;
     let mut k = if p_idx.uniq_not_null {
@@ -447,7 +459,7 @@ pub fn sqlite3_key_info_of_index(p_idx: &Index) -> Result<KeyInfo> {
     for i in 0..n_col {
         k.a_coll[i] = match &p_idx.az_coll[i] {
             None => None,
-            Some(z) => Some(sqlite3_locate_coll_seq(z).ok_or_else(|| {
+            Some(z) => Some(p.locate_coll_seq(z).ok_or_else(|| {
                 p_idx.b_no_query.set(true);
                 Error::Error(format!("no such collation sequence: {z}"))
             })?),
@@ -944,7 +956,7 @@ fn link_index(t: &mut Table, ix: Index) {
 /// for a `CREATE TABLE` read from the schema. `None` for shapes not modelled
 /// (AS SELECT) or definitions SQLite itself would reject.
 pub(crate) fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
-    build_table(ct, tnum, &mut Vec::new(), false, SQLITE_MAX_COLUMN).ok()
+    build_table(ct, tnum, &mut Vec::new(), None, SQLITE_MAX_COLUMN).ok()
 }
 
 /// One implied UNIQUE / PRIMARY KEY index of a `CREATE TABLE`, in parse
@@ -1018,7 +1030,7 @@ pub(crate) fn build_table(
     ct: &ast::CreateTable,
     tnum: u32,
     attempts: &mut Vec<ImpliedIndex>,
-    creating: bool,
+    creating: Option<&crate::vm::codegen::Parse>,
     max_col: usize,
 ) -> core::result::Result<Table, TableError> {
     use TableError::{End, Parse};
@@ -1141,7 +1153,9 @@ pub(crate) fn build_table(
                 }
                 ColumnConstraint::Collate(z) => {
                     // sqlite3AddCollateType
-                    if creating && sqlite3_locate_coll_seq(z).is_none() {
+                    if let Some(p) = creating
+                        && p.locate_coll_seq(z).is_none()
+                    {
                         return Err(Parse(format!("no such collation sequence: {z}")));
                     }
                     t.a_col[i].z_coll = Some(z.clone());
@@ -1284,7 +1298,7 @@ pub(crate) fn build_table(
             .ok_or(TableError::Unmodelled)?;
     }
     // sqlite3EndTable: a table needs at least one non-generated column.
-    if !creating && !has_non_generated_column(&t) {
+    if creating.is_none() && !has_non_generated_column(&t) {
         return Err(End(String::from(
             "must have at least one non-generated column",
         )));

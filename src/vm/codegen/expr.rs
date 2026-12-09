@@ -94,7 +94,7 @@ pub fn sqlite3_expr_affinity(mut e: &Expr) -> u8 {
 }
 
 /// `sqlite3ExprCollSeq`: the collating sequence of `e`, or `None`.
-pub fn sqlite3_expr_coll_seq(_p: &Parse, e: &Expr) -> Result<Option<CollSeq>> {
+pub fn sqlite3_expr_coll_seq(parse: &Parse, e: &Expr) -> Result<Option<CollSeq>> {
     let mut cur = Some(e);
     let mut coll: Option<CollSeq> = None;
     while let Some(p) = cur {
@@ -111,7 +111,8 @@ pub fn sqlite3_expr_coll_seq(_p: &Parse, e: &Expr) -> Result<Option<CollSeq>> {
             {
                 let z = t.a_col[p.i_column as usize].z_coll.as_deref();
                 coll = Some(match z {
-                    Some(z) => sqlite3_locate_coll_seq(z)
+                    Some(z) => parse
+                        .locate_coll_seq(z)
                         .ok_or_else(|| Error::Error(format!("no such collation sequence: {z}")))?,
                     None => CollSeq::binary(),
                 });
@@ -130,7 +131,8 @@ pub fn sqlite3_expr_coll_seq(_p: &Parse, e: &Expr) -> Result<Option<CollSeq>> {
         if op == TK_COLLATE {
             let z = p.u_token.as_deref().unwrap_or("");
             coll = Some(
-                sqlite3_locate_coll_seq(z)
+                parse
+                    .locate_coll_seq(z)
                     .ok_or_else(|| Error::Error(format!("no such collation sequence: {z}")))?,
             );
             break;

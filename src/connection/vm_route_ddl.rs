@@ -348,6 +348,7 @@ impl Connection {
             like_case: self.vm_like_case(),
             app_modules: self.vm_app_modules(),
             app_aggs: self.aggregates.keys().cloned().collect(),
+            colls: Some(self.vm_collations()),
         };
         vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx)
     }

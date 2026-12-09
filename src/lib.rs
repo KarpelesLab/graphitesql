@@ -75,6 +75,7 @@ pub mod capi;
 #[allow(unsafe_code)]
 pub mod wasm;
 
+pub mod collation;
 pub mod error;
 // Low-level implementation modules are `pub` only so the FFI binding modules
 // (`capi`, `wasm`) and the test suite can reach them;
@@ -117,6 +118,7 @@ pub mod vm;
 #[doc(hidden)]
 pub mod vtab;
 
+pub use collation::{Collations, CustomCollation, TextEncoding};
 pub use connection::{
     AggregateFactory, AggregateFunction, Backup, BackupStep, Blob, Connection, Params, QueryResult,
     ScalarFunction, SharedCache, UpdateOp,

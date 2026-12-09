@@ -28,7 +28,7 @@ const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 /// connection services it may reach, which arguments carry the JSON subtype
 /// (`sqlite3_value_subtype(argv[i]) == JSON_SUBTYPE`), and the collating
 /// sequence of a `SQLITE_FUNC_NEEDCOLL` function (`pCtx->pColl`).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct ScalarCtx<'a> {
     /// The connection, when one is in scope.
     pub host: Option<&'a dyn crate::vm::vdbe::host::FuncHost>,
@@ -328,8 +328,9 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             // rule: an explicit `COLLATE` on either operand wins (left-preferred),
             // else a column's declared collation, else BINARY — so
             // `NULLIF('a','A' COLLATE NOCASE)` is NULL.
-            let coll = ctx.coll;
-            if crate::value::cmp_values_coll(&v[0], &v[1], coll) == core::cmp::Ordering::Equal {
+            if crate::value::cmp_values_coll_ref(&v[0], &v[1], &ctx.coll)
+                == core::cmp::Ordering::Equal
+            {
                 Value::Null
             } else {
                 v[0].clone()

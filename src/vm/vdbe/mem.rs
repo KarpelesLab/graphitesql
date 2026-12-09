@@ -835,7 +835,7 @@ pub fn binary_cmp_enc(a: &[u8], b: &[u8], enc: u8) -> Ordering {
 /// (`vdbeCompareMemString` → `CollSeq.xCmp`). A BINARY sequence of a
 /// UTF-16 database (`pColl->enc`) compares the strings in UTF-16.
 pub fn coll_compare(coll: &CollSeq, a: &[u8], b: &[u8]) -> i32 {
-    let o = match coll.coll {
+    let o = match &coll.coll {
         Collation::Binary if coll.enc > SQLITE_UTF8 => binary_cmp_enc(a, b, coll.enc),
         Collation::Binary => bytes_cmp(a, b),
         Collation::NoCase => a
@@ -846,11 +846,9 @@ pub fn coll_compare(coll: &CollSeq, a: &[u8], b: &[u8]) -> i32 {
             let t = |s: &[u8]| s.len() - s.iter().rev().take_while(|&&c| c == b' ').count();
             bytes_cmp(&a[..t(a)], &b[..t(b)])
         }
-        c => crate::value::cmp_text(
-            core::str::from_utf8(a).unwrap_or(""),
-            core::str::from_utf8(b).unwrap_or(""),
-            c,
-        ),
+        // The comparator the sequence carries (P4_COLLSEQ / KeyInfo), called
+        // with the text in the encoding it was registered for.
+        Collation::Custom(c) => c.compare(a, b),
     };
     ord_i32(o)
 }

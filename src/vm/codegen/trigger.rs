@@ -389,6 +389,7 @@ fn code_row_trigger(
     // not in TEMP resolves its names in the trigger's own database.
     sub.vars.a_db = p.vars.a_db.clone();
     sub.vars.like_case = p.vars.like_case;
+    sub.vars.colls = p.vars.colls.clone();
     // The body is schema text, parsed with `db->init.busy` set: a multi-row
     // VALUES is always the UNION ALL compound (sqlite3MultiValues).
     sub.vars.mv_mode = super::select::MV_UNION_ALL;
