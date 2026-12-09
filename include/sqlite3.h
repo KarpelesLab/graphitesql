@@ -290,22 +290,45 @@ void *sqlite3_update_hook(sqlite3 *db,
 void *sqlite3_commit_hook(sqlite3 *db, int (*xCallback)(void *), void *pArg);
 void *sqlite3_rollback_hook(sqlite3 *db, void (*xCallback)(void *), void *pArg);
 
-/* Authorizer (statement-level) */
+/* Authorizer: return codes and action codes (sqlite3.h values; the
+** callback sees every action, per-column SQLITE_READ and SQLITE_UPDATE and
+** per-call SQLITE_FUNCTION included). */
 #define SQLITE_DENY   1
 #define SQLITE_IGNORE 2
-#define SQLITE_CREATE_INDEX        1
-#define SQLITE_CREATE_TABLE        2
-#define SQLITE_CREATE_TRIGGER      7
-#define SQLITE_CREATE_VIEW         8
-#define SQLITE_DROP_INDEX         10
-#define SQLITE_DROP_TABLE         11
-#define SQLITE_DROP_TRIGGER       16
-#define SQLITE_DROP_VIEW          17
-#define SQLITE_PRAGMA             19
-#define SQLITE_READ_ACTION        20
-#define SQLITE_SELECT_ACTION      21
-#define SQLITE_TRANSACTION        22
-#define SQLITE_ALTER_TABLE        26
+#define SQLITE_CREATE_INDEX         1
+#define SQLITE_CREATE_TABLE         2
+#define SQLITE_CREATE_TEMP_INDEX    3
+#define SQLITE_CREATE_TEMP_TABLE    4
+#define SQLITE_CREATE_TEMP_TRIGGER  5
+#define SQLITE_CREATE_TEMP_VIEW     6
+#define SQLITE_CREATE_TRIGGER       7
+#define SQLITE_CREATE_VIEW          8
+#define SQLITE_DROP_INDEX          10
+#define SQLITE_DROP_TABLE          11
+#define SQLITE_DROP_TEMP_INDEX     12
+#define SQLITE_DROP_TEMP_TABLE     13
+#define SQLITE_DROP_TEMP_TRIGGER   14
+#define SQLITE_DROP_TEMP_VIEW      15
+#define SQLITE_DROP_TRIGGER        16
+#define SQLITE_DROP_VIEW           17
+#define SQLITE_PRAGMA              19
+#define SQLITE_READ                20
+#define SQLITE_SELECT              21
+#define SQLITE_TRANSACTION         22
+#define SQLITE_ATTACH              24
+#define SQLITE_DETACH              25
+#define SQLITE_ALTER_TABLE         26
+#define SQLITE_REINDEX             27
+#define SQLITE_ANALYZE             28
+#define SQLITE_CREATE_VTABLE       29
+#define SQLITE_DROP_VTABLE         30
+#define SQLITE_FUNCTION            31
+#define SQLITE_SAVEPOINT           32
+#define SQLITE_COPY                 0
+#define SQLITE_RECURSIVE           33
+/* (Earlier graphitesql names of SQLITE_READ / SQLITE_SELECT.) */
+#define SQLITE_READ_ACTION         SQLITE_READ
+#define SQLITE_SELECT_ACTION       SQLITE_SELECT
 int sqlite3_set_authorizer(sqlite3 *db,
     int (*xAuth)(void *, int, const char *, const char *, const char *, const char *),
     void *pUserData);

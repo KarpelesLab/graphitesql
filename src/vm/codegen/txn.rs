@@ -7,6 +7,8 @@
 //! the transaction-state change (`sqlite3VdbeHalt`'s commit / rollback).
 
 use super::Parse;
+use super::auth::{action, auth_check};
+use crate::error::Result;
 use crate::sql::ast::TransactionType;
 use crate::vm::opcodes::*;
 use crate::vm::vdbe::P4;
@@ -19,7 +21,10 @@ pub const SAVEPOINT_RELEASE: i32 = 1;
 pub const SAVEPOINT_ROLLBACK: i32 = 2;
 
 /// `sqlite3BeginTransaction`.
-pub fn sqlite3_begin_transaction(p: &mut Parse, ty: TransactionType) {
+pub fn sqlite3_begin_transaction(p: &mut Parse, ty: TransactionType) -> Result<()> {
+    if !auth_check(p, action::TRANSACTION, Some("BEGIN"), None, None)? {
+        return Ok(());
+    }
     if ty != TransactionType::Deferred {
         for i in 0..p.n_db() {
             // `sqlite3BtreeIsReadonly` (the TEMP database is always
@@ -40,17 +45,32 @@ pub fn sqlite3_begin_transaction(p: &mut Parse, ty: TransactionType) {
         }
     }
     p.v.add_op0(OP_AutoCommit);
+    Ok(())
 }
 
 /// `sqlite3EndTransaction`: `COMMIT` / `END` (`is_rollback` false) or
 /// `ROLLBACK`.
-pub fn sqlite3_end_transaction(p: &mut Parse, is_rollback: bool) {
-    p.v.add_op2(OP_AutoCommit, 1, i32::from(is_rollback));
+pub fn sqlite3_end_transaction(p: &mut Parse, is_rollback: bool) -> Result<()> {
+    let z = if is_rollback { "ROLLBACK" } else { "COMMIT" };
+    if auth_check(p, action::TRANSACTION, Some(z), None, None)? {
+        p.v.add_op2(OP_AutoCommit, 1, i32::from(is_rollback));
+    }
+    Ok(())
 }
 
 /// `sqlite3Savepoint`: `op` is `SAVEPOINT_BEGIN`, `SAVEPOINT_RELEASE` or
 /// `SAVEPOINT_ROLLBACK`.
-pub fn sqlite3_savepoint(p: &mut Parse, op: i32, name: &str) {
+pub fn sqlite3_savepoint(p: &mut Parse, op: i32, name: &str) -> Result<()> {
+    const AZ: [&str; 3] = ["BEGIN", "RELEASE", "ROLLBACK"];
+    if !auth_check(
+        p,
+        action::SAVEPOINT,
+        Some(AZ[op as usize]),
+        Some(name),
+        None,
+    )? {
+        return Ok(());
+    }
     p.v.add_op4(
         OP_Savepoint,
         op,
@@ -58,4 +78,5 @@ pub fn sqlite3_savepoint(p: &mut Parse, op: i32, name: &str) {
         0,
         P4::Dynamic(name.as_bytes().to_vec()),
     );
+    Ok(())
 }

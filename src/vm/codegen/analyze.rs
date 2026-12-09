@@ -221,6 +221,9 @@ fn analyze_one_table(
         return Ok(());
     }
     let i_db = 0;
+    if !super::auth::auth_check_db(p, super::auth::action::ANALYZE, &tab.name, None, i_db)? {
+        return Ok(());
+    }
     let i_tab_cur = i_tab;
     i_tab += 1;
     let i_idx_cur = i_tab;

@@ -545,20 +545,35 @@ pub struct Connection {
     /// a function: SQLite then codes NULL for it (the VM does, replaying
     /// [`auth_ignores`](Self::auth_ignores) while it compiles).
     auth_ignored: core::cell::Cell<bool>,
-    /// The `(action, arg1, arg2, database)` calls of the last authorizer run
-    /// answered `SQLITE_IGNORE`.
-    auth_ignores: core::cell::RefCell<Vec<AuthIgnore>>,
+    /// The calls of the last authorizer run with their answers (a legacy
+    /// run records only its `SQLITE_IGNORE` answers), replayed while the VM
+    /// compiles the statement again to run it.
+    auth_ignores: core::cell::RefCell<Vec<crate::vm::codegen::auth::AuthAnswer>>,
     // -- CLI error offsets (compat tails) --
     /// `DBFLAG_EncodingFixed`: a statement has read the schema
     /// (`sqlite3ReadSchema`), which is what decides whether a parse-action
     /// error located at a statement's terminator keeps its byte offset (see
     /// `ParseLimits::schema_read`).
     schema_read: core::cell::Cell<bool>,
+    // VM-auth (fields appended at the end):
+    /// The last authorizer run answered `SQLITE_IGNORE` to a statement-level
+    /// action and the program SQLite runs for the statement does nothing:
+    /// the statement is a silent no-op.
+    auth_noop: core::cell::Cell<bool>,
+    /// The authorizer the VM's code generator consults while
+    /// [`vm_authorize`](Self::vm_authorize) compiles a statement (instead of
+    /// the replay of the last run's answers).
+    vm_auth_live: core::cell::RefCell<Option<crate::vm::codegen::auth::Authorizer>>,
+    // VM-cache (field appended at the end):
+    /// Bumped whenever a database is attached or detached or TEMP is
+    /// created: the VM's prepared programs address the databases by index
+    /// (`iDb`), so the program cache is keyed on it.
+    vm_aux_gen: core::cell::Cell<u64>,
+    /// The text of a statement [`vm_stream_start`](Self::vm_stream_start)
+    /// authorized (`sqlite3_prepare`) but could not run on the VM: the
+    /// materialising path that runs it next does not authorize it again.
+    auth_prepared: core::cell::RefCell<Option<String>>,
 }
-
-/// An authorizer call answered `SQLITE_IGNORE`: `(action, arg1, arg2,
-/// database)`.
-type AuthIgnore = (i32, Option<String>, Option<String>, Option<String>);
 
 /// The VM declined a DML statement it was to run in place on a TEMP /
 /// attached database (see `Connection::vm_unswapped`).
@@ -850,6 +865,10 @@ impl Connection {
             auth_ignored: core::cell::Cell::new(false),
             auth_ignores: core::cell::RefCell::new(Vec::new()),
             schema_read: core::cell::Cell::new(false),
+            auth_noop: core::cell::Cell::new(false),
+            vm_auth_live: core::cell::RefCell::new(None),
+            vm_aux_gen: core::cell::Cell::new(0),
+            auth_prepared: core::cell::RefCell::new(None),
         })
     }
 
@@ -943,6 +962,10 @@ impl Connection {
             auth_ignored: core::cell::Cell::new(false),
             auth_ignores: core::cell::RefCell::new(Vec::new()),
             schema_read: core::cell::Cell::new(false),
+            auth_noop: core::cell::Cell::new(false),
+            vm_auth_live: core::cell::RefCell::new(None),
+            vm_aux_gen: core::cell::Cell::new(0),
+            auth_prepared: core::cell::RefCell::new(None),
         })
     }
 
@@ -4545,8 +4568,12 @@ impl Connection {
         if matches!(
             stmt,
             Statement::Select(_) | Statement::Pragma(_) | Statement::Explain { .. }
-        ) {
-            self.run_authorizer(&stmt)?;
+        ) && !self.run_authorizer(&stmt, sql)?
+        {
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            });
         }
         self.check_defensive(&stmt)?;
         // A bare autocommit `SELECT` takes a transient cross-process `Shared` lock for
@@ -6833,17 +6860,31 @@ impl Connection {
 
     /// Whether an authorizer is currently registered (a cheap pre-check so the
     /// classification walk is skipped entirely on the common no-authorizer path).
-    fn has_authorizer(&self) -> bool {
+    pub(super) fn has_authorizer(&self) -> bool {
         self.authorizer.borrow().is_some()
     }
 
     /// Authorize a parsed statement before it runs, firing the authorizer for its
     /// statement-level action(s). Returns the authorization error on a denial.
-    fn run_authorizer(&self, stmt: &Statement) -> Result<()> {
-        if !self.has_authorizer() {
-            return Ok(());
+    ///
+    /// On the VM the statement's own code generator makes the calls
+    /// ([`vm_authorize`](Self::vm_authorize)); the legacy sequence
+    /// authorizes what the VM does not compile. Returns `Ok(false)` when an
+    /// `SQLITE_IGNORE` answer made the statement a no-op.
+    fn run_authorizer(&self, stmt: &Statement, sql: &str) -> Result<bool> {
+        if self.auth_prepared.take().is_some_and(|t| t == sql) {
+            return Ok(!self.auth_noop.get());
         }
-        self.run_auth_sequence(stmt)
+        self.auth_noop.set(false);
+        if !self.has_authorizer() {
+            self.auth_ignored.set(false);
+            return Ok(true);
+        }
+        match self.vm_authorize(stmt, sql) {
+            Some(r) => r?,
+            None => self.run_auth_sequence(stmt)?,
+        }
+        Ok(!self.auth_noop.get())
     }
 
     /// Fire the update hook (if any) for one row change. Takes the callback out
@@ -6930,7 +6971,9 @@ impl Connection {
         sql: &str,
         params: &Params,
     ) -> Result<usize> {
-        self.run_authorizer(&stmt)?;
+        if !self.run_authorizer(&stmt, sql)? {
+            return Ok(0);
+        }
         self.check_defensive(&stmt)?;
         self.check_cte_limit_dml(&stmt)?;
         // Statement boundary: like the read path (`query_params`), drop any read
@@ -7960,7 +8003,12 @@ impl Connection {
         sql: &str,
         params: &Params,
     ) -> Result<QueryResult> {
-        self.run_authorizer(&stmt)?;
+        if !self.run_authorizer(&stmt, sql)? {
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+            });
+        }
         self.check_defensive(&stmt)?;
         let returning: &[ResultColumn] = match &stmt {
             Statement::Insert(i) => &i.returning,
@@ -8042,6 +8090,7 @@ impl Connection {
             backend,
             schema,
         });
+        self.vm_aux_gen.set(self.vm_aux_gen.get() + 1);
         Ok(())
     }
 
@@ -8085,6 +8134,7 @@ impl Connection {
         {
             Some(i) => {
                 self.attached.remove(i);
+                self.vm_aux_gen.set(self.vm_aux_gen.get() + 1);
                 Ok(())
             }
             None => Err(Error::Error(alloc::format!("no such database: {name}"))),
@@ -36942,6 +36992,7 @@ impl Connection {
             backend,
             schema,
         });
+        self.vm_aux_gen.set(self.vm_aux_gen.get() + 1);
         Ok(())
     }
 

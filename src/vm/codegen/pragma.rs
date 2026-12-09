@@ -540,6 +540,16 @@ pub fn sqlite3_pragma(p: &mut Parse, pr: &ast::Pragma) -> Result<()> {
     // sqlite3VdbeRunOnlyOnce
     p.v.add_op2(OP_Expire, 1, 1);
     p.n_mem = 2;
+    let z_left = pr.name.clone();
+    if !super::auth::auth_check(
+        p,
+        super::auth::action::PRAGMA,
+        Some(&z_left),
+        z_right.as_deref(),
+        z_db_opt,
+    )? {
+        return Ok(());
+    }
     // An unknown pragma is a no-op (sqlite3_file_control is not ported:
     // graphitesql's VFS handles no pragmas).
     let Some(pp) = pragma_locate(&pr.name) else {

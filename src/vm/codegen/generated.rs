@@ -98,7 +98,8 @@ pub fn sqlite3_column_gen_expr(p: &mut Parse, tab: &Table, i_col: usize) -> Resu
         p_src_list: Some(&mut src),
         nc_flags: NC_GenCol,
     };
-    sqlite3_resolve_expr_names(p, &mut nc, &mut x)?;
+    // Resolved when the table was created; no authorizer calls now.
+    super::auth::without_auth(p, |p| sqlite3_resolve_expr_names(p, &mut nc, &mut x))?;
     if x.has(EP_Subquery) {
         return Err(Error::Unsupported("vm: subqueries in a generated column"));
     }

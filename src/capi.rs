@@ -100,7 +100,11 @@ pub fn extended_code(e: &crate::Error) -> c_int {
             "authorization denied" | "not authorized" => SQLITE_AUTH,
             "database is locked" => SQLITE_BUSY,
             m if m.ends_with(" - SQL statements in progress") => SQLITE_BUSY,
+            // A denied function is a resolve error (SQLITE_ERROR); a denied
+            // column read is SQLITE_AUTH (sqlite3AuthReadCol).
+            m if m.starts_with("not authorized to use function: ") => e.code(),
             m if m.starts_with("not authorized") => SQLITE_AUTH,
+            m if m.starts_with("access to ") && m.ends_with(" is prohibited") => SQLITE_AUTH,
             _ => e.code(),
         },
         other => other.code(),

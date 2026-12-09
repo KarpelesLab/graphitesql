@@ -72,6 +72,7 @@ fn from_term(p: &mut Parse, t: &ast::TableRef) -> Result<SrcItem> {
     )?;
     let mut item = l.a.remove(0);
     item.z_database = t.schema.clone();
+    item.fixed_schema = p.fixed_db();
     // Cursors are assigned by selectExpander (sqlite3SrcListAssignCursors).
     item.i_cursor = -1;
     Ok(item)

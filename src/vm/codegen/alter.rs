@@ -39,6 +39,17 @@ pub fn sqlite3_alter(p: &mut Parse, a: &ast::Alter) -> Result<()> {
     }
 }
 
+/// The `SQLITE_ALTER_TABLE` check (arguments: database, table, column).
+fn auth_alter(p: &mut Parse, z_db: &str, z_tab: &str, z_col: Option<&str>) -> Result<bool> {
+    super::auth::auth_check(
+        p,
+        super::auth::action::ALTER_TABLE,
+        Some(z_db),
+        Some(z_tab),
+        z_col,
+    )
+}
+
 /// `sqlite3ErrorMsg` + abandon the statement.
 fn fail<T>(p: &mut Parse, msg: String) -> Result<T> {
     p.error_msg(msg.clone());
@@ -232,6 +243,9 @@ fn sqlite3_alter_rename_table(p: &mut Parse, a: &ast::Alter, z_name: &str) -> Re
     if t.view {
         return fail(p, format!("view {} may not be altered", t.obj.name));
     }
+    if !auth_alter(p, z_db, &t.obj.name, None)? {
+        return Ok(());
+    }
     // sqlite3ViewGetColumnNames connects the virtual table (a module the
     // VM implements); OP_VRename runs its xRename.
     let p_vtab = if t.virt {
@@ -323,6 +337,9 @@ fn sqlite3_alter_rename_column(
     is_real_table(p, &t, 0)?;
     let z_db = "main";
     let i_schema = 0;
+    if !auth_alter(p, z_db, &t.obj.name, None)? {
+        return Ok(());
+    }
     let ct = target_create(&t)?;
     let Some(i_col) = ct
         .columns
@@ -430,6 +447,9 @@ fn sqlite3_alter_drop_column(p: &mut Parse, a: &ast::Alter, z_col: &str) -> Resu
         .ok_or(Error::Unsupported("vm: DROP COLUMN of an unported table"))?;
     let z_db = "main";
     let i_db = 0;
+    if !auth_alter(p, z_db, &t.obj.name, Some(z_col))? {
+        return Ok(());
+    }
     rename_test_schema(p, z_db, false, "", 0)?;
     rename_fix_quotes(p, z_db, false)?;
     super::ddl::sqlite3_nested_parse(
@@ -612,6 +632,10 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
         return Err(unsupported());
     }
     let add_col_offset = add_col_offset(sql).ok_or_else(unsupported)?;
+    // sqlite3AlterFinishAddColumn.
+    if !auth_alter(p, "main", &obj.name, None)? {
+        return Ok(());
+    }
     p.may_abort();
     // sqlite3AddColumn on the copy: a new, non-rowid name.
     if ct

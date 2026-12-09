@@ -378,6 +378,11 @@ pub struct SrcItem {
     /// function (`FROM json_each(x)`), turned into `hidden_col = arg`
     /// constraints by `sqlite3WhereTabFuncArgs`.
     pub func_args: Option<ExprList>,
+    // -- VM-auth (appended field) --
+    /// `fg.fixedSchema` + `u4.pSchema`: the database a view or trigger body
+    /// fixed this term to (`sqlite3FixSrcList`), reported as the database
+    /// of an unreferenced table's `SQLITE_READ`.
+    pub fixed_schema: Option<i32>,
 }
 
 /// `M10d_Yes`: AS MATERIALIZED.

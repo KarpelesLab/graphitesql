@@ -338,7 +338,8 @@ pub fn resolve_check_expr(p: &mut Parse, tab: &Rc<Table>, i: usize) -> Result<Ex
         p_src_list: Some(&mut src),
         nc_flags: NC_IsCheck,
     };
-    sqlite3_resolve_expr_names(p, &mut nc, &mut e)?;
+    // Resolved when the table was created; no authorizer calls now.
+    super::auth::without_auth(p, |p| sqlite3_resolve_expr_names(p, &mut nc, &mut e))?;
     if e.has(EP_Subquery) {
         return Err(Error::Unsupported("vm: subqueries in CHECK"));
     }
@@ -1173,6 +1174,9 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
     p.n_tab = n_tab0;
     let mut tab_list = src;
     let tab = tab_list.a[0].p_tab.clone().expect("table");
+    if !super::auth::auth_check_db(p, super::auth::action::INSERT, &tab.name, None, tab.i_db)? {
+        return Ok(());
+    }
     let is_virtual = tab.is_virtual();
     if is_virtual {
         // sqlite3IsReadOnly
@@ -1319,6 +1323,9 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         InsertData::Select(sel) => {
             // Subqueries area: run the SELECT as a co-routine (templates 3
             // and 4).
+            if !super::auth::auth_select_before_prep(p)? {
+                return Ok(());
+            }
             super::select::sqlite3_select_prep_tree(p, sel)?;
             let reg_yield = p.alloc_mem();
             let addr_top = p.v.current_addr() + 1;
@@ -1905,6 +1912,19 @@ fn xfer_optimization(
     // Triggers/FK area: no transfer while foreign key processing is needed.
     if super::fkey::sqlite3_fk_required(p, dest, None, false)? != 0 {
         return Ok(false);
+    }
+    if p.auth.x_auth.is_some() {
+        use super::auth::{SQLITE_OK, auth_check, auth_error, sqlite3_auth_read_col};
+        if !auth_check(p, super::auth::action::SELECT, None, None, None)? {
+            return Ok(false);
+        }
+        for c in &src.a_col {
+            match sqlite3_auth_read_col(p, &src.name, &c.name, src.i_db) {
+                SQLITE_OK => {}
+                super::auth::SQLITE_IGNORE => return Ok(false),
+                _ => return Err(auth_error(p)),
+            }
+        }
     }
     let needs_empty_dest = (dest.i_pkey < 0 && !dest.p_index.is_empty())
         || dest_has_unique_idx

@@ -2127,35 +2127,122 @@ impl Connection {
         r
     }
 
-    /// Run the authorizer over `stmt`'s call sequence. `SQLITE_DENY` fails the
-    /// statement with SQLite's message; `SQLITE_IGNORE` of a column read or a
-    /// function is accepted (recorded in `auth_ignores`: the VM codes the
-    /// NULL SQLite substitutes), and of any other action rejects the
-    /// statement.
-    /// The authorizer the VM compiles the statement with: a replay of the
-    /// `SQLITE_IGNORE` answers of the last [`run_auth_sequence`]
-    /// (`Self::run_auth_sequence`) (every other call is allowed; the
-    /// application's callback is not called again).
+    /// The authorizer the VM compiles the statement with: the live callback
+    /// while [`vm_authorize`](Self::vm_authorize) runs, else a replay of the
+    /// answers of the last authorizer run when one was `SQLITE_IGNORE` (the
+    /// application's callback is not called again; the compile makes the
+    /// same calls in the same order, so the replay answers the n-th call with
+    /// the n-th answer, falling back on a lookup by arguments).
     pub(super) fn vm_auth_replay(&self) -> Option<crate::vm::codegen::auth::Authorizer> {
+        if let Some(live) = &*self.vm_auth_live.borrow() {
+            return Some(live.clone());
+        }
         if !self.auth_ignored.get() || self.authorizer.borrow().is_none() {
             return None;
         }
-        let ignores = self.auth_ignores.borrow().clone();
+        let answers = self.auth_ignores.borrow().clone();
         let same = |a: &Option<String>, b: Option<&str>| match (a.as_deref(), b) {
             (None, None) => true,
             (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
             _ => false,
         };
+        let next = core::cell::Cell::new(0usize);
         Some(crate::vm::codegen::auth::Authorizer::new(
             alloc::boxed::Box::new(move |code, a1, a2, db, _ctx| {
-                let hit = ignores.iter().any(|(c, x1, x2, xdb)| {
+                let hit = |(c, x1, x2, xdb, _): &crate::vm::codegen::auth::AuthAnswer| {
                     *c == code && same(x1, a1) && same(x2, a2) && same(xdb, db)
-                });
-                if hit { 2 } else { 0 }
+                };
+                let i = next.get();
+                next.set(i + 1);
+                match answers.get(i) {
+                    Some(ans) if hit(ans) => ans.4,
+                    _ => answers
+                        .iter()
+                        .find(|ans| hit(ans) && ans.4 == 2)
+                        .map_or(0, |ans| ans.4),
+                }
             }),
         ))
     }
 
+    /// VM-auth: authorize `stmt` (whose text is `sql`) the way SQLite does,
+    /// by preparing it: the VM's code generator consults the authorizer at
+    /// every point the C code does (auth.c). `None` when the VM does not
+    /// compile the statement (the legacy sequence then authorizes it);
+    /// nothing has been called then, which a dry compile that allows
+    /// everything makes sure of.
+    ///
+    /// The answers are kept for the compile that runs the statement
+    /// ([`vm_auth_replay`](Self::vm_auth_replay)); an `SQLITE_IGNORE` of a
+    /// statement-level action whose program does nothing makes the statement
+    /// a silent no-op ([`auth_noop`](Self::auth_noop)).
+    pub(super) fn vm_authorize(
+        &self,
+        stmt: &Statement,
+        sql: &str,
+    ) -> Option<crate::error::Result<()>> {
+        use crate::vm::codegen::auth::{Authorizer, SQLITE_IGNORE, SQLITE_OK};
+        if !self.use_vm() {
+            return None;
+        }
+        let compile = |c: &Self| match stmt {
+            Statement::Select(_)
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_) => c.vm_compile_unrouted(stmt),
+            Statement::Explain { .. } => None,
+            _ => c.vm_compile_ddl(stmt, sql, false),
+        };
+        *self.vm_auth_live.borrow_mut() = Some(Authorizer::allow_all());
+        let probe = compile(self);
+        *self.vm_auth_live.borrow_mut() = None;
+        if let Some(Err(e)) = &probe
+            && self.vm_error_is_catalogue_gap(e)
+        {
+            return None;
+        }
+        probe.as_ref()?;
+        let cb = self.authorizer.borrow_mut().take()?;
+        let live = Authorizer::new(cb);
+        *self.vm_auth_live.borrow_mut() = Some(live.clone());
+        let r = compile(self);
+        *self.vm_auth_live.borrow_mut() = None;
+        let answers = live.answers();
+        if let Some(cb) = live.into_inner() {
+            let mut slot = self.authorizer.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(cb);
+            }
+        }
+        let ignored = answers.iter().any(|a| a.4 == SQLITE_IGNORE);
+        let denied = answers
+            .iter()
+            .any(|a| a.4 != SQLITE_OK && a.4 != SQLITE_IGNORE);
+        let stmt_ignored = answers.iter().any(|a| {
+            a.4 == SQLITE_IGNORE
+                && a.0 != crate::vm::codegen::auth::action::READ
+                && a.0 != crate::vm::codegen::auth::action::FUNCTION
+        });
+        self.auth_ignored.set(ignored);
+        *self.auth_ignores.borrow_mut() = answers;
+        match r {
+            Some(Ok(prog)) => {
+                self.auth_noop
+                    .set(stmt_ignored && program_does_nothing(&prog));
+                Some(Ok(()))
+            }
+            // A denial (or a malfunctioning authorizer) fails the statement;
+            // any other error is the statement's own, reported when it runs.
+            Some(Err(e)) if denied => Some(Err(e)),
+            _ => Some(Ok(())),
+        }
+    }
+
+    /// Run the authorizer over `stmt`'s legacy call sequence (the statements
+    /// the VM does not compile). `SQLITE_DENY` fails the statement with
+    /// SQLite's message; `SQLITE_IGNORE` of a column read or a function is
+    /// accepted (recorded in `auth_ignores`), and of any other action
+    /// rejects the statement.
     pub(super) fn run_auth_sequence(&self, stmt: &Statement) -> crate::error::Result<()> {
         use crate::error::Error;
         self.auth_ignored.set(false);
@@ -2183,7 +2270,7 @@ impl Connection {
                     self.auth_ignored.set(true);
                     self.auth_ignores
                         .borrow_mut()
-                        .push((e.code, e.a1, e.a2, e.db));
+                        .push((e.code, e.a1, e.a2, e.db, rc));
                     continue;
                 }
                 a::READ => {
@@ -2206,4 +2293,19 @@ impl Connection {
         }
         Ok(())
     }
+}
+
+/// Whether `prog` does nothing: what is left of a statement whose
+/// statement-level action the authorizer answered `SQLITE_IGNORE`.
+#[allow(non_upper_case_globals)]
+fn program_does_nothing(prog: &crate::vm::vdbe::Vdbe) -> bool {
+    use crate::vm::opcodes::{
+        OP_Expire, OP_Goto, OP_Halt, OP_Init, OP_Noop, OP_TableLock, OP_Transaction,
+    };
+    prog.a_op.iter().all(|op| {
+        matches!(
+            op.opcode,
+            OP_Init | OP_Halt | OP_Goto | OP_Noop | OP_Transaction | OP_TableLock | OP_Expire
+        )
+    })
 }

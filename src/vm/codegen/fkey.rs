@@ -571,6 +571,28 @@ pub fn sqlite3_fk_check(
                     *c = -1;
                 }
             }
+            // Request permission to read the parent key columns.
+            if p.auth.x_auth.is_some() {
+                for i in 0..ai_col.len() {
+                    let i_col = idx
+                        .as_ref()
+                        .map_or(p_to.i_pkey as i32, |x| i32::from(x.ai_column[i]));
+                    let z_col = p_to.a_col[i_col.max(0) as usize].name.clone();
+                    match super::auth::sqlite3_auth_read_col(
+                        p,
+                        &p_to.name,
+                        &z_col,
+                        p_to.i_db.max(0),
+                    ) {
+                        super::auth::SQLITE_OK => {}
+                        // bIgnore: the parent is not looked up.
+                        super::auth::SQLITE_IGNORE => {
+                            return Err(Error::Unsupported("vm: ignored foreign key parent read"));
+                        }
+                        _ => return Err(super::auth::auth_error(p)),
+                    }
+                }
+            }
             // A shared-cache advisory read lock on the parent table.
             super::build::sqlite3_table_lock(p, p_to.i_db, p_to.tnum, false, &p_to.name);
             p.n_tab += 1;

@@ -84,12 +84,29 @@ fn code_attach(
 /// `ATTACH [DATABASE] file AS name` (`sqlite3Attach`).
 pub fn sqlite3_attach(p: &mut Parse, file: &ast::Expr, name: &str) -> Result<()> {
     let file = attach_arg(file)?;
+    // The authorizer's argument: the file name, when it is a string.
+    let z_auth = match &file {
+        Expr::Literal(Literal::Str(z)) => Some(z.clone()),
+        _ => None,
+    };
+    if !auth_attach(p, super::auth::action::ATTACH, z_auth.as_deref())? {
+        return Ok(());
+    }
     let name = Expr::Literal(Literal::Str(String::from(name)));
     code_attach(p, ATTACH_FUNC, 3, [Some(file), Some(name), None], 1)
 }
 
+/// The authorizer check of `codeAttach` (`SQLITE_IGNORE`: nothing is
+/// coded).
+fn auth_attach(p: &mut Parse, code: i32, z_arg: Option<&str>) -> Result<bool> {
+    super::auth::auth_check(p, code, z_arg, None, None)
+}
+
 /// `DETACH [DATABASE] name` (`sqlite3Detach`).
 pub fn sqlite3_detach(p: &mut Parse, name: &str) -> Result<()> {
+    if !auth_attach(p, super::auth::action::DETACH, Some(name))? {
+        return Ok(());
+    }
     let name = Expr::Literal(Literal::Str(String::from(name)));
     code_attach(p, DETACH_FUNC, 1, [None, None, Some(name)], 0)
 }

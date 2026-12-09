@@ -123,12 +123,12 @@ pub fn sqlite3_prepare_ddl(p: &mut Parse, stmt: &Statement) -> Result<()> {
         return Err(Error::Unsupported("vm: DDL without its context"));
     }
     match stmt {
-        Statement::Begin(ty) => txn::sqlite3_begin_transaction(p, *ty),
-        Statement::Commit => txn::sqlite3_end_transaction(p, false),
-        Statement::Rollback => txn::sqlite3_end_transaction(p, true),
-        Statement::Savepoint(n) => txn::sqlite3_savepoint(p, SAVEPOINT_BEGIN, n),
-        Statement::Release(n) => txn::sqlite3_savepoint(p, SAVEPOINT_RELEASE, n),
-        Statement::RollbackTo(n) => txn::sqlite3_savepoint(p, SAVEPOINT_ROLLBACK, n),
+        Statement::Begin(ty) => txn::sqlite3_begin_transaction(p, *ty)?,
+        Statement::Commit => txn::sqlite3_end_transaction(p, false)?,
+        Statement::Rollback => txn::sqlite3_end_transaction(p, true)?,
+        Statement::Savepoint(n) => txn::sqlite3_savepoint(p, SAVEPOINT_BEGIN, n)?,
+        Statement::Release(n) => txn::sqlite3_savepoint(p, SAVEPOINT_RELEASE, n)?,
+        Statement::RollbackTo(n) => txn::sqlite3_savepoint(p, SAVEPOINT_ROLLBACK, n)?,
         Statement::Vacuum { schema, into } => {
             vacuum::sqlite3_vacuum(p, schema.as_deref(), into.as_deref())?
         }

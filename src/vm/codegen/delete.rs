@@ -63,7 +63,8 @@ pub fn index_self_expr(
         p_src_list: Some(&mut src),
         nc_flags,
     };
-    sqlite3_resolve_expr_names(p, &mut nc, &mut x)?;
+    // Resolved when the index was created; no authorizer calls now.
+    super::auth::without_auth(p, |p| sqlite3_resolve_expr_names(p, &mut nc, &mut x))?;
     Ok(x)
 }
 
@@ -424,6 +425,9 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         // A nested parse (DDL area) writes the schema tables.
         check_delete_table(&tab)?;
     }
+    // SQLITE_IGNORE still deletes, row by row (no truncate optimization).
+    let rcauth_ok =
+        super::auth::auth_check_db(p, super::auth::action::DELETE, &tab.name, None, tab.i_db)?;
     // Triggers/FK area: sqlite3TriggersExist + sqlite3FkRequired.
     let (p_trigger, _) =
         super::trigger::sqlite3_triggers_exist(p, &tab, super::trigger::TK_DELETE, None);
@@ -448,7 +452,7 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         sqlite3_resolve_expr_names(p, &mut nc, w)?;
     }
 
-    if p_where.is_none() && !b_complex && !p.pre_update_hook && !is_virtual {
+    if rcauth_ok && p_where.is_none() && !b_complex && !p.pre_update_hook && !is_virtual {
         // The truncate optimization.
         super::build::sqlite3_table_lock(p, tab.i_db.max(0), tab.tnum, true, &tab.name);
         if tab.has_rowid() {

@@ -16,6 +16,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
 /// `SQLITE_OK`.
@@ -74,7 +75,13 @@ pub type AuthFn = dyn FnMut(i32, Option<&str>, Option<&str>, Option<&str>, Optio
 pub struct Authorizer {
     cb: Rc<RefCell<Box<AuthFn>>>,
     ignored: Rc<Cell<bool>>,
+    /// Every call made and its answer, in order (see [`Authorizer::answers`]).
+    log: Rc<RefCell<Vec<AuthAnswer>>>,
 }
+
+/// One authorizer call and its answer: `(action, arg1, arg2, database,
+/// answer)`.
+pub type AuthAnswer = (i32, Option<String>, Option<String>, Option<String>, i32);
 
 impl core::fmt::Debug for Authorizer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -88,6 +95,7 @@ impl Authorizer {
         Authorizer {
             cb: Rc::new(RefCell::new(cb)),
             ignored: Rc::new(Cell::new(false)),
+            log: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -100,6 +108,11 @@ impl Authorizer {
     /// Whether some call was answered `SQLITE_IGNORE`.
     pub fn ignored(&self) -> bool {
         self.ignored.get()
+    }
+
+    /// The calls made so far and their answers, in order.
+    pub fn answers(&self) -> Vec<AuthAnswer> {
+        self.log.borrow().clone()
     }
 
     /// The callback back, once no parse holds this authorizer any more.
@@ -124,6 +137,10 @@ impl Authorizer {
         if rc == SQLITE_IGNORE {
             self.ignored.set(true);
         }
+        let own = |s: Option<&str>| s.map(String::from);
+        self.log
+            .borrow_mut()
+            .push((code, own(a1), own(a2), own(a3), rc));
         rc
     }
 }
@@ -135,6 +152,10 @@ pub struct AuthParse {
     pub x_auth: Option<Authorizer>,
     /// `zAuthContext`: the innermost trigger or view being coded.
     pub z_auth_context: Option<String>,
+    /// The next [`auth_select`] is already made: the caller prepared the
+    /// SELECT itself, after the check `sqlite3Select` makes before
+    /// `sqlite3SelectPrep` ([`auth_select_before_prep`]).
+    pub select_checked: bool,
 }
 
 /// `sqliteAuthBadReturnCode`.
@@ -233,4 +254,119 @@ pub fn sqlite3_auth_context_pop(p: &mut Parse, saved: Option<String>) {
     if p.auth.x_auth.is_some() {
         p.auth.z_auth_context = saved;
     }
+}
+
+/// The `SQLITE_SELECT` check at the top of `sqlite3Select`. `Ok(false)`:
+/// ignored (`sqlite3Select` returns without coding anything).
+pub fn auth_select(p: &mut Parse) -> Result<bool> {
+    if core::mem::take(&mut p.auth.select_checked) {
+        return Ok(true);
+    }
+    auth_check(p, action::SELECT, None, None, None)
+}
+
+/// The `SQLITE_SELECT` check of `sqlite3Select` for a caller that prepares
+/// the SELECT (`sqlite3SelectPrep`, which C runs inside `sqlite3Select`
+/// right after the check) before calling `sqlite3_select`: made now, and
+/// skipped by that call.
+pub fn auth_select_before_prep(p: &mut Parse) -> Result<bool> {
+    let ok = auth_check(p, action::SELECT, None, None, None)?;
+    p.auth.select_checked = ok;
+    Ok(ok)
+}
+
+/// `sqlite3AuthCheck(pParse, code, a1, a2, db->aDb[i_db].zDbSName)` in the
+/// `goto cleanup` idiom of [`auth_check`].
+pub fn auth_check_db(
+    p: &mut Parse,
+    code: i32,
+    a1: &str,
+    a2: Option<&str>,
+    i_db: i32,
+) -> Result<bool> {
+    if p.auth.x_auth.is_none() {
+        return Ok(true);
+    }
+    let z_db = String::from(p.db_name(i_db));
+    auth_check(p, code, Some(a1), a2, Some(&z_db))
+}
+
+/// Run `f` with no authorizer (`db->xAuth = 0` around it, as
+/// `sqlite3ViewGetColumnNames` and the ALTER TABLE checks do).
+pub fn without_auth<T>(p: &mut Parse, f: impl FnOnce(&mut Parse) -> T) -> T {
+    let saved = p.auth.x_auth.take();
+    let r = f(p);
+    p.auth.x_auth = saved;
+    r
+}
+
+/// Run `f` with `ctx` as the authorization context
+/// ([`sqlite3_auth_context_push`] / [`sqlite3_auth_context_pop`]).
+pub fn with_auth_context<T>(
+    p: &mut Parse,
+    ctx: Option<&str>,
+    f: impl FnOnce(&mut Parse) -> T,
+) -> T {
+    let saved = sqlite3_auth_context_push(p, ctx);
+    let r = f(p);
+    sqlite3_auth_context_pop(p, saved);
+    r
+}
+
+/// The `SQLITE_READ` of a FROM table none of whose columns is used, with an
+/// empty column name (`sqlite3Select`, tag-select-0410).
+pub fn auth_unused_table(p: &mut Parse, it: &super::tree::SrcItem) -> Result<()> {
+    if p.auth.x_auth.is_none() || it.col_used != 0 || it.z_name.is_empty() {
+        return Ok(());
+    }
+    let z_db = match it.fixed_schema {
+        Some(i_db) => Some(String::from(p.db_name(i_db))),
+        None if it.p_select.is_some() => None,
+        None => it.z_database.clone(),
+    };
+    let z_name = it.z_name.clone();
+    match sqlite3_auth_check(p, action::READ, Some(&z_name), Some(""), z_db.as_deref()) {
+        SQLITE_DENY => Err(auth_error(p)),
+        _ => Ok(()),
+    }
+}
+
+/// The `SQLITE_SELECT` check of a subquery `flattenSubquery` merges into
+/// its parent, under the subquery's name (`z_name`, empty for none).
+pub fn auth_flattened_subquery(p: &mut Parse, z_name: &str) -> Result<()> {
+    if p.auth.x_auth.is_none() {
+        return Ok(());
+    }
+    let ctx = (!z_name.is_empty()).then_some(z_name);
+    let rc = with_auth_context(p, ctx, |p| {
+        sqlite3_auth_check(p, action::SELECT, None, None, None)
+    });
+    if rc == SQLITE_DENY {
+        return Err(auth_error(p));
+    }
+    Ok(())
+}
+
+/// `sqlite3FuncAuth` (build.c): consult the authorizer about every function
+/// a column's `DEFAULT` (or generated) expression `e` calls
+/// (`sqlite3ColumnExprAuth`); any answer but `SQLITE_OK` fails the
+/// statement with `not authorized to use function: NAME`.
+pub fn sqlite3_func_auth(p: &mut Parse, e: &crate::sql::ast::Expr) -> Result<()> {
+    if p.auth.x_auth.is_none() {
+        return Ok(());
+    }
+    let mut names: Vec<String> = Vec::new();
+    crate::sql::ast::walk_shallow(e, &mut |x| {
+        if let crate::sql::ast::Expr::Function { name, .. } = x {
+            names.push(name.clone());
+        }
+    });
+    for z in names {
+        if sqlite3_auth_check(p, action::FUNCTION, None, Some(&z), None) != SQLITE_OK {
+            let msg = format!("not authorized to use function: {z}");
+            p.error_msg(msg.clone());
+            return Err(Error::Error(msg));
+        }
+    }
+    Ok(())
 }

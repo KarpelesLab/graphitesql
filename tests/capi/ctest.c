@@ -116,6 +116,25 @@ static int deny_writes_cb(void *arg, int action, const char *a1, const char *a2,
   return SQLITE_OK;
 }
 
+/* Per-column / per-call authorizer codes: deny reading column `k`, deny the
+** function `random`, ignore reads of column `b`, and log the codes seen. */
+static int seen_read = 0, seen_func = 0, seen_update_col = 0;
+static int column_auth_cb(void *arg, int action, const char *a1, const char *a2,
+                          const char *db, const char *trig) {
+  (void)arg; (void)a1; (void)db; (void)trig;
+  if (action == SQLITE_READ) {
+    seen_read++;
+    if (a2 && strcmp(a2, "k") == 0) return SQLITE_DENY;
+    if (a2 && strcmp(a2, "b") == 0) return SQLITE_IGNORE;
+  }
+  if (action == SQLITE_FUNCTION) {
+    seen_func++;
+    if (a2 && strcmp(a2, "random") == 0) return SQLITE_DENY;
+  }
+  if (action == SQLITE_UPDATE && a2) seen_update_col++;
+  return SQLITE_OK;
+}
+
 /* A UDF returning "<arg>" built with sqlite3_str + sqlite3_result_str. */
 static void str_fn(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
   (void)argc;
@@ -565,6 +584,37 @@ int main(void) {
     sqlite3_step(cs);
     CHECK("only the allowed insert landed (3 rows)", sqlite3_column_int(cs, 0) == 3);
     sqlite3_finalize(cs);
+    /* SQLITE_READ per column, SQLITE_FUNCTION per call, SQLITE_UPDATE per
+    ** assigned column (sqlite3.h codes). */
+    sqlite3_exec(az, "CREATE TABLE kv(k, b, c); INSERT INTO kv VALUES(1, 2, 3)", NULL, NULL, NULL);
+    sqlite3_set_authorizer(az, column_auth_cb, NULL);
+    char *err = NULL;
+    int kr = sqlite3_exec(az, "SELECT k FROM kv", NULL, NULL, &err);
+    CHECK("READ denied -> SQLITE_AUTH", kr == SQLITE_AUTH);
+    CHECK("READ denied message", err && strcmp(err, "access to kv.k is prohibited") == 0);
+    sqlite3_free(err);
+    err = NULL;
+    int fr = sqlite3_exec(az, "SELECT random()", NULL, NULL, &err);
+    CHECK("FUNCTION denied -> SQLITE_ERROR", fr == SQLITE_ERROR);
+    CHECK("FUNCTION denied message",
+          err && strcmp(err, "not authorized to use function: random") == 0);
+    sqlite3_free(err);
+    sqlite3_stmt *bs2 = NULL;
+    sqlite3_prepare_v2(az, "SELECT b, c, abs(c) FROM kv", -1, &bs2, NULL);
+    CHECK("IGNORE read steps", sqlite3_step(bs2) == SQLITE_ROW);
+    /* (The legacy engine does not code the NULL.) */
+    /* The VM codes NULL like libsqlite3; the legacy fallback executor
+       (GRAPHITESQL_VM=0) does not. */
+    if (!getenv("GRAPHITESQL_VM") || strcmp(getenv("GRAPHITESQL_VM"), "0") != 0)
+      CHECK("IGNORE read is NULL", sqlite3_column_type(bs2, 0) == SQLITE_NULL);
+    CHECK("other column read", sqlite3_column_int(bs2, 1) == 3);
+    sqlite3_finalize(bs2);
+    CHECK("SQLITE_READ codes seen", seen_read >= 4);
+    CHECK("SQLITE_FUNCTION codes seen", seen_func >= 2);
+    int ur = sqlite3_exec(az, "UPDATE kv SET c = 4, b = 5", NULL, NULL, NULL);
+    CHECK("UPDATE allowed", ur == SQLITE_OK);
+    CHECK("SQLITE_UPDATE per column", seen_update_col == 2);
+    sqlite3_set_authorizer(az, NULL, NULL);
     sqlite3_close(az);
   }
 

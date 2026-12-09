@@ -320,6 +320,11 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
                     // subtypes: mark the resolved copy the same way.
                     resolve_set_one_expr_subtype_arg(e, true);
                 }
+                // lookupname_end: a column copied from the result set is
+                // authorized again.
+                if e.op == TK_COLUMN {
+                    sqlite3_auth_read(p, e)?;
+                }
                 // lookupname_end: nRef of every context up to the match.
                 for k in 1..=level {
                     p.sq.nc_stack[n_outer - k].n_ref += 1;

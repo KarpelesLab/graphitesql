@@ -660,6 +660,9 @@ pub fn sqlite3_column_default(p: &mut Parse, tab: &Table, i: usize, i_reg: i32) 
         Some(g) => super::generated::gen_value_expr(g),
         None => col.default.as_ref(),
     };
+    if let Some(d) = d {
+        super::auth::sqlite3_func_auth(p, d)?;
+    }
     if let Some(d) = d
         && let Some(m) = value_from_expr(d, col.affinity)?
     {

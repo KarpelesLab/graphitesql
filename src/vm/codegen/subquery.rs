@@ -623,8 +623,9 @@ fn view_get_column_names(p: &mut Parse, view: &crate::vm::schema::VmView) -> Res
         let mut sel = parse_view_select(p, view)?;
         sel.sel_flags |= SF_View;
         src_list_assign_cursors(p, &mut sel.p_src);
-        // sqlite3ResultSetOfSelect(pParse, pSel, SQLITE_AFF_NONE)
-        sqlite3_select_prep_tree(p, &mut sel)?;
+        // sqlite3ResultSetOfSelect(pParse, pSel, SQLITE_AFF_NONE), with
+        // no authorizer.
+        super::auth::without_auth(p, |p| sqlite3_select_prep_tree(p, &mut sel))?;
         let mut left = &sel;
         while let Some(pr) = &left.p_prior {
             left = pr;
@@ -755,7 +756,14 @@ fn resolve_from_subqueries_loop(p: &mut Parse, sel: &mut Select) -> Result<()> {
             continue;
         }
         let n_ref = p.sq.nc_stack.last().map(|f| f.n_ref);
-        sqlite3_resolve_select_names(p, sub)?;
+        // The authorization context: the view / CTE name, if it has one.
+        let ctx = (!item.z_name.is_empty()).then(|| item.z_name.clone());
+        match ctx {
+            Some(z) => super::auth::with_auth_context(p, Some(&z), |p| {
+                sqlite3_resolve_select_names(p, sub)
+            })?,
+            None => sqlite3_resolve_select_names(p, sub)?,
+        }
         if let Some(r) = n_ref {
             item.is_correlated = p.sq.nc_stack.last().expect("outer context").n_ref > r;
         }
@@ -1677,7 +1685,10 @@ fn flatten_subquery(p: &mut Parse, sel: &mut Select, i_from: usize, is_agg: bool
         }
     }
 
-    // If we reach this point, flattening is permitted. Detach the
+    // If we reach this point, flattening is permitted. Authorize the
+    // subquery (its name is the context).
+    super::auth::auth_flattened_subquery(p, &sel.p_src.a[i_from].z_name)?;
+    // Detach the
     // subquery (`sqlite3SubqueryDetach`); the FROM term stays (its cursor
     // and join type) until replaced by the subquery's FROM terms.
     let sub1 = {
@@ -2219,10 +2230,14 @@ fn disable_unused_subquery_result_columns(item: &SrcItem, sub: &mut Select) -> u
 /// co-routine, a reused CTE / view materialization, or a materialization.
 pub fn select_code_from_subqueries(p: &mut Parse, sel: &mut Select) -> Result<()> {
     for i in 0..sel.p_src.a.len() {
+        // Authorize unreferenced tables (tag-select-0410).
+        super::auth::auth_unused_table(p, &sel.p_src.a[i])?;
         if sel.p_src.a[i].p_select.is_none() || sel.p_src.a[i].subq_addr_fill_sub != 0 {
             continue;
         }
-        code_one_from_subquery(p, sel, i)?;
+        let z = sel.p_src.a[i].z_name.clone();
+        let ctx = (!z.is_empty()).then_some(z.as_str());
+        super::auth::with_auth_context(p, ctx, |p| code_one_from_subquery(p, sel, i))?;
     }
     Ok(())
 }

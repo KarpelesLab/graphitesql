@@ -1049,6 +1049,10 @@ fn code_values_first_row(
     i_sdst: i32,
     reg_return: i32,
 ) -> Result<()> {
+    // (sqlite3Select of the first row.)
+    if !super::auth::auth_select(p)? {
+        return Ok(());
+    }
     // sqlite3SelectPrep: no FROM clause, no outer name context.
     left.sel_flags |= SF_Expanded | SF_Resolved;
     for it in &mut left.p_e_list.a {
@@ -2329,6 +2333,9 @@ fn select_where_begin(
 
 /// `sqlite3Select`: code the (prepared) SELECT `sel` into `dest`.
 pub fn sqlite3_select(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -> Result<()> {
+    if !super::auth::auth_select(p)? {
+        return Ok(());
+    }
     // `p->pNext!=0`: the left part of a UNION ALL compound.
     let has_next = core::mem::take(&mut p.sq.select_has_next);
     let compound = sel.p_prior.is_some();
@@ -3232,6 +3239,9 @@ fn multi_select_by_merge(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDes
 /// `sqlite3Select` for a top-level SELECT statement (`SRT_Output`).
 pub fn sqlite3_select_stmt(p: &mut Parse, s: &ast::Select) -> Result<()> {
     let mut sel = sqlite3_run_parser(p, |p| sqlite3_select_parse(p, s))?;
+    if !super::auth::auth_select_before_prep(p)? {
+        return Ok(());
+    }
     sqlite3_select_prep_tree(p, &mut sel)?;
     let mut dest = sqlite3_select_dest_init(SRT_Output, 0);
     p.v.b_is_reader = true;
@@ -3255,6 +3265,10 @@ fn generate_with_recursive_query(
         let msg = String::from("cannot use window functions in recursive queries");
         p.error_msg(msg.clone());
         return Err(Error::Error(msg));
+    }
+    // Obtain authorization to do a recursive query.
+    if !super::auth::auth_check(p, super::auth::action::RECURSIVE, None, None, None)? {
+        return Ok(());
     }
     let n_col = sel.p_e_list.n_expr();
     let addr_break = p.make_label();

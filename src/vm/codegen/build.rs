@@ -303,6 +303,10 @@ pub fn sqlite3_src_list_single_dml(
         a: alloc::vec![SrcItem {
             z_name: name.to_string(),
             z_alias: alias.map(|a| a.to_string()),
+            // The database as written: UPDATE ... FROM re-locates the target
+            // from a copy of this list (updateFromSelect).
+            z_database: schema.map(|s| s.to_string()),
+            fixed_schema: p.fixed_db(),
             p_tab: Some(tab),
             i_cursor,
             not_indexed,

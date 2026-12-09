@@ -56,8 +56,15 @@ struct VmStmtCache {
 /// What, besides the catalog, the cached programs depend on (see
 /// [`Connection::vm_stmt_cache`]): the header's schema cookie, `PRAGMA
 /// ignore_check_constraints`, the `db->flags` the code generator reads,
-/// shared-cache mode and whether a pre-update hook is installed.
-type CacheKey = (u32, bool, u32, bool, bool);
+/// shared-cache mode, whether a pre-update hook is installed, and the
+/// other databases ([`AuxKey`]).
+type CacheKey = (u32, bool, u32, bool, bool, AuxKey);
+
+/// The TEMP and attached databases a program was compiled against: the
+/// attach generation (`Connection::vm_aux_gen`) and the schema cookie of
+/// TEMP (`u32::MAX` while it does not exist) and of each attached database
+/// (`OP_Transaction` checks the cookies of the databases it opens).
+type AuxKey = (u64, Vec<u32>);
 
 /// The program caches of one catalog, one per [`CacheKey`].
 #[derive(Default)]
@@ -287,7 +294,18 @@ impl Connection {
     /// `Some(Err(e))` for a real SQL error the code generator raised (`no such
     /// collation sequence`, …), which is SQLite's answer for the statement and
     /// is returned as is rather than retried on legacy.
-    fn vm_compile(&self, stmt: &Statement) -> Option<Result<Vdbe>> {
+    pub(super) fn vm_compile(&self, stmt: &Statement) -> Option<Result<Vdbe>> {
+        match self.vm_compile_unrouted(stmt)? {
+            Ok(prog) => Some(Ok(prog)),
+            Err(e) => self.vm_route_error(e),
+        }
+    }
+
+    /// [`vm_compile`](Self::vm_compile) without its error routing: every
+    /// error the code generator raised but `Unsupported` (VM-auth: the
+    /// authorizer calls of a statement that fails to compile are the
+    /// VM's).
+    pub(super) fn vm_compile_unrouted(&self, stmt: &Statement) -> Option<Result<Vdbe>> {
         use vm::census::decline;
         if !self.vm_possible() {
             decline("router: authorizer IGNORE answer, or a swapped TEMP/attached database");
@@ -324,12 +342,6 @@ impl Connection {
             auth: self.vm_auth_replay(),
             ..Default::default()
         };
-        let declined = |m: &str| {
-            if vm::census::enabled() {
-                decline(&alloc::format!("router: VM error retried on legacy: {m}"));
-            }
-            None
-        };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
             Ok(prog) => {
                 vm::census::compiled();
@@ -339,36 +351,56 @@ impl Connection {
                 decline(m);
                 None
             }
-            // The VM's catalogue does not model `sqlite_schema`, virtual and
-            // eponymous tables (`dbstat`, …) yet, so its "no such table" is
-            // not authoritative: the legacy engine resolves the name or
-            // reports the same error.
-            Err(crate::error::Error::Error(m)) if m.starts_with("no such table: ") => {
-                declined("no such table")
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// The routing of a compile error `e` (see [`vm_compile`](Self::vm_compile)).
+    fn vm_route_error(&self, e: crate::error::Error) -> Option<Result<Vdbe>> {
+        let declined = |m: &str| {
+            if vm::census::enabled() {
+                vm::census::decline(&alloc::format!("router: VM error retried on legacy: {m}"));
             }
+            None
+        };
+        if self.vm_error_is_catalogue_gap(&e) {
+            return declined("catalogue gap (no such table / app function arity)");
+        }
+        match e {
             // Name-resolution errors whose source offset the VM does not
             // know (`ErrOffset::Unknown`: a `*` expansion, a reference the
             // AST built without a span): the legacy engine locates them and
             // reports the same error for the statement. One the VM located
             // comes back as `ErrorAt` and is reported as is (the caller's
             // `locate_error` steps back over a `tbl.` qualifier).
-            Err(crate::error::Error::Error(m))
+            crate::error::Error::Error(m)
                 if m.starts_with("no such column: ")
                     || m.starts_with("ambiguous column name: ")
                     || m.starts_with("wrong number of arguments to function ") =>
             {
                 declined(m.split(':').next().unwrap_or("wrong number of arguments"))
             }
+            e => Some(Err(e)),
+        }
+    }
+
+    /// Whether the compile error `e` may come from what the VM's catalogue
+    /// does not model rather than from the statement: the legacy engine
+    /// then has the answer.
+    pub(super) fn vm_error_is_catalogue_gap(&self, e: &crate::error::Error) -> bool {
+        match e {
+            // The VM's catalogue does not model `sqlite_schema`, virtual and
+            // eponymous tables (`dbstat`, …) yet, so its "no such table" is
+            // not authoritative: the legacy engine resolves the name or
+            // reports the same error.
+            crate::error::Error::Error(m) => m.starts_with("no such table: "),
             // An application-defined function may overload a built-in name
             // with another arity: the VM's catalogue does not have it.
-            Err(crate::error::Error::ErrorAt(m, _))
-                if m.strip_prefix("wrong number of arguments to function ")
-                    .and_then(|r| r.strip_suffix("()"))
-                    .is_some_and(|f| self.has_app_function(f)) =>
-            {
-                declined("application function overloading a built-in arity")
-            }
-            Err(e) => Some(Err(e)),
+            crate::error::Error::ErrorAt(m, _) => m
+                .strip_prefix("wrong number of arguments to function ")
+                .and_then(|r| r.strip_suffix("()"))
+                .is_some_and(|f| self.has_app_function(f)),
+            _ => false,
         }
     }
 
@@ -395,10 +427,9 @@ impl Connection {
             vm::census::decline("router: schema reload failed");
             return None;
         }
-        // The cache is keyed by the main catalog: with a TEMP or attached
-        // database the program is compiled afresh (schema-shapes area).
-        // So is a program compiled with `SQLITE_IGNORE` answers replayed.
-        if self.vm_has_aux_dbs() || self.auth_ignored.get() {
+        // A program compiled with `SQLITE_IGNORE` answers replayed is
+        // compiled afresh.
+        if self.auth_ignored.get() {
             return self.vm_compile(&make()).map(|r| r.map(Rc::new));
         }
         let Some(cache) = self.vm_stmt_cache() else {
@@ -443,6 +474,8 @@ impl Connection {
             self.shared_cache.is_some(),
             // DELETE skips the truncate optimization under a pre-update hook.
             self.session.borrow().is_some(),
+            // TEMP and the attached databases (VM-cache).
+            self.vm_aux_key(),
         );
         let caches = self
             .schema
@@ -455,6 +488,18 @@ impl Connection {
         let c = Rc::new(VmStmtCache::default());
         v.push((key, Rc::clone(&c)));
         Some(c)
+    }
+
+    /// [`AuxKey`] of the connection's TEMP and attached databases.
+    fn vm_aux_key(&self) -> AuxKey {
+        if !self.vm_has_aux_dbs() {
+            return (self.vm_aux_gen.get(), Vec::new());
+        }
+        let cookie = |d: &super::AttachedDb| d.backend.source().header().schema_cookie;
+        let cookies = core::iter::once(self.temp_db.as_ref().map_or(u32::MAX, cookie))
+            .chain(self.attached.iter().map(cookie))
+            .collect();
+        (self.vm_aux_gen.get(), cookies)
     }
 
     /// planner package: ANALYZE ran, so reload the statistics and drop the VM
@@ -697,7 +742,7 @@ impl Connection {
         let r = self.vm_run_select(&prog, params, cache.as_deref())?;
         if r.is_ok()
             && sql.len() <= VmStmtCache::MAX_TEXT
-            && !self.vm_has_aux_dbs()
+            && !self.auth_ignored.get()
             && let Some(cache) = self.vm_stmt_cache()
         {
             cache.insert_text(sql, self.vm_text_key(), &prog);
@@ -711,11 +756,11 @@ impl Connection {
     /// the same locks as the general path. `None` means "use the general
     /// path" (nothing has run).
     pub(super) fn vm_query_fast(&self, sql: &str, params: &Params) -> Option<Result<QueryResult>> {
-        // (These paths skip the statement-boundary authorizer run.)
+        // Every `query` prepares its statement, which consults the
+        // authorizer: with one, the general path runs.
         if !self.use_vm()
             || self.shared_cache.is_some()
             || !self.vm_possible()
-            || self.vm_has_aux_dbs()
             || self.authorizer.borrow().is_some()
         {
             return None;
@@ -1011,19 +1056,30 @@ impl Connection {
     /// steps of a [`VmStream`] to notice that another statement wrote while
     /// the stream's cursors were parked.
     fn vm_write_sig(&self) -> VmWriteSig {
-        let src = self.backend.source();
-        let h = src.header();
-        let dirty = match &self.backend {
-            Backend::Write(w) => w.resident_dirty_pages(),
-            Backend::Read(_) => 0,
+        let sig = |b: &Backend| {
+            let src = b.source();
+            let h = src.header();
+            let dirty = match b {
+                Backend::Write(w) => w.resident_dirty_pages(),
+                Backend::Read(_) => 0,
+            };
+            (h.schema_cookie, h.change_counter, src.page_count(), dirty)
         };
-        (
-            self.total_changes.get(),
-            h.schema_cookie,
-            h.change_counter,
-            src.page_count(),
-            dirty,
-        )
+        let (cookie, cc, pages, dirty) = sig(&self.backend);
+        // TEMP and the attached databases: one more of the same, folded.
+        let aux = self
+            .temp_db
+            .iter()
+            .chain(self.attached.iter())
+            .map(|d| sig(&d.backend))
+            .fold(self.vm_aux_gen.get(), |acc, (a, b, c, d)| {
+                let mut h = acc;
+                for x in [u64::from(a), u64::from(b), u64::from(c), d as u64] {
+                    h = h.wrapping_mul(0x0100_0000_01b3) ^ x;
+                }
+                h
+            });
+        (self.total_changes.get(), cookie, cc, pages, dirty, aux)
     }
 
     #[cfg(feature = "capi")]
@@ -1038,15 +1094,7 @@ impl Connection {
         params: &Params,
         prev: Option<&VmStream>,
     ) -> Option<Result<VmStream>> {
-        // (A stream with a TEMP or attached database stays on the legacy
-        // engine: its cursors are re-positioned on main only.)
-        // (These paths skip the statement-boundary authorizer run.)
-        if !self.use_vm()
-            || self.shared_cache.is_some()
-            || !self.vm_possible()
-            || self.vm_has_aux_dbs()
-            || self.authorizer.borrow().is_some()
-        {
+        if !self.use_vm() || self.shared_cache.is_some() || !self.vm_possible() {
             return None;
         }
         // A reset statement reruns its program unless the schema changed
@@ -1059,6 +1107,18 @@ impl Connection {
             };
             if self.check_cte_limit(&sel).is_err() {
                 return None;
+            }
+            // `sqlite3_prepare` consults the authorizer (a reset statement
+            // is not authorized again); without the VM's calls the
+            // materialising path authorizes it.
+            self.auth_prepared.take();
+            if self.has_authorizer() {
+                let stmt = Statement::Select(sel.clone());
+                self.auth_noop.set(false);
+                match self.vm_authorize(&stmt, sql)? {
+                    Ok(()) => *self.auth_prepared.borrow_mut() = Some(String::from(sql)),
+                    Err(e) => return Some(Err(e)),
+                }
             }
             Some(sel)
         };
@@ -1078,7 +1138,7 @@ impl Connection {
             cache: None,
             vars: Vec::new(),
             took_transient,
-            sig: (0, 0, 0, 0, 0),
+            sig: (0, 0, 0, 0, 0, 0),
         };
         self.revalidate_read_caches();
         if let Err(e) = self.ensure_read_txn_lock() {
@@ -1113,6 +1173,8 @@ impl Connection {
             self.vm_stream_end(&mut stream);
             return None;
         };
+        // Runs on the VM: nothing left for the materialising path.
+        self.auth_prepared.take();
         stream.vars = Self::vm_bind(&prog, params);
         stream.prog = prog;
         stream.cache = cache;
@@ -1139,7 +1201,18 @@ impl Connection {
             stream.sig = sig;
             for c in exec.cursors.iter_mut().flatten() {
                 if c.e_cur_type == CURTYPE_BTREE && c.eph.is_none() {
-                    c.bt.save_position(pager)?;
+                    // The cursor's own database (`iDb`).
+                    let pg = match c.i_db {
+                        i if i <= 0 => Some(pager),
+                        1 => self.temp_db.as_ref().map(|d| d.backend.source()),
+                        i => self
+                            .attached
+                            .get(i as usize - 2)
+                            .map(|d| d.backend.source()),
+                    };
+                    if let Some(pg) = pg {
+                        c.bt.save_position(pg)?;
+                    }
                     c.row.page = None;
                     c.cache_status = CACHE_STALE;
                 }
@@ -1151,7 +1224,7 @@ impl Connection {
             last_insert_rowid: &self.last_insert_rowid,
             func_host: Some(self),
             row_changes: None,
-            aux: Vec::new(),
+            aux: self.vm_aux_read(),
         };
         exec.step(&mut env)
     }
@@ -1171,8 +1244,9 @@ impl Connection {
 
 #[cfg(feature = "capi")]
 /// [`Connection::vm_write_sig`]: total changes, schema cookie, change
-/// counter, page count, dirty pages.
-type VmWriteSig = (i64, u32, u32, u32, usize);
+/// counter, page count, dirty pages, and a digest of the same of TEMP and
+/// the attached databases.
+type VmWriteSig = (i64, u32, u32, u32, usize, u64);
 
 #[cfg(feature = "capi")]
 /// A `SELECT` stepped one row at a time on the VM (see

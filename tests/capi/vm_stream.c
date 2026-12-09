@@ -17,6 +17,14 @@ static int failures = 0;
   else { printf("  FAIL %s\n", name); failures++; } \
 } while (0)
 
+/* Counts its calls; a read of column `b` is answered SQLITE_IGNORE. */
+static int auth_cb(void *arg, int op, const char *a1, const char *a2,
+                   const char *db, const char *ctx) {
+  (void)a1; (void)db; (void)ctx;
+  ++*(int *)arg;
+  return (op == SQLITE_READ && a2 && strcmp(a2, "b") == 0) ? SQLITE_IGNORE : SQLITE_OK;
+}
+
 int main(void) {
   sqlite3 *db;
   sqlite3_stmt *st, *ins, *del;
@@ -118,6 +126,61 @@ int main(void) {
   sqlite3_finalize(st);
   rc = sqlite3_exec(db, "CREATE TABLE after(x)", 0, 0, 0);
   CHECK("ddl after partial scans", rc == SQLITE_OK);
+
+  /* An attached and a TEMP database: a scan of an attached table while
+  ** another statement deletes from it re-seeks on that database. */
+  rc = sqlite3_exec(db,
+    "ATTACH ':memory:' AS aux;"
+    "CREATE TABLE aux.s(a INTEGER PRIMARY KEY, b INT);"
+    "CREATE TEMP TABLE tt(x);"
+    "INSERT INTO tt VALUES(7);"
+    "INSERT INTO aux.s SELECT i, i FROM (WITH RECURSIVE n(i) AS"
+    " (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100) SELECT i FROM n);", 0, 0, 0);
+  CHECK("attach + temp setup", rc == SQLITE_OK);
+  if (rc != SQLITE_OK) printf("    (%s)\n", sqlite3_errmsg(db));
+  rc = sqlite3_prepare_v2(db, "SELECT a, (SELECT x FROM tt) FROM aux.s", -1, &st, 0);
+  CHECK("prepare attached scan", rc == SQLITE_OK);
+  rc = sqlite3_prepare_v2(db, "DELETE FROM aux.s WHERE a = ?1", -1, &del, 0);
+  CHECK("prepare attached delete", rc == SQLITE_OK);
+  n = 0;
+  sum = 0;
+  while (sqlite3_step(st) == SQLITE_ROW) {
+    long long a = sqlite3_column_int64(st, 0);
+    n++;
+    sum += a + sqlite3_column_int(st, 1);
+    sqlite3_bind_int64(del, 1, a + 1);
+    sqlite3_step(del); sqlite3_reset(del);
+  }
+  CHECK("attached scan while deleting visits every other row", n == 50);
+  CHECK("attached scan while deleting sum", sum == 2500 + 50 * 7);
+  sqlite3_finalize(del);
+  /* Reset: the prepared program runs again. */
+  sqlite3_reset(st);
+  n = 0;
+  while (sqlite3_step(st) == SQLITE_ROW) n++;
+  CHECK("attached scan rerun", n == 50);
+  sqlite3_finalize(st);
+
+  /* The authorizer runs when the statement is prepared, not when a reset
+  ** statement runs again; a column read answered SQLITE_IGNORE is NULL. */
+  {
+    int calls = 0, after_first;
+    sqlite3_set_authorizer(db, auth_cb, &calls);
+    rc = sqlite3_prepare_v2(db, "SELECT a, b FROM aux.s WHERE a < 4", -1, &st, 0);
+    CHECK("prepare with authorizer", rc == SQLITE_OK);
+    n = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+      if (sqlite3_column_type(st, 1) == SQLITE_NULL) n++;
+    }
+    CHECK("ignored column reads NULL", n == 2);
+    after_first = calls;
+    CHECK("authorizer consulted", after_first > 0);
+    sqlite3_reset(st);
+    while (sqlite3_step(st) == SQLITE_ROW) {}
+    CHECK("reset statement not authorized again", calls == after_first);
+    sqlite3_finalize(st);
+    sqlite3_set_authorizer(db, 0, 0);
+  }
 
   sqlite3_close(db);
   printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);

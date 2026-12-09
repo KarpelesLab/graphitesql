@@ -420,6 +420,9 @@ fn update_from_select(
             e.p_right = e.p_left.clone();
         }
     }
+    if !super::auth::auth_select_before_prep(p)? {
+        return Ok(());
+    }
     super::select::sqlite3_select_prep_tree(p, &mut sel)?;
     share_row_vector_subqueries(p, &mut sel.p_e_list);
     // sqlite3Select: the SF_UFSrcCheck check, after sqlite3SelectPrep.
@@ -570,7 +573,8 @@ pub fn sqlite3_update_impl(
             };
             sqlite3_resolve_expr_names(p, &mut nc, e)?;
         }
-        match tab.column_index(name) {
+        let j_col = tab.column_index(name);
+        match j_col {
             Some(j) => {
                 let col = &tab.a_col[j];
                 if j as i16 == tab.i_pkey {
@@ -596,6 +600,20 @@ pub fn sqlite3_update_impl(
                     p.err_offset = super::resolve::ErrOffset::None;
                     return Err(Error::Error(msg));
                 }
+            }
+        }
+        // May this column be changed? (SQLITE_IGNORE: leave it unchanged.)
+        let z_col = j_col.map_or("ROWID", |j| tab.a_col[j].name.as_str());
+        if !super::auth::auth_check_db(
+            p,
+            super::auth::action::UPDATE,
+            &tab.name,
+            Some(z_col),
+            tab.i_db,
+        )? {
+            match j_col {
+                Some(j) if j as i16 != tab.i_pkey => a_x_ref[j] = -1,
+                _ => chng_rowid = false,
             }
         }
     }

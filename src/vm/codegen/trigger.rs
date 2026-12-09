@@ -321,6 +321,9 @@ fn code_trigger_program(p: &mut Parse, steps: &[TriggerStep], orconf: u8) -> Res
                 p.v.add_op0(OP_ResetCount);
             }
             ast::Statement::Select(s) => {
+                if !super::auth::auth_select_before_prep(p)? {
+                    continue;
+                }
                 let mut sel = sqlite3_select_prep(p, s)?;
                 let mut dest = sqlite3_select_dest_init(SRT_Discard, 0);
                 sqlite3_select(p, &mut sel, &mut dest)?;
