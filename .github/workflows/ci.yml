@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A new push to the same branch/PR supersedes the in-flight run: cancel it.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
