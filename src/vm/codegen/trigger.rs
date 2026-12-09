@@ -105,6 +105,11 @@ pub struct TriggerParse {
     /// The top-level RETURNING trigger's `op` (0 while still
     /// `TK_RETURNING`: the first `sqlite3TriggersExist` sets it).
     pub ret_op: core::cell::Cell<u8>,
+    // --- decline audit: AUTOINCREMENT in trigger bodies ---
+    /// `sqlite3ParseToplevel(pParse)->nMem` while this parse codes a
+    /// sub-program: `autoIncBegin` allocates its registers in the top-level
+    /// program (`OP_MemMax` reaches them from inside the trigger frame).
+    pub top_n_mem: i32,
 }
 
 /// One entry of a trigger list (`Trigger*` with `bReturning`).
@@ -339,7 +344,8 @@ fn code_trigger_program(p: &mut Parse, steps: &[TriggerStep], orconf: u8) -> Res
                 let mut dest = sqlite3_select_dest_init(SRT_Discard, 0);
                 sqlite3_select(p, &mut sel, &mut dest)?;
             }
-            _ => return Err(Error::Unsupported("vm: trigger step kind")),
+            // A trigger step is a SELECT, INSERT, UPDATE or DELETE.
+            _ => return Err(super::internal_error("trigger step kind")),
         }
     }
     Ok(())
@@ -383,6 +389,9 @@ fn code_row_trigger(
     // not in TEMP resolves its names in the trigger's own database.
     sub.vars.a_db = p.vars.a_db.clone();
     sub.vars.like_case = p.vars.like_case;
+    // The body is schema text, parsed with `db->init.busy` set: a multi-row
+    // VALUES is always the UNION ALL compound (sqlite3MultiValues).
+    sub.vars.mv_mode = super::select::MV_UNION_ALL;
     sub.vars.fixed_db = (trig.i_db != 1).then_some(trig.i_db.max(0));
     sub.trig.p_trigger_tab = Some(tab.clone());
     // `sSubParse.zAuthContext = pTrigger->zName`.
@@ -398,6 +407,16 @@ fn code_row_trigger(
     sub.trig.a_sub = core::mem::take(&mut p.trig.a_sub);
     // sqlite3TableLock records its locks on the top-level parse.
     sub.table_locks = core::mem::take(&mut p.table_locks);
+    // sqlite3VtabMakeWritable records its tables on the top-level parse
+    // (OP_VBegin is coded in the main program's prologue).
+    sub.vtab_lock = core::mem::take(&mut p.vtab_lock);
+    // autoIncBegin: the `pAinc` list and the registers of the top level.
+    sub.ins.a_ainc = core::mem::take(&mut p.ins.a_ainc);
+    sub.trig.top_n_mem = if p.trig.is_sub {
+        p.trig.top_n_mem
+    } else {
+        p.n_mem
+    };
 
     let r = code_row_trigger_body(&mut sub, trig, tab, orconf);
 
@@ -405,6 +424,13 @@ fn code_row_trigger(
     p.trig.a_trigger_prg = core::mem::take(&mut sub.trig.a_trigger_prg);
     p.trig.a_sub = core::mem::take(&mut sub.trig.a_sub);
     p.table_locks = core::mem::take(&mut sub.table_locks);
+    p.ins.a_ainc = core::mem::take(&mut sub.ins.a_ainc);
+    p.vtab_lock = core::mem::take(&mut sub.vtab_lock);
+    if p.trig.is_sub {
+        p.trig.top_n_mem = sub.trig.top_n_mem;
+    } else {
+        p.n_mem = sub.trig.top_n_mem;
+    }
     p.cookie_mask |= sub.cookie_mask;
     p.write_mask |= sub.write_mask;
     p.is_multi_write |= sub.is_multi_write;
@@ -418,8 +444,13 @@ fn code_row_trigger(
         p.error_msg(m);
     }
     r?;
-    if !sub.ins.a_ainc.is_empty() || sub.p_const_expr.is_some() || sub.vars.n_var != 0 {
-        return Err(Error::Unsupported("vm: trigger body shape"));
+    // A trigger body has no parameters (CREATE TRIGGER rejects them:
+    // "trigger cannot use variables", and so does the schema load), and its
+    // sub-parse never factors constants out (`okConstFactor` is off).
+    if sub.p_const_expr.is_some() || sub.vars.n_var != 0 {
+        return Err(super::internal_error(
+            "trigger body with constants or parameters",
+        ));
     }
     let oldmask = sub.trig.oldmask;
     let newmask = sub.trig.newmask;
@@ -643,7 +674,13 @@ pub fn lookup_trigger_name(p: &mut Parse, e: &mut Expr, z_tab: Option<&str>, z_c
     let i_col: i32 = match tab.column_index(z_col) {
         Some(j) if j as i16 == tab.i_pkey => -1,
         Some(j) => j as i32,
-        None if super::is_rowid_name(z_col) && tab.has_rowid() => -1,
+        // `VisibleRowid(pTab)`: not of a view (nor a WITHOUT ROWID table).
+        None if super::is_rowid_name(z_col)
+            && tab.has_rowid()
+            && tab.tab_flags & super::subquery::TF_NoVisibleRowid == 0 =>
+        {
+            -1
+        }
         None => return false,
     };
     e.i_table = i_table;
@@ -726,14 +763,16 @@ pub fn code_raise(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
 pub fn raise_from_ast(args: &[ast::Expr], vars: &mut VarList) -> Result<Expr> {
     let action = match args.first() {
         Some(ast::Expr::Literal(ast::Literal::Str(s))) => s.as_str(),
-        _ => return Err(Error::Unsupported("vm: malformed RAISE")),
+        // The parser hands RAISE over in this exact shape.
+        _ => return Err(super::internal_error("malformed RAISE")),
     };
     let aff = match action {
         "ignore" => OE_IGNORE,
         "abort" => OE_ABORT,
         "fail" => OE_FAIL,
         "rollback" => OE_ROLLBACK,
-        _ => return Err(Error::Unsupported("vm: malformed RAISE")),
+        // The parser hands RAISE over in this exact shape.
+        _ => return Err(super::internal_error("malformed RAISE")),
     };
     let left = match args.get(1) {
         Some(m) => Some(expr_from_ast(m, vars)?),
@@ -750,7 +789,8 @@ pub fn sqlite3_finish_triggers(p: &mut Parse) -> Result<()> {
     let subs = core::mem::take(&mut p.trig.a_sub);
     p.v.a_sub = subs
         .into_iter()
-        .map(|s| s.ok_or(Error::Unsupported("vm: incomplete trigger program")))
+        // Every sub-program is filled in before its statement finishes.
+        .map(|s| s.ok_or_else(|| super::internal_error("incomplete trigger program")))
         .collect::<Result<Vec<_>>>()?;
     Ok(())
 }

@@ -659,8 +659,11 @@ pub fn sqlite3_where_begin(
     i_aux_arg: i32,
 ) -> Result<WhereInfo> {
     if p.schema.has_stat && !p.schema.stat1_loaded {
-        // sqlite_stat1 / sqlite_stat4 are not loaded into the VM schema.
-        return Err(Error::Unsupported("vm: planning with sqlite_stat tables"));
+        // The connection applies sqlite_stat1 to the schema it compiles
+        // against (`VmSchema::with_stat1`) whenever the tables exist.
+        return Err(crate::vm::codegen::internal_error(
+            "planning without the sqlite_stat1 statistics",
+        ));
     }
     let mut p_order_by = p_order_by;
     if p_order_by.is_some_and(|o| o.n_expr() >= BMS) {
@@ -725,7 +728,10 @@ pub fn sqlite3_where_begin(
                 )?;
             }
             let Some(tab) = &item.p_tab else {
-                return Err(Error::Unsupported("vm: FROM term without a table"));
+                // Every FROM term has its table once the SELECT is expanded.
+                return Err(crate::vm::codegen::internal_error(
+                    "FROM term without a table",
+                ));
             };
             // The key expressions and WHERE clauses of partial and
             // expression indexes, for exprAnalyze and the loop builder.

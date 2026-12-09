@@ -48,10 +48,6 @@ pub const TF_NoVisibleRowid: u32 = 0x0000_0200;
 /// bit since `Table` has no `eTabType`.
 pub const TF_IsView: u32 = 0x8000_0000;
 
-/// Whether the VM runs `OP_OpenDup` (a second cursor on an ephemeral
-/// table) for a reused `IN` subroutine.
-pub const VM_HAS_OPEN_DUP: bool = true;
-
 /// One enclosing name context (`NameContext` reached through `pNext`).
 #[derive(Debug, Default)]
 pub struct NcFrame {
@@ -159,7 +155,8 @@ pub fn coll_is_binary(c: &CollSeq) -> bool {
 /// in its `VarList`.
 pub fn parse_subselect(vars: &mut VarList, s: &ast::Select) -> Result<Select> {
     let Some(schema) = vars.schema.clone() else {
-        return Err(Error::Unsupported("vm: subquery outside a statement"));
+        // Expression conversion of a statement always carries its schema.
+        return Err(super::internal_error("subquery outside a statement"));
     };
     let mut tp = Parse::new(schema);
     tp.vars = core::mem::take(vars);
@@ -172,7 +169,8 @@ pub fn parse_subselect(vars: &mut VarList, s: &ast::Select) -> Result<Select> {
 /// with a subquery).
 pub fn src_item_subquery(p: &mut Parse, sub: &ast::Select, t: &ast::TableRef) -> Result<SrcItem> {
     if t.index_hint.is_some() {
-        return Err(Error::Unsupported("vm: index hint on a subquery"));
+        // `(SELECT …) INDEXED BY x` is a syntax error.
+        return Err(super::internal_error("index hint on a subquery"));
     }
     let sel = sqlite3_select_parse(p, sub)?;
     Ok(SrcItem {
@@ -759,7 +757,8 @@ pub(crate) fn view_get_column_names(
     p.sq.renumber_sel_id = renumber;
     p.sq.b_has_exists = has_exists;
     let mut tab = r?;
-    tab.tab_flags = TF_IsView;
+    // sqlite3CreateView: "Never allow rowid in view".
+    tab.tab_flags = TF_IsView | TF_NoVisibleRowid;
     tab.sz_tab_row = 0;
     p.sq.views_computed.push((view.name.clone(), tab.n_col()));
     Ok(tab)
@@ -793,6 +792,14 @@ pub fn expand_expr_subqueries(p: &mut Parse, sel: &mut Select) -> Result<()> {
         walk_expand(p, l)?;
         if let Some(o) = o {
             walk_expand(p, o)?;
+        }
+    }
+    // sqlite3WalkSelectFrom: the table-valued-function arguments.
+    for it in &mut sel.p_src.a {
+        if let Some(l) = &mut it.func_args {
+            for a in &mut l.a {
+                walk_expand(p, &mut a.p_expr)?;
+            }
         }
     }
     Ok(())
@@ -1225,6 +1232,10 @@ pub fn is_candidate_for_in_opt(x: &Expr) -> Option<&Select> {
         return None;
     }
     if p.p_src.a[0].p_select.is_some() {
+        return None;
+    }
+    // `if( IsVirtual(pTab) ) return 0;`: a virtual table has no b-tree.
+    if p.p_src.a[0].p_tab.as_ref().is_some_and(|t| t.is_virtual()) {
         return None;
     }
     if p.p_e_list.a.iter().any(|it| it.p_expr.op != TK_COLUMN) {

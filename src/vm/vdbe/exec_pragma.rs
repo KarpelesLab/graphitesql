@@ -123,12 +123,19 @@ impl VdbeExec<'_> {
     /// `case OP_OpenRead` on the TEMP database (P3 == 1): its (empty)
     /// tables open as empty cursors.
     pub(super) fn op_open_read_temp(&mut self, op: &VdbeOp) -> Result<()> {
-        if !matches!(op.p4, P4::Int32(_)) || op.p2 != 1 {
-            return Err(Error::Unsupported("vm: TEMP database object"));
-        }
+        // Until TEMP is created its schema (the code generator's) holds no
+        // table, so its schema table (root page 1) is the only b-tree a
+        // program can open there.
         let P4::Int32(n_field) = op.p4 else {
-            unreachable!()
+            return Err(crate::vm::codegen::internal_error(
+                "OP_OpenRead of an index of the uncreated TEMP",
+            ));
         };
+        if op.p2 != 1 {
+            return Err(crate::vm::codegen::internal_error(
+                "OP_OpenRead of a table of the uncreated TEMP",
+            ));
+        }
         let wp = super::exec::ephemeral_pager()?;
         self.open_ephemeral(op.p1, n_field as u16, None, wp)
     }
@@ -142,12 +149,14 @@ impl VdbeExec<'_> {
         use crate::pager::write::CheckpointMode;
         /// `SQLITE_MAX_DB`.
         const SQLITE_MAX_DB: i32 = 12;
+        // `None`: SQLITE_CHECKPOINT_NOOP (no checkpoint: only the log
+        // sizes).
         let mode = match op.p2 {
-            0 => CheckpointMode::Passive,
-            1 => CheckpointMode::Full,
-            2 => CheckpointMode::Restart,
-            3 => CheckpointMode::Truncate,
-            _ => return Err(Error::Unsupported("vm: SQLITE_CHECKPOINT_NOOP")),
+            0 => Some(CheckpointMode::Passive),
+            1 => Some(CheckpointMode::Full),
+            2 => Some(CheckpointMode::Restart),
+            3 => Some(CheckpointMode::Truncate),
+            _ => None,
         };
         let mut a_res = [0i64, -1, -1];
         let mut first = true;
@@ -157,7 +166,18 @@ impl VdbeExec<'_> {
                 continue;
             }
             if let PagerRef::Write(w) = env.db_mut(i) {
-                let (busy, log, ckpt) = w.checkpoint_mode(mode)?;
+                // sqlite3PagerCheckpoint: nothing without a WAL.
+                let (busy, log, ckpt) = match mode {
+                    Some(mode) => w.checkpoint_mode(mode)?,
+                    None if !w.wal_mode() => (0, -1, -1),
+                    // walCheckpoint skipped: `mxFrame` and `nBackfill` of
+                    // the wal-index, which the pager does not expose.
+                    None => {
+                        return Err(Error::Unsupported(
+                            "vm: wal_checkpoint(NOOP) of a WAL database",
+                        ));
+                    }
+                };
                 if busy != 0 {
                     a_res[0] = 1;
                 }
@@ -180,9 +200,16 @@ impl VdbeExec<'_> {
     /// database P1 (a free page moved off the end of the file); jump to P2
     /// when there is nothing left to do.
     pub(super) fn op_incr_vacuum(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        // A TEMP database graphitesql has not created yet: a new, empty
+        // database (not auto-vacuum), nothing to do.
+        if !env.has_db(op.p1) {
+            self.pc = op.p2;
+            return Ok(());
+        }
+        // The OP_Transaction (write) before it refused a read-only database.
         let PagerRef::Write(w) = env.db_mut(op.p1) else {
-            return Err(Error::Unsupported(
-                "vm: OP_IncrVacuum on a read-only database",
+            return Err(crate::vm::codegen::internal_error(
+                "OP_IncrVacuum on a read-only database",
             ));
         };
         if w.incremental_vacuum(1)? == 0 {
@@ -195,7 +222,16 @@ impl VdbeExec<'_> {
     /// `mxPgno`, after setting it to `max(P3, page count)` when `P3 > 0`.
     pub(super) fn op_max_pgcnt(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         if !env.has_db(op.p1) {
-            return Err(Error::Unsupported("vm: attached/temp databases"));
+            // The TEMP database graphitesql has not created yet (attached
+            // databases are always open): a new pager, no page yet. (The
+            // limit is not kept for when it is created.)
+            let n = if op.p3 > 0 {
+                op.p3 as u32
+            } else {
+                crate::pager::write::MAX_PAGE_COUNT_DEFAULT
+            };
+            self.a_mem[op.p2 as usize].set_int(i64::from(n));
+            return Ok(());
         }
         let src: &dyn PageSource = match env.db(op.p1) {
             PagerRef::Write(w) => &**w,

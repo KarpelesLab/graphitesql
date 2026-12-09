@@ -10,6 +10,7 @@ use super::build::{sqlite3_open_table, sqlite3_vdbe_set_p4_key_info};
 use super::ddl::{sqlite3_nested_parse, z_sql};
 use super::pragma::{HashTab, tbl_hash};
 use crate::error::{Error, Result};
+use crate::schema::ObjectType;
 use crate::vm::opcodes::*;
 use crate::vm::schema::{
     FuncDef, Index, SQLITE_NULLEQ, Table, XN_EXPR, XN_ROWID, sqlite3_locate_coll_seq,
@@ -69,8 +70,9 @@ fn analyze_names(z: &str) -> Option<(Option<String>, Option<String>)> {
 
 /// `sqlite3Analyze`.
 pub fn sqlite3_analyze(p: &mut Parse, _name: Option<&str>) -> Result<()> {
+    // The parser accepted the statement: `ANALYZE [nm [. nm]]`.
     let (name1, name2) =
-        analyze_names(z_sql(p)?).ok_or(Error::Unsupported("vm: ANALYZE target shape"))?;
+        analyze_names(z_sql(p)?).ok_or_else(|| super::internal_error("ANALYZE target shape"))?;
     // sqlite3FindDb: "main" always names database 0.
     let find_db = |p: &Parse, z: &str| {
         p.find_db_name(z)
@@ -111,30 +113,53 @@ pub fn sqlite3_analyze(p: &mut Parse, _name: Option<&str>) -> Result<()> {
                         .map(|ix| (Rc::clone(t), Rc::clone(ix)))
                 })
             });
-            let tab = order
-                .iter()
-                .find_map(|&i| p.db_schema(i).find_table(z).map(Rc::clone));
+            // sqlite3LocateTable: a table, view or virtual table, in the
+            // database named or the first holding it (TEMP first).
+            let located = order.iter().find_map(|&i| {
+                if let Some(t) = p.db_schema(i).find_table(z) {
+                    return Some(Located::Table(Rc::clone(t)));
+                }
+                super::ddl::db_objects(p, i)
+                    .iter()
+                    .find(|o| {
+                        matches!(o.obj_type, ObjectType::Table | ObjectType::View)
+                            && o.name.eq_ignore_ascii_case(z)
+                    })
+                    .map(|o| {
+                        let virt = o.sql.as_deref().is_some_and(|s| {
+                            s.len() >= 14
+                                && s.as_bytes()[..14].eq_ignore_ascii_case(b"create virtual")
+                        });
+                        if o.obj_type == ObjectType::View || virt {
+                            Located::Other(o.name.clone(), i)
+                        } else {
+                            Located::Unmodelled
+                        }
+                    })
+            });
             if let Some((tab, ix)) = idx {
                 analyze_table(p, &tab, Some(&ix))?;
-            } else if let Some(tab) = tab {
+            } else if let Some(Located::Table(tab)) = located {
                 analyze_table(p, &tab, None)?;
+            } else if let Some(Located::Unmodelled) = located {
+                // Every ordinary table SQLite can load is modelled.
+                return Err(super::internal_error("ANALYZE of an unmodelled table"));
+            } else if let Some(Located::Other(name, i_db)) = located {
+                // A view or virtual table (every ordinary table is modelled):
+                // analyzeOneTable gathers no statistics for it.
+                analyze_unordinary(p, &name, i_db)?;
             } else if let Some(i) = super::build::schema_table_db(p, z_db, z) {
                 // The catalog table (its statistics are skipped).
                 let mut t = super::ddl::schema_table_of(i)?;
                 t.i_db = i;
                 analyze_table(p, &Rc::new(t), None)?;
-            } else if order.iter().any(|&i| {
-                let s = p.db_schema(i);
-                s.find_view(z).is_some()
-                    || s.has_unported(z)
-                    || super::ddl::db_objects(p, i)
-                        .iter()
-                        .any(|o| o.name.eq_ignore_ascii_case(z))
-            }) {
-                // A view, virtual table or unmodelled object.
-                return Err(Error::Unsupported("vm: ANALYZE of an unmodelled object"));
+            } else if let Some(tab) =
+                super::vtab::sqlite3_vtab_eponymous_table(z, p.vars.conn_ext.as_deref())?
+            {
+                // An eponymous virtual table (of database 0).
+                let name = tab.name.clone();
+                analyze_unordinary(p, &name, 0)?;
             } else {
-                // sqlite3LocateTable
                 p.error_msg(match z_db {
                     Some(d) => format!("no such table: {d}.{z}"),
                     None => format!("no such table: {z}"),
@@ -148,12 +173,44 @@ pub fn sqlite3_analyze(p: &mut Parse, _name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// `analyzeDatabase`.
-fn analyze_database(p: &mut Parse, i_db: i32) -> Result<()> {
+/// What `sqlite3LocateTable` found for `ANALYZE name`.
+enum Located {
+    /// An ordinary table.
+    Table(Rc<Table>),
+    /// A view or virtual table: its name and database.
+    Other(String, i32),
+    /// An ordinary table the VM schema does not model.
+    Unmodelled,
+}
+
+/// `analyzeTable` of a view or virtual table: the statistics rows of the
+/// name are deleted, and `analyzeOneTable` adds none.
+fn analyze_unordinary(p: &mut Parse, name: &str, i_db: i32) -> Result<()> {
+    temp_open_check(p, i_db)?;
+    p.begin_write_operation(false, i_db);
+    let i_stat_cur = p.n_tab;
+    p.n_tab += 3;
+    open_stat_table(p, i_db, i_stat_cur, Some(name), "tbl")?;
+    // analyzeOneTable: the registers it would use (iMem .. regPrev).
+    let i_mem = p.n_mem + 1;
+    p.touch_register(i_mem + 9);
+    load_analysis(p, i_db);
+    Ok(())
+}
+
+/// `sqlite3BeginWriteOperation` of TEMP opens the TEMP database
+/// (`sqlite3OpenTempDatabase`); graphitesql's connection creates it before
+/// the statement compiles, which it does for `ANALYZE temp` only.
+fn temp_open_check(p: &Parse, i_db: i32) -> Result<()> {
     if i_db == 1 && !p.ddl.temp_open {
-        // sqlite3OpenTempDatabase: graphitesql creates TEMP elsewhere.
         return Err(Error::Unsupported("vm: ANALYZE temp"));
     }
+    Ok(())
+}
+
+/// `analyzeDatabase`.
+fn analyze_database(p: &mut Parse, i_db: i32) -> Result<()> {
+    temp_open_check(p, i_db)?;
     let tables = tbl_hash(p, i_db)?;
     p.begin_write_operation(false, i_db);
     let i_stat_cur = p.n_tab;
@@ -173,6 +230,7 @@ fn analyze_database(p: &mut Parse, i_db: i32) -> Result<()> {
 /// `analyzeTable`.
 fn analyze_table(p: &mut Parse, tab: &Rc<Table>, only_idx: Option<&Rc<Index>>) -> Result<()> {
     let i_db = tab.i_db.max(0);
+    temp_open_check(p, i_db)?;
     p.begin_write_operation(false, i_db);
     let i_stat_cur = p.n_tab;
     p.n_tab += 3;
@@ -359,8 +417,9 @@ fn analyze_one_table(
             }
             let mut a_goto_chng = Vec::with_capacity(n_col_test as usize);
             for i in 0..n_col_test {
+                // The key info of the index resolved these collations.
                 let coll = sqlite3_locate_coll_seq(idx.coll_name(i as usize))
-                    .ok_or(Error::Unsupported("vm: collation"))?;
+                    .ok_or_else(|| super::internal_error("ANALYZE collation"))?;
                 p.v.add_op2(OP_Integer, i, reg_chng);
                 p.v.add_op3(OP_Column, i_idx_cur, i, reg_temp);
                 comment_index_column(p, tab, idx, i as usize);

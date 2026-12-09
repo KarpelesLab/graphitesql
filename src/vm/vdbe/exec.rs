@@ -1385,6 +1385,11 @@ impl<'v> VdbeExec<'v> {
                 OP_ReadCookie if op.p3 == 0 || op.p3 == 15 => {
                     self.ool_op_read_cookie_ddl(op, env)?
                 }
+                // A TEMP database graphitesql has not created yet is empty:
+                // every header field reads 0.
+                OP_ReadCookie if op.p1 == 1 && !env.has_db(1) => {
+                    self.a_mem[op.p2 as usize].set_int(0);
+                }
                 OP_ReadCookie => {
                     if !env.has_db(op.p1) {
                         return Err(Error::Unsupported("vm: attached/temp databases"));
@@ -1434,7 +1439,8 @@ impl<'v> VdbeExec<'v> {
                         6 => h.user_version = v,
                         7 => h.incremental_vacuum = v,
                         8 => h.application_id = v,
-                        _ => return Err(Error::Unsupported("vm: SetCookie field")),
+                        // The code generator writes only these fields.
+                        _ => return Err(crate::vm::codegen::internal_error("SetCookie field")),
                     }
                 }
                 // A TEMP database graphitesql has not created yet is empty.
@@ -1970,11 +1976,17 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_MemMax => {
-                    let (a, b) = two(&mut self.a_mem, op.p1 as usize, op.p2 as usize);
+                    // Inside a trigger frame, P1 is a register of the root
+                    // frame (the AUTOINCREMENT counters of the statement).
+                    self.a_mem[op.p2 as usize].integerify();
+                    let v = self.a_mem[op.p2 as usize].i;
+                    let a = match self.prog.root_mem() {
+                        Some(m) => &mut m[op.p1 as usize],
+                        None => &mut self.a_mem[op.p1 as usize],
+                    };
                     a.integerify();
-                    b.integerify();
-                    if a.i < b.i {
-                        a.i = b.i;
+                    if a.i < v {
+                        a.i = v;
                     }
                 }
                 OP_Pagecount => {
@@ -2066,7 +2078,9 @@ impl<'v> VdbeExec<'v> {
                 OP_AggStep | OP_AggStep1 | OP_AggInverse => self.op_agg_step(op, env)?,
                 OP_AggValue | OP_AggFinal => self.ool_op_agg_final(op, env)?,
                 OP_OpenDup => self.ool_op_open_dup(op)?,
-                OP_RowCell => return Err(Error::Unsupported("vm: opcode RowCell")),
+                // Only the VACUUM transfer without the pre-update hook codes
+                // OP_RowCell; this build has the hook (OP_RowData instead).
+                OP_RowCell => return Err(crate::vm::codegen::internal_error("opcode RowCell")),
                 OP_IFindKey => self.op_ifind_key(op),
                 OP_IntegrityCk => self.ool_op_integrity_ck(op, env)?,
                 OP_VOpen => self.ool_op_vopen(op)?,
@@ -2105,7 +2119,8 @@ impl<'v> VdbeExec<'v> {
                     self.op_schema_changed()
                 }
                 _ => {
-                    return Err(Error::Unsupported("vm: opcode not implemented"));
+                    // Every opcode the code generator emits is implemented.
+                    return Err(crate::vm::codegen::internal_error("opcode not implemented"));
                 }
             }
         }
@@ -2771,7 +2786,12 @@ impl<'v> VdbeExec<'v> {
         c.deferred_moveto = false;
         c.cache_status = CACHE_STALE;
         if op.p3 != 0 {
-            let m = &mut self.a_mem[op.p3 as usize];
+            // The AUTOINCREMENT counter: inside a trigger frame, a register
+            // of the root frame.
+            let m = match self.prog.root_mem() {
+                Some(mem) => &mut mem[op.p3 as usize],
+                None => &mut self.a_mem[op.p3 as usize],
+            };
             m.integerify();
             if m.i == MAX_ROWID || use_random {
                 return Err(Error::Error("database or disk is full".into()));

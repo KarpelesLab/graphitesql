@@ -613,9 +613,18 @@ fn content_columns(a: &VtabArgs<'_>, z_db: &str, z_tbl: &str) -> Result<Vec<Stri
         Ok(crate::sql::ast::Statement::CreateTable(ct)) => {
             Ok(ct.columns.iter().map(|c| c.name.clone()).collect())
         }
-        _ => Err(Error::Unsupported(
-            "vm: fts4 content= table that is not a table",
-        )),
+        // A view or a virtual table: the result columns of the prepared
+        // `SELECT * FROM %Q.%Q`.
+        _ => {
+            let z_sql = format!(
+                "SELECT * FROM \"{}\"",
+                super::super::vm_shadow::quote_w(z_tbl)
+            );
+            let stmt = crate::sql::parse_one(&z_sql)?;
+            let vs = crate::vm::schema::VmSchema::of(schema, 0)?;
+            let v = crate::vm::codegen::sqlite3_prepare(&stmt, vs)?;
+            Ok(v.a_col_name.clone())
+        }
     }
 }
 

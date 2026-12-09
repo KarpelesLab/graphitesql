@@ -73,24 +73,6 @@ pub struct InsertParse {
     pub p_returning: Option<Returning>,
 }
 
-/// The table shapes the DELETE/UPDATE compilers handle.
-pub fn check_dml_table(tab: &Table) -> Result<()> {
-    if !tab.has_rowid()
-        || tab.tab_flags & (TF_STRICT | TF_AUTOINCREMENT | TF_HAS_GENERATED) != 0
-        || !tab.checks.is_empty()
-        || tab
-            .p_index
-            .iter()
-            .any(|i| i.p_part_idx_where.is_some() || i.b_has_expr)
-    {
-        return Err(Error::Unsupported("vm: DML table shape not ported"));
-    }
-    if tab.name.len() >= 7 && tab.name[..7].eq_ignore_ascii_case("sqlite_") {
-        return Err(Error::Unsupported("vm: DML on internal tables"));
-    }
-    Ok(())
-}
-
 /// The table shapes [`sqlite3_insert`] handles: every ordinary table
 /// (foreign keys only matter with enforcement on, which the router keeps on
 /// the legacy engine).
@@ -334,8 +316,10 @@ pub fn resolve_check_expr(p: &mut Parse, tab: &Rc<Table>, i: usize) -> Result<Ex
     };
     // Resolved when the table was created; no authorizer calls now.
     super::auth::without_auth(p, |p| sqlite3_resolve_expr_names(p, &mut nc, &mut e))?;
+    // CREATE TABLE rejects them ("subqueries prohibited in CHECK
+    // constraints"), and so does the schema load.
     if e.has(EP_Subquery) {
-        return Err(Error::Unsupported("vm: subqueries in CHECK"));
+        return Err(super::internal_error("subqueries in CHECK"));
     }
     Ok(e)
 }
@@ -732,7 +716,8 @@ pub fn sqlite3_generate_constraint_checks_full(
                     .a_col_expr
                     .get(i)
                     .and_then(|x| x.as_ref())
-                    .ok_or(Error::Unsupported("vm: expression index term"))?;
+                    // The schema gives every XN_EXPR column its expression.
+                    .ok_or_else(|| super::internal_error("expression index term"))?;
                 let e = index_self_expr(p, tab, ae, -1, NC_IdxExpr)?;
                 sqlite3_expr_code_copy(p, &e, reg_idx + i as i32)?;
                 p.i_self_tab = 0;
@@ -1085,11 +1070,14 @@ pub fn sqlite3_column_expr(p: &mut Parse, tab: &Table, i: usize) -> Result<Optio
             }
             let n_var = p.vars.n_var;
             let e = expr_from_ddl_ast(d, &mut p.vars)?;
+            // CREATE TABLE / ADD COLUMN reject a non-constant DEFAULT
+            // ("default value of column [%s] is not constant"), and so does
+            // the schema load.
             if p.vars.n_var != n_var {
-                return Err(Error::Unsupported("vm: parameters in DEFAULT"));
+                return Err(super::internal_error("parameters in DEFAULT"));
             }
             if e.has(EP_Subquery) {
-                return Err(Error::Unsupported("vm: non-constant DEFAULT"));
+                return Err(super::internal_error("non-constant DEFAULT"));
             }
             // sqlite3AddDefaultValue stores the expression under a TK_SPAN
             // node whose only flag is EP_Skip: the EP_HasFunc of a call does
@@ -1120,6 +1108,9 @@ struct MultiValues {
     reg_result: i32,
     /// Number of values per row.
     n_expr: usize,
+    // --- decline audit: EXPLAIN QUERY PLAN of a multi-row INSERT ---
+    /// The number of VALUES rows (`%S` of the co-routine's FROM term).
+    n_row: u32,
 }
 
 /// Where the rows of an INSERT come from, after the parse-time actions.
@@ -1163,29 +1154,51 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
                         reg_return: it.subq_reg_return,
                         reg_result: it.subq_reg_result,
                         n_expr: it.p_select.as_ref().map_or(0, |s| s.p_e_list.a.len()),
+                        n_row: it.values_n_row,
                     })
                 }
                 _ => InsertData::Select(alloc::boxed::Box::new(sel)),
             }
         }
+        // `VALUES` with no row is a syntax error.
         ast::InsertSource::Values(_) => {
-            return Err(Error::Unsupported("vm: empty VALUES"));
+            return Err(super::internal_error("empty VALUES"));
         }
         ast::InsertSource::DefaultValues => InsertData::List(None),
-        ast::InsertSource::Select(sel) => {
-            if sel.values_rows > 0 {
-                return Err(Error::Unsupported("vm: INSERT … SELECT of VALUES"));
+        // `INSERT … WITH … VALUES(…)`: a single-row VALUES select becomes
+        // the expression list (its WITH clause is dropped with it, so a
+        // subquery naming the CTE is "no such table").
+        ast::InsertSource::Select(sel) if sel.values_rows == 1 && sel.compound.is_empty() => {
+            let mut v = Vec::new();
+            for rc in &sel.columns {
+                if let ast::ResultColumn::Expr { expr, .. } = rc {
+                    v.push(expr_from_ast(expr, &mut p.vars)?);
+                }
             }
+            InsertData::List(Some(v))
+        }
+        ast::InsertSource::Select(sel) => {
             // Subqueries area: the parse action of the SELECT.
             InsertData::Select(alloc::boxed::Box::new(
                 super::select::sqlite3_insert_select_parse(p, sel)?,
             ))
         }
     };
-    let mut upserts = super::upsert::upserts_from_ast(p, &s.upsert)?;
-    if !s.returning.is_empty() {
-        super::returning::sqlite3_add_returning(p, &s.returning)?;
-    }
+    // The parse actions of the upsert, then of RETURNING: a multi-row
+    // VALUES co-routine in them lands in the program now, as the parser
+    // meets it (a trigger body has no co-routines).
+    let parse_tail = |p: &mut Parse| -> Result<Vec<super::upsert::Upsert>> {
+        let upserts = super::upsert::upserts_from_ast(p, &s.upsert)?;
+        if !s.returning.is_empty() {
+            super::returning::sqlite3_add_returning(p, &s.returning)?;
+        }
+        Ok(upserts)
+    };
+    let mut upserts = if p.trig.p_trigger_tab.is_some() {
+        parse_tail(p)?
+    } else {
+        super::select::sqlite3_run_parser(p, parse_tail)?
+    };
 
     // (triggers area: a trigger sub-parse codes several statements)
     let n_tab0 = p.n_tab;
@@ -1205,17 +1218,20 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
     if is_virtual {
         // sqlite3IsReadOnly
         super::vtab::sqlite3_vtab_is_read_only(p, &tab)?;
-        if !s.returning.is_empty() {
-            return Err(Error::Unsupported("vm: RETURNING on a virtual table"));
-        }
     } else if p.nested == 0 {
         // A nested parse (DDL area) writes the schema tables.
         check_insert_table(&tab)?;
     }
     let without_rowid = !tab.has_rowid();
     // Triggers area: sqlite3TriggersExist (the RETURNING trigger included).
-    let (p_trigger, tmask) =
+    let (p_trigger, mut tmask) =
         super::trigger::sqlite3_triggers_exist(p, &tab, super::trigger::TK_INSERT, None);
+    // A virtual table has no triggers but its RETURNING one, which is a
+    // TRIGGER_BEFORE trigger there (sqlite3TriggersExist): its row is
+    // returned before OP_VUpdate runs.
+    if is_virtual && p_trigger.is_some() {
+        tmask = TRIGGER_BEFORE;
+    }
     // A view: sqlite3ViewGetColumnNames, then sqlite3IsReadOnly.
     super::build::sqlite3_view_get_column_names(p, &mut tab_list)?;
     let tab = tab_list.a[0].p_tab.clone().expect("table");
@@ -1232,10 +1248,10 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         && !has_trigger
         && xfer_optimization(p, &tab, sel, on_error)?
     {
-        if !upserts.is_empty() {
-            return Err(Error::Unsupported("vm: upsert with the xfer optimization"));
-        }
-        sqlite3_autoincrement_end(p);
+        // `goto insert_end`: an upsert is ignored (the parser only lets
+        // one follow a SELECT with a WHERE clause, which is never
+        // transferred, or a `WINDOW` clause).
+        super::autoinc::autoincrement_end_toplevel(p);
         return Ok(());
     }
 
@@ -1306,6 +1322,12 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             i_sd_parm = m.reg_return;
             reg_from_select = m.reg_result;
             let n = m.n_expr;
+            // ExplainQueryPlan((pParse, 0, "SCAN %S", pItem)).
+            crate::vm::planner::where_::sqlite3_vdbe_explain(
+                p,
+                0,
+                format!("SCAN {}-ROW VALUES CLAUSE", m.n_row),
+            );
             if b_id_list_in_order && n == n_col {
                 reg_data = reg_from_select;
                 reg_rowid = reg_data - 1;
@@ -1407,9 +1429,14 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             0
         };
         if n_column != n_col - n_hidden {
+            // `%S` of the target as written (`db.name` when qualified).
+            let z_src = match &s.schema {
+                Some(z) => format!("{z}.{}", s.table),
+                None => s.table.clone(),
+            };
             return Err(Error::Error(format!(
                 "table {} has {} columns but {} values were supplied",
-                tab.name,
+                z_src,
                 n_col - n_hidden,
                 n_column
             )));
@@ -1581,17 +1608,22 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         if !is_view {
             sqlite3_table_affinity(p, &tab, reg_cols + 1);
         }
-        super::trigger::sqlite3_code_row_trigger(
-            p,
-            p_trigger.as_ref().expect("triggers"),
-            super::trigger::TK_INSERT,
-            None,
-            TRIGGER_BEFORE,
-            &tab,
-            reg_cols - tab.n_col() - 1,
-            on_error,
-            end_of_loop,
-        )?;
+        if is_virtual {
+            // The virtual table's RETURNING trigger (its only one).
+            super::returning::code_returning_trigger(p, &tab, reg_cols - tab.n_col() - 1, true)?;
+        } else {
+            super::trigger::sqlite3_code_row_trigger(
+                p,
+                p_trigger.as_ref().expect("triggers"),
+                super::trigger::TK_INSERT,
+                None,
+                TRIGGER_BEFORE,
+                &tab,
+                reg_cols - tab.n_col() - 1,
+                on_error,
+                end_of_loop,
+            )?;
+        }
         p.release_temp_range(reg_cols, tab.n_col() + 1);
     }
     // A view has no row to write: only its INSTEAD OF triggers fire.
@@ -1701,8 +1733,11 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         }
     }
 
-    // Triggers area: the AFTER triggers (the RETURNING trigger included).
-    if let Some(list) = &p_trigger {
+    // Triggers area: the AFTER triggers (the RETURNING trigger included;
+    // a virtual table's fired BEFORE).
+    if let Some(list) = &p_trigger
+        && !is_virtual
+    {
         super::trigger::sqlite3_code_row_trigger(
             p,
             list,
@@ -1727,7 +1762,7 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         p.v.jump_here(addr_ins_top);
     }
 
-    sqlite3_autoincrement_end(p);
+    super::autoinc::autoincrement_end_toplevel(p);
     Ok(())
 }
 
@@ -1871,7 +1906,6 @@ fn xfer_optimization(
         || !sel.compound.is_empty()
         || sel.distinct
         || sel.having.is_some()
-        || !sel.window_defs.is_empty()
     {
         return Ok(false);
     }
@@ -1879,21 +1913,27 @@ fn xfer_optimization(
         return Ok(false);
     }
     // The semantic checks.
-    let src = match super::build::sqlite3_locate_db(p, item.schema.as_deref(), &item.name)? {
-        super::build::Located::Table(t) => t,
+    let src = match super::build::sqlite3_locate_db(p, item.schema.as_deref(), &item.name) {
+        Ok(super::build::Located::Table(t)) => t,
         // `!IsOrdinaryTable(pSrc)`: a view is never transferred (nor is
         // a view the destination: HasRowid of both holds).
-        super::build::Located::View(..) | super::build::Located::Missing(_) => return Ok(false),
+        Ok(super::build::Located::View(..) | super::build::Located::Missing(_)) => {
+            return Ok(false);
+        }
+        // A virtual table (the only objects `sqlite3_locate_db` declines,
+        // connected or not): `sqlite3LocateTableItem` finds it without
+        // connecting, and `!IsOrdinaryTable(pSrc)` rejects it; the general
+        // INSERT … SELECT reports any error.
+        Err(_) => return Ok(false),
     };
     if src.tnum == dest.tnum && src.i_db == dest.i_db {
         return Ok(false);
     }
-    if !dest.has_rowid() || !src.has_rowid() {
-        // The WITHOUT ROWID transfer (copy the PRIMARY KEY index) is not
-        // ported.
-        return Err(Error::Unsupported("vm: WITHOUT ROWID transfer"));
-    }
     if dest.has_rowid() != src.has_rowid() {
+        return Ok(false);
+    }
+    // `!IsOrdinaryTable(pSrc)`: a virtual table is never transferred.
+    if src.is_virtual() {
         return Ok(false);
     }
     if dest.n_col() != src.n_col() || dest.i_pkey != src.i_pkey {
@@ -1967,17 +2007,10 @@ fn xfer_optimization(
             }
         }
     }
-    let needs_empty_dest = (dest.i_pkey < 0 && !dest.p_index.is_empty())
-        || dest_has_unique_idx
-        || (on_error != OE_ABORT && on_error != OE_ROLLBACK);
-    if needs_empty_dest {
-        // The transfer only works into an empty table; otherwise SQLite
-        // falls through to the general INSERT … SELECT path.
-        return Ok(false);
-    }
-
     // Generate the transfer.
-    p.code_verify_schema(src.i_db.max(0));
+    let i_db_src = src.i_db.max(0);
+    let i_db_dest = dest.i_db.max(0);
+    p.code_verify_schema(i_db_src);
     let i_src = p.n_tab;
     p.n_tab += 1;
     let i_dest = p.n_tab;
@@ -1986,30 +2019,51 @@ fn xfer_optimization(
     let reg_data = p.get_temp_reg();
     p.v.add_op2(OP_Null, 0, reg_data);
     let reg_rowid = p.get_temp_reg();
-    sqlite3_open_table(p, i_dest, dest.i_db.max(0), dest, OP_OpenWrite);
-    sqlite3_open_table(p, i_src, src.i_db.max(0), &src, OP_OpenRead);
-    let empty_src_test = p.v.add_op2(OP_Rewind, i_src, 0);
-    let addr1;
-    if dest.i_pkey >= 0 {
-        addr1 = p.v.add_op2(OP_Rowid, i_src, reg_rowid);
-        let addr2 = p.v.add_op3(OP_NotExists, i_dest, 0, reg_rowid);
-        sqlite3_rowid_constraint(p, on_error, dest);
-        p.v.jump_here(addr2);
-        auto_inc_step(p, reg_autoinc, reg_rowid);
-    } else if dest.p_index.is_empty() {
-        addr1 = p.v.add_op2(OP_NewRowid, i_dest, reg_rowid);
-    } else {
-        addr1 = p.v.add_op2(OP_Rowid, i_src, reg_rowid);
+    sqlite3_open_table(p, i_dest, i_db_dest, dest, OP_OpenWrite);
+    debug_assert!(dest.has_rowid() || dest_has_unique_idx);
+    // The destination must be initially empty when (1) it has indexes but
+    // no INTEGER PRIMARY KEY, (2) it has a unique index, or (3) the
+    // conflict resolution is neither ABORT nor ROLLBACK; otherwise the
+    // general INSERT … SELECT that follows runs instead.
+    let mut empty_dest_test = 0;
+    if (dest.i_pkey < 0 && !dest.p_index.is_empty())
+        || dest_has_unique_idx
+        || (on_error != OE_ABORT && on_error != OE_ROLLBACK)
+    {
+        let addr1 = p.v.add_op2(OP_Rewind, i_dest, 0);
+        empty_dest_test = p.v.add_op0(OP_Goto);
+        p.v.jump_here(addr1);
     }
-    let ins_flags = OPFLAG_NCHANGE | OPFLAG_LASTROWID | OPFLAG_APPEND;
-    p.v.add_op3(OP_RowData, i_src, reg_data, 1);
-    p.v.add_op3(OP_Insert, i_dest, reg_data, reg_rowid);
-    let addr = p.v.current_addr() - 1;
-    p.v.change_p4(addr, P4::Table(dest.clone()));
-    p.v.change_p5(ins_flags);
-    p.v.add_op2(OP_Next, i_src, addr1);
-    p.v.add_op2(OP_Close, i_src, 0);
-    p.v.add_op2(OP_Close, i_dest, 0);
+    let mut empty_src_test = 0;
+    if src.has_rowid() {
+        sqlite3_open_table(p, i_src, i_db_src, &src, OP_OpenRead);
+        empty_src_test = p.v.add_op2(OP_Rewind, i_src, 0);
+        let addr1;
+        if dest.i_pkey >= 0 {
+            addr1 = p.v.add_op2(OP_Rowid, i_src, reg_rowid);
+            let addr2 = p.v.add_op3(OP_NotExists, i_dest, 0, reg_rowid);
+            sqlite3_rowid_constraint(p, on_error, dest);
+            p.v.jump_here(addr2);
+            auto_inc_step(p, reg_autoinc, reg_rowid);
+        } else if dest.p_index.is_empty() {
+            addr1 = p.v.add_op2(OP_NewRowid, i_dest, reg_rowid);
+        } else {
+            addr1 = p.v.add_op2(OP_Rowid, i_src, reg_rowid);
+        }
+        // SQLITE_ENABLE_PREUPDATE_HOOK: OP_RowData rather than OP_RowCell.
+        let ins_flags = OPFLAG_NCHANGE | OPFLAG_LASTROWID | OPFLAG_APPEND;
+        p.v.add_op3(OP_RowData, i_src, reg_data, 1);
+        p.v.add_op3(OP_Insert, i_dest, reg_data, reg_rowid);
+        let addr = p.v.current_addr() - 1;
+        p.v.change_p4(addr, P4::Table(dest.clone()));
+        p.v.change_p5(ins_flags);
+        p.v.add_op2(OP_Next, i_src, addr1);
+        p.v.add_op2(OP_Close, i_src, 0);
+        p.v.add_op2(OP_Close, i_dest, 0);
+    } else {
+        sqlite3_table_lock(p, i_db_dest, dest.tnum, true, &dest.name);
+        sqlite3_table_lock(p, i_db_src, src.tnum, false, &src.name);
+    }
     for di in &dest.p_index {
         let si = src
             .p_index
@@ -2017,24 +2071,48 @@ fn xfer_optimization(
             .find(|si| xfer_compatible_index(di, si))
             .expect("checked above")
             .clone();
-        p.v.add_op3(OP_OpenRead, i_src, si.tnum as i32, src.i_db.max(0));
+        p.v.add_op3(OP_OpenRead, i_src, si.tnum as i32, i_db_src);
         sqlite3_vdbe_set_p4_key_info(p, &si)?;
         p.v.comment(si.name.clone());
-        p.v.add_op3(OP_OpenWrite, i_dest, di.tnum as i32, dest.i_db.max(0));
+        p.v.add_op3(OP_OpenWrite, i_dest, di.tnum as i32, i_db_dest);
         sqlite3_vdbe_set_p4_key_info(p, di)?;
         p.v.change_p5(OPFLAG_BULKCSR);
         p.v.comment(di.name.clone());
         let a1 = p.v.add_op2(OP_Rewind, i_src, 0);
+        let mut idx_ins_flags = 0;
+        if !src.has_rowid() && di.idx_type == SQLITE_IDXTYPE_PRIMARYKEY {
+            idx_ins_flags |= OPFLAG_NCHANGE;
+        }
         p.v.add_op3(OP_RowData, i_src, reg_data, 1);
+        if !dest.has_rowid() && di.is_primary_key() {
+            // codeWithoutRowidPreupdate
+            let r = p.get_temp_reg();
+            p.v.add_op2(OP_Integer, 0, r);
+            p.v.add_op3(OP_Insert, i_dest, reg_data, r);
+            let addr = p.v.current_addr() - 1;
+            p.v.change_p4(addr, P4::Table(dest.clone()));
+            p.v.change_p5(OPFLAG_ISNOOP);
+            p.release_temp_reg(r);
+        }
         p.v.add_op2(OP_IdxInsert, i_dest, reg_data);
-        p.v.change_p5(OPFLAG_APPEND);
+        p.v.change_p5(idx_ins_flags | OPFLAG_APPEND);
         p.v.add_op2(OP_Next, i_src, a1 + 1);
         p.v.jump_here(a1);
         p.v.add_op2(OP_Close, i_src, 0);
         p.v.add_op2(OP_Close, i_dest, 0);
     }
-    p.v.jump_here(empty_src_test);
+    if empty_src_test != 0 {
+        p.v.jump_here(empty_src_test);
+    }
     p.release_temp_reg(reg_rowid);
     p.release_temp_reg(reg_data);
-    Ok(true)
+    if empty_dest_test != 0 {
+        sqlite3_autoincrement_end(p);
+        p.v.add_op2(OP_Halt, 0, 0);
+        p.v.jump_here(empty_dest_test);
+        p.v.add_op2(OP_Close, i_dest, 0);
+        Ok(false)
+    } else {
+        Ok(true)
+    }
 }

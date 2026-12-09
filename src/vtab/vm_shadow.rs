@@ -134,22 +134,38 @@ pub(crate) fn count_rows(src: &dyn PageSource, root: u32) -> Result<i64> {
     Ok(n)
 }
 
+/// The record of `cols` in the database text encoding `enc`: the module's
+/// (UTF-8) text is translated, as `OP_MakeRecord` does in a UTF-16
+/// database (`sqlite3VdbeChangeEncoding`).
+pub(crate) fn encode_record_in(cols: &[Value], enc: TextEncoding) -> Vec<u8> {
+    let to = match enc {
+        TextEncoding::Utf8 => return encode_record(cols),
+        TextEncoding::Utf16Le => 2,
+        TextEncoding::Utf16Be => 3,
+    };
+    let cols: Vec<Value> = cols
+        .iter()
+        .map(|c| match c {
+            Value::Text(t) => {
+                let mut z = Vec::with_capacity(t.as_bytes().len() * 2);
+                crate::vm::vdbe::mem::sqlite3_vdbe_mem_translate(t.as_bytes(), 1, to, &mut z);
+                Value::Text(Text::from_bytes(z))
+            }
+            other => other.clone(),
+        })
+        .collect();
+    encode_record(&cols)
+}
+
 /// Insert (or replace) row `rowid` of table `root`.
 pub(crate) fn write_row(wp: &mut WritePager, root: u32, rowid: i64, cols: &[Value]) -> Result<()> {
-    crate::btree::insert_table(wp, root, rowid, &encode_record(cols))
+    let rec = encode_record_in(cols, wp.header().text_encoding);
+    crate::btree::insert_table(wp, root, rowid, &rec)
 }
 
 /// Delete row `rowid` of table `root`, if present.
 pub(crate) fn delete_row(wp: &mut WritePager, root: u32, rowid: i64) -> Result<()> {
     crate::btree::delete_table(wp, root, rowid).map(|_| ())
-}
-
-/// The text encoding check: the schema rows are written as UTF-8.
-fn require_utf8(wp: &WritePager) -> Result<()> {
-    if wp.header().text_encoding != TextEncoding::Utf8 {
-        return Err(Error::Unsupported("vm: shadow tables of a UTF-16 database"));
-    }
-    Ok(())
 }
 
 /// `sqlite3ChangeCookie` as the nested statement runs it.
@@ -162,7 +178,6 @@ fn bump_cookie(wp: &mut WritePager) {
 /// allocate the root, append the `sqlite_schema` row, bump the cookie.
 /// Returns the root page.
 pub(crate) fn create_table(wp: &mut WritePager, z_name: &str, z_sql: &str) -> Result<u32> {
-    require_utf8(wp)?;
     {
         let rows = master_rows(&*wp)?;
         if rows
@@ -257,7 +272,6 @@ pub(crate) fn drop_table(wp: &mut WritePager, z_name: &str) -> Result<()> {
 /// text is `CREATE TABLE "z_old"(…)`: the new name (quoted) replaces the
 /// old in the text, and `name` / `tbl_name` follow.
 pub(crate) fn rename_table(wp: &mut WritePager, z_old: &str, z_new: &str) -> Result<()> {
-    require_utf8(wp)?;
     let rows = master_rows(&*wp)?;
     if rows
         .iter()

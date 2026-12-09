@@ -205,7 +205,13 @@ impl AggCtx {
             }
             _ => match crate::util::percentile::PercentileKind::from_name(name) {
                 Some(k) => AggCtx::Percentile(PercentileAcc::new(k)),
-                None => return Err(Error::Unsupported("vm: aggregate function body")),
+                // Name resolution only finds the aggregates above and the
+                // connection's (whose host the statement always has).
+                None => {
+                    return Err(crate::vm::codegen::internal_error(
+                        "aggregate function body",
+                    ));
+                }
             },
         })
     }
@@ -402,8 +408,15 @@ impl AggCtx {
             }
             AggCtx::Percentile(acc) => acc.inverse(&argv[0].to_value()),
             AggCtx::DecimalSum(acc) => acc.inverse(&argv[0].to_value()),
-            AggCtx::NthValue { .. } | AggCtx::Noop => {}
-            _ => return Err(Error::Unsupported("vm: xInverse of this aggregate")),
+            AggCtx::NthValue { .. } | AggCtx::RowNumber(_) | AggCtx::Noop => {}
+            // min()/max(), geopoly_group_bbox() and application aggregates
+            // have no xInverse: the window code never emits OP_AggInverse
+            // for them.
+            _ => {
+                return Err(crate::vm::codegen::internal_error(
+                    "xInverse of this aggregate",
+                ));
+            }
         }
         Ok(())
     }

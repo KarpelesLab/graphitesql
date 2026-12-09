@@ -61,8 +61,10 @@ fn from_term(p: &mut Parse, t: &ast::TableRef) -> Result<SrcItem> {
         return Err(
             match super::build::sqlite3_locate_db(p, t.schema.as_deref(), &t.name)? {
                 super::build::Located::Missing(msg) => Error::Error(msg),
+                // A virtual table is never located as a table (its FROM term
+                // is built by `vtab::src_item_vtab`).
                 super::build::Located::Table(tab) if tab.is_virtual() => {
-                    Error::Unsupported("vm: table functions in FROM")
+                    super::internal_error("table function on a virtual table")
                 }
                 _ => not_fn(),
             },
@@ -541,10 +543,12 @@ pub fn sqlite3_match_e_name(
 pub fn select_expand_nested_from_star(p: &Parse, src: &SrcList, out: &mut ExprList) -> Result<()> {
     for (i, item) in src.a.iter().enumerate() {
         if is_nested_from(item) {
-            return Err(Error::Unsupported("vm: nested FROM inside a nested FROM"));
+            // The parser has no parenthesized joins yet (`FROM (a JOIN b)`
+            // is a syntax error), so no SF_NestedFrom subquery is made.
+            return Err(super::internal_error("nested FROM inside a nested FROM"));
         }
         if src.a.get(i + 1).is_some_and(|n| n.using.is_some()) || item.using.is_some() {
-            return Err(Error::Unsupported("vm: USING inside a nested FROM"));
+            return Err(super::internal_error("USING inside a nested FROM"));
         }
         let tab = item.p_tab.as_ref().expect("table");
         let z_tab_name = item.z_alias.clone().unwrap_or_else(|| tab.name.clone());

@@ -588,6 +588,20 @@ pub fn declare_vtab(z_name: &str, decl: &str) -> Result<Table> {
     Ok(tab)
 }
 
+/// The `sqlite3_vtab_config` risk setting of an eponymous-only module's
+/// constructor: `SQLITE_VTAB_INNOCUOUS` for json.c, series.c and
+/// completion.c, `SQLITE_VTAB_DIRECTONLY` for fileio.c's `fsdir`, none
+/// (normal) for the others (`pragma_*`, `bytecode`, `sqlite_stmt`,
+/// `carray`).
+fn eponymous_risk(lower: &str) -> u8 {
+    match lower {
+        "json_each" | "json_tree" | "jsonb_each" | "jsonb_tree" | "generate_series"
+        | "completion" => SQLITE_VTABRISK_LOW,
+        "fsdir" => SQLITE_VTABRISK_HIGH,
+        _ => SQLITE_VTABRISK_NORMAL,
+    }
+}
+
 /// `sqlite3VtabEponymousTableInit`: the table of the eponymous virtual table
 /// `z_name` (a built-in module or a `pragma_*` function), or `None` when no
 /// such module exists.
@@ -623,7 +637,7 @@ pub fn sqlite3_vtab_eponymous_table(
         module: c.module,
         b_all_schemas: c.b_all_schemas,
         b_constraint: def.is_some_and(|d| d.b_constraint),
-        e_vtab_risk: def.map_or(SQLITE_VTABRISK_NORMAL, |d| d.e_vtab_risk),
+        e_vtab_risk: def.map_or_else(|| eponymous_risk(&lower), |d| d.e_vtab_risk),
         i_db: 0,
         z_tab_name: String::from(z_name),
     }));
@@ -702,9 +716,6 @@ pub fn unconnected_vtab_error(p: &mut Parse, i_db: i32, z_name: &str) -> Option<
 /// table: the table when the first object of that name in the search
 /// order (`z_db`, else TEMP, main, then the attached databases) is a
 /// virtual table the VM models.
-///
-/// A virtual table read from a view or trigger body (`fromDDL`, the
-/// `eVtabRisk` check) is not ported.
 pub fn sqlite3_locate_vtab(
     p: &Parse,
     z_db: Option<&str>,
@@ -721,9 +732,6 @@ pub fn sqlite3_locate_vtab(
             return Ok(None);
         }
         if let Some(t) = s.find_vtab(z_name) {
-            if p.fixed_db().is_some() || p.trig.is_sub || p.trig.p_trigger_tab.is_some() {
-                return Err(Error::Unsupported("vm: virtual table in a view or trigger"));
-            }
             return Ok(Some(Rc::clone(t)));
         }
         if s.has_unported(z_name) {
@@ -760,9 +768,7 @@ pub fn sqlite3_src_list_vtab(
             }
         }
     };
-    if hint.is_some() {
-        return Err(Error::Unsupported("vm: index hint on a virtual table"));
-    }
+    let (not_indexed, z_indexed_by) = vtab_index_hint(p, &tab, hint)?;
     let i_cursor = p.n_tab;
     p.n_tab += 1;
     Ok(Some(SrcList {
@@ -772,9 +778,74 @@ pub fn sqlite3_src_list_vtab(
             z_database: schema.map(|s| s.to_string()),
             p_tab: Some(tab),
             i_cursor,
+            not_indexed,
+            z_indexed_by,
             ..SrcItem::default()
         }],
     }))
+}
+
+/// The RETURNING trigger of a DELETE or UPDATE (`op`) on the virtual table
+/// of `src` (sqlite3TriggersExist): `%s RETURNING is not available on
+/// virtual tables`, unless `sqlite3IsReadOnly` (which runs next and
+/// overwrites the message) finds the table read-only. Always an error.
+pub fn returning_on_vtab_error(p: &mut Parse, src: &SrcList, op: &str) -> Result<()> {
+    let tab = src.a[0].p_tab.clone().expect("table");
+    sqlite3_vtab_is_read_only(p, &tab)?;
+    let msg = format!("{op} RETURNING is not available on virtual tables");
+    p.error_msg(msg.clone());
+    Err(Error::Error(msg))
+}
+
+/// `SQLITE_TrustedSchema` (`PRAGMA trusted_schema`), as the router passes
+/// it in `db_flags`; off unless set (the `sqlite3` shell's default).
+pub const SQLITE_TRUSTED_SCHEMA: u32 = 0x0000_0080;
+
+/// `eVtabRisk > ((db->flags & SQLITE_TrustedSchema)!=0)`: a virtual table
+/// that may not be used from the schema (a view or trigger body).
+fn vtab_risky(p: &Parse, tab: &Table) -> bool {
+    let trusted = u8::from(p.trig.db_flags & SQLITE_TRUSTED_SCHEMA != 0);
+    tab.vtab.as_ref().is_some_and(|vt| vt.e_vtab_risk > trusted)
+}
+
+/// selectExpander's check of a virtual-table FROM term read from the
+/// schema (`fromDDL`: the body of a view or trigger outside TEMP, which is
+/// when the term's database is fixed): `unsafe use of virtual table "%s"`.
+fn vtab_from_ddl_check(p: &mut Parse, tab: &Table) -> Result<()> {
+    if p.fixed_db().is_some() && vtab_risky(p, tab) {
+        let msg = format!("unsafe use of virtual table \"{}\"", tab.name);
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    Ok(())
+}
+
+/// The INDEXED BY / NOT INDEXED clause of a virtual-table FROM term
+/// (`sqlite3IndexedByLookup`, no error offset): a virtual table has no
+/// index but the PRIMARY KEY of a WITHOUT ROWID declaration, so INDEXED BY
+/// is `no such index: %s`; NOT INDEXED is recorded and has no effect (the
+/// planner only consults it for b-tree indexes).
+fn vtab_index_hint(
+    p: &mut Parse,
+    tab: &Table,
+    hint: Option<&ast::IndexHint>,
+) -> Result<(bool, Option<String>)> {
+    match hint {
+        None => Ok((false, None)),
+        Some(ast::IndexHint::NotIndexed) => Ok((true, None)),
+        Some(ast::IndexHint::IndexedBy(z)) => match tab
+            .p_index
+            .iter()
+            .find(|ix| ix.name.eq_ignore_ascii_case(z))
+        {
+            Some(ix) => Ok((false, Some(ix.name.clone()))),
+            None => {
+                let msg = format!("no such index: {z}");
+                p.error_msg(msg.clone());
+                Err(Error::Error(msg))
+            }
+        },
+    }
 }
 
 /// The virtual-table half of `sqlite3IsReadOnly` (`vtabIsReadOnly`): a
@@ -783,6 +854,14 @@ pub fn sqlite3_vtab_is_read_only(p: &mut Parse, tab: &Table) -> Result<()> {
     let vt = tab.vtab.as_ref().expect("virtual table");
     if !vt.module.has_update() {
         let msg = format!("table {} may not be modified", tab.name);
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    // Within triggers, a SQLITE_VTAB_DIRECTONLY table may not be written,
+    // nor one that is not SQLITE_VTAB_INNOCUOUS unless the schema is
+    // trusted (the message is recorded; coding goes on).
+    if p.trig.is_sub && vtab_risky(p, tab) {
+        let msg = format!("unsafe use of virtual table \"{}\"", tab.name);
         p.error_msg(msg.clone());
         return Err(Error::Error(msg));
     }
@@ -911,46 +990,20 @@ pub fn src_item_vtab(p: &mut Parse, t: &ast::TableRef) -> Result<Option<SrcItem>
             tab
         }
     };
-    if t.index_hint.is_some() {
-        return Err(Error::Unsupported("vm: index hint on a virtual table"));
-    }
-    if let Some(args) = &t.tvf_args
-        && args.iter().any(tvf_arg_unsupported)
-    {
-        return Err(Error::Unsupported(
-            "vm: subquery in table-valued function arguments",
-        ));
-    }
+    vtab_from_ddl_check(p, &tab)?;
+    let (not_indexed, z_indexed_by) = vtab_index_hint(p, &tab, t.index_hint.as_ref())?;
     Ok(Some(SrcItem {
         z_name: t.name.clone(),
         z_alias: t.alias.clone(),
         z_database: t.schema.clone(),
         p_tab: Some(tab),
         i_cursor: -1,
+        not_indexed,
+        z_indexed_by,
         // The arguments are converted by src_item_func_args.
         func_args: t.tvf_args.as_ref().map(|_| ExprList::default()),
         ..SrcItem::default()
     }))
-}
-
-/// Whether a table-valued-function argument has a shape the port does not
-/// carry through the FROM-clause walkers (subqueries, aggregate and window
-/// functions).
-fn tvf_arg_unsupported(e: &ast::Expr) -> bool {
-    let mut bad = false;
-    crate::sql::ast::walk_shallow(e, &mut |x| match x {
-        ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::InSelect { .. } => {
-            bad = true;
-        }
-        ast::Expr::Function {
-            over,
-            filter,
-            order_by,
-            ..
-        } if over.is_some() || filter.is_some() || !order_by.is_empty() => bad = true,
-        _ => {}
-    });
-    bad
 }
 
 /// `sqlite3SrcListFuncArgs`: convert the table-valued-function arguments of
@@ -1212,50 +1265,97 @@ pub fn update_virtual_table(
     let addr = p.v.add_op2(OP_OpenEphemeral, eph_tab, n_arg);
     let reg_arg = p.n_mem + 1;
     p.n_mem += n_arg;
-    p.n_mem += 1;
-    let reg_rec = p.n_mem;
-    p.n_mem += 1;
-    let reg_rowid = p.n_mem;
-
-    // Start scanning the virtual table.
-    let wi = sqlite3_where_begin(p, src, p_where, None, None, None, WHERE_ONEPASS_DESIRED, 0)?;
-    // Populate the argument registers.
-    for i in 0..tab.n_col() as usize {
-        if a_x_ref[i] >= 0 {
-            let e = changes[a_x_ref[i] as usize].1.clone();
-            super::expr::sqlite3_expr_code(p, &e, reg_arg + 2 + i as i32)?;
-        } else {
-            p.v.add_op3(OP_VColumn, i_csr, i as i32, reg_arg + 2 + i as i32);
-            p.v.change_p5(crate::vm::vdbe::exec_vtab::OPFLAG_NOCHNG);
+    let mut wi = None;
+    let e_one_pass;
+    if src.a.len() > 1 {
+        // UPDATE … FROM: the FROM query writes the VUpdate argument rows
+        // (the old rowid, the new one, every column) into the ephemeral
+        // table (updateFromSelect).
+        let pk = (!tab.has_rowid())
+            .then(|| without_rowid_pk(tab))
+            .transpose()?;
+        let mut list: Vec<(String, Expr)> = Vec::with_capacity(n_arg as usize - 1);
+        let row = match &pk {
+            None => match p_rowid {
+                Some(e) => e.clone(),
+                None => Expr::pexpr(super::update::TK_ROW, None, None),
+            },
+            Some(k) => {
+                let i_pk = k.ai_column[0] as usize;
+                if a_x_ref[i_pk] >= 0 {
+                    changes[a_x_ref[i_pk] as usize].1.clone()
+                } else {
+                    super::update::expr_row_column(i_pk as i32)
+                }
+            }
+        };
+        list.push((String::new(), row));
+        for i in 0..tab.n_col() as usize {
+            if a_x_ref[i] >= 0 {
+                list.push((String::new(), changes[a_x_ref[i] as usize].1.clone()));
+            } else {
+                let mut e = super::update::expr_row_column(i as i32);
+                e.op2 = crate::vm::vdbe::exec_vtab::OPFLAG_NOCHNG as u8;
+                list.push((String::new(), e));
+            }
         }
-    }
-    if !tab.has_rowid() {
-        return Err(Error::Unsupported("vm: WITHOUT ROWID virtual table"));
-    }
-    p.v.add_op2(OP_Rowid, i_csr, reg_arg);
-    match p_rowid {
-        Some(e) => {
-            let e = e.clone();
-            super::expr::sqlite3_expr_code(p, &e, reg_arg + 1)?;
-        }
-        None => {
-            p.v.add_op2(OP_Rowid, i_csr, reg_arg + 1);
-        }
-    }
-    let (e_one_pass, _) = wi.ok_one_pass();
-    let mut wi = Some(wi);
-    let mut addr_rewind = 0;
-    if e_one_pass != ONEPASS_OFF {
-        // No-op the OP_OpenEphemeral coded above.
-        p.v.change_to_noop(addr);
-        p.v.add_op1(OP_Close, i_csr);
+        super::update::update_from_select(p, eph_tab, pk.as_deref(), &list, src, p_where)?;
+        e_one_pass = ONEPASS_OFF;
     } else {
-        // Collect the argument rows in the ephemeral table.
-        p.multi_write();
-        p.v.add_op3(OP_MakeRecord, reg_arg, n_arg, reg_rec);
-        p.v.add_op2(OP_NewRowid, eph_tab, reg_rowid);
-        p.v.add_op3(OP_Insert, eph_tab, reg_rec, reg_rowid);
-        sqlite3_where_end(p, wi.take().expect("where"))?;
+        p.n_mem += 1;
+        let reg_rec = p.n_mem;
+        p.n_mem += 1;
+        let reg_rowid = p.n_mem;
+
+        // Start scanning the virtual table.
+        let w = sqlite3_where_begin(p, src, p_where, None, None, None, WHERE_ONEPASS_DESIRED, 0)?;
+        // Populate the argument registers.
+        for i in 0..tab.n_col() as usize {
+            if a_x_ref[i] >= 0 {
+                let e = changes[a_x_ref[i] as usize].1.clone();
+                super::expr::sqlite3_expr_code(p, &e, reg_arg + 2 + i as i32)?;
+            } else {
+                p.v.add_op3(OP_VColumn, i_csr, i as i32, reg_arg + 2 + i as i32);
+                p.v.change_p5(crate::vm::vdbe::exec_vtab::OPFLAG_NOCHNG);
+            }
+        }
+        if tab.has_rowid() {
+            p.v.add_op2(OP_Rowid, i_csr, reg_arg);
+            match p_rowid {
+                Some(e) => {
+                    let e = e.clone();
+                    super::expr::sqlite3_expr_code(p, &e, reg_arg + 1)?;
+                }
+                None => {
+                    p.v.add_op2(OP_Rowid, i_csr, reg_arg + 1);
+                }
+            }
+        } else {
+            // The PRIMARY KEY column stands for the rowid.
+            let i_pk = without_rowid_pk(tab)?.ai_column[0] as i32;
+            p.v.add_op3(OP_VColumn, i_csr, i_pk, reg_arg);
+            p.v.add_op2(OP_SCopy, reg_arg + 2 + i_pk, reg_arg + 1);
+        }
+        e_one_pass = w.ok_one_pass().0;
+        if e_one_pass != ONEPASS_OFF {
+            // No-op the OP_OpenEphemeral coded above.
+            p.v.change_to_noop(addr);
+            p.v.add_op1(OP_Close, i_csr);
+        } else {
+            // Collect the argument rows in the ephemeral table.
+            p.multi_write();
+            p.v.add_op3(OP_MakeRecord, reg_arg, n_arg, reg_rec);
+            p.v.add_op2(OP_NewRowid, eph_tab, reg_rowid);
+            p.v.add_op3(OP_Insert, eph_tab, reg_rec, reg_rowid);
+        }
+        wi = Some(w);
+    }
+    let mut addr_rewind = 0;
+    if e_one_pass == ONEPASS_OFF {
+        // End the virtual table scan.
+        if let Some(w) = wi.take() {
+            sqlite3_where_end(p, w)?;
+        }
         addr_rewind = p.v.add_op1(OP_Rewind, eph_tab);
         for i in 0..n_arg {
             p.v.add_op3(OP_Column, eph_tab, i, reg_arg + i);
@@ -1278,6 +1378,16 @@ pub fn update_virtual_table(
         }
     }
     Ok(())
+}
+
+/// The PRIMARY KEY of a writable WITHOUT ROWID virtual table: a single
+/// column (`sqlite3_declare_vtab` rejects any other declaration of a module
+/// with `xUpdate`).
+fn without_rowid_pk(tab: &Table) -> Result<Rc<crate::vm::schema::Index>> {
+    tab.pk_index()
+        .filter(|k| k.n_key_col == 1)
+        .cloned()
+        .ok_or_else(|| super::internal_error("WITHOUT ROWID virtual table key"))
 }
 
 /// Compile a statement a module runs on its own database (the nested

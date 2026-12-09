@@ -1603,7 +1603,8 @@ impl<'a> Qrf<'a> {
             let p2op = p2 + (i_op as i64 - i_addr);
             ab_yield.push(YIELD.contains(&op.as_str()));
             ai_indent.push(0);
-            if NEXT.contains(&op.as_str()) && p2op > 0 {
+            // (A forward Next, as in a window frame loop, indents nothing.)
+            if NEXT.contains(&op.as_str()) && p2op > 0 && (p2op as usize) < i_op {
                 for x in &mut ai_indent[p2op as usize..i_op] {
                     *x += 2;
                 }

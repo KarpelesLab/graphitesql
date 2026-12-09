@@ -24,7 +24,6 @@
 //! subquery with a FROM clause.
 
 use super::Parse;
-use super::autoinc::sqlite3_autoincrement_end;
 use super::build::*;
 use super::delete::{XN_EXPR, index_self_expr, sqlite3_generate_row_index_delete};
 use super::expr::*;
@@ -107,10 +106,9 @@ fn index_column_is_being_updated(
         return Ok(a_x_ref[i_idx_col as usize] >= 0);
     }
     debug_assert_eq!(i_idx_col, XN_EXPR);
+    // The schema gives every XN_EXPR column its expression.
     let Some(Some(ae)) = idx.a_col_expr.get(i_col) else {
-        return Err(Error::Unsupported(
-            "vm: expression index without expression",
-        ));
+        return Err(super::internal_error("expression index without expression"));
     };
     let e = index_self_expr(p, tab, ae, -1, NC_IdxExpr)?;
     Ok(sqlite3_expr_references_updated_column(
@@ -180,11 +178,13 @@ fn expr_list_append_vector(
 /// The `TK_SELECT_COLUMN` case of `sqlite3ExprCodeTarget`: code the shared
 /// subquery the first time (`pLeft->iTable`), then the column's register.
 pub fn code_select_column(p: &mut Parse, e: &Expr) -> Result<i32> {
+    // Every TK_SELECT_COLUMN of an UPDATE names one of its row vectors,
+    // whose subquery is put back after each use.
     let Some(k) = (e.i_row_vector as usize).checked_sub(1) else {
-        return Err(Error::Unsupported("vm: vector subquery column"));
+        return Err(super::internal_error("vector subquery column"));
     };
     let Some((Some(sel), reg)) = p.upd.row_vectors.get_mut(k).map(|v| (v.0.take(), v.1)) else {
-        return Err(Error::Unsupported("vm: vector subquery column"));
+        return Err(super::internal_error("vector subquery column"));
     };
     let r = if reg == 0 {
         super::subquery::sqlite3_code_subselect(p, &sel)
@@ -206,11 +206,13 @@ pub fn code_select_column(p: &mut Parse, e: &Expr) -> Result<i32> {
 /// `cmd ::= with UPDATE …` parse action) and run [`sqlite3_update_impl`].
 pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
     if s.row_assignment_at.len() != s.row_assignments.len() {
-        return Err(Error::Unsupported("vm: UPDATE SET list order"));
+        // The parser records the position of every row assignment.
+        return Err(super::internal_error("UPDATE SET list order"));
     }
     if !s.order_by.is_empty() || s.limit.is_some() || s.offset.is_some() {
-        // A syntax error in the oracle (no SQLITE_ENABLE_UPDATE_DELETE_LIMIT).
-        return Err(Error::Unsupported("vm: UPDATE ... ORDER BY/LIMIT"));
+        // A syntax error (no SQLITE_ENABLE_UPDATE_DELETE_LIMIT): the parser
+        // rejects it, in a trigger body too.
+        return Err(super::internal_error("UPDATE … ORDER BY/LIMIT"));
     }
     let on_error = if s.on_conflict_explicit {
         on_conflict_code(s.on_conflict)
@@ -232,10 +234,8 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
         s.index_hint.as_ref(),
     )? {
         Some(src) => {
-            if from_src.is_some() || !s.returning.is_empty() {
-                return Err(Error::Unsupported(
-                    "vm: UPDATE … FROM / RETURNING on a virtual table",
-                ));
+            if !s.returning.is_empty() {
+                super::vtab::returning_on_vtab_error(p, &src, "UPDATE")?;
             }
             src
         }
@@ -331,7 +331,7 @@ fn update_parse_actions(
 
 /// `exprRowColumn`: a `TK_ROW` reading column `i_col` of the first FROM
 /// term (-1 = the rowid).
-fn expr_row_column(i_col: i32) -> Expr {
+pub(super) fn expr_row_column(i_col: i32) -> Expr {
     let mut e = Expr::pexpr(TK_ROW, None, None);
     e.i_column = (i_col + 1) as i16;
     e
@@ -371,7 +371,7 @@ fn same_src_alias_items(p0: &SrcItem, items: &[SrcItem]) -> bool {
 /// `updateFromSelect`: code `SELECT <rowid or PRIMARY KEY>, <SET values>
 /// FROM <target, FROM terms> WHERE <where>` into the ephemeral table
 /// `i_eph` (`SRT_Upfrom`).
-fn update_from_select(
+pub(super) fn update_from_select(
     p: &mut Parse,
     i_eph: i32,
     pk: Option<&Index>,
@@ -386,7 +386,12 @@ fn update_from_select(
         .filter(|t| super::build::is_view(t))
         .map(|t| t.n_col());
     p_src.a[0].i_cursor = -1;
-    p_src.a[0].p_tab = None;
+    // (sqlite3LocateTableItem finds a virtual table again: the port's
+    // FROM-term lookup of a table-shaped item does not model one, so it is
+    // kept.)
+    if !src.a[0].p_tab.as_ref().is_some_and(|t| t.is_virtual()) {
+        p_src.a[0].p_tab = None;
+    }
     let mut list = ExprList::default();
     let mut e_dest = super::select::SRT_Upfrom;
     match (pk, view_cols) {
@@ -403,6 +408,10 @@ fn update_from_select(
             e_dest = super::select::SRT_Table;
         }
         (None, None) => list.append(Expr::pexpr(TK_ROW, None, None)),
+    }
+    // A virtual table: records with automatic keys.
+    if src.a[0].p_tab.as_ref().is_some_and(|t| t.is_virtual()) {
+        e_dest = super::select::SRT_Table;
     }
     for (_, e) in changes {
         list.append(e.clone());
@@ -530,7 +539,10 @@ pub fn sqlite3_update_impl(
     let is_virtual = tab.is_virtual();
     if is_virtual {
         if p_upsert.is_some() {
-            return Err(Error::Unsupported("vm: UPSERT on a virtual table"));
+            // sqlite3Insert rejects an UPSERT on a virtual table (`UPSERT
+            // not implemented for virtual table`) before any DO UPDATE is
+            // coded.
+            return Err(super::internal_error("UPSERT on a virtual table"));
         }
         super::vtab::sqlite3_vtab_is_read_only(p, &tab)?;
     } else if p.nested == 0 {
@@ -1254,7 +1266,7 @@ pub fn sqlite3_update_impl(
     p.resolve_label(label_break);
 
     if p_upsert.is_none() {
-        sqlite3_autoincrement_end(p);
+        super::autoinc::autoincrement_end_toplevel(p);
     }
     if let Some(ctx) = saved_ctx {
         super::auth::sqlite3_auth_context_pop(p, ctx);

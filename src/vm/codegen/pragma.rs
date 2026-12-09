@@ -310,14 +310,12 @@ pub fn pragma_reads_connection(name: &str, has_arg: bool) -> bool {
     let Some(pp) = pragma_locate(name) else {
         return false;
     };
-    !has_arg
-        && matches!(
-            pp.e_prag_typ,
-            PragTyp::Encoding
-                | PragTyp::DatabaseList
-                | PragTyp::CompileOptions
-                | PragTyp::CollationList
-        )
+    // (The listing pragmas ignore an argument; `encoding` with one sets.)
+    match pp.e_prag_typ {
+        PragTyp::Encoding => !has_arg,
+        PragTyp::DatabaseList | PragTyp::CompileOptions | PragTyp::CollationList => true,
+        _ => false,
+    }
 }
 
 /// `BTREE_*` header-field numbers used here.
@@ -333,8 +331,46 @@ const OPFLAG_TYPEOFARG: u16 = 0x80;
 const SQLITE_JUMPIFNULL: u8 = 0x10;
 
 /// `sqlite3NameFromToken(pValue)` (or `-%T` after a minus sign): the text
-/// of the pragma argument. `None` for shapes whose token text the AST does
-/// not keep.
+/// of the pragma argument. `tok`: the source text of a numeric argument's
+/// token (the AST keeps its value only: `1.50`, `1e3`, `0x10`); without it
+/// a number is rendered from its value. `None` for shapes the grammar does
+/// not produce.
+fn pragma_right_tok(e: &Expr, tok: Option<&str>) -> Option<String> {
+    let num = |e: &Expr| matches!(e, Expr::Literal(Literal::Integer(_) | Literal::Real(_)));
+    match (e, tok) {
+        // `plus_num ::= PLUS number`: the token without its sign.
+        (
+            Expr::Unary {
+                op: UnaryOp::Identity,
+                expr,
+            },
+            _,
+        ) if num(expr) => pragma_right_tok(expr, tok),
+        (e, Some(t)) if num(e) => Some(String::from(t)),
+        (
+            Expr::Unary {
+                op: UnaryOp::Negate,
+                expr,
+            },
+            Some(t),
+        ) if num(expr) => Some(format!("-{t}")),
+        // (NULL is a keyword `nm` does not take.)
+        (Expr::Literal(Literal::Null), _) => None,
+        (
+            Expr::Column {
+                schema: None,
+                table: None,
+                column,
+                quoted: false,
+                ..
+            },
+            _,
+        ) if column.eq_ignore_ascii_case("null") => None,
+        _ => pragma_right(e),
+    }
+}
+
+/// [`pragma_right_tok`] without the token text.
 fn pragma_right(e: &Expr) -> Option<String> {
     match e {
         Expr::Column {
@@ -359,6 +395,82 @@ fn pragma_right(e: &Expr) -> Option<String> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The source text of the numeric token of the pragma's argument: the
+/// first number after the `=` or `(` of the statement text (`None` when
+/// there is none, or no statement text).
+fn pragma_value_token(p: &Parse) -> Option<String> {
+    use crate::sql::token::Token;
+    let z = p.ddl.z_sql.as_deref()?;
+    let toks = crate::sql::token::tokenize(z).ok()?;
+    let at = toks
+        .iter()
+        .position(|t| matches!(t.token, Token::Eq | Token::LParen))?;
+    let t = toks[at + 1..]
+        .iter()
+        .find(|t| !matches!(t.token, Token::Plus | Token::Minus))?;
+    matches!(
+        t.token,
+        Token::Integer(_) | Token::Float(_) | Token::Int2Pow63 | Token::HexTooBig(_)
+    )
+    .then(|| z.get(t.start..t.end).map(String::from))
+    .flatten()
+}
+
+/// SQLite's syntax error for a pragma argument that is not one name,
+/// string or (signed) number: `near "X": syntax error` at the first token
+/// the `nmnum` / `plus_num` / `minus_num` rules do not take.
+fn pragma_value_syntax_error(p: &Parse) -> Error {
+    use crate::sql::token::Token;
+    let z = p.ddl.z_sql.as_deref().unwrap_or_default();
+    let toks = crate::sql::token::tokenize(z).unwrap_or_default();
+    let number = |t: &Token| {
+        matches!(
+            t,
+            Token::Integer(_) | Token::Float(_) | Token::Int2Pow63 | Token::HexTooBig(_)
+        )
+    };
+    let Some(at) = toks
+        .iter()
+        .position(|t| matches!(t.token, Token::Eq | Token::LParen))
+    else {
+        return Error::Parse(String::from("incomplete input"));
+    };
+    let paren = matches!(toks[at].token, Token::LParen);
+    let mut i = at + 1;
+    let signed = toks
+        .get(i)
+        .is_some_and(|t| matches!(t.token, Token::Plus | Token::Minus));
+    if signed {
+        i += 1;
+    }
+    let ok = toks.get(i).is_some_and(|t| {
+        number(&t.token)
+            || (!signed
+                && match &t.token {
+                    Token::Str(_) | Token::Ident(_) => true,
+                    Token::Word(w) => !w.eq_ignore_ascii_case("null"),
+                    _ => false,
+                })
+    });
+    if ok {
+        i += 1;
+        if paren
+            && toks
+                .get(i)
+                .is_some_and(|t| matches!(t.token, Token::RParen))
+        {
+            i += 1;
+        }
+    }
+    match toks.get(i) {
+        Some(t) => Error::ParseAt(
+            format!("near \"{}\": syntax error", &z[t.start..t.end]),
+            t.start,
+        ),
+        None => Error::Parse(String::from("incomplete input")),
     }
 }
 
@@ -611,43 +723,19 @@ pub fn sqlite3_pragma(p: &mut Parse, pr: &ast::Pragma) -> Result<()> {
         },
     };
     let has_id2 = pr.schema.is_some();
-    // The pragmas that address another database.
-    let other_db_ok = pragma_locate(&pr.name).is_some_and(|pp| {
-        matches!(
-            pp.e_prag_typ,
-            PragTyp::HeaderValue
-                | PragTyp::PageCount
-                | PragTyp::TableInfo
-                | PragTyp::IndexInfo
-                | PragTyp::IndexList
-                | PragTyp::ForeignKeyList
-                | PragTyp::JournalMode
-                | PragTyp::WalCheckpoint
-                | PragTyp::PageSize
-                | PragTyp::AutoVacuum
-                | PragTyp::CacheSize
-                | PragTyp::CacheSpill
-                | PragTyp::DefaultCacheSize
-                | PragTyp::MmapSize
-                | PragTyp::Synchronous
-                | PragTyp::SecureDelete
-                | PragTyp::JournalSizeLimit
-                | PragTyp::LockingMode
-                | PragTyp::IncrementalVacuum
-                | PragTyp::Optimize
-                | PragTyp::IntegrityCheck
-                | PragTyp::TableList
-        )
-    });
-    if i_db != 0 && !other_db_ok {
-        return Err(unsupported());
-    }
     // `zDb = pId2->n>0 ? pDb->zDbSName : 0`.
     let z_db_name = has_id2.then(|| String::from(p.db_name(i_db)));
     let z_db_opt = z_db_name.as_deref();
     let z_right = match &pr.value {
         None => None,
-        Some(v) => Some(pragma_right(v).ok_or_else(unsupported)?),
+        Some(v) => Some(
+            match pragma_right_tok(v, pragma_value_token(p).as_deref()) {
+                Some(z) => z,
+                // The grammar's `nmnum` / `plus_num` / `minus_num` take one
+                // token; the parser accepted an expression.
+                None => return Err(pragma_value_syntax_error(p)),
+            },
+        ),
     };
     // sqlite3VdbeRunOnlyOnce
     p.v.add_op2(OP_Expire, 1, 1);
@@ -737,7 +825,7 @@ pub fn sqlite3_pragma(p: &mut Parse, pr: &ast::Pragma) -> Result<()> {
             Ok(())
         }
         PragTyp::IntegrityCheck => pragma_integrity_check(p, pr, has_id2, i_db, z_right),
-        PragTyp::ForeignKeyCheck => pragma_foreign_key_check(p, z_right),
+        PragTyp::ForeignKeyCheck => pragma_foreign_key_check(p, z_right, i_db, z_db_opt),
         PragTyp::Encoding if z_right.is_some() => {
             let z = z_right.unwrap_or_default();
             // Only a database without content takes a new encoding
@@ -771,7 +859,8 @@ fn pragma_connection_value(p: &mut Parse, pp: &PragmaName) -> Result<()> {
         .ddl
         .pragma_rows
         .clone()
-        .ok_or(Error::Unsupported("vm: pragma value not supplied"))?;
+        // (The router supplies them for every pragma_reads_connection.)
+        .ok_or_else(|| super::internal_error("pragma rows not supplied"))?;
     let text = |v: &Value| match v {
         Value::Text(t) => Some(String::from_utf8_lossy(t.as_bytes()).into_owned()),
         _ => None,
@@ -783,7 +872,7 @@ fn pragma_connection_value(p: &mut Parse, pp: &PragmaName) -> Result<()> {
                 let z = r
                     .first()
                     .and_then(text)
-                    .ok_or(Error::Unsupported("vm: option"))?;
+                    .ok_or_else(|| super::internal_error("compile option row"))?;
                 p.v.load_string(1, &z);
                 p.v.add_op2(OP_ResultRow, 1, 1);
             }
@@ -801,12 +890,13 @@ fn pragma_connection_value(p: &mut Parse, pp: &PragmaName) -> Result<()> {
                 let mut vals = Vec::new();
                 for (v, t) in r.iter().zip(&owned) {
                     vals.push(match v {
-                        Value::Integer(n) => {
-                            Load::I(i32::try_from(*n).map_err(|_| Error::Unsupported("vm: value"))?)
-                        }
+                        Value::Integer(n) => Load::I(
+                            i32::try_from(*n)
+                                .map_err(|_| super::internal_error("pragma row integer"))?,
+                        ),
                         Value::Null => Load::S(None),
                         Value::Text(_) => Load::S(t.as_deref()),
-                        _ => return Err(Error::Unsupported("vm: pragma row value")),
+                        _ => return Err(super::internal_error("pragma row value")),
                     });
                 }
                 multi_load(p, 1, &vals);
@@ -817,15 +907,16 @@ fn pragma_connection_value(p: &mut Parse, pp: &PragmaName) -> Result<()> {
                 .first()
                 .and_then(|r| r.first())
                 .and_then(text)
-                .ok_or(Error::Unsupported("vm: pragma value"))?;
+                .ok_or_else(|| super::internal_error("encoding row"))?;
             return_single_text(p, Some(&z));
         }
         _ => {
+            // (pragma_reads_connection names no other pragma.)
             let [row] = rows.as_slice() else {
-                return Err(Error::Unsupported("vm: pragma value"));
+                return Err(super::internal_error("pragma value row"));
             };
             let Some(Value::Integer(n)) = row.first() else {
-                return Err(Error::Unsupported("vm: pragma value"));
+                return Err(super::internal_error("pragma value row"));
             };
             if pp.e_prag_typ == PragTyp::Flag {
                 // setPragmaResultColumnNames (again) + returnSingleInt.
@@ -844,24 +935,21 @@ fn pragma_header_value(
     z_right: Option<&str>,
     i_db: i32,
 ) -> Result<()> {
-    let unsupported = || Error::Unsupported("vm: PRAGMA header value shape");
     let i_cookie = pp.i_arg as i32;
     match z_right {
         Some(z) if pp.m_prag_flg & PRAGFLG_READ_ONLY == 0 => {
-            // Writing schema_version also changes how the connection
-            // reloads its catalog: left to the legacy engine.
-            if pp.i_arg == BTREE_SCHEMA_VERSION {
-                return Err(unsupported());
-            }
+            // (sqlite3VdbeAddOpList: no comments.)
             let n = sqlite3_atoi(z);
             p.v.add_op2(OP_Transaction, i_db, 1);
             p.v.add_op3(OP_SetCookie, i_db, i_cookie, n);
             p.v.change_p5(1);
+            if pp.i_arg == BTREE_SCHEMA_VERSION && conn(p).flags & SQLITE_Defensive != 0 {
+                // Not in defensive mode: the OP_SetCookie becomes a no-op.
+                p.v.change_opcode(p.v.current_addr() - 1, OP_Noop);
+            }
         }
-        // A value on a read-only header pragma is ignored by SQLite but
-        // still parsed; keep the odd shape on the legacy engine.
-        Some(_) => return Err(unsupported()),
-        None => {
+        // A read-only header value ignores its argument: a read.
+        _ => {
             p.v.add_op2(OP_Transaction, i_db, 0);
             p.v.add_op3(OP_ReadCookie, i_db, 1, i_cookie);
             p.v.add_op2(OP_ResultRow, 1, 1);
@@ -873,18 +961,8 @@ fn pragma_header_value(
 }
 
 /// `sqlite3LocateTable(pParse, LOCATE_NOERR, z, zDb)` for the pragmas:
-/// `Ok(None)` for a missing table; `Unsupported` for an object the VM
-/// schema does not model (views, virtual tables, the catalog tables).
-/// Whether `name` is an eponymous virtual table (usable without
-/// `CREATE VIRTUAL TABLE`).
-fn is_eponymous_vtab(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    matches!(
-        l.as_str(),
-        "dbstat" | "json_each" | "json_tree" | "jsonb_each" | "jsonb_tree" | "generate_series"
-    ) || l.starts_with("pragma_")
-}
-
+/// `Ok(None)` for a missing table; `Unsupported` for a table the VM schema
+/// could not model.
 fn locate_table_noerr(p: &mut Parse, z: &str, z_db: Option<&str>) -> Result<Option<Rc<Table>>> {
     let order = p.db_search_order(z_db);
     for &i in &order {
@@ -928,12 +1006,9 @@ fn locate_table_noerr(p: &mut Parse, z: &str, z_db: Option<&str>) -> Result<Opti
     if z.len() >= 7 && z[..7].eq_ignore_ascii_case("sqlite_") {
         return Ok(None);
     }
-    match () {
-        _ if is_eponymous_vtab(z) => Err(Error::Unsupported(
-            "vm: PRAGMA on an eponymous virtual table",
-        )),
-        _ => Ok(None),
-    }
+    // (sqlite3_vtab_eponymous_table knows every module graphitesql has:
+    // any other name is no table.)
+    Ok(None)
 }
 
 /// `case PragTyp_TABLE_INFO` (`table_info`, and `table_xinfo` when
@@ -1047,10 +1122,9 @@ fn pragma_index_info(p: &mut Parse, z_right: &str, z_db: Option<&str>, xinfo: bo
         Some(x) => Some(x),
         None => match locate_table_noerr(p, z_right, z_db)? {
             Some(t) if !t.has_rowid() => {
-                let pk = t
-                    .pk_index()
-                    .cloned()
-                    .ok_or(Error::Unsupported("vm: WITHOUT ROWID without PK"))?;
+                let pk = t.pk_index().cloned().ok_or_else(|| {
+                    super::internal_error("WITHOUT ROWID table without its PRIMARY KEY index")
+                })?;
                 Some((t, pk))
             }
             _ => None,
@@ -1149,7 +1223,8 @@ fn pragma_foreign_key_list(p: &mut Parse, z_right: &str, z_db: Option<&str>) -> 
         for j in 0..fk.child_cols.len() {
             let i_from = tab
                 .column_index(&fk.child_cols[j])
-                .ok_or(Error::Unsupported("vm: foreign key column"))?;
+                // sqlite3CreateForeignKey checked every child column.
+                .ok_or_else(|| super::internal_error("foreign key child column"))?;
             let from = tab.a_col[i_from].name.clone();
             multi_load(
                 p,
@@ -1403,12 +1478,13 @@ fn schema_table(i_db: i32) -> Result<Table> {
         format!("CREATE TABLE {name}(type text,name text,tbl_name text,rootpage int,sql text)");
     match crate::sql::parse_one(&def)? {
         ast::Statement::CreateTable(ct) => {
+            // (A fixed, valid definition.)
             let mut t = crate::vm::schema::start_table(&ct, 1)
-                .ok_or(Error::Unsupported("vm: schema table"))?;
+                .ok_or_else(|| super::internal_error("schema table definition"))?;
             t.i_db = i_db;
             Ok(t)
         }
-        _ => Err(Error::Unsupported("vm: schema table")),
+        _ => Err(super::internal_error("schema table definition")),
     }
 }
 
@@ -1561,6 +1637,8 @@ fn is_shadow_table(p: &Parse, i_db: i32, z: &str) -> bool {
     };
     let names: &[&str] = match vt.z_mod_name.as_str() {
         "fts5" => &["config", "content", "data", "docsize", "idx"],
+        // fts3ShadowName.
+        "fts3" | "fts4" => &["content", "docsize", "segdir", "segments", "stat"],
         "rtree" | "rtree_i32" | "geopoly" => &["node", "parent", "rowid"],
         _ => &[],
     };
@@ -1599,8 +1677,9 @@ fn pragma_table_list(p: &mut Parse, z_db: Option<&str>, z_right: Option<&str>) -
                 break;
             };
             let view = p.db_schema(ii).find_view(entries[k].name()).cloned();
+            // (HashTab::View entries are the schema's views.)
             let Some(view) = view else {
-                return Err(Error::Unsupported("vm: table_list of a view"));
+                return Err(super::internal_error("table_list view not in the schema"));
             };
             let saved = core::mem::replace(&mut p.vars.fixed_db, (ii != 1).then_some(ii));
             let saved_err = (p.z_err_msg.take(), p.err_offset);
@@ -1674,20 +1753,32 @@ fn pragma_table_list(p: &mut Parse, z_db: Option<&str>, z_right: Option<&str>) -
 type FkParent = (Option<Rc<Table>>, Option<Rc<Index>>, Option<Vec<i32>>);
 
 /// `case PragTyp_FOREIGN_KEY_CHECK`.
-fn pragma_foreign_key_check(p: &mut Parse, z_right: Option<&str>) -> Result<()> {
+fn pragma_foreign_key_check(
+    p: &mut Parse,
+    z_right: Option<&str>,
+    i_db: i32,
+    z_db: Option<&str>,
+) -> Result<()> {
     use super::build::{
         sqlite3_index_affinity_str, sqlite3_open_table, sqlite3_vdbe_set_p4_key_info,
     };
     use super::fkey::sqlite3_fk_locate_index;
-    let i_db = 0;
     let reg_result = p.n_mem + 1;
     p.n_mem += 4;
     p.n_mem += 1;
     let reg_row = p.n_mem;
     let tables: Vec<Rc<Table>> = match z_right {
-        Some(z) => match locate_table_noerr(p, z, None)? {
+        // sqlite3LocateTable(pParse, 0, zRight, zDb).
+        Some(z) => match locate_table_noerr(p, z, z_db)? {
             Some(t) => alloc::vec![t],
-            None => return Err(Error::Error(format!("no such table: {z}"))),
+            None => {
+                let msg = match z_db {
+                    Some(d) => format!("no such table: {d}.{z}"),
+                    None => format!("no such table: {z}"),
+                };
+                p.error_msg(msg.clone());
+                return Err(Error::Error(msg));
+            }
         },
         None => tbl_hash(p, i_db)?
             .into_iter()
@@ -1698,9 +1789,11 @@ fn pragma_foreign_key_check(p: &mut Parse, z_right: Option<&str>) -> Result<()> 
             .collect(),
     };
     for tab in tables {
-        if tab.p_fkey.is_empty() {
+        // (A view or a virtual table has no foreign keys.)
+        if tab.p_fkey.is_empty() || tab.vtab.is_some() {
             continue;
         }
+        let i_db = tab.i_db.max(0);
         p.code_verify_schema(i_db);
         p.touch_register(tab.n_col() + reg_row);
         sqlite3_open_table(p, 0, i_db, &tab, OP_OpenRead);
@@ -1708,14 +1801,32 @@ fn pragma_foreign_key_check(p: &mut Parse, z_right: Option<&str>) -> Result<()> 
         let mut parents: Vec<FkParent> = Vec::new();
         for (k, fk) in tab.p_fkey.iter().enumerate() {
             let i = k as i32 + 1;
-            let Some(parent) = p.schema.find_table(&fk.z_to).cloned() else {
-                if p.schema.has_unported(&fk.z_to) {
-                    return Err(Error::Unsupported("vm: FK parent not modelled"));
+            // sqlite3FindTable(db, pFK->zTo, zDb): the child's database.
+            let schema = p.db_schema(i_db);
+            let Some(parent) = schema.find_table(&fk.z_to).cloned() else {
+                if schema.find_view(&fk.z_to).is_some()
+                    || schema.find_vtab(&fk.z_to).is_some()
+                    || schema.has_unported(&fk.z_to)
+                {
+                    // A view or a virtual table: no INTEGER PRIMARY KEY and
+                    // no index (sqlite3FkLocateIndex).
+                    let msg = format!(
+                        "foreign key mismatch - \"{}\" referencing \"{}\"",
+                        fk.z_from.replace('"', "\"\""),
+                        fk.z_to.replace('"', "\"\"")
+                    );
+                    p.error_msg(msg.clone());
+                    return Err(Error::Error(msg));
                 }
                 parents.push((None, None, None));
                 continue;
             };
-            match sqlite3_fk_locate_index(p, &parent, fk, true)? {
+            // sqlite3FkLocateIndex finds the child table (`pFKey->pFrom`)
+            // in `p.schema`: the child's database for its duration.
+            let saved = core::mem::replace(&mut p.schema, schema);
+            let located = sqlite3_fk_locate_index(p, &parent, fk, true);
+            p.schema = saved;
+            match located? {
                 Some((idx, ai_cols)) => {
                     match &idx {
                         None => sqlite3_open_table(p, i, i_db, &parent, OP_OpenRead),
@@ -1726,8 +1837,10 @@ fn pragma_foreign_key_check(p: &mut Parse, z_right: Option<&str>) -> Result<()> 
                     }
                     parents.push((Some(parent), idx, ai_cols));
                 }
-                // "foreign key mismatch": the legacy engine reports it.
-                None => return Err(Error::Unsupported("vm: foreign key mismatch")),
+                // sqlite3FkLocateIndex raised "foreign key mismatch" itself
+                // (its `Ok(None)` is for a parse with triggers disabled,
+                // which a PRAGMA never is).
+                None => return Err(super::internal_error("FK index with triggers disabled")),
             }
         }
         let n_fk = tab.p_fkey.len() as i32;
@@ -1744,9 +1857,11 @@ fn pragma_foreign_key_check(p: &mut Parse, z_right: Option<&str>) -> Result<()> 
             for j in 0..n_col as usize {
                 let i_col = match ai_cols {
                     Some(a) => a[j],
+                    // sqlite3CreateForeignKey checked every child column
+                    // when the table was created (or its schema read).
                     None => tab
                         .column_index(&fk.child_cols[j])
-                        .ok_or(Error::Unsupported("vm: foreign key column"))?
+                        .ok_or_else(|| super::internal_error("foreign key child column"))?
                         as i32,
                 };
                 sqlite3_expr_code_get_column_of_table(p, &tab, 0, i_col, reg_row + j as i32)?;
@@ -1841,56 +1956,104 @@ fn open_table_and_indices(p: &mut Parse, tab: &Table, i_db: i32) -> Result<(i32,
 /// expression), as its `sqlite3_value_type` (`SQLITE_NULL` when no value
 /// can be computed at compile time).
 fn default_value_type(tab: &Table, j: usize) -> Result<i32> {
-    use crate::vm::vdbe::mem::{MEM_INT, MEM_NULL, MEM_REAL, MEM_STR, Mem};
     let col = &tab.a_col[j];
     let d = match &col.generated {
         Some(g) => super::generated::gen_value_expr(g),
         None => col.default.as_ref(),
     };
-    let Some(mut e) = d else {
-        return Ok(5);
-    };
-    while let Expr::Paren(inner) = e {
-        e = inner;
+    Ok(d.and_then(|e| value_from_expr(e, col.affinity))
+        .map_or(5, |m| m.value_type()))
+}
+
+/// `e` without its parentheses.
+fn skip_paren(mut e: &Expr) -> &Expr {
+    while let Expr::Paren(i) = e {
+        e = i;
     }
+    e
+}
+
+/// `valueFromExpr` (vdbemem.c) without a STAT4 context: the value of a
+/// literal-shaped expression with `affinity` applied, `None` for any other
+/// shape (the parentheses the AST keeps are transparent, as they are to
+/// SQLite's parser).
+fn value_from_expr(e: &Expr, affinity: u8) -> Option<crate::vm::vdbe::mem::Mem> {
+    use crate::vm::vdbe::mem::{MEM_INT, MEM_INTREAL, MEM_REAL, MEM_STR, Mem, mem_set_type_flag};
+    let mut e = e;
+    // TK_UPLUS / TK_SPAN (and the parentheses).
+    while let Expr::Paren(x)
+    | Expr::Unary {
+        op: UnaryOp::Identity,
+        expr: x,
+    } = e
+    {
+        e = x;
+    }
+    if let Expr::Cast { expr, type_name } = e {
+        let (aff, _) = crate::vm::schema::sqlite3_affinity_type(type_name);
+        let mut m = value_from_expr(expr, SQLITE_AFF_BLOB)?;
+        m.cast(aff);
+        m.apply_affinity(affinity);
+        return Some(m);
+    }
+    // Negative numbers in a single step (TK_UMINUS of TK_INTEGER/TK_FLOAT).
     let (lit, neg) = match e {
-        Expr::Literal(l) => (l, false),
+        Expr::Literal(l) => (Some(l), false),
         Expr::Unary {
             op: UnaryOp::Negate,
             expr,
-        } => match &**expr {
-            Expr::Literal(l @ (Literal::Integer(_) | Literal::Real(_))) => (l, true),
-            _ => return Err(Error::Unsupported("vm: non-literal DEFAULT")),
+        } => match skip_paren(expr) {
+            Expr::Literal(l @ (Literal::Integer(_) | Literal::Real(_))) => (Some(l), true),
+            _ => (None, true),
         },
-        _ => return Err(Error::Unsupported("vm: non-literal DEFAULT")),
+        _ => (None, false),
     };
     let mut m = Mem::default();
     match lit {
-        Literal::Null => return Ok(5),
-        Literal::Integer(i) => {
-            m.flags = MEM_INT;
-            m.i = if neg { i.wrapping_neg() } else { *i };
+        Some(l @ (Literal::Integer(_) | Literal::Real(_) | Literal::Str(_))) => {
+            match l {
+                Literal::Integer(i) => m.set_int(if neg { i.wrapping_neg() } else { *i }),
+                Literal::Real(r) => m.set_real(if neg { -r } else { *r }),
+                Literal::Str(s) => m.set_str(s.as_bytes()),
+                _ => {}
+            }
+            if affinity == SQLITE_AFF_BLOB {
+                if matches!(l, Literal::Integer(_)) {
+                    m.apply_affinity(SQLITE_AFF_NUMERIC);
+                }
+            } else {
+                m.apply_affinity(affinity);
+            }
+            if m.flags & (MEM_INT | MEM_INTREAL | MEM_REAL) != 0 {
+                m.flags &= !MEM_STR;
+            }
         }
-        Literal::Real(r) => {
-            m.flags = MEM_REAL;
-            m.r = if neg { -r } else { *r };
+        // Multiple negative signs (`-(-5)`, `-'x'`).
+        None if neg => {
+            let Expr::Unary { expr, .. } = e else {
+                return None;
+            };
+            m = value_from_expr(expr, affinity)?;
+            m.numerify();
+            if m.flags & MEM_REAL != 0 {
+                m.r = -m.r;
+            } else if m.i == i64::MIN {
+                m.r = -(i64::MIN as f64);
+                mem_set_type_flag(&mut m, MEM_REAL);
+            } else {
+                m.i = -m.i;
+            }
+            m.apply_affinity(affinity);
         }
-        Literal::Str(s) => {
-            m.flags = MEM_STR;
-            m.z = s.as_bytes().to_vec();
+        Some(Literal::Null) => m.set_null(),
+        Some(Literal::Blob(b)) => m.set_blob(b),
+        Some(Literal::Boolean(b)) => {
+            m.set_int(i64::from(*b));
+            m.apply_affinity(affinity);
         }
-        _ => return Err(Error::Unsupported("vm: DEFAULT blob/boolean")),
+        None => return None,
     }
-    let is_num = matches!(lit, Literal::Integer(_) | Literal::Real(_));
-    m.apply_affinity(if is_num && col.affinity == SQLITE_AFF_BLOB {
-        SQLITE_AFF_NUMERIC
-    } else {
-        col.affinity
-    });
-    if m.flags & MEM_NULL != 0 {
-        return Ok(5);
-    }
-    Ok(m.value_type())
+    Some(m)
 }
 
 /// `case PragTyp_INTEGRITY_CHECK` (`integrity_check` / `quick_check`).
@@ -1907,19 +2070,28 @@ fn pragma_integrity_check(
     // pObjTab: the one table to check (its database and name).
     let mut obj_tab: Option<(i32, String)> = None;
     if let Some(z) = z_right {
-        // sqlite3GetInt32(pValue->z): the token, without a minus sign.
-        let tok = match &pr.value {
-            Some(Expr::Literal(Literal::Integer(n))) => Some(*n),
+        // sqlite3GetInt32(pValue->z): the source text from the number token
+        // (after a sign), its leading integer (`1.5` is 1); a name or a
+        // string is no number.
+        let numeric = match &pr.value {
             Some(Expr::Unary {
-                op: UnaryOp::Negate,
+                op: UnaryOp::Negate | UnaryOp::Identity,
                 expr,
-            }) => match &**expr {
-                Expr::Literal(Literal::Integer(n)) => Some(*n),
-                _ => None,
-            },
-            _ => None,
+            }) => {
+                matches!(
+                    &**expr,
+                    Expr::Literal(Literal::Integer(_) | Literal::Real(_))
+                )
+            }
+            Some(Expr::Literal(Literal::Integer(_) | Literal::Real(_))) => true,
+            _ => false,
         };
-        match tok.and_then(|n| i32::try_from(n).ok()) {
+        let tok = if numeric {
+            pragma_value_token(p).or_else(|| Some(String::from(z.trim_start_matches('-'))))
+        } else {
+            None
+        };
+        match tok.as_deref().and_then(sqlite3_get_int32) {
             Some(n) => {
                 mx_err = if n <= 0 {
                     SQLITE_INTEGRITY_CHECK_ERROR_MAX
@@ -2020,8 +2192,9 @@ fn pragma_integrity_check(
                     .p_index
                     .iter()
                     .position(|ix| ix.is_primary_key())
-                    .ok_or(Error::Unsupported("vm: WITHOUT ROWID without PK"))?
-                    as i32
+                    .ok_or_else(|| {
+                        super::internal_error("WITHOUT ROWID table without its PRIMARY KEY index")
+                    })? as i32
             };
             for ix in &tab.p_index {
                 if ix.p_part_idx_where.is_none() {
@@ -2120,11 +2293,9 @@ fn integrity_check_table(
     let pk = if tab.has_rowid() {
         None
     } else {
-        Some(
-            tab.pk_index()
-                .cloned()
-                .ok_or(Error::Unsupported("vm: WITHOUT ROWID without PK"))?,
-        )
+        Some(tab.pk_index().cloned().ok_or_else(|| {
+            super::internal_error("WITHOUT ROWID table without its PRIMARY KEY index")
+        })?)
     };
     let r2 = match &pk {
         None => 0,
@@ -2758,6 +2929,119 @@ fn spill_threshold(c: &PragmaConn) -> i64 {
         .max(number_of_cache_pages(c.cache_size, page_size))
 }
 
+/// `sqlite3OsAccess(db->pVfs, z, SQLITE_ACCESS_READWRITE)` of the unix
+/// VFS (`access(z, W_OK|R_OK)`): whether `z` exists and the process may
+/// read and write it. Without `std` there is no file system to ask.
+#[cfg(all(feature = "std", unix))]
+fn sqlite3_os_access_readwrite(z: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(m) = std::fs::metadata(z) else {
+        return false;
+    };
+    let mode = m.mode();
+    // The effective user and group: the owner of `/proc/self`.
+    match std::fs::metadata("/proc/self") {
+        Ok(me) if me.uid() == 0 => true,
+        Ok(me) if me.uid() == m.uid() => mode & 0o600 == 0o600,
+        Ok(me) if me.gid() == m.gid() => mode & 0o060 == 0o060,
+        Ok(_) => mode & 0o006 == 0o006,
+        Err(_) => !m.permissions().readonly(),
+    }
+}
+
+/// `sqlite3OsAccess(db->pVfs, z, SQLITE_ACCESS_READWRITE)`.
+#[cfg(all(feature = "std", not(unix)))]
+fn sqlite3_os_access_readwrite(z: &str) -> bool {
+    std::fs::metadata(z).is_ok_and(|m| !m.permissions().readonly())
+}
+
+/// `sqlite3OsAccess(db->pVfs, z, SQLITE_ACCESS_READWRITE)`: no file system.
+#[cfg(not(feature = "std"))]
+fn sqlite3_os_access_readwrite(_z: &str) -> bool {
+    false
+}
+
+/// The pager and schema state of one database (`db->aDb[iDb]`) that the
+/// per-database pragmas report.
+struct DbPragma {
+    /// `pDb->pSchema->cache_size`.
+    cache_size: i64,
+    /// `pDb->safety_level`.
+    safety_level: i64,
+    /// `sqlite3BtreeSecureDelete(pBt, -1)`.
+    secure_delete: i64,
+    /// `sqlite3PagerJournalSizeLimit(pPager, -2)`.
+    journal_size_limit: i64,
+    /// `sqlite3PagerLockingMode(pPager, QUERY)` is EXCLUSIVE.
+    locking_exclusive: bool,
+    /// The pager is a temporary or in-memory one (`pPager->tempFile`),
+    /// whose locking mode is always EXCLUSIVE.
+    temp_file: bool,
+    /// The `SQLITE_FCNTL_MMAP_SIZE` answer (`None`: the VFS has none).
+    mmap_size: Option<i64>,
+    /// `sqlite3BtreeGetPageSize`.
+    page_size: i64,
+}
+
+/// The state of database `i_db` (see [`DbPragma`]). The connection keeps
+/// (and supplies, in [`PragmaConn`]) main's alone; the setters that would
+/// change another database's are declined (`main_only` in
+/// [`pragma_conn_case`]), so TEMP and the attached databases keep the
+/// values `sqlite3OpenTempDatabase` / `attachFunc` give them, plus what
+/// the schema-less setters propagate to every database (`secure_delete`,
+/// `locking_mode`, `mmap_size`).
+fn db_pragma(p: &Parse, c: &PragmaConn, i_db: i32) -> DbPragma {
+    let page_size = c
+        .page_size
+        .get(i_db as usize)
+        .copied()
+        .flatten()
+        .unwrap_or(4096);
+    match i_db {
+        0 => {
+            // An in-memory main database (the router supplies no mmap
+            // answer for it) has a temporary pager.
+            let temp_file = c.mmap_size.is_none();
+            DbPragma {
+                cache_size: c.cache_size,
+                safety_level: c.safety_level,
+                secure_delete: c.secure_delete,
+                journal_size_limit: c.journal_size_limit,
+                locking_exclusive: temp_file || c.locking_exclusive,
+                temp_file,
+                mmap_size: c.mmap_size,
+                page_size,
+            }
+        }
+        // sqlite3OpenTempDatabase: PAGER_SYNCHRONOUS_OFF, a temporary
+        // file (not open yet: no mmap answer); the schema was loaded
+        // before the b-tree existed, so its cache_size stays 0.
+        1 => DbPragma {
+            cache_size: 0,
+            safety_level: 1,
+            secure_delete: if p.ddl.temp_open { c.secure_delete } else { 0 },
+            journal_size_limit: -1,
+            locking_exclusive: true,
+            temp_file: true,
+            mmap_size: None,
+            page_size,
+        },
+        // attachFunc: SQLITE_DEFAULT_SYNCHRONOUS+1, main's secure_delete,
+        // db->dfltLockMode, db->szMmap; sqlite3InitOne: the default cache
+        // size.
+        _ => DbPragma {
+            cache_size: i64::from(SQLITE_DEFAULT_CACHE_SIZE),
+            safety_level: 3,
+            secure_delete: c.secure_delete,
+            journal_size_limit: -1,
+            locking_exclusive: c.locking_exclusive,
+            temp_file: false,
+            mmap_size: Some(c.mmap_size.unwrap_or(0)),
+            page_size,
+        },
+    }
+}
+
 /// The pragmas whose program reads or changes the connection
 /// (`PragTyp_*` cases of `sqlite3Pragma` other than the schema ones).
 /// `Ok(false)` when `pp` is not one of them.
@@ -2769,16 +3053,19 @@ fn pragma_conn_case(
     has_id2: bool,
 ) -> Result<bool> {
     let c = conn(p);
-    let unsupported = || Error::Unsupported("vm: PRAGMA on another database");
-    // The values graphitesql keeps per connection are main's: a pragma
-    // addressed to another database stays on the legacy engine.
+    // The connection supplies the state of main only (`PragmaConn`): a
+    // setter whose effect is on the pager or schema of TEMP or an attached
+    // database has nowhere to record it.
     let main_only = |i_db: i32| {
         if i_db == 0 {
             Ok(())
         } else {
-            Err(unsupported())
+            Err(Error::Unsupported(
+                "vm: PRAGMA setting the state of a non-main database",
+            ))
         }
     };
+    let d = db_pragma(p, &c, i_db);
     match pp.e_prag_typ {
         PragTyp::Flag => pragma_flag(p, pp, z_right),
         PragTyp::BusyTimeout => {
@@ -2845,16 +3132,14 @@ fn pragma_conn_case(
             }
             return_single_int(p, v);
         }
-        PragTyp::CacheSize => {
-            main_only(i_db)?;
-            match z_right {
-                None => return_single_int(p, c.cache_size),
-                Some(z) => {
-                    let n = i64::from(sqlite3_atoi(z));
-                    p.v.pragma_effects.push(PragmaEffect::CacheSize(n));
-                }
+        PragTyp::CacheSize => match z_right {
+            None => return_single_int(p, d.cache_size),
+            Some(z) => {
+                main_only(i_db)?;
+                let n = i64::from(sqlite3_atoi(z));
+                p.v.pragma_effects.push(PragmaEffect::CacheSize(n));
             }
-        }
+        },
         PragTyp::DefaultCacheSize => {
             // (The query form is coded by the caller.)
             let Some(z) = z_right else { return Ok(false) };
@@ -2866,19 +3151,24 @@ fn pragma_conn_case(
                 .push(PragmaEffect::CacheSize(i64::from(size)));
         }
         PragTyp::CacheSpill => {
-            main_only(i_db)?;
             match z_right {
                 None => {
                     let v = if c.flags & SQLITE_CacheSpill == 0 {
                         0
-                    } else {
+                    } else if i_db == 0 {
                         spill_threshold(&c)
+                    } else {
+                        // szSpill is still 1: the cache size decides.
+                        number_of_cache_pages(i64::from(SQLITE_DEFAULT_CACHE_SIZE), d.page_size)
+                            .max(1)
                     };
                     return_single_int(p, v);
                 }
                 Some(z) => {
                     let mut size = 1;
                     if let Some(n) = sqlite3_get_int32(z) {
+                        // sqlite3BtreeSetSpillSize(pDb->pBt, size).
+                        main_only(i_db)?;
                         size = n;
                         if n != 0 {
                             let page_size = c.page_size.first().copied().flatten().unwrap_or(4096);
@@ -2905,8 +3195,17 @@ fn pragma_conn_case(
                 }
             }
         }
+        PragTyp::MmapSize if has_id2 && i_db != 0 => {
+            // The limit of one database; TEMP's file is not open (no
+            // SQLITE_FCNTL_MMAP_SIZE answer).
+            if z_right.is_some() && i_db != 1 {
+                main_only(i_db)?;
+            }
+            if let Some(v) = d.mmap_size {
+                return_single_int(p, v);
+            }
+        }
         PragTyp::MmapSize => {
-            main_only(i_db)?;
             let mut v = c.mmap_size;
             if let Some(z) = z_right {
                 // SQLITE_MAX_MMAP_SIZE > 0: the limit is recorded (a
@@ -2951,26 +3250,41 @@ fn pragma_conn_case(
         },
         PragTyp::TempStoreDirectory => match z_right {
             None => return_single_text(p, c.temp_store_directory.as_deref()),
-            // A directory must exist and be writable: graphitesql cannot
-            // check (no file system access in the code generator).
-            Some(z) if !z.is_empty() => {
-                return Err(Error::Unsupported("vm: temp_store_directory"));
-            }
-            Some(_) => {
-                p.v.pragma_effects
-                    .push(PragmaEffect::TempStoreDirectory(None));
+            Some(z) => {
+                if !z.is_empty() && !sqlite3_os_access_readwrite(z) {
+                    p.error_msg(String::from("not a writable directory"));
+                    return Ok(true);
+                }
+                // invalidateTempStorage (SQLITE_TEMP_STORE == 1: unless
+                // temp_store is MEMORY): close TEMP. Its error does not stop
+                // the directory change.
+                if c.temp_store <= 1 && p.ddl.temp_open {
+                    if c.temp_in_tx || !c.auto_commit {
+                        p.error_msg(String::from(
+                            "temporary storage cannot be changed from within a transaction",
+                        ));
+                    } else {
+                        p.v.pragma_effects
+                            .push(PragmaEffect::TempStore(c.temp_store));
+                    }
+                }
+                p.v.pragma_effects.push(PragmaEffect::TempStoreDirectory(
+                    (!z.is_empty()).then(|| String::from(z)),
+                ));
             }
         },
         PragTyp::Synchronous => {
-            main_only(i_db)?;
             match z_right {
-                None => return_single_int(p, c.safety_level - 1),
+                None => return_single_int(p, d.safety_level - 1),
                 Some(_) if !c.auto_commit => {
                     p.error_msg(String::from(
                         "Safety level may not be changed inside a transaction",
                     ));
                 }
+                // TEMP keeps PAGER_SYNCHRONOUS_OFF.
+                Some(_) if i_db == 1 => {}
                 Some(z) => {
+                    main_only(i_db)?;
                     let mut level = if z.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                         sqlite3_atoi(z)
                     } else {
@@ -2987,7 +3301,6 @@ fn pragma_conn_case(
             }
         }
         PragTyp::SecureDelete => {
-            main_only(i_db)?;
             let mut b = -1;
             if let Some(z) = z_right {
                 b = if z.eq_ignore_ascii_case("fast") {
@@ -2997,18 +3310,21 @@ fn pragma_conn_case(
                 };
             }
             let v = if b >= 0 {
+                // Without a schema name every database takes the setting.
+                if has_id2 {
+                    main_only(i_db)?;
+                }
                 p.v.pragma_effects.push(PragmaEffect::SecureDelete(b));
                 b
             } else {
-                c.secure_delete
+                d.secure_delete
             };
-            let _ = has_id2;
             return_single_int(p, v);
         }
         PragTyp::JournalSizeLimit => {
-            main_only(i_db)?;
-            let mut v = c.journal_size_limit;
+            let mut v = d.journal_size_limit;
             if let Some(z) = z_right {
+                main_only(i_db)?;
                 let (_, mut n) = sqlite3_dec_or_hex_to_i64(z);
                 if n < -1 {
                     n = -1;
@@ -3020,7 +3336,6 @@ fn pragma_conn_case(
             return_single_int(p, v);
         }
         PragTyp::LockingMode => {
-            main_only(i_db)?;
             let e_mode = z_right.and_then(|z| {
                 if z.eq_ignore_ascii_case("exclusive") {
                     Some(true)
@@ -3031,8 +3346,16 @@ fn pragma_conn_case(
                 }
             });
             let exclusive = match e_mode {
-                None => c.locking_exclusive,
+                // "PRAGMA locking_mode": db->dfltLockMode.
+                None if !has_id2 => c.locking_exclusive,
+                // sqlite3PagerLockingMode(pPager, QUERY).
+                None => d.locking_exclusive,
+                // A temporary or in-memory pager stays exclusive.
+                Some(_) if d.temp_file => true,
                 Some(x) => {
+                    if i_db != 0 {
+                        main_only(i_db)?;
+                    }
                     p.v.pragma_effects.push(PragmaEffect::LockingMode(x));
                     x
                 }
@@ -3040,30 +3363,22 @@ fn pragma_conn_case(
             return_single_text(p, Some(if exclusive { "exclusive" } else { "normal" }));
         }
         PragTyp::PageSize => match z_right {
-            None => {
-                let size = c
-                    .page_size
-                    .get(i_db as usize)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(unsupported)?;
-                return_single_int(p, size);
-            }
+            None => return_single_int(p, d.page_size),
             Some(z) => {
-                main_only(i_db)?;
+                // db->nextPagesize, then sqlite3BtreeSetPageSize of the
+                // database: once main has content only the former shows.
+                if i_db != 0 && !c.page_size_fixed {
+                    main_only(i_db)?;
+                }
                 p.v.pragma_effects
                     .push(PragmaEffect::PageSize(i64::from(sqlite3_atoi(z))));
             }
         },
         PragTyp::AutoVacuum => match z_right {
             None => {
-                let av = c
-                    .auto_vacuum
-                    .get(i_db as usize)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(unsupported)?;
-                return_single_int(p, av);
+                // (TEMP before its creation: a new, empty database.)
+                let av = c.auto_vacuum.get(i_db as usize).copied().flatten();
+                return_single_int(p, av.unwrap_or(0));
             }
             Some(z) => {
                 main_only(i_db)?;
@@ -3099,7 +3414,6 @@ fn pragma_conn_case(
             }
         },
         PragTyp::IncrementalVacuum => {
-            main_only(i_db)?;
             let i_limit = match z_right.and_then(sqlite3_get_int32) {
                 Some(n) if n > 0 => n,
                 _ => 0x7fff_ffff,
@@ -3185,9 +3499,11 @@ fn pragma_journal_mode(p: &mut Parse, z_right: Option<&str>, mut i_db: i32, mut 
         i_db = 0;
         has_id2 = true;
     }
+    // A TEMP named in the pragma was opened by sqlite3OpenTempDatabase.
+    let temp_named = i_db == 1 && has_id2;
     for ii in (0..p.n_db()).rev() {
         // db->aDb[ii].pBt: TEMP only once created.
-        if db_is_open(p, ii) && (ii == i_db || !has_id2) {
+        if (db_is_open(p, ii) || (ii == 1 && temp_named)) && (ii == i_db || !has_id2) {
             p.v.add_op3(OP_JournalMode, ii, 1, e_mode);
         }
     }

@@ -193,7 +193,16 @@ pub fn sqlite3_locate_db(p: &Parse, z_db: Option<&str>, z_name: &str) -> Result<
             if let Some(v) = s.unconnected_vtab(z_name) {
                 return Err(Error::Error(VmSchema::vtab_connect_error(v)));
             }
-            return Err(Error::Unsupported("vm: table shape not ported"));
+            // A connected virtual table: every caller looks virtual tables
+            // up first (`sqlite3_src_list_vtab`, …).
+            if s.find_vtab(z_name).is_some() {
+                return Err(super::internal_error("virtual table located as a table"));
+            }
+            // A table definition the schema load could not build: SQLite
+            // refuses to load such a schema at all.
+            return Err(Error::Corrupt(format!(
+                "malformed database schema ({z_name})"
+            )));
         }
     }
     // The schema tables (`sqlite3FindTable`'s `sqlite_` fallback): every
@@ -249,7 +258,7 @@ pub fn schema_table_db(p: &Parse, z_db: Option<&str>, z_name: &str) -> Option<i3
 /// the statement compiler calls `sqlite3ViewGetColumnNames`.
 fn dml_view_stub(name: &str, i_db: i32) -> Table {
     let mut tab = super::subquery::ephemeral_table(String::from(name), Vec::new(), 0);
-    tab.tab_flags = super::subquery::TF_IsView;
+    tab.tab_flags = super::subquery::TF_IsView | super::subquery::TF_NoVisibleRowid;
     tab.i_db = i_db;
     tab
 }
@@ -272,7 +281,8 @@ pub fn sqlite3_view_get_column_names(p: &mut Parse, src: &mut SrcList) -> Result
     let s = p.db_schema(i_db);
     let view = s
         .find_view(&stub.name)
-        .ok_or(Error::Unsupported("vm: view not modelled"))?
+        // `is_view(stub)`: the stub was made from this very view.
+        .ok_or_else(|| super::internal_error("view not modelled"))?
         .clone();
     let saved = core::mem::replace(&mut p.vars.fixed_db, (i_db != 1).then_some(i_db));
     let r = super::subquery::view_get_column_names(p, &view);

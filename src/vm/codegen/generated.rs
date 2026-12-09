@@ -71,9 +71,8 @@ impl GenParse {
 pub fn sqlite3_column_gen_expr(p: &mut Parse, tab: &Table, i_col: usize) -> Result<Expr> {
     let col = &tab.a_col[i_col];
     let Some(g) = &col.generated else {
-        return Err(Error::Unsupported(
-            "vm: generated column without expression",
-        ));
+        // Only called for COLFLAG_GENERATED columns, which have one.
+        return Err(super::internal_error("generated column without expression"));
     };
     let mut x = expr_from_ddl_ast(g, &mut p.vars)?;
     // A parameter is "parameters prohibited in …" (resolve.c).
@@ -98,7 +97,9 @@ pub fn sqlite3_column_gen_expr(p: &mut Parse, tab: &Table, i_col: usize) -> Resu
     // Resolved when the table was created; no authorizer calls now.
     super::auth::without_auth(p, |p| sqlite3_resolve_expr_names(p, &mut nc, &mut x))?;
     if x.has(EP_Subquery) {
-        return Err(Error::Unsupported("vm: subqueries in a generated column"));
+        // CREATE TABLE / ADD COLUMN reject them ("subqueries prohibited in
+        // generated columns"), and so does the schema load.
+        return Err(super::internal_error("subqueries in a generated column"));
     }
     Ok(x)
 }
@@ -205,7 +206,9 @@ pub fn code_self_tab_column(p: &mut Parse, x: &Expr, target: i32) -> Result<i32>
         return Ok(i_src);
     }
     if p.i_self_tab == 0 {
-        return Err(Error::Unsupported("vm: column of no table"));
+        // A TK_COLUMN with iTable < 0 only appears in schema expressions,
+        // coded with `iSelfTab` set.
+        return Err(super::internal_error("column of no table"));
     }
     // Coding an expression that is part of an index where column names in
     // the index refer to the table to which the index belongs.

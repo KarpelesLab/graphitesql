@@ -701,9 +701,8 @@ fn resolve_order_group_by(
                 continue;
             }
         }
-        if e2.op == TK_INTEGER && !e2.has(EP_IntValue) && expr_is_integer(e2, true).is_none() {
-            return Err(Error::Unsupported("vm: ORDER BY big integer"));
-        }
+        // An integer beyond 32 bits is not a column number
+        // (sqlite3ExprIsInteger fails): an ordinary constant expression.
         if let Some(i_col) = expr_is_integer(e2, true) {
             if !(1..=0xffff).contains(&i_col) {
                 return Err(resolve_out_of_range_error(
@@ -790,9 +789,6 @@ fn resolve_compound_order_by(
                 continue;
             }
             let e = sqlite3_expr_skip_collate_and_likely(&order_by.a[i].p_expr).clone();
-            if e.op == TK_INTEGER && !e.has(EP_IntValue) && expr_is_integer(&e, true).is_none() {
-                return Err(Error::Unsupported("vm: ORDER BY big integer"));
-            }
             let i_col = if let Some(c) = expr_is_integer(&e, true) {
                 if c <= 0 || c > n_expr {
                     return Err(resolve_out_of_range_error(
@@ -942,8 +938,7 @@ pub(crate) fn select_relink(arms: Vec<Select>) -> Select {
 /// `VarList::mv_mode`: `sqlite3MultiValues` may not code a co-routine here
 /// (an expression subquery, parsed apart from the statement's program, or
 /// a statement whose parse-time code would land elsewhere than in SQLite):
-/// a VALUES clause that SQLite codes as one makes the statement
-/// `Unsupported`.
+/// a VALUES clause that SQLite codes as one takes the UNION ALL form.
 pub const MV_NO_COROUTINE: u8 = 0;
 /// `VarList::mv_mode`: the co-routine method is available (the program is
 /// being parsed, as in `sqlite3RunParser`).
@@ -998,9 +993,10 @@ pub(crate) fn sqlite3_run_parser<T>(
 
 /// Run `f` on the statement's program (see [`sqlite3_run_parser`]).
 fn with_main_code<T>(p: &mut Parse, f: impl FnOnce(&mut Parse) -> Result<T>) -> Result<T> {
+    // MV_COROUTINE is only set by sqlite3_run_parser, with the program.
     let Some(mut c) = p.vars.main_code.take() else {
-        return Err(Error::Unsupported(
-            "vm: VALUES co-routine outside the statement's parse",
+        return Err(super::internal_error(
+            "VALUES co-routine outside the statement's parse",
         ));
     };
     parse_code_swap(p, &mut c);
@@ -1172,8 +1168,12 @@ fn code_values_first_row(
 /// (its rows so far), either as one more `UNION ALL` arm or by coding it
 /// into the clause's co-routine (started here at the second row).
 fn sqlite3_multi_values(p: &mut Parse, mut left: Select, mut row: ExprList) -> Result<Select> {
+    // Outside a parse action of the statement (MV_NO_COROUTINE: every
+    // statement compiler runs its parse actions through
+    // `sqlite3_run_parser`, so none is known to reach here) the UNION ALL
+    // form is used: the same rows, only the program differs.
     let union_all = p.vars.b_has_with
-        || p.vars.mv_mode == MV_UNION_ALL
+        || p.vars.mv_mode != MV_COROUTINE
         || !expr_list_is_constant_unresolved(&mut row, p.vars.like_case)
         || (left.p_src.a.is_empty()
             && !expr_list_is_no_affinity(&mut left.p_e_list, p.vars.like_case))
@@ -1198,11 +1198,6 @@ fn sqlite3_multi_values(p: &mut Parse, mut left: Select, mut row: ExprList) -> R
         left.sel_flags &= !SF_MultiValue;
         sel.p_prior = Some(Box::new(left));
         return Ok(sel);
-    }
-    if p.vars.mv_mode != MV_COROUTINE {
-        return Err(Error::Unsupported(
-            "vm: VALUES co-routine outside the statement's parse",
-        ));
     }
     with_main_code(p, |p| multi_values_coroutine(p, left, row))
 }
@@ -1389,7 +1384,9 @@ fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
             || !r.order_by.is_empty()
             || !r.ctes.is_empty()
         {
-            return Err(Error::Unsupported("vm: nested compound arm"));
+            // The parser flattens compounds: an arm has no compound, ORDER
+            // BY or WITH of its own (those are syntax errors).
+            return Err(super::internal_error("nested compound arm"));
         } else {
             OneSelect::Core(r)
         };
@@ -1909,7 +1906,8 @@ fn push_onto_sorter(
         let addr_sort_index = sort.addr_sort_index;
         let old_ki = match &p.v.get_op(addr_sort_index).p4 {
             P4::KeyInfo(k) => (**k).clone(),
-            _ => return Err(Error::Unsupported("vm: sorter without KeyInfo")),
+            // The sorter's OP_SorterOpen always carries its KeyInfo.
+            _ => return Err(super::internal_error("sorter without KeyInfo")),
         };
         p.v.get_op(addr_sort_index).p2 = n_key + n_data;
         let mut pki = old_ki.clone();
@@ -2170,7 +2168,7 @@ pub(super) fn select_inner_loop(
             let so = dest
                 .p_order_by
                 .clone()
-                .ok_or(Error::Unsupported("vm: queue without ORDER BY"))?;
+                .ok_or_else(|| super::internal_error("queue without ORDER BY"))?;
             let n_key = so.n_expr();
             let r1 = p.get_temp_reg();
             let r2 = p.get_temp_range(n_key + 2);
@@ -3030,7 +3028,7 @@ fn generate_output_subroutine(
             let so = dest
                 .p_order_by
                 .clone()
-                .ok_or(Error::Unsupported("vm: queue without ORDER BY"))?;
+                .ok_or_else(|| super::internal_error("queue without ORDER BY"))?;
             let n_key = so.n_expr();
             let i_parm = dest.i_sd_parm;
             let r1 = p.get_temp_reg();

@@ -751,7 +751,7 @@ fn default_int_token(text: &str) -> Option<alloc::string::String> {
     let t = text.trim_start_matches(|c: char| c == '(' || c == '+' || c.is_ascii_whitespace());
     let t = t.trim_end_matches(|c: char| c == ')' || c.is_ascii_whitespace());
     if t.len() > 2
-        && t[..2].eq_ignore_ascii_case("0x")
+        && t.as_bytes()[..2].eq_ignore_ascii_case(b"0x")
         && t[2..].bytes().all(|b| b.is_ascii_hexdigit() || b == b'_')
     {
         // A hex literal: kept (dequoted) only when it does not fit 64 bits.
@@ -976,7 +976,9 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
             super::trigger::TK_TRIGGER => {
                 return Ok(super::trigger::code_trigger_column(p, x, target));
             }
-            _ => return Err(Error::Unsupported("vm: expression form not ported")),
+            // C's `default:` is TK_CASE, coded above; every other operator
+            // has its own arm.
+            _ => return Err(super::internal_error("expression form not coded")),
         }
     }
 }
@@ -1409,7 +1411,9 @@ fn expr_vector_register<'e>(
         let r = sqlite3_expr_code_temp(p, e, p_reg_free)?;
         return Ok((r, alloc::borrow::Cow::Borrowed(e)));
     }
-    Err(Error::Unsupported("vm: vector operand"))
+    // A vector is TK_VECTOR or TK_SELECT here (a TK_REGISTER one is
+    // expanded by the caller; TK_ERROR never reaches code generation).
+    Err(super::internal_error("vector operand"))
 }
 
 /// `codeVectorCompare`: compare two vectors, result (1, 0 or NULL) in
@@ -1495,8 +1499,10 @@ fn expr_code_function(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
         // (sqlite3WindowCodeStep) of the rewritten query.
         return match e.y_win.as_deref() {
             Some(w) if w.reg_result != 0 => Ok(w.reg_result),
-            _ => Err(Error::Unsupported(
-                "vm: window function outside a rewritten query",
+            // sqlite3WindowRewrite gives every window function its result
+            // register before the query is coded.
+            _ => Err(super::internal_error(
+                "window function outside a rewritten query",
             )),
         };
     }
@@ -1647,8 +1653,28 @@ fn expr_code_inline_function(
             let r = sqlite3_expr_compare(Some(&farg.a[0].p_expr), Some(&farg.a[1].p_expr), -1);
             p.v.add_op2(OP_Integer, r, target);
         }
-        INLINEFUNC_expr_implies_expr | INLINEFUNC_implies_nonnull_row => {
-            return Err(Error::Unsupported("vm: internal test functions"));
+        // The SQLITE_TESTCTRL_INTERNAL_FUNCTIONS test functions (never
+        // registered on a graphitesql connection; ported for completeness).
+        INLINEFUNC_expr_implies_expr => {
+            let r = crate::vm::planner::where_::sqlite3_expr_implies_expr(
+                &farg.a[0].p_expr,
+                &farg.a[1].p_expr,
+                -1,
+            );
+            p.v.add_op2(OP_Integer, i32::from(r), target);
+        }
+        INLINEFUNC_implies_nonnull_row => {
+            let a1 = &farg.a[1].p_expr;
+            if a1.op == TK_COLUMN {
+                let r = super::from::sqlite3_expr_implies_non_null_row(
+                    Some(&farg.a[0].p_expr),
+                    a1.i_table,
+                    true,
+                );
+                p.v.add_op2(OP_Integer, i32::from(r), target);
+            } else {
+                p.v.add_op2(OP_Null, 0, target);
+            }
         }
         INLINEFUNC_affinity => {
             const AZ_AFF: [&str; 6] = ["blob", "text", "numeric", "integer", "real", "flexnum"];
@@ -1941,9 +1967,6 @@ pub fn sqlite3_code_rhs_of_in(
             });
         }
         if e.sub.done.get() || super::subquery::find_compatible_in_rhs_subrtn(p, e, sig.as_ref()) {
-            if !super::subquery::VM_HAS_OPEN_DUP {
-                return Err(Error::Unsupported("vm: reused IN subroutine (OP_OpenDup)"));
-            }
             addr_once = p.v.add_op0(OP_Once);
             if let Some(sel) = &e.x_select {
                 crate::vm::planner::where_::sqlite3_vdbe_explain(

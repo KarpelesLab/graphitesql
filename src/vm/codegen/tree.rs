@@ -588,10 +588,6 @@ pub const SF_Values: u32 = 0x0000200;
 /// `SF_MultiValue`.
 pub const SF_MultiValue: u32 = 0x0000400;
 
-fn unsupported(what: &'static str) -> Error {
-    Error::Unsupported(what)
-}
-
 /// Native-stack guard for the code generator's recursive walks over an
 /// expression tree (tree building, name resolution, expression codegen).
 /// SQLite bounds these recursions only by `SQLITE_MAX_EXPR_DEPTH`, which the
@@ -1367,7 +1363,8 @@ fn ast_in_list_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
         unreachable!("InList")
     };
     if candidate_affinity.is_some() {
-        return Err(unsupported("vm: router-folded IN (SELECT)"));
+        // Only the legacy executor's IN folding sets it.
+        return Err(super::internal_error("router-folded IN (SELECT)"));
     }
     let a = expr_from_ast(expr, vars)?;
     let y = ast_items_expr_list(list, vars)?;

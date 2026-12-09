@@ -17,10 +17,8 @@
 //! FROM-clause expansion (`selectExpander`: tables, views, subqueries, CTEs,
 //! `*`, NATURAL / USING) followed by `lookupName` over the name contexts,
 //! with the result-set aliases, ORDER BY / GROUP BY rules, trigger `new` /
-//! `old` and upsert `excluded` references. Shapes this port does not model
-//! (virtual tables and table-valued functions in a FROM clause, recursive
-//! CTEs) make the function return [`Error::Unsupported`], which undoes the
-//! statement and leaves it to the legacy engine.
+//! `old` and upsert `excluded` references, virtual tables (the columns
+//! their modules declare), table-valued functions and recursive CTEs.
 //!
 //! These functions are `SQLITE_FUNC_INTERNAL`: only the nested statements
 //! of `ALTER TABLE` (`codegen::alter`) can call them. They run against the
@@ -100,6 +98,9 @@ pub struct RenameDbs {
     schemas: Vec<Option<Rc<Schema>>>,
     names: Vec<String>,
     cat: core::cell::OnceCell<Rc<Catalog>>,
+    // -- virtual tables (field appended at the end) --
+    /// `SQLITE_TrustedSchema` (`PRAGMA trusted_schema`).
+    trusted_schema: bool,
 }
 
 impl RenameDbs {
@@ -110,12 +111,24 @@ impl RenameDbs {
             schemas,
             names,
             cat: core::cell::OnceCell::new(),
+            trusted_schema: false,
         }
+    }
+
+    /// These databases with `SQLITE_TrustedSchema` set to `on` (the
+    /// `unsafe use of virtual table` check of a schema object's FROM terms).
+    pub fn with_trusted_schema(mut self, on: bool) -> RenameDbs {
+        self.trusted_schema = on;
+        self
     }
 
     fn catalog(&self) -> Rc<Catalog> {
         self.cat
-            .get_or_init(|| Rc::new(build_catalog(&self.schemas, &self.names)))
+            .get_or_init(|| {
+                let mut c = build_catalog(&self.schemas, &self.names);
+                c.trusted_schema = self.trusted_schema;
+                Rc::new(c)
+            })
             .clone()
     }
 }
@@ -135,7 +148,9 @@ pub fn call(name: &str, args: &[Value], dbs: &RenameDbs, flags: RenameFlags) -> 
         RENAME_TEST => rename_table_test(&cat, flags, &arg),
         DROP_COLUMN => drop_column_func(&cat, flags, &arg),
         RENAME_QUOTEFIX => rename_quotefix_func(&cat, flags, &arg),
-        _ => Err(Error::Unsupported("vm: unknown ALTER function")),
+        // The router calls this only for the names of FUNCS, all handled
+        // above (FAIL before the match).
+        _ => Err(crate::vm::codegen::internal_error("unknown ALTER function")),
     }
 }
 
@@ -160,8 +175,11 @@ enum Kind {
     Table,
     /// A view (`TABTYP_VIEW`) and its parsed `CREATE VIEW`.
     View(Rc<Statement>),
-    /// A virtual table (`TABTYP_VTAB`): its columns are not known here.
-    Virtual,
+    /// A virtual table (`TABTYP_VTAB`). Its columns are those its module
+    /// declared when connected (`sqlite3VtabCallConnect`); `Some(err)` is
+    /// the error connecting it raises (`no such module: %s`, the
+    /// constructor's message).
+    Virtual(Option<String>),
 }
 
 /// One table or view of the schema (`Table`).
@@ -181,6 +199,11 @@ struct CatObj {
     rowid: bool,
     /// `iPKey`.
     ipk: Option<usize>,
+    // -- virtual tables (field appended at the end) --
+    /// `COLFLAG_HIDDEN` of each column (a virtual table's hidden columns).
+    hidden: Option<Rc<Vec<bool>>>,
+    /// `u.vtab.p->eVtabRisk` of a connected virtual table.
+    vtab_risk: u8,
 }
 
 /// The tables and views of every database, each with its schema table.
@@ -192,6 +215,9 @@ struct Catalog {
     indexes: Vec<(String, String, usize)>,
     /// `zDbSName` by `iDb`.
     names: Vec<String>,
+    // -- virtual tables (field appended at the end) --
+    /// `SQLITE_TrustedSchema`.
+    trusted_schema: bool,
 }
 
 impl Catalog {
@@ -312,11 +338,15 @@ fn build_catalog_db(cat: &mut Catalog, schema: &Schema, db: usize) {
         ),
         rowid: true,
         ipk: None,
+        hidden: None,
+        vtab_risk: 0,
     });
     for o in schema.objects() {
         let parsed = o.sql.as_deref().and_then(|sql| schema.parse_sql(sql).ok());
         match o.obj_type {
             ObjectType::Table => {
+                let mut hidden = None;
+                let mut vtab_risk = 0;
                 let (kind, cols, rowid, ipk) = match parsed.as_deref() {
                     Some(Statement::CreateTable(ct)) => (
                         Kind::Table,
@@ -324,7 +354,55 @@ fn build_catalog_db(cat: &mut Catalog, schema: &Schema, db: usize) {
                         !ct.without_rowid,
                         table_ipk(ct),
                     ),
-                    _ => (Kind::Virtual, Vec::new(), true, None),
+                    Some(Statement::CreateVirtualTable(cvt)) => {
+                        // sqlite3VtabCallConnect: the columns the module
+                        // declares.
+                        match crate::vm::codegen::vtab::sqlite3_vtab_connect_in(
+                            &o.name,
+                            &cvt.module,
+                            &cvt.args,
+                            db as i32,
+                            Some(schema),
+                        ) {
+                            Ok(Some(t)) => {
+                                vtab_risk = t.vtab.as_ref().map_or(0, |v| v.e_vtab_risk);
+                                hidden = Some(Rc::new(
+                                    t.a_col
+                                        .iter()
+                                        .map(|c| {
+                                            c.col_flags & crate::vm::schema::COLFLAG_HIDDEN != 0
+                                        })
+                                        .collect(),
+                                ));
+                                (
+                                    Kind::Virtual(None),
+                                    t.a_col.iter().map(|c| c.name.clone()).collect(),
+                                    t.tab_flags & crate::vm::schema::TF_NO_VISIBLE_ROWID == 0,
+                                    None,
+                                )
+                            }
+                            Ok(None) => (
+                                Kind::Virtual(Some(format!("no such module: {}", cvt.module))),
+                                Vec::new(),
+                                true,
+                                None,
+                            ),
+                            Err(e) => (
+                                Kind::Virtual(Some(crate::vm::codegen::vtab::constructor_error(
+                                    &o.name, e,
+                                ))),
+                                Vec::new(),
+                                true,
+                                None,
+                            ),
+                        }
+                    }
+                    _ => (
+                        Kind::Virtual(Some(format!("malformed database schema ({})", o.name))),
+                        Vec::new(),
+                        true,
+                        None,
+                    ),
                 };
                 cat.objs.push(CatObj {
                     name: o.name.clone(),
@@ -334,6 +412,8 @@ fn build_catalog_db(cat: &mut Catalog, schema: &Schema, db: usize) {
                     cols: Rc::new(cols),
                     rowid,
                     ipk,
+                    hidden,
+                    vtab_risk,
                 });
             }
             ObjectType::View => {
@@ -348,6 +428,8 @@ fn build_catalog_db(cat: &mut Catalog, schema: &Schema, db: usize) {
                         cols: Rc::new(Vec::new()),
                         rowid: false,
                         ipk: None,
+                        hidden: None,
+                        vtab_risk: 0,
                     });
                 }
             }
@@ -368,8 +450,6 @@ enum RErr {
     Msg(String),
     /// `SQLITE_CORRUPT_BKPT`.
     Corrupt,
-    /// A shape this port does not model.
-    Unsupported(&'static str),
 }
 
 type RResult<T> = core::result::Result<T, RErr>;
@@ -418,9 +498,18 @@ struct Item<'a> {
     jt_left: bool,
     /// `JT_RIGHT`.
     jt_right: bool,
+    // -- virtual tables (field appended at the end) --
+    /// `COLFLAG_HIDDEN` of each column of `pSTab`.
+    hidden: Option<Rc<Vec<bool>>>,
 }
 
 impl Item<'_> {
+    /// `IsHiddenColumn(&pSTab->aCol[j])`.
+    fn is_hidden(&self, j: usize) -> bool {
+        self.hidden
+            .as_ref()
+            .is_some_and(|h| h.get(j).copied().unwrap_or(false))
+    }
     fn col_index(&self, z: &str) -> Option<usize> {
         self.cols.iter().position(|c| c.eq_ignore_ascii_case(z))
     }
@@ -533,8 +622,27 @@ struct TrigTab {
 /// One WITH clause on the `pParse->pWith` stack.
 struct WithFrame<'a> {
     ctes: &'a [Cte],
-    busy: Vec<bool>,
+    /// `pCte->zCteErr` of each CTE: the error (a format with the CTE name
+    /// for `%s`) a reference to it raises while it is being expanded.
+    busy: Vec<Option<&'static str>>,
     outer: Option<usize>,
+}
+
+/// The trigger-step parts the trigger grammar (`trigger_cmd`) rejects: a
+/// schema text holding one (only writable_schema can store it) fails the
+/// rename parse as it fails SQLite's (`cannot use RETURNING in a trigger`,
+/// or the syntax error at the token the grammar stops at).
+fn trigger_step_shape<C, R>(ctes: &[C], returning: &[R], ordered: bool, verb: &str) -> RResult<()> {
+    if !ctes.is_empty() {
+        return msg(format!("near \"{verb}\": syntax error"));
+    }
+    if ordered {
+        return msg("syntax error".into());
+    }
+    if !returning.is_empty() {
+        return msg("cannot use RETURNING in a trigger".into());
+    }
+    Ok(())
 }
 
 /// The rename-mode `Parse` of one function call.
@@ -578,6 +686,14 @@ struct R<'a> {
     view_cols: BTreeMap<usize, Rc<Vec<String>>>,
     /// `bNoDQS` of `sqlite_rename_test`.
     no_dqs: bool,
+    // -- recursive CTEs (fields appended at the end) --
+    /// The FROM terms (by address) bound to a recursive CTE's own table
+    /// (`isRecursive`), with that table's columns.
+    rec_refs: Vec<(usize, Rc<Vec<String>>)>,
+    /// `(select address, number of arms)`: while expanding the
+    /// non-recursive part of a recursive CTE, only the leading arms of
+    /// that compound are prepared.
+    arm_cap: Option<(usize, usize)>,
 }
 
 fn is_rowid(z: &str) -> bool {
@@ -726,6 +842,8 @@ impl<'a> R<'a> {
             view_busy: Vec::new(),
             view_cols: BTreeMap::new(),
             no_dqs: false,
+            rec_refs: Vec::new(),
+            arm_cap: None,
         }
     }
 
@@ -805,7 +923,8 @@ impl<'a> R<'a> {
     /// An item reading catalog object `idx`.
     fn cat_item(&mut self, idx: usize, cols: Rc<Vec<String>>) -> Item<'a> {
         let o = &self.cat.objs[idx];
-        let rowid = o.rowid && matches!(o.kind, Kind::Table);
+        let rowid = o.rowid && !matches!(o.kind, Kind::View(_));
+        let hidden = o.hidden.clone();
         Item {
             name_key: None,
             alias: None,
@@ -820,6 +939,7 @@ impl<'a> R<'a> {
             natural: false,
             jt_left: false,
             jt_right: false,
+            hidden,
         }
     }
 
@@ -1303,10 +1423,42 @@ impl<'a> R<'a> {
 
     /// `sqlite3LocateTableItem` of a FROM term.
     fn locate(&mut self, t: &'a TableRef) -> RResult<Item<'a>> {
-        let idx = self.find_table(&t.name, t.schema.as_deref())?;
+        let idx = match self.find_table(&t.name, t.schema.as_deref()) {
+            Ok(i) => i,
+            Err(e) => {
+                // sqlite3LocateTable: the eponymous virtual table of a
+                // module of that name (`sqlite3VtabEponymousTableInit`).
+                return match crate::vm::codegen::vtab::sqlite3_vtab_eponymous_table(&t.name, None) {
+                    Ok(Some(tab)) => {
+                        // The modules' sqlite3_vtab_config: json_each /
+                        // json_tree, generate_series and completion are
+                        // SQLITE_VTAB_INNOCUOUS, fsdir SQLITE_VTAB_DIRECTONLY.
+                        let risk = match t.name.to_ascii_lowercase().as_str() {
+                            "json_each" | "json_tree" | "jsonb_each" | "jsonb_tree"
+                            | "generate_series" | "completion" => 0,
+                            "fsdir" => 2,
+                            _ => tab.vtab.as_ref().map_or(1, |v| v.e_vtab_risk),
+                        };
+                        self.vtab_risk_check(&tab.name, risk)?;
+                        Ok(self.eponymous_item(t, &tab))
+                    }
+                    Ok(None) => Err(e),
+                    Err(x) => msg(crate::vm::codegen::vtab::constructor_error(&t.name, x)),
+                };
+            }
+        };
+        if t.tvf_args.is_some() && !matches!(self.cat.objs[idx].kind, Kind::Virtual(_)) {
+            // cannotBeFunction
+            return msg(format!("'{}' is not a function", t.name));
+        }
         let cols = match self.cat.objs[idx].kind {
-            Kind::Virtual => return Err(RErr::Unsupported("vm: ALTER over a virtual table")),
+            Kind::Virtual(Some(ref e)) => return msg(e.clone()),
             Kind::View(_) => self.view_columns(idx)?,
+            Kind::Virtual(None) => {
+                let o = &self.cat.objs[idx];
+                self.vtab_risk_check(&o.name, o.vtab_risk)?;
+                o.cols.clone()
+            }
             Kind::Table => self.cat.objs[idx].cols.clone(),
         };
         let mut it = self.cat_item(idx, cols);
@@ -1324,11 +1476,44 @@ impl<'a> R<'a> {
         Ok(it)
     }
 
+    /// selectExpander's check of a virtual table read by a FROM term of a
+    /// schema object outside TEMP (`fromDDL`): `unsafe use of virtual
+    /// table` when its risk exceeds what `trusted_schema` allows.
+    fn vtab_risk_check(&self, name: &str, risk: u8) -> RResult<()> {
+        if self.home.is_some() && risk > u8::from(self.cat.trusted_schema) {
+            return msg(format!("unsafe use of virtual table \"{name}\""));
+        }
+        Ok(())
+    }
+
+    /// The FROM term of an eponymous virtual table.
+    fn eponymous_item(&mut self, t: &'a TableRef, tab: &crate::vm::schema::Table) -> Item<'a> {
+        use crate::vm::schema::{COLFLAG_HIDDEN, TF_NO_VISIBLE_ROWID};
+        Item {
+            name_key: Some(&t.name),
+            alias: t.alias.as_deref(),
+            tab_name: tab.name.clone(),
+            tab: TabId::Eph,
+            cursor: self.cursor(),
+            cols: Rc::new(tab.a_col.iter().map(|c| c.name.clone()).collect()),
+            rowid: tab.tab_flags & TF_NO_VISIBLE_ROWID == 0,
+            ipk: None,
+            sysmaster: false,
+            using: None,
+            natural: false,
+            jt_left: false,
+            jt_right: false,
+            hidden: Some(Rc::new(
+                tab.a_col
+                    .iter()
+                    .map(|c| c.col_flags & COLFLAG_HIDDEN != 0)
+                    .collect(),
+            )),
+        }
+    }
+
     /// One FROM term.
     fn src_term(&mut self, t: &'a TableRef, outer: Option<&Scope<'_, 'a>>) -> RResult<Item<'a>> {
-        if t.tvf_args.is_some() {
-            return Err(RErr::Unsupported("vm: ALTER over a table-valued function"));
-        }
         if let Some(sub) = &t.subquery {
             let names = self.prep_select(sub, outer)?;
             return Ok(Item {
@@ -1345,24 +1530,52 @@ impl<'a> R<'a> {
                 natural: false,
                 jt_left: false,
                 jt_right: false,
+                hidden: None,
+            });
+        }
+        if let Some(cols) = self
+            .rec_refs
+            .iter()
+            .find(|(k, _)| *k == key_of(t))
+            .map(|(_, c)| c.clone())
+        {
+            // A reference of a recursive term to its CTE (`isRecursive`).
+            return Ok(Item {
+                name_key: Some(&t.name),
+                alias: t.alias.as_deref(),
+                tab_name: t.name.clone(),
+                tab: TabId::Eph,
+                cursor: self.cursor(),
+                cols,
+                rowid: false,
+                ipk: None,
+                sysmaster: false,
+                using: None,
+                natural: false,
+                jt_left: false,
+                jt_right: false,
+                hidden: None,
             });
         }
         if t.schema.is_none()
             && let Some((f, i)) = self.search_with(&t.name)
         {
-            if self.withs[f].busy[i] {
-                return Err(RErr::Unsupported("vm: ALTER over a recursive CTE"));
+            if let Some(e) = self.withs[f].busy[i] {
+                return msg(e.replace("%s", &self.withs[f].ctes[i].name));
+            }
+            if t.tvf_args.is_some() {
+                // cannotBeFunction
+                return msg(format!("'{}' is not a function", t.name));
             }
             let ctes: &'a [Cte] = self.withs[f].ctes;
             let cte = &ctes[i];
-            self.withs[f].busy[i] = true;
             let (saved_with, saved_collect) = (self.cur_with, self.collect);
             self.cur_with = Some(f);
             self.collect = false;
-            let r = self.prep_select(&cte.select, outer);
+            let r = self.cte_body(f, i, cte, outer);
             self.cur_with = saved_with;
             self.collect = saved_collect;
-            self.withs[f].busy[i] = false;
+            self.withs[f].busy[i] = None;
             let names = r?;
             if let Some(IndexHint::IndexedBy(ix)) = &t.index_hint {
                 return msg(format!("no such index: \"{ix}\""));
@@ -1394,9 +1607,100 @@ impl<'a> R<'a> {
                 natural: false,
                 jt_left: false,
                 jt_right: false,
+                hidden: None,
             });
         }
         self.locate(t)
+    }
+
+    /// The expansion of the body of CTE `i` of WITH frame `f` for a
+    /// reference to it (`resolveFromTermToCte`), with the recursive-CTE
+    /// rules: the terms of the trailing `UNION [ALL]` arms that name the
+    /// CTE read its own table, whose columns come from the non-recursive
+    /// arms; any other reference to the CTE is an error (`zCteErr`).
+    fn cte_body(
+        &mut self,
+        f: usize,
+        i: usize,
+        cte: &'a Cte,
+        outer: Option<&Scope<'_, 'a>>,
+    ) -> RResult<Rc<Vec<String>>> {
+        let sel: &'a Select = &cte.select;
+        let mut arms: Vec<(&'a Select, Option<CompoundOp>)> = vec![(sel, None)];
+        arms.extend(sel.compound.iter().map(|(op, s)| (s, Some(*op))));
+        let n = arms.len();
+        let last_op = arms[n - 1].1;
+        let may_recursive = matches!(last_op, Some(CompoundOp::Union | CompoundOp::UnionAll));
+        // The recursive terms, right to left (`SF_Recursive`).
+        let mut rec: Vec<usize> = Vec::new();
+        let mut rec_lo = n;
+        if may_recursive {
+            let mut k = n - 1;
+            while k >= 1 && arms[k].1 == last_op {
+                let mut found = false;
+                if let Some(from) = &arms[k].0.from {
+                    let items =
+                        core::iter::once(&from.first).chain(from.joins.iter().map(|j| &j.table));
+                    for item in items {
+                        if item.subquery.is_none()
+                            && item.schema.is_none()
+                            && item.name.eq_ignore_ascii_case(&cte.name)
+                        {
+                            if found {
+                                return msg(format!(
+                                    "multiple references to recursive table: {}",
+                                    cte.name
+                                ));
+                            }
+                            found = true;
+                            rec.push(key_of(item));
+                        }
+                    }
+                }
+                if !found {
+                    break;
+                }
+                rec_lo = k;
+                k -= 1;
+            }
+        }
+        let recursive = rec_lo < n;
+        self.withs[f].busy[i] = Some("circular reference: %s");
+        let saved_cap = self.arm_cap;
+        if recursive {
+            self.arm_cap = Some((key_of(sel), rec_lo));
+        }
+        let r = self.prep_select(sel, outer);
+        self.arm_cap = saved_cap;
+        let names = r?;
+        if !may_recursive {
+            return Ok(names);
+        }
+        // sqlite3ColumnsFromExprList of the left-most arm (or of the CTE's
+        // column list): the columns of the recursive table.
+        let cols = if cte.columns.is_empty() {
+            names
+        } else if cte.columns.len() != names.len() {
+            return msg(format!(
+                "table {} has {} values for {} columns",
+                cte.name,
+                names.len(),
+                cte.columns.len()
+            ));
+        } else {
+            Rc::new(unique_names(cte.columns.iter().cloned()))
+        };
+        self.withs[f].busy[i] = Some(if recursive {
+            "multiple recursive references: %s"
+        } else {
+            "recursive reference in a subquery: %s"
+        });
+        let n_refs = self.rec_refs.len();
+        self.rec_refs
+            .extend(rec.into_iter().map(|k| (k, cols.clone())));
+        let r = self.prep_select(sel, outer);
+        self.rec_refs.truncate(n_refs);
+        r
     }
 
     /// The FROM clause of a query core, with `sqlite3ProcessJoin`'s checks.
@@ -1427,8 +1731,14 @@ impl<'a> R<'a> {
                 let using: Vec<String> = items[i]
                     .cols
                     .iter()
-                    .filter(|c| items[..i].iter().any(|l| l.col_index(c).is_some()))
-                    .cloned()
+                    .enumerate()
+                    .filter(|(j, c)| {
+                        !items[i].is_hidden(*j)
+                            && items[..i]
+                                .iter()
+                                .any(|l| l.col_index(c).is_some_and(|k| !l.is_hidden(k)))
+                    })
+                    .map(|(_, c)| c.clone())
                     .collect();
                 if !using.is_empty() {
                     items[i].using = Some(using);
@@ -1486,6 +1796,9 @@ impl<'a> R<'a> {
                             }
                         }
                         for (j, c) in it.cols.iter().enumerate() {
+                            if it.is_hidden(j) {
+                                continue;
+                            }
                             seen = true;
                             if i > 0 && zt.is_none() && it.in_using(c) {
                                 continue;
@@ -1560,7 +1873,7 @@ impl<'a> R<'a> {
         if !sel.ctes.is_empty() {
             self.withs.push(WithFrame {
                 ctes: &sel.ctes,
-                busy: vec![false; sel.ctes.len()],
+                busy: vec![None; sel.ctes.len()],
                 outer: self.cur_with,
             });
             self.cur_with = Some(self.withs.len() - 1);
@@ -1579,19 +1892,17 @@ impl<'a> R<'a> {
         let saved = self.cur_with;
         self.withs.push(WithFrame {
             ctes,
-            busy: vec![false; ctes.len()],
+            busy: vec![None; ctes.len()],
             outer: None,
         });
         let f = self.withs.len() - 1;
         self.cur_with = Some(f);
-        for (i, c) in ctes.iter().enumerate() {
-            self.withs[f].busy[i] = true;
-            let r = self.prep_select(&c.select, None);
-            self.withs[f].busy[i] = false;
-            if let Err(e @ RErr::Unsupported(_)) = r {
-                self.cur_with = saved;
-                return Err(e);
-            }
+        for c in ctes {
+            // No CTE is being expanded here: a reference of the body to its
+            // own CTE expands a copy of it (the recursive-CTE rules apply
+            // inside that copy).
+            // sqlite3SelectPrep's errors are not checked here.
+            let _ = self.prep_select(&c.select, None);
         }
         self.cur_with = saved;
         Ok(())
@@ -1604,6 +1915,16 @@ impl<'a> R<'a> {
     ) -> RResult<Rc<Vec<String>>> {
         let mut arms: Vec<(&'a Select, Option<CompoundOp>)> = vec![(sel, None)];
         arms.extend(sel.compound.iter().map(|(op, s)| (s, Some(*op))));
+        // The non-recursive part of a recursive CTE: its leading arms only,
+        // without the compound's ORDER BY / LIMIT.
+        let capped = match self.arm_cap {
+            Some((k, m)) if k == key_of(sel) => {
+                self.arm_cap = None;
+                arms.truncate(m);
+                true
+            }
+            _ => false,
+        };
         let n = arms.len();
         // Expansion, right to left.
         let mut cores: Vec<(Vec<Item<'a>>, Vec<RCol<'a>>)> = Vec::with_capacity(n);
@@ -1623,7 +1944,7 @@ impl<'a> R<'a> {
         for k in (0..n).rev() {
             let arm = arms[k].0;
             let (items, elist) = (&cores[k].0, &cores[k].1);
-            if k == n - 1 {
+            if k == n - 1 && !capped {
                 let empty = Scope::new(&[], None);
                 for e in sel.limit.iter().chain(sel.offset.iter()) {
                     self.expr(e, &empty)?;
@@ -1649,11 +1970,17 @@ impl<'a> R<'a> {
                         self.expr(on, &sc2)?;
                     }
                 }
+                // The table-valued function arguments.
+                for t in core::iter::once(&from.first).chain(from.joins.iter().map(|j| &j.table)) {
+                    for e in t.tvf_args.iter().flatten() {
+                        self.expr(e, &sc2)?;
+                    }
+                }
             }
             for (_, w) in &arm.window_defs {
                 self.window(w, &sc2)?;
             }
-            if n == 1 && !sel.order_by.is_empty() {
+            if n == 1 && !capped && !sel.order_by.is_empty() {
                 self.order_group(&sel.order_by, elist, &sc2, true)?;
             }
             if !arm.group_by.is_empty() {
@@ -1671,7 +1998,7 @@ impl<'a> R<'a> {
                 });
             }
         }
-        if n > 1 && !sel.order_by.is_empty() {
+        if n > 1 && !capped && !sel.order_by.is_empty() {
             self.compound_order_by(sel, &cores)?;
         }
         Ok(Rc::new(self.names_of(&cores[0].1)))
@@ -1849,7 +2176,7 @@ impl<'a> R<'a> {
                 let r = self.expr(e, &sc);
                 self.collect = saved;
                 match r {
-                    Err(x @ (RErr::Unsupported(_) | RErr::Corrupt)) => return Err(x),
+                    Err(x @ RErr::Corrupt) => return Err(x),
                     Err(RErr::Msg(_)) => continue,
                     Ok(()) => {}
                 }
@@ -1862,7 +2189,7 @@ impl<'a> R<'a> {
                     _ => false,
                 });
                 if matched {
-                    if let Err(x @ (RErr::Unsupported(_) | RErr::Corrupt)) = self.expr(e, &sc) {
+                    if let Err(x @ RErr::Corrupt) = self.expr(e, &sc) {
                         return Err(x);
                     }
                     done[i] = true;
@@ -1902,6 +2229,7 @@ impl<'a> R<'a> {
             natural: false,
             jt_left: false,
             jt_right: false,
+            hidden: None,
         }
     }
 
@@ -2010,7 +2338,7 @@ impl<'a> R<'a> {
         let idx = self.find_table(&ci.table, None)?;
         match self.cat.objs[idx].kind {
             Kind::View(_) => return msg("views may not be indexed".into()),
-            Kind::Virtual => return msg("virtual tables may not be indexed".into()),
+            Kind::Virtual(_) => return msg("virtual tables may not be indexed".into()),
             Kind::Table => {}
         }
         let o = &self.cat.objs[idx];
@@ -2041,7 +2369,7 @@ impl<'a> R<'a> {
     fn begin_trigger(&mut self, tr: &'a CreateTrigger) -> RResult<()> {
         let idx = self.find_table(&tr.table, None)?;
         let o = &self.cat.objs[idx];
-        if matches!(o.kind, Kind::Virtual) {
+        if matches!(o.kind, Kind::Virtual(_)) {
             return msg("cannot create triggers on virtual tables".into());
         }
         if o.name.len() >= 7 && o.name[..7].eq_ignore_ascii_case("sqlite_") {
@@ -2075,8 +2403,13 @@ impl<'a> R<'a> {
     ) -> RResult<Item<'a>> {
         let idx = self.find_table(name, schema)?;
         let cols = match self.cat.objs[idx].kind {
-            Kind::Virtual => return Err(RErr::Unsupported("vm: ALTER over a virtual table")),
+            Kind::Virtual(Some(ref e)) => return msg(e.clone()),
             Kind::View(_) => self.view_columns(idx)?,
+            Kind::Virtual(None) => {
+                let o = &self.cat.objs[idx];
+                self.vtab_risk_check(&o.name, o.vtab_risk)?;
+                o.cols.clone()
+            }
             Kind::Table => self.cat.objs[idx].cols.clone(),
         };
         let mut it = self.cat_item(idx, cols);
@@ -2089,9 +2422,11 @@ impl<'a> R<'a> {
     fn resolve_trigger(&mut self, tr: &'a CreateTrigger) -> RResult<()> {
         let idx = self.find_table(&tr.table, None)?;
         let (cols, rowid) = match self.cat.objs[idx].kind {
-            Kind::Virtual => return Err(RErr::Unsupported("vm: ALTER over a virtual table")),
+            Kind::Virtual(Some(ref e)) => return msg(e.clone()),
             Kind::View(_) => (self.view_columns(idx)?, false),
-            Kind::Table => (self.cat.objs[idx].cols.clone(), self.cat.objs[idx].rowid),
+            Kind::Table | Kind::Virtual(None) => {
+                (self.cat.objs[idx].cols.clone(), self.cat.objs[idx].rowid)
+            }
         };
         self.trigger = Some(TrigTab {
             tab: TabId::Cat(idx),
@@ -2113,9 +2448,7 @@ impl<'a> R<'a> {
                     self.prep_select(s, Some(&empty))?;
                 }
                 Statement::Insert(ins) => {
-                    if !ins.ctes.is_empty() || !ins.returning.is_empty() {
-                        return Err(RErr::Unsupported("vm: ALTER over a trigger step shape"));
-                    }
+                    trigger_step_shape(&ins.ctes, &ins.returning, false, "insert")?;
                     match &ins.source {
                         ast::InsertSource::Select(s) => {
                             self.prep_select(s, Some(&empty))?;
@@ -2154,13 +2487,8 @@ impl<'a> R<'a> {
                     }
                 }
                 Statement::Update(up) => {
-                    if !up.ctes.is_empty()
-                        || !up.order_by.is_empty()
-                        || up.limit.is_some()
-                        || !up.returning.is_empty()
-                    {
-                        return Err(RErr::Unsupported("vm: ALTER over a trigger step shape"));
-                    }
+                    let ordered = !up.order_by.is_empty() || up.limit.is_some();
+                    trigger_step_shape(&up.ctes, &up.returning, ordered, "update")?;
                     let mut items = self.expand_from(up.from.as_ref(), None)?;
                     items.push(self.step_target(
                         &up.table,
@@ -2190,15 +2518,19 @@ impl<'a> R<'a> {
                     if let Some(w) = &up.where_clause {
                         self.expr(w, &sc)?;
                     }
+                    if let Some(f) = &up.from {
+                        let terms =
+                            core::iter::once(&f.first).chain(f.joins.iter().map(|j| &j.table));
+                        for t in terms {
+                            for e in t.tvf_args.iter().flatten() {
+                                self.expr(e, &sc)?;
+                            }
+                        }
+                    }
                 }
                 Statement::Delete(d) => {
-                    if !d.ctes.is_empty()
-                        || !d.order_by.is_empty()
-                        || d.limit.is_some()
-                        || !d.returning.is_empty()
-                    {
-                        return Err(RErr::Unsupported("vm: ALTER over a trigger step shape"));
-                    }
+                    let ordered = !d.order_by.is_empty() || d.limit.is_some();
+                    trigger_step_shape(&d.ctes, &d.returning, ordered, "delete")?;
                     let items =
                         [self.step_target(&d.table, d.schema.as_deref(), d.alias.as_deref())?];
                     let sc = Scope::new(&items, None);
@@ -2206,7 +2538,10 @@ impl<'a> R<'a> {
                         self.expr(w, &sc)?;
                     }
                 }
-                _ => return Err(RErr::Unsupported("vm: ALTER over a trigger step shape")),
+                // The trigger grammar (`trigger_cmd`) has no other step; a
+                // schema text holding one (written with writable_schema)
+                // fails SQLite's parse with a syntax error.
+                _ => return msg("syntax error".into()),
             }
         }
         Ok(())
@@ -2317,17 +2652,33 @@ fn corrupt() -> Error {
     Error::Corrupt("malformed database schema (ALTER TABLE)".into())
 }
 
-fn unsupported(e: &RErr) -> Option<Error> {
-    match e {
-        RErr::Unsupported(m) => Some(Error::Unsupported(m)),
-        _ => None,
-    }
-}
-
 /// `renameParseSql`: the parse of `sql` and its token list.
-fn rename_parse(sql: &str) -> RResult<(Statement, Vec<RenameToken>)> {
+///
+/// `temp`: the object is TEMP's (`db->init.iDb==1`), whose trigger may name
+/// a table of any database (`sqlite3FixSrcList` checks nothing for TEMP).
+/// Its stored text says `CREATE TRIGGER`; it is parsed as the `CREATE TEMP
+/// TRIGGER` it was, with the token offsets mapped back to the stored text.
+fn rename_parse(sql: &str, temp: bool) -> RResult<(Statement, Vec<RenameToken>)> {
     if sql.len() < 7 || !sql.as_bytes()[..7].eq_ignore_ascii_case(b"CREATE ") {
         return Err(RErr::Corrupt);
+    }
+    const TEMP: &str = "TEMP ";
+    let is_trigger = sql.len() > 14 && sql.as_bytes()[7..14].eq_ignore_ascii_case(b"TRIGGER");
+    if temp && is_trigger {
+        let patched = format!("{}{TEMP}{}", &sql[..7], &sql[7..]);
+        return match parse_rename(&patched) {
+            Ok((stmt, mut toks)) => {
+                let n = TEMP.len() as u32;
+                for t in &mut toks {
+                    if t.start >= 7 + n {
+                        t.start -= n;
+                        t.end -= n;
+                    }
+                }
+                Ok((stmt, toks))
+            }
+            Err(e) => Err(RErr::Msg(error_text(&e))),
+        };
     }
     match parse_rename(sql) {
         Ok(x) => Ok(x),
@@ -2417,14 +2768,15 @@ fn rename_column_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Val
     let Some(tidx) = cat.find(&z_table, Some(i_db)) else {
         return Ok(Value::Null);
     };
-    if matches!(cat.objs[tidx].kind, Kind::Virtual) || i_col as usize >= cat.objs[tidx].cols.len() {
+    if matches!(cat.objs[tidx].kind, Kind::Virtual(_))
+        || i_col as usize >= cat.objs[tidx].cols.len()
+    {
         return Ok(Value::Null);
     }
     let z_old = cat.objs[tidx].cols[i_col as usize].clone();
     let b_quote = int(&arg(7)) != 0;
     let fail = |e: RErr| -> Result<Value> {
         match e {
-            RErr::Unsupported(m) => Err(Error::Unsupported(m)),
             RErr::Corrupt => Err(corrupt()),
             RErr::Msg(m) => {
                 if flags.writable_schema {
@@ -2435,7 +2787,7 @@ fn rename_column_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Val
             }
         }
     };
-    let (stmt, tokens) = match rename_parse(&z_sql) {
+    let (stmt, tokens) = match rename_parse(&z_sql, obj_db == 1) {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
@@ -2569,7 +2921,6 @@ fn rename_table_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Valu
     let legacy = flags.legacy_alter;
     let fail = |e: RErr| -> Result<Value> {
         match e {
-            RErr::Unsupported(m) => Err(Error::Unsupported(m)),
             RErr::Corrupt => Err(corrupt()),
             RErr::Msg(m) => {
                 if flags.writable_schema {
@@ -2580,7 +2931,7 @@ fn rename_table_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Valu
             }
         }
     };
-    let (stmt, tokens) = match rename_parse(&z_input) {
+    let (stmt, tokens) = match rename_parse(&z_input, obj_db == 1) {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
@@ -2675,13 +3026,12 @@ fn rename_quotefix_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<V
     };
     let fail = |e: RErr| -> Result<Value> {
         match e {
-            RErr::Unsupported(m) => Err(Error::Unsupported(m)),
             RErr::Msg(_) if flags.writable_schema => Ok(arg(1)),
             RErr::Msg(m) => Err(Error::Error(m)),
             RErr::Corrupt => Err(corrupt()),
         }
     };
-    let (stmt, tokens) = match rename_parse(&z_input) {
+    let (stmt, tokens) = match rename_parse(&z_input, obj_db == 1) {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
@@ -2721,7 +3071,7 @@ fn rename_table_test(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Valu
     let legacy = flags.legacy_alter;
     let z_when = text(&arg(5));
     let no_dqs = int(&arg(6)) != 0;
-    let parsed = rename_parse(&z_input);
+    let parsed = rename_parse(&z_input, obj_db == 1);
     let tokens: Vec<RenameToken> = match &parsed {
         Ok((_, t)) => t.clone(),
         Err(_) => Vec::new(),
@@ -2751,21 +3101,16 @@ fn rename_table_test(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Valu
     };
     match res {
         Ok(()) => Ok(result),
-        Err(e) => {
-            if let Some(u) = unsupported(&e) {
-                return Err(u);
+        Err(e) => match (&z_when, flags.writable_schema) {
+            (Some(w), false) => {
+                let m = match e {
+                    RErr::Msg(m) => m,
+                    _ => String::new(),
+                };
+                Err(parse_error(w, &arg(2), &arg(3), &m))
             }
-            match (&z_when, flags.writable_schema) {
-                (Some(w), false) => {
-                    let m = match e {
-                        RErr::Msg(m) => m,
-                        _ => String::new(),
-                    };
-                    Err(parse_error(w, &arg(2), &arg(3), &m))
-                }
-                _ => Ok(Value::Null),
-            }
-        }
+            _ => Ok(Value::Null),
+        },
     }
 }
 
@@ -2775,10 +3120,9 @@ fn drop_column_func(_cat: &Catalog, _flags: RenameFlags, arg: Arg) -> Result<Val
         return Err(corrupt());
     };
     let i_col = int(&arg(2));
-    let (stmt, tokens) = match rename_parse(&z_sql) {
+    let (stmt, tokens) = match rename_parse(&z_sql, false) {
         Ok(x) => x,
         Err(RErr::Msg(m)) => return Err(Error::Error(m)),
-        Err(RErr::Unsupported(m)) => return Err(Error::Unsupported(m)),
         Err(RErr::Corrupt) => return Err(corrupt()),
     };
     let Statement::CreateTable(ct) = &stmt else {

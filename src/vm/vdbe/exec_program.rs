@@ -86,6 +86,12 @@ impl ProgramState {
     pub fn depth(&self) -> usize {
         self.frames.len()
     }
+
+    /// The registers of the main program while a sub-program runs (the
+    /// `aMem` of the outermost `VdbeFrame`), `None` in the main program.
+    pub(super) fn root_mem(&mut self) -> Option<&mut Vec<Mem>> {
+        self.frames.first_mut().map(|f| &mut f.a_mem)
+    }
 }
 
 impl<'v> VdbeExec<'v> {

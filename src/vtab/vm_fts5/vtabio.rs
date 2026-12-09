@@ -15,7 +15,7 @@ use super::io::Fts5Io;
 use crate::btree::{IndexCursor, TableCursor};
 use crate::error::{Error, Result};
 use crate::format::header::TextEncoding;
-use crate::format::record::{decode_record, encode_record};
+use crate::format::record::decode_record;
 use crate::pager::{PageSource, WritePager};
 use crate::value::{Collation, Text, Value};
 use crate::vm::codegen::vtab::VtabCtx;
@@ -341,6 +341,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
 
     fn idx_insert(&mut self, segid: i32, term: &[u8], pgno: i64) -> Result<()> {
         let root = Self::need(self.roots()?.idx)?;
+        let enc = self.enc();
         let s = i64::from(segid);
         let exists = !self
             .idx_records(
@@ -358,21 +359,25 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
                 1555,
             ));
         }
-        let rec = encode_record(&[
-            Value::Integer(s),
-            Value::Blob(term.to_vec()),
-            Value::Integer(pgno),
-        ]);
+        let rec = sh::encode_record_in(
+            &[
+                Value::Integer(s),
+                Value::Blob(term.to_vec()),
+                Value::Integer(pgno),
+            ],
+            enc,
+        );
         let wp = self.wp()?;
         crate::btree::insert_index(wp, root, &rec, &BIN2, &ASC2)
     }
 
     fn idx_delete_segment(&mut self, segid: i32) -> Result<()> {
         let root = Self::need(self.roots()?.idx)?;
+        let enc = self.enc();
         let rows = self.idx_seg_rows(root, segid)?;
         let wp = self.wp()?;
         for v in rows {
-            crate::btree::delete_index(wp, root, &encode_record(&v), &BIN2, &ASC2)?;
+            crate::btree::delete_index(wp, root, &sh::encode_record_in(&v, enc), &BIN2, &ASC2)?;
         }
         Ok(())
     }
@@ -405,11 +410,12 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
 
     fn idx_delete_page(&mut self, segid: i32, pgno_half: i64) -> Result<()> {
         let root = Self::need(self.roots()?.idx)?;
+        let enc = self.enc();
         let rows = self.idx_seg_rows(root, segid)?;
         let wp = self.wp()?;
         for v in rows {
             if int_of(v.get(2)) / 2 == pgno_half {
-                crate::btree::delete_index(wp, root, &encode_record(&v), &BIN2, &ASC2)?;
+                crate::btree::delete_index(wp, root, &sh::encode_record_in(&v, enc), &BIN2, &ASC2)?;
             }
         }
         Ok(())
@@ -417,6 +423,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
 
     fn idx_key_update(&mut self, term: &[u8], segid: i32, pgno_half: i64) -> Result<()> {
         let root = Self::need(self.roots()?.idx)?;
+        let enc = self.enc();
         let rows = self.idx_seg_rows(root, segid)?;
         let hits: Vec<Vec<Value>> = rows
             .iter()
@@ -441,25 +448,32 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
         }
         let wp = self.wp()?;
         for v in hits {
-            crate::btree::delete_index(wp, root, &encode_record(&v), &BIN2, &ASC2)?;
+            crate::btree::delete_index(wp, root, &sh::encode_record_in(&v, enc), &BIN2, &ASC2)?;
             let mut nv = v.clone();
             nv[1] = Value::Blob(term.to_vec());
-            crate::btree::insert_index(wp, root, &encode_record(&nv), &BIN2, &ASC2)?;
+            crate::btree::insert_index(wp, root, &sh::encode_record_in(&nv, enc), &BIN2, &ASC2)?;
         }
         Ok(())
     }
 
     fn idx_clear_dlidx(&mut self, segid: i32, pgno_half: i64) -> Result<()> {
         let root = Self::need(self.roots()?.idx)?;
+        let enc = self.enc();
         let rows = self.idx_seg_rows(root, segid)?;
         let wp = self.wp()?;
         for v in rows {
             let p = int_of(v.get(2));
             if p / 2 == pgno_half && p & 1 != 0 {
-                crate::btree::delete_index(wp, root, &encode_record(&v), &BIN2, &ASC2)?;
+                crate::btree::delete_index(wp, root, &sh::encode_record_in(&v, enc), &BIN2, &ASC2)?;
                 let mut nv = v.clone();
                 nv[2] = Value::Integer(p & !1);
-                crate::btree::insert_index(wp, root, &encode_record(&nv), &BIN2, &ASC2)?;
+                crate::btree::insert_index(
+                    wp,
+                    root,
+                    &sh::encode_record_in(&nv, enc),
+                    &BIN2,
+                    &ASC2,
+                )?;
             }
         }
         Ok(())
@@ -483,6 +497,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
 
     fn config_write(&mut self, key: &str, v: &Value) -> Result<()> {
         let root = Self::need(self.roots()?.config)?;
+        let enc = self.enc();
         let k = text(key.as_bytes());
         let old = self.idx_records(
             root,
@@ -491,9 +506,9 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
         )?;
         let wp = self.wp()?;
         for r in old {
-            crate::btree::delete_index(wp, root, &encode_record(&r), &BIN2, &ASC2)?;
+            crate::btree::delete_index(wp, root, &sh::encode_record_in(&r, enc), &BIN2, &ASC2)?;
         }
-        let rec = encode_record(&[k, v.clone()]);
+        let rec = sh::encode_record_in(&[k, v.clone()], enc);
         crate::btree::insert_index(wp, root, &rec, &BIN2, &ASC2)
     }
 

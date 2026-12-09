@@ -19,7 +19,7 @@ use super::expr::*;
 use super::insert::sqlite3_open_table_and_indices;
 use super::resolve::{NC_IdxExpr, NC_PartIdx, NameContext, sqlite3_resolve_expr_names};
 use super::tree::*;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::sql::ast;
 use crate::vm::opcodes::*;
 use crate::vm::planner::*;
@@ -77,10 +77,9 @@ pub fn sqlite3_expr_code_load_index_column(
 ) -> Result<()> {
     let i_tab_col = idx.ai_column[i_idx_col];
     if i_tab_col == XN_EXPR {
+        // The schema gives every XN_EXPR column its expression.
         let Some(Some(ae)) = idx.a_col_expr.get(i_idx_col) else {
-            return Err(Error::Unsupported(
-                "vm: expression index without expression",
-            ));
+            return Err(super::internal_error("expression index without expression"));
         };
         // pParse->iSelfTab = iTabCur + 1; sqlite3ExprCodeCopy(); iSelfTab = 0
         let e = index_self_expr(p, tab, ae, i_tab_cur, NC_IdxExpr)?;
@@ -106,7 +105,8 @@ pub fn sqlite3_generate_index_key(
     reg_prior: i32,
 ) -> Result<i32> {
     if idx.p_part_idx_where.is_some() {
-        return Err(Error::Unsupported("vm: partial index key without a label"));
+        // Callers pass a label for every partial index.
+        return Err(super::internal_error("partial index key without a label"));
     }
     sqlite3_generate_index_key_part(
         p,
@@ -362,8 +362,9 @@ fn check_delete_table(tab: &Table) -> Result<()> {
 /// `sqlite3DeleteFrom`.
 pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     if !s.order_by.is_empty() || s.limit.is_some() || s.offset.is_some() {
-        // A syntax error in the oracle (no SQLITE_ENABLE_UPDATE_DELETE_LIMIT).
-        return Err(Error::Unsupported("vm: DELETE ... ORDER BY/LIMIT"));
+        // A syntax error (no SQLITE_ENABLE_UPDATE_DELETE_LIMIT): the parser
+        // rejects it, in a trigger body too.
+        return Err(super::internal_error("DELETE … ORDER BY/LIMIT"));
     }
     // The parse actions (VALUES co-routines are coded into the statement's
     // program as the parser meets them).
@@ -393,7 +394,7 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     )?;
     let mut src = if let Some(v) = vsrc {
         if !s.returning.is_empty() {
-            return Err(Error::Unsupported("vm: RETURNING on a virtual table"));
+            super::vtab::returning_on_vtab_error(p, &v, "DELETE")?;
         }
         v
     } else if p_where.is_none() && s.returning.is_empty() {
@@ -683,6 +684,8 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         p.v.goto(addr_loop);
         p.v.jump_here(addr_loop);
     }
+    // The AUTOINCREMENT counters a trigger program updated.
+    super::autoinc::autoincrement_end_toplevel(p);
     if let Some(ctx) = saved_ctx {
         super::auth::sqlite3_auth_context_pop(p, ctx);
     }

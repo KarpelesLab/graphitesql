@@ -1384,7 +1384,8 @@ impl Builder<'_> {
                 .iter()
                 .find(|ix| ix.name.eq_ignore_ascii_case(z))
                 .cloned()
-                .ok_or(Error::Unsupported("vm: INDEXED BY an unknown index"))?;
+                // sqlite3IndexedByLookup raised "no such index" already.
+                .ok_or_else(|| crate::vm::codegen::internal_error("INDEXED BY an unknown index"))?;
             probes.push(ix);
         } else if !tab.has_rowid() {
             // A WITHOUT ROWID table: its PRIMARY KEY index is the table.
@@ -3304,7 +3305,12 @@ pub fn where_add_indexed_expr(
                     let aff = sqlite3_expr_affinity(&e);
                     (e, aff)
                 }
-                None => return Err(Error::Unsupported("vm: unresolved index expression")),
+                // load_index_exprs resolved every index of the FROM terms.
+                None => {
+                    return Err(crate::vm::codegen::internal_error(
+                        "unresolved index expression",
+                    ));
+                }
             }
         } else if j >= 0 && tab.a_col[j as usize].col_flags & COLFLAG_VIRTUAL != 0 {
             let col_aff = tab.a_col[j as usize].affinity;
@@ -3487,7 +3493,10 @@ impl Builder<'_> {
         ix: &Index,
     ) -> Result<bool> {
         let Some(part) = index_exprs(self.p, ix).and_then(|x| x.p_part_idx_where.clone()) else {
-            return Err(Error::Unsupported("vm: unresolved partial index WHERE"));
+            // Called for partial indexes, resolved by load_index_exprs.
+            return Err(crate::vm::codegen::internal_error(
+                "unresolved partial index WHERE",
+            ));
         };
         Ok(where_usable_partial_index(
             item.i_cursor,

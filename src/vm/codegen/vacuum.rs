@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 use crate::sql::ast;
 use crate::vm::opcodes::*;
 use alloc::format;
+use alloc::vec::Vec;
 
 /// `sqlite3FindDb` for the databases the VM knows (`main`, `temp`).
 pub fn sqlite3_find_db(z_name: &str) -> Option<i32> {
@@ -36,18 +37,23 @@ pub fn sqlite3_vacuum(p: &mut Parse, nm: Option<&str>, into: Option<&ast::Expr>)
     }
     if i_db != 1 || into.is_some() {
         if i_db == 1 {
-            // sqlite3OpenTempDatabase
+            // sqlite3OpenTempDatabase. The connection's OP_Vacuum request
+            // handler rebuilds main for iDb 1 (it swaps in attached
+            // databases only): declined until it handles TEMP.
             return Err(Error::Unsupported("vm: VACUUM temp INTO"));
         }
         let mut i_into_reg = 0;
         if let Some(e) = into {
-            // sqlite3ResolveSelfReference + sqlite3ExprCode of the target,
-            // for a literal (other targets stay on the legacy engine: their
-            // resolution in the NC_IsDDL context is not ported).
-            if !matches!(e, ast::Expr::Literal(_)) {
-                return Err(Error::Unsupported("vm: VACUUM INTO target shape"));
-            }
-            let x = super::tree::expr_from_ast(e, &mut p.vars)?;
+            // sqlite3ResolveSelfReference(pParse, 0, 0, pInto, 0): no
+            // table, NC_IsDDL.
+            use super::resolve::{NC_IsDDL, NameContext, sqlite3_resolve_expr_names};
+            let mut x = super::tree::expr_from_ast(e, &mut p.vars)?;
+            let mut src = super::tree::SrcList { a: Vec::new() };
+            let mut nc = NameContext {
+                p_src_list: Some(&mut src),
+                nc_flags: NC_IsDDL,
+            };
+            sqlite3_resolve_expr_names(p, &mut nc, &mut x)?;
             p.n_mem += 1;
             i_into_reg = p.n_mem;
             super::expr::sqlite3_expr_code(p, &x, i_into_reg)?;

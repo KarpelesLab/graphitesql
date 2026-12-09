@@ -45,10 +45,16 @@ pub fn auto_inc_begin(p: &mut Parse, tab: &Rc<Table>) -> Result<i32> {
     if let Some(info) = p.ins.a_ainc.iter().find(|a| Rc::ptr_eq(&a.p_tab, tab)) {
         return Ok(info.reg_ctr);
     }
-    p.n_mem += 1; // the table name
-    p.n_mem += 1;
-    let reg_ctr = p.n_mem;
-    p.n_mem += 2; // rowid in sqlite_sequence + original max value
+    // The registers belong to the top-level program (`pToplevel->nMem`).
+    let n_mem = if p.trig.is_sub {
+        &mut p.trig.top_n_mem
+    } else {
+        &mut p.n_mem
+    };
+    *n_mem += 1; // the table name
+    *n_mem += 1;
+    let reg_ctr = *n_mem;
+    *n_mem += 2; // rowid in sqlite_sequence + original max value
     // New entries go to the head of the C list (`pInfo->pNext = pAinc`).
     p.ins.a_ainc.insert(
         0,
@@ -100,6 +106,15 @@ pub fn sqlite3_autoincrement_begin(p: &mut Parse) {
 pub fn auto_inc_step(p: &mut Parse, mem_id: i32, reg_rowid: i32) {
     if mem_id > 0 {
         p.v.add_op2(OP_MemMax, mem_id, reg_rowid);
+    }
+}
+
+/// The `if( pParse->nested==0 && pParse->pTriggerTab==0 )
+/// sqlite3AutoincrementEnd(pParse)` of the INSERT, UPDATE and DELETE
+/// compilers: only the top-level statement writes the counters back.
+pub fn autoincrement_end_toplevel(p: &mut Parse) {
+    if p.nested == 0 && p.trig.p_trigger_tab.is_none() {
+        sqlite3_autoincrement_end(p);
     }
 }
 

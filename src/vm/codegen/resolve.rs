@@ -189,6 +189,10 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
         };
         if let Some(src) = src {
             for idx in 0..src.a.len() {
+                // The earlier match, for a FULL JOIN's coalesce().
+                let prev = p_match
+                    .and_then(|m| src.a.get(m))
+                    .map(|m| (m.i_cursor, m.p_tab.clone()));
                 let item = &mut src.a[idx];
                 let Some(tab) = item.p_tab.clone() else {
                     continue;
@@ -219,8 +223,14 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
                                 } else if jointype & JT_LEFT == 0 {
                                     cnt = 0;
                                     fj_match = None;
-                                } else {
-                                    return Err(Error::Unsupported("vm: FULL JOIN USING column"));
+                                } else if let Some((i_cursor, p_tab)) = &prev {
+                                    // A FULL JOIN: a coalesce() of the matches.
+                                    let m = SrcItem {
+                                        i_cursor: *i_cursor,
+                                        p_tab: p_tab.clone(),
+                                        ..SrcItem::default()
+                                    };
+                                    extend_fj_match(&mut fj_match, &m, e.i_column);
                                 }
                             }
                             cnt += 1;
@@ -800,16 +810,9 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
             if def.func_flags & (SQLITE_FUNC_CONSTANT | SQLITE_FUNC_SLOCHNG) != 0 {
                 e.flags |= EP_ConstFunc;
             }
-            if def.func_flags & SQLITE_FUNC_CONSTANT == 0
-                && nc.nc_flags & (NC_IdxExpr | NC_PartIdx | NC_GenCol) != 0
-                && sqlite3_find_function(&z_id, -2).is_none()
-            {
-                // An application-defined function: whether it was
-                // registered deterministic is the legacy engine's to know.
-                return Err(Error::Unsupported(
-                    "vm: functions in index / generated expressions",
-                ));
-            }
+            // An application-defined function is registered without
+            // SQLITE_DETERMINISTIC (graphitesql's registration API has no
+            // such flag): non-deterministic, as in SQLite.
             if def.func_flags & SQLITE_FUNC_CONSTANT == 0 {
                 // Curiously, they can be used in a CHECK constraint.
                 if nc.nc_flags & (NC_IdxExpr | NC_PartIdx | NC_GenCol) != 0 {
@@ -1153,7 +1156,9 @@ fn resolve_expr_node(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
         super::update::TK_ROW => {
             // The rowid (or a column) of the first FROM term: UPDATE … FROM.
             let Some(item) = nc.p_src_list.as_deref().and_then(|s| s.a.first()) else {
-                return Err(Error::Unsupported("vm: TK_ROW without a FROM clause"));
+                // TK_ROW is made by UPDATE … FROM, whose FROM list holds
+                // the target first.
+                return Err(super::internal_error("TK_ROW without a FROM clause"));
             };
             e.op = TK_COLUMN;
             e.y_tab = item.p_tab.clone();
@@ -1297,7 +1302,9 @@ pub fn check_index_self_ref(
     if !risky {
         return Ok(());
     }
-    let mut x = expr_from_ast(e, &mut p.vars)?;
+    // A parse action of the statement (a multi-row VALUES co-routine would
+    // land in its program; the subquery is an error anyway).
+    let mut x = super::select::sqlite3_run_parser(p, |p| expr_from_ast(e, &mut p.vars))?;
     // sqlite3 reports the errors of a function call of an index (misuse,
     // non-deterministic) with no source position.
     fn no_func_offsets(e: &mut Expr) {

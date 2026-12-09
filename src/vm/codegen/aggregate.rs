@@ -154,7 +154,8 @@ pub fn expr_code_agg(p: &mut Parse, x: &Expr, target: i32) -> Result<Option<i32>
         return Ok(Some(p.agg.agg_info[ai - 1].func_reg(x.i_agg as usize)));
     }
     if ai == 0 {
-        return Err(Error::Unsupported("vm: TK_AGG_COLUMN without AggInfo"));
+        // TK_AGG_COLUMN is only made by the aggregate analysis.
+        return Err(super::internal_error("TK_AGG_COLUMN without AggInfo"));
     }
     let info = &p.agg.agg_info[ai - 1];
     let i = x.i_agg as usize;
@@ -269,7 +270,8 @@ fn analyze_agg_function(p: &mut Parse, ai: usize, e: &mut Expr) -> Result<()> {
         let n_arg = e.x_list.as_ref().map_or(0, |l| l.n_expr());
         let name = e.u_token.clone().unwrap_or_default();
         let p_func = super::func::sqlite3_find_function_db(p, &name, n_arg)
-            .ok_or(Error::Unsupported("vm: aggregate function not found"))?;
+            // Name resolution found it as an aggregate.
+            .ok_or_else(|| super::internal_error("aggregate function not found"))?;
         let mut f = AggInfoFunc {
             p_f_expr: Expr::default(),
             p_func: Rc::clone(&p_func),
@@ -362,6 +364,12 @@ fn analyze_subselect(
             if let Some(sub) = it.p_select.as_deref_mut() {
                 analyze_subselect(p, ai, src, sub, depth + 1, in_agg_func)?;
             }
+            // sqlite3WalkSelectFrom: the table-valued-function arguments.
+            if let Some(l) = it.func_args.as_mut() {
+                for a in &mut l.a {
+                    walk(p, &mut a.p_expr)?;
+                }
+            }
         }
         cur = s.p_prior.as_deref_mut();
     }
@@ -411,9 +419,6 @@ fn analyze_walk_depth(
     }
     if e.has(EP_TokenOnly | EP_Leaf) {
         return Ok(());
-    }
-    if depth > 0 && e.y_win.is_some() {
-        return Err(Error::Unsupported("vm: window function in a subquery"));
     }
     if let Some(l) = e.p_left.as_deref_mut() {
         analyze_walk_depth(p, ai, src, in_agg_func, depth, l)?;

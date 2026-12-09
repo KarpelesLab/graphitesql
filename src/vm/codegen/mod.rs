@@ -605,3 +605,9 @@ fn sqlite3_prepare_once(stmt: &Statement, schema: Rc<VmSchema>, ctx: PrepareCtx)
     }
     p.finish_coding()
 }
+
+/// An internal invariant of the code generator was broken (SQLite's
+/// `SQLITE_INTERNAL`-class bugs): never reached by any SQL input.
+pub(crate) fn internal_error(what: &'static str) -> crate::Error {
+    crate::Error::Error(alloc::format!("internal error: {what}"))
+}

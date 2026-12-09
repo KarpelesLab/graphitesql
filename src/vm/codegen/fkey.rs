@@ -42,20 +42,35 @@ fn fk_enabled(p: &Parse) -> bool {
 /// The child table of `fk` and `aCol[].iFrom`, the child column of each
 /// key column.
 fn fk_from_cols(p: &Parse, fk: &FKey) -> Result<(Rc<Table>, Vec<i32>)> {
-    let child = p
-        .schema
-        .find_table(&fk.z_from)
-        .cloned()
-        .ok_or(Error::Unsupported("vm: foreign key child table"))?;
+    // `pFKey->pFrom`: the table (of whichever database: TEMP, main or an
+    // attached one) whose list holds this very key.
+    let child = (0..p.n_db())
+        .filter_map(|i| {
+            p.db_schema(i)
+                .find_table(&fk.z_from)
+                .filter(|t| t.p_fkey.iter().any(|k| core::ptr::eq(&**k, fk)))
+                .cloned()
+        })
+        .next()
+        // A key of a table rebuilt from its definition (DROP TABLE): by name.
+        .or_else(|| {
+            p.db_search_order(None)
+                .into_iter()
+                .find_map(|i| p.db_schema(i).find_table(&fk.z_from).cloned())
+        })
+        .ok_or_else(|| super::internal_error("foreign key without its child table"))?;
+    // CREATE TABLE checked the child columns ("unknown column %s in foreign
+    // key definition") and their number ("number of columns in foreign key
+    // does not match …"), and so does the schema load.
     let mut out = Vec::with_capacity(fk.child_cols.len());
     for c in &fk.child_cols {
         match child.column_index(c) {
             Some(j) => out.push(j as i32),
-            None => return Err(Error::Unsupported("vm: foreign key column")),
+            None => return Err(super::internal_error("foreign key column")),
         }
     }
     if out.is_empty() || (!fk.parent_cols.is_empty() && fk.parent_cols.len() != out.len()) {
-        return Err(Error::Unsupported("vm: foreign key shape"));
+        return Err(super::internal_error("foreign key shape"));
     }
     Ok((child, out))
 }
@@ -69,7 +84,12 @@ pub fn sqlite3_fk_references(p: &Parse, tab: &Table) -> Result<Vec<Rc<FKey>>> {
         .iter()
         .any(|n| n.eq_ignore_ascii_case(&tab.name))
     {
-        return Err(Error::Unsupported("vm: foreign key on an unmodelled table"));
+        // A child table the schema load could not build (a definition
+        // SQLite refuses to load at all).
+        return Err(Error::Corrupt(format!(
+            "malformed database schema ({})",
+            tab.name
+        )));
     }
     let mut out: Vec<Rc<FKey>> = Vec::new();
     for t in &schema.tables {
@@ -172,17 +192,22 @@ pub(crate) fn sqlite3_fk_locate_index(
         Some(idx) => Ok(Some((Some(idx), ai_col))),
         None => {
             if !p.trig.disable_triggers {
-                let msg = format!(
-                    "foreign key mismatch - \"{}\" referencing \"{}\"",
-                    fk.z_from.replace('"', "\"\""),
-                    fk.z_to.replace('"', "\"\"")
-                );
-                p.error_msg(msg.clone());
-                return Err(Error::Error(msg));
+                return Err(fk_mismatch(p, fk));
             }
             Ok(None)
         }
     }
+}
+
+/// The `foreign key mismatch` error of `sqlite3FkLocateIndex`.
+pub(crate) fn fk_mismatch(p: &mut Parse, fk: &FKey) -> Error {
+    let msg = format!(
+        "foreign key mismatch - \"{}\" referencing \"{}\"",
+        fk.z_from.replace('"', "\"\""),
+        fk.z_to.replace('"', "\"\"")
+    );
+    p.error_msg(msg.clone());
+    Error::Error(msg)
 }
 
 /// Whether the statement halts at the first violation of the immediate
@@ -203,6 +228,7 @@ fn fk_lookup_parent(
     ai_col: &[i32],
     reg_data: i32,
     n_incr: i32,
+    is_ignore: bool,
 ) -> Result<()> {
     let i_cur = p.n_tab - 1;
     let i_ok = p.make_label();
@@ -218,7 +244,10 @@ fn fk_lookup_parent(
     for &c in ai_col {
         p.v.add_op2(OP_IsNull, reg_of(c), i_ok);
     }
+    // isIgnore (the authorizer ignores a parent key column): pretend the
+    // parent table holds only NULLs.
     match idx {
+        _ if is_ignore => {}
         None => {
             // The parent key is the INTEGER PRIMARY KEY.
             let reg_temp = p.get_temp_reg();
@@ -251,8 +280,10 @@ fn fk_lookup_parent(
                 // parent key columns of the same row.
                 let i_jump = p.v.current_addr() + n_col + 1;
                 for i in 0..n_col as usize {
-                    let coll = sqlite3_locate_coll_seq(idx.coll_name(i))
-                        .ok_or(Error::Unsupported("vm: collation"))?;
+                    // The KeyInfo just set resolved every collation.
+                    let coll = sqlite3_locate_coll_seq(idx.coll_name(i)).ok_or_else(|| {
+                        Error::Error(format!("no such collation sequence: {}", idx.coll_name(i)))
+                    })?;
                     let i_child = reg_temp + i as i32;
                     let i_parent = if idx.ai_column[i] == parent.i_pkey {
                         // A composite parent key that includes the IPK.
@@ -497,13 +528,18 @@ fn fk_parent_is_modified(tab: &Table, fk: &FKey, a_change: &[i32], chng_rowid: b
 
 /// The token of the action trigger `apTrigger[i_action]` of `fk`.
 fn fk_trigger_token(p: &Parse, fk: &Rc<FKey>, i_action: usize) -> usize {
-    let n = p
-        .schema
-        .tables
-        .iter()
-        .flat_map(|t| t.p_fkey.iter())
-        .position(|k| Rc::ptr_eq(k, fk))
-        .unwrap_or(0);
+    // The key's position among the keys of every database (TEMP and
+    // attached ones too), so that each key's action program is its own.
+    let mut n = 0;
+    for i in 0..p.n_db() {
+        let s = p.db_schema(i);
+        for k in s.tables.iter().flat_map(|t| t.p_fkey.iter()) {
+            if Rc::ptr_eq(k, fk) {
+                return FK_TRIGGER_TOKEN_BASE + 2 * n + i_action;
+            }
+            n += 1;
+        }
+    }
     FK_TRIGGER_TOKEN_BASE + 2 * n + i_action
 }
 
@@ -557,10 +593,15 @@ pub fn sqlite3_fk_check(
             let tab_schema = p.db_schema(tab.i_db.max(0));
             let p_to = match tab_schema.find_table(&fk.z_to) {
                 Some(t) => t.clone(),
-                None => {
-                    if tab_schema.has_unported(&fk.z_to) {
-                        return Err(Error::Unsupported("vm: foreign key parent not modelled"));
+                // A virtual table (connected or not) as the parent: it has
+                // no index, so `sqlite3FkLocateIndex` fails on it.
+                None if tab_schema.has_unported(&fk.z_to) => {
+                    if is_ignore_errors {
+                        continue;
                     }
+                    return Err(fk_mismatch(p, fk));
+                }
+                None => {
                     if is_ignore_errors {
                         // The parent is missing: behave as if it were empty
                         // (decrement the counter for each non-NULL key).
@@ -576,11 +617,10 @@ pub fn sqlite3_fk_check(
                     return Err(Error::Error(msg));
                 }
             };
+            // `None` only with triggers disabled (isIgnoreErrors): the
+            // mismatch is an error otherwise.
             let Some((idx, ai_free)) = sqlite3_fk_locate_index(p, &p_to, fk, true)? else {
-                if is_ignore_errors {
-                    continue;
-                }
-                return Err(Error::Unsupported("vm: foreign key mismatch"));
+                continue;
             };
             let mut ai_col = ai_free.unwrap_or_else(|| vec![i_from[0]]);
             for c in ai_col.iter_mut() {
@@ -589,6 +629,7 @@ pub fn sqlite3_fk_check(
                 }
             }
             // Request permission to read the parent key columns.
+            let mut b_ignore = false;
             if p.auth.x_auth.is_some() {
                 for i in 0..ai_col.len() {
                     let i_col = idx
@@ -603,9 +644,7 @@ pub fn sqlite3_fk_check(
                     ) {
                         super::auth::SQLITE_OK => {}
                         // bIgnore: the parent is not looked up.
-                        super::auth::SQLITE_IGNORE => {
-                            return Err(Error::Unsupported("vm: ignored foreign key parent read"));
-                        }
+                        super::auth::SQLITE_IGNORE => b_ignore = true,
                         _ => return Err(super::auth::auth_error(p)),
                     }
                 }
@@ -616,11 +655,31 @@ pub fn sqlite3_fk_check(
             if reg_old != 0 {
                 // A row is removed from the child table: if its parent is
                 // missing, this fixes a violation.
-                fk_lookup_parent(p, tab, &p_to, idx.as_ref(), fk, &ai_col, reg_old, -1)?;
+                fk_lookup_parent(
+                    p,
+                    tab,
+                    &p_to,
+                    idx.as_ref(),
+                    fk,
+                    &ai_col,
+                    reg_old,
+                    -1,
+                    b_ignore,
+                )?;
             }
             if reg_new != 0 && !is_set_null_action(p, fk) {
                 // A row is added to the child table.
-                fk_lookup_parent(p, tab, &p_to, idx.as_ref(), fk, &ai_col, reg_new, 1)?;
+                fk_lookup_parent(
+                    p,
+                    tab,
+                    &p_to,
+                    idx.as_ref(),
+                    fk,
+                    &ai_col,
+                    reg_new,
+                    1,
+                    b_ignore,
+                )?;
             }
         }
     }
@@ -873,7 +932,9 @@ fn fk_action_trigger(
                 .join(", ")
         ),
     };
-    let bad = || Error::Unsupported("vm: foreign key action");
+    // The text is built from quoted identifiers: it always parses to the
+    // statement it spells.
+    let bad = || super::internal_error("foreign key action text");
     let mut stmt = crate::sql::parse_one(&sql).map_err(|_| bad())?;
     match &mut stmt {
         ast::Statement::Select(s) => {

@@ -32,6 +32,8 @@ pub fn sqlite3_alter(p: &mut Parse, a: &ast::Alter) -> Result<()> {
     // The ALTER TABLE functions resolve names in every database
     // (`zDbSName`, by `iDb`).
     p.v.vtab_db_names = (0..p.n_db()).map(|i| String::from(p.db_name(i))).collect();
+    // ... and read `SQLITE_TrustedSchema`.
+    p.v.vtab_db_flags = p.trig.db_flags;
     match &a.action {
         ast::AlterAction::AddColumn(col, _) => sqlite3_alter_add_column(p, a, col),
         ast::AlterAction::RenameTable(new) => sqlite3_alter_rename_table(p, a, new),
@@ -146,13 +148,16 @@ fn is_real_table(p: &mut Parse, t: &Target, i_op: usize) -> Result<()> {
 fn target_create(t: &Target) -> Result<ast::CreateTable> {
     match t.obj.sql.as_deref().map(crate::sql::parse_one) {
         Some(Ok(Statement::CreateTable(ct))) => Ok(ct),
-        _ => Err(Error::Unsupported("vm: ALTER TABLE target definition")),
+        // A table's schema text is the CREATE TABLE SQLite stored (views
+        // and virtual tables are rejected before this is called).
+        _ => Err(super::internal_error("ALTER TABLE target definition")),
     }
 }
 
 /// The source text of the column-name token of `ALTER TABLE … RENAME
-/// [COLUMN] x` / `DROP [COLUMN] x` (`%T` of `pOld` / `pName`).
-fn action_token(p: &Parse, kw: &str) -> Option<String> {
+/// [COLUMN] x` / `DROP [COLUMN] x` (`%T` of `pOld` / `pName`) and its
+/// offset (`%T` records it as the error offset).
+fn action_token(p: &Parse, kw: &str) -> Option<(String, usize)> {
     let z = super::ddl::z_sql(p).ok()?;
     let toks = tokenize(z).ok()?;
     let word = |i: usize, w: &str| {
@@ -163,7 +168,8 @@ fn action_token(p: &Parse, kw: &str) -> Option<String> {
     if word(i, "column") && !word(i + 1, "to") && toks.get(i + 1).is_some() {
         i += 1;
     }
-    toks.get(i).map(|t| String::from(&z[t.start..t.end]))
+    toks.get(i)
+        .map(|t| (String::from(&z[t.start..t.end]), t.start))
 }
 
 /// `%w`: double the `"` of an identifier.
@@ -268,7 +274,12 @@ fn sqlite3_alter_rename_table(p: &mut Parse, a: &ast::Alter, z_name: &str) -> Re
     let p_vtab = if t.virt {
         match p.db_schema(i_db).find_vtab(&t.obj.name) {
             Some(tab) => tab.vtab.clone().filter(|v| v.module.has_rename()),
-            None => return Err(Error::Unsupported("vm: RENAME of a virtual table")),
+            // Not connected: sqlite3ViewGetColumnNames fails with the
+            // module's error (`no such module: %s`, the constructor's).
+            None => {
+                return Err(super::vtab::unconnected_vtab_error(p, i_db, &t.obj.name)
+                    .unwrap_or_else(|| super::internal_error("RENAME of a virtual table")));
+            }
         }
     } else {
         None
@@ -366,8 +377,11 @@ fn sqlite3_alter_rename_column(
         .iter()
         .position(|c| c.name.eq_ignore_ascii_case(z_old))
     else {
-        let tok = action_token(p, "rename").unwrap_or_else(|| String::from(z_old));
-        return fail(p, format!("no such column: \"{tok}\""));
+        let (tok, ofs) =
+            action_token(p, "rename").unwrap_or_else(|| (String::from(z_old), usize::MAX));
+        let msg = format!("no such column: \"{tok}\"");
+        p.error_msg(msg.clone());
+        return Err(Error::ErrorAt(msg, ofs));
     };
     rename_test_schema(p, z_db, i_schema == 1, "", 0)?;
     rename_fix_quotes(p, z_db, i_schema == 1)?;
@@ -379,12 +393,13 @@ fn sqlite3_alter_rename_column(
     // ctype bit 0x80, which the nested `%d` prints as 128).
     let b_quote = {
         let z = super::ddl::z_sql(p)?;
-        let toks = tokenize(z).map_err(|_| Error::Unsupported("vm: ALTER text"))?;
+        // The text of the statement being compiled: it tokenizes.
+        let toks = tokenize(z).map_err(|_| super::internal_error("ALTER text"))?;
         let last = toks
             .iter()
             .rev()
             .find(|t| t.token != Token::Semicolon)
-            .ok_or(Error::Unsupported("vm: ALTER text"))?;
+            .ok_or_else(|| super::internal_error("ALTER text"))?;
         matches!(z.as_bytes()[last.start], b'"' | b'\'' | b'`' | b'[')
     };
     let (qdb, qtab, qnew) = (
@@ -429,8 +444,11 @@ fn sqlite3_alter_drop_column(p: &mut Parse, a: &ast::Alter, z_col: &str) -> Resu
         .iter()
         .position(|c| c.name.eq_ignore_ascii_case(z_col))
     else {
-        let tok = action_token(p, "drop").unwrap_or_else(|| String::from(z_col));
-        return fail(p, format!("no such column: \"{tok}\""));
+        let (tok, ofs) =
+            action_token(p, "drop").unwrap_or_else(|| (String::from(z_col), usize::MAX));
+        let msg = format!("no such column: \"{tok}\"");
+        p.error_msg(msg.clone());
+        return Err(Error::ErrorAt(msg, ofs));
     };
     is_rowid_alias(p, !ct.without_rowid, z_col, "drop")?;
     // COLFLAG_PRIMKEY / COLFLAG_UNIQUE.
@@ -468,7 +486,8 @@ fn sqlite3_alter_drop_column(p: &mut Parse, a: &ast::Alter, z_col: &str) -> Resu
         .db_schema(i_db)
         .find_table(&t.obj.name)
         .cloned()
-        .ok_or(Error::Unsupported("vm: DROP COLUMN of an unported table"))?;
+        // Every table SQLite can load builds (start_table).
+        .ok_or_else(|| super::internal_error("DROP COLUMN of an unmodelled table"))?;
     if !auth_alter(p, z_db, &t.obj.name, Some(z_col))? {
         return Ok(());
     }
@@ -507,7 +526,8 @@ fn sqlite3_alter_drop_column(p: &mut Parse, a: &ast::Alter, z_col: &str) -> Resu
     } else {
         let pk = super::build::sqlite3_primary_key_index(&tab)
             .cloned()
-            .ok_or(Error::Unsupported("vm: WITHOUT ROWID table without PK"))?;
+            // A WITHOUT ROWID table always has its PRIMARY KEY index.
+            .ok_or_else(|| super::internal_error("WITHOUT ROWID table without PK"))?;
         p.n_mem += pk.n_column as i32;
         for i in 0..pk.n_key_col as i32 {
             p.v.add_op3(OP_Column, i_cur, i, reg + i + 1);
@@ -594,36 +614,48 @@ pub(crate) fn add_col_offset(sql: &str) -> Option<usize> {
 }
 
 /// `pColDef` after `alterRtrimFragment`: the column definition from its
-/// name to the end of the statement, keeping a trailing `/* … */` comment.
-/// `None` for shapes this port does not take apart (other trailing
-/// comments, a column named `column`).
-fn column_def_text<'a>(z: &'a str, name: &str) -> Option<&'a str> {
-    if name.eq_ignore_ascii_case("column") {
-        return None;
-    }
+/// name to the statement's `;` (or its end), without the trailing spaces,
+/// `;` and comments other than properly terminated `/* … */` ones.
+fn column_def_text(z: &str) -> Option<&str> {
     let toks = tokenize(z).ok()?;
     let word = |i: usize, w: &str| {
         toks.get(i)
             .is_some_and(|t| z[t.start..t.end].eq_ignore_ascii_case(w))
     };
+    // ADD kwcolumn_opt nm: the parser shifts COLUMNKW when a name follows.
     let mut i = (0..toks.len()).find(|&i| word(i, "add"))? + 1;
-    if word(i, "column") {
+    if word(i, "column") && toks.get(i + 1).is_some_and(|t| t.token != Token::Semicolon) {
         i += 1;
     }
     let start = toks.get(i)?.start;
-    let last = toks.iter().rev().find(|t| t.token != Token::Semicolon)?.end;
-    let tail = z[last..].trim();
-    let end = if tail.is_empty() {
-        last
-    } else if tail.len() >= 4
-        && tail.starts_with("/*")
-        && tail.ends_with("*/")
-        && !tail[2..tail.len() - 2].contains("*/")
-    {
-        last + z[last..].find("*/")? + 2
-    } else {
-        return None;
-    };
+    // The last token of the definition, before the `;` ending it.
+    let last = toks[i..]
+        .iter()
+        .take_while(|t| t.token != Token::Semicolon)
+        .last()?
+        .end;
+    // alterRtrimFragment: keep the C comments that follow it (up to the
+    // `;`); drop the spaces, `--` comments and an unterminated `/*`.
+    let b = z.as_bytes();
+    let (mut k, mut end) = (last, last);
+    while k < b.len() {
+        match b[k] {
+            b';' => break,
+            c if c.is_ascii_whitespace() => k += 1,
+            b'/' if b.get(k + 1) == Some(&b'*') => match z[k + 2..].find("*/") {
+                Some(n) => {
+                    k += n + 4;
+                    end = k;
+                }
+                None => break,
+            },
+            b'-' if b.get(k + 1) == Some(&b'-') => match z[k..].find('\n') {
+                Some(n) => k += n + 1,
+                None => break,
+            },
+            _ => break,
+        }
+    }
     Some(&z[start..end])
 }
 
@@ -650,7 +682,10 @@ fn default_value_is_null(e: &ast::Expr) -> Option<bool> {
 /// actions of the column definition on a copy of the table, and
 /// `sqlite3AlterFinishAddColumn`).
 fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef) -> Result<()> {
-    let unsupported = || Error::Unsupported("vm: ADD COLUMN shape not ported");
+    // The table's stored CREATE TABLE (normalized by sqlite3EndTable:
+    // `CREATE TABLE name(...)`, never AS SELECT) always takes apart; so does
+    // the text of the statement being compiled.
+    let unsupported = || super::internal_error("ADD COLUMN of an unexpected schema text");
     // sqlite3AlterBeginAddColumn: sqlite3LocateTableItem, not a virtual
     // table, not a view, isAlterableTable.
     let t = locate_target(p, a)?;
@@ -665,9 +700,6 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
     is_alterable_table(p, &t.obj.name)?;
     let obj = t.obj;
     let sql = obj.sql.as_deref().ok_or_else(unsupported)?;
-    if !sql.is_ascii() {
-        return Err(unsupported());
-    }
     let Ok(Statement::CreateTable(ct)) = crate::sql::parse_one(sql) else {
         return Err(unsupported());
     };
@@ -783,7 +815,7 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
     }
     // Modify the CREATE TABLE statement (alterRtrimFragment of the column
     // definition).
-    let z_col = column_def_text(super::ddl::z_sql(p)?, &col.name).ok_or_else(unsupported)?;
+    let z_col = column_def_text(super::ddl::z_sql(p)?).ok_or_else(unsupported)?;
     super::ddl::sqlite3_nested_parse(
         p,
         &format!(

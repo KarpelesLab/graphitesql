@@ -229,8 +229,11 @@ fn code_vtab_loop(
     let n_constraint = lp.a_l_term.len();
     let terms: Vec<usize> = lp.a_l_term.iter().map(|&u| tix(&w.wc, u)).collect();
     if lp.u_vtab.m_handle_in != 0 {
-        // OP_VInitIn (sqlite3_vtab_in): no built-in module asks for it.
-        return Err(Error::Unsupported("vm: sqlite3_vtab_in"));
+        // OP_VInitIn (sqlite3_vtab_in): no module sets `mHandleIn` — the
+        // VM's own modules never call it, and the public trait
+        // (`crate::vtab::VTabModule::best_index`, adapted by `vm_app`) has
+        // no way to ask for it — so the bit is never set.
+        return Err(crate::vm::codegen::internal_error("sqlite3_vtab_in"));
     }
     let b_rev = (w.rev_mask >> i_level) & 1 != 0;
     p.may_abort();

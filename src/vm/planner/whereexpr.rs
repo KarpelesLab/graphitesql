@@ -654,8 +654,11 @@ fn is_like_or_glob(p: &Parse, e: &Expr) -> Result<Option<(Expr, bool, bool)>> {
             return Ok(None);
         }
     }
+    // The prefix stops before any byte >= 0x80 and before an invalid
+    // character, so it is ASCII; were it not, skip the optimization (the
+    // LIKE itself still filters).
     let Ok(token) = String::from_utf8(prefix) else {
-        return Err(Error::Unsupported("vm: LIKE prefix is not UTF-8"));
+        return Ok(None);
     };
     let mut s = Expr::leaf(TK_STRING);
     s.u_token = Some(token);
@@ -710,8 +713,13 @@ fn expr_analyze_like(
         pc -= 1;
     }
     s2[pc] = s2[pc].wrapping_add(1);
+    // A prefix ending in U+007F makes the upper bound the lone byte 0x80,
+    // which SQLite codes as such; a string constant here is UTF-8 text, so
+    // the bounds are left out (the LIKE itself still filters, the plan is a
+    // scan instead of a range).
     let (Ok(z1), Ok(z2)) = (String::from_utf8(s1), String::from_utf8(s2)) else {
-        return Err(Error::Unsupported("vm: LIKE bound is not UTF-8"));
+        wc.a[idx_term].wt_flags &= !TERM_LIKE;
+        return Ok(());
     };
     let mut str1 = str1;
     str1.u_token = Some(z1);

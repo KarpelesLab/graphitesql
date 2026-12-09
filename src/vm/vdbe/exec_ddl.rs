@@ -94,6 +94,10 @@ pub struct DdlExec {
     /// caller to run once the program halts (`PRAGMA optimize`'s
     /// `ANALYZE`s, which change nothing the rest of the program reads).
     pub sql_exec: alloc::vec::Vec<(i32, i32, String)>,
+    /// Input (`OP_ReadCookie` of `BTREE_DATA_VERSION`, `PRAGMA
+    /// data_version`): the connection's data-version counter of each
+    /// database, by `iDb` (`None`: not supplied). (Added at the end.)
+    pub data_versions: alloc::vec::Vec<Option<i64>>,
 }
 
 /// The journal of one database, as `OP_JournalMode` reads it from its
@@ -124,6 +128,7 @@ impl Default for DdlExec {
             journal_dbs: alloc::vec::Vec::new(),
             journal_changes: alloc::vec::Vec::new(),
             sql_exec: alloc::vec::Vec::new(),
+            data_versions: alloc::vec::Vec::new(),
         }
     }
 }
@@ -161,22 +166,30 @@ impl VdbeExec<'_> {
     /// `sqlite_detach`: recorded for the caller, which opens or closes the
     /// database.
     pub(super) fn op_attach(&mut self, op: &VdbeOp) -> Result<()> {
-        use super::mem::{MEM_INT, MEM_NULL, MEM_STR};
+        use super::mem::{MEM_BLOB, MEM_NULL, MEM_STR};
+        // (`is_attach_call` matched the P4 of the call.)
         let P4::FuncCtx(def, n_arg) = &op.p4 else {
-            return Err(Error::Unsupported("vm: attach call"));
+            return Err(crate::vm::codegen::internal_error(
+                "sqlite_attach call without P4_FUNCCTX",
+            ));
         };
-        // sqlite3_value_text of each argument.
+        // sqlite3_value_text of each argument, read as the C string
+        // attachFunc / detachFunc take: a number's text, a blob's bytes, up
+        // to the first NUL.
         let mut args = alloc::vec::Vec::new();
         for i in 0..*n_arg {
             let m = &self.a_mem[(op.p2 + i) as usize];
             args.push(if m.flags & MEM_NULL != 0 {
                 None
-            } else if m.flags & MEM_STR != 0 {
-                Some(String::from_utf8_lossy(&m.z).into_owned())
-            } else if m.flags & MEM_INT != 0 {
-                Some(alloc::format!("{}", m.i))
             } else {
-                return Err(Error::Unsupported("vm: attach argument type"));
+                let mut t = m.clone();
+                if t.flags & (MEM_STR | MEM_BLOB) == 0 {
+                    t.stringify(false);
+                } else {
+                    t.expand_blob();
+                }
+                let z = t.z.split(|&b| b == 0).next().unwrap_or_default();
+                Some(String::from_utf8_lossy(z).into_owned())
             });
         }
         let mut args = args.into_iter();
@@ -205,21 +218,45 @@ impl VdbeExec<'_> {
     }
 
     /// `case OP_ReadCookie` of the fields the generic arm does not model:
-    /// `BTREE_FREE_PAGE_COUNT` (0) from the header; `BTREE_DATA_VERSION`
-    /// (15) is a per-connection counter the VM cannot see.
+    /// `BTREE_FREE_PAGE_COUNT` (0) from the header, and
+    /// `BTREE_DATA_VERSION` (15), a per-connection counter the caller
+    /// supplies in [`DdlExec::data_versions`].
     pub(super) fn op_read_cookie_ddl(
         &mut self,
         op: &VdbeOp,
         env: &super::exec::VdbeEnv,
     ) -> Result<()> {
-        if !env.has_db(op.p1) || op.p3 != 0 {
-            return Err(Error::Unsupported("vm: ReadCookie field"));
-        }
-        let v = match env.db(op.p1) {
-            super::exec::PagerRef::Read(p) => p.header().freelist_count,
-            super::exec::PagerRef::Write(w) => w.header().freelist_count,
+        /// `BTREE_DATA_VERSION`.
+        const BTREE_DATA_VERSION: i32 = 15;
+        let v = if op.p3 == BTREE_DATA_VERSION {
+            match self
+                .ddl
+                .data_versions
+                .get(op.p1 as usize)
+                .copied()
+                .flatten()
+            {
+                Some(v) => v,
+                // TEMP is private to the connection: no other connection
+                // ever changes it, so its counter keeps its first value.
+                None if op.p1 == 1 => 1,
+                None => {
+                    return Err(Error::Unsupported(
+                        "vm: data_version the router did not supply",
+                    ));
+                }
+            }
+        } else if !env.has_db(op.p1) {
+            // The TEMP database graphitesql has not created yet: empty.
+            0
+        } else {
+            let n = match env.db(op.p1) {
+                super::exec::PagerRef::Read(p) => p.header().freelist_count,
+                super::exec::PagerRef::Write(w) => w.header().freelist_count,
+            };
+            i64::from(n as i32)
         };
-        self.a_mem[op.p2 as usize].set_int(i64::from(v as i32));
+        self.a_mem[op.p2 as usize].set_int(v);
         Ok(())
     }
 
@@ -238,10 +275,13 @@ impl VdbeExec<'_> {
     ) -> Result<()> {
         use super::exec::PagerRef;
         if !env.has_db(op.p1) {
+            // (The caller supplies every attached database.)
             return if op.p1 == 1 {
                 Ok(())
             } else {
-                Err(Error::Unsupported("vm: attached/temp databases"))
+                Err(crate::vm::codegen::internal_error(
+                    "OP_Transaction of an attached database not supplied",
+                ))
             };
         }
         let db = env.db(op.p1);
@@ -305,7 +345,8 @@ impl VdbeExec<'_> {
     /// ([`crate::vm::rename`]), which read the connection's schema.
     pub(super) fn op_rename_func(&mut self, op: &VdbeOp, env: &super::exec::VdbeEnv) -> Result<()> {
         let P4::FuncCtx(def, n_arg) = &op.p4 else {
-            return Err(Error::Unsupported("vm: ALTER function call"));
+            // OP_Function always carries its FuncDef (P4_FUNCCTX).
+            return Err(crate::vm::codegen::internal_error("ALTER function call"));
         };
         let schema = match &self.ddl.rename_schema {
             Some(s) => s.clone(),
@@ -325,10 +366,14 @@ impl VdbeExec<'_> {
                         None => None,
                     });
                 }
-                let s = alloc::rc::Rc::new(crate::vm::rename::RenameDbs::new(
-                    schemas,
-                    self.p.vtab_db_names.clone(),
-                ));
+                // SQLITE_TrustedSchema of db->flags when prepared.
+                let trusted = u64::from(self.p.vtab_db_flags)
+                    & crate::vm::codegen::pragma::db_flags::SQLITE_TrustedSchema
+                    != 0;
+                let s = alloc::rc::Rc::new(
+                    crate::vm::rename::RenameDbs::new(schemas, self.p.vtab_db_names.clone())
+                        .with_trusted_schema(trusted),
+                );
                 self.ddl.rename_schema = Some(s.clone());
                 s
             }
@@ -371,7 +416,22 @@ impl VdbeExec<'_> {
                 wal_ok: false,
                 can_change: false,
             },
-            None => return Err(Error::Unsupported("vm: journal mode change")),
+            // The TEMP database the pragma named, which graphitesql has not
+            // created yet: a new temporary file's pager (DELETE mode, no
+            // WAL).
+            None if op.p1 == 1 => JournalDb {
+                mode: "delete",
+                mem: false,
+                wal_ok: false,
+                can_change: true,
+            },
+            // The router describes no database in its read-only pragma path
+            // (`DdlExec::journal_mode` is main's answer alone).
+            None => {
+                return Err(Error::Unsupported(
+                    "vm: journal mode of a database the router did not describe",
+                ));
+            }
         };
         let e_old = NAMES.iter().position(|n| *n == db.mode).unwrap_or(0);
         let mut e_new = if op.p3 < 0 { e_old } else { op.p3 as usize };

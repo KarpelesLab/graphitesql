@@ -203,7 +203,18 @@ pub fn sqlite3_upsert_analyze_target(
                 continue;
             }
             if nn > 64 {
-                return Err(Error::Unsupported("vm: upsert target wider than 64"));
+                // The target terms past the first BMS (64), which the mask
+                // did not check, must each match some index column too.
+                let unmatched = target.a.iter().skip(64).any(|t| {
+                    let e = &t.p_expr;
+                    !idx.ai_column
+                        .iter()
+                        .take(nn)
+                        .any(|&i_col| e.op == TK_COLUMN && e.i_column == i_col)
+                });
+                if unmatched {
+                    continue;
+                }
             }
             found = Some(ix);
             break;

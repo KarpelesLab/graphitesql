@@ -53,7 +53,8 @@ impl VdbeExec<'_> {
     /// (`statPush`) and `stat_get` (`statGet`).
     pub(super) fn op_stat_func(&mut self, op: &VdbeOp) -> Result<()> {
         let P4::FuncCtx(def, _) = &op.p4 else {
-            return Err(Error::Unsupported("vm: stat function call"));
+            // OP_Function always carries its FuncDef (P4_FUNCCTX).
+            return Err(crate::vm::codegen::internal_error("stat function call"));
         };
         let arg = |s: &Self, i: i32| s.a_mem[(op.p2 + i) as usize].int_value();
         if def.name == STAT_INIT {
