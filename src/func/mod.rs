@@ -53,7 +53,7 @@ impl ScalarCtx<'_> {
 pub fn result_has_json_subtype(lname: &str, args: &[Value]) -> bool {
     match lname {
         "json" | "json_quote" | "json_array" | "json_object" | "json_insert" | "json_replace"
-        | "json_set" | "json_patch" | "json_remove" | "->" => true,
+        | "json_set" | "json_patch" | "json_remove" | "json_array_insert" | "->" => true,
         "json_extract" if args.len() >= 3 => true,
         "json_extract" if args.len() == 2 => {
             !matches!(args[1], Value::Null)
@@ -918,8 +918,15 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 Value::Null => Value::Null,
                 // A BLOB is only ever judged against the JSONB flag bits; text bits
                 // do not apply (and vice versa for a text value).
+                Value::Blob(b) if json::Json::from_jsonb(b).is_some() => {
+                    Value::Integer((flags & 0x0c != 0) as i64)
+                }
+                // Not JSONB: the blob is read as JSON text (the legacy
+                // behavior SQLite keeps, tag-20240123-a).
                 Value::Blob(b) => {
-                    let ok = flags & 0x0c != 0 && json::Json::from_jsonb(b).is_some();
+                    let text = String::from_utf8_lossy(b);
+                    let ok = (flags & 0x01 != 0 && json::is_strict_json(&text))
+                        || (flags & 0x02 != 0 && json::parse(&text).is_some());
                     Value::Integer(ok as i64)
                 }
                 other => {
@@ -1094,6 +1101,40 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                         let path = eval::to_text(&v[i]);
                         let val = json_edit_value_arg(&v[i + 1], ctx.json_arg(i + 1))?;
                         json::set_path(&mut root, &path, val, mode);
+                        i += 2;
+                    }
+                    json_doc_result(lname, &root)
+                }
+            }
+        }
+        "json_array_insert" | "jsonb_array_insert" => {
+            if v.is_empty() {
+                return Ok(Value::Null);
+            }
+            if v.len().is_multiple_of(2) {
+                return Err(Error::Error(
+                    "json_array_insert() needs an odd number of arguments".into(),
+                ));
+            }
+            match json_root(&v[0])? {
+                None => Value::Null,
+                Some(mut root) => {
+                    let mut i = 1;
+                    while i + 1 < v.len() {
+                        if !matches!(v[i], Value::Null) {
+                            let path = eval::to_text(&v[i]);
+                            let val = json_edit_value_arg(&v[i + 1], ctx.json_arg(i + 1))?;
+                            if let Err(e) = json::array_insert_path(&mut root, &path, val) {
+                                return Err(Error::Error(match e {
+                                    json::ArrayInsertError::NotArray => {
+                                        alloc::format!("not an array element: '{path}'")
+                                    }
+                                    json::ArrayInsertError::BadPath => {
+                                        alloc::format!("bad JSON path: '{path}'")
+                                    }
+                                }));
+                            }
+                        }
                         i += 2;
                     }
                     json_doc_result(lname, &root)
@@ -1822,7 +1863,7 @@ fn json_root(v: &Value) -> Result<Option<json::Json>> {
     match v {
         Value::Null => Ok(None),
         // A BLOB document is JSONB (SQLite's binary JSON); text is JSON/JSON5.
-        Value::Blob(b) => match json::Json::from_jsonb(b) {
+        Value::Blob(b) => match json::blob_doc(b) {
             Some(j) => Ok(Some(j)),
             None => Err(Error::Error("malformed JSON".into())),
         },

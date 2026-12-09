@@ -460,9 +460,14 @@ pub fn select_expand_join_star(
                 r.p_left = Some(alloc::boxed::Box::new(q));
                 r.flags &= !EP_Leaf;
             }
+            let z_e_name = if super::select::long_names(p) {
+                format!("{z_tab_name}.{}", c.name)
+            } else {
+                c.name.clone()
+            };
             out.a.push(ExprListItem {
                 p_expr: r,
-                z_e_name: Some(c.name.clone()),
+                z_e_name: Some(z_e_name),
                 e_e_name: ENAME_NAME,
                 ..ExprListItem::default()
             });

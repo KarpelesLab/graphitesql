@@ -1044,15 +1044,28 @@ impl Parser<'_> {
     fn skip_ws(&mut self) {
         loop {
             match self.peek() {
-                Some(b' ' | b'\t' | b'\n' | b'\r') => self.pos += 1,
+                Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) => self.pos += 1,
+                Some(0x80..) => match json5_unicode_ws(&self.bytes[self.pos..]) {
+                    0 => break,
+                    n => self.pos += n,
+                },
                 Some(b'/') => match self.bytes.get(self.pos + 1) {
                     Some(b'/') => {
+                        // A line comment ends at `\n`, `\r`, U+2028 or U+2029.
                         self.pos += 2;
                         while let Some(c) = self.peek() {
-                            self.pos += 1;
-                            if c == b'\n' {
+                            if c == b'\n' || c == b'\r' {
+                                self.pos += 1;
                                 break;
                             }
+                            if c == 0xe2
+                                && self.bytes.get(self.pos + 1) == Some(&0x80)
+                                && matches!(self.bytes.get(self.pos + 2), Some(0xa8 | 0xa9))
+                            {
+                                self.pos += 3;
+                                break;
+                            }
+                            self.pos += 1;
                         }
                     }
                     Some(b'*') => {
@@ -1147,16 +1160,26 @@ impl Parser<'_> {
             // form (raw = None, like a JSON5 string value).
             Some(b'"') => self.string(b'"'),
             Some(b'\'') => self.string(b'\''),
-            Some(c) if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => {
+            // `sqlite3JsonId1`: a letter, `_`, `$` or any non-ASCII byte
+            // (that does not start JSON5 whitespace); then `sqlite3JsonId2`.
+            Some(c)
+                if c.is_ascii_alphabetic()
+                    || c == b'_'
+                    || c == b'$'
+                    || (c >= 0x80 && json5_unicode_ws(&self.bytes[self.pos..]) == 0) =>
+            {
                 let start = self.pos;
                 while let Some(c) = self.peek() {
-                    if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+                    if c.is_ascii_alphanumeric()
+                        || c == b'_'
+                        || c == b'$'
+                        || (c >= 0x80 && json5_unicode_ws(&self.bytes[self.pos..]) == 0)
+                    {
                         self.pos += 1;
                     } else {
                         break;
                     }
                 }
-                // ASCII-only run, so this is always valid UTF-8.
                 Ok((
                     core::str::from_utf8(&self.bytes[start..self.pos])
                         .unwrap_or("")
@@ -1276,7 +1299,7 @@ impl Parser<'_> {
                         // against stock sqlite, so don't retain the body.
                         b'v' => {
                             block_raw = true;
-                            s.push('\t');
+                            s.push('\u{0b}');
                         }
                         b'r' => s.push('\r'),
                         b'b' => s.push('\u{08}'),
@@ -1290,6 +1313,13 @@ impl Parser<'_> {
                         // continuation (the newline is dropped). `\r\n` counts
                         // as one terminator.
                         b'\n' => json5 = true,
+                        // ... and before U+2028 / U+2029.
+                        0xe2 if self.bytes.get(self.pos) == Some(&0x80)
+                            && matches!(self.bytes.get(self.pos + 1), Some(0xa8 | 0xa9)) =>
+                        {
+                            json5 = true;
+                            self.pos += 2;
+                        }
                         b'\r' => {
                             json5 = true;
                             if self.peek() == Some(b'\n') {
@@ -1594,6 +1624,8 @@ fn json5_to_json_text(body: &str) -> String {
                 // A line continuation: drop the backslash and the terminator
                 // (`\r\n` counts as one).
                 b'\n' => i += 2,
+                // ... or U+2028 / U+2029 (three UTF-8 bytes).
+                0xe2 => i += 4,
                 b'\r' => {
                     i += 2;
                     if b.get(i) == Some(&b'\n') {
@@ -1714,6 +1746,26 @@ pub fn value_to_json(v: &Value) -> Json {
         Value::Text(s) => Json::Str(s.as_str().to_string(), None),
         Value::Blob(_) => Json::Str(String::new(), None),
     }
+}
+
+/// The length of the non-ASCII JSON5 whitespace character at the start of
+/// `z` (`json5Whitespace`: U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029,
+/// U+202F, U+205F, U+3000, U+FEFF), else 0.
+fn json5_unicode_ws(z: &[u8]) -> usize {
+    match z {
+        [0xc2, 0xa0, ..] => 2,
+        [0xe1, 0x9a, 0x80, ..] => 3,
+        [0xe2, 0x80, c, ..] if (0x80..=0x8a).contains(c) || matches!(c, 0xa8 | 0xa9 | 0xaf) => 3,
+        [0xe2, 0x81, 0x9f, ..] | [0xe3, 0x80, 0x80, ..] | [0xef, 0xbb, 0xbf, ..] => 3,
+        _ => 0,
+    }
+}
+
+/// A BLOB document argument (`jsonParseFuncArg`): JSONB, or else — the
+/// legacy behavior SQLite keeps supporting (tag-20240123-a) — the blob's
+/// bytes read as JSON text.
+pub(crate) fn blob_doc(b: &[u8]) -> Option<Json> {
+    Json::from_jsonb(b).or_else(|| parse(&String::from_utf8_lossy(b)))
 }
 
 /// The `->` / `->>` operators. `doc` is the JSON document, `path_arg` the right
@@ -2143,6 +2195,112 @@ fn write_leaf(cur: &mut Json, last: &Seg, value: Json, mode: SetMode) -> bool {
     }
 }
 
+/// Why a `json_array_insert` path was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayInsertError {
+    /// `not an array element: '<path>'` (`JSON_LOOKUP_NOTARRAY`).
+    NotArray,
+    /// `bad JSON path: '<path>'`.
+    BadPath,
+}
+
+/// `json_array_insert(root, path, value)` (`JEDIT_AINS` of
+/// `jsonLookupStep`): insert `value` *before* the array element `path`
+/// names (or append at `[#]` / one past the end), creating missing
+/// intermediates the way `json_insert` does. A path that does not name an
+/// array element is `NotArray`; a path that runs into a type mismatch or
+/// past the end of an array is a no-op.
+pub fn array_insert_path(root: &mut Json, path: &str, value: Json) -> Result<(), ArrayInsertError> {
+    if !path.starts_with('$') {
+        return Err(ArrayInsertError::BadPath);
+    }
+    let Some(segs) = parse_path(path) else {
+        // The walk stops at the malformed step: one that does not end the
+        // path with `]` is reported as not naming an array element.
+        return Err(if path.ends_with(']') {
+            ArrayInsertError::BadPath
+        } else {
+            ArrayInsertError::NotArray
+        });
+    };
+    if segs.is_empty() {
+        return Err(ArrayInsertError::NotArray);
+    }
+    let ends_in_index = matches!(segs.last(), Some(Seg::Index(_)));
+    array_insert_step(root, &segs, ends_in_index, value)
+}
+
+/// One step of [`array_insert_path`]: `segs` is the rest of the path below
+/// `cur`.
+fn array_insert_step(
+    cur: &mut Json,
+    segs: &[Seg],
+    ends_in_index: bool,
+    value: Json,
+) -> Result<(), ArrayInsertError> {
+    let Some((seg, rest)) = segs.split_first() else {
+        return Ok(());
+    };
+    match seg {
+        Seg::Key(k, _) => {
+            let pos = match &*cur {
+                Json::Object(m) => m.iter().position(|(kk, _, _)| kk == k),
+                _ => return Ok(()),
+            };
+            match pos {
+                Some(_) if rest.is_empty() => Err(ArrayInsertError::NotArray),
+                Some(pos) => {
+                    let Json::Object(m) = cur else { unreachable!() };
+                    array_insert_step(&mut m[pos].2, rest, ends_in_index, value)
+                }
+                None if !ends_in_index => Err(ArrayInsertError::NotArray),
+                None => create_insert(cur, segs, value),
+            }
+        }
+        Seg::Index(idx) => {
+            let len = match &*cur {
+                Json::Array(a) => a.len(),
+                _ => return Ok(()),
+            };
+            let Json::Array(a) = cur else { unreachable!() };
+            match idx.resolve_read(len) {
+                Some(n) if n < len => {
+                    if rest.is_empty() {
+                        a.insert(n, value);
+                        Ok(())
+                    } else {
+                        array_insert_step(&mut a[n], rest, ends_in_index, value)
+                    }
+                }
+                _ => {
+                    let is_append =
+                        matches!(idx, Idx::FromEnd(0)) || matches!(idx, Idx::Abs(n) if *n == len);
+                    if !is_append {
+                        Ok(())
+                    } else if rest.is_empty() {
+                        a.push(value);
+                        Ok(())
+                    } else {
+                        create_insert(cur, segs, value)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Create the missing tail `segs` under `cur` as `json_insert` would.
+fn create_insert(cur: &mut Json, segs: &[Seg], value: Json) -> Result<(), ArrayInsertError> {
+    let mut work = cur.clone();
+    if let Some((last, _)) = segs.split_last()
+        && let Some(parent) = walk_to_parent_creating(&mut work, segs)
+        && write_leaf(parent, last, value, SetMode::Insert)
+    {
+        *cur = work;
+    }
+    Ok(())
+}
+
 /// Remove the element at `path` from `root` if present. Returns `None` if the
 /// path is malformed.
 pub fn remove_path(root: &mut Json, path: &str) -> Option<()> {
@@ -2243,7 +2401,7 @@ pub(crate) fn json_tvf_rows(
     // value, trailing bytes rejected); a text/numeric document is
     // parsed as JSON text. Either failure is `malformed JSON`.
     let root = match doc {
-        Value::Blob(b) => Json::from_jsonb(b),
+        Value::Blob(b) => blob_doc(b),
         _ => parse(&crate::func::ops::to_text(doc)),
     };
     let Some(root) = root else {

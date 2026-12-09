@@ -136,7 +136,18 @@ pub fn sqlite3_expr_code_generated_column(
     let e = sqlite3_column_gen_expr(p, tab, i_col)?;
     sqlite3_expr_code_copy(p, &e, reg_out)?;
     let aff = tab.a_col[i_col].affinity;
-    if aff >= SQLITE_AFF_TEXT {
+    if tab.a_col[i_col].col_flags & COLFLAG_VIRTUAL != 0 && tab.tab_flags & TF_STRICT != 0 {
+        // A VIRTUAL column of a STRICT table is type-checked as computed.
+        p.may_abort();
+        let p3 = 2 + i_col as i32;
+        p.v.add_op4(
+            OP_TypeCheck,
+            reg_out,
+            1,
+            p3,
+            P4::Table(Rc::new(tab.clone())),
+        );
+    } else if aff >= SQLITE_AFF_TEXT {
         p.v.add_op4(OP_Affinity, reg_out, 1, 0, P4::Dynamic(vec![aff]));
     }
     if i_addr != 0 {

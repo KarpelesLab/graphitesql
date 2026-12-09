@@ -241,7 +241,11 @@ impl ModCell {
             let mine = self.current();
             match found {
                 Some(f) if Rc::ptr_eq(&f, &mine) => {}
-                Some(f) if f.tab.borrow().b_in_txn && !mine.tab.borrow().b_in_txn => {
+                // (A table borrowed by an outer call is busy: `bLock`.)
+                Some(f)
+                    if f.tab.try_borrow().is_ok_and(|t| t.b_in_txn)
+                        && mine.tab.try_borrow().is_ok_and(|t| !t.b_in_txn) =>
+                {
                     *self.sh.borrow_mut() = f;
                 }
                 _ => {
@@ -1260,7 +1264,11 @@ impl VtabCursor for Fts3VtabCursor {
             self.sh = sh;
         }
         let sh = Rc::clone(&self.sh);
-        let mut pb = sh.tab.borrow_mut();
+        // A reentrant query of the table (its own content table) finds it
+        // borrowed by the outer one: that is C's `bLock`.
+        let Ok(mut pb) = sh.tab.try_borrow_mut() else {
+            return Err(rc_err(SQLITE_ERROR));
+        };
         let p = &mut *pb;
         if p.b_lock != 0 {
             return Err(rc_err(SQLITE_ERROR));

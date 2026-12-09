@@ -68,6 +68,10 @@ fn expr_select_usage(ms: &mut WhereMaskSet, s: &Select) -> Bitmask {
     mask |= sqlite3_where_expr_usage(ms, s.p_where.as_ref());
     mask |= sqlite3_where_expr_usage(ms, s.p_having.as_ref());
     for it in &s.p_src.a {
+        // `fg.isSubquery`: a FROM-clause subquery may be correlated too.
+        if let Some(sub) = &it.p_select {
+            mask |= expr_select_usage(ms, sub);
+        }
         if it.using.is_none() {
             mask |= sqlite3_where_expr_usage(ms, it.p_on.as_ref());
         }
@@ -75,6 +79,10 @@ fn expr_select_usage(ms: &mut WhereMaskSet, s: &Select) -> Bitmask {
         if it.func_args.is_some() {
             mask |= sqlite3_where_expr_list_usage(ms, it.func_args.as_ref());
         }
+    }
+    // The other arms of a compound (`pS = pS->pPrior`).
+    if let Some(prior) = &s.p_prior {
+        mask |= expr_select_usage(ms, prior);
     }
     mask
 }

@@ -29,6 +29,7 @@ use crate::value::{Collation, Value, cmp_values_coll_ref};
 use crate::vm::codegen::func::{SQLITE_FUNC_BUILTIN, SQLITE_FUNC_NEEDCOLL, SQLITE_RESULT_SUBTYPE};
 use crate::vm::codegen::vtab::VtabCtx;
 use crate::vm::opcodes::OP_CollSeq;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// `JSON_SUBTYPE` (json.c): the subtype of JSON text values (`'J'`).
@@ -40,6 +41,57 @@ fn is_json(m: &Mem) -> bool {
 }
 
 impl VdbeExec<'_> {
+    /// The error of `sqlite3NotPureFunc` when the date/time function `name`
+    /// called by the `OP_PureFunc` `op` (arguments at `p2..p2+argc`) reads
+    /// the clock, else `None`.
+    fn not_pure_date_call(
+        &self,
+        op: &VdbeOp,
+        name: &str,
+        p2: usize,
+        argc: usize,
+    ) -> Option<String> {
+        let (dates, modifiers): (core::ops::Range<usize>, core::ops::Range<usize>) = match name {
+            "date" | "time" | "datetime" | "julianday" | "unixepoch" => {
+                (p2..p2 + argc.min(1), p2 + argc.min(1)..p2 + argc)
+            }
+            "strftime" if argc >= 1 => (p2 + 1..p2 + argc.min(2), p2 + argc.min(2)..p2 + argc),
+            "timediff" => (p2..p2 + argc, p2 + argc..p2 + argc),
+            _ => return None,
+        };
+        let text = |i: usize| {
+            let m = &self.a_mem[i];
+            (m.flags & MEM_STR != 0
+                && m.flags & (MEM_NULL | MEM_BLOB | MEM_INT | MEM_INTREAL | MEM_REAL) == 0)
+                .then_some(&m.z[..])
+        };
+        let clock = dates.is_empty()
+            || dates.clone().any(|i| {
+                text(i).is_some_and(|z| {
+                    z.eq_ignore_ascii_case(b"now")
+                        || z.eq_ignore_ascii_case(b"subsec")
+                        || z.eq_ignore_ascii_case(b"subsecond")
+                })
+            })
+            || modifiers.clone().any(|i| {
+                text(i).is_some_and(|z| {
+                    z.eq_ignore_ascii_case(b"localtime") || z.eq_ignore_ascii_case(b"utc")
+                })
+            });
+        if !clock {
+            return None;
+        }
+        use crate::vm::codegen::resolve::{NC_GenCol, NC_IsCheck};
+        let ctx = if op.p5 & NC_IsCheck as u16 != 0 {
+            "a CHECK constraint"
+        } else if op.p5 & NC_GenCol as u16 != 0 {
+            "a generated column"
+        } else {
+            "an index"
+        };
+        Some(alloc::format!("non-deterministic use of {name}() in {ctx}"))
+    }
+
     /// `case OP_Function` / `case OP_PureFunc`.
     pub(crate) fn op_function(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         let P4::FuncCtx(def, argc) = &op.p4 else {
@@ -79,6 +131,15 @@ impl VdbeExec<'_> {
                 out.flags &= !MEM_SUBTYPE;
                 return Ok(());
             }
+        }
+        // `sqlite3NotPureFunc` (date.c): a date/time function asked for the
+        // current time ('now', no time value, 'localtime'/'utc') where it
+        // must be deterministic (a CHECK constraint, generated column or
+        // index expression: `OP_PureFunc`).
+        if op.opcode == crate::vm::opcodes::OP_PureFunc
+            && let Some(msg) = self.not_pure_date_call(op, &def.name, p2, argc)
+        {
+            return Err(Error::Error(msg));
         }
         // A function overloaded by a virtual table (xFindFunction): its
         // xSFunc, with the connection the module reads through.
@@ -128,9 +189,15 @@ impl VdbeExec<'_> {
         if def.func_flags & SQLITE_FUNC_BUILTIN == 0 {
             // The placeholder of sqlite3_overload_function (sqlite3InvalidFunction).
             if crate::vm::codegen::func::is_overload_placeholder(def) {
+                // The message names the function as registered: main.c
+                // overloads "MATCH" in upper case.
+                let name = if def.name.eq_ignore_ascii_case("match") {
+                    "MATCH"
+                } else {
+                    def.name.as_str()
+                };
                 return Err(Error::Error(alloc::format!(
-                    "unable to use function {} in the requested context",
-                    def.name
+                    "unable to use function {name} in the requested context"
                 )));
             }
             // The fts5 SQL functions (fts5_main.c).

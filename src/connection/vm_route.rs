@@ -527,6 +527,13 @@ impl Connection {
         if self.defensive.get() {
             f |= vm::codegen::vtab::SQLITE_DEFENSIVE;
         }
+        // `PRAGMA full_column_names` / `short_column_names` (result-column
+        // naming, `sqlite3GenerateColumnNames`).
+        {
+            use vm::codegen::select::{SQLITE_FullColNames, SQLITE_ShortColNames};
+            let names = u64::from(SQLITE_FullColNames | SQLITE_ShortColNames);
+            f |= (self.vm_pragma.borrow().flags & names) as u32;
+        }
         f
     }
 

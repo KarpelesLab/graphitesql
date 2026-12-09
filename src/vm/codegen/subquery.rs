@@ -95,6 +95,12 @@ pub struct SubqueryParse {
     pub renumber_sel_id: bool,
     /// `bHasExists`.
     pub b_has_exists: bool,
+    /// The `nTabRef` of each view this statement expanded (by `iDb` and
+    /// lower-cased name), counting the schema's own reference.
+    pub view_refs: alloc::collections::BTreeMap<(i32, String), u32>,
+    /// The views whose column names are being computed (C marks them with
+    /// `nCol = -1`): meeting one again is a circular definition.
+    pub views_busy: Vec<String>,
     /// `mSubrtnSig`.
     pub m_subrtn_sig: u8,
     /// The `P4_SUBRTNSIG` operands coded so far, in address order.
@@ -652,6 +658,18 @@ fn locate_table_item(p: &mut Parse, item: &mut SrcItem) -> Result<()> {
             }
         };
     let view = schema.find_view(&item.z_name).expect("located view");
+    // `pTab->nTabRef>=0xffff`: a view referenced too often (exponentially
+    // nested views) is an error, not an endless expansion.
+    let refs =
+        p.sq.view_refs
+            .entry((i_db, item.z_name.to_ascii_lowercase()))
+            .or_insert(1);
+    if *refs >= 0xffff {
+        let msg = format!("too many references to \"{}\": max 65535", view.name);
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    *refs += 1;
     let saved_view_db = core::mem::replace(&mut p.vars.fixed_db, (i_db != 1).then_some(i_db));
     let r = expand_view(p, item, view);
     p.vars.fixed_db = saved_view_db;
@@ -705,6 +723,20 @@ pub(crate) fn view_get_column_names(
     view: &crate::vm::schema::VmView,
 ) -> Result<Table> {
     crate::util::stack::check()?;
+    let key = view.name.to_ascii_lowercase();
+    if p.sq.views_busy.contains(&key) {
+        let msg = format!("view {} is circularly defined", view.name);
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    p.sq.views_busy.push(key);
+    let r = view_get_column_names_busy(p, view);
+    p.sq.views_busy.pop();
+    r
+}
+
+/// The body of [`view_get_column_names`], with `view` marked busy.
+fn view_get_column_names_busy(p: &mut Parse, view: &crate::vm::schema::VmView) -> Result<Table> {
     let n_tab = p.n_tab;
     let n_select = p.vars.n_select;
     let with = core::mem::take(&mut p.sq.with_stack);

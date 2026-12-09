@@ -2588,7 +2588,11 @@ fn expr_code_between_rest(
 /// node's subtree is not copied (a chain of BETWEENs would copy it at
 /// every level).
 fn register_copy(e: &Expr) -> Expr {
+    // A FULL JOIN … USING coalesce() (`SQLITE_AFF_DEFER`) takes its
+    // affinity from its first argument: keep the argument list.
     let deep = e.flags & EP_Collate != 0
+        || ((e.op == TK_FUNCTION || e.op2 == TK_FUNCTION)
+            && e.aff_expr == super::resolve::SQLITE_AFF_DEFER)
         || [e.op, e.op2].iter().any(|&op| {
             matches!(
                 op,

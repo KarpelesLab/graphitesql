@@ -320,6 +320,9 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
             return Err(Error::Error("no tables specified".to_string()));
         };
         let tab = it.p_tab.clone().expect("resolved table");
+        // longNames: `PRAGMA full_column_names=ON` + `short_column_names=OFF`.
+        let z_tab_name =
+            long_names(p).then(|| it.z_alias.clone().unwrap_or_else(|| tab.name.clone()));
         for col in &tab.a_col {
             // IsHiddenColumn (virtual-table area).
             if col.col_flags & crate::vm::schema::COLFLAG_HIDDEN != 0 {
@@ -328,9 +331,13 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
             let mut e = Expr::leaf(TK_ID);
             e.u_token = Some(col.name.clone());
             e.w_i_ofst = i_err_ofst;
+            let z_e_name = match &z_tab_name {
+                Some(t) => format!("{t}.{}", col.name),
+                None => col.name.clone(),
+            };
             sel.p_e_list.a.push(ExprListItem {
                 p_expr: e,
-                z_e_name: Some(col.name.clone()),
+                z_e_name: Some(z_e_name),
                 e_e_name: ENAME_NAME,
                 ..ExprListItem::default()
             });
@@ -338,6 +345,12 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
     }
     super::subquery::select_set_complex_result(sel);
     Ok(())
+}
+
+/// `selectExpander`'s `longNames`: an expanded `*` names its columns
+/// `TABLE.COLUMN` (`PRAGMA full_column_names=ON`, `short_column_names=OFF`).
+pub(super) fn long_names(p: &Parse) -> bool {
+    p.trig.db_flags & (SQLITE_FullColNames | SQLITE_ShortColNames) == SQLITE_FullColNames
 }
 
 /// The "no such table: X" of a `X.*` whose qualifier names no FROM term:
@@ -1634,14 +1647,23 @@ pub fn sqlite3_select_prep_tree(p: &mut Parse, sel: &mut Select) -> Result<()> {
     super::subquery::sqlite3_select_add_type_info(p, sel)
 }
 
-/// `sqlite3GenerateColumnNames` (short column names, the default): names
-/// come from the leftmost arm of a compound.
+/// `SQLITE_FullColNames` (`db->flags`, `PRAGMA full_column_names`).
+pub const SQLITE_FullColNames: u32 = 0x0000_0004;
+/// `SQLITE_ShortColNames` (`db->flags`, `PRAGMA short_column_names`, on by
+/// default).
+pub const SQLITE_ShortColNames: u32 = 0x0000_0040;
+
+/// `sqlite3GenerateColumnNames`: names come from the leftmost arm of a
+/// compound; `PRAGMA full_column_names` / `short_column_names` pick how a
+/// bare column is named.
 #[inline(never)]
 fn generate_column_names(p: &mut Parse, sel: &Select) {
     if !p.v.a_col_name.is_empty() {
         // pParse->colNamesSet
         return;
     }
+    let full_name = p.trig.db_flags & SQLITE_FullColNames != 0;
+    let src_name = p.trig.db_flags & SQLITE_ShortColNames != 0 || full_name;
     let mut sel = sel;
     while let Some(prior) = &sel.p_prior {
         sel = prior;
@@ -1651,16 +1673,21 @@ fn generate_column_names(p: &mut Parse, sel: &Select) {
         let e = &it.p_expr;
         let name: String = if it.z_e_name.is_some() && it.e_e_name == ENAME_NAME {
             it.z_e_name.clone().unwrap_or_default()
-        } else if e.op == TK_COLUMN {
+        } else if src_name && e.op == TK_COLUMN {
             let tab = e.y_tab.as_ref().expect("column table");
             let mut i_col = e.i_column as i32;
             if i_col < 0 {
                 i_col = tab.i_pkey as i32;
             }
-            if i_col < 0 {
+            let z_col = if i_col < 0 {
                 "rowid".to_string()
             } else {
                 tab.a_col[i_col as usize].name.clone()
+            };
+            if full_name {
+                format!("{}.{z_col}", tab.name)
+            } else {
+                z_col
             }
         } else {
             match &it.z_e_name {
