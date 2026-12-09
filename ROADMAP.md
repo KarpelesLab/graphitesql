@@ -85,13 +85,16 @@ a legacy job until deletion). Pages it writes are byte-identical to sqlite3's.
 
 ### 3.3 Extensions
 
-- **Features the 3.55 oracle has and graphitesql lacks** *(in progress)*: FTS3 and
-  FTS4 (+ fts4aux, fts3tokenize, matchinfo/offsets/snippet), `rtreenode`/
-  `rtreedepth`/`rtreecheck`, `geopoly_debug`, the `bytecode`/`tables_used`
-  (ENABLE_BYTECODE_VTAB), `sqlite_stmt` (ENABLE_STMTVTAB) and `carray`
-  (ENABLE_CARRAY) modules, and the shell's extension functions/modules (sha1/
-  sha3 family, base85, regexp, ieee754, completion, fsdir, zipfile/sqlar, …).
-
+- **Features the 3.55 oracle has and graphitesql lacks**: the shell's
+  `zipfile` / `sqlar` functions and module (need a zlib-identical deflate)
+  *(in progress)*. FTS3/FTS4, bytecode/tables_used, sqlite_stmt, carray and
+  the shell extension functions are done.
+- **FTS5**: a schema change in the middle of a transaction recreates the table
+  object and drops pending terms (FTS3 keeps its state on the pager);
+  `SELECT optimize(t) FROM t` (FTS3) fails: the VM runs a SELECT without write
+  access.
+- **Empty main database**: a script that only uses TEMP/attached databases
+  writes one page into the main file where sqlite3 leaves it empty.
 - **FTS5**: NEAR with ≥3 phrases falls back to a `_content` scan (perf);
   single-level merges over the page budget and prefix-index automerge past 64
   leaves use the bulk rebuild; in-transaction delete/update of committed docs
