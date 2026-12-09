@@ -689,14 +689,12 @@ pub fn sqlite3_src_list_vtab(
     let tab = match sqlite3_locate_vtab(p, schema, name)? {
         Some(tab) => tab,
         None => {
-            // An eponymous table (main schema only), unless a table or
-            // view of that name exists.
-            if schema.is_some_and(|s| !s.eq_ignore_ascii_case("main"))
-                || !matches!(
-                    super::build::sqlite3_locate_db(p, schema, name),
-                    Ok(super::build::Located::Missing(_))
-                )
-            {
+            // An eponymous table (sqlite3LocateTable finds it whatever the
+            // qualifier), unless a table or view of that name exists.
+            if !matches!(
+                super::build::sqlite3_locate_db(p, schema, name),
+                Ok(super::build::Located::Missing(_))
+            ) {
                 return Ok(None);
             }
             match sqlite3_vtab_eponymous_table(name)? {
@@ -761,8 +759,8 @@ pub fn sqlite3_create_virtual_table(p: &mut Parse, cvt: &ast::CreateVirtualTable
     }
     // sqlite3StartTable(pParse, pName1, pName2, 0, 0, 1, ifNotExists)
     let i_db = ddl::two_part_name(p, cvt.schema.as_deref())?;
-    if p.nested == 0 && cvt.name.len() >= 7 && cvt.name[..7].eq_ignore_ascii_case("sqlite_") {
-        return Err(Error::Unsupported("vm: reserved object name"));
+    if p.nested == 0 {
+        ddl::check_object_name(&cvt.name)?;
     }
     let z_db = String::from(p.db_name(i_db));
     if !auth_check(
@@ -774,16 +772,19 @@ pub fn sqlite3_create_virtual_table(p: &mut Parse, cvt: &ast::CreateVirtualTable
     )? {
         return Ok(());
     }
-    if ddl::find_table_obj_in(p, i_db, &cvt.name).is_some() {
+    if let Some(o) = ddl::find_table_obj_in(p, i_db, &cvt.name) {
         if !cvt.if_not_exists {
-            return Err(Error::Unsupported("vm: table already exists"));
+            return Err(ddl::already_exists(p, o, "table"));
         }
         p.code_verify_schema(i_db);
         ddl::sqlite3_force_not_read_only(p);
         return Ok(());
     }
     if ddl::find_index_obj_in(p, i_db, &cvt.name).is_some() {
-        return Err(Error::Unsupported("vm: index of the same name"));
+        return Err(Error::Error(alloc::format!(
+            "there is already an index named {}",
+            cvt.name
+        )));
     }
     p.begin_write_operation(true, i_db);
     p.v.add_op0(OP_VBegin);
@@ -839,13 +840,8 @@ pub fn src_item_vtab(p: &mut Parse, t: &ast::TableRef) -> Result<Option<SrcItem>
     let tab = match sqlite3_locate_vtab(p, t.schema.as_deref(), &t.name)? {
         Some(tab) => tab,
         None => {
-            // An eponymous table lives in the main schema.
-            if t.schema
-                .as_deref()
-                .is_some_and(|s| !s.eq_ignore_ascii_case("main"))
-            {
-                return Ok(None);
-            }
+            // An eponymous table: sqlite3LocateTable finds it whatever the
+            // qualifier.
             match super::build::sqlite3_locate_db(p, t.schema.as_deref(), &t.name) {
                 Ok(super::build::Located::Missing(_)) => {}
                 _ => return Ok(None),

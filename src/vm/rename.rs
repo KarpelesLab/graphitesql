@@ -54,14 +54,18 @@ pub const DROP_COLUMN: &str = "sqlite_drop_column";
 /// `sqlite_rename_quotefix(DB,SQL)`.
 pub const RENAME_QUOTEFIX: &str = "sqlite_rename_quotefix";
 
+/// `sqlite_fail(MSG,CODE)`.
+pub const FAIL: &str = "sqlite_fail";
+
 /// The `(name, nArg)` of every function of this module
 /// (`sqlite3AlterFunctions`).
-pub const FUNCS: [(&str, i16); 5] = [
+pub const FUNCS: [(&str, i16); 6] = [
     (RENAME_COLUMN, 9),
     (RENAME_TABLE, 7),
     (RENAME_TEST, 7),
     (DROP_COLUMN, 3),
     (RENAME_QUOTEFIX, 2),
+    (FAIL, 2),
 ];
 
 /// Whether `name` is one of the functions of this module.
@@ -89,8 +93,11 @@ pub struct RenameFlags {
 /// `Ok(value)` for a result, `Err(Error::Error(msg))` for
 /// `sqlite3_result_error`).
 pub fn call(name: &str, args: &[Value], schema: &Schema, flags: RenameFlags) -> Result<Value> {
-    let cat = Catalog::of(schema)?;
     let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
+    if name == FAIL {
+        return Err(fail_constraint_func(&arg(0), &arg(1)));
+    }
+    let cat = Catalog::of(schema)?;
     match name {
         RENAME_COLUMN => rename_column_func(&cat, flags, &arg),
         RENAME_TABLE => rename_table_func(&cat, flags, &arg),
@@ -98,6 +105,16 @@ pub fn call(name: &str, args: &[Value], schema: &Schema, flags: RenameFlags) -> 
         DROP_COLUMN => drop_column_func(&cat, flags, &arg),
         RENAME_QUOTEFIX => rename_quotefix_func(&cat, flags, &arg),
         _ => Err(Error::Unsupported("vm: unknown ALTER function")),
+    }
+}
+
+/// `failConstraintFunc`: the error `sqlite_fail(MSG, CODE)` raises
+/// (`sqlite3_result_error` + `sqlite3_result_error_code`).
+fn fail_constraint_func(msg: &Value, code: &Value) -> Error {
+    let z = text(msg).unwrap_or_default();
+    match int(code) {
+        19 => Error::Constraint(z),
+        _ => Error::Error(z),
     }
 }
 

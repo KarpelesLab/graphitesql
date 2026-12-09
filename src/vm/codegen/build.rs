@@ -75,6 +75,19 @@ pub fn code_table_locks(p: &mut Parse) {
     }
 }
 
+/// `sqlite3IsReadOnly` (delete.c) of an ordinary table outside a nested
+/// parse: the schema table (`TF_Readonly`, root page 1) may not be
+/// modified (`PRAGMA writable_schema` is always off here).
+pub fn sqlite3_is_read_only(tab: &Table) -> Result<()> {
+    if tab.tnum == 1 && !tab.is_virtual() {
+        return Err(Error::Error(format!(
+            "table {} may not be modified",
+            tab.name
+        )));
+    }
+    Ok(())
+}
+
 /// `sqlite3OpenTable` (insert.c): open cursor `i_cur` on table `tab`.
 ///
 /// A WITHOUT ROWID table opens its PRIMARY KEY index.

@@ -95,10 +95,7 @@ pub fn check_dml_table(tab: &Table) -> Result<()> {
 /// (foreign keys only matter with enforcement on, which the router keeps on
 /// the legacy engine).
 fn check_insert_table(tab: &Table) -> Result<()> {
-    if tab.name.len() >= 7 && tab.name[..7].eq_ignore_ascii_case("sqlite_") {
-        return Err(Error::Unsupported("vm: DML on internal tables"));
-    }
-    Ok(())
+    super::build::sqlite3_is_read_only(tab)
 }
 
 /// The `OE_*` code of an `OR <conflict>` clause.

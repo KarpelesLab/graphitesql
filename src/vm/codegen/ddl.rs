@@ -21,7 +21,7 @@ use super::txn::{self, SAVEPOINT_BEGIN, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK};
 use super::vacuum;
 use crate::error::{Error, Result};
 use crate::schema::{ObjectType, SchemaObject};
-use crate::sql::ast::{self, ColumnConstraint, Statement, TableConstraint};
+use crate::sql::ast::{self, ColumnConstraint, Statement};
 use crate::sql::token::Token;
 use crate::vm::opcodes::*;
 use crate::vm::schema::{
@@ -51,8 +51,6 @@ const SQLITE_MAX_FILE_FORMAT: i32 = 4;
 const SCHEMA_ROOT: i32 = 1;
 /// `PAGER_JOURNALMODE_QUERY`.
 const PAGER_JOURNALMODE_QUERY: i32 = -1;
-/// `SQLITE_MAX_COLUMN`.
-const SQLITE_MAX_COLUMN: usize = 2000;
 
 /// The DDL compilers' share of `Parse` and of the connection (`db`).
 #[derive(Debug, Clone)]
@@ -98,6 +96,13 @@ pub struct DdlParse {
     /// The iteration order of each database's `tblHash` (by `iDb`), as
     /// the connection's history left it (`None`: a fresh load's).
     pub tbl_hash_order: Vec<Option<Vec<String>>>,
+    /// `db->aLimit[SQLITE_LIMIT_COLUMN]` (added at the end).
+    pub column_limit: i32,
+    /// `db->aLimit[SQLITE_LIMIT_TRIGGER_STEPS]` (added at the end).
+    pub trigger_steps_limit: i32,
+    /// Compiling for `EXPLAIN QUERY PLAN` (`pParse->explain == 2`; added at
+    /// the end).
+    pub eqp: bool,
 }
 
 impl Default for DdlParse {
@@ -118,6 +123,9 @@ impl Default for DdlParse {
             temp_open: false,
             pragma_conn: None,
             tbl_hash_order: Vec::new(),
+            column_limit: 2000,
+            trigger_steps_limit: 1_000_000,
+            eqp: false,
         }
     }
 }
@@ -129,6 +137,9 @@ pub fn sqlite3_prepare_ddl(p: &mut Parse, stmt: &Statement) -> Result<()> {
     // context (`vm_route_ddl` fills it in); without it, decline.
     if p.ddl.z_sql.is_none() {
         return Err(Error::Unsupported("vm: DDL without its context"));
+    }
+    if p.ddl.eqp {
+        p.explain = 2;
     }
     match stmt {
         Statement::Begin(ty) => txn::sqlite3_begin_transaction(p, *ty)?,
@@ -307,10 +318,12 @@ fn temp_keyword(p: &Parse) -> bool {
 }
 
 /// `sqlite3CheckObjectName`: a user object may not use the `sqlite_`
-/// prefix. The error is the legacy engine's to report.
-fn check_object_name(z: &str) -> Result<()> {
+/// prefix.
+pub(super) fn check_object_name(z: &str) -> Result<()> {
     if z.len() >= 7 && z.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_") {
-        return Err(Error::Unsupported("vm: reserved object name"));
+        return Err(Error::Error(format!(
+            "object name reserved for internal use: {z}"
+        )));
     }
     Ok(())
 }
@@ -439,6 +452,8 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
     });
     // sNameToken / sLastToken: the nested statement's own text.
     let save_sql = p.ddl.z_sql.replace(String::from(sql));
+    // PARSE_TAIL is zeroed: a nested statement has no plan lines.
+    let save_explain = core::mem::take(&mut p.explain);
     p.nested += 1;
     let r = match &stmt {
         Statement::Insert(i) => super::insert::sqlite3_insert(p, i),
@@ -461,84 +476,104 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
         _ => Err(Error::Unsupported("vm: nested statement kind")),
     };
     p.nested -= 1;
+    p.explain = save_explain;
     p.ddl.z_sql = save_sql;
     p.schema = save_schema;
     p.vars = save_vars;
     r
 }
 
-/// Reject `CREATE TABLE` shapes whose build.c checks are not ported (the
-/// legacy engine then runs, and reports errors for, the statement).
-fn create_table_shape_ok(ct: &ast::CreateTable) -> Result<()> {
-    let unsupported = Err(Error::Unsupported("vm: CREATE TABLE shape not ported"));
-    if ct.as_select.is_some() && !ct.columns.is_empty()
-        || ct.without_rowid
-        || ct.bad_table_option.is_some()
-        || ct.columns.len() > SQLITE_MAX_COLUMN
-    {
-        return unsupported;
+/// Whether the unknown table option `opt` is the statement's last token:
+/// its parser action then runs on the same lookahead as `sqlite3EndTable`,
+/// whose error (if any) replaces "unknown table option".
+fn table_option_is_last(z: &str, opt: &str) -> bool {
+    let Ok(toks) = crate::sql::token::tokenize(z) else {
+        return true;
+    };
+    toks.iter()
+        .rev()
+        .find(|t| t.token != Token::Semicolon)
+        .is_some_and(|t| z[t.start..t.end].eq_ignore_ascii_case(opt))
+}
+
+/// The `%T` table token of the `n`-th (0-based) `REFERENCES` clause of
+/// `z`: its text as written, and its offset.
+pub(super) fn references_token(z: &str, n: usize) -> Option<(String, usize)> {
+    let toks = crate::sql::token::tokenize(z).ok()?;
+    let i = toks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| matches!(&t.token, Token::Word(w) if w.eq_ignore_ascii_case("references")))
+        .nth(n)?
+        .0;
+    let t = toks.get(i + 1)?;
+    Some((String::from(&z[t.start..t.end]), t.start))
+}
+
+/// The offset of a name-resolution error in a schema expression parsed
+/// from the statement being compiled (its nodes carry `EP_FromDDL`, so
+/// none was recorded): the errors SQLite locates at a token (`no such
+/// column`, the `NotValid` family) are left for the router to locate in
+/// the statement text; the function errors carry no position.
+pub(super) fn located_error_offset(p: &Parse) -> super::resolve::ErrOffset {
+    const LOCATED: &[&str] = &[
+        "no such column: ",
+        "ambiguous column name: ",
+        "parameters prohibited in ",
+        "subqueries prohibited in ",
+        "the \".\" operator prohibited in ",
+    ];
+    match p.z_err_msg.as_deref() {
+        Some(m) if LOCATED.iter().any(|l| m.starts_with(l)) => super::resolve::ErrOffset::Unknown,
+        _ => super::resolve::ErrOffset::None,
     }
-    for (i, c) in ct.columns.iter().enumerate() {
-        if ct.columns[..i]
+}
+
+/// The name resolution of `sqlite3EndTable`: the CHECK constraints
+/// (`NC_IsCheck`), then each generated column's expression (`NC_GenCol`),
+/// by `sqlite3ResolveSelfReference`. The authorizer sees the column reads
+/// and function calls.
+fn end_table_resolve(p: &mut Parse, tab: &Table) -> Result<()> {
+    use super::resolve::{NC_GenCol, NC_IsCheck, NameContext, sqlite3_resolve_expr_names};
+    use super::tree::{SrcItem, SrcList};
+    let tab_rc = Rc::new(tab.clone());
+    let exprs = tab.checks.iter().map(|e| (e, NC_IsCheck)).chain(
+        tab.a_col
             .iter()
-            .any(|d| d.name.eq_ignore_ascii_case(&c.name))
-        {
-            return unsupported;
-        }
-        if ct.strict {
-            let ok = c.type_name.as_deref().is_some_and(|t| {
-                ["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"]
-                    .iter()
-                    .any(|k| t.eq_ignore_ascii_case(k))
-            });
-            if !ok {
-                return unsupported;
-            }
-        }
-        for k in &c.constraints {
-            match k {
-                ColumnConstraint::PrimaryKey { .. } => {}
-                ColumnConstraint::NotNull(_) | ColumnConstraint::Unique(_) => {}
-                ColumnConstraint::Default(e, _) => {
-                    // sqlite3ExprIsConstantOrFunction: plain literals only.
-                    let lit = match e {
-                        ast::Expr::Literal(_) => true,
-                        ast::Expr::Unary { expr, .. } => matches!(
-                            &**expr,
-                            ast::Expr::Literal(ast::Literal::Integer(_) | ast::Literal::Real(_))
-                        ),
-                        _ => false,
-                    };
-                    if !lit {
-                        return unsupported;
-                    }
-                }
-                ColumnConstraint::Collate(z) => {
-                    if crate::vm::schema::sqlite3_locate_coll_seq(z).is_none() {
-                        return unsupported;
-                    }
-                }
-                ColumnConstraint::Check(..)
-                | ColumnConstraint::References(_)
-                | ColumnConstraint::Generated { .. } => return unsupported,
-            }
-        }
-    }
-    for c in &ct.constraints {
-        match c {
-            TableConstraint::PrimaryKey(..) | TableConstraint::Unique(..) => {}
-            TableConstraint::Check(..) | TableConstraint::ForeignKey(_) => return unsupported,
+            .filter_map(|c| c.generated.as_ref())
+            .map(|e| (e, NC_GenCol)),
+    );
+    for (e, flags) in exprs {
+        let mut x = super::tree::expr_from_ddl_ast(e, &mut p.vars)?;
+        let mut src = SrcList {
+            a: alloc::vec![SrcItem {
+                z_name: tab.name.clone(),
+                p_tab: Some(Rc::clone(&tab_rc)),
+                i_cursor: -1,
+                ..SrcItem::default()
+            }],
+        };
+        let mut nc = NameContext {
+            p_src_list: Some(&mut src),
+            nc_flags: flags | super::resolve::NC_IsDDL,
+        };
+        if let Err(e) = sqlite3_resolve_expr_names(p, &mut nc, &mut x) {
+            p.err_offset = located_error_offset(p);
+            return Err(e);
         }
     }
     Ok(())
 }
 
 /// `CREATE TABLE` (parse.y `create_table` + `create_table_args`):
-/// `sqlite3StartTable`, the implied indexes of `sqlite3AddPrimaryKey` /
-/// `sqlite3AddUnique` (`sqlite3CreateIndex` with no table name), and
+/// `sqlite3StartTable`, the parse actions of the column definitions and
+/// table constraints (with the implied indexes of `sqlite3AddPrimaryKey` /
+/// `sqlite3AddUnique`, `sqlite3CreateIndex` with no table name), and
 /// `sqlite3EndTable`.
 pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> {
-    create_table_shape_ok(ct)?;
+    if ct.as_select.is_some() && !ct.columns.is_empty() {
+        return Err(Error::Unsupported("vm: CREATE TABLE shape not ported"));
+    }
     // sqlite3StartTable
     let is_temp = temp_keyword(p);
     let i_db = two_part_name(p, ct.schema.as_deref())?;
@@ -565,31 +600,91 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
     {
         return Ok(());
     }
-    if find_table_obj_in(p, i_db, &ct.name).is_some() {
+    if let Some(o) = find_table_obj_in(p, i_db, &ct.name) {
         if !ct.if_not_exists {
-            return Err(Error::Unsupported("vm: table already exists"));
+            return Err(already_exists(p, o, "table"));
         }
         p.code_verify_schema(i_db);
         sqlite3_force_not_read_only(p);
         return Ok(());
     }
     if find_index_obj_in(p, i_db, &ct.name).is_some() {
-        return Err(Error::Unsupported("vm: index of the same name"));
+        return Err(Error::Error(format!(
+            "there is already an index named {}",
+            ct.name
+        )));
     }
     if let Some(select) = &ct.as_select {
         // CREATE TABLE … AS SELECT: no column list, no implied indexes.
         sqlite3_start_table_code(p, i_db, false);
         return sqlite3_end_table_code(p, i_db, &ct.name, false, "table", "", Some(select));
     }
+    // sqlite3AddDefaultValue: the authorizer sees each DEFAULT's functions.
+    for cd in &ct.columns {
+        for k in &cd.constraints {
+            if let ColumnConstraint::Default(e, _) = k
+                && crate::vm::schema::default_is_constant(e)
+            {
+                super::auth::sqlite3_func_auth(p, e)?;
+            }
+        }
+    }
+    // The parse actions, then sqlite3EndTable's checks.
     let mut attempts = Vec::new();
-    let mut tab = crate::vm::schema::start_table_attempts(ct, 0, &mut attempts)
-        .ok_or(Error::Unsupported("vm: CREATE TABLE shape not ported"))?;
+    let max_col = usize::try_from(p.ddl.column_limit).unwrap_or(0);
+    let built = crate::vm::schema::build_table(ct, 0, &mut attempts, true, max_col);
+    // An unknown table option stops the parse unless it is the last token
+    // (then sqlite3EndTable runs too, and its error wins).
+    let bad_option = ct.bad_table_option.as_deref().map(|o| {
+        let last = z_sql(p).map_or(true, |z| table_option_is_last(z, o));
+        (Error::Error(format!("unknown table option: {o}")), last)
+    });
+    use crate::vm::schema::TableError;
+    let mut tab = match built {
+        Ok(t) => t,
+        Err(TableError::Parse(m)) => return Err(Error::Error(m)),
+        Err(TableError::FkOneColumn(col, n)) => {
+            let (raw, ofs) = references_token(z_sql(p)?, n).ok_or(Error::Unsupported(
+                "vm: cannot locate the REFERENCES table token",
+            ))?;
+            return Err(Error::ErrorAt(
+                format!("foreign key on {col} should reference only one column of table {raw}"),
+                ofs,
+            ));
+        }
+        Err(TableError::End(m)) => {
+            return Err(match bad_option {
+                Some((e, false)) => e,
+                _ => Error::Error(m),
+            });
+        }
+        Err(TableError::Unmodelled) => {
+            return Err(Error::Unsupported("vm: CREATE TABLE shape not ported"));
+        }
+    };
+    if let Some((e, false)) = bad_option {
+        return Err(e);
+    }
     tab.i_db = i_db;
+    // A resolution error does not stop sqlite3EndTable: the generated-column
+    // count's error replaces it.
+    let resolved = end_table_resolve(p, &tab);
+    if !crate::vm::schema::has_non_generated_column(&tab) {
+        let msg = String::from("must have at least one non-generated column");
+        p.z_err_msg = Some(msg.clone());
+        p.err_offset = super::resolve::ErrOffset::None;
+        return Err(Error::Error(msg));
+    }
+    resolved?;
+    if let Some((e, _)) = bad_option {
+        return Err(e);
+    }
     let z_stmt = format!("CREATE TABLE {}", name_to_end(z_sql(p)?, "table")?);
     sqlite3_start_table_code(p, i_db, false);
     // The implied UNIQUE / PRIMARY KEY indexes, in the order the parser
     // met them: each is authorized (and its columns resolved) even when it
     // is merged into an earlier identical index, which emits nothing.
+    let mut noops: Vec<(String, i32)> = Vec::new();
     for (name, cols, created) in attempts {
         let code = if i_db == 1 {
             action::CREATE_TEMP_INDEX
@@ -612,10 +707,51 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
         if created {
             let (addr, _) = sqlite3_create_index_code(p, i_db, &tab, &name, None)?;
             p.v.jump_here(addr);
+            noops.push((name, addr));
+        }
+    }
+    if !tab.has_rowid() {
+        // convertToWithoutRowidTable: the table b-tree is an index b-tree,
+        // and the PRIMARY KEY index's own b-tree and schema row are skipped
+        // (its OP_Noop becomes an OP_Goto past them).
+        p.v.change_p3(p.ddl.addr_cr_tab, BTREE_BLOBKEY);
+        if let Some(pk) = tab.pk_index()
+            && let Some((_, addr)) = noops.iter().find(|(n, _)| *n == pk.name)
+        {
+            p.v.change_opcode(*addr, OP_Goto);
         }
     }
     let autoinc = tab.tab_flags & crate::vm::schema::TF_AUTOINCREMENT != 0;
-    sqlite3_end_table_code(p, i_db, &tab.name, autoinc, "table", &z_stmt, None)
+    sqlite3_end_table_code(p, i_db, &tab.name, autoinc, "table", &z_stmt, None)?;
+    // Test for cycles in generated columns and illegal expressions in CHECK
+    // constraints and in DEFAULT clauses.
+    if tab.tab_flags & crate::vm::schema::TF_HAS_GENERATED != 0 {
+        let z = format!(
+            "SELECT*FROM\"{}\".\"{}\"",
+            quote_w(&z_db),
+            quote_w(&tab.name)
+        );
+        p.v.add_op4(OP_SqlExec, 0x0001, 0, 0, P4::Dynamic(z.into_bytes()));
+    }
+    Ok(())
+}
+
+/// `%s %T already exists` of `sqlite3StartTable` for the existing table or
+/// view `o` (`kw`: the keyword before the name in the statement, whose
+/// token `%T` prints and records the error offset of).
+pub(super) fn already_exists(p: &Parse, o: &SchemaObject, kw: &str) -> Error {
+    let what = if o.obj_type == ObjectType::View {
+        "view"
+    } else {
+        "table"
+    };
+    match z_sql(p)
+        .ok()
+        .and_then(|z| super::attach::create_name_token(z, kw))
+    {
+        Some((raw, ofs)) => Error::ErrorAt(format!("{what} {raw} already exists"), ofs),
+        None => Error::Error(format!("{what} {} already exists", o.name)),
+    }
 }
 
 /// `sqlite3AuthReadCol` of an index column being resolved: a denied read
@@ -773,12 +909,111 @@ fn sqlite3_end_table_code(
     Ok(())
 }
 
+/// Resolve `e` against `tab` alone (`sqlite3ResolveSelfReference`, the
+/// table's cursor -1) in name context `flags`.
+fn resolve_self_reference(p: &mut Parse, tab: &Rc<Table>, e: &ast::Expr, flags: u32) -> Result<()> {
+    use super::resolve::{NameContext, sqlite3_resolve_expr_names};
+    use super::tree::{SrcItem, SrcList};
+    let mut x = super::tree::expr_from_ddl_ast(e, &mut p.vars)?;
+    let mut src = SrcList {
+        a: alloc::vec![SrcItem {
+            z_name: tab.name.clone(),
+            p_tab: Some(Rc::clone(tab)),
+            i_cursor: -1,
+            ..SrcItem::default()
+        }],
+    };
+    let mut nc = NameContext {
+        p_src_list: Some(&mut src),
+        nc_flags: flags | super::resolve::NC_IsDDL,
+    };
+    sqlite3_resolve_expr_names(p, &mut nc, &mut x)
+}
+
+/// The name resolution of `sqlite3CreateIndex` for a `CREATE INDEX`: the
+/// partial-index WHERE, then each term (a string term names a column:
+/// `sqlite3StringToId`) and its collating sequence.
+fn create_index_resolve(p: &mut Parse, tab: &Rc<Table>, ci: &ast::CreateIndex) -> Result<()> {
+    use super::resolve::{NC_IdxExpr, NC_PartIdx};
+    if let Some(w) = &ci.where_clause
+        && let Err(e) = resolve_self_reference(p, tab, w, NC_PartIdx)
+    {
+        // sqlite3CreateIndex goes on to resolve the first term, whose walk
+        // stops after its root node (pParse->nErr): an error there (a
+        // function's) replaces the WHERE clause's.
+        let msg = p.z_err_msg.clone();
+        if let Some(t) = ci.columns.first()
+            && matches!(
+                t.expr,
+                ast::Expr::Function { .. } | ast::Expr::Column { .. }
+            )
+            && let Err(e2) = resolve_self_reference(p, tab, &t.expr, NC_IdxExpr)
+        {
+            return Err(e2);
+        }
+        p.z_err_msg = msg;
+        return Err(e);
+    }
+    for t in &ci.columns {
+        let (inner, coll) = match &t.expr {
+            ast::Expr::Collate { expr, collation } => (&**expr, Some(collation.as_str())),
+            e => (e, None),
+        };
+        let id;
+        let e = match inner {
+            ast::Expr::Literal(ast::Literal::Str(z)) => {
+                id = ast::Expr::Column {
+                    schema: None,
+                    table: None,
+                    column: z.clone(),
+                    quoted: false,
+                    span: ast::Span::none(),
+                };
+                &id
+            }
+            e => e,
+        };
+        resolve_self_reference(p, tab, e, NC_IdxExpr)?;
+        let z_coll = coll.map(String::from).or_else(|| match e {
+            ast::Expr::Column {
+                table: None,
+                column,
+                ..
+            } => tab
+                .column_index(column)
+                .and_then(|j| tab.a_col[j].z_coll.clone()),
+            _ => None,
+        });
+        if let Some(z) = z_coll
+            && crate::vm::schema::sqlite3_locate_coll_seq(&z).is_none()
+        {
+            let msg = format!("no such collation sequence: {z}");
+            p.z_err_msg = Some(msg.clone());
+            return Err(Error::Error(msg));
+        }
+    }
+    Ok(())
+}
+
 /// `CREATE [UNIQUE] INDEX` (`sqlite3CreateIndex` with a table name).
 pub fn sqlite3_create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> {
+    let r = create_index(p, ci);
+    if matches!(r, Err(Error::Error(_))) && p.z_err_msg.is_some() {
+        // The index expressions were parsed from this statement.
+        p.err_offset = located_error_offset(p);
+    }
+    r
+}
+
+/// [`sqlite3_create_index`].
+fn create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> {
     let mut i_db = two_part_name(p, ci.schema.as_deref())?;
     // sqlite3HasExplicitNulls
-    if ci.columns.iter().any(|t| t.nulls_first.is_some()) {
-        return Err(Error::Unsupported("vm: NULLS FIRST/LAST in an index"));
+    if let Some(nf) = ci.columns.iter().find_map(|t| t.nulls_first) {
+        return Err(Error::Error(format!(
+            "unsupported use of NULLS {}",
+            if nf { "FIRST" } else { "LAST" }
+        )));
     }
     // sqlite3SrcListLookup: an unqualified index on a TEMP table is TEMP's.
     if ci.schema.is_none()
@@ -789,46 +1024,53 @@ pub fn sqlite3_create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> 
         i_db = 1;
     }
     // sqlite3FixSrcList + sqlite3LocateTableItem: the table must be in
-    // database `i_db`; views, virtual tables and unknown tables are the
-    // legacy engine's to report.
+    // database `i_db`.
     let tab = match p.db_schema(i_db).find_table(&ci.table) {
         Some(t) => Rc::clone(t),
-        None => return Err(Error::Unsupported("vm: CREATE INDEX target not modelled")),
+        None => {
+            if super::build::schema_table_db(p, Some(p.db_name(i_db)), &ci.table).is_some() {
+                return Err(Error::Error(format!(
+                    "table {} may not be indexed",
+                    schema_table_name(i_db)
+                )));
+            }
+            return Err(match find_table_obj_in(p, i_db, &ci.table) {
+                None => Error::Error(format!("no such table: {}.{}", p.db_name(i_db), ci.table)),
+                Some(o) if o.obj_type == ObjectType::View => {
+                    Error::Error(String::from("views may not be indexed"))
+                }
+                Some(o)
+                    if o.sql.as_deref().is_some_and(|z| {
+                        z.len() >= 14 && z[..14].eq_ignore_ascii_case("create virtual")
+                    }) =>
+                {
+                    Error::Error(String::from("virtual tables may not be indexed"))
+                }
+                Some(_) => Error::Unsupported("vm: CREATE INDEX target not modelled"),
+            });
+        }
     };
-    // "table %s may not be indexed"
-    check_object_name(&tab.name)?;
+    if tab.name.len() >= 7 && tab.name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_") {
+        return Err(Error::Error(format!(
+            "table {} may not be indexed",
+            tab.name
+        )));
+    }
     check_object_name(&ci.name)?;
     if find_table_obj_in(p, i_db, &ci.name).is_some() {
-        return Err(Error::Unsupported(
-            "vm: there is already a table of that name",
-        ));
+        return Err(Error::Error(format!(
+            "there is already a table named {}",
+            ci.name
+        )));
     }
     if find_index_obj_in(p, i_db, &ci.name).is_some() {
         if !ci.if_not_exists {
-            return Err(Error::Unsupported("vm: index already exists"));
+            return Err(Error::Error(format!("index {} already exists", ci.name)));
         }
         p.code_verify_schema(i_db);
         sqlite3_force_not_read_only(p);
         return Ok(());
     }
-    for t in &ci.columns {
-        // `the "." operator prohibited in index expressions`
-        // (sqlite3ResolveNotValid) is the legacy engine's to report.
-        let mut dotted = false;
-        ast::walk_shallow(&t.expr, &mut |e| {
-            dotted |= matches!(e, ast::Expr::Column { table: Some(_), .. });
-        });
-        if dotted {
-            return Err(Error::Unsupported("vm: qualified column in an index"));
-        }
-        if let ast::Expr::Collate { collation, .. } = &t.expr
-            && crate::vm::schema::sqlite3_locate_coll_seq(collation).is_none()
-        {
-            return Err(Error::Unsupported("vm: unknown collation"));
-        }
-    }
-    let ix = crate::vm::schema::create_index_from_ast(&tab, ci, 0)
-        .ok_or(Error::Unsupported("vm: CREATE INDEX shape not ported"))?;
     // The authorizer: the schema-table write, the index, then the
     // resolution of the partial-index WHERE and of each column.
     let z_db = String::from(p.db_name(i_db));
@@ -875,6 +1117,11 @@ pub fn sqlite3_create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> 
         p.err_offset = off;
         return Err(e);
     }
+    // sqlite3ResolveSelfReference of the partial-index WHERE (NC_PartIdx)
+    // and of each term (NC_IdxExpr), and each term's collating sequence.
+    super::auth::without_auth(p, |p| create_index_resolve(p, &tab, ci))?;
+    let ix = crate::vm::schema::create_index_from_ast(&tab, ci, 0)
+        .ok_or(Error::Unsupported("vm: CREATE INDEX shape not ported"))?;
     let z_stmt = format!(
         "CREATE{} INDEX {}",
         if ci.unique { " UNIQUE" } else { "" },
@@ -1026,16 +1273,19 @@ pub fn sqlite3_create_view(p: &mut Parse, cv: &ast::CreateView) -> Result<()> {
     {
         return Ok(());
     }
-    if find_table_obj_in(p, i_db, &cv.name).is_some() {
+    if let Some(o) = find_table_obj_in(p, i_db, &cv.name) {
         if !cv.if_not_exists {
-            return Err(Error::Unsupported("vm: view already exists"));
+            return Err(already_exists(p, o, "view"));
         }
         p.code_verify_schema(i_db);
         sqlite3_force_not_read_only(p);
         return Ok(());
     }
     if find_index_obj_in(p, i_db, &cv.name).is_some() {
-        return Err(Error::Unsupported("vm: index of the same name"));
+        return Err(Error::Error(format!(
+            "there is already an index named {}",
+            cv.name
+        )));
     }
     // sqlite3FixSelect: a view outside TEMP references its own database only.
     let (name, ofs) = super::attach::create_name_token(z_sql(p)?, "view")
@@ -1256,23 +1506,47 @@ fn sqlite3_fk_drop_table(p: &mut Parse, d: &ast::Drop, i_db: i32, tab: &Table) -
 }
 
 pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result<()> {
-    // The catalog tables are found by sqlite3LocateTable even though they
-    // have no sqlite_schema row: tableMayNotBeDropped reports them.
-    check_object_name(&d.name)?;
-    if d.schema
-        .as_deref()
-        .is_some_and(|z| p.find_db_name(z).is_none())
-    {
-        return Err(Error::Unsupported("vm: unknown database"));
-    }
-    let Some((i_db, obj)) = locate_table_obj(p, d.schema.as_deref(), &d.name) else {
+    // sqlite3LocateTableItem (LOCATE_VIEW for DROP VIEW).
+    let Some((i_db, obj)) =
+        locate_table_obj(p, d.schema.as_deref(), &d.name).map(|(i, o)| (i, o.clone()))
+    else {
+        // The schema tables are found by sqlite3LocateTable without a
+        // catalog row; tableMayNotBeDropped refuses them.
+        if let Some(i_db) = super::build::schema_table_db(p, d.schema.as_deref(), &d.name) {
+            let z_tab = schema_table_name(i_db);
+            let z_db = String::from(p.db_name(i_db));
+            let code = match (is_view, i_db == 1) {
+                (true, true) => action::DROP_TEMP_VIEW,
+                (true, false) => action::DROP_VIEW,
+                (false, true) => action::DROP_TEMP_TABLE,
+                (false, false) => action::DROP_TABLE,
+            };
+            if !auth_check(p, action::DELETE, Some(z_tab), None, Some(&z_db))?
+                || !auth_check(p, code, Some(z_tab), None, Some(&z_db))?
+                || !auth_check(p, action::DELETE, Some(z_tab), None, Some(&z_db))?
+            {
+                return Ok(());
+            }
+            return Err(Error::Error(format!("table {z_tab} may not be dropped")));
+        }
+        // An eponymous virtual table (TF_Eponymous: may not be dropped).
+        if d.schema.is_none() && crate::vtab::vm_modules::connect_eponymous(&d.name).is_some() {
+            return Err(Error::Unsupported("vm: DROP of an eponymous virtual table"));
+        }
         if !d.if_exists {
-            return Err(Error::Unsupported("vm: no such table"));
+            let z_msg = if is_view {
+                "no such view"
+            } else {
+                "no such table"
+            };
+            return Err(Error::Error(match d.schema.as_deref() {
+                Some(z) => format!("{z_msg}: {z}.{}", d.name),
+                None => format!("{z_msg}: {}", d.name),
+            }));
         }
         code_drop_missing(p, d.schema.as_deref());
         return Ok(());
     };
-    let obj = obj.clone();
     // A virtual table: sqlite3ViewGetColumnNames connects it (only the
     // modules the VM implements).
     let vtab = if obj
@@ -1311,11 +1585,30 @@ pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result
     {
         return Ok(());
     }
-    // tableMayNotBeDropped and the table/view mix-ups are the legacy
-    // engine's to report.
-    check_object_name(&obj.name)?;
-    if (obj.obj_type == ObjectType::View) != is_view {
-        return Err(Error::Unsupported("vm: DROP shape not ported"));
+    // tableMayNotBeDropped
+    let z = obj.name.as_bytes();
+    if z.len() >= 7
+        && z[..7].eq_ignore_ascii_case(b"sqlite_")
+        && !(z.len() >= 11 && z[7..11].eq_ignore_ascii_case(b"stat"))
+        && !(z.len() >= 17 && z[7..17].eq_ignore_ascii_case(b"parameters"))
+    {
+        return Err(Error::Error(format!(
+            "table {} may not be dropped",
+            obj.name
+        )));
+    }
+    let obj_is_view = obj.obj_type == ObjectType::View;
+    if is_view && !obj_is_view {
+        return Err(Error::Error(format!(
+            "use DROP TABLE to delete table {}",
+            obj.name
+        )));
+    }
+    if !is_view && obj_is_view {
+        return Err(Error::Error(format!(
+            "use DROP VIEW to delete view {}",
+            obj.name
+        )));
     }
     let tab = if is_view || vtab.is_some() {
         None
@@ -1398,11 +1691,20 @@ pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result
     Ok(())
 }
 
+/// `%S` of the single FROM term of a `DROP` statement: `db.name` when
+/// qualified.
+fn src_name(d: &ast::Drop) -> String {
+    match &d.schema {
+        Some(z) => format!("{z}.{}", d.name),
+        None => d.name.clone(),
+    }
+}
+
 /// `DROP INDEX` (`sqlite3DropIndex`).
 pub fn sqlite3_drop_index(p: &mut Parse, d: &ast::Drop) -> Result<()> {
     let Some((i_db, obj)) = locate_index_obj(p, d.schema.as_deref(), &d.name) else {
         if !d.if_exists {
-            return Err(Error::Unsupported("vm: no such index"));
+            return Err(Error::Error(format!("no such index: {}", src_name(d))));
         }
         code_drop_missing(p, d.schema.as_deref());
         return Ok(());
@@ -1410,7 +1712,9 @@ pub fn sqlite3_drop_index(p: &mut Parse, d: &ast::Drop) -> Result<()> {
     let obj = obj.clone();
     // An index of a UNIQUE / PRIMARY KEY constraint cannot be dropped.
     if obj.sql.is_none() {
-        return Err(Error::Unsupported("vm: constraint index"));
+        return Err(Error::Error(String::from(
+            "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped",
+        )));
     }
     let z_db = String::from(p.db_name(i_db));
     let code = if i_db == 1 {
@@ -1456,7 +1760,7 @@ pub fn sqlite3_drop_trigger(p: &mut Parse, d: &ast::Drop) -> Result<()> {
         .find_map(|i| find_trigger_obj_in(p, i, &d.name).map(|o| (i, o.clone())));
     let Some((i_db, obj)) = found else {
         if !d.if_exists {
-            return Err(Error::Unsupported("vm: no such trigger"));
+            return Err(Error::Error(format!("no such trigger: {}", src_name(d))));
         }
         sqlite3_code_verify_named_schema(p, d.schema.as_deref());
         return Ok(());
@@ -1514,103 +1818,246 @@ fn sqlite3_drop_trigger_ptr(
 }
 
 /// Whether a trigger step is a shape whose trigger.c checks are ported:
-/// INSERT / UPDATE / DELETE / SELECT steps without a schema qualifier on
-/// the target or the clauses SQLite restricts inside triggers (their
-/// errors are the legacy engine's to report).
-fn trigger_step_ok(s: &Statement) -> bool {
-    match s {
-        Statement::Insert(i) => i.ctes.is_empty() && i.schema.is_none() && i.returning.is_empty(),
-        Statement::Update(u) => {
-            u.ctes.is_empty()
-                && u.schema.is_none()
-                && u.alias.is_none()
-                && u.index_hint.is_none()
-                && u.order_by.is_empty()
-                && u.limit.is_none()
-                && u.offset.is_none()
-                && u.returning.is_empty()
+/// `near "X": syntax error` at the first keyword of `kws` at parenthesis
+/// depth 0 of the trigger step spanning `span` of `z` (the parser stops
+/// there; `None` when it cannot be located).
+fn step_syntax_error(z: &str, span: (usize, usize), kws: &[&str]) -> Option<Error> {
+    let toks = crate::sql::token::tokenize(z).ok()?;
+    let mut depth = 0i32;
+    for t in toks
+        .iter()
+        .filter(|t| t.start >= span.0 && t.start < span.1)
+    {
+        match &t.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Word(w) if depth == 0 && kws.iter().any(|k| w.eq_ignore_ascii_case(k)) => {
+                return Some(Error::ParseAt(
+                    format!("near \"{}\": syntax error", &z[t.start..t.end]),
+                    t.start,
+                ));
+            }
+            _ => {}
         }
-        Statement::Delete(d) => {
-            d.ctes.is_empty()
-                && d.schema.is_none()
-                && d.alias.is_none()
-                && d.index_hint.is_none()
-                && d.order_by.is_empty()
-                && d.limit.is_none()
-                && d.offset.is_none()
-                && d.returning.is_empty()
-        }
-        Statement::Select(sel) => sel.ctes.is_empty(),
-        _ => false,
     }
+    None
+}
+
+/// The errors the parser raises inside a trigger body (parse.y
+/// `trigger_cmd`, `tridxby`, `sqlite3AddReturning`, `triggerStepAllocate`),
+/// for the first offending step: a `WITH` before an INSERT / UPDATE /
+/// DELETE, `DEFAULT VALUES`, `INDEXED BY` / `NOT INDEXED`, `RETURNING`,
+/// `ORDER BY` / `LIMIT` on UPDATE / DELETE, and (outside TEMP) a qualified
+/// target. `Unsupported` for a body error this port does not locate.
+fn trigger_body_error(p: &Parse, ct: &ast::CreateTrigger, temp: bool) -> Result<Option<Error>> {
+    let z = z_sql(p)?;
+    let spans = crate::vm::schema::trigger_step_spans(z);
+    let unlocated = || Error::Unsupported("vm: trigger shape not checked");
+    const QUALIFIED: &str = "qualified table names are not allowed on INSERT, UPDATE, and DELETE \
+                             statements within triggers";
+    const VERBS: &[&str] = &["insert", "replace", "update", "delete"];
+    for (k, s) in ct.body.iter().enumerate() {
+        let span = spans.get(k).copied();
+        let near = |kws: &[&str]| -> Result<Error> {
+            span.and_then(|sp| step_syntax_error(z, sp, kws))
+                .ok_or_else(unlocated)
+        };
+        let idx_msg = |h: &Option<ast::IndexHint>| {
+            h.as_ref().map(|h| {
+                let what = match h {
+                    ast::IndexHint::NotIndexed => "NOT INDEXED",
+                    ast::IndexHint::IndexedBy(_) => "INDEXED BY",
+                };
+                Error::Error(format!(
+                    "the {what} clause is not allowed on UPDATE or DELETE statements within \
+                     triggers"
+                ))
+            })
+        };
+        let err = match s {
+            Statement::Insert(i) => {
+                if !i.ctes.is_empty() {
+                    Some(near(VERBS)?)
+                } else if matches!(i.source, ast::InsertSource::DefaultValues) {
+                    Some(near(&["default"])?)
+                } else if !i.returning.is_empty() {
+                    Some(Error::Error(String::from(
+                        "cannot use RETURNING in a trigger",
+                    )))
+                } else if i.schema.is_some() && !temp {
+                    Some(Error::Error(String::from(QUALIFIED)))
+                } else {
+                    None
+                }
+            }
+            Statement::Update(u) => {
+                if !u.ctes.is_empty() {
+                    Some(near(VERBS)?)
+                } else if let Some(e) = idx_msg(&u.index_hint) {
+                    Some(e)
+                } else if !u.returning.is_empty() {
+                    Some(near(&["returning"])?)
+                } else if !u.order_by.is_empty() || u.limit.is_some() {
+                    Some(near(&["order", "limit"])?)
+                } else if u.schema.is_some() && !temp {
+                    Some(Error::Error(String::from(QUALIFIED)))
+                } else {
+                    None
+                }
+            }
+            Statement::Delete(d) => {
+                if !d.ctes.is_empty() {
+                    Some(near(VERBS)?)
+                } else if let Some(e) = idx_msg(&d.index_hint) {
+                    Some(e)
+                } else if !d.returning.is_empty() {
+                    Some(near(&["returning"])?)
+                } else if !d.order_by.is_empty() || d.limit.is_some() {
+                    Some(near(&["order", "limit"])?)
+                } else if d.schema.is_some() && !temp {
+                    Some(Error::Error(String::from(QUALIFIED)))
+                } else {
+                    None
+                }
+            }
+            Statement::Select(_) => None,
+            _ => return Err(unlocated()),
+        };
+        if err.is_some() {
+            return Ok(err);
+        }
+    }
+    let body_error = if temp {
+        &ct.body_error_temp
+    } else {
+        &ct.body_error
+    };
+    if body_error.is_some() || ct.body.is_empty() {
+        return Err(unlocated());
+    }
+    Ok(None)
 }
 
 /// `CREATE TRIGGER` (`sqlite3BeginTrigger` + `sqlite3FinishTrigger`): the
 /// `sqlite_schema` row only; the trigger program is compiled when a
 /// statement fires it.
 pub fn sqlite3_create_trigger(p: &mut Parse, ct: &ast::CreateTrigger) -> Result<()> {
-    if ct.body_error.is_some()
-        || ct.body.is_empty()
-        || ct.body.len() > 100
-        || !ct.body.iter().all(trigger_step_ok)
-    {
-        return Err(Error::Unsupported("vm: trigger shape not checked"));
-    }
     // sqlite3BeginTrigger: the database of the trigger.
     let is_temp = temp_keyword(p);
-    let mut i_db = two_part_name(p, ct.schema.as_deref())?;
-    if is_temp && i_db != 1 {
-        // "temporary trigger may not have qualified name"
-        return Err(Error::Unsupported("vm: qualified TEMP trigger name"));
+    let name_tok = super::attach::create_name_token(z_sql(p)?, "trigger");
+    if is_temp {
+        // The name token is followed by `.` when qualified.
+        let qualified = crate::sql::token::tokenize(z_sql(p)?)
+            .ok()
+            .zip(name_tok.as_ref())
+            .is_some_and(|(toks, (_, ofs))| {
+                toks.iter()
+                    .position(|t| t.start == *ofs)
+                    .and_then(|i| toks.get(i + 1))
+                    .is_some_and(|t| t.token == Token::Dot)
+            });
+        if qualified {
+            return Err(Error::Error(String::from(
+                "temporary trigger may not have qualified name",
+            )));
+        }
     }
-    // The `ON db.table` qualifier (a parse error unless it names the
-    // trigger's own database, or the trigger is TEMP).
+    let mut i_db = if is_temp {
+        1
+    } else {
+        two_part_name(p, ct.schema.as_deref())?
+    };
+    // The `ON db.table` qualifier.
     let z_tab_db = z_sql(p).ok().and_then(crate::vm::schema::trigger_table_db);
     // sqlite3SrcListLookup: an unqualified trigger on a TEMP table is TEMP's.
     let found = locate_table_obj(p, z_tab_db.as_deref(), &ct.table).map(|(i, _)| i);
     if ct.schema.is_none() && found == Some(1) {
         i_db = 1;
     }
-    // sqlite3FixSrcList + sqlite3SrcListLookup: the table, in the
-    // trigger's database unless the trigger is TEMP.
-    let tab_db = if i_db == 1 {
-        found
-    } else if z_tab_db
-        .as_deref()
-        .is_some_and(|z| p.find_db_name(z) != Some(i_db))
+    let (z_name_raw, name_ofs) = name_tok.unwrap_or_else(|| (ct.name.clone(), usize::MAX));
+    // sqlite3FixSrcList: outside TEMP the table must be in the trigger's
+    // database.
+    if i_db != 1
+        && let Some(z) = z_tab_db.as_deref()
+        && p.find_db_name(z) != Some(i_db)
     {
-        None
+        return Err(Error::ErrorAt(
+            format!("trigger {z_name_raw} cannot reference objects in database {z}"),
+            name_ofs,
+        ));
+    }
+    // sqlite3SrcListLookup (fixed to the trigger's database outside TEMP).
+    let (z_look_db, tab_db) = if i_db == 1 {
+        (z_tab_db.clone(), found)
     } else {
-        find_table_obj_in(p, i_db, &ct.table).map(|_| i_db)
+        (
+            Some(String::from(p.db_name(i_db))),
+            find_table_obj_in(p, i_db, &ct.table).map(|_| i_db),
+        )
     };
-    // Missing tables, virtual tables and shadow tables are the legacy
-    // engine's to report.
-    let Some(i_tab_db) = tab_db else {
-        return Err(Error::Unsupported("vm: no such table"));
+    let schema_tab = tab_db
+        .is_none()
+        .then(|| super::build::schema_table_db(p, z_look_db.as_deref(), &ct.table))
+        .flatten();
+    let target = match tab_db {
+        Some(i) => find_table_obj_in(p, i, &ct.table).cloned(),
+        None => None,
     };
-    let target = find_table_obj_in(p, i_tab_db, &ct.table)
-        .cloned()
-        .ok_or(Error::Unsupported("vm: no such table"))?;
-    if target
-        .sql
-        .as_deref()
-        .is_some_and(|z| z.len() >= 14 && z[..14].eq_ignore_ascii_case("create virtual"))
-    {
-        return Err(Error::Unsupported("vm: trigger on a virtual table"));
+    if target.is_none() && schema_tab.is_none() {
+        return Err(Error::Error(match &z_look_db {
+            Some(d) => format!("no such table: {d}.{}", ct.table),
+            None => format!("no such table: {}", ct.table),
+        }));
+    }
+    let i_tab_db = tab_db.or(schema_tab).unwrap_or(i_db);
+    if target.as_ref().is_some_and(|t| {
+        t.sql
+            .as_deref()
+            .is_some_and(|z| z.len() >= 14 && z[..14].eq_ignore_ascii_case("create virtual"))
+    }) {
+        return Err(Error::Error(String::from(
+            "cannot create triggers on virtual tables",
+        )));
     }
     check_object_name(&ct.name)?;
     if find_trigger_obj_in(p, i_db, &ct.name).is_some() {
         if !ct.if_not_exists {
-            return Err(Error::Unsupported("vm: trigger already exists"));
+            return Err(Error::ErrorAt(
+                format!("trigger {z_name_raw} already exists"),
+                name_ofs,
+            ));
         }
         p.code_verify_schema(i_db);
         return Ok(());
     }
-    // "cannot create trigger on system table"
-    check_object_name(&target.name)?;
+    let Some(target) = target else {
+        return Err(Error::Error(String::from(
+            "cannot create trigger on system table",
+        )));
+    };
+    if target.name.len() >= 7 && target.name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_") {
+        return Err(Error::Error(String::from(
+            "cannot create trigger on system table",
+        )));
+    }
     let is_view = target.obj_type == ObjectType::View;
-    if is_view != (ct.timing == ast::TriggerTiming::InsteadOf) {
-        return Err(Error::Unsupported("vm: trigger timing / target mismatch"));
+    let instead = ct.timing == ast::TriggerTiming::InsteadOf;
+    if is_view && !instead {
+        let when = if ct.timing == ast::TriggerTiming::Before {
+            "BEFORE"
+        } else {
+            "AFTER"
+        };
+        return Err(Error::Error(format!(
+            "cannot create {when} trigger on view: {}",
+            ct.table
+        )));
+    }
+    if !is_view && instead {
+        return Err(Error::Error(format!(
+            "cannot create INSTEAD OF trigger on table: {}",
+            ct.table
+        )));
     }
     // The authorizer.
     let z_db = String::from(p.db_name(i_tab_db));
@@ -1639,8 +2086,18 @@ pub fn sqlite3_create_trigger(p: &mut Parse, ct: &ast::CreateTrigger) -> Result<
     )? {
         return Ok(());
     }
-    // sqlite3FinishTrigger: SQLITE_LIMIT_TRIGGER_STEPS is checked by the
-    // router; sqlite3FixTriggerStep / sqlite3FixExpr.
+    // The trigger body's parse.
+    if let Some(e) = trigger_body_error(p, ct, i_db == 1)? {
+        return Err(e);
+    }
+    // sqlite3FinishTrigger: SQLITE_LIMIT_TRIGGER_STEPS, then
+    // sqlite3FixTriggerStep / sqlite3FixExpr.
+    if ct.body.len() > usize::try_from(p.ddl.trigger_steps_limit).unwrap_or(0) {
+        return Err(Error::Error(format!(
+            "trigger \"{}\" contains too many steps",
+            quote_w(&ct.name)
+        )));
+    }
     let names = db_names(p);
     let fixer = super::attach::DbFixer::new(&names, i_db, "trigger", &ct.name);
     let err = ct

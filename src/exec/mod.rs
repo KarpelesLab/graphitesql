@@ -1247,7 +1247,7 @@ impl Connection {
             return r;
         }
         if let Some(r) = self.vm_explain_ddl(stmt, sql) {
-            return Ok(r);
+            return r;
         }
         self.explain_program(stmt, sql)
     }
@@ -4652,7 +4652,7 @@ impl Connection {
             },
             Statement::Explain { query_plan, stmt } => {
                 if query_plan {
-                    self.explain_query_plan(&stmt, params)
+                    self.explain_query_plan(&stmt, params, sql)
                 } else {
                     self.explain_bytecode(&stmt, sql)
                 }
@@ -21159,8 +21159,13 @@ impl Connection {
     /// that SQLite's API returns. The detail strings describe graphitesql's
     /// *actual* execution plan (it does not reorder joins), matching SQLite's
     /// format for the single-table SCAN/SEARCH cases.
-    fn explain_query_plan(&self, stmt: &Statement, params: &Params) -> Result<QueryResult> {
-        if let Some(r) = self.vm_explain_query_plan(stmt) {
+    fn explain_query_plan(
+        &self,
+        stmt: &Statement,
+        params: &Params,
+        sql: &str,
+    ) -> Result<QueryResult> {
+        if let Some(r) = self.vm_explain_query_plan(stmt, sql) {
             return r;
         }
         let mut details: Vec<(i64, i64, String)> = Vec::new();

@@ -52,7 +52,21 @@ fn from_term(p: &mut Parse, t: &ast::TableRef) -> Result<SrcItem> {
         if !maybe_cte && let Some(item) = super::vtab::src_item_vtab(p, t)? {
             return Ok(item);
         }
-        return Err(Error::Unsupported("vm: table functions in FROM"));
+        // selectExpander: sqlite3LocateTableItem, then cannotBeFunction for
+        // anything but a virtual table.
+        let not_fn = || Error::Error(format!("'{}' is not a function", t.name));
+        if maybe_cte {
+            return Err(not_fn());
+        }
+        return Err(
+            match super::build::sqlite3_locate_db(p, t.schema.as_deref(), &t.name)? {
+                super::build::Located::Missing(msg) => Error::Error(msg),
+                super::build::Located::Table(tab) if tab.is_virtual() => {
+                    Error::Unsupported("vm: table functions in FROM")
+                }
+                _ => not_fn(),
+            },
+        );
     }
     if let Some(sub) = &t.subquery {
         return super::subquery::src_item_subquery(p, sub, t);
@@ -62,6 +76,26 @@ fn from_term(p: &mut Parse, t: &ast::TableRef) -> Result<SrcItem> {
     }
     if let Some(item) = super::vtab::src_item_vtab(p, t)? {
         return Ok(item);
+    }
+    // A missing table is only an error once selectExpander looks it up
+    // (sqlite3LocateTableItem): the FROM clause of a CTE nothing reads is
+    // never expanded.
+    if matches!(
+        super::build::sqlite3_locate_db(p, t.schema.as_deref(), &t.name),
+        Ok(super::build::Located::Missing(_))
+    ) {
+        return Ok(SrcItem {
+            z_name: t.name.clone(),
+            z_alias: t.alias.clone(),
+            z_database: t.schema.clone(),
+            not_indexed: matches!(t.index_hint, Some(ast::IndexHint::NotIndexed)),
+            z_indexed_by: match &t.index_hint {
+                Some(ast::IndexHint::IndexedBy(z)) => Some(z.clone()),
+                _ => None,
+            },
+            i_cursor: -1,
+            ..SrcItem::default()
+        });
     }
     let mut l = sqlite3_src_list_single(
         p,

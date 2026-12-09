@@ -629,8 +629,16 @@ fn incr_agg_function_depth(e: &mut Expr, n: u8) {
 /// schema was created or loaded (`db->init.busy`), so they always allow the
 /// fallback; everything else is DML (`SQLITE_DqsDML`).
 fn are_double_quoted_strings_enabled(p: &Parse, nc: &NameContext) -> bool {
+    // A CREATE statement being compiled (not a schema expression read back).
+    if nc.nc_flags & NC_IsDDL != 0 {
+        return p.trig.db_flags & SQLITE_DqsDDL != 0;
+    }
     nc.nc_flags & NC_SelfRef != 0 || p.trig.db_flags & SQLITE_DqsDML != 0
 }
+
+/// `NC_IsDDL`: resolving names in a CREATE statement (`sqlite3ResolveSelfReference`
+/// while it is compiled).
+pub const NC_IsDDL: u32 = 0x010000;
 
 /// `EP_SubtArg`: an argument of a `SQLITE_SUBTYPE` function.
 pub const EP_SubtArg: u32 = 0x8000_0000;
@@ -790,6 +798,16 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
             }
             if def.func_flags & (SQLITE_FUNC_CONSTANT | SQLITE_FUNC_SLOCHNG) != 0 {
                 e.flags |= EP_ConstFunc;
+            }
+            if def.func_flags & SQLITE_FUNC_CONSTANT == 0
+                && nc.nc_flags & (NC_IdxExpr | NC_PartIdx | NC_GenCol) != 0
+                && sqlite3_find_function(&z_id, -2).is_none()
+            {
+                // An application-defined function: whether it was
+                // registered deterministic is the legacy engine's to know.
+                return Err(Error::Unsupported(
+                    "vm: functions in index / generated expressions",
+                ));
             }
             if def.func_flags & SQLITE_FUNC_CONSTANT == 0 {
                 // Curiously, they can be used in a CHECK constraint.
@@ -1098,7 +1116,16 @@ fn walk_expr_list(p: &mut Parse, nc: &mut NameContext, list: Option<&mut ExprLis
 fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> {
     super::tree::check_stack()?; // native-stack guard (see `check_stack`)
     match e.op {
-        TK_ID => return lookup_name(p, nc, e),
+        TK_ID => {
+            // TK_DOT: `tbl.col` (the qualifier hangs off `p_left`): the
+            // error stands even when the name resolves.
+            if e.p_left.is_some() && nc.nc_flags & (NC_IdxExpr | NC_GenCol) != 0 {
+                let at = e.clone();
+                not_valid_impl(p, nc, "the \".\" operator", None, &at);
+                p.agg.n_nc_err += 1;
+            }
+            return lookup_name(p, nc, e);
+        }
         super::update::TK_ROW => {
             // The rowid (or a column) of the first FROM term: UPDATE … FROM.
             let Some(item) = nc.p_src_list.as_deref().and_then(|s| s.a.first()) else {
@@ -1232,7 +1259,8 @@ pub fn sqlite3_resolve_expr_names(p: &mut Parse, nc: &mut NameContext, e: &mut E
 
 /// `sqlite3ResolveSelfReference` of a `CREATE INDEX` term (`NC_IdxExpr`) or
 /// partial-index WHERE clause (`NC_PartIdx`) for the errors only that
-/// resolution raises — "parameters / subqueries / non-deterministic
+/// resolution raises — unknown columns, the `.` operator, "parameters /
+/// subqueries / non-deterministic
 /// functions prohibited in …" — at the statement's source offsets.
 pub fn check_index_self_ref(
     p: &mut Parse,
@@ -1250,6 +1278,7 @@ pub fn check_index_self_ref(
                 | A::Exists { .. }
                 | A::InSelect { .. }
                 | A::Function { .. }
+                | A::Column { .. }
         );
     });
     if !risky {

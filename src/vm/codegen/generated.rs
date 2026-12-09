@@ -154,9 +154,11 @@ pub fn code_virtual_column_of_table(
     reg_out: i32,
 ) -> Result<()> {
     if p.gen_cols.get(tab, i_col) & COLFLAG_BUSY != 0 {
+        // sqlite3ErrorMsg: coding goes on, and a later loop's message
+        // replaces this one (the statement fails at the end).
         let msg = format!("generated column loop on \"{}\"", tab.a_col[i_col].name);
-        p.error_msg(msg.clone());
-        return Err(Error::Error(msg));
+        p.z_err_msg = Some(msg);
+        return Ok(());
     }
     let saved_self_tab = p.i_self_tab;
     p.gen_cols.set(tab, i_col, COLFLAG_BUSY);

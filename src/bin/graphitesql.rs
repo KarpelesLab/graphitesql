@@ -5123,6 +5123,18 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 "parameters are not allowed in views",
                 "there is already ",
                 "unknown table option",
+                // `unknown column "X" in foreign key definition`.
+                "unknown column \"",
+                "views may not be indexed",
+                "virtual tables may not be indexed",
+                "unsupported use of NULLS ",
+                // parse.y's trigger-body rules.
+                "the INDEXED BY clause is not allowed",
+                "the NOT INDEXED clause is not allowed",
+                "cannot use RETURNING in a trigger",
+                "cannot add rowid alias",
+                "error in generated column",
+                "Cannot add a column to a view",
                 "unknown database",
                 "1st ORDER BY term",
                 "ORDER BY term out of range",
@@ -5196,6 +5208,8 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 "GROUP BY term out of range",
                 "ORDER BY term does not match any column",
                 "may not be used as a window function",
+                // cannotBeFunction (select.c).
+                "' is not a function",
             ];
             PREPARE_PREFIXES.iter().any(|p| msg.starts_with(p))
                 || PREPARE_CONTAINS.iter().any(|p| msg.contains(p))

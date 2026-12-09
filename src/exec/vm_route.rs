@@ -204,18 +204,6 @@ pub(crate) fn mem_to_value(m: &Mem) -> Value {
     }
 }
 
-/// Whether `prog` (or one of its trigger programs) writes a WITHOUT ROWID
-/// table, whose pre-update hook calls the VM does not report.
-fn writes_without_rowid(prog: &Vdbe) -> bool {
-    let bad = |ops: &[vm::vdbe::VdbeOp]| {
-        ops.iter().any(|op| {
-            matches!(op.opcode, vm::opcodes::OP_Insert | vm::opcodes::OP_Delete)
-                && matches!(&op.p4, vm::vdbe::P4::Table(t) if !t.has_rowid())
-        })
-    };
-    bad(&prog.a_op) || prog.a_sub.iter().any(|s| bad(&s.a_op))
-}
-
 /// The statement kind named in a fallback census line ([`vm::census`]).
 fn statement_kind(stmt: &Statement) -> &'static str {
     match stmt {
@@ -286,15 +274,6 @@ impl Connection {
     /// environment has `GRAPHITESQL_VM=0`.
     pub fn use_vm(&self) -> bool {
         vm::vm_enabled(self.use_vm.get())
-    }
-
-    /// Whether an application-defined scalar or aggregate function named
-    /// `name` is registered on the connection.
-    fn has_app_function(&self, name: &str) -> bool {
-        let name = name.to_ascii_lowercase();
-        self.functions.contains_key(&name)
-            || self.conn_functions.contains_key(&name)
-            || self.aggregates.contains_key(&name)
     }
 
     /// Whether the connection state lets statements run on the VM at all.
@@ -417,9 +396,6 @@ impl Connection {
             }
             None
         };
-        if self.vm_error_is_catalogue_gap(&e) {
-            return declined("catalogue gap (no such table / app function arity)");
-        }
         match e {
             // Name-resolution errors whose source offset the VM does not
             // know (`ErrOffset::Unknown`: a `*` expansion, a reference the
@@ -435,26 +411,6 @@ impl Connection {
                 declined(m.split(':').next().unwrap_or("wrong number of arguments"))
             }
             e => Some(Err(e)),
-        }
-    }
-
-    /// Whether the compile error `e` may come from what the VM's catalogue
-    /// does not model rather than from the statement: the legacy engine
-    /// then has the answer.
-    pub(super) fn vm_error_is_catalogue_gap(&self, e: &crate::error::Error) -> bool {
-        match e {
-            // The VM's catalogue does not model `sqlite_schema`, virtual and
-            // eponymous tables (`dbstat`, …) yet, so its "no such table" is
-            // not authoritative: the legacy engine resolves the name or
-            // reports the same error.
-            crate::error::Error::Error(m) => m.starts_with("no such table: "),
-            // An application-defined function may overload a built-in name
-            // with another arity: the VM's catalogue does not have it.
-            crate::error::Error::ErrorAt(m, _) => m
-                .strip_prefix("wrong number of arguments to function ")
-                .and_then(|r| r.strip_suffix("()"))
-                .is_some_and(|f| self.has_app_function(f)),
-            _ => false,
         }
     }
 
@@ -688,8 +644,10 @@ impl Connection {
     /// Testing aid for the parity suites.
     #[doc(hidden)]
     pub fn vm_eqp_compiles(&self, sql: &str) -> bool {
-        crate::sql::parse_one(sql)
-            .is_ok_and(|s| self.vm_explain_query_plan(&s).is_some_and(|r| r.is_ok()))
+        crate::sql::parse_one(sql).is_ok_and(|s| {
+            self.vm_explain_query_plan(&s, sql)
+                .is_some_and(|r| r.is_ok())
+        })
     }
 
     /// planner package: the VM's `EXPLAIN QUERY PLAN` of `stmt`, when it
@@ -697,13 +655,21 @@ impl Connection {
     ///
     /// `Some(Err)`: the statement does not compile (SQLite's `EXPLAIN` of it
     /// fails with the compile error).
-    pub(super) fn vm_explain_query_plan(&self, stmt: &Statement) -> Option<Result<QueryResult>> {
+    pub(super) fn vm_explain_query_plan(
+        &self,
+        stmt: &Statement,
+        sql: &str,
+    ) -> Option<Result<QueryResult>> {
         // DDL (compiled with its context): a program without OP_Explain
         // has no plan lines.
         // (CREATE TABLE … AS SELECT plans its SELECT.)
-        let ctas = matches!(stmt, Statement::CreateTable(ct) if ct.as_select.is_some());
-        if super::vm_route_ddl::is_ddl_kind(stmt) && !ctas {
-            let prog = self.vm_prepare_ddl(stmt, "", false)?;
+        if let Statement::CreateTable(ct) = stmt
+            && ct.as_select.is_some()
+        {
+            return self.vm_eqp_ddl(stmt, sql);
+        }
+        if super::vm_route_ddl::is_ddl_kind(stmt) {
+            let prog = self.vm_prepare_ddl(stmt, sql, true)?;
             if prog
                 .a_op
                 .iter()
@@ -724,7 +690,8 @@ impl Connection {
         }
         let cookie = self.backend.source().header().schema_cookie;
         let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
-        let plan = vm::planner::explain::sqlite3_prepare_eqp(stmt, schema).ok()?;
+        let plan =
+            vm::planner::explain::sqlite3_prepare_eqp_db(stmt, schema, self.vm_a_db()?).ok()?;
         Some(Ok(QueryResult {
             columns: ["id", "parent", "notused", "detail"]
                 .iter()
@@ -1122,13 +1089,6 @@ impl Connection {
         cache: Option<Rc<VmStmtCache>>,
     ) -> Option<Result<usize>> {
         let prog = Rc::clone(prog);
-        // A session records through the pre-update hook, which the VM
-        // reports for rowid tables only.
-        let hook = self.session.borrow().is_some();
-        if hook && writes_without_rowid(&prog) {
-            vm::census::decline("router: session pre-update hook on a WITHOUT ROWID write");
-            return None;
-        }
         self.stmt_keep_partial.set(false);
         self.stmt_rollback_tx.set(false);
         if !prog.uses_stmt_journal {
@@ -1173,7 +1133,7 @@ impl Connection {
         // autocommit statement (COMMIT re-checks them otherwise).
         exec.prog.autocommit = !self.in_tx && self.open_savepoints == 0;
         exec.prog.defer_fks = self.defer_foreign_keys.get() && !exec.prog.autocommit;
-        if hook {
+        if self.session.borrow().is_some() {
             exec.hook.pre_update = Some(Vec::new());
         }
         let mut ret_rows: Vec<Vec<Value>> = Vec::new();
@@ -1280,8 +1240,33 @@ impl Connection {
                 rec.as_deref()
                     .and_then(|r| self.decode_full_row(&meta, key, r, encoding).ok())
             };
-            let old = decode(c.key1, &c.old);
-            let new = decode(c.key2, &c.new);
+            let mut old = decode(c.key1, &c.old);
+            let mut new = decode(c.key2, &c.new);
+            // A WITHOUT ROWID table reports the PRIMARY KEY index entry
+            // (`sqlite3_preupdate_old`, and `_new` of an INSERT map the
+            // columns through sqlite3TableColumnToIndex): back to table
+            // column order.
+            if !c.tab.has_rowid()
+                && let Some(pk) = c.tab.pk_index()
+            {
+                let reorder = |row: &mut Option<Vec<Value>>| {
+                    if let Some(r) = row.as_mut() {
+                        let mut out = alloc::vec![Value::Null; c.tab.a_col.len()];
+                        for (k, &j) in pk.ai_column.iter().enumerate() {
+                            if let (Some(v), Ok(j)) = (r.get_mut(k), usize::try_from(j))
+                                && j < out.len()
+                            {
+                                out[j] = core::mem::take(v);
+                            }
+                        }
+                        *r = out;
+                    }
+                };
+                reorder(&mut old);
+                if c.op == SQLITE_INSERT {
+                    reorder(&mut new);
+                }
+            }
             let op = match c.op {
                 SQLITE_INSERT => ChangeOp::Insert,
                 SQLITE_UPDATE => ChangeOp::Update,

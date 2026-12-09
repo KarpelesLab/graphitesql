@@ -39,6 +39,17 @@ fn statement_text(sql: &str, explain: bool) -> String {
     while toks.next_if(|t| t.token == Token::Semicolon).is_some() {}
     if explain {
         let _ = toks.next_if(|t| sql[t.start..t.end].eq_ignore_ascii_case("explain"));
+        // EXPLAIN QUERY PLAN
+        let mut ahead = toks.clone();
+        if ahead
+            .next()
+            .is_some_and(|t| sql[t.start..t.end].eq_ignore_ascii_case("query"))
+            && ahead
+                .next()
+                .is_some_and(|t| sql[t.start..t.end].eq_ignore_ascii_case("plan"))
+        {
+            toks = ahead;
+        }
     }
     let Some(first) = toks.next() else {
         return String::new();
@@ -222,8 +233,8 @@ impl Connection {
 
     /// `db->aDb[1..]` for the code generator: the schema of TEMP (empty
     /// until created) and of each attached database, with their schema
-    /// cookies. `None` when one cannot be modelled (statistics tables in a
-    /// database other than main are not loaded).
+    /// cookies and their `sqlite_stat1` statistics (`sqlite3AnalysisLoad`).
+    /// `None` when one cannot be modelled.
     pub(super) fn vm_a_db(&self) -> Option<Vec<vm::codegen::VmDb>> {
         if !self.vm_has_aux_dbs() {
             return Some(Vec::new());
@@ -232,7 +243,11 @@ impl Connection {
             let cookie = d.backend.source().header().schema_cookie;
             let s = vm::schema::VmSchema::of_db(&d.schema, cookie, i_db).ok()?;
             let s = self.vm_stamp_generation(s, &d.name);
-            (!s.has_stat).then_some(s)
+            if !s.has_stat {
+                return Some(s);
+            }
+            let rows = vm_stat1_rows_of(d)?;
+            Some(Rc::new(s.with_stat1(&rows)))
         };
         let mut out = Vec::with_capacity(1 + self.attached.len());
         out.push(vm::codegen::VmDb {
@@ -306,6 +321,54 @@ impl Connection {
         stmt: &Statement,
         sql: &str,
         explain: bool,
+    ) -> Result<Vdbe> {
+        self.vm_compile_ddl_ctx(stmt, sql, explain, false)
+    }
+
+    /// The plan lines of `EXPLAIN QUERY PLAN <stmt>` (a DDL statement whose
+    /// program plans a query: CREATE TABLE … AS SELECT), from the
+    /// `OP_Explain`s of its program compiled with `pParse->explain == 2`.
+    pub(super) fn vm_eqp_ddl(&self, stmt: &Statement, sql: &str) -> Option<Result<QueryResult>> {
+        let prog = match self.vm_compile_ddl_ctx(stmt, sql, true, true) {
+            Ok(prog) => prog,
+            Err(Error::Unsupported(_)) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        vm::census::compiled();
+        let rows = prog
+            .a_op
+            .iter()
+            .filter(|op| op.opcode == vm::opcodes::OP_Explain)
+            .map(|op| {
+                let z = match &op.p4 {
+                    vm::vdbe::P4::Dynamic(b) => String::from_utf8_lossy(b).into_owned(),
+                    _ => String::new(),
+                };
+                alloc::vec![
+                    Value::Integer(op.p1.into()),
+                    Value::Integer(op.p2.into()),
+                    Value::Integer(op.p3.into()),
+                    Value::Text(z.as_str().into()),
+                ]
+            })
+            .collect();
+        Some(Ok(QueryResult {
+            columns: ["id", "parent", "notused", "detail"]
+                .iter()
+                .map(|s| String::from(*s))
+                .collect(),
+            rows,
+        }))
+    }
+
+    /// [`vm_compile_ddl_raw`](Self::vm_compile_ddl_raw); `eqp`: compile for
+    /// `EXPLAIN QUERY PLAN` (`pParse->explain == 2`).
+    fn vm_compile_ddl_ctx(
+        &self,
+        stmt: &Statement,
+        sql: &str,
+        explain: bool,
+        eqp: bool,
     ) -> Result<Vdbe> {
         let silent = || Error::Unsupported("router-silent: precondition");
         // (See `vm_possible`.)
@@ -381,6 +444,9 @@ impl Connection {
             temp_open: self.temp_db.is_some(),
             pragma_conn: matches!(stmt, Statement::Pragma(_)).then(|| self.vm_pragma_conn()),
             tbl_hash_order: self.vm_tbl_hash_order(),
+            column_limit: self.limit_value(crate::limits::COLUMN),
+            trigger_steps_limit: self.limit_value(crate::limits::TRIGGER_STEPS),
+            eqp,
             ..DdlParse::default()
         };
         let ctx = vm::codegen::PrepareCtx {
@@ -397,12 +463,20 @@ impl Connection {
     }
 
     /// The VM's `EXPLAIN` listing of a non-query, non-DML statement, when it
-    /// compiles (`sql` is the text of the whole `EXPLAIN …`).
-    pub(super) fn vm_explain_ddl(&self, stmt: &Statement, sql: &str) -> Option<QueryResult> {
+    /// compiles (`sql` is the text of the whole `EXPLAIN …`); the error of
+    /// one that fails to compile (`EXPLAIN` prepares the statement).
+    pub(super) fn vm_explain_ddl(
+        &self,
+        stmt: &Statement,
+        sql: &str,
+    ) -> Option<Result<QueryResult>> {
         if !is_ddl_kind(stmt) {
             return None;
         }
-        let prog = self.vm_prepare_ddl(stmt, sql, true)?;
+        let prog = match self.vm_compile_ddl(stmt, sql, true)? {
+            Ok(prog) => prog,
+            Err(e) => return Some(Err(e)),
+        };
         let rows = prog
             .list()
             .into_iter()
@@ -420,13 +494,13 @@ impl Connection {
                 ]
             })
             .collect();
-        Some(QueryResult {
+        Some(Ok(QueryResult {
             columns: ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
                 .iter()
                 .map(|s| String::from(*s))
                 .collect(),
             rows,
-        })
+        }))
     }
 
     /// Run `prog` to completion on the main database, with the DDL area's
@@ -678,13 +752,6 @@ impl Connection {
         {
             return None;
         }
-        // SQLITE_LIMIT_TRIGGER_STEPS (`trigger … contains too many steps`)
-        // is checked by the legacy engine.
-        if let Statement::CreateTrigger(ct) = stmt
-            && ct.body.len() > self.limit_value(crate::limits::TRIGGER_STEPS).max(0) as usize
-        {
-            return None;
-        }
         let prog = match self.vm_compile_ddl(stmt, sql, false)? {
             Ok(prog) => prog,
             Err(e) => return Some(Err(e)),
@@ -734,9 +801,25 @@ impl Connection {
         let r = (|| {
             self.backend.writer()?.savepoint(SP);
             self.savepoint_attached(SP)?;
-            let r = self.vm_run_ddl_program(&prog).and_then(|_| {
+            let r = self.vm_run_ddl_program(&prog).and_then(|d| {
                 self.schema = Schema::read(self.backend.source())?;
                 self.vm_reload_aux_schemas()?;
+                // OP_SqlExec: CREATE TABLE's `SELECT*FROM` of a table with
+                // generated columns (their cycles and illegal expressions
+                // fail it, and the statement with it); rows discarded.
+                for (p1, _, z) in &d.sql_exec {
+                    // P1 & 0x0001: without the authorizer.
+                    let saved = if p1 & 1 != 0 {
+                        self.authorizer.borrow_mut().take()
+                    } else {
+                        None
+                    };
+                    let r = self.query(z);
+                    if let Some(cb) = saved {
+                        *self.authorizer.borrow_mut() = Some(cb);
+                    }
+                    r?;
+                }
                 if is_create {
                     self.check_schema_limit()?;
                 }
@@ -862,6 +945,28 @@ fn pragma_effect_needs_mut(e: &PragmaEffect) -> bool {
         | PragmaEffect::TempStore(_) => true,
         _ => false,
     }
+}
+
+/// The `(tbl, idx, stat)` rows of the `sqlite_stat1` table of the attached
+/// (or TEMP) database `d`. `None` when they cannot be read.
+fn vm_stat1_rows_of(d: &super::AttachedDb) -> Option<Vec<vm::schema::Stat1Row>> {
+    let obj = d.schema.table("sqlite_stat1")?;
+    let src = d.backend.source();
+    let enc = src.header().text_encoding;
+    let text = |v: Option<&Value>| match v {
+        Some(Value::Text(t)) => Some(String::from_utf8_lossy(t.as_bytes()).into_owned()),
+        Some(Value::Integer(i)) => Some(alloc::format!("{i}")),
+        _ => None,
+    };
+    let mut cur = crate::btree::TableCursor::new(src, obj.rootpage);
+    let mut ok = cur.first().ok()?;
+    let mut rows = Vec::new();
+    while ok {
+        let v = crate::format::decode_record(&cur.payload().ok()?, enc).ok()?;
+        rows.push((text(v.first()), text(v.get(1)), text(v.get(2))));
+        ok = cur.next().ok()?;
+    }
+    Some(rows)
 }
 
 impl Connection {

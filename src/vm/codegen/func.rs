@@ -344,6 +344,7 @@ static BUILTINS: &[Entry] = &[
     ("sqlite_rename_test", 7, ALTER_INTERNAL, 0, Scalar),
     ("sqlite_drop_column", 3, ALTER_INTERNAL, 0, Scalar),
     ("sqlite_rename_quotefix", 2, ALTER_INTERNAL, 0, Scalar),
+    ("sqlite_fail", 2, ALTER_INTERNAL, 0, Scalar),
 ];
 
 /// `sqlite3_create_function` flags of an application function: `UTF8`, plus
@@ -489,16 +490,15 @@ pub fn sqlite3_find_function(z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
 
 /// `sqlite3FindFunction` with the connection's application-defined
 /// scalar functions (`db->aFunc`): a name the built-in catalogue does not
-/// have at any arity is looked up among them (registered with `nArg = -1`,
-/// no flags: not constant, so never factored out).
+/// have at this arity is looked up among them (registered with `nArg =
+/// -1`, no flags: not constant, so never factored out). An application
+/// function may overload a built-in name with another arity.
 pub fn sqlite3_find_function_db(p: &super::Parse, z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
     if let Some(d) = sqlite3_find_function(z_name, n_arg) {
         return Some(d);
     }
     let apps = p.vars.app_funcs.as_ref()?;
-    if !apps.iter().any(|f| f.eq_ignore_ascii_case(z_name))
-        || sqlite3_find_function(z_name, -2).is_some()
-    {
+    if !apps.iter().any(|f| f.eq_ignore_ascii_case(z_name)) {
         return None;
     }
     Some(Rc::new(FuncDef {

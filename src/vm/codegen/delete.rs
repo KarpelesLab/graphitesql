@@ -353,10 +353,7 @@ pub fn sqlite3_generate_row_delete(
 /// about CHECK, NOT NULL, STRICT, AUTOINCREMENT or stored generated
 /// columns.
 fn check_delete_table(tab: &Table) -> Result<()> {
-    if tab.name.len() >= 7 && tab.name[..7].eq_ignore_ascii_case("sqlite_") {
-        return Err(Error::Unsupported("vm: DML on internal tables"));
-    }
-    Ok(())
+    super::build::sqlite3_is_read_only(tab)
 }
 
 /// `sqlite3DeleteFrom`.

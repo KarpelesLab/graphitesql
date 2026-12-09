@@ -885,23 +885,44 @@ fn is_eponymous_vtab(name: &str) -> bool {
     ) || l.starts_with("pragma_")
 }
 
-fn locate_table_noerr(p: &Parse, z: &str, z_db: Option<&str>) -> Result<Option<Rc<Table>>> {
+fn locate_table_noerr(p: &mut Parse, z: &str, z_db: Option<&str>) -> Result<Option<Rc<Table>>> {
     let order = p.db_search_order(z_db);
     for &i in &order {
         let s = p.db_schema(i);
         if let Some(t) = s.find_table(z) {
             return Ok(Some(Rc::clone(t)));
         }
+        // A view: its columns (sqlite3ViewGetColumnNames).
+        if let Some(v) = s.find_view(z) {
+            let v = v.clone();
+            // The view's names resolve in its own database (outside TEMP).
+            let saved = core::mem::replace(&mut p.vars.fixed_db, (i != 1).then_some(i));
+            let r = super::subquery::view_get_column_names(p, &v);
+            p.vars.fixed_db = saved;
+            let mut t = r?;
+            t.i_db = i;
+            return Ok(Some(Rc::new(t)));
+        }
+        // A virtual table of a module the VM implements.
+        if let Some(t) = s.find_vtab(z) {
+            return Ok(Some(Rc::clone(t)));
+        }
         if s.has_unported(z) {
             return Err(Error::Unsupported("vm: PRAGMA on an unmodelled table"));
         }
     }
+    // The schema tables (sqlite3FindTable's `sqlite_` aliases).
+    if let Some(i) = super::build::schema_table_db(p, z_db, z) {
+        return Ok(Some(Rc::new(super::ddl::schema_table_of(i)?)));
+    }
+    if z.len() >= 7 && z[..7].eq_ignore_ascii_case("sqlite_") {
+        return Err(Error::Unsupported("vm: PRAGMA on an unmodelled table"));
+    }
+    // An eponymous virtual table (`dbstat`, `json_each`, `pragma_*`, …).
+    if let Some(t) = super::vtab::sqlite3_vtab_eponymous_table(z)? {
+        return Ok(Some(t));
+    }
     match () {
-        _ if z.len() >= 7 && z[..7].eq_ignore_ascii_case("sqlite_") => {
-            Err(Error::Unsupported("vm: PRAGMA on an unmodelled table"))
-        }
-        // An eponymous virtual table (`dbstat`, `json_each`, `pragma_*`, …),
-        // which the VM's catalog does not model.
         _ if is_eponymous_vtab(z) => Err(Error::Unsupported(
             "vm: PRAGMA on an eponymous virtual table",
         )),
@@ -912,24 +933,31 @@ fn locate_table_noerr(p: &Parse, z: &str, z_db: Option<&str>) -> Result<Option<R
 /// `case PragTyp_TABLE_INFO` (`table_info`, and `table_xinfo` when
 /// `xinfo`).
 fn pragma_table_info(p: &mut Parse, z_right: &str, z_db: Option<&str>, xinfo: bool) -> Result<()> {
-    use crate::vm::schema::{COLFLAG_GENERATED, COLFLAG_HIDDEN, COLFLAG_PRIMKEY};
-    let unsupported = || Error::Unsupported("vm: PRAGMA table_info shape not ported");
+    use crate::vm::schema::{COLFLAG_NOINSERT, COLFLAG_PRIMKEY, COLFLAG_STORED, COLFLAG_VIRTUAL};
     let tab = locate_table_noerr(p, z_right, z_db)?;
-    // Generated / hidden columns are the legacy engine's.
-    if tab.as_ref().is_some_and(|t| {
-        t.a_col
-            .iter()
-            .any(|c| c.col_flags & (COLFLAG_HIDDEN | COLFLAG_GENERATED) != 0)
-    }) {
-        return Err(unsupported());
-    }
     super::ddl::sqlite3_code_verify_named_schema(p, z_db);
     let Some(tab) = tab else {
         return Ok(());
     };
     let pk = tab.p_index.iter().find(|ix| ix.is_primary_key()).cloned();
     p.n_mem = 7;
+    let mut n_hidden = 0;
     for (i, col) in tab.a_col.iter().enumerate() {
+        // Hidden and generated columns: only table_xinfo lists them.
+        let mut is_hidden = 0;
+        if col.col_flags & COLFLAG_NOINSERT != 0 {
+            if !xinfo {
+                n_hidden += 1;
+                continue;
+            }
+            is_hidden = if col.col_flags & COLFLAG_VIRTUAL != 0 {
+                2
+            } else if col.col_flags & COLFLAG_STORED != 0 {
+                3
+            } else {
+                1
+            };
+        }
         let k = if col.col_flags & COLFLAG_PRIMKEY == 0 {
             0
         } else if let Some(pk) = &pk {
@@ -942,15 +970,19 @@ fn pragma_table_info(p: &mut Parse, z_right: &str, z_db: Option<&str>, xinfo: bo
             1
         };
         let mut vals = alloc::vec![
-            Load::I(i as i32),
+            Load::I((i - n_hidden) as i32),
             Load::S(Some(&col.name)),
             Load::S(Some(column_type(col.z_type.as_deref()))),
             Load::I(i32::from(col.not_null != OE_NONE)),
-            Load::S(col.default_text.as_deref()),
+            Load::S(if is_hidden >= 2 {
+                None
+            } else {
+                col.default_text.as_deref()
+            }),
             Load::I(k),
         ];
         if xinfo {
-            vals.push(Load::I(0));
+            vals.push(Load::I(is_hidden));
         }
         multi_load(p, 1, &vals);
     }
@@ -1506,6 +1538,29 @@ fn preferred_table_name(z: &str) -> &str {
     }
 }
 
+/// `TF_Shadow` (`sqlite3ShadowTableName`): `z` is `<vtab>_<suffix>` for a
+/// virtual table of database `i_db` whose module claims the suffix
+/// (`xShadowName`).
+fn is_shadow_table(p: &Parse, i_db: i32, z: &str) -> bool {
+    let Some(us) = z.rfind('_') else {
+        return false;
+    };
+    let (base, suffix) = (&z[..us], &z[us + 1..]);
+    let Some(vt) = p
+        .db_schema(i_db)
+        .find_vtab(base)
+        .and_then(|t| t.vtab.clone())
+    else {
+        return false;
+    };
+    let names: &[&str] = match vt.z_mod_name.as_str() {
+        "fts5" => &["config", "content", "data", "docsize", "idx"],
+        "rtree" | "rtree_i32" | "geopoly" => &["node", "parent", "rowid"],
+        _ => &[],
+    };
+    names.iter().any(|s| s.eq_ignore_ascii_case(suffix))
+}
+
 /// `case PragTyp_TABLE_LIST`.
 fn pragma_table_list(p: &mut Parse, z_db: Option<&str>, z_right: Option<&str>) -> Result<()> {
     use crate::vm::schema::TF_WITHOUT_ROWID;
@@ -1522,13 +1577,70 @@ fn pragma_table_list(p: &mut Parse, z_db: Option<&str>, z_right: Option<&str>) -
     }
     for (ii, z_db_name) in &dbs {
         let (ii, z_db_name) = (*ii, z_db_name.as_str());
-        for t in tbl_hash(p, ii)? {
+        let entries = tbl_hash(p, ii)?;
+        // Ensure that the Table.nCol field is initialized for all views: a
+        // `SELECT*FROM` of the first view still at 0 columns, once per
+        // table (a view that fails to compile stays at 0, and is retried).
+        let mut n_cols: Vec<Option<i32>> = entries
+            .iter()
+            .map(|t| match t {
+                HashTab::View(_) => None,
+                HashTab::Table(t) | HashTab::Vtab(t) => Some(t.n_col()),
+            })
+            .collect();
+        for _ in 0..entries.len() {
+            let Some(k) = n_cols.iter().position(Option::is_none) else {
+                break;
+            };
+            let view = p.db_schema(ii).find_view(entries[k].name()).cloned();
+            let Some(view) = view else {
+                return Err(Error::Unsupported("vm: table_list of a view"));
+            };
+            let saved = core::mem::replace(&mut p.vars.fixed_db, (ii != 1).then_some(ii));
+            let saved_err = (p.z_err_msg.take(), p.err_offset);
+            let r =
+                super::auth::without_auth(p, |p| super::subquery::view_get_column_names(p, &view));
+            p.vars.fixed_db = saved;
+            (p.z_err_msg, p.err_offset) = saved_err;
+            // Every view compiled on the way (the views it reads) has its
+            // nCol set too.
+            for (z, n) in core::mem::take(&mut p.sq.views_computed) {
+                for (j, e) in entries.iter().enumerate() {
+                    if matches!(e, HashTab::View(_)) && e.name().eq_ignore_ascii_case(&z) {
+                        n_cols[j].get_or_insert(n);
+                    }
+                }
+            }
+            match r {
+                Ok(t) => n_cols[k] = Some(t.n_col()),
+                Err(Error::Unsupported(m)) => return Err(Error::Unsupported(m)),
+                Err(_) => {}
+            }
+        }
+        for (k, t) in entries.into_iter().enumerate() {
             if z_right.is_some_and(|z| !z.eq_ignore_ascii_case(t.name())) {
                 continue;
             }
-            // A view's nCol needs its SELECT compiled (not ported here).
             let HashTab::Table(tab) = t else {
-                return Err(Error::Unsupported("vm: table_list of a view"));
+                let z_type = if matches!(t, HashTab::View(_)) {
+                    "view"
+                } else {
+                    "virtual"
+                };
+                let name = String::from(t.name());
+                multi_load(
+                    p,
+                    1,
+                    &[
+                        Load::S(Some(z_db_name)),
+                        Load::S(Some(preferred_table_name(&name))),
+                        Load::S(Some(z_type)),
+                        Load::I(n_cols[k].unwrap_or(0)),
+                        Load::I(0),
+                        Load::I(0),
+                    ],
+                );
+                continue;
             };
             multi_load(
                 p,
@@ -1536,7 +1648,11 @@ fn pragma_table_list(p: &mut Parse, z_db: Option<&str>, z_right: Option<&str>) -
                 &[
                     Load::S(Some(z_db_name)),
                     Load::S(Some(preferred_table_name(&tab.name))),
-                    Load::S(Some("table")),
+                    Load::S(Some(if is_shadow_table(p, ii, &tab.name) {
+                        "shadow"
+                    } else {
+                        "table"
+                    })),
                     Load::I(tab.n_col()),
                     Load::I(i32::from(tab.tab_flags & TF_WITHOUT_ROWID != 0)),
                     Load::I(i32::from(tab.tab_flags & TF_STRICT != 0)),

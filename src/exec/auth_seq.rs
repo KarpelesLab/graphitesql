@@ -2209,11 +2209,6 @@ impl Connection {
         *self.vm_auth_live.borrow_mut() = Some(Authorizer::allow_all());
         let probe = compile(self);
         *self.vm_auth_live.borrow_mut() = None;
-        if let Some(Err(e)) = &probe
-            && self.vm_error_is_catalogue_gap(e)
-        {
-            return None;
-        }
         probe.as_ref()?;
         let cb = self.authorizer.borrow_mut().take()?;
         let live = Authorizer::new(cb);

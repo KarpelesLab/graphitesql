@@ -515,8 +515,9 @@ fn explain_lists_vdbe_bytecode() {
         );
     }
 
-    // A shape the VDBE cannot compile still lists a skeleton program.
-    assert!(c.query("EXPLAIN SELECT a FROM t, t AS t2").is_ok());
+    // EXPLAIN prepares the statement: one that does not compile (an
+    // ambiguous column) fails with the compile error, as in sqlite3.
+    assert!(c.query("EXPLAIN SELECT a FROM t, t AS t2").is_err());
 }
 
 #[test]

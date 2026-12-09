@@ -605,83 +605,169 @@ fn column_def_text<'a>(z: &'a str, name: &str) -> Option<&'a str> {
     Some(&z[start..end])
 }
 
-/// `ALTER TABLE … ADD [COLUMN] …`.
+/// `sqlite3ValueFromExpr` (without a function context) of a column's
+/// `DEFAULT`: `Some(true)` for NULL, `Some(false)` for a non-NULL value,
+/// `None` for an expression it cannot evaluate (a non-constant default to
+/// `ALTER TABLE … ADD COLUMN`).
+fn default_value_is_null(e: &ast::Expr) -> Option<bool> {
+    match e {
+        ast::Expr::Literal(ast::Literal::Null) => Some(true),
+        ast::Expr::Literal(_) => Some(false),
+        ast::Expr::Paren(x)
+        | ast::Expr::Collate { expr: x, .. }
+        | ast::Expr::Cast { expr: x, .. } => default_value_is_null(x),
+        ast::Expr::Unary {
+            op: ast::UnaryOp::Negate | ast::UnaryOp::Identity,
+            expr,
+        } => default_value_is_null(expr),
+        _ => None,
+    }
+}
+
+/// `ALTER TABLE … ADD [COLUMN] …` (`sqlite3AlterBeginAddColumn`, the parse
+/// actions of the column definition on a copy of the table, and
+/// `sqlite3AlterFinishAddColumn`).
 fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef) -> Result<()> {
     let unsupported = || Error::Unsupported("vm: ADD COLUMN shape not ported");
-    check_main_schema(a.schema.as_deref())?;
-    let i_db = 0;
     // sqlite3AlterBeginAddColumn: sqlite3LocateTableItem, not a virtual
     // table, not a view, isAlterableTable.
-    let obj = find_table_obj(p, &a.table)
-        .cloned()
-        .ok_or_else(unsupported)?;
-    if is_virtual_obj(&obj) {
+    let t = locate_target(p, a)?;
+    let i_db = 0;
+    if t.virt {
         return fail(p, "virtual tables may not be altered".into());
     }
+    if t.view {
+        return fail(p, "Cannot add a column to a view".into());
+    }
+    is_alterable_table(p, &t.obj.name)?;
+    let obj = t.obj;
     let sql = obj.sql.as_deref().ok_or_else(unsupported)?;
-    if obj.obj_type != ObjectType::Table
-        || obj.name.len() >= 7 && obj.name[..7].eq_ignore_ascii_case("sqlite_")
-        || !sql.is_ascii()
-    {
+    if !sql.is_ascii() {
         return Err(unsupported());
     }
     let Ok(Statement::CreateTable(ct)) = crate::sql::parse_one(sql) else {
         return Err(unsupported());
     };
-    if ct.strict || ct.as_select.is_some() {
+    if ct.as_select.is_some() {
         return Err(unsupported());
     }
     let add_col_offset = add_col_offset(sql).ok_or_else(unsupported)?;
+    p.may_abort();
+    // The parse actions of the new column on `pNew`, a copy of the table's
+    // columns named "sqlite_altertab_<name>" (no constraints, indexes or
+    // keys of its own).
+    let copy = ast::CreateTable {
+        if_not_exists: false,
+        name: format!("sqlite_altertab_{}", obj.name),
+        schema: None,
+        columns: ct
+            .columns
+            .iter()
+            .map(|c| ast::ColumnDef {
+                name: c.name.clone(),
+                type_name: c.type_name.clone(),
+                constraints: alloc::vec::Vec::new(),
+            })
+            .chain(core::iter::once(col.clone()))
+            .collect(),
+        constraints: alloc::vec::Vec::new(),
+        without_rowid: false,
+        strict: false,
+        bad_table_option: None,
+        as_select: None,
+    };
+    let max_col = usize::try_from(p.ddl.column_limit).unwrap_or(0);
+    let new = match crate::vm::schema::build_table(
+        &copy,
+        0,
+        &mut alloc::vec::Vec::new(),
+        true,
+        max_col,
+    ) {
+        Ok(t) => t,
+        Err(crate::vm::schema::TableError::Parse(m) | crate::vm::schema::TableError::End(m)) => {
+            return fail(p, m);
+        }
+        Err(crate::vm::schema::TableError::FkOneColumn(c, n)) => {
+            let (raw, ofs) =
+                super::ddl::references_token(super::ddl::z_sql(p)?, n).ok_or_else(unsupported)?;
+            return Err(Error::ErrorAt(
+                format!("foreign key on {c} should reference only one column of table {raw}"),
+                ofs,
+            ));
+        }
+        Err(crate::vm::schema::TableError::Unmodelled) => return Err(unsupported()),
+    };
+    let p_col = new.a_col.last().ok_or_else(unsupported)?;
     // sqlite3AlterFinishAddColumn.
     if !auth_alter(p, "main", &obj.name, None)? {
         return Ok(());
     }
-    p.may_abort();
-    // sqlite3AddColumn on the copy: a new, non-rowid name.
-    if ct
-        .columns
-        .iter()
-        .any(|c| c.name.eq_ignore_ascii_case(&col.name))
-        || ["rowid", "_rowid_", "oid"]
-            .iter()
-            .any(|r| col.name.eq_ignore_ascii_case(r))
-        || ct.columns.len() >= 2000
+    use crate::vm::schema::{COLFLAG_GENERATED, COLFLAG_PRIMKEY, COLFLAG_STORED};
+    if p_col.col_flags & COLFLAG_PRIMKEY != 0 {
+        return fail(p, "Cannot add a PRIMARY KEY column".into());
+    }
+    if !new.p_index.is_empty() {
+        return fail(p, "Cannot add a UNIQUE column".into());
+    }
+    if !ct.without_rowid && crate::vm::codegen::is_rowid_name(&p_col.name) {
+        return fail(p, format!("cannot add rowid alias: {}", p_col.name));
+    }
+    let is_gen = p_col.col_flags & COLFLAG_GENERATED != 0;
+    // The type of the column in a STRICT table (`eCType`): ANY or a
+    // datatype of its own.
+    let std_type = p_col
+        .z_type
+        .as_deref()
+        .filter(|z| crate::vm::schema::is_std_type(z));
+    let typed = std_type.is_some_and(|z| !z.eq_ignore_ascii_case("ANY"));
+    // sqlite3ErrorIfNotEmpty: a nested `SELECT sqlite_fail(…)` over the
+    // table's rows.
+    let mut if_not_empty: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    let mut has_dflt = false;
+    if !is_gen {
+        if let Some(d) = &p_col.default {
+            match default_value_is_null(d) {
+                None => {
+                    if_not_empty.push("Cannot add a column with non-constant default");
+                    has_dflt = true;
+                }
+                Some(null) => has_dflt = !null,
+            }
+        }
+        if p.trig.db_flags & crate::vm::codegen::trigger::SQLITE_ForeignKeys != 0
+            && new.has_fkeys
+            && has_dflt
+        {
+            if_not_empty.push("Cannot add a REFERENCES column with non-NULL default value");
+        }
+        if p_col.not_null != crate::vm::schema::OE_NONE && !has_dflt {
+            if_not_empty.push("Cannot add a NOT NULL column with default value NULL");
+        }
+    } else if p_col.col_flags & COLFLAG_STORED != 0 {
+        if_not_empty.push("cannot add a STORED column");
+    }
+    // A STRICT table's typed DEFAULT (`sqlite_check_type`) is not ported,
+    // nor the `pragma_quick_check` scan that verifies the constraints still
+    // hold (a CHECK, a NOT NULL generated column, a typed generated column
+    // of a STRICT table): it reads the schema OP_ParseSchema reloads, which
+    // the connection only reloads once the program has run.
+    if ct.strict && has_dflt && typed
+        || !new.checks.is_empty()
+        || (p_col.not_null != crate::vm::schema::OE_NONE && is_gen)
+        || (ct.strict && is_gen && typed)
     {
         return Err(unsupported());
     }
-    // The column shapes whose checks are compile-time only: no PRIMARY KEY /
-    // UNIQUE, CHECK, REFERENCES or generated column, a constant literal
-    // default, and NOT NULL only with a non-NULL default.
-    let mut not_null = false;
-    let mut has_default = false;
-    for k in &col.constraints {
-        match k {
-            ColumnConstraint::NotNull(_) => not_null = true,
-            ColumnConstraint::Default(e, _) => {
-                has_default = match e {
-                    ast::Expr::Literal(ast::Literal::Null) => false,
-                    ast::Expr::Literal(_) => true,
-                    ast::Expr::Unary { expr, .. }
-                        if matches!(
-                            &**expr,
-                            ast::Expr::Literal(ast::Literal::Integer(_) | ast::Literal::Real(_))
-                        ) =>
-                    {
-                        true
-                    }
-                    _ => return Err(unsupported()),
-                }
-            }
-            ColumnConstraint::Collate(z) => {
-                if crate::vm::schema::sqlite3_locate_coll_seq(z).is_none() {
-                    return Err(unsupported());
-                }
-            }
-            _ => return Err(unsupported()),
-        }
-    }
-    if not_null && !has_default {
-        return Err(unsupported());
+    for z_err in if_not_empty {
+        super::ddl::sqlite3_nested_parse(
+            p,
+            &format!(
+                "SELECT sqlite_fail({}, 1) FROM \"main\".\"{}\"",
+                quote_q(Some(z_err)),
+                obj.name.replace('"', "\"\"")
+            ),
+        )?;
     }
     // Modify the CREATE TABLE statement (alterRtrimFragment of the column
     // definition).

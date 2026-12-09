@@ -118,6 +118,10 @@ pub struct SubqueryParse {
     pub select_has_next: bool,
     /// `pNext!=0` of the compound `multiSelect` is coding.
     pub multi_select_has_next: bool,
+    /// PRAGMA table_list (added at the end): the views whose columns
+    /// `view_get_column_names` computed (`pTab->nCol` set as a side
+    /// effect), with their column counts.
+    pub views_computed: Vec<(String, i32)>,
 }
 
 /// The state C keeps in the `TK_SELECT` node that several
@@ -499,6 +503,55 @@ pub fn sqlite3_expr_data_type(e: &Expr) -> u8 {
     0x00
 }
 
+/// `columnType` (select.c, without `SQLITE_ENABLE_COLUMN_METADATA`): the
+/// declared type of the column `e` reads, through FROM-clause subqueries
+/// and views (`srcs`: the FROM clauses in scope, innermost last), or of
+/// the single column of a scalar subquery.
+fn column_type<'a>(srcs: &mut Vec<&'a SrcList>, e: &'a Expr) -> Option<String> {
+    match e.op {
+        TK_COLUMN => {
+            let found: &'a SrcItem = srcs
+                .iter()
+                .rev()
+                .find_map(|src| src.a.iter().find(|it| it.i_cursor == e.i_table))?;
+            match found.p_select.as_deref() {
+                Some(sub) => {
+                    let it = sub.p_e_list.a.get(usize::try_from(e.i_column).ok()?)?;
+                    srcs.push(&sub.p_src);
+                    let r = column_type(srcs, &it.p_expr);
+                    srcs.pop();
+                    r
+                }
+                None => {
+                    let tab = found.p_tab.as_ref()?;
+                    if e.i_column < 0 {
+                        Some(String::from("INTEGER"))
+                    } else {
+                        let c = tab.a_col.get(e.i_column as usize)?;
+                        // sqlite3ColumnType(pCol, 0): a standard type in its
+                        // canonical spelling.
+                        c.z_type.as_deref().map(|z| {
+                            ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"]
+                                .iter()
+                                .find(|t| t.eq_ignore_ascii_case(z))
+                                .map_or_else(|| String::from(z), |t| String::from(*t))
+                        })
+                    }
+                }
+            }
+        }
+        TK_SELECT => {
+            let sub = e.x_select.as_deref()?;
+            let it = sub.p_e_list.a.first()?;
+            srcs.push(&sub.p_src);
+            let r = column_type(srcs, &it.p_expr);
+            srcs.pop();
+            r
+        }
+        _ => None,
+    }
+}
+
 /// `sqlite3SubqueryColumnTypes`: the affinity and collation of each column
 /// of the transient table `tab` of the (resolved) subquery `sel`.
 pub fn sqlite3_subquery_column_types(
@@ -542,6 +595,32 @@ pub fn sqlite3_subquery_column_types(
             }
         }
         tab.a_col[i].affinity = a;
+        // The declared type: the column's, or the standard type of its
+        // affinity ("NUM" for NUMERIC).
+        let mut z_type = column_type(&mut alloc::vec![&arms[0].p_src], e);
+        if z_type
+            .as_deref()
+            .is_none_or(|z| crate::vm::schema::sqlite3_affinity_type(z).0 != a)
+        {
+            z_type = if a == SQLITE_AFF_NUMERIC || a == SQLITE_AFF_FLEXNUM {
+                Some(String::from("NUM"))
+            } else {
+                [
+                    (crate::vm::schema::SQLITE_AFF_BLOB, "BLOB"),
+                    (crate::vm::schema::SQLITE_AFF_INTEGER, "INT"),
+                    (crate::vm::schema::SQLITE_AFF_INTEGER, "INTEGER"),
+                    (crate::vm::schema::SQLITE_AFF_REAL, "REAL"),
+                    (crate::vm::schema::SQLITE_AFF_TEXT, "TEXT"),
+                ]
+                .iter()
+                .find(|(aff, _)| *aff == a)
+                .map(|(_, z)| String::from(*z))
+            };
+        }
+        if let Some(z) = z_type {
+            tab.a_col[i].z_type = Some(z);
+            tab.a_col[i].col_flags |= crate::vm::schema::COLFLAG_HASTYPE;
+        }
         if let Some(c) = sqlite3_expr_coll_seq(p, e)? {
             tab.a_col[i].z_coll = Some(c.name.clone());
         }
@@ -621,7 +700,10 @@ fn parse_view_select(p: &mut Parse, view: &crate::vm::schema::VmView) -> Result<
 
 /// `sqlite3ViewGetColumnNames`: the columns of `view`, computed on a
 /// throwaway copy of its SELECT (cursor and `selId` counters restored).
-fn view_get_column_names(p: &mut Parse, view: &crate::vm::schema::VmView) -> Result<Table> {
+pub(crate) fn view_get_column_names(
+    p: &mut Parse,
+    view: &crate::vm::schema::VmView,
+) -> Result<Table> {
     if crate::util::stack::check().is_err() {
         return Err(Error::Unsupported("vm: views nested too deeply"));
     }
@@ -679,6 +761,7 @@ fn view_get_column_names(p: &mut Parse, view: &crate::vm::schema::VmView) -> Res
     let mut tab = r?;
     tab.tab_flags = TF_IsView;
     tab.sz_tab_row = 0;
+    p.sq.views_computed.push((view.name.clone(), tab.n_col()));
     Ok(tab)
 }
 

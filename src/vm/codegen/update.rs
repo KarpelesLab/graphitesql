@@ -59,10 +59,7 @@ fn on_conflict_code(oc: ast::OnConflict) -> u8 {
 
 /// The table shapes UPDATE handles.
 fn check_update_table(tab: &Table) -> Result<()> {
-    if tab.name.len() >= 7 && tab.name[..7].eq_ignore_ascii_case("sqlite_") {
-        return Err(Error::Unsupported("vm: DML on internal tables"));
-    }
-    Ok(())
+    super::build::sqlite3_is_read_only(tab)
 }
 
 /// `sqlite3ExprReferencesUpdatedColumn`: whether `e` reads a column being

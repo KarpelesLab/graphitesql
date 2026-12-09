@@ -106,18 +106,24 @@ impl VdbeExec<'_> {
                 finish_moveto(c, env)?;
             }
             cursor_restore(c, env)?;
-            if !c.bt.is_intkey() {
-                // WITHOUT ROWID tables are not reported here.
-                return Ok(());
-            }
-            let key = c.bt.integer_key()?;
+            // A WITHOUT ROWID table: the old row is the PRIMARY KEY index
+            // entry (in index column order), and both keys are 0.
+            let key = if c.bt.is_intkey() {
+                c.bt.integer_key()?
+            } else {
+                0
+            };
             let mut rec = Vec::new();
             c.bt.payload_into(cur_pg(&c.eph, env.db(c.i_db)), &mut rec)?;
             (key, rec)
         };
         let (op_code, key2, new) = if is_update {
             let reg = op.p3 as usize;
-            let key2 = self.a_mem[reg].i;
+            let key2 = if tab.has_rowid() {
+                self.a_mem[reg].i
+            } else {
+                0
+            };
             let n = tab.n_nv_col() as usize;
             let mut mems: Vec<Mem> = self.a_mem[reg + 1..reg + 1 + n].to_vec();
             let mut st = Vec::new();
