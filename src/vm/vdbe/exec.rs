@@ -212,6 +212,8 @@ pub struct VdbeScratch {
     rec_buf: Vec<u8>,
     st_buf: Vec<u32>,
     unpacked: Vec<Mem>,
+    /// The (emptied) cursor slot array, for the next execution's `apCsr`.
+    slots: Vec<Option<Box<VdbeCursor>>>,
 }
 
 /// Buffers larger than this are not kept in a [`VdbeScratch`].
@@ -398,6 +400,7 @@ impl<'v> VdbeExec<'v> {
             mut rec_buf,
             mut st_buf,
             mut unpacked,
+            slots: mut cursors,
         } = scratch;
         let n_mem = p.n_mem.max(1) as usize;
         a_mem.truncate(n_mem);
@@ -405,7 +408,7 @@ impl<'v> VdbeExec<'v> {
             m.reset();
         }
         a_mem.resize_with(n_mem, Mem::default);
-        let mut cursors = Vec::new();
+        cursors.clear();
         cursors.resize_with(p.n_cursor.max(0) as usize, || None);
         once.clear();
         once.resize(p.a_op.len(), false);
@@ -453,7 +456,7 @@ impl<'v> VdbeExec<'v> {
         }
         let VdbeExec {
             mut a_mem,
-            cursors,
+            mut cursors,
             spare_cursors,
             once,
             mut agg_ctx,
@@ -471,7 +474,7 @@ impl<'v> VdbeExec<'v> {
         if kept.len() < cursors.len() {
             kept.resize_with(cursors.len(), || None);
         }
-        for (i, c) in cursors.into_iter().enumerate() {
+        for (i, c) in cursors.drain(..).enumerate() {
             if let Some(mut c) = c {
                 c.release();
                 kept[i] = Some(c);
@@ -493,6 +496,7 @@ impl<'v> VdbeExec<'v> {
             rec_buf,
             st_buf,
             unpacked,
+            slots: cursors,
         })
     }
 

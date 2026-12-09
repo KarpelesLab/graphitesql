@@ -21,11 +21,18 @@ use crate::vm::vdbe::exec::{
     PagerRef, SQLITE_INSERT, SQLITE_UPDATE, StepResult, VdbeEnv, VdbeExec, VdbeScratch,
 };
 use crate::vm::vdbe::mem::{MEM_BLOB, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, Mem};
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::QueryResult;
+
+/// A program cache entry by statement (`None`: does not compile).
+type StmtEntry = (Box<Statement>, Option<Rc<Vdbe>>);
+
+/// Programs by SQL text, most recently used first.
+type TextList = core::cell::RefCell<Vec<(String, TextKey, Rc<Vdbe>)>>;
 
 /// The connection's prepared VM programs (the `sqlite3_stmt` reuse of
 /// `sqlite3_prepare` + `sqlite3_reset`): statements recently compiled on the
@@ -45,12 +52,15 @@ use super::QueryResult;
 /// parsing altogether ([`Connection::vm_query_fast`]).
 #[derive(Default)]
 struct VmStmtCache {
-    entries: core::cell::RefCell<Vec<(Statement, Option<Rc<Vdbe>>)>>,
-    texts: core::cell::RefCell<Vec<(String, TextKey, Rc<Vdbe>)>>,
+    entries: core::cell::RefCell<Vec<StmtEntry>>,
+    texts: TextList,
     /// Run-time allocations of finished executions (registers, cursors),
     /// reused by the next ones — `sqlite3_reset` keeping a statement's
     /// memory. Any program can take any entry.
     scratch: core::cell::RefCell<Vec<VdbeScratch>>,
+    /// INSERT / UPDATE / DELETE programs that ran as top-level statements on
+    /// `main`, by SQL text ([`Connection::vm_dml_fast`]).
+    dml_texts: TextList,
 }
 
 /// What, besides the catalog, the cached programs depend on (see
@@ -65,6 +75,23 @@ type CacheKey = (u32, bool, u32, bool, bool, AuxKey);
 /// TEMP (`u32::MAX` while it does not exist) and of each attached database
 /// (`OP_Transaction` checks the cookies of the databases it opens).
 type AuxKey = (u64, Vec<u32>);
+
+/// `a == b` for two [`CacheKey`]s, without a `memcmp` of the (usually
+/// empty) cookie lists: comparing two empty `Vec`s calls `bcmp` on their
+/// dangling pointers, whose masked vector load takes a slow microcode assist
+/// on some CPUs — enough to show on every statement.
+#[inline]
+fn cache_key_eq(a: &CacheKey, b: &CacheKey) -> bool {
+    let (x, y) = (&a.5.1, &b.5.1);
+    a.0 == b.0
+        && a.1 == b.1
+        && a.2 == b.2
+        && a.3 == b.3
+        && a.4 == b.4
+        && a.5.0 == b.5.0
+        && x.len() == y.len()
+        && (x.is_empty() || x == y)
+}
 
 /// The program caches of one catalog, one per [`CacheKey`].
 #[derive(Default)]
@@ -99,18 +126,37 @@ impl VmStmtCache {
     }
 
     fn lookup_text(&self, sql: &str, limits: TextKey) -> Option<Rc<Vdbe>> {
-        let mut e = self.texts.borrow_mut();
-        let i = e.iter().position(|(s, l, _)| s == sql && *l == limits)?;
+        Self::lookup_in(&self.texts, sql, limits)
+    }
+
+    fn insert_text(&self, sql: &str, limits: TextKey, prog: &Rc<Vdbe>) {
+        Self::insert_in(&self.texts, sql, limits, prog);
+    }
+
+    fn lookup_dml_text(&self, sql: &str, limits: TextKey) -> Option<Rc<Vdbe>> {
+        Self::lookup_in(&self.dml_texts, sql, limits)
+    }
+
+    fn insert_dml_text(&self, sql: &str, limits: TextKey, prog: &Rc<Vdbe>) {
+        Self::insert_in(&self.dml_texts, sql, limits, prog);
+    }
+
+    /// A program by SQL text (most recently used first).
+    fn lookup_in(list: &TextList, sql: &str, limits: TextKey) -> Option<Rc<Vdbe>> {
+        let mut e = list.borrow_mut();
+        let i = e
+            .iter()
+            .position(|(s, l, _)| s.len() == sql.len() && s == sql && *l == limits)?;
         if i != 0 {
-            let hit = e.remove(i);
-            e.insert(0, hit);
+            e[..=i].rotate_right(1);
         }
         Some(Rc::clone(&e[0].2))
     }
 
-    fn insert_text(&self, sql: &str, limits: TextKey, prog: &Rc<Vdbe>) {
-        let mut e = self.texts.borrow_mut();
-        if e.iter().any(|(s, l, _)| s == sql && *l == limits) {
+    fn insert_in(list: &TextList, sql: &str, limits: TextKey, prog: &Rc<Vdbe>) {
+        let mut e = list.borrow_mut();
+        if let Some(i) = e.iter().position(|(s, l, _)| s == sql && *l == limits) {
+            e[i].2 = Rc::clone(prog);
             return;
         }
         e.truncate(Self::CAPACITY - 1);
@@ -121,8 +167,7 @@ impl VmStmtCache {
         let mut e = self.entries.borrow_mut();
         let i = e.iter().position(|(s, _)| matches(s))?;
         if i != 0 {
-            let hit = e.remove(i);
-            e.insert(0, hit);
+            e[..=i].rotate_right(1);
         }
         Some(e[0].1.clone())
     }
@@ -130,7 +175,7 @@ impl VmStmtCache {
     fn insert(&self, stmt: Statement, prog: Option<Rc<Vdbe>>) {
         let mut e = self.entries.borrow_mut();
         e.truncate(Self::CAPACITY - 1);
-        e.insert(0, (stmt, prog));
+        e.insert(0, (Box::new(stmt), prog));
     }
 }
 
@@ -477,12 +522,9 @@ impl Connection {
             // TEMP and the attached databases (VM-cache).
             self.vm_aux_key(),
         );
-        let caches = self
-            .schema
-            .memo("vm:stmts", || Ok(VmStmtCaches::default()))
-            .ok()?;
+        let caches = self.schema.memo_slot(VmStmtCaches::default);
         let mut v = caches.0.borrow_mut();
-        if let Some((_, c)) = v.iter().find(|(k, _)| *k == key) {
+        if let Some((_, c)) = v.iter().find(|(k, _)| cache_key_eq(k, &key)) {
             return Some(Rc::clone(c));
         }
         let c = Rc::new(VmStmtCache::default());
@@ -880,7 +922,12 @@ impl Connection {
 
     /// Run an INSERT / UPDATE / DELETE on the VM, if enabled and compilable.
     /// Returns the number of changed rows.
-    pub(super) fn vm_dml(&mut self, stmt: &Statement, params: &Params) -> Option<Result<usize>> {
+    pub(super) fn vm_dml(
+        &mut self,
+        stmt: &Statement,
+        sql: Option<&str>,
+        params: &Params,
+    ) -> Option<Result<usize>> {
         if !self.use_vm() {
             vm::census::decline("VM disabled on the connection");
             return None;
@@ -903,6 +950,112 @@ impl Connection {
             Err(e) => return Some(Err(e)),
         };
         let cache = self.vm_stmt_cache();
+        let r = self.vm_dml_run(&prog, params, cache)?;
+        // A top-level DML statement on `main` that ran on the VM: let the
+        // next execution of the same text skip parsing (`vm_dml_fast`).
+        if r.is_ok()
+            && let Some(sql) = sql
+            && sql.len() <= VmStmtCache::MAX_TEXT
+            && self.exec_depth.get() == 1
+            && !self.vm_unswapped.get()
+            && self.swap_active.get().is_none()
+            && self.write_target.get() == super::DbRef::Main
+            && !self.auth_ignored.get()
+            && !self.has_authorizer()
+            && match stmt {
+                Statement::Insert(s) => s.returning.is_empty(),
+                Statement::Update(s) => s.returning.is_empty(),
+                Statement::Delete(s) => s.returning.is_empty(),
+                _ => false,
+            }
+            && let Some(cache) = self.vm_stmt_cache()
+        {
+            cache.insert_dml_text(sql, self.vm_text_key(), &prog);
+        }
+        Some(r)
+    }
+
+    /// The fast path of [`execute_params`](Self::execute_params) for an
+    /// INSERT / UPDATE / DELETE text whose VM program is already prepared (an
+    /// `sqlite3_stmt` re-run after `sqlite3_reset`): no parse, no statement
+    /// lookup. Only taken when every per-statement check the general path
+    /// makes on the parsed statement is a no-op (no authorizer, defensive
+    /// mode, `query_only`, session, shared cache; a `main` target recorded
+    /// when the text last ran); it then makes the same calls in the same
+    /// order (schema-cookie checks, write lock, statement savepoint, commit).
+    /// `None` means "use the general path" (nothing has run).
+    pub(super) fn vm_dml_fast(&mut self, sql: &str, params: &Params) -> Option<Result<usize>> {
+        if self.exec_depth.get() != 1
+            || !self.use_vm()
+            || self.shared_cache.is_some()
+            || !self.vm_possible()
+            || self.has_authorizer()
+            || self.auth_prepared.borrow().is_some()
+            || self.defensive.get()
+            || self.query_only
+            || self.vm_unswapped.get()
+            || self.session.borrow().is_some()
+            || !matches!(self.backend, Backend::Write(_))
+        {
+            return None;
+        }
+        let cache = self.vm_stmt_cache()?;
+        let prog = cache.lookup_dml_text(sql, self.vm_text_key())?;
+        // `run_authorizer` without an authorizer.
+        self.auth_noop.set(false);
+        self.auth_ignored.set(false);
+        // `execute_parsed_stmt`: the statement-boundary checks.
+        self.revalidate_read_caches();
+        if let Err(e) = self.check_schema_cookie_mut() {
+            return Some(Err(e));
+        }
+        // The catalog (and with it the program cache) is replaced only when
+        // the schema cookie moves.
+        let sig = |c: &Self| (c.backend.source().header().schema_cookie, c.schema.cookie());
+        let sig0 = sig(self);
+        let current = |c: &Self| sig(c) == sig0;
+        if !current(self) {
+            return None;
+        }
+        let prev_write = self.write_target.replace(super::DbRef::Main);
+        // `exec_parsed`: the write lock, then the cookie check again.
+        let r = (|| {
+            self.backend.writer()?.begin_write()?;
+            self.check_schema_cookie_mut()
+        })();
+        if let Err(e) = r {
+            self.write_target.set(prev_write);
+            return Some(Err(e));
+        }
+        if !current(self) {
+            self.write_target.set(prev_write);
+            return None;
+        }
+        self.stmt_keep_partial.set(false);
+        self.stmt_rollback_tx.set(false);
+        let r = self.run_dml_atomic_with(
+            |c| c.vm_dml_run(&prog, params, Some(cache)),
+            |c| {
+                // `SQLITE_SCHEMA` before the program did anything: the
+                // legacy engine runs this execution, as on the general path.
+                let stmt = c.parse_cached(sql)?;
+                c.run_dml_legacy(&stmt, params)
+            },
+        );
+        self.write_target.set(prev_write);
+        Some(r)
+    }
+
+    /// Run a prepared INSERT / UPDATE / DELETE program (the part of
+    /// [`vm_dml`](Self::vm_dml) after the program is known). `None` when the
+    /// legacy engine must run the statement instead (nothing ran).
+    fn vm_dml_run(
+        &mut self,
+        prog: &Rc<Vdbe>,
+        params: &Params,
+        cache: Option<Rc<VmStmtCache>>,
+    ) -> Option<Result<usize>> {
+        let prog = Rc::clone(prog);
         // A session records through the pre-update hook, which the VM
         // reports for rowid tables only.
         let hook = self.session.borrow().is_some();

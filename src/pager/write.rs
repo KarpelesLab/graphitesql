@@ -595,6 +595,20 @@ impl WritePager {
             .expect("page staged just above"))
     }
 
+    /// Hand back the bytes of page `number` taken out of a
+    /// [`page_mut`](Self::page_mut) borrow (`mem::take` of the buffer) after
+    /// editing them. The page is still staged and its pre-image already
+    /// recorded for the open savepoints, so this only stores the bytes (and
+    /// counts as a write); it falls back to `page_mut` otherwise.
+    pub fn put_back_page(&mut self, number: u32, data: Vec<u8>) -> Result<()> {
+        if let Some(slot) = self.overlay.get_staged_unique(number) {
+            *slot = data;
+            return Ok(());
+        }
+        *self.page_mut(number)? = data;
+        Ok(())
+    }
+
     /// Whether `PRAGMA secure_delete` is on (freed cell bytes must be zeroed).
     pub fn secure_delete(&self) -> bool {
         self.secure_delete
@@ -1610,7 +1624,9 @@ impl WritePager {
         let saved_count = self.page_count.get();
         // `limit == 0` ⇒ reclaim as much as possible (full compaction).
         if self.autovacuum_truncate(0).is_err() {
+            let generation = self.overlay.generation();
             self.overlay = saved_overlay;
+            self.overlay.bump_past(generation);
             self.header = saved_header;
             self.page_count.set(saved_count);
         }
@@ -1642,7 +1658,9 @@ impl WritePager {
         let saved_header = self.header.clone();
         let saved_count = self.page_count.get();
         if self.autovacuum_truncate(limit).is_err() {
+            let generation = self.overlay.generation();
             self.overlay = saved_overlay;
+            self.overlay.bump_past(generation);
             self.header = saved_header;
             self.page_count.set(saved_count);
             return Ok(0);

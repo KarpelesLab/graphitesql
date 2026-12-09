@@ -109,6 +109,10 @@ pub struct Schema {
     /// (`SQLITE_UTF8` = 1, `SQLITE_UTF16LE` = 2, `SQLITE_UTF16BE` = 3; 0 for
     /// a catalog not read from a file, i.e. UTF-8).
     text_enc: u8,
+    /// One [`memo`](Self::memo) entry kept outside the keyed map, for the
+    /// per-statement lookup of the VM's prepared programs
+    /// ([`memo_slot`](Self::memo_slot)); cleared with the memo.
+    slot: RefCell<Option<Rc<dyn Any>>>,
 }
 
 impl Schema {
@@ -134,6 +138,7 @@ impl Schema {
                 TextEncoding::Utf16Le => 2,
                 TextEncoding::Utf16Be => 3,
             },
+            slot: RefCell::default(),
         })
     }
 
@@ -207,7 +212,24 @@ impl Schema {
     /// catalog that derived metadata depends on, e.g. a newly registered
     /// collating sequence).
     pub fn clear_memo(&self) {
-        self.cur().memo.borrow_mut().clear();
+        let cur = self.cur();
+        cur.memo.borrow_mut().clear();
+        *cur.slot.borrow_mut() = None;
+    }
+
+    /// Like [`memo`](Self::memo) for a single value looked up on every
+    /// statement: kept in its own slot, so no keyed lookup is needed. Only one
+    /// type may use it.
+    pub fn memo_slot<T: Any>(&self, build: impl FnOnce() -> T) -> Rc<T> {
+        let cur = self.cur();
+        if let Some(v) = &*cur.slot.borrow()
+            && let Ok(t) = Rc::clone(v).downcast::<T>()
+        {
+            return t;
+        }
+        let v = Rc::new(build());
+        *cur.slot.borrow_mut() = Some(Rc::clone(&v) as Rc<dyn Any>);
+        v
     }
 
     /// All objects, in `sqlite_schema` (rowid) order.

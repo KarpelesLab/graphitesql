@@ -21,8 +21,7 @@
 //!   (keeping the enclosing log's older pre-image when both recorded a page).
 
 use super::pagemap::PageMap;
-use alloc::collections::btree_map::Entry;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
@@ -104,7 +103,39 @@ impl Staged {
 
 /// One savepoint's undo log: page → its overlay entry before the first change
 /// made while this savepoint was innermost (`None` = the page was not staged).
-type UndoLog = BTreeMap<u32, Option<Rc<Vec<u8>>>>;
+/// Looked up on every page write under a savepoint, so indexed like the
+/// staged pages ([`PageMap`]), with the page numbers kept for iteration.
+#[derive(Clone, Default)]
+struct UndoLog {
+    map: PageMap<Option<Rc<Vec<u8>>>>,
+    keys: Vec<u32>,
+}
+
+impl UndoLog {
+    fn new() -> UndoLog {
+        UndoLog::default()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Record `old` for page `n` unless the log already holds page `n`.
+    #[inline]
+    fn record(&mut self, n: u32, old: impl FnOnce() -> Option<Rc<Vec<u8>>>) {
+        if !self.map.contains_key(n) {
+            self.map.insert(n, old());
+            self.keys.push(n);
+        }
+    }
+
+    /// Every entry, in recording order.
+    fn into_entries(self) -> impl Iterator<Item = (u32, Option<Rc<Vec<u8>>>)> {
+        let UndoLog { mut map, keys } = self;
+        keys.into_iter()
+            .map(move |n| (n, map.remove(n).expect("recorded key")))
+    }
+}
 
 /// Staged (dirty) pages plus the per-savepoint undo logs.
 #[derive(Clone, Default)]
@@ -128,13 +159,17 @@ impl Overlay {
         self.generation
     }
 
+    /// Make the generation larger than `generation` (after this overlay
+    /// replaced a later one), so a generation is never seen twice.
+    pub(crate) fn bump_past(&mut self, generation: u64) {
+        self.generation = self.generation.max(generation) + 1;
+    }
+
     #[inline]
     fn record(&mut self, n: u32, old: Option<Rc<Vec<u8>>>) {
         self.generation += 1;
-        if let Some(log) = self.undo.last_mut()
-            && let Entry::Vacant(e) = log.entry(n)
-        {
-            e.insert(old);
+        if let Some(log) = self.undo.last_mut() {
+            log.record(n, || old);
         }
     }
 
@@ -150,12 +185,23 @@ impl Overlay {
     pub(crate) fn get_mut(&mut self, n: u32) -> Option<&mut Vec<u8>> {
         let cur = self.pages.get_mut(&n)?;
         self.generation += 1;
-        if let Some(log) = self.undo.last_mut()
-            && let Entry::Vacant(e) = log.entry(n)
-        {
-            e.insert(Some(Rc::clone(cur)));
+        if let Some(log) = self.undo.last_mut() {
+            log.record(n, || Some(Rc::clone(cur)));
         }
         Some(Rc::make_mut(cur))
+    }
+
+    /// The buffer of staged page `n` when it is unshared and empty — taken
+    /// out by a caller of [`get_mut`](Self::get_mut), which already recorded
+    /// the page's pre-image — to store the edited bytes back. Counts as a
+    /// change.
+    pub(crate) fn get_staged_unique(&mut self, n: u32) -> Option<&mut Vec<u8>> {
+        let v = Rc::get_mut(self.pages.get_mut(&n)?)?;
+        if !v.is_empty() {
+            return None;
+        }
+        self.generation += 1;
+        Some(v)
     }
 
     /// Drop page `n` from the overlay.
@@ -234,8 +280,8 @@ impl Overlay {
                 *parent = log;
                 continue;
             }
-            for (n, old) in log {
-                parent.entry(n).or_insert(old);
+            for (n, old) in log.into_entries() {
+                parent.record(n, || old);
             }
         }
     }
@@ -250,7 +296,7 @@ impl Overlay {
         self.generation += 1;
         while self.undo.len() > idx {
             let log = self.undo.pop().expect("checked non-empty");
-            for (n, old) in log {
+            for (n, old) in log.into_entries() {
                 match old {
                     Some(bytes) => {
                         self.pages.insert(n, bytes);

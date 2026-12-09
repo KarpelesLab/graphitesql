@@ -6977,6 +6977,9 @@ impl Connection {
     }
 
     fn execute_params_inner(&mut self, sql: &str, params: &Params) -> Result<usize> {
+        if let Some(r) = self.vm_dml_fast(sql, params) {
+            return r;
+        }
         let stmt = self.parse_cached(sql)?;
         let prev_dqs = self.dqs_now.get();
         self.dqs_enter(&stmt);
@@ -7658,7 +7661,7 @@ impl Connection {
         if is_dml {
             self.stmt_keep_partial.set(false);
             self.stmt_rollback_tx.set(false);
-            return self.run_dml_atomic(stmt, params);
+            return self.run_dml_atomic(stmt, sql, params);
         }
         // A user-created object may not borrow the reserved `sqlite_` prefix.
         match &stmt {
@@ -7894,7 +7897,31 @@ impl Connection {
         Ok(true)
     }
 
-    fn run_dml_atomic(&mut self, stmt: Statement, params: &Params) -> Result<usize> {
+    fn run_dml_atomic(&mut self, stmt: Statement, sql: &str, params: &Params) -> Result<usize> {
+        self.run_dml_atomic_with(
+            |c| c.vm_dml(&stmt, Some(sql), params),
+            |c| c.run_dml_legacy(&stmt, params),
+        )
+    }
+
+    /// Run an INSERT / UPDATE / DELETE on the legacy engine.
+    fn run_dml_legacy(&mut self, stmt: &Statement, params: &Params) -> Result<usize> {
+        match stmt {
+            Statement::Insert(ins) => self.exec_insert(ins, params),
+            Statement::Delete(del) => self.exec_delete(del, params),
+            Statement::Update(upd) => self.exec_update(upd, params),
+            _ => unreachable!("run_dml_atomic only handles DML"),
+        }
+    }
+
+    /// [`run_dml_atomic`](Self::run_dml_atomic) with the engines as closures:
+    /// `vm` runs the statement on the VM (`None` = it did not run), `legacy`
+    /// on the legacy engine.
+    fn run_dml_atomic_with(
+        &mut self,
+        vm: impl FnOnce(&mut Self) -> Option<Result<usize>>,
+        legacy: impl FnOnce(&mut Self) -> Result<usize>,
+    ) -> Result<usize> {
         // The write lock is taken in `exec_parsed` before this runs (so navigation
         // happens under the lock — see `WritePager::begin_write`); the savepoint below
         // then snapshots the already-refreshed committed state.
@@ -7903,7 +7930,7 @@ impl Connection {
         // A nested statement (a legacy trigger body) keeps its own flag.
         let outer_skipped = self.stmt_sp_skipped.replace(false);
         let gen0 = self.backend.writer()?.write_generation();
-        let vm = self.vm_dml(&stmt, params);
+        let vm = vm(self);
         let skipped = self.stmt_sp_skipped.replace(outer_skipped);
         if vm.is_none() && self.vm_unswapped.get() {
             // Nothing ran: undo the savepoints and let the caller run the
@@ -7921,12 +7948,7 @@ impl Connection {
         let result = match vm {
             Some(r) => r,
             None if self.legacy_utf16() => Err(legacy_utf16_error()),
-            None => match stmt {
-                Statement::Insert(ins) => self.exec_insert(&ins, params),
-                Statement::Delete(del) => self.exec_delete(&del, params),
-                Statement::Update(upd) => self.exec_update(&upd, params),
-                _ => unreachable!("run_dml_atomic only handles DML"),
-            },
+            None => legacy(self),
         };
         match result {
             Ok(affected) => {
