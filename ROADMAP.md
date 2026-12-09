@@ -91,9 +91,11 @@ runs at 0.85–0.89× SQLite's time overall.
 - **zipfile / sqlar** — the shell's `zipfile` module and `zipfile()`,
   `zipfile_cds()`, `sqlar_compress()`, `sqlar_uncompress()` need a
   zlib-identical deflate *(in progress)*.
-- **Collations** — custom collations are std-only and process-global; make them
-  per-connection and available in `no_std` (the collation type must carry its
-  comparator).
+- **Collations** — SQLite refuses to replace or remove a collation while
+  statements run (`SQLITE_BUSY` "unable to delete/modify collation sequence due
+  to active statements"); registering a collation re-enables an index disabled
+  for lacking it before the schema reloads; the C API's collation-needed
+  callback fires at the first step (prepare is lazy), not at prepare.
 - **`unicode` feature** — opt-in full-Unicode `upper()`/`lower()`/`LIKE`
   folding (the default build folds ASCII only, like sqlite3).
 
