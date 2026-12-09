@@ -352,7 +352,11 @@ impl Connection {
         sql: &str,
         explain: bool,
     ) -> Result<Vdbe> {
-        self.vm_compile_ddl_ctx(stmt, sql, explain, false)
+        let prog = self.vm_compile_ddl_ctx(stmt, sql, explain, false)?;
+        if self.vm_stale_reset(&prog) {
+            return self.vm_compile_ddl_ctx(stmt, sql, explain, false);
+        }
+        Ok(prog)
     }
 
     /// The plan lines of `EXPLAIN QUERY PLAN <stmt>` (a DDL statement whose
@@ -491,6 +495,8 @@ impl Connection {
             explain: 0,
             conn_ext: Some(Rc::clone(&self.misc.ext)),
             like_case: self.vm_like_case(),
+            app_modules: self.vm_app_modules(),
+            app_aggs: self.aggregates.keys().cloned().collect(),
         };
         vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx)
     }
@@ -570,6 +576,7 @@ impl Connection {
             conn_udfs: None,
             misc: Some(&self.misc),
             ddl_calls: Some(&calls),
+            aggregates: Some(&self.aggregates),
         };
         let mut exec = VdbeExec::new(prog);
         exec.ddl.auto_commit = auto_commit;
@@ -675,6 +682,18 @@ impl Connection {
         }
         if r.is_err() && ddl.schema_changed {
             self.vm_failed_schema_change(prog, auto_commit);
+            // Inside a transaction the statement rollback leaves the main
+            // schema the program's OP_ParseSchema loaded in memory.
+            if !auto_commit
+                && prog.a_op.iter().any(|op| {
+                    op.opcode == vm::opcodes::OP_ParseSchema
+                        && op.p1 == 0
+                        && matches!(op.p4, vm::vdbe::P4::NotUsed)
+                })
+                && let Ok(s) = Schema::read(self.backend.source())
+            {
+                *self.vm_stale_catalog.borrow_mut() = Some(s);
+            }
         }
         r?;
         if let Some(calls) = pre_updates {
@@ -762,6 +781,7 @@ impl Connection {
                 conn_udfs: None,
                 misc: Some(&self.misc),
                 ddl_calls: None,
+                aggregates: Some(&self.aggregates),
             });
         let mut env = VdbeEnv {
             main,
@@ -915,6 +935,7 @@ impl Connection {
         // ANALYZE: OP_LoadAnalysis reloads the statistics, each load
         // starting from the estimates the previous one left.
         let stat_loads = matches!(stmt, Statement::Analyze(_)).then(|| self.vm_stat1_loaded());
+        self.vm_stale_catalog.borrow_mut().take();
         let r = (|| {
             self.backend.writer()?.savepoint(SP);
             self.savepoint_attached(SP)?;
@@ -1000,7 +1021,15 @@ impl Connection {
                 self.backend.writer()?.rollback();
                 self.rollback_attached()?;
             }
-            self.schema = Schema::read(self.backend.source())?;
+            self.schema = match self.vm_stale_catalog.borrow_mut().take() {
+                // A failed ALTER TABLE inside a transaction: its reloaded
+                // schema stands until a schema-cookie check resets it.
+                Some(stale) if !self.is_autocommit() => {
+                    self.vm_stale_main.set(true);
+                    stale
+                }
+                _ => Schema::read(self.backend.source())?,
+            };
             self.vm_reload_aux_schemas()?;
             r
         })();

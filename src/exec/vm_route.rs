@@ -277,6 +277,38 @@ impl Connection {
         vm::vm_enabled(self.use_vm.get())
     }
 
+    /// `SQLITE_SCHEMA` of a program compiled against the stale main schema
+    /// (`vm_stale_main`) that checks the main schema cookie: its
+    /// `OP_Transaction` would fail, so `sqlite3ResetOneSchema` and the
+    /// reload of `sqlite3Reprepare` happen now. Returns whether the program
+    /// must be compiled again.
+    pub(super) fn vm_stale_reset(&self, prog: &Vdbe) -> bool {
+        if !self.vm_stale_main.get()
+            || !prog
+                .a_op
+                .iter()
+                .any(|op| op.opcode == vm::opcodes::OP_Transaction && op.p1 == 0 && op.p5 != 0)
+        {
+            return false;
+        }
+        self.vm_stale_main.set(false);
+        self.vm_bump_generation("main", false);
+        match crate::schema::Schema::read(self.backend.source()) {
+            Ok(s) => self.schema.supersede(s),
+            Err(_) => return false,
+        }
+        true
+    }
+
+    /// The connection's registered virtual-table modules, as the VM sees
+    /// them (`db->aModule`).
+    pub(super) fn vm_app_modules(&self) -> Option<Rc<crate::vtab::vm_app::AppModules>> {
+        if self.vtab_registry.is_empty() {
+            return None;
+        }
+        Some(Rc::new(self.vtab_registry.snapshot()))
+    }
+
     /// Whether the connection state lets statements run on the VM at all.
     fn vm_possible(&self) -> bool {
         // The authorizer's calls are made before the statement reaches an
@@ -371,10 +403,15 @@ impl Connection {
             explain: self.misc.explain.get(),
             conn_ext: Some(Rc::clone(&self.misc.ext)),
             like_case: self.vm_like_case(),
+            app_modules: self.vm_app_modules(),
+            app_aggs: self.aggregates.keys().cloned().collect(),
             ..Default::default()
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
             Ok(prog) => {
+                if self.vm_stale_reset(&prog) {
+                    return self.vm_compile_unrouted(stmt);
+                }
                 vm::census::compiled();
                 Some(Ok(prog))
             }
@@ -436,8 +473,8 @@ impl Connection {
             return None;
         }
         // A program compiled with `SQLITE_IGNORE` answers replayed is
-        // compiled afresh.
-        if self.auth_ignored.get() {
+        // compiled afresh; so is one compiled against a stale schema.
+        if self.auth_ignored.get() || self.vm_stale_main.get() {
             return self.vm_compile(&make()).map(|r| r.map(Rc::new));
         }
         let Some(cache) = self.vm_stmt_cache() else {
@@ -646,6 +683,15 @@ impl Connection {
             sharable: self.shared_cache.is_some(),
             pre_update_hook: self.session.borrow().is_some(),
             like_case: self.vm_like_case(),
+            app_modules: self.vm_app_modules(),
+            app_funcs: self
+                .functions
+                .keys()
+                .chain(self.conn_functions.keys())
+                .cloned()
+                .collect(),
+            app_aggs: self.aggregates.keys().cloned().collect(),
+            a_db: self.vm_a_db().unwrap_or_default(),
             ..Default::default()
         };
         vm::codegen::sqlite3_prepare_ctx(&stmt, schema, ctx).map(|_| ())
@@ -700,14 +746,18 @@ impl Connection {
             return Some(Err(e));
         }
         let cookie = self.backend.source().header().schema_cookie;
-        let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
-        let plan = vm::planner::explain::sqlite3_prepare_eqp_db(
-            stmt,
-            schema,
-            self.vm_a_db()?,
-            self.vm_like_case(),
-        )
-        .ok()?;
+        let mut schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
+        let mut a_db = self.vm_a_db()?;
+        // The virtual tables of the connection's registered modules.
+        if let Some(mods) = self.vm_app_modules() {
+            schema = schema.with_app_vtabs(&mods);
+            for d in &mut a_db {
+                d.schema = d.schema.with_app_vtabs(&mods);
+            }
+        }
+        let plan =
+            vm::planner::explain::sqlite3_prepare_eqp_db(stmt, schema, a_db, self.vm_like_case())
+                .ok()?;
         Some(Ok(QueryResult {
             columns: ["id", "parent", "notused", "detail"]
                 .iter()
@@ -1148,6 +1198,7 @@ impl Connection {
             conn_udfs: Some(&udfs),
             misc: Some(&self.misc),
             ddl_calls: None,
+            aggregates: Some(&self.aggregates),
         };
         if !matches!(self.backend, Backend::Write(_)) {
             return None;
@@ -1558,6 +1609,10 @@ pub(super) struct DmlFuncHost<'a> {
     /// which the program suspends on (see [`DdlHostCalls`]); `None`: they
     /// are not available.
     pub(super) ddl_calls: Option<&'a DdlHostCalls>,
+    // Registered aggregates (appended field):
+    /// The aggregate functions registered on the connection.
+    pub(super) aggregates:
+        Option<&'a alloc::collections::BTreeMap<String, super::AggregateFactory>>,
 }
 
 /// A statement a running schema-changing program prepares against the
@@ -1703,6 +1758,9 @@ impl super::eval::Subqueries for DmlFuncHost<'_> {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
         z as i64
+    }
+    fn new_app_aggregate(&self, name: &str) -> Option<Box<dyn super::AggregateFunction>> {
+        self.aggregates?.get(name).map(|f| f())
     }
     fn call_udf(&self, name: &str, args: &[Value]) -> Option<Result<Value>> {
         if let Some(f) = self.functions.get(name) {

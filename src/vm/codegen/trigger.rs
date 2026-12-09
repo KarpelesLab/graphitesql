@@ -15,8 +15,9 @@
 //! lists into the sub-parse while it is coded and merges the masks back,
 //! which yields the same program because coding is strictly nested.
 //!
-//! Not ported (`Unsupported`): INSTEAD OF triggers (views are not modelled),
-//! AUTOINCREMENT tables written by a
+//! INSTEAD OF triggers are the BEFORE triggers of a view (the statement
+//! compilers realize the view and skip the writes). Not ported
+//! (`Unsupported`): AUTOINCREMENT tables written by a
 //! trigger body (the counter lives in the top-level frame), RETURNING
 //! together with row triggers on UPDATE/DELETE.
 
@@ -594,6 +595,9 @@ pub fn sqlite3_trigger_colmask(
         TK_DELETE
     };
     let mut mask = 0u32;
+    if super::build::is_view(tab) {
+        return Ok(0xffff_ffff);
+    }
     let Some(list) = list else {
         return Ok(0);
     };

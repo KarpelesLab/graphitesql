@@ -309,26 +309,29 @@ pub fn sqlite3_generate_row_delete(
         }
         super::fkey::sqlite3_fk_check(p, tab, i_old, 0, None, false)?;
     }
-    sqlite3_generate_row_index_delete(p, tab, i_data_cur, i_idx_cur, None, i_idx_no_seek)?;
-    p.v.add_op2(
-        OP_Delete,
-        i_data_cur,
-        if count { OPFLAG_NCHANGE as i32 } else { 0 },
-    );
-    if p.nested == 0 || tab.name.eq_ignore_ascii_case("sqlite_stat1") {
-        p.v.append_p4(P4::Table(tab.clone()));
+    // A view has no rows to delete: only its INSTEAD OF triggers fire.
+    if !is_view(tab) {
+        sqlite3_generate_row_index_delete(p, tab, i_data_cur, i_idx_cur, None, i_idx_no_seek)?;
+        p.v.add_op2(
+            OP_Delete,
+            i_data_cur,
+            if count { OPFLAG_NCHANGE as i32 } else { 0 },
+        );
+        if p.nested == 0 || tab.name.eq_ignore_ascii_case("sqlite_stat1") {
+            p.v.append_p4(P4::Table(tab.clone()));
+        }
+        if e_mode != ONEPASS_OFF {
+            p.v.change_p5(OPFLAG_AUXDELETE);
+        }
+        if i_idx_no_seek >= 0 && i_idx_no_seek != i_data_cur {
+            p.v.add_op1(OP_Delete, i_idx_no_seek);
+        }
+        let mut p5 = 0;
+        if e_mode == ONEPASS_MULTI {
+            p5 |= OPFLAG_SAVEPOSITION;
+        }
+        p.v.change_p5(p5);
     }
-    if e_mode != ONEPASS_OFF {
-        p.v.change_p5(OPFLAG_AUXDELETE);
-    }
-    if i_idx_no_seek >= 0 && i_idx_no_seek != i_data_cur {
-        p.v.add_op1(OP_Delete, i_idx_no_seek);
-    }
-    let mut p5 = 0;
-    if e_mode == ONEPASS_MULTI {
-        p5 |= OPFLAG_SAVEPOSITION;
-    }
-    p.v.change_p5(p5);
     // The foreign-key actions and the AFTER triggers.
     super::fkey::sqlite3_fk_actions(p, tab, None, i_old, None, false)?;
     if let Some(list) = p_trigger {
@@ -411,7 +414,18 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         )?
     };
     p.n_tab = n_tab0;
+    // Triggers/FK area: sqlite3TriggersExist (then sqlite3FkRequired).
+    let (p_trigger, _) = super::trigger::sqlite3_triggers_exist(
+        p,
+        src.a[0].p_tab.as_ref().expect("table"),
+        super::trigger::TK_DELETE,
+        None,
+    );
+    // A view: sqlite3ViewGetColumnNames, then sqlite3IsReadOnly.
+    sqlite3_view_get_column_names(p, &mut src)?;
     let tab = src.a[0].p_tab.clone().expect("table");
+    let is_view = is_view(&tab);
+    sqlite3_is_read_only_view(p, &tab, p_trigger.as_ref())?;
     let is_virtual = tab.is_virtual();
     if is_virtual {
         super::vtab::sqlite3_vtab_is_read_only(p, &tab)?;
@@ -422,9 +436,6 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     // SQLITE_IGNORE still deletes, row by row (no truncate optimization).
     let rcauth_ok =
         super::auth::auth_check_db(p, super::auth::action::DELETE, &tab.name, None, tab.i_db)?;
-    // Triggers/FK area: sqlite3TriggersExist + sqlite3FkRequired.
-    let (p_trigger, _) =
-        super::trigger::sqlite3_triggers_exist(p, &tab, super::trigger::TK_DELETE, None);
     let mut b_complex =
         p_trigger.is_some() || (super::fkey::sqlite3_fk_required(p, &tab, None, false)? != 0);
     p.v.b_is_reader = false;
@@ -435,7 +446,15 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     src.a[0].i_cursor = i_tab_cur;
     let n_idx = tab.p_index.len() as i32;
     p.n_tab += n_idx;
+    // The view context (sqlite3AuthContextPush), until the end.
+    let saved_ctx = is_view.then(|| super::auth::sqlite3_auth_context_push(p, Some(&tab.name)));
     p.begin_write_operation(b_complex, tab.i_db.max(0));
+
+    // A view is realized into an ephemeral table (cursor iTabCur) whose
+    // rows the INSTEAD OF triggers fire for.
+    if is_view {
+        sqlite3_materialize_view(p, &tab, p_where.as_ref(), i_tab_cur)?;
+    }
 
     // Resolve the column names in the WHERE clause.
     if let Some(w) = &mut p_where {
@@ -583,27 +602,33 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         sqlite3_where_end(p, w.take().expect("where"))?;
     }
 
-    // Open cursors for the table and all its indices.
-    let i_addr_once = if e_one_pass == ONEPASS_MULTI {
-        p.v.add_op0(OP_Once)
+    // Unless this is a view (whose only effect is to fire the INSTEAD OF
+    // triggers), open cursors for the table and all its indices.
+    let (i_data_cur, i_idx_cur) = if is_view {
+        (i_tab_cur, i_tab_cur)
     } else {
-        0
-    };
-    let (_, i_data_cur, i_idx_cur) = sqlite3_open_table_and_indices(
-        p,
-        &tab,
-        OP_OpenWrite,
-        OPFLAG_FORDELETE,
-        i_tab_cur,
-        if e_one_pass != ONEPASS_OFF {
-            Some(&a_to_open)
+        let i_addr_once = if e_one_pass == ONEPASS_MULTI {
+            p.v.add_op0(OP_Once)
         } else {
-            None
-        },
-    )?;
-    if e_one_pass == ONEPASS_MULTI {
-        p.v.jump_here_or_pop_inst(i_addr_once);
-    }
+            0
+        };
+        let (_, i_data_cur, i_idx_cur) = sqlite3_open_table_and_indices(
+            p,
+            &tab,
+            OP_OpenWrite,
+            OPFLAG_FORDELETE,
+            i_tab_cur,
+            if e_one_pass != ONEPASS_OFF {
+                Some(&a_to_open)
+            } else {
+                None
+            },
+        )?;
+        if e_one_pass == ONEPASS_MULTI {
+            p.v.jump_here_or_pop_inst(i_addr_once);
+        }
+        (i_data_cur, i_idx_cur)
+    };
 
     // Set up a loop over the rowids found by the WHERE loop above.
     let mut addr_loop = 0;
@@ -658,5 +683,42 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         p.v.goto(addr_loop);
         p.v.jump_here(addr_loop);
     }
+    if let Some(ctx) = saved_ctx {
+        super::auth::sqlite3_auth_context_pop(p, ctx);
+    }
     Ok(())
+}
+
+/// `sqlite3MaterializeView`: evaluate the view `view` (restricted by a copy
+/// of the still unresolved `p_where`) into the ephemeral table `i_cur`.
+pub fn sqlite3_materialize_view(
+    p: &mut Parse,
+    view: &Table,
+    p_where: Option<&Expr>,
+    i_cur: i32,
+) -> Result<()> {
+    let mut list = ExprList::default();
+    list.append(Expr::leaf(TK_ASTERISK));
+    let mut sel = super::tree::Select {
+        op: TK_SELECT,
+        p_e_list: list,
+        p_src: SrcList {
+            a: vec![SrcItem {
+                z_name: view.name.clone(),
+                z_database: Some(alloc::string::String::from(p.db_name(view.i_db))),
+                i_cursor: -1,
+                ..SrcItem::default()
+            }],
+        },
+        p_where: p_where.cloned(),
+        sel_flags: super::update::SF_IncludeHidden,
+        ..super::tree::Select::default()
+    };
+    sel.sel_id = super::subquery::next_sel_id(p);
+    if !super::auth::auth_select_before_prep(p)? {
+        return Ok(());
+    }
+    super::select::sqlite3_select_prep_tree(p, &mut sel)?;
+    let mut dest = super::select::sqlite3_select_dest_init(super::select::SRT_EphemTab, i_cur);
+    super::select::sqlite3_select(p, &mut sel, &mut dest)
 }

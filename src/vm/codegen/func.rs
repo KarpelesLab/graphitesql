@@ -416,6 +416,14 @@ static APP_FUNCS: &[Entry] = &[
     ("geopoly_group_bbox", 1, app(true, true), 0, Agg),
 ];
 
+/// Built-in functions of graphitesql that the oracle's build lacks (and
+/// `PRAGMA function_list` does not report): func.c's `soundex()`
+/// (`SQLITE_SOUNDEX`), which the library has always provided.
+#[rustfmt::skip]
+static EXTRA_FUNCS: &[Entry] = &[
+    ("soundex", 1, FUNCTION, 0, Scalar),
+];
+
 /// The placeholders of `sqlite3_overload_function(db, zName, nArg)` (main.c):
 /// application functions with only `SQLITE_UTF8` (hence
 /// `SQLITE_FUNC_UNSAFE`) whose `xSFunc`, `sqlite3InvalidFunction`, fails
@@ -494,7 +502,8 @@ fn best_in(table: &'static [Entry], z_name: &str, n_arg: i32) -> Option<&'static
 pub fn sqlite3_find_function(z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
     let e = best_in(APP_FUNCS, z_name, n_arg)
         .or_else(|| best_in(OVERLOAD_FUNCS, z_name, n_arg))
-        .or_else(|| best_in(BUILTINS, z_name, n_arg))?;
+        .or_else(|| best_in(BUILTINS, z_name, n_arg))
+        .or_else(|| best_in(EXTRA_FUNCS, z_name, n_arg))?;
     Some(Rc::new(FuncDef {
         name: e.0.to_string(),
         n_arg: e.1,
@@ -522,17 +531,29 @@ pub fn sqlite3_find_function_db(p: &super::Parse, z_name: &str, n_arg: i32) -> O
     if let Some(d) = sqlite3_find_function(z_name, n_arg) {
         return Some(d);
     }
-    let apps = p.vars.app_funcs.as_ref()?;
-    if !apps.iter().any(|f| f.eq_ignore_ascii_case(z_name)) {
-        return None;
+    // An aggregate registered on the connection (xStep / xFinal, no
+    // xValue: not a window function).
+    let is_agg = p
+        .vars
+        .app_aggs
+        .as_ref()
+        .is_some_and(|a| a.iter().any(|f| f.eq_ignore_ascii_case(z_name)));
+    if !is_agg {
+        let apps = p.vars.app_funcs.as_ref()?;
+        if !apps.iter().any(|f| f.eq_ignore_ascii_case(z_name)) {
+            return None;
+        }
     }
     Some(Rc::new(FuncDef {
         name: z_name.to_ascii_lowercase(),
         n_arg: -1,
         func_flags: 0,
         i_arg: 0,
-        x_finalize: false,
-        x_value: false,
+        x_finalize: is_agg,
+        // graphitesql extension: a registered aggregate may be used as a
+        // window function (recomputed per frame, see
+        // `window::is_app_aggregate`).
+        x_value: is_agg,
         vtab_func: None,
     }))
 }

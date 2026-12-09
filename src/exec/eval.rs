@@ -108,6 +108,16 @@ pub trait Subqueries {
     fn call_udf(&self, _name: &str, _args: &[Value]) -> Option<Result<Value>> {
         None
     }
+    /// A fresh accumulator of the user-defined aggregate function `name`
+    /// (lowercased) registered on the connection
+    /// (`Connection::register_aggregate_function`), for the VM's
+    /// `OP_AggStep`. `None` when there is no such aggregate.
+    fn new_app_aggregate(
+        &self,
+        _name: &str,
+    ) -> Option<alloc::boxed::Box<dyn super::AggregateFunction>> {
+        None
+    }
     /// The FTS5 relevance score (`bm25()` / `rank`) of the row with this `rowid`,
     /// with optional per-column `weights` (empty → all 1.0), when the current query
     /// is a full-text `MATCH` over an `fts5` table. `None` otherwise (so

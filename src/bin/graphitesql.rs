@@ -5220,6 +5220,7 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 "PRIMARY KEY missing on table",
                 "the \".\" operator prohibited",
                 "cannot modify ",
+                "cannot UPSERT a view",
                 "ON CONFLICT clause does not match",
                 "RANGE with offset",
                 "GROUPS with offset",

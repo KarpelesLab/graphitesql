@@ -188,6 +188,11 @@ pub fn sqlite3_locate_db(p: &Parse, z_db: Option<&str>, z_name: &str) -> Result<
             return Ok(Located::View(s, i_db));
         }
         if s.has_unported(z_name) {
+            // A virtual table without a connected instance
+            // (sqlite3ViewGetColumnNames: sqlite3VtabCallConnect fails).
+            if let Some(v) = s.unconnected_vtab(z_name) {
+                return Err(Error::Error(VmSchema::vtab_connect_error(v)));
+            }
             return Err(Error::Unsupported("vm: table shape not ported"));
         }
     }
@@ -238,24 +243,62 @@ pub fn schema_table_db(p: &Parse, z_db: Option<&str>, z_name: &str) -> Option<i3
     }
 }
 
-/// An INSERT / UPDATE / DELETE whose target is a view: with no trigger on
-/// it, `sqlite3ViewGetColumnNames` then `sqlite3IsReadOnly`'s "cannot
-/// modify %s because it is a view". A view with triggers (INSTEAD OF, or a
-/// TEMP trigger that may be one) and the authorizer's INSERT check (made
-/// before) are not ported.
-fn dml_on_view<T>(p: &mut Parse, s: &VmSchema, i_db: i32, name: &str) -> Result<T> {
-    let unported = || Error::Unsupported("vm: table shape not ported");
-    let view = s.find_view(name).ok_or_else(unported)?.clone();
-    if view.has_triggers || !p.db_schema(1).cross_triggers.is_empty() || p.auth.x_auth.is_some() {
-        return Err(unported());
+/// The `Table` of a view named as the target of an INSERT / UPDATE /
+/// DELETE (`sqlite3LocateTable` finds the view's `Table`): its columns are
+/// not known yet — [`sqlite3_view_get_column_names`] computes them where
+/// the statement compiler calls `sqlite3ViewGetColumnNames`.
+fn dml_view_stub(name: &str, i_db: i32) -> Table {
+    let mut tab = super::subquery::ephemeral_table(String::from(name), Vec::new(), 0);
+    tab.tab_flags = super::subquery::TF_IsView;
+    tab.i_db = i_db;
+    tab
+}
+
+/// `IsView(pTab)`.
+pub fn is_view(tab: &Table) -> bool {
+    tab.tab_flags & super::subquery::TF_IsView != 0
+}
+
+/// `sqlite3ViewGetColumnNames` of the DML target `src.a[0]` (a no-op
+/// unless it is a view): its columns, computed from the view's SELECT.
+pub fn sqlite3_view_get_column_names(p: &mut Parse, src: &mut SrcList) -> Result<()> {
+    let Some(stub) = src.a[0].p_tab.clone() else {
+        return Ok(());
+    };
+    if !is_view(&stub) || !stub.a_col.is_empty() {
+        return Ok(());
     }
+    let i_db = stub.i_db;
+    let s = p.db_schema(i_db);
+    let view = s
+        .find_view(&stub.name)
+        .ok_or(Error::Unsupported("vm: view not modelled"))?
+        .clone();
     let saved = core::mem::replace(&mut p.vars.fixed_db, (i_db != 1).then_some(i_db));
     let r = super::subquery::view_get_column_names(p, &view);
     p.vars.fixed_db = saved;
-    r?;
-    let msg = format!("cannot modify {} because it is a view", view.name);
-    p.error_msg(msg.clone());
-    Err(Error::Error(msg))
+    let mut tab = r?;
+    tab.i_db = i_db;
+    src.a[0].p_tab = Some(Rc::new(tab));
+    Ok(())
+}
+
+/// `sqlite3IsReadOnly`'s view check: a view is writable only through
+/// triggers (`pTrigger`, which must hold more than the statement's
+/// RETURNING trigger).
+pub fn sqlite3_is_read_only_view(
+    p: &mut Parse,
+    tab: &Table,
+    p_trigger: Option<&super::trigger::TriggerList>,
+) -> Result<()> {
+    let writable = p_trigger
+        .is_some_and(|l| !(l.len() == 1 && matches!(l[0], super::trigger::TrigRef::Returning)));
+    if is_view(tab) && !writable {
+        let msg = format!("cannot modify {} because it is a view", tab.name);
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    Ok(())
 }
 
 /// `sqlite3LocateTableItem` + `sqlite3SrcListAppend` for a single named
@@ -294,7 +337,7 @@ pub fn sqlite3_src_list_single_dml(
     };
     let tab = match sqlite3_locate_db(p, schema, name)? {
         Located::Table(t) => t,
-        Located::View(s, i_db) => return dml_on_view(p, &s, i_db, name),
+        Located::View(_, i_db) => Rc::new(dml_view_stub(name, i_db)),
         Located::Missing(msg) => return Err(Error::Error(msg)),
     };
     let (not_indexed, z_indexed_by) = match hint {

@@ -593,6 +593,16 @@ pub struct Connection {
     /// The state of `bytecode` / `sqlite_stmt` / `carray` and the shell
     /// modules (`crate::vtab::vm_stmt`).
     pub(crate) misc: crate::vtab::vm_stmt::ConnMisc,
+    // Stale schema (field appended at the end):
+    /// The main catalog is the one a failed ALTER TABLE's `OP_ParseSchema`
+    /// loaded inside a transaction, not the file's (SQLite keeps the
+    /// reloaded in-memory schema after the statement rollback until a
+    /// statement's schema-cookie check resets it): the statement-start
+    /// cookie check leaves it alone. See `Connection::vm_stale_reset`.
+    vm_stale_main: core::cell::Cell<bool>,
+    /// The main catalog as the failing ALTER TABLE program left it, before
+    /// the statement rollback (installed as the stale schema).
+    vm_stale_catalog: core::cell::RefCell<Option<Schema>>,
 }
 
 /// A write the VM does not compile yet, in a UTF-16 database (the legacy
@@ -899,6 +909,8 @@ impl Connection {
             vm_schema_gen: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
             vm_pragma: Default::default(),
             misc: Default::default(),
+            vm_stale_main: core::cell::Cell::new(false),
+            vm_stale_catalog: core::cell::RefCell::new(None),
         })
     }
 
@@ -1000,6 +1012,8 @@ impl Connection {
             vm_schema_gen: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
             vm_pragma: Default::default(),
             misc: Default::default(),
+            vm_stale_main: core::cell::Cell::new(false),
+            vm_stale_catalog: core::cell::RefCell::new(None),
         })
     }
 
@@ -7166,6 +7180,7 @@ impl Connection {
                 self.vm_vtab_txn(vm_vtab_txn::VtabTxn::RollbackTo(depth - 1))?;
                 // The schema may have reverted to the savepoint's state.
                 self.schema = Schema::read(self.backend.source())?;
+                self.vm_stale_main.set(false);
                 return Ok(0);
             }
             Statement::Rollback => {
@@ -7190,6 +7205,7 @@ impl Connection {
                 self.fts5_discard_txn();
                 self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Rollback)?;
                 self.schema = Schema::read(self.backend.source())?;
+                self.vm_stale_main.set(false);
                 // The rollback hook fires whenever a transaction is rolled back.
                 self.fire_rollback_hook();
                 return Ok(0);
@@ -15527,7 +15543,7 @@ impl Connection {
     {
         let module = self
             .vtab_registry
-            .unregister(module_name)
+            .get_rc(module_name)
             .ok_or_else(|| Error::Error(format!("no such module: {module_name}")))?;
         // FTS5 keeps its documents in `<name>_content` (sqlite's layout); every
         // other persistent module uses the generic `<name>_data` store.
@@ -15545,7 +15561,6 @@ impl Connection {
             };
             f(&*module, &mut store, &arg_refs)
         };
-        self.vtab_registry.register(module_name, module)?;
         // The store services deletes/updates by removing rows from the backing
         // b-tree one at a time (`ExecVTabStore::delete`/`put` → `delete_table`),
         // which can leave an emptied leaf page in place. A non-root leaf with
@@ -45937,6 +45952,9 @@ impl eval::Subqueries for Connection {
             return Some(f(args));
         }
         self.conn_functions.get(name).map(|f| f(self, args))
+    }
+    fn new_app_aggregate(&self, name: &str) -> Option<Box<dyn AggregateFunction>> {
+        self.aggregates.get(name).map(|f| f())
     }
     #[cfg(feature = "fts5")]
     fn fts5_bm25(&self, rowid: i64, weights: &[f64]) -> Option<f64> {

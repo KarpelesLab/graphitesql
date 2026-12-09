@@ -91,6 +91,7 @@ use alloc::vec::Vec;
 use crate::error::{Error, Result};
 use crate::value::Value;
 
+pub(crate) mod vm_app;
 pub(crate) mod vm_bytecode;
 pub mod vm_carray;
 pub(crate) mod vm_completion;
@@ -536,7 +537,42 @@ where
 /// are ASCII-case-insensitive.
 #[derive(Default)]
 pub struct VTabRegistry {
-    modules: BTreeMap<String, Box<dyn DynVTabModule>>,
+    modules: BTreeMap<String, alloc::rc::Rc<dyn DynVTabModule>>,
+}
+
+/// A module of the registry handed out by [`VTabRegistry::unregister`]
+/// while the VM may still hold it (the registry shares its modules).
+struct SharedModule(alloc::rc::Rc<dyn DynVTabModule>);
+
+impl DynVTabModule for SharedModule {
+    fn dyn_connect(&self, args: &[&str]) -> Result<VTabSchema> {
+        self.0.dyn_connect(args)
+    }
+    fn dyn_best_index(&self, constraints: &[IndexConstraint]) -> Result<IndexPlan> {
+        self.0.dyn_best_index(constraints)
+    }
+    fn dyn_open(
+        &self,
+        args: &[&str],
+        plan: &IndexPlan,
+        argv: &[Value],
+    ) -> Result<Box<dyn DynCursor>> {
+        self.0.dyn_open(args, plan, argv)
+    }
+    fn dyn_persistent(&self) -> bool {
+        self.0.dyn_persistent()
+    }
+    fn dyn_rowid_column(&self) -> Option<usize> {
+        self.0.dyn_rowid_column()
+    }
+    fn dyn_update(
+        &self,
+        args: &[&str],
+        change: VTabChange,
+        store: &mut dyn VTabStore,
+    ) -> Result<i64> {
+        self.0.dyn_update(args, change, store)
+    }
 }
 
 impl VTabRegistry {
@@ -558,7 +594,7 @@ impl VTabRegistry {
                 "virtual table module \"{name}\" is already registered"
             )));
         }
-        self.modules.insert(key, module);
+        self.modules.insert(key, alloc::rc::Rc::from(module));
         Ok(())
     }
 
@@ -569,9 +605,26 @@ impl VTabRegistry {
             .map(AsRef::as_ref)
     }
 
+    /// The shared handle of the module registered under `name`.
+    pub(crate) fn get_rc(&self, name: &str) -> Option<alloc::rc::Rc<dyn DynVTabModule>> {
+        self.modules.get(&name.to_ascii_lowercase()).cloned()
+    }
+
     /// Remove and return the module registered under `name`, if any.
     pub fn unregister(&mut self, name: &str) -> Option<Box<dyn DynVTabModule>> {
-        self.modules.remove(&name.to_ascii_lowercase())
+        let m = self.modules.remove(&name.to_ascii_lowercase())?;
+        Some(Box::new(SharedModule(m)))
+    }
+
+    /// The modules, for the VM (`db->aModule`).
+    pub(crate) fn snapshot(&self) -> vm_app::AppModules {
+        vm_app::AppModules {
+            list: self
+                .modules
+                .iter()
+                .map(|(k, m)| (k.clone(), alloc::rc::Rc::clone(m)))
+                .collect(),
+        }
     }
 
     /// The number of registered modules.

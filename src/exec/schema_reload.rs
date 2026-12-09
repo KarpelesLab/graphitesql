@@ -64,7 +64,10 @@ impl Connection {
             return Ok(());
         }
         let mut changed = false;
-        if let Some(s) = reload_if_stale(&self.backend, &self.schema)? {
+        if self.vm_stale_main.get() {
+            // The schema a failed ALTER TABLE reloaded stands (see
+            // `vm_stale_main`).
+        } else if let Some(s) = reload_if_stale(&self.backend, &self.schema)? {
             self.schema.supersede(s);
             changed = true;
         }
@@ -86,6 +89,9 @@ impl Connection {
     /// replaces the catalog outright rather than growing a supersession chain.
     pub(super) fn check_schema_cookie_mut(&mut self) -> Result<()> {
         if self.shared_cache.is_some() {
+            return Ok(());
+        }
+        if self.vm_stale_main.get() {
             return Ok(());
         }
         if let Some(s) = reload_if_stale(&self.backend, &self.schema)? {

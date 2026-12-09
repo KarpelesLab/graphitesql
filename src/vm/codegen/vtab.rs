@@ -676,6 +676,28 @@ pub fn sqlite3_vtab_connect_in(
     Ok(Some(tab))
 }
 
+/// The message of a failed module constructor (`vtabCallConstructor`): the
+/// module's `zErr`, else `vtable constructor failed: %s`.
+pub fn constructor_error(z_tab: &str, e: Error) -> String {
+    match e {
+        Error::Error(m) | Error::ErrorAt(m, _) if !m.is_empty() => m,
+        Error::Error(_) | Error::ErrorAt(..) => format!("vtable constructor failed: {z_tab}"),
+        other => other.to_string(),
+    }
+}
+
+/// The error of a virtual table of the schema that has no connected
+/// instance (`sqlite3VtabCallConnect`'s `no such module: %s`, or the
+/// constructor's), recorded on the parse; `None` when `z_name` in database
+/// `i_db` is not such a table.
+pub fn unconnected_vtab_error(p: &mut Parse, i_db: i32, z_name: &str) -> Option<Error> {
+    let s = p.db_schema(i_db);
+    let v = s.unconnected_vtab(z_name)?;
+    let msg = crate::vm::schema::VmSchema::vtab_connect_error(v);
+    p.error_msg(msg.clone());
+    Some(Error::Error(msg))
+}
+
 /// `sqlite3LocateTable` for a name that may be a (non-eponymous) virtual
 /// table: the table when the first object of that name in the search
 /// order (`z_db`, else TEMP, main, then the attached databases) is a
@@ -781,16 +803,17 @@ pub fn sqlite3_vtab_make_writable(p: &mut Parse, tab: &Table) {
 /// (`sqlite3StartTable` with `isVirtual`), fill it in, reparse it and run
 /// the module's `xCreate` (`OP_VCreate`).
 ///
-/// Only the modules the VM implements are compiled here; any other module
-/// (`fts5`, an application's) is the legacy engine's.
+/// The module is the VM's own or one registered on the connection
+/// (`crate::vtab::vm_app`); an unknown one fails in `OP_VCreate`.
 pub fn sqlite3_create_virtual_table(p: &mut Parse, cvt: &ast::CreateVirtualTable) -> Result<()> {
     use super::auth::{action, auth_check};
     use super::ddl;
     use crate::vm::opcodes::*;
+    // The module is looked up when OP_VCreate runs (`no such module: %s`
+    // there); a module registered on the connection connects through the
+    // program's copy of `db->aModule`.
     if crate::vtab::vm_modules::find_module(&cvt.module).is_none() {
-        return Err(Error::Unsupported(
-            "vm: CREATE VIRTUAL TABLE of this module",
-        ));
+        p.v.app_modules = p.vars.app_modules.clone();
     }
     // sqlite3StartTable(pParse, pName1, pName2, 0, 0, 1, ifNotExists)
     let i_db = ddl::two_part_name(p, cvt.schema.as_deref())?;

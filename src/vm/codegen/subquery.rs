@@ -706,9 +706,7 @@ pub(crate) fn view_get_column_names(
     p: &mut Parse,
     view: &crate::vm::schema::VmView,
 ) -> Result<Table> {
-    if crate::util::stack::check().is_err() {
-        return Err(Error::Unsupported("vm: views nested too deeply"));
-    }
+    crate::util::stack::check()?;
     let n_tab = p.n_tab;
     let n_select = p.vars.n_select;
     let with = core::mem::take(&mut p.sq.with_stack);
@@ -1947,6 +1945,7 @@ fn src_list_has_coroutine(src: &SrcList, i_except: Option<usize>) -> bool {
 /// The FROM-clause loop of `sqlite3Select` before code generation
 /// (tag-select-0200): OUTER JOIN strength reduction, ORDER BY elimination
 /// in subqueries and query flattening.
+#[inline(never)]
 pub fn select_from_terms_simplify(p: &mut Parse, sel: &mut Select, is_agg: bool) -> Result<()> {
     let mut i = 0usize;
     while sel.p_prior.is_none() && i < sel.p_src.a.len() {

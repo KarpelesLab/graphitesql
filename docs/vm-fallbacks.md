@@ -1,10 +1,12 @@
 # VM fallback census
 
 The SQLite-port VM (`src/vm`) is the default engine. A statement it cannot
-compile yet (`Error::Unsupported` from the code generator, or a router
-precondition in `src/exec/vm_route.rs` / `vm_route_ddl.rs`) still runs on the
-legacy executor (`src/exec`). This file lists what still falls back — the work
-list for deleting the legacy executor.
+compile (`Error::Unsupported` from the code generator, or a router
+precondition in `src/exec/vm_route.rs` / `vm_route_ddl.rs`) runs on the
+legacy executor (`src/exec`). This file is the census of what falls back —
+the work list for deleting the legacy executor. As of the last census below,
+no statement of the test suite falls back except on connections that pin the
+legacy engine on purpose.
 
 ## How to reproduce
 
@@ -247,3 +249,93 @@ the next reset; graphitesql reloads from the rolled-back pages). The rest
 of the table belongs to the missing functions / modules and to the native
 stack budget of the code generator.
 
+## Census of 2026-12-10, final round: zero
+
+Two full runs of the suite (`cargo test --all-features`). Before: 3,437
+tests, all passing; 8,655 statements fell back, 8,414 of them on
+connections that pin the legacy engine (`VM disabled on the connection`),
+leaving **241**. After: 3,444 tests (two failures in that run, fixed
+since: `soundex` — a function the library has always provided and the
+VM now resolves — and a test asserting the legacy engine's silence on an
+unknown function in a compound subquery, which SQLite and the VM report);
+8,414 statements fell back, every one of them on a pinned connection,
+leaving **0**.
+
+| reason | statements | distinct SQL | kinds | after |
+|--------|-----------:|-------------:|-------|------:|
+| `vm: no such (built-in) function` | 114 | 99 | SELECT 85, CREATE TABLE 9, CREATE INDEX 6, DELETE 6 | 0 |
+| `vm: table shape not ported` | 68 | 62 | SELECT 39, INSERT 16, DELETE 6, UPDATE 5 | 0 |
+| `vm: CREATE VIRTUAL TABLE of this module` | 33 | 20 | CREATE VIRTUAL TABLE 33 | 0 |
+| `vm: expression nested too deeply` | 23 | 23 | SELECT 18, INSERT 3, UPDATE 1, CREATE TABLE 1 | 0 |
+| `vm: SELECT nested too deeply` | 1 | 1 | SELECT 1 | 0 |
+| `vm: PRAGMA on an unmodelled table` | 1 | 1 | PRAGMA 1 | 0 |
+| `vm: DROP of a virtual table` | 1 | 1 | DROP 1 | 0 |
+
+What the rows were, and what changed:
+
+- **Unknown functions** (most of the 114): resolve.c's `no such function:
+  X` (with its offset) is the VM's own error (`soundex`, which the
+  library provides beyond the oracle's build, resolves); `SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION`
+  still lets `EXPLAIN` compile them. The rest were **aggregates registered
+  with `Connection::register_aggregate_function`** (`product`, `s`,
+  `mysum`, the shell's `sha3_agg`): the code generator finds them after
+  the built-ins (`VarList::app_aggs`), `OP_AggStep` / `OP_AggFinal` call
+  the accumulator through the function host
+  (`Subqueries::new_app_aggregate`), and used as window functions
+  (a graphitesql extension: they have no `xValue` / `xInverse`) they take
+  window.c's full-scan frame path (`eExclude = TK_NO`), recomputing each
+  frame with a fresh accumulator.
+- **`table shape not ported`**: DML on views through INSTEAD OF triggers
+  (insert.c / update.c / delete.c view paths: `sqlite3ViewGetColumnNames`
+  after `sqlite3TriggersExist`, `sqlite3IsReadOnly` with the trigger list,
+  `sqlite3MaterializeView` into the ephemeral table — `UPDATE … FROM`
+  through `updateFromSelect`'s `SRT_Table` rows of every view column —,
+  the view authorization context, `cannot UPSERT a view`, RETURNING; the
+  INSTEAD OF triggers are loaded as BEFORE triggers of the view, TEMP ones
+  included), and reads / writes of **virtual tables of modules registered
+  on the connection** (`VTabModule`: the built-in `series`, the tests'
+  `mem` / `kv`).
+- **Registered modules** (`crate::vtab::vm_app`): `db->aModule` beside the
+  VM's own modules. `CREATE VIRTUAL TABLE` is compiled whatever the module
+  (an unknown one is `OP_VCreate`'s `no such module: X`; the program
+  carries the connection's modules for it); the schema's virtual tables of
+  a registered module are connected when a statement is prepared
+  (`VmSchema::with_app_vtabs`). The adapter maps `xBestIndex` (the
+  `= > <= < >= MATCH LIKE GLOB` constraints, the plan's `argvIndex` /
+  `omit` / `idxNum` / `idxStr` / cost), scans (a `persistent()` module's
+  rows are its `<name>_data` table's), `xUpdate` (with a `VTabStore` over
+  that table), and `xCreate` / `xDestroy` / `xRename` of the backing
+  table. A schema virtual table whose module is missing, or whose
+  constructor fails, is `sqlite3VtabCallConnect`'s error wherever SQLite
+  calls it (a FROM term, `PRAGMA table_info`, `DROP TABLE`).
+- **Deep expressions**: the code generator no longer declines a statement
+  past the native-stack budget: it fails it with `Expression tree is too
+  large (native stack limit reached)` itself, as the legacy engine did.
+  The recursive passes use much less stack per level (debug build: name
+  resolution 2.2 KB → 0.95 KB, the expression builder's right-deep chains
+  9.8 KB → 1.1 KB, binary-operator code generation 5.9 KB → 1.7 KB,
+  BETWEEN chains 6.3 KB → 2.2 KB, UNION ALL arms 9 KB → 2.4 KB; BETWEEN's
+  operand copy no longer clones its subtree at every level). In a release
+  build every shape of `tests/deep_expr_limits.rs` that the parser accepts
+  now compiles on the VM up to SQLite's limits (the five that fail there —
+  `subqfrom`, `abs`, `caseelse`, `in`, `cast` — run out of the parser's
+  budget first, on either engine); SQLite's own `Expression tree is too
+  large (maximum depth 1000)` is the parser's.
+- **A failed ALTER TABLE inside a transaction**: SQLite keeps the schema
+  its `OP_ParseSchema` reloaded after the statement rollback, so a
+  prepare-time check still sees the change (`duplicate column name`) until
+  a statement's schema-cookie check (`SQLITE_SCHEMA`) resets it and
+  reprepares; the connection does the same (`vm_stale_main`).
+
+The census is zero for the suite. 137 `Unsupported("vm: …")` decline
+reasons remain in the code generator and router for shapes the suite does
+not exercise (WITHOUT ROWID transfers, `DELETE … LIMIT` — a syntax error in
+the oracle —, RETURNING on virtual tables, a virtual table read from a view
+or trigger body, …); `GRAPHITESQL_VM_TRACE` reports any that a workload
+hits.
+
+Known differences left in this area: the `sqlite3` shell sizes a SELECT's
+output from its first prepare, so after the stale schema a `SELECT *` that
+SQLite reprepares prints the stale column count there (graphitesql prints
+the reprepared one), and an error raised by such a reprepare is a step-time
+`Error` in the shell where graphitesql's shell prints `Parse error`.

@@ -517,14 +517,32 @@ pub struct PrepareCtx {
     /// `Some(case_sensitive)` once `PRAGMA case_sensitive_like` (either
     /// value) re-registered `like` on the connection.
     pub like_case: Option<bool>,
+    // registered modules (appended field):
+    /// The connection's registered virtual-table modules (`db->aModule`
+    /// for the modules of `crate::vtab::VTabModule`).
+    pub app_modules: Option<Rc<crate::vtab::vm_app::AppModules>>,
+    /// The aggregate functions registered on the connection (lowercased
+    /// names; see `VarList::app_aggs`).
+    pub app_aggs: Vec<String>,
 }
 
 /// [`sqlite3_prepare`] with the connection state of `ctx`.
 pub fn sqlite3_prepare_ctx(
     stmt: &Statement,
     schema: Rc<VmSchema>,
-    ctx: PrepareCtx,
+    mut ctx: PrepareCtx,
 ) -> Result<Vdbe> {
+    // The virtual tables of the modules registered on the connection
+    // (`sqlite3VtabCallConnect` through `db->aModule`).
+    let schema = match &ctx.app_modules {
+        Some(mods) => {
+            for d in &mut ctx.a_db {
+                d.schema = d.schema.with_app_vtabs(mods);
+            }
+            schema.with_app_vtabs(mods)
+        }
+        None => schema,
+    };
     // sqlite3LockAndPrepare: an index deactivated by a missing collating
     // sequence (`bNoQuery`, set by sqlite3KeyInfoOfIndex on the catalog's
     // copy) makes the prepare retry without it.
@@ -571,6 +589,10 @@ fn sqlite3_prepare_once(stmt: &Statement, schema: Rc<VmSchema>, ctx: PrepareCtx)
     p.explain = ctx.explain;
     p.vars.conn_ext = ctx.conn_ext;
     p.vars.like_case = ctx.like_case;
+    p.vars.app_modules = ctx.app_modules;
+    if !ctx.app_aggs.is_empty() {
+        p.vars.app_aggs = Some(Rc::new(ctx.app_aggs));
+    }
     let r = match stmt {
         Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s),
         Statement::Insert(i) => insert::sqlite3_insert(&mut p, i),

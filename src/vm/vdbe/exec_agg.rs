@@ -124,6 +124,9 @@ pub(crate) enum AggCtx {
     },
     /// `lead()` / `lag()` (`noopStepFunc` / `noopValueFunc`).
     Noop,
+    /// An aggregate registered on the connection
+    /// (`Connection::register_aggregate_function`: its `xStep` / `xFinal`).
+    App(alloc::boxed::Box<dyn crate::exec::AggregateFunction>),
 }
 
 /// The `struct CallCount` window functions.
@@ -141,8 +144,15 @@ pub(crate) enum WinKind {
 
 impl AggCtx {
     /// A fresh (zeroed) context for `def`.
-    fn new(def: &FuncDef) -> Result<AggCtx> {
+    fn new(def: &FuncDef, env: &VdbeEnv) -> Result<AggCtx> {
         let name = def.name.as_str();
+        // An application-defined aggregate (`sqlite3_create_function`).
+        if def.func_flags == 0
+            && def.n_arg == -1
+            && let Some(f) = env.func_host.and_then(|h| h.new_app_aggregate(name))
+        {
+            return Ok(AggCtx::App(f));
+        }
         Ok(match name {
             "count" => AggCtx::Count(0),
             "sum" => AggCtx::Sum(SumKind::Sum, SumState::new()),
@@ -203,6 +213,10 @@ impl AggCtx {
     /// `xSFunc` (the step). Returns `true` for `sqlite3SkipAccumulatorLoad`.
     fn step(&mut self, argv: &[Mem], coll: Option<&CollSeq>) -> Result<bool> {
         match self {
+            AggCtx::App(f) => {
+                let args: Vec<Value> = argv.iter().map(Mem::to_value).collect();
+                f.step(&args)?;
+            }
             AggCtx::Count(n) => {
                 if argv.is_empty() || argv[0].flags & MEM_NULL == 0 {
                     *n += 1;
@@ -398,6 +412,7 @@ impl AggCtx {
     /// `out`. The built-in window functions' xValue may update the context.
     fn value(&mut self, out: &mut Mem, b_fin: bool) -> Result<()> {
         match self {
+            AggCtx::App(f) => out.set_value(&f.finalize()?),
             AggCtx::Count(n) => out.set_int(*n),
             AggCtx::Sum(kind, st) => match kind {
                 SumKind::Sum => out.set_value(&st.sum()?),
@@ -554,7 +569,7 @@ impl VdbeExec<'_> {
             self.agg_ctx.resize_with(p3 + 1, || None);
         }
         if self.a_mem[p3].flags & MEM_AGG == 0 || self.agg_ctx[p3].is_none() {
-            self.agg_ctx[p3] = Some(AggCtx::new(def)?);
+            self.agg_ctx[p3] = Some(AggCtx::new(def, _env)?);
             self.a_mem[p3].flags = MEM_AGG;
         }
         let ctx = self.agg_ctx[p3].as_mut().expect("aggregate context");
@@ -584,7 +599,7 @@ impl VdbeExec<'_> {
         {
             c
         } else {
-            fresh = AggCtx::new(def)?;
+            fresh = AggCtx::new(def, _env)?;
             &mut fresh
         };
         // The result register's buffer is reused for the value.

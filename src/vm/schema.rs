@@ -612,9 +612,78 @@ pub struct VmSchema {
     ///
     /// [`with_generation`]: VmSchema::with_generation
     pub generation: u32,
+    // -- registered modules (field appended at the end) --
+    /// The virtual tables of the schema the VM could not connect at load
+    /// time: their module is none of the VM's own (it may be registered on
+    /// the connection, `VmSchema::with_app_vtabs`), or its constructor
+    /// failed.
+    pub vtab_unconnected: Vec<UnconnectedVtab>,
+}
+
+/// A virtual table of the schema without a connected instance.
+#[derive(Debug, Clone)]
+pub struct UnconnectedVtab {
+    /// `zName`.
+    pub name: String,
+    /// `azArg[0]`: the module name.
+    pub module: String,
+    /// The module arguments.
+    pub args: Vec<String>,
+    /// The constructor's error, when the module exists but failed.
+    pub err: Option<String>,
 }
 
 impl VmSchema {
+    /// The unconnected virtual table `name`, if it is one.
+    pub fn unconnected_vtab(&self, name: &str) -> Option<&UnconnectedVtab> {
+        self.vtab_unconnected
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The error `sqlite3VtabCallConnect` reports for the unconnected
+    /// virtual table `v`: `no such module: %s`, or the constructor's.
+    pub fn vtab_connect_error(v: &UnconnectedVtab) -> String {
+        match &v.err {
+            Some(e) => e.clone(),
+            None => alloc::format!("no such module: {}", v.module),
+        }
+    }
+
+    /// This schema with the virtual tables of the modules registered on the
+    /// connection (`mods`, `db->aModule`) connected.
+    pub(crate) fn with_app_vtabs(
+        self: &Rc<Self>,
+        mods: &crate::vtab::vm_app::AppModules,
+    ) -> Rc<VmSchema> {
+        if !self
+            .vtab_unconnected
+            .iter()
+            .any(|v| v.err.is_none() && mods.find(&v.module).is_some())
+        {
+            return Rc::clone(self);
+        }
+        let mut s = (**self).clone();
+        let i_db = self.i_db;
+        let mut left = Vec::new();
+        for mut v in core::mem::take(&mut s.vtab_unconnected) {
+            if v.err.is_some() {
+                left.push(v);
+                continue;
+            }
+            match crate::vtab::vm_app::app_vtab_connect(mods, &v.name, &v.module, &v.args, i_db) {
+                Ok(Some(t)) => s.vtabs.push(Rc::new(t)),
+                Ok(None) => left.push(v),
+                Err(e) => {
+                    v.err = Some(crate::vm::codegen::vtab::constructor_error(&v.name, e));
+                    left.push(v);
+                }
+            }
+        }
+        s.vtab_unconnected = left;
+        Rc::new(s)
+    }
+
     /// This schema at generation `g` (`iGeneration`).
     pub fn with_generation(self: &Rc<Self>, g: u32) -> Rc<VmSchema> {
         if self.generation == g {
@@ -732,6 +801,7 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
     let mut views: Vec<VmView> = Vec::new();
     let mut fk_unmodelled_parents: Vec<String> = Vec::new();
     let mut vtabs: Vec<Rc<Table>> = Vec::new();
+    let mut vtab_unconnected: Vec<UnconnectedVtab> = Vec::new();
     for obj in schema.objects() {
         match obj.obj_type {
             ObjectType::Table => {
@@ -750,16 +820,24 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
                 } else {
                     // A virtual table: modelled (connected) when the VM
                     // implements its module, and kept out of `tables`.
-                    if let Statement::CreateVirtualTable(cvt) = &*stmt
-                        && let Ok(Some(t)) = crate::vm::codegen::vtab::sqlite3_vtab_connect_in(
+                    if let Statement::CreateVirtualTable(cvt) = &*stmt {
+                        match crate::vm::codegen::vtab::sqlite3_vtab_connect_in(
                             &obj.name,
                             &cvt.module,
                             &cvt.args,
                             i_db,
                             Some(schema),
-                        )
-                    {
-                        vtabs.push(Rc::new(t));
+                        ) {
+                            Ok(Some(t)) => vtabs.push(Rc::new(t)),
+                            r => vtab_unconnected.push(UnconnectedVtab {
+                                name: obj.name.clone(),
+                                module: cvt.module.clone(),
+                                args: cvt.args.clone(),
+                                err: r.err().map(|e| {
+                                    crate::vm::codegen::vtab::constructor_error(&obj.name, e)
+                                }),
+                            }),
+                        }
                     }
                     broken.push(obj.name.to_ascii_lowercase());
                 }
@@ -845,6 +923,7 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
         vtabs,
         enc: schema.text_enc(),
         generation: 0,
+        vtab_unconnected,
     })
 }
 
@@ -1914,6 +1993,7 @@ impl VmSchema {
                 .collect(),
             enc: self.enc,
             generation: self.generation,
+            vtab_unconnected: self.vtab_unconnected.clone(),
         }
     }
 }
@@ -1946,8 +2026,8 @@ pub struct Trigger {
     /// `op`: one of `TK_INSERT`, `TK_UPDATE`, `TK_DELETE`
     /// (`crate::vm::codegen::trigger`).
     pub op: u8,
-    /// `tr_tm`: `TRIGGER_BEFORE` or `TRIGGER_AFTER` (INSTEAD OF triggers are
-    /// on views, which are not modelled).
+    /// `tr_tm`: `TRIGGER_BEFORE` or `TRIGGER_AFTER` (an INSTEAD OF trigger,
+    /// on a view, is a `TRIGGER_BEFORE` one).
     pub tr_tm: u8,
     /// `pWhen`.
     pub p_when: Option<ast::Expr>,
@@ -2087,18 +2167,24 @@ fn build_triggers(schema: &Schema, tables: &[Table], temp: bool) -> Vec<Rc<Trigg
         let z_tab_db = if temp {
             trigger_table_db(sql)
         } else {
+            // A trigger on a view is kept too (`pTab->pTrigger` of the
+            // view: its INSTEAD OF triggers make it writable).
             if !tables
                 .iter()
                 .any(|t| t.name.eq_ignore_ascii_case(&ct.table))
+                && !schema.objects().iter().any(|o| {
+                    o.obj_type == ObjectType::View && o.name.eq_ignore_ascii_case(&ct.table)
+                })
             {
                 continue;
             }
             None
         };
+        // sqlite3BeginTrigger: an INSTEAD OF trigger is stored as a BEFORE
+        // trigger (`tr_tm = TK_BEFORE`).
         let tr_tm = match ct.timing {
-            ast::TriggerTiming::Before => TRIGGER_BEFORE,
+            ast::TriggerTiming::Before | ast::TriggerTiming::InsteadOf => TRIGGER_BEFORE,
             ast::TriggerTiming::After => TRIGGER_AFTER,
-            ast::TriggerTiming::InsteadOf => continue,
         };
         let (op, p_columns) = match &ct.event {
             ast::TriggerEvent::Insert => (TK_INSERT, None),

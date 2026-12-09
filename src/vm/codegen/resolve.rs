@@ -849,11 +849,11 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
         record_error_offset_of_expr(p, e);
         is_agg = false;
     } else if no_such_func != 0 && p.explain == 0 {
-        // "no such function: X" (SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION: not
-        // while preparing an EXPLAIN). Application-defined functions registered on
-        // the connection are not in the VM's catalogue yet: the legacy
-        // engine resolves them (or reports the error).
-        return Err(Error::Unsupported("vm: no such (built-in) function"));
+        // "no such function: %#T" (SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION: not
+        // while preparing an EXPLAIN). The connection's application-defined
+        // functions are in the catalogue (`VarList::app_funcs`).
+        nc_error(p, format!("no such function: {z_id}"));
+        record_error_offset_of_expr(p, e);
     } else if wrong_num_args {
         nc_error(p, format!("wrong number of arguments to function {z_id}()"));
         record_error_offset_of_expr(p, e);
@@ -1117,6 +1117,28 @@ fn walk_expr_list(p: &mut Parse, nc: &mut NameContext, list: Option<&mut ExprLis
 /// `resolveExprStep`: resolve `e` and (unless pruned) its children.
 fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> {
     super::tree::check_stack()?; // native-stack guard (see `check_stack`)
+    if !resolve_expr_node(p, nc, e)? {
+        return Ok(());
+    }
+    if let Some(l) = e.p_left.as_deref_mut() {
+        resolve_expr_step(p, nc, l)?;
+    }
+    if let Some(r) = e.p_right.as_deref_mut() {
+        resolve_expr_step(p, nc, r)?;
+    }
+    if let Some(list) = e.x_list.as_mut() {
+        for it in &mut list.a {
+            resolve_expr_step(p, nc, &mut it.p_expr)?;
+        }
+    }
+    Ok(())
+}
+
+/// The work of [`resolve_expr_step`] on the node `e` itself, in a frame
+/// of its own (the walk into the children does not hold its locals):
+/// whether the walk continues into the children (`WRC_Continue`).
+#[inline(never)]
+fn resolve_expr_node(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<bool> {
     match e.op {
         TK_ID => {
             // TK_DOT: `tbl.col` (the qualifier hangs off `p_left`): the
@@ -1126,7 +1148,7 @@ fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
                 not_valid_impl(p, nc, "the \".\" operator", None, &at);
                 p.agg.n_nc_err += 1;
             }
-            return lookup_name(p, nc, e);
+            return lookup_name(p, nc, e).map(|()| false);
         }
         super::update::TK_ROW => {
             // The rowid (or a column) of the first FROM term: UPDATE … FROM.
@@ -1139,7 +1161,7 @@ fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
             e.i_column -= 1;
             e.aff_expr = SQLITE_AFF_INTEGER;
         }
-        TK_FUNCTION => return resolve_function(p, nc, e),
+        TK_FUNCTION => return resolve_function(p, nc, e).map(|()| false),
         TK_VARIABLE if nc.nc_flags & NC_SelfRef != 0 => {
             let at = e.clone();
             not_valid_impl(p, nc, "parameters", Some(e), &at);
@@ -1147,7 +1169,7 @@ fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
         }
         TK_SELECT | TK_EXISTS => {
             // Subqueries area.
-            return super::subquery::resolve_expr_subselect(p, nc, e);
+            return super::subquery::resolve_expr_subselect(p, nc, e).map(|()| false);
         }
         TK_IN if e.x_select.is_some() => {
             // The subquery first, then (the walker's children) the LHS.
@@ -1155,7 +1177,7 @@ fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
             if let Some(l) = e.p_left.as_deref_mut() {
                 resolve_expr_step(p, nc, l)?;
             }
-            return Ok(());
+            return Ok(false);
         }
         TK_NOTNULL | TK_ISNULL => {
             // NOT NULL strength reduction (WHERE clause of a SELECT).
@@ -1167,13 +1189,13 @@ fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
                 .is_some_and(super::expr::sqlite3_expr_can_be_null)
                 || nc.nc_flags & NC_Where == 0
             {
-                return Ok(());
+                return Ok(false);
             }
             e.i_value = i64::from(e.op == TK_NOTNULL);
             e.flags |= EP_IntValue;
             e.op = TK_INTEGER;
             e.p_left = None;
-            return Ok(());
+            return Ok(false);
         }
         TK_IS | TK_ISNOT | TK_BETWEEN | TK_EQ | TK_NE | TK_LT | TK_LE | TK_GT | TK_GE => {
             if e.op == TK_IS || e.op == TK_ISNOT {
@@ -1223,18 +1245,7 @@ fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
     if p.agg.n_nc_err > 0 {
         return Err(pending_error(p));
     }
-    if let Some(l) = e.p_left.as_deref_mut() {
-        resolve_expr_step(p, nc, l)?;
-    }
-    if let Some(r) = e.p_right.as_deref_mut() {
-        resolve_expr_step(p, nc, r)?;
-    }
-    if let Some(list) = e.x_list.as_mut() {
-        for it in &mut list.a {
-            resolve_expr_step(p, nc, &mut it.p_expr)?;
-        }
-    }
-    Ok(())
+    Ok(true)
 }
 
 /// `sqlite3ResolveExprNames`: resolve every name in `e`; sets `EP_Agg` on

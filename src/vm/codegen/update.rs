@@ -380,16 +380,29 @@ fn update_from_select(
     p_where: Option<&Expr>,
 ) -> Result<()> {
     let mut p_src = src.clone();
+    let view_cols = src.a[0]
+        .p_tab
+        .as_ref()
+        .filter(|t| super::build::is_view(t))
+        .map(|t| t.n_col());
     p_src.a[0].i_cursor = -1;
     p_src.a[0].p_tab = None;
     let mut list = ExprList::default();
-    match pk {
-        Some(k) => {
+    let mut e_dest = super::select::SRT_Upfrom;
+    match (pk, view_cols) {
+        (Some(k), _) => {
             for &c in k.ai_column.iter().take(k.n_key_col as usize) {
                 list.append(expr_row_column(c as i32));
             }
         }
-        None => list.append(Expr::pexpr(TK_ROW, None, None)),
+        // A view: every column, into records with automatic keys.
+        (None, Some(n)) => {
+            for i in 0..n {
+                list.append(expr_row_column(i));
+            }
+            e_dest = super::select::SRT_Table;
+        }
+        (None, None) => list.append(Expr::pexpr(TK_ROW, None, None)),
     }
     for (_, e) in changes {
         list.append(e.clone());
@@ -438,7 +451,7 @@ fn update_from_select(
         return Err(Error::Error(msg));
     }
     sel.sel_flags &= !SF_UFSrcCheck;
-    let mut dest = super::select::sqlite3_select_dest_init(super::select::SRT_Upfrom, i_eph);
+    let mut dest = super::select::sqlite3_select_dest_init(e_dest, i_eph);
     dest.i_sd_parm2 = pk.map_or(-1, |k| k.n_key_col as i32);
     super::select::sqlite3_select(p, &mut sel, &mut dest)
 }
@@ -475,7 +488,7 @@ fn share_row_vector_subqueries(p: &mut Parse, list: &mut ExprList) {
 }
 
 /// `SF_IncludeHidden`: include hidden columns in `*` expansions.
-const SF_IncludeHidden: u32 = 0x0020000;
+pub(crate) const SF_IncludeHidden: u32 = 0x0020000;
 /// `SF_UFSrcCheck`: check the FROM clause as required by UPDATE … FROM.
 const SF_UFSrcCheck: u32 = 0x0800000;
 
@@ -490,17 +503,7 @@ pub fn sqlite3_update_impl(
     on_error: u8,
     p_upsert: Option<&Upsert>,
 ) -> Result<()> {
-    let tab = src.a[0].p_tab.clone().expect("table");
-    let is_virtual = tab.is_virtual();
-    if is_virtual {
-        if p_upsert.is_some() {
-            return Err(Error::Unsupported("vm: UPSERT on a virtual table"));
-        }
-        super::vtab::sqlite3_vtab_is_read_only(p, &tab)?;
-    } else if p.nested == 0 {
-        // A nested parse (DDL area) writes the schema tables.
-        check_update_table(&tab)?;
-    }
+    let tab0 = src.a[0].p_tab.clone().expect("table");
     // `nChangeFrom`: with a FROM clause, the number of SET expressions
     // (they are resolved and computed by the FROM query).
     let n_change_from = if src.a.len() > 1 {
@@ -515,10 +518,25 @@ pub fn sqlite3_update_impl(
     let change_names: Vec<String> = changes.iter().map(|c| c.0.clone()).collect();
     let (p_trigger, tmask) = super::trigger::sqlite3_triggers_exist(
         p,
-        &tab,
+        &tab0,
         super::trigger::TK_UPDATE,
         Some(&change_names),
     );
+    // A view: sqlite3ViewGetColumnNames, then sqlite3IsReadOnly.
+    super::build::sqlite3_view_get_column_names(p, &mut src)?;
+    let tab = src.a[0].p_tab.clone().expect("table");
+    let is_view = super::build::is_view(&tab);
+    super::build::sqlite3_is_read_only_view(p, &tab, p_trigger.as_ref())?;
+    let is_virtual = tab.is_virtual();
+    if is_virtual {
+        if p_upsert.is_some() {
+            return Err(Error::Unsupported("vm: UPSERT on a virtual table"));
+        }
+        super::vtab::sqlite3_vtab_is_read_only(p, &tab)?;
+    } else if p.nested == 0 {
+        // A nested parse (DDL area) writes the schema tables.
+        check_update_table(&tab)?;
+    }
 
     // Allocate cursors for the table and for all indices.
     let i_base_cur = p.n_tab;
@@ -732,6 +750,14 @@ pub fn sqlite3_update_impl(
         p.n_mem += n_col as i32;
     }
 
+    // The view context (sqlite3AuthContextPush), until the end; a view
+    // (without FROM clause) is realized into an ephemeral table on the
+    // data cursor.
+    let saved_ctx = is_view.then(|| super::auth::sqlite3_auth_context_push(p, Some(&tab.name)));
+    if n_change_from == 0 && is_view {
+        super::delete::sqlite3_materialize_view(p, &tab, p_where.as_ref(), i_data_cur)?;
+    }
+
     // Resolve the WHERE clause.
     if n_change_from == 0
         && let Some(w) = &mut p_where
@@ -784,7 +810,7 @@ pub fn sqlite3_update_impl(
         p.n_mem += 1;
         reg_key = p.n_mem;
         if p_upsert.is_none() {
-            let n_eph_col = n_pk + n_change_from;
+            let n_eph_col = n_pk + n_change_from + if is_view { n_col as i32 } else { 0 };
             i_eph = p.n_tab;
             p.n_tab += 1;
             if pk.is_some() {
@@ -798,6 +824,9 @@ pub fn sqlite3_update_impl(
             }
             if n_change_from != 0 {
                 update_from_select(p, i_eph, pk.as_deref(), &changes, &src, p_where.as_ref())?;
+                if is_view {
+                    i_data_cur = i_eph;
+                }
             }
         }
     }
@@ -900,25 +929,28 @@ pub fn sqlite3_update_impl(
             sqlite3_where_end(p, w.take().expect("where"))?;
         }
 
-        // Open every index that needs updating.
-        if e_one_pass != ONEPASS_OFF {
-            if ai_cur_one_pass[0] >= 0 {
-                a_to_open[(ai_cur_one_pass[0] - i_base_cur) as usize] = false;
+        // Open every index that needs updating (a view has nothing to
+        // open).
+        if !is_view {
+            if e_one_pass != ONEPASS_OFF {
+                if ai_cur_one_pass[0] >= 0 {
+                    a_to_open[(ai_cur_one_pass[0] - i_base_cur) as usize] = false;
+                }
+                if ai_cur_one_pass[1] >= 0 {
+                    a_to_open[(ai_cur_one_pass[1] - i_base_cur) as usize] = false;
+                }
             }
-            if ai_cur_one_pass[1] >= 0 {
-                a_to_open[(ai_cur_one_pass[1] - i_base_cur) as usize] = false;
+            let addr_once = if e_one_pass == ONEPASS_MULTI
+                && (n_idx as i32 - i32::from(ai_cur_one_pass[1] >= 0)) > 0
+            {
+                p.v.add_op0(OP_Once)
+            } else {
+                0
+            };
+            sqlite3_open_table_and_indices(p, &tab, OP_OpenWrite, 0, i_base_cur, Some(&a_to_open))?;
+            if addr_once != 0 {
+                p.v.jump_here_or_pop_inst(addr_once);
             }
-        }
-        let addr_once = if e_one_pass == ONEPASS_MULTI
-            && (n_idx as i32 - i32::from(ai_cur_one_pass[1] >= 0)) > 0
-        {
-            p.v.add_op0(OP_Once)
-        } else {
-            0
-        };
-        sqlite3_open_table_and_indices(p, &tab, OP_OpenWrite, 0, i_base_cur, Some(&a_to_open))?;
-        if addr_once != 0 {
-            p.v.jump_here_or_pop_inst(addr_once);
         }
 
         // Top of the update loop.
@@ -936,7 +968,9 @@ pub fn sqlite3_update_impl(
             p.v.add_op2(OP_Rewind, i_eph, label_break);
             addr_top = p.v.current_addr();
             if n_change_from != 0 {
-                if pk.is_some() {
+                if is_view {
+                    // The FROM query's rows are the view's.
+                } else if pk.is_some() {
                     for i in 0..n_pk {
                         p.v.add_op3(OP_Column, i_eph, i, i_pk + i);
                     }
@@ -964,7 +998,8 @@ pub fn sqlite3_update_impl(
             let e = changes[i].1.clone();
             sqlite3_expr_code(p, &e, reg_new_rowid)?;
         } else {
-            p.v.add_op3(OP_Column, i_eph, i as i32, reg_new_rowid);
+            let n_off = if is_view { n_col as i32 } else { 0 };
+            p.v.add_op3(OP_Column, i_eph, n_off + i as i32, reg_new_rowid);
         }
         p.v.add_op1(OP_MustBeInt, reg_new_rowid);
         p.may_abort();
@@ -1038,7 +1073,8 @@ pub fn sqlite3_update_impl(
             let j = a_x_ref[i];
             if j >= 0 {
                 if n_change_from != 0 {
-                    p.v.add_op3(OP_Column, i_eph, n_pk + j, k);
+                    let n_off = if is_view { n_col as i32 } else { n_pk };
+                    p.v.add_op3(OP_Column, i_eph, n_off + j, k);
                 } else {
                     let e = changes[j as usize].1.clone();
                     sqlite3_expr_code(p, &e, k)?;
@@ -1070,121 +1106,126 @@ pub fn sqlite3_update_impl(
             on_error,
             label_continue,
         )?;
-        // The trigger may have deleted the row: go to the next one.
-        if pk.is_some() {
-            p.v.add_op4_int(OP_NotFound, i_data_cur, label_continue, reg_key, n_key);
-        } else {
-            p.v.add_op3(OP_NotExists, i_data_cur, label_continue, reg_old_rowid);
-        }
-        // Or modified it: reload the columns the UPDATE does not set.
-        let mut k = reg_new;
-        for i in 0..n_col {
-            let col_flags = tab.a_col[i].col_flags;
-            if col_flags & COLFLAG_GENERATED != 0 {
-                if col_flags & COLFLAG_VIRTUAL != 0 {
-                    k -= 1;
-                }
-            } else if a_x_ref[i] < 0 && i as i16 != tab.i_pkey {
-                sqlite3_expr_code_get_column_of_table(p, &tab, i_data_cur, i as i32, k)?;
-            }
-            k += 1;
-        }
-        if tab.tab_flags & TF_HAS_GENERATED != 0 {
-            sqlite3_compute_generated_columns(p, reg_new, &tab)?;
-        }
-    }
-
-    // Constraint checks.
-    sqlite3_generate_constraint_checks_full(
-        p,
-        &tab,
-        &a_reg_idx,
-        i_data_cur,
-        i_idx_cur,
-        reg_new_rowid,
-        reg_old_rowid,
-        chng_key,
-        on_error,
-        label_continue,
-        &mut b_replace,
-        Some(&a_x_ref),
-        None,
-    )?;
-    // REPLACE handling or a changed key may have moved cursor iDataCur:
-    // reseek it.
-    if b_replace || chng_key {
-        if pk.is_some() {
-            p.v.add_op4_int(OP_NotFound, i_data_cur, label_continue, reg_key, n_key);
-        } else {
-            p.v.add_op3(OP_NotExists, i_data_cur, label_continue, reg_old_rowid);
-        }
-    }
-
-    // Triggers/FK area: the foreign-key checks of the old row.
-    if has_fk != 0 {
-        super::fkey::sqlite3_fk_check(p, &tab, reg_old_rowid, 0, Some(&a_x_ref), chng_key)?;
-    }
-
-    // Delete the index entries of the current record.
-    sqlite3_generate_row_index_delete(p, &tab, i_data_cur, i_idx_cur, Some(&a_reg_idx), -1)?;
-    if b_finish_seek {
-        p.v.add_op1(OP_FinishSeek, i_data_cur);
-    }
-    // Delete the old record when the key changes; otherwise a no-op
-    // OP_Delete invokes the pre-update hook.
-    p.v.add_op3(
-        OP_Delete,
-        i_data_cur,
-        (OPFLAG_ISUPDATE
-            | if has_fk > 1 || chng_key {
-                0
+        if !is_view {
+            // The trigger may have deleted the row: go to the next one.
+            if pk.is_some() {
+                p.v.add_op4_int(OP_NotFound, i_data_cur, label_continue, reg_key, n_key);
             } else {
-                OPFLAG_ISNOOP
-            }) as i32,
-        reg_new_rowid,
-    );
-    if e_one_pass == ONEPASS_MULTI {
-        p.v.change_p5(OPFLAG_SAVEPOSITION);
-    }
-    if p.nested == 0 {
-        p.v.append_p4(P4::Table(tab.clone()));
+                p.v.add_op3(OP_NotExists, i_data_cur, label_continue, reg_old_rowid);
+            }
+            // Or modified it: reload the columns the UPDATE does not set.
+            let mut k = reg_new;
+            for i in 0..n_col {
+                let col_flags = tab.a_col[i].col_flags;
+                if col_flags & COLFLAG_GENERATED != 0 {
+                    if col_flags & COLFLAG_VIRTUAL != 0 {
+                        k -= 1;
+                    }
+                } else if a_x_ref[i] < 0 && i as i16 != tab.i_pkey {
+                    sqlite3_expr_code_get_column_of_table(p, &tab, i_data_cur, i as i32, k)?;
+                }
+                k += 1;
+            }
+            if tab.tab_flags & TF_HAS_GENERATED != 0 {
+                sqlite3_compute_generated_columns(p, reg_new, &tab)?;
+            }
+        }
     }
 
-    // Triggers/FK area: the foreign-key checks of the new row.
-    if has_fk != 0 {
-        super::fkey::sqlite3_fk_check(p, &tab, 0, reg_new_rowid, Some(&a_x_ref), chng_key)?;
-    }
-
-    // Insert the new index entries and the new record.
-    let update_flags = OPFLAG_ISUPDATE
-        | if e_one_pass == ONEPASS_MULTI {
-            OPFLAG_SAVEPOSITION
-        } else {
-            0
-        };
-    sqlite3_complete_insertion(
-        p,
-        &tab,
-        i_data_cur,
-        i_idx_cur,
-        reg_new_rowid,
-        &a_reg_idx,
-        update_flags,
-        false,
-        false,
-    );
-
-    // Triggers/FK area: the ON UPDATE actions of the keys referring to the
-    // row, then the AFTER triggers (the RETURNING trigger included).
-    if has_fk != 0 {
-        super::fkey::sqlite3_fk_actions(
+    // A view has no row to write: only its INSTEAD OF triggers fire.
+    if !is_view {
+        // Constraint checks.
+        sqlite3_generate_constraint_checks_full(
             p,
             &tab,
-            Some(&change_names),
+            &a_reg_idx,
+            i_data_cur,
+            i_idx_cur,
+            reg_new_rowid,
             reg_old_rowid,
-            Some(&a_x_ref),
             chng_key,
+            on_error,
+            label_continue,
+            &mut b_replace,
+            Some(&a_x_ref),
+            None,
         )?;
+        // REPLACE handling or a changed key may have moved cursor iDataCur:
+        // reseek it.
+        if b_replace || chng_key {
+            if pk.is_some() {
+                p.v.add_op4_int(OP_NotFound, i_data_cur, label_continue, reg_key, n_key);
+            } else {
+                p.v.add_op3(OP_NotExists, i_data_cur, label_continue, reg_old_rowid);
+            }
+        }
+
+        // Triggers/FK area: the foreign-key checks of the old row.
+        if has_fk != 0 {
+            super::fkey::sqlite3_fk_check(p, &tab, reg_old_rowid, 0, Some(&a_x_ref), chng_key)?;
+        }
+
+        // Delete the index entries of the current record.
+        sqlite3_generate_row_index_delete(p, &tab, i_data_cur, i_idx_cur, Some(&a_reg_idx), -1)?;
+        if b_finish_seek {
+            p.v.add_op1(OP_FinishSeek, i_data_cur);
+        }
+        // Delete the old record when the key changes; otherwise a no-op
+        // OP_Delete invokes the pre-update hook.
+        p.v.add_op3(
+            OP_Delete,
+            i_data_cur,
+            (OPFLAG_ISUPDATE
+                | if has_fk > 1 || chng_key {
+                    0
+                } else {
+                    OPFLAG_ISNOOP
+                }) as i32,
+            reg_new_rowid,
+        );
+        if e_one_pass == ONEPASS_MULTI {
+            p.v.change_p5(OPFLAG_SAVEPOSITION);
+        }
+        if p.nested == 0 {
+            p.v.append_p4(P4::Table(tab.clone()));
+        }
+
+        // Triggers/FK area: the foreign-key checks of the new row.
+        if has_fk != 0 {
+            super::fkey::sqlite3_fk_check(p, &tab, 0, reg_new_rowid, Some(&a_x_ref), chng_key)?;
+        }
+
+        // Insert the new index entries and the new record.
+        let update_flags = OPFLAG_ISUPDATE
+            | if e_one_pass == ONEPASS_MULTI {
+                OPFLAG_SAVEPOSITION
+            } else {
+                0
+            };
+        sqlite3_complete_insertion(
+            p,
+            &tab,
+            i_data_cur,
+            i_idx_cur,
+            reg_new_rowid,
+            &a_reg_idx,
+            update_flags,
+            false,
+            false,
+        );
+
+        // Triggers/FK area: the ON UPDATE actions of the keys referring to the
+        // row, then the AFTER triggers (the RETURNING trigger included).
+        if has_fk != 0 {
+            super::fkey::sqlite3_fk_actions(
+                p,
+                &tab,
+                Some(&change_names),
+                reg_old_rowid,
+                Some(&a_x_ref),
+                chng_key,
+            )?;
+        }
     }
     if let Some(list) = &p_trigger {
         super::trigger::sqlite3_code_row_trigger(
@@ -1214,6 +1255,9 @@ pub fn sqlite3_update_impl(
 
     if p_upsert.is_none() {
         sqlite3_autoincrement_end(p);
+    }
+    if let Some(ctx) = saved_ctx {
+        super::auth::sqlite3_auth_context_pop(p, ctx);
     }
     Ok(())
 }

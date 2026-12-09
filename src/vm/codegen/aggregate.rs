@@ -268,7 +268,7 @@ fn analyze_agg_function(p: &mut Parse, ai: usize, e: &mut Expr) -> Result<()> {
     if is_new {
         let n_arg = e.x_list.as_ref().map_or(0, |l| l.n_expr());
         let name = e.u_token.clone().unwrap_or_default();
-        let p_func = sqlite3_find_function(&name, n_arg)
+        let p_func = super::func::sqlite3_find_function_db(p, &name, n_arg)
             .ok_or(Error::Unsupported("vm: aggregate function not found"))?;
         let mut f = AggInfoFunc {
             p_f_expr: Expr::default(),

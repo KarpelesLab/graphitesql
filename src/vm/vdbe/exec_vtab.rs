@@ -319,20 +319,25 @@ impl VdbeExec<'_> {
         let Some(crate::sql::ast::Statement::CreateVirtualTable(cvt)) = cvt else {
             return Err(Error::Error(alloc::format!("no such table: {z_tab}")));
         };
-        let tab = match crate::vm::codegen::vtab::sqlite3_vtab_connect_in(
+        let mut tab = crate::vm::codegen::vtab::sqlite3_vtab_connect_in(
             &z_tab,
             &cvt.module,
             &cvt.args,
             i_db,
             Some(&schema),
-        )? {
-            Some(t) => t,
-            None => {
-                return Err(Error::Error(alloc::format!(
-                    "no such module: {}",
-                    cvt.module
-                )));
-            }
+        )?;
+        // A module registered on the connection.
+        if tab.is_none()
+            && let Some(mods) = &self.p.app_modules
+        {
+            tab =
+                crate::vtab::vm_app::app_vtab_connect(mods, &z_tab, &cvt.module, &cvt.args, i_db)?;
+        }
+        let Some(tab) = tab else {
+            return Err(Error::Error(alloc::format!(
+                "no such module: {}",
+                cvt.module
+            )));
         };
         let vt = tab.vtab.expect("virtual table");
         let mut ctx = VtabCtx {

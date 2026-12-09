@@ -907,6 +907,11 @@ fn locate_table_noerr(p: &mut Parse, z: &str, z_db: Option<&str>) -> Result<Opti
         if let Some(t) = s.find_vtab(z) {
             return Ok(Some(Rc::clone(t)));
         }
+        // A virtual table without a connected instance: sqlite3ViewGetColumnNames
+        // fails in sqlite3VtabCallConnect.
+        if let Some(e) = super::vtab::unconnected_vtab_error(p, i, z) {
+            return Err(e);
+        }
         if s.has_unported(z) {
             return Err(Error::Unsupported("vm: PRAGMA on an unmodelled table"));
         }

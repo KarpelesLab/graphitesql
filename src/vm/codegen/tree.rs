@@ -208,6 +208,37 @@ impl Expr {
     pub fn has(&self, mask: u32) -> bool {
         self.flags & mask != 0
     }
+    /// A copy of this node alone: its children (`pLeft`, `pRight`,
+    /// `x.pList`, `x.pSelect`, `y.pWin`) are not copied.
+    pub fn shallow_clone(&self) -> Expr {
+        Expr {
+            op: self.op,
+            aff_expr: self.aff_expr,
+            op2: self.op2,
+            flags: self.flags,
+            u_token: self.u_token.clone(),
+            i_value: self.i_value,
+            r_value: self.r_value,
+            blob: self.blob.clone(),
+            p_left: None,
+            p_right: None,
+            x_list: None,
+            x_select: None,
+            i_table: self.i_table,
+            i_column: self.i_column,
+            i_agg: self.i_agg,
+            y_tab: self.y_tab.clone(),
+            y_n_reg: self.y_n_reg,
+            w_i_join: self.w_i_join,
+            p_agg_info: self.p_agg_info,
+            y_win: None,
+            sub: self.sub.clone(),
+            w_i_ofst: self.w_i_ofst,
+            i_row_vector: self.i_row_vector,
+            sel_col_key: self.sel_col_key,
+            conn_func: self.conn_func,
+        }
+    }
     /// `sqlite3ExprAlloc` for a leaf.
     pub fn leaf(op: u8) -> Expr {
         Expr {
@@ -566,12 +597,12 @@ fn unsupported(what: &'static str) -> Error {
 /// SQLite bounds these recursions only by `SQLITE_MAX_EXPR_DEPTH`, which the
 /// parser already enforces; our frames (especially unoptimized) can still
 /// exhaust a small host stack first. Past the budget (see
-/// `crate::util::stack`) the statement is reported `Unsupported`, so the
-/// router hands it to the legacy engine, which applies its own budget —
-/// failing cleanly instead of overflowing the native stack.
+/// `crate::util::stack`) the statement fails cleanly with
+/// `Expression tree is too large (native stack limit reached)` instead of
+/// overflowing the native stack.
 #[inline]
 pub fn check_stack() -> Result<()> {
-    crate::util::stack::check().map_err(|_| unsupported("vm: expression nested too deeply"))
+    crate::util::stack::check()
 }
 
 /// `sqlite3PExprIsNull` (parse.y): `ISNULL`/`NOTNULL` of a literal folds
@@ -645,6 +676,13 @@ pub struct VarList {
     /// `like` on the connection (`sqlite3RegisterLikeFunctions`), which
     /// `sqlite3_find_function_db` then finds before the built-in.
     pub like_case: Option<bool>,
+    /// The connection's registered virtual-table modules (`db->aModule`
+    /// beside the VM's own), for `CREATE VIRTUAL TABLE`.
+    pub app_modules: Option<Rc<crate::vtab::vm_app::AppModules>>,
+    /// The aggregate functions registered on the connection (lowercased
+    /// names), which [`super::func::sqlite3_find_function_db`] finds after
+    /// the built-ins.
+    pub app_aggs: Option<Rc<Vec<String>>>,
 }
 
 impl VarList {
@@ -816,11 +854,18 @@ fn unwrap_lag_lead_offset_guard(a: &ast::Expr) -> &ast::Expr {
 /// Native-stack note: SQLite builds the tree in its LALR parser, without
 /// recursion. Here the single-operand spine of `e` — parentheses, unary
 /// operators, `COLLATE`, `CAST`, `ISNULL`/`NOTNULL`, and the *left* operand
-/// of binary operators (`a+a+…+a` is left-deep) — is walked iteratively and
-/// built bottom-up by `expr_wrap_from_ast`, so only right operands,
-/// argument lists and other children recurse. The per-node work lives in
+/// of binary operators and of BETWEEN (`a+a+…+a` is left-deep) — is walked
+/// iteratively and built bottom-up by `expr_wrap_from_ast`, so only right
+/// operands, argument lists and other children recurse. The per-node work lives in
 /// separate non-inlined functions so this recursive frame stays small.
 pub fn expr_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    Ok(*expr_from_ast_boxed(e, vars)?)
+}
+
+/// The recursive core of [`expr_from_ast`]: the nodes are built on the heap
+/// by non-inlined helpers, so that a frame of this recursion holds only
+/// pointers (native-stack budget).
+fn expr_from_ast_boxed(e: &ast::Expr, vars: &mut VarList) -> Result<Box<Expr>> {
     use ast::Expr as A;
     check_stack()?; // native-stack guard (see `check_stack`)
     let mut spine: Vec<&ast::Expr> = Vec::new();
@@ -835,25 +880,53 @@ pub fn expr_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
                 spine.push(cur);
                 cur = expr;
             }
-            A::Binary { left, .. } => {
+            A::Binary { left, .. } | A::Between { expr: left, .. } => {
                 spine.push(cur);
                 cur = left;
             }
             _ => break,
         }
     }
-    let mut x = expr_node_from_ast(cur, vars)?;
+    let mut x = expr_node_boxed(cur, vars)?;
     while let Some(node) = spine.pop() {
-        x = expr_wrap_from_ast(node, x, vars)?;
+        x = match node {
+            A::Binary { right, .. } => {
+                let r = expr_from_ast_boxed(right, vars)?;
+                expr_binary_boxed(node, x, r)?
+            }
+            _ => expr_wrap_boxed(node, x, vars)?,
+        };
     }
     Ok(x)
+}
+
+/// [`expr_node_from_ast`] onto the heap.
+#[inline(never)]
+fn expr_node_boxed(e: &ast::Expr, vars: &mut VarList) -> Result<Box<Expr>> {
+    Ok(Box::new(expr_node_from_ast(e, vars)?))
+}
+
+/// [`expr_binary_from_ast`] onto the heap.
+// The operands stay on the heap between the recursion's frames.
+#[allow(clippy::boxed_local)]
+#[inline(never)]
+fn expr_binary_boxed(e: &ast::Expr, l: Box<Expr>, r: Box<Expr>) -> Result<Box<Expr>> {
+    Ok(Box::new(expr_binary_from_ast(e, *l, *r)?))
+}
+
+/// [`expr_wrap_from_ast`] onto the heap.
+// The operands stay on the heap between the recursion's frames.
+#[allow(clippy::boxed_local)]
+#[inline(never)]
+fn expr_wrap_boxed(e: &ast::Expr, x: Box<Expr>, vars: &mut VarList) -> Result<Box<Expr>> {
+    Ok(Box::new(expr_wrap_from_ast(e, *x, vars)?))
 }
 
 /// One spine level of [`expr_from_ast`]: build the node `e` over its
 /// already-built operand `x` (the left operand of a binary operator).
 #[inline(never)]
 fn expr_wrap_from_ast(e: &ast::Expr, x: Expr, vars: &mut VarList) -> Result<Expr> {
-    use ast::{BinaryOp as B, Expr as A, UnaryOp as U};
+    use ast::{Expr as A, UnaryOp as U};
     Ok(match e {
         A::Unary { op, .. } => match op {
             U::Negate => Expr::pexpr(TK_UMINUS, Some(x), None),
@@ -861,9 +934,43 @@ fn expr_wrap_from_ast(e: &ast::Expr, x: Expr, vars: &mut VarList) -> Result<Expr
             U::Not => Expr::pexpr(TK_NOT, Some(x), None),
             U::BitNot => Expr::pexpr(TK_BITNOT, Some(x), None),
         },
-        A::Binary { op, right, .. } => {
-            let l = x;
-            let r = expr_from_ast(right, vars)?;
+        // (A binary operator's right operand is built by the caller.)
+        A::Between {
+            low, high, negated, ..
+        } => {
+            let mut list = ExprList::default();
+            list.append(expr_from_ast(low, vars)?);
+            list.append(expr_from_ast(high, vars)?);
+            return Ok(ast_between_finish(Box::new(x), list, *negated));
+        }
+        A::IsNull { negated, .. } => {
+            pexpr_is_null(if *negated { TK_NOTNULL } else { TK_ISNULL }, x)
+        }
+        A::Cast { type_name, .. } => {
+            let mut c = Expr::pexpr(TK_CAST, Some(x), None);
+            c.u_token = Some(type_name.clone());
+            c
+        }
+        A::Collate { collation, .. } => {
+            // sqlite3ExprAddCollateToken
+            let mut c = Expr::pexpr(TK_COLLATE, Some(x), None);
+            c.u_token = Some(collation.clone());
+            c.flags |= EP_Collate | EP_Skip;
+            c
+        }
+        _ => unreachable!("not a spine node"),
+    })
+}
+
+/// The binary-operator node `e` over its built operands `l` and `r`.
+#[inline(never)]
+fn expr_binary_from_ast(e: &ast::Expr, l: Expr, r: Expr) -> Result<Expr> {
+    use ast::{BinaryOp as B, Expr as A};
+    let A::Binary { op, .. } = e else {
+        unreachable!("binary")
+    };
+    Ok({
+        {
             let tk = match op {
                 B::Or => TK_OR,
                 B::And => TK_AND,
@@ -927,22 +1034,6 @@ fn expr_wrap_from_ast(e: &ast::Expr, x: Expr, vars: &mut VarList) -> Result<Expr
             }
             Expr::pexpr(tk, Some(l), Some(r))
         }
-        A::IsNull { negated, .. } => {
-            pexpr_is_null(if *negated { TK_NOTNULL } else { TK_ISNULL }, x)
-        }
-        A::Cast { type_name, .. } => {
-            let mut c = Expr::pexpr(TK_CAST, Some(x), None);
-            c.u_token = Some(type_name.clone());
-            c
-        }
-        A::Collate { collation, .. } => {
-            // sqlite3ExprAddCollateToken
-            let mut c = Expr::pexpr(TK_COLLATE, Some(x), None);
-            c.u_token = Some(collation.clone());
-            c.flags |= EP_Collate | EP_Skip;
-            c
-        }
-        _ => unreachable!("not a spine node"),
     })
 }
 
@@ -1037,268 +1128,397 @@ fn expr_literal_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
 #[inline(never)]
 fn expr_nonliteral_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
     use ast::Expr as A;
-    Ok(match e {
-        A::Column {
-            schema,
-            table,
-            column,
-            quoted,
-            span,
-        } => {
-            // TK_ID / TK_DOT: resolved later by resolve.c.
-            let mut c = Expr::leaf(TK_ID);
-            c.u_token = Some(column.clone());
-            if *quoted {
-                c.flags |= EP_DblQuoted;
-            }
-            // `w.iOfst` (tokenExpr). The span is the column-name token; for
-            // `tbl.col` SQLite's TK_DOT has no offset and the error lands on
-            // the qualifier token, which the router finds by stepping back
-            // over the `tbl .` tokens (the AST keeps no qualifier span).
-            set_token_offset(&mut c, *span, vars);
-            if let Some(t) = table {
-                // Store the qualifier on the left (TK_DOT shape).
-                let mut q = Expr::leaf(TK_ID);
-                q.u_token = Some(t.clone());
-                q.w_i_ofst = -1;
-                if vars.from_ddl {
-                    q.flags |= EP_FromDDL;
-                }
-                if let Some(z_db) = schema {
-                    // `DB.TBL.COL` (TK_DOT over TK_DOT): the database name
-                    // hangs off the table qualifier.
-                    let mut d = Expr::leaf(TK_ID);
-                    d.u_token = Some(z_db.clone());
-                    d.w_i_ofst = -1;
-                    if vars.from_ddl {
-                        d.flags |= EP_FromDDL;
-                    }
-                    q.p_left = Some(Box::new(d));
-                }
-                c.p_left = Some(Box::new(q));
-            }
-            c
-        }
-        A::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } => {
-            let x = expr_from_ast(expr, vars)?;
-            let mut list = ExprList::default();
-            list.append(expr_from_ast(low, vars)?);
-            list.append(expr_from_ast(high, vars)?);
-            let mut b = Expr {
-                op: TK_BETWEEN,
-                i_agg: -1,
-                p_left: Some(Box::new(x)),
-                x_list: Some(list),
-                ..Expr::default()
-            };
-            b.set_height_and_flags();
-            if *negated {
-                Expr::pexpr(TK_NOT, Some(b), None)
-            } else {
-                b
-            }
-        }
-        A::Case {
-            operand,
-            when_then,
-            else_result,
-        } => {
-            let mut list = ExprList::default();
-            for (w, t) in when_then {
-                list.append(expr_from_ast(w, vars)?);
-                list.append(expr_from_ast(t, vars)?);
-            }
-            if let Some(e) = else_result {
-                list.append(expr_from_ast(e, vars)?);
-            }
-            let mut c = Expr {
-                op: TK_CASE,
-                i_agg: -1,
-                p_left: match operand {
-                    Some(o) => Some(Box::new(expr_from_ast(o, vars)?)),
-                    None => None,
-                },
-                x_list: Some(list),
-                ..Expr::default()
-            };
-            c.set_height_and_flags();
-            c
-        }
-        A::Function {
-            name,
-            distinct,
-            args,
-            star,
-            filter,
-            order_by,
-            over,
-            span,
-        } => {
-            if name == "raise" {
-                // Triggers area: the parser's canonical form of RAISE(...).
-                return super::trigger::raise_from_ast(args, vars);
-            }
-            // `idj LP STAR RP` and `idj LP RP` both have no argument list.
-            let list = if *star || args.is_empty() {
-                None
-            } else {
-                let mut list = ExprList::default();
-                let lag_lead = over.is_some()
-                    && (name.eq_ignore_ascii_case("lag") || name.eq_ignore_ascii_case("lead"));
-                for (i, a) in args.iter().enumerate() {
-                    let a = if lag_lead && i == 1 {
-                        unwrap_lag_lead_offset_guard(a)
-                    } else {
-                        a
-                    };
-                    list.append(expr_from_ast(a, vars)?);
-                }
-                Some(list)
-            };
-            let mut f = expr_function(list, name, *distinct)?;
-            // `pNew->w.iOfst = pToken->z - pParse->zTail` (sqlite3ExprFunction).
-            set_token_offset(&mut f, *span, vars);
-            // `ORDER BY sortlist` is parsed before `filter_over`.
-            let ob = if order_by.is_empty() {
-                None
-            } else {
-                let mut ob = ExprList::default();
-                for t in order_by {
-                    ob.a.push(sort_item_from_ast(t, vars)?);
-                }
-                Some(ob)
-            };
-            if filter.is_some() || over.is_some() {
-                let win =
-                    super::window::filter_over_from_ast(filter.as_deref(), over.as_ref(), vars)?;
-                super::window::sqlite3_window_attach(&mut f, win)?;
-            }
-            if let Some(ob) = ob {
-                expr_add_function_order_by(&mut f, ob)?;
-            }
-            f
-        }
-        A::InList {
-            expr,
-            list,
-            negated,
-            candidate_affinity,
-        } => {
-            if candidate_affinity.is_some() {
-                return Err(unsupported("vm: router-folded IN (SELECT)"));
-            }
-            let a = expr_from_ast(expr, vars)?;
-            let mut y = ExprList::default();
-            for it in list {
-                y.append(expr_from_ast(it, vars)?);
-            }
-            let r = if y.a.is_empty() {
-                // `expr1 IN ()` / `expr1 NOT IN ()` simplify to 0 / 1, unless
-                // expr1 contains a function (it might be an aggregate).
-                let mut pb = Expr::int(i32::from(*negated));
-                if !a.has(EP_HasFunc) {
-                    pb.op2 = 1;
-                    return Ok(pb);
-                }
-                return Ok(Expr::pexpr(
-                    if *negated { TK_OR } else { TK_AND },
-                    Some(pb),
-                    Some(a),
-                ));
-            } else if y.a.len() == 1
-                && crate::vm::codegen::expr::sqlite3_expr_is_constant(&y.a[0].p_expr)
-                && !y.a[0].p_expr.has(EP_Collate)
-                && a.op != TK_VECTOR
-            {
-                let rhs = y.a.pop().expect("one item").p_expr;
-                let rhs = Expr::pexpr(TK_UPLUS, Some(rhs), None);
-                Expr::pexpr(TK_EQ, Some(a), Some(rhs))
-            } else if y.a.len() == 1 && y.a[0].p_expr.op == TK_SELECT {
-                // `x IN ((SELECT ...))`: the subquery is the RHS.
-                let rhs = y.a.pop().expect("one item").p_expr;
-                let sel = *rhs.x_select.expect("TK_SELECT has a select");
-                expr_add_select(Expr::pexpr(TK_IN, Some(a), None), sel)
-            } else if a.op == TK_VECTOR {
-                // A row-value LHS: the list becomes a VALUES subquery.
-                let n_elem = a.x_list.as_ref().map_or(0, |l| l.n_expr());
-                let mut sel = sqlite3_expr_list_to_values(vars, n_elem, y)?;
-                // parserDoubleLinkSelect
-                if sel.p_prior.is_some() {
-                    let mut cur = Some(&mut sel);
-                    while let Some(s) = cur {
-                        s.sel_flags |= crate::vm::codegen::select::SF_Compound;
-                        cur = s.p_prior.as_deref_mut();
-                    }
-                }
-                expr_add_select(Expr::pexpr(TK_IN, Some(a), None), sel)
-            } else {
-                let mut e = Expr::pexpr(TK_IN, Some(a), None);
-                e.x_list = Some(y);
-                e.set_height_and_flags();
-                e
-            };
-            if *negated {
-                Expr::pexpr(TK_NOT, Some(r), None)
-            } else {
-                r
-            }
-        }
-        A::RowValue(items) => {
-            // `LP nexprlist COMMA expr RP`
-            let mut list = ExprList::default();
-            for it in items {
-                list.append(expr_from_ast(it, vars)?);
-            }
-            let mut v = Expr::pexpr(TK_VECTOR, None, None);
-            for it in &list.a {
-                v.flags |= it.p_expr.flags & EP_Propagate;
-            }
-            v.x_list = Some(list);
-            v
-        }
-        A::Subquery(sub) => {
-            // `expr ::= LP select RP`
-            let sel = crate::vm::codegen::subquery::parse_subselect(vars, sub)?;
-            expr_add_select(Expr::pexpr(TK_SELECT, None, None), sel)
-        }
-        A::Exists { select, negated } => {
-            // `expr ::= EXISTS LP select RP` (NOT EXISTS is a TK_NOT).
-            let sel = crate::vm::codegen::subquery::parse_subselect(vars, select)?;
-            let e = expr_add_select(Expr::pexpr(TK_EXISTS, None, None), sel);
-            if *negated {
-                Expr::pexpr(TK_NOT, Some(e), None)
-            } else {
-                e
-            }
-        }
-        A::InSelect {
-            expr,
-            select,
-            negated,
-        } => {
-            // `expr ::= expr in_op LP select RP`
-            let a = expr_from_ast(expr, vars)?;
-            let sel = crate::vm::codegen::subquery::parse_subselect(vars, select)?;
-            let e = expr_add_select(Expr::pexpr(TK_IN, Some(a), None), sel);
-            if *negated {
-                Expr::pexpr(TK_NOT, Some(e), None)
-            } else {
-                e
-            }
-        }
+    // Each arm is a function of its own, so that the recursion through an
+    // operand holds only that arm's locals (native-stack budget).
+    match e {
+        A::Column { .. } => ast_column_expr(e, vars),
+        A::Case { .. } => ast_case_expr(e, vars),
+        A::Function { .. } => ast_function_expr(e, vars),
+        A::InList { .. } => ast_in_list_expr(e, vars),
+        A::RowValue { .. } => ast_row_value_expr(e, vars),
+        A::Subquery { .. } => ast_subquery_expr(e, vars),
+        A::Exists { .. } => ast_exists_expr(e, vars),
+        A::InSelect { .. } => ast_in_select_expr(e, vars),
         A::Literal(_) | A::Parameter(_) => unreachable!("literal"),
         // Spine nodes are built by `expr_wrap_from_ast`.
         A::Paren(_)
         | A::Unary { .. }
         | A::Binary { .. }
+        | A::Between { .. }
         | A::IsNull { .. }
         | A::Cast { .. }
         | A::Collate { .. } => unreachable!("spine node"),
+    }
+}
+
+/// The `Column` arm of [`expr_nonliteral_from_ast`], in a frame of its own.
+#[inline(never)]
+fn ast_column_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::Expr as A;
+    let A::Column {
+        schema,
+        table,
+        column,
+        quoted,
+        span,
+    } = e
+    else {
+        unreachable!("Column")
+    };
+    Ok({
+        // TK_ID / TK_DOT: resolved later by resolve.c.
+        let mut c = Expr::leaf(TK_ID);
+        c.u_token = Some(column.clone());
+        if *quoted {
+            c.flags |= EP_DblQuoted;
+        }
+        // `w.iOfst` (tokenExpr). The span is the column-name token; for
+        // `tbl.col` SQLite's TK_DOT has no offset and the error lands on
+        // the qualifier token, which the router finds by stepping back
+        // over the `tbl .` tokens (the AST keeps no qualifier span).
+        set_token_offset(&mut c, *span, vars);
+        if let Some(t) = table {
+            // Store the qualifier on the left (TK_DOT shape).
+            let mut q = Expr::leaf(TK_ID);
+            q.u_token = Some(t.clone());
+            q.w_i_ofst = -1;
+            if vars.from_ddl {
+                q.flags |= EP_FromDDL;
+            }
+            if let Some(z_db) = schema {
+                // `DB.TBL.COL` (TK_DOT over TK_DOT): the database name
+                // hangs off the table qualifier.
+                let mut d = Expr::leaf(TK_ID);
+                d.u_token = Some(z_db.clone());
+                d.w_i_ofst = -1;
+                if vars.from_ddl {
+                    d.flags |= EP_FromDDL;
+                }
+                q.p_left = Some(Box::new(d));
+            }
+            c.p_left = Some(Box::new(q));
+        }
+        c
+    })
+}
+
+/// The `TK_BETWEEN` node over its built operands.
+#[inline(never)]
+fn ast_between_finish(x: Box<Expr>, list: ExprList, negated: bool) -> Expr {
+    let mut b = Expr {
+        op: TK_BETWEEN,
+        i_agg: -1,
+        p_left: Some(x),
+        x_list: Some(list),
+        ..Expr::default()
+    };
+    b.set_height_and_flags();
+    if negated {
+        Expr::pexpr(TK_NOT, Some(b), None)
+    } else {
+        b
+    }
+}
+
+/// The `Case` arm of [`expr_nonliteral_from_ast`], in a frame of its own.
+#[inline(never)]
+fn ast_case_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::Expr as A;
+    let A::Case {
+        operand,
+        when_then,
+        else_result,
+    } = e
+    else {
+        unreachable!("Case")
+    };
+    let mut list = ExprList::default();
+    for (w, t) in when_then {
+        list.append(expr_from_ast(w, vars)?);
+        list.append(expr_from_ast(t, vars)?);
+    }
+    if let Some(e) = else_result {
+        list.append(expr_from_ast(e, vars)?);
+    }
+    let p_left = match operand {
+        Some(o) => Some(ast_boxed_expr(o, vars)?),
+        None => None,
+    };
+    Ok(ast_case_finish(p_left, list))
+}
+
+/// [`expr_from_ast`] onto the heap.
+#[inline(never)]
+fn ast_boxed_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Box<Expr>> {
+    Ok(Box::new(expr_from_ast(e, vars)?))
+}
+
+/// The `TK_CASE` node of [`ast_case_expr`].
+#[inline(never)]
+fn ast_case_finish(p_left: Option<Box<Expr>>, list: ExprList) -> Expr {
+    let mut c = Expr {
+        op: TK_CASE,
+        i_agg: -1,
+        p_left,
+        x_list: Some(list),
+        ..Expr::default()
+    };
+    c.set_height_and_flags();
+    c
+}
+
+/// The `Function` arm of [`expr_nonliteral_from_ast`], in a frame of its own.
+#[inline(never)]
+fn ast_function_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::Expr as A;
+    let A::Function {
+        name,
+        distinct,
+        args,
+        star,
+        filter,
+        order_by,
+        over,
+        span,
+    } = e
+    else {
+        unreachable!("Function")
+    };
+    if name == "raise" {
+        // Triggers area: the parser's canonical form of RAISE(...).
+        return super::trigger::raise_from_ast(args, vars);
+    }
+    // `idj LP STAR RP` and `idj LP RP` both have no argument list.
+    let list = if *star || args.is_empty() {
+        None
+    } else {
+        let lag_lead = over.is_some()
+            && (name.eq_ignore_ascii_case("lag") || name.eq_ignore_ascii_case("lead"));
+        Some(ast_args_expr_list(args, lag_lead, vars)?)
+    };
+    ast_function_finish(name, *distinct, list, *span, filter, order_by, over, vars)
+}
+
+/// The argument list of a function call (`lag` / `lead`: the offset
+/// guard of graphite's parser removed from the second argument).
+#[inline(never)]
+fn ast_args_expr_list(args: &[ast::Expr], lag_lead: bool, vars: &mut VarList) -> Result<ExprList> {
+    let mut list = ExprList::default();
+    for (i, a) in args.iter().enumerate() {
+        let a = if lag_lead && i == 1 {
+            unwrap_lag_lead_offset_guard(a)
+        } else {
+            a
+        };
+        list.append(expr_from_ast(a, vars)?);
+    }
+    Ok(list)
+}
+
+/// The rest of [`ast_function_expr`], once the arguments are built.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn ast_function_finish(
+    name: &str,
+    distinct: bool,
+    list: Option<ExprList>,
+    span: ast::Span,
+    filter: &Option<Box<ast::Expr>>,
+    order_by: &[ast::OrderTerm],
+    over: &Option<ast::WindowSpec>,
+    vars: &mut VarList,
+) -> Result<Expr> {
+    Ok({
+        let mut f = expr_function(list, name, distinct)?;
+        // `pNew->w.iOfst = pToken->z - pParse->zTail` (sqlite3ExprFunction).
+        set_token_offset(&mut f, span, vars);
+        // `ORDER BY sortlist` is parsed before `filter_over`.
+        let ob = if order_by.is_empty() {
+            None
+        } else {
+            let mut ob = ExprList::default();
+            for t in order_by {
+                ob.a.push(sort_item_from_ast(t, vars)?);
+            }
+            Some(ob)
+        };
+        if filter.is_some() || over.is_some() {
+            let win = super::window::filter_over_from_ast(filter.as_deref(), over.as_ref(), vars)?;
+            super::window::sqlite3_window_attach(&mut f, win)?;
+        }
+        if let Some(ob) = ob {
+            expr_add_function_order_by(&mut f, ob)?;
+        }
+        f
+    })
+}
+
+/// The `InList` arm of [`expr_nonliteral_from_ast`], in a frame of its own.
+#[inline(never)]
+fn ast_in_list_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::Expr as A;
+    let A::InList {
+        expr,
+        list,
+        negated,
+        candidate_affinity,
+    } = e
+    else {
+        unreachable!("InList")
+    };
+    if candidate_affinity.is_some() {
+        return Err(unsupported("vm: router-folded IN (SELECT)"));
+    }
+    let a = expr_from_ast(expr, vars)?;
+    let y = ast_items_expr_list(list, vars)?;
+    ast_in_list_finish(a, y, *negated, vars)
+}
+
+/// A list of expressions, each built by [`expr_from_ast`].
+#[inline(never)]
+fn ast_items_expr_list(items: &[ast::Expr], vars: &mut VarList) -> Result<ExprList> {
+    let mut y = ExprList::default();
+    for it in items {
+        y.append(expr_from_ast(it, vars)?);
+    }
+    Ok(y)
+}
+
+/// The rest of [`ast_in_list_expr`], once its operands are built.
+#[inline(never)]
+fn ast_in_list_finish(a: Expr, mut y: ExprList, negated: bool, vars: &mut VarList) -> Result<Expr> {
+    let negated = &negated;
+    Ok({
+        let r = if y.a.is_empty() {
+            // `expr1 IN ()` / `expr1 NOT IN ()` simplify to 0 / 1, unless
+            // expr1 contains a function (it might be an aggregate).
+            let mut pb = Expr::int(i32::from(*negated));
+            if !a.has(EP_HasFunc) {
+                pb.op2 = 1;
+                return Ok(pb);
+            }
+            return Ok(Expr::pexpr(
+                if *negated { TK_OR } else { TK_AND },
+                Some(pb),
+                Some(a),
+            ));
+        } else if y.a.len() == 1
+            && crate::vm::codegen::expr::sqlite3_expr_is_constant(&y.a[0].p_expr)
+            && !y.a[0].p_expr.has(EP_Collate)
+            && a.op != TK_VECTOR
+        {
+            let rhs = y.a.pop().expect("one item").p_expr;
+            let rhs = Expr::pexpr(TK_UPLUS, Some(rhs), None);
+            Expr::pexpr(TK_EQ, Some(a), Some(rhs))
+        } else if y.a.len() == 1 && y.a[0].p_expr.op == TK_SELECT {
+            // `x IN ((SELECT ...))`: the subquery is the RHS.
+            let rhs = y.a.pop().expect("one item").p_expr;
+            let sel = *rhs.x_select.expect("TK_SELECT has a select");
+            expr_add_select(Expr::pexpr(TK_IN, Some(a), None), sel)
+        } else if a.op == TK_VECTOR {
+            // A row-value LHS: the list becomes a VALUES subquery.
+            let n_elem = a.x_list.as_ref().map_or(0, |l| l.n_expr());
+            let mut sel = sqlite3_expr_list_to_values(vars, n_elem, y)?;
+            // parserDoubleLinkSelect
+            if sel.p_prior.is_some() {
+                let mut cur = Some(&mut sel);
+                while let Some(s) = cur {
+                    s.sel_flags |= crate::vm::codegen::select::SF_Compound;
+                    cur = s.p_prior.as_deref_mut();
+                }
+            }
+            expr_add_select(Expr::pexpr(TK_IN, Some(a), None), sel)
+        } else {
+            let mut e = Expr::pexpr(TK_IN, Some(a), None);
+            e.x_list = Some(y);
+            e.set_height_and_flags();
+            e
+        };
+        if *negated {
+            Expr::pexpr(TK_NOT, Some(r), None)
+        } else {
+            r
+        }
+    })
+}
+
+/// The `RowValue` arm of [`expr_nonliteral_from_ast`], in a frame of its own.
+#[inline(never)]
+fn ast_row_value_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::Expr as A;
+    let A::RowValue(items) = e else {
+        unreachable!("RowValue")
+    };
+    Ok({
+        // `LP nexprlist COMMA expr RP`
+        let mut list = ExprList::default();
+        for it in items {
+            list.append(expr_from_ast(it, vars)?);
+        }
+        let mut v = Expr::pexpr(TK_VECTOR, None, None);
+        for it in &list.a {
+            v.flags |= it.p_expr.flags & EP_Propagate;
+        }
+        v.x_list = Some(list);
+        v
+    })
+}
+
+/// The `Subquery` arm of [`expr_nonliteral_from_ast`], in a frame of its own.
+#[inline(never)]
+fn ast_subquery_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::Expr as A;
+    let A::Subquery(sub) = e else {
+        unreachable!("Subquery")
+    };
+    Ok({
+        // `expr ::= LP select RP`
+        let sel = crate::vm::codegen::subquery::parse_subselect(vars, sub)?;
+        expr_add_select(Expr::pexpr(TK_SELECT, None, None), sel)
+    })
+}
+
+/// The `Exists` arm of [`expr_nonliteral_from_ast`], in a frame of its own.
+#[inline(never)]
+fn ast_exists_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::Expr as A;
+    let A::Exists { select, negated } = e else {
+        unreachable!("Exists")
+    };
+    Ok({
+        // `expr ::= EXISTS LP select RP` (NOT EXISTS is a TK_NOT).
+        let sel = crate::vm::codegen::subquery::parse_subselect(vars, select)?;
+        let e = expr_add_select(Expr::pexpr(TK_EXISTS, None, None), sel);
+        if *negated {
+            Expr::pexpr(TK_NOT, Some(e), None)
+        } else {
+            e
+        }
+    })
+}
+
+/// The `InSelect` arm of [`expr_nonliteral_from_ast`], in a frame of its own.
+#[inline(never)]
+fn ast_in_select_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    use ast::Expr as A;
+    let A::InSelect {
+        expr,
+        select,
+        negated,
+    } = e
+    else {
+        unreachable!("InSelect")
+    };
+    Ok({
+        // `expr ::= expr in_op LP select RP`
+        let a = expr_from_ast(expr, vars)?;
+        let sel = crate::vm::codegen::subquery::parse_subselect(vars, select)?;
+        let e = expr_add_select(Expr::pexpr(TK_IN, Some(a), None), sel);
+        if *negated {
+            Expr::pexpr(TK_NOT, Some(e), None)
+        } else {
+            e
+        }
     })
 }
 

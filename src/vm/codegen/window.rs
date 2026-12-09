@@ -857,6 +857,7 @@ fn disallow_aggregates(e: &Expr, err: &mut Option<String>) {
 /// query with window functions into a subquery that delivers the rows in
 /// PARTITION BY / ORDER BY order, whose result set holds every value the
 /// window functions and the outer query need.
+#[inline(never)]
 pub fn sqlite3_window_rewrite(p: &mut Parse, sel: &mut Select) -> Result<()> {
     if sel.p_win.is_empty() || sel.p_prior.is_some() || sel.sel_flags & SF_WinRewrite != 0 {
         return Ok(());
@@ -1058,6 +1059,14 @@ fn expr_nn_coll_seq(p: &Parse, e: &Expr) -> Result<CollSeq> {
     Ok(super::expr::sqlite3_expr_coll_seq(p, e)?.unwrap_or_else(CollSeq::binary))
 }
 
+/// Whether `f` is an aggregate registered on the connection
+/// (`Connection::register_aggregate_function`).
+pub fn is_app_aggregate(f: &FuncDef) -> bool {
+    f.x_finalize
+        && f.vtab_func.is_none()
+        && super::func::sqlite3_find_function(&f.name, -2).is_none()
+}
+
 /// `sqlite3WindowCodeInit`: open the partition buffer (and its
 /// duplicates) and the auxiliary cursors and registers of the windows of
 /// the rewritten query `sel` (before `sqlite3WhereBegin`).
@@ -1084,6 +1093,17 @@ pub fn sqlite3_window_code_init(p: &mut Parse, sel: &mut Select) -> Result<()> {
     wins[0].reg_one = p.alloc_mem();
     p.v.add_op2(OP_Integer, 1, wins[0].reg_one);
 
+    // An aggregate registered on the connection has no xInverse / xValue:
+    // the frame of every row is recomputed with a fresh accumulator, the
+    // full-scan path SQLite takes for `EXCLUDE NO OTHERS` (and with the
+    // window-function optimization disabled, `eExclude = TK_NO`).
+    if wins[0].e_exclude == 0
+        && wins
+            .iter()
+            .any(|w| w.p_w_func.as_deref().is_some_and(is_app_aggregate))
+    {
+        wins[0].e_exclude = TK_NO;
+    }
     if wins[0].e_exclude != 0 {
         wins[0].reg_start_rowid = p.alloc_mem();
         wins[0].reg_end_rowid = p.alloc_mem();

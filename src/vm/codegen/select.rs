@@ -1535,9 +1535,7 @@ pub(crate) fn convert_compound_select_to_subquery(p: &mut Select) {
 /// expanding the subqueries of its expressions (the walker's expression
 /// pass), and popping the WITH clause after the leftmost arm.
 pub fn sqlite3_select_expand(p: &mut Parse, sel: &mut Select) -> Result<()> {
-    if crate::util::stack::check().is_err() {
-        return Err(Error::Unsupported("vm: SELECT nested too deeply"));
-    }
+    crate::util::stack::check()?;
     if needs_convert_compound_select_to_subquery(sel) {
         convert_compound_select_to_subquery(sel);
     }
@@ -1641,6 +1639,7 @@ pub fn sqlite3_select_prep_tree(p: &mut Parse, sel: &mut Select) -> Result<()> {
 
 /// `sqlite3GenerateColumnNames` (short column names, the default): names
 /// come from the leftmost arm of a compound.
+#[inline(never)]
 fn generate_column_names(p: &mut Parse, sel: &Select) {
     if !p.v.a_col_name.is_empty() {
         // pParse->colNamesSet
@@ -2448,11 +2447,9 @@ pub fn sqlite3_select(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) ->
 
 /// The body of [`sqlite3_select`].
 fn sqlite3_select_body(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -> Result<()> {
-    // Compound SELECTs recurse once per arm; past the native-stack budget
-    // leave the statement to the legacy engine.
-    if crate::util::stack::check().is_err() {
-        return Err(Error::Unsupported("vm: SELECT nested too deeply"));
-    }
+    // Compound SELECTs recurse once per arm: the native-stack budget
+    // (`crate::util::stack`) fails the statement cleanly.
+    crate::util::stack::check()?;
     // IgnorableDistinct(pDest): these destinations ignore ORDER BY too.
     if dest.e_dest <= SRT_DistQueue {
         if sel.p_order_by.is_some() {
@@ -2476,14 +2473,21 @@ fn sqlite3_select_body(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -
     if sel.p_prior.is_none() {
         super::subquery::select_from_terms_simplify(p, sel, is_agg)?;
     }
+    if sel.p_prior.is_some() {
+        return multi_select(p, sel, dest);
+    }
+    select_core(p, sel, dest, is_agg)
+}
+
+/// [`sqlite3_select_body`] of a simple (non-compound) SELECT, in a frame of
+/// its own: a compound recurses through `multi_select` once per arm without
+/// holding this frame (native-stack budget).
+#[inline(never)]
+fn select_core(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest, is_agg: bool) -> Result<()> {
     let mut s_sort = SortCtx {
         p_order_by: sel.p_order_by.clone(),
         ..SortCtx::default()
     };
-
-    if sel.p_prior.is_some() {
-        return multi_select(p, sel, dest);
-    }
 
     // Subqueries area: existsToJoin (tag-select-0310).
     if p.sq.b_has_exists {
@@ -2795,6 +2799,7 @@ fn union_with_limit_one(sel: &Select) -> bool {
 /// (`SF_MultiValue`) as one `selectInnerLoop` per row, leftmost first. With
 /// a LIMIT (exactly 1: `SELECT (VALUES(1),(2))`) only the first row is
 /// coded. Returns false (`rc < 0`) for a row with window functions.
+#[inline(never)]
 fn multi_select_values(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -> Result<bool> {
     let b_show_all = sel.p_limit.is_none();
     let mut n_row = 1;
@@ -2854,24 +2859,27 @@ fn multi_select(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Res
         && !(union_with_limit_one(sel) && select_is_union_and_union_all(sel))
     {
         // EXCEPT, INTERSECT and UNION always merge: invent an ORDER BY 1.
-        let mut ob = ExprList::default();
-        ob.append(Expr::int(1));
-        ob.a[0].i_order_by_col = 1;
-        sel.p_order_by = Some(ob);
+        invent_order_by_1(sel);
         return multi_select_by_merge(p, sel, p_dest);
     }
-    // UNION ALL without ORDER BY (or UNION with LIMIT 1): run the left
-    // compound, then this arm.
+    multi_select_union_all(p, sel, p_dest, &mut dest, has_next)
+}
+
+/// The UNION ALL (without ORDER BY, or UNION with LIMIT 1) half of
+/// [`multi_select`]: run the left compound, then this arm. A frame of its
+/// own: a compound recurses through it once per arm.
+#[inline(never)]
+fn multi_select_union_all(
+    p: &mut Parse,
+    sel: &mut Select,
+    p_dest: &mut SelectDest,
+    dest: &mut SelectDest,
+    has_next: bool,
+) -> Result<()> {
     let mut prior = sel.p_prior.take().expect("compound");
-    if prior.p_prior.is_none() {
-        crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, "COMPOUND QUERY".into());
-        crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, "LEFT-MOST SUBQUERY".into());
-    }
-    prior.i_limit = sel.i_limit;
-    prior.i_offset = sel.i_offset;
-    prior.p_limit = sel.p_limit.clone();
+    union_all_prior_setup(p, sel, &mut prior);
     p.sq.select_has_next = true;
-    let rc = sqlite3_select(p, &mut prior, &mut dest);
+    let rc = sqlite3_select(p, &mut prior, dest);
     prior.p_limit = None;
     rc?;
     sel.i_limit = prior.i_limit;
@@ -2885,18 +2893,12 @@ fn multi_select(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Res
         }
     }
     crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, "UNION ALL".into());
-    let rc = sqlite3_select(p, sel, &mut dest);
+    let rc = sqlite3_select(p, sel, dest);
     sel.n_select_row =
         crate::vm::planner::sqlite3_log_est_add(sel.n_select_row, prior.n_select_row);
     sel.p_prior = Some(prior);
     rc?;
-    if let Some((l, _)) = &sel.p_limit
-        && let Some(n) = expr_is_integer(l, false)
-        && n > 0
-        && sel.n_select_row > sqlite3_log_est(n as u64)
-    {
-        sel.n_select_row = sqlite3_log_est(n as u64);
-    }
+    union_all_limit_rows(sel);
     if addr != 0 {
         p.v.jump_here(addr);
     }
@@ -2907,6 +2909,40 @@ fn multi_select(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Res
     p_dest.n_sdst = dest.n_sdst;
     p_dest.i_sd_parm2 = dest.i_sd_parm2;
     Ok(())
+}
+
+/// The `ORDER BY 1` of a compound that merges (EXCEPT, INTERSECT, UNION).
+#[inline(never)]
+fn invent_order_by_1(sel: &mut Select) {
+    let mut ob = ExprList::default();
+    ob.append(Expr::int(1));
+    ob.a[0].i_order_by_col = 1;
+    sel.p_order_by = Some(ob);
+}
+
+/// The left compound of a UNION ALL: its plan lines and the LIMIT /
+/// OFFSET it shares (a frame of its own, off the per-arm recursion).
+#[inline(never)]
+fn union_all_prior_setup(p: &mut Parse, sel: &Select, prior: &mut Select) {
+    if prior.p_prior.is_none() {
+        crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, "COMPOUND QUERY".into());
+        crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, "LEFT-MOST SUBQUERY".into());
+    }
+    prior.i_limit = sel.i_limit;
+    prior.i_offset = sel.i_offset;
+    prior.p_limit = sel.p_limit.clone();
+}
+
+/// A constant LIMIT bounds the estimated rows of a UNION ALL.
+#[inline(never)]
+fn union_all_limit_rows(sel: &mut Select) {
+    if let Some((l, _)) = &sel.p_limit
+        && let Some(n) = expr_is_integer(l, false)
+        && n > 0
+        && sel.n_select_row > sqlite3_log_est(n as u64)
+    {
+        sel.n_select_row = sqlite3_log_est(n as u64);
+    }
 }
 
 /// `generateOutputSubroutine`: the subroutine of `multiSelectByMerge` that
@@ -3054,6 +3090,7 @@ fn reattach_prior_at(sel: &mut Select, depth: usize, prior: Box<Select>) {
 
 /// `multiSelectByMerge`: code a compound SELECT with an ORDER BY as two
 /// co-routines merged in order.
+#[inline(never)]
 fn multi_select_by_merge(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Result<()> {
     let label_end = p.make_label();
     let label_cmpr = p.make_label();
@@ -3352,6 +3389,7 @@ pub fn sqlite3_select_stmt(p: &mut Parse, s: &ast::Select) -> Result<()> {
 /// compound whose right-hand arms read the CTE itself) with a queue table:
 /// the setup arms fill the queue, then each row taken off it is output
 /// and fed to the recursive arms through the pseudo-table `Current`.
+#[inline(never)]
 fn generate_with_recursive_query(
     p: &mut Parse,
     sel: &mut Select,

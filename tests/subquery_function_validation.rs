@@ -98,11 +98,15 @@ fn does_not_reject_valid_or_unverifiable_subqueries() {
         err(&c, "SELECT (SELECT nope(zzz)) FROM t"),
         "no such column: zzz"
     );
-    // A compound subquery body cannot be verified clean, so it is left alone too.
-    assert!(
-        c.query("SELECT a FROM t WHERE a IN (SELECT nope(c) FROM u UNION SELECT c FROM u)")
-            .is_ok()
-    );
+    // A compound subquery body: SQLite resolves every arm when the statement
+    // is prepared (the VM does too); the legacy engine cannot verify such a
+    // body clean, so it leaves it alone.
+    let sql = "SELECT a FROM t WHERE a IN (SELECT nope(c) FROM u UNION SELECT c FROM u)";
+    if c.use_vm() {
+        assert_eq!(err(&c, sql), "no such function: nope");
+    } else {
+        assert!(c.query(sql).is_ok());
+    }
 }
 
 #[test]

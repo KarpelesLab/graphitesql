@@ -436,6 +436,7 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
         vtabs: save_schema.vtabs.clone(),
         enc: save_schema.enc,
         generation: save_schema.generation,
+        vtab_unconnected: save_schema.vtab_unconnected.clone(),
     });
     // sNameToken / sLastToken: the nested statement's own text.
     let save_sql = p.ddl.z_sql.replace(String::from(sql));
@@ -1542,8 +1543,12 @@ pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result
         .is_some_and(|z| z.len() >= 14 && z[..14].eq_ignore_ascii_case("create virtual"))
     {
         match p.db_schema(i_db).find_vtab(&obj.name) {
-            Some(t) if !is_view => Some(Rc::clone(t)),
-            _ => return Err(Error::Unsupported("vm: DROP of a virtual table")),
+            Some(t) => Some(Rc::clone(t)),
+            // sqlite3ViewGetColumnNames: the module's constructor fails.
+            None => {
+                return Err(super::vtab::unconnected_vtab_error(p, i_db, &obj.name)
+                    .unwrap_or(Error::Unsupported("vm: DROP of a virtual table")));
+            }
         }
     } else {
         None
@@ -1551,14 +1556,15 @@ pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result
     // The authorizer.
     let z_db = String::from(p.db_name(i_db));
     let code = match (is_view, i_db == 1) {
-        _ if vtab.is_some() => action::DROP_VTABLE,
         (true, true) => action::DROP_TEMP_VIEW,
         (true, false) => action::DROP_VIEW,
+        _ if vtab.is_some() => action::DROP_VTABLE,
         (false, true) => action::DROP_TEMP_TABLE,
         (false, false) => action::DROP_TABLE,
     };
     let z_arg2 = vtab
         .as_ref()
+        .filter(|_| !is_view)
         .and_then(|t| t.vtab.as_ref())
         .map(|v| v.z_mod_name.clone());
     if !auth_check(
