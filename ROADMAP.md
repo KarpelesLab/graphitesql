@@ -59,8 +59,7 @@ deletion).
   counted in `total_changes()`. (CREATE/DROP VIRTUAL TABLE, vtab DML, R-Tree,
   dbstat, sqlite_dbpage and the eponymous TVFs already run on the VM.)
 - **VM-declines** *(L)* — every remaining `Error::Unsupported("vm: …")` site
-  ported or turned into SQLite's real error. Notable: UTF-16 databases,
-  `UPDATE/DELETE … ORDER BY/LIMIT`, xInverse of some window aggregates, indexes
+  ported or turned into SQLite's real error. Notable: `UPDATE/DELETE … ORDER BY/LIMIT`, xInverse of some window aggregates, indexes
   on VIRTUAL generated columns, some `INDEXED BY` shapes, `sqlite_offset()`,
   parameters/subqueries in CHECK/DEFAULT/generated/index expressions, some FK /
   trigger / DEFAULT shapes, `integrity_check(N)`, ANALYZE/VACUUM on TEMP or
@@ -69,13 +68,14 @@ deletion).
   loaded, transaction control on shared-cache connections, TEMP-trigger
   hash-bucket order. `docs/vm-fallbacks.md` (the fallback census) is the work
   list.
-- **VM-auth residuals** *(S)* — CREATE_VTABLE and REINDEX callbacks; statements
-  still using the legacy up-front callback sequence (INSERT into views, non-literal
-  DEFAULTs, schema-qualified column names, whole-database ANALYZE order).
-- **Triggers on attached-database tables never fire** (both engines):
-  `CREATE TRIGGER aux.tr … ON aux.s` then `INSERT INTO aux.s` does nothing.
-- **C API**: `sqlite3_exec` treats any statement starting with `WITH` as a read,
-  so `WITH … INSERT` fails.
+- **VM-auth residuals** *(S)* — `REINDEX;` index order; one READ callback missing
+  for INSERT into a view with an INSTEAD OF trigger; non-literal DEFAULTs report
+  `datetime` instead of `CURRENT_TIMESTAMP`; callbacks from a virtual-table
+  module's internal SQL.
+- **`ANALYZE;` / `ANALYZE aux` skip attached databases** (both engines).
+- **`upper()`/`lower()` fold non-ASCII letters**; SQLite folds ASCII only.
+- **UTF-16**: invalid UTF-16 (a lone surrogate from `CAST(x'3DD8' AS TEXT)`) is
+  not stored byte-for-byte.
 - **VM-perf** *(M)* — speedtest1 is ≈0.95–1.0× SQLite's time overall
   (2026-12-09); remaining slower spots: inserts re-read the page header and
   free space per call (SQLite caches page state), per-opcode dispatch and the
@@ -93,9 +93,6 @@ deletion).
   for the whole transaction (blocking readers) instead of SQLite's byte-range
   RESERVED lock; `std` cannot express byte-range locks. Documented limitation
   unless an FFI path is accepted.
-- **`PRAGMA page_size` on a fresh file** is ignored through the CLI and
-  `Connection::create` (page 1 is written at 4096 bytes on creation); SQLite
-  applies it until the first write.
 - **Legacy index page layout** differs from SQLite's (only the VM's writes are
   byte-identical, `tests/btree_byte_parity.rs`); goes away with legacy deletion.
 
