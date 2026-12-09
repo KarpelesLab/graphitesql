@@ -496,13 +496,25 @@ pub fn sqlite3_pragma(p: &mut Parse, pr: &ast::Pragma) -> Result<()> {
         },
     };
     let has_id2 = pr.schema.is_some();
-    // Only the header-value pragmas address another database.
-    let other_db_ok = pragma_locate(&pr.name)
-        .is_some_and(|pp| matches!(pp.e_prag_typ, PragTyp::HeaderValue | PragTyp::PageCount));
+    // The pragmas that address another database.
+    let other_db_ok = pragma_locate(&pr.name).is_some_and(|pp| {
+        matches!(
+            pp.e_prag_typ,
+            PragTyp::HeaderValue
+                | PragTyp::PageCount
+                | PragTyp::TableInfo
+                | PragTyp::IndexInfo
+                | PragTyp::IndexList
+                | PragTyp::ForeignKeyList
+        )
+    });
     if i_db != 0 && !other_db_ok {
         return Err(unsupported());
     }
-    // (`zDb` is only read by pragmas on main.)
+    // `zDb = pId2->n>0 ? pDb->zDbSName : 0`.
+    let z_db_name = has_id2.then(|| String::from(p.db_name(i_db)));
+    let z_db_opt = z_db_name.as_deref();
+    // (Only main's `zDb` is read by the other pragmas.)
     let z_db = has_id2.then_some("main");
     let z_right = match &pr.value {
         None => None,
@@ -525,19 +537,19 @@ pub fn sqlite3_pragma(p: &mut Parse, pr: &ast::Pragma) -> Result<()> {
     match pp.e_prag_typ {
         PragTyp::HeaderValue => pragma_header_value(p, pp, z_right, i_db),
         PragTyp::TableInfo => match z_right {
-            Some(z) => pragma_table_info(p, z, pp.i_arg != 0),
+            Some(z) => pragma_table_info(p, z, z_db_opt, pp.i_arg != 0),
             None => Ok(()),
         },
         PragTyp::IndexInfo => match z_right {
-            Some(z) => pragma_index_info(p, z, pp.i_arg != 0),
+            Some(z) => pragma_index_info(p, z, z_db_opt, pp.i_arg != 0),
             None => Ok(()),
         },
         PragTyp::IndexList => match z_right {
-            Some(z) => pragma_index_list(p, z),
+            Some(z) => pragma_index_list(p, z, z_db_opt),
             None => Ok(()),
         },
         PragTyp::ForeignKeyList => match z_right {
-            Some(z) => pragma_foreign_key_list(p, z),
+            Some(z) => pragma_foreign_key_list(p, z, z_db_opt),
             None => Ok(()),
         },
         PragTyp::PragmaList => {
@@ -737,29 +749,36 @@ fn is_eponymous_vtab(name: &str) -> bool {
     ) || l.starts_with("pragma_")
 }
 
-fn locate_table_noerr(p: &Parse, z: &str) -> Result<Option<Rc<Table>>> {
-    match p.schema.find_table(z) {
-        Some(t) => Ok(Some(Rc::clone(t))),
-        None if p.schema.has_unported(z)
-            || z.len() >= 7 && z[..7].eq_ignore_ascii_case("sqlite_") =>
-        {
+fn locate_table_noerr(p: &Parse, z: &str, z_db: Option<&str>) -> Result<Option<Rc<Table>>> {
+    let order = p.db_search_order(z_db);
+    for &i in &order {
+        let s = p.db_schema(i);
+        if let Some(t) = s.find_table(z) {
+            return Ok(Some(Rc::clone(t)));
+        }
+        if s.has_unported(z) {
+            return Err(Error::Unsupported("vm: PRAGMA on an unmodelled table"));
+        }
+    }
+    match () {
+        _ if z.len() >= 7 && z[..7].eq_ignore_ascii_case("sqlite_") => {
             Err(Error::Unsupported("vm: PRAGMA on an unmodelled table"))
         }
         // An eponymous virtual table (`dbstat`, `json_each`, `pragma_*`, …),
         // which the VM's catalog does not model.
-        None if is_eponymous_vtab(z) => Err(Error::Unsupported(
+        _ if is_eponymous_vtab(z) => Err(Error::Unsupported(
             "vm: PRAGMA on an eponymous virtual table",
         )),
-        None => Ok(None),
+        _ => Ok(None),
     }
 }
 
 /// `case PragTyp_TABLE_INFO` (`table_info`, and `table_xinfo` when
 /// `xinfo`).
-fn pragma_table_info(p: &mut Parse, z_right: &str, xinfo: bool) -> Result<()> {
+fn pragma_table_info(p: &mut Parse, z_right: &str, z_db: Option<&str>, xinfo: bool) -> Result<()> {
     use crate::vm::schema::{COLFLAG_GENERATED, COLFLAG_HIDDEN, COLFLAG_PRIMKEY};
     let unsupported = || Error::Unsupported("vm: PRAGMA table_info shape not ported");
-    let tab = locate_table_noerr(p, z_right)?;
+    let tab = locate_table_noerr(p, z_right, z_db)?;
     // Generated / hidden columns are the legacy engine's.
     if tab.as_ref().is_some_and(|t| {
         t.a_col
@@ -768,8 +787,7 @@ fn pragma_table_info(p: &mut Parse, z_right: &str, xinfo: bool) -> Result<()> {
     }) {
         return Err(unsupported());
     }
-    // sqlite3CodeVerifyNamedSchema
-    p.code_verify_schema(0);
+    super::ddl::sqlite3_code_verify_named_schema(p, z_db);
     let Some(tab) = tab else {
         return Ok(());
     };
@@ -831,28 +849,29 @@ fn col_e_ctype(z: Option<&str>) -> usize {
 
 /// `sqlite3FindIndex` (main database), over the indexes the VM models.
 /// `Unsupported` when the name is an index the VM schema does not model.
-fn find_index(p: &Parse, z: &str) -> Result<Option<(Rc<Table>, Rc<Index>)>> {
-    for t in &p.schema.tables {
-        if let Some(ix) = t.p_index.iter().find(|ix| ix.name.eq_ignore_ascii_case(z)) {
-            return Ok(Some((Rc::clone(t), Rc::clone(ix))));
+fn find_index(p: &Parse, z: &str, z_db: Option<&str>) -> Result<Option<(Rc<Table>, Rc<Index>)>> {
+    for i in p.db_search_order(z_db) {
+        for t in &p.db_schema(i).tables {
+            if let Some(ix) = t.p_index.iter().find(|ix| ix.name.eq_ignore_ascii_case(z)) {
+                return Ok(Some((Rc::clone(t), Rc::clone(ix))));
+            }
         }
-    }
-    if p.ddl
-        .objects
-        .iter()
-        .any(|o| o.obj_type == ObjectType::Index && o.name.eq_ignore_ascii_case(z))
-    {
-        return Err(Error::Unsupported("vm: index not modelled"));
+        if super::ddl::db_objects(p, i)
+            .iter()
+            .any(|o| o.obj_type == ObjectType::Index && o.name.eq_ignore_ascii_case(z))
+        {
+            return Err(Error::Unsupported("vm: index not modelled"));
+        }
     }
     Ok(None)
 }
 
 /// `case PragTyp_INDEX_INFO` (`index_info`, and `index_xinfo` when
 /// `xinfo`).
-fn pragma_index_info(p: &mut Parse, z_right: &str, xinfo: bool) -> Result<()> {
-    let found = match find_index(p, z_right)? {
+fn pragma_index_info(p: &mut Parse, z_right: &str, z_db: Option<&str>, xinfo: bool) -> Result<()> {
+    let found = match find_index(p, z_right, z_db)? {
         Some(x) => Some(x),
-        None => match locate_table_noerr(p, z_right)? {
+        None => match locate_table_noerr(p, z_right, z_db)? {
             Some(t) if !t.has_rowid() => {
                 let pk = t
                     .pk_index()
@@ -873,7 +892,7 @@ fn pragma_index_info(p: &mut Parse, z_right: &str, xinfo: bool) -> Result<()> {
         p.n_mem = 3;
         idx.n_key_col
     } as usize;
-    p.code_verify_schema(0);
+    p.code_verify_schema(tab.i_db.max(0));
     for i in 0..mx {
         let cnum = idx.ai_column[i];
         let name = (cnum >= 0).then(|| tab.a_col[cnum as usize].name.clone());
@@ -906,13 +925,13 @@ fn pragma_index_info(p: &mut Parse, z_right: &str, xinfo: bool) -> Result<()> {
 }
 
 /// `case PragTyp_INDEX_LIST`.
-fn pragma_index_list(p: &mut Parse, z_right: &str) -> Result<()> {
+fn pragma_index_list(p: &mut Parse, z_right: &str, z_db: Option<&str>) -> Result<()> {
     // sqlite3FindTable (no error for a missing table).
-    let Some(tab) = locate_table_noerr(p, z_right)? else {
+    let Some(tab) = locate_table_noerr(p, z_right, z_db)? else {
         return Ok(());
     };
     p.n_mem = 5;
-    p.code_verify_schema(0);
+    p.code_verify_schema(tab.i_db.max(0));
     for (i, ix) in tab.p_index.iter().enumerate() {
         const AZ_ORIGIN: [&str; 3] = ["c", "u", "pk"];
         multi_load(
@@ -943,15 +962,15 @@ fn action_name(action: u8) -> &'static str {
 }
 
 /// `case PragTyp_FOREIGN_KEY_LIST`.
-fn pragma_foreign_key_list(p: &mut Parse, z_right: &str) -> Result<()> {
-    let Some(tab) = locate_table_noerr(p, z_right)? else {
+fn pragma_foreign_key_list(p: &mut Parse, z_right: &str, z_db: Option<&str>) -> Result<()> {
+    let Some(tab) = locate_table_noerr(p, z_right, z_db)? else {
         return Ok(());
     };
     if tab.p_fkey.is_empty() {
         return Ok(());
     }
     p.n_mem = 8;
-    p.code_verify_schema(0);
+    p.code_verify_schema(tab.i_db.max(0));
     for (i, fk) in tab.p_fkey.iter().enumerate() {
         for j in 0..fk.child_cols.len() {
             let i_from = tab
@@ -1230,7 +1249,7 @@ fn pragma_foreign_key_check(p: &mut Parse, z_right: Option<&str>) -> Result<()> 
     p.n_mem += 1;
     let reg_row = p.n_mem;
     let tables: Vec<Rc<Table>> = match z_right {
-        Some(z) => match locate_table_noerr(p, z)? {
+        Some(z) => match locate_table_noerr(p, z, None)? {
             Some(t) => alloc::vec![t],
             None => return Err(Error::Error(format!("no such table: {z}"))),
         },

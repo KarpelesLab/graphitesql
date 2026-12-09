@@ -10,6 +10,7 @@ pub mod aggregate;
 pub mod alter;
 pub mod analyze;
 pub mod attach;
+pub mod auth;
 pub mod autoinc;
 pub mod build;
 pub mod cte;
@@ -131,6 +132,8 @@ pub struct Parse {
     pub err_offset: resolve::ErrOffset,
     /// UPDATE: the subqueries of `SET (a, b) = (SELECT …)`.
     pub upd: update::UpdateParse,
+    /// The authorizer (`db->xAuth`) and `zAuthContext`.
+    pub auth: auth::AuthParse,
 }
 
 /// `db->aDb[i]` (`struct Db`) of a database other than `main`.
@@ -247,6 +250,7 @@ impl Parse {
             pre_update_hook: false,
             err_offset: resolve::ErrOffset::Unknown,
             upd: update::UpdateParse::default(),
+            auth: auth::AuthParse::default(),
         };
         p.vars.schema = Some(p.schema.clone());
         // The default `db->flags` the code generators read: DQS on.
@@ -438,6 +442,9 @@ pub struct PrepareCtx {
     /// (schema-shapes area) `db->aDb[1..]`: TEMP then the attached
     /// databases; empty for a connection with neither (an empty TEMP).
     pub a_db: Vec<VmDb>,
+    /// `db->xAuth`: the authorizer consulted while the statement is
+    /// prepared.
+    pub auth: Option<auth::Authorizer>,
 }
 
 /// [`sqlite3_prepare`] with the connection state of `ctx`.
@@ -452,6 +459,7 @@ pub fn sqlite3_prepare_ctx(
     p.ddl = ctx.ddl;
     p.table_locks.sharable = ctx.sharable;
     p.pre_update_hook = ctx.pre_update_hook;
+    p.auth.x_auth = ctx.auth;
     if !ctx.a_db.is_empty() {
         p.vars.a_db = Some(Rc::new(ctx.a_db));
     }

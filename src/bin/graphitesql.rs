@@ -5002,6 +5002,11 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 "use DROP ", // DROP <wrong-kind>: "use DROP TABLE/VIEW/INDEX to delete …"
                 "sub-select returns",
                 "table ", // "table X has N columns…" / "table X already exists"
+                // sqlite3FixSrcList / sqlite3FixExpr (attach.c) and sqlite3CreateView.
+                "view ",
+                "trigger ",
+                "index ",
+                "parameters are not allowed in views",
                 "there is already ",
                 "unknown table option",
                 "unknown database",
@@ -5135,6 +5140,13 @@ fn error_offending_token(msg: &str) -> Option<&str> {
             let ok = !tok.is_empty() && (tok.starts_with('"') || !tok.contains(' '));
             return ok.then_some(tok);
         }
+    }
+    // `unknown database X` (sqlite3TwoPartName's `%T`) carets the qualifier.
+    if let Some(rest) = msg.strip_prefix("unknown database ")
+        && !rest.is_empty()
+        && !rest.contains(' ')
+    {
+        return Some(rest);
     }
     // `<kind> <name> already exists` carets the object name — but only for a table,
     // view, or trigger; the `index` form and the `there is already …` variant carry

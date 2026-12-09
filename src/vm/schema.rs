@@ -573,9 +573,10 @@ pub struct VmSchema {
     /// The database index of this schema (`sqlite3SchemaToIndex`): 0 main,
     /// 1 TEMP, 2.. the attached databases. Every table carries it too.
     pub i_db: i32,
-    /// Lower-cased names of the tables of *other* databases that a trigger
-    /// of this (TEMP) schema fires on. `sqlite3TriggerList` merging those
-    /// is not ported, so DML on such a table declines.
+    /// Lower-cased names of the tables of *other* databases that several
+    /// triggers of this (TEMP) schema fire on while its trigger hash has
+    /// buckets: `sqlite3TriggerList` merges those in a hash order this port
+    /// does not reproduce, so statements on such a table decline.
     pub cross_triggers: Vec<String>,
 }
 
@@ -608,7 +609,7 @@ impl VmSchema {
         // catalog (a reload done at a read-transaction start, before the
         // header is refreshed by the next write lock).
         schema.memo(&alloc::format!("vm:schema:{cookie}"), || {
-            build_schema(schema, cookie)
+            build_schema(schema, cookie, 0)
         })
     }
 
@@ -619,15 +620,30 @@ impl VmSchema {
             return Self::of(schema, cookie);
         }
         schema.memo(&alloc::format!("vm:schema:{cookie}:{i_db}"), || {
-            let mut s = build_schema(schema, cookie)?;
+            let mut s = build_schema(schema, cookie, i_db)?;
             s.i_db = i_db;
             for t in &mut s.tables {
                 Rc::make_mut(t).i_db = i_db;
             }
+            // Trigger identities are unique across the databases.
+            for t in &mut s.triggers {
+                let t = Rc::make_mut(t);
+                t.i_db = i_db;
+                t.token += (i_db as usize) << 20;
+            }
             // A TEMP trigger may fire on a table of another database
-            // (`ON main.t`, or a name no TEMP table has); it is not on the
-            // trigger list of a TEMP table of that name.
+            // (`ON main.t`, or a name no TEMP table has). `sqlite3TriggerList`
+            // takes those in the hash order of the TEMP triggers, which is
+            // reproduced (newest first) only while the hash has no buckets
+            // (fewer than 5 triggers): with more, a table two of them fire
+            // on is listed here and its DML declines.
             if i_db == 1 {
+                let mut cross: Vec<String> = Vec::new();
+                let n_trig = schema
+                    .objects()
+                    .iter()
+                    .filter(|o| o.obj_type == ObjectType::Trigger)
+                    .count();
                 for obj in schema.objects() {
                     if obj.obj_type != ObjectType::Trigger {
                         continue;
@@ -639,12 +655,11 @@ impl VmSchema {
                             .iter()
                             .any(|t| t.name.eq_ignore_ascii_case(&obj.tbl_name))
                     {
-                        s.cross_triggers.push(obj.tbl_name.to_ascii_lowercase());
-                        s.triggers.retain(|t| {
-                            !t.z_name
-                                .as_deref()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(&obj.name))
-                        });
+                        let n = obj.tbl_name.to_ascii_lowercase();
+                        if n_trig >= 5 && cross.contains(&n) && !s.cross_triggers.contains(&n) {
+                            s.cross_triggers.push(n.clone());
+                        }
+                        cross.push(n);
                     }
                 }
             }
@@ -677,7 +692,7 @@ impl VmSchema {
 /// index whose definition this port cannot model yet is recorded as
 /// unsupported by omission: code generation then reports `Unsupported` for
 /// statements that touch it.
-fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
+fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
     let mut tables: Vec<Table> = Vec::new();
     let mut broken: Vec<String> = Vec::new();
     let mut views: Vec<VmView> = Vec::new();
@@ -764,7 +779,7 @@ fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
         t.name.eq_ignore_ascii_case("sqlite_stat1") || t.name.eq_ignore_ascii_case("sqlite_stat4")
     });
     // Triggers/FK area: the triggers of the modelled tables.
-    let triggers = build_triggers(schema, &tables);
+    let triggers = build_triggers(schema, &tables, i_db == 1);
     Ok(VmSchema {
         tables: tables.into_iter().map(Rc::new).collect(),
         schema_cookie: cookie,
@@ -828,6 +843,22 @@ enum Pending {
 /// for a `CREATE TABLE` read from the schema. `None` for shapes not modelled
 /// (AS SELECT) or definitions SQLite itself would reject.
 pub(crate) fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
+    start_table_attempts(ct, tnum, &mut Vec::new())
+}
+
+/// One implied UNIQUE / PRIMARY KEY index of a `CREATE TABLE`, in parse
+/// order (`sqlite3CreateIndex` with no table name): its name, the names of
+/// its columns, and whether it was created (`false`: merged into an
+/// earlier index with the same columns).
+pub(crate) type ImpliedIndex = (String, Vec<String>, bool);
+
+/// [`start_table`], also listing the implied indexes (see
+/// [`ImpliedIndex`]) in `attempts`.
+pub(crate) fn start_table_attempts(
+    ct: &ast::CreateTable,
+    tnum: u32,
+    attempts: &mut Vec<ImpliedIndex>,
+) -> Option<Table> {
     if ct.as_select.is_some() {
         return None;
     }
@@ -995,12 +1026,12 @@ pub(crate) fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
                     return None;
                 } else {
                     let ix = autoindex(&t, &cols, on_error_code(oc), SQLITE_IDXTYPE_PRIMARYKEY)?;
-                    add_unique_index(&mut t, ix);
+                    record_attempt(&mut t, ix, attempts);
                 }
             }
             Pending::Unique(cols, oc) => {
                 let ix = autoindex(&t, &cols, on_error_code(oc), SQLITE_IDXTYPE_UNIQUE)?;
-                add_unique_index(&mut t, ix);
+                record_attempt(&mut t, ix, attempts);
             }
         }
     }
@@ -1047,6 +1078,24 @@ pub(crate) fn start_table(ct: &ast::CreateTable, tnum: u32) -> Option<Table> {
         Rc::make_mut(ix).sz_idx_row = w;
     }
     Some(t)
+}
+
+/// `add_unique_index`, noting the attempt in `attempts`.
+fn record_attempt(t: &mut Table, ix: Index, attempts: &mut Vec<ImpliedIndex>) {
+    let name = ix.name.clone();
+    let cols = ix
+        .ai_column
+        .iter()
+        .take(ix.n_key_col as usize)
+        .map(|&c| {
+            t.a_col
+                .get(c as usize)
+                .map_or_else(String::new, |c| c.name.clone())
+        })
+        .collect();
+    let n = t.p_index.len();
+    add_unique_index(t, ix);
+    attempts.push((name, cols, t.p_index.len() > n));
 }
 
 /// `isDupColumn`: whether one of the first `n_key` columns of `idx` is
@@ -1612,6 +1661,11 @@ pub struct Trigger {
     /// The identity of the trigger (the C code compares `Trigger*`
     /// pointers; also `SubProgram.token`).
     pub token: usize,
+    /// `pSchema`: the database holding the trigger.
+    pub i_db: i32,
+    /// The `ON db.table` qualifier of a TEMP trigger, which (with the
+    /// database search order when absent) fixes `pTabSchema`.
+    pub z_tab_db: Option<String>,
 }
 
 /// `OE_Restrict`.
@@ -1714,7 +1768,7 @@ fn trigger_span_dup(z: &str) -> String {
 
 /// The `sqlite3FinishTrigger` half of loading the schema: every trigger on
 /// a modelled table.
-fn build_triggers(schema: &Schema, tables: &[Table]) -> Vec<Rc<Trigger>> {
+fn build_triggers(schema: &Schema, tables: &[Table], temp: bool) -> Vec<Rc<Trigger>> {
     use crate::vm::codegen::trigger::{TK_DELETE, TK_INSERT, TK_UPDATE};
     let mut out: Vec<Rc<Trigger>> = Vec::new();
     for obj in schema.objects() {
@@ -1730,14 +1784,20 @@ fn build_triggers(schema: &Schema, tables: &[Table]) -> Vec<Rc<Trigger>> {
         };
         // A trigger stored in this catalog is this database's (its
         // `temp.` / `aux.` qualifier names it): it fires on the table of
-        // that name here (a TEMP trigger on another database's table is a
-        // `cross_triggers` entry).
-        if !tables
-            .iter()
-            .any(|t| t.name.eq_ignore_ascii_case(&ct.table))
-        {
-            continue;
-        }
+        // that name here. A TEMP trigger may fire on a table of any
+        // database (`ON main.t`, or the first database holding the name):
+        // `sqlite3TriggerList` resolves it.
+        let z_tab_db = if temp {
+            trigger_table_db(sql)
+        } else {
+            if !tables
+                .iter()
+                .any(|t| t.name.eq_ignore_ascii_case(&ct.table))
+            {
+                continue;
+            }
+            None
+        };
         let tr_tm = match ct.timing {
             ast::TriggerTiming::Before => TRIGGER_BEFORE,
             ast::TriggerTiming::After => TRIGGER_AFTER,
@@ -1779,9 +1839,26 @@ fn build_triggers(schema: &Schema, tables: &[Table]) -> Vec<Rc<Trigger>> {
             p_columns,
             step_list,
             token,
+            i_db: 0,
+            z_tab_db,
         }));
     }
     out
+}
+
+/// The `ON db.table` qualifier of a `CREATE TRIGGER` text, if any.
+pub(crate) fn trigger_table_db(sql: &str) -> Option<String> {
+    use crate::sql::token::Token;
+    let toks = crate::sql::token::tokenize(sql).ok()?;
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
+    let on = toks.iter().position(|t| word(&t.token, "on"))?;
+    match (toks.get(on + 1), toks.get(on + 2)) {
+        (Some(q), Some(d)) if d.token == Token::Dot => match &q.token {
+            Token::Word(x) | Token::Ident(x) => Some(x.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The parent tables named by the foreign keys of `ct` (lower-cased).

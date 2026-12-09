@@ -340,7 +340,7 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
         e.p_left = None;
         e.flags |= EP_Leaf;
         e.op = super::trigger::TK_TRIGGER;
-        return Ok(());
+        return sqlite3_auth_read(p, e);
     }
     if cnt == 0 && z_tab.is_none() {
         if e.has(EP_DblQuoted) && are_double_quoted_strings_enabled(p, nc) {
@@ -384,6 +384,16 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
         e.u_token = Some(String::from("coalesce"));
         e.x_list = list;
         e.aff_expr = SQLITE_AFF_DEFER;
+        if p.auth.x_auth.is_some()
+            && let Some(mut list) = e.x_list.take()
+        {
+            let r = list
+                .a
+                .iter_mut()
+                .try_for_each(|it| sqlite3_auth_read(p, &mut it.p_expr));
+            e.x_list = Some(list);
+            r?;
+        }
         for k in 1..=level {
             p.sq.nc_stack[n_outer - k].n_ref += 1;
         }
@@ -424,12 +434,54 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
         }
     }
     e.op = TK_COLUMN;
+    sqlite3_auth_read(p, e)?;
     // Increment the nRef value on all name contexts from the innermost up
     // to the one where the name matched (subqueries area).
     for k in 1..=level {
         p.sq.nc_stack[n_outer - k].n_ref += 1;
     }
     Ok(())
+}
+
+/// `sqlite3AuthRead` (auth.c), at `lookupname_end`: authorize the read of
+/// the column `e` (`TK_COLUMN` of its table, `TK_TRIGGER` of the trigger's
+/// table). Columns of subqueries and other transient tables are not
+/// authorized. An `SQLITE_IGNORE` answer makes the column a NULL.
+fn sqlite3_auth_read(p: &mut Parse, e: &mut Expr) -> Result<()> {
+    use super::auth::{SQLITE_IGNORE, SQLITE_OK};
+    if p.auth.x_auth.is_none() {
+        return Ok(());
+    }
+    let tab = if e.op == super::trigger::TK_TRIGGER {
+        p.trig.p_trigger_tab.clone()
+    } else {
+        e.y_tab.clone()
+    };
+    let Some(tab) = tab else { return Ok(()) };
+    if tab.i_db < 0 {
+        return Ok(());
+    }
+    let z_col = if e.i_column >= 0 {
+        match tab.a_col.get(e.i_column as usize) {
+            Some(c) => c.name.clone(),
+            None => return Ok(()),
+        }
+    } else if tab.i_pkey >= 0 {
+        tab.a_col[tab.i_pkey as usize].name.clone()
+    } else {
+        String::from("ROWID")
+    };
+    match super::auth::sqlite3_auth_read_col(p, &tab.name, &z_col, tab.i_db) {
+        SQLITE_OK => Ok(()),
+        SQLITE_IGNORE => {
+            e.op = TK_NULL;
+            Ok(())
+        }
+        _ => {
+            p.agg.n_nc_err += 1;
+            Err(pending_error(p))
+        }
+    }
 }
 
 /// `SQLITE_DqsDDL` (`db->flags`): double-quoted strings allowed in DDL.
@@ -613,6 +665,25 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
                         125829120
                     };
                 }
+            }
+            // The authorizer: `SQLITE_IGNORE` makes the call a NULL.
+            let auth = super::auth::sqlite3_auth_check(
+                p,
+                super::auth::action::FUNCTION,
+                None,
+                Some(&def.name),
+                None,
+            );
+            if auth != super::auth::SQLITE_OK {
+                if auth == super::auth::SQLITE_DENY {
+                    let msg = format!("not authorized to use function: {z_id}");
+                    p.z_err_msg = None;
+                    nc_error(p, msg);
+                    record_error_offset_of_expr(p, e);
+                    return Err(pending_error(p));
+                }
+                e.op = TK_NULL;
+                return Ok(());
             }
             // A function that may call sqlite3_value_subtype() (or one that
             // is itself such an argument) marks its arguments EP_SubtArg, so

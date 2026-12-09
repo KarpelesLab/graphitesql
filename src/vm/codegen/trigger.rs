@@ -16,10 +16,10 @@
 //! which yields the same program because coding is strictly nested.
 //!
 //! Not ported (`Unsupported`): INSTEAD OF triggers (views are not modelled),
-//! TEMP triggers (the router keeps connections with a TEMP database on the
-//! legacy engine), AUTOINCREMENT tables written by a trigger body (the
-//! counter lives in the top-level frame), RETURNING together with row
-//! triggers on UPDATE/DELETE.
+//! TEMP triggers on a table targeted by several of them once TEMP holds five
+//! or more (their hash-bucket order), AUTOINCREMENT tables written by a
+//! trigger body (the counter lives in the top-level frame), RETURNING
+//! together with row triggers on UPDATE/DELETE.
 
 use super::Parse;
 use super::expr::*;
@@ -141,13 +141,42 @@ pub fn sqlite3_trigger_list(p: &Parse, tab: &Table) -> TriggerList {
     {
         out.push(TrigRef::Returning);
     }
+    let i_db = tab.i_db.max(0);
+    // The TEMP triggers on a table of another database, in the order of
+    // the TEMP trigger hash (newest first), each prepended to the list.
+    if i_db != 1 {
+        let temp = p.db_schema(1);
+        for t in &temp.triggers {
+            if t.table.eq_ignore_ascii_case(&tab.name) && trigger_tab_db(p, t) == Some(i_db) {
+                out.push(TrigRef::Row(t.clone()));
+            }
+        }
+    }
     // `pTab->pTrigger`: the triggers of the table's own database.
-    for t in p.db_schema(tab.i_db.max(0)).triggers.iter().rev() {
-        if t.table.eq_ignore_ascii_case(&tab.name) {
+    for t in p.db_schema(i_db).triggers.iter().rev() {
+        if t.table.eq_ignore_ascii_case(&tab.name) && trigger_tab_db(p, t) == Some(i_db) {
             out.push(TrigRef::Row(t.clone()));
         }
     }
     out
+}
+
+/// `pTrigger->pTabSchema`: the database of the table `trig` fires on (its
+/// own, except for a TEMP trigger: the `ON db.` qualifier, else the first
+/// database of the search order holding the name).
+pub fn trigger_tab_db(p: &Parse, trig: &Trigger) -> Option<i32> {
+    if trig.i_db != 1 {
+        return Some(trig.i_db);
+    }
+    if let Some(z) = &trig.z_tab_db {
+        return p.find_db_name(z);
+    }
+    p.db_search_order(None).into_iter().find(|&i| {
+        let s = p.db_schema(i);
+        s.find_table(&trig.table).is_some()
+            || s.find_view(&trig.table).is_some()
+            || s.has_unported(&trig.table)
+    })
 }
 
 /// `checkColumnOverlap`.
@@ -339,8 +368,11 @@ fn code_row_trigger(
     // Schema-shapes area: the other databases; the program of a trigger
     // not in TEMP resolves its names in the trigger's own database.
     sub.vars.a_db = p.vars.a_db.clone();
-    sub.vars.fixed_db = (tab.i_db != 1).then_some(tab.i_db.max(0));
+    sub.vars.fixed_db = (trig.i_db != 1).then_some(trig.i_db.max(0));
     sub.trig.p_trigger_tab = Some(tab.clone());
+    // `sSubParse.zAuthContext = pTrigger->zName`.
+    sub.auth.x_auth = p.auth.x_auth.clone();
+    sub.auth.z_auth_context = trig.z_name.clone();
     sub.trig.e_trigger_op = trig.op;
     sub.trig.is_sub = true;
     sub.trig.chain = p.trig.chain.clone();

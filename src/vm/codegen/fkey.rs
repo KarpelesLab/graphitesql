@@ -873,6 +873,8 @@ fn fk_action_trigger(
         None
     };
     Ok(Some(Rc::new(Trigger {
+        i_db: tab.i_db.max(0),
+        z_tab_db: None,
         z_name: None,
         table: tab.name.clone(),
         op: if is_update { TK_UPDATE } else { TK_DELETE },

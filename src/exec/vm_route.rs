@@ -188,12 +188,11 @@ impl Connection {
     /// Whether the connection state lets statements run on the VM at all.
     fn vm_possible(&self) -> bool {
         // The authorizer's calls are made before the statement reaches an
-        // engine (`run_auth_sequence`); an `SQLITE_IGNORE` answer needs the
-        // NULL substitution the VM does not code. While the legacy engine has
-        // a TEMP / attached database swapped into the `main` slot the slots
-        // do not match the VM's `iDb`s.
-        !(self.authorizer.borrow().is_some() && self.auth_ignored.get())
-            && self.swap_active.get().is_none()
+        // engine (`run_auth_sequence`); its `SQLITE_IGNORE` answers are
+        // replayed while the VM compiles (`vm_auth_replay`). While the legacy
+        // engine has a TEMP / attached database swapped into the `main` slot
+        // the slots do not match the VM's `iDb`s.
+        self.swap_active.get().is_none()
     }
 
     /// Make the catalog current with the file before compiling (the schema
@@ -253,6 +252,7 @@ impl Connection {
             sharable: self.shared_cache.is_some(),
             pre_update_hook: self.session.borrow().is_some(),
             a_db: self.vm_a_db()?,
+            auth: self.vm_auth_replay(),
             ..Default::default()
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
@@ -307,7 +307,8 @@ impl Connection {
         }
         // The cache is keyed by the main catalog: with a TEMP or attached
         // database the program is compiled afresh (schema-shapes area).
-        if self.vm_has_aux_dbs() {
+        // So is a program compiled with `SQLITE_IGNORE` answers replayed.
+        if self.vm_has_aux_dbs() || self.auth_ignored.get() {
             return self.vm_compile(&make()).map(|r| r.map(Rc::new));
         }
         let cache = self.vm_stmt_cache()?;

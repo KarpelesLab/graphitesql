@@ -663,9 +663,9 @@ fn alter_virtual_table_errors() {
 }
 
 /// With an authorizer installed, statements still run on the VM (its calls
-/// are made before the statement reaches an engine) unless it answered
-/// `SQLITE_IGNORE` to a column read, whose NULL substitution the VM does
-/// not code.
+/// are made before the statement reaches an engine), including when it
+/// answered `SQLITE_IGNORE` to a column read: the VM codes that column as
+/// NULL, as SQLite does.
 #[test]
 fn authorizer_keeps_the_vm() {
     use std::cell::Cell;
@@ -692,6 +692,13 @@ fn authorizer_keeps_the_vm() {
     c.execute("INSERT INTO t VALUES(3, 4)").unwrap();
     assert!(c.vm_compiles("INSERT INTO t VALUES(3, 4)"));
     ignore.set(true);
-    c.query("SELECT a, b FROM t").unwrap();
-    assert!(!c.vm_compiles("SELECT a, b FROM t"));
+    let r = c.query("SELECT a, b FROM t ORDER BY a").unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            vec![Value::Integer(1), Value::Null],
+            vec![Value::Integer(3), Value::Null]
+        ]
+    );
+    assert!(c.vm_compiles("SELECT a, b FROM t"));
 }

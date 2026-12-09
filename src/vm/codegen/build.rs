@@ -189,12 +189,51 @@ pub fn sqlite3_locate_db(p: &Parse, z_db: Option<&str>, z_name: &str) -> Result<
             return Err(Error::Unsupported("vm: table shape not ported"));
         }
     }
+    // The schema tables (`sqlite3FindTable`'s `sqlite_` fallback): every
+    // schema holds its own (`sqlite_master`, TEMP's `sqlite_temp_master`).
+    if let Some(i_db) = schema_table_db(p, z_db, z_name) {
+        return Ok(Located::Table(Rc::new(super::ddl::schema_table_of(i_db)?)));
+    }
     let msg = match (z_db, p.fixed_db()) {
         (Some(z), _) => format!("no such table: {z}.{z_name}"),
         (None, Some(i)) => format!("no such table: {}.{z_name}", p.db_name(i)),
         (None, None) => format!("no such table: {z_name}"),
     };
     Ok(Located::Missing(msg))
+}
+
+/// The database whose schema table `z_db.z_name` names, if it names one
+/// (`sqlite3FindTable`: the legacy and preferred names of `sqlite_master`
+/// and `sqlite_temp_master`; inside a view or trigger an unqualified name
+/// only finds its own database's).
+pub fn schema_table_db(p: &Parse, z_db: Option<&str>, z_name: &str) -> Option<i32> {
+    if z_name.len() < 7 || !z_name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_") {
+        return None;
+    }
+    let rest = &z_name[7..];
+    let is = |w: &str| rest.eq_ignore_ascii_case(w);
+    match (z_db, p.fixed_db()) {
+        (Some(z), _) => {
+            let i = p.find_db_name(z)?;
+            if i == 1 {
+                (is("temp_master") || is("temp_schema") || is("schema") || is("master"))
+                    .then_some(1)
+            } else {
+                (is("schema") || is("master")).then_some(i)
+            }
+        }
+        (None, fixed) => {
+            let i = if is("master") || is("schema") {
+                0
+            } else if is("temp_master") || is("temp_schema") {
+                1
+            } else {
+                return None;
+            };
+            // A view / trigger body only sees its own database.
+            fixed.is_none_or(|f| f == i).then_some(i)
+        }
+    }
 }
 
 /// `sqlite3LocateTableItem` + `sqlite3SrcListAppend` for a single named

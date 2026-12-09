@@ -542,10 +542,17 @@ pub struct Connection {
     /// then reports [`VM_RETRY_SWAPPED`] so the swapped legacy path runs it.
     vm_unswapped: core::cell::Cell<bool>,
     /// The last authorizer run answered `SQLITE_IGNORE` to a column read or
-    /// a function: SQLite then codes NULL for it, which only the legacy
-    /// engine approximates, so that statement stays off the VM.
+    /// a function: SQLite then codes NULL for it (the VM does, replaying
+    /// [`auth_ignores`](Self::auth_ignores) while it compiles).
     auth_ignored: core::cell::Cell<bool>,
+    /// The `(action, arg1, arg2, database)` calls of the last authorizer run
+    /// answered `SQLITE_IGNORE`.
+    auth_ignores: core::cell::RefCell<Vec<AuthIgnore>>,
 }
+
+/// An authorizer call answered `SQLITE_IGNORE`: `(action, arg1, arg2,
+/// database)`.
+type AuthIgnore = (i32, Option<String>, Option<String>, Option<String>);
 
 /// The VM declined a DML statement it was to run in place on a TEMP /
 /// attached database (see `Connection::vm_unswapped`).
@@ -835,6 +842,7 @@ impl Connection {
             vm_stat_loads: core::cell::RefCell::new(None),
             vm_unswapped: core::cell::Cell::new(false),
             auth_ignored: core::cell::Cell::new(false),
+            auth_ignores: core::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -926,6 +934,7 @@ impl Connection {
             vm_stat_loads: core::cell::RefCell::new(None),
             vm_unswapped: core::cell::Cell::new(false),
             auth_ignored: core::cell::Cell::new(false),
+            auth_ignores: core::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -7031,6 +7040,7 @@ impl Connection {
         if target == DbRef::Temp {
             self.ensure_temp()?;
         }
+        self.fix_create(&stmt, sql, target)?;
         // A known schema qualifier on the statement's target (`UPDATE main.nope`,
         // `DROP VIEW aux.gone`) must survive into a missing-object error — the
         // deep lookup only knows the bare name. Capture it before `stmt` moves.
@@ -7049,7 +7059,7 @@ impl Connection {
         // The VM addresses every database by its `iDb`: a DML statement it
         // compiles runs in place, without the swap.
         let mut in_place = None;
-        if target != DbRef::Main && self.vm_dml_in_place(&stmt) {
+        if target != DbRef::Main && (self.vm_dml_in_place(&stmt) || self.vm_ddl_in_place(&stmt)) {
             let prev = self.vm_unswapped.replace(true);
             let r = self.exec_parsed(stmt.clone(), sql, params);
             self.vm_unswapped.set(prev);
@@ -7153,6 +7163,69 @@ impl Connection {
     /// The database a DDL/DML statement targets: an explicit `schema.` qualifier
     /// (including `CREATE TEMP …` → `Temp`), else — for DML/`DROP` — the temp
     /// database when it shadows the unqualified name, else `main`.
+    /// attach.c's `DbFixer` checks of a new view or trigger (see
+    /// [`crate::vm::codegen::attach::sqlite3_fix_create`]), made where SQLite
+    /// makes them: once the object is known not to exist yet (and, for a
+    /// trigger, its table to exist).
+    fn fix_create(&self, stmt: &Statement, sql: &str, target: DbRef) -> Result<()> {
+        let (name, ty) = match stmt {
+            Statement::CreateView(cv) => (&cv.name, crate::schema::ObjectType::View),
+            Statement::CreateTrigger(ct) => (&ct.name, crate::schema::ObjectType::Trigger),
+            _ => return Ok(()),
+        };
+        let (i_db, schema) = match target {
+            DbRef::Main => (0, Some(&self.schema)),
+            DbRef::Temp => (1, self.temp_db.as_ref().map(|d| &d.schema)),
+            DbRef::Attached(i) => (i as i32 + 2, self.attached.get(i).map(|d| &d.schema)),
+        };
+        let exists = schema.is_some_and(|s| {
+            s.objects().iter().any(|o| {
+                o.name.eq_ignore_ascii_case(name)
+                    && (o.obj_type == ty
+                        || ty == crate::schema::ObjectType::View
+                            && o.obj_type == crate::schema::ObjectType::Table)
+            })
+        });
+        let variables_first = matches!(stmt, Statement::CreateView(cv) if crate::vm::codegen::attach::select_has_variables(&cv.select));
+        if exists && !variables_first {
+            return Ok(());
+        }
+        if let Statement::CreateTrigger(ct) = stmt {
+            // A qualified step target is a parse error, reported first.
+            if ct.body.iter().any(|s| match s {
+                Statement::Insert(i) => i.schema.is_some(),
+                Statement::Update(u) => u.schema.is_some(),
+                Statement::Delete(d) => d.schema.is_some(),
+                _ => false,
+            }) {
+                return Ok(());
+            }
+            let has = |s: &Schema| {
+                s.objects().iter().any(|o| {
+                    o.name.eq_ignore_ascii_case(&ct.table)
+                        && matches!(
+                            o.obj_type,
+                            crate::schema::ObjectType::Table | crate::schema::ObjectType::View
+                        )
+                })
+            };
+            if !(has(&self.schema)
+                || self.temp_db.as_ref().is_some_and(|d| has(&d.schema))
+                || self.attached.iter().any(|d| has(&d.schema)))
+            {
+                return Ok(());
+            }
+        }
+        let mut names = Vec::with_capacity(2 + self.attached.len());
+        names.push(String::from("main"));
+        names.push(String::from("temp"));
+        names.extend(self.attached.iter().map(|d| d.name.clone()));
+        match crate::vm::codegen::attach::sqlite3_fix_create(stmt, sql, &names, i_db) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     fn target_db(&self, stmt: &Statement) -> Result<DbRef> {
         let resolved = |s: Option<&str>, name: &str| -> Result<DbRef> {
             match s {
@@ -7468,6 +7541,11 @@ impl Connection {
             _ => {}
         }
         let vm_affected = self.vm_route_ddl(&stmt, sql, params).transpose()?;
+        if vm_affected.is_none() && self.vm_unswapped.get() {
+            // The VM declined DDL on a TEMP / attached object: the caller
+            // runs it with that database swapped in.
+            return Err(Error::Unsupported(VM_RETRY_SWAPPED));
+        }
         let affected = match stmt {
             _ if vm_affected.is_some() => vm_affected.unwrap_or_default(),
             Statement::CreateTable(ct) => {

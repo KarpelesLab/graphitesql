@@ -105,6 +105,13 @@ fn multi_db_ported(stmt: &Statement) -> bool {
             "user_version",
             "page_count",
             "max_page_count",
+            // The schema introspection pragmas (search order / `iDb`).
+            "table_info",
+            "table_xinfo",
+            "index_info",
+            "index_xinfo",
+            "index_list",
+            "foreign_key_list",
         ]
         .iter()
         .any(|n| p.name.eq_ignore_ascii_case(n));
@@ -119,6 +126,18 @@ fn multi_db_ported(stmt: &Statement) -> bool {
             | Statement::RollbackTo(_)
             | Statement::Attach { .. }
             | Statement::Detach(_)
+    )
+}
+
+/// The DDL whose compilers address every database by its `iDb`.
+fn multi_db_ddl(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::CreateTable(_)
+            | Statement::CreateIndex(_)
+            | Statement::CreateView(_)
+            | Statement::CreateTrigger(_)
+            | Statement::Drop(_)
     )
 }
 
@@ -167,6 +186,35 @@ pub(super) fn vm_aux_write<'a>(
 impl Connection {
     /// Whether a TEMP or attached database exists (their programs are not
     /// kept in the statement cache: it is keyed by the main catalog only).
+    /// Re-read the catalogs of the TEMP and attached databases after a
+    /// program that may have changed them (`OP_ParseSchema`).
+    fn vm_reload_aux_schemas(&mut self) -> Result<()> {
+        if let Some(t) = &mut self.temp_db {
+            t.schema = Schema::read(t.backend.source())?;
+        }
+        for d in &mut self.attached {
+            d.schema = Schema::read(d.backend.source())?;
+        }
+        Ok(())
+    }
+
+    /// Whether DDL whose object is in a TEMP or attached database is first
+    /// tried on the VM in place (the VM declining it falls back to the
+    /// swapped legacy path).
+    pub(super) fn vm_ddl_in_place(&self, stmt: &Statement) -> bool {
+        self.use_vm()
+            && matches!(self.backend, Backend::Write(_))
+            && !self.foreign_keys
+            && matches!(
+                stmt,
+                Statement::CreateTable(_)
+                    | Statement::CreateIndex(_)
+                    | Statement::CreateView(_)
+                    | Statement::CreateTrigger(_)
+                    | Statement::Drop(_)
+            )
+    }
+
     pub(super) fn vm_has_aux_dbs(&self) -> bool {
         self.temp_db.is_some() || !self.attached.is_empty()
     }
@@ -267,13 +315,15 @@ impl Connection {
         explain: bool,
     ) -> Option<Result<Vdbe>> {
         // (See `vm_possible`.)
-        if self.authorizer.borrow().is_some() && self.auth_ignored.get()
-            || self.swap_active.get().is_some()
-        {
+        if self.swap_active.get().is_some() {
             return None;
         }
         let a_db = self.vm_a_db()?;
-        if !a_db.is_empty() && !multi_db_ported(stmt) && !self.vm_main_ddl_beside_aux(stmt) {
+        if !a_db.is_empty()
+            && !multi_db_ported(stmt)
+            && !multi_db_ddl(stmt)
+            && !self.vm_main_ddl_beside_aux(stmt)
+        {
             return None;
         }
         let cookie = self.backend.source().header().schema_cookie;
@@ -326,6 +376,14 @@ impl Connection {
             main_readonly: !matches!(self.backend, Backend::Write(_)),
             objects: self.schema.objects().to_vec(),
             auto_vacuum: self.backend.source().header().largest_root_page != 0,
+            aux_objects: core::iter::once(
+                self.temp_db
+                    .as_ref()
+                    .map_or_else(Vec::new, |d| d.schema.objects().to_vec()),
+            )
+            .chain(self.attached.iter().map(|d| d.schema.objects().to_vec()))
+            .collect(),
+            temp_open: self.temp_db.is_some(),
             ..DdlParse::default()
         };
         let ctx = vm::codegen::PrepareCtx {
@@ -335,6 +393,7 @@ impl Connection {
             sharable: self.shared_cache.is_some(),
             pre_update_hook: self.session.borrow().is_some(),
             a_db,
+            auth: self.vm_auth_replay(),
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
             Ok(prog) => Some(Ok(prog)),
@@ -630,8 +689,10 @@ impl Connection {
         let stat_loads = matches!(stmt, Statement::Analyze(_)).then(|| self.vm_stat1_loaded());
         let r = (|| {
             self.backend.writer()?.savepoint(SP);
+            self.savepoint_attached(SP)?;
             let r = self.vm_run_ddl_program(&prog).and_then(|_| {
                 self.schema = Schema::read(self.backend.source())?;
+                self.vm_reload_aux_schemas()?;
                 if is_create {
                     self.check_schema_limit()?;
                 }
@@ -639,6 +700,7 @@ impl Connection {
             });
             if r.is_ok() {
                 let _ = self.backend.writer()?.release_savepoint(SP);
+                self.release_attached(SP)?;
                 if let Some(loaded) = &stat_loads {
                     self.vm_stats_changed(loaded);
                 }
@@ -646,10 +708,14 @@ impl Connection {
             }
             let _ = self.backend.writer()?.rollback_to_savepoint(SP);
             let _ = self.backend.writer()?.release_savepoint(SP);
+            self.rollback_to_attached(SP)?;
+            self.release_attached(SP)?;
             if self.autocommit_due() {
                 self.backend.writer()?.rollback();
+                self.rollback_attached()?;
             }
             self.schema = Schema::read(self.backend.source())?;
+            self.vm_reload_aux_schemas()?;
             r
         })();
         match r {

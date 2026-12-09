@@ -2129,11 +2129,37 @@ impl Connection {
 
     /// Run the authorizer over `stmt`'s call sequence. `SQLITE_DENY` fails the
     /// statement with SQLite's message; `SQLITE_IGNORE` of a column read or a
-    /// function is accepted (SQLite would substitute NULL — not modeled), and
-    /// of any other action rejects the statement.
+    /// function is accepted (recorded in `auth_ignores`: the VM codes the
+    /// NULL SQLite substitutes), and of any other action rejects the
+    /// statement.
+    /// The authorizer the VM compiles the statement with: a replay of the
+    /// `SQLITE_IGNORE` answers of the last [`run_auth_sequence`]
+    /// (`Self::run_auth_sequence`) (every other call is allowed; the
+    /// application's callback is not called again).
+    pub(super) fn vm_auth_replay(&self) -> Option<crate::vm::codegen::auth::Authorizer> {
+        if !self.auth_ignored.get() || self.authorizer.borrow().is_none() {
+            return None;
+        }
+        let ignores = self.auth_ignores.borrow().clone();
+        let same = |a: &Option<String>, b: Option<&str>| match (a.as_deref(), b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            _ => false,
+        };
+        Some(crate::vm::codegen::auth::Authorizer::new(
+            alloc::boxed::Box::new(move |code, a1, a2, db, _ctx| {
+                let hit = ignores.iter().any(|(c, x1, x2, xdb)| {
+                    *c == code && same(x1, a1) && same(x2, a2) && same(xdb, db)
+                });
+                if hit { 2 } else { 0 }
+            }),
+        ))
+    }
+
     pub(super) fn run_auth_sequence(&self, stmt: &Statement) -> crate::error::Result<()> {
         use crate::error::Error;
         self.auth_ignored.set(false);
+        self.auth_ignores.borrow_mut().clear();
         for e in self.auth_sequence(stmt) {
             let taken = self.authorizer.borrow_mut().take();
             let Some(mut cb) = taken else { return Ok(()) };
@@ -2155,6 +2181,9 @@ impl Connection {
             match e.code {
                 a::READ | a::FUNCTION if rc != 1 => {
                     self.auth_ignored.set(true);
+                    self.auth_ignores
+                        .borrow_mut()
+                        .push((e.code, e.a1, e.a2, e.db));
                     continue;
                 }
                 a::READ => {
