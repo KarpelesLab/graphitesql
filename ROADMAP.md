@@ -76,11 +76,12 @@ table-valued functions run on the VM. The full test suite passes with the VM on.
 - **VM-cache** *(S)* — key the prepared-program cache on every attached schema's
   cookie (TEMP/attached programs are recompiled today); the C-API step-at-a-time
   and prepared fast paths with TEMP/attached databases or an authorizer.
-- **VM-perf** *(M/L)* — speedtest1 at or below SQLite's time (≈1.15× as of
-  2026-12-09, from 1.96×). Known: btree balance rebuilds whole leaves where
-  SQLite edits cells in place (`balance_nonroot`; `balance_quick` never fires),
-  per-opcode dispatch and OP_Column header parse, per-statement overhead in
-  `src/exec`, 69 ftruncates vs SQLite's 1 on fsync-heavy tests.
+- **VM-perf** *(M)* — speedtest1 is ≈0.95–1.0× SQLite's time overall
+  (2026-12-09); remaining slower spots: inserts re-read the page header and
+  free space per call (SQLite caches page state), per-opcode dispatch and the
+  OP_Column header parse, per-statement overhead in `src/exec`, CREATE INDEX
+  (150), SELECT DISTINCT (520) and `integrity_check` (980, 3.4× slower than the
+  legacy engine).
 - **Legacy deletion** *(M/L)* — delete the tree-walker and the custom-op VM
   (`src/exec/vdbe.rs`); move the still-needed non-executor modules out of
   `src/exec` (json, func, eval, integrity, window_agg, stat4, datetime, backup,
@@ -99,10 +100,11 @@ table-valued functions run on the VM. The full test suite passes with the VM on.
   for the whole transaction (blocking readers) instead of SQLite's byte-range
   RESERVED lock; `std` cannot express byte-range locks. Documented limitation
   unless an FFI path is accepted.
-- **B-tree byte layout** — multi-row WITHOUT ROWID and secondary-index page
-  layout differs from SQLite's cell order / free-block placement (files stay
-  valid and mutually readable). Now feasible: port SQLite's balance algorithm
-  (shared with VM-perf).
+- **`PRAGMA page_size` on a fresh file** is ignored through the CLI and
+  `Connection::create` (page 1 is written at 4096 bytes on creation); SQLite
+  applies it until the first write.
+- **Legacy index page layout** differs from SQLite's (only the VM's writes are
+  byte-identical, `tests/btree_byte_parity.rs`); goes away with legacy deletion.
 
 ### 3.3 Extensions
 
