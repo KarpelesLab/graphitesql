@@ -8,7 +8,7 @@ use super::{File, LockLevel, LockState, OpenFlags, Vfs};
 use crate::error::{Error, Result};
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::collections::HashMap;
 use std::fs;
 
@@ -222,6 +222,9 @@ impl Vfs for StdVfs {
             locks: locks_for(path),
             wal_index: wal_index_for(path),
             level: AtomicLockLevel::new(LockLevel::Unlocked),
+            path: String::from(path),
+            deleted: AtomicBool::new(false),
+            dir_sync: AtomicBool::new(false),
         }))
     }
 
@@ -248,6 +251,15 @@ pub struct StdFile {
     /// The lock level this handle currently holds. Atomic so `lock`/`unlock` can
     /// take `&self` (see [`File::lock`]) without making `StdFile` `!Sync`.
     level: AtomicLockLevel,
+    /// (journal modes) The path this handle was opened with, so a
+    /// [`File::delete_self`] can unlink it and a later write re-create it.
+    path: String,
+    /// (journal modes) Set after [`File::delete_self`]: the open descriptor
+    /// refers to an unlinked file and must be replaced before it is used.
+    deleted: AtomicBool,
+    /// (journal modes) The file was re-created: the next sync also syncs its
+    /// directory so the new directory entry is durable (`UNIXFILE_DIRSYNC`).
+    dir_sync: AtomicBool,
 }
 
 impl StdFile {
@@ -257,6 +269,47 @@ impl StdFile {
             .lock()
             .map_err(|_| Error::Io("poisoned file lock".into()))?;
         f(&mut guard).map_err(io_err)
+    }
+
+    /// After a [`File::delete_self`], point the handle at the path's current
+    /// file again: re-create it when `create` (a write), else re-open it if
+    /// someone else created it meanwhile. Returns whether a live file is open.
+    fn revive(&self, create: bool) -> Result<bool> {
+        if !self.deleted.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(create);
+        match opts.open(&self.path) {
+            Ok(f) => {
+                let mut guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| Error::Io("poisoned file lock".into()))?;
+                *guard = f;
+                self.deleted.store(false, Ordering::Release);
+                if create {
+                    self.dir_sync.store(true, Ordering::Release);
+                }
+                Ok(true)
+            }
+            Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io_err(e)),
+        }
+    }
+
+    /// Sync the directory holding this file (SQLite's `unixSync` with
+    /// `UNIXFILE_DIRSYNC`). Best effort, as in SQLite: a directory that
+    /// cannot be opened (or synced) is not an error.
+    fn sync_dir(&self) {
+        let path = std::path::Path::new(&self.path);
+        let dir = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => std::path::Path::new("."),
+        };
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
     }
 }
 
@@ -271,6 +324,9 @@ impl Drop for StdFile {
 
 impl File for StdFile {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        if !self.revive(false)? {
+            return Err(Error::Io(String::from("read past end of a deleted file")));
+        }
         // One positioned `pread` on unix (what SQLite's `seekAndRead` issues)
         // instead of a `lseek` + `read` pair.
         #[cfg(unix)]
@@ -286,6 +342,7 @@ impl File for StdFile {
     }
 
     fn write_all_at(&mut self, buf: &[u8], offset: u64) -> Result<()> {
+        self.revive(true)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
@@ -299,15 +356,42 @@ impl File for StdFile {
     }
 
     fn truncate(&mut self, size: u64) -> Result<()> {
+        if !self.revive(size > 0)? {
+            return Ok(()); // a deleted file is already empty
+        }
         self.with(|f| f.set_len(size))
     }
 
     fn sync(&mut self) -> Result<()> {
-        self.with(|f| f.sync_all())
+        if self.deleted.load(Ordering::Acquire) {
+            return Ok(()); // nothing written since the delete
+        }
+        self.with(|f| f.sync_all())?;
+        if self.dir_sync.swap(false, Ordering::AcqRel) {
+            self.sync_dir();
+        }
+        Ok(())
     }
 
     fn size(&self) -> Result<u64> {
+        if !self.revive(false)? {
+            return Ok(0);
+        }
         self.with(|f| Ok(f.metadata()?.len()))
+    }
+
+    fn delete_self(&mut self) -> Result<bool> {
+        if self.deleted.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        match fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(e)),
+        }
+        self.deleted.store(true, Ordering::Release);
+        self.dir_sync.store(false, Ordering::Release);
+        Ok(true)
     }
 
     fn lock(&self, level: LockLevel) -> Result<()> {

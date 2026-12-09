@@ -195,6 +195,20 @@ pub trait File {
     /// The current size of the file in bytes.
     fn size(&self) -> Result<u64>;
 
+    /// Delete this file from its file system while keeping the handle usable:
+    /// the rollback journal of `journal_mode=DELETE` (SQLite deletes the
+    /// journal at commit and creates it again on the next write transaction).
+    ///
+    /// After a successful delete the next write re-creates the file (and the
+    /// sync after it also syncs the containing directory, like SQLite's
+    /// `UNIXFILE_DIRSYNC`), while reads and [`size`](File::size) reflect the
+    /// path's current state (empty, or a file another connection created).
+    /// Returns `Ok(false)` when the file cannot delete itself (the default);
+    /// the caller then truncates it to zero bytes instead.
+    fn delete_self(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Acquire (or upgrade to) the given lock level, returning
     /// [`Error::Busy`] if an incompatible lock is held.
     ///

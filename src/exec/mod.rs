@@ -4785,6 +4785,8 @@ impl Connection {
                     "wal"
                 } else if self.main_file.is_empty() {
                     "memory"
+                } else if let Backend::Write(w) = &self.backend {
+                    w.journal_mode_name()
                 } else {
                     "delete"
                 };
@@ -9599,13 +9601,20 @@ impl Connection {
                 }
             }
         } else if p.name.eq_ignore_ascii_case("journal_mode") {
-            if let Some(e) = &p.value
-                && pragma_text(e).eq_ignore_ascii_case("wal")
-            {
-                self.backend.writer()?.set_wal_mode()?;
+            if let Some(e) = &p.value {
+                let mode = pragma_text(e);
+                if mode.eq_ignore_ascii_case("wal") {
+                    self.backend.writer()?.set_wal_mode()?;
+                } else if !self.main_file.is_empty()
+                    && let Backend::Write(w) = &mut self.backend
+                    && !w.wal_mode()
+                {
+                    // delete/truncate/persist/memory/off select how the
+                    // rollback journal is finalized (or skipped) at commit;
+                    // switching back out of WAL is a no-op.
+                    w.set_journal_mode_name(&mode);
+                }
             }
-            // Other modes (delete/truncate/persist/memory/off) keep the
-            // rollback-journal path; switching back out of WAL is a no-op.
         } else if p.name.eq_ignore_ascii_case("wal_checkpoint") {
             // `PRAGMA wal_checkpoint(mode)` — the optional argument selects the
             // checkpoint mode (`pragma.c`: PASSIVE/FULL/RESTART/TRUNCATE, default

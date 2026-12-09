@@ -536,16 +536,16 @@ fn crash_on_journal_clear_is_consistent() {
     let before = build_db(&db, 4096);
     let after = expected_after();
 
-    // The journal is truncated TWICE per commit: first at the top of
-    // `write_journal` (to clear any stale journal), then again at the very end
-    // to finalize the commit. We want the *second* one — the finalizing clear —
-    // so the records written in between survive on disk as a hot journal.
+    // A journal that cannot delete itself (this fault-injecting file keeps the
+    // default `File::delete_self`) is truncated once per commit, at the very
+    // end, to finalize it (journal_mode=DELETE's fallback). Suppressing that
+    // finalizing clear leaves the records on disk as a hot journal.
     let hot = crash_during_commit(
         &db,
         Plan {
             target: Target::Journal,
             op: Op::Truncate,
-            nth: 2,
+            nth: 1,
             torn: false,
         },
     );

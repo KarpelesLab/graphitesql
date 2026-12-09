@@ -1,0 +1,2049 @@
+//! The b-tree write path, ported from SQLite's `btree.c`.
+//!
+//! This is a direct port of the cell- and page-level machinery SQLite uses to
+//! modify a b-tree: `fillInCell`, `insertCell` / `insertCellFast`, `dropCell`,
+//! `allocateSpace` / `pageFindSlot` / `defragmentPage` / `freeSpace`, and the
+//! balancing routines `balance()`, `balance_quick()`, `balance_nonroot()`
+//! (with its `editPage` / `pageInsertArray` / `pageFreeArray` /
+//! `rebuildPage` helpers) and `balance_deeper()`, plus the cursor-level
+//! halves of `sqlite3BtreeInsert` and `sqlite3BtreeDelete`. Every step —
+//! the choice of siblings and dividers, the cell distribution, the order in
+//! which cells are moved, where a cell lands inside a page, which freelist
+//! page is reused — follows the C code, so the same sequence of operations
+//! produces the same page images as SQLite.
+//!
+//! Pages being modified are held as [`MemPage`]s in a small per-operation
+//! [`Store`]: the page buffer is taken out of the pager's overlay (no copy),
+//! edited in place, and handed back when the operation ends. Where the C
+//! code reads cells through raw pointers into pages that are being rewritten
+//! (relying on a careful update order), this port reads them from snapshots
+//! of the sibling pages taken before any edit, which yields the same bytes.
+//!
+//! The pointer map of an auto-vacuum database is not maintained here: the
+//! pager rebuilds it at commit.
+
+use crate::error::{Error, Result};
+use crate::pager::{PageSource, WritePager};
+use crate::util::varint;
+use alloc::vec;
+use alloc::vec::Vec;
+
+const PTF_INTKEY: u8 = 0x01;
+const PTF_ZERODATA: u8 = 0x02;
+const PTF_LEAFDATA: u8 = 0x04;
+const PTF_LEAF: u8 = 0x08;
+
+/// `NB`: pages taking part in a balance.
+const NB: usize = 3;
+
+fn corrupt(what: &str) -> Error {
+    Error::Corrupt(alloc::format!("database disk image is malformed ({what})"))
+}
+
+#[inline]
+fn get2(d: &[u8], at: usize) -> usize {
+    ((d[at] as usize) << 8) | d[at + 1] as usize
+}
+
+#[inline]
+fn put2(d: &mut [u8], at: usize, v: usize) {
+    d[at] = (v >> 8) as u8;
+    d[at + 1] = v as u8;
+}
+
+/// `get2byteNotZero`: a 2-byte value where 0 means 65536.
+#[inline]
+fn get2_nz(d: &[u8], at: usize) -> usize {
+    ((get2(d, at).wrapping_sub(1)) & 0xffff) + 1
+}
+
+#[inline]
+fn get4(d: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]])
+}
+
+#[inline]
+fn put4(d: &mut [u8], at: usize, v: u32) {
+    d[at..at + 4].copy_from_slice(&v.to_be_bytes());
+}
+
+/// `getVarint32` on a bounds-checked slice.
+#[inline]
+fn varint32(d: &[u8]) -> Result<(usize, usize)> {
+    if let Some(&b) = d.first()
+        && b < 0x80
+    {
+        return Ok((b as usize, 1));
+    }
+    let (v, n) = varint::decode(d).ok_or_else(|| corrupt("short varint"))?;
+    Ok((v.min(0x7fff_ffff) as usize, n))
+}
+
+/// The varint length of a 9-byte-max varint at the start of `d` (the
+/// `while( (*pIter++)&0x80 && pIter<pEnd )` loops of `btree.c`).
+#[inline]
+fn varint_len(d: &[u8]) -> Result<usize> {
+    for i in 0..9 {
+        let b = *d.get(i).ok_or_else(|| corrupt("short varint"))?;
+        if b & 0x80 == 0 {
+            return Ok(i + 1);
+        }
+    }
+    Ok(9)
+}
+
+/// What `xParseCell` reports about a cell (`CellInfo`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CellInfo {
+    /// The rowid (table b-tree) or the payload size (index b-tree).
+    pub(crate) n_key: i64,
+    /// Total payload bytes.
+    pub(crate) n_payload: usize,
+    /// Payload bytes stored on the page.
+    pub(crate) n_local: usize,
+    /// Offset of the payload from the start of the cell.
+    pub(crate) payload_off: usize,
+    /// Size of the cell on the page.
+    pub(crate) n_size: usize,
+}
+
+/// A b-tree page being modified (`MemPage`).
+pub(crate) struct MemPage {
+    /// The page number.
+    pub(crate) pgno: u32,
+    /// The whole page image (`pageSize` bytes).
+    pub(crate) data: Vec<u8>,
+    /// `hdrOffset`: 100 on page 1, else 0.
+    hdr: usize,
+    pub(crate) leaf: bool,
+    pub(crate) int_key: bool,
+    pub(crate) int_key_leaf: bool,
+    child_ptr_size: usize,
+    cell_offset: usize,
+    pub(crate) n_cell: usize,
+    /// Free bytes on the page (`nFree`).
+    n_free: i64,
+    max_local: usize,
+    min_local: usize,
+    usable: usize,
+    /// `aiOvfl[]` / `apOvfl[]`: cells that did not fit, with their index.
+    ovfl: Vec<(usize, Vec<u8>)>,
+}
+
+/// How cells are built for a page (`fillInCell` parameters).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CellFmt {
+    child_ptr_size: usize,
+    int_key: bool,
+    max_local: usize,
+    min_local: usize,
+    usable: usize,
+}
+
+impl MemPage {
+    fn new_raw(pgno: u32, data: Vec<u8>, usable: usize) -> MemPage {
+        MemPage {
+            pgno,
+            data,
+            hdr: if pgno == 1 { 100 } else { 0 },
+            leaf: false,
+            int_key: false,
+            int_key_leaf: false,
+            child_ptr_size: 0,
+            cell_offset: 0,
+            n_cell: 0,
+            n_free: -1,
+            max_local: 0,
+            min_local: 0,
+            usable,
+            ovfl: Vec::new(),
+        }
+    }
+
+    /// `decodeFlags`.
+    fn decode_flags(&mut self, flags: u8) -> Result<()> {
+        let u = self.usable;
+        let max_leaf = u - 35;
+        let min_leaf = (u - 12) * 32 / 255 - 23;
+        let max_local = (u - 12) * 64 / 255 - 23;
+        match flags {
+            13 => {
+                self.leaf = true;
+                self.int_key = true;
+                self.int_key_leaf = true;
+                self.child_ptr_size = 0;
+                self.max_local = max_leaf;
+                self.min_local = min_leaf;
+            }
+            10 => {
+                self.leaf = true;
+                self.int_key = false;
+                self.int_key_leaf = false;
+                self.child_ptr_size = 0;
+                self.max_local = max_local;
+                self.min_local = min_leaf;
+            }
+            2 => {
+                self.leaf = false;
+                self.int_key = false;
+                self.int_key_leaf = false;
+                self.child_ptr_size = 4;
+                self.max_local = max_local;
+                self.min_local = min_leaf;
+            }
+            5 => {
+                self.leaf = false;
+                self.int_key = true;
+                self.int_key_leaf = false;
+                self.child_ptr_size = 4;
+                self.max_local = max_leaf;
+                self.min_local = min_leaf;
+            }
+            _ => return Err(corrupt("bad page type")),
+        }
+        Ok(())
+    }
+
+    /// `btreeInitPage` + `btreeComputeFreeSpace`.
+    fn init(&mut self) -> Result<()> {
+        if self.usable < 480 || self.data.len() < self.usable || self.hdr + 12 > self.usable {
+            return Err(corrupt("page too small"));
+        }
+        self.decode_flags(self.data[self.hdr])?;
+        self.cell_offset = self.hdr + 8 + self.child_ptr_size;
+        self.n_cell = get2(&self.data, self.hdr + 3);
+        if self.n_cell > (self.data.len() - 8) / 6 {
+            return Err(corrupt("too many cells"));
+        }
+        self.ovfl.clear();
+        self.compute_free_space()
+    }
+
+    /// `btreeComputeFreeSpace`.
+    fn compute_free_space(&mut self) -> Result<()> {
+        let hdr = self.hdr;
+        let usable = self.usable;
+        // Leniency beyond SQLite (kept from the previous writer): an empty
+        // page without freeblocks whose content area starts past the usable
+        // size — its file's reserved-bytes field was raised after the page
+        // was zeroed — is re-zeroed for the current usable size.
+        if self.n_cell == 0
+            && get2(&self.data, hdr + 1) == 0
+            && get2_nz(&self.data, hdr + 5) > usable
+        {
+            put2(&mut self.data, hdr + 5, usable);
+            self.data[hdr + 7] = 0;
+        }
+        let d = &self.data;
+        let top = get2_nz(d, hdr + 5);
+        let first = hdr + 8 + self.child_ptr_size + 2 * self.n_cell;
+        let last = usable - 4;
+        let mut pc = get2(d, hdr + 1);
+        let mut n_free = d[hdr + 7] as usize + top;
+        if pc > 0 {
+            if pc < top {
+                return Err(corrupt("freeblock before content"));
+            }
+            let (mut next, mut size);
+            loop {
+                if pc > last {
+                    return Err(corrupt("freeblock past end"));
+                }
+                next = get2(d, pc);
+                size = get2(d, pc + 2);
+                if size < 4 {
+                    return Err(corrupt("short freeblock"));
+                }
+                n_free += size;
+                if next < pc + size + 4 {
+                    break;
+                }
+                pc = next;
+            }
+            if next > 0 {
+                return Err(corrupt("freeblocks out of order"));
+            }
+            if pc + size > usable {
+                return Err(corrupt("freeblock past end"));
+            }
+        }
+        if n_free > usable || n_free < first {
+            return Err(corrupt("bad free space"));
+        }
+        self.n_free = (n_free - first) as i64;
+        Ok(())
+    }
+
+    fn fmt(&self) -> CellFmt {
+        CellFmt {
+            child_ptr_size: self.child_ptr_size,
+            int_key: self.int_key,
+            max_local: self.max_local,
+            min_local: self.min_local,
+            usable: self.usable,
+        }
+    }
+
+    /// `findCell`: the offset of cell `i` (bounds-checked).
+    #[inline]
+    fn find_cell(&self, i: usize) -> Result<usize> {
+        let at = self.cell_offset + 2 * i;
+        if at + 2 > self.usable {
+            return Err(corrupt("cell index past page"));
+        }
+        let pc = get2(&self.data, at) & (self.data.len() - 1);
+        if pc < self.cell_offset || pc + 4 > self.usable {
+            return Err(corrupt("cell offset out of range"));
+        }
+        Ok(pc)
+    }
+
+    /// `xCellSize` of the cell at the start of `c`.
+    fn cell_size(&self, c: &[u8]) -> Result<usize> {
+        if !self.leaf && self.int_key {
+            // cellSizePtrNoPayload
+            return Ok(4 + varint_len(c.get(4..).ok_or_else(|| corrupt("short cell"))?)?);
+        }
+        let lead = self.child_ptr_size;
+        let (n_payload, n1) = varint32(c.get(lead..).ok_or_else(|| corrupt("short cell"))?)?;
+        let mut n_hdr = lead + n1;
+        if self.int_key {
+            n_hdr += varint_len(c.get(n_hdr..).ok_or_else(|| corrupt("short cell"))?)?;
+        }
+        Ok(self.local_size(n_payload, n_hdr))
+    }
+
+    /// The on-page size of a cell with an `n_hdr`-byte header and
+    /// `n_payload` bytes of payload (`cellSizePtr*`).
+    #[inline]
+    fn local_size(&self, n_payload: usize, n_hdr: usize) -> usize {
+        if n_payload <= self.max_local {
+            (n_payload + n_hdr).max(4)
+        } else {
+            let min = self.min_local;
+            let mut n = min + (n_payload - min) % (self.usable - 4);
+            if n > self.max_local {
+                n = min;
+            }
+            n + n_hdr + 4
+        }
+    }
+
+    /// The size of the cell at page offset `pc`, checked to lie on the page.
+    fn cell_size_at(&self, pc: usize) -> Result<usize> {
+        let sz = self.cell_size(&self.data[pc..self.usable])?;
+        if pc + sz > self.usable {
+            return Err(corrupt("cell past page"));
+        }
+        Ok(sz)
+    }
+
+    /// `xParseCell` of the cell at the start of `c`.
+    fn parse_cell(&self, c: &[u8]) -> Result<CellInfo> {
+        if !self.leaf && self.int_key {
+            let (k, n) = varint::decode_i64(c.get(4..).ok_or_else(|| corrupt("short cell"))?)
+                .ok_or_else(|| corrupt("short varint"))?;
+            return Ok(CellInfo {
+                n_key: k,
+                n_payload: 0,
+                n_local: 0,
+                payload_off: 4 + n,
+                n_size: 4 + n,
+            });
+        }
+        let lead = self.child_ptr_size;
+        let (n_payload, n1) = varint32(c.get(lead..).ok_or_else(|| corrupt("short cell"))?)?;
+        let mut off = lead + n1;
+        let n_key = if self.int_key {
+            let (k, n2) = varint::decode_i64(c.get(off..).ok_or_else(|| corrupt("short cell"))?)
+                .ok_or_else(|| corrupt("short varint"))?;
+            off += n2;
+            k
+        } else {
+            n_payload as i64
+        };
+        let n_size = self.local_size(n_payload, off);
+        let n_local = if n_payload <= self.max_local {
+            n_payload
+        } else {
+            n_size - off - 4
+        };
+        Ok(CellInfo {
+            n_key,
+            n_payload,
+            n_local,
+            payload_off: off,
+            n_size,
+        })
+    }
+
+    /// `zeroPage`.
+    fn zero_page(&mut self, flags: u8, secure: bool) -> Result<()> {
+        let hdr = self.hdr;
+        let usable = self.usable;
+        if secure {
+            self.data[hdr..usable].fill(0);
+        }
+        self.data[hdr] = flags;
+        let first = hdr + if flags & PTF_LEAF == 0 { 12 } else { 8 };
+        self.data[hdr + 1..hdr + 5].fill(0);
+        self.data[hdr + 7] = 0;
+        put2(&mut self.data, hdr + 5, usable & 0xffff);
+        self.n_free = (usable - first) as i64;
+        self.decode_flags(flags)?;
+        self.cell_offset = first;
+        self.ovfl.clear();
+        self.n_cell = 0;
+        Ok(())
+    }
+
+    /// `defragmentPage`.
+    fn defragment(&mut self, n_max_frag: i32) -> Result<()> {
+        let hdr = self.hdr;
+        let usable = self.usable;
+        let cell_offset = self.cell_offset;
+        let n_cell = self.n_cell;
+        let first = cell_offset + 2 * n_cell;
+        let cbrk;
+        'fast: {
+            if (self.data[hdr + 7] as i32) <= n_max_frag {
+                let d = &mut self.data;
+                let i_free = get2(d, hdr + 1);
+                if i_free > usable - 4 {
+                    return Err(corrupt("freeblock past end"));
+                }
+                if i_free != 0 {
+                    let i_free2 = get2(d, i_free);
+                    if i_free2 > usable - 4 {
+                        return Err(corrupt("freeblock past end"));
+                    }
+                    if i_free2 == 0 || (d[i_free2] == 0 && d[i_free2 + 1] == 0) {
+                        let mut sz2 = 0;
+                        let mut sz = get2(d, i_free + 2);
+                        let top = get2(d, hdr + 5);
+                        if top >= i_free {
+                            return Err(corrupt("freeblock before content"));
+                        }
+                        if i_free2 != 0 {
+                            if i_free + sz > i_free2 {
+                                return Err(corrupt("freeblock overlap"));
+                            }
+                            sz2 = get2(d, i_free2 + 2);
+                            if i_free2 + sz2 > usable {
+                                return Err(corrupt("freeblock past end"));
+                            }
+                            d.copy_within(i_free + sz..i_free2, i_free + sz + sz2);
+                            sz += sz2;
+                        } else if i_free + sz > usable {
+                            return Err(corrupt("freeblock past end"));
+                        }
+                        let c = top + sz;
+                        if c + (i_free - top) > usable {
+                            return Err(corrupt("defragment overflow"));
+                        }
+                        d.copy_within(top..i_free, c);
+                        let mut a = cell_offset;
+                        while a < first {
+                            let pc = get2(d, a);
+                            if pc < i_free {
+                                put2(d, a, pc + sz);
+                            } else if pc < i_free2 {
+                                put2(d, a, pc + sz2);
+                            }
+                            a += 2;
+                        }
+                        cbrk = c;
+                        break 'fast;
+                    }
+                }
+            }
+            let mut c = usable;
+            let last = usable - 4;
+            let cell_start = get2(&self.data, hdr + 5);
+            if n_cell > 0 {
+                let temp = self.data[..usable].to_vec();
+                for i in 0..n_cell {
+                    let a = cell_offset + 2 * i;
+                    let pc = get2(&self.data, a);
+                    if pc > last {
+                        return Err(corrupt("cell offset out of range"));
+                    }
+                    let size = self.cell_size(&temp[pc..usable])?;
+                    if size > c {
+                        return Err(corrupt("defragment overflow"));
+                    }
+                    c -= size;
+                    if c < cell_start || pc + size > usable {
+                        return Err(corrupt("defragment overflow"));
+                    }
+                    put2(&mut self.data, a, c);
+                    self.data[c..c + size].copy_from_slice(&temp[pc..pc + size]);
+                }
+            }
+            self.data[hdr + 7] = 0;
+            cbrk = c;
+        }
+        let d = &mut self.data;
+        if cbrk < first || d[hdr + 7] as i64 + (cbrk - first) as i64 != self.n_free {
+            return Err(corrupt("free space mismatch"));
+        }
+        put2(d, hdr + 5, cbrk);
+        d[hdr + 1] = 0;
+        d[hdr + 2] = 0;
+        d[first..cbrk].fill(0);
+        Ok(())
+    }
+
+    /// `pageFindSlot`: `Ok(None)` when no freeblock fits.
+    fn find_slot(&mut self, n_byte: usize) -> Result<Option<usize>> {
+        let hdr = self.hdr;
+        let usable = self.usable;
+        let d = &mut self.data;
+        let mut i_addr = hdr + 1;
+        let mut pc = get2(d, i_addr);
+        if n_byte > usable {
+            return Ok(None);
+        }
+        let max_pc = usable - n_byte;
+        while pc <= max_pc {
+            if pc + 4 > usable {
+                return Err(corrupt("freeblock past end"));
+            }
+            let size = get2(d, pc + 2);
+            if size >= n_byte {
+                let x = size - n_byte;
+                if x < 4 {
+                    if d[hdr + 7] > 57 {
+                        return Ok(None);
+                    }
+                    d.copy_within(pc..pc + 2, i_addr);
+                    d[hdr + 7] += x as u8;
+                    return Ok(Some(pc));
+                } else if x + pc > max_pc {
+                    return Err(corrupt("freeblock past end"));
+                }
+                put2(d, pc + 2, x);
+                return Ok(Some(pc + x));
+            }
+            i_addr = pc;
+            pc = get2(d, pc);
+            if pc <= i_addr {
+                if pc != 0 {
+                    return Err(corrupt("freeblocks out of order"));
+                }
+                return Ok(None);
+            }
+        }
+        if pc + 4 > max_pc + n_byte {
+            return Err(corrupt("freeblock past end"));
+        }
+        Ok(None)
+    }
+
+    /// `allocateSpace`: room for `n_byte` bytes of cell content (the caller
+    /// has checked `n_free`).
+    fn allocate_space(&mut self, n_byte: usize) -> Result<usize> {
+        let hdr = self.hdr;
+        let usable = self.usable;
+        let gap = self.cell_offset + 2 * self.n_cell;
+        let mut top = get2(&self.data, hdr + 5);
+        if gap > top {
+            if top == 0 && usable == 65536 {
+                top = 65536;
+            } else {
+                return Err(corrupt("cell content start"));
+            }
+        } else if top > usable {
+            return Err(corrupt("cell content start"));
+        }
+        if (self.data[hdr + 2] != 0 || self.data[hdr + 1] != 0)
+            && gap + 2 <= top
+            && let Some(pc) = self.find_slot(n_byte)?
+        {
+            if pc <= gap {
+                return Err(corrupt("freeblock overlaps pointers"));
+            }
+            return Ok(pc);
+        }
+        if gap + 2 + n_byte > top {
+            let max_frag = (self.n_free - (2 + n_byte) as i64).min(4) as i32;
+            self.defragment(max_frag)?;
+            top = get2_nz(&self.data, hdr + 5);
+            if gap + 2 + n_byte > top {
+                return Err(corrupt("no room after defragment"));
+            }
+        }
+        top -= n_byte;
+        put2(&mut self.data, hdr + 5, top);
+        Ok(top)
+    }
+
+    /// `freeSpace`.
+    fn free_space(&mut self, mut i_start: usize, i_size0: usize, secure: bool) -> Result<()> {
+        let hdr = self.hdr;
+        let usable = self.usable;
+        let d = &mut self.data;
+        let mut i_size = i_size0;
+        let mut i_end = i_start + i_size;
+        let mut i_ptr = hdr + 1;
+        let mut i_free_blk;
+        if i_end > usable {
+            return Err(corrupt("freed cell past page"));
+        }
+        if d[i_ptr + 1] == 0 && d[i_ptr] == 0 {
+            i_free_blk = 0;
+        } else {
+            loop {
+                i_free_blk = get2(d, i_ptr);
+                if i_free_blk >= i_start {
+                    break;
+                }
+                if i_free_blk <= i_ptr {
+                    if i_free_blk == 0 {
+                        break;
+                    }
+                    return Err(corrupt("freeblocks out of order"));
+                }
+                i_ptr = i_free_blk;
+                if i_ptr + 4 > usable {
+                    return Err(corrupt("freeblock past end"));
+                }
+            }
+            if i_free_blk > usable - 4 {
+                return Err(corrupt("freeblock past end"));
+            }
+            let mut n_frag = 0usize;
+            if i_free_blk != 0 && i_end + 3 >= i_free_blk {
+                if i_end > i_free_blk {
+                    return Err(corrupt("freeblock overlap"));
+                }
+                n_frag = i_free_blk - i_end;
+                i_end = i_free_blk + get2(d, i_free_blk + 2);
+                if i_end > usable {
+                    return Err(corrupt("freeblock past end"));
+                }
+                i_size = i_end - i_start;
+                i_free_blk = get2(d, i_free_blk);
+            }
+            if i_ptr > hdr + 1 {
+                let i_ptr_end = i_ptr + get2(d, i_ptr + 2);
+                if i_ptr_end + 3 >= i_start {
+                    if i_ptr_end > i_start {
+                        return Err(corrupt("freeblock overlap"));
+                    }
+                    n_frag += i_start - i_ptr_end;
+                    i_size = i_end - i_ptr;
+                    i_start = i_ptr;
+                }
+            }
+            if n_frag > d[hdr + 7] as usize {
+                return Err(corrupt("fragment count"));
+            }
+            d[hdr + 7] -= n_frag as u8;
+        }
+        let x = get2(d, hdr + 5);
+        if secure {
+            d[i_start..i_start + i_size].fill(0);
+        }
+        if i_start <= x {
+            if i_start < x || i_ptr != hdr + 1 {
+                return Err(corrupt("freeblock before content"));
+            }
+            put2(d, hdr + 1, i_free_blk);
+            put2(d, hdr + 5, i_end);
+        } else {
+            put2(d, i_ptr, i_start);
+            put2(d, i_start, i_free_blk);
+            put2(d, i_start + 2, i_size.min(0xffff));
+        }
+        self.n_free += i_size0 as i64;
+        Ok(())
+    }
+
+    /// `dropCell`.
+    fn drop_cell(&mut self, idx: usize, sz: usize, secure: bool) -> Result<()> {
+        let ptr = self.cell_offset + 2 * idx;
+        let pc = get2(&self.data, ptr);
+        if pc + sz > self.usable {
+            return Err(corrupt("cell past page"));
+        }
+        self.free_space(pc, sz, secure)?;
+        self.n_cell -= 1;
+        let hdr = self.hdr;
+        if self.n_cell == 0 {
+            self.data[hdr + 1..hdr + 5].fill(0);
+            self.data[hdr + 7] = 0;
+            put2(&mut self.data, hdr + 5, self.usable & 0xffff);
+            self.n_free = (self.usable - self.hdr - self.child_ptr_size - 8) as i64;
+        } else {
+            let n = 2 * (self.n_cell - idx);
+            self.data.copy_within(ptr + 2..ptr + 2 + n, ptr);
+            put2(&mut self.data, hdr + 3, self.n_cell);
+            self.n_free += 2;
+        }
+        Ok(())
+    }
+
+    /// `insertCell` (`child` replaces the cell's first four bytes) and
+    /// `insertCellFast` (`child == None`).
+    fn insert_cell(&mut self, i: usize, cell: &[u8], child: Option<u32>) -> Result<()> {
+        let sz = cell.len();
+        let overflow = match child {
+            Some(_) => !self.ovfl.is_empty() || (sz + 2) as i64 > self.n_free,
+            None => (sz + 2) as i64 > self.n_free,
+        };
+        if overflow {
+            let mut c = cell.to_vec();
+            if let Some(ch) = child {
+                put4(&mut c, 0, ch);
+            }
+            self.ovfl.push((i, c));
+            return Ok(());
+        }
+        if i > self.n_cell {
+            return Err(corrupt("insert index past cells"));
+        }
+        let idx = self.allocate_space(sz)?;
+        self.n_free -= (2 + sz) as i64;
+        self.data[idx..idx + sz].copy_from_slice(cell);
+        if let Some(ch) = child {
+            put4(&mut self.data, idx, ch);
+        }
+        let ins = self.cell_offset + 2 * i;
+        if i < self.n_cell {
+            let end = self.cell_offset + 2 * self.n_cell;
+            self.data.copy_within(ins..end, ins + 2);
+        }
+        put2(&mut self.data, ins, idx);
+        self.n_cell += 1;
+        let h = self.hdr;
+        self.data[h + 4] = self.data[h + 4].wrapping_add(1);
+        if self.data[h + 4] == 0 {
+            self.data[h + 3] = self.data[h + 3].wrapping_add(1);
+        }
+        Ok(())
+    }
+}
+
+/// The pages modified by one b-tree operation, keyed by page number. Each
+/// page's buffer is taken out of the pager's overlay while it is here and
+/// handed back by [`Store::flush`].
+pub(crate) struct Store {
+    pages: Vec<MemPage>,
+    usable: usize,
+    secure: bool,
+}
+
+impl Store {
+    pub(crate) fn new(wp: &WritePager) -> Store {
+        Store {
+            pages: Vec::new(),
+            usable: wp.usable_size(),
+            secure: wp.secure_delete(),
+        }
+    }
+
+    fn find(&self, pgno: u32) -> Option<usize> {
+        self.pages.iter().position(|p| p.pgno == pgno)
+    }
+
+    /// The store index of page `pgno`, loading (and initializing) it first.
+    fn load(&mut self, wp: &mut WritePager, pgno: u32) -> Result<usize> {
+        if let Some(i) = self.find(pgno) {
+            return Ok(i);
+        }
+        if pgno < 1 || pgno > wp.page_count() {
+            return Err(corrupt("page number out of range"));
+        }
+        let data = core::mem::take(wp.page_mut(pgno)?);
+        let mut p = MemPage::new_raw(pgno, data, self.usable);
+        if let Err(e) = p.init() {
+            *wp.page_mut(pgno)? = p.data;
+            return Err(e);
+        }
+        self.pages.push(p);
+        Ok(self.pages.len() - 1)
+    }
+
+    /// A freshly allocated page, zeroed as a b-tree page of type `flags`.
+    fn new_page(&mut self, wp: &mut WritePager, pgno: u32, flags: u8) -> Result<usize> {
+        let i = self.new_raw(wp, pgno)?;
+        let secure = self.secure;
+        self.pages[i].zero_page(flags, secure)?;
+        Ok(i)
+    }
+
+    /// A freshly allocated page with its current (uninitialized) content.
+    fn new_raw(&mut self, wp: &mut WritePager, pgno: u32) -> Result<usize> {
+        if self.find(pgno).is_some() {
+            return Err(corrupt("allocated page in use"));
+        }
+        let data = core::mem::take(wp.page_mut(pgno)?);
+        self.pages.push(MemPage::new_raw(pgno, data, self.usable));
+        Ok(self.pages.len() - 1)
+    }
+
+    /// `freePage`: hand page `pgno` back to the pager and onto the freelist.
+    fn free(&mut self, wp: &mut WritePager, pgno: u32) -> Result<()> {
+        if let Some(i) = self.find(pgno) {
+            let p = self.pages.swap_remove(i);
+            *wp.page_mut(p.pgno)? = p.data;
+        }
+        wp.free_page(pgno)
+    }
+
+    /// Return every page to the pager.
+    pub(crate) fn flush(&mut self, wp: &mut WritePager) -> Result<()> {
+        let mut first = Ok(());
+        for p in self.pages.drain(..) {
+            match wp.page_mut(p.pgno) {
+                Ok(d) => *d = p.data,
+                Err(e) => {
+                    if first.is_ok() {
+                        first = Err(e);
+                    }
+                }
+            }
+        }
+        first
+    }
+}
+
+/// `fillInCell`: build the cell for `payload` (and `rowid`, on a table
+/// b-tree) in the format of `fmt`'s page, writing any overflow pages.
+pub(crate) fn fill_in_cell(
+    wp: &mut WritePager,
+    fmt: &CellFmt,
+    rowid: Option<i64>,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    out.clear();
+    out.resize(fmt.child_ptr_size, 0);
+    let mut vb = [0u8; varint::MAX_LEN];
+    let n_payload = payload.len();
+    let n = varint::encode(n_payload as u64, &mut vb);
+    out.extend_from_slice(&vb[..n]);
+    if fmt.int_key {
+        let n = varint::encode_i64(rowid.unwrap_or(0), &mut vb);
+        out.extend_from_slice(&vb[..n]);
+    }
+    let n_header = out.len();
+    if n_payload <= fmt.max_local {
+        out.extend_from_slice(payload);
+        if out.len() < 4 {
+            out.resize(4, 0);
+        }
+        return Ok(());
+    }
+    let mn = fmt.min_local;
+    let mut local = mn + (n_payload - mn) % (fmt.usable - 4);
+    if local > fmt.max_local {
+        local = mn;
+    }
+    out.extend_from_slice(&payload[..local]);
+    out.extend_from_slice(&[0u8; 4]);
+    let mut rest = &payload[local..];
+    // Where the next overflow page number goes: the cell, or a page.
+    let mut prior: Option<u32> = None;
+    let mut pgno_ovfl = 0u32;
+    let auto_vacuum = wp.auto_vacuum() != crate::pager::AutoVacuum::None;
+    let cap = fmt.usable - 4;
+    while !rest.is_empty() {
+        let mut nearby = pgno_ovfl;
+        if auto_vacuum {
+            loop {
+                nearby += 1;
+                if !crate::btree::ptrmap::is_ptrmap_page(fmt.usable as u32, nearby)
+                    && nearby != pending_byte_page(wp)
+                {
+                    break;
+                }
+            }
+        }
+        let pg = wp.allocate_page_near(nearby)?;
+        match prior {
+            None => put4(out, n_header + local, pg),
+            Some(p) => put4(wp.page_mut(p)?, 0, pg),
+        }
+        let take = rest.len().min(cap);
+        let d = wp.page_mut(pg)?;
+        put4(d, 0, 0);
+        d[4..4 + take].copy_from_slice(&rest[..take]);
+        rest = &rest[take..];
+        prior = Some(pg);
+        pgno_ovfl = pg;
+    }
+    Ok(())
+}
+
+/// `PENDING_BYTE_PAGE`.
+fn pending_byte_page(wp: &WritePager) -> u32 {
+    let page_size = wp.usable_size() + wp.header().reserved_space as usize;
+    (0x4000_0000u64 / page_size as u64) as u32 + 1
+}
+
+/// `clearCellOverflow`: free the overflow chain of a cell.
+fn clear_cell_overflow(
+    wp: &mut WritePager,
+    info: &CellInfo,
+    cell: &[u8],
+    usable: usize,
+) -> Result<()> {
+    if info.n_local == info.n_payload {
+        return Ok(());
+    }
+    if info.n_size < 4 || info.n_size > cell.len() {
+        return Err(corrupt("cell past page"));
+    }
+    let mut ovfl = get4(cell, info.n_size - 4);
+    let page_cap = usable - 4;
+    let mut n_ovfl = (info.n_payload - info.n_local).div_ceil(page_cap);
+    while n_ovfl > 0 {
+        n_ovfl -= 1;
+        if ovfl < 2 || ovfl > wp.page_count() {
+            return Err(corrupt("overflow page out of range"));
+        }
+        let next = if n_ovfl > 0 {
+            wp.with_page(ovfl, |d| d.get(..4).map(|b| get4(b, 0)))?
+                .ok_or_else(|| corrupt("short overflow page"))?
+        } else {
+            0
+        };
+        wp.free_page(ovfl)?;
+        ovfl = next;
+    }
+    Ok(())
+}
+
+/// A cell of a [`CellArray`]: the buffer it lives in and its offset there.
+#[derive(Clone, Copy)]
+struct CellRef {
+    src: u8,
+    off: u32,
+}
+
+/// The buffer index of [`CellArray::aux`].
+const AUX: u8 = 255;
+
+/// `CellArray`: the cells being balanced. Page cells are read from snapshots
+/// of the sibling pages taken before any page is modified; divider and
+/// overflow cells live in `aux`.
+struct CellArray {
+    snaps: Vec<Vec<u8>>,
+    aux: Vec<u8>,
+    cells: Vec<CellRef>,
+    sz: Vec<usize>,
+}
+
+impl CellArray {
+    #[inline]
+    fn cell(&self, i: usize) -> &[u8] {
+        let c = self.cells[i];
+        let buf = if c.src == AUX {
+            &self.aux
+        } else {
+            &self.snaps[c.src as usize]
+        };
+        &buf[c.off as usize..c.off as usize + self.sz[i]]
+    }
+}
+
+/// `pageFreeArray`: free the cells `[i_first, i_first + n)` that live on
+/// page `pg` (whose original content is snapshot `own`). Returns how many.
+fn page_free_array(
+    pg: &mut MemPage,
+    own: Option<u8>,
+    i_first: usize,
+    n: usize,
+    b: &CellArray,
+    secure: bool,
+) -> usize {
+    let Some(own) = own else {
+        return 0;
+    };
+    let usable = pg.usable;
+    let start = pg.hdr + 8 + pg.child_ptr_size;
+    let mut n_ret = 0;
+    let mut a_ofst = [0usize; 10];
+    let mut a_after = [0usize; 10];
+    let mut n_free = 0usize;
+    for i in i_first..i_first + n {
+        let c = b.cells[i];
+        let off = c.off as usize;
+        if c.src == own && off >= start && off < usable {
+            let sz = b.sz[i];
+            let i_ofst = off & 0xffff;
+            let i_after = i_ofst + sz;
+            let mut j = 0;
+            while j < n_free {
+                if a_ofst[j] == i_after {
+                    a_ofst[j] = i_ofst;
+                    break;
+                } else if a_after[j] == i_ofst {
+                    a_after[j] = i_after;
+                    break;
+                }
+                j += 1;
+            }
+            if j >= n_free {
+                if n_free >= a_ofst.len() {
+                    for j in 0..n_free {
+                        let _ = pg.free_space(a_ofst[j], a_after[j] - a_ofst[j], secure);
+                    }
+                    n_free = 0;
+                }
+                a_ofst[n_free] = i_ofst;
+                a_after[n_free] = i_after;
+                if i_after > usable {
+                    return 0;
+                }
+                n_free += 1;
+            }
+            n_ret += 1;
+        }
+    }
+    for j in 0..n_free {
+        let _ = pg.free_space(a_ofst[j], a_after[j] - a_ofst[j], secure);
+    }
+    n_ret
+}
+
+/// `pageInsertArray`: add cells `[i_first, i_first + n)` to `pg`, writing
+/// their pointers from `cellptr`. Returns `false` when they do not fit.
+fn page_insert_array(
+    pg: &mut MemPage,
+    p_begin: usize,
+    p_data: &mut usize,
+    mut cellptr: usize,
+    i_first: usize,
+    n: isize,
+    b: &CellArray,
+) -> bool {
+    if n <= 0 {
+        return true;
+    }
+    for i in i_first..i_first + n as usize {
+        let sz = b.sz[i];
+        let slot = if pg.data[1] == 0 && pg.data[2] == 0 {
+            None
+        } else {
+            pg.find_slot(sz).unwrap_or(None)
+        };
+        let slot = match slot {
+            Some(s) => s,
+            None => {
+                if (*p_data as isize - p_begin as isize) < sz as isize {
+                    return false;
+                }
+                *p_data -= sz;
+                *p_data
+            }
+        };
+        if cellptr + 2 > pg.usable || slot + sz > pg.usable {
+            return false;
+        }
+        pg.data[slot..slot + sz].copy_from_slice(b.cell(i));
+        put2(&mut pg.data, cellptr, slot);
+        cellptr += 2;
+    }
+    true
+}
+
+/// `rebuildPage`: replace the content of `pg` with cells
+/// `[i_first, i_first + n_cell)`.
+fn rebuild_page(
+    pg: &mut MemPage,
+    b: &CellArray,
+    i_first: usize,
+    n_cell: usize,
+    secure: bool,
+) -> Result<()> {
+    let hdr = pg.hdr;
+    let mut p_data = pg.usable;
+    let mut cellptr = pg.cell_offset;
+    for i in i_first..i_first + n_cell {
+        let sz = b.sz[i];
+        if sz > p_data {
+            return Err(corrupt("rebuild overflow"));
+        }
+        p_data -= sz;
+        put2(&mut pg.data, cellptr, p_data);
+        cellptr += 2;
+        if p_data < cellptr {
+            return Err(corrupt("rebuild overflow"));
+        }
+        pg.data[p_data..p_data + sz].copy_from_slice(b.cell(i));
+    }
+    pg.n_cell = n_cell;
+    pg.ovfl.clear();
+    put2(&mut pg.data, hdr + 1, 0);
+    put2(&mut pg.data, hdr + 3, n_cell);
+    put2(&mut pg.data, hdr + 5, p_data);
+    pg.data[hdr + 7] = 0;
+    if secure {
+        pg.data[cellptr..p_data].fill(0);
+    }
+    Ok(())
+}
+
+/// `editPage`: make `pg`, which holds cells `[i_old, …)` of `b` (its
+/// original content is snapshot `own`), hold the `n_new` cells starting at
+/// `i_new` instead.
+fn edit_page(
+    pg: &mut MemPage,
+    own: Option<u8>,
+    i_old: usize,
+    i_new: usize,
+    n_new: usize,
+    b: &CellArray,
+    secure: bool,
+) -> Result<()> {
+    let hdr = pg.hdr;
+    let p_begin = pg.cell_offset + n_new * 2;
+    let mut n_cell = pg.n_cell as isize;
+    let i_old_end = i_old + pg.n_cell + pg.ovfl.len();
+    let i_new_end = i_new + n_new;
+    let ok = 'edit: {
+        if i_old < i_new {
+            let n_shift = page_free_array(pg, own, i_old, i_new - i_old, b, secure) as isize;
+            if n_shift > n_cell {
+                return Err(corrupt("edit page shift"));
+            }
+            n_cell -= n_shift;
+            let co = pg.cell_offset;
+            let from = co + 2 * n_shift as usize;
+            pg.data.copy_within(from..from + 2 * n_cell as usize, co);
+        }
+        if i_new_end < i_old_end {
+            let n_tail = page_free_array(pg, own, i_new_end, i_old_end - i_new_end, b, secure);
+            n_cell -= n_tail as isize;
+        }
+        if n_cell < 0 {
+            break 'edit false;
+        }
+        let mut p_data = get2_nz(&pg.data, hdr + 5);
+        if p_data < p_begin || p_data > pg.data.len() {
+            break 'edit false;
+        }
+        if i_new < i_old {
+            let n_add = n_new.min(i_old - i_new);
+            let co = pg.cell_offset;
+            let len = 2 * n_cell as usize;
+            if co + 2 * n_add + len > pg.usable {
+                break 'edit false;
+            }
+            pg.data.copy_within(co..co + len, co + 2 * n_add);
+            if !page_insert_array(pg, p_begin, &mut p_data, co, i_new, n_add as isize, b) {
+                break 'edit false;
+            }
+            n_cell += n_add as isize;
+        }
+        let ovfl_idx: Vec<usize> = pg.ovfl.iter().map(|(i, _)| *i).collect();
+        for ai in ovfl_idx {
+            let i_cell = (i_old + ai) as isize - i_new as isize;
+            if i_cell >= 0 && i_cell < n_new as isize {
+                let ptr = pg.cell_offset + 2 * i_cell as usize;
+                if n_cell > i_cell {
+                    let len = 2 * (n_cell - i_cell) as usize;
+                    if ptr + 2 + len > pg.usable {
+                        break 'edit false;
+                    }
+                    pg.data.copy_within(ptr..ptr + len, ptr + 2);
+                }
+                n_cell += 1;
+                if !page_insert_array(pg, p_begin, &mut p_data, ptr, i_cell as usize + i_new, 1, b)
+                {
+                    break 'edit false;
+                }
+            }
+        }
+        let ptr = pg.cell_offset + 2 * n_cell as usize;
+        if !page_insert_array(
+            pg,
+            p_begin,
+            &mut p_data,
+            ptr,
+            i_new + n_cell as usize,
+            n_new as isize - n_cell,
+            b,
+        ) {
+            break 'edit false;
+        }
+        pg.n_cell = n_new;
+        pg.ovfl.clear();
+        put2(&mut pg.data, hdr + 3, n_new);
+        put2(&mut pg.data, hdr + 5, p_data & 0xffff);
+        true
+    };
+    if ok {
+        return Ok(());
+    }
+    if n_new < 1 {
+        return Err(corrupt("edit page"));
+    }
+    rebuild_page(pg, b, i_new, n_new, secure)
+}
+
+/// `copyNodeContent`: copy the b-tree node on store page `from` to `to`.
+fn copy_node_content(st: &mut Store, from: usize, to: usize) -> Result<()> {
+    let usable = st.usable;
+    let (src, from_hdr, len) = {
+        let f = &st.pages[from];
+        (f.data.clone(), f.hdr, f.cell_offset + 2 * f.n_cell)
+    };
+    let t = &mut st.pages[to];
+    let to_hdr = if t.pgno == 1 { 100 } else { 0 };
+    let i_data = get2_nz(&src, from_hdr + 5);
+    if i_data > usable || from_hdr + len > src.len() || to_hdr + len > t.data.len() {
+        return Err(corrupt("copy node"));
+    }
+    t.data[i_data..usable].copy_from_slice(&src[i_data..usable]);
+    t.data[to_hdr..to_hdr + len].copy_from_slice(&src[from_hdr..from_hdr + len]);
+    t.hdr = to_hdr;
+    t.init()
+}
+
+/// `balance_deeper`: move the overfull root's content into a new child,
+/// returning the child's page number.
+fn balance_deeper(st: &mut Store, wp: &mut WritePager, root: usize) -> Result<u32> {
+    let root_pgno = st.pages[root].pgno;
+    let child_pgno = wp.allocate_page_near(root_pgno)?;
+    let child = st.new_raw(wp, child_pgno)?;
+    copy_node_content(st, root, child)?;
+    let ovfl = core::mem::take(&mut st.pages[root].ovfl);
+    st.pages[child].ovfl = ovfl;
+    let flags = st.pages[child].data[0] & !PTF_LEAF;
+    let secure = st.secure;
+    let r = &mut st.pages[root];
+    r.zero_page(flags, secure)?;
+    let h = r.hdr;
+    put4(&mut r.data, h + 8, child_pgno);
+    Ok(child_pgno)
+}
+
+/// `balance_quick`: an overflow cell appended past the end of the right-most
+/// leaf of a table b-tree goes onto a brand-new right sibling.
+fn balance_quick(st: &mut Store, wp: &mut WritePager, parent: usize, page: usize) -> Result<()> {
+    if st.pages[page].n_cell == 0 {
+        return Err(corrupt("balance_quick on empty page"));
+    }
+    let pgno_new = wp.allocate_page_near(0)?;
+    let new = st.new_page(wp, pgno_new, PTF_INTKEY | PTF_LEAFDATA | PTF_LEAF)?;
+    let cell = st.pages[page].ovfl[0].1.clone();
+    let sz = st.pages[page].cell_size(&cell)?;
+    let b = CellArray {
+        snaps: Vec::new(),
+        aux: cell,
+        cells: vec![CellRef { src: AUX, off: 0 }],
+        sz: vec![sz],
+    };
+    let secure = st.secure;
+    let usable = st.usable;
+    {
+        let pn = &mut st.pages[new];
+        rebuild_page(pn, &b, 0, 1, secure)?;
+        pn.n_free = (usable - pn.cell_offset - 2 - sz) as i64;
+    }
+    // The divider: the old leaf's page number and its largest rowid.
+    let mut space = [0u8; 13];
+    let (div_len, page_pgno) = {
+        let p = &st.pages[page];
+        let pc = p.find_cell(p.n_cell - 1)?;
+        let c = &p.data[pc..p.usable];
+        let skip = varint_len(c)?;
+        let klen = varint_len(c.get(skip..).ok_or_else(|| corrupt("short cell"))?)?;
+        space[4..4 + klen].copy_from_slice(&c[skip..skip + klen]);
+        (4 + klen, p.pgno)
+    };
+    st.pages[page].ovfl.clear();
+    let pp = &mut st.pages[parent];
+    let n = pp.n_cell;
+    pp.insert_cell(n, &space[..div_len], Some(page_pgno))?;
+    let h = pp.hdr;
+    put4(&mut pp.data, h + 8, pgno_new);
+    Ok(())
+}
+
+/// `balance_nonroot`: redistribute the cells of child `i_parent_idx` of the
+/// store page `parent` and up to two siblings.
+fn balance_nonroot(
+    st: &mut Store,
+    wp: &mut WritePager,
+    parent: usize,
+    i_parent_idx: usize,
+    is_root: bool,
+    bulk: bool,
+    path: &[u32],
+) -> Result<()> {
+    let usable = st.usable;
+    let secure = st.secure;
+    let b_bulk = usize::from(bulk);
+    let (n_old, nx_div, p_right) = {
+        let pp = &st.pages[parent];
+        let mut i = pp.ovfl.len() + pp.n_cell;
+        let nx_div;
+        if i < 2 {
+            nx_div = 0;
+        } else {
+            nx_div = if i_parent_idx == 0 {
+                0
+            } else if i_parent_idx == i {
+                i - 2 + b_bulk
+            } else {
+                i_parent_idx - 1
+            };
+            i = 2 - b_bulk;
+        }
+        let ci = (i + nx_div)
+            .checked_sub(pp.ovfl.len())
+            .ok_or_else(|| corrupt("balance window"))?;
+        let p_right = if ci == pp.n_cell {
+            pp.hdr + 8
+        } else {
+            pp.find_cell(ci)?
+        };
+        (i + 1, nx_div, p_right)
+    };
+    let mut pgno = get4(&st.pages[parent].data, p_right);
+    let parent_pgno = st.pages[parent].pgno;
+
+    // Load the siblings right to left, dropping the dividers between them.
+    let mut ap_old_pgno = [0u32; NB];
+    let mut div: [Vec<u8>; NB - 1] = [Vec::new(), Vec::new()];
+    let mut i = n_old - 1;
+    loop {
+        if pgno == parent_pgno
+            || ap_old_pgno[i + 1..n_old].contains(&pgno)
+            || (path.contains(&pgno) && i + nx_div != i_parent_idx)
+        {
+            return Err(corrupt("page referenced twice"));
+        }
+        st.load(wp, pgno)?;
+        ap_old_pgno[i] = pgno;
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+        let pp = &mut st.pages[parent];
+        if !pp.ovfl.is_empty() && i + nx_div == pp.ovfl[0].0 {
+            let cell = pp.ovfl.remove(0).1;
+            pgno = get4(&cell, 0);
+            let sz = pp.cell_size(&cell)?;
+            div[i] = cell[..sz.min(cell.len())].to_vec();
+            pp.ovfl.clear();
+        } else {
+            let ci = i + nx_div - pp.ovfl.len();
+            let pc = pp.find_cell(ci)?;
+            pgno = get4(&pp.data, pc);
+            let sz = pp.cell_size_at(pc)?;
+            div[i] = pp.data[pc..pc + sz].to_vec();
+            pp.drop_cell(ci, sz, secure)?;
+        }
+    }
+    let ap_old: Vec<usize> = ap_old_pgno[..n_old]
+        .iter()
+        .map(|&p| st.find(p).ok_or_else(|| corrupt("sibling lost")))
+        .collect::<Result<_>>()?;
+
+    // Gather every cell (and, for an index b-tree, every divider).
+    let (leaf_correction, leaf_data, page_flags) = {
+        let p0 = &st.pages[ap_old[0]];
+        (if p0.leaf { 4 } else { 0 }, p0.int_key_leaf, p0.data[0])
+    };
+    let mut b = CellArray {
+        snaps: Vec::with_capacity(n_old),
+        aux: Vec::new(),
+        cells: Vec::new(),
+        sz: Vec::new(),
+    };
+    let mut cnt_old = [0usize; NB + 2];
+    for (i, &ix) in ap_old.iter().enumerate() {
+        let p = &st.pages[ix];
+        if p.data[0] != page_flags {
+            return Err(corrupt("sibling page type"));
+        }
+        let snap = p.data.clone();
+        let push_page_cell = |b: &mut CellArray, j: usize| -> Result<()> {
+            let pc = get2(&snap, p.cell_offset + 2 * j) & (snap.len() - 1);
+            if pc + 4 > usable || pc < p.cell_offset {
+                return Err(corrupt("cell offset out of range"));
+            }
+            let sz = p.cell_size(&snap[pc..usable])?;
+            if pc + sz > usable {
+                return Err(corrupt("cell past page"));
+            }
+            b.cells.push(CellRef {
+                src: i as u8,
+                off: pc as u32,
+            });
+            b.sz.push(sz);
+            Ok(())
+        };
+        let mut limit = p.n_cell;
+        if !p.ovfl.is_empty() {
+            if limit < p.ovfl[0].0 {
+                return Err(corrupt("overflow cell index"));
+            }
+            limit = p.ovfl[0].0;
+            for j in 0..limit {
+                push_page_cell(&mut b, j)?;
+            }
+            for (_, c) in &p.ovfl {
+                let sz = p.cell_size(c)?;
+                let off = b.aux.len();
+                b.aux.extend_from_slice(&c[..sz.min(c.len())]);
+                b.aux.resize(off + sz, 0);
+                b.cells.push(CellRef {
+                    src: AUX,
+                    off: off as u32,
+                });
+                b.sz.push(sz);
+            }
+        } else {
+            limit = 0;
+        }
+        for j in limit..p.n_cell {
+            push_page_cell(&mut b, j)?;
+        }
+        cnt_old[i] = b.cells.len();
+        if i < n_old - 1 && !leaf_data {
+            let d = &div[i];
+            let off = b.aux.len();
+            b.aux.extend_from_slice(d);
+            if !p.leaf {
+                b.aux[off..off + 4].copy_from_slice(&snap[8..12]);
+            }
+            let mut sz = d.len() - leaf_correction;
+            while sz < 4 {
+                b.aux.push(0);
+                sz += 1;
+            }
+            b.cells.push(CellRef {
+                src: AUX,
+                off: (off + leaf_correction) as u32,
+            });
+            b.sz.push(sz);
+        }
+        b.snaps.push(snap);
+    }
+    let n_cell = b.cells.len();
+
+    // Work out how many pages the cells need and where each page ends.
+    let usable_space = usable as i64 - 12 + leaf_correction as i64;
+    let mut sz_new = [0i64; NB + 3];
+    let mut cnt_new = [0usize; NB + 3];
+    for (i, &ix) in ap_old.iter().enumerate() {
+        let p = &st.pages[ix];
+        sz_new[i] = usable_space - p.n_free;
+        for (_, c) in &p.ovfl {
+            sz_new[i] += 2 + p.cell_size(c)? as i64;
+        }
+        cnt_new[i] = cnt_old[i];
+    }
+    let szc = |j: usize| -> Result<i64> {
+        b.sz.get(j)
+            .map(|&s| s as i64)
+            .ok_or_else(|| corrupt("cell index"))
+    };
+    let mut k = n_old;
+    let mut i = 0;
+    while i < k {
+        while sz_new[i] > usable_space {
+            if i + 1 >= k {
+                k = i + 2;
+                if k > NB + 2 {
+                    return Err(corrupt("balance overflow"));
+                }
+                sz_new[k - 1] = 0;
+                cnt_new[k - 1] = n_cell;
+            }
+            if cnt_new[i] == 0 {
+                return Err(corrupt("balance underflow"));
+            }
+            let mut sz = 2 + szc(cnt_new[i] - 1)?;
+            sz_new[i] -= sz;
+            if !leaf_data {
+                sz = if cnt_new[i] < n_cell {
+                    2 + szc(cnt_new[i])?
+                } else {
+                    0
+                };
+            }
+            sz_new[i + 1] += sz;
+            cnt_new[i] -= 1;
+        }
+        while cnt_new[i] < n_cell {
+            let mut sz = 2 + szc(cnt_new[i])?;
+            if sz_new[i] + sz > usable_space {
+                break;
+            }
+            sz_new[i] += sz;
+            cnt_new[i] += 1;
+            if !leaf_data {
+                sz = if cnt_new[i] < n_cell {
+                    2 + szc(cnt_new[i])?
+                } else {
+                    0
+                };
+            }
+            sz_new[i + 1] -= sz;
+        }
+        if cnt_new[i] >= n_cell {
+            k = i + 1;
+        } else if cnt_new[i] <= if i > 0 { cnt_new[i - 1] } else { 0 } {
+            return Err(corrupt("balance distribution"));
+        }
+        i += 1;
+    }
+    // Shift cells right so the right-most siblings are not left near empty.
+    let mut i = k - 1;
+    while i > 0 {
+        let mut sz_right = sz_new[i];
+        let mut sz_left = sz_new[i - 1];
+        let mut r = cnt_new[i - 1] as isize - 1;
+        let mut d = r + 1 - isize::from(leaf_data);
+        loop {
+            if r < 0 || d < 0 {
+                break;
+            }
+            let sz_r = szc(r as usize)?;
+            let sz_d = szc(d as usize)?;
+            if sz_right != 0
+                && (bulk || sz_right + sz_d + 2 > sz_left - (sz_r + if i == k - 1 { 0 } else { 2 }))
+            {
+                break;
+            }
+            sz_right += sz_d + 2;
+            sz_left -= sz_r + 2;
+            cnt_new[i - 1] = r as usize;
+            r -= 1;
+            d -= 1;
+            if r < 0 {
+                break;
+            }
+        }
+        sz_new[i] = sz_right;
+        sz_new[i - 1] = sz_left;
+        if cnt_new[i - 1] <= if i > 1 { cnt_new[i - 2] } else { 0 } {
+            return Err(corrupt("balance distribution"));
+        }
+        i -= 1;
+    }
+
+    // Allocate the new pages, reusing the old ones first.
+    let mut ap_new: Vec<usize> = Vec::with_capacity(k);
+    for i in 0..k {
+        if i < n_old {
+            ap_new.push(ap_old[i]);
+        } else {
+            let nearby = if bulk { 1 } else { pgno };
+            pgno = wp.allocate_page_near(nearby)?;
+            ap_new.push(st.new_page(wp, pgno, page_flags)?);
+            cnt_old[i] = n_cell;
+        }
+    }
+    let n_new = k;
+    // Give the new pages ascending page numbers.
+    for i in 0..n_new.saturating_sub(1) {
+        let mut ib = i;
+        for j in i + 1..n_new {
+            if st.pages[ap_new[j]].pgno < st.pages[ap_new[ib]].pgno {
+                ib = j;
+            }
+        }
+        if ib != i {
+            let a = st.pages[ap_new[i]].pgno;
+            let bb = st.pages[ap_new[ib]].pgno;
+            st.pages[ap_new[i]].pgno = bb;
+            st.pages[ap_new[ib]].pgno = a;
+        }
+    }
+    if ap_new.iter().any(|&ix| st.pages[ix].pgno == 1) {
+        return Err(corrupt("page 1 as a sibling"));
+    }
+    let last_pgno = st.pages[ap_new[n_new - 1]].pgno;
+    put4(&mut st.pages[parent].data, p_right, last_pgno);
+    if page_flags & PTF_LEAF == 0 && n_old != n_new {
+        let rp: [u8; 4] = b.snaps[n_old - 1][8..12].try_into().expect("4 bytes");
+        st.pages[ap_new[n_new - 1]].data[8..12].copy_from_slice(&rp);
+    }
+
+    // Insert the new dividers into the parent.
+    let mut cell: Vec<u8> = Vec::with_capacity(64);
+    for i in 0..n_new - 1 {
+        let j = cnt_new[i];
+        let new_ix = ap_new[i];
+        let new_pgno = st.pages[new_ix].pgno;
+        cell.clear();
+        if !st.pages[new_ix].leaf {
+            let c = b.cell(j);
+            st.pages[new_ix].data[8..12].copy_from_slice(&c[..4]);
+            cell.extend_from_slice(c);
+        } else if leaf_data {
+            let info = st.pages[new_ix].parse_cell(b.cell(j - 1))?;
+            let mut vb = [0u8; varint::MAX_LEN];
+            let n = varint::encode_i64(info.n_key, &mut vb);
+            cell.extend_from_slice(&[0u8; 4]);
+            cell.extend_from_slice(&vb[..n]);
+        } else {
+            let c = b.cell(j);
+            cell.extend_from_slice(&[0u8; 4]);
+            if b.sz[j] == 4 {
+                // A 4-byte leaf cell may really be shorter: re-measure it in
+                // the interior format.
+                let src = {
+                    let r = b.cells[j];
+                    let buf = if r.src == AUX {
+                        &b.aux
+                    } else {
+                        &b.snaps[r.src as usize]
+                    };
+                    &buf[r.off as usize..]
+                };
+                let (n_payload, n1) = varint32(src)?;
+                let real = st.pages[parent].local_size(n_payload, 4 + n1) - 4;
+                cell.extend_from_slice(&src[..real.min(src.len())]);
+            } else {
+                cell.extend_from_slice(c);
+            }
+        }
+        st.pages[parent].insert_cell(nx_div + i, &cell, Some(new_pgno))?;
+    }
+
+    // Update the sibling pages, in an order that never overwrites a cell
+    // another page still has to copy (see the C code; the snapshots make
+    // the order irrelevant here, but it is kept for page layout parity).
+    let mut ab_done = [false; NB + 2];
+    let nn = n_new as isize;
+    for ii in (1 - nn)..nn {
+        let ipg = ii.unsigned_abs();
+        if ab_done[ipg] {
+            continue;
+        }
+        if ii >= 0 || cnt_old[ipg - 1] >= cnt_new[ipg - 1] {
+            let (i_new, i_old, n_new_cell) = if ipg == 0 {
+                (0, 0, cnt_new[0])
+            } else {
+                let i_old = if ipg < n_old {
+                    cnt_old[ipg - 1] + usize::from(!leaf_data)
+                } else {
+                    n_cell
+                };
+                let i_new = cnt_new[ipg - 1] + usize::from(!leaf_data);
+                (
+                    i_new,
+                    i_old,
+                    cnt_new[ipg]
+                        .checked_sub(i_new)
+                        .ok_or_else(|| corrupt("balance distribution"))?,
+                )
+            };
+            let own = (ipg < n_old).then_some(ipg as u8);
+            edit_page(
+                &mut st.pages[ap_new[ipg]],
+                own,
+                i_old,
+                i_new,
+                n_new_cell,
+                &b,
+                secure,
+            )?;
+            ab_done[ipg] = true;
+            st.pages[ap_new[ipg]].n_free = usable_space - sz_new[ipg];
+        }
+    }
+
+    let mut to_free: Vec<u32> = Vec::new();
+    if is_root
+        && st.pages[parent].n_cell == 0
+        && st.pages[parent].ovfl.is_empty()
+        && st.pages[parent].hdr as i64 <= st.pages[ap_new[0]].n_free
+    {
+        // balance-shallower: the root's only child moves into the root.
+        st.pages[ap_new[0]].defragment(-1)?;
+        copy_node_content(st, ap_new[0], parent)?;
+        to_free.push(st.pages[ap_new[0]].pgno);
+    }
+    for &ix in &ap_old[n_new.min(n_old)..] {
+        to_free.push(st.pages[ix].pgno);
+    }
+    for pg in to_free {
+        st.free(wp, pg)?;
+    }
+    Ok(())
+}
+
+/// `balance()`: rebalance from the page at the end of `path` upward until a
+/// page needs no work. `path` is the cursor's page stack (`apPage[]` with
+/// `aiIdx[]`); it is popped as the balance climbs.
+fn balance(
+    st: &mut Store,
+    wp: &mut WritePager,
+    path: &mut Vec<(u32, usize)>,
+    bulk: bool,
+) -> Result<()> {
+    let usable = st.usable as i64;
+    loop {
+        let ipage = path.len() - 1;
+        let pix = st.load(wp, path[ipage].0)?;
+        {
+            let p = &st.pages[pix];
+            if p.ovfl.is_empty() && p.n_free * 3 <= usable * 2 {
+                break;
+            }
+        }
+        if ipage == 0 {
+            if !st.pages[pix].ovfl.is_empty() {
+                let child = balance_deeper(st, wp, pix)?;
+                path[0].1 = 0;
+                path.push((child, 0));
+                continue;
+            }
+            break;
+        }
+        let pgnos: Vec<u32> = path.iter().map(|e| e.0).collect();
+        if pgnos[..ipage].contains(&path[ipage].0) {
+            return Err(corrupt("page is its own ancestor"));
+        }
+        let (ppg, iidx) = path[ipage - 1];
+        let parent = st.load(wp, ppg)?;
+        let pix = st.find(path[ipage].0).ok_or_else(|| corrupt("page lost"))?;
+        let quick = {
+            let p = &st.pages[pix];
+            let pp = &st.pages[parent];
+            p.int_key_leaf
+                && p.ovfl.len() == 1
+                && p.ovfl[0].0 == p.n_cell
+                && pp.pgno != 1
+                && pp.n_cell == iidx
+        };
+        if quick {
+            balance_quick(st, wp, parent, pix)?;
+        } else {
+            balance_nonroot(st, wp, parent, iidx, ipage == 1, bulk, &pgnos[..ipage])?;
+        }
+        if let Some(ix) = st.find(path[ipage].0) {
+            st.pages[ix].ovfl.clear();
+        }
+        path.pop();
+    }
+    Ok(())
+}
+
+/// Where a write lands: the cursor's page stack, root first, each page with
+/// its cell index (`apPage[]` / `aiIdx[]`, the last entry being the page
+/// written).
+pub(crate) type Path = Vec<(u32, usize)>;
+
+/// `sqlite3BtreeInsert` once the cursor is positioned: put the entry
+/// (`rowid` + `payload` on a table b-tree, the key `payload` on an index
+/// b-tree) at the end of `path`, replacing the cell there when `exists`.
+/// `overwrite` is SQLite's `BTCF_ValidNKey` shortcut: a replaced row whose
+/// payload has the same size is overwritten in place, overflow pages
+/// included. Returns `true` when the tree was rebalanced (the cursor
+/// position is lost).
+pub(crate) fn insert(
+    wp: &mut WritePager,
+    path: &mut Path,
+    exists: bool,
+    overwrite: bool,
+    rowid: Option<i64>,
+    payload: &[u8],
+    bulk: bool,
+) -> Result<bool> {
+    let mut st = Store::new(wp);
+    let r = insert_inner(&mut st, wp, path, exists, overwrite, rowid, payload, bulk);
+    let f = st.flush(wp);
+    let r = r?;
+    f?;
+    Ok(r)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_inner(
+    st: &mut Store,
+    wp: &mut WritePager,
+    path: &mut Path,
+    exists: bool,
+    overwrite: bool,
+    rowid: Option<i64>,
+    payload: &[u8],
+    bulk: bool,
+) -> Result<bool> {
+    let usable = st.usable;
+    let (pgno, idx) = *path.last().ok_or_else(|| corrupt("empty path"))?;
+    let pix = st.load(wp, pgno)?;
+    if exists {
+        let p = &st.pages[pix];
+        if idx >= p.n_cell {
+            return Err(corrupt("cell index past cells"));
+        }
+        if overwrite || !p.int_key {
+            let pc = p.find_cell(idx)?;
+            let info = p.parse_cell(&p.data[pc..usable])?;
+            if info.n_payload == payload.len() && (overwrite || info.n_key == payload.len() as i64)
+            {
+                overwrite_cell(st, wp, pix, pc, &info, payload)?;
+                return Ok(false);
+            }
+        }
+    }
+    let fmt = st.pages[pix].fmt();
+    let mut cell = Vec::with_capacity(payload.len() + 16);
+    fill_in_cell(wp, &fmt, rowid, payload, &mut cell)?;
+    let sz_new = cell.len();
+    if exists {
+        let auto_vacuum = wp.auto_vacuum() != crate::pager::AutoVacuum::None;
+        let (pc, info, old) = {
+            let p = &st.pages[pix];
+            let pc = p.find_cell(idx)?;
+            let info = p.parse_cell(&p.data[pc..usable])?;
+            if pc + info.n_size > usable {
+                return Err(corrupt("cell past page"));
+            }
+            (pc, info, p.data[pc..pc + info.n_size].to_vec())
+        };
+        if !st.pages[pix].leaf {
+            cell[..4].copy_from_slice(&old[..4]);
+        }
+        clear_cell_overflow(wp, &info, &old, usable)?;
+        let p = &mut st.pages[pix];
+        if info.n_size == sz_new
+            && info.n_local == info.n_payload
+            && (!auto_vacuum || sz_new < p.min_local)
+        {
+            if pc < p.hdr + 10 || pc + sz_new > p.data.len() {
+                return Err(corrupt("cell offset out of range"));
+            }
+            p.data[pc..pc + sz_new].copy_from_slice(&cell);
+            return Ok(false);
+        }
+        let secure = st.secure;
+        st.pages[pix].drop_cell(idx, info.n_size, secure)?;
+    }
+    let p = &mut st.pages[pix];
+    if idx > p.n_cell {
+        return Err(corrupt("insert index past cells"));
+    }
+    p.insert_cell(idx, &cell, None)?;
+    if !p.ovfl.is_empty() {
+        balance(st, wp, path, bulk)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// `btreeOverwriteCell`: write `payload` over the cell at `pc` (same
+/// payload size), local part and overflow pages alike.
+fn overwrite_cell(
+    st: &mut Store,
+    wp: &mut WritePager,
+    pix: usize,
+    pc: usize,
+    info: &CellInfo,
+    payload: &[u8],
+) -> Result<()> {
+    let usable = st.usable;
+    let p = &mut st.pages[pix];
+    let start = pc + info.payload_off;
+    if start + info.n_local > usable {
+        return Err(corrupt("cell past page"));
+    }
+    p.data[start..start + info.n_local].copy_from_slice(&payload[..info.n_local]);
+    if info.n_local == payload.len() {
+        return Ok(());
+    }
+    if start + info.n_local + 4 > usable {
+        return Err(corrupt("cell past page"));
+    }
+    let mut ovfl = get4(&p.data, start + info.n_local);
+    let mut off = info.n_local;
+    let cap = usable - 4;
+    while off < payload.len() {
+        if ovfl < 2 || ovfl > wp.page_count() {
+            return Err(corrupt("overflow page out of range"));
+        }
+        let n = cap.min(payload.len() - off);
+        let next = {
+            let differs = wp.with_page(ovfl, |d| {
+                d.get(4..4 + n).map(|s| s != &payload[off..off + n])
+            })?;
+            match differs {
+                None => return Err(corrupt("short overflow page")),
+                Some(true) => {
+                    let d = wp.page_mut(ovfl)?;
+                    d[4..4 + n].copy_from_slice(&payload[off..off + n]);
+                    get4(d, 0)
+                }
+                Some(false) => wp.with_page(ovfl, |d| get4(d, 0))?,
+            }
+        };
+        off += n;
+        ovfl = next;
+    }
+    Ok(())
+}
+
+/// `sqlite3BtreeDelete` once the cursor is positioned: remove the cell at
+/// the end of `path` (on an index b-tree it may sit on an interior page; its
+/// in-order predecessor then takes its place). Returns `true` when the
+/// cell was on a leaf and no rebalance followed (the cursor stays usable).
+pub(crate) fn delete(wp: &mut WritePager, path: &mut Path) -> Result<bool> {
+    let mut st = Store::new(wp);
+    let r = delete_inner(&mut st, wp, path);
+    let f = st.flush(wp);
+    let r = r?;
+    f?;
+    Ok(r)
+}
+
+fn delete_inner(st: &mut Store, wp: &mut WritePager, path: &mut Path) -> Result<bool> {
+    let usable = st.usable;
+    let secure = st.secure;
+    let depth = path
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| corrupt("empty path"))?;
+    let (pgno, idx) = path[depth];
+    let pix = st.load(wp, pgno)?;
+    let was_leaf = st.pages[pix].leaf;
+    if idx >= st.pages[pix].n_cell {
+        return Err(corrupt("cell index past cells"));
+    }
+    if !was_leaf {
+        // Move to the largest entry of the cell's left subtree.
+        let p = &st.pages[pix];
+        let pc = p.find_cell(idx)?;
+        let mut child = get4(&p.data, pc);
+        loop {
+            if path.len() >= 20 {
+                return Err(corrupt("b-tree too deep"));
+            }
+            let (leaf, n, right) = wp.with_page(child, |d| -> Result<(bool, usize, u32)> {
+                let h = if child == 1 { 100 } else { 0 };
+                if d.len() < h + 12 {
+                    return Err(corrupt("short page"));
+                }
+                let leaf = d[h] & PTF_LEAF != 0;
+                Ok((leaf, get2(d, h + 3), if leaf { 0 } else { get4(d, h + 8) }))
+            })??;
+            if leaf {
+                if n == 0 {
+                    return Err(corrupt("empty leaf"));
+                }
+                path.push((child, n - 1));
+                break;
+            }
+            path.push((child, n));
+            child = right;
+        }
+    }
+    let pix = st.find(pgno).ok_or_else(|| corrupt("page lost"))?;
+    let (info, old) = {
+        let p = &st.pages[pix];
+        let pc = p.find_cell(idx)?;
+        let info = p.parse_cell(&p.data[pc..usable])?;
+        if pc + info.n_size > usable {
+            return Err(corrupt("cell past page"));
+        }
+        (info, p.data[pc..pc + info.n_size].to_vec())
+    };
+    clear_cell_overflow(wp, &info, &old, usable)?;
+    st.pages[pix].drop_cell(idx, info.n_size, secure)?;
+    if !was_leaf {
+        let (leaf_pgno, _) = *path.last().expect("descended");
+        let lix = st.load(wp, leaf_pgno)?;
+        let n = path[depth + 1].0;
+        let (cell, n_cell_sz) = {
+            let l = &st.pages[lix];
+            if l.n_cell == 0 {
+                return Err(corrupt("empty leaf"));
+            }
+            let pc = l.find_cell(l.n_cell - 1)?;
+            let sz = l.cell_size_at(pc)?;
+            // `insertCell(.., pCell-4, nCell+4-(pCell[0]==2), ..)`, verbatim.
+            let ins = sz + 4 - usize::from(l.data[pc] == 2);
+            let mut cell = Vec::with_capacity(ins);
+            cell.extend_from_slice(&[0u8; 4]);
+            cell.extend_from_slice(&l.data[pc..pc + ins - 4]);
+            (cell, sz)
+        };
+        let pix = st.find(pgno).ok_or_else(|| corrupt("page lost"))?;
+        st.pages[pix].insert_cell(idx, &cell, Some(n))?;
+        let lix = st.find(leaf_pgno).ok_or_else(|| corrupt("page lost"))?;
+        let ln = st.pages[lix].n_cell;
+        st.pages[lix].drop_cell(ln - 1, n_cell_sz, secure)?;
+    }
+    let mut balanced = false;
+    let lix = st
+        .find(path.last().expect("path").0)
+        .ok_or_else(|| corrupt("page lost"))?;
+    if st.pages[lix].n_free * 3 > usable as i64 * 2 {
+        balance(st, wp, path, false)?;
+        balanced = true;
+    }
+    if path.len() - 1 > depth {
+        path.truncate(depth + 1);
+        balance(st, wp, path, false)?;
+        balanced = true;
+    }
+    Ok(was_leaf && !balanced)
+}
+
+/// Initialize page `pgno` (just allocated) as an empty b-tree page of type
+/// `flags` the way `zeroPage` does: only the header is written.
+pub(crate) fn zero_root(wp: &mut WritePager, pgno: u32, flags: u8) -> Result<()> {
+    let usable = wp.usable_size();
+    let secure = wp.secure_delete();
+    let data = core::mem::take(wp.page_mut(pgno)?);
+    let mut p = MemPage::new_raw(pgno, data, usable);
+    let r = p.zero_page(flags, secure);
+    *wp.page_mut(pgno)? = p.data;
+    r
+}
+
+/// `PTF_INTKEY|PTF_LEAFDATA|PTF_LEAF`: an empty table b-tree page.
+pub(crate) const TABLE_LEAF: u8 = PTF_INTKEY | PTF_LEAFDATA | PTF_LEAF;
+/// `PTF_ZERODATA|PTF_LEAF`: an empty index b-tree page.
+pub(crate) const INDEX_LEAF: u8 = PTF_ZERODATA | PTF_LEAF;
+
+/// `clearDatabasePage`: free every page below `pgno` and every overflow
+/// chain, children before the cells that point to them; then free `pgno`
+/// itself (`free_page`) or reset it to an empty leaf of its kind.
+pub(crate) fn clear_database_page(wp: &mut WritePager, pgno: u32, free_page: bool) -> Result<()> {
+    clear_page_rec(wp, pgno, free_page, 0)
+}
+
+fn clear_page_rec(wp: &mut WritePager, pgno: u32, free_page: bool, depth: usize) -> Result<()> {
+    if depth >= 20 {
+        return Err(corrupt("b-tree too deep"));
+    }
+    if pgno < 1 || pgno > wp.page_count() {
+        return Err(corrupt("page number out of range"));
+    }
+    let usable = wp.usable_size();
+    let data = wp.with_page(pgno, |d| d.to_vec())?;
+    let mut p = MemPage::new_raw(pgno, data, usable);
+    p.init()?;
+    for i in 0..p.n_cell {
+        let pc = p.find_cell(i)?;
+        if !p.leaf {
+            clear_page_rec(wp, get4(&p.data, pc), true, depth + 1)?;
+        }
+        let info = p.parse_cell(&p.data[pc..usable])?;
+        if pc + info.n_size > usable {
+            return Err(corrupt("cell past page"));
+        }
+        clear_cell_overflow(wp, &info, &p.data[pc..pc + info.n_size], usable)?;
+    }
+    if !p.leaf {
+        clear_page_rec(wp, get4(&p.data, p.hdr + 8), true, depth + 1)?;
+    }
+    if free_page {
+        wp.free_page(pgno)
+    } else {
+        let flags = p.data[p.hdr] | PTF_LEAF;
+        zero_root(wp, pgno, flags)
+    }
+}

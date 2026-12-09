@@ -242,7 +242,30 @@ pub struct WritePager {
     /// (schema-shapes area) `Pager.mxPgno`: `PRAGMA max_page_count`. Growing
     /// the file past it fails with `SQLITE_FULL`.
     mx_pgno: Cell<u32>,
+    /// (b-tree layout) `BtShared.pHasContent`: the pages freed as freelist
+    /// leaves during this transaction (with the page count when the set was
+    /// started; pages past it count as members). Reusing such a page keeps
+    /// its current bytes, any other reused leaf starts zeroed — exactly the
+    /// page images SQLite's allocator produces.
+    has_content: Option<(u32, alloc::collections::BTreeSet<u32>)>,
+    /// (journal modes) `Pager.journalMode` of the rollback journal: one of
+    /// the `JOURNAL_*` constants (DELETE by default). Decides how a commit
+    /// finalizes the journal (`pager_end_transaction`), or whether one is
+    /// written at all (MEMORY/OFF).
+    journal_mode: u8,
 }
+
+/// `PAGER_JOURNALMODE_DELETE`: the journal is deleted at commit.
+const JOURNAL_DELETE: u8 = 0;
+/// `PAGER_JOURNALMODE_PERSIST`: the journal header is zeroed at commit.
+const JOURNAL_PERSIST: u8 = 1;
+/// `PAGER_JOURNALMODE_OFF`: no rollback journal is written.
+const JOURNAL_OFF: u8 = 2;
+/// `PAGER_JOURNALMODE_TRUNCATE`: the journal is truncated at commit.
+const JOURNAL_TRUNCATE: u8 = 3;
+/// `PAGER_JOURNALMODE_MEMORY`: the journal lives in memory (graphitesql's
+/// staged overlay already provides ROLLBACK), so no journal file is written.
+const JOURNAL_MEMORY: u8 = 4;
 
 /// `SQLITE_MAX_PAGE_COUNT`: the default `Pager.mxPgno`.
 pub const MAX_PAGE_COUNT_DEFAULT: u32 = 0xffff_fffe;
@@ -383,6 +406,8 @@ impl WritePager {
             read_cache_token: Cell::new(None),
             shared_view: None,
             mx_pgno: Cell::new(MAX_PAGE_COUNT_DEFAULT),
+            has_content: None,
+            journal_mode: JOURNAL_DELETE,
         })
     }
 
@@ -477,6 +502,8 @@ impl WritePager {
             read_cache_token: Cell::new(None),
             shared_view: None,
             mx_pgno: Cell::new(MAX_PAGE_COUNT_DEFAULT),
+            has_content: None,
+            journal_mode: JOURNAL_DELETE,
         };
         // Page 1: db header (0..100) + an empty table-leaf b-tree at offset 100.
         let mut page1 = vec![0u8; page_size as usize];
@@ -1131,6 +1158,7 @@ impl WritePager {
     /// (`Shared`) lock as well as any write (`Reserved`/`Exclusive`) lock.
     fn release_locks(&mut self) {
         use crate::vfs::LockLevel;
+        self.has_content = None;
         self.read_txn.set(false);
         // Drop this connection's pinned WAL reader mark (if any) so a checkpoint
         // may now reset the WAL, and so the next autocommit statement re-snapshots
@@ -1169,13 +1197,21 @@ impl WritePager {
     /// next page would be a ptrmap page (or the lock-byte page), we allocate and
     /// zero it in place and advance to the following page.
     pub fn allocate_page(&mut self) -> Result<u32> {
+        self.allocate_page_near(0)
+    }
+
+    /// [`allocate_page`](Self::allocate_page) preferring a freelist leaf close
+    /// to page `nearby` (SQLite's `allocateBtreePage` in `BTALLOC_ANY` mode:
+    /// the first trunk's leaf with the smallest distance to `nearby`, or its
+    /// first leaf when `nearby` is 0).
+    pub fn allocate_page_near(&mut self, nearby: u32) -> Result<u32> {
         // Open the write transaction (and refresh a stale committed-state
         // snapshot) *before* consulting the freelist head or page count —
         // SQLite's allocateBtreePage likewise runs only inside an open write
         // transaction, over a freshly-read page 1.
         self.acquire_write_intent()?;
         if self.header.freelist_count > 0 && self.header.freelist_trunk != 0 {
-            return self.alloc_from_freelist();
+            return self.alloc_from_freelist(nearby);
         }
         let auto_vacuum = self.auto_vacuum_on();
         let usable = self.usable_size() as u32;
@@ -1207,10 +1243,11 @@ impl WritePager {
     /// the commit-time truncator relies on (it never moves a root). The page
     /// map is rebuilt at commit, so it is not touched here.
     pub fn allocate_root_page(&mut self) -> Result<u32> {
-        let fresh = self.allocate_page()?;
         if !self.auto_vacuum_on() {
-            return Ok(fresh);
+            // `btreeCreateTable`: `allocateBtreePage(.., nearby=1, ..)`.
+            return self.allocate_page_near(1);
         }
+        let fresh = self.allocate_page()?;
         let usable = self.usable_size() as u32;
         let mut target = self.header.largest_root_page.max(1) + 1;
         while self.is_reserved_layout_page(target, usable) {
@@ -1315,27 +1352,103 @@ impl WritePager {
     /// Pop a page off the freelist (file-format spec, "The Freelist"). The
     /// freelist is trunk pages, each holding a next-trunk pointer, a leaf count,
     /// and that many free-page numbers.
-    fn alloc_from_freelist(&mut self) -> Result<u32> {
+    fn alloc_from_freelist(&mut self, nearby: u32) -> Result<u32> {
         let trunk = self.header.freelist_trunk;
         let mut tbytes = self.read_page(trunk)?;
         let leaf_count = be32(&tbytes, 4);
         if leaf_count > 0 {
-            // Reuse the last leaf; the trunk stays on the list.
-            let idx = 8 + 4 * (leaf_count as usize - 1);
-            let leaf = be32(&tbytes, idx);
+            let k = leaf_count as usize;
+            if k > self.usable_size() / 4 - 2 {
+                return Err(Error::Corrupt("freelist trunk leaf count".into()));
+            }
+            // The leaf closest to `nearby` (the first one without a hint);
+            // the last leaf moves into its slot and the trunk stays.
+            let mut closest = 0usize;
+            if nearby > 0 {
+                let dist =
+                    |i: usize| (i64::from(be32(&tbytes, 8 + 4 * i)) - i64::from(nearby)).abs();
+                let mut best = dist(0);
+                for i in 1..k {
+                    let d2 = dist(i);
+                    if d2 < best {
+                        closest = i;
+                        best = d2;
+                    }
+                }
+            }
+            let leaf = be32(&tbytes, 8 + 4 * closest);
+            if leaf < 2 || leaf > self.page_count.get() {
+                return Err(Error::Corrupt("freelist leaf out of range".into()));
+            }
+            if closest < k - 1 {
+                let last = be32(&tbytes, 8 + 4 * (k - 1));
+                put32(&mut tbytes, 8 + 4 * closest, last);
+            }
             put32(&mut tbytes, 4, leaf_count - 1);
             self.write_page(trunk, tbytes)?;
             self.header.freelist_count -= 1;
-            self.overlay.insert(leaf, vec![0u8; self.page_size]);
+            // `btreeGetHasContent`: a leaf freed earlier in this transaction
+            // keeps its bytes; any other comes back zeroed (PAGER_GET_NOCONTENT).
+            let has_content = self
+                .has_content
+                .as_ref()
+                .is_some_and(|(size, set)| leaf > *size || set.contains(&leaf));
+            if has_content {
+                if !self.overlay.contains_key(&leaf) {
+                    let bytes = self.read_page(leaf)?;
+                    self.overlay.insert(leaf, bytes);
+                }
+            } else {
+                self.overlay.insert(leaf, vec![0u8; self.page_size]);
+            }
             Ok(leaf)
         } else {
-            // No leaves: consume the trunk page itself; its successor heads the list.
+            // No leaves: consume the trunk page itself (content and all); its
+            // successor heads the list.
             let next = be32(&tbytes, 0);
             self.header.freelist_trunk = next;
             self.header.freelist_count -= 1;
-            self.overlay.insert(trunk, vec![0u8; self.page_size]);
+            self.overlay.insert(trunk, tbytes);
             Ok(trunk)
         }
+    }
+
+    /// The rollback-journal mode (`PRAGMA journal_mode`) as SQLite names it:
+    /// `delete`, `persist`, `off`, `truncate` or `memory`.
+    pub fn journal_mode_name(&self) -> &'static str {
+        match self.journal_mode {
+            JOURNAL_PERSIST => "persist",
+            JOURNAL_OFF => "off",
+            JOURNAL_TRUNCATE => "truncate",
+            JOURNAL_MEMORY => "memory",
+            _ => "delete",
+        }
+    }
+
+    /// Set the rollback-journal mode from its name (case-insensitive);
+    /// returns `false` (and changes nothing) for a name that is not one of
+    /// the rollback-journal modes. Leaving DELETE mode keeps the (empty)
+    /// journal file; entering it deletes a persisted one, as SQLite does.
+    pub fn set_journal_mode_name(&mut self, name: &str) -> bool {
+        let mode = match name.to_ascii_lowercase().as_str() {
+            "delete" => JOURNAL_DELETE,
+            "persist" => JOURNAL_PERSIST,
+            "off" => JOURNAL_OFF,
+            "truncate" => JOURNAL_TRUNCATE,
+            "memory" => JOURNAL_MEMORY,
+            _ => return false,
+        };
+        if mode == JOURNAL_DELETE
+            && self.journal_mode != JOURNAL_DELETE
+            && let Some(j) = self.journal.as_mut()
+            && j.size().unwrap_or(0) > 0
+        {
+            // `sqlite3PagerSetJournalMode`: switching from PERSIST/TRUNCATE
+            // to DELETE removes the leftover journal.
+            let _ = j.delete_self();
+        }
+        self.journal_mode = mode;
+        true
     }
 
     /// Set `PRAGMA secure_delete`: when `on`, the content of a freed page is
@@ -1374,11 +1487,25 @@ impl WritePager {
                     self.write_page(page, vec![0u8; self.page_size])?;
                 }
                 self.header.freelist_count += 1;
+                // `btreeSetHasContent`.
+                let n_page = self.page_count.get();
+                let (size, set) = self
+                    .has_content
+                    .get_or_insert_with(|| (n_page, alloc::collections::BTreeSet::new()));
+                if page <= *size {
+                    set.insert(page);
+                }
                 return Ok(());
             }
         }
-        // Make `page` a new trunk pointing at the previous head.
-        let mut nb = vec![0u8; self.page_size];
+        // Make `page` a new trunk pointing at the previous head. Like
+        // SQLite's freePage2, only the first eight bytes are written; the rest
+        // of the page keeps its old content (zeroed under secure_delete).
+        let mut nb = if self.secure_delete {
+            vec![0u8; self.page_size]
+        } else {
+            self.read_page(page)?
+        };
         put32(&mut nb, 0, trunk); // next trunk
         put32(&mut nb, 4, 0); // leaf count
         self.write_page(page, nb)?;
@@ -1999,24 +2126,35 @@ impl WritePager {
         self.header.write_to(&mut page1)?;
         self.overlay.insert(1, page1);
 
-        // 1. Journal the originals of pages that already exist on disk.
-        if self.journal.is_some() {
+        // 1. Journal the originals of pages that already exist on disk
+        //    (MEMORY/OFF keep no journal file: ROLLBACK uses the overlay).
+        let journaled = self.journal.is_some()
+            && self.journal_mode != JOURNAL_OFF
+            && self.journal_mode != JOURNAL_MEMORY;
+        if journaled {
             self.write_journal()?;
         }
 
-        // 2. Write all dirty pages, then make sure the file is exactly sized.
+        // 2. Write all dirty pages, then make sure the file is exactly sized:
+        //    like `sqlite3PagerCommitPhaseOne`, truncate only a shrinking file
+        //    (or extend one whose last page was not written).
         let page_size = self.page_size as u64;
         for (n, bytes) in self.overlay.iter() {
             self.file.write_all_at(bytes, (*n as u64 - 1) * page_size)?;
         }
-        self.file
-            .truncate(self.page_count.get() as u64 * page_size)?;
+        let (count, disk) = (self.page_count.get(), self.disk_pages.get());
+        if count < disk || (count > disk && !self.overlay.contains_key(&count)) {
+            let want = count as u64 * page_size;
+            if self.file.size()? != want {
+                self.file.truncate(want)?;
+            }
+        }
         self.file.sync()?;
 
-        // 3. Clear the journal — the commit is now durable.
-        if let Some(j) = self.journal.as_mut() {
-            j.truncate(0)?;
-            j.sync()?;
+        // 3. Finalize the journal — the commit is now durable
+        //    (`pager_end_transaction`).
+        if journaled {
+            self.finalize_journal()?;
         }
 
         self.disk_pages.set(self.page_count.get());
@@ -2707,7 +2845,9 @@ impl WritePager {
             .wrapping_add(self.disk_pages.get().wrapping_mul(2_654_435_761));
         let page_size = self.page_size as u64;
         let j = self.journal.as_mut().unwrap();
-        j.truncate(0)?;
+        // No truncate first: a DELETE-mode journal starts out absent and a
+        // TRUNCATE-mode one empty; a PERSIST-mode leftover is overwritten from
+        // the header on, its stale tail made unreachable below.
 
         // Header, padded with zeros out to a full sector.
         let mut hdr = vec![0u8; JOURNAL_SECTOR as usize];
@@ -2731,11 +2871,51 @@ impl WritePager {
             j.write_all_at(&cksum.to_be_bytes(), off)?;
             off += 4;
         }
+        // `syncJournal`: if a stale segment header (a PERSIST-mode leftover)
+        // follows the records, zero its first byte so recovery stops there.
+        let next_hdr = off.div_ceil(JOURNAL_SECTOR) * JOURNAL_SECTOR;
+        if j.size()? >= next_hdr + JOURNAL_MAGIC.len() as u64 {
+            let mut magic = [0u8; 8];
+            j.read_exact_at(&mut magic, next_hdr)?;
+            if magic == JOURNAL_MAGIC {
+                j.write_all_at(&[0u8], next_hdr)?;
+            }
+        }
         // Sync the records, then publish the count and sync the header sector.
         j.sync()?;
         let nrec = originals.len() as u32;
         j.write_all_at(&nrec.to_be_bytes(), 8)?;
         j.sync()?;
+        Ok(())
+    }
+
+    /// `pager_end_transaction`'s journal half: delete (DELETE), truncate
+    /// (TRUNCATE) or zero the header of (PERSIST) the journal of a commit
+    /// that has just become durable.
+    fn finalize_journal(&mut self) -> Result<()> {
+        let mode = self.journal_mode;
+        let Some(j) = self.journal.as_mut() else {
+            return Ok(());
+        };
+        match mode {
+            JOURNAL_PERSIST => {
+                // `zeroJournalHdr`: overwrite the 28-byte header, then sync.
+                j.write_all_at(&[0u8; JOURNAL_HDR_FIELDS], 0)?;
+                j.sync()?;
+            }
+            JOURNAL_TRUNCATE => {
+                j.truncate(0)?;
+                j.sync()?;
+            }
+            _ => {
+                // DELETE: unlink the journal (no sync needed). A file that
+                // cannot delete itself is emptied instead.
+                if !j.delete_self()? {
+                    j.truncate(0)?;
+                    j.sync()?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2918,8 +3098,11 @@ impl WritePager {
         // Restore the original length, discarding pages appended by the aborted tx.
         file.truncate(orig_pages as u64 * page_size)?;
         file.sync()?;
-        journal.truncate(0)?;
-        journal.sync()?;
+        // The rolled-back journal is finalized in the default (DELETE) mode.
+        if !journal.delete_self()? {
+            journal.truncate(0)?;
+            journal.sync()?;
+        }
         Ok(())
     }
 }

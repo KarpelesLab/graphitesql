@@ -15,9 +15,7 @@
 use super::mem::Mem;
 use super::record::{UnpackedRecord, record_unpack, sqlite3_vdbe_record_compare};
 use crate::btree::cursor::read_payload;
-use crate::btree::index_writer::IdxLeafHint;
 use crate::btree::page::{BtreePage, PageType, Payload};
-use crate::btree::writer::LeafSlot;
 use crate::error::{Error, Result};
 use crate::pager::{PageSource, WritePager};
 use crate::value::Collation;
@@ -84,6 +82,10 @@ pub struct BtCursor {
     /// root page is loaded (so the row-reading paths need not ask the
     /// pager for it on every row).
     usable: usize,
+    /// `BTREE_BULKLOAD` (`OPFLAG_BULKCSR` on `OP_OpenWrite`): balance as a
+    /// bulk load (new pages near the start of the file, no rightward
+    /// redistribution).
+    pub bulk: bool,
 }
 
 impl BtCursor {
@@ -102,6 +104,7 @@ impl BtCursor {
             reuse_pages: false,
             seek_valid: false,
             usable: 0,
+            bulk: false,
         }
     }
 
@@ -125,6 +128,7 @@ impl BtCursor {
             reuse_pages: false,
             seek_valid: false,
             usable: 0,
+            bulk: false,
         };
     }
 
@@ -277,12 +281,16 @@ impl BtCursor {
 
     /// `sqlite3BtreeLast`: `Ok(true)` if the table is empty.
     pub fn last(&mut self, pg: &dyn PageSource) -> Result<bool> {
+        // On the last entry, a key that sorts after everything (OP_SeekEnd's
+        // `seekResult = -1`) is inserted right here without another seek.
         if self.e_state == CURSOR_VALID && self.at_last {
+            self.seek_valid = true;
             return Ok(false);
         }
         if self.move_to_root(pg)? {
             self.move_to_rightmost(pg)?;
             self.at_last = true;
+            self.seek_valid = true;
             Ok(false)
         } else {
             Ok(true)
@@ -786,34 +794,52 @@ impl BtCursor {
         Ok(())
     }
 
-    /// The leaf slot of a valid table cursor for a positioned write: `loc`
-    /// is the seek result (`0` = at the key, `< 0` = the key goes after the
-    /// current cell, `> 0` = before it), as in `sqlite3BtreeInsert`.
-    fn leaf_slot(&self, loc: i32) -> Option<LeafSlot> {
-        if self.e_state != CURSOR_VALID || !self.is_intkey() {
-            return None;
+    /// The cursor's page stack as a write path (`apPage[]` / `aiIdx[]`),
+    /// the last index moved past the current cell when the new entry goes
+    /// after it (`sqlite3BtreeInsert`: `if( loc<0 && pPage->nCell>0 )
+    /// idx = ++pCur->ix`).
+    fn write_path(&self, loc: i32) -> crate::btree::engine::Path {
+        let mut path: crate::btree::engine::Path =
+            self.stack.iter().map(|(p, ix)| (p.number(), *ix)).collect();
+        if path.is_empty() {
+            path.push((self.root, 0));
+        } else if loc < 0
+            && let Some((p, _)) = self.stack.last()
+            && p.num_cells() > 0
+            && let Some(last) = path.last_mut()
+        {
+            last.1 += 1;
         }
-        let (leaf, ix) = self.stack.last()?;
-        if leaf.page_type() != PageType::LeafTable {
-            return None;
+        path
+    }
+
+    /// Whether a seek result `loc` (from the last seek of this valid table
+    /// cursor) still places `key` next to the current leaf cell.
+    fn table_slot_holds(&self, key: i64, loc: i32) -> bool {
+        let Some((p, ix)) = self.stack.last() else {
+            return false;
+        };
+        if p.page_type() != PageType::LeafTable {
+            return false;
         }
-        let n = self.stack.len();
-        let parent = (n >= 2).then(|| {
-            let (p, pix) = &self.stack[n - 2];
-            (p.number(), *pix == p.num_cells())
-        });
-        let edge = self.stack[..n - 1]
-            .iter()
-            .all(|(p, pix)| *pix == p.num_cells());
-        let idx = if loc < 0 { ix + 1 } else { *ix };
-        Some(LeafSlot {
-            page: leaf.number(),
-            body: leaf.body_offset(),
-            idx: if leaf.num_cells() == 0 { 0 } else { idx },
-            exists: loc == 0 && leaf.num_cells() > 0,
-            parent,
-            edge,
-        })
+        let n = p.num_cells();
+        let key_at = |i: usize| match p.table_key(i) {
+            Some(k) => Ok(k),
+            None => p.table_leaf_rowid(i),
+        };
+        let ix = *ix;
+        let ok = |r: Result<bool>| r.unwrap_or(false);
+        if n == 0 {
+            return true;
+        }
+        if ix >= n {
+            return false;
+        }
+        if loc < 0 {
+            ok(key_at(ix).map(|k| k < key)) && (ix + 1 == n || ok(key_at(ix + 1).map(|k| k > key)))
+        } else {
+            ok(key_at(ix).map(|k| k > key)) && (ix == 0 || ok(key_at(ix - 1).map(|k| k < key)))
+        }
     }
 
     /// `sqlite3BtreeInsert` on a table b-tree: insert or replace row `key`.
@@ -821,7 +847,7 @@ impl BtCursor {
     /// places the cell without a fresh descent; otherwise the cursor seeks
     /// first (which is free when it already sits at or after the key's slot,
     /// e.g. appending after `OP_NewRowid`). Afterwards the cursor points at
-    /// the new row: still valid when the leaf absorbed the cell, else saved
+    /// the new row: still valid when the page absorbed the cell, else saved
     /// for a lazy re-seek (`BTREE_SAVEPOSITION`).
     pub fn insert_table_row(
         &mut self,
@@ -831,25 +857,73 @@ impl BtCursor {
         seek: Option<i32>,
     ) -> Result<()> {
         self.seek_valid = false;
+        // `BTCF_ValidNKey && pX->nKey==pCur->info.nKey`: the cursor already
+        // sits on the row being replaced.
+        let on_key = self.e_state == CURSOR_VALID
+            && self
+                .stack
+                .last()
+                .is_some_and(|(p, ix)| p.page_type() == PageType::LeafTable && *ix < p.num_cells())
+            && self.integer_key().ok() == Some(key);
         let loc = match seek {
-            Some(loc) if loc != 0 && self.e_state == CURSOR_VALID => loc,
+            Some(loc)
+                if loc != 0 && self.e_state == CURSOR_VALID && self.table_slot_holds(key, loc) =>
+            {
+                loc
+            }
+            _ if on_key => 0,
             _ => self.table_moveto(&*wp, key, false)?,
         };
-        let hint = self.leaf_slot(loc);
+        let mut path = self.write_path(loc);
+        let exists = loc == 0 && self.stack.last().is_some_and(|(p, _)| p.num_cells() > 0);
         let at_last = self.at_last && loc < 0;
-        // Release the leaf before editing it, so the pager need not copy it.
-        let leaf = self.stack.pop().map(|_| ());
-        let placed = crate::btree::writer::insert_table_at(wp, self.root, key, payload, hint)?;
-        match (placed, hint, leaf) {
-            (true, Some(h), Some(_)) => {
-                let page = self.load(&*wp, h.page)?;
-                self.stack.push((page, h.idx));
-                self.e_state = CURSOR_VALID;
-                self.at_last = at_last;
-                self.skip_next = 0;
-            }
-            _ => self.save_key(key, None),
+        let (pgno, idx) = *path.last().expect("write path");
+        // Release the page before editing it, so the pager need not copy it.
+        self.stack.pop();
+        let balanced = crate::btree::engine::insert(
+            wp,
+            &mut path,
+            exists,
+            on_key,
+            Some(key),
+            payload,
+            self.bulk,
+        )?;
+        if balanced {
+            self.save_key(key, None);
+        } else {
+            let page = self.load(&*wp, pgno)?;
+            self.stack.push((page, idx));
+            self.e_state = CURSOR_VALID;
+            self.at_last = at_last;
+            self.skip_next = 0;
         }
+        Ok(())
+    }
+
+    /// After a delete that left the cursor's page in place: stay on it with
+    /// `skipNext` set (so `Next` / `Prev` step to the right neighbour), or
+    /// save the key when the page emptied (`CURSOR_SKIPNEXT` in
+    /// `sqlite3BtreeDelete`).
+    fn stay_after_delete(
+        &mut self,
+        wp: &WritePager,
+        pgno: u32,
+        idx: usize,
+        rowid: i64,
+        key: Option<&[u8]>,
+    ) -> Result<()> {
+        let page = self.load(wp, pgno)?;
+        let n = page.num_cells();
+        if n == 0 {
+            self.save_key(rowid, key);
+            return Ok(());
+        }
+        let (ix, skip) = if idx >= n { (n - 1, -1) } else { (idx, 1) };
+        self.stack.push((page, ix));
+        self.at_last = false;
+        self.skip_next = skip;
+        self.e_state = CURSOR_SKIPNEXT;
         Ok(())
     }
 
@@ -860,67 +934,27 @@ impl BtCursor {
     pub fn delete_table_row(&mut self, wp: &mut WritePager) -> Result<()> {
         self.seek_valid = false;
         let rowid = self.integer_key()?;
-        let hint = self.leaf_slot(0);
-        let leaf = self.stack.pop().map(|_| ());
-        let kept = crate::btree::writer::delete_table_at(wp, self.root, rowid, hint)?;
-        match (kept, hint, leaf) {
-            (Some(true), Some(h), Some(_)) => {
-                let page = self.load(&*wp, h.page)?;
-                let n = page.num_cells();
-                if n == 0 {
-                    self.save_key(rowid, None);
-                    return Ok(());
-                }
-                let (ix, skip) = if h.idx >= n { (n - 1, -1) } else { (h.idx, 1) };
-                self.stack.push((page, ix));
-                self.at_last = false;
-                self.skip_next = skip;
-                self.e_state = CURSOR_SKIPNEXT;
-            }
-            _ => self.save_key(rowid, None),
+        if self.e_state != CURSOR_VALID || self.stack.is_empty() {
+            return Err(corrupt("delete from an invalid cursor"));
         }
-        Ok(())
-    }
-
-    /// The leaf slot of a valid index cursor for a positioned write (`loc`
-    /// as in [`leaf_slot`](Self::leaf_slot)).
-    fn index_leaf_hint(&self, loc: i32) -> Option<IdxLeafHint> {
-        if self.e_state != CURSOR_VALID || self.is_intkey() {
-            return None;
+        let mut path = self.write_path(0);
+        let (pgno, idx) = *path.last().expect("write path");
+        self.stack.pop();
+        if crate::btree::engine::delete(wp, &mut path)? {
+            self.stay_after_delete(wp, pgno, idx, rowid, None)
+        } else {
+            self.save_key(rowid, None);
+            Ok(())
         }
-        let (leaf, ix) = self.stack.last()?;
-        if leaf.page_type() != PageType::LeafIndex {
-            return None;
-        }
-        let n = self.stack.len();
-        let parent = (n >= 2).then(|| {
-            let (p, pix) = &self.stack[n - 2];
-            (p.number(), *pix == p.num_cells())
-        });
-        let path = &self.stack[..n - 1];
-        let empty = leaf.num_cells() == 0;
-        Some(IdxLeafHint {
-            page: leaf.number(),
-            idx: if empty {
-                0
-            } else if loc < 0 {
-                ix + 1
-            } else {
-                *ix
-            },
-            exists: loc == 0 && !empty,
-            parent,
-            left_edge: path.iter().all(|(_, pix)| *pix == 0),
-            right_edge: path.iter().all(|(p, pix)| *pix == p.num_cells()),
-        })
     }
 
     /// `sqlite3BtreeInsert` on an index b-tree: insert the key `record`
     /// (`colls`/`descs` order its fields). The cursor seeks the key with
     /// the VM's record comparison first unless `seek` (`OPFLAG_USESEEKRESULT`)
-    /// already places it, then the cell goes straight into the leaf; the
-    /// cursor stays on the new entry when the leaf absorbed it, else it is
-    /// saved for a lazy re-seek.
+    /// already places it; with `at_entry` the cursor sits on an entry with
+    /// an equal key prefix, which the new key replaces (`loc==0`). The cursor
+    /// stays on the new entry when its page absorbed it, else it is saved
+    /// for a lazy re-seek.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_index_entry(
         &mut self,
@@ -929,33 +963,46 @@ impl BtCursor {
         colls: &[Collation],
         descs: &[bool],
         seek: Option<i32>,
+        at_entry: bool,
         scratch: &mut Vec<Mem>,
     ) -> Result<()> {
-        let (loc, fresh) = match seek {
-            Some(loc) if loc != 0 && self.e_state == CURSOR_VALID => (Some(loc), self.seek_valid),
-            _ => (self.seek_record(&*wp, record, scratch)?, true),
+        let loc = match seek {
+            Some(0) if at_entry && self.e_state == CURSOR_VALID => Some(0),
+            Some(loc) if loc != 0 && self.e_state == CURSOR_VALID && self.seek_valid => Some(loc),
+            _ => self.seek_record(&*wp, record, scratch)?,
         };
         self.seek_valid = false;
-        let hint = loc.and_then(|l| self.index_leaf_hint(l));
-        let leaf = self.stack.pop().map(|_| ());
-        let placed = crate::btree::index_writer::insert_index_hinted(
-            wp, self.root, record, colls, descs, hint, fresh,
-        )?;
-        match (placed, hint, leaf) {
-            (true, Some(h), Some(_)) => {
-                let page = self.load(&*wp, h.page)?;
-                self.stack.push((page, h.idx));
-                self.e_state = CURSOR_VALID;
-                self.at_last = false;
-                self.skip_next = 0;
-            }
-            _ => self.save_key(0, Some(record)),
+        // Appending after the last entry keeps the cursor on the (new) last
+        // entry, as `BTCF_AtLast` survives in `sqlite3BtreeInsert`.
+        let at_last = self.at_last && matches!(loc, Some(l) if l < 0);
+        let Some(loc) = loc else {
+            // A key the cursor's KeyInfo cannot unpack: insert by a descent
+            // of its own.
+            crate::btree::index_writer::insert_index(wp, self.root, record, colls, descs)?;
+            self.save_key(0, Some(record));
+            return Ok(());
+        };
+        let mut path = self.write_path(loc);
+        let exists = loc == 0 && self.stack.last().is_some_and(|(p, _)| p.num_cells() > 0);
+        let (pgno, idx) = *path.last().expect("write path");
+        self.stack.pop();
+        let balanced =
+            crate::btree::engine::insert(wp, &mut path, exists, false, None, record, self.bulk)?;
+        if balanced {
+            self.save_key(0, Some(record));
+        } else {
+            let page = self.load(&*wp, pgno)?;
+            self.stack.push((page, idx));
+            self.e_state = CURSOR_VALID;
+            self.at_last = at_last;
+            self.seek_valid = at_last;
+            self.skip_next = 0;
         }
         Ok(())
     }
 
-    /// `sqlite3BtreeDelete` of the index entry `record` under a valid index
-    /// cursor (`BTREE_SAVEPOSITION` as in
+    /// `sqlite3BtreeDelete` of the index entry `record` under the cursor
+    /// (`BTREE_SAVEPOSITION` as in
     /// [`delete_table_row`](Self::delete_table_row)). Returns whether an
     /// entry was deleted.
     pub fn delete_index_entry(
@@ -966,27 +1013,21 @@ impl BtCursor {
         descs: &[bool],
     ) -> Result<bool> {
         self.seek_valid = false;
-        let hint = self.index_leaf_hint(0);
-        let leaf = self.stack.pop().map(|_| ());
-        let kept =
-            crate::btree::index_writer::delete_index_at(wp, self.root, record, colls, descs, hint)?;
-        match (kept, hint, leaf) {
-            (Some(true), Some(h), Some(_)) => {
-                let page = self.load(&*wp, h.page)?;
-                let n = page.num_cells();
-                if n == 0 {
-                    self.save_key(0, Some(record));
-                    return Ok(true);
-                }
-                let (ix, skip) = if h.idx >= n { (n - 1, -1) } else { (h.idx, 1) };
-                self.stack.push((page, ix));
-                self.at_last = false;
-                self.skip_next = skip;
-                self.e_state = CURSOR_SKIPNEXT;
-            }
-            _ => self.save_key(0, Some(record)),
+        if self.e_state != CURSOR_VALID || self.stack.is_empty() {
+            let found =
+                crate::btree::index_writer::delete_index(wp, self.root, record, colls, descs)?;
+            self.save_key(0, Some(record));
+            return Ok(found);
         }
-        Ok(kept.is_some())
+        let mut path = self.write_path(0);
+        let (pgno, idx) = *path.last().expect("write path");
+        self.stack.pop();
+        if crate::btree::engine::delete(wp, &mut path)? {
+            self.stay_after_delete(wp, pgno, idx, 0, Some(record))?;
+        } else {
+            self.save_key(0, Some(record));
+        }
+        Ok(true)
     }
 
     /// Seek an index cursor to the encoded key `record`

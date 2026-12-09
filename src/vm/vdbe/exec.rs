@@ -1195,6 +1195,16 @@ impl<'v> VdbeExec<'v> {
                         2 => h.schema_format = v,
                         3 => h.default_cache_size = v,
                         4 => h.largest_root_page = v,
+                        // `BTREE_TEXT_ENCODING`, stamped together with the
+                        // file format when a schema-less file gets its first
+                        // table.
+                        5 => {
+                            h.text_encoding = match v {
+                                2 => TextEncoding::Utf16Le,
+                                3 => TextEncoding::Utf16Be,
+                                _ => TextEncoding::Utf8,
+                            }
+                        }
                         6 => h.user_version = v,
                         7 => h.incremental_vacuum = v,
                         8 => h.application_id = v,
@@ -1246,6 +1256,7 @@ impl<'v> VdbeExec<'v> {
                         op.opcode != OP_OpenWrite && matches!(env.db(op.p3), PagerRef::Read(_));
                     let c = self.alloc_btree_cursor(op.p1, op.p3, n_field, root, ki);
                     c.seek_eq = op.p5 & OPFLAG_SEEKEQ != 0;
+                    c.bt.bulk = op.opcode == OP_OpenWrite && op.p5 & super::OPFLAG_BULKCSR != 0;
                     // A read-only statement cannot change the b-tree under
                     // the cursor: its descents may reuse interior pages.
                     c.bt.reuse_pages = read_only;
@@ -2603,9 +2614,10 @@ impl<'v> VdbeExec<'v> {
         // `sqlite3BtreeInsert` with `x.nMem = P4`: unless the seek result
         // already places the cursor, seek on the P4-field prefix in
         // registers P3.. (only the nKeyCol PRIMARY KEY columns of a WITHOUT
-        // ROWID table) and overwrite an entry with an equal prefix.
+        // ROWID table); an entry with an equal prefix is replaced in place.
         let n = p4_int(&op.p4);
         let placed = matches!(seek, Some(l) if l != 0) && c.bt.e_state == CURSOR_VALID;
+        let mut at_entry = false;
         if n > 0
             && !placed
             && let Some(ki) = c.key_info.clone()
@@ -2618,21 +2630,18 @@ impl<'v> VdbeExec<'v> {
             };
             let mut r = UnpackedRecord::new(&ki, mems, n as u16, 0);
             let res = c.bt.index_moveto(&*wp, &mut r)?;
-            if res == 0 {
-                let mut old = core::mem::take(&mut self.rec_buf);
-                c.bt.payload_into(&*wp, &mut old)?;
-                if old != key.z {
-                    c.bt.delete_index_entry(wp, &old, &c.colls, &c.descs)?;
-                    seek = None;
-                } else {
-                    seek = Some(0);
-                }
-                self.rec_buf = old;
-            } else {
-                seek = Some(res);
-            }
+            at_entry = res == 0;
+            seek = Some(res);
         }
-        c.bt.insert_index_entry(wp, &key.z, &c.colls, &c.descs, seek, &mut self.unpacked)?;
+        c.bt.insert_index_entry(
+            wp,
+            &key.z,
+            &c.colls,
+            &c.descs,
+            seek,
+            at_entry,
+            &mut self.unpacked,
+        )?;
         c.cache_status = CACHE_STALE;
         Ok(())
     }

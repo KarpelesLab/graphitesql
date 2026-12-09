@@ -181,11 +181,6 @@ impl BtreePage {
         self.body_offset
     }
 
-    /// The shared page buffer (cheap to clone).
-    pub(crate) fn data_rc(&self) -> &alloc::rc::Rc<alloc::vec::Vec<u8>> {
-        self.page.rc()
-    }
-
     /// The raw page bytes.
     #[inline]
     pub fn data(&self) -> &[u8] {

@@ -57,11 +57,6 @@ impl Page {
         Page { number, data }
     }
 
-    /// The shared page buffer.
-    pub(crate) fn rc(&self) -> &Rc<Vec<u8>> {
-        &self.data
-    }
-
     /// This page's 1-based number.
     pub fn number(&self) -> u32 {
         self.number

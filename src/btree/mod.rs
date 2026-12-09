@@ -9,10 +9,10 @@
 //! This phase is read-only. Insertion, deletion, and page balancing arrive in
 //! Phase 6.
 
-mod balance;
 pub(crate) mod bulk;
 mod cellops;
 pub mod cursor;
+pub(crate) mod engine;
 pub mod index_seek;
 pub mod index_writer;
 pub mod page;
