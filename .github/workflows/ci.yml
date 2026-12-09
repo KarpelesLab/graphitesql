@@ -95,6 +95,35 @@ jobs:
       - name: cargo test --all-features
         run: cargo test --all-features --jobs 2
 
+  test-legacy:
+    name: Test suite (legacy executor, GRAPHITESQL_VM=0)
+    runs-on: ubuntu-latest
+    # Statements run on the SQLite-port VM by default (the `test` job); the ones
+    # it declines fall back to the legacy executor. Until that executor is
+    # deleted, run the whole suite with the VM off so it stays covered.
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      GRAPHITESQL_VM: "0"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+      - name: Install sqlite3 (pinned)
+        run: |
+          set -euo pipefail
+          ver=3550000  # 3.55.0
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://www.sqlite.org/2026/sqlite-tools-linux-x64-${ver}.zip" -o /tmp/sqlite-tools.zip
+          unzip -o -j /tmp/sqlite-tools.zip sqlite3 -d "$HOME/.local/bin"
+          chmod +x "$HOME/.local/bin/sqlite3"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: cargo test --all-features (GRAPHITESQL_VM=0)
+        run: cargo test --all-features --jobs 2
+
   no_std:
     name: no_std build
     runs-on: ubuntu-latest

@@ -1,9 +1,11 @@
 //! Routing between the legacy executor and the SQLite-port VM (`crate::vm`).
 //!
-//! With the VM enabled (`Connection::set_use_vm(true)` or `GRAPHITESQL_VM=1`)
-//! a statement the VM code generator accepts runs as a VDBE program; anything
-//! it reports as `Unsupported` (or fails to compile) runs on the legacy
-//! executor unchanged. `EXPLAIN` always prefers the VM listing when the
+//! The VM is the default engine: unless it is disabled
+//! (`Connection::set_use_vm(false)`, or `GRAPHITESQL_VM=0` for connections
+//! that made no choice) a statement the VM code generator accepts runs as a
+//! VDBE program; anything it reports as `Unsupported` (or fails to compile)
+//! runs on the legacy executor unchanged. Those fallbacks are what
+//! `GRAPHITESQL_VM_TRACE` reports ([`vm::census`]). `EXPLAIN` always prefers the VM listing when the
 //! statement compiles, VM enabled or not, since that listing is SQLite's.
 
 use super::{Backend, Connection, Params};
@@ -159,6 +161,39 @@ fn writes_without_rowid(prog: &Vdbe) -> bool {
     bad(&prog.a_op) || prog.a_sub.iter().any(|s| bad(&s.a_op))
 }
 
+/// The statement kind named in a fallback census line ([`vm::census`]).
+fn statement_kind(stmt: &Statement) -> &'static str {
+    match stmt {
+        Statement::Select(_) => "SELECT",
+        Statement::Insert(_) => "INSERT",
+        Statement::Update(_) => "UPDATE",
+        Statement::Delete(_) => "DELETE",
+        Statement::CreateTable(_) => "CREATE TABLE",
+        Statement::CreateIndex(_) => "CREATE INDEX",
+        Statement::CreateView(_) => "CREATE VIEW",
+        Statement::CreateVirtualTable(_) => "CREATE VIRTUAL TABLE",
+        Statement::CreateTrigger(_) => "CREATE TRIGGER",
+        Statement::Drop(_) => "DROP",
+        Statement::Alter(_) => "ALTER TABLE",
+        Statement::Begin(_) => "BEGIN",
+        Statement::Commit => "COMMIT",
+        Statement::Rollback => "ROLLBACK",
+        Statement::Savepoint(_) => "SAVEPOINT",
+        Statement::Release(_) => "RELEASE",
+        Statement::RollbackTo(_) => "ROLLBACK TO",
+        Statement::Pragma(_) => "PRAGMA",
+        Statement::Vacuum { .. } => "VACUUM",
+        Statement::Reindex { .. } => "REINDEX",
+        Statement::Analyze(_) => "ANALYZE",
+        Statement::Attach { .. } => "ATTACH",
+        Statement::Detach(_) => "DETACH",
+        Statement::Explain {
+            query_plan: true, ..
+        } => "EXPLAIN QUERY PLAN",
+        Statement::Explain { .. } => "EXPLAIN",
+    }
+}
+
 /// `SQLITE_SCHEMA` from `OP_Transaction`'s cookie check: the program was
 /// compiled against a stale schema and has done nothing yet.
 fn is_schema_changed(e: &crate::Error) -> bool {
@@ -166,12 +201,34 @@ fn is_schema_changed(e: &crate::Error) -> bool {
 }
 
 impl Connection {
-    /// Route supported statements to the VM (see the module docs).
+    /// Choose the engine for this connection: `true` runs every statement
+    /// the SQLite-port VM supports as a VDBE program (the default), `false`
+    /// runs everything on the legacy executor. Statements the VM declines
+    /// run on the legacy executor either way. An explicit choice overrides
+    /// the `GRAPHITESQL_VM` environment variable (whose `0` disables the VM
+    /// for connections that made none).
     pub fn set_use_vm(&self, on: bool) {
-        self.use_vm.set(on);
+        self.use_vm.set(Some(on));
     }
 
-    /// Whether statements are routed to the VM.
+    /// The fallback census ([`vm::census`]): the top-level statement `sql`
+    /// ended (`failed`: with an error). A no-op unless
+    /// `GRAPHITESQL_VM_TRACE` is set; pairs with `vm::census::begin`.
+    pub(super) fn vm_census_end(&self, sql: &str, failed: bool) {
+        if vm::census::enabled() {
+            if !self.use_vm() {
+                vm::census::decline("VM disabled on the connection");
+            }
+            vm::census::end(sql, failed, || match crate::sql::parse_one(sql) {
+                Ok(s) => statement_kind(&s),
+                Err(_) => "unparsed",
+            });
+        }
+    }
+
+    /// Whether statements are routed to the VM: the choice made with
+    /// [`set_use_vm`](Self::set_use_vm), else `true` unless the
+    /// environment has `GRAPHITESQL_VM=0`.
     pub fn use_vm(&self) -> bool {
         vm::vm_enabled(self.use_vm.get())
     }
@@ -231,38 +288,64 @@ impl Connection {
     /// collation sequence`, …), which is SQLite's answer for the statement and
     /// is returned as is rather than retried on legacy.
     fn vm_compile(&self, stmt: &Statement) -> Option<Result<Vdbe>> {
+        use vm::census::decline;
         if !self.vm_possible() {
+            decline("router: authorizer IGNORE answer, or a swapped TEMP/attached database");
             return None;
         }
         // The program's `OP_Transaction` cookie must be the cookie of the
         // catalog it is compiled from.
         if !self.vm_sync_schema() {
+            decline("router: schema reload failed");
             return None;
         }
         // planner package: the LIKE optimization is planned for the default
         // (case-insensitive) `like`; PRAGMA case_sensitive_like re-registers it.
         if self.case_sensitive_like {
+            decline("router: PRAGMA case_sensitive_like=ON");
             return None;
         }
         let cookie = self.backend.source().header().schema_cookie;
-        let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
+        let Ok(schema) = vm::schema::VmSchema::of(&self.schema, cookie) else {
+            decline("router: VmSchema::of failed");
+            return None;
+        };
+        let schema = self.vm_with_stats(schema);
+        let Some(a_db) = self.vm_a_db() else {
+            decline("router: vm_a_db() (TEMP/attached database not modelled)");
+            return None;
+        };
         let ctx = vm::codegen::PrepareCtx {
             ignore_checks: self.ignore_check_constraints,
             db_flags: self.vm_db_flags(),
             sharable: self.shared_cache.is_some(),
             pre_update_hook: self.session.borrow().is_some(),
-            a_db: self.vm_a_db()?,
+            a_db,
             auth: self.vm_auth_replay(),
             ..Default::default()
         };
+        let declined = |m: &str| {
+            if vm::census::enabled() {
+                decline(&alloc::format!("router: VM error retried on legacy: {m}"));
+            }
+            None
+        };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
-            Ok(prog) => Some(Ok(prog)),
-            Err(crate::error::Error::Unsupported(_)) => None,
+            Ok(prog) => {
+                vm::census::compiled();
+                Some(Ok(prog))
+            }
+            Err(crate::error::Error::Unsupported(m)) => {
+                decline(m);
+                None
+            }
             // The VM's catalogue does not model `sqlite_schema`, virtual and
             // eponymous tables (`dbstat`, …) yet, so its "no such table" is
             // not authoritative: the legacy engine resolves the name or
             // reports the same error.
-            Err(crate::error::Error::Error(m)) if m.starts_with("no such table: ") => None,
+            Err(crate::error::Error::Error(m)) if m.starts_with("no such table: ") => {
+                declined("no such table")
+            }
             // Name-resolution errors whose source offset the VM does not
             // know (`ErrOffset::Unknown`: a `*` expansion, a reference the
             // AST built without a span): the legacy engine locates them and
@@ -274,7 +357,7 @@ impl Connection {
                     || m.starts_with("ambiguous column name: ")
                     || m.starts_with("wrong number of arguments to function ") =>
             {
-                None
+                declined(m.split(':').next().unwrap_or("wrong number of arguments"))
             }
             // An application-defined function may overload a built-in name
             // with another arity: the VM's catalogue does not have it.
@@ -283,7 +366,7 @@ impl Connection {
                     .and_then(|r| r.strip_suffix("()"))
                     .is_some_and(|f| self.has_app_function(f)) =>
             {
-                None
+                declined("application function overloading a built-in arity")
             }
             Err(e) => Some(Err(e)),
         }
@@ -302,7 +385,14 @@ impl Connection {
         matches: impl Fn(&Statement) -> bool,
         make: impl FnOnce() -> Statement,
     ) -> Option<Result<Rc<Vdbe>>> {
-        if !self.vm_possible() || !self.vm_sync_schema() {
+        if !self.vm_possible() {
+            vm::census::decline(
+                "router: authorizer IGNORE answer, or a swapped TEMP/attached database",
+            );
+            return None;
+        }
+        if !self.vm_sync_schema() {
+            vm::census::decline("router: schema reload failed");
             return None;
         }
         // The cache is keyed by the main catalog: with a TEMP or attached
@@ -311,8 +401,15 @@ impl Connection {
         if self.vm_has_aux_dbs() || self.auth_ignored.get() {
             return self.vm_compile(&make()).map(|r| r.map(Rc::new));
         }
-        let cache = self.vm_stmt_cache()?;
+        let Some(cache) = self.vm_stmt_cache() else {
+            vm::census::decline("router: no statement cache for the catalog");
+            return None;
+        };
         if let Some(hit) = cache.lookup(&matches) {
+            if hit.is_none() && vm::census::enabled() {
+                // Known not to compile: compile again for the census reason.
+                let _ = self.vm_compile(&make());
+            }
             return hit.map(Ok);
         }
         let stmt = make();
@@ -586,6 +683,7 @@ impl Connection {
         params: &Params,
     ) -> Option<Result<QueryResult>> {
         if !self.use_vm() {
+            vm::census::decline("VM disabled on the connection");
             return None;
         }
         let prog = match self.vm_prepare_cached(
@@ -669,6 +767,7 @@ impl Connection {
         params: &Params,
         cache: Option<&VmStmtCache>,
     ) -> Option<Result<QueryResult>> {
+        vm::census::compiled();
         let mut bound = Vec::new();
         let vars = Self::vm_bind_ref(prog, params, &mut bound);
         let pager = match &self.backend {
@@ -707,6 +806,7 @@ impl Connection {
             // catalog and let the legacy engine run this execution; the next
             // one recompiles against the new schema.
             self.vm_sync_schema();
+            vm::census::decline("SQLITE_SCHEMA at run time: rerun on legacy");
             return None;
         }
         Some(r.map(|()| QueryResult {
@@ -735,6 +835,7 @@ impl Connection {
     /// Returns the number of changed rows.
     pub(super) fn vm_dml(&mut self, stmt: &Statement, params: &Params) -> Option<Result<usize>> {
         if !self.use_vm() {
+            vm::census::decline("VM disabled on the connection");
             return None;
         }
         // UPDATE OR <conflict>: OR FAIL / OR ROLLBACK are honoured through
@@ -747,6 +848,7 @@ impl Connection {
             return None;
         }
         if !matches!(self.backend, Backend::Write(_)) {
+            vm::census::decline("router: DML on a read-only backend");
             return None;
         }
         let prog = match self.vm_prepare_cached(|s| s == stmt, || stmt.clone())? {
@@ -758,6 +860,7 @@ impl Connection {
         // reports for rowid tables only.
         let hook = self.session.borrow().is_some();
         if hook && writes_without_rowid(&prog) {
+            vm::census::decline("router: session pre-update hook on a WITHOUT ROWID write");
             return None;
         }
         self.stmt_keep_partial.set(false);
@@ -765,6 +868,7 @@ impl Connection {
         if !prog.uses_stmt_journal {
             self.skip_stmt_savepoint();
         }
+        vm::census::compiled();
         let mut bound = Vec::new();
         let vars = Self::vm_bind_ref(&prog, params, &mut bound);
         // Row changes are recorded for the update hook and open blob handles
@@ -856,6 +960,7 @@ impl Connection {
             // catalog and let the legacy engine run this execution; the next
             // one recompiles against the new schema.
             self.vm_sync_schema();
+            vm::census::decline("SQLITE_SCHEMA at run time: rerun on legacy");
             return None;
         }
         // RETURNING rows are only kept when the statement succeeded.

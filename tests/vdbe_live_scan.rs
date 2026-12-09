@@ -79,7 +79,7 @@ const VDBE_QUERIES: &[&str] = &[
 
 /// Whether `q` selects a rowid alias (`rowid`/`_rowid_`/`oid`) of an
 /// INTEGER PRIMARY KEY table. SQLite names such a result column after the
-/// IPK column (`SELECT rowid FROM t` → `id`); the new VM (`GRAPHITESQL_VM=1`)
+/// IPK column (`SELECT rowid FROM t` → `id`); the new VM (the default engine)
 /// does too, while the legacy engines name it as written — so the column
 /// names of these queries are not compared between engines (their rows are,
 /// and `live_scan_matches_sqlite3` checks the names against sqlite3 when the
@@ -91,7 +91,7 @@ fn selects_rowid_alias(q: &str) -> bool {
 }
 
 fn new_vm() -> bool {
-    std::env::var("GRAPHITESQL_VM").is_ok_and(|v| v == "1")
+    std::env::var("GRAPHITESQL_VM").as_deref() != Ok("0")
 }
 
 fn setup() -> Connection {

@@ -90,15 +90,17 @@
 //!
 //! # Routing (migration)
 //!
-//! `vm_enabled` decides whether a connection tries the VM: it is on when
-//! `Connection::set_use_vm(true)` was called or the `GRAPHITESQL_VM`
-//! environment variable is `1` (std builds; for tests). When on, `query` /
-//! `execute` hand the parsed statement to `codegen::sqlite3_prepare`; if that
-//! returns `Unsupported` the legacy engine runs the statement instead. Plain
-//! `EXPLAIN` always tries the VM's code generator first (whether or not the VM
-//! executes statements), so every newly ported shape immediately lists
-//! SQLite's exact program. As subsystems land, the VM becomes the default and
-//! the legacy executor shrinks to nothing.
+//! `vm_enabled` decides whether a connection tries the VM. The VM is the
+//! default engine: it is on unless the connection called
+//! `Connection::set_use_vm(false)` or (std builds, no explicit per-connection
+//! choice) the `GRAPHITESQL_VM` environment variable is `0`. When on,
+//! `query` / `execute` hand the parsed statement to `codegen::sqlite3_prepare`;
+//! if that returns `Unsupported` the legacy engine runs the statement instead.
+//! Plain `EXPLAIN` always tries the VM's code generator first (whether or not
+//! the VM executes statements), so every newly ported shape immediately lists
+//! SQLite's exact program. As the remaining shapes are ported the legacy
+//! executor shrinks to nothing; `census` (`GRAPHITESQL_VM_TRACE`) lists the
+//! statements that still fall back, and why (`docs/vm-fallbacks.md`).
 //!
 //! # Parity gates
 //!
@@ -132,6 +134,7 @@
 // Opcode, flag and structure-field names keep their C spelling (`OP_Init`).
 #![allow(non_upper_case_globals)]
 
+pub mod census;
 pub mod codegen;
 pub mod opcodes;
 pub mod planner;
@@ -139,22 +142,26 @@ pub mod rename;
 pub mod schema;
 pub mod vdbe;
 
-/// Whether `GRAPHITESQL_VM=1` is set in the environment (std builds only).
-/// Read once per process.
+/// The default engine for connections that made no choice of their own:
+/// the VM, unless `GRAPHITESQL_VM=0` is set in the environment (std builds
+/// only). Read once per process.
 #[cfg(feature = "std")]
 pub fn vm_env_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("GRAPHITESQL_VM").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| !matches!(std::env::var("GRAPHITESQL_VM").as_deref(), Ok("0")))
 }
 
-/// Whether `GRAPHITESQL_VM=1` is set (always `false` without `std`).
+/// The default engine for connections that made no choice of their own
+/// (always the VM without `std`).
 #[cfg(not(feature = "std"))]
 pub fn vm_env_enabled() -> bool {
-    false
+    true
 }
 
-/// Whether a connection whose own switch is `conn_flag` should try the VM.
-pub fn vm_enabled(conn_flag: bool) -> bool {
-    conn_flag || vm_env_enabled()
+/// Whether a connection whose own switch is `conn_flag` should try the VM:
+/// its explicit choice (`Connection::set_use_vm`), else the environment's
+/// default ([`vm_env_enabled`]).
+pub fn vm_enabled(conn_flag: Option<bool>) -> bool {
+    conn_flag.unwrap_or_else(vm_env_enabled)
 }

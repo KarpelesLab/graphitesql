@@ -399,12 +399,12 @@ impl Connection {
             auth: self.vm_auth_replay(),
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
-            Ok(prog) => Some(Ok(prog)),
-            Err(Error::Unsupported(_m)) => {
-                #[cfg(feature = "std")]
-                if std::env::var_os("GRAPHITESQL_VM_TRACE").is_some() {
-                    std::eprintln!("vm: DDL not compiled: {_m}");
-                }
+            Ok(prog) => {
+                vm::census::compiled();
+                Some(Ok(prog))
+            }
+            Err(Error::Unsupported(m)) => {
+                vm::census::decline(m);
                 None
             }
             Err(e) => Some(Err(e)),
@@ -637,6 +637,9 @@ impl Connection {
             || !matches!(self.backend, Backend::Write(_))
             || self.foreign_keys
         {
+            if self.foreign_keys {
+                vm::census::decline("router: DDL with PRAGMA foreign_keys=ON");
+            }
             return None;
         }
         // SQLITE_LIMIT_TRIGGER_STEPS (`trigger … contains too many steps`)
@@ -726,11 +729,8 @@ impl Connection {
         match r {
             // An unported opcode branch: the statement savepoint undid the
             // program's writes, so the legacy engine runs the statement.
-            Err(Error::Unsupported(_m)) => {
-                #[cfg(feature = "std")]
-                if std::env::var_os("GRAPHITESQL_VM_TRACE").is_some() {
-                    std::eprintln!("vm: DDL fell back at run time: {_m}");
-                }
+            Err(Error::Unsupported(m)) => {
+                vm::census::decline(m);
                 None
             }
             r => Some(r),

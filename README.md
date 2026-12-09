@@ -14,9 +14,13 @@ format**.
 > **Status: read + write working, with a broad SQL engine**, verified
 > differentially against the real `sqlite3` CLI (a 1,600+ query corpus plus 360+
 > focused suites). graphitesql opens real SQLite files and **creates databases**
-> that `sqlite3` opens with `PRAGMA integrity_check = ok`. `SELECT` executes
-> through a register-machine **VDBE engine by default**, falling back to the
-> tree-walker for shapes it does not yet compile.
+> that `sqlite3` opens with `PRAGMA integrity_check = ok`. Statements compile
+> to the **same VDBE program SQLite 3.55 emits** and run on a port of its
+> virtual machine (`src/vm`) by default; shapes the port does not compile yet
+> fall back to the legacy executor. `GRAPHITESQL_VM=0` (or
+> `Connection::set_use_vm(false)`) runs everything on the legacy executor, and
+> `GRAPHITESQL_VM_TRACE=1` (or `=<file>`) lists the statements that fall back
+> ([docs/vm-fallbacks.md](docs/vm-fallbacks.md)).
 
 **What works** (full capability list and forward plan in **[ROADMAP.md](ROADMAP.md)**):
 

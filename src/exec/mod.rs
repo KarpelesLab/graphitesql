@@ -243,9 +243,9 @@ pub struct Connection {
     /// Re-entrancy depth of trigger firing (the total-recursion cap, SQLite's
     /// `SQLITE_MAX_TRIGGER_DEPTH`).
     trigger_depth: core::cell::Cell<usize>,
-    /// Run supported statements on the SQLite-port VM (`src/vm`) instead of
-    /// the legacy executor (`Connection::set_use_vm`, or `GRAPHITESQL_VM=1`).
-    use_vm: core::cell::Cell<bool>,
+    /// The connection's explicit engine choice (`Connection::set_use_vm`):
+    /// `None` follows the default (the VM unless `GRAPHITESQL_VM=0`).
+    use_vm: core::cell::Cell<Option<bool>>,
     /// Names of the triggers currently executing (the firing stack). With
     /// `recursive_triggers = OFF` (the default) a trigger does not re-enter itself,
     /// so a trigger already on this stack is skipped; a *different* trigger still
@@ -781,7 +781,7 @@ impl Connection {
             query_only: false,
             ignore_check_constraints: false,
             trigger_depth: core::cell::Cell::new(0),
-            use_vm: core::cell::Cell::new(false),
+            use_vm: core::cell::Cell::new(None),
             active_triggers: core::cell::RefCell::new(Vec::new()),
             fk_depth: core::cell::Cell::new(0),
             defer_foreign_keys: core::cell::Cell::new(false),
@@ -874,7 +874,7 @@ impl Connection {
             query_only: false,
             ignore_check_constraints: false,
             trigger_depth: core::cell::Cell::new(0),
-            use_vm: core::cell::Cell::new(false),
+            use_vm: core::cell::Cell::new(None),
             active_triggers: core::cell::RefCell::new(Vec::new()),
             fk_depth: core::cell::Cell::new(0),
             defer_foreign_keys: core::cell::Cell::new(false),
@@ -4502,8 +4502,10 @@ impl Connection {
     /// Like [`query`](Self::query) but with bound parameters.
     pub fn query_params(&self, sql: &str, params: &Params) -> Result<QueryResult> {
         crate::util::stack::enter();
-        self.query_params_inner(sql, params)
-            .map_err(|e| self.locate_error(sql, e))
+        crate::vm::census::begin();
+        let r = self.query_params_inner(sql, params);
+        self.vm_census_end(sql, r.is_err());
+        r.map_err(|e| self.locate_error(sql, e))
     }
 
     /// Give a position-less name-resolution error the source offset SQLite
@@ -6883,6 +6885,7 @@ impl Connection {
             self.settle_blob_tx()?;
         }
         crate::util::stack::enter();
+        crate::vm::census::begin();
         self.exec_depth.set(self.exec_depth.get() + 1);
         let r = if self.shared_cache.is_some() {
             let r = (if self.exec_depth.get() == 1 {
@@ -6899,6 +6902,7 @@ impl Connection {
             self.execute_params_inner(sql, params)
         };
         let r = r.map_err(|e| self.classify_constraint(e));
+        self.vm_census_end(sql, r.is_err());
         self.exec_depth.set(self.exec_depth.get() - 1);
         self.shared_cache_end();
         // Record the on-disk change counter this connection's own statement left
@@ -7935,8 +7939,10 @@ impl Connection {
     /// effects). Errors on `SELECT`/DDL — use [`query`](Self::query) or
     /// [`execute`](Self::execute) for those.
     pub fn execute_returning(&mut self, sql: &str, params: &Params) -> Result<QueryResult> {
-        self.execute_returning_inner(sql, params)
-            .map_err(|e| self.classify_constraint(e))
+        crate::vm::census::begin();
+        let r = self.execute_returning_inner(sql, params);
+        self.vm_census_end(sql, r.is_err());
+        r.map_err(|e| self.classify_constraint(e))
     }
 
     fn execute_returning_inner(&mut self, sql: &str, params: &Params) -> Result<QueryResult> {
