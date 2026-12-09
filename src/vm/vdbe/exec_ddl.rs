@@ -78,11 +78,11 @@ pub struct DdlExec {
     // ALTER TABLE area (added at the end).
     /// Input: the `db->flags` bits the ALTER TABLE functions read.
     pub rename_flags: crate::vm::rename::RenameFlags,
-    /// The in-memory schema the ALTER TABLE functions see: read from the
-    /// database at the first call and again after each `OP_ParseSchema`
-    /// (the catalog of the connection, which the program's own
-    /// `sqlite_schema` writes do not change until then).
-    pub rename_schema: Option<alloc::rc::Rc<crate::schema::Schema>>,
+    /// The in-memory schemas the ALTER TABLE functions see (every
+    /// database): read from the databases at the first call and again after
+    /// each `OP_ParseSchema` (the catalogs of the connection, which the
+    /// program's own `sqlite_schema` writes do not change until then).
+    pub rename_schema: Option<alloc::rc::Rc<crate::vm::rename::RenameDbs>>,
     // PRAGMA area (added at the end).
     /// Input (`OP_JournalMode`): the journal of each database, by `iDb`
     /// (`None`: not open, or not supplied: `journal_mode` is main's).
@@ -310,10 +310,25 @@ impl VdbeExec<'_> {
         let schema = match &self.ddl.rename_schema {
             Some(s) => s.clone(),
             None => {
-                let s = alloc::rc::Rc::new(match &env.main {
-                    super::exec::PagerRef::Read(p) => crate::schema::Schema::read(*p)?,
-                    super::exec::PagerRef::Write(w) => crate::schema::Schema::read(&**w)?,
-                });
+                let read =
+                    |p: &super::exec::PagerRef| -> Result<alloc::rc::Rc<crate::schema::Schema>> {
+                        Ok(alloc::rc::Rc::new(match p {
+                            super::exec::PagerRef::Read(p) => crate::schema::Schema::read(*p)?,
+                            super::exec::PagerRef::Write(w) => crate::schema::Schema::read(&**w)?,
+                        }))
+                    };
+                // db->aDb: main, then TEMP and the attached databases.
+                let mut schemas = alloc::vec![Some(read(&env.main)?)];
+                for a in &env.aux {
+                    schemas.push(match a {
+                        Some(p) => Some(read(p)?),
+                        None => None,
+                    });
+                }
+                let s = alloc::rc::Rc::new(crate::vm::rename::RenameDbs::new(
+                    schemas,
+                    self.p.vtab_db_names.clone(),
+                ));
                 self.ddl.rename_schema = Some(s.clone());
                 s
             }

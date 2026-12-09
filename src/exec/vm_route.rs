@@ -67,8 +67,8 @@ struct VmStmtCache {
 /// [`Connection::vm_stmt_cache`]): the header's schema cookie, `PRAGMA
 /// ignore_check_constraints`, the `db->flags` the code generator reads,
 /// shared-cache mode, whether a pre-update hook is installed, and the
-/// other databases ([`AuxKey`]).
-type CacheKey = (u32, bool, u32, bool, bool, AuxKey);
+/// other databases ([`AuxKey`]), and the `like` PRAGMA case_sensitive_like registered.
+type CacheKey = (u32, bool, u32, bool, bool, AuxKey, Option<bool>);
 
 /// The TEMP and attached databases a program was compiled against: the
 /// attach generation (`Connection::vm_aux_gen`) and the schema cookie of
@@ -89,6 +89,7 @@ fn cache_key_eq(a: &CacheKey, b: &CacheKey) -> bool {
         && a.3 == b.3
         && a.4 == b.4
         && a.5.0 == b.5.0
+        && a.6 == b.6
         && x.len() == y.len()
         && (x.is_empty() || x == y)
 }
@@ -344,12 +345,6 @@ impl Connection {
             decline("router: schema reload failed");
             return None;
         }
-        // planner package: the LIKE optimization is planned for the default
-        // (case-insensitive) `like`; PRAGMA case_sensitive_like re-registers it.
-        if self.case_sensitive_like {
-            decline("router: PRAGMA case_sensitive_like=ON");
-            return None;
-        }
         let cookie = self.backend.source().header().schema_cookie;
         let Ok(schema) = vm::schema::VmSchema::of(&self.schema, cookie) else {
             decline("router: VmSchema::of failed");
@@ -375,6 +370,7 @@ impl Connection {
                 .collect(),
             explain: self.misc.explain.get(),
             conn_ext: Some(Rc::clone(&self.misc.ext)),
+            like_case: self.vm_like_case(),
             ..Default::default()
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
@@ -488,6 +484,9 @@ impl Connection {
             self.session.borrow().is_some(),
             // TEMP and the attached databases (VM-cache).
             self.vm_aux_key(),
+            // PRAGMA case_sensitive_like's `like` (sqlite3CreateFunc expires
+            // the prepared statements).
+            self.vm_like_case(),
         );
         let caches = self.schema.memo_slot(VmStmtCaches::default);
         let mut v = caches.0.borrow_mut();
@@ -585,6 +584,15 @@ impl Connection {
     }
 
     /// Triggers/FK area: the `db->flags` bits the code generator reads.
+    /// `Some(case_sensitive)` once PRAGMA case_sensitive_like re-registered
+    /// `like` on the connection ([`PrepareCtx::like_case`](vm::codegen::PrepareCtx)).
+    pub(super) fn vm_like_case(&self) -> Option<bool> {
+        self.vm_pragma
+            .borrow()
+            .like_registered
+            .then_some(self.case_sensitive_like)
+    }
+
     pub(super) fn vm_db_flags(&self) -> u32 {
         use vm::codegen::trigger::{SQLITE_DeferFKs, SQLITE_ForeignKeys, SQLITE_RecTriggers};
         let mut f = 0;
@@ -637,6 +645,7 @@ impl Connection {
             db_flags: self.vm_db_flags(),
             sharable: self.shared_cache.is_some(),
             pre_update_hook: self.session.borrow().is_some(),
+            like_case: self.vm_like_case(),
             ..Default::default()
         };
         vm::codegen::sqlite3_prepare_ctx(&stmt, schema, ctx).map(|_| ())
@@ -692,8 +701,13 @@ impl Connection {
         }
         let cookie = self.backend.source().header().schema_cookie;
         let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
-        let plan =
-            vm::planner::explain::sqlite3_prepare_eqp_db(stmt, schema, self.vm_a_db()?).ok()?;
+        let plan = vm::planner::explain::sqlite3_prepare_eqp_db(
+            stmt,
+            schema,
+            self.vm_a_db()?,
+            self.vm_like_case(),
+        )
+        .ok()?;
         Some(Ok(QueryResult {
             columns: ["id", "parent", "notused", "detail"]
                 .iter()
@@ -1133,6 +1147,7 @@ impl Connection {
             autocommit: self.is_autocommit(),
             conn_udfs: Some(&udfs),
             misc: Some(&self.misc),
+            ddl_calls: None,
         };
         if !matches!(self.backend, Backend::Write(_)) {
             return None;
@@ -1537,6 +1552,80 @@ pub(super) struct DmlFuncHost<'a> {
     /// The connection's statements and `carray` bindings (`sqlite_stmt`,
     /// `carray`).
     pub(super) misc: Option<&'a crate::vtab::vm_stmt::ConnMisc>,
+    // DDL nested statements (appended field):
+    /// The statements a schema-changing program prepares while it runs
+    /// (`pragma_quick_check`'s `PRAGMA`, `sqlite_check_type`'s `SELECT`),
+    /// which the program suspends on (see [`DdlHostCalls`]); `None`: they
+    /// are not available.
+    pub(super) ddl_calls: Option<&'a DdlHostCalls>,
+}
+
+/// A statement a running schema-changing program prepares against the
+/// schema its `OP_ParseSchema` reloaded (`sqlite3_prepare` inside
+/// `pragmaVtabFilter` / `checkTypeFunc`).
+#[derive(Debug, Clone)]
+pub(super) enum DdlHostCall {
+    /// `PRAGMA [schema.]name[=arg]` (`pragmaVtabFilter`).
+    Pragma {
+        schema: Option<String>,
+        name: String,
+        arg: Option<Value>,
+    },
+    /// A query, whose rows are the result.
+    Query(String),
+}
+
+/// The calls of [`DdlHostCall`] while a schema-changing program runs: the
+/// connection's pager is borrowed by the program, so the call suspends it
+/// (reported as [`vm::vdbe::exec::UDF_SUSPEND`], the instruction is
+/// re-executed); the caller reloads the catalog from the pager, runs the
+/// statement with the connection and stores its rows for the
+/// re-execution.
+#[derive(Default)]
+pub(super) struct DdlHostCalls {
+    /// The call the program is suspended on.
+    pub(super) call: core::cell::RefCell<Option<DdlHostCall>>,
+    /// The rows of that call, for the re-executed instruction.
+    pub(super) result: core::cell::RefCell<Option<Result<Vec<Vec<Value>>>>>,
+}
+
+impl DdlHostCalls {
+    /// The rows of `call`: the stored result of the suspended call, or a
+    /// suspension.
+    fn rows(&self, call: DdlHostCall) -> Result<Vec<Vec<Value>>> {
+        if let Some(r) = self.result.borrow_mut().take() {
+            return r;
+        }
+        *self.call.borrow_mut() = Some(call);
+        Err(crate::error::Error::Unsupported(
+            vm::vdbe::exec::UDF_SUSPEND,
+        ))
+    }
+}
+
+/// `checkTypeFunc` (alter.c), `sqlite_check_type(DB, TAB, COL, TYPE)`: 1
+/// when the first row of `DB.TAB` has a value of `COL` whose `typeof()` is
+/// not `TYPE`, else NULL.
+fn check_type_func(calls: &DdlHostCalls, args: &[Value]) -> Result<Value> {
+    let text = |i: usize| match args.get(i) {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(super::eval::to_text(v)),
+    };
+    let (Some(z_db), Some(z_tab), Some(z_col), Some(z_type)) = (text(0), text(1), text(2), text(3))
+    else {
+        return Ok(Value::Null);
+    };
+    let w = |z: &str| z.replace('"', "\"\"");
+    let rows = calls.rows(DdlHostCall::Query(alloc::format!(
+        "SELECT typeof(\"{}\") FROM \"{}\".\"{}\" LIMIT 1",
+        w(&z_col),
+        w(&z_db),
+        w(&z_tab)
+    )))?;
+    Ok(match rows.first().and_then(|r| r.first()) {
+        Some(v) if !super::eval::to_text(v).eq_ignore_ascii_case(&z_type) => Value::Integer(1),
+        _ => Value::Null,
+    })
 }
 
 /// The functions registered with a connection argument
@@ -1619,6 +1708,11 @@ impl super::eval::Subqueries for DmlFuncHost<'_> {
         if let Some(f) = self.functions.get(name) {
             return Some(f(args));
         }
+        if name == "sqlite_check_type"
+            && let Some(calls) = self.ddl_calls
+        {
+            return Some(check_type_func(calls, args));
+        }
         let udfs = self.conn_udfs?;
         if !udfs.functions.contains_key(name) {
             return None;
@@ -1630,6 +1724,19 @@ impl super::eval::Subqueries for DmlFuncHost<'_> {
         Some(Err(crate::error::Error::Unsupported(
             vm::vdbe::exec::UDF_SUSPEND,
         )))
+    }
+    fn vtab_pragma_rows(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        arg: Option<&Value>,
+    ) -> Option<Result<Vec<Vec<Value>>>> {
+        let calls = self.ddl_calls?;
+        Some(calls.rows(DdlHostCall::Pragma {
+            schema: schema.map(String::from),
+            name: String::from(name),
+            arg: arg.cloned(),
+        }))
     }
     fn vm_autocommit(&self) -> bool {
         self.autocommit

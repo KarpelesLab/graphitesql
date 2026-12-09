@@ -421,6 +421,10 @@ pub struct Upsert {
     pub target_where: Option<Expr>,
     /// What to do on conflict.
     pub action: UpsertAction,
+    // Error offsets (appended field):
+    /// The source span of each [`target`](Self::target) name (where
+    /// `no such column` puts its caret).
+    pub target_spans: Vec<Span>,
 }
 
 /// The action of an `ON CONFLICT … DO …` clause.

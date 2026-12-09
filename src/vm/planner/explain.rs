@@ -61,7 +61,7 @@ fn op_has_unported_plan_line(op: &VdbeOp, dml: bool) -> bool {
 
 /// Compile `stmt` for `EXPLAIN QUERY PLAN` and return its plan rows.
 pub fn sqlite3_prepare_eqp(stmt: &Statement, schema: Rc<VmSchema>) -> Result<Vec<EqpRow>> {
-    sqlite3_prepare_eqp_db(stmt, schema, Vec::new())
+    sqlite3_prepare_eqp_db(stmt, schema, Vec::new(), None)
 }
 
 /// [`sqlite3_prepare_eqp`] with the other databases of the connection
@@ -70,11 +70,14 @@ pub fn sqlite3_prepare_eqp_db(
     stmt: &Statement,
     schema: Rc<VmSchema>,
     a_db: Vec<crate::vm::codegen::VmDb>,
+    like_case: Option<bool>,
 ) -> Result<Vec<EqpRow>> {
     if !eqp_shape_ok(stmt) {
         return Err(Error::Unsupported("vm: EXPLAIN QUERY PLAN of this shape"));
     }
     let mut p = Parse::new(schema);
+    // PRAGMA case_sensitive_like's `like` (PrepareCtx::like_case).
+    p.vars.like_case = like_case;
     if !a_db.is_empty() {
         p.vars.a_db = Some(Rc::new(a_db));
     }

@@ -915,12 +915,13 @@ fn locate_table_noerr(p: &mut Parse, z: &str, z_db: Option<&str>) -> Result<Opti
     if let Some(i) = super::build::schema_table_db(p, z_db, z) {
         return Ok(Some(Rc::new(super::ddl::schema_table_of(i)?)));
     }
-    if z.len() >= 7 && z[..7].eq_ignore_ascii_case("sqlite_") {
-        return Err(Error::Unsupported("vm: PRAGMA on an unmodelled table"));
-    }
-    // An eponymous virtual table (`dbstat`, `json_each`, `pragma_*`, …).
+    // An eponymous virtual table (`dbstat`, `json_each`, `pragma_*`,
+    // `sqlite_dbpage`, …).
     if let Some(t) = super::vtab::sqlite3_vtab_eponymous_table(z, p.vars.conn_ext.as_deref())? {
         return Ok(Some(t));
+    }
+    if z.len() >= 7 && z[..7].eq_ignore_ascii_case("sqlite_") {
+        return Ok(None);
     }
     match () {
         _ if is_eponymous_vtab(z) => Err(Error::Unsupported(
@@ -2611,6 +2612,10 @@ pub struct PragmaExtra {
     /// The router's capture of a pragma program's result rows
     /// (`Connection::execute_pragma`).
     pub captured: Option<crate::exec::QueryResult>,
+    /// `PRAGMA case_sensitive_like` ran with a value: `like` is the
+    /// connection's (`sqlite3RegisterLikeFunctions`), no longer the
+    /// built-in (constant) one.
+    pub like_registered: bool,
 }
 
 impl Default for PragmaExtra {
@@ -2628,6 +2633,7 @@ impl Default for PragmaExtra {
             tbl_hash: Vec::new(),
             tbl_hash_gen: 0,
             captured: None,
+            like_registered: false,
         }
     }
 }

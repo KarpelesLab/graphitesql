@@ -63,9 +63,16 @@ pub fn upserts_from_ast(p: &mut Parse, list: &[ast::Upsert]) -> Result<Vec<Upser
             None
         } else {
             let mut l = ExprList::default();
-            for name in &u.target {
+            for (k, name) in u.target.iter().enumerate() {
                 let mut e = Expr::leaf(TK_ID);
                 e.u_token = Some(name.clone());
+                // The token's offset (tokenExpr), or EP_FromDDL in a
+                // trigger body.
+                if p.vars.from_ddl {
+                    e.flags |= crate::vm::codegen::tree::EP_FromDDL;
+                } else if let Some(Some((start, _))) = u.target_spans.get(k).map(|s| s.0) {
+                    e.w_i_ofst = i32::try_from(start).unwrap_or(-1);
+                }
                 l.append(e);
             }
             Some(l)

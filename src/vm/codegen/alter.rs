@@ -7,7 +7,7 @@
 //! functions, which the VM does not provide yet: they return `Unsupported`.
 
 use super::Parse;
-use super::ddl::{check_main_schema, find_table_obj, quote_q, sqlite3_change_cookie};
+use super::ddl::{find_index_obj_in, find_table_obj_in, quote_q, sqlite3_change_cookie};
 use crate::error::{Error, Result};
 use crate::schema::ObjectType;
 use crate::sql::ast::{self, ColumnConstraint, Statement};
@@ -29,6 +29,9 @@ const INITFLAG_ALTER_DROP: u16 = 2;
 
 /// `ALTER TABLE`.
 pub fn sqlite3_alter(p: &mut Parse, a: &ast::Alter) -> Result<()> {
+    // The ALTER TABLE functions resolve names in every database
+    // (`zDbSName`, by `iDb`).
+    p.v.vtab_db_names = (0..p.n_db()).map(|i| String::from(p.db_name(i))).collect();
     match &a.action {
         ast::AlterAction::AddColumn(col, _) => sqlite3_alter_add_column(p, a, col),
         ast::AlterAction::RenameTable(new) => sqlite3_alter_rename_table(p, a, new),
@@ -59,6 +62,10 @@ fn fail<T>(p: &mut Parse, msg: String) -> Result<T> {
 /// What `sqlite3LocateTableItem` found for an `ALTER TABLE` target.
 struct Target {
     obj: crate::schema::SchemaObject,
+    /// The database holding it (`iDb`).
+    i_db: i32,
+    /// Its name (`zDbSName`).
+    z_db: String,
     view: bool,
     /// `IsVirtual(pTab)`.
     virt: bool,
@@ -72,16 +79,24 @@ fn is_virtual_obj(obj: &crate::schema::SchemaObject) -> bool {
         })
 }
 
-/// `sqlite3LocateTableItem` of the table an `ALTER TABLE` names (main
-/// database only; a virtual table is not ported).
+/// `sqlite3LocateTableItem` of the table an `ALTER TABLE` names: in the
+/// database named, else the first holding it (TEMP, main, then the
+/// attached ones).
 fn locate_target(p: &mut Parse, a: &ast::Alter) -> Result<Target> {
-    check_main_schema(a.schema.as_deref())?;
-    let Some(obj) = find_table_obj(p, &a.table).cloned() else {
+    let found = p
+        .db_search_order(a.schema.as_deref())
+        .into_iter()
+        .find_map(|i| find_table_obj_in(p, i, &a.table).map(|o| (i, o.clone())));
+    let Some((i_db, obj)) = found else {
         // sqlite3LocateTableItem finds the schema tables (under their
         // canonical names), which the VM catalog does not model; every
         // ALTER form then fails isAlterableTable on them.
-        let schema = a.schema.as_deref().map(str::to_ascii_lowercase);
-        let canonical = match (schema.as_deref(), a.table.to_ascii_lowercase().as_str()) {
+        let schema = a.schema.as_deref().map(|s| match p.find_db_name(s) {
+            Some(1) => "temp",
+            Some(_) => "main",
+            None => "?",
+        });
+        let canonical = match (schema, a.table.to_ascii_lowercase().as_str()) {
             (Some("temp"), "sqlite_master" | "sqlite_schema")
             | (None | Some("temp"), "sqlite_temp_master" | "sqlite_temp_schema") => {
                 Some("sqlite_temp_master")
@@ -100,7 +115,13 @@ fn locate_target(p: &mut Parse, a: &ast::Alter) -> Result<Target> {
     };
     let view = obj.obj_type == ObjectType::View;
     let virt = is_virtual_obj(&obj);
-    Ok(Target { obj, view, virt })
+    Ok(Target {
+        obj,
+        i_db,
+        z_db: String::from(p.db_name(i_db)),
+        view,
+        virt,
+    })
 }
 
 /// `isAlterableTable`.
@@ -209,7 +230,7 @@ fn rename_fix_quotes(p: &mut Parse, z_db: &str, b_temp: bool) -> Result<()> {
 /// `renameReloadSchema`.
 fn rename_reload_schema(p: &mut Parse, i_db: i32, p5: u16) {
     sqlite3_change_cookie(p, i_db);
-    let dbs: &[i32] = if i_db != 1 { &[0, 1] } else { &[1] };
+    let dbs: &[i32] = if i_db != 1 { &[i_db, 1] } else { &[1] };
     for &db in dbs {
         p.v.add_op4(OP_ParseSchema, db, 0, 0, P4::NotUsed);
         p.v.change_p5(p5);
@@ -220,13 +241,9 @@ fn rename_reload_schema(p: &mut Parse, i_db: i32, p5: u16) {
 /// `sqlite3AlterRenameTable`.
 fn sqlite3_alter_rename_table(p: &mut Parse, a: &ast::Alter, z_name: &str) -> Result<()> {
     let t = locate_target(p, a)?;
-    let z_db = "main";
-    let i_db = 0;
-    if find_table_obj(p, z_name).is_some()
-        || p.ddl
-            .objects
-            .iter()
-            .any(|o| o.obj_type == ObjectType::Index && o.name.eq_ignore_ascii_case(z_name))
+    let (i_db, z_db) = (t.i_db, t.z_db.clone());
+    let z_db = z_db.as_str();
+    if find_table_obj_in(p, i_db, z_name).is_some() || find_index_obj_in(p, i_db, z_name).is_some()
     {
         return fail(
             p,
@@ -284,7 +301,7 @@ fn sqlite3_alter_rename_table(p: &mut Parse, a: &ast::Alter, z_name: &str) -> Re
             tmp = (i_db == 1) as i32,
         ),
     )?;
-    if find_table_obj(p, "sqlite_sequence").is_some() {
+    if find_table_obj_in(p, i_db, "sqlite_sequence").is_some() {
         super::ddl::sqlite3_nested_parse(
             p,
             &format!(
@@ -293,24 +310,27 @@ fn sqlite3_alter_rename_table(p: &mut Parse, a: &ast::Alter, z_name: &str) -> Re
             ),
         )?;
     }
-    super::ddl::sqlite3_nested_parse(
-        p,
-        &format!(
-            "UPDATE sqlite_temp_schema SET \
-             sql = sqlite_rename_table({qdb}, type, name, sql, {qtab}, {qname}, 1), \
-             tbl_name = CASE WHEN tbl_name={qtab} COLLATE nocase AND \
-               sqlite_rename_test({qdb}, sql, type, name, 1, 'after rename', 0) \
-             THEN {qname} ELSE tbl_name END \
-             WHERE type IN ('view', 'trigger')"
-        ),
-    )?;
+    // The views and triggers of TEMP, unless the table is TEMP's.
+    if i_db != 1 {
+        super::ddl::sqlite3_nested_parse(
+            p,
+            &format!(
+                "UPDATE sqlite_temp_schema SET \
+                 sql = sqlite_rename_table({qdb}, type, name, sql, {qtab}, {qname}, 1), \
+                 tbl_name = CASE WHEN tbl_name={qtab} COLLATE nocase AND \
+                   sqlite_rename_test({qdb}, sql, type, name, 1, 'after rename', 0) \
+                 THEN {qname} ELSE tbl_name END \
+                 WHERE type IN ('view', 'trigger')"
+            ),
+        )?;
+    }
     if let Some(vt) = p_vtab {
         let i = p.alloc_mem();
         p.v.load_string(i, z_name);
         p.v.add_op4(OP_VRename, i, 0, 0, crate::vm::vdbe::P4::Vtab(vt));
     }
     rename_reload_schema(p, i_db, INITFLAG_ALTER_RENAME);
-    rename_test_schema(p, z_db, false, "after rename", 0)
+    rename_test_schema(p, z_db, i_db == 1, "after rename", 0)
 }
 
 /// `isRowidAlias`.
@@ -335,8 +355,8 @@ fn sqlite3_alter_rename_column(
     let t = locate_target(p, a)?;
     is_alterable_table(p, &t.obj.name)?;
     is_real_table(p, &t, 0)?;
-    let z_db = "main";
-    let i_schema = 0;
+    let (i_schema, z_db) = (t.i_db, t.z_db.clone());
+    let z_db = z_db.as_str();
     if !auth_alter(p, z_db, &t.obj.name, None)? {
         return Ok(());
     }
@@ -349,8 +369,8 @@ fn sqlite3_alter_rename_column(
         let tok = action_token(p, "rename").unwrap_or_else(|| String::from(z_old));
         return fail(p, format!("no such column: \"{tok}\""));
     };
-    rename_test_schema(p, z_db, false, "", 0)?;
-    rename_fix_quotes(p, z_db, false)?;
+    rename_test_schema(p, z_db, i_schema == 1, "", 0)?;
+    rename_fix_quotes(p, z_db, i_schema == 1)?;
     p.may_abort();
     let has_rowid = !ct.without_rowid;
     is_rowid_alias(p, has_rowid, z_old, "rename from")?;
@@ -383,17 +403,19 @@ fn sqlite3_alter_rename_column(
             tmp = (i_schema == 1) as i32,
         ),
     )?;
-    super::ddl::sqlite3_nested_parse(
-        p,
-        &format!(
-            "UPDATE temp.sqlite_master SET \
-             sql = sqlite_rename_column(sql, type, name, {qdb}, {qtab}, {i_col}, {qnew}, {bq}, 1) \
-             WHERE type IN ('trigger', 'view')",
-            bq = if b_quote { 128 } else { 0 },
-        ),
-    )?;
+    if i_schema != 1 {
+        super::ddl::sqlite3_nested_parse(
+            p,
+            &format!(
+                "UPDATE temp.sqlite_master SET \
+                 sql = sqlite_rename_column(sql, type, name, {qdb}, {qtab}, {i_col}, {qnew}, {bq}, 1) \
+                 WHERE type IN ('trigger', 'view')",
+                bq = if b_quote { 128 } else { 0 },
+            ),
+        )?;
+    }
     rename_reload_schema(p, i_schema, INITFLAG_ALTER_RENAME);
-    rename_test_schema(p, z_db, false, "after rename", 1)
+    rename_test_schema(p, z_db, i_schema == 1, "after rename", 1)
 }
 
 /// `sqlite3AlterDropColumn`.
@@ -440,18 +462,18 @@ fn sqlite3_alter_drop_column(p: &mut Parse, a: &ast::Alter, z_col: &str) -> Resu
             format!("cannot drop column \"{z_col}\": no other columns exist"),
         );
     }
+    let (i_db, z_db) = (t.i_db, t.z_db.clone());
+    let z_db = z_db.as_str();
     let tab = p
-        .schema
+        .db_schema(i_db)
         .find_table(&t.obj.name)
         .cloned()
         .ok_or(Error::Unsupported("vm: DROP COLUMN of an unported table"))?;
-    let z_db = "main";
-    let i_db = 0;
     if !auth_alter(p, z_db, &t.obj.name, Some(z_col))? {
         return Ok(());
     }
-    rename_test_schema(p, z_db, false, "", 0)?;
-    rename_fix_quotes(p, z_db, false)?;
+    rename_test_schema(p, z_db, i_db == 1, "", 0)?;
+    rename_fix_quotes(p, z_db, i_db == 1)?;
     super::ddl::sqlite3_nested_parse(
         p,
         &format!(
@@ -462,7 +484,7 @@ fn sqlite3_alter_drop_column(p: &mut Parse, a: &ast::Alter, z_col: &str) -> Resu
         ),
     )?;
     rename_reload_schema(p, i_db, INITFLAG_ALTER_DROP);
-    rename_test_schema(p, z_db, false, "after drop column", 1)?;
+    rename_test_schema(p, z_db, i_db == 1, "after drop column", 1)?;
     if p.z_err_msg.is_some() {
         return Ok(());
     }
@@ -632,7 +654,8 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
     // sqlite3AlterBeginAddColumn: sqlite3LocateTableItem, not a virtual
     // table, not a view, isAlterableTable.
     let t = locate_target(p, a)?;
-    let i_db = 0;
+    let (i_db, z_db) = (t.i_db, t.z_db.clone());
+    let z_db = z_db.as_str();
     if t.virt {
         return fail(p, "virtual tables may not be altered".into());
     }
@@ -700,7 +723,7 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
     };
     let p_col = new.a_col.last().ok_or_else(unsupported)?;
     // sqlite3AlterFinishAddColumn.
-    if !auth_alter(p, "main", &obj.name, None)? {
+    if !auth_alter(p, z_db, &obj.name, None)? {
         return Ok(());
     }
     use crate::vm::schema::{COLFLAG_GENERATED, COLFLAG_PRIMKEY, COLFLAG_STORED};
@@ -747,24 +770,13 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
     } else if p_col.col_flags & COLFLAG_STORED != 0 {
         if_not_empty.push("cannot add a STORED column");
     }
-    // A STRICT table's typed DEFAULT (`sqlite_check_type`) is not ported,
-    // nor the `pragma_quick_check` scan that verifies the constraints still
-    // hold (a CHECK, a NOT NULL generated column, a typed generated column
-    // of a STRICT table): it reads the schema OP_ParseSchema reloads, which
-    // the connection only reloads once the program has run.
-    if ct.strict && has_dflt && typed
-        || !new.checks.is_empty()
-        || (p_col.not_null != crate::vm::schema::OE_NONE && is_gen)
-        || (ct.strict && is_gen && typed)
-    {
-        return Err(unsupported());
-    }
     for z_err in if_not_empty {
         super::ddl::sqlite3_nested_parse(
             p,
             &format!(
-                "SELECT sqlite_fail({}, 1) FROM \"main\".\"{}\"",
+                "SELECT sqlite_fail({}, 1) FROM \"{}\".\"{}\"",
                 quote_q(Some(z_err)),
+                quote_w(z_db),
                 obj.name.replace('"', "\"\"")
             ),
         )?;
@@ -775,8 +787,9 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
     super::ddl::sqlite3_nested_parse(
         p,
         &format!(
-            "UPDATE \"main\".sqlite_master SET sql = printf('%.{n}s, ',sql) || {col} || \
+            "UPDATE \"{wdb}\".sqlite_master SET sql = printf('%.{n}s, ',sql) || {col} || \
              substr(sql,1+length(printf('%.{n}s',sql))) WHERE type = 'table' AND name = {tab}",
+            wdb = quote_w(z_db),
             n = add_col_offset,
             col = quote_q(Some(z_col)),
             tab = quote_q(Some(&obj.name)),
@@ -792,13 +805,49 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
     p.v.add_op2(OP_IfPos, r1, here + 2);
     p.v.add_op3(OP_SetCookie, i_db, BTREE_FILE_FORMAT, 3);
     p.release_temp_reg(r1);
-    // renameReloadSchema
-    sqlite3_change_cookie(p, i_db);
-    for db in [i_db, 1] {
-        // sqlite3VdbeAddParseSchemaOp with no WHERE clause.
-        p.v.add_op4(OP_ParseSchema, db, 0, 0, P4::NotUsed);
-        p.v.change_p5(INITFLAG_ALTER_ADD);
-        p.may_abort();
+    rename_reload_schema(p, i_db, INITFLAG_ALTER_ADD);
+    // Verify that the constraints are still satisfied: a scan of the whole
+    // table for a CHECK, a NOT NULL generated column, or a typed generated
+    // column of a STRICT table. The statements the nested programs prepare
+    // at run time see the schema the OP_ParseSchema above reloaded.
+    if !new.checks.is_empty()
+        || (p_col.not_null != crate::vm::schema::OE_NONE && is_gen)
+        || (ct.strict && is_gen && typed)
+    {
+        super::ddl::sqlite3_nested_parse(
+            p,
+            &format!(
+                "SELECT CASE WHEN quick_check GLOB 'CHECK*' \
+                 THEN sqlite_fail('CHECK constraint failed', 1) \
+                 WHEN quick_check GLOB 'non-* value in*' \
+                 THEN sqlite_fail('type mismatch on DEFAULT', 1) \
+                 ELSE sqlite_fail('NOT NULL constraint failed', 1) END  \
+                 FROM pragma_quick_check({},{}) WHERE quick_check GLOB 'CHECK*' \
+                 OR quick_check GLOB 'NULL*' OR quick_check GLOB 'non-* value in*'",
+                quote_q(Some(&obj.name)),
+                quote_q(Some(z_db))
+            ),
+        )?;
+    } else if has_dflt && ct.strict && typed {
+        // azTypeof[eCType-1]
+        let ty = match std_type.map(str::to_ascii_uppercase).as_deref() {
+            Some("BLOB") => "blob",
+            Some("INT" | "INTEGER") => "integer",
+            Some("REAL") => "real",
+            Some("TEXT") => "text",
+            _ => "any",
+        };
+        super::ddl::sqlite3_nested_parse(
+            p,
+            &format!(
+                "SELECT sqlite_fail('type mismatch on DEFAULT', 1) \
+                 WHERE sqlite_check_type({}, {}, {}, {})",
+                quote_q(Some(z_db)),
+                quote_q(Some(&obj.name)),
+                quote_q(Some(&p_col.name)),
+                quote_q(Some(ty))
+            ),
+        )?;
     }
     Ok(())
 }

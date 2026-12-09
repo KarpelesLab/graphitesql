@@ -145,16 +145,10 @@ What changed:
 - **TEMP triggers** on another database's table merge in the TEMP trigger
   hash's iteration order whatever its size.
 
-Still falling back in these rows: `PRAGMA case_sensitive_like` (the
-re-registered `like` is a non-constant connection function, which the
-constant-factoring checks of `expr.rs` / `select.rs` look up in the
-built-in catalogue only); ALTER TABLE on a TEMP or attached table (`no VM
-route`: the rename functions and nested statements read main only);
-trigger bodies whose grammar error is a statement kind the parser recorded
-in `body_error` (`PRAGMA` inside a body); ADD COLUMN with a CHECK, a NOT
-NULL generated column or a typed STRICT default (the `pragma_quick_check`
-scan reads the schema OP_ParseSchema reloads); PRAGMA on `sqlite_dbpage` /
-unmodelled tables; `ANALYZE temp`, `VACUUM <attached>`.
+The rows still falling back at the end of that port (case_sensitive_like,
+ALTER on TEMP / attached tables, non-DML trigger steps, the ADD COLUMN
+constraint scan, `sqlite_dbpage` pragmas, `ANALYZE temp`, `VACUUM
+<attached>`) were ported in the next round (below).
 
 Remaining fallbacks after this port, re-measured after the rebase on the
 VM-tails / read-path work (3,379 tests, all passing; 8,726 fell back,
@@ -177,3 +171,79 @@ VM-tails / read-path work (3,379 tests, all passing; 8,726 fell back,
 | 13 | `router: VM error retried on legacy: wrong number of arguments to function abs()` | 1 | 1 | INSERT 1 | `INSERT INTO t VALUES(1);` |
 | 14 | `vm: VACUUM of an attached database` | 1 | 1 | VACUUM 1 | `VACUUM aux` |
 | 15 | `vm: DROP of a virtual table` | 1 | 1 | DROP 1 | `DROP TABLE v` |
+
+## Census of 2026-12-10, after the DDL / routing / resolution round
+
+Two full runs of the suite (`cargo test --all-features`). Before: the
+312 above (3,379 tests, all passing). After: 3,385 tests (one failure in
+that run, `vm_parity_tails::authorizer_residuals`, whose allowed census
+reason a declined DML on a view had renamed; fixed since); 8,652 fell
+back, 8,414 on purpose, leaving **238**.
+
+| reason | before | after |
+|--------|-------:|------:|
+| `vm: trigger shape not checked` | 19 | 0 |
+| `router: PRAGMA case_sensitive_like=ON` | 18 | 0 |
+| `router: VM error retried on legacy: no such column` | 16 | 0 |
+| `no VM route` (ALTER TABLE on TEMP / attached tables) | 7 | 0 |
+| `vm: PRAGMA on an unmodelled table` | 4 | 1 |
+| `vm: table shape not ported` (DML on a trigger-less view, the rest unchanged) | 75 | 68 |
+| `vm: ADD COLUMN shape not ported` | 1 | 0 |
+| `vm: ANALYZE temp` | 1 | 0 |
+| `vm: VACUUM of an attached database` | 1 | 0 |
+| `router: VM error retried on legacy: wrong number of arguments to function abs()` | 1 | 0 |
+| `vm: no such (built-in) function` | 111 | 111 |
+| `vm: CREATE VIRTUAL TABLE of this module` | 33 | 33 |
+| `vm: expression nested too deeply` / `SELECT nested too deeply` | 24 | 24 |
+| `vm: DROP of a virtual table` | 1 | 1 |
+
+(The after run labelled the 10 declined DML-on-view statements `vm: DML on
+a view`; they are counted under `table shape not ported` here, the reason
+they carry now.)
+
+What changed:
+
+- **PRAGMA case_sensitive_like** (either value) re-registers `like` on the
+  connection (`sqlite3RegisterLikeFunctions`): `sqlite3_find_function_db`
+  finds the connection's definition first (`SQLITE_UTF8 |
+  SQLITE_FUNC_LIKE [| SQLITE_FUNC_CASE]`: not constant, not built-in),
+  so the call is never factored out (`Expr::conn_func` tells the
+  Parse-less constant walks), is refused in index / generated
+  expressions, and the LIKE optimization (`sqlite3IsLikeFunction`) takes
+  the wildcards of its compareInfo and plans case-sensitively. The state
+  reaches the prepare context, the statement-cache key, EXPLAIN QUERY
+  PLAN, nested parses and trigger programs.
+- **Trigger bodies**: a step that is not DML (`PRAGMA`, `VACUUM`,
+  `EXPLAIN`, `CREATE`, transaction control, …) and an empty body are
+  parse.y's `near "X": syntax error`, located.
+- **ALTER TABLE ADD COLUMN**: the `pragma_quick_check` constraint scan
+  and the typed STRICT DEFAULT check (internal `sqlite_check_type`).
+  The statements those prepare at run time suspend the program (the
+  `UDF_SUSPEND` mechanism); the router re-reads the catalogs from the
+  pagers — the schema the program's `OP_ParseSchema` loaded — runs them
+  on the connection and resumes. A program that reloaded a schema and
+  then failed bumps the schema generations as `sqlite3RollbackAll` does.
+- **ALTER TABLE on TEMP / attached tables** (all four forms): alter.c's
+  nested statements address the table's database, `renameReloadSchema`
+  reloads it, and the rename functions see every database (`RenameDbs`):
+  an object outside TEMP resolves its unqualified names in its own
+  database (`sqlite3FixSrcList`), a TEMP object searches TEMP, main,
+  then the attached ones. The router runs ALTER in place.
+- **Resolution**: `ON CONFLICT(target)` names carry their token offset;
+  a trigger program's resolution error keeps the sub-parse's offset
+  (none: schema text), so neither is retried on the legacy engine.
+  INSERT / UPDATE / DELETE on a view without triggers is
+  `sqlite3IsReadOnly`'s "cannot modify %s because it is a view".
+- `ANALYZE temp` opens TEMP; `VACUUM <attached>` rebuilds that database,
+  and every VACUUM resets all schema generations; PRAGMAs on
+  `sqlite_dbpage` (eponymous tables before unknown `sqlite_` names).
+
+Remaining in this area: DML on views with INSTEAD OF triggers (10, the
+`table shape not ported` INSERT / UPDATE / DELETE rows on `v` / `vw`),
+`PRAGMA table_info` and `DROP TABLE` of a virtual table of an unported
+module (2), and an ALTER TABLE that fails inside an explicit transaction
+after its schema reload (SQLite keeps the reloaded in-memory schema until
+the next reset; graphitesql reloads from the rolled-back pages). The rest
+of the table belongs to the missing functions / modules and to the native
+stack budget of the code generator.
+

@@ -131,6 +131,7 @@ fn multi_db_ddl(stmt: &Statement) -> bool {
             | Statement::CreateTrigger(_)
             | Statement::CreateVirtualTable(_)
             | Statement::Drop(_)
+            | Statement::Alter(_)
     )
 }
 
@@ -206,6 +207,7 @@ impl Connection {
                     | Statement::CreateTrigger(_)
                     | Statement::CreateVirtualTable(_)
                     | Statement::Drop(_)
+                    | Statement::Alter(_)
             )
     }
 
@@ -266,6 +268,34 @@ impl Connection {
             });
         }
         Some(out)
+    }
+
+    /// The schema generations after a program that reloaded a schema
+    /// (`OP_ParseSchema` without a WHERE clause: `sqlite3SchemaClear`)
+    /// failed: those reloads stand, and in autocommit mode the rollback
+    /// (`sqlite3RollbackAll` with `DBFLAG_SchemaChange`) resets every
+    /// schema of the connection once more.
+    fn vm_failed_schema_change(&self, prog: &Vdbe, auto_commit: bool) {
+        let name = |i: i32| match i {
+            0 => Some(String::from("main")),
+            1 => Some(String::from("temp")),
+            i => self.attached.get(i as usize - 2).map(|d| d.name.clone()),
+        };
+        for op in &prog.a_op {
+            if op.opcode == vm::opcodes::OP_ParseSchema
+                && matches!(op.p4, vm::vdbe::P4::NotUsed)
+                && let Some(z) = name(op.p1)
+            {
+                self.vm_bump_generation(&z, false);
+            }
+        }
+        if auto_commit {
+            self.vm_bump_generation("main", false);
+            self.vm_bump_generation("temp", false);
+            for d in &self.attached {
+                self.vm_bump_generation(&d.name, false);
+            }
+        }
     }
 
     /// The journal mode `OP_JournalMode` reports (the legacy getter's
@@ -460,6 +490,7 @@ impl Connection {
             app_funcs: self.functions.keys().cloned().collect(),
             explain: 0,
             conn_ext: Some(Rc::clone(&self.misc.ext)),
+            like_case: self.vm_like_case(),
         };
         vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx)
     }
@@ -523,6 +554,7 @@ impl Connection {
         };
         let vars: [Value; 0] = [];
         let last = &self.last_insert_rowid;
+        let calls = super::vm_route::DdlHostCalls::default();
         // SQL functions and `OP_TableLock` (shared cache) reach the
         // connection through a field-wise view, as for DML.
         let host = super::vm_route::DmlFuncHost {
@@ -537,18 +569,7 @@ impl Connection {
             autocommit: self.is_autocommit(),
             conn_udfs: None,
             misc: Some(&self.misc),
-        };
-        let main = match &mut self.backend {
-            Backend::Write(w) => PagerRef::Write(w.as_mut()),
-            Backend::Read(r) => PagerRef::Read(&**r),
-        };
-        let mut env = VdbeEnv {
-            main,
-            vars: &vars,
-            last_insert_rowid: last,
-            func_host: Some(&host),
-            row_changes: None,
-            aux: vm_aux_write(&mut self.temp_db, &mut self.attached),
+            ddl_calls: Some(&calls),
         };
         let mut exec = VdbeExec::new(prog);
         exec.ddl.auto_commit = auto_commit;
@@ -563,7 +584,64 @@ impl Connection {
         let capture = self.vm_pragma.borrow().captured.is_some();
         let mut rows = Vec::new();
         let r = loop {
-            match exec.step(&mut env) {
+            let step = {
+                let main = match &mut self.backend {
+                    Backend::Write(w) => PagerRef::Write(w.as_mut()),
+                    Backend::Read(r) => PagerRef::Read(&**r),
+                };
+                let mut env = VdbeEnv {
+                    main,
+                    vars: &vars,
+                    last_insert_rowid: last,
+                    func_host: Some(&host),
+                    row_changes: None,
+                    aux: vm_aux_write(&mut self.temp_db, &mut self.attached),
+                };
+                exec.step(&mut env)
+            };
+            // A statement the program prepares (pragma_quick_check,
+            // sqlite_check_type): it sees the schema the program's
+            // OP_ParseSchema reloaded, so the catalogs are re-read from the
+            // pagers first; then the program resumes.
+            if let Err(Error::Unsupported(m)) = &step
+                && *m == vm::vdbe::exec::UDF_SUSPEND
+                && let Some(call) = calls.call.borrow_mut().take()
+            {
+                let mut reload = Schema::read(self.backend.source()).map(|s| self.schema = s);
+                if let Some(t) = &mut self.temp_db {
+                    reload = reload
+                        .and_then(|()| Schema::read(t.backend.source()).map(|s| t.schema = s));
+                }
+                for d in &mut self.attached {
+                    reload = reload
+                        .and_then(|()| Schema::read(d.backend.source()).map(|s| d.schema = s));
+                }
+                let r = reload.and_then(|()| match call {
+                    super::vm_route::DdlHostCall::Pragma { schema, name, arg } => {
+                        // pragmaVtabFilter's `PRAGMA [%Q.]name[=%Q]` (a
+                        // numeric argument spliced as is).
+                        let mut z = String::from("PRAGMA ");
+                        if let Some(db) = schema {
+                            z.push_str(&alloc::format!("\"{}\".", db.replace('"', "\"\"")));
+                        }
+                        z.push_str(&name);
+                        match arg {
+                            None => {}
+                            Some(Value::Integer(i)) => z.push_str(&alloc::format!("={i}")),
+                            Some(Value::Real(r)) => z.push_str(&alloc::format!("={r}")),
+                            Some(v) => z.push_str(&alloc::format!(
+                                "='{}'",
+                                crate::exec::eval::to_text(&v).replace('\'', "''")
+                            )),
+                        }
+                        self.query(&z).map(|q| q.rows)
+                    }
+                    super::vm_route::DdlHostCall::Query(z) => self.query(&z).map(|q| q.rows),
+                });
+                *calls.result.borrow_mut() = Some(r);
+                continue;
+            }
+            match step {
                 Ok(StepResult::Row) => {
                     if capture {
                         rows.push(
@@ -594,6 +672,9 @@ impl Connection {
                 columns: prog.a_col_name.clone(),
                 rows,
             });
+        }
+        if r.is_err() && ddl.schema_changed {
+            self.vm_failed_schema_change(prog, auto_commit);
         }
         r?;
         if let Some(calls) = pre_updates {
@@ -680,6 +761,7 @@ impl Connection {
                 autocommit: self.is_autocommit(),
                 conn_udfs: None,
                 misc: Some(&self.misc),
+                ddl_calls: None,
             });
         let mut env = VdbeEnv {
             main,
@@ -759,6 +841,14 @@ impl Connection {
         {
             return None;
         }
+        // `ANALYZE temp`: sqlite3BeginWriteOperation opens the TEMP database
+        // (sqlite3OpenTempDatabase) while the statement compiles.
+        if let Statement::Analyze(Some(z)) = stmt
+            && z.eq_ignore_ascii_case("temp")
+            && let Err(e) = self.ensure_temp()
+        {
+            return Some(Err(e));
+        }
         let prog = match self.vm_compile_ddl(stmt, sql, false)? {
             Ok(prog) => prog,
             Err(e) => return Some(Err(e)),
@@ -777,10 +867,30 @@ impl Connection {
                     Some(DdlRequest::Detach { name }) => {
                         self.exec_detach(&name.unwrap_or_default())?
                     }
-                    Some(DdlRequest::Vacuum { into: None, .. }) => self.exec_vacuum(None)?,
-                    Some(DdlRequest::Vacuum { into: Some(z), .. }) => {
-                        let target = Expr::Literal(crate::sql::ast::Literal::Str(z));
-                        self.exec_vacuum(Some(&target))?
+                    Some(DdlRequest::Vacuum { i_db, into }) => {
+                        let target = into.map(|z| Expr::Literal(crate::sql::ast::Literal::Str(z)));
+                        // sqlite3RunVacuum of an attached database: rebuild
+                        // that database (it is made the active one).
+                        let swap = (i_db >= 2).then(|| super::DbRef::Attached(i_db as usize - 2));
+                        if let Some(db) = swap {
+                            self.swap_db(db);
+                        }
+                        let prev = self.swap_active.replace(swap.or(self.swap_active.get()));
+                        let gens = self.vm_schema_gen.borrow().clone();
+                        let r = self.exec_vacuum(target.as_ref());
+                        self.swap_active.set(prev);
+                        if let Some(db) = swap {
+                            self.swap_db(db);
+                        }
+                        // sqlite3RunVacuum ends with
+                        // sqlite3ResetAllSchemasOfConnection, success or not.
+                        *self.vm_schema_gen.borrow_mut() = gens;
+                        self.vm_bump_generation("main", false);
+                        self.vm_bump_generation("temp", false);
+                        for d in &self.attached {
+                            self.vm_bump_generation(&d.name, false);
+                        }
+                        r?
                     }
                     // `VACUUM temp`: nothing to do.
                     None => {}
@@ -1116,7 +1226,10 @@ impl Connection {
                     }
                     self.vm_apply_pragma_effect_cell(e);
                 }
-                PragmaEffect::CaseSensitiveLike(on) => self.case_sensitive_like = *on,
+                PragmaEffect::CaseSensitiveLike(on) => {
+                    self.case_sensitive_like = *on;
+                    self.vm_pragma.borrow_mut().like_registered = true;
+                }
                 PragmaEffect::AutoVacuum(mode) => {
                     if let Backend::Write(w) = &mut self.backend {
                         let target = match mode {

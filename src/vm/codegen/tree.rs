@@ -181,6 +181,12 @@ pub struct Expr {
     /// subquery shared by the fields of one vector (C points them all at
     /// one node; see `SubqueryParse::select_cols`); 0 = none.
     pub sel_col_key: u32,
+    // like-registration (appended field):
+    /// `TK_FUNCTION`: the call resolved to a definition of the connection
+    /// (`db->aFunc`, no `SQLITE_FUNC_BUILTIN`), so the walkers that run
+    /// without the `Parse` (`exprNodeIsConstantFunction`) must not look its
+    /// name up among the built-ins (PRAGMA case_sensitive_like's `like`).
+    pub conn_func: bool,
 }
 
 /// `EP_Subrtn` and `Expr.y.sub` (subqueries area).
@@ -634,6 +640,11 @@ pub struct VarList {
     /// The connection's settings for the misc modules (appended): the shell
     /// modules switch, `carray`'s registration.
     pub conn_ext: Option<Rc<crate::vtab::vm_stmt::VmConnExt>>,
+    // like-registration (appended field):
+    /// `Some(case_sensitive)` once `PRAGMA case_sensitive_like` re-registered
+    /// `like` on the connection (`sqlite3RegisterLikeFunctions`), which
+    /// `sqlite3_find_function_db` then finds before the built-in.
+    pub like_case: Option<bool>,
 }
 
 impl VarList {

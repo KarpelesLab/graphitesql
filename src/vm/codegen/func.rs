@@ -20,7 +20,7 @@
 
 use crate::vm::schema::FuncDef;
 use alloc::rc::Rc;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 /// `SQLITE_UTF8`.
@@ -339,6 +339,7 @@ static BUILTINS: &[Entry] = &[
     ("json_group_object", 2, WAGG | SQLITE_SUBTYPE | SQLITE_RESULT_SUBTYPE | SQLITE_FUNC_CONSTANT, 0, WAgg),
     ("jsonb_group_object", 2, WAGG | SQLITE_SUBTYPE | SQLITE_RESULT_SUBTYPE | SQLITE_FUNC_CONSTANT, JSON_BLOB, WAgg),
     // alter.c sqlite3AlterFunctions() (INTERNAL_FUNCTION)
+    ("sqlite_check_type", 4, ALTER_INTERNAL, 0, Scalar),
     ("sqlite_rename_column", 9, ALTER_INTERNAL, 0, Scalar),
     ("sqlite_rename_table", 7, ALTER_INTERNAL, 0, Scalar),
     ("sqlite_rename_test", 7, ALTER_INTERNAL, 0, Scalar),
@@ -511,6 +512,13 @@ pub fn sqlite3_find_function(z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
 /// -1`, no flags: not constant, so never factored out). An application
 /// function may overload a built-in name with another arity.
 pub fn sqlite3_find_function_db(p: &super::Parse, z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
+    // `db->aFunc` is searched before the built-ins: PRAGMA
+    // case_sensitive_like's re-registered `like`.
+    if let Some(cs) = p.vars.like_case
+        && let Some(d) = like_conn_def(cs, z_name, n_arg)
+    {
+        return Some(d);
+    }
     if let Some(d) = sqlite3_find_function(z_name, n_arg) {
         return Some(d);
     }
@@ -522,6 +530,34 @@ pub fn sqlite3_find_function_db(p: &super::Parse, z_name: &str, n_arg: i32) -> O
         name: z_name.to_ascii_lowercase(),
         n_arg: -1,
         func_flags: 0,
+        i_arg: 0,
+        x_finalize: false,
+        x_value: false,
+        vtab_func: None,
+    }))
+}
+
+/// The `like(X,Y)` / `like(X,Y,Z)` that `sqlite3RegisterLikeFunctions`
+/// (PRAGMA case_sensitive_like, either value) registers on the connection:
+/// `sqlite3CreateFunc` gives it only `SQLITE_UTF8` — no longer
+/// `SQLITE_FUNC_BUILTIN` nor `SQLITE_FUNC_CONSTANT` — then the pragma adds
+/// `SQLITE_FUNC_LIKE`, `SQLITE_FUNC_CASE` when case-sensitive, and clears
+/// `SQLITE_FUNC_UNSAFE`. `None` for another name or arity.
+pub fn like_conn_def(case_sensitive: bool, z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
+    if !z_name.eq_ignore_ascii_case("like") {
+        return None;
+    }
+    let n = match n_arg {
+        2 | 3 => n_arg as i16,
+        -2 => 2,
+        _ => return None,
+    };
+    Some(Rc::new(FuncDef {
+        name: String::from("like"),
+        n_arg: n,
+        func_flags: SQLITE_UTF8
+            | SQLITE_FUNC_LIKE
+            | if case_sensitive { SQLITE_FUNC_CASE } else { 0 },
         i_arg: 0,
         x_finalize: false,
         x_value: false,

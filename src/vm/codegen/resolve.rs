@@ -748,6 +748,7 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
         }
         Some(def) => {
             is_agg = def.x_finalize;
+            e.conn_func = def.func_flags & super::func::SQLITE_FUNC_BUILTIN == 0;
             if def.func_flags & SQLITE_FUNC_UNLIKELY != 0 {
                 e.flags |= EP_Unlikely;
                 if n == 2 {

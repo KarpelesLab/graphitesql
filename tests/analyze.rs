@@ -192,9 +192,11 @@ fn analyze_unknown_object_errors() {
     ] {
         assert!(c.execute(ok).is_ok(), "{ok} should succeed");
     }
-    // `ANALYZE` / `ANALYZE main` still populate sqlite_stat1.
+    // `ANALYZE` / `ANALYZE main` still populate sqlite_stat1. (`ANALYZE temp`
+    // created an empty `temp.sqlite_stat1`, which an unqualified name finds
+    // first, as in SQLite.)
     assert!(
-        !c.query("SELECT * FROM sqlite_stat1")
+        !c.query("SELECT * FROM main.sqlite_stat1")
             .unwrap()
             .rows
             .is_empty(),

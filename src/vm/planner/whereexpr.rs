@@ -414,7 +414,7 @@ pub fn expr_analyze(
             }
         } else if op == TK_FUNCTION && wc.op == TK_AND {
             let e = wc.a[idx_term].p_expr.clone();
-            if let Some((str1, is_complete, no_case)) = is_like_or_glob(&e, p.enc())? {
+            if let Some((str1, is_complete, no_case)) = is_like_or_glob(p, &e)? {
                 expr_analyze_like(p, cx, wc, idx_term, &e, str1, is_complete, no_case)?;
             }
         }
@@ -519,21 +519,21 @@ fn is_numeric_prefix(z: &[u8], b_has_space: bool) -> bool {
 
 /// `sqlite3IsLikeFunction`: the wildcards (`matchAll`, `matchOne`,
 /// `matchSet`, escape) and the no-case flag of a LIKE-type call.
-fn sqlite3_is_like_function(e: &Expr) -> Option<([u8; 4], bool)> {
-    use crate::vm::codegen::func::{SQLITE_FUNC_CASE, SQLITE_FUNC_LIKE, sqlite3_find_function};
+fn sqlite3_is_like_function(p: &Parse, e: &Expr) -> Option<([u8; 4], bool)> {
+    use crate::vm::codegen::func::{SQLITE_FUNC_CASE, SQLITE_FUNC_LIKE, sqlite3_find_function_db};
     let list = e.x_list.as_ref()?;
     let n_expr = list.a.len();
-    let def = sqlite3_find_function(e.u_token.as_deref()?, n_expr as i32)?;
+    let def = sqlite3_find_function_db(p, e.u_token.as_deref()?, n_expr as i32)?;
     if def.func_flags & SQLITE_FUNC_LIKE == 0 {
         return None;
     }
-    // compareInfo: globInfo for the case-sensitive GLOB, likeInfoNorm for
-    // LIKE (`PRAGMA case_sensitive_like` connections do not use the VM).
+    // The wildcards of the compareInfo in pUserData: globInfo for GLOB,
+    // likeInfoNorm / likeInfoAlt (PRAGMA case_sensitive_like) for LIKE.
     let no_case = def.func_flags & SQLITE_FUNC_CASE == 0;
-    let mut wc: [u8; 4] = if no_case {
-        [b'%', b'_', 0, 0]
-    } else {
+    let mut wc: [u8; 4] = if def.name.eq_ignore_ascii_case("glob") {
         [b'*', b'?', b'[', 0]
+    } else {
+        [b'%', b'_', 0, 0]
     };
     if n_expr >= 3 {
         let esc = &list.a[2].p_expr;
@@ -577,10 +577,11 @@ fn utf8_read(z: &[u8]) -> (u32, usize) {
 /// `isLikeOrGlob`: for a LIKE/GLOB that can be optimized with inequality
 /// constraints, the pattern prefix (a `TK_STRING`), `isComplete` and
 /// `noCase`.
-fn is_like_or_glob(e: &Expr, enc: u8) -> Result<Option<(Expr, bool, bool)>> {
+fn is_like_or_glob(p: &Parse, e: &Expr) -> Result<Option<(Expr, bool, bool)>> {
     // `ENC(db)`: SQLITE_UTF16LE / SQLITE_UTF16BE.
+    let enc = p.enc();
     let (utf16le, utf16be) = (enc == 2, enc == 3);
-    let Some((wc, no_case)) = sqlite3_is_like_function(e) else {
+    let Some((wc, no_case)) = sqlite3_is_like_function(p, e) else {
         return Ok(None);
     };
     let list = e.x_list.as_ref().expect("LIKE arguments");

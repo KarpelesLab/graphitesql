@@ -24,7 +24,10 @@
 //!
 //! These functions are `SQLITE_FUNC_INTERNAL`: only the nested statements
 //! of `ALTER TABLE` (`codegen::alter`) can call them. They run against the
-//! in-memory schema of the connection at the time of the call.
+//! in-memory schemas of the connection at the time of the call (every
+//! database: an object of a database other than TEMP resolves its
+//! unqualified names in its own database, as `sqlite3FixSrcList` fixed
+//! them; a TEMP object searches TEMP, `main`, then the attached ones).
 
 use crate::error::{Error, Result};
 use crate::schema::{ObjectType, Schema};
@@ -89,15 +92,43 @@ pub struct RenameFlags {
     pub dqs_ddl: bool,
 }
 
+/// The databases the functions see (`db->aDb`): the in-memory schema of
+/// each, by `iDb` (`None`: not open, a TEMP never created), and their
+/// names (`zDbSName`).
+#[derive(Debug)]
+pub struct RenameDbs {
+    schemas: Vec<Option<Rc<Schema>>>,
+    names: Vec<String>,
+    cat: core::cell::OnceCell<Rc<Catalog>>,
+}
+
+impl RenameDbs {
+    /// The databases `schemas` (by `iDb`) named `names` (`main` and `temp`
+    /// when `names` is shorter).
+    pub fn new(schemas: Vec<Option<Rc<Schema>>>, names: Vec<String>) -> RenameDbs {
+        RenameDbs {
+            schemas,
+            names,
+            cat: core::cell::OnceCell::new(),
+        }
+    }
+
+    fn catalog(&self) -> Rc<Catalog> {
+        self.cat
+            .get_or_init(|| Rc::new(build_catalog(&self.schemas, &self.names)))
+            .clone()
+    }
+}
+
 /// Call the function `name` with `args` (`sqlite3_context` results:
 /// `Ok(value)` for a result, `Err(Error::Error(msg))` for
 /// `sqlite3_result_error`).
-pub fn call(name: &str, args: &[Value], schema: &Schema, flags: RenameFlags) -> Result<Value> {
+pub fn call(name: &str, args: &[Value], dbs: &RenameDbs, flags: RenameFlags) -> Result<Value> {
     let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
     if name == FAIL {
         return Err(fail_constraint_func(&arg(0), &arg(1)));
     }
-    let cat = Catalog::of(schema)?;
+    let cat = dbs.catalog();
     match name {
         RENAME_COLUMN => rename_column_func(&cat, flags, &arg),
         RENAME_TABLE => rename_table_func(&cat, flags, &arg),
@@ -138,6 +169,10 @@ enum Kind {
 struct CatObj {
     /// `zName`.
     name: String,
+    /// The database holding it (`iDb`).
+    db: usize,
+    /// `tnum==1`: the schema table of its database.
+    sysmaster: bool,
     /// `eTabType`.
     kind: Kind,
     /// `aCol[].zCnName`.
@@ -148,30 +183,62 @@ struct CatObj {
     ipk: Option<usize>,
 }
 
-/// The tables and views of the main schema, plus `sqlite_schema` itself.
+/// The tables and views of every database, each with its schema table.
 #[derive(Debug, Default)]
 struct Catalog {
     objs: Vec<CatObj>,
-    /// `(index name, table name)` of every index (`sqlite3IndexedByLookup`).
-    indexes: Vec<(String, String)>,
+    /// `(index name, table name, iDb)` of every index
+    /// (`sqlite3IndexedByLookup`).
+    indexes: Vec<(String, String, usize)>,
+    /// `zDbSName` by `iDb`.
+    names: Vec<String>,
 }
 
 impl Catalog {
-    /// The catalog of `schema` (memoized on it).
-    fn of(schema: &Schema) -> Result<Rc<Catalog>> {
-        schema.memo("vm:rename:catalog", || Ok(build_catalog(schema)))
+    /// `sqlite3FindDbName`.
+    fn db_index(&self, z: &str) -> Option<usize> {
+        if z.eq_ignore_ascii_case("main") {
+            return Some(0);
+        }
+        self.names.iter().position(|n| n.eq_ignore_ascii_case(z))
     }
 
-    /// `sqlite3FindTable` (main database).
-    fn find(&self, name: &str) -> Option<usize> {
-        let name = if name.eq_ignore_ascii_case("sqlite_schema") {
-            "sqlite_master"
-        } else {
-            name
+    /// `zDbSName` of database `i`.
+    fn db_name(&self, i: usize) -> &str {
+        self.names.get(i).map_or("main", String::as_str)
+    }
+
+    /// `sqlite3FindTable`: the object `name` of database `db`, or (`None`)
+    /// of the first database holding it, TEMP first.
+    fn find(&self, name: &str, db: Option<usize>) -> Option<usize> {
+        let order: Vec<usize> = match db {
+            Some(d) => vec![d],
+            None => core::iter::once(1)
+                .chain(core::iter::once(0))
+                .chain(2..self.names.len().max(2))
+                .collect(),
         };
-        self.objs
-            .iter()
-            .position(|o| o.name.eq_ignore_ascii_case(name))
+        let lname = name.to_ascii_lowercase();
+        for d in order {
+            let hit = self.objs.iter().position(|o| {
+                o.db == d
+                    && if o.sysmaster {
+                        // The schema table's names (LEGACY_SCHEMA_TABLE /
+                        // PREFERRED_SCHEMA_TABLE and their TEMP forms).
+                        match lname.as_str() {
+                            "sqlite_master" | "sqlite_schema" => d != 1 || db.is_some(),
+                            "sqlite_temp_master" | "sqlite_temp_schema" => d == 1,
+                            _ => false,
+                        }
+                    } else {
+                        o.name.eq_ignore_ascii_case(name)
+                    }
+            });
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        None
     }
 }
 
@@ -208,10 +275,34 @@ fn table_ipk(ct: &CreateTable) -> Option<usize> {
     None
 }
 
-fn build_catalog(schema: &Schema) -> Catalog {
-    let mut cat = Catalog::default();
+fn build_catalog(schemas: &[Option<Rc<Schema>>], names: &[String]) -> Catalog {
+    let mut cat = Catalog {
+        names: names.to_vec(),
+        ..Catalog::default()
+    };
+    if cat.names.is_empty() {
+        cat.names.push(String::from("main"));
+    }
+    if cat.names.len() < 2 {
+        cat.names.push(String::from("temp"));
+    }
+    for (db, schema) in schemas.iter().enumerate() {
+        if let Some(schema) = schema {
+            build_catalog_db(&mut cat, schema, db);
+        }
+    }
+    cat
+}
+
+fn build_catalog_db(cat: &mut Catalog, schema: &Schema, db: usize) {
     cat.objs.push(CatObj {
-        name: String::from("sqlite_master"),
+        name: String::from(if db == 1 {
+            "sqlite_temp_master"
+        } else {
+            "sqlite_master"
+        }),
+        db,
+        sysmaster: true,
         kind: Kind::Table,
         cols: Rc::new(
             ["type", "name", "tbl_name", "rootpage", "sql"]
@@ -237,6 +328,8 @@ fn build_catalog(schema: &Schema) -> Catalog {
                 };
                 cat.objs.push(CatObj {
                     name: o.name.clone(),
+                    db,
+                    sysmaster: false,
                     kind,
                     cols: Rc::new(cols),
                     rowid,
@@ -249,6 +342,8 @@ fn build_catalog(schema: &Schema) -> Catalog {
                 {
                     cat.objs.push(CatObj {
                         name: o.name.clone(),
+                        db,
+                        sysmaster: false,
                         kind: Kind::View(p),
                         cols: Rc::new(Vec::new()),
                         rowid: false,
@@ -256,11 +351,10 @@ fn build_catalog(schema: &Schema) -> Catalog {
                     });
                 }
             }
-            ObjectType::Index => cat.indexes.push((o.name.clone(), o.tbl_name.clone())),
+            ObjectType::Index => cat.indexes.push((o.name.clone(), o.tbl_name.clone(), db)),
             ObjectType::Trigger => {}
         }
     }
-    cat
 }
 
 // ---------------------------------------------------------------------
@@ -446,6 +540,13 @@ struct WithFrame<'a> {
 /// The rename-mode `Parse` of one function call.
 struct R<'a> {
     cat: &'a Catalog,
+    /// `db->init.iDb` of `renameParseSql`: the database the object belongs
+    /// to.
+    obj_db: usize,
+    /// The database its unqualified names resolve in (`sqlite3FixSrcList`
+    /// fixed them), `None` for a TEMP object (TEMP, `main`, then the
+    /// attached databases).
+    home: Option<usize>,
     flags: RenameFlags,
     /// The SQL text being edited.
     sql: &'a str,
@@ -595,9 +696,17 @@ fn unique_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 
 impl<'a> R<'a> {
-    fn new(cat: &'a Catalog, flags: RenameFlags, sql: &'a str, tokens: &'a [RenameToken]) -> Self {
+    fn new(
+        cat: &'a Catalog,
+        obj_db: usize,
+        flags: RenameFlags,
+        sql: &'a str,
+        tokens: &'a [RenameToken],
+    ) -> Self {
         R {
             cat,
+            obj_db,
+            home: (obj_db != 1).then_some(obj_db),
             flags,
             sql,
             tokens,
@@ -651,6 +760,37 @@ impl<'a> R<'a> {
         self.n_cursor
     }
 
+    /// `sqlite3LocateTable` of `schema.name` (unqualified: in the home
+    /// database), or the `no such table` error.
+    fn find_table(&self, name: &str, schema: Option<&str>) -> RResult<usize> {
+        let (db, z_db) = match schema {
+            Some(z) => match self.cat.db_index(z) {
+                Some(d) => (Some(d), Some(z.to_string())),
+                None => return msg(format!("unknown database {z}")),
+            },
+            None => (
+                self.home,
+                self.home.map(|d| self.cat.db_name(d).to_string()),
+            ),
+        };
+        match self.cat.find(name, db) {
+            Some(i) => Ok(i),
+            None => msg(match z_db {
+                Some(d) => format!("no such table: {d}.{name}"),
+                None => format!("no such table: {name}"),
+            }),
+        }
+    }
+
+    /// The database of the table a FROM term reads.
+    fn tab_db(&self, t: TabId) -> Option<usize> {
+        match t {
+            TabId::Cat(i) => Some(self.cat.objs[i].db),
+            TabId::New => Some(self.obj_db),
+            TabId::Eph => None,
+        }
+    }
+
     /// `areDoubleQuotedStringsEnabled`.
     fn dqs(&self, flags: u8) -> bool {
         if self.no_dqs {
@@ -675,7 +815,7 @@ impl<'a> R<'a> {
             cols,
             rowid,
             ipk: o.ipk,
-            sysmaster: idx == 0,
+            sysmaster: o.sysmaster,
             using: None,
             natural: false,
             jt_left: false,
@@ -697,7 +837,8 @@ impl<'a> R<'a> {
         if top.flags & F_IGNOREDB != 0 {
             z_db = None;
         }
-        let db_main = z_db.map(|d| d.eq_ignore_ascii_case("main"));
+        // The database a `db.tab.col` names (`None` inside: no such one).
+        let want_db = z_db.map(|d| self.cat.db_index(d));
         let mut cnt = 0usize;
         let mut fj = false;
         let mut found: Option<Found> = None;
@@ -708,8 +849,8 @@ impl<'a> R<'a> {
             for (i, it) in s.items.iter().enumerate() {
                 let mut via_alias = false;
                 if let Some(zt) = z_tab {
-                    if let Some(m) = db_main
-                        && !(m && matches!(it.tab, TabId::Cat(_) | TabId::New))
+                    if let Some(w) = want_db
+                        && (w.is_none() || self.tab_db(it.tab) != w)
                     {
                         continue;
                     }
@@ -1141,11 +1282,14 @@ impl<'a> R<'a> {
         }
         self.view_busy.push(idx);
         let (saved_with, saved_collect) = (self.cur_with, self.collect);
+        // The view's names resolve in its own database (outside TEMP).
+        let saved_home = core::mem::replace(&mut self.home, (o.db != 1).then_some(o.db));
         self.cur_with = None;
         self.collect = false;
         let r = self.prep_select(&v.select, None);
         self.cur_with = saved_with;
         self.collect = saved_collect;
+        self.home = saved_home;
         self.view_busy.pop();
         let names = r?;
         let cols = Rc::new(if v.columns.is_empty() {
@@ -1157,16 +1301,9 @@ impl<'a> R<'a> {
         Ok(cols)
     }
 
-    /// `sqlite3LocateTableItem` for a schema table (fixed to `main`).
+    /// `sqlite3LocateTableItem` of a FROM term.
     fn locate(&mut self, t: &'a TableRef) -> RResult<Item<'a>> {
-        if let Some(db) = &t.schema
-            && !db.eq_ignore_ascii_case("main")
-        {
-            return Err(RErr::Unsupported("vm: ALTER over another schema"));
-        }
-        let Some(idx) = self.cat.find(&t.name) else {
-            return msg(format!("no such table: main.{}", t.name));
-        };
+        let idx = self.find_table(&t.name, t.schema.as_deref())?;
         let cols = match self.cat.objs[idx].kind {
             Kind::Virtual => return Err(RErr::Unsupported("vm: ALTER over a virtual table")),
             Kind::View(_) => self.view_columns(idx)?,
@@ -1176,11 +1313,11 @@ impl<'a> R<'a> {
         it.name_key = Some(&t.name);
         it.alias = t.alias.as_deref();
         if let Some(IndexHint::IndexedBy(ix)) = &t.index_hint
-            && !self
-                .cat
-                .indexes
-                .iter()
-                .any(|(n, tb)| n.eq_ignore_ascii_case(ix) && tb.eq_ignore_ascii_case(&it.tab_name))
+            && !self.cat.indexes.iter().any(|(n, tb, d)| {
+                n.eq_ignore_ascii_case(ix)
+                    && tb.eq_ignore_ascii_case(&it.tab_name)
+                    && Some(*d) == self.tab_db(it.tab)
+            })
         {
             return msg(format!("no such index: {ix}"));
         }
@@ -1870,9 +2007,7 @@ impl<'a> R<'a> {
         collect_cols: bool,
         collect_where: bool,
     ) -> RResult<()> {
-        let Some(idx) = self.cat.find(&ci.table) else {
-            return msg(format!("no such table: main.{}", ci.table));
-        };
+        let idx = self.find_table(&ci.table, None)?;
         match self.cat.objs[idx].kind {
             Kind::View(_) => return msg("views may not be indexed".into()),
             Kind::Virtual => return msg("virtual tables may not be indexed".into()),
@@ -1904,9 +2039,7 @@ impl<'a> R<'a> {
 
     /// The parse actions of a `CREATE TRIGGER` (`sqlite3BeginTrigger`).
     fn begin_trigger(&mut self, tr: &'a CreateTrigger) -> RResult<()> {
-        let Some(idx) = self.cat.find(&tr.table) else {
-            return msg(format!("no such table: main.{}", tr.table));
-        };
+        let idx = self.find_table(&tr.table, None)?;
         let o = &self.cat.objs[idx];
         if matches!(o.kind, Kind::Virtual) {
             return msg("cannot create triggers on virtual tables".into());
@@ -1934,10 +2067,13 @@ impl<'a> R<'a> {
     }
 
     /// A trigger step's target table (`pStep->pSrc->a[0]`).
-    fn step_target(&mut self, name: &'a String, alias: Option<&'a str>) -> RResult<Item<'a>> {
-        let Some(idx) = self.cat.find(name) else {
-            return msg(format!("no such table: main.{name}"));
-        };
+    fn step_target(
+        &mut self,
+        name: &'a String,
+        schema: Option<&str>,
+        alias: Option<&'a str>,
+    ) -> RResult<Item<'a>> {
+        let idx = self.find_table(name, schema)?;
         let cols = match self.cat.objs[idx].kind {
             Kind::Virtual => return Err(RErr::Unsupported("vm: ALTER over a virtual table")),
             Kind::View(_) => self.view_columns(idx)?,
@@ -1951,9 +2087,7 @@ impl<'a> R<'a> {
 
     /// `renameResolveTrigger` (+ the walk, as `collect` is set).
     fn resolve_trigger(&mut self, tr: &'a CreateTrigger) -> RResult<()> {
-        let Some(idx) = self.cat.find(&tr.table) else {
-            return msg(format!("no such table: main.{}", tr.table));
-        };
+        let idx = self.find_table(&tr.table, None)?;
         let (cols, rowid) = match self.cat.objs[idx].kind {
             Kind::Virtual => return Err(RErr::Unsupported("vm: ALTER over a virtual table")),
             Kind::View(_) => (self.view_columns(idx)?, false),
@@ -1995,7 +2129,7 @@ impl<'a> R<'a> {
                         }
                         ast::InsertSource::DefaultValues => {}
                     }
-                    let items = [self.step_target(&ins.table, None)?];
+                    let items = [self.step_target(&ins.table, ins.schema.as_deref(), None)?];
                     for u in &ins.upsert {
                         let mut sc = Scope::new(&items, None);
                         sc.upsert = Some(&items[0]);
@@ -2028,7 +2162,11 @@ impl<'a> R<'a> {
                         return Err(RErr::Unsupported("vm: ALTER over a trigger step shape"));
                     }
                     let mut items = self.expand_from(up.from.as_ref(), None)?;
-                    items.push(self.step_target(&up.table, up.alias.as_deref())?);
+                    items.push(self.step_target(
+                        &up.table,
+                        up.schema.as_deref(),
+                        up.alias.as_deref(),
+                    )?);
                     if self.collect {
                         // The walker visits the subqueries of the step's FROM
                         // only (the step itself is not a SELECT).
@@ -2061,7 +2199,8 @@ impl<'a> R<'a> {
                     {
                         return Err(RErr::Unsupported("vm: ALTER over a trigger step shape"));
                     }
-                    let items = [self.step_target(&d.table, d.alias.as_deref())?];
+                    let items =
+                        [self.step_target(&d.table, d.schema.as_deref(), d.alias.as_deref())?];
                     let sc = Scope::new(&items, None);
                     if let Some(w) = &d.where_clause {
                         self.expr(w, &sc)?;
@@ -2262,7 +2401,8 @@ type Arg<'x> = &'x dyn Fn(usize) -> Value;
 
 /// `renameColumnFunc`.
 fn rename_column_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Value> {
-    let (Some(z_sql), Some(z_table), Some(z_new)) = (text(&arg(0)), text(&arg(4)), text(&arg(6)))
+    let (Some(z_sql), Some(z_db), Some(z_table), Some(z_new)) =
+        (text(&arg(0)), text(&arg(3)), text(&arg(4)), text(&arg(6)))
     else {
         return Ok(Value::Null);
     };
@@ -2270,7 +2410,11 @@ fn rename_column_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Val
     if i_col < 0 {
         return Ok(Value::Null);
     }
-    let Some(tidx) = cat.find(&z_table) else {
+    let Some(i_db) = cat.db_index(&z_db) else {
+        return Ok(Value::Null);
+    };
+    let obj_db = if int(&arg(8)) != 0 { 1 } else { i_db };
+    let Some(tidx) = cat.find(&z_table, Some(i_db)) else {
         return Ok(Value::Null);
     };
     if matches!(cat.objs[tidx].kind, Kind::Virtual) || i_col as usize >= cat.objs[tidx].cols.len() {
@@ -2295,7 +2439,7 @@ fn rename_column_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Val
         Ok(x) => x,
         Err(e) => return fail(e),
     };
-    let mut r = R::new(cat, flags, &z_sql, &tokens);
+    let mut r = R::new(cat, obj_db, flags, &z_sql, &tokens);
     r.mode = Mode::Column;
     r.target = Some(TabId::Cat(tidx));
     r.t_icol = i_col as i32;
@@ -2357,7 +2501,7 @@ fn rename_column_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Val
                 r.resolve_trigger(tr)?;
                 let target = Some(TabId::Cat(tidx));
                 for st in &tr.body {
-                    let (tname, names): (&String, Vec<&String>) = match st {
+                    let (tname, tschema, names): (&String, Option<&str>, Vec<&String>) = match st {
                         Statement::Insert(i) => {
                             let mut v: Vec<&String> = i.columns.iter().collect();
                             for u in &i.upsert {
@@ -2365,7 +2509,7 @@ fn rename_column_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Val
                                     v.extend(assignments.iter().map(|(n, _)| n));
                                 }
                             }
-                            (&i.table, v)
+                            (&i.table, i.schema.as_deref(), v)
                         }
                         Statement::Update(u) => {
                             let mut v: Vec<&String> =
@@ -2373,11 +2517,11 @@ fn rename_column_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Val
                             for (ns, _) in &u.row_assignments {
                                 v.extend(ns.iter());
                             }
-                            (&u.table, v)
+                            (&u.table, u.schema.as_deref(), v)
                         }
                         _ => continue,
                     };
-                    if cat.find(tname).map(TabId::Cat) == target {
+                    if r.find_table(tname, tschema).ok().map(TabId::Cat) == target {
                         for n in names {
                             if n.eq_ignore_ascii_case(&z_old) {
                                 r.hit(n);
@@ -2413,11 +2557,15 @@ fn rename_column_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Val
 
 /// `renameTableFunc`.
 fn rename_table_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Value> {
-    let (Some(_z_db), Some(z_input), Some(z_old), Some(z_new)) =
+    let (Some(z_db), Some(z_input), Some(z_old), Some(z_new)) =
         (text(&arg(0)), text(&arg(3)), text(&arg(4)), text(&arg(5)))
     else {
         return Ok(Value::Null);
     };
+    let Some(i_db) = cat.db_index(&z_db) else {
+        return Ok(Value::Null);
+    };
+    let obj_db = if int(&arg(6)) != 0 { 1 } else { i_db };
     let legacy = flags.legacy_alter;
     let fail = |e: RErr| -> Result<Value> {
         match e {
@@ -2436,8 +2584,8 @@ fn rename_table_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Valu
         Ok(x) => x,
         Err(e) => return fail(e),
     };
-    let tidx = cat.find(&z_old);
-    let mut r = R::new(cat, flags, &z_input, &tokens);
+    let tidx = cat.find(&z_old, Some(i_db));
+    let mut r = R::new(cat, obj_db, flags, &z_input, &tokens);
     r.mode = Mode::Table;
     r.target = tidx.map(TabId::Cat);
     r.z_old = z_old.clone();
@@ -2484,14 +2632,21 @@ fn rename_table_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Valu
                 r.hit(&ci.table);
             }
             Statement::CreateTrigger(tr) => {
-                if tr.table.eq_ignore_ascii_case(&z_old) {
+                // ... the trigger's table, when it is the renamed one
+                // (`sCtx.pTab->pSchema==pTrigger->pTabSchema`).
+                if tr.table.eq_ignore_ascii_case(&z_old)
+                    && (r.target.is_none()
+                        || r.find_table(&tr.table, None).ok().map(TabId::Cat) == r.target)
+                {
                     r.hit(&tr.table);
                 }
                 if !legacy {
                     r.collect = true;
                     r.resolve_trigger(tr)?;
                     for n in R::step_tables(tr) {
-                        if cat.find(n).map(TabId::Cat) == r.target && r.target.is_some() {
+                        if r.find_table(n, None).ok().map(TabId::Cat) == r.target
+                            && r.target.is_some()
+                        {
                             r.hit(n);
                         }
                     }
@@ -2512,7 +2667,10 @@ fn rename_table_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Valu
 
 /// `renameQuotefixFunc`.
 fn rename_quotefix_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Value> {
-    let (Some(_z_db), Some(z_input)) = (text(&arg(0)), text(&arg(1))) else {
+    let (Some(z_db), Some(z_input)) = (text(&arg(0)), text(&arg(1))) else {
+        return Ok(Value::Null);
+    };
+    let Some(obj_db) = cat.db_index(&z_db) else {
         return Ok(Value::Null);
     };
     let fail = |e: RErr| -> Result<Value> {
@@ -2527,7 +2685,7 @@ fn rename_quotefix_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<V
         Ok(x) => x,
         Err(e) => return fail(e),
     };
-    let mut r = R::new(cat, flags, &z_input, &tokens);
+    let mut r = R::new(cat, obj_db, flags, &z_input, &tokens);
     r.mode = Mode::Quotefix;
     let res = (|| -> RResult<()> {
         r.parse_actions(&stmt)?;
@@ -2553,9 +2711,13 @@ fn rename_quotefix_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<V
 
 /// `renameTableTest`.
 fn rename_table_test(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Value> {
-    let (Some(_z_db), Some(z_input)) = (text(&arg(0)), text(&arg(1))) else {
+    let (Some(z_db), Some(z_input)) = (text(&arg(0)), text(&arg(1))) else {
         return Ok(Value::Null);
     };
+    let Some(i_db) = cat.db_index(&z_db) else {
+        return Ok(Value::Null);
+    };
+    let obj_db = if int(&arg(4)) != 0 { 1 } else { i_db };
     let legacy = flags.legacy_alter;
     let z_when = text(&arg(5));
     let no_dqs = int(&arg(6)) != 0;
@@ -2564,7 +2726,7 @@ fn rename_table_test(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Valu
         Ok((_, t)) => t.clone(),
         Err(_) => Vec::new(),
     };
-    let mut r = R::new(cat, flags, &z_input, &tokens);
+    let mut r = R::new(cat, obj_db, flags, &z_input, &tokens);
     r.mode = Mode::Test;
     r.no_dqs = no_dqs;
     let mut result = Value::Null;

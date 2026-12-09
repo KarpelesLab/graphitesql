@@ -312,6 +312,11 @@ fn expr_is_const(e: &Expr, e_code: u8) -> bool {
                 return false;
             }
             if !e.has(EP_ConstFunc) {
+                // A call resolved to a non-constant definition of the
+                // connection (sqlite3FindFunction(db, …) finds it again).
+                if e.conn_func {
+                    return false;
+                }
                 // exprNodeIsConstantFunction: constant if every argument is
                 // and the function is SQLITE_FUNC_CONSTANT or _SLOCHNG.
                 let n = match &e.x_list {

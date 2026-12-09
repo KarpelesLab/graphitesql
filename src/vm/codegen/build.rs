@@ -238,6 +238,26 @@ pub fn schema_table_db(p: &Parse, z_db: Option<&str>, z_name: &str) -> Option<i3
     }
 }
 
+/// An INSERT / UPDATE / DELETE whose target is a view: with no trigger on
+/// it, `sqlite3ViewGetColumnNames` then `sqlite3IsReadOnly`'s "cannot
+/// modify %s because it is a view". A view with triggers (INSTEAD OF, or a
+/// TEMP trigger that may be one) and the authorizer's INSERT check (made
+/// before) are not ported.
+fn dml_on_view<T>(p: &mut Parse, s: &VmSchema, i_db: i32, name: &str) -> Result<T> {
+    let unported = || Error::Unsupported("vm: table shape not ported");
+    let view = s.find_view(name).ok_or_else(unported)?.clone();
+    if view.has_triggers || !p.db_schema(1).cross_triggers.is_empty() || p.auth.x_auth.is_some() {
+        return Err(unported());
+    }
+    let saved = core::mem::replace(&mut p.vars.fixed_db, (i_db != 1).then_some(i_db));
+    let r = super::subquery::view_get_column_names(p, &view);
+    p.vars.fixed_db = saved;
+    r?;
+    let msg = format!("cannot modify {} because it is a view", view.name);
+    p.error_msg(msg.clone());
+    Err(Error::Error(msg))
+}
+
 /// `sqlite3LocateTableItem` + `sqlite3SrcListAppend` for a single named
 /// table: resolve `name` and allocate its cursor
 /// (`sqlite3SrcListAssignCursors`).
@@ -274,8 +294,7 @@ pub fn sqlite3_src_list_single_dml(
     };
     let tab = match sqlite3_locate_db(p, schema, name)? {
         Located::Table(t) => t,
-        // A view as the target is not ported.
-        Located::View(..) => return Err(Error::Unsupported("vm: table shape not ported")),
+        Located::View(s, i_db) => return dml_on_view(p, &s, i_db, name),
         Located::Missing(msg) => return Err(Error::Error(msg)),
     };
     let (not_indexed, z_indexed_by) = match hint {

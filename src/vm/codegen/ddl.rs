@@ -238,11 +238,6 @@ pub(super) fn find_table_obj_in<'a>(p: &'a Parse, i_db: i32, z: &str) -> Option<
     })
 }
 
-/// `sqlite3FindTable` (main database): a table or view named `z`.
-pub(super) fn find_table_obj<'a>(p: &'a Parse, z: &str) -> Option<&'a SchemaObject> {
-    find_table_obj_in(p, 0, z)
-}
-
 /// `sqlite3FindIndex` in database `i_db`.
 pub(super) fn find_index_obj_in<'a>(p: &'a Parse, i_db: i32, z: &str) -> Option<&'a SchemaObject> {
     db_objects(p, i_db)
@@ -350,15 +345,6 @@ pub(super) fn nested_temp_schema_name(p: &Parse, schema: Option<&str>, name: &st
         }
 }
 
-/// Only the main database is reachable from the VM.
-pub(super) fn check_main_schema(schema: Option<&str>) -> Result<()> {
-    match schema {
-        None => Ok(()),
-        Some(s) if s.eq_ignore_ascii_case("main") => Ok(()),
-        Some(_) => Err(Error::Unsupported("vm: attached / temp schemas")),
-    }
-}
-
 /// `sqlite3ForceNotReadOnly`.
 pub(super) fn sqlite3_force_not_read_only(p: &mut Parse) {
     let i_reg = p.alloc_mem();
@@ -427,6 +413,7 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
     // (nested parses may write it).
     let save_vars = core::mem::take(&mut p.vars);
     p.vars.a_db = save_vars.a_db.clone();
+    p.vars.like_case = save_vars.like_case;
     let save_schema = Rc::clone(&p.schema);
     let mut tables = save_schema.tables.clone();
     tables.push(Rc::new(schema_table()?));
@@ -1921,7 +1908,19 @@ fn trigger_body_error(p: &Parse, ct: &ast::CreateTrigger, temp: bool) -> Result<
                 }
             }
             Statement::Select(_) => None,
-            _ => return Err(unlocated()),
+            // parse.y's trigger_cmd: no other statement may start a step;
+            // the parser stops at its first token.
+            _ => {
+                let sp = span.ok_or_else(unlocated)?;
+                let tok = crate::sql::token::tokenize(&z[sp.0..sp.1])
+                    .ok()
+                    .and_then(|t| t.first().map(|t| (t.start, t.end)))
+                    .ok_or_else(unlocated)?;
+                Some(Error::ParseAt(
+                    format!("near \"{}\": syntax error", &z[sp.0 + tok.0..sp.0 + tok.1]),
+                    sp.0 + tok.0,
+                ))
+            }
         };
         if err.is_some() {
             return Ok(err);
@@ -1932,7 +1931,20 @@ fn trigger_body_error(p: &Parse, ct: &ast::CreateTrigger, temp: bool) -> Result<
     } else {
         &ct.body_error
     };
-    if body_error.is_some() || ct.body.is_empty() {
+    if ct.body.is_empty() {
+        // `BEGIN END`: the parser expects a step at END.
+        let toks = crate::sql::token::tokenize(z).map_err(|_| unlocated())?;
+        let begin = toks
+            .iter()
+            .position(|t| matches!(&t.token, Token::Word(w) if w.eq_ignore_ascii_case("begin")))
+            .ok_or_else(unlocated)?;
+        let t = toks.get(begin + 1).ok_or_else(unlocated)?;
+        return Ok(Some(Error::ParseAt(
+            format!("near \"{}\": syntax error", &z[t.start..t.end]),
+            t.start,
+        )));
+    }
+    if body_error.is_some() {
         return Err(unlocated());
     }
     Ok(None)

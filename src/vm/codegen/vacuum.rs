@@ -35,10 +35,6 @@ pub fn sqlite3_vacuum(p: &mut Parse, nm: Option<&str>, into: Option<&ast::Expr>)
         };
     }
     if i_db != 1 || into.is_some() {
-        if i_db >= 2 {
-            // graphitesql's VACUUM rebuilds the main database only.
-            return Err(Error::Unsupported("vm: VACUUM of an attached database"));
-        }
         if i_db == 1 {
             // sqlite3OpenTempDatabase
             return Err(Error::Unsupported("vm: VACUUM temp INTO"));

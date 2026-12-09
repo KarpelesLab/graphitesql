@@ -381,6 +381,7 @@ fn code_row_trigger(
     // Schema-shapes area: the other databases; the program of a trigger
     // not in TEMP resolves its names in the trigger's own database.
     sub.vars.a_db = p.vars.a_db.clone();
+    sub.vars.like_case = p.vars.like_case;
     sub.vars.fixed_db = (trig.i_db != 1).then_some(trig.i_db.max(0));
     sub.trig.p_trigger_tab = Some(tab.clone());
     // `sSubParse.zAuthContext = pTrigger->zName`.
@@ -408,6 +409,11 @@ fn code_row_trigger(
     p.is_multi_write |= sub.is_multi_write;
     p.may_abort |= sub.may_abort;
     if let Some(m) = sub.z_err_msg.take() {
+        // transferParseError: the message, at the sub-parse's offset (none
+        // for the schema text of the body).
+        if p.z_err_msg.is_none() {
+            p.err_offset = sub.err_offset;
+        }
         p.error_msg(m);
     }
     r?;

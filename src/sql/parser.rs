@@ -2090,10 +2090,13 @@ impl Parser {
         while self.eat_kw("on") {
             self.expect_kw("conflict")?;
             let mut target = Vec::new();
+            let mut target_spans = Vec::new();
             let mut target_where = None;
             if self.eat(&Token::LParen) {
+                target_spans.push(self.next_span());
                 target.push(self.ident()?);
                 while self.eat(&Token::Comma) {
+                    target_spans.push(self.next_span());
                     target.push(self.ident()?);
                 }
                 self.expect(&Token::RParen)?;
@@ -2131,6 +2134,7 @@ impl Parser {
                 target,
                 target_where,
                 action,
+                target_spans,
             });
         }
         Ok(clauses)

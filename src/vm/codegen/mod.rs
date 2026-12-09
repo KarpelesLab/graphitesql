@@ -513,6 +513,10 @@ pub struct PrepareCtx {
     pub explain: u8,
     /// The connection's settings for the misc modules (appended).
     pub conn_ext: Option<Rc<crate::vtab::vm_stmt::VmConnExt>>,
+    // like-registration (appended field):
+    /// `Some(case_sensitive)` once `PRAGMA case_sensitive_like` (either
+    /// value) re-registered `like` on the connection.
+    pub like_case: Option<bool>,
 }
 
 /// [`sqlite3_prepare`] with the connection state of `ctx`.
@@ -566,6 +570,7 @@ fn sqlite3_prepare_once(stmt: &Statement, schema: Rc<VmSchema>, ctx: PrepareCtx)
     }
     p.explain = ctx.explain;
     p.vars.conn_ext = ctx.conn_ext;
+    p.vars.like_case = ctx.like_case;
     let r = match stmt {
         Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s),
         Statement::Insert(i) => insert::sqlite3_insert(&mut p, i),

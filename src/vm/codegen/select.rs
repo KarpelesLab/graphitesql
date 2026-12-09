@@ -1013,24 +1013,31 @@ fn with_main_code<T>(p: &mut Parse, f: impl FnOnce(&mut Parse) -> Result<T>) -> 
 /// `exprNodeIsConstant` with `eCode == 6` (`sqlite3ExprListIsConstant`)
 /// on a not-yet-resolved expression; `TK_ID` `true` / `false` become
 /// `TK_TRUEFALSE` (`sqlite3ExprIdToTrueFalse`).
-fn expr_is_const6(e: &mut Expr) -> bool {
+fn expr_is_const6(e: &mut Expr, like: Option<bool>) -> bool {
     match e.op {
         TK_FUNCTION => {
             if e.has(EP_WinFunc) {
                 return false;
             }
             if e.has(EP_ConstFunc) {
-                return expr_children_const6(e);
+                return expr_children_const6(e, like);
             }
             // exprNodeIsConstantFunction
             let n = e.x_list.as_ref().map_or(0, |l| l.n_expr());
             if let Some(l) = e.x_list.as_mut()
-                && !l.a.iter_mut().all(|it| expr_is_const6(&mut it.p_expr))
+                && !l
+                    .a
+                    .iter_mut()
+                    .all(|it| expr_is_const6(&mut it.p_expr, like))
             {
                 return false;
             }
             let name = e.u_token.clone().unwrap_or_default();
-            return super::func::sqlite3_find_function(&name, n).is_some_and(|d| {
+            // sqlite3FindFunction(db, …): the connection's `like` first.
+            let def = like
+                .and_then(|cs| super::func::like_conn_def(cs, &name, n))
+                .or_else(|| super::func::sqlite3_find_function(&name, n));
+            return def.is_some_and(|d| {
                 !d.x_finalize
                     && d.func_flags
                         & (super::func::SQLITE_FUNC_CONSTANT | super::func::SQLITE_FUNC_SLOCHNG)
@@ -1061,38 +1068,43 @@ fn expr_is_const6(e: &mut Expr) -> bool {
     if e.x_select.is_some() {
         return false;
     }
-    expr_children_const6(e)
+    expr_children_const6(e, like)
 }
 
 /// The children of [`expr_is_const6`].
-fn expr_children_const6(e: &mut Expr) -> bool {
+fn expr_children_const6(e: &mut Expr, like: Option<bool>) -> bool {
     if e.has(EP_TokenOnly | EP_Leaf) {
         return true;
     }
     if let Some(l) = e.p_left.as_deref_mut()
-        && !expr_is_const6(l)
+        && !expr_is_const6(l, like)
     {
         return false;
     }
     if let Some(r) = e.p_right.as_deref_mut()
-        && !expr_is_const6(r)
+        && !expr_is_const6(r, like)
     {
         return false;
     }
     if let Some(l) = e.x_list.as_mut() {
-        return l.a.iter_mut().all(|it| expr_is_const6(&mut it.p_expr));
+        return l
+            .a
+            .iter_mut()
+            .all(|it| expr_is_const6(&mut it.p_expr, like));
     }
     true
 }
 
 /// `sqlite3ExprListIsConstant`.
-fn expr_list_is_constant_unresolved(list: &mut ExprList) -> bool {
-    list.a.iter_mut().all(|it| expr_is_const6(&mut it.p_expr))
+fn expr_list_is_constant_unresolved(list: &mut ExprList, like: Option<bool>) -> bool {
+    list.a
+        .iter_mut()
+        .all(|it| expr_is_const6(&mut it.p_expr, like))
 }
 
 /// `exprListIsNoAffinity`.
-fn expr_list_is_no_affinity(list: &mut ExprList) -> bool {
-    expr_list_is_constant_unresolved(list)
+fn expr_list_is_no_affinity(list: &mut ExprList, like: Option<bool>) -> bool {
+    expr_list_is_constant_unresolved(list, like)
         && list
             .a
             .iter()
@@ -1162,8 +1174,9 @@ fn code_values_first_row(
 fn sqlite3_multi_values(p: &mut Parse, mut left: Select, mut row: ExprList) -> Result<Select> {
     let union_all = p.vars.b_has_with
         || p.vars.mv_mode == MV_UNION_ALL
-        || !expr_list_is_constant_unresolved(&mut row)
-        || (left.p_src.a.is_empty() && !expr_list_is_no_affinity(&mut left.p_e_list))
+        || !expr_list_is_constant_unresolved(&mut row, p.vars.like_case)
+        || (left.p_src.a.is_empty()
+            && !expr_list_is_no_affinity(&mut left.p_e_list, p.vars.like_case))
         || expr_list_has_collate(&row)
         || (left.p_src.a.is_empty() && expr_list_has_collate(&left.p_e_list));
     if union_all {

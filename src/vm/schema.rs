@@ -636,6 +636,10 @@ pub struct VmView {
     pub columns: Vec<String>,
     /// `u.view.pSelect`, as parsed.
     pub select: Rc<ast::Select>,
+    // DML on views (appended field):
+    /// A trigger of this schema is attached to the view (`pTab->pTrigger`):
+    /// an INSTEAD OF trigger may make it writable.
+    pub has_triggers: bool,
 }
 
 impl VmSchema {
@@ -806,6 +810,10 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
                         name: obj.name.clone(),
                         columns: cv.columns.clone(),
                         select: Rc::new((*cv.select).clone()),
+                        has_triggers: schema.objects().iter().any(|o| {
+                            o.obj_type == ObjectType::Trigger
+                                && o.tbl_name.eq_ignore_ascii_case(&obj.name)
+                        }),
                     });
                 }
             }
