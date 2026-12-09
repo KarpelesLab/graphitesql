@@ -56,21 +56,14 @@ a legacy job until deletion). Pages it writes are byte-identical to sqlite3's.
 
 - **VM-declines** *(M)* — the statements that still fall back to the legacy
   executor, per the census in `docs/vm-fallbacks.md` (`GRAPHITESQL_VM_TRACE`):
-  each one ported or turned into SQLite's real error. Known: `sqlite_offset()`
-  (OP_Offset), subqueries in RETURNING, real-literal DEFAULTs on TEXT columns
-  (the AST drops the token text), errors for parameters/subqueries in CHECK /
-  index / generated-column expressions, `*`-expansion ambiguity carets,
-  `SELECT x.* FROM t` catalogue gap, EXPLAIN of a statement that fails to
-  compile, functions registered with a connection argument on the DML path,
-  geopoly `total_changes()` (one aux-column write short per change).
-- **VM-auth residuals** *(S)* — `REINDEX;` index order; one READ callback missing
-  for INSERT into a view with an INSTEAD OF trigger; non-literal DEFAULTs report
-  `datetime` instead of `CURRENT_TIMESTAMP`; callbacks from a virtual-table
-  module's internal SQL.
-- **`ANALYZE;` / `ANALYZE aux` skip attached databases** (both engines).
-- **`upper()`/`lower()` fold non-ASCII letters**; SQLite folds ASCII only.
-- **UTF-16**: invalid UTF-16 (a lone surrogate from `CAST(x'3DD8' AS TEXT)`) is
-  not stored byte-for-byte.
+  each one ported or turned into SQLite's real error *(DDL shapes and router
+  gaps in progress)*. Also: a `- 1` (space before the number) ORDER BY term's
+  caret lands one column early.
+- **VM-auth residual** *(S)* — authorizer callbacks from a virtual-table
+  module's internal SQL (fired when SQLite re-prepares the module's cached
+  statements).
+- **`unicode` feature** — opt-in full-Unicode `upper()`/`lower()`/`LIKE`
+  folding (the default build folds ASCII only, like sqlite3).
 - **VM-perf** *(M)* — speedtest1 total is at parity with SQLite (1.00× at size
   400, 1.03× at size 100; 2026-12-09), writes at or below SQLite; read-only tests
   (130–170, 310, 320, 980, 990) are still 1.3–1.7× (dispatch, OP_Column, page
