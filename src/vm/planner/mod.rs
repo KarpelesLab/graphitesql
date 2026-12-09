@@ -791,7 +791,6 @@ pub fn sqlite3_where_begin(
     }
 
     // Open all tables and indexes.
-    let n_idx_epr0 = p.wh.p_idx_epr.len();
     for ii in 0..n_tab_list {
         let i_from = w.levels[ii].i_from as usize;
         let item = &p_tab_list.a[i_from];
@@ -931,10 +930,6 @@ pub fn sqlite3_where_begin(
             w.levels[ii].p_rj = Some(rj);
         }
     }
-    if p.wh.p_idx_epr.len() > n_idx_epr0 && p_select.is_some_and(|s| s.p_group_by.is_some()) {
-        // optimizeAggregateUseOfIndexedExpr (select.c) is not ported.
-        return Err(Error::Unsupported("vm: GROUP BY over an expression index"));
-    }
     w.i_top = p.v.current_addr();
 
     // Generate the code to do the search.
@@ -948,7 +943,7 @@ pub fn sqlite3_where_begin(
                 src.subq_addr_fill_sub,
                 src.is_correlated,
             );
-            let name = crate::vm::codegen::subquery::src_item_name(src);
+            let name = crate::vm::codegen::subquery::src_item_name_alt2(src);
             let i_once = if corr { 0 } else { p.v.add_op0(OP_Once) };
             p.v.add_op2(OP_Gosub, reg, addr);
             p.v.comment(alloc::format!("materialize {name}"));
@@ -975,6 +970,7 @@ pub fn sqlite3_where_begin(
 /// `sqlite3WhereEnd`.
 pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
     let i_end = p.v.current_addr();
+    let n_rj = w.levels.iter().filter(|l| l.p_rj.is_some()).count() as u8;
     let mut addr_seek = 0;
     let n_level = w.levels.len();
     for i in (0..n_level).rev() {
@@ -1218,6 +1214,7 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
     }
     p.resolve_label(w.i_break);
     p.n_query_loop = w.saved_n_query_loop;
+    p.sq.within_rj_subrtn -= n_rj;
     Ok(())
 }
 
@@ -1341,7 +1338,7 @@ pub fn load_index_exprs(p: &mut Parse, tab: &Table) -> Result<()> {
 }
 
 /// `indexedExprCompare`: whether `e` differs from the indexed expression.
-fn indexed_expr_compare(ie: &IndexedExpr, e: &Expr, i_data_cur: i32) -> bool {
+pub(crate) fn indexed_expr_compare(ie: &IndexedExpr, e: &Expr, i_data_cur: i32) -> bool {
     if sqlite3_expr_compare(Some(e), Some(&ie.p_expr), i_data_cur) != 0 {
         return true;
     }
@@ -1406,12 +1403,6 @@ pub fn expr_partidx_expr_lookup(p: &mut Parse, e: &Expr, i_target: i32) -> Resul
             continue;
         }
         let ie = ie.clone();
-        if expr_has_function(&ie.p_expr) {
-            // sqlite3ExprCanReturnSubtype (OP_ClrSubtype) is not ported.
-            return Err(Error::Unsupported(
-                "vm: partial-index constant with a function",
-            ));
-        }
         let mut addr = 0;
         let ok_const_factor = p.ok_const_factor;
         if ie.b_maybe_null_row {
@@ -1421,6 +1412,10 @@ pub fn expr_partidx_expr_lookup(p: &mut Parse, e: &Expr, i_target: i32) -> Resul
         }
         let ret = sqlite3_expr_code_target(p, Some(&ie.p_expr), i_target)?;
         p.v.add_op4(OP_Affinity, ret, 1, 0, P4::Dynamic(alloc::vec![ie.aff]));
+        if crate::vm::codegen::subquery::expr_can_return_subtype(&ie.p_expr) {
+            // Values read from columns have no subtype.
+            p.v.add_op1(OP_ClrSubtype, ret);
+        }
         if addr != 0 {
             p.ok_const_factor = ok_const_factor;
             p.v.jump_here(addr);
@@ -1429,16 +1424,6 @@ pub fn expr_partidx_expr_lookup(p: &mut Parse, e: &Expr, i_target: i32) -> Resul
         return Ok(Some(ret));
     }
     Ok(None)
-}
-
-/// Whether `e` calls a function anywhere.
-fn expr_has_function(e: &Expr) -> bool {
-    e.op == TK_FUNCTION
-        || e.p_left.as_deref().is_some_and(expr_has_function)
-        || e.p_right.as_deref().is_some_and(expr_has_function)
-        || e.x_list
-            .as_ref()
-            .is_some_and(|l| l.a.iter().any(|it| expr_has_function(&it.p_expr)))
 }
 
 /// `disableIndexedExprs`: the loop owning index cursor `i_idx_cur` ended.

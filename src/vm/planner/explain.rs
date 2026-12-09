@@ -4,11 +4,11 @@
 //! emitted, and the plan is read back from them (`sqlite3VdbeList` in
 //! `explain==2` mode).
 //!
-//! Only the WHERE planner emits its `OP_Explain` lines so far; the lines
-//! other code generators add (`USE TEMP B-TREE FOR …` from select.c,
-//! `SCAN CONSTANT ROWS` of multi-row VALUES, subquery and compound lines,
-//! the `count(*)` scan) are not ported. Statements whose program shows such
-//! a construct are refused, so their plan still comes from the legacy
+//! The plan lines of SELECT statements are all ported (the WHERE
+//! planner's, select.c's `USE TEMP B-TREE FOR …`, compound, CO-ROUTINE /
+//! MATERIALIZE, subquery and `count(*)` lines). For INSERT / UPDATE /
+//! DELETE, statements whose program shows a construct with an unported
+//! plan line are refused, so their plan still comes from the legacy
 //! engine.
 
 use crate::error::{Error, Result};
@@ -28,14 +28,7 @@ pub type EqpRow = (i32, i32, i32, String);
 /// emits.
 fn eqp_shape_ok(stmt: &Statement) -> bool {
     match stmt {
-        Statement::Select(s) => {
-            s.ctes.is_empty()
-                && s.compound.is_empty()
-                && !s.distinct
-                && s.group_by.is_empty()
-                && s.having.is_none()
-                && s.window_defs.is_empty()
-        }
+        Statement::Select(_) => true,
         Statement::Delete(d) => d.ctes.is_empty() && d.order_by.is_empty() && d.limit.is_none(),
         Statement::Update(u) => u.ctes.is_empty() && u.order_by.is_empty() && u.limit.is_none(),
         Statement::Insert(i) => {
@@ -83,6 +76,7 @@ pub fn sqlite3_prepare_eqp(stmt: &Statement, schema: Rc<VmSchema>) -> Result<Vec
     let eqp_ephemeral = core::mem::take(&mut p.sq.eqp_ephemeral);
     let v = p.finish_coding()?;
     let dml = matches!(stmt, Statement::Delete(_) | Statement::Update(_));
+    let is_select = matches!(stmt, Statement::Select(_));
     // The RIGHT JOIN match table (followed by its 64K Bloom filter blob)
     // has no plan line of its own.
     let rj_match = |i: usize| {
@@ -93,10 +87,11 @@ pub fn sqlite3_prepare_eqp(stmt: &Statement, schema: Rc<VmSchema>) -> Result<Vec
     };
     // Subqueries area: ephemeral tables whose plan lines are ported.
     let eqp_ok = |i: usize| eqp_ephemeral.contains(&(i as i32));
-    if v.a_op
-        .iter()
-        .enumerate()
-        .any(|(i, op)| !rj_match(i) && !eqp_ok(i) && op_has_unported_plan_line(op, dml))
+    if !is_select
+        && v.a_op
+            .iter()
+            .enumerate()
+            .any(|(i, op)| !rj_match(i) && !eqp_ok(i) && op_has_unported_plan_line(op, dml))
     {
         return Err(Error::Unsupported("vm: EXPLAIN QUERY PLAN line not ported"));
     }

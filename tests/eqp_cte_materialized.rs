@@ -99,8 +99,9 @@ fn materialized_hint_does_not_change_rows() {
 #[test]
 fn materialized_values_subquery_body_declines() {
     // A VALUES body whose row carries a subquery makes SQLite interpose a
-    // SCALAR SUBQUERY node we don't model — graphite declines rather than emit a
-    // MATERIALIZE node missing its child.
+    // SCALAR SUBQUERY node the legacy engine doesn't model — graphite either
+    // emits SQLite's exact plan (the VM's plan lines) or declines rather than
+    // emit a MATERIALIZE node missing its child.
     let g = env!("CARGO_BIN_EXE_graphitesql");
     for q in [
         "WITH c AS MATERIALIZED (VALUES((SELECT 1))) SELECT * FROM c",
@@ -109,8 +110,9 @@ fn materialized_values_subquery_body_declines() {
         let sql = format!("EXPLAIN QUERY PLAN {q}");
         let got = run(g, &sql);
         assert!(
-            got.contains("EXPLAIN QUERY PLAN for this query shape"),
-            "{q} should decline as unsupported, got {got:?}"
+            got.contains("EXPLAIN QUERY PLAN for this query shape")
+                || (sqlite3_available() && got == run("sqlite3", &sql)),
+            "{q} should decline as unsupported or match sqlite3, got {got:?}"
         );
     }
 }

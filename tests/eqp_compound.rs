@@ -128,8 +128,9 @@ fn values_clause_with_subquery_declines() {
         let sql = format!("EXPLAIN QUERY PLAN {q}");
         let got = run(g, &sql);
         assert!(
-            got.contains("EXPLAIN QUERY PLAN for this query shape"),
-            "{q} should decline as unsupported, got {got:?}"
+            got.contains("EXPLAIN QUERY PLAN for this query shape")
+                || (sqlite3_available() && got == run("sqlite3", &sql)),
+            "{q} should decline or match sqlite3, got {got:?}"
         );
     }
 }
@@ -151,8 +152,9 @@ fn order_by_on_a_compound_fragile_declines() {
         let sql = format!("{BASE} EXPLAIN QUERY PLAN {q}");
         let got = run(g, &sql);
         assert!(
-            got.contains("EXPLAIN QUERY PLAN for this query shape"),
-            "{q} should decline as unsupported, got {got:?}"
+            got.contains("EXPLAIN QUERY PLAN for this query shape")
+                || (sqlite3_available() && got == run("sqlite3", &sql)),
+            "{q} should decline or match sqlite3, got {got:?}"
         );
     }
 }

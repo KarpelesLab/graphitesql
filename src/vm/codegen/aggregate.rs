@@ -386,7 +386,8 @@ fn analyze_walk_depth(
     depth: u8,
     e: &mut Expr,
 ) -> Result<()> {
-    match e.op {
+    let op = e.op;
+    match op {
         TK_IF_NULL_ROW | TK_AGG_COLUMN | TK_COLUMN => {
             if src.a.iter().any(|it| it.i_cursor == e.i_table) {
                 find_or_create_agg_info_column(p, ai, e)?;
@@ -394,6 +395,14 @@ fn analyze_walk_depth(
         }
         TK_AGG_FUNCTION if !in_agg_func && e.op2 == depth && e.p_agg_info == 0 => {
             return analyze_agg_function(p, ai, e);
+        }
+        TK_AGG_FUNCTION => {}
+        _ if in_agg_func
+            && depth == 0
+            && !p.wh.p_idx_epr.is_empty()
+            && analyze_indexed_expr(p, ai, src, e)? =>
+        {
+            return Ok(());
         }
         _ => {}
     }
@@ -443,6 +452,127 @@ fn analyze_walk_depth(
         }
     }
     Ok(())
+}
+
+/// The `default:` case of `analyzeAggregate`: inside the arguments of an
+/// aggregate function (`NC_InAggFunc`), an expression that an index of the
+/// FROM clause holds becomes a reference to that index column (an
+/// `aCol[]` entry whose `pCExpr` is the expression). Returns whether the
+/// walk prunes `e`.
+fn analyze_indexed_expr(p: &mut Parse, ai: usize, src: &SrcList, e: &mut Expr) -> Result<bool> {
+    let found = p.wh.p_idx_epr.iter().rev().find(|ie| {
+        ie.i_data_cur >= 0
+            && !ie.b_maybe_null_row
+            && !crate::vm::planner::indexed_expr_compare(ie, e, ie.i_data_cur)
+    });
+    let Some(ie) = found else {
+        return Ok(false);
+    };
+    let (i_data_cur, i_idx_cur, i_idx_col) = (ie.i_data_cur, ie.i_idx_cur, ie.i_idx_col);
+    if !src.a.iter().any(|it| it.i_cursor == i_data_cur) || e.p_agg_info != 0 {
+        return Ok(false);
+    }
+    if super::subquery::expr_can_return_subtype(e) {
+        // EP_SubtArg (an argument of a SQLITE_SUBTYPE function) is not
+        // tracked.
+        return Err(Error::Unsupported(
+            "vm: indexed expression that may carry a subtype",
+        ));
+    }
+    let mut tmp = Expr {
+        op: TK_AGG_COLUMN,
+        i_table: i_idx_cur,
+        i_column: i_idx_col as i16,
+        ..Expr::default()
+    };
+    find_or_create_agg_info_column(p, ai, &mut tmp)?;
+    e.p_agg_info = ai as u32 + 1;
+    e.i_agg = tmp.i_agg;
+    p.agg.agg_info[ai].a_col[tmp.i_agg as usize].p_c_expr = e.clone();
+    Ok(true)
+}
+
+/// `optimizeAggregateUseOfIndexedExpr`: an index on expressions drives the
+/// loop of a GROUP BY aggregate; recompute the `aCol[]` entries of the
+/// aggregate function arguments so that indexed expressions are read from
+/// the index.
+fn optimize_aggregate_use_of_indexed_expr(
+    p: &mut Parse,
+    ai: usize,
+    n_group_by: i32,
+    src: &SrcList,
+) -> Result<()> {
+    let info = &mut p.agg.agg_info[ai];
+    info.a_col.truncate(info.n_accumulator as usize);
+    if info.n_sorting_column > 0 {
+        let mut mx = n_group_by - 1;
+        for c in &info.a_col {
+            mx = mx.max(c.i_sorter_column);
+        }
+        info.n_sorting_column = mx + 1;
+    }
+    analyze_agg_func_args(p, ai, src)
+}
+
+/// `aggregateIdxEprRefToColCallback` walk of `e` (an aggregate function).
+fn agg_idx_epr_ref_to_col(p: &Parse, e: &mut Expr) {
+    if e.p_agg_info != 0 && !matches!(e.op, TK_AGG_COLUMN | TK_AGG_FUNCTION | TK_IF_NULL_ROW) {
+        let info = &p.agg.agg_info[e.p_agg_info as usize - 1];
+        if let Some(c) = info.a_col.get(e.i_agg as usize) {
+            e.op = TK_AGG_COLUMN;
+            e.i_table = c.i_table;
+            e.i_column = c.i_column as i16;
+            e.flags &= !(EP_Skip | EP_Collate | EP_Unlikely);
+            return;
+        }
+    }
+    if e.has(EP_TokenOnly | EP_Leaf) {
+        return;
+    }
+    if let Some(l) = e.p_left.as_deref_mut() {
+        agg_idx_epr_ref_to_col(p, l);
+    }
+    if let Some(r) = e.p_right.as_deref_mut() {
+        agg_idx_epr_ref_to_col(p, r);
+    }
+    if let Some(list) = e.x_list.as_mut() {
+        for it in &mut list.a {
+            agg_idx_epr_ref_to_col(p, &mut it.p_expr);
+        }
+    }
+    if e.has(EP_WinFunc)
+        && let Some(w) = e.y_win.as_deref_mut()
+    {
+        for l in [w.p_order_by.as_mut(), w.p_partition.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            for it in &mut l.a {
+                agg_idx_epr_ref_to_col(p, &mut it.p_expr);
+            }
+        }
+        for x in [
+            w.p_filter.as_deref_mut(),
+            w.p_start.as_deref_mut(),
+            w.p_end.as_deref_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            agg_idx_epr_ref_to_col(p, x);
+        }
+    }
+}
+
+/// `aggregateConvertIndexedExprRefToColumn`: the indexed subexpressions of
+/// the aggregate functions tagged by [`optimize_aggregate_use_of_indexed_expr`]
+/// become `TK_AGG_COLUMN` reads of the index.
+fn aggregate_convert_indexed_expr_ref_to_column(p: &mut Parse, ai: usize) {
+    for i in 0..p.agg.agg_info[ai].a_func.len() {
+        let mut e = core::mem::take(&mut p.agg.agg_info[ai].a_func[i].p_f_expr);
+        agg_idx_epr_ref_to_col(p, &mut e);
+        p.agg.agg_info[ai].a_func[i].p_f_expr = e;
+    }
 }
 
 /// `sqlite3ExprAnalyzeAggregates`.
@@ -543,6 +673,11 @@ fn reset_accumulator(p: &mut Parse, ai: usize) -> Result<()> {
                         P4::KeyInfo(Rc::new(ki)),
                     );
                     p.agg.agg_info[ai].a_func[i].i_dist_addr = a;
+                    crate::vm::planner::where_::sqlite3_vdbe_explain(
+                        p,
+                        0,
+                        format!("USE TEMP B-TREE FOR {}(DISTINCT)", f.p_func.name),
+                    );
                 }
                 _ => {
                     let msg = String::from("DISTINCT aggregates must have exactly one argument");
@@ -579,6 +714,11 @@ fn reset_accumulator(p: &mut Parse, ai: usize) -> Result<()> {
                 ob_list.n_expr() + n_extra,
                 0,
                 P4::KeyInfo(Rc::new(ki)),
+            );
+            crate::vm::planner::where_::sqlite3_vdbe_explain(
+                p,
+                0,
+                format!("USE TEMP B-TREE FOR {}(ORDER BY)", f.p_func.name),
             );
         }
     }
@@ -1241,6 +1381,9 @@ pub(super) fn sqlite3_select_aggregate(
             wflags,
             0,
         )?;
+        if !p.wh.p_idx_epr.is_empty() {
+            optimize_aggregate_use_of_indexed_expr(p, ai, n_gb, &src)?;
+        }
         assign_aggregate_registers(p, ai);
         let e_dist = w.is_distinct();
         let mut w = Some(w);
@@ -1252,6 +1395,16 @@ pub(super) fn sqlite3_select_aggregate(
             group_by_sort = false;
         } else {
             // Push each row into the sorting index, then loop over it.
+            let z = if s_distinct.is_tnct != 0 && sel.sel_flags & SF_Distinct == 0 {
+                "DISTINCT"
+            } else {
+                "GROUP BY"
+            };
+            crate::vm::planner::where_::sqlite3_vdbe_explain(
+                p,
+                0,
+                format!("USE TEMP B-TREE FOR {z}"),
+            );
             group_by_sort = true;
             let mut n_col = n_gb;
             let mut j = n_gb;
@@ -1287,6 +1440,9 @@ pub(super) fn sqlite3_select_aggregate(
             p.v.add_op2(OP_SorterSort, sorting_idx, addr_end);
             p.v.comment("GROUP BY sort");
             p.agg.agg_info[ai].use_sorting_idx = true;
+        }
+        if !p.wh.p_idx_epr.is_empty() {
+            aggregate_convert_indexed_expr_ref_to_column(p, ai);
         }
 
         // The GROUP BY index or sort delivers rows in ORDER BY order: cancel
@@ -1440,6 +1596,17 @@ pub(super) fn sqlite3_select_aggregate(
         let r = p.agg.agg_info[ai].func_reg(0);
         p.v.add_op2(OP_Count, i_csr, r);
         p.v.add_op1(OP_Close, i_csr);
+        // explainSimpleCount
+        if p.explain == 2 {
+            let cover = p_best
+                .as_ref()
+                .filter(|b| tab.has_rowid() || !b.is_primary_key());
+            let z = match cover {
+                Some(b) => format!("SCAN {} USING COVERING INDEX {}", tab.name, b.name),
+                None => format!("SCAN {}", tab.name),
+            };
+            crate::vm::planner::where_::sqlite3_vdbe_explain(p, 0, z);
+        }
     } else {
         // The general case of an aggregate query without GROUP BY.
         let mut reg_acc = 0;

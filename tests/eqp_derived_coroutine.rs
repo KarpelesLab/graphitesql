@@ -328,9 +328,11 @@ fn non_flattenable_cte_shapes_decline() {
             !got.contains("no such table"),
             "{q} regressed to the malformed crash: {got:?}"
         );
+        // The VM now plans these shapes: SQLite's exact plan is fine too.
         assert!(
-            got.contains("EXPLAIN QUERY PLAN for this query shape"),
-            "{q} should decline as unsupported, got {got:?}"
+            got.contains("EXPLAIN QUERY PLAN for this query shape")
+                || (sqlite3_available() && got == run("sqlite3", &sql)),
+            "{q} should decline as unsupported or match sqlite3, got {got:?}"
         );
     }
 }

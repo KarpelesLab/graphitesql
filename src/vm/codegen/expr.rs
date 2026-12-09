@@ -68,6 +68,11 @@ pub fn sqlite3_expr_affinity(mut e: &Expr) -> u8 {
         if op == TK_CAST {
             return sqlite3_affinity_type(e.u_token.as_deref().unwrap_or("")).0;
         }
+        if op == TK_SELECT_COLUMN
+            && let Some(sel) = e.p_left.as_ref().and_then(|l| l.x_select.as_ref())
+        {
+            return sqlite3_expr_affinity(&sel.p_e_list.a[e.i_column as usize].p_expr);
+        }
         if op == TK_VECTOR {
             return sqlite3_expr_affinity(&e.x_list.as_ref().expect("vector list").a[0].p_expr);
         }
@@ -398,7 +403,9 @@ pub fn sqlite3_expr_compare(a: Option<&Expr>, b: Option<&Expr>, i_tab: i32) -> i
         if b.op == TK_COLLATE && sqlite3_expr_compare(Some(a), b.p_left.as_deref(), i_tab) < 2 {
             return 1;
         }
-        return 2;
+        if !(a.op == TK_AGG_COLUMN && b.op == TK_COLUMN && b.i_table < 0 && a.i_table == i_tab) {
+            return 2;
+        }
     }
     if a.op == TK_NULL {
         return 0;
@@ -979,8 +986,11 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
                 return super::subquery::sqlite3_code_subselect(p, x);
             }
             TK_SELECT_COLUMN => {
-                // `SET (a, b) = (SELECT …)` (update.c).
-                return super::update::code_select_column(p, x);
+                if x.i_row_vector != 0 {
+                    // `SET (a, b) = (SELECT …)` (update.c).
+                    return super::update::code_select_column(p, x);
+                }
+                return super::subquery::code_select_column(p, x);
             }
             TK_RAISE => return super::trigger::code_raise(p, x, target),
             super::trigger::TK_TRIGGER => {
@@ -1642,6 +1652,13 @@ pub fn sqlite3_code_rhs_of_in(
                 return Err(Error::Unsupported("vm: reused IN subroutine (OP_OpenDup)"));
             }
             addr_once = p.v.add_op0(OP_Once);
+            if let Some(sel) = &e.x_select {
+                crate::vm::planner::where_::sqlite3_vdbe_explain(
+                    p,
+                    0,
+                    alloc::format!("REUSE LIST SUBQUERY {}", sel.sel_id),
+                );
+            }
             p.v.add_op2(OP_Gosub, e.sub.reg_return.get(), e.sub.i_addr.get());
             p.v.add_op2(OP_OpenDup, i_tab, e.sub.i_table.get());
             p.v.jump_here(addr_once);

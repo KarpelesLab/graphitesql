@@ -177,6 +177,10 @@ pub struct Expr {
     /// `Parse::upd.row_vectors` of the subquery it reads (C shares the
     /// subquery as the `pLeft` of every column); 0 otherwise.
     pub i_row_vector: u32,
+    /// `TK_SELECT_COLUMN` (subqueries area): the key of the `pLeft`
+    /// subquery shared by the fields of one vector (C points them all at
+    /// one node; see `SubqueryParse::select_cols`); 0 = none.
+    pub sel_col_key: u32,
 }
 
 /// `EP_Subrtn` and `Expr.y.sub` (subqueries area).

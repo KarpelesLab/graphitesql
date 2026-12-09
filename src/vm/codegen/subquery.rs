@@ -64,6 +64,10 @@ pub struct NcFrame {
     /// `nNestedSelect`: FROM-clause subqueries being resolved with this
     /// context as their outer context.
     pub n_nested_select: u32,
+    /// The AS-names of `uNC.pEList` when the context has `NC_UEList`
+    /// (lookupName's alias search of an outer context, which this port
+    /// declines).
+    pub ue_names: Vec<String>,
 }
 
 /// `struct SubrtnSig`: the signature of an IN-operator RHS subroutine.
@@ -102,6 +106,33 @@ pub struct SubqueryParse {
     /// EXPLAIN QUERY PLAN: addresses of the `OP_OpenEphemeral`s whose plan
     /// lines are ported (IN right-hand sides, materializations).
     pub eqp_ephemeral: Vec<i32>,
+    /// `withinRJSubrtn`: the depth of RIGHT JOIN subroutines being coded.
+    pub within_rj_subrtn: u8,
+    /// The subqueries shared by `TK_SELECT_COLUMN` nodes (C's common
+    /// `pLeft` pointer), keyed by [`Expr::sel_col_key`].
+    pub select_cols: Vec<SelectColShared>,
+    /// The last `TK_SELECT_COLUMN` sharing key handed out.
+    pub n_select_col_key: u32,
+    /// `pNext!=0` of the next select [`super::select::sqlite3_select`]
+    /// codes (the left part of a UNION ALL compound).
+    pub select_has_next: bool,
+    /// `pNext!=0` of the compound `multiSelect` is coding.
+    pub multi_select_has_next: bool,
+}
+
+/// The state C keeps in the `TK_SELECT` node that several
+/// `TK_SELECT_COLUMN` nodes point to (`pLeft->iTable`, `pLeft->op2` and
+/// its `EP_Subrtn` / `y.sub`).
+#[derive(Debug, Clone, Default)]
+pub struct SelectColShared {
+    /// The sharing key.
+    pub key: u32,
+    /// `pLeft->iTable`: the first result register (0 = not coded yet).
+    pub i_table: i32,
+    /// `pLeft->op2`: `withinRJSubrtn` when it was coded.
+    pub op2: u8,
+    /// `EP_Subrtn` / `y.sub` of the coded subquery.
+    pub sub: SubrtnState,
 }
 
 /// `++pParse->nSelect`.
@@ -207,6 +238,18 @@ pub fn src_item_name(item: &SrcItem) -> String {
     }
 }
 
+/// `%!S` of a `SrcItem` (printf.c `etSRCITEM` with `flag_altform2`): the
+/// name (of the table, view or CTE) before the alias.
+pub fn src_item_name_alt2(item: &SrcItem) -> String {
+    if item.z_name.is_empty() {
+        return src_item_name(item);
+    }
+    match &item.z_database {
+        Some(db) if item.p_select.is_none() => format!("{db}.{}", item.z_name),
+        _ => item.z_name.clone(),
+    }
+}
+
 /// `sqlite3SrcListAssignCursors`: give every FROM term without one a
 /// cursor, recursing into the FROM clause of subqueries.
 pub fn src_list_assign_cursors(p: &mut Parse, src: &mut SrcList) {
@@ -297,7 +340,7 @@ pub fn ephemeral_table(name: String, a_col: Vec<Column>, tab_flags: u32) -> Tabl
 
 /// `sqlite3ExpandSubquery`: the transient `Table` of a FROM subquery.
 pub fn sqlite3_expand_subquery(item: &mut SrcItem) {
-    let name = src_item_name(item);
+    let name = src_item_name_alt2(item);
     let sel = item.p_select.as_deref().expect("subquery");
     let mut left = sel;
     while let Some(pr) = &left.p_prior {
@@ -818,11 +861,21 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
         .as_deref_mut()
         .map(core::mem::take)
         .unwrap_or_default();
+    let ue_names = match &p.agg.p_e_list {
+        Some(el) if nc.nc_flags & super::resolve::NC_UEList != 0 => {
+            el.a.iter()
+                .filter(|it| it.e_e_name == ENAME_NAME)
+                .filter_map(|it| it.z_e_name.clone())
+                .collect()
+        }
+        _ => Vec::new(),
+    };
     p.sq.nc_stack.push(NcFrame {
         src,
         n_ref: 0,
         nc_flags: nc.nc_flags,
         n_nested_select: 0,
+        ue_names,
     });
     let sub = e.x_select.as_deref_mut().expect("subquery");
     let r = if sub.sel_flags & SF_Expanded == 0 {
@@ -851,13 +904,97 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
 // Expression subqueries: code generation.
 // ---------------------------------------------------------------------
 
+/// `sqlite3ExprForVectorField`: an expression for field `i_field` of the
+/// vector `v` (of `n_field` fields). A field of a subquery is a
+/// `TK_SELECT_COLUMN` node whose `pLeft` is the subquery: every field of
+/// one vector shares it, so the subquery is coded once. `key` carries the
+/// sharing across the calls for one vector (0 before the first call).
+pub fn sqlite3_expr_for_vector_field(
+    p: &mut Parse,
+    v: &Expr,
+    i_field: usize,
+    n_field: i32,
+    key: &mut u32,
+) -> Expr {
+    if v.op == TK_SELECT {
+        if *key == 0 {
+            p.sq.n_select_col_key += 1;
+            *key = p.sq.n_select_col_key;
+        }
+        let mut r = Expr::pexpr(TK_SELECT_COLUMN, None, None);
+        r.i_table = n_field;
+        r.i_column = i_field as i16;
+        r.p_left = Some(Box::new(v.clone()));
+        r.sel_col_key = *key;
+        return r;
+    }
+    if v.op == TK_VECTOR {
+        return v.x_list.as_ref().expect("vector list").a[i_field]
+            .p_expr
+            .clone();
+    }
+    v.clone()
+}
+
+/// The `TK_SELECT_COLUMN` case of `sqlite3ExprCodeTarget`: code the shared
+/// subquery the first time (or again inside a RIGHT JOIN subroutine) and
+/// return the register of field `iColumn`.
+pub fn code_select_column(p: &mut Parse, x: &Expr) -> Result<i32> {
+    let left = x.left();
+    let key = x.sel_col_key;
+    let idx = if key == 0 {
+        None
+    } else {
+        p.sq.select_cols.iter().position(|s| s.key == key)
+    };
+    let i_table = match idx {
+        Some(i)
+            if p.sq.select_cols[i].i_table != 0
+                && p.sq.within_rj_subrtn <= p.sq.select_cols[i].op2 =>
+        {
+            p.sq.select_cols[i].i_table
+        }
+        _ => {
+            if let Some(i) = idx {
+                // The same node in C: it carries its EP_Subrtn state.
+                let sh = &p.sq.select_cols[i].sub;
+                left.sub.done.set(sh.done.get());
+                left.sub.reg_return.set(sh.reg_return.get());
+                left.sub.i_addr.set(sh.i_addr.get());
+                left.sub.i_table.set(sh.i_table.get());
+            }
+            let r = sqlite3_code_subselect(p, left)?;
+            if key != 0 {
+                let sh = SelectColShared {
+                    key,
+                    i_table: r,
+                    op2: p.sq.within_rj_subrtn,
+                    sub: left.sub.clone(),
+                };
+                match idx {
+                    Some(i) => p.sq.select_cols[i] = sh,
+                    None => p.sq.select_cols.push(sh),
+                }
+            }
+            r
+        }
+    };
+    let n = sqlite3_expr_vector_size(left);
+    if x.i_table != n {
+        let msg = format!("{} columns assigned {} values", x.i_table, n);
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    Ok(i_table + x.i_column as i32)
+}
+
 /// `sqlite3SubselectError` message.
 pub fn subselect_error_msg(n_actual: i32, n_expect: i32) -> String {
     format!("sub-select returns {n_actual} columns - expected {n_expect}")
 }
 
 /// `sqlite3ExprCanReturnSubtype`.
-fn expr_can_return_subtype(e: &Expr) -> bool {
+pub(crate) fn expr_can_return_subtype(e: &Expr) -> bool {
     match e.op {
         TK_CASE | TK_UPLUS | TK_COLLATE | TK_CAST => {}
         TK_FUNCTION | TK_AGG_FUNCTION => {
@@ -1820,14 +1957,84 @@ fn from_clause_term_can_be_coroutine(src: &SrcList, i: usize, sel_flags: u32) ->
     true
 }
 
-/// Whether `e` contains a subquery.
-fn has_subquery(e: &Expr) -> bool {
-    e.x_select.is_some()
-        || e.p_left.as_deref().is_some_and(has_subquery)
-        || e.p_right.as_deref().is_some_and(has_subquery)
-        || e.x_list
-            .as_ref()
-            .is_some_and(|l| l.a.iter().any(|it| has_subquery(&it.p_expr)))
+/// `sqlite3ExprIsTableConstant(p, iCur, bAllowSubq=1)`: whether `e` is
+/// constant for any single row of cursor `i_cur`, uncorrelated subqueries
+/// counting as constants (`exprSelectWalkTableConstant`).
+fn expr_is_table_constant_allow_subq(e: &Expr, i_cur: i32) -> bool {
+    match e.op {
+        TK_ID | TK_COLUMN | TK_AGG_FUNCTION | TK_AGG_COLUMN => {
+            if !(e.has(EP_FixedCol) || (e.op == TK_COLUMN && e.i_table == i_cur)) {
+                return false;
+            }
+        }
+        TK_IF_NULL_ROW | TK_REGISTER | TK_RAISE => return false,
+        TK_FUNCTION if !e.has(EP_ConstFunc) || e.has(EP_WinFunc) => return false,
+        _ => {}
+    }
+    if let Some(sel) = &e.x_select
+        && sel.sel_flags & SF_Correlated != 0
+    {
+        return false;
+    }
+    e.p_left
+        .as_deref()
+        .is_none_or(|l| expr_is_table_constant_allow_subq(l, i_cur))
+        && e.p_right
+            .as_deref()
+            .is_none_or(|r| expr_is_table_constant_allow_subq(r, i_cur))
+        && e.x_list.as_ref().is_none_or(|l| {
+            l.a.iter()
+                .all(|it| expr_is_table_constant_allow_subq(&it.p_expr, i_cur))
+        })
+}
+
+/// `sqlite3ExprIsSingleTableConstraint(pExpr, pSrcList, iSrc, 1)`.
+fn expr_is_single_table_constraint_allow_subq(e: &Expr, src: &SrcList, i_src: usize) -> bool {
+    let item = &src.a[i_src];
+    if item.jointype & JT_LTORJ != 0 {
+        return false;
+    }
+    if item.jointype & JT_LEFT != 0 {
+        if !e.has(EP_OuterON) || e.w_i_join != item.i_cursor {
+            return false;
+        }
+    } else if e.has(EP_OuterON) {
+        return false;
+    }
+    if e.has(EP_OuterON | EP_InnerON) && src.a[0].jointype & JT_LTORJ != 0 {
+        for jj in &src.a[..i_src] {
+            if e.w_i_join == jj.i_cursor {
+                if jj.jointype & JT_LTORJ != 0 {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    expr_is_table_constant_allow_subq(e, item.i_cursor)
+}
+
+/// `pushDownIsEqualityInvariant`: whether `w` gives the same result for
+/// every row of a group of rows the subquery of `item` collapses into one
+/// (DISTINCT, UNION, …): its columns must be used as GROUP BY terms would.
+fn push_down_is_equality_invariant(p: &Parse, w: &Expr, item: &SrcItem) -> Result<bool> {
+    let tab = item.p_tab.clone().expect("table");
+    let mut list = ExprList::default();
+    for i in 0..tab.a_col.len() {
+        let col = Expr {
+            op: TK_COLUMN,
+            i_agg: -1,
+            i_table: item.i_cursor,
+            i_column: i as i16,
+            y_tab: Some(tab.clone()),
+            ..Expr::default()
+        };
+        list.a.push(ExprListItem {
+            p_expr: col,
+            ..ExprListItem::default()
+        });
+    }
+    super::aggregate::is_constant_or_group_by(p, w, &list)
 }
 
 /// `pushDownWhereTerms`: copy the WHERE terms of the outer query that
@@ -1836,7 +2043,7 @@ fn has_subquery(e: &Expr) -> bool {
 fn push_down_where_terms(
     p: &mut Parse,
     subq: &mut Select,
-    where_: Option<&Expr>,
+    where_: Option<&mut Expr>,
     src: &SrcList,
     i_src: usize,
 ) -> Result<usize> {
@@ -1888,26 +2095,14 @@ fn push_down_where_terms(
     }
     let mut n_chng = 0;
     while w.op == TK_AND {
-        n_chng += push_down_where_terms(p, subq, w.p_right.as_deref(), src, i_src)?;
-        w = w.left();
+        n_chng += push_down_where_terms(p, subq, w.p_right.as_deref_mut(), src, i_src)?;
+        w = w.p_left.as_deref_mut().expect("AND operand");
     }
-    if !crate::vm::planner::where_::expr_is_single_table_constraint(w, src, i_src) {
-        if has_subquery(w) {
-            // sqlite3ExprIsSingleTableConstraint(..., bAllowSubq=1) is not
-            // ported: an uncorrelated subquery may be pushed down.
-            return Err(Error::Unsupported("vm: push-down of a subquery term"));
-        }
+    if !expr_is_single_table_constraint_allow_subq(w, src, i_src) {
         return Ok(n_chng);
     }
-    if b_collapse {
-        // pushDownIsEqualityInvariant is not ported.
-        return Err(Error::Unsupported(
-            "vm: push-down into a DISTINCT / UNION subquery",
-        ));
-    }
-    if has_subquery(w) {
-        // SF_ClonedRhsIn and the IN-subroutine reuse of the copies.
-        return Err(Error::Unsupported("vm: push-down of a subquery term"));
+    if b_collapse && !push_down_is_equality_invariant(p, w, item)? {
+        return Ok(n_chng); // (13)
     }
     n_chng += 1;
     subq.sel_flags |= SF_PushDown;
@@ -1926,6 +2121,14 @@ fn push_down_where_terms(
             p_c_list: Some(&c_list),
         };
         subst_expr(p, &mut x, &mut new)?;
+        if new.op == TK_IN
+            && let Some(ns) = new.x_select.as_deref_mut()
+        {
+            ns.sel_flags |= SF_ClonedRhsIn;
+            if let Some(ws) = w.x_select.as_deref_mut() {
+                ws.sel_flags |= SF_ClonedRhsIn;
+            }
+        }
         if let Some(hw) = super::window::select_head_window(s) {
             // pushDownWindowCheck: restriction (6c).
             let part = hw.p_partition.unwrap_or_default();
@@ -2017,7 +2220,7 @@ fn code_one_from_subquery(p: &mut Parse, sel: &mut Select, i: usize) -> Result<(
     let mut sub = sel.p_src.a[i].p_select.take().expect("subquery");
     let r = (|| -> Result<()> {
         if can_push {
-            push_down_where_terms(p, &mut sub, sel.p_where.as_ref(), &sel.p_src, i)?;
+            push_down_where_terms(p, &mut sub, sel.p_where.as_mut(), &sel.p_src, i)?;
         }
         // tag-select-0440
         disable_unused_subquery_result_columns(&sel.p_src.a[i], &mut sub);
@@ -2025,19 +2228,60 @@ fn code_one_from_subquery(p: &mut Parse, sel: &mut Select, i: usize) -> Result<(
     })();
     sel.p_src.a[i].p_select = Some(sub);
     r?;
-    let name = src_item_name(&sel.p_src.a[i]);
+    let name = src_item_name_alt2(&sel.p_src.a[i]);
     // tag-select-0480
     let coroutine = from_clause_term_can_be_coroutine(&sel.p_src, i, sel.sel_flags);
-    let self_join = !coroutine && is_self_join_view(&sel.p_src, i, 0, i).is_some();
     let cte_m9e = sel.p_src.a[i]
         .cte_use
         .as_ref()
         .map_or(0, |u| u.borrow().addr_m9e);
-    if !coroutine && (cte_m9e > 0 || self_join) {
-        // tag-select-0484 / tag-select-0486
-        return Err(Error::Unsupported(
-            "vm: reused materialization (OP_OpenDup)",
-        ));
+    if !coroutine && cte_m9e > 0 {
+        // tag-select-0484: the CTE's materialization code is generated
+        // already; run it (once) and make this cursor a copy of its table.
+        let u = sel.p_src.a[i]
+            .cte_use
+            .as_ref()
+            .expect("cte")
+            .borrow()
+            .clone();
+        let i_cursor = sel.p_src.a[i].i_cursor;
+        let addr_once = p.v.add_op0(OP_Once);
+        p.v.add_op2(OP_Gosub, u.reg_rtn, u.addr_m9e);
+        if i_cursor != u.i_cur {
+            p.v.add_op2(OP_OpenDup, i_cursor, u.i_cur);
+            p.v.comment(name.clone());
+        }
+        p.v.jump_here(addr_once);
+        if i_cursor != u.i_cur {
+            p.v.add_op1(OP_NullRow, i_cursor);
+        }
+        sel.p_src.a[i]
+            .p_select
+            .as_mut()
+            .expect("subquery")
+            .n_select_row = u.n_row_est;
+        return Ok(());
+    }
+    if !coroutine && let Some(k) = is_self_join_view(&sel.p_src, i, 0, i) {
+        // tag-select-0486: a view materialized by a prior entry of this
+        // FROM clause.
+        let prior = &sel.p_src.a[k];
+        let (reg_return, addr_fill, i_prior) = (
+            prior.subq_reg_return,
+            prior.subq_addr_fill_sub,
+            prior.i_cursor,
+        );
+        let n_row = prior.p_select.as_ref().expect("subquery").n_select_row;
+        if addr_fill != 0 {
+            p.v.add_op2(OP_Gosub, reg_return, addr_fill);
+        }
+        p.v.add_op2(OP_OpenDup, sel.p_src.a[i].i_cursor, i_prior);
+        sel.p_src.a[i]
+            .p_select
+            .as_mut()
+            .expect("subquery")
+            .n_select_row = n_row;
+        return Ok(());
     }
     let mut sub = sel.p_src.a[i].p_select.take().expect("subquery");
     let r = if coroutine {

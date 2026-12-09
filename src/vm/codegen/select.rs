@@ -596,9 +596,6 @@ fn resolve_order_group_by(
         };
         sel.p_src = src;
         rc?;
-        if order_by.a[i].p_expr.has(EP_Subquery) {
-            return Err(Error::Unsupported("vm: functions / subqueries"));
-        }
         for (j, it) in sel.p_e_list.a.iter().enumerate() {
             if sqlite3_expr_compare(Some(&order_by.a[i].p_expr), Some(&it.p_expr), -1) == 0 {
                 order_by.a[i].i_order_by_col = j as u16 + 1;
@@ -1313,6 +1310,28 @@ fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
     Ok(cur)
 }
 
+/// Whether `convertCompoundSelectToSubquery` rewrites `p`: a compound
+/// that is not all UNION ALL, whose ORDER BY has a COLLATE term.
+fn needs_convert_compound_select_to_subquery(p: &Select) -> bool {
+    let Some(ob) = &p.p_order_by else {
+        return false;
+    };
+    if p.p_prior.is_none() || p.sel_flags & SF_Recursive != 0 {
+        return false;
+    }
+    let mut x = Some(p);
+    while let Some(s) = x {
+        if s.op != TK_ALL && s.op != TK_SELECT {
+            break;
+        }
+        x = s.p_prior.as_deref();
+    }
+    if x.is_none() || ob.a.first().is_some_and(|it| it.i_order_by_col != 0) {
+        return false;
+    }
+    ob.a.iter().any(|it| it.p_expr.has(EP_Collate))
+}
+
 /// `sqlite3SelectExpand`: walk the `Select` tree (rightmost arm first, as
 /// `sqlite3WalkSelect` does), running `selectExpander` on every arm, then
 /// expanding the subqueries of its expressions (the walker's expression
@@ -1320,6 +1339,11 @@ fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
 pub fn sqlite3_select_expand(p: &mut Parse, sel: &mut Select) -> Result<()> {
     if crate::util::stack::check().is_err() {
         return Err(Error::Unsupported("vm: SELECT nested too deeply"));
+    }
+    if needs_convert_compound_select_to_subquery(sel) {
+        // convertCompoundSelectToSubquery (and resolve.c's SF_Converted
+        // ORDER BY handling) is not ported.
+        return Err(Error::Unsupported("vm: compound with ORDER BY COLLATE"));
     }
     let with_depth = p.sq.with_stack.len();
     let mut arms = select_unlink(core::mem::take(sel));
@@ -2012,6 +2036,19 @@ fn generate_sort_tail(
     let i_parm = dest.i_sd_parm;
     let a_out_ex = &sel.p_e_list.a;
     let n_key = ob.n_expr() - sort.n_ob_sat;
+    let z = if sort.n_ob_sat == 0 || n_key == 1 {
+        format!(
+            "USE TEMP B-TREE FOR {}ORDER BY",
+            if sort.n_ob_sat != 0 {
+                "LAST TERM OF "
+            } else {
+                ""
+            }
+        )
+    } else {
+        format!("USE TEMP B-TREE FOR LAST {n_key} TERMS OF ORDER BY")
+    };
+    crate::vm::planner::where_::sqlite3_vdbe_explain(p, 0, z);
     if sort.label_bk_out != 0 {
         p.v.add_op2(OP_Gosub, sort.reg_return, sort.label_bk_out);
         p.v.goto(addr_break);
@@ -2201,10 +2238,17 @@ fn select_where_begin(
 
 /// `sqlite3Select`: code the (prepared) SELECT `sel` into `dest`.
 pub fn sqlite3_select(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -> Result<()> {
+    // `p->pNext!=0`: the left part of a UNION ALL compound.
+    let has_next = core::mem::take(&mut p.sq.select_has_next);
+    let compound = sel.p_prior.is_some();
+    p.sq.multi_select_has_next = has_next;
     let r = sqlite3_select_body(p, sel, dest);
     // select_end: ExplainQueryPlanPop (subqueries area: closes the
-    // CO-ROUTINE / MATERIALIZE / SUBQUERY line of a nested select).
-    crate::vm::planner::where_::sqlite3_vdbe_explain_pop(p);
+    // CO-ROUTINE / MATERIALIZE / SUBQUERY line of a nested select); a
+    // compound pops only when it is not itself the left part of one.
+    if !(compound && has_next) {
+        crate::vm::planner::where_::sqlite3_vdbe_explain_pop(p);
+    }
     r
 }
 
@@ -2335,6 +2379,13 @@ fn sqlite3_select_body(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -
     if is_agg || sel.p_group_by.is_some() {
         // Aggregate functions, a GROUP BY clause, or both (aggregates area).
         super::aggregate::sqlite3_select_aggregate(p, sel, dest, &mut s_sort, &mut s_distinct)?;
+        if s_distinct.e_tnct_type == WHERE_DISTINCT_UNORDERED {
+            crate::vm::planner::where_::sqlite3_vdbe_explain(
+                p,
+                0,
+                "USE TEMP B-TREE FOR DISTINCT".into(),
+            );
+        }
         if s_sort.p_order_by.is_some() {
             let n = sel.p_e_list.n_expr();
             generate_sort_tail(p, sel, &s_sort, n, dest)?;
@@ -2415,6 +2466,13 @@ fn sqlite3_select_body(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -
         sqlite3_where_end(p, w)?;
     }
 
+    if s_distinct.e_tnct_type == WHERE_DISTINCT_UNORDERED {
+        crate::vm::planner::where_::sqlite3_vdbe_explain(
+            p,
+            0,
+            "USE TEMP B-TREE FOR DISTINCT".into(),
+        );
+    }
     if s_sort.p_order_by.is_some() {
         let n = sel.p_e_list.n_expr();
         generate_sort_tail(p, sel, &s_sort, n, dest)?;
@@ -2565,10 +2623,7 @@ fn multi_select_values(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -
 
 /// `multiSelect`: code a compound SELECT (`sel` is the rightmost arm).
 fn multi_select(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Result<()> {
-    if p.explain == 2 {
-        // The COMPOUND QUERY / SETUP / RECURSIVE STEP plan lines.
-        return Err(Error::Unsupported("vm: EXPLAIN QUERY PLAN of a compound"));
-    }
+    let has_next = core::mem::take(&mut p.sq.multi_select_has_next);
     let mut dest = p_dest.clone();
     if dest.e_dest == SRT_EphemTab {
         p.v.add_op2(OP_OpenEphemeral, dest.i_sd_parm, sel.p_e_list.n_expr());
@@ -2602,9 +2657,14 @@ fn multi_select(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Res
     // UNION ALL without ORDER BY (or UNION with LIMIT 1): run the left
     // compound, then this arm.
     let mut prior = sel.p_prior.take().expect("compound");
+    if prior.p_prior.is_none() {
+        crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, "COMPOUND QUERY".into());
+        crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, "LEFT-MOST SUBQUERY".into());
+    }
     prior.i_limit = sel.i_limit;
     prior.i_offset = sel.i_offset;
     prior.p_limit = sel.p_limit.clone();
+    p.sq.select_has_next = true;
     let rc = sqlite3_select(p, &mut prior, &mut dest);
     prior.p_limit = None;
     rc?;
@@ -2618,6 +2678,7 @@ fn multi_select(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Res
             p.v.add_op3(OP_OffsetLimit, sel.i_limit, sel.i_offset + 1, sel.i_offset);
         }
     }
+    crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, "UNION ALL".into());
     let rc = sqlite3_select(p, sel, &mut dest);
     sel.n_select_row =
         crate::vm::planner::sqlite3_log_est_add(sel.n_select_row, prior.n_select_row);
@@ -2632,6 +2693,9 @@ fn multi_select(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDest) -> Res
     }
     if addr != 0 {
         p.v.jump_here(addr);
+    }
+    if !has_next {
+        crate::vm::planner::where_::sqlite3_vdbe_explain_pop(p);
     }
     p_dest.i_sdst = dest.i_sdst;
     p_dest.n_sdst = dest.n_sdst;
@@ -2910,12 +2974,18 @@ fn multi_select_by_merge(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDes
     let reg_out_b = p.alloc_mem();
     let mut dest_a = sqlite3_select_dest_init(SRT_Coroutine, reg_addr_a);
     let mut dest_b = sqlite3_select_dest_init(SRT_Coroutine, reg_addr_b);
+    crate::vm::planner::where_::sqlite3_vdbe_explain(
+        p,
+        1,
+        format!("MERGE ({})", sqlite3_select_op_name(op)),
+    );
 
     // Co-routine A: the left SELECT.
     let addr_select_a = p.v.current_addr() + 1;
     let addr1 = p.v.add_op3(OP_InitCoroutine, reg_addr_a, 0, addr_select_a);
     p.v.comment("SUBR: next-A");
     prior.i_limit = reg_limit_a;
+    crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, "LEFT".into());
     sqlite3_select(p, &mut prior, &mut dest_a)?;
     p.end_coroutine(reg_addr_a);
     p.v.jump_here(addr1);
@@ -2928,6 +2998,7 @@ fn multi_select_by_merge(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDes
     let saved_offset = sel.i_offset;
     sel.i_limit = reg_limit_b;
     sel.i_offset = 0;
+    crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, "RIGHT".into());
     sqlite3_select(p, sel, &mut dest_b)?;
     sel.i_limit = saved_limit;
     sel.i_offset = saved_offset;
@@ -3051,6 +3122,7 @@ fn multi_select_by_merge(p: &mut Parse, sel: &mut Select, p_dest: &mut SelectDes
     prior.p_order_by = None;
     reattach_prior_at(sel, split_depth, prior);
     sel.p_limit = saved_p_limit;
+    crate::vm::planner::where_::sqlite3_vdbe_explain_pop(p);
     Ok(())
 }
 
@@ -3172,6 +3244,7 @@ fn generate_with_recursive_query(
         }
         let first_rec = nth_prior(sel, depth);
         let mut setup = first_rec.p_prior.take().expect("setup query");
+        crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, "SETUP".into());
         let r = sqlite3_select(p, &mut setup, &mut dest_queue);
         if let Err(e) = r {
             nth_prior(sel, depth).p_prior = Some(setup);
@@ -3202,6 +3275,7 @@ fn generate_with_recursive_query(
         // Execute the recursive SELECT taking the single row in Current as
         // the value for the recursive-table, and store the results in the
         // Queue.
+        crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, "RECURSIVE STEP".into());
         let r = sqlite3_select(p, sel, &mut dest_queue);
         nth_prior(sel, depth).p_prior = Some(setup);
         r?;

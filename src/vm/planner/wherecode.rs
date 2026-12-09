@@ -282,13 +282,15 @@ fn update_range_affinity_str(right: &Expr, n: i32, z_aff: &mut [u8]) {
     }
 }
 
-/// `codeExprOrVector` (no sub-selects on the VM).
+/// `codeExprOrVector`.
 fn code_expr_or_vector(p: &mut Parse, e: &Expr, i_reg: i32, n_reg: i32) -> Result<()> {
     if sqlite3_expr_is_vector(e) {
-        let list = e
-            .x_list
-            .as_ref()
-            .ok_or(Error::Unsupported("vm: vector sub-select range"))?;
+        if e.x_select.is_some() {
+            let i_select = crate::vm::codegen::subquery::sqlite3_code_subselect(p, e)?;
+            p.v.add_op3(OP_Copy, i_select, i_reg, n_reg - 1);
+            return Ok(());
+        }
+        let list = e.x_list.as_ref().expect("vector list");
         for i in 0..n_reg {
             let x = list.a[i as usize].p_expr.clone();
             sqlite3_expr_code(p, &x, i_reg + i)?;
@@ -770,13 +772,21 @@ pub fn sqlite3_where_code_one_loop_start(
         if let Some(ks) = p_start {
             const A_MOVE_OP: [u8; 4] = [OP_SeekGT, OP_SeekLE, OP_SeekLT, OP_SeekGE];
             let x = w.wc.a[ks].p_expr.clone();
+            let (r1, r_temp, op);
             if sqlite3_expr_is_vector(x.right()) {
-                return Err(Error::Unsupported("vm: vector rowid range"));
+                r1 = p.get_temp_reg();
+                r_temp = r1;
+                // The term's own node: a subquery coded here is reused
+                // (EP_Subrtn) when the whole vector comparison is checked.
+                code_expr_or_vector(p, w.wc.a[ks].p_expr.right(), r1, 1)?;
+                op = A_MOVE_OP[(((x.op - TK_GT).wrapping_sub(1) & 0x3) | 0x1) as usize];
+            } else {
+                let mut t = 0;
+                r1 = sqlite3_expr_code_temp(p, x.right(), &mut t)?;
+                r_temp = t;
+                disable_term(w, i_level, ks);
+                op = A_MOVE_OP[(x.op - TK_GT) as usize];
             }
-            let mut r_temp = 0;
-            let r1 = sqlite3_expr_code_temp(p, x.right(), &mut r_temp)?;
-            disable_term(w, i_level, ks);
-            let op = A_MOVE_OP[(x.op - TK_GT) as usize];
             p.v.add_op3(op, i_cur, addr_brk, r1);
             p.v.comment("pk");
             p.release_temp_reg(r_temp);
@@ -786,19 +796,19 @@ pub fn sqlite3_where_code_one_loop_start(
         }
         if let Some(ke) = p_end {
             let x = w.wc.a[ke].p_expr.clone();
-            if sqlite3_expr_is_vector(x.right()) {
-                return Err(Error::Unsupported("vm: vector rowid range"));
-            }
+            let is_vector = sqlite3_expr_is_vector(x.right());
             p.n_mem += 1;
             mem_end_value = p.n_mem;
-            sqlite3_expr_code(p, x.right(), mem_end_value)?;
-            test_op = match (x.op == TK_LT || x.op == TK_GT, b_rev) {
+            code_expr_or_vector(p, w.wc.a[ke].p_expr.right(), mem_end_value, 1)?;
+            test_op = match (!is_vector && (x.op == TK_LT || x.op == TK_GT), b_rev) {
                 (true, false) => OP_Ge,
                 (true, true) => OP_Le,
                 (false, false) => OP_Gt,
                 (false, true) => OP_Lt,
             };
-            disable_term(w, i_level, ke);
+            if !is_vector {
+                disable_term(w, i_level, ke);
+            }
         }
         let start = p.v.current_addr();
         let level = &mut w.levels[i_level];
@@ -1482,6 +1492,7 @@ pub fn sqlite3_where_code_one_loop_start(
         p.v.add_op2(OP_BeginSubrtn, 0, reg_return);
         let a = p.v.current_addr();
         w.levels[i_level].p_rj.as_mut().expect("rj").addr_subrtn = a;
+        p.sq.within_rj_subrtn += 1;
     }
     if w.levels[i_level].i_left_join != 0 || has_rj {
         // code_outer_join_constraints:
@@ -1552,6 +1563,7 @@ pub fn sqlite3_where_right_join_loop(
     let mut it = item.clone();
     it.jointype = 0;
     from.a.push(it);
+    p.sq.within_rj_subrtn += 1;
     let sub = sqlite3_where_begin(
         p,
         &from,
@@ -1595,6 +1607,7 @@ pub fn sqlite3_where_right_join_loop(
     p.v.add_op2(OP_Gosub, rj.reg_return, rj.addr_subrtn);
     sqlite3_where_end(p, sub)?;
     super::where_::sqlite3_vdbe_explain_pop(p);
+    p.sq.within_rj_subrtn -= 1;
     Ok(())
 }
 

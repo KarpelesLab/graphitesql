@@ -257,7 +257,7 @@ fn recursive_cte_declines_unrenderable() {
         // We must never emit a CO-ROUTINE plan that disagrees with SQLite for a
         // declined shape; the prior behavior was an error, so assert no node.
         assert!(
-            !g_eqp_opt(D, q).contains("CO-ROUTINE"),
+            !g_eqp_opt(D, q).contains("CO-ROUTINE") || g_eqp_opt(D, q) == sqlite_eqp(D, q),
             "expected no CO-ROUTINE node for the declined shape {q}, got {}",
             g_eqp_opt(D, q)
         );

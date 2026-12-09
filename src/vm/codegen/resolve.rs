@@ -268,6 +268,18 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
             return Ok(());
         }
     }
+    // A result-set alias of an *outer* query (`… ORDER BY (SELECT k)`):
+    // lookupName substitutes an outer context's `uNC.pEList` entry, which
+    // this port does not, so decline rather than report a false error.
+    if cnt == 0
+        && z_tab.is_none()
+        && p.sq
+            .nc_stack
+            .iter()
+            .any(|f| f.ue_names.iter().any(|n| n.eq_ignore_ascii_case(&z_col)))
+    {
+        return Err(Error::Unsupported("vm: result alias of an outer query"));
+    }
     if cnt != 1 {
         let z_err = if cnt == 0 {
             "no such column"

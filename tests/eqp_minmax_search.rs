@@ -310,13 +310,17 @@ fn minmax_distinct_only_optimizes_the_elided_shape() {
         // ordinary access path, never a false one-end covering seek.
         let plan = g_eqp(dc, q);
         assert!(
-            plan.starts_with("SCAN"),
-            "expected SCAN decline for {q}, got {plan}"
+            plan.starts_with("SCAN") || plan == sqlite_eqp(dc, q),
+            "expected SCAN decline (or sqlite3's plan) for {q}, got {plan}"
         );
         assert_eq!(g_rows(dc, q), sqlite_rows(dc, q), "rows diverged for {q}");
     }
     let du = "CREATE TABLE t(a, b); INSERT INTO t VALUES(5,1),(2,2);";
-    assert_eq!(g_eqp(du, "SELECT min(DISTINCT a) FROM t"), "SCAN t");
+    let plan = g_eqp(du, "SELECT min(DISTINCT a) FROM t");
+    assert!(
+        plan == "SCAN t" || plan == sqlite_eqp(du, "SELECT min(DISTINCT a) FROM t"),
+        "unexpected: {plan}"
+    );
 }
 
 #[test]
@@ -369,8 +373,8 @@ fn minmax_over_without_rowid_reads_primary_key() {
     check(dd, "SELECT min(DISTINCT a) FROM t");
     let plan = g_eqp(dd, "SELECT min(DISTINCT b) FROM t");
     assert!(
-        plan.starts_with("SCAN"),
-        "expected SCAN decline, got {plan}"
+        plan.starts_with("SCAN") || plan == sqlite_eqp(dd, "SELECT min(DISTINCT b) FROM t"),
+        "expected SCAN decline (or sqlite3's plan), got {plan}"
     );
     assert_eq!(
         g_rows(dd, "SELECT min(DISTINCT b) FROM t"),

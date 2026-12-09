@@ -2,6 +2,7 @@
 //! analyzing each term (`exprAnalyze`).
 
 use super::*;
+use crate::vm::codegen::subquery::sqlite3_expr_for_vector_field;
 use crate::vm::codegen::tree::Select;
 use alloc::string::String;
 
@@ -429,9 +430,10 @@ pub fn expr_analyze(
         && (!e.left().has(EP_xIsSelect) || !e.right().has(EP_xIsSelect))
         && wc.op == TK_AND
     {
+        let (mut kl, mut kr) = (0, 0);
         for i in 0..n_left as usize {
-            let l = sqlite3_expr_for_vector_field(e.left(), i)?;
-            let r = sqlite3_expr_for_vector_field(e.right(), i)?;
+            let l = sqlite3_expr_for_vector_field(p, e.left(), i, n_left, &mut kl);
+            let r = sqlite3_expr_for_vector_field(p, e.right(), i, n_left, &mut kr);
             let mut ne = Expr::pexpr(e.op, Some(l), Some(r));
             transfer_join_markings(&mut ne, &e);
             let i_new = where_clause_insert(wc, cx.n_uid, ne, TERM_DYNAMIC | TERM_SLICE);
@@ -486,17 +488,6 @@ fn where_clause_analyze(
         expr_analyze(p, cx, wc, i)?;
     }
     Ok(())
-}
-
-/// `sqlite3ExprForVectorField` (vectors that are not subqueries).
-pub fn sqlite3_expr_for_vector_field(v: &Expr, i: usize) -> Result<Expr> {
-    if v.op == TK_SELECT || v.has(EP_xIsSelect) {
-        return Err(Error::Unsupported("vm: vector subquery fields"));
-    }
-    if v.op == TK_VECTOR {
-        return Ok(v.x_list.as_ref().expect("vector list").a[i].p_expr.clone());
-    }
-    Ok(v.clone())
 }
 
 /// `isNumericPrefix`: whether `z` (a LIKE prefix) could be the prefix of

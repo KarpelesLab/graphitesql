@@ -95,9 +95,11 @@ fn non_renderable_aggregate_bodies_decline() {
             !err.contains("no such table"),
             "{q} regressed to the malformed crash: {err:?}"
         );
+        // Either declined cleanly, or (VM EQP port) byte-equal to sqlite3.
         assert!(
-            err.contains("EXPLAIN QUERY PLAN for this query shape"),
-            "{q} should decline as unsupported, got stdout {:?} stderr {err:?}",
+            err.contains("EXPLAIN QUERY PLAN for this query shape")
+                || (sqlite3_available() && plan("sqlite3", BASE, q) == plan(g, BASE, q)),
+            "{q} should decline or match sqlite3, got stdout {:?} stderr {err:?}",
             String::from_utf8_lossy(&out.stdout)
         );
     }

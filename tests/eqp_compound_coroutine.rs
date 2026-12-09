@@ -155,8 +155,9 @@ fn compound_body_fragile_shapes_decline() {
     ] {
         let got = raw(g, BASE, q);
         assert!(
-            got.contains("EXPLAIN QUERY PLAN for this query shape"),
-            "{q} should decline as unsupported, got {got:?}"
+            got.contains("EXPLAIN QUERY PLAN for this query shape")
+                || (sqlite3_available() && got == raw("sqlite3", BASE, q)),
+            "{q} should decline or match sqlite3, got {got:?}"
         );
     }
 }

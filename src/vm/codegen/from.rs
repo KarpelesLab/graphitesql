@@ -633,9 +633,8 @@ fn const_insert(p: &Parse, c: &mut WhereConst, col: &Expr, val: &Expr, e: &Expr)
     if coll.is_some_and(|c| !c.name.eq_ignore_ascii_case("BINARY")) {
         return Ok(());
     }
-    if has_function(val) {
-        // sqlite3ExprCanReturnSubtype is not ported.
-        return Err(Error::Unsupported("vm: constant propagation of a function"));
+    if super::subquery::expr_can_return_subtype(val) {
+        return Ok(());
     }
     if c.a
         .iter()
@@ -655,16 +654,6 @@ fn const_insert(p: &Parse, c: &mut WhereConst, col: &Expr, val: &Expr, e: &Expr)
         val.clone(),
     ));
     Ok(())
-}
-
-/// Whether `e` calls a function anywhere.
-fn has_function(e: &Expr) -> bool {
-    e.op == TK_FUNCTION
-        || e.p_left.as_deref().is_some_and(has_function)
-        || e.p_right.as_deref().is_some_and(has_function)
-        || e.x_list
-            .as_ref()
-            .is_some_and(|l| l.a.iter().any(|it| has_function(&it.p_expr)))
 }
 
 /// `findConstInWhere`.
