@@ -44,35 +44,40 @@ EXPLAIN QUERY PLAN, files, `integrity_check`).
 
 ## 3. Remaining work
 
-### 3.1 The VM — finish the port, then delete the legacy executor
+### 3.1 The engine
 
-State as of 2026-12-09: everything runs on the VM — SELECT, DML (UPSERT,
-RETURNING, triggers, FKs, `UPDATE … FROM`), all DDL incl. ALTER and ANALYZE,
-pragma.c, transactions, attached/TEMP databases, UTF-16 databases, shared-cache
-locks, sessions, the authorizer, and every virtual table (FTS5, fts5vocab,
-R-Tree, geopoly, dbstat, sqlite_dbpage, the table-valued functions). **The VM is
-the default engine** (`GRAPHITESQL_VM=0` / `set_use_vm(false)` opt out; CI keeps
-a legacy job until deletion). Pages it writes are byte-identical to sqlite3's.
+State as of 2026-12-10: **one engine** — every statement compiles to the VDBE
+program SQLite 3.55 emits and runs on the port of vdbe.c; the legacy executor
+is deleted (f091ee83). Pages written are byte-identical to sqlite3's; speedtest1
+runs at 0.85–0.89× SQLite's time overall.
 
-- **VM-declines** *(M)* — the statements that still fall back to the legacy
-  executor, per the census in `docs/vm-fallbacks.md` (`GRAPHITESQL_VM_TRACE`):
-  each one ported or turned into SQLite's real error *(DDL shapes and router
-  gaps in progress)*. Also: a `- 1` (space before the number) ORDER BY term's
-  caret lands one column early.
-- **VM-auth residual** *(S)* — authorizer callbacks from a virtual-table
-  module's internal SQL (fired when SQLite re-prepares the module's cached
-  statements).
-- **`unicode` feature** — opt-in full-Unicode `upper()`/`lower()`/`LIKE`
-  folding (the default build folds ASCII only, like sqlite3).
-- **VM-perf** *(M)* — speedtest1 total is at parity with SQLite (1.00× at size
-  400, 1.03× at size 100; 2026-12-09), writes at or below SQLite; read-only tests
-  (130–170, 310, 320, 980, 990) are still 1.3–1.7× (dispatch, OP_Column, page
-  fetch and record compare each ≈2× SQLite's instructions; LIKE matching in
-  140–145); large inserts still need SQLite's persistent in-cache page objects.
-- **Legacy deletion** *(M/L)* — delete the tree-walker and the custom-op VM
-  (`src/exec/vdbe.rs`); move the still-needed non-executor modules out of
-  `src/exec` (json, func, eval, integrity, window_agg, stat4, datetime, backup,
-  blob, shared_cache, schema_reload, auth, defensive, caret, …).
+- **Remaining `Unsupported` sites** *(S/M)* — router / pager / parser work:
+  `VACUUM temp INTO`; `ANALYZE temp.x` and writing pragmas on TEMP before TEMP
+  exists; per-database pragma state (`PRAGMA aux.cache_size=N`);
+  `journal_mode` out of WAL on a file database (the pager cannot leave WAL);
+  `wal_checkpoint(noop)` frame counts in WAL mode; `LIMIT :a, ?` parameter
+  numbering (the AST drops the comma form); an authorizer IGNORE inside a
+  CREATE INDEX expression.
+- **Parser** *(S)* — rejects `FROM (a JOIN b)`, `FROM a, b ON …`,
+  `INSERT … VALUES(1),(2) UNION SELECT …`, `INSERT INTO t AS x`,
+  `ATTACH … AS 'a'||'b'`, `ANALYZE 'main'`; accepts
+  `INSERT … SELECT … FROM a ON CONFLICT …` without WHERE (SQLite rejects it);
+  "hex literal too big" for an ORDER BY constant SQLite never codes; a `- 1`
+  ORDER BY term's caret lands one column early.
+- **Connection** *(S)* — `trusted_schema` never reaches the VM;
+  `ALTER TABLE … DROP COLUMN` should drop the loaded `sqlite_stat1` statistics
+  (SQLite resets them); `execute_returning` fails on virtual tables.
+- **FTS** *(S)* — FTS5: a schema change mid-transaction recreates the table
+  object and drops pending terms (FTS3 keeps its state on the pager); FTS3:
+  `SELECT optimize(t) FROM t` fails (the VM runs a SELECT without write access).
+- **Authorizer** *(S)* — callbacks from a virtual-table module's internal SQL
+  (fired when SQLite re-prepares the module's cached statements).
+- **Empty main database** *(S)* — a script that only uses TEMP/attached
+  databases writes one page into the main file where sqlite3 leaves it empty.
+- **Perf** *(M)* — read-only speedtest1 tests are 1.06–1.41× SQLite's time:
+  interpreter dispatch (≈21 instructions/opcode vs ≈6), OP_Column, page loads
+  (a parsed-page cache like SQLite's), per-statement setup and per-row `Value`
+  conversion.
 
 ### 3.2 Storage
 
@@ -80,37 +85,23 @@ a legacy job until deletion). Pages it writes are byte-identical to sqlite3's.
   for the whole transaction (blocking readers) instead of SQLite's byte-range
   RESERVED lock; `std` cannot express byte-range locks. Documented limitation
   unless an FFI path is accepted.
-- **Legacy index page layout** differs from SQLite's (only the VM's writes are
-  byte-identical, `tests/btree_byte_parity.rs`); goes away with legacy deletion.
 
 ### 3.3 Extensions
 
-- **Features the 3.55 oracle has and graphitesql lacks**: the shell's
-  `zipfile` / `sqlar` functions and module (need a zlib-identical deflate)
-  *(in progress)*. FTS3/FTS4, bytecode/tables_used, sqlite_stmt, carray and
-  the shell extension functions are done.
-- **FTS5**: a schema change in the middle of a transaction recreates the table
-  object and drops pending terms (FTS3 keeps its state on the pager);
-  `SELECT optimize(t) FROM t` (FTS3) fails: the VM runs a SELECT without write
-  access.
-- **Empty main database**: a script that only uses TEMP/attached databases
-  writes one page into the main file where sqlite3 leaves it empty.
-- **FTS5**: NEAR with ≥3 phrases falls back to a `_content` scan (perf);
-  single-level merges over the page budget and prefix-index automerge past 64
-  leaves use the bulk rebuild; in-transaction delete/update of committed docs
-  and out-of-order rowid inserts are correct but not byte-identical (needs the
-  `Fts5Hash` incremental-flush model); spanning (dlidx) segments bail to the
-  bulk rebuild until a large-corpus differential exists.
-- **Collations**: custom collations are std-only and process-global; make them
+- **zipfile / sqlar** — the shell's `zipfile` module and `zipfile()`,
+  `zipfile_cds()`, `sqlar_compress()`, `sqlar_uncompress()` need a
+  zlib-identical deflate *(in progress)*.
+- **Collations** — custom collations are std-only and process-global; make them
   per-connection and available in `no_std` (the collation type must carry its
-  comparator — easiest after the legacy executor is deleted). Unregistered
-  schema collations already behave like SQLite on the VM.
-- **`sqlite_dbpage`**: `WHERE schema='aux'` is not redirected on reads.
+  comparator).
+- **`unicode` feature** — opt-in full-Unicode `upper()`/`lower()`/`LIKE`
+  folding (the default build folds ASCII only, like sqlite3).
 
 ### 3.4 CLI
 
-- The "no such column" caret uses a text search (no known divergence), and the
-  script path uses the error offset only for single-line statements.
+- Rows printed before a run-time error are dropped (the CLI collects every row
+  before printing); some prepare errors are labelled `Error` instead of
+  `Parse error` (e.g. `cannot UPDATE generated column`).
 
 ### 3.5 Testing
 
