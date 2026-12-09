@@ -125,6 +125,12 @@ pub trait PageSource {
     fn max_page_count(&self, _mx_page: u32) -> Option<u32> {
         None
     }
+
+    /// The store of state the virtual-table modules keep with the database
+    /// handle (`None`: a source that has none, e.g. a read-only one).
+    fn vtab_store(&self) -> Option<&write::VtabStore> {
+        None
+    }
 }
 
 impl PageSource for Pager {

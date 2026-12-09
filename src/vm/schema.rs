@@ -747,11 +747,12 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
                     // A virtual table: modelled (connected) when the VM
                     // implements its module, and kept out of `tables`.
                     if let Statement::CreateVirtualTable(cvt) = &*stmt
-                        && let Ok(Some(t)) = crate::vm::codegen::vtab::sqlite3_vtab_connect(
+                        && let Ok(Some(t)) = crate::vm::codegen::vtab::sqlite3_vtab_connect_in(
                             &obj.name,
                             &cvt.module,
                             &cvt.args,
                             i_db,
+                            Some(schema),
                         )
                     {
                         vtabs.push(Rc::new(t));

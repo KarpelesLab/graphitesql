@@ -60,6 +60,30 @@ impl Connection {
         (out, names)
     }
 
+    /// `sqlite3VtabSavepoint(SAVEPOINT_BEGIN, iStatement-1)` of
+    /// `OP_Transaction`: a statement that opens a statement journal inside
+    /// a transaction opens a savepoint on every virtual table of the
+    /// transaction (an FTS3 table flushes its pending terms there), not
+    /// just on those it uses.
+    pub(super) fn vm_vtab_stmt_begin(&mut self, uses_stmt_journal: bool) -> Result<()> {
+        if uses_stmt_journal && !self.is_autocommit() {
+            self.vm_vtab_txn(VtabTxn::Savepoint(self.open_savepoints as i32))?;
+        }
+        Ok(())
+    }
+
+    /// The end of such a statement: `SAVEPOINT_RELEASE` (or, when it
+    /// failed, `SAVEPOINT_ROLLBACK` then `SAVEPOINT_RELEASE`).
+    pub(super) fn vm_vtab_stmt_end(&mut self, uses_stmt_journal: bool, ok: bool) {
+        if uses_stmt_journal && !self.is_autocommit() {
+            let depth = self.open_savepoints as i32;
+            if !ok {
+                let _ = self.vm_vtab_txn(VtabTxn::RollbackTo(depth));
+            }
+            let _ = self.vm_vtab_txn(VtabTxn::Release(depth));
+        }
+    }
+
     /// Deliver `ev` to every connected virtual table.
     pub(super) fn vm_vtab_txn(&mut self, ev: VtabTxn) -> Result<()> {
         if !self.use_vm() {
@@ -101,6 +125,12 @@ impl Connection {
                 VtabTxn::Release(i) => m.release(&mut ctx, i),
                 VtabTxn::RollbackTo(i) => m.rollback_to(&mut ctx, i),
             };
+            // The rows the module's nested statements changed (an FTS3
+            // xSync flushing its pending terms) count in total_changes().
+            let n = m.take_shadow_changes();
+            if n != 0 {
+                self.total_changes.set(self.total_changes.get() + n);
+            }
             if let Err(e) = r
                 && first_err.is_none()
             {

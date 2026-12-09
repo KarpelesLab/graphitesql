@@ -318,7 +318,9 @@ pub fn select_expander_from(p: &mut Parse, sel: &mut Select) -> Result<()> {
         if sel.p_src.a[i].p_tab.is_some() {
             continue;
         }
-        if sel.p_src.a[i].z_name.is_empty() {
+        // (a quoted empty name, `FROM "" AS x`, is a table name: no such
+        // table)
+        if sel.p_src.a[i].z_name.is_empty() && sel.p_src.a[i].p_select.is_some() {
             // A sub-query in the FROM clause.
             let mut sub = sel.p_src.a[i].p_select.take().expect("subquery");
             let r = sqlite3_select_expand(p, &mut sub);

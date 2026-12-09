@@ -53,11 +53,13 @@ pub(crate) fn connect_eponymous(z_name: &str) -> Option<VtabConnect> {
             b_all_schemas: false,
         }),
         _ if l.starts_with("pragma_") => pragma_vtab_register(&l[7..]),
+        "fts3tokenize" => super::vm_fts3::tokvtab::fts3tok_eponymous(z_name),
         "dbstat" => super::vm_dbstat::stat_connect(&VtabArgs {
             z_module: z_name,
             z_tab: z_name,
             args: &[],
             i_db: 0,
+            schema: None,
         })
         .ok(),
         "bytecode" => Some(super::vm_bytecode::bytecode_connect(false)),
@@ -72,6 +74,7 @@ pub(crate) fn connect_eponymous(z_name: &str) -> Option<VtabConnect> {
             z_tab: z_name,
             args: &[],
             i_db: 0,
+            schema: None,
         })
         .ok(),
         _ => None,
@@ -95,6 +98,10 @@ static MODULES: &[VtabModuleDef] = &[
     #[cfg(feature = "fts5")]
     super::vm_fts5::vocab::FTS5VOCAB_MODULE,
     super::vm_geopoly::GEOPOLY_MODULE,
+    super::vm_fts3::tokvtab::FTS3TOKENIZE_MODULE,
+    super::vm_fts3::table::FTS3_MODULE,
+    super::vm_fts3::table::FTS4_MODULE,
+    super::vm_fts3::aux::FTS4AUX_MODULE,
 ];
 
 // ---------------------------------------------------------------------

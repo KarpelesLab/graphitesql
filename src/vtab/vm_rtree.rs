@@ -2275,3 +2275,215 @@ impl RtreeCheck<'_> {
         self.count("_parent", n_non_leaf)
     }
 }
+
+// ---------------------------------------------------------------------
+// The SQL functions rtreenode(), rtreedepth() and rtreecheck()
+// ---------------------------------------------------------------------
+
+/// `sqlite3_value_blob` / `sqlite3_value_bytes`: the bytes of a value
+/// (`None` for NULL and for an empty value, whose pointer is NULL).
+fn value_bytes(m: &Mem) -> Option<Vec<u8>> {
+    use crate::vm::vdbe::mem::{MEM_BLOB, MEM_STR};
+    if m.flags & MEM_NULL != 0 {
+        return None;
+    }
+    let mut c = m.clone();
+    if c.flags & (MEM_STR | MEM_BLOB) == 0 {
+        c.stringify(true);
+    }
+    c.expand_blob();
+    if c.z.is_empty() { None } else { Some(c.z) }
+}
+
+/// `sqlite3_value_text`: the text of a value (`None` for NULL).
+fn value_text(m: &Mem) -> Option<String> {
+    if m.flags & MEM_NULL != 0 {
+        return None;
+    }
+    let b = value_bytes(m).unwrap_or_default();
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    Some(String::from_utf8_lossy(&b[..end]).into_owned())
+}
+
+/// The rtree.c SQL functions without a connection: `rtreenode()` and
+/// `rtreedepth()`.
+pub(crate) fn scalar_function(name: &str) -> Option<super::vm_geopoly::ScalarFn> {
+    Some(match name {
+        "rtreenode" => rtreenode_func,
+        "rtreedepth" => rtreedepth_func,
+        _ => return None,
+    })
+}
+
+/// `rtreenode(nDim, node)`: the cells of an r-tree node blob, as text.
+fn rtreenode_func(argv: &[Mem], out: &mut Mem) -> Result<()> {
+    let n_dim = argv[0].int_value();
+    if !(1..=5).contains(&n_dim) {
+        return Ok(());
+    }
+    let n_dim2 = n_dim as usize * 2;
+    let n_bytes_per_cell = 8 + 8 * n_dim as usize;
+    let Some(data) = value_bytes(&argv[1]) else {
+        return Ok(());
+    };
+    if data.len() < 4 {
+        return Ok(());
+    }
+    let n_cell = ncell(&data);
+    if data.len() < 4 + n_cell * n_bytes_per_cell {
+        return Ok(());
+    }
+    let mut s = String::new();
+    for ii in 0..n_cell {
+        let cell = &data[4 + ii * n_bytes_per_cell..];
+        if ii > 0 {
+            s.push(' ');
+        }
+        s.push_str(&alloc::format!("{{{}", read_int64(cell)));
+        for jj in 0..n_dim2 {
+            let f = f32::from_bits(read_coord(&cell[8 + 4 * jj..]));
+            s.push(' ');
+            s.push_str(&crate::util::fpdecode::format(
+                f64::from(f),
+                6,
+                crate::util::fpdecode::XType::Generic,
+                false,
+                false,
+            ));
+        }
+        s.push('}');
+    }
+    out.set_str(s.as_bytes());
+    Ok(())
+}
+
+/// `rtreedepth(node)`: the depth stored at the front of a root node blob.
+fn rtreedepth_func(argv: &[Mem], out: &mut Mem) -> Result<()> {
+    let invalid = || Error::Error(String::from("Invalid argument to rtreedepth()"));
+    let m = &argv[0];
+    if m.value_type() != 4 {
+        return Err(invalid());
+    }
+    let mut c = m.clone();
+    c.expand_blob();
+    if c.z.len() < 2 {
+        return Err(invalid());
+    }
+    out.set_int(i64::from(read_int16(&c.z)));
+    Ok(())
+}
+
+/// `sqlite3_result_error_code(ctx, rc)` of rtreecheck: the error of a
+/// failed statement, reported as its code's message.
+fn check_error(e: Error) -> Error {
+    match e {
+        Error::Error(_) | Error::ErrorAt(..) => Error::Error(String::from("SQL logic error")),
+        e => e,
+    }
+}
+
+/// `rtreecheck([schema,] table)`: the integrity check of an r-tree table,
+/// `ok` or the report.
+pub(crate) fn rtreecheck_func(
+    ctx: &mut VtabCtx<'_, '_>,
+    argv: &[Mem],
+    out: &mut Mem,
+) -> Result<()> {
+    if argv.len() != 1 && argv.len() != 2 {
+        return Err(Error::Error(String::from(
+            "wrong number of arguments to function rtreecheck()",
+        )));
+    }
+    let (z_db, z_tab) = if argv.len() == 1 {
+        (Some(String::from("main")), value_text(&argv[0]))
+    } else {
+        (value_text(&argv[0]), value_text(&argv[1]))
+    };
+    // A NULL name (`%Q` renders NULL) or an unknown database fails to
+    // prepare.
+    let (Some(z_db), Some(z_tab)) = (z_db, z_tab) else {
+        return Err(check_error(Error::Error(String::new())));
+    };
+    let Some(i_db) = ctx.find_db_name(&z_db) else {
+        return Err(check_error(Error::Error(String::new())));
+    };
+    match rtree_check_table(ctx, i_db, &z_tab).map_err(check_error)? {
+        Some(report) => out.set_str(report.as_bytes()),
+        None => out.set_str(b"ok"),
+    }
+    Ok(())
+}
+
+/// `SELECT * FROM "z_tab"` on database `i_db`: the number of result
+/// columns and the type of column 1 of the first row (if any).
+fn select_star_shape(
+    ctx: &mut VtabCtx<'_, '_>,
+    i_db: i32,
+    z_tab: &str,
+) -> Result<(usize, Option<i32>)> {
+    let Some(src) = ctx.src(i_db) else {
+        return Err(Error::Error(alloc::format!("no such table: {z_tab}")));
+    };
+    let sql = alloc::format!("SELECT * FROM \"{}\"", quote_w(z_tab));
+    let prog = sqlite3_vtab_nested_prepare(src, &sql)?;
+    let n_col = prog.a_col_name.len();
+    // rtreeCheckTable ignores an SQLITE_CORRUPT from the scan (a damaged
+    // tree): there is then no first row.
+    let rows = match sqlite3_vtab_nested_run(ctx, i_db, &prog, &[], Some(1)) {
+        Err(Error::Corrupt(_)) => Vec::new(),
+        r => r?,
+    };
+    let t = rows.first().and_then(|r| r.get(1)).map(|v| match v {
+        Value::Null => SQLITE_NULL,
+        Value::Integer(_) => SQLITE_INTEGER,
+        Value::Real(_) => SQLITE_FLOAT,
+        Value::Text(_) => 3,
+        Value::Blob(_) => 4,
+    });
+    Ok((n_col, t))
+}
+
+/// `rtreeCheckTable`: `None` when the table is fine, the report otherwise.
+fn rtree_check_table(ctx: &mut VtabCtx<'_, '_>, i_db: i32, z_tab: &str) -> Result<Option<String>> {
+    // The number of auxiliary columns (a failure here is ignored).
+    let n_aux = match select_star_shape(ctx, i_db, &alloc::format!("{z_tab}_rowid")) {
+        Ok((n, _)) => n as i64 - 2,
+        Err(_) => 0,
+    };
+    // The number of dimensions, and whether the coordinates are integers
+    // (the type of the first row's first coordinate).
+    let (n_col, t1) = select_star_shape(ctx, i_db, z_tab)?;
+    let n_dim = (n_col as i64 - 1 - n_aux) / 2;
+    if n_dim < 1 {
+        return Ok(Some(String::from("Schema corrupt or not an rtree")));
+    }
+    let n_dim = n_dim as usize;
+    let Some(src) = ctx.src(i_db) else {
+        return Err(Error::Error(String::new()));
+    };
+    let info = RtreeInfo {
+        z_name: String::from(z_tab),
+        i_db,
+        e_int: t1 == Some(SQLITE_INTEGER),
+        n_dim,
+        n_dim2: n_dim * 2,
+        n_aux: 0,
+        n_bytes_per_cell: 8 + 8 * n_dim,
+        col_names: Vec::new(),
+    };
+    let mut check = RtreeCheck {
+        info: &info,
+        src,
+        rows: sh::master_rows(src)?,
+        n_leaf: 0,
+        n_non_leaf: 0,
+        report: Vec::new(),
+        n_err: 0,
+    };
+    check.check_table()?;
+    if check.report.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(check.report.join("\n")))
+    }
+}

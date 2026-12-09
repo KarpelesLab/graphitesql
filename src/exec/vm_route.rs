@@ -1100,6 +1100,12 @@ impl Connection {
             self.skip_stmt_savepoint();
         }
         vm::census::compiled();
+        let stmt_journal = prog.uses_stmt_journal;
+        if matches!(self.backend, Backend::Write(_))
+            && let Err(e) = self.vm_vtab_stmt_begin(stmt_journal)
+        {
+            return Some(Err(e));
+        }
         let mut bound = Vec::new();
         let vars = Self::vm_bind_ref(&prog, params, &mut bound);
         // Row changes are recorded for the update hook and open blob handles
@@ -1195,6 +1201,7 @@ impl Connection {
         // total_changes() (sqlite3VdbeSetChanges on each frame return).
         self.total_changes
             .set(self.total_changes.get() + exec.prog.n_sub_change);
+        self.vm_vtab_stmt_end(stmt_journal, r.is_ok());
         let pre_updates = exec.hook.pre_update.take();
         match &cache {
             Some(c) => c.recycle(exec),

@@ -507,6 +507,10 @@ pub struct VtabArgs<'a> {
     pub args: &'a [String],
     /// The database holding the table.
     pub i_db: i32,
+    // -- FTS3 (added) --
+    /// The catalog of the table's database, for a constructor that reads
+    /// another table's columns (fts4 `content=`), when known.
+    pub schema: Option<&'a crate::schema::Schema>,
 }
 
 /// A registered module that can back a `CREATE VIRTUAL TABLE` (`Module` +
@@ -636,6 +640,17 @@ pub fn sqlite3_vtab_connect(
     args: &[String],
     i_db: i32,
 ) -> Result<Option<Table>> {
+    sqlite3_vtab_connect_in(z_tab, z_module, args, i_db, None)
+}
+
+/// [`sqlite3_vtab_connect`] with the catalog of the table's database.
+pub fn sqlite3_vtab_connect_in(
+    z_tab: &str,
+    z_module: &str,
+    args: &[String],
+    i_db: i32,
+    schema: Option<&crate::schema::Schema>,
+) -> Result<Option<Table>> {
     let Some(def) = crate::vtab::vm_modules::find_module(z_module) else {
         return Ok(None);
     };
@@ -644,6 +659,7 @@ pub fn sqlite3_vtab_connect(
         z_tab,
         args,
         i_db,
+        schema,
     })?;
     let b_constraint = c.module.constraint_support().unwrap_or(def.b_constraint);
     let mut tab = declare_vtab(z_tab, &c.decl)?;
@@ -1117,7 +1133,8 @@ pub fn sqlite3_vtab_finish(p: &mut Parse) {
                 | OP_VUpdate
                 | OP_VNext
         ) || (matches!(o.opcode, OP_Function | OP_PureFunc)
-            && matches!(&o.p4, crate::vm::vdbe::P4::FuncCtx(d, _) if d.vtab_func.is_some()))
+            && matches!(&o.p4, crate::vm::vdbe::P4::FuncCtx(d, _)
+                if d.vtab_func.is_some() || d.name == "rtreecheck"))
     });
     if uses_vtab {
         p.v.vtab_db_names = (0..p.n_db()).map(|i| String::from(p.db_name(i))).collect();

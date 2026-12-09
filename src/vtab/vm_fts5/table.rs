@@ -2198,6 +2198,7 @@ impl Fts5Table {
                 z_tab: &cvt.name,
                 args: &cvt.args,
                 i_db,
+                schema: None,
             },
             &z_db,
         )?;

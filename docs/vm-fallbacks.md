@@ -119,14 +119,13 @@ What changed:
   too (`Connection::execute_pragma` returns their rows, which the CLI
   prints). `function_list` / `module_list` list the oracle shell's
   `sqlite3BuiltinFunctions` / `db->aFunc` / `db->aModule` in its hash
-  order, less what graphitesql lacks: the FTS3/FTS4 functions and modules,
-  `fts5()`/`fts5_source_id`/`fts5_locale`/`fts5_insttoken`/`fts5_get_locale`,
-  `rtreenode`/`rtreedepth`/`rtreecheck`, `geopoly_debug`, the
-  zipfile/sqlar functions (`zipfile`, `zipfile_cds`, `sqlar_compress`,
-  `sqlar_uncompress`: they need zlib's deflate); module `zipfile`. (The
-  library has `bytecode`, `tables_used`, `sqlite_stmt` and `carray` — the
-  oracle's ENABLE_BYTECODE_VTAB / STMTVTAB / CARRAY — and the shell
-  extensions' pure functions `sha1b`, `is_base85`, `regexpi`,
+  order, less what graphitesql lacks: the zipfile/sqlar functions
+  (`zipfile`, `zipfile_cds`, `sqlar_compress`, `sqlar_uncompress`: they need
+  zlib's deflate); module `zipfile`. (The library has FTS3/FTS4 with fts4aux
+  and fts3tokenize, `rtreenode`/`rtreedepth`/`rtreecheck`, `geopoly_debug`,
+  the fts5 helpers, `bytecode`, `tables_used`, `sqlite_stmt` and `carray` —
+  the oracle's ENABLE_FTS3/FTS4 / BYTECODE_VTAB / STMTVTAB / CARRAY — and the
+  shell extensions' pure functions `sha1b`, `is_base85`, `regexpi`,
   `ieee754_to_int` / `ieee754_from_int`; the `graphitesql` shell registers
   the rest as `open_db` does: `sha1_query`, `sha3_agg`, `stmtrand`,
   `strdup`, `lsmode`, `strtod`, `dtostr`, `edit`, the `shell_*` helpers,

@@ -261,6 +261,8 @@ impl VdbeExec<'_> {
             if autocommit {
                 vt.module.sync(&mut ctx)?;
                 vt.module.commit(&mut ctx)?;
+                // (an FTS3 flush's nested statements count as changes)
+                self.prog.n_sub_change += vt.module.take_shadow_changes();
             } else if self.p.uses_stmt_journal {
                 vt.module.release(&mut ctx, depth)?;
             }
@@ -317,11 +319,12 @@ impl VdbeExec<'_> {
         let Some(crate::sql::ast::Statement::CreateVirtualTable(cvt)) = cvt else {
             return Err(Error::Error(alloc::format!("no such table: {z_tab}")));
         };
-        let tab = match crate::vm::codegen::vtab::sqlite3_vtab_connect(
+        let tab = match crate::vm::codegen::vtab::sqlite3_vtab_connect_in(
             &z_tab,
             &cvt.module,
             &cvt.args,
             i_db,
+            Some(&schema),
         )? {
             Some(t) => t,
             None => {

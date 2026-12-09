@@ -265,7 +265,18 @@ pub struct WritePager {
     /// cache is dropped, or the WAL read snapshot moves. Together with the
     /// overlay generation it is [`PageSource::page_epoch`].
     epoch: Cell<u64>,
+    // Virtual-table state (field appended at the end):
+    /// State the virtual-table modules keep with the database handle
+    /// rather than with a connected table, so that it survives the
+    /// reconnection of the table when the catalog is reloaded (FTS3's
+    /// pending terms within a transaction): see
+    /// [`PageSource::vtab_store`].
+    vtab_store: VtabStore,
 }
+
+/// The type of [`WritePager`]'s virtual-table state store.
+pub type VtabStore =
+    RefCell<alloc::collections::BTreeMap<alloc::string::String, Rc<dyn core::any::Any>>>;
 
 /// `PAGER_JOURNALMODE_DELETE`: the journal is deleted at commit.
 const JOURNAL_DELETE: u8 = 0;
@@ -422,6 +433,7 @@ impl WritePager {
             journal_mode: JOURNAL_DELETE,
             created_fresh: false,
             epoch: Cell::new(0),
+            vtab_store: RefCell::default(),
         })
     }
 
@@ -520,6 +532,7 @@ impl WritePager {
             journal_mode: JOURNAL_DELETE,
             created_fresh: true,
             epoch: Cell::new(0),
+            vtab_store: RefCell::default(),
         };
         // Page 1: db header (0..100) + an empty table-leaf b-tree at offset 100.
         let mut page1 = vec![0u8; page_size as usize];
@@ -3219,6 +3232,9 @@ impl WritePager {
 }
 
 impl PageSource for WritePager {
+    fn vtab_store(&self) -> Option<&VtabStore> {
+        Some(&self.vtab_store)
+    }
     fn page(&self, number: u32) -> Result<Page> {
         Ok(Page::from_rc(number, self.read_page_rc(number)?))
     }

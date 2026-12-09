@@ -2731,7 +2731,16 @@ impl Parser {
     }
 
     fn column_def(&mut self) -> Result<ColumnDef> {
-        let name = self.ident()?;
+        // `columnname ::= nm typetoken` and `nm` includes a STRING: FTS3
+        // declares its `%_content` columns as `'c0a'`.
+        let name = if let Some(Token::Str(s)) = self.peek() {
+            let s = s.clone();
+            self.advance();
+            self.rename_map(&s, self.pos - 1);
+            s
+        } else {
+            self.ident()?
+        };
         // Optional type name: one or more bare words, optionally with (n[,m]).
         let mut type_name = None;
         if matches!(self.peek(), Some(Token::Word(_)) | Some(Token::Ident(_)))
@@ -3664,7 +3673,7 @@ impl Parser {
     /// *double-quote* form specifically, which is the only one SQLite flags as a
     /// possible string-literal typo when the bare name fails to resolve.
     #[inline(never)]
-    fn after_name(&mut self, name: String, quoted: bool, dq: bool) -> Result<Expr> {
+    fn after_name(&mut self, name: String, _quoted: bool, dq: bool) -> Result<Expr> {
         // Span of the bare name token (already consumed, at `pos-1`), captured
         // before any further tokens are eaten so a bare column reference keeps
         // its exact source position for `RENAME COLUMN`.
@@ -3672,7 +3681,9 @@ impl Parser {
         if let Some(i) = self.pos.checked_sub(1) {
             self.rename_map(&name, i);
         }
-        if !quoted && self.eat(&Token::LParen) {
+        // A quoted identifier is an `id` too (`idj LP exprlist RP`):
+        // `"upper"(x)` calls upper() (FTS4's compress= expressions).
+        if self.eat(&Token::LParen) {
             return self.function_call(name, name_span);
         }
         if self.eat(&Token::Dot) {

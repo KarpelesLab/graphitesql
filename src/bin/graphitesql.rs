@@ -5104,6 +5104,20 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
             {
                 return msg.starts_with("unknown database");
             }
+            // A variadic function that checks its argument count when called
+            // (rtree.c's rtreecheck(), fts3.c's snippet()).
+            if msg == "wrong number of arguments to function rtreecheck()"
+                || msg == "wrong number of arguments to function snippet()"
+            {
+                return false;
+            }
+            // A module constructor's own diagnostics (fts4's `notindexed=` /
+            // `content=` checks) come from OP_VCreate, at step.
+            if (msg.starts_with("no such column") || msg.starts_with("no such table"))
+                && sql.to_ascii_uppercase().contains("VIRTUAL TABLE")
+            {
+                return false;
+            }
             const PREPARE_PREFIXES: &[&str] = &[
                 // The authorizer runs while the statement is prepared.
                 "not authorized",

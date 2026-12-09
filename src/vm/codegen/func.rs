@@ -388,9 +388,16 @@ static APP_FUNCS: &[Entry] = &[
     ("sha3", 1, app(true, true), 0, Scalar),
     ("sha3", 2, app(true, true), 0, Scalar),
     ("fts5", 1, app(false, false), 0, Scalar),
+    // fts3_tokenizer.c sqlite3Fts3InitHashTable(): SQLITE_UTF8|SQLITE_DIRECTONLY.
+    ("fts3_tokenizer", 1, app(false, false) | SQLITE_FUNC_DIRECT, 0, Scalar),
+    ("fts3_tokenizer", 2, app(false, false) | SQLITE_FUNC_DIRECT, 0, Scalar),
     ("fts5_insttoken", 1, app(false, true) | SQLITE_RESULT_SUBTYPE, 0, Scalar),
     ("fts5_locale", 2, app(false, true) | SQLITE_RESULT_SUBTYPE | SQLITE_SUBTYPE, 0, Scalar),
     ("fts5_source_id", 0, app(true, true), 0, Scalar),
+    // rtree.c sqlite3RtreeInit(): plain SQLITE_UTF8.
+    ("rtreenode", 2, app(false, false), 0, Scalar),
+    ("rtreedepth", 1, app(false, false), 0, Scalar),
+    ("rtreecheck", -1, app(false, false), 0, Scalar),
     // geopoly.c sqlite3_geopoly_init(): SQLITE_UTF8|SQLITE_DETERMINISTIC|
     // SQLITE_INNOCUOUS, but geopoly_debug, SQLITE_UTF8|SQLITE_DIRECTONLY.
     ("geopoly_area", 1, app(true, true), 0, Scalar),
@@ -425,6 +432,11 @@ static OVERLOAD_FUNCS: &[Entry] = &[
     ("highlight", -1, app(false, false), 0, Scalar),
     ("match", 2, app(false, false), 0, Scalar),
     ("snippet", -1, app(false, false), 0, Scalar),
+    // FTS3 (sqlite3Fts3Init).
+    ("offsets", 1, app(false, false), 0, Scalar),
+    ("matchinfo", 1, app(false, false), 0, Scalar),
+    ("matchinfo", 2, app(false, false), 0, Scalar),
+    ("optimize", 1, app(false, false), 0, Scalar),
 ];
 
 /// Whether `def` is a placeholder of `sqlite3_overload_function` that no

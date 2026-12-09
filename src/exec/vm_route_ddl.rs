@@ -508,6 +508,8 @@ impl Connection {
     /// Run `prog` to completion on the main database, with the DDL area's
     /// inputs set from the connection. Returns the program's DDL outputs.
     fn vm_run_ddl_program(&mut self, prog: &Vdbe) -> Result<vm::vdbe::exec_ddl::DdlExec> {
+        let stmt_journal = prog.uses_stmt_journal && matches!(self.backend, Backend::Write(_));
+        self.vm_vtab_stmt_begin(stmt_journal)?;
         let auto_commit = !self.in_tx && self.open_savepoints == 0;
         let journal_dbs = self.vm_journal_dbs();
         // The `db->flags` the ALTER TABLE functions read. graphitesql keeps
@@ -586,6 +588,7 @@ impl Connection {
             self.changes.set(exec.prog.n_sub_change);
         }
         let ddl = exec.ddl;
+        self.vm_vtab_stmt_end(stmt_journal, r.is_ok());
         if capture {
             self.vm_pragma.borrow_mut().captured = Some(QueryResult {
                 columns: prog.a_col_name.clone(),

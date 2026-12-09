@@ -98,6 +98,7 @@ pub(crate) mod vm_dbpage;
 pub(crate) mod vm_dbstat;
 #[cfg(feature = "std")]
 pub(crate) mod vm_fsdir;
+pub(crate) mod vm_fts3;
 #[cfg(feature = "fts5")]
 pub(crate) mod vm_fts5;
 pub(crate) mod vm_geopoly;

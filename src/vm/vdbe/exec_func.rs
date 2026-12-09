@@ -174,10 +174,42 @@ impl VdbeExec<'_> {
                 self.a_mem[op.p3 as usize] = r;
                 return Ok(());
             }
+            // fts3_tokenizer() (fts3_tokenizer.c).
+            if def.name == "fts3_tokenizer" {
+                let mut r = Mem::null();
+                crate::vtab::vm_fts3::tokenizer::fts3_tokenizer_func(
+                    &self.a_mem[p2..p2 + argc],
+                    &mut r,
+                )?;
+                self.a_mem[op.p3 as usize] = r;
+                return Ok(());
+            }
             // The geopoly SQL functions (geopoly.c).
             if let Some(f) = crate::vtab::vm_geopoly::scalar_function(&def.name) {
                 let mut r = Mem::null();
                 f(&self.a_mem[p2..p2 + argc], &mut r)?;
+                self.a_mem[op.p3 as usize] = r;
+                return Ok(());
+            }
+            // The rtree.c SQL functions: rtreenode(), rtreedepth().
+            if let Some(f) = crate::vtab::vm_rtree::scalar_function(&def.name) {
+                let mut r = Mem::null();
+                f(&self.a_mem[p2..p2 + argc], &mut r)?;
+                self.a_mem[op.p3 as usize] = r;
+                return Ok(());
+            }
+            // rtreecheck(), which reads the database.
+            if def.name == "rtreecheck" {
+                let args: Vec<Mem> = self.a_mem[p2..p2 + argc].to_vec();
+                let mut r = Mem::null();
+                let mut ctx = VtabCtx {
+                    env,
+                    db_names: &self.p.vtab_db_names,
+                    on_conflict: 0,
+                    nochange: false,
+                    db_flags: self.p.vtab_db_flags,
+                };
+                crate::vtab::vm_rtree::rtreecheck_func(&mut ctx, &args, &mut r)?;
                 self.a_mem[op.p3 as usize] = r;
                 return Ok(());
             }
