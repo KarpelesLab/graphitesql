@@ -748,6 +748,14 @@ impl Parser {
             .then_some(lit)
     }
 
+    /// Byte span of the next token (`pos`), or none at the end.
+    fn next_span(&self) -> Span {
+        match self.tokens.get(self.pos) {
+            Some(s) => Span::new(s.start as u32, s.end as u32),
+            None => Span::none(),
+        }
+    }
+
     /// Byte span of the most recently consumed token (`pos-1`), for attaching a
     /// source position to a parsed [`Expr::Column`] (used by `RENAME COLUMN`).
     fn prev_span(&self) -> Span {
@@ -846,9 +854,10 @@ impl Parser {
         let term = match self.advance() {
             Some(Token::Integer(i)) => Expr::Literal(Literal::Integer(i)),
             Some(Token::Int2Pow63) => Expr::Literal(Literal::Real(9223372036854775808.0)),
-            Some(Token::HexTooBig(_)) => {
-                return Err(self.hex_too_big(matches!(sign, Some(UnaryOp::Negate)), self.pos - 1));
-            }
+            // A DEFAULT is not coded at CREATE: SQLite reports "hex literal
+            // too big" when an INSERT codes it (the VM re-reads the verbatim
+            // text). The placeholder is never coded.
+            Some(Token::HexTooBig(_)) => Expr::Literal(Literal::Integer(0)),
             Some(Token::Float(f)) => Expr::Literal(Literal::Real(f)),
             Some(Token::Str(s)) => Expr::Literal(Literal::Str(s)),
             Some(Token::RawStr(b)) => raw_text_literal(b),
@@ -857,9 +866,9 @@ impl Parser {
                 "null" => Expr::Literal(Literal::Null),
                 "true" => Expr::Literal(Literal::Boolean(true)),
                 "false" => Expr::Literal(Literal::Boolean(false)),
-                "current_date" => now_datetime_fn("date"),
-                "current_time" => now_datetime_fn("time"),
-                "current_timestamp" => now_datetime_fn("datetime"),
+                "current_date" | "current_time" | "current_timestamp" => {
+                    now_datetime_fn(&w, self.prev_span())
+                }
                 // An UNPARENTHESIZED bare word (`DEFAULT abc`) is a valid default
                 // in SQLite — the identifier is taken as a STRING literal (its
                 // text), e.g. `DEFAULT abc` stores `'abc'`. (A parenthesized
@@ -1327,11 +1336,13 @@ impl Parser {
         if self.eat_kw("order") {
             self.expect_kw("by")?;
             let g = self.at_depth(d0, 9)?;
+            outer.order_by_spans.push(self.next_span());
             outer.order_by.push(self.order_term()?);
             h = h.max(self.last_h);
             drop(g);
             while self.eat(&Token::Comma) {
                 let _g = self.at_depth(d0, 11)?;
+                outer.order_by_spans.push(self.next_span());
                 outer.order_by.push(self.order_term()?);
                 h = h.max(self.last_h);
             }
@@ -1527,16 +1538,22 @@ impl Parser {
         // tallest result / WHERE / GROUP BY / HAVING expression.
         let mut h = 0;
         let mut columns = Vec::new();
+        let mut wildcard_spans = Vec::new();
         {
             // `SELECT distinct sclp scanpt expr`.
             let _g = self.at_depth(d0, 4)?;
-            self.last_h = 0;
-            columns.push(self.result_column()?);
-            h = h.max(self.last_h);
-            while self.eat(&Token::Comma) {
+            loop {
                 self.last_h = 0;
-                columns.push(self.result_column()?);
+                let c = self.result_column()?;
+                if matches!(c, ResultColumn::Wildcard | ResultColumn::TableWildcard(_)) {
+                    // The `*` is the token just consumed.
+                    wildcard_spans.push(self.prev_span());
+                }
+                columns.push(c);
                 h = h.max(self.last_h);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
             }
         }
 
@@ -1556,15 +1573,18 @@ impl Parser {
             None
         };
         let mut group_by = Vec::new();
+        let mut group_by_spans = Vec::new();
         let mut having = None;
         if self.eat_kw("group") {
             self.expect_kw("by")?;
             let g = self.at_depth(d0, 7)?;
+            group_by_spans.push(self.next_span());
             group_by.push(self.expr()?);
             h = h.max(self.last_h);
             drop(g);
             while self.eat(&Token::Comma) {
                 let _g = self.at_depth(d0, 9)?;
+                group_by_spans.push(self.next_span());
                 group_by.push(self.expr()?);
                 h = h.max(self.last_h);
             }
@@ -1607,6 +1627,9 @@ impl Parser {
             limit: None,
             offset: None,
             values_rows: 0,
+            wildcard_spans,
+            order_by_spans: Vec::new(),
+            group_by_spans,
         })
     }
 
@@ -1650,6 +1673,9 @@ impl Parser {
                 limit: None,
                 offset: None,
                 values_rows: 0,
+                wildcard_spans: Vec::new(),
+                order_by_spans: Vec::new(),
+                group_by_spans: Vec::new(),
             }
         };
         let row_count = rows.len();
@@ -2787,7 +2813,11 @@ impl Parser {
                 let (e, text) = if self.check(&Token::LParen) {
                     self.expect(&Token::LParen)?;
                     let inner_start = self.tokens.get(self.pos).map(|s| s.start);
+                    // Not coded at CREATE: drop a "hex literal too big" the
+                    // expression records (raised when an INSERT codes it).
+                    let hex_err = self.hex_err.take();
                     let e = self.expr()?;
+                    self.hex_err = hex_err;
                     let text = self.span_text(inner_start);
                     self.expect(&Token::RParen)?;
                     (e, text)
@@ -3595,9 +3625,9 @@ impl Parser {
             "false" => Ok(Expr::Literal(Literal::Boolean(false))),
             // SQL date/time keywords (UTC), equivalent to the
             // `date`/`time`/`datetime` functions on `'now'`.
-            "current_date" => Ok(now_datetime_fn("date")),
-            "current_time" => Ok(now_datetime_fn("time")),
-            "current_timestamp" => Ok(now_datetime_fn("datetime")),
+            "current_date" | "current_time" | "current_timestamp" => {
+                Ok(now_datetime_fn(&w, self.prev_span()))
+            }
             "case" => self.case_expr(),
             "cast" => self.cast_expr(),
             "raise" if self.check(&Token::LParen) => self.raise_expr(),
@@ -4385,16 +4415,19 @@ enum InfixOp {
 
 /// Build the function expression a `CURRENT_DATE`/`CURRENT_TIME`/
 /// `CURRENT_TIMESTAMP` keyword desugars to: `<fn>('now')`.
-fn now_datetime_fn(func: &str) -> Expr {
+fn now_datetime_fn(keyword: &str, span: Span) -> Expr {
+    // `term ::= CTIME_KW`: a call of the zero-argument function named by the
+    // keyword as written (`current_timestamp()` is `datetime('now')`), which
+    // the authorizer and EXPLAIN report under that name.
     Expr::Function {
-        name: String::from(func),
+        name: String::from(keyword),
         distinct: false,
-        args: alloc::vec![Expr::Literal(Literal::Str(String::from("now")))],
+        args: alloc::vec![],
         star: false,
         filter: None,
         order_by: alloc::vec![],
         over: None,
-        span: Span::none(),
+        span,
     }
 }
 

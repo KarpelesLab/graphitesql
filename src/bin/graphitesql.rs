@@ -5132,6 +5132,8 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 "number of columns in foreign key",
                 "parameters prohibited",
                 "subqueries prohibited",
+                // codeInteger, coding a column DEFAULT the parser kept.
+                "hex literal too big",
                 "no query solution",
                 // A TVF whose required first argument is missing/unusable is a
                 // prepare-time error (`SELECT * FROM generate_series()`).
@@ -5192,6 +5194,7 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 " columns assigned ",
                 "ORDER BY term out of range",
                 "GROUP BY term out of range",
+                "ORDER BY term does not match any column",
                 "may not be used as a window function",
             ];
             PREPARE_PREFIXES.iter().any(|p| msg.starts_with(p))

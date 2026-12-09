@@ -230,6 +230,9 @@ impl Geopoly {
                     }
                 }
                 sh::write_row(t.wp, t.sh.rowid, cell.i_rowid, &cols)?;
+                // The UPDATE of pWriteAux changes the row: it counts in
+                // total_changes() like the other shadow-table writes.
+                t.n_changes += 1;
             }
         }
         Ok(cell.i_rowid)

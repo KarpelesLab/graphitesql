@@ -888,8 +888,9 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
         p.sq.b_has_exists = true;
     }
     if nc.nc_flags & NC_SelfRef != 0 {
-        // "subqueries prohibited in CHECK constraints" etc.
-        return Err(Error::Unsupported("vm: subqueries in schema expressions"));
+        let at = e.clone();
+        super::resolve::not_valid_impl(p, nc, "subqueries", Some(e), &at);
+        return Err(Error::Error(p.z_err_msg.clone().unwrap_or_default()));
     }
     let had_src = nc.p_src_list.is_some();
     let src = nc

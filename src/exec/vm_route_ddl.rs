@@ -457,6 +457,7 @@ impl Connection {
             shared_cache: self.shared_cache.as_ref(),
             read_uncommitted: self.read_uncommitted.get(),
             autocommit: self.is_autocommit(),
+            conn_udfs: None,
         };
         let main = match &mut self.backend {
             Backend::Write(w) => PagerRef::Write(w.as_mut()),
@@ -597,6 +598,7 @@ impl Connection {
                 shared_cache: self.shared_cache.as_ref(),
                 read_uncommitted: self.read_uncommitted.get(),
                 autocommit: self.is_autocommit(),
+                conn_udfs: None,
             });
         let mut env = VdbeEnv {
             main,

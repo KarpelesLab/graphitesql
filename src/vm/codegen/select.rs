@@ -191,6 +191,7 @@ pub(crate) fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Res
     if is_values {
         sel.sel_flags |= SF_Values;
     }
+    let mut n_star = 0;
     for rc in &s.columns {
         match rc {
             ast::ResultColumn::Wildcard | ast::ResultColumn::TableWildcard(_) => {
@@ -198,6 +199,12 @@ pub(crate) fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Res
                 if let ast::ResultColumn::TableWildcard(q) = rc {
                     e.u_token = Some(q.clone());
                 }
+                // The offset of the `*` (iErrOfst of selectExpander).
+                e.w_i_ofst = match s.wildcard_spans.get(n_star).and_then(|sp| sp.0) {
+                    Some((start, _)) => i32::try_from(start).unwrap_or(-1),
+                    None => -1,
+                };
+                n_star += 1;
                 sel.p_e_list.append(e);
             }
             ast::ResultColumn::Expr {
@@ -237,8 +244,10 @@ pub(crate) fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Res
     // groupby_opt / having_opt (aggregates area).
     if !s.group_by.is_empty() {
         let mut gb = ExprList::default();
-        for e in &s.group_by {
-            gb.append(expr_from_ast(e, &mut p.vars)?);
+        for (i, e) in s.group_by.iter().enumerate() {
+            let mut x = expr_from_ast(e, &mut p.vars)?;
+            term_offset(&mut x, s.group_by_spans.get(i), &p.vars);
+            gb.append(x);
         }
         sel.p_group_by = Some(gb);
     }
@@ -275,13 +284,25 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
             sel.p_e_list.a.push(item);
             continue;
         }
+        // sqlite3ExprSetErrorOffset(pRight, iErrOfst): an expanded column
+        // reports its errors (ambiguity) at the `*`.
+        let i_err_ofst = item.p_expr.w_i_ofst;
+        let n_before = sel.p_e_list.a.len();
+        let set_ofst = |l: &mut ExprList| {
+            for it in &mut l.a[n_before..] {
+                it.p_expr.w_i_ofst = i_err_ofst;
+            }
+        };
         if sel.sel_flags & SF_NestedFrom != 0 {
             from::select_expand_nested_from_star(p, &sel.p_src, &mut sel.p_e_list)?;
+            set_ofst(&mut sel.p_e_list);
             continue;
         }
         if sel.p_src.a.len() > 1 {
             let q = item.p_expr.u_token.as_deref();
-            from::select_expand_join_star(p, &sel.p_src, q, &mut sel.p_e_list)?;
+            from::select_expand_join_star(p, &sel.p_src, q, &mut sel.p_e_list)
+                .map_err(no_such_table_is_final)?;
+            set_ofst(&mut sel.p_e_list);
             continue;
         }
         if let Some(q) = &item.p_expr.u_token {
@@ -292,7 +313,7 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
             });
             if !ok {
                 let msg = format!("no such table: {q}");
-                return Err(Error::Error(msg));
+                return Err(no_such_table_is_final(Error::Error(msg)));
             }
         }
         let Some(it) = sel.p_src.a.first() else {
@@ -306,6 +327,7 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
             }
             let mut e = Expr::leaf(TK_ID);
             e.u_token = Some(col.name.clone());
+            e.w_i_ofst = i_err_ofst;
             sel.p_e_list.a.push(ExprListItem {
                 p_expr: e,
                 z_e_name: Some(col.name.clone()),
@@ -316,6 +338,16 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
     }
     super::subquery::select_set_complex_result(sel);
     Ok(())
+}
+
+/// The "no such table: X" of a `X.*` whose qualifier names no FROM term:
+/// the FROM clause is resolved already, so the error is the statement's
+/// (reported with no position), not a gap of the VM's catalogue.
+fn no_such_table_is_final(e: Error) -> Error {
+    match e {
+        Error::Error(m) if m.starts_with("no such table: ") => Error::ErrorAt(m, usize::MAX),
+        e => e,
+    }
 }
 
 /// Resolve the names of one query core (`resolveSelectStep`, the
@@ -519,20 +551,62 @@ fn ordinal(n: i32) -> String {
 }
 
 /// Record and return a name-resolution error.
+///
+/// `sqlite3ErrorMsg` with no `%T` argument: the error has no source
+/// position (`errByteOffset` -1).
 fn resolve_error(p: &mut Parse, msg: String) -> Error {
     p.error_msg(msg.clone());
+    p.err_offset = super::resolve::ErrOffset::None;
     Error::Error(msg)
 }
 
-/// `resolveOutOfRangeError`.
-fn resolve_out_of_range_error(p: &mut Parse, z_type: &str, i: i32, mx: i32) -> Error {
-    resolve_error(
+/// The offset of an ORDER BY / GROUP BY term that is an integer (`5`,
+/// `-1`, under COLLATE): where an out-of-range error on it is reported.
+/// (The AST keeps no span for a literal.)
+fn term_offset(e: &mut Expr, span: Option<&ast::Span>, vars: &VarList) {
+    let Some((start, _)) = span.and_then(|s| s.0) else {
+        return;
+    };
+    if vars.from_ddl {
+        return;
+    }
+    let mut x = e;
+    let mut ofst = start;
+    while matches!(x.op, TK_COLLATE | TK_UMINUS | TK_UPLUS) && x.p_left.is_some() {
+        if x.op != TK_COLLATE {
+            // The sign has no offset: the literal after it does.
+            ofst += 1;
+        }
+        x = x.p_left.as_deref_mut().expect("operand");
+    }
+    if x.op == TK_INTEGER && x.w_i_ofst <= 0 {
+        x.w_i_ofst = i32::try_from(ofst).unwrap_or(-1);
+        // A token with its offset (sqlite3ExprAlloc: EP_Leaf).
+        x.flags = (x.flags & !EP_TokenOnly) | EP_Leaf;
+    }
+}
+
+/// `resolveOutOfRangeError`: located at the term `at`
+/// (`sqlite3RecordErrorOffsetOfExpr`), if one is given.
+fn resolve_out_of_range_error(
+    p: &mut Parse,
+    z_type: &str,
+    i: i32,
+    mx: i32,
+    at: Option<&Expr>,
+) -> Error {
+    let e = resolve_error(
         p,
         format!(
             "{} {z_type} BY term out of range - should be between 1 and {mx}",
             ordinal(i)
         ),
-    )
+    );
+    if let Some(at) = at {
+        // sqlite3RecordErrorOffsetOfExpr(pError): the term (see term_offset).
+        p.err_offset = super::resolve::error_offset_of_expr(at);
+    }
+    e
 }
 
 /// `resolveAsName`: the 1-based result column whose AS-name is the
@@ -599,7 +673,7 @@ fn sqlite3_resolve_order_group_by(
         let c = order_by.a[i].i_order_by_col as i32;
         if c != 0 {
             if c > n {
-                return Err(resolve_out_of_range_error(p, z_type, i as i32 + 1, n));
+                return Err(resolve_out_of_range_error(p, z_type, i as i32 + 1, n, None));
             }
             resolve_alias(e_list, c as usize - 1, &mut order_by.a[i].p_expr);
         }
@@ -637,6 +711,7 @@ fn resolve_order_group_by(
                     z_type,
                     i as i32 + 1,
                     n_result,
+                    Some(e2),
                 ));
             }
             order_by.a[i].i_order_by_col = i_col as u16;
@@ -720,7 +795,13 @@ fn resolve_compound_order_by(
             }
             let i_col = if let Some(c) = expr_is_integer(&e, true) {
                 if c <= 0 || c > n_expr {
-                    return Err(resolve_out_of_range_error(p, "ORDER", i as i32 + 1, n_expr));
+                    return Err(resolve_out_of_range_error(
+                        p,
+                        "ORDER",
+                        i as i32 + 1,
+                        n_expr,
+                        Some(&e),
+                    ));
                 }
                 c as u16
             } else {
@@ -1356,8 +1437,10 @@ fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
     let mut order_by: Option<ExprList> = None;
     if !s.order_by.is_empty() {
         let mut list = ExprList::default();
-        for t in &s.order_by {
-            list.a.push(order_term_from_ast(p, t)?);
+        for (i, t) in s.order_by.iter().enumerate() {
+            let mut it = order_term_from_ast(p, t)?;
+            term_offset(&mut it.p_expr, s.order_by_spans.get(i), &p.vars);
+            list.a.push(it);
         }
         order_by = Some(list);
     }

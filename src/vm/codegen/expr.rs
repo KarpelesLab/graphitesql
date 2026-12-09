@@ -607,7 +607,15 @@ fn code_integer(p: &mut Parse, e: &Expr, neg_flag: bool, i_mem: i32) {
 /// `valueFromExpr` (vdbemem.c, no STAT4 context) for a column `DEFAULT`:
 /// the value of a constant expression, with `aff` applied. `Ok(None)` when
 /// the expression has no such value (a function call, an operator, ...).
-fn value_from_expr(e: &crate::sql::ast::Expr, aff: u8) -> Result<Option<Mem>> {
+///
+/// `int_tok` is the DEFAULT's source text reduced to `[-]digits` when it is
+/// a single integer literal (see [`default_int_token`]): the AST lexes an
+/// integer that overflows i64 as a real, but `valueFromExpr` keeps its text.
+fn value_from_expr(
+    e: &crate::sql::ast::Expr,
+    aff: u8,
+    int_tok: Option<&str>,
+) -> Result<Option<Mem>> {
     use crate::sql::ast::{Expr as A, Literal as L, UnaryOp as U};
     let mut m = Mem::default();
     match e {
@@ -616,10 +624,10 @@ fn value_from_expr(e: &crate::sql::ast::Expr, aff: u8) -> Result<Option<Mem>> {
         | A::Unary {
             op: U::Identity,
             expr: inner,
-        } => return value_from_expr(inner, aff),
+        } => return value_from_expr(inner, aff, int_tok),
         A::Cast { expr, type_name } => {
             let (to, _) = crate::vm::schema::sqlite3_affinity_type(type_name);
-            let v = value_from_expr(expr, SQLITE_AFF_BLOB)?;
+            let v = value_from_expr(expr, SQLITE_AFF_BLOB, None)?;
             return Ok(v.map(|mut m| {
                 m.cast(to);
                 m.apply_affinity(aff);
@@ -631,6 +639,15 @@ fn value_from_expr(e: &crate::sql::ast::Expr, aff: u8) -> Result<Option<Mem>> {
             expr,
         } => match &**expr {
             // Negative numbers in a single step.
+            // Only a hex literal negates to this (a decimal -2^63 folds into
+            // the literal): valueFromExpr does not fold a negated hex literal,
+            // and the generic negation of SMALLEST_INT64 is a real.
+            A::Literal(L::Integer(i64::MIN)) => {
+                m.set_real(9223372036854775808.0);
+                if aff != SQLITE_AFF_BLOB {
+                    m.apply_affinity(aff);
+                }
+            }
             A::Literal(L::Integer(i)) => {
                 m.set_int(i.wrapping_neg());
                 if aff != SQLITE_AFF_BLOB {
@@ -638,9 +655,15 @@ fn value_from_expr(e: &crate::sql::ast::Expr, aff: u8) -> Result<Option<Mem>> {
                 }
             }
             A::Literal(L::Real(r)) => {
-                if aff == SQLITE_AFF_TEXT {
-                    // The text of the token is not kept.
-                    return Err(Error::Unsupported("vm: DEFAULT affinity conversion"));
+                // A TK_FLOAT becomes a MEM_Real before the affinity, so TEXT
+                // renders it with "%!.15g"; an over-long TK_INTEGER (lexed
+                // as a real) stays "-" and the token's text.
+                if aff == SQLITE_AFF_TEXT
+                    && let Some(t) = int_tok
+                    && t.starts_with('-')
+                {
+                    m.set_str(t.as_bytes());
+                    return Ok(Some(m));
                 }
                 m.set_real(-r);
                 if aff != SQLITE_AFF_BLOB {
@@ -649,7 +672,7 @@ fn value_from_expr(e: &crate::sql::ast::Expr, aff: u8) -> Result<Option<Mem>> {
             }
             // Several negative signs: -(-5).
             inner => {
-                let Some(mut v) = value_from_expr(inner, aff)? else {
+                let Some(mut v) = value_from_expr(inner, aff, None)? else {
                     return Ok(None);
                 };
                 v.numerify();
@@ -667,15 +690,30 @@ fn value_from_expr(e: &crate::sql::ast::Expr, aff: u8) -> Result<Option<Mem>> {
         },
         A::Literal(L::Null) => m.set_null(),
         A::Literal(L::Integer(i)) => {
-            m.set_int(*i);
+            // The placeholder of a hex literal over 64 bits stays its text.
+            if *i == 0
+                && let Some(t) = int_tok
+                && t.len() > 2
+                && t[..2].eq_ignore_ascii_case("0x")
+            {
+                m.set_str(t.as_bytes());
+            } else {
+                m.set_int(*i);
+            }
             if aff != SQLITE_AFF_BLOB {
                 m.apply_affinity(aff);
             }
         }
         A::Literal(L::Real(r)) => {
-            if aff == SQLITE_AFF_TEXT {
-                // The text of the token is not kept.
-                return Err(Error::Unsupported("vm: DEFAULT affinity conversion"));
+            // A TK_FLOAT becomes a MEM_Real before the affinity, so TEXT
+            // renders it with "%!.15g"; an over-long TK_INTEGER (lexed as a
+            // real) stays the token's text.
+            if aff == SQLITE_AFF_TEXT
+                && let Some(t) = int_tok
+                && !t.starts_with('-')
+            {
+                m.set_str(t.as_bytes());
+                return Ok(Some(m));
             }
             m.set_real(*r);
             if aff != SQLITE_AFF_BLOB {
@@ -701,6 +739,43 @@ fn value_from_expr(e: &crate::sql::ast::Expr, aff: u8) -> Result<Option<Mem>> {
     Ok(Some(m))
 }
 
+/// A DEFAULT's source text reduced to `[-]digits` when it is one decimal
+/// integer literal, possibly signed and parenthesised (`(-99999999999999999999)`),
+/// or to the literal when it is one hex literal over 64 bits (`0x1ffffffffffffffff`).
+fn default_int_token(text: &str) -> Option<alloc::string::String> {
+    let t = text.trim_start_matches(|c: char| c == '(' || c == '+' || c.is_ascii_whitespace());
+    let t = t.trim_end_matches(|c: char| c == ')' || c.is_ascii_whitespace());
+    if t.len() > 2
+        && t[..2].eq_ignore_ascii_case("0x")
+        && t[2..].bytes().all(|b| b.is_ascii_hexdigit() || b == b'_')
+    {
+        // A hex literal: kept (dequoted) only when it does not fit 64 bits.
+        let h: alloc::string::String = t.chars().filter(|&c| c != '_').collect();
+        return u64::from_str_radix(&h[2..], 16).is_err().then_some(h);
+    }
+    let mut neg = false;
+    let mut digits = alloc::string::String::new();
+    for c in text.chars() {
+        match c {
+            '0'..='9' => digits.push(c),
+            '_' if !digits.is_empty() => {}
+            '-' if digits.is_empty() && !neg => neg = true,
+            '(' | '+' if digits.is_empty() => {}
+            ')' if !digits.is_empty() => {}
+            c if c.is_ascii_whitespace() => {}
+            _ => return None,
+        }
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    Some(if neg {
+        alloc::format!("-{digits}")
+    } else {
+        digits
+    })
+}
+
 /// `sqlite3ColumnDefault`.
 pub fn sqlite3_column_default(p: &mut Parse, tab: &Table, i: usize, i_reg: i32) -> Result<()> {
     let col = &tab.a_col[i];
@@ -713,8 +788,12 @@ pub fn sqlite3_column_default(p: &mut Parse, tab: &Table, i: usize, i_reg: i32) 
     if let Some(d) = d {
         super::auth::sqlite3_func_auth(p, d)?;
     }
+    let int_tok = match col.generated {
+        Some(_) => None,
+        None => col.default_text.as_deref().and_then(default_int_token),
+    };
     if let Some(d) = d
-        && let Some(m) = value_from_expr(d, col.affinity)?
+        && let Some(m) = value_from_expr(d, col.affinity, int_tok.as_deref())?
     {
         p.v.append_p4(P4::Mem(Box::new(m)));
     }
@@ -1456,8 +1535,12 @@ fn expr_code_inline_function(
             return sqlite3_expr_code_target(p, Some(&case_expr), target);
         }
         INLINEFUNC_sqlite_offset => {
-            // OP_Offset is not ported.
-            return Err(Error::Unsupported("vm: sqlite_offset()"));
+            let arg = &farg.a[0].p_expr;
+            if arg.op == TK_COLUMN && arg.i_table >= 0 {
+                p.v.add_op3(OP_Offset, arg.i_table, arg.i_column as i32, target);
+            } else {
+                p.v.add_op2(OP_Null, 0, target);
+            }
         }
         INLINEFUNC_expr_compare => {
             let r = sqlite3_expr_compare(Some(&farg.a[0].p_expr), Some(&farg.a[1].p_expr), -1);

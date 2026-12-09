@@ -515,7 +515,7 @@ pub(super) struct Tree<'a> {
     /// The rowid of the last shadow-table INSERT (`db->lastRowid`).
     last_rowid: Option<i64>,
     /// Rows changed by the shadow-table statements (`nTotalChange`).
-    n_changes: i64,
+    pub(super) n_changes: i64,
 }
 
 impl Tree<'_> {

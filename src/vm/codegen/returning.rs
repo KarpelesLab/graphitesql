@@ -100,6 +100,155 @@ fn sqlite3_expand_returning(list: &ExprList, tab: &Table) -> ExprList {
     out
 }
 
+/// Every expression of `sel` (and of the SELECTs it is compounded with) that
+/// `sqlite3WalkSelect` visits, except those inside nested subqueries, which
+/// `f` reaches through [`Expr::x_select`] / [`SrcItem::p_select`] itself.
+fn select_exprs_mut(sel: &mut Select, f: &mut dyn FnMut(&mut Expr)) {
+    let mut x = Some(sel);
+    while let Some(s) = x {
+        for it in &mut s.p_e_list.a {
+            f(&mut it.p_expr);
+        }
+        for l in [s.p_group_by.as_mut(), s.p_order_by.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            for it in &mut l.a {
+                f(&mut it.p_expr);
+            }
+        }
+        for e in [s.p_where.as_mut(), s.p_having.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            f(e);
+        }
+        if let Some((l, o)) = &mut s.p_limit {
+            f(l);
+            if let Some(o) = o {
+                f(o);
+            }
+        }
+        for it in &mut s.p_src.a {
+            if let Some(e) = it.p_on.as_mut() {
+                f(e);
+            }
+            if let Some(l) = &mut it.func_args {
+                for a in &mut l.a {
+                    f(&mut a.p_expr);
+                }
+            }
+        }
+        x = s.p_prior.as_deref_mut();
+    }
+}
+
+/// The FROM-clause subqueries of `sel` and of its compound arms.
+fn select_from_subqueries_mut(sel: &mut Select, f: &mut dyn FnMut(&mut Select)) {
+    let mut x = Some(sel);
+    while let Some(s) = x {
+        for it in &mut s.p_src.a {
+            if let Some(sub) = it.p_select.as_deref_mut() {
+                f(sub);
+            }
+        }
+        x = s.p_prior.as_deref_mut();
+    }
+}
+
+/// `sqlite3ReturningSubqueryCorrelated`: mark `sel` (and every SELECT
+/// nested in it) `SF_Correlated` when it, or a SELECT nested in it, reads
+/// `tab` directly. Returns whether it does.
+fn returning_subquery_correlated(sel: &mut Select, tab: &Table) -> bool {
+    // sqlite3ReturningSubqueryCorrelated1 over this SELECT (its compound
+    // arms included, as sqlite3WalkSelect visits them).
+    let mut hit = false;
+    let mut x = Some(&*sel);
+    while let Some(s) = x {
+        hit |= s.p_src.a.iter().any(|it| {
+            it.p_select.is_none()
+                && it.p_tab.as_ref().is_some_and(|t| {
+                    core::ptr::eq(&**t, tab)
+                        || t.tnum == tab.tnum && t.name.eq_ignore_ascii_case(&tab.name)
+                })
+        });
+        x = s.p_prior.as_deref();
+    }
+    // The nested SELECTs (each one is also visited, and marked, by the
+    // outer walk).
+    select_exprs_mut(sel, &mut |e| hit |= returning_expr_correlated(e, tab));
+    select_from_subqueries_mut(sel, &mut |sub| {
+        hit |= returning_subquery_correlated(sub, tab)
+    });
+    if hit {
+        sel.sel_flags |= SF_Correlated;
+    }
+    hit
+}
+
+/// [`returning_subquery_correlated`] over the SELECTs of expression `e`.
+fn returning_expr_correlated(e: &mut Expr, tab: &Table) -> bool {
+    let mut hit = false;
+    if let Some(l) = e.p_left.as_deref_mut() {
+        hit |= returning_expr_correlated(l, tab);
+    }
+    if let Some(r) = e.p_right.as_deref_mut() {
+        hit |= returning_expr_correlated(r, tab);
+    }
+    if let Some(list) = e.x_list.as_mut() {
+        for it in &mut list.a {
+            hit |= returning_expr_correlated(&mut it.p_expr, tab);
+        }
+    }
+    if let Some(sel) = e.x_select.as_deref_mut() {
+        hit |= returning_subquery_correlated(sel, tab);
+    }
+    hit
+}
+
+/// `sqlite3ReturningSubqueryVarSelect` over every expression of `e`: a
+/// subquery that is `SF_Correlated` is `EP_VarSelect` (evaluated per row).
+fn returning_var_select(e: &mut Expr) {
+    if let Some(sel) = e.x_select.as_deref_mut() {
+        if sel.sel_flags & SF_Correlated != 0 {
+            e.flags |= EP_VarSelect;
+        }
+        returning_var_select_in(sel);
+    }
+    if let Some(l) = e.p_left.as_deref_mut() {
+        returning_var_select(l);
+    }
+    if let Some(r) = e.p_right.as_deref_mut() {
+        returning_var_select(r);
+    }
+    if let Some(list) = e.x_list.as_mut() {
+        for it in &mut list.a {
+            returning_var_select(&mut it.p_expr);
+        }
+    }
+}
+
+/// [`returning_var_select`] over every expression of `sel`.
+fn returning_var_select_in(sel: &mut Select) {
+    select_exprs_mut(sel, &mut returning_var_select);
+    select_from_subqueries_mut(sel, &mut returning_var_select_in);
+}
+
+/// `sqlite3ProcessReturningSubqueries`: the subqueries of the RETURNING
+/// list that read the table being modified are correlated (re-run for
+/// every row, not once).
+fn sqlite3_process_returning_subqueries(list: &mut ExprList, tab: &Table) {
+    let mut hit = false;
+    for it in &mut list.a {
+        hit |= returning_expr_correlated(&mut it.p_expr, tab);
+    }
+    if hit {
+        for it in &mut list.a {
+            returning_var_select(&mut it.p_expr);
+        }
+    }
+}
+
 /// Turn the column references of a resolved RETURNING expression into
 /// `TK_REGISTER` nodes reading the NEW.* row (`is_new`, INSERT/UPDATE) or
 /// the OLD.* row (DELETE): the `NC_UBaseReg` branch of `lookupName`.
@@ -126,6 +275,20 @@ fn to_base_reg(e: &mut Expr, i_cursor: i32, reg_base: i32, tab: &Table, is_new: 
             to_base_reg(&mut it.p_expr, i_cursor, reg_base, tab, is_new);
         }
     }
+    // A correlated subquery's references to the modified table.
+    if let Some(sel) = e.x_select.as_deref_mut() {
+        to_base_reg_select(sel, i_cursor, reg_base, tab, is_new);
+    }
+}
+
+/// [`to_base_reg`] over every expression of `sel` and its subqueries.
+fn to_base_reg_select(sel: &mut Select, i_cursor: i32, reg_base: i32, tab: &Table, is_new: bool) {
+    select_exprs_mut(sel, &mut |e| {
+        to_base_reg(e, i_cursor, reg_base, tab, is_new)
+    });
+    select_from_subqueries_mut(sel, &mut |sub| {
+        to_base_reg_select(sub, i_cursor, reg_base, tab, is_new)
+    });
 }
 
 /// The result column names of the RETURNING list
@@ -219,12 +382,6 @@ pub fn code_returning_trigger(
         };
         sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)?;
     }
-    // (After the whole list resolved: a missing column in a later term is
-    // reported before an unported subquery in an earlier one.)
-    if prep.a.iter().any(|it| it.p_expr.has(EP_Subquery)) {
-        // sqlite3ProcessReturningSubqueries is not ported.
-        return Err(Error::Unsupported("vm: subqueries in RETURNING"));
-    }
     // The second resolution (NC_UBaseReg) allows no aggregate or window
     // function: "misuse of aggregate function f()" / "misuse of window
     // function f()". Resolved on a copy, the authorizer already asked.
@@ -253,6 +410,7 @@ pub fn code_returning_trigger(
     }
     p.v.a_col_name = returning_column_names(&prep);
 
+    let has_subquery = prep.a.iter().any(|it| it.p_expr.has(EP_Subquery));
     let mut new_list = prep;
     let mut r = ret;
     if r.n_ret_col == 0 {
@@ -260,9 +418,34 @@ pub fn code_returning_trigger(
         r.i_ret_cur = p.n_tab;
         p.n_tab += 1;
     }
+    if has_subquery {
+        // The second resolution (pNew, NC_UBaseReg) resolves the subqueries
+        // afresh: their cursors follow iRetCur.
+        // A reference to the modified table becomes a TK_REGISTER there,
+        // which is not authorized: the table stands in with no database.
+        let mut quiet = Table::clone(tab);
+        quiet.i_db = -1;
+        let mut src2 = SrcList {
+            a: alloc::vec![SrcItem {
+                z_name: tab.name.clone(),
+                p_tab: Some(Rc::new(quiet)),
+                i_cursor,
+                ..SrcItem::default()
+            }],
+        };
+        new_list = sqlite3_expand_returning(&r.p_return_el, tab);
+        for it in &mut new_list.a {
+            let mut nc = NameContext {
+                p_src_list: Some(&mut src2),
+                nc_flags: 0,
+            };
+            sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)?;
+        }
+    }
     for it in &mut new_list.a {
         to_base_reg(&mut it.p_expr, i_cursor, reg_in, tab, is_new);
     }
+    sqlite3_process_returning_subqueries(&mut new_list, tab);
     let n_col = new_list.n_expr();
     let reg = p.n_mem + 1;
     p.n_mem += n_col + 2;

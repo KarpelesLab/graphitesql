@@ -671,7 +671,20 @@ const UTF8_TRANS1: [u8; 64] = [
 /// lenient decoding is kept: invalid UTF-8 reads as U+FFFD or the raw
 /// byte value, an unpaired surrogate passes through, and a trailing odd
 /// byte of UTF-16 is dropped.
+///
+/// The registers hold UTF-8 where SQLite's would hold text in the
+/// database encoding, so an unpaired UTF-16 surrogate read from a record
+/// (or a blob CAST to text) is held as its 3-byte UTF-8 form: this
+/// translation to UTF-16 gives it back as the raw unit, so the value is
+/// stored byte for byte as SQLite stores it. (A function's result is
+/// translated as SQLite translates it, see [`Mem::text_round_trip`].)
 pub fn sqlite3_vdbe_mem_translate(z: &[u8], from: u8, to: u8, out: &mut Vec<u8>) {
+    translate(z, from, to, out, true);
+}
+
+/// [`sqlite3_vdbe_mem_translate`]; `keep_surrogates`: the 3-byte UTF-8 form
+/// of a surrogate becomes that UTF-16 unit, not U+FFFD.
+fn translate(z: &[u8], from: u8, to: u8, out: &mut Vec<u8>, keep_surrogates: bool) {
     let from = from.max(SQLITE_UTF8);
     let to = to.max(SQLITE_UTF8);
     if from == to {
@@ -691,6 +704,7 @@ pub fn sqlite3_vdbe_mem_translate(z: &[u8], from: u8, to: u8, out: &mut Vec<u8>)
         let mut i = 0;
         while i < z.len() {
             // READ_UTF8
+            let start = i;
             let mut c = z[i] as u32;
             i += 1;
             if c >= 0xc0 {
@@ -699,7 +713,8 @@ pub fn sqlite3_vdbe_mem_translate(z: &[u8], from: u8, to: u8, out: &mut Vec<u8>)
                     c = (c << 6).wrapping_add(0x3f & z[i] as u32);
                     i += 1;
                 }
-                if c < 0x80 || c & 0xFFFF_F800 == 0xD800 {
+                let raw_unit = keep_surrogates && i - start == 3 && c & 0xFFFF_F800 == 0xD800;
+                if c < 0x80 || (c & 0xFFFF_F800 == 0xD800 && !raw_unit) {
                     c = 0xFFFD;
                 }
             }
@@ -744,7 +759,14 @@ pub fn sqlite3_vdbe_mem_translate(z: &[u8], from: u8, to: u8, out: &mut Vec<u8>)
     while i < z.len() {
         let mut c = unit(&z[i..]);
         i += 2;
-        if (0xd800..0xe000).contains(&c) && i < z.len() {
+        // READ_UTF16: a surrogate takes the next unit along. Only a high
+        // surrogate followed by a low one is combined here: any other
+        // surrogate stays one unit (its 3-byte UTF-8 form, which the
+        // translation back to UTF-16 restores), so a value read from a
+        // record is written back byte for byte, as SQLite (which keeps the
+        // UTF-16 bytes) writes it.
+        if (0xd800..0xdc00).contains(&c) && i < z.len() && (0xdc00..0xe000).contains(&unit(&z[i..]))
+        {
             let c2 = unit(&z[i..]);
             i += 2;
             c = (c2 & 0x03FF) + ((c & 0x003F) << 10) + (((c & 0x03C0) + 0x0040) << 10);
@@ -789,7 +811,7 @@ impl Mem {
         if enc > SQLITE_UTF8 && self.flags & MEM_STR != 0 && core::str::from_utf8(&self.z).is_err()
         {
             let mut z16 = Vec::with_capacity(self.z.len() * 2);
-            sqlite3_vdbe_mem_translate(&self.z, SQLITE_UTF8, enc, &mut z16);
+            translate(&self.z, SQLITE_UTF8, enc, &mut z16, false);
             self.z.clear();
             sqlite3_vdbe_mem_translate(&z16, enc, SQLITE_UTF8, &mut self.z);
         }

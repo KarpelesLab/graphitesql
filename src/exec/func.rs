@@ -1628,6 +1628,17 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         "date" => super::datetime::date(&v),
         "time" => super::datetime::time(&v),
         "datetime" => super::datetime::datetime(&v),
+        // `CURRENT_DATE` / `CURRENT_TIME` / `CURRENT_TIMESTAMP`
+        // (`ctimeFunc` & co.: the date functions on 'now').
+        "current_date" | "current_time" | "current_timestamp" => {
+            arity(&lname, args, 0)?;
+            let now = [Value::Text("now".into())];
+            match lname.as_str() {
+                "current_date" => super::datetime::date(&now),
+                "current_time" => super::datetime::time(&now),
+                _ => super::datetime::datetime(&now),
+            }
+        }
         "julianday" => super::datetime::julianday(&v),
         "unixepoch" => super::datetime::unixepoch(&v),
         "strftime" => super::datetime::strftime(&v),

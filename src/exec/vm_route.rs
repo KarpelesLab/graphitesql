@@ -388,7 +388,12 @@ impl Connection {
             pre_update_hook: self.session.borrow().is_some(),
             a_db,
             auth: self.vm_auth_replay(),
-            app_funcs: self.functions.keys().cloned().collect(),
+            app_funcs: self
+                .functions
+                .keys()
+                .chain(self.conn_functions.keys())
+                .cloned()
+                .collect(),
             ..Default::default()
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
@@ -683,12 +688,16 @@ impl Connection {
     /// Testing aid for the parity suites.
     #[doc(hidden)]
     pub fn vm_eqp_compiles(&self, sql: &str) -> bool {
-        crate::sql::parse_one(sql).is_ok_and(|s| self.vm_explain_query_plan(&s).is_some())
+        crate::sql::parse_one(sql)
+            .is_ok_and(|s| self.vm_explain_query_plan(&s).is_some_and(|r| r.is_ok()))
     }
 
     /// planner package: the VM's `EXPLAIN QUERY PLAN` of `stmt`, when it
     /// compiles there and its plan lines are all ported.
-    pub(super) fn vm_explain_query_plan(&self, stmt: &Statement) -> Option<QueryResult> {
+    ///
+    /// `Some(Err)`: the statement does not compile (SQLite's `EXPLAIN` of it
+    /// fails with the compile error).
+    pub(super) fn vm_explain_query_plan(&self, stmt: &Statement) -> Option<Result<QueryResult>> {
         // DDL (compiled with its context): a program without OP_Explain
         // has no plan lines.
         // (CREATE TABLE … AS SELECT plans its SELECT.)
@@ -702,19 +711,21 @@ impl Connection {
             {
                 return None;
             }
-            return Some(QueryResult {
+            return Some(Ok(QueryResult {
                 columns: ["id", "parent", "notused", "detail"]
                     .iter()
                     .map(|s| String::from(*s))
                     .collect(),
                 rows: Vec::new(),
-            });
+            }));
         }
-        self.vm_prepare(stmt)?;
+        if let Err(e) = self.vm_explain_compile(stmt)? {
+            return Some(Err(e));
+        }
         let cookie = self.backend.source().header().schema_cookie;
         let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
         let plan = vm::planner::explain::sqlite3_prepare_eqp(stmt, schema).ok()?;
-        Some(QueryResult {
+        Some(Ok(QueryResult {
             columns: ["id", "parent", "notused", "detail"]
                 .iter()
                 .map(|s| String::from(*s))
@@ -730,16 +741,39 @@ impl Connection {
                     ]
                 })
                 .collect(),
-        })
+        }))
     }
 
-    /// The VM's `EXPLAIN` listing of `stmt`, when it compiles.
-    pub(super) fn vm_explain(&self, stmt: &Statement) -> Option<QueryResult> {
+    /// [`vm_compile`](Self::vm_compile) for an `EXPLAIN`: the legacy
+    /// listing does not resolve names, so a "no such table" of a name the
+    /// legacy catalogue does not know either is the statement's error.
+    fn vm_explain_compile(&self, stmt: &Statement) -> Option<Result<Vdbe>> {
+        match self.vm_compile_unrouted(stmt)? {
+            Ok(prog) => Some(Ok(prog)),
+            Err(e) => {
+                if let crate::error::Error::Error(m) = &e
+                    && let Some(name) = m.strip_prefix("no such table: ")
+                    && !name.contains('.')
+                    && self.table_meta(name, None).is_err()
+                {
+                    return Some(Err(e));
+                }
+                self.vm_route_error(e)
+            }
+        }
+    }
+
+    /// The VM's `EXPLAIN` listing of `stmt`, when it compiles; `Some(Err)`
+    /// when it fails to (SQLite's `EXPLAIN` then fails with that error).
+    pub(super) fn vm_explain(&self, stmt: &Statement) -> Option<Result<QueryResult>> {
         // (DDL is compiled with its context by `vm_explain_ddl`.)
         if super::vm_route_ddl::is_ddl_kind(stmt) {
             return None;
         }
-        let prog = self.vm_prepare(stmt)?;
+        let prog = match self.vm_explain_compile(stmt)? {
+            Ok(prog) => prog,
+            Err(e) => return Some(Err(e)),
+        };
         let rows = prog
             .list()
             .into_iter()
@@ -757,13 +791,13 @@ impl Connection {
                 ]
             })
             .collect();
-        Some(QueryResult {
+        Some(Ok(QueryResult {
             columns: ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
                 .iter()
                 .map(|s| String::from(*s))
                 .collect(),
             rows,
-        })
+        }))
     }
 
     /// [`vm_bind`](Self::vm_bind) without copying when no name lookup is
@@ -1111,6 +1145,11 @@ impl Connection {
         let last = &self.last_insert_rowid;
         // The pager is borrowed mutably: SQL functions get the connection
         // services through a field-wise view of the connection instead.
+        let udfs = ConnUdfCalls {
+            functions: &self.conn_functions,
+            call: core::cell::RefCell::new(None),
+            result: core::cell::RefCell::new(None),
+        };
         let host = DmlFuncHost {
             last_insert_rowid: last,
             changes: &self.changes,
@@ -1121,19 +1160,11 @@ impl Connection {
             shared_cache: self.shared_cache.as_ref(),
             read_uncommitted: self.read_uncommitted.get(),
             autocommit: self.is_autocommit(),
+            conn_udfs: Some(&udfs),
         };
-        let w = match &mut self.backend {
-            Backend::Write(w) => w.as_mut(),
-            Backend::Read(_) => return None,
-        };
-        let mut env = VdbeEnv {
-            main: PagerRef::Write(w),
-            vars,
-            last_insert_rowid: last,
-            func_host: Some(&host),
-            row_changes: record.then_some(&mut changes),
-            aux: super::vm_route_ddl::vm_aux_write(&mut self.temp_db, &mut self.attached),
-        };
+        if !matches!(self.backend, Backend::Write(_)) {
+            return None;
+        }
         let mut exec = match &cache {
             Some(c) => c.exec(&prog),
             None => VdbeExec::new(&prog),
@@ -1147,7 +1178,37 @@ impl Connection {
         }
         let mut ret_rows: Vec<Vec<Value>> = Vec::new();
         let r = loop {
-            match exec.step(&mut env) {
+            let step = {
+                let Backend::Write(w) = &mut self.backend else {
+                    unreachable!("write backend")
+                };
+                let mut env = VdbeEnv {
+                    main: PagerRef::Write(w.as_mut()),
+                    vars,
+                    last_insert_rowid: last,
+                    func_host: Some(&host),
+                    row_changes: record.then_some(&mut changes),
+                    aux: super::vm_route_ddl::vm_aux_write(&mut self.temp_db, &mut self.attached),
+                };
+                exec.step(&mut env)
+            };
+            // A function registered with a connection argument: the
+            // program is suspended on its OP_Function; call it with the
+            // connection, then resume.
+            if let Err(crate::error::Error::Unsupported(m)) = &step
+                && *m == vm::vdbe::exec::UDF_SUSPEND
+                && let Some((name, args)) = udfs.call.borrow_mut().take()
+            {
+                let r = match self.conn_functions.get(&name) {
+                    Some(f) => f(self, &args),
+                    None => Err(crate::error::Error::Error(alloc::format!(
+                        "no such function: {name}"
+                    ))),
+                };
+                *udfs.result.borrow_mut() = Some(r);
+                continue;
+            }
+            match step {
                 // RETURNING rows (insert package).
                 Ok(StepResult::Row) => {
                     ret_rows.push(exec.result_row().iter().map(mem_to_value).collect());
@@ -1469,6 +1530,25 @@ pub(super) struct DmlFuncHost<'a> {
     pub(super) shared_cache: Option<&'a super::shared_cache::Member>,
     pub(super) read_uncommitted: bool,
     pub(super) autocommit: bool,
+    // VM-parity-tails (appended field):
+    /// The functions registered with a connection argument, which the
+    /// program calls by suspending (see [`ConnUdfCalls`]); `None`: they are
+    /// unknown here.
+    pub(super) conn_udfs: Option<&'a ConnUdfCalls<'a>>,
+}
+
+/// The functions registered with a connection argument
+/// ([`Connection::register_function_with_conn`]) while a write program
+/// runs: the connection is borrowed by the program, so a call suspends it
+/// (`OP_Function` reports [`vm::vdbe::exec::UDF_SUSPEND`] and is
+/// re-executed); the caller makes the call with the connection and
+/// stores the result for the re-execution.
+pub(super) struct ConnUdfCalls<'a> {
+    pub(super) functions: &'a alloc::collections::BTreeMap<String, super::ConnScalarFunction>,
+    /// The call the program is suspended on: `(name, arguments)`.
+    pub(super) call: core::cell::RefCell<Option<(String, Vec<Value>)>>,
+    /// The result of that call, for the re-executed `OP_Function`.
+    pub(super) result: core::cell::RefCell<Option<Result<Value>>>,
 }
 
 impl super::eval::Subqueries for DmlFuncHost<'_> {
@@ -1524,7 +1604,20 @@ impl super::eval::Subqueries for DmlFuncHost<'_> {
         z as i64
     }
     fn call_udf(&self, name: &str, args: &[Value]) -> Option<Result<Value>> {
-        self.functions.get(name).map(|f| f(args))
+        if let Some(f) = self.functions.get(name) {
+            return Some(f(args));
+        }
+        let udfs = self.conn_udfs?;
+        if !udfs.functions.contains_key(name) {
+            return None;
+        }
+        if let Some(r) = udfs.result.borrow_mut().take() {
+            return Some(r);
+        }
+        *udfs.call.borrow_mut() = Some((String::from(name), args.to_vec()));
+        Some(Err(crate::error::Error::Unsupported(
+            vm::vdbe::exec::UDF_SUSPEND,
+        )))
     }
     fn vm_autocommit(&self) -> bool {
         self.autocommit

@@ -1244,7 +1244,7 @@ impl Connection {
     /// shape for any statement (see the `explain` module).
     fn explain_bytecode(&self, stmt: &Statement, sql: &str) -> Result<QueryResult> {
         if let Some(r) = self.vm_explain(stmt) {
-            return Ok(r);
+            return r;
         }
         if let Some(r) = self.vm_explain_ddl(stmt, sql) {
             return Ok(r);
@@ -2372,6 +2372,9 @@ impl Connection {
             limit: None,
             offset: None,
             values_rows: 0,
+            wildcard_spans: Vec::new(),
+            order_by_spans: Vec::new(),
+            group_by_spans: Vec::new(),
         };
         let not_exists = Expr::Exists {
             select: Box::new(exists_body),
@@ -2406,6 +2409,9 @@ impl Connection {
             limit: None,
             offset: None,
             values_rows: 0,
+            wildcard_spans: Vec::new(),
+            order_by_spans: Vec::new(),
+            group_by_spans: Vec::new(),
         };
         // Arm 1 is `a LEFT JOIN b` with the original projection and WHERE; the
         // whole-query ORDER BY / LIMIT / OFFSET apply to the compound.
@@ -2432,6 +2438,9 @@ impl Connection {
             limit: sel.limit.clone(),
             offset: sel.offset.clone(),
             values_rows: 0,
+            wildcard_spans: Vec::new(),
+            order_by_spans: Vec::new(),
+            group_by_spans: Vec::new(),
         };
         self.run_select_vdbe(&compound)
     }
@@ -14650,6 +14659,9 @@ impl Connection {
                     limit: None,
                     offset: None,
                     values_rows: 0,
+                    wildcard_spans: Vec::new(),
+                    order_by_spans: Vec::new(),
+                    group_by_spans: Vec::new(),
                 };
                 let (cols, rows) = self.scan_source(&synth, params)?;
                 Some((cols, rows.into_iter().map(|r| r.values).collect::<Vec<_>>()))
@@ -21149,7 +21161,7 @@ impl Connection {
     /// format for the single-table SCAN/SEARCH cases.
     fn explain_query_plan(&self, stmt: &Statement, params: &Params) -> Result<QueryResult> {
         if let Some(r) = self.vm_explain_query_plan(stmt) {
-            return Ok(r);
+            return r;
         }
         let mut details: Vec<(i64, i64, String)> = Vec::new();
         let mut next_id = 1i64;
@@ -36249,6 +36261,9 @@ impl Connection {
                 limit: None,
                 offset: None,
                 values_rows: 0,
+                wildcard_spans: Vec::new(),
+                order_by_spans: Vec::new(),
+                group_by_spans: Vec::new(),
             };
             let seeked = match self.try_without_rowid_pk_seek(meta, &sel, params)? {
                 Some(r) => Some(r),
@@ -36586,6 +36601,9 @@ impl Connection {
                     limit: None,
                     offset: None,
                     values_rows: 0,
+                    wildcard_spans: Vec::new(),
+                    order_by_spans: Vec::new(),
+                    group_by_spans: Vec::new(),
                 };
                 let (cols, rows) = self.scan_source(&synth, params)?;
                 Some((cols, rows.into_iter().map(|r| r.values).collect()))

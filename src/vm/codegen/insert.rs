@@ -321,11 +321,8 @@ pub fn sqlite3_expr_references_updated_column(e: &Expr, ai_chng: &[i32], chng_ro
 /// (`sqlite3ResolveSelfReference` with `NC_IsCheck`: the table's cursor is
 /// -1, so columns are read through `Parse.iSelfTab`).
 pub fn resolve_check_expr(p: &mut Parse, tab: &Rc<Table>, i: usize) -> Result<Expr> {
-    let n_var = p.vars.n_var;
     let mut e = expr_from_ddl_ast(&tab.checks[i], &mut p.vars)?;
-    if p.vars.n_var != n_var {
-        return Err(Error::Unsupported("vm: parameters in CHECK"));
-    }
+    // A parameter is "parameters prohibited in …" (resolve.c).
     let mut src = SrcList {
         a: vec![SrcItem {
             z_name: tab.name.clone(),
@@ -1060,6 +1057,18 @@ pub fn sqlite3_complete_insertion(
     p.v.change_p5(pik_flags);
 }
 
+/// The "hex literal too big: …" that coding a DEFAULT's verbatim source
+/// `text` raises, if any.
+fn default_hex_error(text: &str) -> Option<alloc::string::String> {
+    if !text.bytes().any(|b| b == b'x' || b == b'X') {
+        return None;
+    }
+    match crate::sql::parser::parse_one(&alloc::format!("SELECT {text}")) {
+        Err(Error::ParseAt(m, _)) if m.starts_with("hex literal too big") => Some(m),
+        _ => None,
+    }
+}
+
 /// `sqlite3ColumnExprAuth`: the column's DEFAULT expression, if any, after
 /// the authorizer has been asked about every function it calls.
 pub fn sqlite3_column_expr(p: &mut Parse, tab: &Table, i: usize) -> Result<Option<Expr>> {
@@ -1067,6 +1076,16 @@ pub fn sqlite3_column_expr(p: &mut Parse, tab: &Table, i: usize) -> Result<Optio
         None => Ok(None),
         Some(d) => {
             super::auth::sqlite3_func_auth(p, d)?;
+            // codeInteger's "hex literal too big" (the parser keeps a
+            // placeholder for a DEFAULT, which CREATE does not code); like
+            // sqlite3ErrorMsg, the last one coded wins.
+            if let Some(m) = tab.a_col[i]
+                .default_text
+                .as_deref()
+                .and_then(default_hex_error)
+            {
+                p.z_err_msg = Some(m);
+            }
             let n_var = p.vars.n_var;
             let e = expr_from_ddl_ast(d, &mut p.vars)?;
             if p.vars.n_var != n_var {

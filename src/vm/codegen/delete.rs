@@ -46,11 +46,8 @@ pub fn index_self_expr(
     i_cur: i32,
     nc_flags: u32,
 ) -> Result<Expr> {
-    let n_var = p.vars.n_var;
     let mut x = expr_from_ddl_ast(e, &mut p.vars)?;
-    if p.vars.n_var != n_var {
-        return Err(Error::Unsupported("vm: parameters in an index expression"));
-    }
+    // A parameter is "parameters prohibited in …" (resolve.c).
     let mut src = SrcList {
         a: vec![SrcItem {
             z_name: tab.name.clone(),

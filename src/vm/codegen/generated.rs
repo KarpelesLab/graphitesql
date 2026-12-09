@@ -75,11 +75,8 @@ pub fn sqlite3_column_gen_expr(p: &mut Parse, tab: &Table, i_col: usize) -> Resu
             "vm: generated column without expression",
         ));
     };
-    let n_var = p.vars.n_var;
     let mut x = expr_from_ddl_ast(g, &mut p.vars)?;
-    if p.vars.n_var != n_var {
-        return Err(Error::Unsupported("vm: parameters in a generated column"));
-    }
+    // A parameter is "parameters prohibited in …" (resolve.c).
     if x.op == TK_ID {
         x = Expr::pexpr(TK_UPLUS, Some(x), None);
     }

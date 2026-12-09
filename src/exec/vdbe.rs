@@ -5819,6 +5819,9 @@ impl Compiler {
                     limit: None,
                     offset: None,
                     values_rows: 0,
+                    wildcard_spans: Vec::new(),
+                    order_by_spans: Vec::new(),
+                    group_by_spans: Vec::new(),
                 };
                 let sub = self.subqueries.len();
                 self.subqueries.push(CorrelatedSub { select: wrapper });

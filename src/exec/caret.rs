@@ -133,6 +133,10 @@ pub(super) fn vm_located(sql: &str, e: Error) -> Error {
     let Some(mut i) = toks.iter().position(|t| t.start == off) else {
         return Error::Error(msg);
     };
+    // A column of a `*` expansion is reported at the `*` (selectExpander).
+    if matches!(toks[i].token, crate::sql::token::Token::Star) {
+        return Error::ErrorAt(msg, off);
+    }
     let word = |t: &crate::sql::token::Token| match t {
         crate::sql::token::Token::Word(w) | crate::sql::token::Token::Ident(w) => {
             Some(w.to_ascii_lowercase())

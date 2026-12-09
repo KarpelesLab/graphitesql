@@ -79,6 +79,9 @@ pub(super) fn check_dml(
         limit: None,
         offset: None,
         values_rows: 0,
+        wildcard_spans: Vec::new(),
+        order_by_spans: Vec::new(),
+        group_by_spans: Vec::new(),
     };
     let sel = match stmt {
         Statement::Insert(ins) => {

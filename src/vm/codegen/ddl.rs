@@ -853,6 +853,28 @@ pub fn sqlite3_create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> 
     for t in &ci.columns {
         auth_resolve_self_ref(p, &tab, &t.expr)?;
     }
+    // VM-parity-tails: "… prohibited in index expressions" and the like.
+    // The WHERE clause's error does not stop the terms' resolution (whose
+    // error then wins); the first term in error does.
+    let mut err = None;
+    if let Some(w) = &ci.where_clause
+        && let Err(e) = super::resolve::check_index_self_ref(p, &tab, w, super::resolve::NC_PartIdx)
+    {
+        err = Some((e, p.z_err_msg.take(), p.err_offset));
+    }
+    for t in &ci.columns {
+        if let Err(e) =
+            super::resolve::check_index_self_ref(p, &tab, &t.expr, super::resolve::NC_IdxExpr)
+        {
+            err = Some((e, p.z_err_msg.take(), p.err_offset));
+            break;
+        }
+    }
+    if let Some((e, msg, off)) = err {
+        p.z_err_msg = msg;
+        p.err_offset = off;
+        return Err(e);
+    }
     let z_stmt = format!(
         "CREATE{} INDEX {}",
         if ci.unique { " UNIQUE" } else { "" },

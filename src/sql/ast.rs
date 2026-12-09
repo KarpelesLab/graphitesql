@@ -260,6 +260,19 @@ pub struct Select {
     /// informational; it does not affect execution (the `UNION ALL` desugaring
     /// already has the right semantics).
     pub values_rows: usize,
+    // VM-parity-tails (appended field):
+    /// The span of the `*` token of each [`ResultColumn::Wildcard`] /
+    /// [`ResultColumn::TableWildcard`] of [`columns`](Self::columns), in
+    /// order (SQLite reports a `*` expansion's errors at its `*`). Empty for
+    /// a synthetically constructed select.
+    pub wildcard_spans: Vec<Span>,
+    /// The span of the first token of each [`order_by`](Self::order_by)
+    /// term, in order (SQLite reports an out-of-range term there). Empty
+    /// for a synthetically constructed select.
+    pub order_by_spans: Vec<Span>,
+    /// The span of the first token of each [`group_by`](Self::group_by)
+    /// term, in order. Empty for a synthetically constructed select.
+    pub group_by_spans: Vec<Span>,
 }
 
 /// A single result column in a `SELECT`.

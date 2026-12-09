@@ -114,6 +114,34 @@ fn nc_error(p: &mut Parse, msg: String) {
     set_error(p, msg);
 }
 
+/// `notValidImpl`: "`what` prohibited in CHECK constraints" (index
+/// expressions, generated columns, partial index WHERE clauses, after the
+/// `NC_*` context), made a NULL when `null` is given; the error is `at`'s.
+pub(super) fn not_valid_impl(
+    p: &mut Parse,
+    nc: &NameContext,
+    what: &str,
+    null: Option<&mut Expr>,
+    at: &Expr,
+) {
+    let z_in = if nc.nc_flags & NC_IdxExpr != 0 {
+        "index expressions"
+    } else if nc.nc_flags & NC_IsCheck != 0 {
+        "CHECK constraints"
+    } else if nc.nc_flags & NC_GenCol != 0 {
+        "generated columns"
+    } else {
+        "partial index WHERE clauses"
+    };
+    // sqlite3ErrorMsg: the latest message wins (the walk goes on after a
+    // non-deterministic function).
+    p.z_err_msg = Some(format!("{what} prohibited in {z_in}"));
+    p.err_offset = error_offset_of_expr(at);
+    if let Some(e) = null {
+        e.op = TK_NULL;
+    }
+}
+
 /// The error of an aborted resolution: the current message.
 fn pending_error(p: &Parse) -> Error {
     Error::Error(p.z_err_msg.clone().unwrap_or_default())
@@ -764,10 +792,9 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
                 e.flags |= EP_ConstFunc;
             }
             if def.func_flags & SQLITE_FUNC_CONSTANT == 0 {
+                // Curiously, they can be used in a CHECK constraint.
                 if nc.nc_flags & (NC_IdxExpr | NC_PartIdx | NC_GenCol) != 0 {
-                    return Err(Error::Unsupported(
-                        "vm: functions in index / generated expressions",
-                    ));
+                    not_valid_impl(p, nc, "non-deterministic functions", None, e);
                 }
             } else {
                 e.op2 = (nc.nc_flags & NC_SelfRef) as u8;
@@ -1084,6 +1111,11 @@ fn resolve_expr_step(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
             e.aff_expr = SQLITE_AFF_INTEGER;
         }
         TK_FUNCTION => return resolve_function(p, nc, e),
+        TK_VARIABLE if nc.nc_flags & NC_SelfRef != 0 => {
+            let at = e.clone();
+            not_valid_impl(p, nc, "parameters", Some(e), &at);
+            return Err(pending_error(p));
+        }
         TK_SELECT | TK_EXISTS => {
             // Subqueries area.
             return super::subquery::resolve_expr_subselect(p, nc, e);
@@ -1196,4 +1228,68 @@ pub fn sqlite3_resolve_expr_names(p: &mut Parse, nc: &mut NameContext, e: &mut E
     }
     nc.nc_flags |= saved_has_agg;
     Ok(())
+}
+
+/// `sqlite3ResolveSelfReference` of a `CREATE INDEX` term (`NC_IdxExpr`) or
+/// partial-index WHERE clause (`NC_PartIdx`) for the errors only that
+/// resolution raises — "parameters / subqueries / non-deterministic
+/// functions prohibited in …" — at the statement's source offsets.
+pub fn check_index_self_ref(
+    p: &mut Parse,
+    tab: &crate::vm::schema::Table,
+    e: &crate::sql::ast::Expr,
+    nc_flags: u32,
+) -> Result<()> {
+    use crate::sql::ast::Expr as A;
+    let mut risky = false;
+    crate::sql::ast::walk_shallow(e, &mut |x| {
+        risky |= matches!(
+            x,
+            A::Parameter(_)
+                | A::Subquery(_)
+                | A::Exists { .. }
+                | A::InSelect { .. }
+                | A::Function { .. }
+        );
+    });
+    if !risky {
+        return Ok(());
+    }
+    let mut x = expr_from_ast(e, &mut p.vars)?;
+    // sqlite3 reports the errors of a function call of an index (misuse,
+    // non-deterministic) with no source position.
+    fn no_func_offsets(e: &mut Expr) {
+        if e.op == TK_FUNCTION {
+            e.flags |= EP_Reduced;
+        }
+        for c in [e.p_left.as_deref_mut(), e.p_right.as_deref_mut()]
+            .into_iter()
+            .flatten()
+        {
+            no_func_offsets(c);
+        }
+        if let Some(l) = e.x_list.as_mut() {
+            l.a.iter_mut()
+                .for_each(|it| no_func_offsets(&mut it.p_expr));
+        }
+    }
+    no_func_offsets(&mut x);
+    let mut src = SrcList {
+        a: alloc::vec![SrcItem {
+            z_name: tab.name.clone(),
+            p_tab: Some(alloc::rc::Rc::new(tab.clone())),
+            i_cursor: -1,
+            ..SrcItem::default()
+        }],
+    };
+    let mut nc = NameContext {
+        p_src_list: Some(&mut src),
+        nc_flags,
+    };
+    super::auth::without_auth(p, |p| sqlite3_resolve_expr_names(p, &mut nc, &mut x))?;
+    // A non-deterministic function is reported without stopping the walk.
+    match &p.z_err_msg {
+        Some(m) => Err(Error::Error(m.clone())),
+        None => Ok(()),
+    }
 }

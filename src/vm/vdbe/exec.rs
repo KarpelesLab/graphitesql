@@ -99,6 +99,12 @@ pub const SQLITE_INSERT: i32 = 18;
 /// `SQLITE_UPDATE`.
 pub const SQLITE_UPDATE: i32 = 23;
 
+/// The `Error::Unsupported` message with which `OP_Function` suspends the
+/// program on a call the host makes outside of it (a function registered
+/// with a connection argument, during a write): [`VdbeExec::step`] leaves
+/// the program on that instruction, and the next step re-executes it.
+pub const UDF_SUSPEND: &str = "vm: suspended on a connection function call";
+
 /// Result of one `sqlite3_step` (`SQLITE_ROW` / `SQLITE_DONE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepResult {
@@ -545,6 +551,11 @@ impl<'v> VdbeExec<'v> {
         }
         match self.exec(env) {
             Ok(r) => Ok(r),
+            Err(Error::Unsupported(UDF_SUSPEND)) => {
+                // Resumed on the same OP_Function (see UDF_SUSPEND).
+                self.pc -= 1;
+                Err(Error::Unsupported(UDF_SUSPEND))
+            }
             Err(e) => {
                 self.halted = true;
                 if self.rc == 0 {
@@ -1812,7 +1823,25 @@ impl<'v> VdbeExec<'v> {
                 OP_Stale => {
                     cur!(self.cursors, op.p1).cache_status = CACHE_STALE;
                 }
-                OP_Offset => return Err(Error::Unsupported("vm: opcode Offset")),
+                OP_Offset => {
+                    // sqlite_offset(X): the file offset of the row's payload.
+                    let c = cur!(self.cursors, op.p1);
+                    let mut v = None;
+                    if c.e_cur_type == CURTYPE_BTREE {
+                        if c.deferred_moveto {
+                            finish_moveto(c, env)?;
+                        }
+                        if !c.bt.eof() {
+                            let (pg, pl) = c.bt.payload_info(c.bt.usable())?;
+                            let size = pg.data().len() as i64;
+                            v = Some((i64::from(pg.number()) - 1) * size + pl.local_offset as i64);
+                        }
+                    }
+                    match v {
+                        Some(v) => self.a_mem[op.p3 as usize].set_int(v),
+                        None => self.a_mem[op.p3 as usize].set_null(),
+                    }
+                }
                 OP_Function if super::exec_ddl::is_attach_call(op) => self.op_attach(op)?,
                 OP_Function if super::exec_analyze::is_stat_call(op) => self.op_stat_func(op)?,
                 OP_Function if matches!(&op.p4, P4::FuncCtx(d, _) if crate::vm::rename::is_rename_func(&d.name)) => {

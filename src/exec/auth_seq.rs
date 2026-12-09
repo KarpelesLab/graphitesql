@@ -1269,7 +1269,8 @@ impl<'c> Gen<'c> {
             if let Expr::Function { name, .. } = n {
                 let l = name.to_ascii_lowercase();
                 if self.conn.function_known(&l) {
-                    let e = ev(a::FUNCTION, None, Some(&l), None, &self.ctx);
+                    // A DEFAULT's calls are reported as written (the token).
+                    let e = ev(a::FUNCTION, None, Some(name), None, &self.ctx);
                     self.out.push(e);
                 }
             }
@@ -1464,8 +1465,20 @@ impl<'c> Gen<'c> {
                 let saved_ctx = self.ctx.replace(t.name.clone());
                 let saved_scopes = core::mem::take(&mut self.scopes);
                 let saved_ctes = core::mem::take(&mut self.ctes);
+                let (mut new, mut old) = (self.pseudo_row("new", o), self.pseudo_row("old", o));
+                // An INSTEAD OF trigger's NEW.* / OLD.* are the view's
+                // columns (read as such: SQLITE_READ of the view).
+                if let Some((cols, sel)) = &o.view {
+                    let cols = if cols.is_empty() {
+                        self.select_names(sel)
+                    } else {
+                        cols.clone()
+                    };
+                    new.cols.clone_from(&cols);
+                    old.cols = cols;
+                }
                 let base = Scope {
-                    srcs: alloc::vec![self.pseudo_row("new", o), self.pseudo_row("old", o)],
+                    srcs: alloc::vec![new, old],
                     ..Scope::default()
                 };
                 self.scopes.push(base);

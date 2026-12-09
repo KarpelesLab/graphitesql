@@ -485,6 +485,13 @@ pub fn expr(e: &Expr) -> String {
         } => {
             if *star {
                 format!("{name}(*)")
+            } else if args.is_empty()
+                && ["current_date", "current_time", "current_timestamp"]
+                    .iter()
+                    .any(|k| name.eq_ignore_ascii_case(k))
+            {
+                // The CURRENT_* keyword (a call of no argument).
+                name.clone()
             } else {
                 let a: Vec<String> = args.iter().map(expr).collect();
                 format!("{name}({})", a.join(", "))
