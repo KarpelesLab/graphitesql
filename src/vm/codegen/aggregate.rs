@@ -983,6 +983,9 @@ fn is_simple_count(p: &Parse, sel: &Select, ai: usize) -> Option<Rc<Table>> {
         return None;
     }
     let tab = sel.p_src.a[0].p_tab.clone()?;
+    if tab.is_virtual() {
+        return None;
+    }
     let e = &sel.p_e_list.a[0].p_expr;
     if e.op != TK_AGG_FUNCTION || e.p_agg_info as usize != ai + 1 {
         return None;

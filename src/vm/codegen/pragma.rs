@@ -279,6 +279,23 @@ pragma_table! {
     "writable_schema", Flag, R0 | NC1, 0, 0, 0x0000_0001 | 0x0800_0000;
 }
 
+/// `pragCName[i..i + n]`: result column names of a pragma (virtual-table
+/// area: the columns `pragmaVtabConnect` declares).
+pub fn prag_cname(i: usize, n: usize) -> &'static [&'static str] {
+    &PRAG_CNAME[i..i + n]
+}
+
+/// `PragFlg_Result0 | PragFlg_Result1 | PragFlg_SchemaOpt |
+/// PragFlg_SchemaReq` of a pragma (virtual-table area).
+pub fn prag_flags(pp: &PragmaName) -> (bool, bool, bool, bool) {
+    (
+        pp.m_prag_flg & PRAGFLG_RESULT0 != 0,
+        pp.m_prag_flg & PRAGFLG_RESULT1 != 0,
+        pp.m_prag_flg & PRAGFLG_SCHEMA_OPT != 0,
+        pp.m_prag_flg & PRAGFLG_SCHEMA_REQ != 0,
+    )
+}
+
 /// `pragmaLocate`: the table entry of `z_name` (case-insensitive).
 pub fn pragma_locate(z_name: &str) -> Option<&'static PragmaName> {
     A_PRAGMA_NAME

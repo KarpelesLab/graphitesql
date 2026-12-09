@@ -51,6 +51,8 @@ struct VdbeFrame {
     last_rowid: i64,
     /// `token` of the sub-program running in this frame.
     token: usize,
+    /// The caller's virtual-table cursors (`exec_vtab`).
+    vtab: crate::vm::vdbe::exec_vtab::VtabCursors,
 }
 
 /// The run-time state of sub-programs and foreign-key counters (the
@@ -128,6 +130,7 @@ impl<'v> VdbeExec<'v> {
             n_change: self.n_change,
             last_rowid: env.last_insert_rowid.get(),
             token: prog.token,
+            vtab: core::mem::take(&mut self.vtab),
         };
         self.prog.frames.push(frame);
         self.n_change = 0;
@@ -196,6 +199,7 @@ impl<'v> VdbeExec<'v> {
         env.last_insert_rowid.set(f.last_rowid);
         self.a_mem = f.a_mem;
         self.cursors = f.cursors;
+        self.vtab = f.vtab;
         self.once = f.once;
         self.rowsets = f.rowsets;
         self.prog.cur = f.parent;

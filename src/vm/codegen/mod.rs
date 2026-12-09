@@ -33,6 +33,7 @@ pub mod txn;
 pub mod update;
 pub mod upsert;
 pub mod vacuum;
+pub mod vtab;
 pub mod window;
 
 use crate::error::{Error, Result};

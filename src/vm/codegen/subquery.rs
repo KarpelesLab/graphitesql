@@ -355,6 +355,7 @@ pub fn ephemeral_table(name: String, a_col: Vec<Column>, tab_flags: u32) -> Tabl
         has_fkeys: false,
         check_names: Vec::new(),
         p_fkey: Vec::new(),
+        vtab: None,
     }
 }
 
@@ -1322,6 +1323,12 @@ fn renumber_cursors(p: &mut Parse, sel: &mut Select, map: &mut [i32], i_except: 
                 if let Some(sub) = it.p_select.as_deref_mut() {
                     walk_s(map, sub);
                 }
+                // Virtual-table area: table-valued-function arguments.
+                if let Some(l) = &mut it.func_args {
+                    for a in &mut l.a {
+                        walk_e(map, &mut a.p_expr);
+                    }
+                }
             }
             x = s.p_prior.as_deref_mut();
         }
@@ -1483,6 +1490,8 @@ fn subst_select(p: &Parse, x: &mut SubstContext, sel: &mut Select, do_prior: boo
             if let Some(sub) = it.p_select.as_deref_mut() {
                 subst_select(p, x, sub, true)?;
             }
+            // Virtual-table area: table-valued-function arguments.
+            subst_expr_list(p, x, it.func_args.as_mut())?;
         }
         cur = if do_prior {
             s.p_prior.as_deref_mut()

@@ -373,6 +373,11 @@ pub struct SrcItem {
     /// Subqueries area (multi-row VALUES): `u1.nRow`, the number of rows
     /// of the VALUES co-routine this term reads (`N-ROW VALUES CLAUSE`).
     pub values_n_row: u32,
+    // -- virtual-table area --
+    /// `fg.isTabFunc` + `u1.pFuncArg`: the arguments of a table-valued
+    /// function (`FROM json_each(x)`), turned into `hidden_col = arg`
+    /// constraints by `sqlite3WhereTabFuncArgs`.
+    pub func_args: Option<ExprList>,
 }
 
 /// `M10d_Yes`: AS MATERIALIZED.

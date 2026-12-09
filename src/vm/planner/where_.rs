@@ -895,8 +895,8 @@ fn where_range_vector_len(
 /// `pOuter` chain) is passed to each method as a clause chain, so that the
 /// OR sub-builders of `whereLoopAddOr` can plan sub-clauses.
 pub struct Builder<'a> {
-    p: &'a Parse,
-    w: &'a WhereInfo,
+    pub(super) p: &'a Parse,
+    pub(super) w: &'a WhereInfo,
     /// `pWInfo->pSelect`.
     p_select: Option<&'a Select>,
     /// `pWInfo->pLoops`.
@@ -907,6 +907,11 @@ pub struct Builder<'a> {
 }
 
 impl Builder<'_> {
+    /// `whereLoopInsert` (virtual-table area entry point).
+    pub(super) fn insert_loop(&mut self, t: &WhereLoop) -> bool {
+        self.insert(t)
+    }
+
     /// `whereLoopInsert`.
     fn insert(&mut self, t: &WhereLoop) -> bool {
         if self.i_plan_limit == 0 {
@@ -1532,6 +1537,7 @@ impl Builder<'_> {
         chain: &[&WhereClause],
         n_new: &mut WhereLoop,
         m_prereq: Bitmask,
+        m_unusable: Bitmask,
     ) -> Result<()> {
         let w = self.w;
         let item = &w.p_tab_list.a[n_new.i_tab as usize];
@@ -1573,8 +1579,12 @@ impl Builder<'_> {
                 // sSubBuild = *pBuilder; sSubBuild.pOrSet = &sCur;
                 let saved_or_set = self.or_set.replace(Vec::new());
                 let saved_limit = self.i_plan_limit;
-                let r1 = self.add_btree(&sub, n_new, m_prereq);
-                let r2 = r1.and_then(|()| self.add_or(&sub, n_new, m_prereq));
+                let r1 = if item.p_tab.as_ref().is_some_and(|t| t.is_virtual()) {
+                    self.add_virtual(&sub, n_new, m_prereq, m_unusable)
+                } else {
+                    self.add_btree(&sub, n_new, m_prereq)
+                };
+                let r2 = r1.and_then(|()| self.add_or(&sub, n_new, m_prereq, m_unusable));
                 let s_cur = self.or_set.take().unwrap_or_default();
                 self.or_set = saved_or_set;
                 self.i_plan_limit = saved_limit;
@@ -1666,9 +1676,19 @@ pub fn where_loop_add_all(
             } else if !has_right_cross_join {
                 m_prereq = 0;
             }
-            b.add_btree(&chain, &mut n_new, m_prereq)?;
+            let mut m_unusable: Bitmask = 0;
+            if item.p_tab.as_ref().is_some_and(|t| t.is_virtual()) {
+                for p2 in &w.p_tab_list.a[i_tab + 1..w.levels.len()] {
+                    if p2.jointype & (JT_OUTER | JT_CROSS) != 0 {
+                        m_unusable |= w.mask_set.get_mask(p2.i_cursor);
+                    }
+                }
+                b.add_virtual(&chain, &mut n_new, m_prereq, m_unusable)?;
+            } else {
+                b.add_btree(&chain, &mut n_new, m_prereq)?;
+            }
             if w.wc.has_or {
-                b.add_or(&chain, &mut n_new, m_prereq)?;
+                b.add_or(&chain, &mut n_new, m_prereq, m_unusable)?;
             }
             m_prior |= n_new.mask_self;
         }
@@ -1919,6 +1939,19 @@ fn where_path_satisfies_order_by(
         };
         prev = Some(li);
         let lp = w.p_loops[li].clone();
+        if lp.ws_flags & WHERE_VIRTUALTABLE != 0 {
+            // Virtual-table area. `pWInfo->pOrderBy==pOrderBy`: every caller
+            // passes the WhereInfo's ORDER BY except the DISTINCT check
+            // (the result set, flags WHERE_DISTINCTBY).
+            let same_ob = wctrl_flags != WHERE_DISTINCTBY;
+            if lp.u_vtab.is_ordered != 0 && same_ob {
+                ob_sat = ob_done;
+            } else {
+                // No further ORDER BY terms may be matched.
+                is_order_distinct = false;
+            }
+            break;
+        }
         let item = &w.p_tab_list.a[lp.i_tab as usize];
         let i_cur = item.i_cursor;
         let tab = item.p_tab.clone().expect("table");
@@ -2467,6 +2500,14 @@ pub fn where_path_solver(p: &mut Parse, w: &mut WhereInfo, n_row_est: LogEst) ->
 pub fn where_interstage_heuristic(w: &mut WhereInfo) {
     for i in 0..w.levels.len() {
         let p = &w.levels[i].w_loop;
+        if p.ws_flags & WHERE_VIRTUALTABLE != 0 {
+            // A vtab loop that uses no constraints is like a full scan;
+            // one that does is treated like an index.
+            if p.a_l_term.is_empty() {
+                break;
+            }
+            continue;
+        }
         if p.ws_flags & (WHERE_COLUMN_EQ | WHERE_COLUMN_NULL | WHERE_COLUMN_IN) != 0 {
             let i_tab = p.i_tab;
             for lp in &mut w.p_loops {
@@ -2491,6 +2532,9 @@ pub fn where_short_cut(p: &mut Parse, w: &mut WhereInfo) -> Result<bool> {
     }
     let item = &w.p_tab_list.a[0];
     let tab = item.p_tab.clone().expect("table");
+    if tab.is_virtual() {
+        return Ok(false);
+    }
     if item.z_indexed_by.is_some() || item.not_indexed {
         return Ok(false);
     }

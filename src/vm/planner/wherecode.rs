@@ -147,6 +147,17 @@ pub fn where_explain_text(w: &WhereInfo, i_level: usize, wctrl_flags: u16) -> St
             '<'
         };
         s.push_str(&alloc::format!("{c_range_op}?)"));
+    } else if flags & WHERE_VIRTUALTABLE != 0 {
+        let v = &lp.u_vtab;
+        let z = v.idx_str.as_deref().unwrap_or("");
+        if v.b_idx_num_hex {
+            s.push_str(&alloc::format!(
+                " VIRTUAL TABLE INDEX 0x{:x}:{z}",
+                v.idx_num as u32
+            ));
+        } else {
+            s.push_str(&alloc::format!(" VIRTUAL TABLE INDEX {}:{z}", v.idx_num));
+        }
     }
     if item.jointype & JT_LEFT != 0 {
         s.push_str(" LEFT-JOIN");
@@ -204,6 +215,88 @@ pub fn sqlite3_where_explain_bloom_filter(p: &mut Parse, w: &WhereInfo, i_level:
     let addr = p.v.current_addr();
     let parent = p.addr_explain;
     p.v.add_op4(OP_Explain, addr, parent, 0, P4::Dynamic(s.into_bytes()));
+}
+
+/// The virtual-table case of `sqlite3WhereCodeOneLoopStart`.
+fn code_vtab_loop(
+    p: &mut Parse,
+    w: &mut WhereInfo,
+    i_level: usize,
+    lp: &WhereLoop,
+    i_cur: i32,
+) -> Result<()> {
+    use crate::vm::codegen::vtab::SQLITE_INDEX_CONSTRAINT_OFFSET;
+    let n_constraint = lp.a_l_term.len();
+    let terms: Vec<usize> = lp.a_l_term.iter().map(|&u| tix(&w.wc, u)).collect();
+    if lp.u_vtab.m_handle_in != 0 {
+        // OP_VInitIn (sqlite3_vtab_in): no built-in module asks for it.
+        return Err(Error::Unsupported("vm: sqlite3_vtab_in"));
+    }
+    let b_rev = (w.rev_mask >> i_level) & 1 != 0;
+    p.may_abort();
+    let i_reg = p.get_temp_range(n_constraint as i32 + 2);
+    let mut addr_not_found = w.levels[i_level].addr_brk;
+    for (j, &k) in terms.iter().enumerate() {
+        let i_target = i_reg + j as i32 + 2;
+        let t = &w.wc.a[k];
+        if t.e_operator & WO_IN != 0 {
+            code_equality_term(p, w, i_level, k, j, b_rev, i_target)?;
+            addr_not_found = w.levels[i_level].addr_nxt;
+            continue;
+        }
+        let right = t.p_expr.p_right.clone().expect("constraint value");
+        let is_offset = t.e_match_op == SQLITE_INDEX_CONSTRAINT_OFFSET;
+        code_expr_or_vector(p, &right, i_target, 1)?;
+        if is_offset && lp.u_vtab.b_omit_offset {
+            p.v.add_op2(OP_Integer, 0, w.vtab_i_offset);
+            p.v.comment("Zero OFFSET counter");
+        }
+    }
+    p.v.add_op2(OP_Integer, lp.u_vtab.idx_num, i_reg);
+    p.v.add_op2(OP_Integer, n_constraint as i32, i_reg + 1);
+    let p4 = match &lp.u_vtab.idx_str {
+        Some(z) => P4::Dynamic(z.clone().into_bytes()),
+        None => P4::NotUsed,
+    };
+    p.v.add_op4(OP_VFilter, i_cur, addr_not_found, i_reg, p4);
+    let level = &mut w.levels[i_level];
+    level.p1 = i_cur;
+    level.op = if w.e_one_pass != 0 { OP_Noop } else { OP_VNext };
+    level.p2 = p.v.current_addr();
+    for (j, &k) in terms.iter().enumerate() {
+        if j < 16 && (lp.u_vtab.omit_mask >> j) & 1 != 0 {
+            disable_term(w, i_level, k);
+            continue;
+        }
+        if w.wc.a[k].e_operator & WO_IN != 0 {
+            // Reload the constraint value (xFilter may have changed its
+            // type), then continue unless the IN constraint holds.
+            let r = i_reg + j as i32 + 2;
+            let level = &w.levels[i_level];
+            for p_in in &level.a_in_loop {
+                let op = p.v.get_op(p_in.addr_in_top).clone();
+                if (op.opcode == OP_Column && op.p3 == r) || (op.opcode == OP_Rowid && op.p2 == r) {
+                    p.v.add_op3(op.opcode, op.p1, op.p2, op.p3);
+                    break;
+                }
+            }
+            let t = &w.wc.a[k];
+            let left = t.p_expr.left();
+            let left = if t.i_field > 0 {
+                left.x_list.as_ref().expect("vector").a[(t.i_field - 1) as usize]
+                    .p_expr
+                    .clone()
+            } else {
+                left.clone()
+            };
+            let mut reg = Expr::leaf(TK_REGISTER);
+            reg.i_table = r;
+            let cmp = Expr::pexpr(TK_EQ, Some(left), Some(reg));
+            let addr_cont = w.levels[i_level].addr_cont;
+            sqlite3_expr_if_false(p, &cmp, addr_cont, SQLITE_JUMPIFNULL)?;
+        }
+    }
+    Ok(())
 }
 
 /// `disableTerm`.
@@ -730,6 +823,9 @@ pub fn sqlite3_where_code_one_loop_start(
         w.levels[i_level].p2 = p.v.add_op2(OP_Yield, reg_yield, addr_brk);
         p.v.comment(alloc::format!("next row of {}", tab.name));
         w.levels[i_level].op = OP_Goto;
+    } else if lp.ws_flags & WHERE_VIRTUALTABLE != 0 {
+        // Case 1: a virtual table, read with VFilter and VNext.
+        code_vtab_loop(p, w, i_level, &lp, i_cur)?;
     } else if lp.ws_flags & WHERE_IPK != 0 && lp.ws_flags & (WHERE_COLUMN_IN | WHERE_COLUMN_EQ) != 0
     {
         // Case 2: rowid == EXPR.

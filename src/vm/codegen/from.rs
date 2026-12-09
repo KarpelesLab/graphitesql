@@ -42,12 +42,25 @@ fn join_type(j: &ast::Join) -> u8 {
 /// (subqueries area).
 fn from_term(p: &mut Parse, t: &ast::TableRef) -> Result<SrcItem> {
     if t.tvf_args.is_some() {
+        // Virtual-table area: a table-valued function (an eponymous
+        // virtual table with arguments).
+        let maybe_cte = p
+            .vars
+            .cte_names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&t.name));
+        if !maybe_cte && let Some(item) = super::vtab::src_item_vtab(p, t)? {
+            return Ok(item);
+        }
         return Err(Error::Unsupported("vm: table functions in FROM"));
     }
     if let Some(sub) = &t.subquery {
         return super::subquery::src_item_subquery(p, sub, t);
     }
     if let Some(item) = super::subquery::src_item_deferred(p, t)? {
+        return Ok(item);
+    }
+    if let Some(item) = super::vtab::src_item_vtab(p, t)? {
         return Ok(item);
     }
     let mut l = sqlite3_src_list_single(
@@ -120,7 +133,16 @@ pub fn sqlite3_natural_using(_p: &mut Parse, src: &mut SrcList) -> Result<()> {
         let right_tab = src.a[i + 1].p_tab.clone().expect("table");
         let mut using: Vec<String> = Vec::new();
         for c in &right_tab.a_col {
-            if table_and_column_index(src, 0, i, &c.name).is_some() {
+            // IsHiddenColumn: hidden (virtual-table) columns never join.
+            if c.col_flags & crate::vm::schema::COLFLAG_HIDDEN != 0 {
+                continue;
+            }
+            let hit = table_and_column_index(src, 0, i, &c.name).is_some_and(|(t, k)| {
+                src.a[t].p_tab.as_ref().expect("table").a_col[k].col_flags
+                    & crate::vm::schema::COLFLAG_HIDDEN
+                    == 0
+            });
+            if hit {
                 using.push(c.name.clone());
             }
         }
@@ -139,7 +161,11 @@ pub fn sqlite3_from_on_clauses(
     f: &ast::FromClause,
     src: &mut SrcList,
 ) -> Result<()> {
+    // Virtual-table area: table-valued-function arguments, each before
+    // the ON clause that follows it in the source text.
+    super::vtab::src_item_func_args(p, &f.first, &mut src.a[0])?;
     for (i, j) in f.joins.iter().enumerate() {
+        super::vtab::src_item_func_args(p, &j.table, &mut src.a[i + 1])?;
         if let Some(on) = &j.on {
             src.a[i + 1].p_on = Some(expr_from_ast(on, &mut p.vars)?);
         }
@@ -356,6 +382,10 @@ pub fn select_expand_join_star(
             continue;
         }
         for c in &tab.a_col {
+            // IsHiddenColumn (virtual-table area).
+            if c.col_flags & crate::vm::schema::COLFLAG_HIDDEN != 0 {
+                continue;
+            }
             table_seen = true;
             if i > 0
                 && z_t_name.is_none()
@@ -476,6 +506,10 @@ pub fn select_expand_nested_from_star(src: &SrcList, out: &mut ExprList) -> Resu
                     None => continue,
                 }
             } else {
+                // IsHiddenColumn (virtual-table area).
+                if tab.a_col[j].col_flags & crate::vm::schema::COLFLAG_HIDDEN != 0 {
+                    continue;
+                }
                 tab.a_col[j].name.clone()
             };
             let mut r = Expr::leaf(TK_ID);

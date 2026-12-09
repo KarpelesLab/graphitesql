@@ -342,6 +342,10 @@ pub fn sqlite3_vdbe_display_p4(op: &VdbeOp) -> Vec<u8> {
         }
         P4::SubProgram(_) => b"program".to_vec(),
         P4::Table(t) => t.name.as_bytes().to_vec(),
+        // `vtab:%p`: the address of the `sqlite3_vtab`.
+        P4::Vtab(v) => {
+            format!("vtab:{:X}", alloc::rc::Rc::as_ptr(v) as *const () as usize).into_bytes()
+        }
         P4::Index(i) => i.name.as_bytes().to_vec(),
         P4::Static(s) => s.as_bytes().to_vec(),
         // `p4.z` is a C string: it ends at the first NUL byte.

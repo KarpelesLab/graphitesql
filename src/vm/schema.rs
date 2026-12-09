@@ -264,6 +264,10 @@ pub struct Table {
     /// `pFKey`: the foreign keys of this (child) table, in `pFKey` list
     /// order (the reverse of declaration order).
     pub p_fkey: Vec<Rc<FKey>>,
+    // -- virtual-table area (vtab.c) --
+    /// `eTabType == TABTYP_VTAB`: the virtual table (`u.vtab`) — its
+    /// module and connected instance. `None` for every other table.
+    pub vtab: Option<Rc<crate::vm::codegen::vtab::VTable>>,
 }
 
 impl Table {
@@ -877,6 +881,7 @@ pub(crate) fn start_table_attempts(
         has_fkeys: false,
         check_names: Vec::new(),
         p_fkey: Vec::new(),
+        vtab: None,
     };
     let mut pending: Vec<Pending> = Vec::new();
     for cd in &ct.columns {
@@ -1877,4 +1882,13 @@ fn ast_fk_parents(ct: &ast::CreateTable) -> Vec<String> {
         }
     }
     out
+}
+
+// -- virtual-table area (vtab.c) --
+impl Table {
+    /// `IsVirtual(pTab)`: `eTabType == TABTYP_VTAB`.
+    #[inline]
+    pub fn is_virtual(&self) -> bool {
+        self.vtab.is_some()
+    }
 }

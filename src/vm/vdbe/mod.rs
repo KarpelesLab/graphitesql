@@ -14,6 +14,7 @@ pub mod exec_hook;
 pub mod exec_lock;
 pub mod exec_pragma;
 pub mod exec_sort;
+pub mod exec_vtab;
 pub mod mem;
 pub mod record;
 pub mod vdbeaux;
@@ -63,6 +64,8 @@ pub enum P4 {
     /// `OP_PureFunc` (expressions/functions area): the function and the
     /// number of arguments of this call (`pCtx->argc`).
     FuncCtx(Rc<FuncDef>, i32),
+    /// `P4_VTAB`: the virtual table of an `OP_VOpen` (virtual-table area).
+    Vtab(Rc<crate::vm::codegen::vtab::VTable>),
 }
 
 /// One instruction (`struct VdbeOp`, vdbe.h).

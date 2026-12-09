@@ -32,6 +32,7 @@ pub mod explain;
 pub mod where_;
 pub mod wherecode;
 pub mod whereexpr;
+pub mod wherevtab;
 
 use crate::error::{Error, Result};
 use crate::vm::codegen::Parse;
@@ -366,6 +367,27 @@ pub struct WhereLoop {
     /// Subqueries area: `u.btree.pOrderBy`, the ORDER BY of a FROM-clause
     /// subquery scanned by this loop.
     pub sub_order_by: Option<ExprList>,
+    /// Virtual-table area: `u.vtab` (`wsFlags & WHERE_VIRTUALTABLE`).
+    pub u_vtab: WhereVtab,
+}
+
+/// `WhereLoop.u.vtab`: the plan a virtual table's `xBestIndex` chose.
+#[derive(Debug, Clone, Default)]
+pub struct WhereVtab {
+    /// `idxNum`.
+    pub idx_num: i32,
+    /// `idxStr`.
+    pub idx_str: Option<String>,
+    /// `isOrdered`: number of ORDER BY terms the scan delivers in order.
+    pub is_ordered: i8,
+    /// `omitMask`: terms that need not be tested.
+    pub omit_mask: u16,
+    /// `bOmitOffset`: the OFFSET is applied by the module.
+    pub b_omit_offset: bool,
+    /// `bIdxNumHex`: show `idxNum` as hex in EXPLAIN QUERY PLAN.
+    pub b_idx_num_hex: bool,
+    /// `mHandleIn`: IN terms the module handles (`sqlite3_vtab_in`).
+    pub m_handle_in: u32,
 }
 
 /// `struct InLoop`.
@@ -520,6 +542,9 @@ pub struct WhereInfo {
     pub levels: Vec<WhereLevel>,
     /// The next unused [`TermRef`].
     pub n_uid: u32,
+    /// Virtual-table area: `pSelect->iOffset` (the OFFSET counter a
+    /// virtual table that applies the OFFSET zeroes).
+    pub vtab_i_offset: i32,
 }
 
 impl WhereInfo {
@@ -667,6 +692,7 @@ pub fn sqlite3_where_begin(
             0
         },
         saved_n_query_loop: p.n_query_loop,
+        vtab_i_offset: p_select.map_or(0, |s| s.i_offset),
         ..WhereInfo::default()
     };
     w.levels = alloc::vec![WhereLevel::default(); n_tab_list];
@@ -689,6 +715,15 @@ pub fn sqlite3_where_begin(
     } else {
         for item in &p_tab_list.a {
             w.mask_set.create_mask(item.i_cursor);
+            // Virtual-table area: sqlite3WhereTabFuncArgs.
+            if item.func_args.is_some() {
+                crate::vm::codegen::vtab::sqlite3_where_tab_func_args(
+                    p,
+                    item,
+                    &mut w.wc,
+                    &mut w.n_uid,
+                )?;
+            }
             let Some(tab) = &item.p_tab else {
                 return Err(Error::Unsupported("vm: FROM term without a table"));
             };
@@ -700,8 +735,17 @@ pub fn sqlite3_where_begin(
 
     // Analyze all of the subexpressions.
     whereexpr::sqlite3_where_expr_analyze(p, &mut w)?;
-    if p_select.is_some_and(|s| s.p_limit.is_some()) {
+    if let Some(sel) = p_select
+        && sel.p_limit.is_some()
+    {
         // sqlite3WhereAddLimit: virtual tables only.
+        crate::vm::codegen::vtab::sqlite3_where_add_limit(
+            p,
+            &mut w.wc,
+            &mut w.n_uid,
+            sel,
+            p_tab_list,
+        );
     }
     if p.z_err_msg.is_some() {
         return Err(Error::Error(p.z_err_msg.clone().unwrap_or_default()));
@@ -770,6 +814,10 @@ pub fn sqlite3_where_begin(
         let b_onerow = ws & WHERE_ONEROW != 0;
         if b_onerow
             || (wctrl_flags & WHERE_ONEPASS_MULTIROW != 0
+                && !p_tab_list.a[0]
+                    .p_tab
+                    .as_ref()
+                    .is_some_and(|t| t.is_virtual())
                 && (ws & WHERE_MULTI_OR == 0 || wctrl_flags & WHERE_DUPLICATES_OK != 0))
         {
             w.e_one_pass = if b_onerow {
@@ -811,6 +859,12 @@ pub fn sqlite3_where_begin(
         {
             // Subqueries area: a subquery, CTE or view needs no cursor
             // opened here (it is a co-routine or materialized).
+        } else if lp_flags & WHERE_VIRTUALTABLE != 0 {
+            // Virtual-table area.
+            let vt = tab.vtab.clone().expect("virtual table");
+            p.v.add_op4(OP_VOpen, item.i_cursor, 0, 0, P4::Vtab(vt));
+        } else if tab.is_virtual() {
+            // noop
         } else if (lp_flags & WHERE_IDX_ONLY == 0 && wctrl_flags & WHERE_OR_SUBCLAUSE == 0)
             || item.jointype & (JT_LTORJ | JT_RIGHT) != 0
         {

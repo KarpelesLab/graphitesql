@@ -194,6 +194,8 @@ pub struct VdbeExec<'v> {
     /// Cursor objects of a previous execution, by slot, for the cursor
     /// opening opcodes to recycle (see [`VdbeScratch`]).
     spare_cursors: Vec<Option<Box<VdbeCursor>>>,
+    /// Virtual-table area: the module cursors (`exec_vtab`).
+    pub(crate) vtab: super::exec_vtab::VtabCursors,
 }
 
 /// The run-time allocations of a finished execution, kept for the next one:
@@ -438,6 +440,7 @@ impl<'v> VdbeExec<'v> {
             eph_dups: BTreeMap::new(),
             hook: super::exec_hook::HookState::default(),
             spare_cursors,
+            vtab: Default::default(),
         }
     }
 
@@ -1406,6 +1409,7 @@ impl<'v> VdbeExec<'v> {
                     c.bt.payload_into(pg, &mut out.z)?;
                     out.flags = MEM_BLOB;
                 }
+                OP_Rowid if self.is_vtab_cursor(op.p1) => self.op_rowid_vtab(op)?,
                 OP_Rowid => {
                     let c = cur!(self.cursors, op.p1);
                     let v = if c.null_row {
@@ -1795,6 +1799,18 @@ impl<'v> VdbeExec<'v> {
                 OP_RowCell => return Err(Error::Unsupported("vm: opcode RowCell")),
                 OP_IFindKey => self.op_ifind_key(op),
                 OP_IntegrityCk => self.op_integrity_ck(op, env)?,
+                OP_VOpen => self.op_vopen(op)?,
+                OP_VFilter => {
+                    if self.op_vfilter(op, env)? {
+                        self.pc = op.p2;
+                    }
+                }
+                OP_VColumn => self.op_vcolumn(op)?,
+                OP_VNext => {
+                    if self.op_vnext(op, env)? {
+                        self.pc = op.p2;
+                    }
+                }
                 OP_Program => {
                     if self.op_program(op, pc as i32, env)? {
                         a_op = self.cur_ops();

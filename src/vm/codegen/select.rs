@@ -168,12 +168,8 @@ pub(super) struct DistinctCtx {
 // ---------------------------------------------------------------------
 
 /// Reject the parts of a SELECT this port does not handle yet.
-fn check_supported(s: &ast::Select) -> Result<()> {
-    if let Some(f) = &s.from
-        && (f.first.tvf_args.is_some() || f.joins.iter().any(|j| j.table.tvf_args.is_some()))
-    {
-        return Err(Error::Unsupported("vm: table-valued functions in FROM"));
-    }
+fn check_supported(_s: &ast::Select) -> Result<()> {
+    // Table-valued functions are resolved by from_term (virtual-table area).
     Ok(())
 }
 
@@ -304,6 +300,10 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
         };
         let tab = it.p_tab.clone().expect("resolved table");
         for col in &tab.a_col {
+            // IsHiddenColumn (virtual-table area).
+            if col.col_flags & crate::vm::schema::COLFLAG_HIDDEN != 0 {
+                continue;
+            }
             let mut e = Expr::leaf(TK_ID);
             e.u_token = Some(col.name.clone());
             sel.p_e_list.a.push(ExprListItem {
@@ -373,6 +373,10 @@ fn resolve_select_core_body(
     r?;
     let mut src = core::mem::take(&mut sel.p_src);
     let saved_e_list = p.agg.p_e_list.take();
+    // Virtual-table area: the table-valued-function arguments, resolved
+    // after WHERE (taken out while the name context borrows the FROM list).
+    let mut func_args: Vec<Option<ExprList>> =
+        src.a.iter_mut().map(|it| it.func_args.take()).collect();
     let r = (|| -> Result<u32> {
         let mut nc = NameContext {
             p_src_list: Some(&mut src),
@@ -405,8 +409,17 @@ fn resolve_select_core_body(
             sqlite3_resolve_expr_names(p, &mut nc, w)?;
             nc.nc_flags &= !NC_Where;
         }
+        // Resolve names in table-valued-function arguments.
+        for l in func_args.iter_mut().flatten() {
+            for it in &mut l.a {
+                sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)?;
+            }
+        }
         Ok(nc.nc_flags | NC_AllowAgg | NC_AllowWin)
     })();
+    for (it, l) in src.a.iter_mut().zip(func_args) {
+        it.func_args = l;
+    }
     sel.p_src = src;
     let nc_flags = match r {
         Ok(f) => f,

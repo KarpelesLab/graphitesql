@@ -32716,56 +32716,12 @@ impl Connection {
                 if matches!(doc, Value::Null) {
                     return Ok((columns, Vec::new()));
                 }
-                // A BLOB document is SQLite's binary JSONB (decoded as a complete
-                // value, trailing bytes rejected); a text/numeric document is
-                // parsed as JSON text. Either failure is `malformed JSON`.
-                let root = match &doc {
-                    Value::Blob(b) => crate::exec::json::Json::from_jsonb(b),
-                    _ => crate::exec::json::parse(&eval::to_text(&doc)),
+                let root_path = match args.get(1) {
+                    Some(path_arg) => eval::to_text(&eval::eval(path_arg, &ctx)?),
+                    None => String::from("$"),
                 };
-                let Some(root) = root else {
-                    return Err(Error::Error("malformed JSON".into()));
-                };
-                // An optional second argument is a path to navigate to first; the
-                // walk is then rooted at that element (e.g. `json_each(x, '$.a')`
-                // iterates `$.a`'s children, with `$.a…` paths). A path that does
-                // not resolve yields no rows.
-                let (target, root_path, base_off, base_id) = match args.get(1) {
-                    Some(path_arg) => {
-                        let p = eval::to_text(&eval::eval(path_arg, &ctx)?);
-                        match crate::exec::json::navigate_with_offset(&root, &p) {
-                            Some((sub, voff, id)) => (sub, p, voff, id),
-                            None => return Ok((columns, Vec::new())),
-                        }
-                    }
-                    None => (&root, String::from("$"), 0usize, 0usize),
-                };
-                let mut rows = Vec::new();
-                if lname == "json_tree" {
-                    // The root row carries the path's final component as its key and
-                    // its parent path in the `path` column.
-                    let (parent_path, key) = split_json_path(&root, &root_path, base_off as i64);
-                    json_tree_walk(
-                        target,
-                        key,
-                        &root_path,
-                        &parent_path,
-                        JsonbPos {
-                            value_off: base_off as i64,
-                            id: base_id as i64,
-                        },
-                        None,
-                        &mut rows,
-                    );
-                } else {
-                    json_each_children(
-                        target,
-                        &root_path,
-                        base_off as i64,
-                        base_id as i64,
-                        &mut rows,
-                    );
-                }
+                let path = args.get(1).map(|_| root_path.as_str());
+                let mut rows = json_tvf_rows(lname == "json_tree", &doc, path)?;
                 // Append the hidden `json`/`root` values to every emitted row,
                 // matching the two trailing hidden columns. `json` echoes the
                 // document argument as-is (a JSONB blob stays a blob); `root`
@@ -45551,6 +45507,28 @@ impl eval::Subqueries for Connection {
     fn table_lock(&self, table: &str, write: bool) -> Result<()> {
         self.shared_cache_table_lock(table, write)
     }
+    fn vtab_pragma_rows(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        arg: Option<&Value>,
+    ) -> Option<Result<Vec<Vec<Value>>>> {
+        // pragmaVtabFilter's `PRAGMA [%Q.]name[=%s|=%Q]`: a numeric argument
+        // is spliced as is, anything else as a quoted string.
+        let value = arg.map(|v| {
+            Expr::Literal(match v {
+                Value::Integer(i) => Literal::Integer(*i),
+                Value::Real(r) => Literal::Real(*r),
+                other => Literal::Str(eval::to_text(other)),
+            })
+        });
+        let p = Pragma {
+            schema: schema.map(String::from),
+            name: String::from(name),
+            value,
+        };
+        Some(self.run_pragma(&p).map(|r| r.rows))
+    }
     fn last_insert_rowid(&self) -> i64 {
         self.last_insert_rowid.get()
     }
@@ -46518,6 +46496,67 @@ fn json_emit_node(
         Value::Text(String::from(fullkey).into()),
         Value::Text(String::from(path).into()),
     ]);
+}
+
+/// The rows of `json_each(doc [, path])` / `json_tree(doc [, path])`: the
+/// eight visible columns (`key`, `value`, `type`, `atom`, `id`, `parent`,
+/// `fullkey`, `path`) of each element, in output order. `doc` is a non-NULL
+/// document (a BLOB is JSONB, anything else JSON text); a path that does not
+/// resolve yields no rows. Shared by the legacy executor and the VM's
+/// eponymous `json_each` / `json_tree` modules.
+pub(crate) fn json_tvf_rows(
+    tree: bool,
+    doc: &Value,
+    path: Option<&str>,
+) -> Result<Vec<Vec<Value>>> {
+    // A BLOB document is SQLite's binary JSONB (decoded as a complete
+    // value, trailing bytes rejected); a text/numeric document is
+    // parsed as JSON text. Either failure is `malformed JSON`.
+    let root = match doc {
+        Value::Blob(b) => crate::exec::json::Json::from_jsonb(b),
+        _ => crate::exec::json::parse(&eval::to_text(doc)),
+    };
+    let Some(root) = root else {
+        return Err(Error::Error("malformed JSON".into()));
+    };
+    // An optional second argument is a path to navigate to first; the
+    // walk is then rooted at that element (e.g. `json_each(x, '$.a')`
+    // iterates `$.a`'s children, with `$.a…` paths). A path that does
+    // not resolve yields no rows.
+    let (target, root_path, base_off, base_id) = match path {
+        Some(p) => match crate::exec::json::navigate_with_offset(&root, p) {
+            Some((sub, voff, id)) => (sub, String::from(p), voff, id),
+            None => return Ok(Vec::new()),
+        },
+        None => (&root, String::from("$"), 0usize, 0usize),
+    };
+    let mut rows = Vec::new();
+    if tree {
+        // The root row carries the path's final component as its key and
+        // its parent path in the `path` column.
+        let (parent_path, key) = split_json_path(&root, &root_path, base_off as i64);
+        json_tree_walk(
+            target,
+            key,
+            &root_path,
+            &parent_path,
+            JsonbPos {
+                value_off: base_off as i64,
+                id: base_id as i64,
+            },
+            None,
+            &mut rows,
+        );
+    } else {
+        json_each_children(
+            target,
+            &root_path,
+            base_off as i64,
+            base_id as i64,
+            &mut rows,
+        );
+    }
+    Ok(rows)
 }
 
 /// `json_each`: emit a row for each *direct* child of `root` (or a single row for

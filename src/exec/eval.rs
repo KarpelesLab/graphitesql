@@ -184,6 +184,19 @@ pub trait Subqueries {
     fn fts5_is_contentless_table(&self, _table: &str) -> bool {
         false
     }
+    /// The VM's `pragma_<name>` eponymous virtual tables (pragma.c
+    /// `pragmaVtabFilter`): run `PRAGMA [schema.]name[=arg]` on the
+    /// connection and return its result rows. `None` when the host cannot
+    /// run pragmas (the connection-less defaults, a write statement's
+    /// field-wise view).
+    fn vtab_pragma_rows(
+        &self,
+        _schema: Option<&str>,
+        _name: &str,
+        _arg: Option<&Value>,
+    ) -> Option<Result<Vec<Vec<Value>>>> {
+        None
+    }
 }
 
 /// A column's type affinity (SQLite, `datatype3.html` §3).

@@ -682,6 +682,9 @@ pub fn sqlite3_expr_code_get_column_of_table(
     if i_col < 0 || i_col == tab.i_pkey as i32 {
         p.v.add_op2(OP_Rowid, i_tab_cur, reg_out);
         p.v.comment(format!("{}.rowid", tab.name));
+    } else if tab.is_virtual() {
+        // Virtual-table area.
+        p.v.add_op3(OP_VColumn, i_tab_cur, i_col, reg_out);
     } else {
         let x = if tab.a_col[i_col as usize].col_flags & COLFLAG_VIRTUAL != 0 {
             return super::generated::code_virtual_column_of_table(
@@ -719,6 +722,9 @@ pub fn sqlite3_expr_code_get_column(
         let op = p.v.get_last_op();
         if op.opcode == OP_Column {
             op.p5 = p5 as u16;
+        }
+        if op.opcode == OP_VColumn {
+            op.p5 = (p5 & 0x01) as u16;
         }
     }
     Ok(i_reg)

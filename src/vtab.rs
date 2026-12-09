@@ -91,6 +91,8 @@ use alloc::vec::Vec;
 use crate::error::{Error, Result};
 use crate::value::Value;
 
+pub(crate) mod vm_modules;
+
 /// The declared shape of a virtual table's columns, returned by
 /// [`VTabModule::connect`].
 ///

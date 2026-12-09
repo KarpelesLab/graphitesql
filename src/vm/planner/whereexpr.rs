@@ -71,6 +71,10 @@ fn expr_select_usage(ms: &mut WhereMaskSet, s: &Select) -> Bitmask {
         if it.using.is_none() {
             mask |= sqlite3_where_expr_usage(ms, it.p_on.as_ref());
         }
+        // Virtual-table area: `fg.isTabFunc`.
+        if it.func_args.is_some() {
+            mask |= sqlite3_where_expr_list_usage(ms, it.func_args.as_ref());
+        }
     }
     mask
 }
@@ -240,7 +244,7 @@ fn transfer_join_markings(derived: &mut Expr, base: &Expr) {
 }
 
 /// `markTermAsChild`.
-fn mark_term_as_child(wc: &mut WhereClause, i_child: usize, i_parent: usize) {
+pub(super) fn mark_term_as_child(wc: &mut WhereClause, i_child: usize, i_parent: usize) {
     wc.a[i_child].i_parent = i_parent as i32;
     wc.a[i_child].truth_prob = wc.a[i_parent].truth_prob;
     wc.a[i_parent].n_child += 1;
@@ -458,6 +462,9 @@ pub fn expr_analyze(
             expr_analyze(p, cx, wc, i_new)?;
             mark_term_as_child(wc, i_new, idx_term);
         }
+    } else if wc.op == TK_AND {
+        // Virtual-table area: WO_AUX terms for xBestIndex.
+        super::wherevtab::expr_analyze_aux(cx, wc, idx_term, &e, extra_right);
     }
     wc.a[idx_term].prereq_right |= extra_right;
     Ok(())
@@ -618,7 +625,11 @@ fn is_like_or_glob(e: &Expr) -> Result<Option<(Expr, bool, bool)>> {
         prefix.push(at(i));
         i += 1;
     }
-    if left.op != TK_COLUMN || sqlite3_expr_affinity(left) != SQLITE_AFF_TEXT {
+    if left.op != TK_COLUMN
+        || sqlite3_expr_affinity(left) != SQLITE_AFF_TEXT
+        // A virtual-table column might be numeric.
+        || left.y_tab.as_ref().is_some_and(|t| t.is_virtual())
+    {
         let b_has_space = prefix.len() < z.len();
         let mut x = is_numeric_prefix(&prefix, b_has_space);
         if !x {
