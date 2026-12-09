@@ -69,13 +69,13 @@ deletion).
   loaded, transaction control on shared-cache connections, TEMP-trigger
   hash-bucket order. `docs/vm-fallbacks.md` (the fallback census) is the work
   list.
-- **VM-auth** *(M)* — the VM itself makes the authorizer callbacks (auth.c
-  checks for every statement kind, SELECT per subquery/compound arm, view and
-  trigger contexts, per-column UPDATE), replacing the legacy up-front sequence
-  generator; IGNORE on a statement-level action is a silent no-op like SQLite.
-- **VM-cache** *(S)* — key the prepared-program cache on every attached schema's
-  cookie (TEMP/attached programs are recompiled today); the C-API step-at-a-time
-  and prepared fast paths with TEMP/attached databases or an authorizer.
+- **VM-auth residuals** *(S)* — CREATE_VTABLE and REINDEX callbacks; statements
+  still using the legacy up-front callback sequence (INSERT into views, non-literal
+  DEFAULTs, schema-qualified column names, whole-database ANALYZE order).
+- **Triggers on attached-database tables never fire** (both engines):
+  `CREATE TRIGGER aux.tr … ON aux.s` then `INSERT INTO aux.s` does nothing.
+- **C API**: `sqlite3_exec` treats any statement starting with `WITH` as a read,
+  so `WITH … INSERT` fails.
 - **VM-perf** *(M)* — speedtest1 is ≈0.95–1.0× SQLite's time overall
   (2026-12-09); remaining slower spots: inserts re-read the page header and
   free space per call (SQLite caches page state), per-opcode dispatch and the
@@ -86,13 +86,6 @@ deletion).
   (`src/exec/vdbe.rs`); move the still-needed non-executor modules out of
   `src/exec` (json, func, eval, integrity, window_agg, stat4, datetime, backup,
   blob, shared_cache, schema_reload, auth, defensive, caret, …).
-- **Re-check on the VM** *(S each)*, then close: the ALTER rename residuals
-  (qualified `t.old` in a NATURAL/USING `UPDATE … FROM` inside a trigger; a
-  rename that breaks a trigger only through a subquery in UPDATE/DELETE/VALUES/
-  WHEN), the row-arity vs "no such column" error order on doubly-malformed
-  input, unqualified names in cross-database writes binding to the active
-  database instead of `main` (Track E), the C API's per-column READ / FUNCTION
-  authorizer codes.
 
 ### 3.2 Storage
 
