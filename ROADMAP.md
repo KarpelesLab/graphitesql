@@ -46,28 +46,23 @@ EXPLAIN QUERY PLAN, files, `integrity_check`).
 
 ### 3.1 The VM — finish the port, then delete the legacy executor
 
-State as of 2026-12-09: SELECT (joins, subqueries/views/CTEs, aggregates, window
-functions, compounds), INSERT/UPDATE/DELETE (UPSERT, RETURNING, triggers, FKs,
-`UPDATE … FROM`), all DDL incl. ALTER and ANALYZE, pragma.c, transactions,
-attached/TEMP databases, shared-cache locks, sessions and the built-in
-table-valued functions run on the VM. **The VM is the default engine**
-(`GRAPHITESQL_VM=0` / `set_use_vm(false)` opt out; CI keeps a legacy job until
-deletion).
+State as of 2026-12-09: everything runs on the VM — SELECT, DML (UPSERT,
+RETURNING, triggers, FKs, `UPDATE … FROM`), all DDL incl. ALTER and ANALYZE,
+pragma.c, transactions, attached/TEMP databases, UTF-16 databases, shared-cache
+locks, sessions, the authorizer, and every virtual table (FTS5, fts5vocab,
+R-Tree, geopoly, dbstat, sqlite_dbpage, the table-valued functions). **The VM is
+the default engine** (`GRAPHITESQL_VM=0` / `set_use_vm(false)` opt out; CI keeps
+a legacy job until deletion). Pages it writes are byte-identical to sqlite3's.
 
-- **VM-vtab** *(M)* — FTS5 and geopoly as VM modules *(in progress)*; R-Tree
-  `sqlite_stat1`-aware costs and geometry-callback MATCH; R-Tree shadow writes
-  counted in `total_changes()`. (CREATE/DROP VIRTUAL TABLE, vtab DML, R-Tree,
-  dbstat, sqlite_dbpage and the eponymous TVFs already run on the VM.)
-- **VM-declines** *(L)* — every remaining `Error::Unsupported("vm: …")` site
-  ported or turned into SQLite's real error. Notable: `UPDATE/DELETE … ORDER BY/LIMIT`, xInverse of some window aggregates, indexes
-  on VIRTUAL generated columns, some `INDEXED BY` shapes, `sqlite_offset()`,
-  parameters/subqueries in CHECK/DEFAULT/generated/index expressions, some FK /
-  trigger / DEFAULT shapes, `integrity_check(N)`, ANALYZE/VACUUM on TEMP or
-  `schema.name`, ALTER/REINDEX/ANALYZE on TEMP/attached, schema-prefixed pragmas
-  beyond the introspection ones, planning when `sqlite_stat1` exists but is not
-  loaded, transaction control on shared-cache connections, TEMP-trigger
-  hash-bucket order. `docs/vm-fallbacks.md` (the fallback census) is the work
-  list.
+- **VM-declines** *(M)* — the statements that still fall back to the legacy
+  executor, per the census in `docs/vm-fallbacks.md` (`GRAPHITESQL_VM_TRACE`):
+  each one ported or turned into SQLite's real error. Known: `sqlite_offset()`
+  (OP_Offset), subqueries in RETURNING, real-literal DEFAULTs on TEXT columns
+  (the AST drops the token text), errors for parameters/subqueries in CHECK /
+  index / generated-column expressions, `*`-expansion ambiguity carets,
+  `SELECT x.* FROM t` catalogue gap, EXPLAIN of a statement that fails to
+  compile, functions registered with a connection argument on the DML path,
+  geopoly `total_changes()` (one aux-column write short per change).
 - **VM-auth residuals** *(S)* — `REINDEX;` index order; one READ callback missing
   for INSERT into a view with an INSTEAD OF trigger; non-literal DEFAULTs report
   `datetime` instead of `CURRENT_TIMESTAMP`; callbacks from a virtual-table
@@ -76,12 +71,11 @@ deletion).
 - **`upper()`/`lower()` fold non-ASCII letters**; SQLite folds ASCII only.
 - **UTF-16**: invalid UTF-16 (a lone surrogate from `CAST(x'3DD8' AS TEXT)`) is
   not stored byte-for-byte.
-- **VM-perf** *(M)* — speedtest1 is ≈0.95–1.0× SQLite's time overall
-  (2026-12-09); remaining slower spots: inserts re-read the page header and
-  free space per call (SQLite caches page state), per-opcode dispatch and the
-  OP_Column header parse, per-statement overhead in `src/exec`, CREATE INDEX
-  (150), SELECT DISTINCT (520) and `integrity_check` (980, 3.4× slower than the
-  legacy engine).
+- **VM-perf** *(M)* — speedtest1 total is at parity with SQLite (1.00× at size
+  400, 1.03× at size 100; 2026-12-09), writes at or below SQLite; read-only tests
+  (130–170, 310, 320, 980, 990) are still 1.3–1.7× (dispatch, OP_Column, page
+  fetch and record compare each ≈2× SQLite's instructions; LIKE matching in
+  140–145); large inserts still need SQLite's persistent in-cache page objects.
 - **Legacy deletion** *(M/L)* — delete the tree-walker and the custom-op VM
   (`src/exec/vdbe.rs`); move the still-needed non-executor modules out of
   `src/exec` (json, func, eval, integrity, window_agg, stat4, datetime, backup,
