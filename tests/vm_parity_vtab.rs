@@ -6,8 +6,7 @@
 //!   corpus statement are identical to the real `sqlite3` (3.55.0) output
 //!   (the `vtab:<address>` P4 of `OP_VOpen` normalized), and every corpus
 //!   statement compiles on the VM.
-//! * `results_match_sqlite_and_legacy`: query rows must match `sqlite3`
-//!   exactly and the legacy engine as a multiset.
+//! * `results_match_sqlite`: query rows must match `sqlite3` exactly.
 
 #![cfg(feature = "std")]
 
@@ -38,7 +37,7 @@ const DATA: &[&str] = &[
 ];
 
 /// Statements whose `EXPLAIN` / `EXPLAIN QUERY PLAN` must match `sqlite3`
-/// and whose results must match `sqlite3` and the legacy engine.
+/// and whose results must match `sqlite3`.
 const CORPUS: &[&str] = &[
     // generate_series.
     "select * from generate_series(1,10)",
@@ -129,10 +128,6 @@ const CORPUS: &[&str] = &[
     "select * from pragma_page_size",
     "select * from pragma_table_info('t', 'main')",
 ];
-
-/// Statements on which the legacy engine is known to disagree with
-/// `sqlite3` (the VM agrees).
-const LEGACY_DIFFERS: &[&str] = &["select * from generate_series(?1, ?2)"];
 
 /// Statements that must fail on `sqlite3` and the VM alike.
 const ERRORS: &[&str] = &[
@@ -317,27 +312,17 @@ fn graphite_run(conn: &mut Connection, sql: &str) -> String {
     }
 }
 
-fn sorted(s: &str) -> Vec<&str> {
-    let mut v: Vec<&str> = s.lines().collect();
-    v.sort_unstable();
-    v
-}
-
 #[test]
-fn results_match_sqlite_and_legacy() {
+fn results_match_sqlite() {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 CLI not found; skipping");
         return;
     }
-    let (odb, vdb, ldb) = (tmpdb("oracle"), tmpdb("vm"), tmpdb("legacy"));
+    let (odb, vdb) = (tmpdb("oracle"), tmpdb("vm"));
     setup_oracle(&odb);
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    let mut legacy = Connection::create(ldb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
-    legacy.set_use_vm(false);
     for sql in SCHEMA.iter().chain(DATA) {
         vm.execute(sql).unwrap();
-        legacy.execute(sql).unwrap();
     }
     let mut failures = Vec::new();
     for sql in CORPUS {
@@ -346,17 +331,8 @@ fn results_match_sqlite_and_legacy() {
         }
         let want = oracle_run(&odb, sql);
         let got = graphite_run(&mut vm, sql);
-        let got_legacy = graphite_run(&mut legacy, sql);
         if want != got {
             failures.push(format!("--- {sql}\nsqlite3:\n{want}\nvm:\n{got}"));
-        }
-        // The legacy engine has no jsonb_each / jsonb_tree, and its
-        // generate_series treats a NULL bound as 0.
-        if got_legacy != "error"
-            && !LEGACY_DIFFERS.contains(sql)
-            && sorted(&got) != sorted(&got_legacy)
-        {
-            failures.push(format!("--- {sql}\nlegacy:\n{got_legacy}\nvm:\n{got}"));
         }
     }
     for sql in ERRORS {
@@ -371,7 +347,7 @@ fn results_match_sqlite_and_legacy() {
     if ic != "'ok'" {
         failures.push(format!("integrity_check of the VM database: {ic}"));
     }
-    for p in [&odb, &vdb, &ldb] {
+    for p in [&odb, &vdb] {
         let _ = std::fs::remove_file(p);
     }
     assert!(
@@ -407,7 +383,6 @@ fn trigger_with_table_valued_function() {
         .unwrap();
     assert!(st.success());
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
     for sql in script {
         vm.execute(sql).unwrap();
     }

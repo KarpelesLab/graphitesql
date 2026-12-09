@@ -6,9 +6,8 @@
 //! KEY. That changes the observable ROW ORDER of an unordered query (rows come out
 //! in the second table's scan order), not just the plan.
 //!
-//! These checks are differential against real sqlite3 3.50.4 (skipped if the
-//! binary is absent) and assert BOTH the plan (EXPLAIN QUERY PLAN) and the rows,
-//! on both `set_use_vdbe(true)` (default) and `(false)`.
+//! These checks are differential against the real sqlite3 CLI (skipped if the
+//! binary is absent) and assert BOTH the plan (EXPLAIN QUERY PLAN) and the rows.
 
 #![cfg(feature = "std")]
 
@@ -83,10 +82,9 @@ fn sqlite_plan(setup: &str, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Build a graphite connection from `setup`, at the given VDBE mode.
-fn graphite(setup: &str, use_vdbe: bool) -> Connection {
+/// Build a graphite connection from `setup`.
+fn graphite(setup: &str) -> Connection {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vdbe(use_vdbe);
     for stmt in setup.split(';') {
         if !stmt.trim().is_empty() {
             c.execute(stmt).unwrap();
@@ -95,20 +93,18 @@ fn graphite(setup: &str, use_vdbe: bool) -> Connection {
     c
 }
 
-/// Assert graphite's rows for `sql` equal sqlite's, on BOTH VDBE modes.
+/// Assert graphite's rows for `sql` equal sqlite's.
 fn assert_rows(setup: &str, sql: &str) {
     let want = sqlite3(&format!("{setup}\n{sql};"));
-    for &vdbe in &[true, false] {
-        let c = graphite(setup, vdbe);
-        let got = graphite_rows(&c, sql);
-        assert_eq!(got, want, "rows diverged (use_vdbe={vdbe}) for `{sql}`");
-    }
+    let c = graphite(setup);
+    let got = graphite_rows(&c, sql);
+    assert_eq!(got, want, "rows diverged for `{sql}`");
 }
 
 /// Assert graphite's EXPLAIN QUERY PLAN detail lines equal sqlite's.
 fn assert_plan(setup: &str, sql: &str) {
     let want = sqlite_plan(setup, sql);
-    let c = graphite(setup, true);
+    let c = graphite(setup);
     let got = graphite_plan(&c, sql);
     assert_eq!(got, want, "plan diverged for `{sql}`");
 }
@@ -217,7 +213,7 @@ fn left_join_order_is_fixed_not_reordered() {
     // still SCAN u (drive from from.first) — the inner-node text is a pre-existing
     // graphite/sqlite LEFT-JOIN-index-rendering nuance orthogonal to this change,
     // so we assert only that `u` remains the driver, plus the full rows.
-    let c = graphite(SETUP, true);
+    let c = graphite(SETUP);
     assert_eq!(
         graphite_plan(&c, "SELECT u.x,v.q FROM u LEFT JOIN v ON u.x=v.p")[0],
         "SCAN u",
@@ -293,7 +289,7 @@ fn first_already_rowid_inner_optimal_unchanged() {
     // The driver `u` is itself covering-scanned via `iu` (only `u.x`, in the index,
     // is referenced from `u`; `iu` is strictly narrower than the `u(x,y)` row), so
     // `u`'s rows are visited in `x`-key order — the join-table covering-scan slice.
-    // Both plan and rows now match sqlite exactly on both VDBE modes.
+    // Both plan and rows match sqlite exactly.
     let setup = "CREATE TABLE u(x, y);\
                  CREATE INDEX iu ON u(x);\
                  CREATE TABLE v(p INTEGER PRIMARY KEY, q);\
@@ -302,7 +298,7 @@ fn first_already_rowid_inner_optimal_unchanged() {
     let sql = "SELECT u.x,v.q FROM u JOIN v ON u.x=v.p";
     assert_plan(setup, sql);
     assert_rows(setup, sql);
-    let c = graphite(setup, true);
+    let c = graphite(setup);
     let plan = graphite_plan(&c, sql);
     assert_eq!(
         plan[0], "SCAN u USING COVERING INDEX iu",

@@ -33,12 +33,11 @@ impl Connection {
             .into_iter()
             .next()
             .ok_or_else(invalid)?;
-        let r = if super::vm_route_ddl::is_ddl_kind(&stmt) {
+        if super::vm_route_ddl::is_ddl_kind(&stmt) {
             self.vm_compile_ddl(&stmt, text, false)
         } else {
-            self.vm_compile_unrouted(&stmt)
-        };
-        r.unwrap_or_else(|| Err(invalid()))
+            self.vm_compile(&stmt)
+        }
     }
 
     /// Run the query `sql` for a virtual table, not as a statement of its
@@ -63,7 +62,6 @@ impl Connection {
     /// ```
     /// use graphitesql::{CArray, Connection};
     /// let conn = Connection::open_memory().unwrap();
-    /// # conn.set_use_vm(true); // (carray runs on the VM, the default engine)
     /// conn.bind_carray(1, CArray::Int64(vec![10, 20, 30]));
     /// let r = conn.query("SELECT sum(value) FROM carray(?1)").unwrap();
     /// assert_eq!(r.rows[0][0], graphitesql::Value::Integer(60));

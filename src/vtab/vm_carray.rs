@@ -212,7 +212,7 @@ impl VtabCursor for CarrayCursor {
                 } else {
                     let z = argv.get(2).and_then(|m| match m.to_value() {
                         crate::value::Value::Null => None,
-                        v => Some(crate::exec::eval::to_text(&v)),
+                        v => Some(crate::func::ops::to_text(&v)),
                     });
                     match z.as_deref().and_then(|z| {
                         AZ_CARRAY_TYPE

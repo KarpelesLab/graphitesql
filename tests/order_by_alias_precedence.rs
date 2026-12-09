@@ -1,10 +1,9 @@
 //! `ORDER BY <name>` name resolution when a result-column alias collides with a
 //! base table column of the same name. SQLite matches an `ORDER BY` identifier
 //! against the result-column aliases FIRST — so `SELECT b AS a FROM t ORDER BY a`
-//! sorts by the projected `b`, not the table's own column `a`. graphite's VDBE
-//! sort-key builder used to prefer the base column whenever the name matched one
-//! (`build_sort_keys` had a `!is_base_column` guard), disagreeing with both sqlite
-//! and graphite's own tree-walker. Verified byte-for-byte against sqlite3 3.50.4.
+//! sorts by the projected `b`, not the table's own column `a`. graphite once
+//! preferred the base column whenever the name matched one, disagreeing with
+//! sqlite. Verified byte-for-byte against the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 

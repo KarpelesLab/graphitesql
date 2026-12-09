@@ -349,7 +349,6 @@ fn results_match_sqlite() {
     }
     let (odb, vdb) = (tmpdb("oracle"), tmpdb("vm"));
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
     for ddl in SCHEMA {
         assert!(oracle_run(&odb, ddl).starts_with("ok"), "{ddl}");
         vm.execute(ddl).unwrap();

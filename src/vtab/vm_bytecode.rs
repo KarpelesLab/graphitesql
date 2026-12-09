@@ -3,7 +3,7 @@
 //! the VDBE program of a statement, and the tables and indexes it opens.
 //!
 //! `xFilter` prepares the statement on the connection
-//! (`Subqueries::vtab_prepare`, `sqlite3_prepare_v2`) without running it;
+//! (`FuncHost::vtab_prepare`, `sqlite3_prepare_v2`) without running it;
 //! the rows are `sqlite3VdbeNextOpcode`'s walk of the program and of its
 //! trigger sub-programs, rendered as `EXPLAIN` renders them
 //! (`sqlite3VdbeDisplayP4` / `sqlite3VdbeDisplayComment`).

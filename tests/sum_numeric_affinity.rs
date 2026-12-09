@@ -11,7 +11,7 @@
 //! promoted the whole sum to REAL (`sum('1', 10)` → `11.0` instead of `11`).
 //! The same rule governs the windowed form `sum(x) OVER (...)`.
 //!
-//! Verified against sqlite3 3.50.4, with the VDBE both on (default) and off.
+//! Verified against sqlite3.
 
 #![cfg(feature = "std")]
 
@@ -37,115 +37,97 @@ fn cell(c: &Connection, sql: &str) -> Result<Value, String> {
 
 #[test]
 fn sum_result_type_follows_numeric_affinity() {
-    for &vdbe in &[true, false] {
-        let c = Connection::open_memory().unwrap();
-        c.set_use_vdbe(vdbe);
+    let c = Connection::open_memory().unwrap();
 
-        // A pure-integer text keeps the sum exact (INTEGER).
-        assert_eq!(
-            cell(&c, "SELECT sum(a) FROM (SELECT '1' a UNION ALL SELECT 10)"),
-            Ok(Value::Integer(11)),
-            "vdbe={vdbe}"
-        );
-        // Surrounding whitespace and a leading sign are still a pure integer.
-        assert_eq!(
-            cell(
-                &c,
-                "SELECT sum(a) FROM (SELECT '  10  ' a UNION ALL SELECT 5)"
-            ),
-            Ok(Value::Integer(15)),
-            "vdbe={vdbe}"
-        );
-        assert_eq!(
-            cell(
-                &c,
-                "SELECT sum(a) FROM (SELECT '+5' a UNION ALL SELECT '-2')"
-            ),
-            Ok(Value::Integer(3)),
-            "vdbe={vdbe}"
-        );
-        // Real-syntax text (decimal point / exponent) forces REAL.
-        assert_eq!(
-            cell(
-                &c,
-                "SELECT sum(a) FROM (SELECT '1.0' a UNION ALL SELECT 10)"
-            ),
-            Ok(Value::Real(11.0)),
-            "vdbe={vdbe}"
-        );
-        assert_eq!(
-            cell(
-                &c,
-                "SELECT sum(a) FROM (SELECT '1e2' a UNION ALL SELECT 10)"
-            ),
-            Ok(Value::Real(110.0)),
-            "vdbe={vdbe}"
-        );
-        // Non-numeric text contributes 0 and forces REAL.
-        assert_eq!(
-            cell(
-                &c,
-                "SELECT sum(a) FROM (SELECT 'abc' a UNION ALL SELECT 10)"
-            ),
-            Ok(Value::Real(10.0)),
-            "vdbe={vdbe}"
-        );
-        // An integer string too large for i64 is REAL (it is not integer-typed).
-        assert!(
-            matches!(
-                cell(
-                    &c,
-                    "SELECT sum(a) FROM (SELECT '9999999999999999999' a UNION ALL SELECT 1)"
-                ),
-                Ok(Value::Real(_))
-            ),
-            "vdbe={vdbe}"
-        );
-        // A genuine REAL input forces REAL even when integral.
-        assert_eq!(
-            cell(&c, "SELECT sum(a) FROM (SELECT 1.0 a UNION ALL SELECT 2)"),
-            Ok(Value::Real(3.0)),
-            "vdbe={vdbe}"
-        );
-        // All-integer stays exact.
-        assert_eq!(
-            cell(&c, "SELECT sum(a) FROM (SELECT 1 a UNION ALL SELECT 2)"),
-            Ok(Value::Integer(3)),
-            "vdbe={vdbe}"
-        );
-        // Empty input is NULL.
-        assert_eq!(
-            cell(&c, "SELECT sum(a) FROM (SELECT 1 a WHERE 0)"),
-            Ok(Value::Null),
-            "vdbe={vdbe}"
-        );
-        // The windowed form obeys the same rule.
-        assert_eq!(
-            cell(
-                &c,
-                "SELECT typeof(sum(a) OVER ()) FROM (SELECT '1' a UNION ALL SELECT 10)"
-            ),
-            Ok(Value::Text("integer".into())),
-            "vdbe={vdbe}"
-        );
-        // An all-integer sum that overflows i64 is an error (plain and windowed).
-        assert_eq!(
-            cell(
-                &c,
-                "SELECT sum(a) FROM (SELECT 9223372036854775807 a UNION ALL SELECT 1)"
-            ),
-            Err("integer overflow".into()),
-            "vdbe={vdbe}"
-        );
-        assert_eq!(
-            cell(
-                &c,
-                "SELECT sum(a) OVER () FROM (SELECT 9223372036854775807 a UNION ALL SELECT 1)"
-            ),
-            Err("integer overflow".into()),
-            "vdbe={vdbe}"
-        );
-    }
+    // A pure-integer text keeps the sum exact (INTEGER).
+    assert_eq!(
+        cell(&c, "SELECT sum(a) FROM (SELECT '1' a UNION ALL SELECT 10)"),
+        Ok(Value::Integer(11))
+    );
+    // Surrounding whitespace and a leading sign are still a pure integer.
+    assert_eq!(
+        cell(
+            &c,
+            "SELECT sum(a) FROM (SELECT '  10  ' a UNION ALL SELECT 5)"
+        ),
+        Ok(Value::Integer(15))
+    );
+    assert_eq!(
+        cell(
+            &c,
+            "SELECT sum(a) FROM (SELECT '+5' a UNION ALL SELECT '-2')"
+        ),
+        Ok(Value::Integer(3))
+    );
+    // Real-syntax text (decimal point / exponent) forces REAL.
+    assert_eq!(
+        cell(
+            &c,
+            "SELECT sum(a) FROM (SELECT '1.0' a UNION ALL SELECT 10)"
+        ),
+        Ok(Value::Real(11.0))
+    );
+    assert_eq!(
+        cell(
+            &c,
+            "SELECT sum(a) FROM (SELECT '1e2' a UNION ALL SELECT 10)"
+        ),
+        Ok(Value::Real(110.0))
+    );
+    // Non-numeric text contributes 0 and forces REAL.
+    assert_eq!(
+        cell(
+            &c,
+            "SELECT sum(a) FROM (SELECT 'abc' a UNION ALL SELECT 10)"
+        ),
+        Ok(Value::Real(10.0))
+    );
+    // An integer string too large for i64 is REAL (it is not integer-typed).
+    assert!(matches!(
+        cell(
+            &c,
+            "SELECT sum(a) FROM (SELECT '9999999999999999999' a UNION ALL SELECT 1)"
+        ),
+        Ok(Value::Real(_))
+    ));
+    // A genuine REAL input forces REAL even when integral.
+    assert_eq!(
+        cell(&c, "SELECT sum(a) FROM (SELECT 1.0 a UNION ALL SELECT 2)"),
+        Ok(Value::Real(3.0))
+    );
+    // All-integer stays exact.
+    assert_eq!(
+        cell(&c, "SELECT sum(a) FROM (SELECT 1 a UNION ALL SELECT 2)"),
+        Ok(Value::Integer(3))
+    );
+    // Empty input is NULL.
+    assert_eq!(
+        cell(&c, "SELECT sum(a) FROM (SELECT 1 a WHERE 0)"),
+        Ok(Value::Null)
+    );
+    // The windowed form obeys the same rule.
+    assert_eq!(
+        cell(
+            &c,
+            "SELECT typeof(sum(a) OVER ()) FROM (SELECT '1' a UNION ALL SELECT 10)"
+        ),
+        Ok(Value::Text("integer".into()))
+    );
+    // An all-integer sum that overflows i64 is an error (plain and windowed).
+    assert_eq!(
+        cell(
+            &c,
+            "SELECT sum(a) FROM (SELECT 9223372036854775807 a UNION ALL SELECT 1)"
+        ),
+        Err("integer overflow".into())
+    );
+    assert_eq!(
+        cell(
+            &c,
+            "SELECT sum(a) OVER () FROM (SELECT 9223372036854775807 a UNION ALL SELECT 1)"
+        ),
+        Err("integer overflow".into())
+    );
 }
 
 #[test]

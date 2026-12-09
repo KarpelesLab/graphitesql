@@ -1,21 +1,10 @@
 //! A derived table (`FROM (SELECT … UNION/UNION ALL/INTERSECT/EXCEPT SELECT …)
-//! alias`) whose body is a compound now runs on the VDBE when **every arm yields the
-//! same `(affinity, collation)` for each column**. The body materializes through
-//! `run_select` (the same rows the tree-walker produces); the new part is that
-//! `subquery_column_origins` resolves the result column's origin to the arms' shared
-//! one — so an affinity-sensitive outer `WHERE` / `ORDER BY` over a derived column
-//! coerces exactly as SQLite does. (Two `INTEGER` arms keep INTEGER affinity, so
-//! `v = '2'` matches the integer 2 — previously the conservative BLOB default made
-//! the tree-walker drop the row, a real divergence this also fixes.)
-//!
-//! Deferred to the tree-walker (asserted separately), never run wrong:
-//!   * arms whose per-column affinity / collation *disagree* (`INTEGER` UNION `TEXT`)
-//!     — SQLite uses no affinity there, which the conservative default already
-//!     matches, so the VDBE declines rather than guess a combine rule.
-//!   * a FROM-less arm (`… UNION SELECT 99`) or a nested compound arm.
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE handled
-//! the compound derived source. Checked against the tree-walker and sqlite3 3.50.4.
+//! alias`) whose body is a compound. When every arm yields the same
+//! `(affinity, collation)` for a column, the derived column inherits it, so an
+//! affinity-sensitive outer `WHERE` / `ORDER BY` coerces exactly as SQLite does
+//! (two `INTEGER` arms keep INTEGER affinity, so `v = '2'` matches the integer
+//! 2). Arms whose affinity disagrees (`INTEGER` UNION `TEXT`) and FROM-less
+//! arms are covered too. Checked against sqlite3.
 
 #![cfg(feature = "std")]
 
@@ -53,6 +42,11 @@ const QUERIES: &[&str] = &[
     // Three INTEGER arms.
     "SELECT v FROM (SELECT g AS v FROM t UNION SELECT m FROM u UNION SELECT n FROM t) x \
      ORDER BY 1",
+    // Arms whose per-column affinity disagrees (INTEGER vs TEXT).
+    "SELECT v FROM (SELECT g AS v FROM t UNION ALL SELECT a FROM t) x WHERE v = '2'",
+    "SELECT v FROM (SELECT a AS v FROM t UNION ALL SELECT g FROM t) x ORDER BY 1",
+    // A FROM-less arm.
+    "SELECT v FROM (SELECT g AS v FROM t UNION SELECT 99) x ORDER BY 1",
 ];
 
 fn conn() -> Connection {
@@ -71,19 +65,8 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
-    }
-}
-
-#[test]
-fn derived_compound_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the VDBE scanned the body.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
     }
 }
 
@@ -95,8 +78,8 @@ fn derived_compound_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -115,29 +98,13 @@ fn derived_compound_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }
 
-#[test]
-fn mixed_affinity_and_fromless_arms_defer() {
-    let c = conn();
-    // Arms whose per-column affinity disagrees (INTEGER vs TEXT), a FROM-less arm,
-    // and a nested compound arm each defer to the tree-walker, which still runs them
-    // (and already matches SQLite, since it uses no affinity for mixed arms).
-    for q in [
-        "SELECT v FROM (SELECT g AS v FROM t UNION ALL SELECT a FROM t) x WHERE v = '2'",
-        "SELECT v FROM (SELECT a AS v FROM t UNION ALL SELECT g FROM t) x ORDER BY 1",
-        "SELECT v FROM (SELECT g AS v FROM t UNION SELECT 99) x ORDER BY 1",
-    ] {
-        assert!(c.query_vdbe(q).is_err(), "expected VDBE fallback for {q}");
-        assert!(c.query(q).is_ok(), "tree-walker should run {q}");
-    }
-}
-
-// The same-affinity compound body now coerces an outer text predicate exactly as
-// SQLite does — a regression guard for the affinity propagation through arms (before
-// the fix the tree-walker used the BLOB default and returned no rows).
+// The same-affinity compound body coerces an outer text predicate exactly as
+// SQLite does — a regression guard for the affinity propagation through arms (a
+// conservative BLOB default would return no rows).
 #[test]
 fn same_affinity_compound_coerces_outer_predicate() {
     let c = conn();
@@ -148,6 +115,4 @@ fn same_affinity_compound_coerces_outer_predicate() {
         vec![vec![Value::Integer(2)]],
         "compound INTEGER affinity must coerce the text '2' to match"
     );
-    // And it runs on the VDBE identically.
-    assert_eq!(c.query_vdbe(q).unwrap().rows, rows);
 }

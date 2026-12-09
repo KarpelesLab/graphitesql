@@ -86,9 +86,6 @@ impl Connection {
 
     /// Deliver `ev` to every connected virtual table.
     pub(super) fn vm_vtab_txn(&mut self, ev: VtabTxn) -> Result<()> {
-        if !self.use_vm() {
-            return Ok(());
-        }
         let (tabs, names) = self.vm_vtabs();
         if tabs.is_empty() {
             return Ok(());

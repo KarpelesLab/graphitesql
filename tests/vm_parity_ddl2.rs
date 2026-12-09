@@ -149,14 +149,11 @@ fn graphite_rows(conn: &Connection, sql: &str) -> String {
 }
 
 /// Every query of `queries` returns the oracle's rows on the VM (which
-/// must compile it) and on the legacy engine.
+/// must compile it).
 fn query_parity(tag: &str, schema: &[&str], queries: &[&str]) {
     let db = tmpdb(tag);
     create_schema(&db, schema);
     let vm = Connection::open(db.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
-    let legacy = Connection::open(db.to_str().unwrap()).unwrap();
-    legacy.set_use_vm(false);
     let mut failures = Vec::new();
     for sql in queries {
         if !vm.vm_compiles(sql) {
@@ -168,14 +165,8 @@ fn query_parity(tag: &str, schema: &[&str], queries: &[&str]) {
         if got != want {
             failures.push(format!("--- {sql}\nsqlite3:\n{want}\nvm:\n{got}"));
         }
-        // The legacy engine is informational: the VM supersedes it.
-        let leg = graphite_rows(&legacy, sql);
-        if leg != want {
-            eprintln!("--- {sql} (legacy differs)\nsqlite3:\n{want}\nlegacy:\n{leg}");
-        }
     }
     drop(vm);
-    drop(legacy);
     let _ = std::fs::remove_file(&db);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -402,19 +393,17 @@ fn dump(db: &Path) -> String {
 }
 
 /// Run each script on the oracle and on a VM connection (every statement
-/// not in `legacy_ok` must compile on the VM); the errors, catalog and
-/// contents must match and the VM's file must pass the oracle's
-/// `PRAGMA integrity_check`.
-fn script_parity(tag: &str, scripts: &[&[&str]], legacy_ok: &[&str]) {
+/// must compile on the VM); the errors, catalog and contents must match and
+/// the VM's file must pass the oracle's `PRAGMA integrity_check`.
+fn script_parity(tag: &str, scripts: &[&[&str]]) {
     let mut failures = Vec::new();
     for (n, script) in scripts.iter().enumerate() {
         let (odb, vdb) = (tmpdb(&format!("{tag}-o{n}")), tmpdb(&format!("{tag}-v{n}")));
         let want_errs = oracle_script(&odb, script);
         let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-        vm.set_use_vm(true);
         let mut vm_errs = Vec::new();
         for sql in script.iter() {
-            if !vm.vm_compiles(sql) && !legacy_ok.contains(sql) {
+            if !vm.vm_compiles(sql) {
                 failures.push(format!(
                     "--- {tag} script {n}: {sql}\nVM does not compile it"
                 ));
@@ -499,20 +488,7 @@ fn drop_autovacuum_matches_sqlite() {
         ),
     ];
     let scripts: Vec<&[&str]> = scripts.iter().map(Vec::as_slice).collect();
-    script_parity(
-        "autovac",
-        &scripts,
-        &[
-            "pragma auto_vacuum = full",
-            "pragma auto_vacuum = incremental",
-            "insert into a values(1, 'one'), (2, 'two'), (3, hex(zeroblob(3000)))",
-            "insert into b values(1, 2), (3, 4)",
-            "insert into c values(5), (6)",
-            "insert into c values(7)",
-            "insert into d values(1)",
-            "create table b(p, q unique)",
-        ],
-    );
+    script_parity("autovac", &scripts);
 }
 
 /// Tables and indexes of every shape `analyzeOneTable` distinguishes.
@@ -580,8 +556,7 @@ fn analyze_matches_sqlite() {
         mk(&["analyze", "delete from t1", "analyze main"]),
         mk(&["pragma analysis_limit = 2", "analyze"]),
         mk(&[
-            // (The legacy INSERT … SELECT stores `a + b` of an expression
-            // index as a REAL; keep the scan-limit test clear of it.)
+            // (Keep the scan-limit test clear of the expression index.)
             "drop index t1e",
             "insert into t1 select a + 10, b, c + 100 from t1",
             "insert into t1 select a, b + 5, c + 1000 from t1",
@@ -590,14 +565,5 @@ fn analyze_matches_sqlite() {
         ]),
     ];
     let scripts: Vec<&[&str]> = scripts.iter().map(Vec::as_slice).collect();
-    let mut legacy: Vec<&str> = ANALYZE_SCHEMA.to_vec();
-    legacy.extend_from_slice(&[
-        "insert into t4 values(3)",
-        "delete from t1",
-        "pragma analysis_limit = 2",
-        "pragma analysis_limit = 3",
-        "insert into t1 select a + 10, b, c + 100 from t1",
-        "insert into t1 select a, b + 5, c + 1000 from t1",
-    ]);
-    script_parity("analyze", &scripts, &legacy);
+    script_parity("analyze", &scripts);
 }

@@ -1,10 +1,7 @@
-//! Error routing between the VM and the legacy engine: a real SQL error the
-//! VM code generator raises is SQLite's answer and is returned, instead of the
-//! statement being retried on the legacy engine (which accepted some of these:
-//! `nullif('a' COLLATE bogus, 'b')` returned 'a'). Only `Unsupported` (an
-//! unported branch) — and errors whose VM wording/offset is not complete yet
-//! (name resolution, objects the VM catalogue does not model) — fall back.
-//! Every case is checked against the sqlite3 CLI with the VM forced on.
+//! SQL errors raised by the VM code generator surface exactly like SQLite's
+//! (e.g. `nullif('a' COLLATE bogus, 'b')` is an error, not 'a'), as do
+//! name-resolution errors and queries over the schema table. Every case is
+//! checked against the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
@@ -31,7 +28,6 @@ fn sqlite3(sql: &str) -> Option<Result<String, String>> {
 
 fn ours(sql: &str) -> Result<String, String> {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vm(true);
     let stmts: Vec<&str> = sql
         .split(';')
         .map(str::trim)
@@ -65,12 +61,12 @@ fn ours(sql: &str) -> Result<String, String> {
 #[test]
 fn vm_errors_surface_like_sqlite() {
     for sql in [
-        // The VM's error is SQLite's (the legacy engine returned 'a').
+        // An unknown collation is an error, as in SQLite.
         "SELECT nullif('a' COLLATE bogus, 'b')",
         "SELECT 'a' = 'b' COLLATE bogus",
         // ... and a list item's COLLATE is never consumed.
         "SELECT 'a' IN ('a' COLLATE bogus)",
-        // Objects the VM catalogue does not model fall back.
+        // The schema table under both of its names.
         "SELECT count(*) FROM sqlite_schema",
         "CREATE TABLE t(a); SELECT name FROM sqlite_master",
         // Name-resolution errors keep SQLite's exact wording.

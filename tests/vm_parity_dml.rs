@@ -3,12 +3,11 @@
 //!
 //! * `explain_matches_sqlite`: `EXPLAIN` of every corpus statement must be
 //!   byte-identical to the `sqlite3` 3.55.0 oracle's listing.
-//! * `results_match_sqlite_and_legacy`: a DML script runs on the oracle, on
-//!   graphite with the VM forced on, and on graphite's legacy engine; after
-//!   every statement the outcome, `changes()`, and every table's content must
-//!   agree, and the VM-written file must pass the oracle's
-//!   `PRAGMA integrity_check`. Every script statement must compile on the VM
-//!   (unless listed in `LEGACY_OK`).
+//! * `results_match_sqlite`: a DML script runs on the oracle and on
+//!   graphite; after every statement the outcome, `changes()`, and every
+//!   table's content must agree, and the graphite-written file must pass the
+//!   oracle's `PRAGMA integrity_check`. Every script statement must compile
+//!   on the VM.
 
 #![cfg(feature = "std")]
 
@@ -128,19 +127,6 @@ const CORPUS: &[&str] = &[
     "update pi set d = a + b",
 ];
 
-/// Corpus/script statements allowed not to compile on the VM yet (when they
-/// do compile they must still match). Partial and expression indexes: the
-/// codegen side (delete.c / update.c) is ported, but the VM schema
-/// (`create_index_from_ast`) does not model these indexes until the planner
-/// ports `whereUsablePartialIndex` and indexed-expression matching.
-const NOT_YET: &[&str] = &[
-    "delete from pi where a = 1",
-    "delete from pi where c > 5",
-    "update pi set d = 3 where a = 1",
-    "update pi set d = a + b",
-    "update pi set d = 30 where a = 1",
-];
-
 fn tmpdb(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!("graphite-vm-dml-{}-{tag}.db", std::process::id()));
@@ -217,9 +203,6 @@ fn explain_matches_sqlite() {
     for sql in CORPUS {
         let want = oracle_explain(&db, sql);
         let got = graphite_explain(&db, sql);
-        if NOT_YET.contains(sql) && got == "(does not compile on the VM)" {
-            continue;
-        }
         if want != got {
             failures.push(format!(
                 "--- {sql}\n=== sqlite3:\n{want}\n=== graphite:\n{got}\n"
@@ -340,9 +323,8 @@ const SCRIPT: &[&str] = &[
     "delete from t",
     "delete from pi",
     "insert into t values(null, 1, 'again')",
-    // The scan order decides which conflicting rows win. The legacy engine
-    // walks rowid order (wrong); SQLite walks index vv here (one-pass), so
-    // row 2 (v=10) moves w 2 -> 3 before row 1 (v=20) moves w 1 -> 2.
+    // The scan order decides which conflicting rows win. SQLite walks index
+    // vv here (one-pass), not rowid order, so row 2 (v=10) moves w 2 -> 3 before row 1 (v=20) moves w 1 -> 2.
     "delete from v",
     "insert into v values(1, 20, 1, 'a')",
     "insert into v values(2, 10, 2, 'b')",
@@ -365,21 +347,6 @@ const SCRIPT: &[&str] = &[
     "update t as x set c = x.b where x.a > 0",
     "update t not indexed set c = 'ni' where b = 2",
     "delete from t as x where x.b = 2",
-];
-
-/// Script statements the VM declines today (they run on legacy).
-const LEGACY_OK: &[&str] = &[
-    // The planner does not port NOT INDEXED yet.
-    "update t not indexed set c = 'ni' where b = 2",
-];
-
-/// Script statements where the legacy engine diverges from the oracle (a
-/// legacy bug the VM does not share). From the first one on, the legacy
-/// database is no longer compared.
-const LEGACY_DIVERGES: &[&str] = &[
-    // legacy walks rowid order instead of the vv index.
-    "update or ignore v set w = w + 1 where v < 59",
-    // legacy: "no such column: rowid" on a rowid assignment.
 ];
 
 /// `.mode quote` rendering of a value.
@@ -474,59 +441,39 @@ fn oracle_dump(db: &Path) -> String {
 }
 
 #[test]
-fn results_match_sqlite_and_legacy() {
+fn results_match_sqlite() {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 CLI not found; skipping");
         return;
     }
-    let (odb, vdb, ldb) = (tmpdb("oracle"), tmpdb("vm"), tmpdb("legacy"));
+    let (odb, vdb) = (tmpdb("oracle"), tmpdb("vm"));
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    let mut legacy = Connection::create(ldb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
-    legacy.set_use_vm(false);
     for ddl in SCHEMA {
         assert!(oracle_run(&odb, ddl).starts_with("ok"), "{ddl}");
         vm.execute(ddl).unwrap();
-        legacy.execute(ddl).unwrap();
     }
     let mut failures = Vec::new();
     let mut on_vm = 0;
     let mut checked = 0;
-    let mut legacy_live = true;
     for sql in SCRIPT {
-        if LEGACY_DIVERGES.contains(sql) {
-            legacy_live = false;
-        }
         let fixture = sql.starts_with("insert");
         if !fixture {
             checked += 1;
             if vm.vm_compiles(sql) {
                 on_vm += 1;
-            } else if !LEGACY_OK.contains(sql) && !NOT_YET.contains(sql) {
-                failures.push(format!("--- {sql}\nVM does not compile it"));
+            } else {
+                failures.push(format!(
+                    "--- {sql}\nVM does not compile it: {:?}",
+                    vm.vm_compile_error(sql)
+                ));
             }
         }
         let want = oracle_run(&odb, sql);
         let (got_vm, err_vm) = graphite_run(&mut vm, sql);
-        let (got_legacy, err_legacy) = graphite_run(&mut legacy, sql);
         if want != got_vm {
             failures.push(format!(
                 "--- {sql}\nsqlite3: {want}\nvm:      {got_vm} {err_vm:?}"
             ));
-        }
-        if legacy_live
-            && (got_vm != got_legacy
-                || err_vm.as_ref().map(|e| e.0) != err_legacy.as_ref().map(|e| e.0))
-        {
-            failures.push(format!(
-                "--- {sql}\nlegacy: {got_legacy} {err_legacy:?}\nvm:     {got_vm} {err_vm:?}"
-            ));
-        }
-        if let (Some(a), Some(b)) = (&err_vm, &err_legacy)
-            && legacy_live
-            && a.1 != b.1
-        {
-            failures.push(format!("--- {sql}\nerror text: legacy {b:?} vm {a:?}"));
         }
         let ic = oracle_rows(&vdb, "pragma integrity_check");
         if ic != "'ok'" {
@@ -535,15 +482,9 @@ fn results_match_sqlite_and_legacy() {
             ));
             break;
         }
-        let (dv, dl, dor) = (
-            graphite_dump(&vm),
-            graphite_dump(&legacy),
-            oracle_dump(&odb),
-        );
-        if dv != dor || (legacy_live && dv != dl) {
-            failures.push(format!(
-                "--- after {sql}\nsqlite3:\n{dor}\nvm:\n{dv}\nlegacy:\n{dl}"
-            ));
+        let (dv, dor) = (graphite_dump(&vm), oracle_dump(&odb));
+        if dv != dor {
+            failures.push(format!("--- after {sql}\nsqlite3:\n{dor}\nvm:\n{dv}"));
             // Later dumps would repeat the same divergence.
             break;
         }
@@ -553,7 +494,7 @@ fn results_match_sqlite_and_legacy() {
     if ic != "'ok'" {
         failures.push(format!("integrity_check of the VM database: {ic}"));
     }
-    for p in [&odb, &vdb, &ldb] {
+    for p in [&odb, &vdb] {
         let _ = std::fs::remove_file(p);
     }
     assert!(

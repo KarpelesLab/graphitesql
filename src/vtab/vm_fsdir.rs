@@ -180,7 +180,7 @@ fn arg_text(m: &Mem) -> Option<String> {
         crate::value::Value::Null => return None,
         crate::value::Value::Text(t) => t.as_bytes().to_vec(),
         crate::value::Value::Blob(b) => b.to_vec(),
-        v => crate::exec::eval::to_text(&v).into_bytes(),
+        v => crate::func::ops::to_text(&v).into_bytes(),
     };
     let n = z.iter().position(|&c| c == 0).unwrap_or(z.len());
     Some(String::from_utf8_lossy(&z[..n]).into_owned())

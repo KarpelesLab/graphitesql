@@ -1,11 +1,8 @@
-//! B1b on the VDBE: a two-table inner join that the cost model reorders to drive
-//! from the *second* table (seeking `from.first` by its cheaper rowid) now runs on
-//! the VDBE instead of falling back. The VDBE models the swap by nesting the second
-//! cursor outermost (`[1, 0]`), which — because a rowid join matches ≤1 inner row —
-//! reproduces the tree-walker's driven, unordered row order exactly. When the driver
-//! would instead be walked via a *reordering* covering index (which the VDBE's
-//! materialized rowset scan does not reproduce), the query still defers to the
-//! tree-walker. Verified VDBE == tree-walker == `sqlite3`.
+//! B1b: a two-table inner join that the cost model reorders to drive from the
+//! *second* table (seeking `from.first` by its cheaper rowid, or a unique index),
+//! N-table reorders over ≤1-match inners, order-independent and order-sensitive
+//! aggregates over a swapped join, and a driver walked via a *reordering*
+//! covering index. Every query's rows (and row order) must equal `sqlite3`'s.
 
 #![cfg(feature = "std")]
 
@@ -34,6 +31,16 @@ fn render(rows: &[Vec<Value>]) -> String {
         .join("\n")
 }
 
+/// graphite's rows for `q` equal sqlite's, order included.
+fn check(c: &Connection, setup: &str, q: &str) {
+    let got = render(
+        &c.query(q)
+            .unwrap_or_else(|e| panic!("`{q}` failed: {e}"))
+            .rows,
+    );
+    assert_eq!(got, sqlite(setup, q), "graphite vs sqlite for `{q}`");
+}
+
 fn sqlite(setup: &str, q: &str) -> String {
     let out = Command::new("sqlite3")
         .arg(":memory:")
@@ -43,16 +50,15 @@ fn sqlite(setup: &str, q: &str) -> String {
     String::from_utf8_lossy(&out.stdout).trim_end().to_string()
 }
 
-/// A plain-scanned driver: the swap runs on the VDBE and matches everywhere.
+/// A plain-scanned driver: the swapped join matches sqlite.
 #[test]
-fn rowid_swap_runs_on_vdbe_and_matches() {
+fn rowid_swap_matches_sqlite() {
     if !sqlite3_available() {
         return;
     }
     // `t` is the rowid table (its PK `a` is the join key → the swap drives from `u`,
-    // seeking `t` by rowid). `u` has no index, so it is scanned in rowid order —
-    // exactly the materialized rowset order the VDBE walks. `u.k=2` repeats to
-    // exercise the multi-driver-row case.
+    // seeking `t` by rowid). `u` has no index, so it is scanned in rowid order.
+    // `u.k=2` repeats to exercise the multi-driver-row case.
     const S: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY, x); \
                      INSERT INTO t VALUES(1,'t1'),(2,'t2'),(3,'t3'); \
                      CREATE TABLE u(k, v); \
@@ -73,26 +79,14 @@ fn rowid_swap_runs_on_vdbe_and_matches() {
         // The comma form (equality promoted to an ON) swaps too.
         "SELECT t.x, u.v FROM t, u WHERE t.a=u.k",
     ] {
-        // Runs on the VDBE (no fallback).
-        let v = c
-            .query_vdbe(q)
-            .unwrap_or_else(|e| panic!("`{q}` must run on the VDBE: {e}"));
-        let vs = render(&v.rows);
-        // Equals the tree-walker.
-        c.set_use_vdbe(false);
-        let tw = render(&c.query(q).unwrap().rows);
-        c.set_use_vdbe(true);
-        assert_eq!(vs, tw, "VDBE vs tree-walker for `{q}`");
-        // Equals sqlite.
-        assert_eq!(vs, sqlite(S, q), "VDBE vs sqlite for `{q}`");
+        check(&c, S, q);
     }
 }
 
-/// A single-column UNIQUE secondary index on the inner also matches ≤1 row, so the
-/// index-inner swap runs on the VDBE too; a non-unique index can multi-match and
-/// still defers.
+/// A single-column UNIQUE secondary index on the inner matches ≤1 row; a
+/// non-unique index can multi-match (in index-key order). Both match sqlite.
 #[test]
-fn unique_index_inner_swap_runs_but_nonunique_defers() {
+fn unique_and_nonunique_index_inner_swap_match_sqlite() {
     if !sqlite3_available() {
         return;
     }
@@ -113,19 +107,10 @@ fn unique_index_inner_swap_runs_but_nonunique_defers() {
         "SELECT DISTINCT f.x FROM f JOIN s ON f.a=s.k",
         "SELECT f.x, s.v FROM f JOIN s ON f.a=s.k WHERE s.v>'p'",
     ] {
-        let v = c
-            .query_vdbe(q)
-            .unwrap_or_else(|e| panic!("`{q}` must run on the VDBE: {e}"));
-        let vs = render(&v.rows);
-        c.set_use_vdbe(false);
-        let tw = render(&c.query(q).unwrap().rows);
-        c.set_use_vdbe(true);
-        assert_eq!(vs, tw, "VDBE vs tree-walker for `{q}`");
-        assert_eq!(vs, sqlite(SU, q), "VDBE vs sqlite for `{q}`");
+        check(&c, SU, q);
     }
 
-    // A NON-unique index on the inner can match several rows (in index-key order),
-    // which the VDBE's scan+filter would not reproduce — it must defer.
+    // A NON-unique index on the inner can match several rows (in index-key order).
     const SN: &str = "CREATE TABLE f(a, x); CREATE INDEX fa ON f(a); \
                       INSERT INTO f VALUES(1,'f1a'),(1,'f1b'),(2,'f2'); \
                       CREATE TABLE s(k, v); INSERT INTO s VALUES(2,'q'),(1,'p');";
@@ -136,20 +121,14 @@ fn unique_index_inner_swap_runs_but_nonunique_defers() {
             c2.execute(s).unwrap();
         }
     }
-    let q = "SELECT f.x, s.v FROM f JOIN s ON f.a=s.k";
-    assert!(
-        c2.query_vdbe(q).is_err(),
-        "a non-unique index-inner swap must defer to the tree-walker"
-    );
-    assert_eq!(render(&c2.query(q).unwrap().rows), sqlite(SN, q));
+    check(&c2, SN, "SELECT f.x, s.v FROM f JOIN s ON f.a=s.k");
 }
 
 /// A *bare order-independent* aggregate (count/sum/min/max/avg/total) is invariant
-/// to the join drive order, so a swap — and even an N-table reorder — needs no
-/// modelling: the VDBE's identity-order fold is correct. An order-sensitive
-/// aggregate (`group_concat`) still defers.
+/// to the join drive order; an order-sensitive aggregate (`group_concat`) must
+/// fold in sqlite's drive order.
 #[test]
-fn bare_order_independent_aggregate_over_swap_runs_on_vdbe() {
+fn aggregates_over_swap_match_sqlite() {
     if !sqlite3_available() {
         return;
     }
@@ -172,37 +151,22 @@ fn bare_order_independent_aggregate_over_swap_runs_on_vdbe() {
         // Order-independent aggregate over a three-table join (N-table reorder).
         "SELECT count(*) FROM t JOIN u ON t.a=u.k JOIN w ON t.a=w.m",
     ] {
-        let v = c
-            .query_vdbe(q)
-            .unwrap_or_else(|e| panic!("`{q}` must run on the VDBE: {e}"));
-        let vs = render(&v.rows);
-        c.set_use_vdbe(false);
-        let tw = render(&c.query(q).unwrap().rows);
-        c.set_use_vdbe(true);
-        assert_eq!(vs, tw, "VDBE vs tree-walker for `{q}`");
-        assert_eq!(vs, sqlite(S, q), "VDBE vs sqlite for `{q}`");
+        check(&c, S, q);
     }
-    // An order-sensitive aggregate over the swap-join still defers (its fold order
-    // would differ) — but the fallback returns sqlite's value.
-    let gc = "SELECT group_concat(u.v) FROM t JOIN u ON t.a=u.k";
-    assert!(
-        c.query_vdbe(gc).is_err(),
-        "group_concat over a swap-join must defer"
-    );
-    assert_eq!(render(&c.query(gc).unwrap().rows), sqlite(S, gc));
+    // An order-sensitive aggregate over the swap-join.
+    check(&c, S, "SELECT group_concat(u.v) FROM t JOIN u ON t.a=u.k");
 }
 
-/// An N-table (three-plus) cost-based reorder of a *plain projection* runs on the
-/// VDBE when every inner is a ≤1-match seek (rowid / single-column unique) so the
-/// row order is fixed by the driver; a non-unique inner still defers.
+/// An N-table (three-plus) cost-based reorder of a *plain projection*, with every
+/// inner a ≤1-match seek (rowid / single-column unique), and with a non-unique
+/// inner. Rows and order match sqlite.
 #[test]
-fn ntable_plain_projection_reorder_runs_when_all_inners_single_match() {
+fn ntable_plain_projection_reorder_matches_sqlite() {
     if !sqlite3_available() {
         return;
     }
     // `big` is the fact table; `dim1`/`dim2` are rowid dimensions seeked by rowid —
-    // every inner matches ≤1 row, so the reorder (drive the smaller table) is
-    // order-safe on the VDBE.
+    // every inner matches ≤1 row.
     const S: &str = "CREATE TABLE big(id INTEGER PRIMARY KEY, d1, d2, val); \
                      INSERT INTO big VALUES(1,2,3,'a'),(2,1,2,'b'),(3,3,1,'c'),(4,2,3,'d'); \
                      CREATE TABLE dim1(k INTEGER PRIMARY KEY, n1); \
@@ -223,19 +187,10 @@ fn ntable_plain_projection_reorder_runs_when_all_inners_single_match() {
         "SELECT big.val FROM big JOIN dim1 ON big.d1=dim1.k JOIN dim2 ON big.d2=dim2.m \
          WHERE dim1.n1>'X'",
     ] {
-        let v = c
-            .query_vdbe(q)
-            .unwrap_or_else(|e| panic!("`{q}` must run on the VDBE: {e}"));
-        let vs = render(&v.rows);
-        c.set_use_vdbe(false);
-        let tw = render(&c.query(q).unwrap().rows);
-        c.set_use_vdbe(true);
-        assert_eq!(vs, tw, "VDBE vs tree-walker for `{q}`");
-        assert_eq!(vs, sqlite(S, q), "VDBE vs sqlite for `{q}`");
+        check(&c, S, q);
     }
 
-    // A non-unique inner (`dim1.k` non-unique index) can multi-match, so a
-    // plain-projection reorder over it defers — but the fallback is still correct.
+    // A non-unique inner (`dim1.k` non-unique index) can multi-match.
     const SN: &str = "CREATE TABLE big(id INTEGER PRIMARY KEY, d1, d2, val); \
                       INSERT INTO big VALUES(1,1,3,'a'),(2,1,2,'b'); \
                       CREATE TABLE dim1(k, n1); CREATE INDEX d1k ON dim1(k); \
@@ -249,19 +204,17 @@ fn ntable_plain_projection_reorder_runs_when_all_inners_single_match() {
             c2.execute(s).unwrap();
         }
     }
-    let q =
-        "SELECT big.val, dim1.n1 FROM big JOIN dim1 ON big.d1=dim1.k JOIN dim2 ON big.d2=dim2.m";
-    // Whichever way the cost model reorders, if it drives a non-declaration order
-    // over the non-unique inner it must defer; either way the result is correct.
-    let _ = c2.query_vdbe(q); // may run or defer depending on the chosen order
-    assert_eq!(render(&c2.query(q).unwrap().rows), sqlite(SN, q));
+    check(
+        &c2,
+        SN,
+        "SELECT big.val, dim1.n1 FROM big JOIN dim1 ON big.d1=dim1.k JOIN dim2 ON big.d2=dim2.m",
+    );
 }
 
-/// A driver walked via a reordering covering index: the VDBE cannot reproduce the
-/// index-key scan order from its rowid-order rowset, so the query defers to the
-/// tree-walker — but `query` (which falls back) still returns the correct rows.
+/// A driver walked via a reordering covering index: the rows come out in the
+/// index-key scan order, exactly like sqlite.
 #[test]
-fn rowid_swap_with_reordering_driver_defers_but_is_correct() {
+fn rowid_swap_with_reordering_driver_matches_sqlite() {
     if !sqlite3_available() {
         return;
     }
@@ -278,13 +231,7 @@ fn rowid_swap_with_reordering_driver_defers_but_is_correct() {
         }
     }
     let q = "SELECT DISTINCT u.y FROM u JOIN v ON u.x=v.p";
-    // The VDBE declines this shape (the reordering driver is not modelled).
-    assert!(
-        c.query_vdbe(q).is_err(),
-        "reordering-driver swap must defer to the tree-walker"
-    );
-    // The fallback path still returns sqlite's rows/order.
+    check(&c, S, q);
     let got = render(&c.query(q).unwrap().rows);
-    assert_eq!(got, sqlite(S, q), "fallback rows for `{q}`");
     assert_eq!(got, "10\n20\n30");
 }

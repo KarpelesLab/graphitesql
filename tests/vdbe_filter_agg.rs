@@ -1,10 +1,8 @@
-//! Track B: aggregate `FILTER (WHERE …)` runs on the VDBE — on the bare
-//! single-table path, over `GROUP BY`, and over a two-table join, and composing
-//! with `DISTINCT`. The filter predicate is evaluated per row and gates whether
-//! that row folds into the aggregate (for `count(*)` it gates the count bump);
-//! each aggregate's filter is independent. `query_vdbe` errors on any fallback,
-//! so these passing proves the VDBE compiled them; results match the tree-walker
-//! and sqlite 3.50.4.
+//! Aggregate `FILTER (WHERE …)` — on the bare single-table path, over
+//! `GROUP BY`, and over a two-table join, and composing with `DISTINCT`. The
+//! filter predicate is evaluated per row and gates whether that row folds into
+//! the aggregate (for `count(*)` it gates the count bump); each aggregate's
+//! filter is independent. Results are checked against the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
@@ -16,7 +14,7 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
@@ -59,17 +57,6 @@ fn conn() -> Connection {
 }
 
 #[test]
-fn filter_aggregates_run_on_vdbe_and_match_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // query_vdbe errors on any fallback, so success proves the VDBE handled it.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
 fn filter_aggregates_match_sqlite3() {
     if Command::new("sqlite3").arg("--version").output().is_err() {
         eprintln!("sqlite3 not found; skipping");
@@ -77,8 +64,8 @@ fn filter_aggregates_match_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -97,7 +84,7 @@ fn filter_aggregates_match_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, expected, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, expected, "graphite vs sqlite3 diverged on {q}");
     }
 }
 
@@ -132,16 +119,6 @@ fn gconn() -> Connection {
 }
 
 #[test]
-fn filter_aggregates_over_group_by_run_on_vdbe() {
-    let c = gconn();
-    for q in GROUPED {
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
 fn filter_aggregates_over_group_by_match_sqlite3() {
     if Command::new("sqlite3").arg("--version").output().is_err() {
         eprintln!("sqlite3 not found; skipping");
@@ -149,8 +126,8 @@ fn filter_aggregates_over_group_by_match_sqlite3() {
     }
     let c = gconn();
     for q in GROUPED {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -169,14 +146,14 @@ fn filter_aggregates_over_group_by_match_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, expected, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, expected, "graphite vs sqlite3 diverged on {q}");
     }
 }
 
-/// FILTER aggregates over a two-table join run on the VDBE join aggregate path,
-/// composing with DISTINCT. Spot-checked against the hand-computed values.
+/// FILTER aggregates over a two-table join, composing with DISTINCT.
+/// Spot-checked against the hand-computed (sqlite3-verified) values.
 #[test]
-fn filter_aggregate_over_join_runs_on_vdbe() {
+fn filter_aggregate_over_join() {
     let mut c = Connection::open_memory().unwrap();
     c.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, k INT, v INT)")
         .unwrap();
@@ -190,9 +167,7 @@ fn filter_aggregate_over_join_runs_on_vdbe() {
              sum(b.w) FILTER (WHERE a.v = 10), \
              count(DISTINCT b.w) FILTER (WHERE b.w >= 200) \
              FROM a JOIN b ON a.k = b.k";
-    let got = c.query_vdbe(q).unwrap().rows;
-    let want = c.query(q).unwrap().rows;
-    assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
+    let got = c.query(q).unwrap().rows;
     // 6 joined rows; w>150 → 4 rows; rows with a.v=10 carry w∈{100,200} → 300;
     // distinct w≥200 over {200,200,300,300} → {200,300} = 2.
     assert_eq!(

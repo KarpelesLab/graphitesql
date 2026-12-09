@@ -195,8 +195,7 @@ impl VTabStore for ShadowStore<'_, '_, '_> {
     }
 }
 
-/// A store for a module without a backing table: every access fails, as
-/// the legacy engine's store does when `<table>_data` does not exist.
+/// A store for a module without a backing table: every access fails.
 struct NoStore(String);
 
 impl VTabStore for NoStore {

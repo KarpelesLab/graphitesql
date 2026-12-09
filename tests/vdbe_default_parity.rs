@@ -1,7 +1,6 @@
-//! Track B / B7b regression coverage: with the VDBE now the **default** `SELECT`
-//! engine, these lock in the correctness fixes that flipping the default
-//! surfaced. Each runs through `Connection::query()` (VDBE-first, tree-walker
-//! fallback) and is compared byte-for-byte against `sqlite3`.
+//! Track B / B7b regression coverage: these lock in correctness fixes for
+//! assorted `SELECT` shapes. Each runs through `Connection::query()` and is
+//! compared byte-for-byte against `sqlite3`.
 
 #![cfg(feature = "std")]
 
@@ -17,7 +16,7 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
@@ -37,7 +36,7 @@ fn graphite(c: &Connection, sql: &str) -> String {
 }
 
 #[test]
-fn vdbe_default_matches_sqlite3() {
+fn select_shapes_match_sqlite3() {
     if !sqlite3_available() {
         eprintln!("sqlite3 not found; skipping");
         return;
@@ -68,9 +67,8 @@ fn vdbe_default_matches_sqlite3() {
         }
     }
 
-    // Each query is answered by the VDBE engine (the default) or falls back; the
-    // result must be byte-identical to sqlite3 either way. The comments name the
-    // B7b fix each shape exercises.
+    // The result must be byte-identical to sqlite3. The comments name the B7b
+    // fix each shape exercises.
     let queries = [
         // blob `||` concatenation: bytes joined, blob when not valid UTF-8.
         "SELECT hex(x'00' || x'ff'), hex('a' || x'00' || 'b')",
@@ -89,7 +87,7 @@ fn vdbe_default_matches_sqlite3() {
         // joins (inner + comma) and a correlated subquery.
         "SELECT t.id, u.w FROM t JOIN u ON t.id = u.tid ORDER BY t.id, u.w",
         "SELECT id, (SELECT sum(w) FROM u WHERE tid = t.id) FROM t ORDER BY id",
-        // compound (each arm VDBE-routed, tree-walker combines).
+        // compound SELECT.
         "SELECT a FROM t WHERE a IS NOT NULL UNION SELECT w FROM u ORDER BY 1",
         // DISTINCT, IN, BETWEEN, CASE, coalesce.
         "SELECT DISTINCT a FROM t ORDER BY a",
@@ -112,17 +110,16 @@ fn vdbe_default_matches_sqlite3() {
     let _ = std::fs::remove_file(&path);
     assert!(
         failures.is_empty(),
-        "{} VDBE-default queries diverged from sqlite3:\n{}",
+        "{} queries diverged from sqlite3:\n{}",
         failures.len(),
         failures.join("\n")
     );
 }
 
 #[test]
-fn vdbe_default_rejects_like_sqlite3() {
-    // Shapes the VDBE must defer to the tree-walker so the error is still raised
-    // (rather than the VDBE silently accepting them): an out-of-range positional
-    // ORDER BY, and a HAVING on a non-aggregate query.
+fn invalid_select_shapes_rejected_like_sqlite3() {
+    // Shapes that must raise an error (rather than be silently accepted): an
+    // out-of-range positional ORDER BY, and a HAVING on a non-aggregate query.
     let mut c = Connection::open_memory().unwrap();
     c.execute("CREATE TABLE t(a INT, b INT)").unwrap();
     c.execute("INSERT INTO t VALUES(1,2),(3,4)").unwrap();

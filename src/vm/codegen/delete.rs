@@ -6,8 +6,7 @@
 //!
 //! The oracle is built without `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`, so
 //! `DELETE … ORDER BY/LIMIT` is a syntax error there; graphite's parser
-//! accepts it, so the VM declines it (`Unsupported`) and the legacy engine
-//! keeps its behaviour.
+//! accepts it, and the VM declines it (`Unsupported`).
 //!
 //! Not ported yet (`Unsupported`): triggers, foreign keys, `RETURNING`,
 //! `WITH`, WITHOUT ROWID tables (the schema layer does not model them),

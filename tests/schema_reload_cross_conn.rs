@@ -3,8 +3,8 @@
 //!
 //! SQLite remembers the schema cookie (header offset 40) its catalog was
 //! loaded at and compares it at every transaction start (`OP_Transaction`
-//! p5 → `SQLITE_SCHEMA` → re-prepare). graphitesql's legacy engine used to keep
-//! its catalog until it ran DDL itself, so after a foreign `DROP TABLE` +
+//! p5 → `SQLITE_SCHEMA` → re-prepare). A connection that kept its catalog
+//! until it ran DDL itself would, after a foreign `DROP TABLE` +
 //! `CREATE TABLE` reusing root pages its writes went to stale root pages and
 //! failed with "index b-tree contains a table page" (or, in other shapes,
 //! wrote into the wrong tree).
@@ -84,18 +84,16 @@ enum Who {
 /// Run `steps` interleaved over two in-process connections to one file, then
 /// replay the same statements in order through sqlite3 and compare the
 /// queried `checks` plus the schema, and run sqlite3's integrity_check on our
-/// file. `vm` forces the VM router on for both connections.
-fn scenario(name: &str, setup: &str, steps: &[(Who, &str)], checks: &[&str], vm: bool) {
+/// file.
+fn scenario(name: &str, setup: &str, steps: &[(Who, &str)], checks: &[&str]) {
     let ours = temp_path(&format!("{name}-ours"));
     let theirs = temp_path(&format!("{name}-theirs"));
     cleanup(&ours);
     cleanup(&theirs);
     {
         let mut a = Connection::create(&ours).unwrap();
-        a.set_use_vm(vm);
         a.execute_batch(setup).unwrap();
         let mut b = Connection::open(&ours).unwrap();
-        b.set_use_vm(vm);
         // B loads (and caches) the schema as it stands before A's DDL.
         for chk in checks {
             let _ = b.query(chk);
@@ -158,13 +156,10 @@ const CHECKS: &[&str] = &[
 /// DROP + CREATE on A reuses the freed root pages with a different shape
 /// (an index where B's catalog has a table and vice versa); B's writes must
 /// land in the new trees.
-fn drop_recreate(vm: bool) {
+#[test]
+fn drop_and_recreate_reusing_root_pages() {
     scenario(
-        if vm {
-            "drop-recreate-vm"
-        } else {
-            "drop-recreate"
-        },
+        "drop-recreate",
         SETUP,
         &[
             (Who::A, "DROP TABLE t"),
@@ -179,18 +174,7 @@ fn drop_recreate(vm: bool) {
             (Who::B, "SELECT * FROM t"),
         ],
         CHECKS,
-        vm,
     );
-}
-
-#[test]
-fn drop_and_recreate_reusing_root_pages() {
-    drop_recreate(false);
-}
-
-#[test]
-fn drop_and_recreate_reusing_root_pages_vm() {
-    drop_recreate(true);
 }
 
 /// A read-only use of the stale catalog: B's SELECT must see A's new column
@@ -235,7 +219,6 @@ fn explicit_transaction_after_foreign_ddl() {
             (Who::B, "COMMIT"),
         ],
         &["SELECT * FROM t ORDER BY 1", "SELECT * FROM late"],
-        false,
     );
 }
 
@@ -297,58 +280,52 @@ fn drop_and_recreate_wal() {
             (Who::B, "DELETE FROM t WHERE a = 8"),
         ],
         CHECKS,
-        false,
     );
 }
 
 /// The VM's prepared programs (cached per catalog, with a text-keyed fast
 /// path for a re-run `SELECT`) must be dropped when another connection
 /// changes the schema: B re-runs the very same SELECT and INSERT texts
-/// before and after A's DROP + CREATE and ALTER, with the VM on and off.
+/// before and after A's DROP + CREATE and ALTER.
 #[test]
 fn cached_programs_follow_foreign_ddl() {
-    use graphitesql::exec::eval::Params;
-    for vm in [true, false] {
-        let db = temp_path(&format!("cached-{vm}"));
-        cleanup(&db);
-        {
-            let mut a = Connection::create(&db).unwrap();
-            a.execute_batch(SETUP).unwrap();
-            let mut b = Connection::open(&db).unwrap();
-            b.set_use_vm(vm);
-            let sel = "SELECT * FROM t ORDER BY 1";
-            let ins = "INSERT INTO t(a, b) VALUES(?1, ?2)";
-            let p = |x: i64, y: i64| Params {
-                positional: vec![Value::Integer(x), Value::Integer(y)],
-                named: Vec::new(),
-            };
-            // Warm the program cache and the text fast path.
-            for _ in 0..3 {
-                assert_eq!(rows(&b, sel), "1|2\n3|4\n");
-            }
-            b.execute_params(ins, &p(5, 6)).unwrap();
-            assert_eq!(rows(&b, sel), "1|2\n3|4\n5|6\n");
-            if vm {
-                assert!(b.vm_compiles(sel) && b.vm_compiles(ins));
-            }
-            a.execute_batch(
-                "DROP TABLE t; CREATE TABLE u(x); CREATE TABLE t(a, b, c); \
-                 CREATE INDEX tc ON t(c);",
-            )
-            .unwrap();
-            assert_eq!(rows(&b, sel), "");
-            b.execute_params(ins, &p(7, 8)).unwrap();
-            assert_eq!(rows(&b, sel), "7|8|\n");
-            a.execute("ALTER TABLE t ADD COLUMN d DEFAULT 'x'").unwrap();
-            assert_eq!(rows(&b, sel), "7|8||x\n");
-            b.execute_params(ins, &p(9, 10)).unwrap();
-            assert_eq!(rows(&b, sel), "7|8||x\n9|10||x\n");
-            assert_eq!(rows(&a, sel), "7|8||x\n9|10||x\n");
-            assert_eq!(rows(&b, "PRAGMA integrity_check"), "ok\n");
+    use graphitesql::Params;
+    let db = temp_path("cached");
+    cleanup(&db);
+    {
+        let mut a = Connection::create(&db).unwrap();
+        a.execute_batch(SETUP).unwrap();
+        let mut b = Connection::open(&db).unwrap();
+        let sel = "SELECT * FROM t ORDER BY 1";
+        let ins = "INSERT INTO t(a, b) VALUES(?1, ?2)";
+        let p = |x: i64, y: i64| Params {
+            positional: vec![Value::Integer(x), Value::Integer(y)],
+            named: Vec::new(),
+        };
+        // Warm the program cache and the text fast path.
+        for _ in 0..3 {
+            assert_eq!(rows(&b, sel), "1|2\n3|4\n");
         }
-        if sqlite_available() {
-            assert_eq!(run_cli("sqlite3", &db, "PRAGMA integrity_check"), "ok\n");
-        }
-        cleanup(&db);
+        b.execute_params(ins, &p(5, 6)).unwrap();
+        assert_eq!(rows(&b, sel), "1|2\n3|4\n5|6\n");
+        assert!(b.vm_compiles(sel) && b.vm_compiles(ins));
+        a.execute_batch(
+            "DROP TABLE t; CREATE TABLE u(x); CREATE TABLE t(a, b, c); \
+             CREATE INDEX tc ON t(c);",
+        )
+        .unwrap();
+        assert_eq!(rows(&b, sel), "");
+        b.execute_params(ins, &p(7, 8)).unwrap();
+        assert_eq!(rows(&b, sel), "7|8|\n");
+        a.execute("ALTER TABLE t ADD COLUMN d DEFAULT 'x'").unwrap();
+        assert_eq!(rows(&b, sel), "7|8||x\n");
+        b.execute_params(ins, &p(9, 10)).unwrap();
+        assert_eq!(rows(&b, sel), "7|8||x\n9|10||x\n");
+        assert_eq!(rows(&a, sel), "7|8||x\n9|10||x\n");
+        assert_eq!(rows(&b, "PRAGMA integrity_check"), "ok\n");
     }
+    if sqlite_available() {
+        assert_eq!(run_cli("sqlite3", &db, "PRAGMA integrity_check"), "ok\n");
+    }
+    cleanup(&db);
 }

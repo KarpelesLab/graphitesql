@@ -1,17 +1,12 @@
 //! A `FROM` subquery whose own source is another derived table (a nested
-//! subquery, to any depth) now runs on the VDBE. Each output column's
-//! `(affinity, collation)` is resolved through the chain of single-source
-//! derived tables, so an inherited affinity — e.g. an `INTEGER` column read
-//! through two `SELECT *` wrappers — keeps coercing exactly as SQLite does.
+//! subquery, to any depth). Each output column's `(affinity, collation)` is
+//! resolved through the chain of derived tables, so an inherited affinity —
+//! e.g. an `INTEGER` column read through two `SELECT *` wrappers — keeps
+//! coercing exactly as SQLite does, and a derived column with a non-BINARY
+//! collation keeps it. A nested derived table over a NATURAL join is covered
+//! too. (A *plain* join body: see `vdbe_derived_join.rs`.)
 //!
-//! A body that is a NATURAL/USING join, a compound, a view, a CTE, or a
-//! table-valued function still defers to the tree-walker (`subquery_column_origins`
-//! returns `None`). A derived column with a non-BINARY collation now runs — its
-//! collation flows through to the VDBE's collation-aware paths. (A *plain* join body
-//! also runs — see `vdbe_derived_join.rs`.)
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE ran
-//! the nested source. Checked against the tree-walker and sqlite3 3.50.4.
+//! Checked against sqlite3.
 
 #![cfg(feature = "std")]
 
@@ -60,32 +55,46 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
 
-#[test]
-fn nested_derived_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the nested source compiled.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
+/// graphite's rows for `q` equal sqlite3's (rendered as text).
+fn assert_matches_sqlite3(c: &Connection, q: &str) {
+    let got: Vec<Vec<String>> = c
+        .query(q)
+        .unwrap_or_else(|e| panic!("graphite failed on {q}: {e}"))
+        .rows
+        .iter()
+        .map(|r| r.iter().map(render).collect())
+        .collect();
+    let out = Command::new("sqlite3")
+        .arg(":memory:")
+        .arg("-ascii")
+        .arg(format!("{SETUP}{q};"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "sqlite3 failed on {q}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let want: Vec<Vec<String>> = text
+        .split('\u{1e}')
+        .filter(|r| !r.is_empty())
+        .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
+        .collect();
+    assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
 }
 
 #[test]
-fn nested_derived_over_a_natural_join_falls_back() {
+fn nested_derived_over_a_natural_join_matches_sqlite3() {
+    if Command::new("sqlite3").arg("--version").output().is_err() {
+        eprintln!("sqlite3 not found; skipping");
+        return;
+    }
     let c = conn();
-    // The inner derived body is a NATURAL join, whose coalesced shared column
-    // `subquery_column_origins` can't resolve by a bare-name lookup — the VDBE
-    // declines and the tree-walker handles the query. (A *plain* join body runs;
-    // see `vdbe_derived_join.rs`.)
+    // The inner derived body is a NATURAL join (coalesced shared column).
     let q = "SELECT x FROM (SELECT g AS x FROM t t1 NATURAL JOIN t t2) ORDER BY x";
-    assert!(c.query_vdbe(q).is_err(), "expected VDBE fallback for {q}");
-    assert!(c.query(q).is_ok(), "tree-walker should run {q}");
+    assert_matches_sqlite3(&c, q);
 }
 
 #[test]
@@ -96,26 +105,6 @@ fn nested_derived_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
-            .unwrap()
-            .rows
-            .iter()
-            .map(|r| r.iter().map(render).collect())
-            .collect();
-        let out = Command::new("sqlite3")
-            .arg(":memory:")
-            .arg("-ascii")
-            .arg(format!("{SETUP}{q};"))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "sqlite3 failed on {q}");
-        let text = String::from_utf8(out.stdout).unwrap();
-        let want: Vec<Vec<String>> = text
-            .split('\u{1e}')
-            .filter(|r| !r.is_empty())
-            .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
-            .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_matches_sqlite3(&c, q);
     }
 }

@@ -1,10 +1,8 @@
-//! Track B: ordered `group_concat(x ORDER BY …)` runs on the VDBE — on the bare
-//! single-table path, over `GROUP BY`, and over a two-table join. The collected
-//! values record their `ORDER BY` key rows so finalization sorts them (stable,
-//! BINARY collation, SQLite NULL placement) before concatenating. `query_vdbe`
-//! errors on any fallback, so these passing proves the VDBE compiled them;
-//! results match the tree-walker and sqlite 3.50.4. `DISTINCT` + `ORDER BY` and
-//! `ORDER BY` on a non-`group_concat` aggregate intentionally still defer.
+//! Ordered `group_concat(x ORDER BY …)` — on the bare single-table path, over
+//! `GROUP BY`, and over a two-table join. The collected values are sorted
+//! (stable, BINARY collation, SQLite NULL placement) before concatenating.
+//! Results are checked against the sqlite3 CLI, plus `DISTINCT` + `ORDER BY`
+//! and `ORDER BY` on a non-`group_concat` aggregate.
 
 #![cfg(feature = "std")]
 
@@ -16,7 +14,7 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
@@ -54,16 +52,6 @@ fn conn() -> Connection {
 }
 
 #[test]
-fn ordered_group_concat_runs_on_vdbe_and_match_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
 fn ordered_group_concat_match_sqlite3() {
     if Command::new("sqlite3").arg("--version").output().is_err() {
         eprintln!("sqlite3 not found; skipping");
@@ -71,8 +59,8 @@ fn ordered_group_concat_match_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -91,7 +79,7 @@ fn ordered_group_concat_match_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, expected, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, expected, "graphite vs sqlite3 diverged on {q}");
     }
 }
 
@@ -107,16 +95,6 @@ const GROUPED: &[&str] = &[
 ];
 
 #[test]
-fn ordered_group_concat_over_group_by_runs_on_vdbe() {
-    let c = conn();
-    for q in GROUPED {
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
 fn ordered_group_concat_over_group_by_match_sqlite3() {
     if Command::new("sqlite3").arg("--version").output().is_err() {
         eprintln!("sqlite3 not found; skipping");
@@ -124,8 +102,8 @@ fn ordered_group_concat_over_group_by_match_sqlite3() {
     }
     let c = conn();
     for q in GROUPED {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -144,14 +122,14 @@ fn ordered_group_concat_over_group_by_match_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, expected, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, expected, "graphite vs sqlite3 diverged on {q}");
     }
 }
 
-/// Ordered `group_concat` over a two-table join runs on the VDBE join aggregate
-/// path, ordering by a column from either side.
+/// Ordered `group_concat` over a two-table join, ordering by a column from
+/// either side.
 #[test]
-fn ordered_group_concat_over_join_runs_on_vdbe() {
+fn ordered_group_concat_over_join() {
     let mut c = Connection::open_memory().unwrap();
     c.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, k INT, v TEXT)")
         .unwrap();
@@ -162,29 +140,21 @@ fn ordered_group_concat_over_join_runs_on_vdbe() {
     c.execute("INSERT INTO b(k,w) VALUES (1,30),(1,10),(2,20)")
         .unwrap();
     let q = "SELECT group_concat(a.v ORDER BY b.w) FROM a JOIN b ON a.k = b.k";
-    let got = c.query_vdbe(q).unwrap().rows;
-    let want = c.query(q).unwrap().rows;
-    assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
+    let got = c.query(q).unwrap().rows;
     // Joined rows: (v=p,w=30),(p,10),(q,30),(q,10),(r,20). Ordered by w:
     // 10:p,10:q,20:r,30:p,30:q → "p,q,r,p,q".
     assert_eq!(got, vec![vec![Value::Text("p,q,r,p,q".into())]]);
 }
 
 /// `DISTINCT` + `ORDER BY` and an `ORDER BY` on a non-`group_concat` aggregate
-/// defer to the tree-walker; the default path still gives the right answer.
+/// give sqlite3's answers (values verified against the sqlite3 3.55 CLI).
 #[test]
-fn distinct_ordered_and_non_concat_ordered_defer() {
+fn distinct_ordered_and_non_concat_ordered_aggregates() {
     let c = conn();
-    // group_concat(DISTINCT … ORDER BY …) defers (VDBE errors) …
-    assert!(
-        c.query_vdbe("SELECT group_concat(DISTINCT s ORDER BY s) FROM t")
-            .is_err()
-    );
-    // … and an ORDER BY on a non-concat aggregate defers too.
-    assert!(c.query_vdbe("SELECT count(s ORDER BY s) FROM t").is_err());
-    // The tree-walker fallback still answers correctly.
     let r = c
         .query("SELECT group_concat(DISTINCT s ORDER BY s) FROM t")
         .unwrap();
     assert_eq!(r.rows, vec![vec![Value::Text("a,b,c,d,y,z".into())]]);
+    let r = c.query("SELECT count(s ORDER BY s) FROM t").unwrap();
+    assert_eq!(r.rows, vec![vec![Value::Integer(6)]]);
 }

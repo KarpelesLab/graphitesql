@@ -1,22 +1,14 @@
 //! Two-argument `group_concat(x, sep)` and its standard-SQL alias
-//! `string_agg(x, sep)` now run on the VDBE. The separator is a constant (the
-//! tree-walker evaluates it in a rowless context), so the VDBE captures the
-//! literal separator at compile time and threads it through the aggregate
-//! accumulator — joining with it instead of the default `,`.
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE
-//! compiled the two-argument form. Results match the tree-walker and sqlite3
-//! 3.50.4. A `DISTINCT` two-argument call and a non-constant separator are left
-//! to fall back (the tree-walker handles them), which `query_vdbe` reports as an
-//! error — asserted separately.
+//! `string_agg(x, sep)`: the values are joined with the given separator
+//! instead of the default `,` — a literal, an empty string, or a per-row
+//! (column) separator. A `DISTINCT` two-argument call is an error, as in
+//! SQLite. Results are checked against the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
 use graphitesql::{Connection, Value};
 use std::process::Command;
 
-// Plain (unindexed) columns so `ORDER BY` is served by the VDBE sorter rather
-// than an index/rowid scan (the latter defers the whole query to the tree-walker).
 const SETUP: &str = "\
     CREATE TABLE t(g INTEGER, s TEXT);\n\
     INSERT INTO t VALUES\n\
@@ -39,6 +31,8 @@ const QUERIES: &[&str] = &[
     "SELECT group_concat(s, '-' ORDER BY s DESC) FROM t WHERE g = 1",
     // An empty-string separator.
     "SELECT group_concat(s, '') FROM t WHERE g = 2",
+    // A non-constant (column) separator, evaluated per row.
+    "SELECT group_concat(s, s) FROM t",
 ];
 
 fn conn() -> Connection {
@@ -57,42 +51,22 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
 
 #[test]
-fn group_concat_sep_runs_on_vdbe_and_matches_tree_walker() {
+fn group_concat_sep_distinct_is_an_error() {
     let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the call compiled.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
-fn group_concat_sep_distinct_and_dynamic_fall_back() {
-    let c = conn();
-    // DISTINCT with a second (separator) argument is a tree-walker error, so the
-    // VDBE must decline to compile it (fall back) rather than silently use `,`.
+    // DISTINCT with a second (separator) argument is rejected, as sqlite3 does
+    // ("DISTINCT aggregates must have exactly one argument").
     let distinct = "SELECT group_concat(DISTINCT s, '-') FROM t";
+    let err = c.query(distinct).expect_err(distinct);
     assert!(
-        c.query_vdbe(distinct).is_err(),
-        "expected VDBE fallback/error for {distinct}"
-    );
-    assert!(
-        c.query(distinct).is_err(),
-        "tree-walker should reject {distinct}"
-    );
-    // A non-constant (column) separator must fall back to the tree-walker, which
-    // evaluates it rowlessly; the VDBE only accepts a literal separator.
-    let dynamic = "SELECT group_concat(s, s) FROM t";
-    assert!(
-        c.query_vdbe(dynamic).is_err(),
-        "expected VDBE fallback for non-constant separator {dynamic}"
+        err.to_string()
+            .contains("DISTINCT aggregates must have exactly one argument"),
+        "unexpected error for {distinct}: {err}"
     );
 }
 
@@ -104,8 +78,8 @@ fn group_concat_sep_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -124,6 +98,6 @@ fn group_concat_sep_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }

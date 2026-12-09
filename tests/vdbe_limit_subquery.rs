@@ -1,6 +1,5 @@
-//! B5c (VDBE depth): a non-correlated scalar subquery in LIMIT/OFFSET is folded
-//! to its constant by the VDBE router's fold pre-pass, so the query runs on the
-//! VDBE (`query_vdbe` forces it and errors on fallback) instead of deferring.
+//! A non-correlated scalar subquery in LIMIT/OFFSET evaluates to its constant.
+//! Expected rows verified against the sqlite3 3.55 CLI.
 #![cfg(feature = "std")]
 use graphitesql::{Connection, Value};
 
@@ -15,7 +14,7 @@ fn setup() -> Connection {
 }
 
 fn col(c: &Connection, sql: &str) -> Vec<Value> {
-    c.query_vdbe(sql)
+    c.query(sql)
         .unwrap()
         .rows
         .into_iter()
@@ -24,7 +23,7 @@ fn col(c: &Connection, sql: &str) -> Vec<Value> {
 }
 
 #[test]
-fn limit_offset_scalar_subquery_runs_on_vdbe() {
+fn limit_offset_scalar_subquery() {
     let c = setup();
     // LIMIT (SELECT count(*) FROM u) == LIMIT 2
     assert_eq!(

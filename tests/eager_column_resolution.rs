@@ -3,13 +3,11 @@
 //! — even when the table is empty, or when a `WHERE` clause filters out every
 //! row, so projection/`WHERE` evaluation never actually touches the bad name.
 //!
-//! graphite's tree-walker resolves columns lazily, during per-row evaluation, so
-//! a result that reaches no row used to silently swallow the error and return an
-//! empty result set. `Executor::validate_columns_exist` closes that gap for the
-//! cases it can settle without any chance of a false positive: a bare/qualified
-//! reference in the projection or `WHERE` of a top-level, window-free block whose
-//! every `FROM` source is a plain (non-virtual, non-subquery, non-TVF) base
-//! table/view joined only by `ON`/cross joins (no `NATURAL`/`USING`).
+//! A regression guard: graphite once resolved columns lazily, during per-row
+//! evaluation, so a result that reached no row silently swallowed the error and
+//! returned an empty result set. The cases here cover bare/qualified references
+//! in the projection or `WHERE` of blocks over plain base tables/views joined by
+//! `ON`/cross joins.
 //!
 //! Each case is checked against the real sqlite3 CLI: graphite must error exactly
 //! when sqlite does, and a *valid* query over the same empty/filtered data must

@@ -4,8 +4,7 @@
 //! → `sqlite3StartTable`/`sqlite3AddColumn`/`sqlite3AddPrimaryKey`/
 //! `sqlite3CreateIndex`/`sqlite3EndTable`).
 //!
-//! The code generator reads only these structures, never the legacy engine's
-//! `TableMeta`. They are memoized per catalog ([`VmSchema::of`]), so building
+//! The code generator reads only these structures. They are memoized per catalog ([`VmSchema::of`]), so building
 //! them costs one pass per schema load, as in SQLite.
 
 use crate::error::{Error, Result};

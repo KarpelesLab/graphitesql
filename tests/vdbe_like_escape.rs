@@ -1,22 +1,14 @@
 //! `text LIKE pattern ESCAPE c` desugars to the three-argument SQLite function
-//! `like(pattern, text, c)`. The VDBE expression compiler previously accepted
-//! only the two-argument `like`/`glob` function form, so any query using an
-//! `ESCAPE` clause fell back to the tree-walker. The three-argument call is a
-//! pure, context-free function (it reads only its argument values), so it now
-//! compiles to `Op::Func` and runs on the VDBE — applying the escape character
-//! and rejecting a non-single-character escape exactly as the tree-walker does.
-//!
-//! `query_vdbe` errors on any fallback to the tree-walker, so a passing query
-//! proves the VDBE compiled the `ESCAPE` form. Results match the tree-walker and
-//! the sqlite3 3.50.4 CLI.
+//! `like(pattern, text, c)`, which applies the escape character and rejects a
+//! non-single-character escape. Results match the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
 use graphitesql::{Connection, Value};
 use std::process::Command;
 
-// `a` is a plain (unindexed) integer so `ORDER BY a` is served by the VDBE
-// sorter rather than an index/rowid scan (the latter defers to the tree-walker).
+// `a` is a plain (unindexed) integer so `ORDER BY a` is served by a sorter
+// rather than an index/rowid scan.
 const SETUP: &str = "\
     CREATE TABLE t(a INTEGER, s TEXT);\n\
     INSERT INTO t VALUES\n\
@@ -56,30 +48,18 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
 
 #[test]
-fn like_escape_runs_on_vdbe_and_matches_tree_walker() {
+fn like_escape_invalid_errors() {
     let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the ESCAPE form compiled.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
-fn like_escape_invalid_errors_on_vdbe() {
-    let c = conn();
-    // A multi-character ESCAPE must error on the VDBE path just like the
-    // tree-walker (SQLite: "ESCAPE expression must be a single character").
+    // A multi-character ESCAPE must error, as in SQLite ("ESCAPE expression
+    // must be a single character").
     let q = "SELECT s FROM t WHERE s LIKE '100\\%' ESCAPE 'xy'";
-    assert!(c.query_vdbe(q).is_err(), "expected VDBE error for {q}");
-    assert!(c.query(q).is_err(), "expected tree-walker error for {q}");
+    assert!(c.query(q).is_err(), "expected an error for {q}");
 }
 
 #[test]
@@ -90,8 +70,8 @@ fn like_escape_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -110,6 +90,6 @@ fn like_escape_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }

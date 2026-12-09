@@ -285,7 +285,7 @@ fn render(result: &graphitesql::QueryResult) -> String {
                 Value::Null => String::new(),
                 Value::Integer(i) => i.to_string(),
                 Value::Text(s) => String::from(s.as_str()),
-                Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+                Value::Real(r) => graphitesql::func::ops::format_real(*r),
                 Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
             })
             .collect();
@@ -553,7 +553,7 @@ fn bound_parameter_join_is_planned() {
             .unwrap();
     }
     db.execute("COMMIT").unwrap();
-    let params = graphitesql::exec::eval::Params {
+    let params = graphitesql::Params {
         positional: vec![Value::Integer(1234)],
         named: Vec::new(),
     };
@@ -564,18 +564,14 @@ fn bound_parameter_join_is_planned() {
         "SELECT t.c FROM t, u WHERE t.a=u.t_a AND u.id=?1",
     ] {
         let lit = sql.replace("?1", "1234");
-        for vdbe in [false, true] {
-            db.set_use_vdbe(vdbe);
-            let start = std::time::Instant::now();
-            let bound = render(&db.query_params(sql, &params).unwrap());
-            // Scanning a 3000-row table per outer row would take far longer.
-            assert!(
-                start.elapsed() < std::time::Duration::from_millis(500),
-                "{sql}: the bound parameter defeated the seek"
-            );
-            assert_eq!(bound, render(&db.query(&lit).unwrap()), "{sql}");
-        }
-        db.set_use_vdbe(false);
+        let start = std::time::Instant::now();
+        let bound = render(&db.query_params(sql, &params).unwrap());
+        // Scanning a 3000-row table per outer row would take far longer.
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "{sql}: the bound parameter defeated the seek"
+        );
+        assert_eq!(bound, render(&db.query(&lit).unwrap()), "{sql}");
         if !have_cli {
             continue;
         }

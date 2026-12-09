@@ -15,6 +15,7 @@ pub mod exec_lock;
 pub mod exec_pragma;
 pub mod exec_sort;
 pub mod exec_vtab;
+pub mod host;
 pub mod mem;
 pub mod record;
 pub mod vdbeaux;

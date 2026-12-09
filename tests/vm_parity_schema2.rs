@@ -158,7 +158,6 @@ impl Files {
 /// A VM connection to `f.main` with the case's per-connection setup run.
 fn vm_conn(f: &Files, case: &Case) -> Connection {
     let mut c = Connection::open(f.main.to_str().unwrap()).unwrap();
-    c.set_use_vm(true);
     c.execute_batch(&f.setup(case)).unwrap();
     c
 }
@@ -443,12 +442,10 @@ fn fixer_errors() {
 }
 
 /// An authorizer answering `SQLITE_IGNORE` to a column read: the VM codes
-/// the column as NULL (as SQLite does) instead of leaving the statement to
-/// the legacy engine.
+/// the column as NULL, as SQLite does.
 #[test]
 fn authorizer_ignore_reads_null() {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vm(true);
     c.execute_batch("CREATE TABLE t(a, b); INSERT INTO t VALUES(1, 2);")
         .unwrap();
     c.set_authorizer(|op, tab, col, _, _| {

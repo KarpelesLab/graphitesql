@@ -1,22 +1,16 @@
-//! A second batch of pure scalar functions promoted onto the VDBE via
-//! `Op::Func`: the inverse-hyperbolic math (`asinh`/`acosh`/`atanh`), the
-//! Unicode-escape helpers (`unistr`/`unistr_quote`), the JSON syntax probe
-//! (`json_error_position`), and the build-constant identifiers
-//! (`sqlite_version`/`sqlite_source_id`). Each dispatches to `func::eval_scalar`
-//! over its reconstructed argument *values* with no `ctx` access, so the VDBE
-//! reproduces the tree-walker byte-for-byte.
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the call
-//! compiled to `Op::Func` rather than deferring. The value-producing queries are
-//! also checked against the sqlite3 3.50.4 CLI; the two build-constant functions
-//! are exercised only for VDBE/tree-walker parity (their text is graphite's own).
+//! A batch of pure scalar functions: the inverse-hyperbolic math
+//! (`asinh`/`acosh`/`atanh`), the Unicode-escape helpers
+//! (`unistr`/`unistr_quote`), the JSON syntax probe (`json_error_position`),
+//! and the build-constant identifiers (`sqlite_version`/`sqlite_source_id`,
+//! probed only through properties that hold for any build). Checked against
+//! sqlite3.
 
 #![cfg(feature = "std")]
 
 use graphitesql::{Connection, Value};
 use std::process::Command;
 
-// `a` is a plain (unindexed) integer so `ORDER BY a` uses the VDBE sorter.
+// `a` is a plain (unindexed) integer so `ORDER BY a` uses the sorter.
 const SETUP: &str = "\
     CREATE TABLE t(a INTEGER, x REAL, s TEXT);\n\
     INSERT INTO t VALUES\n\
@@ -26,7 +20,7 @@ const SETUP: &str = "\
       (4, NULL, NULL);\n";
 
 // Queries whose results are byte-comparable against sqlite3.
-const SHARED: &[&str] = &[
+const QUERIES: &[&str] = &[
     // Inverse hyperbolic over a stored REAL (NULL passes through).
     "SELECT a, asinh(x) FROM t ORDER BY a",
     "SELECT a, atanh(x) FROM t ORDER BY a",
@@ -42,10 +36,7 @@ const SHARED: &[&str] = &[
     "SELECT a FROM t WHERE json_error_position(s) = 0 ORDER BY a",
     // Arithmetic over the math result.
     "SELECT a, asinh(x) + 1 FROM t ORDER BY a",
-];
-
-// Build-constant functions: VDBE/tree-walker parity only (graphite's own ids).
-const LOCAL_ONLY: &[&str] = &[
+    // Build-constant functions, through build-independent properties.
     "SELECT length(sqlite_version()) > 0",
     "SELECT typeof(sqlite_source_id())",
     "SELECT sqlite_version() = sqlite_version()",
@@ -67,19 +58,8 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
-    }
-}
-
-#[test]
-fn extra_scalar_fns_run_on_vdbe_and_match_tree_walker() {
-    let c = conn();
-    for q in SHARED.iter().chain(LOCAL_ONLY) {
-        // `query_vdbe` errors on fallback, so this proves the call compiled.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
     }
 }
 
@@ -90,9 +70,9 @@ fn extra_scalar_fns_match_sqlite3() {
         return;
     }
     let c = conn();
-    for q in SHARED {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+    for q in QUERIES {
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -111,6 +91,6 @@ fn extra_scalar_fns_match_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }

@@ -5,9 +5,8 @@
 //! cume_dist, ntile, first_value, last_value, nth_value, lag, lead) and the true
 //! aggregates (which double as window functions) are legal there.
 //!
-//! Two code paths must agree: a window query over a real base table runs through
-//! the VDBE window path, while one whose source is a subquery (or that otherwise
-//! falls back) runs through the tree-walker. Both are checked here.
+//! Both source shapes are checked: a window query over a real base table, and
+//! one whose source is a subquery.
 //!
 //! Verified against the sqlite3 3.50.4 CLI.
 
@@ -35,7 +34,7 @@ fn misuse(name: &str, sql: &str) {
 
 #[test]
 fn scalar_function_over_a_real_table_is_rejected() {
-    // VDBE window path (real base table).
+    // Real base table source.
     misuse("abs", "SELECT abs(a) OVER () FROM t");
     misuse("upper", "SELECT upper(a) OVER () FROM t");
     misuse("length", "SELECT length(a) OVER () FROM t");
@@ -53,7 +52,7 @@ fn multi_arg_min_max_over_a_real_table_is_rejected() {
 
 #[test]
 fn scalar_function_over_a_subquery_source_is_rejected() {
-    // Tree-walker path (subquery source, no real base table).
+    // Subquery source, no real base table.
     let c = Connection::open_memory().unwrap();
     let err = |sql: &str| {
         c.query(sql)

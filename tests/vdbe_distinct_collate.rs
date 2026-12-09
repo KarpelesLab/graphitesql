@@ -1,12 +1,7 @@
 //! Row-level `SELECT DISTINCT` dedups each output column under its resolved
-//! collation. The single-table scan path and the nested-loop join path thread the
-//! per-column collation into `DistinctCheck` (resolved with the same
-//! `explicit_collation`/`col_collation` logic as an ORDER BY key), so a column with
-//! a *declared* `NOCASE`/`RTRIM` collation — and an explicit `COLLATE BINARY` —
-//! runs on the VDBE. An explicit *non-BINARY* `COLLATE` on a projection still
-//! defers to the tree-walker via the `projections_have_explicit_collation` guard
-//! (the grouped/aggregate DISTINCT paths likewise still defer any non-BINARY
-//! collation). Verified against sqlite3 3.50.4.
+//! collation, on a single-table scan and over a nested-loop join: a column with a
+//! *declared* `NOCASE`/`RTRIM` collation, an explicit `COLLATE BINARY`, and an
+//! explicit non-BINARY `COLLATE` on a projection. Verified against sqlite3.
 
 #![cfg(feature = "std")]
 
@@ -22,30 +17,28 @@ fn conn() -> Connection {
 }
 
 #[test]
-fn distinct_with_explicit_collate_runs_on_vdbe() {
+fn distinct_with_explicit_collate() {
     let c = conn();
-    // An explicit non-BINARY projection collation on a plain-scan DISTINCT now runs
-    // on the VDBE — the scan's `DistinctCheck` resolves the explicit `COLLATE`, so
-    // it no longer defers to the tree-walker.
+    // An explicit non-BINARY projection collation on a plain-scan DISTINCT.
     for q in [
         "SELECT DISTINCT a COLLATE NOCASE FROM t",
         "SELECT DISTINCT a COLLATE NOCASE, b FROM t",
         "SELECT DISTINCT (a COLLATE NOCASE) FROM t",
     ] {
-        assert!(c.query_vdbe(q).is_ok(), "expected VDBE to run {q}");
+        assert!(c.query(q).is_ok(), "expected graphite to run {q}");
     }
-    // The VDBE dedups 'x'=='X' under NOCASE, keeping the first-scanned 'x'.
+    // Dedups 'x'=='X' under NOCASE, keeping the first-scanned 'x'.
     assert_eq!(
-        c.query_vdbe("SELECT DISTINCT a COLLATE NOCASE FROM t ORDER BY 1")
+        c.query("SELECT DISTINCT a COLLATE NOCASE FROM t ORDER BY 1")
             .unwrap()
             .rows,
         vec![vec![Value::Text("x".into())], vec![Value::Text("y".into())]],
     );
 
-    // Explicit COLLATE BINARY is the default comparison and stays on the VDBE:
-    // 'x' and 'X' remain distinct.
+    // Explicit COLLATE BINARY is the default comparison: 'x' and 'X' remain
+    // distinct.
     let r = c
-        .query_vdbe("SELECT DISTINCT a COLLATE BINARY FROM t ORDER BY 1")
+        .query("SELECT DISTINCT a COLLATE BINARY FROM t ORDER BY 1")
         .unwrap();
     assert_eq!(
         r.rows,
@@ -58,7 +51,7 @@ fn distinct_with_explicit_collate_runs_on_vdbe() {
 }
 
 #[test]
-fn distinct_over_declared_collation_column_runs_on_vdbe() {
+fn distinct_over_declared_collation_column_matches_sqlite3() {
     let sqlite = Command::new("sqlite3").arg("--version").output().is_ok();
     let mut c = Connection::open_memory().unwrap();
     c.execute("CREATE TABLE t(a TEXT COLLATE NOCASE, b INT, c TEXT COLLATE RTRIM)")
@@ -73,10 +66,9 @@ fn distinct_over_declared_collation_column_runs_on_vdbe() {
         "SELECT DISTINCT a, c FROM t ORDER BY 1, 2", // two collated columns
         "SELECT DISTINCT a COLLATE BINARY FROM t ORDER BY 1", // explicit BINARY override
     ] {
-        // The declared-collation column now dedups on the VDBE (no longer defers).
         let r = c
-            .query_vdbe(q)
-            .unwrap_or_else(|e| panic!("expected VDBE to run {q}: {e}"));
+            .query(q)
+            .unwrap_or_else(|e| panic!("expected graphite to run {q}: {e}"));
         if !sqlite {
             continue;
         }
@@ -89,7 +81,7 @@ fn distinct_over_declared_collation_column_runs_on_vdbe() {
                         Value::Null => String::new(),
                         Value::Integer(i) => i.to_string(),
                         Value::Text(s) => String::from(s.as_str()),
-                        Value::Real(x) => graphitesql::exec::eval::format_real(*x),
+                        Value::Real(x) => graphitesql::func::ops::format_real(*x),
                         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
                     })
                     .collect()
@@ -112,7 +104,7 @@ fn distinct_over_declared_collation_column_runs_on_vdbe() {
 }
 
 #[test]
-fn join_distinct_over_collation_columns_runs_on_vdbe() {
+fn join_distinct_over_collation_columns_matches_sqlite3() {
     let sqlite = Command::new("sqlite3").arg("--version").output().is_ok();
     let mut c = Connection::open_memory().unwrap();
     c.execute("CREATE TABLE t(a TEXT COLLATE NOCASE, x INT)")
@@ -130,15 +122,14 @@ fn join_distinct_over_collation_columns_runs_on_vdbe() {
         "SELECT DISTINCT t.a FROM t JOIN u ON t.a=u.b ORDER BY 1",
         "SELECT DISTINCT t.a, u.b FROM t, u ORDER BY 1, 2",
         "SELECT DISTINCT t.a COLLATE BINARY FROM t, u ORDER BY 1",
-        // Explicit non-BINARY projection COLLATE over a join now runs on the VDBE.
+        // Explicit non-BINARY projection COLLATE over a join.
         "SELECT DISTINCT t.a COLLATE NOCASE FROM t, u ORDER BY 1",
         // An explicit COLLATE overrides the column's declared NOCASE (A/a stay distinct).
         "SELECT DISTINCT t.a COLLATE RTRIM FROM t, u ORDER BY 1",
     ] {
-        // A nested-loop join DISTINCT over NOCASE columns now runs on the VDBE.
         let r = c
-            .query_vdbe(q)
-            .unwrap_or_else(|e| panic!("expected VDBE to run {q}: {e}"));
+            .query(q)
+            .unwrap_or_else(|e| panic!("expected graphite to run {q}: {e}"));
         if !sqlite {
             continue;
         }
@@ -151,7 +142,7 @@ fn join_distinct_over_collation_columns_runs_on_vdbe() {
                         Value::Null => String::new(),
                         Value::Integer(i) => i.to_string(),
                         Value::Text(s) => String::from(s.as_str()),
-                        Value::Real(x) => graphitesql::exec::eval::format_real(*x),
+                        Value::Real(x) => graphitesql::func::ops::format_real(*x),
                         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
                     })
                     .collect()
@@ -197,7 +188,7 @@ fn distinct_with_explicit_collate_matches_sqlite3() {
                         Value::Null => String::new(),
                         Value::Integer(i) => i.to_string(),
                         Value::Text(s) => String::from(s.as_str()),
-                        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+                        Value::Real(r) => graphitesql::func::ops::format_real(*r),
                         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
                     })
                     .collect()

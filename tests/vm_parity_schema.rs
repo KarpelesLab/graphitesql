@@ -161,7 +161,6 @@ impl Files {
 /// A VM connection to `f.main` with the case's per-connection setup run.
 fn vm_conn(f: &Files, case: &Case) -> Connection {
     let mut c = Connection::open(f.main.to_str().unwrap()).unwrap();
-    c.set_use_vm(true);
     c.execute_batch(&f.setup(case)).unwrap();
     c
 }
@@ -623,16 +622,14 @@ fn pragma_connection_lists() {
     assert_eq!(ops, ["Init", "Noop", "String8", "ResultRow"]);
 }
 
-/// `ALTER TABLE` of a virtual table: only `RENAME TO` is allowed (it stays
-/// on the legacy engine, which runs the module's rename); the other forms
-/// fail like alter.c's `sqlite3AlterBeginAddColumn` / `isRealTable`.
+/// `ALTER TABLE` of a virtual table: only `RENAME TO` is allowed (it runs
+/// the module's rename); the other forms fail like alter.c's `sqlite3AlterBeginAddColumn` / `isRealTable`.
 #[test]
 fn alter_virtual_table_errors() {
     if !sqlite3_available() {
         return;
     }
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vm(true);
     c.execute("CREATE VIRTUAL TABLE v USING fts5(a)").unwrap();
     let db = tmpdb("vt");
     for (sql, want) in [
@@ -662,16 +659,14 @@ fn alter_virtual_table_errors() {
     let _ = std::fs::remove_file(&db);
 }
 
-/// With an authorizer installed, statements still run on the VM (its calls
-/// are made before the statement reaches an engine), including when it
-/// answered `SQLITE_IGNORE` to a column read: the VM codes that column as
-/// NULL, as SQLite does.
+/// With an authorizer installed, statements still compile on the VM,
+/// including when it answered `SQLITE_IGNORE` to a column read: the VM codes
+/// that column as NULL, as SQLite does.
 #[test]
-fn authorizer_keeps_the_vm() {
+fn authorizer_ignore_reads_null() {
     use std::cell::Cell;
     use std::rc::Rc;
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vm(true);
     c.execute_batch("CREATE TABLE t(a, b); INSERT INTO t VALUES(1, 2);")
         .unwrap();
     let ignore = Rc::new(Cell::new(false));

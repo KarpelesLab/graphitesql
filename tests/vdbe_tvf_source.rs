@@ -1,23 +1,14 @@
-//! A single table-valued function used as a `FROM` source now runs on the VDBE:
+//! A table-valued function used as a `FROM` source:
 //! `generate_series(start[,stop[,step]])`, `json_each` / `json_tree`, and the
-//! table-valued `pragma_<name>(arg)` form. `scan_one` materializes the function's
-//! rows through the same `tvf_rows` the tree-walker uses, so the outer query
-//! (projection / WHERE / ORDER BY / LIMIT / aggregate) sees them identically. The
-//! *hidden* input columns `json_each` / `json_tree` expose (`json` / `root`) are
-//! dropped — they're excluded from `*` expansion anyway, and a query naming one
-//! explicitly fails to resolve on the VDBE and defers to the tree-walker.
+//! table-valued `pragma_<name>(arg)` form, under projection / WHERE / ORDER BY /
+//! LIMIT / aggregate. The *hidden* input columns `json_each` / `json_tree` expose
+//! (`json` / `root`) are excluded from `*` expansion but resolve when named.
 //!
-//! A TVF in a *join* runs too when every argument is a constant expression
-//! (`json_each('[7,8]')`, `generate_series(1,2)`, `pragma_table_info('t')`) — the
-//! ordinary join machinery materializes it through `scan_one`.
+//! A TVF in a *join*, with constant arguments (`json_each('[7,8]')`,
+//! `generate_series(1,2)`, `pragma_table_info('t')`) or with arguments
+//! correlated to another source's columns.
 //!
-//! Deferred to the tree-walker (asserted separately), never run wrong:
-//!   * a query naming a TVF's *hidden* `json` / `root` column explicitly.
-//!   * a TVF in a *join* with a *non-constant* argument — it may correlate to
-//!     another source's columns, which `tvf_rows` (rowless context) can't honour.
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE ran the
-//! TVF source itself. Checked against the tree-walker and sqlite3 3.50.4.
+//! Every query is checked against sqlite3 (rows, or both erroring).
 
 #![cfg(feature = "std")]
 
@@ -78,25 +69,61 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
 
-#[test]
-fn tvf_source_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the VDBE scanned the TVF.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
+fn have_sqlite3() -> bool {
+    if Command::new("sqlite3").arg("--version").output().is_err() {
+        eprintln!("sqlite3 not found; skipping");
+        return false;
     }
+    true
 }
 
-// A constant-argument TVF in a join is non-correlated, so it runs on the VDBE
-// through the ordinary join machinery (`scan_one` materializes it). ORDER BY pins
-// the row order. (`t(g INTEGER, a TEXT, n INTEGER)` from SETUP.)
+/// graphite's rendered rows for `q`, or `None` if it errors.
+fn graphite(c: &Connection, q: &str) -> Option<Vec<Vec<String>>> {
+    let r = c.query(q).ok()?;
+    Some(
+        r.rows
+            .iter()
+            .map(|r| r.iter().map(render).collect())
+            .collect(),
+    )
+}
+
+/// sqlite3's rows for `q` over `SETUP`, or `None` if it errors.
+fn sqlite3(q: &str) -> Option<Vec<Vec<String>>> {
+    let out = Command::new("sqlite3")
+        .arg(":memory:")
+        .arg("-ascii")
+        .arg(format!("{SETUP}{q};"))
+        .output()
+        .unwrap();
+    if !out.status.success() || !out.stderr.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).unwrap();
+    Some(
+        text.split('\u{1e}')
+            .filter(|r| !r.is_empty())
+            .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
+            .collect(),
+    )
+}
+
+/// graphite and sqlite3 agree on `q` (same rows, or both error).
+fn check(c: &Connection, q: &str) {
+    assert_eq!(
+        graphite(c, q),
+        sqlite3(q),
+        "graphite vs sqlite3 diverged on {q}"
+    );
+}
+
+// A TVF in a join, constant arguments. ORDER BY pins the row order.
+// (`t(g INTEGER, a TEXT, n INTEGER)` from SETUP.)
 const JOIN_QUERIES: &[&str] = &[
     "SELECT t.g, s.value FROM t, generate_series(1,2) s ORDER BY t.g, s.value",
     "SELECT t.g, s.value FROM t CROSS JOIN generate_series(1,3) s ORDER BY 1,2",
@@ -107,102 +134,45 @@ const JOIN_QUERIES: &[&str] = &[
 ];
 
 #[test]
-fn constant_arg_tvf_in_join_runs_on_vdbe() {
-    let c = conn();
-    for q in JOIN_QUERIES {
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
 fn constant_arg_tvf_in_join_matches_sqlite3() {
-    if Command::new("sqlite3").arg("--version").output().is_err() {
-        eprintln!("sqlite3 not found; skipping");
+    if !have_sqlite3() {
         return;
     }
     let c = conn();
     for q in JOIN_QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
-            .unwrap()
-            .rows
-            .iter()
-            .map(|r| r.iter().map(render).collect())
-            .collect();
-        let out = Command::new("sqlite3")
-            .arg(":memory:")
-            .arg("-ascii")
-            .arg(format!("{SETUP}{q};"))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "sqlite3 failed on {q}");
-        let text = String::from_utf8(out.stdout).unwrap();
-        let want: Vec<Vec<String>> = text
-            .split('\u{1e}')
-            .filter(|r| !r.is_empty())
-            .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
-            .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert!(graphite(&c, q).is_some(), "graphite failed on {q}");
+        check(&c, q);
     }
 }
 
 #[test]
-fn hidden_column_and_correlated_tvf_fall_back() {
+fn hidden_column_and_correlated_tvf_match_sqlite3() {
+    if !have_sqlite3() {
+        return;
+    }
     let c = conn();
-    // A query naming a TVF's hidden `json` / `root` column explicitly defers to the
-    // tree-walker, which still runs it.
     for q in [
+        // A TVF's hidden `json` / `root` column named explicitly.
         "SELECT json FROM json_each('[1,2]')",
         "SELECT je.root FROM json_each('[1,2]','$') je",
-    ] {
-        assert!(c.query_vdbe(q).is_err(), "expected VDBE fallback for {q}");
-        assert!(c.query(q).is_ok(), "tree-walker should run {q}");
-    }
-    // A TVF in a join with a *non-constant* argument may correlate to another
-    // source, which the rowless `tvf_rows` can't honour, so the VDBE defers. (The
-    // tree-walker may itself reject these — correlated TVF args / a non-JSON column —
-    // so we only assert the VDBE didn't run them.)
-    for q in [
+        // A TVF in a join with a *non-constant* (correlated) argument.
         "SELECT t.g, j.value FROM t, json_each(t.a) j",
         "SELECT t.g, s.value FROM t, generate_series(1, t.g) s",
-        // Two constant-arg TVFs are non-correlated, but `value` is ambiguous across
-        // them, so the VDBE still defers (the tree-walker rejects it like SQLite).
+        // Two constant-arg TVFs: `value` is ambiguous across them (an error).
         "SELECT value FROM generate_series(1,5), generate_series(1,2)",
     ] {
-        assert!(c.query_vdbe(q).is_err(), "expected VDBE fallback for {q}");
+        check(&c, q);
     }
 }
 
 #[test]
 fn tvf_source_matches_sqlite3() {
-    if Command::new("sqlite3").arg("--version").output().is_err() {
-        eprintln!("sqlite3 not found; skipping");
+    if !have_sqlite3() {
         return;
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
-            .unwrap()
-            .rows
-            .iter()
-            .map(|r| r.iter().map(render).collect())
-            .collect();
-        let out = Command::new("sqlite3")
-            .arg(":memory:")
-            .arg("-ascii")
-            .arg(format!("{SETUP}{q};"))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "sqlite3 failed on {q}");
-        let text = String::from_utf8(out.stdout).unwrap();
-        let want: Vec<Vec<String>> = text
-            .split('\u{1e}')
-            .filter(|r| !r.is_empty())
-            .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
-            .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert!(graphite(&c, q).is_some(), "graphite failed on {q}");
+        check(&c, q);
     }
 }

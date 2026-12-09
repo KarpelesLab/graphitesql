@@ -7,8 +7,7 @@
 //!
 //! This is statically enforced (at prepare time) for the common single-table /
 //! simple-`ON`-join shape, so the error fires even when the table is empty or
-//! every row is filtered out — and regardless of whether the VDBE fast path or
-//! the tree-walker would run the query. A *correlated subquery body* that binds
+//! every row is filtered out. A *correlated subquery body* that binds
 //! its qualified reference to an enclosing FROM is still resolved lazily (the
 //! documented nested-scope residual) and is intentionally not covered here.
 

@@ -10,7 +10,7 @@
 
 #![cfg(feature = "std")]
 
-use graphitesql::exec::eval::Params;
+use graphitesql::Params;
 use graphitesql::{Connection, Value};
 use std::process::Command;
 
@@ -50,19 +50,16 @@ fn named_parameters_take_part_in_numbering() {
             &[20, 3, 40],
         ),
     ];
-    for vm in [false, true] {
-        c.set_use_vm(vm);
-        for (sql, pos, named, want) in cases {
-            let params = Params {
-                positional: ints(pos),
-                named: named
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), Value::Integer(*v)))
-                    .collect(),
-            };
-            let got = c.query_params(sql, &params).unwrap().rows;
-            assert_eq!(got, vec![ints(want)], "vm={vm}: {sql}");
-        }
+    for (sql, pos, named, want) in cases {
+        let params = Params {
+            positional: ints(pos),
+            named: named
+                .iter()
+                .map(|(k, v)| (k.to_string(), Value::Integer(*v)))
+                .collect(),
+        };
+        let got = c.query_params(sql, &params).unwrap().rows;
+        assert_eq!(got, vec![ints(want)], "{sql}");
     }
 }
 
@@ -74,21 +71,18 @@ fn limit_offset_parameters_in_lexical_order() {
     c.execute("CREATE TABLE t(a)").unwrap();
     c.execute("INSERT INTO t VALUES(1),(2),(3),(4),(5)")
         .unwrap();
-    for vm in [false, true] {
-        c.set_use_vm(vm);
-        let p = Params {
-            positional: ints(&[2, 1]),
-            named: Vec::new(),
-        };
-        let r = c
-            .query_params("SELECT a FROM t ORDER BY a LIMIT ? OFFSET ?", &p)
-            .unwrap();
-        assert_eq!(r.rows, vec![ints(&[2]), ints(&[3])], "vm={vm}");
-        let r = c
-            .query_params("SELECT a FROM t ORDER BY a LIMIT ?, ?", &p)
-            .unwrap();
-        assert_eq!(r.rows, vec![ints(&[3])], "vm={vm}");
-    }
+    let p = Params {
+        positional: ints(&[2, 1]),
+        named: Vec::new(),
+    };
+    let r = c
+        .query_params("SELECT a FROM t ORDER BY a LIMIT ? OFFSET ?", &p)
+        .unwrap();
+    assert_eq!(r.rows, vec![ints(&[2]), ints(&[3])]);
+    let r = c
+        .query_params("SELECT a FROM t ORDER BY a LIMIT ?, ?", &p)
+        .unwrap();
+    assert_eq!(r.rows, vec![ints(&[3])]);
 }
 
 /// The VM's `OP_Variable` numbers match the oracle's `EXPLAIN`.
@@ -99,7 +93,6 @@ fn vm_variable_numbers_match_sqlite() {
     }
     let setup = "CREATE TABLE t(a, b);";
     let mut cc = Connection::open_memory().unwrap();
-    cc.set_use_vm(true);
     cc.execute(setup).unwrap();
     for sql in [
         "SELECT :a, ?, :a, ?",

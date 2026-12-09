@@ -3,8 +3,7 @@
 //!
 //! `cargo run --release --example planner_bench -- [rows]` (default 20000).
 
-use graphitesql::exec::eval::Params;
-use graphitesql::{Connection, Value};
+use graphitesql::{Connection, Params, Value};
 use std::time::Instant;
 
 fn main() {
@@ -80,39 +79,31 @@ fn main() {
         ),
         ("WHERE 0", "SELECT * FROM t WHERE 0", false),
     ];
-    for vdbe in [false, true] {
-        db.set_use_vdbe(vdbe);
-        // `PLANNER_BENCH_FILTER=<substring>` runs only the matching cases
-        // (with `PLANNER_BENCH_REPS` repetitions), e.g. under a profiler.
-        let filter = std::env::var("PLANNER_BENCH_FILTER").unwrap_or_default();
-        let reps: usize = std::env::var("PLANNER_BENCH_REPS")
-            .ok()
-            .and_then(|r| r.parse().ok())
-            .unwrap_or(5);
-        for (name, sql, bound) in cases {
-            if !name.contains(filter.as_str()) {
-                continue;
-            }
-            let run = || {
-                if *bound {
-                    db.query_params(sql, &p).unwrap()
-                } else {
-                    db.query(sql).unwrap()
-                }
-            };
-            run();
-            let t0 = Instant::now();
-            let mut rows = 0;
-            for _ in 0..reps {
-                rows = run().rows.len();
-            }
-            let dt = t0.elapsed().as_secs_f64() / reps as f64;
-            println!(
-                "{:<5} {:<40} {:>10.3} ms  ({rows} rows)",
-                if vdbe { "vdbe" } else { "tree" },
-                name,
-                dt * 1e3
-            );
+    // `PLANNER_BENCH_FILTER=<substring>` runs only the matching cases
+    // (with `PLANNER_BENCH_REPS` repetitions), e.g. under a profiler.
+    let filter = std::env::var("PLANNER_BENCH_FILTER").unwrap_or_default();
+    let reps: usize = std::env::var("PLANNER_BENCH_REPS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(5);
+    for (name, sql, bound) in cases {
+        if !name.contains(filter.as_str()) {
+            continue;
         }
+        let run = || {
+            if *bound {
+                db.query_params(sql, &p).unwrap()
+            } else {
+                db.query(sql).unwrap()
+            }
+        };
+        run();
+        let t0 = Instant::now();
+        let mut rows = 0;
+        for _ in 0..reps {
+            rows = run().rows.len();
+        }
+        let dt = t0.elapsed().as_secs_f64() / reps as f64;
+        println!("{:<40} {:>10.3} ms  ({rows} rows)", name, dt * 1e3);
     }
 }

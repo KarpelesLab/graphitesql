@@ -8,7 +8,7 @@
 //!
 //! The fix compares two integers as `i64`, two reals as `f64`, and a mixed
 //! integer/real pair with SQLite's exact `sqlite3IntFloatCompare`. Verified
-//! against sqlite3 3.50.4 with the VDBE both on (default) and off.
+//! against sqlite3 3.55.
 
 #![cfg(feature = "std")]
 
@@ -31,90 +31,85 @@ fn one(c: &Connection, sql: &str) -> String {
 
 #[test]
 fn large_integers_compare_exactly() {
-    for &vdbe in &[true, false] {
-        let mut c = Connection::open_memory().unwrap();
-        c.set_use_vdbe(vdbe);
+    let mut c = Connection::open_memory().unwrap();
 
-        // The two integers differ by 1 and share an f64 (both round to 1e16).
-        assert_eq!(
-            one(&c, "SELECT 10000000000000000 = 10000000000000001"),
-            one(&c, "SELECT 0"),
-            "equality, vdbe={vdbe}"
-        );
-        assert_eq!(
-            one(&c, "SELECT 10000000000000000 < 10000000000000001"),
-            one(&c, "SELECT 1"),
-            "less-than, vdbe={vdbe}"
-        );
-        assert_eq!(
-            one(&c, "SELECT 9223372036854775807 = 9223372036854775806"),
-            one(&c, "SELECT 0"),
-            "i64::MAX neighbours, vdbe={vdbe}"
-        );
-        assert_eq!(
-            one(&c, "SELECT 9007199254740993 = 9007199254740992"),
-            one(&c, "SELECT 0"),
-            "just above 2^53, vdbe={vdbe}"
-        );
+    // The two integers differ by 1 and share an f64 (both round to 1e16).
+    assert_eq!(
+        one(&c, "SELECT 10000000000000000 = 10000000000000001"),
+        one(&c, "SELECT 0"),
+        "equality"
+    );
+    assert_eq!(
+        one(&c, "SELECT 10000000000000000 < 10000000000000001"),
+        one(&c, "SELECT 1"),
+        "less-than"
+    );
+    assert_eq!(
+        one(&c, "SELECT 9223372036854775807 = 9223372036854775806"),
+        one(&c, "SELECT 0"),
+        "i64::MAX neighbours"
+    );
+    assert_eq!(
+        one(&c, "SELECT 9007199254740993 = 9007199254740992"),
+        one(&c, "SELECT 0"),
+        "just above 2^53"
+    );
 
-        // ORDER BY must keep the two distinct and in the right order.
-        assert_eq!(
-            one(
-                &c,
-                "SELECT x FROM (SELECT 10000000000000001 x UNION ALL SELECT 10000000000000000) ORDER BY x"
-            ),
-            "Integer(10000000000000000)|Integer(10000000000000001)",
-            "order by, vdbe={vdbe}"
-        );
-        // DISTINCT must not merge them.
-        assert_eq!(
-            one(
-                &c,
-                "SELECT count(DISTINCT x) FROM (SELECT 10000000000000001 x UNION ALL SELECT 10000000000000000)"
-            ),
-            "Integer(2)",
-            "distinct, vdbe={vdbe}"
-        );
-        // GROUP BY must keep two groups.
-        assert_eq!(
-            one(
-                &c,
-                "SELECT count(*) FROM (SELECT x FROM (SELECT 10000000000000001 x UNION ALL SELECT 10000000000000000) GROUP BY x)"
-            ),
-            "Integer(2)",
-            "group by, vdbe={vdbe}"
-        );
-        // IN must not match a distinct neighbour.
-        assert_eq!(
-            one(&c, "SELECT 10000000000000001 IN (10000000000000000)"),
-            one(&c, "SELECT 0"),
-            "in, vdbe={vdbe}"
-        );
+    // ORDER BY must keep the two distinct and in the right order.
+    assert_eq!(
+        one(
+            &c,
+            "SELECT x FROM (SELECT 10000000000000001 x UNION ALL SELECT 10000000000000000) ORDER BY x"
+        ),
+        "Integer(10000000000000000)|Integer(10000000000000001)",
+        "order by"
+    );
+    // DISTINCT must not merge them.
+    assert_eq!(
+        one(
+            &c,
+            "SELECT count(DISTINCT x) FROM (SELECT 10000000000000001 x UNION ALL SELECT 10000000000000000)"
+        ),
+        "Integer(2)",
+        "distinct"
+    );
+    // GROUP BY must keep two groups.
+    assert_eq!(
+        one(
+            &c,
+            "SELECT count(*) FROM (SELECT x FROM (SELECT 10000000000000001 x UNION ALL SELECT 10000000000000000) GROUP BY x)"
+        ),
+        "Integer(2)",
+        "group by"
+    );
+    // IN must not match a distinct neighbour.
+    assert_eq!(
+        one(&c, "SELECT 10000000000000001 IN (10000000000000000)"),
+        one(&c, "SELECT 0"),
+        "in"
+    );
 
-        // A mixed integer/real comparison stays exact at the i64 boundary.
-        assert_eq!(
-            one(&c, "SELECT 10000000000000001 = 1e16"),
-            one(&c, "SELECT 0"),
-            "int-vs-real distinct, vdbe={vdbe}"
-        );
-        assert_eq!(
-            one(&c, "SELECT 10000000000000000 = 1e16"),
-            one(&c, "SELECT 1"),
-            "int-vs-real equal, vdbe={vdbe}"
-        );
+    // A mixed integer/real comparison stays exact at the i64 boundary.
+    assert_eq!(
+        one(&c, "SELECT 10000000000000001 = 1e16"),
+        one(&c, "SELECT 0"),
+        "int-vs-real distinct"
+    );
+    assert_eq!(
+        one(&c, "SELECT 10000000000000000 = 1e16"),
+        one(&c, "SELECT 1"),
+        "int-vs-real equal"
+    );
 
-        // Index-seek path (INTEGER PRIMARY KEY) must filter exactly.
-        c.execute("CREATE TABLE t(a INTEGER PRIMARY KEY)").unwrap();
-        c.execute(
-            "INSERT INTO t VALUES(10000000000000000),(10000000000000001),(10000000000000002)",
-        )
+    // Index-seek path (INTEGER PRIMARY KEY) must filter exactly.
+    c.execute("CREATE TABLE t(a INTEGER PRIMARY KEY)").unwrap();
+    c.execute("INSERT INTO t VALUES(10000000000000000),(10000000000000001),(10000000000000002)")
         .unwrap();
-        assert_eq!(
-            one(&c, "SELECT a FROM t WHERE a=10000000000000001"),
-            "Integer(10000000000000001)",
-            "index seek, vdbe={vdbe}"
-        );
-    }
+    assert_eq!(
+        one(&c, "SELECT a FROM t WHERE a=10000000000000001"),
+        "Integer(10000000000000001)",
+        "index seek"
+    );
 }
 
 #[test]

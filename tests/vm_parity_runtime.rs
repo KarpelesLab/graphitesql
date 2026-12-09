@@ -1,5 +1,5 @@
 //! Parity gate for the VM run-time (`src/vm/vdbe` cursors and storage, the
-//! prepared-program cache of `src/exec/vm_route.rs`): positioned b-tree
+//! prepared-program cache of `src/connection/vm_route.rs`): positioned b-tree
 //! inserts and deletes (`sqlite3BtreeInsert` with the cursor's seek result,
 //! `sqlite3BtreeDelete` with `BTREE_SAVEPOSITION`), in-place cell overwrites,
 //! deletes during a scan, and re-running cached programs across schema
@@ -336,7 +336,6 @@ fn random_dml_matches_sqlite() {
     let (odb, vdb) = (tmpdb("rand-oracle"), tmpdb("rand-vm"));
     assert_eq!(oracle_run(&odb, SCHEMA), "ok");
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
     // A small page size makes the trees deep and the overwrite and delete
     // paths cross pages often.
     vm.execute("pragma page_size = 512").unwrap();
@@ -382,13 +381,13 @@ fn random_dml_matches_sqlite() {
         let _ = std::fs::remove_file(p);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    // Most statements must really have run on the VM.
-    assert!(
-        on_vm * 10 >= script.len() * 6,
+    // Every statement must compile on the VM.
+    assert_eq!(
+        on_vm,
+        script.len(),
         "only {on_vm} of {} statements compiled on the VM",
         script.len()
     );
-    eprintln!("{on_vm} of {} statements ran on the VM", script.len());
 }
 
 #[test]
@@ -408,7 +407,6 @@ fn scan_with_deletes_matches_sqlite() {
     }
     assert_eq!(oracle_script(&odb, &fill), "ok");
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
     vm.execute("pragma page_size = 1024").unwrap();
     vm.execute_batch(&fill).unwrap();
     let steps = [
@@ -454,11 +452,10 @@ fn cached_programs_follow_schema_changes() {
     }
     let vdb = tmpdb("cache-vm");
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
     vm.execute_batch(SCHEMA).unwrap();
     let ins = "insert into t values(?1, ?2, ?3)";
     let sel = "select a, b, c from t where a = ?1";
-    let mut p = graphitesql::exec::eval::Params::default();
+    let mut p = graphitesql::Params::default();
     assert!(vm.vm_compiles(ins) && vm.vm_compiles(sel));
     for i in 1..=50i64 {
         p.positional = vec![

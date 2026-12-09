@@ -3,8 +3,7 @@
 //! [`sqlite3_prepare`] is the entry point: it turns one parsed statement into
 //! a ready [`Vdbe`] program (`sqlite3RunParser` → `sqlite3FinishCoding` →
 //! `sqlite3VdbeMakeReady`), or returns [`Error::Unsupported`] when some part
-//! of the statement is not ported yet (the caller then falls back to the
-//! legacy engine).
+//! of the statement is not ported yet (the statement's error).
 
 pub mod aggregate;
 pub mod alter;

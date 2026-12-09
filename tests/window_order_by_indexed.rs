@@ -1,19 +1,15 @@
 //! Regression: a plain window function (`f(x) OVER …`) combined with an outer
 //! `ORDER BY`, over a base table that has a usable index, must still apply the
-//! `ORDER BY` to the output. The window rewrite replaces each `OVER` call with a
-//! synthetic `__winN` column, after which the query looks index-orderable; the
-//! shared `finish_from_rows` tail must NOT then take its scan-order shortcut
-//! (`order_satisfied_by_scan`), because the window base scan materialized the
-//! rows in rowid order, not the index order that shortcut assumes. Dropping the
-//! sort there yielded unsorted output (rows in rowid/insert order) whenever the
-//! base table had an index — the exact bug this file guards.
+//! `ORDER BY` to the output. Once each `OVER` call is replaced by a synthetic
+//! window column the query looks index-orderable, but the window base scan
+//! materialized the rows in rowid order, not index order. Dropping the sort
+//! there yielded unsorted output (rows in rowid/insert order) whenever the base
+//! table had an index — the exact bug this file guards.
 //!
 //! Every query carries an explicit outer `ORDER BY`, so its row order is fully
-//! specified and must match sqlite3 3.50.4 byte-for-byte. Each shape is run over
-//! an INDEXED table and a NON-indexed one (the non-indexed form already worked;
-//! it stays green), and through BOTH engines (`set_use_vdbe(true)` VDBE window
-//! path and `(false)` tree-walker) — both routed through the same tail, both
-//! affected, both fixed. Plan-agnostic: only the ROWS are asserted.
+//! specified and must match sqlite3 byte-for-byte. Each shape is run over an
+//! INDEXED table and a NON-indexed one (the non-indexed form already worked; it
+//! stays green). Plan-agnostic: only the ROWS are asserted.
 
 #![cfg(feature = "std")]
 
@@ -25,7 +21,7 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
@@ -100,25 +96,8 @@ fn graphite_rows(c: &Connection, query: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-// The two engines (VDBE window path and tree-walker) must agree with each other
-// for every shape, over both the indexed and non-indexed table.
-#[test]
-fn window_order_by_matches_across_engines() {
-    let c = conn();
-    for base in QUERIES {
-        for table in ["vi", "vn"] {
-            let q = base.replace("{T}", table);
-            c.set_use_vdbe(true);
-            let vdbe = graphite_rows(&c, &q);
-            c.set_use_vdbe(false);
-            let tree = graphite_rows(&c, &q);
-            assert_eq!(vdbe, tree, "VDBE vs tree-walker diverged on {q}");
-        }
-    }
-}
-
-// Differential against sqlite3 3.50.4 (skip if the CLI is absent). Both engines
-// must produce sqlite's exact rows AND order for every shape, indexed or not.
+// Differential against sqlite3 (skip if the CLI is absent): graphite must
+// produce sqlite's exact rows AND order for every shape, indexed or not.
 #[test]
 fn window_order_by_matches_sqlite3() {
     if Command::new("sqlite3").arg("--version").output().is_err() {
@@ -130,14 +109,8 @@ fn window_order_by_matches_sqlite3() {
         for table in ["vi", "vn"] {
             let q = base.replace("{T}", table);
             let want = sqlite3_rows(&q);
-            for use_vdbe in [true, false] {
-                c.set_use_vdbe(use_vdbe);
-                let got = graphite_rows(&c, &q);
-                assert_eq!(
-                    got, want,
-                    "graphite (use_vdbe={use_vdbe}) vs sqlite3 diverged on {q}"
-                );
-            }
+            let got = graphite_rows(&c, &q);
+            assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
         }
     }
 }

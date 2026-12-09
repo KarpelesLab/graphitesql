@@ -2,9 +2,9 @@
 //! (`src/vm/codegen/{ddl,txn,vacuum}.rs`, `src/vm/vdbe/exec_ddl.rs`): every
 //! statement shape the VM compiles must list `EXPLAIN` rows byte-identical to
 //! the real `sqlite3` 3.55.0, and scripts of schema changes and transaction
-//! control must leave the same catalog, contents and errors on the VM, on the
-//! oracle and on the legacy engine, with the VM-written database passing the
-//! oracle's `PRAGMA integrity_check`.
+//! control must leave the same catalog, contents and errors on graphite and on
+//! the oracle, with the graphite-written database passing the oracle's
+//! `PRAGMA integrity_check`.
 
 #![cfg(feature = "std")]
 
@@ -260,8 +260,8 @@ fn ddl_explain_matches_sqlite() {
 }
 
 /// Scripts run start to finish on a fresh database (one `sqlite3` process
-/// for the oracle, so transactions span statements). Every statement must
-/// compile on the VM unless listed in [`LEGACY_OK`].
+/// for the oracle, so transactions span statements). The VM code generator
+/// must not report any statement as unsupported.
 const SCRIPTS: &[&[&str]] = &[
     &[
         "create table a(x)",
@@ -435,57 +435,6 @@ const SCRIPTS2: &[&[&str]] = &[&[
     "insert into st values(1, 'x', 2.5)",
 ]];
 
-/// Statements the VM declines today (they run on legacy).
-const LEGACY_OK: &[&str] = &[
-    "create table cp as select 1",
-    "insert into src values(1, 'one', 1.5), (2, 'two', null), (3, 'three', x'01')",
-    "reindex main.tu",
-    "create table al(a integer primary key, b, unique(b), check(a > 0))",
-    "insert into a values(1)",
-    "insert into al values(1, 2)",
-    "alter table al add column c",
-    "alter table al add column d not null",
-    "alter table al add column rowid",
-    "alter table al add column f unique",
-    "insert into al(a, b) values(2, 3)",
-    "reindex nope",
-    "drop table if exists sqlite_master",
-    "create trigger tr2 after delete on t begin select 1; end",
-    "create trigger tv2 after delete on v begin select 1; end",
-    "delete from t where a = 1",
-    "insert into ai(b) values('x')",
-    "insert into ai2 values(null)",
-    "insert into t values(1, 2, 3), (4, 5, 6)",
-    "insert into u values(1)",
-    "insert into w(q) values(1)",
-    "create trigger tr after insert on u begin select 1; end",
-    "drop index tc",
-    "drop table v",
-    "drop view t",
-    "insert into t values(9)",
-    "insert into t values(1, 'x', 3), (2, 'y', 3), (3, 'x', 4)",
-    "create index tb on t(c)",
-    "create index t on t(c)",
-    "create view v as select 2",
-    "select * from v",
-    "insert into t values(4, 'x', 4)",
-    "insert into b values(1, 'one', 1.5)",
-    "insert into b values(2, 'two', null)",
-    "insert into \"Odd Name\"(y) values('Y')",
-    "insert into d values(1),(1)",
-    "insert into e values(1)",
-    "create table e(q)",
-    "insert into st values(1, 'x', 2.5)",
-    "insert into a values(1)",
-    "insert into a values(2)",
-    "insert into a values(3)",
-    "insert into a values(4)",
-    "insert into a values(5)",
-    "insert into a values(6)",
-    "insert into a values(1),(2),(3)",
-    "delete from a where x = 2",
-];
-
 /// Errors of a script run by the oracle, in order.
 fn oracle_script(db: &Path, script: &[&str]) -> Vec<String> {
     let mut child = Command::new("sqlite3")
@@ -580,52 +529,37 @@ fn oracle_run(db: &Path, sql: &str) -> String {
 }
 
 #[test]
-fn ddl_results_match_sqlite_and_legacy() {
+fn ddl_results_match_sqlite() {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 CLI not found; skipping");
         return;
     }
     let mut failures = Vec::new();
-    let mut on_vm = 0;
-    let mut total = 0;
     for (n, script) in SCRIPTS.iter().chain(SCRIPTS2).enumerate() {
-        let (odb, vdb, ldb) = (
-            tmpdb(&format!("oracle{n}")),
-            tmpdb(&format!("vm{n}")),
-            tmpdb(&format!("legacy{n}")),
-        );
+        let (odb, vdb) = (tmpdb(&format!("oracle{n}")), tmpdb(&format!("vm{n}")));
         let want_errs = oracle_script(&odb, script);
         let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-        let mut legacy = Connection::create(ldb.to_str().unwrap()).unwrap();
-        vm.set_use_vm(true);
-        legacy.set_use_vm(false);
         let mut vm_errs = Vec::new();
-        let mut legacy_errs = Vec::new();
         for sql in script.iter() {
-            total += 1;
-            if vm.vm_compiles(sql) {
-                on_vm += 1;
-            } else if !LEGACY_OK.contains(sql) {
-                failures.push(format!("--- script {n}: {sql}\nVM does not compile it"));
+            if let Err(graphitesql::Error::Unsupported(m)) = vm.vm_compile_error(sql) {
+                failures.push(format!(
+                    "--- script {n}: {sql}\nVM does not compile it: {m}"
+                ));
             }
             if let Err(e) = vm.execute(sql) {
                 vm_errs.push(message(&e));
             }
-            if let Err(e) = legacy.execute(sql) {
-                legacy_errs.push(message(&e));
-            }
         }
         if vm_errs != want_errs {
             failures.push(format!(
-                "--- script {n}: errors\nsqlite3: {want_errs:?}\nvm:      {vm_errs:?}\nlegacy:  {legacy_errs:?}"
+                "--- script {n}: errors\nsqlite3: {want_errs:?}\nvm:      {vm_errs:?}"
             ));
         }
         drop(vm);
-        drop(legacy);
-        let (dv, dl, dor) = (oracle_dump(&vdb), oracle_dump(&ldb), oracle_dump(&odb));
+        let (dv, dor) = (oracle_dump(&vdb), oracle_dump(&odb));
         if dv != dor {
             failures.push(format!(
-                "--- script {n}: contents\nsqlite3:\n{dor}\nvm:\n{dv}\nlegacy:\n{dl}"
+                "--- script {n}: contents\nsqlite3:\n{dor}\nvm:\n{dv}"
             ));
         }
         let ic = oracle_run(&vdb, "pragma integrity_check");
@@ -634,17 +568,16 @@ fn ddl_results_match_sqlite_and_legacy() {
                 "--- script {n}: integrity_check of the VM database: {ic}"
             ));
         }
-        for p in [&odb, &vdb, &ldb] {
+        for p in [&odb, &vdb] {
             let _ = std::fs::remove_file(p);
         }
     }
     assert!(
         failures.is_empty(),
-        "{} failures ({on_vm} of {total} statements ran on the VM):\n{}",
+        "{} failures:\n{}",
         failures.len(),
         failures.join("\n")
     );
-    eprintln!("{on_vm} of {total} statements ran on the VM");
 }
 
 /// `VACUUM INTO` on the VM: the copy holds the same catalog and rows and
@@ -657,7 +590,6 @@ fn vacuum_into_on_vm() {
     }
     let (src, dst) = (tmpdb("vsrc"), tmpdb("vdst"));
     let mut c = Connection::create(src.to_str().unwrap()).unwrap();
-    c.set_use_vm(true);
     for sql in [
         "create table t(a integer primary key, b text unique)",
         "insert into t values(1, 'x'), (2, 'y')",
@@ -709,7 +641,6 @@ fn pragma_reads_match_sqlite() {
         .unwrap();
     assert!(st.success());
     let c = Connection::open(db.to_str().unwrap()).unwrap();
-    c.set_use_vm(true);
     let mut failures = Vec::new();
     for sql in [
         "pragma table_info(p1)",

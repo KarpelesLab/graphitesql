@@ -2,8 +2,8 @@
 //! `rtreedepth()`, `rtreecheck()` — and the helper functions of geopoly /
 //! fts5 (`geopoly_debug()`, `fts5()`, `fts5_insttoken()`, …), with their
 //! `PRAGMA function_list` rows: each script runs through the real `sqlite3`
-//! (3.55.0) shell and the `graphitesql` shell with `GRAPHITESQL_VM=1`, on
-//! fresh databases, and the two outputs must be identical.
+//! (3.55.0) shell and the `graphitesql` shell, on fresh databases, and the
+//! two outputs must be identical.
 
 #![cfg(feature = "std")]
 
@@ -37,7 +37,6 @@ fn run(cmd: &str, db: &PathBuf, unsafe_testing: bool, script: &str) -> String {
         c.arg("-unsafe-testing");
     }
     c.arg(db);
-    c.env("GRAPHITESQL_VM", "1");
     let mut child = c
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

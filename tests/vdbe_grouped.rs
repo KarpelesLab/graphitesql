@@ -1,8 +1,7 @@
-//! Track B (roadmap B6): the VDBE grouped path now also compiles `HAVING` and
-//! `ORDER BY` over the grouped output (ordering by an aggregate, a grouping
-//! column, or an output ordinal/alias), plus `LIMIT`/`OFFSET`. Each query is run
-//! through both `query` (the tree-walker oracle) and `query_vdbe`; the rows must
-//! be identical. A spot-check against the real `sqlite3` CLI guards the oracle.
+//! Track B (roadmap B6): grouped queries with `HAVING` and `ORDER BY` over the
+//! grouped output (ordering by an aggregate, a grouping column, or an output
+//! ordinal/alias), plus `LIMIT`/`OFFSET`. Each query is compared against the real
+//! `sqlite3` CLI, over a populated and an empty table.
 
 #![cfg(feature = "std")]
 
@@ -14,7 +13,7 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
@@ -71,46 +70,39 @@ const GROUPED: &[&str] = &[
     "SELECT a, b, count(*) FROM t GROUP BY a, 2 ORDER BY 1, 2",
 ];
 
-#[test]
-fn grouped_having_orderby_matches_tree_walker() {
-    let mut c = Connection::open_memory().unwrap();
-    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT)")
-        .unwrap();
-    c.execute("INSERT INTO t(a,b) VALUES (3,10),(1,2),(2,5),(1,3),(2,7),(1,1)")
-        .unwrap();
-    for q in GROUPED {
-        compare_vdbe_vs_tree(&c, q);
-    }
-    // Empty table: every grouped query yields no rows.
-    c.execute("DELETE FROM t").unwrap();
-    for q in GROUPED {
-        compare_vdbe_vs_tree(&c, q);
-    }
-}
+const SETUP: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);\n\
+     INSERT INTO t(a,b) VALUES (3,10),(1,2),(2,5),(1,3),(2,7),(1,1);\n";
 
-/// Compare the VDBE spike against the tree-walker. The tree-walker emits grouped
-/// output ordered by the GROUP BY keys (like SQLite); the VDBE spike emits groups
-/// in accumulation order. They produce the same SET of rows, so for a grouped
-/// query with no explicit ORDER BY we compare order-insensitively. ORDER BY
-/// queries are compared exactly.
-fn compare_vdbe_vs_tree(c: &Connection, q: &str) {
-    let mut got = c.query_vdbe(q).unwrap().rows;
-    let mut want = c.query(q).unwrap().rows;
-    let qu = q.to_ascii_uppercase();
-    if qu.contains("GROUP BY") && !qu.contains("ORDER BY") {
-        let rowcmp = |a: &Vec<graphitesql::Value>, b: &Vec<graphitesql::Value>| {
-            for (x, y) in a.iter().zip(b.iter()) {
-                let o = graphitesql::cmp_values(x, y);
-                if o != core::cmp::Ordering::Equal {
-                    return o;
-                }
-            }
-            a.len().cmp(&b.len())
-        };
-        got.sort_by(rowcmp);
-        want.sort_by(rowcmp);
+/// Compare graphite's rows for `q` with the `sqlite3` CLI's over the same
+/// `setup`. A grouped query with no explicit ORDER BY has an unspecified row
+/// order, so it is compared order-insensitively; ORDER BY queries exactly.
+fn compare_with_sqlite3(c: &Connection, setup: &str, q: &str) {
+    let mut got: Vec<Vec<String>> = c
+        .query(q)
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r.iter().map(render).collect())
+        .collect();
+    let out = Command::new("sqlite3")
+        .arg(":memory:")
+        .arg("-ascii")
+        .arg(format!("{setup}{q};"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "sqlite3 failed on {q}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    // -ascii uses 0x1f between fields and 0x1e between records.
+    let mut want: Vec<Vec<String>> = text
+        .split('\u{1e}')
+        .filter(|r| !r.is_empty())
+        .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
+        .collect();
+    if !q.to_ascii_uppercase().contains("ORDER BY") {
+        got.sort();
+        want.sort();
     }
-    assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
+    assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
 }
 
 #[test]
@@ -120,41 +112,18 @@ fn grouped_having_orderby_matches_sqlite3() {
         return;
     }
     let mut c = Connection::open_memory().unwrap();
-    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT)")
-        .unwrap();
-    c.execute("INSERT INTO t(a,b) VALUES (3,10),(1,2),(2,5),(1,3),(2,7),(1,1)")
-        .unwrap();
-    let setup = "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT);\n\
-         INSERT INTO t(a,b) VALUES (3,10),(1,2),(2,5),(1,3),(2,7),(1,1);\n";
-    // Only compare against sqlite3 for queries with a fully deterministic row
-    // order (a total ORDER BY). Without ORDER BY, graphite emits groups in
-    // first-seen order whereas sqlite3 orders by the grouping key — a known,
-    // intentional difference that the tree-walker oracle already covers.
-    for q in GROUPED.iter().filter(|q| {
-        let l = q.to_ascii_lowercase();
-        l.contains("order by") && !l.contains("limit 0")
-    }) {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
-            .unwrap()
-            .rows
-            .iter()
-            .map(|r| r.iter().map(render).collect())
-            .collect();
-        let out = Command::new("sqlite3")
-            .arg(":memory:")
-            .arg("-ascii")
-            .arg(format!("{setup}{q};"))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "sqlite3 failed on {q}");
-        let text = String::from_utf8(out.stdout).unwrap();
-        // -ascii uses 0x1f between fields and 0x1e between records.
-        let expected: Vec<Vec<String>> = text
-            .split('\u{1e}')
-            .filter(|r| !r.is_empty())
-            .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
-            .collect();
-        assert_eq!(vdbe, expected, "VDBE vs sqlite3 diverged on {q}");
+    for stmt in SETUP.split(';') {
+        if !stmt.trim().is_empty() {
+            c.execute(stmt).unwrap();
+        }
+    }
+    for q in GROUPED {
+        compare_with_sqlite3(&c, SETUP, q);
+    }
+    // Empty table: every grouped query yields no rows.
+    c.execute("DELETE FROM t").unwrap();
+    let empty = format!("{SETUP}DELETE FROM t;\n");
+    for q in GROUPED {
+        compare_with_sqlite3(&c, &empty, q);
     }
 }

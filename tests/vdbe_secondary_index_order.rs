@@ -1,21 +1,16 @@
-//! Track B (VDBE row order): a secondary-index seek returns rows in *index-key*
-//! order, which a plain rowid-order table scan does not reproduce. The VDBE
-//! executes a `WHERE`-bearing single-table `SELECT` as a rowid scan, so for a
-//! query SQLite answers by walking an index — a range bound, a multi-value `IN`,
-//! or a covering `IS NOT NULL` — the VDBE's output order would diverge whenever
-//! there is no `ORDER BY` to re-sort.
+//! Row order of secondary-index seeks: a seek returns rows in *index-key*
+//! order, which a plain rowid-order table scan does not reproduce. For a query
+//! SQLite answers by walking an index — a range bound, a multi-value `IN`, or a
+//! covering `IS NOT NULL` — the output order must match SQLite's whenever there
+//! is no `ORDER BY` to re-sort. Single-key seeks (`a=?`, `a IS NULL`, a
+//! one-element `IN`) keep rowid order; an explicit `ORDER BY` makes the order
+//! independent of the access path.
 //!
-//! `run_select_vdbe` now defers exactly those queries to the tree-walker (via
-//! `vdbe_seek_returns_index_order`), whose seek paths walk the index in key order
-//! — matching SQLite byte-for-byte. Single-key seeks (`a=?`, `a IS NULL`, a
-//! one-element `IN`) keep rowid order and stay on the VDBE; an explicit `ORDER BY`
-//! makes the order independent of the access path, so those stay too.
-//!
-//! The covering `IS NOT NULL` seek is also a new plan (`try_isnotnull_covering`):
-//! `SELECT a … WHERE a IS NOT NULL` over an index on `a` reads `USING COVERING
-//! INDEX a (a>?)`, while the near-full-table non-covering `SELECT *` stays a
-//! `SCAN` on both sides. Every case is checked against sqlite3 3.50.4, both the
-//! plan and the result rows (row order is the whole point here).
+//! The covering `IS NOT NULL` seek: `SELECT a … WHERE a IS NOT NULL` over an
+//! index on `a` reads `USING COVERING INDEX a (a>?)`, while the near-full-table
+//! non-covering `SELECT *` stays a `SCAN` on both sides. Every case is checked
+//! against the sqlite3 CLI, both the plan and the result rows (row order is the
+//! whole point here).
 
 #![cfg(feature = "std")]
 
@@ -102,7 +97,7 @@ fn range_seek_rows_in_index_order() {
         return;
     }
     // `a` is indexed but stored out of rowid order, so an index walk and a rowid
-    // scan give different orders — the VDBE must defer to keep index order.
+    // scan give different orders — the output must keep index order.
     let d = "CREATE TABLE t(a, b, c); CREATE INDEX ia ON t(a); \
              INSERT INTO t VALUES(1,2,3),(NULL,3,4),(5,5,6),(NULL,7,8),(2,9,1);";
     for q in [
@@ -116,8 +111,7 @@ fn range_seek_rows_in_index_order() {
         // A LIMIT without ORDER BY exposes which row comes *first* — it must be
         // the first in index order, not rowid order.
         "SELECT a FROM t WHERE a > 1 LIMIT 1",
-        // An explicit ORDER BY fixes the order regardless of the access path —
-        // these stay on the VDBE and still match.
+        // An explicit ORDER BY fixes the order regardless of the access path.
         "SELECT a FROM t WHERE a > 1 ORDER BY a DESC",
     ] {
         check(d, q);
@@ -130,10 +124,8 @@ fn single_key_seeks_keep_rowid_order() {
         return;
     }
     // A single index key (an equality or a one-element `IN`) returns its rows in
-    // rowid order — exactly the VDBE scan order — so these stay on the VDBE and
-    // still match. (A *multi-value* `IN` spans several keys and so walks the index;
-    // it is deferred to the tree-walker and checked in
-    // `multi_value_in_seeks_in_index_order` below.)
+    // rowid order. (A *multi-value* `IN` spans several keys and so walks the
+    // index in key order; see `multi_value_in_seeks_in_index_order` below.)
     let d = "CREATE TABLE t(a, b); CREATE INDEX ia ON t(a); \
              INSERT INTO t VALUES(5,1),(2,2),(8,3),(2,4),(5,5);";
     for q in [
@@ -175,8 +167,7 @@ fn multi_value_in_seeks_in_index_order() {
     }
     // A multi-value `IN` selects several index keys: SQLite seeks them in sorted
     // key order, so the rows arrive in index order, not list order and not rowid
-    // order. The VDBE defers to the tree-walker (which sorts its seek keys), so
-    // covering and non-covering seeks both reproduce SQLite's order. A `NULL` list
+    // order; covering and non-covering seeks must both reproduce it. A `NULL` list
     // entry is dropped before the seek (`a IN (5, NULL)` matches the same rows as
     // `a IN (5)`), and duplicate / absent values are folded.
     let d = "CREATE TABLE t(a, b); CREATE INDEX ia ON t(a); \
@@ -204,8 +195,7 @@ fn multi_value_in_seeks_in_index_order() {
         check(d, q);
     }
 
-    // A rowid / INTEGER PRIMARY KEY `IN` walks the table b-tree in rowid order —
-    // the VDBE scan order — so it stays on the VDBE and matches without deferral.
+    // A rowid / INTEGER PRIMARY KEY `IN` walks the table b-tree in rowid order.
     let dr = "CREATE TABLE t(id INTEGER PRIMARY KEY, a); \
               INSERT INTO t VALUES(5,50),(2,20),(8,80),(7,70);";
     for q in [
@@ -249,8 +239,7 @@ fn rowid_range_keeps_rowid_order() {
     if Command::new("sqlite3").arg("--version").output().is_err() {
         return;
     }
-    // A range on the INTEGER PRIMARY KEY walks the table b-tree in rowid order —
-    // the same order the VDBE scan produces — so it stays on the VDBE and matches.
+    // A range on the INTEGER PRIMARY KEY walks the table b-tree in rowid order.
     let d = "CREATE TABLE t(id INTEGER PRIMARY KEY, a); CREATE INDEX ia ON t(a); \
              INSERT INTO t VALUES(5,1),(2,3),(7,1),(1,9);";
     for q in [

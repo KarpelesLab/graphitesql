@@ -23,8 +23,8 @@ use super::mem::{
 };
 use super::{P4, VdbeOp};
 use crate::error::{Error, Result};
-use crate::exec::eval::{DecimalSumAcc, PercentileAcc, SumState};
-use crate::exec::window_agg::GroupConcat;
+use crate::func::agg::GroupConcat;
+use crate::func::agg::{DecimalSumAcc, PercentileAcc, SumState};
 use crate::value::Value;
 use crate::vm::codegen::func::{SQLITE_FUNC_WINDOW, SQLITE_RESULT_SUBTYPE};
 use crate::vm::opcodes::*;
@@ -72,7 +72,7 @@ pub(crate) enum AggCtx {
         /// `jsonb_group_array`.
         blob: bool,
         /// The elements.
-        items: Vec<crate::exec::json::Json>,
+        items: Vec<crate::func::json::Json>,
     },
     /// `json_group_object` / `jsonb_group_object`: the members so far.
     JsonObject {
@@ -80,7 +80,7 @@ pub(crate) enum AggCtx {
         blob: bool,
         /// `(label, value)` pairs; a NULL label keeps an (omitted)
         /// placeholder entry, so that xInverse removes the right one.
-        items: Vec<(Option<alloc::string::String>, crate::exec::json::Json)>,
+        items: Vec<(Option<alloc::string::String>, crate::func::json::Json)>,
     },
     // --- the built-in window functions (window.c) ---
     /// `row_number()`.
@@ -126,7 +126,7 @@ pub(crate) enum AggCtx {
     Noop,
     /// An aggregate registered on the connection
     /// (`Connection::register_aggregate_function`: its `xStep` / `xFinal`).
-    App(alloc::boxed::Box<dyn crate::exec::AggregateFunction>),
+    App(alloc::boxed::Box<dyn crate::connection::AggregateFunction>),
 }
 
 /// The `struct CallCount` window functions.
@@ -285,10 +285,10 @@ impl AggCtx {
             AggCtx::JsonArray { items, .. } => items.push(json_of(&argv[0])),
             AggCtx::JsonObject { items, .. } => {
                 if argv[0].flags & MEM_NULL == 0 {
-                    let k = crate::exec::eval::to_text(&argv[0].to_value());
+                    let k = crate::func::ops::to_text(&argv[0].to_value());
                     items.push((Some(k), json_of(&argv[1])));
                 } else {
-                    items.push((None, crate::exec::json::Json::Null));
+                    items.push((None, crate::func::json::Json::Null));
                 }
             }
             AggCtx::RowNumber(n) => *n += 1,
@@ -447,11 +447,11 @@ impl AggCtx {
             AggCtx::DecimalSum(acc) => out.set_value(&acc.finalize()),
             AggCtx::GeopolyBBox(acc) => crate::vtab::vm_geopoly::bbox_final(acc, out),
             AggCtx::JsonArray { blob, items } => {
-                let j = crate::exec::json::Json::Array(items.clone());
+                let j = crate::func::json::Json::Array(items.clone());
                 json_result(out, j, *blob);
             }
             AggCtx::JsonObject { blob, items } => {
-                let j = crate::exec::json::Json::Object(
+                let j = crate::func::json::Json::Object(
                     items
                         .iter()
                         .filter_map(|(k, v)| k.clone().map(|k| (k, None, v.clone())))
@@ -543,14 +543,14 @@ impl AggCtx {
 
 /// An argument as a JSON value (`jsonAppendSqlValue`): text carrying the
 /// JSON subtype is embedded as JSON.
-fn json_of(m: &Mem) -> crate::exec::json::Json {
+fn json_of(m: &Mem) -> crate::func::json::Json {
     let subtype =
         m.flags & MEM_SUBTYPE != 0 && m.e_subtype == JSON_SUBTYPE && m.flags & MEM_STR != 0;
-    crate::exec::func::arg_to_json_with_subtype(&m.to_value(), subtype)
+    crate::func::arg_to_json_with_subtype(&m.to_value(), subtype)
 }
 
 /// The result of a JSON aggregate: text with the JSON subtype, or JSONB.
-fn json_result(out: &mut Mem, j: crate::exec::json::Json, blob: bool) {
+fn json_result(out: &mut Mem, j: crate::func::json::Json, blob: bool) {
     if blob {
         out.set_blob(&j.to_jsonb());
     } else {

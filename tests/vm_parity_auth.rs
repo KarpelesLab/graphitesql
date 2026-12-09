@@ -142,7 +142,6 @@ fn returns_rows(sql: &str) -> bool {
 /// graphitesql's outcome of each of `stmts`, on the VM.
 fn ours(setup: &[&str], stmts: &[&str]) -> Vec<Outcome> {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vm(true);
     for s in setup {
         let r = if returns_rows(s) {
             c.query(s).map(|_| ())
@@ -177,9 +176,6 @@ fn ours(setup: &[&str], stmts: &[&str]) -> Vec<Outcome> {
             c.execute(s).map(|_| ())
         };
         let mut o = log.borrow().clone();
-        if !c.vm_compiles(s) {
-            eprintln!("(not on the VM: {s} {:?})", c.vm_compile_error(s));
-        }
         if r.is_err() {
             o.push("ERROR".into());
         }
@@ -397,8 +393,7 @@ fn temp_and_attached() {
     );
 }
 
-/// The legacy sequence generator served these before; they stay byte-equal
-/// on the VM.
+/// Views and triggers: the authorizer callback sequence stays byte-equal.
 #[test]
 fn views_and_triggers() {
     check(
@@ -423,7 +418,6 @@ fn views_and_triggers() {
 #[test]
 fn deny_and_ignore() {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vm(true);
     for s in [
         "CREATE TABLE t(a, b);",
         "INSERT INTO t VALUES(1, 2), (3, 4);",
@@ -575,7 +569,6 @@ fn check_rows(script: &[&str]) {
     }
     let want = oracle_rows(script);
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vm(true);
     let mut bad = Vec::new();
     for (s, w) in script.iter().zip(&want) {
         let r = if returns_rows(s) {

@@ -1,5 +1,5 @@
 /*
-** C API test of SELECTs running on the VM (`GRAPHITESQL_VM=1`): `sqlite3_step`
+** C API test of SELECTs running on the VM: `sqlite3_step`
 ** returns the rows of the VM program one at a time (no materialised result),
 ** `sqlite3_reset` + rebinding re-runs the cached program, and writes made by
 ** other statements of the same connection between two steps are seen the way

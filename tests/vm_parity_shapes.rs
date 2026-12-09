@@ -1,5 +1,4 @@
-//! Parity gates for SELECT / DML / expression shapes the SQLite-port VM used
-//! to decline (`Error::Unsupported`) and leave to the legacy executor:
+//! Parity gates for SELECT / DML / expression shapes of the SQLite-port VM:
 //! constant-propagated columns (`EP_FixedCol`), `DB.TABLE.COLUMN`
 //! references, indexes on VIRTUAL generated columns, `xInverse` of the
 //! percentile / `decimal_sum` window aggregates, DEFAULT values (functions,
@@ -656,8 +655,6 @@ fn run_cases(tag: &str, cases: &[Case], fk: bool) {
         oracle(&odb, c.schema, true).expect("schema");
         std::fs::copy(&odb, &gdb).unwrap();
         let mut conn = Connection::open(gdb.to_str().unwrap()).unwrap();
-        // These are VM gates: run on the VM even under GRAPHITESQL_VM=0.
-        conn.set_use_vm(true);
         if fk {
             conn.execute("PRAGMA foreign_keys=ON").unwrap();
         }
@@ -723,7 +720,6 @@ fn run_cases(tag: &str, cases: &[Case], fk: bool) {
 #[test]
 fn app_functions_run_on_the_vm() {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vm(true);
     c.register_function("twice", |args| match args.first() {
         Some(Value::Integer(i)) => Ok(Value::Integer(i * 2)),
         _ => Ok(Value::Null),

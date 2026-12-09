@@ -1,22 +1,13 @@
-//! A window-function `SELECT` whose `FROM` source is a **table-valued function** now
-//! runs on the VDBE (Track B5c-4 extension). `run_window_vdbe` resolves the TVF's
-//! *visible* column model through `tvf_rows` (masking the hidden `json`/`root` input
-//! columns), and the base scan materializes the rows through `scan_one`'s TVF branch,
-//! so columns and rows stay in lockstep. The window evaluation runs in the shared
-//! `finish_from_rows` tail, exactly as for a plain-table or view window source.
+//! A window-function `SELECT` whose `FROM` source is a **table-valued function**:
+//! the TVF's *visible* column model (the hidden `json`/`root` input columns
+//! masked) feeds the window evaluation exactly as a plain-table or view window
+//! source does.
 //!
 //! Covered sources: `generate_series(start[,stop[,step]])`, `json_each` / `json_tree`,
-//! and the table-valued `pragma_<name>(arg)` form.
+//! and the table-valued `pragma_<name>(arg)` form, plus a TVF inside a join
+//! window source and a `rowid` reference over `generate_series`.
 //!
-//! A TVF inside a *join* window source also runs now (its columns resolve through
-//! `window_join_source_columns`), asserted by `tvf_in_cross_join_window_runs_on_vdbe`.
-//!
-//! Deferred to the tree-walker (asserted separately), never run wrong:
-//!   * a `rowid` reference over the TVF — a TVF row has no rowid (like a derived / CTE
-//!     / view window source), so any `rowid`/`_rowid_`/`oid` reference defers.
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE handled the
-//! TVF window source. Checked against the tree-walker and sqlite3 3.50.4.
+//! Checked against the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
@@ -43,6 +34,11 @@ const QUERIES: &[&str] = &[
     "SELECT type, rank() OVER (ORDER BY type) FROM json_tree('[1,2]') ORDER BY 1, 2",
     // A window over the table-valued pragma_<name>(arg) form.
     "SELECT name, count(*) OVER () FROM pragma_table_info('t') ORDER BY 1",
+    // A `rowid` reference over generate_series (its rowid is the value).
+    "SELECT value, sum(value) OVER () FROM generate_series(1,3) WHERE rowid > 0 ORDER BY 1",
+    // A TVF inside a (cross) join window source.
+    "SELECT t.g, s.value, sum(s.value) OVER () FROM t JOIN generate_series(1,2) s \
+     ORDER BY 1, 2",
 ];
 
 fn conn() -> Connection {
@@ -61,19 +57,8 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
-    }
-}
-
-#[test]
-fn window_tvf_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the VDBE scanned the TVF.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
     }
 }
 
@@ -85,8 +70,8 @@ fn window_tvf_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -105,26 +90,6 @@ fn window_tvf_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
-}
-
-#[test]
-fn rowid_over_tvf_window_defers() {
-    let c = conn();
-    // A TVF row has no rowid; a `rowid` reference in the window query defers.
-    let q = "SELECT value, sum(value) OVER () FROM generate_series(1,3) WHERE rowid > 0";
-    assert!(c.query_vdbe(q).is_err(), "expected VDBE fallback for {q}");
-}
-
-#[test]
-fn tvf_in_cross_join_window_runs_on_vdbe() {
-    let c = conn();
-    // A TVF inside a (comma / cross) join window source now resolves its columns via
-    // `window_join_source_columns` and runs on the VDBE — matching the tree-walker.
-    let q = "SELECT t.g, s.value, sum(s.value) OVER () FROM t JOIN generate_series(1,2) s \
-             ORDER BY 1, 2";
-    let got = c.query_vdbe(q).unwrap().rows;
-    let want = c.query(q).unwrap().rows;
-    assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
 }

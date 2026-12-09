@@ -4,12 +4,11 @@
 //! * `trigger_explain_matches_sqlite`: `EXPLAIN` of every corpus statement
 //!   (main program and trigger sub-programs) must be byte-identical to the
 //!   `sqlite3` 3.55.0 oracle's listing.
-//! * `trigger_results_match_sqlite_and_legacy`: a DML script runs on the
-//!   oracle, on graphite with the VM forced on, and on graphite's legacy
-//!   engine; after every statement the outcome, `changes()`, and every
-//!   table's content must agree, and the VM-written file must pass the
-//!   oracle's `PRAGMA integrity_check`. Every script statement must compile
-//!   on the VM (unless listed in `LEGACY_OK`).
+//! * `trigger_results_match_sqlite`: a DML script runs on the oracle and on
+//!   graphite; after every statement the outcome, `changes()`, and every
+//!   table's content must agree, and the graphite-written file must pass the
+//!   oracle's `PRAGMA integrity_check`. The VM code generator must not
+//!   report any script statement as unsupported.
 
 #![cfg(feature = "std")]
 
@@ -101,10 +100,6 @@ const CORPUS: &[&str] = &[
     "delete from ru returning a",
     "insert into ru values(1, 2, 'x') returning b",
 ];
-
-/// Corpus/script statements allowed not to compile on the VM yet (when they
-/// do compile they must still match).
-const NOT_YET: &[&str] = &[];
 
 fn tmpdb(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -204,9 +199,6 @@ fn explain_corpus(schema: &[&str], corpus: &[&str], pragmas: &str, tag: &str) ->
             }
             graphite_explain_conn(&conn, sql)
         };
-        if NOT_YET.contains(sql) && got == "(does not compile on the VM)" {
-            continue;
-        }
         if want != got {
             failures.push(format!(
                 "--- {sql}\n=== sqlite3:\n{want}\n=== graphite:\n{got}\n"
@@ -321,22 +313,6 @@ const SCRIPT: &[&str] = &[
     "update or replace ru set b = 2 where a = 2",
 ];
 
-/// Script statements the VM declines today (they run on legacy).
-const LEGACY_OK: &[&str] = &[];
-
-/// Statements on which the legacy engine is known to diverge from sqlite3
-/// (the VM matches it): from the first one on, a script is compared against
-/// the oracle only.
-///
-/// * Legacy deletes REPLACE's conflicting rows without firing their DELETE
-///   triggers, even with `recursive_triggers` on.
-/// * Legacy accepts a REPLACE whose deleted parent row is the target of a
-///   child's `ON DELETE SET DEFAULT` (sqlite3 fails the FK check).
-const LEGACY_DIVERGES: &[&str] = &[
-    "insert or replace into ru values(3, 2, 'c')",
-    "insert or replace into p values(30, 'd2', 8)",
-];
-
 /// `.mode quote` rendering of a value.
 fn quote(v: &Value) -> String {
     match v {
@@ -423,66 +399,35 @@ fn oracle_dump(db: &Path, tables: &[&str]) -> String {
         .join("\n")
 }
 
-/// Run `script` on the oracle, the VM and the legacy engine; returns the
-/// failures and the number of statements that ran on the VM.
+/// Run `script` on the oracle and on graphite; returns the failures.
 fn run_script(
     tag: &str,
     schema: &[&str],
     tables: &[&str],
     pragmas: &[&str],
     script: &[&str],
-    legacy_ok: &[&str],
-) -> (Vec<String>, usize, usize) {
-    let (odb, vdb, ldb) = (
-        tmpdb(&format!("{tag}-oracle")),
-        tmpdb(&format!("{tag}-vm")),
-        tmpdb(&format!("{tag}-legacy")),
-    );
+) -> Vec<String> {
+    let (odb, vdb) = (tmpdb(&format!("{tag}-oracle")), tmpdb(&format!("{tag}-vm")));
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    let mut legacy = Connection::create(ldb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
-    legacy.set_use_vm(false);
     for p in pragmas {
         vm.execute(p).unwrap();
-        legacy.execute(p).unwrap();
     }
     let opragmas: String = pragmas.iter().map(|p| format!("{p}; ")).collect();
     create_schema(&odb, schema);
     for ddl in schema {
         vm.execute(ddl).unwrap();
-        legacy.execute(ddl).unwrap();
     }
     let mut failures = Vec::new();
-    let mut on_vm = 0;
-    let mut checked = 0;
-    let mut compare_legacy = true;
     for sql in script {
-        checked += 1;
-        compare_legacy &= !LEGACY_DIVERGES.contains(sql);
-        if vm.vm_compiles(sql) {
-            on_vm += 1;
-        } else if !legacy_ok.contains(sql) && !NOT_YET.contains(sql) {
-            failures.push(format!("--- {sql}\nVM does not compile it"));
+        if let Err(graphitesql::Error::Unsupported(m)) = vm.vm_compile_error(sql) {
+            failures.push(format!("--- {sql}\nVM does not compile it: {m}"));
         }
         let want = oracle_run(&odb, &opragmas, sql);
         let (got_vm, err_vm) = graphite_run(&mut vm, sql);
-        let (got_legacy, err_legacy) = graphite_run(&mut legacy, sql);
         if want != got_vm {
             failures.push(format!(
                 "--- {sql}\nsqlite3: {want}\nvm:      {got_vm} {err_vm:?}"
             ));
-        }
-        let code_differs = err_vm.as_ref().map(|e| e.0) != err_legacy.as_ref().map(|e| e.0);
-        if compare_legacy && (got_vm != got_legacy || code_differs) {
-            failures.push(format!(
-                "--- {sql}\nlegacy: {got_legacy} {err_legacy:?}\nvm:     {got_vm} {err_vm:?}"
-            ));
-        }
-        if let (Some(a), Some(b)) = (&err_vm, &err_legacy)
-            && compare_legacy
-            && a.1 != b.1
-        {
-            failures.push(format!("--- {sql}\nerror text: legacy {b:?} vm {a:?}"));
         }
         let ic = oracle_rows(&vdb, "pragma integrity_check");
         if ic != "'ok'" {
@@ -491,15 +436,9 @@ fn run_script(
             ));
             break;
         }
-        let (dv, dl, dor) = (
-            graphite_dump(&vm, tables),
-            graphite_dump(&legacy, tables),
-            oracle_dump(&odb, tables),
-        );
-        if dv != dor || (compare_legacy && dv != dl) {
-            failures.push(format!(
-                "--- after {sql}\nsqlite3:\n{dor}\nvm:\n{dv}\nlegacy:\n{dl}"
-            ));
+        let (dv, dor) = (graphite_dump(&vm, tables), oracle_dump(&odb, tables));
+        if dv != dor {
+            failures.push(format!("--- after {sql}\nsqlite3:\n{dor}\nvm:\n{dv}"));
             // Later dumps would repeat the same divergence.
             break;
         }
@@ -509,38 +448,32 @@ fn run_script(
     if ic != "'ok'" {
         failures.push(format!("integrity_check of the VM database: {ic}"));
     }
-    for p in [&odb, &vdb, &ldb] {
+    for p in [&odb, &vdb] {
         let _ = std::fs::remove_file(p);
     }
-    (failures, on_vm, checked)
+    failures
 }
 
 #[test]
-fn trigger_results_match_sqlite_and_legacy() {
+fn trigger_results_match_sqlite() {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 CLI not found; skipping");
         return;
     }
-    let (mut failures, mut on_vm, mut checked) =
-        run_script("results", SCHEMA, TABLES, &[], SCRIPT, LEGACY_OK);
-    let (f2, v2, c2) = run_script(
+    let mut failures = run_script("results", SCHEMA, TABLES, &[], SCRIPT);
+    failures.extend(run_script(
         "results-rec",
         SCHEMA,
         TABLES,
         &["pragma recursive_triggers = 1"],
         RECURSIVE_SCRIPT,
-        LEGACY_OK,
-    );
-    failures.extend(f2);
-    on_vm += v2;
-    checked += c2;
+    ));
     assert!(
         failures.is_empty(),
-        "{} failures ({on_vm} of {checked} statements ran on the VM):\n{}",
+        "{} failures:\n{}",
         failures.len(),
         failures.join("\n")
     );
-    eprintln!("{on_vm} of {checked} DML statements ran on the VM");
 }
 
 /// Run with `PRAGMA recursive_triggers = 1`.
@@ -665,26 +598,24 @@ const FK_SCRIPT: &[&str] = &[
 ];
 
 #[test]
-fn fkey_results_match_sqlite_and_legacy() {
+fn fkey_results_match_sqlite() {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 CLI not found; skipping");
         return;
     }
-    let (failures, on_vm, checked) = run_script(
+    let failures = run_script(
         "fk",
         FK_SCHEMA,
         FK_TABLES,
         &["pragma foreign_keys = 1"],
         FK_SCRIPT,
-        LEGACY_OK,
     );
     assert!(
         failures.is_empty(),
-        "{} failures ({on_vm} of {checked} statements ran on the VM):\n{}",
+        "{} failures:\n{}",
         failures.len(),
         failures.join("\n")
     );
-    eprintln!("{on_vm} of {checked} FK statements ran on the VM");
 }
 
 /// Deferred keys inside a transaction: the VM leaves the violation to
@@ -697,7 +628,6 @@ fn fkey_deferred_in_transaction() {
     }
     let db = tmpdb("fk-tx");
     let mut c = Connection::create(db.to_str().unwrap()).unwrap();
-    c.set_use_vm(true);
     c.execute("pragma foreign_keys = 1").unwrap();
     for ddl in FK_SCHEMA {
         c.execute(ddl).unwrap();

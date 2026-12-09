@@ -1,7 +1,7 @@
 //! Parity gates for the FTS3 tokenizers on the VM (`simple`, `porter`,
 //! `unicode61`, through the `fts3tokenize` module) and `fts3_tokenizer()`:
 //! each script runs through the real `sqlite3` (3.55.0) shell and the
-//! `graphitesql` shell with `GRAPHITESQL_VM=1`, on fresh databases, and
+//! `graphitesql` shell, on fresh databases, and
 //! the two outputs must be identical — results, error messages and
 //! `EXPLAIN QUERY PLAN`.
 
@@ -26,13 +26,10 @@ fn tmpdb(tag: &str) -> PathBuf {
 }
 
 /// Run `script` through `cmd` on `db`: stdout and stderr.
-fn run(cmd: &str, vm: bool, db: &PathBuf, script: &str) -> String {
+fn run(cmd: &str, db: &PathBuf, script: &str) -> String {
     use std::io::Write;
     let mut c = Command::new(cmd);
     c.arg(db);
-    if vm {
-        c.env("GRAPHITESQL_VM", "1");
-    }
     let mut child = c
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -60,8 +57,8 @@ fn check(tag: &str, script: &str) {
     }
     let a = tmpdb(&format!("{tag}_a"));
     let b = tmpdb(&format!("{tag}_b"));
-    let want = run("sqlite3", false, &a, script);
-    let got = run(env!("CARGO_BIN_EXE_graphitesql"), true, &b, script);
+    let want = run("sqlite3", &a, script);
+    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, script);
     let _ = std::fs::remove_file(&a);
     let _ = std::fs::remove_file(&b);
     if want != got {

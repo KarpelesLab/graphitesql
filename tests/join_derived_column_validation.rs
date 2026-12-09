@@ -124,11 +124,17 @@ fn rowid_and_wildcard_rules() {
         ),
         "no such table: bad"
     );
-    // NOTE: a bare `rowid` or a `u.rowid` over a base-table source binds to that
-    // table's rowid in sqlite; this check correctly does *not* reject either, but
-    // graphite's tree-walker cannot yet *execute* a (bare or qualified) rowid over
-    // any join (even a plain base/base one) — a separate, pre-existing gap. So
-    // those are intentionally not asserted runnable here.
+    // A bare `rowid` or a `u.rowid` binds to the base-table source's rowid
+    // (sqlite3: `1|1`), so neither is rejected.
+    assert_eq!(
+        c.query("SELECT rowid, u.rowid FROM (SELECT a FROM t) x JOIN u ON x.a = u.c")
+            .unwrap()
+            .rows,
+        [[
+            graphitesql::Value::Integer(1),
+            graphitesql::Value::Integer(1)
+        ]]
+    );
 }
 
 #[test]
@@ -193,6 +199,7 @@ fn matches_sqlite_cli() {
         "SELECT u.bad FROM (SELECT a FROM t) x JOIN u ON x.a=u.c;",
         "SELECT q.a FROM (SELECT a FROM t) x JOIN u ON x.a=u.c;",
         "SELECT x.rowid FROM (SELECT a FROM t) x JOIN u ON x.a=u.c;",
+        "SELECT rowid, u.rowid FROM (SELECT a FROM t) x JOIN u ON x.a=u.c;",
         "SELECT bad.* FROM (SELECT a FROM t) x JOIN u ON x.a=u.c;",
         "SELECT a FROM (SELECT a FROM t) x JOIN u ON x.a=u.c GROUP BY zzz;",
         "SELECT a FROM (SELECT a FROM t) x JOIN u ON x.a=u.c ORDER BY nope;",

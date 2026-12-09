@@ -7,8 +7,8 @@
 //! an empty field). Graphite opens the same database file, so root pages and
 //! the schema cookie agree.
 //!
-//! Statements the VM does not compile yet are not in the corpus: the corpus
-//! is the list of shapes that run on the VM.
+//! The corpus is the list of statement shapes whose listing is known to
+//! match; add new shapes as their code generation reaches parity.
 
 #![cfg(feature = "std")]
 
@@ -101,8 +101,7 @@ const CORPUS: &[&str] = &[
     "update t set c='y' where a=5",
     "update u set x = x + 1 where z = 'q'",
     "update t set b = 9 where c = 'z'",
-    // Not yet: "update w set q = q + 1 where p = 'a'" (two-pass UPDATE with
-    // an ephemeral rowid table; the VM declines and the legacy engine runs it).
+    "update w set q = q + 1 where p = 'a'",
     "update w set r = null",
     "update w set p = 'n' where q = 1",
     "update t set c = b where b > 3",

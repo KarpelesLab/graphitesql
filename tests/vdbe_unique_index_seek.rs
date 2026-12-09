@@ -1,25 +1,14 @@
-//! B5b-2 (live inner cursor, secondary index): an INNER/LEFT equi-join whose
-//! `ON` binds a joined table's single-column **UNIQUE** index (`… JOIN t ON o.x =
-//! t.c`, `c` UNIQUE) seeks the single matching inner row with a *live* index
-//! cursor (`index_seek_fetch` → `TableCursor::seek`) instead of materializing and
-//! scanning the whole inner table — the same live-cursor path the INTEGER PRIMARY
-//! KEY seek uses, generalized to any single-column unique BINARY index (an inline
-//! `UNIQUE`/`PRIMARY KEY` autoindex or a `CREATE UNIQUE INDEX`).
+//! An INNER/LEFT equi-join whose `ON` binds a joined table's single-column
+//! **UNIQUE** index (`… JOIN t ON o.x = t.c`, `c` UNIQUE — an inline
+//! `UNIQUE`/`PRIMARY KEY` autoindex or a `CREATE UNIQUE INDEX`) can seek the
+//! single matching inner row through the index. The seek and the re-checked
+//! `ON` `=` must agree exactly (no dropped matches, correct NULL padding),
+//! including over a left-deep chain mixing rowid and unique-index seeks.
 //!
-//! Uniqueness keeps the "≤ 1 inner row per outer row" invariant the null-pad /
-//! `ON`-re-check logic relies on. The path is guarded to equal affinity on the
-//! two sides and BINARY collation on both the column and the index, so the index
-//! seek and the re-checked `ON` `=` agree exactly (no dropped matches). It
-//! generalizes to a bounded left-deep chain, mixing rowid and unique-index seeks.
-//!
-//! `query_vdbe` errors on any fallback to the tree-walker, so a passing
-//! `query_vdbe` proves the query routed onto this VDBE path. Each query is checked
-//! three ways: it routes on the VDBE, it equals the tree-walker
-//! (`set_use_vdbe(false)`), and it equals the sqlite3 CLI.
+//! Each query's output is compared against the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
-use graphitesql::Connection;
 use std::process::Command;
 
 fn sqlite3_available() -> bool {
@@ -36,8 +25,8 @@ const SCHEMA: &str = "CREATE TABLE o(x INTEGER, w TEXT, y TEXT);\
      INSERT INTO t VALUES(1,10,'p','ten'),(2,20,'q','twenty'),(3,50,'z','fifty');\
      CREATE UNIQUE INDEX ud ON t(d);";
 
-/// Queries that must route onto the live unique-index-seek path.
-const VDBE_QUERIES: &[&str] = &[
+/// Queries whose join can seek the inner table by a unique index.
+const QUERIES: &[&str] = &[
     // Inline UNIQUE column `c` (INTEGER), either operand order.
     "SELECT o.y, t.nm FROM o JOIN t ON o.x = t.c ORDER BY o.y",
     "SELECT o.y, t.nm FROM o JOIN t ON t.c = o.x ORDER BY o.y",
@@ -56,33 +45,6 @@ const VDBE_QUERIES: &[&str] = &[
     "SELECT o.y, t.nm FROM o LEFT JOIN t ON o.w = t.d ORDER BY o.y, t.nm",
 ];
 
-fn setup() -> Connection {
-    let mut c = Connection::open_memory().unwrap();
-    for stmt in SCHEMA.split(';') {
-        if !stmt.trim().is_empty() {
-            c.execute(stmt).unwrap();
-        }
-    }
-    c
-}
-
-#[test]
-fn unique_index_seek_routes_and_matches_tree_walker() {
-    let c = setup();
-    for q in VDBE_QUERIES {
-        // Routes onto the VDBE (errors on any fallback to the tree-walker).
-        let vdbe = c
-            .query_vdbe(q)
-            .unwrap_or_else(|e| panic!("expected VDBE routing for `{q}`: {e:?}"));
-        // Tree-walker (source of truth).
-        c.set_use_vdbe(false);
-        let tw = c.query(q).unwrap();
-        c.set_use_vdbe(true);
-        assert_eq!(vdbe.rows, tw.rows, "VDBE vs tree-walker rows for `{q}`");
-        assert_eq!(vdbe.columns, tw.columns, "columns for `{q}`");
-    }
-}
-
 fn cli_rows(bin: &str, sql: &str) -> String {
     let full = format!("{SCHEMA} {sql}");
     let out = Command::new(bin)
@@ -100,7 +62,7 @@ fn unique_index_seek_matches_sqlite3() {
         return;
     }
     let g = env!("CARGO_BIN_EXE_graphitesql");
-    for q in VDBE_QUERIES {
+    for q in QUERIES {
         assert_eq!(
             cli_rows("sqlite3", q),
             cli_rows(g, q),
@@ -124,30 +86,6 @@ const CHAIN_QUERIES: &[&str] = &[
     "SELECT o.y, u.un FROM o JOIN t ON o.x = t.c JOIN u ON t.k = u.uid WHERE u.un <> 'u5' ORDER BY o.y",
     "SELECT count(*) FROM o JOIN t ON o.x = t.c JOIN u ON t.k = u.uid",
 ];
-
-fn setup_chain() -> Connection {
-    let mut c = Connection::open_memory().unwrap();
-    for stmt in CHAIN.split(';') {
-        if !stmt.trim().is_empty() {
-            c.execute(stmt).unwrap();
-        }
-    }
-    c
-}
-
-#[test]
-fn mixed_chain_routes_and_matches_tree_walker() {
-    let c = setup_chain();
-    for q in CHAIN_QUERIES {
-        let vdbe = c
-            .query_vdbe(q)
-            .unwrap_or_else(|e| panic!("expected VDBE routing for `{q}`: {e:?}"));
-        c.set_use_vdbe(false);
-        let tw = c.query(q).unwrap();
-        c.set_use_vdbe(true);
-        assert_eq!(vdbe.rows, tw.rows, "VDBE vs tree-walker rows for `{q}`");
-    }
-}
 
 #[test]
 fn mixed_chain_matches_sqlite3() {

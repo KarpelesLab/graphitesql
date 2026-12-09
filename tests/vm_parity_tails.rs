@@ -1,5 +1,5 @@
-//! Parity gates for the last statements the VM used to hand to the legacy
-//! executor (ROADMAP §3.1 "VM-declines"): `sqlite_offset()` (OP_Offset),
+//! Parity gates for a tail of rarely-used statement shapes: `sqlite_offset()`
+//! (OP_Offset),
 //! subqueries in RETURNING (`sqlite3ProcessReturningSubqueries`), column
 //! DEFAULTs read back through `valueFromExpr` (a real or over-long integer
 //! literal on a TEXT column, `DEFAULT -0x8000000000000000` and over-long hex
@@ -7,9 +7,8 @@
 //! codes them), and the rest of the tail list.
 //!
 //! Each script runs through the real `sqlite3` (3.55.0) shell and the
-//! `graphitesql` shell (VM forced on) on fresh databases; the two outputs
-//! must be identical, and no statement of the script may fall back to the
-//! legacy executor (`GRAPHITESQL_VM_TRACE`).
+//! `graphitesql` shell on fresh databases; the two outputs must be
+//! identical.
 
 #![cfg(feature = "std")]
 
@@ -32,14 +31,10 @@ fn tmp(tag: &str, ext: &str) -> PathBuf {
 }
 
 /// Run `script` through `cmd` on `db` (stdout then stderr).
-fn run(cmd: &str, db: &Path, trace: Option<&Path>, script: &str) -> String {
+fn run(cmd: &str, db: &Path, script: &str) -> String {
     use std::io::Write;
-    let mut c = Command::new(cmd);
-    c.arg(db);
-    if let Some(t) = trace {
-        c.env("GRAPHITESQL_VM", "1").env("GRAPHITESQL_VM_TRACE", t);
-    }
-    let mut child = c
+    let mut child = Command::new(cmd)
+        .arg(db)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -59,25 +54,17 @@ fn run(cmd: &str, db: &Path, trace: Option<&Path>, script: &str) -> String {
     )
 }
 
-/// Both shells agree on `script`, and the VM ran every statement of it.
+/// Both shells agree on `script`.
 fn check(tag: &str, script: &str) {
-    check_allowing(tag, script, &[]);
-}
-
-/// [`check`], except for the statements that fall back for one of the
-/// `allowed` reasons (shapes the VM does not cover yet, not under test).
-fn check_allowing(tag: &str, script: &str, allowed: &[&str]) {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 not available; skipping");
         return;
     }
     let a = tmp(&format!("{tag}_a"), "db");
     let b = tmp(&format!("{tag}_b"), "db");
-    let t = tmp(tag, "trace");
-    let want = run("sqlite3", &a, None, script);
-    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, Some(&t), script);
-    let trace = std::fs::read_to_string(&t).unwrap_or_default();
-    for p in [&a, &b, &t] {
+    let want = run("sqlite3", &a, script);
+    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, script);
+    for p in [&a, &b] {
         let _ = std::fs::remove_file(p);
     }
     if want != got {
@@ -94,22 +81,6 @@ fn check_allowing(tag: &str, script: &str, allowed: &[&str]) {
             g.get(i)
         );
     }
-    // The shell's own start-up pragmas are not part of the script, and the
-    // CREATE TABLE shapes the DDL port does not cover yet are not under test.
-    let fallbacks: Vec<&str> = trace
-        .lines()
-        .filter(|l| {
-            !l.contains("PRAGMA function_list")
-                && !l.contains("PRAGMA module_list")
-                && !l.contains("vm: CREATE TABLE shape not ported")
-                && !allowed.iter().any(|a| l.contains(a))
-        })
-        .collect();
-    assert!(
-        fallbacks.is_empty(),
-        "{tag}: statements fell back to the legacy executor:\n{}",
-        fallbacks.join("\n")
-    );
 }
 
 #[test]
@@ -363,9 +334,8 @@ PRAGMA integrity_check;
 fn authorizer_residuals() {
     // REINDEX of several tables visits them in tblHash order; a DEFAULT's
     // calls (CURRENT_TIMESTAMP included) are reported as written; an
-    // INSTEAD OF trigger's NEW.x reads the view's column. (INSERT into a
-    // view still runs on the legacy engine.)
-    check_allowing(
+    // INSTEAD OF trigger's NEW.x reads the view's column.
+    check(
         "auth",
         "
 CREATE TABLE t(a, b DEFAULT CURRENT_TIMESTAMP, c DEFAULT (datetime('now')),
@@ -402,10 +372,6 @@ SELECT length(b), length(d), e, length(f) FROM t;
 EXPLAIN SELECT CURRENT_TIMESTAMP, current_date, CURRENT_TIME;
 PRAGMA integrity_check;
 ",
-        &[
-            "vm: table shape not ported\tINSERT INTO v",
-            "vm: table shape not ported\tINSERT INTO w",
-        ],
     );
 }
 
@@ -414,7 +380,7 @@ fn utf16_lone_surrogates_stored_raw() {
     // A blob CAST to text in a UTF-16 database is that text's bytes: an
     // unpaired surrogate is stored (and hex()'d, and CAST back) as is; a
     // function's result is translated (U+FFFD).
-    check_allowing(
+    check(
         "utf16",
         "
 PRAGMA encoding='UTF-16le';
@@ -433,7 +399,6 @@ UPDATE t SET a = a || 'x' WHERE rowid = 3;
 SELECT hex(data) FROM sqlite_dbpage WHERE pgno >= 2;
 PRAGMA integrity_check;
 ",
-        &["PRAGMA encoding='UTF-16le'"],
     );
 }
 

@@ -8,19 +8,17 @@
 //! * `explain_matches_sqlite`: `EXPLAIN` of every corpus statement must be
 //!   byte-identical to the `sqlite3` 3.55.0 oracle's listing.
 //! * `results_match_sqlite`: a DML script runs on the oracle and on
-//!   graphite with the VM forced on; after every statement the outcome,
-//!   `changes()`, and every table's content must agree, and the VM-written
-//!   file must pass the oracle's `PRAGMA integrity_check`. Every script
-//!   statement that is not a fixture must compile on the VM (unless listed
-//!   in `NOT_YET`).
+//!   graphite; after every statement the outcome, `changes()`, and every
+//!   table's content must agree, and the graphite-written file must pass the
+//!   oracle's `PRAGMA integrity_check`. The VM code generator must not
+//!   report any script statement as unsupported.
 //!
 //! `DML2_ONLY=<substring>` restricts both gates to matching statements
 //! (debugging aid).
 
 #![cfg(feature = "std")]
 
-use graphitesql::exec::eval::Params;
-use graphitesql::{Connection, Value};
+use graphitesql::{Connection, Params, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -142,25 +140,6 @@ const CORPUS: &[&str] = &[
     "insert into g(a, b) values(1, 5) on conflict(a) do update set b = excluded.b + 1",
     "insert into w1 values('a', 1, 2) on conflict(a) do update set b = excluded.b",
     "insert into w2 values(1, 2, 3) on conflict(b) do update set a = 9",
-];
-
-/// Corpus/script statements allowed not to compile on the VM yet (when they
-/// do compile they must still match).
-const NOT_YET: &[&str] = &[
-    // The planner does not use partial/expression indexes yet
-    // (whereUsablePartialIndex), and refuses VIRTUAL columns with indexes
-    // (the covering-index rewrite would need sqlite3StorageColumnToTable).
-    "update pi set b = 5",
-    "update gv set p = 5 where rowid = 1",
-    "update gv set r = 3",
-    // UPDATE of a WITHOUT ROWID table: OP_IdxInsert of the runtime does not
-    // overwrite an entry with the same PRIMARY KEY yet.
-    "insert into w1 values('a', 1, 2) on conflict(a) do update set b = excluded.b",
-    "insert into w1 values('a', 5, 2) on conflict(a) do update set b = excluded.b",
-    "insert into w2 values(1, 2, 3) on conflict(b) do update set a = 9",
-    "insert into w2 values(4, 2, 5) on conflict(b) do update set a = 9",
-    // Errors raised by the code generator (the legacy engine reports them).
-    "update g set c = 1",
 ];
 
 /// Tables dumped after every statement.
@@ -397,9 +376,6 @@ fn explain_matches_sqlite() {
     for sql in CORPUS.iter().filter(|s| selected(s)) {
         let want = oracle_explain(&db, sql, None);
         let got = graphite_explain(&db, sql, None);
-        if NOT_YET.contains(sql) && got == "(does not compile on the VM)" {
-            continue;
-        }
         if want != got {
             failures.push(format!(
                 "--- {sql}\n=== sqlite3:\n{want}\n=== graphite:\n{got}\n"
@@ -518,8 +494,7 @@ fn oracle_rows(db: &Path, sql: &str) -> String {
 
 fn graphite_run(conn: &mut Connection, sql: &str) -> String {
     if sql.contains(" returning ") {
-        // UPDATE/DELETE … RETURNING compile on the VM, but the router still
-        // runs them on the legacy engine.
+        // Collect the RETURNING rows too.
         return match conn.execute_returning(sql, &Params::default()) {
             Ok(r) => {
                 let mut lines: Vec<String> = r
@@ -581,18 +556,14 @@ fn results_match_sqlite() {
     }
     let (odb, vdb) = (tmpdb("oracle"), tmpdb("vm"));
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
     for ddl in SCHEMA {
         assert!(oracle_run(&odb, ddl).starts_with("ok"), "{ddl}");
         vm.execute(ddl).unwrap();
     }
     let mut failures = Vec::new();
-    let mut on_vm = 0;
     for sql in SCRIPT {
-        if vm.vm_compiles(sql) {
-            on_vm += 1;
-        } else if !NOT_YET.contains(sql) {
-            failures.push(format!("--- {sql}\nVM does not compile it"));
+        if let Err(graphitesql::Error::Unsupported(m)) = vm.vm_compile_error(sql) {
+            failures.push(format!("--- {sql}\nVM does not compile it: {m}"));
         }
         let want = oracle_run(&odb, sql);
         let got = graphite_run(&mut vm, sql);
@@ -627,10 +598,8 @@ fn results_match_sqlite() {
     }
     assert!(
         failures.is_empty(),
-        "{} failures ({on_vm} of {} statements ran on the VM):\n{}",
+        "{} failures:\n{}",
         failures.len(),
-        SCRIPT.len(),
         failures.join("\n")
     );
-    eprintln!("{on_vm} of {} statements ran on the VM", SCRIPT.len());
 }

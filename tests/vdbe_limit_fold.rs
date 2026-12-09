@@ -1,10 +1,7 @@
-//! The VDBE folds a `LIMIT`/`OFFSET` that is a constant expression of
-//! deterministic, stateless scalar functions (`abs`, `round`, `length`, …), not
-//! just an integer literal. This is a Track-B coverage step: it only moves the
-//! query onto the VDBE when the fold is provably safe; a clock/random/state
-//! function, or an argument referencing a column, bails to the tree-walker. The
-//! result is always identical to the tree-walker's (and to SQLite's), which is
-//! what this checks.
+//! A `LIMIT`/`OFFSET` may be a constant expression of deterministic, stateless
+//! scalar functions (`abs`, `round`, `length`, …), not just an integer literal.
+//! A clock function is not folded and yields SQLite's datatype-mismatch error.
+//! Expected values match the sqlite3 3.55 CLI.
 
 #![cfg(feature = "std")]
 
@@ -74,9 +71,9 @@ fn mixed_arithmetic_and_function() {
 
 #[test]
 fn non_foldable_limit_still_correct() {
-    // A clock function in LIMIT must not be folded (it would diverge from the
-    // tree-walker); it bails and produces the same datatype-mismatch error SQLite
-    // gives, rather than a silently-wrong row count.
+    // A clock function in LIMIT must not be folded; it produces the same
+    // datatype-mismatch error SQLite gives, rather than a silently-wrong row
+    // count.
     let conn = setup();
     let err = conn
         .query("SELECT v FROM t LIMIT datetime('now')")
@@ -88,16 +85,11 @@ fn non_foldable_limit_still_correct() {
 }
 
 #[test]
-fn limit_via_vdbe_matches_tree_walker() {
-    // Explicit parity: the VDBE result must equal the tree-walker's for the same
-    // folded LIMIT.
+fn limit_abs_function_returns_four_rows() {
+    // sqlite3: SELECT v FROM t ORDER BY v LIMIT abs(-4) -> 1,2,3,4
     let conn = setup();
-    let via_vdbe = conn
-        .query("SELECT v FROM t ORDER BY v LIMIT abs(-4)")
-        .unwrap();
-    let via_tree = conn
-        .query_vdbe("SELECT v FROM t ORDER BY v LIMIT abs(-4)")
-        .unwrap();
-    assert_eq!(via_vdbe.rows, via_tree.rows);
-    assert_eq!(via_vdbe.rows.len(), 4);
+    assert_eq!(
+        ints(&conn, "SELECT v FROM t ORDER BY v LIMIT abs(-4)"),
+        [1, 2, 3, 4]
+    );
 }

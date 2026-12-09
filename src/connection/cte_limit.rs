@@ -218,7 +218,7 @@ fn arm_exprs(sel: &Select) -> Vec<&Expr> {
 }
 
 fn expr_subselects(e: &Expr, f: &mut dyn FnMut(&Select)) {
-    super::window::visit(e, &mut |n| match n {
+    super::walk::visit(e, &mut |n| match n {
         Expr::Subquery(s) | Expr::Exists { select: s, .. } | Expr::InSelect { select: s, .. } => {
             f(s)
         }

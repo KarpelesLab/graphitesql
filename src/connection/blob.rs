@@ -247,7 +247,7 @@ impl Connection {
         }
         let needle = format!("column: \"{}\"", cname.to_ascii_lowercase());
         let refs_col = |e: &Expr| format!("{e:?}").to_ascii_lowercase().contains(&needle);
-        let meta = self.table_meta_in(schema, table, None)?;
+        let meta = self.table_meta_in(schema, table)?;
         let col = meta
             .columns
             .iter()
@@ -388,9 +388,9 @@ impl Blob {
             return Err(Error::Error(format!("cannot open virtual table: {table}")));
         }
         let meta = if dbref == DbRef::Main {
-            conn.table_meta(&name, None)?
+            conn.table_meta(&name)?
         } else {
-            conn.table_meta_in(schema, &name, None)?
+            conn.table_meta_in(schema, &name)?
         };
         if meta.without_rowid {
             return Err(Error::Error(format!(

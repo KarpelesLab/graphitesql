@@ -9,10 +9,8 @@
 //! allocation, label resolution), and the same interpreter semantics. The
 //! test of fidelity is mechanical: `EXPLAIN <stmt>` must list **byte-identical**
 //! rows to the `sqlite3` 3.55.0 oracle, and the program must produce the
-//! oracle's results. The tree-walking executor in `crate::exec` and its custom
-//! register VM (`exec/vdbe.rs`) are the **legacy** engine; they keep serving
-//! every statement this VM does not compile yet, and are deleted once the VM
-//! covers everything.
+//! oracle's results. It is the only engine: every statement runs as a VDBE
+//! program (the earlier tree-walking executor has been deleted).
 //!
 //! # Layout (codegen / planner / vdbe)
 //!
@@ -54,8 +52,8 @@
 //! each function's doc comment cites the C function it ports, so a reader can
 //! diff the Rust against the C line by line. When the C code has a branch the
 //! port does not cover yet, the port returns `crate::Error::Unsupported` at
-//! that branch (never an approximation): the router then falls back to the
-//! legacy engine, so partial ports are always safe to land.
+//! that branch (never an approximation), which the statement reports as its
+//! error.
 //!
 //! # Data structures (performance)
 //!
@@ -83,24 +81,17 @@
 //! storage-only optimisation that does not change any VM code.
 //!
 //! The statement transaction (`OP_Transaction` p1/p2, statement journal) maps
-//! onto the connection's existing write lock and pager savepoints: the router
-//! runs a write program inside the same atomic-statement wrapper as legacy DML
+//! onto the connection's existing write lock and pager savepoints: the
+//! connection runs a write program inside an atomic-statement wrapper
 //! (`Connection::run_dml_atomic`), which provides `OP_Halt`'s abort/rollback
 //! semantics.
 //!
-//! # Routing (migration)
+//! # Routing
 //!
-//! `vm_enabled` decides whether a connection tries the VM. The VM is the
-//! default engine: it is on unless the connection called
-//! `Connection::set_use_vm(false)` or (std builds, no explicit per-connection
-//! choice) the `GRAPHITESQL_VM` environment variable is `0`. When on,
-//! `query` / `execute` hand the parsed statement to `codegen::sqlite3_prepare`;
-//! if that returns `Unsupported` the legacy engine runs the statement instead.
-//! Plain `EXPLAIN` always tries the VM's code generator first (whether or not
-//! the VM executes statements), so every newly ported shape immediately lists
-//! SQLite's exact program. As the remaining shapes are ported the legacy
-//! executor shrinks to nothing; `census` (`GRAPHITESQL_VM_TRACE`) lists the
-//! statements that still fall back, and why (`docs/vm-fallbacks.md`).
+//! The VM is graphitesql's only engine: `query` / `execute` hand every parsed
+//! statement to `codegen::sqlite3_prepare` and run the program it returns. A
+//! code-generator branch that is not ported yet reports
+//! `Error::Unsupported`, which reaches the caller as the statement's error.
 //!
 //! # Parity gates
 //!
@@ -109,8 +100,8 @@
 //!   off' -list`), byte for byte. Each corpus entry is tagged; an entry that is
 //!   not yet supported must be explicitly listed as such, so the test catches
 //!   both regressions and silently-diverging new programs.
-//! * `tests/vm_result_parity.rs` — runs statements on the VM (forced on), on
-//!   the legacy engine, and on the oracle, and compares results; after writes
+//! * `tests/vm_result_parity.rs` — runs statements on the VM and on the
+//!   oracle, and compares results; after writes
 //!   the database file must pass the oracle's `PRAGMA integrity_check` and
 //!   have identical content.
 //!
@@ -134,34 +125,9 @@
 // Opcode, flag and structure-field names keep their C spelling (`OP_Init`).
 #![allow(non_upper_case_globals)]
 
-pub mod census;
 pub mod codegen;
 pub mod opcodes;
 pub mod planner;
 pub mod rename;
 pub mod schema;
 pub mod vdbe;
-
-/// The default engine for connections that made no choice of their own:
-/// the VM, unless `GRAPHITESQL_VM=0` is set in the environment (std builds
-/// only). Read once per process.
-#[cfg(feature = "std")]
-pub fn vm_env_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("GRAPHITESQL_VM").as_deref(), Ok("0")))
-}
-
-/// The default engine for connections that made no choice of their own
-/// (always the VM without `std`).
-#[cfg(not(feature = "std"))]
-pub fn vm_env_enabled() -> bool {
-    true
-}
-
-/// Whether a connection whose own switch is `conn_flag` should try the VM:
-/// its explicit choice (`Connection::set_use_vm`), else the environment's
-/// default ([`vm_env_enabled`]).
-pub fn vm_enabled(conn_flag: Option<bool>) -> bool {
-    conn_flag.unwrap_or_else(vm_env_enabled)
-}

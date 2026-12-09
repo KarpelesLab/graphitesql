@@ -95,8 +95,6 @@ fn action_codes_are_reported() {
 fn function_action_code() {
     type Call = (i32, Option<String>, Option<String>, Option<String>);
     let mut c = Connection::open_memory().unwrap();
-    // The call sequence is SQLite's (the VM's code generator).
-    c.set_use_vm(true);
     let log: Rc<RefCell<Vec<Call>>> = Rc::new(RefCell::new(Vec::new()));
     {
         let l = log.clone();

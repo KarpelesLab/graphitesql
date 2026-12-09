@@ -9,7 +9,7 @@
 //! `pUserData`, so constant factoring, `OP_CollSeq`, the `OP_Column` p5
 //! hints and the `P4_FUNCCTX` listing (`name(nArg)`) come out exactly as in
 //! SQLite. Function *bodies* are graphitesql's existing implementations
-//! (`crate::exec::func`), called by `vdbe::exec_func`.
+//! (`crate::func`), called by `vdbe::exec_func`.
 //!
 //! The application-defined functions of the `sqlite3` shell that graphitesql
 //! provides as built-ins (`regexp`, `sha3`, `decimal`, …) are listed with the

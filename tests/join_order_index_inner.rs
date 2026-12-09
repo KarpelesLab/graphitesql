@@ -7,9 +7,8 @@
 //! ORDER of an unordered query (rows come out in the second table's scan order),
 //! not just the plan.
 //!
-//! These checks are differential against real sqlite3 3.50.4 (skipped if the
-//! binary is absent) and assert BOTH the plan (EXPLAIN QUERY PLAN) and the rows,
-//! on both `set_use_vdbe(true)` (default) and `(false)`.
+//! These checks are differential against real sqlite3 3.55 (skipped if the
+//! binary is absent) and assert BOTH the plan (EXPLAIN QUERY PLAN) and the rows.
 
 #![cfg(feature = "std")]
 
@@ -81,10 +80,9 @@ fn sqlite_plan(setup: &str, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Build a graphite connection from `setup`, at the given VDBE mode.
-fn graphite(setup: &str, use_vdbe: bool) -> Connection {
+/// Build a graphite connection from `setup`.
+fn graphite(setup: &str) -> Connection {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vdbe(use_vdbe);
     for stmt in setup.split(';') {
         if !stmt.trim().is_empty() {
             c.execute(stmt).unwrap();
@@ -93,20 +91,18 @@ fn graphite(setup: &str, use_vdbe: bool) -> Connection {
     c
 }
 
-/// Assert graphite's rows for `sql` equal sqlite's, on BOTH VDBE modes.
+/// Assert graphite's rows for `sql` equal sqlite's.
 fn assert_rows(setup: &str, sql: &str) {
     let want = sqlite3(&format!("{setup}\n{sql};"));
-    for &vdbe in &[true, false] {
-        let c = graphite(setup, vdbe);
-        let got = graphite_rows(&c, sql);
-        assert_eq!(got, want, "rows diverged (use_vdbe={vdbe}) for `{sql}`");
-    }
+    let c = graphite(setup);
+    let got = graphite_rows(&c, sql);
+    assert_eq!(got, want, "rows diverged for `{sql}`");
 }
 
 /// Assert graphite's EXPLAIN QUERY PLAN detail lines equal sqlite's.
 fn assert_plan(setup: &str, sql: &str) {
     let want = sqlite_plan(setup, sql);
-    let c = graphite(setup, true);
+    let c = graphite(setup);
     let got = graphite_plan(&c, sql);
     assert_eq!(got, want, "plan diverged for `{sql}`");
 }
@@ -205,8 +201,7 @@ fn explicit_order_by_still_sorts() {
         eprintln!("sqlite3 not found; skipping");
         return;
     }
-    // An explicit ORDER BY must win regardless of the drive direction (and the VDBE
-    // may run these directly, since the order is then observable-invariant).
+    // An explicit ORDER BY must win regardless of the drive direction.
     assert_rows(SETUP, "SELECT * FROM b JOIN a ON a.m=b.p ORDER BY b.q");
     assert_rows(SETUP, "SELECT * FROM b JOIN a ON a.m=b.p ORDER BY a.m DESC");
 }
@@ -265,7 +260,7 @@ fn first_table_rowid_uses_rowid_slice_not_index_swap() {
     assert_plan(setup, "SELECT * FROM b JOIN a ON a.m=b.p");
     assert_rows(setup, "SELECT * FROM b JOIN a ON a.m=b.p");
     // The inner node must be the rowid seek, not an index seek.
-    let c = graphite(setup, true);
+    let c = graphite(setup);
     let plan = graphite_plan(&c, "SELECT * FROM b JOIN a ON a.m=b.p");
     assert_eq!(plan[0], "SCAN a");
     assert_eq!(plan[1], "SEARCH b USING INTEGER PRIMARY KEY (rowid=?)");
@@ -281,7 +276,7 @@ fn left_join_not_reordered() {
     // joins, so `b` stays the driver. Plan and rows both match sqlite.
     assert_plan(SETUP, "SELECT * FROM b LEFT JOIN a ON a.m=b.p");
     assert_rows(SETUP, "SELECT * FROM b LEFT JOIN a ON a.m=b.p");
-    let c = graphite(SETUP, true);
+    let c = graphite(SETUP);
     assert_eq!(
         graphite_plan(&c, "SELECT * FROM b LEFT JOIN a ON a.m=b.p")[0],
         "SCAN b"

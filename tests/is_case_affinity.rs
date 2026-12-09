@@ -1,7 +1,7 @@
 //! `IS`/`IS NOT` and `CASE x WHEN y` apply the same pre-comparison affinity as
 //! `=` (regression: IS compared raw storage classes; CASE-WHEN missed affinity on
-//! the tree-walker path). Verified against the sqlite3 CLI, covering both the
-//! VDBE (single-table query) and tree-walker (no-FROM / subquery) paths.
+//! subquery operands). Verified against the sqlite3 CLI, covering single-table
+//! queries and no-FROM / scalar-subquery forms.
 #![cfg(feature = "std")]
 use graphitesql::{Connection, Value};
 use std::process::Command;
@@ -14,7 +14,7 @@ fn render(r: &graphitesql::QueryResult) -> String {
                 .map(|v| match v {
                     Value::Null => String::new(),
                     Value::Integer(i) => i.to_string(),
-                    Value::Real(x) => graphitesql::exec::eval::format_real(*x),
+                    Value::Real(x) => graphitesql::func::ops::format_real(*x),
                     Value::Text(s) => String::from(s.as_str()),
                     Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
                 })
@@ -50,15 +50,15 @@ fn is_and_case_when_affinity_match_sqlite3() {
         }
     }
     let queries = [
-        // IS / IS NOT affinity, VDBE path (single-table query)
+        // IS / IS NOT affinity, single-table query
         "SELECT i IS s, i IS NOT s FROM t ORDER BY i",
         "SELECT i IS '1', i IS '5' FROM t ORDER BY i",
         "SELECT n IS s FROM t ORDER BY i", // untyped vs text → no coerce
         // IS with NULL semantics intact
         "SELECT 1 IS NULL, NULL IS NULL, '1' IS 1, 1 IS 1.0",
-        // IS via tree-walker (scalar subquery)
+        // IS against a scalar subquery
         "SELECT 5 IS (SELECT v FROM u), 5 IS NOT (SELECT v FROM u)",
-        // CASE x WHEN y affinity (VDBE + subquery/tree-walker)
+        // CASE x WHEN y affinity (column and scalar-subquery operands)
         "SELECT CASE i WHEN s THEN 'y' ELSE 'n' END FROM t ORDER BY i",
         "SELECT CASE 5 WHEN (SELECT v FROM u) THEN 'y' ELSE 'n' END",
         "SELECT CASE i WHEN '5' THEN 'hit' ELSE 'miss' END FROM t ORDER BY i",

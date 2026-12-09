@@ -1,18 +1,10 @@
 //! An unknown or wrong-arity **scalar function call inside an expression-position
 //! subquery** (`(SELECT …)`, `EXISTS (…)`, `… IN (SELECT …)`) must be rejected at
-//! prepare time, like sqlite — even over an empty / fully-filtered outer table where
-//! the row-evaluated tree-walker never reaches the call.
-//! `reject_unresolved_functions_in_select` walks the outer expressions but never
-//! descends into a nested subquery body, so such a call was previously accepted.
-//!
-//! `Executor::reject_unresolved_functions_in_subqueries` closes the gap: it collects
-//! each subquery the outer expressions carry and checks its scalar calls — but only
-//! when the subquery body is *column-clean* against its own `FROM` plus the outer
-//! scope. That gate preserves sqlite's precedence: a `no such column` it reports
-//! first is never masked by a function error (`SELECT (SELECT nope(zzz))` is a
-//! missing-column case — now caught eagerly by `validate_subquery_body_columns`).
-//! A subquery it cannot fully verify — compound or further-nested — is left alone,
-//! never a false positive. Verified against sqlite3 3.50.4.
+//! prepare time, like sqlite — even over an empty / fully-filtered outer table
+//! where no row ever reaches the call. sqlite's precedence is preserved: a
+//! `no such column` is never masked by a function error (`SELECT (SELECT
+//! nope(zzz))` is a missing-column case), and every arm of a compound subquery
+//! body is resolved. Verified against sqlite3.
 
 #![cfg(feature = "std")]
 
@@ -99,14 +91,9 @@ fn does_not_reject_valid_or_unverifiable_subqueries() {
         "no such column: zzz"
     );
     // A compound subquery body: SQLite resolves every arm when the statement
-    // is prepared (the VM does too); the legacy engine cannot verify such a
-    // body clean, so it leaves it alone.
+    // is prepared.
     let sql = "SELECT a FROM t WHERE a IN (SELECT nope(c) FROM u UNION SELECT c FROM u)";
-    if c.use_vm() {
-        assert_eq!(err(&c, sql), "no such function: nope");
-    } else {
-        assert!(c.query(sql).is_ok());
-    }
+    assert_eq!(err(&c, sql), "no such function: nope");
 }
 
 #[test]

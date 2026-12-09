@@ -286,14 +286,10 @@ fn shell_matches_sqlite() {
         eprintln!("sqlite3 CLI not found; skipping differential check");
         return;
     }
-    let vm = graphitesql::vm::vm_env_enabled();
     let dir = scratch("shell");
     let g = env!("CARGO_BIN_EXE_graphitesql");
     let mut failures = Vec::new();
-    for &(setup, sql, needs_vm) in CASES {
-        if needs_vm && !vm {
-            continue;
-        }
+    for &(setup, sql, _) in CASES {
         let args = [":memory:", setup, sql];
         let want = shell("sqlite3", &dir, &args);
         let got = shell(g, &dir, &args);
@@ -310,7 +306,7 @@ fn shell_matches_sqlite() {
 /// `sqlite_stmt`'s own row: every column but the oracle's `mem` figure.
 #[test]
 fn sqlite_stmt_self_row() {
-    if !sqlite3_available() || !graphitesql::vm::vm_env_enabled() {
+    if !sqlite3_available() {
         return;
     }
     let dir = std::env::temp_dir();
@@ -375,9 +371,6 @@ fn rows(conn: &Connection, sql: &str) -> Vec<Vec<Value>> {
 
 #[test]
 fn carray_rust_api() {
-    if !graphitesql::vm::vm_env_enabled() {
-        return;
-    }
     let mut conn = Connection::open_memory().unwrap();
     conn.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES(1),(2),(3),(4),(5);")
         .unwrap();
@@ -449,9 +442,6 @@ fn carray_rust_api() {
 
 #[test]
 fn bytecode_rust_api() {
-    if !graphitesql::vm::vm_env_enabled() {
-        return;
-    }
     let conn = Connection::open_memory().unwrap();
     let r = rows(&conn, "SELECT opcode FROM bytecode('SELECT 1') LIMIT 2");
     assert_eq!(

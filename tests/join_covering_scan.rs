@@ -8,10 +8,8 @@
 //! Graphite matches: `SCAN <t> USING COVERING INDEX <idx>` in EXPLAIN QUERY PLAN
 //! and the same visited order in the rows.
 //!
-//! Differential against real sqlite3 3.50.4 (skipped if the binary is absent),
-//! asserting BOTH the plan and the rows, on `set_use_vdbe(true)` (default) and
-//! `(false)` — the VDBE join path defers the covering-order shapes to the
-//! tree-walker, which owns the reorder, so both modes match SQLite.
+//! Differential against real sqlite3 (skipped if the binary is absent),
+//! asserting BOTH the plan and the rows.
 
 #![cfg(feature = "std")]
 
@@ -77,9 +75,8 @@ fn sqlite_plan(setup: &str, sql: &str) -> Vec<String> {
         .collect()
 }
 
-fn graphite(setup: &str, use_vdbe: bool) -> Connection {
+fn graphite(setup: &str) -> Connection {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vdbe(use_vdbe);
     for stmt in setup.split(';') {
         if !stmt.trim().is_empty() {
             c.execute(stmt).unwrap();
@@ -88,27 +85,25 @@ fn graphite(setup: &str, use_vdbe: bool) -> Connection {
     c
 }
 
-/// Assert graphite's rows for `sql` equal sqlite's, on BOTH VDBE modes.
+/// Assert graphite's rows for `sql` equal sqlite's.
 fn assert_rows(setup: &str, sql: &str) {
     let want = sqlite3(&format!("{setup}\n{sql};"));
-    for &vdbe in &[true, false] {
-        let c = graphite(setup, vdbe);
-        let got = graphite_rows(&c, sql);
-        assert_eq!(got, want, "rows diverged (use_vdbe={vdbe}) for `{sql}`");
-    }
+    let c = graphite(setup);
+    let got = graphite_rows(&c, sql);
+    assert_eq!(got, want, "rows diverged for `{sql}`");
 }
 
 /// Assert graphite's EXPLAIN QUERY PLAN detail lines equal sqlite's.
 fn assert_plan(setup: &str, sql: &str) {
     let want = sqlite_plan(setup, sql);
-    let c = graphite(setup, true);
+    let c = graphite(setup);
     let got = graphite_plan(&c, sql);
     assert_eq!(got, want, "plan diverged for `{sql}`");
 }
 
 /// Assert graphite's plan for `sql` on graphite matches an EXACT expected list.
 fn assert_plan_is(setup: &str, sql: &str, want: &[&str]) {
-    let c = graphite(setup, true);
+    let c = graphite(setup);
     let got = graphite_plan(&c, sql);
     assert_eq!(got, want, "plan mismatch for `{sql}`");
 }
@@ -196,8 +191,8 @@ fn order_by_over_covered_join_is_invariant() {
         eprintln!("sqlite3 not found; skipping");
         return;
     }
-    // An explicit ORDER BY makes the row order access-path-independent; both VDBE
-    // modes may run it and the rows match sqlite.
+    // An explicit ORDER BY makes the row order access-path-independent; the rows
+    // match sqlite.
     assert_rows(
         SETUP,
         "SELECT u.x, v.p FROM u CROSS JOIN v ORDER BY u.x, v.p",
@@ -277,7 +272,7 @@ fn referenced_column_outside_index_stays_plain_scan() {
     // sqlite plain-scans it (unchanged), rowid order.
     assert_plan(SETUP, "SELECT u.x, v.p, v.q FROM u CROSS JOIN v");
     assert_rows(SETUP, "SELECT u.x, v.p, v.q FROM u CROSS JOIN v");
-    let c = graphite(SETUP, true);
+    let c = graphite(SETUP);
     let plan = graphite_plan(&c, "SELECT u.x, v.p, v.q FROM u CROSS JOIN v");
     assert_eq!(plan, vec!["SCAN u", "SCAN v"]);
 }

@@ -183,7 +183,7 @@ impl Json {
                     None => push_jsonb(
                         out,
                         JSONB_FLOAT,
-                        crate::exec::eval::format_real(*r).as_bytes(),
+                        crate::func::ops::format_real(*r).as_bytes(),
                     ),
                 }
             }
@@ -243,7 +243,7 @@ impl Json {
                         "9e999".len()
                     }
                 }
-                None => crate::exec::eval::format_real(*r).len(),
+                None => crate::func::ops::format_real(*r).len(),
             },
             Json::Str(s, raw) => str_prov_payload_len(s, raw),
             Json::Array(items) => items.iter().map(Json::jsonb_len).sum(),
@@ -341,7 +341,7 @@ impl Json {
                 // infinity).
                 out.push_str(if *r < 0.0 { "-9e999" } else { "9e999" });
             }
-            Json::Real(r, _) => out.push_str(&crate::exec::eval::format_real(*r)),
+            Json::Real(r, _) => out.push_str(&crate::func::ops::format_real(*r)),
             // A retained source body is re-emitted between quotes: TEXTJ
             // verbatim, TEXT5 with its JSON5-only escapes converted to standard
             // JSON. Otherwise the decoded value is freshly escaped.
@@ -1725,7 +1725,7 @@ pub fn arrow(doc: &Value, path_arg: &Value, as_text: bool) -> crate::Result<Valu
     if matches!(doc, Value::Null) {
         return Ok(Value::Null);
     }
-    let text = crate::exec::eval::to_text(doc);
+    let text = crate::func::ops::to_text(doc);
     let Some(root) = parse(&text) else {
         // A text (or numeric) document that is not valid JSON is a hard error,
         // matching sqlite and `json_extract` (which both reject `'' -> 1` and
@@ -1773,7 +1773,7 @@ fn arrow_path(v: &Value) -> String {
         // (sqlite's `-> 'a.b'` is the literal key "a.b", not the nested path
         // `$.a.b`). Wrap it as a quoted label so the dots are taken literally.
         Value::Text(s) => alloc::format!("$.\"{}\"", s.as_str()),
-        other => alloc::format!("$.\"{}\"", crate::exec::eval::to_text(other)),
+        other => alloc::format!("$.\"{}\"", crate::func::ops::to_text(other)),
     }
 }
 
@@ -2189,5 +2189,295 @@ pub fn merge_patch(target: &mut Json, patch: &Json) {
             let slot = tm.last_mut().unwrap();
             merge_patch(&mut slot.2, pv);
         }
+    }
+}
+
+// `json_each` / `json_tree` (json.c `jsonEachFilter` / `jsonEachNext`).
+
+/// Emit one `json_each`/`json_tree` row for `node`. `key` is the member name /
+/// array index (None for a top-level scalar or the `json_tree` root);
+/// `fullkey`/`path` are the element's path and its parent's. `id` is the node's
+/// byte offset within the document's JSONB encoding (an object member is
+/// numbered by its *key* node, matching SQLite).
+fn json_emit_node(
+    node: &Json,
+    key: Option<Value>,
+    fullkey: &str,
+    path: &str,
+    id: i64,
+    parent: Option<i64>,
+    rows: &mut Vec<Vec<Value>>,
+) {
+    use Json;
+    let is_container = matches!(node, Json::Object(_) | Json::Array(_));
+    let value = node.to_sql();
+    let atom = if is_container {
+        Value::Null
+    } else {
+        value.clone()
+    };
+    rows.push(alloc::vec![
+        key.unwrap_or(Value::Null),
+        value,
+        Value::Text(String::from(node.type_name()).into()),
+        atom,
+        Value::Integer(id),
+        parent.map(Value::Integer).unwrap_or(Value::Null),
+        Value::Text(String::from(fullkey).into()),
+        Value::Text(String::from(path).into()),
+    ]);
+}
+
+/// The rows of `json_each(doc [, path])` / `json_tree(doc [, path])`: the
+/// eight visible columns (`key`, `value`, `type`, `atom`, `id`, `parent`,
+/// `fullkey`, `path`) of each element, in output order. `doc` is a non-NULL
+/// document (a BLOB is JSONB, anything else JSON text); a path that does not
+/// resolve yields no rows. The rows of the VM's eponymous `json_each` /
+/// `json_tree` modules.
+pub(crate) fn json_tvf_rows(
+    tree: bool,
+    doc: &Value,
+    path: Option<&str>,
+) -> crate::error::Result<Vec<Vec<Value>>> {
+    // A BLOB document is SQLite's binary JSONB (decoded as a complete
+    // value, trailing bytes rejected); a text/numeric document is
+    // parsed as JSON text. Either failure is `malformed JSON`.
+    let root = match doc {
+        Value::Blob(b) => Json::from_jsonb(b),
+        _ => parse(&crate::func::ops::to_text(doc)),
+    };
+    let Some(root) = root else {
+        return Err(crate::error::Error::Error("malformed JSON".into()));
+    };
+    // An optional second argument is a path to navigate to first; the
+    // walk is then rooted at that element (e.g. `json_each(x, '$.a')`
+    // iterates `$.a`'s children, with `$.a…` paths). A path that does
+    // not resolve yields no rows.
+    let (target, root_path, base_off, base_id) = match path {
+        Some(p) => match navigate_with_offset(&root, p) {
+            Some((sub, voff, id)) => (sub, String::from(p), voff, id),
+            None => return Ok(Vec::new()),
+        },
+        None => (&root, String::from("$"), 0usize, 0usize),
+    };
+    let mut rows = Vec::new();
+    if tree {
+        // The root row carries the path's final component as its key and
+        // its parent path in the `path` column.
+        let (parent_path, key) = split_json_path(&root, &root_path, base_off as i64);
+        json_tree_walk(
+            target,
+            key,
+            &root_path,
+            &parent_path,
+            JsonbPos {
+                value_off: base_off as i64,
+                id: base_id as i64,
+            },
+            None,
+            &mut rows,
+        );
+    } else {
+        json_each_children(
+            target,
+            &root_path,
+            base_off as i64,
+            base_id as i64,
+            &mut rows,
+        );
+    }
+    Ok(rows)
+}
+
+/// `json_each`: emit a row for each *direct* child of `root` (or a single row for
+/// a scalar root). `root_path` is the document path `root` sits at (`"$"`, or the
+/// `json_each(x, path)` argument), used as the prefix of each child's `fullkey`.
+/// `base_off` is `root`'s byte offset within the document's JSONB and `base_id`
+/// the id `root` itself would carry; each child's id is its own JSONB byte
+/// offset (an object member's *key* node). `json_each` never recurses, so every
+/// row's `parent` is NULL.
+fn json_each_children(
+    root: &Json,
+    root_path: &str,
+    base_off: i64,
+    base_id: i64,
+    rows: &mut Vec<Vec<Value>>,
+) {
+    use Json;
+    let body = base_off + root.jsonb_header_bytes() as i64;
+    match root {
+        Json::Object(members) => {
+            let mut at = body;
+            for (k, kraw, v) in members {
+                let key_off = at;
+                let klen = str_prov_jsonb_len(k, kraw) as i64;
+                let fullkey = push_path_key_prov(root_path, k, kraw);
+                json_emit_node(
+                    v,
+                    Some(Value::Text(k.clone().into())),
+                    &fullkey,
+                    root_path,
+                    key_off,
+                    None,
+                    rows,
+                );
+                at += klen + v.jsonb_len() as i64;
+            }
+        }
+        Json::Array(items) => {
+            let mut at = body;
+            for (i, v) in items.iter().enumerate() {
+                let fullkey = alloc::format!("{root_path}[{i}]");
+                json_emit_node(
+                    v,
+                    Some(Value::Integer(i as i64)),
+                    &fullkey,
+                    root_path,
+                    at,
+                    None,
+                    rows,
+                );
+                at += v.jsonb_len() as i64;
+            }
+        }
+        scalar => {
+            json_emit_node(scalar, None, root_path, root_path, base_id, None, rows);
+        }
+    }
+}
+
+/// Split a `json_tree` ROOT path into the root row's `path` column and `key`,
+/// following SQLite 3.55 (`jsonEachPathLength` / `JEACH_KEY`): the `path` is the
+/// longest proper prefix ending just before a `[` or `.` that itself resolves,
+/// and the key is the label (or array index) the lookup actually landed on —
+/// found here as the member of the document whose value sits at `target_off`.
+fn split_json_path(
+    root: &Json,
+    path: &str,
+    target_off: i64,
+) -> (alloc::string::String, Option<Value>) {
+    let bytes = path.as_bytes();
+    if bytes.len() <= 1 {
+        return (String::from(path), None); // the bare `$` root
+    }
+    let mut j = bytes.len();
+    while j > 1 {
+        j -= 1;
+        if (bytes[j] == b'[' || bytes[j] == b'.')
+            && navigate_with_offset(root, &path[..j]).is_some()
+        {
+            break;
+        }
+    }
+    (
+        String::from(&path[..j]),
+        json_member_key_at(root, 0, target_off),
+    )
+}
+
+/// The key (object label or array index) of the member whose value starts at
+/// JSONB offset `target`, searching the subtree `node` that starts at `off`.
+fn json_member_key_at(node: &Json, off: i64, target: i64) -> Option<Value> {
+    use Json;
+    let mut at = off + node.jsonb_header_bytes() as i64;
+    match node {
+        Json::Object(members) => {
+            for (k, kraw, v) in members {
+                let voff = at + str_prov_jsonb_len(k, kraw) as i64;
+                let vlen = v.jsonb_len() as i64;
+                if voff == target {
+                    return Some(Value::Text(k.clone().into()));
+                }
+                if target > voff && target < voff + vlen {
+                    return json_member_key_at(v, voff, target);
+                }
+                at = voff + vlen;
+            }
+            None
+        }
+        Json::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                let vlen = v.jsonb_len() as i64;
+                if at == target {
+                    return Some(Value::Integer(i as i64));
+                }
+                if target > at && target < at + vlen {
+                    return json_member_key_at(v, at, target);
+                }
+                at += vlen;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// A node's location in the document's JSONB blob, threaded through the
+/// `json_tree` walk: `value_off` is the node's own element offset, and `id` is
+/// the offset SQLite reports for it — its *key* node when the node is an object
+/// member, else `value_off` itself.
+#[derive(Clone, Copy)]
+struct JsonbPos {
+    value_off: i64,
+    id: i64,
+}
+
+/// `json_tree`: emit `node` then recurse depth-first into its children. Each
+/// child's id is its own JSONB byte offset (computed via [`JsonbPos`]), and its
+/// `parent` is this node's id.
+fn json_tree_walk(
+    node: &Json,
+    key: Option<Value>,
+    fullkey: &str,
+    path: &str,
+    pos: JsonbPos,
+    parent: Option<i64>,
+    rows: &mut Vec<Vec<Value>>,
+) {
+    use Json;
+    json_emit_node(node, key, fullkey, path, pos.id, parent, rows);
+    let body = pos.value_off + node.jsonb_header_bytes() as i64;
+    match node {
+        Json::Object(members) => {
+            let mut at = body;
+            for (k, kraw, v) in members {
+                let key_off = at;
+                let val_off = at + str_prov_jsonb_len(k, kraw) as i64;
+                let child = push_path_key_prov(fullkey, k, kraw);
+                json_tree_walk(
+                    v,
+                    Some(Value::Text(k.clone().into())),
+                    &child,
+                    fullkey,
+                    JsonbPos {
+                        value_off: val_off,
+                        id: key_off,
+                    },
+                    Some(pos.id),
+                    rows,
+                );
+                at = val_off + v.jsonb_len() as i64;
+            }
+        }
+        Json::Array(items) => {
+            let mut at = body;
+            for (i, v) in items.iter().enumerate() {
+                let child = alloc::format!("{fullkey}[{i}]");
+                json_tree_walk(
+                    v,
+                    Some(Value::Integer(i as i64)),
+                    &child,
+                    fullkey,
+                    JsonbPos {
+                        value_off: at,
+                        id: at,
+                    },
+                    Some(pos.id),
+                    rows,
+                );
+                at += v.jsonb_len() as i64;
+            }
+        }
+        _ => {}
     }
 }

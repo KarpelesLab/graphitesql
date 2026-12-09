@@ -41,13 +41,7 @@ fn cleanup(p: &Path) {
 
 /// Stdout then stderr of a shell run of `sql` on `db`.
 fn shell(bin: &str, db: &str, sql: &str) -> String {
-    // (The graphitesql shell on the VM, whatever GRAPHITESQL_VM says.)
-    let out = Command::new(bin)
-        .env("GRAPHITESQL_VM", "1")
-        .arg(db)
-        .arg(sql)
-        .output()
-        .unwrap();
+    let out = Command::new(bin).arg(db).arg(sql).output().unwrap();
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
     // The error location differs between the shells' argument parsers:
     // compare the message.

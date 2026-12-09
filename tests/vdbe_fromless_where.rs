@@ -1,11 +1,7 @@
-//! A `FROM`-less `SELECT … WHERE <pred>` runs on the VDBE: the predicate is
-//! evaluated once over the single rowless row, and the projection is emitted only
-//! when it is true (a false or NULL predicate yields zero rows). Previously the
-//! constant-SELECT compiler bailed on any `WHERE`, deferring to the tree-walker.
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the call
-//! compiled. Results are checked against the tree-walker and the sqlite3 3.50.4
-//! CLI.
+//! A `FROM`-less `SELECT … WHERE <pred>`: the predicate is evaluated once over
+//! the single rowless row, and the projection is emitted only when it is true (a
+//! false or NULL predicate yields zero rows). Results are checked against the
+//! sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
@@ -44,19 +40,8 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
-    }
-}
-
-#[test]
-fn fromless_where_runs_on_vdbe_and_matches_tree_walker() {
-    let c = Connection::open_memory().unwrap();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the call compiled.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
     }
 }
 
@@ -68,8 +53,8 @@ fn fromless_where_matches_sqlite3() {
     }
     let c = Connection::open_memory().unwrap();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -88,6 +73,6 @@ fn fromless_where_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }

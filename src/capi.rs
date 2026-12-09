@@ -31,7 +31,7 @@
 // C ABI names are fixed by SQLite; silence Rust's "fn arg" style lints on them.
 #![allow(clippy::missing_safety_doc)]
 
-use crate::exec::eval::Params;
+use crate::connection::Params;
 use crate::{Connection, QueryResult, UpdateOp, Value};
 use alloc::boxed::Box;
 use alloc::format;
@@ -255,7 +255,7 @@ pub struct sqlite3_stmt {
     vm_row: Option<Vec<Value>>,
     /// The last finished VM run, whose program the next run reuses (a
     /// prepared statement compiles once).
-    vm_prev: Option<crate::exec::VmStream>,
+    vm_prev: Option<crate::connection::VmStream>,
     /// Whether the statement yields rows (`SELECT`/`PRAGMA`/…), by its
     /// leading keyword.
     row_producer: bool,
@@ -275,11 +275,11 @@ pub struct sqlite3_stmt {
 struct VmRun {
     /// Declared first so it is dropped before the program it points into.
     exec: crate::vm::vdbe::exec::VdbeExec<'static>,
-    stream: crate::exec::VmStream,
+    stream: crate::connection::VmStream,
 }
 
 impl VmRun {
-    fn new(stream: crate::exec::VmStream) -> VmRun {
+    fn new(stream: crate::connection::VmStream) -> VmRun {
         let prog: *const crate::vm::vdbe::Vdbe = alloc::rc::Rc::as_ptr(&stream.prog);
         // SAFETY: the program lives in an `Rc` allocation owned by `stream`,
         // which never moves or frees it while `stream` exists; `exec` is
@@ -515,7 +515,7 @@ fn value_to_text(v: &Value) -> Option<Vec<u8>> {
     match v {
         Value::Null => None,
         Value::Integer(i) => Some(i.to_string().into_bytes()),
-        Value::Real(f) => Some(crate::exec::eval::format_real(*f).into_bytes()),
+        Value::Real(f) => Some(crate::func::ops::format_real(*f).into_bytes()),
         Value::Text(s) => Some(s.clone().into_bytes()),
         Value::Blob(b) => Some(b.clone()),
     }
@@ -1245,7 +1245,12 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
             Ok(crate::vm::vdbe::exec::StepResult::Row) => {
                 let row = stmt.vm_row.get_or_insert_with(Vec::new);
                 row.clear();
-                row.extend(run.exec.result_row().iter().map(crate::exec::mem_to_value));
+                row.extend(
+                    run.exec
+                        .result_row()
+                        .iter()
+                        .map(crate::connection::mem_to_value),
+                );
                 stmt.cur = Some(0);
                 SQLITE_ROW
             }
@@ -2623,7 +2628,7 @@ pub const SQLITE_READONLY: c_int = 8;
 pub struct sqlite3_backup {
     dest: *mut sqlite3,
     src: *mut sqlite3,
-    state: crate::exec::BackupState,
+    state: crate::connection::BackupState,
     /// The last step's error code (0 if none), reported by `backup_finish`.
     rc: c_int,
 }
@@ -2654,7 +2659,7 @@ pub unsafe extern "C" fn sqlite3_backup_init(
     }
     let state = {
         let (d, s) = unsafe { (&*dest, &*source) };
-        crate::exec::BackupState::new(
+        crate::connection::BackupState::new(
             &d.conn,
             if dname.is_empty() { "main" } else { dname },
             &s.conn,
@@ -3485,7 +3490,7 @@ pub unsafe extern "C" fn sqlite3_strlike(
     } else {
         core::char::from_u32(esc)
     };
-    if crate::exec::eval::like_match_escape_bytes(pattern, text, escape, false) {
+    if crate::func::ops::like_match_escape_bytes(pattern, text, escape, false) {
         0
     } else {
         1
@@ -3501,7 +3506,7 @@ pub unsafe extern "C" fn sqlite3_strglob(glob: *const c_char, str: *const c_char
     }
     let pattern = unsafe { CStr::from_ptr(glob) }.to_bytes();
     let text = unsafe { CStr::from_ptr(str) }.to_bytes();
-    if crate::exec::eval::glob_match_bytes(pattern, text) {
+    if crate::func::ops::glob_match_bytes(pattern, text) {
         0
     } else {
         1
@@ -3654,7 +3659,7 @@ pub unsafe extern "C" fn sqlite3_value_numeric_type(v: *mut sqlite3_value) -> c_
         return SQLITE_NULL;
     };
     if matches!(v.v, Value::Text(_))
-        && let Some(n) = crate::exec::eval::to_number_strict(&v.v)
+        && let Some(n) = crate::func::ops::to_number_strict(&v.v)
     {
         v.v = n;
     }
@@ -3682,7 +3687,7 @@ fn expand_literal(v: &Value) -> String {
     match v {
         Value::Null => String::from("NULL"),
         Value::Integer(i) => format!("{i}"),
-        Value::Real(r) => crate::exec::eval::format_real(*r),
+        Value::Real(r) => crate::func::ops::format_real(*r),
         Value::Text(s) => {
             // SQLite reads the text as a C string, so an embedded NUL truncates.
             let s = s.split('\0').next().unwrap_or("");

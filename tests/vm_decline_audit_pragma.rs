@@ -10,9 +10,7 @@
 //! Each script runs through the real `sqlite3` (3.55.0) shell and the
 //! `graphitesql` shell on fresh databases (in a scratch directory, so that
 //! relative `ATTACH` / `VACUUM INTO` files stay there); the outputs must be
-//! identical, and no statement may fall back to the legacy executor
-//! (`GRAPHITESQL_VM_TRACE`; a trace file that is never written counts as
-//! no fallback).
+//! identical.
 
 #![cfg(feature = "std")]
 
@@ -37,14 +35,11 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 /// Run `script` through `cmd` on `t.db` in `dir` (stdout then stderr).
-fn run(cmd: &str, dir: &Path, trace: Option<&Path>, script: &str) -> String {
+fn run(cmd: &str, dir: &Path, script: &str) -> String {
     use std::io::Write;
-    let mut c = Command::new(cmd);
-    c.arg("t.db").current_dir(dir);
-    if let Some(t) = trace {
-        c.env("GRAPHITESQL_VM_TRACE", t);
-    }
-    let mut child = c
+    let mut child = Command::new(cmd)
+        .arg("t.db")
+        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -64,7 +59,7 @@ fn run(cmd: &str, dir: &Path, trace: Option<&Path>, script: &str) -> String {
     )
 }
 
-/// Both shells agree on `script`, and the VM ran every statement of it.
+/// Both shells agree on `script`.
 fn check(tag: &str, script: &str) {
     check_with(tag, script, false);
 }
@@ -79,10 +74,8 @@ fn check_with(tag: &str, script: &str, prepare_error_as_step: bool) {
     }
     let a = scratch(&format!("{tag}_a"));
     let b = scratch(&format!("{tag}_b"));
-    let t = b.join("vm.trace");
-    let mut want = run("sqlite3", &a, None, script);
-    let mut got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, Some(&t), script);
-    let trace = std::fs::read_to_string(&t).unwrap_or_default();
+    let mut want = run("sqlite3", &a, script);
+    let mut got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, script);
     // Every database graphitesql wrote must pass sqlite3's integrity check.
     for f in std::fs::read_dir(&b).unwrap().flatten() {
         let p = f.path();
@@ -128,15 +121,6 @@ fn check_with(tag: &str, script: &str, prepare_error_as_step: bool) {
             g.get(i)
         );
     }
-    let fallbacks: Vec<&str> = trace
-        .lines()
-        .filter(|l| !l.contains("PRAGMA function_list") && !l.contains("PRAGMA module_list"))
-        .collect();
-    assert!(
-        fallbacks.is_empty(),
-        "{tag}: statements fell back to the legacy executor:\n{}",
-        fallbacks.join("\n")
-    );
 }
 
 #[test]

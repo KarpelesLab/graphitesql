@@ -1,10 +1,7 @@
-//! B1c: a two-table `RIGHT JOIN` with an explicit projection runs on the VDBE by
-//! rewriting `a RIGHT JOIN b ON …` to the equivalent `b LEFT JOIN a ON …` (the
-//! right table is the preserved side), which lets the seek path drive the
-//! now-inner left table by rowid / unique index instead of materializing it. The
-//! rewrite is a semantic identity, so the rows — including null-padding of the
-//! left side for an unmatched right row — are byte-identical to the tree-walker
-//! and to `sqlite3`.
+//! Two-table `RIGHT JOIN` / `FULL JOIN` where the left table can be sought by
+//! rowid. The rows — including null-padding of the left side for an unmatched
+//! right row, and the no-ORDER-BY row order — are byte-identical to `sqlite3`
+//! (the expected values below were verified against the sqlite3 3.55 CLI).
 
 #![cfg(feature = "std")]
 
@@ -22,16 +19,10 @@ fn setup() -> Connection {
     c
 }
 
-/// VDBE (no fallback) == tree-walker == `expected`.
+/// graphite's rows for `sql` == `expected` (sqlite3's answer).
 fn both(c: &Connection, sql: &str, expected: Vec<Vec<Value>>) {
-    let v = c
-        .query_vdbe(sql)
-        .expect("must run on the VDBE (no fallback)");
-    assert_eq!(v.rows, expected, "VDBE mismatch for `{sql}`");
-    c.set_use_vdbe(false);
-    let tw = c.query(sql).unwrap();
-    c.set_use_vdbe(true);
-    assert_eq!(tw.rows, expected, "tree-walker mismatch for `{sql}`");
+    let v = c.query(sql).unwrap_or_else(|e| panic!("`{sql}`: {e}"));
+    assert_eq!(v.rows, expected, "mismatch for `{sql}`");
 }
 
 fn i(n: i64) -> Value {
@@ -74,33 +65,24 @@ fn right_join_seek_matches_expected() {
 }
 
 #[test]
-fn right_join_wildcard_runs_on_vdbe_with_correct_order() {
-    // A bare `SELECT *` also runs on the VDBE: the swapped `(right, left)` columns
-    // are rotated back to `(left, right)`, so the output order matches sqlite's
-    // `(a.k, a.x, b.p, b.y)` exactly.
+fn right_join_wildcard_keeps_left_then_right_column_order() {
+    // A bare `SELECT *` lists the columns as sqlite does: `(a.k, a.x, b.p, b.y)`.
     let c = setup();
     let q = "SELECT * FROM a RIGHT JOIN b ON a.k = b.p ORDER BY b.p";
-    let v = c
-        .query_vdbe(q)
-        .expect("SELECT * RIGHT join runs on the VDBE");
+    let v = c.query(q).unwrap();
     assert_eq!(v.columns, vec!["k", "x", "p", "y"]);
     let expected = vec![
         vec![i(1), t("a1"), i(1), t("b1")],
         vec![i(2), t("a2"), i(2), t("b2")],
         vec![Value::Null, Value::Null, i(9), t("b9")],
     ];
-    assert_eq!(v.rows, expected, "VDBE mismatch");
-    c.set_use_vdbe(false);
-    let tw = c.query(q).unwrap();
-    c.set_use_vdbe(true);
-    assert_eq!(tw.rows, expected, "tree-walker mismatch");
+    assert_eq!(v.rows, expected);
 }
 
 #[test]
 fn full_join_seek_matches_expected() {
-    // A two-table FULL join runs on the VDBE as the compound
-    // `(a LEFT JOIN b) UNION ALL (b WHERE NOT EXISTS a)` — both arms seek. The
-    // rows, including the no-ORDER-BY order, are byte-identical to sqlite: the
+    // A two-table FULL join. The rows, including the no-ORDER-BY order, are
+    // byte-identical to sqlite: the
     // left-join rows first (a3 unmatched → NULL b), then the unmatched right row
     // (b9 → NULL a).
     let c = setup();
@@ -150,18 +132,12 @@ fn full_join_seek_matches_expected() {
 }
 
 #[test]
-fn full_join_wildcard_falls_back_correctly() {
-    // A bare `SELECT *` FULL join is not rewritten (defers to the materialized
-    // path) but still returns the correct result.
+fn full_join_wildcard_matches_expected() {
+    // A bare `SELECT *` FULL join.
     let c = setup();
-    let q = "SELECT * FROM a FULL JOIN b ON a.k = b.p ORDER BY b.p, a.k";
-    c.set_use_vdbe(false);
-    let tw = c.query(q).unwrap();
-    c.set_use_vdbe(true);
-    let got = c.query(q).unwrap();
-    assert_eq!(got.rows, tw.rows);
-    assert_eq!(
-        got.rows,
+    both(
+        &c,
+        "SELECT * FROM a FULL JOIN b ON a.k = b.p ORDER BY b.p, a.k",
         vec![
             vec![i(3), t("a3"), Value::Null, Value::Null],
             vec![i(1), t("a1"), i(1), t("b1")],

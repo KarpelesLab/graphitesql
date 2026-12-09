@@ -6,12 +6,11 @@
 //! parsed value.
 //!
 //! graphite used to map every blob to `0` in this path (`abs(x'35')` → `0.0`).
-//! The fix is a single point — `eval::to_number`'s `Blob` arm — shared by the
-//! tree-walker and the VDBE. Affinity application and the strict aggregate
+//! Affinity application and the strict aggregate
 //! integer-vs-real test still leave blobs unconverted (matching SQLite), so a
 //! blob keeps BLOB affinity and is non-integer-typed for `sum`.
 //!
-//! Verified against sqlite3 3.50.4 with the VDBE both on (default) and off.
+//! Verified against sqlite3 3.55.
 
 #![cfg(feature = "std")]
 
@@ -34,99 +33,60 @@ fn one(c: &Connection, sql: &str) -> String {
 
 #[test]
 fn blob_coerces_as_text_number() {
-    for &vdbe in &[true, false] {
-        let c = Connection::open_memory().unwrap();
-        c.set_use_vdbe(vdbe);
+    let c = Connection::open_memory().unwrap();
 
-        // abs reads the bytes as text "5"/"12"/"-12"/"3.5"/"12345".
-        assert_eq!(
-            one(&c, "SELECT abs(x'35')"),
-            "Real(5.0)",
-            "abs5 vdbe={vdbe}"
-        );
-        assert_eq!(
-            one(&c, "SELECT abs(x'3132')"),
-            "Real(12.0)",
-            "abs12 vdbe={vdbe}"
-        );
-        assert_eq!(
-            one(&c, "SELECT abs(x'2D3132')"),
-            "Real(12.0)",
-            "absNeg vdbe={vdbe}"
-        );
-        assert_eq!(
-            one(&c, "SELECT abs(x'332E35')"),
-            "Real(3.5)",
-            "absReal vdbe={vdbe}"
-        );
-        // An all-zero / non-numeric-prefix blob parses to 0.
-        assert_eq!(
-            one(&c, "SELECT abs(x'00')"),
-            "Real(0.0)",
-            "absZero vdbe={vdbe}"
-        );
+    // abs reads the bytes as text "5"/"12"/"-12"/"3.5"/"12345".
+    assert_eq!(one(&c, "SELECT abs(x'35')"), "Real(5.0)", "abs5");
+    assert_eq!(one(&c, "SELECT abs(x'3132')"), "Real(12.0)", "abs12");
+    assert_eq!(one(&c, "SELECT abs(x'2D3132')"), "Real(12.0)", "absNeg");
+    assert_eq!(one(&c, "SELECT abs(x'332E35')"), "Real(3.5)", "absReal");
+    // An all-zero / non-numeric-prefix blob parses to 0.
+    assert_eq!(one(&c, "SELECT abs(x'00')"), "Real(0.0)", "absZero");
 
-        // Arithmetic: blob operands become their text-number value.
-        assert_eq!(
-            one(&c, "SELECT x'3132' + 0"),
-            "Integer(12)",
-            "add vdbe={vdbe}"
-        );
-        assert_eq!(
-            one(&c, "SELECT x'3132' + x'3334'"),
-            "Integer(46)",
-            "addbb vdbe={vdbe}"
-        );
-        assert_eq!(
-            one(&c, "SELECT x'35' * 2"),
-            "Integer(10)",
-            "mul vdbe={vdbe}"
-        );
-        assert_eq!(one(&c, "SELECT -x'35'"), "Integer(-5)", "neg vdbe={vdbe}");
-        assert_eq!(
-            one(&c, "SELECT typeof(x'3132' + 0)"),
-            "Text(\"integer\")",
-            "typeof vdbe={vdbe}"
-        );
-        // A leading numeric prefix only (`"1  2"` -> 1), and an empty blob -> 0.
-        assert_eq!(
-            one(&c, "SELECT x'31202032' + 0"),
-            "Integer(1)",
-            "prefix vdbe={vdbe}"
-        );
-        assert_eq!(one(&c, "SELECT x'' + 0"), "Integer(0)", "empty vdbe={vdbe}");
+    // Arithmetic: blob operands become their text-number value.
+    assert_eq!(one(&c, "SELECT x'3132' + 0"), "Integer(12)", "add");
+    assert_eq!(one(&c, "SELECT x'3132' + x'3334'"), "Integer(46)", "addbb");
+    assert_eq!(one(&c, "SELECT x'35' * 2"), "Integer(10)", "mul");
+    assert_eq!(one(&c, "SELECT -x'35'"), "Integer(-5)", "neg");
+    assert_eq!(
+        one(&c, "SELECT typeof(x'3132' + 0)"),
+        "Text(\"integer\")",
+        "typeof"
+    );
+    // A leading numeric prefix only (`"1  2"` -> 1), and an empty blob -> 0.
+    assert_eq!(one(&c, "SELECT x'31202032' + 0"), "Integer(1)", "prefix");
+    assert_eq!(one(&c, "SELECT x'' + 0"), "Integer(0)", "empty");
 
-        // Aggregates: a blob contributes its parsed value (and, being
-        // non-integer-typed, keeps the sum REAL).
-        assert_eq!(
-            one(
-                &c,
-                "SELECT sum(c) FROM (SELECT x'3132' c UNION ALL SELECT 3)"
-            ),
-            "Real(15.0)",
-            "sum vdbe={vdbe}"
-        );
-        assert_eq!(
-            one(
-                &c,
-                "SELECT avg(c) FROM (SELECT x'3132' c UNION ALL SELECT 4)"
-            ),
-            "Real(8.0)",
-            "avg vdbe={vdbe}"
-        );
+    // Aggregates: a blob contributes its parsed value (and, being
+    // non-integer-typed, keeps the sum REAL).
+    assert_eq!(
+        one(
+            &c,
+            "SELECT sum(c) FROM (SELECT x'3132' c UNION ALL SELECT 3)"
+        ),
+        "Real(15.0)",
+        "sum"
+    );
+    assert_eq!(
+        one(
+            &c,
+            "SELECT avg(c) FROM (SELECT x'3132' c UNION ALL SELECT 4)"
+        ),
+        "Real(8.0)",
+        "avg"
+    );
 
-        // Truthiness also reads the blob as a number.
-        assert_eq!(
-            one(&c, "SELECT CASE WHEN x'3132' THEN 'y' ELSE 'n' END"),
-            "Text(\"y\")",
-            "truthy vdbe={vdbe}"
-        );
-        assert_eq!(
-            one(&c, "SELECT CASE WHEN x'00' THEN 'y' ELSE 'n' END"),
-            "Text(\"n\")",
-            "falsy vdbe={vdbe}"
-        );
-    }
+    // Truthiness also reads the blob as a number.
+    assert_eq!(
+        one(&c, "SELECT CASE WHEN x'3132' THEN 'y' ELSE 'n' END"),
+        "Text(\"y\")",
+        "truthy"
+    );
+    assert_eq!(
+        one(&c, "SELECT CASE WHEN x'00' THEN 'y' ELSE 'n' END"),
+        "Text(\"n\")",
+        "falsy"
+    );
 }
 
 #[test]

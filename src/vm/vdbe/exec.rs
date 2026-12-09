@@ -49,7 +49,7 @@ pub struct VdbeEnv<'a> {
     /// (`random()`, `changes()`, `PRAGMA case_sensitive_like`, …) — the
     /// `sqlite3_context_db_handle` of `OP_Function`. `None` gives the
     /// connection-less defaults.
-    pub func_host: Option<&'a dyn crate::exec::eval::Subqueries>,
+    pub func_host: Option<&'a dyn crate::vm::vdbe::host::FuncHost>,
     /// (run-time area) Row changes for `db->xUpdateCallback` and incremental
     /// blob expiry, recorded when `Some`: `(SQLITE_INSERT | SQLITE_UPDATE |
     /// SQLITE_DELETE, table, rowid)` from `OP_Insert` / `OP_Delete`.

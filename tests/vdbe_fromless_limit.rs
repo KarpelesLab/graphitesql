@@ -1,15 +1,12 @@
 //! A `FROM`-less `SELECT` yields at most one row, so `LIMIT`/`OFFSET` just emit or
-//! suppress that single row and `DISTINCT` is a no-op — all three run on the VDBE.
+//! suppress that single row and `DISTINCT` is a no-op.
 //! The bounds are compiled into registers (constant OR not — a `(SELECT …)` /
 //! string / function bound, plus `Op::MustBeInt` for SQLite's coercion), then the
 //! row is skipped when `LIMIT` is exactly 0 or a positive `OFFSET` skips past it; a
 //! negative `LIMIT` is unlimited and a non-positive `OFFSET` skips nothing, matching
-//! SQLite. (`ORDER BY` over a FROM-less select still defers — its term validation
-//! is left to the tree-walker.)
+//! SQLite.
 //!
-//! `query_vdbe` errors on any fallback, so a passing query proves the call
-//! compiled. Results are checked against the tree-walker and the sqlite3 3.50.4
-//! CLI.
+//! Results are checked against the sqlite3 3.55 CLI.
 
 #![cfg(feature = "std")]
 
@@ -52,24 +49,13 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
 
 #[test]
-fn fromless_limit_runs_on_vdbe_and_matches_tree_walker() {
-    let c = Connection::open_memory().unwrap();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the call compiled.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
-fn fromless_non_integer_limit_is_datatype_mismatch_on_vdbe() {
+fn fromless_non_integer_limit_is_datatype_mismatch() {
     use graphitesql::Error;
     let c = Connection::open_memory().unwrap();
     for q in [
@@ -78,7 +64,7 @@ fn fromless_non_integer_limit_is_datatype_mismatch_on_vdbe() {
         "SELECT 1 LIMIT 'x'",
         "SELECT 1 LIMIT 1 OFFSET NULL",
     ] {
-        match c.query_vdbe(q).unwrap_err() {
+        match c.query(q).unwrap_err() {
             Error::Error(m) => assert_eq!(m, "datatype mismatch", "for `{q}`"),
             other => panic!("`{q}`: expected datatype mismatch, got {other:?}"),
         }
@@ -93,8 +79,8 @@ fn fromless_limit_matches_sqlite3() {
     }
     let c = Connection::open_memory().unwrap();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -113,6 +99,6 @@ fn fromless_limit_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }

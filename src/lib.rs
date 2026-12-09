@@ -95,11 +95,12 @@ pub use value::{
 #[doc(hidden)]
 pub mod btree;
 #[doc(hidden)]
-pub mod exec;
+pub mod connection;
 #[doc(hidden)]
 pub mod format;
-#[cfg(feature = "fts5")]
-pub(crate) mod fts5_index;
+#[doc(hidden)]
+pub mod func;
+
 pub(crate) mod geopoly;
 pub mod limits;
 #[doc(hidden)]
@@ -116,11 +117,26 @@ pub mod vm;
 #[doc(hidden)]
 pub mod vtab;
 
-pub use error::{Error, Result};
-pub use exec::{
-    AggregateFactory, AggregateFunction, Backup, BackupStep, Blob, Connection, QueryResult,
+pub use connection::{
+    AggregateFactory, AggregateFunction, Backup, BackupStep, Blob, Connection, Params, QueryResult,
     ScalarFunction, SharedCache, UpdateOp,
 };
+pub use error::{Error, Result};
+
+/// The former home of the connection (`crate::connection`), of the built-in
+/// functions (`crate::func`) and of the tree-walking executor, deleted when
+/// the VM became the only engine. These aliases keep the old paths
+/// compiling.
+#[doc(hidden)]
+pub mod exec {
+    pub use crate::connection::*;
+    pub use crate::func::{datetime, json};
+    /// Former `exec::eval`.
+    pub mod eval {
+        pub use crate::connection::Params;
+        pub use crate::func::ops::{format_real, to_text};
+    }
+}
 pub use session::{Changeset, ConflictAction, ConflictType, Rebaser, Session};
 pub use vtab::vm_carray::CArray;
 

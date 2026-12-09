@@ -6,10 +6,10 @@
 //!   constraint-narrowed `xFilter`, LIMIT/OFFSET push-down.
 //! * `json_each` / `json_tree` / `jsonb_each` / `jsonb_tree` — json.c's
 //!   `jsonEachModule`: `xBestIndex` is ported; the rows are produced by the
-//!   legacy engine's walk (`crate::exec::json_tvf_rows`).
+//!   walk of `crate::func::json::json_tvf_rows`.
 //! * `pragma_<name>` — pragma.c's `pragmaVtab`: the declared columns come
 //!   from the pragma table (`pragCName`); `xFilter` runs the pragma on the
-//!   connection (`Subqueries::vtab_pragma_rows`).
+//!   connection (`FuncHost::vtab_pragma_rows`).
 //!
 //! Each `connect_*` function is the module's `xConnect`: it returns the
 //! `CREATE TABLE` text the C module passes to `sqlite3_declare_vtab`.
@@ -731,16 +731,16 @@ impl VtabCursor for JsonEachCursor {
             if matches!(root, Value::Null) {
                 return Ok(());
             }
-            let z = crate::exec::eval::to_text(&root);
+            let z = crate::func::ops::to_text(&root);
             if !z.starts_with('$') {
                 return Err(Error::Error(format!("bad JSON path: {}", sql_quote(&z))));
             }
             path = Some(z);
         }
-        self.rows = crate::exec::json_tvf_rows(self.recursive, &doc, path.as_deref())?;
+        self.rows = crate::func::json::json_tvf_rows(self.recursive, &doc, path.as_deref())?;
         self.json = match &doc {
             Value::Blob(_) => doc.clone(),
-            other => Value::Text(crate::exec::eval::to_text(other).into()),
+            other => Value::Text(crate::func::ops::to_text(other).into()),
         };
         self.root = Value::Text(path.unwrap_or_else(|| String::from("$")).into());
         Ok(())
@@ -766,8 +766,8 @@ impl VtabCursor for JsonEachCursor {
                     && matches!(&row[JEACH_TYPE], Value::Text(t)
                         if matches!(t.as_bytes(), b"array" | b"object"));
                 if container && self.jsonb {
-                    let txt = crate::exec::eval::to_text(v);
-                    match crate::exec::json::parse(&txt) {
+                    let txt = crate::func::ops::to_text(v);
+                    match crate::func::json::parse(&txt) {
                         Some(j) => out.set_blob(&j.to_jsonb()),
                         None => out.set_value(v),
                     }
@@ -924,7 +924,7 @@ impl VtabCursor for PragmaVtabCursor {
         let type0 = argv.first().map_or(SQLITE_NULL, Mem::value_type);
         for (j, m) in (usize::from(!r1)..).zip(argv.iter()) {
             if j < 2 && m.value_type() != SQLITE_NULL {
-                self.az_arg[j] = Some(crate::exec::eval::to_text(&m.to_value()));
+                self.az_arg[j] = Some(crate::func::ops::to_text(&m.to_value()));
             }
         }
         let arg = self.az_arg[0].as_ref().map(|z| {

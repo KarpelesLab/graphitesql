@@ -26,7 +26,6 @@ use crate::pager::{PageSource, WritePager};
 use crate::util::varint;
 use crate::value::{Collation, Value, cmp_values_coll};
 use alloc::borrow::Cow;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
@@ -511,48 +510,6 @@ fn cmp_records(
         }
     }
     Ok(va.len().cmp(&vb.len()))
-}
-
-/// The number of entries in the b-tree at `root` — rows of a table b-tree or
-/// keys of an index b-tree — counted from page headers alone without decoding a
-/// single cell (SQLite's `sqlite3BtreeCount`, behind `OP_Count`).
-pub(crate) fn btree_entry_count(src: &dyn PageSource, root: u32) -> Result<u64> {
-    let mut total = 0u64;
-    let mut stack: Vec<(u32, u32)> = vec![(root, 0)];
-    while let Some((page_no, depth)) = stack.pop() {
-        if depth >= 20 {
-            return Err(Error::Corrupt("b-tree depth limit exceeded".into()));
-        }
-        let page = src.page(page_no)?;
-        let d = page.data();
-        let body = if page_no == 1 { 100 } else { 0 };
-        let kind = cellops::page_type(*d.get(body).unwrap_or(&0))?;
-        let n = cellops::num_cells(d, body);
-        match kind {
-            PageType::LeafTable | PageType::LeafIndex => total += n as u64,
-            PageType::InteriorTable | PageType::InteriorIndex => {
-                if kind == PageType::InteriorIndex {
-                    total += n as u64; // interior index cells are entries too
-                }
-                let usable = src.usable_size();
-                for i in 0..n {
-                    let pc = cellops::cell_ptr(d, body, 12, i, usable)?;
-                    let child = d
-                        .get(pc..pc + 4)
-                        .ok_or_else(|| Error::Corrupt("cell past page".into()))?;
-                    stack.push((
-                        u32::from_be_bytes([child[0], child[1], child[2], child[3]]),
-                        depth + 1,
-                    ));
-                }
-                let r = d
-                    .get(body + 8..body + 12)
-                    .ok_or_else(|| Error::Corrupt("short page".into()))?;
-                stack.push((u32::from_be_bytes([r[0], r[1], r[2], r[3]]), depth + 1));
-            }
-        }
-    }
-    Ok(total)
 }
 
 #[cfg(test)]

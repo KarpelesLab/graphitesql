@@ -13,7 +13,7 @@ fn render(v: &Value) -> String {
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
         // Use graphitesql's own canonical real formatting (matches sqlite's %.15g).
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
@@ -182,7 +182,7 @@ fn window_against_sqlite3() {
 fn window_over_aggregate() {
     // SQLite applies window functions AFTER GROUP BY: a window operates on the
     // grouped rows, and an aggregate inside a window argument/spec is the group's
-    // aggregate. Verified against the tree-walker invariants and sqlite3.
+    // aggregate. Verified against sqlite3.
     let mut c = Connection::open_memory().unwrap();
     c.execute("CREATE TABLE t(g TEXT, v INT)").unwrap();
     c.execute("INSERT INTO t VALUES ('a',1),('a',2),('b',3),('b',4),('c',10)")
@@ -230,7 +230,7 @@ fn window_over_aggregate() {
                     .map(|v| match v {
                         Value::Null => String::new(),
                         Value::Integer(i) => i.to_string(),
-                        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+                        Value::Real(r) => graphitesql::func::ops::format_real(*r),
                         Value::Text(s) => String::from(s.as_str()),
                         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
                     })

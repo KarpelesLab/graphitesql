@@ -1,9 +1,6 @@
-//! Differential test for a `NOT INDEXED` single-table `SELECT` running on the
-//! VDBE. `NOT INDEXED` forbids using any index — i.e. forces a full table scan —
-//! which is exactly what the VDBE scan does, so the query now runs on the VDBE
-//! (previously it bailed to the tree-walker with every other index hint). The
-//! rows and their order must match the real `sqlite3` CLI, which also full-scans.
-//! (`INDEXED BY name` still defers — it must be honoured or rejected.)
+//! Differential test for a `NOT INDEXED` single-table `SELECT`. `NOT INDEXED`
+//! forbids using any index — i.e. forces a full table scan. The rows and their
+//! order must match the real `sqlite3` CLI, which also full-scans.
 
 #![cfg(feature = "std")]
 
@@ -36,7 +33,7 @@ fn render(result: &graphitesql::QueryResult) -> String {
                     Value::Null => String::new(),
                     Value::Integer(i) => i.to_string(),
                     Value::Text(s) => String::from(s.as_str()),
-                    Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+                    Value::Real(r) => graphitesql::func::ops::format_real(*r),
                     Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
                 })
                 .collect::<Vec<_>>()
@@ -54,8 +51,8 @@ fn not_indexed_scan_matches_sqlite3() {
     }
 
     // Rows inserted out of key order, plus an index on `a` that a plan could
-    // otherwise use — so `NOT INDEXED` (full scan) yields rowid order, and the
-    // VDBE's full scan must reproduce it.
+    // otherwise use — so `NOT INDEXED` (full scan) yields rowid order, which
+    // graphite's full scan must reproduce.
     let setup = [
         "CREATE TABLE t(a INTEGER, b TEXT)",
         "CREATE INDEX ix ON t(a)",

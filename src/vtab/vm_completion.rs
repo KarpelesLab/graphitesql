@@ -101,7 +101,7 @@ fn arg_text(m: &Mem) -> Option<String> {
         crate::value::Value::Null => return None,
         crate::value::Value::Text(t) => t.as_bytes().to_vec(),
         crate::value::Value::Blob(b) => b.to_vec(),
-        v => crate::exec::eval::to_text(&v).into_bytes(),
+        v => crate::func::ops::to_text(&v).into_bytes(),
     };
     let n = z.iter().position(|&c| c == 0).unwrap_or(z.len());
     (n > 0).then(|| String::from_utf8_lossy(&z[..n]).into_owned())
@@ -175,7 +175,7 @@ impl VtabCursor for CompletionCursor {
                 Value::Null => None,
                 Value::Text(t) => Some(t.as_bytes().to_vec()),
                 Value::Blob(b) => Some(b.to_vec()),
-                other => Some(crate::exec::eval::to_text(other).into_bytes()),
+                other => Some(crate::func::ops::to_text(other).into_bytes()),
             }
         };
         for d in &dbs {

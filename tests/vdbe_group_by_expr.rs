@@ -1,22 +1,16 @@
-//! `GROUP BY <expression>` (a computed grouping key, not a bare column) now runs
-//! on the VDBE, where before any non-column key bailed with "GROUP BY column refs
-//! only". The grouped fold evaluates each key expression per row to identify the
-//! group; the projection, `HAVING`, and `ORDER BY` resolve a structurally-equal
-//! key expression through the binding table, exactly like a bare-column key.
+//! `GROUP BY <expression>` (a computed grouping key, not a bare column). Each
+//! key expression is evaluated per row to identify the group; the projection,
+//! `HAVING`, and `ORDER BY` resolve a structurally-equal key expression exactly
+//! like a bare-column key. Mixed key sets (a bare column plus a computed key),
+//! non-grouped representative columns, function-valued keys and explicit
+//! `COLLATE` keys are all covered.
 //!
-//! A computed key forces the binding-driven general grouped path (it can't take
-//! the compact column-index `GroupEmit` shortcut), so these queries exercise that
-//! path with and without `HAVING`/`ORDER BY`. Mixed key sets (a bare column plus a
-//! computed key), non-grouped representative columns, and function-valued keys are
-//! all covered.
+//! A bare `GROUP BY <name>` that is not a source column resolves to a
+//! SELECT-list output alias (a source column of the same name takes precedence;
+//! an alias bound to an aggregate is an error). Column-free keys are either
+//! positional references or constants grouping the whole table.
 //!
-//! A bare `GROUP BY <name>` that is not a source column is also resolved to a
-//! SELECT-list output alias and rewritten to that column's expression (a source
-//! column of the same name takes precedence; an alias bound to an aggregate is left
-//! for the tree-walker to reject).
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE ran the
-//! computed-key grouping itself. Checked against the tree-walker and sqlite3 3.50.4.
+//! Checked against sqlite3.
 
 #![cfg(feature = "std")]
 
@@ -54,17 +48,21 @@ const QUERIES: &[&str] = &[
     // Computed key with LIMIT.
     "SELECT g*10, count(*) FROM t GROUP BY g*10 ORDER BY g*10 LIMIT 2",
     // Function-folded text key: `upper(a)` loses the column collation, so BINARY
-    // grouping of the uppercased result is correct. An explicit `COLLATE` key is a
-    // separate case that also runs on the VDBE — see `explicit_collate_key_runs_on_vdbe`.
+    // grouping of the uppercased result is correct.
     "SELECT upper(a), count(*) FROM t GROUP BY upper(a) ORDER BY 1",
+    // An explicit `COLLATE NOCASE` key groups under that collation.
+    "SELECT a COLLATE NOCASE, count(*) FROM t GROUP BY a COLLATE NOCASE ORDER BY 1",
     // GROUP BY an OUTPUT ALIAS of a computed column: SQLite resolves the bare name
-    // to the SELECT-list label (no source column `d`), and the VDBE rewrites it to
-    // the column's expression. ORDER BY the same alias is resolved separately.
+    // to the SELECT-list label (no source column `d`), i.e. the column's
+    // expression. ORDER BY the same alias is resolved separately.
     "SELECT n*2 AS d, count(*) FROM t GROUP BY d ORDER BY d",
     // GROUP BY an alias of a bare column (rewrites to the column, takes the Col key).
     "SELECT a AS lbl, count(*) FROM t GROUP BY lbl ORDER BY lbl",
     // GROUP BY an alias with HAVING over an aggregate.
     "SELECT g+0 AS gg, sum(n) FROM t GROUP BY gg HAVING sum(n) > 10 ORDER BY gg",
+    // Column-free constant keys group the whole table into one row.
+    "SELECT n FROM t GROUP BY 1+0",
+    "SELECT n FROM t GROUP BY 'k'",
 ];
 
 fn conn() -> Connection {
@@ -83,36 +81,30 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
 
 #[test]
-fn computed_group_key_runs_on_vdbe_and_matches_tree_walker() {
+fn group_by_errors_match_sqlite3() {
     let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the VDBE grouped on the
-        // computed key itself.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
+    // Expected messages verified against sqlite3 3.55.
+    for (q, want) in [
+        // `GROUP BY c` names an alias bound to an aggregate.
+        (
+            "SELECT count(*) AS c FROM t GROUP BY c",
+            "aggregate functions are not allowed in the GROUP BY clause",
+        ),
+        // A signed-integer literal is an (out-of-range) positional reference.
+        (
+            "SELECT n FROM t GROUP BY -1",
+            "1st GROUP BY term out of range - should be between 1 and 1",
+        ),
+    ] {
+        let err = c.query(q).expect_err(q).to_string();
+        assert!(err.contains(want), "{q}: got {err:?}, want {want:?}");
     }
-}
-
-#[test]
-fn aggregate_alias_group_key_falls_back() {
-    let c = conn();
-    // `GROUP BY c` names an alias bound to an aggregate. Grouping by an aggregate
-    // is an error in SQLite ("aggregate functions are not allowed in the GROUP BY
-    // clause"); the VDBE leaves such an alias unrewritten so it defers to the
-    // tree-walker, which raises that error.
-    let q = "SELECT count(*) AS c FROM t GROUP BY c";
-    assert!(c.query_vdbe(q).is_err(), "expected VDBE fallback for {q}");
-    assert!(
-        c.query(q).is_err(),
-        "grouping by an aggregate alias must error"
-    );
 }
 
 #[test]
@@ -120,60 +112,18 @@ fn source_column_shadows_output_alias_in_group_by() {
     let mut c = Connection::open_memory().unwrap();
     // A source column takes precedence over a same-named output alias in GROUP BY
     // (SQLite's rule). Here `GROUP BY x` must group by the source column `x`
-    // (values 1,1,2 -> two groups), NOT the alias `x` bound to `n` (5 distinct).
+    // (values 1,1,2 -> two groups), NOT the alias `x` bound to `n` (3 distinct).
     c.execute("CREATE TABLE u(x INTEGER, n INTEGER)").unwrap();
     c.execute("INSERT INTO u VALUES (1,10),(1,20),(2,30)")
         .unwrap();
     let q = "SELECT n AS x, count(*) FROM u GROUP BY x ORDER BY 1";
-    let got = c.query_vdbe(q).unwrap().rows;
-    let want = c.query(q).unwrap().rows;
+    // Verified against sqlite3 3.55: `10|2`, `30|1`.
+    let got = c.query(q).unwrap().rows;
+    let want = vec![
+        vec![Value::Integer(10), Value::Integer(2)],
+        vec![Value::Integer(30), Value::Integer(1)],
+    ];
     assert_eq!(got, want, "source-column precedence diverged on {q}");
-}
-
-#[test]
-fn constant_group_key_falls_back() {
-    let c = conn();
-    // A column-free key is a positional reference (a signed-integer literal) or a
-    // constant grouping the whole table into one row; both are left to the
-    // tree-walker, which draws SQLite's positional-vs-constant distinction exactly.
-    for q in [
-        "SELECT n FROM t GROUP BY -1",  // out-of-range positional -> error
-        "SELECT n FROM t GROUP BY 1+0", // constant -> one group
-        "SELECT n FROM t GROUP BY 'k'", // constant -> one group
-    ] {
-        assert!(c.query_vdbe(q).is_err(), "expected VDBE fallback for {q}");
-    }
-}
-
-#[test]
-fn explicit_collate_key_runs_on_vdbe() {
-    let c = conn();
-    // An explicit `COLLATE NOCASE` on the key groups under that collation via
-    // `group_key_collations`, so it now runs on the VDBE (no longer defers).
-    let q = "SELECT a COLLATE NOCASE, count(*) FROM t GROUP BY a COLLATE NOCASE ORDER BY 1";
-    let r = c
-        .query_vdbe(q)
-        .unwrap_or_else(|e| panic!("expected VDBE to run {q}: {e}"));
-    if Command::new("sqlite3").arg("--version").output().is_ok() {
-        let vdbe: Vec<Vec<String>> = r
-            .rows
-            .iter()
-            .map(|r| r.iter().map(render).collect())
-            .collect();
-        let out = Command::new("sqlite3")
-            .arg(":memory:")
-            .arg("-ascii")
-            .arg(format!("{SETUP}{q};"))
-            .output()
-            .unwrap();
-        let text = String::from_utf8(out.stdout).unwrap();
-        let expected: Vec<Vec<String>> = text
-            .split('\u{1e}')
-            .filter(|r| !r.is_empty())
-            .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
-            .collect();
-        assert_eq!(vdbe, expected, "diverged on {q}");
-    }
 }
 
 #[test]
@@ -184,8 +134,8 @@ fn computed_group_key_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -204,6 +154,6 @@ fn computed_group_key_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }

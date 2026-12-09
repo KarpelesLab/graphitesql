@@ -2,7 +2,7 @@
 //! `OP_IFindKey`, and `OP_OpenRead` on the TEMP database.
 //!
 //! `OP_IntegrityCk` runs graphitesql's port of `sqlite3BtreeIntegrityCheck`
-//! (`crate::exec::integrity::PageAccounting`: the `aPgRef` page bitmap,
+//! (`crate::connection::integrity::PageAccounting`: the `aPgRef` page bitmap,
 //! `checkTreePage`, `checkList`, `checkPtrmap`) over the root pages in P4
 //! and stores each b-tree's entry count in `r[P3+i]` (`aCnt[]`), which the
 //! program compares to find indexes with the wrong number of entries.
@@ -68,7 +68,7 @@ impl VdbeExec<'_> {
             // freelist and the unused-page sweep.
             let partial = a_root.first() == Some(&0);
             if src.page_count() > 0 {
-                let mut acct = crate::exec::integrity::PageAccounting::new(src, mx_err);
+                let mut acct = crate::connection::integrity::PageAccounting::new(src, mx_err);
                 if !partial {
                     acct.check_freelist(&mut problems);
                     let max_root = a_root.iter().copied().max().unwrap_or(0);

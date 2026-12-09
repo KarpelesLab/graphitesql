@@ -1,10 +1,8 @@
-//! Track B: `DISTINCT` aggregates run on the VDBE (`count(DISTINCT x)`,
-//! `sum`/`avg`/`total`/`min`/`max`/`group_concat` with `DISTINCT`) — on the bare
-//! single-table path, over `GROUP BY`, and over a two-table join. The collected
-//! argument values are deduped at fold time under BINARY equality (a non-BINARY
-//! column collation still defers to the tree-walker). `query_vdbe` errors on any
-//! fallback, so these passing proves the VDBE compiled them; results match the
-//! tree-walker and sqlite 3.50.4.
+//! `DISTINCT` aggregates (`count(DISTINCT x)`, `sum`/`avg`/`total`/`min`/
+//! `max`/`group_concat` with `DISTINCT`) — on a single table, over `GROUP BY`,
+//! and over a two-table join — plus the collation the argument values are
+//! deduped / compared under (declared column collation or explicit `COLLATE`).
+//! Results match sqlite3.
 
 #![cfg(feature = "std")]
 
@@ -16,7 +14,7 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
@@ -53,17 +51,6 @@ fn conn() -> Connection {
 }
 
 #[test]
-fn distinct_aggregates_run_on_vdbe_and_match_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // query_vdbe errors on any fallback, so success proves the VDBE handled it.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
 fn distinct_aggregates_match_sqlite3() {
     if Command::new("sqlite3").arg("--version").output().is_err() {
         eprintln!("sqlite3 not found; skipping");
@@ -71,8 +58,8 @@ fn distinct_aggregates_match_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -91,7 +78,7 @@ fn distinct_aggregates_match_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, expected, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, expected, "graphite vs sqlite3 diverged on {q}");
     }
 }
 
@@ -126,16 +113,6 @@ fn gconn() -> Connection {
 }
 
 #[test]
-fn distinct_aggregates_over_group_by_run_on_vdbe() {
-    let c = gconn();
-    for q in GROUPED {
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
 fn distinct_aggregates_over_group_by_match_sqlite3() {
     if Command::new("sqlite3").arg("--version").output().is_err() {
         eprintln!("sqlite3 not found; skipping");
@@ -143,8 +120,8 @@ fn distinct_aggregates_over_group_by_match_sqlite3() {
     }
     let c = gconn();
     for q in GROUPED {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -163,15 +140,15 @@ fn distinct_aggregates_over_group_by_match_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, expected, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, expected, "graphite vs sqlite3 diverged on {q}");
     }
 }
 
-/// A bare `DISTINCT` aggregate over a two-table join runs on the VDBE join
-/// aggregate path. The join replicates `b.w=300` across the matched rows, so the
-/// dedup is meaningful; results match sqlite 3.50.4.
+/// A bare `DISTINCT` aggregate over a two-table join. The join replicates
+/// `b.w=300` across the matched rows, so the dedup is meaningful; expected
+/// values verified against sqlite3 3.55.
 #[test]
-fn distinct_aggregate_over_join_runs_on_vdbe() {
+fn distinct_aggregate_over_join() {
     let mut c = Connection::open_memory().unwrap();
     c.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, k INT, v INT)")
         .unwrap();
@@ -181,20 +158,10 @@ fn distinct_aggregate_over_join_runs_on_vdbe() {
         .unwrap();
     c.execute("INSERT INTO b(k,w) VALUES (1,100),(1,200),(2,300),(2,300)")
         .unwrap();
-    for q in [
-        "SELECT count(DISTINCT a.v), count(DISTINCT b.w), count(*) FROM a JOIN b ON a.k=b.k",
-        "SELECT sum(DISTINCT b.w) FROM a JOIN b ON a.k=b.k",
-    ] {
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-    // Spot-check the actual values: 3 distinct v, 3 distinct w (300 collapses), 6
-    // joined rows; sum of distinct w = 100+200+300 = 600.
+    // 3 distinct v, 3 distinct w (300 collapses), 6 joined rows; sum of distinct
+    // w = 100+200+300 = 600.
     let r = c
-        .query_vdbe(
-            "SELECT count(DISTINCT a.v), count(DISTINCT b.w), count(*) FROM a JOIN b ON a.k=b.k",
-        )
+        .query("SELECT count(DISTINCT a.v), count(DISTINCT b.w), count(*) FROM a JOIN b ON a.k=b.k")
         .unwrap();
     assert_eq!(
         r.rows,
@@ -204,21 +171,25 @@ fn distinct_aggregate_over_join_runs_on_vdbe() {
             Value::Integer(6)
         ]]
     );
+    let r = c
+        .query("SELECT sum(DISTINCT b.w) FROM a JOIN b ON a.k=b.k")
+        .unwrap();
+    assert_eq!(r.rows, vec![vec![Value::Integer(600)]]);
 }
 
 /// A `DISTINCT` aggregate (and `min`/`max`) over a column with a non-BINARY
-/// *declared* collation now runs on the VDBE, folding under that collation
-/// (`AggStep.collation`): `'a'=='A'` under NOCASE, so `count(DISTINCT x)` is 2.
+/// *declared* collation folds under that collation: `'a'=='A'` under NOCASE, so
+/// `count(DISTINCT x)` is 2.
 #[test]
-fn distinct_aggregate_over_nocase_runs_on_vdbe() {
+fn distinct_aggregate_over_nocase() {
     let mut c = Connection::open_memory().unwrap();
     c.execute("CREATE TABLE u(x TEXT COLLATE NOCASE)").unwrap();
     c.execute("INSERT INTO u VALUES ('a'),('A'),('b')").unwrap();
-    // The declared-collation aggregate runs on the VDBE and dedups under NOCASE.
-    let r = c.query_vdbe("SELECT count(DISTINCT x) FROM u").unwrap();
+    // The declared-collation aggregate dedups under NOCASE.
+    let r = c.query("SELECT count(DISTINCT x) FROM u").unwrap();
     assert_eq!(r.rows, vec![vec![Value::Integer(2)]]);
     // min/max fold under NOCASE too.
-    let r = c.query_vdbe("SELECT min(x), max(x) FROM u").unwrap();
+    let r = c.query("SELECT min(x), max(x) FROM u").unwrap();
     assert_eq!(
         r.rows,
         vec![vec![Value::Text("a".into()), Value::Text("b".into())]]
@@ -226,12 +197,11 @@ fn distinct_aggregate_over_nocase_runs_on_vdbe() {
 }
 
 /// An *explicit* `COLLATE` on a `DISTINCT` aggregate argument
-/// (`count(DISTINCT a COLLATE NOCASE)`) drives the dedup, and now folds under that
-/// collation on the VDBE (`AggStep.collation`/`AggSpec.collation`): `'a'=='A'`
-/// under NOCASE, so `count(DISTINCT)` is 2 and `group_concat(DISTINCT)` is `'a,b'`.
+/// (`count(DISTINCT a COLLATE NOCASE)`) drives the dedup: `'a'=='A'` under
+/// NOCASE, so `count(DISTINCT)` is 2 and `group_concat(DISTINCT)` is `'a,b'`.
 /// An explicit `COLLATE BINARY` keeps `'a'` and `'A'` distinct.
 #[test]
-fn distinct_aggregate_with_explicit_collate_arg_runs_on_vdbe() {
+fn distinct_aggregate_with_explicit_collate_arg() {
     let mut c = Connection::open_memory().unwrap();
     c.execute("CREATE TABLE t(a TEXT)").unwrap();
     c.execute("INSERT INTO t VALUES ('a'),('A'),('b')").unwrap();
@@ -241,19 +211,17 @@ fn distinct_aggregate_with_explicit_collate_arg_runs_on_vdbe() {
         ("SELECT count(DISTINCT (a COLLATE NOCASE)) FROM t", 2),
         ("SELECT count(DISTINCT a COLLATE BINARY) FROM t", 3),
     ] {
-        let r = c
-            .query_vdbe(q)
-            .unwrap_or_else(|e| panic!("expected VDBE to run {q}: {e}"));
+        let r = c.query(q).unwrap_or_else(|e| panic!("{q}: {e}"));
         assert_eq!(r.rows, vec![vec![Value::Integer(want)]], "on {q}");
     }
     let r = c
-        .query_vdbe("SELECT group_concat(DISTINCT a COLLATE NOCASE) FROM t")
+        .query("SELECT group_concat(DISTINCT a COLLATE NOCASE) FROM t")
         .unwrap();
     assert_eq!(r.rows, vec![vec![Value::Text("a,b".into())]]);
 }
 
-/// The same explicit-`COLLATE` deferral over `GROUP BY`: the tree-walker dedups
-/// each group under the argument collation, matching sqlite 3.50.4.
+/// The same explicit `COLLATE` over `GROUP BY`: each group dedups under the
+/// argument collation, matching sqlite3.
 #[test]
 fn distinct_aggregate_with_explicit_collate_over_group_by_matches_sqlite3() {
     if Command::new("sqlite3").arg("--version").output().is_err() {
@@ -290,17 +258,17 @@ fn distinct_aggregate_with_explicit_collate_over_group_by_matches_sqlite3() {
 }
 
 /// `min`/`max` compare under the argument collation. An explicit `COLLATE` on a
-/// `min`/`max` argument now folds under that collation on the VDBE; an explicit
-/// `COLLATE BINARY` uses the default comparison.
+/// `min`/`max` argument folds under that collation; an explicit `COLLATE BINARY`
+/// uses the default comparison.
 #[test]
-fn min_max_with_explicit_collate_arg_runs_on_vdbe() {
+fn min_max_with_explicit_collate_arg() {
     let mut c = Connection::open_memory().unwrap();
     c.execute("CREATE TABLE t(a TEXT)").unwrap();
     c.execute("INSERT INTO t VALUES ('B'),('a'),('C')").unwrap();
 
-    // NOCASE order is a < B < C, so min='a', max='C' — now on the VDBE.
+    // NOCASE order is a < B < C, so min='a', max='C'.
     let r = c
-        .query_vdbe("SELECT min(a COLLATE NOCASE), max(a COLLATE NOCASE) FROM t")
+        .query("SELECT min(a COLLATE NOCASE), max(a COLLATE NOCASE) FROM t")
         .unwrap();
     assert_eq!(
         r.rows,
@@ -308,19 +276,16 @@ fn min_max_with_explicit_collate_arg_runs_on_vdbe() {
     );
 
     // Explicit COLLATE BINARY orders uppercase before lowercase, so min='B'.
-    let r = c.query_vdbe("SELECT min(a COLLATE BINARY) FROM t").unwrap();
+    let r = c.query("SELECT min(a COLLATE BINARY) FROM t").unwrap();
     assert_eq!(r.rows, vec![vec![Value::Text("B".into())]]);
 
-    // A collation-insensitive aggregate keeps running on the VDBE even with the
-    // explicit COLLATE on its argument (count ignores collation).
-    let r = c
-        .query_vdbe("SELECT count(a COLLATE NOCASE) FROM t")
-        .unwrap();
+    // A collation-insensitive aggregate with an explicit COLLATE on its argument
+    // (count ignores collation).
+    let r = c.query("SELECT count(a COLLATE NOCASE) FROM t").unwrap();
     assert_eq!(r.rows, vec![vec![Value::Integer(3)]]);
 }
 
-/// The same `min`/`max` explicit-`COLLATE` deferral over `GROUP BY`, matching
-/// sqlite 3.50.4.
+/// The same `min`/`max` explicit `COLLATE` over `GROUP BY`, matching sqlite3.
 #[test]
 fn min_max_with_explicit_collate_over_group_by_matches_sqlite3() {
     if Command::new("sqlite3").arg("--version").output().is_err() {

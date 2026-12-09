@@ -1,21 +1,15 @@
-//! A derived table (`FROM (SELECT …) alias`) whose body is a *plain* join now runs
-//! on the VDBE. The body is materialized through `run_select` (the same rows the
-//! tree-walker produces), and each output column's `(affinity, collation)` is
-//! resolved across the join's sources by `subquery_column_origins` — so an
-//! affinity-sensitive outer `WHERE` / `ORDER BY` over the derived column matches
-//! sqlite (a numeric base column keeps NUMERIC affinity, not the BLOB default).
+//! A derived table (`FROM (SELECT …) alias`) whose body is a join. Each output
+//! column's `(affinity, collation)` is resolved across the join's sources — so
+//! an affinity-sensitive outer `WHERE` / `ORDER BY` over the derived column
+//! matches sqlite (a numeric base column keeps NUMERIC affinity, not the BLOB
+//! default).
 //!
-//! A body carrying a *non-BINARY* collation column runs — its collation flows
-//! through to the VDBE's collation-aware compare / GROUP / DISTINCT paths, exactly as
-//! a base-table column's does (see `plain_join_body_with_collation_column_runs_on_vdbe`).
+//! A body carrying a *non-BINARY* collation column keeps that collation for
+//! compare / GROUP / DISTINCT, exactly as a base-table column's does (see
+//! `plain_join_body_with_collation_column`). NATURAL / USING join bodies (whose
+//! shared column is coalesced) are covered too.
 //!
-//! Deferred to the tree-walker (asserted separately), never run wrong:
-//!   * a NATURAL / USING join body — its shared column is coalesced, which a
-//!     bare-name origin lookup across both sources can't disambiguate.
-//!   * a compound (UNION/…) body — no single positional origin per column.
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE handled
-//! the derived join source. Checked against the tree-walker and sqlite3 3.50.4.
+//! Checked against the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
@@ -52,6 +46,9 @@ const QUERIES: &[&str] = &[
     // The outer query joins the derived join body to a base table.
     "SELECT x.g, t2.a FROM (SELECT t.g, u.m FROM t JOIN u ON t.g=u.g) x \
      JOIN t t2 ON t2.g = x.g ORDER BY 1, 2",
+    // NATURAL / USING join bodies: the shared column is coalesced.
+    "SELECT g FROM (SELECT g FROM t NATURAL JOIN u) x ORDER BY 1",
+    "SELECT g FROM (SELECT g FROM t JOIN u USING(g)) x ORDER BY 1",
 ];
 
 fn conn() -> Connection {
@@ -70,19 +67,8 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
-    }
-}
-
-#[test]
-fn derived_join_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the VDBE scanned the body.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
     }
 }
 
@@ -94,8 +80,8 @@ fn derived_join_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -114,44 +100,22 @@ fn derived_join_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }
 
 #[test]
-fn natural_using_bodies_defer() {
-    let c = conn();
-    // A NATURAL / USING join body coalesces the shared column, which
-    // `subquery_column_origins` can't resolve by a bare-name lookup — so the derived
-    // source defers to the tree-walker, which still runs it. (A same-affinity compound
-    // body now runs — see `vdbe_derived_compound.rs`.)
-    for q in [
-        "SELECT g FROM (SELECT g FROM t NATURAL JOIN u) x ORDER BY 1",
-        "SELECT g FROM (SELECT g FROM t JOIN u USING(g)) x ORDER BY 1",
-    ] {
-        assert!(c.query_vdbe(q).is_err(), "expected VDBE fallback for {q}");
-        assert!(c.query(q).is_ok(), "tree-walker should run {q}");
-    }
-}
-
-#[test]
-fn plain_join_body_with_collation_column_runs_on_vdbe() {
+fn plain_join_body_with_collation_column() {
     let mut c = conn();
     c.execute("CREATE TABLE w(k TEXT COLLATE NOCASE, v INTEGER)")
         .unwrap();
     c.execute("INSERT INTO w VALUES ('A',1),('b',2)").unwrap();
     // A *plain* (explicit-ON, qualified-projection) join body resolves each output
     // column's origin, so its non-BINARY `k` column carries NOCASE through to the
-    // VDBE's collation-aware compare — `x.k='a'` matches 'A', on the VDBE, exactly as
-    // the tree-walker and SQLite do.
+    // collation-aware compare — `x.k='a'` matches 'A', exactly as SQLite does.
     let q = "SELECT x.k FROM (SELECT w.k, t.g FROM w JOIN t ON w.v=t.g) x WHERE x.k='a'";
     let got = c
-        .query_vdbe(q)
-        .unwrap_or_else(|e| panic!("expected VDBE to run {q}: {e}"));
-    assert_eq!(
-        got.rows,
-        c.query(q).unwrap().rows,
-        "VDBE vs tree-walker on {q}"
-    );
+        .query(q)
+        .unwrap_or_else(|e| panic!("expected graphite to run {q}: {e}"));
     assert_eq!(got.rows, vec![vec![Value::Text("A".into())]]);
 }

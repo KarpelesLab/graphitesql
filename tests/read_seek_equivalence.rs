@@ -1,14 +1,16 @@
-//! The read-path speedups (VDBE equality seeks for joins, keyed IN / DISTINCT /
+//! The read-path speedups (equality seeks for joins, keyed IN / DISTINCT /
 //! GROUP BY / window-partition lookups, incremental window frames, seek-narrowed
 //! single-table scans, correlated-subquery seeks) must not change any result.
-//! Every query here runs on the VDBE and on the tree-walker over mixed-affinity,
-//! mixed-collation data (numbers vs numeric text, NOCASE/RTRIM text, blobs,
-//! NULLs, -0.0, 2^53 neighbours), and the two outputs — order included — must be
-//! identical. A few results are also pinned to sqlite3's output.
+//! Every query here runs on graphite and on the `sqlite3` CLI over
+//! mixed-affinity, mixed-collation data (numbers vs numeric text, NOCASE/RTRIM
+//! text, blobs, NULLs, -0.0, 2^53 neighbours), and the outputs must be
+//! identical (order included when the query has an `ORDER BY`). A few results
+//! are also pinned to sqlite3's output.
 
 #![cfg(feature = "std")]
 
 use graphitesql::{Connection, Value};
+use std::process::Command;
 
 const VALS: &[&str] = &[
     "NULL",
@@ -49,9 +51,9 @@ impl Rng {
     }
 }
 
-fn setup() -> Connection {
-    let mut c = Connection::open_memory().unwrap();
-    for s in [
+/// The schema and the deterministic (PRNG-generated) data, one statement each.
+fn setup_sql() -> Vec<String> {
+    let mut out: Vec<String> = [
         "CREATE TABLE a(id INTEGER PRIMARY KEY, i INT, t TEXT COLLATE NOCASE, r REAL, n, rt TEXT COLLATE RTRIM)",
         "CREATE TABLE b(id INTEGER PRIMARY KEY, i INT, t TEXT, n NUMERIC, z)",
         "CREATE TABLE c(k INT, v TEXT, w)",
@@ -61,9 +63,10 @@ fn setup() -> Connection {
         "CREATE INDEX bn ON b(n)",
         "CREATE INDEX ck ON c(k)",
         "CREATE INDEX cv ON c(v COLLATE NOCASE)",
-    ] {
-        c.execute(s).unwrap();
-    }
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     let mut r = Rng(0x9e37_79b9_7f4a_7c15);
     for k in 1..60 {
         let sql = format!(
@@ -74,7 +77,7 @@ fn setup() -> Connection {
             r.pick(),
             r.pick()
         );
-        c.execute(&sql).unwrap();
+        out.push(sql);
     }
     for k in 1..50 {
         let sql = format!(
@@ -84,7 +87,7 @@ fn setup() -> Connection {
             r.pick(),
             r.pick()
         );
-        c.execute(&sql).unwrap();
+        out.push(sql);
     }
     for _ in 1..45 {
         let sql = format!(
@@ -93,14 +96,62 @@ fn setup() -> Connection {
             r.pick(),
             r.pick()
         );
-        c.execute(&sql).unwrap();
+        out.push(sql);
     }
-    c
+    out
 }
 
-fn run(c: &mut Connection, vdbe: bool, sql: &str) -> Result<Vec<Vec<Value>>, String> {
-    c.set_use_vdbe(vdbe);
-    c.query(sql).map(|r| r.rows).map_err(|e| e.to_string())
+fn sqlite3_available() -> bool {
+    Command::new("sqlite3").arg("--version").output().is_ok()
+}
+
+/// Render a value the way the `sqlite3` CLI prints it in `-ascii -escape off`
+/// mode (blobs as their raw bytes).
+fn render(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Integer(i) => i.to_string(),
+        Value::Text(s) => String::from(s.as_str()),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
+        Value::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+/// Graphite's rows for `sql`, or `Err(())` if it errors.
+fn graphite_rows(c: &Connection, sql: &str) -> Result<Vec<Vec<String>>, ()> {
+    c.query(sql)
+        .map(|r| {
+            r.rows
+                .iter()
+                .map(|row| row.iter().map(render).collect())
+                .collect()
+        })
+        .map_err(|_| ())
+}
+
+/// The `sqlite3` CLI's rows for `sql` over the database at `db`, or `Err(())`.
+fn sqlite3_rows(db: &str, sql: &str) -> Result<Vec<Vec<String>>, ()> {
+    let out = Command::new("sqlite3")
+        .arg("-ascii")
+        .arg("-escape")
+        .arg("off")
+        .arg(db)
+        .arg(format!("{sql};"))
+        .output()
+        .unwrap();
+    if !out.status.success() || !out.stderr.is_empty() {
+        return Err(());
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(text
+        .strip_suffix('\u{1e}')
+        .unwrap_or(&text)
+        .split('\u{1e}')
+        .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
+        .collect())
 }
 
 fn queries() -> Vec<String> {
@@ -176,17 +227,45 @@ fn queries() -> Vec<String> {
 }
 
 #[test]
-fn vdbe_and_tree_walker_agree_on_the_seek_corpus() {
-    let mut c = setup();
+fn seek_corpus_matches_sqlite3() {
+    if !sqlite3_available() {
+        eprintln!("sqlite3 not found; skipping");
+        return;
+    }
+    let setup = setup_sql();
+    let mut c = Connection::open_memory().unwrap();
+    for s in &setup {
+        c.execute(s).unwrap();
+    }
+    let dir = std::env::temp_dir();
+    let db = dir.join(format!("gsql-seek-equiv-{}.db", std::process::id()));
+    let db = db.to_string_lossy().into_owned();
+    let _ = std::fs::remove_file(&db);
+    let st = Command::new("sqlite3")
+        .arg(&db)
+        .arg(setup.join(";\n"))
+        .status()
+        .unwrap();
+    assert!(st.success(), "sqlite3 setup failed");
+
     let mut bad = Vec::new();
-    let qs = queries();
-    for sql in &qs {
-        let v = run(&mut c, true, sql);
-        let t = run(&mut c, false, sql);
-        if v != t {
-            bad.push(format!("{sql}\n  vdbe: {v:?}\n  tree: {t:?}"));
+    for sql in &queries() {
+        let mut want = sqlite3_rows(&db, sql);
+        let mut got = graphite_rows(&c, sql);
+        // Without an ORDER BY the row order is unspecified: compare multisets.
+        if !sql.contains("ORDER BY a.id") && !sql.ends_with("ORDER BY 1") {
+            if let Ok(rows) = want.as_mut() {
+                rows.sort();
+            }
+            if let Ok(rows) = got.as_mut() {
+                rows.sort();
+            }
+        }
+        if got != want {
+            bad.push(format!("{sql}\n  graphite: {got:?}\n  sqlite3:  {want:?}"));
         }
     }
+    let _ = std::fs::remove_file(&db);
     assert!(
         bad.is_empty(),
         "{} mismatches:\n{}",

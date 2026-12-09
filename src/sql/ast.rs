@@ -1249,8 +1249,9 @@ pub enum Expr {
         ///
         /// `None` for an ordinary `IN (list)`: each element carries its own
         /// (usually NONE) comparison affinity and the left operand's affinity
-        /// drives every comparison. `Some(t)` is set only by the router when it
-        /// folds a non-correlated bare-column `x IN (SELECT col)` — SQLite then
+        /// drives every comparison. `Some(t)` was set only by the deleted
+        /// tree-walking executor when it folded a non-correlated bare-column
+        /// `x IN (SELECT col)` (the parser never sets it) — SQLite then
         /// compares under `combine(left_aff, col_aff)`, where `col_aff` is the
         /// candidate column's affinity (which a plain literal list would not
         /// supply). The VDBE compiler feeds this as the right-operand affinity of

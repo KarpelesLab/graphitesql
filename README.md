@@ -16,11 +16,8 @@ format**.
 > focused suites). graphitesql opens real SQLite files and **creates databases**
 > that `sqlite3` opens with `PRAGMA integrity_check = ok`. Statements compile
 > to the **same VDBE program SQLite 3.55 emits** and run on a port of its
-> virtual machine (`src/vm`) by default; shapes the port does not compile yet
-> fall back to the legacy executor. `GRAPHITESQL_VM=0` (or
-> `Connection::set_use_vm(false)`) runs everything on the legacy executor, and
-> `GRAPHITESQL_VM_TRACE=1` (or `=<file>`) lists the statements that fall back
-> ([docs/vm-fallbacks.md](docs/vm-fallbacks.md)).
+> virtual machine (`src/vm`) — the only engine (the earlier tree-walking
+> executor has been deleted).
 
 **What works** (full capability list and forward plan in **[ROADMAP.md](ROADMAP.md)**):
 

@@ -602,11 +602,7 @@ int main(void) {
     sqlite3_stmt *bs2 = NULL;
     sqlite3_prepare_v2(az, "SELECT b, c, abs(c) FROM kv", -1, &bs2, NULL);
     CHECK("IGNORE read steps", sqlite3_step(bs2) == SQLITE_ROW);
-    /* (The legacy engine does not code the NULL.) */
-    /* The VM codes NULL like libsqlite3; the legacy fallback executor
-       (GRAPHITESQL_VM=0) does not. */
-    if (!getenv("GRAPHITESQL_VM") || strcmp(getenv("GRAPHITESQL_VM"), "0") != 0)
-      CHECK("IGNORE read is NULL", sqlite3_column_type(bs2, 0) == SQLITE_NULL);
+    CHECK("IGNORE read is NULL", sqlite3_column_type(bs2, 0) == SQLITE_NULL);
     CHECK("other column read", sqlite3_column_int(bs2, 1) == 3);
     sqlite3_finalize(bs2);
     CHECK("SQLITE_READ codes seen", seen_read >= 4);

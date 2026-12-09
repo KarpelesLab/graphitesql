@@ -1,12 +1,8 @@
-//! Differential test for `HAVING` on a non-grouped aggregate query on the VDBE.
-//! A bare-aggregate `SELECT` with a `HAVING` used to bail to the tree-walker;
-//! the aggregate compiler now filters its single output row against the HAVING
-//! predicate. An aggregate appearing in the projection binds to its finalized
-//! slot; one appearing ONLY in HAVING is folded into an extra slot and bound
-//! too, so `SELECT sum(a) FROM t HAVING count(*) > 1` also runs on the VDBE. A
-//! HAVING term that is not a foldable aggregate over this scan (e.g. a bare
-//! column) still defers, which the tree-walker evaluates. Either way the result
-//! must match the real `sqlite3` CLI.
+//! Differential test for `HAVING` on a non-grouped aggregate query: the single
+//! aggregate output row is filtered against the HAVING predicate. An aggregate
+//! may appear in the projection, ONLY in HAVING (e.g.
+//! `SELECT sum(a) FROM t HAVING count(*) > 1`), or both. The result must match
+//! the real `sqlite3` CLI.
 
 #![cfg(feature = "std")]
 
@@ -39,7 +35,7 @@ fn render(result: &graphitesql::QueryResult) -> String {
                     Value::Null => String::new(),
                     Value::Integer(i) => i.to_string(),
                     Value::Text(s) => String::from(s.as_str()),
-                    Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+                    Value::Real(r) => graphitesql::func::ops::format_real(*r),
                     Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
                 })
                 .collect::<Vec<_>>()
@@ -86,6 +82,7 @@ fn bare_aggregate_having_matches_sqlite3() {
             "SELECT count(*) FROM t HAVING sum(a) = 6",   // 3
             "SELECT sum(a) FROM t HAVING count(*) > 1",   // 6
             "SELECT max(a) FROM t HAVING sum(a) > 3",     // 3
+            "SELECT max(a) FROM t HAVING sum(a) > 100",   // no row
             "SELECT max(a), min(a) FROM t HAVING count(*) = 3 AND sum(a) > 5", // 3|1
             "SELECT sum(a) FROM t HAVING count(DISTINCT b) >= 3", // 6
         ],
@@ -101,30 +98,4 @@ fn bare_aggregate_having_matches_sqlite3() {
             "SELECT sum(a) FROM e HAVING count(*) > 0",   // no row (HAVING-only agg)
         ],
     );
-}
-
-#[test]
-fn having_only_aggregate_runs_on_vdbe() {
-    // A HAVING that references an aggregate NOT present in the projection folds that
-    // aggregate into an extra slot, so these run on the VDBE (proven by `query_vdbe`,
-    // which errors on any fallback) and match the tree-walker.
-    let mut c = Connection::open_memory().unwrap();
-    c.execute("CREATE TABLE t(a INTEGER, b TEXT)").unwrap();
-    c.execute("INSERT INTO t VALUES(1,'x'),(2,'y'),(3,'z')")
-        .unwrap();
-    for q in [
-        "SELECT sum(a) FROM t HAVING count(*) > 1",
-        "SELECT max(a) FROM t HAVING sum(a) > 100",
-        "SELECT max(a), min(a) FROM t HAVING count(*) = 3 AND sum(a) > 5",
-        "SELECT sum(a) FROM t HAVING count(DISTINCT b) >= 3",
-    ] {
-        let got = c
-            .query_vdbe(q)
-            .unwrap_or_else(|e| panic!("expected VDBE to run {q}: {e}"));
-        assert_eq!(
-            got.rows,
-            c.query(q).unwrap().rows,
-            "VDBE vs tree-walker on {q}"
-        );
-    }
 }

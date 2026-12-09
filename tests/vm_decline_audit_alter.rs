@@ -1,5 +1,5 @@
-//! Parity gates for the ALTER TABLE / ANALYZE shapes the VM used to hand to
-//! the legacy executor: renames over recursive CTEs, virtual tables and
+//! Parity gates for the ALTER TABLE / ANALYZE shapes the VM used to
+//! decline: renames over recursive CTEs, virtual tables and
 //! table-valued functions (`renameResolveTrigger` / `sqlite3SelectPrep` in
 //! rename mode), TEMP triggers on attached tables, `ADD COLUMN` on
 //! non-ASCII schema text (`addColOffset`, `alterRtrimFragment`), and
@@ -7,8 +7,7 @@
 //!
 //! Each script runs through the real `sqlite3` (3.55.0) shell and the
 //! `graphitesql` shell on fresh databases; the two outputs must be
-//! identical, and no statement of the script may fall back to the legacy
-//! executor (`GRAPHITESQL_VM_TRACE`, when the build still has one).
+//! identical.
 
 #![cfg(feature = "std")]
 
@@ -31,14 +30,11 @@ fn tmp(tag: &str, ext: &str) -> PathBuf {
 }
 
 /// Run `script` through `cmd` on `db` (stdout then stderr).
-fn run(cmd: &str, db: &Path, trace: Option<&Path>, script: &str) -> String {
+fn run(cmd: &str, db: &Path, script: &str) -> String {
     use std::io::Write;
-    let mut c = Command::new(cmd);
-    c.arg("-batch").arg(db);
-    if let Some(t) = trace {
-        c.env("GRAPHITESQL_VM", "1").env("GRAPHITESQL_VM_TRACE", t);
-    }
-    let mut child = c
+    let mut child = Command::new(cmd)
+        .arg("-batch")
+        .arg(db)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -58,7 +54,7 @@ fn run(cmd: &str, db: &Path, trace: Option<&Path>, script: &str) -> String {
     )
 }
 
-/// Both shells agree on `script`, and the VM ran every statement of it.
+/// Both shells agree on `script`.
 fn check(tag: &str, script: &str) {
     check_setup(tag, "", script);
 }
@@ -72,16 +68,14 @@ fn check_setup(tag: &str, setup: &str, script: &str) {
     }
     let a = tmp(&format!("{tag}_a"), "db");
     let b = tmp(&format!("{tag}_b"), "db");
-    let t = tmp(tag, "trace");
     if !setup.is_empty() {
         let s = format!(".dbconfig defensive off\n{setup}");
-        run("sqlite3", &a, None, &s);
-        run("sqlite3", &b, None, &s);
+        run("sqlite3", &a, &s);
+        run("sqlite3", &b, &s);
     }
-    let want = run("sqlite3", &a, None, script);
-    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, Some(&t), script);
-    let trace = std::fs::read_to_string(&t).unwrap_or_default();
-    for p in [&a, &b, &t] {
+    let want = run("sqlite3", &a, script);
+    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, script);
+    for p in [&a, &b] {
         let _ = std::fs::remove_file(p);
     }
     if want != got {
@@ -98,15 +92,6 @@ fn check_setup(tag: &str, setup: &str, script: &str) {
             g.get(i)
         );
     }
-    let fallbacks: Vec<&str> = trace
-        .lines()
-        .filter(|l| !l.contains("PRAGMA function_list") && !l.contains("PRAGMA module_list"))
-        .collect();
-    assert!(
-        fallbacks.is_empty(),
-        "{tag}: statements fell back to the legacy executor:\n{}",
-        fallbacks.join("\n")
-    );
 }
 
 const DUMP: &str = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name;\n\

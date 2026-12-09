@@ -13,7 +13,7 @@
 //! statement. The staged entry is removed afterwards so an unrelated statement
 //! whose text happens to equal the shadow can never pick it up.
 
-use super::{Connection, QueryResult, Statement, eval::Params, split_sql_script};
+use super::{Connection, Params, QueryResult, Statement, split_sql_script};
 use crate::error::{Error, Result};
 use crate::sql::token::utf8_shadow;
 use alloc::string::String;

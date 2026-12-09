@@ -70,10 +70,4 @@ impl Connection {
         };
         self.dqs_now.replace(on)
     }
-
-    /// Whether an unresolved column reference is instead a DQS string literal:
-    /// unqualified, written in double quotes, and DQS in force.
-    pub(super) fn dqs_string(&self, table: Option<&str>, quoted: bool) -> bool {
-        quoted && table.is_none() && self.dqs_now.get()
-    }
 }

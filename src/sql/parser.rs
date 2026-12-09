@@ -1402,7 +1402,7 @@ impl Parser {
     /// SQLite parses a trigger's body steps only after resolving its target, so a
     /// missing-table / system-table / timing-mismatch error must outrank any body
     /// syntax error; recording the violation here (instead of throwing it at parse
-    /// time) lets [`exec`](crate::exec) surface it at the right precedence. The
+    /// time) lets [`exec`](crate::connection) surface it at the right precedence. The
     /// first violation in body source order wins. Outside a body this is a no-op.
     fn record_trigger_body_err(&mut self, msg: String) {
         if self.in_trigger_body {

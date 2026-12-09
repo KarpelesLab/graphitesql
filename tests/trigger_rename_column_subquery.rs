@@ -12,12 +12,10 @@
 //! `<alias>.`/`NEW.`/`OLD.`-qualified references alike — and, via per-occurrence
 //! source spans on `Expr::Column`, the genuinely *mixed* body where the same bare
 //! name binds to the renamed table in one scope and another table in a different
-//! scope (A-rn3-edge). It still conservatively leaves the trigger untouched (a
-//! known gap, not a regression) when a token rewrite can't be proven safe: a
-//! derived table in a subquery `FROM`. That bail case is asserted to leave the
-//! stored trigger SQL byte-identical (no *wrong* rewrite).
+//! scope (A-rn3-edge). A derived table in a subquery `FROM` aborts the rename
+//! with SQLite's exact error.
 //!
-//! Verified against the sqlite3 3.50.4 CLI.
+//! Verified against the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
@@ -131,28 +129,10 @@ fn trigger_rename_column_subquery_matches_sqlite() {
         assert_eq!(run("sqlite3", sql), run(g, sql), "for {sql}");
     }
 
-    // Bail cases: a token rewrite can't be proven safe, so graphite leaves the
-    // stored trigger SQL byte-identical. (SQLite does more here — aborting on a
-    // derived table — so this stays a known gap rather than a differential
-    // equality. The invariant guards against a *wrong* rewrite creeping in.)
-    let bail = [
-        // Derived table in a nested subquery's FROM.
-        (
-            "CREATE TABLE t(a,b); CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
-             UPDATE t SET b=b+1 WHERE a IN (SELECT a FROM (SELECT a FROM t)); END; \
-             ALTER TABLE t RENAME COLUMN a TO aa; SELECT sql FROM sqlite_schema WHERE name='tr'",
-            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
-             UPDATE t SET b=b+1 WHERE a IN (SELECT a FROM (SELECT a FROM t)); END",
-        ),
-    ];
-    // The VM engine (GRAPHITESQL_VM=1) ports SQLite's rename resolver and so
-    // reproduces SQLite's exact outcome; either is acceptable, a wrong rewrite
-    // is not.
-    for (sql, unchanged) in bail {
-        let got = run(g, sql);
-        assert!(
-            got == unchanged || got == run("sqlite3", sql),
-            "bail invariant for {sql}: {got}"
-        );
-    }
+    // A derived table in a nested subquery's FROM: the rename resolver aborts
+    // with SQLite's exact error.
+    let derived = "CREATE TABLE t(a,b); CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
+         UPDATE t SET b=b+1 WHERE a IN (SELECT a FROM (SELECT a FROM t)); END; \
+         ALTER TABLE t RENAME COLUMN a TO aa; SELECT sql FROM sqlite_schema WHERE name='tr'";
+    assert_eq!(run("sqlite3", derived), run(g, derived), "for {derived}");
 }

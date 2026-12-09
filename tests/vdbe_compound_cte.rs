@@ -1,14 +1,6 @@
 //! A compound SELECT (`UNION` / `UNION ALL` / `INTERSECT` / `EXCEPT`) whose
-//! whole-query `WITH` is referenced by one or more arms now runs on the VDBE.
-//!
-//! The outer CTEs are materialized into the CTE environment (so the first core's
-//! output-collation scan resolves them) and threaded into every operand (so each
-//! arm materializes them through the derived-source path). A CTE that can't run
-//! on the VDBE — a sibling/self reference, a recursive body — makes the owning
-//! arm decline, falling the whole compound back to the tree-walker.
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE ran
-//! the compound. Checked against the tree-walker and sqlite3 3.50.4.
+//! whole-query `WITH` is referenced by one or more arms, including a recursive
+//! CTE arm. Checked against the sqlite3 3.55 CLI.
 
 #![cfg(feature = "std")]
 
@@ -38,6 +30,9 @@ const QUERIES: &[&str] = &[
     "WITH a AS (SELECT g FROM t WHERE n > 5) SELECT g FROM t EXCEPT SELECT * FROM a ORDER BY g",
     // The same CTE referenced by both arms.
     "WITH a AS (SELECT g, n FROM t) SELECT * FROM a UNION ALL SELECT * FROM a ORDER BY g, n",
+    // A recursive CTE arm UNION a base-table arm.
+    "WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k+1 FROM r WHERE k < 3) \
+     SELECT k FROM r UNION SELECT g FROM t ORDER BY 1",
 ];
 
 fn conn() -> Connection {
@@ -56,31 +51,9 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
-}
-
-#[test]
-fn compound_cte_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the compound compiled.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
-fn compound_with_recursive_cte_falls_back() {
-    let c = conn();
-    // A recursive CTE body can't run on the VDBE; the owning arm declines and
-    // the tree-walker handles the whole compound.
-    let q = "WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k+1 FROM r WHERE k < 3) \
-             SELECT k FROM r UNION SELECT g FROM t";
-    assert!(c.query_vdbe(q).is_err(), "expected VDBE fallback for {q}");
-    assert!(c.query(q).is_ok(), "tree-walker should run {q}");
 }
 
 #[test]
@@ -91,8 +64,8 @@ fn compound_cte_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -111,6 +84,6 @@ fn compound_cte_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }

@@ -1,15 +1,19 @@
-//! Built-in scalar functions.
-//!
-//! Aggregate functions (`count`, `sum`, …) are handled by the executor, which
-//! folds over rows; this module covers the per-row scalar functions. The set is
-//! a useful core and grows toward SQLite's full library (`func.c`, `date.c`).
+//! The built-in SQL functions (func.c, date.c, json.c, …): the scalar
+//! functions [`call_scalar`] runs for the VM's `OP_Function` /
+//! `OP_PureFunc`, the aggregate accumulators of `OP_AggStep` (`agg`), the
+//! date/time ([`datetime`]) and JSON ([`json`]) libraries, and SQLite's value
+//! semantics they share ([`ops`]).
 
-use super::eval::{self, EvalCtx};
+pub(crate) mod agg;
+pub mod datetime;
+pub mod json;
+pub mod ops;
+
 use crate::error::{Error, Result};
-use crate::sql::ast::{Expr, Literal};
 use crate::value::Value;
 use alloc::string::String;
 use alloc::vec::Vec;
+use ops as eval;
 
 /// SQLite's default `SQLITE_MAX_LENGTH`: the largest string/blob a single value
 /// may hold. `zeroblob`/`randomblob` error with "string or blob too big" past it
@@ -20,417 +24,58 @@ const MAX_BLOB_LEN: usize = 1_000_000_000;
 /// (sqlite's `sha1()` returns the hash as lower-case hex, like its extension).
 const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 
-/// Names that *can* be aggregates (used for catalog/name checks).
-pub fn is_aggregate(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "count"
-            | "sum"
-            | "total"
-            | "avg"
-            | "min"
-            | "max"
-            | "group_concat"
-            | "geopoly_group_bbox"
-            | "median"
-            | "percentile"
-            | "percentile_cont"
-            | "percentile_disc"
-            | "decimal_sum"
-    )
+/// The calling context of a scalar function (`sqlite3_context`): the
+/// connection services it may reach, which arguments carry the JSON subtype
+/// (`sqlite3_value_subtype(argv[i]) == JSON_SUBTYPE`), and the collating
+/// sequence of a `SQLITE_FUNC_NEEDCOLL` function (`pCtx->pColl`).
+#[derive(Clone, Copy, Default)]
+pub struct ScalarCtx<'a> {
+    /// The connection, when one is in scope.
+    pub host: Option<&'a dyn crate::vm::vdbe::host::FuncHost>,
+    /// Per argument: whether it carries the JSON subtype (shorter than the
+    /// argument list when the trailing ones do not).
+    pub json_args: &'a [bool],
+    /// `pCtx->pColl` (BINARY unless the function needs a collation).
+    pub coll: crate::value::Collation,
 }
 
-/// Whether a *specific call* is an aggregate. `min`/`max` are scalar with 2+
-/// arguments and aggregate with exactly one (or `*`), matching SQLite.
-pub fn is_aggregate_call(name: &str, nargs: usize, star: bool) -> bool {
-    // Lowercased on the stack: this runs for every function call of every
-    // query block, and no aggregate name is longer than 20 bytes.
-    let bytes = name.as_bytes();
-    let mut buf = [0u8; 20];
-    let Some(lower) = buf.get_mut(..bytes.len()) else {
-        return false;
-    };
-    for (d, s) in lower.iter_mut().zip(bytes) {
-        *d = s.to_ascii_lowercase();
+impl ScalarCtx<'_> {
+    /// Whether argument `i` carries the JSON subtype.
+    pub fn json_arg(&self, i: usize) -> bool {
+        self.json_args.get(i).copied().unwrap_or(false)
     }
-    match core::str::from_utf8(lower).unwrap_or("") {
-        "count" | "sum" | "total" | "avg" | "group_concat" | "string_agg" => true,
-        // The JSON group aggregates have no scalar counterpart, so they are
-        // aggregates at any argument count — a wrong count must reach the
-        // aggregate arity guard ("wrong number of arguments"), not fall through
-        // to scalar dispatch ("no such function").
-        "json_group_array" | "jsonb_group_array" | "json_group_object" | "jsonb_group_object" => {
-            true
+}
+
+/// Whether the result of `call_scalar(lname, args, ctx)` carries the JSON
+/// subtype (`sqlite3_result_subtype(ctx, JSON_SUBTYPE)`): the JSON
+/// constructors and editors, `->`, `json_extract` of several paths, and
+/// `json_extract` of one path that selects an object or array.
+pub fn result_has_json_subtype(lname: &str, args: &[Value]) -> bool {
+    match lname {
+        "json" | "json_quote" | "json_array" | "json_object" | "json_insert" | "json_replace"
+        | "json_set" | "json_patch" | "json_remove" | "->" => true,
+        "json_extract" if args.len() >= 3 => true,
+        "json_extract" if args.len() == 2 => {
+            !matches!(args[1], Value::Null)
+                && matches!(json_root(&args[0]), Ok(Some(root)) if matches!(
+                    json::navigate(&root, &eval::to_text(&args[1])),
+                    Some(json::Json::Array(_) | json::Json::Object(_))
+                ))
         }
-        // geopoly_group_bbox has no scalar counterpart, so it is an aggregate at
-        // any argument count (the arity guard reports a wrong count).
-        "geopoly_group_bbox" => true,
-        // The percentile family (`median`, `percentile`, `percentile_cont`,
-        // `percentile_disc`) has no scalar counterpart, so each is an aggregate
-        // at any argument count — a wrong count then reaches the aggregate arity
-        // guard rather than falling through to "no such function".
-        "median" | "percentile" | "percentile_cont" | "percentile_disc" => true,
-        // `decimal_sum` (SQLite's `decimal` extension) is aggregate-only, so it
-        // is an aggregate at any argument count — a wrong count reaches the
-        // aggregate arity guard rather than falling through to "no such function".
-        "decimal_sum" => true,
-        "min" | "max" => star || nargs == 1,
         _ => false,
     }
 }
 
-/// One SQL function graphite registers, as reported by `PRAGMA function_list`:
-/// `(name, kind, narg)`. `kind` is `'s'` scalar, `'a'` aggregate, `'w'` window;
-/// `narg` is the declared argument count or `-1` for a variadic/optional-arg
-/// function. graphite has no runtime `FuncDef` registry (functions are dispatched
-/// by a `match` in [`eval_scalar`] and folded by the executor), so this is the
-/// hand-maintained enumeration of that same set — the honest analogue of sqlite's
-/// `aBuiltinFunc[]`. Kept in step with the dispatch arms below.
-pub type FunctionListEntry = (&'static str, char, i32);
-
-/// The functions graphite actually implements, one entry per `(name, kind)`.
-/// Consumed by `PRAGMA function_list`. `min`/`max` appear twice (scalar with 2+
-/// args, aggregate with one), mirroring sqlite. Deliberately excludes trigger-only
-/// `RAISE()`. `narg` uses `-1` for any variadic/optional-arg function rather than
-/// reproducing sqlite's internal negative-arity quirks (`coalesce` is `-1`, not
-/// `-4`). Not sorted here — [`function_list`] sorts by name.
-const FUNCTION_LIST: &[FunctionListEntry] = &[
-    // --- scalar ---
-    // The JSON arrow operators and the `current_*` date/time keywords are
-    // handled specially by the parser/evaluator (not the scalar dispatch), but
-    // sqlite still reports them in `pragma_function_list`, so list them here for
-    // parity (the runtime sort places them correctly).
-    ("->", 's', 2),
-    ("->>", 's', 2),
-    ("current_date", 's', 0),
-    ("current_time", 's', 0),
-    ("current_timestamp", 's', 0),
-    ("abs", 's', 1),
-    ("acos", 's', 1),
-    ("acosh", 's', 1),
-    ("asin", 's', 1),
-    ("asinh", 's', 1),
-    ("atan", 's', 1),
-    ("atan2", 's', 2),
-    ("atanh", 's', 1),
-    ("base64", 's', 1),
-    ("base85", 's', 1),
-    ("ceil", 's', 1),
-    ("ceiling", 's', 1),
-    ("changes", 's', 0),
-    ("char", 's', -1),
-    ("coalesce", 's', -1),
-    ("concat", 's', -1),
-    ("concat_ws", 's', -1),
-    ("cos", 's', 1),
-    ("cosh", 's', 1),
-    ("date", 's', -1),
-    ("datetime", 's', -1),
-    ("decimal", 's', -1),
-    ("decimal_add", 's', 2),
-    ("decimal_cmp", 's', 2),
-    ("decimal_exp", 's', -1),
-    ("decimal_mul", 's', 2),
-    ("decimal_pow2", 's', 1),
-    ("decimal_sub", 's', 2),
-    ("decimal_sum", 'a', 1),
-    ("degrees", 's', 1),
-    ("exp", 's', 1),
-    ("floor", 's', 1),
-    ("format", 's', -1),
-    ("geopoly_area", 's', 1),
-    ("geopoly_bbox", 's', 1),
-    ("geopoly_blob", 's', 1),
-    ("geopoly_ccw", 's', 1),
-    ("geopoly_contains_point", 's', 3),
-    ("geopoly_json", 's', 1),
-    ("geopoly_overlap", 's', 2),
-    ("geopoly_regular", 's', 4),
-    ("geopoly_svg", 's', -1),
-    ("geopoly_within", 's', 2),
-    ("geopoly_xform", 's', 7),
-    ("glob", 's', 2),
-    ("hex", 's', 1),
-    // `ieee754` is registered at both arities (decompose vs recompose), like
-    // sqlite; the executor dispatches on `args.len()`.
-    ("ieee754", 's', 1),
-    ("ieee754", 's', 2),
-    ("ieee754_exponent", 's', 1),
-    ("ieee754_from_blob", 's', 1),
-    ("ieee754_inc", 's', 2),
-    ("ieee754_mantissa", 's', 1),
-    ("ieee754_to_blob", 's', 1),
-    ("ieee754_from_int", 's', 1),
-    ("ieee754_to_int", 's', 1),
-    ("is_base85", 's', 1),
-    ("regexpi", 's', 2),
-    ("sha1b", 's', 1),
-    ("if", 's', 3),
-    ("ifnull", 's', 2),
-    ("iif", 's', 3),
-    ("instr", 's', 2),
-    ("json", 's', 1),
-    ("json_array", 's', -1),
-    ("json_array_length", 's', -1),
-    ("json_error_position", 's', 1),
-    ("json_extract", 's', -1),
-    ("json_insert", 's', -1),
-    ("json_object", 's', -1),
-    ("json_patch", 's', 2),
-    ("json_pretty", 's', -1),
-    ("json_quote", 's', 1),
-    ("json_remove", 's', -1),
-    ("json_replace", 's', -1),
-    ("json_set", 's', -1),
-    ("json_type", 's', -1),
-    ("json_valid", 's', -1),
-    ("jsonb", 's', 1),
-    ("jsonb_array", 's', -1),
-    ("jsonb_extract", 's', -1),
-    ("jsonb_insert", 's', -1),
-    ("jsonb_object", 's', -1),
-    ("jsonb_patch", 's', 2),
-    ("jsonb_remove", 's', -1),
-    ("jsonb_replace", 's', -1),
-    ("jsonb_set", 's', -1),
-    ("julianday", 's', -1),
-    ("last_insert_rowid", 's', 0),
-    ("length", 's', 1),
-    ("like", 's', -1),
-    ("likelihood", 's', 2),
-    ("likely", 's', 1),
-    ("ln", 's', 1),
-    ("log", 's', -1),
-    ("log10", 's', 1),
-    ("log2", 's', 1),
-    ("lower", 's', 1),
-    ("ltrim", 's', -1),
-    ("max", 's', -1),
-    ("min", 's', -1),
-    ("mod", 's', 2),
-    ("nullif", 's', 2),
-    ("octet_length", 's', 1),
-    ("pi", 's', 0),
-    ("pow", 's', 2),
-    ("power", 's', 2),
-    ("printf", 's', -1),
-    ("quote", 's', 1),
-    ("radians", 's', 1),
-    ("random", 's', 0),
-    ("randomblob", 's', 1),
-    ("regexp", 's', 2),
-    ("replace", 's', 3),
-    ("round", 's', -1),
-    ("rtrim", 's', -1),
-    ("sha1", 's', 1),
-    // `sha3` is registered at both arities (X and X,size), like sqlite.
-    ("sha3", 's', 1),
-    ("sha3", 's', 2),
-    ("sign", 's', 1),
-    ("sin", 's', 1),
-    ("sinh", 's', 1),
-    ("soundex", 's', 1),
-    ("sqlite_compileoption_get", 's', 1),
-    ("sqlite_compileoption_used", 's', 1),
-    ("sqlite_source_id", 's', 0),
-    ("sqlite_version", 's', 0),
-    ("sqrt", 's', 1),
-    ("strftime", 's', -1),
-    ("substr", 's', -1),
-    ("substring", 's', -1),
-    ("subtype", 's', 1),
-    ("tan", 's', 1),
-    ("tanh", 's', 1),
-    ("time", 's', -1),
-    ("timediff", 's', 2),
-    ("total_changes", 's', 0),
-    ("trim", 's', -1),
-    ("trunc", 's', 1),
-    ("typeof", 's', 1),
-    ("unhex", 's', -1),
-    ("unicode", 's', 1),
-    ("unistr", 's', 1),
-    ("unistr_quote", 's', 1),
-    ("unixepoch", 's', -1),
-    ("unlikely", 's', 1),
-    ("upper", 's', 1),
-    ("zeroblob", 's', 1),
-    // --- aggregate ---
-    ("avg", 'a', 1),
-    ("count", 'a', -1),
-    ("geopoly_group_bbox", 'a', 1),
-    ("group_concat", 'a', -1),
-    ("json_group_array", 'a', 1),
-    ("json_group_object", 'a', 2),
-    ("jsonb_group_array", 'a', 1),
-    ("jsonb_group_object", 'a', 2),
-    ("max", 'a', 1),
-    ("median", 'a', 1),
-    ("min", 'a', 1),
-    ("percentile", 'a', 2),
-    ("percentile_cont", 'a', 2),
-    ("percentile_disc", 'a', 2),
-    ("string_agg", 'a', 2),
-    ("sum", 'a', 1),
-    ("total", 'a', 1),
-    // --- window ---
-    ("cume_dist", 'w', 0),
-    ("dense_rank", 'w', 0),
-    ("first_value", 'w', 1),
-    ("lag", 'w', -1),
-    ("last_value", 'w', 1),
-    ("lead", 'w', -1),
-    ("nth_value", 'w', 2),
-    ("ntile", 'w', 1),
-    ("percent_rank", 'w', 0),
-    ("rank", 'w', 0),
-    ("row_number", 'w', 0),
-];
-
-/// The FTS5 auxiliary/query functions, registered only when the `fts5` feature is
-/// built in. Split out so the base list stays feature-independent.
-#[cfg(feature = "fts5")]
-const FTS5_FUNCTION_LIST: &[FunctionListEntry] = &[
-    ("bm25", 's', -1),
-    ("highlight", 's', 4),
-    ("match", 's', 2),
-    ("snippet", 's', 6),
-];
-
-/// The full set of SQL functions this build registers, sorted by name (then by
-/// kind for a stable order among same-named entries like `min`/`max`), matching
-/// sqlite's `PRAGMA function_list` ordering. Feature-gated functions (FTS5) are
-/// included only when their feature is active.
-pub fn function_list() -> Vec<FunctionListEntry> {
-    let mut out: Vec<FunctionListEntry> = FUNCTION_LIST.to_vec();
-    #[cfg(feature = "fts5")]
-    out.extend_from_slice(FTS5_FUNCTION_LIST);
-    out.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
-    out
-}
-
-/// The searchable `(column name, text)` pairs an FTS5 `MATCH` operand refers to,
-/// or `None` if the operand is not a column or table-name reference (so `MATCH`
-/// is not a full-text query in this context). A reference to an indexed column
-/// yields just that column; an unqualified reference to the table's own name
-/// yields every column (SQLite's table-wide `MATCH`, where `col:token` filters
-/// pick out individual columns).
-#[cfg(feature = "fts5")]
-fn fts5_match_columns(
-    operand: &Expr,
-    ctx: &EvalCtx,
-) -> Option<(Vec<(String, String)>, crate::vtab::Fts5Tok)> {
-    let (table, column) = match operand {
-        Expr::Column { table, column, .. } => (table.as_deref(), column.as_str()),
-        Expr::Paren(e) => return fts5_match_columns(e, ctx),
-        _ => return None,
-    };
-    // The table's tokenizer config (Porter stemming + `remove_diacritics` level),
-    // so the query folds exactly like the indexed documents.
-    let tok = |t: &str| {
-        ctx.subqueries
-            .map_or_else(crate::vtab::Fts5Tok::default, |s| s.fts5_tok(t))
-    };
-    // A reference to a specific indexed column searches only that column. An
-    // `UNINDEXED` column matches nothing (it carries no full-text index).
-    if let Some(i) = ctx.columns.iter().position(|c| {
-        c.name.eq_ignore_ascii_case(column) && table.is_none_or(|t| c.table.eq_ignore_ascii_case(t))
-    }) {
-        let c = &ctx.columns[i];
-        let unindexed = ctx
-            .subqueries
-            .and_then(|s| s.fts5_indexed_columns(&c.table))
-            .is_some_and(|cols| !cols.iter().any(|n| n.eq_ignore_ascii_case(&c.name)));
-        if unindexed {
-            return Some((Vec::new(), crate::vtab::Fts5Tok::default()));
-        }
-        return Some((
-            alloc::vec![(c.name.clone(), eval::to_text(&ctx.row[i]))],
-            tok(&c.table),
-        ));
-    }
-    // An unqualified reference to the table itself searches across every indexed
-    // column (`UNINDEXED` columns are stored but excluded from the full-text index).
-    if table.is_none() {
-        let indexed = ctx.subqueries.and_then(|s| s.fts5_indexed_columns(column));
-        let cols: Vec<(String, String)> = ctx
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.table.eq_ignore_ascii_case(column))
-            .filter(|(_, c)| {
-                indexed
-                    .as_ref()
-                    .is_none_or(|cols| cols.iter().any(|n| n.eq_ignore_ascii_case(&c.name)))
-            })
-            .map(|(i, c)| (c.name.clone(), eval::to_text(&ctx.row[i])))
-            .collect();
-        if !cols.is_empty() {
-            return Some((cols, tok(column)));
-        }
-    }
-    None
-}
-
-/// The fts5 table a `MATCH` operand refers to: the operand `t` in `t MATCH q` (a
-/// bare table reference) or the owning table of `t.col MATCH q`. Resolves the name
-/// through the current row's column set (so an alias maps to the real table name),
-/// falling back to the operand's own identifier. `None` when the operand is not a
-/// column/table reference.
-#[cfg(feature = "fts5")]
-fn fts5_match_operand_table(operand: &Expr, ctx: &EvalCtx) -> Option<alloc::string::String> {
-    let (table, column) = match operand {
-        Expr::Column { table, column, .. } => (table.as_deref(), column.as_str()),
-        Expr::Paren(e) => return fts5_match_operand_table(e, ctx),
-        _ => return None,
-    };
-    // `t.col` → the table owning that column; bare `t` → the table named `t` in the
-    // row's column set (its `table` field holds the resolved base-table name).
-    if let Some(t) = table {
-        return Some(alloc::string::String::from(t));
-    }
-    ctx.columns
-        .iter()
-        .find(|c| c.table.eq_ignore_ascii_case(column))
-        .map(|c| c.table.clone())
-        .or_else(|| Some(alloc::string::String::from(column)))
-}
-
-/// Whether a `highlight`/`snippet` first argument names a contentless fts5 table.
-#[cfg(feature = "fts5")]
-fn fts5_operand_is_contentless(operand: &Expr, ctx: &EvalCtx) -> bool {
-    fts5_match_operand_table(operand, ctx)
-        .zip(ctx.subqueries)
-        .is_some_and(|(t, s)| s.fts5_is_contentless_table(&t))
-}
-
-/// Evaluate a scalar function call.
-pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Result<Value> {
-    let lname = name.to_ascii_lowercase();
-    if is_aggregate_call(&lname, args.len(), star) {
-        // Reaching the scalar evaluator means this aggregate sits in a position
-        // that forbids one — most commonly nested inside another aggregate's
-        // argument or FILTER (`sum(count(a))`), where the inner call is evaluated
-        // per row as a scalar. SQLite reports this as `misuse of aggregate
-        // function NAME()`, naming the inner call. (Row-filtering positions —
-        // WHERE, join ON, ORDER BY of a non-aggregate query, UPDATE/DELETE
-        // expressions — are intercepted earlier at prepare time so they error even
-        // over an empty table; see `reject_misused_aggregate`.)
-        return Err(Error::Error(alloc::format!(
-            "misuse of aggregate function {name}()"
-        )));
-    }
-    if star {
-        return Err(Error::Error(alloc::format!(
-            "{name}(*) is not a scalar call"
-        )));
-    }
-
-    // Connection-state functions: read counters off the subquery handler.
-    match lname.as_str() {
+/// Call the built-in scalar function `lname` (lower case) with the
+/// argument values `args` (`OP_Function` / `OP_PureFunc` of a built-in
+/// `FuncDef`; the `xSFunc` of func.c, date.c, json.c, …). A name that is no
+/// built-in reaches the application functions of `ctx.host`.
+pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value> {
+    // Connection-state functions: read counters off the connection.
+    match lname {
         "last_insert_rowid" | "changes" | "total_changes" => {
-            arity(&lname, args, 0)?;
-            let n = ctx.subqueries.map_or(0, |s| match lname.as_str() {
+            arity(lname, args, 0)?;
+            let n = ctx.host.map_or(0, |s| match lname {
                 "last_insert_rowid" => s.last_insert_rowid(),
                 "changes" => s.changes(),
                 _ => s.total_changes(),
@@ -438,23 +83,21 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             return Ok(Value::Integer(n));
         }
         "random" => {
-            arity(&lname, args, 0)?;
-            return Ok(Value::Integer(
-                ctx.subqueries.map_or(0, |s| s.next_random()),
-            ));
+            arity(lname, args, 0)?;
+            return Ok(Value::Integer(ctx.host.map_or(0, |s| s.next_random())));
         }
         "randomblob" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             // SQLite coerces the argument to an integer (NULL/non-numeric text
             // become 0, reals truncate) and clamps N < 1 to a single byte — so
             // randomblob(NULL) is a 1-byte blob, not NULL.
-            let n = eval::to_int_value(&eval::eval(&args[0], ctx)?);
+            let n = eval::to_int_value(&args[0]);
             let len = if n < 1 { 1 } else { n as usize };
             if len > MAX_BLOB_LEN {
                 return Err(Error::Error("string or blob too big".into()));
             }
             let mut bytes = Vec::new();
-            if let Some(s) = ctx.subqueries {
+            if let Some(s) = ctx.host {
                 while bytes.len() < len {
                     bytes.extend_from_slice(&s.next_random().to_le_bytes());
                 }
@@ -464,129 +107,30 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
             return Ok(Value::Blob(bytes));
         }
-        // FTS5 `MATCH`: `x MATCH 'query'` parsed to `match('query', x)`. When the
-        // operand `x` references an indexed column (or the table itself), run the
-        // full-text query against that document. When it is not a column/table
-        // reference (e.g. a literal), fall through so a user-registered `match`
-        // function — or the "no such function" error — applies, matching SQLite,
-        // where a bare `MATCH` outside a virtual-table context is an error.
-        #[cfg(feature = "fts5")]
-        "match" if args.len() == 2 => {
-            if let Some((cols, tok)) = fts5_match_columns(&args[1], ctx) {
-                let pattern = eval::eval(&args[0], ctx)?;
-                return Ok(match pattern {
-                    Value::Null => Value::Null,
-                    p => {
-                        let q = eval::to_text(&p);
-                        // A contentless table keeps no column text, so `MATCH` can't
-                        // be re-checked from the (NULL) row — consult the index by
-                        // rowid instead. `fts5_match_operand_table` names the table
-                        // the operand refers to; the connection resolves whether it
-                        // is contentless and, if so, evaluates against the index.
-                        if let (Some(table), Some(rowid)) =
-                            (fts5_match_operand_table(&args[1], ctx), ctx.rowid)
-                            && let Some(m) = ctx
-                                .subqueries
-                                .and_then(|s| s.fts5_contentless_match(&table, &q, rowid))
-                        {
-                            return Ok(Value::Integer(m as i64));
-                        }
-                        Value::Integer(crate::vtab::fts5_query_matches(&q, &cols, tok) as i64)
-                    }
-                });
-            }
-        }
-        // FTS5 `bm25(<table>[, w1, w2, …])`: the relevance score of the current row
-        // (optionally with per-column weights), computed by `run_core` for a `MATCH`
-        // query over an `fts5` table. Falls through when no such score is in scope
-        // (so `bm25()` elsewhere is the usual unknown name).
-        #[cfg(feature = "fts5")]
-        "bm25" if !args.is_empty() && ctx.rowid.is_some() => {
-            let weights: Vec<f64> = args[1..]
-                .iter()
-                .map(|a| Ok(eval::to_f64(&eval::eval(a, ctx)?)))
-                .collect::<Result<_>>()?;
-            if let Some(score) = ctx
-                .rowid
-                .and_then(|r| ctx.subqueries?.fts5_bm25(r, &weights))
-            {
-                return Ok(Value::Real(score));
-            }
-        }
-        // FTS5 `highlight(<table>, col, open, close)`: column `col`'s text with the
-        // matched tokens wrapped, in scope for a `MATCH` query over an `fts5` table.
-        #[cfg(feature = "fts5")]
-        "highlight" if args.len() == 4 => {
-            // A contentless table stores no text, so there is nothing to render:
-            // `highlight`/`snippet` return NULL (matching SQLite).
-            if fts5_operand_is_contentless(&args[0], ctx) {
-                return Ok(Value::Null);
-            }
-            let col = eval::to_int_value(&eval::eval(&args[1], ctx)?);
-            let open = eval::to_text(&eval::eval(&args[2], ctx)?);
-            let close = eval::to_text(&eval::eval(&args[3], ctx)?);
-            // The column text is the current row's value for that column.
-            if let Ok(col) = usize::try_from(col) {
-                let text = ctx.row.get(col).map(eval::to_text).unwrap_or_default();
-                if let Some(s) = ctx
-                    .subqueries
-                    .and_then(|s| s.fts5_highlight(col, &text, &open, &close))
-                {
-                    return Ok(Value::Text(s.into()));
-                }
-            }
-        }
-        // FTS5 `snippet(<table>, col, open, close, ellipsis, n)`: a window of up
-        // to `n` tokens from column `col`, matched tokens wrapped, ellipsis at any
-        // trimmed end. In scope for a `MATCH` query over an `fts5` table.
-        #[cfg(feature = "fts5")]
-        "snippet" if args.len() == 6 => {
-            if fts5_operand_is_contentless(&args[0], ctx) {
-                return Ok(Value::Null);
-            }
-            let col = eval::to_int_value(&eval::eval(&args[1], ctx)?);
-            let open = eval::to_text(&eval::eval(&args[2], ctx)?);
-            let close = eval::to_text(&eval::eval(&args[3], ctx)?);
-            let ellipsis = eval::to_text(&eval::eval(&args[4], ctx)?);
-            let ntokens = eval::to_int_value(&eval::eval(&args[5], ctx)?);
-            // A negative `col` auto-selects the best column, so pass every column's
-            // text; the module bounds the slice by the table's declared columns.
-            if let Ok(ntokens) = usize::try_from(ntokens) {
-                let cols: Vec<alloc::string::String> = ctx.row.iter().map(eval::to_text).collect();
-                if let Some(s) = ctx
-                    .subqueries
-                    .and_then(|s| s.fts5_snippet(col, &cols, &open, &close, &ellipsis, ntokens))
-                {
-                    return Ok(Value::Text(s.into()));
-                }
-            }
-        }
         _ => {}
     }
 
-    // Functions whose NULL-handling is special are done before arg evaluation.
-    match lname.as_str() {
+    // (The code generator codes `coalesce` / `ifnull` inline, short
+    // circuiting; called as functions they take the first non-NULL value.)
+    match lname {
         "coalesce" => {
             // SQLite requires at least two arguments.
             if args.len() < 2 {
                 return Err(wrong_arg_count("coalesce"));
             }
-            for a in args {
-                let v = eval::eval(a, ctx)?;
-                if !matches!(v, Value::Null) {
-                    return Ok(v);
-                }
-            }
-            return Ok(Value::Null);
+            return Ok(args
+                .iter()
+                .find(|v| !matches!(v, Value::Null))
+                .cloned()
+                .unwrap_or(Value::Null));
         }
         "ifnull" => {
-            arity(&lname, args, 2)?;
-            let a = eval::eval(&args[0], ctx)?;
-            return if matches!(a, Value::Null) {
-                eval::eval(&args[1], ctx)
+            arity(lname, args, 2)?;
+            return Ok(if matches!(args[0], Value::Null) {
+                args[1].clone()
             } else {
-                Ok(a)
-            };
+                args[0].clone()
+            });
         }
         // `json_quote(X)` returns a JSON-subtyped argument as-is (it is already
         // JSON text), and only quotes a value that is *not* JSON. graphite has no
@@ -594,12 +138,12 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // JSON-producing call (`json`, `json_array`, …) or a single-path
         // `json_extract` that yields a container (`carries_json_subtype`, runtime).
         // Anything else falls through to the quoting arm below.
-        "json_quote" if args.len() == 1 && carries_json_subtype(&args[0], ctx) => {
-            let val = eval::eval(&args[0], ctx)?;
+        "json_quote" if args.len() == 1 && ctx.json_arg(0) => {
+            let val = args[0].clone();
             // A JSONB blob (e.g. `json_quote(jsonb('[1,2]'))`) renders as its JSON
             // text; any other blob is rejected.
             if let Value::Blob(b) = &val {
-                let j = super::json::Json::from_jsonb(b)
+                let j = json::Json::from_jsonb(b)
                     .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()))?;
                 return Ok(Value::Text(j.quote().into()));
             }
@@ -608,14 +152,16 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         _ => {}
     }
 
-    let v: Vec<Value> = args
-        .iter()
-        .map(|a| eval::eval(a, ctx))
-        .collect::<Result<_>>()?;
+    let v = args;
 
-    Ok(match lname.as_str() {
+    Ok(match lname {
+        // The JSON operators `->` and `->>` (json.c `jsonExtractFunc`).
+        "->" | "->>" => {
+            arity(lname, args, 2)?;
+            json::arrow(&v[0], &v[1], lname == "->>")?
+        }
         "abs" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
                 // `abs(-9223372036854775808)` has no i64 result — SQLite errors.
@@ -632,7 +178,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "length" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
                 Value::Blob(b) => Value::Integer(b.len() as i64),
@@ -659,7 +205,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "octet_length" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             // Number of bytes in the value's encoding (SQLite's `sqlite3_value_bytes`
             // — the full stored length, *not* NUL-truncated): blobs as-is, a
             // byte-backed text by its raw byte length (so a non-UTF-8 text counts
@@ -674,7 +220,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         }
         "glob" => {
             // glob(pattern, text) is the function form of `text GLOB pattern`.
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             if v.iter().take(2).any(|x| matches!(x, Value::Null)) {
                 Value::Null
             } else {
@@ -686,7 +232,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // ext/misc/regexp.c (the pattern is compiled first, so a bad one errors
         // even with a NULL subject).
         "regexpi" => {
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             if matches!(v[0], Value::Null) {
                 Value::Null
             } else {
@@ -703,7 +249,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             // pattern` (the parser desugars `X REGEXP Y` to `regexp(Y, X)`, so the
             // pattern is the FIRST argument). Uses SQLite's own regex engine; an
             // invalid pattern raises the same error text sqlite reports.
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             if v.iter().take(2).any(|x| matches!(x, Value::Null)) {
                 Value::Null
             } else {
@@ -716,7 +262,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "lower" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             // Stock sqlite3's lower()/upper() fold ASCII A–Z/a–z only; the optional
             // `unicode` feature switches to full Unicode case-folding
             // (`CAFÉ` → `café`), like a sqlite3 built with the ICU extension.
@@ -740,7 +286,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "upper" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             if let Value::Text(s) = &v[0]
                 && core::str::from_utf8(s.as_bytes()).is_err()
             {
@@ -758,31 +304,31 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         "trim" | "ltrim" | "rtrim" => {
             // SQLite's trim family takes 1 (string) or 2 (string, chars) arguments.
             if args.is_empty() || args.len() > 2 {
-                return Err(wrong_arg_count(&lname));
+                return Err(wrong_arg_count(lname));
             }
-            let (left, right) = match lname.as_str() {
+            let (left, right) = match lname {
                 "ltrim" => (true, false),
                 "rtrim" => (false, true),
                 _ => (true, true),
             };
-            trim_fn(&v, left, right)
+            trim_fn(v, left, right)
         }
         "soundex" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             // NULL/non-alpha input yields "?000" (SQLite does not propagate NULL).
             Value::Text(soundex(&c_text(&v[0])).into())
         }
         "typeof" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             Value::Text(String::from(type_name(&v[0])).into())
         }
         "nullif" => {
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             // The comparison follows the standard binary-comparison collation
             // rule: an explicit `COLLATE` on either operand wins (left-preferred),
             // else a column's declared collation, else BINARY — so
             // `NULLIF('a','A' COLLATE NOCASE)` is NULL.
-            let coll = eval::resolve_collation(&args[0], &args[1], ctx);
+            let coll = ctx.coll;
             if crate::value::cmp_values_coll(&v[0], &v[1], coll) == core::cmp::Ordering::Equal {
                 Value::Null
             } else {
@@ -790,21 +336,21 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "n/a" => unreachable!(),
-        "substr" | "substring" => substr(&v)?,
-        "instr" => instr(&v)?,
-        "replace" => replace(&v)?,
-        "round" => round(&v)?,
-        "min" => scalar_min_max(&v, true)?,
-        "max" => scalar_min_max(&v, false)?,
+        "substr" | "substring" => substr(v)?,
+        "instr" => instr(v)?,
+        "replace" => replace(v)?,
+        "round" => round(v)?,
+        "min" => scalar_min_max(v, true)?,
+        "max" => scalar_min_max(v, false)?,
         "hex" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             Value::Text(hex_encode(&v[0]).into())
         }
         // The `base64` extension: a BLOB is encoded to base64 text, TEXT is
         // decoded back to a BLOB; any other type (incl. NULL) is an error —
         // matching `ext/misc/base64.c`.
         "base64" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Blob(b) => Value::Text(crate::util::base64::encode(b).into()),
                 Value::Text(t) => Value::Blob(crate::util::base64::decode(t.as_bytes())),
@@ -821,7 +367,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // is_base85(T): 1 when T holds only base85 numerals and whitespace
         // (up to a NUL), NULL for NULL, an error for any other type.
         "is_base85" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
                 Value::Text(t) => {
@@ -835,7 +381,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "base85" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Blob(b) => Value::Text(crate::util::base85::encode(b).into()),
                 Value::Text(t) => Value::Blob(crate::util::base85::decode(t.as_bytes())),
@@ -863,18 +409,18 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                 Some(r) => Value::Real(r),
                 None => Value::Null,
             },
-            _ => return Err(wrong_arg_count(&lname)),
+            _ => return Err(wrong_arg_count(lname)),
         },
         "ieee754_mantissa" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             Value::Integer(crate::util::ieee754::parts(ieee754_double_arg(&v[0])).0)
         }
         "ieee754_exponent" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             Value::Integer(crate::util::ieee754::parts(ieee754_double_arg(&v[0])).1 as i64)
         }
         "ieee754_to_blob" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             // Only an INTEGER or REAL argument converts; anything else is NULL.
             match &v[0] {
                 Value::Integer(i) => Value::Blob(crate::util::ieee754::to_blob(*i as f64).to_vec()),
@@ -883,7 +429,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "ieee754_inc" => {
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             Value::Real(crate::util::ieee754::inc(
                 real_arg(&v[0]).unwrap_or(0.0),
                 eval::to_int_value(&v[1]),
@@ -892,21 +438,21 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // ieee754_to_int(R) / ieee754_from_int(I): reinterpret the 64 bits of
         // a REAL as an INTEGER and back; any other argument type gives NULL.
         "ieee754_to_int" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Real(r) => Value::Integer(r.to_bits() as i64),
                 _ => Value::Null,
             }
         }
         "ieee754_from_int" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Integer(i) => Value::Real(f64::from_bits(*i as u64)),
                 _ => Value::Null,
             }
         }
         "ieee754_from_blob" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Blob(b) => match crate::util::ieee754::from_blob(b) {
                     Some(r) => Value::Real(r),
@@ -920,7 +466,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // digest. A BLOB hashes as-is; any other non-NULL type hashes its UTF-8
         // text rendering (sqlite's `value_text`); NULL yields NULL.
         "sha1" | "sha1b" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
                 other => {
@@ -966,9 +512,9 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                 other => Value::Blob(crate::util::sha::sha3(&eval::text_bytes(other), bits)),
             }
         }
-        "char" => char_fn(&v),
+        "char" => char_fn(v),
         "unicode" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
                 // A byte-backed text may not be valid UTF-8; decode its first
@@ -1005,7 +551,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // ELSE) for any non-desugared call, for robustness.
         "iif" | "if" => {
             if args.len() < 2 {
-                return Err(wrong_arg_count(&lname));
+                return Err(wrong_arg_count(lname));
             }
             let n = v.len();
             let mut out = if n % 2 == 1 {
@@ -1026,13 +572,13 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // The SQLite release graphitesql tracks and writes into new file headers
         // (`SQLITE_VERSION_NUMBER` 3_055_000 = 3.55.0).
         "sqlite_version" => {
-            arity(&lname, args, 0)?;
+            arity(lname, args, 0)?;
             Value::Text(crate::TARGET_SQLITE_VERSION.into())
         }
         // Independent reimplementation: this is graphitesql's own identifier in
         // SQLite's `YYYY-MM-DD HH:MM:SS <hash>` shape, not a C build's id.
         "sqlite_source_id" => {
-            arity(&lname, args, 0)?;
+            arity(lname, args, 0)?;
             Value::Text(crate::TARGET_SQLITE_SOURCE_ID.into())
         }
         // `sqlite_compileoption_used(X)` — 1 if X names one of graphite's
@@ -1044,7 +590,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // wrapper leaves the result unset — a NULL — when `sqlite3_value_text`
         // returns 0).
         "sqlite_compileoption_used" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
                 other => {
@@ -1058,9 +604,9 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // Port of `compileoptiongetFunc` / `sqlite3_compileoption_get`; N is read
         // as an integer (NULL → 0).
         "sqlite_compileoption_get" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             let n = eval::to_int_value(&v[0]);
-            let opts = super::compile_option_names();
+            let opts = crate::connection::compile_option_names();
             if n >= 0 && (n as usize) < opts.len() {
                 Value::Text(opts[n as usize].into())
             } else {
@@ -1068,7 +614,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "zeroblob" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             // SQLite reads the length via `sqlite3_value_int64`, which maps NULL to
             // 0 — so `zeroblob(NULL)` is an empty blob, not NULL.
             let n = eval::to_int_value(&v[0]).max(0) as usize;
@@ -1078,7 +624,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             Value::Blob(alloc::vec![0u8; n])
         }
         "quote" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 // A byte-backed text may not be valid UTF-8; render the literal
                 // over its raw bytes so `quote(x'ff'||x'fe')` round-trips exactly
@@ -1105,7 +651,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         "unistr" => {
             // Decode `\uXXXX` / `\UXXXXXXXX` / `\\` escapes in the argument's
             // text. NULL passes through; any other escape errors, as in SQLite.
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
                 other => Value::Text(unistr_decode(&eval::to_text(other))?.into()),
@@ -1115,7 +661,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             // Like quote(), except a text value containing a control character
             // (< U+0020) is rendered as `unistr('…')` with those characters
             // escaped `\uXXXX`. Non-text values match quote() exactly.
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Text(s) if s.chars().any(|c| (c as u32) < 0x20) => {
                     Value::Text(unistr_quote_text(s).into())
@@ -1128,12 +674,12 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             // only subtype SQLite exposes here is the JSON subtype (74), which we
             // decide from the argument's source expression (`carries_json_subtype`,
             // the same rule the JSON constructors use). Ordinary values → 0.
-            arity(&lname, args, 1)?;
-            let is_json = args.first().is_some_and(|e| carries_json_subtype(e, ctx));
+            arity(lname, args, 1)?;
+            let is_json = ctx.json_arg(0);
             Value::Integer(if is_json { 74 } else { 0 })
         }
         "sign" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             // Numeric (or losslessly-numeric text) only; otherwise NULL.
             let num = match &v[0] {
                 Value::Integer(i) => Some(*i as f64),
@@ -1156,7 +702,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                 return Err(wrong_arg_count("concat"));
             }
             let mut out: Vec<u8> = Vec::new();
-            for x in &v {
+            for x in v {
                 if !matches!(x, Value::Null) {
                     out.extend_from_slice(&eval::text_bytes(x));
                 }
@@ -1221,29 +767,20 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                     &eval::text_bytes(&v[0]),
                     &eval::text_bytes(&v[1]),
                     escape,
-                    ctx.subqueries.is_some_and(|s| s.case_sensitive_like()),
+                    ctx.host.is_some_and(|s| s.case_sensitive_like()),
                 );
                 Value::Integer(m as i64)
             }
         }
         // Optimizer hints that are no-ops at the value level (return the operand).
         "likely" | "unlikely" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             v[0].clone()
         }
         "likelihood" => {
-            arity(&lname, args, 2)?;
-            // SQLite requires the second argument to be a floating-point *literal*
-            // in the range 0.0..=1.0, checked against the parsed AST rather than
-            // the runtime value: an integer literal (`0`, `1`, `2`), a negative,
-            // a string, an expression (`0.5+0.1`), or a column reference are all
-            // rejected, while `0.5`, `.5`, `1e0` and a parenthesized `(0.5)` are
-            // accepted (`exprProbability` in SQLite's `expr.c`).
-            if !likelihood_prob_is_valid(&args[1]) {
-                return Err(Error::Error(
-                    "second argument to likelihood() must be a constant between 0.0 and 1.0".into(),
-                ));
-            }
+            arity(lname, args, 2)?;
+            // (The probability, a literal, is checked when the call is
+            // resolved: `exprProbability`.)
             v[0].clone()
         }
         "unhex" => {
@@ -1272,37 +809,37 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // returns NULL when an argument is NULL or the result is not finite,
         // matching SQLite.
         "pi" => {
-            arity(&lname, args, 0)?;
+            arity(lname, args, 0)?;
             Value::Real(crate::util::float::PI)
         }
-        "ceil" | "ceiling" => math_round_to_int(&lname, &v, crate::util::float::ceil)?,
-        "floor" => math_round_to_int(&lname, &v, crate::util::float::floor)?,
-        "trunc" => math_round_to_int(&lname, &v, crate::util::float::trunc)?,
-        "sqrt" => math1(&lname, &v, crate::util::float::sqrt)?,
-        "exp" => math1(&lname, &v, crate::util::float::exp)?,
-        "ln" => math1(&lname, &v, crate::util::float::ln)?,
-        "log2" => math1(&lname, &v, crate::util::float::log2)?,
-        "sin" => math1(&lname, &v, crate::util::float::sin)?,
-        "cos" => math1(&lname, &v, crate::util::float::cos)?,
-        "tan" => math1(&lname, &v, crate::util::float::tan)?,
-        "asin" => math1(&lname, &v, crate::util::float::asin)?,
-        "acos" => math1(&lname, &v, crate::util::float::acos)?,
-        "atan" => math1(&lname, &v, crate::util::float::atan)?,
-        "sinh" => math1(&lname, &v, crate::util::float::sinh)?,
-        "cosh" => math1(&lname, &v, crate::util::float::cosh)?,
-        "tanh" => math1(&lname, &v, crate::util::float::tanh)?,
-        "asinh" => math1(&lname, &v, crate::util::float::asinh)?,
-        "acosh" => math1(&lname, &v, crate::util::float::acosh)?,
-        "atanh" => math1(&lname, &v, crate::util::float::atanh)?,
-        "degrees" => math1(&lname, &v, crate::util::float::degrees)?,
-        "radians" => math1(&lname, &v, crate::util::float::radians)?,
+        "ceil" | "ceiling" => math_round_to_int(lname, v, crate::util::float::ceil)?,
+        "floor" => math_round_to_int(lname, v, crate::util::float::floor)?,
+        "trunc" => math_round_to_int(lname, v, crate::util::float::trunc)?,
+        "sqrt" => math1(lname, v, crate::util::float::sqrt)?,
+        "exp" => math1(lname, v, crate::util::float::exp)?,
+        "ln" => math1(lname, v, crate::util::float::ln)?,
+        "log2" => math1(lname, v, crate::util::float::log2)?,
+        "sin" => math1(lname, v, crate::util::float::sin)?,
+        "cos" => math1(lname, v, crate::util::float::cos)?,
+        "tan" => math1(lname, v, crate::util::float::tan)?,
+        "asin" => math1(lname, v, crate::util::float::asin)?,
+        "acos" => math1(lname, v, crate::util::float::acos)?,
+        "atan" => math1(lname, v, crate::util::float::atan)?,
+        "sinh" => math1(lname, v, crate::util::float::sinh)?,
+        "cosh" => math1(lname, v, crate::util::float::cosh)?,
+        "tanh" => math1(lname, v, crate::util::float::tanh)?,
+        "asinh" => math1(lname, v, crate::util::float::asinh)?,
+        "acosh" => math1(lname, v, crate::util::float::acosh)?,
+        "atanh" => math1(lname, v, crate::util::float::atanh)?,
+        "degrees" => math1(lname, v, crate::util::float::degrees)?,
+        "radians" => math1(lname, v, crate::util::float::radians)?,
         // `log(X)` is base-10; `log(B, X)` is base B. `log10` is base-10.
-        "log10" => math1(&lname, &v, crate::util::float::log10)?,
+        "log10" => math1(lname, v, crate::util::float::log10)?,
         "log" => {
             if v.len() == 1 {
                 math_finite(real_arg(&v[0]).map(crate::util::float::log10))
             } else {
-                arity(&lname, args, 2)?;
+                arity(lname, args, 2)?;
                 match (real_arg(&v[0]), real_arg(&v[1])) {
                     // `log(B, X)` is NULL unless `B > 0`, `B != 1`, and `X > 0`
                     // (SQLite). A base of 1 makes `ln(B) == 0`, which the bare
@@ -1316,21 +853,21 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "pow" | "power" => {
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             match (real_arg(&v[0]), real_arg(&v[1])) {
                 (Some(b), Some(e)) => math_finite(Some(crate::util::float::pow(b, e))),
                 _ => Value::Null,
             }
         }
         "atan2" => {
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             match (real_arg(&v[0]), real_arg(&v[1])) {
                 (Some(y), Some(x)) => math_finite(Some(crate::util::float::atan2(y, x))),
                 _ => Value::Null,
             }
         }
         "mod" => {
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             match (real_arg(&v[0]), real_arg(&v[1])) {
                 (Some(x), Some(y)) => math_finite(Some(crate::util::float::fmod(x, y))),
                 _ => Value::Null,
@@ -1338,7 +875,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         }
         // JSON functions (see `super::json`).
         "json" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match json_root(&v[0])? {
                 None => Value::Null,
                 Some(j) => Value::Text(j.serialize().into()),
@@ -1347,7 +884,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // `jsonb(X)` — the JSONB (binary) form of `json(X)`: parse the JSON/JSON5
         // text (or pass a JSONB blob through) and return its JSONB encoding.
         "jsonb" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match json_root(&v[0])? {
                 None => Value::Null,
                 Some(j) => Value::Blob(j.to_jsonb()),
@@ -1381,13 +918,13 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                 // A BLOB is only ever judged against the JSONB flag bits; text bits
                 // do not apply (and vice versa for a text value).
                 Value::Blob(b) => {
-                    let ok = flags & 0x0c != 0 && super::json::Json::from_jsonb(b).is_some();
+                    let ok = flags & 0x0c != 0 && json::Json::from_jsonb(b).is_some();
                     Value::Integer(ok as i64)
                 }
                 other => {
                     let text = eval::to_text(other);
-                    let ok = (flags & 0x01 != 0 && super::json::is_strict_json(&text))
-                        || (flags & 0x02 != 0 && super::json::parse(&text).is_some());
+                    let ok = (flags & 0x01 != 0 && json::is_strict_json(&text))
+                        || (flags & 0x02 != 0 && json::parse(&text).is_some());
                     Value::Integer(ok as i64)
                 }
             }
@@ -1396,11 +933,11 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // syntax error in X, or 0 when X is well-formed JSON. NULL yields NULL,
         // matching sqlite3.
         "json_error_position" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
                 other => {
-                    let pos = match super::json::parse_with_error_position(&eval::to_text(other)) {
+                    let pos = match json::parse_with_error_position(&eval::to_text(other)) {
                         Ok(_) => 0,
                         Err(off) => off as i64 + 1,
                     };
@@ -1430,16 +967,16 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "json_quote" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             // A BLOB that decodes as JSONB renders as its JSON text (so
             // `json_quote(x'01')` → `true`, `json_quote(jsonb('[1,2]'))` →
             // `[1,2]`); any other BLOB is rejected. graphite has no value
             // subtypes, so it falls back to "does it parse as JSONB", matching
             // sqlite.
             let j = match &v[0] {
-                Value::Blob(b) => super::json::Json::from_jsonb(b)
+                Value::Blob(b) => json::Json::from_jsonb(b)
                     .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()))?,
-                other => super::json::value_to_json(other),
+                other => json::value_to_json(other),
             };
             Value::Text(j.quote().into())
         }
@@ -1452,7 +989,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                 Some(root) => {
                     let target = if v.len() == 2 {
                         check_path(&v[1])?;
-                        super::json::navigate(&root, &eval::to_text(&v[1]))
+                        json::navigate(&root, &eval::to_text(&v[1]))
                     } else {
                         Some(&root)
                     };
@@ -1472,12 +1009,12 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                 Some(root) => {
                     let target = if v.len() == 2 {
                         check_path(&v[1])?;
-                        super::json::navigate(&root, &eval::to_text(&v[1]))
+                        json::navigate(&root, &eval::to_text(&v[1]))
                     } else {
                         Some(&root)
                     };
                     match target {
-                        Some(super::json::Json::Array(items)) => Value::Integer(items.len() as i64),
+                        Some(json::Json::Array(items)) => Value::Integer(items.len() as i64),
                         Some(_) => Value::Integer(0),
                         None => Value::Null,
                     }
@@ -1499,9 +1036,9 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         "json_array" | "jsonb_array" => {
             let mut items = Vec::with_capacity(v.len());
             for (i, val) in v.iter().enumerate() {
-                items.push(json_value_arg(val, args.get(i), ctx)?);
+                items.push(json_value_arg(val, ctx.json_arg(i))?);
             }
-            json_doc_result(&lname, &super::json::Json::Array(items))
+            json_doc_result(lname, &json::Json::Array(items))
         }
         "json_object" | "jsonb_object" => {
             if !v.len().is_multiple_of(2) {
@@ -1517,11 +1054,11 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                 let Value::Text(key) = &kv[0] else {
                     return Err(Error::Error("json_object() labels must be TEXT".into()));
                 };
-                let val = json_value_arg(&kv[1], args.get(2 * i + 1), ctx)?;
+                let val = json_value_arg(&kv[1], ctx.json_arg(2 * i + 1))?;
                 // A key built from a SQL TEXT arg carries no escape provenance.
                 members.push((String::from(key.as_str()), None, val));
             }
-            json_doc_result(&lname, &super::json::Json::Object(members))
+            json_doc_result(lname, &json::Json::Object(members))
         }
         "json_set" | "json_insert" | "json_replace" | "jsonb_set" | "jsonb_insert"
         | "jsonb_replace" => {
@@ -1535,17 +1072,17 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             if v.len().is_multiple_of(2) {
                 let report = lname
                     .strip_prefix("jsonb_")
-                    .map_or_else(|| lname.clone(), |rest| alloc::format!("json_{rest}"));
+                    .map_or_else(|| String::from(lname), |rest| alloc::format!("json_{rest}"));
                 return Err(Error::Error(alloc::format!(
                     "{report}() needs an odd number of arguments"
                 )));
             }
             let mode = if lname.ends_with("set") {
-                super::json::SetMode::Set
+                json::SetMode::Set
             } else if lname.ends_with("insert") {
-                super::json::SetMode::Insert
+                json::SetMode::Insert
             } else {
-                super::json::SetMode::Replace
+                json::SetMode::Replace
             };
             match json_root(&v[0])? {
                 None => Value::Null,
@@ -1554,11 +1091,11 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                     while i + 1 < v.len() {
                         check_path(&v[i])?;
                         let path = eval::to_text(&v[i]);
-                        let val = json_edit_value_arg(&v[i + 1], args.get(i + 1), ctx)?;
-                        super::json::set_path(&mut root, &path, val, mode);
+                        let val = json_edit_value_arg(&v[i + 1], ctx.json_arg(i + 1))?;
+                        json::set_path(&mut root, &path, val, mode);
                         i += 2;
                     }
-                    json_doc_result(&lname, &root)
+                    json_doc_result(lname, &root)
                 }
             }
         }
@@ -1585,22 +1122,22 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                             removed = Value::Null;
                             continue;
                         }
-                        super::json::remove_path(&mut root, &eval::to_text(p));
+                        json::remove_path(&mut root, &eval::to_text(p));
                     }
                     if matches!(removed, Value::Null) {
                         Value::Null
                     } else {
-                        json_doc_result(&lname, &root)
+                        json_doc_result(lname, &root)
                     }
                 }
             }
         }
         "json_patch" | "jsonb_patch" => {
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             match (json_root(&v[0])?, json_root(&v[1])?) {
                 (Some(mut root), Some(patch)) => {
-                    super::json::merge_patch(&mut root, &patch);
-                    json_doc_result(&lname, &root)
+                    json::merge_patch(&mut root, &patch);
+                    json_doc_result(lname, &root)
                 }
                 _ => Value::Null,
             }
@@ -1611,7 +1148,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // least N digits in its scientific rendering.
         "decimal" | "decimal_exp" => {
             if v.is_empty() || v.len() > 2 {
-                return Err(wrong_arg_count(&lname));
+                return Err(wrong_arg_count(lname));
             }
             let mut d = decimal_from_value(&v[0]);
             let mut n = 0i64;
@@ -1628,7 +1165,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "decimal_pow2" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             // `decimal_pow2(N)` acts only on an INTEGER argument; any other
             // storage class (text/real/blob/NULL) leaves the result unset → NULL.
             // N must fit in 32 bits (`decimalSafeInt`), and `|N| > 20000` yields
@@ -1645,7 +1182,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "decimal_add" | "decimal_sub" => {
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             // `decimal_new(_, bTextOnly=1)`: every input is interpreted as text,
             // so `NULL` yields no Decimal object at all. SQLite's add/sub then
             // hit `decimal_result(NULL)`, which reports an out-of-memory error
@@ -1664,7 +1201,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "decimal_mul" => {
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             match (decimal_text(&v[0]), decimal_text(&v[1])) {
                 (Some(mut a), Some(b)) => {
                     a.mul(&b);
@@ -1674,71 +1211,71 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "decimal_cmp" => {
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             match (decimal_text(&v[0]), decimal_text(&v[1])) {
                 (Some(a), Some(b)) => Value::Integer(a.compare(&b) as i64),
                 _ => Value::Null,
             }
         }
         // Date/time functions (see `super::datetime`).
-        "date" => super::datetime::date(&v),
-        "time" => super::datetime::time(&v),
-        "datetime" => super::datetime::datetime(&v),
+        "date" => datetime::date(v),
+        "time" => datetime::time(v),
+        "datetime" => datetime::datetime(v),
         // `CURRENT_DATE` / `CURRENT_TIME` / `CURRENT_TIMESTAMP`
         // (`ctimeFunc` & co.: the date functions on 'now').
         "current_date" | "current_time" | "current_timestamp" => {
-            arity(&lname, args, 0)?;
+            arity(lname, args, 0)?;
             let now = [Value::Text("now".into())];
-            match lname.as_str() {
-                "current_date" => super::datetime::date(&now),
-                "current_time" => super::datetime::time(&now),
-                _ => super::datetime::datetime(&now),
+            match lname {
+                "current_date" => datetime::date(&now),
+                "current_time" => datetime::time(&now),
+                _ => datetime::datetime(&now),
             }
         }
-        "julianday" => super::datetime::julianday(&v),
-        "unixepoch" => super::datetime::unixepoch(&v),
-        "strftime" => super::datetime::strftime(&v),
+        "julianday" => datetime::julianday(v),
+        "unixepoch" => datetime::unixepoch(v),
+        "strftime" => datetime::strftime(v),
         "timediff" => {
-            arity(&lname, args, 2)?;
-            super::datetime::timediff(&v[0], &v[1])
+            arity(lname, args, 2)?;
+            datetime::timediff(&v[0], &v[1])
         }
         "geopoly_json" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => Value::Text(p.to_json().into()),
                 None => Value::Null,
             }
         }
         "geopoly_blob" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => Value::Blob(p.to_blob()),
                 None => Value::Null,
             }
         }
         "geopoly_area" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => Value::Real(p.area()),
                 None => Value::Null,
             }
         }
         "geopoly_bbox" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => Value::Blob(p.bbox().to_blob()),
                 None => Value::Null,
             }
         }
         "geopoly_ccw" => {
-            arity(&lname, args, 1)?;
+            arity(lname, args, 1)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => Value::Blob(p.ccw().to_blob()),
                 None => Value::Null,
             }
         }
         "geopoly_regular" => {
-            arity(&lname, args, 4)?;
+            arity(lname, args, 4)?;
             // A NULL argument yields NULL (SQLite's `sqlite3_value_double`/`int`
             // treat NULL as 0, but n<3 or r<=0 then returns NULL anyway; an
             // explicit NULL check keeps the common cases NULL-clean).
@@ -1756,7 +1293,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "geopoly_contains_point" => {
-            arity(&lname, args, 3)?;
+            arity(lname, args, 3)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => {
                     Value::Integer(p.contains_point(eval::to_f64(&v[1]), eval::to_f64(&v[2])))
@@ -1765,7 +1302,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "geopoly_overlap" => {
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             match (
                 crate::geopoly::parse_value(&v[0]),
                 crate::geopoly::parse_value(&v[1]),
@@ -1775,7 +1312,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "geopoly_within" => {
-            arity(&lname, args, 2)?;
+            arity(lname, args, 2)?;
             match (
                 crate::geopoly::parse_value(&v[0]),
                 crate::geopoly::parse_value(&v[1]),
@@ -1806,7 +1343,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
             }
         }
         "geopoly_xform" => {
-            arity(&lname, args, 7)?;
+            arity(lname, args, 7)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => Value::Blob(
                     p.xform(
@@ -1822,17 +1359,17 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                 None => Value::Null,
             }
         }
-        "printf" | "format" => super::datetime::printf_checked(&v)
+        "printf" | "format" => datetime::printf_checked(v)
             .map_err(|_| Error::Error("string or blob too big".into()))?,
         _ => {
             // A user-defined function registered via `register_function`. Builtins
             // above take precedence; this fires only for an otherwise-unknown name.
-            if let Some(result) = ctx.subqueries.and_then(|s| s.call_udf(&lname, &v)) {
+            if let Some(result) = ctx.host.and_then(|s| s.call_udf(lname, v)) {
                 return result;
             }
             // A built-in window/ranking function used outside an `OVER` clause is
             // "misuse of window function NAME()" in SQLite, not "no such function".
-            if is_window_function_name(&lname) {
+            if is_window_function_name(lname) {
                 return Err(Error::Error(alloc::format!(
                     "misuse of window function {lname}()"
                 )));
@@ -1847,7 +1384,7 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                     "RAISE() may only be used within a trigger-program",
                 )));
             }
-            return Err(Error::Error(alloc::format!("no such function: {name}")));
+            return Err(Error::Error(alloc::format!("no such function: {lname}")));
         }
     })
 }
@@ -2014,7 +1551,7 @@ fn compileoption_used(name: &str) -> bool {
         .unwrap_or(name);
     let n = stripped.len();
     let needle = stripped.as_bytes();
-    super::compile_option_names().iter().any(|opt| {
+    crate::connection::compile_option_names().iter().any(|opt| {
         let ob = opt.as_bytes();
         ob.len() >= n
             && ob[..n].eq_ignore_ascii_case(needle)
@@ -2022,19 +1559,7 @@ fn compileoption_used(name: &str) -> bool {
     })
 }
 
-/// Whether `e` is an acceptable `likelihood()` probability: a floating-point
-/// literal in `0.0..=1.0`, after peeling any redundant parentheses. SQLite's
-/// `exprProbability` only accepts a bare `TK_FLOAT` token in range, so an
-/// integer literal, a negated float, or any compound expression is rejected.
-pub(crate) fn likelihood_prob_is_valid(e: &Expr) -> bool {
-    match e {
-        Expr::Paren(inner) => likelihood_prob_is_valid(inner),
-        Expr::Literal(Literal::Real(r)) => (0.0..=1.0).contains(r),
-        _ => false,
-    }
-}
-
-fn arity(name: &str, args: &[Expr], n: usize) -> Result<()> {
+fn arity<T>(name: &str, args: &[T], n: usize) -> Result<()> {
     if args.len() == n {
         Ok(())
     } else {
@@ -2284,7 +1809,7 @@ fn math_round_to_int(name: &str, v: &[Value], f: impl Fn(f64) -> f64) -> Result<
 /// malformed JSON is an error (matching SQLite).
 /// Render a JSON document result as text (`json_*`) or as a JSONB blob
 /// (`jsonb_*`), chosen by the function name.
-fn json_doc_result(lname: &str, j: &super::json::Json) -> Value {
+fn json_doc_result(lname: &str, j: &json::Json) -> Value {
     if lname.starts_with("jsonb") {
         Value::Blob(j.to_jsonb())
     } else {
@@ -2292,15 +1817,15 @@ fn json_doc_result(lname: &str, j: &super::json::Json) -> Value {
     }
 }
 
-fn json_root(v: &Value) -> Result<Option<super::json::Json>> {
+fn json_root(v: &Value) -> Result<Option<json::Json>> {
     match v {
         Value::Null => Ok(None),
         // A BLOB document is JSONB (SQLite's binary JSON); text is JSON/JSON5.
-        Value::Blob(b) => match super::json::Json::from_jsonb(b) {
+        Value::Blob(b) => match json::Json::from_jsonb(b) {
             Some(j) => Ok(Some(j)),
             None => Err(Error::Error("malformed JSON".into())),
         },
-        other => match super::json::parse(&eval::to_text(other)) {
+        other => match json::parse(&eval::to_text(other)) {
             Some(j) => Ok(Some(j)),
             None => Err(Error::Error("malformed JSON".into())),
         },
@@ -2320,7 +1845,7 @@ fn check_path(p: &Value) -> Result<()> {
         return Ok(());
     }
     let s = eval::to_text(p);
-    if !super::json::path_is_valid(&s) {
+    if !json::path_is_valid(&s) {
         return Err(Error::Error(alloc::format!("bad JSON path: '{s}'")));
     }
     Ok(())
@@ -2330,12 +1855,11 @@ fn check_path(p: &Value) -> Result<()> {
 /// BLOB is embedded as its JSON when it decodes as JSONB (so `jsonb_*` results
 /// compose, e.g. `jsonb_object('a', jsonb_array(1,2))`) and otherwise rejected —
 /// graphite has no value subtypes, so it falls back to "does it parse as JSONB".
-fn json_value_arg(val: &Value, expr: Option<&Expr>, ctx: &EvalCtx) -> Result<super::json::Json> {
+fn json_value_arg(val: &Value, subtype: bool) -> Result<json::Json> {
     if let Value::Blob(b) = val {
-        return super::json::Json::from_jsonb(b)
+        return json::Json::from_jsonb(b)
             .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()));
     }
-    let subtype = expr.is_some_and(|e| carries_json_subtype(e, ctx));
     Ok(arg_to_json_with_subtype(val, subtype))
 }
 
@@ -2346,22 +1870,17 @@ fn json_value_arg(val: &Value, expr: Option<&Expr>, ctx: &EvalCtx) -> Result<sup
 /// `jsonFunctionArgToBlob`, which serves exactly this argument position (the
 /// JSON *text* constructors `json_object`/`json_array` instead escape a plain
 /// string into a `TEXT`/`TEXTJ` node when their output is re-encoded).
-fn json_edit_value_arg(
-    val: &Value,
-    expr: Option<&Expr>,
-    ctx: &EvalCtx,
-) -> Result<super::json::Json> {
+fn json_edit_value_arg(val: &Value, subtype: bool) -> Result<json::Json> {
     if let Value::Blob(b) = val {
-        return super::json::Json::from_jsonb(b)
+        return json::Json::from_jsonb(b)
             .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()));
     }
     // A JSON-subtype TEXT value (the output of a json-producing expression) is
     // parsed as JSON; any other plain TEXT is stored raw (TEXTRAW).
-    let subtype = expr.is_some_and(|e| carries_json_subtype(e, ctx));
     if let Value::Text(s) = val
         && !subtype
     {
-        return Ok(super::json::Json::text_raw(s.as_str()));
+        return Ok(json::Json::text_raw(s.as_str()));
     }
     Ok(arg_to_json_with_subtype(val, subtype))
 }
@@ -2370,7 +1889,7 @@ fn json_edit_value_arg(
 /// minified JSON text); multiple paths return a JSON array of the extracted
 /// elements (missing paths become JSON `null`). `jsonb_extract` is the same but
 /// returns object/array results (and the multi-path array) as JSONB blobs.
-fn json_extract(root: &super::json::Json, paths: &[Value], jsonb: bool) -> Result<Value> {
+fn json_extract(root: &json::Json, paths: &[Value], jsonb: bool) -> Result<Value> {
     // SQLite scans the paths left to right: a NULL path collapses the whole
     // result to NULL (even when a *later* path is malformed), but a malformed
     // non-NULL path that comes *first* still errors before the NULL is reached.
@@ -2382,30 +1901,26 @@ fn json_extract(root: &super::json::Json, paths: &[Value], jsonb: bool) -> Resul
     }
     // A non-scalar single-path result is JSONB under jsonb_extract; scalars are
     // returned as their SQL value either way.
-    let scalar_or_doc = |j: &super::json::Json| -> Value {
+    let scalar_or_doc = |j: &json::Json| -> Value {
         match j {
-            super::json::Json::Array(_) | super::json::Json::Object(_) if jsonb => {
-                Value::Blob(j.to_jsonb())
-            }
+            json::Json::Array(_) | json::Json::Object(_) if jsonb => Value::Blob(j.to_jsonb()),
             _ => j.to_sql(),
         }
     };
     if paths.len() == 1 {
-        return Ok(
-            match super::json::navigate(root, &eval::to_text(&paths[0])) {
-                Some(j) => scalar_or_doc(j),
-                None => Value::Null,
-            },
-        );
+        return Ok(match json::navigate(root, &eval::to_text(&paths[0])) {
+            Some(j) => scalar_or_doc(j),
+            None => Value::Null,
+        });
     }
     let items = paths
         .iter()
-        .map(|p| match super::json::navigate(root, &eval::to_text(p)) {
+        .map(|p| match json::navigate(root, &eval::to_text(p)) {
             Some(j) => j.clone(),
-            None => super::json::Json::Null,
+            None => json::Json::Null,
         })
         .collect();
-    let arr = super::json::Json::Array(items);
+    let arr = json::Json::Array(items);
     Ok(if jsonb {
         Value::Blob(arr.to_jsonb())
     } else {
@@ -2416,98 +1931,14 @@ fn json_extract(root: &super::json::Json, paths: &[Value], jsonb: bool) -> Resul
 /// Convert a constructor argument to JSON: when `subtype` holds (the argument
 /// carries SQLite's JSON subtype — see [`carries_json_subtype`]), a TEXT value is
 /// spliced in as parsed JSON rather than quoted as a string.
-pub(crate) fn arg_to_json_with_subtype(val: &Value, subtype: bool) -> super::json::Json {
+pub(crate) fn arg_to_json_with_subtype(val: &Value, subtype: bool) -> json::Json {
     if let Value::Text(s) = val
         && subtype
-        && let Some(j) = super::json::parse(s)
+        && let Some(j) = json::parse(s)
     {
         return j;
     }
-    super::json::value_to_json(val)
-}
-
-/// Runtime-aware companion to [`produces_json`]: additionally true when `expr` is
-/// a single-path `json_extract(J, path)` whose extracted node is a JSON object or
-/// array. SQLite marks such a result with the JSON subtype, but its text is
-/// indistinguishable from a scalar string of the same characters (`json_extract`
-/// of the *string* `"[1,2]"` vs of the *array* `[1,2]` both yield the SQL text
-/// `[1,2]`), so the subtype can only be decided from the source expression at
-/// runtime — which the JSON *scalar* constructors/editors can do because they
-/// hold the evaluation `ctx`. (The `json_group_*` aggregates cannot, and keep the
-/// static [`produces_json`] approximation.)
-pub(crate) fn carries_json_subtype(expr: &Expr, ctx: &EvalCtx) -> bool {
-    if let Expr::Paren(inner) = expr {
-        return carries_json_subtype(inner, ctx);
-    }
-    if produces_json(expr) {
-        return true;
-    }
-    if let Expr::Function { name, args, .. } = expr
-        && name.eq_ignore_ascii_case("json_extract")
-        && args.len() == 2
-        && let Ok(doc) = eval::eval(&args[0], ctx)
-        && let Ok(Some(root)) = json_root(&doc)
-        && let Ok(path) = eval::eval(&args[1], ctx)
-        && !matches!(path, Value::Null)
-    {
-        return matches!(
-            super::json::navigate(&root, &eval::to_text(&path)),
-            Some(super::json::Json::Array(_) | super::json::Json::Object(_))
-        );
-    }
-    false
-}
-
-/// Static, conservative test: could `expr` carry the JSON subtype at runtime?
-/// True for the statically-JSON forms ([`produces_json`]) AND a single-path
-/// `json_extract` (whose subtype is value-dependent — [`carries_json_subtype`]
-/// decides it at run time). The VDBE aggregate spike uses this to DECLINE such
-/// arguments (deferring to the tree-walker, which has the row `ctx`), since it
-/// evaluates arguments to bare values that no longer carry their source
-/// expression.
-pub(crate) fn might_carry_json_subtype(expr: &Expr) -> bool {
-    if let Expr::Paren(inner) = expr {
-        return might_carry_json_subtype(inner);
-    }
-    if produces_json(expr) {
-        return true;
-    }
-    matches!(expr,
-        Expr::Function { name, args, .. }
-            if name.eq_ignore_ascii_case("json_extract") && args.len() == 2)
-}
-
-/// Whether an expression *statically* yields a value carrying SQLite's JSON
-/// subtype. Functions that always emit a JSON structure (including the
-/// `json_group_array`/`json_group_object` aggregates) qualify; `json_extract`
-/// only with two or more paths (then its result is always a JSON array — a
-/// single path's subtype is value-dependent and needs the runtime subtype, not
-/// modelled here); the `->` operator always carries the subtype (`->>` does not).
-pub(crate) fn produces_json(e: &Expr) -> bool {
-    match e {
-        Expr::Function { name, args, .. } => {
-            let lname = name.to_ascii_lowercase();
-            match lname.as_str() {
-                // `json_quote` marks its result with the JSON subtype too
-                // (sqlite's `jsonQuoteFunc` calls `sqlite3_result_subtype`), so
-                // `json_set('{}','$.a',json_quote('s'))` embeds `"s"` as JSON.
-                "json" | "json_quote" | "json_array" | "json_object" | "json_insert"
-                | "json_replace" | "json_set" | "json_patch" | "json_remove"
-                | "json_group_array" | "json_group_object" => true,
-                // Multiple paths → a JSON array (subtype). One path's subtype is
-                // value-dependent (structure vs scalar), so don't claim it here.
-                "json_extract" => args.len() >= 3,
-                _ => false,
-            }
-        }
-        // `->` (JsonExtract) carries the JSON subtype; `->>` (JsonExtractText) does not.
-        Expr::Binary {
-            op: crate::sql::ast::BinaryOp::JsonExtract,
-            ..
-        } => true,
-        Expr::Paren(inner) => produces_json(inner),
-        _ => false,
-    }
+    json::value_to_json(val)
 }
 
 fn type_name(v: &Value) -> &'static str {

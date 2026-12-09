@@ -1,16 +1,11 @@
 //! B5b-1 (N-table generalization): a left-deep chain of ≥ 2 `LEFT`/`INNER` joins
-//! (at least one `LEFT`, no `NATURAL`/`USING`) runs on the VDBE as one N-table
-//! null-padding nested loop (`compile_left_join_n`) — no `t1 × … × tN`
-//! cross-product is materialized. Each join's `ON` gates matches at its own level
-//! (a `LEFT` level null-pads an unmatched outer row and still recurses into the
-//! inner cursors; an `INNER` level drops it); `WHERE` filters the assembled row.
-//! `query_vdbe` errors on any fallback to the tree-walker, so a passing query
-//! proves the VDBE compiled the chain. Results match the tree-walker and sqlite
-//! 3.50.4.
+//! (at least one `LEFT`, no `NATURAL`/`USING`). Each join's `ON` gates matches at
+//! its own level (a `LEFT` level null-pads an unmatched outer row and still
+//! recurses into the inner tables; an `INNER` level drops it); `WHERE` filters the
+//! assembled row. Results match sqlite3.
 //!
-//! The tables carry disjoint column names (the VDBE join resolver rejects a name
-//! shared across tables) and the join keys are distinct names, so a qualified
-//! reference is unambiguous. Each query orders by the unique per-table rowids so
+//! The tables carry disjoint column names and the join keys are distinct names,
+//! so a qualified reference is unambiguous. Each query orders by the unique per-table rowids so
 //! the differential row order is total (NULL rowids of a null-padded side sort
 //! first, matching SQLite).
 
@@ -24,7 +19,7 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
@@ -108,17 +103,6 @@ fn sqlite3_rows(query: &str) -> Vec<Vec<String>> {
 }
 
 #[test]
-fn chain_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the chain compiled.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
 fn chain_matches_sqlite3() {
     if Command::new("sqlite3").arg("--version").output().is_err() {
         eprintln!("sqlite3 not found; skipping");
@@ -126,22 +110,20 @@ fn chain_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
             .map(|r| r.iter().map(render).collect())
             .collect();
-        assert_eq!(vdbe, sqlite3_rows(q), "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, sqlite3_rows(q), "graphite vs sqlite3 diverged on {q}");
     }
 }
 
 #[test]
-fn right_and_full_chains_stay_correct() {
-    // `compile_left_join_n` deliberately handles only LEFT/INNER chains; a chain
-    // containing a RIGHT or FULL join takes another path. Whichever path runs, the
-    // result must still match sqlite — a regression guard for the routing.
+fn right_and_full_chains_match_sqlite3() {
+    // A chain containing a RIGHT or FULL join.
     if Command::new("sqlite3").arg("--version").output().is_err() {
         eprintln!("sqlite3 not found; skipping");
         return;

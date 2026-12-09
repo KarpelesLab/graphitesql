@@ -1,6 +1,5 @@
 //! Parity gate for the third DDL batch of the SQLite-port VM: the checks of
-//! build.c / trigger.c / alter.c / parse.y that used to send statements to
-//! the legacy engine — `CREATE TABLE` (every column and table constraint,
+//! build.c / trigger.c / alter.c / parse.y — `CREATE TABLE` (every column and table constraint,
 //! STRICT, WITHOUT ROWID, CHECK / generated-column resolution, the
 //! generated-column cycle check), `CREATE INDEX`, `CREATE TRIGGER` (and its
 //! body grammar), `ALTER TABLE … ADD COLUMN`, `DROP`, DML on the schema
@@ -8,10 +7,8 @@
 //! tables, the session pre-update hook of WITHOUT ROWID tables, and the
 //! VM's authoritative `no such table`.
 //!
-//! Every script runs in the `graphitesql` shell with the VM on and the
-//! fallback census on stderr (`GRAPHITESQL_VM_TRACE=1`), and in the real
-//! `sqlite3` 3.55.0: the outputs (errors, carets and rows) must be equal,
-//! so a statement that fell back to the legacy engine fails the test.
+//! Every script runs in the `graphitesql` shell and in the real `sqlite3`
+//! 3.55.0: the outputs (errors, carets and rows) must be equal.
 
 #![cfg(feature = "std")]
 
@@ -25,16 +22,12 @@ fn sqlite3_available() -> bool {
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with("3.55."))
 }
 
-fn run(bin: &str, script: &str, graphite: bool) -> String {
+fn run(bin: &str, script: &str) -> String {
     let mut cmd = Command::new(bin);
     cmd.arg(":memory:")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if graphite {
-        cmd.env("GRAPHITESQL_VM", "1")
-            .env("GRAPHITESQL_VM_TRACE", "1");
-    }
     let mut child = cmd.spawn().unwrap();
     child
         .stdin
@@ -60,8 +53,8 @@ fn parity(setup: &str, cases: &[&str]) {
     let mut failures = Vec::new();
     for case in cases {
         let script = format!("{setup}\n{case}\n");
-        let want = run("sqlite3", &script, false);
-        let got = run(g, &script, true);
+        let want = run("sqlite3", &script);
+        let got = run(g, &script);
         if want != got {
             failures.push(format!(
                 "--- {case}\n=== sqlite3:\n{want}=== graphitesql:\n{got}"

@@ -69,8 +69,8 @@ pub mod action {
 pub type AuthFn = dyn FnMut(i32, Option<&str>, Option<&str>, Option<&str>, Option<&str>) -> i32;
 
 /// `db->xAuth`: the connection's authorizer while a statement is prepared.
-/// Remembers whether it answered `SQLITE_IGNORE` (the legacy engine, should
-/// it end up running the statement, approximates that answer).
+/// Records its answers, which the connection replays when it compiles the
+/// statement again to run it.
 #[derive(Clone)]
 pub struct Authorizer {
     cb: Rc<RefCell<Box<AuthFn>>>,

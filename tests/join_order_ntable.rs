@@ -6,10 +6,9 @@
 //! ORDER changes; the RESULT SET and the `SELECT *` / `t.*` column order stay in
 //! DECLARED `FROM` order.
 //!
-//! These checks are differential against real sqlite3 3.50.4 (skipped if the
+//! These checks are differential against the real sqlite3 CLI (skipped if the
 //! binary is absent) and assert the rows (and, where graphite's plan is expected
-//! to match byte-for-byte, the EXPLAIN QUERY PLAN), on both `set_use_vdbe(true)`
-//! (default) and `(false)`. For a shape graphite deliberately leaves in
+//! to match byte-for-byte, the EXPLAIN QUERY PLAN). For a shape graphite deliberately leaves in
 //! declaration order (a single-table WHERE restriction, which shifts sqlite's
 //! driver choice by a selectivity we do not model), only the row *multiset* is
 //! asserted equal — a wrong order is never emitted, but an unreordered one is
@@ -79,9 +78,8 @@ fn sqlite_plan(setup: &str, sql: &str) -> Vec<String> {
         .collect()
 }
 
-fn graphite(setup: &str, use_vdbe: bool) -> Connection {
+fn graphite(setup: &str) -> Connection {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vdbe(use_vdbe);
     for stmt in setup.split(';') {
         if !stmt.trim().is_empty() {
             c.execute(stmt).unwrap();
@@ -90,20 +88,17 @@ fn graphite(setup: &str, use_vdbe: bool) -> Connection {
     c
 }
 
-/// Assert graphite's rows for `sql` equal sqlite's EXACTLY (order included), on
-/// BOTH VDBE modes. Use for shapes graphite reorders to match sqlite's drive
+/// Assert graphite's rows for `sql` equal sqlite's EXACTLY (order included).
+/// Use for shapes graphite reorders to match sqlite's drive
 /// order.
 fn assert_rows(setup: &str, sql: &str) {
     let want = sqlite3(&format!("{setup}\n{sql};"));
-    for &vdbe in &[true, false] {
-        let c = graphite(setup, vdbe);
-        let got = graphite_rows(&c, sql);
-        assert_eq!(got, want, "rows diverged (use_vdbe={vdbe}) for `{sql}`");
-    }
+    let c = graphite(setup);
+    let got = graphite_rows(&c, sql);
+    assert_eq!(got, want, "rows diverged for `{sql}`");
 }
 
-/// Assert graphite's rows equal sqlite's as a MULTISET (sorted lines), on both
-/// VDBE modes. Use for shapes graphite deliberately leaves in declaration order
+/// Assert graphite's rows equal sqlite's as a MULTISET (sorted lines). Use for shapes graphite deliberately leaves in declaration order
 /// (row order may then differ from sqlite; only the set must match).
 fn assert_rows_multiset(setup: &str, sql: &str) {
     let mut want: Vec<String> = sqlite3(&format!("{setup}\n{sql};"))
@@ -111,17 +106,15 @@ fn assert_rows_multiset(setup: &str, sql: &str) {
         .map(str::to_string)
         .collect();
     want.sort();
-    for &vdbe in &[true, false] {
-        let c = graphite(setup, vdbe);
-        let mut got: Vec<String> = graphite_rows(&c, sql).lines().map(str::to_string).collect();
-        got.sort();
-        assert_eq!(got, want, "row set diverged (use_vdbe={vdbe}) for `{sql}`");
-    }
+    let c = graphite(setup);
+    let mut got: Vec<String> = graphite_rows(&c, sql).lines().map(str::to_string).collect();
+    got.sort();
+    assert_eq!(got, want, "row set diverged for `{sql}`");
 }
 
 fn assert_plan(setup: &str, sql: &str) {
     let want = sqlite_plan(setup, sql);
-    let c = graphite(setup, true);
+    let c = graphite(setup);
     let got = graphite_plan(&c, sql);
     assert_eq!(got, want, "plan diverged for `{sql}`");
 }
@@ -153,7 +146,7 @@ fn hub_case_rows_and_plan() {
     let sql = "SELECT u.x,v.q,w.s FROM u JOIN v ON u.x=v.p JOIN w ON u.x=w.r";
     assert_rows(HUB, sql);
     // Confirm the drive order concretely: rows in v's scan order, not u's.
-    let c = graphite(HUB, true);
+    let c = graphite(HUB);
     assert_eq!(graphite_rows(&c, sql), "2|200|2000\n1|100|1000\n3|300|3000");
     let plan = graphite_plan(&c, sql);
     assert_eq!(plan[0], "SCAN v");
@@ -219,7 +212,7 @@ fn four_table_case() {
     // The rows come out in the driver's scan order (matching sqlite exactly).
     assert_rows(setup, sql);
     // The chosen driver is a scanned table, and the rowid hub u is a rowid inner.
-    let c = graphite(setup, true);
+    let c = graphite(setup);
     let plan = graphite_plan(&c, sql);
     assert!(plan[0].starts_with("SCAN "), "driver is a SCAN: {plan:?}");
     assert!(
@@ -327,7 +320,7 @@ fn left_join_never_reordered() {
     assert_rows_multiset(HUB, sql);
     // The LEFT JOIN's right table stays after its left operands; sqlite (and the
     // VM's WHERE planner) still reorders the inner u/v pair to drive from v.
-    let c = graphite(HUB, true);
+    let c = graphite(HUB);
     assert_eq!(graphite_plan(&c, sql)[0], "SCAN v");
     assert_eq!(
         graphite_plan(&c, sql).last().map(String::as_str),

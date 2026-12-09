@@ -1,13 +1,11 @@
-//! VDBE track: `SELECT DISTINCT` over a LEFT / FULL / multi-table-LEFT join with a
+//! `SELECT DISTINCT` over a LEFT / FULL / multi-table-LEFT join with a
 //! non-BINARY collation (a declared `COLLATE NOCASE` column or an explicit
-//! projection `COLLATE`). The join `DistinctCheck` now carries the per-output
-//! collations (`distinct_collations`), so these dedup under their collation on the
-//! VDBE instead of deferring to the tree-walker. `query_vdbe` forces the VDBE.
+//! projection `COLLATE`) dedups under that collation, as sqlite3 does.
 #![cfg(feature = "std")]
 use graphitesql::{Connection, Value};
 
 fn texts(c: &Connection, sql: &str) -> Vec<String> {
-    c.query_vdbe(sql)
+    c.query(sql)
         .unwrap()
         .rows
         .into_iter()

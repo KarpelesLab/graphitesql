@@ -1,6 +1,4 @@
-//! Parity gates for the last statements the fallback census
-//! (`docs/vm-fallbacks.md`, `GRAPHITESQL_VM_TRACE`) showed on the legacy
-//! executor: INSERT / UPDATE / DELETE on views through INSTEAD OF triggers,
+//! Parity gates for INSERT / UPDATE / DELETE on views through INSTEAD OF triggers,
 //! unknown functions and modules (`no such function`, `no such module`,
 //! including a schema virtual table whose module is not registered), the
 //! schema a failed ALTER TABLE reloads inside a transaction, deep
@@ -8,11 +6,10 @@
 //! aggregate functions.
 //!
 //! The scripts run through the real `sqlite3` (3.55.0) shell and the
-//! `graphitesql` shell (VM forced on): the two outputs must be identical, and
-//! no statement may fall back to the legacy executor. The registered modules
-//! and aggregates have no `sqlite3` counterpart; they are checked through the
-//! library (`Connection::vm_compile_error`: every statement compiles on the
-//! VM).
+//! `graphitesql` shell: the two outputs must be identical. The registered
+//! modules and aggregates have no `sqlite3` counterpart; they are checked
+//! through the library (`Connection::vm_compile_error`: every statement
+//! compiles, plus hard-coded results).
 
 #![cfg(feature = "std")]
 
@@ -39,13 +36,10 @@ fn tmp(tag: &str, ext: &str) -> PathBuf {
 }
 
 /// Run `script` through `cmd` on `db` (stdout then stderr).
-fn run(cmd: &str, db: &Path, trace: Option<&Path>, script: &str) -> String {
+fn run(cmd: &str, db: &Path, script: &str) -> String {
     use std::io::Write;
     let mut c = Command::new(cmd);
     c.arg(db);
-    if let Some(t) = trace {
-        c.env("GRAPHITESQL_VM", "1").env("GRAPHITESQL_VM_TRACE", t);
-    }
     let mut child = c
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -67,7 +61,7 @@ fn run(cmd: &str, db: &Path, trace: Option<&Path>, script: &str) -> String {
 }
 
 /// Both shells agree on `script` (run on a database `setup` prepared with
-/// `sqlite3`, when given), and the VM ran every statement of it.
+/// `sqlite3`, when given).
 fn check_on(tag: &str, setup: Option<&str>, script: &str) {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 not available; skipping");
@@ -75,15 +69,13 @@ fn check_on(tag: &str, setup: Option<&str>, script: &str) {
     }
     let a = tmp(&format!("{tag}_a"), "db");
     let b = tmp(&format!("{tag}_b"), "db");
-    let t = tmp(tag, "trace");
     if let Some(setup) = setup {
-        run("sqlite3", &a, None, setup);
+        run("sqlite3", &a, setup);
         std::fs::copy(&a, &b).unwrap();
     }
-    let want = run("sqlite3", &a, None, script);
-    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, Some(&t), script);
-    let trace = std::fs::read_to_string(&t).unwrap_or_default();
-    for p in [&a, &b, &t] {
+    let want = run("sqlite3", &a, script);
+    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, script);
+    for p in [&a, &b] {
         let _ = std::fs::remove_file(p);
     }
     if want != got {
@@ -100,15 +92,6 @@ fn check_on(tag: &str, setup: Option<&str>, script: &str) {
             g.get(i)
         );
     }
-    let fallbacks: Vec<&str> = trace
-        .lines()
-        .filter(|l| !l.contains("PRAGMA function_list") && !l.contains("PRAGMA module_list"))
-        .collect();
-    assert!(
-        fallbacks.is_empty(),
-        "{tag}: statements fell back to the legacy executor:\n{}",
-        fallbacks.join("\n")
-    );
 }
 
 fn check(tag: &str, script: &str) {
@@ -270,8 +253,7 @@ PRAGMA table_info(t);
 }
 
 /// The VM compiles `sql` (on a 2 MiB thread): it may fail with SQLite's
-/// error or the native-stack one, but never hand the statement to the
-/// legacy executor.
+/// error or the native-stack one, but never with `Unsupported`.
 fn vm_takes(setup: &str, sql: String) {
     let setup = setup.to_string();
     std::thread::Builder::new()
@@ -280,7 +262,7 @@ fn vm_takes(setup: &str, sql: String) {
             let mut c = Connection::open_memory().unwrap();
             c.execute_batch(&setup).unwrap();
             if let Err(Error::Unsupported(m)) = c.vm_compile_error(&sql) {
-                panic!("declined ({m}): {}", &sql[..sql.len().min(80)]);
+                panic!("unsupported ({m}): {}", &sql[..sql.len().min(80)]);
             }
         })
         .unwrap()
@@ -414,7 +396,7 @@ impl AggregateFunction for Product {
 /// Run `sql` after checking that the VM compiles it.
 fn on_vm(c: &mut Connection, sql: &str) -> Vec<Vec<Value>> {
     if let Err(Error::Unsupported(m)) = c.vm_compile_error(sql) {
-        panic!("declined ({m}): {sql}");
+        panic!("unsupported ({m}): {sql}");
     }
     if sql.trim_start().to_ascii_uppercase().starts_with("SELECT") {
         c.query(sql).unwrap().rows

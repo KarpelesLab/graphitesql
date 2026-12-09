@@ -128,7 +128,7 @@ pub fn sqlite3_detach(p: &mut Parse, name: &str) -> Result<()> {
 /// or index of database `i_db` references objects of its own database
 /// only (`"%s %T cannot reference objects in database %s"`) and uses no
 /// variables (`"%s cannot use variables"`). A TEMP object may reference
-/// any database. Shared by the VM and the legacy engine.
+/// any database.
 pub struct DbFixer<'a> {
     /// `db->aDb[i].zDbSName`, by database index (main, temp, attached).
     names: &'a [String],

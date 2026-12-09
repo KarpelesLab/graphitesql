@@ -1,12 +1,10 @@
-//! Routing between the legacy executor and the SQLite-port VM (`crate::vm`).
+//! Running statements on the SQLite-port VM (`crate::vm`): preparing
+//! (`sqlite3_prepare`, with the connection's program cache), binding and
+//! stepping the programs of queries and INSERT / UPDATE / DELETE.
 //!
-//! The VM is the default engine: unless it is disabled
-//! (`Connection::set_use_vm(false)`, or `GRAPHITESQL_VM=0` for connections
-//! that made no choice) a statement the VM code generator accepts runs as a
-//! VDBE program; anything it reports as `Unsupported` (or fails to compile)
-//! runs on the legacy executor unchanged. Those fallbacks are what
-//! `GRAPHITESQL_VM_TRACE` reports ([`vm::census`]). `EXPLAIN` always prefers the VM listing when the
-//! statement compiles, VM enabled or not, since that listing is SQLite's.
+//! The VM is the only engine. A code-generator branch that is not ported
+//! yet reports [`Error::Unsupported`](crate::error::Error::Unsupported),
+//! which is the statement's error.
 
 use super::{Backend, Connection, Params};
 use crate::error::Result;
@@ -28,24 +26,22 @@ use alloc::vec::Vec;
 
 use super::QueryResult;
 
-/// A program cache entry by statement (`None`: does not compile).
-type StmtEntry = (Box<Statement>, Option<Rc<Vdbe>>);
+/// A program cache entry by statement.
+type StmtEntry = (Box<Statement>, Rc<Vdbe>);
 
 /// Programs by SQL text, most recently used first.
 type TextList = core::cell::RefCell<Vec<(String, TextKey, Rc<Vdbe>)>>;
 
 /// The connection's prepared VM programs (the `sqlite3_stmt` reuse of
 /// `sqlite3_prepare` + `sqlite3_reset`): statements recently compiled on the
-/// VM, most recent first, with their programs (`None` = does not compile, so
-/// the legacy engine runs it without recompiling every time).
+/// VM, most recent first, with their programs.
 ///
 /// The cache lives in the schema's memo table, so any schema change (a new
 /// catalog read) drops every program, exactly like the schema-cookie check of
 /// `OP_Transaction` forcing `sqlite3Reprepare`; a program that still meets a
 /// stale cookie at run time reports "database schema has changed" before it
-/// has touched anything, and the router then reruns the statement on the
-/// legacy engine (which reloads the schema) — the next execution compiles
-/// against the new schema.
+/// has touched anything, and the statement is then prepared again against
+/// the reloaded schema and rerun (`sqlite3Reprepare`).
 ///
 /// `SELECT` programs that ran are also indexed by their SQL text (with the
 /// parse limits it was parsed under), so re-running the same text skips
@@ -164,7 +160,7 @@ impl VmStmtCache {
         e.insert(0, (String::from(sql), limits, Rc::clone(prog)));
     }
 
-    fn lookup(&self, matches: &impl Fn(&Statement) -> bool) -> Option<Option<Rc<Vdbe>>> {
+    fn lookup(&self, matches: &impl Fn(&Statement) -> bool) -> Option<Rc<Vdbe>> {
         let mut e = self.entries.borrow_mut();
         let i = e.iter().position(|(s, _)| matches(s))?;
         if i != 0 {
@@ -173,10 +169,38 @@ impl VmStmtCache {
         Some(e[0].1.clone())
     }
 
-    fn insert(&self, stmt: Statement, prog: Option<Rc<Vdbe>>) {
+    fn insert(&self, stmt: Statement, prog: Rc<Vdbe>) {
         let mut e = self.entries.borrow_mut();
         e.truncate(Self::CAPACITY - 1);
         e.insert(0, (Box::new(stmt), prog));
+    }
+}
+
+/// The eight-column `EXPLAIN` listing of `prog` (`sqlite3VdbeList`).
+pub(super) fn explain_listing(prog: &Vdbe) -> QueryResult {
+    let rows = prog
+        .list()
+        .into_iter()
+        .map(|r| {
+            alloc::vec![
+                Value::Integer(r.addr),
+                Value::Text(r.opcode.into()),
+                Value::Integer(r.p1),
+                Value::Integer(r.p2),
+                Value::Integer(r.p3),
+                r.p4.map_or(Value::Null, |s| Value::Text(Text::from_bytes(s))),
+                Value::Integer(r.p5),
+                r.comment
+                    .map_or(Value::Null, |s| Value::Text(Text::from_bytes(s))),
+            ]
+        })
+        .collect();
+    QueryResult {
+        columns: ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
+            .iter()
+            .map(|s| String::from(*s))
+            .collect(),
+        rows,
     }
 }
 
@@ -205,37 +229,18 @@ pub(crate) fn mem_to_value(m: &Mem) -> Value {
     }
 }
 
-/// The statement kind named in a fallback census line ([`vm::census`]).
-fn statement_kind(stmt: &Statement) -> &'static str {
-    match stmt {
-        Statement::Select(_) => "SELECT",
-        Statement::Insert(_) => "INSERT",
-        Statement::Update(_) => "UPDATE",
-        Statement::Delete(_) => "DELETE",
-        Statement::CreateTable(_) => "CREATE TABLE",
-        Statement::CreateIndex(_) => "CREATE INDEX",
-        Statement::CreateView(_) => "CREATE VIEW",
-        Statement::CreateVirtualTable(_) => "CREATE VIRTUAL TABLE",
-        Statement::CreateTrigger(_) => "CREATE TRIGGER",
-        Statement::Drop(_) => "DROP",
-        Statement::Alter(_) => "ALTER TABLE",
-        Statement::Begin(_) => "BEGIN",
-        Statement::Commit => "COMMIT",
-        Statement::Rollback => "ROLLBACK",
-        Statement::Savepoint(_) => "SAVEPOINT",
-        Statement::Release(_) => "RELEASE",
-        Statement::RollbackTo(_) => "ROLLBACK TO",
-        Statement::Pragma(_) => "PRAGMA",
-        Statement::Vacuum { .. } => "VACUUM",
-        Statement::Reindex { .. } => "REINDEX",
-        Statement::Analyze(_) => "ANALYZE",
-        Statement::Attach { .. } => "ATTACH",
-        Statement::Detach(_) => "DETACH",
-        Statement::Explain {
-            query_plan: true, ..
-        } => "EXPLAIN QUERY PLAN",
-        Statement::Explain { .. } => "EXPLAIN",
-    }
+/// `SQLITE_MAX_SCHEMA_RETRY`: how many times a statement that keeps meeting
+/// a stale schema is prepared again before `SQLITE_SCHEMA` is reported.
+const SQLITE_MAX_SCHEMA_RETRY: usize = 50;
+
+/// The error of a statement that kept meeting a stale schema.
+fn schema_changed() -> crate::Error {
+    crate::Error::Error(String::from("database schema has changed"))
+}
+
+/// A write through a read-only connection.
+fn readonly() -> crate::Error {
+    crate::Error::Error(String::from("attempt to write a readonly database"))
 }
 
 /// `SQLITE_SCHEMA` from `OP_Transaction`'s cookie check: the program was
@@ -245,36 +250,18 @@ fn is_schema_changed(e: &crate::Error) -> bool {
 }
 
 impl Connection {
-    /// Choose the engine for this connection: `true` runs every statement
-    /// the SQLite-port VM supports as a VDBE program (the default), `false`
-    /// runs everything on the legacy executor. Statements the VM declines
-    /// run on the legacy executor either way. An explicit choice overrides
-    /// the `GRAPHITESQL_VM` environment variable (whose `0` disables the VM
-    /// for connections that made none).
+    /// Formerly chose between the VM and the legacy executor. The VM is
+    /// now the only engine, so this does nothing.
+    #[deprecated(note = "the VM is the only engine; this is a no-op")]
     pub fn set_use_vm(&self, on: bool) {
-        self.use_vm.set(Some(on));
+        let _ = on;
     }
 
-    /// The fallback census ([`vm::census`]): the top-level statement `sql`
-    /// ended (`failed`: with an error). A no-op unless
-    /// `GRAPHITESQL_VM_TRACE` is set; pairs with `vm::census::begin`.
-    pub(super) fn vm_census_end(&self, sql: &str, failed: bool) {
-        if vm::census::enabled() {
-            if !self.use_vm() {
-                vm::census::decline("VM disabled on the connection");
-            }
-            vm::census::end(sql, failed, || match crate::sql::parse_one(sql) {
-                Ok(s) => statement_kind(&s),
-                Err(_) => "unparsed",
-            });
-        }
-    }
-
-    /// Whether statements are routed to the VM: the choice made with
-    /// [`set_use_vm`](Self::set_use_vm), else `true` unless the
-    /// environment has `GRAPHITESQL_VM=0`.
+    /// Formerly whether statements were routed to the VM. The VM is now the
+    /// only engine, so this is always `true`.
+    #[deprecated(note = "the VM is the only engine; always true")]
     pub fn use_vm(&self) -> bool {
-        vm::vm_enabled(self.use_vm.get())
+        true
     }
 
     /// `SQLITE_SCHEMA` of a program compiled against the stale main schema
@@ -309,84 +296,32 @@ impl Connection {
         Some(Rc::new(self.vtab_registry.snapshot()))
     }
 
-    /// Whether the connection state lets statements run on the VM at all.
-    fn vm_possible(&self) -> bool {
-        // The authorizer's calls are made before the statement reaches an
-        // engine (`run_auth_sequence`); its `SQLITE_IGNORE` answers are
-        // replayed while the VM compiles (`vm_auth_replay`). While the legacy
-        // engine has a TEMP / attached database swapped into the `main` slot
-        // the slots do not match the VM's `iDb`s.
-        self.swap_active.get().is_none()
-    }
-
     /// Make the catalog current with the file before compiling (the schema
     /// reload of `sqlite3Reprepare` / `sqlite3Init` after another connection
-    /// changed the schema). Returns `false` when it cannot be reloaded.
-    fn vm_sync_schema(&self) -> bool {
+    /// changed the schema).
+    fn vm_sync_schema(&self) -> Result<()> {
         if self.shared_cache.is_none() {
             // The page-1 schema-cookie check of `schema_reload` (also run at
             // every statement start); replacing the catalog drops its
             // program cache.
-            return self.check_schema_cookie().is_ok();
+            return self.check_schema_cookie();
         }
         let source = self.backend.source();
-        if self.schema.is_current(source) {
-            return true;
+        if !self.schema.is_current(source) {
+            self.schema.supersede(crate::schema::Schema::read(source)?);
         }
-        match crate::schema::Schema::read(source) {
-            Ok(s) => {
-                self.schema.supersede(s);
-                true
-            }
-            Err(_) => false,
-        }
+        Ok(())
     }
 
-    /// Compile `stmt` with the VM code generator, if every part is ported.
-    fn vm_prepare(&self, stmt: &Statement) -> Option<Vdbe> {
-        self.vm_compile(stmt).and_then(Result::ok)
-    }
-
-    /// Compile `stmt` with the VM code generator (error routing): `None` when
-    /// the VM cannot take it — a precondition below or an
-    /// [`Error::Unsupported`](crate::error::Error::Unsupported) from the code
-    /// generator (an unported branch) — so the legacy executor runs it;
-    /// `Some(Err(e))` for a real SQL error the code generator raised (`no such
-    /// collation sequence`, …), which is SQLite's answer for the statement and
-    /// is returned as is rather than retried on legacy.
-    pub(super) fn vm_compile(&self, stmt: &Statement) -> Option<Result<Vdbe>> {
-        match self.vm_compile_unrouted(stmt)? {
-            Ok(prog) => Some(Ok(prog)),
-            Err(e) => self.vm_route_error(e),
-        }
-    }
-
-    /// [`vm_compile`](Self::vm_compile) without its error routing: every
-    /// error the code generator raised but `Unsupported` (VM-auth: the
-    /// authorizer calls of a statement that fails to compile are the
-    /// VM's).
-    pub(super) fn vm_compile_unrouted(&self, stmt: &Statement) -> Option<Result<Vdbe>> {
-        use vm::census::decline;
-        if !self.vm_possible() {
-            decline("router: authorizer IGNORE answer, or a swapped TEMP/attached database");
-            return None;
-        }
+    /// Compile `stmt` with the VM code generator (`sqlite3_prepare`).
+    pub(super) fn vm_compile(&self, stmt: &Statement) -> Result<Vdbe> {
         // The program's `OP_Transaction` cookie must be the cookie of the
         // catalog it is compiled from.
-        if !self.vm_sync_schema() {
-            decline("router: schema reload failed");
-            return None;
-        }
+        self.vm_sync_schema()?;
         let cookie = self.backend.source().header().schema_cookie;
-        let Ok(schema) = vm::schema::VmSchema::of(&self.schema, cookie) else {
-            decline("router: VmSchema::of failed");
-            return None;
-        };
+        let schema = vm::schema::VmSchema::of(&self.schema, cookie)?;
         let schema = self.vm_with_stats(schema);
-        let Some(a_db) = self.vm_a_db() else {
-            decline("router: vm_a_db() (TEMP/attached database not modelled)");
-            return None;
-        };
+        let a_db = self.vm_a_db()?;
         let ctx = vm::codegen::PrepareCtx {
             ignore_checks: self.ignore_check_constraints,
             db_flags: self.vm_db_flags(),
@@ -407,100 +342,37 @@ impl Connection {
             app_aggs: self.aggregates.keys().cloned().collect(),
             ..Default::default()
         };
-        match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
-            Ok(prog) => {
-                if self.vm_stale_reset(&prog) {
-                    return self.vm_compile_unrouted(stmt);
-                }
-                vm::census::compiled();
-                Some(Ok(prog))
-            }
-            Err(crate::error::Error::Unsupported(m)) => {
-                decline(m);
-                None
-            }
-            Err(e) => Some(Err(e)),
+        let prog = vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx)?;
+        if self.vm_stale_reset(&prog) {
+            return self.vm_compile(stmt);
         }
+        Ok(prog)
     }
 
-    /// The routing of a compile error `e` (see [`vm_compile`](Self::vm_compile)).
-    fn vm_route_error(&self, e: crate::error::Error) -> Option<Result<Vdbe>> {
-        let declined = |m: &str| {
-            if vm::census::enabled() {
-                vm::census::decline(&alloc::format!("router: VM error retried on legacy: {m}"));
-            }
-            None
-        };
-        match e {
-            // Name-resolution errors whose source offset the VM does not
-            // know (`ErrOffset::Unknown`: a `*` expansion, a reference the
-            // AST built without a span): the legacy engine locates them and
-            // reports the same error for the statement. One the VM located
-            // comes back as `ErrorAt` and is reported as is (the caller's
-            // `locate_error` steps back over a `tbl.` qualifier).
-            crate::error::Error::Error(m)
-                if m.starts_with("no such column: ")
-                    || m.starts_with("ambiguous column name: ")
-                    || m.starts_with("wrong number of arguments to function ") =>
-            {
-                declined(m.split(':').next().unwrap_or("wrong number of arguments"))
-            }
-            e => Some(Err(e)),
-        }
-    }
-
-    /// The prepared program of `stmt` (`sqlite3_prepare` once, then reused),
-    /// with [`vm_compile`](Self::vm_compile)'s routing: `None` when it does
-    /// not compile on the VM (remembered, so the legacy engine runs it
-    /// without recompiling), `Some(Err)` for a real SQL error (never cached:
-    /// the next execution reports it again, like a failed
-    /// `sqlite3_prepare`). `matches` tells whether a cached statement is
-    /// `stmt`; `make` builds the owned statement on a miss. See
-    /// [`VmStmtCache`].
+    /// The prepared program of `stmt` (`sqlite3_prepare` once, then
+    /// reused). A compile error is never cached: the next execution reports
+    /// it again, like a failed `sqlite3_prepare`. `matches` tells whether a
+    /// cached statement is `stmt`; `make` builds the owned statement on a
+    /// miss. See [`VmStmtCache`].
     fn vm_prepare_cached(
         &self,
         matches: impl Fn(&Statement) -> bool,
         make: impl FnOnce() -> Statement,
-    ) -> Option<Result<Rc<Vdbe>>> {
-        if !self.vm_possible() {
-            vm::census::decline(
-                "router: authorizer IGNORE answer, or a swapped TEMP/attached database",
-            );
-            return None;
-        }
-        if !self.vm_sync_schema() {
-            vm::census::decline("router: schema reload failed");
-            return None;
-        }
+    ) -> Result<Rc<Vdbe>> {
+        self.vm_sync_schema()?;
         // A program compiled with `SQLITE_IGNORE` answers replayed is
         // compiled afresh; so is one compiled against a stale schema.
         if self.auth_ignored.get() || self.vm_stale_main.get() {
-            return self.vm_compile(&make()).map(|r| r.map(Rc::new));
+            return self.vm_compile(&make()).map(Rc::new);
         }
-        let Some(cache) = self.vm_stmt_cache() else {
-            vm::census::decline("router: no statement cache for the catalog");
-            return None;
-        };
+        let cache = self.vm_stmt_cache();
         if let Some(hit) = cache.lookup(&matches) {
-            if hit.is_none() && vm::census::enabled() {
-                // Known not to compile: compile again for the census reason.
-                let _ = self.vm_compile(&make());
-            }
-            return hit.map(Ok);
+            return Ok(hit);
         }
         let stmt = make();
-        match self.vm_compile(&stmt) {
-            None => {
-                cache.insert(stmt, None);
-                None
-            }
-            Some(Ok(prog)) => {
-                let prog = Rc::new(prog);
-                cache.insert(stmt, Some(Rc::clone(&prog)));
-                Some(Ok(prog))
-            }
-            Some(Err(e)) => Some(Err(e)),
-        }
+        let prog = Rc::new(self.vm_compile(&stmt)?);
+        cache.insert(stmt, Rc::clone(&prog));
+        Ok(prog)
     }
 
     /// The program cache of the current catalog. Keyed by the header's
@@ -508,7 +380,7 @@ impl Connection {
     /// the pager's header can catch up with the file (at the next write lock)
     /// after the catalog was already reloaded from page 1, and programs
     /// compiled against the older header cookie must then be prepared again.
-    fn vm_stmt_cache(&self) -> Option<Rc<VmStmtCache>> {
+    fn vm_stmt_cache(&self) -> Rc<VmStmtCache> {
         let key: CacheKey = (
             self.backend.source().header().schema_cookie,
             // SQLITE_IgnoreChecks changes the programs (DML package 2).
@@ -528,11 +400,11 @@ impl Connection {
         let caches = self.schema.memo_slot(VmStmtCaches::default);
         let mut v = caches.0.borrow_mut();
         if let Some((_, c)) = v.iter().find(|(k, _)| cache_key_eq(k, &key)) {
-            return Some(Rc::clone(c));
+            return Rc::clone(c);
         }
         let c = Rc::new(VmStmtCache::default());
         v.push((key, Rc::clone(&c)));
-        Some(c)
+        c
     }
 
     /// [`AuxKey`] of the connection's TEMP and attached databases.
@@ -609,7 +481,7 @@ impl Connection {
         if self.schema.table("sqlite_stat1").is_none() {
             return Vec::new();
         }
-        let Ok(meta) = self.table_meta("sqlite_stat1", None) else {
+        let Ok(meta) = self.table_meta("sqlite_stat1") else {
             return Vec::new();
         };
         let Ok(rows) = self.scan_table(&meta) else {
@@ -657,13 +529,10 @@ impl Connection {
         f
     }
 
-    /// Whether `sql` compiles on the VM (so with the VM enabled it runs there
-    /// rather than on the legacy executor). Testing aid for the parity suites.
+    /// Whether `sql` compiles on the VM. Testing aid for the parity suites.
     #[doc(hidden)]
     pub fn vm_compiles(&self, sql: &str) -> bool {
-        crate::sql::parse_one(sql).is_ok_and(|s| {
-            self.vm_prepare(&s).is_some() || self.vm_prepare_ddl(&s, sql, false).is_some()
-        })
+        self.vm_compile_error(sql).is_ok()
     }
 
     /// What the VM code generator says about `sql`: `Ok(())` when it
@@ -673,7 +542,7 @@ impl Connection {
     pub fn vm_compile_error(&self, sql: &str) -> Result<()> {
         let stmt = crate::sql::parse_one(sql)?;
         if super::vm_route_ddl::is_ddl_kind(&stmt) {
-            return self.vm_compile_ddl_raw(&stmt, sql, false).map(|_| ());
+            return self.vm_compile_ddl(&stmt, sql, false).map(|_| ());
         }
         let cookie = self.backend.source().header().schema_cookie;
         let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie)?);
@@ -697,56 +566,26 @@ impl Connection {
         vm::codegen::sqlite3_prepare_ctx(&stmt, schema, ctx).map(|_| ())
     }
 
-    /// planner package: whether `EXPLAIN QUERY PLAN sql` comes from the VM.
+    /// planner package: whether `EXPLAIN QUERY PLAN sql` compiles on the VM.
     /// Testing aid for the parity suites.
     #[doc(hidden)]
     pub fn vm_eqp_compiles(&self, sql: &str) -> bool {
-        crate::sql::parse_one(sql).is_ok_and(|s| {
-            self.vm_explain_query_plan(&s, sql)
-                .is_some_and(|r| r.is_ok())
-        })
+        crate::sql::parse_one(sql).is_ok_and(|s| self.vm_explain_query_plan(&s, sql).is_ok())
     }
 
-    /// planner package: the VM's `EXPLAIN QUERY PLAN` of `stmt`, when it
-    /// compiles there and its plan lines are all ported.
-    ///
-    /// `Some(Err)`: the statement does not compile (SQLite's `EXPLAIN` of it
-    /// fails with the compile error).
-    pub(super) fn vm_explain_query_plan(
-        &self,
-        stmt: &Statement,
-        sql: &str,
-    ) -> Option<Result<QueryResult>> {
-        // DDL (compiled with its context): a program without OP_Explain
-        // has no plan lines.
-        // (CREATE TABLE … AS SELECT plans its SELECT.)
-        if let Statement::CreateTable(ct) = stmt
-            && ct.as_select.is_some()
-        {
+    /// planner package: the VM's `EXPLAIN QUERY PLAN` of `stmt`. An error
+    /// is the statement's compile error (SQLite's `EXPLAIN` of it fails with
+    /// it).
+    pub(super) fn vm_explain_query_plan(&self, stmt: &Statement, sql: &str) -> Result<QueryResult> {
+        // DDL (compiled with its context): the plan lines are the
+        // OP_Explain of its program (CREATE TABLE … AS SELECT plans its
+        // SELECT; most DDL has none).
+        if super::vm_route_ddl::is_ddl_kind(stmt) {
             return self.vm_eqp_ddl(stmt, sql);
         }
-        if super::vm_route_ddl::is_ddl_kind(stmt) {
-            let prog = self.vm_prepare_ddl(stmt, sql, true)?;
-            if prog
-                .a_op
-                .iter()
-                .any(|op| op.opcode == vm::opcodes::OP_Explain)
-            {
-                return None;
-            }
-            return Some(Ok(QueryResult {
-                columns: ["id", "parent", "notused", "detail"]
-                    .iter()
-                    .map(|s| String::from(*s))
-                    .collect(),
-                rows: Vec::new(),
-            }));
-        }
-        if let Err(e) = self.vm_explain_compile(stmt)? {
-            return Some(Err(e));
-        }
+        self.vm_explain_compile(stmt)?;
         let cookie = self.backend.source().header().schema_cookie;
-        let mut schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
+        let mut schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie)?);
         let mut a_db = self.vm_a_db()?;
         // The virtual tables of the connection's registered modules.
         if let Some(mods) = self.vm_app_modules() {
@@ -756,9 +595,8 @@ impl Connection {
             }
         }
         let plan =
-            vm::planner::explain::sqlite3_prepare_eqp_db(stmt, schema, a_db, self.vm_like_case())
-                .ok()?;
-        Some(Ok(QueryResult {
+            vm::planner::explain::sqlite3_prepare_eqp_db(stmt, schema, a_db, self.vm_like_case())?;
+        Ok(QueryResult {
             columns: ["id", "parent", "notused", "detail"]
                 .iter()
                 .map(|s| String::from(*s))
@@ -774,66 +612,23 @@ impl Connection {
                     ]
                 })
                 .collect(),
-        }))
+        })
     }
 
-    /// [`vm_compile`](Self::vm_compile) for an `EXPLAIN`: the legacy
-    /// listing does not resolve names, so a "no such table" of a name the
-    /// legacy catalogue does not know either is the statement's error.
-    fn vm_explain_compile(&self, stmt: &Statement) -> Option<Result<Vdbe>> {
+    /// [`vm_compile`](Self::vm_compile) for an `EXPLAIN` (`pParse->explain`).
+    fn vm_explain_compile(&self, stmt: &Statement) -> Result<Vdbe> {
         let saved = self.misc.explain.replace(1);
-        let r = self.vm_compile_unrouted(stmt);
+        let r = self.vm_compile(stmt);
         self.misc.explain.set(saved);
-        match r? {
-            Ok(prog) => Some(Ok(prog)),
-            Err(e) => {
-                if let crate::error::Error::Error(m) = &e
-                    && let Some(name) = m.strip_prefix("no such table: ")
-                    && !name.contains('.')
-                    && self.table_meta(name, None).is_err()
-                {
-                    return Some(Err(e));
-                }
-                self.vm_route_error(e)
-            }
-        }
+        r
     }
 
-    /// The VM's `EXPLAIN` listing of `stmt`, when it compiles; `Some(Err)`
-    /// when it fails to (SQLite's `EXPLAIN` then fails with that error).
-    pub(super) fn vm_explain(&self, stmt: &Statement) -> Option<Result<QueryResult>> {
-        // (DDL is compiled with its context by `vm_explain_ddl`.)
-        if super::vm_route_ddl::is_ddl_kind(stmt) {
-            return None;
-        }
-        let prog = match self.vm_explain_compile(stmt)? {
-            Ok(prog) => prog,
-            Err(e) => return Some(Err(e)),
-        };
-        let rows = prog
-            .list()
-            .into_iter()
-            .map(|r| {
-                alloc::vec![
-                    Value::Integer(r.addr),
-                    Value::Text(r.opcode.into()),
-                    Value::Integer(r.p1),
-                    Value::Integer(r.p2),
-                    Value::Integer(r.p3),
-                    r.p4.map_or(Value::Null, |s| Value::Text(Text::from_bytes(s))),
-                    Value::Integer(r.p5),
-                    r.comment
-                        .map_or(Value::Null, |s| Value::Text(Text::from_bytes(s))),
-                ]
-            })
-            .collect();
-        Some(Ok(QueryResult {
-            columns: ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
-                .iter()
-                .map(|s| String::from(*s))
-                .collect(),
-            rows,
-        }))
+    /// The VM's `EXPLAIN` listing of `stmt` (not DDL: see `vm_explain_ddl`);
+    /// an error is the statement's compile error (SQLite's `EXPLAIN` then
+    /// fails with it).
+    pub(super) fn vm_explain(&self, stmt: &Statement) -> Result<QueryResult> {
+        let prog = self.vm_explain_compile(stmt)?;
+        Ok(explain_listing(&prog))
     }
 
     /// [`vm_bind`](Self::vm_bind) without copying when no name lookup is
@@ -866,34 +661,27 @@ impl Connection {
             .collect()
     }
 
-    /// Run a SELECT on the VM, if enabled and compilable.
-    pub(super) fn vm_query(
-        &self,
-        sql: &str,
-        sel: &Select,
-        params: &Params,
-    ) -> Option<Result<QueryResult>> {
-        if !self.use_vm() {
-            vm::census::decline("VM disabled on the connection");
-            return None;
+    /// Run a SELECT on the VM. A program that meets a stale schema cookie
+    /// before doing anything (`SQLITE_SCHEMA`) is prepared again against the
+    /// reloaded schema and rerun, up to [`SQLITE_MAX_SCHEMA_RETRY`] times
+    /// (`sqlite3Reprepare`).
+    pub(super) fn vm_query(&self, sql: &str, sel: &Select, params: &Params) -> Result<QueryResult> {
+        for _ in 0..=SQLITE_MAX_SCHEMA_RETRY {
+            let prog = self.vm_prepare_cached(
+                |s| matches!(s, Statement::Select(c) if c == sel),
+                || Statement::Select(sel.clone()),
+            )?;
+            let cache = self.vm_stmt_cache();
+            let Some(r) = self.vm_run_select(&prog, params, Some(&cache)) else {
+                continue;
+            };
+            if r.is_ok() && sql.len() <= VmStmtCache::MAX_TEXT && !self.auth_ignored.get() {
+                self.vm_stmt_cache()
+                    .insert_text(sql, self.vm_text_key(), &prog);
+            }
+            return r;
         }
-        let prog = match self.vm_prepare_cached(
-            |s| matches!(s, Statement::Select(c) if c == sel),
-            || Statement::Select(sel.clone()),
-        )? {
-            Ok(prog) => prog,
-            Err(e) => return Some(Err(e)),
-        };
-        let cache = self.vm_stmt_cache();
-        let r = self.vm_run_select(&prog, params, cache.as_deref())?;
-        if r.is_ok()
-            && sql.len() <= VmStmtCache::MAX_TEXT
-            && !self.auth_ignored.get()
-            && let Some(cache) = self.vm_stmt_cache()
-        {
-            cache.insert_text(sql, self.vm_text_key(), &prog);
-        }
-        Some(r)
+        Err(schema_changed())
     }
 
     /// The fast path of [`query`](Self::query) for a `SELECT` text whose VM
@@ -904,14 +692,10 @@ impl Connection {
     pub(super) fn vm_query_fast(&self, sql: &str, params: &Params) -> Option<Result<QueryResult>> {
         // Every `query` prepares its statement, which consults the
         // authorizer: with one, the general path runs.
-        if !self.use_vm()
-            || self.shared_cache.is_some()
-            || !self.vm_possible()
-            || self.authorizer.borrow().is_some()
-        {
+        if self.shared_cache.is_some() || self.authorizer.borrow().is_some() {
             return None;
         }
-        let cache = self.vm_stmt_cache()?;
+        let cache = self.vm_stmt_cache();
         let prog = cache.lookup_text(sql, self.vm_text_key())?;
         let took_transient = if !self.in_tx
             && self.open_savepoints == 0
@@ -935,7 +719,7 @@ impl Connection {
             return Some(Err(e));
         }
         // A foreign schema change since the program was cached: start over.
-        if !self.vm_sync_schema() || !self.vm_stmt_cache().is_some_and(|c| Rc::ptr_eq(&c, &cache)) {
+        if self.vm_sync_schema().is_err() || !Rc::ptr_eq(&self.vm_stmt_cache(), &cache) {
             release();
             return None;
         }
@@ -950,6 +734,46 @@ impl Connection {
         (self.parse_limits(), self.limit_value(crate::limits::CTES))
     }
 
+    /// The value of `expr` (a column DEFAULT or a generated column's
+    /// expression) over the row whose columns `names` hold `values`,
+    /// computed by the VM: `SELECT expr FROM (SELECT ?1 AS name1, …)`.
+    pub(super) fn vm_eval_row_expr(
+        &self,
+        expr: &crate::sql::ast::Expr,
+        names: &[&str],
+        values: &[Value],
+    ) -> Result<Value> {
+        let mut sql = alloc::format!("SELECT {}", crate::sql::print::expr(expr));
+        if !names.is_empty() {
+            let cols: Vec<String> = names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| alloc::format!("?{} AS {}", i + 1, crate::sql::print::ident(n)))
+                .collect();
+            sql.push_str(&alloc::format!(" FROM (SELECT {})", cols.join(", ")));
+        }
+        let Statement::Select(sel) = crate::sql::parse_one(&sql)? else {
+            return Err(crate::error::Error::Error(String::from("not a query")));
+        };
+        let prog = self.vm_compile(&Statement::Select(sel))?;
+        let params = Params {
+            positional: values.to_vec(),
+            named: Vec::new(),
+        };
+        let r = self
+            .vm_run_select(&prog, &params, None)
+            .unwrap_or_else(|| {
+                Err(crate::error::Error::Error(String::from(
+                    "database schema has changed",
+                )))
+            })?;
+        Ok(r.rows
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next())
+            .unwrap_or(Value::Null))
+    }
+
     /// Run a prepared `SELECT` program to completion. `None` on
     /// `SQLITE_SCHEMA` (nothing ran; the catalog has been reloaded).
     fn vm_run_select(
@@ -958,7 +782,6 @@ impl Connection {
         params: &Params,
         cache: Option<&VmStmtCache>,
     ) -> Option<Result<QueryResult>> {
-        vm::census::compiled();
         let mut bound = Vec::new();
         let vars = Self::vm_bind_ref(prog, params, &mut bound);
         let pager = match &self.backend {
@@ -994,10 +817,8 @@ impl Connection {
             && is_schema_changed(e)
         {
             // `SQLITE_SCHEMA` before the program did anything: reload the
-            // catalog and let the legacy engine run this execution; the next
-            // one recompiles against the new schema.
-            self.vm_sync_schema();
-            vm::census::decline("SQLITE_SCHEMA at run time: rerun on legacy");
+            // catalog; the caller prepares the statement again.
+            let _ = self.vm_sync_schema();
             return None;
         }
         Some(r.map(|()| QueryResult {
@@ -1006,34 +827,16 @@ impl Connection {
         }))
     }
 
-    /// Whether an INSERT / UPDATE / DELETE whose table is in a TEMP or
-    /// attached database is first tried on the VM in place (schema-shapes
-    /// area). The VM declining it falls back to the swapped legacy path.
-    pub(super) fn vm_dml_in_place(&self, stmt: &Statement) -> bool {
-        self.use_vm()
-            && self.vm_possible()
-            && matches!(self.backend, Backend::Write(_))
-            && self.session.borrow().is_none()
-            && match stmt {
-                Statement::Insert(_) => true,
-                Statement::Update(u) => u.returning.is_empty(),
-                Statement::Delete(d) => d.returning.is_empty(),
-                _ => false,
-            }
-    }
-
-    /// Run an INSERT / UPDATE / DELETE on the VM, if enabled and compilable.
-    /// Returns the number of changed rows.
+    /// Run an INSERT / UPDATE / DELETE on the VM. Returns the number of
+    /// changed rows. A program that meets a stale schema cookie before doing
+    /// anything (`SQLITE_SCHEMA`) is prepared again and rerun
+    /// (`sqlite3Reprepare`).
     pub(super) fn vm_dml(
         &mut self,
         stmt: &Statement,
         sql: Option<&str>,
         params: &Params,
-    ) -> Option<Result<usize>> {
-        if !self.use_vm() {
-            vm::census::decline("VM disabled on the connection");
-            return None;
-        }
+    ) -> Result<usize> {
         // UPDATE OR <conflict>: OR FAIL / OR ROLLBACK are honoured through
         // the halting OP_Halt's P2 below (update/delete package); RETURNING
         // rows are collected from the program's OP_ResultRow below.
@@ -1041,40 +844,41 @@ impl Connection {
             stmt,
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
         ) {
-            return None;
+            return Err(crate::error::Error::Unsupported("vm: not a DML statement"));
         }
         if !matches!(self.backend, Backend::Write(_)) {
-            vm::census::decline("router: DML on a read-only backend");
-            return None;
+            return Err(readonly());
         }
-        let prog = match self.vm_prepare_cached(|s| s == stmt, || stmt.clone())? {
-            Ok(prog) => prog,
-            Err(e) => return Some(Err(e)),
-        };
-        let cache = self.vm_stmt_cache();
-        let r = self.vm_dml_run(&prog, params, cache)?;
-        // A top-level DML statement on `main` that ran on the VM: let the
-        // next execution of the same text skip parsing (`vm_dml_fast`).
-        if r.is_ok()
-            && let Some(sql) = sql
-            && sql.len() <= VmStmtCache::MAX_TEXT
-            && self.exec_depth.get() == 1
-            && !self.vm_unswapped.get()
-            && self.swap_active.get().is_none()
-            && self.write_target.get() == super::DbRef::Main
-            && !self.auth_ignored.get()
-            && !self.has_authorizer()
-            && match stmt {
-                Statement::Insert(s) => s.returning.is_empty(),
-                Statement::Update(s) => s.returning.is_empty(),
-                Statement::Delete(s) => s.returning.is_empty(),
-                _ => false,
+        for _ in 0..=SQLITE_MAX_SCHEMA_RETRY {
+            let prog = self.vm_prepare_cached(|s| s == stmt, || stmt.clone())?;
+            let cache = self.vm_stmt_cache();
+            let Some(r) = self.vm_dml_run(&prog, params, Some(cache)) else {
+                self.reopen_stmt_savepoint()?;
+                continue;
+            };
+            // A top-level DML statement on `main`: let the next execution of
+            // the same text skip parsing (`vm_dml_fast`).
+            if r.is_ok()
+                && let Some(sql) = sql
+                && sql.len() <= VmStmtCache::MAX_TEXT
+                && self.exec_depth.get() == 1
+                && self.swap_active.get().is_none()
+                && self.write_target.get() == super::DbRef::Main
+                && !self.auth_ignored.get()
+                && !self.has_authorizer()
+                && match stmt {
+                    Statement::Insert(s) => s.returning.is_empty(),
+                    Statement::Update(s) => s.returning.is_empty(),
+                    Statement::Delete(s) => s.returning.is_empty(),
+                    _ => false,
+                }
+            {
+                self.vm_stmt_cache()
+                    .insert_dml_text(sql, self.vm_text_key(), &prog);
             }
-            && let Some(cache) = self.vm_stmt_cache()
-        {
-            cache.insert_dml_text(sql, self.vm_text_key(), &prog);
+            return r;
         }
-        Some(r)
+        Err(schema_changed())
     }
 
     /// The fast path of [`execute_params`](Self::execute_params) for an
@@ -1088,20 +892,17 @@ impl Connection {
     /// `None` means "use the general path" (nothing has run).
     pub(super) fn vm_dml_fast(&mut self, sql: &str, params: &Params) -> Option<Result<usize>> {
         if self.exec_depth.get() != 1
-            || !self.use_vm()
             || self.shared_cache.is_some()
-            || !self.vm_possible()
             || self.has_authorizer()
             || self.auth_prepared.borrow().is_some()
             || self.defensive.get()
             || self.query_only
-            || self.vm_unswapped.get()
             || self.session.borrow().is_some()
             || !matches!(self.backend, Backend::Write(_))
         {
             return None;
         }
-        let cache = self.vm_stmt_cache()?;
+        let cache = self.vm_stmt_cache();
         let prog = cache.lookup_dml_text(sql, self.vm_text_key())?;
         // `run_authorizer` without an authorizer.
         self.auth_noop.set(false);
@@ -1135,22 +936,23 @@ impl Connection {
         }
         self.stmt_keep_partial.set(false);
         self.stmt_rollback_tx.set(false);
-        let r = self.run_dml_atomic_with(
-            |c| c.vm_dml_run(&prog, params, Some(cache)),
-            |c| {
-                // `SQLITE_SCHEMA` before the program did anything: the
-                // legacy engine runs this execution, as on the general path.
+        let r = self.run_dml_atomic_with(|c| match c.vm_dml_run(&prog, params, Some(cache)) {
+            Some(r) => r,
+            // `SQLITE_SCHEMA` before the program did anything: prepare the
+            // statement again, as on the general path.
+            None => {
+                c.reopen_stmt_savepoint()?;
                 let stmt = c.parse_cached(sql)?;
-                c.run_dml_legacy(&stmt, params)
-            },
-        );
+                c.vm_dml(&stmt, Some(sql), params)
+            }
+        });
         self.write_target.set(prev_write);
         Some(r)
     }
 
     /// Run a prepared INSERT / UPDATE / DELETE program (the part of
-    /// [`vm_dml`](Self::vm_dml) after the program is known). `None` when the
-    /// legacy engine must run the statement instead (nothing ran).
+    /// [`vm_dml`](Self::vm_dml) after the program is known). `None` on
+    /// `SQLITE_SCHEMA` (nothing ran; the catalog has been reloaded).
     fn vm_dml_run(
         &mut self,
         prog: &Rc<Vdbe>,
@@ -1163,7 +965,6 @@ impl Connection {
         if !prog.uses_stmt_journal {
             self.skip_stmt_savepoint();
         }
-        vm::census::compiled();
         let stmt_journal = prog.uses_stmt_journal;
         if matches!(self.backend, Backend::Write(_))
             && let Err(e) = self.vm_vtab_stmt_begin(stmt_journal)
@@ -1199,9 +1000,10 @@ impl Connection {
             misc: Some(&self.misc),
             ddl_calls: None,
             aggregates: Some(&self.aggregates),
+            data_version: None,
         };
         if !matches!(self.backend, Backend::Write(_)) {
-            return None;
+            return Some(Err(readonly()));
         }
         let mut exec = match &cache {
             Some(c) => c.exec(&prog),
@@ -1289,30 +1091,31 @@ impl Connection {
             && is_schema_changed(e)
         {
             // `SQLITE_SCHEMA` before the program did anything: reload the
-            // catalog and let the legacy engine run this execution; the next
-            // one recompiles against the new schema.
-            self.vm_sync_schema();
-            vm::census::decline("SQLITE_SCHEMA at run time: rerun on legacy");
+            // catalog; the caller prepares the statement again.
+            let _ = self.vm_sync_schema();
             return None;
         }
         // RETURNING rows are only kept when the statement succeeded.
         if r.is_ok() && !ret_rows.is_empty() {
             self.returning_rows.borrow_mut().extend(ret_rows);
         }
+        if r.is_ok() && !prog.a_col_name.is_empty() {
+            *self.returning_cols.borrow_mut() = prog.a_col_name.clone();
+        }
         Some(r)
     }
 
     /// Deliver the VM's pre-update hook calls to the session recorder
-    /// (`sessionPreupdateHook`): the old and new rows are decoded as the
-    /// legacy engine decodes a stored row (defaults for columns added
-    /// later, the INTEGER PRIMARY KEY from the rowid, generated columns),
+    /// (`sessionPreupdateHook`): the old and new rows are decoded in full
+    /// (defaults for columns added later, the INTEGER PRIMARY KEY from the
+    /// rowid, generated columns),
     /// and a call made from a trigger or foreign-key action program
     /// (`sqlite3_preupdate_depth() > 0`) is an indirect change.
     pub(super) fn vm_session_record(&self, calls: Vec<vm::vdbe::exec_hook::PreUpdate>) {
         use crate::session::ChangeOp;
         let encoding = self.backend.source().header().text_encoding;
         for c in calls {
-            let Ok(meta) = self.table_meta(&c.tab.name, None) else {
+            let Ok(meta) = self.table_meta(&c.tab.name) else {
                 continue;
             };
             let decode = |key: i64, rec: &Option<Vec<u8>>| {
@@ -1406,7 +1209,7 @@ impl Connection {
         params: &Params,
         prev: Option<&VmStream>,
     ) -> Option<Result<VmStream>> {
-        if !self.use_vm() || self.shared_cache.is_some() || !self.vm_possible() {
+        if self.shared_cache.is_some() {
             return None;
         }
         // A reset statement reruns its program unless the schema changed
@@ -1427,7 +1230,7 @@ impl Connection {
             if self.has_authorizer() {
                 let stmt = Statement::Select(sel.clone());
                 self.auth_noop.set(false);
-                match self.vm_authorize(&stmt, sql)? {
+                match self.vm_authorize(&stmt, sql) {
                     Ok(()) => *self.auth_prepared.borrow_mut() = Some(String::from(sql)),
                     Err(e) => return Some(Err(e)),
                 }
@@ -1457,11 +1260,7 @@ impl Connection {
             self.vm_stream_end(&mut stream);
             return Some(Err(e));
         }
-        let cache = if self.vm_sync_schema() {
-            self.vm_stmt_cache()
-        } else {
-            None
-        };
+        let cache = self.vm_sync_schema().ok().map(|()| self.vm_stmt_cache());
         let reuse = prev.filter(|p| match (&p.cache, &cache) {
             (Some(a), Some(b)) => Rc::ptr_eq(a, b),
             _ => false,
@@ -1474,7 +1273,7 @@ impl Connection {
                     |s| matches!(s, Statement::Select(c) if *c == sel),
                     || Statement::Select(sel.clone()),
                 )
-                .and_then(Result::ok),
+                .ok(),
             (None, None) => {
                 // Prepared against an older schema: start over.
                 self.vm_stream_end(&mut stream);
@@ -1613,6 +1412,9 @@ pub(super) struct DmlFuncHost<'a> {
     /// The aggregate functions registered on the connection.
     pub(super) aggregates:
         Option<&'a alloc::collections::BTreeMap<String, super::AggregateFactory>>,
+    /// `PRAGMA data_version` of the main database, when the program may
+    /// read it.
+    pub(super) data_version: Option<i64>,
 }
 
 /// A statement a running schema-changing program prepares against the
@@ -1664,7 +1466,7 @@ impl DdlHostCalls {
 fn check_type_func(calls: &DdlHostCalls, args: &[Value]) -> Result<Value> {
     let text = |i: usize| match args.get(i) {
         None | Some(Value::Null) => None,
-        Some(v) => Some(super::eval::to_text(v)),
+        Some(v) => Some(crate::func::ops::to_text(v)),
     };
     let (Some(z_db), Some(z_tab), Some(z_col), Some(z_type)) = (text(0), text(1), text(2), text(3))
     else {
@@ -1678,7 +1480,7 @@ fn check_type_func(calls: &DdlHostCalls, args: &[Value]) -> Result<Value> {
         w(&z_tab)
     )))?;
     Ok(match rows.first().and_then(|r| r.first()) {
-        Some(v) if !super::eval::to_text(v).eq_ignore_ascii_case(&z_type) => Value::Integer(1),
+        Some(v) if !crate::func::ops::to_text(v).eq_ignore_ascii_case(&z_type) => Value::Integer(1),
         _ => Value::Null,
     })
 }
@@ -1697,7 +1499,14 @@ pub(super) struct ConnUdfCalls<'a> {
     pub(super) result: core::cell::RefCell<Option<Result<Value>>>,
 }
 
-impl super::eval::Subqueries for DmlFuncHost<'_> {
+impl crate::vm::vdbe::host::FuncHost for DmlFuncHost<'_> {
+    fn data_version(&self, i_db: i32) -> Option<i64> {
+        if i_db == 0 {
+            self.data_version
+        } else {
+            Some(1)
+        }
+    }
     fn vtab_live_stmts(&self) -> Option<Vec<crate::vtab::vm_stmt::LiveStmt>> {
         Some(self.misc?.stmts.borrow().clone())
     }
@@ -1707,35 +1516,6 @@ impl super::eval::Subqueries for DmlFuncHost<'_> {
     fn vm_pointer_param(&self, var: i32) -> bool {
         self.misc
             .is_some_and(|m| m.carray(i64::from(var)).is_some())
-    }
-    fn scalar(&self, _: &Select, _: &super::eval::EvalCtx) -> Result<Value> {
-        Err(crate::error::Error::Unsupported(
-            "vm: subquery in a function",
-        ))
-    }
-    fn column(&self, _: &Select, _: &super::eval::EvalCtx) -> Result<Vec<Value>> {
-        Err(crate::error::Error::Unsupported(
-            "vm: subquery in a function",
-        ))
-    }
-    fn column_affinity(&self, _: &Select) -> Option<super::eval::Affinity> {
-        None
-    }
-    fn row_column_affinities(&self, _: &Select) -> Vec<Option<super::eval::Affinity>> {
-        Vec::new()
-    }
-    fn rows(&self, _: &Select, _: &super::eval::EvalCtx) -> Result<Vec<Vec<Value>>> {
-        Err(crate::error::Error::Unsupported(
-            "vm: subquery in a function",
-        ))
-    }
-    fn exists(&self, _: &Select, _: &super::eval::EvalCtx) -> Result<bool> {
-        Err(crate::error::Error::Unsupported(
-            "vm: subquery in a function",
-        ))
-    }
-    fn resolve_outer(&self, _: Option<&str>, _: &str) -> Option<Value> {
-        None
     }
     fn last_insert_rowid(&self) -> i64 {
         self.last_insert_rowid.get()

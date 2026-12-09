@@ -90,12 +90,9 @@ const CASES: &[(&str, &str)] = &[
 #[test]
 fn user_aggregates_step_row_major() {
     let (c, log) = setup();
-    for vdbe in [false, true] {
-        c.set_use_vdbe(vdbe);
-        for (sql, want) in CASES {
-            log.borrow_mut().clear();
-            c.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-            assert_eq!(log.borrow().join(" "), *want, "{sql} (vdbe={vdbe})");
-        }
+    for (sql, want) in CASES {
+        log.borrow_mut().clear();
+        c.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(log.borrow().join(" "), *want, "{sql}");
     }
 }

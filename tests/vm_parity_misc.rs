@@ -20,12 +20,6 @@ fn sqlite3_available() -> bool {
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with("3.55."))
 }
 
-/// Whether the legacy engine is forced (`GRAPHITESQL_VM=0`): cases only the
-/// VM gets right are skipped then.
-fn legacy_forced() -> bool {
-    std::env::var("GRAPHITESQL_VM").as_deref() == Ok("0")
-}
-
 /// A fresh scratch directory for one case.
 fn scratch(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -125,10 +119,10 @@ CREATE TRIGGER tr2 AFTER INSERT ON other.s BEGIN SELECT 1; END;
     assert_eq!(oracle_integrity(&g.join("x.db")), "ok");
 }
 
-/// A TEMP trigger on an attached table (VM only).
+/// A TEMP trigger on an attached table.
 #[test]
 fn temp_trigger_on_attached_table() {
-    if !sqlite3_available() || legacy_forced() {
+    if !sqlite3_available() {
         return;
     }
     both(
@@ -216,10 +210,7 @@ CREATE INDEX i ON t(b);
 WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<300)
   INSERT INTO t SELECT x, printf('%.40c', char(65 + x % 26)) FROM c;",
     );
-    // (Only the VM's index pages are byte-identical to SQLite's.)
-    if !legacy_forced() {
-        assert_same_file(&g.join("z.db"), &s.join("z.db"));
-    }
+    assert_same_file(&g.join("z.db"), &s.join("z.db"));
     // A header write (user_version) fixes the page size.
     let (g, s) = both(
         "page-size-fixed",
@@ -258,7 +249,7 @@ fn page_size_connection_create() {
 }
 
 // ---------------------------------------------------------------------------
-// UTF-16 databases (VM only: the legacy engine stores UTF-8 text only)
+// UTF-16 databases
 // ---------------------------------------------------------------------------
 
 /// The schema + data script of the UTF-16 cases: text with 1-, 2-, 3- and
@@ -309,7 +300,7 @@ SELECT char(55357, 56832), hex(char(256));
 /// changes that follow keep it so.
 #[test]
 fn utf16_fresh_database() {
-    if !sqlite3_available() || legacy_forced() {
+    if !sqlite3_available() {
         return;
     }
     for enc in ["UTF-16le", "UTF-16be", "UTF16"] {
@@ -363,7 +354,7 @@ PRAGMA integrity_check;
 /// follows `ENC(db)`.
 #[test]
 fn utf16_explain() {
-    if !sqlite3_available() || legacy_forced() {
+    if !sqlite3_available() {
         return;
     }
     for enc in ["UTF-16le", "UTF-16be"] {
@@ -399,7 +390,7 @@ fn utf16_explain() {
 #[test]
 fn utf16_existing_file_and_attach() {
     use graphitesql::{Connection, Value};
-    if !sqlite3_available() || legacy_forced() {
+    if !sqlite3_available() {
         return;
     }
     let dir = scratch("utf16-api");
@@ -464,8 +455,7 @@ fn utf16_existing_file_and_attach() {
 /// before the aggregate misuse; an unknown schema prefix on a pragma.
 #[test]
 fn error_order_residuals() {
-    // (The legacy engine reports the aggregate misuse first.)
-    if !sqlite3_available() || legacy_forced() {
+    if !sqlite3_available() {
         return;
     }
     both(
@@ -550,7 +540,7 @@ SELECT x;
 /// (`sqlite3AnalysisLoad`: `SELECT tbl,idx,stat FROM "db".sqlite_stat1`).
 #[test]
 fn auth_analyze_load() {
-    if !sqlite3_available() || legacy_forced() {
+    if !sqlite3_available() {
         return;
     }
     both(
@@ -578,7 +568,7 @@ REINDEX ti;
 /// runs them as statements), including the root node of `xCreate`.
 #[test]
 fn rtree_shadow_changes() {
-    if !sqlite3_available() || legacy_forced() {
+    if !sqlite3_available() {
         return;
     }
     both(
@@ -616,7 +606,7 @@ SELECT total_changes(), changes();
 /// `<name>_rowid` row changed or removed, agree with sqlite3's.
 #[test]
 fn rtree_stat1_estimates() {
-    if !sqlite3_available() || legacy_forced() {
+    if !sqlite3_available() {
         return;
     }
     let setup = "\
@@ -656,7 +646,7 @@ SELECT count(*) FROM r, t WHERE t.b = r.x0;
 /// R-Tree reload a schema from scratch.
 #[test]
 fn schema_generation_in_explain() {
-    if !sqlite3_available() || legacy_forced() {
+    if !sqlite3_available() {
         return;
     }
     both(

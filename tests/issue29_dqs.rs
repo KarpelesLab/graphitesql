@@ -12,44 +12,33 @@ fn t(s: &str) -> Value {
 fn dqs_on_by_default() {
     let mut c = Connection::open_memory().unwrap();
     assert!(c.dqs_dml() && c.dqs_ddl());
-    for vdbe in [true, false] {
-        c.set_use_vdbe(vdbe);
-        let r = c.query("SELECT \"abc\"").unwrap();
-        assert_eq!(r.columns, ["\"abc\""]);
-        assert_eq!(r.rows, [[t("abc")]]);
-    }
+    let r = c.query("SELECT \"abc\"").unwrap();
+    assert_eq!(r.columns, ["\"abc\""]);
+    assert_eq!(r.rows, [[t("abc")]]);
     c.execute("CREATE TABLE t(a, b DEFAULT \"x\", CHECK(b != \"zz\"))")
         .unwrap();
     c.execute("INSERT INTO t(a) VALUES(\"v\")").unwrap();
-    for vdbe in [true, false] {
-        c.set_use_vdbe(vdbe);
-        let r = c
-            .query("SELECT \"a\", \"nope\", typeof(\"nope\"), \"nope\" || 1 FROM t")
-            .unwrap();
-        assert_eq!(
-            r.columns,
-            ["a", "\"nope\"", "typeof(\"nope\")", "\"nope\" || 1"],
-            "vdbe={vdbe}"
-        );
-        assert_eq!(r.rows, [[t("v"), t("nope"), t("text"), t("nope1")]]);
-        let r = c.query("SELECT * FROM t WHERE a = \"v\"").unwrap();
-        assert_eq!(r.rows, [[t("v"), t("x")]], "vdbe={vdbe}");
-        let r = c
-            .query("SELECT (SELECT \"a\" FROM t AS t2 WHERE \"zz\" = \"zz\") FROM t")
-            .unwrap();
-        assert_eq!(r.rows, [[t("v")]], "vdbe={vdbe}");
-        let r = c
-            .query("SELECT count(\"a\"), count(\"zz\") FROM t GROUP BY \"zz\"")
-            .unwrap();
-        assert_eq!(
-            r.rows,
-            [[Value::Integer(1), Value::Integer(1)]],
-            "vdbe={vdbe}"
-        );
-        // A qualified reference never falls back.
-        let e = c.query("SELECT t.\"zz\" FROM t").unwrap_err();
-        assert_eq!(e.to_string(), "error: no such column: t.zz");
-    }
+    let r = c
+        .query("SELECT \"a\", \"nope\", typeof(\"nope\"), \"nope\" || 1 FROM t")
+        .unwrap();
+    assert_eq!(
+        r.columns,
+        ["a", "\"nope\"", "typeof(\"nope\")", "\"nope\" || 1"]
+    );
+    assert_eq!(r.rows, [[t("v"), t("nope"), t("text"), t("nope1")]]);
+    let r = c.query("SELECT * FROM t WHERE a = \"v\"").unwrap();
+    assert_eq!(r.rows, [[t("v"), t("x")]]);
+    let r = c
+        .query("SELECT (SELECT \"a\" FROM t AS t2 WHERE \"zz\" = \"zz\") FROM t")
+        .unwrap();
+    assert_eq!(r.rows, [[t("v")]]);
+    let r = c
+        .query("SELECT count(\"a\"), count(\"zz\") FROM t GROUP BY \"zz\"")
+        .unwrap();
+    assert_eq!(r.rows, [[Value::Integer(1), Value::Integer(1)]]);
+    // A qualified reference is never a string literal.
+    let e = c.query("SELECT t.\"zz\" FROM t").unwrap_err();
+    assert_eq!(e.to_string(), "error: no such column: t.zz");
     c.execute("UPDATE t SET b = \"new\" WHERE a = \"v\"")
         .unwrap();
     assert_eq!(
@@ -72,13 +61,10 @@ fn dqs_off_reports_the_hint() {
             "error: no such column: \"{n}\" - should this be a string literal in single-quotes?"
         )
     };
-    for vdbe in [true, false] {
-        c.set_use_vdbe(vdbe);
-        assert_eq!(
-            c.query("SELECT \"abc\"").unwrap_err().to_string(),
-            hint("abc")
-        );
-    }
+    assert_eq!(
+        c.query("SELECT \"abc\"").unwrap_err().to_string(),
+        hint("abc")
+    );
     let e = c
         .execute("CREATE TABLE t(a, b CHECK(b != \"zz\"))")
         .unwrap_err();

@@ -1,23 +1,12 @@
 //! A window-function `SELECT` whose `FROM` is a **join containing a view or
-//! table-valued function** now runs on the VDBE. `static_scope_columns` reads no rows
-//! and reports such a join as unknown; `window_join_source_columns` then resolves each
-//! source's columns exactly as the base scan's `scan_one` exposes them — a plain table
-//! via `table_meta`, a view via `try_view`, a visible-masked TVF via `tvf_rows` — and
-//! the base scan (`SELECT *` over the join, now column-qualified) materializes the rows.
-//! The window evaluation runs in the shared `finish_from_rows` tail.
+//! table-valued function**: each source's columns (a plain table, a view, a
+//! TVF) feed the window evaluation with their own affinity and collation.
 //!
-//! A `NATURAL`/`USING` join (coalesced columns) runs too — see the dedicated
-//! `vdbe_window_natural_join.rs` and `natural_join_view_window_runs_on_vdbe` below.
+//! A `NATURAL` join (coalesced columns) is covered too (and broadly in
+//! `vdbe_window_natural_join.rs`), as is a view column carrying a
+//! *non-BINARY* collation.
 //!
-//! A view column carrying a *non-BINARY* collation now runs — its collation flows
-//! through to the VDBE's collation-aware paths (see
-//! `nocase_view_in_join_window_runs_on_vdbe`).
-//!
-//! Deferred to the tree-walker (asserted separately), never run wrong:
-//!   * a `rowid` reference (a joined row has no single rowid).
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE handled the
-//! join window source. Checked against the tree-walker and sqlite3 3.50.4.
+//! Checked against the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
@@ -30,7 +19,10 @@ const SETUP: &str = "\
     CREATE TABLE u(g INTEGER, m INTEGER);\n\
     INSERT INTO u VALUES (1,100),(2,200),(2,201);\n\
     CREATE VIEW vt AS SELECT g, n FROM t;\n\
-    CREATE VIEW vu AS SELECT g AS gg, m FROM u;\n";
+    CREATE VIEW vu AS SELECT g AS gg, m FROM u;\n\
+    CREATE TABLE w(k TEXT COLLATE NOCASE, v INTEGER);\n\
+    INSERT INTO w VALUES ('A',1),('b',2);\n\
+    CREATE VIEW vw AS SELECT k, v FROM w;\n";
 
 // Each query is a window-function SELECT whose FROM is a join with a view / TVF source.
 const QUERIES: &[&str] = &[
@@ -48,6 +40,10 @@ const QUERIES: &[&str] = &[
     // A view joined to a TVF.
     "SELECT vt.g, s.value, sum(vt.n) OVER () FROM vt JOIN generate_series(1,3) s ON vt.g = s.value \
      ORDER BY 1, 2",
+    // A NATURAL join coalesces the shared columns.
+    "SELECT g, sum(n) OVER () FROM t NATURAL JOIN vt ORDER BY 1, 2",
+    // The view column `k` carries NOCASE into the windowed join.
+    "SELECT t.a, vw.k, count(*) OVER () FROM t JOIN vw ON t.g = vw.v ORDER BY 1, 2",
 ];
 
 fn conn() -> Connection {
@@ -66,18 +62,8 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
-    }
-}
-
-#[test]
-fn window_join_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
     }
 }
 
@@ -89,8 +75,8 @@ fn window_join_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -109,38 +95,6 @@ fn window_join_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
-}
-
-#[test]
-fn natural_join_view_window_runs_on_vdbe() {
-    let c = conn();
-    // A NATURAL join coalesces the shared columns; `window_join_source_columns` now
-    // mirrors the base scan's coalescing, so the join window source runs on the VDBE
-    // and matches the tree-walker (covered broadly in vdbe_window_natural_join.rs).
-    let q = "SELECT g, sum(n) OVER () FROM t NATURAL JOIN vt ORDER BY 1, 2";
-    let got = c.query_vdbe(q).unwrap().rows;
-    let want = c.query(q).unwrap().rows;
-    assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-}
-
-#[test]
-fn nocase_view_in_join_window_runs_on_vdbe() {
-    let mut c = conn();
-    c.execute("CREATE TABLE w(k TEXT COLLATE NOCASE, v INTEGER)")
-        .unwrap();
-    c.execute("INSERT INTO w VALUES ('A',1),('b',2)").unwrap();
-    c.execute("CREATE VIEW vw AS SELECT k, v FROM w").unwrap();
-    // The view column `k` carries NOCASE; its collation flows through to the VDBE, so
-    // the windowed join over the view runs there — matching the tree-walker and SQLite.
-    let q = "SELECT t.a, vw.k, count(*) OVER () FROM t JOIN vw ON t.g = vw.v";
-    let got = c
-        .query_vdbe(q)
-        .unwrap_or_else(|e| panic!("expected VDBE to run {q}: {e}"));
-    assert_eq!(
-        got.rows,
-        c.query(q).unwrap().rows,
-        "VDBE vs tree-walker on {q}"
-    );
 }

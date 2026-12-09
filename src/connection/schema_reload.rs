@@ -1,4 +1,4 @@
-//! Cross-connection schema coherency for the legacy engine.
+//! Cross-connection schema coherency.
 //!
 //! SQLite remembers the schema cookie (header offset 40) it loaded its schema
 //! at, and every transaction start compares it with the file's
@@ -103,10 +103,9 @@ impl Connection {
 
     /// Drop the caches derived from a catalog that was just re-read. The
     /// per-table metadata (`TableMeta`, index lists, the VM schema) lives in
-    /// the catalog's own memo and went away with it; the planned-join cache
-    /// and the parsed-statement cache live on the connection.
+    /// the catalog's own memo and went away with it; the parsed-statement
+    /// cache lives on the connection.
     fn schema_reloaded(&self) {
-        self.join_plan_cache.borrow_mut().clear();
         self.stmt_cache.borrow_mut().clear();
     }
 }

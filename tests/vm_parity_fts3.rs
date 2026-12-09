@@ -1,6 +1,6 @@
 //! Parity gates for FTS3 / FTS4 on the VM: each script runs through the
-//! real `sqlite3` (3.55.0) shell and the `graphitesql` shell with
-//! `GRAPHITESQL_VM=1`, on fresh database files. The two outputs must be
+//! real `sqlite3` (3.55.0) shell and the `graphitesql` shell, on fresh
+//! database files. The two outputs must be
 //! identical — results, errors, `EXPLAIN QUERY PLAN`, the raw shadow-table
 //! content the scripts select — and so must the two database files, byte
 //! for byte (but for the header's change counter and version fields, and
@@ -38,13 +38,10 @@ fn remove(p: &Path) {
 
 /// Run `script` through `cmd` on `db`: stdout and stderr, `vtab:` P4s
 /// normalized.
-fn run(cmd: &str, vm: bool, db: &Path, script: &str) -> String {
+fn run(cmd: &str, db: &Path, script: &str) -> String {
     use std::io::Write;
     let mut c = Command::new(cmd);
     c.arg(db);
-    if vm {
-        c.env("GRAPHITESQL_VM", "1");
-    }
     let mut child = c
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -145,8 +142,8 @@ fn check_with(tag: &str, script: &str, files: bool) {
     }
     let a = tmpdb(&format!("{tag}_a"));
     let b = tmpdb(&format!("{tag}_b"));
-    let want = run("sqlite3", false, &a, script);
-    let got = run(env!("CARGO_BIN_EXE_graphitesql"), true, &b, script);
+    let want = run("sqlite3", &a, script);
+    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, script);
     if want != got {
         let dir = std::env::temp_dir().join("graphitesql_vm_parity_fts3");
         let _ = std::fs::write(dir.join(format!("{tag}.sql")), script);

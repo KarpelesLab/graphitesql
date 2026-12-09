@@ -15,9 +15,9 @@
 use super::{Backend, Connection, Params, QueryResult};
 use crate::error::{Error, Result};
 use crate::schema::Schema;
-use crate::sql::ast::{Expr, Pragma, Statement};
+use crate::sql::ast::{Pragma, Statement};
 use crate::sql::token::Token;
-use crate::value::{Text, Value};
+use crate::value::Value;
 use crate::vm;
 use crate::vm::codegen::ddl::DdlParse;
 use crate::vm::codegen::pragma::{PragmaConn, PragmaEffect, db_flags};
@@ -97,68 +97,6 @@ pub(super) fn is_ddl_kind(stmt: &Statement) -> bool {
     )
 }
 
-/// The statements of this module the VM compiles while a TEMP or attached
-/// database exists (schema-shapes area).
-fn multi_db_ported(stmt: &Statement) -> bool {
-    // Every pragma addresses its databases by `iDb` (`foreign_key_check`
-    // only knows main's tables).
-    if let Statement::Pragma(p) = stmt {
-        return !p.name.eq_ignore_ascii_case("foreign_key_check");
-    }
-    matches!(
-        stmt,
-        Statement::Begin(_)
-            | Statement::Commit
-            | Statement::Rollback
-            | Statement::Savepoint(_)
-            | Statement::Release(_)
-            | Statement::RollbackTo(_)
-            | Statement::Attach { .. }
-            | Statement::Detach(_)
-    )
-}
-
-/// The DDL whose compilers address every database by its `iDb`.
-fn multi_db_ddl(stmt: &Statement) -> bool {
-    matches!(
-        stmt,
-        Statement::Analyze(_)
-            | Statement::Reindex { .. }
-            | Statement::Vacuum { .. }
-            | Statement::CreateTable(_)
-            | Statement::CreateIndex(_)
-            | Statement::CreateView(_)
-            | Statement::CreateTrigger(_)
-            | Statement::CreateVirtualTable(_)
-            | Statement::Drop(_)
-            | Statement::Alter(_)
-    )
-}
-
-impl Connection {
-    /// Whether `stmt` is DDL on the main database that the VM compiles while
-    /// attached databases exist: its names are qualified `main` or bare and
-    /// the TEMP schema is empty (a TEMP object could shadow a bare name, and
-    /// TEMP triggers / views follow a main table's DROP and ALTER).
-    fn vm_main_ddl_beside_aux(&self, stmt: &Statement) -> bool {
-        let main = |s: &Option<String>| s.as_deref().is_none_or(|s| s.eq_ignore_ascii_case("main"));
-        let ok = match stmt {
-            Statement::CreateTable(s) => main(&s.schema),
-            Statement::CreateIndex(s) => main(&s.schema),
-            Statement::CreateView(s) => main(&s.schema),
-            Statement::CreateTrigger(s) => main(&s.schema),
-            Statement::CreateVirtualTable(s) => main(&s.schema),
-            Statement::Drop(s) => main(&s.schema),
-            Statement::Alter(s) => main(&s.schema),
-            _ => false,
-        };
-        ok && self
-            .temp_db
-            .as_ref()
-            .is_none_or(|t| t.schema.objects().is_empty())
-    }
-}
-
 /// `db->aDb[1..]` as the VM's run-time databases (schema-shapes area):
 /// TEMP (`None` until created) then the attached databases, each writable
 /// when its backend is.
@@ -193,24 +131,6 @@ impl Connection {
         Ok(())
     }
 
-    /// Whether DDL whose object is in a TEMP or attached database is first
-    /// tried on the VM in place (the VM declining it falls back to the
-    /// swapped legacy path).
-    pub(super) fn vm_ddl_in_place(&self, stmt: &Statement) -> bool {
-        self.use_vm()
-            && matches!(self.backend, Backend::Write(_))
-            && matches!(
-                stmt,
-                Statement::CreateTable(_)
-                    | Statement::CreateIndex(_)
-                    | Statement::CreateView(_)
-                    | Statement::CreateTrigger(_)
-                    | Statement::CreateVirtualTable(_)
-                    | Statement::Drop(_)
-                    | Statement::Alter(_)
-            )
-    }
-
     pub(super) fn vm_has_aux_dbs(&self) -> bool {
         self.temp_db.is_some() || !self.attached.is_empty()
     }
@@ -236,20 +156,23 @@ impl Connection {
     /// `db->aDb[1..]` for the code generator: the schema of TEMP (empty
     /// until created) and of each attached database, with their schema
     /// cookies and their `sqlite_stat1` statistics (`sqlite3AnalysisLoad`).
-    /// `None` when one cannot be modelled.
-    pub(super) fn vm_a_db(&self) -> Option<Vec<vm::codegen::VmDb>> {
+    pub(super) fn vm_a_db(&self) -> Result<Vec<vm::codegen::VmDb>> {
         if !self.vm_has_aux_dbs() {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
-        let of = |d: &super::AttachedDb, i_db: i32| {
+        let of = |d: &super::AttachedDb, i_db: i32| -> Result<Rc<vm::schema::VmSchema>> {
             let cookie = d.backend.source().header().schema_cookie;
-            let s = vm::schema::VmSchema::of_db(&d.schema, cookie, i_db).ok()?;
+            let s = vm::schema::VmSchema::of_db(&d.schema, cookie, i_db)?;
             let s = self.vm_stamp_generation(s, &d.name);
             if !s.has_stat {
-                return Some(s);
+                return Ok(s);
             }
-            let rows = vm_stat1_rows_of(d)?;
-            Some(Rc::new(s.with_stat1(&rows)))
+            // (Unreadable statistics leave the estimates alone, as a failed
+            // `sqlite3AnalysisLoad` does.)
+            match vm_stat1_rows_of(d) {
+                Some(rows) => Ok(Rc::new(s.with_stat1(&rows))),
+                None => Ok(s),
+            }
         };
         let mut out = Vec::with_capacity(1 + self.attached.len());
         out.push(vm::codegen::VmDb {
@@ -267,7 +190,7 @@ impl Connection {
                 readonly: !matches!(d.backend, Backend::Write(_)),
             });
         }
-        Some(out)
+        Ok(out)
     }
 
     /// The schema generations after a program that reloaded a schema
@@ -298,8 +221,7 @@ impl Connection {
         }
     }
 
-    /// The journal mode `OP_JournalMode` reports (the legacy getter's
-    /// answer).
+    /// The journal mode `OP_JournalMode` reports.
     fn vm_journal_mode(&self) -> &'static str {
         self.vm_journal_dbs()
             .first()
@@ -309,44 +231,8 @@ impl Connection {
     }
 
     /// Compile `stmt` (whose text is `sql`) with the VM code generator,
-    /// passing the DDL context: `None` when the VM cannot take it.
-    pub(super) fn vm_prepare_ddl(
-        &self,
-        stmt: &Statement,
-        sql: &str,
-        explain: bool,
-    ) -> Option<Vdbe> {
-        self.vm_compile_ddl(stmt, sql, explain).and_then(Result::ok)
-    }
-
-    /// [`vm_prepare_ddl`](Self::vm_prepare_ddl) with `vm_compile`'s error
-    /// routing: `None` for an unported branch (`Unsupported`), so the legacy
-    /// engine runs the statement; `Some(Err(e))` for a real SQL error the
-    /// code generator raised, which is SQLite's answer for the statement.
+    /// passing the DDL context.
     pub(super) fn vm_compile_ddl(
-        &self,
-        stmt: &Statement,
-        sql: &str,
-        explain: bool,
-    ) -> Option<Result<Vdbe>> {
-        match self.vm_compile_ddl_raw(stmt, sql, explain) {
-            Ok(prog) => {
-                vm::census::compiled();
-                Some(Ok(prog))
-            }
-            // (The router preconditions record no reason of their own.)
-            Err(Error::Unsupported(m)) if m.starts_with("router-silent:") => None,
-            Err(Error::Unsupported(m)) => {
-                vm::census::decline(m);
-                None
-            }
-            Err(e) => Some(Err(e)),
-        }
-    }
-
-    /// [`vm_compile_ddl`](Self::vm_compile_ddl) with the reason of a
-    /// decline (`Unsupported`), and no census.
-    pub(super) fn vm_compile_ddl_raw(
         &self,
         stmt: &Statement,
         sql: &str,
@@ -362,13 +248,8 @@ impl Connection {
     /// The plan lines of `EXPLAIN QUERY PLAN <stmt>` (a DDL statement whose
     /// program plans a query: CREATE TABLE … AS SELECT), from the
     /// `OP_Explain`s of its program compiled with `pParse->explain == 2`.
-    pub(super) fn vm_eqp_ddl(&self, stmt: &Statement, sql: &str) -> Option<Result<QueryResult>> {
-        let prog = match self.vm_compile_ddl_ctx(stmt, sql, true, true) {
-            Ok(prog) => prog,
-            Err(Error::Unsupported(_)) => return None,
-            Err(e) => return Some(Err(e)),
-        };
-        vm::census::compiled();
+    pub(super) fn vm_eqp_ddl(&self, stmt: &Statement, sql: &str) -> Result<QueryResult> {
+        let prog = self.vm_compile_ddl_ctx(stmt, sql, true, true)?;
         let rows = prog
             .a_op
             .iter()
@@ -386,16 +267,16 @@ impl Connection {
                 ]
             })
             .collect();
-        Some(Ok(QueryResult {
+        Ok(QueryResult {
             columns: ["id", "parent", "notused", "detail"]
                 .iter()
                 .map(|s| String::from(*s))
                 .collect(),
             rows,
-        }))
+        })
     }
 
-    /// [`vm_compile_ddl_raw`](Self::vm_compile_ddl_raw); `eqp`: compile for
+    /// [`vm_compile_ddl`](Self::vm_compile_ddl); `eqp`: compile for
     /// `EXPLAIN QUERY PLAN` (`pParse->explain == 2`).
     fn vm_compile_ddl_ctx(
         &self,
@@ -404,21 +285,10 @@ impl Connection {
         explain: bool,
         eqp: bool,
     ) -> Result<Vdbe> {
-        let silent = || Error::Unsupported("router-silent: precondition");
-        // (See `vm_possible`.)
-        if self.swap_active.get().is_some() {
-            return Err(silent());
-        }
-        let a_db = self.vm_a_db().ok_or_else(silent)?;
-        if !a_db.is_empty()
-            && !multi_db_ported(stmt)
-            && !multi_db_ddl(stmt)
-            && !self.vm_main_ddl_beside_aux(stmt)
-        {
-            return Err(silent());
-        }
+        // (Every statement of this module addresses its databases by `iDb`.)
+        let a_db = self.vm_a_db()?;
         let cookie = self.backend.source().header().schema_cookie;
-        let mut schema = vm::schema::VmSchema::of(&self.schema, cookie).map_err(|_| silent())?;
+        let mut schema = vm::schema::VmSchema::of(&self.schema, cookie)?;
         schema = self.vm_stamp_generation(schema, "main");
         // The statistics, for the nested statements that plan a WHERE.
         if schema.has_stat {
@@ -432,32 +302,13 @@ impl Connection {
             Statement::Pragma(pr)
                 if vm::codegen::pragma::pragma_reads_connection(&pr.name, pr.value.is_some()) =>
             {
-                let bare = Pragma {
-                    schema: None,
-                    name: pr.name.clone(),
-                    value: None,
-                };
-                Some(self.run_pragma(&bare).map_err(|_| silent())?.rows)
+                Some(self.vm_pragma_conn_rows(&pr.name))
             }
             _ => None,
         };
         // ANALYZE reads `db->nAnalysisLimit`.
         let analysis_limit = if let Statement::Analyze(_) = stmt {
-            let q = Pragma {
-                schema: None,
-                name: String::from("analysis_limit"),
-                value: None,
-            };
-            match self
-                .run_pragma(&q)
-                .map_err(|_| silent())?
-                .rows
-                .first()
-                .and_then(|r| r.first())
-            {
-                Some(Value::Integer(n)) => i32::try_from(*n).map_err(|_| silent())?,
-                _ => return Err(silent()),
-            }
+            i32::try_from(self.analysis_limit.get()).unwrap_or(i32::MAX)
         } else {
             0
         };
@@ -504,42 +355,9 @@ impl Connection {
     /// The VM's `EXPLAIN` listing of a non-query, non-DML statement, when it
     /// compiles (`sql` is the text of the whole `EXPLAIN …`); the error of
     /// one that fails to compile (`EXPLAIN` prepares the statement).
-    pub(super) fn vm_explain_ddl(
-        &self,
-        stmt: &Statement,
-        sql: &str,
-    ) -> Option<Result<QueryResult>> {
-        if !is_ddl_kind(stmt) {
-            return None;
-        }
-        let prog = match self.vm_compile_ddl(stmt, sql, true)? {
-            Ok(prog) => prog,
-            Err(e) => return Some(Err(e)),
-        };
-        let rows = prog
-            .list()
-            .into_iter()
-            .map(|r| {
-                alloc::vec![
-                    Value::Integer(r.addr),
-                    Value::Text(r.opcode.into()),
-                    Value::Integer(r.p1),
-                    Value::Integer(r.p2),
-                    Value::Integer(r.p3),
-                    r.p4.map_or(Value::Null, |s| Value::Text(Text::from_bytes(s))),
-                    Value::Integer(r.p5),
-                    r.comment
-                        .map_or(Value::Null, |s| Value::Text(Text::from_bytes(s))),
-                ]
-            })
-            .collect();
-        Some(Ok(QueryResult {
-            columns: ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
-                .iter()
-                .map(|s| String::from(*s))
-                .collect(),
-            rows,
-        }))
+    pub(super) fn vm_explain_ddl(&self, stmt: &Statement, sql: &str) -> Result<QueryResult> {
+        let prog = self.vm_compile_ddl(stmt, sql, true)?;
+        Ok(super::vm_route::explain_listing(&prog))
     }
 
     /// Run `prog` to completion on the main database, with the DDL area's
@@ -577,6 +395,7 @@ impl Connection {
             misc: Some(&self.misc),
             ddl_calls: Some(&calls),
             aggregates: Some(&self.aggregates),
+            data_version: Some(self.vm_data_version()),
         };
         let mut exec = VdbeExec::new(prog);
         exec.ddl.auto_commit = auto_commit;
@@ -638,7 +457,7 @@ impl Connection {
                             Some(Value::Real(r)) => z.push_str(&alloc::format!("={r}")),
                             Some(v) => z.push_str(&alloc::format!(
                                 "='{}'",
-                                crate::exec::eval::to_text(&v).replace('\'', "''")
+                                crate::func::ops::to_text(&v).replace('\'', "''")
                             )),
                         }
                         self.query(&z).map(|q| q.rows)
@@ -704,44 +523,27 @@ impl Connection {
 
     /// Transaction control on the VM: run the program (whose
     /// `OP_AutoCommit` / `OP_Savepoint` check the transaction state), leaving
-    /// the state change itself to the caller. `None` when the VM is off or
-    /// the statement does not compile.
-    pub(super) fn vm_route_txn(&mut self, stmt: &Statement) -> Option<Result<()>> {
-        if !self.use_vm()
-            || !matches!(
-                stmt,
-                Statement::Begin(_)
-                    | Statement::Commit
-                    | Statement::Rollback
-                    | Statement::Savepoint(_)
-                    | Statement::Release(_)
-                    | Statement::RollbackTo(_)
-            )
-        {
-            return None;
+    /// the state change itself to the caller. A no-op for other statements.
+    pub(super) fn vm_route_txn(&mut self, stmt: &Statement) -> Result<()> {
+        if !matches!(
+            stmt,
+            Statement::Begin(_)
+                | Statement::Commit
+                | Statement::Rollback
+                | Statement::Savepoint(_)
+                | Statement::Release(_)
+                | Statement::RollbackTo(_)
+        ) {
+            return Ok(());
         }
-        let prog = match self.vm_compile_ddl(stmt, "", false)? {
-            Ok(prog) => prog,
-            Err(e) => return Some(Err(e)),
-        };
-        match self.vm_run_ddl_program(&prog) {
-            // Nothing was written: an unported opcode branch leaves the
-            // statement to the legacy engine.
-            Err(Error::Unsupported(_)) => None,
-            r => Some(r.map(|_| ())),
-        }
+        let prog = self.vm_compile_ddl(stmt, "", false)?;
+        self.vm_run_ddl_program(&prog).map(|_| ())
     }
 
-    /// A row-returning `PRAGMA` on the VM, if enabled and compilable.
-    pub(super) fn vm_query_pragma(&self, pr: &Pragma) -> Option<Result<QueryResult>> {
+    /// A row-returning `PRAGMA` run through `query`.
+    pub(super) fn vm_query_pragma(&self, pr: &Pragma) -> Result<QueryResult> {
         let stmt = Statement::Pragma(pr.clone());
-        if !self.use_vm() {
-            return None;
-        }
-        let prog = match self.vm_compile_ddl(&stmt, "", false)? {
-            Ok(prog) => prog,
-            Err(e) => return Some(Err(e)),
-        };
+        let prog = self.vm_compile_ddl(&stmt, "", false)?;
         // A pragma that writes, or changes what only a mutable connection
         // holds, is a statement for execute() (`query` borrows the
         // connection immutably). A checkpoint of databases none of which
@@ -751,9 +553,9 @@ impl Connection {
         if pragma_program_writes(&prog, wal_somewhere)
             || prog.pragma_effects.iter().any(pragma_effect_needs_mut)
         {
-            return Some(Err(Error::Unsupported(
+            return Err(Error::Unsupported(
                 "PRAGMA modifies the connection; use execute()",
-            )));
+            ));
         }
         for e in &prog.pragma_effects {
             self.vm_apply_pragma_effect_cell(e);
@@ -763,38 +565,17 @@ impl Connection {
             Backend::Write(w) => PagerRef::Read(w.as_ref()),
             Backend::Read(r) => PagerRef::Read(r.as_ref()),
         };
-        // Shared cache: the program's `OP_TableLock`s reach the connection's
-        // lock table.
-        let host = self
-            .shared_cache
-            .is_some()
-            .then(|| super::vm_route::DmlFuncHost {
-                last_insert_rowid: &self.last_insert_rowid,
-                changes: &self.changes,
-                total_changes: &self.total_changes,
-                rng_state: &self.rng_state,
-                case_sensitive_like: self.case_sensitive_like,
-                functions: &self.functions,
-                shared_cache: self.shared_cache.as_ref(),
-                read_uncommitted: self.read_uncommitted.get(),
-                autocommit: self.is_autocommit(),
-                conn_udfs: None,
-                misc: Some(&self.misc),
-                ddl_calls: None,
-                aggregates: Some(&self.aggregates),
-            });
         let mut env = VdbeEnv {
             main,
             vars: &vars,
             last_insert_rowid: &self.last_insert_rowid,
-            func_host: host
-                .as_ref()
-                .map(|h| h as &dyn crate::exec::eval::Subqueries),
+            func_host: Some(self),
             row_changes: None,
             aux: self.vm_aux_read(),
         };
         let mut exec = VdbeExec::new(&prog);
         exec.ddl.journal_mode = self.vm_journal_mode();
+        exec.ddl.journal_dbs = self.vm_journal_dbs();
         let mut rows = alloc::vec::Vec::new();
         let r = loop {
             match exec.step(&mut env) {
@@ -811,18 +592,14 @@ impl Connection {
                 Err(e) => break Err(e),
             }
         };
-        match r {
-            Ok(()) => Some(Ok(QueryResult {
-                columns: prog.a_col_name.clone(),
-                rows,
-            })),
-            Err(Error::Unsupported(_)) => None,
-            Err(e) => Some(Err(e)),
-        }
+        r.map(|()| QueryResult {
+            columns: prog.a_col_name.clone(),
+            rows,
+        })
     }
 
-    /// Run a schema-changing statement (or `VACUUM`) on the VM, if enabled
-    /// and compilable. Returns the number of changed rows (always 0).
+    /// Run a schema-changing statement (or `VACUUM`, `ATTACH`, `PRAGMA`, …)
+    /// on the VM. Returns the number of changed rows (always 0).
     ///
     /// The program runs inside a statement savepoint: on failure everything
     /// it wrote is undone. On success the catalog is reloaded and, for a
@@ -833,62 +610,49 @@ impl Connection {
         stmt: &Statement,
         sql: &str,
         _params: &Params,
-    ) -> Option<Result<usize>> {
+    ) -> Result<usize> {
         if let Statement::Pragma(pr) = stmt {
-            return if self.use_vm() {
-                self.vm_route_pragma(pr, sql)
-            } else {
-                None
-            };
+            return self.vm_route_pragma(pr, sql);
         }
-        if !self.use_vm()
-            || !matches!(
-                stmt,
-                Statement::CreateTable(_)
-                    | Statement::CreateIndex(_)
-                    | Statement::CreateView(_)
-                    | Statement::CreateTrigger(_)
-                    | Statement::CreateVirtualTable(_)
-                    | Statement::Drop(_)
-                    | Statement::Vacuum { .. }
-                    | Statement::Alter(_)
-                    | Statement::Reindex { .. }
-                    | Statement::Attach { .. }
-                    | Statement::Detach(_)
-                    | Statement::Analyze(_)
-            )
-            || !matches!(self.backend, Backend::Write(_))
-        {
-            return None;
+        if !matches!(
+            stmt,
+            Statement::CreateTable(_)
+                | Statement::CreateIndex(_)
+                | Statement::CreateView(_)
+                | Statement::CreateTrigger(_)
+                | Statement::CreateVirtualTable(_)
+                | Statement::Drop(_)
+                | Statement::Vacuum { .. }
+                | Statement::Alter(_)
+                | Statement::Reindex { .. }
+                | Statement::Attach { .. }
+                | Statement::Detach(_)
+                | Statement::Analyze(_)
+        ) {
+            return Err(Error::Unsupported("vm: not a schema statement"));
         }
         // `ANALYZE temp`: sqlite3BeginWriteOperation opens the TEMP database
         // (sqlite3OpenTempDatabase) while the statement compiles.
         if let Statement::Analyze(Some(z)) = stmt
             && z.eq_ignore_ascii_case("temp")
-            && let Err(e) = self.ensure_temp()
         {
-            return Some(Err(e));
+            self.ensure_temp()?;
         }
-        let prog = match self.vm_compile_ddl(stmt, sql, false)? {
-            Ok(prog) => prog,
-            Err(e) => return Some(Err(e)),
-        };
+        let prog = self.vm_compile_ddl(stmt, sql, false)?;
         if let Statement::Vacuum { .. } | Statement::Attach { .. } | Statement::Detach(_) = stmt {
             // The program only validates and records the request; the
             // connection carries it out (sqlite3RunVacuum, attachFunc,
             // detachFunc).
             let r = self.vm_run_ddl_program(&prog).and_then(|d| {
                 match d.request {
-                    Some(DdlRequest::Attach { file, name }) => {
-                        let file =
-                            Expr::Literal(crate::sql::ast::Literal::Str(file.unwrap_or_default()));
-                        self.exec_attach(&file, &name.unwrap_or_default(), &Params::default())?
-                    }
+                    Some(DdlRequest::Attach { file, name }) => self.exec_attach(
+                        file.as_deref().unwrap_or_default(),
+                        &name.unwrap_or_default(),
+                    )?,
                     Some(DdlRequest::Detach { name }) => {
                         self.exec_detach(&name.unwrap_or_default())?
                     }
                     Some(DdlRequest::Vacuum { i_db, into }) => {
-                        let target = into.map(|z| Expr::Literal(crate::sql::ast::Literal::Str(z)));
                         // sqlite3RunVacuum of an attached database: rebuild
                         // that database (it is made the active one).
                         let swap = (i_db >= 2).then(|| super::DbRef::Attached(i_db as usize - 2));
@@ -897,7 +661,7 @@ impl Connection {
                         }
                         let prev = self.swap_active.replace(swap.or(self.swap_active.get()));
                         let gens = self.vm_schema_gen.borrow().clone();
-                        let r = self.exec_vacuum(target.as_ref());
+                        let r = self.exec_vacuum(into.as_deref());
                         self.swap_active.set(prev);
                         if let Some(db) = swap {
                             self.swap_db(db);
@@ -918,10 +682,7 @@ impl Connection {
                 }
                 Ok(0)
             });
-            return match r {
-                Err(Error::Unsupported(_)) => None,
-                r => Some(r),
-            };
+            return r;
         }
         const SP: &str = "\u{0}graphite_ddl";
         let is_create = matches!(
@@ -936,7 +697,8 @@ impl Connection {
         // starting from the estimates the previous one left.
         let stat_loads = matches!(stmt, Statement::Analyze(_)).then(|| self.vm_stat1_loaded());
         self.vm_stale_catalog.borrow_mut().take();
-        let r = (|| {
+
+        (|| {
             self.backend.writer()?.savepoint(SP);
             self.savepoint_attached(SP)?;
             let r = self.vm_run_ddl_program(&prog).and_then(|d| {
@@ -1032,16 +794,7 @@ impl Connection {
             };
             self.vm_reload_aux_schemas()?;
             r
-        })();
-        match r {
-            // An unported opcode branch: the statement savepoint undid the
-            // program's writes, so the legacy engine runs the statement.
-            Err(Error::Unsupported(m)) => {
-                vm::census::decline(m);
-                None
-            }
-            r => Some(r),
-        }
+        })()
     }
 }
 
@@ -1116,6 +869,52 @@ fn vm_stat1_rows_of(d: &super::AttachedDb) -> Option<Vec<vm::schema::Stat1Row>> 
 }
 
 impl Connection {
+    /// The rows of a pragma whose program carries values of the connection
+    /// ([`pragma_reads_connection`](vm::codegen::pragma::pragma_reads_connection)):
+    /// `encoding`, `database_list`, `compile_options`, `collation_list`.
+    fn vm_pragma_conn_rows(&self, name: &str) -> Vec<Vec<Value>> {
+        let text = |s: &str| Value::Text(s.into());
+        match name.to_ascii_lowercase().as_str() {
+            "encoding" => alloc::vec![alloc::vec![text(
+                match self.backend.source().header().text_encoding {
+                    crate::format::TextEncoding::Utf8 => "UTF-8",
+                    crate::format::TextEncoding::Utf16Le => "UTF-16le",
+                    crate::format::TextEncoding::Utf16Be => "UTF-16be",
+                }
+            )]],
+            "database_list" => {
+                let mut rows = alloc::vec![alloc::vec![
+                    Value::Integer(0),
+                    text("main"),
+                    text(&self.main_file),
+                ]];
+                // `temp` occupies seq 1 once it exists; attached databases
+                // begin at seq 2.
+                if self.temp_db.is_some() {
+                    rows.push(alloc::vec![Value::Integer(1), text("temp"), text("")]);
+                }
+                for (i, db) in self.attached.iter().enumerate() {
+                    rows.push(alloc::vec![
+                        Value::Integer((i + 2) as i64),
+                        text(&db.name),
+                        text(&db.file),
+                    ]);
+                }
+                rows
+            }
+            "compile_options" => super::compile_option_names()
+                .iter()
+                .map(|n| alloc::vec![text(n)])
+                .collect(),
+            "collation_list" => vm::codegen::pragma::collation_list_names()
+                .iter()
+                .enumerate()
+                .map(|(i, n)| alloc::vec![Value::Integer(i as i64), text(n)])
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The connection state `sqlite3Pragma` reads while it compiles.
     fn vm_pragma_conn(&self) -> PragmaConn {
         use db_flags::*;
@@ -1388,15 +1187,10 @@ impl Connection {
     /// `PRAGMA` through `execute` on the VM: compile (which may change the
     /// connection, as `sqlite3Pragma` does), then run the program, its
     /// rows discarded.
-    fn vm_route_pragma(&mut self, pr: &Pragma, sql: &str) -> Option<Result<usize>> {
+    fn vm_route_pragma(&mut self, pr: &Pragma, sql: &str) -> Result<usize> {
         let stmt = Statement::Pragma(pr.clone());
-        let prog = match self.vm_compile_ddl(&stmt, sql, false)? {
-            Ok(prog) => prog,
-            Err(e) => return Some(Err(e)),
-        };
-        if let Err(e) = self.vm_apply_pragma_effects(&prog.pragma_effects) {
-            return Some(Err(e));
-        }
+        let prog = self.vm_compile_ddl(&stmt, sql, false)?;
+        self.vm_apply_pragma_effects(&prog.pragma_effects)?;
         let pages = prog.a_op.iter().any(|op| {
             op.opcode == vm::opcodes::OP_SetCookie || op.opcode == vm::opcodes::OP_IncrVacuum
         });
@@ -1421,18 +1215,12 @@ impl Connection {
                 self.vm_pragma.borrow_mut().captured = captured;
                 Ok(())
             });
-            return match r {
-                Err(Error::Unsupported(m)) => {
-                    vm::census::decline(m);
-                    None
-                }
-                r => Some(r.map(|()| 0)),
-            };
+            return r.map(|()| 0);
         }
         // A program that writes pages runs inside a statement savepoint.
         const SP: &str = "\u{0}graphite_pragma";
-        let r = (|| {
-            self.backend.writer()?.savepoint(SP);
+        self.backend.writer()?.savepoint(SP);
+        {
             self.savepoint_attached(SP)?;
             let r = self.vm_run_ddl_program(&prog);
             if r.is_ok() {
@@ -1448,13 +1236,6 @@ impl Connection {
             self.rollback_to_attached(SP)?;
             self.release_attached(SP)?;
             r.map(|_| 0)
-        })();
-        match r {
-            Err(Error::Unsupported(m)) => {
-                vm::census::decline(m);
-                None
-            }
-            r => Some(r),
         }
     }
 }
@@ -1464,8 +1245,8 @@ impl Connection {
     /// may write the database or change the connection) and return its
     /// result rows, as `sqlite3_step` would: `PRAGMA journal_mode = WAL`
     /// answers `wal`, `PRAGMA incremental_vacuum` one empty row per freed
-    /// page. A statement that ran on the legacy engine (or is not a
-    /// `PRAGMA`) returns no columns and no rows.
+    /// page. A statement that is not a `PRAGMA` returns no columns and no
+    /// rows.
     pub fn execute_pragma(&mut self, sql: &str, params: &Params) -> Result<QueryResult> {
         let prev = self.vm_pragma.borrow_mut().captured.replace(QueryResult {
             columns: Vec::new(),

@@ -1,9 +1,8 @@
-//! Differential test for a `main.`-qualified single-table / join `SELECT` running
-//! on the VDBE. The VDBE runs only in a `main`-only context (no attached / temp
-//! database, `main` the resolution default), so a `main.`-qualified *source* is
-//! unambiguous and equivalent to the bare name — it is now stripped and routed on
-//! the VDBE instead of deferring to the tree-walker with every schema qualifier.
-//! Results must match the real `sqlite3` CLI, for which `main.t` == `t`.
+//! Differential test for a `main.`-qualified single-table / join `SELECT`. In a
+//! `main`-only context (no attached / temp database, `main` the resolution
+//! default) a `main.`-qualified *source* is unambiguous and equivalent to the
+//! bare name. Results must match the real `sqlite3` CLI, for which
+//! `main.t` == `t`.
 
 #![cfg(feature = "std")]
 
@@ -36,7 +35,7 @@ fn render(result: &graphitesql::QueryResult) -> String {
                     Value::Null => String::new(),
                     Value::Integer(i) => i.to_string(),
                     Value::Text(s) => String::from(s.as_str()),
-                    Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+                    Value::Real(r) => graphitesql::func::ops::format_real(*r),
                     Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
                 })
                 .collect::<Vec<_>>()
@@ -73,7 +72,7 @@ fn main_qualified_source_matches_sqlite3() {
         // main-qualified join of two main tables
         "SELECT t.b, u.c FROM main.t JOIN main.u ON t.a = u.a ORDER BY t.a",
         "SELECT a FROM main.t NOT INDEXED WHERE a > 1", // main + NOT INDEXED
-        // a three-part `main.t.col` column still defers, but must be correct
+        // a three-part `main.t.col` column reference
         "SELECT main.t.a FROM main.t ORDER BY 1",
     ];
 

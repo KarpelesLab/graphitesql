@@ -36,29 +36,26 @@ fn mixed_case_names_resolve_everywhere() {
     ] {
         c.execute(s).unwrap_or_else(|e| panic!("{s}: {e}"));
     }
-    for vdbe in [false, true] {
-        c.set_use_vdbe(vdbe);
-        assert_eq!(
-            rows(&c, "SELECT count(*) FROM MIXEDCASE"),
-            [[Value::Integer(3)]]
-        );
-        assert_eq!(
-            rows(&c, "SELECT M.val FROM mixedcase m WHERE m.ID = 1"),
-            [[t("a")]]
-        );
-        assert_eq!(
-            rows(&c, "SELECT MIXEDCASE.Val FROM main.mixedCase WHERE id=3"),
-            [[t("z")]]
-        );
-        assert_eq!(rows(&c, "SELECT count(*) FROM vw"), [[Value::Integer(3)]]);
-        assert_eq!(rows(&c, "SELECT * FROM log"), [[t("d")]]);
-        assert_eq!(rows(&c, "SELECT * FROM Aux.OTHER"), [[Value::Integer(1)]]);
-        assert_eq!(rows(&c, "SELECT count(*) FROM tt"), [[Value::Integer(2)]]);
-        assert_eq!(
-            rows(&c, "SELECT name FROM pragma_table_info('MIXEDCASE')"),
-            [[t("Id")], [t("Val")]]
-        );
-    }
+    assert_eq!(
+        rows(&c, "SELECT count(*) FROM MIXEDCASE"),
+        [[Value::Integer(3)]]
+    );
+    assert_eq!(
+        rows(&c, "SELECT M.val FROM mixedcase m WHERE m.ID = 1"),
+        [[t("a")]]
+    );
+    assert_eq!(
+        rows(&c, "SELECT MIXEDCASE.Val FROM main.mixedCase WHERE id=3"),
+        [[t("z")]]
+    );
+    assert_eq!(rows(&c, "SELECT count(*) FROM vw"), [[Value::Integer(3)]]);
+    assert_eq!(rows(&c, "SELECT * FROM log"), [[t("d")]]);
+    assert_eq!(rows(&c, "SELECT * FROM Aux.OTHER"), [[Value::Integer(1)]]);
+    assert_eq!(rows(&c, "SELECT count(*) FROM tt"), [[Value::Integer(2)]]);
+    assert_eq!(
+        rows(&c, "SELECT name FROM pragma_table_info('MIXEDCASE')"),
+        [[t("Id")], [t("Val")]]
+    );
     // Declared spellings are what get stored.
     assert_eq!(
         rows(

@@ -1,10 +1,8 @@
 //! Result parity gate for the SQLite-port VM (`src/vm`): a script of DML and
-//! queries runs three times — on the real `sqlite3` (3.55.0), on graphite with
-//! the VM enabled, and on graphite's legacy executor — and after every
-//! statement each engine's table contents (and every query's rows) must agree.
-//! Every statement marked as a VM statement must actually compile on the VM,
-//! so the run cannot silently fall back to legacy. The VM-written database
-//! must pass the real `PRAGMA integrity_check`.
+//! queries runs twice — on the real `sqlite3` (3.55.0) and on graphite — and
+//! after every statement both engines' table contents (and every query's rows)
+//! must agree. Every statement must compile on the VM. The graphite-written
+//! database must pass the real `PRAGMA integrity_check`.
 
 #![cfg(feature = "std")]
 
@@ -102,9 +100,6 @@ const SCRIPT: &[&str] = &[
     "delete from t",
     "insert into t values(null, 1, 'again')",
 ];
-
-/// Statements in the script the VM declines today (they run on legacy).
-const LEGACY_OK: &[&str] = &["update t set a = 3 where a = 1"];
 
 fn tmpdb(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -208,33 +203,24 @@ fn oracle_dump(db: &Path) -> String {
 }
 
 #[test]
-fn results_match_sqlite_and_legacy() {
+fn results_match_sqlite() {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 CLI not found; skipping");
         return;
     }
-    let (odb, vdb, ldb) = (tmpdb("oracle"), tmpdb("vm"), tmpdb("legacy"));
+    let (odb, vdb) = (tmpdb("oracle"), tmpdb("vm"));
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    let mut legacy = Connection::create(ldb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
-    legacy.set_use_vm(false);
     for ddl in SCHEMA {
         assert_eq!(oracle_run(&odb, ddl), "ok");
         vm.execute(ddl).unwrap();
-        legacy.execute(ddl).unwrap();
     }
     let mut failures = Vec::new();
-    let mut on_vm = 0;
     for sql in SCRIPT {
-        if vm.vm_compiles(sql) {
-            on_vm += 1;
-        } else if !LEGACY_OK.contains(sql) {
+        if !vm.vm_compiles(sql) {
             failures.push(format!("--- {sql}\nVM does not compile it"));
         }
         let want = oracle_run(&odb, sql);
         let (got_vm, err_vm) = graphite_run(&mut vm, sql);
-        let (got_legacy, err_legacy) = graphite_run(&mut legacy, sql);
-        let strip = |s: &str| s.split(':').next().unwrap().to_string();
         let got_norm = if got_vm.starts_with("ok:") {
             "ok".to_string()
         } else {
@@ -245,17 +231,6 @@ fn results_match_sqlite_and_legacy() {
                 "--- {sql}\nsqlite3: {want}\nvm:      {got_vm} {err_vm:?}"
             ));
         }
-        if got_vm != got_legacy || err_vm.as_ref().map(|e| e.0) != err_legacy.as_ref().map(|e| e.0)
-        {
-            failures.push(format!(
-                "--- {sql}\nlegacy: {got_legacy} {err_legacy:?}\nvm:     {got_vm} {err_vm:?}"
-            ));
-        }
-        if let (Some(a), Some(b)) = (&err_vm, &err_legacy)
-            && strip(&a.1) != strip(&b.1)
-        {
-            failures.push(format!("--- {sql}\nerror text: legacy {b:?} vm {a:?}"));
-        }
         if !sql.starts_with("select") {
             let ic = oracle_run(&vdb, "pragma integrity_check");
             if ic != "'ok'" {
@@ -265,15 +240,9 @@ fn results_match_sqlite_and_legacy() {
                 break;
             }
         }
-        let (dv, dl, dor) = (
-            graphite_dump(&vm),
-            graphite_dump(&legacy),
-            oracle_dump(&odb),
-        );
-        if dv != dor || dv != dl {
-            failures.push(format!(
-                "--- after {sql}\nsqlite3:\n{dor}\nvm:\n{dv}\nlegacy:\n{dl}"
-            ));
+        let (dv, dor) = (graphite_dump(&vm), oracle_dump(&odb));
+        if dv != dor {
+            failures.push(format!("--- after {sql}\nsqlite3:\n{dor}\nvm:\n{dv}"));
             // Later dumps would repeat the same divergence.
             break;
         }
@@ -283,15 +252,13 @@ fn results_match_sqlite_and_legacy() {
     if ic != "'ok'" {
         failures.push(format!("integrity_check of the VM database: {ic}"));
     }
-    for p in [&odb, &vdb, &ldb] {
+    for p in [&odb, &vdb] {
         let _ = std::fs::remove_file(p);
     }
     assert!(
         failures.is_empty(),
-        "{} failures ({on_vm} of {} statements ran on the VM):\n{}",
+        "{} failures:\n{}",
         failures.len(),
-        SCRIPT.len(),
         failures.join("\n")
     );
-    eprintln!("{on_vm} of {} statements ran on the VM", SCRIPT.len());
 }

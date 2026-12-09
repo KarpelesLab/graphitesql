@@ -1,21 +1,15 @@
-//! A `FROM` reference naming a **view** now runs on the VDBE. `scan_one` materializes
-//! the view exactly as the tree-walker does (running its stored body), then exposes the
-//! view's output columns — each column's `(affinity, collation)` comes from `try_view`'s
-//! origin resolution, so an outer `WHERE` / `ORDER BY` over a view column coerces just as
-//! it would over the body. Projection / WHERE / aggregate / GROUP BY / HAVING / DISTINCT /
-//! ORDER BY / LIMIT over the view, a view joined to a base table, and a join- or
-//! compound-bodied view all run without falling back.
+//! A `FROM` reference naming a **view**: the view's output columns keep each
+//! column's `(affinity, collation)` from its origin, so an outer `WHERE` / `ORDER BY`
+//! over a view column coerces just as it would over the body. Projection / WHERE /
+//! aggregate / GROUP BY / HAVING / DISTINCT / ORDER BY / LIMIT over the view, a view
+//! joined to a base table, and a join- or compound-bodied view are covered.
 //!
-//! A view column carrying a *non-BINARY* collation flows through to the VDBE's
-//! collation-aware compare / GROUP BY / DISTINCT / aggregate paths (like a base-table
-//! column), so a `NOCASE` view column runs — see `nocase_view_column_runs_on_vdbe`.
+//! A view column carrying a *non-BINARY* collation is honoured by compare / GROUP BY /
+//! DISTINCT / aggregate paths (like a base-table column) — see `nocase_view_column`.
 //!
-//! A view has no rowid, so a `rowid` reference over the view resolves to nothing and the
-//! query defers (like a derived table) — but a view body that *projects* `rowid` under an
-//! alias exposes an ordinary column that runs.
+//! A view body that *projects* `rowid` under an alias exposes an ordinary column.
 //!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE handled the
-//! view source. Checked against the tree-walker and sqlite3 3.50.4.
+//! Checked against the sqlite3 3.55 CLI.
 
 #![cfg(feature = "std")]
 
@@ -74,79 +68,83 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
 
-#[test]
-fn view_source_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the VDBE scanned the view.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
+/// Run `q` on graphite connection `c` and on a fresh sqlite3 `:memory:` database
+/// initialised with `setup`; the rows must match.
+fn assert_matches_sqlite3(c: &Connection, setup: &str, q: &str) {
+    let got: Vec<Vec<String>> = c
+        .query(q)
+        .unwrap_or_else(|e| panic!("graphite failed on {q}: {e}"))
+        .rows
+        .iter()
+        .map(|r| r.iter().map(render).collect())
+        .collect();
+    let out = Command::new("sqlite3")
+        .arg(":memory:")
+        .arg("-ascii")
+        .arg(format!("{setup}{q};"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "sqlite3 failed on {q}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let want: Vec<Vec<String>> = text
+        .split('\u{1e}')
+        .filter(|r| !r.is_empty())
+        .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
+        .collect();
+    assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
+}
+
+fn sqlite3_available() -> bool {
+    if Command::new("sqlite3").arg("--version").output().is_err() {
+        eprintln!("sqlite3 not found; skipping");
+        return false;
     }
+    true
 }
 
 #[test]
 fn view_source_matches_sqlite3() {
-    if Command::new("sqlite3").arg("--version").output().is_err() {
-        eprintln!("sqlite3 not found; skipping");
+    if !sqlite3_available() {
         return;
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
-            .unwrap()
-            .rows
-            .iter()
-            .map(|r| r.iter().map(render).collect())
-            .collect();
-        let out = Command::new("sqlite3")
-            .arg(":memory:")
-            .arg("-ascii")
-            .arg(format!("{SETUP}{q};"))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "sqlite3 failed on {q}");
-        let text = String::from_utf8(out.stdout).unwrap();
-        let want: Vec<Vec<String>> = text
-            .split('\u{1e}')
-            .filter(|r| !r.is_empty())
-            .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
-            .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_matches_sqlite3(&c, SETUP, q);
     }
 }
 
+const NOCASE_SETUP: &str = "\
+    CREATE TABLE w(k TEXT COLLATE NOCASE, val INTEGER);\n\
+    INSERT INTO w VALUES ('A',1),('a',2),('b',3);\n\
+    CREATE VIEW vw AS SELECT k, val FROM w;\n";
+
 #[test]
-fn nocase_view_column_runs_on_vdbe() {
+fn nocase_view_column() {
+    if !sqlite3_available() {
+        return;
+    }
     let mut c = conn();
-    c.execute("CREATE TABLE w(k TEXT COLLATE NOCASE, val INTEGER)")
-        .unwrap();
-    c.execute("INSERT INTO w VALUES ('A',1),('a',2),('b',3)")
-        .unwrap();
-    c.execute("CREATE VIEW vw AS SELECT k, val FROM w").unwrap();
-    // A view column carrying a non-BINARY collation now flows through to the VDBE's
-    // collation-aware compare / GROUP / DISTINCT paths (like a base-table column), so
-    // these run on the VDBE and honour NOCASE — `k='a'` matches 'A' and 'a', DISTINCT
-    // folds them together — matching the tree-walker and SQLite.
+    for stmt in NOCASE_SETUP.split(';') {
+        let s = stmt.trim();
+        if !s.is_empty() {
+            c.execute(s).unwrap();
+        }
+    }
+    // A view column carrying a non-BINARY collation is honoured by compare /
+    // GROUP / DISTINCT paths (like a base-table column): `k='a'` matches 'A' and
+    // 'a', DISTINCT folds them together.
+    let setup = format!("{SETUP}{NOCASE_SETUP}");
     for q in [
         "SELECT k FROM vw WHERE k = 'a' ORDER BY val",
         "SELECT DISTINCT k FROM vw ORDER BY k",
         "SELECT k, count(*) FROM vw GROUP BY k ORDER BY k",
         "SELECT count(DISTINCT k) FROM vw",
     ] {
-        let got = c
-            .query_vdbe(q)
-            .unwrap_or_else(|e| panic!("expected VDBE to run {q}: {e}"));
-        assert_eq!(
-            got.rows,
-            c.query(q).unwrap().rows,
-            "VDBE vs tree-walker on {q}"
-        );
+        assert_matches_sqlite3(&c, &setup, q);
     }
 }

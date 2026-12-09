@@ -69,9 +69,8 @@ fn fmt(v: &Value) -> String {
     }
 }
 
-fn graphite(setup: &str, use_vdbe: bool) -> Connection {
+fn graphite(setup: &str) -> Connection {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vdbe(use_vdbe);
     for stmt in setup.split(';') {
         if !stmt.trim().is_empty() {
             c.execute(stmt).unwrap();
@@ -105,20 +104,17 @@ fn graphite_rows(c: &Connection, sql: &str) -> String {
 /// Assert graphite's EQP for `sql` matches the STAT4 oracle exactly.
 fn assert_plan(bin: &PathBuf, setup: &str, sql: &str) {
     let want = oracle_plan(bin, setup, sql);
-    let c = graphite(setup, true);
+    let c = graphite(setup);
     let got = graphite_plan(&c, sql);
     assert_eq!(got, want, "plan diverged for `{sql}`");
 }
 
-/// Assert graphite's rows (drive-order-sensitive, exact) match the oracle on both
-/// VDBE modes.
+/// Assert graphite's rows (drive-order-sensitive, exact) match the oracle.
 fn assert_rows(bin: &PathBuf, setup: &str, sql: &str) {
     let want = oracle_run(bin, &format!("{setup}\n{sql};"));
-    for &vdbe in &[true, false] {
-        let c = graphite(setup, vdbe);
-        let got = graphite_rows(&c, sql);
-        assert_eq!(got, want, "rows diverged (use_vdbe={vdbe}) for `{sql}`");
-    }
+    let c = graphite(setup);
+    let got = graphite_rows(&c, sql);
+    assert_eq!(got, want, "rows diverged for `{sql}`");
 }
 
 /// A huge table (1000 rows) declared FIRST joined to a tiny one (5 rows) declared
@@ -143,7 +139,7 @@ fn both_secondary_index_seekable_drives_smaller() {
     // Declared big,small: sqlite drives small (SCAN small), seeks big by index.
     let sql = "SELECT * FROM big JOIN small ON big.k=small.k";
     assert_plan(&bin, IDX, sql);
-    let c = graphite(IDX, true);
+    let c = graphite(IDX);
     let plan = graphite_plan(&c, sql);
     assert_eq!(plan[0], "SCAN small", "drives the smaller table: {plan:?}");
     assert!(
@@ -167,7 +163,7 @@ fn already_optimal_declaration_order_not_flipped() {
     // matches the oracle (SCAN small, SEARCH big).
     let sql = "SELECT * FROM small JOIN big ON big.k=small.k";
     assert_plan(&bin, IDX, sql);
-    let c = graphite(IDX, true);
+    let c = graphite(IDX);
     assert_eq!(graphite_plan(&c, sql)[0], "SCAN small");
 }
 
@@ -181,7 +177,7 @@ fn both_rowid_seekable_drives_smaller() {
     // smaller (second) table and seeks the first by rowid.
     let sql = "SELECT * FROM big JOIN small ON big.id=small.id";
     assert_plan(&bin, IDX, sql);
-    let c = graphite(IDX, true);
+    let c = graphite(IDX);
     let plan = graphite_plan(&c, sql);
     assert_eq!(plan[0], "SCAN small", "drives the smaller table: {plan:?}");
     assert_eq!(plan[1], "SEARCH big USING INTEGER PRIMARY KEY (rowid=?)");
@@ -227,7 +223,7 @@ fn no_analyze_keeps_declaration_order() {
                    INSERT INTO small SELECT i,i,i FROM c;";
     let sql = "SELECT * FROM big JOIN small ON big.k=small.k";
     assert_plan(&bin, setup, sql);
-    let c = graphite(setup, true);
+    let c = graphite(setup);
     assert_eq!(
         graphite_plan(&c, sql)[0],
         "SCAN big",
@@ -260,7 +256,7 @@ fn three_table_drives_smallest_by_cost() {
     // oracle, and the rows come out in v's drive order.
     let sql = "SELECT * FROM u JOIN v ON u.x=v.p JOIN w ON u.x=w.r";
     assert_plan(&bin, HUB3, sql);
-    let c = graphite(HUB3, true);
+    let c = graphite(HUB3);
     assert_eq!(
         graphite_plan(&c, sql)[0],
         "SCAN v",
@@ -298,12 +294,10 @@ fn three_table_no_analyze_declaration_order() {
         .map(str::to_string)
         .collect();
     want.sort();
-    for &vdbe in &[true, false] {
-        let c = graphite(setup, vdbe);
-        let mut got: Vec<String> = graphite_rows(&c, sql).lines().map(str::to_string).collect();
-        got.sort();
-        assert_eq!(got, want, "row set diverged (use_vdbe={vdbe})");
-    }
+    let c = graphite(setup);
+    let mut got: Vec<String> = graphite_rows(&c, sql).lines().map(str::to_string).collect();
+    got.sort();
+    assert_eq!(got, want, "row set diverged");
 }
 
 #[test]

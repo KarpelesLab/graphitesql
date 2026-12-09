@@ -1,17 +1,9 @@
 //! A bare-aggregate `SELECT` (no GROUP BY) whose projection is more than a single
-//! aggregate call now runs on the VDBE. `compile_aggregate_select` became
-//! binding-driven: it folds every distinct aggregate referenced by the projection
-//! (and HAVING) into a slot, then compiles each projection expression against those
-//! finalized registers. So a constant column beside an aggregate (`SELECT 'total',
+//! aggregate call: a constant column beside an aggregate (`SELECT 'total',
 //! count(*)`), an aggregate wrapped in arithmetic (`SELECT sum(a)*2`), several
-//! aggregates in one term (`SELECT sum(a)+count(*)`), and a CASE/`||` over an
-//! aggregate all run — the router now routes on a *deep* aggregate check
-//! (`expr_has_aggregate`), not just a top-level `count(*)`.
-//!
-//! A bare (non-aggregate) column in the projection has no per-row value in a bare
-//! aggregate, so it still defers (asserted). `query_vdbe` errors on any fallback, so
-//! a passing query proves the VDBE ran it. Checked against the tree-walker and
-//! sqlite3 3.50.4.
+//! aggregates in one term (`SELECT sum(a)+count(*)`), a CASE/`||` over an
+//! aggregate, and a bare (non-aggregate) column beside an aggregate. Every query
+//! is checked against the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
@@ -62,63 +54,63 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
 }
 
-#[test]
-fn mixed_projection_aggregate_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the VDBE folded and emitted.
-        let got = c
-            .query_vdbe(q)
-            .unwrap_or_else(|e| panic!("expected VDBE to run {q}: {e}"));
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got.rows, want, "VDBE vs tree-walker diverged on {q}");
-    }
+fn sqlite3_available() -> bool {
+    Command::new("sqlite3").arg("--version").output().is_ok()
+}
+
+/// Run `q` on graphite and on the sqlite3 CLI (both over `SETUP`) and assert
+/// the rendered rows agree.
+fn check(c: &Connection, q: &str) {
+    let got: Vec<Vec<String>> = c
+        .query(q)
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+        .rows
+        .iter()
+        .map(|r| r.iter().map(render).collect())
+        .collect();
+    let out = Command::new("sqlite3")
+        .arg(":memory:")
+        .arg("-ascii")
+        .arg(format!("{SETUP}{q};"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "sqlite3 failed on {q}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    let want: Vec<Vec<String>> = text
+        .split('\u{1e}')
+        .filter(|r| !r.is_empty())
+        .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
+        .collect();
+    assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
 }
 
 #[test]
-fn bare_column_in_bare_aggregate_still_defers() {
+fn bare_column_in_bare_aggregate_matches_sqlite3() {
+    if !sqlite3_available() {
+        eprintln!("sqlite3 not found; skipping");
+        return;
+    }
+    // A bare (non-aggregate) column in a bare aggregate takes its value from the
+    // last row the aggregate visited, as in SQLite.
     let c = conn();
-    // A bare (non-aggregate) column in a bare aggregate has no per-row value, so the
-    // VDBE defers and the tree-walker (which picks an arbitrary row, per SQLite)
-    // handles it.
     for q in ["SELECT b, count(*) FROM t", "SELECT a, sum(a) FROM t"] {
-        assert!(c.query_vdbe(q).is_err(), "expected VDBE fallback for {q}");
+        check(&c, q);
     }
 }
 
 #[test]
 fn mixed_projection_aggregate_matches_sqlite3() {
-    if Command::new("sqlite3").arg("--version").output().is_err() {
+    if !sqlite3_available() {
         eprintln!("sqlite3 not found; skipping");
         return;
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
-            .unwrap()
-            .rows
-            .iter()
-            .map(|r| r.iter().map(render).collect())
-            .collect();
-        let out = Command::new("sqlite3")
-            .arg(":memory:")
-            .arg("-ascii")
-            .arg(format!("{SETUP}{q};"))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "sqlite3 failed on {q}");
-        let text = String::from_utf8(out.stdout).unwrap();
-        let want: Vec<Vec<String>> = text
-            .split('\u{1e}')
-            .filter(|r| !r.is_empty())
-            .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
-            .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        check(&c, q);
     }
 }

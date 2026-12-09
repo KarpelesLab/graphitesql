@@ -73,9 +73,7 @@ pub struct InsertParse {
     pub p_returning: Option<Returning>,
 }
 
-/// The table shapes [`sqlite3_insert`] handles: every ordinary table
-/// (foreign keys only matter with enforcement on, which the router keeps on
-/// the legacy engine).
+/// The table shapes [`sqlite3_insert`] handles: every ordinary table.
 fn check_insert_table(tab: &Table) -> Result<()> {
     super::build::sqlite3_is_read_only(tab)
 }

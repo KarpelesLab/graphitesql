@@ -1,7 +1,7 @@
 //! Issue #29: SQLite only calls a user function while executing, with the real
 //! arguments — never a preparatory "probe" call (e.g. with NULLs). Expected
 //! call sequences match SQLite's (checked with a logging function).
-use graphitesql::exec::eval::Params;
+use graphitesql::Params;
 use graphitesql::{Connection, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -47,13 +47,10 @@ fn user_function_sees_only_real_calls() {
             vec![vec![i(1)], vec![i(2)], vec![i(1)], vec![i(2)]],
         ),
     ];
-    for vdbe in [false, true] {
-        c.set_use_vdbe(vdbe);
-        for (sql, want) in &cases {
-            log.borrow_mut().clear();
-            c.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-            assert_eq!(&*log.borrow(), want, "{sql} (vdbe={vdbe})");
-        }
+    for (sql, want) in &cases {
+        log.borrow_mut().clear();
+        c.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(&*log.borrow(), want, "{sql}");
     }
     for (sql, want) in [
         ("INSERT INTO t VALUES(f(3))", vec![vec![i(3)]]),

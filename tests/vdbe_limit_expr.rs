@@ -1,10 +1,7 @@
-//! VDBE track: non-constant `LIMIT`/`OFFSET`. Previously the VDBE compiler only
-//! accepted a constant integer LIMIT/OFFSET and deferred everything else to the
-//! tree-walker. It now compiles the LIMIT/OFFSET expression into a register and
-//! coerces it with `Op::MustBeInt` (SQLite's `computeLimitRegisters`), so an
-//! arithmetic / string / function / folded-subquery count runs on the VDBE.
-//! `query_vdbe` FORCES the VDBE and errors on fallback, so these assertions prove
-//! the VDBE — not the tree-walker — produced the result.
+//! Non-constant `LIMIT`/`OFFSET`: the expression is compiled into a register and
+//! coerced with `MustBeInt` (SQLite's `computeLimitRegisters`), so an
+//! arithmetic / string / function / subquery count works, and a non-integer
+//! value raises `datatype mismatch`, as in sqlite3.
 #![cfg(feature = "std")]
 use graphitesql::{Connection, Error, Value};
 
@@ -17,7 +14,7 @@ fn setup() -> Connection {
 }
 
 fn ints(c: &Connection, sql: &str) -> Vec<i64> {
-    c.query_vdbe(sql)
+    c.query(sql)
         .unwrap()
         .rows
         .into_iter()
@@ -29,7 +26,7 @@ fn ints(c: &Connection, sql: &str) -> Vec<i64> {
 }
 
 #[test]
-fn non_constant_limit_offset_run_on_vdbe() {
+fn non_constant_limit_offset() {
     let c = setup();
     // Arithmetic, string-coerced, and function LIMIT.
     assert_eq!(ints(&c, "SELECT x FROM t ORDER BY x LIMIT 2+1"), [1, 2, 3]);
@@ -76,17 +73,17 @@ fn non_constant_limit_offset_run_on_vdbe() {
 }
 
 #[test]
-fn non_integer_limit_offset_is_datatype_mismatch_on_vdbe() {
+fn non_integer_limit_offset_is_datatype_mismatch() {
     let c = setup();
     // A fractional real, NULL, non-numeric text, and a NULL OFFSET are all
-    // SQLite's `datatype mismatch` (SQLITE_MISMATCH), raised by `Op::MustBeInt`.
+    // SQLite's `datatype mismatch` (SQLITE_MISMATCH), raised by `MustBeInt`.
     for sql in [
         "SELECT x FROM t LIMIT 2.9",
         "SELECT x FROM t LIMIT NULL",
         "SELECT x FROM t LIMIT 'abc'",
         "SELECT x FROM t LIMIT 2 OFFSET NULL",
     ] {
-        match c.query_vdbe(sql).unwrap_err() {
+        match c.query(sql).unwrap_err() {
             Error::Error(m) => assert_eq!(m, "datatype mismatch", "for `{sql}`"),
             other => panic!("`{sql}`: expected datatype mismatch, got {other:?}"),
         }

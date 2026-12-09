@@ -102,7 +102,6 @@ fn parity(name: &str, statements: &[&str]) {
             .unwrap_or(4096);
         let vfs = graphitesql::vfs::std_file::StdVfs::new();
         let mut c = Connection::create_vfs(&vfs, &g_db, page_size).unwrap();
-        c.set_use_vm(true);
         for st in statements {
             c.execute_batch(st)
                 .unwrap_or_else(|e| panic!("{name}: graphitesql failed on {st}: {e}"));

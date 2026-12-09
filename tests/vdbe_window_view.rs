@@ -1,21 +1,13 @@
-//! A window-function `SELECT` whose `FROM` source is a **view** now runs on the VDBE
-//! (Track B5c-4 extension). `run_window_vdbe` resolves the view's per-column
-//! `(affinity, collation)` through `try_view` — the same model the non-window view
-//! scan exposes — and the base scan materializes the view body through `scan_one`, so
-//! columns and rows stay in lockstep. The window evaluation itself runs in the shared
-//! `finish_from_rows` tail, exactly as for a plain-table window source.
+//! A window-function `SELECT` whose `FROM` source is a **view**: the view's
+//! per-column `(affinity, collation)` flows into the window evaluation exactly
+//! as for a plain-table window source.
 //!
-//! A view column carrying a *non-BINARY* collation now runs — its collation flows
-//! through to the VDBE's collation-aware paths (see
-//! `nocase_view_column_window_runs_on_vdbe`).
+//! A view column carrying a *non-BINARY* collation keeps it (see
+//! `nocase_view_column_window`). A view has no rowid, so a `rowid` reference
+//! over it is an error (as in SQLite); a view body that *projects* `rowid`
+//! under an alias exposes an ordinary column.
 //!
-//! Deferred to the tree-walker (asserted separately), never run wrong:
-//!   * a `rowid` reference over the view — a view has no rowid, so (like a derived /
-//!     CTE window source) any `rowid`/`_rowid_`/`oid` reference defers. A view body
-//!     that *projects* `rowid` under an alias exposes an ordinary column that runs.
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE handled the
-//! view window source. Checked against the tree-walker and sqlite3 3.50.4.
+//! Checked against the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
@@ -67,19 +59,8 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
-    }
-}
-
-#[test]
-fn window_view_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the VDBE scanned the view.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
     }
 }
 
@@ -91,8 +72,8 @@ fn window_view_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -111,36 +92,46 @@ fn window_view_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }
 
 #[test]
-fn nocase_view_column_window_runs_on_vdbe() {
+fn nocase_view_column_window() {
     let mut c = conn();
     c.execute("CREATE TABLE w(k TEXT COLLATE NOCASE, val INTEGER)")
         .unwrap();
     c.execute("INSERT INTO w VALUES ('A',1),('b',2)").unwrap();
     c.execute("CREATE VIEW vw AS SELECT k, val FROM w").unwrap();
-    // The view column `k` carries NOCASE; its collation flows through to the VDBE, so
-    // the windowed query over the view (with an ORDER BY on the collated column) runs
-    // there — matching the tree-walker and SQLite.
+    // The view column `k` carries NOCASE, so the windowed query over the view
+    // (with an ORDER BY on the collated column) sorts case-insensitively —
+    // matching SQLite (values verified against the sqlite3 3.55 CLI).
     let q = "SELECT k, count(*) OVER () FROM vw ORDER BY 1";
     let got = c
-        .query_vdbe(q)
-        .unwrap_or_else(|e| panic!("expected VDBE to run {q}: {e}"));
+        .query(q)
+        .unwrap_or_else(|e| panic!("expected graphite to run {q}: {e}"));
     assert_eq!(
         got.rows,
-        c.query(q).unwrap().rows,
-        "VDBE vs tree-walker on {q}"
+        vec![
+            vec![Value::Text("A".into()), Value::Integer(2)],
+            vec![Value::Text("b".into()), Value::Integer(2)],
+        ],
+        "{q}"
     );
 }
 
 #[test]
-fn rowid_over_view_window_defers() {
+fn rowid_over_view_window_is_an_error() {
     let c = conn();
-    // A view has no rowid; a `rowid` reference in the window query defers (the VDBE
-    // base scan supplies no per-row rowid for a view source).
-    let q = "SELECT g, sum(n) OVER () FROM vt WHERE rowid > 0";
-    assert!(c.query_vdbe(q).is_err(), "expected VDBE fallback for {q}");
+    // A view has no rowid: sqlite3 rejects these with "no such column: rowid".
+    for q in [
+        "SELECT g, sum(n) OVER () FROM vt WHERE rowid > 0",
+        "SELECT g FROM vt WHERE rowid > 0",
+    ] {
+        let err = c.query(q).expect_err(q);
+        assert!(
+            err.to_string().contains("no such column: rowid"),
+            "unexpected error for {q}: {err}"
+        );
+    }
 }

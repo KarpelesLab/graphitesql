@@ -3,11 +3,10 @@
 //!
 //! * an `EXPLAIN` corpus whose listings must be byte-identical to the real
 //!   `sqlite3` (3.55.0) engine;
-//! * a result script run on the oracle, on graphite with the VM forced on and
-//!   on graphite's legacy executor, whose rows (and table contents after
-//!   writes, plus the oracle's `PRAGMA integrity_check` of the VM-written
-//!   file) must agree. Every script statement must compile on the VM unless
-//!   it is listed in `LEGACY_OK`.
+//! * a result script run on the oracle and on graphite, whose rows (and
+//!   table contents after writes, plus the oracle's `PRAGMA integrity_check`
+//!   of the graphite-written file) must agree. Every script statement must
+//!   compile on the VM.
 
 #![cfg(feature = "std")]
 
@@ -173,50 +172,6 @@ const SCRIPT: &[&str] = &[
     "select * from u",
 ];
 
-/// Statements the VM declines today because a WHERE-clause `IN` term needs
-/// the planner (whereexpr.c `exprAnalyze` of `TK_IN`), which is not ported
-/// yet: they run on legacy. In the `EXPLAIN` corpus they are compared only
-/// once they compile, so they start being checked as soon as the planner
-/// accepts them.
-const LEGACY_OK: &[&str] = &[
-    // An IN term driving a loop, and splitting a row-value WHERE term into
-    // its columns (whereexpr.c), are not ported by the planner yet.
-    "select a, x from t join u on a = x where x in (1, 2, 3)",
-    "select a, x from t, u where (a, b) = (x, y) and coalesce(z, c) <> 'q'",
-    // The planner does not port the LIKE/GLOB optimization (whereexpr.c
-    // isLikeOrGlob) yet and declines any LIKE/GLOB WHERE term.
-    "select x from u where z like 'q%'",
-    "select x from u where z glob 'q*'",
-    "select x from u where z glob '*z*'",
-    "update u set x = abs(x) where z like 'a%'",
-    "update u set y = round(y * 2) where z like 'a%'",
-    "select x from u where x in (1, 2, 3)",
-    "select x from u where x not in (1, 2, 3)",
-    "select x from u where x in (1, y)",
-    "select c from t where c in ('a', 'b', 'c', 'd')",
-    "update u set z = upper(z) where x in (1, 2, 3)",
-    "delete from u where x in (1, 2, 3, 4)",
-    "select x from u where x in (1, 4, 9)",
-    "select x from u where x not in (1, 4, 9)",
-    "select c from t where c in ('a', 'c', 'q', 'r')",
-    "select a, x from t, u where a = x and upper(c) <> 'Q'",
-    "select a, x, max(a, x) from t, u where x = a and c in ('a', 'b', 'd', 'e')",
-    "select a, k, v from t left join n on c = lower(k) where abs(a) > 0",
-    "select a, x from t, u where (a, c) <> (x, z) and x in (1, 4, 9)",
-    "update u set z = upper(z) where x in (1, 4, 9)",
-    "delete from u where x in (2, 3)",
-];
-
-/// Statements where graphite's legacy executor diverges from sqlite3 (its
-/// scalar `min()`/`max()` ignore the arguments' collation; it picks another
-/// join order, so unordered rows come out differently): the VM is compared
-/// with the oracle only.
-const LEGACY_DIFFERS: &[&str] = &[
-    "select a, x from t, u where (a, c) <> (x, z) and x in (1, 4, 9)",
-    "select nullif(z, 'ABC' collate nocase), max(z collate nocase, 'ZZ'), max(z, 'ZZ') from u",
-    "select min(k, 'b'), max('B', k), nullif(k, 'apple') from n",
-];
-
 fn tmpdb(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!("graphite-vm-expr-{}-{tag}.db", std::process::id()));
@@ -292,9 +247,6 @@ fn expr_explain_matches_sqlite() {
     for sql in EXPLAIN_CORPUS {
         let want = oracle_explain(&db, sql);
         let got = graphite_explain(&db, sql);
-        if LEGACY_OK.contains(sql) && got == "VM does not compile it" {
-            continue;
-        }
         if want != got {
             failures.push(format!(
                 "--- {sql}\n=== sqlite3:\n{want}\n=== graphite:\n{got}\n"
@@ -404,32 +356,27 @@ fn oracle_dump(db: &Path) -> String {
 }
 
 #[test]
-fn expr_results_match_sqlite_and_legacy() {
+fn expr_results_match_sqlite() {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 CLI not found; skipping");
         return;
     }
-    let (odb, vdb, ldb) = (tmpdb("oracle"), tmpdb("vm"), tmpdb("legacy"));
+    let (odb, vdb) = (tmpdb("oracle"), tmpdb("vm"));
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    let mut legacy = Connection::create(ldb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
-    legacy.set_use_vm(false);
     for ddl in SCHEMA {
         assert_eq!(oracle_run(&odb, ddl), "ok");
         vm.execute(ddl).unwrap();
-        legacy.execute(ddl).unwrap();
     }
     let mut failures = Vec::new();
     let mut on_vm = 0;
     for sql in SCRIPT {
         if vm.vm_compiles(sql) {
             on_vm += 1;
-        } else if !LEGACY_OK.contains(sql) {
+        } else {
             failures.push(format!("--- {sql}\nVM does not compile it"));
         }
         let want = oracle_run(&odb, sql);
         let (got_vm, err_vm) = graphite_run(&mut vm, sql);
-        let (got_legacy, err_legacy) = graphite_run(&mut legacy, sql);
         let got_norm = if got_vm.starts_with("ok:") {
             "ok".to_string()
         } else {
@@ -438,14 +385,6 @@ fn expr_results_match_sqlite_and_legacy() {
         if want != got_norm {
             failures.push(format!(
                 "--- {sql}\nsqlite3: {want}\nvm:      {got_vm} {err_vm:?}"
-            ));
-        }
-        if !LEGACY_DIFFERS.contains(sql)
-            && (got_vm != got_legacy
-                || err_vm.as_ref().map(|e| e.0) != err_legacy.as_ref().map(|e| e.0))
-        {
-            failures.push(format!(
-                "--- {sql}\nlegacy: {got_legacy} {err_legacy:?}\nvm:     {got_vm} {err_vm:?}"
             ));
         }
         if !sql.starts_with("select") {
@@ -457,15 +396,9 @@ fn expr_results_match_sqlite_and_legacy() {
                 break;
             }
         }
-        let (dv, dl, dor) = (
-            graphite_dump(&vm),
-            graphite_dump(&legacy),
-            oracle_dump(&odb),
-        );
-        if dv != dor || dv != dl {
-            failures.push(format!(
-                "--- after {sql}\nsqlite3:\n{dor}\nvm:\n{dv}\nlegacy:\n{dl}"
-            ));
+        let (dv, dor) = (graphite_dump(&vm), oracle_dump(&odb));
+        if dv != dor {
+            failures.push(format!("--- after {sql}\nsqlite3:\n{dor}\nvm:\n{dv}"));
             break;
         }
     }
@@ -474,7 +407,7 @@ fn expr_results_match_sqlite_and_legacy() {
     if ic != "'ok'" {
         failures.push(format!("integrity_check of the VM database: {ic}"));
     }
-    for p in [&odb, &vdb, &ldb] {
+    for p in [&odb, &vdb] {
         let _ = std::fs::remove_file(p);
     }
     assert!(

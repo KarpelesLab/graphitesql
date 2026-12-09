@@ -15,7 +15,7 @@
 //! `no_std` crate has no portable access to; those forms return `NULL` rather
 //! than a wrong answer. With the `std` feature a real clock is wired in.
 
-use super::eval;
+use super::ops as eval;
 use crate::value::Value;
 use alloc::string::String;
 use alloc::vec::Vec;

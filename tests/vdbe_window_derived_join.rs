@@ -1,23 +1,9 @@
 //! A window-function `SELECT` whose `FROM` is a **join containing a derived subquery**
-//! now runs on the VDBE. `static_scope_columns` reads no rows and reports such a join
-//! as unknown; `window_join_source_columns` then resolves each source's columns exactly
-//! as the base scan exposes them — a plain table via `table_meta`, a view via
-//! `try_view`, a visible-masked TVF via `tvf_rows`, and a **derived subquery via
-//! `window_source_columns`** (the same `(affinity, collation)` model the single-source
-//! derived window path uses) — and the column-qualified `SELECT *` base scan
-//! materializes the joined rows. The window evaluation runs in the shared
-//! `finish_from_rows` tail.
+//! (joined to a plain table, a view, a table-valued function, another derived
+//! source, or a `NATURAL` join), plus a derived column carrying a *non-BINARY*
+//! collation (see `nocase_derived_in_join_window`).
 //!
-//! A derived column carrying a *non-BINARY* collation now runs — its collation flows
-//! through to the VDBE's collation-aware paths (see
-//! `nocase_derived_in_join_window_runs_on_vdbe`).
-//!
-//! Deferred to the tree-walker (asserted separately), never run wrong:
-//!   * a `NATURAL`/`USING` join (coalesced columns) — still resolved structurally.
-//!   * a `rowid` reference (a joined row has no single rowid).
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE handled the
-//! derived join window source. Checked against the tree-walker and sqlite3 3.50.4.
+//! Checked against the sqlite3 3.55 CLI.
 
 #![cfg(feature = "std")]
 
@@ -51,6 +37,8 @@ const QUERIES: &[&str] = &[
     // A derived source whose own body is a join.
     "SELECT x.g, sum(x.n) OVER () FROM (SELECT t.g, t.n FROM t JOIN u ON t.g = u.g) x \
      JOIN u ON x.g = u.g ORDER BY 1, 2",
+    // A NATURAL join (coalesced column) with a derived source.
+    "SELECT g, m, sum(n) OVER () FROM (SELECT g, n FROM t) x NATURAL JOIN u ORDER BY 1, 2",
 ];
 
 fn conn() -> Connection {
@@ -69,18 +57,8 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
-    }
-}
-
-#[test]
-fn window_derived_join_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
     }
 }
 
@@ -92,8 +70,8 @@ fn window_derived_join_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -112,26 +90,25 @@ fn window_derived_join_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }
 
 #[test]
-fn nocase_derived_in_join_window_runs_on_vdbe() {
+fn nocase_derived_in_join_window() {
     let mut c = conn();
     c.execute("CREATE TABLE w(k TEXT COLLATE NOCASE, v INTEGER)")
         .unwrap();
     c.execute("INSERT INTO w VALUES ('A',1),('b',2)").unwrap();
-    // The derived column `k` carries NOCASE; its origin resolves through the derived
-    // body, so the collation flows through to the VDBE and the windowed join query
-    // runs there — matching the tree-walker and SQLite.
+    // The derived column `k` carries NOCASE; its origin resolves through the
+    // derived body. Expected rows verified against sqlite3 3.55.
     let q = "SELECT x.k, count(*) OVER () FROM (SELECT k, v FROM w) x JOIN u ON x.v = u.g";
-    let got = c
-        .query_vdbe(q)
-        .unwrap_or_else(|e| panic!("expected VDBE to run {q}: {e}"));
-    assert_eq!(
-        got.rows,
-        c.query(q).unwrap().rows,
-        "VDBE vs tree-walker on {q}"
-    );
+    let got: Vec<Vec<String>> = c
+        .query(q)
+        .unwrap_or_else(|e| panic!("expected {q} to run: {e}"))
+        .rows
+        .iter()
+        .map(|r| r.iter().map(render).collect())
+        .collect();
+    assert_eq!(got, [["A", "3"], ["b", "3"], ["b", "3"]], "{q}");
 }

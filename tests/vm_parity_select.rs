@@ -5,9 +5,9 @@
 //! * `explain_matches_sqlite`: `EXPLAIN` of every corpus statement must be
 //!   byte-identical to the `sqlite3` 3.55.0 oracle, and the statement must
 //!   compile on the VM.
-//! * `results_match_sqlite`: every query of the script runs on the VM (forced
-//!   on, and it must compile there), on graphite's legacy executor and on the
-//!   oracle; the VM's rows must equal the oracle's, row order included.
+//! * `results_match_sqlite`: every query of the script runs on graphite (it
+//!   must compile on the VM) and on the oracle; the rows must be equal, row
+//!   order included.
 
 #![cfg(feature = "std")]
 
@@ -436,35 +436,23 @@ fn results_match_sqlite() {
         eprintln!("sqlite3 3.55 CLI not found; skipping");
         return;
     }
-    let (odb, vdb, ldb) = (tmpdb("oracle"), tmpdb("vm"), tmpdb("legacy"));
+    let (odb, vdb) = (tmpdb("oracle"), tmpdb("vm"));
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    let mut legacy = Connection::create(ldb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
-    legacy.set_use_vm(false);
     for sql in SCHEMA.iter().chain(DATA) {
         assert_eq!(oracle_run(&odb, sql), "ok", "{sql}");
         vm.execute(sql).unwrap();
-        legacy.execute(sql).unwrap();
     }
     let mut failures = Vec::new();
-    let mut legacy_diffs = 0;
     for sql in QUERIES {
         if !vm.vm_compiles(sql) {
             failures.push(format!("--- {sql}\nVM does not compile it"));
         }
         let want = oracle_run(&odb, sql);
         let (got_vm, err_vm) = graphite_query(&vm, sql);
-        let (got_legacy, _) = graphite_query(&legacy, sql);
         if want != got_vm {
             failures.push(format!(
                 "--- {sql}\nsqlite3: {want}\nvm:      {got_vm} {err_vm:?}"
             ));
-        }
-        if got_legacy != want {
-            // The legacy engine is being retired: its divergences are
-            // reported, not enforced.
-            legacy_diffs += 1;
-            eprintln!("legacy differs from sqlite3 on: {sql}");
         }
     }
     let (dv, dor) = (graphite_dump(&vm), oracle_dump(&odb));
@@ -476,7 +464,7 @@ fn results_match_sqlite() {
     if ic != "'ok'" {
         failures.push(format!("integrity_check of the VM database: {ic}"));
     }
-    for p in [&odb, &vdb, &ldb] {
+    for p in [&odb, &vdb] {
         let _ = std::fs::remove_file(p);
     }
     assert!(
@@ -486,8 +474,5 @@ fn results_match_sqlite() {
         QUERIES.len(),
         failures.join("\n")
     );
-    eprintln!(
-        "{} queries match sqlite3 on the VM ({legacy_diffs} legacy divergences)",
-        QUERIES.len()
-    );
+    eprintln!("{} queries match sqlite3 on the VM", QUERIES.len());
 }

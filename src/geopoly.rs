@@ -6,7 +6,7 @@
 //! `contains_point`, `overlap`, `within`, `xform`, and the rendering to JSON /
 //! SVG / BLOB). The `geopoly` *virtual table* is intentionally not implemented —
 //! only the scalar functions and the `geopoly_group_bbox` aggregate, which live
-//! in [`crate::exec::func`] and [`crate::exec::mod`] respectively and call into
+//! in [`crate::func`] and [`crate::connection::mod`] respectively and call into
 //! the helpers here.
 //!
 //! Coordinates are stored as `f32` (SQLite's `GeoCoord = float`); geometric math
@@ -329,7 +329,7 @@ fn fmt_bang_g(c: f32) -> String {
 
 /// Render a coordinate with plain `%g` (used by SVG, no forced `.0`).
 fn fmt_g(c: f32) -> String {
-    match crate::exec::datetime::printf(&[
+    match crate::func::datetime::printf(&[
         Value::Text(String::from("%g").into()),
         Value::Real(c as f64),
     ]) {
@@ -350,44 +350,6 @@ pub(crate) fn parse_value(v: &Value) -> Option<GeoPoly> {
         Value::Blob(b) => parse_blob(b),
         Value::Text(s) => parse_json(s.as_bytes()),
         _ => None,
-    }
-}
-
-/// The `geopoly_group_bbox` step outcome for one input value, mirroring the
-/// interaction of `geopolyFuncParam` / `geopolyParseJson` / `geopolyBBox` with
-/// the step function's `rc` check.
-pub(crate) enum BBoxStep {
-    /// A valid polygon — fold its bounding box into the accumulator.
-    Poly(GeoPoly),
-    /// Parse set `rc != SQLITE_OK` (a NULL/non-text value, a bad BLOB, or any
-    /// malformed text — since SQLite 3.55 `geopolyParseJson` also fails text
-    /// that never opens a `[`); the step skips the row entirely.
-    Skip,
-}
-
-/// Classify one `geopoly_group_bbox` input, reproducing SQLite's `rc` semantics
-/// exactly (see [`BBoxStep`]).
-pub(crate) fn bbox_step(v: &Value) -> BBoxStep {
-    match v {
-        Value::Blob(b) => match parse_blob(b) {
-            Some(p) => BBoxStep::Poly(p),
-            // A malformed BLOB leaves rc SQLITE_OK in geopolyFuncParam's BLOB
-            // branch, but `p` is NULL — however a too-short BLOB never reaches
-            // that branch and stays SQLITE_ERROR (the `else` type path). SQLite
-            // skips both: a NULL `p` with rc OK still zero-fills only when the
-            // *value type* was recognised. Empirically every invalid BLOB is
-            // skipped, so treat all BLOB parse failures as Skip.
-            None => BBoxStep::Skip,
-        },
-        Value::Text(s) => {
-            let bytes = s.as_bytes();
-            match parse_json(bytes) {
-                Some(p) => BBoxStep::Poly(p),
-                None => BBoxStep::Skip,
-            }
-        }
-        // A NULL or numeric value is the `else` type path: rc=SQLITE_ERROR, skip.
-        _ => BBoxStep::Skip,
     }
 }
 

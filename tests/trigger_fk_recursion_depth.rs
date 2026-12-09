@@ -4,9 +4,7 @@
 //!
 //! SQLite 3.55 allows `SQLITE_MAX_TRIGGER_DEPTH` (1000) nested trigger
 //! programs; the VM keeps its frames on the heap like SQLite and so has the
-//! same limit. The legacy tree-walking executor recurses natively and caps
-//! the depth lower (`MAX_TRIGGER_DEPTH`) to stay stack-safe. Bounded/shallow
-//! cascades — the realistic case — run to completion on both.
+//! same limit. Bounded/shallow cascades run to completion.
 
 #![cfg(feature = "std")]
 
@@ -50,7 +48,7 @@ fn cascade_chain(n: usize) -> String {
 fn runaway_fk_cascade_errors_not_crashes() {
     // Deleting the root cascades down the whole chain, one nested trigger
     // program per link: past SQLite's 1000 levels this fails (as sqlite3
-    // 3.55 does), on either engine.
+    // 3.55 does).
     let e = err_of(&cascade_chain(1100));
     assert!(
         e.contains("triggers nested too deep"),
@@ -61,21 +59,11 @@ fn runaway_fk_cascade_errors_not_crashes() {
 #[test]
 fn deep_fk_cascade_matches_sqlite() {
     // sqlite3 3.55 runs a 600-link cascade to completion (the limit is
-    // 1000). The VM matches; the legacy executor's stack-safety cap is
-    // lower, so there it must fail cleanly instead.
+    // 1000); so must graphite.
     let mut c = Connection::open_memory().unwrap();
-    let r = c.execute_batch(&cascade_chain(600));
-    if c.use_vm() {
-        r.unwrap();
-        let n = c.query("SELECT count(*) FROM t").unwrap().rows[0][0].clone();
-        assert_eq!(n, graphitesql::Value::Integer(0));
-    } else {
-        let e = r.expect_err("legacy cap").to_string();
-        assert!(
-            e.contains("triggers nested too deep"),
-            "unexpected error: {e}"
-        );
-    }
+    c.execute_batch(&cascade_chain(600)).unwrap();
+    let n = c.query("SELECT count(*) FROM t").unwrap().rows[0][0].clone();
+    assert_eq!(n, graphitesql::Value::Integer(0));
 }
 
 #[test]

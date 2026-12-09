@@ -1,12 +1,12 @@
 //! The small compatibility tails of ROADMAP §4 ("Candidates to match"), §3.3
 //! (collations) and §3.4 (CLI carets), each compared byte for byte against the
 //! `sqlite3` 3.55.0 CLI: the same script is fed to both shells on stdin and
-//! their stdout and stderr must match, on the legacy engine and on the VM.
+//! their stdout and stderr must match.
 //!
 //! - `PRAGMA table_list` lists each database's tables in SQLite's `tblHash`
 //!   iteration order (hash.c), schema-qualified forms included.
 //! - Multi-constraint UPSERT and multi-match `UPDATE … FROM` (the last matching
-//!   source row wins, also with RETURNING) — VM only for UPDATE … FROM.
+//!   source row wins, also with RETURNING).
 //! - Windowed `sum()`'s integer/real type tag across frame inverses.
 //! - REAL ↔ text of extreme exponents (`quote()`, `CAST`, `%!.17g`).
 //! - Fractional seconds with `±N months`.
@@ -29,17 +29,15 @@ fn sqlite3_available() -> bool {
 }
 
 /// Run `script` on stdin of `bin` against `db`; `(stdout, stderr)`.
-fn run(bin: &str, vm: Option<&str>, db: &str, script: &str) -> (String, String) {
-    let mut cmd = Command::new(bin);
-    cmd.env("TZ", "UTC")
+fn run(bin: &str, db: &str, script: &str) -> (String, String) {
+    let mut child = Command::new(bin)
+        .env("TZ", "UTC")
         .arg(db)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(v) = vm {
-        cmd.env("GRAPHITESQL_VM", v);
-    }
-    let mut child = cmd.spawn().unwrap();
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     child
         .stdin
         .take()
@@ -54,46 +52,25 @@ fn run(bin: &str, vm: Option<&str>, db: &str, script: &str) -> (String, String) 
 }
 
 /// Run one-shot `sql` as a command-line argument; `(stdout, stderr)`.
-fn run_arg(bin: &str, vm: &str, sql: &str) -> (String, String) {
-    let o = Command::new(bin)
-        .env("GRAPHITESQL_VM", vm)
-        .arg(":memory:")
-        .arg(sql)
-        .output()
-        .unwrap();
+fn run_arg(bin: &str, sql: &str) -> (String, String) {
+    let o = Command::new(bin).arg(":memory:").arg(sql).output().unwrap();
     (
         String::from_utf8_lossy(&o.stdout).into_owned(),
         String::from_utf8_lossy(&o.stderr).into_owned(),
     )
 }
 
-/// Compare `script` on `:memory:` against the oracle, on each engine of `vms`.
-fn check(script: &str, vms: &[&str]) {
+/// Compare `script` on `:memory:` against the oracle.
+fn check(script: &str) {
     if !sqlite3_available() {
         eprintln!("sqlite3 CLI not found; skipping");
         return;
     }
-    let want = run("sqlite3", None, ":memory:", script);
-    for vm in vms {
-        let got = run(
-            env!("CARGO_BIN_EXE_graphitesql"),
-            Some(vm),
-            ":memory:",
-            script,
-        );
-        assert_eq!(
-            want.0, got.0,
-            "stdout, GRAPHITESQL_VM={vm}, script:\n{script}"
-        );
-        assert_eq!(
-            want.1, got.1,
-            "stderr, GRAPHITESQL_VM={vm}, script:\n{script}"
-        );
-    }
+    let want = run("sqlite3", ":memory:", script);
+    let got = run(env!("CARGO_BIN_EXE_graphitesql"), ":memory:", script);
+    assert_eq!(want.0, got.0, "stdout, script:\n{script}");
+    assert_eq!(want.1, got.1, "stderr, script:\n{script}");
 }
-
-const BOTH: &[&str] = &["0", "1"];
-const VM: &[&str] = &["1"];
 
 #[test]
 fn table_list_in_schema_hash_order() {
@@ -117,7 +94,6 @@ fn table_list_in_schema_hash_order() {
          PRAGMA table_list('sqlite_temp_master');
          SELECT name FROM pragma_table_list;
 ",
-        BOTH,
     );
 }
 
@@ -152,7 +128,6 @@ fn multi_constraint_upsert() {
            ON CONFLICT(c) DO UPDATE SET c=-1;
          SELECT * FROM w;
 ",
-        BOTH,
     );
 }
 
@@ -180,7 +155,6 @@ fn multi_match_update_from() {
          UPDATE wr SET v=s2.v FROM s2 WHERE s2.k=wr.k RETURNING k, v;
          DELETE FROM tg2 WHERE k='b' RETURNING rowid, *;
 ",
-        VM,
     );
 }
 
@@ -207,7 +181,6 @@ fn windowed_sum_type_tag() {
          SELECT i, sum(x) OVER w, typeof(sum(x) OVER w), total(x) OVER w, avg(x) OVER w FROM d
            WINDOW w AS (ORDER BY i ROWS 2 PRECEDING);
 ",
-        BOTH,
     );
 }
 
@@ -251,7 +224,7 @@ fn extreme_exponent_reals_round_trip() {
             "SELECT quote(CAST('{lit}' AS REAL)), quote({lit}), CAST(CAST('{lit}' AS REAL) AS TEXT);\n"
         ));
     }
-    check(&script, BOTH);
+    check(&script);
 }
 
 #[test]
@@ -269,7 +242,6 @@ fn fractional_seconds_with_month_shifts() {
          SELECT datetime(1711888496.7891,'unixepoch','-1 month','subsec');
          SELECT datetime('2024-10-31 12:34:56.7899','-11 months','subsec');
 ",
-        BOTH,
     );
 }
 
@@ -300,7 +272,6 @@ fn hex_literal_negation_and_overflow() {
          SELECT -0x8000000000000000 FROM;
          SELECT -0X8000000000000000;
 ",
-        BOTH,
     );
 }
 
@@ -316,7 +287,6 @@ fn parse_action_error_carets() {
          SELECT 1 WHERE #2;
          SELECT ?0 FROM;
 ",
-        BOTH,
     );
     if !sqlite3_available() {
         return;
@@ -333,11 +303,9 @@ fn parse_action_error_carets() {
         "PRAGMA user_version; SELECT ?0;",
         "CREATE TABLE t(a); SELECT #1;",
     ] {
-        let want = run_arg("sqlite3", "0", sql);
-        for vm in BOTH {
-            let got = run_arg(env!("CARGO_BIN_EXE_graphitesql"), vm, sql);
-            assert_eq!(want, got, "GRAPHITESQL_VM={vm}: {sql}");
-        }
+        let want = run_arg("sqlite3", sql);
+        let got = run_arg(env!("CARGO_BIN_EXE_graphitesql"), sql);
+        assert_eq!(want, got, "{sql}");
     }
 }
 
@@ -367,7 +335,6 @@ fn multi_line_error_carets() {
          SELECT 1 +
            ;
 ",
-        BOTH,
     );
 }
 
@@ -435,13 +402,8 @@ fn collations_resolve_lazily() {
         std::fs::copy(&base, &p).unwrap();
         p.to_str().unwrap().to_string()
     };
-    let want = run("sqlite3", None, &copy("o"), script);
-    let got = run(
-        env!("CARGO_BIN_EXE_graphitesql"),
-        Some("1"),
-        &copy("v"),
-        script,
-    );
+    let want = run("sqlite3", &copy("o"), script);
+    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &copy("v"), script);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(want.0, got.0, "stdout");
     assert_eq!(want.1, got.1, "stderr");

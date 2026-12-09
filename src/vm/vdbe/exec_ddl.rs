@@ -219,8 +219,9 @@ impl VdbeExec<'_> {
 
     /// `case OP_ReadCookie` of the fields the generic arm does not model:
     /// `BTREE_FREE_PAGE_COUNT` (0) from the header, and
-    /// `BTREE_DATA_VERSION` (15), a per-connection counter the caller
-    /// supplies in [`DdlExec::data_versions`].
+    /// `BTREE_DATA_VERSION` (15), a per-connection counter the connection
+    /// answers ([`FuncHost::data_version`](super::host::FuncHost::data_version))
+    /// or the caller supplies in [`DdlExec::data_versions`].
     pub(super) fn op_read_cookie_ddl(
         &mut self,
         op: &VdbeOp,
@@ -228,7 +229,12 @@ impl VdbeExec<'_> {
     ) -> Result<()> {
         /// `BTREE_DATA_VERSION`.
         const BTREE_DATA_VERSION: i32 = 15;
-        let v = if op.p3 == BTREE_DATA_VERSION {
+        let host_version = (op.p3 == BTREE_DATA_VERSION)
+            .then(|| env.func_host.and_then(|h| h.data_version(op.p1)))
+            .flatten();
+        let v = if let Some(v) = host_version {
+            v
+        } else if op.p3 == BTREE_DATA_VERSION {
             match self
                 .ddl
                 .data_versions

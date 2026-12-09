@@ -1,15 +1,12 @@
-//! Micro-benchmarks of the VDBE run-time (`crate::vm`) against the legacy
-//! executor: point query by rowid, point query through an index, full scan,
-//! bulk INSERT, UPDATE and DELETE by rowid, each run with the VM forced on
-//! and off over the same data.
+//! Micro-benchmarks of the VM run-time (`crate::vm`): point query by rowid,
+//! point query through an index, full scan, bulk INSERT, UPDATE and DELETE by
+//! rowid.
 //!
 //! ```text
-//! cargo run --release --example vm_bench -- [--rows N] [--vm-only] [--only NAME,..]
+//! cargo run --release --example vm_bench -- [--rows N] [--only NAME,..]
 //! ```
 //!
-//! Every statement is reported with whether it really compiles on the VM
-//! (`vm`) or falls back to the legacy engine (`legacy`), so a VM number is
-//! only meaningful on a `vm` line. Compare against SQLite with the companion C
+//! Compare against SQLite with the companion C
 //! harness `examples/vm_bench_sqlite.c` (same statements and row counts, run
 //! through `sqlite3_prepare_v2` once + `sqlite3_reset`, plus a
 //! prepare-per-execution point query), built against the amalgamation that
@@ -23,19 +20,15 @@
 
 use std::time::Instant;
 
-use graphitesql::exec::eval::Params;
-use graphitesql::{Connection, Value};
+use graphitesql::{Connection, Params, Value};
 
 struct Bench {
     rows: i64,
-    /// `--vm-only`: skip the legacy runs (for profiling the VM).
-    vm_only: bool,
     only: Option<Vec<String>>,
 }
 
-fn setup(vm: bool, rows: i64) -> Connection {
+fn setup(rows: i64) -> Connection {
     let mut db = Connection::open_memory().expect("open");
-    db.set_use_vm(vm);
     db.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b INTEGER, c TEXT)")
         .unwrap();
     db.execute("CREATE INDEX tb ON t(b)").unwrap();
@@ -67,41 +60,24 @@ impl Bench {
             .is_none_or(|o| o.iter().any(|n| n == name))
     }
 
-    fn report(&self, name: &str, sql: &str, iters: i64, f: &dyn Fn(bool) -> f64) {
+    fn report(&self, name: &str, iters: i64, f: &dyn Fn() -> f64) {
         if !self.wanted(name) {
             return;
         }
-        let mut probe = setup(true, 1);
-        probe
-            .execute("CREATE TABLE u(a INTEGER PRIMARY KEY, b INTEGER, c TEXT)")
-            .unwrap();
-        let on = if probe.vm_compiles(sql) {
-            "vm"
-        } else {
-            "legacy"
-        };
-        let t_vm = f(true);
-        let t_legacy = if self.vm_only { f64::NAN } else { f(false) };
-        println!(
-            "{name:<14} {on:<6} vm {:>9.0} ns/op   legacy {:>9.0} ns/op   ratio {:.2}",
-            t_vm * 1e9 / iters as f64,
-            t_legacy * 1e9 / iters as f64,
-            t_vm / t_legacy
-        );
+        let t = f();
+        println!("{name:<14} {:>9.0} ns/op", t * 1e9 / iters as f64);
     }
 }
 
 fn main() {
     let mut b = Bench {
         rows: 20_000,
-        vm_only: false,
         only: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--rows" => b.rows = args.next().and_then(|s| s.parse().ok()).expect("--rows N"),
-            "--vm-only" => b.vm_only = true,
             "--only" => {
                 b.only = Some(
                     args.next()
@@ -117,8 +93,8 @@ fn main() {
     let rows = b.rows;
 
     let sql = "SELECT b, c FROM t WHERE a=?1";
-    b.report("point_rowid", sql, rows * 10, &|vm| {
-        let db = setup(vm, rows);
+    b.report("point_rowid", rows * 10, &|| {
+        let db = setup(rows);
         let mut p = Params::default();
         time(|| {
             for i in 1..=rows * 10 {
@@ -130,8 +106,8 @@ fn main() {
     });
 
     let sql = "SELECT a FROM t WHERE b=?1";
-    b.report("point_index", sql, rows, &|vm| {
-        let db = setup(vm, rows);
+    b.report("point_index", rows, &|| {
+        let db = setup(rows);
         let mut p = Params::default();
         time(|| {
             for i in 0..rows {
@@ -142,8 +118,8 @@ fn main() {
     });
 
     let sql = "SELECT count(*), sum(b), max(length(c)) FROM t";
-    b.report("scan_agg", sql, rows * 20, &|vm| {
-        let db = setup(vm, rows);
+    b.report("scan_agg", rows * 20, &|| {
+        let db = setup(rows);
         time(|| {
             for _ in 0..20 {
                 db.query(sql).unwrap();
@@ -152,8 +128,8 @@ fn main() {
     });
 
     let sql = "SELECT a, b, c FROM t";
-    b.report("scan_rows", sql, rows * 10, &|vm| {
-        let db = setup(vm, rows);
+    b.report("scan_rows", rows * 10, &|| {
+        let db = setup(rows);
         time(|| {
             for _ in 0..10 {
                 let r = db.query(sql).unwrap();
@@ -163,8 +139,8 @@ fn main() {
     });
 
     let sql = "INSERT INTO u VALUES(?1, ?2, ?3)";
-    b.report("insert", sql, rows, &|vm| {
-        let mut db = setup(vm, 1);
+    b.report("insert", rows, &|| {
+        let mut db = setup(1);
         db.execute("CREATE TABLE u(a INTEGER PRIMARY KEY, b INTEGER, c TEXT)")
             .unwrap();
         let mut p = Params::default();
@@ -183,8 +159,8 @@ fn main() {
     });
 
     let sql = "UPDATE t SET b=b+1 WHERE a=?1";
-    b.report("update_rowid", sql, rows, &|vm| {
-        let mut db = setup(vm, rows);
+    b.report("update_rowid", rows, &|| {
+        let mut db = setup(rows);
         let mut p = Params::default();
         time(|| {
             db.execute("BEGIN").unwrap();
@@ -197,8 +173,8 @@ fn main() {
     });
 
     let sql = "DELETE FROM t WHERE a=?1";
-    b.report("delete_rowid", sql, rows, &|vm| {
-        let mut db = setup(vm, rows);
+    b.report("delete_rowid", rows, &|| {
+        let mut db = setup(rows);
         let mut p = Params::default();
         time(|| {
             db.execute("BEGIN").unwrap();

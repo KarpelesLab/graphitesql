@@ -170,7 +170,7 @@ pub struct Expr {
     /// nodes SQLite builds without a token, like operators). -1 when this
     /// port does not know the position (graphite's AST carries no span for
     /// the token), which makes an error at this node position-less *and
-    /// unknown*, so the router lets the legacy engine locate it.
+    /// unknown*, so the connection locates it in the statement text.
     pub w_i_ofst: i32,
     // --- UPDATE row assignments (update.c / sqlite3ExprListAppendVector) ---
     /// A `TK_SELECT_COLUMN` of `SET (a, b) = (SELECT …)`: 1 + the index in
@@ -662,7 +662,7 @@ pub struct VarList {
     pub fixed_db: Option<i32>,
     /// Functions area: the application-defined scalar functions registered
     /// on the connection (`db->aFunc`, lowercased names, any arity), which
-    /// the VM calls through `Subqueries::call_udf`.
+    /// the VM calls through `FuncHost::call_udf`.
     pub app_funcs: Option<Rc<Vec<String>>>,
     /// The connection's settings for the misc modules (appended): the shell
     /// modules switch, `carray`'s registration.
@@ -826,7 +826,7 @@ fn expr_add_select(mut e: Expr, sel: Select) -> Expr {
 
 /// The offset argument of `lag()` / `lead()` as written: graphite's parser
 /// wraps it in a `CASE WHEN CAST(x AS INTEGER) = CAST(x AS REAL) THEN x
-/// ELSE 1e15 END` guard for the legacy engine.
+/// ELSE 1e15 END` guard, which the code generator removes.
 fn unwrap_lag_lead_offset_guard(a: &ast::Expr) -> &ast::Expr {
     match a {
         ast::Expr::Case {
@@ -1170,7 +1170,7 @@ fn ast_column_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
         }
         // `w.iOfst` (tokenExpr). The span is the column-name token; for
         // `tbl.col` SQLite's TK_DOT has no offset and the error lands on
-        // the qualifier token, which the router finds by stepping back
+        // the qualifier token, which the connection finds by stepping back
         // over the `tbl .` tokens (the AST keeps no qualifier span).
         set_token_offset(&mut c, *span, vars);
         if let Some(t) = table {
@@ -1363,8 +1363,9 @@ fn ast_in_list_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
         unreachable!("InList")
     };
     if candidate_affinity.is_some() {
-        // Only the legacy executor's IN folding sets it.
-        return Err(super::internal_error("router-folded IN (SELECT)"));
+        // The parser never sets it (it was the deleted tree-walking
+        // executor's IN folding).
+        return Err(super::internal_error("pre-folded IN (SELECT)"));
     }
     let a = expr_from_ast(expr, vars)?;
     let y = ast_items_expr_list(list, vars)?;

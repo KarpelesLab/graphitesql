@@ -17,8 +17,8 @@
 //! - a **three-table** reorder.
 //!
 //! Each is also re-checked WITH an `ORDER BY` (must be unchanged) and in a
-//! non-rowid form (must be unchanged). Differential vs real sqlite3 3.50.4
-//! (skipped if the binary is absent), on both `set_use_vdbe` modes.
+//! non-rowid form (must be unchanged). Differential vs real sqlite3 3.55
+//! (skipped if the binary is absent).
 
 #![cfg(feature = "std")]
 
@@ -64,9 +64,8 @@ fn graphite_rows(c: &Connection, sql: &str) -> String {
         .join("\n")
 }
 
-fn graphite(setup: &str, use_vdbe: bool) -> Connection {
+fn graphite(setup: &str) -> Connection {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vdbe(use_vdbe);
     for stmt in setup.split(';') {
         if !stmt.trim().is_empty() {
             c.execute(stmt).unwrap();
@@ -75,15 +74,12 @@ fn graphite(setup: &str, use_vdbe: bool) -> Connection {
     c
 }
 
-/// graphite's rows for `sql` equal sqlite's EXACTLY (unordered row order included),
-/// on BOTH VDBE modes.
+/// graphite's rows for `sql` equal sqlite's EXACTLY (unordered row order included).
 fn assert_rows(setup: &str, sql: &str) {
     let want = sqlite3(&format!("{setup}\n{sql};"));
-    for &vdbe in &[true, false] {
-        let c = graphite(setup, vdbe);
-        let got = graphite_rows(&c, sql);
-        assert_eq!(got, want, "rows diverged (use_vdbe={vdbe}) for `{sql}`");
-    }
+    let c = graphite(setup);
+    let got = graphite_rows(&c, sql);
+    assert_eq!(got, want, "rows diverged for `{sql}`");
 }
 
 // ── Two-table secondary-index-inner swap (the task's headline repro). ─────────

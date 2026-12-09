@@ -4,7 +4,7 @@
 //! `rtree_i32`, `dbstat` and `sqlite_dbpage` modules.
 //!
 //! Each script runs through the real `sqlite3` (3.55.0) shell and the
-//! `graphitesql` shell with `GRAPHITESQL_VM=1`, on fresh databases, and the
+//! `graphitesql` shell, on fresh databases, and the
 //! two outputs must be identical — results, error messages, `EXPLAIN` /
 //! `EXPLAIN QUERY PLAN` (the `vtab:<address>` P4 normalized) and, for
 //! R-Tree, the raw shadow-table content (`%_node` blobs, `%_rowid`,
@@ -32,13 +32,10 @@ fn tmpdb(tag: &str) -> PathBuf {
 
 /// Run `script` through `cmd` on `db`; stdout and stderr, `vtab:` P4s
 /// normalized.
-fn run(cmd: &str, vm: bool, args: &[&str], db: &PathBuf, script: &str) -> String {
+fn run(cmd: &str, args: &[&str], db: &PathBuf, script: &str) -> String {
     use std::io::Write;
     let mut c = Command::new(cmd);
     c.args(args).arg(db);
-    if vm {
-        c.env("GRAPHITESQL_VM", "1");
-    }
     let mut child = c
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -83,11 +80,11 @@ fn check(tag: &str, args: &[&str], setup: Option<&str>, script: &str) {
     let a = tmpdb(&format!("{tag}_a"));
     let b = tmpdb(&format!("{tag}_b"));
     if let Some(s) = setup {
-        run("sqlite3", false, &[], &a, s);
+        run("sqlite3", &[], &a, s);
         std::fs::copy(&a, &b).unwrap();
     }
-    let want = run("sqlite3", false, args, &a, script);
-    let got = run(env!("CARGO_BIN_EXE_graphitesql"), true, args, &b, script);
+    let want = run("sqlite3", args, &a, script);
+    let got = run(env!("CARGO_BIN_EXE_graphitesql"), args, &b, script);
     let _ = std::fs::remove_file(&a);
     let _ = std::fs::remove_file(&b);
     if want != got {

@@ -1,9 +1,7 @@
 //! Differential gates for the VM decline audit: SQL that used to reach an
-//! `Error::Unsupported` in the code generator (and fell back to the legacy
-//! executor, now being retired) — each script runs through the real
-//! `sqlite3` (3.55.0) shell and the `graphitesql` shell on fresh databases,
-//! and the two outputs must be identical. While the fallback census
-//! (`GRAPHITESQL_VM_TRACE`) still exists, no statement may fall back.
+//! `Error::Unsupported` in the code generator — each script runs through
+//! the real `sqlite3` (3.55.0) shell and the `graphitesql` shell on fresh
+//! databases, and the two outputs must be identical.
 
 #![cfg(feature = "std")]
 
@@ -29,14 +27,11 @@ fn tmp(tag: &str, name: &str) -> PathBuf {
 }
 
 /// Run `script` through `cmd` on `db` (stdout then stderr).
-fn run(cmd: &str, db: &Path, trace: Option<&Path>, script: &str) -> String {
+fn run(cmd: &str, db: &Path, script: &str) -> String {
     use std::io::Write;
-    let mut c = Command::new(cmd);
-    c.arg(db).current_dir(db.parent().unwrap());
-    if let Some(t) = trace {
-        c.env("GRAPHITESQL_VM", "1").env("GRAPHITESQL_VM_TRACE", t);
-    }
-    let mut child = c
+    let mut child = Command::new(cmd)
+        .arg(db)
+        .current_dir(db.parent().unwrap())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -56,7 +51,7 @@ fn run(cmd: &str, db: &Path, trace: Option<&Path>, script: &str) -> String {
     )
 }
 
-/// Both shells agree on `script`, and the VM ran every statement of it.
+/// Both shells agree on `script`.
 fn check(tag: &str, script: &str) {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 not available; skipping");
@@ -64,13 +59,9 @@ fn check(tag: &str, script: &str) {
     }
     let a = tmp(&format!("{tag}_a"), "t.db");
     let b = tmp(&format!("{tag}_b"), "t.db");
-    let t = tmp(&format!("{tag}_t"), "trace");
-    let want = run("sqlite3", &a, None, script);
-    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, Some(&t), script);
-    // The census file is only written when something falls back (and not
-    // at all once the census is gone).
-    let trace = std::fs::read_to_string(&t).unwrap_or_default();
-    for p in [&a, &b, &t] {
+    let want = run("sqlite3", &a, script);
+    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, script);
+    for p in [&a, &b] {
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
     if want != got {
@@ -87,15 +78,6 @@ fn check(tag: &str, script: &str) {
             g.get(i)
         );
     }
-    let fallbacks: Vec<&str> = trace
-        .lines()
-        .filter(|l| !l.contains("PRAGMA function_list") && !l.contains("PRAGMA module_list"))
-        .collect();
-    assert!(
-        fallbacks.is_empty(),
-        "{tag}: statements fell back to the legacy executor:\n{}",
-        fallbacks.join("\n")
-    );
 }
 
 /// `xferOptimization` of WITHOUT ROWID tables (the PRIMARY KEY index is
@@ -624,9 +606,9 @@ EXPLAIN QUERY PLAN INSERT INTO k SELECT c,d FROM u WHERE 1 ON CONFLICT(a) DO UPD
 /// (rowid / WITHOUT ROWID / AUTOINCREMENT / generated-column tables,
 /// partial and expression indexes, views, fts5 and rtree tables, foreign
 /// keys, triggers, TEMP objects): none may reach a VM decline
-/// (`Unsupported`, the fallback census) nor an internal error or a panic.
-/// Outputs are not compared (the shells differ on rows printed before a
-/// run-time error), only the absence of declines.
+/// (`Unsupported`) nor an internal error or a panic. Outputs are not
+/// compared (the shells differ on rows printed before a run-time error),
+/// only the absence of declines.
 #[test]
 fn generated_statements_never_decline() {
     struct Lcg(u64);
@@ -785,21 +767,12 @@ PRAGMA foreign_keys=on;
         script.push_str(";\n");
     }
     let dir = tmp("gen_never_decline", "t.db");
-    let trace = dir.with_file_name("trace");
-    let out = run(
-        env!("CARGO_BIN_EXE_graphitesql"),
-        &dir,
-        Some(&trace),
-        &script,
-    );
-    let fell_back = std::fs::read_to_string(&trace).unwrap_or_default();
+    let out = run(env!("CARGO_BIN_EXE_graphitesql"), &dir, &script);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     let bad: Vec<&str> = out
         .lines()
-        .chain(fell_back.lines())
         .filter(|l| {
-            l.contains("vm-fallback")
-                || l.contains("not yet implemented")
+            l.contains("not yet implemented")
                 || l.contains("internal error")
                 || l.contains("panicked")
         })

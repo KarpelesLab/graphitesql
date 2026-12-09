@@ -1,5 +1,5 @@
 //! VM parity sweep: behaviours the SQLite-port VM (`src/vm`) must share
-//! with the real `sqlite3` 3.55.0 before it becomes the default engine.
+//! with the real `sqlite3` 3.55.0.
 //!
 //! * shared-cache connections take table locks: their programs carry
 //!   `OP_TableLock` (`sqlite3TableLock` / `codeTableLocks`), byte-identical
@@ -96,7 +96,6 @@ fn shared_cache_explain_matches_sqlite3() {
     for fk in [false, true] {
         let cache = SharedCache::new();
         let mut c = Connection::open_shared(&cache).unwrap();
-        c.set_use_vm(true);
         if fk {
             c.execute("PRAGMA foreign_keys=ON").unwrap();
         }
@@ -113,7 +112,6 @@ fn shared_cache_explain_matches_sqlite3() {
 #[test]
 fn ordinary_connections_take_no_table_locks() {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vm(true);
     c.execute_batch(SCHEMA).unwrap();
     for sql in CORPUS {
         let got = c.query(&format!("EXPLAIN {sql}")).unwrap();
@@ -136,8 +134,6 @@ fn table_locks_enforced_on_the_vm() {
     let cache = SharedCache::new();
     let mut c0 = Connection::open_shared(&cache).unwrap();
     let mut c1 = Connection::open_shared(&cache).unwrap();
-    c0.set_use_vm(true);
-    c1.set_use_vm(true);
     c0.execute_batch("CREATE TABLE t(x); CREATE TABLE u(y); INSERT INTO t VALUES(1);")
         .unwrap();
     c1.refresh_schema().unwrap();
@@ -181,10 +177,10 @@ fn table_locks_enforced_on_the_vm() {
     );
 }
 
-/// Session scripts: `(setup, recorded statements)`. Their changesets (taken
-/// from the legacy engine, which the session differential suite checks
-/// against SQLite's session extension) must come out the same when the DML
-/// runs on the VM, which feeds the session through its pre-update hook.
+/// Session scripts: `(setup, recorded statements)`. The DML runs on the VM,
+/// which feeds the session through its pre-update hook; the changesets must
+/// equal the expected bytes (SQLite's session-extension output, which the
+/// session differential suite checks).
 const SESSION_CASES: &[(&str, &str)] = &[
     (
         "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c);",
@@ -234,7 +230,6 @@ fn sessions_record_vm_dml() {
     ];
     for ((setup, sql), want) in SESSION_CASES.iter().zip(WANT) {
         let mut c = Connection::open_memory().unwrap();
-        c.set_use_vm(true);
         assert_eq!(session_changeset(&mut c, setup, sql), *want, "{sql}");
         assert_eq!(
             c.query("PRAGMA integrity_check").unwrap().rows,

@@ -10,10 +10,8 @@
 //! reloads its catalog once the program halts (the effect of
 //! `OP_ParseSchema` / `OP_DropTable`).
 //!
-//! build.c validates a definition while it compiles it. The checks not
-//! ported yet are guarded by shape filters that return
-//! [`Error::Unsupported`], so the legacy engine runs (and reports errors
-//! for) every statement whose validation is not reproduced here.
+//! build.c validates a definition while it compiles it, and so does this
+//! port; a shape it does not reproduce returns [`Error::Unsupported`].
 
 use super::Parse;
 use super::auth::{action, auth_check};

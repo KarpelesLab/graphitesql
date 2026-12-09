@@ -13,8 +13,7 @@
 //! `CREATE VIRTUAL TABLE`): `generate_series` (series.c), `json_each` /
 //! `json_tree` / `jsonb_each` / `jsonb_tree` (json.c) and the `pragma_*`
 //! table-valued functions (pragma.c `pragmaVtab`). Their implementations
-//! live in `crate::vtab::vm_modules`, as adapters over the legacy engine's
-//! code.
+//! live in `crate::vtab::vm_modules`.
 //!
 //! | Rust | C |
 //! |------|---|
@@ -797,7 +796,7 @@ pub fn returning_on_vtab_error(p: &mut Parse, src: &SrcList, op: &str) -> Result
     Err(Error::Error(msg))
 }
 
-/// `SQLITE_TrustedSchema` (`PRAGMA trusted_schema`), as the router passes
+/// `SQLITE_TrustedSchema` (`PRAGMA trusted_schema`), as the connection passes
 /// it in `db_flags`; off unless set (the `sqlite3` shell's default).
 pub const SQLITE_TRUSTED_SCHEMA: u32 = 0x0000_0080;
 

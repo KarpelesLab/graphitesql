@@ -2,12 +2,11 @@
 //! by evaluation order — so AND/OR short-circuit can no longer mis-map which
 //! bound value a `?` receives. Each parameterized query must return exactly what
 //! its literal-substituted form returns (which is itself differentially clean
-//! against sqlite3). Covers both the tree-walker and the VDBE engine.
+//! against sqlite3).
 
 #![cfg(feature = "std")]
 
-use graphitesql::exec::eval::Params;
-use graphitesql::{Connection, Value};
+use graphitesql::{Connection, Params, Value};
 
 fn rows(c: &Connection, sql: &str, ps: &[i64]) -> Vec<Vec<Value>> {
     let params = Params {
@@ -50,12 +49,9 @@ fn anonymous_params_numbered_by_position() {
             "SELECT a FROM t WHERE a=1 ORDER BY a",
         ),
     ];
-    for vdbe in [false, true] {
-        c.set_use_vdbe(vdbe);
-        for (psql, vals, lit) in cases {
-            let got = rows(&c, psql, vals);
-            let want = c.query(lit).unwrap().rows;
-            assert_eq!(got, want, "use_vdbe={vdbe}, query: {psql} with {vals:?}");
-        }
+    for (psql, vals, lit) in cases {
+        let got = rows(&c, psql, vals);
+        let want = c.query(lit).unwrap().rows;
+        assert_eq!(got, want, "query: {psql} with {vals:?}");
     }
 }

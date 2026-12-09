@@ -111,9 +111,6 @@ fn order_by_matches_sqlite_sorter() {
     ];
     for (data, sql, want) in cases {
         let c = conn(data);
-        for vdbe in [false, true] {
-            c.set_use_vdbe(vdbe);
-            assert_eq!(run(&c, sql), *want, "{sql} over {data:?} (vdbe={vdbe})");
-        }
+        assert_eq!(run(&c, sql), *want, "{sql} over {data:?}");
     }
 }

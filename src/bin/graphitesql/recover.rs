@@ -34,7 +34,7 @@ impl RVal {
         match self {
             RVal::Null => None,
             RVal::Int(i) => Some(i.to_string()),
-            RVal::Real(r) => Some(graphitesql::exec::eval::format_real(*r)),
+            RVal::Real(r) => Some(graphitesql::func::ops::format_real(*r)),
             RVal::Text(b) | RVal::Blob(b) => Some(String::from_utf8_lossy(b).into_owned()),
         }
     }

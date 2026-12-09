@@ -1,20 +1,8 @@
-//! A window function whose `FROM` source is a derived subquery (to any depth)
-//! now runs on the VDBE. The derived source's output columns are resolved
-//! through `subquery_column_origins`, so each column keeps its inherited
-//! `(affinity, collation)` while the window operator partitions/orders/frames
-//! over the materialized rows.
-//!
-//! A constant / `VALUES` derived body is also supported — its columns carry no
-//! affinity and BINARY collation, exactly as the non-window derived scan
-//! materializes them. A *plain* join body now runs too (its origins resolve across
-//! the join's sources). A derived body that is a NATURAL/USING join, a non-constant
-//! compound, a view, or a table-valued function still defers to the tree-walker, as
-//! does any query whose window or projection references the (non-existent) rowid of
-//! the derived source.
-//!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE ran
-//! the window over the derived source. Checked against the tree-walker and
-//! sqlite3 3.50.4.
+//! A window function whose `FROM` source is a derived subquery (to any depth):
+//! each derived column keeps its inherited `(affinity, collation)` while the
+//! window operator partitions/orders/frames over the materialized rows. Covers
+//! constant / `VALUES` bodies (no affinity, BINARY collation), plain and
+//! NATURAL join bodies. Checked against sqlite3.
 
 #![cfg(feature = "std")]
 
@@ -49,6 +37,8 @@ const QUERIES: &[&str] = &[
     "SELECT column1, sum(column2) OVER (PARTITION BY column1) FROM (VALUES (1,10),(1,20),(2,5)) ORDER BY column1, column2",
     // A *plain* join body under a window (tie-insensitive: partition count).
     "SELECT x, count(*) OVER (PARTITION BY x) FROM (SELECT t1.g AS x FROM t t1 JOIN t t2 ON t1.g=t2.g) ORDER BY x",
+    // A NATURAL join body (its shared columns are coalesced).
+    "SELECT x, row_number() OVER (ORDER BY x) FROM (SELECT g x FROM t t1 NATURAL JOIN t t2)",
 ];
 
 fn conn() -> Connection {
@@ -67,32 +57,9 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
     }
-}
-
-#[test]
-fn window_over_derived_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        // `query_vdbe` errors on fallback, so this proves the window compiled.
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
-    }
-}
-
-#[test]
-fn window_over_derived_natural_join_falls_back() {
-    let c = conn();
-    // The derived body is a NATURAL join, whose coalesced shared column
-    // `subquery_column_origins` can't resolve — the VDBE declines and the
-    // tree-walker handles the window. (A *plain* join body now runs; see QUERIES.)
-    let q = "SELECT x, row_number() OVER (ORDER BY x) \
-             FROM (SELECT g x FROM t t1 NATURAL JOIN t t2)";
-    assert!(c.query_vdbe(q).is_err(), "expected VDBE fallback for {q}");
-    assert!(c.query(q).is_ok(), "tree-walker should run {q}");
 }
 
 #[test]
@@ -103,8 +70,8 @@ fn window_over_derived_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -123,6 +90,6 @@ fn window_over_derived_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }

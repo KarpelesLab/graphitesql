@@ -1,18 +1,13 @@
-//! Track B (VDBE row order): with no `WHERE` and no `ORDER BY`, SQLite may answer
-//! a query by reading a *covering* secondary index — `SELECT a FROM t` over an
-//! index on `a` reads `SCAN t USING COVERING INDEX ia`, emitting rows in `a`
-//! (index-key) order rather than rowid order. The VDBE executes a single-table
-//! `SELECT` as a rowid-order table scan, so its output order would diverge
-//! whenever the covering index is stored out of rowid order and there is no
-//! `ORDER BY` to re-sort.
-//!
-//! `run_select_vdbe` now defers exactly those queries to the tree-walker (via
-//! `vdbe_covering_scan_reorders`, which mirrors `covering_scan`'s applicability),
-//! whose covering scan walks the index in key order — matching SQLite. A query
+//! Row order of covering-index scans: with no `WHERE` and no `ORDER BY`, SQLite
+//! may answer a query by reading a *covering* secondary index — `SELECT a FROM
+//! t` over an index on `a` reads `SCAN t USING COVERING INDEX ia`, emitting rows
+//! in `a` (index-key) order rather than rowid order. graphite must pick the same
+//! access path, or its output order diverges whenever the covering index is
+//! stored out of rowid order and there is no `ORDER BY` to re-sort. A query
 //! whose covering index is not picked (ambiguous, or not covering, e.g.
-//! `SELECT *`), or that has an `ORDER BY` re-sorting the rows, stays on the VDBE
-//! and still matches. Every case is checked against sqlite3 3.50.4, both the plan
-//! and the result rows (row order is the whole point here).
+//! `SELECT *`), or that has an `ORDER BY` re-sorting the rows, must keep
+//! matching too. Every case is checked against sqlite3, both the plan and the
+//! result rows (row order is the whole point here).
 
 #![cfg(feature = "std")]
 
@@ -100,7 +95,7 @@ fn single_column_covering_scan_in_index_order() {
     }
     // `a` is indexed but stored out of rowid order, so a covering index walk and a
     // rowid scan give different orders. With no WHERE/ORDER BY, SQLite covering-scans
-    // the index — the VDBE must defer to reproduce that order.
+    // the index, and graphite must reproduce that order.
     let d = "CREATE TABLE t(a, b, c); CREATE INDEX ia ON t(a); \
              INSERT INTO t VALUES(5,1,1),(2,2,2),(8,3,3),(2,4,4),(7,5,5);";
     for q in [

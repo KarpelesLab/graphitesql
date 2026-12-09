@@ -5,9 +5,8 @@
 //! * `explain_matches_sqlite`: `EXPLAIN` of every corpus statement is
 //!   byte-identical to the real `sqlite3` (3.55.0) listing, and every corpus
 //!   statement compiles on the VM.
-//! * `results_match_sqlite_and_legacy`: a script runs on `sqlite3`, on the
-//!   VM and on the legacy executor; query rows must match `sqlite3` exactly
-//!   (same plan, same order) and the legacy engine as a multiset, and the
+//! * `results_match_sqlite`: a script runs on `sqlite3` and on the VM; query
+//!   rows must match `sqlite3` exactly (same plan, same order), and the
 //!   VM-written database must pass the real `PRAGMA integrity_check`.
 
 #![cfg(feature = "std")]
@@ -321,10 +320,9 @@ const STAT_DATA: &[&str] = &[
      insert into s7 select i % 8, i % 6 from n",
 ];
 
-/// The `sqlite_stat1` corpus runs on data: rows match `sqlite3` exactly
-/// and the legacy engine as a multiset.
+/// The `sqlite_stat1` corpus runs on data: rows match `sqlite3` exactly.
 #[test]
-fn stat1_results_match_sqlite_and_legacy() {
+fn stat1_results_match_sqlite() {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 CLI not found; skipping");
         return;
@@ -340,23 +338,15 @@ fn stat1_results_match_sqlite_and_legacy() {
         .unwrap();
     assert!(st.success());
     let mut vm = Connection::open(db.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
-    let mut legacy = Connection::open(db.to_str().unwrap()).unwrap();
-    legacy.set_use_vm(false);
     let mut failures = Vec::new();
     for sql in STAT_CORPUS {
         let want = oracle_run(&db, sql);
         let got = graphite_run(&mut vm, sql);
-        let got_legacy = graphite_run(&mut legacy, sql);
         if want != got {
             failures.push(format!("--- {sql}\nsqlite3:\n{want}\nvm:\n{got}"));
         }
-        if sorted(&got) != sorted(&got_legacy) {
-            failures.push(format!("--- {sql}\nlegacy:\n{got_legacy}\nvm:\n{got}"));
-        }
     }
     drop(vm);
-    drop(legacy);
     let _ = std::fs::remove_file(&db);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -586,12 +576,6 @@ fn graphite_run(conn: &mut Connection, sql: &str) -> String {
     }
 }
 
-fn sorted(s: &str) -> Vec<&str> {
-    let mut v: Vec<&str> = s.lines().collect();
-    v.sort_unstable();
-    v
-}
-
 fn graphite_dump(conn: &mut Connection) -> String {
     TABLES
         .iter()
@@ -619,74 +603,51 @@ fn oracle_dump(db: &Path) -> String {
 }
 
 #[test]
-fn results_match_sqlite_and_legacy() {
+fn results_match_sqlite() {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 CLI not found; skipping");
         return;
     }
-    let (odb, vdb, ldb) = (tmpdb("oracle"), tmpdb("vm"), tmpdb("legacy"));
+    let (odb, vdb) = (tmpdb("oracle"), tmpdb("vm"));
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    let mut legacy = Connection::create(ldb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
-    legacy.set_use_vm(false);
     for ddl in SCHEMA {
         assert_eq!(oracle_run(&odb, ddl), "ok");
         vm.execute(ddl).unwrap();
-        legacy.execute(ddl).unwrap();
     }
     let mut failures = Vec::new();
-    let mut on_vm = 0;
-    let mut check = |sql: &str, vm: &mut Connection, legacy: &mut Connection, must_vm: bool| {
-        if vm.vm_compiles(sql) {
-            on_vm += 1;
-        } else if must_vm {
+    let mut check = |sql: &str, vm: &mut Connection| {
+        if !vm.vm_compiles(sql) {
             failures.push(format!("--- {sql}\nVM does not compile it"));
         }
         let want = oracle_run(&odb, sql);
         let got = graphite_run(vm, sql);
-        let got_legacy = graphite_run(legacy, sql);
         if want != got {
             failures.push(format!("--- {sql}\nsqlite3:\n{want}\nvm:\n{got}"));
         }
-        if sorted(&got) != sorted(&got_legacy) {
-            failures.push(format!("--- {sql}\nlegacy:\n{got_legacy}\nvm:\n{got}"));
-        }
         if !sql.starts_with("select") {
-            let (dv, dl, dor) = (graphite_dump(vm), graphite_dump(legacy), oracle_dump(&odb));
-            if dv != dor || dv != dl {
-                failures.push(format!(
-                    "--- after {sql}\nsqlite3:\n{dor}\nvm:\n{dv}\nlegacy:\n{dl}"
-                ));
+            let (dv, dor) = (graphite_dump(vm), oracle_dump(&odb));
+            if dv != dor {
+                failures.push(format!("--- after {sql}\nsqlite3:\n{dor}\nvm:\n{dv}"));
             }
         }
     };
-    for sql in SCRIPT {
-        check(sql, &mut vm, &mut legacy, false);
-    }
-    for sql in CORPUS {
-        check(sql, &mut vm, &mut legacy, true);
-    }
-    for sql in WRITES {
-        check(sql, &mut vm, &mut legacy, true);
-    }
-    for sql in CORPUS {
-        check(sql, &mut vm, &mut legacy, true);
+    for sql in SCRIPT.iter().chain(CORPUS).chain(WRITES).chain(CORPUS) {
+        check(sql, &mut vm);
     }
     drop(vm);
     let ic = oracle_run(&vdb, "pragma integrity_check");
     if ic != "'ok'" {
         failures.push(format!("integrity_check of the VM database: {ic}"));
     }
-    for p in [&odb, &vdb, &ldb] {
+    for p in [&odb, &vdb] {
         let _ = std::fs::remove_file(p);
     }
     assert!(
         failures.is_empty(),
-        "{} failures ({on_vm} statements ran on the VM):\n{}",
+        "{} failures:\n{}",
         failures.len(),
         failures.join("\n")
     );
-    eprintln!("{on_vm} statements ran on the VM");
 }
 
 /// ANALYZE re-plans: the prepared-program cache must not keep a program
@@ -715,7 +676,6 @@ fn analyze_replans_cached_programs() {
         "commit",
     ];
     let mut conn = Connection::open_memory().unwrap();
-    conn.set_use_vm(true);
     let mut script = String::new();
     for sql in SETUP {
         conn.execute(sql).unwrap();

@@ -1,10 +1,10 @@
 //! Issue #29: a rowid / INTEGER PRIMARY KEY point lookup with a bound
-//! parameter seeks (O(log n)) on both engines instead of scanning the table.
+//! parameter seeks (O(log n)) instead of scanning the table.
 //! Checked by timing: a batch of point lookups must cost far less than a
 //! single full scan of the same table (a scan-per-lookup would cost ~50x).
 #![cfg(feature = "std")]
 
-use graphitesql::exec::eval::Params;
+use graphitesql::Params;
 use graphitesql::{Connection, Value};
 use std::time::Instant;
 
@@ -23,29 +23,26 @@ fn bound_point_lookups_seek() {
         positional: vec![Value::Integer(v)],
         named: vec![(":x".into(), Value::Integer(v))],
     };
-    for vdbe in [true, false] {
-        c.set_use_vdbe(vdbe);
+    let t0 = Instant::now();
+    let r = c.query("SELECT count(*) FROM t WHERE c + 0 = -1").unwrap();
+    assert_eq!(r.rows[0][0], Value::Integer(0));
+    let scan = t0.elapsed();
+    for sql in [
+        "SELECT * FROM t WHERE rowid = ?",
+        "SELECT * FROM t WHERE a = ?",
+        "SELECT b FROM t WHERE a = ?1",
+        "SELECT * FROM t WHERE a = :x",
+    ] {
         let t0 = Instant::now();
-        let r = c.query("SELECT count(*) FROM t WHERE c + 0 = -1").unwrap();
-        assert_eq!(r.rows[0][0], Value::Integer(0));
-        let scan = t0.elapsed();
-        for sql in [
-            "SELECT * FROM t WHERE rowid = ?",
-            "SELECT * FROM t WHERE a = ?",
-            "SELECT b FROM t WHERE a = ?1",
-            "SELECT * FROM t WHERE a = :x",
-        ] {
-            let t0 = Instant::now();
-            for k in 0..50 {
-                let v = (k * 397) % N + 1;
-                let r = c.query_params(sql, &p(v)).unwrap();
-                assert_eq!(r.rows.len(), 1, "{sql}");
-            }
-            let lookups = t0.elapsed();
-            assert!(
-                lookups < scan,
-                "{sql} (vdbe={vdbe}): 50 lookups took {lookups:?}, one scan {scan:?}"
-            );
+        for k in 0..50 {
+            let v = (k * 397) % N + 1;
+            let r = c.query_params(sql, &p(v)).unwrap();
+            assert_eq!(r.rows.len(), 1, "{sql}");
         }
+        let lookups = t0.elapsed();
+        assert!(
+            lookups < scan,
+            "{sql}: 50 lookups took {lookups:?}, one scan {scan:?}"
+        );
     }
 }

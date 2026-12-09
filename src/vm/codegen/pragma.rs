@@ -20,7 +20,7 @@
 //!   where `sqlite3Pragma` reads `db` at compile time.
 //!
 //! Every other pragma (and every setter whose effect is on the connection)
-//! returns `Unsupported`, which keeps it on the legacy engine.
+//! returns `Unsupported`.
 
 use super::Parse;
 use super::delete::{XN_EXPR, sqlite3_generate_index_key_part, sqlite3_resolve_part_idx_label};
@@ -2787,7 +2787,7 @@ pub struct PragmaExtra {
     pub tbl_hash_gen: u64,
     /// The router's capture of a pragma program's result rows
     /// (`Connection::execute_pragma`).
-    pub captured: Option<crate::exec::QueryResult>,
+    pub captured: Option<crate::connection::QueryResult>,
     /// `PRAGMA case_sensitive_like` ran with a value: `like` is the
     /// connection's (`sqlite3RegisterLikeFunctions`), no longer the
     /// built-in (constant) one.

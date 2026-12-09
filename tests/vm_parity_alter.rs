@@ -217,7 +217,6 @@ fn script_parity(tag: &str, scripts: &[&[&str]], must_compile: bool) {
         let (odb, vdb) = (tmpdb(&format!("{tag}-o{n}")), tmpdb(&format!("{tag}-v{n}")));
         let want_errs = oracle_script(&odb, script);
         let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-        vm.set_use_vm(true);
         let mut vm_errs = Vec::new();
         for sql in script.iter() {
             let is_alter = sql.trim_start().to_ascii_lowercase().starts_with("alter");

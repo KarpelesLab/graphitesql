@@ -5,12 +5,11 @@
 //! name` and the function-call errors (`%#T`), and none for an error it
 //! reports without a position (a `SET` target column, a reference inside a
 //! join's `ON`, an expression from the schema). The VM's expression tree
-//! carries those offsets, so it reports these errors itself — the router no
-//! longer hands them to the legacy engine just to locate them.
+//! carries those offsets, so it reports these errors itself.
 //!
 //! * `vm_locates_errors`: the VM code generator reports each error with a
 //!   position (`Error::ErrorAt`), the message the oracle prints.
-//! * `cli_carets_match_sqlite`: with the VM on, the shell's `Parse error`
+//! * `cli_carets_match_sqlite`: the shell's `Parse error`
 //!   line and `^--- error here` caret (drawn from the offset) are the
 //!   `sqlite3` 3.55 CLI's, byte for byte.
 
@@ -109,10 +108,9 @@ fn vm_locates_errors() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-fn piped(bin: &str, script: &str, vm: bool) -> String {
+fn piped(bin: &str, script: &str) -> String {
     let mut child = Command::new(bin)
         .arg(":memory:")
-        .env("GRAPHITESQL_VM", if vm { "1" } else { "0" })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -140,8 +138,8 @@ fn cli_carets_match_sqlite() {
         script.push_str(sql);
         script.push_str(";\n");
     }
-    let want = piped("sqlite3", &script, false);
-    let got = piped(g, &script, true);
+    let want = piped("sqlite3", &script);
+    let got = piped(g, &script);
     if want != got {
         let w: Vec<&str> = want.lines().collect();
         let o: Vec<&str> = got.lines().collect();

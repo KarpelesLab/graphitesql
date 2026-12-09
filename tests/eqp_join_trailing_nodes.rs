@@ -28,7 +28,7 @@
 //! nodes stand.
 //!
 //! Every case asserts the full plan node list AND the result rows, differential vs
-//! sqlite3 3.50.4, on both VDBE modes (`set_use_vdbe(true)`/`(false)`).
+//! sqlite3.
 //!
 //! Out of scope (a separate covering-index-*selection* divergence, not a
 //! trailing-node one): `ORDER BY v.p, v.q` where sqlite picks a wider covering
@@ -54,9 +54,8 @@ fn norm(s: &str) -> String {
         .join(" | ")
 }
 
-fn graphite(ddl: &str, use_vdbe: bool) -> Connection {
+fn graphite(ddl: &str) -> Connection {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vdbe(use_vdbe);
     for stmt in ddl.split_inclusive(';') {
         if !stmt.trim().is_empty() {
             c.execute(stmt).unwrap();
@@ -119,23 +118,17 @@ fn sqlite_rows(ddl: &str, q: &str) -> String {
     String::from_utf8_lossy(&o.stdout).trim_end().to_string()
 }
 
-/// Assert graphite's plan AND rows equal sqlite's, on both VDBE modes. The plan is
+/// Assert graphite's plan AND rows equal sqlite's. The plan is
 /// asserted to equal the given `expect` string too (a self-documenting oracle of
 /// the exact node list this slice produces).
 fn check(ddl: &str, q: &str, expect: &str) {
     let want_eqp = sqlite_eqp(ddl, q);
     let want_rows = sqlite_rows(ddl, q);
     assert_eq!(want_eqp, expect, "sqlite plan != expected for `{q}`");
-    for &vdbe in &[true, false] {
-        let c = graphite(ddl, vdbe);
-        assert_eq!(
-            g_eqp(&c, q),
-            want_eqp,
-            "EQP diverged (use_vdbe={vdbe}) for `{q}`"
-        );
-        let got = render_rows(&c.query(q).unwrap().rows);
-        assert_eq!(got, want_rows, "rows diverged (use_vdbe={vdbe}) for `{q}`");
-    }
+    let c = graphite(ddl);
+    assert_eq!(g_eqp(&c, q), want_eqp, "EQP diverged for `{q}`");
+    let got = render_rows(&c.query(q).unwrap().rows);
+    assert_eq!(got, want_rows, "rows diverged for `{q}`");
 }
 
 // `u` is a rowid table (IPK `x`); `v` is a rowid-less pair with a covering index

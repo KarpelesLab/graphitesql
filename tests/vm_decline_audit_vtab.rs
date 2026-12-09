@@ -1,5 +1,5 @@
-//! Parity gates for the virtual-table shapes the VM used to decline
-//! (falling back to the legacy executor): RETURNING on a virtual-table
+//! Parity gates for the virtual-table shapes the VM used to decline:
+//! RETURNING on a virtual-table
 //! INSERT (a TRIGGER_BEFORE returning trigger) and the DELETE/UPDATE
 //! RETURNING errors, UPDATE … FROM on a virtual table, INDEXED BY / NOT
 //! INDEXED on one, subqueries in table-valued-function arguments, virtual
@@ -7,11 +7,8 @@
 //! shadow tables of a UTF-16 database and fts4 `content=` views.
 //!
 //! Each script runs through the real `sqlite3` (3.55.0) shell and the
-//! `graphitesql` shell (VM forced on) on fresh databases; the two outputs
-//! must be identical (the `vtab:<address>` P4 of the EXPLAIN listings
-//! normalized), and no statement of the script may fall back to the legacy
-//! executor (`GRAPHITESQL_VM_TRACE`; a trace file that is never created
-//! means nothing fell back).
+//! `graphitesql` shell on fresh databases; the two outputs must be
+//! identical (the `vtab:<address>` P4 of the EXPLAIN listings normalized).
 
 #![cfg(feature = "std")]
 
@@ -34,14 +31,10 @@ fn tmp(tag: &str, ext: &str) -> PathBuf {
 }
 
 /// Run `script` through `cmd` on `db` (stdout then stderr).
-fn run(cmd: &str, db: &Path, trace: Option<&Path>, script: &str) -> String {
+fn run(cmd: &str, db: &Path, script: &str) -> String {
     use std::io::Write;
-    let mut c = Command::new(cmd);
-    c.arg(db);
-    if let Some(t) = trace {
-        c.env("GRAPHITESQL_VM", "1").env("GRAPHITESQL_VM_TRACE", t);
-    }
-    let mut child = c
+    let mut child = Command::new(cmd)
+        .arg(db)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -99,7 +92,7 @@ fn unify_error_kind(s: &str) -> String {
         .join("\n")
 }
 
-/// Both shells agree on `script`, and the VM ran every statement of it.
+/// Both shells agree on `script`.
 fn check(tag: &str, script: &str) {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 not available; skipping");
@@ -107,16 +100,13 @@ fn check(tag: &str, script: &str) {
     }
     let a = tmp(&format!("{tag}_a"), "db");
     let b = tmp(&format!("{tag}_b"), "db");
-    let t = tmp(tag, "trace");
-    let want = unify_error_kind(&normalize(&run("sqlite3", &a, None, script)));
+    let want = unify_error_kind(&normalize(&run("sqlite3", &a, script)));
     let got = unify_error_kind(&normalize(&run(
         env!("CARGO_BIN_EXE_graphitesql"),
         &b,
-        Some(&t),
         script,
     )));
-    let trace = std::fs::read_to_string(&t).unwrap_or_default();
-    for p in [&a, &b, &t] {
+    for p in [&a, &b] {
         let _ = std::fs::remove_file(p);
     }
     if want != got {
@@ -133,19 +123,6 @@ fn check(tag: &str, script: &str) {
             g.get(i)
         );
     }
-    let fallbacks: Vec<&str> = trace
-        .lines()
-        .filter(|l| {
-            !l.contains("PRAGMA function_list")
-                && !l.contains("PRAGMA module_list")
-                && !l.contains("vm: CREATE TABLE shape not ported")
-        })
-        .collect();
-    assert!(
-        fallbacks.is_empty(),
-        "{tag}: statements fell back to the legacy executor:\n{}",
-        fallbacks.join("\n")
-    );
 }
 
 #[test]
@@ -167,10 +144,7 @@ EXPLAIN INSERT INTO f SELECT y FROM s RETURNING x || '!';
 
 #[test]
 fn insert_returning_rows() {
-    // The rows themselves: the shell's RETURNING path labels the columns
-    // through the legacy executor's table lookup, which does not know
-    // virtual tables (`schema sql is not CREATE TABLE`); tolerated until
-    // that path is gone.
+    // The rows themselves.
     if !sqlite3_available() {
         return;
     }
@@ -182,15 +156,12 @@ INSERT INTO r VALUES(NULL, 2, 3) RETURNING *;
 ";
     let a = tmp("ins_ret_rows_a", "db");
     let b = tmp("ins_ret_rows_b", "db");
-    let want = run("sqlite3", &a, None, script);
-    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, None, script);
+    let want = run("sqlite3", &a, script);
+    let got = run(env!("CARGO_BIN_EXE_graphitesql"), &b, script);
     let _ = std::fs::remove_file(&a);
     let _ = std::fs::remove_file(&b);
     assert_eq!(want, "a|-1\nb|-1\n|2.0|3.0\n");
-    assert!(
-        got == want || got.contains("schema sql is not CREATE TABLE"),
-        "insert returning rows: {got:?}"
-    );
+    assert_eq!(got, want, "insert returning rows");
 }
 
 #[test]
@@ -342,9 +313,8 @@ SELECT * FROM tk;
 
 #[test]
 fn virtual_tables_in_trigger_bodies() {
-    // A trigger body that reads a virtual table; one that writes one is
-    // still declined (the trigger sub-parse does not hand its OP_VBegin
-    // tables back to the main program).
+    // Trigger bodies that read a virtual table (writes are covered by
+    // `virtual_table_writes_in_triggers` in `vm_decline_audit.rs`).
     check(
         "triggers",
         "

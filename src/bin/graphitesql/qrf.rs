@@ -711,7 +711,7 @@ pub fn value_text(v: &Value) -> Option<Vec<u8>> {
     match v {
         Value::Null => None,
         Value::Integer(i) => Some(i.to_string().into_bytes()),
-        Value::Real(r) => Some(graphitesql::exec::eval::format_real(*r).into_bytes()),
+        Value::Real(r) => Some(graphitesql::func::ops::format_real(*r).into_bytes()),
         Value::Text(t) => Some(t.as_bytes().to_vec()),
         Value::Blob(b) => Some(b.clone()),
     }
@@ -719,7 +719,7 @@ pub fn value_text(v: &Value) -> Option<Vec<u8>> {
 
 /// Run SQLite's `printf(fmt, v)` through the engine.
 fn engine_printf(fmt: &str, v: Value) -> Vec<u8> {
-    match graphitesql::exec::datetime::printf(&[Value::Text(fmt.into()), v]) {
+    match graphitesql::func::datetime::printf(&[Value::Text(fmt.into()), v]) {
         Value::Text(t) => t.as_bytes().to_vec(),
         _ => Vec::new(),
     }

@@ -1,12 +1,10 @@
 //! SQLite resolves and arity-checks every scalar function call at prepare time:
 //! an unknown name is `no such function: NAME` and a wrong argument count is
 //! `wrong number of arguments to function NAME()`, both raised *before* the query
-//! runs. graphite's tree-walker noticed only at row-evaluation time — i.e. never
-//! over an empty (or fully filtered) table, where it silently produced no rows,
-//! and the experimental VDBE fast path compiled a known call without re-checking
-//! its arity. Both gaps are now closed by `reject_unresolved_functions_in_select`,
-//! run ahead of execution on every clause. A missing column still wins (`no such
-//! column: c`), since column resolution happens first on every path.
+//! runs — so even over an empty (or fully filtered) table, where no row is ever
+//! evaluated, the error is reported rather than silently producing no rows. A
+//! missing column still wins (`no such column: c`), since column resolution
+//! happens first.
 //!
 //! Only functions whose arity is identical in the pinned ASCII-only sqlite3 the CI
 //! oracle uses are exercised here — `lower`/`upper`/`substr` take an optional

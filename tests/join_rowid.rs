@@ -3,8 +3,7 @@
 //! A joined row carries no single rowid, so graphite contributes each base rowid
 //! table's rowid as a hidden, table-tagged column; a qualified rowid alias
 //! resolves through it. These checks are differential against real sqlite3 3.50.4
-//! (skipped if the binary is absent) and assert the rows on BOTH `set_use_vdbe`
-//! modes (the VDBE join path defers a qualified-rowid join to the tree-walker).
+//! (skipped if the binary is absent).
 //!
 //! Coverage: `t.rowid` selected / in `ON` / in `WHERE` / in `ORDER BY`; every
 //! join shape (INNER, LEFT, RIGHT, FULL, CROSS, comma, 3-table, self-join with
@@ -48,9 +47,8 @@ fn fmt(v: &Value) -> String {
     }
 }
 
-fn graphite(setup: &str, use_vdbe: bool) -> Connection {
+fn graphite(setup: &str) -> Connection {
     let mut c = Connection::open_memory().unwrap();
-    c.set_use_vdbe(use_vdbe);
     for stmt in setup.split(';') {
         if !stmt.trim().is_empty() {
             c.execute(stmt).unwrap();
@@ -69,18 +67,16 @@ fn graphite_rows(c: &Connection, sql: &str) -> String {
         .join("\n")
 }
 
-/// graphite's rows for `sql` equal sqlite's EXACTLY (order included), both VDBE modes.
+/// graphite's rows for `sql` equal sqlite's EXACTLY (order included).
 fn assert_rows(setup: &str, sql: &str) {
     let want = sqlite3(&format!("{setup}\n{sql};"));
-    for &vdbe in &[true, false] {
-        let c = graphite(setup, vdbe);
-        let got = graphite_rows(&c, sql);
-        assert_eq!(got, want, "rows diverged (use_vdbe={vdbe}) for `{sql}`");
-    }
+    let c = graphite(setup);
+    let got = graphite_rows(&c, sql);
+    assert_eq!(got, want, "rows diverged for `{sql}`");
 }
 
 /// graphite and sqlite BOTH reject `sql`, and graphite's message contains the
-/// expected core text, on both VDBE modes.
+/// expected core text.
 fn assert_both_error(setup: &str, sql: &str, core: &str) {
     // sqlite writes its error to stderr; confirm it rejects and mentions `core`.
     let o = Command::new("sqlite3")
@@ -93,17 +89,15 @@ fn assert_both_error(setup: &str, sql: &str, core: &str) {
         sqlite_err.contains(core),
         "expected sqlite to reject `{sql}` with `{core}`, got stderr=`{sqlite_err}`"
     );
-    for &vdbe in &[true, false] {
-        let c = graphite(setup, vdbe);
-        let err = c
-            .query(sql)
-            .err()
-            .unwrap_or_else(|| panic!("expected graphite to reject `{sql}` (use_vdbe={vdbe})"));
-        assert!(
-            format!("{err}").contains(core),
-            "error text diverged (use_vdbe={vdbe}) for `{sql}`: graphite=`{err}` wanted core=`{core}`"
-        );
-    }
+    let c = graphite(setup);
+    let err = c
+        .query(sql)
+        .err()
+        .unwrap_or_else(|| panic!("expected graphite to reject `{sql}`"));
+    assert!(
+        format!("{err}").contains(core),
+        "error text diverged for `{sql}`: graphite=`{err}` wanted core=`{core}`"
+    );
 }
 
 // Two plain tables: `a` has an INTEGER PRIMARY KEY alias, `b` references a by rowid.
@@ -360,7 +354,7 @@ fn select_star_does_not_leak_hidden_rowid() {
         "SELECT * FROM a JOIN b ON a.rowid=b.aref ORDER BY a.rowid, b.y",
     );
     // Column count check: 3 (a.x + b.y + b.aref)... actually a.x=1, b: y,aref=2 → 3.
-    let c = graphite(SETUP, false);
+    let c = graphite(SETUP);
     let res = c.query("SELECT * FROM a JOIN b ON a.rowid=b.aref").unwrap();
     assert_eq!(res.columns.len(), 3, "SELECT * leaked hidden rowid columns");
 }

@@ -1,10 +1,6 @@
-//! B5c (VDBE depth): a non-correlated `IN (SELECT col)` candidate set is
-//! materialized and folded to `IN (list)` by the router's fold pre-pass, so the
-//! query runs on the VDBE (`query_vdbe` errors on fallback). A *computed*
-//! (NONE-affinity) candidate folds to a plain list; a *bare-column* candidate
-//! additionally carries its column's affinity (`candidate_affinity`) so the VDBE
-//! reproduces SQLite's `combine(left_aff, col_aff)` comparison — without it the
-//! fold would wrongly apply the left operand's affinity. Results match sqlite.
+//! Non-correlated `IN (SELECT col)`: a *computed* (NONE-affinity) candidate and
+//! a *bare-column* candidate (which carries its column's affinity) both follow
+//! SQLite's `combine(left_aff, col_aff)` comparison rule. Results match sqlite3.
 #![cfg(feature = "std")]
 use graphitesql::{Connection, Value};
 
@@ -14,75 +10,62 @@ fn setup() -> Connection {
     c.execute("INSERT INTO t VALUES(1),(2),(3)").unwrap();
     c
 }
-fn vdbe1(c: &Connection, sql: &str) -> Value {
-    c.query_vdbe(sql).unwrap().rows[0][0].clone()
+fn one(c: &Connection, sql: &str) -> Value {
+    c.query(sql).unwrap().rows[0][0].clone()
 }
 
 #[test]
-fn computed_in_select_runs_on_vdbe() {
+fn computed_in_select() {
     let c = setup();
-    // foldable: computed candidate column → runs on VDBE, matches sqlite
+    // computed candidate column
     assert_eq!(
-        vdbe1(&c, "SELECT 2 IN (SELECT x+0 FROM t)"),
+        one(&c, "SELECT 2 IN (SELECT x+0 FROM t)"),
         Value::Integer(1)
     );
     assert_eq!(
-        vdbe1(&c, "SELECT 9 IN (SELECT x+0 FROM t)"),
+        one(&c, "SELECT 9 IN (SELECT x+0 FROM t)"),
         Value::Integer(0)
     );
     assert_eq!(
-        vdbe1(&c, "SELECT 5 NOT IN (SELECT x*10 FROM t)"),
+        one(&c, "SELECT 5 NOT IN (SELECT x*10 FROM t)"),
         Value::Integer(1)
     );
     // empty candidate set → IN is false, NOT IN is true (even structurally)
     assert_eq!(
-        vdbe1(&c, "SELECT 1 IN (SELECT x+0 FROM t WHERE 0)"),
+        one(&c, "SELECT 1 IN (SELECT x+0 FROM t WHERE 0)"),
         Value::Integer(0)
     );
     assert_eq!(
-        vdbe1(&c, "SELECT 1 NOT IN (SELECT x+0 FROM t WHERE 0)"),
+        one(&c, "SELECT 1 NOT IN (SELECT x+0 FROM t WHERE 0)"),
         Value::Integer(1)
     );
     // in WHERE position, as a filter
     let rows = c
-        .query_vdbe("SELECT x FROM t WHERE x IN (SELECT x+0 FROM t WHERE x<>2) ORDER BY x")
+        .query("SELECT x FROM t WHERE x IN (SELECT x+0 FROM t WHERE x<>2) ORDER BY x")
         .unwrap()
         .rows;
     assert_eq!(rows, vec![vec![Value::Integer(1)], vec![Value::Integer(3)]]);
 }
 
 #[test]
-fn bare_column_in_select_runs_on_vdbe() {
-    // A bare-column candidate (x, not computed) now folds WITH its column affinity
-    // carried in `candidate_affinity`, so it runs on the VDBE and matches query().
+fn bare_column_in_select() {
+    // A bare-column candidate (x, not computed) compares under its column affinity.
     let c = setup();
     // Untyped column x → NONE affinity; left literal 2 (NONE) → no coercion needed.
+    assert_eq!(one(&c, "SELECT 2 IN (SELECT x FROM t)"), Value::Integer(1));
+    assert_eq!(one(&c, "SELECT 9 IN (SELECT x FROM t)"), Value::Integer(0));
     assert_eq!(
-        vdbe1(&c, "SELECT 2 IN (SELECT x FROM t)"),
-        Value::Integer(1)
-    );
-    assert_eq!(
-        vdbe1(&c, "SELECT 9 IN (SELECT x FROM t)"),
-        Value::Integer(0)
-    );
-    assert_eq!(
-        vdbe1(&c, "SELECT 9 NOT IN (SELECT x FROM t)"),
-        Value::Integer(1)
-    );
-    // Tree-walker agrees (it never sees the fold, but must give the same answer).
-    assert_eq!(
-        c.query("SELECT 2 IN (SELECT x FROM t)").unwrap().rows[0][0],
+        one(&c, "SELECT 9 NOT IN (SELECT x FROM t)"),
         Value::Integer(1)
     );
 }
 
-/// The crux of B5c-1: `combine(left_aff, candidate_col_aff)` must hold on the
-/// VDBE. A bare-column candidate carries its column affinity, so the routed
-/// result is byte-identical to the tree-walker (and sqlite) for every affinity
-/// combo — including the cases where folding to a plain `IN (list)` would diverge
+/// `combine(left_aff, candidate_col_aff)` must hold: a bare-column candidate
+/// carries its column affinity, so the result matches sqlite3 for every affinity
+/// combo — including the cases where a plain `IN (list)` would diverge
 /// (TEXT-left × untyped-candidate must NOT coerce → no match).
 #[test]
-fn bare_column_in_select_affinity_combos_match_tree_walker() {
+fn bare_column_in_select_affinity_combos_match_sqlite3() {
     let mut c = Connection::open_memory().unwrap();
     for s in [
         "CREATE TABLE li(x INTEGER)",
@@ -120,14 +103,7 @@ fn bare_column_in_select_affinity_combos_match_tree_walker() {
         ), // NOT IN
     ];
     for (q, want) in cases {
-        // Must RUN on the VDBE (the bare-column fold succeeded, no fallback).
-        let v = c.query_vdbe(q).unwrap().rows[0][0].clone();
-        assert_eq!(v, Value::Integer(want), "VDBE result diverged: {q}");
-        // ...and equal the tree-walker.
-        assert_eq!(
-            c.query(q).unwrap().rows[0][0],
-            Value::Integer(want),
-            "tree-walker diverged: {q}"
-        );
+        let v = c.query(q).unwrap().rows[0][0].clone();
+        assert_eq!(v, Value::Integer(want), "result diverged: {q}");
     }
 }

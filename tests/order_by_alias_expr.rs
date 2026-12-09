@@ -2,9 +2,9 @@
 //! SELECT-output alias: `SELECT a AS x FROM t ORDER BY x+0`. SQLite resolves the
 //! name to the computed output value, with a real input column of the same name
 //! taking precedence, and the alias is in scope for aggregate, window, and
-//! `DISTINCT` queries too. graphite's tree-walker previously resolved a bare
-//! alias term (and ordinals) but raised `no such column` once the alias appeared
-//! inside a larger expression. Verified against the sqlite3 3.50.4 CLI.
+//! `DISTINCT` queries too. graphite previously resolved a bare alias term (and
+//! ordinals) but raised `no such column` once the alias appeared inside a larger
+//! expression. Verified against the sqlite3 3.50.4 CLI.
 
 #![cfg(feature = "std")]
 

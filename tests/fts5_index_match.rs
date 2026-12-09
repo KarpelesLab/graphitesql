@@ -135,37 +135,13 @@ fn graphite_written_bare_term_match_equals_sqlite() {
         let s = sqlite_match(&path, term);
         assert_eq!(g, s, "term {term:?}: graphite {g:?} != sqlite {s:?}");
     }
-    // A table ALIAS in the FROM clause (`t AS x` / `x MATCH …`) is still
-    // table-wide and index-routed; results must match sqlite.
-    // (sqlite3 rejects `x MATCH` on an alias: "no such column: x"; only the
-    // legacy engine accepts it.)
-    for term in TERMS
-        .iter()
-        .filter(|_| std::env::var("GRAPHITESQL_VM").as_deref() == Ok("0"))
-    {
-        let sql = format!("SELECT rowid FROM t AS x WHERE x MATCH '{term}' ORDER BY rowid");
-        let mut g: Vec<i64> = c
-            .query(&sql)
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| match r[0] {
-                Value::Integer(i) => i,
-                ref o => panic!("non-integer rowid: {o:?}"),
-            })
-            .collect();
-        g.sort_unstable();
-        let g = g
-            .iter()
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let s = sqlite_match(&path, term);
-        assert_eq!(
-            g, s,
-            "aliased term {term:?}: graphite {g:?} != sqlite {s:?}"
-        );
-    }
+    // `x MATCH …` through a FROM alias (`t AS x`) is rejected, exactly like
+    // sqlite3 ("no such column: x").
+    let sql = format!("SELECT rowid FROM t AS x WHERE x MATCH '{}'", TERMS[0]);
+    assert!(
+        c.query(&sql).is_err(),
+        "aliased MATCH must be rejected like sqlite3"
+    );
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1012,33 +988,13 @@ fn graphite_written_prefix_match_equals_sqlite() {
         let s = sqlite_prefix(&path, prefix);
         assert_eq!(g, s, "prefix {prefix:?}*: graphite {g:?} != sqlite {s:?}");
     }
-    // A FROM alias is still table-wide and index-routed.
-    // (sqlite3 rejects `x MATCH` on an alias: "no such column: x"; only the
-    // legacy engine accepts it.)
-    for prefix in PREFIXES
-        .iter()
-        .filter(|_| std::env::var("GRAPHITESQL_VM").as_deref() == Ok("0"))
-    {
-        let sql = format!("SELECT rowid FROM t AS x WHERE x MATCH '{prefix}*' ORDER BY rowid");
-        let mut g: Vec<i64> = c
-            .query(&sql)
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| match r[0] {
-                Value::Integer(i) => i,
-                ref o => panic!("non-integer rowid: {o:?}"),
-            })
-            .collect();
-        g.sort_unstable();
-        let g = g
-            .iter()
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let s = sqlite_prefix(&path, prefix);
-        assert_eq!(g, s, "aliased prefix {prefix:?}*: {g:?} != {s:?}");
-    }
+    // `x MATCH …` through a FROM alias is rejected, exactly like sqlite3
+    // ("no such column: x").
+    let sql = format!("SELECT rowid FROM t AS x WHERE x MATCH '{}*'", PREFIXES[0]);
+    assert!(
+        c.query(&sql).is_err(),
+        "aliased MATCH must be rejected like sqlite3"
+    );
     let _ = std::fs::remove_file(&path);
 }
 

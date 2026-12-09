@@ -3,20 +3,19 @@
 //! The `P4_FUNCCTX` operand names the `FuncDef` resolved at compile time
 //! (`codegen::func`) and the argument count; the arguments are the registers
 //! `p2..p2+argc-1` and the result goes to `p3`. The function *bodies* are
-//! graphitesql's existing built-in implementations (`crate::exec::func`),
-//! invoked through the expression evaluator with the argument registers bound
-//! as `?1..?N`, so every built-in behaves exactly as it does elsewhere.
+//! graphitesql's built-in implementations (`crate::func::call_scalar`),
+//! called with the argument values directly.
 //!
 //! Three kinds of `FuncDef` have their own bodies: a function a virtual
 //! table overloaded (`FuncDef::vtab_func`, from `xFindFunction`), which is
 //! called with a `VtabCtx`; a placeholder of `sqlite3_overload_function`,
 //! which fails; and the geopoly functions (`crate::vtab::vm_geopoly`).
 //!
-//! Subtypes: an argument register carrying the JSON subtype (`'J'`, set by
-//! a JSON function with `SQLITE_RESULT_SUBTYPE`) is passed as `json(?N)`, the
-//! form the built-ins recognise as JSON-subtyped; a result is given the JSON
-//! subtype when the function has `SQLITE_RESULT_SUBTYPE` and the evaluator
-//! reports the value as carrying it.
+//! Subtypes: the built-in learns which argument registers carry the JSON
+//! subtype (`'J'`, set by a JSON function with `SQLITE_RESULT_SUBTYPE`); a
+//! result is given the JSON subtype when the function has
+//! `SQLITE_RESULT_SUBTYPE` and produced a JSON value
+//! (`func::result_has_json_subtype`).
 
 use super::exec::{VdbeEnv, VdbeExec};
 use super::mem::{
@@ -24,52 +23,20 @@ use super::mem::{
 };
 use super::{P4, VdbeOp};
 use crate::error::{Error, Result};
-use crate::exec::eval::{self, EvalCtx, Params};
-use crate::sql::ast;
-use crate::sql::token::Param;
+use crate::func::ops as eval;
+use crate::func::{ScalarCtx, call_scalar, result_has_json_subtype};
 use crate::value::{Collation, Value, cmp_values_coll};
 use crate::vm::codegen::func::{SQLITE_FUNC_BUILTIN, SQLITE_FUNC_NEEDCOLL, SQLITE_RESULT_SUBTYPE};
 use crate::vm::codegen::vtab::VtabCtx;
 use crate::vm::opcodes::OP_CollSeq;
-use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 /// `JSON_SUBTYPE` (json.c): the subtype of JSON text values (`'J'`).
 const JSON_SUBTYPE: u8 = 74;
 
-fn param(i: usize) -> ast::Expr {
-    ast::Expr::Parameter(Param::Numbered(i as u32 + 1))
-}
-
-/// The call `def(?1, …, ?argc)` as an AST expression for the evaluator.
-fn call_expr(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
-    match name {
-        "->" | "->>" => {
-            let mut it = args.into_iter();
-            let left = it.next().unwrap_or(ast::Expr::Literal(ast::Literal::Null));
-            let right = it.next().unwrap_or(ast::Expr::Literal(ast::Literal::Null));
-            ast::Expr::Binary {
-                op: if name == "->" {
-                    ast::BinaryOp::JsonExtract
-                } else {
-                    ast::BinaryOp::JsonExtractText
-                },
-                left: Box::new(left),
-                right: Box::new(right),
-            }
-        }
-        _ => ast::Expr::Function {
-            name: String::from(name),
-            distinct: false,
-            args,
-            star: false,
-            filter: None,
-            order_by: Vec::new(),
-            over: None,
-            span: ast::Span::none(),
-        },
-    }
+/// Whether register `m` holds a text value with the JSON subtype.
+fn is_json(m: &Mem) -> bool {
+    m.flags & MEM_SUBTYPE != 0 && m.e_subtype == JSON_SUBTYPE && m.flags & MEM_STR != 0
 }
 
 impl VdbeExec<'_> {
@@ -242,52 +209,41 @@ impl VdbeExec<'_> {
                 return Ok(());
             }
         }
-        let mut positional = Vec::with_capacity(argc);
-        let mut args = Vec::with_capacity(argc);
-        for i in 0..argc {
-            let m = &self.a_mem[p2 + i];
-            positional.push(m.to_value());
-            let a = param(i);
-            args.push(
-                if m.flags & MEM_SUBTYPE != 0
-                    && m.e_subtype == JSON_SUBTYPE
-                    && m.flags & MEM_STR != 0
-                {
-                    call_expr("json", alloc::vec![a])
-                } else {
-                    a
-                },
-            );
-        }
+        let args: Vec<Value> = self.a_mem[p2..p2 + argc]
+            .iter()
+            .map(Mem::to_value)
+            .collect();
+        // The arguments carrying the JSON subtype (none, usually).
+        let json_args: Vec<bool> = if self.a_mem[p2..p2 + argc].iter().any(is_json) {
+            self.a_mem[p2..p2 + argc].iter().map(is_json).collect()
+        } else {
+            Vec::new()
+        };
         // `pCtx->pColl` of a SQLITE_FUNC_NEEDCOLL function: the collation
         // of the OP_CollSeq just before this instruction.
-        let p_coll = (def.func_flags & SQLITE_FUNC_NEEDCOLL != 0)
-            .then(|| {
-                (self.pc as usize)
-                    .checked_sub(2)
-                    .and_then(|i| self.p.a_op.get(i))
-            })
-            .flatten()
-            .filter(|prev| prev.opcode == OP_CollSeq)
-            .and_then(|prev| match &prev.p4 {
-                P4::CollSeq(c) => Some(c.clone()),
-                _ => None,
-            });
-        if let Some(coll) = &p_coll
-            && (def.name == "min" || def.name == "max")
-            && matches!(
-                coll.coll,
-                Collation::Binary | Collation::NoCase | Collation::RTrim
-            )
-        {
+        let coll = if def.func_flags & SQLITE_FUNC_NEEDCOLL != 0 {
+            (self.pc as usize)
+                .checked_sub(2)
+                .and_then(|i| self.p.a_op.get(i))
+                .filter(|prev| prev.opcode == OP_CollSeq)
+                .and_then(|prev| match &prev.p4 {
+                    P4::CollSeq(c) => Some(c.coll),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            Collation::Binary
+        };
+        if def.func_flags & SQLITE_FUNC_NEEDCOLL != 0 && (def.name == "min" || def.name == "max") {
             // minmaxFunc (func.c), honouring the collation.
             let mask = if def.name == "min" { 0 } else { -1 };
-            let v = if positional.iter().any(|v| matches!(v, Value::Null)) {
-                Value::Null
-            } else {
+            let out = &mut self.a_mem[op.p3 as usize];
+            if args.iter().any(|v| matches!(v, Value::Null)) {
+                out.set_null();
+            } else if !args.is_empty() {
                 let mut best = 0;
-                for i in 1..positional.len() {
-                    let cmp = match cmp_values_coll(&positional[best], &positional[i], coll.coll) {
+                for i in 1..args.len() {
+                    let cmp = match cmp_values_coll(&args[best], &args[i], coll) {
                         core::cmp::Ordering::Less => -1,
                         core::cmp::Ordering::Equal => 0,
                         core::cmp::Ordering::Greater => 1,
@@ -296,41 +252,19 @@ impl VdbeExec<'_> {
                         best = i;
                     }
                 }
-                positional.swap_remove(best)
-            };
-            let out = &mut self.a_mem[op.p3 as usize];
-            out.set_value(&v);
+                out.set_value(&args[best]);
+            }
             out.flags &= !MEM_SUBTYPE;
             return Ok(());
         }
-        // Otherwise the collation reaches the built-in as an explicit
-        // COLLATE on its first argument.
-        if let Some(coll) = &p_coll
-            && !coll.name.eq_ignore_ascii_case("BINARY")
-            && let Some(a0) = args.first_mut()
-        {
-            let e = core::mem::replace(a0, ast::Expr::Literal(ast::Literal::Null));
-            *a0 = ast::Expr::Collate {
-                expr: Box::new(e),
-                collation: coll.name.clone(),
-            };
-        }
-        let call = call_expr(&def.name, args);
-        let params = Params {
-            positional,
-            named: Vec::new(),
+        let ctx = ScalarCtx {
+            host: env.func_host,
+            json_args: &json_args,
+            coll,
         };
-        let ctx = EvalCtx {
-            row: &[],
-            columns: &[],
-            rowid: None,
-            params: &params,
-            anon_counter: core::cell::Cell::new(0),
-            subqueries: env.func_host,
-        };
-        let v = eval::eval(&call, &ctx)?;
+        let v = call_scalar(&def.name, &args, &ctx)?;
         let subtype = def.func_flags & SQLITE_RESULT_SUBTYPE != 0
-            && crate::exec::func::carries_json_subtype(&call, &ctx);
+            && result_has_json_subtype(&def.name, &args);
         let out = &mut self.a_mem[op.p3 as usize];
         out.set_value(&v);
         if subtype {

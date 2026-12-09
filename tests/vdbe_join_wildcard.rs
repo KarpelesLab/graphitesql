@@ -1,15 +1,12 @@
-//! `SELECT *` (and `tbl.*`) over a join whose sources **share a column name** now runs
-//! on the VDBE. The wildcard expansion qualifies each expanded column with its source
-//! table (from the scan's parallel `tables` slice), so `SELECT * FROM t JOIN u` where
-//! both carry `g` resolves each `g` to its own source instead of erroring on an
-//! ambiguous bare reference — `*` expands to every column exactly as the tree-walker
-//! and SQLite do. The output labels stay the bare column names.
+//! `SELECT *` (and `tbl.*`) over a join whose sources **share a column name**:
+//! each expanded column resolves to its own source instead of erroring on an
+//! ambiguous bare reference — `*` expands to every column exactly as SQLite
+//! does, and the output labels stay the bare column names.
 //!
-//! This also unlocks **window functions over such a join** (the window base scan is a
-//! `SELECT *` over the same sources), including a join that contains a view.
+//! Also covers **window functions over such a join**, including a join that
+//! contains a view.
 //!
-//! `query_vdbe` errors on any fallback, so a passing query proves the VDBE handled the
-//! wildcard join. Checked against the tree-walker and sqlite3 3.50.4.
+//! Checked against the sqlite3 CLI.
 
 #![cfg(feature = "std")]
 
@@ -58,18 +55,8 @@ fn render(v: &Value) -> String {
         Value::Null => String::new(),
         Value::Integer(i) => i.to_string(),
         Value::Text(s) => String::from(s.as_str()),
-        Value::Real(r) => graphitesql::exec::eval::format_real(*r),
+        Value::Real(r) => graphitesql::func::ops::format_real(*r),
         Value::Blob(b) => b.iter().map(|x| format!("{x:02x}")).collect(),
-    }
-}
-
-#[test]
-fn join_wildcard_runs_on_vdbe_and_matches_tree_walker() {
-    let c = conn();
-    for q in QUERIES {
-        let got = c.query_vdbe(q).unwrap().rows;
-        let want = c.query(q).unwrap().rows;
-        assert_eq!(got, want, "VDBE vs tree-walker diverged on {q}");
     }
 }
 
@@ -81,8 +68,8 @@ fn join_wildcard_matches_sqlite3() {
     }
     let c = conn();
     for q in QUERIES {
-        let vdbe: Vec<Vec<String>> = c
-            .query_vdbe(q)
+        let got: Vec<Vec<String>> = c
+            .query(q)
             .unwrap()
             .rows
             .iter()
@@ -101,6 +88,6 @@ fn join_wildcard_matches_sqlite3() {
             .filter(|r| !r.is_empty())
             .map(|r| r.split('\u{1f}').map(|f| f.to_string()).collect())
             .collect();
-        assert_eq!(vdbe, want, "VDBE vs sqlite3 diverged on {q}");
+        assert_eq!(got, want, "graphite vs sqlite3 diverged on {q}");
     }
 }

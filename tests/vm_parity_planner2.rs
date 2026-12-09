@@ -1,6 +1,5 @@
-//! Parity gates for the planner shapes of the SQLite-port VM that the first
-//! planner pass left to the legacy engine (`src/vm/planner`): partial
-//! indexes (`whereUsablePartialIndex`, `wherePartIdxExpr`,
+//! Parity gates for planner shapes of the SQLite-port VM (`src/vm/planner`):
+//! partial indexes (`whereUsablePartialIndex`, `wherePartIdxExpr`,
 //! `whereApplyPartialIndexConstraints`), indexes on expressions
 //! (`exprMightBeIndexed`, `whereIndexExprTrans`, `Parse.pIdxEpr`),
 //! `WITHOUT ROWID` tables as scan and seek targets, and the reuse of an IN
@@ -11,10 +10,10 @@
 //!   statement compiles on the VM.
 //! * `eqp_matches_sqlite`: `EXPLAIN QUERY PLAN` of every corpus statement
 //!   the VM plans matches the oracle.
-//! * `results_match_sqlite_and_legacy`: a script runs on `sqlite3`, on the
-//!   VM and on the legacy executor; query rows must match `sqlite3` exactly
-//!   (same plan, same order) and the legacy engine as a multiset, and the
-//!   VM-written database must pass the real `PRAGMA integrity_check`.
+//! * `results_match_sqlite`: a script runs on `sqlite3` and on graphite;
+//!   no statement is unsupported by the VM, query rows must match `sqlite3`
+//!   exactly (same plan, same order), and the graphite-written database must
+//!   pass the real `PRAGMA integrity_check`.
 
 #![cfg(feature = "std")]
 
@@ -393,12 +392,6 @@ fn graphite_run(conn: &mut Connection, sql: &str) -> String {
     }
 }
 
-fn sorted(s: &str) -> Vec<&str> {
-    let mut v: Vec<&str> = s.lines().collect();
-    v.sort_unstable();
-    v
-}
-
 #[test]
 fn explain_matches_sqlite() {
     check_explain("explain", SCHEMA, CORPUS);
@@ -496,60 +489,47 @@ fn oracle_dump(db: &Path) -> String {
 }
 
 #[test]
-fn results_match_sqlite_and_legacy() {
+fn results_match_sqlite() {
     if !sqlite3_available() {
         eprintln!("sqlite3 3.55 CLI not found; skipping");
         return;
     }
-    let (odb, vdb, ldb) = (tmpdb("oracle"), tmpdb("vm"), tmpdb("legacy"));
+    let (odb, vdb) = (tmpdb("oracle"), tmpdb("vm"));
     let mut vm = Connection::create(vdb.to_str().unwrap()).unwrap();
-    let mut legacy = Connection::create(ldb.to_str().unwrap()).unwrap();
-    vm.set_use_vm(true);
-    legacy.set_use_vm(false);
     for ddl in SCHEMA {
         assert_eq!(oracle_run(&odb, ddl), "ok");
         vm.execute(ddl).unwrap();
-        legacy.execute(ddl).unwrap();
     }
     let mut failures = Vec::new();
-    let mut on_vm = 0;
-    let mut check = |sql: &str, vm: &mut Connection, legacy: &mut Connection, must_vm: bool| {
-        if vm.vm_compiles(sql) {
-            on_vm += 1;
-        } else if must_vm {
-            failures.push(format!("--- {sql}\nVM does not compile it"));
+    let mut check = |sql: &str, vm: &mut Connection| {
+        if let Err(graphitesql::Error::Unsupported(m)) = vm.vm_compile_error(sql) {
+            failures.push(format!("--- {sql}\nVM does not compile it: {m}"));
         }
         let want = oracle_run(&odb, sql);
         let got = graphite_run(vm, sql);
-        let got_legacy = graphite_run(legacy, sql);
         if want != got {
             failures.push(format!("--- {sql}\nsqlite3:\n{want}\nvm:\n{got}"));
         }
-        if sorted(&got) != sorted(&got_legacy) {
-            failures.push(format!("--- {sql}\nlegacy:\n{got_legacy}\nvm:\n{got}"));
-        }
         if !sql.starts_with("select") {
-            let (dv, dl, dor) = (graphite_dump(vm), graphite_dump(legacy), oracle_dump(&odb));
-            if dv != dor || sorted(&dv) != sorted(&dl) {
-                failures.push(format!(
-                    "--- after {sql}\nsqlite3:\n{dor}\nvm:\n{dv}\nlegacy:\n{dl}"
-                ));
+            let (dv, dor) = (graphite_dump(vm), oracle_dump(&odb));
+            if dv != dor {
+                failures.push(format!("--- after {sql}\nsqlite3:\n{dor}\nvm:\n{dv}"));
             }
         }
     };
     for sql in SCRIPT {
-        check(sql, &mut vm, &mut legacy, false);
+        check(sql, &mut vm);
     }
     // Queries first, then the writes (each followed by every query).
     let (reads, writes): (Vec<&str>, Vec<&str>) =
         CORPUS.iter().partition(|s| s.starts_with("select"));
     for sql in &reads {
-        check(sql, &mut vm, &mut legacy, true);
+        check(sql, &mut vm);
     }
     for w in &writes {
-        check(w, &mut vm, &mut legacy, true);
+        check(w, &mut vm);
         for sql in &reads {
-            check(sql, &mut vm, &mut legacy, true);
+            check(sql, &mut vm);
         }
     }
     drop(vm);
@@ -557,14 +537,13 @@ fn results_match_sqlite_and_legacy() {
     if ic != "'ok'" {
         failures.push(format!("integrity_check of the VM database: {ic}"));
     }
-    for p in [&odb, &vdb, &ldb] {
+    for p in [&odb, &vdb] {
         let _ = std::fs::remove_file(p);
     }
     assert!(
         failures.is_empty(),
-        "{} failures ({on_vm} statements ran on the VM):\n{}",
+        "{} failures:\n{}",
         failures.len(),
         failures.join("\n")
     );
-    eprintln!("{on_vm} statements ran on the VM");
 }

@@ -41,7 +41,8 @@ fn set_error(p: &mut Parse, msg: String) {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ErrOffset {
     /// Not known to this port (graphite's AST carried no span for the
-    /// token): the router lets the legacy engine report the error.
+    /// token): the connection locates the error in the statement text
+    /// (`connection::caret`).
     #[default]
     Unknown,
     /// SQLite reports the error with no position (-1).
@@ -54,7 +55,7 @@ pub enum ErrOffset {
 /// node down the `pLeft` chain of `e` that has one; join-constraint nodes
 /// (whose `w` holds `iJoin`) and offset-less operator nodes are skipped.
 /// A column `tbl.col` (TK_ID with its qualifier in `p_left`) yields the
-/// column-name token's offset: the router steps back over `tbl .` to the
+/// column-name token's offset: the connection steps back over `tbl .` to the
 /// qualifier, where SQLite's TK_DOT error lands.
 pub fn error_offset_of_expr(e: &Expr) -> ErrOffset {
     let mut e = e;
