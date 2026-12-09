@@ -28,7 +28,7 @@ use crate::exec::eval::{self, EvalCtx, Params};
 use crate::sql::ast;
 use crate::sql::token::Param;
 use crate::value::{Collation, Value, cmp_values_coll};
-use crate::vm::codegen::func::{SQLITE_FUNC_NEEDCOLL, SQLITE_RESULT_SUBTYPE};
+use crate::vm::codegen::func::{SQLITE_FUNC_BUILTIN, SQLITE_FUNC_NEEDCOLL, SQLITE_RESULT_SUBTYPE};
 use crate::vm::codegen::vtab::VtabCtx;
 use crate::vm::opcodes::OP_CollSeq;
 use alloc::boxed::Box;
@@ -129,46 +129,56 @@ impl VdbeExec<'_> {
             self.a_mem[op.p3 as usize] = out;
             return Ok(());
         }
-        // The placeholder of sqlite3_overload_function (sqlite3InvalidFunction).
-        if crate::vm::codegen::func::is_overload_placeholder(def) {
-            return Err(Error::Error(alloc::format!(
-                "unable to use function {} in the requested context",
-                def.name
-            )));
-        }
-        // The fts5 SQL functions (fts5_main.c).
-        #[cfg(feature = "fts5")]
-        if let Some(f) = crate::vtab::vm_fts5::table::scalar_function(&def.name) {
-            let mut r = Mem::null();
-            f(&self.a_mem[p2..p2 + argc], &mut r)?;
-            self.a_mem[op.p3 as usize] = r;
-            return Ok(());
-        }
-        // The geopoly SQL functions (geopoly.c).
-        if let Some(f) = crate::vtab::vm_geopoly::scalar_function(&def.name) {
-            let mut r = Mem::null();
-            f(&self.a_mem[p2..p2 + argc], &mut r)?;
-            self.a_mem[op.p3 as usize] = r;
-            return Ok(());
-        }
-        // likeFunc (func.c) over two text operands: match the register bytes
-        // directly (what the evaluator's `like` does after its conversions).
-        if argc == 2 && def.name == "like" {
+        // likeFunc (func.c) of LIKE / GLOB over two text operands: match the
+        // register bytes directly (what the evaluator's `like` / `glob` do
+        // after their conversions). Built-ins take precedence over
+        // application functions of the same name, so this is always them.
+        if argc == 2 && (def.name == "like" || def.name == "glob") {
             let (pat, txt) = (&self.a_mem[p2], &self.a_mem[p2 + 1]);
             let text_only = |f: u16| {
                 f & MEM_STR != 0
                     && f & (MEM_NULL | MEM_BLOB | MEM_INT | MEM_INTREAL | MEM_REAL) == 0
             };
             if text_only(pat.flags) && text_only(txt.flags) {
-                let m = eval::like_match_escape_bytes(
-                    &pat.z,
-                    &txt.z,
-                    None,
-                    env.func_host.is_some_and(|s| s.case_sensitive_like()),
-                );
+                let m = if def.name == "like" {
+                    eval::like_match_escape_bytes(
+                        &pat.z,
+                        &txt.z,
+                        None,
+                        env.func_host.is_some_and(|s| s.case_sensitive_like()),
+                    )
+                } else {
+                    eval::glob_match_bytes(&pat.z, &txt.z)
+                };
                 let out = &mut self.a_mem[op.p3 as usize];
                 out.set_int(m as i64);
                 out.flags &= !MEM_SUBTYPE;
+                return Ok(());
+            }
+        }
+        // Overload placeholders and the fts5 / geopoly functions are not
+        // built-ins (SQLITE_FUNC_BUILTIN): skip their name lookups for those.
+        if def.func_flags & SQLITE_FUNC_BUILTIN == 0 {
+            // The placeholder of sqlite3_overload_function (sqlite3InvalidFunction).
+            if crate::vm::codegen::func::is_overload_placeholder(def) {
+                return Err(Error::Error(alloc::format!(
+                    "unable to use function {} in the requested context",
+                    def.name
+                )));
+            }
+            // The fts5 SQL functions (fts5_main.c).
+            #[cfg(feature = "fts5")]
+            if let Some(f) = crate::vtab::vm_fts5::table::scalar_function(&def.name) {
+                let mut r = Mem::null();
+                f(&self.a_mem[p2..p2 + argc], &mut r)?;
+                self.a_mem[op.p3 as usize] = r;
+                return Ok(());
+            }
+            // The geopoly SQL functions (geopoly.c).
+            if let Some(f) = crate::vtab::vm_geopoly::scalar_function(&def.name) {
+                let mut r = Mem::null();
+                f(&self.a_mem[p2..p2 + argc], &mut r)?;
+                self.a_mem[op.p3 as usize] = r;
                 return Ok(());
             }
         }

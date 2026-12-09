@@ -259,6 +259,12 @@ pub struct WritePager {
     /// encoding` may still reshape page 1 (SQLite writes nothing before the
     /// first write, so the page size and encoding are not fixed yet).
     created_fresh: bool,
+    // Page-snapshot epoch (field appended at the end):
+    /// Bumped whenever pages may change other than through the staged
+    /// overlay (whose own generation counts those changes): the clean read
+    /// cache is dropped, or the WAL read snapshot moves. Together with the
+    /// overlay generation it is [`PageSource::page_epoch`].
+    epoch: Cell<u64>,
 }
 
 /// `PAGER_JOURNALMODE_DELETE`: the journal is deleted at commit.
@@ -415,6 +421,7 @@ impl WritePager {
             has_content: None,
             journal_mode: JOURNAL_DELETE,
             created_fresh: false,
+            epoch: Cell::new(0),
         })
     }
 
@@ -512,6 +519,7 @@ impl WritePager {
             has_content: None,
             journal_mode: JOURNAL_DELETE,
             created_fresh: true,
+            epoch: Cell::new(0),
         };
         // Page 1: db header (0..100) + an empty table-leaf b-tree at offset 100.
         let mut page1 = vec![0u8; page_size as usize];
@@ -632,6 +640,13 @@ impl WritePager {
         (pages, self.page_count.get())
     }
 
+    /// Drop the clean read cache (its pages may no longer be current): a
+    /// new page epoch.
+    fn clear_read_cache(&self) {
+        self.read_cache.borrow_mut().clear();
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+    }
+
     /// [`read_page`](Self::read_page), sharing the buffer when possible.
     fn read_page_rc(&self, number: u32) -> Result<Rc<Vec<u8>>> {
         if let Some(bytes) = self.overlay.get(&number) {
@@ -675,7 +690,13 @@ impl WritePager {
         if cacheable && let Some(bytes) = self.read_cache.borrow_mut().get(number) {
             return Ok(bytes);
         }
-        let mut buf = vec![0u8; self.page_size];
+        // `read_exact_at` fills the whole buffer (or fails), so a recycled
+        // one needs no zeroing.
+        let mut buf = if cacheable {
+            self.read_cache.borrow_mut().take_buffer(self.page_size)
+        } else {
+            vec![0u8; self.page_size]
+        };
         self.file
             .read_exact_at(&mut buf, (number as u64 - 1) * self.page_size as u64)?;
         let data = Rc::new(buf);
@@ -728,6 +749,7 @@ impl WritePager {
             {
                 let snap = w.index.with(|ix| ix.snapshot());
                 w.snapshot.set(snap);
+                self.epoch.set(self.epoch.get().wrapping_add(1));
                 // The snapshot db size comes from the newest visible WAL commit;
                 // if the WAL was reset (checkpointed) it has none, so fall back to
                 // the *current* main-file page count (a sibling may have grown or
@@ -751,14 +773,14 @@ impl WritePager {
             // to the always-correct uncached path by clearing the token.
             None => {
                 self.read_cache_token.set(None);
-                self.read_cache.borrow_mut().clear();
+                self.clear_read_cache();
                 return;
             }
         };
         if self.read_cache_token.get() != Some(current) {
             // The file changed under us (or this is the first statement): the
             // cached clean pages may be stale, so drop them and re-stamp.
-            self.read_cache.borrow_mut().clear();
+            self.clear_read_cache();
             self.read_cache_token.set(Some(current));
             // A foreign commit may also have grown (or shrunk) the file, so the
             // page bound this pager derived at open is stale — SQLite re-derives
@@ -913,6 +935,7 @@ impl WritePager {
                 s
             });
             w.snapshot.set(snap);
+            self.epoch.set(self.epoch.get().wrapping_add(1));
             w.db_size.set(
                 w.index
                     .with(|ix| ix.snapshot_db_size(snap.mx_frame))
@@ -957,7 +980,7 @@ impl WritePager {
             // the read lock must not be served to a later read. Force the next
             // read-only statement to re-validate the change counter before it
             // trusts the cache again.
-            self.read_cache.borrow_mut().clear();
+            self.clear_read_cache();
             self.read_cache_token.set(None);
         }
     }
@@ -1063,7 +1086,7 @@ impl WritePager {
             // from disk and re-cached fresh under the write lock. Also drop the
             // read-only coherency token so the read-only cache regime does not
             // shadow the write-lock regime while the lock is held.
-            self.read_cache.borrow_mut().clear();
+            self.clear_read_cache();
             self.read_cache_token.set(None);
             // …and, like SQLite's `pagerSharedLock` file-version check, the
             // header snapshot (freelist head/count, page count, …) this pager
@@ -1115,6 +1138,7 @@ impl WritePager {
             // *through the WAL* so the parsed header matches it.
             let snap = w.index.with(|ix| ix.snapshot());
             w.snapshot.set(snap);
+            self.epoch.set(self.epoch.get().wrapping_add(1));
             let db = w
                 .index
                 .with(|ix| ix.snapshot_db_size(snap.mx_frame))
@@ -1197,7 +1221,7 @@ impl WritePager {
             // Once unlocked, a foreign writer may change the file, so anything
             // we cached under the lock must not be served to a later read. Force
             // the next read-only statement to re-validate before trusting it.
-            self.read_cache.borrow_mut().clear();
+            self.clear_read_cache();
             self.read_cache_token.set(None);
         }
     }
@@ -2190,7 +2214,7 @@ impl WritePager {
         self.overlay.reset();
         // The main file's contents just changed under the clean read cache; drop
         // it so subsequent reads re-fetch the committed bytes.
-        self.read_cache.borrow_mut().clear();
+        self.clear_read_cache();
         self.savepoints.clear();
         self.release_locks();
         Ok(())
@@ -2463,6 +2487,7 @@ impl WritePager {
             ix.snapshot()
         });
         wal.snapshot.set(snapshot);
+        self.epoch.set(self.epoch.get().wrapping_add(1));
         wal.db_size.set(new_count);
         // The header just became durable in the WAL: it is now the committed
         // state a later ROLLBACK must restore to.
@@ -2603,7 +2628,7 @@ impl WritePager {
                 }
                 index.with(|ix| ix.set_n_backfill(mx_safe));
                 // The checkpoint rewrote the main file under the clean read cache.
-                self.read_cache.borrow_mut().clear();
+                self.clear_read_cache();
             }
         }
 
@@ -2633,6 +2658,7 @@ impl WritePager {
         let wal = self.wal.as_ref().expect("wal mode");
         if wal.registered_mark.get().is_none() {
             wal.snapshot.set(index.with(|ix| ix.snapshot()));
+            self.epoch.set(self.epoch.get().wrapping_add(1));
             if full_db_size != 0 {
                 wal.db_size.set(full_db_size);
             }
@@ -2667,7 +2693,7 @@ impl WritePager {
         self.page_count.set(count);
         self.overlay.clear();
         // The whole file was rewritten; drop the clean read cache.
-        self.read_cache.borrow_mut().clear();
+        self.clear_read_cache();
         // Reset any WAL: its frames now refer to the pre-VACUUM image.
         if let Some(w) = self.wal.as_ref() {
             let index = w.index.clone();
@@ -3220,6 +3246,19 @@ impl PageSource for WritePager {
     }
     fn revalidate_cache(&self) {
         self.revalidate_read_cache();
+    }
+    fn page_epoch(&self) -> Option<(u64, u64)> {
+        // Another connection's uncommitted pages (shared cache) change
+        // without this pager knowing; pages read from a file nobody holds a
+        // lock or coherency token on may change under it.
+        if self.shared_view.is_some()
+            || (self.wal.is_none()
+                && self.held.get() < crate::vfs::LockLevel::Reserved
+                && self.read_cache_token.get().is_none())
+        {
+            return None;
+        }
+        Some((self.overlay.generation(), self.epoch.get()))
     }
     fn max_page_count(&self, mx_page: u32) -> Option<u32> {
         Some(self.set_max_page_count(mx_page))

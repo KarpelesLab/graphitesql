@@ -67,6 +67,12 @@ impl Page {
         &self.data
     }
 
+    /// Whether `self` and `other` share one buffer.
+    #[inline]
+    pub fn same_buffer(&self, other: &Page) -> bool {
+        Rc::ptr_eq(&self.data, &other.data)
+    }
+
     /// Byte offset within this page where b-tree content begins: 100 on page 1
     /// (after the database header), 0 on every other page.
     pub fn body_offset(&self) -> usize {
@@ -103,6 +109,15 @@ pub trait PageSource {
     /// statement. The default is a no-op — sources without a coherency-sensitive
     /// cache (an immutable snapshot, or a source with no cache) need do nothing.
     fn revalidate_cache(&self) {}
+
+    /// A token for the current contents of every page of this source: two
+    /// equal readings mean that every page read between them is still
+    /// current, so a cursor may keep using page snapshots it read earlier
+    /// instead of fetching them again. `None` (the default) when the source
+    /// cannot tell.
+    fn page_epoch(&self) -> Option<(u64, u64)> {
+        None
+    }
 
     /// `sqlite3PagerMaxPageCount` (`PRAGMA max_page_count`): set the page
     /// limit when `mx_page > 0` and return it. `None` for a source that

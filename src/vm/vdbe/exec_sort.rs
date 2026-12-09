@@ -32,7 +32,28 @@ impl Sorter {
             sqlite3_vdbe_record_compare(a, &mut r)
         };
         let mask = self.type_mask;
-        self.recs = crate::util::sorter::sqlite_sort_by(recs, |&(ao, al), &(bo, bl)| {
+        // With a specialised first-field comparison, each record carries an
+        // order-preserving 64-bit prefix of its first field: when two
+        // prefixes differ they decide the comparison exactly as the full
+        // first-field comparison would (the same calls, the same results,
+        // only cheaper); equal prefixes fall through to it.
+        let keyed = mask & (SORTER_TYPE_INTEGER | SORTER_TYPE_TEXT) != 0;
+        let items: Vec<(u64, usize, usize)> = recs
+            .iter()
+            .map(|&(o, l)| {
+                let key = if keyed {
+                    first_field_key(&data[o..o + l], mask & SORTER_TYPE_INTEGER != 0)
+                } else {
+                    0
+                };
+                (key, o, l)
+            })
+            .collect();
+        let sorted = crate::util::sorter::sqlite_sort_by(items, |&(ak, ao, al), &(bk, bo, bl)| {
+            if ak != bk {
+                let r = if ak < bk { -1 } else { 1 };
+                return if desc0 { -r } else { r }.cmp(&0);
+            }
             let a = &data[ao..ao + al];
             let b = &data[bo..bo + bl];
             let first = if mask & SORTER_TYPE_INTEGER != 0 {
@@ -51,6 +72,34 @@ impl Sorter {
             };
             res.cmp(&0)
         });
+        self.recs = sorted.into_iter().map(|(_, o, l)| (o, l)).collect();
+    }
+}
+
+/// The order-preserving prefix of a record's first field for
+/// [`Sorter::sort`]: an integer's value with the sign bit flipped, or a
+/// text's first eight bytes big-endian (zero-padded: a shorter text that
+/// is a prefix of a longer one compares no larger, and equal prefixes are
+/// settled by the full comparison).
+#[inline]
+fn first_field_key(p: &[u8], int: bool) -> u64 {
+    let off = p[0] as usize;
+    if int {
+        let t = p[1] as u32;
+        let v = match t {
+            8 => 0,
+            9 => 1,
+            _ => decode_int(t, &p[off..]),
+        };
+        (v as u64) ^ (1 << 63)
+    } else {
+        let (t, _) = get_varint32(&p[1..]);
+        let n = (t.saturating_sub(13) / 2) as usize;
+        let z = &p[off..];
+        let mut w = [0u8; 8];
+        let k = n.min(8).min(z.len());
+        w[..k].copy_from_slice(&z[..k]);
+        u64::from_be_bytes(w)
     }
 }
 

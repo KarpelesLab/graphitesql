@@ -334,6 +334,194 @@ fn filter_hash(a_mem: &[Mem], op: &VdbeOp) -> u64 {
     h
 }
 
+/// Out-of-line calls of the opcodes that are rare in a statement's inner
+/// loop (DDL, virtual tables, triggers, SQL functions, …): keeping their
+/// bodies out of `exec` keeps the interpreter loop small, which leaves the
+/// compiler more registers for the hot opcodes.
+impl VdbeExec<'_> {
+    #[inline(never)]
+    fn ool_op_vupdate(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_vupdate(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_vrename(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_vrename(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_vopen(&mut self, op: &VdbeOp) -> Result<()> {
+        self.op_vopen(op)
+    }
+
+    #[inline(never)]
+    fn ool_op_vnext(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<bool> {
+        self.op_vnext(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_vfilter(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<bool> {
+        self.op_vfilter(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_vdestroy(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_vdestroy(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_vcreate(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_vcreate(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_vcolumn(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_vcolumn(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_vcheck(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_vcheck(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_vbegin(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_vbegin(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_vacuum(&mut self, op: &VdbeOp) -> Result<()> {
+        self.op_vacuum(op)
+    }
+
+    #[inline(never)]
+    fn ool_op_transaction(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_transaction(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_rowid_vtab(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_rowid_vtab(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_rename_func(&mut self, op: &VdbeOp, env: &VdbeEnv) -> Result<()> {
+        self.op_rename_func(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_read_cookie_ddl(&mut self, op: &VdbeOp, env: &VdbeEnv) -> Result<()> {
+        self.op_read_cookie_ddl(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_program(&mut self, op: &VdbeOp, pc: i32, env: &mut VdbeEnv) -> Result<bool> {
+        self.op_program(op, pc, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_param(&mut self, op: &VdbeOp) -> Result<()> {
+        self.op_param(op)
+    }
+
+    #[inline(never)]
+    fn ool_op_open_dup(&mut self, op: &VdbeOp) -> Result<()> {
+        self.op_open_dup(op)
+    }
+
+    #[inline(never)]
+    fn ool_op_max_pgcnt(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_max_pgcnt(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_journal_mode(&mut self, op: &VdbeOp) -> Result<()> {
+        self.op_journal_mode(op)
+    }
+
+    #[inline(never)]
+    fn ool_op_integrity_ck(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_integrity_ck(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_halt_program(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<bool> {
+        self.op_halt_program(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_attach(&mut self, op: &VdbeOp) -> Result<()> {
+        self.op_attach(op)
+    }
+
+    #[inline(never)]
+    fn ool_op_agg_final(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_agg_final(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_function(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.op_function(op, env)
+    }
+
+    #[inline(never)]
+    fn ool_op_stat_func(&mut self, op: &VdbeOp) -> Result<()> {
+        self.op_stat_func(op)
+    }
+
+    #[inline(never)]
+    fn ool_op_open_read_temp(&mut self, op: &VdbeOp) -> Result<()> {
+        self.op_open_read_temp(op)
+    }
+}
+
+/// Whether the function an `OP_Function` calls may be one with its own
+/// opcode-level body (ATTACH / DETACH, the ANALYZE statistics functions,
+/// the ALTER TABLE rename functions): those are not ordinary built-ins
+/// (`SQLITE_FUNC_BUILTIN` unset) or are internal ones. Saves the name
+/// comparisons on every call of an ordinary function.
+#[inline(always)]
+fn special_func(op: &VdbeOp) -> bool {
+    use crate::vm::codegen::func::{SQLITE_FUNC_BUILTIN, SQLITE_FUNC_INTERNAL};
+    match &op.p4 {
+        P4::FuncCtx(d, _) => {
+            d.func_flags & SQLITE_FUNC_BUILTIN == 0 || d.func_flags & SQLITE_FUNC_INTERNAL != 0
+        }
+        _ => true,
+    }
+}
+
+/// `sqlite3VdbeOneByteSerialTypeLen`: the content size of each serial type
+/// that fits in one header byte.
+const SMALL_SERIAL_LEN: [u8; 128] = {
+    let mut t = [0u8; 128];
+    let small = [0u8, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0];
+    let mut i = 0;
+    while i < 128 {
+        t[i] = if i < 12 {
+            small[i]
+        } else {
+            ((i - 12) / 2) as u8
+        };
+        i += 1;
+    }
+    t
+};
+
+/// The record of a pseudo cursor (`OP_OpenPseudo`): a copy of the bytes of
+/// its register (`aRow = pReg->z` in C).
+#[inline(never)]
+fn load_pseudo_row(c: &mut VdbeCursor, reg: &Mem) {
+    c.row.page = None;
+    c.row.buf.clear();
+    c.row.buf.extend_from_slice(&reg.z);
+    if reg.flags & MEM_ZERO != 0 {
+        let n = c.row.buf.len() + reg.i.max(0) as usize;
+        c.row.buf.resize(n, 0);
+    }
+    c.payload_size = c.row.buf.len() as u32;
+}
+
 /// `sqlite3VdbeFinishMoveto`.
 pub(super) fn finish_moveto(c: &mut VdbeCursor, env: &VdbeEnv) -> Result<()> {
     let pg = cur_pg(&c.eph, env.db(c.i_db));
@@ -635,6 +823,7 @@ impl<'v> VdbeExec<'v> {
         (x >> 1) as i64
     }
 
+    #[inline(never)]
     fn halt_error(&mut self, op: &VdbeOp) -> Error {
         let code = op.p1;
         let msg: String = if op.p3 > 0 && matches!(op.p4, P4::NotUsed) {
@@ -725,7 +914,7 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Halt => {
-                    if self.op_halt_program(op, env)? {
+                    if self.ool_op_halt_program(op, env)? {
                         a_op = self.cur_ops();
                         continue;
                     }
@@ -1185,8 +1374,10 @@ impl<'v> VdbeExec<'v> {
                     c.cache_status = CACHE_STALE;
                     self.a_mem[op.p2 as usize].set_int(n);
                 }
-                OP_Transaction => self.op_transaction(op, env)?,
-                OP_ReadCookie if op.p3 == 0 || op.p3 == 15 => self.op_read_cookie_ddl(op, env)?,
+                OP_Transaction => self.ool_op_transaction(op, env)?,
+                OP_ReadCookie if op.p3 == 0 || op.p3 == 15 => {
+                    self.ool_op_read_cookie_ddl(op, env)?
+                }
                 OP_ReadCookie => {
                     if !env.has_db(op.p1) {
                         return Err(Error::Unsupported("vm: attached/temp databases"));
@@ -1240,10 +1431,10 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 // A TEMP database graphitesql has not created yet is empty.
-                OP_OpenRead if op.p3 == 1 && !env.has_db(1) => self.op_open_read_temp(op)?,
+                OP_OpenRead if op.p3 == 1 && !env.has_db(1) => self.ool_op_open_read_temp(op)?,
                 // ALTER TABLE's rewrite of the (empty) TEMP schema table.
                 OP_OpenWrite if op.p3 == 1 && op.p2 == 1 && !env.has_db(1) => {
-                    self.op_open_read_temp(op)?
+                    self.ool_op_open_read_temp(op)?
                 }
                 OP_ReopenIdx | OP_OpenRead | OP_OpenWrite => {
                     if op.opcode == OP_ReopenIdx
@@ -1448,7 +1639,7 @@ impl<'v> VdbeExec<'v> {
                     c.bt.payload_into(pg, &mut out.z)?;
                     out.flags = MEM_BLOB;
                 }
-                OP_Rowid if self.is_vtab_cursor(op.p1) => self.op_rowid_vtab(op, env)?,
+                OP_Rowid if self.is_vtab_cursor(op.p1) => self.ool_op_rowid_vtab(op, env)?,
                 OP_Rowid => {
                     let c = cur!(self.cursors, op.p1);
                     let v = if c.null_row {
@@ -1541,6 +1732,8 @@ impl<'v> VdbeExec<'v> {
                         let s = c.sorter.as_mut().ok_or_else(corrupt)?;
                         s.pos += 1;
                         s.pos < s.len()
+                    } else if op.opcode == OP_Next && c.bt.next_in_leaf() {
+                        true
                     } else {
                         let pg = cur_pg(&c.eph, env.db(c.i_db));
                         if op.opcode == OP_Prev {
@@ -1842,58 +2035,65 @@ impl<'v> VdbeExec<'v> {
                         None => self.a_mem[op.p3 as usize].set_null(),
                     }
                 }
-                OP_Function if super::exec_ddl::is_attach_call(op) => self.op_attach(op)?,
-                OP_Function if super::exec_analyze::is_stat_call(op) => self.op_stat_func(op)?,
-                OP_Function if matches!(&op.p4, P4::FuncCtx(d, _) if crate::vm::rename::is_rename_func(&d.name)) => {
-                    self.op_rename_func(op, env)?
+                OP_Function if special_func(op) && super::exec_ddl::is_attach_call(op) => {
+                    self.ool_op_attach(op)?
+                }
+                OP_Function if special_func(op) && super::exec_analyze::is_stat_call(op) => {
+                    self.ool_op_stat_func(op)?
+                }
+                OP_Function
+                    if special_func(op)
+                        && matches!(&op.p4, P4::FuncCtx(d, _) if crate::vm::rename::is_rename_func(&d.name)) =>
+                {
+                    self.ool_op_rename_func(op, env)?
                 }
                 // The statistics are reloaded by the caller after ANALYZE.
                 OP_LoadAnalysis => {}
                 OP_Function | OP_PureFunc => {
-                    self.op_function(op, env)?;
+                    self.ool_op_function(op, env)?;
                     if self.p.enc > SQLITE_UTF8 {
                         // sqlite3VdbeChangeEncoding(pOut, encoding).
                         self.a_mem[op.p3 as usize].text_round_trip(self.p.enc);
                     }
                 }
                 OP_AggStep | OP_AggStep1 | OP_AggInverse => self.op_agg_step(op, env)?,
-                OP_AggValue | OP_AggFinal => self.op_agg_final(op, env)?,
-                OP_OpenDup => self.op_open_dup(op)?,
+                OP_AggValue | OP_AggFinal => self.ool_op_agg_final(op, env)?,
+                OP_OpenDup => self.ool_op_open_dup(op)?,
                 OP_RowCell => return Err(Error::Unsupported("vm: opcode RowCell")),
                 OP_IFindKey => self.op_ifind_key(op),
-                OP_IntegrityCk => self.op_integrity_ck(op, env)?,
-                OP_VOpen => self.op_vopen(op)?,
+                OP_IntegrityCk => self.ool_op_integrity_ck(op, env)?,
+                OP_VOpen => self.ool_op_vopen(op)?,
                 OP_VFilter => {
-                    if self.op_vfilter(op, env)? {
+                    if self.ool_op_vfilter(op, env)? {
                         self.pc = op.p2;
                     }
                 }
-                OP_VColumn => self.op_vcolumn(op, env)?,
-                OP_VBegin => self.op_vbegin(op, env)?,
-                OP_VCreate => self.op_vcreate(op, env)?,
-                OP_VDestroy => self.op_vdestroy(op, env)?,
-                OP_VUpdate => self.op_vupdate(op, env)?,
-                OP_VRename => self.op_vrename(op, env)?,
-                OP_VCheck => self.op_vcheck(op, env)?,
+                OP_VColumn => self.ool_op_vcolumn(op, env)?,
+                OP_VBegin => self.ool_op_vbegin(op, env)?,
+                OP_VCreate => self.ool_op_vcreate(op, env)?,
+                OP_VDestroy => self.ool_op_vdestroy(op, env)?,
+                OP_VUpdate => self.ool_op_vupdate(op, env)?,
+                OP_VRename => self.ool_op_vrename(op, env)?,
+                OP_VCheck => self.ool_op_vcheck(op, env)?,
                 OP_VNext => {
-                    if self.op_vnext(op, env)? {
+                    if self.ool_op_vnext(op, env)? {
                         self.pc = op.p2;
                     }
                 }
                 OP_Program => {
-                    if self.op_program(op, pc as i32, env)? {
+                    if self.ool_op_program(op, pc as i32, env)? {
                         a_op = self.cur_ops();
                     }
                 }
-                OP_Param => self.op_param(op)?,
+                OP_Param => self.ool_op_param(op)?,
                 OP_AutoCommit => return self.op_auto_commit(op),
                 OP_Savepoint => self.op_savepoint(op),
-                OP_Vacuum => self.op_vacuum(op)?,
-                OP_JournalMode => self.op_journal_mode(op)?,
+                OP_Vacuum => self.ool_op_vacuum(op)?,
+                OP_JournalMode => self.ool_op_journal_mode(op)?,
                 OP_Checkpoint => self.op_checkpoint(op, env)?,
                 OP_IncrVacuum => self.op_incr_vacuum(op, env)?,
                 OP_SqlExec => self.op_sql_exec(op)?,
-                OP_MaxPgcnt => self.op_max_pgcnt(op, env)?,
+                OP_MaxPgcnt => self.ool_op_max_pgcnt(op, env)?,
                 OP_ParseSchema | OP_DropTable | OP_DropIndex | OP_DropTrigger => {
                     self.op_schema_changed()
                 }
@@ -1904,6 +2104,7 @@ impl<'v> VdbeExec<'v> {
         }
     }
 
+    #[inline(never)]
     fn rowset(&mut self, reg: usize) -> &mut RowSet {
         let m = &mut self.a_mem[reg];
         if m.flags & MEM_BLOB == 0 {
@@ -1914,6 +2115,7 @@ impl<'v> VdbeExec<'v> {
         self.rowsets.entry(reg).or_default()
     }
 
+    #[inline(never)]
     pub(super) fn open_ephemeral(
         &mut self,
         i: i32,
@@ -1936,6 +2138,7 @@ impl<'v> VdbeExec<'v> {
 
     /// `sqlite3BtreeClearTable`, returning the number of rows (table) or
     /// entries (index) removed when `count` is set.
+    #[inline(never)]
     fn clear_root(&mut self, main: &mut PagerRef, root: u32, count: bool) -> Result<i64> {
         let pg = main_pg(main);
         let page = crate::btree::page::BtreePage::parse(pg.page(root)?)?;
@@ -2154,31 +2357,28 @@ impl<'v> VdbeExec<'v> {
     }
 
     /// `OP_Column`.
+    ///
+    /// As in vdbe.c: the row's header is parsed lazily into `aType[]` /
+    /// `aOffset[]` (only as far as the requested column) and kept while the
+    /// cursor's `cacheStatus` matches `cacheCtr`; a cache miss locates the
+    /// cell's payload on the leaf page without copying it.
+    #[inline]
     fn op_column(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
-        let mut ci = op.p1;
+        let mut ci = op.p1 as usize;
         let mut p2 = op.p2 as usize;
         let p3 = op.p3 as usize;
         let cache_ctr = self.cache_ctr;
         let enc = self.p.enc;
         loop {
             let a_mem = &mut self.a_mem;
-            let c = self
-                .cursors
-                .get_mut(ci as usize)
-                .and_then(|c| c.as_deref_mut())
-                .ok_or_else(|| Error::Error("vm: cursor is not open".into()))?;
-            if c.e_cur_type == CURTYPE_PSEUDO || c.cache_status != cache_ctr {
+            let c = match self.cursors.get_mut(ci) {
+                Some(Some(c)) => &mut **c,
+                _ => return Err(Error::Error("vm: cursor is not open".into())),
+            };
+            if c.cache_status != cache_ctr {
                 if c.null_row {
                     if c.e_cur_type == CURTYPE_PSEUDO && c.seek_result > 0 {
-                        let reg = &a_mem[c.seek_result as usize];
-                        c.row.page = None;
-                        c.row.buf.clear();
-                        c.row.buf.extend_from_slice(&reg.z);
-                        if reg.flags & MEM_ZERO != 0 {
-                            let n = c.row.buf.len() + reg.i.max(0) as usize;
-                            c.row.buf.resize(n, 0);
-                        }
-                        c.payload_size = c.row.buf.len() as u32;
+                        load_pseudo_row(c, &a_mem[c.seek_result as usize]);
                     } else {
                         a_mem[p3].set_null();
                         return Ok(());
@@ -2189,7 +2389,7 @@ impl<'v> VdbeExec<'v> {
                             && m > 0
                             && let Some(alt) = c.alt_cursor
                         {
-                            ci = alt as i32;
+                            ci = alt;
                             p2 = m as usize - 1;
                             continue;
                         }
@@ -2198,16 +2398,20 @@ impl<'v> VdbeExec<'v> {
                         handle_moved(c, env)?;
                         continue;
                     }
-                    let pg = cur_pg(&c.eph, env.db(c.i_db));
                     let (page, pl) = c.bt.payload_info(c.bt.usable())?;
                     if pl.overflow == 0 {
                         if pl.local_offset + pl.local_len > page.data().len() {
                             return Err(corrupt());
                         }
-                        c.row.page = Some(page.clone());
+                        // Keep the page (`aRow` points into it); the same
+                        // page as the previous row needs no new reference.
+                        if !c.row.page.as_ref().is_some_and(|p| p.same_page(page)) {
+                            c.row.page = Some(page.clone());
+                        }
                         c.row.start = pl.local_offset;
                         c.row.len = pl.local_len;
                     } else {
+                        let pg = cur_pg(&c.eph, env.db(c.i_db));
                         let data = crate::btree::cursor::read_payload(pg, page.data(), &pl)?;
                         c.row.page = None;
                         c.row.buf = data;
@@ -2216,22 +2420,35 @@ impl<'v> VdbeExec<'v> {
                 }
                 c.cache_status = cache_ctr;
                 let row = c.row.row();
-                let (hdr, n) = if row.is_empty() {
-                    (0, 0)
-                } else {
-                    get_varint32(row)
+                let (hdr, n) = match row.first() {
+                    None => (0, 0),
+                    Some(&b) if b < 0x80 => (b as u32, 1),
+                    Some(_) => get_varint32(row),
                 };
-                c.a_offset.clear();
-                c.a_offset.push(hdr);
-                c.a_type.clear();
+                if c.a_offset.is_empty() {
+                    c.a_offset.push(0);
+                }
+                c.a_offset[0] = hdr;
                 c.i_hdr_offset = n as u32;
                 c.n_hdr_parsed = 0;
                 if hdr > c.payload_size && (hdr > 98307 || hdr > c.payload_size) {
                     return Err(corrupt());
                 }
-            } else if c.e_cur_type == CURTYPE_BTREE && c.bt.has_moved() {
-                handle_moved(c, env)?;
-                continue;
+            } else if c.e_cur_type == CURTYPE_BTREE {
+                if c.bt.has_moved() {
+                    handle_moved(c, env)?;
+                    continue;
+                }
+            } else if c.e_cur_type == CURTYPE_PSEUDO {
+                // The record register of a pseudo cursor may have been
+                // rewritten without the cursor being told: the parsed header
+                // is kept only while the register holds the bytes it was
+                // parsed from.
+                let reg = &a_mem[c.seek_result as usize];
+                if reg.flags & MEM_ZERO != 0 || reg.z != c.row.buf {
+                    c.cache_status = CACHE_STALE;
+                    continue;
+                }
             }
 
             if (c.n_hdr_parsed as usize) <= p2 {
@@ -2241,25 +2458,41 @@ impl<'v> VdbeExec<'v> {
                     if end_hdr > row.len() {
                         return Err(corrupt());
                     }
+                    let hdr = &row[..end_hdr];
                     let mut i = c.n_hdr_parsed as usize;
-                    let mut offset64 = c.a_offset[i] as u64;
+                    // `aType[]` / `aOffset[]` are written by index (sized
+                    // for the widest column asked for so far).
+                    if c.a_type.len() <= p2 {
+                        let n = (p2 + 1).max(c.n_field as usize);
+                        c.a_type.resize(n, 0);
+                        c.a_offset.resize(n + 1, 0);
+                    }
+                    let a_type = &mut c.a_type[..];
+                    let a_offset = &mut c.a_offset[..];
+                    let mut offset64 = a_offset[i] as u64;
                     let mut z = c.i_hdr_offset as usize;
-                    c.a_type.truncate(i);
-                    c.a_offset.truncate(i + 1);
                     loop {
-                        let (tt, n) = get_varint32(&row[z..end_hdr]);
-                        z += n;
-                        c.a_type.push(tt);
-                        offset64 += serial_type_len(tt) as u64;
-                        c.a_offset.push(offset64 as u32);
+                        let b = hdr[z];
+                        let tt = if b < 0x80 {
+                            z += 1;
+                            offset64 += SMALL_SERIAL_LEN[b as usize] as u64;
+                            b as u32
+                        } else {
+                            let (tt, n) = get_varint32(&hdr[z..]);
+                            z += n;
+                            offset64 += serial_type_len(tt) as u64;
+                            tt
+                        };
+                        a_type[i] = tt;
                         i += 1;
+                        a_offset[i] = offset64 as u32;
                         if !(i <= p2 && z < end_hdr) {
                             break;
                         }
                     }
                     let psz = c.payload_size as u64;
                     if (z >= end_hdr && (z > end_hdr || offset64 != psz)) || offset64 > psz {
-                        if c.a_offset[0] == 0 {
+                        if a_offset[0] == 0 {
                             i = 0;
                             z = end_hdr;
                         } else {
@@ -2281,19 +2514,34 @@ impl<'v> VdbeExec<'v> {
             let t = c.a_type[p2];
             let off = c.a_offset[p2] as usize;
             let row = c.row.row();
-            let len = serial_type_len(t) as usize;
-            if off + len > row.len() {
-                return Err(corrupt());
-            }
             let dest = &mut a_mem[p3];
-            if t == 10 {
-                dest.flags = MEM_NULL | MEM_ZERO;
-                dest.i = 0;
-                dest.z.clear();
+            if t < 12 {
+                let len = SMALL_SERIAL_LEN[t as usize] as usize;
+                let Some(b) = row.get(off..off + len) else {
+                    return Err(corrupt());
+                };
+                match t {
+                    1..=6 => dest.set_int(decode_int(t, b)),
+                    8 | 9 => dest.set_int(t as i64 - 8),
+                    10 => {
+                        dest.flags = MEM_NULL | MEM_ZERO;
+                        dest.i = 0;
+                        dest.z.clear();
+                    }
+                    _ => serial_get(b, t, dest),
+                }
             } else {
-                serial_get(&row[off..], t, dest);
-                if enc > SQLITE_UTF8 {
-                    dest.text_from_enc(enc);
+                let len = ((t - 12) / 2) as usize;
+                let Some(b) = row.get(off..off + len) else {
+                    return Err(corrupt());
+                };
+                if t & 1 == 1 {
+                    dest.set_str(b);
+                    if enc > SQLITE_UTF8 {
+                        dest.text_from_enc(enc);
+                    }
+                } else {
+                    dest.set_blob(b);
                 }
             }
             return Ok(());
@@ -2301,6 +2549,7 @@ impl<'v> VdbeExec<'v> {
     }
 
     /// `OP_TypeCheck`.
+    #[inline(never)]
     fn op_type_check(&mut self, op: &VdbeOp) -> Result<()> {
         let tab: &Rc<Table> = match &op.p4 {
             P4::Table(t) => t,
@@ -2496,6 +2745,7 @@ impl<'v> VdbeExec<'v> {
     }
 
     /// `OP_NewRowid`.
+    #[inline(never)]
     fn op_new_rowid(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         let c = cur!(self.cursors, op.p1);
         let pg = cur_pg(&c.eph, env.db(c.i_db));
@@ -2545,6 +2795,7 @@ impl<'v> VdbeExec<'v> {
     }
 
     /// `OP_Insert`.
+    #[inline(never)]
     fn op_insert(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         if self.hook.pre_update.is_some() {
             self.pre_update_insert(op, op.p5 & super::OPFLAG_ISUPDATE != 0);
@@ -2593,6 +2844,7 @@ impl<'v> VdbeExec<'v> {
     }
 
     /// `OP_Delete`.
+    #[inline(never)]
     fn op_delete(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         if self.hook.pre_update.is_some() {
             self.pre_update_delete(op, op.p2 as u16 & super::OPFLAG_ISUPDATE != 0, env)?;
@@ -2648,6 +2900,7 @@ impl<'v> VdbeExec<'v> {
     }
 
     /// `OP_IdxInsert`.
+    #[inline(never)]
     fn op_idx_insert(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         let i = op.p1 as usize;
         if op.p5 & OPFLAG_NCHANGE != 0 {
@@ -2703,6 +2956,7 @@ impl<'v> VdbeExec<'v> {
     }
 
     /// `OP_IdxDelete`.
+    #[inline(never)]
     fn op_idx_delete(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         let i = op.p1 as usize;
         let (root, is_main, res) = {

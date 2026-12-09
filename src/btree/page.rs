@@ -67,6 +67,25 @@ fn be_u16(buf: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([buf[at], buf[at + 1]])
 }
 
+/// `getVarint` of the varint at `data[at..]` as an `i64`, with the one- to
+/// three-byte forms (every rowid below 2^21) decoded inline.
+#[inline(always)]
+fn read_varint_i64(data: &[u8], at: usize) -> Option<i64> {
+    let b0 = *data.get(at)?;
+    if b0 < 0x80 {
+        return Some(b0 as i64);
+    }
+    let b1 = *data.get(at + 1)?;
+    if b1 < 0x80 {
+        return Some((((b0 & 0x7f) as i64) << 7) | b1 as i64);
+    }
+    let b2 = *data.get(at + 2)?;
+    if b2 < 0x80 {
+        return Some((((b0 & 0x7f) as i64) << 14) | (((b1 & 0x7f) as i64) << 7) | b2 as i64);
+    }
+    varint::decode_i64(data.get(at..)?).map(|(v, _)| v)
+}
+
 #[inline]
 fn be_u32(buf: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
@@ -185,6 +204,13 @@ impl BtreePage {
     #[inline]
     pub fn data(&self) -> &[u8] {
         self.page.data()
+    }
+
+    /// Whether `self` and `other` share the same page buffer (the same
+    /// snapshot of the same page).
+    #[inline]
+    pub fn same_page(&self, other: &BtreePage) -> bool {
+        self.page.same_buffer(&other.page)
     }
 
     /// Byte offset of cell `i` within the page.
@@ -420,6 +446,107 @@ impl BtreePage {
         data.get(start..start + plen)
     }
 
+    /// `maxLocal` of an index page for `usable` bytes per page: a cell with
+    /// a payload this long or shorter has no overflow.
+    #[inline]
+    pub fn index_max_local(usable: usize) -> usize {
+        (usable.saturating_sub(12) * 64 / 255).saturating_sub(23)
+    }
+
+    /// [`index_cell_local`](Self::index_cell_local) with the page's
+    /// `maxLocal` computed by the caller (the probes of a binary search):
+    /// `findCellPastPtr` plus the one- and two-byte payload-size forms of
+    /// `sqlite3BtreeIndexMoveto`.
+    #[inline(always)]
+    pub fn index_cell_local_ml(&self, i: usize, max_local: usize) -> Option<&[u8]> {
+        if i >= self.num_cells {
+            return None;
+        }
+        let data = self.data();
+        let interior = self.page_type == PageType::InteriorIndex;
+        let ptr = self.body_offset + if interior { 12 } else { 8 } + 2 * i;
+        let p = data.get(ptr..ptr + 2)?;
+        let off = u16::from_be_bytes([p[0], p[1]]) as usize;
+        let key_off = off + if interior { 4 } else { 0 };
+        let b0 = *data.get(key_off)?;
+        let (plen, n1) = if b0 < 0x80 {
+            (b0 as usize, 1)
+        } else {
+            let b1 = *data.get(key_off + 1)?;
+            if b1 < 0x80 {
+                ((((b0 & 0x7f) as usize) << 7) | b1 as usize, 2)
+            } else {
+                let (v, n) = varint::decode(data.get(key_off..)?)?;
+                (v as usize, n)
+            }
+        };
+        if plen > max_local {
+            return None;
+        }
+        let start = key_off + n1;
+        data.get(start..start + plen)
+    }
+
+    /// The binary search of `sqlite3BtreeTableMoveto` over this table page
+    /// (leaf or interior) for `int_key`, starting at the last cell when
+    /// `bias_right`: `(lwr, idx, c)` where `idx` is the last cell probed and
+    /// `c` the sign of (its key - `int_key`) negated as in C (`-1`: the
+    /// cell's key is smaller, `1`: larger, `0`: equal, with `lwr == idx`).
+    /// `None` on an index or empty page or a malformed cell (the checked
+    /// accessors then report it).
+    #[inline]
+    pub fn table_search(&self, int_key: i64, bias_right: bool) -> Option<(i64, i64, i32)> {
+        let leaf = match self.page_type {
+            PageType::LeafTable => true,
+            PageType::InteriorTable => false,
+            _ => return None,
+        };
+        let n = self.num_cells;
+        if n == 0 {
+            return None;
+        }
+        let data = self.data();
+        let base = self.body_offset + if leaf { 8 } else { 12 };
+        let ptrs = data.get(base..base + 2 * n)?;
+        let key = |i: usize| -> Option<i64> {
+            let off = u16::from_be_bytes([ptrs[2 * i], ptrs[2 * i + 1]]) as usize;
+            let at = if leaf {
+                // Skip the payload-length varint.
+                let mut at = off;
+                while *data.get(at)? >= 0x80 {
+                    at += 1;
+                    if at - off == 8 {
+                        break;
+                    }
+                }
+                at + 1
+            } else {
+                off + 4
+            };
+            read_varint_i64(data, at)
+        };
+        let mut lwr: i64 = 0;
+        let mut upr: i64 = n as i64 - 1;
+        let mut idx: i64 = if bias_right { upr } else { upr >> 1 };
+        loop {
+            let k = key(idx as usize)?;
+            if k < int_key {
+                lwr = idx + 1;
+                if lwr > upr {
+                    return Some((lwr, idx, -1));
+                }
+            } else if k > int_key {
+                upr = idx - 1;
+                if lwr > upr {
+                    return Some((lwr, idx, 1));
+                }
+            } else {
+                return Some((idx, idx, 0));
+            }
+            idx = (lwr + upr) >> 1;
+        }
+    }
+
     /// The integer key of cell `i` of a table page (the rowid of a leaf cell,
     /// the separator of an interior cell): the unchecked-shape fast path of
     /// [`table_leaf_rowid`](Self::table_leaf_rowid) /
@@ -457,11 +584,7 @@ impl BtreePage {
         } else {
             at += 4;
         }
-        let b0 = *data.get(at)?;
-        if b0 < 0x80 {
-            return Some(b0 as i64);
-        }
-        varint::decode_i64(data.get(at..)?).map(|(v, _)| v)
+        read_varint_i64(data, at)
     }
 
     /// The [`Payload`] of cell `i` of a table-leaf or index page when it has
@@ -469,7 +592,7 @@ impl BtreePage {
     /// or is malformed (or on an interior-table page): the caller then takes
     /// the checked [`table_leaf_cell`](Self::table_leaf_cell) /
     /// [`index_cell`](Self::index_cell) path.
-    #[inline]
+    #[inline(always)]
     pub fn local_payload(&self, i: usize, usable: usize) -> Option<Payload> {
         if i >= self.num_cells {
             return None;
@@ -501,16 +624,30 @@ impl BtreePage {
             v as usize
         };
         if self.page_type == PageType::LeafTable {
-            // Skip the rowid varint.
-            let mut n = 0;
-            loop {
-                let b = *data.get(at + n)?;
-                n += 1;
-                if b < 0x80 || n == 9 {
-                    break;
+            // Skip the rowid varint: it ends at the first byte below 0x80
+            // (or after nine bytes), found eight bytes at a time.
+            match data.get(at..at + 8) {
+                Some(w) => {
+                    let x = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+                    let ends = !x & 0x8080_8080_8080_8080;
+                    at += if ends == 0 {
+                        9
+                    } else {
+                        (ends.trailing_zeros() / 8 + 1) as usize
+                    };
+                }
+                None => {
+                    let mut n = 0;
+                    loop {
+                        let b = *data.get(at + n)?;
+                        n += 1;
+                        if b < 0x80 || n == 9 {
+                            break;
+                        }
+                    }
+                    at += n;
                 }
             }
-            at += n;
         }
         if plen > max_local || at + plen > data.len() {
             return None;

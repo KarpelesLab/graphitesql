@@ -42,20 +42,20 @@ fn escape_semantics() {
 fn escape_char_is_never_a_wildcard() {
     // When the ESCAPE character *is* `_` or `%`, that character loses its
     // wildcard meaning entirely — it is only ever the escape introducer. A
-    // trailing escape (nothing left to escape) matches just the empty remainder.
+    // trailing escape (nothing left to escape) never matches (SQLite 3.55).
     // Previously graphite let a trailing `_`/`%` act as a wildcard.
     let c = Connection::open_memory().unwrap();
     // `_` as the escape char: `a_` is `a` followed by a dangling escape, not a
     // two-character "a + any char" pattern.
     assert_eq!(one(&c, "SELECT 'ab' LIKE 'a_' ESCAPE '_'"), 0);
-    assert_eq!(one(&c, "SELECT 'a' LIKE 'a_' ESCAPE '_'"), 1);
-    assert_eq!(one(&c, "SELECT 'A' LIKE 'a_' ESCAPE '_'"), 1);
-    assert_eq!(one(&c, "SELECT '' LIKE '_' ESCAPE '_'"), 1);
+    assert_eq!(one(&c, "SELECT 'a' LIKE 'a_' ESCAPE '_'"), 0);
+    assert_eq!(one(&c, "SELECT 'A' LIKE 'a_' ESCAPE '_'"), 0);
+    assert_eq!(one(&c, "SELECT '' LIKE '_' ESCAPE '_'"), 0);
     // A trailing escape does not match the escape character literally.
     assert_eq!(one(&c, "SELECT '_' LIKE '_' ESCAPE '_'"), 0);
     // `%` as the escape char behaves the same way.
     assert_eq!(one(&c, "SELECT 'ab' LIKE 'a%' ESCAPE '%'"), 0);
-    assert_eq!(one(&c, "SELECT 'a' LIKE 'a%' ESCAPE '%'"), 1);
+    assert_eq!(one(&c, "SELECT 'a' LIKE 'a%' ESCAPE '%'"), 0);
     assert_eq!(one(&c, "SELECT '%' LIKE 'a%' ESCAPE '%'"), 0);
 }
 
@@ -73,14 +73,10 @@ fn against_sqlite3() {
         r#"SELECT likely(42), unlikely(1), likelihood(3, 0.9)"#,
         r#"SELECT like('%abc%', 'xxabcyy')"#,
         r#"SELECT 'ab' LIKE 'a_' ESCAPE '_'"#,
-        // NB: `'a' LIKE 'a_' ESCAPE '_'` is deliberately *not* here. It is a
-        // malformed pattern — a trailing escape character with nothing to
-        // escape — and the two pinned sqlite3 3.50.4 builds disagree on it: the
-        // stock CI oracle yields 0 (dangling escape fails the match) while the
-        // dev "alt1" build yields 1 (the dangling escape matches the empty
-        // remainder). graphite follows the documented "matches the empty
-        // remainder" reading (1); that value is pinned deterministically by
-        // `escape_char_is_never_a_wildcard`, so it needs no oracle comparison.
+        // A trailing escape with nothing to escape never matches (3.55).
+        r#"SELECT 'a' LIKE 'a_' ESCAPE '_'"#,
+        r#"SELECT '' LIKE '_' ESCAPE '_'"#,
+        r#"SELECT 'a' LIKE 'a%' ESCAPE '%'"#,
         r#"SELECT '_' LIKE '_' ESCAPE '_'"#,
         r#"SELECT 'ab' LIKE 'a%' ESCAPE '%'"#,
     ];

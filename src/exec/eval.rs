@@ -2158,13 +2158,17 @@ fn accumulate(vals: &[Value]) -> SumAccum {
 /// Fold one non-NULL value into `a` (one iteration of [`accumulate`]).
 fn accumulate_step(a: &mut SumAccum, v: &Value) {
     {
-        let is_int = matches!(to_number_strict(v), Some(Value::Integer(_)));
+        let int = match v {
+            Value::Integer(i) => Some(*i),
+            _ => match to_number_strict(v) {
+                Some(Value::Integer(i)) => Some(i),
+                _ => None,
+            },
+        };
+        let is_int = int.is_some();
+        let iv = int.unwrap_or(0);
         if !a.approx {
             if is_int {
-                let iv = match to_number_strict(v) {
-                    Some(Value::Integer(i)) => i,
-                    _ => 0,
-                };
                 match a.i_sum.checked_add(iv) {
                     Some(x) => a.i_sum = x,
                     None => {
@@ -2188,10 +2192,6 @@ fn accumulate_step(a: &mut SumAccum, v: &Value) {
                 kbn_step(a, to_f64(v));
             }
         } else if is_int {
-            let iv = match to_number_strict(v) {
-                Some(Value::Integer(i)) => i,
-                _ => 0,
-            };
             kbn_step_i64(a, iv);
             if a.ovrfl {
                 a.i_sum = a.i_sum.wrapping_add(iv);
@@ -2615,33 +2615,363 @@ pub fn like_match_escape(
     like_match_escape_bytes(pattern.as_bytes(), text.as_bytes(), escape, case_sensitive)
 }
 
-/// `LIKE` over raw text bytes: decodes both operands with SQLite's lenient
-/// `sqlite3Utf8Read` stepping (the same reader `patternCompare` uses), so a
-/// non-UTF-8 operand matches on the exact codepoints SQLite would see rather than
-/// on a lossy decode. Byte-identical to [`like_match_escape`] for valid UTF-8.
+/// `likeFunc` (func.c) over raw text bytes: `patternCompare` with the LIKE
+/// wildcards. Both operands are read with SQLite's lenient `sqlite3Utf8Read`
+/// and end at their first NUL byte (they are C strings in SQLite), so a
+/// non-UTF-8 operand matches on the exact codepoints SQLite would see.
+///
+/// An escape character equal to `%` or `_` takes that wildcard's meaning
+/// away (`backupInfo` in `likeFunc`). A trailing escape character (with
+/// nothing left to escape) never matches, as in SQLite 3.55.
 pub fn like_match_escape_bytes(
     pattern: &[u8],
     text: &[u8],
     escape: Option<char>,
     case_sensitive: bool,
 ) -> bool {
-    // Fast path: when no byte starts a multi-byte UTF-8 sequence (every byte is
-    // < 0xC0), the lenient reader decodes each byte to exactly one char of the
-    // same value — so matching the bytes directly is identical, with no
-    // decoding or allocation.
-    let single = |b: &[u8]| b.iter().all(|&c| c < 0xc0);
-    if escape.is_none_or(|e| (e as u32) < 0xc0) && single(pattern) && single(text) {
-        let esc = escape.map(|e| e as u32 as u8);
-        return like_bytes(pattern, text, esc, case_sensitive);
-    }
-    like_rec(
-        &bytes_to_chars(pattern),
-        &bytes_to_chars(text),
-        escape,
-        case_sensitive,
-    )
+    let mut info = CompareInfo {
+        match_all: u32::from(b'%'),
+        match_one: u32::from(b'_'),
+        match_set: 0,
+        no_case: !case_sensitive,
+    };
+    let escape = match escape {
+        Some(e) => {
+            let e = e as u32;
+            if e == info.match_all {
+                info.match_all = 0;
+            }
+            if e == info.match_one {
+                info.match_one = 0;
+            }
+            e
+        }
+        None => 0,
+    };
+    pattern_compare(pattern, text, &info, escape)
 }
 
+/// `struct compareInfo` (func.c): the wildcard characters of LIKE / GLOB.
+struct CompareInfo {
+    /// `matchAll`: `%` or `*` (0 = none).
+    match_all: u32,
+    /// `matchOne`: `_` or `?` (0 = none).
+    match_one: u32,
+    /// `matchSet`: `[` for GLOB, 0 for LIKE.
+    match_set: u32,
+    /// `noCase`: fold ASCII case.
+    no_case: bool,
+}
+
+/// `sqlite3Utf8Trans1`: the low bits contributed by each lead byte 0xC0..=0xFF.
+const UTF8_TRANS1: [u8; 64] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x00, 0x01, 0x02, 0x03, 0x00, 0x01, 0x00, 0x00,
+];
+
+/// `Utf8Read` / `sqlite3Utf8Read` (func.c, utf.c) over a C string held in a
+/// slice: the character at `*i` (advancing past it), or 0 at the end of the
+/// slice or at a NUL byte (the terminator; `*i` is then left alone).
+#[inline(always)]
+fn utf8_read(z: &[u8], i: &mut usize) -> u32 {
+    let c = match z.get(*i) {
+        Some(&b) => u32::from(b),
+        None => return 0,
+    };
+    if c == 0 {
+        return 0;
+    }
+    *i += 1;
+    if c < 0xc0 {
+        return c;
+    }
+    utf8_read_multi(z, i, c)
+}
+
+/// The multi-byte tail of [`utf8_read`].
+#[inline(never)]
+fn utf8_read_multi(z: &[u8], i: &mut usize, lead: u32) -> u32 {
+    let mut c = u32::from(UTF8_TRANS1[(lead - 0xc0) as usize]);
+    while let Some(&b) = z.get(*i) {
+        if b & 0xc0 != 0x80 {
+            break;
+        }
+        c = (c << 6) + u32::from(b & 0x3f);
+        *i += 1;
+    }
+    if c < 0x80 || (c & 0xffff_f800) == 0xd800 || (c & 0xffff_fffe) == 0xfffe {
+        c = 0xfffd;
+    }
+    c
+}
+
+/// `strcspn(z + from, {a, b})` stopping at the terminator too: the index of
+/// the first byte at or after `from` that is `a` or `b`, or `None` if the
+/// string ends (slice end or NUL byte) first. Scans eight bytes at a time.
+#[inline]
+fn find_either(z: &[u8], from: usize, a: u8, b: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let has_zero = |x: u64| x.wrapping_sub(LO) & !x & HI;
+    let (ma, mb) = (LO * u64::from(a), LO * u64::from(b));
+    let mut i = from;
+    while i + 8 <= z.len() {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&z[i..i + 8]);
+        let x = u64::from_le_bytes(w);
+        if has_zero(x) | has_zero(x ^ ma) | has_zero(x ^ mb) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    while let Some(&c) = z.get(i) {
+        if c == a || c == b {
+            return Some(i);
+        }
+        if c == 0 {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The literal (or set) that follows a run of `%`/`*` in the pattern, from
+/// which a failed match resumes with the next candidate text position.
+struct StarPoint {
+    /// Pattern index to resume at: just past the literal, or at the `[`.
+    resume: usize,
+    /// The literal character (`None`: a GLOB `[...]` set follows the star).
+    lit: Option<u32>,
+    /// Text index of the next candidate position.
+    next: usize,
+    /// An ASCII literal's two cases (`zStop`), and the two cases of the
+    /// ordinary ASCII pattern character after it (`nx`/`ny`, 0 = none).
+    stop: [u8; 4],
+}
+
+/// `patternCompare` (func.c): whether `s` matches the LIKE / GLOB pattern
+/// `p`. `match_other` is the escape character (LIKE, 0 = none) or `[` (GLOB).
+///
+/// The C function recurses at each `%`/`*` and gives up on the whole match
+/// (`SQLITE_NOWILDCARDMATCH`) when the text after a wildcard cannot match;
+/// that is the same as resuming only from the most recent wildcard, which is
+/// what this loop does (no recursion, so no stack growth for long patterns).
+/// The fast paths are C's: after a wildcard, an ASCII literal is located in
+/// the text with a `strcspn` over both of its cases, a non-ASCII one by
+/// reading characters.
+fn pattern_compare(p: &[u8], s: &[u8], info: &CompareInfo, match_other: u32) -> bool {
+    let (match_all, match_one, no_case) = (info.match_all, info.match_one, info.no_case);
+    let mut pi = 0usize;
+    let mut si = 0usize;
+    // `zEscaped`: one past the last escaped pattern character.
+    let mut escaped = usize::MAX;
+    let mut star: Option<StarPoint> = None;
+    'resume: loop {
+        // Match from (pi, si); a mismatch breaks out to the star resumption.
+        'scan: loop {
+            let mut c = utf8_read(p, &mut pi);
+            if c == 0 {
+                if s.get(si).copied().unwrap_or(0) == 0 {
+                    return true;
+                }
+                break 'scan;
+            }
+            if c == match_all {
+                // Skip further wildcards; each `_`/`?` consumes one character.
+                loop {
+                    c = utf8_read(p, &mut pi);
+                    if c == match_all {
+                        continue;
+                    }
+                    if c == match_one && match_one != 0 {
+                        if utf8_read(s, &mut si) == 0 {
+                            return false;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                if c == 0 {
+                    return true;
+                }
+                let lit = if c == match_other {
+                    if info.match_set == 0 {
+                        c = utf8_read(p, &mut pi);
+                        if c == 0 {
+                            // A trailing escape (nothing to escape) never
+                            // matches: SQLITE_NOWILDCARDMATCH.
+                            return false;
+                        }
+                        Some(c)
+                    } else {
+                        // `[` is a single byte: resume at it.
+                        pi -= 1;
+                        None
+                    }
+                } else {
+                    Some(c)
+                };
+                let mut stop = [0u8; 4];
+                if let Some(c) = lit
+                    && c < 0x80
+                {
+                    // `zStop`, and the inline check of the next character.
+                    let mut nx = p.get(pi).copied().unwrap_or(0);
+                    let n = u32::from(nx);
+                    if nx >= 0x80 || n == match_all || n == match_one || n == match_other {
+                        nx = 0;
+                    }
+                    let c = c as u8;
+                    stop = if no_case {
+                        [
+                            c.to_ascii_uppercase(),
+                            c.to_ascii_lowercase(),
+                            nx.to_ascii_uppercase(),
+                            nx.to_ascii_lowercase(),
+                        ]
+                    } else {
+                        [c, c, nx, nx]
+                    };
+                }
+                star = Some(StarPoint {
+                    resume: pi,
+                    lit,
+                    next: si,
+                    stop,
+                });
+                break 'scan;
+            }
+            if c == match_other {
+                if info.match_set == 0 {
+                    c = utf8_read(p, &mut pi);
+                    if c == 0 {
+                        // A trailing escape never matches: SQLITE_NOMATCH.
+                        break 'scan;
+                    }
+                    escaped = pi;
+                } else {
+                    let mut prior_c = 0u32;
+                    let mut seen = false;
+                    let mut invert = false;
+                    let c = utf8_read(s, &mut si);
+                    if c == 0 {
+                        break 'scan;
+                    }
+                    let mut c2 = utf8_read(p, &mut pi);
+                    if c2 == u32::from(b'^') {
+                        invert = true;
+                        c2 = utf8_read(p, &mut pi);
+                    }
+                    if c2 == u32::from(b']') {
+                        if c == u32::from(b']') {
+                            seen = true;
+                        }
+                        c2 = utf8_read(p, &mut pi);
+                    }
+                    while c2 != 0 && c2 != u32::from(b']') {
+                        let next = p.get(pi).copied().unwrap_or(0);
+                        if c2 == u32::from(b'-') && next != b']' && next != 0 && prior_c > 0 {
+                            c2 = utf8_read(p, &mut pi);
+                            if c >= prior_c && c <= c2 {
+                                seen = true;
+                            }
+                            prior_c = 0;
+                        } else {
+                            if c == c2 {
+                                seen = true;
+                            }
+                            prior_c = c2;
+                        }
+                        c2 = utf8_read(p, &mut pi);
+                    }
+                    if c2 == 0 || seen == invert {
+                        break 'scan;
+                    }
+                    continue 'scan;
+                }
+            }
+            let c2 = utf8_read(s, &mut si);
+            if c == c2 {
+                continue;
+            }
+            if no_case && c < 0x80 && c2 < 0x80 && (c as u8).eq_ignore_ascii_case(&(c2 as u8)) {
+                continue;
+            }
+            if c == match_one && pi != escaped && c2 != 0 {
+                continue;
+            }
+            break 'scan;
+        }
+        // Mismatch: resume after the last wildcard at its next candidate.
+        let Some(st) = star.as_mut() else {
+            return false;
+        };
+        match st.lit {
+            Some(c) if c < 0x80 => {
+                let [a, b, nx, ny] = st.stop;
+                loop {
+                    let Some(j) = find_either(s, st.next, a, b) else {
+                        return false;
+                    };
+                    st.next = j + 1;
+                    if nx != 0 {
+                        let n = s.get(j + 1).copied().unwrap_or(0);
+                        if n != nx && n != ny {
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+            Some(c) => loop {
+                let c2 = utf8_read(s, &mut st.next);
+                if c2 == 0 {
+                    return false;
+                }
+                if c2 == c {
+                    break;
+                }
+            },
+            None => {
+                si = st.next;
+                if utf8_read(s, &mut st.next) == 0 {
+                    return false;
+                }
+                pi = st.resume;
+                escaped = usize::MAX;
+                continue 'resume;
+            }
+        }
+        si = st.next;
+        pi = st.resume;
+        escaped = usize::MAX;
+    }
+}
+
+/// SQLite `GLOB`: `*`/`?`/`[set]`, case-sensitive.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    glob_match_bytes(pattern.as_bytes(), text.as_bytes())
+}
+
+/// `GLOB` over raw text bytes (`patternCompare` with `globInfo`): both
+/// operands are read with SQLite's lenient `sqlite3Utf8Read` and end at their
+/// first NUL byte, as in SQLite.
+pub fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
+    let info = CompareInfo {
+        match_all: u32::from(b'*'),
+        match_one: u32::from(b'?'),
+        match_set: u32::from(b'['),
+        no_case: false,
+    };
+    pattern_compare(pattern, text, &info, u32::from(b'['))
+}
+
+// Reference implementations (the former matchers), for the tests.
+
+#[cfg(test)]
 /// Decode `bytes` into `char`s with SQLite's lenient `sqlite3Utf8Read` (util/utf.c):
 /// a lead byte below 0xC0 (ASCII or a stray continuation byte) yields the byte
 /// value itself, and a malformed multi-byte sequence yields U+FFFD — never a
@@ -2679,61 +3009,8 @@ fn bytes_to_chars(bytes: &[u8]) -> Vec<char> {
     out
 }
 
-/// Single-byte-per-char `LIKE` (see [`like_match_escape_bytes`]'s fast path):
-/// the iterative wildcard matcher with one backtrack point for the most recent
-/// `%`, equivalent to [`like_rec`]'s recursion (a later `%` subsumes every
-/// alternative an earlier one would retry) but linear for typical patterns.
-fn like_bytes(p: &[u8], t: &[u8], esc: Option<u8>, cs: bool) -> bool {
-    let eq = |a: u8, b: u8| {
-        if cs {
-            a == b
-        } else {
-            a.eq_ignore_ascii_case(&b)
-        }
-    };
-    let (mut pi, mut ti) = (0usize, 0usize);
-    // (pattern index after the `%`, text index the `%` currently absorbs up to).
-    let mut star: Option<(usize, usize)> = None;
-    while ti < t.len() {
-        if pi < p.len() {
-            let c = p[pi];
-            if Some(c) == esc {
-                // An escaped char matches literally; a trailing escape matches
-                // only the empty remainder (so never here, with text left).
-                if pi + 1 < p.len() && eq(p[pi + 1], t[ti]) {
-                    pi += 2;
-                    ti += 1;
-                    continue;
-                }
-            } else if c == b'%' {
-                pi += 1;
-                star = Some((pi, ti));
-                continue;
-            } else if c == b'_' || eq(c, t[ti]) {
-                pi += 1;
-                ti += 1;
-                continue;
-            }
-        }
-        // Mismatch: let the last `%` absorb one more text char and retry.
-        match star {
-            Some((sp, st)) => {
-                pi = sp;
-                ti = st + 1;
-                star = Some((sp, st + 1));
-            }
-            None => return false,
-        }
-    }
-    // Text exhausted: the rest of the pattern must match the empty string —
-    // only `%`s, optionally followed by a lone trailing escape.
-    while pi < p.len() && p[pi] == b'%' && Some(b'%') != esc {
-        pi += 1;
-    }
-    pi == p.len() || (pi + 1 == p.len() && Some(p[pi]) == esc)
-}
-
 /// Compare one pattern char to one text char, honoring ASCII case sensitivity.
+#[cfg(test)]
 fn like_char_eq(pc: char, tc: char, case_sensitive: bool) -> bool {
     if case_sensitive {
         pc == tc
@@ -2742,15 +3019,14 @@ fn like_char_eq(pc: char, tc: char, case_sensitive: bool) -> bool {
     }
 }
 
+#[cfg(test)]
 fn like_rec(p: &[char], t: &[char], esc: Option<char>, cs: bool) -> bool {
     if p.is_empty() {
         return t.is_empty();
     }
     // The escape character is never a wildcard: it escapes the next character
     // (matched literally), and a trailing escape — with nothing left to escape —
-    // matches only the empty remainder, exactly as SQLite does. This is why
-    // `'ab' LIKE 'a_' ESCAPE '_'` is false (the `_` is the escape char, not a
-    // single-character wildcard) while `'a' LIKE 'a_' ESCAPE '_'` is true.
+    // never matches, as in SQLite 3.55 (`'a' LIKE 'a_' ESCAPE '_'` is false).
     if let Some(e) = esc
         && p[0] == e
     {
@@ -2758,7 +3034,7 @@ fn like_rec(p: &[char], t: &[char], esc: Option<char>, cs: bool) -> bool {
             Some(&lit) => {
                 !t.is_empty() && like_char_eq(lit, t[0], cs) && like_rec(&p[2..], &t[1..], esc, cs)
             }
-            None => t.is_empty(),
+            None => false,
         };
     }
     match p[0] {
@@ -2780,21 +3056,7 @@ fn like_rec(p: &[char], t: &[char], esc: Option<char>, cs: bool) -> bool {
     }
 }
 
-/// SQLite `GLOB`: `*`/`?`/`[set]`, case-sensitive.
-/// SQLite `GLOB` matching: case-sensitive `*`/`?`/`[…]` wildcards.
-pub fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    glob_rec(&p, &t)
-}
-
-/// `GLOB` over raw text bytes: decodes both operands with SQLite's lenient
-/// `sqlite3Utf8Read` stepping, so a non-UTF-8 operand matches on the exact
-/// codepoints SQLite would see. Byte-identical to [`glob_match`] for valid UTF-8.
-pub fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
-    glob_rec(&bytes_to_chars(pattern), &bytes_to_chars(text))
-}
-
+#[cfg(test)]
 fn glob_rec(p: &[char], t: &[char]) -> bool {
     if p.is_empty() {
         return t.is_empty();
@@ -2879,37 +3141,66 @@ mod tests {
     }
 
     #[test]
-    fn like_fast_path_matches_recursive() {
-        // Every pattern/text over a small alphabet (wildcards, the escape char,
-        // mixed case) up to length 4/5: the byte fast path must agree with the
-        // reference recursion, for each escape/case-sensitivity combination.
-        let alpha = *b"aAb%_!";
-        let mut seqs: Vec<Vec<u8>> = vec![Vec::new()];
-        let mut frontier = seqs.clone();
-        for _ in 0..4 {
-            let mut next = Vec::new();
-            for s in &frontier {
-                for &c in &alpha {
-                    let mut t = s.clone();
-                    t.push(c);
-                    next.push(t);
+    fn pattern_compare_matches_reference() {
+        // Every pattern/text over small alphabets (wildcards, the escape char,
+        // mixed case, a non-ASCII character) up to length 4/3: the
+        // `patternCompare` port must agree with the reference recursions, for
+        // each escape/case-sensitivity combination.
+        let seqs = |alpha: &[&[u8]], n: usize| {
+            let mut all: Vec<Vec<u8>> = vec![Vec::new()];
+            let mut frontier = all.clone();
+            for _ in 0..n {
+                let mut next = Vec::new();
+                for s in &frontier {
+                    for c in alpha {
+                        let mut t = s.clone();
+                        t.extend_from_slice(c);
+                        next.push(t);
+                    }
                 }
+                all.extend(next.iter().cloned());
+                frontier = next;
             }
-            seqs.extend(next.iter().cloned());
-            frontier = next;
-        }
-        let chars = |b: &[u8]| b.iter().map(|&c| c as char).collect::<Vec<char>>();
-        for p in &seqs {
-            for t in seqs.iter().filter(|t| t.len() <= 3) {
-                for esc in [None, Some(b'!'), Some(b'%')] {
+            all
+        };
+        let like_alpha: [&[u8]; 7] = [b"a", b"A", b"b", b"%", b"_", b"!", "\u{e9}".as_bytes()];
+        let ps = seqs(&like_alpha, 4);
+        let ts = seqs(&like_alpha, 3);
+        for p in &ps {
+            for t in &ts {
+                for esc in [None, Some('!'), Some('%'), Some('_')] {
                     for cs in [false, true] {
-                        let fast = like_bytes(p, t, esc, cs);
-                        let slow = like_rec(&chars(p), &chars(t), esc.map(char::from), cs);
+                        let fast = like_match_escape_bytes(p, t, esc, cs);
+                        let slow = like_rec(&bytes_to_chars(p), &bytes_to_chars(t), esc, cs);
                         assert_eq!(fast, slow, "{:?} LIKE {:?} esc={esc:?} cs={cs}", t, p);
                     }
                 }
             }
         }
+        let glob_alpha: [&[u8]; 9] = [b"a", b"b", b"*", b"?", b"[", b"]", b"^", b"-", b"c"];
+        let ps = seqs(&glob_alpha, 4);
+        let ts = seqs(&glob_alpha[..6], 3);
+        for p in &ps {
+            for t in &ts {
+                let fast = glob_match_bytes(p, t);
+                let slow = glob_rec(&bytes_to_chars(p), &bytes_to_chars(t));
+                assert_eq!(fast, slow, "{:?} GLOB {:?}", t, p);
+            }
+        }
+        // C strings: the operands end at their first NUL.
+        assert!(like_match_escape_bytes(b"a", b"a\0b", None, false));
+        assert!(like_match_escape_bytes(b"a\0x", b"a", None, false));
+        assert!(glob_match_bytes(b"a*", b"a\0b"));
+        // A literal after `%` found by the strcspn scan, in either case.
+        assert!(like_match(
+            "%seven hundred%",
+            "one thousand SEVEN HUNDRED and two"
+        ));
+        assert!(!like_match(
+            "%seven hundred%",
+            "one thousand seven hundrex and two"
+        ));
+        assert!(like_match("%xyz", "0123456789abcdefghijklmnopqrstuvwxyz"));
     }
 
     #[test]

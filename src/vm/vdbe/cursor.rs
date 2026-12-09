@@ -89,6 +89,12 @@ pub struct BtCursor {
     /// The allocations of this cursor's b-tree writes, kept for the next
     /// one (and across executions of a statement, with the cursor object).
     wbuf: crate::btree::engine::WriteScratch,
+    // Page reuse on a writable pager (field appended at the end):
+    /// The pager's [`page_epoch`](crate::pager::PageSource::page_epoch) at
+    /// the last `moveToRoot`: when it is unchanged at the next one, nothing
+    /// was written in between and the pages below the root are kept as
+    /// [`spare`](Self::spare)s, as with [`reuse_pages`](Self::reuse_pages).
+    epoch: Option<(u64, u64)>,
 }
 
 impl BtCursor {
@@ -109,6 +115,7 @@ impl BtCursor {
             usable: 0,
             bulk: false,
             wbuf: Default::default(),
+            epoch: None,
         }
     }
 
@@ -129,6 +136,7 @@ impl BtCursor {
         self.seek_valid = false;
         self.usable = 0;
         self.bulk = false;
+        self.epoch = None;
         // The recycled cursor may write to another pager.
         self.wbuf.forget_hint();
     }
@@ -195,12 +203,25 @@ impl BtCursor {
             let root = self.load(pg, self.root)?;
             self.stack.push((root, 0));
             self.usable = pg.usable_size();
+            if !self.reuse_pages {
+                self.epoch = pg.page_epoch();
+            }
         } else if self.reuse_pages {
             self.spare.clear();
             let below = self.stack.drain(1..).map(|(p, _)| p);
             self.spare.extend(below);
         } else {
-            self.stack.truncate(1);
+            // On a writable pager the pages below the root are kept only
+            // while nothing has been written since they were read.
+            let now = pg.page_epoch();
+            self.spare.clear();
+            if now.is_some() && now == self.epoch {
+                let below = self.stack.drain(1..).map(|(p, _)| p);
+                self.spare.extend(below);
+            } else {
+                self.stack.truncate(1);
+                self.epoch = now;
+            }
         }
         self.set_ix(0);
         self.at_last = false;
@@ -302,6 +323,24 @@ impl BtCursor {
     #[inline]
     pub fn eof(&self) -> bool {
         self.e_state != CURSOR_VALID
+    }
+
+    /// The common case of [`next`](Self::next), which needs no pager: a
+    /// valid cursor on a leaf that has a next cell moves to it (`true`);
+    /// otherwise nothing happens (`false`) and `next` must be called.
+    #[inline(always)]
+    pub fn next_in_leaf(&mut self) -> bool {
+        if self.e_state == CURSOR_VALID
+            && let Some((p, ix)) = self.stack.last_mut()
+            && *ix + 1 < p.num_cells()
+            && p.page_type().is_leaf()
+        {
+            *ix += 1;
+            self.seek_valid = false;
+            self.at_last = false;
+            return true;
+        }
+        false
     }
 
     /// `sqlite3BtreeNext`: `Ok(false)` is `SQLITE_DONE`.
@@ -479,6 +518,10 @@ impl BtCursor {
     /// on the current leaf page.
     fn table_search_leaf(&mut self, int_key: i64, bias_right: bool) -> Result<i32> {
         let p = self.page();
+        if let Some((_, idx, c)) = p.table_search(int_key, bias_right) {
+            self.set_ix(idx as usize);
+            return Ok(c);
+        }
         let n = p.num_cells();
         let mut lwr: i64 = 0;
         let mut upr: i64 = n as i64 - 1;
@@ -521,6 +564,17 @@ impl BtCursor {
         loop {
             let p = self.page();
             let leaf = p.page_type() == PageType::LeafTable;
+            if let Some((lwr, idx, c)) = p.table_search(int_key, bias_right) {
+                if leaf {
+                    self.set_ix(idx as usize);
+                    return Ok(c);
+                }
+                let lwr = lwr as usize;
+                let child = p.child_pointer(lwr)?;
+                self.set_ix(lwr);
+                self.move_to_child(pg, child)?;
+                continue;
+            }
             let n = p.num_cells();
             let mut lwr: i64 = 0;
             let mut upr: i64 = n as i64 - 1;
@@ -602,7 +656,8 @@ impl BtCursor {
         key: &mut UnpackedRecord,
         usable: usize,
     ) -> Result<i32> {
-        Ok(match self.page().index_cell_local(idx, usable) {
+        let max_local = BtreePage::index_max_local(usable);
+        Ok(match self.page().index_cell_local_ml(idx, max_local) {
             Some(rec) => sqlite3_vdbe_record_compare(rec, key),
             None => self.index_cell_compare_slow(pg, idx, key, usable)?,
         })
@@ -656,6 +711,7 @@ impl BtCursor {
             return Ok(-1);
         }
         self.seek_valid = false;
+        let max_local = BtreePage::index_max_local(usable);
         loop {
             let (n, leaf) = {
                 let p = self.page();
@@ -665,8 +721,12 @@ impl BtCursor {
             let mut upr: i64 = n as i64 - 1;
             let mut idx: i64 = upr >> 1;
             let mut c;
+            let p = self.page();
             loop {
-                c = self.index_cell_cmp(pg, idx as usize, key, usable)?;
+                c = match p.index_cell_local_ml(idx as usize, max_local) {
+                    Some(rec) => sqlite3_vdbe_record_compare(rec, key),
+                    None => self.index_cell_compare_slow(pg, idx as usize, key, usable)?,
+                };
                 if key.err_code != 0 {
                     return Err(corrupt("index record"));
                 }
@@ -715,7 +775,7 @@ impl BtCursor {
     }
 
     /// The current cell's payload location and page (`getCellInfo`).
-    #[inline]
+    #[inline(always)]
     pub fn payload_info(&self, usable: usize) -> Result<(&BtreePage, Payload)> {
         let p = self.page();
         if let Some(pl) = p.local_payload(self.ix(), usable) {
