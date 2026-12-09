@@ -1,19 +1,27 @@
 //! The virtual-table opcodes of vdbe.c: `OP_VOpen`, `OP_VFilter`,
-//! `OP_VColumn`, `OP_VNext`, and the `CURTYPE_VTAB` branch of `OP_Rowid`.
+//! `OP_VColumn`, `OP_VNext`, the `CURTYPE_VTAB` branch of `OP_Rowid`, and
+//! the opcodes of the non-eponymous tables: `OP_VCreate`, `OP_VDestroy`,
+//! `OP_VBegin`, `OP_VUpdate`, `OP_VRename` and `OP_VCheck`.
 //!
 //! A virtual-table cursor occupies its slot of `apCsr[]` as a
 //! `CURTYPE_VTAB` [`VdbeCursor`] (so `OP_NullRow` / `OP_Close` / the
 //! `nullRow` checks work as for any cursor); the module's cursor object
 //! (`pCur->uc.pVCur`) is kept beside it in [`VtabCursors`], by slot.
+//!
+//! The module methods run with a [`VtabCtx`]: the program's environment
+//! (the databases they read and write) and the database names the
+//! program was prepared with.
 
 use super::cursor::{BtCursor, CURTYPE_VTAB, VdbeCursor};
 use super::exec::{VdbeEnv, VdbeExec};
 use super::mem::Mem;
 use super::{P4, VdbeOp};
 use crate::error::{Error, Result};
-use crate::vm::codegen::vtab::{VTable, VtabCursor};
+use crate::vm::codegen::vtab::{VTable, VtabCtx, VtabCursor};
+use crate::vm::schema::{OE_ABORT, OE_IGNORE, OE_REPLACE};
 use alloc::boxed::Box;
 use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// `OPFLAG_NOCHNG`: `OP_VColumn` of an UPDATE for an unchanged column.
@@ -25,10 +33,15 @@ struct VtabSlot {
     cur: Box<dyn VtabCursor>,
 }
 
-/// The module cursors of a running program, by cursor number.
+/// The module cursors of a running program, by cursor number, and the
+/// virtual tables that have begun a transaction (`db->aVTrans`, for the
+/// statement).
 #[derive(Default)]
 pub struct VtabCursors {
     slots: Vec<Option<VtabSlot>>,
+    /// The tables `OP_VBegin` started (`sqlite3VtabBegin`'s "already in
+    /// `aVTrans`" check).
+    began: Vec<Rc<VTable>>,
 }
 
 impl VtabCursors {
@@ -38,6 +51,21 @@ impl VtabCursors {
             .and_then(Option::as_mut)
             .ok_or_else(|| Error::Error(alloc::format!("vm: cursor {i} is not a virtual table")))
     }
+}
+
+/// The text of a register as `sqlite3_value_text` gives it (`None` for
+/// NULL).
+pub fn mem_text(m: &Mem) -> Option<String> {
+    use super::mem::{MEM_BLOB, MEM_NULL, MEM_STR};
+    if m.flags & MEM_NULL != 0 {
+        return None;
+    }
+    if m.flags & (MEM_STR | MEM_BLOB) != 0 {
+        return Some(String::from_utf8_lossy(&m.z[..m.n()]).into_owned());
+    }
+    let mut c = m.clone();
+    c.stringify(false);
+    Some(String::from_utf8_lossy(&c.z[..c.n()]).into_owned())
 }
 
 impl VdbeExec<'_> {
@@ -90,8 +118,16 @@ impl VdbeExec<'_> {
             P4::Dynamic(z) => core::str::from_utf8(z).ok(),
             _ => None,
         };
+        let names = &self.p.vtab_db_names;
         let slot = self.vtab.get(op.p1)?;
-        slot.cur.filter(env, i_query, idx_str, &mut args)?;
+        let mut ctx = VtabCtx {
+            env,
+            db_names: names,
+            on_conflict: 0,
+            nochange: false,
+            db_flags: self.p.vtab_db_flags,
+        };
+        slot.cur.filter(&mut ctx, i_query, idx_str, &mut args)?;
         let res = slot.cur.eof();
         if let Some(c) = self.vtab_vdbe_cursor(op.p1) {
             c.null_row = false;
@@ -100,20 +136,32 @@ impl VdbeExec<'_> {
     }
 
     /// `case OP_VColumn`.
-    pub(super) fn op_vcolumn(&mut self, op: &VdbeOp) -> Result<()> {
+    pub(super) fn op_vcolumn(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         let null_row = self.vtab_vdbe_cursor(op.p1).is_none_or(|c| c.null_row);
         let dest = &mut self.a_mem[op.p3 as usize];
         dest.set_null();
         if null_row {
             return Ok(());
         }
-        let slot = self.vtab.get(op.p1)?;
-        if op.p5 & OPFLAG_NOCHNG != 0 {
+        let nochange = op.p5 & OPFLAG_NOCHNG != 0;
+        if nochange {
             // MEM_Null|MEM_Zero: the column is unchanged (sqlite3_vtab_nochange).
             dest.flags |= super::mem::MEM_ZERO;
             dest.i = 0;
         }
-        slot.cur.column(op.p2, dest)
+        let mut out = core::mem::replace(dest, Mem::null());
+        let names = &self.p.vtab_db_names;
+        let slot = self.vtab.get(op.p1)?;
+        let mut ctx = VtabCtx {
+            env,
+            db_names: names,
+            on_conflict: 0,
+            nochange,
+            db_flags: self.p.vtab_db_flags,
+        };
+        let r = slot.cur.column(&mut ctx, op.p2, &mut out);
+        self.a_mem[op.p3 as usize] = out;
+        r
     }
 
     /// `case OP_VNext`: returns whether to jump to P2 (there is a row).
@@ -121,15 +169,241 @@ impl VdbeExec<'_> {
         if self.vtab_vdbe_cursor(op.p1).is_none_or(|c| c.null_row) {
             return Ok(false);
         }
+        let names = &self.p.vtab_db_names;
         let slot = self.vtab.get(op.p1)?;
-        slot.cur.next(env)?;
+        let mut ctx = VtabCtx {
+            env,
+            db_names: names,
+            on_conflict: 0,
+            nochange: false,
+            db_flags: self.p.vtab_db_flags,
+        };
+        slot.cur.next(&mut ctx)?;
         Ok(!slot.cur.eof())
     }
 
     /// The `CURTYPE_VTAB` branch of `OP_Rowid` (`xRowid`), for a cursor
     /// that is not on a NULL row.
-    pub(super) fn vtab_rowid(&mut self, i: i32) -> Result<i64> {
-        self.vtab.get(i)?.cur.rowid()
+    fn vtab_rowid(&mut self, i: i32, env: &mut VdbeEnv) -> Result<i64> {
+        let names = &self.p.vtab_db_names;
+        let slot = self.vtab.get(i)?;
+        let mut ctx = VtabCtx {
+            env,
+            db_names: names,
+            on_conflict: 0,
+            nochange: false,
+            db_flags: self.p.vtab_db_flags,
+        };
+        slot.cur.rowid(&mut ctx)
+    }
+
+    /// `case OP_VBegin`: `sqlite3VtabBegin` (`xBegin` once per statement).
+    pub(super) fn op_vbegin(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        let P4::Vtab(vt) = &op.p4 else {
+            return Ok(());
+        };
+        if self.vtab.began.iter().any(|b| Rc::ptr_eq(b, vt)) {
+            return Ok(());
+        }
+        let mut ctx = VtabCtx {
+            env,
+            db_names: &self.p.vtab_db_names,
+            on_conflict: 0,
+            nochange: false,
+            db_flags: self.p.vtab_db_flags,
+        };
+        vt.module.begin(&mut ctx)?;
+        self.vtab.began.push(Rc::clone(vt));
+        Ok(())
+    }
+
+    /// Whether an `OP_VBegin` started a table.
+    #[inline]
+    pub(super) fn vtab_began(&self) -> bool {
+        !self.vtab.began.is_empty()
+    }
+
+    /// The `xSync` of every table the statement began (`sqlite3VtabSync`,
+    /// run when the statement's changes are committed).
+    pub(super) fn vtab_sync(&mut self, env: &mut VdbeEnv) -> Result<()> {
+        let began = core::mem::take(&mut self.vtab.began);
+        for vt in &began {
+            let mut ctx = VtabCtx {
+                env,
+                db_names: &self.p.vtab_db_names,
+                on_conflict: 0,
+                nochange: false,
+                db_flags: self.p.vtab_db_flags,
+            };
+            vt.module.sync(&mut ctx)?;
+        }
+        Ok(())
+    }
+
+    /// `case OP_VCreate`: `sqlite3VtabCallCreate` for the table named by
+    /// register P2 in database P1 (whose `sqlite_schema` row the program
+    /// has just written): connect its module and run `xCreate`.
+    pub(super) fn op_vcreate(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        let Some(z_tab) = mem_text(&self.a_mem[op.p2 as usize]) else {
+            return Ok(());
+        };
+        let i_db = op.p1;
+        // sqlite3FindTable: the row OP_ParseSchema loaded.
+        let schema = match env.db(i_db) {
+            super::exec::PagerRef::Read(p) => crate::schema::Schema::read(*p)?,
+            super::exec::PagerRef::Write(w) => crate::schema::Schema::read(&**w)?,
+        };
+        let cvt = schema
+            .objects()
+            .iter()
+            .find(|o| {
+                o.obj_type == crate::schema::ObjectType::Table
+                    && o.name.eq_ignore_ascii_case(&z_tab)
+            })
+            .and_then(|o| o.sql.as_deref())
+            .and_then(|z| crate::sql::parse_one(z).ok());
+        let Some(crate::sql::ast::Statement::CreateVirtualTable(cvt)) = cvt else {
+            return Err(Error::Error(alloc::format!("no such table: {z_tab}")));
+        };
+        let tab = match crate::vm::codegen::vtab::sqlite3_vtab_connect(
+            &z_tab,
+            &cvt.module,
+            &cvt.args,
+            i_db,
+        )? {
+            Some(t) => t,
+            None => {
+                return Err(Error::Error(alloc::format!(
+                    "no such module: {}",
+                    cvt.module
+                )));
+            }
+        };
+        let vt = tab.vtab.expect("virtual table");
+        let mut ctx = VtabCtx {
+            env,
+            db_names: &self.p.vtab_db_names,
+            on_conflict: 0,
+            nochange: false,
+            db_flags: self.p.vtab_db_flags,
+        };
+        vt.module.create(&mut ctx)
+    }
+
+    /// `case OP_VDestroy`: `sqlite3VtabCallDestroy` (`xDestroy`) of the
+    /// table P4 of database P1.
+    pub(super) fn op_vdestroy(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        let z = match &op.p4 {
+            P4::Dynamic(z) => String::from_utf8_lossy(z).into_owned(),
+            P4::Static(s) => String::from(*s),
+            _ => return Ok(()),
+        };
+        let Some(vt) = self
+            .p
+            .vtab_destroy
+            .iter()
+            .find(|v| v.i_db == op.p1 && v.z_tab_name.eq_ignore_ascii_case(&z))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let mut ctx = VtabCtx {
+            env,
+            db_names: &self.p.vtab_db_names,
+            on_conflict: 0,
+            nochange: false,
+            db_flags: self.p.vtab_db_flags,
+        };
+        vt.module.destroy(&mut ctx)
+    }
+
+    /// `case OP_VUpdate`: `xUpdate` with the P2 registers starting at P3;
+    /// P5 is the conflict mode (`sqlite3_vtab_on_conflict`), P1 set for an
+    /// INSERT (whose rowid becomes `db->lastRowid`).
+    pub(super) fn op_vupdate(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        let P4::Vtab(vt) = &op.p4 else {
+            return Err(Error::Error("vm: OP_VUpdate without P4_VTAB".into()));
+        };
+        let n_arg = op.p2.max(0) as usize;
+        let base = op.p3 as usize;
+        let mut args: Vec<Mem> = self.a_mem[base..base + n_arg].to_vec();
+        let mut ctx = VtabCtx {
+            env,
+            db_names: &self.p.vtab_db_names,
+            on_conflict: op.p5 as u8,
+            nochange: false,
+            db_flags: self.p.vtab_db_flags,
+        };
+        let r = vt.module.update(&mut ctx, &mut args);
+        match r {
+            Ok(rowid) => {
+                if op.p1 != 0 {
+                    env.last_insert_rowid.set(rowid);
+                }
+                self.n_change += 1;
+                Ok(())
+            }
+            Err(e @ (Error::Constraint(_) | Error::ConstraintCode(..))) if vt.b_constraint => {
+                if op.p5 as u8 == OE_IGNORE {
+                    Ok(())
+                } else {
+                    self.error_action = if op.p5 as u8 == OE_REPLACE {
+                        OE_ABORT
+                    } else {
+                        op.p5 as u8
+                    };
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `case OP_VRename`: `xRename` to the name in register P1.
+    pub(super) fn op_vrename(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        let P4::Vtab(vt) = &op.p4 else {
+            return Err(Error::Error("vm: OP_VRename without P4_VTAB".into()));
+        };
+        let z = mem_text(&self.a_mem[op.p1 as usize]).unwrap_or_default();
+        let mut ctx = VtabCtx {
+            env,
+            db_names: &self.p.vtab_db_names,
+            on_conflict: 0,
+            nochange: false,
+            db_flags: self.p.vtab_db_flags,
+        };
+        vt.module.rename(&mut ctx, &z)
+    }
+
+    /// `case OP_VCheck`: `xIntegrity` of table P4 of database P1 (P3 set
+    /// for `quick_check`); the problem found, or NULL, into register P2.
+    pub(super) fn op_vcheck(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        self.a_mem[op.p2 as usize].set_null();
+        let P4::Table(tab) = &op.p4 else {
+            return Ok(());
+        };
+        let Some(vt) = tab.vtab.clone() else {
+            return Ok(());
+        };
+        let names = &self.p.vtab_db_names;
+        let z_schema = names
+            .get(op.p1.max(0) as usize)
+            .cloned()
+            .unwrap_or_else(|| String::from("main"));
+        let mut ctx = VtabCtx {
+            env,
+            db_names: names,
+            on_conflict: 0,
+            nochange: false,
+            db_flags: self.p.vtab_db_flags,
+        };
+        if let Some(z) = vt
+            .module
+            .integrity(&mut ctx, &z_schema, &tab.name, op.p3 != 0)?
+        {
+            self.a_mem[op.p2 as usize].set_str(z.as_bytes());
+        }
+        Ok(())
     }
 }
 
@@ -144,12 +418,12 @@ impl VdbeExec<'_> {
     }
 
     /// `case OP_Rowid` on a `CURTYPE_VTAB` cursor.
-    pub(super) fn op_rowid_vtab(&mut self, op: &VdbeOp) -> Result<()> {
+    pub(super) fn op_rowid_vtab(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         let null_row = self.vtab_vdbe_cursor(op.p1).is_none_or(|c| c.null_row);
         if null_row {
             self.a_mem[op.p2 as usize].set_null();
         } else {
-            let v = self.vtab_rowid(op.p1)?;
+            let v = self.vtab_rowid(op.p1, env)?;
             self.a_mem[op.p2 as usize].set_int(v);
         }
         Ok(())

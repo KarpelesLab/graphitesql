@@ -315,7 +315,7 @@ impl VdbeExec<'_> {
 /// moved (`*piMoved`, 0 when none), which the program then fixes in
 /// `sqlite_schema`. The pointer map is rebuilt from the b-tree forest when
 /// the transaction commits.
-pub(super) fn btree_drop_table_autovacuum(
+pub(crate) fn btree_drop_table_autovacuum(
     wp: &mut crate::pager::WritePager,
     i_table: u32,
 ) -> Result<i64> {

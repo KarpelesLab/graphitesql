@@ -1128,12 +1128,15 @@ pub(super) enum HashTab {
     Table(Rc<Table>),
     /// A view (only its name and `nCol` are used).
     View(String),
+    /// A virtual table of a module the VM implements (it "has a rowid"
+    /// and a zero root page, like a view).
+    Vtab(Rc<Table>),
 }
 
 impl HashTab {
     fn name(&self) -> &str {
         match self {
-            HashTab::Table(t) => &t.name,
+            HashTab::Table(t) | HashTab::Vtab(t) => &t.name,
             HashTab::View(n) => n,
         }
     }
@@ -1170,13 +1173,16 @@ pub(super) fn tbl_hash(p: &Parse, i_db: i32) -> Result<Vec<HashTab>> {
     if i_db == 0 {
         for o in &p.ddl.objects {
             match o.obj_type {
-                ObjectType::Table => {
-                    let t = p
-                        .schema
-                        .find_table(&o.name)
-                        .ok_or(Error::Unsupported("vm: table not modelled"))?;
-                    list.push(HashTab::Table(Rc::clone(t)));
-                }
+                ObjectType::Table => match p.schema.find_table(&o.name) {
+                    Some(t) => list.push(HashTab::Table(Rc::clone(t))),
+                    None => {
+                        let t = p
+                            .schema
+                            .find_vtab(&o.name)
+                            .ok_or(Error::Unsupported("vm: table not modelled"))?;
+                        list.push(HashTab::Vtab(Rc::clone(t)));
+                    }
+                },
                 ObjectType::View => list.push(HashTab::View(o.name.clone())),
                 _ => {}
             }
@@ -1193,7 +1199,7 @@ pub(super) fn tbl_hash(p: &Parse, i_db: i32) -> Result<Vec<HashTab>> {
                     .p_index
                     .iter()
                     .any(|ix| ix.name.eq_ignore_ascii_case(&o.name)),
-                HashTab::View(_) => false,
+                HashTab::View(_) | HashTab::Vtab(_) => false,
             }) {
                 return Err(Error::Unsupported("vm: index not modelled"));
             }
@@ -1274,7 +1280,7 @@ fn pragma_foreign_key_check(p: &mut Parse, z_right: Option<&str>) -> Result<()> 
             .into_iter()
             .filter_map(|t| match t {
                 HashTab::Table(t) => Some(t),
-                HashTab::View(_) => None,
+                HashTab::View(_) | HashTab::Vtab(_) => None,
             })
             .collect(),
     };
@@ -1557,8 +1563,9 @@ fn pragma_integrity_check(
                         a_root.push(ix.tnum);
                     }
                 }
-                // A view "has a rowid" and a zero root page.
-                HashTab::View(_) => a_root.push(0),
+                // A view or virtual table "has a rowid" and a zero root
+                // page.
+                HashTab::View(_) | HashTab::Vtab(_) => a_root.push(0),
             }
         }
         let cnt = a_root.len() as i32 - i32::from(obj_tab.is_some());
@@ -1639,6 +1646,30 @@ fn pragma_integrity_check(
                 }
             }
             integrity_check_table(p, tab, i, is_quick, reg_idx_cnt, n_part_idx)?;
+        }
+
+        // Second pass to invoke the xIntegrity method on all virtual
+        // tables.
+        for t in &tbls {
+            if skip(t) {
+                continue;
+            }
+            let HashTab::Vtab(tab) = t else {
+                continue;
+            };
+            if !tab.vtab.as_ref().is_some_and(|v| v.module.has_integrity()) {
+                continue;
+            }
+            p.v.add_op4(
+                OP_VCheck,
+                i,
+                3,
+                i32::from(is_quick),
+                P4::Table(Rc::clone(tab)),
+            );
+            let a1 = p.v.add_op1(OP_IsNull, 3);
+            integrity_check_result_row(p, 0, -1);
+            p.v.jump_here(a1);
         }
     }
     // endCode (sqlite3VdbeAddOpList: no comments).

@@ -328,11 +328,6 @@ impl Builder<'_> {
         info.idx_flags = 0;
         info.m_handle_in = 0;
         // vtabBestIndex.
-        if vt.b_all_schemas {
-            return Err(Error::Unsupported(
-                "vm: a virtual table reading every schema",
-            ));
-        }
         if !vt.module.best_index(info)? {
             // SQLITE_CONSTRAINT: this combination of parameters is unusable.
             return Ok(());
@@ -428,6 +423,22 @@ impl Builder<'_> {
         let src = &w.p_tab_list.a[n_new.i_tab as usize];
         let terms: Vec<&WhereTerm> = chain.iter().flat_map(|c| c.a.iter()).collect();
         let (mut info, m_no_omit) = allocate_index_info(w, &terms, m_unusable, src);
+        // sqlite3_vtab_collation, for each constraint.
+        info.a_coll = info
+            .a_constraint
+            .iter()
+            .map(|c| {
+                let x = &terms[c.i_term_offset as usize].p_expr;
+                let coll = if x.p_left.is_some() {
+                    crate::vm::codegen::expr::sqlite3_expr_compare_coll_seq(self.p, x)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                coll.map_or_else(|| String::from("BINARY"), |c| c.name)
+            })
+            .collect();
         n_new.r_setup = 0;
         n_new.ws_flags = WHERE_VIRTUALTABLE;
         n_new.a_l_term.clear();

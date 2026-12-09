@@ -136,6 +136,7 @@ pub fn sqlite3_prepare_ddl(p: &mut Parse, stmt: &Statement) -> Result<()> {
         Statement::CreateIndex(ci) => sqlite3_create_index(p, ci)?,
         Statement::CreateView(cv) => sqlite3_create_view(p, cv)?,
         Statement::CreateTrigger(ct) => sqlite3_create_trigger(p, ct)?,
+        Statement::CreateVirtualTable(cvt) => super::vtab::sqlite3_create_virtual_table(p, cvt)?,
         Statement::Pragma(pr) => super::pragma::sqlite3_pragma(p, pr)?,
         Statement::Alter(a) => super::alter::sqlite3_alter(p, a)?,
         Statement::Attach { file, name } => super::attach::sqlite3_attach(p, file, name)?,
@@ -166,7 +167,7 @@ pub(super) fn z_sql(p: &Parse) -> Result<&str> {
 /// `sNameToken` … `sLastToken`: the text from the object name that follows
 /// keyword `kw` (skipping `IF NOT EXISTS` and a `schema.` qualifier) to the
 /// end of the statement's last token.
-fn name_to_end(z: &str, kw: &str) -> Result<String> {
+pub(super) fn name_to_end(z: &str, kw: &str) -> Result<String> {
     let bad = || Error::Unsupported("vm: cannot locate the object name");
     let toks = crate::sql::token::tokenize(z).map_err(|_| bad())?;
     let word = |i: usize, w: &str| {
@@ -224,7 +225,7 @@ pub(super) fn find_table_obj<'a>(p: &'a Parse, z: &str) -> Option<&'a SchemaObje
 }
 
 /// `sqlite3FindIndex` in database `i_db`.
-fn find_index_obj_in<'a>(p: &'a Parse, i_db: i32, z: &str) -> Option<&'a SchemaObject> {
+pub(super) fn find_index_obj_in<'a>(p: &'a Parse, i_db: i32, z: &str) -> Option<&'a SchemaObject> {
     db_objects(p, i_db)
         .iter()
         .find(|o| o.obj_type == ObjectType::Index && o.name.eq_ignore_ascii_case(z))
@@ -338,7 +339,7 @@ pub(super) fn check_main_schema(schema: Option<&str>) -> Result<()> {
 }
 
 /// `sqlite3ForceNotReadOnly`.
-fn sqlite3_force_not_read_only(p: &mut Parse) {
+pub(super) fn sqlite3_force_not_read_only(p: &mut Parse) {
     let i_reg = p.alloc_mem();
     p.v.add_op3(OP_JournalMode, 0, i_reg, PAGER_JOURNALMODE_QUERY);
 }
@@ -424,6 +425,7 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
         i_db: save_schema.i_db,
         cross_triggers: save_schema.cross_triggers.clone(),
         views: save_schema.views.clone(),
+        vtabs: save_schema.vtabs.clone(),
     });
     // sNameToken / sLastToken: the nested statement's own text.
     let save_sql = p.ddl.z_sql.replace(String::from(sql));
@@ -647,7 +649,7 @@ fn auth_resolve_self_ref(p: &mut Parse, tab: &Table, e: &ast::Expr) -> Result<()
 /// The code-generating half of `sqlite3StartTable`: reserve the
 /// `sqlite_schema` row and create the table's b-tree (or, for a view, a
 /// zero root page).
-fn sqlite3_start_table_code(p: &mut Parse, i_db: i32, is_view: bool) {
+pub(super) fn sqlite3_start_table_code(p: &mut Parse, i_db: i32, is_view: bool) {
     // nullRow[]: an OP_Record encoding of a row containing 5 NULLs.
     const NULL_ROW: [u8; 6] = [6, 0, 0, 0, 0, 0];
     p.begin_write_operation(true, i_db);
@@ -1179,29 +1181,40 @@ pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result
         return Ok(());
     };
     let obj = obj.clone();
-    // Virtual tables are not ported.
-    if obj
+    // A virtual table: sqlite3ViewGetColumnNames connects it (only the
+    // modules the VM implements).
+    let vtab = if obj
         .sql
         .as_deref()
         .is_some_and(|z| z.len() >= 14 && z[..14].eq_ignore_ascii_case("create virtual"))
     {
-        return Err(Error::Unsupported("vm: DROP of a virtual table"));
-    }
+        match p.db_schema(i_db).find_vtab(&obj.name) {
+            Some(t) if !is_view => Some(Rc::clone(t)),
+            _ => return Err(Error::Unsupported("vm: DROP of a virtual table")),
+        }
+    } else {
+        None
+    };
     // The authorizer.
     let z_db = String::from(p.db_name(i_db));
     let code = match (is_view, i_db == 1) {
+        _ if vtab.is_some() => action::DROP_VTABLE,
         (true, true) => action::DROP_TEMP_VIEW,
         (true, false) => action::DROP_VIEW,
         (false, true) => action::DROP_TEMP_TABLE,
         (false, false) => action::DROP_TABLE,
     };
+    let z_arg2 = vtab
+        .as_ref()
+        .and_then(|t| t.vtab.as_ref())
+        .map(|v| v.z_mod_name.clone());
     if !auth_check(
         p,
         action::DELETE,
         Some(schema_table_name(i_db)),
         None,
         Some(&z_db),
-    )? || !auth_check(p, code, Some(&obj.name), None, Some(&z_db))?
+    )? || !auth_check(p, code, Some(&obj.name), z_arg2.as_deref(), Some(&z_db))?
         || !auth_check(p, action::DELETE, Some(&obj.name), None, Some(&z_db))?
     {
         return Ok(());
@@ -1212,7 +1225,7 @@ pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result
     if (obj.obj_type == ObjectType::View) != is_view {
         return Err(Error::Unsupported("vm: DROP shape not ported"));
     }
-    let tab = if is_view {
+    let tab = if is_view || vtab.is_some() {
         None
     } else {
         // The table as sqlite3InitCallback builds it (tables with
@@ -1235,6 +1248,9 @@ pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result
     }
     // sqlite3CodeDropTable
     p.begin_write_operation(true, i_db);
+    if vtab.is_some() {
+        p.v.add_op0(OP_VBegin);
+    }
     for (i_trig_db, z_trig) in trigger_list_objs(p, i_db, &obj.name)? {
         sqlite3_drop_trigger_ptr(p, i_trig_db, &z_trig, Some(&obj.name))?;
     }
@@ -1264,6 +1280,17 @@ pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result
             .map(|o| o.rootpage)
             .collect();
         destroy_table(p, i_db, obj.rootpage, &idx_roots)?;
+    }
+    if let Some(vt) = vtab.as_ref().and_then(|t| t.vtab.as_ref()) {
+        p.v.add_op4(
+            OP_VDestroy,
+            i_db,
+            0,
+            0,
+            P4::Dynamic(obj.name.as_bytes().to_vec()),
+        );
+        p.may_abort();
+        super::vtab::sqlite3_vtab_note_destroy(p, vt);
     }
     p.v.add_op4(
         OP_DropTable,

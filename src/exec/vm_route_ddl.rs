@@ -137,6 +137,7 @@ fn multi_db_ddl(stmt: &Statement) -> bool {
             | Statement::CreateIndex(_)
             | Statement::CreateView(_)
             | Statement::CreateTrigger(_)
+            | Statement::CreateVirtualTable(_)
             | Statement::Drop(_)
     )
 }
@@ -153,6 +154,7 @@ impl Connection {
             Statement::CreateIndex(s) => main(&s.schema),
             Statement::CreateView(s) => main(&s.schema),
             Statement::CreateTrigger(s) => main(&s.schema),
+            Statement::CreateVirtualTable(s) => main(&s.schema),
             Statement::Drop(s) => main(&s.schema),
             Statement::Alter(s) => main(&s.schema),
             _ => false,
@@ -211,6 +213,7 @@ impl Connection {
                     | Statement::CreateIndex(_)
                     | Statement::CreateView(_)
                     | Statement::CreateTrigger(_)
+                    | Statement::CreateVirtualTable(_)
                     | Statement::Drop(_)
             )
     }
@@ -622,6 +625,7 @@ impl Connection {
                     | Statement::CreateIndex(_)
                     | Statement::CreateView(_)
                     | Statement::CreateTrigger(_)
+                    | Statement::CreateVirtualTable(_)
                     | Statement::Drop(_)
                     | Statement::Vacuum { .. }
                     | Statement::Alter(_)
@@ -683,6 +687,7 @@ impl Connection {
                 | Statement::CreateIndex(_)
                 | Statement::CreateView(_)
                 | Statement::CreateTrigger(_)
+                | Statement::CreateVirtualTable(_)
         );
         // ANALYZE: OP_LoadAnalysis reloads the statistics, each load
         // starting from the estimates the previous one left.

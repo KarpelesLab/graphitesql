@@ -452,6 +452,10 @@ impl Connection {
         if self.dqs_ddl() {
             f |= vm::codegen::resolve::SQLITE_DqsDDL;
         }
+        // Virtual-table area: `sqlite_dbpage` is read-only in defensive mode.
+        if self.defensive.get() {
+            f |= vm::codegen::vtab::SQLITE_DEFENSIVE;
+        }
         f
     }
 

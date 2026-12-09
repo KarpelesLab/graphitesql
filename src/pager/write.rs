@@ -793,6 +793,31 @@ impl WritePager {
         Ok(())
     }
 
+    /// `sqlite3PagerTruncateImage`: shrink the database to its first
+    /// `n_page` pages (the pages past them are dropped at commit). Used by
+    /// `sqlite_dbpage`'s deferred truncation.
+    pub fn truncate_image(&mut self, n_page: u32) -> Result<()> {
+        if n_page == 0 || n_page >= self.page_count.get() {
+            return Ok(());
+        }
+        self.acquire_write_intent()?;
+        self.page_count.set(n_page);
+        let stale: Vec<u32> = self
+            .overlay
+            .keys()
+            .copied()
+            .filter(|&p| p > n_page)
+            .collect();
+        for p in stale {
+            self.overlay.remove(&p);
+        }
+        // The header's page count is restamped at commit; page 1 must be
+        // part of it.
+        let page1 = self.read_page(1)?;
+        self.overlay.insert(1, page1);
+        Ok(())
+    }
+
     /// Begin an explicit read transaction: acquire a **persistent** `Shared`
     /// (read) lock and hold it until [`end_read_txn`](Self::end_read_txn).
     ///

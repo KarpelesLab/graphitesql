@@ -150,6 +150,8 @@ pub struct IndexInfo {
     /// `HiddenIndexInfo.mHandleIn`: IN constraints handled by the module
     /// (`sqlite3_vtab_in`).
     pub m_handle_in: u32,
+    /// `sqlite3_vtab_collation()` of each constraint.
+    pub a_coll: Vec<String>,
 }
 
 /// `xBestIndex` result: `SQLITE_OK`.
@@ -157,40 +159,187 @@ pub const BEST_INDEX_OK: bool = true;
 /// `xBestIndex` result: `SQLITE_CONSTRAINT` (the plan is unusable).
 pub const BEST_INDEX_CONSTRAINT: bool = false;
 
+/// `SQLITE_Defensive` (`db->flags`).
+pub const SQLITE_DEFENSIVE: u32 = 0x1000_0000;
+
+/// `SQLITE_VTABRISK_Low` (`SQLITE_VTAB_INNOCUOUS`).
+pub const SQLITE_VTABRISK_LOW: u8 = 0;
+/// `SQLITE_VTABRISK_Normal`.
+pub const SQLITE_VTABRISK_NORMAL: u8 = 1;
+/// `SQLITE_VTABRISK_High` (`SQLITE_VTAB_DIRECTONLY`).
+pub const SQLITE_VTABRISK_HIGH: u8 = 2;
+
+/// What a module method sees of the connection (`sqlite3 *db` as the
+/// `sqlite3_vtab` methods reach it): the databases, their names, and the
+/// `db->vtabOnConflict` of the `OP_VUpdate` being run
+/// (`sqlite3_vtab_on_conflict`).
+pub struct VtabCtx<'a, 'e> {
+    /// The running program's environment (`db->aDb[]`'s pagers, the
+    /// functions host).
+    pub env: &'a mut VdbeEnv<'e>,
+    /// `db->aDb[i].zDbSName`, by database index (empty when unknown: the
+    /// program uses no virtual table that needs them).
+    pub db_names: &'a [String],
+    /// `db->vtabOnConflict`: the `OE_*` code of the running `OP_VUpdate`.
+    pub on_conflict: u8,
+    /// `sqlite3_vtab_nochange()`: `xColumn` is called by an UPDATE for a
+    /// column it does not change (`OPFLAG_NOCHNG`).
+    pub nochange: bool,
+    /// `db->flags` (the bits the modules read: `SQLITE_Defensive`).
+    pub db_flags: u32,
+}
+
+impl VtabCtx<'_, '_> {
+    /// `sqlite3FindDbName`: the index of the database named `z`.
+    pub fn find_db_name(&self, z: &str) -> Option<i32> {
+        for (i, n) in self.db_names.iter().enumerate().rev() {
+            if n.eq_ignore_ascii_case(z) {
+                return Some(i as i32);
+            }
+        }
+        if z.eq_ignore_ascii_case("main") {
+            return Some(0);
+        }
+        None
+    }
+    /// `db->aDb[i_db].pBt` for reading (`None` when not open: TEMP before
+    /// its creation, or no such database).
+    pub fn src(&self, i_db: i32) -> Option<&dyn crate::pager::PageSource> {
+        use crate::vm::vdbe::exec::PagerRef;
+        if !self.env.has_db(i_db) {
+            return None;
+        }
+        Some(match self.env.db(i_db) {
+            PagerRef::Read(p) => *p,
+            PagerRef::Write(w) => &**w,
+        })
+    }
+    /// `db->aDb[i_db].pBt` for writing.
+    pub fn writer(&mut self, i_db: i32) -> Result<&mut crate::pager::WritePager> {
+        use crate::vm::vdbe::exec::PagerRef;
+        match self.env.db_mut(i_db) {
+            PagerRef::Write(w) => Ok(&mut **w),
+            PagerRef::Read(_) => Err(Error::Error(String::from(
+                "attempt to write a readonly database",
+            ))),
+        }
+    }
+    /// The number of databases (`db->nDb`).
+    pub fn n_db(&self) -> i32 {
+        (self.db_names.len() as i32).max(1 + self.env.aux.len() as i32)
+    }
+    /// `db->aDb[i_db].zDbSName`.
+    pub fn db_name(&self, i_db: i32) -> &str {
+        match self.db_names.get(i_db.max(0) as usize) {
+            Some(n) => n,
+            None if i_db == 1 => "temp",
+            None => "main",
+        }
+    }
+}
+
+/// The result of `xFindFunction`: the function that replaces the
+/// built-in one for this virtual table, and the return code (1, or
+/// `SQLITE_INDEX_CONSTRAINT_FUNCTION`+ so that `xBestIndex` sees the call
+/// as a constraint).
+#[derive(Debug, Clone)]
+pub struct VtabFunction {
+    /// The overloading implementation: the function's arguments and its
+    /// result register.
+    pub x_func: fn(&[Mem], &mut Mem) -> Result<()>,
+    /// The return value of `xFindFunction`.
+    pub rc: i32,
+}
+
 /// One connected virtual table (`sqlite3_vtab` with its `sqlite3_module`).
 ///
 /// The methods are the module's; the cursor ones are on [`VtabCursor`].
 /// `best_index` returns `Ok(true)` for `SQLITE_OK`, `Ok(false)` for
 /// `SQLITE_CONSTRAINT` and an error (with the module's `zErrMsg`)
-/// otherwise.
+/// otherwise. The optional methods default to the module not having them
+/// (a NULL entry of `sqlite3_module`).
 pub trait VtabModule: core::fmt::Debug {
     /// `xBestIndex`.
     fn best_index(&self, info: &mut IndexInfo) -> Result<bool>;
     /// `xOpen`.
     fn open(&self) -> Result<Box<dyn VtabCursor>>;
+    /// The `xCreate`-only work of the constructor (the shadow tables of a
+    /// table being created), run by `OP_VCreate` once the instance is
+    /// connected.
+    fn create(&self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
+        Ok(())
+    }
+    /// `xDestroy` (the `xDisconnect` part is the instance being dropped).
+    fn destroy(&self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
+        Ok(())
+    }
+    /// `xUpdate != 0`.
+    fn has_update(&self) -> bool {
+        false
+    }
+    /// `xUpdate`: `argv` is `[old rowid]` for a DELETE, or `[old rowid,
+    /// new rowid, column values…]` (old rowid NULL for an INSERT). Returns
+    /// the rowid of an inserted row (`*pRowid`).
+    fn update(&self, _ctx: &mut VtabCtx<'_, '_>, _argv: &mut [Mem]) -> Result<i64> {
+        Err(Error::Error(String::from("read-only virtual table")))
+    }
+    /// `xBegin`.
+    fn begin(&self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
+        Ok(())
+    }
+    /// `xSync`.
+    fn sync(&self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
+        Ok(())
+    }
+    /// `xRename != 0`.
+    fn has_rename(&self) -> bool {
+        false
+    }
+    /// `xRename`.
+    fn rename(&self, _ctx: &mut VtabCtx<'_, '_>, _z_new: &str) -> Result<()> {
+        Ok(())
+    }
+    /// `iVersion >= 4 && xIntegrity != 0`.
+    fn has_integrity(&self) -> bool {
+        false
+    }
+    /// `xIntegrity`: the problems found (`*pzErr`), if any.
+    fn integrity(
+        &self,
+        _ctx: &mut VtabCtx<'_, '_>,
+        _z_schema: &str,
+        _z_tab: &str,
+        _is_quick: bool,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// `xFindFunction`: the overload of function `z_name` with `n_arg`
+    /// arguments whose first argument is a column of this table.
+    fn find_function(&self, _n_arg: i32, _z_name: &str) -> Option<VtabFunction> {
+        None
+    }
 }
 
-/// An open cursor (`sqlite3_vtab_cursor`). `env` is the running program's
-/// environment (the connection the module may query: `pragma_*`).
+/// An open cursor (`sqlite3_vtab_cursor`).
 pub trait VtabCursor {
     /// `xFilter`: start a scan with plan `idx_num` / `idx_str` and the
     /// constraint values `argv`.
     fn filter(
         &mut self,
-        env: &mut VdbeEnv<'_>,
+        ctx: &mut VtabCtx<'_, '_>,
         idx_num: i32,
         idx_str: Option<&str>,
         argv: &mut [Mem],
     ) -> Result<()>;
     /// `xNext`.
-    fn next(&mut self, env: &mut VdbeEnv<'_>) -> Result<()>;
+    fn next(&mut self, ctx: &mut VtabCtx<'_, '_>) -> Result<()>;
     /// `xEof`.
     fn eof(&self) -> bool;
     /// `xColumn`: column `i` of the current row into `out` (which arrives
     /// NULL).
-    fn column(&mut self, i: i32, out: &mut Mem) -> Result<()>;
+    fn column(&mut self, ctx: &mut VtabCtx<'_, '_>, i: i32, out: &mut Mem) -> Result<()>;
     /// `xRowid`.
-    fn rowid(&mut self) -> Result<i64>;
+    fn rowid(&mut self, ctx: &mut VtabCtx<'_, '_>) -> Result<i64>;
 }
 
 /// `struct VTable` (`pTab->u.vtab.p`): a connected instance of a module.
@@ -202,6 +351,15 @@ pub struct VTable {
     pub module: Box<dyn VtabModule>,
     /// `bAllSchemas`: the module reads every schema (`sqlite_dbpage`).
     pub b_all_schemas: bool,
+    // -- non-eponymous virtual tables --
+    /// `bConstraint` (`SQLITE_VTAB_CONSTRAINT_SUPPORT`).
+    pub b_constraint: bool,
+    /// `eVtabRisk`.
+    pub e_vtab_risk: u8,
+    /// The database of the table (`sqlite3SchemaToIndex`).
+    pub i_db: i32,
+    /// `pTab->zName`.
+    pub z_tab_name: String,
 }
 
 /// What a module's `xConnect` produces: the declared schema
@@ -213,6 +371,47 @@ pub struct VtabConnect {
     pub module: Box<dyn VtabModule>,
     /// `sqlite3VtabUsesAllSchemas`.
     pub b_all_schemas: bool,
+}
+
+impl VtabConnect {
+    /// A connection that reads only its own schema.
+    pub fn new(decl: String, module: Box<dyn VtabModule>) -> VtabConnect {
+        VtabConnect {
+            decl,
+            module,
+            b_all_schemas: false,
+        }
+    }
+}
+
+/// The arguments of a module constructor (`argc` / `argv` of `xCreate` /
+/// `xConnect`): `azArg[0]` the module, `azArg[2]` the table, `azArg[3..]`
+/// the module arguments (`azArg[1]`, the database name, is the context's).
+#[derive(Debug, Clone)]
+pub struct VtabArgs<'a> {
+    /// `argv[0]`: the module name.
+    pub z_module: &'a str,
+    /// `argv[2]`: the table name.
+    pub z_tab: &'a str,
+    /// `argv[3..]`.
+    pub args: &'a [String],
+    /// The database holding the table.
+    pub i_db: i32,
+}
+
+/// A registered module that can back a `CREATE VIRTUAL TABLE` (`Module` +
+/// `sqlite3_module` with `xCreate`): how to connect it, and the
+/// `sqlite3_vtab_config` settings its constructor makes.
+#[derive(Debug, Clone, Copy)]
+pub struct VtabModuleDef {
+    /// `zName`.
+    pub name: &'static str,
+    /// `xConnect` (and the instance half of `xCreate`).
+    pub x_connect: fn(&VtabArgs<'_>) -> Result<VtabConnect>,
+    /// `SQLITE_VTAB_CONSTRAINT_SUPPORT`.
+    pub b_constraint: bool,
+    /// `eVtabRisk` (`SQLITE_VTAB_INNOCUOUS` / `SQLITE_VTAB_DIRECTONLY`).
+    pub e_vtab_risk: u8,
 }
 
 /// `sqlite3_declare_vtab` + the hidden-column scan of `vtabCallConstructor`:
@@ -282,6 +481,7 @@ pub fn sqlite3_vtab_eponymous_table(z_name: &str) -> Result<Option<Rc<Table>>> {
     let Some(c) = crate::vtab::vm_modules::connect_eponymous(z_name) else {
         return Ok(None);
     };
+    let def = crate::vtab::vm_modules::find_module(z_name);
     let mut tab = declare_vtab(z_name, &c.decl)?;
     tab.tab_flags |= TF_EPONYMOUS;
     tab.i_db = 0;
@@ -289,32 +489,261 @@ pub fn sqlite3_vtab_eponymous_table(z_name: &str) -> Result<Option<Rc<Table>>> {
         z_mod_name: z_name.to_ascii_lowercase(),
         module: c.module,
         b_all_schemas: c.b_all_schemas,
+        b_constraint: def.is_some_and(|d| d.b_constraint),
+        e_vtab_risk: def.map_or(SQLITE_VTABRISK_NORMAL, |d| d.e_vtab_risk),
+        i_db: 0,
+        z_tab_name: String::from(z_name),
     }));
     Ok(Some(Rc::new(tab)))
 }
 
+/// `vtabCallConstructor` for the table `z_tab` of database `i_db`, declared
+/// `CREATE VIRTUAL TABLE … USING <module>(<args>)` (as parsed): connect
+/// the module (`xConnect`) and build the table from the schema it declares.
+/// `Ok(None)` when the module is not one of the VM's.
+pub fn sqlite3_vtab_connect(
+    z_tab: &str,
+    z_module: &str,
+    args: &[String],
+    i_db: i32,
+) -> Result<Option<Table>> {
+    let Some(def) = crate::vtab::vm_modules::find_module(z_module) else {
+        return Ok(None);
+    };
+    let c = (def.x_connect)(&VtabArgs {
+        z_module,
+        z_tab,
+        args,
+        i_db,
+    })?;
+    let mut tab = declare_vtab(z_tab, &c.decl)?;
+    tab.i_db = i_db;
+    tab.vtab = Some(Rc::new(VTable {
+        z_mod_name: String::from(def.name),
+        module: c.module,
+        b_all_schemas: c.b_all_schemas,
+        b_constraint: def.b_constraint,
+        e_vtab_risk: def.e_vtab_risk,
+        i_db,
+        z_tab_name: String::from(z_tab),
+    }));
+    Ok(Some(tab))
+}
+
+/// `sqlite3LocateTable` for a name that may be a (non-eponymous) virtual
+/// table: the table when the first object of that name in the search
+/// order (`z_db`, else TEMP, main, then the attached databases) is a
+/// virtual table the VM models.
+///
+/// A virtual table read from a view or trigger body (`fromDDL`, the
+/// `eVtabRisk` check) is not ported.
+pub fn sqlite3_locate_vtab(
+    p: &Parse,
+    z_db: Option<&str>,
+    z_name: &str,
+) -> Result<Option<Rc<Table>>> {
+    let order: Vec<i32> = match (z_db, p.fixed_db()) {
+        (Some(z), _) => p.find_db_name(z).into_iter().collect(),
+        (None, Some(i)) => alloc::vec![i],
+        (None, None) => p.db_search_order(None),
+    };
+    for i_db in order {
+        let s = p.db_schema(i_db);
+        if s.find_table(z_name).is_some() || s.find_view(z_name).is_some() {
+            return Ok(None);
+        }
+        if let Some(t) = s.find_vtab(z_name) {
+            if p.fixed_db().is_some() || p.trig.is_sub || p.trig.p_trigger_tab.is_some() {
+                return Err(Error::Unsupported("vm: virtual table in a view or trigger"));
+            }
+            return Ok(Some(Rc::clone(t)));
+        }
+        if s.has_unported(z_name) {
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+/// [`super::build::sqlite3_src_list_single`] for the target of an INSERT,
+/// UPDATE or DELETE, which may be a virtual table: `Some(list)` with the
+/// cursor allocated as `sqlite3SrcListAssignCursors` does.
+pub fn sqlite3_src_list_vtab(
+    p: &mut Parse,
+    name: &str,
+    schema: Option<&str>,
+    alias: Option<&str>,
+    hint: Option<&ast::IndexHint>,
+) -> Result<Option<SrcList>> {
+    let tab = match sqlite3_locate_vtab(p, schema, name)? {
+        Some(tab) => tab,
+        None => {
+            // An eponymous table (main schema only), unless a table or
+            // view of that name exists.
+            if schema.is_some_and(|s| !s.eq_ignore_ascii_case("main"))
+                || !matches!(
+                    super::build::sqlite3_locate_db(p, schema, name),
+                    Ok(super::build::Located::Missing(_))
+                )
+            {
+                return Ok(None);
+            }
+            match sqlite3_vtab_eponymous_table(name)? {
+                Some(tab) => tab,
+                None => return Ok(None),
+            }
+        }
+    };
+    if hint.is_some() {
+        return Err(Error::Unsupported("vm: index hint on a virtual table"));
+    }
+    let i_cursor = p.n_tab;
+    p.n_tab += 1;
+    Ok(Some(SrcList {
+        a: alloc::vec![SrcItem {
+            z_name: name.to_string(),
+            z_alias: alias.map(|a| a.to_string()),
+            z_database: schema.map(|s| s.to_string()),
+            p_tab: Some(tab),
+            i_cursor,
+            ..SrcItem::default()
+        }],
+    }))
+}
+
+/// The virtual-table half of `sqlite3IsReadOnly` (`vtabIsReadOnly`): a
+/// module without `xUpdate` cannot be written.
+pub fn sqlite3_vtab_is_read_only(p: &mut Parse, tab: &Table) -> Result<()> {
+    let vt = tab.vtab.as_ref().expect("virtual table");
+    if !vt.module.has_update() {
+        let msg = format!("table {} may not be modified", tab.name);
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    Ok(())
+}
+
+/// `sqlite3VtabMakeWritable`: the table gets an `OP_VBegin` at the start
+/// of the program (`apVtabLock`, coded by `sqlite3FinishCoding`).
+pub fn sqlite3_vtab_make_writable(p: &mut Parse, tab: &Table) {
+    let vt = tab.vtab.as_ref().expect("virtual table");
+    if !p.vtab_lock.iter().any(|v| Rc::ptr_eq(v, vt)) {
+        p.vtab_lock.push(Rc::clone(vt));
+    }
+}
+
+/// `CREATE VIRTUAL TABLE` (`sqlite3VtabBeginParse` +
+/// `sqlite3VtabFinishParse`): reserve the `sqlite_schema` row
+/// (`sqlite3StartTable` with `isVirtual`), fill it in, reparse it and run
+/// the module's `xCreate` (`OP_VCreate`).
+///
+/// Only the modules the VM implements are compiled here; any other module
+/// (`fts5`, an application's) is the legacy engine's.
+pub fn sqlite3_create_virtual_table(p: &mut Parse, cvt: &ast::CreateVirtualTable) -> Result<()> {
+    use super::auth::{action, auth_check};
+    use super::ddl;
+    use crate::vm::opcodes::*;
+    if crate::vtab::vm_modules::find_module(&cvt.module).is_none() {
+        return Err(Error::Unsupported(
+            "vm: CREATE VIRTUAL TABLE of this module",
+        ));
+    }
+    // sqlite3StartTable(pParse, pName1, pName2, 0, 0, 1, ifNotExists)
+    let i_db = ddl::two_part_name(p, cvt.schema.as_deref())?;
+    if p.nested == 0 && cvt.name.len() >= 7 && cvt.name[..7].eq_ignore_ascii_case("sqlite_") {
+        return Err(Error::Unsupported("vm: reserved object name"));
+    }
+    let z_db = String::from(p.db_name(i_db));
+    if !auth_check(
+        p,
+        action::INSERT,
+        Some(ddl::schema_table_name(i_db)),
+        None,
+        Some(&z_db),
+    )? {
+        return Ok(());
+    }
+    if ddl::find_table_obj_in(p, i_db, &cvt.name).is_some() {
+        if !cvt.if_not_exists {
+            return Err(Error::Unsupported("vm: table already exists"));
+        }
+        p.code_verify_schema(i_db);
+        ddl::sqlite3_force_not_read_only(p);
+        return Ok(());
+    }
+    if ddl::find_index_obj_in(p, i_db, &cvt.name).is_some() {
+        return Err(Error::Unsupported("vm: index of the same name"));
+    }
+    p.begin_write_operation(true, i_db);
+    p.v.add_op0(OP_VBegin);
+    ddl::sqlite3_start_table_code(p, i_db, true);
+    // sqlite3VtabBeginParse: the SQLITE_CREATE_VTABLE authorization.
+    if !auth_check(
+        p,
+        action::CREATE_VTABLE,
+        Some(&cvt.name),
+        Some(&cvt.module),
+        Some(&z_db),
+    )? {
+        return Ok(());
+    }
+    // sqlite3VtabFinishParse
+    p.may_abort();
+    let z_stmt = format!(
+        "CREATE VIRTUAL TABLE {}",
+        ddl::name_to_end(ddl::z_sql(p)?, "table")?
+    );
+    let sql = format!(
+        "UPDATE {}.sqlite_master SET type='table', name={}, tbl_name={}, rootpage=0, sql={} WHERE rowid=#{}",
+        ddl::db_prefix(p, i_db),
+        ddl::quote_q(Some(&cvt.name)),
+        ddl::quote_q(Some(&cvt.name)),
+        ddl::quote_q(Some(&z_stmt)),
+        p.ddl.reg_rowid
+    );
+    ddl::sqlite3_nested_parse(p, &sql)?;
+    ddl::sqlite3_change_cookie(p, i_db);
+    p.v.add_op0(OP_Expire);
+    let z_where = format!(
+        "name={} AND sql={}",
+        ddl::quote_q(Some(&cvt.name)),
+        ddl::quote_q(Some(&z_stmt))
+    );
+    ddl::sqlite3_vdbe_add_parse_schema_op(p, i_db, z_where, 0);
+    let i_reg = p.alloc_mem();
+    p.v.load_string(i_reg, &cvt.name);
+    p.v.add_op2(OP_VCreate, i_db, i_reg);
+    Ok(())
+}
+
 /// The eponymous-virtual-table branch of `sqlite3LocateTable` for one FROM
 /// term (`FROM json_each(x)`, `FROM pragma_table_info`): `Some(item)` when
-/// `t` names a built-in eponymous module and no table or view of that name
-/// shadows it. The function arguments are attached later, in source order,
-/// by [`src_item_func_args`].
+/// `t` names a virtual table of the schema, or a built-in eponymous module
+/// that no table or view of that name shadows. The function arguments are
+/// attached later, in source order, by [`src_item_func_args`].
 pub fn src_item_vtab(p: &mut Parse, t: &ast::TableRef) -> Result<Option<SrcItem>> {
     if t.subquery.is_some() {
         return Ok(None);
     }
-    // An eponymous table lives in the main schema.
-    if t.schema
-        .as_deref()
-        .is_some_and(|s| !s.eq_ignore_ascii_case("main"))
-    {
-        return Ok(None);
-    }
-    match super::build::sqlite3_locate_db(p, t.schema.as_deref(), &t.name) {
-        Ok(super::build::Located::Missing(_)) => {}
-        _ => return Ok(None),
-    }
-    let Some(tab) = sqlite3_vtab_eponymous_table(&t.name)? else {
-        return Ok(None);
+    let tab = match sqlite3_locate_vtab(p, t.schema.as_deref(), &t.name)? {
+        Some(tab) => tab,
+        None => {
+            // An eponymous table lives in the main schema.
+            if t.schema
+                .as_deref()
+                .is_some_and(|s| !s.eq_ignore_ascii_case("main"))
+            {
+                return Ok(None);
+            }
+            match super::build::sqlite3_locate_db(p, t.schema.as_deref(), &t.name) {
+                Ok(super::build::Located::Missing(_)) => {}
+                _ => return Ok(None),
+            }
+            let Some(tab) = sqlite3_vtab_eponymous_table(&t.name)? else {
+                return Ok(None);
+            };
+            tab
+        }
     };
     if t.index_hint.is_some() {
         return Err(Error::Unsupported("vm: index hint on a virtual table"));
@@ -531,4 +960,154 @@ pub fn sqlite3_where_add_limit(
             SQLITE_INDEX_CONSTRAINT_LIMIT,
         );
     }
+}
+
+/// Remember the virtual table an `OP_VDestroy` drops: the opcode finds it
+/// by name (`sqlite3FindTable` in `sqlite3VtabCallDestroy`), after the
+/// program has already deleted its `sqlite_schema` row.
+pub fn sqlite3_vtab_note_destroy(p: &mut Parse, vt: &Rc<VTable>) {
+    p.vtab_destroy.push(Rc::clone(vt));
+}
+
+/// The virtual-table part of `sqlite3VdbeMakeReady`: a program that uses a
+/// virtual table keeps the database names (`db->aDb[].zDbSName`, which the
+/// modules resolve schema arguments with) and the tables its `OP_VDestroy`
+/// drops.
+pub fn sqlite3_vtab_finish(p: &mut Parse) {
+    use crate::vm::opcodes::*;
+    let uses_vtab = p.v.a_op.iter().any(|o| {
+        matches!(
+            o.opcode,
+            OP_VBegin
+                | OP_VCreate
+                | OP_VDestroy
+                | OP_VOpen
+                | OP_VCheck
+                | OP_VInitIn
+                | OP_VColumn
+                | OP_VRename
+                | OP_VFilter
+                | OP_VUpdate
+                | OP_VNext
+        )
+    });
+    if uses_vtab {
+        p.v.vtab_db_names = (0..p.n_db()).map(|i| String::from(p.db_name(i))).collect();
+        p.v.vtab_db_flags = p.trig.db_flags;
+        p.v.vtab_destroy = core::mem::take(&mut p.vtab_destroy);
+    }
+}
+
+/// `sqlite3VtabUsesAllSchemas`: a module that may read (and write) any
+/// database (`sqlite_dbpage`) makes the statement verify every schema, and
+/// a writing statement write every database.
+pub fn sqlite3_vtab_uses_all_schemas(p: &mut Parse) {
+    let n_db = p.n_db();
+    for i in 0..n_db {
+        p.code_verify_schema(i);
+    }
+    if p.write_mask != 0 {
+        for i in 0..n_db {
+            p.begin_write_operation(false, i);
+        }
+    }
+}
+
+/// `updateVirtualTable` (update.c): an UPDATE of a virtual table, without
+/// a FROM clause. Every row the WHERE scan visits is handed to `xUpdate`
+/// (`OP_VUpdate`) with its old rowid, new rowid and new column values; the
+/// unchanged columns are read with `OP_VColumn` + `OPFLAG_NOCHNG`
+/// (`sqlite3_vtab_nochange`). Unless the scan visits at most one row, the
+/// rows are first collected in an ephemeral table.
+#[allow(clippy::too_many_arguments)]
+pub fn update_virtual_table(
+    p: &mut Parse,
+    src: &SrcList,
+    tab: &Rc<Table>,
+    changes: &[(String, Expr)],
+    p_rowid: Option<&Expr>,
+    a_x_ref: &[i32],
+    p_where: Option<&Expr>,
+    on_error: u8,
+) -> Result<()> {
+    use crate::vm::opcodes::*;
+    use crate::vm::planner::{
+        ONEPASS_OFF, WHERE_ONEPASS_DESIRED, sqlite3_where_begin, sqlite3_where_end,
+    };
+    use crate::vm::schema::{OE_ABORT, OE_DEFAULT};
+    use crate::vm::vdbe::P4;
+    let vt = tab.vtab.clone().expect("virtual table");
+    let n_arg = 2 + tab.n_col();
+    let i_csr = src.a[0].i_cursor;
+    let eph_tab = p.n_tab;
+    p.n_tab += 1;
+    let addr = p.v.add_op2(OP_OpenEphemeral, eph_tab, n_arg);
+    let reg_arg = p.n_mem + 1;
+    p.n_mem += n_arg;
+    p.n_mem += 1;
+    let reg_rec = p.n_mem;
+    p.n_mem += 1;
+    let reg_rowid = p.n_mem;
+
+    // Start scanning the virtual table.
+    let wi = sqlite3_where_begin(p, src, p_where, None, None, None, WHERE_ONEPASS_DESIRED, 0)?;
+    // Populate the argument registers.
+    for i in 0..tab.n_col() as usize {
+        if a_x_ref[i] >= 0 {
+            let e = changes[a_x_ref[i] as usize].1.clone();
+            super::expr::sqlite3_expr_code(p, &e, reg_arg + 2 + i as i32)?;
+        } else {
+            p.v.add_op3(OP_VColumn, i_csr, i as i32, reg_arg + 2 + i as i32);
+            p.v.change_p5(crate::vm::vdbe::exec_vtab::OPFLAG_NOCHNG);
+        }
+    }
+    if !tab.has_rowid() {
+        return Err(Error::Unsupported("vm: WITHOUT ROWID virtual table"));
+    }
+    p.v.add_op2(OP_Rowid, i_csr, reg_arg);
+    match p_rowid {
+        Some(e) => {
+            let e = e.clone();
+            super::expr::sqlite3_expr_code(p, &e, reg_arg + 1)?;
+        }
+        None => {
+            p.v.add_op2(OP_Rowid, i_csr, reg_arg + 1);
+        }
+    }
+    let (e_one_pass, _) = wi.ok_one_pass();
+    let mut wi = Some(wi);
+    let mut addr_rewind = 0;
+    if e_one_pass != ONEPASS_OFF {
+        // No-op the OP_OpenEphemeral coded above.
+        p.v.change_to_noop(addr);
+        p.v.add_op1(OP_Close, i_csr);
+    } else {
+        // Collect the argument rows in the ephemeral table.
+        p.multi_write();
+        p.v.add_op3(OP_MakeRecord, reg_arg, n_arg, reg_rec);
+        p.v.add_op2(OP_NewRowid, eph_tab, reg_rowid);
+        p.v.add_op3(OP_Insert, eph_tab, reg_rec, reg_rowid);
+        sqlite3_where_end(p, wi.take().expect("where"))?;
+        addr_rewind = p.v.add_op1(OP_Rewind, eph_tab);
+        for i in 0..n_arg {
+            p.v.add_op3(OP_Column, eph_tab, i, reg_arg + i);
+        }
+    }
+    sqlite3_vtab_make_writable(p, tab);
+    p.v.add_op4(OP_VUpdate, 0, n_arg, reg_arg, P4::Vtab(vt));
+    p.v.change_p5(if on_error == OE_DEFAULT {
+        OE_ABORT
+    } else {
+        on_error
+    } as u16);
+    p.may_abort();
+    match wi {
+        Some(wi) => sqlite3_where_end(p, wi)?,
+        None => {
+            p.v.add_op2(OP_Next, eph_tab, addr_rewind + 1);
+            p.v.jump_here(addr_rewind);
+            p.v.add_op2(OP_Close, eph_tab, 0);
+        }
+    }
+    Ok(())
 }

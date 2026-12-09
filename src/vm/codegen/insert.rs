@@ -215,6 +215,10 @@ pub fn sqlite3_open_table_and_indices(
     i_base += 1;
     // iDb: the main database (the TEMP schema table for ALTER TABLE).
     let i_db = tab.i_db.max(0);
+    if tab.is_virtual() {
+        // A no-op for virtual tables (illegal cursor numbers).
+        return Ok((0, -999, -999));
+    }
     if tab.has_rowid() && a_to_open.is_none_or(|a| a[0]) {
         sqlite3_open_table(p, i_data_cur, i_db, tab, op);
     } else {
@@ -1160,13 +1164,24 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
 
     // (triggers area: a trigger sub-parse codes several statements)
     let n_tab0 = p.n_tab;
-    let src = sqlite3_src_list_single_dml(p, &s.table, s.schema.as_deref(), None, None)?;
+    let src =
+        match super::vtab::sqlite3_src_list_vtab(p, &s.table, s.schema.as_deref(), None, None)? {
+            Some(src) => src,
+            None => sqlite3_src_list_single_dml(p, &s.table, s.schema.as_deref(), None, None)?,
+        };
     // sqlite3SrcListLookup allocates no cursor for INSERT; undo it.
     p.n_tab = n_tab0;
     let mut tab_list = src;
     let tab = tab_list.a[0].p_tab.clone().expect("table");
-    // A nested parse (DDL area) writes the schema tables.
-    if p.nested == 0 {
+    let is_virtual = tab.is_virtual();
+    if is_virtual {
+        // sqlite3IsReadOnly
+        super::vtab::sqlite3_vtab_is_read_only(p, &tab)?;
+        if !s.returning.is_empty() {
+            return Err(Error::Unsupported("vm: RETURNING on a virtual table"));
+        }
+    } else if p.nested == 0 {
+        // A nested parse (DDL area) writes the schema tables.
         check_insert_table(&tab)?;
     }
     let without_rowid = !tab.has_rowid();
@@ -1198,6 +1213,10 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
     let mut reg_ins = p.n_mem + 1;
     let mut reg_rowid = reg_ins;
     p.n_mem += tab.n_col() + 1;
+    if is_virtual {
+        reg_rowid += 1;
+        p.n_mem += 1;
+    }
     let mut reg_data = reg_rowid + 1;
 
     let n_col = tab.n_col() as usize;
@@ -1257,7 +1276,7 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             if b_id_list_in_order && n == n_col {
                 reg_data = reg_from_select;
                 reg_rowid = reg_data - 1;
-                reg_ins = reg_rowid;
+                reg_ins = reg_rowid - i32::from(is_virtual);
             }
             // readsTable() is false: the VALUES rows are constants.
             if has_trigger {
@@ -1346,7 +1365,7 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             }
         }
         // The number of columns that take a value.
-        let n_hidden = if tab.tab_flags & TF_HAS_GENERATED != 0 {
+        let n_hidden = if tab.tab_flags & TF_HAS_GENERATED != 0 || is_virtual {
             tab.a_col
                 .iter()
                 .filter(|c| c.col_flags & COLFLAG_NOINSERT != 0)
@@ -1385,6 +1404,11 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
 
     // UPSERT: analyze the conflict targets.
     if !upserts.is_empty() {
+        if is_virtual {
+            let msg = format!("UPSERT not implemented for virtual table \"{}\"", tab.name);
+            p.error_msg(msg.clone());
+            return Err(Error::Error(msg));
+        }
         tab_list.a[0].i_cursor = i_data_cur;
         for u in upserts.iter_mut() {
             u.reg_data = reg_data;
@@ -1430,6 +1454,13 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
                 continue;
             } else if col_flags & COLFLAG_STORED != 0 {
                 // Stored columns are computed later (no BEFORE triggers).
+                i_reg_store += 1;
+                continue;
+            } else if s.columns.is_empty() {
+                // Hidden columns that are not explicitly named in the
+                // INSERT get their default value.
+                let d = sqlite3_column_expr(p, &tab, i)?;
+                code_factorable_opt(p, d.as_ref(), i_reg_store)?;
                 i_reg_store += 1;
                 continue;
             }
@@ -1519,6 +1550,10 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
     }
     // Compute the new rowid.
     let mut append_flag = false;
+    if is_virtual {
+        // The row that the VUpdate opcode will delete: none.
+        p.v.add_op2(OP_Null, 0, reg_ins);
+    }
     if ipk_column >= 0 {
         if use_temp_table {
             p.v.add_op3(OP_Column, src_tab, ipk_column, reg_rowid);
@@ -1529,7 +1564,7 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
                 unreachable!("values list")
             };
             let ipk = list[ipk_column as usize].clone();
-            if ipk.op == TK_NULL {
+            if ipk.op == TK_NULL && !is_virtual {
                 p.v.add_op3(OP_NewRowid, i_data_cur, reg_rowid, reg_autoinc);
                 append_flag = true;
             } else {
@@ -1537,13 +1572,18 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             }
         }
         if !append_flag {
-            let addr1 = p.v.add_op1(OP_NotNull, reg_rowid);
-            p.v.add_op3(OP_NewRowid, i_data_cur, reg_rowid, reg_autoinc);
-            p.v.jump_here(addr1);
+            if !is_virtual {
+                let addr1 = p.v.add_op1(OP_NotNull, reg_rowid);
+                p.v.add_op3(OP_NewRowid, i_data_cur, reg_rowid, reg_autoinc);
+                p.v.jump_here(addr1);
+            } else {
+                let addr1 = p.v.current_addr();
+                p.v.add_op2(OP_IsNull, reg_rowid, addr1 + 2);
+            }
             p.v.add_op1(OP_MustBeInt, reg_rowid);
             p.may_abort();
         }
-    } else if without_rowid {
+    } else if without_rowid || is_virtual {
         p.v.add_op2(OP_Null, 0, reg_rowid);
     } else {
         p.v.add_op3(OP_NewRowid, i_data_cur, reg_rowid, reg_autoinc);
@@ -1558,41 +1598,59 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
     }
 
     // Constraint checks and the insertion.
-    let mut is_replace = false;
-    sqlite3_generate_constraint_checks_full(
-        p,
-        &tab,
-        &a_reg_idx,
-        i_data_cur,
-        i_idx_cur,
-        reg_ins,
-        0,
-        ipk_column >= 0,
-        on_error,
-        end_of_loop,
-        &mut is_replace,
-        None,
-        if upserts.is_empty() {
-            None
+    if is_virtual {
+        let vt = tab.vtab.clone().expect("virtual table");
+        super::vtab::sqlite3_vtab_make_writable(p, &tab);
+        p.v.add_op4(
+            OP_VUpdate,
+            1,
+            tab.n_col() + 2,
+            reg_ins,
+            crate::vm::vdbe::P4::Vtab(vt),
+        );
+        p.v.change_p5(if on_error == OE_DEFAULT {
+            OE_ABORT
         } else {
-            Some(&mut upserts)
-        },
-    )?;
-    // Triggers/FK area: the foreign-key checks; the seek result is unusable
-    // after a REPLACE when sub-programs (which may move cursors) exist.
-    super::fkey::sqlite3_fk_check(p, &tab, 0, reg_ins, None, false)?;
-    let b_use_seek = !is_replace || !super::trigger::sqlite3_vdbe_has_sub_program(p);
-    sqlite3_complete_insertion(
-        p,
-        &tab,
-        i_data_cur,
-        i_idx_cur,
-        reg_ins,
-        &a_reg_idx,
-        0,
-        append_flag,
-        b_use_seek,
-    );
+            on_error
+        } as u16);
+        p.may_abort();
+    } else {
+        let mut is_replace = false;
+        sqlite3_generate_constraint_checks_full(
+            p,
+            &tab,
+            &a_reg_idx,
+            i_data_cur,
+            i_idx_cur,
+            reg_ins,
+            0,
+            ipk_column >= 0,
+            on_error,
+            end_of_loop,
+            &mut is_replace,
+            None,
+            if upserts.is_empty() {
+                None
+            } else {
+                Some(&mut upserts)
+            },
+        )?;
+        // Triggers/FK area: the foreign-key checks; the seek result is unusable
+        // after a REPLACE when sub-programs (which may move cursors) exist.
+        super::fkey::sqlite3_fk_check(p, &tab, 0, reg_ins, None, false)?;
+        let b_use_seek = !is_replace || !super::trigger::sqlite3_vdbe_has_sub_program(p);
+        sqlite3_complete_insertion(
+            p,
+            &tab,
+            i_data_cur,
+            i_idx_cur,
+            reg_ins,
+            &a_reg_idx,
+            0,
+            append_flag,
+            b_use_seek,
+        );
+    }
 
     // Triggers area: the AFTER triggers (the RETURNING trigger included).
     if let Some(list) = &p_trigger {
@@ -1635,6 +1693,12 @@ fn reads_table(p: &mut Parse, tab: &Table) -> bool {
             if tnum == tab.tnum || tab.p_index.iter().any(|ix| ix.tnum == tnum) {
                 return true;
             }
+        }
+        if op.opcode == OP_VOpen
+            && let (crate::vm::vdbe::P4::Vtab(a), Some(b)) = (&op.p4, tab.vtab.as_ref())
+            && Rc::ptr_eq(a, b)
+        {
+            return true;
         }
     }
     false

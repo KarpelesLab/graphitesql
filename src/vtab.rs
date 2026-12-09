@@ -91,7 +91,11 @@ use alloc::vec::Vec;
 use crate::error::{Error, Result};
 use crate::value::Value;
 
+pub(crate) mod vm_dbpage;
+pub(crate) mod vm_dbstat;
 pub(crate) mod vm_modules;
+pub(crate) mod vm_rtree;
+pub(crate) mod vm_shadow;
 
 /// The declared shape of a virtual table's columns, returned by
 /// [`VTabModule::connect`].
@@ -995,40 +999,36 @@ pub(crate) fn coord_f64(v: &Value) -> f64 {
     }
 }
 
-/// `1 ∓ 2⁻²³` (2²³ = the f32 mantissa size) — SQLite's rtree rounding nudges.
-const RTREE_RND_TOWARDS: f64 = 1.0 - 1.0 / 8388608.0;
-const RTREE_RND_AWAY: f64 = 1.0 + 1.0 / 8388608.0;
-
 /// A *minimum* coordinate, rounded to a 32-bit float **not greater** than it
-/// (toward −∞) so the stored box never excludes the true point — byte-for-byte
-/// SQLite's `rtreeValueDown` (nudge the magnitude before the f32 cast).
+/// (toward −∞) so the stored box never excludes the true point — SQLite's
+/// `rtreeValueDown`: when the f32 cast rounded up, step one f32 down.
 pub(crate) fn round_min_f32(d: f64) -> f64 {
-    let f = d as f32;
-    let f = if f64::from(f) > d {
-        (d * if d < 0.0 {
-            RTREE_RND_AWAY
+    let mut f = d as f32;
+    if f64::from(f) > d {
+        let x = f.to_bits();
+        let x = if x & 0x8000_0000 != 0 {
+            x.wrapping_add(1)
         } else {
-            RTREE_RND_TOWARDS
-        }) as f32
-    } else {
-        f
-    };
+            x.wrapping_sub(1)
+        };
+        f = f32::from_bits(x);
+    }
     f64::from(f)
 }
 
 /// A *maximum* coordinate, rounded to a 32-bit float **not less** than it (toward
 /// +∞) — SQLite's `rtreeValueUp`.
 pub(crate) fn round_max_f32(d: f64) -> f64 {
-    let f = d as f32;
-    let f = if f64::from(f) < d {
-        (d * if d < 0.0 {
-            RTREE_RND_TOWARDS
+    let mut f = d as f32;
+    if f64::from(f) < d {
+        let x = f.to_bits();
+        let x = if x & 0x8000_0000 != 0 {
+            x.wrapping_sub(1)
         } else {
-            RTREE_RND_AWAY
-        }) as f32
-    } else {
-        f
-    };
+            x.wrapping_add(1)
+        };
+        f = f32::from_bits(x);
+    }
     f64::from(f)
 }
 

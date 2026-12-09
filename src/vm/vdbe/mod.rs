@@ -120,6 +120,14 @@ pub struct Vdbe {
     /// `pProgram` list (`sqlite3VdbeLinkSubProgram`): the trigger and
     /// foreign-key action sub-programs, referenced by `P4::SubProgram`.
     pub a_sub: Vec<SubProgram>,
+    // -- virtual-table area --
+    /// `db->aDb[i].zDbSName` when the program was prepared (set only for a
+    /// program using a virtual table: the modules resolve schema names).
+    pub vtab_db_names: Vec<alloc::string::String>,
+    /// The virtual tables the program's `OP_VDestroy` drops.
+    pub vtab_destroy: Vec<Rc<crate::vm::codegen::vtab::VTable>>,
+    /// `db->flags` when the program was prepared (for the modules).
+    pub vtab_db_flags: u32,
 }
 
 /// A trigger sub-program (`struct SubProgram`, vdbeInt.h), run by

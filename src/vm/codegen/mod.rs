@@ -135,6 +135,13 @@ pub struct Parse {
     pub upd: update::UpdateParse,
     /// The authorizer (`db->xAuth`) and `zAuthContext`.
     pub auth: auth::AuthParse,
+    // -- virtual-table area --
+    /// `apVtabLock`: the virtual tables written by the statement, each
+    /// given an `OP_VBegin` by `sqlite3FinishCoding`.
+    pub vtab_lock: Vec<Rc<vtab::VTable>>,
+    /// The virtual tables an `OP_VDestroy` of the program drops (the
+    /// in-memory `Table` the opcode finds by name).
+    pub vtab_destroy: Vec<Rc<vtab::VTable>>,
 }
 
 /// `db->aDb[i]` (`struct Db`) of a database other than `main`.
@@ -252,6 +259,8 @@ impl Parse {
             err_offset: resolve::ErrOffset::Unknown,
             upd: update::UpdateParse::default(),
             auth: auth::AuthParse::default(),
+            vtab_lock: Vec::new(),
+            vtab_destroy: Vec::new(),
         };
         p.vars.schema = Some(p.schema.clone());
         // The default `db->flags` the code generators read: DQS on.
@@ -385,6 +394,10 @@ impl Parse {
                 .comment(alloc::format!("usesStmtJournal={}", i32::from(sj)));
             self.v.uses_stmt_journal = sj;
         }
+        for vt in core::mem::take(&mut self.vtab_lock) {
+            self.v
+                .add_op4(OP_VBegin, 0, 0, 0, crate::vm::vdbe::P4::Vtab(vt));
+        }
         build::code_table_locks(&mut self);
         autoinc::sqlite3_autoincrement_begin(&mut self);
         if let Some(list) = self.p_const_expr.take() {
@@ -405,6 +418,7 @@ impl Parse {
         self.v.az_var = self.vars.names.clone();
         self.v.resolve_p2_values(&self.labels);
         trigger::sqlite3_finish_triggers(&mut self)?;
+        vtab::sqlite3_vtab_finish(&mut self);
         Ok(self.v)
     }
 }

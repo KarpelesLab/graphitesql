@@ -386,7 +386,19 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     // `sqlite3SrcListLookup` assigns no cursor (DDL area: a nested parse
     // starts with cursors already in use).
     let n_tab0 = p.n_tab;
-    let mut src = if p_where.is_none() && s.returning.is_empty() {
+    let vsrc = super::vtab::sqlite3_src_list_vtab(
+        p,
+        &s.table,
+        s.schema.as_deref(),
+        s.alias.as_deref(),
+        s.index_hint.as_ref(),
+    )?;
+    let mut src = if let Some(v) = vsrc {
+        if !s.returning.is_empty() {
+            return Err(Error::Unsupported("vm: RETURNING on a virtual table"));
+        }
+        v
+    } else if p_where.is_none() && s.returning.is_empty() {
         sqlite3_src_list_single_dml(
             p,
             &s.table,
@@ -405,8 +417,11 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     };
     p.n_tab = n_tab0;
     let tab = src.a[0].p_tab.clone().expect("table");
-    // A nested parse (DDL area) writes the schema tables.
-    if p.nested == 0 {
+    let is_virtual = tab.is_virtual();
+    if is_virtual {
+        super::vtab::sqlite3_vtab_is_read_only(p, &tab)?;
+    } else if p.nested == 0 {
+        // A nested parse (DDL area) writes the schema tables.
         check_delete_table(&tab)?;
     }
     // Triggers/FK area: sqlite3TriggersExist + sqlite3FkRequired.
@@ -433,7 +448,7 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         sqlite3_resolve_expr_names(p, &mut nc, w)?;
     }
 
-    if p_where.is_none() && !b_complex && !p.pre_update_hook {
+    if p_where.is_none() && !b_complex && !p.pre_update_hook && !is_virtual {
         // The truncate optimization.
         super::build::sqlite3_table_lock(p, tab.i_db.max(0), tab.tnum, true, &tab.name);
         if tab.has_rowid() {
@@ -595,7 +610,7 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     // Set up a loop over the rowids found by the WHERE loop above.
     let mut addr_loop = 0;
     if e_one_pass != ONEPASS_OFF {
-        if a_to_open[(i_data_cur - i_tab_cur) as usize] {
+        if !is_virtual && a_to_open[(i_data_cur - i_tab_cur) as usize] {
             p.v.add_op4_int(OP_NotFound, i_data_cur, addr_bypass, i_key, n_key);
         }
     } else if pk.is_some() {
@@ -606,19 +621,33 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     }
 
     // Delete the row.
-    sqlite3_generate_row_delete(
-        p,
-        &tab,
-        p_trigger.as_ref(),
-        i_data_cur,
-        i_idx_cur,
-        i_key,
-        n_key,
-        p.nested == 0,
-        OE_DEFAULT,
-        e_one_pass,
-        ai_cur_one_pass[1],
-    )?;
+    if is_virtual {
+        let vt = tab.vtab.clone().expect("virtual table");
+        super::vtab::sqlite3_vtab_make_writable(p, &tab);
+        p.may_abort();
+        if e_one_pass == ONEPASS_SINGLE {
+            p.v.add_op1(OP_Close, i_tab_cur);
+            if !p.trig.is_sub {
+                p.is_multi_write = false;
+            }
+        }
+        p.v.add_op4(OP_VUpdate, 0, 1, i_key, P4::Vtab(vt));
+        p.v.change_p5(OE_ABORT as u16);
+    } else {
+        sqlite3_generate_row_delete(
+            p,
+            &tab,
+            p_trigger.as_ref(),
+            i_data_cur,
+            i_idx_cur,
+            i_key,
+            n_key,
+            p.nested == 0,
+            OE_DEFAULT,
+            e_one_pass,
+            ai_cur_one_pass[1],
+        )?;
+    }
 
     // End of the loop over all rowids.
     if e_one_pass != ONEPASS_OFF {

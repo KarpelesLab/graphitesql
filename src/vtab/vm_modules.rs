@@ -18,7 +18,6 @@ use crate::error::{Error, Result};
 use crate::value::Value;
 use crate::vm::codegen::pragma::{PragmaName, prag_cname, prag_flags, pragma_locate};
 use crate::vm::codegen::vtab::*;
-use crate::vm::vdbe::exec::VdbeEnv;
 use crate::vm::vdbe::mem::{LARGEST_INT64, MEM_SUBTYPE, Mem, SMALLEST_INT64};
 use alloc::boxed::Box;
 use alloc::format;
@@ -54,9 +53,37 @@ pub(crate) fn connect_eponymous(z_name: &str) -> Option<VtabConnect> {
             b_all_schemas: false,
         }),
         _ if l.starts_with("pragma_") => pragma_vtab_register(&l[7..]),
+        "dbstat" => super::vm_dbstat::stat_connect(&VtabArgs {
+            z_module: z_name,
+            z_tab: z_name,
+            args: &[],
+            i_db: 0,
+        })
+        .ok(),
+        "sqlite_dbpage" => super::vm_dbpage::dbpage_connect(&VtabArgs {
+            z_module: z_name,
+            z_tab: z_name,
+            args: &[],
+            i_db: 0,
+        })
+        .ok(),
         _ => None,
     }
 }
+
+/// The modules a `CREATE VIRTUAL TABLE` can name (`sqlite3FindModule`
+/// among those with an `xCreate`).
+pub(crate) fn find_module(z_name: &str) -> Option<&'static VtabModuleDef> {
+    MODULES.iter().find(|m| m.name.eq_ignore_ascii_case(z_name))
+}
+
+/// The registered modules with an `xCreate`.
+static MODULES: &[VtabModuleDef] = &[
+    super::vm_dbpage::DBPAGE_MODULE,
+    super::vm_dbstat::DBSTAT_MODULE,
+    super::vm_rtree::RTREE_MODULE,
+    super::vm_rtree::RTREE_I32_MODULE,
+];
 
 // ---------------------------------------------------------------------
 // generate_series (ext/misc/series.c)
@@ -383,7 +410,7 @@ impl NumericTypeOf for Mem {
 impl VtabCursor for SeriesCursor {
     fn filter(
         &mut self,
-        _env: &mut VdbeEnv<'_>,
+        _ctx: &mut VtabCtx<'_, '_>,
         idx_num: i32,
         _idx_str: Option<&str>,
         argv: &mut [Mem],
@@ -393,7 +420,7 @@ impl VtabCursor for SeriesCursor {
         }
         Ok(())
     }
-    fn next(&mut self, _env: &mut VdbeEnv<'_>) -> Result<()> {
+    fn next(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
         if self.i_value == self.i_term {
             self.b_done = true;
         } else if self.b_desc {
@@ -406,7 +433,7 @@ impl VtabCursor for SeriesCursor {
     fn eof(&self) -> bool {
         self.b_done
     }
-    fn column(&mut self, i: i32, out: &mut Mem) -> Result<()> {
+    fn column(&mut self, _ctx: &mut VtabCtx<'_, '_>, i: i32, out: &mut Mem) -> Result<()> {
         let x = match i {
             SERIES_COLUMN_START => self.i_o_base,
             SERIES_COLUMN_STOP => self.i_o_term,
@@ -416,7 +443,7 @@ impl VtabCursor for SeriesCursor {
         out.set_int(x);
         Ok(())
     }
-    fn rowid(&mut self) -> Result<i64> {
+    fn rowid(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<i64> {
         Ok(self.i_value)
     }
 }
@@ -663,7 +690,7 @@ impl VtabCursor for JsonEachCursor {
     /// `jsonEachFilter`.
     fn filter(
         &mut self,
-        _env: &mut VdbeEnv<'_>,
+        _ctx: &mut VtabCtx<'_, '_>,
         idx_num: i32,
         _idx_str: Option<&str>,
         argv: &mut [Mem],
@@ -699,7 +726,7 @@ impl VtabCursor for JsonEachCursor {
         self.root = Value::Text(path.unwrap_or_else(|| String::from("$")).into());
         Ok(())
     }
-    fn next(&mut self, _env: &mut VdbeEnv<'_>) -> Result<()> {
+    fn next(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
         self.i_rowid += 1;
         Ok(())
     }
@@ -707,7 +734,7 @@ impl VtabCursor for JsonEachCursor {
         self.i_rowid >= self.rows.len()
     }
     /// `jsonEachColumn`.
-    fn column(&mut self, i: i32, out: &mut Mem) -> Result<()> {
+    fn column(&mut self, _ctx: &mut VtabCtx<'_, '_>, i: i32, out: &mut Mem) -> Result<()> {
         let Some(row) = self.rows.get(self.i_rowid) else {
             return Ok(());
         };
@@ -737,7 +764,7 @@ impl VtabCursor for JsonEachCursor {
         }
         Ok(())
     }
-    fn rowid(&mut self) -> Result<i64> {
+    fn rowid(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<i64> {
         Ok(self.i_rowid as i64)
     }
 }
@@ -866,7 +893,7 @@ impl VtabCursor for PragmaVtabCursor {
     /// `pragmaVtabFilter`.
     fn filter(
         &mut self,
-        env: &mut VdbeEnv<'_>,
+        ctx: &mut VtabCtx<'_, '_>,
         _idx_num: i32,
         _idx_str: Option<&str>,
         argv: &mut [Mem],
@@ -888,7 +915,7 @@ impl VtabCursor for PragmaVtabCursor {
                 Value::Text(z.as_str().into())
             }
         });
-        let Some(host) = env.func_host else {
+        let Some(host) = ctx.env.func_host else {
             return Err(Error::Error(String::from(
                 "pragma virtual table used without a connection",
             )));
@@ -905,7 +932,7 @@ impl VtabCursor for PragmaVtabCursor {
         self.i_rowid = 1;
         Ok(())
     }
-    fn next(&mut self, _env: &mut VdbeEnv<'_>) -> Result<()> {
+    fn next(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
         self.i_rowid += 1;
         Ok(())
     }
@@ -913,7 +940,7 @@ impl VtabCursor for PragmaVtabCursor {
         self.i_rowid < 1 || self.i_rowid as usize > self.rows.len()
     }
     /// `pragmaVtabColumn`.
-    fn column(&mut self, i: i32, out: &mut Mem) -> Result<()> {
+    fn column(&mut self, _ctx: &mut VtabCtx<'_, '_>, i: i32, out: &mut Mem) -> Result<()> {
         if i < self.i_hidden {
             if let Some(v) = self
                 .rows
@@ -934,7 +961,7 @@ impl VtabCursor for PragmaVtabCursor {
         }
         Ok(())
     }
-    fn rowid(&mut self) -> Result<i64> {
+    fn rowid(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<i64> {
         Ok(self.i_rowid)
     }
 }

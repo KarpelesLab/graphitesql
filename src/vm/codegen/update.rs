@@ -227,13 +227,29 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
     // `sqlite3SrcListLookup` assigns no cursor (DDL area: a nested parse
     // starts with cursors already in use).
     let n_tab0 = p.n_tab;
-    let mut src = sqlite3_src_list_single(
+    let mut src = match super::vtab::sqlite3_src_list_vtab(
         p,
         &s.table,
         s.schema.as_deref(),
         s.alias.as_deref(),
         s.index_hint.as_ref(),
-    )?;
+    )? {
+        Some(src) => {
+            if from_src.is_some() || !s.returning.is_empty() {
+                return Err(Error::Unsupported(
+                    "vm: UPDATE … FROM / RETURNING on a virtual table",
+                ));
+            }
+            src
+        }
+        None => sqlite3_src_list_single(
+            p,
+            &s.table,
+            s.schema.as_deref(),
+            s.alias.as_deref(),
+            s.index_hint.as_ref(),
+        )?,
+    };
     p.n_tab = n_tab0;
     if let Some(f) = from_src {
         // sqlite3SrcListAppendList
@@ -475,8 +491,14 @@ pub fn sqlite3_update_impl(
     p_upsert: Option<&Upsert>,
 ) -> Result<()> {
     let tab = src.a[0].p_tab.clone().expect("table");
-    // A nested parse (DDL area) writes the schema tables.
-    if p.nested == 0 {
+    let is_virtual = tab.is_virtual();
+    if is_virtual {
+        if p_upsert.is_some() {
+            return Err(Error::Unsupported("vm: UPSERT on a virtual table"));
+        }
+        super::vtab::sqlite3_vtab_is_read_only(p, &tab)?;
+    } else if p.nested == 0 {
+        // A nested parse (DDL area) writes the schema tables.
         check_update_table(&tab)?;
     }
     // `nChangeFrom`: with a FROM clause, the number of SET expressions
@@ -624,8 +646,9 @@ pub fn sqlite3_update_impl(
         }
     }
 
-    // The SET expressions are not used inside the WHERE loop.
-    src.a[0].col_used = 0;
+    // The SET expressions are not used inside the WHERE loop (a virtual
+    // table makes every column available).
+    src.a[0].col_used = if is_virtual { ALLBITS } else { 0 };
 
     // Triggers/FK area: sqlite3FkRequired.
     let has_fk = super::fkey::sqlite3_fk_required(p, &tab, Some(&a_x_ref), chng_key)?;
@@ -674,20 +697,25 @@ pub fn sqlite3_update_impl(
     // Allocate the required registers. regRowSet and aRegIdx[nAllIdx] share
     // a register until the two-pass algorithm needs its own.
     let reg_row_set = a_reg_idx[n_idx];
-    p.n_mem += 1;
-    let reg_old_rowid = p.n_mem;
-    let mut reg_new_rowid = reg_old_rowid;
+    let mut reg_old_rowid = 0;
+    let mut reg_new_rowid = 0;
     let mut reg_old = 0;
-    if chng_pk || p_trigger.is_some() || has_fk != 0 {
-        reg_old = p.n_mem + 1;
+    let mut reg_new = 0;
+    if !is_virtual {
+        p.n_mem += 1;
+        reg_old_rowid = p.n_mem;
+        reg_new_rowid = reg_old_rowid;
+        if chng_pk || p_trigger.is_some() || has_fk != 0 {
+            reg_old = p.n_mem + 1;
+            p.n_mem += n_col as i32;
+        }
+        if chng_key || p_trigger.is_some() || has_fk != 0 {
+            p.n_mem += 1;
+            reg_new_rowid = p.n_mem;
+        }
+        reg_new = p.n_mem + 1;
         p.n_mem += n_col as i32;
     }
-    if chng_key || p_trigger.is_some() || has_fk != 0 {
-        p.n_mem += 1;
-        reg_new_rowid = p.n_mem;
-    }
-    let reg_new = p.n_mem + 1;
-    p.n_mem += n_col as i32;
 
     // Resolve the WHERE clause.
     if n_change_from == 0
@@ -702,6 +730,21 @@ pub fn sqlite3_update_impl(
             nc_flags: 0,
         };
         sqlite3_resolve_expr_names(p, &mut nc, w)?;
+    }
+
+    // Virtual tables are handled separately.
+    if is_virtual {
+        let rowid = i_rowid_expr.map(|i| changes[i].1.clone());
+        return super::vtab::update_virtual_table(
+            p,
+            &src,
+            &tab,
+            &changes,
+            rowid.as_ref(),
+            &a_x_ref,
+            p_where.as_ref(),
+            on_error,
+        );
     }
 
     let label_break = p.make_label();

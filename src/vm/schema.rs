@@ -591,6 +591,12 @@ pub struct VmSchema {
     /// buckets: `sqlite3TriggerList` merges those in a hash order this port
     /// does not reproduce, so statements on such a table decline.
     pub cross_triggers: Vec<String>,
+    // -- virtual-table area (vtab.c) --
+    /// The virtual tables of the schema whose module the VM implements,
+    /// connected (`sqlite3VtabCallConnect`). Their names are also listed in
+    /// `unported`, so that only the statements that handle virtual tables
+    /// find them ([`crate::vm::codegen::vtab::sqlite3_locate_vtab`]).
+    pub vtabs: Vec<Rc<Table>>,
 }
 
 /// A view (`Table` with `eTabType == TABTYP_VIEW`, `u.view.pSelect`),
@@ -688,6 +694,13 @@ impl VmSchema {
         })
     }
 
+    /// The virtual table named `name` (virtual-table area).
+    pub fn find_vtab(&self, name: &str) -> Option<&Rc<Table>> {
+        self.vtabs
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
+    }
+
     /// `sqlite3FindTable` (main database only).
     pub fn find_table(&self, name: &str) -> Option<&Rc<Table>> {
         self.tables
@@ -710,6 +723,7 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
     let mut broken: Vec<String> = Vec::new();
     let mut views: Vec<VmView> = Vec::new();
     let mut fk_unmodelled_parents: Vec<String> = Vec::new();
+    let mut vtabs: Vec<Rc<Table>> = Vec::new();
     for obj in schema.objects() {
         match obj.obj_type {
             ObjectType::Table => {
@@ -726,7 +740,18 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
                         }
                     }
                 } else {
-                    // A virtual table: not modelled.
+                    // A virtual table: modelled (connected) when the VM
+                    // implements its module, and kept out of `tables`.
+                    if let Statement::CreateVirtualTable(cvt) = &*stmt
+                        && let Ok(Some(t)) = crate::vm::codegen::vtab::sqlite3_vtab_connect(
+                            &obj.name,
+                            &cvt.module,
+                            &cvt.args,
+                            i_db,
+                        )
+                    {
+                        vtabs.push(Rc::new(t));
+                    }
                     broken.push(obj.name.to_ascii_lowercase());
                 }
             }
@@ -804,6 +829,7 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
         fk_unmodelled_parents,
         i_db: 0,
         cross_triggers: Vec::new(),
+        vtabs,
     })
 }
 
@@ -1632,6 +1658,7 @@ impl VmSchema {
             fk_unmodelled_parents: self.fk_unmodelled_parents.clone(),
             i_db: self.i_db,
             cross_triggers: self.cross_triggers.clone(),
+            vtabs: self.vtabs.clone(),
         }
     }
 }

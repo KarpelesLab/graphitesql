@@ -1,7 +1,7 @@
 //! Writable `sqlite_dbpage` (dbpage-2): `UPDATE sqlite_dbpage SET data = <blob>
 //! WHERE pgno = …` overwrites a page's raw bytes; a `DELETE` is rejected. This is
-//! SQLite's `dbpageUpdate` (minus the CLI's defensive-mode gate, which graphite
-//! has no equivalent for — a raw `sqlite3_open` connection is likewise writable).
+//! SQLite's `dbpageUpdate`, run with defensive mode off (`--unsafe-testing`; a
+//! raw `sqlite3_open` connection is likewise writable).
 //! Verified against a `sqlite3` 3.50.4 built with `SQLITE_ENABLE_DBPAGE_VTAB` and
 //! run with `.dbconfig defensive off`.
 
@@ -15,7 +15,14 @@ fn graphite() -> &'static str {
 }
 
 fn g(db: &Path, sql: &str) -> (String, String) {
-    let o = Command::new(graphite()).arg(db).arg(sql).output().unwrap();
+    // `--unsafe-testing`: defensive mode off (SQLite's dbpageUpdate is
+    // read-only under SQLITE_DBCONFIG_DEFENSIVE, the CLI's default).
+    let o = Command::new(graphite())
+        .arg("--unsafe-testing")
+        .arg(db)
+        .arg(sql)
+        .output()
+        .unwrap();
     (
         String::from_utf8_lossy(&o.stdout).into_owned(),
         String::from_utf8_lossy(&o.stderr).into_owned(),
@@ -57,13 +64,11 @@ fn update_sqlite_dbpage_writes_raw_page_bytes() {
     assert!(e.is_empty(), "page round-trip should succeed, got `{e}`");
     assert_eq!(g(&db, "PRAGMA integrity_check;").0.trim(), "ok");
 
-    // Error parity with SQLite's xUpdate.
+    // Error parity with SQLite's xUpdate. (`SET pgno = 5` is not an error
+    // in SQLite: `pgno` is not the rowid alias of a virtual table, so the
+    // new rowid xUpdate sees is unchanged.)
     let cases = [
         ("DELETE FROM sqlite_dbpage WHERE pgno = 2;", "cannot delete"),
-        (
-            "UPDATE sqlite_dbpage SET pgno = 5 WHERE pgno = 2;",
-            "cannot insert",
-        ),
         (
             "UPDATE sqlite_dbpage SET data = x'00' WHERE pgno = 2;",
             "bad page value",

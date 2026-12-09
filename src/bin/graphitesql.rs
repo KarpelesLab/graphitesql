@@ -941,7 +941,13 @@ fn main() {
                 i += 1;
                 shell.nonce = Some(opt_value(i));
             }
-            "-unsafe-testing" | "-unsafe" => shell.testing_mode = true,
+            "-unsafe-testing" | "-unsafe" => {
+                shell.testing_mode = true;
+                // The database may be opened before the second pass.
+                if o == "-unsafe-testing" {
+                    UNSAFE_TESTING.with(|u| u.set(true));
+                }
+            }
             "-safe" => {
                 no_init = true;
                 SAFE_MODE.with(|s| s.set(true));

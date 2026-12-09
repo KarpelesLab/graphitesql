@@ -232,11 +232,16 @@ fn sqlite3_alter_rename_table(p: &mut Parse, a: &ast::Alter, z_name: &str) -> Re
     if t.view {
         return fail(p, format!("view {} may not be altered", t.obj.name));
     }
-    // sqlite3ViewGetColumnNames connects the virtual table and OP_VRename
-    // runs its xRename: the VM has no virtual-table opcodes.
-    if t.virt {
-        return Err(Error::Unsupported("vm: RENAME of a virtual table"));
-    }
+    // sqlite3ViewGetColumnNames connects the virtual table (a module the
+    // VM implements); OP_VRename runs its xRename.
+    let p_vtab = if t.virt {
+        match p.db_schema(i_db).find_vtab(&t.obj.name) {
+            Some(tab) => tab.vtab.clone().filter(|v| v.module.has_rename()),
+            None => return Err(Error::Unsupported("vm: RENAME of a virtual table")),
+        }
+    } else {
+        None
+    };
     p.may_abort();
     let z_tab = t.obj.name.clone();
     let n_tab = z_tab.chars().count();
@@ -285,6 +290,11 @@ fn sqlite3_alter_rename_table(p: &mut Parse, a: &ast::Alter, z_name: &str) -> Re
              WHERE type IN ('view', 'trigger')"
         ),
     )?;
+    if let Some(vt) = p_vtab {
+        let i = p.alloc_mem();
+        p.v.load_string(i, z_name);
+        p.v.add_op4(OP_VRename, i, 0, 0, crate::vm::vdbe::P4::Vtab(vt));
+    }
     rename_reload_schema(p, i_db, INITFLAG_ALTER_RENAME);
     rename_test_schema(p, z_db, false, "after rename", 0)
 }

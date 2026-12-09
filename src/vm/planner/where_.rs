@@ -1699,6 +1699,16 @@ pub fn where_loop_add_all(
         b.loops
     };
     w.p_loops = loops;
+    // vtabBestIndex: sqlite3VtabUsesAllSchemas for a module reading every
+    // schema (`sqlite_dbpage`).
+    if w.p_tab_list.a[..w.levels.len()].iter().any(|it| {
+        it.p_tab
+            .as_ref()
+            .and_then(|t| t.vtab.as_ref())
+            .is_some_and(|v| v.b_all_schemas)
+    }) {
+        crate::vm::codegen::vtab::sqlite3_vtab_uses_all_schemas(p);
+    }
     Ok(())
 }
 

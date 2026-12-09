@@ -714,6 +714,9 @@ impl<'v> VdbeExec<'v> {
                     if op.p1 != 0 {
                         return Err(self.halt_error(op));
                     }
+                    if self.vtab_began() {
+                        self.vtab_sync(env)?;
+                    }
                     self.halted = true;
                     self.rc = 0;
                     self.error_action = op.p2 as u8;
@@ -1409,7 +1412,7 @@ impl<'v> VdbeExec<'v> {
                     c.bt.payload_into(pg, &mut out.z)?;
                     out.flags = MEM_BLOB;
                 }
-                OP_Rowid if self.is_vtab_cursor(op.p1) => self.op_rowid_vtab(op)?,
+                OP_Rowid if self.is_vtab_cursor(op.p1) => self.op_rowid_vtab(op, env)?,
                 OP_Rowid => {
                     let c = cur!(self.cursors, op.p1);
                     let v = if c.null_row {
@@ -1805,7 +1808,13 @@ impl<'v> VdbeExec<'v> {
                         self.pc = op.p2;
                     }
                 }
-                OP_VColumn => self.op_vcolumn(op)?,
+                OP_VColumn => self.op_vcolumn(op, env)?,
+                OP_VBegin => self.op_vbegin(op, env)?,
+                OP_VCreate => self.op_vcreate(op, env)?,
+                OP_VDestroy => self.op_vdestroy(op, env)?,
+                OP_VUpdate => self.op_vupdate(op, env)?,
+                OP_VRename => self.op_vrename(op, env)?,
+                OP_VCheck => self.op_vcheck(op, env)?,
                 OP_VNext => {
                     if self.op_vnext(op, env)? {
                         self.pc = op.p2;

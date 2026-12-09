@@ -120,11 +120,11 @@ fn coordinates_round_to_f32_like_sqlite() {
         .unwrap();
     c.execute("INSERT INTO r VALUES (10, 0.1, 0.3)").unwrap();
     // min `0.1` rounds DOWN to the f32 below it, max `0.3` rounds UP — the exact
-    // values sqlite3 3.50.4 stores and returns.
+    // values sqlite3 3.55.0 stores and returns.
     assert_eq!(
         rows(&c, "SELECT lo, hi FROM r"),
         [vec![
-            Value::Real(0.09999998658895493),
+            Value::Real(0.099_999_994_039_535_52),
             Value::Real(0.30000001192092896),
         ]]
     );
