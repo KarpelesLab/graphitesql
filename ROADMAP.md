@@ -50,10 +50,10 @@ State as of 2026-12-09: SELECT (joins, subqueries/views/CTEs, aggregates, window
 functions, compounds), INSERT/UPDATE/DELETE (UPSERT, RETURNING, triggers, FKs,
 `UPDATE … FROM`), all DDL incl. ALTER and ANALYZE, pragma.c, transactions,
 attached/TEMP databases, shared-cache locks, sessions and the built-in
-table-valued functions run on the VM. The full test suite passes with the VM on.
+table-valued functions run on the VM. **The VM is the default engine**
+(`GRAPHITESQL_VM=0` / `set_use_vm(false)` opt out; CI keeps a legacy job until
+deletion).
 
-- **VM-default** *(S)* — run on the VM unless disabled (`GRAPHITESQL_VM=0`);
-  CI keeps a legacy job until deletion. *(in progress)*
 - **VM-vtab** *(M)* — FTS5 and geopoly as VM modules *(in progress)*; R-Tree
   `sqlite_stat1`-aware costs and geometry-callback MATCH; R-Tree shadow writes
   counted in `total_changes()`. (CREATE/DROP VIRTUAL TABLE, vtab DML, R-Tree,
