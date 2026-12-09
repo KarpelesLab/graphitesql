@@ -19,3 +19,4 @@ Cargo.lock
 :memory:-wal
 file:*
 /pkg/
+*.db-journal
