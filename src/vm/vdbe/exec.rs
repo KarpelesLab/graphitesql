@@ -937,7 +937,7 @@ impl<'v> VdbeExec<'v> {
                 OP_Cast => {
                     let m = &mut self.a_mem[op.p1 as usize];
                     m.expand_blob();
-                    m.cast(op.p2 as u8);
+                    m.cast_enc(op.p2 as u8, self.p.enc);
                 }
                 OP_Eq | OP_Ne | OP_Lt | OP_Le | OP_Gt | OP_Ge => {
                     if self.compare_op(op) {
@@ -969,7 +969,7 @@ impl<'v> VdbeExec<'v> {
                         let coll = ki.a_coll.get(i).and_then(|c| c.as_ref());
                         let flags = ki.a_sort_flags.get(i).copied().unwrap_or(0);
                         let (m1, m2) = (&self.a_mem[p1 + idx], &self.a_mem[p2 + idx]);
-                        let mut c = sqlite3_mem_compare(m1, m2, coll);
+                        let mut c = sqlite3_mem_compare_enc(m1, m2, coll, ki.enc);
                         self.i_compare = c;
                         if c != 0 {
                             if flags & KEYINFO_ORDER_BIGNULL != 0
@@ -1140,12 +1140,22 @@ impl<'v> VdbeExec<'v> {
                             }
                         }
                     }
-                    make_record(
-                        &mut self.a_mem[p1..p1 + n],
-                        self.min_write_file_format,
-                        &mut self.st_buf,
-                        &mut self.rec_buf,
-                    );
+                    if self.p.enc > SQLITE_UTF8 {
+                        make_record_enc(
+                            &mut self.a_mem[p1..p1 + n],
+                            self.p.enc,
+                            self.min_write_file_format,
+                            &mut self.st_buf,
+                            &mut self.rec_buf,
+                        );
+                    } else {
+                        make_record(
+                            &mut self.a_mem[p1..p1 + n],
+                            self.min_write_file_format,
+                            &mut self.st_buf,
+                            &mut self.rec_buf,
+                        );
+                    }
                     let out = &mut self.a_mem[op.p3 as usize];
                     core::mem::swap(&mut out.z, &mut self.rec_buf);
                     out.flags = MEM_BLOB;
@@ -1232,9 +1242,6 @@ impl<'v> VdbeExec<'v> {
                         return Err(Error::Unsupported("vm: attached/temp databases"));
                     }
                     let h = main_pg(env.db(op.p3)).header();
-                    if h.text_encoding != TextEncoding::Utf8 {
-                        return Err(Error::Unsupported("vm: UTF-16 database"));
-                    }
                     if op.opcode == OP_OpenWrite {
                         let ff = h.schema_format.min(255) as u8;
                         if ff < self.min_write_file_format {
@@ -1806,7 +1813,13 @@ impl<'v> VdbeExec<'v> {
                 }
                 // The statistics are reloaded by the caller after ANALYZE.
                 OP_LoadAnalysis => {}
-                OP_Function | OP_PureFunc => self.op_function(op, env)?,
+                OP_Function | OP_PureFunc => {
+                    self.op_function(op, env)?;
+                    if self.p.enc > SQLITE_UTF8 {
+                        // sqlite3VdbeChangeEncoding(pOut, encoding).
+                        self.a_mem[op.p3 as usize].text_round_trip(self.p.enc);
+                    }
+                }
                 OP_AggStep | OP_AggStep1 | OP_AggInverse => self.op_agg_step(op, env)?,
                 OP_AggValue | OP_AggFinal => self.op_agg_final(op, env)?,
                 OP_OpenDup => self.op_open_dup(op)?,
@@ -2085,7 +2098,7 @@ impl<'v> VdbeExec<'v> {
                 P4::CollSeq(c) => Some(c),
                 _ => None,
             };
-            res = sqlite3_mem_compare(&self.a_mem[p3], &self.a_mem[p1], coll);
+            res = sqlite3_mem_compare_enc(&self.a_mem[p3], &self.a_mem[p1], coll, self.p.enc);
         }
         let jump = if res < 0 {
             lt
@@ -2107,6 +2120,7 @@ impl<'v> VdbeExec<'v> {
         let mut p2 = op.p2 as usize;
         let p3 = op.p3 as usize;
         let cache_ctr = self.cache_ctr;
+        let enc = self.p.enc;
         loop {
             let a_mem = &mut self.a_mem;
             let c = self
@@ -2239,6 +2253,9 @@ impl<'v> VdbeExec<'v> {
                 dest.z.clear();
             } else {
                 serial_get(&row[off..], t, dest);
+                if enc > SQLITE_UTF8 {
+                    dest.text_from_enc(enc);
+                }
             }
             return Ok(());
         }

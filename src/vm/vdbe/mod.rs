@@ -128,6 +128,11 @@ pub struct Vdbe {
     pub vtab_destroy: Vec<Rc<crate::vm::codegen::vtab::VTable>>,
     /// `db->flags` when the program was prepared (for the modules).
     pub vtab_db_flags: u32,
+    // -- text encoding (field appended at the end) --
+    /// `ENC(db)` when the program was prepared: `SQLITE_UTF8` (or 0), or
+    /// `SQLITE_UTF16LE` / `SQLITE_UTF16BE`, the encoding of the text in the
+    /// records the program reads and writes.
+    pub enc: u8,
 }
 
 /// A trigger sub-program (`struct SubProgram`, vdbeInt.h), run by

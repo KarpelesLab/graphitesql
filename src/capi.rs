@@ -320,10 +320,19 @@ fn is_row_producer(sql: &str) -> bool {
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .flat_map(|c| c.to_uppercase())
         .collect();
-    matches!(
-        kw.as_str(),
-        "SELECT" | "WITH" | "VALUES" | "PRAGMA" | "EXPLAIN"
-    )
+    match kw.as_str() {
+        "SELECT" | "VALUES" | "PRAGMA" | "EXPLAIN" => true,
+        // `WITH` prefixes a SELECT or an INSERT/UPDATE/DELETE: classify by
+        // the parsed statement. One that does not parse goes down the read
+        // path, which reports the same parse error.
+        "WITH" => !matches!(
+            crate::sql::parser::parse_one(sql),
+            Ok(crate::sql::ast::Statement::Insert(_)
+                | crate::sql::ast::Statement::Update(_)
+                | crate::sql::ast::Statement::Delete(_))
+        ),
+        _ => false,
+    }
 }
 
 /// True if `sql` is an `INSERT/UPDATE/DELETE` with a non-empty `RETURNING` clause.

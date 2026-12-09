@@ -448,7 +448,7 @@ impl Shell {
             Err(msg) => {
                 eprintln!("Error: unable to open database \"{name}\": {msg}");
                 if !keepalive {
-                    std::process::exit(1);
+                    crate::cli_exit(1);
                 }
                 eprintln!("Notice: using substitute in-memory database instead of \"{name}\"");
                 Connection::open_memory().expect("in-memory database")

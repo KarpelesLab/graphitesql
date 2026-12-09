@@ -536,6 +536,8 @@ impl Connection {
 
     /// planner package: `schema` with the statistics loaded into it.
     fn vm_with_stats(&self, schema: Rc<vm::schema::VmSchema>) -> Rc<vm::schema::VmSchema> {
+        // ... at the main schema's generation (`iGeneration`).
+        let schema = self.vm_stamp_generation(schema, "main");
         if !schema.has_stat {
             return schema;
         }

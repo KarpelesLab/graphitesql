@@ -31,6 +31,8 @@ const RTREE_MAX_AUX_COLUMN: usize = 100;
 const RTREE_MAXCELLS: usize = 51;
 const RTREE_MAX_DEPTH: i32 = 40;
 const RTREE_DEFAULT_ROWEST: i64 = 1_048_576;
+/// `RTREE_MIN_ROWEST`.
+const RTREE_MIN_ROWEST: i64 = 100;
 
 const RTREE_EQ: u8 = 0x41;
 const RTREE_LE: u8 = 0x42;
@@ -89,6 +91,10 @@ pub(crate) struct Rtree {
     /// `nRowEst`.
     n_row_est: i64,
     cache: Rc<StdCell<Option<Shadow>>>,
+    /// Rows the shadow-table statements of the last `xCreate` / `xUpdate`
+    /// changed: `rtree.c` runs them as statements, which count in
+    /// `sqlite3_total_changes()`.
+    shadow_changes: StdCell<i64>,
 }
 
 /// The module definitions.
@@ -180,6 +186,7 @@ pub(crate) fn rtree_connect(a: &VtabArgs<'_>) -> Result<VtabConnect> {
             info: Rc::new(info),
             n_row_est: RTREE_DEFAULT_ROWEST,
             cache: Rc::new(StdCell::new(None)),
+            shadow_changes: StdCell::new(0),
         }),
     ))
 }
@@ -504,6 +511,8 @@ struct Tree<'a> {
     i_depth: i32,
     /// The rowid of the last shadow-table INSERT (`db->lastRowid`).
     last_rowid: Option<i64>,
+    /// Rows changed by the shadow-table statements (`nTotalChange`).
+    n_changes: i64,
 }
 
 impl Tree<'_> {
@@ -556,7 +565,16 @@ impl Tree<'_> {
         };
         sh::write_row(self.wp, root, key, cols)?;
         self.last_rowid = Some(key);
+        self.n_changes += 1;
         Ok(key)
+    }
+    /// A `DELETE … WHERE rowid = ?` of a shadow table (one change when the
+    /// row existed).
+    fn delete(&mut self, root: u32, rowid: i64) -> Result<()> {
+        if crate::btree::delete_table(self.wp, root, rowid)? {
+            self.n_changes += 1;
+        }
+        Ok(())
     }
     /// `rowidWrite` (`pWriteRowid`, the upsert form with auxiliary
     /// columns). `None` binds NULL.
@@ -572,6 +590,7 @@ impl Tree<'_> {
             cols.resize(2 + self.info.n_aux, Value::Null);
             cols[1] = nodeno;
             sh::write_row(self.wp, self.sh.rowid, r, &cols)?;
+            self.n_changes += 1;
             return Ok(r);
         }
         let mut cols = vec![Value::Null; 2 + self.info.n_aux];
@@ -1122,8 +1141,8 @@ impl Tree<'_> {
         rc?;
         rc2?;
         let i_node = self.n(node).i_node;
-        sh::delete_row(self.wp, self.sh.node, i_node)?;
-        sh::delete_row(self.wp, self.sh.parent, i_node)?;
+        self.delete(self.sh.node, i_node)?;
+        self.delete(self.sh.parent, i_node)?;
         self.node_hash_delete(node);
         let n = self.nm(node);
         n.i_node = i64::from(i_height);
@@ -1212,7 +1231,7 @@ impl Tree<'_> {
             rc?;
             rc2?;
         }
-        sh::delete_row(self.wp, self.sh.rowid, i_delete)?;
+        self.delete(self.sh.rowid, i_delete)?;
         if self.i_depth > 0 && self.ncell(root) == 1 {
             let i_child = self.get_rowid(root, 0);
             let child = self.node_acquire(i_child, Some(root))?;
@@ -1332,6 +1351,7 @@ impl Rtree {
                             .map_or(Value::Null, Mem::to_value);
                     }
                     sh::write_row(t.wp, t.sh.rowid, cell.i_rowid, &cols)?;
+                    t.n_changes += 1;
                 }
             }
         }
@@ -1434,6 +1454,7 @@ impl VtabModule for Rtree {
             &alloc::format!("CREATE TABLE \"{w}_parent\"(nodeno INTEGER PRIMARY KEY,parentnode)"),
         )?;
         sh::write_row(wp, node, 1, &[Value::Null, Value::Blob(vec![0; node_size])])?;
+        self.shadow_changes.set(1);
         ctx.env.last_insert_rowid.set(1);
         Ok(())
     }
@@ -1467,14 +1488,42 @@ impl VtabModule for Rtree {
             deleted: Vec::new(),
             i_depth: -1,
             last_rowid: None,
+            n_changes: 0,
         };
         let r = self.update_tree(&mut t, on_conflict, argv);
         let last = t.last_rowid;
+        self.shadow_changes.set(t.n_changes);
         drop(t);
         if let Some(l) = last {
             ctx.env.last_insert_rowid.set(l);
         }
         r
+    }
+
+    fn take_shadow_changes(&self) -> i64 {
+        self.shadow_changes.replace(0)
+    }
+
+    /// `rtreeQueryStat1`: with a `sqlite_stat1` table, the row estimate is
+    /// the leading integer of the `stat` of the first row for
+    /// `<name>_rowid` (`sqlite3_column_int64`), at least
+    /// `RTREE_MIN_ROWEST`, and `RTREE_MIN_ROWEST` without such a row.
+    fn with_stat1(&self, rows: &[crate::vm::schema::Stat1Row]) -> Option<Box<dyn VtabModule>> {
+        let z_rowid = alloc::format!("{}_rowid", self.info.z_name);
+        let n_row = rows
+            .iter()
+            .find(|(tbl, _, _)| tbl.as_deref() == Some(z_rowid.as_str()))
+            .map_or(RTREE_MIN_ROWEST, |(_, _, stat)| {
+                let z = stat.as_deref().unwrap_or("").trim_start();
+                let lead: &str = &z[..z.bytes().take_while(u8::is_ascii_digit).count()];
+                lead.parse::<i64>().unwrap_or(0)
+            });
+        Some(Box::new(Rtree {
+            info: self.info.clone(),
+            n_row_est: n_row.max(RTREE_MIN_ROWEST),
+            cache: self.cache.clone(),
+            shadow_changes: StdCell::new(0),
+        }))
     }
 
     fn has_rename(&self) -> bool {

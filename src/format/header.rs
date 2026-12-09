@@ -41,7 +41,7 @@ pub const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// Text encoding of string values in the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextEncoding {
-    /// UTF-8 (encoding code 1). The only encoding graphitesql writes.
+    /// UTF-8 (encoding code 1).
     Utf8,
     /// UTF-16 little-endian (code 2).
     Utf16Le,
@@ -59,6 +59,36 @@ impl TextEncoding {
             0 | 1 => Ok(TextEncoding::Utf8),
             2 => Ok(TextEncoding::Utf16Le),
             _ => Ok(TextEncoding::Utf16Be),
+        }
+    }
+
+    /// The encoding a `PRAGMA encoding = 'name'` names (pragma.c
+    /// `encnames[]`, case-insensitive; `UTF-16` / `UTF16` are the native
+    /// byte order, little-endian on every supported target), or `None` for
+    /// an unknown name (`unsupported encoding: …`).
+    pub fn from_pragma_name(name: &str) -> Option<TextEncoding> {
+        const NAMES: [(&str, TextEncoding); 8] = [
+            ("UTF8", TextEncoding::Utf8),
+            ("UTF-8", TextEncoding::Utf8),
+            ("UTF-16le", TextEncoding::Utf16Le),
+            ("UTF-16be", TextEncoding::Utf16Be),
+            ("UTF16le", TextEncoding::Utf16Le),
+            ("UTF16be", TextEncoding::Utf16Be),
+            ("UTF-16", TextEncoding::Utf16Le),
+            ("UTF16", TextEncoding::Utf16Le),
+        ];
+        NAMES
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|&(_, e)| e)
+    }
+
+    /// The name `PRAGMA encoding` reports.
+    pub fn pragma_name(self) -> &'static str {
+        match self {
+            TextEncoding::Utf8 => "UTF-8",
+            TextEncoding::Utf16Le => "UTF-16le",
+            TextEncoding::Utf16Be => "UTF-16be",
         }
     }
 

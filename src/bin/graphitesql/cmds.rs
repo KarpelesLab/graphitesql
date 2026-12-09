@@ -243,7 +243,7 @@ impl Shell {
                     1
                 } else if self.nonce.as_deref() != Some(args[1].as_str()) {
                     eprintln!("line {}: incorrect nonce: \"{}\"", self.lineno, args[1]);
-                    std::process::exit(1);
+                    crate::cli_exit(1);
                 } else {
                     self.safe_mode = false;
                     return Some(-1);
@@ -1182,14 +1182,14 @@ ORDER BY (CASE WHEN {g} THEN f.[table] ELSE s.name END)",
                 let r = self.process_input(conn, Box::new(BufReader::new(f)), &path, false);
                 self.lineno = saved;
                 if r != 0 && self.bail {
-                    std::process::exit(1);
+                    crate::cli_exit(1);
                 }
             }
             Err(_) => {
                 if override_file.is_some() {
                     eprintln!("cannot open: \"{path}\"");
                     if self.bail {
-                        std::process::exit(1);
+                        crate::cli_exit(1);
                     }
                 }
             }

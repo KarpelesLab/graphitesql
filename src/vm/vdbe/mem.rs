@@ -5,8 +5,12 @@
 //! that is reused across assignments (SQLite's `zMalloc`), so assigning a
 //! string to a register that already holds one does not allocate.
 //!
-//! Text is always UTF-8 here (`enc == SQLITE_UTF8`); the UTF-16 paths of
-//! vdbemem.c are not ported (the interpreter refuses UTF-16 databases).
+//! Text in a register is always UTF-8. In a UTF-16 database
+//! (`ENC(db) != SQLITE_UTF8`) the text of a record is in the database's
+//! encoding: `OP_Column` / `sqlite3VdbeRecordUnpack` translate it to UTF-8
+//! and `OP_MakeRecord` back ([`sqlite3_vdbe_mem_translate`], utf.c), and a
+//! BINARY comparison whose collating sequence or key is in UTF-16 compares
+//! the UTF-16 bytes ([`coll_compare`]), so the order is SQLite's.
 
 use crate::value::{Collation, Text, Value};
 use crate::vm::schema::{
@@ -411,6 +415,29 @@ impl Mem {
         }
     }
 
+    /// [`cast`](Self::cast) in a database of text encoding `enc`: a blob
+    /// holds the bytes of text in that encoding, so CAST of text to BLOB
+    /// yields the UTF-16 bytes and a blob read as text or a number is
+    /// translated from it (`sqlite3VdbeMemCast` with `pMem->enc`).
+    pub fn cast_enc(&mut self, aff: u8, enc: u8) {
+        if enc <= SQLITE_UTF8 || self.flags & MEM_NULL != 0 {
+            return self.cast(aff);
+        }
+        let was_blob = self.flags & MEM_BLOB != 0;
+        if was_blob && aff != SQLITE_AFF_BLOB {
+            self.expand_blob();
+            let mut out = Vec::with_capacity(self.z.len());
+            sqlite3_vdbe_mem_translate(&self.z, enc, SQLITE_UTF8, &mut out);
+            self.z = out;
+        }
+        self.cast(aff);
+        if !was_blob && aff == SQLITE_AFF_BLOB && self.flags & MEM_BLOB != 0 {
+            let mut out = Vec::with_capacity(self.z.len() * 2);
+            sqlite3_vdbe_mem_translate(&self.z, SQLITE_UTF8, enc, &mut out);
+            self.z = out;
+        }
+    }
+
     /// `numericType` (vdbe.c): `MEM_Int` / `MEM_Real` / `MEM_Null` of the
     /// value, computing (but not storing in `flags`) a string's number.
     pub fn numeric_type(&mut self) -> u16 {
@@ -623,10 +650,171 @@ pub fn sqlite3_int_float_compare(i: i64, r: f64) -> i32 {
     }
 }
 
+/// `SQLITE_UTF8`.
+pub const SQLITE_UTF8: u8 = 1;
+/// `SQLITE_UTF16LE`.
+pub const SQLITE_UTF16LE: u8 = 2;
+/// `SQLITE_UTF16BE`.
+pub const SQLITE_UTF16BE: u8 = 3;
+
+/// `sqlite3Utf8Trans1`: the payload bits of a UTF-8 lead byte `0xc0..`.
+const UTF8_TRANS1: [u8; 64] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x00, 0x01, 0x02, 0x03, 0x00, 0x01, 0x00, 0x00,
+];
+
+/// `sqlite3VdbeMemTranslate` of a byte string: append `z`, text in
+/// encoding `from`, to `out` in encoding `to` (`SQLITE_UTF8`,
+/// `SQLITE_UTF16LE` or `SQLITE_UTF16BE`; 0 counts as UTF-8). The C code's
+/// lenient decoding is kept: invalid UTF-8 reads as U+FFFD or the raw
+/// byte value, an unpaired surrogate passes through, and a trailing odd
+/// byte of UTF-16 is dropped.
+pub fn sqlite3_vdbe_mem_translate(z: &[u8], from: u8, to: u8, out: &mut Vec<u8>) {
+    let from = from.max(SQLITE_UTF8);
+    let to = to.max(SQLITE_UTF8);
+    if from == to {
+        out.extend_from_slice(z);
+        return;
+    }
+    if from != SQLITE_UTF8 && to != SQLITE_UTF8 {
+        // UTF-16 little <-> big endian: swap the bytes of each unit.
+        for c in z.as_chunks::<2>().0 {
+            out.push(c[1]);
+            out.push(c[0]);
+        }
+        return;
+    }
+    if from == SQLITE_UTF8 {
+        out.reserve(z.len() * 2);
+        let mut i = 0;
+        while i < z.len() {
+            // READ_UTF8
+            let mut c = z[i] as u32;
+            i += 1;
+            if c >= 0xc0 {
+                c = UTF8_TRANS1[(c - 0xc0) as usize] as u32;
+                while i < z.len() && z[i] & 0xc0 == 0x80 {
+                    c = (c << 6).wrapping_add(0x3f & z[i] as u32);
+                    i += 1;
+                }
+                if c < 0x80 || c & 0xFFFF_F800 == 0xD800 {
+                    c = 0xFFFD;
+                }
+            }
+            // WRITE_UTF16LE / WRITE_UTF16BE, as little-endian unit pairs.
+            let (units, n) = if c <= 0xFFFF {
+                ([(c & 0xff) as u8, ((c >> 8) & 0xff) as u8, 0, 0], 2)
+            } else {
+                let d = c.wrapping_sub(0x10000);
+                (
+                    [
+                        (((c >> 10) & 0x3f) + ((d >> 10) & 0xc0)) as u8,
+                        (0xd8 + ((d >> 18) & 0x03)) as u8,
+                        (c & 0xff) as u8,
+                        (0xdc + ((c >> 8) & 0x03)) as u8,
+                    ],
+                    4,
+                )
+            };
+            for k in (0..n).step_by(2) {
+                if to == SQLITE_UTF16LE {
+                    out.push(units[k]);
+                    out.push(units[k + 1]);
+                } else {
+                    out.push(units[k + 1]);
+                    out.push(units[k]);
+                }
+            }
+        }
+        return;
+    }
+    // UTF-16 -> UTF-8.
+    let unit = |c: &[u8]| -> u32 {
+        if from == SQLITE_UTF16LE {
+            c[0] as u32 | (c[1] as u32) << 8
+        } else {
+            (c[0] as u32) << 8 | c[1] as u32
+        }
+    };
+    let z = &z[..z.len() & !1];
+    out.reserve(z.len() * 2);
+    let mut i = 0;
+    while i < z.len() {
+        let mut c = unit(&z[i..]);
+        i += 2;
+        if (0xd800..0xe000).contains(&c) && i < z.len() {
+            let c2 = unit(&z[i..]);
+            i += 2;
+            c = (c2 & 0x03FF) + ((c & 0x003F) << 10) + (((c & 0x03C0) + 0x0040) << 10);
+        }
+        // WRITE_UTF8
+        if c < 0x80 {
+            out.push(c as u8);
+        } else if c < 0x800 {
+            out.push(0xC0 + ((c >> 6) & 0x1F) as u8);
+            out.push(0x80 + (c & 0x3F) as u8);
+        } else if c < 0x10000 {
+            out.push(0xE0 + ((c >> 12) & 0x0F) as u8);
+            out.push(0x80 + ((c >> 6) & 0x3F) as u8);
+            out.push(0x80 + (c & 0x3F) as u8);
+        } else {
+            out.push(0xF0 + ((c >> 18) & 0x07) as u8);
+            out.push(0x80 + ((c >> 12) & 0x3F) as u8);
+            out.push(0x80 + ((c >> 6) & 0x3F) as u8);
+            out.push(0x80 + (c & 0x3F) as u8);
+        }
+    }
+}
+
+impl Mem {
+    /// The text of a register read from a record in encoding `enc`
+    /// (`OP_Column` in a UTF-16 database): translated in place to UTF-8.
+    pub fn text_from_enc(&mut self, enc: u8) {
+        if enc > SQLITE_UTF8 && self.flags & MEM_STR != 0 {
+            let mut out = Vec::with_capacity(self.z.len());
+            sqlite3_vdbe_mem_translate(&self.z, enc, SQLITE_UTF8, &mut out);
+            self.z = out;
+        }
+    }
+}
+
+impl Mem {
+    /// A function's text result in a UTF-16 database
+    /// (`sqlite3VdbeChangeEncoding(pOut, ENC(db))`): what the register
+    /// would read back after the translation to `enc` (invalid UTF-8, e.g.
+    /// encoded surrogates, becomes U+FFFD).
+    pub fn text_round_trip(&mut self, enc: u8) {
+        if enc > SQLITE_UTF8 && self.flags & MEM_STR != 0 && core::str::from_utf8(&self.z).is_err()
+        {
+            let mut z16 = Vec::with_capacity(self.z.len() * 2);
+            sqlite3_vdbe_mem_translate(&self.z, SQLITE_UTF8, enc, &mut z16);
+            self.z.clear();
+            sqlite3_vdbe_mem_translate(&z16, enc, SQLITE_UTF8, &mut self.z);
+        }
+    }
+}
+
+/// BINARY order of two UTF-8 strings in encoding `enc`: `memcmp` of their
+/// translations (UTF-16 orders differently from UTF-8 above U+007F).
+pub fn binary_cmp_enc(a: &[u8], b: &[u8], enc: u8) -> Ordering {
+    if enc <= SQLITE_UTF8 {
+        return bytes_cmp(a, b);
+    }
+    let mut x = Vec::with_capacity(a.len() * 2);
+    let mut y = Vec::with_capacity(b.len() * 2);
+    sqlite3_vdbe_mem_translate(a, SQLITE_UTF8, enc, &mut x);
+    sqlite3_vdbe_mem_translate(b, SQLITE_UTF8, enc, &mut y);
+    bytes_cmp(&x, &y)
+}
+
 /// Compare two UTF-8 strings under a collating sequence
-/// (`vdbeCompareMemString` → `CollSeq.xCmp`).
+/// (`vdbeCompareMemString` → `CollSeq.xCmp`). A BINARY sequence of a
+/// UTF-16 database (`pColl->enc`) compares the strings in UTF-16.
 pub fn coll_compare(coll: &CollSeq, a: &[u8], b: &[u8]) -> i32 {
     let o = match coll.coll {
+        Collation::Binary if coll.enc > SQLITE_UTF8 => binary_cmp_enc(a, b, coll.enc),
         Collation::Binary => bytes_cmp(a, b),
         Collation::NoCase => a
             .iter()
@@ -704,6 +892,21 @@ pub fn bytes_cmp(a: &[u8], b: &[u8]) -> Ordering {
         Ordering::Equal => a.len().cmp(&b.len()),
         o => o,
     }
+}
+
+/// [`sqlite3_mem_compare`] of two fields of a key whose `KeyInfo.enc` is
+/// `enc`: a field with no collating sequence (BINARY) compares two
+/// strings in that encoding.
+#[inline]
+pub fn sqlite3_mem_compare_enc(m1: &Mem, m2: &Mem, coll: Option<&CollSeq>, enc: u8) -> i32 {
+    if enc > SQLITE_UTF8
+        && coll.is_none()
+        && m1.flags & m2.flags & MEM_STR != 0
+        && (m1.flags | m2.flags) & (MEM_NULL | MEM_INT | MEM_REAL | MEM_INTREAL) == 0
+    {
+        return ord_i32(binary_cmp_enc(&m1.z, &m2.z, enc));
+    }
+    sqlite3_mem_compare(m1, m2, coll)
 }
 
 /// `sqlite3MemCompare`.

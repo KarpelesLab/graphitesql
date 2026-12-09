@@ -318,6 +318,20 @@ pub trait VtabModule: core::fmt::Debug {
     fn find_function(&self, _n_arg: i32, _z_name: &str) -> Option<VtabFunction> {
         None
     }
+    // -- statistics and change counting (appended) --
+    /// The rows the module's own statements on its shadow tables changed
+    /// during the last `xCreate` / `xUpdate`, which SQLite counts in
+    /// `sqlite3_total_changes()` (they run as statements); reset by the
+    /// call.
+    fn take_shadow_changes(&self) -> i64 {
+        0
+    }
+    /// The instance as connected when `sqlite_stat1` holds `rows`, for a
+    /// module whose constructor reads it (rtree's `rtreeQueryStat1`);
+    /// `None` when the statistics do not change it.
+    fn with_stat1(&self, _rows: &[crate::vm::schema::Stat1Row]) -> Option<Box<dyn VtabModule>> {
+        None
+    }
 }
 
 /// An open cursor (`sqlite3_vtab_cursor`).

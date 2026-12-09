@@ -74,6 +74,39 @@ impl VdbeExec<'_> {
         };
         let argc = *argc as usize;
         let p2 = op.p2 as usize;
+        // In a UTF-16 database a text value's bytes (`sqlite3_value_blob` /
+        // `sqlite3_value_bytes`) are its UTF-16 bytes: hexFunc and
+        // octet_length see those, not the register's UTF-8.
+        if self.p.enc > super::mem::SQLITE_UTF8
+            && argc == 1
+            && (def.name == "hex" || def.name == "octet_length")
+        {
+            let m = &self.a_mem[p2];
+            if m.flags & MEM_STR != 0
+                && m.flags & (MEM_NULL | MEM_BLOB | MEM_INT | MEM_INTREAL | MEM_REAL) == 0
+            {
+                let mut z = Vec::with_capacity(m.z.len() * 2);
+                super::mem::sqlite3_vdbe_mem_translate(
+                    &m.z,
+                    super::mem::SQLITE_UTF8,
+                    self.p.enc,
+                    &mut z,
+                );
+                let out = &mut self.a_mem[op.p3 as usize];
+                if def.name == "hex" {
+                    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                    let h: Vec<u8> = z
+                        .iter()
+                        .flat_map(|&b| [HEX[(b >> 4) as usize], HEX[(b & 15) as usize]])
+                        .collect();
+                    out.set_str(&h);
+                } else {
+                    out.set_int(z.len() as i64);
+                }
+                out.flags &= !MEM_SUBTYPE;
+                return Ok(());
+            }
+        }
         // likeFunc (func.c) over two text operands: match the register bytes
         // directly (what the evaluator's `like` does after its conversions).
         if argc == 2 && def.name == "like" {

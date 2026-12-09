@@ -251,6 +251,7 @@ impl Connection {
         let of = |d: &super::AttachedDb, i_db: i32| {
             let cookie = d.backend.source().header().schema_cookie;
             let s = vm::schema::VmSchema::of_db(&d.schema, cookie, i_db).ok()?;
+            let s = self.vm_stamp_generation(s, &d.name);
             (!s.has_stat).then_some(s)
         };
         let mut out = Vec::with_capacity(1 + self.attached.len());
@@ -331,6 +332,7 @@ impl Connection {
         }
         let cookie = self.backend.source().header().schema_cookie;
         let mut schema = vm::schema::VmSchema::of(&self.schema, cookie).ok()?;
+        schema = self.vm_stamp_generation(schema, "main");
         // The statistics, for the nested statements that plan a WHERE.
         if schema.has_stat {
             for rows in self.vm_stat1_loaded().iter() {
@@ -500,6 +502,14 @@ impl Connection {
             }
         };
         let pre_updates = exec.hook.pre_update.take();
+        // Rows a virtual table's constructor changed in its shadow tables
+        // (rtree's root node) count in total_changes().
+        if exec.prog.n_sub_change > 0 {
+            self.total_changes
+                .set(self.total_changes.get() + exec.prog.n_sub_change);
+            // ... and the last of those statements sets changes().
+            self.changes.set(exec.prog.n_sub_change);
+        }
         let ddl = exec.ddl;
         r?;
         if let Some(calls) = pre_updates {
@@ -711,6 +721,42 @@ impl Connection {
                 self.release_attached(SP)?;
                 if let Some(loaded) = &stat_loads {
                     self.vm_stats_changed(loaded);
+                    self.auth_analysis_load(&prog);
+                }
+                // An `OP_ParseSchema` without a WHERE clause (ALTER TABLE's
+                // renameReloadSchema) reloads the schema from scratch.
+                for op in &prog.a_op {
+                    if op.opcode == vm::opcodes::OP_ParseSchema
+                        && matches!(op.p4, vm::vdbe::P4::NotUsed)
+                    {
+                        let z = match op.p1 {
+                            0 => String::from("main"),
+                            1 => String::from("temp"),
+                            i => match self.attached.get(i as usize - 2) {
+                                Some(d) => d.name.clone(),
+                                None => continue,
+                            },
+                        };
+                        self.vm_bump_generation(&z, false);
+                    }
+                    // rtreeRename renames its three shadow tables with
+                    // nested ALTER TABLE statements, each a reload.
+                    if op.opcode == vm::opcodes::OP_VRename
+                        && let vm::vdbe::P4::Vtab(vt) = &op.p4
+                        && matches!(vt.z_mod_name.as_str(), "rtree" | "rtree_i32" | "geopoly")
+                    {
+                        let z = match vt.i_db {
+                            0 => String::from("main"),
+                            1 => String::from("temp"),
+                            i => match self.attached.get(i as usize - 2) {
+                                Some(d) => d.name.clone(),
+                                None => continue,
+                            },
+                        };
+                        for _ in 0..3 {
+                            self.vm_bump_generation(&z, false);
+                        }
+                    }
                 }
                 return r;
             }

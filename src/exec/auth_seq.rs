@@ -2243,6 +2243,60 @@ impl Connection {
     /// SQLite's message; `SQLITE_IGNORE` of a column read or a function is
     /// accepted (recorded in `auth_ignores`), and of any other action
     /// rejects the statement.
+    /// The authorizer calls of `sqlite3AnalysisLoad` after an ANALYZE
+    /// (`OP_LoadAnalysis` of each database of `prog`): it reads the
+    /// statistics back with `SELECT tbl,idx,stat FROM "db".sqlite_stat1`,
+    /// prepared with the authorizer in place. The answers do not change
+    /// the outcome (a failed load only leaves the estimates unchanged).
+    pub(super) fn auth_analysis_load(&self, prog: &crate::vm::vdbe::Vdbe) {
+        if !self.has_authorizer() {
+            return;
+        }
+        for op in &prog.a_op {
+            if op.opcode != crate::vm::opcodes::OP_LoadAnalysis {
+                continue;
+            }
+            let db = match op.p1 {
+                0 => String::from("main"),
+                1 => String::from("temp"),
+                i => match self.attached.get(i as usize - 2) {
+                    Some(d) => d.name.clone(),
+                    None => continue,
+                },
+            };
+            let calls = [
+                (a::SELECT, None, None, None),
+                (
+                    a::READ,
+                    Some("sqlite_stat1"),
+                    Some("tbl"),
+                    Some(db.as_str()),
+                ),
+                (
+                    a::READ,
+                    Some("sqlite_stat1"),
+                    Some("idx"),
+                    Some(db.as_str()),
+                ),
+                (
+                    a::READ,
+                    Some("sqlite_stat1"),
+                    Some("stat"),
+                    Some(db.as_str()),
+                ),
+            ];
+            for (code, a1, a2, a3) in calls {
+                let taken = self.authorizer.borrow_mut().take();
+                let Some(mut cb) = taken else { return };
+                cb(code, a1, a2, a3, None);
+                let mut slot = self.authorizer.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(cb);
+                }
+            }
+        }
+    }
+
     pub(super) fn run_auth_sequence(&self, stmt: &Statement) -> crate::error::Result<()> {
         use crate::error::Error;
         self.auth_ignored.set(false);

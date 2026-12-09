@@ -553,7 +553,7 @@ fn on_error_code(oc: OnConflict) -> u8 {
 
 /// The VM's view of one database's schema: every table with its indexes,
 /// built once per catalog.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct VmSchema {
     /// Tables in `sqlite_schema` order (ordinary tables only; views and
     /// virtual tables are not represented yet).
@@ -597,6 +597,29 @@ pub struct VmSchema {
     /// `unported`, so that only the statements that handle virtual tables
     /// find them ([`crate::vm::codegen::vtab::sqlite3_locate_vtab`]).
     pub vtabs: Vec<Rc<Table>>,
+    // -- text encoding (field appended at the end) --
+    /// `ENC(db)` (`SQLITE_UTF8` = 1, `SQLITE_UTF16LE` = 2,
+    /// `SQLITE_UTF16BE` = 3): the main database's text encoding, which
+    /// every attached database shares.
+    pub enc: u8,
+    /// `iGeneration`: how many times the connection reloaded this schema
+    /// from scratch (an ALTER TABLE, a VACUUM), the P4 of the programs'
+    /// `OP_Transaction`. Stamped by the connection ([`with_generation`]).
+    ///
+    /// [`with_generation`]: VmSchema::with_generation
+    pub generation: u32,
+}
+
+impl VmSchema {
+    /// This schema at generation `g` (`iGeneration`).
+    pub fn with_generation(self: &Rc<Self>, g: u32) -> Rc<VmSchema> {
+        if self.generation == g {
+            return Rc::clone(self);
+        }
+        let mut s = (**self).clone();
+        s.generation = g;
+        Rc::new(s)
+    }
 }
 
 /// A view (`Table` with `eTabType == TABTYP_VIEW`, `u.view.pSelect`),
@@ -830,6 +853,8 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
         i_db: 0,
         cross_triggers: Vec::new(),
         vtabs,
+        enc: schema.text_enc(),
+        generation: 0,
     })
 }
 
@@ -1583,6 +1608,29 @@ fn decode_int_array(z: &[u8], a_log: &mut [LogEst], mut sz_row: LogEst) -> (bool
 /// One `sqlite_stat1` row: `(tbl, idx, stat)`.
 pub type Stat1Row = (Option<String>, Option<String>, Option<String>);
 
+/// A virtual table as connected with `sqlite_stat1` holding `rows` (a
+/// module whose constructor reads the statistics, rtree's
+/// `rtreeQueryStat1`).
+fn vtab_with_stat1(t: &Rc<Table>, rows: &[Stat1Row]) -> Rc<Table> {
+    let Some(vt) = &t.vtab else {
+        return Rc::clone(t);
+    };
+    let Some(module) = vt.module.with_stat1(rows) else {
+        return Rc::clone(t);
+    };
+    let mut tab = (**t).clone();
+    tab.vtab = Some(Rc::new(crate::vm::codegen::vtab::VTable {
+        z_mod_name: vt.z_mod_name.clone(),
+        module,
+        b_all_schemas: vt.b_all_schemas,
+        b_constraint: vt.b_constraint,
+        e_vtab_risk: vt.e_vtab_risk,
+        i_db: vt.i_db,
+        z_tab_name: vt.z_tab_name.clone(),
+    }));
+    Rc::new(tab)
+}
+
 impl VmSchema {
     /// `sqlite3AnalysisLoad`: a copy of this schema with the statistics of
     /// the `sqlite_stat1` rows (in table order) applied. STAT4 is not
@@ -1658,7 +1706,13 @@ impl VmSchema {
             fk_unmodelled_parents: self.fk_unmodelled_parents.clone(),
             i_db: self.i_db,
             cross_triggers: self.cross_triggers.clone(),
-            vtabs: self.vtabs.clone(),
+            vtabs: self
+                .vtabs
+                .iter()
+                .map(|t| vtab_with_stat1(t, rows))
+                .collect(),
+            enc: self.enc,
+            generation: self.generation,
         }
     }
 }

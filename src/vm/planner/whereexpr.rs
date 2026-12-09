@@ -414,7 +414,7 @@ pub fn expr_analyze(
             }
         } else if op == TK_FUNCTION && wc.op == TK_AND {
             let e = wc.a[idx_term].p_expr.clone();
-            if let Some((str1, is_complete, no_case)) = is_like_or_glob(&e)? {
+            if let Some((str1, is_complete, no_case)) = is_like_or_glob(&e, p.enc())? {
                 expr_analyze_like(p, cx, wc, idx_term, &e, str1, is_complete, no_case)?;
             }
         }
@@ -577,7 +577,9 @@ fn utf8_read(z: &[u8]) -> (u32, usize) {
 /// `isLikeOrGlob`: for a LIKE/GLOB that can be optimized with inequality
 /// constraints, the pattern prefix (a `TK_STRING`), `isComplete` and
 /// `noCase`.
-fn is_like_or_glob(e: &Expr) -> Result<Option<(Expr, bool, bool)>> {
+fn is_like_or_glob(e: &Expr, enc: u8) -> Result<Option<(Expr, bool, bool)>> {
+    // `ENC(db)`: SQLITE_UTF16LE / SQLITE_UTF16BE.
+    let (utf16le, utf16be) = (enc == 2, enc == 3);
     let Some((wc, no_case)) = sqlite3_is_like_function(e) else {
         return Ok(None);
     };
@@ -592,29 +594,38 @@ fn is_like_or_glob(e: &Expr) -> Result<Option<(Expr, bool, bool)>> {
     let z = right.u_token.as_deref().unwrap_or("").as_bytes();
     let at = |i: usize| z.get(i).copied().unwrap_or(0);
     let mut cnt = 0usize;
+    let mut i_last = 0usize;
     let mut c;
     loop {
         c = at(cnt);
         if c == 0 || c == wc[0] || c == wc[1] || c == wc[2] {
             break;
         }
+        let i_this = cnt;
         cnt += 1;
         if c == wc[3] && at(cnt) > 0 && at(cnt) < 0x80 {
             cnt += 1;
         } else if c >= 0x80 {
             let (u, len) = utf8_read(&z[cnt - 1..]);
-            if c == 0xff || u >= 0xfffd || u == 0x7ff || u == 0xd7ff {
+            // (5): UTF16LE does not compare in sorted order.
+            if c == 0xff || u >= 0xfffd || u == 0x7ff || u == 0xd7ff || utf16le {
                 cnt -= 1;
                 break;
             }
             cnt = cnt - 1 + len;
         }
+        i_last = i_this;
+    }
+    // In UTF16BE, the prefix may not end with U+007F.
+    if cnt > 0 && z[cnt - 1] == 0x7f && utf16be {
+        cnt = i_last;
+        c = at(cnt);
     }
     if !((cnt > 1 || (cnt > 0 && z[0] != wc[3])) && z[cnt - 1] != 255) {
         return Ok(None);
     }
     // A "complete" match if the pattern ends with "*" or "%".
-    let is_complete = c == wc[0] && at(cnt + 1) == 0;
+    let is_complete = c == wc[0] && at(cnt + 1) == 0 && !utf16le;
     // The pattern prefix, escapes removed.
     let mut prefix: Vec<u8> = Vec::with_capacity(cnt);
     let mut i = 0;

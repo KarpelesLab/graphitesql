@@ -287,7 +287,9 @@ impl VdbeExec<'_> {
             nochange: false,
             db_flags: self.p.vtab_db_flags,
         };
-        vt.module.create(&mut ctx)
+        let r = vt.module.create(&mut ctx);
+        self.prog.n_sub_change += vt.module.take_shadow_changes();
+        r
     }
 
     /// `case OP_VDestroy`: `sqlite3VtabCallDestroy` (`xDestroy`) of the
@@ -335,6 +337,7 @@ impl VdbeExec<'_> {
             db_flags: self.p.vtab_db_flags,
         };
         let r = vt.module.update(&mut ctx, &mut args);
+        self.prog.n_sub_change += vt.module.take_shadow_changes();
         match r {
             Ok(rowid) => {
                 if op.p1 != 0 {

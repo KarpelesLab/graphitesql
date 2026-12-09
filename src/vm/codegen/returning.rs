@@ -194,11 +194,17 @@ pub fn code_returning_trigger(
             nc_flags: super::resolve::NC_AllowAgg | super::resolve::NC_AllowWin,
         };
         sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)?;
-        if it.p_expr.has(EP_HasFunc | EP_Subquery) {
-            return Err(Error::Unsupported(
-                "vm: functions / subqueries in RETURNING",
-            ));
-        }
+    }
+    // (After the whole list resolved: a missing column in a later term is
+    // reported before an unported function in an earlier one.)
+    if prep
+        .a
+        .iter()
+        .any(|it| it.p_expr.has(EP_HasFunc | EP_Subquery))
+    {
+        return Err(Error::Unsupported(
+            "vm: functions / subqueries in RETURNING",
+        ));
     }
     p.v.a_col_name = returning_column_names(&prep);
 

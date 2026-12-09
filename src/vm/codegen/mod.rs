@@ -156,6 +156,12 @@ pub struct VmDb {
 }
 
 impl Parse {
+    /// `ENC(db)`: the text encoding of the main database (1 UTF-8, 2
+    /// UTF-16le, 3 UTF-16be).
+    pub fn enc(&self) -> u8 {
+        self.schema.enc.max(1)
+    }
+
     /// `db->aDb[1..]` (schema-shapes area): TEMP, then the attached
     /// databases; empty for an empty TEMP only. Kept in the parser state
     /// ([`VarList::a_db`]) so that sub-parses see it.
@@ -380,14 +386,16 @@ impl Parse {
         self.v.add_op0(OP_Halt);
         self.v.jump_here(0);
         // Every database the statement uses (an unopened TEMP database has
-        // schema cookie 0; `iGeneration` is always 0 here).
+        // schema cookie 0), with its `iGeneration`.
         for i_db in 0..self.n_db() {
             if self.cookie_mask & (1 << i_db) == 0 {
                 continue;
             }
             let cookie = self.db_schema(i_db).schema_cookie as i32;
+            let generation = self.db_schema(i_db).generation as i32;
             let w = ((self.write_mask >> i_db) & 1) as i32;
-            self.v.add_op4_int(OP_Transaction, i_db, w, cookie, 0);
+            self.v
+                .add_op4_int(OP_Transaction, i_db, w, cookie, generation);
             self.v.change_p5(1);
             let sj = self.may_abort && self.is_multi_write;
             self.v
@@ -419,8 +427,44 @@ impl Parse {
         self.v.resolve_p2_values(&self.labels);
         trigger::sqlite3_finish_triggers(&mut self)?;
         vtab::sqlite3_vtab_finish(&mut self);
+        let enc = self.enc();
+        if enc > 1 {
+            apply_enc(&mut self.v, enc);
+        }
         Ok(self.v)
     }
+}
+
+/// `ENC(db)` of a UTF-16 database in a finished program: the BINARY
+/// collating sequences (registered for every encoding, so
+/// `sqlite3FindCollSeq(db, ENC(db), …)` finds the UTF-16 one) and the
+/// `KeyInfo`s (`pKeyInfo->enc = ENC(db)`) of the program and its trigger
+/// sub-programs. The other built-in sequences exist for UTF-8 only and
+/// stay `-8`, like SQLite's `synthCollSeq`.
+fn apply_enc(v: &mut crate::vm::vdbe::Vdbe, enc: u8) {
+    use crate::vm::vdbe::P4;
+    let fix = |ops: &mut [crate::vm::vdbe::VdbeOp]| {
+        for op in ops {
+            match &mut op.p4 {
+                P4::CollSeq(c) if c.coll == crate::value::Collation::Binary => c.enc = enc,
+                P4::KeyInfo(k) => {
+                    let k = Rc::make_mut(k);
+                    k.enc = enc;
+                    for c in k.a_coll.iter_mut().flatten() {
+                        if c.coll == crate::value::Collation::Binary {
+                            c.enc = enc;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    fix(&mut v.a_op);
+    for sub in &mut v.a_sub {
+        fix(&mut sub.a_op);
+    }
+    v.enc = enc;
 }
 
 /// Compile one statement into a VDBE program (`sqlite3_prepare`).

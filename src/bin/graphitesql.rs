@@ -43,11 +43,69 @@ fn capture(b: &[u8]) -> bool {
     })
 }
 
-fn cli_stdout(b: &[u8]) {
-    if !capture(b) {
+thread_local! {
+    /// Standard output's buffer: like C stdio, stdout is fully buffered
+    /// when it is not a terminal (and line-buffered when it is), while
+    /// stderr is not buffered. The shell flushes it where `shell.c` calls
+    /// `fflush` (before each input line, `.echo`, at exit), so output and
+    /// errors interleave as they do with `sqlite3` when both go to the same
+    /// file or pipe.
+    static OUTBUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The stdio block size of a non-terminal stdout (`st_blksize` of a pipe or
+/// regular file).
+const STDOUT_BLOCK: usize = 4096;
+
+fn stdout_is_tty() -> bool {
+    static TTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TTY.get_or_init(|| io::stdout().is_terminal())
+}
+
+/// Write to standard output through the stdio-like buffer (no capture).
+fn cli_stdout_raw(b: &[u8]) {
+    if stdout_is_tty() {
         let mut o = io::stdout().lock();
         let _ = o.write_all(b);
         let _ = o.flush();
+        return;
+    }
+    OUTBUF.with(|ob| {
+        let mut ob = ob.borrow_mut();
+        ob.extend_from_slice(b);
+        if ob.len() >= STDOUT_BLOCK {
+            // A full buffer is written out in whole blocks.
+            let n = ob.len() / STDOUT_BLOCK * STDOUT_BLOCK;
+            let mut o = io::stdout().lock();
+            let _ = o.write_all(&ob[..n]);
+            let _ = o.flush();
+            ob.drain(..n);
+        }
+    });
+}
+
+/// `fflush(stdout)`.
+fn cli_stdout_flush() {
+    OUTBUF.with(|ob| {
+        let mut ob = ob.borrow_mut();
+        let mut o = io::stdout().lock();
+        if !ob.is_empty() {
+            let _ = o.write_all(&ob);
+            ob.clear();
+        }
+        let _ = o.flush();
+    });
+}
+
+/// `exit(rc)`: stdio flushes standard output on the way out.
+fn cli_exit(code: i32) -> ! {
+    cli_stdout_flush();
+    std::process::exit(code)
+}
+
+fn cli_stdout(b: &[u8]) {
+    if !capture(b) {
+        cli_stdout_raw(b);
     }
 }
 
@@ -861,7 +919,7 @@ fn main() {
             Some(v) => v.clone(),
             None => {
                 eprintln!("{}: Error: missing argument to {}", argv[0], argv[i - 1]);
-                std::process::exit(1);
+                cli_exit(1);
             }
         }
     };
@@ -904,7 +962,7 @@ fn main() {
                 let n = leading_int(opt_value(i).trim()).unwrap_or(0);
                 if n < 2 {
                     eprintln!("minimum --screenwidth is 2");
-                    std::process::exit(1);
+                    cli_exit(1);
                 }
                 SCREEN_WIDTH.with(|w| w.set(n as i32));
             }
@@ -913,7 +971,7 @@ fn main() {
                 let v = opt_value(i);
                 if o == "-vfs" && !matches!(v.as_str(), "unix" | "unix-none" | "unix-dotfile") {
                     eprintln!("no such VFS: \"{v}\"");
-                    std::process::exit(1);
+                    cli_exit(1);
                 }
             }
             "-pagecache" | "-lookaside" | "-threadsafe" => {
@@ -987,7 +1045,7 @@ fn main() {
             )
             .as_bytes(),
         );
-        std::process::exit((n_err > 0) as i32);
+        cli_exit((n_err > 0) as i32);
     }
 
     let warn_inmemory = db_name.is_none() && argv.len() == 1;
@@ -1030,7 +1088,7 @@ fn main() {
                 Some(v) => v.clone(),
                 None => {
                     eprintln!("{}: Error: missing argument to {}", argv[0], argv[*i - 1]);
-                    std::process::exit(1);
+                    cli_exit(1);
                 }
             }
         };
@@ -1061,7 +1119,7 @@ fn main() {
                         eprintln!(
                             "unknown control character escape mode \"{e}\" - choices: auto off ascii symbol"
                         );
-                        std::process::exit(1);
+                        cli_exit(1);
                     }
                 }
             }
@@ -1115,7 +1173,7 @@ fn main() {
                     argv[0],
                     help::OPTIONS.trim_end_matches('\n')
                 );
-                std::process::exit(0);
+                cli_exit(0);
             }
             "-cmd" => {
                 if i == argv.len() - 1 {
@@ -1126,32 +1184,32 @@ fn main() {
                 if c.starts_with('.') {
                     let r = shell.do_meta_command(&mut conn, &c);
                     if r == 2 {
-                        std::process::exit(0);
+                        cli_exit(0);
                     }
                     if r != 0 && shell.bail {
-                        std::process::exit(r);
+                        cli_exit(r);
                     }
                 } else {
                     let r = shell.run_one_sql_line(&mut conn, &c, i);
                     shell.pop_once();
                     shell.pop_output();
                     if r != 0 && shell.bail {
-                        std::process::exit(1);
+                        cli_exit(1);
                     }
                 }
             }
             _ if o.starts_with("-A") => {
                 if !cmds.is_empty() {
                     eprintln!("Error: cannot mix regular SQL or dot-commands with \"{z}\"");
-                    std::process::exit(1);
+                    cli_exit(1);
                 }
                 eprintln!("Error: the .archive command is not supported by graphitesql");
-                std::process::exit(1);
+                cli_exit(1);
             }
             _ => {
                 eprintln!("{}: Error: unknown option: {}", argv[0], z);
                 eprintln!("Use -help for a list of options.");
-                std::process::exit(1);
+                cli_exit(1);
             }
         }
         i += 1;
@@ -1223,7 +1281,7 @@ fn main() {
         rc = (e > 0) as i32;
     }
     shell.close_all();
-    std::process::exit(rc);
+    cli_exit(rc);
 }
 
 /// `runShellSubprocess` for `--runtests`: run one test script in a child
@@ -1298,7 +1356,10 @@ impl Write for Sink {
     }
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Sink::Stdout => io::stdout().flush(),
+            Sink::Stdout => {
+                cli_stdout_flush();
+                Ok(())
+            }
             Sink::File(f) => f.flush(),
         }
     }
@@ -1739,8 +1800,8 @@ impl Shell {
             let _ = self.out.flush();
             if interactive {
                 let p = self.prompt(conn, &sql);
-                let _ = io::stdout().write_all(p.as_bytes());
-                let _ = io::stdout().flush();
+                cli_stdout_raw(p.as_bytes());
+                cli_stdout_flush();
             }
             let Some(line) = self.read_line() else {
                 if interactive {
@@ -1886,7 +1947,7 @@ impl Shell {
         self.end_timer();
         if let Some(msg) = ext::SAFE_VIOLATION.with(|v| v.borrow_mut().take()) {
             eprintln!("{} {msg}", self.error_location());
-            std::process::exit(1);
+            cli_exit(1);
         }
         match res {
             Ok(()) => {
@@ -2078,7 +2139,7 @@ impl Shell {
     fn fail_if_safe_mode(&self, msg: &str) {
         if self.safe_mode {
             eprintln!("{} {msg}", self.error_location());
-            std::process::exit(1);
+            cli_exit(1);
         }
     }
 
@@ -2196,7 +2257,7 @@ impl Shell {
                 0
             };
             if n_arg >= 2 {
-                std::process::exit(code);
+                cli_exit(code);
             }
             return 2;
         } else if c == b'h' && pre("headers") {
@@ -3638,7 +3699,7 @@ impl Shell {
                 keep = true;
             } else if z == "-show" {
                 let cap = CAPTURE.with(|c| c.borrow().clone()).unwrap_or_default();
-                let _ = io::stdout().write_all(&cap);
+                cli_stdout_raw(&cap);
                 keep = true;
             } else if let Some(k) = z.strip_prefix('-').and_then(|o| {
                 [
@@ -3744,7 +3805,7 @@ impl Shell {
             self.n_test_err += 1;
             let _ = io::stderr().write_all(msg.as_bytes());
         } else if self.verbose {
-            let _ = io::stdout().write_all(
+            cli_stdout_raw(
                 format!("{in_file}:{i_start}: testcase {} ok\n", self.testcase).as_bytes(),
             );
         }
@@ -5092,6 +5153,8 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 // A non-deterministic function in a generated column / index
                 // expression / partial-index WHERE is rejected at compile time.
                 "non-deterministic functions prohibited",
+                // `PRAGMA encoding = 'x'` (pragma.c runs while preparing).
+                "unsupported encoding",
             ];
             // Patterns that carry a leading ordinal / function name, so a prefix
             // match won't do (`2nd ORDER BY term out of range`, `abs() may not be

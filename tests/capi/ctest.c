@@ -1137,6 +1137,31 @@ int main(void) {
     sqlite3_close(m);
   }
 
+  /* WITH … INSERT/UPDATE/DELETE are writes, classified by the parsed
+     statement rather than the leading keyword. */
+  {
+    sqlite3 *m = NULL;
+    sqlite3_open(":memory:", &m);
+    sqlite3_exec(m, "CREATE TABLE w(a)", NULL, NULL, NULL);
+    rc = sqlite3_exec(m, "WITH c(x) AS (VALUES(1),(2),(3)) INSERT INTO w SELECT x FROM c;"
+                         "WITH c(x) AS (VALUES(2)) UPDATE w SET a = a * 10 WHERE a IN (SELECT x FROM c);"
+                         "WITH c(x) AS (VALUES(1)) DELETE FROM w WHERE a IN (SELECT x FROM c)",
+                      NULL, NULL, NULL);
+    CHECK("exec WITH … INSERT/UPDATE/DELETE", rc == SQLITE_OK);
+    CHECK("WITH DML result", strcmp(scalar_text(m, "SELECT group_concat(a) FROM w"), "20,3") == 0);
+    CHECK("WITH DELETE changes", sqlite3_changes(m) == 1);
+    sqlite3_stmt *ws = NULL;
+    rc = sqlite3_prepare_v2(m, "WITH c(x) AS (VALUES(7)) INSERT INTO w SELECT x FROM c", -1, &ws, NULL);
+    CHECK("prepare WITH INSERT", rc == SQLITE_OK && !sqlite3_stmt_readonly(ws));
+    CHECK("step WITH INSERT", sqlite3_step(ws) == SQLITE_DONE);
+    sqlite3_finalize(ws);
+    rc = sqlite3_prepare_v2(m, "WITH c(x) AS (VALUES(1)) SELECT count(*) FROM w, c", -1, &ws, NULL);
+    CHECK("WITH SELECT readonly", rc == SQLITE_OK && sqlite3_stmt_readonly(ws));
+    CHECK("WITH SELECT row", sqlite3_step(ws) == SQLITE_ROW && sqlite3_column_int(ws, 0) == 3);
+    sqlite3_finalize(ws);
+    sqlite3_close(m);
+  }
+
   sqlite3_close(db);
 
   printf(failures ? "\n%d FAILURE(S)\n" : "\nALL PASS\n", failures);

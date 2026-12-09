@@ -258,6 +258,16 @@ pub(crate) fn parse_nested(sql: &str) -> Result<Statement> {
     one_statement(parse_tokens(parser)?)
 }
 
+/// Parse one statement read back from a `sqlite_schema` row
+/// (`db->init.busy`): a `CREATE TRIGGER`'s `ON db.table` qualifier is not
+/// checked against the trigger's database (`sqlite3BeginTrigger` drops it).
+pub(crate) fn parse_schema(sql: &str) -> Result<Statement> {
+    let tokens = tokenize(sql)?;
+    let mut parser = Parser::new(tokens, sql);
+    parser.schema_text = true;
+    one_statement(parse_tokens(parser)?)
+}
+
 /// [`parse_one`] for raw byte SQL (see [`parse_bytes`]).
 pub fn parse_one_bytes(sql: &[u8]) -> Result<Statement> {
     one_statement(parse_bytes(sql)?)
@@ -419,6 +429,10 @@ struct Parser {
     /// Token index of a hex literal whose negated error was already recorded
     /// at its unary minus (so the literal itself records nothing).
     hex_neg_lit: Option<usize>,
+    /// Schema text (`db->init.busy`): a statement read back from a
+    /// `sqlite_schema` row. `sqlite3BeginTrigger` then ignores the database
+    /// qualifier of the trigger's table (it is the schema's own).
+    schema_text: bool,
 }
 
 /// A `RenameToken` (alter.c): the source token a name string of the parse
@@ -549,6 +563,7 @@ impl Parser {
             rename: None,
             hex_err: None,
             hex_neg_lit: None,
+            schema_text: false,
         }
     }
 
@@ -2376,6 +2391,12 @@ impl Parser {
     fn create_trigger(&mut self, temp: bool) -> Result<CreateTrigger> {
         let if_not_exists = self.if_not_exists()?;
         let (schema, name) = self.qualified_name()?;
+        // `pName`, the (unqualified) name token: where `%T` puts the caret.
+        let name_off = self
+            .pos
+            .checked_sub(1)
+            .and_then(|i| self.tokens.get(i))
+            .map_or(0, |s| s.start);
         let timing = if self.eat_kw("before") {
             TriggerTiming::Before
         } else if self.eat_kw("after") {
@@ -2408,16 +2429,16 @@ impl Parser {
         // in its own database (a TEMP trigger may reference any) — otherwise it is
         // `trigger <name> cannot reference objects in database <db>`. When the
         // schema agrees the bare table name resolves there, so the qualifier is
-        // dropped; the caret points at the table token.
-        let table_off = self.tokens.get(self.pos).map(|s| s.start).unwrap_or(0);
+        // dropped; the caret points at the trigger name (`%T` of `pName`).
         let (table_schema, table) = self.qualified_name()?;
         if let Some(tsch) = &table_schema
             && !temp
+            && !self.schema_text
             && !tsch.eq_ignore_ascii_case(schema.as_deref().unwrap_or("main"))
         {
             return Err(Error::ParseAt(
                 format!("trigger {name} cannot reference objects in database {tsch}"),
-                table_off,
+                name_off,
             ));
         }
         if self.eat_kw("for") {

@@ -426,6 +426,8 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
         cross_triggers: save_schema.cross_triggers.clone(),
         views: save_schema.views.clone(),
         vtabs: save_schema.vtabs.clone(),
+        enc: save_schema.enc,
+        generation: save_schema.generation,
     });
     // sNameToken / sLastToken: the nested statement's own text.
     let save_sql = p.ddl.z_sql.replace(String::from(sql));
@@ -667,7 +669,7 @@ pub(super) fn sqlite3_start_table_code(p: &mut Parse, i_db: i32, is_view: bool) 
     };
     p.v.add_op3(OP_SetCookie, i_db, BTREE_FILE_FORMAT, file_format);
     // ENC(db): graphitesql writes UTF-8 databases.
-    p.v.add_op3(OP_SetCookie, i_db, BTREE_TEXT_ENCODING, 1);
+    p.v.add_op3(OP_SetCookie, i_db, BTREE_TEXT_ENCODING, p.enc() as i32);
     p.v.jump_here(addr1);
     if is_view {
         p.v.add_op2(OP_Integer, 0, reg2);

@@ -573,6 +573,21 @@ pub struct Connection {
     /// authorized (`sqlite3_prepare`) but could not run on the VM: the
     /// materialising path that runs it next does not authorize it again.
     auth_prepared: core::cell::RefCell<Option<String>>,
+    // Fresh-file page size (field appended at the end):
+    /// `db->nextPagesize`: the last `PRAGMA page_size = N`, which VACUUM
+    /// applies (0 when never set).
+    next_page_size: core::cell::Cell<i32>,
+    // Schema generations (field appended at the end):
+    /// `pSchema->iGeneration` of each database by lower-cased name (absent:
+    /// 0): bumped each time SQLite would reload that schema from scratch
+    /// (ALTER TABLE's `renameReloadSchema`, VACUUM).
+    vm_schema_gen: core::cell::RefCell<alloc::collections::BTreeMap<String, u32>>,
+}
+
+/// A write the VM does not compile yet, in a UTF-16 database (the legacy
+/// engine stores UTF-8 text only).
+fn legacy_utf16_error() -> Error {
+    Error::Unsupported("this statement is not supported in a UTF-16 database yet")
 }
 
 /// The VM declined a DML statement it was to run in place on a TEMP /
@@ -869,6 +884,8 @@ impl Connection {
             vm_auth_live: core::cell::RefCell::new(None),
             vm_aux_gen: core::cell::Cell::new(0),
             auth_prepared: core::cell::RefCell::new(None),
+            next_page_size: core::cell::Cell::new(0),
+            vm_schema_gen: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
         })
     }
 
@@ -966,6 +983,8 @@ impl Connection {
             vm_auth_live: core::cell::RefCell::new(None),
             vm_aux_gen: core::cell::Cell::new(0),
             auth_prepared: core::cell::RefCell::new(None),
+            next_page_size: core::cell::Cell::new(0),
+            vm_schema_gen: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
         })
     }
 
@@ -7645,6 +7664,16 @@ impl Connection {
             // runs it with that database swapped in.
             return Err(Error::Unsupported(VM_RETRY_SWAPPED));
         }
+        // The legacy engine writes UTF-8 text only: in a UTF-16 database a
+        // write the VM declined fails instead (VACUUM copies the records
+        // verbatim into a database of the same encoding).
+        if vm_affected.is_none()
+            && statement_writes_db(&stmt)
+            && !matches!(stmt, Statement::Vacuum { .. })
+            && self.legacy_utf16()
+        {
+            return Err(legacy_utf16_error());
+        }
         let affected = match stmt {
             _ if vm_affected.is_some() => vm_affected.unwrap_or_default(),
             Statement::CreateTable(ct) => {
@@ -7676,6 +7705,12 @@ impl Connection {
             }
             Statement::Alter(a) => {
                 self.exec_alter(&a)?;
+                // renameReloadSchema: the database and TEMP are reloaded.
+                let z = self.db_label(self.write_target.get());
+                self.vm_bump_generation(&z, false);
+                if !z.eq_ignore_ascii_case("temp") {
+                    self.vm_bump_generation("temp", false);
+                }
                 0
             }
             Statement::Pragma(p) => {
@@ -7869,6 +7904,7 @@ impl Connection {
         let skipped = skipped && vm.is_some();
         let result = match vm {
             Some(r) => r,
+            None if self.legacy_utf16() => Err(legacy_utf16_error()),
             None => match stmt {
                 Statement::Insert(ins) => self.exec_insert(&ins, params),
                 Statement::Delete(del) => self.exec_delete(&del, params),
@@ -8083,7 +8119,20 @@ impl Connection {
         } else {
             (self.open_attached_file(&path)?, path)
         };
+        // attachFunc: a new database takes the main database's text
+        // encoding; an existing one must already use it.
+        let mut backend = backend;
+        let main_enc = self.backend.source().header().text_encoding;
+        if let Backend::Write(w) = &mut backend {
+            w.reshape_if_pristine(None, Some(main_enc))?;
+        }
+        if backend.source().header().text_encoding != main_enc {
+            return Err(Error::Error(
+                "attached databases must use the same text encoding as main database".into(),
+            ));
+        }
         let schema = Schema::read(backend.source())?;
+        self.vm_bump_generation(name, true);
         self.attached.push(AttachedDb {
             name: name.to_string(),
             file,
@@ -8208,19 +8257,34 @@ impl Connection {
 
         // Build a compact copy in a throwaway in-memory database with the same
         // page size and auto-vacuum mode (SQLite's VACUUM keeps both).
-        let (page_size, auto_vacuum, incremental) = {
+        let (mut page_size, auto_vacuum, incremental, wal) = {
             let h = self.backend.source().header();
             (
                 h.page_size,
                 h.largest_root_page != 0,
                 h.incremental_vacuum != 0,
+                h.read_version == 2,
             )
         };
+        // `db->nextPagesize` (the last `PRAGMA page_size = N`): applied unless
+        // the main database is in memory, or (in place) in WAL mode.
+        let next = self.next_page_size.get();
+        let is_mem = self.main_file.is_empty() || self.main_file == ":memory:";
+        if !is_mem
+            && (into.is_some() || !wal)
+            && (512..=65536).contains(&next)
+            && (next as u32).is_power_of_two()
+        {
+            page_size = next as u32;
+        }
         let mut tmp = {
             let vfs = crate::vfs::memory::MemoryVfs::new();
             let main = vfs.open("main", OpenFlags::READ_WRITE_CREATE)?;
             let mut db = WritePager::create(main, None, page_size)?;
             db.commit()?;
+            // The copy keeps the text encoding (its records are copied
+            // verbatim; its schema rows are written in it).
+            db.reshape_if_pristine(None, Some(self.backend.source().header().text_encoding))?;
             Connection::from_pager(db)?
         };
         if auto_vacuum {
@@ -8330,6 +8394,24 @@ impl Connection {
         // the commit is journaled — or appended to the WAL — like any other and
         // a crash mid-VACUUM recovers to the pre-VACUUM database.
         let old = self.backend.source().header().clone();
+        if page_size != old.page_size {
+            // A new page size: the rebuilt image replaces the file outright
+            // (`sqlite3BtreeSetPageSize` + `sqlite3BtreeCopyFile`).
+            let mut h = crate::format::DatabaseHeader::parse(&image[0])?;
+            h.schema_cookie = old.schema_cookie.wrapping_add(1);
+            h.default_cache_size = old.default_cache_size;
+            h.text_encoding = old.text_encoding;
+            h.user_version = user_version;
+            h.application_id = old.application_id;
+            h.change_counter = old.change_counter.wrapping_add(1);
+            h.version_valid_for = h.change_counter;
+            h.write_to(&mut image[0])?;
+            let w = self.backend.writer()?;
+            w.replace_image_with_page_size(image, page_size as usize)?;
+            self.schema = Schema::read(self.backend.source())?;
+            self.vm_bump_generation("main", false);
+            return Ok(());
+        }
         let w = self.backend.writer()?;
         if let Err(e) = w.stage_image(&image) {
             w.rollback();
@@ -8355,6 +8437,8 @@ impl Connection {
             return Err(e);
         }
         self.schema = Schema::read(self.backend.source())?;
+        // sqlite3RunVacuum leaves the schema to be reloaded.
+        self.vm_bump_generation("main", false);
         Ok(())
     }
 
@@ -8442,7 +8526,10 @@ impl Connection {
         }
         let user_version = self.backend.source().header().user_version;
         let mut dst = Connection::create(&path)?;
-        dst.backend.writer()?.replace_image(image)?;
+        let ps = image[0].len();
+        dst.backend
+            .writer()?
+            .replace_image_with_page_size(image, ps)?;
         if user_version != 0 {
             dst.backend.writer()?.header_mut().user_version = user_version;
         }
@@ -9270,7 +9357,7 @@ impl Connection {
             create_table_root(self.backend.writer()?)?
         };
         let next = self.next_rowid(crate::schema::SCHEMA_ROOT_PAGE)?;
-        let row = encode_record(&[
+        let row = self.schema_record(&[
             Value::Text("table".into()),
             Value::Text(ct.name.clone().into()),
             Value::Text(ct.name.clone().into()),
@@ -9317,7 +9404,7 @@ impl Connection {
             n += 1;
             let n = n - 1;
             let idx_root = create_index_root(self.backend.writer()?)?;
-            let idx_row = encode_record(&[
+            let idx_row = self.schema_record(&[
                 Value::Text("index".into()),
                 Value::Text(alloc::format!("sqlite_autoindex_{}_{}", ct.name, n + 1).into()),
                 Value::Text(ct.name.clone().into()),
@@ -9510,7 +9597,38 @@ impl Connection {
     /// Handle a settable `PRAGMA` (currently only `foreign_keys`). Unknown
     /// pragmas are accepted as no-ops, matching SQLite's leniency.
     fn exec_pragma(&mut self, p: &Pragma, params: &Params) -> Result<()> {
-        if p.name.eq_ignore_ascii_case("foreign_keys") {
+        let on_main = p
+            .schema
+            .as_deref()
+            .is_none_or(|s| s.eq_ignore_ascii_case("main"));
+        if p.name.eq_ignore_ascii_case("page_size") && on_main {
+            // `db->nextPagesize`, then `sqlite3BtreeSetPageSize`: applied
+            // while the file is still empty; otherwise kept for VACUUM.
+            if let Some(e) = &p.value {
+                let n = pragma_header_int(e, params)? as i32;
+                self.next_page_size.set(n);
+                if let Backend::Write(w) = &mut self.backend {
+                    w.reshape_if_pristine(Some(n as u32), None)?;
+                }
+            }
+        } else if p.name.eq_ignore_ascii_case("encoding") && on_main {
+            // `PragTyp_ENCODING` set: only while the encoding is not fixed
+            // (the database is still empty); silently ignored afterwards.
+            if let Some(e) = &p.value
+                && let Backend::Write(w) = &mut self.backend
+                && w.is_pristine()
+            {
+                let z = pragma_text(e);
+                let enc = match crate::format::TextEncoding::from_pragma_name(&z) {
+                    Some(enc) => enc,
+                    None => return Err(Error::Error(format!("unsupported encoding: {z}"))),
+                };
+                if w.reshape_if_pristine(None, Some(enc))? {
+                    // The catalog records `ENC(db)` for the code generator.
+                    self.schema = Schema::read(self.backend.source())?;
+                }
+            }
+        } else if p.name.eq_ignore_ascii_case("foreign_keys") {
             if let Some(e) = &p.value {
                 self.foreign_keys = pragma_truth(e, params);
             }
@@ -11899,7 +12017,7 @@ impl Connection {
                 continue;
             }
             let Some(sql) = &obj.sql else { continue };
-            let Ok(Statement::CreateTrigger(mut ct)) = sql::parse_one(sql) else {
+            let Ok(Statement::CreateTrigger(mut ct)) = sql::parser::parse_schema(sql) else {
                 continue;
             };
             // The stored SQL is bare-named; record the catalog it came from so a
@@ -36976,6 +37094,66 @@ impl Connection {
 
     /// Create the `temp` database if it does not yet exist (a fresh in-memory
     /// database, like an attachment).
+    /// A `sqlite_schema` record of `vals`, its text in the database's text
+    /// encoding (VACUUM recreates the internal tables through the legacy
+    /// `CREATE TABLE`, also in a UTF-16 database).
+    fn schema_record(&self, vals: &[Value]) -> Vec<u8> {
+        let enc = match self.backend.source().header().text_encoding {
+            crate::format::TextEncoding::Utf8 => return encode_record(vals),
+            crate::format::TextEncoding::Utf16Le => 2,
+            crate::format::TextEncoding::Utf16Be => 3,
+        };
+        let vals: Vec<Value> = vals
+            .iter()
+            .map(|v| match v {
+                Value::Text(t) => {
+                    let mut z = Vec::new();
+                    crate::vm::vdbe::mem::sqlite3_vdbe_mem_translate(t.as_bytes(), 1, enc, &mut z);
+                    Value::Text(crate::value::Text::from_bytes(z))
+                }
+                v => v.clone(),
+            })
+            .collect();
+        encode_record(&vals)
+    }
+
+    /// `iGeneration` of the database named `z_db`.
+    pub(super) fn vm_schema_generation(&self, z_db: &str) -> u32 {
+        self.vm_schema_gen
+            .borrow()
+            .get(&z_db.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// `s`, the schema of the database named `z_db`, at its generation.
+    pub(super) fn vm_stamp_generation(
+        &self,
+        s: Rc<crate::vm::schema::VmSchema>,
+        z_db: &str,
+    ) -> Rc<crate::vm::schema::VmSchema> {
+        s.with_generation(self.vm_schema_generation(z_db))
+    }
+
+    /// The schema of the database named `z_db` was reloaded from scratch
+    /// (`sqlite3SchemaClear` bumps `iGeneration`); `reset` forgets it (a
+    /// new attached database starts at 0).
+    pub(super) fn vm_bump_generation(&self, z_db: &str, reset: bool) {
+        let k = z_db.to_ascii_lowercase();
+        let mut m = self.vm_schema_gen.borrow_mut();
+        if reset {
+            m.remove(&k);
+        } else {
+            *m.entry(k).or_insert(0) += 1;
+        }
+    }
+
+    /// Whether the database statements write to is in UTF-16, which the
+    /// legacy engine cannot write (it stores UTF-8 text).
+    fn legacy_utf16(&self) -> bool {
+        self.backend.source().header().text_encoding != crate::format::TextEncoding::Utf8
+    }
+
     fn ensure_temp(&mut self) -> Result<()> {
         if self.temp_db.is_some() {
             return Ok(());
@@ -36984,6 +37162,8 @@ impl Connection {
         let f = vfs.open("temp", OpenFlags::READ_WRITE_CREATE)?;
         let mut db = WritePager::create(f, None, 4096)?;
         db.commit()?;
+        // TEMP uses the main database's text encoding (`ENC(db)`).
+        db.reshape_if_pristine(None, Some(self.backend.source().header().text_encoding))?;
         let backend = Backend::Write(Box::new(db));
         let schema = Schema::read(backend.source())?;
         self.temp_db = Some(AttachedDb {

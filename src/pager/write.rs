@@ -253,6 +253,12 @@ pub struct WritePager {
     /// finalizes the journal (`pager_end_transaction`), or whether one is
     /// written at all (MEMORY/OFF).
     journal_mode: u8,
+    // Fresh-file page layout (field appended at the end):
+    /// This pager created the file (`create*`): until the first write that
+    /// leaves the database non-empty, `PRAGMA page_size` / `PRAGMA
+    /// encoding` may still reshape page 1 (SQLite writes nothing before the
+    /// first write, so the page size and encoding are not fixed yet).
+    created_fresh: bool,
 }
 
 /// `PAGER_JOURNALMODE_DELETE`: the journal is deleted at commit.
@@ -408,6 +414,7 @@ impl WritePager {
             mx_pgno: Cell::new(MAX_PAGE_COUNT_DEFAULT),
             has_content: None,
             journal_mode: JOURNAL_DELETE,
+            created_fresh: false,
         })
     }
 
@@ -504,6 +511,7 @@ impl WritePager {
             mx_pgno: Cell::new(MAX_PAGE_COUNT_DEFAULT),
             has_content: None,
             journal_mode: JOURNAL_DELETE,
+            created_fresh: true,
         };
         // Page 1: db header (0..100) + an empty table-leaf b-tree at offset 100.
         let mut page1 = vec![0u8; page_size as usize];
@@ -2218,6 +2226,65 @@ impl WritePager {
         let h = self.header_mut();
         h.largest_root_page = largest_root_page;
         h.incremental_vacuum = incremental_vacuum;
+        Ok(true)
+    }
+
+    /// Whether the database is still as [`create`](Self::create) left it —
+    /// in SQLite's terms the file is still empty, so its page size and text
+    /// encoding are not fixed: this pager created it, it is a single empty
+    /// `sqlite_schema` page with no schema change, user/application id,
+    /// free page or pending write, and it is not in WAL mode.
+    pub fn is_pristine(&self) -> bool {
+        if !self.created_fresh
+            || self.page_count.get() != 1
+            || self.wal.is_some()
+            || self.header.read_version == 2
+            || self.header.schema_cookie != 0
+            || self.header.user_version != 0
+            || self.header.application_id != 0
+            || self.header.freelist_count != 0
+            || self.overlay.keys().any(|&k| k != 1)
+        {
+            return false;
+        }
+        let Ok(p1) = self.read_page(1) else {
+            return false;
+        };
+        BtreePage::parse(Page::from_bytes(1, p1))
+            .is_ok_and(|bt| bt.page_type() == PageType::LeafTable && bt.num_cells() == 0)
+    }
+
+    /// Rewrite a [pristine](Self::is_pristine) database's page 1 with a new
+    /// `page_size` and/or text `encoding` (`sqlite3BtreeSetPageSize` and
+    /// `ENC(db)` before the first write). Returns `Ok(false)` (nothing
+    /// changed) when the database is no longer pristine or `page_size` is not
+    /// a valid page size (SQLite ignores those).
+    pub fn reshape_if_pristine(
+        &mut self,
+        page_size: Option<u32>,
+        encoding: Option<TextEncoding>,
+    ) -> Result<bool> {
+        if !self.is_pristine() {
+            return Ok(false);
+        }
+        let mut header = self.header.clone();
+        if let Some(ps) = page_size {
+            if !(512..=65536).contains(&ps) || !ps.is_power_of_two() {
+                return Ok(false);
+            }
+            header.page_size = ps;
+        }
+        if let Some(enc) = encoding {
+            header.text_encoding = enc;
+        }
+        if header == self.header {
+            return Ok(true);
+        }
+        let ps = header.page_size;
+        let mut page1 = vec![0u8; ps as usize];
+        header.write_to(&mut page1)?;
+        write_empty_leaf_header(&mut page1, HEADER_LEN, ps);
+        self.replace_image_with_page_size(vec![page1], ps as usize)?;
         Ok(true)
     }
 

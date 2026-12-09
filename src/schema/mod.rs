@@ -17,6 +17,7 @@
 
 use crate::btree::TableCursor;
 use crate::error::{Error, Result};
+use crate::format::TextEncoding;
 use crate::format::record::decode_record;
 use crate::pager::PageSource;
 use crate::sql::ast::Statement;
@@ -103,6 +104,11 @@ pub struct Schema {
     cookie: u32,
     /// A newer catalog that supersedes this one (see [`supersede`](Schema::supersede)).
     newer: OnceCell<Box<Schema>>,
+    // Text encoding (field appended at the end):
+    /// The header's text encoding when this catalog was read
+    /// (`SQLITE_UTF8` = 1, `SQLITE_UTF16LE` = 2, `SQLITE_UTF16BE` = 3; 0 for
+    /// a catalog not read from a file, i.e. UTF-8).
+    text_enc: u8,
 }
 
 impl Schema {
@@ -123,7 +129,18 @@ impl Schema {
             memo: RefCell::default(),
             cookie: pager.header().schema_cookie,
             newer: OnceCell::new(),
+            text_enc: match encoding {
+                TextEncoding::Utf8 => 1,
+                TextEncoding::Utf16Le => 2,
+                TextEncoding::Utf16Be => 3,
+            },
         })
+    }
+
+    /// The text encoding of the database this catalog was read from
+    /// (`ENC(db)`: 1 UTF-8, 2 UTF-16le, 3 UTF-16be).
+    pub fn text_enc(&self) -> u8 {
+        self.cur().text_enc.max(1)
     }
 
     /// Whether this catalog still matches `pager`'s schema: true when the
@@ -159,7 +176,7 @@ impl Schema {
         if let Some(stmt) = self.cur().parsed.borrow().get(sql) {
             return Ok(Rc::clone(stmt));
         }
-        let stmt = Rc::new(crate::sql::parse_one(sql)?);
+        let stmt = Rc::new(crate::sql::parser::parse_schema(sql)?);
         self.cur()
             .parsed
             .borrow_mut()

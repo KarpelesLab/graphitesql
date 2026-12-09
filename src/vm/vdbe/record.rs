@@ -88,6 +88,32 @@ pub fn serial_get(b: &[u8], serial_type: u32, dest: &mut Mem) {
     }
 }
 
+/// [`make_record`] in a UTF-16 database: the text of `mems` (UTF-8 in the
+/// registers) is stored in encoding `enc` (`sqlite3VdbeChangeEncoding`).
+#[cold]
+pub fn make_record_enc(
+    mems: &mut [Mem],
+    enc: u8,
+    file_format: u8,
+    st: &mut Vec<u32>,
+    out: &mut Vec<u8>,
+) {
+    let mut tmp: Vec<Mem> = mems.to_vec();
+    for m in &mut tmp {
+        if m.flags & MEM_STR != 0 && m.flags & MEM_NULL == 0 {
+            let mut z = Vec::with_capacity(m.z.len() * 2);
+            sqlite3_vdbe_mem_translate(&m.z, SQLITE_UTF8, enc, &mut z);
+            m.z = z;
+        }
+    }
+    make_record(&mut tmp, file_format, st, out);
+    // `MEM_IntReal` values stored as reals are converted in place, as in C.
+    for (m, t) in mems.iter_mut().zip(&tmp) {
+        m.flags = t.flags;
+        m.r = t.r;
+    }
+}
+
 /// `OP_MakeRecord` core: encode `mems` (affinity already applied) into `out`
 /// (cleared first). `file_format` is `p->minWriteFileFormat` (serial types 8
 /// and 9 are used only when it is >= 4). Values with `MEM_IntReal` that need
@@ -258,6 +284,7 @@ impl<'a> UnpackedRecord<'a> {
             self.cmp_kind = CMP_INT;
         } else if flags & (MEM_REAL | MEM_INTREAL | MEM_NULL | MEM_BLOB) == 0
             && flags & MEM_STR != 0
+            && ki.enc <= SQLITE_UTF8
             && ki
                 .a_coll
                 .first()
@@ -289,6 +316,9 @@ pub fn record_unpack(key_info: &KeyInfo, rec: &[u8], out: &mut Vec<Mem>) {
             let m = &mut out[u];
             if d + len <= rec.len() {
                 serial_get(&rec[d..], t, m);
+                if key_info.enc > SQLITE_UTF8 {
+                    m.text_from_enc(key_info.enc);
+                }
             } else {
                 m.set_null();
             }
@@ -302,15 +332,48 @@ pub fn record_unpack(key_info: &KeyInfo, rec: &[u8], out: &mut Vec<Mem>) {
     out.truncate(u);
 }
 
-/// `vdbeCompareMemString` on raw bytes: `a` is the record's text.
+/// `vdbeCompareMemString` on raw bytes: `a` is the record's text (in the
+/// key's encoding `key_info.enc`), `b` the key's (UTF-8).
 fn compare_text(key_info: &KeyInfo, i: usize, a: &[u8], b: &[u8]) -> i32 {
-    match key_info.a_coll.get(i).and_then(|c| c.as_ref()) {
+    let coll = key_info.a_coll.get(i).and_then(|c| c.as_ref());
+    if key_info.enc > SQLITE_UTF8 {
+        return compare_text_utf16(key_info.enc, coll, a, b);
+    }
+    match coll {
         Some(c) => coll_compare(c, a, b),
         None => match memcmp_prefix(a, b) {
             core::cmp::Ordering::Less => -1,
             core::cmp::Ordering::Greater => 1,
             core::cmp::Ordering::Equal => (a.len() as i64 - b.len() as i64).signum() as i32,
         },
+    }
+}
+
+/// [`compare_text`] in a UTF-16 database: a BINARY field compares the
+/// UTF-16 bytes, any other collating sequence (registered for UTF-8) the
+/// UTF-8 translations, as `vdbeCompareMemString` does.
+#[cold]
+fn compare_text_utf16(
+    enc: u8,
+    coll: Option<&crate::vm::schema::CollSeq>,
+    a: &[u8],
+    b: &[u8],
+) -> i32 {
+    match coll {
+        Some(c) if c.coll != Collation::Binary => {
+            let mut a8 = Vec::with_capacity(a.len());
+            sqlite3_vdbe_mem_translate(a, enc, SQLITE_UTF8, &mut a8);
+            coll_compare(c, &a8, b)
+        }
+        _ => {
+            let mut b16 = Vec::with_capacity(b.len() * 2);
+            sqlite3_vdbe_mem_translate(b, SQLITE_UTF8, enc, &mut b16);
+            match bytes_cmp(a, &b16) {
+                core::cmp::Ordering::Less => -1,
+                core::cmp::Ordering::Equal => 0,
+                core::cmp::Ordering::Greater => 1,
+            }
+        }
     }
 }
 
