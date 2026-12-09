@@ -1,8 +1,8 @@
 //! `PRAGMA pragma_list` / `module_list` / `compile_options` — introspection over
 //! graphite's own registries. Each returns non-empty, sensible rows with sqlite's
-//! column shape; the content is graphite's true capability set (not a copy of any
-//! particular sqlite build's list), so these are checked structurally, not
-//! byte-for-byte against the oracle.
+//! column shape; the content is graphite's true capability set. `function_list`
+//! and `module_list` list the oracle's entries graphite implements, in the
+//! oracle's (hash) order.
 
 #![cfg(feature = "std")]
 
@@ -79,7 +79,7 @@ fn compile_options_reports_enabled_features() {
 }
 
 #[test]
-fn function_list_is_populated_sorted_and_sqlite_shaped() {
+fn function_list_is_populated_and_sqlite_shaped() {
     let c = Connection::open_memory().unwrap();
     let r = c.query("PRAGMA function_list").unwrap();
     // Same six columns as sqlite's `PRAGMA function_list`.
@@ -92,10 +92,10 @@ fn function_list_is_populated_sorted_and_sqlite_shaped() {
         "expected many functions, got {}",
         r.rows.len()
     );
-
-    // Every row: builtin is 1, enc is utf8, type is one of s/a/w.
+    // Every row: enc is utf8, type is one of s/a/w; the built-in table
+    // (`builtin` 1) comes first, then the application-defined functions.
+    let mut seen_app = false;
     for row in &r.rows {
-        assert_eq!(row[1], Value::Integer(1), "builtin must be 1");
         assert_eq!(row[3], Value::Text("utf8".into()), "enc must be utf8");
         match &row[2] {
             Value::Text(t) => assert!(
@@ -104,14 +104,13 @@ fn function_list_is_populated_sorted_and_sqlite_shaped() {
             ),
             other => panic!("type must be text, got {other:?}"),
         }
+        match row[1] {
+            Value::Integer(1) => assert!(!seen_app, "built-ins come first"),
+            Value::Integer(0) => seen_app = true,
+            ref other => panic!("builtin must be 0/1, got {other:?}"),
+        }
     }
-
-    // Sorted by name (sqlite orders `function_list` alphabetically).
     let ns = names(&c, "PRAGMA function_list");
-    let mut sorted = ns.clone();
-    sorted.sort();
-    assert_eq!(ns, sorted, "function_list must be sorted by name");
-
     // A spread of functions graphite genuinely registers must be present.
     for want in [
         "abs",
@@ -124,6 +123,8 @@ fn function_list_is_populated_sorted_and_sqlite_shaped() {
         "row_number",
         "sqlite_compileoption_used",
         "sqlite_compileoption_get",
+        "regexp",
+        "sha3",
     ] {
         assert!(ns.iter().any(|n| n == want), "function_list missing {want}");
     }
@@ -137,38 +138,95 @@ fn function_list_is_populated_sorted_and_sqlite_shaped() {
 }
 
 #[test]
-fn function_list_reports_kind_and_arity() {
+fn function_list_reports_kind_arity_and_flags() {
     let c = Connection::open_memory().unwrap();
     let r = c.query("PRAGMA function_list").unwrap();
-    let find = |name: &str, kind: &str| -> Option<i64> {
-        r.rows.iter().find_map(|row| {
-            let n = if let Value::Text(t) = &row[0] {
-                t.to_string()
-            } else {
-                return None;
-            };
-            let k = if let Value::Text(t) = &row[2] {
-                t.to_string()
-            } else {
-                return None;
-            };
-            match row[4] {
-                Value::Integer(narg) if n == name && k == kind => Some(narg),
+    let find = |name: &str, kind: &str, narg: i64| -> Option<(i64, i64)> {
+        r.rows
+            .iter()
+            .find_map(|row| match (&row[0], &row[1], &row[2], &row[4], &row[5]) {
+                (
+                    Value::Text(n),
+                    Value::Integer(b),
+                    Value::Text(k),
+                    Value::Integer(a),
+                    Value::Integer(f),
+                ) if n == name && k == kind && *a == narg => Some((*b, *f)),
                 _ => None,
-            }
-        })
+            })
     };
-    // Scalar with a fixed arity.
-    assert_eq!(find("abs", "s"), Some(1));
-    // Variadic scalar reports -1.
-    assert_eq!(find("coalesce", "s"), Some(-1));
-    // Aggregate kind 'a'.
-    assert_eq!(find("sum", "a"), Some(1));
-    // Window kind 'w'.
-    assert_eq!(find("row_number", "w"), Some(0));
+    // (builtin, flags) as sqlite reports them: deterministic built-ins are
+    // innocuous (0x200000) and deterministic (0x800).
+    assert_eq!(find("abs", "s", 1), Some((1, 2_099_200)));
+    // Variadic built-ins keep the C table's nArg (`-4`: two or more).
+    assert_eq!(find("coalesce", "s", -4), Some((1, 2_099_200)));
+    // Every built-in aggregate is also a window function: type 'w'.
+    assert_eq!(find("sum", "w", 1), Some((1, 2_097_152)));
+    assert_eq!(find("row_number", "w", 0), Some((1, 2_097_152)));
     // min/max appear as both scalar and aggregate.
-    assert_eq!(find("min", "s"), Some(-1));
-    assert_eq!(find("min", "a"), Some(1));
+    assert_eq!(find("min", "s", -3), Some((1, 2_099_200)));
+    assert_eq!(find("min", "w", 1), Some((1, 2_097_152)));
+    // The shell-registered extension functions are not built in.
+    assert_eq!(find("regexp", "s", 2), Some((0, 2_099_200)));
+    // An application-defined function is listed too.
+    let mut c = Connection::open_memory().unwrap();
+    c.register_function("my_fn", |_| Ok(Value::Null));
+    let r = c.query("PRAGMA function_list").unwrap();
+    assert!(
+        r.rows
+            .iter()
+            .any(|row| row[0] == Value::Text("my_fn".into())
+                && row[1] == Value::Integer(0)
+                && row[4] == Value::Integer(-1))
+    );
+}
+
+/// `PRAGMA function_list` / `module_list` list the oracle's entries in its
+/// order, less the ones graphitesql does not implement.
+#[test]
+fn function_and_module_lists_follow_the_oracle_order() {
+    let Ok(out) = std::process::Command::new("sqlite3")
+        .arg(":memory:")
+        .arg("PRAGMA function_list; SELECT '--'; PRAGMA module_list")
+        .output()
+    else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (funcs, mods) = text.split_once("--\n").unwrap();
+    let c = Connection::open_memory().unwrap();
+    let ours = |sql: &str| -> Vec<String> {
+        c.query(sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| match v {
+                        Value::Text(t) => t.to_string(),
+                        Value::Integer(i) => i.to_string(),
+                        other => panic!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect()
+    };
+    for (sql, oracle) in [
+        ("PRAGMA function_list", funcs),
+        ("PRAGMA module_list", mods),
+    ] {
+        let got = ours(sql);
+        let want: Vec<String> = oracle
+            .lines()
+            .filter(|l| got.iter().any(|g| g == l))
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            got, want,
+            "{sql}: not the oracle's rows in the oracle's order"
+        );
+    }
 }
 
 /// The four introspection lists are also exposed as eponymous table-valued

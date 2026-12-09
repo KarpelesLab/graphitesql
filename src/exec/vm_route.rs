@@ -664,6 +664,9 @@ impl Connection {
     #[doc(hidden)]
     pub fn vm_compile_error(&self, sql: &str) -> Result<()> {
         let stmt = crate::sql::parse_one(sql)?;
+        if super::vm_route_ddl::is_ddl_kind(&stmt) {
+            return self.vm_compile_ddl_raw(&stmt, sql, false).map(|_| ());
+        }
         let cookie = self.backend.source().header().schema_cookie;
         let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie)?);
         let ctx = vm::codegen::PrepareCtx {
@@ -686,6 +689,27 @@ impl Connection {
     /// planner package: the VM's `EXPLAIN QUERY PLAN` of `stmt`, when it
     /// compiles there and its plan lines are all ported.
     pub(super) fn vm_explain_query_plan(&self, stmt: &Statement) -> Option<QueryResult> {
+        // DDL (compiled with its context): a program without OP_Explain
+        // has no plan lines.
+        // (CREATE TABLE … AS SELECT plans its SELECT.)
+        let ctas = matches!(stmt, Statement::CreateTable(ct) if ct.as_select.is_some());
+        if super::vm_route_ddl::is_ddl_kind(stmt) && !ctas {
+            let prog = self.vm_prepare_ddl(stmt, "", false)?;
+            if prog
+                .a_op
+                .iter()
+                .any(|op| op.opcode == vm::opcodes::OP_Explain)
+            {
+                return None;
+            }
+            return Some(QueryResult {
+                columns: ["id", "parent", "notused", "detail"]
+                    .iter()
+                    .map(|s| String::from(*s))
+                    .collect(),
+                rows: Vec::new(),
+            });
+        }
         self.vm_prepare(stmt)?;
         let cookie = self.backend.source().header().schema_cookie;
         let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie).ok()?);
@@ -711,6 +735,10 @@ impl Connection {
 
     /// The VM's `EXPLAIN` listing of `stmt`, when it compiles.
     pub(super) fn vm_explain(&self, stmt: &Statement) -> Option<QueryResult> {
+        // (DDL is compiled with its context by `vm_explain_ddl`.)
+        if super::vm_route_ddl::is_ddl_kind(stmt) {
+            return None;
+        }
         let prog = self.vm_prepare(stmt)?;
         let rows = prog
             .list()

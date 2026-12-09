@@ -1861,6 +1861,9 @@ impl<'v> VdbeExec<'v> {
                 OP_Savepoint => self.op_savepoint(op),
                 OP_Vacuum => self.op_vacuum(op)?,
                 OP_JournalMode => self.op_journal_mode(op)?,
+                OP_Checkpoint => self.op_checkpoint(op, env)?,
+                OP_IncrVacuum => self.op_incr_vacuum(op, env)?,
+                OP_SqlExec => self.op_sql_exec(op)?,
                 OP_MaxPgcnt => self.op_max_pgcnt(op, env)?,
                 OP_ParseSchema | OP_DropTable | OP_DropIndex | OP_DropTrigger => {
                     self.op_schema_changed()

@@ -44,35 +44,102 @@ fn stat_funcdef(name: &str, n_arg: i16) -> Rc<FuncDef> {
     })
 }
 
-/// `sqlite3Analyze`. `name` is the single name of `ANALYZE name` (the
-/// parser keeps only the object name of `ANALYZE schema.name`, so that form
-/// is declined).
-pub fn sqlite3_analyze(p: &mut Parse, name: Option<&str>) -> Result<()> {
-    if z_sql(p)?.contains('.') {
-        return Err(Error::Unsupported("vm: ANALYZE schema.name"));
-    }
-    match name {
-        // Form 1: every database but TEMP (graphite attaches none here).
-        None => analyze_database(p, 0)?,
-        Some(z) if z.eq_ignore_ascii_case("main") => analyze_database(p, 0)?,
-        Some(z) if z.eq_ignore_ascii_case("temp") => {
-            return Err(Error::Unsupported("vm: ANALYZE temp"));
+/// The names of `ANALYZE [nm [. dbnm]]` (`pName1`, `pName2`), from the
+/// statement text (the AST keeps only the object name).
+fn analyze_names(z: &str) -> Option<(Option<String>, Option<String>)> {
+    use crate::sql::token::Token;
+    let toks = crate::sql::token::tokenize(z).ok()?;
+    let mut it = toks.iter().map(|t| &t.token).skip(1);
+    let name = |t: Option<&Token>| match t {
+        Some(Token::Word(w) | Token::Ident(w) | Token::Str(w)) => Some(w.clone()),
+        _ => None,
+    };
+    match it.next() {
+        None | Some(Token::Semicolon) => Some((None, None)),
+        t1 => {
+            let a = name(t1)?;
+            if matches!(it.next(), Some(Token::Dot)) {
+                Some((Some(a), Some(name(it.next())?)))
+            } else {
+                Some((Some(a), None))
+            }
         }
-        Some(z) => {
-            // Form 3: an index, else a table.
-            let idx = p.schema.tables.iter().find_map(|t| {
-                t.p_index
-                    .iter()
-                    .find(|ix| ix.name.eq_ignore_ascii_case(z))
-                    .map(|ix| (Rc::clone(t), Rc::clone(ix)))
+    }
+}
+
+/// `sqlite3Analyze`.
+pub fn sqlite3_analyze(p: &mut Parse, _name: Option<&str>) -> Result<()> {
+    let (name1, name2) =
+        analyze_names(z_sql(p)?).ok_or(Error::Unsupported("vm: ANALYZE target shape"))?;
+    // sqlite3FindDb: "main" always names database 0.
+    let find_db = |p: &Parse, z: &str| {
+        p.find_db_name(z)
+            .or_else(|| z.eq_ignore_ascii_case("main").then_some(0))
+    };
+    match (name1.as_deref(), name2.as_deref()) {
+        // Form 1: analyze everything but TEMP.
+        (None, _) => {
+            for i in 0..p.n_db() {
+                if i != 1 {
+                    analyze_database(p, i)?;
+                }
+            }
+        }
+        // Form 2: the schema named.
+        (Some(z), None) if find_db(p, z).is_some() => {
+            let i_db = find_db(p, z).unwrap_or(0);
+            analyze_database(p, i_db)?;
+        }
+        // Form 3: an index, else a table.
+        (Some(z1), z2) => {
+            let (z_db, z) = match z2 {
+                Some(z2) => (Some(z1), z2),
+                None => (None, z1),
+            };
+            if let Some(d) = z_db
+                && find_db(p, d).is_none()
+            {
+                p.error_msg(format!("unknown database {d}"));
+                return Ok(());
+            }
+            let order = p.db_search_order(z_db);
+            let idx = order.iter().find_map(|&i| {
+                p.db_schema(i).tables.iter().find_map(|t| {
+                    t.p_index
+                        .iter()
+                        .find(|ix| ix.name.eq_ignore_ascii_case(z))
+                        .map(|ix| (Rc::clone(t), Rc::clone(ix)))
+                })
             });
+            let tab = order
+                .iter()
+                .find_map(|&i| p.db_schema(i).find_table(z).map(Rc::clone));
             if let Some((tab, ix)) = idx {
                 analyze_table(p, &tab, Some(&ix))?;
-            } else if let Some(tab) = p.schema.find_table(z).map(Rc::clone) {
+            } else if let Some(tab) = tab {
                 analyze_table(p, &tab, None)?;
-            } else {
-                // A view, virtual table, unmodelled index or a missing name.
+            } else if let Some(i) = super::build::schema_table_db(p, z_db, z) {
+                // The catalog table (its statistics are skipped).
+                let mut t = super::ddl::schema_table_of(i)?;
+                t.i_db = i;
+                analyze_table(p, &Rc::new(t), None)?;
+            } else if order.iter().any(|&i| {
+                let s = p.db_schema(i);
+                s.find_view(z).is_some()
+                    || s.has_unported(z)
+                    || super::ddl::db_objects(p, i)
+                        .iter()
+                        .any(|o| o.name.eq_ignore_ascii_case(z))
+            }) {
+                // A view, virtual table or unmodelled object.
                 return Err(Error::Unsupported("vm: ANALYZE of an unmodelled object"));
+            } else {
+                // sqlite3LocateTable
+                p.error_msg(match z_db {
+                    Some(d) => format!("no such table: {d}.{z}"),
+                    None => format!("no such table: {z}"),
+                });
+                return Ok(());
             }
         }
     }
@@ -83,6 +150,10 @@ pub fn sqlite3_analyze(p: &mut Parse, name: Option<&str>) -> Result<()> {
 
 /// `analyzeDatabase`.
 fn analyze_database(p: &mut Parse, i_db: i32) -> Result<()> {
+    if i_db == 1 && !p.ddl.temp_open {
+        // sqlite3OpenTempDatabase: graphitesql creates TEMP elsewhere.
+        return Err(Error::Unsupported("vm: ANALYZE temp"));
+    }
     let tables = tbl_hash(p, i_db)?;
     p.begin_write_operation(false, i_db);
     let i_stat_cur = p.n_tab;
@@ -101,7 +172,7 @@ fn analyze_database(p: &mut Parse, i_db: i32) -> Result<()> {
 
 /// `analyzeTable`.
 fn analyze_table(p: &mut Parse, tab: &Rc<Table>, only_idx: Option<&Rc<Index>>) -> Result<()> {
-    let i_db = 0;
+    let i_db = tab.i_db.max(0);
     p.begin_write_operation(false, i_db);
     let i_stat_cur = p.n_tab;
     p.n_tab += 3;
@@ -139,9 +210,7 @@ fn open_stat_table(
     let mut a_root = [0i32; 3];
     let mut a_create_tbl = [0u16; 3];
     for (i, (z_tab, z_cols)) in A_TABLE.iter().enumerate() {
-        let root = p
-            .ddl
-            .objects
+        let root = super::ddl::db_objects(p, i_db)
             .iter()
             .find(|o| {
                 o.obj_type == crate::schema::ObjectType::Table && o.name.eq_ignore_ascii_case(z_tab)
@@ -150,7 +219,8 @@ fn open_stat_table(
         match root {
             None => {
                 if i < N_TO_OPEN {
-                    sqlite3_nested_parse(p, &format!("CREATE TABLE \"main\".{z_tab}({z_cols})"))?;
+                    let db = super::ddl::db_prefix(p, i_db);
+                    sqlite3_nested_parse(p, &format!("CREATE TABLE {db}.{z_tab}({z_cols})"))?;
                     a_root[i] = p.ddl.reg_root;
                     a_create_tbl[i] = OPFLAG_P2ISREG;
                 }
@@ -159,7 +229,8 @@ fn open_stat_table(
                 a_root[i] = tnum as i32;
                 if let Some(z) = z_where {
                     let sql = format!(
-                        "DELETE FROM \"main\".{z_tab} WHERE {z_where_type}={}",
+                        "DELETE FROM {}.{z_tab} WHERE {z_where_type}={}",
+                        super::ddl::db_prefix(p, i_db),
                         super::ddl::quote_q(Some(z))
                     );
                     sqlite3_nested_parse(p, &sql)?;
@@ -221,7 +292,7 @@ fn analyze_one_table(
     if tab.name.len() >= 7 && tab.name[..7].eq_ignore_ascii_case("sqlite_") {
         return Ok(());
     }
-    let i_db = 0;
+    let i_db = tab.i_db.max(0);
     if !super::auth::auth_check_db(p, super::auth::action::ANALYZE, &tab.name, None, i_db)? {
         return Ok(());
     }

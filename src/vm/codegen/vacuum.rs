@@ -26,7 +26,7 @@ pub fn sqlite3_vacuum(p: &mut Parse, nm: Option<&str>, into: Option<&ast::Expr>)
     let mut i_db = 0;
     if let Some(nm) = nm {
         // sqlite3TwoPartName(pNm, pNm) → sqlite3FindDb.
-        i_db = match sqlite3_find_db(nm) {
+        i_db = match sqlite3_find_db(nm).or_else(|| p.find_db_name(nm)) {
             Some(i) => i,
             None => {
                 p.error_msg(format!("unknown database {nm}"));
@@ -35,6 +35,10 @@ pub fn sqlite3_vacuum(p: &mut Parse, nm: Option<&str>, into: Option<&ast::Expr>)
         };
     }
     if i_db != 1 || into.is_some() {
+        if i_db >= 2 {
+            // graphitesql's VACUUM rebuilds the main database only.
+            return Err(Error::Unsupported("vm: VACUUM of an attached database"));
+        }
         if i_db == 1 {
             // sqlite3OpenTempDatabase
             return Err(Error::Unsupported("vm: VACUUM temp INTO"));

@@ -521,3 +521,13 @@ pub fn builtin_names() -> Vec<&'static str> {
         .map(|e| e.0)
         .collect()
 }
+
+/// The built-in table for `PRAGMA function_list` (DDL area): `(zName, nArg,
+/// funcFlags, type)` of every entry, in `BUILTINS` order (func.c's
+/// `aBuiltinFunc[]`, then window.c, date.c, json.c and alter.c), `type`
+/// being `'w'` for a definition with `xValue` and `'s'` for a scalar.
+pub fn builtin_defs() -> impl Iterator<Item = (&'static str, i16, u32, char)> {
+    BUILTINS
+        .iter()
+        .map(|e| (e.0, e.1, e.2, if e.4 == WAgg { 'w' } else { 's' }))
+}

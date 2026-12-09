@@ -259,7 +259,7 @@ fn table_info_default_value_is_sql_text() {
 #[test]
 fn analysis_limit_and_optimize() {
     // `PRAGMA analysis_limit` round-trips an advisory ANALYZE sample cap (graphite
-    // always analyzes fully), clamping a negative value to 0 and echoing the new
+    // always analyzes fully), ignoring a negative value and echoing the new
     // value from the set form — exactly like sqlite. `PRAGMA optimize` is a no-op
     // that returns no rows. Verified against the sqlite3 CLI where available.
     let c = Connection::open_memory().unwrap();
@@ -277,7 +277,8 @@ fn analysis_limit_and_optimize() {
     );
     assert_eq!(
         c.query("PRAGMA analysis_limit=-5").unwrap().rows,
-        vec![vec![Value::Integer(0)]]
+        // A negative value leaves the limit unchanged.
+        vec![vec![Value::Integer(100)]]
     );
     assert!(c.query("PRAGMA optimize").unwrap().rows.is_empty());
 

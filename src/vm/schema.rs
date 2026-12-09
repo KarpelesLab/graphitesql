@@ -590,10 +590,10 @@ pub struct VmSchema {
     /// The database index of this schema (`sqlite3SchemaToIndex`): 0 main,
     /// 1 TEMP, 2.. the attached databases. Every table carries it too.
     pub i_db: i32,
-    /// Lower-cased names of the tables of *other* databases that several
-    /// triggers of this (TEMP) schema fire on while its trigger hash has
-    /// buckets: `sqlite3TriggerList` merges those in a hash order this port
-    /// does not reproduce, so statements on such a table decline.
+    /// The names of every trigger of this (TEMP) schema, in
+    /// `sqlite_temp_schema` order: the insertion order of its `trigHash`,
+    /// whose iteration order `sqlite3TriggerList` merges the TEMP triggers
+    /// on a table of another database in.
     pub cross_triggers: Vec<String>,
     // -- virtual-table area (vtab.c) --
     /// The virtual tables of the schema whose module the VM implements,
@@ -677,37 +677,14 @@ impl VmSchema {
                 t.i_db = i_db;
                 t.token += (i_db as usize) << 20;
             }
-            // A TEMP trigger may fire on a table of another database
-            // (`ON main.t`, or a name no TEMP table has). `sqlite3TriggerList`
-            // takes those in the hash order of the TEMP triggers, which is
-            // reproduced (newest first) only while the hash has no buckets
-            // (fewer than 5 triggers): with more, a table two of them fire
-            // on is listed here and its DML declines.
+            // The TEMP trigger hash's keys, in insertion order.
             if i_db == 1 {
-                let mut cross: Vec<String> = Vec::new();
-                let n_trig = schema
+                s.cross_triggers = schema
                     .objects()
                     .iter()
                     .filter(|o| o.obj_type == ObjectType::Trigger)
-                    .count();
-                for obj in schema.objects() {
-                    if obj.obj_type != ObjectType::Trigger {
-                        continue;
-                    }
-                    let other = obj.sql.as_deref().is_some_and(trigger_on_other_db);
-                    if other
-                        || !s
-                            .tables
-                            .iter()
-                            .any(|t| t.name.eq_ignore_ascii_case(&obj.tbl_name))
-                    {
-                        let n = obj.tbl_name.to_ascii_lowercase();
-                        if n_trig >= 5 && cross.contains(&n) && !s.cross_triggers.contains(&n) {
-                            s.cross_triggers.push(n.clone());
-                        }
-                        cross.push(n);
-                    }
-                }
+                    .map(|o| o.name.clone())
+                    .collect();
             }
             Ok(s)
         })
@@ -860,26 +837,6 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
         enc: schema.text_enc(),
         generation: 0,
     })
-}
-
-/// Whether the `CREATE TRIGGER` text `sql` (of the TEMP catalog) names
-/// its table with a database other than `temp` (`ON main.t`).
-fn trigger_on_other_db(sql: &str) -> bool {
-    use crate::sql::token::Token;
-    let Ok(toks) = crate::sql::token::tokenize(sql) else {
-        return true;
-    };
-    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
-    let Some(on) = toks.iter().position(|t| word(&t.token, "on")) else {
-        return true;
-    };
-    match (toks.get(on + 1), toks.get(on + 2)) {
-        (Some(q), Some(d)) if d.token == Token::Dot => match &q.token {
-            Token::Word(x) | Token::Ident(x) => !x.eq_ignore_ascii_case("temp"),
-            _ => true,
-        },
-        _ => false,
-    }
 }
 
 /// Link `ix` into `t.pIndex` the way the tail of `sqlite3CreateIndex` does:

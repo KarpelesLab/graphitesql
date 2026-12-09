@@ -2021,7 +2021,11 @@ impl Shell {
             match conn.query_params(sql, &params) {
                 Ok(result) => self.emit_result(conn, sql, &result),
                 Err(graphitesql::Error::Unsupported(m)) if m.contains("use execute()") => {
-                    if has_returning(sql) {
+                    if is_pragma(sql) {
+                        // A pragma that writes: its rows come from the run.
+                        let result = conn.execute_pragma(sql, &params)?;
+                        self.emit_result(conn, sql, &result);
+                    } else if has_returning(sql) {
                         let result = conn.execute_returning(sql, &params)?;
                         self.emit_result(conn, sql, &result);
                     } else {
@@ -2036,6 +2040,20 @@ impl Shell {
             self.record_changes(result.rows.len());
             self.emit_result(conn, sql, &result);
         } else {
+            if is_pragma(sql) {
+                // A pragma setter on the VM returns its rows from the run.
+                let result = conn.execute_pragma(sql, &params)?;
+                if !result.columns.is_empty() {
+                    self.emit_result(conn, sql, &result);
+                    return Ok(());
+                }
+                if let Some(getter) = pragma_setter_result_query(sql)
+                    && let Ok(result) = conn.query(&getter)
+                {
+                    self.emit_result(conn, sql, &result);
+                }
+                return Ok(());
+            }
             match conn.execute_params(sql, &params) {
                 Ok(n) => {
                     if is_dml(sql) {
@@ -4916,6 +4934,14 @@ fn returns_rows(sql: &str) -> bool {
         word.as_str(),
         "SELECT" | "PRAGMA" | "WITH" | "VALUES" | "EXPLAIN"
     )
+}
+
+/// Whether `sql` is a `PRAGMA` statement.
+fn is_pragma(sql: &str) -> bool {
+    sql.trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .find(|w| !w.is_empty())
+        .is_some_and(|w| w.eq_ignore_ascii_case("PRAGMA"))
 }
 
 /// Whether `sql` is a data-modification statement (INSERT/UPDATE/DELETE/REPLACE,

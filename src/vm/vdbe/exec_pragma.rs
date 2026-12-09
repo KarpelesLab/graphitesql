@@ -59,8 +59,8 @@ impl VdbeExec<'_> {
         let mx_err = (self.a_mem[op.p1 as usize].i + 1).max(0) as usize;
         let mut problems: Vec<String> = Vec::new();
         let mut counts: Vec<Option<i64>> = Vec::with_capacity(a_root.len());
-        if op.p5 == 0 {
-            let src: &dyn PageSource = match &env.main {
+        if env.has_db(i32::from(op.p5)) {
+            let src: &dyn PageSource = match env.db(i32::from(op.p5)) {
                 PagerRef::Read(p) => *p,
                 PagerRef::Write(w) => &**w,
             };
@@ -92,7 +92,7 @@ impl VdbeExec<'_> {
                 }
             }
         } else {
-            // The (empty) TEMP database.
+            // The TEMP database before its creation: empty.
             for &root in a_root {
                 counts.push((root != 0).then_some(0));
             }
@@ -131,6 +131,64 @@ impl VdbeExec<'_> {
         };
         let wp = super::exec::ephemeral_pager()?;
         self.open_ephemeral(op.p1, n_field as u16, None, wp)
+    }
+
+    /// `case OP_Checkpoint` (`PRAGMA wal_checkpoint`): checkpoint database
+    /// P1 (every database when P1 is `SQLITE_MAX_DB`) in mode P2 and store
+    /// `busy, log, checkpointed` in `r[P3..P3+3]` (`sqlite3Checkpoint`: the
+    /// log sizes are the first checkpointed database's). A database not in
+    /// WAL mode reports `0, -1, -1`.
+    pub(super) fn op_checkpoint(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        use crate::pager::write::CheckpointMode;
+        /// `SQLITE_MAX_DB`.
+        const SQLITE_MAX_DB: i32 = 12;
+        let mode = match op.p2 {
+            0 => CheckpointMode::Passive,
+            1 => CheckpointMode::Full,
+            2 => CheckpointMode::Restart,
+            3 => CheckpointMode::Truncate,
+            _ => return Err(Error::Unsupported("vm: SQLITE_CHECKPOINT_NOOP")),
+        };
+        let mut a_res = [0i64, -1, -1];
+        let mut first = true;
+        let n_db = 1 + env.aux.len() as i32;
+        for i in 0..n_db {
+            if (i != op.p1 && op.p1 != SQLITE_MAX_DB) || !env.has_db(i) {
+                continue;
+            }
+            if let PagerRef::Write(w) = env.db_mut(i) {
+                let (busy, log, ckpt) = w.checkpoint_mode(mode)?;
+                if busy != 0 {
+                    a_res[0] = 1;
+                }
+                if first {
+                    a_res[1] = log;
+                    a_res[2] = ckpt;
+                }
+            }
+            // (A read-only database is not in WAL mode: the router runs
+            // the program on the writers otherwise.)
+            first = false;
+        }
+        for (i, v) in a_res.into_iter().enumerate() {
+            self.a_mem[op.p3 as usize + i].set_int(v);
+        }
+        Ok(())
+    }
+
+    /// `case OP_IncrVacuum`: one step of `sqlite3BtreeIncrVacuum` on
+    /// database P1 (a free page moved off the end of the file); jump to P2
+    /// when there is nothing left to do.
+    pub(super) fn op_incr_vacuum(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        let PagerRef::Write(w) = env.db_mut(op.p1) else {
+            return Err(Error::Unsupported(
+                "vm: OP_IncrVacuum on a read-only database",
+            ));
+        };
+        if w.incremental_vacuum(1)? == 0 {
+            self.pc = op.p2;
+        }
+        Ok(())
     }
 
     /// `case OP_MaxPgcnt` (`PRAGMA max_page_count`): `r[P2]` = the pager's

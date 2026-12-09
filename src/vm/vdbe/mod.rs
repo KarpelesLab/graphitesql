@@ -133,6 +133,10 @@ pub struct Vdbe {
     /// `SQLITE_UTF16LE` / `SQLITE_UTF16BE`, the encoding of the text in the
     /// records the program reads and writes.
     pub enc: u8,
+    // -- DDL area (PRAGMA) --
+    /// The changes `sqlite3Pragma` made to the connection while compiling
+    /// the program, for the router to carry out.
+    pub pragma_effects: Vec<crate::vm::codegen::pragma::PragmaEffect>,
 }
 
 /// A trigger sub-program (`struct SubProgram`, vdbeInt.h), run by

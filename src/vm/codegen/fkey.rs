@@ -539,12 +539,8 @@ pub fn sqlite3_fk_check(
     if !fk_enabled(p) {
         return Ok(());
     }
-    if p.trig.disable_triggers {
-        // Only DROP TABLE codes with triggers disabled; not ported.
-        return Err(Error::Unsupported(
-            "vm: foreign keys with triggers disabled",
-        ));
-    }
+    // isIgnoreErrors: a table being dropped (sqlite3FkDropTable's DELETE).
+    let is_ignore_errors = p.trig.disable_triggers;
     // The keys for which `tab` is the child: immediate keys, then deferred.
     for i_pass in 0..2 {
         for fk in &tab.p_fkey {
@@ -565,12 +561,25 @@ pub fn sqlite3_fk_check(
                     if tab_schema.has_unported(&fk.z_to) {
                         return Err(Error::Unsupported("vm: foreign key parent not modelled"));
                     }
+                    if is_ignore_errors {
+                        // The parent is missing: behave as if it were empty
+                        // (decrement the counter for each non-NULL key).
+                        let i_jump = p.v.current_addr() + i_from.len() as i32 + 1;
+                        for &c in &i_from {
+                            p.v.add_op2(OP_IsNull, c + reg_old + 1, i_jump);
+                        }
+                        p.v.add_op2(OP_FkCounter, i32::from(fk.is_deferred), -1);
+                        continue;
+                    }
                     let msg = format!("no such table: {}.{}", p.db_name(tab.i_db.max(0)), fk.z_to);
                     p.error_msg(msg.clone());
                     return Err(Error::Error(msg));
                 }
             };
             let Some((idx, ai_free)) = sqlite3_fk_locate_index(p, &p_to, fk, true)? else {
+                if is_ignore_errors {
+                    continue;
+                }
                 return Err(Error::Unsupported("vm: foreign key mismatch"));
             };
             let mut ai_col = ai_free.unwrap_or_else(|| vec![i_from[0]]);

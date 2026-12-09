@@ -159,8 +159,7 @@ pub enum Located {
 /// `z_db.z_name`, or for an unqualified name the first database holding it
 /// (TEMP, main, then the attached ones; only [`Parse::fixed_db`] inside a
 /// view or trigger of another database). `Unsupported` for an object this
-/// port does not model, or a table a TEMP trigger of another database fires
-/// on (`sqlite3TriggerList`'s merge of those is not ported).
+/// port does not model.
 pub fn sqlite3_locate_db(p: &Parse, z_db: Option<&str>, z_name: &str) -> Result<Located> {
     let order: Vec<i32> = match (z_db, p.fixed_db()) {
         (Some(z), _) => p.find_db_name(z).into_iter().collect(),
@@ -170,16 +169,6 @@ pub fn sqlite3_locate_db(p: &Parse, z_db: Option<&str>, z_name: &str) -> Result<
     for i_db in order {
         let s = p.db_schema(i_db);
         if let Some(t) = s.find_table(z_name) {
-            if i_db != 1
-                && p.a_db().first().is_some_and(|temp| {
-                    temp.schema
-                        .cross_triggers
-                        .iter()
-                        .any(|n| n.eq_ignore_ascii_case(z_name))
-                })
-            {
-                return Err(Error::Unsupported("vm: TEMP trigger on another database"));
-            }
             return Ok(Located::Table(Rc::clone(t)));
         }
         if s.find_view(z_name).is_some() {

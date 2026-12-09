@@ -92,6 +92,12 @@ pub struct DdlParse {
     pub aux_objects: Vec<Vec<SchemaObject>>,
     /// Whether the TEMP database is open (`db->aDb[1].pBt != 0`).
     pub temp_open: bool,
+    /// `PRAGMA`: the connection state `sqlite3Pragma` reads (`None`: the
+    /// defaults of a new connection).
+    pub pragma_conn: Option<super::pragma::PragmaConn>,
+    /// The iteration order of each database's `tblHash` (by `iDb`), as
+    /// the connection's history left it (`None`: a fresh load's).
+    pub tbl_hash_order: Vec<Option<Vec<String>>>,
 }
 
 impl Default for DdlParse {
@@ -110,6 +116,8 @@ impl Default for DdlParse {
             analysis_limit: 0,
             aux_objects: Vec::new(),
             temp_open: false,
+            pragma_conn: None,
+            tbl_hash_order: Vec::new(),
         }
     }
 }
@@ -1165,6 +1173,66 @@ fn trigger_list_objs(p: &Parse, i_db: i32, z_tab: &str) -> Result<Vec<(i32, Stri
 }
 
 /// `DROP TABLE` / `DROP VIEW` (`sqlite3DropTable` + `sqlite3CodeDropTable`).
+/// `sqlite3FkDropTable`: with foreign keys enforced, dropping a parent
+/// table first deletes its rows (`DELETE FROM tbl`, triggers disabled) so
+/// the child keys it leaves dangling are counted, and halts on an immediate
+/// violation before the schema changes.
+fn sqlite3_fk_drop_table(p: &mut Parse, d: &ast::Drop, i_db: i32, tab: &Table) -> Result<()> {
+    use super::fkey::{SQLITE_CONSTRAINT_FOREIGNKEY, sqlite3_fk_references};
+    /// `P5_ConstraintFK`.
+    const P5_CONSTRAINT_FK: u16 = 4;
+    use super::trigger::{SQLITE_DeferFKs, SQLITE_ForeignKeys};
+    let flags = p.trig.db_flags;
+    if flags & SQLITE_ForeignKeys == 0 {
+        return Ok(());
+    }
+    let mut tab = tab.clone();
+    tab.i_db = i_db;
+    let mut i_skip = 0;
+    if sqlite3_fk_references(p, &tab)?.is_empty() {
+        // A deferred constraint with this table as the child: jump over the
+        // DELETE when no deferred constraint is outstanding.
+        if !tab.p_fkey.iter().any(|k| k.is_deferred) && flags & SQLITE_DeferFKs == 0 {
+            return Ok(());
+        }
+        i_skip = p.make_label();
+        p.v.add_op2(OP_FkIfZero, 1, i_skip);
+    }
+    let del = ast::Delete {
+        ctes: Vec::new(),
+        table: d.name.clone(),
+        schema: d.schema.clone(),
+        alias: None,
+        index_hint: None,
+        where_clause: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        returning: Vec::new(),
+    };
+    let saved = p.trig.disable_triggers;
+    p.trig.disable_triggers = true;
+    let r = super::delete::sqlite3_delete_from(p, &del);
+    p.trig.disable_triggers = saved;
+    r?;
+    if flags & SQLITE_DeferFKs == 0 {
+        p.v.add_op2(OP_FkIfZero, 0, p.v.current_addr() + 2);
+        super::insert::sqlite3_halt_constraint(
+            p,
+            SQLITE_CONSTRAINT_FOREIGNKEY,
+            crate::vm::schema::OE_ABORT,
+            "",
+            P5_CONSTRAINT_FK,
+        );
+        let last = p.v.current_addr() - 1;
+        p.v.change_p4(last, crate::vm::vdbe::P4::NotUsed);
+    }
+    if i_skip != 0 {
+        p.resolve_label(i_skip);
+    }
+    Ok(())
+}
+
 pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result<()> {
     // The catalog tables are found by sqlite3LocateTable even though they
     // have no sqlite_schema row: tableMayNotBeDropped reports them.
@@ -1245,8 +1313,11 @@ pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result
     p.begin_write_operation(true, i_db);
     if !is_view {
         sqlite3_clear_stat_tables(p, i_db, "tbl", &obj.name)?;
-        // sqlite3FkDropTable: foreign-key enforcement keeps the statement on
-        // the legacy engine.
+        if vtab.is_none()
+            && let Some(t) = &tab
+        {
+            sqlite3_fk_drop_table(p, d, i_db, t)?;
+        }
     }
     // sqlite3CodeDropTable
     p.begin_write_operation(true, i_db);
@@ -1578,88 +1649,92 @@ pub fn sqlite3_create_trigger(p: &mut Parse, ct: &ast::CreateTrigger) -> Result<
     Ok(())
 }
 
-/// `REINDEX` (`sqlite3Reindex`). SQLite visits the tables in hash order;
-/// this port only takes the statements whose rebuilt indexes all belong to
-/// one table, where that order does not show.
+/// `REINDEX` (`sqlite3Reindex`): every index matching the target is
+/// rebuilt, the databases and their tables visited in `tblHash` order.
 pub fn sqlite3_reindex(p: &mut Parse, schema: Option<&str>, name: Option<&str>) -> Result<()> {
-    let unsupported = || Error::Unsupported("vm: REINDEX shape not ported");
-    check_main_schema(schema)?;
-    // Every index of the database, and which of them are rebuilt.
+    use super::pragma::{HashTab, tbl_hash};
     let all = name.is_none();
     let z = name.unwrap_or("");
+    // sqlite3TwoPartName
+    let i_re_db = match schema {
+        None => None,
+        Some(d) => match p.find_db_name(d) {
+            Some(i) => Some(i),
+            None => {
+                p.error_msg(format!("unknown database {d}"));
+                return Ok(());
+            }
+        },
+    };
+    let z_db = i_re_db.map(|i| String::from(p.db_name(i)));
+    let mut b_match = all;
+    let mut is_expr_idx = false;
     let mut z_coll = None;
+    let mut re_tab: Option<(i32, String)> = None;
+    let mut re_index: Option<(i32, String)> = None;
     if !all {
-        if schema.is_none() && z.eq_ignore_ascii_case("expressions") {
-            return Err(unsupported());
+        if z_db.is_none() && z.eq_ignore_ascii_case("expressions") {
+            is_expr_idx = true;
+            b_match = true;
         }
-        if schema.is_none() && crate::vm::schema::sqlite3_locate_coll_seq(z).is_some() {
+        if z_db.is_none() && crate::vm::schema::sqlite3_locate_coll_seq(z).is_some() {
             z_coll = Some(z);
+            b_match = true;
+        }
+        if z_coll.is_none() {
+            // sqlite3FindTable / sqlite3FindIndex (TEMP, main, then the
+            // attached databases, unless one is named).
+            let order = p.db_search_order(z_db.as_deref());
+            for &i in &order {
+                if re_tab.is_none()
+                    && let Some(o) = find_table_obj_in(p, i, z)
+                {
+                    re_tab = Some((i, o.name.clone()));
+                }
+            }
+            for &i in &order {
+                if re_index.is_none()
+                    && let Some(o) = find_index_obj_in(p, i, z)
+                {
+                    re_index = Some((i, o.name.clone()));
+                }
+            }
+            // The catalog tables (no indexes to rebuild).
+            if re_tab.is_none() && super::build::schema_table_db(p, z_db.as_deref(), z).is_some() {
+                b_match = true;
+            }
+            b_match |= re_tab.is_some() || re_index.is_some();
         }
     }
-    let re_tab = if z_coll.is_none() && !all {
-        find_table_obj(p, z).map(|o| o.name.clone())
-    } else {
-        None
-    };
-    let re_index = if z_coll.is_none() && !all {
-        find_index_obj_in(p, 0, z).map(|o| o.name.clone())
-    } else {
-        None
-    };
-    if !all && z_coll.is_none() && re_tab.is_none() && re_index.is_none() {
-        // "unable to identify the object to be reindexed"
-        return Err(unsupported());
-    }
-    // Whether index `ix` (of table `t`) is rebuilt.
-    let hit = |t: &str, ix: &Index| {
-        all || re_tab.as_deref().is_some_and(|z| t.eq_ignore_ascii_case(z))
-            || re_index
-                .as_deref()
-                .is_some_and(|z| ix.name.eq_ignore_ascii_case(z))
-            || z_coll.is_some_and(|c| {
-                (0..ix.n_column as usize).any(|i| ix.coll_name(i).eq_ignore_ascii_case(c))
-            })
-    };
-    // The tables owning a rebuilt index: every index of the database must be
-    // modelled (a WITHOUT ROWID table's PRIMARY KEY index has no
-    // sqlite_schema row, so the VM schema is the list).
-    let mut owners: Vec<String> = Vec::new();
-    for o in p
-        .ddl
-        .objects
-        .iter()
-        .filter(|o| o.obj_type == ObjectType::Index)
-    {
-        if !p.schema.find_table(&o.tbl_name).is_some_and(|t| {
-            t.p_index
-                .iter()
-                .any(|ix| ix.name.eq_ignore_ascii_case(&o.name))
-        }) {
-            return Err(unsupported());
-        }
-    }
-    for t in &p.schema.tables {
-        if t.p_index.iter().any(|ix| hit(&t.name, ix))
-            && !owners.iter().any(|o| o.eq_ignore_ascii_case(&t.name))
-        {
-            owners.push(t.name.clone());
-        }
-    }
-    if owners.len() > 1 {
-        return Err(unsupported());
-    }
-    let Some(owner) = owners.pop() else {
+    if !b_match {
+        p.error_msg(String::from(
+            "unable to identify the object to be reindexed",
+        ));
         return Ok(());
+    }
+    let same = |o: &Option<(i32, String)>, i: i32, n: &str| {
+        o.as_ref()
+            .is_some_and(|(d, z)| *d == i && z.eq_ignore_ascii_case(n))
     };
-    let tab = p
-        .schema
-        .find_table(&owner)
-        .map(Rc::clone)
-        .ok_or_else(unsupported)?;
-    for ix in tab.p_index.clone() {
-        if hit(&tab.name, &ix) {
-            p.begin_write_operation(false, 0);
-            sqlite3_refill_index(p, &tab, &ix, -1)?;
+    for i_db in 0..p.n_db() {
+        if i_re_db.is_some_and(|r| r != i_db) {
+            continue;
+        }
+        for t in tbl_hash(p, i_db)? {
+            let HashTab::Table(tab) = t else { continue };
+            for ix in tab.p_index.clone() {
+                if all
+                    || same(&re_tab, i_db, &tab.name)
+                    || same(&re_index, i_db, &ix.name)
+                    || (is_expr_idx && ix.b_has_expr)
+                    || z_coll.is_some_and(|c| {
+                        (0..ix.n_column as usize).any(|k| ix.coll_name(k).eq_ignore_ascii_case(c))
+                    })
+                {
+                    p.begin_write_operation(false, i_db);
+                    sqlite3_refill_index(p, &tab, &ix, -1)?;
+                }
+            }
         }
     }
     Ok(())

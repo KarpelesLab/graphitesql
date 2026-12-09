@@ -83,6 +83,32 @@ pub struct DdlExec {
     /// (the catalog of the connection, which the program's own
     /// `sqlite_schema` writes do not change until then).
     pub rename_schema: Option<alloc::rc::Rc<crate::schema::Schema>>,
+    // PRAGMA area (added at the end).
+    /// Input (`OP_JournalMode`): the journal of each database, by `iDb`
+    /// (`None`: not open, or not supplied: `journal_mode` is main's).
+    pub journal_dbs: alloc::vec::Vec<Option<JournalDb>>,
+    /// Output: the journal-mode changes `OP_JournalMode` made, `(iDb,
+    /// mode)`, for the caller to carry out on the pagers.
+    pub journal_changes: alloc::vec::Vec<(i32, &'static str)>,
+    /// Output: the statements `OP_SqlExec` ran, `(P1, P2, SQL)`, for the
+    /// caller to run once the program halts (`PRAGMA optimize`'s
+    /// `ANALYZE`s, which change nothing the rest of the program reads).
+    pub sql_exec: alloc::vec::Vec<(i32, i32, String)>,
+}
+
+/// The journal of one database, as `OP_JournalMode` reads it from its
+/// pager.
+#[derive(Debug, Clone, Copy)]
+pub struct JournalDb {
+    /// `sqlite3PagerGetJournalMode`: the mode's name.
+    pub mode: &'static str,
+    /// `pPager->memDb` (or a temporary file: no WAL).
+    pub mem: bool,
+    /// `sqlite3PagerWalSupported`: the pager can open a WAL.
+    pub wal_ok: bool,
+    /// `sqlite3PagerOkToChangeJournalMode`: no write transaction has
+    /// changed the database yet.
+    pub can_change: bool,
 }
 
 impl Default for DdlExec {
@@ -95,6 +121,9 @@ impl Default for DdlExec {
             stat_accums: alloc::vec::Vec::new(),
             rename_flags: Default::default(),
             rename_schema: None,
+            journal_dbs: alloc::vec::Vec::new(),
+            journal_changes: alloc::vec::Vec::new(),
+            sql_exec: alloc::vec::Vec::new(),
         }
     }
 }
@@ -297,14 +326,74 @@ impl VdbeExec<'_> {
         Ok(())
     }
 
-    /// `case OP_JournalMode` with `P3 == PAGER_JOURNALMODE_QUERY` (the form
-    /// `sqlite3ForceNotReadOnly` emits): store the current mode in P2.
-    pub(super) fn op_journal_mode(&mut self, op: &VdbeOp) -> Result<()> {
-        if op.p3 != -1 || op.p1 != 0 {
-            return Err(Error::Unsupported("vm: journal mode change"));
-        }
-        self.a_mem[op.p2 as usize].set_str(self.ddl.journal_mode.as_bytes());
+    /// `case OP_SqlExec`: record the statement in P4 (with the
+    /// `SQLITE_LIMIT`-style flags P1 / analysis limit P2) for the caller.
+    pub(super) fn op_sql_exec(&mut self, op: &VdbeOp) -> Result<()> {
+        let z = match &op.p4 {
+            P4::Dynamic(z) => String::from_utf8_lossy(z).into_owned(),
+            P4::Static(z) => String::from(*z),
+            _ => return Err(Error::Error("vm: OP_SqlExec without P4".into())),
+        };
+        self.ddl.sql_exec.push((op.p1, op.p2, z));
         Ok(())
+    }
+
+    /// `case OP_JournalMode`: `r[P2]` = the journal mode of database P1
+    /// after changing it to P3 (`PAGER_JOURNALMODE_QUERY`, -1: no
+    /// change). The checks are vdbe.c's and `sqlite3PagerSetJournalMode`'s;
+    /// the change itself is recorded in [`DdlExec::journal_changes`] for
+    /// the caller.
+    pub(super) fn op_journal_mode(&mut self, op: &VdbeOp) -> Result<()> {
+        const NAMES: [&str; 6] = ["delete", "persist", "off", "truncate", "memory", "wal"];
+        const OFF: usize = 2;
+        const MEMORY: usize = 4;
+        const WAL: usize = 5;
+        let db = match self.ddl.journal_dbs.get(op.p1 as usize).copied().flatten() {
+            Some(db) => db,
+            None if op.p1 == 0 && op.p3 == -1 => JournalDb {
+                mode: self.ddl.journal_mode,
+                mem: false,
+                wal_ok: false,
+                can_change: false,
+            },
+            None => return Err(Error::Unsupported("vm: journal mode change")),
+        };
+        let e_old = NAMES.iter().position(|n| *n == db.mode).unwrap_or(0);
+        let mut e_new = if op.p3 < 0 { e_old } else { op.p3 as usize };
+        if !db.can_change {
+            e_new = e_old;
+        }
+        // No WAL for an in-memory / temporary database or without
+        // shared-memory support.
+        if e_new == WAL && (db.mem || !db.wal_ok) {
+            e_new = e_old;
+        }
+        let mut err = None;
+        if e_new != e_old && (e_old == WAL || e_new == WAL) {
+            if !self.ddl.auto_commit {
+                err = Some(alloc::format!(
+                    "cannot change {} wal mode from within a transaction",
+                    if e_new == WAL { "into" } else { "out of" }
+                ));
+                e_new = e_old;
+            } else if e_old == WAL {
+                // sqlite3PagerCloseWal: graphitesql's pager cannot leave WAL.
+                return Err(Error::Unsupported("vm: leaving WAL mode"));
+            }
+        }
+        // sqlite3PagerSetJournalMode: an in-memory database only takes
+        // MEMORY or OFF.
+        if db.mem && e_new != MEMORY && e_new != OFF {
+            e_new = e_old;
+        }
+        if e_new != e_old {
+            self.ddl.journal_changes.push((op.p1, NAMES[e_new]));
+        }
+        self.a_mem[op.p2 as usize].set_str(NAMES[e_new].as_bytes());
+        match err {
+            Some(e) => Err(Error::Error(e)),
+            None => Ok(()),
+        }
     }
 }
 

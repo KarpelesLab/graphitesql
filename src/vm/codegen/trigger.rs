@@ -16,8 +16,7 @@
 //! which yields the same program because coding is strictly nested.
 //!
 //! Not ported (`Unsupported`): INSTEAD OF triggers (views are not modelled),
-//! TEMP triggers on a table targeted by several of them once TEMP holds five
-//! or more (their hash-bucket order), AUTOINCREMENT tables written by a
+//! AUTOINCREMENT tables written by a
 //! trigger body (the counter lives in the top-level frame), RETURNING
 //! together with row triggers on UPDATE/DELETE.
 
@@ -142,15 +141,26 @@ pub fn sqlite3_trigger_list(p: &Parse, tab: &Table) -> TriggerList {
         out.push(TrigRef::Returning);
     }
     let i_db = tab.i_db.max(0);
-    // The TEMP triggers on a table of another database, in the order of
-    // the TEMP trigger hash (newest first), each prepended to the list.
+    // The TEMP triggers on a table of another database: the TEMP trigger
+    // hash walked in its iteration order, each match prepended to the list.
     if i_db != 1 {
         let temp = p.db_schema(1);
-        for t in &temp.triggers {
+        let names: Vec<&str> = temp.cross_triggers.iter().map(String::as_str).collect();
+        let mut merged: Vec<TrigRef> = Vec::new();
+        for i in super::pragma::sqlite_hash_order(&names) {
+            let Some(t) = temp.triggers.iter().find(|t| {
+                t.z_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(names[i]))
+            }) else {
+                continue;
+            };
             if t.table.eq_ignore_ascii_case(&tab.name) && trigger_tab_db(p, t) == Some(i_db) {
-                out.push(TrigRef::Row(t.clone()));
+                merged.push(TrigRef::Row(t.clone()));
             }
         }
+        merged.reverse();
+        out.extend(merged);
     }
     // `pTab->pTrigger`: the triggers of the table's own database.
     for t in p.db_schema(i_db).triggers.iter().rev() {

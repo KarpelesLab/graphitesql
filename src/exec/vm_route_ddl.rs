@@ -20,9 +20,10 @@ use crate::sql::token::Token;
 use crate::value::{Text, Value};
 use crate::vm;
 use crate::vm::codegen::ddl::DdlParse;
+use crate::vm::codegen::pragma::{PragmaConn, PragmaEffect, db_flags};
 use crate::vm::vdbe::Vdbe;
 use crate::vm::vdbe::exec::{PagerRef, StepResult, VdbeEnv, VdbeExec};
-use crate::vm::vdbe::exec_ddl::DdlRequest;
+use crate::vm::vdbe::exec_ddl::{DdlRequest, JournalDb};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -73,15 +74,8 @@ fn statement_text(sql: &str, explain: bool) -> String {
     String::from(sql[first.start..end].trim_end())
 }
 
-/// `PRAGMA user_version = N` / `PRAGMA application_id = N`: the header
-/// writes routed to the VM (reads return rows, which the query path owns).
-fn is_header_pragma_write(stmt: &Statement) -> bool {
-    matches!(stmt, Statement::Pragma(pr) if pr.value.is_some()
-        && ["user_version", "application_id"].iter().any(|n| pr.name.eq_ignore_ascii_case(n)))
-}
-
 /// Statement kinds this module routes (everything but queries and DML).
-fn is_ddl_kind(stmt: &Statement) -> bool {
+pub(super) fn is_ddl_kind(stmt: &Statement) -> bool {
     !matches!(
         stmt,
         Statement::Select(_)
@@ -95,26 +89,10 @@ fn is_ddl_kind(stmt: &Statement) -> bool {
 /// The statements of this module the VM compiles while a TEMP or attached
 /// database exists (schema-shapes area).
 fn multi_db_ported(stmt: &Statement) -> bool {
-    // The database-header pragmas (`PragTyp_HEADER_VALUE`, page counts).
+    // Every pragma addresses its databases by `iDb` (`foreign_key_check`
+    // only knows main's tables).
     if let Statement::Pragma(p) = stmt {
-        return [
-            "application_id",
-            "data_version",
-            "freelist_count",
-            "schema_version",
-            "user_version",
-            "page_count",
-            "max_page_count",
-            // The schema introspection pragmas (search order / `iDb`).
-            "table_info",
-            "table_xinfo",
-            "index_info",
-            "index_xinfo",
-            "index_list",
-            "foreign_key_list",
-        ]
-        .iter()
-        .any(|n| p.name.eq_ignore_ascii_case(n));
+        return !p.name.eq_ignore_ascii_case("foreign_key_check");
     }
     matches!(
         stmt,
@@ -133,7 +111,10 @@ fn multi_db_ported(stmt: &Statement) -> bool {
 fn multi_db_ddl(stmt: &Statement) -> bool {
     matches!(
         stmt,
-        Statement::CreateTable(_)
+        Statement::Analyze(_)
+            | Statement::Reindex { .. }
+            | Statement::Vacuum { .. }
+            | Statement::CreateTable(_)
             | Statement::CreateIndex(_)
             | Statement::CreateView(_)
             | Statement::CreateTrigger(_)
@@ -206,7 +187,6 @@ impl Connection {
     pub(super) fn vm_ddl_in_place(&self, stmt: &Statement) -> bool {
         self.use_vm()
             && matches!(self.backend, Backend::Write(_))
-            && !self.foreign_keys
             && matches!(
                 stmt,
                 Statement::CreateTable(_)
@@ -276,25 +256,11 @@ impl Connection {
     /// The journal mode `OP_JournalMode` reports (the legacy getter's
     /// answer).
     fn vm_journal_mode(&self) -> &'static str {
-        let p = Pragma {
-            schema: None,
-            name: String::from("journal_mode"),
-            value: None,
-        };
-        let mode = self.run_pragma(&p).ok().and_then(|r| {
-            r.rows.first().and_then(|row| row.first()).map(|v| match v {
-                Value::Text(t) => String::from_utf8_lossy(t.as_bytes()).into_owned(),
-                _ => String::new(),
-            })
-        });
-        match mode.as_deref() {
-            Some("wal") => "wal",
-            Some("memory") => "memory",
-            Some("persist") => "persist",
-            Some("off") => "off",
-            Some("truncate") => "truncate",
-            _ => "delete",
-        }
+        self.vm_journal_dbs()
+            .first()
+            .copied()
+            .flatten()
+            .map_or("delete", |j| j.mode)
     }
 
     /// Compile `stmt` (whose text is `sql`) with the VM code generator,
@@ -318,20 +284,44 @@ impl Connection {
         sql: &str,
         explain: bool,
     ) -> Option<Result<Vdbe>> {
+        match self.vm_compile_ddl_raw(stmt, sql, explain) {
+            Ok(prog) => {
+                vm::census::compiled();
+                Some(Ok(prog))
+            }
+            // (The router preconditions record no reason of their own.)
+            Err(Error::Unsupported(m)) if m.starts_with("router-silent:") => None,
+            Err(Error::Unsupported(m)) => {
+                vm::census::decline(m);
+                None
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// [`vm_compile_ddl`](Self::vm_compile_ddl) with the reason of a
+    /// decline (`Unsupported`), and no census.
+    pub(super) fn vm_compile_ddl_raw(
+        &self,
+        stmt: &Statement,
+        sql: &str,
+        explain: bool,
+    ) -> Result<Vdbe> {
+        let silent = || Error::Unsupported("router-silent: precondition");
         // (See `vm_possible`.)
         if self.swap_active.get().is_some() {
-            return None;
+            return Err(silent());
         }
-        let a_db = self.vm_a_db()?;
+        let a_db = self.vm_a_db().ok_or_else(silent)?;
         if !a_db.is_empty()
             && !multi_db_ported(stmt)
             && !multi_db_ddl(stmt)
             && !self.vm_main_ddl_beside_aux(stmt)
         {
-            return None;
+            return Err(silent());
         }
         let cookie = self.backend.source().header().schema_cookie;
-        let mut schema = vm::schema::VmSchema::of(&self.schema, cookie).ok()?;
+        let mut schema = vm::schema::VmSchema::of(&self.schema, cookie).map_err(|_| silent())?;
         schema = self.vm_stamp_generation(schema, "main");
         // The statistics, for the nested statements that plan a WHERE.
         if schema.has_stat {
@@ -350,7 +340,7 @@ impl Connection {
                     name: pr.name.clone(),
                     value: None,
                 };
-                Some(self.run_pragma(&bare).ok()?.rows)
+                Some(self.run_pragma(&bare).map_err(|_| silent())?.rows)
             }
             _ => None,
         };
@@ -363,13 +353,13 @@ impl Connection {
             };
             match self
                 .run_pragma(&q)
-                .ok()?
+                .map_err(|_| silent())?
                 .rows
                 .first()
                 .and_then(|r| r.first())
             {
-                Some(Value::Integer(n)) => i32::try_from(*n).ok()?,
-                _ => return None,
+                Some(Value::Integer(n)) => i32::try_from(*n).map_err(|_| silent())?,
+                _ => return Err(silent()),
             }
         } else {
             0
@@ -389,6 +379,8 @@ impl Connection {
             .chain(self.attached.iter().map(|d| d.schema.objects().to_vec()))
             .collect(),
             temp_open: self.temp_db.is_some(),
+            pragma_conn: matches!(stmt, Statement::Pragma(_)).then(|| self.vm_pragma_conn()),
+            tbl_hash_order: self.vm_tbl_hash_order(),
             ..DdlParse::default()
         };
         let ctx = vm::codegen::PrepareCtx {
@@ -401,17 +393,7 @@ impl Connection {
             auth: self.vm_auth_replay(),
             app_funcs: self.functions.keys().cloned().collect(),
         };
-        match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
-            Ok(prog) => {
-                vm::census::compiled();
-                Some(Ok(prog))
-            }
-            Err(Error::Unsupported(m)) => {
-                vm::census::decline(m);
-                None
-            }
-            Err(e) => Some(Err(e)),
-        }
+        vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx)
     }
 
     /// The VM's `EXPLAIN` listing of a non-query, non-DML statement, when it
@@ -451,6 +433,7 @@ impl Connection {
     /// inputs set from the connection. Returns the program's DDL outputs.
     fn vm_run_ddl_program(&mut self, prog: &Vdbe) -> Result<vm::vdbe::exec_ddl::DdlExec> {
         let auto_commit = !self.in_tx && self.open_savepoints == 0;
+        let journal_dbs = self.vm_journal_dbs();
         // The `db->flags` the ALTER TABLE functions read. graphitesql keeps
         // `legacy_alter_table` and `writable_schema` off.
         let rename_flags = vm::rename::RenameFlags {
@@ -490,14 +473,27 @@ impl Connection {
         let mut exec = VdbeExec::new(prog);
         exec.ddl.auto_commit = auto_commit;
         exec.ddl.rename_flags = rename_flags;
+        exec.ddl.journal_dbs = journal_dbs;
         // A recording session sees the rows the program changes through
         // the pre-update hook (`sqlite_stat1` maintenance, for instance).
         if self.session.borrow().is_some() {
             exec.hook.pre_update = Some(alloc::vec::Vec::new());
         }
+        // `execute_pragma`: the result rows are kept.
+        let capture = self.vm_pragma.borrow().captured.is_some();
+        let mut rows = Vec::new();
         let r = loop {
             match exec.step(&mut env) {
-                Ok(StepResult::Row) => {}
+                Ok(StepResult::Row) => {
+                    if capture {
+                        rows.push(
+                            exec.result_row()
+                                .iter()
+                                .map(super::vm_route::mem_to_value)
+                                .collect(),
+                        );
+                    }
+                }
                 Ok(StepResult::Done) => break Ok(()),
                 Err(e) => break Err(e),
             }
@@ -512,6 +508,12 @@ impl Connection {
             self.changes.set(exec.prog.n_sub_change);
         }
         let ddl = exec.ddl;
+        if capture {
+            self.vm_pragma.borrow_mut().captured = Some(QueryResult {
+                columns: prog.a_col_name.clone(),
+                rows,
+            });
+        }
         r?;
         if let Some(calls) = pre_updates {
             self.vm_session_record(calls);
@@ -552,14 +554,29 @@ impl Connection {
     /// A row-returning `PRAGMA` on the VM, if enabled and compilable.
     pub(super) fn vm_query_pragma(&self, pr: &Pragma) -> Option<Result<QueryResult>> {
         let stmt = Statement::Pragma(pr.clone());
-        // A header write is a statement for execute().
-        if !self.use_vm() || is_header_pragma_write(&stmt) {
+        if !self.use_vm() {
             return None;
         }
         let prog = match self.vm_compile_ddl(&stmt, "", false)? {
             Ok(prog) => prog,
             Err(e) => return Some(Err(e)),
         };
+        // A pragma that writes, or changes what only a mutable connection
+        // holds, is a statement for execute() (`query` borrows the
+        // connection immutably). A checkpoint of databases none of which
+        // is in WAL mode writes nothing.
+        let wal_somewhere =
+            self.backend.wal_mode() || self.attached.iter().any(|a| a.backend.wal_mode());
+        if pragma_program_writes(&prog, wal_somewhere)
+            || prog.pragma_effects.iter().any(pragma_effect_needs_mut)
+        {
+            return Some(Err(Error::Unsupported(
+                "PRAGMA modifies the connection; use execute()",
+            )));
+        }
+        for e in &prog.pragma_effects {
+            self.vm_apply_pragma_effect_cell(e);
+        }
         let vars: [Value; 0] = [];
         let main = match &self.backend {
             Backend::Write(w) => PagerRef::Read(w.as_ref()),
@@ -596,6 +613,9 @@ impl Connection {
         let mut rows = alloc::vec::Vec::new();
         let r = loop {
             match exec.step(&mut env) {
+                // (A row of no columns, `PRAGMA incremental_vacuum`'s, is
+                // not a result.)
+                Ok(StepResult::Row) if exec.result_row().is_empty() => {}
                 Ok(StepResult::Row) => rows.push(
                     exec.result_row()
                         .iter()
@@ -629,6 +649,13 @@ impl Connection {
         sql: &str,
         _params: &Params,
     ) -> Option<Result<usize>> {
+        if let Statement::Pragma(pr) = stmt {
+            return if self.use_vm() {
+                self.vm_route_pragma(pr, sql)
+            } else {
+                None
+            };
+        }
         if !self.use_vm()
             || !matches!(
                 stmt,
@@ -644,13 +671,9 @@ impl Connection {
                     | Statement::Attach { .. }
                     | Statement::Detach(_)
                     | Statement::Analyze(_)
-            ) && !is_header_pragma_write(stmt)
+            )
             || !matches!(self.backend, Backend::Write(_))
-            || self.foreign_keys
         {
-            if self.foreign_keys {
-                vm::census::decline("router: DDL with PRAGMA foreign_keys=ON");
-            }
             return None;
         }
         // SQLITE_LIMIT_TRIGGER_STEPS (`trigger … contains too many steps`)
@@ -759,6 +782,12 @@ impl Connection {
                         }
                     }
                 }
+                // The tblHash after the change: ALTER TABLE reloads the
+                // schema from scratch (renameReloadSchema).
+                if matches!(stmt, Statement::Alter(_)) {
+                    self.vm_pragma.borrow_mut().tbl_hash.clear();
+                }
+                self.vm_tbl_hash_order();
                 return r;
             }
             let _ = self.backend.writer()?.rollback_to_savepoint(SP);
@@ -782,5 +811,467 @@ impl Connection {
             }
             r => Some(r),
         }
+    }
+}
+
+/// The `db->flags` bits graphitesql keeps in fields of its own (the rest
+/// live in [`PragmaExtra::flags`](vm::codegen::pragma::PragmaExtra)).
+const OWN_FLAGS: u64 = db_flags::SQLITE_ForeignKeys
+    | db_flags::SQLITE_RecTriggers
+    | db_flags::SQLITE_DeferFKs
+    | db_flags::SQLITE_ReadUncommit
+    | db_flags::SQLITE_QueryOnly
+    | db_flags::SQLITE_IgnoreChecks
+    | db_flags::SQLITE_AutoIndex
+    | db_flags::SQLITE_CellSizeCk
+    | db_flags::SQLITE_Defensive;
+
+/// Whether `prog` writes a database file or changes a pager when it runs
+/// (a `PRAGMA` that `query` cannot run: it borrows the connection
+/// immutably). A checkpoint writes only when some database is in WAL mode.
+#[allow(non_upper_case_globals)]
+fn pragma_program_writes(prog: &Vdbe, wal_somewhere: bool) -> bool {
+    use vm::opcodes::*;
+    prog.a_op.iter().any(|op| match op.opcode {
+        OP_SetCookie | OP_IncrVacuum | OP_SqlExec => true,
+        OP_Checkpoint => wal_somewhere,
+        OP_JournalMode => op.p3 >= 0,
+        OP_Transaction => op.p2 != 0,
+        _ => false,
+    })
+}
+
+/// Whether applying `e` needs the connection mutably.
+fn pragma_effect_needs_mut(e: &PragmaEffect) -> bool {
+    match e {
+        PragmaEffect::Flags { set, clear } => {
+            (set | clear)
+                & (db_flags::SQLITE_ForeignKeys
+                    | db_flags::SQLITE_RecTriggers
+                    | db_flags::SQLITE_QueryOnly
+                    | db_flags::SQLITE_IgnoreChecks)
+                != 0
+        }
+        PragmaEffect::CaseSensitiveLike(_)
+        | PragmaEffect::AutoVacuum(_)
+        | PragmaEffect::SecureDelete(_)
+        | PragmaEffect::PageSize(_)
+        | PragmaEffect::Encoding(_)
+        | PragmaEffect::TempStore(_) => true,
+        _ => false,
+    }
+}
+
+impl Connection {
+    /// The connection state `sqlite3Pragma` reads while it compiles.
+    fn vm_pragma_conn(&self) -> PragmaConn {
+        use db_flags::*;
+        let x = self.vm_pragma.borrow();
+        let mut flags = x.flags & !OWN_FLAGS;
+        for (bit, on) in [
+            (SQLITE_ForeignKeys, self.foreign_keys),
+            (SQLITE_RecTriggers, self.recursive_triggers),
+            (SQLITE_DeferFKs, self.defer_foreign_keys.get()),
+            (SQLITE_ReadUncommit, self.read_uncommitted.get()),
+            (SQLITE_QueryOnly, self.query_only),
+            (SQLITE_IgnoreChecks, self.ignore_check_constraints),
+            (SQLITE_AutoIndex, self.automatic_index.get()),
+            (SQLITE_CellSizeCk, self.cell_size_check.get()),
+            (SQLITE_Defensive, self.defensive.get()),
+        ] {
+            if on {
+                flags |= bit;
+            }
+        }
+        let header = |src: &dyn crate::pager::PageSource| {
+            let h = src.header();
+            (
+                Some(i64::from(h.page_size)),
+                Some(i64::from(super::auto_vacuum_mode(h))),
+            )
+        };
+        let mut dbs = alloc::vec![header(self.backend.source())];
+        dbs.push(
+            self.temp_db
+                .as_ref()
+                .map_or((None, None), |t| header(t.backend.source())),
+        );
+        for a in &self.attached {
+            dbs.push(header(a.backend.source()));
+        }
+        let user_functions = self.vm_user_functions();
+        PragmaConn {
+            flags,
+            auto_commit: self.is_autocommit(),
+            busy_timeout: self.busy_timeout.get(),
+            soft_heap_limit: self.soft_heap_limit.get(),
+            hard_heap_limit: x.hard_heap_limit,
+            threads: self.threads.get(),
+            analysis_limit: self.analysis_limit.get(),
+            wal_autocheckpoint: self.wal_autocheckpoint.get(),
+            cache_size: self.cache_size.get(),
+            spill_size: x.spill_size,
+            temp_store: self.temp_store.get(),
+            safety_level: self.synchronous.get() + 1,
+            secure_delete: self.secure_delete.get(),
+            journal_size_limit: self.journal_size_limit.get(),
+            locking_exclusive: x.locking_exclusive,
+            page_size: dbs.iter().map(|d| d.0).collect(),
+            auto_vacuum: dbs.iter().map(|d| d.1).collect(),
+            page_size_fixed: match &self.backend {
+                Backend::Write(w) => !w.is_pristine(),
+                Backend::Read(_) => true,
+            },
+            // The unix VFS answers SQLITE_FCNTL_MMAP_SIZE; an in-memory
+            // database's does not.
+            mmap_size: (!self.main_file.is_empty()).then_some(x.mmap_size),
+            temp_store_directory: x.temp_store_directory.clone(),
+            user_functions,
+            temp_in_tx: self.temp_db.is_some() && !self.is_autocommit(),
+        }
+    }
+
+    /// The application-defined functions of the connection (`db->aFunc`
+    /// beyond graphitesql's own) for `PRAGMA function_list`: name and type.
+    pub(super) fn vm_user_functions(&self) -> Vec<(String, char)> {
+        let mut out: Vec<(String, char)> = self
+            .functions
+            .keys()
+            .chain(self.conn_functions.keys())
+            .map(|n| (n.clone(), 's'))
+            .collect();
+        out.extend(self.aggregates.keys().map(|n| (n.clone(), 'a')));
+        out
+    }
+
+    /// The journal of each database for `OP_JournalMode`, by `iDb`.
+    fn vm_journal_dbs(&self) -> Vec<Option<JournalDb>> {
+        // (backend, in memory, a TEMP database, main)
+        let one = |b: &Backend, mem: bool, temp: bool, main: bool| {
+            let mode = match b {
+                Backend::Write(w) if w.wal_mode() => "wal",
+                _ if mem && main && self.vm_pragma.borrow().mem_journal_off => "off",
+                _ if mem => "memory",
+                Backend::Write(w) => w.journal_mode_name(),
+                Backend::Read(_) => "delete",
+            };
+            let can_change = match b {
+                Backend::Write(w) => self.is_autocommit() || w.resident_dirty_pages() == 0,
+                Backend::Read(_) => false,
+            };
+            Some(JournalDb {
+                mode,
+                mem,
+                // A TEMP database is a temporary file: no WAL.
+                wal_ok: !mem && !temp && matches!(b, Backend::Write(_)),
+                can_change,
+            })
+        };
+        let mut out = alloc::vec![one(&self.backend, self.main_file.is_empty(), false, true)];
+        out.push(
+            self.temp_db
+                .as_ref()
+                .and_then(|t| one(&t.backend, false, true, false)),
+        );
+        for a in &self.attached {
+            out.push(one(&a.backend, a.file.is_empty(), false, false));
+        }
+        out
+    }
+
+    /// Carry out `sqlite3Pragma`'s compile-time changes to the connection.
+    fn vm_apply_pragma_effects(&mut self, effects: &[PragmaEffect]) -> Result<()> {
+        use db_flags::*;
+        for e in effects {
+            match e {
+                PragmaEffect::Flags { set, clear } => {
+                    let bits = set | clear;
+                    let on = *set != 0;
+                    if bits & SQLITE_ForeignKeys != 0 {
+                        self.foreign_keys = on;
+                    }
+                    if bits & SQLITE_RecTriggers != 0 {
+                        self.recursive_triggers = on;
+                    }
+                    if bits & SQLITE_QueryOnly != 0 {
+                        self.query_only = on;
+                    }
+                    if bits & SQLITE_IgnoreChecks != 0 {
+                        self.ignore_check_constraints = on;
+                    }
+                    self.vm_apply_pragma_effect_cell(e);
+                }
+                PragmaEffect::CaseSensitiveLike(on) => self.case_sensitive_like = *on,
+                PragmaEffect::AutoVacuum(mode) => {
+                    if let Backend::Write(w) = &mut self.backend {
+                        let target = match mode {
+                            1 => crate::pager::AutoVacuum::Full,
+                            2 => crate::pager::AutoVacuum::Incremental,
+                            _ => crate::pager::AutoVacuum::None,
+                        };
+                        w.set_auto_vacuum_if_empty(target)?;
+                    }
+                }
+                PragmaEffect::SecureDelete(b) => {
+                    self.secure_delete.set(*b);
+                    if let Backend::Write(w) = &mut self.backend {
+                        w.set_secure_delete(*b != 0);
+                    }
+                }
+                PragmaEffect::PageSize(n) => {
+                    // db->nextPagesize (VACUUM applies it), then
+                    // sqlite3BtreeSetPageSize while the file is empty.
+                    let n = i32::try_from(*n).unwrap_or(0);
+                    self.next_page_size.set(n);
+                    if let Backend::Write(w) = &mut self.backend {
+                        w.reshape_if_pristine(u32::try_from(n).ok(), None)?;
+                    }
+                }
+                PragmaEffect::Encoding(z) => {
+                    if let Backend::Write(w) = &mut self.backend
+                        && let Some(enc) = crate::format::TextEncoding::from_pragma_name(z)
+                        && w.reshape_if_pristine(None, Some(enc))?
+                    {
+                        self.schema = Schema::read(self.backend.source())?;
+                    }
+                }
+                PragmaEffect::TempStore(ts) => {
+                    // invalidateTempStorage: close the TEMP database.
+                    if self.temp_db.take().is_some() {
+                        self.vm_aux_gen.set(self.vm_aux_gen.get() + 1);
+                    }
+                    self.temp_store.set(*ts);
+                }
+                _ => self.vm_apply_pragma_effect_cell(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// The part of [`vm_apply_pragma_effects`](Self::vm_apply_pragma_effects)
+    /// that only touches interior-mutable state.
+    fn vm_apply_pragma_effect_cell(&self, e: &PragmaEffect) {
+        use db_flags::*;
+        let mut x = self.vm_pragma.borrow_mut();
+        match e {
+            PragmaEffect::Flags { set, clear } => {
+                let on = *set != 0;
+                let bits = set | clear;
+                for (bit, cell) in [
+                    (SQLITE_DeferFKs, &self.defer_foreign_keys),
+                    (SQLITE_ReadUncommit, &self.read_uncommitted),
+                    (SQLITE_AutoIndex, &self.automatic_index),
+                    (SQLITE_CellSizeCk, &self.cell_size_check),
+                ] {
+                    if bits & bit != 0 {
+                        cell.set(on);
+                    }
+                }
+                x.flags = (x.flags | (set & !OWN_FLAGS)) & !(clear & !OWN_FLAGS);
+            }
+            PragmaEffect::ResetDeferredCons => {}
+            PragmaEffect::BusyTimeout(v) => self.busy_timeout.set(*v),
+            PragmaEffect::SoftHeapLimit(v) => self.soft_heap_limit.set(*v),
+            PragmaEffect::HardHeapLimit(n) => {
+                x.hard_heap_limit = *n;
+                let soft = self.soft_heap_limit.get();
+                if *n < soft || soft == 0 {
+                    self.soft_heap_limit.set(*n);
+                }
+            }
+            PragmaEffect::Threads(v) => self.threads.set(*v),
+            PragmaEffect::AnalysisLimit(v) => self.analysis_limit.set(*v),
+            PragmaEffect::WalAutocheckpoint(v) => self.wal_autocheckpoint.set(*v),
+            PragmaEffect::CacheSize(v) => self.cache_size.set(*v),
+            PragmaEffect::SpillSize(v) => x.spill_size = *v,
+            PragmaEffect::TempStoreDirectory(d) => x.temp_store_directory = d.clone(),
+            PragmaEffect::SafetyLevel(l) => self.synchronous.set(l - 1),
+            PragmaEffect::JournalSizeLimit(v) => self.journal_size_limit.set(*v),
+            PragmaEffect::MmapSize(v) => x.mmap_size = *v,
+            PragmaEffect::LockingMode(ex) => x.locking_exclusive = *ex,
+            // (Changes needing the connection mutably: see
+            // `vm_apply_pragma_effects`.)
+            PragmaEffect::PageSize(_)
+            | PragmaEffect::Encoding(_)
+            | PragmaEffect::CaseSensitiveLike(_)
+            | PragmaEffect::AutoVacuum(_)
+            | PragmaEffect::SecureDelete(_)
+            | PragmaEffect::TempStore(_) => {}
+        }
+    }
+
+    /// Carry out the journal-mode changes `OP_JournalMode` recorded.
+    fn vm_apply_journal_changes(&mut self, changes: &[(i32, &'static str)]) -> Result<()> {
+        for &(i_db, mode) in changes {
+            let (backend, mem) = match i_db {
+                0 => (&mut self.backend, self.main_file.is_empty()),
+                1 => match &mut self.temp_db {
+                    Some(t) => (&mut t.backend, true),
+                    None => continue,
+                },
+                i => match self.attached.get_mut(i as usize - 2) {
+                    Some(a) => (&mut a.backend, a.file.is_empty()),
+                    None => continue,
+                },
+            };
+            let Backend::Write(w) = backend else { continue };
+            if mode == "wal" {
+                w.set_wal_mode()?;
+            } else if mem {
+                if i_db == 0 {
+                    self.vm_pragma.borrow_mut().mem_journal_off = mode == "off";
+                }
+            } else {
+                w.set_journal_mode_name(mode);
+            }
+        }
+        Ok(())
+    }
+
+    /// `PRAGMA` through `execute` on the VM: compile (which may change the
+    /// connection, as `sqlite3Pragma` does), then run the program, its
+    /// rows discarded.
+    fn vm_route_pragma(&mut self, pr: &Pragma, sql: &str) -> Option<Result<usize>> {
+        let stmt = Statement::Pragma(pr.clone());
+        let prog = match self.vm_compile_ddl(&stmt, sql, false)? {
+            Ok(prog) => prog,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Err(e) = self.vm_apply_pragma_effects(&prog.pragma_effects) {
+            return Some(Err(e));
+        }
+        let pages = prog.a_op.iter().any(|op| {
+            op.opcode == vm::opcodes::OP_SetCookie || op.opcode == vm::opcodes::OP_IncrVacuum
+        });
+        if !pages {
+            let r = self.vm_run_ddl_program(&prog).and_then(|d| {
+                self.vm_apply_journal_changes(&d.journal_changes)?;
+                // OP_SqlExec (PRAGMA optimize's ANALYZEs), outside any
+                // capture of this program's rows.
+                let captured = self.vm_pragma.borrow_mut().captured.take();
+                for (p1, p2, z) in &d.sql_exec {
+                    let saved = self.analysis_limit.get();
+                    if p1 & 0x02 != 0 {
+                        self.analysis_limit.set(i64::from(*p2));
+                    }
+                    let r = self.execute(z);
+                    self.analysis_limit.set(saved);
+                    if r.is_err() {
+                        self.vm_pragma.borrow_mut().captured = captured.clone();
+                    }
+                    r?;
+                }
+                self.vm_pragma.borrow_mut().captured = captured;
+                Ok(())
+            });
+            return match r {
+                Err(Error::Unsupported(m)) => {
+                    vm::census::decline(m);
+                    None
+                }
+                r => Some(r.map(|()| 0)),
+            };
+        }
+        // A program that writes pages runs inside a statement savepoint.
+        const SP: &str = "\u{0}graphite_pragma";
+        let r = (|| {
+            self.backend.writer()?.savepoint(SP);
+            self.savepoint_attached(SP)?;
+            let r = self.vm_run_ddl_program(&prog);
+            if r.is_ok() {
+                let _ = self.backend.writer()?.release_savepoint(SP);
+                self.release_attached(SP)?;
+                // PRAGMA schema_version = N: the catalogs are re-read.
+                self.schema = Schema::read(self.backend.source())?;
+                self.vm_reload_aux_schemas()?;
+                return Ok(0);
+            }
+            let _ = self.backend.writer()?.rollback_to_savepoint(SP);
+            let _ = self.backend.writer()?.release_savepoint(SP);
+            self.rollback_to_attached(SP)?;
+            self.release_attached(SP)?;
+            r.map(|_| 0)
+        })();
+        match r {
+            Err(Error::Unsupported(m)) => {
+                vm::census::decline(m);
+                None
+            }
+            r => Some(r),
+        }
+    }
+}
+
+impl Connection {
+    /// Run a `PRAGMA` like [`execute_params`](Self::execute_params) (so it
+    /// may write the database or change the connection) and return its
+    /// result rows, as `sqlite3_step` would: `PRAGMA journal_mode = WAL`
+    /// answers `wal`, `PRAGMA incremental_vacuum` one empty row per freed
+    /// page. A statement that ran on the legacy engine (or is not a
+    /// `PRAGMA`) returns no columns and no rows.
+    pub fn execute_pragma(&mut self, sql: &str, params: &Params) -> Result<QueryResult> {
+        let prev = self.vm_pragma.borrow_mut().captured.replace(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        });
+        let r = self.execute_params(sql, params);
+        let got = core::mem::replace(&mut self.vm_pragma.borrow_mut().captured, prev);
+        r?;
+        Ok(got.unwrap_or(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        }))
+    }
+}
+
+impl Connection {
+    /// The iteration order of each database's `tblHash` (by `iDb`), the
+    /// connection's mirrors of them brought in step with the catalogs
+    /// first (a database first seen, or attached anew, starts from a fresh
+    /// load in catalog order, as `sqlite3InitOne` builds it).
+    fn vm_tbl_hash_order(&self) -> Vec<Option<Vec<String>>> {
+        use crate::schema::ObjectType;
+        let mut dbs: Vec<Option<(&Schema, &str)>> = alloc::vec![
+            Some((&self.schema, "sqlite_master")),
+            self.temp_db
+                .as_ref()
+                .map(|t| (&t.schema, "sqlite_temp_master")),
+        ];
+        dbs.extend(
+            self.attached
+                .iter()
+                .map(|a| Some((&a.schema, "sqlite_master"))),
+        );
+        let mut x = self.vm_pragma.borrow_mut();
+        // Attached databases are re-numbered by ATTACH / DETACH.
+        let aux_gen = self.vm_aux_gen.get();
+        if x.tbl_hash_gen != aux_gen {
+            x.tbl_hash.truncate(1);
+            x.tbl_hash_gen = aux_gen;
+        }
+        x.tbl_hash.resize(dbs.len(), None);
+        for (slot, db) in x.tbl_hash.iter_mut().zip(&dbs) {
+            let Some((schema, master)) = db else {
+                *slot = None;
+                continue;
+            };
+            let keys: Vec<&str> = core::iter::once(*master)
+                .chain(
+                    schema
+                        .objects()
+                        .iter()
+                        .filter(|o| matches!(o.obj_type, ObjectType::Table | ObjectType::View))
+                        .map(|o| o.name.as_str()),
+                )
+                .collect();
+            match slot {
+                Some(m) => m.sync(keys.iter().copied()),
+                None => *slot = Some(vm::codegen::pragma::HashMirror::fresh(keys.iter().copied())),
+            }
+        }
+        x.tbl_hash
+            .iter()
+            .map(|m| m.as_ref().map(|m| m.order().to_vec()))
+            .collect()
     }
 }

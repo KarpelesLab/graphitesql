@@ -583,6 +583,11 @@ pub struct Connection {
     /// 0): bumped each time SQLite would reload that schema from scratch
     /// (ALTER TABLE's `renameReloadSchema`, VACUUM).
     vm_schema_gen: core::cell::RefCell<alloc::collections::BTreeMap<String, u32>>,
+    // DDL area (field appended at the end):
+    /// The connection state of the pragmas the VM ports that graphitesql
+    /// does not otherwise keep (`db->flags` bits with no effect here, the
+    /// locking mode, the spill size, ...).
+    vm_pragma: core::cell::RefCell<crate::vm::codegen::pragma::PragmaExtra>,
 }
 
 /// A write the VM does not compile yet, in a UTF-16 database (the legacy
@@ -887,6 +892,7 @@ impl Connection {
             auth_prepared: core::cell::RefCell::new(None),
             next_page_size: core::cell::Cell::new(0),
             vm_schema_gen: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
+            vm_pragma: Default::default(),
         })
     }
 
@@ -986,6 +992,7 @@ impl Connection {
             auth_prepared: core::cell::RefCell::new(None),
             next_page_size: core::cell::Cell::new(0),
             vm_schema_gen: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
+            vm_pragma: Default::default(),
         })
     }
 
@@ -4772,7 +4779,7 @@ impl Connection {
             }),
             "module_list" => Ok(QueryResult {
                 columns: alloc::vec![String::from("name")],
-                rows: module_list_names()
+                rows: crate::vm::codegen::pragma::module_list()
                     .iter()
                     .map(|n| alloc::vec![Value::Text((*n).into())])
                     .collect(),
@@ -4802,16 +4809,16 @@ impl Connection {
                     String::from("narg"),
                     String::from("flags"),
                 ],
-                rows: func::function_list()
+                rows: crate::vm::codegen::pragma::function_list(&self.vm_user_functions())
                     .into_iter()
-                    .map(|(name, kind, narg)| {
+                    .map(|(name, builtin, kind, narg, flags)| {
                         alloc::vec![
                             Value::Text(name.into()),
-                            Value::Integer(1),
+                            Value::Integer(i64::from(builtin)),
                             Value::Text(alloc::string::String::from(kind).into()),
                             Value::Text("utf8".into()),
-                            Value::Integer(narg as i64),
-                            Value::Integer(0),
+                            Value::Integer(i64::from(narg)),
+                            Value::Integer(i64::from(flags)),
                         ]
                     })
                     .collect(),
@@ -4982,7 +4989,10 @@ impl Connection {
             "analysis_limit" => {
                 if let Some(e) = &p.value {
                     let v = eval::to_i64(&eval::eval(e, &EvalCtx::rowless(&Params::default()))?);
-                    self.analysis_limit.set(v.max(0));
+                    // A negative value leaves the limit unchanged.
+                    if v >= 0 {
+                        self.analysis_limit.set(v);
+                    }
                 }
                 Ok(single(
                     "analysis_limit",
@@ -9734,7 +9744,9 @@ impl Connection {
             // value to 0 like sqlite, so a later `PRAGMA analysis_limit` reads back.
             if let Some(e) = &p.value {
                 let v = eval::to_i64(&eval::eval(e, &EvalCtx::rowless(params))?);
-                self.analysis_limit.set(v.max(0));
+                if v >= 0 {
+                    self.analysis_limit.set(v);
+                }
             }
         } else if p.name.eq_ignore_ascii_case("busy_timeout") {
             // Advisory (graphite never blocks on a lock); store it, clamping a
@@ -43157,32 +43169,6 @@ const PRAGMA_LIST: &[&str] = &[
     "wal_checkpoint",
     "writable_schema",
 ];
-
-/// The virtual-table modules graphite makes available — its built-in registry
-/// (`VTabRegistry::with_builtins`) plus the eponymous table-valued modules the
-/// executor resolves directly in a `FROM` clause. sqlite's `PRAGMA module_list`
-/// reports whichever modules its build registered; this is graphite's honest
-/// equivalent (fts5 is feature-gated), sorted alphabetically for determinism.
-fn module_list_names() -> alloc::vec::Vec<&'static str> {
-    let mut names = alloc::vec![
-        "dbstat",
-        "generate_series",
-        "geopoly",
-        "json_each",
-        "json_tree",
-        "rtree",
-        "rtree_i32",
-        "series",
-        "sqlite_dbpage",
-    ];
-    #[cfg(feature = "fts5")]
-    {
-        names.push("fts5");
-        names.push("fts5vocab");
-    }
-    names.sort_unstable();
-    names
-}
 
 /// graphite's real compile-time options — the optional capabilities actually
 /// built into this binary. Reported by `PRAGMA compile_options` using sqlite's
