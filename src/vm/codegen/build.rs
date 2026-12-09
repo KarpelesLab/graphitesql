@@ -251,12 +251,7 @@ pub fn sqlite3_src_list_single(
     alias: Option<&str>,
     hint: Option<&ast::IndexHint>,
 ) -> Result<SrcList> {
-    let l = sqlite3_src_list_single_dml(p, name, schema, alias, hint)?;
-    let tab = l.a[0].p_tab.as_ref().expect("table");
-    if tab.tab_flags & TF_HAS_VIRTUAL != 0 && !tab.p_index.is_empty() {
-        return Err(Error::Unsupported("vm: VIRTUAL columns with indexes"));
-    }
-    Ok(l)
+    sqlite3_src_list_single_dml(p, name, schema, alias, hint)
 }
 
 /// [`sqlite3_src_list_single`] without the read-path restrictions, for the
@@ -285,15 +280,18 @@ pub fn sqlite3_src_list_single_dml(
         None => (false, None),
         Some(ast::IndexHint::NotIndexed) => (true, None),
         Some(ast::IndexHint::IndexedBy(z)) => {
-            // sqlite3IndexedByLookup (planner package); an unknown index
-            // ("no such index") is reported by the legacy engine.
+            // sqlite3IndexedByLookup (no error offset).
             match tab
                 .p_index
                 .iter()
                 .find(|ix| ix.name.eq_ignore_ascii_case(z))
             {
                 Some(ix) => (false, Some(ix.name.clone())),
-                None => return Err(Error::Unsupported("vm: INDEXED BY an unknown index")),
+                None => {
+                    let msg = format!("no such index: {z}");
+                    p.error_msg(msg.clone());
+                    return Err(Error::Error(msg));
+                }
             }
         }
     };

@@ -1469,16 +1469,14 @@ pub(super) fn sqlite3_select_aggregate(
                 sqlite3_expr_code(p, &gb.a[j as usize].p_expr, i_b_mem + j)?;
             }
             if i_order_by_col != 0 {
-                let px = &mut sel.p_e_list.a[i_order_by_col - 1].p_expr;
-                let mut base = sqlite3_expr_skip_collate_and_likely(px);
-                let mut px_is_root = true;
-                while base.op == TK_IF_NULL_ROW {
-                    px_is_root = false;
-                    base = sqlite3_expr_skip_collate_and_likely(base.left());
+                let mut px = &mut sel.p_e_list.a[i_order_by_col - 1].p_expr;
+                while sqlite3_expr_skip_collate_and_likely(px).op == TK_IF_NULL_ROW {
+                    px = super::window::skip_collate_and_likely_mut(px)
+                        .p_left
+                        .as_deref_mut()
+                        .expect("TK_IF_NULL_ROW operand");
                 }
-                if !px_is_root {
-                    return Err(Error::Unsupported("vm: TK_IF_NULL_ROW GROUP BY term"));
-                }
+                let base = sqlite3_expr_skip_collate_and_likely(px);
                 if base.op != TK_AGG_COLUMN && base.op != TK_REGISTER {
                     sqlite3_expr_to_register(px, i_a_mem + j);
                 }

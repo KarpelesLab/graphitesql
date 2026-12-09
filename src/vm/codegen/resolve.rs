@@ -126,6 +126,24 @@ fn pending_error(p: &Parse) -> Error {
 fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> {
     let z_col = e.u_token.clone().unwrap_or_default();
     let z_tab: Option<String> = e.p_left.as_ref().and_then(|l| l.u_token.clone());
+    // `DB.TBL.COL`: the database name hangs off the table qualifier.
+    let mut z_db: Option<String> = e
+        .p_left
+        .as_ref()
+        .and_then(|l| l.p_left.as_ref())
+        .and_then(|d| d.u_token.clone());
+    // The schema `z_db` names (`pSchema`; `None` when there is no such
+    // database, so nothing matches).
+    let mut p_schema: Option<i32> = None;
+    if let Some(z) = &z_db {
+        if nc.nc_flags & (NC_PartIdx | NC_IsCheck) != 0 {
+            // Database qualifiers are silently ignored inside CHECK
+            // constraints and partial indexes.
+            z_db = None;
+        } else {
+            p_schema = p.find_db_name(z);
+        }
+    }
     let mut cnt = 0;
     let mut cnt_tab = 0;
     let mut p_match: Option<usize> = None;
@@ -159,6 +177,7 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
                             &sub.p_e_list.a[j],
                             Some(&z_col),
                             z_tab.as_deref(),
+                            z_db.as_deref(),
                         ) else {
                             continue;
                         };
@@ -192,9 +211,30 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
                 }
                 let item = &src.a[idx];
                 if let Some(zt) = &z_tab {
-                    let name = item.z_alias.as_deref().unwrap_or(&tab.name);
-                    if !zt.eq_ignore_ascii_case(name) {
-                        continue;
+                    if let Some(zd) = &z_db {
+                        // `pTab->pSchema`: none for an ephemeral table.
+                        let tab_schema = (tab.i_db >= 0).then_some(tab.i_db);
+                        if tab_schema != p_schema {
+                            continue;
+                        }
+                        if p_schema.is_none() && zd != "*" {
+                            continue;
+                        }
+                    }
+                    match item.z_alias.as_deref() {
+                        Some(a) => {
+                            if !zt.eq_ignore_ascii_case(a) {
+                                continue;
+                            }
+                        }
+                        None => {
+                            if !zt.eq_ignore_ascii_case(&tab.name)
+                                && (tab.tnum != 1
+                                    || !is_valid_schema_table_name(zt, &tab, z_db.is_some()))
+                            {
+                                continue;
+                            }
+                        }
                     }
                 }
                 if let Some(j) = tab.column_index(&z_col) {
@@ -341,7 +381,10 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
         p_match = None;
     }
     // Triggers area: a new.* / old.* reference (TK_TRIGGER).
-    if cnt == 0 && super::trigger::lookup_trigger_name(p, e, z_tab.as_deref(), &z_col) {
+    if cnt == 0
+        && z_db.is_none()
+        && super::trigger::lookup_trigger_name(p, e, z_tab.as_deref(), &z_col)
+    {
         e.p_left = None;
         e.flags |= EP_Leaf;
         e.op = super::trigger::TK_TRIGGER;
@@ -410,12 +453,13 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
         } else {
             "ambiguous column name"
         };
-        let msg = match &z_tab {
-            Some(t) => format!("{z_err}: {t}.{z_col}"),
-            None if cnt == 0 && e.has(EP_DblQuoted) => {
+        let msg = match (&z_db, &z_tab) {
+            (Some(d), Some(t)) => format!("{z_err}: {d}.{t}.{z_col}"),
+            (None, Some(t)) => format!("{z_err}: {t}.{z_col}"),
+            (_, None) if cnt == 0 && e.has(EP_DblQuoted) => {
                 format!("{z_err}: \"{z_col}\" - should this be a string literal in single-quotes?")
             }
-            None => format!("{z_err}: {z_col}"),
+            (_, None) => format!("{z_err}: {z_col}"),
         };
         // sqlite3ErrorMsg + sqlite3RecordErrorOffsetOfExpr +
         // pTopNC->nNcErr++, then WRC_Abort.
@@ -497,6 +541,26 @@ pub const SQLITE_DqsDML: u32 = 0x4000_0000;
 /// `SQLITE_AFF_DEFER`: the affinity of a FULL JOIN … USING coalesce() is
 /// that of its first argument.
 pub const SQLITE_AFF_DEFER: u8 = 0x58;
+
+/// `isValidSchemaTableName`: whether `z_tab` names the schema table `tab`
+/// (`tnum == 1`) by one of its other names.
+fn is_valid_schema_table_name(z_tab: &str, tab: &crate::vm::schema::Table, has_db: bool) -> bool {
+    if z_tab.len() < 7 || !z_tab.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_") {
+        return false;
+    }
+    let rest = &z_tab[7..];
+    if tab.name.get(7..) == Some("temp_master") {
+        if rest.eq_ignore_ascii_case("temp_schema") {
+            return true;
+        }
+        if !has_db {
+            return false;
+        }
+        rest.eq_ignore_ascii_case("master") || rest.eq_ignore_ascii_case("schema")
+    } else {
+        rest.eq_ignore_ascii_case("schema")
+    }
+}
 
 /// `extendFJMatch`: add a reference to column `i_column` of the FROM term
 /// `m` to the matches of a FULL JOIN … USING column.
@@ -633,7 +697,7 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
     let mut no_such_func = 0;
     let mut wrong_num_args = false;
     let mut is_agg = false;
-    let mut p_def = sqlite3_find_function(&z_id, n);
+    let mut p_def = sqlite3_find_function_db(p, &z_id, n);
     match &p_def {
         None => {
             // pDef = sqlite3FindFunction(.., -2, ..): kept, so a windowed

@@ -757,7 +757,7 @@ fn rewrite_e_list(
 }
 
 /// `sqlite3ExprSkipCollateAndLikely`, mutably.
-fn skip_collate_and_likely_mut(e: &mut Expr) -> &mut Expr {
+pub(super) fn skip_collate_and_likely_mut(e: &mut Expr) -> &mut Expr {
     if e.has(EP_Skip | EP_Unlikely) {
         if e.has(EP_Unlikely) {
             if e.x_list.as_ref().is_some_and(|l| !l.a.is_empty()) {
@@ -1070,18 +1070,6 @@ pub fn sqlite3_window_code_init(p: &mut Parse, sel: &mut Select) -> Result<()> {
         .n_expr();
     let wins = &mut sel.p_win_obj;
     let i_eph = wins[0].i_eph_csr;
-    // The VM's percentile and decimal_sum contexts have no xInverse yet.
-    if wins[0].e_start != TK_UNBOUNDED
-        && wins[0].e_exclude == 0
-        && wins.iter().any(|w| {
-            matches!(
-                wfunc(w).name.as_str(),
-                "median" | "percentile" | "percentile_cont" | "percentile_disc" | "decimal_sum"
-            )
-        })
-    {
-        return Err(Error::Unsupported("vm: xInverse of this aggregate"));
-    }
     p.v.add_op2(OP_OpenEphemeral, i_eph, n_eph_expr);
     p.v.add_op2(OP_OpenDup, i_eph + 1, i_eph);
     p.v.add_op2(OP_OpenDup, i_eph + 2, i_eph);

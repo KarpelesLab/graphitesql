@@ -369,6 +369,7 @@ pub fn sqlite3_process_join(p: &mut Parse, sel: &mut Select) -> Result<()> {
 /// with several tables: qualified `TABLE.COLUMN` references, omitting the
 /// right-hand USING columns of an unqualified `*`.
 pub fn select_expand_join_star(
+    p: &Parse,
     src: &SrcList,
     z_t_name: Option<&str>,
     out: &mut ExprList,
@@ -411,6 +412,15 @@ pub fn select_expand_join_star(
             if !unqualified {
                 let mut q = Expr::leaf(TK_ID);
                 q.u_token = Some(z_tab_name.clone());
+                // `zSchemaName`: "*" for a table of no schema (a subquery).
+                let mut d = Expr::leaf(TK_ID);
+                d.u_token = Some(if tab.i_db >= 0 {
+                    String::from(p.db_name(tab.i_db))
+                } else {
+                    String::from("*")
+                });
+                q.p_left = Some(alloc::boxed::Box::new(d));
+                q.flags &= !EP_Leaf;
                 r.p_left = Some(alloc::boxed::Box::new(q));
                 r.flags &= !EP_Leaf;
             }
@@ -459,13 +469,19 @@ pub fn sqlite3_match_e_name(
     item: &ExprListItem,
     z_col: Option<&str>,
     z_tab: Option<&str>,
+    z_db: Option<&str>,
 ) -> Option<bool> {
     if item.e_e_name != ENAME_TAB && item.e_e_name != ENAME_ROWID {
         return None;
     }
     let span = item.z_e_name.as_deref()?;
     let mut parts = span.splitn(3, '.');
-    let _schema = parts.next()?;
+    let schema = parts.next()?;
+    if let Some(zd) = z_db
+        && !zd.eq_ignore_ascii_case(schema)
+    {
+        return None;
+    }
     let tab = parts.next().unwrap_or("");
     let col = parts.next().unwrap_or("");
     if let Some(zt) = z_tab
@@ -488,7 +504,7 @@ pub fn sqlite3_match_e_name(
 /// every column of every term, qualified, named `main.TABLE.NAME`
 /// (`ENAME_TAB`), plus the rowid of each table that has one
 /// (`ENAME_ROWID`).
-pub fn select_expand_nested_from_star(src: &SrcList, out: &mut ExprList) -> Result<()> {
+pub fn select_expand_nested_from_star(p: &Parse, src: &SrcList, out: &mut ExprList) -> Result<()> {
     for (i, item) in src.a.iter().enumerate() {
         if is_nested_from(item) {
             return Err(Error::Unsupported("vm: nested FROM inside a nested FROM"));
@@ -498,6 +514,12 @@ pub fn select_expand_nested_from_star(src: &SrcList, out: &mut ExprList) -> Resu
         }
         let tab = item.p_tab.as_ref().expect("table");
         let z_tab_name = item.z_alias.clone().unwrap_or_else(|| tab.name.clone());
+        // `zSchemaName`: "*" for a table of no schema (a subquery).
+        let z_schema_name = if tab.i_db >= 0 {
+            String::from(p.db_name(tab.i_db))
+        } else {
+            String::from("*")
+        };
         let visible_rowid = tab.tab_flags & super::subquery::TF_NoVisibleRowid == 0;
         let n_add = tab.a_col.len() + usize::from(visible_rowid);
         for j in 0..n_add {
@@ -517,11 +539,15 @@ pub fn select_expand_nested_from_star(src: &SrcList, out: &mut ExprList) -> Resu
             r.u_token = Some(z_name.clone());
             let mut q = Expr::leaf(TK_ID);
             q.u_token = Some(z_tab_name.clone());
+            let mut d = Expr::leaf(TK_ID);
+            d.u_token = Some(z_schema_name.clone());
+            q.p_left = Some(alloc::boxed::Box::new(d));
+            q.flags &= !EP_Leaf;
             r.p_left = Some(alloc::boxed::Box::new(q));
             r.flags &= !EP_Leaf;
             out.a.push(ExprListItem {
                 p_expr: r,
-                z_e_name: Some(format!("main.{z_tab_name}.{z_name}")),
+                z_e_name: Some(format!("{z_schema_name}.{z_tab_name}.{z_name}")),
                 e_e_name: if j == tab.a_col.len() {
                     ENAME_ROWID
                 } else {

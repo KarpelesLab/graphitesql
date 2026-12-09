@@ -95,6 +95,8 @@ fn action_codes_are_reported() {
 fn function_action_code() {
     type Call = (i32, Option<String>, Option<String>, Option<String>);
     let mut c = Connection::open_memory().unwrap();
+    // The call sequence is SQLite's (the VM's code generator).
+    c.set_use_vm(true);
     let log: Rc<RefCell<Vec<Call>>> = Rc::new(RefCell::new(Vec::new()));
     {
         let l = log.clone();
@@ -126,7 +128,9 @@ fn function_action_code() {
     let _ = c
         .query("SELECT (SELECT max(1)), coalesce(a, 2) FROM t WHERE a IN (SELECT round(1))")
         .unwrap();
-    assert_eq!(names(&log), ["max", "coalesce", "round"]);
+    // Reading `a` (twice) asks about its DEFAULT's functions too
+    // (columnDefaultUncommonCase's sqlite3ColumnExprAuth), as sqlite3 does.
+    assert_eq!(names(&log), ["max", "coalesce", "round", "abs", "abs"]);
     assert!(log.borrow().iter().all(|c| c.1.is_none() && c.3.is_none()));
     let err = c.query("SELECT random()").unwrap_err();
     assert!(

@@ -627,6 +627,10 @@ pub struct VarList {
     /// its unqualified table names resolve in that database only
     /// (`sqlite3FixSrcList` fixed them to its schema).
     pub fixed_db: Option<i32>,
+    /// Functions area: the application-defined scalar functions registered
+    /// on the connection (`db->aFunc`, lowercased names, any arity), which
+    /// the VM calls through `Subqueries::call_udf`.
+    pub app_funcs: Option<Rc<Vec<String>>>,
 }
 
 impl VarList {
@@ -726,6 +730,45 @@ pub fn expr_subquery_from_ast(vars: &mut VarList, s: &ast::Select) -> Result<Exp
 }
 
 /// `sqlite3PExprAddSelect`: attach `sel` to `e` (subqueries area).
+/// `sqlite3ExprListToValues`: the RHS list of `(a, b) IN ((1, 2), ...)` as
+/// a compound of single-row VALUES selects, each item a vector of `n_elem`
+/// terms.
+fn sqlite3_expr_list_to_values(vars: &mut VarList, n_elem: i32, list: ExprList) -> Result<Select> {
+    let mut ret: Option<Select> = None;
+    for it in list.a {
+        let x = it.p_expr;
+        let n_expr_elem = if x.op == TK_VECTOR {
+            x.x_list.as_ref().map_or(0, |l| l.n_expr())
+        } else {
+            1
+        };
+        if n_expr_elem != n_elem {
+            return Err(Error::Error(alloc::format!(
+                "IN(...) element has {n_expr_elem} term{} - expected {n_elem}",
+                if n_expr_elem > 1 { "s" } else { "" }
+            )));
+        }
+        vars.n_select += 1;
+        let mut sel = Select {
+            op: TK_SELECT,
+            sel_flags: SF_Values,
+            p_e_list: x.x_list.unwrap_or_default(),
+            sel_id: vars.n_select,
+            ..Select::default()
+        };
+        if let Some(prior) = ret.take() {
+            sel.op = crate::vm::codegen::select::TK_ALL;
+            sel.p_prior = Some(Box::new(prior));
+        }
+        ret = Some(sel);
+    }
+    let mut ret = ret.expect("a non-empty list");
+    if ret.p_prior.is_some() {
+        ret.sel_flags |= SF_MultiValue;
+    }
+    Ok(ret)
+}
+
 fn expr_add_select(mut e: Expr, sel: Select) -> Expr {
     e.x_select = Some(Box::new(sel));
     e.flags |= EP_xIsSelect | EP_Subquery;
@@ -994,9 +1037,6 @@ fn expr_nonliteral_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
             if *quoted {
                 c.flags |= EP_DblQuoted;
             }
-            if schema.is_some() {
-                return Err(unsupported("vm: schema-qualified column"));
-            }
             // `w.iOfst` (tokenExpr). The span is the column-name token; for
             // `tbl.col` SQLite's TK_DOT has no offset and the error lands on
             // the qualifier token, which the router finds by stepping back
@@ -1009,6 +1049,17 @@ fn expr_nonliteral_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
                 q.w_i_ofst = -1;
                 if vars.from_ddl {
                     q.flags |= EP_FromDDL;
+                }
+                if let Some(z_db) = schema {
+                    // `DB.TBL.COL` (TK_DOT over TK_DOT): the database name
+                    // hangs off the table qualifier.
+                    let mut d = Expr::leaf(TK_ID);
+                    d.u_token = Some(z_db.clone());
+                    d.w_i_ofst = -1;
+                    if vars.from_ddl {
+                        d.flags |= EP_FromDDL;
+                    }
+                    q.p_left = Some(Box::new(d));
                 }
                 c.p_left = Some(Box::new(q));
             }
@@ -1153,11 +1204,25 @@ fn expr_nonliteral_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
                 let rhs = y.a.pop().expect("one item").p_expr;
                 let rhs = Expr::pexpr(TK_UPLUS, Some(rhs), None);
                 Expr::pexpr(TK_EQ, Some(a), Some(rhs))
-            } else {
-                if a.op == TK_VECTOR {
-                    // sqlite3ExprListToValues: a VALUES subquery.
-                    return Err(unsupported("vm: row-value IN (list)"));
+            } else if y.a.len() == 1 && y.a[0].p_expr.op == TK_SELECT {
+                // `x IN ((SELECT ...))`: the subquery is the RHS.
+                let rhs = y.a.pop().expect("one item").p_expr;
+                let sel = *rhs.x_select.expect("TK_SELECT has a select");
+                expr_add_select(Expr::pexpr(TK_IN, Some(a), None), sel)
+            } else if a.op == TK_VECTOR {
+                // A row-value LHS: the list becomes a VALUES subquery.
+                let n_elem = a.x_list.as_ref().map_or(0, |l| l.n_expr());
+                let mut sel = sqlite3_expr_list_to_values(vars, n_elem, y)?;
+                // parserDoubleLinkSelect
+                if sel.p_prior.is_some() {
+                    let mut cur = Some(&mut sel);
+                    while let Some(s) = cur {
+                        s.sel_flags |= crate::vm::codegen::select::SF_Compound;
+                        cur = s.p_prior.as_deref_mut();
+                    }
                 }
+                expr_add_select(Expr::pexpr(TK_IN, Some(a), None), sel)
+            } else {
                 let mut e = Expr::pexpr(TK_IN, Some(a), None);
                 e.x_list = Some(y);
                 e.set_height_and_flags();

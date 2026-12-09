@@ -1060,19 +1060,27 @@ pub fn sqlite3_complete_insertion(
     p.v.change_p5(pik_flags);
 }
 
-/// `sqlite3ColumnExpr`: the column's DEFAULT expression, if any.
+/// `sqlite3ColumnExprAuth`: the column's DEFAULT expression, if any, after
+/// the authorizer has been asked about every function it calls.
 pub fn sqlite3_column_expr(p: &mut Parse, tab: &Table, i: usize) -> Result<Option<Expr>> {
     match &tab.a_col[i].default {
         None => Ok(None),
         Some(d) => {
+            super::auth::sqlite3_func_auth(p, d)?;
             let n_var = p.vars.n_var;
             let e = expr_from_ddl_ast(d, &mut p.vars)?;
             if p.vars.n_var != n_var {
                 return Err(Error::Unsupported("vm: parameters in DEFAULT"));
             }
-            if e.has(EP_HasFunc | EP_Subquery) {
+            if e.has(EP_Subquery) {
                 return Err(Error::Unsupported("vm: non-constant DEFAULT"));
             }
+            // sqlite3AddDefaultValue stores the expression under a TK_SPAN
+            // node whose only flag is EP_Skip: the EP_HasFunc of a call does
+            // not reach the top (sqlite3ExprCodeRunJustOnce then factors a
+            // constant call into the initialization code, not an OP_Once).
+            let mut e = e;
+            e.flags &= !EP_HasFunc;
             Ok(Some(e))
         }
     }
@@ -1312,9 +1320,6 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
                 };
                 for e in list.iter_mut() {
                     sqlite3_resolve_expr_names(p, &mut nc, e)?;
-                    if e.has(EP_Subquery) {
-                        return Err(Error::Unsupported("vm: functions / subqueries"));
-                    }
                 }
                 list.len()
             }

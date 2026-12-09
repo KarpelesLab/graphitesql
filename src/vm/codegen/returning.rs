@@ -159,6 +159,30 @@ fn returning_column_names(list: &ExprList) -> Vec<String> {
         .collect()
 }
 
+/// The first `DB.TABLE.COLUMN` reference of `list` (in the order the name
+/// resolver walks it; subqueries are not entered).
+fn first_db_qualified_column(list: &ExprList) -> Option<&Expr> {
+    fn walk(e: &Expr) -> Option<&Expr> {
+        if e.op == TK_ID {
+            return e
+                .p_left
+                .as_deref()
+                .is_some_and(|q| q.p_left.is_some())
+                .then_some(e);
+        }
+        if let Some(x) = e.p_left.as_deref().and_then(walk) {
+            return Some(x);
+        }
+        if let Some(x) = e.p_right.as_deref().and_then(walk) {
+            return Some(x);
+        }
+        e.x_list
+            .as_ref()
+            .and_then(|l| l.a.iter().find_map(|it| walk(&it.p_expr)))
+    }
+    list.a.iter().find_map(|it| walk(&it.p_expr))
+}
+
 /// `codeReturningTrigger`: store the RETURNING values of the row in
 /// registers `reg_in..` (the trigger's OLD.*/NEW.* layout) into the
 /// RETURNING ephemeral table. `is_new` is `eTriggerOp != TK_DELETE`.
@@ -196,15 +220,36 @@ pub fn code_returning_trigger(
         sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)?;
     }
     // (After the whole list resolved: a missing column in a later term is
-    // reported before an unported function in an earlier one.)
-    if prep
-        .a
-        .iter()
-        .any(|it| it.p_expr.has(EP_HasFunc | EP_Subquery))
-    {
-        return Err(Error::Unsupported(
-            "vm: functions / subqueries in RETURNING",
-        ));
+    // reported before an unported subquery in an earlier one.)
+    if prep.a.iter().any(|it| it.p_expr.has(EP_Subquery)) {
+        // sqlite3ProcessReturningSubqueries is not ported.
+        return Err(Error::Unsupported("vm: subqueries in RETURNING"));
+    }
+    // The second resolution (NC_UBaseReg) allows no aggregate or window
+    // function: "misuse of aggregate function f()" / "misuse of window
+    // function f()". Resolved on a copy, the authorizer already asked.
+    if prep.a.iter().any(|it| it.p_expr.has(EP_HasFunc)) {
+        let mut chk = sqlite3_expand_returning(&ret.p_return_el, tab);
+        for it in &mut chk.a {
+            let mut nc = NameContext {
+                p_src_list: Some(&mut src),
+                nc_flags: 0,
+            };
+            super::auth::without_auth(p, |p| {
+                sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)
+            })?;
+        }
+    }
+    // The second resolution (NC_UBaseReg, no FROM clause) finds a
+    // `DB.TABLE.COLUMN` reference nowhere: "no such column".
+    if let Some(e) = first_db_qualified_column(&ret.p_return_el) {
+        let z_tab = e.left().u_token.clone().unwrap_or_default();
+        let z_db = e.left().left().u_token.clone().unwrap_or_default();
+        let z_col = e.u_token.clone().unwrap_or_default();
+        let msg = alloc::format!("no such column: {z_db}.{z_tab}.{z_col}");
+        p.error_msg(msg.clone());
+        p.err_offset = super::resolve::error_offset_of_expr(e);
+        return Err(Error::Error(msg));
     }
     p.v.a_col_name = returning_column_names(&prep);
 

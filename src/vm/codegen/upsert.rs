@@ -260,6 +260,9 @@ pub fn upsert_rewrite_excluded(e: &mut Expr, tab: &Rc<Table>, reg_data: i32) {
             .as_ref()
             .and_then(|l| l.u_token.as_deref())
             .is_some_and(|t| t.eq_ignore_ascii_case("excluded"))
+        // `DB.excluded.X` is no reference to the row (lookupName's
+        // `zDb==0` condition): the resolver reports it.
+        && e.p_left.as_ref().is_some_and(|l| l.p_left.is_none())
     {
         let z = e.u_token.clone().unwrap_or_default();
         let i_col: i16 = match tab.column_index(&z) {

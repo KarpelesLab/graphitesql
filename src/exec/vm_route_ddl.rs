@@ -399,6 +399,7 @@ impl Connection {
             pre_update_hook: self.session.borrow().is_some(),
             a_db,
             auth: self.vm_auth_replay(),
+            app_funcs: self.functions.keys().cloned().collect(),
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
             Ok(prog) => {

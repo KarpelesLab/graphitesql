@@ -276,12 +276,12 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
             continue;
         }
         if sel.sel_flags & SF_NestedFrom != 0 {
-            from::select_expand_nested_from_star(&sel.p_src, &mut sel.p_e_list)?;
+            from::select_expand_nested_from_star(p, &sel.p_src, &mut sel.p_e_list)?;
             continue;
         }
         if sel.p_src.a.len() > 1 {
             let q = item.p_expr.u_token.as_deref();
-            from::select_expand_join_star(&sel.p_src, q, &mut sel.p_e_list)?;
+            from::select_expand_join_star(p, &sel.p_src, q, &mut sel.p_e_list)?;
             continue;
         }
         if let Some(q) = &item.p_expr.u_token {

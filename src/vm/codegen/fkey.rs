@@ -47,7 +47,6 @@ fn fk_from_cols(p: &Parse, fk: &FKey) -> Result<(Rc<Table>, Vec<i32>)> {
         .find_table(&fk.z_from)
         .cloned()
         .ok_or(Error::Unsupported("vm: foreign key child table"))?;
-    fk_table_shape(&child)?;
     let mut out = Vec::with_capacity(fk.child_cols.len());
     for c in &fk.child_cols {
         match child.column_index(c) {
@@ -59,16 +58,6 @@ fn fk_from_cols(p: &Parse, fk: &FKey) -> Result<(Rc<Table>, Vec<i32>)> {
         return Err(Error::Unsupported("vm: foreign key shape"));
     }
     Ok((child, out))
-}
-
-/// The table shapes the foreign-key code handles: rowid tables without
-/// generated columns (the OLD.*/NEW.* register arithmetic below assumes the
-/// rowid layout with every column stored).
-fn fk_table_shape(t: &Table) -> Result<()> {
-    if !t.has_rowid() || t.tab_flags & TF_HAS_GENERATED != 0 {
-        return Err(Error::Unsupported("vm: foreign keys on this table shape"));
-    }
-    Ok(())
 }
 
 /// `sqlite3FkReferences`: the foreign keys whose parent is `tab`, most
@@ -109,7 +98,6 @@ pub(crate) fn sqlite3_fk_locate_index(
     fk: &FKey,
     want_ai_col: bool,
 ) -> Result<Option<FkIndex>> {
-    fk_table_shape(parent)?;
     let (_, i_from) = fk_from_cols(p, fk)?;
     let n_col = i_from.len();
     let z_key = fk.parent_cols.first();
@@ -208,6 +196,7 @@ fn fk_halts_at_once(p: &Parse, fk: &FKey) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn fk_lookup_parent(
     p: &mut Parse,
+    from: &Table,
     parent: &Table,
     idx: Option<&Rc<Index>>,
     fk: &FKey,
@@ -224,14 +213,16 @@ fn fk_lookup_parent(
         // when there are none.
         p.v.add_op2(OP_FkIfZero, i32::from(fk.is_deferred), i_ok);
     }
+    // The register of child column `c` (`sqlite3TableColumnToStorage`).
+    let reg_of = |c: i32| i32::from(from.column_to_storage(c as i16)) + reg_data + 1;
     for &c in ai_col {
-        p.v.add_op2(OP_IsNull, c + reg_data + 1, i_ok);
+        p.v.add_op2(OP_IsNull, reg_of(c), i_ok);
     }
     match idx {
         None => {
             // The parent key is the INTEGER PRIMARY KEY.
             let reg_temp = p.get_temp_reg();
-            p.v.add_op2(OP_SCopy, ai_col[0] + 1 + reg_data, reg_temp);
+            p.v.add_op2(OP_SCopy, reg_of(ai_col[0]), reg_temp);
             let i_must_be_int = p.v.add_op2(OP_MustBeInt, reg_temp, 0);
             if is_self && n_incr == 1 {
                 // A row that is its own parent.
@@ -251,7 +242,7 @@ fn fk_lookup_parent(
             p.v.add_op3(OP_OpenRead, i_cur, idx.tnum as i32, parent.i_db);
             sqlite3_vdbe_set_p4_key_info(p, idx)?;
             for (i, &c) in ai_col.iter().enumerate() {
-                p.v.add_op2(OP_Copy, c + 1 + reg_data, reg_temp + i as i32);
+                p.v.add_op2(OP_Copy, reg_of(c), reg_temp + i as i32);
             }
             let aff = sqlite3_index_affinity_str(parent, idx);
             add_affinity_op(p, OP_Affinity, reg_temp, n_col, 0, &aff[..n_col as usize]);
@@ -267,7 +258,7 @@ fn fk_lookup_parent(
                         // A composite parent key that includes the IPK.
                         reg_data
                     } else {
-                        1 + reg_data + idx.ai_column[i] as i32
+                        1 + reg_data + i32::from(parent.column_to_storage(idx.ai_column[i]))
                     };
                     p.v.add_op4(OP_Ne, i_child, i_jump, i_parent, P4::CollSeq(coll));
                     p.v.change_p5(SQLITE_JUMPIFNULL as u16);
@@ -313,7 +304,7 @@ fn expr_table_register(tab: &Table, reg_base: i32, i_col: i32) -> Expr {
     let mut e = Expr::leaf(TK_REGISTER);
     if i_col >= 0 && i_col != tab.i_pkey as i32 {
         let col = &tab.a_col[i_col as usize];
-        e.i_table = reg_base + i_col + 1;
+        e.i_table = reg_base + i32::from(tab.column_to_storage(i_col as i16)) + 1;
         e.aff_expr = col.affinity;
         let z_coll = col.z_coll.as_deref().unwrap_or("BINARY").to_string();
         add_collate(e, &z_coll)
@@ -436,12 +427,29 @@ fn fk_scan_children(
     }
     // A parent row being removed is not its own child.
     if tab.name.eq_ignore_ascii_case(&fk.z_from) && n_incr > 0 {
-        let left = expr_table_register(tab, reg_data, -1);
-        let mut right = Expr::leaf(TK_COLUMN);
-        right.y_tab = Some(child.clone());
-        right.i_table = src.a[0].i_cursor;
-        right.i_column = -1;
-        let ne = Expr::pexpr(TK_NE, Some(left), Some(right));
+        let ne = if tab.has_rowid() {
+            // $current_rowid != rowid
+            let left = expr_table_register(tab, reg_data, -1);
+            let mut right = Expr::leaf(TK_COLUMN);
+            right.y_tab = Some(child.clone());
+            right.i_table = src.a[0].i_cursor;
+            right.i_column = -1;
+            Expr::pexpr(TK_NE, Some(left), Some(right))
+        } else {
+            // NOT($current_a IS a AND $current_b IS b AND ...) over the
+            // parent key.
+            let idx = idx.expect("WITHOUT ROWID parent key index");
+            let mut all: Option<Expr> = None;
+            for &c in &idx.ai_column[..idx.n_key_col as usize] {
+                let i_col = i32::from(c);
+                let left = expr_table_register(tab, reg_data, i_col);
+                let mut right = Expr::leaf(TK_ID);
+                right.u_token = Some(tab.a_col[i_col as usize].name.clone());
+                let eq = Expr::pexpr(TK_IS, Some(left), Some(right));
+                all = sqlite3_expr_and(all, Some(eq));
+            }
+            Expr::pexpr(TK_NOT, all, None)
+        };
         p_where = sqlite3_expr_and(p_where, Some(ne));
     }
     let mut w = p_where.expect("key has columns");
@@ -599,11 +607,11 @@ pub fn sqlite3_fk_check(
             if reg_old != 0 {
                 // A row is removed from the child table: if its parent is
                 // missing, this fixes a violation.
-                fk_lookup_parent(p, &p_to, idx.as_ref(), fk, &ai_col, reg_old, -1)?;
+                fk_lookup_parent(p, tab, &p_to, idx.as_ref(), fk, &ai_col, reg_old, -1)?;
             }
             if reg_new != 0 && !is_set_null_action(p, fk) {
                 // A row is added to the child table.
-                fk_lookup_parent(p, &p_to, idx.as_ref(), fk, &ai_col, reg_new, 1)?;
+                fk_lookup_parent(p, tab, &p_to, idx.as_ref(), fk, &ai_col, reg_new, 1)?;
             }
         }
     }

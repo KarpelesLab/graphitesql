@@ -198,8 +198,16 @@ pub fn src_item_deferred(p: &mut Parse, t: &ast::TableRef) -> Result<Option<SrcI
     let not_indexed = match &t.index_hint {
         None => false,
         Some(ast::IndexHint::NotIndexed) => true,
-        Some(ast::IndexHint::IndexedBy(_)) => {
-            return Err(Error::Unsupported("vm: INDEXED BY"));
+        Some(ast::IndexHint::IndexedBy(z)) => {
+            // resolveFromTermToCte quotes the name; a view has no indexes
+            // (sqlite3IndexedByLookup).
+            let msg = if maybe_cte {
+                format!("no such index: \"{z}\"")
+            } else {
+                format!("no such index: {z}")
+            };
+            p.error_msg(msg.clone());
+            return Err(Error::Error(msg));
         }
     };
     Ok(Some(SrcItem {
@@ -568,6 +576,10 @@ fn locate_table_item(p: &mut Parse, item: &mut SrcItem) -> Result<()> {
     let saved_view_db = core::mem::replace(&mut p.vars.fixed_db, (i_db != 1).then_some(i_db));
     let r = expand_view(p, item, view);
     p.vars.fixed_db = saved_view_db;
+    // The view's `pSchema` (a `DB.VIEW.COLUMN` reference matches on it).
+    if let Some(t) = item.p_tab.as_mut() {
+        Rc::make_mut(t).i_db = i_db;
+    }
     r
 }
 
@@ -1386,7 +1398,14 @@ fn subst_expr(p: &Parse, x: &mut SubstContext, e: &mut Expr) -> Result<()> {
         let i_column = e.i_column as usize;
         let mut copy = e_list.a[i_column].p_expr.clone();
         if sqlite3_expr_is_vector(&copy) {
-            return Err(Error::Unsupported("vm: vector in a flattened subquery"));
+            // sqlite3VectorErrorMsg (no error offset).
+            let msg = match copy.x_select.as_deref() {
+                Some(s) if copy.op == TK_SELECT || copy.op == TK_EXISTS => {
+                    subselect_error_msg(s.p_e_list.n_expr(), 1)
+                }
+                _ => String::from("row value misused"),
+            };
+            return Err(Error::Error(msg));
         }
         if x.is_outer_join && (copy.op != TK_COLUMN || copy.i_table != x.i_new_table) {
             copy = Expr {

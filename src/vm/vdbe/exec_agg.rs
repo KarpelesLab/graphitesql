@@ -386,6 +386,8 @@ impl AggCtx {
                     *val = None;
                 }
             }
+            AggCtx::Percentile(acc) => acc.inverse(&argv[0].to_value()),
+            AggCtx::DecimalSum(acc) => acc.inverse(&argv[0].to_value()),
             AggCtx::NthValue { .. } | AggCtx::Noop => {}
             _ => return Err(Error::Unsupported("vm: xInverse of this aggregate")),
         }

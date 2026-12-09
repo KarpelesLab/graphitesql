@@ -3295,23 +3295,39 @@ pub fn where_add_indexed_expr(
     let exprs = index_exprs(p, ix);
     for i in 0..ix.n_column as usize {
         let j = ix.ai_column[i];
-        let e = if j == XN_EXPR {
+        let (e, aff) = if j == XN_EXPR {
             match exprs
                 .as_ref()
                 .and_then(|x| x.a_col_expr.get(i).cloned().flatten())
             {
-                Some(e) => e,
+                Some(e) => {
+                    let aff = sqlite3_expr_affinity(&e);
+                    (e, aff)
+                }
                 None => return Err(Error::Unsupported("vm: unresolved index expression")),
             }
         } else if j >= 0 && tab.a_col[j as usize].col_flags & COLFLAG_VIRTUAL != 0 {
-            return Err(Error::Unsupported("vm: index on a VIRTUAL column"));
+            let col_aff = tab.a_col[j as usize].affinity;
+            let e = crate::vm::codegen::generated::sqlite3_column_gen_expr(p, tab, j as usize)?;
+            // The index affinity string does not distinguish REAL from the
+            // other numeric affinities, so check for that mismatch here.
+            if (col_aff == SQLITE_AFF_REAL) != (sqlite3_expr_affinity(&e) == SQLITE_AFF_REAL) {
+                continue;
+            }
+            // CAST(x AS NUMERIC) leaves a large REAL value unchanged, but
+            // storing that value in the column converts it to INTEGER.
+            let x = sqlite3_expr_skip_collate_and_likely(&e);
+            if x.op == TK_CAST && sqlite3_expr_affinity(x) == SQLITE_AFF_NUMERIC {
+                continue;
+            }
+            (e, col_aff)
         } else {
             continue;
         };
         if sqlite3_expr_is_constant(&e) {
             continue;
         }
-        let aff = sqlite3_expr_affinity(&e).clamp(SQLITE_AFF_BLOB, SQLITE_AFF_NUMERIC);
+        let aff = aff.clamp(SQLITE_AFF_BLOB, SQLITE_AFF_NUMERIC);
         p.wh.p_idx_epr.push(IndexedExpr {
             p_expr: e,
             i_data_cur: item.i_cursor,

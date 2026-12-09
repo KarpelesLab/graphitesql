@@ -504,6 +504,9 @@ pub struct PrepareCtx {
     /// `db->xAuth`: the authorizer consulted while the statement is
     /// prepared.
     pub auth: Option<auth::Authorizer>,
+    /// Functions area: the application-defined scalar functions of the
+    /// connection (lowercased names; see `VarList::app_funcs`).
+    pub app_funcs: Vec<String>,
 }
 
 /// [`sqlite3_prepare`] with the connection state of `ctx`.
@@ -551,6 +554,9 @@ fn sqlite3_prepare_once(stmt: &Statement, schema: Rc<VmSchema>, ctx: PrepareCtx)
     p.auth.x_auth = ctx.auth;
     if !ctx.a_db.is_empty() {
         p.vars.a_db = Some(Rc::new(ctx.a_db));
+    }
+    if !ctx.app_funcs.is_empty() {
+        p.vars.app_funcs = Some(Rc::new(ctx.app_funcs));
     }
     let r = match stmt {
         Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s),

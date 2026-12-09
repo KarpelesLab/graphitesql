@@ -184,8 +184,11 @@ pub(crate) fn mem_to_value(m: &Mem) -> Value {
     let f = m.flags;
     if f & MEM_NULL != 0 {
         Value::Null
-    } else if f & (MEM_INT | MEM_INTREAL) != 0 {
+    } else if f & MEM_INT != 0 {
         Value::Integer(m.i)
+    } else if f & MEM_INTREAL != 0 {
+        // An integer held for a REAL column (`sqlite3_value_type`: FLOAT).
+        Value::Real(m.i as f64)
     } else if f & MEM_REAL != 0 {
         Value::Real(m.r)
     } else if f & MEM_STR != 0 {
@@ -385,6 +388,7 @@ impl Connection {
             pre_update_hook: self.session.borrow().is_some(),
             a_db,
             auth: self.vm_auth_replay(),
+            app_funcs: self.functions.keys().cloned().collect(),
             ..Default::default()
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {

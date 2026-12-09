@@ -169,10 +169,11 @@ fn generated_column_table_not_covered() {
     conn.execute("CREATE INDEX gic ON g(c)").unwrap();
     conn.execute("INSERT INTO g(a,c) VALUES(1,5),(2,5),(3,9)")
         .unwrap();
-    // A generated column on the table disables covering (conservative guard).
+    // The VIRTUAL column is not read, so the index covers the query (as in
+    // SQLite 3.55).
     assert_eq!(
         plan(&conn, "SELECT c FROM g WHERE c=5"),
-        "SEARCH g USING INDEX gic (c=?)"
+        "SEARCH g USING COVERING INDEX gic (c=?)"
     );
     assert_eq!(ints(rows(&conn, "SELECT c FROM g WHERE c=5")), vec![5, 5]);
 }

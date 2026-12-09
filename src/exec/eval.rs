@@ -2458,6 +2458,22 @@ impl PercentileAcc {
         Ok(())
     }
 
+    /// `percentInverse`: remove one value equal to `y` (a NULL, non-numeric
+    /// or infinite `y` is ignored; the fraction is not checked).
+    pub(crate) fn inverse(&mut self, y: &Value) {
+        let yv = match y {
+            Value::Integer(i) => *i as f64,
+            Value::Real(r) => *r,
+            _ => return,
+        };
+        if yv.is_infinite() {
+            return;
+        }
+        if let Some(i) = self.vals.iter().position(|&x| x == yv) {
+            self.vals.remove(i);
+        }
+    }
+
     /// Finalize: NULL for an empty (all-NULL / no-row) group, else the REAL
     /// percentile value.
     pub(crate) fn finalize(&self) -> Result<Value> {
@@ -2506,6 +2522,18 @@ impl DecimalSumAcc {
             Value::Text(t) => acc.add(Decimal::from_bytes(t.as_bytes())),
             Value::Blob(b) => acc.add(Decimal::from_bytes(b)),
             other => acc.add(Decimal::from_bytes(to_text(other).as_bytes())),
+        }
+    }
+
+    /// `decimalSumInverse`: subtract one row's value from the running total.
+    pub(crate) fn inverse(&mut self, v: &Value) {
+        use crate::util::decimal::Decimal;
+        let acc = self.acc.get_or_insert_with(Decimal::zero);
+        match v {
+            Value::Null => {}
+            Value::Text(t) => acc.sub(Decimal::from_bytes(t.as_bytes())),
+            Value::Blob(b) => acc.sub(Decimal::from_bytes(b)),
+            other => acc.sub(Decimal::from_bytes(to_text(other).as_bytes())),
         }
     }
 

@@ -8,7 +8,7 @@ use super::tree::*;
 use crate::error::{Error, Result};
 use crate::vm::opcodes::*;
 use crate::vm::schema::*;
-use crate::vm::vdbe::mem::{MEM_INT, MEM_NULL, MEM_REAL, MEM_STR, Mem};
+use crate::vm::vdbe::mem::{MEM_INT, MEM_REAL, MEM_STR, Mem};
 use crate::vm::vdbe::{OPFLAG_TYPEOFARG, P4};
 use alloc::boxed::Box;
 use alloc::format;
@@ -604,49 +604,99 @@ fn code_integer(p: &mut Parse, e: &Expr, neg_flag: bool, i_mem: i32) {
     }
 }
 
-/// `sqlite3ValueFromExpr` for a column `DEFAULT` (literals only), with the
-/// column affinity applied. `Ok(None)` when no value can be computed.
+/// `valueFromExpr` (vdbemem.c, no STAT4 context) for a column `DEFAULT`:
+/// the value of a constant expression, with `aff` applied. `Ok(None)` when
+/// the expression has no such value (a function call, an operator, ...).
 fn value_from_expr(e: &crate::sql::ast::Expr, aff: u8) -> Result<Option<Mem>> {
     use crate::sql::ast::{Expr as A, Literal as L, UnaryOp as U};
-    let (lit, neg) = match e {
-        A::Literal(l) => (l, false),
-        A::Paren(inner) => return value_from_expr(inner, aff),
+    let mut m = Mem::default();
+    match e {
+        // TK_UPLUS / TK_SPAN (and the parentheses the AST keeps).
+        A::Paren(inner)
+        | A::Unary {
+            op: U::Identity,
+            expr: inner,
+        } => return value_from_expr(inner, aff),
+        A::Cast { expr, type_name } => {
+            let (to, _) = crate::vm::schema::sqlite3_affinity_type(type_name);
+            let v = value_from_expr(expr, SQLITE_AFF_BLOB)?;
+            return Ok(v.map(|mut m| {
+                m.cast(to);
+                m.apply_affinity(aff);
+                m
+            }));
+        }
         A::Unary {
             op: U::Negate,
             expr,
         } => match &**expr {
-            A::Literal(l @ (L::Integer(_) | L::Real(_))) => (l, true),
-            _ => return Err(Error::Unsupported("vm: non-literal column DEFAULT")),
+            // Negative numbers in a single step.
+            A::Literal(L::Integer(i)) => {
+                m.set_int(i.wrapping_neg());
+                if aff != SQLITE_AFF_BLOB {
+                    m.apply_affinity(aff);
+                }
+            }
+            A::Literal(L::Real(r)) => {
+                if aff == SQLITE_AFF_TEXT {
+                    // The text of the token is not kept.
+                    return Err(Error::Unsupported("vm: DEFAULT affinity conversion"));
+                }
+                m.set_real(-r);
+                if aff != SQLITE_AFF_BLOB {
+                    m.apply_affinity(aff);
+                }
+            }
+            // Several negative signs: -(-5).
+            inner => {
+                let Some(mut v) = value_from_expr(inner, aff)? else {
+                    return Ok(None);
+                };
+                v.numerify();
+                if v.flags & MEM_REAL != 0 {
+                    v.r = -v.r;
+                } else if v.i == i64::MIN {
+                    v.r = -(i64::MIN as f64);
+                    crate::vm::vdbe::mem::mem_set_type_flag(&mut v, MEM_REAL);
+                } else {
+                    v.i = -v.i;
+                }
+                v.apply_affinity(aff);
+                return Ok(Some(v));
+            }
         },
-        _ => return Err(Error::Unsupported("vm: non-literal column DEFAULT")),
-    };
-    let mut m = Mem::default();
-    match lit {
-        L::Null => m.flags = MEM_NULL,
-        L::Integer(i) => {
-            if aff == SQLITE_AFF_TEXT || aff == SQLITE_AFF_REAL {
+        A::Literal(L::Null) => m.set_null(),
+        A::Literal(L::Integer(i)) => {
+            m.set_int(*i);
+            if aff != SQLITE_AFF_BLOB {
+                m.apply_affinity(aff);
+            }
+        }
+        A::Literal(L::Real(r)) => {
+            if aff == SQLITE_AFF_TEXT {
+                // The text of the token is not kept.
                 return Err(Error::Unsupported("vm: DEFAULT affinity conversion"));
             }
-            m.flags = MEM_INT;
-            m.i = if neg { i.wrapping_neg() } else { *i };
-        }
-        L::Real(r) => {
-            if aff == SQLITE_AFF_TEXT || aff == SQLITE_AFF_INTEGER || aff == SQLITE_AFF_NUMERIC {
-                return Err(Error::Unsupported("vm: DEFAULT affinity conversion"));
+            m.set_real(*r);
+            if aff != SQLITE_AFF_BLOB {
+                m.apply_affinity(aff);
             }
-            m.flags = MEM_REAL;
-            m.r = if neg { -r } else { *r };
         }
-        L::Str(s) => {
-            if aff >= SQLITE_AFF_NUMERIC {
-                return Err(Error::Unsupported("vm: DEFAULT affinity conversion"));
+        A::Literal(L::Str(z)) => {
+            m.set_str(z.as_bytes());
+            if aff != SQLITE_AFF_BLOB {
+                m.apply_affinity(aff);
             }
-            m.flags = MEM_STR;
-            m.z = s.as_bytes().to_vec();
         }
-        L::Blob(_) | L::Boolean(_) => {
-            return Err(Error::Unsupported("vm: DEFAULT blob/boolean"));
+        A::Literal(L::Blob(b)) => m.set_blob(b),
+        A::Literal(L::Boolean(b)) => {
+            m.set_int(i64::from(*b));
+            m.apply_affinity(aff);
         }
+        _ => return Ok(None),
+    }
+    if m.flags & (MEM_INT | MEM_REAL | crate::vm::vdbe::mem::MEM_INTREAL) != 0 {
+        m.flags &= !MEM_STR;
     }
     Ok(Some(m))
 }
@@ -777,7 +827,18 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
             TK_COLUMN => {
                 let i_tab = x.i_table;
                 if x.has(EP_FixedCol) {
-                    return Err(Error::Unsupported("vm: EP_FixedCol"));
+                    // A constant fixed by the WHERE clause (coded by pLeft),
+                    // with the column's affinity applied.
+                    let i_reg = sqlite3_expr_code_target(p, x.p_left.as_deref(), target)?;
+                    let aff = x
+                        .y_tab
+                        .as_ref()
+                        .expect("column has table")
+                        .column_affinity(x.i_column as i32);
+                    if aff > crate::vm::schema::SQLITE_AFF_BLOB {
+                        p.v.add_op4(OP_Affinity, i_reg, 1, 0, P4::Dynamic(alloc::vec![aff]));
+                    }
+                    return Ok(i_reg);
                 }
                 if i_tab < 0 {
                     // iSelfTab (DML package 2: generated columns).
@@ -1002,6 +1063,31 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
                     return super::update::code_select_column(p, x);
                 }
                 return super::subquery::code_select_column(p, x);
+            }
+            TK_IF_NULL_ROW => {
+                let ai = x.p_agg_info as usize;
+                if ai != 0 {
+                    let info = &p.agg.agg_info[ai - 1];
+                    let i = x.i_agg as usize;
+                    if !info.direct_mode {
+                        return Ok(info.column_reg(i));
+                    }
+                    if info.use_sorting_idx {
+                        let (ptab, col) = (info.sorting_idx_p_tab, info.a_col[i].i_sorter_column);
+                        p.v.add_op3(OP_Column, ptab, col, target);
+                        return Ok(target);
+                    }
+                }
+                let addr_inr = p.v.add_op3(OP_IfNullRow, x.i_table, 0, target);
+                // OP_IfNullRow may overwrite the result register with NULL:
+                // no constant factoring, and the value really in `target`.
+                let ok_const_factor = p.ok_const_factor;
+                p.ok_const_factor = false;
+                let r = sqlite3_expr_code(p, x.p_left.as_deref().expect("operand"), target);
+                p.ok_const_factor = ok_const_factor;
+                r?;
+                p.v.jump_here(addr_inr);
+                return Ok(target);
             }
             TK_RAISE => return super::trigger::code_raise(p, x, target),
             super::trigger::TK_TRIGGER => {
@@ -1246,7 +1332,7 @@ fn expr_code_function(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
     }
     let n_farg = e.x_list.as_ref().map_or(0, |l| l.n_expr());
     let z_id = e.u_token.as_deref().unwrap_or("");
-    let def = match sqlite3_find_function(z_id, n_farg) {
+    let def = match sqlite3_find_function_db(p, z_id, n_farg) {
         Some(d) if !d.x_finalize && (d.func_flags & SQLITE_FUNC_INTERNAL == 0 || p.nested > 0) => d,
         _ => {
             let msg = format!("unknown function: {z_id}()");

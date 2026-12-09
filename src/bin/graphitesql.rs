@@ -5076,6 +5076,8 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 "too many arguments on",
                 "duplicate column name",
                 "row value misused",
+                // sqlite3ExprListToValues (a parser action).
+                "IN(...) element has",
                 "aggregate functions are not allowed",
                 "HAVING clause on a non-aggregate query",
                 "SELECTs to the left and right of", // UNION/INTERSECT/EXCEPT arity

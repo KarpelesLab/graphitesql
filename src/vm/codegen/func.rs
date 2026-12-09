@@ -487,6 +487,31 @@ pub fn sqlite3_find_function(z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
     }))
 }
 
+/// `sqlite3FindFunction` with the connection's application-defined
+/// scalar functions (`db->aFunc`): a name the built-in catalogue does not
+/// have at any arity is looked up among them (registered with `nArg = -1`,
+/// no flags: not constant, so never factored out).
+pub fn sqlite3_find_function_db(p: &super::Parse, z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
+    if let Some(d) = sqlite3_find_function(z_name, n_arg) {
+        return Some(d);
+    }
+    let apps = p.vars.app_funcs.as_ref()?;
+    if !apps.iter().any(|f| f.eq_ignore_ascii_case(z_name))
+        || sqlite3_find_function(z_name, -2).is_some()
+    {
+        return None;
+    }
+    Some(Rc::new(FuncDef {
+        name: z_name.to_ascii_lowercase(),
+        n_arg: -1,
+        func_flags: 0,
+        i_arg: 0,
+        x_finalize: false,
+        x_value: false,
+        vtab_func: None,
+    }))
+}
+
 /// Every built-in name (for diagnostics and tests).
 pub fn builtin_names() -> Vec<&'static str> {
     BUILTINS
