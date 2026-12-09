@@ -87,10 +87,7 @@ const CORPUS: &[&str] = &[
 ];
 
 /// Statements allowed not to compile on the VM yet.
-const NOT_YET: &[&str] = &[
-    // A FROM clause with joins is an SF_NestedFrom subquery (not ported).
-    "update t set b = u.y from t as t2, u where u.a = t2.a",
-];
+const NOT_YET: &[&str] = &[];
 
 const TABLES: &[(&str, &str)] = &[
     ("t", "select rowid, * from t"),

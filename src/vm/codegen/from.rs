@@ -289,11 +289,34 @@ pub fn sqlite3_process_join(p: &mut Parse, sel: &mut Select) -> Result<()> {
                 if sel.p_src.a[0].jointype & JT_LTORJ != 0 {
                     e1.flags |= EP_CanBeNull;
                     // Several left tables with the column: a coalesce() of
-                    // them (not ported).
-                    if i_left < i
-                        && table_and_column_index(&sel.p_src, i_left + 1, i, z_name).is_some()
+                    // them, each of which must be in a prior USING clause.
+                    let mut func_args: Option<ExprList> = None;
+                    let mut i_left = i_left;
+                    while i_left < i
+                        && let Some((l, c)) =
+                            table_and_column_index(&sel.p_src, i_left + 1, i, z_name)
                     {
-                        return Err(Error::Unsupported("vm: USING chain with RIGHT / FULL JOIN"));
+                        let in_using = sel.p_src.a[l]
+                            .using
+                            .as_ref()
+                            .is_some_and(|u| u.iter().any(|n| n.eq_ignore_ascii_case(z_name)));
+                        if !in_using {
+                            // sqlite3ErrorMsg with no offset: no caret.
+                            let msg = format!("ambiguous reference to {z_name} in USING()");
+                            p.z_err_msg = Some(msg.clone());
+                            p.err_offset = super::resolve::ErrOffset::None;
+                            return Err(Error::Error(msg));
+                        }
+                        func_args
+                            .get_or_insert_with(ExprList::default)
+                            .append(core::mem::take(&mut e1));
+                        e1 = create_column_expr(&mut sel.p_src, l, c);
+                        i_left = l;
+                    }
+                    if let Some(mut args) = func_args {
+                        args.append(e1);
+                        e1 = expr_function(Some(args), "coalesce", false)?;
+                        e1.aff_expr = super::resolve::SQLITE_AFF_DEFER;
                     }
                 } else if sel.p_src.a[i + 1].jointype & JT_LEFT != 0 {
                     e1.flags |= EP_CanBeNull;
@@ -374,6 +397,104 @@ pub fn select_expand_join_star(
             None => "no tables specified".to_string(),
         };
         return Err(Error::Error(msg));
+    }
+    Ok(())
+}
+
+/// `ENAME_ROWID`: `zEName` is `DB.TABLE._ROWID_` (the rowid of a table of
+/// an SF_NestedFrom subquery).
+pub const ENAME_ROWID: u8 = 3;
+
+/// `IsNestedFrom`: a FROM term that is a parenthesized join (an
+/// SF_NestedFrom subquery).
+pub fn is_nested_from(item: &SrcItem) -> bool {
+    item.p_select
+        .as_ref()
+        .is_some_and(|s| s.sel_flags & SF_NestedFrom != 0)
+}
+
+/// `sqlite3RowidAlias`: the first of `_ROWID_`, `ROWID`, `OID` that is not
+/// a column name of `tab`.
+fn rowid_alias(tab: &crate::vm::schema::Table) -> Option<&'static str> {
+    ["_ROWID_", "ROWID", "OID"]
+        .into_iter()
+        .find(|z| tab.column_index(z).is_none())
+}
+
+/// `sqlite3MatchEName`: whether the result column `item` (an expanded
+/// `DB.TABLE.NAME`) matches `z_col` / `z_tab`. `Some(true)` for a match on
+/// the rowid (`ENAME_ROWID`).
+pub fn sqlite3_match_e_name(
+    item: &ExprListItem,
+    z_col: Option<&str>,
+    z_tab: Option<&str>,
+) -> Option<bool> {
+    if item.e_e_name != ENAME_TAB && item.e_e_name != ENAME_ROWID {
+        return None;
+    }
+    let span = item.z_e_name.as_deref()?;
+    let mut parts = span.splitn(3, '.');
+    let _schema = parts.next()?;
+    let tab = parts.next().unwrap_or("");
+    let col = parts.next().unwrap_or("");
+    if let Some(zt) = z_tab
+        && !zt.eq_ignore_ascii_case(tab)
+    {
+        return None;
+    }
+    if let Some(zc) = z_col {
+        if item.e_e_name == ENAME_TAB && !zc.eq_ignore_ascii_case(col) {
+            return None;
+        }
+        if item.e_e_name == ENAME_ROWID && !super::is_rowid_name(zc) {
+            return None;
+        }
+    }
+    Some(item.e_e_name == ENAME_ROWID)
+}
+
+/// The `*` expansion of `selectExpander` for an SF_NestedFrom subquery:
+/// every column of every term, qualified, named `main.TABLE.NAME`
+/// (`ENAME_TAB`), plus the rowid of each table that has one
+/// (`ENAME_ROWID`).
+pub fn select_expand_nested_from_star(src: &SrcList, out: &mut ExprList) -> Result<()> {
+    for (i, item) in src.a.iter().enumerate() {
+        if is_nested_from(item) {
+            return Err(Error::Unsupported("vm: nested FROM inside a nested FROM"));
+        }
+        if src.a.get(i + 1).is_some_and(|n| n.using.is_some()) || item.using.is_some() {
+            return Err(Error::Unsupported("vm: USING inside a nested FROM"));
+        }
+        let tab = item.p_tab.as_ref().expect("table");
+        let z_tab_name = item.z_alias.clone().unwrap_or_else(|| tab.name.clone());
+        let visible_rowid = tab.tab_flags & super::subquery::TF_NoVisibleRowid == 0;
+        let n_add = tab.a_col.len() + usize::from(visible_rowid);
+        for j in 0..n_add {
+            let z_name = if j == tab.a_col.len() {
+                match rowid_alias(tab) {
+                    Some(z) => String::from(z),
+                    None => continue,
+                }
+            } else {
+                tab.a_col[j].name.clone()
+            };
+            let mut r = Expr::leaf(TK_ID);
+            r.u_token = Some(z_name.clone());
+            let mut q = Expr::leaf(TK_ID);
+            q.u_token = Some(z_tab_name.clone());
+            r.p_left = Some(alloc::boxed::Box::new(q));
+            r.flags &= !EP_Leaf;
+            out.a.push(ExprListItem {
+                p_expr: r,
+                z_e_name: Some(format!("main.{z_tab_name}.{z_name}")),
+                e_e_name: if j == tab.a_col.len() {
+                    ENAME_ROWID
+                } else {
+                    ENAME_TAB
+                },
+                ..ExprListItem::default()
+            });
+        }
     }
     Ok(())
 }

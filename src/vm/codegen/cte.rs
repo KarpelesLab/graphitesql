@@ -11,7 +11,9 @@
 
 use super::Parse;
 use super::select::{
-    TK_ALL, TK_UNION, select_expander, select_relink, select_unlink, sqlite3_select_parse,
+    TK_ALL, TK_UNION, convert_compound_select_to_subquery,
+    needs_convert_compound_select_to_subquery, select_expander, select_relink, select_unlink,
+    sqlite3_select_parse,
 };
 use super::subquery::{
     TF_Ephemeral, TF_NoVisibleRowid, ephemeral_table, expand_expr_subqueries,
@@ -218,22 +220,23 @@ pub fn resolve_from_term_to_cte(p: &mut Parse, item: &mut SrcItem) -> Result<boo
         let saved_with = core::mem::take(&mut p.sq.with_stack);
         p.sq.with_stack = saved_with[..=wi].to_vec();
         let r = if is_recursive {
-            if arms.iter().any(|a| {
-                a.p_order_by
-                    .as_ref()
-                    .is_some_and(|ob| ob.a.iter().any(|it| it.p_expr.has(EP_Collate)))
-            }) {
-                Err(Error::Unsupported(
-                    "vm: compound with ORDER BY COLLATE in a CTE",
-                ))
-            } else {
-                // pRecTerm->pWith = pSel->pWith while walking pRecTerm.
-                arms[rec].p_with = arms[top].p_with.clone();
-                let r = expand_arms(p, &mut arms, rec);
-                arms[rec].p_with = None;
-                r
-            }
+            // convertCompoundSelectToSubquery skips the recursive compound
+            // itself; the selects inside it convert as they are expanded.
+            // pRecTerm->pWith = pSel->pWith while walking pRecTerm.
+            arms[rec].p_with = arms[top].p_with.clone();
+            let r = expand_arms(p, &mut arms, rec);
+            arms[rec].p_with = None;
+            r
         } else {
+            // selectExpanderWalk: convertCompoundSelectToSubquery first.
+            if arms.len() > 1 {
+                let mut sel = select_relink(core::mem::take(&mut arms));
+                if needs_convert_compound_select_to_subquery(&sel) {
+                    convert_compound_select_to_subquery(&mut sel);
+                }
+                arms = select_unlink(sel);
+            }
+            let top = arms.len() - 1;
             expand_arms(p, &mut arms, top)
         };
         p.sq.with_stack = saved_with[..=wi].to_vec();
@@ -277,6 +280,7 @@ pub fn resolve_from_term_to_cte(p: &mut Parse, item: &mut SrcItem) -> Result<boo
             } else {
                 "recursive reference in a subquery: "
             }));
+            let top = arms.len() - 1;
             r = expand_arms(p, &mut arms, top);
         }
         cte.z_cte_err.set(None);

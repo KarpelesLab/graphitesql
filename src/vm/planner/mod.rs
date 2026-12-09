@@ -1366,6 +1366,13 @@ pub fn sqlite3_indexed_expr_lookup(p: &mut Parse, e: &Expr, target: i32) -> Resu
         if indexed_expr_compare(ie, e, i_data_cur) {
             continue;
         }
+        // A function that might set a subtype is not read from an index
+        // when it is itself an argument of another function.
+        if e.has(crate::vm::codegen::resolve::EP_SubtArg)
+            && crate::vm::codegen::subquery::expr_can_return_subtype(e)
+        {
+            continue;
+        }
         // Never read a constant from an index (it may be coded outside the
         // loop that uses the index).
         if sqlite3_expr_is_constant(e) {

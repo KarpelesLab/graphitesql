@@ -288,6 +288,10 @@ pub struct ExprListItem {
     pub reusable: bool,
     /// `u.iConstExprReg`.
     pub i_const_expr_reg: i32,
+    // --- nested FROM (codegen::from) ---
+    /// `fg.bUsed`: a result column of an SF_NestedFrom subquery that is
+    /// referenced.
+    pub b_used: bool,
 }
 
 /// A list of expressions (`struct ExprList`).

@@ -2820,7 +2820,12 @@ pub fn construct_automatic_index(
         lp.a_l_term = l_terms;
         lp.ws_flags = WHERE_COLUMN_EQ | WHERE_IDX_ONLY | WHERE_INDEXED | WHERE_AUTO_INDEX;
     }
-    let mut extra_cols = item.col_used & (!idx_cols | maskbit(BMS - 1));
+    let mut extra_cols = if tab.tab_flags & crate::vm::codegen::subquery::TF_IsView != 0 {
+        // IsView(pTable): a view or FROM-clause subquery.
+        ALLBITS & !idx_cols
+    } else {
+        item.col_used & (!idx_cols | maskbit(BMS - 1))
+    };
     let mut b_high_cols = item.col_used & maskbit(BMS - 1) != 0;
     if !tab.has_rowid() {
         // Every PRIMARY KEY column is in pkCols or extraCols (a key column

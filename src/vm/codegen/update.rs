@@ -17,8 +17,11 @@
 //! `SET (a, b) = (SELECT …)` is `sqlite3ExprListAppendVector`: one
 //! `TK_SELECT_COLUMN` per column over the shared subquery.
 //!
-//! Not ported yet (`Unsupported`): views (INSTEAD OF), a FROM clause with
-//! joins (`SF_NestedFrom`), and a row-value subquery with a FROM clause.
+//! A FROM clause with joins is one `SF_NestedFrom` subquery (flattened
+//! into the UPDATE's FROM query).
+//!
+//! Not ported yet (`Unsupported`): views (INSTEAD OF), and a row-value
+//! subquery with a FROM clause.
 
 use super::Parse;
 use super::autoinc::sqlite3_autoincrement_end;
@@ -208,17 +211,6 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
     if s.row_assignment_at.len() != s.row_assignments.len() {
         return Err(Error::Unsupported("vm: UPDATE SET list order"));
     }
-    if s.from.as_ref().is_some_and(|f| !f.joins.is_empty()) {
-        // `pFromClause->nSrc>1`: an SF_NestedFrom subquery.
-        return Err(Error::Unsupported("vm: UPDATE ... FROM with joins"));
-    }
-    if s.from.is_some() && !s.row_assignments.is_empty() {
-        // The SET values are copied into the FROM query (exprDup of the
-        // shared TK_SELECT_COLUMN operand).
-        return Err(Error::Unsupported(
-            "vm: UPDATE ... FROM with a row-value subquery",
-        ));
-    }
     if !s.order_by.is_empty() || s.limit.is_some() || s.offset.is_some() {
         // A syntax error in the oracle (no SQLITE_ENABLE_UPDATE_DELETE_LIMIT).
         return Err(Error::Unsupported("vm: UPDATE ... ORDER BY/LIMIT"));
@@ -246,6 +238,7 @@ pub fn sqlite3_update(p: &mut Parse, s: &ast::Update) -> Result<()> {
     if let Some(f) = from_src {
         // sqlite3SrcListAppendList
         src.a[0].not_cte = true;
+        src.a[0].jointype |= JT_LTORJ & f.a[0].jointype;
         src.a.extend(f.a);
     }
     sqlite3_update_impl(p, src, changes, p_where, on_error, None)
@@ -298,6 +291,28 @@ fn update_parse_actions(
         Some(w) => Some(expr_from_ast(w, &mut p.vars)?),
         None => None,
     };
+    // `pFromClause->nSrc>1`: the FROM terms become one SF_NestedFrom
+    // subquery (`SELECT * FROM <terms>`), a FROM term without an alias.
+    let from_src = from_src.map(|f| {
+        if f.a.len() <= 1 {
+            return f;
+        }
+        let mut sub = Select {
+            op: TK_SELECT,
+            p_src: f,
+            sel_flags: SF_NestedFrom,
+            ..Select::default()
+        };
+        sub.p_e_list.append(Expr::leaf(TK_ASTERISK));
+        sub.sel_id = super::subquery::next_sel_id(p);
+        let mut l = SrcList::default();
+        l.a.push(SrcItem {
+            p_select: Some(alloc::boxed::Box::new(sub)),
+            i_cursor: -1,
+            ..SrcItem::default()
+        });
+        l
+    });
     Ok((changes, from_src, p_where))
 }
 
@@ -310,13 +325,24 @@ fn expr_row_column(i_col: i32) -> Expr {
 }
 
 /// `sameSrcAlias`: whether the target `p0` (table + alias) appears again in
-/// `src`.
+/// `src` (or in an SF_NestedFrom subquery of it).
 fn same_src_alias(p0: &SrcItem, src: &SrcList) -> bool {
+    same_src_alias_items(p0, &src.a[1..])
+}
+
+/// [`same_src_alias`] over the FROM terms `items` (`p0` excluded).
+fn same_src_alias_items(p0: &SrcItem, items: &[SrcItem]) -> bool {
     let Some(t0) = p0.p_tab.as_ref() else {
         return false;
     };
     let a0 = p0.z_alias.as_deref();
-    src.a.iter().skip(1).any(|p1| {
+    items.iter().any(|p1| {
+        if let Some(s) = p1.p_select.as_deref()
+            && s.sel_flags & SF_NestedFrom != 0
+            && same_src_alias_items(p0, &s.p_src.a)
+        {
+            return true;
+        }
         let same_tab = p1.p_tab.as_ref().is_some_and(|t1| {
             Rc::ptr_eq(t0, t1) || (p1.p_select.is_none() && t0.name.eq_ignore_ascii_case(&t1.name))
         });
@@ -364,7 +390,22 @@ fn update_from_select(
         ..Select::default()
     };
     sel.sel_id = super::subquery::next_sel_id(p);
+    // The row-value subqueries (moved to `p.upd.row_vectors`) are resolved
+    // by the FROM query, through the first column of each assignment.
+    let mut seen: Vec<u32> = Vec::new();
+    for it in &mut sel.p_e_list.a {
+        let e = &mut it.p_expr;
+        if e.op == TK_SELECT_COLUMN && e.i_row_vector != 0 && !seen.contains(&e.i_row_vector) {
+            seen.push(e.i_row_vector);
+            let k = e.i_row_vector as usize - 1;
+            e.p_left = p.upd.row_vectors[k].0.clone().map(alloc::boxed::Box::new);
+            // exprDup copies the subquery the first column owns (its
+            // `pRight`), which the expander and resolver walk too.
+            e.p_right = e.p_left.clone();
+        }
+    }
     super::select::sqlite3_select_prep_tree(p, &mut sel)?;
+    share_row_vector_subqueries(p, &mut sel.p_e_list);
     // sqlite3Select: the SF_UFSrcCheck check, after sqlite3SelectPrep.
     if same_src_alias(&sel.p_src.a[0], &sel.p_src) {
         let p0 = &sel.p_src.a[0];
@@ -384,6 +425,37 @@ fn update_from_select(
     let mut dest = super::select::sqlite3_select_dest_init(super::select::SRT_Upfrom, i_eph);
     dest.i_sd_parm2 = pk.map_or(-1, |k| k.n_key_col as i32);
     super::select::sqlite3_select(p, &mut sel, &mut dest)
+}
+
+/// The `SET (a, b) = (SELECT …)` columns copied into the FROM query
+/// (`sqlite3ExprDup` keeps the shared `pLeft` of a `TK_SELECT_COLUMN`):
+/// once the subquery is resolved (through the column that owns it), every
+/// column of the assignment gets a copy, sharing its coding through a
+/// `TK_SELECT_COLUMN` key (subqueries area).
+fn share_row_vector_subqueries(p: &mut Parse, list: &mut ExprList) {
+    let mut shared: Vec<(u32, Expr, u32)> = Vec::new();
+    for it in &mut list.a {
+        let e = &mut it.p_expr;
+        if e.op == TK_SELECT_COLUMN
+            && e.i_row_vector != 0
+            && let Some(l) = e.p_left.take()
+        {
+            e.p_right = None;
+            p.sq.n_select_col_key += 1;
+            shared.push((e.i_row_vector, *l, p.sq.n_select_col_key));
+        }
+    }
+    for it in &mut list.a {
+        let e = &mut it.p_expr;
+        if e.op == TK_SELECT_COLUMN
+            && e.i_row_vector != 0
+            && let Some((_, sub, key)) = shared.iter().find(|s| s.0 == e.i_row_vector)
+        {
+            e.p_left = Some(alloc::boxed::Box::new(sub.clone()));
+            e.sel_col_key = *key;
+            e.i_row_vector = 0;
+        }
+    }
 }
 
 /// `SF_IncludeHidden`: include hidden columns in `*` expansions.

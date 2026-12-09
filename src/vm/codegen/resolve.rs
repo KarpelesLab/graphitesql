@@ -1,7 +1,7 @@
 //! Name resolution (resolve.c): bind identifiers to table columns.
 //!
-//! Ports `lookupName` and the parts of `resolveExprStep` this VM uses so far
-//! (no result-alias references yet — those return `Unsupported`). The
+//! Ports `lookupName` (including result-alias references, of this or an
+//! outer context) and the parts of `resolveExprStep` this VM uses. The
 //! `NameContext.pNext` chain of subqueries is `Parse.sq.nc_stack`
 //! (subqueries area).
 
@@ -129,6 +129,8 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
     let mut cnt = 0;
     let mut cnt_tab = 0;
     let mut p_match: Option<usize> = None;
+    // `pFJMatch`: the matches of a FULL JOIN … USING column.
+    let mut fj_match: Option<ExprList> = None;
     // The level of the matching context: 0 = `nc`, k = the k-th enclosing
     // context (`nc_stack[len - k]`).
     let n_outer = p.sq.nc_stack.len();
@@ -140,10 +142,55 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
             Some(&mut p.sq.nc_stack[n_outer - level].src)
         };
         if let Some(src) = src {
-            for (idx, item) in src.a.iter().enumerate() {
+            for idx in 0..src.a.len() {
+                let item = &mut src.a[idx];
                 let Some(tab) = item.p_tab.clone() else {
                     continue;
                 };
+                if super::from::is_nested_from(item) {
+                    // A parenthesized join: match the `DB.TABLE.NAME` of
+                    // its result columns.
+                    let mut hit = false;
+                    let jointype = item.jointype;
+                    let has_using = item.using.is_some();
+                    let sub = item.p_select.as_deref_mut().expect("nested FROM");
+                    for j in 0..sub.p_e_list.a.len() {
+                        let Some(b_rowid) = super::from::sqlite3_match_e_name(
+                            &sub.p_e_list.a[j],
+                            Some(&z_col),
+                            z_tab.as_deref(),
+                        ) else {
+                            continue;
+                        };
+                        if !b_rowid {
+                            if cnt > 0 {
+                                if !has_using || p_match == Some(idx) {
+                                    // Ambiguous: cnt goes above 1.
+                                    fj_match = None;
+                                } else if jointype & JT_RIGHT == 0 {
+                                    continue;
+                                } else if jointype & JT_LEFT == 0 {
+                                    cnt = 0;
+                                    fj_match = None;
+                                } else {
+                                    return Err(Error::Unsupported("vm: FULL JOIN USING column"));
+                                }
+                            }
+                            cnt += 1;
+                            hit = true;
+                        } else if cnt > 0 {
+                            continue;
+                        }
+                        cnt_tab += 1;
+                        p_match = Some(idx);
+                        e.i_column = j as i16;
+                        sub.p_e_list.a[j].b_used = true;
+                    }
+                    if hit || z_tab.is_none() {
+                        continue;
+                    }
+                }
+                let item = &src.a[idx];
                 if let Some(zt) = &z_tab {
                     let name = item.z_alias.as_deref().unwrap_or(&tab.name);
                     if !zt.eq_ignore_ascii_case(name) {
@@ -159,19 +206,28 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
                             .is_some_and(|u| u.iter().any(|n| n.eq_ignore_ascii_case(&z_col)));
                         if !in_using {
                             // Two tables with the same column: ambiguous.
+                            fj_match = None;
                         } else if item.jointype & JT_RIGHT == 0 {
                             // An INNER or LEFT JOIN: use the left-most table.
                             continue;
                         } else if item.jointype & JT_LEFT == 0 {
                             // A RIGHT JOIN: use the right-most table.
                             cnt = 0;
+                            fj_match = None;
                         } else {
-                            return Err(Error::Unsupported("vm: FULL JOIN USING column"));
+                            // A FULL JOIN: a coalesce() of the matches.
+                            let m = &src.a[p_match.expect("previous match")];
+                            extend_fj_match(&mut fj_match, m, e.i_column);
                         }
                     }
                     cnt += 1;
                     p_match = Some(idx);
                     e.i_column = if j as i16 == tab.i_pkey { -1 } else { j as i16 };
+                    if let Some(sub) = src.a[idx].p_select.as_deref_mut()
+                        && sub.sel_flags & SF_NestedFrom != 0
+                    {
+                        sub.p_e_list.a[j].b_used = true;
+                    }
                 }
                 if cnt == 0 && tab.tab_flags & super::subquery::TF_NoVisibleRowid == 0 {
                     cnt_tab += 1;
@@ -195,8 +251,81 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
             && is_rowid_name(&z_col)
         {
             cnt = cnt_tab;
-            e.i_column = -1;
+            let nested = match (level, p_match) {
+                (0, Some(m)) => nc
+                    .p_src_list
+                    .as_deref()
+                    .is_some_and(|s| super::from::is_nested_from(&s.a[m])),
+                (_, Some(m)) => {
+                    super::from::is_nested_from(&p.sq.nc_stack[n_outer - level].src.a[m])
+                }
+                _ => false,
+            };
+            if !nested {
+                e.i_column = -1;
+            }
             e.aff_expr = SQLITE_AFF_INTEGER;
+        }
+        // A result-set alias (`SELECT a+b AS x … WHERE x<10`), of this
+        // context or of an outer one (`SELECT a AS k … ORDER BY (SELECT k)`).
+        if cnt == 0 && z_tab.is_none() {
+            let (flags, list) = if level == 0 {
+                (nc.nc_flags, p.agg.p_e_list.as_ref())
+            } else {
+                let f = &p.sq.nc_stack[n_outer - level];
+                (f.nc_flags, f.ue_list.as_ref())
+            };
+            let found = if flags & NC_UEList != 0 {
+                list.and_then(|el| {
+                    el.a.iter()
+                        .position(|it| {
+                            it.e_e_name == ENAME_NAME
+                                && it
+                                    .z_e_name
+                                    .as_deref()
+                                    .is_some_and(|z| z.eq_ignore_ascii_case(&z_col))
+                        })
+                        .map(|j| (el.a[j].p_expr.clone(), el.a[j].z_e_name.clone()))
+                })
+            } else {
+                None
+            };
+            if let Some((p_orig, z_as)) = found {
+                let z_as = z_as.unwrap_or_default();
+                if flags & NC_AllowAgg == 0 && p_orig.has(EP_Agg) {
+                    let msg = format!("misuse of aliased aggregate {z_as}");
+                    set_error(p, msg.clone());
+                    return Err(Error::Error(msg));
+                }
+                if p_orig.has(EP_Win) && (flags & NC_AllowWin == 0 || level != 0) {
+                    let msg = format!("misuse of aliased window function {z_as}");
+                    set_error(p, msg.clone());
+                    return Err(Error::Error(msg));
+                }
+                if sqlite3_expr_vector_size(&p_orig) != 1 {
+                    let msg = String::from("row value misused");
+                    set_error(p, msg.clone());
+                    return Err(Error::Error(msg));
+                }
+                // resolveAlias: sqlite3ExprDup makes new (unlinked) windows;
+                // incrAggFunctionDepth moves the aggregates `level`
+                // subqueries down.
+                let mut p_orig = p_orig;
+                super::window::window_clear_ids(&mut p_orig);
+                incr_agg_function_depth(&mut p_orig, level as u8);
+                let b_subt_arg = e.has(EP_SubtArg);
+                *e = p_orig;
+                if b_subt_arg {
+                    // The alias was an argument of a function that may use
+                    // subtypes: mark the resolved copy the same way.
+                    resolve_set_one_expr_subtype_arg(e, true);
+                }
+                // lookupname_end: nRef of every context up to the match.
+                for k in 1..=level {
+                    p.sq.nc_stack[n_outer - k].n_ref += 1;
+                }
+                return Ok(());
+            }
         }
         // Advance to the next name context.
         if cnt > 0 || level == n_outer {
@@ -212,43 +341,6 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
         e.flags |= EP_Leaf;
         e.op = super::trigger::TK_TRIGGER;
         return Ok(());
-    }
-    // A result-set alias (`SELECT a+b AS x … WHERE x<10`): aggregates area.
-    if cnt == 0 && nc.nc_flags & NC_UEList != 0 && z_tab.is_none() {
-        let found = p.agg.p_e_list.as_ref().and_then(|el| {
-            el.a.iter().position(|it| {
-                it.e_e_name == ENAME_NAME
-                    && it
-                        .z_e_name
-                        .as_deref()
-                        .is_some_and(|z| z.eq_ignore_ascii_case(&z_col))
-            })
-        });
-        if let Some(j) = found {
-            let el = p.agg.p_e_list.as_ref().expect("alias list");
-            let p_orig = el.a[j].p_expr.clone();
-            let z_as = el.a[j].z_e_name.clone().unwrap_or_default();
-            if nc.nc_flags & NC_AllowAgg == 0 && p_orig.has(EP_Agg) {
-                let msg = format!("misuse of aliased aggregate {z_as}");
-                set_error(p, msg.clone());
-                return Err(Error::Error(msg));
-            }
-            if p_orig.has(EP_Win) && nc.nc_flags & NC_AllowWin == 0 {
-                let msg = format!("misuse of aliased window function {z_as}");
-                set_error(p, msg.clone());
-                return Err(Error::Error(msg));
-            }
-            if sqlite3_expr_vector_size(&p_orig) != 1 {
-                let msg = String::from("row value misused");
-                set_error(p, msg.clone());
-                return Err(Error::Error(msg));
-            }
-            // resolveAlias: sqlite3ExprDup makes new (unlinked) windows.
-            let mut p_orig = p_orig;
-            super::window::window_clear_ids(&mut p_orig);
-            *e = p_orig;
-            return Ok(());
-        }
     }
     if cnt == 0 && z_tab.is_none() {
         if e.has(EP_DblQuoted) && are_double_quoted_strings_enabled(p, nc) {
@@ -268,17 +360,34 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
             return Ok(());
         }
     }
-    // A result-set alias of an *outer* query (`… ORDER BY (SELECT k)`):
-    // lookupName substitutes an outer context's `uNC.pEList` entry, which
-    // this port does not, so decline rather than report a false error.
-    if cnt == 0
-        && z_tab.is_none()
-        && p.sq
-            .nc_stack
-            .iter()
-            .any(|f| f.ue_names.iter().any(|n| n.eq_ignore_ascii_case(&z_col)))
+    if cnt != 1
+        && let Some(list) = fj_match.take()
+        && list.a.len() as i32 == cnt - 1
     {
-        return Err(Error::Unsupported("vm: result alias of an outer query"));
+        let mut list = Some(list);
+        // The FULL JOIN … USING column: coalesce() of every match.
+        let src = if level == 0 {
+            nc.p_src_list.as_deref()
+        } else {
+            Some(&p.sq.nc_stack[n_outer - level].src)
+        };
+        if let (Some(m), Some(src)) = (p_match, src) {
+            extend_fj_match(&mut list, &src.a[m], e.i_column);
+        }
+        if e.has(EP_Leaf) {
+            e.flags &= !EP_Leaf;
+        } else {
+            e.p_left = None;
+            e.p_right = None;
+        }
+        e.op = TK_FUNCTION;
+        e.u_token = Some(String::from("coalesce"));
+        e.x_list = list;
+        e.aff_expr = SQLITE_AFF_DEFER;
+        for k in 1..=level {
+            p.sq.nc_stack[n_outer - k].n_ref += 1;
+        }
+        return Ok(());
     }
     if cnt != 1 {
         let z_err = if cnt == 0 {
@@ -328,6 +437,43 @@ pub const SQLITE_DqsDDL: u32 = 0x2000_0000;
 /// `SQLITE_DqsDML` (`db->flags`): double-quoted strings allowed in DML.
 pub const SQLITE_DqsDML: u32 = 0x4000_0000;
 
+/// `SQLITE_AFF_DEFER`: the affinity of a FULL JOIN … USING coalesce() is
+/// that of its first argument.
+pub const SQLITE_AFF_DEFER: u8 = 0x58;
+
+/// `extendFJMatch`: add a reference to column `i_column` of the FROM term
+/// `m` to the matches of a FULL JOIN … USING column.
+fn extend_fj_match(list: &mut Option<ExprList>, m: &SrcItem, i_column: i16) {
+    let mut e = Expr::leaf(TK_COLUMN);
+    e.i_table = m.i_cursor;
+    e.i_column = i_column;
+    e.y_tab = m.p_tab.clone();
+    e.flags |= EP_CanBeNull;
+    list.get_or_insert_with(ExprList::default).append(e);
+}
+
+/// `incrAggFunctionDepth`: add `n` to the `op2` (nesting depth) of every
+/// `TK_AGG_FUNCTION` of `e`, not descending into subqueries.
+fn incr_agg_function_depth(e: &mut Expr, n: u8) {
+    if n == 0 {
+        return;
+    }
+    if e.op == TK_AGG_FUNCTION {
+        e.op2 = e.op2.wrapping_add(n);
+    }
+    if let Some(l) = e.p_left.as_deref_mut() {
+        incr_agg_function_depth(l, n);
+    }
+    if let Some(r) = e.p_right.as_deref_mut() {
+        incr_agg_function_depth(r, n);
+    }
+    if let Some(list) = e.x_list.as_mut() {
+        for it in &mut list.a {
+            incr_agg_function_depth(&mut it.p_expr, n);
+        }
+    }
+}
+
 /// `areDoubleQuotedStringsEnabled`. Expressions read from the schema
 /// (CHECK, generated columns, index expressions and partial-index WHEREs,
 /// all resolved under an `NC_SelfRef` flag here) were accepted when the
@@ -335,6 +481,48 @@ pub const SQLITE_DqsDML: u32 = 0x4000_0000;
 /// fallback; everything else is DML (`SQLITE_DqsDML`).
 fn are_double_quoted_strings_enabled(p: &Parse, nc: &NameContext) -> bool {
     nc.nc_flags & NC_SelfRef != 0 || p.trig.db_flags & SQLITE_DqsDML != 0
+}
+
+/// `EP_SubtArg`: an argument of a `SQLITE_SUBTYPE` function.
+pub const EP_SubtArg: u32 = 0x8000_0000;
+
+/// `resolveSetOneExprSubtypeArg`: set `EP_SubtArg` on `e` (and on the
+/// first result column of a subquery, the operands of CASE, and with
+/// `b_deep` the arguments of a function `e` computes).
+pub fn resolve_set_one_expr_subtype_arg(e: &mut Expr, b_deep: bool) {
+    let mut e = e;
+    loop {
+        e.flags |= EP_SubtArg;
+        if e.op == TK_SELECT {
+            if let Some(sel) = e.x_select.as_deref_mut() {
+                resolve_set_expr_subtype_arg(Some(&mut sel.p_e_list), b_deep);
+            }
+            break;
+        }
+        if e.op == TK_UPLUS || e.op == TK_CAST || e.op == TK_COLLATE {
+            match e.p_left.as_deref_mut() {
+                Some(l) => e = l,
+                None => break,
+            }
+        } else if e.op == TK_CASE {
+            resolve_set_expr_subtype_arg(e.x_list.as_mut(), b_deep);
+            break;
+        } else if b_deep && (e.op == TK_FUNCTION || e.op == TK_AGG_FUNCTION) {
+            resolve_set_expr_subtype_arg(e.x_list.as_mut(), true);
+            break;
+        } else {
+            break;
+        }
+    }
+}
+
+/// `resolveSetExprSubtypeArg`.
+pub fn resolve_set_expr_subtype_arg(list: Option<&mut ExprList>, b_deep: bool) {
+    if let Some(list) = list {
+        for it in &mut list.a {
+            resolve_set_one_expr_subtype_arg(&mut it.p_expr, b_deep);
+        }
+    }
 }
 
 /// `NC_AllowAgg`: aggregate functions are allowed here.
@@ -425,6 +613,12 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
                         125829120
                     };
                 }
+            }
+            // A function that may call sqlite3_value_subtype() (or one that
+            // is itself such an argument) marks its arguments EP_SubtArg, so
+            // that where.c does not read them from an expression index.
+            if def.func_flags & SQLITE_SUBTYPE != 0 || e.has(EP_SubtArg) {
+                resolve_set_expr_subtype_arg(e.x_list.as_mut(), false);
             }
             if def.func_flags & (SQLITE_FUNC_CONSTANT | SQLITE_FUNC_SLOCHNG) != 0 {
                 e.flags |= EP_ConstFunc;

@@ -618,8 +618,8 @@ fn results_match_sqlite() {
 /// An aggregate inside an ORDER BY subquery that belongs to the outer,
 /// non-aggregate query has no AggInfo: sqlite3 reports it while coding
 /// (`misuse of aggregate: sum()`), and so does the VM. A result alias of
-/// the outer query used inside a subquery (resolved by sqlite3 through the
-/// outer context's `uNC.pEList`, not ported) declines.
+/// the outer query used inside a subquery resolves through the outer
+/// context's `uNC.pEList` (see `vm_parity_select4`).
 #[test]
 fn order_by_subquery_aggregate_misuse() {
     let db = tmpdb("misuse");
@@ -635,7 +635,7 @@ fn order_by_subquery_aggregate_misuse() {
     assert!(msg.contains("misuse of aggregate: sum()"), "{msg}");
     // With a GROUP BY the aggregate is the outer query's own.
     assert!(conn.vm_compiles("SELECT a FROM t GROUP BY a ORDER BY (SELECT sum(t.b))"));
-    assert!(!conn.vm_compiles("SELECT a AS k FROM t ORDER BY (SELECT k)"));
+    assert!(conn.vm_compiles("SELECT a AS k FROM t ORDER BY (SELECT k)"));
     drop(conn);
     let _ = std::fs::remove_file(&db);
 }

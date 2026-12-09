@@ -73,7 +73,8 @@ pub fn sqlite3_expr_affinity(mut e: &Expr) -> u8 {
         {
             return sqlite3_expr_affinity(&sel.p_e_list.a[e.i_column as usize].p_expr);
         }
-        if op == TK_VECTOR {
+        if op == TK_VECTOR || (op == TK_FUNCTION && e.aff_expr == super::resolve::SQLITE_AFF_DEFER)
+        {
             return sqlite3_expr_affinity(&e.x_list.as_ref().expect("vector list").a[0].p_expr);
         }
         if e.has(EP_Skip | EP_IfNullRow) {
@@ -121,7 +122,8 @@ pub fn sqlite3_expr_coll_seq(_p: &Parse, e: &Expr) -> Result<Option<CollSeq>> {
             cur = p.p_left.as_deref();
             continue;
         }
-        if op == TK_VECTOR {
+        if op == TK_VECTOR || (op == TK_FUNCTION && p.aff_expr == super::resolve::SQLITE_AFF_DEFER)
+        {
             cur = p.x_list.as_ref().map(|l| &l.a[0].p_expr);
             continue;
         }

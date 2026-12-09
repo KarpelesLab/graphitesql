@@ -251,7 +251,10 @@ fn analyze_agg_function(p: &mut Parse, ai: usize, e: &mut Expr) -> Result<()> {
     let info = &p.agg.agg_info[ai];
     let mut i = info.a_func.len();
     for (k, f) in info.a_func.iter().enumerate() {
-        if sqlite3_expr_compare(Some(&f.p_f_expr), Some(e), -1) == 0 {
+        // Only identical aggregates with the same EP_SubtArg are reused.
+        if sqlite3_expr_compare(Some(&f.p_f_expr), Some(e), -1) == 0
+            && f.p_f_expr.has(super::resolve::EP_SubtArg) == e.has(super::resolve::EP_SubtArg)
+        {
             i = k;
             break;
         }
@@ -472,12 +475,8 @@ fn analyze_indexed_expr(p: &mut Parse, ai: usize, src: &SrcList, e: &mut Expr) -
     if !src.a.iter().any(|it| it.i_cursor == i_data_cur) || e.p_agg_info != 0 {
         return Ok(false);
     }
-    if super::subquery::expr_can_return_subtype(e) {
-        // EP_SubtArg (an argument of a SQLITE_SUBTYPE function) is not
-        // tracked.
-        return Err(Error::Unsupported(
-            "vm: indexed expression that may carry a subtype",
-        ));
+    if e.has(super::resolve::EP_SubtArg) && super::subquery::expr_can_return_subtype(e) {
+        return Ok(false);
     }
     let mut tmp = Expr {
         op: TK_AGG_COLUMN,

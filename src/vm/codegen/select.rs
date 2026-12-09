@@ -279,6 +279,10 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
             sel.p_e_list.a.push(item);
             continue;
         }
+        if sel.sel_flags & SF_NestedFrom != 0 {
+            from::select_expand_nested_from_star(&sel.p_src, &mut sel.p_e_list)?;
+            continue;
+        }
         if sel.p_src.a.len() > 1 {
             let q = item.p_expr.u_token.as_deref();
             from::select_expand_join_star(&sel.p_src, q, &mut sel.p_e_list)?;
@@ -346,8 +350,27 @@ fn resolve_select_core_body(
     use super::resolve::{
         NC_AllowAgg, NC_AllowWin, NC_HasAgg, NC_MinMaxAgg, NC_OrderAgg, NC_UEList, NC_Where,
     };
+    let mut order_by = order_by;
+    // A converted compound (SF_Converted): its ORDER BY is resolved as part
+    // of the compound sub-query, then moved back.
+    let converted = sel.sel_flags & SF_Converted != 0
+        && order_by.is_some()
+        && sel.p_src.a.len() == 1
+        && sel.p_src.a[0].p_select.is_some();
+    if converted && let Some(ob) = order_by.as_deref_mut() {
+        let sub = sel.p_src.a[0].p_select.as_deref_mut().expect("subquery");
+        sub.p_order_by = Some(core::mem::take(ob));
+    }
     // Recursively resolve names in all subqueries in the FROM clause.
-    super::subquery::resolve_from_subqueries(p, sel)?;
+    let r = super::subquery::resolve_from_subqueries(p, sel);
+    if converted && let Some(ob) = order_by.as_deref_mut() {
+        let sub = sel.p_src.a[0].p_select.as_deref_mut().expect("subquery");
+        *ob = sub.p_order_by.take().unwrap_or_default();
+        if r.is_ok() {
+            sqlite3_converted_order_by_coll(p, sub, ob)?;
+        }
+    }
+    r?;
     let mut src = core::mem::take(&mut sel.p_src);
     let saved_e_list = p.agg.p_e_list.take();
     let r = (|| -> Result<u32> {
@@ -424,6 +447,23 @@ fn resolve_select_core_body(
     from::sqlite3_select_check_on_clauses(p, sel)?;
     // OUTER JOIN strength reduction and constant propagation run in
     // sqlite3_select, after query flattening (subqueries area).
+    Ok(())
+}
+
+/// `sqlite3ConvertedOrderByColl`: give every ORDER BY term of a converted
+/// compound (resolved against the compound `sub`) the collation of its
+/// column, unless it has an explicit COLLATE.
+fn sqlite3_converted_order_by_coll(p: &Parse, sub: &Select, ob: &mut ExprList) -> Result<()> {
+    for it in &mut ob.a {
+        if it.p_expr.has(EP_Collate) || it.i_order_by_col == 0 {
+            continue;
+        }
+        let i_col = it.i_order_by_col as usize - 1;
+        if let Some(c) = multi_select_coll_seq(p, sub, i_col)? {
+            let t = core::mem::take(&mut it.p_expr);
+            it.p_expr = expr_add_collate_string(t, &c.name);
+        }
+    }
     Ok(())
 }
 
@@ -515,12 +555,16 @@ fn resolve_alias(e_list: &ExprList, i_col: usize, e: &mut Expr) {
     let mut dup = e_list.a[i_col].p_expr.clone();
     // sqlite3ExprDup: the windows of the copy are new, unlinked objects.
     super::window::window_clear_ids(&mut dup);
+    let b_subt_arg = e.has(super::resolve::EP_SubtArg);
     *e = if e.op == TK_COLLATE {
         let z = e.u_token.clone().unwrap_or_default();
         expr_add_collate_string(dup, &z)
     } else {
         dup
     };
+    if b_subt_arg {
+        super::resolve::resolve_set_one_expr_subtype_arg(e, true);
+    }
 }
 
 /// `sqlite3ResolveOrderGroupBy`: convert every term that refers to a result
@@ -757,6 +801,23 @@ fn order_term_from_ast(p: &mut Parse, t: &ast::OrderTerm) -> Result<ExprListItem
 /// honest: graphite's AST does not record which of LIMIT/OFFSET came first).
 fn ast_has_param(e: &ast::Expr) -> bool {
     format!("{e:?}").contains("Parameter")
+}
+
+/// Whether `e` names a `:name` parameter not numbered yet in `vars`. The
+/// parser numbers anonymous `?` by source position, but a named parameter
+/// takes its number on first conversion: with both LIMIT and OFFSET holding
+/// parameters, `LIMIT x, y` (OFFSET first in the source) and
+/// `LIMIT y OFFSET x` would number a new name differently.
+fn ast_has_new_named_param(e: &ast::Expr, vars: &VarList) -> bool {
+    let mut found = false;
+    ast::walk_shallow(e, &mut |n| {
+        if let ast::Expr::Parameter(crate::sql::token::Param::Named(z)) = n
+            && !vars.names.iter().any(|x| x.as_deref() == Some(z.as_str()))
+        {
+            found = true;
+        }
+    });
+    found || (format!("{e:?}").contains("Named(") && format!("{e:?}").contains("Select"))
 }
 
 /// Split a compound chain into its arms, leftmost first (the `pPrior`
@@ -1284,8 +1345,8 @@ fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
         order_by = Some(list);
     }
     if let (Some(l), Some(o)) = (&s.limit, &s.offset)
-        && ast_has_param(l)
-        && ast_has_param(o)
+        && ((ast_has_new_named_param(l, &p.vars) && ast_has_param(o))
+            || (ast_has_new_named_param(o, &p.vars) && ast_has_param(l)))
     {
         return Err(Error::Unsupported("vm: LIMIT/OFFSET parameters"));
     }
@@ -1312,7 +1373,7 @@ fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
 
 /// Whether `convertCompoundSelectToSubquery` rewrites `p`: a compound
 /// that is not all UNION ALL, whose ORDER BY has a COLLATE term.
-fn needs_convert_compound_select_to_subquery(p: &Select) -> bool {
+pub(crate) fn needs_convert_compound_select_to_subquery(p: &Select) -> bool {
     let Some(ob) = &p.p_order_by else {
         return false;
     };
@@ -1332,6 +1393,30 @@ fn needs_convert_compound_select_to_subquery(p: &Select) -> bool {
     ob.a.iter().any(|it| it.p_expr.has(EP_Collate))
 }
 
+/// `SF_Converted`: made by `convertCompoundSelectToSubquery`.
+pub const SF_Converted: u32 = 0x0010000;
+
+/// `convertCompoundSelectToSubquery`: rewrite the compound `p` (whose
+/// ORDER BY has a COLLATE term) as `SELECT * FROM (compound) ORDER BY …`,
+/// the outer query keeping the ORDER BY and LIMIT.
+pub(crate) fn convert_compound_select_to_subquery(p: &mut Select) {
+    let mut new = core::mem::take(p);
+    p.p_order_by = new.p_order_by.take();
+    p.p_limit = new.p_limit.take();
+    p.sel_id = new.sel_id;
+    p.op = TK_SELECT;
+    p.sel_flags = (new.sel_flags & !SF_Distinct) | SF_Converted;
+    p.i_limit = new.i_limit;
+    p.i_offset = new.i_offset;
+    p.n_select_row = new.n_select_row;
+    p.p_e_list.append(Expr::leaf(TK_ASTERISK));
+    p.p_src.a.push(SrcItem {
+        p_select: Some(Box::new(new)),
+        i_cursor: -1,
+        ..SrcItem::default()
+    });
+}
+
 /// `sqlite3SelectExpand`: walk the `Select` tree (rightmost arm first, as
 /// `sqlite3WalkSelect` does), running `selectExpander` on every arm, then
 /// expanding the subqueries of its expressions (the walker's expression
@@ -1341,9 +1426,7 @@ pub fn sqlite3_select_expand(p: &mut Parse, sel: &mut Select) -> Result<()> {
         return Err(Error::Unsupported("vm: SELECT nested too deeply"));
     }
     if needs_convert_compound_select_to_subquery(sel) {
-        // convertCompoundSelectToSubquery (and resolve.c's SF_Converted
-        // ORDER BY handling) is not ported.
-        return Err(Error::Unsupported("vm: compound with ORDER BY COLLATE"));
+        convert_compound_select_to_subquery(sel);
     }
     let with_depth = p.sq.with_stack.len();
     let mut arms = select_unlink(core::mem::take(sel));
@@ -1401,11 +1484,6 @@ fn resolve_arms(
         });
         p.sq.nc_stack = outer;
         r?;
-        if l.has(EP_HasFunc | EP_Subquery)
-            || o.as_ref().is_some_and(|o| o.has(EP_HasFunc | EP_Subquery))
-        {
-            return Err(Error::Unsupported("vm: functions / subqueries"));
-        }
     }
     for i in (0..n).rev() {
         arms[i].sel_flags |= SF_Resolved;
@@ -2343,6 +2421,18 @@ fn sqlite3_select_body(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -
 
     if dest.e_dest == SRT_EphemTab {
         p.v.add_op2(OP_OpenEphemeral, dest.i_sd_parm, sel.p_e_list.n_expr());
+        if sel.sel_flags & SF_NestedFrom != 0 {
+            // Delete or NULL-out result columns that will never be used.
+            let list = &mut sel.p_e_list.a;
+            while list.len() > 1 && !list.last().expect("column").b_used {
+                list.pop();
+            }
+            for it in list.iter_mut() {
+                if !it.b_used {
+                    it.p_expr.op = TK_NULL;
+                }
+            }
+        }
     }
 
     // The limiter.

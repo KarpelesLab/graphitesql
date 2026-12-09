@@ -64,10 +64,10 @@ pub struct NcFrame {
     /// `nNestedSelect`: FROM-clause subqueries being resolved with this
     /// context as their outer context.
     pub n_nested_select: u32,
-    /// The AS-names of `uNC.pEList` when the context has `NC_UEList`
-    /// (lookupName's alias search of an outer context, which this port
-    /// declines).
-    pub ue_names: Vec<String>,
+    /// `uNC.pEList` when the context has `NC_UEList` (lookupName's alias
+    /// search of an outer context), moved out of `p.agg.p_e_list` while the
+    /// subquery resolves.
+    pub ue_list: Option<ExprList>,
 }
 
 /// `struct SubrtnSig`: the signature of an IN-operator RHS subroutine.
@@ -265,6 +265,24 @@ pub fn src_list_assign_cursors(p: &mut Parse, src: &mut SrcList) {
     }
 }
 
+/// `convertCompoundSelectToSubquery` over the FROM-clause subqueries of
+/// `src` (and theirs), ahead of the cursor assignment that recurses into
+/// them.
+fn convert_from_subqueries(src: &mut SrcList) {
+    for it in &mut src.a {
+        let mut cur = it.p_select.as_deref_mut();
+        if let Some(s) = cur.as_deref_mut()
+            && super::select::needs_convert_compound_select_to_subquery(s)
+        {
+            super::select::convert_compound_select_to_subquery(s);
+        }
+        while let Some(s) = cur {
+            convert_from_subqueries(&mut s.p_src);
+            cur = s.p_prior.as_deref_mut();
+        }
+    }
+}
+
 /// The FROM part of `selectExpander`: `selId` renumbering of view copies,
 /// pushing the WITH clause, cursor assignment, and the lookup of every FROM
 /// term (subquery, CTE, view or table).
@@ -281,6 +299,9 @@ pub fn select_expander_from(p: &mut Parse, sel: &mut Select) -> Result<()> {
     if let Some(w) = &sel.p_with {
         p.sq.with_stack.push(w.clone());
     }
+    // The walk of convertCompoundSelectToSubquery ran over the whole tree
+    // before any cursor was assigned.
+    convert_from_subqueries(&mut sel.p_src);
     src_list_assign_cursors(p, &mut sel.p_src);
     for i in 0..sel.p_src.a.len() {
         if sel.p_src.a[i].p_tab.is_some() {
@@ -347,10 +368,11 @@ pub fn sqlite3_expand_subquery(item: &mut SrcItem) {
         left = pr;
     }
     let cols = sqlite3_columns_from_expr_list(&left.p_e_list);
+    // `pTab->eTabType = TABTYP_VIEW`.
     item.p_tab = Some(Rc::new(ephemeral_table(
         name,
         cols,
-        TF_Ephemeral | TF_NoVisibleRowid,
+        TF_Ephemeral | TF_NoVisibleRowid | TF_IsView,
     )));
 }
 
@@ -577,17 +599,6 @@ fn parse_view_select(p: &mut Parse, view: &crate::vm::schema::VmView) -> Result<
     p.vars.cte_names = saved_ctes;
     p.vars.n_select = saved_sel;
     let sel = r?;
-    if sel.p_prior.is_some()
-        && sel
-            .p_order_by
-            .as_ref()
-            .is_some_and(|ob| ob.a.iter().any(|it| it.p_expr.has(EP_Collate)))
-    {
-        // convertCompoundSelectToSubquery is not ported.
-        return Err(Error::Unsupported(
-            "vm: compound view with ORDER BY COLLATE",
-        ));
-    }
     Ok(sel)
 }
 
@@ -861,21 +872,13 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
         .as_deref_mut()
         .map(core::mem::take)
         .unwrap_or_default();
-    let ue_names = match &p.agg.p_e_list {
-        Some(el) if nc.nc_flags & super::resolve::NC_UEList != 0 => {
-            el.a.iter()
-                .filter(|it| it.e_e_name == ENAME_NAME)
-                .filter_map(|it| it.z_e_name.clone())
-                .collect()
-        }
-        _ => Vec::new(),
-    };
+    let ue_list = p.agg.p_e_list.take();
     p.sq.nc_stack.push(NcFrame {
         src,
         n_ref: 0,
         nc_flags: nc.nc_flags,
         n_nested_select: 0,
-        ue_names,
+        ue_list,
     });
     let sub = e.x_select.as_deref_mut().expect("subquery");
     let r = if sub.sel_flags & SF_Expanded == 0 {
@@ -883,7 +886,8 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
     } else {
         sqlite3_resolve_select_names(p, sub)
     };
-    let frame = p.sq.nc_stack.pop().expect("name context frame");
+    let mut frame = p.sq.nc_stack.pop().expect("name context frame");
+    p.agg.p_e_list = frame.ue_list.take();
     if had_src && let Some(s) = nc.p_src_list.as_deref_mut() {
         *s = frame.src;
     }
