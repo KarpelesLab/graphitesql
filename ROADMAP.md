@@ -85,6 +85,13 @@ a legacy job until deletion). Pages it writes are byte-identical to sqlite3's.
 
 ### 3.3 Extensions
 
+- **Features the 3.55 oracle has and graphitesql lacks** *(in progress)*: FTS3 and
+  FTS4 (+ fts4aux, fts3tokenize, matchinfo/offsets/snippet), `rtreenode`/
+  `rtreedepth`/`rtreecheck`, `geopoly_debug`, the `bytecode`/`tables_used`
+  (ENABLE_BYTECODE_VTAB), `sqlite_stmt` (ENABLE_STMTVTAB) and `carray`
+  (ENABLE_CARRAY) modules, and the shell's extension functions/modules (sha1/
+  sha3 family, base85, regexp, ieee754, completion, fsdir, zipfile/sqlar, …).
+
 - **FTS5**: NEAR with ≥3 phrases falls back to a `_content` scan (perf);
   single-level merges over the page budget and prefix-index automerge past 64
   leaves use the bulk rebuild; in-transaction delete/update of committed docs
