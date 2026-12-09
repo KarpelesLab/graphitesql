@@ -112,8 +112,10 @@ table-valued functions run on the VM. The full test suite passes with the VM on.
   and out-of-order rowid inserts are correct but not byte-identical (needs the
   `Fts5Hash` incremental-flush model); spanning (dlidx) segments bail to the
   bulk rebuild until a large-corpus differential exists.
-- **Collations**: custom collations are std-only and process-global, and a
-  schema's `COLLATE name` must be registered before use (stricter than SQLite).
+- **Collations**: custom collations are std-only and process-global; make them
+  per-connection and available in `no_std` (the collation type must carry its
+  comparator — easiest after the legacy executor is deleted). Unregistered
+  schema collations already behave like SQLite on the VM.
 - **`sqlite_dbpage`**: `WHERE schema='aux'` is not redirected on reads.
 
 ### 3.4 CLI
@@ -151,10 +153,8 @@ folding (graphitesql is ASCII-only, like documented SQLite), the
 `sqlite_dbpage` write refusal, and `function_list`/`collation_list` listing the
 build's extensions.
 
-Candidates to match now that the VM runs SQLite's own programs (verify, then
-fix or drop): `PRAGMA table_list` schema-hash row order; multi-constraint UPSERT
-and multi-match `UPDATE … FROM` (plan-dependent, may now match); windowed
-`sum()`'s integer-vs-real type tag (window.c xStep/xInverse); `quote()` of reals
-with |exponent| ≳ 300 (port `sqlite3AtoF`); the fractional-second + `-N month`
-date rounding edge; `-0x8000000000000000` (the parser now folds the minus —
-re-check the error).
+Remaining divergences to close: a `DEFAULT -0x8000000000000000` column is
+accepted at CREATE (SQLite errors when the expression is compiled, at INSERT);
+`INSERT … RETURNING sum(a), zzz` reports the aggregate misuse before the missing
+column; an unknown schema prefix on `PRAGMA x.table_list` gives no error; the
+CLI's stdout/stderr interleaving differs when both go to the same stream.
