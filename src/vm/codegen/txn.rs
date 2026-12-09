@@ -21,10 +21,15 @@ pub const SAVEPOINT_ROLLBACK: i32 = 2;
 /// `sqlite3BeginTransaction`.
 pub fn sqlite3_begin_transaction(p: &mut Parse, ty: TransactionType) {
     if ty != TransactionType::Deferred {
-        for i in 0..p.ddl.n_db {
-            // `sqlite3BtreeIsReadonly`: only the main database can be
-            // read-only here (the TEMP database is always writable).
-            let e_txn_type = if i == 0 && p.ddl.main_readonly {
+        for i in 0..p.n_db() {
+            // `sqlite3BtreeIsReadonly` (the TEMP database is always
+            // writable).
+            let readonly = if i == 0 {
+                p.ddl.main_readonly
+            } else {
+                p.a_db().get(i as usize - 1).is_some_and(|d| d.readonly)
+            };
+            let e_txn_type = if readonly {
                 0
             } else if ty == TransactionType::Exclusive {
                 2

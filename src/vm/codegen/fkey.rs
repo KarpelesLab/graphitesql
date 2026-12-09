@@ -74,7 +74,8 @@ fn fk_table_shape(t: &Table) -> Result<()> {
 /// `sqlite3FkReferences`: the foreign keys whose parent is `tab`, most
 /// recently created first (the `fkeyHash` chain).
 pub fn sqlite3_fk_references(p: &Parse, tab: &Table) -> Result<Vec<Rc<FKey>>> {
-    if p.schema
+    let schema = p.db_schema(tab.i_db.max(0));
+    if schema
         .fk_unmodelled_parents
         .iter()
         .any(|n| n.eq_ignore_ascii_case(&tab.name))
@@ -82,7 +83,7 @@ pub fn sqlite3_fk_references(p: &Parse, tab: &Table) -> Result<Vec<Rc<FKey>>> {
         return Err(Error::Unsupported("vm: foreign key on an unmodelled table"));
     }
     let mut out: Vec<Rc<FKey>> = Vec::new();
-    for t in &p.schema.tables {
+    for t in &schema.tables {
         // `pFKey` is in reverse declaration order: walk it backwards to get
         // creation order.
         for k in t.p_fkey.iter().rev() {
@@ -549,13 +550,14 @@ pub fn sqlite3_fk_check(
             {
                 continue;
             }
-            let p_to = match p.schema.find_table(&fk.z_to) {
+            let tab_schema = p.db_schema(tab.i_db.max(0));
+            let p_to = match tab_schema.find_table(&fk.z_to) {
                 Some(t) => t.clone(),
                 None => {
-                    if p.schema.has_unported(&fk.z_to) {
+                    if tab_schema.has_unported(&fk.z_to) {
                         return Err(Error::Unsupported("vm: foreign key parent not modelled"));
                     }
-                    let msg = format!("no such table: main.{}", fk.z_to);
+                    let msg = format!("no such table: {}.{}", p.db_name(tab.i_db.max(0)), fk.z_to);
                     p.error_msg(msg.clone());
                     return Err(Error::Error(msg));
                 }

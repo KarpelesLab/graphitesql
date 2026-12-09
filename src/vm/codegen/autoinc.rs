@@ -25,8 +25,8 @@ pub struct AutoincInfo {
 }
 
 /// `pParse->db->aDb[iDb].pSchema->pSeqTab`.
-fn seq_tab(p: &Parse) -> Option<Rc<Table>> {
-    p.schema.find_table("sqlite_sequence").cloned()
+fn seq_tab(p: &Parse, i_db: i32) -> Option<Rc<Table>> {
+    p.db_schema(i_db).find_table("sqlite_sequence").cloned()
 }
 
 /// `autoIncBegin`: allocate the four registers of an AUTOINCREMENT table
@@ -35,7 +35,7 @@ pub fn auto_inc_begin(p: &mut Parse, tab: &Rc<Table>) -> Result<i32> {
     if tab.tab_flags & TF_AUTOINCREMENT == 0 {
         return Ok(0);
     }
-    match seq_tab(p) {
+    match seq_tab(p, tab.i_db.max(0)) {
         Some(s) if s.has_rowid() && s.n_col() == 2 => {}
         _ => {
             // SQLITE_CORRUPT_SEQUENCE
@@ -54,7 +54,7 @@ pub fn auto_inc_begin(p: &mut Parse, tab: &Rc<Table>) -> Result<i32> {
         0,
         AutoincInfo {
             p_tab: tab.clone(),
-            i_db: 0,
+            i_db: tab.i_db.max(0),
             reg_ctr,
         },
     );
@@ -67,12 +67,12 @@ pub fn sqlite3_autoincrement_begin(p: &mut Parse) {
     if p.ins.a_ainc.is_empty() {
         return;
     }
-    let Some(seq) = seq_tab(p) else {
-        return;
-    };
     let list = p.ins.a_ainc.clone();
     for info in &list {
         let mem_id = info.reg_ctr;
+        let Some(seq) = seq_tab(p, info.i_db) else {
+            continue;
+        };
         sqlite3_open_table(p, 0, info.i_db, &seq, OP_OpenRead);
         p.v.load_string(mem_id - 1, &info.p_tab.name);
         // The autoInc[] VdbeOpList.
@@ -109,15 +109,15 @@ pub fn sqlite3_autoincrement_end(p: &mut Parse) {
     if p.ins.a_ainc.is_empty() {
         return;
     }
-    let Some(seq) = seq_tab(p) else {
-        return;
-    };
     let list = p.ins.a_ainc.clone();
     for info in &list {
         let mem_id = info.reg_ctr;
         let i_rec = p.get_temp_reg();
         let addr = p.v.current_addr() + 7;
         p.v.add_op3(OP_Le, mem_id + 2, addr, mem_id);
+        let Some(seq) = seq_tab(p, info.i_db) else {
+            continue;
+        };
         sqlite3_open_table(p, 0, info.i_db, &seq, OP_OpenWrite);
         // The autoIncEnd[] VdbeOpList.
         let base = p.v.current_addr();

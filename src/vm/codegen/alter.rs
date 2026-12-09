@@ -49,6 +49,16 @@ fn fail<T>(p: &mut Parse, msg: String) -> Result<T> {
 struct Target {
     obj: crate::schema::SchemaObject,
     view: bool,
+    /// `IsVirtual(pTab)`.
+    virt: bool,
+}
+
+/// Whether the catalog entry `obj` is a virtual table.
+fn is_virtual_obj(obj: &crate::schema::SchemaObject) -> bool {
+    obj.obj_type == ObjectType::Table
+        && obj.sql.as_deref().is_some_and(|s| {
+            s.len() >= 14 && s.as_bytes()[..14].eq_ignore_ascii_case(b"create virtual")
+        })
 }
 
 /// `sqlite3LocateTableItem` of the table an `ALTER TABLE` names (main
@@ -78,13 +88,8 @@ fn locate_target(p: &mut Parse, a: &ast::Alter) -> Result<Target> {
         return fail(p, format!("no such table: {name}"));
     };
     let view = obj.obj_type == ObjectType::View;
-    let is_virtual = obj.sql.as_deref().is_some_and(|s| {
-        s.len() >= 14 && s.as_bytes()[..14].eq_ignore_ascii_case(b"create virtual")
-    });
-    if !view && is_virtual {
-        return Err(Error::Unsupported("vm: ALTER TABLE of a virtual table"));
-    }
-    Ok(Target { obj, view })
+    let virt = is_virtual_obj(&obj);
+    Ok(Target { obj, view, virt })
 }
 
 /// `isAlterableTable`.
@@ -97,9 +102,10 @@ fn is_alterable_table(p: &mut Parse, name: &str) -> Result<()> {
 
 /// `isRealTable` (`iOp` 0: rename columns, 1: drop column).
 fn is_real_table(p: &mut Parse, t: &Target, i_op: usize) -> Result<()> {
-    if t.view {
+    if t.view || t.virt {
         let op = ["rename columns of", "drop column from"][i_op];
-        return fail(p, format!("cannot {op} view \"{}\"", t.obj.name));
+        let ty = if t.virt { "virtual table" } else { "view" };
+        return fail(p, format!("cannot {op} {ty} \"{}\"", t.obj.name));
     }
     Ok(())
 }
@@ -225,6 +231,11 @@ fn sqlite3_alter_rename_table(p: &mut Parse, a: &ast::Alter, z_name: &str) -> Re
     }
     if t.view {
         return fail(p, format!("view {} may not be altered", t.obj.name));
+    }
+    // sqlite3ViewGetColumnNames connects the virtual table and OP_VRename
+    // runs its xRename: the VM has no virtual-table opcodes.
+    if t.virt {
+        return Err(Error::Unsupported("vm: RENAME of a virtual table"));
     }
     p.may_abort();
     let z_tab = t.obj.name.clone();
@@ -574,6 +585,9 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
     let obj = find_table_obj(p, &a.table)
         .cloned()
         .ok_or_else(unsupported)?;
+    if is_virtual_obj(&obj) {
+        return fail(p, "virtual tables may not be altered".into());
+    }
     let sql = obj.sql.as_deref().ok_or_else(unsupported)?;
     if obj.obj_type != ObjectType::Table
         || obj.name.len() >= 7 && obj.name[..7].eq_ignore_ascii_case("sqlite_")

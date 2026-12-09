@@ -108,6 +108,13 @@ pub trait PageSource {
     /// statement. The default is a no-op — sources without a coherency-sensitive
     /// cache (an immutable snapshot, or a source with no cache) need do nothing.
     fn revalidate_cache(&self) {}
+
+    /// `sqlite3PagerMaxPageCount` (`PRAGMA max_page_count`): set the page
+    /// limit when `mx_page > 0` and return it. `None` for a source that
+    /// never grows (the default).
+    fn max_page_count(&self, _mx_page: u32) -> Option<u32> {
+        None
+    }
 }
 
 impl PageSource for Pager {

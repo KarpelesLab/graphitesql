@@ -1176,7 +1176,7 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
     let has_trigger = p_trigger.is_some();
     p.v.b_is_reader = false;
     let has_select = !matches!(data, InsertData::List(_));
-    p.begin_write_operation(has_select || has_trigger, 0);
+    p.begin_write_operation(has_select || has_trigger, tab.i_db.max(0));
 
     // The transfer optimization (template 2).
     if s.columns.is_empty()
@@ -1766,21 +1766,14 @@ fn xfer_optimization(
         return Ok(false);
     }
     // The semantic checks.
-    if let Some(s) = &item.schema
-        && !s.eq_ignore_ascii_case("main")
-    {
-        return Err(Error::Unsupported("vm: attached / temp schemas"));
-    }
-    let src = match p.schema.find_table(&item.name) {
-        Some(t) => t.clone(),
-        None => {
-            if p.schema.has_unported(&item.name) {
-                return Err(Error::Unsupported("vm: table shape not ported"));
-            }
-            return Ok(false);
+    let src = match super::build::sqlite3_locate_db(p, item.schema.as_deref(), &item.name)? {
+        super::build::Located::Table(t) => t,
+        super::build::Located::View(..) => {
+            return Err(Error::Unsupported("vm: table shape not ported"));
         }
+        super::build::Located::Missing(_) => return Ok(false),
     };
-    if src.tnum == dest.tnum {
+    if src.tnum == dest.tnum && src.i_db == dest.i_db {
         return Ok(false);
     }
     if !dest.has_rowid() || !src.has_rowid() {
@@ -1859,7 +1852,7 @@ fn xfer_optimization(
     }
 
     // Generate the transfer.
-    p.code_verify_schema(0);
+    p.code_verify_schema(src.i_db.max(0));
     let i_src = p.n_tab;
     p.n_tab += 1;
     let i_dest = p.n_tab;
@@ -1868,8 +1861,8 @@ fn xfer_optimization(
     let reg_data = p.get_temp_reg();
     p.v.add_op2(OP_Null, 0, reg_data);
     let reg_rowid = p.get_temp_reg();
-    sqlite3_open_table(p, i_dest, 0, dest, OP_OpenWrite);
-    sqlite3_open_table(p, i_src, 0, &src, OP_OpenRead);
+    sqlite3_open_table(p, i_dest, dest.i_db.max(0), dest, OP_OpenWrite);
+    sqlite3_open_table(p, i_src, src.i_db.max(0), &src, OP_OpenRead);
     let empty_src_test = p.v.add_op2(OP_Rewind, i_src, 0);
     let addr1;
     if dest.i_pkey >= 0 {
@@ -1899,10 +1892,10 @@ fn xfer_optimization(
             .find(|si| xfer_compatible_index(di, si))
             .expect("checked above")
             .clone();
-        p.v.add_op3(OP_OpenRead, i_src, si.tnum as i32, 0);
+        p.v.add_op3(OP_OpenRead, i_src, si.tnum as i32, src.i_db.max(0));
         sqlite3_vdbe_set_p4_key_info(p, &si)?;
         p.v.comment(si.name.clone());
-        p.v.add_op3(OP_OpenWrite, i_dest, di.tnum as i32, 0);
+        p.v.add_op3(OP_OpenWrite, i_dest, di.tnum as i32, dest.i_db.max(0));
         sqlite3_vdbe_set_p4_key_info(p, di)?;
         p.v.change_p5(OPFLAG_BULKCSR);
         p.v.comment(di.name.clone());

@@ -239,7 +239,13 @@ pub struct WritePager {
     /// Shared-cache mode: the page cache's uncommitted pages of the connection
     /// holding the write transaction (see [`SharedPageView`]). `None` otherwise.
     shared_view: Option<Rc<dyn SharedPageView>>,
+    /// (schema-shapes area) `Pager.mxPgno`: `PRAGMA max_page_count`. Growing
+    /// the file past it fails with `SQLITE_FULL`.
+    mx_pgno: Cell<u32>,
 }
+
+/// `SQLITE_MAX_PAGE_COUNT`: the default `Pager.mxPgno`.
+pub const MAX_PAGE_COUNT_DEFAULT: u32 = 0xffff_fffe;
 
 /// A snapshot of the pager's staged state captured by `SAVEPOINT`.
 struct Savepoint {
@@ -376,6 +382,7 @@ impl WritePager {
             read_cache: RefCell::new(PageCache::new(pcache::DEFAULT_CACHE_SIZE, page_size)),
             read_cache_token: Cell::new(None),
             shared_view: None,
+            mx_pgno: Cell::new(MAX_PAGE_COUNT_DEFAULT),
         })
     }
 
@@ -469,6 +476,7 @@ impl WritePager {
             )),
             read_cache_token: Cell::new(None),
             shared_view: None,
+            mx_pgno: Cell::new(MAX_PAGE_COUNT_DEFAULT),
         };
         // Page 1: db header (0..100) + an empty table-leaf b-tree at offset 100.
         let mut page1 = vec![0u8; page_size as usize];
@@ -1119,6 +1127,15 @@ impl WritePager {
         }
     }
 
+    /// `sqlite3PagerMaxPageCount`: set `mxPgno` when `mx_page > 0`, and
+    /// return it.
+    pub fn set_max_page_count(&self, mx_page: u32) -> u32 {
+        if mx_page > 0 {
+            self.mx_pgno.set(mx_page);
+        }
+        self.mx_pgno.get()
+    }
+
     /// Allocate a page, reusing one from the freelist if available, otherwise
     /// extending the file. The returned page is staged zeroed in the overlay.
     ///
@@ -1138,6 +1155,10 @@ impl WritePager {
         let auto_vacuum = self.auto_vacuum_on();
         let usable = self.usable_size() as u32;
         loop {
+            // getPageNormal: a page past `mxPgno` is SQLITE_FULL.
+            if self.page_count.get() >= self.mx_pgno.get() {
+                return Err(Error::Error("database or disk is full".into()));
+            }
             self.page_count.set(self.page_count.get() + 1);
             let n = self.page_count.get();
             if auto_vacuum && self.is_reserved_layout_page(n, usable) {
@@ -2906,6 +2927,9 @@ impl PageSource for WritePager {
     }
     fn revalidate_cache(&self) {
         self.revalidate_read_cache();
+    }
+    fn max_page_count(&self, mx_page: u32) -> Option<u32> {
+        Some(self.set_max_page_count(mx_page))
     }
 }
 

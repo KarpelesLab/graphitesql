@@ -92,6 +92,17 @@ fn internal_table_ddl_matches_sqlite() {
         format!("{ai} INSERT INTO sqlite_sequence VALUES('t',5)"),
         // The temp catalog reports under its own canonical name.
         "CREATE TEMP TABLE tt(a); ALTER TABLE sqlite_temp_master RENAME TO x".into(),
+        // A `temp.` qualifier names the temp catalog whatever the spelling;
+        // `main.sqlite_temp_master` names nothing.
+        "ALTER TABLE temp.sqlite_master RENAME TO x".into(),
+        "ALTER TABLE temp.sqlite_schema RENAME TO x".into(),
+        "ALTER TABLE temp.sqlite_temp_master ADD COLUMN x".into(),
+        "DROP TABLE temp.sqlite_schema".into(),
+        "DROP TABLE main.sqlite_temp_master".into(),
+        "DROP TABLE IF EXISTS main.sqlite_temp_master".into(),
+        "ALTER TABLE main.sqlite_temp_master RENAME TO x".into(),
+        "ATTACH ':memory:' AS aux; ALTER TABLE aux.sqlite_master RENAME TO x".into(),
+        "ATTACH ':memory:' AS aux; ALTER TABLE aux.sqlite_temp_master RENAME TO x".into(),
     ];
     for sql in cases {
         assert_eq!(run("sqlite3", sql), run(g, sql), "for {sql}");

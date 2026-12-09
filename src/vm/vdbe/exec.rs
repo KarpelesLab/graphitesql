@@ -54,6 +54,42 @@ pub struct VdbeEnv<'a> {
     /// blob expiry, recorded when `Some`: `(SQLITE_INSERT | SQLITE_UPDATE |
     /// SQLITE_DELETE, table, rowid)` from `OP_Insert` / `OP_Delete`.
     pub row_changes: Option<&'a mut Vec<(i32, Rc<Table>, i64)>>,
+    /// (schema-shapes area) The other databases, `db->aDb[1..]`: `aux[0]`
+    /// is TEMP (`None` until graphitesql creates it), `aux[i - 1]` the
+    /// database `i` attached. Empty for a connection with neither.
+    pub aux: Vec<Option<PagerRef<'a>>>,
+}
+
+impl<'a> VdbeEnv<'a> {
+    /// `db->aDb[i_db].pBt`: the database a cursor or opcode addresses
+    /// (`main` for `i_db <= 0`: ephemeral cursors have their own pager).
+    #[inline]
+    pub fn db(&self, i_db: i32) -> &PagerRef<'a> {
+        if i_db <= 0 {
+            &self.main
+        } else {
+            match self.aux.get(i_db as usize - 1) {
+                Some(Some(p)) => p,
+                _ => &self.main,
+            }
+        }
+    }
+
+    /// [`db`](Self::db), mutably.
+    #[inline]
+    pub fn db_mut(&mut self, i_db: i32) -> &mut PagerRef<'a> {
+        if i_db > 0
+            && let Some(Some(p)) = self.aux.get_mut(i_db as usize - 1)
+        {
+            return p;
+        }
+        &mut self.main
+    }
+
+    /// Whether database `i_db` is open (main always is).
+    pub fn has_db(&self, i_db: i32) -> bool {
+        i_db == 0 || matches!(self.aux.get(i_db as usize - 1), Some(Some(_)))
+    }
 }
 
 /// `SQLITE_DELETE` (an update-hook operation code).
@@ -289,8 +325,8 @@ fn filter_hash(a_mem: &[Mem], op: &VdbeOp) -> u64 {
 }
 
 /// `sqlite3VdbeFinishMoveto`.
-pub(super) fn finish_moveto(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
-    let pg = cur_pg(&c.eph, main);
+pub(super) fn finish_moveto(c: &mut VdbeCursor, env: &VdbeEnv) -> Result<()> {
+    let pg = cur_pg(&c.eph, env.db(c.i_db));
     let res = c.bt.table_moveto(pg, c.moveto_target, false)?;
     if res != 0 {
         return Err(corrupt());
@@ -301,8 +337,8 @@ pub(super) fn finish_moveto(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
 }
 
 /// `sqlite3VdbeHandleMovedCursor`.
-fn handle_moved(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
-    let pg = cur_pg(&c.eph, main);
+fn handle_moved(c: &mut VdbeCursor, env: &VdbeEnv) -> Result<()> {
+    let pg = cur_pg(&c.eph, env.db(c.i_db));
     let different = c.bt.cursor_restore(pg)?;
     c.cache_status = CACHE_STALE;
     if different {
@@ -312,9 +348,9 @@ fn handle_moved(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
 }
 
 /// `sqlite3VdbeCursorRestore`.
-pub(super) fn cursor_restore(c: &mut VdbeCursor, main: &PagerRef) -> Result<()> {
+pub(super) fn cursor_restore(c: &mut VdbeCursor, env: &VdbeEnv) -> Result<()> {
     if c.e_cur_type == CURTYPE_BTREE && c.bt.has_moved() && c.bt.e_state != CURSOR_INVALID {
-        handle_moved(c, main)?;
+        handle_moved(c, env)?;
     }
     Ok(())
 }
@@ -528,10 +564,18 @@ impl<'v> VdbeExec<'v> {
         self.cursors[i].as_deref_mut().unwrap()
     }
 
-    /// `saveAllCursors`: save every other cursor on b-tree `root` of the
+    /// database `i_db` before it is written.
+    ///
+    /// ([`cur_db`](Self::cur_db) is the database of cursor `i`.)
     /// main database before it is written.
-    fn save_all_cursors(&mut self, main: &PagerRef, root: u32, except: usize) -> Result<()> {
-        let pg = main_pg(main);
+    fn save_all_cursors(
+        &mut self,
+        env: &VdbeEnv,
+        i_db: i32,
+        root: u32,
+        except: usize,
+    ) -> Result<()> {
+        let pg = main_pg(env.db(i_db));
         for (j, c) in self.cursors.iter_mut().enumerate() {
             if j == except {
                 continue;
@@ -540,11 +584,21 @@ impl<'v> VdbeExec<'v> {
                 && c.e_cur_type == CURTYPE_BTREE
                 && c.eph.is_none()
                 && c.bt.root == root
+                && c.i_db.max(0) == i_db
             {
                 c.bt.save_position(pg)?;
             }
         }
-        self.save_frame_cursors(pg, root)
+        self.save_frame_cursors(pg, i_db, root)
+    }
+
+    /// The database of b-tree cursor `i` (0 for main and ephemeral cursors).
+    #[inline]
+    fn cur_db(&self, i: usize) -> i32 {
+        self.cursors
+            .get(i)
+            .and_then(|c| c.as_deref())
+            .map_or(0, |c| c.i_db.max(0))
     }
 
     fn next_random(&mut self) -> i64 {
@@ -1088,30 +1142,18 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_Count => {
                     let c = cur!(self.cursors, op.p1);
-                    let pg = cur_pg(&c.eph, &env.main);
+                    let pg = cur_pg(&c.eph, env.db(c.i_db));
                     let n = c.bt.count(pg)?;
                     c.cache_status = CACHE_STALE;
                     self.a_mem[op.p2 as usize].set_int(n);
                 }
-                OP_Transaction if op.p1 != 0 => self.op_transaction_aux(op)?,
-                OP_Transaction => {
-                    if op.p1 != 0 {
-                        return Err(Error::Unsupported("vm: attached/temp databases"));
-                    }
-                    if op.p2 != 0 && matches!(env.main, PagerRef::Read(_)) {
-                        return Err(Error::Error("attempt to write a readonly database".into()));
-                    }
-                    let h = main_pg(&env.main).header();
-                    if op.p5 != 0 && h.schema_cookie != op.p3 as u32 {
-                        return Err(Error::Error("database schema has changed".into()));
-                    }
-                }
+                OP_Transaction => self.op_transaction(op, env)?,
                 OP_ReadCookie if op.p3 == 0 || op.p3 == 15 => self.op_read_cookie_ddl(op, env)?,
                 OP_ReadCookie => {
-                    if op.p1 != 0 {
+                    if !env.has_db(op.p1) {
                         return Err(Error::Unsupported("vm: attached/temp databases"));
                     }
-                    let h = main_pg(&env.main).header();
+                    let h = main_pg(env.db(op.p1)).header();
                     let v = match op.p3 {
                         1 => h.schema_cookie,
                         2 => h.schema_format,
@@ -1130,10 +1172,10 @@ impl<'v> VdbeExec<'v> {
                     self.a_mem[op.p2 as usize].set_int(v as i32 as i64);
                 }
                 OP_SetCookie => {
-                    if op.p1 != 0 {
+                    if !env.has_db(op.p1) {
                         return Err(Error::Unsupported("vm: attached/temp databases"));
                     }
-                    let PagerRef::Write(wp) = &mut env.main else {
+                    let PagerRef::Write(wp) = env.db_mut(op.p1) else {
                         return Err(Error::Error("attempt to write a readonly database".into()));
                     };
                     let h = wp.header_mut();
@@ -1149,9 +1191,12 @@ impl<'v> VdbeExec<'v> {
                         _ => return Err(Error::Unsupported("vm: SetCookie field")),
                     }
                 }
-                OP_OpenRead if op.p3 == 1 => self.op_open_read_temp(op)?,
+                // A TEMP database graphitesql has not created yet is empty.
+                OP_OpenRead if op.p3 == 1 && !env.has_db(1) => self.op_open_read_temp(op)?,
                 // ALTER TABLE's rewrite of the (empty) TEMP schema table.
-                OP_OpenWrite if op.p3 == 1 && op.p2 == 1 => self.op_open_read_temp(op)?,
+                OP_OpenWrite if op.p3 == 1 && op.p2 == 1 && !env.has_db(1) => {
+                    self.op_open_read_temp(op)?
+                }
                 OP_ReopenIdx | OP_OpenRead | OP_OpenWrite => {
                     if op.opcode == OP_ReopenIdx
                         && let Some(Some(c)) = self.cursors.get_mut(op.p1 as usize)
@@ -1163,10 +1208,10 @@ impl<'v> VdbeExec<'v> {
                         c.seek_eq = op.p5 & OPFLAG_SEEKEQ != 0;
                         continue;
                     }
-                    if op.p3 != 0 {
+                    if !env.has_db(op.p3) {
                         return Err(Error::Unsupported("vm: attached/temp databases"));
                     }
-                    let h = main_pg(&env.main).header();
+                    let h = main_pg(env.db(op.p3)).header();
                     if h.text_encoding != TextEncoding::Utf8 {
                         return Err(Error::Unsupported("vm: UTF-16 database"));
                     }
@@ -1188,7 +1233,7 @@ impl<'v> VdbeExec<'v> {
                         _ => (None, 0),
                     };
                     let read_only =
-                        op.opcode != OP_OpenWrite && matches!(env.main, PagerRef::Read(_));
+                        op.opcode != OP_OpenWrite && matches!(env.db(op.p3), PagerRef::Read(_));
                     let c = self.alloc_btree_cursor(op.p1, op.p3, n_field, root, ki);
                     c.seek_eq = op.p5 & OPFLAG_SEEKEQ != 0;
                     // A read-only statement cannot change the b-tree under
@@ -1288,7 +1333,7 @@ impl<'v> VdbeExec<'v> {
                         m.i
                     };
                     let c = cur!(self.cursors, op.p1);
-                    let pg = cur_pg(&c.eph, &env.main);
+                    let pg = cur_pg(&c.eph, env.db(c.i_db));
                     let res = c.bt.table_moveto(pg, key, false)?;
                     c.moveto_target = key;
                     c.null_row = false;
@@ -1351,8 +1396,8 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_RowData => {
                     let c = cur!(self.cursors, op.p1);
-                    cursor_restore(c, &env.main)?;
-                    let pg = cur_pg(&c.eph, &env.main);
+                    cursor_restore(c, env)?;
+                    let pg = cur_pg(&c.eph, env.db(c.i_db));
                     let out = &mut self.a_mem[op.p2 as usize];
                     c.bt.payload_into(pg, &mut out.z)?;
                     out.flags = MEM_BLOB;
@@ -1364,7 +1409,7 @@ impl<'v> VdbeExec<'v> {
                     } else if c.deferred_moveto {
                         Some(c.moveto_target)
                     } else {
-                        cursor_restore(c, &env.main)?;
+                        cursor_restore(c, env)?;
                         if c.null_row {
                             None
                         } else {
@@ -1398,7 +1443,7 @@ impl<'v> VdbeExec<'v> {
                             continue;
                         }
                     }
-                    let pg = cur_pg(&c.eph, &env.main);
+                    let pg = cur_pg(&c.eph, env.db(c.i_db));
                     let empty = c.bt.last(pg)?;
                     c.null_row = empty;
                     c.deferred_moveto = false;
@@ -1409,7 +1454,7 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_IfSizeBetween => {
                     let c = cur!(self.cursors, op.p1);
-                    let pg = cur_pg(&c.eph, &env.main);
+                    let pg = cur_pg(&c.eph, env.db(c.i_db));
                     let n = c.bt.count(pg)?;
                     let sz: i64 = if n == 0 { -1 } else { log_est(n as u64) as i64 };
                     if sz >= op.p3 as i64 && sz <= p4_int(&op.p4) as i64 {
@@ -1424,7 +1469,7 @@ impl<'v> VdbeExec<'v> {
                         s.sort(&ki);
                         s.is_empty()
                     } else {
-                        let pg = cur_pg(&c.eph, &env.main);
+                        let pg = cur_pg(&c.eph, env.db(c.i_db));
                         let e = c.bt.first(pg)?;
                         c.deferred_moveto = false;
                         c.cache_status = CACHE_STALE;
@@ -1437,7 +1482,7 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_IfEmpty => {
                     let c = cur!(self.cursors, op.p1);
-                    let pg = cur_pg(&c.eph, &env.main);
+                    let pg = cur_pg(&c.eph, env.db(c.i_db));
                     let nonempty = c.bt.move_to_root(pg)?;
                     if !nonempty {
                         self.pc = op.p2;
@@ -1450,7 +1495,7 @@ impl<'v> VdbeExec<'v> {
                         s.pos += 1;
                         s.pos < s.len()
                     } else {
-                        let pg = cur_pg(&c.eph, &env.main);
+                        let pg = cur_pg(&c.eph, env.db(c.i_db));
                         if op.opcode == OP_Prev {
                             c.bt.previous(pg)?
                         } else {
@@ -1473,9 +1518,9 @@ impl<'v> VdbeExec<'v> {
                 OP_IdxDelete => self.op_idx_delete(op, env)?,
                 OP_DeferredSeek | OP_IdxRowid => {
                     let c = cur!(self.cursors, op.p1);
-                    cursor_restore(c, &env.main)?;
+                    cursor_restore(c, env)?;
                     if !c.null_row {
-                        let pg = cur_pg(&c.eph, &env.main);
+                        let pg = cur_pg(&c.eph, env.db(c.i_db));
                         let rowid =
                             c.bt.with_payload(pg, &mut self.rec_buf, sqlite3_vdbe_idx_rowid)??;
                         if op.opcode == OP_DeferredSeek {
@@ -1499,14 +1544,14 @@ impl<'v> VdbeExec<'v> {
                 OP_FinishSeek => {
                     let c = cur!(self.cursors, op.p1);
                     if c.deferred_moveto {
-                        finish_moveto(c, &env.main)?;
+                        finish_moveto(c, env)?;
                     }
                 }
                 OP_IdxLE | OP_IdxGT | OP_IdxLT | OP_IdxGE => {
                     let c = cur!(self.cursors, op.p1);
-                    cursor_restore(c, &env.main)?;
+                    cursor_restore(c, env)?;
                     let ki = c.key_info.as_deref().ok_or_else(corrupt)?;
-                    let pg = cur_pg(&c.eph, &env.main);
+                    let pg = cur_pg(&c.eph, env.db(c.i_db));
                     let n = p4_int(&op.p4) as u16;
                     let p3 = op.p3 as usize;
                     let default_rc = if op.opcode < OP_IdxLT { -1 } else { 0 };
@@ -1529,10 +1574,10 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Destroy => {
-                    if op.p3 != 0 {
+                    if !env.has_db(op.p3) {
                         return Err(Error::Unsupported("vm: attached/temp databases"));
                     }
-                    let PagerRef::Write(wp) = &mut env.main else {
+                    let PagerRef::Write(wp) = env.db_mut(op.p3) else {
                         return Err(Error::Error("attempt to write a readonly database".into()));
                     };
                     let moved = if wp.header().largest_root_page != 0 {
@@ -1544,12 +1589,12 @@ impl<'v> VdbeExec<'v> {
                     self.a_mem[op.p2 as usize].set_int(moved);
                 }
                 OP_Clear => {
-                    if op.p2 != 0 {
+                    if !env.has_db(op.p2) {
                         return Err(Error::Unsupported("vm: attached/temp databases"));
                     }
                     let root = op.p1 as u32;
-                    self.save_all_cursors(&env.main, root, usize::MAX)?;
-                    let n = self.clear_root(&mut env.main, root, op.p3 != 0)?;
+                    self.save_all_cursors(env, op.p2, root, usize::MAX)?;
+                    let n = self.clear_root(env.db_mut(op.p2), root, op.p3 != 0)?;
                     if op.p3 != 0 {
                         self.n_change += n;
                         if op.p3 > 0 {
@@ -1576,10 +1621,10 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_CreateBtree => {
-                    if op.p1 != 0 {
+                    if !env.has_db(op.p1) {
                         return Err(Error::Unsupported("vm: attached/temp databases"));
                     }
-                    let PagerRef::Write(wp) = &mut env.main else {
+                    let PagerRef::Write(wp) = env.db_mut(op.p1) else {
                         return Err(Error::Error("attempt to write a readonly database".into()));
                     };
                     let root = if op.p3 & 1 != 0 {
@@ -1686,7 +1731,7 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Pagecount => {
-                    let n = main_pg(&env.main).page_count();
+                    let n = main_pg(env.db(op.p1)).page_count();
                     self.a_mem[op.p2 as usize].set_int(n as i64);
                 }
                 OP_ClrSubtype => {
@@ -1756,6 +1801,7 @@ impl<'v> VdbeExec<'v> {
                 OP_Savepoint => self.op_savepoint(op),
                 OP_Vacuum => self.op_vacuum(op)?,
                 OP_JournalMode => self.op_journal_mode(op)?,
+                OP_MaxPgcnt => self.op_max_pgcnt(op, env)?,
                 OP_ParseSchema | OP_DropTable | OP_DropIndex | OP_DropTrigger => {
                     self.op_schema_changed()
                 }
@@ -2054,12 +2100,12 @@ impl<'v> VdbeExec<'v> {
                             p2 = m as usize - 1;
                             continue;
                         }
-                        finish_moveto(c, &env.main)?;
+                        finish_moveto(c, env)?;
                     } else if c.bt.has_moved() {
-                        handle_moved(c, &env.main)?;
+                        handle_moved(c, env)?;
                         continue;
                     }
-                    let pg = cur_pg(&c.eph, &env.main);
+                    let pg = cur_pg(&c.eph, env.db(c.i_db));
                     let (page, pl) = c.bt.payload_info(pg.usable_size())?;
                     if pl.overflow == 0 {
                         if pl.local_offset + pl.local_len > page.data().len() {
@@ -2091,7 +2137,7 @@ impl<'v> VdbeExec<'v> {
                     return Err(corrupt());
                 }
             } else if c.e_cur_type == CURTYPE_BTREE && c.bt.has_moved() {
-                handle_moved(c, &env.main)?;
+                handle_moved(c, env)?;
                 continue;
             }
 
@@ -2241,7 +2287,7 @@ impl<'v> VdbeExec<'v> {
         c.cache_status = CACHE_STALE;
         let mut eq_only = false;
         let mut res: i32;
-        let pg = cur_pg(&c.eph, &env.main);
+        let pg = cur_pg(&c.eph, env.db(c.i_db));
         if c.is_table {
             let m = &mut self.a_mem[p3];
             let flags3 = m.flags;
@@ -2316,7 +2362,7 @@ impl<'v> VdbeExec<'v> {
         let n = p4_int(&op.p4);
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
         let ki = c.key_info.clone().ok_or_else(corrupt)?;
-        let pg = cur_pg(&c.eph, &env.main);
+        let pg = cur_pg(&c.eph, env.db(c.i_db));
         let mut take_jump = false;
         let res = if n > 0 {
             let mems = &self.a_mem[p3..];
@@ -2356,7 +2402,7 @@ impl<'v> VdbeExec<'v> {
     /// `OP_NewRowid`.
     fn op_new_rowid(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         let c = cur!(self.cursors, op.p1);
-        let pg = cur_pg(&c.eph, &env.main);
+        let pg = cur_pg(&c.eph, env.db(c.i_db));
         let mut use_random = false;
         let mut v: i64;
         if c.bt.last(pg)? {
@@ -2387,7 +2433,7 @@ impl<'v> VdbeExec<'v> {
             for _ in 0..100 {
                 let cand = (self.next_random() & 0x7fff_ffff_ffff_ffff).max(1);
                 let c = cur!(self.cursors, op.p1);
-                let pg = cur_pg(&c.eph, &env.main);
+                let pg = cur_pg(&c.eph, env.db(c.i_db));
                 if c.bt.table_moveto(pg, cand, false)? != 0 {
                     v = cand;
                     found = true;
@@ -2423,12 +2469,12 @@ impl<'v> VdbeExec<'v> {
             (c.bt.root, c.eph.is_none())
         };
         if is_main {
-            self.save_all_cursors(&env.main, root, i)?;
+            self.save_all_cursors(env, self.cur_db(i), root, i)?;
         }
         let data = &mut self.a_mem[op.p2 as usize];
         data.expand_blob();
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
-        let wp = write_pager(&mut c.eph, &mut env.main)?;
+        let wp = write_pager(&mut c.eph, env.db_mut(c.i_db))?;
         let payload: &[u8] = if data.flags & (MEM_STR | MEM_BLOB) != 0 {
             &data.z
         } else {
@@ -2462,9 +2508,9 @@ impl<'v> VdbeExec<'v> {
         let (root, is_main) = {
             let c = cur!(self.cursors, op.p1);
             if c.deferred_moveto {
-                finish_moveto(c, &env.main)?;
+                finish_moveto(c, env)?;
             }
-            cursor_restore(c, &env.main)?;
+            cursor_restore(c, env)?;
             if c.bt.e_state != CURSOR_VALID {
                 return Err(corrupt());
             }
@@ -2475,15 +2521,15 @@ impl<'v> VdbeExec<'v> {
         {
             let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
             if !c.bt.is_intkey() {
-                let pg = cur_pg(&c.eph, &env.main);
+                let pg = cur_pg(&c.eph, env.db(c.i_db));
                 c.bt.payload_into(pg, &mut key_buf)?;
             }
         }
         if is_main {
-            self.save_all_cursors(&env.main, root, i)?;
+            self.save_all_cursors(env, self.cur_db(i), root, i)?;
         }
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
-        let wp = write_pager(&mut c.eph, &mut env.main)?;
+        let wp = write_pager(&mut c.eph, env.db_mut(c.i_db))?;
         c.row.page = None;
         if c.bt.is_intkey() {
             let rowid = c.bt.integer_key()?;
@@ -2516,13 +2562,13 @@ impl<'v> VdbeExec<'v> {
             (c.bt.root, c.eph.is_none())
         };
         if is_main {
-            self.save_all_cursors(&env.main, root, i)?;
+            self.save_all_cursors(env, self.cur_db(i), root, i)?;
         }
         self.a_mem[op.p2 as usize].expand_blob();
         let (mems_before, mems_after) = self.a_mem.split_at_mut(op.p2 as usize);
         let key = &mems_after[0];
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
-        let wp = write_pager(&mut c.eph, &mut env.main)?;
+        let wp = write_pager(&mut c.eph, env.db_mut(c.i_db))?;
         c.row.page = None;
         let mut seek = (op.p5 & super::OPFLAG_USESEEKRESULT != 0).then_some(c.seek_result);
         // `sqlite3BtreeInsert` with `x.nMem = P4`: unless the seek result
@@ -2568,7 +2614,7 @@ impl<'v> VdbeExec<'v> {
         let (root, is_main, res) = {
             let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
             let ki = c.key_info.clone().ok_or_else(corrupt)?;
-            let pg = cur_pg(&c.eph, &env.main);
+            let pg = cur_pg(&c.eph, env.db(c.i_db));
             let mut r = UnpackedRecord::new(&ki, &self.a_mem[op.p2 as usize..], op.p5, 0);
             let res = c.bt.index_moveto(pg, &mut r)?;
             (c.bt.root, c.eph.is_none(), res)
@@ -2577,14 +2623,14 @@ impl<'v> VdbeExec<'v> {
             let mut key_buf = core::mem::take(&mut self.rec_buf);
             {
                 let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
-                let pg = cur_pg(&c.eph, &env.main);
+                let pg = cur_pg(&c.eph, env.db(c.i_db));
                 c.bt.payload_into(pg, &mut key_buf)?;
             }
             if is_main {
-                self.save_all_cursors(&env.main, root, i)?;
+                self.save_all_cursors(env, self.cur_db(i), root, i)?;
             }
             let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
-            let wp = write_pager(&mut c.eph, &mut env.main)?;
+            let wp = write_pager(&mut c.eph, env.db_mut(c.i_db))?;
             c.row.page = None;
             c.bt.delete_index_entry(wp, &key_buf, &c.colls, &c.descs)?;
             self.rec_buf = key_buf;

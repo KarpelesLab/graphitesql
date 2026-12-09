@@ -234,11 +234,16 @@ impl<'v> VdbeExec<'v> {
     pub(super) fn save_frame_cursors(
         &mut self,
         pg: &dyn crate::pager::PageSource,
+        i_db: i32,
         root: u32,
     ) -> Result<()> {
         for f in &mut self.prog.frames {
             for c in f.cursors.iter_mut().flatten() {
-                if c.e_cur_type == super::CURTYPE_BTREE && c.eph.is_none() && c.bt.root == root {
+                if c.e_cur_type == super::CURTYPE_BTREE
+                    && c.eph.is_none()
+                    && c.bt.root == root
+                    && c.i_db.max(0) == i_db
+                {
                     c.bt.save_position(pg)?;
                 }
             }

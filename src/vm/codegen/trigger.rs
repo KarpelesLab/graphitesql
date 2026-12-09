@@ -141,7 +141,8 @@ pub fn sqlite3_trigger_list(p: &Parse, tab: &Table) -> TriggerList {
     {
         out.push(TrigRef::Returning);
     }
-    for t in p.schema.triggers.iter().rev() {
+    // `pTab->pTrigger`: the triggers of the table's own database.
+    for t in p.db_schema(tab.i_db.max(0)).triggers.iter().rev() {
         if t.table.eq_ignore_ascii_case(&tab.name) {
             out.push(TrigRef::Row(t.clone()));
         }
@@ -335,6 +336,10 @@ fn code_row_trigger(
     sub.trig.db_flags = p.trig.db_flags;
     sub.ignore_checks = p.ignore_checks;
     sub.pre_update_hook = p.pre_update_hook;
+    // Schema-shapes area: the other databases; the program of a trigger
+    // not in TEMP resolves its names in the trigger's own database.
+    sub.vars.a_db = p.vars.a_db.clone();
+    sub.vars.fixed_db = (tab.i_db != 1).then_some(tab.i_db.max(0));
     sub.trig.p_trigger_tab = Some(tab.clone());
     sub.trig.e_trigger_op = trig.op;
     sub.trig.is_sub = true;

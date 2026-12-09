@@ -188,11 +188,10 @@ pub fn src_item_deferred(p: &mut Parse, t: &ast::TableRef) -> Result<Option<SrcI
             .iter()
             .any(|n| n.eq_ignore_ascii_case(&t.name));
     let maybe_view = !maybe_cte
-        && t.schema
-            .as_deref()
-            .is_none_or(|s| s.eq_ignore_ascii_case("main"))
-        && p.schema.find_table(&t.name).is_none()
-        && p.schema.find_view(&t.name).is_some();
+        && matches!(
+            super::build::sqlite3_locate_db(p, t.schema.as_deref(), &t.name),
+            Ok(super::build::Located::View(..))
+        );
     if !maybe_cte && !maybe_view {
         return Ok(None);
     }
@@ -550,24 +549,29 @@ fn locate_table_item(p: &mut Parse, item: &mut SrcItem) -> Result<()> {
         item.z_database = None;
         item.z_name = String::from("sqlite_temp_master");
     }
-    if let Some(db) = &item.z_database
-        && !db.eq_ignore_ascii_case("main")
-    {
-        return Err(Error::Unsupported("vm: attached / temp schemas"));
-    }
-    if let Some(t) = p.schema.find_table(&item.z_name) {
-        item.p_tab = Some(t.clone());
-        return Ok(());
-    }
-    let schema = p.schema.clone();
-    let Some(view) = schema.find_view(&item.z_name) else {
-        if p.schema.has_unported(&item.z_name) {
-            return Err(Error::Unsupported("vm: table shape not ported"));
-        }
-        let msg = format!("no such table: {}", item.z_name);
-        p.error_msg(msg.clone());
-        return Err(Error::Error(msg));
-    };
+    // Schema-shapes area: the database holding the name (TEMP, main, then
+    // the attached ones), a table or a view of it.
+    let (schema, i_db) =
+        match super::build::sqlite3_locate_db(p, item.z_database.as_deref(), &item.z_name)? {
+            super::build::Located::Table(t) => {
+                item.p_tab = Some(t);
+                return Ok(());
+            }
+            super::build::Located::View(schema, i_db) => (schema, i_db),
+            super::build::Located::Missing(msg) => {
+                p.error_msg(msg.clone());
+                return Err(Error::Error(msg));
+            }
+        };
+    let view = schema.find_view(&item.z_name).expect("located view");
+    let saved_view_db = core::mem::replace(&mut p.vars.fixed_db, (i_db != 1).then_some(i_db));
+    let r = expand_view(p, item, view);
+    p.vars.fixed_db = saved_view_db;
+    r
+}
+
+/// The view branch of [`locate_table_item`].
+fn expand_view(p: &mut Parse, item: &mut SrcItem, view: &crate::vm::schema::VmView) -> Result<()> {
     let tab = view_get_column_names(p, view)?;
     item.p_tab = Some(Rc::new(tab));
     // sqlite3SrcItemAttachSubquery(pFrom, pTab->u.view.pSelect, 1)

@@ -302,6 +302,7 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
     // PARSE_TAIL: the variable list; the schema gains `sqlite_master`
     // (nested parses may write it).
     let save_vars = core::mem::take(&mut p.vars);
+    p.vars.a_db = save_vars.a_db.clone();
     let save_schema = Rc::clone(&p.schema);
     let mut tables = save_schema.tables.clone();
     tables.push(Rc::new(schema_table()?));
@@ -318,6 +319,8 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
         stat1_loaded: save_schema.stat1_loaded,
         triggers: save_schema.triggers.clone(),
         fk_unmodelled_parents: save_schema.fk_unmodelled_parents.clone(),
+        i_db: save_schema.i_db,
+        cross_triggers: save_schema.cross_triggers.clone(),
         views: save_schema.views.clone(),
     });
     // sNameToken / sLastToken: the nested statement's own text.

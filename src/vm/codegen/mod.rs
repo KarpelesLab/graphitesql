@@ -133,6 +133,83 @@ pub struct Parse {
     pub upd: update::UpdateParse,
 }
 
+/// `db->aDb[i]` (`struct Db`) of a database other than `main`.
+#[derive(Debug, Clone)]
+pub struct VmDb {
+    /// `zDbSName`: `temp`, or the `ATTACH … AS` name.
+    pub z_db_s_name: String,
+    /// `pSchema`.
+    pub schema: Rc<VmSchema>,
+    /// `sqlite3BtreeIsReadonly(pBt)`.
+    pub readonly: bool,
+}
+
+impl Parse {
+    /// `db->aDb[1..]` (schema-shapes area): TEMP, then the attached
+    /// databases; empty for an empty TEMP only. Kept in the parser state
+    /// ([`VarList::a_db`]) so that sub-parses see it.
+    pub fn a_db(&self) -> &[VmDb] {
+        self.vars.a_db.as_deref().map_or(&[], |v| &v[..])
+    }
+
+    /// The database a view or trigger program being coded is fixed to
+    /// ([`VarList::fixed_db`]).
+    pub fn fixed_db(&self) -> Option<i32> {
+        self.vars.fixed_db
+    }
+
+    /// `db->nDb`.
+    pub fn n_db(&self) -> i32 {
+        1 + (self.a_db().len() as i32).max(1)
+    }
+
+    /// `db->aDb[i_db].pSchema`.
+    pub fn db_schema(&self, i_db: i32) -> Rc<VmSchema> {
+        if i_db <= 0 {
+            return Rc::clone(&self.schema);
+        }
+        match self.a_db().get(i_db as usize - 1) {
+            Some(d) => Rc::clone(&d.schema),
+            None => VmSchema::empty(i_db),
+        }
+    }
+
+    /// `db->aDb[i_db].zDbSName`.
+    pub fn db_name(&self, i_db: i32) -> &str {
+        if i_db <= 0 {
+            return "main";
+        }
+        self.a_db()
+            .get(i_db as usize - 1)
+            .map_or("temp", |d| d.z_db_s_name.as_str())
+    }
+
+    /// `sqlite3FindDbName`: the index of the database named `z_name`
+    /// (`main` also matches database 0).
+    pub fn find_db_name(&self, z_name: &str) -> Option<i32> {
+        for i in (0..self.n_db()).rev() {
+            if self.db_name(i).eq_ignore_ascii_case(z_name) {
+                return Some(i);
+            }
+            if i == 0 && z_name.eq_ignore_ascii_case("main") {
+                return Some(0);
+            }
+        }
+        None
+    }
+
+    /// The databases `sqlite3FindTable` searches for `z_db`: the named one,
+    /// or TEMP, main, then the attached databases in order.
+    pub fn db_search_order(&self, z_db: Option<&str>) -> Vec<i32> {
+        match z_db {
+            Some(z) => self.find_db_name(z).into_iter().collect(),
+            None => (0..self.n_db())
+                .map(|i| if i < 2 { i ^ 1 } else { i })
+                .collect(),
+        }
+    }
+}
+
 impl Parse {
     /// A fresh context; `sqlite3GetVdbe` → `sqlite3VdbeCreate` adds `OP_Init`.
     pub fn new(schema: Rc<VmSchema>) -> Parse {
@@ -288,24 +365,20 @@ impl Parse {
         returning::sqlite3_finish_returning_rows(&mut self);
         self.v.add_op0(OP_Halt);
         self.v.jump_here(0);
-        if self.cookie_mask & 1 != 0 {
-            let cookie = self.schema.schema_cookie as i32;
-            self.v
-                .add_op4_int(OP_Transaction, 0, (self.write_mask & 1) as i32, cookie, 0);
+        // Every database the statement uses (an unopened TEMP database has
+        // schema cookie 0; `iGeneration` is always 0 here).
+        for i_db in 0..self.n_db() {
+            if self.cookie_mask & (1 << i_db) == 0 {
+                continue;
+            }
+            let cookie = self.db_schema(i_db).schema_cookie as i32;
+            let w = ((self.write_mask >> i_db) & 1) as i32;
+            self.v.add_op4_int(OP_Transaction, i_db, w, cookie, 0);
             self.v.change_p5(1);
             let sj = self.may_abort && self.is_multi_write;
             self.v
                 .comment(alloc::format!("usesStmtJournal={}", i32::from(sj)));
             self.v.uses_stmt_journal = sj;
-        }
-        // DDL area: the TEMP database (schema cookie 0, generation 0).
-        if self.cookie_mask & 2 != 0 {
-            let w = ((self.write_mask >> 1) & 1) as i32;
-            self.v.add_op4_int(OP_Transaction, 1, w, 0, 0);
-            self.v.change_p5(1);
-            let sj = self.may_abort && self.is_multi_write;
-            self.v
-                .comment(alloc::format!("usesStmtJournal={}", i32::from(sj)));
         }
         build::code_table_locks(&mut self);
         autoinc::sqlite3_autoincrement_begin(&mut self);
@@ -362,6 +435,9 @@ pub struct PrepareCtx {
     pub sharable: bool,
     /// `db->xPreUpdateCallback != 0`.
     pub pre_update_hook: bool,
+    /// (schema-shapes area) `db->aDb[1..]`: TEMP then the attached
+    /// databases; empty for a connection with neither (an empty TEMP).
+    pub a_db: Vec<VmDb>,
 }
 
 /// [`sqlite3_prepare`] with the connection state of `ctx`.
@@ -376,6 +452,9 @@ pub fn sqlite3_prepare_ctx(
     p.ddl = ctx.ddl;
     p.table_locks.sharable = ctx.sharable;
     p.pre_update_hook = ctx.pre_update_hook;
+    if !ctx.a_db.is_empty() {
+        p.vars.a_db = Some(Rc::new(ctx.a_db));
+    }
     let r = match stmt {
         Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s),
         Statement::Insert(i) => insert::sqlite3_insert(&mut p, i),

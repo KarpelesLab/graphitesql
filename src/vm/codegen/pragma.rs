@@ -314,6 +314,8 @@ pub fn pragma_reads_connection(name: &str, has_arg: bool) -> bool {
                 | PragTyp::AnalysisLimit
                 | PragTyp::WalAutocheckpoint
                 | PragTyp::DatabaseList
+                | PragTyp::CompileOptions
+                | PragTyp::CollationList
         )
 }
 
@@ -351,6 +353,37 @@ fn pragma_right(e: &Expr) -> Option<String> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The `P3` of `PRAGMA max_page_count = <e>`'s `OP_MaxPgcnt`
+/// (`case PragTyp_PAGE_COUNT`): `sqlite3DecOrHexToI64` of the argument
+/// text, clamped to `0..=0xfffffffe`; 0 (a query) when it is not an integer.
+pub fn max_page_count_arg(e: &Expr) -> u32 {
+    pragma_right(e).map_or(0, |z| max_page_count_of(&z))
+}
+
+/// [`max_page_count_arg`] over the argument text.
+fn max_page_count_of(z: &str) -> u32 {
+    // sqlite3DecOrHexToI64
+    let x: Option<i64> = if let Some(h) = z.strip_prefix("0x").or_else(|| z.strip_prefix("0X")) {
+        let h = h.trim_start_matches('0');
+        (h.len() <= 16 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+            .then(|| u64::from_str_radix(if h.is_empty() { "0" } else { h }, 16).ok())
+            .flatten()
+            .map(|u| u as i64)
+    } else {
+        // sqlite3Atoi64: leading/trailing spaces, an optional sign, digits.
+        let t = z.trim_matches(|c: char| c.is_ascii_whitespace());
+        let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+        (!digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| t.parse::<i64>().ok())
+            .flatten()
+    };
+    match x {
+        Some(x) if x < 0 => 0,
+        Some(x) => x.min(0xffff_fffe) as u32,
+        None => 0,
     }
 }
 
@@ -451,12 +484,25 @@ fn return_single_text(p: &mut Parse, z: Option<&str>) {
 /// `sqlite3Pragma`.
 pub fn sqlite3_pragma(p: &mut Parse, pr: &ast::Pragma) -> Result<()> {
     let unsupported = || Error::Unsupported("vm: PRAGMA not ported");
-    // sqlite3TwoPartName: only `main` is modelled.
-    let has_id2 = match pr.schema.as_deref() {
-        None => false,
-        Some(s) if s.eq_ignore_ascii_case("main") => true,
-        Some(_) => return Err(unsupported()),
+    // sqlite3TwoPartName.
+    let i_db = match pr.schema.as_deref() {
+        None => 0,
+        Some(s) => match p.find_db_name(s) {
+            Some(i) => i,
+            None => {
+                p.error_msg(alloc::format!("unknown database {s}"));
+                return Ok(());
+            }
+        },
     };
+    let has_id2 = pr.schema.is_some();
+    // Only the header-value pragmas address another database.
+    let other_db_ok = pragma_locate(&pr.name)
+        .is_some_and(|pp| matches!(pp.e_prag_typ, PragTyp::HeaderValue | PragTyp::PageCount));
+    if i_db != 0 && !other_db_ok {
+        return Err(unsupported());
+    }
+    // (`zDb` is only read by pragmas on main.)
     let z_db = has_id2.then_some("main");
     let z_right = match &pr.value {
         None => None,
@@ -465,7 +511,6 @@ pub fn sqlite3_pragma(p: &mut Parse, pr: &ast::Pragma) -> Result<()> {
     // sqlite3VdbeRunOnlyOnce
     p.v.add_op2(OP_Expire, 1, 1);
     p.n_mem = 2;
-    let i_db = 0;
     // An unknown pragma is a no-op (sqlite3_file_control is not ported:
     // graphitesql's VFS handles no pragmas).
     let Some(pp) = pragma_locate(&pr.name) else {
@@ -503,14 +548,15 @@ pub fn sqlite3_pragma(p: &mut Parse, pr: &ast::Pragma) -> Result<()> {
         }
         PragTyp::TableList => pragma_table_list(p, z_db, z_right),
         PragTyp::PageCount => {
-            // max_page_count (OP_MaxPgcnt) is not ported.
-            if !pr.name.as_bytes()[0].eq_ignore_ascii_case(&b'p') {
-                return Err(unsupported());
-            }
             p.code_verify_schema(i_db);
             p.n_mem += 1;
             let i_reg = p.n_mem;
-            p.v.add_op2(OP_Pagecount, i_db, i_reg);
+            if pr.name.as_bytes()[0].eq_ignore_ascii_case(&b'p') {
+                p.v.add_op2(OP_Pagecount, i_db, i_reg);
+            } else {
+                let x = z_right.map_or(0, max_page_count_of);
+                p.v.add_op3(OP_MaxPgcnt, i_db, i_reg, x as i32);
+            }
             p.v.add_op2(OP_ResultRow, i_reg, 1);
             Ok(())
         }
@@ -536,11 +582,28 @@ pub fn sqlite3_pragma(p: &mut Parse, pr: &ast::Pragma) -> Result<()> {
             Ok(())
         }
         PragTyp::JournalMode => {
-            // Only the query form: a mode change is the connection's.
-            if z_right.is_some() {
-                return Err(unsupported());
-            }
-            p.v.add_op3(OP_JournalMode, 0, 1, -1);
+            // PAGER_JOURNALMODE_QUERY, or the index of the named mode.
+            const MODES: [&str; 6] = ["delete", "persist", "off", "truncate", "memory", "wal"];
+            let e_mode = match z_right {
+                None => -1,
+                Some(z) => {
+                    let n = z.len();
+                    match MODES.iter().position(|m| {
+                        m.len() >= n && m.as_bytes()[..n].eq_ignore_ascii_case(z.as_bytes())
+                    }) {
+                        // `SQLITE_Defensive` (OFF becomes a query) is not
+                        // modelled.
+                        Some(2) => return Err(unsupported()),
+                        Some(i) => i as i32,
+                        None => -1,
+                    }
+                }
+            };
+            // Only `main` is open (`db->nDb == 1` here): a query, `main.`, or
+            // the unqualified change of every database all code one
+            // OP_JournalMode on database 0. The mode change itself is the
+            // connection's (`OP_JournalMode` declines it at run time).
+            p.v.add_op3(OP_JournalMode, 0, 1, e_mode);
             p.v.add_op2(OP_ResultRow, 1, 1);
             Ok(())
         }
@@ -922,6 +985,16 @@ fn str_hash(z: &str) -> u32 {
         h = h.wrapping_mul(0x9e37_79b1);
     }
     h
+}
+
+/// `PRAGMA collation_list`'s names: the `db->aCollSeq` hash order of the
+/// collations `openDatabase` registers (`BINARY`, `NOCASE`, `RTRIM`).
+pub fn collation_list_names() -> Vec<&'static str> {
+    const BUILTIN: [&str; 3] = ["BINARY", "NOCASE", "RTRIM"];
+    sqlite_hash_order(&BUILTIN)
+        .into_iter()
+        .map(|i| BUILTIN[i])
+        .collect()
 }
 
 /// The iteration order (`sqliteHashFirst` / `sqliteHashNext`) of a hash.c

@@ -183,10 +183,10 @@ impl VdbeExec<'_> {
         op: &VdbeOp,
         env: &super::exec::VdbeEnv,
     ) -> Result<()> {
-        if op.p1 != 0 || op.p3 != 0 {
+        if !env.has_db(op.p1) || op.p3 != 0 {
             return Err(Error::Unsupported("vm: ReadCookie field"));
         }
-        let v = match &env.main {
+        let v = match env.db(op.p1) {
             super::exec::PagerRef::Read(p) => p.header().freelist_count,
             super::exec::PagerRef::Write(w) => w.header().freelist_count,
         };
@@ -194,15 +194,47 @@ impl VdbeExec<'_> {
         Ok(())
     }
 
-    /// `case OP_Transaction` on the TEMP database (P1 == 1): graphitesql
-    /// opens its TEMP database lazily, so there is no b-tree transaction to
-    /// start. Attached databases are not reachable from the VM.
-    pub(super) fn op_transaction_aux(&mut self, op: &VdbeOp) -> Result<()> {
-        if op.p1 == 1 {
-            Ok(())
-        } else {
-            Err(Error::Unsupported("vm: attached databases"))
+    /// `case OP_Transaction`: the connection already holds the locks (the
+    /// router runs the program inside its statement transaction), so what
+    /// is left is the read-only check of a write transaction (P2) and, with
+    /// P5, the schema-cookie check of database P1 (`SQLITE_SCHEMA`).
+    ///
+    /// graphitesql creates its TEMP database lazily: until then TEMP is
+    /// empty (cookie 0) and has no b-tree to lock (its schema table opens
+    /// as an empty cursor; any other TEMP cursor declines at its open).
+    pub(super) fn op_transaction(
+        &mut self,
+        op: &VdbeOp,
+        env: &mut super::exec::VdbeEnv,
+    ) -> Result<()> {
+        use super::exec::PagerRef;
+        if !env.has_db(op.p1) {
+            return if op.p1 == 1 {
+                Ok(())
+            } else {
+                Err(Error::Unsupported("vm: attached/temp databases"))
+            };
         }
+        let db = env.db(op.p1);
+        if op.p2 != 0 && matches!(db, PagerRef::Read(_)) {
+            return Err(Error::Error("attempt to write a readonly database".into()));
+        }
+        // sqlite3BtreeBeginTrans(WRITE) on a TEMP / attached database (the
+        // connection takes main's before the statement runs).
+        if op.p2 != 0
+            && op.p1 != 0
+            && let PagerRef::Write(w) = env.db_mut(op.p1)
+        {
+            w.begin_write()?;
+        }
+        let h = match env.db(op.p1) {
+            PagerRef::Read(p) => p.header(),
+            PagerRef::Write(w) => w.header(),
+        };
+        if op.p5 != 0 && h.schema_cookie != op.p3 as u32 {
+            return Err(Error::Error("database schema has changed".into()));
+        }
+        Ok(())
     }
 
     /// `case OP_Vacuum`: recorded for the caller, which runs the journaled

@@ -1109,7 +1109,11 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
             {
                 if ws & WHERE_MULTI_OR != 0 {
                     let ix = level.p_covering_idx.clone().expect("covering index");
-                    p.v.add_op3(OP_ReopenIdx, level.i_idx_cur, ix.tnum as i32, 0);
+                    let i_db = w.p_tab_list.a[level.i_from as usize]
+                        .p_tab
+                        .as_ref()
+                        .map_or(0, |t| t.i_db.max(0));
+                    p.v.add_op3(OP_ReopenIdx, level.i_idx_cur, ix.tnum as i32, i_db);
                     sqlite3_vdbe_set_p4_key_info(p, &ix)?;
                 }
                 p.v.add_op1(OP_NullRow, level.i_idx_cur);

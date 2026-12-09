@@ -536,7 +536,20 @@ pub struct Connection {
     /// the schema with this cookie was loaded, oldest first. See
     /// [`vm_stat1_loaded`](Self::vm_stat1_loaded).
     vm_stat_loads: core::cell::RefCell<Option<VmStatLoads>>,
+    // schema-shapes area (field appended at the end):
+    /// A DML statement on a TEMP / attached table runs on the VM in place
+    /// (no swap of that database into the `main` slot); the VM declining it
+    /// then reports [`VM_RETRY_SWAPPED`] so the swapped legacy path runs it.
+    vm_unswapped: core::cell::Cell<bool>,
+    /// The last authorizer run answered `SQLITE_IGNORE` to a column read or
+    /// a function: SQLite then codes NULL for it, which only the legacy
+    /// engine approximates, so that statement stays off the VM.
+    auth_ignored: core::cell::Cell<bool>,
 }
+
+/// The VM declined a DML statement it was to run in place on a TEMP /
+/// attached database (see `Connection::vm_unswapped`).
+const VM_RETRY_SWAPPED: &str = "vm: retry with the target database swapped in";
 
 /// planner package: `(schema cookie, sqlite_stat1 loads)`.
 type VmStatLoads = (u32, Rc<Vec<Vec<crate::vm::schema::Stat1Row>>>);
@@ -820,6 +833,8 @@ impl Connection {
             shared_cache: None,
             read_uncommitted: core::cell::Cell::new(false),
             vm_stat_loads: core::cell::RefCell::new(None),
+            vm_unswapped: core::cell::Cell::new(false),
+            auth_ignored: core::cell::Cell::new(false),
         })
     }
 
@@ -909,6 +924,8 @@ impl Connection {
             shared_cache: None,
             read_uncommitted: core::cell::Cell::new(false),
             vm_stat_loads: core::cell::RefCell::new(None),
+            vm_unswapped: core::cell::Cell::new(false),
+            auth_ignored: core::cell::Cell::new(false),
         })
     }
 
@@ -4653,9 +4670,9 @@ impl Connection {
             // registers no custom collations).
             "collation_list" => Ok(QueryResult {
                 columns: alloc::vec!["seq".into(), "name".into()],
-                // SQLite lists the built-in collations `BINARY`, `NOCASE`, `RTRIM`
-                // in that order (seq 0..); graphite implements exactly these three.
-                rows: ["BINARY", "NOCASE", "RTRIM"]
+                // SQLite lists the built-in collations in `db->aCollSeq` hash
+                // order (`RTRIM`, `NOCASE`, `BINARY`; seq 0..).
+                rows: crate::vm::codegen::pragma::collation_list_names()
                     .iter()
                     .enumerate()
                     .map(|(i, n)| alloc::vec![Value::Integer(i as i64), Value::Text((*n).into())])
@@ -4843,7 +4860,31 @@ impl Connection {
                     Value::Integer(self.journal_size_limit.get()),
                 ))
             }
-            "max_page_count" => Ok(single("max_page_count", Value::Integer(4294967294))),
+            // `OP_MaxPgcnt`: the set form never goes below the current size.
+            "max_page_count" => {
+                let x = match &p.value {
+                    Some(e) => max_page_count_arg(e),
+                    None => 0,
+                };
+                // `OP_MaxPgcnt` P1: the pragma's database (TEMP before its
+                // creation has no pager: the default limit).
+                let src: Option<&dyn PageSource> = match self.resolve_db(p.schema.as_deref())? {
+                    DbRef::Main => Some(self.backend.source()),
+                    DbRef::Temp => self.temp_db.as_ref().map(|t| t.backend.source()),
+                    DbRef::Attached(i) => Some(self.attached[i].backend.source()),
+                };
+                let Some(src) = src else {
+                    return Ok(single(
+                        "max_page_count",
+                        Value::Integer(i64::from(crate::pager::write::MAX_PAGE_COUNT_DEFAULT)),
+                    ));
+                };
+                let new_max = if x > 0 { x.max(src.page_count()) } else { 0 };
+                let n = src
+                    .max_page_count(new_max)
+                    .unwrap_or(crate::pager::write::MAX_PAGE_COUNT_DEFAULT);
+                Ok(single("max_page_count", Value::Integer(i64::from(n))))
+            }
             "locking_mode" => Ok(single("locking_mode", Value::Text("normal".into()))),
             // Recognized boolean / legacy no-op pragmas: graphite does not act on
             // them, but reports SQLite's fixed default so a probing tool/ORM sees a
@@ -7005,7 +7046,19 @@ impl Connection {
         // three-part column qualifier in its WHERE/SET is validated against the
         // right name even after the target is swapped into the active `main` slot.
         let prev_write = self.write_target.replace(target);
+        // The VM addresses every database by its `iDb`: a DML statement it
+        // compiles runs in place, without the swap.
+        let mut in_place = None;
+        if target != DbRef::Main && self.vm_dml_in_place(&stmt) {
+            let prev = self.vm_unswapped.replace(true);
+            let r = self.exec_parsed(stmt.clone(), sql, params);
+            self.vm_unswapped.set(prev);
+            if !matches!(r, Err(Error::Unsupported(VM_RETRY_SWAPPED))) {
+                in_place = Some(r);
+            }
+        }
         let r = match target {
+            _ if in_place.is_some() => in_place.unwrap_or(Ok(0)),
             DbRef::Main => self.exec_parsed(stmt, sql, params),
             other => {
                 // `INSERT INTO <non-main>.t SELECT … FROM s`: the SELECT's
@@ -7176,16 +7229,42 @@ impl Connection {
             }
             // The index lives in the schema named on the index (or, unqualified,
             // wherever its table lives — so a temp table's index goes to temp).
-            Statement::CreateIndex(ci) => resolved(ci.schema.as_deref(), &ci.table),
+            // (sqlite3CreateIndex: a bare name is TEMP's for a TEMP table,
+            // else main's — never an attached database's.)
+            Statement::CreateIndex(ci) => match &ci.schema {
+                Some(_) => resolved(ci.schema.as_deref(), &ci.table),
+                None => Ok(self.temp_or_main(&ci.table)),
+            },
             // A view lives in the schema named on it (`CREATE TEMP VIEW` → temp);
             // an unqualified `CREATE VIEW` stays in main.
             Statement::CreateView(cv) => self.resolve_db(cv.schema.as_deref()),
             // A trigger lives in the schema named on it (or, unqualified,
             // wherever the table it fires on lives).
-            Statement::CreateTrigger(ct) => resolved(ct.schema.as_deref(), &ct.table),
+            // (sqlite3BeginTrigger resolves a bare name like CREATE INDEX.)
+            Statement::CreateTrigger(ct) => match &ct.schema {
+                Some(_) => resolved(ct.schema.as_deref(), &ct.table),
+                None => Ok(self.temp_or_main(&ct.table)),
+            },
             // A virtual table lives in the schema named on it; bare → main.
             Statement::CreateVirtualTable(cvt) => self.resolve_db(cvt.schema.as_deref()),
             _ => Ok(DbRef::Main),
+        }
+    }
+
+    /// The database of a bare `CREATE INDEX` / `CREATE TRIGGER`: TEMP when
+    /// its table is a TEMP table, else main.
+    fn temp_or_main(&self, table: &str) -> DbRef {
+        if self.temp_db.as_ref().is_some_and(|t| {
+            t.schema.objects().iter().any(|o| {
+                matches!(
+                    o.obj_type,
+                    crate::schema::ObjectType::Table | crate::schema::ObjectType::View
+                ) && o.name.eq_ignore_ascii_case(table)
+            })
+        }) {
+            DbRef::Temp
+        } else {
+            DbRef::Main
         }
     }
 
@@ -7507,6 +7586,11 @@ impl Connection {
                 return Err(commit_hook_veto());
             } else {
                 self.backend.writer()?.commit()?;
+                // A VM program may also have written a TEMP / attached
+                // database (`PRAGMA aux.user_version = N`).
+                if self.swap_active.get().is_none() {
+                    self.commit_other_dirty()?;
+                }
                 // Refresh the catalog from the committed image.
                 self.schema = Schema::read(self.backend.source())?;
             }
@@ -7593,6 +7677,13 @@ impl Connection {
         let gen0 = self.backend.writer()?.write_generation();
         let vm = self.vm_dml(&stmt, params);
         let skipped = self.stmt_sp_skipped.replace(outer_skipped);
+        if vm.is_none() && self.vm_unswapped.get() {
+            // Nothing ran: undo the savepoints and let the caller run the
+            // statement with its database swapped in.
+            let _ = self.backend.writer()?.release_savepoint(STMT_SP);
+            let _ = self.release_attached(STMT_SP);
+            return Err(Error::Unsupported(VM_RETRY_SWAPPED));
+        }
         if skipped && vm.is_none() {
             // The VM declined after all (e.g. a schema change it noticed
             // before doing anything): the legacy engine needs the savepoint.
@@ -9290,6 +9381,11 @@ impl Connection {
             if let Some(e) = &p.value {
                 self.cache_size
                     .set(eval::to_i64(&eval::eval(e, &EvalCtx::rowless(params))?));
+            }
+        } else if p.name.eq_ignore_ascii_case("max_page_count") {
+            // The pager's page limit (`OP_MaxPgcnt`), set by the query form.
+            if p.value.is_some() {
+                self.run_pragma(p)?;
             }
         } else if p.name.eq_ignore_ascii_case("analysis_limit") {
             // The ANALYZE sample cap (advisory here); store it, clamping a negative
@@ -17082,7 +17178,7 @@ impl Connection {
         if matches!(d.kind, DropKind::Table) {
             // An internal `sqlite_` table may not be dropped — and this outranks
             // `IF EXISTS` for a catalog/internal table that actually exists.
-            self.reject_internal_table_ddl(&d.name, "dropped")?;
+            self.reject_internal_table_ddl_in(d.schema.as_deref(), &d.name, "dropped")?;
         }
         // Dropping a persistent virtual table also drops its shadow tables, as
         // sqlite does: the generic `<name>_data` backing, or an R-Tree's
@@ -17243,7 +17339,26 @@ impl Connection {
     /// always present. `verb` is `altered` / `dropped` / `indexed`; the reported
     /// name is the catalog's canonical spelling, otherwise the table's stored name.
     fn reject_internal_table_ddl(&self, name: &str, verb: &str) -> Result<()> {
+        self.reject_internal_table_ddl_in(None, name, verb)
+    }
+
+    /// [`reject_internal_table_ddl`](Self::reject_internal_table_ddl) for a
+    /// `schema.name` target: `temp.sqlite_master` is the temp catalog
+    /// (`sqlite_temp_master`), while `main.sqlite_temp_master` (or any other
+    /// non-temp schema) names no table at all and is left to the caller's
+    /// `no such table` path.
+    fn reject_internal_table_ddl_in(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        verb: &str,
+    ) -> Result<()> {
         if let Some(display) = schema_catalog_display_name(name) {
+            let display = match schema {
+                Some(s) if s.eq_ignore_ascii_case("temp") => "sqlite_temp_master",
+                Some(_) if display == "sqlite_temp_master" => return Ok(()),
+                _ => display,
+            };
             return Err(Error::Error(alloc::format!(
                 "table {display} may not be {verb}"
             )));
@@ -17264,15 +17379,27 @@ impl Connection {
         // Internal savepoint name for the RENAME COLUMN rollback (A-alter-2); the
         // NUL prefix keeps it out of the user savepoint namespace.
         const ALTER_SAVEPOINT: &str = "\u{0}graphite_alter";
-        self.reject_internal_table_ddl(&a.table, "altered")?;
+        self.reject_internal_table_ddl_in(a.schema.as_deref(), &a.table, "altered")?;
         // A virtual table can be renamed (sqlite renames its backing tables too),
         // but not otherwise altered — and it isn't a CREATE TABLE, so it must not
         // reach the regular path below.
         if self.is_virtual_table(&a.table) {
-            if let AlterAction::RenameTable(new_name) = &a.action {
-                return self.rename_virtual_table(&a.table, new_name);
-            }
-            return Err(Error::Error("virtual tables may not be altered".into()));
+            // alter.c: ADD COLUMN fails in sqlite3AlterBeginAddColumn,
+            // RENAME / DROP COLUMN in isRealTable.
+            let op = match &a.action {
+                AlterAction::RenameTable(new_name) => {
+                    return self.rename_virtual_table(&a.table, new_name);
+                }
+                AlterAction::AddColumn(..) => {
+                    return Err(Error::Error("virtual tables may not be altered".into()));
+                }
+                AlterAction::RenameColumn { .. } => "rename columns of",
+                AlterAction::DropColumn(_) => "drop column from",
+            };
+            return Err(Error::Error(format!(
+                "cannot {op} virtual table \"{}\"",
+                a.table
+            )));
         }
         let obj = self
             .schema
@@ -42786,6 +42913,11 @@ fn reject_schema_write(table: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// `PRAGMA max_page_count = <e>`: the requested limit (0 for a query).
+fn max_page_count_arg(e: &Expr) -> u32 {
+    crate::vm::codegen::pragma::max_page_count_arg(e)
 }
 
 /// The canonical spelling SQLite uses in `table <X> may not be …` messages for

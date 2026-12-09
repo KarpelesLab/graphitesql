@@ -608,6 +608,15 @@ pub struct VarList {
     /// token positions are not offsets into the statement: nodes are marked
     /// `EP_FromDDL` (as `sqlite3FixExpr` does) instead of taking an offset.
     pub from_ddl: bool,
+    // --- schema-shapes area (attached / TEMP databases) ---
+    /// `db->aDb[1..]` (TEMP, then the attached databases): `None` is an
+    /// empty TEMP only. Kept with the parser state so that sub-parses see
+    /// it (see `Parse::db_schema`).
+    pub a_db: Option<Rc<Vec<super::VmDb>>>,
+    /// While a view or trigger program of database `i` (not TEMP) is coded:
+    /// its unqualified table names resolve in that database only
+    /// (`sqlite3FixSrcList` fixed them to its schema).
+    pub fixed_db: Option<i32>,
 }
 
 impl VarList {

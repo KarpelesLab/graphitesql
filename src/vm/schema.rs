@@ -569,6 +569,14 @@ pub struct VmSchema {
     /// whose names are also listed in `unported` so that statements other
     /// than SELECT keep refusing them.
     pub views: Vec<VmView>,
+    // -- schema-shapes area (attached / TEMP databases) --
+    /// The database index of this schema (`sqlite3SchemaToIndex`): 0 main,
+    /// 1 TEMP, 2.. the attached databases. Every table carries it too.
+    pub i_db: i32,
+    /// Lower-cased names of the tables of *other* databases that a trigger
+    /// of this (TEMP) schema fires on. `sqlite3TriggerList` merging those
+    /// is not ported, so DML on such a table declines.
+    pub cross_triggers: Vec<String>,
 }
 
 /// A view (`Table` with `eTabType == TABTYP_VIEW`, `u.view.pSelect`),
@@ -601,6 +609,54 @@ impl VmSchema {
         // header is refreshed by the next write lock).
         schema.memo(&alloc::format!("vm:schema:{cookie}"), || {
             build_schema(schema, cookie)
+        })
+    }
+
+    /// [`of`](Self::of) for database `i_db` (`db->aDb[i_db].pSchema`): every
+    /// table carries `i_db`.
+    pub fn of_db(schema: &Schema, cookie: u32, i_db: i32) -> Result<Rc<VmSchema>> {
+        if i_db == 0 {
+            return Self::of(schema, cookie);
+        }
+        schema.memo(&alloc::format!("vm:schema:{cookie}:{i_db}"), || {
+            let mut s = build_schema(schema, cookie)?;
+            s.i_db = i_db;
+            for t in &mut s.tables {
+                Rc::make_mut(t).i_db = i_db;
+            }
+            // A TEMP trigger may fire on a table of another database
+            // (`ON main.t`, or a name no TEMP table has); it is not on the
+            // trigger list of a TEMP table of that name.
+            if i_db == 1 {
+                for obj in schema.objects() {
+                    if obj.obj_type != ObjectType::Trigger {
+                        continue;
+                    }
+                    let other = obj.sql.as_deref().is_some_and(trigger_on_other_db);
+                    if other
+                        || !s
+                            .tables
+                            .iter()
+                            .any(|t| t.name.eq_ignore_ascii_case(&obj.tbl_name))
+                    {
+                        s.cross_triggers.push(obj.tbl_name.to_ascii_lowercase());
+                        s.triggers.retain(|t| {
+                            !t.z_name
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(&obj.name))
+                        });
+                    }
+                }
+            }
+            Ok(s)
+        })
+    }
+
+    /// An empty schema for database `i_db` (an unopened TEMP database).
+    pub fn empty(i_db: i32) -> Rc<VmSchema> {
+        Rc::new(VmSchema {
+            i_db,
+            ..VmSchema::default()
         })
     }
 
@@ -718,7 +774,29 @@ fn build_schema(schema: &Schema, cookie: u32) -> Result<VmSchema> {
         views,
         triggers,
         fk_unmodelled_parents,
+        i_db: 0,
+        cross_triggers: Vec::new(),
     })
+}
+
+/// Whether the `CREATE TRIGGER` text `sql` (of the TEMP catalog) names
+/// its table with a database other than `temp` (`ON main.t`).
+fn trigger_on_other_db(sql: &str) -> bool {
+    use crate::sql::token::Token;
+    let Ok(toks) = crate::sql::token::tokenize(sql) else {
+        return true;
+    };
+    let word = |t: &Token, w: &str| matches!(t, Token::Word(x) if x.eq_ignore_ascii_case(w));
+    let Some(on) = toks.iter().position(|t| word(&t.token, "on")) else {
+        return true;
+    };
+    match (toks.get(on + 1), toks.get(on + 2)) {
+        (Some(q), Some(d)) if d.token == Token::Dot => match &q.token {
+            Token::Word(x) | Token::Ident(x) => !x.eq_ignore_ascii_case("temp"),
+            _ => true,
+        },
+        _ => false,
+    }
 }
 
 /// Link `ix` into `t.pIndex` the way the tail of `sqlite3CreateIndex` does:
@@ -1488,6 +1566,8 @@ impl VmSchema {
             views: self.views.clone(),
             triggers: self.triggers.clone(),
             fk_unmodelled_parents: self.fk_unmodelled_parents.clone(),
+            i_db: self.i_db,
+            cross_triggers: self.cross_triggers.clone(),
         }
     }
 }
@@ -1648,13 +1728,13 @@ fn build_triggers(schema: &Schema, tables: &[Table]) -> Vec<Rc<Trigger>> {
         let Statement::CreateTrigger(ct) = &*stmt else {
             continue;
         };
-        if ct
-            .schema
-            .as_deref()
-            .is_some_and(|s| !s.eq_ignore_ascii_case("main"))
-            || !tables
-                .iter()
-                .any(|t| t.name.eq_ignore_ascii_case(&ct.table))
+        // A trigger stored in this catalog is this database's (its
+        // `temp.` / `aux.` qualifier names it): it fires on the table of
+        // that name here (a TEMP trigger on another database's table is a
+        // `cross_triggers` entry).
+        if !tables
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(&ct.table))
         {
             continue;
         }

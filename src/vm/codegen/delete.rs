@@ -422,7 +422,7 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     src.a[0].i_cursor = i_tab_cur;
     let n_idx = tab.p_index.len() as i32;
     p.n_tab += n_idx;
-    p.begin_write_operation(b_complex, 0);
+    p.begin_write_operation(b_complex, tab.i_db.max(0));
 
     // Resolve the column names in the WHERE clause.
     if let Some(w) = &mut p_where {
@@ -435,17 +435,23 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
 
     if p_where.is_none() && !b_complex && !p.pre_update_hook {
         // The truncate optimization.
-        super::build::sqlite3_table_lock(p, 0, tab.tnum, true, &tab.name);
+        super::build::sqlite3_table_lock(p, tab.i_db.max(0), tab.tnum, true, &tab.name);
         if tab.has_rowid() {
-            p.v.add_op4(OP_Clear, tab.tnum as i32, 0, -1, P4::Static(""));
+            p.v.add_op4(
+                OP_Clear,
+                tab.tnum as i32,
+                tab.i_db.max(0),
+                -1,
+                P4::Static(""),
+            );
             let addr = p.v.current_addr() - 1;
             p.v.change_p4(addr, P4::Dynamic(tab.name.as_bytes().to_vec()));
         }
         for idx in &tab.p_index {
             if idx.is_primary_key() && !tab.has_rowid() {
-                p.v.add_op3(OP_Clear, idx.tnum as i32, 0, -1);
+                p.v.add_op3(OP_Clear, idx.tnum as i32, tab.i_db.max(0), -1);
             } else {
-                p.v.add_op2(OP_Clear, idx.tnum as i32, 0);
+                p.v.add_op2(OP_Clear, idx.tnum as i32, tab.i_db.max(0));
             }
         }
         return Ok(());

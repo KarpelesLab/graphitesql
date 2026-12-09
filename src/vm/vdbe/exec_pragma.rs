@@ -132,4 +132,26 @@ impl VdbeExec<'_> {
         let wp = super::exec::ephemeral_pager()?;
         self.open_ephemeral(op.p1, n_field as u16, None, wp)
     }
+
+    /// `case OP_MaxPgcnt` (`PRAGMA max_page_count`): `r[P2]` = the pager's
+    /// `mxPgno`, after setting it to `max(P3, page count)` when `P3 > 0`.
+    pub(super) fn op_max_pgcnt(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        if !env.has_db(op.p1) {
+            return Err(Error::Unsupported("vm: attached/temp databases"));
+        }
+        let src: &dyn PageSource = match env.db(op.p1) {
+            PagerRef::Write(w) => &**w,
+            PagerRef::Read(r) => *r,
+        };
+        let mut new_max = 0;
+        if op.p3 != 0 {
+            new_max = src.page_count().max(op.p3 as u32);
+        }
+        // A source that never grows keeps the default limit.
+        let n = src
+            .max_page_count(new_max)
+            .unwrap_or(crate::pager::write::MAX_PAGE_COUNT_DEFAULT);
+        self.a_mem[op.p2 as usize].set_int(i64::from(n));
+        Ok(())
+    }
 }

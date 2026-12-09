@@ -103,16 +103,16 @@ impl VdbeExec<'_> {
                 return Ok(());
             };
             if c.deferred_moveto {
-                finish_moveto(c, &env.main)?;
+                finish_moveto(c, env)?;
             }
-            cursor_restore(c, &env.main)?;
+            cursor_restore(c, env)?;
             if !c.bt.is_intkey() {
                 // WITHOUT ROWID tables are not reported here.
                 return Ok(());
             }
             let key = c.bt.integer_key()?;
             let mut rec = Vec::new();
-            c.bt.payload_into(cur_pg(&c.eph, &env.main), &mut rec)?;
+            c.bt.payload_into(cur_pg(&c.eph, env.db(c.i_db)), &mut rec)?;
             (key, rec)
         };
         let (op_code, key2, new) = if is_update {

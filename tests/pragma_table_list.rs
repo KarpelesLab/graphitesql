@@ -100,8 +100,10 @@ fn collation_list_reports_builtins() {
         })
         .collect();
     // graphite implements exactly the three built-in collating sequences, listed
-    // in sqlite's order (`BINARY`, `NOCASE`, `RTRIM`) with sequential ids.
-    assert_eq!(names, vec!["BINARY", "NOCASE", "RTRIM"]);
+    // in the order of the sqlite3 library's collation hash (`RTRIM`, `NOCASE`,
+    // `BINARY`: the sqlite3 shell adds its own collations, so the CLI differs)
+    // with sequential ids.
+    assert_eq!(names, vec!["RTRIM", "NOCASE", "BINARY"]);
     let seqs: Vec<i64> = c
         .query("PRAGMA collation_list")
         .unwrap()

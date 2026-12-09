@@ -4997,7 +4997,9 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
                 "cannot join using column",
                 "unable to identify the object to be reindexed",
                 "cannot drop ", // DROP COLUMN validation (last/PK/indexed column)
-                "use DROP ",    // DROP <wrong-kind>: "use DROP TABLE/VIEW/INDEX to delete …"
+                "cannot rename columns of ",
+                "virtual tables may not be altered",
+                "use DROP ", // DROP <wrong-kind>: "use DROP TABLE/VIEW/INDEX to delete …"
                 "sub-select returns",
                 "table ", // "table X has N columns…" / "table X already exists"
                 "there is already ",
@@ -5329,6 +5331,7 @@ fn pragma_setter_result_query(sql: &str) -> Option<String> {
             | "wal_autocheckpoint"
             | "journal_size_limit"
             | "analysis_limit"
+            | "max_page_count"
     ) {
         Some(format!("PRAGMA {target}"))
     } else {

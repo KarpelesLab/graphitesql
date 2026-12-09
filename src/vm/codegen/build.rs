@@ -145,8 +145,60 @@ pub fn sqlite3_primary_key_index(tab: &Table) -> Option<&Rc<Index>> {
     tab.p_index.iter().find(|i| i.is_primary_key())
 }
 
+/// What [`sqlite3_locate_db`] found for a name.
+pub enum Located {
+    /// A modelled table (its `i_db` is the database holding it).
+    Table(Rc<Table>),
+    /// A view of database `i` (whose schema is given).
+    View(Rc<VmSchema>, i32),
+    /// No such object: the `no such table` message.
+    Missing(String),
+}
+
+/// `sqlite3LocateTable` (the lookup of `sqlite3FindTable`): the object
+/// `z_db.z_name`, or for an unqualified name the first database holding it
+/// (TEMP, main, then the attached ones; only [`Parse::fixed_db`] inside a
+/// view or trigger of another database). `Unsupported` for an object this
+/// port does not model, or a table a TEMP trigger of another database fires
+/// on (`sqlite3TriggerList`'s merge of those is not ported).
+pub fn sqlite3_locate_db(p: &Parse, z_db: Option<&str>, z_name: &str) -> Result<Located> {
+    let order: Vec<i32> = match (z_db, p.fixed_db()) {
+        (Some(z), _) => p.find_db_name(z).into_iter().collect(),
+        (None, Some(i)) => alloc::vec![i],
+        (None, None) => p.db_search_order(None),
+    };
+    for i_db in order {
+        let s = p.db_schema(i_db);
+        if let Some(t) = s.find_table(z_name) {
+            if i_db != 1
+                && p.a_db().first().is_some_and(|temp| {
+                    temp.schema
+                        .cross_triggers
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(z_name))
+                })
+            {
+                return Err(Error::Unsupported("vm: TEMP trigger on another database"));
+            }
+            return Ok(Located::Table(Rc::clone(t)));
+        }
+        if s.find_view(z_name).is_some() {
+            return Ok(Located::View(s, i_db));
+        }
+        if s.has_unported(z_name) {
+            return Err(Error::Unsupported("vm: table shape not ported"));
+        }
+    }
+    let msg = match (z_db, p.fixed_db()) {
+        (Some(z), _) => format!("no such table: {z}.{z_name}"),
+        (None, Some(i)) => format!("no such table: {}.{z_name}", p.db_name(i)),
+        (None, None) => format!("no such table: {z_name}"),
+    };
+    Ok(Located::Missing(msg))
+}
+
 /// `sqlite3LocateTableItem` + `sqlite3SrcListAppend` for a single named
-/// main-database table: resolve `name` and allocate its cursor
+/// table: resolve `name` and allocate its cursor
 /// (`sqlite3SrcListAssignCursors`).
 ///
 /// Tables the read path does not handle yet are refused here: a table with
@@ -184,19 +236,11 @@ pub fn sqlite3_src_list_single_dml(
     } else {
         (name, schema)
     };
-    if let Some(s) = schema
-        && !s.eq_ignore_ascii_case("main")
-    {
-        return Err(Error::Unsupported("vm: attached / temp schemas"));
-    }
-    let tab = match p.schema.find_table(name) {
-        Some(t) => t.clone(),
-        None => {
-            if p.schema.has_unported(name) {
-                return Err(Error::Unsupported("vm: table shape not ported"));
-            }
-            return Err(Error::Error(format!("no such table: {name}")));
-        }
+    let tab = match sqlite3_locate_db(p, schema, name)? {
+        Located::Table(t) => t,
+        // A view as the target is not ported.
+        Located::View(..) => return Err(Error::Unsupported("vm: table shape not ported")),
+        Located::Missing(msg) => return Err(Error::Error(msg)),
     };
     let (not_indexed, z_indexed_by) = match hint {
         None => (false, None),

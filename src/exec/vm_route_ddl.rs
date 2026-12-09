@@ -25,6 +25,7 @@ use crate::vm::vdbe::exec::{PagerRef, StepResult, VdbeEnv, VdbeExec};
 use crate::vm::vdbe::exec_ddl::DdlRequest;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 /// The text of the (first) statement in `sql`, from its first token to the
 /// end of its last token, without the terminating `;`. With `explain`, a
@@ -91,7 +92,135 @@ fn is_ddl_kind(stmt: &Statement) -> bool {
     )
 }
 
+/// The statements of this module the VM compiles while a TEMP or attached
+/// database exists (schema-shapes area).
+fn multi_db_ported(stmt: &Statement) -> bool {
+    // The database-header pragmas (`PragTyp_HEADER_VALUE`, page counts).
+    if let Statement::Pragma(p) = stmt {
+        return [
+            "application_id",
+            "data_version",
+            "freelist_count",
+            "schema_version",
+            "user_version",
+            "page_count",
+            "max_page_count",
+        ]
+        .iter()
+        .any(|n| p.name.eq_ignore_ascii_case(n));
+    }
+    matches!(
+        stmt,
+        Statement::Begin(_)
+            | Statement::Commit
+            | Statement::Rollback
+            | Statement::Savepoint(_)
+            | Statement::Release(_)
+            | Statement::RollbackTo(_)
+            | Statement::Attach { .. }
+            | Statement::Detach(_)
+    )
+}
+
 impl Connection {
+    /// Whether `stmt` is DDL on the main database that the VM compiles while
+    /// attached databases exist: its names are qualified `main` or bare and
+    /// the TEMP schema is empty (a TEMP object could shadow a bare name, and
+    /// TEMP triggers / views follow a main table's DROP and ALTER).
+    fn vm_main_ddl_beside_aux(&self, stmt: &Statement) -> bool {
+        let main = |s: &Option<String>| s.as_deref().is_none_or(|s| s.eq_ignore_ascii_case("main"));
+        let ok = match stmt {
+            Statement::CreateTable(s) => main(&s.schema),
+            Statement::CreateIndex(s) => main(&s.schema),
+            Statement::CreateView(s) => main(&s.schema),
+            Statement::CreateTrigger(s) => main(&s.schema),
+            Statement::Drop(s) => main(&s.schema),
+            Statement::Alter(s) => main(&s.schema),
+            _ => false,
+        };
+        ok && self
+            .temp_db
+            .as_ref()
+            .is_none_or(|t| t.schema.objects().is_empty())
+    }
+}
+
+/// `db->aDb[1..]` as the VM's run-time databases (schema-shapes area):
+/// TEMP (`None` until created) then the attached databases, each writable
+/// when its backend is.
+pub(super) fn vm_aux_write<'a>(
+    temp: &'a mut Option<super::AttachedDb>,
+    attached: &'a mut [super::AttachedDb],
+) -> Vec<Option<PagerRef<'a>>> {
+    if temp.is_none() && attached.is_empty() {
+        return Vec::new();
+    }
+    let pager = |b: &'a mut Backend| match b {
+        Backend::Write(w) => PagerRef::Write(w.as_mut()),
+        Backend::Read(r) => PagerRef::Read(&**r),
+    };
+    core::iter::once(temp.as_mut().map(|d| pager(&mut d.backend)))
+        .chain(attached.iter_mut().map(|d| Some(pager(&mut d.backend))))
+        .collect()
+}
+
+impl Connection {
+    /// Whether a TEMP or attached database exists (their programs are not
+    /// kept in the statement cache: it is keyed by the main catalog only).
+    pub(super) fn vm_has_aux_dbs(&self) -> bool {
+        self.temp_db.is_some() || !self.attached.is_empty()
+    }
+
+    /// `db->aDb[1..]` read-only (a query's run-time databases).
+    pub(super) fn vm_aux_read(&self) -> Vec<Option<PagerRef<'_>>> {
+        if !self.vm_has_aux_dbs() {
+            return Vec::new();
+        }
+        core::iter::once(
+            self.temp_db
+                .as_ref()
+                .map(|d| PagerRef::Read(d.backend.source())),
+        )
+        .chain(
+            self.attached
+                .iter()
+                .map(|d| Some(PagerRef::Read(d.backend.source()))),
+        )
+        .collect()
+    }
+
+    /// `db->aDb[1..]` for the code generator: the schema of TEMP (empty
+    /// until created) and of each attached database, with their schema
+    /// cookies. `None` when one cannot be modelled (statistics tables in a
+    /// database other than main are not loaded).
+    pub(super) fn vm_a_db(&self) -> Option<Vec<vm::codegen::VmDb>> {
+        if !self.vm_has_aux_dbs() {
+            return Some(Vec::new());
+        }
+        let of = |d: &super::AttachedDb, i_db: i32| {
+            let cookie = d.backend.source().header().schema_cookie;
+            let s = vm::schema::VmSchema::of_db(&d.schema, cookie, i_db).ok()?;
+            (!s.has_stat).then_some(s)
+        };
+        let mut out = Vec::with_capacity(1 + self.attached.len());
+        out.push(vm::codegen::VmDb {
+            z_db_s_name: String::from("temp"),
+            schema: match &self.temp_db {
+                Some(d) => of(d, 1)?,
+                None => vm::schema::VmSchema::empty(1),
+            },
+            readonly: false,
+        });
+        for (i, d) in self.attached.iter().enumerate() {
+            out.push(vm::codegen::VmDb {
+                z_db_s_name: d.name.clone(),
+                schema: of(d, i as i32 + 2)?,
+                readonly: !matches!(d.backend, Backend::Write(_)),
+            });
+        }
+        Some(out)
+    }
+
     /// The journal mode `OP_JournalMode` reports (the legacy getter's
     /// answer).
     fn vm_journal_mode(&self) -> &'static str {
@@ -137,13 +266,14 @@ impl Connection {
         sql: &str,
         explain: bool,
     ) -> Option<Result<Vdbe>> {
-        // Name resolution across schemas and the authorizer are not ported;
-        // ATTACH / DETACH resolve no names.
-        let attach = matches!(stmt, Statement::Attach { .. } | Statement::Detach(_));
-        if !self.attached.is_empty() && !attach
-            || self.temp_db.is_some()
-            || self.authorizer.borrow().is_some()
+        // (See `vm_possible`.)
+        if self.authorizer.borrow().is_some() && self.auth_ignored.get()
+            || self.swap_active.get().is_some()
         {
+            return None;
+        }
+        let a_db = self.vm_a_db()?;
+        if !a_db.is_empty() && !multi_db_ported(stmt) && !self.vm_main_ddl_beside_aux(stmt) {
             return None;
         }
         let cookie = self.backend.source().header().schema_cookie;
@@ -204,6 +334,7 @@ impl Connection {
             ddl: ctx,
             sharable: self.shared_cache.is_some(),
             pre_update_hook: self.session.borrow().is_some(),
+            a_db,
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
             Ok(prog) => Some(Ok(prog)),
@@ -289,6 +420,7 @@ impl Connection {
             last_insert_rowid: last,
             func_host: Some(&host),
             row_changes: None,
+            aux: vm_aux_write(&mut self.temp_db, &mut self.attached),
         };
         let mut exec = VdbeExec::new(prog);
         exec.ddl.auto_commit = auto_commit;
@@ -320,7 +452,6 @@ impl Connection {
     /// the statement does not compile.
     pub(super) fn vm_route_txn(&mut self, stmt: &Statement) -> Option<Result<()>> {
         if !self.use_vm()
-            || self.shared_cache.is_some()
             || !matches!(
                 stmt,
                 Statement::Begin(_)
@@ -349,7 +480,7 @@ impl Connection {
     pub(super) fn vm_query_pragma(&self, pr: &Pragma) -> Option<Result<QueryResult>> {
         let stmt = Statement::Pragma(pr.clone());
         // A header write is a statement for execute().
-        if !self.use_vm() || is_header_pragma_write(&stmt) || self.shared_cache.is_some() {
+        if !self.use_vm() || is_header_pragma_write(&stmt) {
             return None;
         }
         let prog = match self.vm_compile_ddl(&stmt, "", false)? {
@@ -361,12 +492,31 @@ impl Connection {
             Backend::Write(w) => PagerRef::Read(w.as_ref()),
             Backend::Read(r) => PagerRef::Read(r.as_ref()),
         };
+        // Shared cache: the program's `OP_TableLock`s reach the connection's
+        // lock table.
+        let host = self
+            .shared_cache
+            .is_some()
+            .then(|| super::vm_route::DmlFuncHost {
+                last_insert_rowid: &self.last_insert_rowid,
+                changes: &self.changes,
+                total_changes: &self.total_changes,
+                rng_state: &self.rng_state,
+                case_sensitive_like: self.case_sensitive_like,
+                functions: &self.functions,
+                shared_cache: self.shared_cache.as_ref(),
+                read_uncommitted: self.read_uncommitted.get(),
+                autocommit: self.is_autocommit(),
+            });
         let mut env = VdbeEnv {
             main,
             vars: &vars,
             last_insert_rowid: &self.last_insert_rowid,
-            func_host: None,
+            func_host: host
+                .as_ref()
+                .map(|h| h as &dyn crate::exec::eval::Subqueries),
             row_changes: None,
+            aux: self.vm_aux_read(),
         };
         let mut exec = VdbeExec::new(&prog);
         exec.ddl.journal_mode = self.vm_journal_mode();

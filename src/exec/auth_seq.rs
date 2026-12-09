@@ -2133,6 +2133,7 @@ impl Connection {
     /// of any other action rejects the statement.
     pub(super) fn run_auth_sequence(&self, stmt: &Statement) -> crate::error::Result<()> {
         use crate::error::Error;
+        self.auth_ignored.set(false);
         for e in self.auth_sequence(stmt) {
             let taken = self.authorizer.borrow_mut().take();
             let Some(mut cb) = taken else { return Ok(()) };
@@ -2152,8 +2153,10 @@ impl Connection {
                 continue;
             }
             match e.code {
-                a::READ if rc != 1 => continue,
-                a::FUNCTION if rc != 1 => continue,
+                a::READ | a::FUNCTION if rc != 1 => {
+                    self.auth_ignored.set(true);
+                    continue;
+                }
                 a::READ => {
                     let mut what =
                         format!("{}.{}", e.a1.unwrap_or_default(), e.a2.unwrap_or_default());

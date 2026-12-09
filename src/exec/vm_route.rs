@@ -187,8 +187,13 @@ impl Connection {
 
     /// Whether the connection state lets statements run on the VM at all.
     fn vm_possible(&self) -> bool {
-        // Name resolution across schemas and the authorizer are not ported.
-        self.attached.is_empty() && self.temp_db.is_none() && self.authorizer.borrow().is_none()
+        // The authorizer's calls are made before the statement reaches an
+        // engine (`run_auth_sequence`); an `SQLITE_IGNORE` answer needs the
+        // NULL substitution the VM does not code. While the legacy engine has
+        // a TEMP / attached database swapped into the `main` slot the slots
+        // do not match the VM's `iDb`s.
+        !(self.authorizer.borrow().is_some() && self.auth_ignored.get())
+            && self.swap_active.get().is_none()
     }
 
     /// Make the catalog current with the file before compiling (the schema
@@ -247,6 +252,7 @@ impl Connection {
             db_flags: self.vm_db_flags(),
             sharable: self.shared_cache.is_some(),
             pre_update_hook: self.session.borrow().is_some(),
+            a_db: self.vm_a_db()?,
             ..Default::default()
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
@@ -298,6 +304,11 @@ impl Connection {
     ) -> Option<Result<Rc<Vdbe>>> {
         if !self.vm_possible() || !self.vm_sync_schema() {
             return None;
+        }
+        // The cache is keyed by the main catalog: with a TEMP or attached
+        // database the program is compiled afresh (schema-shapes area).
+        if self.vm_has_aux_dbs() {
+            return self.vm_compile(&make()).map(|r| r.map(Rc::new));
         }
         let cache = self.vm_stmt_cache()?;
         if let Some(hit) = cache.lookup(&matches) {
@@ -583,6 +594,7 @@ impl Connection {
         let r = self.vm_run_select(&prog, params, cache.as_deref())?;
         if r.is_ok()
             && sql.len() <= VmStmtCache::MAX_TEXT
+            && !self.vm_has_aux_dbs()
             && let Some(cache) = self.vm_stmt_cache()
         {
             cache.insert_text(sql, self.vm_text_key(), &prog);
@@ -596,7 +608,13 @@ impl Connection {
     /// the same locks as the general path. `None` means "use the general
     /// path" (nothing has run).
     pub(super) fn vm_query_fast(&self, sql: &str, params: &Params) -> Option<Result<QueryResult>> {
-        if !self.use_vm() || self.shared_cache.is_some() || !self.vm_possible() {
+        // (These paths skip the statement-boundary authorizer run.)
+        if !self.use_vm()
+            || self.shared_cache.is_some()
+            || !self.vm_possible()
+            || self.vm_has_aux_dbs()
+            || self.authorizer.borrow().is_some()
+        {
             return None;
         }
         let cache = self.vm_stmt_cache()?;
@@ -658,6 +676,7 @@ impl Connection {
             last_insert_rowid: &self.last_insert_rowid,
             func_host: Some(self),
             row_changes: None,
+            aux: self.vm_aux_read(),
         };
         let mut exec = match cache {
             Some(c) => c.exec(prog),
@@ -689,6 +708,22 @@ impl Connection {
             columns: prog.a_col_name.clone(),
             rows,
         }))
+    }
+
+    /// Whether an INSERT / UPDATE / DELETE whose table is in a TEMP or
+    /// attached database is first tried on the VM in place (schema-shapes
+    /// area). The VM declining it falls back to the swapped legacy path.
+    pub(super) fn vm_dml_in_place(&self, stmt: &Statement) -> bool {
+        self.use_vm()
+            && self.vm_possible()
+            && matches!(self.backend, Backend::Write(_))
+            && self.session.borrow().is_none()
+            && match stmt {
+                Statement::Insert(_) => true,
+                Statement::Update(u) => u.returning.is_empty(),
+                Statement::Delete(d) => d.returning.is_empty(),
+                _ => false,
+            }
     }
 
     /// Run an INSERT / UPDATE / DELETE on the VM, if enabled and compilable.
@@ -758,6 +793,7 @@ impl Connection {
             last_insert_rowid: last,
             func_host: Some(&host),
             row_changes: record.then_some(&mut changes),
+            aux: super::vm_route_ddl::vm_aux_write(&mut self.temp_db, &mut self.attached),
         };
         let mut exec = match &cache {
             Some(c) => c.exec(&prog),
@@ -894,7 +930,15 @@ impl Connection {
         params: &Params,
         prev: Option<&VmStream>,
     ) -> Option<Result<VmStream>> {
-        if !self.use_vm() || self.shared_cache.is_some() || !self.vm_possible() {
+        // (A stream with a TEMP or attached database stays on the legacy
+        // engine: its cursors are re-positioned on main only.)
+        // (These paths skip the statement-boundary authorizer run.)
+        if !self.use_vm()
+            || self.shared_cache.is_some()
+            || !self.vm_possible()
+            || self.vm_has_aux_dbs()
+            || self.authorizer.borrow().is_some()
+        {
             return None;
         }
         // A reset statement reruns its program unless the schema changed
@@ -999,6 +1043,7 @@ impl Connection {
             last_insert_rowid: &self.last_insert_rowid,
             func_host: Some(self),
             row_changes: None,
+            aux: Vec::new(),
         };
         exec.step(&mut env)
     }
