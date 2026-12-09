@@ -54,10 +54,10 @@ table-valued functions run on the VM. The full test suite passes with the VM on.
 
 - **VM-default** *(S)* — run on the VM unless disabled (`GRAPHITESQL_VM=0`);
   CI keeps a legacy job until deletion. *(in progress)*
-- **VM-vtab** *(L)* — `CREATE VIRTUAL TABLE`, FTS5, R-Tree, geopoly, `dbstat`
-  (needs a faithful dbstat.c port), `sqlite_dbpage` (all-schema + writable), writes
-  into virtual tables (OP_VUpdate), vtab transactions, `ALTER … RENAME` of a
-  virtual table.
+- **VM-vtab** *(M)* — FTS5 and geopoly as VM modules *(in progress)*; R-Tree
+  `sqlite_stat1`-aware costs and geometry-callback MATCH; R-Tree shadow writes
+  counted in `total_changes()`. (CREATE/DROP VIRTUAL TABLE, vtab DML, R-Tree,
+  dbstat, sqlite_dbpage and the eponymous TVFs already run on the VM.)
 - **VM-declines** *(L)* — every remaining `Error::Unsupported("vm: …")` site
   ported or turned into SQLite's real error. Notable: UTF-16 databases,
   `UPDATE/DELETE … ORDER BY/LIMIT`, xInverse of some window aggregates, indexes
