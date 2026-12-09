@@ -458,6 +458,8 @@ impl Connection {
             a_db,
             auth: self.vm_auth_replay(),
             app_funcs: self.functions.keys().cloned().collect(),
+            explain: 0,
+            conn_ext: Some(Rc::clone(&self.misc.ext)),
         };
         vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx)
     }
@@ -532,6 +534,7 @@ impl Connection {
             read_uncommitted: self.read_uncommitted.get(),
             autocommit: self.is_autocommit(),
             conn_udfs: None,
+            misc: Some(&self.misc),
         };
         let main = match &mut self.backend {
             Backend::Write(w) => PagerRef::Write(w.as_mut()),
@@ -673,6 +676,7 @@ impl Connection {
                 read_uncommitted: self.read_uncommitted.get(),
                 autocommit: self.is_autocommit(),
                 conn_udfs: None,
+                misc: Some(&self.misc),
             });
         let mut env = VdbeEnv {
             main,
@@ -1035,6 +1039,7 @@ impl Connection {
             temp_store_directory: x.temp_store_directory.clone(),
             user_functions,
             temp_in_tx: self.temp_db.is_some() && !self.is_autocommit(),
+            extra_modules: self.misc_modules(),
         }
     }
 

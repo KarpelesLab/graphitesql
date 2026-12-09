@@ -160,6 +160,11 @@ const FUNCTION_LIST: &[FunctionListEntry] = &[
     ("ieee754_inc", 's', 2),
     ("ieee754_mantissa", 's', 1),
     ("ieee754_to_blob", 's', 1),
+    ("ieee754_from_int", 's', 1),
+    ("ieee754_to_int", 's', 1),
+    ("is_base85", 's', 1),
+    ("regexpi", 's', 2),
+    ("sha1b", 's', 1),
     ("if", 's', 3),
     ("ifnull", 's', 2),
     ("iif", 's', 3),
@@ -677,6 +682,22 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                 Value::Integer(m as i64)
             }
         }
+        // regexpi(pattern, subject): the case-insensitive regexp() of
+        // ext/misc/regexp.c (the pattern is compiled first, so a bad one errors
+        // even with a NULL subject).
+        "regexpi" => {
+            arity(&lname, args, 2)?;
+            if matches!(v[0], Value::Null) {
+                Value::Null
+            } else {
+                let re = crate::util::regex::compile(&eval::text_bytes(&v[0]), true)
+                    .map_err(|e| Error::Error(String::from(e)))?;
+                match &v[1] {
+                    Value::Null => Value::Null,
+                    s => Value::Integer(i64::from(re.is_match(&eval::text_bytes(s), true))),
+                }
+            }
+        }
         "regexp" => {
             // regexp(pattern, subject) is the function form of `subject REGEXP
             // pattern` (the parser desugars `X REGEXP Y` to `regexp(Y, X)`, so the
@@ -797,6 +818,22 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
         // The `base85` extension: BLOB → base85 text, TEXT → decoded BLOB; any
         // other type (incl. NULL) errors. The message ends with a period, unlike
         // base64 — matching `ext/misc/base85.c` verbatim.
+        // is_base85(T): 1 when T holds only base85 numerals and whitespace
+        // (up to a NUL), NULL for NULL, an error for any other type.
+        "is_base85" => {
+            arity(&lname, args, 1)?;
+            match &v[0] {
+                Value::Null => Value::Null,
+                Value::Text(t) => {
+                    Value::Integer(i64::from(crate::util::base85::is_base85(t.as_bytes())))
+                }
+                _ => {
+                    return Err(Error::Error(String::from(
+                        "is_base85 accepts only text or NULL",
+                    )));
+                }
+            }
+        }
         "base85" => {
             arity(&lname, args, 1)?;
             match &v[0] {
@@ -852,6 +889,22 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                 eval::to_int_value(&v[1]),
             ))
         }
+        // ieee754_to_int(R) / ieee754_from_int(I): reinterpret the 64 bits of
+        // a REAL as an INTEGER and back; any other argument type gives NULL.
+        "ieee754_to_int" => {
+            arity(&lname, args, 1)?;
+            match &v[0] {
+                Value::Real(r) => Value::Integer(r.to_bits() as i64),
+                _ => Value::Null,
+            }
+        }
+        "ieee754_from_int" => {
+            arity(&lname, args, 1)?;
+            match &v[0] {
+                Value::Integer(i) => Value::Real(f64::from_bits(*i as u64)),
+                _ => Value::Null,
+            }
+        }
         "ieee754_from_blob" => {
             arity(&lname, args, 1)?;
             match &v[0] {
@@ -862,23 +915,26 @@ pub fn eval_scalar(name: &str, args: &[Expr], star: bool, ctx: &EvalCtx) -> Resu
                 _ => Value::Null,
             }
         }
-        // sha1(X): SHA-1 of X's bytes, rendered as a 40-byte BLOB of lower-case
-        // hex (matching `ext/misc/sha1.c` `sha1Func`, which passes the hex text to
-        // `sqlite3_result_blob` — the binary-digest variant is the separate
-        // `sha1b`). A BLOB hashes as-is; any other non-NULL type hashes its UTF-8
+        // sha1(X): SHA-1 of X's bytes as 40 characters of lower-case hex text
+        // (`ext/misc/sha1.c` `sha1Func`); sha1b(X) is the 20-byte binary
+        // digest. A BLOB hashes as-is; any other non-NULL type hashes its UTF-8
         // text rendering (sqlite's `value_text`); NULL yields NULL.
-        "sha1" => {
+        "sha1" | "sha1b" => {
             arity(&lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
                 other => {
                     let digest = crate::util::sha::sha1(&eval::text_bytes(other));
-                    let mut hex = Vec::with_capacity(40);
-                    for byte in digest {
-                        hex.push(HEX_DIGITS[(byte >> 4) as usize]);
-                        hex.push(HEX_DIGITS[(byte & 0x0f) as usize]);
+                    if lname == "sha1b" {
+                        Value::Blob(digest.to_vec())
+                    } else {
+                        let mut hex = String::with_capacity(40);
+                        for byte in digest {
+                            hex.push(char::from(HEX_DIGITS[(byte >> 4) as usize]));
+                            hex.push(char::from(HEX_DIGITS[(byte & 0x0f) as usize]));
+                        }
+                        Value::Text(hex.into())
                     }
-                    Value::Blob(hex)
                 }
             }
         }

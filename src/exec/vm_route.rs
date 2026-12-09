@@ -373,6 +373,8 @@ impl Connection {
                 .chain(self.conn_functions.keys())
                 .cloned()
                 .collect(),
+            explain: self.misc.explain.get(),
+            conn_ext: Some(Rc::clone(&self.misc.ext)),
             ..Default::default()
         };
         match vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx) {
@@ -715,7 +717,10 @@ impl Connection {
     /// listing does not resolve names, so a "no such table" of a name the
     /// legacy catalogue does not know either is the statement's error.
     fn vm_explain_compile(&self, stmt: &Statement) -> Option<Result<Vdbe>> {
-        match self.vm_compile_unrouted(stmt)? {
+        let saved = self.misc.explain.replace(1);
+        let r = self.vm_compile_unrouted(stmt);
+        self.misc.explain.set(saved);
+        match r? {
             Ok(prog) => Some(Ok(prog)),
             Err(e) => {
                 if let crate::error::Error::Error(m) = &e
@@ -1121,6 +1126,7 @@ impl Connection {
             read_uncommitted: self.read_uncommitted.get(),
             autocommit: self.is_autocommit(),
             conn_udfs: Some(&udfs),
+            misc: Some(&self.misc),
         };
         if !matches!(self.backend, Backend::Write(_)) {
             return None;
@@ -1520,6 +1526,10 @@ pub(super) struct DmlFuncHost<'a> {
     /// program calls by suspending (see [`ConnUdfCalls`]); `None`: they are
     /// unknown here.
     pub(super) conn_udfs: Option<&'a ConnUdfCalls<'a>>,
+    // Misc modules (appended field):
+    /// The connection's statements and `carray` bindings (`sqlite_stmt`,
+    /// `carray`).
+    pub(super) misc: Option<&'a crate::vtab::vm_stmt::ConnMisc>,
 }
 
 /// The functions registered with a connection argument
@@ -1537,6 +1547,16 @@ pub(super) struct ConnUdfCalls<'a> {
 }
 
 impl super::eval::Subqueries for DmlFuncHost<'_> {
+    fn vtab_live_stmts(&self) -> Option<Vec<crate::vtab::vm_stmt::LiveStmt>> {
+        Some(self.misc?.stmts.borrow().clone())
+    }
+    fn vtab_carray(&self, var: i64) -> Option<Rc<crate::vtab::vm_carray::CArray>> {
+        self.misc?.carray(var)
+    }
+    fn vm_pointer_param(&self, var: i32) -> bool {
+        self.misc
+            .is_some_and(|m| m.carray(i64::from(var)).is_some())
+    }
     fn scalar(&self, _: &Select, _: &super::eval::EvalCtx) -> Result<Value> {
         Err(crate::error::Error::Unsupported(
             "vm: subquery in a function",

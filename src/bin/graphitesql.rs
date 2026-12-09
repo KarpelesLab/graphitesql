@@ -136,6 +136,8 @@ mod help;
 mod hooks;
 #[path = "graphitesql/recover.rs"]
 mod recover;
+#[path = "graphitesql/shellfuncs.rs"]
+mod shellfuncs;
 
 // --- Display modes (`aModeInfo`) ---------------------------------------------
 
@@ -1665,6 +1667,9 @@ impl Shell {
 
     /// Register the SQL functions the C shell adds to every connection.
     fn register_functions(&self, conn: &mut Connection) {
+        // sqlite3_completion_init, and sqlite3_fileio_init's fsdir unless
+        // --safe.
+        conn.register_shell_modules(!self.safe_mode);
         let mut names = std::collections::HashSet::new();
         for q in [
             "PRAGMA compile_options",
@@ -1772,6 +1777,11 @@ impl Shell {
             )),
         });
         funcs::register(conn, self.safe_mode);
+        shellfuncs::register(
+            conn,
+            !self.filename.is_empty() && self.filename != ":memory:",
+            self.safe_mode,
+        );
     }
 
     /// Read input from `reader` and process it (`process_input`). Returns 1 if
@@ -2003,7 +2013,9 @@ impl Shell {
 
     fn run_one(&mut self, conn: &mut Connection, sql: &str) -> graphitesql::Result<()> {
         self.trace_begin(conn, sql);
+        shellfuncs::statement_start();
         let r = self.run_one_inner(conn, sql);
+        self.flush_puts();
         let ran = match &r {
             Ok(()) => true,
             Err(e) => !is_prepare_error(e, &raw_error_message(e), sql),
@@ -2113,7 +2125,16 @@ impl Shell {
     }
 
     /// Render one statement's result through the QRF and write it out.
+    /// Write what `shell_putsnl()` printed while the statement ran.
+    fn flush_puts(&mut self) {
+        let puts = shellfuncs::take_puts();
+        if !puts.is_empty() {
+            let _ = self.out.write_all(&puts);
+        }
+    }
+
     fn emit_result(&mut self, conn: &Connection, sql: &str, result: &QueryResult) {
+        self.flush_puts();
         self.trace_step();
         self.trace_rows(result.rows.len());
         let explain = explain_kind(sql);
@@ -5065,6 +5086,11 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
             // `CREATE VIRTUAL TABLE … USING <module>` looks the module up when it
             // constructs the table, so sqlite reports that at step. The failing
             // statement is available, so distinguish on whether it is the CREATE.
+            // A table-valued function's xFilter complaint (fsdir) is a
+            // run-time error.
+            if msg.starts_with("table function ") {
+                return false;
+            }
             if msg.starts_with("no such module") {
                 return !sql.to_ascii_uppercase().contains("VIRTUAL TABLE");
             }

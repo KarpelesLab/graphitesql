@@ -34,6 +34,14 @@ fn is_b85(c: u8) -> bool {
     b85_class(c) & 1 != 0
 }
 
+/// `allBase85` (the `is_base85()` checker): whether `text` holds nothing but
+/// base85 numerals and C `isspace` whitespace, up to its first NUL.
+pub fn is_base85(text: &[u8]) -> bool {
+    text.iter()
+        .take_while(|&&c| c != 0)
+        .all(|&c| is_b85(c) || matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))
+}
+
 /// `B85_DNOS`: the offset subtracted from a numeral to recover its digit value
 /// (0 for a non-numeral), via `b85_cOffset[B85_CLASS(c)]`.
 #[inline]

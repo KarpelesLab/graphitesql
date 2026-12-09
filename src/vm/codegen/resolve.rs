@@ -847,8 +847,9 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
         nc_error(p, format!("misuse of {z_type} function {z_id}()"));
         record_error_offset_of_expr(p, e);
         is_agg = false;
-    } else if no_such_func != 0 {
-        // "no such function: X". Application-defined functions registered on
+    } else if no_such_func != 0 && p.explain == 0 {
+        // "no such function: X" (SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION: not
+        // while preparing an EXPLAIN). Application-defined functions registered on
         // the connection are not in the VM's catalogue yet: the legacy
         // engine resolves them (or reports the error).
         return Err(Error::Unsupported("vm: no such (built-in) function"));

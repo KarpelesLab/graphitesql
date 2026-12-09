@@ -919,7 +919,7 @@ fn locate_table_noerr(p: &mut Parse, z: &str, z_db: Option<&str>) -> Result<Opti
         return Err(Error::Unsupported("vm: PRAGMA on an unmodelled table"));
     }
     // An eponymous virtual table (`dbstat`, `json_each`, `pragma_*`, …).
-    if let Some(t) = super::vtab::sqlite3_vtab_eponymous_table(z)? {
+    if let Some(t) = super::vtab::sqlite3_vtab_eponymous_table(z, p.vars.conn_ext.as_deref())? {
         return Ok(Some(t));
     }
     match () {
@@ -2536,6 +2536,9 @@ pub struct PragmaConn {
     /// `db->aDb[1].pBt != 0 && <it is in a transaction>`: changing
     /// `temp_store` is refused (`invalidateTempStorage`).
     pub temp_in_tx: bool,
+    /// The modules of the connection beyond graphitesql's own (appended:
+    /// the shell modules it registered, `carray` once used).
+    pub extra_modules: Vec<&'static str>,
 }
 
 /// `SQLITE_DEFAULT_WAL_AUTOCHECKPOINT`.
@@ -2576,6 +2579,7 @@ impl Default for PragmaConn {
             temp_store_directory: None,
             user_functions: Vec::new(),
             temp_in_tx: false,
+            extra_modules: Vec::new(),
         }
     }
 }
@@ -3126,7 +3130,7 @@ fn pragma_conn_case(
         PragTyp::FunctionList => pragma_function_list(p, &c),
         PragTyp::ModuleList => {
             p.n_mem = 1;
-            for z in module_list() {
+            for z in module_list(&c.extra_modules) {
                 multi_load(p, 1, &[Load::S(Some(z))]);
             }
         }
@@ -3358,7 +3362,7 @@ static A_FUNC: &[(&str, i16, char, i32, Pv)] = &[
     ("geopoly_ccw", 1, 's', 2099200, Pv::Lib),
     ("geopoly_group_bbox", 1, 'a', 2099200, Pv::Lib),
     ("sha1", 1, 's', 2099200, Pv::Lib),
-    ("sha1b", 1, 's', 2099200, Pv::No),
+    ("sha1b", 1, 's', 2099200, Pv::Lib),
     ("sha1_query", 1, 's', 524288, Pv::No),
     ("sha3", 1, 's', 2099200, Pv::Lib),
     ("sha3", 2, 's', 2099200, Pv::Lib),
@@ -3379,18 +3383,18 @@ static A_FUNC: &[(&str, i16, char, i32, Pv)] = &[
     ("decimal_pow2", 1, 's', 2099200, Pv::Lib),
     ("decimal_sum", 1, 'w', 2099200, Pv::Lib),
     ("base64", 1, 's', 2623488, Pv::Lib),
-    ("is_base85", 1, 's', 2099200, Pv::No),
+    ("is_base85", 1, 's', 2099200, Pv::Lib),
     ("base85", 1, 's', 2623488, Pv::Lib),
     ("regexp", 2, 's', 2099200, Pv::Lib),
-    ("regexpi", 2, 's', 2099200, Pv::No),
+    ("regexpi", 2, 's', 2099200, Pv::Lib),
     ("ieee754", 1, 's', 2097152, Pv::Lib),
     ("ieee754", 2, 's', 2097152, Pv::Lib),
     ("ieee754_mantissa", 1, 's', 2097152, Pv::Lib),
     ("ieee754_exponent", 1, 's', 2097152, Pv::Lib),
     ("ieee754_to_blob", 1, 's', 2097152, Pv::Lib),
     ("ieee754_from_blob", 1, 's', 2097152, Pv::Lib),
-    ("ieee754_to_int", 1, 's', 2097152, Pv::No),
-    ("ieee754_from_int", 1, 's', 2097152, Pv::No),
+    ("ieee754_to_int", 1, 's', 2097152, Pv::Lib),
+    ("ieee754_from_int", 1, 's', 2097152, Pv::Lib),
     ("ieee754_inc", 2, 's', 2097152, Pv::Lib),
     ("diskused", 1, 's', 524288, Pv::No),
     ("strdup", 1, 's', 0, Pv::No),
@@ -3437,13 +3441,15 @@ static A_MODULE: &[(&str, Pv)] = &[
     ("geopoly", Pv::Lib),
     ("sqlite_dbpage", Pv::Lib),
     ("dbstat", Pv::Lib),
-    ("sqlite_stmt", Pv::No),
-    ("bytecode", Pv::No),
-    ("tables_used", Pv::No),
+    ("sqlite_stmt", Pv::Lib),
+    ("bytecode", Pv::Lib),
+    ("tables_used", Pv::Lib),
     ("generate_series", Pv::Lib),
     ("completion", Pv::No),
     ("fsdir", Pv::No),
     ("zipfile", Pv::No),
+    // sqlite3CarrayRegister: on first use.
+    ("carray", Pv::No),
 ];
 
 /// Whether graphitesql provides an entry.
@@ -3455,13 +3461,14 @@ fn provided(pv: Pv) -> bool {
     }
 }
 
-/// `PRAGMA module_list`: the modules graphitesql registers, in the
-/// iteration order of the oracle's `db->aModule` hash.
-pub fn module_list() -> Vec<&'static str> {
+/// `PRAGMA module_list`: the modules graphitesql registers, and the
+/// `extra` ones of the connection, in the iteration order of the oracle's
+/// `db->aModule` hash.
+pub fn module_list(extra: &[&str]) -> Vec<&'static str> {
     let names: Vec<&str> = A_MODULE.iter().map(|m| m.0).collect();
     sqlite_hash_order(&names)
         .into_iter()
-        .filter(|&i| provided(A_MODULE[i].1))
+        .filter(|&i| provided(A_MODULE[i].1) || extra.contains(&A_MODULE[i].0))
         .map(|i| A_MODULE[i].0)
         .collect()
 }

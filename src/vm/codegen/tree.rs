@@ -631,6 +631,9 @@ pub struct VarList {
     /// on the connection (`db->aFunc`, lowercased names, any arity), which
     /// the VM calls through `Subqueries::call_udf`.
     pub app_funcs: Option<Rc<Vec<String>>>,
+    /// The connection's settings for the misc modules (appended): the shell
+    /// modules switch, `carray`'s registration.
+    pub conn_ext: Option<Rc<crate::vtab::vm_stmt::VmConnExt>>,
 }
 
 impl VarList {

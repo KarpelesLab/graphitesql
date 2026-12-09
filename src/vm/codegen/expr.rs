@@ -1411,7 +1411,13 @@ fn expr_code_function(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
     }
     let n_farg = e.x_list.as_ref().map_or(0, |l| l.n_expr());
     let z_id = e.u_token.as_deref().unwrap_or("");
-    let def = match sqlite3_find_function_db(p, z_id, n_farg) {
+    // SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION: an EXPLAIN codes an unknown
+    // function as a call of the no-op "unknown".
+    let found = match sqlite3_find_function_db(p, z_id, n_farg) {
+        None if p.explain != 0 => sqlite3_find_function("unknown", n_farg),
+        d => d,
+    };
+    let def = match found {
         Some(d) if !d.x_finalize && (d.func_flags & SQLITE_FUNC_INTERNAL == 0 || p.nested > 0) => d,
         _ => {
             let msg = format!("unknown function: {z_id}()");

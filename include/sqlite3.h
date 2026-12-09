@@ -197,6 +197,19 @@ int sqlite3_bind_blob(sqlite3_stmt *stmt, int idx, const void *data, int nByte, 
 int sqlite3_bind_blob64(sqlite3_stmt *stmt, int idx, const void *data, sqlite3_uint64 nByte,
     void(*d)(void*));
 
+/* The CARRAY table-valued function (SQLITE_ENABLE_CARRAY): bind an array to
+** the parameter of a one-argument carray(?). The elements are copied when
+** bound; xDestroy(pDestroy) runs when the binding is released. */
+#define SQLITE_CARRAY_INT32     0    /* Data is 32-bit signed integers */
+#define SQLITE_CARRAY_INT64     1    /* Data is 64-bit signed integers */
+#define SQLITE_CARRAY_DOUBLE    2    /* Data is doubles */
+#define SQLITE_CARRAY_TEXT      3    /* Data is char* */
+#define SQLITE_CARRAY_BLOB      4    /* Data is struct iovec */
+int sqlite3_carray_bind(sqlite3_stmt *pStmt, int i, void *aData, int nData, int mFlags,
+    void (*xDel)(void*));
+int sqlite3_carray_bind_v2(sqlite3_stmt *pStmt, int i, void *aData, int nData, int mFlags,
+    void (*xDel)(void*), void *pDel);
+
 int sqlite3_bind_parameter_count(sqlite3_stmt *stmt);
 const char *sqlite3_bind_parameter_name(sqlite3_stmt *stmt, int idx);
 int sqlite3_bind_parameter_index(sqlite3_stmt *stmt, const char *name);

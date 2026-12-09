@@ -261,6 +261,13 @@ pub struct sqlite3_stmt {
     row_producer: bool,
     /// Whether it is an `INSERT/UPDATE/DELETE … RETURNING` (parsed once).
     returning: bool,
+    // carray / sqlite_stmt (fields appended at the end):
+    /// The arrays bound with `sqlite3_carray_bind`, by parameter number,
+    /// with the destructor (`xDestroy`, `pDestroy`) to call when the binding
+    /// is released.
+    carrays: Vec<(i64, alloc::rc::Rc<crate::CArray>, isize, *mut c_void)>,
+    /// The statement's id among the connection's statements (`sqlite_stmt`).
+    live_id: u64,
 }
 
 /// A VM program in progress for one prepared statement: the run-time state
@@ -298,6 +305,9 @@ impl sqlite3_stmt {
     }
 
     fn reset_run(&mut self) {
+        if let Some(db) = unsafe { self.db.as_ref() } {
+            db.conn.misc.stmt_set_busy(self.live_id, false);
+        }
         self.vm_end();
         self.result = None;
         self.cur = None;
@@ -1084,6 +1094,8 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         vm_prev: None,
         row_producer: is_row_producer(head),
         returning: !is_row_producer(head) && has_returning(head),
+        carrays: Vec::new(),
+        live_id: db_ref.conn.misc.stmt_add(head.trim_start(), false),
     });
     let raw = Box::into_raw(stmt);
     // Track the live statement for `sqlite3_next_stmt`.
@@ -1099,6 +1111,38 @@ fn ensure_executed(stmt: &mut sqlite3_stmt) -> c_int {
     if stmt.executed {
         return SQLITE_OK;
     }
+    let db = unsafe { &mut *stmt.db };
+    db.conn.misc.stmt_set_busy(stmt.live_id, true);
+    let saved = carray_enter(stmt);
+    let rc = ensure_executed_inner(stmt);
+    carray_leave(stmt, saved);
+    rc
+}
+
+/// Run the engine for `stmt` with its `carray` bindings, as this C API
+/// statement (`sqlite_stmt` lists it once): returns the connection's own
+/// bindings, for [`carray_leave`].
+fn carray_enter(stmt: &sqlite3_stmt) -> Vec<(i64, alloc::rc::Rc<crate::CArray>)> {
+    let db = unsafe { &*stmt.db };
+    let m = &db.conn.misc;
+    m.external.set(m.external.get() + 1);
+    let mine = stmt
+        .carrays
+        .iter()
+        .map(|(v, a, _, _)| (*v, alloc::rc::Rc::clone(a)))
+        .collect();
+    core::mem::replace(&mut *m.carrays.borrow_mut(), mine)
+}
+
+/// The end of [`carray_enter`].
+fn carray_leave(stmt: &sqlite3_stmt, saved: Vec<(i64, alloc::rc::Rc<crate::CArray>)>) {
+    let db = unsafe { &*stmt.db };
+    let m = &db.conn.misc;
+    m.external.set(m.external.get() - 1);
+    *m.carrays.borrow_mut() = saved;
+}
+
+fn ensure_executed_inner(stmt: &mut sqlite3_stmt) -> c_int {
     stmt.executed = true;
     let db = unsafe { &mut *stmt.db };
     if stmt.row_producer {
@@ -1181,7 +1225,23 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
         stmt.text16_scratch.clear();
         stmt.value_scratch.clear();
         let db = unsafe { &mut *stmt.db };
-        return match db.conn.vm_stream_step(&mut run.stream, &mut run.exec) {
+        let saved = {
+            let m = &db.conn.misc;
+            m.external.set(m.external.get() + 1);
+            let mine = stmt
+                .carrays
+                .iter()
+                .map(|(v, a, _, _)| (*v, alloc::rc::Rc::clone(a)))
+                .collect();
+            core::mem::replace(&mut *m.carrays.borrow_mut(), mine)
+        };
+        let r = db.conn.vm_stream_step(&mut run.stream, &mut run.exec);
+        {
+            let m = &db.conn.misc;
+            m.external.set(m.external.get() - 1);
+            *m.carrays.borrow_mut() = saved;
+        }
+        return match r {
             Ok(crate::vm::vdbe::exec::StepResult::Row) => {
                 let row = stmt.vm_row.get_or_insert_with(Vec::new);
                 row.clear();
@@ -1190,6 +1250,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
                 SQLITE_ROW
             }
             Ok(crate::vm::vdbe::exec::StepResult::Done) => {
+                db.conn.misc.stmt_set_busy(stmt.live_id, false);
                 stmt.vm_end();
                 stmt.cur = None;
                 // The next `step` re-runs the statement (SQLite's automatic
@@ -1216,7 +1277,12 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
             SQLITE_ROW
         }
         // Exhausted row-producer, or a mutation (result stays None) — done.
-        _ => SQLITE_DONE,
+        _ => {
+            if let Some(db) = unsafe { stmt.db.as_ref() } {
+                db.conn.misc.stmt_set_busy(stmt.live_id, false);
+            }
+            SQLITE_DONE
+        }
     }
 }
 
@@ -1235,6 +1301,7 @@ pub unsafe extern "C" fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_in
         return SQLITE_ERROR;
     }
     unsafe { &mut *stmt }.params = Params::default();
+    carray_release(unsafe { &mut *stmt }, None);
     SQLITE_OK
 }
 
@@ -1246,8 +1313,10 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
         let db = unsafe { &*stmt }.db;
         if let Some(db) = unsafe { db.as_mut() } {
             db.stmts.retain(|&p| p != stmt);
+            db.conn.misc.stmt_remove(unsafe { &*stmt }.live_id);
         }
         unsafe { &mut *stmt }.vm_end();
+        carray_release(unsafe { &mut *stmt }, None);
         drop(unsafe { Box::from_raw(stmt) });
     }
     SQLITE_OK
@@ -1294,6 +1363,7 @@ fn bind_at(stmt: &mut sqlite3_stmt, idx: c_int, v: Value) -> c_int {
     if stmt.executed && stmt.cur.is_none() && stmt.next == 0 && stmt.row_producer {
         stmt.reset_run();
     }
+    carray_release(stmt, Some(i64::from(idx)));
     let i = (idx - 1) as usize;
     match &stmt.param_names[i] {
         Some(name) => {
@@ -1311,6 +1381,154 @@ fn bind_at(stmt: &mut sqlite3_stmt, idx: c_int, v: Value) -> c_int {
         }
     }
     SQLITE_OK
+}
+
+// --- carray ---------------------------------------------------------------------
+
+/// `SQLITE_CARRAY_INT32` … `SQLITE_CARRAY_BLOB`.
+const SQLITE_CARRAY_INT32: c_int = 0;
+const SQLITE_CARRAY_INT64: c_int = 1;
+const SQLITE_CARRAY_DOUBLE: c_int = 2;
+const SQLITE_CARRAY_TEXT: c_int = 3;
+const SQLITE_CARRAY_BLOB: c_int = 4;
+
+/// `struct iovec`.
+#[repr(C)]
+struct IoVec {
+    iov_base: *const c_void,
+    iov_len: usize,
+}
+
+/// Call a C destructor unless it is `SQLITE_STATIC` (0) or
+/// `SQLITE_TRANSIENT` (-1).
+fn call_destructor(x_destroy: isize, p: *mut c_void) {
+    if x_destroy == 0 || x_destroy == -1 {
+        return;
+    }
+    // SAFETY: any other value is the address of a `void(*)(void*)`
+    // destructor the caller passed to sqlite3_carray_bind.
+    let f: unsafe extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(x_destroy) };
+    unsafe { f(p) };
+}
+
+/// Release the carray bindings of parameter `idx` (all with `None`),
+/// calling their destructors (`carrayBindDel`).
+fn carray_release(stmt: &mut sqlite3_stmt, idx: Option<i64>) {
+    let mut kept = Vec::new();
+    for b in core::mem::take(&mut stmt.carrays) {
+        if idx.is_none_or(|i| i == b.0) {
+            call_destructor(b.2, b.3);
+        } else {
+            kept.push(b);
+        }
+    }
+    stmt.carrays = kept;
+}
+
+/// `sqlite3_carray_bind_v2`: bind the array `a_data` of `n_data` elements
+/// of type `m_flags` (`SQLITE_CARRAY_*`) to parameter `idx` for the
+/// one-argument `carray(?)`. The elements are copied when bound;
+/// `x_destroy(p_destroy)` runs when the binding is released (rebinding the
+/// parameter, `sqlite3_clear_bindings`, `sqlite3_finalize`), unless it is
+/// `SQLITE_STATIC` / `SQLITE_TRANSIENT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_carray_bind_v2(
+    stmt: *mut sqlite3_stmt,
+    idx: c_int,
+    a_data: *mut c_void,
+    n_data: c_int,
+    m_flags: c_int,
+    x_destroy: isize,
+    p_destroy: *mut c_void,
+) -> c_int {
+    if stmt.is_null() {
+        return SQLITE_ERROR;
+    }
+    if !(SQLITE_CARRAY_INT32..=SQLITE_CARRAY_BLOB).contains(&m_flags) {
+        call_destructor(x_destroy, p_destroy);
+        return SQLITE_ERROR;
+    }
+    let n = n_data.max(0) as usize;
+    let ptr = a_data as *const u8;
+    // SAFETY (each arm): the caller passes `n_data` elements of the
+    // `m_flags` type at `a_data` (NULL only with no element).
+    let arr = if n == 0 || ptr.is_null() {
+        match m_flags {
+            SQLITE_CARRAY_INT32 => crate::CArray::Int32(Vec::new()),
+            SQLITE_CARRAY_INT64 => crate::CArray::Int64(Vec::new()),
+            SQLITE_CARRAY_DOUBLE => crate::CArray::Double(Vec::new()),
+            SQLITE_CARRAY_TEXT => crate::CArray::Text(Vec::new()),
+            _ => crate::CArray::Blob(Vec::new()),
+        }
+    } else {
+        match m_flags {
+            SQLITE_CARRAY_INT32 => crate::CArray::Int32(
+                unsafe { core::slice::from_raw_parts(ptr as *const i32, n) }.to_vec(),
+            ),
+            SQLITE_CARRAY_INT64 => crate::CArray::Int64(
+                unsafe { core::slice::from_raw_parts(ptr as *const i64, n) }.to_vec(),
+            ),
+            SQLITE_CARRAY_DOUBLE => crate::CArray::Double(
+                unsafe { core::slice::from_raw_parts(ptr as *const f64, n) }.to_vec(),
+            ),
+            SQLITE_CARRAY_TEXT => crate::CArray::Text(
+                unsafe { core::slice::from_raw_parts(ptr as *const *const c_char, n) }
+                    .iter()
+                    .map(|&z| {
+                        (!z.is_null()).then(|| {
+                            String::from_utf8_lossy(unsafe { CStr::from_ptr(z) }.to_bytes())
+                                .into_owned()
+                        })
+                    })
+                    .collect(),
+            ),
+            _ => crate::CArray::Blob(
+                unsafe { core::slice::from_raw_parts(ptr as *const IoVec, n) }
+                    .iter()
+                    .map(|v| {
+                        (!v.iov_base.is_null()).then(|| {
+                            unsafe {
+                                core::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len)
+                            }
+                            .to_vec()
+                        })
+                    })
+                    .collect(),
+            ),
+        }
+    };
+    let stmt = unsafe { &mut *stmt };
+    if idx < 1 || idx as usize > stmt.param_names.len() {
+        call_destructor(x_destroy, p_destroy);
+        return SQLITE_RANGE;
+    }
+    // sqlite3_bind_pointer: the parameter's value is the (NULL) pointer.
+    let rc = bind_at(stmt, idx, Value::Null);
+    if rc != SQLITE_OK {
+        call_destructor(x_destroy, p_destroy);
+        return rc;
+    }
+    stmt.carrays.push((
+        i64::from(idx),
+        alloc::rc::Rc::new(arr),
+        x_destroy,
+        p_destroy,
+    ));
+    SQLITE_OK
+}
+
+/// `sqlite3_carray_bind`: [`sqlite3_carray_bind_v2`] with `pDestroy` the
+/// array itself.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_carray_bind(
+    stmt: *mut sqlite3_stmt,
+    idx: c_int,
+    a_data: *mut c_void,
+    n_data: c_int,
+    m_flags: c_int,
+    x_destroy: isize,
+) -> c_int {
+    unsafe { sqlite3_carray_bind_v2(stmt, idx, a_data, n_data, m_flags, x_destroy, a_data) }
 }
 
 #[unsafe(no_mangle)]

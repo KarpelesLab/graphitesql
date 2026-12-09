@@ -61,16 +61,17 @@ pub fn register(conn: &mut Connection, safe: bool) {
         }
         Ok(args[0].clone())
     });
+    if safe {
+        return;
+    }
+    // ext/misc/tryeval.c: tryeval() and expire().
+    conn.register_function_with_conn("tryeval", tryeval);
     conn.register_function("expire", |args| {
         if args.is_empty() || args.len() > 2 {
             return Err(err("wrong number of arguments to function expire()"));
         }
         Ok(args[0].clone())
     });
-    if safe {
-        return;
-    }
-    conn.register_function_with_conn("tryeval", tryeval);
     conn.register_function("readfile", |args| {
         if args.len() != 1 {
             return Err(err("wrong number of arguments to function readfile()"));
@@ -173,7 +174,7 @@ fn tryeval(conn: &Connection, args: &[Value]) -> Result<Value> {
 
 /// Split SQL text into statements, each keeping its trailing `;` (the text
 /// `sqlite3_sql()` reports for a prepared statement).
-fn split_with_semis(sql: &str) -> Vec<&str> {
+pub fn split_with_semis(sql: &str) -> Vec<&str> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
     let mut start = 0;

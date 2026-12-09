@@ -507,6 +507,12 @@ pub struct PrepareCtx {
     /// Functions area: the application-defined scalar functions of the
     /// connection (lowercased names; see `VarList::app_funcs`).
     pub app_funcs: Vec<String>,
+    /// `pParse->explain` (misc modules, appended): 1 while compiling for
+    /// `EXPLAIN`, 2 for `EXPLAIN QUERY PLAN` (unknown functions are allowed:
+    /// `SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION`).
+    pub explain: u8,
+    /// The connection's settings for the misc modules (appended).
+    pub conn_ext: Option<Rc<crate::vtab::vm_stmt::VmConnExt>>,
 }
 
 /// [`sqlite3_prepare`] with the connection state of `ctx`.
@@ -558,6 +564,8 @@ fn sqlite3_prepare_once(stmt: &Statement, schema: Rc<VmSchema>, ctx: PrepareCtx)
     if !ctx.app_funcs.is_empty() {
         p.vars.app_funcs = Some(Rc::new(ctx.app_funcs));
     }
+    p.explain = ctx.explain;
+    p.vars.conn_ext = ctx.conn_ext;
     let r = match stmt {
         Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s),
         Statement::Insert(i) => insert::sqlite3_insert(&mut p, i),

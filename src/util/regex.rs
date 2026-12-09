@@ -541,6 +541,12 @@ pub fn compile(pattern: &[u8], nocase: bool) -> Result<Regex, RegexError> {
 }
 
 impl Regex {
+    /// Whether the compiled regex matches `subject` (`re_match`); `nocase`
+    /// must be the value given to [`compile`].
+    pub fn is_match(&self, subject: &[u8], nocase: bool) -> bool {
+        self.matches(subject, nocase)
+    }
+
     /// Next input code point during matching, folded to lower case when the regex
     /// is case-insensitive (`xNextChar`).
     fn next_input_char(&self, z: &[u8], i: &mut usize, mx: usize, nocase: bool) -> u32 {

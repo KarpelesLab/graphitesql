@@ -197,6 +197,31 @@ pub trait Subqueries {
     ) -> Option<Result<Vec<Vec<Value>>>> {
         None
     }
+    /// `sqlite3_prepare_v2` for the VM's `bytecode` / `tables_used` /
+    /// `sqlite_stmt` tables: the program of the first statement of `sql`,
+    /// compiled on the connection but not run. `None` when the host cannot
+    /// compile statements.
+    fn vtab_prepare(&self, _sql: &str) -> Option<Result<crate::vm::vdbe::Vdbe>> {
+        None
+    }
+    /// Run the query `sql` on the connection for a virtual table
+    /// (`tables_used`, `completion`): its rows.
+    fn vtab_query(&self, _sql: &str) -> Option<Result<Vec<Vec<Value>>>> {
+        None
+    }
+    /// The statements of the connection (`sqlite_stmt`), oldest first.
+    fn vtab_live_stmts(&self) -> Option<Vec<crate::vtab::vm_stmt::LiveStmt>> {
+        None
+    }
+    /// The array bound to parameter `var` (`carray`).
+    fn vtab_carray(&self, _var: i64) -> Option<alloc::rc::Rc<crate::vtab::vm_carray::CArray>> {
+        None
+    }
+    /// Whether an array is bound to parameter `var`: `OP_Variable` gives
+    /// the NULL it reads the pointer mark.
+    fn vm_pointer_param(&self, _var: i32) -> bool {
+        false
+    }
     /// `db->autoCommit` for the VM's virtual tables: whether the end of the
     /// running statement commits (`xSync` / `xCommit` at `OP_Halt`).
     fn vm_autocommit(&self) -> bool {

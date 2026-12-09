@@ -112,6 +112,39 @@ What changed:
 - **Table functions**: `cannotBeFunction` (`'t' is not a function`).
 - **Session**: the pre-update hook of WITHOUT ROWID tables.
 - **EXPLAIN QUERY PLAN** of DDL statements (CTAS from its own program).
+- **PRAGMA**: every pragma of pragma.c's table compiles on the VM
+  (`src/vm/codegen/pragma.rs`). A setter's compile-time change to `db`
+  is recorded on the program (`Vdbe::pragma_effects`) and carried out by
+  the router (`exec::vm_route_ddl`); writes through `execute` run there
+  too (`Connection::execute_pragma` returns their rows, which the CLI
+  prints). `function_list` / `module_list` list the oracle shell's
+  `sqlite3BuiltinFunctions` / `db->aFunc` / `db->aModule` in its hash
+  order, less what graphitesql lacks: the FTS3/FTS4 functions and modules,
+  `fts5()`/`fts5_source_id`/`fts5_locale`/`fts5_insttoken`/`fts5_get_locale`,
+  `rtreenode`/`rtreedepth`/`rtreecheck`, `geopoly_debug`, the
+  zipfile/sqlar functions (`zipfile`, `zipfile_cds`, `sqlar_compress`,
+  `sqlar_uncompress`: they need zlib's deflate); module `zipfile`. (The
+  library has `bytecode`, `tables_used`, `sqlite_stmt` and `carray` — the
+  oracle's ENABLE_BYTECODE_VTAB / STMTVTAB / CARRAY — and the shell
+  extensions' pure functions `sha1b`, `is_base85`, `regexpi`,
+  `ieee754_to_int` / `ieee754_from_int`; the `graphitesql` shell registers
+  the rest as `open_db` does: `sha1_query`, `sha3_agg`, `stmtrand`,
+  `strdup`, `lsmode`, `strtod`, `dtostr`, `edit`, the `shell_*` helpers,
+  and the `completion` / `fsdir` modules through
+  `Connection::register_shell_modules`. `sqlite_stmt.mem` reads 0: the
+  allocator figure is the oracle's own.) `page_size = N` and `encoding = …` on a database without content
+  reshape it (`WritePager::reshape_if_pristine`; VACUUM applies a remembered
+  page size). Divergences left: `journal_mode` out of
+  WAL (declines: the pager cannot leave WAL), `temp_store_directory = <dir>`.
+- **DDL with foreign keys on**: `sqlite3FkDropTable` is ported (the
+  `DELETE` with triggers disabled and `sqlite3FkCheck`'s isIgnoreErrors
+  path); the router no longer declines DDL while `foreign_keys` is on.
+- **ANALYZE / REINDEX / VACUUM / integrity_check / table_list / optimize**
+  address every database by `iDb`; their `tblHash` walks follow the
+  connection's mirror of each hash (`HashMirror`: its iteration order
+  depends on the history of creations and drops, not just the catalog).
+- **TEMP triggers** on another database's table merge in the TEMP trigger
+  hash's iteration order whatever its size.
 
 Still falling back in these rows: `PRAGMA case_sensitive_like` (the
 re-registered `like` is a non-constant connection function, which the

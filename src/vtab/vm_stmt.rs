@@ -1,0 +1,228 @@
+//! `sqlite_stmt` (ext/misc/stmt.c, `SQLITE_ENABLE_STMTVTAB`): the eponymous
+//! virtual table listing the connection's prepared statements, and the
+//! per-connection state of the library's other miscellaneous modules
+//! (`carray` bindings, the shell modules switch).
+//!
+//! graphitesql prepares a statement when it runs it: the "prepared
+//! statements" of a connection are those running (a `query` / `execute`
+//! call in progress, nested ones included) and those the C API holds
+//! (`sqlite3_prepare` to `sqlite3_finalize`), newest first like
+//! `sqlite3_next_stmt`. `ncol` and `ro` come from compiling the text again;
+//! the counters graphitesql does not keep (`nscan`, `nsort`, `naidx`,
+//! `nstep`, `reprep`, `mem`) read 0.
+
+use super::vm_carray::CArray;
+use crate::error::Result;
+use crate::value::Value;
+use crate::vm::codegen::vtab::*;
+use crate::vm::vdbe::mem::Mem;
+use alloc::boxed::Box;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
+
+/// The connection settings the code generator reads for these modules
+/// (shared with every `Parse` of the connection).
+#[derive(Debug, Default)]
+pub struct VmConnExt {
+    /// The `sqlite3` shell's `completion` virtual table is registered on the
+    /// connection.
+    pub shell_modules: Cell<bool>,
+    /// The `sqlite3` shell's `fsdir` virtual table is registered.
+    pub shell_fsdir: Cell<bool>,
+    /// `sqlite3CarrayRegister` ran: `carray` is in `db->aModule` (and so in
+    /// `PRAGMA module_list`).
+    pub carray_registered: Cell<bool>,
+}
+
+/// A statement of the connection, for `sqlite_stmt`.
+#[derive(Debug, Clone)]
+pub struct LiveStmt {
+    /// Registration id.
+    pub id: u64,
+    /// `sqlite3_sql()`.
+    pub sql: String,
+    /// `sqlite3_stmt_busy()`.
+    pub busy: bool,
+    /// `SQLITE_STMTSTATUS_RUN`.
+    pub run: i64,
+}
+
+/// The state a [`Connection`](crate::Connection) keeps for the
+/// miscellaneous modules.
+#[derive(Debug, Default)]
+pub struct ConnMisc {
+    /// Shared with the code generator.
+    pub ext: Rc<VmConnExt>,
+    /// `pParse->explain` of the statement being compiled for an `EXPLAIN`
+    /// (1) or `EXPLAIN QUERY PLAN` (2): unknown functions are allowed
+    /// (`SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION`).
+    pub explain: Cell<u8>,
+    /// The arrays bound to parameters for `carray()`, by parameter number.
+    pub carrays: RefCell<Vec<(i64, Rc<CArray>)>>,
+    /// The statements of the connection, oldest first.
+    pub stmts: RefCell<Vec<LiveStmt>>,
+    /// The next [`LiveStmt::id`].
+    pub next_stmt_id: Cell<u64>,
+    /// A C API statement is running: the `query` / `execute` calls it makes
+    /// are not other statements.
+    pub external: Cell<u32>,
+}
+
+impl ConnMisc {
+    /// Register a statement (`sqlite3_prepare`); returns its id.
+    pub fn stmt_add(&self, sql: &str, busy: bool) -> u64 {
+        let id = self.next_stmt_id.get() + 1;
+        self.next_stmt_id.set(id);
+        self.stmts.borrow_mut().push(LiveStmt {
+            id,
+            sql: String::from(sql),
+            busy,
+            run: i64::from(busy),
+        });
+        id
+    }
+
+    /// A statement starts (`run` counts it) or stops running.
+    pub fn stmt_set_busy(&self, id: u64, busy: bool) {
+        if let Some(s) = self.stmts.borrow_mut().iter_mut().find(|s| s.id == id) {
+            if busy && !s.busy {
+                s.run += 1;
+            }
+            s.busy = busy;
+        }
+    }
+
+    /// Forget a statement (`sqlite3_finalize`).
+    pub fn stmt_remove(&self, id: u64) {
+        self.stmts.borrow_mut().retain(|s| s.id != id);
+    }
+
+    /// A `query` / `execute` call starts running `sql`: `Some(id)` unless a
+    /// C API statement is running it.
+    pub fn stmt_begin(&self, sql: &str) -> Option<u64> {
+        if self.external.get() > 0 {
+            return None;
+        }
+        Some(self.stmt_add(sql.trim_start(), true))
+    }
+
+    /// The end of [`stmt_begin`](Self::stmt_begin).
+    pub fn stmt_end(&self, id: Option<u64>) {
+        if let Some(id) = id {
+            self.stmt_remove(id);
+        }
+    }
+
+    /// The array bound to parameter `var` for `carray()`.
+    pub fn carray(&self, var: i64) -> Option<Rc<CArray>> {
+        self.carrays
+            .borrow()
+            .iter()
+            .find(|(v, _)| *v == var)
+            .map(|(_, a)| Rc::clone(a))
+    }
+}
+
+/// The `xConnect` of `sqlite_stmt`.
+pub(crate) fn stmt_connect() -> VtabConnect {
+    VtabConnect {
+        decl: String::from(
+            "CREATE TABLE x(sql,ncol,ro,busy,nscan,nsort,naidx,nstep,reprep,run,mem)",
+        ),
+        module: Box::new(StmtVtab),
+        b_all_schemas: false,
+    }
+}
+
+/// `stmt_vtab`.
+#[derive(Debug)]
+struct StmtVtab;
+
+/// `StmtRow`: the SQL and the eleven columns.
+struct StmtRow {
+    sql: String,
+    a_col: [i64; 11],
+}
+
+/// `stmt_cursor`.
+struct StmtCursor {
+    rows: Vec<StmtRow>,
+    k: usize,
+}
+
+/// `STMT_COLUMN_*`.
+const STMT_COLUMN_NCOL: usize = 1;
+const STMT_COLUMN_RO: usize = 2;
+const STMT_COLUMN_BUSY: usize = 3;
+const STMT_COLUMN_RUN: usize = 9;
+
+impl VtabModule for StmtVtab {
+    /// `stmtBestIndex`.
+    fn best_index(&self, info: &mut IndexInfo) -> Result<bool> {
+        info.estimated_cost = 500.0;
+        info.estimated_rows = 500;
+        Ok(BEST_INDEX_OK)
+    }
+
+    fn open(&self) -> Result<Box<dyn VtabCursor>> {
+        Ok(Box::new(StmtCursor {
+            rows: Vec::new(),
+            k: 0,
+        }))
+    }
+}
+
+impl VtabCursor for StmtCursor {
+    /// `stmtFilter`.
+    fn filter(
+        &mut self,
+        ctx: &mut VtabCtx<'_, '_>,
+        _idx_num: i32,
+        _idx_str: Option<&str>,
+        _argv: &mut [Mem],
+    ) -> Result<()> {
+        self.rows.clear();
+        self.k = 0;
+        let Some(host) = ctx.env.func_host else {
+            return Ok(());
+        };
+        // sqlite3_next_stmt: the newest statement first.
+        for s in host.vtab_live_stmts().unwrap_or_default().iter().rev() {
+            let mut a_col = [0i64; 11];
+            if let Some(Ok(p)) = host.vtab_prepare(&s.sql) {
+                a_col[STMT_COLUMN_NCOL] = p.a_col_name.len() as i64;
+                a_col[STMT_COLUMN_RO] = i64::from(p.read_only);
+            }
+            a_col[STMT_COLUMN_BUSY] = i64::from(s.busy);
+            a_col[STMT_COLUMN_RUN] = s.run;
+            self.rows.push(StmtRow {
+                sql: s.sql.clone(),
+                a_col,
+            });
+        }
+        Ok(())
+    }
+    fn next(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
+        self.k += 1;
+        Ok(())
+    }
+    fn eof(&self) -> bool {
+        self.k >= self.rows.len()
+    }
+    /// `stmtColumn`.
+    fn column(&mut self, _ctx: &mut VtabCtx<'_, '_>, i: i32, out: &mut Mem) -> Result<()> {
+        if let Some(r) = self.rows.get(self.k) {
+            if i == 0 {
+                out.set_value(&Value::Text(r.sql.as_str().into()));
+            } else if let Some(&x) = r.a_col.get(i as usize) {
+                out.set_int(x);
+            }
+        }
+        Ok(())
+    }
+    fn rowid(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<i64> {
+        Ok(self.k as i64 + 1)
+    }
+}

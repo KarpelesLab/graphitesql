@@ -91,14 +91,20 @@ use alloc::vec::Vec;
 use crate::error::{Error, Result};
 use crate::value::Value;
 
+pub(crate) mod vm_bytecode;
+pub mod vm_carray;
+pub(crate) mod vm_completion;
 pub(crate) mod vm_dbpage;
 pub(crate) mod vm_dbstat;
+#[cfg(feature = "std")]
+pub(crate) mod vm_fsdir;
 #[cfg(feature = "fts5")]
 pub(crate) mod vm_fts5;
 pub(crate) mod vm_geopoly;
 pub(crate) mod vm_modules;
 pub(crate) mod vm_rtree;
 pub(crate) mod vm_shadow;
+pub mod vm_stmt;
 
 /// The declared shape of a virtual table's columns, returned by
 /// [`VTabModule::connect`].

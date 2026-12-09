@@ -988,6 +988,13 @@ impl<'v> VdbeExec<'v> {
                     let m = &mut self.a_mem[op.p2 as usize];
                     m.set_value(v);
                     m.flags |= MEM_FROMBIND;
+                    // A parameter bound to an array (carray): the pointer.
+                    if matches!(v, Value::Null)
+                        && let Some(h) = env.func_host
+                        && h.vm_pointer_param(op.p1)
+                    {
+                        crate::vtab::vm_carray::mark_pointer(m, op.p1);
+                    }
                 }
                 OP_Move => {
                     for k in 0..op.p3.max(1) as usize {

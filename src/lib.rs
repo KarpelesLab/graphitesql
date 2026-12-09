@@ -122,6 +122,7 @@ pub use exec::{
     ScalarFunction, SharedCache, UpdateOp,
 };
 pub use session::{Changeset, ConflictAction, ConflictType, Rebaser, Session};
+pub use vtab::vm_carray::CArray;
 
 /// The version of the SQLite file format graphitesql targets.
 ///

@@ -587,10 +587,29 @@ pub fn declare_vtab(z_name: &str, decl: &str) -> Result<Table> {
 /// `sqlite3VtabEponymousTableInit`: the table of the eponymous virtual table
 /// `z_name` (a built-in module or a `pragma_*` function), or `None` when no
 /// such module exists.
-pub fn sqlite3_vtab_eponymous_table(z_name: &str) -> Result<Option<Rc<Table>>> {
+pub fn sqlite3_vtab_eponymous_table(
+    z_name: &str,
+    ext: Option<&crate::vtab::vm_stmt::VmConnExt>,
+) -> Result<Option<Rc<Table>>> {
+    // The `sqlite3` shell's modules exist on a connection that registered
+    // them; `carray` is registered on first use (`sqlite3CarrayRegister`).
+    let lower = z_name.to_ascii_lowercase();
+    let registered = match lower.as_str() {
+        "completion" => ext.is_some_and(|e| e.shell_modules.get()),
+        "fsdir" => ext.is_some_and(|e| e.shell_fsdir.get()),
+        _ => true,
+    };
+    if !registered {
+        return Ok(None);
+    }
     let Some(c) = crate::vtab::vm_modules::connect_eponymous(z_name) else {
         return Ok(None);
     };
+    if lower == "carray"
+        && let Some(e) = ext
+    {
+        e.carray_registered.set(true);
+    }
     let def = crate::vtab::vm_modules::find_module(z_name);
     let mut tab = declare_vtab(z_name, &c.decl)?;
     tab.tab_flags |= TF_EPONYMOUS;
@@ -697,7 +716,7 @@ pub fn sqlite3_src_list_vtab(
             ) {
                 return Ok(None);
             }
-            match sqlite3_vtab_eponymous_table(name)? {
+            match sqlite3_vtab_eponymous_table(name, p.vars.conn_ext.as_deref())? {
                 Some(tab) => tab,
                 None => return Ok(None),
             }
@@ -846,7 +865,8 @@ pub fn src_item_vtab(p: &mut Parse, t: &ast::TableRef) -> Result<Option<SrcItem>
                 Ok(super::build::Located::Missing(_)) => {}
                 _ => return Ok(None),
             }
-            let Some(tab) = sqlite3_vtab_eponymous_table(&t.name)? else {
+            let Some(tab) = sqlite3_vtab_eponymous_table(&t.name, p.vars.conn_ext.as_deref())?
+            else {
                 return Ok(None);
             };
             tab

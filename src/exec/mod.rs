@@ -41,6 +41,7 @@ mod stat4;
 mod topn;
 mod udaf_rowmajor;
 pub mod vdbe;
+mod vm_misc;
 mod vm_route;
 #[cfg(feature = "capi")]
 pub(crate) use vm_route::{VmStream, mem_to_value};
@@ -588,6 +589,10 @@ pub struct Connection {
     /// does not otherwise keep (`db->flags` bits with no effect here, the
     /// locking mode, the spill size, ...).
     vm_pragma: core::cell::RefCell<crate::vm::codegen::pragma::PragmaExtra>,
+    // Misc modules (field appended at the end):
+    /// The state of `bytecode` / `sqlite_stmt` / `carray` and the shell
+    /// modules (`crate::vtab::vm_stmt`).
+    pub(crate) misc: crate::vtab::vm_stmt::ConnMisc,
 }
 
 /// A write the VM does not compile yet, in a UTF-16 database (the legacy
@@ -893,6 +898,7 @@ impl Connection {
             next_page_size: core::cell::Cell::new(0),
             vm_schema_gen: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
             vm_pragma: Default::default(),
+            misc: Default::default(),
         })
     }
 
@@ -993,6 +999,7 @@ impl Connection {
             next_page_size: core::cell::Cell::new(0),
             vm_schema_gen: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
             vm_pragma: Default::default(),
+            misc: Default::default(),
         })
     }
 
@@ -4562,7 +4569,9 @@ impl Connection {
     pub fn query_params(&self, sql: &str, params: &Params) -> Result<QueryResult> {
         crate::util::stack::enter();
         crate::vm::census::begin();
+        let live = self.misc.stmt_begin(sql);
         let r = self.query_params_inner(sql, params);
+        self.misc.stmt_end(live);
         self.vm_census_end(sql, r.is_err());
         r.map_err(|e| self.locate_error(sql, e))
     }
@@ -4788,7 +4797,7 @@ impl Connection {
             }),
             "module_list" => Ok(QueryResult {
                 columns: alloc::vec![String::from("name")],
-                rows: crate::vm::codegen::pragma::module_list()
+                rows: crate::vm::codegen::pragma::module_list(&self.misc_modules())
                     .iter()
                     .map(|n| alloc::vec![Value::Text((*n).into())])
                     .collect(),
@@ -6967,6 +6976,7 @@ impl Connection {
         crate::util::stack::enter();
         crate::vm::census::begin();
         self.exec_depth.set(self.exec_depth.get() + 1);
+        let live = self.misc.stmt_begin(sql);
         let r = if self.shared_cache.is_some() {
             let r = (if self.exec_depth.get() == 1 {
                 self.refresh_schema().map(|_| ())
@@ -6981,6 +6991,7 @@ impl Connection {
         } else {
             self.execute_params_inner(sql, params)
         };
+        self.misc.stmt_end(live);
         let r = r.map_err(|e| self.classify_constraint(e));
         self.vm_census_end(sql, r.is_err());
         self.exec_depth.set(self.exec_depth.get() - 1);
@@ -45877,6 +45888,22 @@ impl eval::Subqueries for Connection {
             value,
         };
         Some(self.run_pragma(&p).map(|r| r.rows))
+    }
+    fn vtab_prepare(&self, sql: &str) -> Option<Result<crate::vm::vdbe::Vdbe>> {
+        Some(self.misc_vtab_prepare(sql))
+    }
+    fn vtab_query(&self, sql: &str) -> Option<Result<Vec<Vec<Value>>>> {
+        Some(self.misc_vtab_query(sql))
+    }
+    fn vtab_live_stmts(&self) -> Option<Vec<crate::vtab::vm_stmt::LiveStmt>> {
+        Some(self.misc.stmts.borrow().clone())
+    }
+    fn vtab_carray(&self, var: i64) -> Option<Rc<crate::vtab::vm_carray::CArray>> {
+        self.misc.carray(var)
+    }
+    fn vm_pointer_param(&self, var: i32) -> bool {
+        let b = self.misc.carrays.borrow();
+        !b.is_empty() && b.iter().any(|(v, _)| *v == i64::from(var))
     }
     fn last_insert_rowid(&self) -> i64 {
         self.last_insert_rowid.get()

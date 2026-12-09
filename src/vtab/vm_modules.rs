@@ -60,6 +60,13 @@ pub(crate) fn connect_eponymous(z_name: &str) -> Option<VtabConnect> {
             i_db: 0,
         })
         .ok(),
+        "bytecode" => Some(super::vm_bytecode::bytecode_connect(false)),
+        "tables_used" => Some(super::vm_bytecode::bytecode_connect(true)),
+        "sqlite_stmt" => Some(super::vm_stmt::stmt_connect()),
+        "carray" => Some(super::vm_carray::carray_connect()),
+        "completion" => Some(super::vm_completion::completion_connect()),
+        #[cfg(feature = "std")]
+        "fsdir" => Some(super::vm_fsdir::fsdir_connect()),
         "sqlite_dbpage" => super::vm_dbpage::dbpage_connect(&VtabArgs {
             z_module: z_name,
             z_tab: z_name,

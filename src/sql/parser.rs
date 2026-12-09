@@ -4306,6 +4306,9 @@ impl Parser {
     /// `left [NOT] IN ( … )`; `lh` is `left`'s height.
     #[inline(never)]
     fn parse_in(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
+        if !self.check(&Token::LParen) {
+            return self.parse_in_table(left, lh, negated);
+        }
         self.expect(&Token::LParen)?;
         let d0 = self.depth.get();
         // `IN (SELECT …)` / `IN (VALUES …)` / `IN (WITH …)` (all query bodies) vs
@@ -4359,6 +4362,65 @@ impl Parser {
             list,
             negated,
             candidate_affinity: None,
+        })
+    }
+
+    /// `left [NOT] IN [schema.]name[(args)]` (`expr in_op nm dbnm
+    /// paren_exprlist`): SQLite's `left IN (SELECT * FROM name(args))`.
+    #[inline(never)]
+    fn parse_in_table(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
+        let mut name = self.ident()?;
+        let mut schema = None;
+        if self.eat(&Token::Dot) {
+            schema = Some(name);
+            name = self.ident()?;
+        }
+        let tvf_args = if self.eat(&Token::LParen) {
+            let mut args = Vec::new();
+            if !self.check(&Token::RParen) {
+                args.push(self.expr()?);
+                while self.eat(&Token::Comma) {
+                    args.push(self.expr()?);
+                }
+            }
+            self.expect(&Token::RParen)?;
+            Some(args)
+        } else {
+            None
+        };
+        let select = Select {
+            ctes: Vec::new(),
+            compound: Vec::new(),
+            distinct: false,
+            columns: alloc::vec![ResultColumn::Wildcard],
+            from: Some(FromClause {
+                first: TableRef {
+                    name,
+                    schema,
+                    alias: None,
+                    subquery: None,
+                    index_hint: None,
+                    tvf_args,
+                },
+                joins: Vec::new(),
+            }),
+            where_clause: None,
+            group_by: Vec::new(),
+            having: None,
+            window_defs: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            values_rows: 0,
+            wildcard_spans: Vec::new(),
+            order_by_spans: Vec::new(),
+            group_by_spans: Vec::new(),
+        };
+        self.set_h(lh.max(1) + 1 + u32::from(negated))?;
+        Ok(Expr::InSelect {
+            expr: Box::new(left),
+            select: Box::new(select),
+            negated,
         })
     }
 

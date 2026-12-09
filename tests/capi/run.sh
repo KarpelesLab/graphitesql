@@ -32,3 +32,8 @@ echo "compiling + running schema_reload.c (prepared statements across another co
   -o "$LIB/schema_reload"
 LD_LIBRARY_PATH="$LIB" "$LIB/schema_reload"
 GRAPHITESQL_VM=0 LD_LIBRARY_PATH="$LIB" "$LIB/schema_reload"
+
+echo "compiling + running carray.c (sqlite3_carray_bind, carray(), sqlite_stmt)..."
+"$CC" -Wall -Wextra -Iinclude tests/capi/carray.c -L"$LIB" -lgraphitesql \
+  -o "$LIB/carray"
+LD_LIBRARY_PATH="$LIB" "$LIB/carray"
