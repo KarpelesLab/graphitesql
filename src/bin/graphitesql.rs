@@ -1452,6 +1452,9 @@ struct Shell {
     trace_pending: Option<String>,
     trace_started: Option<i64>,
     trace_stmt_done: bool,
+    /// Whether the last statement [`Shell::run_one`] ran failed at prepare
+    /// (see [`prepare_failed`]).
+    last_prepare_failed: bool,
     /// `.auth on` is installed on the active connection.
     auth_on: bool,
     /// `.connection` slots (the active one's entry is a placeholder).
@@ -1518,6 +1521,7 @@ impl Shell {
             trace_pending: None,
             trace_started: None,
             trace_stmt_done: false,
+            last_prepare_failed: false,
             auth_on: false,
             aux: Vec::new(),
             aux_active: 0,
@@ -2003,9 +2007,9 @@ impl Shell {
             search_from = off + stmt.len();
             if let Err(e) = self.run_one(conn, stmt) {
                 let rest = &sql[off..];
-                let prepare = is_prepare_error(&e, &raw_error_message(&e), rest);
+                let prepare = self.last_prepare_failed;
                 self.log_error(&e, prepare, rest, stmt);
-                return Err(classify_error(rest, &e));
+                return Err(classify_error(rest, &e, prepare));
             }
         }
         Ok(())
@@ -2016,10 +2020,11 @@ impl Shell {
         shellfuncs::statement_start();
         let r = self.run_one_inner(conn, sql);
         self.flush_puts();
-        let ran = match &r {
-            Ok(()) => true,
-            Err(e) => !is_prepare_error(e, &raw_error_message(e), sql),
+        self.last_prepare_failed = match &r {
+            Ok(()) => false,
+            Err(e) => prepare_failed(conn, e, sql),
         };
+        let ran = !self.last_prepare_failed;
         self.trace_end(ran);
         r
     }
@@ -4173,13 +4178,13 @@ impl Shell {
 /// `shell_error_context` caret block (when the offending token can be
 /// located); a step-time error is a plain `Error`. `sql` is the text from the
 /// failing statement to the end of the input group.
-fn classify_error(sql: &str, e: &graphitesql::Error) -> (String, String) {
+fn classify_error(sql: &str, e: &graphitesql::Error, prepare: bool) -> (String, String) {
     let mut msg = raw_error_message(e);
     if msg.starts_with("not authorized") {
         // `save_err_msg` appends a result code above SQLITE_ERROR.
         msg.push_str(" (23)");
     }
-    if is_prepare_error(e, &msg, sql) {
+    if prepare {
         // An error SQLite reports with no position (`sqlite3_error_offset` is
         // -1, e.g. a bad column in a join's `ON`) gets no caret.
         let unplaced = matches!(e, graphitesql::Error::ErrorAt(_, usize::MAX));
@@ -5069,6 +5074,40 @@ fn raw_error_message(e: &graphitesql::Error) -> String {
         // `Error` is non-exhaustive; fall back to Display for any future variant.
         other => format!("{other}"),
     }
+}
+
+/// Whether the failed statement `sql` failed in `sqlite3_prepare` (the shell's
+/// `Parse error`, from `save_err_msg(db, "in prepare", …)`) rather than in
+/// `sqlite3_step` (a plain `Error`: QRF reports the step's `sqlite3_errmsg`).
+///
+/// graphitesql's public API compiles and runs a statement in one call, so the
+/// phase is recovered by preparing the statement alone: `EXPLAIN <sql>`
+/// compiles the program without running it, and a compile that fails with
+/// the same error marks a prepare error. The probe only ever adds prepare
+/// errors to the message-based [`is_prepare_error`]: a few prepare-time
+/// diagnostics of SQLite are raised by graphitesql outside the compiler (an
+/// unknown function is looked up when called, a shadow-table write is
+/// refused by the connection), so a probe that compiles does not prove a
+/// step error. The probe's authorizer callbacks are discarded (`.auth`
+/// reports the real run only).
+fn prepare_failed(conn: &Connection, e: &graphitesql::Error, sql: &str) -> bool {
+    use graphitesql::Error as E;
+    let msg = raw_error_message(e);
+    match e {
+        E::Parse(_) | E::ParseAt(..) => return true,
+        E::Error(_) | E::ErrorAt(..) => {}
+        _ => return is_prepare_error(e, &msg, sql),
+    }
+    let body = sql.trim_start();
+    let is_explain = body
+        .get(..7)
+        .is_some_and(|k| k.eq_ignore_ascii_case("explain"));
+    // An EXPLAIN only compiles its statement: any failure is the prepare's.
+    if is_explain || is_prepare_error(e, &msg, sql) {
+        return true;
+    }
+    hooks::quiet_auth(|| conn.query(&format!("EXPLAIN {body}")))
+        .is_err_and(|p| raw_error_message(&p) == msg)
 }
 
 /// Whether an error occurs at *prepare* time (SQLite renders `in prepare,` and,

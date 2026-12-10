@@ -82,8 +82,16 @@ pub enum Statement {
     Attach {
         /// The file path expression (`':memory:'`/`''` → a new in-memory db).
         file: Expr,
-        /// The schema name to attach as.
+        /// The schema name to attach as (the identifier or string as
+        /// written; empty when the name is a general expression).
         name: String,
+        // Parser-parity (appended fields):
+        /// The schema-name expression when it is not a bare identifier or a
+        /// string (`AS 'a'||'b'`, `AS ?`): evaluated at run time.
+        name_expr: Option<Expr>,
+        /// The `KEY <expr>` clause, if any (evaluated, then ignored: this
+        /// build has no encryption codec).
+        key: Option<Expr>,
     },
     /// `DETACH [DATABASE] <name>`: close an attached database.
     Detach(String),
@@ -95,6 +103,11 @@ pub enum Statement {
         /// The statement being explained.
         stmt: Box<Statement>,
     },
+    // Parser-parity (appended variant):
+    /// `DETACH [DATABASE] <expr>` whose schema name is a general expression
+    /// (`DETACH ?`, `DETACH 'a'||'b'`), evaluated at run time. A bare
+    /// identifier or string is [`Statement::Detach`].
+    DetachExpr(Expr),
 }
 
 /// The transaction type of a `BEGIN` (`TK_DEFERRED` / `TK_IMMEDIATE` /
@@ -223,7 +236,7 @@ pub enum CompoundOp {
 }
 
 /// A `SELECT` query.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Select {
     /// `WITH` common table expressions, in declaration order.
     pub ctes: Vec<Cte>,
@@ -273,6 +286,16 @@ pub struct Select {
     /// The span of the first token of each [`group_by`](Self::group_by)
     /// term, in order. Empty for a synthetically constructed select.
     pub group_by_spans: Vec<Span>,
+    // Parser-parity (appended fields):
+    /// `SF_NestedFrom`: this select is the `SELECT * FROM <join>` that
+    /// parse.y builds for a parenthesized join used as one FROM term
+    /// (`FROM t, (a JOIN b) AS s`). Its `*` expands to the inner tables'
+    /// columns under their own names.
+    pub nested_from: bool,
+    /// The `LIMIT` was written `LIMIT <offset>, <limit>` (the comma form):
+    /// [`offset`](Self::offset) precedes [`limit`](Self::limit) in the
+    /// source, which fixes the order named parameters are numbered in.
+    pub limit_comma: bool,
 }
 
 /// A single result column in a `SELECT`.
@@ -410,6 +433,10 @@ pub struct Insert {
     pub upsert: Vec<Upsert>,
     /// `RETURNING` projection, empty when absent.
     pub returning: Vec<ResultColumn>,
+    // Parser-parity (appended field):
+    /// `INSERT INTO t AS alias`: the alias the upsert's `DO UPDATE` clause
+    /// names the target row by (parse.y `xfullname ::= nm AS nm`).
+    pub alias: Option<String>,
 }
 
 /// An `ON CONFLICT [(target)] DO …` upsert clause.
@@ -425,6 +452,11 @@ pub struct Upsert {
     /// The source span of each [`target`](Self::target) name (where
     /// `no such column` puts its caret).
     pub target_spans: Vec<Span>,
+    // Parser-parity (appended field):
+    /// Every conflict-target term as written (`sortlist`: columns or
+    /// expressions, `COLLATE` included). [`target`](Self::target) holds the
+    /// names when every term is a bare column.
+    pub target_exprs: Vec<Expr>,
 }
 
 /// The action of an `ON CONFLICT … DO …` clause.
@@ -556,7 +588,7 @@ pub struct Delete {
 }
 
 /// A `CREATE TABLE` statement.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct CreateTable {
     /// `IF NOT EXISTS`?
     pub if_not_exists: bool,
@@ -584,6 +616,14 @@ pub struct CreateTable {
     /// `CREATE TABLE … AS SELECT …` — the table's columns and rows come from the
     /// query. When present, `columns`/`constraints` are empty until materialized.
     pub as_select: Option<Box<Select>>,
+    // Parser-parity (appended field):
+    /// A parse error past the table name, as `(message, byte offset)`.
+    /// SQLite's `sqlite3StartTable` runs from the reduction at `(` / `AS`,
+    /// so its errors (unknown database, the table already exists, …)
+    /// outrank anything wrong in the rest of the statement; the executor
+    /// raises this once those checks pass. The column list is then
+    /// incomplete.
+    pub deferred_error: Option<(String, Option<usize>)>,
 }
 
 /// A column definition in `CREATE TABLE`.
@@ -803,6 +843,12 @@ pub struct CreateTrigger {
     /// non-TEMP triggers). Whether the trigger is TEMP may depend on where its
     /// table lives, so the executor picks between the two.
     pub body_error_temp: Option<String>,
+    // Parser-parity (appended field):
+    /// A parse error in the body, as `(message, byte offset)`: SQLite's
+    /// `sqlite3BeginTrigger` runs from the reduction at `BEGIN`, so its
+    /// errors outrank it; the executor raises this once they pass. The
+    /// body then holds only the steps before the error.
+    pub deferred_error: Option<(String, Option<usize>)>,
 }
 
 /// What kind of object a `DROP` targets.
@@ -864,6 +910,31 @@ pub enum AlterAction {
     AddColumn(ColumnDef, Option<String>),
     /// `DROP [COLUMN] name`.
     DropColumn(String),
+    // Parser-parity (appended variants, SQLite 3.55's constraint edits):
+    /// `DROP CONSTRAINT name` (the name as written, unquoted).
+    DropConstraint(String),
+    /// `ALTER [COLUMN] col DROP NOT NULL`.
+    DropNotNull(String),
+    /// `ALTER [COLUMN] col SET NOT NULL [ON CONFLICT …]`.
+    SetNotNull {
+        /// The column.
+        column: String,
+        /// The constraint text from `NOT` to the end of the statement, as
+        /// written (appended to the column's definition).
+        constraint_text: String,
+    },
+    /// `ADD [CONSTRAINT name] CHECK (expr) [ON CONFLICT …]`.
+    AddCheck {
+        /// The constraint name, if given.
+        name: Option<String>,
+        /// The CHECK expression.
+        expr: Expr,
+        /// The expression's text between the parentheses.
+        expr_text: String,
+        /// The constraint text from `CONSTRAINT` / `CHECK` to the end of the
+        /// statement, as written (appended to the table's definition).
+        constraint_text: String,
+    },
 }
 
 /// A `PRAGMA` statement.

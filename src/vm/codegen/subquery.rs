@@ -178,7 +178,11 @@ pub fn src_item_subquery(p: &mut Parse, sub: &ast::Select, t: &ast::TableRef) ->
         // `(SELECT …) INDEXED BY x` is a syntax error.
         return Err(super::internal_error("index hint on a subquery"));
     }
-    let sel = sqlite3_select_parse(p, sub)?;
+    let mut sel = sqlite3_select_parse(p, sub)?;
+    if sub.nested_from {
+        // parse.y's `LP seltablist RP` term: `SELECT * FROM <join>`.
+        sel.sel_flags |= super::tree::SF_NestedFrom;
+    }
     Ok(SrcItem {
         z_alias: t.alias.clone(),
         p_select: Some(Box::new(sel)),
@@ -447,7 +451,11 @@ pub fn sqlite3_columns_from_expr_list(list: &ExprList) -> Vec<Column> {
         };
         // Make the name unique.
         let mut cnt: u32 = 0;
-        while out.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+        let mut col_flags = 0;
+        while let Some(k) = out.iter().position(|c| c.name.eq_ignore_ascii_case(&name)) {
+            if list.a[k].b_using_term {
+                col_flags |= crate::vm::schema::COLFLAG_NOEXPAND;
+            }
             let b = name.as_bytes();
             let mut n_name = b.len();
             if n_name > 0 {
@@ -462,7 +470,12 @@ pub fn sqlite3_columns_from_expr_list(list: &ExprList) -> Vec<Column> {
             cnt += 1;
             name = format!("{}:{}", &name[..n_name], cnt);
         }
-        out.push(column_named(name));
+        if x.b_no_expand {
+            col_flags |= crate::vm::schema::COLFLAG_NOEXPAND;
+        }
+        let mut col = column_named(name);
+        col.col_flags |= col_flags;
+        out.push(col);
     }
     out
 }

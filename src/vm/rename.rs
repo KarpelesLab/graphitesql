@@ -57,16 +57,25 @@ pub const RENAME_QUOTEFIX: &str = "sqlite_rename_quotefix";
 
 /// `sqlite_fail(MSG,CODE)`.
 pub const FAIL: &str = "sqlite_fail";
+/// `sqlite_drop_constraint(SQL, NAME|ICOL)`.
+pub const DROP_CONSTRAINT: &str = "sqlite_drop_constraint";
+/// `sqlite_add_constraint(SQL, TEXT, ICOL)`.
+pub const ADD_CONSTRAINT: &str = "sqlite_add_constraint";
+/// `sqlite_find_constraint(SQL, NAME)`.
+pub const FIND_CONSTRAINT: &str = "sqlite_find_constraint";
 
 /// The `(name, nArg)` of every function of this module
 /// (`sqlite3AlterFunctions`).
-pub const FUNCS: [(&str, i16); 6] = [
+pub const FUNCS: [(&str, i16); 9] = [
     (RENAME_COLUMN, 9),
     (RENAME_TABLE, 7),
     (RENAME_TEST, 7),
     (DROP_COLUMN, 3),
     (RENAME_QUOTEFIX, 2),
+    (DROP_CONSTRAINT, 2),
     (FAIL, 2),
+    (ADD_CONSTRAINT, 3),
+    (FIND_CONSTRAINT, 2),
 ];
 
 /// Whether `name` is one of the functions of this module.
@@ -138,8 +147,12 @@ impl RenameDbs {
 /// `sqlite3_result_error`).
 pub fn call(name: &str, args: &[Value], dbs: &RenameDbs, flags: RenameFlags) -> Result<Value> {
     let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
-    if name == FAIL {
-        return Err(fail_constraint_func(&arg(0), &arg(1)));
+    match name {
+        FAIL => return Err(fail_constraint_func(&arg(0), &arg(1))),
+        DROP_CONSTRAINT => return constraint::drop_constraint_func(&arg(0), &arg(1)),
+        ADD_CONSTRAINT => return constraint::add_constraint_func(&arg(0), &arg(1), &arg(2)),
+        FIND_CONSTRAINT => return constraint::find_constraint_func(&arg(0), &arg(1)),
+        _ => {}
     }
     let cat = dbs.catalog();
     match name {
@@ -1237,6 +1250,17 @@ impl<'a> R<'a> {
                 if let Some(w) = over {
                     self.window(w, sc)?;
                 }
+                Ok(())
+            }
+            // `x IN ()` folds to a constant at parse time: `x` is gone
+            // (unless it holds a function call).
+            Expr::InList { expr, list, .. }
+                if list.is_empty() && {
+                    let mut f = false;
+                    ast::walk_shallow(expr, &mut |n| f |= matches!(n, Expr::Function { .. }));
+                    !f
+                } =>
+            {
                 Ok(())
             }
             _ => {
@@ -2474,12 +2498,24 @@ impl<'a> R<'a> {
                         }
                         ast::InsertSource::DefaultValues => {}
                     }
-                    let items = [self.step_target(&ins.table, ins.schema.as_deref(), None)?];
+                    // `INSERT INTO t AS alias`: the upsert names the row by
+                    // the alias.
+                    let items = [self.step_target(
+                        &ins.table,
+                        ins.schema.as_deref(),
+                        ins.alias.as_deref(),
+                    )?];
                     for u in &ins.upsert {
                         let mut sc = Scope::new(&items, None);
                         sc.upsert = Some(&items[0]);
                         for n in &u.target {
                             self.column_ref(None, &sc, None, None, n)?;
+                        }
+                        if u.target.is_empty() {
+                            // An expression conflict target.
+                            for e in &u.target_exprs {
+                                self.expr(e, &sc)?;
+                            }
                         }
                         if let UpsertAction::Update {
                             assignments,
@@ -3198,4 +3234,355 @@ fn drop_column_func(_cat: &Catalog, _flags: RenameFlags, arg: Arg) -> Result<Val
     Ok(Value::Text(
         format!("{}{}", &z_sql[..cut], &z_sql[end..]).into(),
     ))
+}
+
+/// The constraint-editing functions of SQLite 3.55's `ALTER TABLE … DROP
+/// CONSTRAINT` / `ADD CONSTRAINT` / `ALTER … SET|DROP NOT NULL`
+/// (alter.c `dropConstraintFunc`, `addConstraintFunc`,
+/// `findConstraintFunc`): token scans of the `CREATE TABLE` text.
+mod constraint {
+    use super::{corrupt, int, text};
+    use crate::error::{Error, Result};
+    use crate::sql::token::{Spanned, Token, tokenize};
+    use crate::value::Value;
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    /// The token class of one `getConstraintToken` step.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum T {
+        /// A keyword or other word (lowercase text compared by the caller).
+        Kw(&'static str),
+        /// A parenthesized group (`TK_LP` through the matching `)`).
+        Lp,
+        Rp,
+        Comma,
+        /// Any other token.
+        Other,
+        /// End of text (`TK_ILLEGAL`).
+        End,
+    }
+
+    const KWS: &[&str] = &[
+        "constraint",
+        "primary",
+        "unique",
+        "check",
+        "collate",
+        "references",
+        "default",
+        "foreign",
+        "as",
+        "generated",
+        "not",
+        "null",
+        "deferrable",
+        "set",
+    ];
+
+    /// The SQL text and its tokens (whitespace and comments dropped).
+    struct Scan<'a> {
+        z: &'a str,
+        t: Vec<Spanned>,
+    }
+
+    impl Scan<'_> {
+        fn class(&self, i: usize) -> T {
+            match self.t.get(i).map(|s| &s.token) {
+                None => T::End,
+                Some(Token::LParen) => T::Lp,
+                Some(Token::RParen) => T::Rp,
+                Some(Token::Comma) => T::Comma,
+                Some(Token::Word(w)) => {
+                    let lw = w.to_ascii_lowercase();
+                    KWS.iter()
+                        .find(|k| **k == lw)
+                        .map_or(T::Other, |k| T::Kw(k))
+                }
+                Some(_) => T::Other,
+            }
+        }
+
+        /// `getConstraintToken`: the next token from index `i` (a `(`
+        /// takes its whole group) and the index past it.
+        fn gct(&self, i: usize) -> (T, usize) {
+            let t = self.class(i);
+            if t == T::End {
+                return (T::End, i);
+            }
+            if t != T::Lp {
+                return (t, i + 1);
+            }
+            let mut depth = 1;
+            let mut k = i + 1;
+            while depth > 0 {
+                match self.class(k) {
+                    T::Lp => depth += 1,
+                    T::Rp => depth -= 1,
+                    T::End => return (T::End, k),
+                    _ => {}
+                }
+                k += 1;
+            }
+            (T::Lp, k)
+        }
+
+        /// The byte just past the token before index `i` (`iOff` before
+        /// the whitespace that precedes token `i`).
+        fn end_before(&self, i: usize) -> usize {
+            match i.checked_sub(1).and_then(|k| self.t.get(k)) {
+                Some(s) => s.end,
+                None => 0,
+            }
+        }
+
+        /// The byte where token `i` starts (the end of the text past the
+        /// last one).
+        fn start_of(&self, i: usize) -> usize {
+            self.t.get(i).map_or(self.z.len(), |s| s.start)
+        }
+
+        /// `getConstraint`: the index of the end of the constraint whose
+        /// first token (class `e_tok`) precedes `i`.
+        fn get_constraint(&self, mut i: usize, mut e_tok: T) -> usize {
+            if e_tok == T::Kw("foreign") {
+                i = self.get_constraint(i, T::Other);
+                let (t, n) = self.gct(i);
+                e_tok = t;
+                i = n;
+            }
+            if e_tok == T::Kw("references") {
+                i = self.gct(i).1;
+                if self.class(i) == T::Lp {
+                    i = self.gct(i).1;
+                }
+            }
+            let mut prev = T::Other;
+            loop {
+                let (t, n) = self.gct(i);
+                let stop = matches!(
+                    t,
+                    T::Kw("constraint")
+                        | T::Kw("primary")
+                        | T::Kw("unique")
+                        | T::Kw("check")
+                        | T::Kw("collate")
+                        | T::Kw("references")
+                        | T::Kw("foreign")
+                        | T::Kw("as")
+                        | T::Kw("generated")
+                        | T::Rp
+                        | T::Comma
+                        | T::End
+                ) || (t == T::Kw("default") && prev != T::Kw("set"))
+                    || (e_tok == T::Kw("not") && t == T::Kw("deferrable"));
+                if stop {
+                    break;
+                }
+                if t == T::Kw("not")
+                    && (e_tok != T::Kw("references") || self.gct(n).0 != T::Kw("deferrable"))
+                {
+                    break;
+                }
+                i = n;
+                prev = t;
+            }
+            i
+        }
+
+        /// The token at `i`, dequoted (`sqlite3Dequote`).
+        fn name(&self, i: usize) -> String {
+            let Some(s) = self.t.get(i) else {
+                return String::new();
+            };
+            dequote(&self.z[s.start..s.end])
+        }
+    }
+
+    /// `sqlite3Dequote`.
+    fn dequote(z: &str) -> String {
+        let b = z.as_bytes();
+        let Some(&q) = b.first() else {
+            return String::new();
+        };
+        let close = match q {
+            b'\'' | b'"' | b'`' => q,
+            b'[' => b']',
+            _ => return String::from(z),
+        };
+        let mut out = Vec::new();
+        let mut i = 1;
+        while i < b.len() {
+            if b[i] == close {
+                if close != b']' && b.get(i + 1) == Some(&close) {
+                    out.push(close);
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// The tokens of `z`, and the index past its first `(`
+    /// (`skipCreateTable`).
+    fn scan(z: &str) -> Result<(Scan<'_>, usize)> {
+        let t = tokenize(z).map_err(|_| corrupt())?;
+        let i = t
+            .iter()
+            .position(|s| s.token == Token::LParen)
+            .ok_or_else(corrupt)?;
+        Ok((Scan { z, t }, i + 1))
+    }
+
+    /// `dropConstraintFunc`.
+    pub(super) fn drop_constraint_func(sql: &Value, which: &Value) -> Result<Value> {
+        let Some(z) = text(sql) else {
+            return Ok(Value::Null);
+        };
+        let (sc, mut i) = scan(&z)?;
+        let (z_cons, i_not_null) = match which {
+            Value::Integer(_) => (None, int(which)),
+            v => (text(v), -1),
+        };
+        let mut found: Option<(usize, usize)> = None;
+        let mut ii: i64 = 0;
+        'cols: loop {
+            loop {
+                let i_start = i;
+                let (t, n) = sc.gct(i);
+                i = n;
+                if t == T::Kw("constraint") && (z_cons.is_some() || i_not_null == ii) {
+                    let cmp = z_cons
+                        .as_deref()
+                        .is_some_and(|c| sc.name(i).eq_ignore_ascii_case(c));
+                    i = sc.gct(i).1;
+                    let (t2, n2) = sc.gct(i);
+                    let tt = if matches!(
+                        t2,
+                        T::Kw("constraint")
+                            | T::Kw("default")
+                            | T::Kw("collate")
+                            | T::Comma
+                            | T::Rp
+                            | T::Kw("generated")
+                            | T::Kw("as")
+                    ) {
+                        T::Kw("check")
+                    } else {
+                        i = sc.get_constraint(n2, t2);
+                        t2
+                    };
+                    if cmp || (i_not_null >= 0 && tt == T::Kw("not")) {
+                        if !matches!(
+                            tt,
+                            T::Kw("not") | T::Kw("check") | T::Kw("references") | T::Kw("foreign")
+                        ) {
+                            return Err(Error::Error(format!(
+                                "constraint may not be dropped: {}",
+                                z_cons.as_deref().unwrap_or_default()
+                            )));
+                        }
+                        found = Some((i_start, i));
+                        break 'cols;
+                    }
+                } else if t == T::Kw("not") && i_not_null == ii {
+                    if sc.gct(i).0 == T::Kw("null") {
+                        let end = sc.get_constraint(i, T::Kw("not"));
+                        found = Some((i_start, end));
+                        break 'cols;
+                    }
+                } else if t == T::Rp || t == T::End {
+                    break 'cols;
+                } else if t == T::Comma {
+                    break;
+                }
+            }
+            ii += 1;
+        }
+        let Some((i_start, i_end)) = found else {
+            return match z_cons {
+                Some(c) => Err(Error::Error(format!("no such constraint: {c}"))),
+                // DROP NOT NULL of a nullable column: unchanged.
+                None => Ok(Value::Text(z.clone().into())),
+            };
+        };
+        let mut b_start = sc.end_before(i_start);
+        let b_end = sc.start_of(i_end);
+        let mut space = " ";
+        if matches!(sc.class(i_end), T::Rp | T::Comma) {
+            space = "";
+            if b_start > 0 && z.as_bytes()[b_start - 1] == b',' {
+                b_start -= 1;
+            }
+        }
+        Ok(Value::Text(
+            format!("{}{space}{}", &z[..b_start], &z[b_end..]).into(),
+        ))
+    }
+
+    /// `addConstraintFunc`.
+    pub(super) fn add_constraint_func(sql: &Value, cons: &Value, col: &Value) -> Result<Value> {
+        let (Some(z), Some(z_cons)) = (text(sql), text(cons)) else {
+            return Ok(Value::Null);
+        };
+        let i_col = int(col);
+        let (sc, mut i) = scan(&z)?;
+        let mut t = T::Other;
+        let mut ii: i64 = 0;
+        while ii <= i_col || (i_col < 0 && t != T::Rp) {
+            let n = sc.gct(i).1;
+            i = n;
+            loop {
+                let (t1, n1) = sc.gct(i);
+                t = t1;
+                if t == T::Comma || t == T::Rp {
+                    break;
+                }
+                if t == T::End {
+                    return Err(corrupt());
+                }
+                i = n1;
+            }
+            ii += 1;
+        }
+        let off = sc.start_of(i);
+        let comma = if i_col < 0 { "," } else { "" };
+        Ok(Value::Text(
+            format!("{}{comma} {z_cons}{}", &z[..off], &z[off..]).into(),
+        ))
+    }
+
+    /// `findConstraintFunc`.
+    pub(super) fn find_constraint_func(sql: &Value, name: &Value) -> Result<Value> {
+        let (Some(z), Some(z_cons)) = (text(sql), text(name)) else {
+            return Ok(Value::Null);
+        };
+        let Ok(t) = tokenize(&z) else {
+            return Ok(Value::Integer(0));
+        };
+        let sc = Scan { z: &z, t };
+        let mut i =
+            sc.t.iter()
+                .position(|s| s.token == Token::LParen)
+                .map_or(sc.t.len(), |k| k + 1);
+        loop {
+            let (t, n) = sc.gct(i);
+            i = n;
+            match t {
+                T::Kw("constraint") => {
+                    if sc.name(i).eq_ignore_ascii_case(&z_cons) {
+                        return Ok(Value::Integer(1));
+                    }
+                }
+                T::End => break,
+                _ => {}
+            }
+        }
+        Ok(Value::Integer(0))
+    }
 }

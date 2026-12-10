@@ -180,6 +180,17 @@ fn log_code(e: &graphitesql::Error) -> i32 {
     }
 }
 
+/// Run `f` (a compile-only probe of a failed statement) without keeping the
+/// `authorizer:` lines or safe-mode violation its authorizer calls record.
+pub(crate) fn quiet_auth<R>(f: impl FnOnce() -> R) -> R {
+    let n = AUTH_OUT.with(|o| o.borrow().len());
+    let violation = ext::SAFE_VIOLATION.with(|v| v.borrow().clone());
+    let r = f();
+    AUTH_OUT.with(|o| o.borrow_mut().truncate(n));
+    ext::SAFE_VIOLATION.with(|v| *v.borrow_mut() = violation);
+    r
+}
+
 impl Shell {
     /// Copy pending `authorizer:` lines to the output.
     pub(crate) fn drain_auth(&mut self) {

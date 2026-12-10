@@ -1199,10 +1199,12 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
 
     // (triggers area: a trigger sub-parse codes several statements)
     let n_tab0 = p.n_tab;
+    // `xfullname ::= nm AS nm`: the alias the upsert names the row by.
+    let alias = s.alias.as_deref();
     let src =
-        match super::vtab::sqlite3_src_list_vtab(p, &s.table, s.schema.as_deref(), None, None)? {
+        match super::vtab::sqlite3_src_list_vtab(p, &s.table, s.schema.as_deref(), alias, None)? {
             Some(src) => src,
-            None => sqlite3_src_list_single_dml(p, &s.table, s.schema.as_deref(), None, None)?,
+            None => sqlite3_src_list_single_dml(p, &s.table, s.schema.as_deref(), alias, None)?,
         };
     // sqlite3SrcListLookup allocates no cursor for INSERT; undo it.
     p.n_tab = n_tab0;

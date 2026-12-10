@@ -293,55 +293,17 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
                 it.p_expr.w_i_ofst = i_err_ofst;
             }
         };
-        if sel.sel_flags & SF_NestedFrom != 0 {
-            from::select_expand_nested_from_star(p, &sel.p_src, &mut sel.p_e_list)?;
-            set_ofst(&mut sel.p_e_list);
-            continue;
-        }
-        if sel.p_src.a.len() > 1 {
-            let q = item.p_expr.u_token.as_deref();
-            from::select_expand_join_star(p, &sel.p_src, q, &mut sel.p_e_list)
-                .map_err(no_such_table_is_final)?;
-            set_ofst(&mut sel.p_e_list);
-            continue;
-        }
-        if let Some(q) = &item.p_expr.u_token {
-            let ok = sel.p_src.a.first().is_some_and(|it| {
-                let tab = it.p_tab.as_ref().expect("resolved table");
-                let name = it.z_alias.as_deref().unwrap_or(&tab.name);
-                name.eq_ignore_ascii_case(q)
-            });
-            if !ok {
-                let msg = format!("no such table: {q}");
-                return Err(no_such_table_is_final(Error::Error(msg)));
-            }
-        }
-        let Some(it) = sel.p_src.a.first() else {
-            return Err(Error::Error("no tables specified".to_string()));
-        };
-        let tab = it.p_tab.clone().expect("resolved table");
-        // longNames: `PRAGMA full_column_names=ON` + `short_column_names=OFF`.
-        let z_tab_name =
-            long_names(p).then(|| it.z_alias.clone().unwrap_or_else(|| tab.name.clone()));
-        for col in &tab.a_col {
-            // IsHiddenColumn (virtual-table area).
-            if col.col_flags & crate::vm::schema::COLFLAG_HIDDEN != 0 {
-                continue;
-            }
-            let mut e = Expr::leaf(TK_ID);
-            e.u_token = Some(col.name.clone());
-            e.w_i_ofst = i_err_ofst;
-            let z_e_name = match &z_tab_name {
-                Some(t) => format!("{t}.{}", col.name),
-                None => col.name.clone(),
-            };
-            sel.p_e_list.a.push(ExprListItem {
-                p_expr: e,
-                z_e_name: Some(z_e_name),
-                e_e_name: ENAME_NAME,
-                ..ExprListItem::default()
-            });
-        }
+        let q = item.p_expr.u_token.as_deref();
+        from::select_expand_star(
+            p,
+            sel.sel_flags,
+            &sel.p_src,
+            q,
+            i_err_ofst,
+            &mut sel.p_e_list,
+        )
+        .map_err(no_such_table_is_final)?;
+        set_ofst(&mut sel.p_e_list);
     }
     super::subquery::select_set_complex_result(sel);
     Ok(())
@@ -584,12 +546,10 @@ fn term_offset(e: &mut Expr, span: Option<&ast::Span>, vars: &VarList) {
         return;
     }
     let mut x = e;
-    let mut ofst = start;
+    // The parser recorded the literal's own offset, past any sign (a
+    // sign has no offset: the literal after it does).
+    let ofst = start;
     while matches!(x.op, TK_COLLATE | TK_UMINUS | TK_UPLUS) && x.p_left.is_some() {
-        if x.op != TK_COLLATE {
-            // The sign has no offset: the literal after it does.
-            ofst += 1;
-        }
         x = x.p_left.as_deref_mut().expect("operand");
     }
     if x.op == TK_INTEGER && x.w_i_ofst <= 0 {
@@ -898,29 +858,6 @@ fn order_term_from_ast(p: &mut Parse, t: &ast::OrderTerm) -> Result<ExprListItem
         b_nulls,
         ..ExprListItem::default()
     })
-}
-
-/// Whether `e` contains a parameter (used to keep `LIMIT ?, ?` numbering
-/// honest: graphite's AST does not record which of LIMIT/OFFSET came first).
-fn ast_has_param(e: &ast::Expr) -> bool {
-    format!("{e:?}").contains("Parameter")
-}
-
-/// Whether `e` names a `:name` parameter not numbered yet in `vars`. The
-/// parser numbers anonymous `?` by source position, but a named parameter
-/// takes its number on first conversion: with both LIMIT and OFFSET holding
-/// parameters, `LIMIT x, y` (OFFSET first in the source) and
-/// `LIMIT y OFFSET x` would number a new name differently.
-fn ast_has_new_named_param(e: &ast::Expr, vars: &VarList) -> bool {
-    let mut found = false;
-    ast::walk_shallow(e, &mut |n| {
-        if let ast::Expr::Parameter(crate::sql::token::Param::Named(z)) = n
-            && !vars.names.iter().any(|x| x.as_deref() == Some(z.as_str()))
-        {
-            found = true;
-        }
-    });
-    found || (format!("{e:?}").contains("Named(") && format!("{e:?}").contains("Select"))
 }
 
 /// Split a compound chain into its arms, leftmost first (the `pPrior`
@@ -1467,18 +1404,21 @@ fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
         }
         order_by = Some(list);
     }
-    if let (Some(l), Some(o)) = (&s.limit, &s.offset)
-        && ((ast_has_new_named_param(l, &p.vars) && ast_has_param(o))
-            || (ast_has_new_named_param(o, &p.vars) && ast_has_param(l)))
-    {
-        return Err(Error::Unsupported("vm: LIMIT/OFFSET parameters"));
-    }
+    // The LIMIT and OFFSET convert in source order, so a named parameter
+    // takes its number where the parser met it: `LIMIT x OFFSET y`, but
+    // `LIMIT y, x` (the comma form, OFFSET first).
     let p_limit = match &s.limit {
         Some(l) => {
-            let left = expr_from_ast(l, &mut p.vars)?;
-            let right = match &s.offset {
-                Some(o) => Some(expr_from_ast(o, &mut p.vars)?),
-                None => None,
+            let (left, right) = match &s.offset {
+                Some(o) if s.limit_comma => {
+                    let right = expr_from_ast(o, &mut p.vars)?;
+                    (expr_from_ast(l, &mut p.vars)?, Some(right))
+                }
+                Some(o) => {
+                    let left = expr_from_ast(l, &mut p.vars)?;
+                    (left, Some(expr_from_ast(o, &mut p.vars)?))
+                }
+                None => (expr_from_ast(l, &mut p.vars)?, None),
             };
             Some((left, right))
         }

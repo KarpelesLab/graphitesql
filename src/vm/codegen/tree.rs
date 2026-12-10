@@ -329,6 +329,12 @@ pub struct ExprListItem {
     /// `fg.bUsed`: a result column of an SF_NestedFrom subquery that is
     /// referenced.
     pub b_used: bool,
+    /// `fg.bUsingTerm`: a `..NAME` term for a USING column of an
+    /// SF_NestedFrom subquery.
+    pub b_using_term: bool,
+    /// `fg.bNoExpand`: an auxiliary term of an SF_NestedFrom subquery that
+    /// an outer `*` does not expand.
+    pub b_no_expand: bool,
 }
 
 /// A list of expressions (`struct ExprList`).

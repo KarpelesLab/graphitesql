@@ -87,8 +87,16 @@ fn code_attach(
     Ok(())
 }
 
-/// `ATTACH [DATABASE] file AS name` (`sqlite3Attach`).
-pub fn sqlite3_attach(p: &mut Parse, file: &ast::Expr, name: &str) -> Result<()> {
+/// `ATTACH [DATABASE] file AS name [KEY key]` (`sqlite3Attach`). The
+/// schema name is `name_expr` when the parser kept one (a general
+/// expression), else the identifier / string `name`.
+pub fn sqlite3_attach(
+    p: &mut Parse,
+    file: &ast::Expr,
+    name: &str,
+    name_expr: Option<&ast::Expr>,
+    key: Option<&ast::Expr>,
+) -> Result<()> {
     // The authorizer's argument: the file name, when it is a string
     // (`pAuthArg->op==TK_STRING`, after resolveAttachExpr).
     let z_auth = match file {
@@ -102,11 +110,18 @@ pub fn sqlite3_attach(p: &mut Parse, file: &ast::Expr, name: &str) -> Result<()>
         _ => None,
     };
     let file = attach_arg(p, file)?;
-    let name = attach_arg(p, &Expr::Literal(Literal::Str(String::from(name))))?;
+    let name = match name_expr {
+        Some(e) => attach_arg(p, e)?,
+        None => attach_arg(p, &Expr::Literal(Literal::Str(String::from(name))))?,
+    };
+    let key = match key {
+        Some(e) => Some(attach_arg(p, e)?),
+        None => None,
+    };
     if !auth_attach(p, super::auth::action::ATTACH, z_auth.as_deref())? {
         return Ok(());
     }
-    code_attach(p, ATTACH_FUNC, 3, [Some(file), Some(name), None], 1)
+    code_attach(p, ATTACH_FUNC, 3, [Some(file), Some(name), key], 1)
 }
 
 /// The authorizer check of `codeAttach` (`SQLITE_IGNORE`: nothing is
@@ -121,6 +136,17 @@ pub fn sqlite3_detach(p: &mut Parse, name: &str) -> Result<()> {
         return Ok(());
     }
     let name = attach_arg(p, &Expr::Literal(Literal::Str(String::from(name))))?;
+    code_attach(p, DETACH_FUNC, 1, [None, None, Some(name)], 0)
+}
+
+/// `DETACH [DATABASE] expr` with a general schema-name expression
+/// (`sqlite3Detach`; the authorizer gets no argument, as the expression is
+/// not a `TK_STRING`).
+pub fn sqlite3_detach_expr(p: &mut Parse, e: &ast::Expr) -> Result<()> {
+    let name = attach_arg(p, e)?;
+    if !auth_attach(p, super::auth::action::DETACH, None)? {
+        return Ok(());
+    }
     code_attach(p, DETACH_FUNC, 1, [None, None, Some(name)], 0)
 }
 
@@ -216,6 +242,9 @@ impl<'a> DbFixer<'a> {
             if let Some(m) = exprs.into_iter().find_map(|e| self.fix_expr(e)) {
                 return Some(m);
             }
+            if let Some(m) = arm.window_defs.iter().find_map(|(_, w)| self.fix_window(w)) {
+                return Some(m);
+            }
             if let Some(f) = &arm.from {
                 let items = core::iter::once(&f.first).chain(f.joins.iter().map(|j| &j.table));
                 for t in items {
@@ -246,10 +275,40 @@ impl<'a> DbFixer<'a> {
                 Expr::Parameter(_) => Some(format!("{} cannot use variables", self.z_type)),
                 Expr::Subquery(s) | Expr::Exists { select: s, .. } => self.fix_select(s),
                 Expr::InSelect { select, .. } => self.fix_select(select),
+                // The parts of a call that are not its arguments: the
+                // FILTER, the aggregate ORDER BY and the window.
+                Expr::Function {
+                    filter,
+                    order_by,
+                    over,
+                    ..
+                } => filter
+                    .as_deref()
+                    .and_then(|f| self.fix_expr(f))
+                    .or_else(|| order_by.iter().find_map(|o| self.fix_expr(&o.expr)))
+                    .or_else(|| over.as_ref().and_then(|w| self.fix_window(w))),
                 _ => None,
             };
         });
         err
+    }
+
+    /// `sqlite3FixExprList` over a window's PARTITION BY / ORDER BY and
+    /// frame bounds.
+    fn fix_window(&self, w: &ast::WindowSpec) -> Option<String> {
+        let bound = |b: &ast::FrameBound| match b {
+            ast::FrameBound::Preceding(e) | ast::FrameBound::Following(e) => self.fix_expr(e),
+            _ => None,
+        };
+        w.partition_by
+            .iter()
+            .find_map(|e| self.fix_expr(e))
+            .or_else(|| w.order_by.iter().find_map(|o| self.fix_expr(&o.expr)))
+            .or_else(|| {
+                w.frame
+                    .as_ref()
+                    .and_then(|f| bound(&f.start).or_else(|| bound(&f.end)))
+            })
     }
 
     /// `sqlite3FixTriggerStep` on one step of a trigger body.

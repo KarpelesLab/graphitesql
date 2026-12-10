@@ -164,7 +164,9 @@ fn parallel_tuple_width_mismatch_matches_sqlite() {
         .execute("UPDATE t SET (a,b) = (1)")
         .unwrap_err()
         .to_string();
-    let body = body.trim_start_matches("error: ");
+    let body = body
+        .trim_start_matches("error: ")
+        .trim_start_matches("SQL error: ");
     assert_eq!(body, "2 columns assigned 1 values");
 
     if sqlite3_available() {

@@ -59,7 +59,14 @@ pub struct Upsert {
 pub fn upserts_from_ast(p: &mut Parse, list: &[ast::Upsert]) -> Result<Vec<Upsert>> {
     let mut out = Vec::with_capacity(list.len());
     for u in list {
-        let p_upsert_target = if u.target.is_empty() {
+        let p_upsert_target = if u.target.is_empty() && !u.target_exprs.is_empty() {
+            // An expression target (`ON CONFLICT(lower(x))`).
+            let mut l = ExprList::default();
+            for e in &u.target_exprs {
+                l.append(expr_from_ast(e, &mut p.vars)?);
+            }
+            Some(l)
+        } else if u.target.is_empty() {
             None
         } else {
             let mut l = ExprList::default();
@@ -172,18 +179,46 @@ pub fn sqlite3_upsert_analyze_target(
                     continue;
                 }
             }
-            // Every index column must match some target term (a target
-            // column without COLLATE matches any collation), and every
-            // target term some index column.
+            // Every index column must match some target term, and every
+            // target term some index column (`upsertIdxColExpr`: the column
+            // or expression under the index's collation;
+            // `sqlite3ExprCompare` < 2 ignores a missing COLLATE).
+            let i_cursor = tab_list.a[0].i_cursor;
+            let mut idx_cols = Vec::with_capacity(nn);
+            for ii in 0..nn {
+                let coll = idx
+                    .az_coll
+                    .get(ii)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| String::from("BINARY"));
+                let inner = if idx.ai_column[ii] == crate::vm::schema::XN_EXPR {
+                    let Some(Some(ae)) = idx.a_col_expr.get(ii) else {
+                        return Err(super::internal_error("index expression column"));
+                    };
+                    index_self_expr(p, &tab, ae, -1, super::resolve::NC_IdxExpr)?
+                } else {
+                    let mut c = Expr::leaf(TK_COLUMN);
+                    c.i_table = i_cursor;
+                    c.i_column = idx.ai_column[ii];
+                    c
+                };
+                let e = if inner.op == TK_COLLATE {
+                    inner
+                } else {
+                    let mut c = Expr::pexpr(TK_COLLATE, Some(inner), None);
+                    c.u_token = Some(coll);
+                    c
+                };
+                idx_cols.push(e);
+            }
+            let hit = |t: &Expr, e: &Expr| sqlite3_expr_compare(Some(t), Some(e), i_cursor) < 2;
             let mut m_target: u64 = 0;
             let mut all_hit = true;
-            for &i_col in idx.ai_column.iter().take(nn) {
+            for e in &idx_cols {
                 let mut b_hit = false;
                 for (jj, t) in target.a.iter().enumerate() {
-                    let e = &t.p_expr;
-                    let same_col = e.op == TK_COLUMN && e.i_column == i_col;
-                    let coll_ok = e.op != TK_COLLATE;
-                    if same_col && coll_ok {
+                    if hit(&t.p_expr, e) {
                         b_hit = true;
                         if jj < 64 {
                             m_target |= 1u64 << jj;
@@ -202,19 +237,14 @@ pub fn sqlite3_upsert_analyze_target(
             if m_target != full {
                 continue;
             }
-            if nn > 64 {
-                // The target terms past the first BMS (64), which the mask
-                // did not check, must each match some index column too.
-                let unmatched = target.a.iter().skip(64).any(|t| {
-                    let e = &t.p_expr;
-                    !idx.ai_column
-                        .iter()
-                        .take(nn)
-                        .any(|&i_col| e.op == TK_COLUMN && e.i_column == i_col)
-                });
-                if unmatched {
-                    continue;
-                }
+            if nn > 64
+                && target
+                    .a
+                    .iter()
+                    .skip(64)
+                    .any(|t| !idx_cols.iter().any(|e| hit(&t.p_expr, e)))
+            {
+                continue;
             }
             found = Some(ix);
             break;

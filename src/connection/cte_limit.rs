@@ -82,6 +82,7 @@ pub(super) fn check_dml(
         wildcard_spans: Vec::new(),
         order_by_spans: Vec::new(),
         group_by_spans: Vec::new(),
+        ..Default::default()
     };
     let sel = match stmt {
         Statement::Insert(ins) => {

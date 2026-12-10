@@ -632,6 +632,7 @@ impl Connection {
                 | Statement::Reindex { .. }
                 | Statement::Attach { .. }
                 | Statement::Detach(_)
+                | Statement::DetachExpr(_)
                 | Statement::Analyze(_)
         ) {
             return Err(Error::Unsupported("vm: not a schema statement"));
@@ -644,7 +645,11 @@ impl Connection {
             self.ensure_temp()?;
         }
         let prog = self.vm_compile_ddl(stmt, sql, false)?;
-        if let Statement::Vacuum { .. } | Statement::Attach { .. } | Statement::Detach(_) = stmt {
+        if let Statement::Vacuum { .. }
+        | Statement::Attach { .. }
+        | Statement::Detach(_)
+        | Statement::DetachExpr(_) = stmt
+        {
             // The program only validates and records the request; the
             // connection carries it out (sqlite3RunVacuum, attachFunc,
             // detachFunc).

@@ -159,15 +159,13 @@ fn with_prefixed_insert_select_match_sqlite() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// Forms that genuinely need executor work are still rejected at parse time, so
-/// they surface as a clean error rather than silently mis-executing. These are
-/// the documented deferred gaps.
+/// Parenthesized *join groups* in FROM parse as parse.y builds them: a
+/// leading group is flattened, anything else is an SF_NestedFrom subquery.
 #[test]
-fn deferred_forms_still_rejected() {
-    // Parenthesized *join groups* in FROM need a nested-join AST/executor.
-    assert!(parse("SELECT * FROM (t JOIN u)").is_err());
-    assert!(parse("SELECT * FROM (t, u)").is_err());
-    assert!(parse("SELECT * FROM (t JOIN u) AS j").is_err());
+fn parenthesized_join_groups_parse() {
+    assert!(parse("SELECT * FROM (t JOIN u)").is_ok());
+    assert!(parse("SELECT * FROM (t, u)").is_ok());
+    assert!(parse("SELECT * FROM (t JOIN u) AS j").is_ok());
 }
 
 /// A leading `WITH` rides on *every* `INSERT` source now, not just

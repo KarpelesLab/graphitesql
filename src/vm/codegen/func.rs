@@ -345,7 +345,10 @@ static BUILTINS: &[Entry] = &[
     ("sqlite_rename_test", 7, ALTER_INTERNAL, 0, Scalar),
     ("sqlite_drop_column", 3, ALTER_INTERNAL, 0, Scalar),
     ("sqlite_rename_quotefix", 2, ALTER_INTERNAL, 0, Scalar),
+    ("sqlite_drop_constraint", 2, ALTER_INTERNAL, 0, Scalar),
     ("sqlite_fail", 2, ALTER_INTERNAL, 0, Scalar),
+    ("sqlite_add_constraint", 3, ALTER_INTERNAL, 0, Scalar),
+    ("sqlite_find_constraint", 2, ALTER_INTERNAL, 0, Scalar),
 ];
 
 /// `sqlite3_create_function` flags of an application function: `UTF8`, plus

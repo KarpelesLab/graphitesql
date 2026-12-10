@@ -120,6 +120,8 @@ pub const COLFLAG_HASCOLL: u16 = 0x0200;
 pub const COLFLAG_NOTAVAIL: u16 = 0x0080;
 /// `COLFLAG_BUSY`: blocks recursion on GENERATED columns.
 pub const COLFLAG_BUSY: u16 = 0x0100;
+/// `COLFLAG_NOEXPAND`: omit this column when expanding `*`.
+pub const COLFLAG_NOEXPAND: u16 = 0x0400;
 /// `COLFLAG_NOINSERT`: `_HIDDEN`, `_STORED`, `_VIRTUAL`.
 pub const COLFLAG_NOINSERT: u16 = 0x0062;
 

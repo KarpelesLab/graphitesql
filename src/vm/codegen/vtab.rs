@@ -532,7 +532,12 @@ pub struct VtabModuleDef {
 /// Column affinities come from the full declared type (`HIDDEN` included),
 /// which is then stripped of the `hidden` word.
 pub fn declare_vtab(z_name: &str, decl: &str) -> Result<Table> {
-    let stmt = crate::sql::parse_one(decl)?;
+    // An error in the module's declaration is the constructor's (it runs
+    // in OP_VCreate): no position in the user's statement.
+    let stmt = crate::sql::parse_one(decl).map_err(|e| match e {
+        Error::Parse(m) | Error::ParseAt(m, _) => Error::Error(m),
+        e => e,
+    })?;
     let ast::Statement::CreateTable(ct) = stmt else {
         return Err(Error::Error(format!("vtable constructor failed: {z_name}")));
     };

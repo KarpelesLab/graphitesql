@@ -17,11 +17,18 @@ fn sqlite3_available() -> bool {
 }
 
 /// The library renders a parse error as `SQL error: <msg>`; return just `<msg>`.
+/// A DDL statement runs through `execute` (where a CREATE TABLE's parse
+/// error is reported after its sqlite3StartTable checks).
 fn parse_msg(c: &Connection, sql: &str) -> String {
-    c.query(sql)
-        .unwrap_err()
+    let r = if sql.trim_start().to_ascii_uppercase().starts_with("CREATE") {
+        Connection::open_memory().unwrap().execute(sql).map(|_| ())
+    } else {
+        c.query(sql).map(|_| ())
+    };
+    r.unwrap_err()
         .to_string()
         .trim_start_matches("SQL error: ")
+        .trim_start_matches("error: ")
         .to_string()
 }
 

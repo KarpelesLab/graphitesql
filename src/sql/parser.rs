@@ -34,13 +34,22 @@ pub fn parse(sql: &str) -> Result<Vec<Statement>> {
 
 /// [`parse`] under a connection's own parse-time [`ParseLimits`].
 pub(crate) fn parse_with_limits(sql: &str, limits: ParseLimits) -> Result<Vec<Statement>> {
-    parse_one_with_limits_deep(sql, limits).map(|(v, _)| v)
+    parse_one_with_limits_deep(sql, limits, false).map(|(v, _)| v)
 }
 
-fn parse_one_with_limits_deep(sql: &str, limits: ParseLimits) -> Result<(Vec<Statement>, bool)> {
+/// `defer_tail`: the statements are a connection's own, compiled by the VM,
+/// which raises a [`CreateTable::deferred_error`] /
+/// [`CreateTrigger::deferred_error`] after its schema checks. Every other
+/// caller (schema text, module declarations, analysis) gets the error.
+fn parse_one_with_limits_deep(
+    sql: &str,
+    limits: ParseLimits,
+    defer_tail: bool,
+) -> Result<(Vec<Statement>, bool)> {
     let tokens = tokenize(sql)?;
     let mut parser = Parser::new(tokens, sql);
     parser.limits = limits;
+    parser.defer_tail = defer_tail;
     let deep = alloc::rc::Rc::new(core::cell::Cell::new(false));
     parser.deep = Some(alloc::rc::Rc::clone(&deep));
     let stmts = parse_tokens(parser)?;
@@ -52,7 +61,7 @@ fn parse_one_with_limits_deep(sql: &str, limits: ParseLimits) -> Result<(Vec<Sta
 /// depth in the hundreds) — such a tree is better not copied around (e.g.
 /// into a statement cache).
 pub(crate) fn parse_one_with_limits(sql: &str, limits: ParseLimits) -> Result<(Statement, bool)> {
-    let (stmts, deep) = parse_one_with_limits_deep(sql, limits)?;
+    let (stmts, deep) = parse_one_with_limits_deep(sql, limits, true)?;
     Ok((one_statement(stmts)?, deep))
 }
 
@@ -398,6 +407,14 @@ struct Parser {
     /// row-limit extension on a body `UPDATE`/`DELETE`, so those are flagged only
     /// in this context.
     in_trigger_body: bool,
+    /// The last table-level `PRIMARY KEY(…)` list ended in `AUTOINCREMENT`.
+    pk_autoinc: bool,
+    /// Whether errors past a CREATE TABLE's name / in a trigger body are
+    /// deferred into the statement (see [`parse_one_with_limits_deep`]).
+    defer_tail: bool,
+    /// The error of the last table-level `PRIMARY KEY` / `UNIQUE` column
+    /// list (an expression or a `NULLS` term), raised by its reduction.
+    pk_list_err: Option<String>,
     /// First trigger-body grammar violation seen while `in_trigger_body`, recorded
     /// rather than thrown so the executor can surface it only after resolving the
     /// trigger target (see [`ast::CreateTrigger::body_error`]). First-wins.
@@ -455,12 +472,32 @@ pub(crate) struct RenameToken {
 struct RegisterRef {
     /// The `near "#N": syntax error` message.
     msg: String,
-    /// Byte offset of the `#N` token, for the CLI's `^--- error here` caret.
-    offset: usize,
+    /// Byte offset of the `#N` token, for the CLI's `^--- error here` caret
+    /// (`None` for a message without a `%T` token).
+    offset: Option<usize>,
     /// Index of the token *after* `#N` — the lookahead that triggers sqlite's
     /// erroring `expr ::= VARIABLE` reduction, and the last token its parser
     /// processes before abandoning the statement.
     trigger_idx: usize,
+}
+
+impl RegisterRef {
+    /// The recorded error, with its offset when it has one.
+    fn error(&self) -> Error {
+        match self.offset {
+            Some(o) => Error::ParseAt(self.msg.clone(), o),
+            None => Error::Parse(self.msg.clone()),
+        }
+    }
+}
+
+/// One parsed `seltablist` term (see [`Parser::seltab_term`]).
+enum FromTerm {
+    /// An ordinary term.
+    One(TableRef),
+    /// A leading parenthesized list with no alias or `ON` / `USING`: its
+    /// terms are spliced into the enclosing list.
+    Flatten(FromClause),
 }
 
 /// Restores the parser's emulated stack depth when dropped, so the accounting
@@ -525,7 +562,7 @@ enum Pending {
     /// `left OP …`, with the left operand's height.
     Binary(Expr, u32, BinaryOp),
     /// `left MATCH|REGEXP …` (function sugar), optionally negated.
-    FuncOp(Expr, u32, &'static str, bool),
+    FuncOp(Expr, u32, String, bool),
     /// `left NOT GLOB …`.
     NotGlob(Expr, u32),
     /// An open parenthesis; the row-value items before the current one and
@@ -543,7 +580,8 @@ struct Frame {
 }
 
 impl Parser {
-    fn new(tokens: Vec<Spanned>, source: &str) -> Parser {
+    fn new(mut tokens: Vec<Spanned>, source: &str) -> Parser {
+        contextual_keywords(&mut tokens);
         Parser {
             tokens,
             source: String::from(source),
@@ -556,6 +594,9 @@ impl Parser {
             max_param: 0,
             param_names: Vec::new(),
             in_trigger_body: false,
+            pk_autoinc: false,
+            defer_tail: false,
+            pk_list_err: None,
             trigger_body_err: None,
             trigger_body_err_temp: None,
             register_ref: None,
@@ -571,6 +612,29 @@ impl Parser {
     /// was created from token `idx`. A newer mapping of the same address
     /// replaces an older one (the older string was freed). Empty names have
     /// no address of their own and are not mapped.
+    /// Drop the rename-map entries of the names in `e` (not inside its
+    /// subqueries).
+    fn rename_unmap(&mut self, e: &Expr) {
+        let Some(list) = &mut self.rename else {
+            return;
+        };
+        let mut keys = Vec::new();
+        crate::sql::ast::walk_shallow(e, &mut |x| {
+            if let Expr::Column {
+                schema,
+                table,
+                column,
+                ..
+            } = x
+            {
+                keys.push(column.as_ptr() as usize);
+                keys.extend(table.iter().map(|t| t.as_ptr() as usize));
+                keys.extend(schema.iter().map(|t| t.as_ptr() as usize));
+            }
+        });
+        list.retain(|r| !keys.contains(&r.key));
+    }
+
     fn rename_map(&mut self, s: &str, idx: usize) {
         if let Some(list) = &mut self.rename
             && !s.is_empty()
@@ -618,18 +682,28 @@ impl Parser {
                     (_, None) => true,
                     _ => false,
                 };
-                if at_trigger {
-                    Err(e)
-                } else {
-                    Err(Error::ParseAt(reg.msg.clone(), reg.offset))
-                }
+                if at_trigger { Err(e) } else { Err(reg.error()) }
             }
             // On completion `self.pos` sits at the statement's terminating `;`
             // (or at the end of input).
             Ok(_) if reg.trigger_idx >= self.pos && !self.limits.schema_read => {
                 Err(Error::Parse(reg.msg.clone()))
             }
-            Ok(_) => Err(Error::ParseAt(reg.msg.clone(), reg.offset)),
+            Ok(_) => Err(reg.error()),
+        }
+    }
+
+    /// Record an error raised by a parse.y reduce action (first-wins): the
+    /// reduction runs when the token at `trigger_idx` is processed, so a
+    /// syntax error at that token replaces it, while anything later is
+    /// never reached (see [`Parser::apply_register_ref`]).
+    fn defer_reduce_error(&mut self, msg: String, offset: Option<usize>, trigger_idx: usize) {
+        if self.register_ref.is_none() {
+            self.register_ref = Some(RegisterRef {
+                msg,
+                offset,
+                trigger_idx,
+            });
         }
     }
 
@@ -756,6 +830,24 @@ impl Parser {
         }
     }
 
+    /// The span an ORDER BY / GROUP BY term reports an error at: its first
+    /// token past any leading signs and parentheses, which build no node
+    /// with an offset (`sqlite3RecordErrorOffsetOfExpr` descends to the
+    /// operand).
+    fn term_span(&self) -> Span {
+        let mut i = self.pos;
+        while matches!(
+            self.tokens.get(i).map(|s| &s.token),
+            Some(Token::Minus | Token::Plus | Token::LParen)
+        ) {
+            i += 1;
+        }
+        match self.tokens.get(i) {
+            Some(s) => Span::new(s.start as u32, s.end as u32),
+            None => self.next_span(),
+        }
+    }
+
     /// Byte span of the most recently consumed token (`pos-1`), for attaching a
     /// source position to a parsed [`Expr::Column`] (used by `RENAME COLUMN`).
     fn prev_span(&self) -> Span {
@@ -851,6 +943,24 @@ impl Parser {
             return Ok(Expr::Literal(Literal::Integer(i64::MIN)));
         }
         let bad = self.pos;
+        // After a sign only a `term` (a literal, NULL or a CURRENT_* keyword)
+        // may follow; unsigned, an `id` (no reserved word, no JOIN_KW).
+        match self.peek() {
+            Some(Token::Word(w)) => {
+                let lw = w.to_ascii_lowercase();
+                let term_kw = matches!(
+                    lw.as_str(),
+                    "null" | "current_date" | "current_time" | "current_timestamp"
+                );
+                if (sign.is_some() && !term_kw)
+                    || (lw != "null" && (is_reserved_name(&lw) || is_join_kw(&lw)))
+                {
+                    return Err(self.syntax_error(bad));
+                }
+            }
+            Some(Token::Ident(_)) if sign.is_some() => return Err(self.syntax_error(bad)),
+            _ => {}
+        }
         let term = match self.advance() {
             Some(Token::Integer(i)) => Expr::Literal(Literal::Integer(i)),
             Some(Token::Int2Pow63) => Expr::Literal(Literal::Real(9223372036854775808.0)),
@@ -916,14 +1026,31 @@ impl Parser {
         }
     }
 
-    /// Parse an identifier (a bare word or a quoted identifier).
+    /// Parse a name — parse.y's `nm` (`idj | STRING`): a bare word that is
+    /// not a reserved keyword (the `JOIN_KW` words `LEFT`, `NATURAL`, … are
+    /// names here), a quoted identifier, or a string literal.
     fn ident(&mut self) -> Result<String> {
+        self.name_token(true, true)
+    }
+
+    /// parse.y's `ids` (`ID | STRING`): like [`ident`](Self::ident) but a
+    /// `JOIN_KW` word is not a name (an implicit alias, a `COLLATE` name, a
+    /// type name).
+    fn ids(&mut self) -> Result<String> {
+        self.name_token(true, false)
+    }
+
+    /// One name token; `allow_str` admits a string literal, `allow_join_kw`
+    /// the `JOIN_KW` words.
+    fn name_token(&mut self, allow_str: bool, allow_join_kw: bool) -> Result<String> {
         match self.advance() {
             Some(Token::Word(w)) => {
                 // A bare word that is one of SQLite's reserved keywords cannot be
                 // used as a name (`CREATE TABLE t(select)` → `near "select":
                 // syntax error`); a quoted identifier (`"select"`) still can.
-                if is_reserved_name(&w.to_ascii_lowercase()) {
+                let lw = w.to_ascii_lowercase();
+                if is_reserved_name(&lw) || (!allow_join_kw && (is_join_kw(&lw) || lw == "indexed"))
+                {
                     return Err(self.syntax_error(self.pos - 1));
                 }
                 self.rename_map(&w, self.pos - 1);
@@ -933,9 +1060,59 @@ impl Parser {
                 self.rename_map(&i, self.pos - 1);
                 Ok(i)
             }
+            Some(Token::Str(i)) if allow_str => {
+                self.rename_map(&i, self.pos - 1);
+                Ok(i)
+            }
+            Some(Token::RawStr(b)) if allow_str => Ok(String::from_utf8_lossy(&b).into_owned()),
             None => Err(Error::Parse("incomplete input".into())),
             _ => Err(self.syntax_error(self.pos - 1)),
         }
+    }
+
+    /// Whether the next token is an `ids` (`ID | STRING`).
+    fn at_ids(&self) -> bool {
+        match self.peek() {
+            Some(Token::Word(w)) => {
+                let lw = w.to_ascii_lowercase();
+                !is_reserved_name(&lw) && !is_join_kw(&lw) && lw != "indexed"
+            }
+            Some(Token::Ident(_) | Token::Str(_) | Token::RawStr(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the next token is a `number` (`INTEGER | FLOAT`): a numeric
+    /// literal written without `_` digit separators (that is a `QNUMBER`).
+    fn at_number(&self) -> bool {
+        match self.tokens.get(self.pos) {
+            Some(s) => {
+                matches!(
+                    s.token,
+                    Token::Integer(_) | Token::Float(_) | Token::Int2Pow63 | Token::HexTooBig(_)
+                ) && !self.source[s.start..s.end].contains('_')
+            }
+            None => false,
+        }
+    }
+
+    /// The `LP signed [COMMA signed] RP` of a `typetoken`, after the `(`:
+    /// `signed ::= [PLUS|MINUS] (INTEGER|FLOAT)`.
+    fn type_size(&mut self) -> Result<()> {
+        for k in 0..2 {
+            if !self.eat(&Token::Plus) {
+                let _ = self.eat(&Token::Minus);
+            }
+            if self.at_number() {
+                self.pos += 1;
+            } else {
+                return Err(self.syntax_error(self.pos));
+            }
+            if k == 1 || !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)
     }
 
     /// If the current token is a *name* — a bare word, a quoted identifier, or a
@@ -1044,7 +1221,9 @@ impl Parser {
             return Ok(Statement::Commit);
         }
         if self.eat_kw("rollback") {
-            let _ = self.eat_kw("transaction");
+            if self.eat_kw("transaction") {
+                self.opt_transaction_name()?;
+            }
             if self.eat_kw("to") {
                 let _ = self.eat_kw("savepoint");
                 return Ok(Statement::RollbackTo(self.ident()?));
@@ -1112,14 +1291,42 @@ impl Parser {
             let _ = self.eat_kw("database");
             let file = self.expr()?;
             self.expect_kw("as")?;
-            let name = self.ident()?;
-            return Ok(Statement::Attach { file, name });
+            // `AS expr [KEY expr]`: the schema name is any expression.
+            let (name, name_expr) = match self.expr()? {
+                Expr::Column {
+                    schema: None,
+                    table: None,
+                    column,
+                    ..
+                } => (column, None),
+                Expr::Literal(Literal::Str(s)) => (s, None),
+                e => (String::new(), Some(e)),
+            };
+            let key = if self.eat_kw("key") {
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            return Ok(Statement::Attach {
+                file,
+                name,
+                name_expr,
+                key,
+            });
         }
         if self.eat_kw("detach") {
-            // `DETACH [DATABASE] <name>`.
+            // `DETACH [DATABASE] expr`.
             let _ = self.eat_kw("database");
-            let name = self.ident()?;
-            return Ok(Statement::Detach(name));
+            return Ok(match self.expr()? {
+                Expr::Column {
+                    schema: None,
+                    table: None,
+                    column,
+                    ..
+                } => Statement::Detach(column),
+                Expr::Literal(Literal::Str(s)) => Statement::Detach(s),
+                e => Statement::DetachExpr(e),
+            });
         }
         Err(self.err("unrecognized statement"))
     }
@@ -1205,23 +1412,79 @@ impl Parser {
     /// expression — so `PRAGMA table_info(main.t)` is rejected at the `.` with
     /// `near ".": syntax error`.
     fn pragma_value(&mut self) -> Result<Expr> {
-        if let Some(Token::Word(w)) = self.peek() {
-            let w = w.clone();
+        // `nmnum ::= plus_num | nm | ON | DELETE | DEFAULT`, or `minus_num`.
+        let hex_err = self.hex_err.take();
+        let number = self.at_number();
+        let next_number = {
             self.pos += 1;
-            // A `.` here would make a schema-qualified argument (`main.t`), which
-            // SQLite does not accept — the error points at the dot.
-            if matches!(self.peek(), Some(Token::Dot)) {
-                return Err(self.err("syntax error"));
+            let n = self.at_number();
+            self.pos -= 1;
+            n
+        };
+        let r = match self.peek() {
+            Some(Token::Word(w)) => {
+                let lw = w.to_ascii_lowercase();
+                if is_reserved_name(&lw) && !matches!(lw.as_str(), "on" | "delete" | "default") {
+                    return Err(self.syntax_error(self.pos));
+                }
+                let w = w.clone();
+                self.pos += 1;
+                Ok(Expr::Column {
+                    schema: None,
+                    table: None,
+                    column: w,
+                    quoted: false,
+                    span: Span::none(),
+                })
             }
-            return Ok(Expr::Column {
-                schema: None,
-                table: None,
-                column: w,
-                quoted: false,
-                span: Span::none(),
-            });
-        }
-        self.expr()
+            Some(Token::Ident(i)) => {
+                let i = i.clone();
+                self.pos += 1;
+                Ok(Expr::Column {
+                    schema: None,
+                    table: None,
+                    column: i,
+                    quoted: self.prev_is_double_quoted(),
+                    span: Span::none(),
+                })
+            }
+            Some(Token::Str(v)) => {
+                let v = v.clone();
+                self.pos += 1;
+                Ok(Expr::Literal(Literal::Str(v)))
+            }
+            Some(Token::Minus)
+                if matches!(
+                    self.tokens.get(self.pos + 1).map(|s| &s.token),
+                    Some(Token::Int2Pow63)
+                ) =>
+            {
+                self.primary()
+            }
+            Some(Token::Minus) => {
+                self.pos += 1;
+                if !next_number {
+                    return Err(self.syntax_error(self.pos));
+                }
+                let e = self.primary()?;
+                Ok(Expr::Unary {
+                    op: UnaryOp::Negate,
+                    expr: Box::new(e),
+                })
+            }
+            Some(Token::Plus) => {
+                self.pos += 1;
+                if !next_number {
+                    return Err(self.syntax_error(self.pos));
+                }
+                self.primary()
+            }
+            _ if number => self.primary(),
+            _ => Err(self.syntax_error(self.pos)),
+        };
+        // A PRAGMA value is a token, never coded: no "hex literal too big".
+        self.hex_err = hex_err;
+        r
     }
 
     /// Parse the body of a `WITH [RECURSIVE] cte, …` clause, assuming the `WITH`
@@ -1233,14 +1496,11 @@ impl Parser {
         let mut ctes = Vec::new();
         loop {
             let name = self.ident()?;
-            let mut columns = Vec::new();
-            if self.eat(&Token::LParen) {
-                columns.push(self.ident()?);
-                while self.eat(&Token::Comma) {
-                    columns.push(self.ident()?);
-                }
-                self.expect(&Token::RParen)?;
-            }
+            let columns = if self.check(&Token::LParen) {
+                self.paren_columns()?
+            } else {
+                Vec::new()
+            };
             self.expect_kw("as")?;
             // An optional `MATERIALIZED` / `NOT MATERIALIZED` hint follows
             // `AS` (an optimizer directive). A lone `NOT` here must be part of
@@ -1260,6 +1520,14 @@ impl Parser {
             let select = self.select_boxed()?;
             drop(guard);
             self.expect(&Token::RParen)?;
+            // `sqlite3WithAdd`, from the reduction the next token triggers.
+            if ctes
+                .iter()
+                .any(|c: &Cte| c.name.eq_ignore_ascii_case(&name))
+            {
+                let msg = alloc::format!("duplicate WITH table name: {name}");
+                self.defer_reduce_error(msg, None, self.pos);
+            }
             ctes.push(Cte {
                 name,
                 columns,
@@ -1313,80 +1581,115 @@ impl Parser {
         // SQLite's `heightOfSelect`: the tallest expression of any arm.
         let mut h = self.last_h;
         let mut terms = 1usize;
-        while let Some(op) = self.compound_op() {
-            last_is_values = self.check_kw("values");
-            // `selectnowith multiselect_op oneselect`.
-            let g = self.at_depth(d0, 2)?;
-            let right = self.select_core()?;
-            drop(g);
-            h = h.max(self.last_h);
-            terms += 1;
-            outer.compound.push((op, right));
-        }
+        // `parserDoubleLinkSelect`'s "X clause should come after OP not
+        // before", raised when the whole select reduces.
+        let mut misplaced: Option<String> = None;
+        loop {
+            while let Some(op) = self.compound_op() {
+                last_is_values = self.check_kw("values");
+                // `selectnowith multiselect_op oneselect`.
+                let g = self.at_depth(d0, 2)?;
+                let right = self.select_core()?;
+                drop(g);
+                h = h.max(self.last_h);
+                terms += 1;
+                outer.compound.push((op, right));
+            }
 
-        // A trailing `ORDER BY`/`LIMIT` after a `VALUES` core is a syntax error,
-        // matching SQLite (and graphite's own `INSERT … VALUES … ORDER BY` path).
-        if last_is_values && (self.check_kw("order") || self.check_kw("limit")) {
-            return Err(self.err("ORDER BY / LIMIT not allowed after VALUES"));
-        }
+            // A trailing `ORDER BY`/`LIMIT` after a `VALUES` core is a syntax error,
+            // matching SQLite (and graphite's own `INSERT … VALUES … ORDER BY` path).
+            if last_is_values && (self.check_kw("order") || self.check_kw("limit")) {
+                return Err(self.err("ORDER BY / LIMIT not allowed after VALUES"));
+            }
 
-        // Trailing ORDER BY / LIMIT / OFFSET apply to the whole (compound) query.
-        // On the parser stack these sit above `SELECT distinct selcollist from
-        // where_opt groupby_opt having_opt` (+ `ORDER BY` / `orderby_opt LIMIT`).
-        if self.eat_kw("order") {
-            self.expect_kw("by")?;
-            let g = self.at_depth(d0, 9)?;
-            outer.order_by_spans.push(self.next_span());
-            outer.order_by.push(self.order_term()?);
-            h = h.max(self.last_h);
-            drop(g);
-            while self.eat(&Token::Comma) {
-                let _g = self.at_depth(d0, 11)?;
-                outer.order_by_spans.push(self.next_span());
+            // Trailing ORDER BY / LIMIT / OFFSET apply to the whole (compound) query.
+            // On the parser stack these sit above `SELECT distinct selcollist from
+            // where_opt groupby_opt having_opt` (+ `ORDER BY` / `orderby_opt LIMIT`).
+            if self.eat_kw("order") {
+                self.expect_kw("by")?;
+                // "hex literal too big" is a coding error. The ORDER BY of a
+                // query with no FROM clause is satisfied by the empty WHERE loop
+                // (never coded), and a compound's terms must name a result
+                // column (a term that does not is a resolve error, which comes
+                // first): neither codes a literal of its own.
+                let hex_err = self.hex_err.take();
+                let codes_terms = outer.compound.is_empty() && outer.from.is_some();
+                let g = self.at_depth(d0, 9)?;
+                outer.order_by_spans.push(self.term_span());
                 outer.order_by.push(self.order_term()?);
                 h = h.max(self.last_h);
+                drop(g);
+                while self.eat(&Token::Comma) {
+                    let _g = self.at_depth(d0, 11)?;
+                    outer.order_by_spans.push(self.term_span());
+                    outer.order_by.push(self.order_term()?);
+                    h = h.max(self.last_h);
+                }
+                if !codes_terms || self.hex_err.is_none() {
+                    self.hex_err = hex_err;
+                }
             }
-        }
-        if self.eat_kw("limit") {
-            let g = self.at_depth(d0, 9)?;
-            outer.limit = Some(self.expr()?);
-            h = h.max(self.last_h);
-            drop(g);
-            let _g = self.at_depth(d0, 11)?;
-            if self.eat_kw("offset") {
-                outer.offset = Some(self.expr()?);
-                h = h.max(self.last_h);
-            } else if self.eat(&Token::Comma) {
-                // `LIMIT offset, count` form.
-                outer.offset = outer.limit.take();
+            if self.eat_kw("limit") {
+                let g = self.at_depth(d0, 9)?;
                 outer.limit = Some(self.expr()?);
                 h = h.max(self.last_h);
+                drop(g);
+                let _g = self.at_depth(d0, 11)?;
+                if self.eat_kw("offset") {
+                    outer.offset = Some(self.expr()?);
+                    h = h.max(self.last_h);
+                } else if self.eat(&Token::Comma) {
+                    // `LIMIT offset, count` form.
+                    outer.offset = outer.limit.take();
+                    outer.limit_comma = true;
+                    outer.limit = Some(self.expr()?);
+                    h = h.max(self.last_h);
+                }
             }
-        }
 
-        // An `ORDER BY` / `LIMIT` binds to the *whole* compound, never an inner
-        // arm. If one trails this arm and a compound operator still follows
-        // (`SELECT … ORDER BY … UNION SELECT …`), SQLite names the misplaced
-        // clause — `ORDER BY` taking precedence over `LIMIT` — and the operator it
-        // should have come after. graphite otherwise left the operator unconsumed
-        // and reported a bare `near "UNION": syntax error`.
-        if (!outer.order_by.is_empty() || outer.limit.is_some())
-            && let Some(op) = self.compound_op()
-        {
-            let clause = if outer.order_by.is_empty() {
-                "LIMIT"
-            } else {
-                "ORDER BY"
-            };
-            let op = match op {
-                CompoundOp::Union => "UNION",
-                CompoundOp::UnionAll => "UNION ALL",
-                CompoundOp::Intersect => "INTERSECT",
-                CompoundOp::Except => "EXCEPT",
-            };
-            return Err(Error::Parse(alloc::format!(
-                "{clause} clause should come after {op} not before"
-            )));
+            // An `ORDER BY` / `LIMIT` binds to the *whole* compound, never an inner
+            // arm. If one trails this arm and a compound operator still follows
+            // (`SELECT … ORDER BY … UNION SELECT …`), SQLite names the misplaced
+            // clause — `ORDER BY` taking precedence over `LIMIT` — and the operator it
+            // should have come after. graphite otherwise left the operator unconsumed
+            // and reported a bare `near "UNION": syntax error`.
+            if (!outer.order_by.is_empty() || outer.limit.is_some())
+                && let Some(op) = self.compound_op()
+            {
+                let clause = if outer.order_by.is_empty() {
+                    "LIMIT"
+                } else {
+                    "ORDER BY"
+                };
+                let op_name = match op {
+                    CompoundOp::Union => "UNION",
+                    CompoundOp::UnionAll => "UNION ALL",
+                    CompoundOp::Intersect => "INTERSECT",
+                    CompoundOp::Except => "EXCEPT",
+                };
+                // The rightmost misplaced clause is the one reported; parsing
+                // goes on to the end of the select.
+                misplaced = Some(alloc::format!(
+                    "{clause} clause should come after {op_name} not before"
+                ));
+                outer.order_by.clear();
+                outer.order_by_spans.clear();
+                outer.limit = None;
+                outer.offset = None;
+                outer.limit_comma = false;
+                last_is_values = self.check_kw("values");
+                let g = self.at_depth(d0, 2)?;
+                let right = self.select_core()?;
+                drop(g);
+                h = h.max(self.last_h);
+                terms += 1;
+                outer.compound.push((op, right));
+                continue;
+            }
+            break;
+        }
+        if let Some(msg) = misplaced {
+            self.defer_reduce_error(msg, None, self.pos);
         }
         // `SQLITE_LIMIT_COMPOUND_SELECT`, which SQLite does not apply to a
         // compound ending in a (multi-row) `VALUES` clause.
@@ -1578,13 +1881,13 @@ impl Parser {
         if self.eat_kw("group") {
             self.expect_kw("by")?;
             let g = self.at_depth(d0, 7)?;
-            group_by_spans.push(self.next_span());
+            group_by_spans.push(self.term_span());
             group_by.push(self.expr()?);
             h = h.max(self.last_h);
             drop(g);
             while self.eat(&Token::Comma) {
                 let _g = self.at_depth(d0, 9)?;
-                group_by_spans.push(self.next_span());
+                group_by_spans.push(self.term_span());
                 group_by.push(self.expr()?);
                 h = h.max(self.last_h);
             }
@@ -1604,6 +1907,18 @@ impl Parser {
                 let name = self.ident()?;
                 self.expect_kw("as")?;
                 let spec = self.window_paren_spec()?;
+                // `sqlite3WindowChain` (`windowFind`): a later definition's
+                // base must name an earlier one, checked by the list's
+                // reduction.
+                if let Some(base) = &spec.base_name
+                    && !window_defs.is_empty()
+                    && !window_defs
+                        .iter()
+                        .any(|(n, _): &(String, WindowSpec)| n.eq_ignore_ascii_case(base))
+                {
+                    let msg = alloc::format!("no such window: {base}");
+                    self.defer_reduce_error(msg, None, self.pos);
+                }
                 window_defs.push((name, spec));
                 if !self.eat(&Token::Comma) {
                     break;
@@ -1630,6 +1945,7 @@ impl Parser {
             wildcard_spans,
             order_by_spans: Vec::new(),
             group_by_spans,
+            ..Default::default()
         })
     }
 
@@ -1676,6 +1992,7 @@ impl Parser {
                 wildcard_spans: Vec::new(),
                 order_by_spans: Vec::new(),
                 group_by_spans: Vec::new(),
+                ..Default::default()
             }
         };
         let row_count = rows.len();
@@ -1699,7 +2016,18 @@ impl Parser {
         // `table.*` ?  This is a speculative lookahead: a leading reserved word
         // (e.g. `CASE`) makes `ident()` fail, in which case it is not a `table.*`
         // and we fall through to parse the expression normally.
-        if let Some(Token::Word(_)) | Some(Token::Ident(_)) = self.peek() {
+        // The keywords that begin an expression (`CAST`, `RAISE`, the
+        // `CURRENT_*` terms) are never a table name here.
+        let expr_kw = matches!(self.peek(), Some(Token::Word(w)) if matches!(
+            w.to_ascii_lowercase().as_str(),
+            "cast" | "raise" | "current_date" | "current_time" | "current_timestamp"
+        ));
+        if !expr_kw
+            && matches!(
+                self.peek(),
+                Some(Token::Word(_) | Token::Ident(_) | Token::Str(_))
+            )
+        {
             let save = self.pos;
             if let Ok(name) = self.ident()
                 && self.eat(&Token::Dot)
@@ -1760,166 +2088,261 @@ impl Parser {
         Ok(None)
     }
 
+    /// A FROM clause's `seltablist` (parse.y): terms separated by join
+    /// operators, each term followed by an optional alias and `ON` / `USING`.
     #[inline(never)]
     fn tables_clause(&mut self) -> Result<FromClause> {
-        let first = self.table_ref()?;
-        let mut joins = Vec::new();
+        let mut first: Option<TableRef> = None;
+        let mut joins: Vec<Join> = Vec::new();
+        // The join operator before the next term (`stl_prefix ::= seltablist
+        // joinop`): kind, NATURAL, CROSS.
+        let mut op = (JoinKind::Inner, false, false);
         loop {
-            if self.eat(&Token::Comma) {
-                let table = self.table_ref()?;
-                joins.push(Join {
-                    kind: JoinKind::Inner,
-                    table,
-                    on: None,
-                    natural: false,
-                    using: Vec::new(),
-                    cross: false,
-                });
-                continue;
+            let (term, on, using) = self.seltab_term(first.is_none())?;
+            match term {
+                FromTerm::Flatten(f) => {
+                    // `LP seltablist RP` first, without alias or ON / USING:
+                    // the inner terms are the list itself.
+                    first = Some(f.first);
+                    joins = f.joins;
+                }
+                FromTerm::One(table) => {
+                    if first.is_none() {
+                        first = Some(table);
+                    } else {
+                        joins.push(Join {
+                            kind: op.0,
+                            table,
+                            on,
+                            natural: op.1,
+                            using,
+                            cross: op.2,
+                        });
+                    }
+                }
             }
-            // An optional `NATURAL` prefixes the join type.
-            let natural = self.eat_kw("natural");
-            let mut cross = false;
-            let kind = if self.eat_kw("left") {
-                let _ = self.eat_kw("outer");
-                self.expect_kw("join")?;
-                JoinKind::Left
-            } else if self.eat_kw("right") {
-                let _ = self.eat_kw("outer");
-                self.expect_kw("join")?;
-                JoinKind::Right
-            } else if self.eat_kw("full") {
-                let _ = self.eat_kw("outer");
-                self.expect_kw("join")?;
-                JoinKind::Full
-            } else if self.eat_kw("inner") {
-                self.expect_kw("join")?;
-                JoinKind::Inner
-            } else if self.eat_kw("cross") {
-                cross = true;
-                self.expect_kw("join")?;
-                JoinKind::Inner
-            } else if self.eat_kw("join") {
-                JoinKind::Inner
-            } else if natural {
-                // SQLite's grammar treats `NATURAL <non-join>` as a premature
-                // end of the join clause rather than a syntax error at the
-                // stray token.
-                return Err(Error::Parse("incomplete input".into()));
-            } else {
-                break;
+            op = match self.joinop()? {
+                Some(op) => op,
+                None => break,
             };
-            let table = self.table_ref()?;
-            // `ON <expr>` or `USING (col, …)` — at most one, and neither with
-            // NATURAL.
-            let mut on = None;
-            let mut using = Vec::new();
-            if self.eat_kw("on") {
-                if natural {
-                    return Err(Error::Parse(
-                        "a NATURAL join may not have an ON or USING clause".into(),
-                    ));
-                }
-                // `stl_prefix nm dbnm as ON expr`.
-                let _g = self.enter(5)?;
-                on = Some(self.expr()?);
-            } else if self.eat_kw("using") {
-                if natural {
-                    return Err(Error::Parse(
-                        "a NATURAL join may not have an ON or USING clause".into(),
-                    ));
-                }
-                self.expect(&Token::LParen)?;
-                using.push(self.ident()?);
-                while self.eat(&Token::Comma) {
-                    using.push(self.ident()?);
-                }
-                self.expect(&Token::RParen)?;
-            }
-            joins.push(Join {
-                kind,
-                table,
-                on,
-                natural,
-                using,
-                cross,
-            });
         }
-        Ok(FromClause { first, joins })
+        Ok(FromClause {
+            first: first.expect("a FROM term"),
+            joins,
+        })
     }
 
+    /// parse.y's `joinop`, if one is next: `COMMA | JOIN | JOIN_KW [nm [nm]]
+    /// JOIN`. The `JOIN_KW` form's words are checked by `sqlite3JoinType`
+    /// (`unknown join type: …`), raised from the reduction on the `JOIN`.
+    fn joinop(&mut self) -> Result<Option<(JoinKind, bool, bool)>> {
+        if self.eat(&Token::Comma) || self.eat_kw("join") {
+            return Ok(Some((JoinKind::Inner, false, false)));
+        }
+        let at_join_kw =
+            matches!(self.peek(), Some(Token::Word(w)) if is_join_kw(&w.to_ascii_lowercase()));
+        if !at_join_kw {
+            return Ok(None);
+        }
+        let first = self.pos;
+        self.pos += 1;
+        let mut words = alloc::vec![first];
+        while !self.eat_kw("join") {
+            if words.len() == 3 {
+                return Err(self.syntax_error(self.pos));
+            }
+            let idx = self.pos;
+            self.ident()?;
+            words.push(idx);
+        }
+        // sqlite3JoinType.
+        const NATURAL: u8 = 0x01;
+        const LEFT: u8 = 0x02;
+        const OUTER: u8 = 0x04;
+        const RIGHT: u8 = 0x08;
+        const INNER: u8 = 0x10;
+        const CROSS: u8 = 0x20;
+        const ERROR: u8 = 0x40;
+        let text = |i: usize| &self.source[self.tokens[i].start..self.tokens[i].end];
+        let mut jt = 0u8;
+        for &i in &words {
+            let code = match text(i).to_ascii_lowercase().as_str() {
+                "natural" => NATURAL,
+                "left" => LEFT | OUTER,
+                "outer" => OUTER,
+                "right" => RIGHT | OUTER,
+                "full" => LEFT | RIGHT | OUTER,
+                "inner" => INNER,
+                "cross" => INNER | CROSS,
+                _ => ERROR,
+            };
+            jt |= code;
+            if code == ERROR {
+                break;
+            }
+        }
+        if jt & (INNER | OUTER) == INNER | OUTER
+            || jt & ERROR != 0
+            || jt & (OUTER | LEFT | RIGHT) == OUTER
+        {
+            let names: Vec<&str> = words.iter().map(|&i| text(i)).collect();
+            let msg = alloc::format!("unknown join type: {}", names.join(" "));
+            let offset = self.tokens[first].start;
+            self.defer_reduce_error(msg, Some(offset), self.pos);
+            return Ok(Some((JoinKind::Inner, false, false)));
+        }
+        let kind = if jt & LEFT != 0 && jt & RIGHT != 0 {
+            JoinKind::Full
+        } else if jt & LEFT != 0 {
+            JoinKind::Left
+        } else if jt & RIGHT != 0 {
+            JoinKind::Right
+        } else {
+            JoinKind::Inner
+        };
+        Ok(Some((kind, jt & NATURAL != 0, jt & CROSS != 0)))
+    }
+
+    /// One `seltablist` term with its `as` and `on_using`. `first` is
+    /// whether the `stl_prefix` before it is empty.
     #[inline(never)]
-    fn table_ref(&mut self) -> Result<TableRef> {
-        if self.eat(&Token::LParen) {
+    fn seltab_term(&mut self, first: bool) -> Result<(FromTerm, Option<Expr>, Vec<String>)> {
+        let term = if self.eat(&Token::LParen) {
             // `stl_prefix LP` on the parser stack.
             let guard = self.enter(2)?;
-            // A derived table: `(SELECT …) [AS] alias`.
             if self.check_kw("select") || self.check_kw("with") || self.check_kw("values") {
+                // `LP select RP as on_using`.
                 let select = self.select_boxed()?;
                 drop(guard);
                 self.expect(&Token::RParen)?;
                 let alias = self.opt_alias()?;
-                return Ok(TableRef {
+                FromTerm::One(TableRef {
                     name: String::new(),
                     schema: None,
                     alias,
                     subquery: Some(select),
                     index_hint: None,
                     tvf_args: None,
-                });
-            }
-            // Otherwise the parens wrap a `table-or-subquery` (SQLite allows
-            // redundant parentheses around a single FROM element, e.g.
-            // `((SELECT 1) x)` or `((t))`). Recurse, then require `)`: a `,` or
-            // JOIN keyword here would start a parenthesized *join group*, which
-            // the executor's flat join model does not represent yet, so we let
-            // it surface as a parse error rather than mis-parse it.
-            let mut inner = self.table_ref()?;
-            drop(guard);
-            self.expect(&Token::RParen)?;
-            // An alias written outside the parens overrides any inner one.
-            if let Some(alias) = self.opt_alias()? {
-                inner.alias = Some(alias);
-            }
-            // A trailing index hint binds to the (now un-parenthesized) element.
-            if inner.index_hint.is_none() {
-                inner.index_hint = self.index_hint()?;
-            }
-            return Ok(inner);
-        }
-        // `[schema .] name` — a `.` qualifier names the database to resolve in.
-        let mut name = self.ident()?;
-        let mut schema = None;
-        if self.eat(&Token::Dot) {
-            schema = Some(name);
-            name = self.ident()?;
-        }
-        // A table-valued function: `name(args)` as a FROM source.
-        let tvf_args = if self.eat(&Token::LParen) {
-            // `stl_prefix nm dbnm LP exprlist`.
-            let _g = self.enter(4)?;
-            let mut args = Vec::new();
-            if !self.check(&Token::RParen) {
-                args.push(self.expr()?);
-                while self.eat(&Token::Comma) {
-                    args.push(self.expr()?);
+                })
+            } else {
+                // `LP seltablist RP as on_using`.
+                let inner = self.tables_clause()?;
+                drop(guard);
+                self.expect(&Token::RParen)?;
+                let alias = self.opt_alias()?;
+                let (on, using) = self.on_using()?;
+                if first && alias.is_none() && on.is_none() && using.is_empty() {
+                    return Ok((FromTerm::Flatten(inner), None, Vec::new()));
                 }
+                let table = if inner.joins.is_empty() {
+                    // A single term moves out of the parentheses, taking
+                    // the outer alias (its own is dropped).
+                    let mut t = inner.first;
+                    t.alias = alias;
+                    t
+                } else {
+                    // `SELECT * FROM <join>`, an SF_NestedFrom subquery.
+                    TableRef {
+                        name: String::new(),
+                        schema: None,
+                        alias,
+                        subquery: Some(Box::new(Select {
+                            columns: alloc::vec![ResultColumn::Wildcard],
+                            from: Some(inner),
+                            nested_from: true,
+                            ..Default::default()
+                        })),
+                        index_hint: None,
+                        tvf_args: None,
+                    }
+                };
+                return self.finish_from_term(first, table, on, using);
+            }
+        } else {
+            // `nm dbnm` — a `.` qualifier names the database to resolve in.
+            let mut name = self.ident()?;
+            let mut schema = None;
+            if self.eat(&Token::Dot) {
+                schema = Some(name);
+                name = self.ident()?;
+            }
+            if self.eat(&Token::LParen) {
+                // A table-valued function: `nm dbnm LP exprlist RP as`.
+                let _g = self.enter(4)?;
+                let mut args = Vec::new();
+                if !self.check(&Token::RParen) {
+                    args.push(self.expr()?);
+                    while self.eat(&Token::Comma) {
+                        args.push(self.expr()?);
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                drop(_g);
+                let alias = self.opt_alias()?;
+                FromTerm::One(TableRef {
+                    name,
+                    schema,
+                    alias,
+                    subquery: None,
+                    index_hint: None,
+                    tvf_args: Some(args),
+                })
+            } else {
+                // `nm dbnm as [indexed_by]`.
+                let alias = self.opt_alias()?;
+                let index_hint = self.index_hint()?;
+                FromTerm::One(TableRef {
+                    name,
+                    schema,
+                    alias,
+                    subquery: None,
+                    index_hint,
+                    tvf_args: None,
+                })
+            }
+        };
+        let FromTerm::One(table) = term else {
+            unreachable!("only a parenthesized list flattens")
+        };
+        let (on, using) = self.on_using()?;
+        self.finish_from_term(first, table, on, using)
+    }
+
+    /// `sqlite3SrcListAppendFromTerm`'s check: `ON` / `USING` on the first
+    /// term is `a JOIN clause is required before ON|USING`, raised from the
+    /// reduction the following token triggers.
+    fn finish_from_term(
+        &mut self,
+        first: bool,
+        table: TableRef,
+        on: Option<Expr>,
+        using: Vec<String>,
+    ) -> Result<(FromTerm, Option<Expr>, Vec<String>)> {
+        if first && (on.is_some() || !using.is_empty()) {
+            let kw = if on.is_some() { "ON" } else { "USING" };
+            let msg = alloc::format!("a JOIN clause is required before {kw}");
+            self.defer_reduce_error(msg, None, self.pos);
+        }
+        Ok((FromTerm::One(table), on, using))
+    }
+
+    /// parse.y's `on_using`: `ON expr`, `USING LP idlist RP`, or nothing.
+    fn on_using(&mut self) -> Result<(Option<Expr>, Vec<String>)> {
+        if self.eat_kw("on") {
+            // `stl_prefix nm dbnm as ON expr`.
+            let _g = self.enter(5)?;
+            return Ok((Some(self.expr()?), Vec::new()));
+        }
+        let mut using = Vec::new();
+        if self.eat_kw("using") {
+            self.expect(&Token::LParen)?;
+            using.push(self.ident()?);
+            while self.eat(&Token::Comma) {
+                using.push(self.ident()?);
             }
             self.expect(&Token::RParen)?;
-            Some(args)
-        } else {
-            None
-        };
-        let alias = self.opt_alias()?;
-        let index_hint = self.index_hint()?;
-        Ok(TableRef {
-            name,
-            schema,
-            alias,
-            subquery: None,
-            index_hint,
-            tvf_args,
-        })
+        }
+        Ok((None, using))
     }
 
     /// Parse an optional `INDEXED BY name` / `NOT INDEXED` hint after a table.
@@ -2004,7 +2427,7 @@ impl Parser {
     /// name, so a reserved keyword there is a syntax error; a `;`/end-of-input
     /// simply means no name was given.
     fn opt_transaction_name(&mut self) -> Result<()> {
-        if matches!(self.peek(), Some(Token::Word(_)) | Some(Token::Ident(_))) {
+        if is_id_like(self.peek()) {
             let _ = self.ident()?;
         }
         Ok(())
@@ -2026,7 +2449,7 @@ impl Parser {
                 } else if self.eat_kw("rollback") {
                     OnConflict::Rollback
                 } else {
-                    let _ = self.advance(); // ABORT
+                    self.expect_kw("abort")?;
                     OnConflict::Abort
                 };
             }
@@ -2037,6 +2460,12 @@ impl Parser {
         }
         self.expect_kw("into")?;
         let (schema, table) = self.qualified_name()?;
+        // `xfullname ::= nm [DOT nm] AS nm`.
+        let alias = if self.eat_kw("as") {
+            Some(self.ident()?)
+        } else {
+            None
+        };
         let mut columns = Vec::new();
         if self.eat(&Token::LParen) {
             columns.push(self.ident()?);
@@ -2051,16 +2480,41 @@ impl Parser {
             InsertSource::DefaultValues
         } else if self.check_kw("select") || self.check_kw("with") {
             InsertSource::Select(self.select_boxed()?)
-        } else {
-            self.expect_kw("values")?;
-            let mut rows = Vec::new();
-            rows.push(self.value_row()?);
-            while self.eat(&Token::Comma) {
-                rows.push(self.value_row()?);
+        } else if self.check_kw("values") {
+            // parse.y's INSERT takes any `select`: a VALUES list may continue
+            // as a compound (`VALUES(1),(2) UNION SELECT 3`). A plain list
+            // stays a VALUES source.
+            let sel = self.select()?;
+            if sel.values_rows > 0
+                && sel.values_rows == sel.compound.len() + 1
+                && sel.compound.iter().all(|(_, a)| a.compound.is_empty())
+            {
+                let row = |s: Select| -> Vec<Expr> {
+                    s.columns
+                        .into_iter()
+                        .filter_map(|c| match c {
+                            ResultColumn::Expr { expr, .. } => Some(expr),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                let mut sel = sel;
+                let arms = core::mem::take(&mut sel.compound);
+                let mut rows = alloc::vec![row(sel)];
+                rows.extend(arms.into_iter().map(|(_, a)| row(a)));
+                InsertSource::Values(rows)
+            } else {
+                InsertSource::Select(Box::new(sel))
             }
-            InsertSource::Values(rows)
+        } else {
+            return Err(self.syntax_error(self.pos));
         };
-        let upsert = self.upsert_clause()?;
+        // `DEFAULT VALUES returning`: no upsert.
+        let upsert = if matches!(source, InsertSource::DefaultValues) {
+            Vec::new()
+        } else {
+            self.upsert_clause()?
+        };
         // A trigger body's INSERT may not use RETURNING — `cannot use RETURNING in
         // a trigger` (a fixed message, unlike the `near "RETURNING"` that a body
         // UPDATE/DELETE RETURNING gives). Recorded for deferred surfacing.
@@ -2079,6 +2533,7 @@ impl Parser {
             on_conflict_explicit,
             upsert,
             returning,
+            alias,
         })
     }
 
@@ -2086,18 +2541,52 @@ impl Parser {
     fn upsert_clause(&mut self) -> Result<Vec<Upsert>> {
         let mut clauses = Vec::new();
         // SQLite permits a chain of `ON CONFLICT … DO …` clauses with distinct
-        // targets; only the last may be target-less.
+        // targets; only the last may be target-less (parse.y: a target-less
+        // clause is followed by `returning` only).
         while self.eat_kw("on") {
             self.expect_kw("conflict")?;
             let mut target = Vec::new();
             let mut target_spans = Vec::new();
+            let mut target_exprs = Vec::new();
+            let mut all_columns = true;
             let mut target_where = None;
-            if self.eat(&Token::LParen) {
-                target_spans.push(self.next_span());
-                target.push(self.ident()?);
-                while self.eat(&Token::Comma) {
-                    target_spans.push(self.next_span());
-                    target.push(self.ident()?);
+            let has_target = self.eat(&Token::LParen);
+            if has_target {
+                // `LP sortlist RP where_opt`.
+                loop {
+                    let span = self.next_span();
+                    let e = self.expr()?;
+                    let _ = self.eat_kw("asc") || self.eat_kw("desc");
+                    if self.eat_kw("nulls") && !self.eat_kw("first") {
+                        self.expect_kw("last")?;
+                    }
+                    match e {
+                        Expr::Column {
+                            schema: None,
+                            table: None,
+                            column,
+                            quoted,
+                            span: cspan,
+                        } => {
+                            target_exprs.push(Expr::Column {
+                                schema: None,
+                                table: None,
+                                column: column.clone(),
+                                quoted,
+                                span: cspan,
+                            });
+                            target_spans.push(span);
+                            // Moved: the name keeps its rename-map identity.
+                            target.push(column);
+                        }
+                        e => {
+                            all_columns = false;
+                            target_exprs.push(e);
+                        }
+                    }
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
                 }
                 self.expect(&Token::RParen)?;
                 if self.eat_kw("where") {
@@ -2110,16 +2599,7 @@ impl Parser {
             } else {
                 self.expect_kw("update")?;
                 self.expect_kw("set")?;
-                let mut assignments = Vec::new();
-                loop {
-                    let col = self.ident()?;
-                    self.expect(&Token::Eq)?;
-                    let value = self.expr()?;
-                    assignments.push((col, value));
-                    if !self.eat(&Token::Comma) {
-                        break;
-                    }
-                }
+                let assignments = self.upsert_setlist()?;
                 let where_clause = if self.eat_kw("where") {
                     Some(self.expr()?)
                 } else {
@@ -2130,14 +2610,63 @@ impl Parser {
                     where_clause,
                 }
             };
+            if !all_columns {
+                // An expression target: only `target_exprs` describes it.
+                target.clear();
+                target_spans.clear();
+            }
             clauses.push(Upsert {
                 target,
                 target_where,
                 action,
                 target_spans,
+                target_exprs,
             });
+            if !has_target {
+                break;
+            }
         }
         Ok(clauses)
+    }
+
+    /// The `setlist` of an upsert's `DO UPDATE SET`: `nm = expr` and
+    /// `(idlist) = expr` items, a row value split into one assignment per
+    /// column.
+    fn upsert_setlist(&mut self) -> Result<Vec<(String, Expr)>> {
+        let mut assignments = Vec::new();
+        loop {
+            if self.eat(&Token::LParen) {
+                let mut cols = alloc::vec![self.ident()?];
+                while self.eat(&Token::Comma) {
+                    cols.push(self.ident()?);
+                }
+                self.expect(&Token::RParen)?;
+                self.expect(&Token::Eq)?;
+                let exprs = match self.expr()? {
+                    Expr::RowValue(v) => v,
+                    Expr::Subquery(_) if cols.len() > 1 => {
+                        return Err(Error::Unsupported("upsert row-value subquery"));
+                    }
+                    e => alloc::vec![e],
+                };
+                if cols.len() != exprs.len() {
+                    // sqlite3ExprListAppendVector, from the reduction.
+                    let msg =
+                        alloc::format!("{} columns assigned {} values", cols.len(), exprs.len());
+                    self.defer_reduce_error(msg, None, self.pos);
+                }
+                assignments.extend(cols.into_iter().zip(exprs));
+            } else {
+                let col = self.ident()?;
+                self.expect(&Token::Eq)?;
+                let value = self.expr()?;
+                assignments.push((col, value));
+            }
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(assignments)
     }
 
     /// Parse an optional `RETURNING <result columns>`; empty when absent.
@@ -2149,16 +2678,6 @@ impl Parser {
         cols.push(self.result_column()?);
         while self.eat(&Token::Comma) {
             cols.push(self.result_column()?);
-        }
-        // SQLite forbids a `TABLE.*` wildcard in `RETURNING` (a bare `*` is
-        // fine), rejecting it at prepare time for INSERT/UPDATE/DELETE alike.
-        if cols
-            .iter()
-            .any(|c| matches!(c, ResultColumn::TableWildcard(_)))
-        {
-            return Err(Error::Error(
-                "RETURNING may not use \"TABLE.*\" wildcards".into(),
-            ));
         }
         Ok(cols)
     }
@@ -2236,27 +2755,26 @@ impl Parser {
                 }
                 self.expect(&Token::RParen)?;
                 self.expect(&Token::Eq)?;
-                self.expect(&Token::LParen)?;
-                if self.check_kw("select") || self.check_kw("values") || self.check_kw("with") {
-                    let select = self.select_boxed()?;
-                    self.expect(&Token::RParen)?;
+                // `LP idlist RP EQ expr`: any expression, a row value of
+                // the same width or a subquery in practice.
+                let value = self.expr()?;
+                if let Expr::Subquery(select) = value {
                     row_assignment_at.push(assignments.len());
                     row_assignments.push((cols, select));
                 } else {
-                    let mut exprs = alloc::vec![self.expr()?];
-                    while self.eat(&Token::Comma) {
-                        exprs.push(self.expr()?);
-                    }
-                    self.expect(&Token::RParen)?;
+                    let exprs = match value {
+                        Expr::RowValue(v) => v,
+                        e => alloc::vec![e],
+                    };
                     if cols.len() != exprs.len() {
-                        // SQLite reports this as a semantic error (no parse
-                        // location), with the same wording it uses when a
-                        // `(c1,…) = (SELECT …)` row value has the wrong width.
-                        return Err(Error::Error(alloc::format!(
+                        // sqlite3ExprListAppendVector, from the `setlist`
+                        // reduction the next token triggers.
+                        let msg = alloc::format!(
                             "{} columns assigned {} values",
                             cols.len(),
                             exprs.len()
-                        )));
+                        );
+                        self.defer_reduce_error(msg, None, self.pos);
                     }
                     for (c, e) in cols.into_iter().zip(exprs) {
                         assignments.push((c, e));
@@ -2461,16 +2979,6 @@ impl Parser {
         // schema agrees the bare table name resolves there, so the qualifier is
         // dropped; the caret points at the trigger name (`%T` of `pName`).
         let (table_schema, table) = self.qualified_name()?;
-        if let Some(tsch) = &table_schema
-            && !temp
-            && !self.schema_text
-            && !tsch.eq_ignore_ascii_case(schema.as_deref().unwrap_or("main"))
-        {
-            return Err(Error::ParseAt(
-                format!("trigger {name} cannot reference objects in database {tsch}"),
-                name_off,
-            ));
-        }
         if self.eat_kw("for") {
             self.expect_kw("each")?;
             self.expect_kw("row")?;
@@ -2481,7 +2989,20 @@ impl Parser {
             None
         };
         self.expect_kw("begin")?;
+        // sqlite3BeginTrigger, from the reduction at BEGIN.
+        if let Some(tsch) = &table_schema
+            && !temp
+            && !self.schema_text
+            && !tsch.eq_ignore_ascii_case(schema.as_deref().unwrap_or("main"))
+        {
+            return Err(Error::ParseAt(
+                format!("trigger {name} cannot reference objects in database {tsch}"),
+                name_off,
+            ));
+        }
         let mut body = Vec::new();
+        let mut deferred_error = None;
+        let reg_before = self.register_ref.is_some();
         // The trigger-step grammar forbids the UPDATE/DELETE row-limit extension.
         // Flag the body so those record (not throw) a deferred ORDER BY/LIMIT
         // syntax error: SQLite resolves the trigger target before parsing the
@@ -2492,8 +3013,34 @@ impl Parser {
         let prev_body_err_temp = self.trigger_body_err_temp.take();
         self.in_trigger_body = true;
         while !self.check_kw("end") && !self.at_end() {
-            let stmt = self.statement()?;
-            body.push(stmt);
+            // `trigger_cmd_list ::= trigger_cmd_list trigger_cmd SEMI`.
+            let step = self.statement().and_then(|stmt| {
+                if self.check(&Token::Semicolon) {
+                    Ok(stmt)
+                } else {
+                    Err(self.syntax_error(self.pos))
+                }
+            });
+            match step {
+                Ok(stmt) => body.push(stmt),
+                Err(e) => {
+                    // An error in the body comes after sqlite3BeginTrigger's
+                    // checks: deferred past them.
+                    self.in_trigger_body = prev_in_body;
+                    let trigger = self.tokens.len() + 1; // never the error's token
+                    match self.defer_tail_error(e, trigger, reg_before) {
+                        Ok(d) => {
+                            deferred_error = Some(d);
+                            break;
+                        }
+                        Err(e) => {
+                            self.trigger_body_err = prev_body_err;
+                            self.trigger_body_err_temp = prev_body_err_temp;
+                            return Err(e);
+                        }
+                    }
+                }
+            }
             // Each body statement is terminated by a semicolon.
             let _ = self.eat(&Token::Semicolon);
         }
@@ -2506,6 +3053,24 @@ impl Parser {
         // `near "END": syntax error` in SQLite. Like the other body-grammar errors
         // it is deferred (recorded, not thrown) so a missing-table / system-table /
         // timing error on the target still outranks it. `self.pos` is at `END` here.
+        if deferred_error.is_none() {
+            deferred_error = self.take_tail_reduce_error(reg_before);
+        } else {
+            // The input is consumed: the body ends at the error.
+            return Ok(CreateTrigger {
+                if_not_exists,
+                schema,
+                name,
+                timing,
+                event,
+                table,
+                when,
+                body,
+                body_error,
+                body_error_temp,
+                deferred_error,
+            });
+        }
         if body.is_empty() && body_error.is_none() {
             body_error = Some(self.near_msg(self.pos));
         }
@@ -2524,20 +3089,18 @@ impl Parser {
             body,
             body_error,
             body_error_temp,
+            deferred_error,
         })
     }
 
     fn create_view(&mut self) -> Result<CreateView> {
         let if_not_exists = self.if_not_exists()?;
         let (schema, name) = self.qualified_name()?;
-        let mut columns = Vec::new();
-        if self.eat(&Token::LParen) {
-            columns.push(self.ident()?);
-            while self.eat(&Token::Comma) {
-                columns.push(self.ident()?);
-            }
-            self.expect(&Token::RParen)?;
-        }
+        let columns = if self.check(&Token::LParen) {
+            self.paren_columns()?
+        } else {
+            Vec::new()
+        };
         self.expect_kw("as")?;
         let select = self.select_boxed()?;
         Ok(CreateView {
@@ -2560,12 +3123,15 @@ impl Parser {
             // evaluate them as expressions. Capture each comma-separated argument
             // as a string, reassembling the raw token text. A bare comma at depth
             // zero separates arguments; nested parentheses are kept within an arg.
-            if !self.check(&Token::RParen) {
-                loop {
-                    args.push(self.vtab_arg()?);
-                    if !self.eat(&Token::Comma) {
-                        break;
-                    }
+            // An empty argument is dropped (`addArgumentToVtab` adds only
+            // one that has a token).
+            loop {
+                let arg = self.vtab_arg()?;
+                if !arg.is_empty() {
+                    args.push(arg);
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
                 }
             }
             self.expect(&Token::RParen)?;
@@ -2613,11 +3179,9 @@ impl Parser {
                 _ => {}
             }
         }
-        let text = String::from(self.source.get(start..end).unwrap_or("").trim());
-        if text.is_empty() {
-            return Err(self.err("empty virtual-table argument"));
-        }
-        Ok(text)
+        Ok(String::from(
+            self.source.get(start..end).unwrap_or("").trim(),
+        ))
     }
 
     fn if_not_exists(&mut self) -> Result<bool> {
@@ -2633,6 +3197,85 @@ impl Parser {
     fn create_table(&mut self) -> Result<CreateTable> {
         let if_not_exists = self.if_not_exists()?;
         let (schema, name) = self.qualified_name()?;
+        // sqlite3StartTable runs from the reduction the next token (`(` or
+        // `AS`) triggers: an error in the rest of the statement is deferred
+        // past its checks.
+        let trigger = self.pos;
+        let reg_before = self.register_ref.is_some();
+        // The originals move into the statement (the rename map knows them
+        // by address); the copies only name a statement that failed.
+        let (schema_copy, name_copy) = (schema.clone(), name.clone());
+        match self.create_table_rest(if_not_exists, schema, name) {
+            Ok(mut ct) => {
+                ct.deferred_error = self.take_tail_reduce_error(reg_before);
+                Ok(ct)
+            }
+            Err(e) => {
+                let d = self.defer_tail_error(e, trigger, reg_before)?;
+                Ok(CreateTable {
+                    if_not_exists,
+                    name: name_copy,
+                    schema: schema_copy,
+                    deferred_error: Some(d),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    /// A reduce-time error recorded since `reg_before` (whether one was
+    /// recorded before the tail of the statement began), moved out of the
+    /// statement-level slot.
+    fn take_tail_reduce_error(&mut self, reg_before: bool) -> Option<(String, Option<usize>)> {
+        if reg_before || !self.defer_tail {
+            return None;
+        }
+        self.register_ref.take().map(|r| (r.msg, r.offset))
+    }
+
+    /// The error `e` of a statement's tail that SQLite reports only after a
+    /// schema check run by the reduction the token at `trigger` triggers:
+    /// as `(message, offset)`, with the rest of the input consumed — unless
+    /// the error is at that very token (then the syntax error wins) or is
+    /// not a parse error.
+    fn defer_tail_error(
+        &mut self,
+        e: Error,
+        trigger: usize,
+        reg_before: bool,
+    ) -> Result<(String, Option<usize>)> {
+        let e = if !reg_before && self.register_ref.is_some() {
+            let r = self.apply_register_ref(Err(e)).expect_err("an error");
+            self.register_ref = None;
+            r
+        } else {
+            e
+        };
+        let at_trigger = match (&e, self.tokens.get(trigger)) {
+            (Error::ParseAt(_, o), Some(t)) => *o == t.start,
+            (Error::Parse(_), None) => true,
+            _ => false,
+        };
+        if at_trigger || self.in_trigger_body || !self.defer_tail {
+            return Err(e);
+        }
+        // Only a located error: an unterminated statement ("incomplete
+        // input") is still reported as such by every entry point.
+        let d = match e {
+            Error::ParseAt(m, o) => (m, Some(o)),
+            e => return Err(e),
+        };
+        self.pos = self.tokens.len();
+        Ok(d)
+    }
+
+    /// [`create_table`](Self::create_table) past the table name.
+    fn create_table_rest(
+        &mut self,
+        if_not_exists: bool,
+        schema: Option<String>,
+        name: String,
+    ) -> Result<CreateTable> {
         // `CREATE TABLE name AS SELECT …`.
         if self.eat_kw("as") {
             let select = self.select_boxed()?;
@@ -2640,12 +3283,8 @@ impl Parser {
                 if_not_exists,
                 name,
                 schema,
-                columns: Vec::new(),
-                constraints: Vec::new(),
-                bad_table_option: None,
-                without_rowid: false,
-                strict: false,
                 as_select: Some(select),
+                ..Default::default()
             });
         }
         self.expect(&Token::LParen)?;
@@ -2659,8 +3298,47 @@ impl Parser {
             // syntax error rather than a constraint-only table.
             if self.starts_table_constraint() && !columns.is_empty() {
                 seen_constraint = true;
-                if let Some(tc) = self.table_constraint()? {
-                    constraints.push(tc);
+                self.pk_autoinc = false;
+                self.pk_list_err = None;
+                match self.table_constraint()? {
+                    Some(TableConstraint::PrimaryKey(cols, oc)) if self.pk_autoinc => {
+                        // `PRIMARY KEY(x AUTOINCREMENT)` (sqlite3AddPrimaryKey):
+                        // only a single INTEGER column (its sort order does
+                        // not matter here), which is then the rowid alias.
+                        let col = match cols.as_slice() {
+                            [(name, _)] => columns.iter_mut().find(|c: &&mut ColumnDef| {
+                                c.name.eq_ignore_ascii_case(name)
+                                    && c.type_name
+                                        .as_deref()
+                                        .is_some_and(|t| t.eq_ignore_ascii_case("integer"))
+                            }),
+                            _ => None,
+                        };
+                        match col {
+                            Some(c) => c.constraints.push(ColumnConstraint::PrimaryKey {
+                                descending: false,
+                                autoincrement: true,
+                                on_conflict: oc,
+                            }),
+                            None => self.defer_reduce_error(
+                                String::from(
+                                    "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY",
+                                ),
+                                None,
+                                self.pos,
+                            ),
+                        }
+                    }
+                    Some(tc) => constraints.push(tc),
+                    None => {}
+                }
+                if let Some(msg) = self.pk_list_err.take() {
+                    self.defer_reduce_error(msg, None, self.pos);
+                }
+                // `conslist ::= conslist tconscomma tcons`: the comma between
+                // table constraints is optional.
+                if self.starts_table_constraint() {
+                    continue;
                 }
             } else if seen_constraint {
                 // Once a table constraint appears every following item must also be
@@ -2686,6 +3364,10 @@ impl Parser {
         let mut without_rowid = false;
         let mut strict = false;
         let mut bad_table_option = None;
+        // `table_option_set ::= table_option_set COMMA table_option` with an
+        // empty set: a leading comma is allowed, and every comma must be
+        // followed by an option.
+        let mut need_option = self.eat(&Token::Comma);
         loop {
             // The first unrecognized option wins: once recorded, the rest of the
             // list is still consumed (so the statement parses to a clean end) but
@@ -2709,10 +3391,21 @@ impl Parser {
                 if ok {
                     bad_table_option = Some(name);
                 }
+            } else if need_option {
+                return Err(self.syntax_error(self.pos));
             } else {
                 break;
             }
-            if !self.eat(&Token::Comma) {
+            if bad_table_option.is_some() {
+                // The `table_option` reduction raised "unknown table
+                // option": SQLite parses no further.
+                while !self.at_end() && !self.check(&Token::Semicolon) {
+                    self.pos += 1;
+                }
+                break;
+            }
+            need_option = self.eat(&Token::Comma);
+            if !need_option {
                 break;
             }
             // A comma must be followed by another option; at end-of-input the
@@ -2731,6 +3424,7 @@ impl Parser {
             strict,
             bad_table_option,
             as_select: None,
+            deferred_error: None,
         })
     }
 
@@ -2747,33 +3441,29 @@ impl Parser {
         };
         // Optional type name: one or more bare words, optionally with (n[,m]).
         let mut type_name = None;
-        if matches!(self.peek(), Some(Token::Word(_)) | Some(Token::Ident(_)))
-            && !is_column_constraint_kw(self.peek())
-        {
+        // GENERATED / ALWAYS fall back to type words here (the column
+        // constraint they would start comes after the type).
+        if self.at_ids() {
             // Capture the type's verbatim source span — including any
             // `(length[, scale])` — so `VARCHAR(10)` / `DECIMAL(4,2)` keep
             // their parameters, as SQLite reports them in table_info. A quoted
             // type name (`"weird type"`) is accepted too.
             let start_pos = self.pos;
             let start = self.tokens.get(self.pos).map(|s| s.start);
+            // `typename ::= ids+`, then `[LP signed [COMMA signed] RP]`.
             self.advance(); // first type word
-            while matches!(self.peek(), Some(Token::Word(_)) | Some(Token::Ident(_)))
-                && !is_column_constraint_kw(self.peek())
-            {
+            while self.at_ids() {
                 self.advance();
             }
             let had_paren = self.eat(&Token::LParen);
             if had_paren {
-                while !self.check(&Token::RParen) && !self.at_end() {
-                    self.advance();
-                }
-                self.expect(&Token::RParen)?;
+                self.type_size()?;
             }
             // A lone quoted identifier (`"weird type"`) is the unquoted token
             // value; everything else is the verbatim span (preserving `(10)`).
             let single_ident = (!had_paren && self.pos == start_pos + 1)
                 .then(|| match &self.tokens[start_pos].token {
-                    Token::Ident(s) => Some(s.clone()),
+                    Token::Ident(s) | Token::Str(s) => Some(s.clone()),
                     _ => None,
                 })
                 .flatten();
@@ -2782,6 +3472,22 @@ impl Parser {
                     Some(String::from(self.source[s..last.end].trim()))
                 }
                 _ => None,
+            });
+            // sqlite3AddColumn: a type ending in "GENERATED ALWAYS" (16 or
+            // more bytes) loses those words, the start of `GENERATED ALWAYS
+            // AS (…)`.
+            type_name = type_name.and_then(|t| {
+                let mut t = t.as_str();
+                let ends = |t: &str, w: &str| {
+                    t.len() >= w.len() && t[t.len() - w.len()..].eq_ignore_ascii_case(w)
+                };
+                if t.len() >= 16 && ends(t, "always") {
+                    t = t[..t.len() - 6].trim_end();
+                    if t.len() >= 9 && ends(t, "generated") {
+                        t = t[..t.len() - 9].trim_end();
+                    }
+                }
+                (!t.is_empty()).then(|| String::from(t))
             });
         }
         let mut constraints = Vec::new();
@@ -2802,21 +3508,46 @@ impl Parser {
                     let _ = self.eat_kw("asc");
                     false
                 };
-                let on_conflict = self.eat_conflict_clause();
+                let on_conflict = self.eat_conflict_clause()?;
                 let autoincrement = self.eat_kw("autoincrement");
                 constraints.push(ColumnConstraint::PrimaryKey {
                     descending,
                     autoincrement,
                     on_conflict,
                 });
+            } else if self.check_kw("not")
+                && matches!(self.tokens.get(self.pos + 1).map(|s| &s.token),
+                    Some(Token::Word(w)) if w.eq_ignore_ascii_case("deferrable"))
+                || self.check_kw("deferrable")
+            {
+                // `defer_subclause` as a column constraint: it applies to the
+                // column's last REFERENCES (`sqlite3DeferForeignKey`).
+                let not = self.eat_kw("not");
+                self.expect_kw("deferrable")?;
+                let mut deferred = false;
+                if self.eat_kw("initially") {
+                    deferred = self.eat_kw("deferred");
+                    if !deferred {
+                        self.expect_kw("immediate")?;
+                    }
+                }
+                if let Some(ColumnConstraint::References(fk)) = constraints
+                    .iter_mut()
+                    .rev()
+                    .find(|c| matches!(c, ColumnConstraint::References(_)))
+                {
+                    fk.initially_deferred = deferred && !not;
+                }
             } else if self.eat_kw("not") {
                 self.expect_kw("null")?;
-                let on_conflict = self.eat_conflict_clause();
+                let on_conflict = self.eat_conflict_clause()?;
                 constraints.push(ColumnConstraint::NotNull(on_conflict));
             } else if self.eat_kw("null") {
-                // A bare NULL (explicitly nullable): no constraint to record.
+                // A bare NULL (explicitly nullable): no constraint to record
+                // (`NULL onconf`).
+                self.eat_conflict_clause()?;
             } else if self.eat_kw("unique") {
-                let on_conflict = self.eat_conflict_clause();
+                let on_conflict = self.eat_conflict_clause()?;
                 constraints.push(ColumnConstraint::Unique(on_conflict));
             } else if self.eat_kw("default") {
                 // Capture the value's verbatim source text (what SQLite reproduces in
@@ -2841,7 +3572,7 @@ impl Parser {
                 };
                 constraints.push(ColumnConstraint::Default(e, text));
             } else if self.eat_kw("collate") {
-                constraints.push(ColumnConstraint::Collate(self.ident()?));
+                constraints.push(ColumnConstraint::Collate(self.ids()?));
             } else if self.eat_kw("check") {
                 self.expect(&Token::LParen)?;
                 let start = self.tokens.get(self.pos).map(|s| s.start);
@@ -2853,7 +3584,8 @@ impl Parser {
                 let fk = self.parse_fk_clause(alloc::vec![name.clone()])?;
                 constraints.push(ColumnConstraint::References(fk));
             } else if self.eat_kw("generated") {
-                let _ = self.eat_kw("always");
+                // `ccons ::= GENERATED ALWAYS AS generated`.
+                self.expect_kw("always")?;
                 self.expect_kw("as")?;
                 constraints.push(self.generated_column()?);
             } else if self.eat_kw("as") {
@@ -2894,6 +3626,18 @@ impl Parser {
             || self.check_kw("foreign")
     }
 
+    /// The source text from the token at index `first` through the last
+    /// token consumed.
+    fn span_from(&self, first: usize) -> String {
+        match (
+            self.tokens.get(first),
+            self.pos.checked_sub(1).and_then(|i| self.tokens.get(i)),
+        ) {
+            (Some(a), Some(b)) if a.start <= b.end => String::from(&self.source[a.start..b.end]),
+            _ => String::new(),
+        }
+    }
+
     /// The verbatim source text from byte offset `start` up to the end of the
     /// most recently consumed token — used to capture a CHECK expression's text
     /// exactly as written (SQLite reports it in the violation message).
@@ -2919,14 +3663,32 @@ impl Parser {
         } else {
             None
         };
+        // `tcons ::= CONSTRAINT nm` stands alone too.
+        if name.is_some()
+            && !(self.check_kw("primary")
+                || self.check_kw("unique")
+                || self.check_kw("check")
+                || self.check_kw("foreign"))
+        {
+            return Ok(None);
+        }
         if self.eat_kw("primary") {
             self.expect_kw("key")?;
             let cols = self.paren_columns_dir()?;
-            let oc = self.eat_conflict_clause();
+            let oc = self.eat_conflict_clause()?;
             Ok(Some(TableConstraint::PrimaryKey(cols, oc)))
         } else if self.eat_kw("unique") {
+            let at = self.pos;
             let cols = self.paren_columns_dir()?;
-            let oc = self.eat_conflict_clause();
+            if self.pk_autoinc {
+                // `UNIQUE ( sortlist )` takes no AUTOINCREMENT.
+                self.pk_autoinc = false;
+                let i = (at..self.pos)
+                    .rfind(|&i| matches!(&self.tokens[i].token, Token::Word(w) if w.eq_ignore_ascii_case("autoincrement")))
+                    .unwrap_or(self.pos);
+                return Err(self.syntax_error(i));
+            }
+            let oc = self.eat_conflict_clause()?;
             Ok(Some(TableConstraint::Unique(cols, oc)))
         } else if self.eat_kw("check") {
             self.expect(&Token::LParen)?;
@@ -2935,6 +3697,9 @@ impl Parser {
             // The label is the constraint name if given, else the verbatim expr.
             let label = name.or_else(|| self.span_text(start));
             self.expect(&Token::RParen)?;
+            // `tcons ::= CHECK LP expr RP onconf` (the conflict clause is
+            // parsed and ignored).
+            self.eat_conflict_clause()?;
             Ok(Some(TableConstraint::Check(e, label)))
         } else if self.eat_kw("foreign") {
             self.expect_kw("key")?;
@@ -2949,9 +3714,10 @@ impl Parser {
 
     /// Parse an optional `ON CONFLICT <action>` clause, returning the action (or
     /// `Abort`, the default, when absent).
-    fn eat_conflict_clause(&mut self) -> OnConflict {
+    fn eat_conflict_clause(&mut self) -> Result<OnConflict> {
+        // `onconf ::= ON CONFLICT resolvetype`.
         if self.eat_kw("on") {
-            let _ = self.eat_kw("conflict");
+            self.expect_kw("conflict")?;
             let action = if self.eat_kw("replace") {
                 OnConflict::Replace
             } else if self.eat_kw("ignore") {
@@ -2961,12 +3727,12 @@ impl Parser {
             } else if self.eat_kw("rollback") {
                 OnConflict::Rollback
             } else {
-                let _ = self.eat_kw("abort");
+                self.expect_kw("abort")?;
                 OnConflict::Abort
             };
-            return action;
+            return Ok(action);
         }
-        OnConflict::Abort
+        Ok(OnConflict::Abort)
     }
 
     /// Parse the tail of a `REFERENCES` clause (target table, optional parent
@@ -2982,54 +3748,62 @@ impl Parser {
         let mut on_delete = FkAction::default();
         let mut on_update = FkAction::default();
         let mut initially_deferred = false;
+        // `refargs`: `MATCH nm` and `ON INSERT|DELETE|UPDATE refact`.
         loop {
             if self.eat_kw("on") {
-                let is_delete = self.eat_kw("delete");
-                if !is_delete {
-                    let _ = self.eat_kw("update");
-                }
+                let which = if self.eat_kw("insert") {
+                    0
+                } else if self.eat_kw("delete") {
+                    1
+                } else {
+                    self.expect_kw("update")?;
+                    2
+                };
+                // `refact ::= SET NULL | SET DEFAULT | CASCADE | RESTRICT |
+                // NO ACTION`.
                 let action = if self.eat_kw("set") {
                     if self.eat_kw("null") {
                         FkAction::SetNull
                     } else {
-                        let _ = self.eat_kw("default");
+                        self.expect_kw("default")?;
                         FkAction::SetDefault
                     }
                 } else if self.eat_kw("cascade") {
                     FkAction::Cascade
                 } else if self.eat_kw("restrict") {
                     FkAction::Restrict
-                } else if self.eat_kw("no") {
-                    let _ = self.eat_kw("action");
-                    FkAction::NoAction
                 } else {
+                    self.expect_kw("no")?;
+                    self.expect_kw("action")?;
                     FkAction::NoAction
                 };
-                if is_delete {
-                    on_delete = action;
-                } else {
-                    on_update = action;
+                match which {
+                    1 => on_delete = action,
+                    2 => on_update = action,
+                    // `ON INSERT` is parsed and ignored (parse.y).
+                    _ => {}
                 }
             } else if self.eat_kw("match") {
-                let _ = self.advance();
-            } else if self.eat_kw("not") {
-                // `NOT DEFERRABLE [INITIALLY …]` — always checked immediately.
-                let _ = self.eat_kw("deferrable");
-                if self.eat_kw("initially") {
-                    let _ = self.advance();
-                }
-                initially_deferred = false;
-            } else if self.eat_kw("deferrable") {
-                // `DEFERRABLE` defaults to `INITIALLY IMMEDIATE`; only
-                // `INITIALLY DEFERRED` actually defers the check to COMMIT.
-                if self.eat_kw("initially") {
-                    initially_deferred = self.eat_kw("deferred");
-                    if !initially_deferred {
-                        let _ = self.eat_kw("immediate");
-                    }
-                }
+                let _ = self.ident()?;
             } else {
                 break;
+            }
+        }
+        // `defer_subclause`: `[NOT] DEFERRABLE [INITIALLY DEFERRED|IMMEDIATE]`.
+        if self.check_kw("deferrable")
+            || (self.check_kw("not")
+                && matches!(self.tokens.get(self.pos + 1).map(|s| &s.token),
+                    Some(Token::Word(w)) if w.eq_ignore_ascii_case("deferrable")))
+        {
+            let not = self.eat_kw("not");
+            self.expect_kw("deferrable")?;
+            if self.eat_kw("initially") {
+                let deferred = self.eat_kw("deferred");
+                if !deferred {
+                    self.expect_kw("immediate")?;
+                }
+                // Only `DEFERRABLE INITIALLY DEFERRED` defers the check.
+                initially_deferred = deferred && !not;
             }
         }
         Ok(ForeignKey {
@@ -3043,15 +3817,30 @@ impl Parser {
     }
 
     /// A parenthesized column list, tolerating per-column `COLLATE`/`ASC`/`DESC`.
+    /// parse.y's `LP eidlist RP`: names, each with an optional `COLLATE`
+    /// and sort order — which `parserAddExprIdListTerm` rejects (outside
+    /// schema text) with `syntax error after column name "X"`, raised from
+    /// the term's reduction.
     fn paren_columns(&mut self) -> Result<Vec<String>> {
         self.expect(&Token::LParen)?;
         let mut names = Vec::new();
         loop {
+            let at = self.pos;
             names.push(self.ident()?);
+            let mut decorated = false;
             if self.eat_kw("collate") {
-                let _ = self.ident()?;
+                let _ = self.ids()?;
+                decorated = true;
             }
-            let _ = self.eat_kw("asc") || self.eat_kw("desc");
+            decorated |= self.eat_kw("asc") || self.eat_kw("desc");
+            if decorated && !self.schema_text {
+                let s = &self.tokens[at];
+                let msg = alloc::format!(
+                    "syntax error after column name \"{}\"",
+                    &self.source[s.start..s.end]
+                );
+                self.defer_reduce_error(msg, None, self.pos);
+            }
             if !self.eat(&Token::Comma) {
                 break;
             }
@@ -3064,26 +3853,66 @@ impl Parser {
     /// `ASC`/`DESC` direction as `(name, descending)`. Used for a table-level
     /// `PRIMARY KEY`, whose per-column direction orders a `WITHOUT ROWID`
     /// table's clustered b-tree.
+    ///
+    /// parse.y gives these a `sortlist`: a term that is not a column name
+    /// (`expressions prohibited in PRIMARY KEY and UNIQUE constraints`) or
+    /// that has `NULLS FIRST|LAST` (`unsupported use of NULLS …`) is an
+    /// error of the constraint's reduction.
     fn paren_columns_dir(&mut self) -> Result<Vec<(String, bool)>> {
         self.expect(&Token::LParen)?;
         let mut cols = Vec::new();
+        // sqlite3CreateIndex checks the NULLS first, then the expressions.
+        let mut nulls_err: Option<String> = None;
+        let mut expr_err: Option<String> = None;
         loop {
-            let name = self.ident()?;
-            if self.eat_kw("collate") {
-                let _ = self.ident()?;
-            }
+            let e = self.expr()?;
             let descending = if self.eat_kw("desc") {
                 true
             } else {
                 let _ = self.eat_kw("asc");
                 false
             };
-            cols.push((name, descending));
+            if self.eat_kw("nulls") {
+                let first = self.eat_kw("first");
+                if !first {
+                    self.expect_kw("last")?;
+                }
+                nulls_err.get_or_insert_with(|| {
+                    alloc::format!(
+                        "unsupported use of NULLS {}",
+                        if first { "FIRST" } else { "LAST" }
+                    )
+                });
+            }
+            // Moved, not cloned: the name keeps its rename-map identity.
+            let base = match e {
+                Expr::Collate { expr, .. } => *expr,
+                e => e,
+            };
+            match base {
+                Expr::Column {
+                    schema: None,
+                    table: None,
+                    column,
+                    ..
+                } => cols.push((column, descending)),
+                Expr::Literal(Literal::Str(z)) => cols.push((z, descending)),
+                _ => {
+                    expr_err.get_or_insert_with(|| {
+                        String::from("expressions prohibited in PRIMARY KEY and UNIQUE constraints")
+                    });
+                }
+            }
             if !self.eat(&Token::Comma) {
                 break;
             }
         }
+        // `PRIMARY KEY ( sortlist autoinc )` (the caller checks it).
+        self.pk_autoinc = self.eat_kw("autoincrement");
         self.expect(&Token::RParen)?;
+        // Raised by the caller once it knows about AUTOINCREMENT (whose
+        // error comes first).
+        self.pk_list_err = nulls_err.or(expr_err);
         Ok(cols)
     }
 
@@ -3167,13 +3996,60 @@ impl Parser {
                 AlterAction::RenameColumn { old, new, new_text }
             }
         } else if self.eat_kw("add") {
-            let _ = self.eat_kw("column");
-            let start = self.tokens.get(self.pos).map(|s| s.start);
-            let cd = self.column_def()?;
-            AlterAction::AddColumn(cd, self.span_text(start))
+            if self.check_kw("constraint") || self.check_kw("check") {
+                // `ADD [CONSTRAINT nm] CHECK LP expr RP onconf`.
+                let first = self.pos;
+                let name = if self.eat_kw("constraint") {
+                    Some(self.ident()?)
+                } else {
+                    None
+                };
+                self.expect_kw("check")?;
+                self.expect(&Token::LParen)?;
+                let start = self.tokens.get(self.pos).map(|s| s.start);
+                let expr = self.expr()?;
+                let expr_text = self.span_text(start).unwrap_or_default();
+                self.expect(&Token::RParen)?;
+                self.eat_conflict_clause()?;
+                let constraint_text = self.span_from(first);
+                AlterAction::AddCheck {
+                    name,
+                    expr,
+                    expr_text,
+                    constraint_text,
+                }
+            } else {
+                let _ = self.eat_kw("column");
+                let start = self.tokens.get(self.pos).map(|s| s.start);
+                let cd = self.column_def()?;
+                AlterAction::AddColumn(cd, self.span_text(start))
+            }
         } else if self.eat_kw("drop") {
+            if self.eat_kw("constraint") {
+                AlterAction::DropConstraint(self.ident()?)
+            } else {
+                let _ = self.eat_kw("column");
+                AlterAction::DropColumn(self.ident()?)
+            }
+        } else if self.eat_kw("alter") {
+            // `ALTER [COLUMN] nm (DROP NOT NULL | SET NOT NULL onconf)`.
             let _ = self.eat_kw("column");
-            AlterAction::DropColumn(self.ident()?)
+            let column = self.ident()?;
+            if self.eat_kw("drop") {
+                self.expect_kw("not")?;
+                self.expect_kw("null")?;
+                AlterAction::DropNotNull(column)
+            } else {
+                self.expect_kw("set")?;
+                let first = self.pos;
+                self.expect_kw("not")?;
+                self.expect_kw("null")?;
+                self.eat_conflict_clause()?;
+                AlterAction::SetNotNull {
+                    column,
+                    constraint_text: self.span_from(first),
+                }
+            }
         } else {
             return Err(self.err("expected RENAME, ADD, or DROP after ALTER TABLE"));
         };
@@ -3324,7 +4200,7 @@ impl Parser {
             // `(…) COLLATE C`, `x IN (…) COLLATE C`).
             if BP_COLLATE >= *cur_min && self.check_kw("collate") {
                 self.pos += 1;
-                let collation = self.ident()?;
+                let collation = self.ids()?;
                 left = Expr::Collate {
                     expr: Box::new(left),
                     collation,
@@ -3373,9 +4249,12 @@ impl Parser {
                         let cost = 2 + usize::from(negated) + 2 * usize::from(distinct);
                         (Pending::Binary(left, lh, b), cost)
                     }
-                    InfixOp::Func { name, negated } => {
-                        self.pos += 1; // the operator keyword
-                        (Pending::FuncOp(left, lh, name, negated), 2)
+                    InfixOp::Func { negated } => {
+                        // The call is named by the operator as written.
+                        let Some(Token::Word(w)) = self.advance() else {
+                            unreachable!("an operator keyword");
+                        };
+                        (Pending::FuncOp(left, lh, w, negated), 2)
                     }
                     InfixOp::NotPrefixed
                         if matches!(
@@ -3391,10 +4270,8 @@ impl Parser {
                         };
                         let pending = if w.eq_ignore_ascii_case("glob") {
                             Pending::NotGlob(left, lh)
-                        } else if w.eq_ignore_ascii_case("match") {
-                            Pending::FuncOp(left, lh, "match", true)
                         } else {
-                            Pending::FuncOp(left, lh, "regexp", true)
+                            Pending::FuncOp(left, lh, w, true)
                         };
                         (pending, 3)
                     }
@@ -3429,6 +4306,10 @@ impl Parser {
                     };
                     lh += 1;
                 }
+                Pending::Binary(l, h, BinaryOp::Glob) if self.check_kw("escape") => {
+                    left = self.likeop_escape("glob", l, left, false)?;
+                    lh = lh.max(h).max(self.last_h) + 1;
+                }
                 Pending::Binary(l, h, b) => {
                     // `sqlite3ExprAnd`: an AND with a literal `0` operand and no
                     // function call on either side folds to `0` at parse time.
@@ -3448,9 +4329,17 @@ impl Parser {
                         lh = lh.max(h) + 1;
                     }
                 }
+                Pending::FuncOp(l, h, name, negated) if self.check_kw("escape") => {
+                    left = self.likeop_escape(&name, l, left, negated)?;
+                    lh = lh.max(h).max(self.last_h) + 1 + u32::from(negated);
+                }
                 Pending::FuncOp(l, h, name, negated) => {
-                    left = self.func_operator(name, l, left, negated)?;
+                    left = self.func_operator(&name, l, left, negated)?;
                     lh = lh.max(h) + 1 + u32::from(negated);
+                }
+                Pending::NotGlob(l, h) if self.check_kw("escape") => {
+                    left = self.likeop_escape("glob", l, left, true)?;
+                    lh = lh.max(h).max(self.last_h) + 2;
                 }
                 Pending::NotGlob(l, h) => {
                     left = Expr::Unary {
@@ -3525,13 +4414,16 @@ impl Parser {
             Token::Int2Pow63 => Ok(Expr::Literal(Literal::Real(9223372036854775808.0))),
             Token::HexTooBig(_) => {
                 // Recorded (unless its unary minus already did), not raised:
-                // see `Parser::hex_err`. The placeholder is never coded.
+                // see `Parser::hex_err`. The placeholder (a non-integer constant,
+                // so it never names an ORDER BY column) is never coded.
                 if self.hex_neg_lit != Some(self.pos - 1) {
                     self.hex_err = Some(self.hex_too_big(false, self.pos - 1));
                 }
-                Ok(Expr::Literal(Literal::Integer(0)))
+                Ok(Expr::Literal(Literal::Real(18446744073709551616.0)))
             }
             Token::Float(f) => Ok(Expr::Literal(Literal::Real(f))),
+            // `expr ::= nm DOT nm`: a string names a table before a `.`.
+            Token::Str(s) if self.check(&Token::Dot) => self.after_name(s, true, false),
             Token::Str(s) => Ok(Expr::Literal(Literal::Str(s))),
             Token::RawStr(b) => {
                 self.last_h = 2;
@@ -3571,7 +4463,7 @@ impl Parser {
                 let s = &self.tokens[self.pos - 1];
                 self.register_ref = Some(RegisterRef {
                     msg: format!("near \"{}\": syntax error", &self.source[s.start..s.end]),
-                    offset: s.start,
+                    offset: Some(s.start),
                     trigger_idx: self.pos,
                 });
             }
@@ -3585,7 +4477,7 @@ impl Parser {
             if self.register_ref.is_none() {
                 self.register_ref = Some(RegisterRef {
                     msg: "variable number must be between ?1 and ?32766".into(),
-                    offset: self.tokens[self.pos - 1].start,
+                    offset: Some(self.tokens[self.pos - 1].start),
                     trigger_idx: self.pos,
                 });
             }
@@ -3634,6 +4526,11 @@ impl Parser {
         let lw = w.to_ascii_lowercase();
         match lw.as_str() {
             "null" => Ok(Expr::Literal(Literal::Null)),
+            // TRUE / FALSE are identifiers to the grammar: a name before
+            // `(` or `.`.
+            "true" | "false" if self.check(&Token::LParen) || self.check(&Token::Dot) => {
+                self.after_name(w, false, false)
+            }
             "true" => Ok(Expr::Literal(Literal::Boolean(true))),
             "false" => Ok(Expr::Literal(Literal::Boolean(false))),
             // SQL date/time keywords (UTC), equivalent to the
@@ -3643,14 +4540,19 @@ impl Parser {
             }
             "case" => self.case_expr(),
             "cast" => self.cast_expr(),
+            // In an operand position RAISE is always the keyword (the
+            // grammar shifts it rather than fall back to an identifier).
             "raise" if self.check(&Token::LParen) => self.raise_expr(),
+            "raise" => Err(self.syntax_error(self.pos)),
             "exists" => self.exists_expr(),
             // `ALL`/`DISTINCT` are quantifiers, valid only after `SELECT`
             // or as the first token inside an aggregate call. In any other
             // (expression-operand) position SQLite rejects them as reserved
             // keywords, e.g. `1 > ALL (SELECT …)` → `near "ALL"`.
             "all" | "distinct" => Err(self.syntax_error(self.pos - 1)),
-            _ if is_reserved_keyword(&lw) => Err(self.syntax_error(self.pos - 1)),
+            _ if is_reserved_keyword(&lw) || is_reserved_name(&lw) => {
+                Err(self.syntax_error(self.pos - 1))
+            }
             _ => self.after_name(w, false, false),
         }
     }
@@ -3745,7 +4647,8 @@ impl Parser {
         }
         let mut args = Vec::new();
         let mut h = 0;
-        if !self.check(&Token::RParen) {
+        // `exprlist` may be empty, before `)` or the aggregate `ORDER BY`.
+        if !self.check(&Token::RParen) && !self.check_kw("order") {
             let d0 = self.depth.get();
             // `idj LP distinct expr`, then `idj LP distinct nexprlist COMMA expr`.
             let g = self.at_depth(d0, 3)?;
@@ -3802,6 +4705,14 @@ impl Parser {
         self.expect(&Token::RParen)?;
         let filter = self.filter_clause()?;
         let over = self.window_over()?;
+        if distinct && over.is_some() {
+            // `sqlite3WindowAttach`, from the `over_clause` reduction.
+            self.defer_reduce_error(
+                String::from("DISTINCT is not supported for window functions"),
+                None,
+                self.pos,
+            );
+        }
         reject_filter_on_nonaggregate_window(&name, &filter, &over)?;
         self.set_h(h)?;
         // SQLite implements `iif(...)`/`if(...)` as a CASE expression: the
@@ -3890,16 +4801,14 @@ impl Parser {
     fn window_paren_spec(&mut self) -> Result<WindowSpec> {
         self.expect(&Token::LParen)?;
         let mut spec = WindowSpec::default();
-        // An optional base window name (anything that isn't a clause keyword).
-        if let Some(Token::Word(w)) = self.peek() {
-            let lw = w.to_ascii_lowercase();
-            if !matches!(
-                lw.as_str(),
-                "partition" | "order" | "rows" | "range" | "groups"
-            ) {
-                spec.base_name = Some(self.ident()?);
-                spec.base_parenthesized = true;
-            }
+        // An optional base window name (`nm`, unless it is a clause keyword).
+        let clause_kw = matches!(self.peek(), Some(Token::Word(w)) if matches!(
+            w.to_ascii_lowercase().as_str(),
+            "partition" | "order" | "rows" | "range" | "groups"
+        ));
+        if !clause_kw && is_id_like(self.peek()) {
+            spec.base_name = Some(self.ident()?);
+            spec.base_parenthesized = true;
         }
         if self.eat_kw("partition") {
             self.expect_kw("by")?;
@@ -4086,17 +4995,16 @@ impl Parser {
         // matter for affinity; the size is parsed and ignored. An empty type name
         // is allowed (`CAST(x AS)` — SQLite leaves the value unchanged).
         let mut type_name = String::new();
-        if let Some(Token::Word(_)) = self.peek() {
-            type_name = self.ident()?;
-            while let Some(Token::Word(_)) = self.peek() {
+        if self.at_ids() {
+            // `typetoken ::= typename [LP signed [COMMA signed] RP]`,
+            // `typename ::= ids+`.
+            type_name = self.ids()?;
+            while self.at_ids() {
                 type_name.push(' ');
-                type_name.push_str(&self.ident()?);
+                type_name.push_str(&self.ids()?);
             }
             if self.eat(&Token::LParen) {
-                while !self.check(&Token::RParen) && !self.at_end() {
-                    self.advance();
-                }
-                self.expect(&Token::RParen)?;
+                self.type_size()?;
             }
         }
         self.expect(&Token::RParen)?;
@@ -4112,7 +5020,15 @@ impl Parser {
     #[inline(never)]
     fn raise_expr(&mut self) -> Result<Expr> {
         self.expect(&Token::LParen)?;
-        let action = self.ident()?.to_ascii_lowercase();
+        // `IGNORE` or a `raisetype` keyword, nothing else.
+        let action = match self.peek() {
+            Some(Token::Word(w)) => w.to_ascii_lowercase(),
+            _ => return Err(self.syntax_error(self.pos)),
+        };
+        if !matches!(action.as_str(), "ignore" | "abort" | "fail" | "rollback") {
+            return Err(self.syntax_error(self.pos));
+        }
+        self.pos += 1;
         let mut args = alloc::vec![Expr::Literal(Literal::Str(action.clone()))];
         let mut h = 1;
         match action.as_str() {
@@ -4173,20 +5089,8 @@ impl Parser {
                     "in" => (InfixOp::In { negated: false }, BP_EQ),
                     "like" => (InfixOp::Like { negated: false }, BP_EQ),
                     "glob" => (InfixOp::Binary(BinaryOp::Glob), BP_EQ),
-                    "match" => (
-                        InfixOp::Func {
-                            name: "match",
-                            negated: false,
-                        },
-                        BP_EQ,
-                    ),
-                    "regexp" => (
-                        InfixOp::Func {
-                            name: "regexp",
-                            negated: false,
-                        },
-                        BP_EQ,
-                    ),
+                    "match" => (InfixOp::Func { negated: false }, BP_EQ),
+                    "regexp" => (InfixOp::Func { negated: false }, BP_EQ),
                     "between" => (InfixOp::Between { negated: false }, BP_EQ),
                     "not" => (InfixOp::NotPrefixed, BP_EQ),
                     "isnull" => (InfixOp::IsNullKw { negated: false }, BP_EQ),
@@ -4250,6 +5154,38 @@ impl Parser {
 
     /// Build the function-call sugar `left OP right` ⇒ `name(right, left)`
     /// (SQLite's `MATCH`/`REGEXP`), wrapping in `NOT` when negated.
+    /// `text likeop pattern ESCAPE esc` for `GLOB` / `MATCH` / `REGEXP`
+    /// (at the `ESCAPE`): the three-argument call `name(pattern, text,
+    /// esc)`, negated for the `NOT` forms.
+    fn likeop_escape(
+        &mut self,
+        name: &str,
+        text: Expr,
+        pattern: Expr,
+        negated: bool,
+    ) -> Result<Expr> {
+        self.pos += 1; // ESCAPE
+        let esc = self.expr_bp(BP_EQ + 1)?;
+        let call = Expr::Function {
+            name: String::from(name),
+            distinct: false,
+            args: alloc::vec![pattern, text, esc],
+            star: false,
+            filter: None,
+            order_by: Vec::new(),
+            over: None,
+            span: Span::none(),
+        };
+        Ok(if negated {
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(call),
+            }
+        } else {
+            call
+        })
+    }
+
     fn func_operator(&self, name: &str, left: Expr, right: Expr, negated: bool) -> Result<Expr> {
         let call = Expr::Function {
             name: String::from(name),
@@ -4372,6 +5308,11 @@ impl Parser {
             _ => lh.max(eh) + 1,
         };
         self.set_h(h + u32::from(negated))?;
+        if list.is_empty() && !has_func(&left) {
+            // `sqlite3ExprUnmapAndDelete`: the folded-away operand's names
+            // leave the rename map.
+            self.rename_unmap(&left);
+        }
         Ok(Expr::InList {
             expr: Box::new(left),
             list,
@@ -4430,6 +5371,7 @@ impl Parser {
             wildcard_spans: Vec::new(),
             order_by_spans: Vec::new(),
             group_by_spans: Vec::new(),
+            ..Default::default()
         };
         self.set_h(lh.max(1) + 1 + u32::from(negated))?;
         Ok(Expr::InSelect {
@@ -4443,14 +5385,28 @@ impl Parser {
     #[inline(never)]
     fn parse_between(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
         let d0 = self.depth.get();
-        // Operands bind tighter than AND so BETWEEN's AND is not the boolean one.
+        // The low operand takes any operator but a top-level AND (which is
+        // BETWEEN's own): an OR extends it, and inside an OR operand AND is
+        // the boolean one again (the LALR automaton has no reduction to
+        // make before AND). The high operand ends at an operator of
+        // BETWEEN's precedence or lower.
         let g = self.at_depth(d0, 2)?; // `expr between_op expr`
-        let low = self.expr_bp(BP_BIT)?;
-        drop(g);
+        let mut low = self.expr_bp(BP_AND + 1)?;
         let mut h = lh.max(self.last_h);
+        while self.eat_kw("or") {
+            let right = self.expr_bp(BP_OR + 1)?;
+            let rh = self.last_h;
+            low = Expr::Binary {
+                op: BinaryOp::Or,
+                left: Box::new(low),
+                right: Box::new(right),
+            };
+            h = h.max(rh + 1);
+        }
+        drop(g);
         self.expect_kw("and")?;
         let g = self.at_depth(d0, 4)?; // `expr between_op expr AND expr`
-        let high = self.expr_bp(BP_BIT)?;
+        let high = self.expr_bp(BP_EQ + 1)?;
         drop(g);
         h = h.max(self.last_h);
         self.set_h(h + 1 + u32::from(negated))?;
@@ -4484,7 +5440,6 @@ enum InfixOp {
     /// `name(y, x)` — SQLite's `MATCH`/`REGEXP` (which have no built-in
     /// implementation; an application registers the function).
     Func {
-        name: &'static str,
         negated: bool,
     },
     NotPrefixed,
@@ -4535,7 +5490,6 @@ fn is_reserved_after_expr(w: &str) -> bool {
             | "when"
             | "then"
             | "else"
-            | "end"
             | "union"
             | "intersect"
             | "except"
@@ -4571,10 +5525,6 @@ fn is_reserved_keyword(lower: &str) -> bool {
             | "order"
             | "limit"
             | "join"
-            | "inner"
-            | "left"
-            | "right"
-            | "cross"
             | "on"
             | "using"
             | "as"
@@ -4584,7 +5534,6 @@ fn is_reserved_keyword(lower: &str) -> bool {
             | "into"
             | "values"
             | "set"
-            | "by"
             | "and"
             | "or"
             | "insert"
@@ -4669,12 +5618,60 @@ fn is_reserved_name(lower: &str) -> bool {
     )
 }
 
-fn is_column_constraint_kw(tok: Option<&Token>) -> bool {
-    matches!(tok, Some(Token::Word(w)) if matches!(
-        w.to_ascii_lowercase().as_str(),
-        "constraint" | "primary" | "not" | "null" | "unique" | "default" | "collate"
-            | "check" | "references" | "generated" | "as" | "autoincrement"
-    ))
+/// Whether `t` is what tokenize.c's `getToken` reports as `TK_ID`: an
+/// identifier, a string, or a keyword that can fall back to one.
+fn is_id_like(t: Option<&Token>) -> bool {
+    match t {
+        Some(Token::Word(w)) => !is_reserved_name(&w.to_ascii_lowercase()),
+        Some(Token::Ident(_) | Token::Str(_) | Token::RawStr(_)) => true,
+        _ => false,
+    }
+}
+
+/// tokenize.c's `analyzeWindowKeyword` / `analyzeOverKeyword` /
+/// `analyzeFilterKeyword`: `WINDOW` is a keyword only before `ID AS`,
+/// `OVER` only after `)` and before `(` or an ID, `FILTER` only between `)`
+/// and `(`. Anywhere else the word is an identifier.
+fn contextual_keywords(tokens: &mut [Spanned]) {
+    for i in 0..tokens.len() {
+        let Token::Word(w) = &tokens[i].token else {
+            continue;
+        };
+        let lw = w.to_ascii_lowercase();
+        let next = |k: usize| tokens.get(i + k).map(|s| &s.token);
+        // `getToken`: an identifier, a string, a JOIN_KW, WINDOW, OVER, or a
+        // keyword with an ID fallback (not FILTER, not INDEXED).
+        let id = |t: Option<&Token>| match t {
+            Some(Token::Word(w)) => {
+                let lw = w.to_ascii_lowercase();
+                !is_reserved_name(&lw) && lw != "filter" && lw != "indexed"
+            }
+            Some(Token::Ident(_) | Token::Str(_) | Token::RawStr(_)) => true,
+            _ => false,
+        };
+        let after_rp = i > 0 && tokens[i - 1].token == Token::RParen;
+        let keyword = match lw.as_str() {
+            "window" => {
+                id(next(1))
+                    && matches!(next(2), Some(Token::Word(a)) if a.eq_ignore_ascii_case("as"))
+            }
+            "over" => after_rp && (next(1) == Some(&Token::LParen) || id(next(1))),
+            "filter" => after_rp && next(1) == Some(&Token::LParen),
+            _ => continue,
+        };
+        if !keyword {
+            let w = w.clone();
+            tokens[i].token = Token::Ident(w);
+        }
+    }
+}
+
+/// The `JOIN_KW` keywords (`TK_JOIN_KW` in mkkeywordhash.c).
+fn is_join_kw(lower: &str) -> bool {
+    matches!(
+        lower,
+        "cross" | "full" | "inner" | "left" | "natural" | "outer" | "right"
+    )
 }
 
 #[cfg(test)]

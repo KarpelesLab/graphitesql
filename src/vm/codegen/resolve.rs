@@ -203,7 +203,11 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
                     // its result columns.
                     let mut hit = false;
                     let jointype = item.jointype;
-                    let has_using = item.using.is_some();
+                    // `sqlite3IdListIndex(pItem->u3.pUsing, zCol)>=0`.
+                    let using_col = item
+                        .using
+                        .as_ref()
+                        .is_some_and(|u| u.iter().any(|n| n.eq_ignore_ascii_case(&z_col)));
                     let sub = item.p_select.as_deref_mut().expect("nested FROM");
                     for j in 0..sub.p_e_list.a.len() {
                         let Some(b_rowid) = super::from::sqlite3_match_e_name(
@@ -216,7 +220,7 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
                         };
                         if !b_rowid {
                             if cnt > 0 {
-                                if !has_using || p_match == Some(idx) {
+                                if !using_col {
                                     // Ambiguous: cnt goes above 1.
                                     fj_match = None;
                                 } else if jointype & JT_RIGHT == 0 {
@@ -243,6 +247,9 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
                         p_match = Some(idx);
                         e.i_column = j as i16;
                         sub.p_e_list.a[j].b_used = true;
+                        if sub.p_e_list.a[j].b_using_term {
+                            break;
+                        }
                     }
                     if hit || z_tab.is_none() {
                         continue;

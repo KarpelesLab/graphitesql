@@ -41,7 +41,216 @@ pub fn sqlite3_alter(p: &mut Parse, a: &ast::Alter) -> Result<()> {
             sqlite3_alter_rename_column(p, a, old, new)
         }
         ast::AlterAction::DropColumn(col) => sqlite3_alter_drop_column(p, a, col),
+        ast::AlterAction::DropConstraint(name) => {
+            sqlite3_alter_drop_constraint(p, a, Some(name), None)
+        }
+        ast::AlterAction::DropNotNull(col) => sqlite3_alter_drop_constraint(p, a, None, Some(col)),
+        ast::AlterAction::SetNotNull {
+            column,
+            constraint_text,
+        } => sqlite3_alter_set_not_null(p, a, column, constraint_text),
+        ast::AlterAction::AddCheck {
+            name,
+            expr,
+            expr_text,
+            constraint_text,
+        } => sqlite3_alter_add_constraint(p, a, name.as_deref(), expr, expr_text, constraint_text),
     }
+}
+
+/// `INITFLAG_AlterDropCons`.
+const INITFLAG_ALTER_DROP_CONS: u16 = 4;
+/// `SQLITE_CONSTRAINT`.
+const SQLITE_CONSTRAINT: i32 = 19;
+
+/// `alterFindTable`: the table an `ALTER TABLE` constraint edit names, a
+/// real (`edit constraints of`), alterable table; the `SQLITE_ALTER_TABLE`
+/// check when `b_auth`. `None`: the authorizer said ignore.
+fn alter_find_table(p: &mut Parse, a: &ast::Alter, b_auth: bool) -> Result<Option<Target>> {
+    let t = locate_target(p, a)?;
+    if t.view || t.virt {
+        let ty = if t.virt { "virtual table" } else { "view" };
+        return fail(
+            p,
+            format!("cannot edit constraints of {ty} \"{}\"", t.obj.name),
+        );
+    }
+    is_alterable_table(p, &t.obj.name)?;
+    if b_auth && !auth_alter(p, &t.z_db.clone(), &t.obj.name.clone(), None)? {
+        return Ok(None);
+    }
+    Ok(Some(t))
+}
+
+/// `alterFindCol`: the index of column `z_col` of the target (`no such
+/// column: %s`), then the `SQLITE_ALTER_TABLE` check on it. `None`: the
+/// authorizer said ignore.
+fn alter_find_col(p: &mut Parse, t: &Target, z_col: &str) -> Result<Option<usize>> {
+    let ct = target_create(t)?;
+    let Some(i_col) = ct
+        .columns
+        .iter()
+        .position(|c| c.name.eq_ignore_ascii_case(z_col))
+    else {
+        // sqlite3ErrorMsg with `%s`: no error offset.
+        let msg = format!("no such column: {z_col}");
+        p.error_msg(msg.clone());
+        return Err(Error::ErrorAt(msg, usize::MAX));
+    };
+    let col = ct.columns[i_col].name.clone();
+    if !auth_alter(p, &t.z_db.clone(), &t.obj.name.clone(), Some(&col))? {
+        return Ok(None);
+    }
+    Ok(Some(i_col))
+}
+
+/// `sqlite3AlterDropConstraint`: `DROP CONSTRAINT name` (`z_cons`) or
+/// `ALTER col DROP NOT NULL` (`z_col`).
+fn sqlite3_alter_drop_constraint(
+    p: &mut Parse,
+    a: &ast::Alter,
+    z_cons: Option<&str>,
+    z_col: Option<&str>,
+) -> Result<()> {
+    let Some(t) = alter_find_table(p, a, z_cons.is_some())? else {
+        return Ok(());
+    };
+    let z_arg = match (z_cons, z_col) {
+        (Some(c), _) => quote_q(Some(c)),
+        (None, Some(col)) => match alter_find_col(p, &t, col)? {
+            Some(i) => format!("{i}"),
+            None => return Ok(()),
+        },
+        (None, None) => return Err(super::internal_error("DROP CONSTRAINT target")),
+    };
+    super::ddl::sqlite3_nested_parse(
+        p,
+        &format!(
+            "UPDATE \"{}\".sqlite_master SET sql = sqlite_drop_constraint(sql, {z_arg}) \
+             WHERE type='table' AND tbl_name={} COLLATE nocase",
+            quote_w(&t.z_db),
+            quote_q(Some(&t.obj.name))
+        ),
+    )?;
+    rename_reload_schema(p, t.i_db, INITFLAG_ALTER_DROP_CONS);
+    Ok(())
+}
+
+/// `sqlite3AlterSetNotNull`: `ALTER col SET NOT NULL [ON CONFLICT …]`.
+fn sqlite3_alter_set_not_null(
+    p: &mut Parse,
+    a: &ast::Alter,
+    z_col: &str,
+    z_cons: &str,
+) -> Result<()> {
+    let Some(t) = alter_find_table(p, a, false)? else {
+        return Ok(());
+    };
+    let Some(i_col) = alter_find_col(p, &t, z_col)? else {
+        return Ok(());
+    };
+    // The column as written (`%.*s` of the token).
+    let col_tok =
+        alter_col_token(p).unwrap_or_else(|| format!("\"{}\"", z_col.replace('"', "\"\"")));
+    p.v.add_op2(OP_NoWriter, t.obj.rootpage as i32, t.i_db);
+    super::ddl::sqlite3_nested_parse(
+        p,
+        &format!(
+            "SELECT sqlite_fail('constraint failed', {SQLITE_CONSTRAINT}) \
+             FROM {}.{} AS x WHERE x.{col_tok} IS NULL",
+            quote_q(Some(&t.z_db)),
+            quote_q(Some(&t.obj.name))
+        ),
+    )?;
+    super::ddl::sqlite3_nested_parse(
+        p,
+        &format!(
+            "UPDATE \"{}\".sqlite_master SET sql = sqlite_add_constraint(\
+             sqlite_drop_constraint(sql, {i_col}), {}, {i_col}) \
+             WHERE type='table' AND tbl_name={} COLLATE nocase",
+            quote_w(&t.z_db),
+            quote_q(Some(z_cons)),
+            quote_q(Some(&t.obj.name))
+        ),
+    )?;
+    rename_reload_schema(p, t.i_db, INITFLAG_ALTER_DROP_CONS);
+    Ok(())
+}
+
+/// The source text of the column token of `ALTER TABLE … ALTER [COLUMN]
+/// col …`.
+fn alter_col_token(p: &Parse) -> Option<String> {
+    let z = super::ddl::z_sql(p).ok()?;
+    let toks = tokenize(z).ok()?;
+    let is = |i: usize, kw: &str| matches!(toks.get(i).map(|t| &t.token), Some(Token::Word(w)) if w.eq_ignore_ascii_case(kw));
+    // The second ALTER (the first is the statement's).
+    let k = (1..toks.len()).find(|&i| is(i, "alter"))?;
+    let i = if is(k + 1, "column") && !is(k + 2, "drop") && !is(k + 2, "set") {
+        k + 2
+    } else {
+        k + 1
+    };
+    toks.get(i).map(|t| String::from(&z[t.start..t.end]))
+}
+
+/// `sqlite3AlterAddConstraint`: `ADD [CONSTRAINT name] CHECK(expr) [ON
+/// CONFLICT …]`.
+fn sqlite3_alter_add_constraint(
+    p: &mut Parse,
+    a: &ast::Alter,
+    z_name: Option<&str>,
+    expr: &ast::Expr,
+    z_expr: &str,
+    z_cons: &str,
+) -> Result<()> {
+    let Some(t) = alter_find_table(p, a, true)? else {
+        return Ok(());
+    };
+    // sqlite3ResolveSelfReference(NC_IsCheck): no internal-use function.
+    let tab = p
+        .db_schema(t.i_db)
+        .find_table(&t.obj.name)
+        .cloned()
+        .ok_or_else(|| super::internal_error("ADD CONSTRAINT of an unmodelled table"))?;
+    // The expression is the statement's own: its errors keep their offsets.
+    let x = super::tree::expr_from_ast(expr, &mut p.vars)?;
+    super::ddl::resolve_self_reference_expr(p, &tab, x, super::resolve::NC_IsCheck)?;
+    if let Some(name) = z_name {
+        let msg = format!("constraint {} already exists", name.replace('\'', "''"));
+        super::ddl::sqlite3_nested_parse(
+            p,
+            &format!(
+                "SELECT sqlite_fail('{msg}', 1) FROM \"{}\".sqlite_master \
+                 WHERE type='table' AND tbl_name={} COLLATE nocase \
+                 AND sqlite_find_constraint(sql, {})",
+                quote_w(&t.z_db),
+                quote_q(Some(&t.obj.name)),
+                quote_q(Some(name))
+            ),
+        )?;
+    }
+    p.v.add_op2(OP_NoWriter, t.obj.rootpage as i32, t.i_db);
+    super::ddl::sqlite3_nested_parse(
+        p,
+        &format!(
+            "SELECT sqlite_fail('constraint failed', {SQLITE_CONSTRAINT}) \
+             FROM {}.{} WHERE ({z_expr}) IS FALSE",
+            quote_q(Some(&t.z_db)),
+            quote_q(Some(&t.obj.name))
+        ),
+    )?;
+    super::ddl::sqlite3_nested_parse(
+        p,
+        &format!(
+            "UPDATE \"{}\".sqlite_master SET sql = sqlite_add_constraint(sql, {}, -1) \
+             WHERE type='table' AND tbl_name={} COLLATE nocase",
+            quote_w(&t.z_db),
+            quote_q(Some(z_cons)),
+            quote_q(Some(&t.obj.name))
+        ),
+    )?;
+    rename_reload_schema(p, t.i_db, INITFLAG_ALTER_DROP_CONS);
+    Ok(())
 }
 
 /// The `SQLITE_ALTER_TABLE` check (arguments: database, table, column).
@@ -754,6 +963,7 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
         strict: false,
         bad_table_option: None,
         as_select: None,
+        deferred_error: None,
     };
     let max_col = usize::try_from(p.ddl.column_limit).unwrap_or(0);
     let new = match crate::vm::schema::build_table(

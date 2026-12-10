@@ -156,8 +156,14 @@ pub fn sqlite3_prepare_ddl(p: &mut Parse, stmt: &Statement) -> Result<()> {
         Statement::CreateVirtualTable(cvt) => super::vtab::sqlite3_create_virtual_table(p, cvt)?,
         Statement::Pragma(pr) => super::pragma::sqlite3_pragma(p, pr)?,
         Statement::Alter(a) => super::alter::sqlite3_alter(p, a)?,
-        Statement::Attach { file, name } => super::attach::sqlite3_attach(p, file, name)?,
+        Statement::Attach {
+            file,
+            name,
+            name_expr,
+            key,
+        } => super::attach::sqlite3_attach(p, file, name, name_expr.as_ref(), key.as_ref())?,
         Statement::Detach(name) => super::attach::sqlite3_detach(p, name)?,
+        Statement::DetachExpr(e) => super::attach::sqlite3_detach_expr(p, e)?,
         Statement::Analyze(name) => super::analyze::sqlite3_analyze(p, name.as_deref())?,
         Statement::Reindex { schema, name } => {
             sqlite3_reindex(p, schema.as_deref(), name.as_deref())?
@@ -582,6 +588,17 @@ fn end_table_resolve(p: &mut Parse, tab: &Table) -> Result<()> {
 /// table constraints (with the implied indexes of `sqlite3AddPrimaryKey` /
 /// `sqlite3AddUnique`, `sqlite3CreateIndex` with no table name), and
 /// `sqlite3EndTable`.
+/// A parse error the parser deferred past a schema check of SQLite's parse
+/// actions (`sqlite3StartTable`, `sqlite3BeginTrigger`), raised once that
+/// check passes.
+fn raise_deferred(d: &Option<(String, Option<usize>)>) -> Result<()> {
+    match d {
+        Some((m, Some(o))) => Err(Error::ParseAt(m.clone(), *o)),
+        Some((m, None)) => Err(Error::Parse(m.clone())),
+        None => Ok(()),
+    }
+}
+
 pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> {
     // `CREATE TABLE t(…) AS SELECT` is a syntax error.
     if ct.as_select.is_some() && !ct.columns.is_empty() {
@@ -615,12 +632,13 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
         Some(&z_db),
     )? || !auth_check(p, code, Some(&ct.name), None, Some(&z_db))?
     {
-        return Ok(());
+        return raise_deferred(&ct.deferred_error);
     }
     if let Some(o) = find_table_obj_in(p, i_db, &ct.name) {
         if !ct.if_not_exists {
             return Err(already_exists(p, o, "table"));
         }
+        raise_deferred(&ct.deferred_error)?;
         p.code_verify_schema(i_db);
         sqlite3_force_not_read_only(p);
         return Ok(());
@@ -631,6 +649,8 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
             ct.name
         )));
     }
+    // The rest of the statement parses after sqlite3StartTable.
+    raise_deferred(&ct.deferred_error)?;
     if let Some(select) = &ct.as_select {
         // CREATE TABLE … AS SELECT: no column list, no implied indexes.
         sqlite3_start_table_code(p, i_db, false);
@@ -948,10 +968,26 @@ fn sqlite3_end_table_code(
 
 /// Resolve `e` against `tab` alone (`sqlite3ResolveSelfReference`, the
 /// table's cursor -1) in name context `flags`.
-fn resolve_self_reference(p: &mut Parse, tab: &Rc<Table>, e: &ast::Expr, flags: u32) -> Result<()> {
+pub(super) fn resolve_self_reference(
+    p: &mut Parse,
+    tab: &Rc<Table>,
+    e: &ast::Expr,
+    flags: u32,
+) -> Result<()> {
+    let x = super::tree::expr_from_ddl_ast(e, &mut p.vars)?;
+    resolve_self_reference_expr(p, tab, x, flags)
+}
+
+/// [`resolve_self_reference`] of a converted expression (one from the
+/// statement's own text keeps its error offsets).
+pub(super) fn resolve_self_reference_expr(
+    p: &mut Parse,
+    tab: &Rc<Table>,
+    mut x: super::tree::Expr,
+    flags: u32,
+) -> Result<()> {
     use super::resolve::{NameContext, sqlite3_resolve_expr_names};
     use super::tree::{SrcItem, SrcList};
-    let mut x = super::tree::expr_from_ddl_ast(e, &mut p.vars)?;
     let mut src = SrcList {
         a: alloc::vec![SrcItem {
             z_name: tab.name.clone(),
@@ -2199,6 +2235,7 @@ pub fn sqlite3_create_trigger(p: &mut Parse, ct: &ast::CreateTrigger) -> Result<
                 name_ofs,
             ));
         }
+        raise_deferred(&ct.deferred_error)?;
         p.code_verify_schema(i_db);
         return Ok(());
     }
@@ -2256,12 +2293,22 @@ pub fn sqlite3_create_trigger(p: &mut Parse, ct: &ast::CreateTrigger) -> Result<
         None,
         Some(&z_db),
     )? {
-        return Ok(());
+        return raise_deferred(&ct.deferred_error);
     }
-    // The trigger body's parse.
+    // The trigger body's parse: the first error in source order, a
+    // recorded step error before the deferred one.
+    let recorded = if i_db == 1 {
+        &ct.body_error_temp
+    } else {
+        &ct.body_error
+    };
+    if recorded.is_none() {
+        raise_deferred(&ct.deferred_error)?;
+    }
     if let Some(e) = trigger_body_error(p, ct, i_db == 1)? {
         return Err(e);
     }
+    raise_deferred(&ct.deferred_error)?;
     // sqlite3FinishTrigger: SQLITE_LIMIT_TRIGGER_STEPS, then
     // sqlite3FixTriggerStep / sqlite3FixExpr.
     if ct.body.len() > usize::try_from(p.ddl.trigger_steps_limit).unwrap_or(0) {

@@ -19,6 +19,7 @@ fn graphite_err(c: &Connection, sql: &str) -> String {
         .unwrap_err()
         .to_string()
         .trim_start_matches("error: ")
+        .trim_start_matches("SQL error: ")
         .to_string()
 }
 
@@ -66,6 +67,7 @@ fn duplicate_with_name_in_update_and_delete() {
             .unwrap_err()
             .to_string()
             .trim_start_matches("error: ")
+            .trim_start_matches("SQL error: ")
             .to_string()
     };
     assert_eq!(
