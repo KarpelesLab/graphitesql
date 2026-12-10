@@ -54,6 +54,12 @@ pub const SQLITE_RecTriggers: u32 = 0x0000_2000;
 pub const SQLITE_ForeignKeys: u32 = 0x0000_4000;
 /// `SQLITE_DeferFKs` (`db->flags`): `PRAGMA defer_foreign_keys`.
 pub const SQLITE_DeferFKs: u32 = 0x0008_0000;
+/// `SQLITE_ReverseOrder` (`db->flags`): `PRAGMA reverse_unordered_selects`.
+pub const SQLITE_ReverseOrder: u32 = 0x0000_1000;
+/// `SQLITE_CountRows` (`PRAGMA count_changes`). SQLite's bit is `1<<32`,
+/// past the code generator's `u32` mirror of `db->flags`, so it rides in
+/// the mirror's top bit (`SQLITE_EnableView`, which nothing here reads).
+pub const SQLITE_CountRows: u32 = 0x8000_0000;
 
 /// `SQLITE_LIMIT_TRIGGER_DEPTH` default.
 const SQLITE_MAX_TRIGGER_DEPTH: usize = 1000;

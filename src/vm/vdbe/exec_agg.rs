@@ -282,11 +282,11 @@ impl AggCtx {
                 acc.step(&y, frac.as_ref())?;
             }
             AggCtx::DecimalSum(acc) => acc.step(&argv[0].to_value()),
-            AggCtx::JsonArray { items, .. } => items.push(json_of(&argv[0])),
+            AggCtx::JsonArray { items, .. } => items.push(json_of(&argv[0])?),
             AggCtx::JsonObject { items, .. } => {
                 if argv[0].flags & MEM_NULL == 0 {
                     let k = crate::func::ops::to_text(&argv[0].to_value());
-                    items.push((Some(k), json_of(&argv[1])));
+                    items.push((Some(k), json_of(&argv[1])?));
                 } else {
                     items.push((None, crate::func::json::Json::Null));
                 }
@@ -543,10 +543,10 @@ impl AggCtx {
 
 /// An argument as a JSON value (`jsonAppendSqlValue`): text carrying the
 /// JSON subtype is embedded as JSON.
-fn json_of(m: &Mem) -> crate::func::json::Json {
+fn json_of(m: &Mem) -> Result<crate::func::json::Json> {
     let subtype =
         m.flags & MEM_SUBTYPE != 0 && m.e_subtype == JSON_SUBTYPE && m.flags & MEM_STR != 0;
-    crate::func::arg_to_json_with_subtype(&m.to_value(), subtype)
+    crate::func::json_value_arg(&m.to_value(), subtype)
 }
 
 /// The result of a JSON aggregate: text with the JSON subtype, or JSONB.

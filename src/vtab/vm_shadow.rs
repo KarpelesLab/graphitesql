@@ -113,13 +113,25 @@ pub(crate) fn max_rowid(src: &dyn PageSource, root: u32) -> Result<i64> {
     if c.last()? { c.rowid() } else { Ok(0) }
 }
 
-/// `OP_NewRowid` (without the random fallback): the next rowid of `root`.
+/// `OP_NewRowid`: the next rowid of `root`. Once the largest rowid is
+/// taken, up to 100 random candidates are tried (a deterministic sequence
+/// here: any unused rowid will do) before giving up with `SQLITE_FULL`.
 pub(crate) fn new_rowid(src: &dyn PageSource, root: u32) -> Result<i64> {
     let m = max_rowid(src, root)?;
-    if m == i64::MAX {
-        return Err(Error::Error(String::from("database or disk is full")));
+    if m != i64::MAX {
+        return Ok(m + 1);
     }
-    Ok(m + 1)
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15 ^ u64::from(root);
+    for _ in 0..100 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let v = ((x as i64) & (i64::MAX >> 1)) + 1;
+        if read_row(src, root, v)?.is_none() {
+            return Ok(v);
+        }
+    }
+    Err(Error::Error(String::from("database or disk is full")))
 }
 
 /// The number of rows of table `root`.

@@ -796,6 +796,26 @@ pub fn sqlite3_where_begin(
             w.n_row_out -= 30;
         }
     }
+    // whereReverseScanOrder (`PRAGMA reverse_unordered_selects`): every
+    // loop but a materialized CTE with an ORDER BY of its own runs in
+    // reverse.
+    if w.p_order_by.is_none()
+        && p.trig.db_flags & crate::vm::codegen::trigger::SQLITE_ReverseOrder != 0
+    {
+        for (ii, item) in p_tab_list.a.iter().enumerate().take(64) {
+            let keep = item
+                .cte_use
+                .as_ref()
+                .is_some_and(|u| u.borrow().e_m10d == crate::vm::codegen::tree::M10d_Yes)
+                && item
+                    .p_select
+                    .as_ref()
+                    .is_some_and(|s| s.p_order_by.is_some());
+            if !keep {
+                w.rev_mask |= 1u64 << ii;
+            }
+        }
+    }
 
     // Attempt to omit tables from a join that do not affect the result.
     let mut not_ready: Bitmask = !0;

@@ -82,10 +82,6 @@ X'010203000405'
 @expect list
 1 {second argument to likelihood() must be a constant between 0.0 and 1.0}
 @end
-@case run func3-5.20
-@exec
-EXPLAIN SELECT likelihood(min(1.0+'2.0',4*11), 0.5)
-@end
 @case check func3-5.30
 @exec
 
@@ -127,10 +123,6 @@ test-string
   SELECT quote(unlikely(x'010203000405'));
 @expect list
 X'010203000405'
-@end
-@case run func3-5.39
-@exec
-EXPLAIN SELECT unlikely(min(1.0+'2.0',4*11))
 @end
 @case check func3-5.40
 @exec

@@ -6,21 +6,21 @@
 @case run -
 @reset
 @end
-@case run 1.0
+@case run fts4intck1-1.0
 @exec
 
   CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c TEXT AS (slang(b)));
   INSERT INTO t1(b) VALUES('the quick fox jumps over the lazy brown dog');
   SELECT c FROM t1;
 @end
-@case run 1.1
+@case run fts4intck1-1.1
 @exec
 
   CREATE VIRTUAL TABLE t2 USING fts4(content="t1", c);
   INSERT INTO t2(t2) VALUES('rebuild');
   SELECT docid FROM t2 WHERE t2 MATCH 'deh';
 @end
-@case run 1.2
+@case run fts4intck1-1.2
 @exec
 
   PRAGMA integrity_check(t2);
@@ -28,19 +28,19 @@
 @case run -
 @reopen
 @end
-@case check 2.1
+@case check fts4intck1-2.1
 @exec
 
   PRAGMA integrity_check(t2);
 @expect list
 {unable to validate the inverted index for FTS4 table main.t2: SQL logic error}
 @end
-@case run 2.2
+@case run fts4intck1-2.2
 @exec
 
   PRAGMA integrity_check(t2);
 @end
-@case run 2.3
+@case run fts4intck1-2.3
 @exec
 
   PRAGMA integrity_check(t2);
@@ -48,7 +48,7 @@
 @case run -
 @reset
 @end
-@case check 3.0
+@case check fts4intck1-3.0
 @exec
 
   CREATE VIRTUAL TABLE x1 USING fts4(a, b);

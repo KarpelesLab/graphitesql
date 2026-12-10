@@ -16,7 +16,75 @@ BEGIN
 @end
 @case run -
 @exec
+INSERT INTO tbl1 VALUES(0,0)
+@exec
+INSERT INTO tbl1 VALUES(1,1)
+@exec
+INSERT INTO tbl1 VALUES(2,2)
+@exec
+INSERT INTO tbl1 VALUES(3,3)
+@exec
+INSERT INTO tbl1 VALUES(4,4)
+@exec
+INSERT INTO tbl1 VALUES(5,5)
+@exec
+INSERT INTO tbl1 VALUES(6,6)
+@exec
+INSERT INTO tbl1 VALUES(7,7)
+@exec
+INSERT INTO tbl1 VALUES(8,8)
+@exec
+INSERT INTO tbl1 VALUES(0,9)
+@exec
+INSERT INTO tbl1 VALUES(1,0)
+@exec
+INSERT INTO tbl1 VALUES(2,1)
+@exec
+INSERT INTO tbl1 VALUES(3,2)
+@exec
+INSERT INTO tbl1 VALUES(4,3)
+@exec
+INSERT INTO tbl1 VALUES(5,4)
+@exec
+INSERT INTO tbl1 VALUES(6,5)
+@exec
+INSERT INTO tbl1 VALUES(7,6)
+@exec
+INSERT INTO tbl1 VALUES(8,7)
+@exec
+INSERT INTO tbl1 VALUES(0,8)
+@exec
+INSERT INTO tbl1 VALUES(1,9)
+@exec
+INSERT INTO tbl1 VALUES(2,0)
+@exec
+INSERT INTO tbl1 VALUES(3,1)
+@exec
+INSERT INTO tbl1 VALUES(4,2)
+@exec
+INSERT INTO tbl1 VALUES(5,3)
+@exec
+INSERT INTO tbl1 VALUES(6,4)
+@exec
+INSERT INTO tbl1 VALUES(7,5)
+@exec
+INSERT INTO tbl1 VALUES(8,6)
+@exec
+INSERT INTO tbl1 VALUES(0,7)
+@exec
+INSERT INTO tbl1 VALUES(1,8)
+@exec
+INSERT INTO tbl1 VALUES(2,9)
+@exec
+INSERT INTO tbl1 VALUES(3,0)
+@end
+@case run -
+@exec
 COMMIT
+@end
+@case run -
+@catch
+DROP TABLE tbl2
 @end
 @case run select2-2.1
 @exec

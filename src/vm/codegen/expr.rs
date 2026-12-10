@@ -800,8 +800,17 @@ pub fn sqlite3_column_default(p: &mut Parse, tab: &Table, i: usize, i_reg: i32) 
         None => col.default_text.as_deref().and_then(default_int_token),
     };
     if let Some(d) = d
-        && let Some(m) = value_from_expr(d, col.affinity, int_tok.as_deref())?
+        && let Some(mut m) = value_from_expr(d, col.affinity, int_tok.as_deref())?
     {
+        // sqlite3ValueFromExpr: a REAL-affinity integer too large for 6
+        // bytes is a true REAL already (an index key read straight from
+        // the table gets no OP_RealAffinity).
+        if col.affinity == SQLITE_AFF_REAL
+            && m.flags & MEM_INT != 0
+            && !(-140737488355328..=140737488355327).contains(&m.i)
+        {
+            m.realify();
+        }
         p.v.append_p4(P4::Mem(Box::new(m)));
     }
     if col.affinity == SQLITE_AFF_REAL {

@@ -95,6 +95,11 @@ pub struct BtCursor {
     /// was written in between and the pages below the root are kept as
     /// [`spare`](Self::spare)s, as with [`reuse_pages`](Self::reuse_pages).
     epoch: Option<(u64, u64)>,
+    // Cursor pinning (field appended at the end):
+    /// `BTCF_Pinned` (`OP_CursorLock`): saving the cursor's position, which
+    /// a write to its b-tree through another cursor requires, fails with
+    /// `SQLITE_CONSTRAINT_PINNED`.
+    pub pinned: bool,
 }
 
 impl BtCursor {
@@ -116,6 +121,7 @@ impl BtCursor {
             bulk: false,
             wbuf: Default::default(),
             epoch: None,
+            pinned: false,
         }
     }
 
@@ -137,6 +143,7 @@ impl BtCursor {
         self.usable = 0;
         self.bulk = false;
         self.epoch = None;
+        self.pinned = false;
         // The recycled cursor may write to another pager.
         self.wbuf.forget_hint();
     }
@@ -840,6 +847,13 @@ impl BtCursor {
     pub fn save_position(&mut self, pg: &dyn PageSource) -> Result<()> {
         self.seek_valid = false;
         self.spare.clear();
+        if self.pinned && self.pinned_would_save(pg)? {
+            // saveCursorPosition: SQLITE_CONSTRAINT_PINNED.
+            return Err(Error::ConstraintCode(
+                "constraint failed".into(),
+                19 | (11 << 8),
+            ));
+        }
         if self.e_state == CURSOR_VALID || self.e_state == CURSOR_SKIPNEXT {
             if self.e_state == CURSOR_SKIPNEXT {
                 self.e_state = CURSOR_VALID;
@@ -861,6 +875,22 @@ impl BtCursor {
         }
         self.at_last = false;
         Ok(())
+    }
+
+    /// Whether SQLite's cursor would be positioned (so `saveCursorPosition`
+    /// runs) where this one is. A delete here always keeps the position
+    /// (`BTREE_SAVEPOSITION`), but a pinned cursor's own delete in SQLite
+    /// does not: it returns to the root (`moveToRoot`), valid unless the
+    /// b-tree is empty.
+    fn pinned_would_save(&self, pg: &dyn PageSource) -> Result<bool> {
+        Ok(match self.e_state {
+            CURSOR_VALID | CURSOR_SKIPNEXT => true,
+            CURSOR_REQUIRESEEK => {
+                let root = self.load(pg, self.root)?;
+                root.num_cells() > 0 || !root.page_type().is_leaf()
+            }
+            _ => false,
+        })
     }
 
     /// Record that the cursor is logically at rowid `rowid` (table) or key

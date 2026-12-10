@@ -12,7 +12,7 @@
 @case run -
 @reset
 @end
-@case check 7.0
+@case check fts3fault2-7.0
 @exec
 
   CREATE VIRTUAL TABLE t7 USING fts4(x,prefix=2);
@@ -25,7 +25,7 @@
 @case run -
 @reset
 @end
-@case check 8.0
+@case check fts3fault2-8.0
 @exec
 
   CREATE VIRTUAL TABLE t8 USING fts3;
@@ -40,7 +40,7 @@ t8 t8_content t8_segments t8_segdir t8_stat
 @case run -
 @reset
 @end
-@case check 9.0
+@case check fts3fault2-9.0
 @exec
 
   PRAGMA page_size = 512;
@@ -55,7 +55,7 @@ t8 t8_content t8_segments t8_segdir t8_stat
 @case run -
 @reset
 @end
-@case check 10.0
+@case check fts3fault2-10.0
 @exec
 
   CREATE VIRTUAL TABLE t10 USING fts4(x, compress=hex, uncompress=unhex);
@@ -66,7 +66,7 @@ t8 t8_content t8_segments t8_segdir t8_stat
 @case run -
 @reset
 @end
-@case run 11.0
+@case run fts3fault2-11.0
 @exec
 
   CREATE VIRTUAL TABLE t11 USING fts4(a);
@@ -80,7 +80,7 @@ t8 t8_content t8_segments t8_segdir t8_stat
   INSERT INTO t11(t11) VALUES('optimize');
   UPDATE t11_stat SET value=X'0101' WHERE id=0;
 @end
-@case check 11.1
+@case check fts3fault2-11.1
 @exec
 
   SELECT count(*) FROM t11 WHERE t11 MATCH 'z "a b c"';

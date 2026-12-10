@@ -31,6 +31,95 @@ pub enum Action {
     Memory,
     /// `forcedelete test.db` (the open connection is left alone).
     Delete,
+    /// The Tcl variables `db eval` binds to the parameters of the next SQL
+    /// action (`$x`, `:x`, `@x` name the variable `x`).
+    Bind(Vec<(String, Bind)>),
+    /// `do_eqp_test`: `EXPLAIN QUERY PLAN SQL` rendered as `tester.tcl`'s
+    /// `query_plan_graph` tree, as a list of words.
+    Eqp(String),
+    /// `db one {SQL}`: the first value of the first row (or nothing).
+    One(String),
+}
+
+/// A bound parameter value, typed the way `tclsqlite` binds a variable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Bind {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl Bind {
+    fn encode(&self) -> [String; 2] {
+        match self {
+            Bind::Null => ["null".into(), String::new()],
+            Bind::Int(i) => ["int".into(), i.to_string()],
+            Bind::Real(r) => ["real".into(), format!("{r:?}")],
+            Bind::Text(t) => ["text".into(), t.clone()],
+            Bind::Blob(b) => [
+                "blob".into(),
+                b.iter().map(|c| format!("{c:02x}")).collect(),
+            ],
+        }
+    }
+
+    fn decode(ty: &str, v: &str) -> Option<Bind> {
+        Some(match ty {
+            "null" => Bind::Null,
+            "int" => Bind::Int(v.parse().ok()?),
+            "real" => Bind::Real(v.parse().ok()?),
+            "text" => Bind::Text(v.to_string()),
+            "blob" => Bind::Blob(
+                (0..v.len())
+                    .step_by(2)
+                    .map(|k| u8::from_str_radix(v.get(k..k + 2)?, 16).ok())
+                    .collect::<Option<_>>()?,
+            ),
+            _ => return None,
+        })
+    }
+
+    /// The value as a SQL literal (for the oracle's `sqlite_parameters`).
+    pub fn sql_literal(&self) -> String {
+        match self {
+            Bind::Null => "NULL".into(),
+            Bind::Int(i) => i.to_string(),
+            Bind::Real(r) => {
+                if r.is_infinite() {
+                    if *r > 0.0 { "1e999" } else { "-1e999" }.into()
+                } else {
+                    format!("{r:?}")
+                }
+            }
+            Bind::Text(t) => format!("'{}'", t.replace('\'', "''")),
+            Bind::Blob(b) => format!(
+                "x'{}'",
+                b.iter().map(|c| format!("{c:02x}")).collect::<String>()
+            ),
+        }
+    }
+}
+
+/// Serialize a binding list as one Tcl list of name/type/value triples.
+pub fn encode_binds(b: &[(String, Bind)]) -> String {
+    let mut v = Vec::new();
+    for (n, x) in b {
+        v.push(n.clone());
+        v.extend(x.encode());
+    }
+    tcl::format_list(&v)
+}
+
+fn decode_binds(s: &str) -> Option<Vec<(String, Bind)>> {
+    let v = tcl::parse_list(s).ok()?;
+    if v.len() % 3 != 0 {
+        return None;
+    }
+    v.chunks(3)
+        .map(|c| Some((c[0].clone(), Bind::decode(&c[1], &c[2])?)))
+        .collect()
 }
 
 /// How a case's result is checked.
@@ -43,6 +132,10 @@ pub enum Expect {
     /// A large expectation, kept as `<fnv1a-64 hex> <element count>` of the
     /// exact result elements (see [`Outcome::digest`]).
     Hash(String),
+    /// `/PATTERN/`: Tcl `regexp` (unanchored) against the result string.
+    Regex(String),
+    /// `~/PATTERN/`: the pattern must not match.
+    NotRegex(String),
 }
 
 /// What the harness does with a case.
@@ -196,6 +289,12 @@ impl Outcome {
         }
         match expect {
             Expect::Hash(h) => &self.digest() == h,
+            Expect::Regex(p) | Expect::NotRegex(p) => {
+                let Ok(re) = super::regex::Regex::new(p) else {
+                    return false;
+                };
+                re.is_match(&self.tcl_string()) == matches!(expect, Expect::Regex(_))
+            }
             Expect::Glob(g) => tcl::glob_match(g, &self.tcl_string()),
             Expect::List(raw) => {
                 let Ok(exp) = tcl::parse_list(raw) else {
@@ -306,6 +405,18 @@ pub fn write_corpus(header: &str, cases: &[Case]) -> String {
                 Action::Reset => out.push_str("@reset\n"),
                 Action::Memory => out.push_str("@memory\n"),
                 Action::Delete => out.push_str("@delete\n"),
+                Action::Bind(b) => {
+                    out.push_str("@bind\n");
+                    push_payload(&mut out, &encode_binds(b));
+                }
+                Action::Eqp(s) => {
+                    out.push_str("@eqp\n");
+                    push_payload(&mut out, s);
+                }
+                Action::One(s) => {
+                    out.push_str("@one\n");
+                    push_payload(&mut out, s);
+                }
             }
         }
         if c.status != Status::Run {
@@ -316,6 +427,14 @@ pub fn write_corpus(header: &str, cases: &[Case]) -> String {
                 }
                 Some(Expect::Glob(s)) => {
                     out.push_str("@expect glob\n");
+                    push_payload(&mut out, s);
+                }
+                Some(Expect::Regex(s)) => {
+                    out.push_str("@expect regex\n");
+                    push_payload(&mut out, s);
+                }
+                Some(Expect::NotRegex(s)) => {
+                    out.push_str("@expect notregex\n");
                     push_payload(&mut out, s);
                 }
                 Some(Expect::Hash(s)) => {
@@ -339,9 +458,14 @@ pub fn read_corpus(text: &str) -> Result<Vec<Case>, String> {
         Catch,
         Catch2,
         Null,
+        Bind,
+        Eqp,
+        One,
         ExpList,
         ExpGlob,
         ExpHash,
+        ExpRegex,
+        ExpNotRegex,
     }
     let mut cases = Vec::new();
     let mut cur: Option<Case> = None;
@@ -359,9 +483,17 @@ pub fn read_corpus(text: &str) -> Result<Vec<Case>, String> {
                 Slot::Catch => c.actions.push(Action::Catch(text)),
                 Slot::Catch2 => c.actions.push(Action::Catch2(text)),
                 Slot::Null => c.actions.push(Action::NullValue(text)),
+                Slot::Eqp => c.actions.push(Action::Eqp(text)),
+                Slot::One => c.actions.push(Action::One(text)),
+                Slot::Bind => match decode_binds(&text) {
+                    Some(b) => c.actions.push(Action::Bind(b)),
+                    None => panic!("corpus: bad @bind payload: {text}"),
+                },
                 Slot::ExpList => c.expect = Some(Expect::List(text)),
                 Slot::ExpGlob => c.expect = Some(Expect::Glob(text)),
                 Slot::ExpHash => c.expect = Some(Expect::Hash(text)),
+                Slot::ExpRegex => c.expect = Some(Expect::Regex(text)),
+                Slot::ExpNotRegex => c.expect = Some(Expect::NotRegex(text)),
                 Slot::None => {}
             }
         }
@@ -400,6 +532,9 @@ pub fn read_corpus(text: &str) -> Result<Vec<Case>, String> {
             "@catch" => slot = Slot::Catch,
             "@catch2" => slot = Slot::Catch2,
             "@nullvalue" => slot = Slot::Null,
+            "@bind" => slot = Slot::Bind,
+            "@eqp" => slot = Slot::Eqp,
+            "@one" => slot = Slot::One,
             "@reopen" | "@reset" | "@memory" | "@delete" | "@sort" => {
                 let a = match d {
                     "@sort" => Action::Sort,
@@ -414,6 +549,8 @@ pub fn read_corpus(text: &str) -> Result<Vec<Case>, String> {
                 slot = match rest {
                     "glob" => Slot::ExpGlob,
                     "hash" => Slot::ExpHash,
+                    "regex" => Slot::ExpRegex,
+                    "notregex" => Slot::ExpNotRegex,
                     _ => Slot::ExpList,
                 }
             }

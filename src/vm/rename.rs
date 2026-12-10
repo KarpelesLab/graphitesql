@@ -2366,8 +2366,20 @@ impl<'a> R<'a> {
     }
 
     /// The parse actions of a `CREATE TRIGGER` (`sqlite3BeginTrigger`).
+    /// The table a trigger fires on (`pTrigger->pTabSchema`): a TEMP
+    /// trigger's `ON db.table` qualifier names its database (the
+    /// qualifier of a trigger of another database is its own).
+    fn trigger_table(&self, tr: &CreateTrigger) -> RResult<usize> {
+        let z_db = if self.obj_db == 1 {
+            crate::vm::schema::trigger_table_db(self.sql)
+        } else {
+            None
+        };
+        self.find_table(&tr.table, z_db.as_deref())
+    }
+
     fn begin_trigger(&mut self, tr: &'a CreateTrigger) -> RResult<()> {
-        let idx = self.find_table(&tr.table, None)?;
+        let idx = self.trigger_table(tr)?;
         let o = &self.cat.objs[idx];
         if matches!(o.kind, Kind::Virtual(_)) {
             return msg("cannot create triggers on virtual tables".into());
@@ -2420,7 +2432,7 @@ impl<'a> R<'a> {
 
     /// `renameResolveTrigger` (+ the walk, as `collect` is set).
     fn resolve_trigger(&mut self, tr: &'a CreateTrigger) -> RResult<()> {
-        let idx = self.find_table(&tr.table, None)?;
+        let idx = self.trigger_table(tr)?;
         let (cols, rowid) = match self.cat.objs[idx].kind {
             Kind::Virtual(Some(ref e)) => return msg(e.clone()),
             Kind::View(_) => (self.view_columns(idx)?, false),
@@ -2986,8 +2998,7 @@ fn rename_table_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Valu
                 // ... the trigger's table, when it is the renamed one
                 // (`sCtx.pTab->pSchema==pTrigger->pTabSchema`).
                 if tr.table.eq_ignore_ascii_case(&z_old)
-                    && (r.target.is_none()
-                        || r.find_table(&tr.table, None).ok().map(TabId::Cat) == r.target)
+                    && (r.target.is_none() || r.trigger_table(tr).ok().map(TabId::Cat) == r.target)
                 {
                     r.hit(&tr.table);
                 }
@@ -3092,7 +3103,10 @@ fn rename_table_test(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Valu
                     if !legacy {
                         r.resolve_trigger(tr)?;
                     }
-                    result = Value::Integer(1);
+                    // Output case B: the trigger is on a table of `zDb`.
+                    if r.trigger_table(tr).ok().map(|t| cat.objs[t].db) == Some(i_db) {
+                        result = Value::Integer(1);
+                    }
                 }
                 _ => {}
             }

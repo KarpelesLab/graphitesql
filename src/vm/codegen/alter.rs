@@ -109,6 +109,30 @@ fn locate_target(p: &mut Parse, a: &ast::Alter) -> Result<Target> {
         if let Some(c) = canonical {
             return fail(p, format!("table {c} may not be altered"));
         }
+        // An eponymous virtual table (`json_each`, `pragma_table_info`, …):
+        // TF_Eponymous fails isAlterableTable (ADD COLUMN refuses any
+        // virtual table first).
+        let main_or_any = a
+            .schema
+            .as_deref()
+            .is_none_or(|s| p.find_db_name(s).is_some());
+        if main_or_any
+            && let Ok(Some(t)) =
+                super::vtab::sqlite3_vtab_eponymous_table(&a.table, p.vars.conn_ext.as_deref())
+        {
+            if let ast::AlterAction::AddColumn(..) = &a.action {
+                return fail(p, "virtual tables may not be altered".into());
+            }
+            if let ast::AlterAction::RenameTable(z_name) = &a.action
+                && find_table_obj_in(p, 0, z_name).is_some()
+            {
+                return fail(
+                    p,
+                    format!("there is already another table or index with this name: {z_name}"),
+                );
+            }
+            return fail(p, format!("table {} may not be altered", t.name));
+        }
         let name = match &a.schema {
             Some(db) => format!("{db}.{}", a.table),
             None => a.table.clone(),
@@ -837,6 +861,26 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
     p.v.add_op2(OP_IfPos, r1, here + 2);
     p.v.add_op3(OP_SetCookie, i_db, BTREE_FILE_FORMAT, 3);
     p.release_temp_reg(r1);
+    // The reloaded CREATE TABLE of a STRICT table must still pass
+    // sqlite3EndTable's datatype check (corruptSchema's "error in table %s
+    // after add column: %s").
+    if ct.strict {
+        let bad = match p_col.z_type.as_deref() {
+            Some(z) if crate::vm::schema::is_std_type(z) => None,
+            Some(z) => Some(format!(
+                "unknown datatype for {}.{}: \"{z}\"",
+                obj.name, p_col.name
+            )),
+            None => Some(format!("missing datatype for {}.{}", obj.name, p_col.name)),
+        };
+        if let Some(m) = bad {
+            let msg = format!("error in table {} after add column: {m}", obj.name);
+            super::ddl::sqlite3_nested_parse(
+                p,
+                &format!("SELECT sqlite_fail({}, 1)", quote_q(Some(&msg))),
+            )?;
+        }
+    }
     rename_reload_schema(p, i_db, INITFLAG_ALTER_ADD);
     // Verify that the constraints are still satisfied: a scan of the whole
     // table for a CHECK, a NOT NULL generated column, or a typed generated

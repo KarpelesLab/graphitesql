@@ -778,6 +778,13 @@ impl VtabIo<'_, '_, '_> {
         let prog = match cached {
             Some(p) => p,
             None => {
+                if content_chain_is_recursive(self.src()?, cfg)? {
+                    // fts5BestIndexMethod under pConfig->bLock: the content
+                    // statement would query this table again.
+                    return Err(Error::Error(String::from(
+                        "recursively defined fts5 content table",
+                    )));
+                }
                 // The statement names the table's database, so a missing
                 // table is reported with it.
                 let p = Rc::new(self.compile_nested(cfg, sql).map_err(|e| match e {
@@ -850,4 +857,73 @@ fn ids_double_quoted(sql: &str) -> String {
         }
     }
     out
+}
+
+/// The table name of a `zContent` value (`'db'.'name'`).
+fn content_table_name(z_content: &str) -> Option<String> {
+    let b = z_content.as_bytes();
+    if b.first() != Some(&b'\'') {
+        return None;
+    }
+    // Skip the quoted database name.
+    let mut i = 1;
+    while i < b.len() {
+        if b[i] == b'\'' {
+            if b.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    let rest = z_content.get(i + 1..)?.strip_prefix('.')?;
+    let inner = rest.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some(inner.replace("''", "'"))
+}
+
+/// Whether the external content table of `cfg` leads, through the
+/// `content=` options of other fts5 tables of the same database, back to
+/// the table itself: SQLite's `bLock` makes the nested `xBestIndex` of the
+/// table fail with "recursively defined fts5 content table".
+fn content_chain_is_recursive(src: &dyn PageSource, cfg: &Fts5Config) -> Result<bool> {
+    let Some(mut target) = cfg.z_content.as_deref().and_then(content_table_name) else {
+        return Ok(false);
+    };
+    let rows = sh::master_rows(src)?;
+    for _ in 0..rows.len().min(64) {
+        if target.eq_ignore_ascii_case(&cfg.z_name) {
+            return Ok(true);
+        }
+        let Some(row) = rows
+            .iter()
+            .find(|r| r.typ() == "table" && r.name().eq_ignore_ascii_case(&target))
+        else {
+            return Ok(false);
+        };
+        let Some(Value::Text(z_sql)) = row.cols.get(4) else {
+            return Ok(false);
+        };
+        let Ok(crate::sql::ast::Statement::CreateVirtualTable(vt)) =
+            crate::sql::parse_one(z_sql.as_str())
+        else {
+            return Ok(false);
+        };
+        if !vt.module.eq_ignore_ascii_case("fts5") {
+            return Ok(false);
+        }
+        let mut az: Vec<&str> = alloc::vec!["fts5", &cfg.z_db, &vt.name];
+        az.extend(vt.args.iter().map(|s| s.as_str()));
+        let Ok(next) = Fts5Config::parse(&az) else {
+            return Ok(false);
+        };
+        if next.e_content != FTS5_CONTENT_EXTERNAL {
+            return Ok(false);
+        }
+        match next.z_content.as_deref().and_then(content_table_name) {
+            Some(t) => target = t,
+            None => return Ok(false),
+        }
+    }
+    Ok(false)
 }

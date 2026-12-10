@@ -558,19 +558,19 @@ SELECT * FROM t1
 @case run -
 @reset
 @end
-@case run 7.1
+@case run check-7.1
 @exec
  CREATE TABLE t6(a CHECK (myfunc(a))) 
 @end
-@case run 7.2
+@case run check-7.2
 @exec
  INSERT INTO t6 VALUES(9)  
 @end
-@case run 7.3
+@case run check-7.3
 @catch
  INSERT INTO t6 VALUES(11) 
 @end
-@case check 8.1
+@case check check-8.1
 @exec
 
   CREATE TABLE t810(a, CHECK( main.t810.a>0 ));
@@ -578,7 +578,7 @@ SELECT * FROM t1
 @expect list
 
 @end
-@case fail 9.1
+@case fail check-9.1
 @exec
 
   CREATE TABLE t1(
@@ -591,14 +591,14 @@ SELECT * FROM t1
 @expect list
 
 @end
-@case fail 9.2
+@case fail check-9.2
 @catch
 
   UPDATE t1 SET b=0 WHERE a=1;
 @expect list
 1 {CHECK constraint failed: b-check}
 @end
-@case fail 9.3
+@case fail check-9.3
 @catch
 
   UPDATE t1 SET c=a*2 WHERE a=1;
@@ -611,7 +611,7 @@ SELECT * FROM t1
 @case run -
 @reopen
 @end
-@case check 10.1
+@case check check-10.1
 @exec
 
   CREATE TABLE t1(x);
@@ -623,28 +623,28 @@ ok
 @case run -
 @reset
 @end
-@case check 11.0
+@case check check-11.0
 @exec
 
   CREATE TABLE t1 (Col0 CHECK(1 COLLATE BINARY BETWEEN 1 AND 1) ) ;
 @expect list
 
 @end
-@case check 11.1
+@case check check-11.1
 @exec
 
   INSERT INTO t1 VALUES (NULL);
 @expect list
 
 @end
-@case check 11.2
+@case check check-11.2
 @exec
 
   INSERT  INTO t1 VALUES (NULL);
 @expect list
 
 @end
-@case check 11.3
+@case check check-11.3
 @exec
 
   CREATE TABLE t2(b, a CHECK(
@@ -653,21 +653,21 @@ ok
 @expect list
 
 @end
-@case check 11.4
+@case check check-11.4
 @exec
 
   INSERT INTO t2(a) VALUES('abc');
 @expect list
 
 @end
-@case check 11.5
+@case check check-11.5
 @exec
 
   INSERT INTO t2(b, a) VALUES(1, 'abc'||'');
 @expect list
 
 @end
-@case check 11.6
+@case check check-11.6
 @exec
 
   INSERT INTO t2(b, a) VALUES(2, 'abc');
@@ -677,7 +677,7 @@ ok
 @case run -
 @reset
 @end
-@case check 12.10
+@case check check-12.10
 @exec
 
   CREATE TABLE t1(a TEXT, CHECK(a=+a));
@@ -686,7 +686,7 @@ ok
 @expect list
 NULL 'xyz' '5' X'303132' '4.75'
 @end
-@case check 12.20
+@case check check-12.20
 @exec
 
   DROP TABLE t1;
@@ -695,21 +695,21 @@ NULL 'xyz' '5' X'303132' '4.75'
 @expect list
 
 @end
-@case check 12.21
+@case check check-12.21
 @catch
 
   INSERT INTO t1(a) VALUES('xyz');
 @expect list
 1 {CHECK constraint failed: a<>+a}
 @end
-@case check 12.22
+@case check check-12.22
 @catch
 
   INSERT INTO t1(a) VALUES(123);
 @expect list
 1 {CHECK constraint failed: a<>+a}
 @end
-@case check 12.30
+@case check check-12.30
 @exec
 
   DROP TABLE t1;
@@ -718,21 +718,21 @@ NULL 'xyz' '5' X'303132' '4.75'
 @expect list
 
 @end
-@case check 12.31
+@case check check-12.31
 @catch
 
   INSERT INTO t1(a) VALUES('xyz');
 @expect list
 1 {CHECK constraint failed: NOT(a=+a)}
 @end
-@case check 12.32
+@case check check-12.32
 @catch
 
   INSERT INTO t1(a) VALUES(123);
 @expect list
 1 {CHECK constraint failed: NOT(a=+a)}
 @end
-@case check 12.40
+@case check check-12.40
 @exec
 
   DROP TABLE t1;
@@ -742,7 +742,7 @@ NULL 'xyz' '5' X'303132' '4.75'
 @expect list
 NULL 'xyz' '5' X'303132' '4.75'
 @end
-@case check 12.50
+@case check check-12.50
 @exec
 
   DROP TABLE t1;
@@ -752,7 +752,7 @@ NULL 'xyz' '5' X'303132' '4.75'
 @expect list
 NULL 'xyz' '5' X'303132' '4.75'
 @end
-@case check 12.60
+@case check check-12.60
 @exec
 
   DROP TABLE t1;
@@ -762,14 +762,14 @@ NULL 'xyz' '5' X'303132' '4.75'
 @expect list
 NULL
 @end
-@case check 12.61
+@case check check-12.61
 @catch
 
   INSERT INTO t1(a) VALUES(456);
 @expect list
 1 {CHECK constraint failed: a NOT BETWEEN 0 AND +a}
 @end
-@case check 12.70
+@case check check-12.70
 @exec
 
   DROP TABLE t1;
@@ -779,7 +779,7 @@ NULL
 @expect list
 NULL '5'
 @end
-@case check 12.80
+@case check check-12.80
 @exec
 
   DROP TABLE t1;
@@ -789,7 +789,7 @@ NULL '5'
 @expect list
 NULL
 @end
-@case check 12.81
+@case check check-12.81
 @catch
 
   INSERT INTO t1(a) VALUES(456);
@@ -799,7 +799,7 @@ NULL
 @case run -
 @reset
 @end
-@case check 13.1.0
+@case check check-13.1.0
 @exec
 
   CREATE TABLE Table0 (Col0 , CHECK(Table0.Col0 NOT NULL ) ) ;
@@ -807,33 +807,33 @@ NULL
 @expect list
 
 @end
-@case check 13.1.1
+@case check check-13.1.1
 @exec
 PRAGMA integrity_check
 @expect list
 ok
 @end
-@case check 13.1.2
+@case check check-13.1.2
 @exec
 
   UPDATE OR REPLACE Table0 SET Col0 = Table0.Col0 ;
 @expect list
 
 @end
-@case check 13.1.3
+@case check check-13.1.3
 @exec
 PRAGMA integrity_check
 @expect list
 ok
 @end
-@case check 13.1.4
+@case check check-13.1.4
 @exec
 
   SELECT length(col0) FROM table0;
 @expect list
 200000
 @end
-@case check 13.2.0
+@case check check-13.2.0
 @exec
 
   CREATE TABLE t2 (x , CHECK((NOT (x ISNULL) )));
@@ -841,28 +841,28 @@ ok
 @expect list
 
 @end
-@case check 13.2.1
+@case check check-13.2.1
 @exec
 
   SELECT length(x) FROM t2
 @expect list
 200000
 @end
-@case check 13.2.2
+@case check check-13.2.2
 @exec
 
   UPDATE OR REPLACE t2 SET x = x;
 @expect list
 
 @end
-@case check 13.2.3
+@case check check-13.2.3
 @exec
 
   SELECT length(x) FROM t2
 @expect list
 200000
 @end
-@case check 13.2.4
+@case check check-13.2.4
 @exec
 PRAGMA integrity_check
 @expect list

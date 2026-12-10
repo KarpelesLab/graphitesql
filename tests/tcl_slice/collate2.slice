@@ -709,7 +709,7 @@
       FROM collate2t1 RIGHT JOIN collate2t2 ON collate2t2.b=collate2t1.b
   
 @end
-@case check 6.1
+@case check collate2-6.1
 @exec
 
   CREATE TABLE t1(x);
@@ -718,21 +718,21 @@
 @expect list
 
 @end
-@case check 6.2
+@case check collate2-6.2
 @exec
 
   SELECT * FROM t1 WHERE x COLLATE nocase BETWEEN 'a' AND 'c';
 @expect list
 b B
 @end
-@case check 6.3
+@case check collate2-6.3
 @exec
 
   SELECT * FROM t1 WHERE x BETWEEN 'a' COLLATE nocase AND 'c' COLLATE nocase;
 @expect list
 b B
 @end
-@case check 6.4
+@case check collate2-6.4
 @exec
 
   SELECT * FROM t1 
@@ -740,21 +740,21 @@ b B
 @expect list
 b B
 @end
-@case check 6.5
+@case check collate2-6.5
 @exec
 
   SELECT * FROM t1 WHERE +x COLLATE nocase BETWEEN 'a' AND 'c';
 @expect list
 b B
 @end
-@case check 6.6
+@case check collate2-6.6
 @exec
 
   SELECT * FROM t1 WHERE +x BETWEEN 'a' COLLATE nocase AND 'c' COLLATE nocase;
 @expect list
 b B
 @end
-@case check 6.7
+@case check collate2-6.7
 @exec
 
   SELECT * FROM t1 

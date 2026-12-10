@@ -3,7 +3,7 @@
 //! close/reopen without touching the disk) and the `sqlite3` CLI oracle as a
 //! long-lived child process speaking `.mode quote`.
 
-use super::model::{Action, Case, Outcome};
+use super::model::{Action, Bind, Case, Outcome};
 use super::tcl;
 use graphitesql::vfs::Vfs;
 use graphitesql::vfs::memory::MemoryVfs;
@@ -134,8 +134,9 @@ fn pairs(r: Vec<Rows>) -> Vec<String> {
 
 /// What both engines can do.
 pub trait Engine {
-    /// Run a (possibly multi-statement) SQL text, stopping at the first error.
-    fn exec_rows(&mut self, sql: &str) -> Result<Vec<Rows>, String>;
+    /// Run a (possibly multi-statement) SQL text, stopping at the first error,
+    /// with `binds` bound to its named parameters.
+    fn exec_rows(&mut self, sql: &str, binds: &[(String, Bind)]) -> Result<Vec<Rows>, String>;
     /// Close and reopen `test.db`.
     fn reopen(&mut self);
     /// Close, delete `test.db`, open a fresh one.
@@ -148,27 +149,171 @@ pub trait Engine {
     fn set_nullvalue(&mut self, null: &str);
 }
 
+/// `tester.tcl`'s `query_plan_graph`: the `EXPLAIN QUERY PLAN` rows
+/// (`id parent notused detail`) as an indented tree, with the volatile
+/// subquery numbers masked.
+pub fn query_plan_graph(r: &[Rows]) -> String {
+    use std::collections::BTreeMap;
+    let mut dx: BTreeMap<String, String> = BTreeMap::new();
+    let mut cx: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for st in r {
+        for row in &st.rows {
+            if row.len() < 4 {
+                continue;
+            }
+            dx.insert(row[0].clone(), row[3].clone());
+            cx.entry(row[1].clone()).or_default().push(row[0].clone());
+        }
+    }
+    fn graph(
+        prefix: &str,
+        dx: &BTreeMap<String, String>,
+        cx: &BTreeMap<String, Vec<String>>,
+        level: &str,
+        depth: usize,
+        out: &mut String,
+    ) {
+        let Some(x) = cx.get(level) else { return };
+        if depth > 64 {
+            return;
+        }
+        for (i, id) in x.iter().enumerate() {
+            let (p1, p2) = if i + 1 == x.len() {
+                ("`--", "   ")
+            } else {
+                ("|--", "|  ")
+            };
+            out.push_str(prefix);
+            out.push_str(p1);
+            out.push_str(dx.get(id).map_or("", String::as_str));
+            out.push('\n');
+            graph(&format!("{prefix}{p2}"), dx, cx, id, depth + 1, out);
+        }
+    }
+    let mut a = String::from("\n  QUERY PLAN\n");
+    graph("  ", &dx, &cx, "0", 0, &mut a);
+    mask_plan(&a)
+}
+
+/// The `regsub`s of `query_plan_graph`.
+fn mask_plan(a: &str) -> String {
+    let mut out = String::new();
+    let b = a.as_bytes();
+    let mut i = 0;
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    while i < b.len() {
+        let rest = &a[i..];
+        let prev_ok = i == 0 || !is_word(b[i - 1]);
+        // SUBQUERY 0x<HEX> -> SUBQUERY xxxxxx
+        if prev_ok && rest.starts_with("SUBQUERY 0x") {
+            let s = i + "SUBQUERY 0x".len();
+            let mut j = s;
+            while j < b.len() && matches!(b[j], b'A'..=b'F' | b'0'..=b'9') {
+                j += 1;
+            }
+            if j > s && (j == b.len() || !is_word(b[j])) {
+                out.push_str("SUBQUERY xxxxxx");
+                i = j;
+                continue;
+            }
+        }
+        let mut done = false;
+        for kw in ["MATERIALIZE ", "CO-ROUTINE ", "SUBQUERY "] {
+            if rest.starts_with(kw) {
+                let s = i + kw.len();
+                let mut j = s;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > s && (j == b.len() || !is_word(b[j])) {
+                    out.push_str(kw);
+                    out.push_str("xxxxxx");
+                    i = j;
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if done {
+            continue;
+        }
+        for kw in ["(join-", "(subquery-"] {
+            if rest.starts_with(kw) {
+                let s = i + kw.len();
+                let mut j = s;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > s && b.get(j) == Some(&b')') {
+                    out.push_str(kw);
+                    out.push_str("xxxxxx)");
+                    i = j + 1;
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if done {
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Run one case, shaping its result like the Tcl value `do_test` sees.
 pub fn run_case(e: &mut dyn Engine, case: &Case) -> Outcome {
     let mut result = Outcome::Values(Vec::new());
+    let mut binds: Vec<(String, Bind)> = Vec::new();
     for a in &case.actions {
+        if let Action::Bind(b) = a {
+            binds = b.clone();
+            continue;
+        }
+        let bound = std::mem::take(&mut binds);
         match a {
-            Action::Exec(sql) => match e.exec_rows(sql) {
+            Action::Bind(_) => {}
+            Action::Exec(sql) => match e.exec_rows(sql, &bound) {
                 Ok(v) => result = Outcome::Values(flat(v)),
                 Err(m) => return Outcome::Error(m),
             },
-            Action::Exec2(sql) => match e.exec_rows(sql) {
+            Action::One(sql) => match e.exec_rows(sql, &bound) {
+                Ok(v) => {
+                    let first = v
+                        .into_iter()
+                        .flat_map(|x| x.rows)
+                        .next()
+                        .and_then(|r| r.into_iter().next())
+                        .unwrap_or_default();
+                    // The Tcl result is that one string; `do_test`'s
+                    // comparison reads it as a list.
+                    result = Outcome::Values(tcl::parse_list(&first).unwrap_or(vec![first]));
+                }
+                Err(m) => return Outcome::Error(m),
+            },
+            Action::Eqp(sql) => match e.exec_rows(&format!("EXPLAIN QUERY PLAN {sql}"), &bound) {
+                Ok(v) => {
+                    let g = query_plan_graph(&v);
+                    let words = tcl::parse_list(&g)
+                        .unwrap_or_else(|_| g.split_whitespace().map(String::from).collect());
+                    result = Outcome::Values(words);
+                }
+                Err(m) => return Outcome::Error(m),
+            },
+            Action::Exec2(sql) => match e.exec_rows(sql, &bound) {
                 Ok(v) => result = Outcome::Values(pairs(v)),
                 Err(m) => return Outcome::Error(m),
             },
             Action::Catch(sql) => {
-                result = match e.exec_rows(sql) {
+                result = match e.exec_rows(sql, &bound) {
                     Ok(v) => Outcome::Caught0(flat(v)),
                     Err(m) => Outcome::Caught1(m),
                 }
             }
             Action::Catch2(sql) => {
-                result = match e.exec_rows(sql) {
+                result = match e.exec_rows(sql, &bound) {
                     Ok(v) => Outcome::Caught0(pairs(v)),
                     Err(m) => Outcome::Caught1(m),
                 }
@@ -302,26 +447,61 @@ impl Gsql {
         self.conn = c.ok();
     }
 
-    fn stmt(conn: &mut Connection, sql: &str, null: &str) -> Result<Rows, graphitesql::Error> {
+    fn stmt(
+        conn: &mut Connection,
+        sql: &str,
+        null: &str,
+        binds: &[(String, Bind)],
+    ) -> Result<Rows, graphitesql::Error> {
         let rows = |r: graphitesql::QueryResult| rows(r, null);
         use graphitesql::Error as E;
         use graphitesql::sql::ast::Statement;
-        let p = Params::default();
+        let p = Params {
+            positional: Vec::new(),
+            named: binds
+                .iter()
+                .map(|(n, b)| {
+                    let v = match b {
+                        Bind::Null => Value::Null,
+                        Bind::Int(i) => Value::Integer(*i),
+                        Bind::Real(r) => Value::Real(*r),
+                        Bind::Text(t) => Value::Text(t.as_str().into()),
+                        Bind::Blob(b) => Value::Blob(b.clone()),
+                    };
+                    (n.clone(), v)
+                })
+                .collect(),
+        };
+        let bound = !binds.is_empty();
+        let query = |conn: &mut Connection| {
+            if bound {
+                conn.query_params(sql, &p)
+            } else {
+                conn.query(sql)
+            }
+        };
+        let execute = |conn: &mut Connection| {
+            if bound {
+                conn.execute_params(sql, &p)
+            } else {
+                conn.execute(sql)
+            }
+        };
         let kw = first_keyword(sql);
         if kw == "PRAGMA" {
             return match conn.execute_pragma(sql, &p) {
                 Ok(r) => Ok(rows(r)),
-                Err(E::Unsupported(m)) if m.contains("use query()") => conn.query(sql).map(rows),
+                Err(E::Unsupported(m)) if m.contains("use query()") => query(conn).map(rows),
                 Err(e) => Err(e),
             };
         }
         let parsed = graphitesql::sql::parser::parse_one(sql);
-        let returning = match &parsed {
-            Ok(Statement::Insert(i)) => !i.returning.is_empty(),
-            Ok(Statement::Update(u)) => !u.returning.is_empty(),
-            Ok(Statement::Delete(d)) => !d.returning.is_empty(),
-            _ => false,
-        };
+        // DML runs through `execute_returning`: its RETURNING rows, or the
+        // change-count row of `PRAGMA count_changes`.
+        let returning = matches!(
+            &parsed,
+            Ok(Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_))
+        );
         let producer = match kw.as_str() {
             "SELECT" | "VALUES" | "EXPLAIN" => true,
             "WITH" => !matches!(
@@ -334,17 +514,17 @@ impl Gsql {
             return conn.execute_returning(sql, &p).map(rows);
         }
         if producer {
-            return match conn.query(sql) {
+            return match query(conn) {
                 Ok(r) => Ok(rows(r)),
                 Err(E::Unsupported(m)) if m.contains("use execute()") => {
-                    conn.execute(sql).map(|_| Rows::default())
+                    execute(conn).map(|_| Rows::default())
                 }
                 Err(e) => Err(e),
             };
         }
-        match conn.execute(sql) {
+        match execute(conn) {
             Ok(_) => Ok(Rows::default()),
-            Err(E::Unsupported(m)) if m.contains("use query()") => conn.query(sql).map(rows),
+            Err(E::Unsupported(m)) if m.contains("use query()") => query(conn).map(rows),
             Err(e) => Err(e),
         }
     }
@@ -357,7 +537,7 @@ impl Default for Gsql {
 }
 
 impl Engine for Gsql {
-    fn exec_rows(&mut self, sql: &str) -> Result<Vec<Rows>, String> {
+    fn exec_rows(&mut self, sql: &str, binds: &[(String, Bind)]) -> Result<Vec<Rows>, String> {
         let stmts = split_statements(sql)?;
         let mut out = Vec::new();
         for s in stmts {
@@ -368,7 +548,7 @@ impl Engine for Gsql {
                 return Err("unable to open database file".into());
             };
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Gsql::stmt(conn, &s, &self.null)
+                Gsql::stmt(conn, &s, &self.null, binds)
             }));
             match r {
                 Ok(Ok(v)) => out.push(v),
@@ -480,7 +660,7 @@ impl Oracle {
                 }
             }
         });
-        let _ = stdin.write_all(b".mode quote\n.headers on\n");
+        let _ = stdin.write_all(b".mode quote\n.headers on\n.explain off\n");
         self.child = Some((child, stdin, rx));
     }
 
@@ -505,8 +685,22 @@ impl Oracle {
         }
     }
 
+    /// Run a dot-command (no output expected).
+    fn dot(&mut self, cmd: &str) -> Result<(), String> {
+        self.raw(&format!("{cmd}\n")).map(|_| ())
+    }
+
     /// Run one statement; `Ok(lines)` of quote-mode output or `Err(msg)`.
     fn one(&mut self, stmt: &str) -> Result<Rows, String> {
+        let mut text = stmt.to_string();
+        if !text.ends_with(';') {
+            text.push_str("\n;");
+        }
+        text.push('\n');
+        self.raw(&text)
+    }
+
+    fn raw(&mut self, text: &str) -> Result<Rows, String> {
         if self.timed_out {
             return Err("<oracle timed out>".into());
         }
@@ -515,11 +709,7 @@ impl Oracle {
         };
         self.marker += 1;
         let mark = format!("{MARK}{}", self.marker);
-        let mut text = stmt.to_string();
-        if !text.ends_with(';') {
-            text.push_str("\n;");
-        }
-        let payload = format!("{text}\n.print {mark}\n");
+        let payload = format!("{text}.print {mark}\n");
         if stdin
             .write_all(payload.as_bytes())
             .and_then(|_| stdin.flush())
@@ -585,13 +775,38 @@ impl Drop for Oracle {
 }
 
 impl Engine for Oracle {
-    fn exec_rows(&mut self, sql: &str) -> Result<Vec<Rows>, String> {
+    fn exec_rows(&mut self, sql: &str, binds: &[(String, Bind)]) -> Result<Vec<Rows>, String> {
         let stmts = split_statements(sql)?;
-        let mut out = Vec::new();
-        for s in stmts {
-            out.push(self.one(&s)?);
+        if !binds.is_empty() {
+            // The CLI binds every statement's parameters from
+            // `temp.sqlite_parameters` (`.parameter set`).
+            self.dot(".parameter init")?;
+            for (name, b) in binds {
+                self.one(&format!(
+                    "REPLACE INTO temp.sqlite_parameters(key,value) VALUES('{}',{})",
+                    name.replace('\'', "''"),
+                    b.sql_literal()
+                ))?;
+            }
         }
-        Ok(out)
+        let mut out = Vec::new();
+        let mut err = None;
+        for s in stmts {
+            match self.one(&s) {
+                Ok(r) => out.push(r),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        if !binds.is_empty() {
+            self.dot(".parameter clear")?;
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
     }
 
     fn reopen(&mut self) {

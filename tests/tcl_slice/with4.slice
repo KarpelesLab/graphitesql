@@ -6,21 +6,21 @@
 @case run -
 @reset
 @end
-@case check 110
+@case check with4-110
 @catch
 
   CREATE VIEW v1 AS SELECT * FROM t1, aux.t2;
 @expect list
 1 {view v1 cannot reference objects in database aux}
 @end
-@case check 120
+@case check with4-120
 @catch
 
   CREATE VIEW v2 AS WITH v(m,n) AS (SELECT x,y FROM aux.t2) SELECT * FROM t1, v;
 @expect list
 1 {view v2 cannot reference objects in database aux}
 @end
-@case check 130
+@case check with4-130
 @catch
 
   CREATE VIEW v2 AS WITH v(m,n) AS (SELECT 5,?2) SELECT * FROM t1, v;

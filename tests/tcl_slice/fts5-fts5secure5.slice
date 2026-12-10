@@ -6,7 +6,7 @@
 @case run -
 @reset
 @end
-@case check 1.0
+@case check fts5secure5-1.0
 @exec
 
   CREATE VIRTUAL TABLE ft1 USING fts5(a, detail=none);
@@ -14,7 +14,7 @@
 @expect list
 
 @end
-@case check 1.1
+@case check fts5secure5-1.1
 @exec
 
   BEGIN;
@@ -25,42 +25,42 @@
 @expect list
 
 @end
-@case check 1.2
+@case check fts5secure5-1.2
 @exec
 
   DELETE FROM ft1 WHERE rowid=1;
 @expect list
 
 @end
-@case check 1.3
+@case check fts5secure5-1.3
 @exec
 
   INSERT INTO ft1(ft1) VALUES('integrity-check');
 @expect list
 
 @end
-@case check 1.4
+@case check fts5secure5-1.4
 @exec
 
   DELETE FROM ft1 WHERE rowid=3;
 @expect list
 
 @end
-@case check 1.5
+@case check fts5secure5-1.5
 @exec
 
   INSERT INTO ft1(ft1) VALUES('integrity-check');
 @expect list
 
 @end
-@case check 1.6
+@case check fts5secure5-1.6
 @exec
 
   DELETE FROM ft1 WHERE rowid=3;
 @expect list
 
 @end
-@case check 1.7
+@case check fts5secure5-1.7
 @exec
 
   INSERT INTO ft1(ft1) VALUES('integrity-check');
@@ -70,7 +70,7 @@
 @case run -
 @reset
 @end
-@case check 2.0
+@case check fts5secure5-2.0
 @exec
 
   CREATE VIRTUAL TABLE ft1 USING fts5(a, detail=none);
@@ -78,7 +78,7 @@
 @expect list
 
 @end
-@case check 2.1
+@case check fts5secure5-2.1
 @exec
 
   BEGIN;
@@ -91,42 +91,42 @@
 @expect list
 
 @end
-@case check 2.2a
+@case check fts5secure5-2.2a
 @exec
 
   DELETE FROM ft1 WHERE rowid=3;
 @expect list
 
 @end
-@case check 2.2b
+@case check fts5secure5-2.2b
 @exec
 
   INSERT INTO ft1(ft1) VALUES('integrity-check');
 @expect list
 
 @end
-@case check 2.3a
+@case check fts5secure5-2.3a
 @exec
 
   DELETE FROM ft1 WHERE rowid=2;
 @expect list
 
 @end
-@case check 2.3b
+@case check fts5secure5-2.3b
 @exec
 
   INSERT INTO ft1(ft1) VALUES('integrity-check');
 @expect list
 
 @end
-@case check 2.4a
+@case check fts5secure5-2.4a
 @exec
 
   DELETE FROM ft1 WHERE rowid=4;
 @expect list
 
 @end
-@case check 2.4b
+@case check fts5secure5-2.4b
 @exec
 
   INSERT INTO ft1(ft1) VALUES('integrity-check');
@@ -136,7 +136,7 @@
 @case run -
 @reset
 @end
-@case check 3.0
+@case check fts5secure5-3.0
 @exec
 
   CREATE VIRTUAL TABLE ft1 USING fts5(a, detail=none, prefix=1);
@@ -145,7 +145,7 @@
 @expect list
 
 @end
-@case check 3.1
+@case check fts5secure5-3.1
 @exec
 
   BEGIN;
@@ -154,7 +154,7 @@
 @expect list
 
 @end
-@case check 3.2
+@case check fts5secure5-3.2
 @exec
 
   DELETE FROM ft1 WHERE rowid IN (1);
@@ -165,7 +165,7 @@
 @case run -
 @reset
 @end
-@case check 4.0
+@case check fts5secure5-4.0
 @exec
 
   CREATE VIRTUAL TABLE ft1 USING fts5(a, detail=none);
@@ -182,7 +182,7 @@
 @case run -
 @reset
 @end
-@case check 5.0
+@case check fts5secure5-5.0
 @exec
 
   CREATE VIRTUAL TABLE ft1 USING fts5(a);
@@ -193,7 +193,7 @@
 @expect list
 
 @end
-@case check 5.1
+@case check fts5secure5-5.1
 @exec
 
   BEGIN;

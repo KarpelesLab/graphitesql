@@ -2126,6 +2126,14 @@ impl WritePager {
         self.savepoints.len()
     }
 
+    /// The stack position of the innermost savepoint named `name` (0 is the
+    /// outermost), as `RELEASE name` / `ROLLBACK TO name` find it.
+    pub fn savepoint_position(&self, name: &str) -> Option<usize> {
+        self.savepoints
+            .iter()
+            .rposition(|s| s.name.eq_ignore_ascii_case(name))
+    }
+
     /// `RELEASE name`: drop the named savepoint and any nested inside it, keeping
     /// the staged changes. Errors if there is no such savepoint.
     pub fn release_savepoint(&mut self, name: &str) -> Result<()> {

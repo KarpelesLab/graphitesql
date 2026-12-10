@@ -617,6 +617,16 @@ fn content_columns(a: &VtabArgs<'_>, z_db: &str, z_tbl: &str) -> Result<Vec<Stri
         Ok(crate::sql::ast::Statement::CreateTable(ct)) => {
             Ok(ct.columns.iter().map(|c| c.name.clone()).collect())
         }
+        // The table itself: preparing the SELECT would call this
+        // constructor again (vtab.c's VtabCtx chain check).
+        Ok(crate::sql::ast::Statement::CreateVirtualTable(vt))
+            if vt.name.eq_ignore_ascii_case(a.z_tab) =>
+        {
+            Err(Error::Error(format!(
+                "vtable constructor called recursively: {}",
+                a.z_tab
+            )))
+        }
         // A view or a virtual table: the result columns of the prepared
         // `SELECT * FROM %Q.%Q`.
         _ => {

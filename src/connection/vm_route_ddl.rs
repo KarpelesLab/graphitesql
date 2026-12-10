@@ -400,6 +400,10 @@ impl Connection {
         };
         let mut exec = VdbeExec::new(prog);
         exec.ddl.auto_commit = auto_commit;
+        // `PRAGMA defer_foreign_keys` inside a transaction: the violations a
+        // DROP TABLE's implicit DELETE leaves are deferred (OP_FkCounter).
+        exec.prog.defer_fks =
+            self.defer_foreign_keys.get() && (self.in_tx || self.open_savepoints > 0);
         exec.ddl.rename_flags = rename_flags;
         exec.ddl.journal_dbs = journal_dbs;
         // A recording session sees the rows the program changes through

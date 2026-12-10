@@ -2066,6 +2066,16 @@ impl Shell {
                 }
                 return Ok(());
             }
+            if is_dml(sql) && !returns_rows(sql) {
+                // `PRAGMA count_changes`: a DML statement may return its
+                // change count as a row.
+                let result = conn.execute_returning(sql, &params)?;
+                self.record_changes(conn.changes() as usize);
+                if !result.columns.is_empty() {
+                    self.emit_result(conn, sql, &result);
+                }
+                return Ok(());
+            }
             match conn.execute_params(sql, &params) {
                 Ok(n) => {
                     if is_dml(sql) {

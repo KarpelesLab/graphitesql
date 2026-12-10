@@ -943,13 +943,7 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
 /// non-REPLACE index (REPLACE indexes stay at the end of the list).
 fn link_index(t: &mut Table, ix: Index) {
     t.p_index.insert(0, Rc::new(ix));
-    if let Some(pos) = t.p_index.iter().position(|i| i.on_error == OE_REPLACE) {
-        let mut j = pos;
-        while j + 1 < t.p_index.len() && t.p_index[j + 1].on_error != OE_REPLACE {
-            t.p_index.swap(j, j + 1);
-            j += 1;
-        }
-    }
+    reorder_replace(t);
 }
 
 /// `sqlite3StartTable` + `sqlite3AddColumn` + constraints + `sqlite3EndTable`
@@ -1584,11 +1578,26 @@ fn add_unique_index(t: &mut Table, ix: Index) -> core::result::Result<(), String
             if ix.idx_type == SQLITE_IDXTYPE_PRIMARYKEY {
                 Rc::make_mut(existing).idx_type = ix.idx_type;
             }
+            // exit_create_index: an index that just became REPLACE moves
+            // after the non-REPLACE ones.
+            reorder_replace(t);
             return Ok(());
         }
     }
     link_index(t, ix);
     Ok(())
+}
+
+/// The tail of `sqlite3CreateIndex` (`exit_create_index`): move the first
+/// REPLACE index of `t.pIndex` past the non-REPLACE indexes after it.
+fn reorder_replace(t: &mut Table) {
+    if let Some(pos) = t.p_index.iter().position(|i| i.on_error == OE_REPLACE) {
+        let mut j = pos;
+        while j + 1 < t.p_index.len() && t.p_index[j + 1].on_error != OE_REPLACE {
+            t.p_index.swap(j, j + 1);
+            j += 1;
+        }
+    }
 }
 
 /// `estimateIndexWidth`.

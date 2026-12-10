@@ -6,7 +6,7 @@
 @case run -
 @reset
 @end
-@case check 1.1
+@case check tkt-9f2eb3abac-1.1
 @exec
 
   CREATE TABLE t1(a,b,c,d,e, PRIMARY KEY(a,b,c,d,e));
@@ -14,7 +14,7 @@
 @expect list
 
 @end
-@case check 1.2
+@case check tkt-9f2eb3abac-1.2
 @exec
 
   CREATE TABLE "a" (
@@ -56,11 +56,11 @@
 @expect list
 
 @end
-@case run 2.0
+@case run tkt-9f2eb3abac-2.0
 @exec
  CREATE TABLE t1(a,b,c,d,e, PRIMARY KEY(a,b,c,d,e)) 
 @end
-@case check 2.1
+@case check tkt-9f2eb3abac-2.1
 @exec
  CREATE TABLE t2(x) 
 @expect list

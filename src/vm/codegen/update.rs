@@ -803,6 +803,13 @@ pub fn sqlite3_update_impl(
     let label_break = p.make_label();
     let mut label_continue = label_break;
 
+    // Not an UPSERT: initialize the count of updated rows.
+    let reg_row_count = if p_upsert.is_none() {
+        super::delete::change_count_reg(p)
+    } else {
+        0
+    };
+
     let mut i_eph = 0;
     let mut addr_open = 0;
     let mut i_pk = 0;
@@ -1239,6 +1246,10 @@ pub fn sqlite3_update_impl(
             )?;
         }
     }
+    // Increment the row counter.
+    if reg_row_count != 0 {
+        p.v.add_op2(OP_AddImm, reg_row_count, 1);
+    }
     if let Some(list) = &p_trigger {
         super::trigger::sqlite3_code_row_trigger(
             p,
@@ -1267,6 +1278,9 @@ pub fn sqlite3_update_impl(
 
     if p_upsert.is_none() {
         super::autoinc::autoincrement_end_toplevel(p);
+    }
+    if reg_row_count != 0 {
+        super::delete::sqlite3_code_change_count(p, reg_row_count, "rows updated");
     }
     if let Some(ctx) = saved_ctx {
         super::auth::sqlite3_auth_context_pop(p, ctx);

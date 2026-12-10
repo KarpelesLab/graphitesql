@@ -6,7 +6,7 @@
 @case run -
 @reset
 @end
-@case check 1.1
+@case check fts3aux2-1.1
 @exec
 
   CREATE VIRTUAL TABLE t1 USING fts4(a, b, languageid=l);
@@ -19,56 +19,56 @@
 @expect list
 
 @end
-@case check 1.2.1
+@case check fts3aux2-1.2.1
 @exec
 
   SELECT term, documents, occurrences, languageid FROM terms WHERE col = '*';
 @expect list
 zero 1 4 0
 @end
-@case check 1.2.2
+@case check fts3aux2-1.2.2
 @exec
 
   SELECT * FROM terms;
 @expect list
 zero * 1 4 zero 0 1 2 zero 1 1 2
 @end
-@case check 1.2.3
+@case check fts3aux2-1.2.3
 @exec
 
   SELECT * FROM terms WHERE languageid='';
 @expect list
 
 @end
-@case check 1.2.4
+@case check fts3aux2-1.2.4
 @exec
 
   SELECT * FROM terms WHERE languageid=-1;
 @expect list
 
 @end
-@case check 1.2.5
+@case check fts3aux2-1.2.5
 @exec
 
   SELECT * FROM terms WHERE languageid=9223372036854775807;
 @expect list
 
 @end
-@case check 1.2.6
+@case check fts3aux2-1.2.6
 @exec
 
   SELECT * FROM terms WHERE languageid=-9223372036854775808;
 @expect list
 
 @end
-@case check 1.2.7
+@case check fts3aux2-1.2.7
 @exec
 
   SELECT * FROM terms WHERE languageid=NULL;
 @expect list
 
 @end
-@case check 1.3.1
+@case check fts3aux2-1.3.1
 @exec
 
   SELECT term, documents, occurrences, languageid 
@@ -76,7 +76,7 @@ zero * 1 4 zero 0 1 2 zero 1 1 2
 @expect list
 four 1 1 1 one 1 1 1 three 1 1 1 two 1 1 1
 @end
-@case check 1.3.2
+@case check fts3aux2-1.3.2
 @exec
 
   SELECT term, col, documents, occurrences, languageid 
@@ -84,7 +84,7 @@ four 1 1 1 one 1 1 1 three 1 1 1 two 1 1 1
 @expect list
 four * 1 1 1 four 1 1 1 1 one * 1 1 1 one 0 1 1 1 three * 1 1 1 three 1 1 1 1 two * 1 1 1 two 0 1 1 1
 @end
-@case check 1.3.3
+@case check fts3aux2-1.3.3
 @exec
 
   SELECT term, col, documents, occurrences, languageid 
@@ -92,7 +92,7 @@ four * 1 1 1 four 1 1 1 1 one * 1 1 1 one 0 1 1 1 three * 1 1 1 three 1 1 1 1 tw
 @expect list
 
 @end
-@case check 1.3.4
+@case check fts3aux2-1.3.4
 @exec
 
   SELECT term, col, documents, occurrences, languageid 
@@ -100,7 +100,7 @@ four * 1 1 1 four 1 1 1 1 one * 1 1 1 one 0 1 1 1 three * 1 1 1 three 1 1 1 1 tw
 @expect list
 two * 1 1 1 two 0 1 1 1
 @end
-@case check 1.3.5
+@case check fts3aux2-1.3.5
 @exec
 
   SELECT term, col, documents, occurrences, languageid 
@@ -108,7 +108,7 @@ two * 1 1 1 two 0 1 1 1
 @expect list
 one * 1 1 1 one 0 1 1 1 three * 1 1 1 three 1 1 1 1 two * 1 1 1 two 0 1 1 1
 @end
-@case check 1.4.1
+@case check fts3aux2-1.4.1
 @exec
 
   SELECT term, documents, occurrences, languageid 
@@ -116,7 +116,7 @@ one * 1 1 1 one 0 1 1 1 three * 1 1 1 three 1 1 1 1 two * 1 1 1 two 0 1 1 1
 @expect list
 eight 1 1 2 five 1 1 2 seven 1 1 2 six 1 1 2
 @end
-@case check 1.4.2
+@case check fts3aux2-1.4.2
 @exec
 
   SELECT term, col, documents, occurrences, languageid 
@@ -124,7 +124,7 @@ eight 1 1 2 five 1 1 2 seven 1 1 2 six 1 1 2
 @expect list
 eight * 1 1 2 eight 1 1 1 2 five * 1 1 2 five 0 1 1 2 seven * 1 1 2 seven 1 1 1 2 six * 1 1 2 six 0 1 1 2
 @end
-@case check 1.4.3
+@case check fts3aux2-1.4.3
 @exec
 
   SELECT term, col, documents, occurrences, languageid 
@@ -132,7 +132,7 @@ eight * 1 1 2 eight 1 1 1 2 five * 1 1 2 five 0 1 1 2 seven * 1 1 2 seven 1 1 1 
 @expect list
 five * 1 1 2 five 0 1 1 2
 @end
-@case check 1.4.4
+@case check fts3aux2-1.4.4
 @exec
 
   SELECT term, col, documents, occurrences, languageid 
@@ -140,7 +140,7 @@ five * 1 1 2 five 0 1 1 2
 @expect list
 five * 1 1 2 five 0 1 1 2
 @end
-@case check 1.4.5
+@case check fts3aux2-1.4.5
 @exec
 
   SELECT term, col, documents, occurrences, languageid 
@@ -148,7 +148,7 @@ five * 1 1 2 five 0 1 1 2
 @expect list
 seven * 1 1 2 seven 1 1 1 2 six * 1 1 2 six 0 1 1 2
 @end
-@case check 1.4.6
+@case check fts3aux2-1.4.6
 @exec
 
   SELECT term, col, documents, occurrences, languageid 
@@ -156,7 +156,7 @@ seven * 1 1 2 seven 1 1 1 2 six * 1 1 2 six 0 1 1 2
 @expect list
 eight * 1 1 2 eight 1 1 1 2 five * 1 1 2 five 0 1 1 2
 @end
-@case check 2.0
+@case check fts3aux2-2.0
 @exec
 
   CREATE VIRTUAL TABLE ft USING fts3();
@@ -167,21 +167,21 @@ eight * 1 1 2 eight 1 1 1 2 five * 1 1 2 five 0 1 1 2
 @expect list
 
 @end
-@case check 2.1
+@case check fts3aux2-2.1
 @exec
 
   SELECT term FROM t2 WHERE term=X'625f323334353637383930313233343536373839';
 @expect list
 
 @end
-@case check 2.2
+@case check fts3aux2-2.2
 @exec
 
   SELECT term FROM t2 WHERE term<X'625f003334353637383930313233343536373839';
 @expect list
 234567890123456789 234567890123456789 a a b b c c
 @end
-@case check 2.3
+@case check fts3aux2-2.3
 @exec
 
   SELECT term FROM t2 WHERE term=X'625f003334353637383930313233343536373839';
@@ -191,7 +191,7 @@ eight * 1 1 2 eight 1 1 1 2 five * 1 1 2 five 0 1 1 2
 @case run -
 @reset
 @end
-@case check 3.0
+@case check fts3aux2-3.0
 @exec
 
   CREATE VIRTUAL TABLE t0 USING fts4(c0);
@@ -200,14 +200,14 @@ eight * 1 1 2 eight 1 1 1 2 five * 1 1 2 five 0 1 1 2
 @expect list
 
 @end
-@case check 3.1
+@case check fts3aux2-3.1
 @exec
 
   SELECT term, term >= 5 FROM t1;
 @expect list
 0zero 1 0zero 1
 @end
-@case check 3.2
+@case check fts3aux2-3.2
 @exec
 
   SELECT * FROM t1 WHERE term >= 5;
@@ -217,7 +217,7 @@ eight * 1 1 2 eight 1 1 1 2 five * 1 1 2 five 0 1 1 2
 @case run -
 @reset
 @end
-@case check 4.0
+@case check fts3aux2-4.0
 @exec
 
   CREATE VIRTUAL TABLE t0 USING fts3(c0);
@@ -226,14 +226,14 @@ eight * 1 1 2 eight 1 1 1 2 five * 1 1 2 five 0 1 1 2
 @expect list
 
 @end
-@case check 4.1
+@case check fts3aux2-4.1
 @exec
 
   SELECT (t0.c0 = t1.term) AND (t1.term COLLATE NOCASE = 'ABC') FROM t1, t0;
 @expect list
 1 1 0 0
 @end
-@case check 4.2
+@case check fts3aux2-4.2
 @exec
 
   SELECT count(*) FROM t1, t0 

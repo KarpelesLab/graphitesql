@@ -1328,7 +1328,9 @@ impl<'v> VdbeExec<'v> {
                         let m = &mut self.a_mem[r];
                         m.apply_affinity(a);
                         if a == SQLITE_AFF_REAL && m.flags & MEM_INT != 0 {
-                            if (-140737488355328..=140737488355327).contains(&m.i) {
+                            // P5: an integer that fits in 6 bytes may stay an
+                            // IntReal; otherwise it becomes a true REAL.
+                            if op.p5 != 0 && (-140737488355328..=140737488355327).contains(&m.i) {
                                 m.flags |= MEM_INTREAL;
                                 m.flags &= !MEM_INT;
                             } else {
@@ -1542,8 +1544,14 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_ColumnsUsed | OP_SeekScan | OP_CursorHint | OP_Noop | OP_Explain
-                | OP_Abortable | OP_ReleaseReg | OP_Trace | OP_CursorLock | OP_CursorUnlock
-                | OP_DbLock | OP_NoWriter | OP_Expire => {}
+                | OP_Abortable | OP_ReleaseReg | OP_Trace | OP_DbLock | OP_NoWriter | OP_Expire => {
+                }
+                // sqlite3BtreeCursorPin / sqlite3BtreeCursorUnpin.
+                OP_CursorLock | OP_CursorUnlock => {
+                    if let Some(Some(c)) = self.cursors.get_mut(op.p1 as usize) {
+                        c.bt.pinned = op.opcode == OP_CursorLock;
+                    }
+                }
                 OP_TableLock => super::exec_lock::op_table_lock(op, env)?,
                 OP_SeekLT | OP_SeekLE | OP_SeekGE | OP_SeekGT => {
                     if self.op_seek(op, env)? {

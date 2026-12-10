@@ -1447,6 +1447,9 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         )));
     }
 
+    // Initialize the count of rows to be inserted.
+    let reg_row_count = super::delete::change_count_reg(p);
+
     // Unless this is a view, open the table and all its indexes.
     let mut a_reg_idx = Vec::new();
     let (mut i_data_cur, mut i_idx_cur) = (0, 0);
@@ -1730,6 +1733,11 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         }
     }
 
+    // Update the count of rows that are inserted.
+    if reg_row_count != 0 {
+        p.v.add_op2(OP_AddImm, reg_row_count, 1);
+    }
+
     // Triggers area: the AFTER triggers (the RETURNING trigger included;
     // a virtual table's fired BEFORE).
     if let Some(list) = &p_trigger
@@ -1760,6 +1768,9 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
     }
 
     super::autoinc::autoincrement_end_toplevel(p);
+    if reg_row_count != 0 {
+        super::delete::sqlite3_code_change_count(p, reg_row_count, "rows inserted");
+    }
     Ok(())
 }
 
@@ -1873,6 +1884,10 @@ fn xfer_optimization(
     mut on_error: u8,
 ) -> Result<bool> {
     if !sel.ctes.is_empty() {
+        return Ok(false);
+    }
+    // xfer opt does not play well with PRAGMA count_changes.
+    if p.trig.db_flags & super::trigger::SQLITE_CountRows != 0 {
         return Ok(false);
     }
     if on_error == OE_DEFAULT {

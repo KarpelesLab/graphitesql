@@ -10,7 +10,7 @@
 //!
 //! Not ported yet (`Unsupported`): triggers, foreign keys, `RETURNING`,
 //! `WITH`, WITHOUT ROWID tables (the schema layer does not model them),
-//! views, the `count_changes` pragma (`memCnt`).
+//! views.
 
 use super::Parse;
 use super::build::*;
@@ -26,6 +26,33 @@ use crate::vm::schema::*;
 use crate::vm::vdbe::*;
 use alloc::rc::Rc;
 use alloc::vec;
+
+/// The `PRAGMA count_changes` counter register of a DML statement
+/// (`regRowCount` / `memCnt`): allocated and zeroed when the pragma is on
+/// and this is neither a nested parse, a trigger program nor a RETURNING
+/// statement; 0 otherwise.
+pub fn change_count_reg(p: &mut Parse) -> i32 {
+    if p.trig.db_flags & super::trigger::SQLITE_CountRows != 0
+        && p.nested == 0
+        && p.trig.p_trigger_tab.is_none()
+        && p.ins.p_returning.is_none()
+    {
+        p.n_mem += 1;
+        let r = p.n_mem;
+        p.v.add_op2(OP_Integer, 0, r);
+        r
+    } else {
+        0
+    }
+}
+
+/// `sqlite3CodeChangeCount`: return the counter as the statement's one
+/// result row, in column `col_name`.
+pub fn sqlite3_code_change_count(p: &mut Parse, reg_counter: i32, col_name: &str) {
+    p.v.add_op0(OP_FkCheck);
+    p.v.add_op2(OP_ResultRow, reg_counter, 1);
+    p.v.a_col_name = vec![col_name.into()];
+}
 
 /// An index expression (`pPartIdxWhere` or an `aColExpr` key term), built
 /// and resolved against `tab` (`sqlite3ResolveSelfReference`).
@@ -450,6 +477,9 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     let saved_ctx = is_view.then(|| super::auth::sqlite3_auth_context_push(p, Some(&tab.name)));
     p.begin_write_operation(b_complex, tab.i_db.max(0));
 
+    // Initialize the counter of the number of rows deleted.
+    let mem_cnt = change_count_reg(p);
+
     // A view is realized into an ephemeral table (cursor iTabCur) whose
     // rows the INSTEAD OF triggers fire for.
     if is_view {
@@ -473,7 +503,7 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
                 OP_Clear,
                 tab.tnum as i32,
                 tab.i_db.max(0),
-                -1,
+                if mem_cnt != 0 { mem_cnt } else { -1 },
                 P4::Static(""),
             );
             let addr = p.v.current_addr() - 1;
@@ -481,10 +511,15 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         }
         for idx in &tab.p_index {
             if idx.is_primary_key() && !tab.has_rowid() {
-                p.v.add_op3(OP_Clear, idx.tnum as i32, tab.i_db.max(0), -1);
+                let p3 = if mem_cnt != 0 { mem_cnt } else { -1 };
+                p.v.add_op3(OP_Clear, idx.tnum as i32, tab.i_db.max(0), p3);
             } else {
                 p.v.add_op2(OP_Clear, idx.tnum as i32, tab.i_db.max(0));
             }
+        }
+        super::autoinc::autoincrement_end_toplevel(p);
+        if mem_cnt != 0 {
+            sqlite3_code_change_count(p, mem_cnt, "rows deleted");
         }
         return Ok(());
     }
@@ -544,6 +579,10 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     }
     if w.uses_deferred_seek() {
         p.v.add_op1(OP_FinishSeek, i_tab_cur);
+    }
+    // Keep track of the number of rows to be deleted.
+    if mem_cnt != 0 {
+        p.v.add_op2(OP_AddImm, mem_cnt, 1);
     }
 
     // Extract the rowid or PRIMARY KEY of the current row.
@@ -685,6 +724,9 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     }
     // The AUTOINCREMENT counters a trigger program updated.
     super::autoinc::autoincrement_end_toplevel(p);
+    if mem_cnt != 0 {
+        sqlite3_code_change_count(p, mem_cnt, "rows deleted");
+    }
     if let Some(ctx) = saved_ctx {
         super::auth::sqlite3_auth_context_pop(p, ctx);
     }

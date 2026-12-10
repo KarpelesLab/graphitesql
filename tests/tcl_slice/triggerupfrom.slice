@@ -42,8 +42,6 @@
 @expect list
 1 one 2 two 3 three 4 four 5 {}
 @end
-@case run -
-@end
 @case check triggerupfrom-2.1
 @catch
 

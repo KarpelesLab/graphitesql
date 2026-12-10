@@ -655,7 +655,10 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
-                other => Value::Text(unistr_decode(&eval::to_text(other))?.into()),
+                other => {
+                    let z = eval::to_text(other);
+                    Value::Text(crate::value::Text::from_bytes(unistr_decode(z.as_bytes())?))
+                }
             }
         }
         "unistr_quote" => {
@@ -1471,41 +1474,70 @@ fn quote_value(v: &Value) -> String {
 /// SQLite's "invalid Unicode escape". A code point Rust cannot represent (a lone
 /// surrogate or one past U+10FFFF) becomes the replacement char `U+FFFD`; SQLite
 /// emits raw WTF-8 there, an extreme edge graphite cannot store in a `String`.
-fn unistr_decode(s: &str) -> Result<String> {
-    let cs: alloc::vec::Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
+fn unistr_decode(s: &[u8]) -> Result<alloc::vec::Vec<u8>> {
+    // unistrFunc (func.c): `\\`, `\XXXX`, `\+XXXXXX`, `\uXXXX` and
+    // `\UXXXXXXXX`, each code point written by sqlite3AppendOneUtf8Character
+    // (which encodes surrogates and values past U+10FFFF as they come).
     let invalid = || Error::Error(String::from("invalid Unicode escape"));
-    let hex_char = |cs: &[char], at: usize, n: usize| -> Option<u32> {
-        let slice = cs.get(at..at + n)?;
-        if !slice.iter().all(|c| c.is_ascii_hexdigit()) {
-            return None;
-        }
-        let s: String = slice.iter().collect();
-        u32::from_str_radix(&s, 16).ok()
+    let n_hex = |at: usize, n: usize| -> Option<u32> {
+        let d = s.get(at..at + n)?;
+        d.iter()
+            .try_fold(0u32, |v, &c| (c as char).to_digit(16).map(|x| (v << 4) + x))
     };
+    let mut out = alloc::vec::Vec::with_capacity(s.len());
     let mut i = 0;
-    while i < cs.len() {
-        if cs[i] != '\\' {
-            out.push(cs[i]);
+    while i < s.len() {
+        if s[i] == 0 {
+            // `strchr` finds no further backslash: the rest is copied as is.
+            out.extend_from_slice(&s[i..]);
+            break;
+        }
+        if s[i] != b'\\' {
+            out.push(s[i]);
             i += 1;
             continue;
         }
-        match cs.get(i + 1) {
-            Some('\\') => {
-                out.push('\\');
-                i += 2;
-            }
-            Some('u') => {
-                let cp = hex_char(&cs, i + 2, 4).ok_or_else(invalid)?;
-                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                i += 6;
-            }
-            Some('U') => {
-                let cp = hex_char(&cs, i + 2, 8).ok_or_else(invalid)?;
-                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                i += 10;
-            }
-            _ => return Err(invalid()),
+        let next = s.get(i + 1).copied().unwrap_or(0);
+        let v = if next == b'\\' {
+            out.push(b'\\');
+            i += 2;
+            continue;
+        } else if next.is_ascii_hexdigit() {
+            let v = n_hex(i + 1, 4).ok_or_else(invalid)?;
+            i += 5;
+            v
+        } else if next == b'+' {
+            let v = n_hex(i + 2, 6).ok_or_else(invalid)?;
+            i += 8;
+            v
+        } else if next == b'u' {
+            let v = n_hex(i + 2, 4).ok_or_else(invalid)?;
+            i += 6;
+            v
+        } else if next == b'U' {
+            let v = n_hex(i + 2, 8).ok_or_else(invalid)?;
+            i += 10;
+            v
+        } else {
+            return Err(invalid());
+        };
+        if v < 0x80 {
+            out.push(v as u8);
+        } else if v < 0x800 {
+            out.extend_from_slice(&[0xc0 + ((v >> 6) & 0x1f) as u8, 0x80 + (v & 0x3f) as u8]);
+        } else if v < 0x10000 {
+            out.extend_from_slice(&[
+                0xe0 + ((v >> 12) & 0x0f) as u8,
+                0x80 + ((v >> 6) & 0x3f) as u8,
+                0x80 + (v & 0x3f) as u8,
+            ]);
+        } else {
+            out.extend_from_slice(&[
+                0xf0 + ((v >> 18) & 0x07) as u8,
+                0x80 + ((v >> 12) & 0x3f) as u8,
+                0x80 + ((v >> 6) & 0x3f) as u8,
+                0x80 + (v & 0x3f) as u8,
+            ]);
         }
     }
     Ok(out)
@@ -1897,12 +1929,23 @@ fn check_path(p: &Value) -> Result<()> {
 /// BLOB is embedded as its JSON when it decodes as JSONB (so `jsonb_*` results
 /// compose, e.g. `jsonb_object('a', jsonb_array(1,2))`) and otherwise rejected —
 /// graphite has no value subtypes, so it falls back to "does it parse as JSONB".
-fn json_value_arg(val: &Value, subtype: bool) -> Result<json::Json> {
-    if let Value::Blob(b) = val {
-        return json::Json::from_jsonb(b)
-            .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()));
+///
+/// This is `jsonAppendSqlValue`, shared with the `json_group_*` aggregates:
+/// a non-finite REAL renders as `%!0.15g` does, `±9.0e+999`.
+pub(crate) fn json_value_arg(val: &Value, subtype: bool) -> Result<json::Json> {
+    match val {
+        Value::Blob(b) => json::Json::from_jsonb(b)
+            .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into())),
+        Value::Real(r) if r.is_infinite() => Ok(json::Json::Real(
+            *r,
+            Some(String::from(if *r < 0.0 {
+                "-9.0e+999"
+            } else {
+                "9.0e+999"
+            })),
+        )),
+        _ => Ok(arg_to_json_with_subtype(val, subtype)),
     }
-    Ok(arg_to_json_with_subtype(val, subtype))
 }
 
 /// The *value* argument of `json_set`/`json_insert`/`json_replace` (and their

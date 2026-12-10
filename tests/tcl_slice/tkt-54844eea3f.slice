@@ -6,7 +6,7 @@
 @case run -
 @reset
 @end
-@case check 1.0
+@case check tkt-54844eea3f-1.0
 @exec
 
     CREATE TABLE t1(a INTEGER PRIMARY KEY);
@@ -29,7 +29,7 @@
 @expect list
 
 @end
-@case check 1.1
+@case check tkt-54844eea3f-1.1
 @exec
 
     SELECT 'test-2', t3.c, (
@@ -41,7 +41,7 @@
 @expect list
 test-2 1 1 test-2 2 0 test-2 3 0
 @end
-@case check 1.2
+@case check tkt-54844eea3f-1.2
 @exec
 
     CREATE TABLE t4(a, b, c);

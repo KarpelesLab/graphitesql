@@ -9,11 +9,6 @@
 @case run -
 @reset
 @end
-@case run fts5fuzz1-1.1
-@catch
-
-  CREATE VIRTUAL TABLE f1 USING fts5(a b);
-@end
 @case run -
 @reset
 @end

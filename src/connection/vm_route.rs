@@ -523,6 +523,15 @@ impl Connection {
         if self.dqs_ddl() {
             f |= vm::codegen::resolve::SQLITE_DqsDDL;
         }
+        // `PRAGMA count_changes` (`SQLITE_CountRows`, kept in the pragma
+        // flags).
+        if self.vm_pragma.borrow().flags & vm::codegen::pragma::db_flags::SQLITE_CountRows != 0 {
+            f |= vm::codegen::trigger::SQLITE_CountRows;
+        }
+        // `PRAGMA reverse_unordered_selects` (whereReverseScanOrder).
+        if self.vm_pragma.borrow().flags & vm::codegen::pragma::db_flags::SQLITE_ReverseOrder != 0 {
+            f |= vm::codegen::trigger::SQLITE_ReverseOrder;
+        }
         // Virtual-table area: `sqlite_dbpage` is read-only in defensive mode.
         if self.defensive.get() {
             f |= vm::codegen::vtab::SQLITE_DEFENSIVE;
@@ -1068,7 +1077,17 @@ impl Connection {
                     ret_rows.push(exec.result_row().iter().map(mem_to_value).collect());
                 }
                 Ok(StepResult::Done) => break Ok(exec.n_change as usize),
-                Err(e) => {
+                Err(mut e) => {
+                    // sqlite3VdbeHalt: an OR FAIL error still checks the
+                    // immediate foreign keys (sqlite3VdbeCheckFk(p, 0)); a
+                    // violation replaces it and aborts the statement.
+                    if exec.error_action == vm::schema::OE_FAIL && exec.n_fk_constraint > 0 {
+                        e = crate::error::Error::ConstraintCode(
+                            "FOREIGN KEY constraint failed".into(),
+                            19 | (3 << 8),
+                        );
+                        exec.error_action = vm::schema::OE_ABORT;
+                    }
                     // OP_Halt's P2 (`OE_*`) picks the statement-failure policy.
                     match exec.error_action {
                         vm::schema::OE_FAIL => self.stmt_keep_partial.set(true),

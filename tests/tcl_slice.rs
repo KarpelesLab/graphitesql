@@ -2,9 +2,12 @@
 //!
 //! SQLite's `test/*.test` scripts (and `ext/fts5/test`, `ext/rtree`) assert
 //! SQL behaviour with `do_execsql_test NAME {SQL} {EXPECTED}`,
-//! `do_catchsql_test NAME {SQL} {1 {msg}}` and `do_test NAME {execsql …}
-//! {…}`. The harness under `tests/tcl_slice/` reads that subset of Tcl,
-//! replays each file's statements in order against one connection, and
+//! `do_catchsql_test NAME {SQL} {1 {msg}}`, `do_eqp_test` and `do_test NAME
+//! {execsql …} {…}`. The harness under `tests/tcl_slice/` interprets that
+//! subset of Tcl (variables, loops, `if`, `expr`, procs, pure list/string
+//! commands; Tcl variables in SQL are bound as parameters the way
+//! `tclsqlite` binds them), replays each file's statements in order against
+//! one connection, and
 //! compares results in Tcl list form (`tester.tcl`'s `tcl_precision 15`,
 //! NULL as `{}`).
 //!
@@ -29,8 +32,12 @@ mod engine;
 mod extract;
 #[path = "tcl_slice/model.rs"]
 mod model;
+#[path = "tcl_slice/regex.rs"]
+mod regex;
 #[path = "tcl_slice/tcl.rs"]
 mod tcl;
+#[path = "tcl_slice/texpr.rs"]
+mod texpr;
 
 use engine::{Gsql, Oracle, run_case};
 use model::{Case, Outcome, Status, read_corpus, write_corpus};
@@ -264,6 +271,60 @@ fn tcl_slice_corpus() {
             .map(|s| s.as_str())
             .collect::<String>()
     );
+}
+
+// --- extraction statistics ---------------------------------------------------
+
+/// Extraction only (no engines): how many assertions each construct costs.
+/// `cargo test --test tcl_slice -- --ignored tcl_slice_extract_stats
+/// --nocapture`.
+#[test]
+#[ignore = "needs the SQLite source tree; prints why assertions are unsupported"]
+fn tcl_slice_extract_stats() {
+    let Some(src) = sqlite_src() else {
+        eprintln!("tcl_slice_extract_stats: SQLite source tree not found; skipping");
+        return;
+    };
+    let only = std::env::var("TCL_SLICE_ONLY").ok();
+    let (mut a, mut u, mut cases) = (0, 0, 0);
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    for rel in curated_files(&src) {
+        if only
+            .as_ref()
+            .is_some_and(|g| !tcl::glob_match(g, rel.rsplit('/').next().unwrap()))
+        {
+            continue;
+        }
+        let bytes = std::fs::read(src.join(&rel)).unwrap();
+        if std::env::var_os("TCL_SLICE_DEBUG").is_some() {
+            eprintln!("extracting {rel}");
+        }
+        let t0 = Instant::now();
+        let (c, st) = extract::extract(&String::from_utf8_lossy(&bytes));
+        if std::env::var_os("TCL_SLICE_DEBUG").is_some() {
+            eprintln!(
+                "counts {rel} {} {} {}",
+                st.assertions,
+                st.unsupported,
+                c.iter().filter(|c| c.expect.is_some()).count()
+            );
+        }
+        if t0.elapsed() > Duration::from_millis(500) {
+            eprintln!("{rel}: extraction took {:?}", t0.elapsed());
+        }
+        a += st.assertions;
+        u += st.unsupported;
+        cases += c.iter().filter(|c| c.expect.is_some()).count();
+        for (k, v) in st.reasons {
+            *reasons.entry(k).or_default() += v;
+        }
+    }
+    let mut r: Vec<_> = reasons.into_iter().collect();
+    r.sort_by_key(|x| std::cmp::Reverse(x.1));
+    for (k, v) in r.iter().take(80) {
+        println!("{v:6} {k}");
+    }
+    println!("assertions={a} unsupported={u} extracted={cases}");
 }
 
 // --- worker: runs graphitesql over a case list in a subprocess ----------------

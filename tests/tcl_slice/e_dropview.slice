@@ -6,20 +6,26 @@
 @case run -
 @reset
 @end
-@case run 2.1
+@case run -
+@delete
+@end
+@case run -
+@reopen
+@end
+@case run e_dropview-2.1
 @exec
 
   CREATE VIEW "new view" AS SELECT * FROM t1 AS x, t1 AS y;
   SELECT * FROM "new view";
 @end
-@case check 2.2
+@case check e_dropview-2.2
 @exec
 ;
   SELECT * FROM sqlite_master WHERE name = 'new view';
 @expect list
 view {new view} {new view} 0 {CREATE VIEW "new view" AS SELECT * FROM t1 AS x, t1 AS y}
 @end
-@case check 2.3
+@case check e_dropview-2.3
 @exec
 
   DROP VIEW "new view";
@@ -27,92 +33,92 @@ view {new view} {new view} 0 {CREATE VIEW "new view" AS SELECT * FROM t1 AS x, t
 @expect list
 
 @end
-@case check 2.4
+@case check e_dropview-2.4
 @catch
 
   SELECT * FROM "new view"
 @expect list
 1 {no such table: new view}
 @end
-@case run 3.1.0
+@case run e_dropview-3.1.0
 @exec
  SELECT * FROM temp.v1 
 @end
-@case run 3.1.1
+@case run e_dropview-3.1.1
 @exec
  DROP VIEW temp.v1 
 @end
-@case check 3.1.2
+@case check e_dropview-3.1.2
 @catch
  SELECT * FROM temp.v1 
 @expect list
 1 {no such table: temp.v1}
 @end
-@case run 3.2.0
+@case run e_dropview-3.2.0
 @exec
  SELECT * FROM v1 
 @end
-@case run 3.2.1
+@case run e_dropview-3.2.1
 @exec
  DROP VIEW v1 
 @end
-@case check 3.2.2
+@case check e_dropview-3.2.2
 @catch
  SELECT * FROM main.v1 
 @expect list
 1 {no such table: main.v1}
 @end
-@case run 3.3.0
+@case run e_dropview-3.3.0
 @exec
  SELECT * FROM v2 
 @end
-@case run 3.3.1
+@case run e_dropview-3.3.1
 @exec
  DROP VIEW v2 
 @end
-@case check 3.3.2
+@case check e_dropview-3.3.2
 @catch
  SELECT * FROM main.v2 
 @expect list
 1 {no such table: main.v2}
 @end
-@case run 3.4.0
+@case run e_dropview-3.4.0
 @exec
  SELECT * FROM v1 
 @end
-@case run 3.4.1
+@case run e_dropview-3.4.1
 @exec
  DROP VIEW v1 
 @end
-@case check 3.4.2
+@case check e_dropview-3.4.2
 @catch
  SELECT * FROM v1 
 @expect list
 1 {no such table: v1}
 @end
-@case run 3.5.0
+@case run e_dropview-3.5.0
 @exec
  SELECT * FROM aux.v2 
 @end
-@case run 3.5.1
+@case run e_dropview-3.5.1
 @exec
  DROP VIEW aux.v2 
 @end
-@case check 3.5.2
+@case check e_dropview-3.5.2
 @catch
  SELECT * FROM aux.v2 
 @expect list
 1 {no such table: aux.v2}
 @end
-@case run 3.6.0
+@case run e_dropview-3.6.0
 @exec
  SELECT * FROM v3 
 @end
-@case run 3.6.1
+@case run e_dropview-3.6.1
 @exec
  DROP VIEW v3 
 @end
-@case check 3.6.2
+@case check e_dropview-3.6.2
 @catch
  SELECT * FROM v3 
 @expect list

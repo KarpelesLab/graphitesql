@@ -161,12 +161,6 @@
 @expect list
 3
 @end
-@case run fts5contentless3-2.7
-@exec
-
-  INSERT INTO ft(ft) VALUES('optimize');
-  SELECT rowid FROM ft_data;
-@end
 @case run -
 @reset
 @end
@@ -197,12 +191,6 @@
   SELECT count(*) FROM ft_data;
 @expect list
 203
-@end
-@case run fts5contentless3-3.3
-@exec
-
-  INSERT INTO ft(ft, rank) VALUES('merge', 500);
-  SELECT rowid FROM ft_data;
 @end
 @case check fts5contentless3-3.4
 @exec

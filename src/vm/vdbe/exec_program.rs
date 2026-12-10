@@ -53,6 +53,9 @@ struct VdbeFrame {
     token: usize,
     /// The caller's virtual-table cursors (`exec_vtab`).
     vtab: crate::vm::vdbe::exec_vtab::VtabCursors,
+    // changes() in trigger programs (field appended at the end):
+    /// `nDbChange`: `db->nChange` when the frame was entered.
+    n_db_change: Option<i64>,
 }
 
 /// The run-time state of sub-programs and foreign-key counters (the
@@ -79,6 +82,10 @@ pub struct ProgramState {
     /// Rows changed by sub-programs (`sqlite3VdbeSetChanges` adds them to
     /// `db->nTotalChange` when a frame halts).
     pub n_sub_change: i64,
+    // changes() in trigger programs (field appended at the end):
+    /// `db->nChange` as an `OP_ResetCount` of a sub-program set it, which
+    /// `changes()` then returns; `None`: the connection's value.
+    pub db_change: Option<i64>,
 }
 
 impl ProgramState {
@@ -137,6 +144,7 @@ impl<'v> VdbeExec<'v> {
             last_rowid: env.last_insert_rowid.get(),
             token: prog.token,
             vtab: core::mem::take(&mut self.vtab),
+            n_db_change: self.prog.db_change,
         };
         self.prog.frames.push(frame);
         self.n_change = 0;
@@ -150,6 +158,7 @@ impl<'v> VdbeExec<'v> {
     pub(super) fn reset_count_program(&mut self) {
         if self.prog.cur.is_some() {
             self.prog.n_sub_change += self.n_change;
+            self.prog.db_change = Some(self.n_change);
         }
     }
 
@@ -202,6 +211,7 @@ impl<'v> VdbeExec<'v> {
         // sqlite3VdbeSetChanges(db, p->nChange) + sqlite3VdbeFrameRestore.
         self.prog.n_sub_change += self.n_change;
         self.n_change = f.n_change;
+        self.prog.db_change = f.n_db_change;
         env.last_insert_rowid.set(f.last_rowid);
         self.a_mem = f.a_mem;
         self.cursors = f.cursors;

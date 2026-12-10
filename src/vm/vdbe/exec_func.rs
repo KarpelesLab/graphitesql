@@ -320,7 +320,24 @@ impl VdbeExec<'_> {
                     }
                 }
                 out.set_value(&args[best]);
+                // sqlite3_result_value: the subtype comes along.
+                if json_args.get(best) == Some(&true) {
+                    out.e_subtype = JSON_SUBTYPE;
+                    out.flags |= MEM_SUBTYPE;
+                    return Ok(());
+                }
             }
+            out.flags &= !MEM_SUBTYPE;
+            return Ok(());
+        }
+        // changes() in a trigger program: `db->nChange` as its last
+        // OP_ResetCount set it.
+        if def.name == "changes"
+            && argc == 0
+            && let Some(n) = self.prog.db_change
+        {
+            let out = &mut self.a_mem[op.p3 as usize];
+            out.set_int(n);
             out.flags &= !MEM_SUBTYPE;
             return Ok(());
         }
@@ -330,8 +347,13 @@ impl VdbeExec<'_> {
             coll,
         };
         let v = call_scalar(&def.name, &args, &ctx)?;
-        let subtype = def.func_flags & SQLITE_RESULT_SUBTYPE != 0
-            && result_has_json_subtype(&def.name, &args);
+        let subtype = (def.func_flags & SQLITE_RESULT_SUBTYPE != 0
+            && result_has_json_subtype(&def.name, &args))
+            // nullifFunc returns its first argument with sqlite3_result_value,
+            // subtype included.
+            || (def.name == "nullif"
+                && json_args.first() == Some(&true)
+                && !matches!(v, Value::Null));
         let out = &mut self.a_mem[op.p3 as usize];
         out.set_value(&v);
         if subtype {

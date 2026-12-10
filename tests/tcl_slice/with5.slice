@@ -6,7 +6,7 @@
 @case run -
 @reset
 @end
-@case check 100
+@case check with5-100
 @exec
 
   CREATE TABLE link(aa INT, bb INT);
@@ -26,7 +26,7 @@
 @expect list
 
 @end
-@case check 110
+@case check with5-110
 @exec
 
   WITH RECURSIVE closure(x) AS (
@@ -40,7 +40,7 @@
 @expect list
 1 3 5 7 9 11
 @end
-@case check 111
+@case check with5-111
 @exec
 
   WITH RECURSIVE closure(x) AS (
@@ -54,7 +54,7 @@
 @expect list
 1 3 5 7 9 11
 @end
-@case check 112
+@case check with5-112
 @exec
 
   WITH RECURSIVE closure(x) AS (
@@ -68,7 +68,7 @@
 @expect list
 1 3 5 7 9 11
 @end
-@case check 113
+@case check with5-113
 @exec
 
   WITH RECURSIVE closure(x) AS (
@@ -84,7 +84,7 @@
 @expect list
 1 3 5 7 9 11
 @end
-@case check 114
+@case check with5-114
 @exec
 
   WITH RECURSIVE closure(x) AS (
@@ -100,7 +100,7 @@
 @expect list
 1 2 3 4 5 6 7 8 9 11 200 300 400
 @end
-@case check 120
+@case check with5-120
 @catch
 
   WITH RECURSIVE closure(x) AS (
@@ -116,7 +116,7 @@
 @expect list
 1 {circular reference: closure}
 @end
-@case check 121
+@case check with5-121
 @catch
 
   WITH RECURSIVE closure(x) AS (
@@ -132,7 +132,7 @@
 @expect list
 1 {circular reference: closure}
 @end
-@case check 130
+@case check with5-130
 @exec
 
   WITH RECURSIVE closure(x) AS (
@@ -147,7 +147,7 @@
 @expect list
 1 3 5 7
 @end
-@case check 131
+@case check with5-131
 @exec
 
   WITH RECURSIVE closure(x) AS (
@@ -164,7 +164,7 @@
 @expect list
 1 2 3 4
 @end
-@case check 200
+@case check with5-200
 @exec
 
   CREATE TABLE linkA(aa1,aa2);
@@ -178,7 +178,7 @@
 @expect list
 
 @end
-@case check 210
+@case check with5-210
 @exec
 
   WITH RECURSIVE closure(x) AS (
@@ -196,7 +196,7 @@
 @expect list
 1 2 3 4 5 6 7 8 9 11 13
 @end
-@case check 220
+@case check with5-220
 @exec
 
   CREATE TABLE linkA_ipk(aa1 INTEGER PRIMARY KEY,aa2);
@@ -225,7 +225,7 @@
 @case run -
 @reset
 @end
-@case check 300
+@case check with5-300
 @exec
 
   CREATE TABLE tree(id INTEGER PRIMARY KEY, parent INTEGER);
@@ -234,7 +234,7 @@
 @expect list
 
 @end
-@case check 310
+@case check with5-310
 @exec
 
   WITH RECURSIVE tt(ii) AS (
@@ -247,14 +247,14 @@
 @case run -
 @reset
 @end
-@case check 400
+@case check with5-400
 @exec
 
   CREATE TABLE t(a);
 @expect list
 
 @end
-@case check 410
+@case check with5-410
 @exec
 
   WITH RECURSIVE c(x) AS (

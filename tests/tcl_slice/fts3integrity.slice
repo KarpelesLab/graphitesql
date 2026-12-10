@@ -6,7 +6,7 @@
 @case run -
 @reset
 @end
-@case check 1.0
+@case check fts3integrity-1.0
 @exec
 
   CREATE VIRTUAL TABLE t1 USING fts3(x);
@@ -19,7 +19,7 @@
 @expect list
 
 @end
-@case check 1.2
+@case check fts3integrity-1.2
 @exec
 
   PRAGMA integrity_check;

@@ -6,7 +6,7 @@
 @case run -
 @reset
 @end
-@case check 1.0
+@case check tkt-d635236375-1.0
 @exec
 
     CREATE TABLE t1(id1 INTEGER PRIMARY KEY);
@@ -19,7 +19,7 @@
 @expect list
 9999 9999
 @end
-@case check 1.1
+@case check tkt-d635236375-1.1
 @exec
 
     SELECT count(*) FROM t1, t2 GROUP BY id1, id1;

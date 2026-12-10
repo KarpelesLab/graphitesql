@@ -6,7 +6,7 @@
 @case run -
 @reset
 @end
-@case check 1.1
+@case check whereD-1.1
 @exec
 
   CREATE TABLE t(i,j,k,m,n);
@@ -20,112 +20,112 @@
 @expect list
 
 @end
-@case check 1.2
+@case check whereD-1.2
 @exec
 
   SELECT k FROM t WHERE (i=1 AND j=1) OR (i=2 AND j=2);
 @expect list
 one two
 @end
-@case check 1.3
+@case check whereD-1.3
 @exec
 
   SELECT k FROM t WHERE (i=1 AND j=1) OR (+i=2 AND j=2);
 @expect list
 one two
 @end
-@case check 1.4
+@case check whereD-1.4
 @exec
 
   SELECT n FROM t WHERE (i=1 AND j=1) OR (i=2 AND j=2);
 @expect list
 uno dos
 @end
-@case check 1.5
+@case check whereD-1.5
 @exec
 
   SELECT k, n FROM t WHERE (i=1 AND j=1) OR (i=2 AND j=2);
 @expect list
 one uno two dos
 @end
-@case check 1.6
+@case check whereD-1.6
 @exec
 
   SELECT k FROM t WHERE (i=1 AND j=1) OR (i=2 AND j=2) OR (i=3 AND j=3);
 @expect list
 one two three
 @end
-@case check 1.7
+@case check whereD-1.7
 @exec
 
   SELECT n FROM t WHERE (i=1 AND j=1) OR (i=2 AND j=2) OR (i=3 AND j=3);
 @expect list
 uno dos tres
 @end
-@case check 1.8
+@case check whereD-1.8
 @exec
 
   SELECT k FROM t WHERE (i=1 AND j=1) OR (j=2 AND m=2);
 @expect list
 one two
 @end
-@case check 1.9
+@case check whereD-1.9
 @exec
 
   SELECT k FROM t WHERE (i=1 AND j=1) OR (i=2 AND j=2) OR (j=3 AND m=3);
 @expect list
 one two three
 @end
-@case check 1.10
+@case check whereD-1.10
 @exec
 
   SELECT n FROM t WHERE (i=1 AND j=1) OR (i=2 AND j=2) OR (j=3 AND m=3);
 @expect list
 uno dos tres
 @end
-@case check 1.11
+@case check whereD-1.11
 @exec
 
   SELECT k FROM t WHERE (i=1 AND j=1) OR (j=2 AND m=2) OR (i=3 AND j=3);
 @expect list
 one two three
 @end
-@case check 1.12
+@case check whereD-1.12
 @exec
 
   SELECT n FROM t WHERE (i=1 AND j=1) OR (j=2 AND m=2) OR (i=3 AND j=3);
 @expect list
 uno dos tres
 @end
-@case check 1.13
+@case check whereD-1.13
 @exec
 
   SELECT k FROM t WHERE (j=1 AND m=1) OR (i=2 AND j=2) OR (i=3 AND j=3);
 @expect list
 one two three
 @end
-@case check 1.14
+@case check whereD-1.14
 @exec
 
   SELECT k FROM t WHERE (i=1 AND j=1) OR (j=2 AND i=2) OR (i=3 AND j=3);
 @expect list
 one two three
 @end
-@case check 1.15
+@case check whereD-1.15
 @exec
 
   SELECT k FROM t WHERE (i=1 AND j=2) OR (i=2 AND j=1) OR (i=3 AND j=4);
 @expect list
 
 @end
-@case check 1.16
+@case check whereD-1.16
 @exec
 
   SELECT k FROM t WHERE (i=1 AND (j=1 or j=2)) OR (i=3 AND j=3);
 @expect list
 one three
 @end
-@case check 2.0
+@case check whereD-2.0
 @exec
 
   CREATE TABLE t1(a,b,c,d);
@@ -143,21 +143,21 @@ one three
 @expect list
 
 @end
-@case check 2.1
+@case check whereD-2.1
 @exec
 
   SELECT a, x FROM t1 JOIN t2 ON +y=d OR x=7 ORDER BY a, x;
 @expect list
 1 3
 @end
-@case check 2.2
+@case check whereD-2.2
 @exec
 
   SELECT a, x FROM t1 JOIN t2 ON y=d OR x=7 ORDER BY a, x;
 @expect list
 1 3
 @end
-@case check 3.0
+@case check whereD-3.0
 @exec
 
   CREATE TABLE t3(a, b, c);
@@ -175,7 +175,7 @@ one three
 @expect list
 
 @end
-@case check 4.1
+@case check whereD-4.1
 @exec
 
     CREATE TABLE t41(a,b,c);
@@ -187,7 +187,7 @@ one three
 @expect list
 1 2 3 3 6 9 4 5 6 {} {} {}
 @end
-@case check 4.2
+@case check whereD-4.2
 @exec
 
     CREATE INDEX t42d ON t42(d);
@@ -197,7 +197,7 @@ one three
 @expect list
 1 2 3 3 6 9 4 5 6 {} {} {}
 @end
-@case check 4.3
+@case check whereD-4.3
 @exec
 
     SELECT * FROM t41 AS x LEFT JOIN t42 AS y ON (y.d=x.c) OR (y.d=x.b);
@@ -205,7 +205,7 @@ one three
 @expect list
 1 2 3 3 6 9 4 5 6 {} {} {}
 @end
-@case check 4.4
+@case check whereD-4.4
 @exec
 
   CREATE TABLE t44(a INTEGER, b INTEGER);
@@ -218,7 +218,7 @@ one three
 @expect list
 3 4 3 4
 @end
-@case check 4.5
+@case check whereD-4.5
 @exec
 
   SELECT *
@@ -229,7 +229,7 @@ one three
 @expect list
 3 4 3 4
 @end
-@case check 4.6
+@case check whereD-4.6
 @exec
 
   CREATE TABLE t46(c INTEGER, d INTEGER);
@@ -239,7 +239,7 @@ one three
 @expect list
 3 4 3 4
 @end
-@case check 4.7
+@case check whereD-4.7
 @exec
 
   SELECT * FROM t44 LEFT JOIN t46 ON a=c
@@ -248,7 +248,7 @@ one three
 @expect list
 3 4 3 4
 @end
-@case check 5.1
+@case check whereD-5.1
 @exec
 
   DROP TABLE IF EXISTS t;
@@ -283,7 +283,7 @@ one three
 @expect list
 1 {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} 1 {}
 @end
-@case check 5.2
+@case check whereD-5.2
 @exec
 
   DELETE FROM t;
@@ -297,7 +297,7 @@ one three
 @expect list
 1 {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} 1
 @end
-@case check 5.3
+@case check whereD-5.3
 @exec
 
   DELETE FROM t;
@@ -311,7 +311,7 @@ one three
 @expect list
 1 {} {} {} {} {} {} {} {} {} {} {} {} {} {} 1 {} {}
 @end
-@case check 6.1
+@case check whereD-6.1
 @exec
 
   CREATE TABLE x1(a, b, c, d, e);
@@ -326,7 +326,7 @@ one three
 @expect list
 
 @end
-@case check 6.7
+@case check whereD-6.7
 @exec
 
   DROP TABLE IF EXISTS t1;
@@ -338,7 +338,7 @@ one three
 @expect list
 {} 2
 @end
-@case check 7.0
+@case check whereD-7.0
 @exec
 
   CREATE TABLE y1(a, b);
@@ -349,14 +349,14 @@ one three
 @expect list
 
 @end
-@case check 7.1
+@case check whereD-7.1
 @exec
 
   SELECT * FROM y1 LEFT JOIN y2 ON ((x=1 AND y=b) OR (x=2 AND y=b))
 @expect list
 1 1 {} {}
 @end
-@case check 7.3
+@case check whereD-7.3
 @exec
 
   CREATE TABLE foo (Id INTEGER PRIMARY KEY, fa INTEGER, fb INTEGER); 
@@ -384,7 +384,7 @@ one three
 @expect list
 
 @end
-@case check 7.4
+@case check whereD-7.4
 @exec
 
   SELECT 
@@ -395,7 +395,7 @@ one three
 @expect list
 1 1 1 1 {} {} {} 2 {} {} {} 3 4 1 4 4 {} {} {} 5 {} {} {} 6 7 1 7 7 {} {} {} 8 {} {} {} 9
 @end
-@case check 7.5
+@case check whereD-7.5
 @exec
 
   CREATE INDEX idx_bar ON bar(ba, bb);

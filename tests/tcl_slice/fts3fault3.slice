@@ -6,7 +6,7 @@
 @case run -
 @reset
 @end
-@case check 1.0
+@case check fts3fault-1.0
 @exec
 
   CREATE VIRTUAL TABLE t1 USING fts3(a);
@@ -19,7 +19,7 @@
 @case run -
 @reset
 @end
-@case check 2.0
+@case check fts3fault-2.0
 @exec
 
   BEGIN;

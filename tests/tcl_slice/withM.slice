@@ -6,7 +6,7 @@
 @case run -
 @reset
 @end
-@case check 1.0
+@case check withM-1.0
 @exec
 
   CREATE TABLE t1(x INTEGER, y INTEGER);

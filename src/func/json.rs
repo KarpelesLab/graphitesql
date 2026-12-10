@@ -44,8 +44,8 @@ pub enum Json {
     /// when the string was parsed from a double-quoted JSON literal — see
     /// [`StrSrc`]. `None` means no provenance: a plain unescaped string
     /// (`TEXT`), a single-quoted string, a string built programmatically, or one
-    /// whose source contained a non-reproducible feature (a `\v` escape or a
-    /// literal control byte), all of which are rendered from the decoded value.
+    /// whose source contained a non-reproducible feature (a literal control
+    /// byte), all of which are rendered from the decoded value.
     Str(String, Option<StrSrc>),
     /// An array.
     Array(Vec<Json>),
@@ -832,6 +832,7 @@ pub fn parse_with_error_position(text: &str) -> Result<Json, usize> {
     let mut p = Parser {
         bytes: text.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     p.skip_ws();
     // An empty or whitespace-only document has no value at all; sqlite3 reports
@@ -859,6 +860,7 @@ pub fn is_strict_json(text: &str) -> bool {
     let mut p = StrictParser {
         b: text.as_bytes(),
         i: 0,
+        depth: 0,
     };
     p.ws();
     p.value() && {
@@ -870,7 +872,12 @@ pub fn is_strict_json(text: &str) -> bool {
 struct StrictParser<'a> {
     b: &'a [u8],
     i: usize,
+    /// The array/object nesting depth (`pParse->iDepth`).
+    depth: usize,
 }
+
+/// `JSON_MAX_DEPTH`: the deepest array/object nesting the parsers accept.
+const JSON_MAX_DEPTH: usize = 1000;
 
 impl StrictParser<'_> {
     fn ws(&mut self) {
@@ -889,8 +896,19 @@ impl StrictParser<'_> {
     fn value(&mut self) -> bool {
         self.ws();
         match self.b.get(self.i) {
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
+            Some(c @ (b'{' | b'[')) => {
+                self.depth += 1;
+                if self.depth > JSON_MAX_DEPTH {
+                    return false;
+                }
+                let ok = if *c == b'{' {
+                    self.object()
+                } else {
+                    self.array()
+                };
+                self.depth -= 1;
+                ok
+            }
             Some(b'"') => self.string(),
             Some(b't') => self.lit("true"),
             Some(b'f') => self.lit("false"),
@@ -1026,6 +1044,8 @@ impl StrictParser<'_> {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    /// The array/object nesting depth (`pParse->iDepth`).
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -1091,8 +1111,19 @@ impl Parser<'_> {
     fn value(&mut self) -> Result<Json, usize> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
+            Some(c @ (b'{' | b'[')) => {
+                self.depth += 1;
+                if self.depth > JSON_MAX_DEPTH {
+                    return self.err();
+                }
+                let r = if c == b'{' {
+                    self.object()
+                } else {
+                    self.array()
+                };
+                self.depth -= 1;
+                r
+            }
             // JSON5 allows single-quoted strings as well as double-quoted.
             Some(b'"') => self.string(b'"').map(|(s, raw)| Json::Str(s, raw)),
             Some(b'\'') => self.string(b'\'').map(|(s, raw)| Json::Str(s, raw)),
@@ -1235,8 +1266,7 @@ impl Parser<'_> {
     /// escape (`\x`, `\'`, `\0`, a line continuation) is present. The body is
     /// `None` for a plain unescaped string, a single-quoted string, or one
     /// carrying a feature that can't be faithfully re-rendered from the body
-    /// alone (a `\v` escape — sqlite maps it to U+0009 — or a literal control
-    /// byte); those render from the decoded value.
+    /// alone (a literal control byte); those render from the decoded value.
     fn string(&mut self, quote: u8) -> Result<(String, Option<StrSrc>), usize> {
         self.pos += 1; // opening quote
         let body_start = self.pos;
@@ -1294,11 +1324,10 @@ impl Parser<'_> {
                         b'/' => s.push('/'),
                         b'n' => s.push('\n'),
                         b't' => s.push('\t'),
-                        // JSON5: `\v` maps to U+0009 in sqlite (not U+000B). Its
-                        // text re-rendering (`\u0009`) isn't locally verifiable
-                        // against stock sqlite, so don't retain the body.
+                        // JSON5: `\v` is U+000B; the body is kept verbatim
+                        // (TEXT5) and renders as `\u000b`.
                         b'v' => {
-                            block_raw = true;
+                            json5 = true;
                             s.push('\u{0b}');
                         }
                         b'r' => s.push('\r'),
@@ -1510,11 +1539,12 @@ impl Parser<'_> {
             // Keep the verbatim text for both strict numbers (`1e2`, `1.50`) and
             // JSON5 leading/trailing-`.` forms (`.5`, `5.`) — the encoders pick the
             // FLOAT vs FLOAT5 tag and the canonical-vs-verbatim `json()` rendering
-            // by re-checking `is_strict_json_number`. A leading-`+` form is dropped
-            // to `None` so it normalizes (`+0.5` → `0.5`), matching sqlite.
+            // by re-checking `is_strict_json_number`. A leading `+` is not kept
+            // (`+4.0e1` → `4.0e1`, `+.5` → FLOAT5 `.5`), as sqlite's parser
+            // skips it.
             Some(r) => Ok(Json::Real(
                 r,
-                (!tok.starts_with('+')).then(|| String::from(tok)),
+                Some(String::from(tok.strip_prefix('+').unwrap_or(tok))),
             )),
             None => Err(start),
         }
@@ -1619,6 +1649,10 @@ fn json5_to_json_text(body: &str) -> String {
                 }
                 b'\'' => {
                     out.push('\'');
+                    i += 2;
+                }
+                b'v' => {
+                    out.push_str("\\u000b");
                     i += 2;
                 }
                 // A line continuation: drop the backslash and the terminator
@@ -1777,17 +1811,14 @@ pub fn arrow(doc: &Value, path_arg: &Value, as_text: bool) -> crate::Result<Valu
     if matches!(doc, Value::Null) {
         return Ok(Value::Null);
     }
-    let text = crate::func::ops::to_text(doc);
-    let Some(root) = parse(&text) else {
-        // A text (or numeric) document that is not valid JSON is a hard error,
-        // matching sqlite and `json_extract` (which both reject `'' -> 1` and
-        // `'notjson' -> 0` as `malformed JSON`). A BLOB document is SQLite's
-        // binary JSONB, which the arrow operators do not yet model, so it keeps
-        // the existing lenient raw-bytes path rather than gaining a new
-        // divergence here.
-        if matches!(doc, Value::Blob(_)) {
-            return Ok(Value::Null);
-        }
+    // A document that is not valid JSON is a hard error, matching sqlite and
+    // `json_extract` (which both reject `'' -> 1` and `'notjson' -> 0` as
+    // `malformed JSON`); a BLOB document is JSONB (or JSON text bytes).
+    let root = match doc {
+        Value::Blob(b) => blob_doc(b),
+        _ => parse(&crate::func::ops::to_text(doc)),
+    };
+    let Some(root) = root else {
         return Err(crate::error::Error::Error("malformed JSON".into()));
     };
     let path = arrow_path(path_arg);
@@ -1979,6 +2010,15 @@ fn parse_key(bytes: &[u8], i: usize) -> Option<(String, Option<StrSrc>, usize)> 
                         b'n' => s.push('\n'),
                         b'r' => s.push('\r'),
                         b't' => s.push('\t'),
+                        // The JSON5 escapes of jsonUnescapeOneChar.
+                        b'v' => s.push('\u{0b}'),
+                        b'0' => s.push('\0'),
+                        b'x' => {
+                            let hex = core::str::from_utf8(bytes.get(j..j + 2)?).ok()?;
+                            let v = u32::from_str_radix(hex, 16).ok()?;
+                            j += 2;
+                            s.push(char::from_u32(v)?);
+                        }
                         b'u' => {
                             let hi = json_path_hex4(bytes, j)?;
                             j += 4;

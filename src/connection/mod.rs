@@ -1766,6 +1766,12 @@ impl Connection {
             }
             Statement::Release(name) => {
                 self.blob_tx_guard("release savepoint")?;
+                // A RELEASE that would commit the implicit transaction checks
+                // the deferred foreign keys first: on a violation it fails and
+                // everything stays open (sqlite3VdbeCheckFk in OP_Savepoint).
+                if !self.in_tx && self.backend.writer()?.savepoint_position(name) == Some(0) {
+                    self.check_deferred_fks()?;
+                }
                 self.backend.writer()?.release_savepoint(name)?;
                 self.release_attached(name)?;
                 self.open_savepoints = self.backend.writer()?.savepoint_depth();
@@ -2451,7 +2457,12 @@ impl Connection {
                 ));
             }
         };
-        if returning.is_empty() {
+        // `PRAGMA count_changes`: the statement returns its change count as
+        // a row ("rows inserted" / "rows updated" / "rows deleted").
+        let count_rows = self.vm_pragma.borrow().flags
+            & crate::vm::codegen::pragma::db_flags::SQLITE_CountRows
+            != 0;
+        if returning.is_empty() && !count_rows {
             self.without_authorizer(|c| c.execute_params(sql, params))?;
             return Ok(QueryResult {
                 columns: Vec::new(),
@@ -2578,55 +2589,34 @@ impl Connection {
         }
         let user_version = self.backend.source().header().user_version;
 
-        // Snapshot the catalog: (type, name, sql), preserving creation order.
-        let objs: Vec<(ObjectType, String, Option<String>)> = self
+        // Snapshot the catalog: (type, name, tbl_name, rootpage, sql), in
+        // `sqlite_schema` order.
+        let objs: Vec<(ObjectType, String, String, u32, Option<String>)> = self
             .schema
             .objects()
             .iter()
-            .map(|o| (o.obj_type, o.name.clone(), o.sql.clone()))
+            .map(|o| {
+                (
+                    o.obj_type,
+                    o.name.clone(),
+                    o.tbl_name.clone(),
+                    o.rootpage,
+                    o.sql.clone(),
+                )
+            })
             .collect();
 
         let quote = |n: &str| alloc::format!("\"{}\"", n.replace('"', "\"\""));
 
-        // Virtual tables and their `<name>_data` backing tables need special care:
-        // recreating the `CREATE VIRTUAL TABLE` already creates the backing table,
-        // so the backing table must not be created (or its rows copied) separately
-        // — a persistent vtab's rows are repopulated by re-inserting through the
-        // vtab itself, and a computed (non-persistent) vtab has no rows to copy.
-        let is_vtab = |sql: &Option<String>| {
-            matches!(
-                sql.as_deref().map(sql::parse_one),
-                Some(Ok(Statement::CreateVirtualTable(_)))
-            )
-        };
-        let vtab_names: alloc::collections::BTreeSet<String> = objs
-            .iter()
-            .filter(|(ty, _, sql)| *ty == ObjectType::Table && is_vtab(sql))
-            .map(|(_, n, _)| n.clone())
-            .collect();
+        // The tables with a b-tree of their own (`coalesce(rootpage,1)>0`):
+        // a virtual table's shadow tables among them, which are copied like
+        // any other table — the virtual table itself is only a schema row
+        // (vacuum.c never calls a module's xCreate).
         let table_names: alloc::collections::BTreeSet<String> = objs
             .iter()
-            .filter(|(ty, _, _)| *ty == ObjectType::Table)
-            .map(|(_, n, _)| n.clone())
+            .filter(|(ty, _, _, root, _)| *ty == ObjectType::Table && *root > 0)
+            .map(|(_, n, _, _, _)| n.clone())
             .collect();
-        let is_backing = |name: &str| {
-            [
-                "_data", "_node", "_rowid", "_parent", "_content", "_docsize", "_config", "_idx",
-                "_gpost",
-            ]
-            .iter()
-            .any(|sfx| {
-                name.strip_suffix(sfx)
-                    .is_some_and(|p| vtab_names.contains(p))
-            })
-        };
-        // A vtab is persistent (has rows to copy through it) iff a backing table
-        // exists — the generic `_data` or an R-Tree's `_node`.
-        let persistent_vtab = |name: &str| {
-            vtab_names.contains(name)
-                && (table_names.contains(&alloc::format!("{name}_data"))
-                    || table_names.contains(&alloc::format!("{name}_node")))
-        };
 
         // Build a compact copy in a throwaway in-memory database with the same
         // page size and auto-vacuum mode (SQLite's VACUUM keeps both).
@@ -2667,19 +2657,23 @@ impl Connection {
                 "PRAGMA auto_vacuum=FULL"
             })?;
         }
-        // 1. Tables (this also recreates their automatic indexes). Skip a vtab's
-        //    backing table — its `CREATE VIRTUAL TABLE` recreates it.
-        for (ty, name, sql) in &objs {
+        // 1. Tables with a b-tree, but `sqlite_sequence` (this also
+        //    recreates their automatic indexes).
+        for (ty, name, _, root, sql) in &objs {
             if *ty == ObjectType::Table
-                && !is_backing(name)
+                && *root > 0
                 && let Some(s) = sql
             {
                 if name.len() >= 7 && name[..7].eq_ignore_ascii_case("sqlite_") {
                     // An internal catalog table: its name is reserved for user
                     // DDL. `sqlite_sequence` comes with the first AUTOINCREMENT
-                    // table; the statistics tables are created (empty) by
-                    // `ANALYZE sqlite_schema` (`openStatTable`), any it creates
-                    // that the database does not have are dropped below.
+                    // table (it is gone when none is left); the statistics
+                    // tables are created (empty) by `ANALYZE sqlite_schema`
+                    // (`openStatTable`), any it creates that the database does
+                    // not have are dropped below.
+                    if name.eq_ignore_ascii_case("sqlite_sequence") {
+                        continue;
+                    }
                     if tmp.schema.table(name).is_none()
                         && name.to_ascii_lowercase().starts_with("sqlite_stat")
                     {
@@ -2701,71 +2695,63 @@ impl Connection {
             .schema
             .objects()
             .iter()
-            .filter(|o| o.obj_type == ObjectType::Table && !table_names.contains(&o.name))
+            .filter(|o| {
+                o.obj_type == ObjectType::Table
+                    && !table_names.contains(&o.name)
+                    && !o.name.eq_ignore_ascii_case("sqlite_sequence")
+            })
             .map(|o| o.name.clone())
             .collect();
         for name in extra {
             tmp.execute(&format!("DROP TABLE {}", quote(&name)))?;
         }
         // 2. Explicit secondary indexes (auto-indexes have no SQL).
-        for (ty, _, sql) in &objs {
+        for (ty, _, _, _, sql) in &objs {
             if *ty == ObjectType::Index
                 && let Some(s) = sql
             {
                 tmp.execute(s)?;
             }
         }
-        // 3. Re-insert every table's rows (before triggers exist, so none fire).
-        //    Skip a vtab's backing table (repopulated through the vtab) and a
-        //    computed vtab (no rows); a persistent vtab is copied via the vtab,
-        //    whose INSERTs rewrite the backing table.
-        for (ty, name, _) in &objs {
-            if *ty != ObjectType::Table
-                || is_backing(name)
-                || (vtab_names.contains(name) && !persistent_vtab(name))
-            {
-                continue;
+        // 3. Copy every table's rows (`sqlite_sequence` too, when the copy
+        //    has one), before triggers exist.
+        for (ty, name, _, root, _) in &objs {
+            if *ty == ObjectType::Table && *root > 0 {
+                // Copy its b-tree and every index's b-tree verbatim, in key
+                // order (SQLite's `xferOptimization`).
+                self.vacuum_copy_table(&mut tmp, name, into.is_some())?;
             }
-            if !vtab_names.contains(name) {
-                // An ordinary table: copy its b-tree and every index's b-tree
-                // verbatim, in key order (SQLite's `xferOptimization`).
-                self.vacuum_copy_table(&mut tmp, name)?;
-                continue;
-            }
-            let result = self.query(&alloc::format!("SELECT * FROM {}", quote(name)))?;
-            let ncols = result.columns.len();
-            if ncols == 0 {
-                continue;
-            }
-            let placeholders = (1..=ncols)
-                .map(|i| alloc::format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let stmt = alloc::format!("INSERT INTO {} VALUES ({placeholders})", quote(name));
-            for row in result.rows {
-                let params = Params {
-                    positional: row,
-                    named: Vec::new(),
+        }
+        // 4. Views, triggers and virtual tables: their `sqlite_schema` rows,
+        //    as they are, in order ("INSERT INTO vacuum_db.sqlite_schema
+        //    SELECT*FROM main.sqlite_schema WHERE type IN('view','trigger')
+        //    OR(type='table'AND rootpage=0)").
+        {
+            let w = tmp.backend.writer()?;
+            for (ty, name, tbl_name, root, sql) in &objs {
+                let typ = match ty {
+                    ObjectType::View => "view",
+                    ObjectType::Trigger => "trigger",
+                    ObjectType::Table if *root == 0 => "table",
+                    _ => continue,
                 };
-                tmp.execute_params(&stmt, &params)?;
+                let rowid = crate::vtab::vm_shadow::new_rowid(&*w, 1)?;
+                let t = crate::vtab::vm_shadow::text;
+                crate::vtab::vm_shadow::write_row(
+                    w,
+                    1,
+                    rowid,
+                    &[
+                        t(typ),
+                        t(name),
+                        t(tbl_name),
+                        Value::Integer(i64::from(*root)),
+                        sql.as_deref().map_or(Value::Null, t),
+                    ],
+                )?;
             }
-        }
-        // Commit the raw b-tree copies (written straight to the pager).
-        tmp.backend.writer()?.commit()?;
-        // 4. Views, then 5. triggers (last, so loading data didn't fire them).
-        for (ty, _, sql) in &objs {
-            if *ty == ObjectType::View
-                && let Some(s) = sql
-            {
-                tmp.execute(s)?;
-            }
-        }
-        for (ty, _, sql) in &objs {
-            if *ty == ObjectType::Trigger
-                && let Some(s) = sql
-            {
-                tmp.execute(s)?;
-            }
+            // Commit the raw b-tree copies (written straight to the pager).
+            w.commit()?;
         }
 
         // Snapshot the compact image's pages.
@@ -2839,7 +2825,11 @@ impl Connection {
     /// byte for byte, into the freshly created (empty) same-named b-trees of
     /// `tmp`, bulk-loading them bottom-up. This is SQLite's transfer
     /// optimization: no row is decoded, re-evaluated, or searched for.
-    fn vacuum_copy_table(&self, tmp: &mut Connection, name: &str) -> Result<()> {
+    ///
+    /// As in the transfer, a plain VACUUM (not `INTO`) gives a rowid table
+    /// with neither an INTEGER PRIMARY KEY nor an index new rowids, `1..n` in
+    /// rowid order (`OP_NewRowid`).
+    fn vacuum_copy_table(&self, tmp: &mut Connection, name: &str, into: bool) -> Result<()> {
         let src = self.backend.source();
         let Some(src_obj) = self.schema.table(name) else {
             return Ok(());
@@ -2847,7 +2837,12 @@ impl Connection {
         let Some(dst_root) = tmp.schema.table(name).map(|o| o.rootpage) else {
             return Ok(());
         };
-        let without_rowid = self.table_meta(name)?.without_rowid;
+        let meta = self.table_meta(name)?;
+        let without_rowid = meta.without_rowid;
+        let renumber = !without_rowid
+            && !into
+            && meta.ipk.is_none()
+            && self.schema.indexes_on(name).next().is_none();
         {
             let w = tmp.backend.writer()?;
             if without_rowid {
@@ -2857,15 +2852,22 @@ impl Connection {
             } else {
                 let mut cur = TableCursor::new(src, src_obj.rootpage);
                 let mut started = false;
-                let mut it = core::iter::from_fn(|| {
-                    let ok = if started { cur.next() } else { cur.first() };
-                    started = true;
-                    match ok {
-                        Ok(false) => None,
-                        Ok(true) => Some(cur.rowid().and_then(|r| Ok((r, cur.payload()?)))),
-                        Err(e) => Some(Err(e)),
-                    }
-                });
+                let mut n: i64 = 0;
+                let mut it =
+                    core::iter::from_fn(|| {
+                        let ok = if started { cur.next() } else { cur.first() };
+                        started = true;
+                        match ok {
+                            Ok(false) => None,
+                            Ok(true) => {
+                                n += 1;
+                                Some(cur.rowid().and_then(|r| {
+                                    Ok((if renumber { n } else { r }, cur.payload()?))
+                                }))
+                            }
+                            Err(e) => Some(Err(e)),
+                        }
+                    });
                 crate::btree::bulk::bulk_load_table(w, dst_root, &mut it)?;
             }
         }
@@ -2969,7 +2971,8 @@ impl Connection {
     /// the `REFERENCES` clause omitted them.
     fn resolve_fk(&self, fk: &ForeignKey) -> Result<ForeignKey> {
         let mut fk = fk.clone();
-        if fk.ref_columns.is_empty() {
+        // (A dropped parent leaves the columns unknown; it holds no key.)
+        if fk.ref_columns.is_empty() && self.schema.table(&fk.ref_table).is_some() {
             fk.ref_columns = self.primary_key_columns(&fk.ref_table)?;
         }
         Ok(fk)
@@ -3065,6 +3068,11 @@ impl Connection {
     /// Whether the parent table of `fk` has a row whose referenced columns equal
     /// `key`.
     fn parent_has_key(&self, fk: &ForeignKey, key: &[Value]) -> Result<bool> {
+        // A missing parent table holds no key (sqlite3FkCheck counts the
+        // child row as a violation once its parent was dropped).
+        if self.schema.table(&fk.ref_table).is_none() {
+            return Ok(false);
+        }
         let pmeta = self.table_meta(&fk.ref_table)?;
         let positions = self.column_positions(&pmeta, &fk.ref_columns)?;
         // The parent may be WITHOUT ROWID — scan by storage kind.

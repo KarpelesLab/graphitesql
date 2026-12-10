@@ -3,11 +3,9 @@
 //! parsing / canonical formatting, backslash substitution, and Tcl 8.6's
 //! `tcl_precision 15` double formatting (what `tester.tcl` sets).
 //!
-//! Nothing here evaluates Tcl: `[command]` substitution is reported as
-//! unsupported (the caller then skips the construct), and `$var` is resolved
-//! only against variables the caller tracked from literal `set` commands.
-
-use std::collections::HashMap;
+//! Nothing here evaluates Tcl: `$var` and `[command]` substitutions go
+//! through a [`Resolver`] (the extractor's tiny interpreter in
+//! `extract.rs`, with `expr` in `texpr.rs`).
 
 /// How a word was written in the script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,46 +296,82 @@ fn backslash(b: &[u8], i: usize, out: &mut String) -> usize {
     i + 2
 }
 
-/// Substitute a quoted or bare word: backslashes and `$var` from `vars`.
-/// `[command]` substitution (and unknown variables) are unsupported.
-pub fn substitute(text: &str, vars: &HashMap<String, String>) -> Result<String, String> {
+/// A Tcl value, with the internal representation `tclsqlite` looks at when
+/// it binds a variable (`int`/`wideInt` → integer, `double` → real, a pure
+/// string → text).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TVal {
+    Str(String),
+    Int(i64),
+    Dbl(f64),
+}
+
+impl TVal {
+    /// The string representation.
+    pub fn to_str(&self) -> String {
+        match self {
+            TVal::Str(s) => s.clone(),
+            TVal::Int(i) => i.to_string(),
+            TVal::Dbl(d) => tcl_double(*d),
+        }
+    }
+}
+
+/// Resolves the substitutions of a word: `$name` and `[script]`. An `Err` is
+/// an unsupported construct.
+pub trait Resolver {
+    fn var(&mut self, name: &str) -> Result<TVal, String>;
+    fn cmd(&mut self, script: &str) -> Result<TVal, String>;
+}
+
+/// Parse the variable reference at `text[i] == '$'`: (name, index past it),
+/// or `None` for a lone `$`.
+pub fn var_ref(text: &str, i: usize) -> Result<Option<(String, usize)>, String> {
+    let b = text.as_bytes();
+    if b.get(i + 1) == Some(&b'{') {
+        let end = text[i + 2..].find('}').ok_or("unterminated ${")?;
+        return Ok(Some((text[i + 2..i + 2 + end].to_string(), i + 3 + end)));
+    }
+    let mut j = i + 1;
+    while j < b.len()
+        && (b[j].is_ascii_alphanumeric()
+            || b[j] == b'_'
+            || (b[j] == b':' && b.get(j + 1) == Some(&b':')))
+    {
+        j += if b[j] == b':' { 2 } else { 1 };
+    }
+    if j == i + 1 {
+        return Ok(None);
+    }
+    if b.get(j) == Some(&b'(') {
+        return Err("array variable".into());
+    }
+    Ok(Some((text[i + 1..j].to_string(), j)))
+}
+
+/// Substitute a quoted or bare word: backslashes, `$var` and `[command]`.
+pub fn substitute(text: &str, r: &mut dyn Resolver) -> Result<String, String> {
     let b = text.as_bytes();
     let mut out = String::new();
     let mut i = 0;
     while i < b.len() {
         match b[i] {
             b'\\' => i = backslash(b, i, &mut out),
-            b'[' => return Err(format!("command substitution: {text}")),
-            b'$' => {
-                let (name, j) = if b.get(i + 1) == Some(&b'{') {
-                    let end = text[i + 2..].find('}').ok_or("unterminated ${")?;
-                    (&text[i + 2..i + 2 + end], i + 3 + end)
-                } else {
-                    let mut j = i + 1;
-                    while j < b.len()
-                        && (b[j].is_ascii_alphanumeric()
-                            || b[j] == b'_'
-                            || (b[j] == b':' && b.get(j + 1) == Some(&b':')))
-                    {
-                        j += if b[j] == b':' { 2 } else { 1 };
-                    }
-                    if b.get(j) == Some(&b'(') {
-                        return Err("array variable".into());
-                    }
-                    (&text[i + 1..j], j)
-                };
-                if name.is_empty() {
-                    out.push('$');
-                    i += 1;
-                    continue;
-                }
-                let key = name.trim_start_matches("::");
-                match vars.get(key) {
-                    Some(v) => out.push_str(v),
-                    None => return Err(format!("unknown variable ${name}")),
-                }
+            b'[' => {
+                let j = skip_bracket(b, i)?;
+                out.push_str(&r.cmd(&text[i + 1..j - 1])?.to_str());
                 i = j;
             }
+            b'$' => match var_ref(text, i)? {
+                None => {
+                    out.push('$');
+                    i += 1;
+                }
+                Some((name, j)) => {
+                    out.push_str(&r.var(&name)?.to_str());
+                    i = j;
+                }
+            },
             _ => {
                 let s = &text[i..];
                 let ch = s.chars().next().unwrap();
@@ -349,12 +383,29 @@ pub fn substitute(text: &str, vars: &HashMap<String, String>) -> Result<String, 
     Ok(out)
 }
 
-/// The value of a word: braces are literal, the rest substituted.
-pub fn word_value(w: &Word, vars: &HashMap<String, String>) -> Result<String, String> {
-    match w.kind {
-        WordKind::Brace => Ok(w.text.clone()),
-        _ => substitute(&w.text, vars),
+/// The value of a word: braces are literal, the rest substituted. A word
+/// that is exactly one `$var` or one `[command]` keeps that value's type.
+pub fn word_value(w: &Word, r: &mut dyn Resolver) -> Result<TVal, String> {
+    if w.kind == WordKind::Brace {
+        return Ok(TVal::Str(w.text.clone()));
     }
+    let t = &w.text;
+    let b = t.as_bytes();
+    if b.first() == Some(&b'$')
+        && let Some((name, j)) = var_ref(t, 0)?
+        && j == t.len()
+    {
+        return r.var(&name);
+    }
+    if b.first() == Some(&b'[') && skip_bracket(b, 0)? == t.len() {
+        return r.cmd(&t[1..t.len() - 1]);
+    }
+    substitute(t, r).map(TVal::Str)
+}
+
+/// Index past the `]` closing the bracket opened at `b[i] == '['`.
+pub fn bracket_end(b: &[u8], i: usize) -> Result<usize, String> {
+    skip_bracket(b, i)
 }
 
 /// Parse a Tcl list into its elements.

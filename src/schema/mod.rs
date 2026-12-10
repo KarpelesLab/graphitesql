@@ -124,6 +124,13 @@ impl Schema {
         let mut ok = cur.first()?;
         while ok {
             let cols = decode_record(&cur.payload()?, encoding)?;
+            // The empty placeholder row a running CREATE TABLE … AS SELECT
+            // has inserted (`sqlite3EndTable` fills it in later): not an
+            // object yet. SQLite's schema in memory has no entry for it.
+            if cols.iter().all(|v| matches!(v, Value::Null)) {
+                ok = cur.next()?;
+                continue;
+            }
             objects.push(parse_schema_row(&cols)?);
             ok = cur.next()?;
         }

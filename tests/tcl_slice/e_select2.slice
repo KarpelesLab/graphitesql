@@ -31,6 +31,40 @@
 @expect list
 
 @end
+@case run -
+@catch
+ DROP INDEX i1 
+@catch
+ DROP INDEX i2 
+@catch
+ DROP INDEX i3 
+@exec
+ 
+@catch
+ DROP INDEX i1 
+@catch
+ DROP INDEX i2 
+@catch
+ DROP INDEX i3 
+@exec
+ CREATE INDEX i1 ON t1(a) 
+@catch
+ DROP INDEX i1 
+@catch
+ DROP INDEX i2 
+@catch
+ DROP INDEX i3 
+@exec
+ CREATE INDEX i1 ON t2(a) 
+@catch
+ DROP INDEX i1 
+@catch
+ DROP INDEX i2 
+@catch
+ DROP INDEX i3 
+@exec
+ CREATE INDEX i1 ON t3(b) 
+@end
 @case check e_select-2.2.0
 @exec
 

@@ -587,7 +587,10 @@ impl<'a> Tokenizer<'a> {
                 Ok(i) => Ok(Token::Integer(i)),
                 // `2^63` is special: positive it is a real, but `-2^63` is exactly
                 // i64::MIN, so the parser may fold a leading minus into an integer.
-                Err(_) if text == "9223372036854775808" => Ok(Token::Int2Pow63),
+                // (Leading zeros are allowed: `sqlite3DecOrHexToI64` skips them.)
+                Err(_) if text.trim_start_matches('0') == "9223372036854775808" => {
+                    Ok(Token::Int2Pow63)
+                }
                 // Other integers that overflow i64 become floats, as in SQLite.
                 Err(_) => crate::util::fpdecode::parse_f64(&text)
                     .map(Token::Float)
