@@ -61,11 +61,11 @@ pub struct BtCursor {
     /// `pKey`: saved index key (`None` when nothing is saved).
     p_key: Option<Vec<u8>>,
     /// The pages below the root that `moveToRoot` last released, by depth
-    /// (`spare[d - 1]` was at depth `d`), so that a following descent
+    /// (`spare[d]` was at depth `d`), so that a following descent
     /// through the same interior pages reuses them instead of fetching
     /// them from the pager again. Only kept with
     /// [`reuse_pages`](Self::reuse_pages).
-    spare: Vec<BtreePage>,
+    spare: Vec<(BtreePage, usize)>,
     /// Whether nothing can modify the b-tree while the cursor is open
     /// (a read-only statement), so released page snapshots stay current
     /// and may be reused. Anything that saves the cursor position (a write
@@ -169,6 +169,12 @@ impl BtCursor {
         &self.stack.last().expect("cursor has a page").0
     }
 
+    /// The page the cursor is on and its cell index (`pPage`, `ix`).
+    #[inline(always)]
+    pub fn cur_entry(&self) -> Option<(&BtreePage, usize)> {
+        self.stack.last().map(|(p, ix)| (p, *ix))
+    }
+
     /// `pCur->ix`.
     #[inline]
     pub fn ix(&self) -> usize {
@@ -214,18 +220,15 @@ impl BtCursor {
                 self.epoch = pg.page_epoch();
             }
         } else if self.reuse_pages {
-            self.spare.clear();
-            let below = self.stack.drain(1..).map(|(p, _)| p);
-            self.spare.extend(below);
+            self.keep_spares();
         } else {
             // On a writable pager the pages below the root are kept only
             // while nothing has been written since they were read.
             let now = pg.page_epoch();
-            self.spare.clear();
             if now.is_some() && now == self.epoch {
-                let below = self.stack.drain(1..).map(|(p, _)| p);
-                self.spare.extend(below);
+                self.keep_spares();
             } else {
+                self.spare.clear();
                 self.stack.truncate(1);
                 self.epoch = now;
             }
@@ -250,13 +253,24 @@ impl BtCursor {
         }
     }
 
+    /// Back to the root, keeping the pages of the path as
+    /// [`spare`](Self::spare)s (`spare[d]` the page at depth `d`): the
+    /// stack and the spare list trade places, so nothing is moved.
+    #[inline]
+    fn keep_spares(&mut self) {
+        core::mem::swap(&mut self.stack, &mut self.spare);
+        self.stack.clear();
+        let root = self.spare[0].0.clone();
+        self.stack.push((root, 0));
+    }
+
     /// `moveToChild`.
     fn move_to_child(&mut self, pg: &dyn PageSource, pgno: u32) -> Result<()> {
         if self.stack.len() >= BTCURSOR_MAX_DEPTH {
             return Err(corrupt("b-tree too deep"));
         }
-        let reused = match self.spare.get(self.stack.len() - 1) {
-            Some(p) if p.number() == pgno => Some(p.clone()),
+        let reused = match self.spare.get(self.stack.len()) {
+            Some((p, _)) if p.number() == pgno => Some(p.clone()),
             _ => None,
         };
         let child = match reused {
@@ -729,8 +743,19 @@ impl BtCursor {
             let mut idx: i64 = upr >> 1;
             let mut c;
             let p = self.page();
+            // The page's cell-pointer array, sliced once for every probe.
+            let data = p.data();
+            let skip = if leaf { 0 } else { 4 };
+            let base = p.body_offset() + if leaf { 8 } else { 12 };
+            let ptrs = data.get(base..base + 2 * n).unwrap_or(&[]);
             loop {
-                c = match p.index_cell_local_ml(idx as usize, max_local) {
+                let rec = ptrs
+                    .get(2 * idx as usize..2 * idx as usize + 2)
+                    .and_then(|w| {
+                        let off = u16::from_be_bytes([w[0], w[1]]) as usize + skip;
+                        BtreePage::local_index_record(data, off, max_local)
+                    });
+                c = match rec {
                     Some(rec) => sqlite3_vdbe_record_compare(rec, key),
                     None => self.index_cell_compare_slow(pg, idx as usize, key, usable)?,
                 };
@@ -1376,7 +1401,7 @@ pub struct RowCache {
 
 impl RowCache {
     /// The cached record bytes.
-    #[inline]
+    #[inline(always)]
     pub fn row(&self) -> &[u8] {
         match &self.page {
             Some(p) => &p.data()[self.start..self.start + self.len],

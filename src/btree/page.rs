@@ -146,7 +146,40 @@ pub struct BtreePage {
 
 impl BtreePage {
     /// Parse the b-tree header of `page`.
+    #[inline]
     pub fn parse(page: Page) -> Result<BtreePage> {
+        let body = page.body_offset();
+        let data = page.data();
+        // The well-formed case first, with the header read in one go.
+        if let Some(h) = data.get(body..body + 12) {
+            let (page_type, leaf) = match h[0] {
+                2 => (PageType::InteriorIndex, false),
+                5 => (PageType::InteriorTable, false),
+                10 => (PageType::LeafIndex, true),
+                13 => (PageType::LeafTable, true),
+                _ => return Self::parse_slow(page),
+            };
+            let num_cells = u16::from_be_bytes([h[3], h[4]]) as usize;
+            let right_pointer = if leaf {
+                0
+            } else {
+                u32::from_be_bytes([h[8], h[9], h[10], h[11]])
+            };
+            return Ok(BtreePage {
+                page,
+                page_type,
+                body_offset: body,
+                num_cells,
+                right_pointer,
+            });
+        }
+        Self::parse_slow(page)
+    }
+
+    /// [`parse`](Self::parse) of a malformed (or tiny) page.
+    #[cold]
+    #[inline(never)]
+    fn parse_slow(page: Page) -> Result<BtreePage> {
         let body = page.body_offset();
         let data = page.data();
         if body + 8 > data.len() {
@@ -468,6 +501,32 @@ impl BtreePage {
         let p = data.get(ptr..ptr + 2)?;
         let off = u16::from_be_bytes([p[0], p[1]]) as usize;
         let key_off = off + if interior { 4 } else { 0 };
+        let b0 = *data.get(key_off)?;
+        let (plen, n1) = if b0 < 0x80 {
+            (b0 as usize, 1)
+        } else {
+            let b1 = *data.get(key_off + 1)?;
+            if b1 < 0x80 {
+                ((((b0 & 0x7f) as usize) << 7) | b1 as usize, 2)
+            } else {
+                let (v, n) = varint::decode(data.get(key_off..)?)?;
+                (v as usize, n)
+            }
+        };
+        if plen > max_local {
+            return None;
+        }
+        let start = key_off + n1;
+        data.get(start..start + plen)
+    }
+
+    /// The record of the index cell whose key starts at `key_off` in the
+    /// page bytes `data` (past an interior cell's child pointer), when it
+    /// has no overflow (no longer than `max_local`): the body of
+    /// [`index_cell_local_ml`](Self::index_cell_local_ml) after the cell
+    /// pointer lookup.
+    #[inline(always)]
+    pub fn local_index_record(data: &[u8], key_off: usize, max_local: usize) -> Option<&[u8]> {
         let b0 = *data.get(key_off)?;
         let (plen, n1) = if b0 < 0x80 {
             (b0 as usize, 1)

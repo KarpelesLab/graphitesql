@@ -92,6 +92,53 @@ impl VdbeExec<'_> {
         Some(alloc::format!("non-deterministic use of {name}() in {ctx}"))
     }
 
+    /// `length()` of a string and `like()` / `glob()` of two strings in a
+    /// UTF-8 database: what [`op_function`](Self::op_function) does first,
+    /// without its set-up. `false` (nothing done) for every other call.
+    #[inline(never)]
+    pub(crate) fn function_fast(&mut self, op: &VdbeOp, env: &VdbeEnv) -> bool {
+        let P4::FuncCtx(def, argc) = &op.p4 else {
+            return false;
+        };
+        if self.p.enc > super::mem::SQLITE_UTF8 || def.vtab_func.is_some() {
+            return false;
+        }
+        let p2 = op.p2 as usize;
+        let text_only = |f: u16| {
+            f & MEM_STR != 0 && f & (MEM_NULL | MEM_BLOB | MEM_INT | MEM_INTREAL | MEM_REAL) == 0
+        };
+        let v = match (*argc, def.name.as_str()) {
+            (1, "length") => match self.a_mem.get(p2) {
+                Some(m) if text_only(m.flags) && m.flags & MEM_ZERO == 0 => {
+                    utf8_char_count(&m.z) as i64
+                }
+                _ => return false,
+            },
+            (2, name @ ("like" | "glob")) => match self.a_mem.get(p2..p2 + 2) {
+                Some([pat, txt]) if text_only(pat.flags) && text_only(txt.flags) => {
+                    let m = if name == "like" {
+                        eval::like_match_escape_bytes(
+                            &pat.z,
+                            &txt.z,
+                            None,
+                            env.func_host.is_some_and(|s| s.case_sensitive_like()),
+                        )
+                    } else {
+                        eval::glob_match_bytes(&pat.z, &txt.z)
+                    };
+                    m as i64
+                }
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some(out) = self.a_mem.get_mut(op.p3 as usize) else {
+            return false;
+        };
+        out.set_int(v);
+        true
+    }
+
     /// `case OP_Function` / `case OP_PureFunc`.
     pub(crate) fn op_function(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         let P4::FuncCtx(def, argc) = &op.p4 else {
@@ -260,9 +307,7 @@ impl VdbeExec<'_> {
                 Some(m.z.len() as i64)
             } else if f & MEM_STR != 0 {
                 // Characters up to the first NUL (UTF-8 lead bytes).
-                let end = m.z.iter().position(|&b| b == 0).unwrap_or(m.z.len());
-                let n = m.z[..end].iter().filter(|&&b| (b & 0xc0) != 0x80).count();
-                Some(n as i64)
+                Some(utf8_char_count(&m.z) as i64)
             } else {
                 Some(-1)
             };
@@ -363,5 +408,63 @@ impl VdbeExec<'_> {
             out.flags &= !MEM_SUBTYPE;
         }
         Ok(())
+    }
+}
+
+/// The number of characters (UTF-8 lead bytes) before the first NUL of
+/// `z` (lengthFunc's loop), eight bytes at a time.
+fn utf8_char_count(z: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mut n = 0;
+    let (words, rest) = z.as_chunks::<8>();
+    for (k, w) in words.iter().enumerate() {
+        let x = u64::from_le_bytes(*w);
+        if x.wrapping_sub(LO) & !x & HI != 0 {
+            // A NUL in this word: finish byte by byte.
+            return n + z[8 * k..]
+                .iter()
+                .take_while(|&&b| b != 0)
+                .filter(|&&b| b & 0xc0 != 0x80)
+                .count();
+        }
+        // Continuation bytes are 10xxxxxx: bit 7 set, bit 6 clear (none
+        // in ASCII text, so the count is skipped).
+        n += 8;
+        let cont = x & !(x << 1) & HI;
+        if cont != 0 {
+            n -= cont.count_ones() as usize;
+        }
+    }
+    n + rest
+        .iter()
+        .take_while(|&&b| b != 0)
+        .filter(|&&b| b & 0xc0 != 0x80)
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn utf8_char_count_matches_bytewise() {
+        let naive = |z: &[u8]| {
+            z.iter()
+                .take_while(|&&b| b != 0)
+                .filter(|&&b| b & 0xc0 != 0x80)
+                .count()
+        };
+        let samples: [&[u8]; 6] = [
+            b"",
+            b"seven hundred and twelve thousand",
+            "h\u{e9}llo w\u{f6}rld \u{1F600} \u{4e2d}\u{6587} and more text".as_bytes(),
+            b"abcdefgh\0ijklmnop",
+            b"abcdefghijk\0",
+            &[0x80, 0xbf, 0xc3, 0xa9, 0xff, 0x7f, 0x01, 0x80, 0x00, 0x41],
+        ];
+        for z in samples {
+            for i in 0..=z.len() {
+                assert_eq!(super::utf8_char_count(&z[i..]), naive(&z[i..]));
+            }
+        }
     }
 }

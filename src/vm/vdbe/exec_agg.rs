@@ -561,6 +561,68 @@ fn json_result(out: &mut Mem, j: crate::func::json::Json, blob: bool) {
 }
 
 impl VdbeExec<'_> {
+    /// The common cases of `OP_AggStep` on a context the register already
+    /// holds — `count()`, `sum()` / `total()` / `avg()` of an integer, and
+    /// one-argument `group_concat()` of an integer or a string — with none
+    /// of [`op_agg_step`](Self::op_agg_step)'s set-up. `false` (nothing
+    /// done) for everything else.
+    #[inline(never)]
+    pub(crate) fn agg_step_fast(&mut self, op: &VdbeOp) -> bool {
+        if op.p1 != 0 {
+            return false;
+        }
+        let p3 = op.p3 as usize;
+        if self.a_mem.get(p3).is_none_or(|m| m.flags & MEM_AGG == 0) {
+            return false;
+        }
+        let Some(Some(ctx)) = self.agg_ctx.get_mut(p3) else {
+            return false;
+        };
+        let n = op.p5 as usize;
+        let arg = if n == 1 {
+            match self.a_mem.get(op.p2 as usize) {
+                Some(m) => Some(m),
+                None => return false,
+            }
+        } else if n == 0 {
+            None
+        } else {
+            return false;
+        };
+        match (ctx, arg) {
+            (AggCtx::Count(c), None) => *c += 1,
+            (AggCtx::Count(c), Some(a)) => {
+                if a.flags & MEM_NULL == 0 {
+                    *c += 1;
+                }
+            }
+            (AggCtx::Sum(_, st), Some(a)) => {
+                if a.flags & MEM_NULL == 0 {
+                    if a.flags & MEM_INT == 0 {
+                        return false;
+                    }
+                    st.step(&Value::Integer(a.i));
+                }
+            }
+            (AggCtx::GroupConcat(gc), Some(m)) => {
+                let f = m.flags;
+                if f & MEM_NULL != 0 {
+                } else if f & MEM_INT != 0 {
+                    let mut buf = [0u8; 20];
+                    gc.step_one(super::mem::i64_to_text(m.i, &mut buf));
+                } else if f & (MEM_STR | MEM_BLOB) != 0
+                    && f & (MEM_ZERO | MEM_INTREAL | MEM_REAL) == 0
+                {
+                    gc.step_one(&m.z);
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// `case OP_AggStep` / `OP_AggStep1` / `OP_AggInverse`.
     pub(crate) fn op_agg_step(&mut self, op: &VdbeOp, _env: &mut VdbeEnv) -> Result<()> {
         let P4::FuncDef(def) = &op.p4 else {

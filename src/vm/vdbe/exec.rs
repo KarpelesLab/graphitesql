@@ -864,6 +864,13 @@ impl<'v> VdbeExec<'v> {
     fn exec(&mut self, env: &mut VdbeEnv) -> Result<StepResult> {
         let mut a_op: &'v [VdbeOp] = self.cur_ops();
         loop {
+            // The row-loop opcodes run in the inner loop (exec_hot), which
+            // returns here for any other opcode.
+            if self.eph_dups.is_empty()
+                && let Some(r) = self.exec_hot(a_op, env)?
+            {
+                return Ok(r);
+            }
             let pc = self.pc as usize;
             let op = a_op
                 .get(pc)
@@ -1283,26 +1290,7 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_IsType => {
-                    let type_mask: u16 = if op.p1 >= 0 {
-                        let c = cur!(self.cursors, op.p1);
-                        if (op.p3 as u32) < c.n_hdr_parsed as u32 {
-                            let t = c.a_type[op.p3 as usize];
-                            if t >= 12 {
-                                if t & 1 != 0 { 0x04 } else { 0x08 }
-                            } else {
-                                const MASK: [u16; 12] = [
-                                    0x10, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x2, 0x01, 0x01,
-                                    0x10, 0x10,
-                                ];
-                                MASK[t as usize]
-                            }
-                        } else {
-                            1 << (p4_int(&op.p4) - 1)
-                        }
-                    } else {
-                        1 << (self.a_mem[op.p3 as usize].value_type() - 1)
-                    };
-                    if type_mask & op.p5 != 0 {
+                    if self.op_is_type(op)? {
                         self.pc = op.p2;
                     }
                 }
@@ -1319,63 +1307,8 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_Column => self.op_column(op, env)?,
                 OP_TypeCheck => self.op_type_check(op)?,
-                OP_Affinity => {
-                    let aff = p4_bytes(&op.p4).unwrap_or(b"");
-                    for (r, &a) in (op.p1 as usize..).zip(aff.iter()) {
-                        if a == 0 {
-                            break;
-                        }
-                        let m = &mut self.a_mem[r];
-                        m.apply_affinity(a);
-                        if a == SQLITE_AFF_REAL && m.flags & MEM_INT != 0 {
-                            // P5: an integer that fits in 6 bytes may stay an
-                            // IntReal; otherwise it becomes a true REAL.
-                            if op.p5 != 0 && (-140737488355328..=140737488355327).contains(&m.i) {
-                                m.flags |= MEM_INTREAL;
-                                m.flags &= !MEM_INT;
-                            } else {
-                                m.r = m.i as f64;
-                                m.flags |= MEM_REAL;
-                                m.flags &= !(MEM_INT | MEM_STR);
-                            }
-                        }
-                    }
-                }
-                OP_MakeRecord => {
-                    let (p1, n) = (op.p1 as usize, op.p2 as usize);
-                    if let Some(aff) = p4_bytes(&op.p4) {
-                        for (k, &a) in aff.iter().enumerate() {
-                            if a == 0 || k >= n {
-                                break;
-                            }
-                            let m = &mut self.a_mem[p1 + k];
-                            m.apply_affinity(a);
-                            if a == SQLITE_AFF_REAL && m.flags & MEM_INT != 0 {
-                                m.flags |= MEM_INTREAL;
-                                m.flags &= !MEM_INT;
-                            }
-                        }
-                    }
-                    if self.p.enc > SQLITE_UTF8 {
-                        make_record_enc(
-                            &mut self.a_mem[p1..p1 + n],
-                            self.p.enc,
-                            self.min_write_file_format,
-                            &mut self.st_buf,
-                            &mut self.rec_buf,
-                        );
-                    } else {
-                        make_record(
-                            &mut self.a_mem[p1..p1 + n],
-                            self.min_write_file_format,
-                            &mut self.st_buf,
-                            &mut self.rec_buf,
-                        );
-                    }
-                    let out = &mut self.a_mem[op.p3 as usize];
-                    core::mem::swap(&mut out.z, &mut self.rec_buf);
-                    out.flags = MEM_BLOB;
-                }
+                OP_Affinity => self.op_affinity(op),
+                OP_MakeRecord => self.op_make_record(op),
                 OP_Count => {
                     let c = cur!(self.cursors, op.p1);
                     let pg = cur_pg(&c.eph, env.db(c.i_db));
@@ -1577,31 +1510,7 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_SeekRowid | OP_NotExists => {
-                    let m = &self.a_mem[op.p3 as usize];
-                    let key = if op.opcode == OP_SeekRowid && m.flags & (MEM_INT | MEM_INTREAL) == 0
-                    {
-                        let mut x = m.clone();
-                        x.apply_affinity(SQLITE_AFF_NUMERIC);
-                        if x.flags & MEM_INT == 0 {
-                            self.pc = op.p2;
-                            continue;
-                        }
-                        x.i
-                    } else {
-                        m.i
-                    };
-                    let c = cur!(self.cursors, op.p1);
-                    let pg = cur_pg(&c.eph, env.db(c.i_db));
-                    let res = c.bt.table_moveto(pg, key, false)?;
-                    c.moveto_target = key;
-                    c.null_row = false;
-                    c.cache_status = CACHE_STALE;
-                    c.deferred_moveto = false;
-                    c.seek_result = res;
-                    if res != 0 {
-                        if op.p2 == 0 {
-                            return Err(corrupt());
-                        }
+                    if self.op_seek_rowid(op, env)? {
                         self.pc = op.p2;
                     }
                 }
@@ -1642,16 +1551,7 @@ impl<'v> VdbeExec<'v> {
                         self.pc = op.p2;
                     }
                 }
-                OP_SorterData => {
-                    let c = cur!(self.cursors, op.p1);
-                    let s = c.sorter.as_ref().ok_or_else(corrupt)?;
-                    let rec = s.get(s.pos).ok_or_else(corrupt)?;
-                    let out = &mut self.a_mem[op.p2 as usize];
-                    out.set_blob(rec);
-                    if let Some(Some(pc3)) = self.cursors.get_mut(op.p3 as usize) {
-                        pc3.cache_status = CACHE_STALE;
-                    }
-                }
+                OP_SorterData => self.op_sorter_data(op)?,
                 OP_RowData => {
                     let c = cur!(self.cursors, op.p1);
                     cursor_restore(c, env)?;
@@ -1661,25 +1561,7 @@ impl<'v> VdbeExec<'v> {
                     out.flags = MEM_BLOB;
                 }
                 OP_Rowid if self.is_vtab_cursor(op.p1) => self.ool_op_rowid_vtab(op, env)?,
-                OP_Rowid => {
-                    let c = cur!(self.cursors, op.p1);
-                    let v = if c.null_row {
-                        None
-                    } else if c.deferred_moveto {
-                        Some(c.moveto_target)
-                    } else {
-                        cursor_restore(c, env)?;
-                        if c.null_row {
-                            None
-                        } else {
-                            Some(c.bt.integer_key()?)
-                        }
-                    };
-                    match v {
-                        Some(v) => self.a_mem[op.p2 as usize].set_int(v),
-                        None => self.a_mem[op.p2 as usize].set_null(),
-                    }
-                }
+                OP_Rowid => self.op_rowid(op, env)?,
                 OP_NullRow => {
                     if self.cursors.get(op.p1 as usize).is_none_or(|c| c.is_none()) {
                         let mut c = VdbeCursor::new(CURTYPE_PSEUDO, -1, 1, BtCursor::new(0, None));
@@ -1748,60 +1630,14 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_SorterNext | OP_Next | OP_Prev => {
-                    let c = cur!(self.cursors, op.p1);
-                    let ok = if c.e_cur_type == CURTYPE_SORTER {
-                        let s = c.sorter.as_mut().ok_or_else(corrupt)?;
-                        s.pos += 1;
-                        s.pos < s.len()
-                    } else if op.opcode == OP_Next && c.bt.next_in_leaf() {
-                        true
-                    } else {
-                        let pg = cur_pg(&c.eph, env.db(c.i_db));
-                        if op.opcode == OP_Prev {
-                            c.bt.previous(pg)?
-                        } else {
-                            c.bt.next(pg)?
-                        }
-                    };
-                    c.cache_status = CACHE_STALE;
-                    c.null_row = !ok;
-                    if ok {
+                    if self.op_next(op, env)? {
                         self.pc = op.p2;
                     }
                 }
-                OP_SorterInsert => {
-                    let m = &mut self.a_mem[op.p2 as usize];
-                    m.expand_blob();
-                    let c = cur!(self.cursors, op.p1);
-                    c.sorter.as_mut().ok_or_else(corrupt)?.push(&m.z);
-                }
+                OP_SorterInsert => self.op_sorter_insert(op)?,
                 OP_IdxInsert => self.op_idx_insert(op, env)?,
                 OP_IdxDelete => self.op_idx_delete(op, env)?,
-                OP_DeferredSeek | OP_IdxRowid => {
-                    let c = cur!(self.cursors, op.p1);
-                    cursor_restore(c, env)?;
-                    if !c.null_row {
-                        let pg = cur_pg(&c.eph, env.db(c.i_db));
-                        let rowid =
-                            c.bt.with_payload(pg, &mut self.rec_buf, sqlite3_vdbe_idx_rowid)??;
-                        if op.opcode == OP_DeferredSeek {
-                            let t = cur!(self.cursors, op.p3);
-                            t.null_row = false;
-                            t.moveto_target = rowid;
-                            t.deferred_moveto = true;
-                            t.cache_status = CACHE_STALE;
-                            t.a_alt_map.clear();
-                            if let P4::IntArray(a) = &op.p4 {
-                                t.a_alt_map.extend_from_slice(a);
-                            }
-                            t.alt_cursor = Some(op.p1 as usize);
-                        } else {
-                            self.a_mem[op.p2 as usize].set_int(rowid);
-                        }
-                    } else {
-                        self.a_mem[op.p2 as usize].set_null();
-                    }
-                }
+                OP_DeferredSeek | OP_IdxRowid => self.op_idx_rowid(op, env)?,
                 OP_FinishSeek => {
                     let c = cur!(self.cursors, op.p1);
                     if c.deferred_moveto {
@@ -1809,28 +1645,7 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_IdxLE | OP_IdxGT | OP_IdxLT | OP_IdxGE => {
-                    let c = cur!(self.cursors, op.p1);
-                    cursor_restore(c, env)?;
-                    let ki = c.key_info.as_deref().ok_or_else(corrupt)?;
-                    let pg = cur_pg(&c.eph, env.db(c.i_db));
-                    let n = p4_int(&op.p4) as u16;
-                    let p3 = op.p3 as usize;
-                    let default_rc = if op.opcode < OP_IdxLT { -1 } else { 0 };
-                    let a_mem = &self.a_mem;
-                    let res = c.bt.with_payload(pg, &mut self.rec_buf, |buf| {
-                        if buf.is_empty() {
-                            return None;
-                        }
-                        let mut r = UnpackedRecord::new(ki, &a_mem[p3..], n, default_rc);
-                        Some(sqlite3_vdbe_record_compare(buf, &mut r))
-                    })?;
-                    let mut res = res.ok_or_else(corrupt)?;
-                    if (op.opcode & 1) == (OP_IdxLT & 1) {
-                        res = -res;
-                    } else {
-                        res += 1;
-                    }
-                    if res > 0 {
+                    if self.op_idx_compare(op, env)? {
                         self.pc = op.p2;
                     }
                 }
@@ -3061,3 +2876,6 @@ mod tests;
 
 #[path = "exec_program.rs"]
 mod program;
+
+#[path = "exec_hot.rs"]
+mod hot;
