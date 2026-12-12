@@ -7,6 +7,110 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/KarpelesLab/graphitesql/compare/v0.1.8...v0.2.0) - 2026-12-10
+
+### Added
+
+- [**breaking**] per-connection collations that carry their comparator, in no_std too
+- *(vm)* close the VM's decline paths — port the missing shapes or raise SQLite's errors
+- *(vm)* every statement runs on the VM — view DML, registered modules and aggregates, deep expressions
+- *(vm)* case_sensitive_like, ALTER on TEMP/attached tables, ADD COLUMN constraint scan, ANALYZE temp, VACUUM of attached databases
+- *(vm)* FTS3 and FTS4 on the VM; rtreenode/rtreedepth/rtreecheck
+- bytecode/tables_used, sqlite_stmt and carray modules, shell extension functions, unknown functions under EXPLAIN
+- *(vm)* build.c/trigger.c/alter.c checks on the VM; the VM catalogue is authoritative
+- *(vm)* sqlite_offset(), RETURNING subqueries, schema-expression errors, connection-aware functions in DML, error carets like SQLite
+- *(vm)* every pragma, DDL with foreign keys on, multi-database ANALYZE/REINDEX/integrity_check on the VM
+- *(vm)* constant-propagated columns, DB.TABLE.COLUMN, outer-join flattening, VIRTUAL-column indexes, more window aggregates, DEFAULT expressions
+- *(vm)* FTS5, fts5vocab and geopoly on the VM
+- *(vm)* the code generator makes the authorizer callbacks; cache and stream programs over TEMP/attached databases
+- *(vm)* [**breaking**] run statements on the VM by default
+- *(vm)* CREATE/DROP VIRTUAL TABLE, vtab DML, R-Tree, dbstat and sqlite_dbpage on the VM
+- *(vm)* virtual tables and table-valued functions on the VM
+- *(vm)* DDL on TEMP and attached databases, DbFixer checks, schema-qualified pragmas
+- *(vm)* attached databases, the TEMP schema and authorizer-guarded statements on the VM
+- *(vm)* UPDATE ... FROM over joins, parameter LIMIT/OFFSET, COLLATE-ordered compounds, outer aliases in subqueries, FULL JOIN USING
+- *(vm)* vector subquery compares in WHERE, CTE/view reuse, push-down into DISTINCT/compounds, select.c EXPLAIN QUERY PLAN lines
+- *(vm)* ALTER TABLE RENAME TO / RENAME COLUMN / DROP COLUMN on the VM
+- *(vm)* UPDATE ... FROM, row-value SET and SQLite's error offsets on the VM
+- *(vm)* partial, expression and WITHOUT ROWID indexes in the planner; vector IN drives index loops
+- *(vm)* PRAGMA, ANALYZE and auto-vacuum DROP on the VM
+- *(vm)* outer aggregates in subqueries, multi-row VALUES, WITH on DML, compound flattening, vector subquery compares
+- *(vm)* window functions on the VM
+- *(vm)* compile DDL, transactions and header pragmas to VDBE
+- *(vm)* triggers and foreign keys on the VM (trigger.c, fkey.c, OP_Program)
+- *(vm)* subqueries, views and CTEs (co-routines, flattening, recursive CTEs, IN/EXISTS/scalar)
+- *(vm)* full UPDATE port, UPSERT DO UPDATE, RETURNING, generated columns, partial/expression indexes, WITHOUT ROWID
+- *(vm)* LIKE/OR/IN planning, stat1 costs, RIGHT/FULL joins and EXPLAIN QUERY PLAN on the VM
+- *(vm)* port aggregate queries (GROUP BY, HAVING, min/max and count(*) optimisations)
+- *(vm)* ORDER BY, LIMIT/OFFSET, DISTINCT and compound SELECT; index-ordered plans
+- *(vm)* compile functions, IN lists, row values and inline functions to VDBE
+- *(vm)* port sqlite3Insert (multi-row VALUES, conflict modes, CHECK, STRICT, AUTOINCREMENT, RETURNING, upsert DO NOTHING, xfer)
+- *(vm)* port the N-way join planner, LEFT JOIN and automatic indexes
+- *(vm)* port update.c and delete.c (two-pass, rowid changes, OR modes)
+- *(vm)* compile SQL to SQLite's VDBE bytecode (foundation and first vertical slice)
+- *(api,cli)* blob transactions, attached-db blob/backup, shared-cache dirty reads, .recover
+- *(api)* non-UTF-8 SQL text, Blob, Backup, shared-cache memory DBs, EXPLAIN any statement
+
+### Documentation
+
+- ROADMAP — per-connection collations done; residuals
+- ROADMAP — the legacy executor is deleted; what remains
+- ROADMAP — FTS3/FTS4 and the oracle's extra modules done
+- ROADMAP — list the extension features the oracle has and graphitesql lacks
+- ROADMAP — VM tails closed
+- ROADMAP — every virtual table on the VM, perf at parity
+- ROADMAP — UTF-16, attached triggers, page_size done; new findings
+- ROADMAP — authorizer and statement cache on the VM
+- ROADMAP — the VM is the default engine
+- ROADMAP — b-tree layout parity done, perf status
+- ROADMAP — virtual tables mostly on the VM
+- ROADMAP — close the resolved compatibility tails
+- prune ROADMAP to the remaining work
+- ROADMAP VM port status
+- *(roadmap)* return to the original codegen -> SQLite VDBE bytecode architecture
+
+### Fixed
+
+- *(parser)* parse.y's grammar — parenthesized joins, BETWEEN precedence, INSERT/ATTACH/name forms; ALTER TABLE constraint statements
+- divergences found by SQLite's TCL suite; the harness covers loops, variables and query plans
+- UTF-16 databases on the VM, triggers on attached tables, PRAGMA page_size on fresh files, WITH-writes in the C API
+- table_list hash order, hex literal overflow, RETURNING on the VM, missing collations, CLI ?N carets
+- *(vm)* ALTER TABLE on the schema tables reports "may not be altered"
+- *(vm)* report "may not be used as a window function" before a wrong argument count
+- *(vm)* pass the test suite with GRAPHITESQL_VM=1 (sorter order, DQS, OP_TableLock, pre-update hook)
+- *(vm)* keep shared-cache connections on the legacy path; match SQLite on unset text encoding in the fuzz test
+- *(schema)* reload the catalog after another connection's DDL; SQLite's parser limits and errors
+- *(format)* open databases whose header text encoding is still unset (0)
+- *(parser)* SQLite's depth limits instead of stack overflows; error carets; window inverse steps
+- *(vacuum)* journaled VACUUM; incremental WITHOUT ROWID DML; streaming ANALYZE
+- *(engine)* SQLite semantics for names, aggregates, collations, DQS, error codes, authorizer
+
+### Performance
+
+- *(vm)* a lean inner interpreter for row-loop opcodes (speedtest1 0.58-0.67x of sqlite)
+- *(vm)* faster read path — patternCompare port, page reuse across seeks, leaner OP_Column/OP_Next (speedtest1 0.85-0.89x of sqlite)
+- parse-free DML fast path, cheaper statement cache, cached page free space (speedtest1 at parity with sqlite)
+- *(btree)* port SQLite's balance and cell-edit routines; journal finalization per journal_mode
+- *(vm)* record-compare fast paths, inlined page accessors, trusted IdxInsert seeks (speedtest1 1.39x -> 1.16x of sqlite)
+- O(1) page lookup, in-place parent edits after a split, no statement journal when unneeded (speedtest1 write path ~20% faster)
+- *(vm)* reuse statement memory, typed statement-cache keys, leaf-local rowid seeks, sorter fast paths (speedtest1 1.42x -> 1.14x of sqlite)
+- *(vm)* faster page cache, btree seeks/rebalancing and index-key reads (speedtest1 1.96x -> 1.49x of sqlite)
+- *(vm)* prepared VM programs, positioned b-tree writes, row-at-a-time C API stepping
+- *(planner)* OR-term optimization, planned correlated-subquery joins, LIMIT early-out and top-N
+- *(join)* port SQLite's join planner; nested-loop joins; planned correlated subqueries
+- *(read)* positioned index range seeks, lazy column decode, LIKE fast path, inverse windows
+
+### Refactor
+
+- [**breaking**] delete the legacy executor — every statement runs on SQLite's bytecode
+
+### Testing
+
+- regenerate the TCL-suite corpus (39,077 checked cases, 156 known divergences)
+- run SQLite's own TCL test suite (SQL-level assertions) as an oracle; fix what it found
+- pin the bind_carray doctest to the VM (fixes the legacy CI job)
+- *(vm)* join + GROUP BY + ORDER BY-on-aggregate parity; break a tie in joins.rs
+
 ## [0.1.8](https://github.com/KarpelesLab/graphitesql/compare/v0.1.7...v0.1.8) - 2026-12-08
 
 ### Added
