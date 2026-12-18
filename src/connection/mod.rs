@@ -1733,11 +1733,12 @@ impl Connection {
                 // ROLLBACK (SQLite's `sqlite3_commit_hook` semantics).
                 if self.backend.writer()?.resident_dirty_pages() > 0 && self.fire_commit_hook() {
                     self.backend.writer()?.rollback();
+                    let vtabs = self.vm_vtabs();
                     self.rollback_attached()?;
                     self.in_tx = false;
                     self.open_savepoints = 0;
                     self.defer_foreign_keys.set(false);
-                    self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Rollback)?;
+                    self.vm_vtab_txn_on(vtabs, vm_vtab_txn::VtabTxn::Rollback)?;
                     self.schema = Schema::read(self.backend.source())?;
                     self.fire_rollback_hook();
                     return Err(commit_hook_veto());
@@ -1745,8 +1746,9 @@ impl Connection {
                 self.backend.writer()?.commit()?;
                 // Cross-database transaction: commit the temp + attached
                 // databases alongside main (a clean pager commit is a no-op).
+                let vtabs = self.vm_vtabs();
                 self.commit_attached()?;
-                self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Commit)?;
+                self.vm_vtab_txn_on(vtabs, vm_vtab_txn::VtabTxn::Commit)?;
                 self.in_tx = false;
                 self.open_savepoints = 0;
                 // `PRAGMA defer_foreign_keys` is per-transaction: SQLite clears it
@@ -1786,16 +1788,18 @@ impl Connection {
                     if self.backend.writer()?.resident_dirty_pages() > 0 && self.fire_commit_hook()
                     {
                         self.backend.writer()?.rollback();
+                        let vtabs = self.vm_vtabs();
                         self.rollback_attached()?;
-                        self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Rollback)?;
+                        self.vm_vtab_txn_on(vtabs, vm_vtab_txn::VtabTxn::Rollback)?;
                         self.schema = Schema::read(self.backend.source())?;
                         self.fire_rollback_hook();
                         self.defer_foreign_keys.set(false);
                         return Err(commit_hook_veto());
                     } else {
                         self.backend.writer()?.commit()?;
+                        let vtabs = self.vm_vtabs();
                         self.commit_attached()?;
-                        self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Commit)?;
+                        self.vm_vtab_txn_on(vtabs, vm_vtab_txn::VtabTxn::Commit)?;
                         self.schema = Schema::read(self.backend.source())?;
                     }
                     // Finalizing the implicit transaction returns to autocommit —
@@ -1826,13 +1830,14 @@ impl Connection {
                 self.abort_write_blobs();
                 // Cross-database transaction: roll back the temp + attached
                 // databases too, discarding their staged changes.
+                let vtabs = self.vm_vtabs();
                 self.rollback_attached()?;
                 self.in_tx = false;
                 self.open_savepoints = 0;
                 // `PRAGMA defer_foreign_keys` is per-transaction: SQLite clears it
                 // at each COMMIT/ROLLBACK.
                 self.defer_foreign_keys.set(false);
-                self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Rollback)?;
+                self.vm_vtab_txn_on(vtabs, vm_vtab_txn::VtabTxn::Rollback)?;
                 self.schema = Schema::read(self.backend.source())?;
                 self.vm_stale_main.set(false);
                 // The rollback hook fires whenever a transaction is rolled back.

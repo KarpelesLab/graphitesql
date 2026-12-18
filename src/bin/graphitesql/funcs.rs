@@ -94,22 +94,29 @@ pub fn register(conn: &mut Connection, safe: bool) {
         let Some(f) = value_text(&args[0]) else {
             return Ok(Value::Null);
         };
-        let data: Vec<u8> = match &args[1] {
-            Value::Null => Vec::new(),
-            Value::Blob(b) => b.to_vec(),
-            v => value_text(v).unwrap_or_default().into_bytes(),
+        let mode: u32 = match args.get(2) {
+            Some(m) => value_i64(m) as i32 as u32,
+            None => 0,
         };
-        let mut res = std::fs::write(&f, &data);
-        if let Err(e) = &res
-            && e.kind() == std::io::ErrorKind::NotFound
-            && let Some(dir) = std::path::Path::new(&f).parent()
-            && std::fs::create_dir_all(dir).is_ok()
-        {
-            res = std::fs::write(&f, &data);
+        let mtime: i64 = args.get(3).map_or(-1, value_i64);
+        let mut res = write_file(&f, &args[1], mode, mtime);
+        if let Err((1, Some(std::io::ErrorKind::NotFound))) = res {
+            res = if make_directory(&f) {
+                write_file(&f, &args[1], mode, mtime)
+            } else {
+                Err((1, None))
+            };
         }
         match res {
-            Ok(()) => Ok(Value::Integer(data.len() as i64)),
-            Err(_) if args.len() > 2 => Err(err(format!("failed to write file: {f}"))),
+            Ok(r) => Ok(r),
+            Err(_) if args.len() > 2 => {
+                let what = match mode & 0o170000 {
+                    0o120000 => "failed to create symlink",
+                    0o040000 => "failed to create directory",
+                    _ => "failed to write file",
+                };
+                Err(err(format!("{what}: {f}")))
+            }
             Err(_) => Ok(Value::Null),
         }
     });
@@ -123,11 +130,224 @@ pub fn register(conn: &mut Connection, safe: bool) {
         let Some(f) = value_text(&args[0]) else {
             return Ok(Value::Null);
         };
-        match std::fs::canonicalize(&f) {
-            Ok(p) => Ok(Value::Text(p.to_string_lossy().as_ref().into())),
-            Err(_) => Err(err(format!("unable to resolve path \"{f}\""))),
-        }
+        Ok(match realpath_func(f.as_bytes()) {
+            Some(p) => Value::Text(String::from_utf8_lossy(&p).as_ref().into()),
+            None => Value::Null,
+        })
     });
+}
+
+/// `sqlite3_value_int64`.
+fn value_i64(v: &Value) -> i64 {
+    match v {
+        Value::Null => 0,
+        Value::Integer(i) => *i,
+        Value::Real(r) => *r as i64,
+        other => {
+            let t = super::qrf_text(other);
+            super::leading_int(&t).unwrap_or(0)
+        }
+    }
+}
+
+/// `makeDirectory` (fileio.c): create the missing parent directories of
+/// `z` (mode 0777); false when one cannot be made.
+fn make_directory(z: &str) -> bool {
+    let b = z.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let mut i = 1;
+    loop {
+        while i < b.len() && b[i] != b'/' {
+            i += 1;
+        }
+        if i >= b.len() {
+            return true;
+        }
+        let prefix = String::from_utf8_lossy(&b[..i]).into_owned();
+        match std::fs::metadata(&prefix) {
+            Err(_) => {
+                if std::fs::create_dir(&prefix).is_err() {
+                    return false;
+                }
+            }
+            Ok(m) if !m.is_dir() => return false,
+            Ok(_) => {}
+        }
+        i += 1;
+    }
+}
+
+/// `writeFile` (fileio.c): `Ok(result)` (the byte count of a file, NULL for
+/// a directory or link), `Err((1, errno kind))` for a failure the caller may
+/// retry after creating the parent directories, `Err((2, _))` otherwise.
+fn write_file(
+    z: &str,
+    data: &Value,
+    mode: u32,
+    mtime: i64,
+) -> std::result::Result<Value, (i32, Option<std::io::ErrorKind>)> {
+    let fail = |e: std::io::Error| (1, Some(e.kind()));
+    let mut result = Value::Null;
+    let s_ifmt = mode & 0o170000;
+    if s_ifmt == 0o120000 {
+        #[cfg(unix)]
+        {
+            let Some(to) = value_text(data) else {
+                return Err((1, None));
+            };
+            let _ = std::fs::remove_file(z);
+            std::os::unix::fs::symlink(&to, z).map_err(fail)?;
+        }
+        #[cfg(not(unix))]
+        return Err((1, None));
+    } else if s_ifmt == 0o040000 {
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, mode & 0o7777);
+        if let Err(e) = b.create(z) {
+            let ok = e.kind() == std::io::ErrorKind::AlreadyExists
+                && std::fs::metadata(z).is_ok_and(|m| {
+                    if !m.is_dir() {
+                        return false;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if m.permissions().mode() & 0o777 != mode & 0o777 {
+                            return std::fs::set_permissions(
+                                z,
+                                std::fs::Permissions::from_mode(mode & 0o777),
+                            )
+                            .is_ok();
+                        }
+                    }
+                    true
+                });
+            if !ok {
+                return Err(fail(e));
+            }
+        }
+    } else {
+        let bytes: Option<Vec<u8>> = match data {
+            Value::Null => None,
+            Value::Blob(b) => Some(b.to_vec()),
+            v => value_text(v).map(String::into_bytes),
+        };
+        let mut out = std::fs::File::create(z).map_err(fail)?;
+        let mut rc = false;
+        let n = bytes.as_ref().map_or(0, Vec::len);
+        if let Some(b) = &bytes {
+            use std::io::Write;
+            rc = out.write_all(b).is_err();
+        }
+        drop(out);
+        #[cfg(unix)]
+        if !rc && mode != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            rc =
+                std::fs::set_permissions(z, std::fs::Permissions::from_mode(mode & 0o777)).is_err();
+        }
+        if rc {
+            return Err((2, None));
+        }
+        result = Value::Integer(n as i64);
+    }
+    if mtime >= 0 && s_ifmt != 0o120000 {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime as u64);
+        let times = std::fs::FileTimes::new()
+            .set_accessed(std::time::SystemTime::now())
+            .set_modified(t);
+        let f = std::fs::File::options()
+            .read(true)
+            .open(z)
+            .or_else(|_| std::fs::File::options().write(true).open(z));
+        match f {
+            Ok(f) if f.set_times(times).is_ok() => {}
+            _ => return Err((1, None)),
+        }
+    }
+    Ok(result)
+}
+
+/// `portable_realpath`: the system `realpath()` (the path must exist).
+fn portable_realpath(z: &[u8]) -> Option<Vec<u8>> {
+    let p = std::fs::canonicalize(String::from_utf8_lossy(z).as_ref()).ok()?;
+    Some(p.to_string_lossy().as_bytes().to_vec())
+}
+
+/// `realpathFunc` (ext/misc/fileio.c): the absolute path of `z`, which need
+/// not exist — `realpath()` of the longest existing prefix with the rest
+/// appended, then `/./` and `/../` simplified. `None` when even that fails.
+fn realpath_func(z: &[u8]) -> Option<Vec<u8>> {
+    let z: &[u8] = if z.is_empty() { b"." } else { z };
+    let mut copy = z.to_vec();
+    let mut len = copy.len();
+    while len > 1 && copy[len - 1] == b'/' {
+        len -= 1;
+    }
+    copy.truncate(len);
+    // The text after `len` once the prefix is cut at a separator.
+    let mut c_sep = 0u8;
+    let mut out: Option<Vec<u8>>;
+    loop {
+        out = portable_realpath(&copy[..len]);
+        if c_sep != 0 {
+            copy[len] = c_sep;
+        }
+        if let Some(o) = out.as_mut() {
+            if c_sep != 0 {
+                o.extend_from_slice(&copy[len..]);
+            }
+            break;
+        }
+        let mut i = len.saturating_sub(1);
+        while i > 0 && copy[i] != b'/' {
+            i -= 1;
+        }
+        if i == 0 {
+            if copy.first() == Some(&b'/') {
+                out = Some(copy.clone());
+            } else if let Some(mut cwd) = portable_realpath(b".") {
+                cwd.push(b'/');
+                cwd.extend_from_slice(&copy);
+                out = Some(cwd);
+            }
+            break;
+        }
+        c_sep = copy[i];
+        copy[i] = 0;
+        len = i;
+    }
+    let o = out?;
+    // Simplify "//", "/./" and "/../".
+    let n = o.len();
+    let mut r: Vec<u8> = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        if o[i] == b'/' {
+            if o.get(i + 1) == Some(&b'/') {
+                i += 1;
+                continue;
+            }
+            if o.get(i + 1) == Some(&b'.') && i + 2 < n && o[i + 2] == b'/' {
+                i += 2;
+                continue;
+            }
+            if o.get(i + 1) == Some(&b'.') && i + 3 < n && o[i + 2] == b'.' && o[i + 3] == b'/' {
+                while r.last().is_some_and(|&c| c != b'/') {
+                    r.pop();
+                }
+                r.pop();
+                i += 3;
+                continue;
+            }
+        }
+        r.push(o[i]);
+        i += 1;
+    }
+    Some(r)
 }
 
 /// `tryeval(SQL, ...)`: the first non-NULL first column of the first row of

@@ -124,6 +124,8 @@ macro_rules! eprintln {
     ($($t:tt)*) => { $crate::cli_stderr(format!("{}\n", format_args!($($t)*)).as_bytes()) };
 }
 
+#[path = "graphitesql/archive.rs"]
+mod archive;
 #[path = "graphitesql/cmds.rs"]
 mod cmds;
 #[path = "graphitesql/ext.rs"]
@@ -138,6 +140,8 @@ mod hooks;
 mod recover;
 #[path = "graphitesql/shellfuncs.rs"]
 mod shellfuncs;
+#[path = "graphitesql/zipfuncs.rs"]
+mod zipfuncs;
 
 // --- Display modes (`aModeInfo`) ---------------------------------------------
 
@@ -1205,8 +1209,24 @@ fn main() {
                     eprintln!("Error: cannot mix regular SQL or dot-commands with \"{z}\"");
                     cli_exit(1);
                 }
-                eprintln!("Error: the .archive command is not supported by graphitesql");
-                cli_exit(1);
+                // open_db(&data, OPEN_DB_ZIPFILE)
+                if !shell.db_open
+                    && shell.open.mode == ext::OPEN_UNSPEC
+                    && !shell.filename.is_empty()
+                {
+                    shell.open.mode = archive::deduce_database_type(&shell.filename, true);
+                }
+                shell.open_db(&mut conn, false);
+                let mut args: Vec<String> = vec![String::from("-A")];
+                if z.len() > 2 {
+                    args.push(z[2..].to_string());
+                }
+                args.extend(argv[i + 1..].iter().cloned());
+                rc = shell.ar_dot_command(&mut conn, true, &args);
+                read_stdin = false;
+                stdin_interactive = false;
+                let _ = stdin_interactive;
+                break;
             }
             _ => {
                 eprintln!("{}: Error: unknown option: {}", argv[0], z);
@@ -1786,6 +1806,7 @@ impl Shell {
             !self.filename.is_empty() && self.filename != ":memory:",
             self.safe_mode,
         );
+        zipfuncs::register(conn, self.safe_mode);
     }
 
     /// Read input from `reader` and process it (`process_input`). Returns 1 if
@@ -5138,6 +5159,11 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
             // A table-valued function's xFilter complaint (fsdir) is a
             // run-time error.
             if msg.starts_with("table function ") {
+                return false;
+            }
+            // zipfile() is registered with nArg -1: its xStep checks the
+            // argument count.
+            if msg == "wrong number of arguments to function zipfile()" {
                 return false;
             }
             if msg.starts_with("no such module") {

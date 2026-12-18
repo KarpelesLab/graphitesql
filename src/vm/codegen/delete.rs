@@ -629,7 +629,9 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
                 p.n_mem += 1;
                 i_key = p.n_mem;
                 n_key = 0;
-                let aff = sqlite3_index_affinity_str(&tab, pk);
+                let mut aff = sqlite3_index_affinity_str(&tab, pk);
+                // sqlite3VdbeAddOp4(..., zAff, nPk): the first nPk bytes.
+                aff.truncate(n_pk as usize);
                 p.v.add_op4(OP_MakeRecord, i_pk, n_pk, i_key, P4::Dynamic(aff));
                 p.v.add_op4_int(OP_IdxInsert, i_eph_cur, i_key, i_pk, n_pk);
             }
@@ -677,7 +679,11 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         }
     } else if pk.is_some() {
         addr_loop = p.v.add_op1(OP_Rewind, i_eph_cur);
-        p.v.add_op2(OP_RowData, i_eph_cur, i_key);
+        if is_virtual {
+            p.v.add_op3(OP_Column, i_eph_cur, 0, i_key);
+        } else {
+            p.v.add_op2(OP_RowData, i_eph_cur, i_key);
+        }
     } else {
         addr_loop = p.v.add_op3(OP_RowSetRead, i_row_set, 0, i_key);
     }

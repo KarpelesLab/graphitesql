@@ -37,7 +37,7 @@ pub(super) enum VtabTxn {
 impl Connection {
     /// The connected virtual tables of every catalog, with their database
     /// names (`db->aDb[].zDbSName`).
-    fn vm_vtabs(&self) -> (Vec<Rc<VTable>>, Vec<String>) {
+    pub(super) fn vm_vtabs(&self) -> (Vec<Rc<VTable>>, Vec<String>) {
         let mut out = Vec::new();
         let mut names = alloc::vec![String::from("main"), String::from("temp")];
         let cookie = self.backend.source().header().schema_cookie;
@@ -86,7 +86,19 @@ impl Connection {
 
     /// Deliver `ev` to every connected virtual table.
     pub(super) fn vm_vtab_txn(&mut self, ev: VtabTxn) -> Result<()> {
-        let (tabs, names) = self.vm_vtabs();
+        let tabs = self.vm_vtabs();
+        self.vm_vtab_txn_on(tabs, ev)
+    }
+
+    /// Deliver `ev` to the tables of a [`vm_vtabs`](Self::vm_vtabs) taken
+    /// earlier: committing / rolling back TEMP and the attached databases
+    /// reloads their catalogs (and so reconnects their virtual tables), so
+    /// `xCommit` / `xRollback` must reach the instances of the transaction.
+    pub(super) fn vm_vtab_txn_on(
+        &mut self,
+        (tabs, names): (Vec<Rc<VTable>>, Vec<String>),
+        ev: VtabTxn,
+    ) -> Result<()> {
         if tabs.is_empty() {
             return Ok(());
         }

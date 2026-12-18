@@ -69,6 +69,8 @@ pub(crate) fn connect_eponymous(z_name: &str) -> Option<VtabConnect> {
         "completion" => Some(super::vm_completion::completion_connect()),
         #[cfg(feature = "std")]
         "fsdir" => Some(super::vm_fsdir::fsdir_connect()),
+        #[cfg(feature = "std")]
+        "zipfile" => Some(super::vm_zipfile::zipfile_connect_eponymous()),
         "sqlite_dbpage" => super::vm_dbpage::dbpage_connect(&VtabArgs {
             z_module: z_name,
             z_tab: z_name,
@@ -102,6 +104,8 @@ static MODULES: &[VtabModuleDef] = &[
     super::vm_fts3::table::FTS3_MODULE,
     super::vm_fts3::table::FTS4_MODULE,
     super::vm_fts3::aux::FTS4AUX_MODULE,
+    #[cfg(feature = "std")]
+    super::vm_zipfile::ZIPFILE_MODULE,
 ];
 
 // ---------------------------------------------------------------------

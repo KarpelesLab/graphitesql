@@ -439,7 +439,11 @@ impl Shell {
             name = format!("{home}{}", &name[1..]);
         }
         if self.open.mode == OPEN_UNSPEC {
-            self.open.mode = OPEN_NORMAL;
+            self.open.mode = if name.is_empty() || name == ":memory:" {
+                OPEN_NORMAL
+            } else {
+                super::archive::deduce_database_type(&name, false)
+            };
         }
         let res = self.open_connection(&name);
         let ok = res.is_ok();
@@ -463,6 +467,9 @@ impl Shell {
         conn.set_dqs_dml(false);
         conn.set_dqs_ddl(false);
         self.register_functions(conn);
+        if self.open.mode == OPEN_ZIPFILE {
+            self.open_zip_table(conn, &name);
+        }
         if self.safe_mode_persist {
             install_safe_auth(conn);
         }

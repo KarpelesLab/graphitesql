@@ -82,8 +82,9 @@ impl Connection {
     /// connection, as the shell's `open_db` does: `completion` (the
     /// candidates of the shell's tab completion) and, with `filesystem` (and
     /// the `std` feature), `fsdir` (a listing of a file or directory tree,
-    /// contents included). They are off by default: `fsdir` gives SQL read
-    /// access to the filesystem.
+    /// contents included) and `zipfile` (ZIP archives: read, and written
+    /// through `CREATE VIRTUAL TABLE … USING zipfile('x.zip')`). They are off
+    /// by default: `fsdir` and `zipfile` give SQL access to the filesystem.
     pub fn register_shell_modules(&self, filesystem: bool) {
         self.misc.ext.shell_modules.set(true);
         if filesystem && cfg!(feature = "std") {
@@ -100,6 +101,7 @@ impl Connection {
         }
         if self.misc.ext.shell_fsdir.get() {
             out.push("fsdir");
+            out.push("zipfile");
         }
         if self.misc.ext.carray_registered.get() {
             out.push("carray");

@@ -389,8 +389,13 @@ impl Shell {
                 );
                 1
             }
-            "archive" | "load" | "expert" | "imposter" | "session" | "filectrl" | "intck"
-            | "selftest" | "testctrl" | "unmodule" | "fullschema" => {
+            "archive" => {
+                self.open_db(conn, false);
+                self.fail_if_safe_mode("cannot run .archive in safe mode");
+                self.ar_dot_command(conn, false, args)
+            }
+            "load" | "expert" | "imposter" | "session" | "filectrl" | "intck" | "selftest"
+            | "testctrl" | "unmodule" | "fullschema" => {
                 if matches!(full, "archive" | "load") {
                     self.fail_if_safe_mode(&format!("cannot run .{} in safe mode", args[0]));
                 }

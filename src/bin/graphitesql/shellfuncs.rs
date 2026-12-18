@@ -30,7 +30,7 @@ fn wrong_args(name: &str) -> Error {
 }
 
 /// `sqlite3_value_text` (`None` for NULL).
-fn value_text(v: &Value) -> Option<Vec<u8>> {
+pub(super) fn value_text(v: &Value) -> Option<Vec<u8>> {
     match v {
         Value::Null => None,
         Value::Text(t) => Some(t.as_bytes().to_vec()),
@@ -93,7 +93,7 @@ fn value_double(v: &Value) -> f64 {
 }
 
 /// `sqlite3_value_int64`.
-fn value_int64(v: &Value) -> i64 {
+pub(super) fn value_int64(v: &Value) -> i64 {
     match v {
         Value::Null => 0,
         Value::Integer(i) => *i,

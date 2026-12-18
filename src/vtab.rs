@@ -107,6 +107,8 @@ pub(crate) mod vm_modules;
 pub(crate) mod vm_rtree;
 pub(crate) mod vm_shadow;
 pub mod vm_stmt;
+#[cfg(feature = "std")]
+pub(crate) mod vm_zipfile;
 
 /// The declared shape of a virtual table's columns, returned by
 /// [`VTabModule::connect`].

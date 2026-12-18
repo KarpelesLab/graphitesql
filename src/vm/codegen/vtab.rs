@@ -618,7 +618,7 @@ pub fn sqlite3_vtab_eponymous_table(
     let lower = z_name.to_ascii_lowercase();
     let registered = match lower.as_str() {
         "completion" => ext.is_some_and(|e| e.shell_modules.get()),
-        "fsdir" => ext.is_some_and(|e| e.shell_fsdir.get()),
+        "fsdir" | "zipfile" => ext.is_some_and(|e| e.shell_fsdir.get()),
         _ => true,
     };
     if !registered {
@@ -897,6 +897,17 @@ pub fn sqlite3_create_virtual_table(p: &mut Parse, cvt: &ast::CreateVirtualTable
     // program's copy of `db->aModule`.
     if crate::vtab::vm_modules::find_module(&cvt.module).is_none() {
         p.v.app_modules = p.vars.app_modules.clone();
+    }
+    // zipfile is the sqlite3 shell's, registered with its filesystem
+    // modules (`Connection::register_shell_modules`).
+    if cvt.module.eq_ignore_ascii_case("zipfile")
+        && !p
+            .vars
+            .conn_ext
+            .as_ref()
+            .is_some_and(|e| e.shell_fsdir.get())
+    {
+        return Err(Error::Error(format!("no such module: {}", cvt.module)));
     }
     // sqlite3StartTable(pParse, pName1, pName2, 0, 0, 1, ifNotExists)
     let i_db = ddl::two_part_name(p, cvt.schema.as_deref())?;
