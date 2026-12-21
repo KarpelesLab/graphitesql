@@ -332,6 +332,16 @@ pub trait Vfs {
 
     /// Whether a file exists at `path`.
     fn exists(&self, path: &str) -> Result<bool>;
+
+    /// Open a database's companion file (its `-journal` or `-wal`) for
+    /// reading and writing **without creating it yet**: when absent, it reads
+    /// as empty and is created by the first write — so a database that never
+    /// writes a journal or a log leaves none behind, as SQLite creates them
+    /// only when needed. The default opens with
+    /// [`OpenFlags::READ_WRITE_CREATE`].
+    fn open_companion(&self, path: &str) -> Result<Box<dyn File>> {
+        self.open(path, OpenFlags::READ_WRITE_CREATE)
+    }
 }
 
 #[cfg(test)]

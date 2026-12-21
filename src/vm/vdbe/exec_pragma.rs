@@ -169,14 +169,9 @@ impl VdbeExec<'_> {
                 // sqlite3PagerCheckpoint: nothing without a WAL.
                 let (busy, log, ckpt) = match mode {
                     Some(mode) => w.checkpoint_mode(mode)?,
-                    None if !w.wal_mode() => (0, -1, -1),
                     // walCheckpoint skipped: `mxFrame` and `nBackfill` of
-                    // the wal-index, which the pager does not expose.
-                    None => {
-                        return Err(Error::Unsupported(
-                            "vm: wal_checkpoint(NOOP) of a WAL database",
-                        ));
-                    }
+                    // the wal-index.
+                    None => w.checkpoint_noop(),
                 };
                 if busy != 0 {
                     a_res[0] = 1;

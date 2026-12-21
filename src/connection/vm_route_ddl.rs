@@ -1242,7 +1242,7 @@ impl Connection {
             }
             PragmaEffect::Threads(v) => self.threads.set(*v),
             PragmaEffect::AnalysisLimit(v) => self.analysis_limit.set(*v),
-            PragmaEffect::WalAutocheckpoint(v) => self.wal_autocheckpoint.set(*v),
+            PragmaEffect::WalAutocheckpoint(v) => self.set_wal_autocheckpoint_all(*v),
             PragmaEffect::CacheSize(v) => self.cache_size.set(*v),
             PragmaEffect::SpillSize(v) => x.spill_size = *v,
             PragmaEffect::TempStoreDirectory(d) => x.temp_store_directory = d.clone(),
@@ -1318,6 +1318,8 @@ impl Connection {
             let Backend::Write(w) = backend else { continue };
             if mode == "wal" {
                 w.set_wal_mode()?;
+            } else if w.wal_mode() {
+                w.close_wal(mode)?;
             } else if mem {
                 if i_db == 0 {
                     self.vm_pragma.borrow_mut().mem_journal_off = mode == "off";

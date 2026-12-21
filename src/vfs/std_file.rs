@@ -442,12 +442,31 @@ impl Vfs for StdVfs {
             _ => io_err(e),
         })?;
         Ok(Box::new(StdFile {
-            inner: Mutex::new(file),
+            inner: Mutex::new(Some(file)),
             locks: locks_for(path),
             wal_index: wal_index_for(path),
             level: AtomicLockLevel::new(LockLevel::Unlocked),
             path: String::from(path),
             deleted: AtomicBool::new(false),
+            dir_sync: AtomicBool::new(false),
+        }))
+    }
+
+    fn open_companion(&self, path: &str) -> Result<Box<dyn File>> {
+        match self.open(path, OpenFlags::READ_WRITE) {
+            Err(Error::CantOpen(_)) => {}
+            r => return r,
+        }
+        // Absent: a handle in the deleted state, which reads as empty (or as
+        // whatever file someone else creates meanwhile) and creates the file
+        // on its first write.
+        Ok(Box::new(StdFile {
+            inner: Mutex::new(None),
+            locks: locks_for(path),
+            wal_index: wal_index_for(path),
+            level: AtomicLockLevel::new(LockLevel::Unlocked),
+            path: String::from(path),
+            deleted: AtomicBool::new(true),
             dir_sync: AtomicBool::new(false),
         }))
     }
@@ -467,7 +486,9 @@ impl Vfs for StdVfs {
 
 /// A handle to one real file.
 pub struct StdFile {
-    inner: Mutex<fs::File>,
+    /// The open file; `None` for a companion file not created yet (see
+    /// [`Vfs::open_companion`]), which is then in the `deleted` state.
+    inner: Mutex<Option<fs::File>>,
     /// The process-shared cross-process lock coordinator for this file's path.
     locks: Arc<Mutex<CpLock>>,
     /// The process-shared wal-index for this file's path (ROADMAP C9c).
@@ -492,7 +513,10 @@ impl StdFile {
             .inner
             .lock()
             .map_err(|_| Error::Io("poisoned file lock".into()))?;
-        f(&mut guard).map_err(io_err)
+        match guard.as_mut() {
+            Some(file) => f(file).map_err(io_err),
+            None => Err(Error::Io(String::from("file not created yet"))),
+        }
     }
 
     /// After a [`File::delete_self`], point the handle at the path's current
@@ -510,7 +534,7 @@ impl StdFile {
                     .inner
                     .lock()
                     .map_err(|_| Error::Io("poisoned file lock".into()))?;
-                *guard = f;
+                *guard = Some(f);
                 self.deleted.store(false, Ordering::Release);
                 if create {
                     self.dir_sync.store(true, Ordering::Release);

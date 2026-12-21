@@ -289,6 +289,14 @@ pub struct WalIndex {
     /// truncated the log since, so the pager re-reads it before trusting the
     /// index (the cross-process stand-in for SQLite's `-shm` header check).
     disk_epoch: Option<u64>,
+    /// Whether another process has been seen writing this log (catching up
+    /// with the `-wal` found frames or a restart this index did not make).
+    /// The backfill mark is per-process (there is no shared `-shm`), so a
+    /// log another process checkpointed would never be restarted by this
+    /// one: once other writers are known, a checkpoint that backfilled the
+    /// whole log restarts it on disk at once (see
+    /// [`WritePager`](crate::pager::WritePager)'s auto-checkpoint).
+    foreign: bool,
 }
 
 impl WalIndex {
@@ -307,6 +315,7 @@ impl WalIndex {
             generation: 0,
             readers: Vec::new(),
             disk_epoch: None,
+            foreign: false,
         }
     }
 
@@ -325,6 +334,16 @@ impl WalIndex {
     /// Record that the index now matches the disk as of `epoch`.
     pub(crate) fn set_disk_epoch(&mut self, epoch: Option<u64>) {
         self.disk_epoch = epoch;
+    }
+
+    /// Whether another process has been seen writing this log.
+    pub(crate) fn foreign_seen(&self) -> bool {
+        self.foreign
+    }
+
+    /// Record that another process wrote this log.
+    pub(crate) fn note_foreign(&mut self) {
+        self.foreign = true;
     }
 
     /// The current WAL generation (bumped on every reset).
@@ -477,6 +496,16 @@ impl WalIndex {
         self.ckpt_seq = 0;
         self.big_end_cksum = NATIVE_BIG_ENDIAN;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// [`reset`](Self::reset) to the state of an on-disk `-wal` whose header
+    /// is valid but which holds no committed frame: its salts and checkpoint
+    /// sequence are the ones the next writer continues with.
+    pub(crate) fn reset_to(&mut self, salt: [u8; 8], ckpt_seq: u32) {
+        if !self.is_empty() || self.salt != salt || self.ckpt_seq != ckpt_seq {
+            self.reset(salt);
+            self.ckpt_seq = ckpt_seq;
+        }
     }
 
     /// Register a pinned reader at `mx_frame` (called at read-transaction start).

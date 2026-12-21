@@ -32,7 +32,7 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 
 /// The 8-byte magic that opens every SQLite-format rollback journal.
 ///
@@ -175,8 +175,10 @@ pub struct WritePager {
     overlay: Overlay,
     /// The `-wal` file handle, when one was supplied (file-backed databases).
     wal_file: Option<Box<dyn File>>,
-    /// WAL runtime state; `Some` when the database is in WAL mode.
-    wal: Option<WalRuntime>,
+    /// WAL runtime state; set when the database is in WAL mode. A `OnceCell`
+    /// so the `&self` read path can attach it when another connection has
+    /// switched the file into WAL mode (see [`sync_wal_mode`](Self::sync_wal_mode)).
+    wal: OnceCell<WalRuntime>,
     /// The write lock currently held on the main file. A write transaction takes
     /// `Reserved` on its first staged page and upgrades to `Exclusive` while
     /// flushing at commit, so a second writer to the same file gets
@@ -282,6 +284,21 @@ pub struct WritePager {
     /// pending terms within a transaction): see
     /// [`PageSource::vtab_store`].
     vtab_store: VtabStore,
+    // Cross-process journal-mode tracking (fields appended at the end):
+    /// The main file's [`foreign_epoch`](File::foreign_epoch) at which this
+    /// pager last compared its journal mode (rollback or WAL) with header
+    /// byte 19 on disk. Another connection — possibly in another process —
+    /// may switch the file into or out of WAL mode between two transactions;
+    /// see [`sync_wal_mode`](Self::sync_wal_mode).
+    mode_epoch: Cell<Option<u64>>,
+    /// Set by [`sync_wal_mode`](Self::sync_wal_mode) on the `&self` read path
+    /// when another connection took the file out of WAL mode: the WAL runtime
+    /// is dropped by the next write-path lock (which needs `&mut self`).
+    wal_left: Cell<bool>,
+    /// `PRAGMA wal_autocheckpoint`: after a WAL commit leaves at least this
+    /// many frames in the log, a PASSIVE checkpoint runs
+    /// (`sqlite3WalDefaultHook`). 0 disables it.
+    wal_autockpt: Cell<u32>,
 }
 
 /// The type of [`WritePager`]'s virtual-table state store.
@@ -299,6 +316,9 @@ const JOURNAL_TRUNCATE: u8 = 3;
 /// `PAGER_JOURNALMODE_MEMORY`: the journal lives in memory (graphitesql's
 /// staged overlay already provides ROLLBACK), so no journal file is written.
 const JOURNAL_MEMORY: u8 = 4;
+
+/// `SQLITE_DEFAULT_WAL_AUTOCHECKPOINT`: the default `PRAGMA wal_autocheckpoint`.
+pub(crate) const DEFAULT_WAL_AUTOCHECKPOINT: u32 = 1000;
 
 /// `SQLITE_MAX_PAGE_COUNT`: the default `Pager.mxPgno`.
 pub const MAX_PAGE_COUNT_DEFAULT: u32 = 0xffff_fffe;
@@ -374,7 +394,7 @@ impl WritePager {
     pub fn open_wal(
         mut file: Box<dyn File>,
         mut journal: Option<Box<dyn File>>,
-        mut wal_file: Option<Box<dyn File>>,
+        wal_file: Option<Box<dyn File>>,
     ) -> Result<WritePager> {
         use crate::vfs::LockLevel;
         // Like the start of a read transaction (`pagerSharedLock`): hold SHARED
@@ -401,9 +421,13 @@ impl WritePager {
         // this file in the process); otherwise adopt whatever a sibling connection
         // has already published, so reads are coherent across connections.
         let mut header = header;
+        // A WAL-mode file whose `-wal` holds no committed frame (absent, empty,
+        // or only a header) is still in WAL mode: attach an empty log, so the
+        // next commit appends frames instead of writing the main file in
+        // rollback mode (`pagerOpenWalIfPresent` + `lockBtree`'s `page1[19]==2`).
         let wal = if header.read_version == 2 {
-            match wal_file.as_mut() {
-                Some(w) => Self::attach_wal(w.as_mut(), page_size)?,
+            match wal_file.as_deref() {
+                Some(w) => Some(Self::attach_or_empty(w, page_size, pages)?),
                 None => None,
             }
         } else {
@@ -429,6 +453,11 @@ impl WritePager {
         // (An error above drops `file`, which releases its lock.)
         let _ = file.unlock(LockLevel::Unlocked);
         let page_count = wal.as_ref().map(|w| w.db_size.get()).unwrap_or(pages);
+        let mode_epoch = file.foreign_epoch();
+        let wal = match wal {
+            Some(w) => OnceCell::from(w),
+            None => OnceCell::new(),
+        };
         Ok(WritePager {
             file,
             journal,
@@ -455,6 +484,9 @@ impl WritePager {
             created_fresh: false,
             epoch: Cell::new(0),
             vtab_store: RefCell::default(),
+            mode_epoch: Cell::new(mode_epoch),
+            wal_left: Cell::new(false),
+            wal_autockpt: Cell::new(DEFAULT_WAL_AUTOCHECKPOINT),
         })
     }
 
@@ -536,7 +568,7 @@ impl WritePager {
             page_count: Cell::new(1),
             overlay: Overlay::new(),
             wal_file,
-            wal: None,
+            wal: OnceCell::new(),
             held: Cell::new(crate::vfs::LockLevel::Unlocked),
             read_txn: Cell::new(false),
             transient_read: Cell::new(false),
@@ -555,6 +587,9 @@ impl WritePager {
             created_fresh: true,
             epoch: Cell::new(0),
             vtab_store: RefCell::default(),
+            mode_epoch: Cell::new(None),
+            wal_left: Cell::new(false),
+            wal_autockpt: Cell::new(DEFAULT_WAL_AUTOCHECKPOINT),
         };
         // Page 1: db header (0..100) + an empty table-leaf b-tree at offset 100.
         let mut page1 = vec![0u8; page_size as usize];
@@ -698,7 +733,7 @@ impl WritePager {
         // `disk_pages`, so bound the read by the snapshot db size and read the
         // bytes straight from the file (bypassing the possibly-stale `disk_pages`
         // and the clean read cache, which is not the read authority in WAL mode).
-        if let Some(w) = &self.wal {
+        if let Some(w) = self.wal.get() {
             if let Some(bytes) = w
                 .index
                 .with(|ix| ix.find_frame(number, w.snapshot.get().mx_frame))
@@ -778,7 +813,7 @@ impl WritePager {
         // frames (ROADMAP C9c). A pinned reader (open read transaction) keeps its
         // fixed snapshot for repeatable read; a writer owns coherency through its
         // lock. Then leave the clean read cache alone (it is bypassed in WAL mode).
-        if let Some(w) = &self.wal {
+        if let Some(w) = self.wal.get() {
             if self.held.get() < crate::vfs::LockLevel::Reserved
                 && w.registered_mark.get().is_none()
             {
@@ -960,7 +995,7 @@ impl WritePager {
         // register it with the shared index so a concurrent checkpoint cannot drop
         // the frames this reader still needs (`wal.c`'s per-reader mxFrame). Only
         // the *first* read inside the transaction pins it (idempotent thereafter).
-        if let Some(w) = &self.wal
+        if let Some(w) = self.wal.get()
             && w.registered_mark.get().is_none()
         {
             let snap = w.index.with(|ix| {
@@ -1001,7 +1036,7 @@ impl WritePager {
         // Release this connection's pinned WAL reader mark so a checkpoint may now
         // reset the WAL. The next autocommit statement re-snapshots at the latest
         // commit.
-        if let Some(w) = &self.wal
+        if let Some(w) = self.wal.get()
             && let Some(mark) = w.registered_mark.get()
         {
             w.index.with(|ix| ix.unregister_reader(mark));
@@ -1081,7 +1116,7 @@ impl WritePager {
             hot?;
             return Err(Error::Busy);
         }
-        if let Err(e) = self.catch_up_wal() {
+        if let Err(e) = self.sync_wal_mode().and_then(|()| self.catch_up_wal()) {
             let _ = self.file.unlock(LockLevel::Unlocked);
             self.held.set(LockLevel::Unlocked);
             return Err(e);
@@ -1104,7 +1139,7 @@ impl WritePager {
     /// checkpointed away empties the index, and reads fall through to the
     /// main file.
     fn catch_up_wal(&self) -> Result<()> {
-        let (Some(w), Some(f)) = (&self.wal, self.wal_file.as_deref()) else {
+        let (Some(w), Some(f)) = (self.wal.get(), self.wal_file.as_deref()) else {
             return Ok(());
         };
         let Some(epoch) = self.file.foreign_epoch() else {
@@ -1115,12 +1150,16 @@ impl WritePager {
             if ix.disk_epoch() == Some(epoch) {
                 return Ok(());
             }
+            // Another process may have deleted the `-wal` (leaving WAL mode,
+            // or SQLite's last connection closing) and created a new one.
+            f.refresh_path()?;
             let size = f.size()?;
             match read_wal_header(f, size, ps)? {
                 None => {
                     if !ix.is_empty() {
                         let salt = ix.salt();
                         ix.reset(salt);
+                        ix.note_foreign();
                     }
                 }
                 Some(h) => {
@@ -1133,14 +1172,16 @@ impl WritePager {
                                 scan_wal_frames(f, size, off, ck, &h, ps)?
                             {
                                 ix.append(pg, commit, h.salt, data, next, ck, ps as u32);
+                                ix.note_foreign();
                             }
                         }
                         None => {
                             let frames =
                                 scan_wal_frames(f, size, WAL_HDR_LEN as u64, h.cksum, &h, ps)?;
-                            if !ix.is_empty() {
-                                ix.reset(h.salt);
+                            if !frames.is_empty() || ix.salt() != h.salt || !ix.is_empty() {
+                                ix.note_foreign();
                             }
+                            ix.reset_to(h.salt, h.ckpt_seq);
                             if let Some(&(_, _, _, off, ck)) = frames.last() {
                                 let log = frames
                                     .into_iter()
@@ -1268,7 +1309,7 @@ impl WritePager {
     /// through the busy handler), as `sqlite3PagerBegin(exFlag)` does. In WAL
     /// mode the write lock alone is taken (readers never block a WAL writer).
     pub fn begin_write_exclusive(&mut self) -> Result<()> {
-        if self.wal.is_some() {
+        if self.wal.get().is_some() {
             self.acquire_write_intent()
         } else {
             self.acquire_exclusive()
@@ -1331,11 +1372,15 @@ impl WritePager {
                 self.file.lock_wait(LockLevel::Reserved)?;
                 self.held.set(LockLevel::Reserved);
                 self.recover_if_hot(true)?;
+                self.sync_wal_mode()?;
+                self.drop_left_wal();
                 self.catch_up_wal()
             } else {
                 self.file.lock(LockLevel::Shared)?;
                 self.held.set(LockLevel::Shared);
                 self.recover_if_hot(false)?;
+                self.sync_wal_mode()?;
+                self.drop_left_wal();
                 self.catch_up_wal()?;
                 self.file.lock(LockLevel::Reserved)
             }
@@ -1377,10 +1422,11 @@ impl WritePager {
     /// (`header != committed_header`, e.g. a pending `PRAGMA user_version`),
     /// which must not be clobbered.
     fn refresh_foreign_state(&mut self) -> Result<()> {
+        self.drop_left_wal();
         if !self.overlay.is_empty() || self.header != self.committed_header {
             return Ok(());
         }
-        if let Some(w) = &self.wal {
+        if let Some(w) = self.wal.get() {
             // A pinned read transaction keeps its snapshot (matching the
             // pre-existing WAL upgrade semantics); refresh only unpinned.
             if w.registered_mark.get().is_some() {
@@ -1477,7 +1523,7 @@ impl WritePager {
         // Drop this connection's pinned WAL reader mark (if any) so a checkpoint
         // may now reset the WAL, and so the next autocommit statement re-snapshots
         // at the latest commit. Mirrors the unpin in `end_read_txn`.
-        if let Some(w) = &self.wal
+        if let Some(w) = self.wal.get()
             && let Some(mark) = w.registered_mark.get()
         {
             w.index.with(|ix| ix.unregister_reader(mark));
@@ -2181,7 +2227,7 @@ impl WritePager {
         if self.overlay.contains_key(&n) {
             return true;
         }
-        if let Some(w) = &self.wal
+        if let Some(w) = self.wal.get()
             && w.index
                 .with(|ix| ix.find_frame(n, w.snapshot.get().mx_frame))
                 .is_some()
@@ -2339,7 +2385,7 @@ impl WritePager {
         self.header = self.committed_header.clone();
         // The durable page count is the last WAL commit's in WAL mode, else the
         // main file's.
-        self.page_count.set(match &self.wal {
+        self.page_count.set(match self.wal.get() {
             Some(w) => w.db_size.get(),
             None => self.disk_pages.get(),
         });
@@ -2433,7 +2479,7 @@ impl WritePager {
             return Ok(());
         }
         // In WAL mode, append the dirty pages as WAL frames instead.
-        if self.wal.is_some() {
+        if self.wal.get().is_some() {
             return self.commit_wal();
         }
         // Take the EXCLUSIVE lock for the flush (no other writer or reader).
@@ -2498,7 +2544,7 @@ impl WritePager {
 
     /// Whether the database is in WAL mode.
     pub fn wal_mode(&self) -> bool {
-        self.wal.is_some()
+        self.wal.get().is_some()
     }
 
     /// The auto-vacuum mode recorded in the file header.
@@ -2555,7 +2601,7 @@ impl WritePager {
     pub fn is_pristine(&self) -> bool {
         if !self.created_fresh
             || self.page_count.get() != 1
-            || self.wal.is_some()
+            || self.wal.get().is_some()
             || self.header.read_version == 2
             || self.header.schema_cookie != 0
             || self.header.user_version != 0
@@ -2610,21 +2656,35 @@ impl WritePager {
     /// file header's read/write version = 2 via a normal journaled commit, then
     /// initializes empty WAL state. A no-op if already in WAL mode or if no
     /// `-wal` file was supplied (e.g. a bare in-memory database).
+    ///
+    /// The whole switch runs under the write lock — taken before anything is
+    /// looked at, so a switch another process made meanwhile is followed
+    /// rather than redone (truncating the `-wal` it may already have written
+    /// frames to), and held until the header says WAL, so no other process
+    /// can attach to the fresh log before it is consistent.
     pub fn set_wal_mode(&mut self) -> Result<bool> {
-        if self.wal.is_some() {
+        if self.wal.get().is_some() {
             return Ok(true);
         }
         if self.wal_file.is_none() {
             return Ok(false);
         }
-        // Persist the WAL version bytes in the main header first.
-        if self.header.read_version != 2 || self.header.write_version != 2 {
-            self.header.read_version = 2;
-            self.header.write_version = 2;
-            let mut page1 = self.read_page(1)?;
-            self.header.write_to(&mut page1)?;
-            self.overlay.insert(1, page1);
-            self.commit()?; // journaled commit of the header change
+        let entry = self.held.get();
+        self.acquire_write_intent()?;
+        let r = self.set_wal_mode_locked();
+        if r.is_err() || (entry < crate::vfs::LockLevel::Reserved && self.overlay.is_empty()) {
+            if r.is_err() {
+                self.rollback();
+            }
+            self.release_locks();
+        }
+        r
+    }
+
+    /// [`set_wal_mode`](Self::set_wal_mode) with the write lock held.
+    fn set_wal_mode_locked(&mut self) -> Result<bool> {
+        if self.wal.get().is_some() {
+            return Ok(true); // switched by another connection meanwhile
         }
         // Fresh WAL: truncate any stale -wal and start with new salts.
         if let Some(w) = self.wal_file.as_mut() {
@@ -2645,14 +2705,97 @@ impl WritePager {
             ix.reset(salt);
             ix.snapshot()
         });
-        self.wal = Some(WalRuntime {
+        // Persist the WAL version bytes in the main header (a rollback-journal
+        // commit, still before the runtime is installed).
+        if self.header.read_version != 2 || self.header.write_version != 2 {
+            self.header.read_version = 2;
+            self.header.write_version = 2;
+            let mut page1 = self.read_page(1)?;
+            self.header.write_to(&mut page1)?;
+            self.overlay.insert(1, page1);
+            self.commit()?; // journaled commit of the header change
+        }
+        let pages = self.page_count.get();
+        self.install_wal(WalRuntime {
             index,
             snapshot: Cell::new(snapshot),
             registered_mark: Cell::new(None),
-            db_size: Cell::new(self.page_count.get()),
+            db_size: Cell::new(pages),
             salt,
         });
+        self.mode_epoch.set(self.file.foreign_epoch());
         Ok(true)
+    }
+
+    /// Leave WAL mode for the rollback-journal mode `mode` — `OP_JournalMode`
+    /// out of WAL: `sqlite3PagerCloseWal` (take the EXCLUSIVE lock, checkpoint
+    /// the whole log into the main file and delete the `-wal`), then
+    /// `sqlite3PagerSetJournalMode(mode)` and `sqlite3BtreeSetVersion(1)` —
+    /// header bytes 18–19 rewritten to 1 by a rollback-journal transaction.
+    /// [`Error::Busy`] when another connection holds a lock on the file or
+    /// still reads from the log. A no-op outside WAL mode.
+    pub fn close_wal(&mut self, mode: &str) -> Result<()> {
+        if self.wal.get().is_none() {
+            return Ok(());
+        }
+        if !self.overlay.is_empty() {
+            return Err(Error::Error(
+                "cannot change out of wal mode from within a transaction".into(),
+            ));
+        }
+        // pagerExclusiveLock: no other connection may hold a lock.
+        if let Err(e) = self.acquire_exclusive() {
+            self.release_locks();
+            return Err(e);
+        }
+        let Some(index) = self.wal.get().map(|w| w.index.clone()) else {
+            // Another connection took the file out of WAL mode meanwhile.
+            self.set_journal_mode_name(mode);
+            self.release_locks();
+            return Ok(());
+        };
+        let page_size = self.page_size as u64;
+        // sqlite3WalClose: a checkpoint with the exclusive lock held.
+        let r = self.checkpoint_locked(&index, page_size, CheckpointMode::Truncate);
+        match r {
+            Ok((false, log, ckpt)) if ckpt >= log => {}
+            Ok(_) => {
+                self.release_locks();
+                return Err(Error::Busy);
+            }
+            Err(e) => {
+                self.release_locks();
+                return Err(e);
+            }
+        }
+        // The log is empty and the main file holds every page: delete the
+        // `-wal` (the wal-index is left reset for any later WAL user).
+        index.with(|ix| ix.restart_hdr());
+        if let Some(w) = self.wal_file.as_mut()
+            && !w.delete_self()?
+        {
+            w.truncate(0)?;
+        }
+        self.wal.take();
+        let pages = self.main_file_page_count().unwrap_or(self.disk_pages.get());
+        self.disk_pages.set(pages);
+        self.page_count.set(pages);
+        self.clear_read_cache();
+        self.read_cache_token.set(None);
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.set_journal_mode_name(mode);
+        // sqlite3BtreeSetVersion(pBt, 1).
+        if self.header.read_version != 1 || self.header.write_version != 1 {
+            self.header.read_version = 1;
+            self.header.write_version = 1;
+            let mut page1 = self.read_page(1)?;
+            self.header.write_to(&mut page1)?;
+            self.overlay.insert(1, page1);
+            self.commit()?;
+        } else {
+            self.release_locks();
+        }
+        Ok(())
     }
 
     /// Commit the overlay as WAL frames appended to the `-wal` file.
@@ -2672,7 +2815,7 @@ impl WritePager {
         let pages: Vec<(u32, Rc<Vec<u8>>)> =
             self.overlay.iter().map(|(k, v)| (*k, v.clone())).collect();
         let new_count = self.page_count.get();
-        let wal = self.wal.as_mut().expect("wal mode");
+        let wal = self.wal.get_mut().expect("wal mode");
         let index = wal.index.clone();
         let file = self.wal_file.as_mut().expect("wal file");
 
@@ -2713,17 +2856,9 @@ impl WritePager {
                         ix_salt
                     };
                     let big_end = super::wal::NATIVE_BIG_ENDIAN;
-                    let mut hdr = [0u8; WAL_HDR_LEN];
-                    hdr[0..4].copy_from_slice(&(WAL_MAGIC | big_end as u32).to_be_bytes());
-                    hdr[4..8].copy_from_slice(&3_007_000u32.to_be_bytes()); // format version
-                    hdr[8..12].copy_from_slice(&(page_size as u32).to_be_bytes());
-                    hdr[12..16].copy_from_slice(&ckpt_seq.to_be_bytes());
-                    hdr[16..24].copy_from_slice(&salt);
-                    let (h0, h1) = super::wal::checksum(big_end, 0, 0, &hdr[0..24]);
-                    hdr[24..28].copy_from_slice(&h0.to_be_bytes());
-                    hdr[28..32].copy_from_slice(&h1.to_be_bytes());
+                    let (hdr, cksum) = wal_header(page_size, ckpt_seq, salt);
                     file.write_all_at(&hdr, 0)?;
-                    (WAL_HDR_LEN as u64, (h0, h1), salt, big_end)
+                    (WAL_HDR_LEN as u64, cksum, salt, big_end)
                 }
             };
 
@@ -2770,10 +2905,65 @@ impl WritePager {
         self.committed_header = self.header.clone();
         self.overlay.reset();
         self.savepoints.clear();
+        self.auto_checkpoint();
         // WAL writers serialize via the write-intent lock taken in write_page;
         // readers stay concurrent. Release it now that the frames are durable.
         self.release_locks();
         Ok(())
+    }
+
+    /// Set `PRAGMA wal_autocheckpoint` (`sqlite3_wal_autocheckpoint`): the
+    /// log size in frames from which a commit runs a PASSIVE checkpoint; 0
+    /// (or a negative value) disables it.
+    pub fn set_wal_autocheckpoint(&self, frames: i64) {
+        self.wal_autockpt
+            .set(frames.clamp(0, u32::MAX as i64) as u32);
+    }
+
+    /// `sqlite3WalDefaultHook`: once a commit leaves at least
+    /// [`wal_autockpt`](Self::wal_autockpt) frames in the log, checkpoint it
+    /// PASSIVE. Runs at the end of [`commit_wal`](Self::commit_wal), still
+    /// under the write lock — which, with whole-file locks, also keeps every
+    /// other process out, so the log is exactly this index. Failures are
+    /// ignored, as SQLite's hook ignores them: the commit is already durable.
+    ///
+    /// SQLite's next writer restarts a fully backfilled log, whichever process
+    /// it is in, because the backfill mark lives in the shared `-shm`. Here it
+    /// is per-process, so once other processes are known to write this log,
+    /// the restart is made on disk right away (a fresh `-wal` header with new
+    /// salts, as `walRestartLog` writes) rather than left to a writer that
+    /// cannot know the log was backfilled.
+    fn auto_checkpoint(&mut self) {
+        let n = self.wal_autockpt.get();
+        let Some(index) = self.wal.get().map(|w| w.index.clone()) else {
+            return;
+        };
+        if n == 0 || index.with(|ix| ix.mx_frame()) < n {
+            return;
+        }
+        let page_size = self.page_size as u64;
+        let Ok((_, log, ckpt)) = self.checkpoint_locked(&index, page_size, CheckpointMode::Passive)
+        else {
+            return;
+        };
+        let restart = log > 0
+            && ckpt >= log
+            && index.with(|ix| ix.foreign_seen() && ix.min_reader_mark().is_none());
+        if restart {
+            let (ckpt_seq, salt) = index.with(|ix| {
+                ix.restart_hdr();
+                (ix.ckpt_seq(), ix.salt())
+            });
+            let (hdr, _) = wal_header(self.page_size, ckpt_seq, salt);
+            if let Some(f) = self.wal_file.as_mut() {
+                let _ = f.write_all_at(&hdr, 0);
+            }
+            if let Some(w) = self.wal.get_mut() {
+                w.salt = salt;
+                w.snapshot.set(index.with(|ix| ix.snapshot()));
+            }
+            self.epoch.set(self.epoch.get().wrapping_add(1));
+        }
     }
 
     /// Checkpoint with the default mode graphite has always used for
@@ -2784,6 +2974,18 @@ impl WritePager {
     /// `sqlite3WalCheckpoint` mode semantics.
     pub fn checkpoint(&mut self) -> Result<()> {
         self.checkpoint_mode(CheckpointMode::Truncate).map(|_| ())
+    }
+
+    /// `sqlite3WalCheckpoint` with `SQLITE_CHECKPOINT_NOOP`: no checkpoint,
+    /// only the wal-index's `(busy, mxFrame, nBackfill)` — `(0, -1, -1)`
+    /// without a WAL.
+    pub fn checkpoint_noop(&self) -> (i64, i64, i64) {
+        match self.wal.get() {
+            None => (0, -1, -1),
+            Some(wal) => wal
+                .index
+                .with(|ix| (0, ix.mx_frame() as i64, ix.n_backfill() as i64)),
+        }
     }
 
     /// Checkpoint the WAL in the given `mode` — the port of `wal.c`'s
@@ -2820,34 +3022,70 @@ impl WritePager {
     /// beyond the copied pages.
     pub fn checkpoint_mode(&mut self, mode: CheckpointMode) -> Result<(i64, i64, i64)> {
         use crate::vfs::LockLevel;
-        let Some(wal) = self.wal.as_ref() else {
+        if self.wal.get().is_none() {
             return Ok((0, -1, -1));
-        };
+        }
         let page_size = self.page_size as u64;
-        let index = wal.index.clone();
 
-        // FULL/RESTART/TRUNCATE also take the exclusive writer lock; if a writer
-        // is mid-transaction the run downgrades to PASSIVE and reports busy at
-        // the end (`sqlite3WalCheckpoint`'s `eMode2 = SQLITE_CHECKPOINT_PASSIVE`).
+        // The checkpoint lock. With whole-file locks, SHARED is SQLite's
+        // `WAL_CKPT_LOCK`: no other process can be writing (a writer holds the
+        // file exclusively), and taking it from none brings the wal-index up
+        // to date with the `-wal` first — so the pages copied are the log's
+        // newest, never an older version than another process already copied.
+        // FULL/RESTART/TRUNCATE also take the writer lock — `RESERVED`, which
+        // also keeps every other process's readers out — through the busy
+        // handler; if a writer holds it the run downgrades to PASSIVE and
+        // reports busy at the end (`sqlite3WalCheckpoint`'s
+        // `eMode2 = SQLITE_CHECKPOINT_PASSIVE`). A checkpoint lock that cannot
+        // be had is `SQLITE_BUSY` before anything is counted: `(1, -1, -1)`.
         let entry = self.held.get();
         let mut mode2 = mode;
-        let mut took_reserved = false;
-        if mode != CheckpointMode::Passive && entry < LockLevel::Reserved {
+        let mut upgraded = false;
+        if entry == LockLevel::Unlocked {
+            let mut locked = false;
+            if mode != CheckpointMode::Passive {
+                let timeout = self.busy_timeout.get();
+                match crate::util::busy::retry(timeout, || self.write_intent_from_unlocked()) {
+                    Ok(()) => locked = true,
+                    Err(Error::Busy) => mode2 = CheckpointMode::Passive,
+                    Err(e) => return Err(e),
+                }
+            }
+            if !locked {
+                match self.lock_shared_checked() {
+                    Ok(()) => {}
+                    Err(Error::Busy) => return Ok((1, -1, -1)),
+                    Err(e) => return Err(e),
+                }
+            }
+        } else if mode != CheckpointMode::Passive && entry < LockLevel::Reserved {
+            // Inside a read transaction: upgrade without waiting.
             match self.file.lock(LockLevel::Reserved) {
                 Ok(()) => {
                     self.held.set(LockLevel::Reserved);
-                    took_reserved = true;
+                    upgraded = true;
                 }
                 Err(Error::Busy) => mode2 = CheckpointMode::Passive,
                 Err(e) => return Err(e),
             }
         }
-        let result = self.checkpoint_locked(&index, page_size, mode2);
-        if took_reserved {
+        let result = match self.wal.get().map(|w| w.index.clone()) {
+            Some(index) if !self.wal_left.get() => self.checkpoint_locked(&index, page_size, mode2),
+            // The lock showed another connection took the file out of WAL
+            // mode meanwhile.
+            _ => Ok((false, u32::MAX, u32::MAX)),
+        };
+        if entry == LockLevel::Unlocked {
+            self.release_locks();
+            self.drop_left_wal();
+        } else if upgraded {
             let _ = self.file.unlock(entry);
             self.held.set(entry);
         }
         let (mut busy, log, ckpt) = result?;
+        if log == u32::MAX {
+            return Ok((0, -1, -1));
+        }
         if mode2 != mode {
             busy = true; // downgraded by an active writer ⇒ SQLITE_BUSY
         }
@@ -2931,7 +3169,7 @@ impl WritePager {
 
         // Refresh this connection's own view — unless it holds a pinned read
         // transaction, whose snapshot must stay put.
-        let wal = self.wal.as_ref().expect("wal mode");
+        let wal = self.wal.get().expect("wal mode");
         if wal.registered_mark.get().is_none() {
             wal.snapshot.set(index.with(|ix| ix.snapshot()));
             self.epoch.set(self.epoch.get().wrapping_add(1));
@@ -2941,7 +3179,7 @@ impl WritePager {
         }
         let salt = index.with(|ix| ix.salt());
         if salt != [0u8; 8] {
-            self.wal.as_mut().expect("wal mode").salt = salt;
+            self.wal.get_mut().expect("wal mode").salt = salt;
         }
 
         let (log, ckpt) = index.with(|ix| (ix.mx_frame(), ix.n_backfill()));
@@ -2971,7 +3209,7 @@ impl WritePager {
         // The whole file was rewritten; drop the clean read cache.
         self.clear_read_cache();
         // Reset any WAL: its frames now refer to the pre-VACUUM image.
-        if let Some(w) = self.wal.as_ref() {
+        if let Some(w) = self.wal.get() {
             let index = w.index.clone();
             if let Some(f) = self.wal_file.as_mut() {
                 f.truncate(0)?;
@@ -2984,7 +3222,7 @@ impl WritePager {
                 ix.reset(salt);
                 ix.snapshot()
             });
-            self.wal = Some(WalRuntime {
+            self.install_wal(WalRuntime {
                 index,
                 snapshot: Cell::new(snapshot),
                 registered_mark: Cell::new(None),
@@ -3033,7 +3271,7 @@ impl WritePager {
         page_size: usize,
     ) -> Result<()> {
         if page_size != self.page_size {
-            if self.wal.is_some() {
+            if self.wal.get().is_some() {
                 return Err(Error::Error("attempt to write a readonly database".into()));
             }
             self.page_size = page_size;
@@ -3054,7 +3292,7 @@ impl WritePager {
     /// lockstep), or reseeded from the disk otherwise. Returns the per-connection
     /// [`WalRuntime`] with a fresh read snapshot, or `None` if there is no
     /// committed WAL data.
-    fn attach_wal(wal: &mut dyn File, page_size: usize) -> Result<Option<WalRuntime>> {
+    fn attach_wal(wal: &dyn File, page_size: usize) -> Result<Option<WalRuntime>> {
         let index = wal.wal_index().unwrap_or_default();
 
         // Parse the on-disk `-wal` (authoritative committed state).
@@ -3157,6 +3395,121 @@ impl WritePager {
             db_size: Cell::new(db_size),
             salt,
         }))
+    }
+
+    /// [`attach_wal`](Self::attach_wal) for a file whose header says WAL
+    /// mode: when the `-wal` holds no committed frame, an empty log (seeded
+    /// from the on-disk header's salts and checkpoint sequence when it has a
+    /// valid one) so the database stays in WAL mode. `main_pages` is the main
+    /// file's page count, the database size while the log is empty.
+    fn attach_or_empty(wal: &dyn File, page_size: usize, main_pages: u32) -> Result<WalRuntime> {
+        if let Some(rt) = Self::attach_wal(wal, page_size)? {
+            return Ok(rt);
+        }
+        let index = wal.wal_index().unwrap_or_default();
+        let size = wal.size()?;
+        let hdr = read_wal_header(wal, size, page_size)?;
+        let (snapshot, salt) = index.with(|ix| {
+            // The disk is authoritative: it has no committed frame, so neither
+            // may the index.
+            match &hdr {
+                Some(h) => ix.reset_to(h.salt, h.ckpt_seq),
+                None if !ix.is_empty() => {
+                    let salt = ix.salt();
+                    ix.reset(salt);
+                }
+                None => {}
+            }
+            (ix.snapshot(), ix.salt())
+        });
+        Ok(WalRuntime {
+            index,
+            snapshot: Cell::new(snapshot),
+            registered_mark: Cell::new(None),
+            db_size: Cell::new(main_pages),
+            salt,
+        })
+    }
+
+    /// Install `rt` as this pager's WAL runtime (replacing any previous one).
+    fn install_wal(&mut self, rt: WalRuntime) {
+        self.wal.take();
+        let _ = self.wal.set(rt);
+    }
+
+    /// Follow a journal-mode change made by another connection — possibly in
+    /// another process — since this pager last looked: header byte 19 of the
+    /// main file says whether the database is in WAL mode (`lockBtree`'s
+    /// `page1[19]==2` check, run at every transaction start in SQLite). Called
+    /// with a lock held, right after taking it from none, before anything is
+    /// read.
+    ///
+    /// * Into WAL mode: attach the (possibly empty) log, so reads resolve
+    ///   pages through it and the next commit appends frames.
+    /// * Out of WAL mode: the leaver checkpointed every frame into the main
+    ///   file and deleted the `-wal`, so the shared index is emptied (reads
+    ///   fall through to the main file) and the runtime is dropped by the next
+    ///   write lock ([`wal_left`](Self::wal_left)).
+    fn sync_wal_mode(&self) -> Result<()> {
+        let Some(wf) = self.wal_file.as_deref() else {
+            return Ok(());
+        };
+        let epoch = self.file.foreign_epoch();
+        if epoch.is_some() && self.mode_epoch.get() == epoch {
+            return Ok(());
+        }
+        if self.file.size()? < HEADER_LEN as u64 {
+            return Ok(()); // a database still being created
+        }
+        let mut b = [0u8; 2];
+        self.file.read_exact_at(&mut b, 18)?;
+        let disk_wal = b[1] == 2;
+        match self.wal.get() {
+            None if disk_wal => {
+                wf.refresh_path()?;
+                let pages = self.main_file_page_count().unwrap_or(self.disk_pages.get());
+                let rt = Self::attach_or_empty(wf, self.page_size, pages)?;
+                self.page_count.set(rt.db_size.get());
+                self.disk_pages.set(pages);
+                let _ = self.wal.set(rt);
+                self.wal_left.set(false);
+                self.clear_read_cache();
+                self.read_cache_token.set(None);
+            }
+            Some(w) if !disk_wal => {
+                w.index.with(|ix| {
+                    if !ix.is_empty() {
+                        let salt = ix.salt();
+                        ix.reset(salt);
+                    }
+                });
+                w.snapshot.set(w.index.with(|ix| ix.snapshot()));
+                if let Some(pages) = self.main_file_page_count() {
+                    w.db_size.set(pages);
+                    self.disk_pages.set(pages);
+                    self.page_count.set(pages);
+                }
+                self.epoch.set(self.epoch.get().wrapping_add(1));
+                self.wal_left.set(true);
+            }
+            Some(_) => self.wal_left.set(false),
+            None => {}
+        }
+        self.mode_epoch.set(epoch);
+        Ok(())
+    }
+
+    /// The write path's half of [`sync_wal_mode`](Self::sync_wal_mode): drop
+    /// the WAL runtime of a file another connection took out of WAL mode.
+    fn drop_left_wal(&mut self) {
+        if self.wal_left.replace(false) && self.wal.get().is_some() {
+            self.wal.take();
+            let pages = self.main_file_page_count().unwrap_or(self.disk_pages.get());
+            self.disk_pages.set(pages);
+            self.page_count.set(pages);
+            self.clear_read_cache();
+            self.read_cache_token.set(None);
+        }
     }
 
     /// Attach purely from a live in-memory shared index when the on-disk `-wal`
@@ -3550,7 +3903,7 @@ impl PageSource for WritePager {
         {
             return n;
         }
-        match &self.wal {
+        match self.wal.get() {
             Some(w) if self.overlay.is_empty() => w.db_size.get(),
             _ => self.page_count.get(),
         }
@@ -3563,7 +3916,7 @@ impl PageSource for WritePager {
         // without this pager knowing; pages read from a file nobody holds a
         // lock or coherency token on may change under it.
         if self.shared_view.is_some()
-            || (self.wal.is_none()
+            || (self.wal.get().is_none()
                 && self.held.get() < crate::vfs::LockLevel::Reserved
                 && self.read_cache_token.get().is_none())
         {
@@ -3583,6 +3936,24 @@ struct WalHeader {
     big_end: bool,
     /// The header checksum — the seed of the first frame's running checksum.
     cksum: (u32, u32),
+}
+
+/// A fresh `-wal` header — `sqlite3WalFrames`'s `iFrame==0` branch: magic
+/// (native-endian checksum bit), format 3007000, page size, checkpoint
+/// sequence, salts and the header checksum, which is returned too (the seed
+/// of the first frame's running checksum).
+fn wal_header(page_size: usize, ckpt_seq: u32, salt: [u8; 8]) -> ([u8; WAL_HDR_LEN], (u32, u32)) {
+    let big_end = super::wal::NATIVE_BIG_ENDIAN;
+    let mut hdr = [0u8; WAL_HDR_LEN];
+    hdr[0..4].copy_from_slice(&(WAL_MAGIC | big_end as u32).to_be_bytes());
+    hdr[4..8].copy_from_slice(&3_007_000u32.to_be_bytes()); // format version
+    hdr[8..12].copy_from_slice(&(page_size as u32).to_be_bytes());
+    hdr[12..16].copy_from_slice(&ckpt_seq.to_be_bytes());
+    hdr[16..24].copy_from_slice(&salt);
+    let (h0, h1) = super::wal::checksum(big_end, 0, 0, &hdr[0..24]);
+    hdr[24..28].copy_from_slice(&h0.to_be_bytes());
+    hdr[28..32].copy_from_slice(&h1.to_be_bytes());
+    (hdr, (h0, h1))
 }
 
 /// Read and validate the `-wal` header (`None` when there is no usable log:

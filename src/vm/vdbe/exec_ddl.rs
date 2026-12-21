@@ -458,17 +458,14 @@ impl VdbeExec<'_> {
             e_new = e_old;
         }
         let mut err = None;
-        if e_new != e_old && (e_old == WAL || e_new == WAL) {
-            if !self.ddl.auto_commit {
-                err = Some(alloc::format!(
-                    "cannot change {} wal mode from within a transaction",
-                    if e_new == WAL { "into" } else { "out of" }
-                ));
-                e_new = e_old;
-            } else if e_old == WAL {
-                // sqlite3PagerCloseWal: graphitesql's pager cannot leave WAL.
-                return Err(Error::Unsupported("vm: leaving WAL mode"));
-            }
+        // Leaving WAL (sqlite3PagerCloseWal + sqlite3BtreeSetVersion) is the
+        // caller's, with the change recorded below.
+        if e_new != e_old && (e_old == WAL || e_new == WAL) && !self.ddl.auto_commit {
+            err = Some(alloc::format!(
+                "cannot change {} wal mode from within a transaction",
+                if e_new == WAL { "into" } else { "out of" }
+            ));
+            e_new = e_old;
         }
         // sqlite3PagerSetJournalMode: an in-memory database only takes
         // MEMORY or OFF.

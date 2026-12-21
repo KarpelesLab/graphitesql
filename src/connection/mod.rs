@@ -784,8 +784,8 @@ impl Connection {
             drop(main);
             return Connection::create_vfs(vfs, path, 4096);
         }
-        let journal = vfs.open(&journal_path(path), OpenFlags::READ_WRITE_CREATE)?;
-        let wal = vfs.open(&wal_path(path), OpenFlags::READ_WRITE_CREATE)?;
+        let journal = vfs.open_companion(&journal_path(path))?;
+        let wal = vfs.open_companion(&wal_path(path))?;
         let mut c = Connection::from_pager(WritePager::open_wal(main, Some(journal), Some(wal))?)?;
         c.main_file = path.to_string();
         Ok(c)
@@ -812,8 +812,8 @@ impl Connection {
     /// Create a new, empty database through `vfs`.
     pub fn create_vfs(vfs: &dyn Vfs, path: &str, page_size: u32) -> Result<Connection> {
         let main = vfs.open(path, OpenFlags::READ_WRITE_CREATE)?;
-        let journal = vfs.open(&journal_path(path), OpenFlags::READ_WRITE_CREATE)?;
-        let wal = vfs.open(&wal_path(path), OpenFlags::READ_WRITE_CREATE)?;
+        let journal = vfs.open_companion(&journal_path(path))?;
+        let wal = vfs.open_companion(&wal_path(path))?;
         // (The file stays empty until a transaction writes it.)
         let main: Box<dyn crate::vfs::File> = if main.size()? == 0 {
             Box::new(deferred_file::DeferredFile::new(main))
@@ -1036,6 +1036,20 @@ impl Connection {
         for b in backends {
             if let Backend::Write(w) = b {
                 w.set_busy_timeout(ms);
+            }
+        }
+    }
+
+    /// `sqlite3_wal_autocheckpoint`: the WAL frame threshold of every
+    /// database of the connection.
+    pub(super) fn set_wal_autocheckpoint_all(&self, frames: i64) {
+        self.wal_autocheckpoint.set(frames);
+        let backends = core::iter::once(&self.backend)
+            .chain(self.attached.iter().map(|a| &a.backend))
+            .chain(self.temp_db.iter().map(|t| &t.backend));
+        for b in backends {
+            if let Backend::Write(w) = b {
+                w.set_wal_autocheckpoint(frames);
             }
         }
     }
@@ -2618,6 +2632,7 @@ impl Connection {
         if let Backend::Write(w) = &mut backend {
             w.reshape_if_pristine(None, Some(main_enc))?;
             w.set_busy_timeout(self.busy_timeout.get());
+            w.set_wal_autocheckpoint(self.wal_autocheckpoint.get());
         }
         if backend.source().header().text_encoding != main_enc {
             return Err(Error::Error(
@@ -2642,16 +2657,21 @@ impl Connection {
     fn open_attached_file(&self, path: &str) -> Result<Backend> {
         let vfs = crate::vfs::std_file::StdVfs::new();
         let main = vfs.open(path, OpenFlags::READ_WRITE_CREATE)?;
-        let journal = vfs.open(&journal_path(path), OpenFlags::READ_WRITE_CREATE)?;
-        // Rollback-journal (non-WAL) mode: commits land directly in the main
-        // file, so the attached database is immediately readable by sqlite3
-        // without needing a WAL checkpoint when the connection closes.
+        let journal = vfs.open_companion(&journal_path(path))?;
+        // The `-wal` companion too: an attached WAL-mode database must append
+        // its commits to its log, never write the main file in rollback mode.
+        let wal = vfs.open_companion(&wal_path(path))?;
         let db = if main.size()? == 0 {
             // (The file stays empty until a transaction writes it.)
             let main = Box::new(deferred_file::DeferredFile::new(main));
-            deferred_file::fresh_pager(WritePager::create(main, Some(journal), 4096)?)?
+            deferred_file::fresh_pager(WritePager::create_wal(
+                main,
+                Some(journal),
+                Some(wal),
+                4096,
+            )?)?
         } else {
-            WritePager::open(main, Some(journal))?
+            WritePager::open_wal(main, Some(journal), Some(wal))?
         };
         Ok(Backend::Write(Box::new(db)))
     }
@@ -3064,12 +3084,9 @@ impl Connection {
         dst.backend.writer()?.header().write_to(&mut page1)?;
         dst.backend.writer()?.write_page(1, page1)?;
         dst.backend.writer()?.commit()?;
+        // (The new file is not in WAL mode: its `-wal` companion was never
+        // created — see `Vfs::open_companion`.)
         drop(dst);
-        // The new file is not in WAL mode: no `-wal` file is left with it.
-        let wal = wal_path(path);
-        if std::fs::metadata(&wal).is_ok_and(|m| m.len() == 0) {
-            let _ = std::fs::remove_file(&wal);
-        }
         if self.backend.source().is_unwritten() {
             // A source of no pages: its file format and text encoding were
             // never set (meta values 0), and the copy has none either (the
