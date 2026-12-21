@@ -791,11 +791,21 @@ pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
     unsafe { &*db }.errcode
 }
 
-/// No-op: locking is process-local, so a connection never sees a busy file lock
-/// held by another OS process to wait on. Accepted for API compatibility.
+/// `sqlite3_busy_timeout`: wait up to `ms` milliseconds for a lock held by
+/// another connection or process (`PRAGMA busy_timeout`; `ms <= 0` clears it).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_busy_timeout(_db: *mut sqlite3, _ms: c_int) -> c_int {
-    SQLITE_OK
+pub unsafe extern "C" fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let db = unsafe { &mut *db };
+    match db
+        .conn
+        .execute(&format!("PRAGMA busy_timeout={}", ms.max(0)))
+    {
+        Ok(_) => SQLITE_OK,
+        Err(_) => SQLITE_ERROR,
+    }
 }
 
 /// No-op: this shim runs statements to completion synchronously, so there is no

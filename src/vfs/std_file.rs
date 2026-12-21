@@ -68,6 +68,13 @@ struct CpLock {
     /// Set once the platform reports the OS lock API is unusable — thereafter the
     /// coordinator is purely process-local.
     os_disabled: bool,
+    /// Bumped whenever the process goes from holding no lock to holding one
+    /// (see [`File::foreign_epoch`]).
+    epoch: u64,
+    /// The process's place in the OS queue for `SHARED` / `EXCLUSIVE` (see
+    /// [`LockWaiter`]).
+    waiter_sh: Option<Arc<LockWaiter>>,
+    waiter_ex: Option<Arc<LockWaiter>>,
 }
 
 impl CpLock {
@@ -78,6 +85,9 @@ impl CpLock {
             os: None,
             os_level: LockLevel::Unlocked,
             os_disabled: false,
+            epoch: next_epoch(),
+            waiter_sh: None,
+            waiter_ex: None,
         }
     }
 
@@ -97,6 +107,13 @@ impl CpLock {
     /// reports `WouldBlock`); any other OS error disables OS locking and degrades
     /// to process-local coordination.
     fn reconcile(&mut self) -> Result<()> {
+        self.reconcile_wait(false)
+    }
+
+    /// [`reconcile`](Self::reconcile), but when `wait` a `SHARED` acquisition
+    /// blocks until a foreign writer's exclusive lock is released (see
+    /// [`File::lock_wait`]) instead of reporting [`Error::Busy`].
+    fn reconcile_wait(&mut self, wait: bool) -> Result<()> {
         if self.os_disabled {
             return Ok(());
         }
@@ -120,9 +137,26 @@ impl CpLock {
                 }
             }
         }
+        // A queued waiter that already holds EXCLUSIVE for this process is
+        // adopted by any acquisition from no lock (it was queued by a writer of
+        // this process that is about to come back for it).
+        if self.os_level == LockLevel::Unlocked
+            && want != LockLevel::Unlocked
+            && let Some(h) = take_acquired(&mut self.waiter_ex)
+        {
+            self.os = Some(h);
+            self.os_level = LockLevel::Exclusive;
+            if want == LockLevel::Exclusive {
+                cancel(&mut self.waiter_sh);
+            }
+            return Ok(());
+        }
         let Some(f) = self.os.as_ref() else {
             return Ok(());
         };
+        // `Some(handle)`: the lock was obtained on a queued waiter's handle,
+        // which replaces `self.os` (whose own lock, if any, was released).
+        let mut adopt: Option<fs::File> = None;
         let res: core::result::Result<(), std::fs::TryLockError> = match want {
             LockLevel::Unlocked => {
                 let _ = f.unlock();
@@ -133,13 +167,77 @@ impl CpLock {
                 // to wait on since we hold exclusive).
                 f.lock_shared().map_err(std::fs::TryLockError::Error)
             }
-            LockLevel::Shared => f.try_lock_shared(),
-            LockLevel::Exclusive => f.try_lock(),
+            LockLevel::Shared => match f.try_lock_shared() {
+                Err(std::fs::TryLockError::WouldBlock) if wait => {
+                    match queued(&mut self.waiter_sh, &self.path, false) {
+                        Some(h) => {
+                            adopt = Some(h);
+                            Ok(())
+                        }
+                        None => Err(std::fs::TryLockError::WouldBlock),
+                    }
+                }
+                r => r,
+            },
+            LockLevel::Exclusive if self.os_level == LockLevel::Shared => {
+                // SH → EX. Whole-file locks cannot be upgraded atomically
+                // (`flock(2)` drops the old lock before taking the new one, and
+                // a refused non-blocking upgrade leaves *no* lock; elsewhere a
+                // handle's own SH may conflict with its EX). So release, try EX
+                // (queued, when waiting), and on refusal take SHARED back: this
+                // process's readers must keep the lock they think they hold. A
+                // foreign writer that slips into the gap is waited out (blocking
+                // `lock_shared`) rather than leaving those readers unprotected.
+                let _ = f.unlock();
+                let r = match f.try_lock() {
+                    Err(std::fs::TryLockError::WouldBlock) if wait => {
+                        match queued(&mut self.waiter_ex, &self.path, true) {
+                            Some(h) => {
+                                adopt = Some(h);
+                                Ok(())
+                            }
+                            None => Err(std::fs::TryLockError::WouldBlock),
+                        }
+                    }
+                    r => r,
+                };
+                if r.is_err() && !matches!(f.try_lock_shared(), Ok(())) {
+                    let _ = f.lock_shared();
+                    // A foreign writer may have committed in the gap.
+                    self.epoch = next_epoch();
+                }
+                r
+            }
+            LockLevel::Exclusive => match f.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) if wait => {
+                    match queued(&mut self.waiter_ex, &self.path, true) {
+                        Some(h) => {
+                            adopt = Some(h);
+                            Ok(())
+                        }
+                        None => Err(std::fs::TryLockError::WouldBlock),
+                    }
+                }
+                r => r,
+            },
             _ => Ok(()),
         };
         match res {
             Ok(()) => {
+                if let Some(h) = adopt {
+                    self.os = Some(h);
+                }
                 self.os_level = want;
+                // The process has the lock it queued for: a still-queued waiter
+                // must let go of whatever it gets at once instead of holding it.
+                match want {
+                    LockLevel::Exclusive => {
+                        cancel(&mut self.waiter_ex);
+                        cancel(&mut self.waiter_sh);
+                    }
+                    LockLevel::Shared => cancel(&mut self.waiter_sh),
+                    _ => {}
+                }
                 Ok(())
             }
             Err(std::fs::TryLockError::WouldBlock) => Err(Error::Busy),
@@ -152,6 +250,132 @@ impl CpLock {
             }
         }
     }
+}
+
+/// How long one [`File::lock_wait`] call waits for its queued lock before
+/// reporting `Busy` (the caller's busy handler calls again; the place in the
+/// queue is kept).
+const QUEUE_SLICE: core::time::Duration = core::time::Duration::from_millis(100);
+
+/// How long a waiter thread that got the lock holds it for the process to take
+/// it over before giving it up (the process may be sleeping in its busy
+/// handler between two attempts).
+const QUEUE_HOLD: core::time::Duration = core::time::Duration::from_millis(250);
+
+/// A thread **queued in the OS** for a lock on its own handle to the file, so
+/// that a process waiting for a lock another process holds gets it when that
+/// holder releases — instead of polling for the instant the file happens to
+/// be free, which a writer committing back to back may never leave. Once the
+/// thread has the lock it hands its handle over: the process adopts it as its
+/// lock handle. A holder that never releases costs at most one parked thread
+/// per file and lock kind.
+#[derive(Default)]
+struct LockWaiter {
+    state: Mutex<WaiterState>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct WaiterState {
+    /// The thread's handle, holding the lock, until the process takes it.
+    handle: Option<fs::File>,
+    /// The process no longer wants this waiter's lock (it has its own).
+    cancelled: bool,
+    /// The thread has ended.
+    exited: bool,
+}
+
+/// Wait up to [`QUEUE_SLICE`] for the lock `slot`'s waiter thread is queued
+/// for (spawning one if none is live), and return its handle — holding the
+/// lock — once it has it. `None`: not yet (the thread stays queued).
+fn queued(slot: &mut Option<Arc<LockWaiter>>, path: &str, exclusive: bool) -> Option<fs::File> {
+    let live = slot
+        .as_ref()
+        .is_some_and(|w| w.state.lock().is_ok_and(|s| !s.exited && !s.cancelled));
+    if !live {
+        let handle = fs::File::open(path).ok()?;
+        let w = Arc::new(LockWaiter::default());
+        let tw = Arc::clone(&w);
+        std::thread::Builder::new()
+            .name("graphitesql-lock-wait".into())
+            .spawn(move || {
+                let got = if exclusive {
+                    handle.lock()
+                } else {
+                    handle.lock_shared()
+                };
+                let Ok(mut st) = tw.state.lock() else { return };
+                if got.is_ok() && !st.cancelled {
+                    st.handle = Some(handle);
+                    tw.cv.notify_all();
+                    let deadline = std::time::Instant::now() + QUEUE_HOLD;
+                    while st.handle.is_some() && !st.cancelled {
+                        let left = deadline.saturating_duration_since(std::time::Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        st = match tw.cv.wait_timeout(st, left) {
+                            Ok((g, _)) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    // Not taken in time: give the lock up.
+                    drop(st.handle.take());
+                }
+                st.exited = true;
+                tw.cv.notify_all();
+            })
+            .ok()?;
+        *slot = Some(w);
+    }
+    let taken = {
+        let w = slot.as_ref()?;
+        let st = w.state.lock().ok()?;
+        let (mut st, _) =
+            w.cv.wait_timeout_while(st, QUEUE_SLICE, |s| s.handle.is_none() && !s.exited)
+                .ok()?;
+        let h = st.handle.take();
+        w.cv.notify_all();
+        h
+    };
+    if taken.is_some() {
+        *slot = None;
+    }
+    taken
+}
+
+/// The handle of `slot`'s waiter if it already holds its lock (no waiting).
+fn take_acquired(slot: &mut Option<Arc<LockWaiter>>) -> Option<fs::File> {
+    let h = {
+        let w = slot.as_ref()?;
+        let mut st = w.state.lock().ok()?;
+        let h = st.handle.take();
+        w.cv.notify_all();
+        h
+    };
+    if h.is_some() {
+        *slot = None;
+    }
+    h
+}
+
+/// Withdraw `slot`'s waiter: whatever it holds or later gets is released.
+fn cancel(slot: &mut Option<Arc<LockWaiter>>) {
+    if let Some(w) = slot.take()
+        && let Ok(mut st) = w.state.lock()
+    {
+        st.cancelled = true;
+        drop(st.handle.take());
+        w.cv.notify_all();
+    }
+}
+
+/// A fresh [`File::foreign_epoch`] value — process-unique, so a coordinator
+/// retired and re-created for the same path never repeats an epoch a
+/// longer-lived wal-index has already seen.
+fn next_epoch() -> u64 {
+    static EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+    EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Process-global registry of per-path [`CpLock`] coordinators. Real files are
@@ -298,6 +522,47 @@ impl StdFile {
         }
     }
 
+    /// [`File::lock`] (`wait` false) / [`File::lock_wait`] (`wait` true).
+    fn lock_impl(&self, level: LockLevel, wait: bool) -> Result<()> {
+        let from = self.level.get();
+        let mut s = self
+            .locks
+            .lock()
+            .map_err(|_| Error::Io("lock state poisoned".into()))?;
+        // Process-local first (source of truth within the process), then reconcile
+        // the process-wide OS lock; on cross-process contention roll the local
+        // acquire back so the handle's state stays consistent.
+        let was_idle = s.state.reader_count() == 0 && !s.state.has_write_intent();
+        if from < LockLevel::Shared && level > LockLevel::Shared {
+            // Straight from no lock to a write lock (`File::lock_wait`): the
+            // local state passes through SHARED, the OS lock goes straight to
+            // exclusive — one queued acquisition, no upgrade.
+            s.state.acquire(from, LockLevel::Shared)?;
+            if let Err(e) = s.state.acquire(LockLevel::Shared, level) {
+                s.state.release(LockLevel::Shared, from);
+                return Err(e);
+            }
+        } else {
+            s.state.acquire(from, level)?;
+        }
+        if was_idle {
+            // Nothing in this process held a lock: another process may have
+            // written since. (Bumped even if the OS acquire below fails — a
+            // spurious bump only costs the pager one re-check.)
+            s.epoch = next_epoch();
+        }
+        if let Err(e) = s.reconcile_wait(wait) {
+            s.state.release(level, from);
+            let _ = s.reconcile();
+            return Err(e);
+        }
+        drop(s);
+        if level > from {
+            self.level.set(level);
+        }
+        Ok(())
+    }
+
     /// Sync the directory holding this file (SQLite's `unixSync` with
     /// `UNIXFILE_DIRSYNC`). Best effort, as in SQLite: a directory that
     /// cannot be opened (or synced) is not an error.
@@ -318,6 +583,17 @@ impl Drop for StdFile {
         if let Ok(mut s) = self.locks.lock() {
             s.state.release(self.level.get(), LockLevel::Unlocked);
             let _ = s.reconcile();
+        }
+        // The last handle to the path: retire its coordinator, closing the
+        // descriptor it keeps for OS locking (else every database ever opened
+        // would hold one open for the rest of the process).
+        if let Ok(mut reg) = lock_registry().lock()
+            && Arc::strong_count(&self.locks) == 2
+            && reg
+                .get(&self.path)
+                .is_some_and(|l| Arc::ptr_eq(l, &self.locks))
+        {
+            reg.remove(&self.path);
         }
     }
 }
@@ -394,26 +670,35 @@ impl File for StdFile {
         Ok(true)
     }
 
-    fn lock(&self, level: LockLevel) -> Result<()> {
-        let from = self.level.get();
-        let mut s = self
-            .locks
-            .lock()
-            .map_err(|_| Error::Io("lock state poisoned".into()))?;
-        // Process-local first (source of truth within the process), then reconcile
-        // the process-wide OS lock; on cross-process contention roll the local
-        // acquire back so the handle's state stays consistent.
-        s.state.acquire(from, level)?;
-        if let Err(e) = s.reconcile() {
-            s.state.release(level, from);
-            let _ = s.reconcile();
-            return Err(e);
+    fn refresh_path(&self) -> Result<()> {
+        if self.deleted.load(Ordering::Acquire) {
+            return Ok(()); // already re-resolved by the next access
         }
-        drop(s);
-        if level > from {
-            self.level.set(level);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let open = self.with(|f| f.metadata())?;
+            let replaced = match fs::metadata(&self.path) {
+                Ok(m) => m.dev() != open.dev() || m.ino() != open.ino(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => return Err(io_err(e)),
+            };
+            if replaced {
+                // Same state as after our own `delete_self`: reads see the
+                // path's current file (or nothing), a write re-creates it.
+                self.deleted.store(true, Ordering::Release);
+                self.dir_sync.store(false, Ordering::Release);
+            }
         }
         Ok(())
+    }
+
+    fn lock(&self, level: LockLevel) -> Result<()> {
+        self.lock_impl(level, false)
+    }
+
+    fn lock_wait(&self, level: LockLevel) -> Result<()> {
+        self.lock_impl(level, true)
     }
 
     fn unlock(&self, level: LockLevel) -> Result<()> {
@@ -446,6 +731,11 @@ impl File for StdFile {
 
     fn wal_index(&self) -> Option<crate::pager::SharedWalIndex> {
         Some(self.wal_index.clone())
+    }
+
+    fn foreign_epoch(&self) -> Option<u64> {
+        let s = self.locks.lock().ok()?;
+        Some(s.epoch)
     }
 }
 

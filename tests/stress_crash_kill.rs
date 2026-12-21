@@ -288,7 +288,11 @@ fn wait_for_progress(child: &mut Child, within: Duration) -> bool {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
-            if line.starts_with("committed") {
+            // The child prints via `println!`; under libtest's `--nocapture`
+            // its first line lands after the runner's unterminated
+            // `test stress_writer_child ... ` prefix, so match a substring —
+            // `starts_with` missed "committed 32" and waited for "committed 64".
+            if line.contains("committed ") {
                 let _ = tx.send(());
                 break;
             }

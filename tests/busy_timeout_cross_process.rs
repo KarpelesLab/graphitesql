@@ -105,6 +105,13 @@ fn busy_timeout_makes_a_cross_process_reader_wait() {
         c.execute("INSERT INTO t VALUES(1, 100)").unwrap();
     }
 
+    // Open the reader first: opening reads the header and schema under a SHARED
+    // lock and so would itself wait out the child's write transaction (SQLite's
+    // open defers that read to the first statement). The wait measured here is
+    // the query's.
+    let mut reader = Connection::open(&db).expect("reader open");
+    reader.execute("PRAGMA busy_timeout=5000").unwrap();
+
     // The child takes and holds the write lock.
     let mut child = spawn_child(&db);
     if !wait_locked(&mut child) {
@@ -119,8 +126,6 @@ fn busy_timeout_makes_a_cross_process_reader_wait() {
 
     // A reader with a generous busy_timeout must WAIT for the child to commit
     // (≈ HOLD_MS) rather than fail immediately.
-    let mut reader = Connection::open(&db).expect("reader open");
-    reader.execute("PRAGMA busy_timeout=5000").unwrap();
     let start = Instant::now();
     let res = reader.query("SELECT v FROM t WHERE id = 1");
     let waited = start.elapsed();

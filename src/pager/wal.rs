@@ -283,6 +283,12 @@ pub struct WalIndex {
     /// `wal.c`'s `aReadMark[]`. Entries are added at read-txn start and removed at
     /// read-txn end.
     readers: Vec<u32>,
+    /// The main file's [`foreign_epoch`](crate::vfs::File::foreign_epoch) at
+    /// which this index was last reconciled with the on-disk `-wal`. A
+    /// different epoch means another process may have appended, restarted or
+    /// truncated the log since, so the pager re-reads it before trusting the
+    /// index (the cross-process stand-in for SQLite's `-shm` header check).
+    disk_epoch: Option<u64>,
 }
 
 impl WalIndex {
@@ -300,6 +306,7 @@ impl WalIndex {
             big_end_cksum: NATIVE_BIG_ENDIAN,
             generation: 0,
             readers: Vec::new(),
+            disk_epoch: None,
         }
     }
 
@@ -307,6 +314,17 @@ impl WalIndex {
     /// snapshots this at read-transaction start.
     pub fn mx_frame(&self) -> u32 {
         self.mx_frame
+    }
+
+    /// The epoch at which the index was last reconciled with the disk (see
+    /// the `disk_epoch` field).
+    pub(crate) fn disk_epoch(&self) -> Option<u64> {
+        self.disk_epoch
+    }
+
+    /// Record that the index now matches the disk as of `epoch`.
+    pub(crate) fn set_disk_epoch(&mut self, epoch: Option<u64>) {
+        self.disk_epoch = epoch;
     }
 
     /// The current WAL generation (bumped on every reset).

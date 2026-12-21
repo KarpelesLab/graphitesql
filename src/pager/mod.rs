@@ -31,6 +31,7 @@ pub mod wal;
 pub mod write;
 pub use pcache::PageCache;
 pub use wal::{SharedWalIndex, WalIndex, WalReader, WalSnapshot};
+pub(crate) use write::OPEN_BUSY_TIMEOUT_MS;
 pub use write::{AutoVacuum, CheckpointMode, SharedPageView, WritePager};
 
 /// A single database page: its number and its raw bytes.

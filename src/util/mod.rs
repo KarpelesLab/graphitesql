@@ -2,6 +2,7 @@
 
 pub mod base64;
 pub mod base85;
+pub(crate) mod busy;
 pub mod complete;
 pub mod decimal;
 pub mod deflate;

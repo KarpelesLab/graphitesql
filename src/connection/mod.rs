@@ -271,9 +271,11 @@ pub struct Connection {
     /// unlimited). graphite always analyzes fully, so this is advisory; it is
     /// stored and reported back like sqlite (which clamps a negative value to 0).
     analysis_limit: core::cell::Cell<i64>,
-    /// `PRAGMA busy_timeout` — the lock-wait timeout in ms (0 = no wait). graphite
-    /// has no cross-process lock manager, so this never blocks; it is stored and
-    /// reported back like sqlite (which clamps a negative value to 0).
+    /// `PRAGMA busy_timeout` — the lock-wait timeout in ms (0 = no wait): how long
+    /// a lock held by another connection or process is waited for before giving
+    /// up with `Busy`. Mirrored into every database pager (which waits on the
+    /// write lock and at commit); reported back like sqlite (which clamps a
+    /// negative value to 0).
     busy_timeout: core::cell::Cell<i64>,
     /// `PRAGMA journal_size_limit` — the cap (bytes) sqlite would shrink a
     /// rollback/WAL journal back to (-1 = no limit, the default). graphite's
@@ -582,8 +584,22 @@ struct AttachedDb {
 
 impl Connection {
     fn from_pager(db: WritePager) -> Result<Connection> {
+        // Read the catalog under a SHARED lock (waiting, like the pager's open,
+        // for a writer that holds the file) so a concurrent commit in another
+        // process is never read half-written.
+        // (Queued like a busy-handler wait for the duration of the read.)
+        db.set_busy_timeout(crate::pager::OPEN_BUSY_TIMEOUT_MS);
+        let took = crate::util::busy::retry(crate::pager::OPEN_BUSY_TIMEOUT_MS, || {
+            db.begin_autocommit_read()
+        });
+        db.set_busy_timeout(0);
+        let took = took?;
+        let schema = Schema::read(&db);
+        if took {
+            db.end_autocommit_read();
+        }
+        let schema = schema?;
         let backend = Backend::Write(Box::new(db));
-        let schema = Schema::read(backend.source())?;
         Ok(Connection {
             backend,
             schema,
@@ -973,38 +989,23 @@ impl Connection {
     /// partially-applied work — so this is always safe. `no_std` cannot sleep, so it
     /// runs `op` once (busy_timeout stays advisory there), matching the `std == CI`
     /// build where it blocks.
-    #[cfg(feature = "std")]
-    fn with_busy_retry<T>(&self, mut op: impl FnMut() -> Result<T>) -> Result<T> {
-        let timeout_ms = self.busy_timeout.get();
-        if timeout_ms <= 0 {
-            return op();
-        }
-        // `sqlite3DefaultBusyCallback`'s delay schedule (milliseconds).
-        const DELAYS: [u64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
-        let start = std::time::Instant::now();
-        let mut n = 0usize;
-        loop {
-            match op() {
-                Err(Error::Busy) => {
-                    let elapsed = start.elapsed().as_millis() as i64;
-                    if elapsed >= timeout_ms {
-                        return Err(Error::Busy);
-                    }
-                    let want = DELAYS[n.min(DELAYS.len() - 1)];
-                    let remaining = (timeout_ms - elapsed) as u64;
-                    std::thread::sleep(core::time::Duration::from_millis(
-                        want.min(remaining).max(1),
-                    ));
-                    n += 1;
-                }
-                other => return other,
-            }
-        }
+    fn with_busy_retry<T>(&self, op: impl FnMut() -> Result<T>) -> Result<T> {
+        crate::util::busy::retry(self.busy_timeout.get(), op)
     }
 
-    #[cfg(not(feature = "std"))]
-    fn with_busy_retry<T>(&self, mut op: impl FnMut() -> Result<T>) -> Result<T> {
-        op()
+    /// `sqlite3_busy_timeout`: set the lock-wait timeout (ms, `<= 0` = no busy
+    /// handler) of this connection and every database pager it holds, which
+    /// waits with it on the write lock and at commit.
+    pub(super) fn set_busy_timeout_all(&self, ms: i64) {
+        self.busy_timeout.set(ms);
+        let backends = core::iter::once(&self.backend)
+            .chain(self.attached.iter().map(|a| &a.backend))
+            .chain(self.temp_db.iter().map(|t| &t.backend));
+        for b in backends {
+            if let Backend::Write(w) = b {
+                w.set_busy_timeout(ms);
+            }
+        }
     }
 
     /// Statement-boundary coherency hook (ROADMAP C8c-2): revalidate every
@@ -1706,11 +1707,25 @@ impl Connection {
         // then the connection applies the change (no autocommit around it).
         self.vm_route_txn(&stmt)?;
         match &stmt {
-            Statement::Begin(_) => {
+            Statement::Begin(ty) => {
                 if self.in_tx {
                     return Err(Error::Error(
                         "cannot start a transaction within a transaction".into(),
                     ));
+                }
+                // `BEGIN IMMEDIATE` / `EXCLUSIVE`: main's `OP_Transaction`
+                // (`sqlite3BtreeBeginTrans`) takes the write lock now, through
+                // the busy handler, so no statement of the transaction can
+                // later fail BUSY on it. On BUSY no transaction starts.
+                if *ty != crate::sql::ast::TransactionType::Deferred
+                    && self.open_savepoints == 0
+                    && let Backend::Write(w) = &mut self.backend
+                {
+                    if *ty == crate::sql::ast::TransactionType::Exclusive {
+                        w.begin_write_exclusive()?;
+                    } else {
+                        w.begin_write()?;
+                    }
                 }
                 self.in_tx = true;
                 return Ok(0);
@@ -2514,6 +2529,7 @@ impl Connection {
         let main_enc = self.backend.source().header().text_encoding;
         if let Backend::Write(w) = &mut backend {
             w.reshape_if_pristine(None, Some(main_enc))?;
+            w.set_busy_timeout(self.busy_timeout.get());
         }
         if backend.source().header().text_encoding != main_enc {
             return Err(Error::Error(

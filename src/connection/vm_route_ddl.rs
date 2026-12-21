@@ -1138,7 +1138,7 @@ impl Connection {
                 x.flags = (x.flags | (set & !OWN_FLAGS)) & !(clear & !OWN_FLAGS);
             }
             PragmaEffect::ResetDeferredCons => {}
-            PragmaEffect::BusyTimeout(v) => self.busy_timeout.set(*v),
+            PragmaEffect::BusyTimeout(v) => self.set_busy_timeout_all(*v),
             PragmaEffect::SoftHeapLimit(v) => self.soft_heap_limit.set(*v),
             PragmaEffect::HardHeapLimit(n) => {
                 x.hard_heap_limit = *n;

@@ -52,6 +52,11 @@ const JOURNAL_HDR_FIELDS: usize = 28;
 /// cannot damage the page records that follow.
 const JOURNAL_SECTOR: u64 = 512;
 
+/// How long opening a database waits for the `SHARED` lock it reads the
+/// header (and the connection its schema) under, while another connection or
+/// process is writing — see [`WritePager::open_wal`].
+pub(crate) const OPEN_BUSY_TIMEOUT_MS: i64 = 5_000;
+
 /// Compute the 4-byte page checksum exactly as SQLite does: seed with the
 /// per-transaction `nonce`, then add the unsigned byte value at offsets
 /// `len-200, len-400, …` down to the first non-negative index. The sum wraps in
@@ -203,6 +208,11 @@ pub struct WritePager {
     /// [`end_autocommit_read`](Self::end_autocommit_read). A `Cell` for the same
     /// `&self` read-path reason as [`held`](Self::held).
     transient_read: Cell<bool>,
+    /// The busy timeout in milliseconds (`sqlite3_busy_timeout`; 0 = no busy
+    /// handler). The pager invokes the busy handler where SQLite's does: taking
+    /// the write lock when no transaction is open (`sqlite3BtreeBeginTrans`)
+    /// and upgrading to `EXCLUSIVE` at commit (`pager_wait_on_lock`).
+    busy_timeout: Cell<i64>,
     /// Open savepoints (innermost last); each snapshots the staged state so
     /// `ROLLBACK TO` can restore it.
     savepoints: Vec<Savepoint>,
@@ -366,9 +376,12 @@ impl WritePager {
         mut journal: Option<Box<dyn File>>,
         mut wal_file: Option<Box<dyn File>>,
     ) -> Result<WritePager> {
-        if let Some(j) = journal.as_mut() {
-            Self::recover_hot_journal(file.as_mut(), j.as_mut())?;
-        }
+        use crate::vfs::LockLevel;
+        // Like the start of a read transaction (`pagerSharedLock`): hold SHARED
+        // while checking for a hot journal and reading the header (and WAL), so
+        // a concurrent writer's commit can never be read half-done. A writer
+        // holding the file is waited for (see `open_shared_lock`).
+        Self::open_shared_lock(file.as_mut(), &mut journal)?;
         let file_size = file.size()?;
         if file_size < HEADER_LEN as u64 {
             return Err(Error::Corrupt("file too small to be a database".into()));
@@ -408,6 +421,13 @@ impl WritePager {
         {
             header = DatabaseHeader::parse(&p1)?;
         }
+        // `attach_wal` just reconciled the index with the disk, under the lock.
+        if let Some(w) = &wal {
+            let epoch = file.foreign_epoch();
+            w.index.with(|ix| ix.set_disk_epoch(epoch));
+        }
+        // (An error above drops `file`, which releases its lock.)
+        let _ = file.unlock(LockLevel::Unlocked);
         let page_count = wal.as_ref().map(|w| w.db_size.get()).unwrap_or(pages);
         Ok(WritePager {
             file,
@@ -423,6 +443,7 @@ impl WritePager {
             held: Cell::new(crate::vfs::LockLevel::Unlocked),
             read_txn: Cell::new(false),
             transient_read: Cell::new(false),
+            busy_timeout: Cell::new(0),
             savepoints: Vec::new(),
             secure_delete: false,
             read_cache: RefCell::new(PageCache::new(pcache::DEFAULT_CACHE_SIZE, page_size)),
@@ -519,6 +540,7 @@ impl WritePager {
             held: Cell::new(crate::vfs::LockLevel::Unlocked),
             read_txn: Cell::new(false),
             transient_read: Cell::new(false),
+            busy_timeout: Cell::new(0),
             savepoints: Vec::new(),
             secure_delete: false,
             read_cache: RefCell::new(PageCache::new(
@@ -932,8 +954,7 @@ impl WritePager {
     pub fn begin_read_txn(&self) -> Result<()> {
         use crate::vfs::LockLevel;
         if self.held.get() < LockLevel::Shared {
-            self.file.lock(LockLevel::Shared)?;
-            self.held.set(LockLevel::Shared);
+            self.lock_shared_checked()?;
         }
         // In WAL mode, pin a stable snapshot for the whole read transaction and
         // register it with the shared index so a concurrent checkpoint cannot drop
@@ -1028,10 +1049,176 @@ impl WritePager {
         {
             return Ok(false);
         }
-        self.file.lock(LockLevel::Shared)?;
-        self.held.set(LockLevel::Shared);
+        self.lock_shared_checked()?;
         self.transient_read.set(true);
         Ok(true)
+    }
+
+    /// Take `SHARED` from no lock on the `&self` read path, then make sure no
+    /// hot journal is waiting to be rolled back (`pagerSharedLock` →
+    /// `hasHotJournal`). A hot journal means a writer died mid-commit and the
+    /// database file may hold half its changes: it must not be read. Rolling it
+    /// back needs the mutable write path (the next write transaction or open
+    /// does it), so a reader drops its lock and reports [`Error::Busy`] — its
+    /// busy handler then waits for that recovery instead of reading torn pages.
+    fn lock_shared_checked(&self) -> Result<()> {
+        use crate::vfs::LockLevel;
+        if self.busy_timeout.get() > 0 {
+            self.file.lock_wait(LockLevel::Shared)?;
+        } else {
+            self.file.lock(LockLevel::Shared)?;
+        }
+        self.held.set(LockLevel::Shared);
+        let hot = match self.journal.as_deref() {
+            Some(j) => j
+                .refresh_path()
+                .and_then(|()| Self::journal_is_hot(self.file.as_ref(), j)),
+            None => Ok(false),
+        };
+        if !matches!(hot, Ok(false)) {
+            let _ = self.file.unlock(LockLevel::Unlocked);
+            self.held.set(LockLevel::Unlocked);
+            hot?;
+            return Err(Error::Busy);
+        }
+        if let Err(e) = self.catch_up_wal() {
+            let _ = self.file.unlock(LockLevel::Unlocked);
+            self.held.set(LockLevel::Unlocked);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Cross-process WAL coherence: bring the process-shared wal-index up to
+    /// date with the on-disk `-wal` when another process may have changed it
+    /// (the main file's [`foreign_epoch`](File::foreign_epoch) moved since the
+    /// index was last reconciled). Called right after taking a lock from none,
+    /// before anything is read — the stand-in for SQLite re-reading the `-shm`
+    /// header at each transaction start (`walIndexReadHdr`).
+    ///
+    /// With at least `SHARED` held no other process is mid-write (whole-file
+    /// locks), so the disk is stable while it is read. New committed frames
+    /// past the index's end are appended (only the tail is read, so a log that
+    /// grows by a few frames per transaction costs a few frames to follow); a
+    /// log another process restarted (new salts) is re-read whole; a log it
+    /// checkpointed away empties the index, and reads fall through to the
+    /// main file.
+    fn catch_up_wal(&self) -> Result<()> {
+        let (Some(w), Some(f)) = (&self.wal, self.wal_file.as_deref()) else {
+            return Ok(());
+        };
+        let Some(epoch) = self.file.foreign_epoch() else {
+            return Ok(());
+        };
+        let ps = self.page_size;
+        w.index.with(|ix| -> Result<()> {
+            if ix.disk_epoch() == Some(epoch) {
+                return Ok(());
+            }
+            let size = f.size()?;
+            match read_wal_header(f, size, ps)? {
+                None => {
+                    if !ix.is_empty() {
+                        let salt = ix.salt();
+                        ix.reset(salt);
+                    }
+                }
+                Some(h) => {
+                    let cont = ix.writer_state().filter(|&(off, _, salt, p)| {
+                        salt == h.salt && p as usize == ps && off <= size
+                    });
+                    match cont {
+                        Some((off, ck, _, _)) => {
+                            for (pg, commit, data, next, ck) in
+                                scan_wal_frames(f, size, off, ck, &h, ps)?
+                            {
+                                ix.append(pg, commit, h.salt, data, next, ck, ps as u32);
+                            }
+                        }
+                        None => {
+                            let frames =
+                                scan_wal_frames(f, size, WAL_HDR_LEN as u64, h.cksum, &h, ps)?;
+                            if !ix.is_empty() {
+                                ix.reset(h.salt);
+                            }
+                            if let Some(&(_, _, _, off, ck)) = frames.last() {
+                                let log = frames
+                                    .into_iter()
+                                    .map(|(p, c, d, _, _)| (p, c, d))
+                                    .collect();
+                                ix.seed(log, h.salt, off, ck, ps as u32, h.ckpt_seq, h.big_end);
+                            }
+                        }
+                    }
+                }
+            }
+            ix.set_disk_epoch(Some(epoch));
+            Ok(())
+        })
+    }
+
+    /// Whether `journal` is a hot rollback journal that
+    /// [`recover`](Self::recover) would play back: non-empty, a valid header
+    /// with at least one record, a non-empty database, and no live
+    /// write-intent holder (whose transaction the journal would belong to).
+    /// Called with at least `SHARED` held, so under the whole-file lock model
+    /// no foreign process is mid-write.
+    fn journal_is_hot(file: &dyn File, journal: &dyn File) -> Result<bool> {
+        Ok(Self::journal_would_play(file, journal)? && !file.check_reserved_lock()?)
+    }
+
+    /// [`journal_is_hot`](Self::journal_is_hot) without the live-writer check:
+    /// whether [`recover`](Self::recover) would play `journal` back onto a
+    /// non-empty `file`.
+    fn journal_would_play(file: &dyn File, journal: &dyn File) -> Result<bool> {
+        let jsize = journal.size()?;
+        if jsize < JOURNAL_SECTOR {
+            return Ok(false);
+        }
+        let mut hdr = [0u8; JOURNAL_HDR_FIELDS];
+        journal.read_exact_at(&mut hdr, 0)?;
+        if hdr[0..8] != JOURNAL_MAGIC || be32(&hdr, 8) == 0 {
+            return Ok(false);
+        }
+        let sector = be32(&hdr, 20);
+        let page_size = be32(&hdr, 24);
+        if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() || sector == 0 {
+            return Ok(false);
+        }
+        Ok(file.size()? > 0)
+    }
+
+    /// The write path's half of `hasHotJournal`: holding `SHARED` (or, when
+    /// `own_reserved`, this transaction's own `RESERVED`), roll a hot journal
+    /// left by a crashed writer back before this transaction reads anything
+    /// (escalating to `EXCLUSIVE` for the playback, then back down).
+    fn recover_if_hot(&mut self, own_reserved: bool) -> Result<()> {
+        use crate::vfs::LockLevel;
+        let Some(j) = self.journal.as_mut() else {
+            return Ok(());
+        };
+        j.refresh_path()?;
+        if j.size()? == 0 {
+            return Ok(());
+        }
+        if own_reserved {
+            // The RESERVED lock is ours, so the journal cannot belong to a live
+            // transaction: hot if it would play back.
+            if !Self::journal_would_play(self.file.as_ref(), j.as_ref())? {
+                return Ok(());
+            }
+            self.file.lock(LockLevel::Exclusive)?;
+            Self::recover(self.file.as_mut(), j.as_mut())?;
+            self.file.unlock(LockLevel::Reserved)?;
+        } else {
+            Self::recover_hot_journal_locked(self.file.as_mut(), j.as_mut())?;
+            // Drop any escalation the playback took, back to this txn's SHARED.
+            self.file.unlock(LockLevel::Shared)?;
+        }
+        // Pages cached before the playback may hold the dead writer's changes.
+        self.clear_read_cache();
+        self.read_cache_token.set(None);
+        Ok(())
     }
 
     /// Release the transient autocommit read lock taken by
@@ -1076,44 +1263,96 @@ impl WritePager {
         self.acquire_write_intent()
     }
 
+    /// `BEGIN EXCLUSIVE`: like [`begin_write`](Self::begin_write), then — in
+    /// rollback-journal mode — straight on to `EXCLUSIVE` (waiting for readers
+    /// through the busy handler), as `sqlite3PagerBegin(exFlag)` does. In WAL
+    /// mode the write lock alone is taken (readers never block a WAL writer).
+    pub fn begin_write_exclusive(&mut self) -> Result<()> {
+        if self.wal.is_some() {
+            self.acquire_write_intent()
+        } else {
+            self.acquire_exclusive()
+        }
+    }
+
     fn acquire_write_intent(&mut self) -> Result<()> {
         use crate::vfs::LockLevel;
         let entry = self.held.get();
-        if self.held.get() < LockLevel::Shared {
-            self.file.lock(LockLevel::Shared)?;
-            self.held.set(LockLevel::Shared);
+        if entry >= LockLevel::Reserved {
+            return Ok(());
         }
-        if self.held.get() < LockLevel::Reserved {
-            if let Err(e) = self.file.lock(LockLevel::Reserved) {
-                // A rejected first write must not keep the SHARED lock it just
-                // took, or it would block the current writer from committing.
-                if entry == LockLevel::Unlocked {
-                    self.release_locks();
-                }
-                return Err(e);
-            }
+        if entry == LockLevel::Unlocked {
+            // No transaction open: `sqlite3BtreeBeginTrans` runs the busy
+            // handler while the write lock is unavailable.
+            let timeout = self.busy_timeout.get();
+            crate::util::busy::retry(timeout, || self.write_intent_from_unlocked())?;
+        } else {
+            // Upgrading a read transaction's SHARED: never wait. The holder of the
+            // conflicting lock may itself be waiting for this SHARED to go away
+            // (the classic upgrade deadlock), so — like SQLite, which skips the
+            // busy handler once a read transaction is open — report BUSY at once.
+            self.file.lock(LockLevel::Reserved)?;
             self.held.set(LockLevel::Reserved);
-            // Entering a write transaction: a foreign connection over the same
-            // VFS may have committed since we last held a lock, so anything in
-            // the clean read cache could be stale. Drop it; pages are re-read
-            // from disk and re-cached fresh under the write lock. Also drop the
-            // read-only coherency token so the read-only cache regime does not
-            // shadow the write-lock regime while the lock is held.
-            self.clear_read_cache();
-            self.read_cache_token.set(None);
-            // …and, like SQLite's `pagerSharedLock` file-version check, the
-            // header snapshot (freelist head/count, page count, …) this pager
-            // parsed at open may predate that foreign commit. Writing with a
-            // stale freelist head clobbers what is now a live b-tree page, so
-            // re-derive the committed state before the first staged change.
-            if let Err(e) = self.refresh_foreign_state() {
-                if entry == LockLevel::Unlocked {
-                    self.release_locks();
-                }
-                return Err(e);
+        }
+        // Entering a write transaction: a foreign connection over the same
+        // VFS may have committed since we last held a lock, so anything in
+        // the clean read cache could be stale. Drop it; pages are re-read
+        // from disk and re-cached fresh under the write lock. Also drop the
+        // read-only coherency token so the read-only cache regime does not
+        // shadow the write-lock regime while the lock is held.
+        self.clear_read_cache();
+        self.read_cache_token.set(None);
+        // …and, like SQLite's `pagerSharedLock` file-version check, the
+        // header snapshot (freelist head/count, page count, …) this pager
+        // parsed at open may predate that foreign commit. Writing with a
+        // stale freelist head clobbers what is now a live b-tree page, so
+        // re-derive the committed state before the first staged change.
+        if let Err(e) = self.refresh_foreign_state() {
+            if entry == LockLevel::Unlocked {
+                self.release_locks();
             }
+            return Err(e);
         }
         Ok(())
+    }
+
+    /// One attempt at `UNLOCKED → SHARED → RESERVED` (with the hot-journal
+    /// check in between, as `pagerSharedLock` does). On failure every lock
+    /// taken is released again, so a retry starts from scratch and a refused
+    /// writer never keeps a SHARED lock that would block the current writer.
+    fn write_intent_from_unlocked(&mut self) -> Result<()> {
+        use crate::vfs::LockLevel;
+        let r = (|| {
+            if self.busy_timeout.get() > 0 {
+                // With a busy handler, queue in the OS for the write lock itself
+                // instead of polling for the instant between a foreign writer's
+                // transactions — writers committing back to back would otherwise
+                // starve this one. The hot-journal check then runs under it.
+                self.file.lock_wait(LockLevel::Reserved)?;
+                self.held.set(LockLevel::Reserved);
+                self.recover_if_hot(true)?;
+                self.catch_up_wal()
+            } else {
+                self.file.lock(LockLevel::Shared)?;
+                self.held.set(LockLevel::Shared);
+                self.recover_if_hot(false)?;
+                self.catch_up_wal()?;
+                self.file.lock(LockLevel::Reserved)
+            }
+        })();
+        match r {
+            Ok(()) => {
+                self.held.set(LockLevel::Reserved);
+                Ok(())
+            }
+            Err(e) => {
+                // `held` may still read Unlocked if SHARED itself failed; the
+                // handle-level unlock is idempotent either way.
+                self.held.set(LockLevel::Shared);
+                self.release_locks();
+                Err(e)
+            }
+        }
     }
 
     /// Re-derive this pager's committed-state snapshot (the parsed header —
@@ -1207,10 +1446,26 @@ impl WritePager {
         use crate::vfs::LockLevel;
         self.acquire_write_intent()?;
         if self.held.get() < LockLevel::Exclusive {
-            self.file.lock(LockLevel::Exclusive)?;
+            // PENDING first, so no new reader starts while this writer waits for
+            // the current ones to drain; then EXCLUSIVE through the busy handler
+            // (`pager_wait_on_lock`). On BUSY the transaction stays open at
+            // PENDING, as in SQLite: COMMIT may simply be retried.
+            if self.held.get() < LockLevel::Pending {
+                self.file.lock(LockLevel::Pending)?;
+                self.held.set(LockLevel::Pending);
+            }
+            let timeout = self.busy_timeout.get();
+            let file = &self.file;
+            crate::util::busy::retry(timeout, || file.lock(LockLevel::Exclusive))?;
             self.held.set(LockLevel::Exclusive);
         }
         Ok(())
+    }
+
+    /// Set the busy timeout (milliseconds; `<= 0` disables the busy handler)
+    /// used when this pager waits for a lock — see `PRAGMA busy_timeout`.
+    pub fn set_busy_timeout(&self, ms: i64) {
+        self.busy_timeout.set(ms);
     }
 
     /// Drop all locks at the end of a transaction — the persistent read
@@ -3071,21 +3326,42 @@ impl WritePager {
     ///    `RESERVED` so a concurrent opener cannot mistake mid-rollback for a
     ///    live writer and start reading — then play the journal back.
     ///
-    /// All locks are released before returning (graphite's open holds no
-    /// persistent lock; sqlite would drop back to `SHARED` and keep reading).
-    /// An empty journal skips the locking entirely — the common fast path.
-    fn recover_hot_journal(file: &mut dyn File, journal: &mut dyn File) -> Result<()> {
+    /// Returns holding `SHARED`; the caller reads the header under it and then
+    /// releases it (graphite's open holds no persistent lock).
+    ///
+    /// SQLite's open never touches the file (the first statement does, under
+    /// its busy handler), so it never reports `SQLITE_BUSY`. graphite reads the
+    /// header and schema eagerly at open, so it instead waits — up to
+    /// [`OPEN_BUSY_TIMEOUT_MS`] — for a writer in another process (or one
+    /// mid-commit in this one) to finish, before giving up with
+    /// [`Error::Busy`].
+    fn open_shared_lock(file: &mut dyn File, journal: &mut Option<Box<dyn File>>) -> Result<()> {
         use crate::vfs::LockLevel;
-        if journal.size()? == 0 {
-            return Ok(()); // no journal bytes: nothing can be hot
-        }
-        file.lock(LockLevel::Shared)?;
-        let result = Self::recover_hot_journal_locked(file, journal);
-        let _ = file.unlock(LockLevel::Unlocked);
-        result
+        crate::util::busy::retry(OPEN_BUSY_TIMEOUT_MS, || {
+            file.lock_wait(LockLevel::Shared)?;
+            let r = match journal.as_deref_mut() {
+                Some(j) => j.refresh_path().and_then(|()| {
+                    // No journal bytes: nothing can be hot (the common fast path).
+                    if j.size()? > 0 {
+                        Self::recover_hot_journal_locked(file, j)
+                    } else {
+                        Ok(())
+                    }
+                }),
+                None => Ok(()),
+            };
+            match r {
+                // Drop any escalation recovery took; keep SHARED for the reads.
+                Ok(()) => file.unlock(LockLevel::Shared),
+                Err(e) => {
+                    let _ = file.unlock(LockLevel::Unlocked);
+                    Err(e)
+                }
+            }
+        })
     }
 
-    /// Steps 2–3 of [`recover_hot_journal`](Self::recover_hot_journal), run under
+    /// Steps 2–3 of [`open_shared_lock`](Self::open_shared_lock), run under
     /// the `SHARED` lock (so the wrapper can release it on every path).
     fn recover_hot_journal_locked(file: &mut dyn File, journal: &mut dyn File) -> Result<()> {
         use crate::vfs::LockLevel;
@@ -3287,6 +3563,82 @@ impl PageSource for WritePager {
     fn max_page_count(&self, mx_page: u32) -> Option<u32> {
         Some(self.set_max_page_count(mx_page))
     }
+}
+
+/// A parsed, checksum-valid `-wal` header.
+struct WalHeader {
+    salt: [u8; 8],
+    ckpt_seq: u32,
+    big_end: bool,
+    /// The header checksum — the seed of the first frame's running checksum.
+    cksum: (u32, u32),
+}
+
+/// Read and validate the `-wal` header (`None` when there is no usable log:
+/// too short, bad magic, another page size, or a bad header checksum).
+fn read_wal_header(wal: &dyn File, size: u64, page_size: usize) -> Result<Option<WalHeader>> {
+    if size < WAL_HDR_LEN as u64 {
+        return Ok(None);
+    }
+    let mut hdr = [0u8; WAL_HDR_LEN];
+    wal.read_exact_at(&mut hdr, 0)?;
+    let magic = be32(&hdr, 0);
+    if magic & 0xFFFF_FFFE != WAL_MAGIC || be32(&hdr, 8) as usize != page_size {
+        return Ok(None);
+    }
+    let big_end = magic & 1 == 1;
+    let (h0, h1) = super::wal::checksum(big_end, 0, 0, &hdr[0..24]);
+    if h0 != be32(&hdr, 24) || h1 != be32(&hdr, 28) {
+        return Ok(None);
+    }
+    let mut salt = [0u8; 8];
+    salt.copy_from_slice(&hdr[16..24]);
+    Ok(Some(WalHeader {
+        salt,
+        ckpt_seq: be32(&hdr, 12),
+        big_end,
+        cksum: (h0, h1),
+    }))
+}
+
+/// The committed frames of the `-wal` from byte `off` on, continuing the
+/// running checksum `seed`: every frame up to the last commit frame whose salt
+/// and checksum chain are valid (a torn or uncommitted tail is left out), each
+/// as `(page, commit_db_size, data, next offset, running checksum)`.
+fn scan_wal_frames(
+    wal: &dyn File,
+    size: u64,
+    mut off: u64,
+    seed: (u32, u32),
+    h: &WalHeader,
+    page_size: usize,
+) -> Result<Vec<AppendedFrame>> {
+    let frame_len = (WAL_FRAME_HDR_LEN + page_size) as u64;
+    let (mut s0, mut s1) = seed;
+    let mut frames: Vec<AppendedFrame> = Vec::new();
+    let mut committed = 0usize;
+    let mut buf = vec![0u8; frame_len as usize];
+    while off + frame_len <= size {
+        wal.read_exact_at(&mut buf, off)?;
+        let (fhdr, page) = buf.split_at(WAL_FRAME_HDR_LEN);
+        if fhdr[8..16] != h.salt {
+            break;
+        }
+        let (c0, c1) = super::wal::checksum(h.big_end, s0, s1, &fhdr[0..8]);
+        let (c0, c1) = super::wal::checksum(h.big_end, c0, c1, page);
+        if c0 != be32(fhdr, 16) || c1 != be32(fhdr, 20) {
+            break;
+        }
+        (s0, s1) = (c0, c1);
+        off += frame_len;
+        let commit = be32(fhdr, 4);
+        frames.push((be32(fhdr, 0), commit, page.to_vec(), off, (s0, s1)));
+        if commit != 0 {
+            committed = frames.len();
+        }
+    }
+    frames.truncate(committed);
+    Ok(frames)
 }
 
 #[inline]

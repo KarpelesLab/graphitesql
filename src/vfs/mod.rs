@@ -209,6 +209,23 @@ pub trait File {
         Ok(false)
     }
 
+    /// Make the handle follow its **path**: if another connection deleted the
+    /// file this handle has open (and perhaps created a new one under the same
+    /// name), the next access must see the path's current file — or none — not
+    /// the orphaned one.
+    ///
+    /// SQLite opens the rollback journal afresh for every transaction; graphite
+    /// keeps one journal handle per connection, so the pager calls this at the
+    /// start of each transaction (with the database locked) before looking for
+    /// a hot journal. Without it a handle still holding a journal that another
+    /// process already committed and unlinked would mistake those leftover
+    /// bytes for a hot journal and roll a committed transaction back. The
+    /// default is a no-op (files that cannot be deleted behind the handle's
+    /// back).
+    fn refresh_path(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Acquire (or upgrade to) the given lock level, returning
     /// [`Error::Busy`] if an incompatible lock is held.
     ///
@@ -220,6 +237,35 @@ pub trait File {
     /// host-provided files that do their own coordination.
     fn lock(&self, _level: LockLevel) -> Result<()> {
         Ok(())
+    }
+
+    /// Like [`lock`](File::lock), but the caller has a busy handler and wants
+    /// its place **queued** while another process holds a conflicting lock,
+    /// rather than polling for it: a poller only gets in if it happens to try
+    /// in the instant between two transactions of a writer that commits back
+    /// to back, so it can starve indefinitely.
+    ///
+    /// The pager asks for this only for `SHARED` taken from no lock. Each call
+    /// still returns within a short while — with
+    /// [`Busy`](crate::Error::Busy) if the lock has not come up, keeping the
+    /// place in the queue for the busy handler's next call — so the busy
+    /// timeout is honored. Contention *within* the process reports `Busy` at
+    /// once.
+    ///
+    /// The pager asks for `SHARED`, or — from no lock at all — straight for a
+    /// write lock (`RESERVED`), which passes through `SHARED` (and on failure
+    /// leaves the handle unlocked). The default does exactly that with
+    /// [`lock`](File::lock), without queuing.
+    fn lock_wait(&self, level: LockLevel) -> Result<()> {
+        if level > LockLevel::Shared {
+            self.lock(LockLevel::Shared)?;
+            if let Err(e) = self.lock(level) {
+                let _ = self.unlock(LockLevel::Unlocked);
+                return Err(e);
+            }
+            return Ok(());
+        }
+        self.lock(level)
     }
 
     /// Release down to the given lock level. Never fails for the built-in VFSs.
@@ -240,6 +286,20 @@ pub trait File {
     /// pre-interlock behaviour of always trusting the journal's own header.
     fn check_reserved_lock(&self) -> Result<bool> {
         Ok(false)
+    }
+
+    /// A counter that changes every time this process takes a lock on the file
+    /// while holding none, i.e. whenever **another process** may have modified
+    /// the file since this process last held a lock on it.
+    ///
+    /// The pager uses it to know when its process-shared state (the wal-index)
+    /// must be re-checked against the disk: as long as the value is unchanged,
+    /// some handle in this process has held a lock throughout, so no other
+    /// process can have written. `None` (the default) means no other process can
+    /// modify the file behind this one's back (a process-local file, or a host
+    /// VFS that coordinates on its own).
+    fn foreign_epoch(&self) -> Option<u64> {
+        None
     }
 
     /// The shared **wal-index** for this file's path, if the VFS provides one
