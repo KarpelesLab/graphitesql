@@ -182,6 +182,24 @@ int main(void) {
     sqlite3_set_authorizer(db, 0, 0);
   }
 
+  /* A SELECT whose virtual table writes: FTS3's optimize() merges the
+  ** segments, and a later read of the shadow table sees the merge. */
+  rc = sqlite3_exec(db,
+    "CREATE VIRTUAL TABLE f USING fts3(c);"
+    "INSERT INTO f VALUES('a b'); INSERT INTO f VALUES('c d');", 0, 0, 0);
+  CHECK("fts3 table", rc == SQLITE_OK);
+  rc = sqlite3_prepare_v2(db, "SELECT optimize(f) FROM f LIMIT 1", -1, &st, 0);
+  CHECK("prepare optimize", rc == SQLITE_OK);
+  rc = sqlite3_step(st);
+  CHECK("optimize row", rc == SQLITE_ROW
+        && strcmp((const char *)sqlite3_column_text(st, 0), "Index optimized") == 0);
+  CHECK("optimize done", sqlite3_step(st) == SQLITE_DONE);
+  sqlite3_finalize(st);
+  rc = sqlite3_prepare_v2(db, "SELECT count(*) FROM f_segdir", -1, &st, 0);
+  CHECK("one segment", rc == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW
+        && sqlite3_column_int(st, 0) == 1);
+  sqlite3_finalize(st);
+
   sqlite3_close(db);
   printf("%s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
   return failures != 0;

@@ -68,6 +68,10 @@ pub struct ConnMisc {
     /// A C API statement is running: the `query` / `execute` calls it makes
     /// are not other statements.
     pub external: Cell<u32>,
+    /// `Connection::execute_returning` is running a SELECT on the write
+    /// path (one whose virtual table writes, see
+    /// [`VTAB_SELECT_WRITES`](crate::vm::codegen::vtab::VTAB_SELECT_WRITES)).
+    pub select_writes: Cell<bool>,
 }
 
 impl ConnMisc {

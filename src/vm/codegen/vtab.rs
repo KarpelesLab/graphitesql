@@ -169,6 +169,12 @@ pub const SQLITE_VTABRISK_NORMAL: u8 = 1;
 /// `SQLITE_VTABRISK_High` (`SQLITE_VTAB_DIRECTONLY`).
 pub const SQLITE_VTABRISK_HIGH: u8 = 2;
 
+/// The `Error::Unsupported` message of a virtual table that writes from a
+/// SELECT run on the read path ([`VtabCtx::writer`]): `Connection::query`
+/// reports it, and the statement is run again through
+/// `Connection::execute_returning`, on the write path.
+pub const VTAB_SELECT_WRITES: &str = "use execute() for a SELECT whose virtual table writes";
+
 /// What a module method sees of the connection (`sqlite3 *db` as the
 /// `sqlite3_vtab` methods reach it): the databases, their names, and the
 /// `db->vtabOnConflict` of the `OP_VUpdate` being run
@@ -214,14 +220,28 @@ impl VtabCtx<'_, '_> {
             PagerRef::Write(w) => &**w,
         })
     }
-    /// `db->aDb[i_db].pBt` for writing.
+    /// `db->aDb[i_db].pBt` for writing. In a SELECT run on the read path
+    /// of a writable connection, [`VTAB_SELECT_WRITES`]: the statement is
+    /// to run on the write path (a module's nested statements write in C).
     pub fn writer(&mut self, i_db: i32) -> Result<&mut crate::pager::WritePager> {
         use crate::vm::vdbe::exec::PagerRef;
+        let escalate = self.env.func_host.is_some_and(|h| h.vm_select_can_write());
         match self.env.db_mut(i_db) {
             PagerRef::Write(w) => Ok(&mut **w),
+            PagerRef::Read(_) if escalate => Err(Error::Unsupported(VTAB_SELECT_WRITES)),
             PagerRef::Read(_) => Err(Error::Error(String::from(
                 "attempt to write a readonly database",
             ))),
+        }
+    }
+    /// Fail with [`VTAB_SELECT_WRITES`] when database `i_db` is read here
+    /// by a SELECT that could run on the write path instead: a module about
+    /// to write checks before it changes any state of its own (on a
+    /// database that cannot be written, the write itself fails).
+    pub fn require_writer(&mut self, i_db: i32) -> Result<()> {
+        match self.writer(i_db) {
+            Err(e @ Error::Unsupported(_)) => Err(e),
+            _ => Ok(()),
         }
     }
     /// The number of databases (`db->nDb`).
@@ -267,7 +287,12 @@ impl core::fmt::Debug for VtabFunction {
 /// ([`crate::vm::schema::FuncDef::vtab_func`]): compared by identity, as C
 /// compares `xSFunc` pointers.
 #[derive(Clone)]
-pub struct VtabFuncRef(pub VtabFuncImpl);
+pub struct VtabFuncRef(
+    pub VtabFuncImpl,
+    /// The table whose module overloads the function: the rows its nested
+    /// statements change (FTS3's `optimize()`) count as changes.
+    pub Option<Rc<VTable>>,
+);
 
 impl core::fmt::Debug for VtabFuncRef {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -308,7 +333,7 @@ pub fn sqlite3_vtab_overload_function(
     };
     let mut new = (*def).clone();
     new.func_flags |= super::func::SQLITE_FUNC_EPHEM;
-    new.vtab_func = Some(VtabFuncRef(f.x_func));
+    new.vtab_func = Some(VtabFuncRef(f.x_func, Some(Rc::clone(vt))));
     Rc::new(new)
 }
 

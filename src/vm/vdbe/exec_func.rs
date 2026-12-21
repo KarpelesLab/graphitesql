@@ -200,7 +200,13 @@ impl VdbeExec<'_> {
                 nochange: false,
                 db_flags: self.p.vtab_db_flags,
             };
-            (f.0)(&mut ctx, &args, &mut out)?;
+            let r = (f.0)(&mut ctx, &args, &mut out);
+            // The rows the module's nested statements changed (FTS3's
+            // `optimize()` merging segments) count in total_changes().
+            if let Some(vt) = &f.1 {
+                self.prog.n_sub_change += vt.module.take_shadow_changes();
+            }
+            r?;
             self.a_mem[op.p3 as usize] = out;
             return Ok(());
         }

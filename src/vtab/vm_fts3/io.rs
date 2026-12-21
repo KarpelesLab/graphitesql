@@ -282,6 +282,11 @@ pub(crate) fn run_prog(
     vars: &[Value],
     limit: Option<usize>,
 ) -> Result<Ran> {
+    // A statement that writes, on a database read here: the write fails
+    // (a read-only database), or the SELECT moves to the write path.
+    if !prog.read_only && matches!(ctx.env.db(i_db), PagerRef::Read(_)) {
+        ctx.writer(i_db)?;
+    }
     let env = &mut *ctx.env;
     let last = env.last_insert_rowid;
     let host = env.func_host;

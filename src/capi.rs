@@ -1152,6 +1152,12 @@ fn carray_leave(stmt: &sqlite3_stmt, saved: Vec<(i64, alloc::rc::Rc<crate::CArra
     *m.carrays.borrow_mut() = saved;
 }
 
+/// The error of a SELECT whose virtual table writes, to be run again on the
+/// write path ([`VTAB_SELECT_WRITES`](crate::vm::codegen::vtab::VTAB_SELECT_WRITES)).
+fn is_select_writes(e: &crate::Error) -> bool {
+    matches!(e, crate::Error::Unsupported(m) if *m == crate::vm::codegen::vtab::VTAB_SELECT_WRITES)
+}
+
 fn ensure_executed_inner(stmt: &mut sqlite3_stmt) -> c_int {
     stmt.executed = true;
     let db = unsafe { &mut *stmt.db };
@@ -1170,15 +1176,23 @@ fn ensure_executed_inner(stmt: &mut sqlite3_stmt) -> c_int {
                     stmt.vm = Some(VmRun::new(stream));
                     return SQLITE_OK;
                 }
-                Some(Err(e)) => return db.set_error_e(&e),
-                None => {}
+                Some(Err(e)) if !is_select_writes(&e) => return db.set_error_e(&e),
+                Some(Err(_)) | None => {}
             }
         }
         // Pure read: SELECT/WITH/VALUES/PRAGMA/EXPLAIN.
-        let r = match &stmt.raw {
+        let mut r = match &stmt.raw {
             Some(raw) => db.conn.query_params_bytes(raw, &stmt.params),
             None => db.conn.query_params(&stmt.sql, &stmt.params),
         };
+        // A SELECT whose virtual table writes (FTS3 `optimize()`): run it
+        // on the write path.
+        if r.as_ref().is_err_and(is_select_writes) {
+            r = match &stmt.raw {
+                Some(raw) => db.conn.execute_returning_bytes(raw, &stmt.params),
+                None => db.conn.execute_returning(&stmt.sql, &stmt.params),
+            };
+        }
         match r {
             Ok(qr) => {
                 stmt.result = Some(qr);
@@ -1245,40 +1259,63 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
                 .collect();
             core::mem::replace(&mut *m.carrays.borrow_mut(), mine)
         };
+        let first = stmt.vm_row.is_none();
         let r = db.conn.vm_stream_step(&mut run.stream, &mut run.exec);
         {
             let m = &db.conn.misc;
             m.external.set(m.external.get() - 1);
             *m.carrays.borrow_mut() = saved;
         }
-        return match r {
-            Ok(crate::vm::vdbe::exec::StepResult::Row) => {
-                let row = stmt.vm_row.get_or_insert_with(Vec::new);
-                row.clear();
-                row.extend(
-                    run.exec
-                        .result_row()
-                        .iter()
-                        .map(crate::connection::mem_to_value),
-                );
-                stmt.cur = Some(0);
-                SQLITE_ROW
+        // A SELECT whose virtual table writes (FTS3 `optimize()`), before
+        // its first row: run it again on the write path, rows materialized.
+        if first && r.as_ref().is_err_and(is_select_writes) {
+            stmt.vm_end();
+            let saved = carray_enter(stmt);
+            let r = match &stmt.raw {
+                Some(raw) => db.conn.execute_returning_bytes(raw, &stmt.params),
+                None => db.conn.execute_returning(&stmt.sql, &stmt.params),
+            };
+            carray_leave(stmt, saved);
+            match r {
+                Ok(qr) => {
+                    stmt.result = Some(qr);
+                    stmt.next = 0;
+                }
+                Err(e) => {
+                    stmt.cur = None;
+                    return db.set_error_e(&e);
+                }
             }
-            Ok(crate::vm::vdbe::exec::StepResult::Done) => {
-                db.conn.misc.stmt_set_busy(stmt.live_id, false);
-                stmt.vm_end();
-                stmt.cur = None;
-                // The next `step` re-runs the statement (SQLite's automatic
-                // reset of a finished statement).
-                stmt.executed = false;
-                SQLITE_DONE
-            }
-            Err(e) => {
-                stmt.vm_end();
-                stmt.cur = None;
-                db.set_error_e(&e)
-            }
-        };
+        } else {
+            return match r {
+                Ok(crate::vm::vdbe::exec::StepResult::Row) => {
+                    let row = stmt.vm_row.get_or_insert_with(Vec::new);
+                    row.clear();
+                    row.extend(
+                        run.exec
+                            .result_row()
+                            .iter()
+                            .map(crate::connection::mem_to_value),
+                    );
+                    stmt.cur = Some(0);
+                    SQLITE_ROW
+                }
+                Ok(crate::vm::vdbe::exec::StepResult::Done) => {
+                    db.conn.misc.stmt_set_busy(stmt.live_id, false);
+                    stmt.vm_end();
+                    stmt.cur = None;
+                    // The next `step` re-runs the statement (SQLite's automatic
+                    // reset of a finished statement).
+                    stmt.executed = false;
+                    SQLITE_DONE
+                }
+                Err(e) => {
+                    stmt.vm_end();
+                    stmt.cur = None;
+                    db.set_error_e(&e)
+                }
+            };
+        }
     }
     match &stmt.result {
         // Row-producer: walk the materialized rows.

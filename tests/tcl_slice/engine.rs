@@ -532,6 +532,10 @@ impl Gsql {
         if producer {
             return match query(conn) {
                 Ok(r) => Ok(rows(r)),
+                // A SELECT whose virtual table writes: on the write path.
+                Err(E::Unsupported(m)) if m.contains("SELECT whose virtual table writes") => {
+                    conn.execute_returning(sql, &p).map(rows)
+                }
                 Err(E::Unsupported(m)) if m.contains("use execute()") => {
                     execute(conn).map(|_| Rows::default())
                 }

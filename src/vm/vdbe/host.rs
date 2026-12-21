@@ -115,4 +115,20 @@ pub trait FuncHost {
     fn vm_savepoint_depth(&self) -> i32 {
         0
     }
+    /// Whether the read-only statement running could be run again on the
+    /// write path, for a virtual table that writes from a SELECT (FTS3's
+    /// `optimize()`, `fts5vocab` flushing its table's pending terms):
+    /// [`VtabCtx::writer`](crate::vm::codegen::vtab::VtabCtx::writer) then
+    /// reports [`VTAB_SELECT_WRITES`](crate::vm::codegen::vtab::VTAB_SELECT_WRITES)
+    /// instead of a read-only database.
+    fn vm_select_can_write(&self) -> bool {
+        false
+    }
+    /// `db->nVdbeWrite > 0`: a statement that writes (INSERT, UPDATE,
+    /// DELETE; not a SELECT run on the write path) is running, so a
+    /// module's nested `SAVEPOINT` fails `SQLITE_BUSY` (FTS3's
+    /// `optimize()`).
+    fn vm_write_stmt_active(&self) -> bool {
+        false
+    }
 }

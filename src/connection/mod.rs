@@ -2287,6 +2287,15 @@ impl Connection {
             self.stmt_rollback_tx.set(false);
             return self.run_dml_atomic(stmt, sql, params);
         }
+        // A SELECT whose virtual table writes (`execute_returning`): the
+        // write lock, then the DML path, its rows collected.
+        if matches!(stmt, Statement::Select(_)) && self.misc.select_writes.get() {
+            self.backend.writer()?.begin_write()?;
+            self.check_schema_cookie_mut()?;
+            self.stmt_keep_partial.set(false);
+            self.stmt_rollback_tx.set(false);
+            return self.run_dml_atomic(stmt, sql, params);
+        }
         // A user-created object may not borrow the reserved `sqlite_` prefix.
         match &stmt {
             Statement::CreateTable(ct) => reject_reserved_name(&ct.name)?,
@@ -2495,6 +2504,22 @@ impl Connection {
             });
         }
         self.check_defensive(&stmt)?;
+        if matches!(stmt, Statement::Select(_)) {
+            // A SELECT whose virtual table writes (`query` reported
+            // VTAB_SELECT_WRITES): run on the write path, like DML.
+            self.returning_rows.borrow_mut().clear();
+            self.returning_cols.borrow_mut().clear();
+            // A SELECT leaves `changes()` alone.
+            let changes = self.changes.get();
+            let prev = self.misc.select_writes.replace(true);
+            let r = self.without_authorizer(|c| c.execute_params(sql, params));
+            self.misc.select_writes.set(prev);
+            self.changes.set(changes);
+            r?;
+            let rows = core::mem::take(&mut *self.returning_rows.borrow_mut());
+            let columns = core::mem::take(&mut *self.returning_cols.borrow_mut());
+            return Ok(QueryResult { columns, rows });
+        }
         let returning: &[ResultColumn] = match &stmt {
             Statement::Insert(i) => &i.returning,
             Statement::Update(u) => &u.returning,
@@ -4762,6 +4787,9 @@ impl crate::vm::vdbe::host::FuncHost for Connection {
     }
     fn vm_savepoint_depth(&self) -> i32 {
         self.open_savepoints as i32
+    }
+    fn vm_select_can_write(&self) -> bool {
+        matches!(self.backend, Backend::Write(_)) && !self.query_only
     }
     fn vtab_pragma_rows(
         &self,

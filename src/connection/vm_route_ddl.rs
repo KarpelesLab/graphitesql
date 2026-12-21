@@ -1269,8 +1269,12 @@ impl Connection {
             if r.is_ok() {
                 let _ = self.backend.writer()?.release_savepoint(SP);
                 self.release_attached(SP)?;
-                // PRAGMA schema_version = N: the catalogs are re-read.
-                self.schema = Schema::read(self.backend.source())?;
+                // PRAGMA schema_version = N: the catalogs are re-read
+                // (the virtual tables keep their instances, and with them
+                // the pending state of an FTS table, as SQLite's do).
+                let fresh = Schema::read(self.backend.source())?;
+                vm::schema::VmSchema::carry_vtabs(&self.schema, &fresh);
+                self.schema = fresh;
                 self.vm_reload_aux_schemas()?;
                 return Ok(0);
             }

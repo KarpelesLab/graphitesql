@@ -888,7 +888,8 @@ impl Connection {
         if !matches!(
             stmt,
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
-        ) {
+        ) && !(matches!(stmt, Statement::Select(_)) && self.misc.select_writes.get())
+        {
             return Err(crate::error::Error::Unsupported("vm: not a DML statement"));
         }
         if !matches!(self.backend, Backend::Write(_)) {
@@ -1640,6 +1641,9 @@ impl crate::vm::vdbe::host::FuncHost for DmlFuncHost<'_> {
     }
     fn vm_savepoint_depth(&self) -> i32 {
         self.savepoint_depth
+    }
+    fn vm_write_stmt_active(&self) -> bool {
+        self.misc.is_some_and(|m| !m.select_writes.get())
     }
     fn table_lock(&self, table: &str, write: bool) -> Result<()> {
         match self.shared_cache {

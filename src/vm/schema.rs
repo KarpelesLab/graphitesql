@@ -808,6 +808,49 @@ impl VmSchema {
 /// ([`VmSchema::carry_vtabs`]).
 const CARRIED_VTABS: &str = "vm:carried-vtabs";
 
+/// The memo key of a catalog's [`LiveVtabs`].
+const LIVE_VTABS: &str = "vm:live-vtabs";
+
+/// The connected virtual tables of a database as the connection runs them
+/// (the `VTable` of each `Table` in `db->aDb[i].pSchema`), for a module
+/// that addresses another table's live instance (`fts5vocab` finds its
+/// FTS5 table through `sqlite3Fts5TableFromCsrid`): the instances the
+/// latest [`VmSchema`] build of the catalog connected or carried over,
+/// held weakly. Shared by a catalog and the re-reads it is carried to.
+#[derive(Debug, Default, Clone)]
+pub struct LiveVtabs(Rc<core::cell::RefCell<Vec<LiveVtab>>>);
+
+/// One entry of [`LiveVtabs`]: `(i_db, name, table)`.
+type LiveVtab = (i32, String, alloc::rc::Weak<Table>);
+
+impl LiveVtabs {
+    /// The live virtual tables of catalog `schema`.
+    pub fn of(schema: &Schema) -> LiveVtabs {
+        schema
+            .memo(LIVE_VTABS, || Ok(LiveVtabs::default()))
+            .map(|l| (*l).clone())
+            .unwrap_or_default()
+    }
+
+    /// Record `t` as the live instance of its table.
+    fn set(&self, t: &Rc<Table>) {
+        let mut v = self.0.borrow_mut();
+        v.retain(|(d, n, w)| {
+            w.strong_count() > 0 && !(*d == t.i_db && n.eq_ignore_ascii_case(&t.name))
+        });
+        v.push((t.i_db, t.name.clone(), Rc::downgrade(t)));
+    }
+
+    /// The live instance of virtual table `name` of database `i_db`.
+    pub fn find(&self, i_db: i32, name: &str) -> Option<Rc<Table>> {
+        self.0
+            .borrow()
+            .iter()
+            .find(|(d, n, _)| *d == i_db && n.eq_ignore_ascii_case(name))
+            .and_then(|(_, _, w)| w.upgrade())
+    }
+}
+
 /// The connected virtual tables of a catalog a statement of the connection
 /// replaced, by database: `(i_db, name, CREATE VIRTUAL TABLE text, table)`.
 #[derive(Debug, Default)]
@@ -865,6 +908,9 @@ impl VmSchema {
         }
         if !out.is_empty() {
             let _ = new.memo(CARRIED_VTABS, || Ok(CarriedVtabs(out)));
+        }
+        if let Some(l) = old.memo_get::<LiveVtabs>(LIVE_VTABS) {
+            let _ = new.memo(LIVE_VTABS, || Ok((*l).clone()));
         }
     }
 }
@@ -988,6 +1034,10 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
                 }
             }
         }
+    }
+    let live = LiveVtabs::of(schema);
+    for t in &vtabs {
+        live.set(t);
     }
     // Triggers/FK area: the parents keyed by a child dropped here.
     for t in &tables {

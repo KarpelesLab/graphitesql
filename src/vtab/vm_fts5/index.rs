@@ -980,6 +980,12 @@ impl Fts5Index {
         Ctx::new(self, cfg, io).index_merge_cmd(n_merge)
     }
 
+    /// Whether a flush ([`sync`](Self::sync)) has anything to write: the
+    /// pending terms, or contentless deletes.
+    pub fn has_pending(&self) -> bool {
+        self.n_pending_data != 0 || self.n_contentless_delete != 0
+    }
+
     /// `sqlite3Fts5IndexReset`: invalidate the cached structure if another
     /// connection wrote the database (`PRAGMA data_version` changed).
     pub fn reset(&mut self, io: &mut dyn Fts5Io) -> Result<()> {

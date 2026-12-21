@@ -2063,7 +2063,10 @@ impl Shell {
                         // A pragma that writes: its rows come from the run.
                         let result = conn.execute_pragma(sql, &params)?;
                         self.emit_result(conn, sql, &result);
-                    } else if has_returning(sql) {
+                    } else if has_returning(sql) || m.contains("SELECT whose virtual table writes")
+                    {
+                        // RETURNING, or a SELECT whose virtual table writes
+                        // (FTS3 `optimize()`): run on the write path.
                         let result = conn.execute_returning(sql, &params)?;
                         self.emit_result(conn, sql, &result);
                     } else {

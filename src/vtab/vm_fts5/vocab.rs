@@ -35,9 +35,15 @@ const FTS5_VOCAB_COLUSED_MASK: i32 = 0xFF;
 #[derive(Debug)]
 pub(crate) struct VocabTable {
     z_fts5_tbl: String,
-    z_fts5_db: String,
+    /// `zFts5Db` when named (the `temp` form with three arguments); else
+    /// the vocab table's own database, `i_db`.
+    z_fts5_db: Option<String>,
+    i_db: i32,
     e_type: i32,
     b_utf8: bool,
+    /// The connected virtual tables of the vocab table's database (C finds
+    /// the live FTS5 table through the module's `Fts5Global`).
+    live: Option<crate::vm::schema::LiveVtabs>,
 }
 
 /// `fts5VocabInitVtab`.
@@ -77,9 +83,12 @@ fn vocab_connect(a: &VtabArgs<'_>) -> Result<VtabConnect> {
         String::from(schema),
         Box::new(VocabTable {
             z_fts5_tbl: String::from_utf8_lossy(&dequote(z_tab.as_bytes())).into_owned(),
-            z_fts5_db: String::from_utf8_lossy(&dequote(z_db.as_bytes())).into_owned(),
+            z_fts5_db: b_db
+                .then(|| String::from_utf8_lossy(&dequote(z_db.as_bytes())).into_owned()),
+            i_db: a.i_db,
             e_type,
             b_utf8: true,
+            live: a.schema.map(crate::vm::schema::LiveVtabs::of),
         }),
     ))
 }
@@ -155,7 +164,9 @@ impl VtabModule for VocabTable {
         Ok(Box::new(VocabCursor {
             z_fts5_tbl: self.z_fts5_tbl.clone(),
             z_fts5_db: self.z_fts5_db.clone(),
+            i_db: self.i_db,
             e_type: self.e_type,
+            live: self.live.clone(),
             fts5: None,
             n_col: 0,
             e_detail: 0,
@@ -179,8 +190,10 @@ impl VtabModule for VocabTable {
 /// `Fts5VocabCursor`.
 struct VocabCursor {
     z_fts5_tbl: String,
-    z_fts5_db: String,
+    z_fts5_db: Option<String>,
+    i_db: i32,
     e_type: i32,
+    live: Option<crate::vm::schema::LiveVtabs>,
     fts5: Option<Fts5Table>,
     n_col: usize,
     e_detail: i32,
@@ -200,23 +213,48 @@ struct VocabCursor {
 }
 
 impl VocabCursor {
-    /// The fts5 table (the `fts5VocabOpenMethod` lookup), flushed to disk.
+    /// The fts5 table (the `fts5VocabOpenMethod` lookup), flushed to disk:
+    /// the live instance the connection runs (so its pending terms are
+    /// flushed, and a change of its index aborts the scan), else one
+    /// connected for the cursor (a table of another database).
     fn table(&mut self, ctx: &mut VtabCtx<'_, '_>) -> Result<Fts5Table> {
         if let Some(t) = &self.fts5 {
             return Ok(t.clone());
         }
-        let i_db = ctx.find_db_name(&self.z_fts5_db).unwrap_or(-1);
-        let t = if i_db >= 0 {
-            Fts5Table::connect_by_name(ctx, i_db, &self.z_fts5_tbl)?
-        } else {
+        let (i_db, z_db) = match &self.z_fts5_db {
+            Some(z) => (ctx.find_db_name(z).unwrap_or(-1), z.clone()),
+            None => (self.i_db, String::from(ctx.db_name(self.i_db))),
+        };
+        let live = self
+            .live
+            .as_ref()
+            .filter(|_| i_db >= 0)
+            .and_then(|l| l.find(i_db, &self.z_fts5_tbl));
+        let t = if let Some(tab) = live {
+            tab.vtab
+                .as_ref()
+                .and_then(|v| v.module.as_any())
+                .and_then(|a| a.downcast_ref::<Fts5Table>())
+                .cloned()
+        } else if i_db < 0 {
             None
+        } else if let Some(t) = Fts5Table::live_in_store(ctx, i_db, &self.z_fts5_tbl) {
+            // A table of another database, in the open transaction.
+            Some(t)
+        } else {
+            Fts5Table::connect_by_name(ctx, i_db, &self.z_fts5_tbl)?
         };
         let Some(t) = t else {
             return Err(Error::Error(format!(
-                "no such fts5 table: {}.{}",
-                self.z_fts5_db, self.z_fts5_tbl
+                "no such fts5 table: {z_db}.{}",
+                self.z_fts5_tbl
             )));
         };
+        // sqlite3Fts5FlushToDisk: in a SELECT run on the read path, the
+        // statement moves to the write path before anything changes.
+        if t.needs_flush() {
+            ctx.require_writer(t.i_db())?;
+        }
         t.flush(ctx)?;
         let (n, d, az) = t.with_state(ctx, |cfg, _, _| {
             Ok((cfg.n_col as usize, cfg.e_detail, cfg.az_col.clone()))

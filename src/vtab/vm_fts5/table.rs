@@ -134,6 +134,14 @@ pub(crate) struct TabState {
     pub b_reset: bool,
 }
 
+/// The entry of an instance in its database handle's store (see
+/// [`Fts5Table::publish`]).
+#[derive(Debug)]
+struct Fts5Live {
+    st: Weak<RefCell<TabState>>,
+    global: Rc<Fts5Global>,
+}
+
 /// A connected `fts5` table.
 #[derive(Debug, Clone)]
 pub(crate) struct Fts5Table {
@@ -519,6 +527,8 @@ impl VtabModule for Fts5Table {
             st.b_tokenize_error = true;
         }
         st.idx.close_reader();
+        drop(stb);
+        self.publish(ctx);
         r.map(|()| row_out)
     }
 
@@ -2233,6 +2243,65 @@ impl Fts5Table {
         st.ensure_loaded(ctx)?;
         with_io!(st, ctx, |cfg, idx, storage, io| storage
             .sync(cfg, idx, &mut io))
+    }
+
+    /// The key of the table's entry in its database handle's store
+    /// ([`publish`](Self::publish)).
+    fn store_key(&self) -> String {
+        format!(
+            "fts5-live:{}",
+            self.st.borrow().cfg.z_name.to_ascii_lowercase()
+        )
+    }
+
+    /// Record this instance with its database handle as the one holding
+    /// the table's transaction state (pending terms): an `fts5vocab` table
+    /// of another database finds it there (C reaches every table of the
+    /// connection through the module's `Fts5Global`).
+    fn publish(&self, ctx: &VtabCtx<'_, '_>) {
+        let i_db = self.st.borrow().i_db;
+        if let Some(store) = ctx.src(i_db).and_then(|s| s.vtab_store()) {
+            let live = Fts5Live {
+                st: Rc::downgrade(&self.st),
+                global: Rc::clone(&self.global),
+            };
+            store
+                .borrow_mut()
+                .insert(self.store_key(), Rc::new(live) as Rc<dyn core::any::Any>);
+        }
+    }
+
+    /// The instance of table `z_tab` of database `i_db` that joined the
+    /// open transaction ([`publish`](Self::publish)).
+    pub(crate) fn live_in_store(
+        ctx: &VtabCtx<'_, '_>,
+        i_db: i32,
+        z_tab: &str,
+    ) -> Option<Fts5Table> {
+        let store = ctx.src(i_db)?.vtab_store()?;
+        let key = format!("fts5-live:{}", z_tab.to_ascii_lowercase());
+        let v = Rc::clone(store.borrow().get(&key)?);
+        let live = v.downcast::<Fts5Live>().ok()?;
+        let st = live.st.upgrade()?;
+        if !st.borrow().b_in_txn {
+            return None;
+        }
+        Some(Fts5Table {
+            st,
+            global: Rc::clone(&live.global),
+        })
+    }
+
+    /// Whether [`flush`](Self::flush) would write: pending terms, or the
+    /// totals of a write not saved yet.
+    pub(crate) fn needs_flush(&self) -> bool {
+        let st = self.st.borrow();
+        st.storage.b_totals_valid || st.idx.has_pending()
+    }
+
+    /// The database of the table.
+    pub(crate) fn i_db(&self) -> i32 {
+        self.st.borrow().i_db
     }
 
     /// `sqlite3Fts5StructureRef` (see `Fts5Index::structure_token`).

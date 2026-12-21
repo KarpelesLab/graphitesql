@@ -960,19 +960,7 @@ impl VtabModule for Fts3Module {
             return Ok(());
         }
         if !p.b_ignore_savepoint {
-            if p.a_index.first().is_some_and(|ix| !ix.h_pending.is_empty()) {
-                p.b_ignore_savepoint = true;
-                p.ensure_pgsz(ctx);
-                // The nested INSERT: xUpdate (nWrite++) runs the 'flush'
-                // command; OP_VUpdate sets the last rowid to 0 and counts
-                // one change.
-                p.n_write = p.n_write.wrapping_add(1);
-                let r = pending_terms_flush(p, ctx);
-                p.b_ignore_savepoint = false;
-                r?;
-                ctx.env.last_insert_rowid.set(0);
-                p.n_shadow_changes += 1;
-            }
+            savepoint_flush(p, ctx)?;
             p.i_savepoint = i_savepoint + 1;
         }
         Ok(())
@@ -1122,6 +1110,25 @@ fn function_arg(sh: &TabShared, z_func: &str, v: &Mem) -> Result<Rc<RefCell<Fts3
     Err(Error::Error(format!("illegal first argument to {z_func}")))
 }
 
+/// The pending-terms flush of `fts3SavepointMethod`: an `INSERT INTO
+/// t(t) VALUES('flush')` when the table has pending terms.
+fn savepoint_flush(p: &mut Fts3Tab, ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
+    if p.a_index.first().is_some_and(|ix| !ix.h_pending.is_empty()) {
+        p.b_ignore_savepoint = true;
+        p.ensure_pgsz(ctx);
+        // The nested INSERT: xUpdate (nWrite++) runs the 'flush'
+        // command; OP_VUpdate sets the last rowid to 0 and counts
+        // one change.
+        p.n_write = p.n_write.wrapping_add(1);
+        let r = pending_terms_flush(p, ctx);
+        p.b_ignore_savepoint = false;
+        r?;
+        ctx.env.last_insert_rowid.set(0);
+        p.n_shadow_changes += 1;
+    }
+    Ok(())
+}
+
 /// The overloaded `snippet()`, `offsets()`, `matchinfo()` and
 /// `optimize()` of an fts3 table.
 fn aux_function(
@@ -1197,8 +1204,21 @@ fn aux_function(
             let _c = function_arg(sh, "optimize", &args[0])?;
             let mut p = sh.tab.borrow_mut();
             let p = &mut *p;
+            // Its nested statements write: a SELECT run on the read path
+            // moves to the write path before anything changes.
+            ctx.require_writer(p.i_db)?;
+            // sqlite3Fts3Optimize's `SAVEPOINT fts3` while a statement that
+            // writes is running: "cannot open savepoint", SQLITE_BUSY.
+            if ctx.env.func_host.is_some_and(|h| h.vm_write_stmt_active()) {
+                return Err(Error::Busy);
+            }
             p.ensure_pgsz(ctx);
-            // sqlite3Fts3Optimize: SAVEPOINT fts3 … RELEASE fts3.
+            // sqlite3Fts3Optimize: SAVEPOINT fts3 … RELEASE fts3. The
+            // savepoint reaches the table when it is part of the open
+            // transaction: its xSavepoint flushes the pending terms.
+            if p.b_in_txn && !p.b_ignore_savepoint {
+                savepoint_flush(p, ctx)?;
+            }
             match do_optimize(p, ctx, true) {
                 Ok(true) => out.set_str(b"Index optimized"),
                 Ok(false) => out.set_str(b"Index already optimal"),

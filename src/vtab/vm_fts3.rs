@@ -108,6 +108,13 @@ pub(crate) const SQLITE_MISMATCH: i32 = 20;
 /// `SQLITE_CORRUPT_VTAB`.
 pub(crate) const SQLITE_CORRUPT_VTAB: i32 = 267;
 
+/// `SQLITE_READONLY`.
+const SQLITE_READONLY: i32 = 8;
+
+/// `sqlite3ErrStr(SQLITE_READONLY)`, the error of a write to a read-only
+/// database.
+const READONLY_MSG: &str = "attempt to write a readonly database";
+
 /// The error a method returns with result code `rc` and no message of its
 /// own (`sqlite3ErrStr(rc)` is what the VM reports).
 pub(crate) fn rc_err(rc: i32) -> Error {
@@ -119,6 +126,7 @@ pub(crate) fn rc_err(rc: i32) -> Error {
         SQLITE_NOMEM => Error::Error(String::from("out of memory")),
         SQLITE_TOOBIG => Error::Error(String::from("string or blob too big")),
         SQLITE_MISMATCH => Error::Error(String::from("datatype mismatch")),
+        SQLITE_READONLY => Error::Error(String::from(READONLY_MSG)),
         _ => Error::Error(String::from("SQL logic error")),
     }
 }
@@ -136,6 +144,7 @@ pub(crate) fn err_rc(e: &Error) -> i32 {
         Error::Constraint(_) | Error::ConstraintCode(..) => SQLITE_CONSTRAINT,
         Error::Busy => 5,
         Error::Locked(_) => 6,
+        Error::Error(m) if m == READONLY_MSG => SQLITE_READONLY,
         e if e.code() & 0xff == SQLITE_MISMATCH => SQLITE_MISMATCH,
         e if e.code() & 0xff == SQLITE_TOOBIG => SQLITE_TOOBIG,
         _ => SQLITE_ERROR,
