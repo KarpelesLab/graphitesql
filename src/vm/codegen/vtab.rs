@@ -816,7 +816,7 @@ fn vtab_risky(p: &Parse, tab: &Table) -> bool {
 /// schema (`fromDDL`: the body of a view or trigger outside TEMP, which is
 /// when the term's database is fixed): `unsafe use of virtual table "%s"`.
 fn vtab_from_ddl_check(p: &mut Parse, tab: &Table) -> Result<()> {
-    if p.fixed_db().is_some() && vtab_risky(p, tab) {
+    if (p.fixed_db().is_some() || p.prep_from_ddl) && vtab_risky(p, tab) {
         let msg = format!("unsafe use of virtual table \"{}\"", tab.name);
         p.error_msg(msg.clone());
         return Err(Error::Error(msg));
@@ -864,7 +864,7 @@ pub fn sqlite3_vtab_is_read_only(p: &mut Parse, tab: &Table) -> Result<()> {
     // Within triggers, a SQLITE_VTAB_DIRECTONLY table may not be written,
     // nor one that is not SQLITE_VTAB_INNOCUOUS unless the schema is
     // trusted (the message is recorded; coding goes on).
-    if p.trig.is_sub && vtab_risky(p, tab) {
+    if (p.trig.is_sub || p.prep_from_ddl) && vtab_risky(p, tab) {
         let msg = format!("unsafe use of virtual table \"{}\"", tab.name);
         p.error_msg(msg.clone());
         return Err(Error::Error(msg));
@@ -1418,6 +1418,29 @@ pub fn sqlite3_vtab_nested_prepare(
     let vs = crate::vm::schema::VmSchema::of(&schema, cookie)?;
     let stmt = crate::sql::parse_one(sql)?;
     super::sqlite3_prepare(&stmt, vs)
+}
+
+/// [`sqlite3_vtab_nested_prepare`] with `SQLITE_PREPARE_FROM_DDL` (as
+/// FTS3/FTS4 and FTS5 prepare their statements since 3.55): a risky
+/// virtual table or function in it is an `unsafe use of …` unless the
+/// calling statement's `db_flags` trust the schema.
+pub fn sqlite3_vtab_nested_prepare_from_ddl(
+    src: &dyn crate::pager::PageSource,
+    sql: &str,
+    db_flags: u32,
+) -> Result<crate::vm::vdbe::Vdbe> {
+    let schema = crate::schema::Schema::read(src)?;
+    let cookie = src.header().schema_cookie;
+    let vs = crate::vm::schema::VmSchema::of(&schema, cookie)?;
+    let stmt = crate::sql::parse_one(sql)?;
+    let ctx = super::PrepareCtx {
+        db_flags: super::resolve::SQLITE_DqsDML
+            | super::resolve::SQLITE_DqsDDL
+            | (db_flags & SQLITE_TRUSTED_SCHEMA),
+        from_ddl: true,
+        ..super::PrepareCtx::default()
+    };
+    super::sqlite3_prepare_ctx(&stmt, vs, ctx)
 }
 
 /// Run a program compiled by [`sqlite3_vtab_nested_prepare`] on database

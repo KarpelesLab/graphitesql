@@ -30,6 +30,12 @@ pub(crate) enum PList {
     /// A buffer of its own (`bFreeList`, or a copy of an incremental
     /// list), followed by zero padding.
     Own(Vec<u8>),
+    /// A copy of the list a single-token incremental phrase reads straight
+    /// out of a segment's node buffer (`sqlite3Fts3MsrIncrNext()` hands
+    /// out a pointer into `aNode`): `(copy, iIdx of the segment, offset in
+    /// its node)`. Edits to the list (`fts3EvalNearTrim()`) are mirrored
+    /// into the node, where C makes them, so a restarted query sees them.
+    Seg(Vec<u8>, i32, usize),
 }
 
 /// `struct Fts3Doclist`.
@@ -57,7 +63,7 @@ impl Fts3Doclist {
         match &self.p_list {
             None => None,
             Some(PList::All(o)) => Some((self.a_all.as_deref().unwrap_or(&[]), *o)),
-            Some(PList::Own(v)) => Some((v, 0)),
+            Some(PList::Own(v) | PList::Seg(v, ..)) => Some((v, 0)),
         }
     }
     /// A copy of `pList[0..nList]` followed by zero padding.
@@ -82,7 +88,7 @@ impl Fts3Doclist {
                     }
                 }
             }
-            Some(PList::Own(v)) => {
+            Some(PList::Own(v) | PList::Seg(v, ..)) => {
                 let e = n.min(v.len());
                 for b in &mut v[..e] {
                     *b = 0;
@@ -107,7 +113,7 @@ impl Fts3Doclist {
                     }
                 }
             }
-            Some(PList::Own(v)) => {
+            Some(PList::Own(v) | PList::Seg(v, ..)) => {
                 for (i, &b) in out.iter().enumerate() {
                     if i < v.len() {
                         v[i] = b;
@@ -158,6 +164,21 @@ impl Fts3Phrase {
     /// `nToken`.
     pub fn n_token(&self) -> i32 {
         self.a_token.len() as i32
+    }
+    /// After an in-place edit of the first `n` bytes of `pList`: when the
+    /// list is the one C points at inside a segment's node buffer
+    /// ([`PList::Seg`]), make the same edit there.
+    pub fn mirror_list(&mut self, n: usize) {
+        let Some(PList::Seg(v, i_idx, off)) = &self.doclist.p_list else {
+            return;
+        };
+        let (i_idx, off) = (*i_idx, *off);
+        let bytes: Vec<u8> = (0..n).map(|i| at(v, i)).collect();
+        if let Some(c) = self.a_token.first_mut().and_then(|t| t.segcsr.as_mut())
+            && let Some(seg) = c.ap_segment.iter_mut().find(|s| s.i_idx == i_idx)
+        {
+            seg.write_node(off, &bytes);
+        }
     }
 }
 

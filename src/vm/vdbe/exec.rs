@@ -1058,8 +1058,14 @@ impl<'v> VdbeExec<'v> {
                     }
                     let mut buf = core::mem::take(&mut self.rec_buf);
                     buf.clear();
-                    buf.extend_from_slice(&self.a_mem[p2].z);
-                    buf.extend_from_slice(&self.a_mem[p1].z);
+                    if self.p.enc > SQLITE_UTF8
+                        && (self.a_mem[p1].flags | self.a_mem[p2].flags) & MEM_BLOB != 0
+                    {
+                        self.concat_utf16(p1, p2, &mut buf);
+                    } else {
+                        buf.extend_from_slice(&self.a_mem[p2].z);
+                        buf.extend_from_slice(&self.a_mem[p1].z);
+                    }
                     let out = &mut self.a_mem[p3];
                     core::mem::swap(&mut out.z, &mut buf);
                     self.rec_buf = buf;
@@ -1939,6 +1945,26 @@ impl<'v> VdbeExec<'v> {
 
     /// `OP_Variable`.
     #[inline(never)]
+    /// `OP_Concat` of `r[p2] || r[p1]` with a blob operand in a UTF-16
+    /// database: C joins the operands' bytes — a text's in the database
+    /// encoding, a blob's as they are — so the blob is read as UTF-16 (an
+    /// odd byte at the end is dropped). `buf` gets the UTF-8 result.
+    #[cold]
+    fn concat_utf16(&self, p1: usize, p2: usize, buf: &mut Vec<u8>) {
+        let enc = self.p.enc;
+        let mut z = Vec::new();
+        for r in [p2, p1] {
+            let m = &self.a_mem[r];
+            if m.flags & MEM_BLOB != 0 {
+                z.extend_from_slice(&m.z);
+            } else {
+                super::mem::sqlite3_vdbe_mem_translate(&m.z, SQLITE_UTF8, enc, &mut z);
+            }
+        }
+        z.truncate(z.len() & !1);
+        super::mem::sqlite3_vdbe_mem_translate(&z, enc, SQLITE_UTF8, buf);
+    }
+
     pub(super) fn op_variable(&mut self, op: &VdbeOp, env: &mut VdbeEnv) {
         let v = env.vars.get(op.p1 as usize - 1).unwrap_or(&Value::Null);
         let m = &mut self.a_mem[op.p2 as usize];

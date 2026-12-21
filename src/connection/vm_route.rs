@@ -532,6 +532,12 @@ impl Connection {
         if self.vm_pragma.borrow().flags & vm::codegen::pragma::db_flags::SQLITE_ReverseOrder != 0 {
             f |= vm::codegen::trigger::SQLITE_ReverseOrder;
         }
+        // `PRAGMA trusted_schema` (the risky virtual tables and functions a
+        // view or trigger may use).
+        if self.vm_pragma.borrow().flags & vm::codegen::pragma::db_flags::SQLITE_TrustedSchema != 0
+        {
+            f |= vm::codegen::vtab::SQLITE_TRUSTED_SCHEMA;
+        }
         // Virtual-table area: `sqlite_dbpage` is read-only in defensive mode.
         if self.defensive.get() {
             f |= vm::codegen::vtab::SQLITE_DEFENSIVE;
@@ -1035,6 +1041,7 @@ impl Connection {
             shared_cache: self.shared_cache.as_ref(),
             read_uncommitted: self.read_uncommitted.get(),
             autocommit: self.is_autocommit(),
+            savepoint_depth: self.open_savepoints as i32,
             conn_udfs: Some(&udfs),
             misc: Some(&self.misc),
             ddl_calls: None,
@@ -1442,6 +1449,9 @@ pub(super) struct DmlFuncHost<'a> {
     pub(super) shared_cache: Option<&'a super::shared_cache::Member>,
     pub(super) read_uncommitted: bool,
     pub(super) autocommit: bool,
+    /// `db->nSavepoint`: the open SAVEPOINTs (`sqlite3VtabBegin` opens as
+    /// many on a virtual table that joins the transaction).
+    pub(super) savepoint_depth: i32,
     // VM-parity-tails (appended field):
     /// The functions registered with a connection argument, which the
     /// program calls by suspending (see [`ConnUdfCalls`]); `None`: they are
@@ -1627,6 +1637,9 @@ impl crate::vm::vdbe::host::FuncHost for DmlFuncHost<'_> {
     }
     fn vm_autocommit(&self) -> bool {
         self.autocommit
+    }
+    fn vm_savepoint_depth(&self) -> i32 {
+        self.savepoint_depth
     }
     fn table_lock(&self, table: &str, write: bool) -> Result<()> {
         match self.shared_cache {

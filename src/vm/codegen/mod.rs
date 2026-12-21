@@ -108,6 +108,10 @@ pub struct Parse {
     /// DML package 2: `db->flags & SQLITE_IgnoreChecks` (`PRAGMA
     /// ignore_check_constraints`): CHECK constraints are not coded.
     pub ignore_checks: bool,
+    /// `pParse->prepFlags & SQLITE_PREPARE_FROM_DDL`: a statement a module
+    /// prepares for itself (FTS3/FTS4, FTS5), which may use risky virtual
+    /// tables and functions only as a view or trigger could.
+    pub prep_from_ddl: bool,
     /// Subqueries area: WITH stack, enclosing name contexts, IN-RHS
     /// subroutine signatures.
     pub sq: subquery::SubqueryParse,
@@ -261,6 +265,7 @@ impl Parse {
             addr_explain: 0,
             gen_cols: generated::GenParse::default(),
             ignore_checks: false,
+            prep_from_ddl: false,
             sq: subquery::SubqueryParse::default(),
             trig: trigger::TriggerParse::default(),
             nested: 0,
@@ -534,6 +539,8 @@ pub struct PrepareCtx {
     /// The connection's collating sequences and collation-needed callback
     /// (`db->aCollSeq`, `db->xCollNeeded`); `None`: the built-ins only.
     pub colls: Option<Rc<crate::collation::Collations>>,
+    /// `SQLITE_PREPARE_FROM_DDL` (see `Parse::prep_from_ddl`).
+    pub from_ddl: bool,
 }
 
 /// [`sqlite3_prepare`] with the connection state of `ctx`.
@@ -585,6 +592,7 @@ fn n_no_query_indexes(schema: &VmSchema, a_db: &[VmDb]) -> usize {
 fn sqlite3_prepare_once(stmt: &Statement, schema: Rc<VmSchema>, ctx: PrepareCtx) -> Result<Vdbe> {
     let mut p = Parse::new(schema);
     p.ignore_checks = ctx.ignore_checks;
+    p.prep_from_ddl = ctx.from_ddl;
     p.trig.db_flags = ctx.db_flags;
     p.ddl = ctx.ddl;
     p.table_locks.sharable = ctx.sharable;

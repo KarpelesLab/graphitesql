@@ -1502,6 +1502,23 @@ fn code_vector_compare(p: &mut Parse, e: &Expr, dest: i32, op: u8, p5: u8) -> Re
     Ok(())
 }
 
+/// `sqlite3ExprFunctionUsable`: a `SQLITE_DIRECTONLY` function, or one not
+/// `SQLITE_INNOCUOUS` while the schema is not trusted, may not be called
+/// from a view or trigger outside TEMP (`EP_FromDDL`, here
+/// [`EP_FromSchema`]).
+fn sqlite3_expr_function_usable(p: &mut Parse, e: &Expr, z_id: &str, flags: u32) -> Result<()> {
+    use super::func::SQLITE_FUNC_DIRECT;
+    use super::vtab::SQLITE_TRUSTED_SCHEMA;
+    if (e.has(EP_FromSchema) || p.prep_from_ddl)
+        && (flags & SQLITE_FUNC_DIRECT != 0 || p.trig.db_flags & SQLITE_TRUSTED_SCHEMA == 0)
+    {
+        let msg = format!("unsafe use of {z_id}()");
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    Ok(())
+}
+
 /// The `TK_FUNCTION` case of `sqlite3ExprCodeTarget`.
 fn expr_code_function(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
     use super::func::*;
@@ -1541,6 +1558,8 @@ fn expr_code_function(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
         && let Some(list) = &e.x_list
     {
         return expr_code_inline_function(p, list, def.i_arg, target);
+    } else if def.func_flags & (SQLITE_FUNC_DIRECT | SQLITE_FUNC_UNSAFE) != 0 {
+        sqlite3_expr_function_usable(p, e, z_id, def.func_flags)?;
     }
     let mut const_mask: u32 = 0;
     let mut p_coll: Option<CollSeq> = None;

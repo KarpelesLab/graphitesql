@@ -56,6 +56,17 @@ pub(crate) struct SegReader {
 }
 
 impl SegReader {
+    /// Mirror an in-place edit of a poslist that C made through a pointer
+    /// into this reader's node buffer (see [`PoslistSrc`]).
+    pub fn write_node(&mut self, off: usize, bytes: &[u8]) {
+        if let Some(node) = self.a_node.as_mut() {
+            for (i, &b) in bytes.iter().enumerate() {
+                if let Some(x) = node.get_mut(off + i) {
+                    *x = b;
+                }
+            }
+        }
+    }
     /// `fts3SegReaderIsPending`.
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
@@ -737,9 +748,24 @@ pub(crate) fn column_filter(
     (p_list, n_list)
 }
 
+/// `buf[s..s + n]`, reading zeros past its end the way C reads into the
+/// `FTS3_NODE_PADDING` after a node: on a corrupt doclist the varint and
+/// column-list scans can step past the end of the buffer.
+fn padded(buf: &[u8], s: usize, n: usize) -> Vec<u8> {
+    (s..s + n).map(|i| at(buf, i)).collect()
+}
+
+/// Where a poslist handed out by [`msr_incr_next`] lives in C: in the
+/// node buffer of the segment with this `iIdx`, at this offset (`None`:
+/// a private copy, `pMsr->aBuffer`).
+pub(crate) type PoslistSrc = Option<(i32, usize)>;
+
 /// `sqlite3Fts3MsrIncrNext`: the next docid and its poslist (`None` at
 /// EOF).
-pub(crate) fn msr_incr_next(p: &Fts3Tab, msr: &mut MultiSegReader) -> Option<(i64, Vec<u8>)> {
+pub(crate) fn msr_incr_next(
+    p: &Fts3Tab,
+    msr: &mut MultiSegReader,
+) -> Option<(i64, Vec<u8>, PoslistSrc)> {
     let n_merge = msr.n_advance;
     if n_merge == 0 {
         return None;
@@ -757,27 +783,34 @@ pub(crate) fn msr_incr_next(p: &Fts3Tab, msr: &mut MultiSegReader) -> Option<(i6
             seg_reader_next_docid(p, &mut msr.ap_segment[j]);
             j += 1;
         }
+        // The reader the poslist came from, before the sort moves it.
+        let i_idx = msr.ap_segment[0].i_idx;
+        seg_reader_sort(&mut msr.ap_segment, n_merge, j, &cmp);
+        // C tests the reader that is first *after* the sort: a poslist is
+        // copied to `aBuffer` when that one is the pending-terms reader
+        // (whichever reader it came from), else it is used (and edited,
+        // by fts3ColumnFilter and fts3EvalNearTrim) in place.
         let pending = msr.ap_segment[0].is_pending();
+        let seg = msr.ap_segment.iter_mut().find(|s| s.i_idx == i_idx)?;
         let out = if n > 0 && pending {
             // fts3MsrBufferData: a copy (with its terminator).
-            let mut owned = msr.ap_segment[0].node()[off..off + n + 1].to_vec();
+            let mut owned = padded(seg.node(), off, n + 1);
             let (mut s, mut nl) = (0usize, n);
             if msr.i_col_filter >= 0 {
                 (s, nl) = column_filter(msr.i_col_filter, true, &mut owned, 0, n);
             }
-            (nl > 0).then(|| owned[s..s + nl].to_vec())
+            (nl > 0).then(|| (padded(&owned, s, nl), None))
         } else {
             let (mut s, mut nl) = (off, n);
             if msr.i_col_filter >= 0
-                && let Some(node) = msr.ap_segment[0].a_node.as_mut()
+                && let Some(node) = seg.a_node.as_mut()
             {
                 (s, nl) = column_filter(msr.i_col_filter, true, node, off, n);
             }
-            (nl > 0).then(|| msr.ap_segment[0].node()[s..s + nl].to_vec())
+            (nl > 0).then(|| (padded(seg.node(), s, nl), Some((i_idx, s))))
         };
-        seg_reader_sort(&mut msr.ap_segment, n_merge, j, &cmp);
-        if let Some(list) = out {
-            return Some((i_docid, list));
+        if let Some((list, src)) = out {
+            return Some((i_docid, list, src));
         }
     }
 }

@@ -105,6 +105,11 @@ pub const EP_IsFalse: u32 = 0x20000000;
 /// `EP_FromDDL`: originates from `sqlite_schema` (a view, trigger or other
 /// schema expression): an error found in it carries no source offset.
 pub const EP_FromDDL: u32 = 0x40000000;
+/// graphitesql's `EP_FromDDL` as `sqlite3FixExpr` sets it: a function call
+/// in the body of a view or trigger outside TEMP (which
+/// `sqlite3ExprFunctionUsable` checks). The bit is C's `EP_Static`, which
+/// has no use here.
+pub const EP_FromSchema: u32 = 0x08000000;
 /// `EP_Propagate`: properties that propagate from children to parents.
 pub const EP_Propagate: u32 = EP_Collate | EP_Subquery | EP_HasFunc;
 
@@ -773,6 +778,9 @@ pub fn expr_from_ddl_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
 fn set_token_offset(e: &mut Expr, span: ast::Span, vars: &VarList) {
     if vars.from_ddl {
         e.flags |= EP_FromDDL;
+        if vars.fixed_db.is_some() {
+            e.flags |= EP_FromSchema;
+        }
         return;
     }
     e.w_i_ofst = match span.0 {

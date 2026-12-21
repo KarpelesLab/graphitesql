@@ -354,6 +354,7 @@ impl Connection {
             app_modules: self.vm_app_modules(),
             app_aggs: self.aggregates.keys().cloned().collect(),
             colls: Some(self.vm_collations()),
+            from_ddl: false,
         };
         vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx)
     }
@@ -399,6 +400,7 @@ impl Connection {
             shared_cache: self.shared_cache.as_ref(),
             read_uncommitted: self.read_uncommitted.get(),
             autocommit: self.is_autocommit(),
+            savepoint_depth: self.open_savepoints as i32,
             conn_udfs: None,
             misc: Some(&self.misc),
             ddl_calls: Some(&calls),

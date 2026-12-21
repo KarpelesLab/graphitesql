@@ -321,10 +321,32 @@ impl VdbeExec<'_> {
                 return Ok(());
             }
         }
-        let args: Vec<Value> = self.a_mem[p2..p2 + argc]
+        let mut args: Vec<Value> = self.a_mem[p2..p2 + argc]
             .iter()
             .map(Mem::to_value)
             .collect();
+        // In a UTF-16 database `sqlite3_value_text` of a blob reads its bytes
+        // as text in the database encoding: the string functions that take
+        // their arguments as text see the translated string.
+        if self.p.enc > super::mem::SQLITE_UTF8
+            && matches!(
+                def.name.as_str(),
+                "replace" | "trim" | "ltrim" | "rtrim" | "printf" | "format"
+            )
+        {
+            for a in &mut args {
+                if let Value::Blob(b) = a {
+                    let mut z = Vec::with_capacity(b.len());
+                    super::mem::sqlite3_vdbe_mem_translate(
+                        b,
+                        self.p.enc,
+                        super::mem::SQLITE_UTF8,
+                        &mut z,
+                    );
+                    *a = Value::Text(crate::value::Text::from_bytes(z));
+                }
+            }
+        }
         // The arguments carrying the JSON subtype (none, usually).
         let json_args: Vec<bool> = if self.a_mem[p2..p2 + argc].iter().any(is_json) {
             self.a_mem[p2..p2 + argc].iter().map(is_json).collect()

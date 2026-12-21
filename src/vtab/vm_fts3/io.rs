@@ -177,7 +177,7 @@ pub(crate) fn sql_text(
 /// The compiled statements of one table, by schema cookie.
 #[derive(Debug, Default)]
 pub(crate) struct StmtCache {
-    entries: Vec<(u32, String, Rc<Vdbe>)>,
+    entries: Vec<(u32, u32, String, Rc<Vdbe>)>,
 }
 
 impl StmtCache {
@@ -201,20 +201,23 @@ fn compile(ctx: &VtabCtx<'_, '_>, i_db: i32, cache: &mut StmtCache, sql: &str) -
         return Err(rc_err(super::SQLITE_ERROR));
     };
     let cookie = src.header().schema_cookie;
-    if let Some((_, _, p)) = cache
+    // sqlite3Fts3PrepareStmt: SQLITE_PREPARE_FROM_DDL, so the programs
+    // depend on PRAGMA trusted_schema.
+    let trusted = ctx.db_flags & crate::vm::codegen::vtab::SQLITE_TRUSTED_SCHEMA;
+    if let Some((_, _, _, p)) = cache
         .entries
         .iter()
-        .find(|(c, s, _)| *c == cookie && s == sql)
+        .find(|(c, t, s, _)| *c == cookie && *t == trusted && s == sql)
     {
         return Ok(Rc::clone(p));
     }
-    let prog = Rc::new(crate::vm::codegen::vtab::sqlite3_vtab_nested_prepare(
-        src, sql,
-    )?);
-    cache.entries.retain(|(c, _, _)| *c == cookie);
+    let prog = Rc::new(
+        crate::vm::codegen::vtab::sqlite3_vtab_nested_prepare_from_ddl(src, sql, ctx.db_flags)?,
+    );
+    cache.entries.retain(|(c, _, _, _)| *c == cookie);
     cache
         .entries
-        .push((cookie, String::from(sql), Rc::clone(&prog)));
+        .push((cookie, trusted, String::from(sql), Rc::clone(&prog)));
     Ok(prog)
 }
 

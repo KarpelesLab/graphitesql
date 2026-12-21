@@ -1300,3 +1300,214 @@ SELECT * FROM t1 WHERE a IN (SELECT *);
 "#,
     );
 }
+
+// --- virtual tables -----------------------------------------------------------
+
+/// fts3near-2.*, fts3near-3.*: `offsets()` of a NEAR query reports only
+/// the positions that satisfy the NEAR constraint. FTS3 trims the
+/// poslists of a single-token incremental phrase in place, inside the
+/// segment's node buffer, so the doclist `offsets()` reloads keeps the
+/// edit.
+#[test]
+fn fts3_near_offsets_are_trimmed() {
+    check(
+        "fts3near-2/3",
+        "CREATE VIRTUAL TABLE t1 USING fts3(content);
+         INSERT INTO t1(content) VALUES('A X B C D A B');
+         SELECT offsets(t1) FROM t1 WHERE content MATCH 'A NEAR/0 B';
+         SELECT offsets(t1) FROM t1 WHERE content MATCH 'B NEAR/0 A';
+         SELECT offsets(t1) FROM t1 WHERE content MATCH '\"C D\" NEAR/0 A';
+         SELECT offsets(t1) FROM t1 WHERE content MATCH 'A NEAR/0 \"C D\"';
+         SELECT snippet(t1) FROM t1 WHERE content MATCH 'A NEAR/0 B';
+         CREATE VIRTUAL TABLE t2 USING fts4(content);
+         INSERT INTO t2 VALUES('one two three two four six three');
+         INSERT INTO t2 VALUES('three one six five three');
+         SELECT offsets(t2), matchinfo(t2) FROM t2 WHERE content MATCH 'three NEAR/1 one';
+         SELECT offsets(t2) FROM t2 WHERE content MATCH 'three NEAR/0 \"two four\"';
+         SELECT offsets(t2) FROM t2 WHERE content MATCH 'one NEAR/1 three OR six';
+         BEGIN;
+         INSERT INTO t2 VALUES('one three three one');
+         SELECT offsets(t2) FROM t2 WHERE content MATCH 'three NEAR/0 one';
+         COMMIT;",
+    );
+}
+
+/// fts3atoken-1.11 / 1.13: a `SQLITE_DIRECTONLY` function in a view or a
+/// trigger body is an `unsafe use of …()` (sqlite3ExprFunctionUsable), and
+/// so, with `trusted_schema` off, is any function not `SQLITE_INNOCUOUS`.
+/// fts3atoken2-1.1.2: `fts3_tokenizer(NAME)` hands out the module pointer
+/// (a blob) when NAME is a bound parameter.
+#[test]
+fn directonly_functions_in_schema_and_fts3_tokenizer() {
+    check(
+        "fts3atoken-1.11",
+        "CREATE VIEW v1(x) AS SELECT fts3_tokenizer('simple') IS NULL;
+         SELECT * FROM v1;
+         CREATE VIEW v2(x) AS SELECT fts3_tokenizer('tok110', fts3_tokenizer('simple')) IS NULL;
+         SELECT * FROM v2;
+         CREATE TEMP VIEW v3(x) AS SELECT fts3_tokenizer('simple') IS NULL;
+         SELECT * FROM v3;
+         CREATE TABLE t110(a,b);
+         CREATE TRIGGER r110 AFTER INSERT ON t110 BEGIN
+           SELECT fts3_tokenizer('tok110', fts3_tokenizer('simple')) IS NULL;
+         END;
+         INSERT INTO t110(a,b) VALUES(1,2);
+         SELECT * FROM t110;
+         .parameter set ?1 'simple'
+         SELECT typeof(fts3_tokenizer(?1)), length(fts3_tokenizer(?1)),
+                fts3_tokenizer(?1) = fts3_tokenizer(?1);
+         SELECT typeof(fts3_tokenizer('simple'));
+         .parameter set ?2 'nosuch'
+         SELECT fts3_tokenizer(?2);",
+    );
+}
+
+/// fts3conf-4.3: a virtual table that joins a transaction under an open
+/// SAVEPOINT gets an `xSavepoint` for it (sqlite3VtabBegin), so ROLLBACK
+/// TO discards the pending terms of the rolled-back rows.
+#[test]
+fn fts4_rollback_to_savepoint_of_second_table() {
+    check(
+        "fts3conf-4.3",
+        "CREATE VIRTUAL TABLE t01 USING fts4;
+         CREATE VIRTUAL TABLE t02 USING fts4;
+         INSERT INTO t01 VALUES('1 1 1');
+         INSERT INTO t02 VALUES('2 2 2');
+         BEGIN;
+           SAVEPOINT abc;
+             INSERT INTO t01 VALUES('a b c');
+             INSERT INTO t02 VALUES('a b c');
+           ROLLBACK TO abc;
+         COMMIT;
+         SELECT * FROM t01 WHERE t01 MATCH 'b';
+         INSERT INTO t01(t01) VALUES('integrity-check');
+         INSERT INTO t02(t02) VALUES('integrity-check');
+         SELECT level, idx, quote(root) FROM t01_segdir;
+         SELECT level, idx, quote(root) FROM t02_segdir;
+         PRAGMA integrity_check;",
+    );
+}
+
+/// fts5content-10.*, fts4content-13.1: FTS3/FTS4 and FTS5 prepare their
+/// statements with SQLITE_PREPARE_FROM_DDL, so a risky content table is
+/// an `unsafe use of virtual table` unless `PRAGMA trusted_schema` is on
+/// (which a view of the connection honours too).
+#[test]
+fn fts_content_statements_are_from_ddl() {
+    check(
+        "fts5content-10",
+        "PRAGMA trusted_schema = on;
+         CREATE VIEW v1 AS SELECT rowid, name FROM pragma_table_list;
+         CREATE VIRTUAL TABLE ft USING fts5(
+           name, content='pragma_table_list', content_rowid='rowid'
+         );
+         SELECT count(*)>0 FROM v1;
+         SELECT count(*)>0 FROM ft;
+         PRAGMA trusted_schema = off;
+         SELECT * FROM v1;
+         SELECT * FROM ft;
+         SELECT * FROM ft ORDER BY rowid DESC;
+         SELECT * FROM ft WHERE rowid=1;
+         PRAGMA trusted_schema = on;
+         SELECT count(*)>0 FROM ft;",
+    );
+    check(
+        "fts4content-13.1",
+        "PRAGMA trusted_schema = off;
+         CREATE VIRTUAL TABLE t1 USING fts4(data, content=sqlite_dbpage);
+         INSERT INTO t1(t1) VALUES('rebuild');
+         CREATE TABLE src(a INTEGER PRIMARY KEY, b);
+         INSERT INTO src VALUES(1, 'one two'), (2, 'two three');
+         CREATE VIRTUAL TABLE ft3 USING fts5(b, content='src', content_rowid='a');
+         INSERT INTO ft3(ft3) VALUES('rebuild');
+         SELECT rowid, b FROM ft3('three');
+         CREATE VIRTUAL TABLE ft4 USING fts4(content=src, b);
+         INSERT INTO ft4(ft4) VALUES('rebuild');
+         SELECT rowid, b FROM ft4 WHERE ft4 MATCH 'two';",
+    );
+}
+
+/// fts5al-4.4.4: `rank MATCH NULL` fails with the rank-function parse
+/// error of an empty (NULL) text.
+#[test]
+fn fts5_rank_match_null() {
+    check(
+        "fts5al-4.4.4",
+        "CREATE VIRTUAL TABLE t3 USING fts5(x);
+         INSERT INTO t3 VALUES('a b c');
+         SELECT *, rank FROM t3 WHERE t3 MATCH 'a' AND rank MATCH NULL;
+         SELECT *, rank FROM t3 WHERE t3 MATCH 'a' AND rank MATCH 'nosuch(';
+         SELECT x FROM t3 WHERE t3 MATCH 'a' AND rank MATCH 'bm25()';",
+    );
+}
+
+/// A doclist whose last varint runs into the end of its node (a 0x80
+/// continuation byte before the terminator): FTS3 reads past the end into
+/// the node padding (zeros) rather than failing.
+#[test]
+fn fts3_poslist_runs_past_node_end() {
+    if !sqlite3_355() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("gsql_fts3_pad_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (k, root) in [
+        "00047465726D0401018100",
+        "00047465726D050101818100",
+        "00047465726D0401028100",
+        "00047465726D04018100",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let db = dir.join(format!("c{k}.db"));
+        let _ = std::fs::remove_file(&db);
+        let db = db.to_str().unwrap();
+        let s = run(
+            "sqlite3",
+            &[db],
+            &format!(
+                ".dbconfig defensive off
+                 CREATE VIRTUAL TABLE t USING fts3(a, b);
+                 INSERT INTO t VALUES('x', 'term');
+                 UPDATE t_segdir SET root = x'{root}';"
+            ),
+        );
+        assert_eq!(s.2, 0, "{s:?}");
+        check_args(
+            root,
+            &[db],
+            "SELECT rowid FROM t WHERE t MATCH 'term';
+             SELECT rowid FROM t WHERE t MATCH 'b:term';
+             SELECT rowid, offsets(t) FROM t WHERE t MATCH 'a:term';
+             SELECT rowid FROM t WHERE t MATCH 'term NEAR x';",
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// In a UTF-16 database the text of a blob is its bytes read as UTF-16:
+/// `||` joins the operands' bytes (an odd trailing byte is dropped), and
+/// `replace()`, `trim()` and `printf()` read blob arguments as text.
+#[test]
+fn utf16_blob_text_in_concat_and_string_functions() {
+    for enc in ["UTF-16le", "UTF-16be"] {
+        check(
+            enc,
+            &format!(
+                "PRAGMA encoding = '{enc}';
+                 CREATE TABLE t(a);
+                 INSERT INTO t VALUES(x'6100620063'), (x'0061006200');
+                 SELECT 'x' || x'6100620063' || 'y', typeof('x' || x'6100');
+                 SELECT x'61006200' || x'63', x'610062' || x'0063', length(x'610062' || 'z');
+                 SELECT replace(x'6100620063', 'b', 'Z'), replace('abc', x'6200', x'5a00');
+                 SELECT trim(x'2000610020'), ltrim(x'2000610020'), rtrim(x'0020006100'),
+                        trim('xax', x'7800');
+                 SELECT printf('%s-%d-%q', x'61006200', x'31003200', x'27006100'),
+                        format('%s', x'6100');
+                 SELECT hex(a || a), replace(a, 'b', 'B'), printf('%s', a) FROM t;
+                 SELECT 1 || x'3200', 1.5 || x'', NULL || x'6100';"
+            ),
+        );
+    }
+}

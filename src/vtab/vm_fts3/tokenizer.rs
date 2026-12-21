@@ -264,22 +264,30 @@ pub(crate) fn mem_text(m: &Mem) -> Option<Vec<u8>> {
 
 /// `fts3TokenizerFunc`: `fts3_tokenizer(NAME)` / `fts3_tokenizer(NAME,
 /// PTR)`. The connection does not enable
-/// `SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER` (and graphitesql has no
-/// tokenizer pointers to hand out), so the one-argument form returns NULL
-/// for a registered tokenizer and the two-argument form is disabled.
+/// `SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER`, so the module "pointer" is
+/// only handed out when NAME is a bound parameter
+/// (`sqlite3_value_frombind`): an opaque 8-byte blob naming the built-in
+/// module. Registering a module (the two-argument form) is disabled.
 pub(crate) fn fts3_tokenizer_func(args: &[Mem], out: &mut Mem) -> Result<()> {
+    use crate::vm::vdbe::mem::MEM_FROMBIND;
     out.set_null();
     if args.len() == 2 {
         return Err(Error::Error(String::from("fts3tokenize disabled")));
     }
     let z_name = args.first().and_then(mem_text);
-    let found = z_name.as_deref().is_some_and(tokenizer_exists);
-    if !found {
+    let found = z_name
+        .as_deref()
+        .and_then(|z| BUILTIN.iter().position(|b| b.as_bytes() == z));
+    let Some(i) = found else {
         let z = match &z_name {
             Some(z) => String::from_utf8_lossy(cstr(z)).into_owned(),
             None => String::new(),
         };
         return Err(Error::Error(format!("unknown tokenizer: {z}")));
+    };
+    if args[0].flags & MEM_FROMBIND != 0 {
+        // sqlite3_result_blob(&pPtr, sizeof(pPtr)).
+        out.set_blob(&(i as u64 + 1).to_le_bytes());
     }
     Ok(())
 }

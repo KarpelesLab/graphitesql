@@ -546,7 +546,7 @@ fn incr_phrase_token_next(
         td.i_docid = ph.doclist.i_docid;
     } else if let Some(c) = ph.a_token[i_token].segcsr.as_mut() {
         match msr_incr_next(p, c) {
-            Some((d, l)) => {
+            Some((d, l, _)) => {
                 td.i_docid = d;
                 td.list = Some(l);
             }
@@ -570,13 +570,16 @@ fn incr_phrase_next(p: &Fts3Tab, csr: &Fts3Cursor, ph: &mut Fts3Phrase, pb_eof: 
             .as_mut()
             .and_then(|c| msr_incr_next(p, c))
         {
-            Some((d, l)) => {
+            Some((d, l, src)) => {
                 ph.doclist.i_docid = d;
                 let n = l.len();
                 let mut v = l;
                 v.push(0);
                 v.extend_from_slice(&[0; FTS3_BUFFER_PADDING]);
-                ph.doclist.p_list = Some(PList::Own(v));
+                ph.doclist.p_list = Some(match src {
+                    Some((i_idx, off)) => PList::Seg(v, i_idx, off),
+                    None => PList::Own(v),
+                });
                 ph.doclist.n_list = n;
             }
             None => {
@@ -918,6 +921,9 @@ fn near_trim(
             img.extend_from_slice(&zeros);
             ph.doclist.write_list(&img);
             ph.doclist.n_list = save_n;
+            ph.mirror_list(n_old.max(out.len()));
+        } else {
+            ph.mirror_list(out.len());
         }
         *poslist = ph.doclist.list_copy().unwrap_or_default();
         *n_token = ph.n_token();
@@ -968,7 +974,9 @@ pub(crate) fn next_row(
                 if t.nodes[n].e_type == FTSQUERY_NEAR && t.nodes[n].b_eof {
                     if t.phrase(r).doclist.a_all.is_some() {
                         while !t.nodes[r].b_eof {
-                            t.phrase_mut(r).doclist.zero_list();
+                            let ph = t.phrase_mut(r);
+                            ph.doclist.zero_list();
+                            ph.mirror_list(ph.doclist.n_list);
                             next_row(p, csr, t, r)?;
                         }
                     }
@@ -978,7 +986,9 @@ pub(crate) fn next_row(
                         .is_some_and(|ph| ph.doclist.a_all.is_some())
                     {
                         while !t.nodes[l].b_eof {
-                            t.phrase_mut(l).doclist.zero_list();
+                            let ph = t.phrase_mut(l);
+                            ph.doclist.zero_list();
+                            ph.mirror_list(ph.doclist.n_list);
                             next_row(p, csr, t, l)?;
                         }
                     }

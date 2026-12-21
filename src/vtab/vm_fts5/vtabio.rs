@@ -768,12 +768,15 @@ impl VtabIo<'_, '_, '_> {
         limit: Option<usize>,
     ) -> Result<Vec<Vec<Value>>> {
         let cookie = self.src()?.header().schema_cookie;
+        // The programs depend on PRAGMA trusted_schema (FROM_DDL).
+        let trusted = self.ctx.db_flags & crate::vm::codegen::vtab::SQLITE_TRUSTED_SCHEMA;
+        let key = format!("{trusted}:{sql}");
         let cached = self
             .cache
             .nested
             .borrow()
             .iter()
-            .find(|(c, s, _)| *c == cookie && s == sql)
+            .find(|(c, s, _)| *c == cookie && *s == key)
             .map(|(_, _, p)| Rc::clone(p));
         let prog = match cached {
             Some(p) => p,
@@ -795,7 +798,7 @@ impl VtabIo<'_, '_, '_> {
                 })?);
                 let mut n = self.cache.nested.borrow_mut();
                 n.retain(|(c, _, _)| *c == cookie);
-                n.push((cookie, String::from(sql), Rc::clone(&p)));
+                n.push((cookie, key, Rc::clone(&p)));
                 p
             }
         };
@@ -816,7 +819,7 @@ impl VtabIo<'_, '_, '_> {
         let sql = sql.replace(&format!("{z_db}."), "");
         let sql = ids_double_quoted(&sql);
         let src = self.src()?;
-        crate::vm::codegen::vtab::sqlite3_vtab_nested_prepare(src, &sql)
+        crate::vm::codegen::vtab::sqlite3_vtab_nested_prepare_from_ddl(src, &sql, self.ctx.db_flags)
     }
 }
 

@@ -1649,7 +1649,11 @@ impl VtabCursor for Fts5Cursor {
                 Some(r) => {
                     let z = mem_text(r);
                     match z {
-                        None => return Err(err(String::from("SQL logic error"))),
+                        // A NULL rank: SQLITE_ERROR, reported with `%s` of
+                        // the NULL text (empty).
+                        None => {
+                            return Err(err(String::from("parse error in rank function: ")));
+                        }
                         Some(z) => {
                             let zs = String::from_utf8_lossy(&z).into_owned();
                             match parse_rank(Some(&zs)) {
