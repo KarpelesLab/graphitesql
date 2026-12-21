@@ -23,6 +23,7 @@
 
 use crate::btree::ptrmap::{self, PtrmapType};
 use crate::btree::{BtreePage, PageType};
+use crate::format::DatabaseHeader;
 use crate::pager::PageSource;
 use alloc::format;
 use alloc::string::String;
@@ -56,6 +57,10 @@ pub(crate) struct PageAccounting<'a> {
     usable: usize,
     /// Whether the file is in auto-vacuum mode (pointer-map pages present).
     auto_vacuum: bool,
+    /// Whether the pointer-map pages are current. A write pager rebuilds
+    /// them only at commit, so inside a staged write transaction they still
+    /// describe the last committed tree and are not checked.
+    ptrmap_current: bool,
     /// First freelist trunk page, from the live page-1 header (offset 32).
     freelist_trunk: u32,
     /// Total freelist pages, from the live page-1 header (offset 36).
@@ -81,27 +86,37 @@ impl<'a> PageAccounting<'a> {
     /// another in-process connection may have committed since this
     /// connection's parsed-header snapshot was taken, and the page cache — but
     /// not that snapshot — is revalidated at statement boundaries.
+    ///
+    /// The exception is a write transaction staged on `src`: a write pager
+    /// keeps the header in memory and stamps it onto page 1 only at commit,
+    /// so mid-transaction page 1 still holds the freelist head/count from
+    /// before it (sqlite's pager updates page 1 in place, so it is current).
     pub(crate) fn new(src: &'a dyn PageSource, max_err: usize) -> PageAccounting<'a> {
         let n_page = src.page_count();
         let header = src.header();
+        let fields = |h: &DatabaseHeader| {
+            (
+                h.freelist_trunk,
+                h.freelist_count,
+                h.largest_root_page,
+                h.incremental_vacuum,
+            )
+        };
         let (freelist_trunk, freelist_count, largest_root_page, incremental_vacuum) =
-            match src.page(1) {
-                Ok(p) => {
+            match (src.staged_header(), src.page(1)) {
+                (Some(h), _) => fields(h),
+                (None, Ok(p)) => {
                     let d = p.data();
                     (be_u32(d, 32), be_u32(d, 36), be_u32(d, 52), be_u32(d, 64))
                 }
-                Err(_) => (
-                    header.freelist_trunk,
-                    header.freelist_count,
-                    header.largest_root_page,
-                    header.incremental_vacuum,
-                ),
+                (None, Err(_)) => fields(header),
             };
         let mut acct = PageAccounting {
             src,
             n_page,
             usable: src.usable_size(),
             auto_vacuum: largest_root_page != 0,
+            ptrmap_current: src.staged_header().is_none(),
             freelist_trunk,
             freelist_count,
             largest_root_page,
@@ -433,6 +448,9 @@ impl<'a> PageAccounting<'a> {
         prefix: &str,
         problems: &mut Vec<String>,
     ) {
+        if !self.ptrmap_current {
+            return;
+        }
         match self.ptrmap_get(key) {
             None => self.push(problems, format!("{prefix}Failed to read ptrmap key={key}")),
             Some((got_type, got_parent)) => {

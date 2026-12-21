@@ -95,6 +95,12 @@ pub trait PageSource {
     fn page(&self, number: u32) -> Result<Page>;
     /// The database header.
     fn header(&self) -> &DatabaseHeader;
+    /// The header of a write transaction staged on this source, which page 1
+    /// does not reflect until it commits (`None`, the default: page 1 is
+    /// current).
+    fn staged_header(&self) -> Option<&DatabaseHeader> {
+        None
+    }
     /// Usable bytes per page (page size minus reserved space).
     fn usable_size(&self) -> usize;
     /// Total number of pages.

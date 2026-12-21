@@ -3525,6 +3525,10 @@ impl PageSource for WritePager {
     fn header(&self) -> &DatabaseHeader {
         &self.header
     }
+    fn staged_header(&self) -> Option<&DatabaseHeader> {
+        // Page 1 keeps the old header until `commit` re-stamps it.
+        (!self.overlay.is_empty()).then_some(&self.header)
+    }
     fn usable_size(&self) -> usize {
         self.header.usable_size() as usize
     }
