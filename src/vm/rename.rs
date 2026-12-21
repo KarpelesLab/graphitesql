@@ -1261,7 +1261,9 @@ impl<'a> R<'a> {
                     !f
                 } =>
             {
-                Ok(())
+                // sqlite3ExprUnmapAndDelete: the unmap walk still prepares
+                // the CTEs of its subqueries (renameUnmapSelectCb).
+                self.walk_ctes(expr)
             }
             _ => {
                 let mut r = Ok(());
@@ -1282,12 +1284,136 @@ impl<'a> R<'a> {
         for o in &w.order_by {
             self.expr(&o.expr, sc)?;
         }
+        // The frame bounds are not resolved (resolveExprStep walks only the
+        // PARTITION BY / ORDER BY / FILTER of a window); the rename walk
+        // still visits them, preparing the CTEs of the subqueries it meets
+        // (`renameWalkWith`).
+        self.walk_frame_ctes(w)
+    }
+
+    /// The frame bounds of `w`, for [`walk_ctes`](Self::walk_ctes).
+    fn walk_frame_ctes(&mut self, w: &'a WindowSpec) -> RResult<()> {
         if let Some(f) = &w.frame {
             for b in [&f.start, &f.end] {
                 if let ast::FrameBound::Preceding(x) | ast::FrameBound::Following(x) = b {
-                    self.expr(x, sc)?;
+                    self.walk_ctes(x)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The walk of an expression that name resolution does not reach: the
+    /// subqueries in it are not prepared, but each CTE of theirs is
+    /// (`renameWalkWith`'s `sqlite3SelectPrep`).
+    fn walk_ctes(&mut self, e: &'a Expr) -> RResult<()> {
+        match e {
+            Expr::Subquery(s) | Expr::Exists { select: s, .. } => self.walk_select_ctes(s),
+            Expr::InSelect { expr, select, .. } => {
+                self.walk_ctes(expr)?;
+                self.walk_select_ctes(select)
+            }
+            Expr::Function {
+                args,
+                filter,
+                order_by,
+                over,
+                ..
+            } => {
+                for a in args {
+                    self.walk_ctes(a)?;
+                }
+                for o in order_by {
+                    self.walk_ctes(&o.expr)?;
+                }
+                if let Some(f) = filter {
+                    self.walk_ctes(f)?;
+                }
+                if let Some(w) = over {
+                    self.walk_window_ctes(w)?;
+                }
+                Ok(())
+            }
+            _ => {
+                let mut r = Ok(());
+                e.for_each_child(|c| {
+                    if r.is_ok() {
+                        r = self.walk_ctes(c);
+                    }
+                });
+                r
+            }
+        }
+    }
+
+    fn walk_window_ctes(&mut self, w: &'a WindowSpec) -> RResult<()> {
+        for p in &w.partition_by {
+            self.walk_ctes(p)?;
+        }
+        for o in &w.order_by {
+            self.walk_ctes(&o.expr)?;
+        }
+        self.walk_frame_ctes(w)
+    }
+
+    /// [`walk_ctes`](Self::walk_ctes) of an unprepared subquery.
+    fn walk_select_ctes(&mut self, sel: &'a Select) -> RResult<()> {
+        if !sel.ctes.is_empty() {
+            let saved = self.cur_with;
+            self.withs.push(WithFrame {
+                ctes: &sel.ctes,
+                busy: vec![None; sel.ctes.len()],
+                outer: self.cur_with,
+            });
+            self.cur_with = Some(self.withs.len() - 1);
+            let mut r = Ok(());
+            for c in &sel.ctes {
+                r = self.prep_select(&c.select, None).map(|_| ());
+                if r.is_err() {
+                    break;
+                }
+            }
+            self.cur_with = saved;
+            r?;
+        }
+        for arm in core::iter::once(sel).chain(sel.compound.iter().map(|(_, s)| s)) {
+            for c in &arm.columns {
+                if let ast::ResultColumn::Expr { expr, .. } = c {
+                    self.walk_ctes(expr)?;
+                }
+            }
+            if let Some(from) = &arm.from {
+                for t in core::iter::once(&from.first).chain(from.joins.iter().map(|j| &j.table)) {
+                    if let Some(s) = &t.subquery {
+                        self.walk_select_ctes(s)?;
+                    }
+                    for e in t.tvf_args.iter().flatten() {
+                        self.walk_ctes(e)?;
+                    }
+                }
+                for j in &from.joins {
+                    if let Some(on) = &j.on {
+                        self.walk_ctes(on)?;
+                    }
+                }
+            }
+            for e in arm
+                .where_clause
+                .iter()
+                .chain(arm.group_by.iter())
+                .chain(arm.having.iter())
+            {
+                self.walk_ctes(e)?;
+            }
+            for (_, w) in &arm.window_defs {
+                self.walk_window_ctes(w)?;
+            }
+        }
+        for o in &sel.order_by {
+            self.walk_ctes(&o.expr)?;
+        }
+        for e in sel.limit.iter().chain(sel.offset.iter()) {
+            self.walk_ctes(e)?;
         }
         Ok(())
     }
@@ -1913,11 +2039,12 @@ impl<'a> R<'a> {
 
     /// `renameWalkWith`: prepare and walk each CTE body of a walked select.
     fn walk_with(&mut self, ctes: &'a [Cte]) -> RResult<()> {
+        // `sqlite3WithPush`: the copy goes on top of the current WITH stack.
         let saved = self.cur_with;
         self.withs.push(WithFrame {
             ctes,
             busy: vec![None; ctes.len()],
-            outer: None,
+            outer: self.cur_with,
         });
         let f = self.withs.len() - 1;
         self.cur_with = Some(f);
@@ -2375,7 +2502,17 @@ impl<'a> R<'a> {
         let mut r = Ok(());
         for t in &ci.columns {
             if r.is_ok() {
-                r = self.expr(&t.expr, &sc);
+                // sqlite3StringToId: a string term names a column.
+                let e0 = match &t.expr {
+                    Expr::Collate { expr, .. } => &**expr,
+                    e => e,
+                };
+                r = match e0 {
+                    Expr::Literal(crate::sql::ast::Literal::Str(z)) => {
+                        self.column_ref(Some(key_of(e0)), &sc, None, None, z)
+                    }
+                    _ => self.expr(&t.expr, &sc),
+                };
             }
         }
         if let Some(w) = &ci.where_clause

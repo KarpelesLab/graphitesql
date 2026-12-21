@@ -4656,8 +4656,10 @@ impl Parser {
                 }
                 Pending::Binary(l, h, b) => {
                     // `sqlite3ExprAnd`: an AND with a literal `0` operand and no
-                    // function call on either side folds to `0` at parse time.
+                    // function call on either side folds to `0` at parse time
+                    // (not while parsing for ALTER TABLE: `!IN_RENAME_OBJECT`).
                     if b == BinaryOp::And
+                        && self.rename.is_none()
                         && (is_false_literal(&l) || is_false_literal(&left))
                         && !has_func(&l)
                         && !has_func(&left)
@@ -4768,7 +4770,12 @@ impl Parser {
             Token::Float(f) => Ok(Expr::Literal(Literal::Real(f))),
             // `expr ::= nm DOT nm`: a string names a table before a `.`.
             Token::Str(s) if self.check(&Token::Dot) => self.after_name(s, true, false),
-            Token::Str(s) => Ok(Expr::Literal(Literal::Str(s))),
+            Token::Str(s) => {
+                // tokenExpr maps every term token while parsing for ALTER
+                // TABLE (a string can name a column: sqlite3StringToId).
+                self.rename_map(&s, self.pos - 1);
+                Ok(Expr::Literal(Literal::Str(s)))
+            }
             Token::RawStr(b) => {
                 self.last_h = 2;
                 Ok(raw_text_literal(b))

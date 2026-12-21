@@ -1623,6 +1623,12 @@ pub fn sqlite3_where_right_join_loop(
     w: &mut WhereInfo,
     i_level: usize,
 ) -> Result<()> {
+    if p.sq.within_rj_subrtn >= 100 {
+        // A historical limit (not configurable).
+        let msg = String::from("too many RIGHT JOINs");
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
     let rj = w.levels[i_level].p_rj.clone().expect("right join");
     let i_from = w.levels[i_level].i_from as usize;
     let item = w.p_tab_list.a[i_from].clone();

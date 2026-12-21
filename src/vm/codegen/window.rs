@@ -829,27 +829,88 @@ fn set_eph_tab(e: &mut Expr, i_eph: i32, tab: &Rc<Table>) {
 }
 
 /// `disallowAggregatesInOrderByCb`: an aggregate in the ORDER BY of a
-/// non-aggregate window query.
-fn disallow_aggregates(e: &Expr, err: &mut Option<String>) {
-    if e.op == TK_AGG_FUNCTION && e.p_agg_info == 0 {
+/// non-aggregate window query (also inside a subquery of that ORDER BY,
+/// when it aggregates over this query: `op2` is the walker depth).
+fn disallow_aggregates(e: &Expr, depth: u8, err: &mut Option<String>) {
+    if e.op == TK_AGG_FUNCTION && e.p_agg_info == 0 && e.op2 == depth && err.is_none() {
         *err = Some(alloc::format!(
             "misuse of aggregate: {}()",
             e.u_token.as_deref().unwrap_or("")
         ));
     }
-    if e.x_select.is_some() {
-        return;
-    }
     if let Some(l) = e.p_left.as_deref() {
-        disallow_aggregates(l, err);
+        disallow_aggregates(l, depth, err);
     }
     if let Some(r) = e.p_right.as_deref() {
-        disallow_aggregates(r, err);
+        disallow_aggregates(r, depth, err);
     }
     if let Some(list) = e.x_list.as_ref() {
-        for it in &list.a {
-            disallow_aggregates(&it.p_expr, err);
+        disallow_aggregates_list(list, depth, err);
+    }
+    if let Some(sel) = e.x_select.as_deref() {
+        disallow_aggregates_select(sel, depth + 1, err);
+    }
+    if e.has(EP_WinFunc)
+        && let Some(w) = e.y_win.as_deref()
+    {
+        for l in [w.p_partition.as_ref(), w.p_order_by.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            disallow_aggregates_list(l, depth, err);
         }
+        for x in [
+            w.p_filter.as_deref(),
+            w.p_start.as_deref(),
+            w.p_end.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            disallow_aggregates(x, depth, err);
+        }
+    }
+}
+
+fn disallow_aggregates_list(list: &ExprList, depth: u8, err: &mut Option<String>) {
+    for it in &list.a {
+        disallow_aggregates(&it.p_expr, depth, err);
+    }
+}
+
+/// `sqlite3WalkSelect` with `sqlite3WalkerDepthIncrease` (the caller
+/// passes the increased depth).
+fn disallow_aggregates_select(sel: &Select, depth: u8, err: &mut Option<String>) {
+    let mut arm = Some(sel);
+    while let Some(s) = arm {
+        disallow_aggregates_list(&s.p_e_list, depth, err);
+        for x in [s.p_where.as_ref(), s.p_having.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            disallow_aggregates(x, depth, err);
+        }
+        for l in [s.p_group_by.as_ref(), s.p_order_by.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            disallow_aggregates_list(l, depth, err);
+        }
+        if let Some((a, b)) = &s.p_limit {
+            disallow_aggregates(a, depth, err);
+            if let Some(b) = b {
+                disallow_aggregates(b, depth, err);
+            }
+        }
+        for it in &s.p_src.a {
+            if let Some(sub) = it.p_select.as_deref() {
+                disallow_aggregates_select(sub, depth + 1, err);
+            }
+            if let Some(args) = &it.func_args {
+                disallow_aggregates_list(args, depth, err);
+            }
+        }
+        arm = s.p_prior.as_deref();
     }
 }
 
@@ -881,12 +942,12 @@ pub fn sqlite3_window_rewrite(p: &mut Parse, sel: &mut Select) -> Result<()> {
     if sel.sel_flags & SF_Aggregate == 0 {
         let mut err = None;
         if let Some(ob) = &sel.p_order_by {
-            for it in &ob.a {
-                disallow_aggregates(&it.p_expr, &mut err);
-            }
+            disallow_aggregates_list(ob, 0, &mut err);
         }
         if let Some(msg) = err {
-            p.error_msg(msg.clone());
+            // sqlite3ErrorMsg with `%s`: no error offset.
+            p.z_err_msg = Some(msg.clone());
+            p.err_offset = super::resolve::ErrOffset::None;
             return Err(Error::Error(msg));
         }
     }

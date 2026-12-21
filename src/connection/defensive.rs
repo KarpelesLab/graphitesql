@@ -81,6 +81,16 @@ impl Connection {
         Some(self.db_parts(db).0)
     }
 
+    /// `sqlite3ShadowTableName`: `name` is a shadow-table name of a virtual
+    /// table in the main or TEMP database.
+    fn shadow_name_anywhere(&self, name: &str) -> bool {
+        is_shadow_name(&self.schema, name)
+            || self
+                .temp_db
+                .as_ref()
+                .is_some_and(|d| is_shadow_name(&d.schema, name))
+    }
+
     fn is_shadow(&self, qual: Option<&str>, name: &str) -> bool {
         self.schema_for(qual, name)
             .is_some_and(|s| s.table(name).is_some() && is_shadow_name(s, name))
@@ -114,9 +124,25 @@ impl Connection {
             Statement::CreateIndex(ci) if self.is_shadow(ci.schema.as_deref(), &ci.table) => {
                 err(format!("table {} may not be indexed", ci.table))
             }
+            // sqlite3CheckObjectName (sqlite3ShadowTableName looks the
+            // virtual table up in any database).
+            Statement::CreateIndex(ci) if self.shadow_name_anywhere(&ci.name) => err(format!(
+                "object name reserved for internal use: {}",
+                ci.name
+            )),
+            Statement::CreateView(cv) if self.shadow_name_anywhere(&cv.name) => err(format!(
+                "object name reserved for internal use: {}",
+                cv.name
+            )),
             Statement::CreateTrigger(ct) => {
                 if self.is_shadow(None, &ct.table) {
                     return err("cannot create triggers on shadow tables".into());
+                }
+                if self.shadow_name_anywhere(&ct.name) {
+                    return err(format!(
+                        "object name reserved for internal use: {}",
+                        ct.name
+                    ));
                 }
                 for step in &ct.body {
                     let target = match step {

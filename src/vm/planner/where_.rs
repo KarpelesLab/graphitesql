@@ -2733,6 +2733,23 @@ pub fn where_check_if_bloom_filter_is_useful(w: &mut WhereInfo) {
 pub fn sqlite3_construct_bloom_filter(
     p: &mut Parse,
     w: &mut WhereInfo,
+    i_level: usize,
+    not_ready: Bitmask,
+) -> Result<()> {
+    // The filter is built from a scan of the table itself: no column is
+    // read from an index or fixed by a partial index (Parse.pIdxEpr and
+    // Parse.pIdxPartExpr are set aside).
+    let saved_epr = core::mem::take(&mut p.wh.p_idx_epr);
+    let saved_part = core::mem::take(&mut p.wh.p_idx_part_expr);
+    let r = construct_bloom_filter(p, w, i_level, not_ready);
+    p.wh.p_idx_epr = saved_epr;
+    p.wh.p_idx_part_expr = saved_part;
+    r
+}
+
+fn construct_bloom_filter(
+    p: &mut Parse,
+    w: &mut WhereInfo,
     mut i_level: usize,
     not_ready: Bitmask,
 ) -> Result<()> {
@@ -3365,20 +3382,43 @@ impl CoveringIndexCheck<'_> {
         if !self.terms.contains(&(e as *const Expr)) {
             return false;
         }
-        let Some(mut part) = self
+        let Some(part) = self
             .exprs
             .as_ref()
             .and_then(|x| x.p_part_idx_where.as_ref())
         else {
             return false;
         };
-        while part.op == TK_AND {
-            if sqlite3_expr_compare(Some(e), Some(part.right()), self.i_tab_cur) == 0 {
-                return true;
+        // The walk is over the select's own WHERE clause, whose terms
+        // exprAnalyze did not commute (the C tree shares the nodes): a
+        // `constant = column` term is also tried as `column = constant`.
+        let commuted = (matches!(e.op, TK_EQ | TK_IS | TK_NE) || (TK_GT..=TK_GE).contains(&e.op))
+            .then_some((e.p_left.as_deref(), e.p_right.as_deref()))
+            .and_then(|(l, r)| Some((l?, r?)))
+            .filter(|(l, r)| {
+                r.op == TK_COLUMN
+                    && r.i_table == self.i_tab_cur
+                    && !(l.op == TK_COLUMN && l.i_table == self.i_tab_cur)
+            })
+            .map(|_| {
+                let mut c = e.clone();
+                core::mem::swap(&mut c.p_left, &mut c.p_right);
+                if c.op >= TK_GT {
+                    c.op = ((c.op - TK_GT) ^ 2) + TK_GT;
+                }
+                c
+            });
+        let implied = |e: &Expr| {
+            let mut part = part;
+            while part.op == TK_AND {
+                if sqlite3_expr_compare(Some(e), Some(part.right()), self.i_tab_cur) == 0 {
+                    return true;
+                }
+                part = part.left();
             }
-            part = part.left();
-        }
-        sqlite3_expr_compare(Some(e), Some(part), self.i_tab_cur) == 0
+            sqlite3_expr_compare(Some(e), Some(part), self.i_tab_cur) == 0
+        };
+        implied(e) || commuted.as_ref().is_some_and(implied)
     }
 
     /// `exprIsCoveredByIndex`.

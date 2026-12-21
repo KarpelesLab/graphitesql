@@ -634,6 +634,8 @@ struct JsonEachCursor {
     json: Value,
     /// The `root` column.
     root: Value,
+    /// A malformed JSONB document, walked node by node as json.c does.
+    walk: Option<crate::func::json::JsonbWalk>,
 }
 
 impl VtabModule for JsonEachVtab {
@@ -691,6 +693,7 @@ impl VtabModule for JsonEachVtab {
             i_rowid: 0,
             json: Value::Null,
             root: Value::Null,
+            walk: None,
         }))
     }
 }
@@ -720,6 +723,7 @@ impl VtabCursor for JsonEachCursor {
     ) -> Result<()> {
         self.rows.clear();
         self.i_rowid = 0;
+        self.walk = None;
         if idx_num == 0 || argv.is_empty() {
             return Ok(());
         }
@@ -741,7 +745,15 @@ impl VtabCursor for JsonEachCursor {
             }
             path = Some(z);
         }
-        self.rows = crate::func::json::json_tvf_rows(self.recursive, &doc, path.as_deref())?;
+        self.walk = crate::func::json::JsonbWalk::for_malformed(
+            self.recursive,
+            self.jsonb,
+            &doc,
+            path.as_deref(),
+        );
+        if self.walk.is_none() {
+            self.rows = crate::func::json::json_tvf_rows(self.recursive, &doc, path.as_deref())?;
+        }
         self.json = match &doc {
             Value::Blob(_) => doc.clone(),
             other => Value::Text(crate::func::ops::to_text(other).into()),
@@ -750,14 +762,31 @@ impl VtabCursor for JsonEachCursor {
         Ok(())
     }
     fn next(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
+        if let Some(w) = &mut self.walk {
+            return w.next();
+        }
         self.i_rowid += 1;
         Ok(())
     }
     fn eof(&self) -> bool {
-        self.i_rowid >= self.rows.len()
+        match &self.walk {
+            Some(w) => w.eof(),
+            None => self.i_rowid >= self.rows.len(),
+        }
     }
     /// `jsonEachColumn`.
     fn column(&mut self, _ctx: &mut VtabCtx<'_, '_>, i: i32, out: &mut Mem) -> Result<()> {
+        if let Some(w) = &mut self.walk
+            && (0..=7).contains(&i)
+        {
+            let (v, sub) = w.column(i)?;
+            out.set_value(&v);
+            if sub {
+                out.e_subtype = JSON_SUBTYPE;
+                out.flags |= MEM_SUBTYPE;
+            }
+            return Ok(());
+        }
         let Some(row) = self.rows.get(self.i_rowid) else {
             return Ok(());
         };
@@ -788,6 +817,9 @@ impl VtabCursor for JsonEachCursor {
         Ok(())
     }
     fn rowid(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<i64> {
+        if let Some(w) = &self.walk {
+            return Ok(w.rowid());
+        }
         Ok(self.i_rowid as i64)
     }
 }

@@ -369,9 +369,11 @@ impl Connection {
         let auto_commit = !self.in_tx && self.open_savepoints == 0;
         let journal_dbs = self.vm_journal_dbs();
         // The `db->flags` the ALTER TABLE functions read. graphitesql keeps
-        // `legacy_alter_table` and `writable_schema` off.
+        // `writable_schema` off.
         let rename_flags = vm::rename::RenameFlags {
-            legacy_alter: false,
+            legacy_alter: self.vm_pragma.borrow().flags
+                & vm::codegen::pragma::db_flags::SQLITE_LegacyAlter
+                != 0,
             foreign_keys: self.foreign_keys,
             writable_schema: false,
             dqs_dml: self.dqs_dml(),

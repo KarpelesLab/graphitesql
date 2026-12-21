@@ -1096,6 +1096,20 @@ fn create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> {
     {
         i_db = 1;
     }
+    // A TEMP index: sqlite3FixSrcList does not pin the table to TEMP, so
+    // sqlite3LocateTableItem finds a table of another database, which is
+    // an error.
+    if i_db == 1
+        && p.db_schema(1).find_table(&ci.table).is_none()
+        && let Ok(super::build::Located::Table(t)) =
+            super::build::sqlite3_locate_db(p, None, &ci.table)
+        && t.i_db != 1
+    {
+        return Err(Error::Error(format!(
+            "cannot create a TEMP index on non-TEMP table \"{}\"",
+            t.name
+        )));
+    }
     // sqlite3FixSrcList + sqlite3LocateTableItem: the table must be in
     // database `i_db`.
     let tab = match p.db_schema(i_db).find_table(&ci.table) {
@@ -1108,6 +1122,8 @@ fn create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> {
                 )));
             }
             return Err(match find_table_obj_in(p, i_db, &ci.table) {
+                // A TEMP index looks its table up in every database.
+                None if i_db == 1 => Error::Error(format!("no such table: {}", ci.table)),
                 None => Error::Error(format!("no such table: {}.{}", p.db_name(i_db), ci.table)),
                 Some(o) if o.obj_type == ObjectType::View => {
                     Error::Error(String::from("views may not be indexed"))

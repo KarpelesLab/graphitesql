@@ -2679,3 +2679,348 @@ fn json_tree_walk(
         _ => {}
     }
 }
+
+// ---------------------------------------------------------------------
+// json_each / json_tree over a JSONB blob that is not well formed: json.c's
+// cursor walks the blob node by node (jsonEachFilter / jsonEachNext /
+// jsonEachColumn), so the rows before a malformed node are returned and the
+// error surfaces only when the walk (or a column) reaches it.
+// ---------------------------------------------------------------------
+
+/// `jsonbPayloadSize`: the header size `n` and payload size `sz` of the
+/// node at `i`; `n == 0` when the node does not fit in the blob.
+fn jsonb_payload_size(b: &[u8], i: usize) -> (usize, usize) {
+    let Some(&h) = b.get(i) else {
+        return (0, 0);
+    };
+    let x = h >> 4;
+    let (n, sz) = match x {
+        0..=11 => (1, x as usize),
+        12 => match b.get(i + 1) {
+            Some(&s) => (2, s as usize),
+            None => return (0, 0),
+        },
+        13 => {
+            if i + 2 >= b.len() {
+                return (0, 0);
+            }
+            (3, ((b[i + 1] as usize) << 8) | b[i + 2] as usize)
+        }
+        14 => {
+            if i + 4 >= b.len() {
+                return (0, 0);
+            }
+            let s = u32::from_be_bytes([b[i + 1], b[i + 2], b[i + 3], b[i + 4]]);
+            (5, s as usize)
+        }
+        _ => {
+            if i + 8 >= b.len() || b[i + 1..i + 5].iter().any(|&c| c != 0) {
+                return (0, 0);
+            }
+            let s = u32::from_be_bytes([b[i + 5], b[i + 6], b[i + 7], b[i + 8]]);
+            (9, s as usize)
+        }
+    };
+    if i + sz + n > b.len() {
+        return (0, 0);
+    }
+    (n, sz)
+}
+
+/// `jsonArgIsJsonb`: whether a BLOB argument is taken as JSONB (a header
+/// whose size spans exactly the blob) rather than as JSON text.
+pub(crate) fn jsonb_arg_is_jsonb(b: &[u8]) -> bool {
+    let Some(&c) = b.first() else {
+        return false;
+    };
+    if c & 0x0f > JSONB_OBJECT {
+        return false;
+    }
+    let (n, sz) = jsonb_payload_size(b, 0);
+    n > 0
+        && sz + n == b.len()
+        && (c & 0x0f > JSONB_FALSE || sz == 0)
+        && (sz > 7
+            || (c != 0x7b && c != 0x5b && !c.is_ascii_digit())
+            || Json::from_jsonb(b).is_some())
+}
+
+/// `jsonbType[]`.
+const JSONB_TYPE_NAME: [&str; 16] = [
+    "null", "true", "false", "integer", "integer", "real", "real", "text", "text", "text", "text",
+    "array", "object", "", "", "",
+];
+
+/// `JsonParent`.
+#[derive(Debug, Clone, Copy)]
+struct JsonbWalkParent {
+    i_head: usize,
+    i_value: usize,
+    i_end: usize,
+    i_key: i64,
+    n_path: usize,
+}
+
+/// `JsonEachCursor` over a JSONB blob, rooted at `$`.
+#[derive(Debug)]
+pub(crate) struct JsonbWalk {
+    blob: Vec<u8>,
+    recursive: bool,
+    /// `eMode == 2`: `jsonb_each` / `jsonb_tree`.
+    jsonb: bool,
+    i: usize,
+    i_end: usize,
+    e_type: u8,
+    parents: Vec<JsonbWalkParent>,
+    path: Vec<u8>,
+    i_rowid: i64,
+}
+
+fn malformed() -> crate::error::Error {
+    crate::error::Error::Error("malformed JSON".into())
+}
+
+impl JsonbWalk {
+    /// `jsonEachFilter` for a JSONB document with no ROOT argument (or
+    /// `$`). `None` when the document is not a malformed JSONB blob (the
+    /// materialized rows of [`json_tvf_rows`] apply).
+    pub(crate) fn for_malformed(
+        recursive: bool,
+        jsonb: bool,
+        doc: &Value,
+        path: Option<&str>,
+    ) -> Option<JsonbWalk> {
+        let Value::Blob(b) = doc else {
+            return None;
+        };
+        if !matches!(path, None | Some("$"))
+            || !jsonb_arg_is_jsonb(b)
+            || Json::from_jsonb(b).is_some()
+        {
+            return None;
+        }
+        let blob = b.to_vec();
+        let (n, sz) = jsonb_payload_size(&blob, 0);
+        let mut w = JsonbWalk {
+            recursive,
+            jsonb,
+            i: 0,
+            i_end: n + sz,
+            e_type: 0,
+            parents: Vec::new(),
+            path: b"$".to_vec(),
+            i_rowid: 0,
+            blob,
+        };
+        let t = w.blob[0] & 0x0f;
+        if t >= JSONB_ARRAY && !recursive {
+            w.i = n;
+            w.e_type = t;
+            w.parents.push(JsonbWalkParent {
+                i_head: n,
+                i_value: 0,
+                i_end: w.i_end,
+                i_key: 0,
+                n_path: 0,
+            });
+        }
+        Some(w)
+    }
+
+    /// `jsonEachEof`.
+    pub(crate) fn eof(&self) -> bool {
+        self.i >= self.i_end
+    }
+
+    /// The `rowid` column.
+    pub(crate) fn rowid(&self) -> i64 {
+        self.i_rowid
+    }
+
+    /// `jsonSkipLabel`.
+    fn skip_label(&self) -> usize {
+        if self.e_type == JSONB_OBJECT {
+            let (n, sz) = jsonb_payload_size(&self.blob, self.i);
+            let s = self.i + n + sz;
+            if s >= self.blob.len() { self.i } else { s }
+        } else {
+            self.i
+        }
+    }
+
+    fn type_at(&self, i: usize) -> u8 {
+        self.blob.get(i).map_or(0, |&c| c & 0x0f)
+    }
+
+    /// `jsonEachNext`.
+    pub(crate) fn next(&mut self) -> crate::error::Result<()> {
+        if self.recursive {
+            let mut level_change = false;
+            let i = self.skip_label();
+            let x = self.type_at(i);
+            let (n, sz) = jsonb_payload_size(&self.blob, i);
+            if n == 0 {
+                self.i = self.i_end;
+                return Err(malformed());
+            }
+            if x == JSONB_OBJECT || x == JSONB_ARRAY {
+                level_change = true;
+                let parent = JsonbWalkParent {
+                    i_head: self.i,
+                    i_value: i,
+                    i_end: i + n + sz,
+                    i_key: -1,
+                    n_path: self.path.len(),
+                };
+                if self.e_type != 0 && !self.parents.is_empty() {
+                    self.append_path_name();
+                }
+                self.parents.push(parent);
+                self.i = i + n;
+            } else {
+                self.i = i + n + sz;
+            }
+            while let Some(top) = self.parents.last() {
+                if self.i < top.i_end {
+                    break;
+                }
+                self.path.truncate(top.n_path);
+                self.parents.pop();
+                level_change = true;
+            }
+            if level_change {
+                self.e_type = match self.parents.last() {
+                    Some(p) => self.type_at(p.i_value),
+                    None => 0,
+                };
+            }
+        } else {
+            let i = self.skip_label();
+            let (n, sz) = jsonb_payload_size(&self.blob, i);
+            if n == 0 {
+                self.i = self.i_end;
+                return Err(malformed());
+            }
+            self.i = i + n + sz;
+        }
+        if self.e_type == JSONB_ARRAY
+            && let Some(p) = self.parents.last_mut()
+        {
+            p.i_key += 1;
+        }
+        self.i_rowid += 1;
+        Ok(())
+    }
+
+    /// `jsonAppendPathName`.
+    fn append_path_name(&mut self) {
+        if self.e_type == JSONB_ARRAY {
+            let k = self.parents.last().map_or(0, |p| p.i_key);
+            self.path
+                .extend_from_slice(alloc::format!("[{k}]").as_bytes());
+            return;
+        }
+        let (n, sz) = jsonb_payload_size(&self.blob, self.i);
+        let k = self.i + n;
+        let z = &self.blob[k.min(self.blob.len())..(k + sz).min(self.blob.len())];
+        let need_quote = z.is_empty()
+            || !z[0].is_ascii_alphabetic()
+            || z.iter().any(|c| !c.is_ascii_alphanumeric());
+        if need_quote {
+            let e_label = self.type_at(self.i);
+            self.path.extend_from_slice(b".\"");
+            let mut j = 0;
+            while j < z.len() {
+                let mut c = z[j];
+                if c == b'\\' && e_label != JSONB_TEXTRAW && j + 1 < z.len() {
+                    self.path.push(c);
+                    j += 1;
+                    c = z[j];
+                } else if c == b'"' || c == b'\\' {
+                    self.path.push(b'\\');
+                }
+                self.path.push(c);
+                j += 1;
+            }
+            self.path.push(b'"');
+        } else {
+            self.path.push(b'.');
+            self.path.extend_from_slice(z);
+        }
+    }
+
+    /// `jsonReturnFromBlob`.
+    fn return_from_blob(&self, i: usize, e_mode: u8) -> crate::error::Result<Value> {
+        let (n, sz) = jsonb_payload_size(&self.blob, i);
+        if n == 0 {
+            return Err(malformed());
+        }
+        let payload = &self.blob[i + n..i + n + sz];
+        let text = |p: &[u8]| Value::Text(String::from_utf8_lossy(p).into_owned().into());
+        match self.type_at(i) {
+            JSONB_NULL | JSONB_TRUE | JSONB_FALSE if sz != 0 => Err(malformed()),
+            JSONB_TEXT | JSONB_TEXTRAW => Ok(text(payload)),
+            JSONB_ARRAY | JSONB_OBJECT if e_mode == 2 => {
+                Ok(Value::Blob(self.blob[i..i + n + sz].to_vec()))
+            }
+            JSONB_NULL..=JSONB_OBJECT => match decode_jsonb(&self.blob[i..i + n + sz]) {
+                Some((j, _)) => Ok(j.to_sql()),
+                None => Err(malformed()),
+            },
+            _ => Err(malformed()),
+        }
+    }
+
+    /// `jsonEachColumn` for the eight visible columns; the flag is whether
+    /// the value carries the JSON subtype.
+    pub(crate) fn column(&mut self, col: i32) -> crate::error::Result<(Value, bool)> {
+        let e_mode = if self.jsonb { 2 } else { 1 };
+        let v = match col {
+            0 => {
+                if self.parents.is_empty() {
+                    Value::Null
+                } else if self.e_type == JSONB_OBJECT {
+                    self.return_from_blob(self.i, 1)?
+                } else if self.e_type == JSONB_ARRAY {
+                    Value::Integer(self.parents.last().map_or(0, |p| p.i_key))
+                } else {
+                    return Err(malformed());
+                }
+            }
+            1 => {
+                let i = self.skip_label();
+                let v = self.return_from_blob(i, e_mode)?;
+                return Ok((v, self.type_at(i) >= JSONB_ARRAY));
+            }
+            2 => {
+                let i = self.skip_label();
+                Value::Text(String::from(JSONB_TYPE_NAME[self.type_at(i) as usize]).into())
+            }
+            3 => {
+                let i = self.skip_label();
+                if self.type_at(i) < JSONB_ARRAY {
+                    self.return_from_blob(i, 1)?
+                } else {
+                    Value::Null
+                }
+            }
+            4 => Value::Integer(self.i as i64),
+            5 => match self.parents.last() {
+                Some(p) if self.recursive => Value::Integer(p.i_head as i64),
+                _ => Value::Null,
+            },
+            6 => {
+                let base = self.path.len();
+                if !self.parents.is_empty() {
+                    self.append_path_name();
+                }
+                let v = String::from_utf8_lossy(&self.path).into_owned();
+                self.path.truncate(base);
+                Value::Text(v.into())
+            }
+            7 => Value::Text(String::from_utf8_lossy(&self.path).into_owned().into()),
+            _ => Value::Null,
+        };
+        Ok((v, false))
+    }
+}

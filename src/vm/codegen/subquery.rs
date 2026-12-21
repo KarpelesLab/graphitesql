@@ -839,6 +839,11 @@ pub fn expand_expr_subqueries(p: &mut Parse, sel: &mut Select) -> Result<()> {
             walk_expand(p, o)?;
         }
     }
+    // sqlite3WalkSelectExpr: the WINDOW definitions (walked while the
+    // expander's sqlite3SelectPopWith is the select callback).
+    for w in &mut sel.p_win_defn {
+        walk_expand_window(p, w)?;
+    }
     // sqlite3WalkSelectFrom: the table-valued-function arguments.
     for it in &mut sel.p_src.a {
         if let Some(l) = &mut it.func_args {
@@ -850,9 +855,39 @@ pub fn expand_expr_subqueries(p: &mut Parse, sel: &mut Select) -> Result<()> {
     Ok(())
 }
 
+/// `walkWindowList` with the expander.
+fn walk_expand_window(p: &mut Parse, w: &mut super::window::Window) -> Result<()> {
+    for l in [w.p_order_by.as_mut(), w.p_partition.as_mut()]
+        .into_iter()
+        .flatten()
+    {
+        for it in &mut l.a {
+            walk_expand(p, &mut it.p_expr)?;
+        }
+    }
+    for x in [
+        w.p_filter.as_deref_mut(),
+        w.p_start.as_deref_mut(),
+        w.p_end.as_deref_mut(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk_expand(p, x)?;
+    }
+    Ok(())
+}
+
 /// `walkExpr` with the expander: expand every subquery inside `e`.
 fn walk_expand(p: &mut Parse, e: &mut Expr) -> Result<()> {
-    if e.has(EP_TokenOnly | EP_Leaf) || !e.has(EP_Subquery) {
+    if e.has(EP_WinFunc)
+        && let Some(w) = e.y_win.as_deref_mut()
+    {
+        walk_expand_window(p, w)?;
+    }
+    // A window function (EP_HasFunc propagates up to it) may hold a
+    // subquery in its window.
+    if e.has(EP_TokenOnly | EP_Leaf) || !e.has(EP_Subquery | EP_HasFunc) {
         return Ok(());
     }
     if let Some(l) = e.p_left.as_deref_mut() {
@@ -2579,6 +2614,7 @@ pub fn count_of_view_optimization(sel: &mut Select) -> bool {
         || e.x_list.is_some()
         || sel.p_src.a.len() != 1
         || e.has(EP_WinFunc)
+        || sel.sel_flags & SF_Correlated != 0
     {
         return false;
     }
@@ -2593,6 +2629,7 @@ pub fn count_of_view_optimization(sel: &mut Select) -> bool {
         if (x.op != TK_ALL && x.p_prior.is_some())
             || x.p_where.is_some()
             || x.p_limit.is_some()
+            || !x.p_win.is_empty()
             || x.sel_flags & (SF_Aggregate | SF_Distinct) != 0
         {
             return false;

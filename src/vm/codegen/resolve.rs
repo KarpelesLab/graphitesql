@@ -220,8 +220,10 @@ fn lookup_name(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> 
                         };
                         if !b_rowid {
                             if cnt > 0 {
-                                if !using_col {
-                                    // Ambiguous: cnt goes above 1.
+                                if !using_col || p_match == Some(idx) {
+                                    // Ambiguous: cnt goes above 1 (two
+                                    // tables, or this one item matching a
+                                    // USING term twice).
                                     fj_match = None;
                                 } else if jointype & JT_RIGHT == 0 {
                                     continue;

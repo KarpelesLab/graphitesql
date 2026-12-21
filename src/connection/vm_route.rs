@@ -612,13 +612,29 @@ impl Connection {
                 d.schema = d.schema.with_app_vtabs(&mods);
             }
         }
-        let plan = vm::planner::explain::sqlite3_prepare_eqp_db(
-            stmt,
-            schema,
+        // Compiled like the statement itself (the `db->flags` decide, e.g.,
+        // whether the foreign-key child scans are coded), with explain = 2.
+        let ctx = vm::codegen::PrepareCtx {
+            ignore_checks: self.ignore_check_constraints,
+            db_flags: self.vm_db_flags(),
+            sharable: self.shared_cache.is_some(),
+            pre_update_hook: self.session.borrow().is_some(),
             a_db,
-            self.vm_like_case(),
-            Some(self.vm_collations()),
-        )?;
+            app_funcs: self
+                .functions
+                .keys()
+                .chain(self.conn_functions.keys())
+                .cloned()
+                .collect(),
+            explain: 2,
+            conn_ext: Some(Rc::clone(&self.misc.ext)),
+            like_case: self.vm_like_case(),
+            app_aggs: self.aggregates.keys().cloned().collect(),
+            colls: Some(self.vm_collations()),
+            ..Default::default()
+        };
+        let prog = vm::codegen::sqlite3_prepare_ctx(stmt, schema, ctx)?;
+        let plan = vm::planner::explain::eqp_rows(&prog);
         Ok(QueryResult {
             columns: ["id", "parent", "notused", "detail"]
                 .iter()

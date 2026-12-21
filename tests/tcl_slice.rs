@@ -196,6 +196,9 @@ fn replay(file: &Path) -> CorpusResult {
                 }
             }
             Status::Fail if ok => r.now_passing.push(c.name.clone()),
+            Status::Fail if std::env::var_os("TCL_SLICE_SHOW_FAIL").is_some() => {
+                eprintln!("KNOWNFAIL {}", describe(&r.file, c, &o));
+            }
             _ => {}
         }
     }

@@ -10,7 +10,7 @@
 use super::Parse;
 use super::expr::*;
 use super::from;
-use super::resolve::{NameContext, sqlite3_resolve_expr_names};
+use super::resolve::{NC_AllowAgg, NC_UEList, NameContext, sqlite3_resolve_expr_names};
 use super::tree::*;
 use crate::error::{Error, Result};
 use crate::sql::ast;
@@ -279,6 +279,9 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
         return Ok(());
     }
     let old = core::mem::take(&mut sel.p_e_list);
+    // A `*` with nothing to expand is an error, but the loop goes on (the
+    // other terms are kept): the caller may report a later error instead.
+    let mut star_err = None;
     for item in old.a {
         if item.p_expr.op != TK_ASTERISK {
             sel.p_e_list.a.push(item);
@@ -294,16 +297,22 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
             }
         };
         let q = item.p_expr.u_token.as_deref();
-        from::select_expand_star(
+        let r = from::select_expand_star(
             p,
             sel.sel_flags,
             &sel.p_src,
             q,
             i_err_ofst,
             &mut sel.p_e_list,
-        )
-        .map_err(no_such_table_is_final)?;
+        );
+        if let Err(e) = r {
+            star_err = Some(no_such_table_is_final(e));
+            continue;
+        }
         set_ofst(&mut sel.p_e_list);
+    }
+    if let Some(e) = star_err {
+        return Err(e);
     }
     super::subquery::select_set_complex_result(sel);
     Ok(())
@@ -714,13 +723,17 @@ fn resolve_order_group_by(
 fn resolve_order_by_term_to_expr_list(p: &mut Parse, sel: &mut Select, e: &Expr) -> u16 {
     let mut dup = e.clone();
     let mut src = core::mem::take(&mut sel.p_src);
+    // NC_AllowAgg|NC_UEList: an aggregate term may match an aggregate
+    // result column, and the result set's AS-names are visible.
+    let saved_e_list = p.agg.p_e_list.replace(sel.p_e_list.clone());
     let rc = {
         let mut nc = NameContext {
             p_src_list: Some(&mut src),
-            nc_flags: 0,
+            nc_flags: NC_AllowAgg | NC_UEList,
         };
         sqlite3_resolve_expr_names(p, &mut nc, &mut dup)
     };
+    p.agg.p_e_list = saved_e_list;
     sel.p_src = src;
     // db->suppressErr: a failed resolution is just "no match".
     p.z_err_msg = None;

@@ -58,7 +58,13 @@ pub fn sqlite3_prepare_eqp_db(
         }
     }
     let v = p.finish_coding()?;
-    Ok(v.a_op
+    Ok(eqp_rows(&v))
+}
+
+/// The `EXPLAIN QUERY PLAN` rows of a program compiled with `explain = 2`:
+/// its `OP_Explain` opcodes.
+pub fn eqp_rows(v: &crate::vm::vdbe::Vdbe) -> Vec<EqpRow> {
+    v.a_op
         .iter()
         .filter(|op| op.opcode == OP_Explain)
         .map(|op| {
@@ -68,5 +74,5 @@ pub fn sqlite3_prepare_eqp_db(
             };
             (op.p1, op.p2, op.p3, z)
         })
-        .collect())
+        .collect()
 }

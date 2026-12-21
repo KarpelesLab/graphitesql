@@ -1214,9 +1214,9 @@ fn code_target_agg(p: &mut Parse, x: &Expr, target: i32) -> Result<i32> {
     if let Some(r) = super::aggregate::expr_code_agg(p, x, target)? {
         return Ok(r);
     }
-    // A TK_AGG_COLUMN in direct mode: fall through into TK_COLUMN.
-    let tab = x.y_tab.clone().expect("column has table");
-    sqlite3_expr_code_get_column(p, &tab, x.i_column as i32, x.i_table, target, x.op2)
+    // A TK_AGG_COLUMN in direct mode: fall through into TK_COLUMN (whose
+    // partial-index constant lookup applies too).
+    code_target_column(p, x, target)
 }
 
 /// The `TK_IN` arm of [`sqlite3_expr_code_target`], in a frame of its own

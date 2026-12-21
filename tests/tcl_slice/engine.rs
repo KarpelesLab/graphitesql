@@ -372,6 +372,13 @@ pub struct Gsql {
 
 const DB: &str = "test.db";
 
+/// The connection configuration the `sqlite3` shell applies.
+fn shell_config(c: &Connection) {
+    c.set_defensive(true);
+    c.set_dqs_dml(false);
+    c.set_dqs_ddl(false);
+}
+
 fn errmsg(e: &graphitesql::Error) -> String {
     use graphitesql::Error as E;
     match e {
@@ -383,6 +390,10 @@ fn errmsg(e: &graphitesql::Error) -> String {
         | E::Locked(m)
         | E::Constraint(m)
         | E::ConstraintCode(m, _) => m.clone(),
+        // A corruption error carries SQLite's own message (`database disk
+        // image is malformed`, `malformed database schema (…)`, an FTS5
+        // `missing row …`), as the shell reports it.
+        E::Corrupt(m) => m.clone(),
         E::Busy => "database is locked".into(),
         E::Unsupported(m) => (*m).to_string(),
         other => other.to_string(),
@@ -445,6 +456,11 @@ impl Gsql {
             Connection::create_vfs(&self.vfs, DB, 4096)
         };
         self.conn = c.ok();
+        // The oracle is the sqlite3 shell, which runs in defensive mode
+        // with no double-quoted string literals.
+        if let Some(c) = &self.conn {
+            shell_config(c);
+        }
     }
 
     fn stmt(
@@ -577,6 +593,9 @@ impl Engine for Gsql {
 
     fn memory(&mut self) {
         self.conn = Connection::open_memory().ok();
+        if let Some(c) = &self.conn {
+            shell_config(c);
+        }
     }
 
     fn delete(&mut self) {

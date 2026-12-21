@@ -642,40 +642,206 @@ pub fn sqlite3_match_e_name(
     Some(item.e_e_name == ENAME_ROWID)
 }
 
-/// `selectCheckOnClausesExpr` over the WHERE clause (one FROM level).
-fn check_on_expr(src: &SrcList, e: &Expr, i_join: i32) -> bool {
-    let mut i_join = i_join;
-    let has_right_join = src.a[0].jointype & JT_LTORJ != 0;
-    if (e.has(EP_OuterON) || (e.has(EP_InnerON) && has_right_join)) && i_join < 0 {
-        i_join = e.w_i_join;
+/// `CheckOnCtx`: one FROM clause of the `selectCheckOnClauses` walk.
+#[derive(Clone, Copy)]
+struct CheckOnCtx<'a> {
+    /// `pSrc`.
+    src: &'a SrcList,
+    /// `iJoin`: cursors must be left of this one, if not negative.
+    i_join: i32,
+    /// `bFuncArg`: checking a table-function argument.
+    b_func_arg: bool,
+    /// `pParent`.
+    parent: Option<&'a CheckOnCtx<'a>>,
+}
+
+/// `hasRightJoin`.
+fn has_right_join(src: &SrcList) -> bool {
+    src.a.first().is_some_and(|it| it.jointype & JT_LTORJ != 0)
+}
+
+/// `selectCheckOnClausesExpr` (and the walk below it). `Err(b_func_arg)`
+/// aborts the walk: the expression references a table to its right.
+fn check_on_expr(ctx: &CheckOnCtx<'_>, e: &Expr) -> core::result::Result<(), bool> {
+    if (e.has(EP_OuterON) || (e.has(EP_InnerON) && has_right_join(ctx.src))) && ctx.i_join < 0 {
+        let c2 = CheckOnCtx {
+            i_join: e.w_i_join,
+            ..*ctx
+        };
+        return check_on_expr(&c2, e);
     }
-    if e.op == TK_COLUMN
-        && i_join >= 0
-        && let Some(ii) = src.a.iter().position(|it| it.i_cursor == e.i_table)
-        && src.a[..ii].iter().any(|it| it.i_cursor == i_join)
+    if e.op == TK_COLUMN {
+        let i_tab = e.i_table;
+        let mut c = Some(ctx);
+        while let Some(x) = c {
+            if let Some(ii) = x.src.a.iter().position(|it| it.i_cursor == i_tab) {
+                if x.i_join >= 0 && x.src.a[..ii].iter().any(|it| it.i_cursor == x.i_join) {
+                    return Err(x.b_func_arg);
+                }
+                break;
+            }
+            c = x.parent;
+        }
+    }
+    if let Some(l) = e.p_left.as_deref() {
+        check_on_expr(ctx, l)?;
+    }
+    if let Some(r) = e.p_right.as_deref() {
+        check_on_expr(ctx, r)?;
+    }
+    if let Some(l) = &e.x_list {
+        check_on_list(ctx, l)?;
+    }
+    if let Some(sel) = e.x_select.as_deref() {
+        check_on_select(ctx, sel)?;
+    }
+    if e.has(EP_WinFunc)
+        && let Some(w) = e.y_win.as_deref()
     {
-        return false;
+        for l in [w.p_partition.as_ref(), w.p_order_by.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            check_on_list(ctx, l)?;
+        }
+        for x in [
+            w.p_filter.as_deref(),
+            w.p_start.as_deref(),
+            w.p_end.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            check_on_expr(ctx, x)?;
+        }
     }
-    e.p_left
-        .as_deref()
-        .is_none_or(|l| check_on_expr(src, l, i_join))
-        && e.p_right
-            .as_deref()
-            .is_none_or(|r| check_on_expr(src, r, i_join))
-        && e.x_list
-            .as_ref()
-            .is_none_or(|l| l.a.iter().all(|it| check_on_expr(src, &it.p_expr, i_join)))
+    Ok(())
+}
+
+fn check_on_list(ctx: &CheckOnCtx<'_>, l: &ExprList) -> core::result::Result<(), bool> {
+    l.a.iter().try_for_each(|it| check_on_expr(ctx, &it.p_expr))
+}
+
+/// `selectCheckOnClausesSelect` + `sqlite3WalkSelect`: a subquery with a
+/// FROM clause of its own is walked in a child context.
+fn check_on_select(ctx: &CheckOnCtx<'_>, sel: &Select) -> core::result::Result<(), bool> {
+    let mut arm = Some(sel);
+    while let Some(s) = arm {
+        if core::ptr::eq(&s.p_src, ctx.src) || s.p_src.a.is_empty() {
+            check_on_select_parts(ctx, s)?;
+        } else {
+            let c2 = CheckOnCtx {
+                src: &s.p_src,
+                i_join: -1,
+                b_func_arg: false,
+                parent: Some(ctx),
+            };
+            check_on_select_parts(&c2, s)?;
+        }
+        arm = s.p_prior.as_deref();
+    }
+    Ok(())
+}
+
+/// `sqlite3WalkSelectExpr` + `sqlite3WalkSelectFrom` of one SELECT.
+fn check_on_select_parts(ctx: &CheckOnCtx<'_>, s: &Select) -> core::result::Result<(), bool> {
+    check_on_list(ctx, &s.p_e_list)?;
+    if let Some(w) = &s.p_where {
+        check_on_expr(ctx, w)?;
+    }
+    if let Some(l) = &s.p_group_by {
+        check_on_list(ctx, l)?;
+    }
+    if let Some(h) = &s.p_having {
+        check_on_expr(ctx, h)?;
+    }
+    if let Some(l) = &s.p_order_by {
+        check_on_list(ctx, l)?;
+    }
+    if let Some((a, b)) = &s.p_limit {
+        check_on_expr(ctx, a)?;
+        if let Some(b) = b {
+            check_on_expr(ctx, b)?;
+        }
+    }
+    for it in &s.p_src.a {
+        if let Some(sub) = it.p_select.as_deref() {
+            check_on_select(ctx, sub)?;
+        }
+        if let Some(args) = &it.func_args {
+            check_on_list(ctx, args)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `sqlite3ProcessJoin` set `SF_OnToWhere`: an ON clause was moved
+/// into the WHERE clause, or a table-valued function with arguments is on
+/// the right of an outer join or to the left of one.
+fn on_to_where(src: &SrcList) -> bool {
+    let mut seen_tfunc = false;
+    for i in 0..src.a.len().saturating_sub(1) {
+        let (left, right) = (&src.a[i], &src.a[i + 1]);
+        let outer = right.jointype & JT_OUTER != 0;
+        if right.is_on {
+            return true;
+        }
+        if !seen_tfunc {
+            seen_tfunc = left.func_args.is_some();
+        }
+        if (right.func_args.is_some() && outer) || (seen_tfunc && outer) {
+            return true;
+        }
+    }
+    false
 }
 
 /// `sqlite3SelectCheckOnClauses`.
 pub fn sqlite3_select_check_on_clauses(p: &mut Parse, sel: &Select) -> Result<()> {
-    if sel.p_src.a.len() < 2 || !sel.p_src.a.iter().any(|it| it.is_on) {
+    if sel.p_src.a.len() < 2 || !on_to_where(&sel.p_src) {
         return Ok(());
     }
-    if let Some(w) = &sel.p_where
-        && !check_on_expr(&sel.p_src, w, -1)
-    {
-        let msg = "ON clause references tables to its right".to_string();
+    let mut ctx = CheckOnCtx {
+        src: &sel.p_src,
+        i_join: -1,
+        b_func_arg: false,
+        parent: None,
+    };
+    let mut r = match &sel.p_where {
+        Some(w) => check_on_expr(&ctx, w),
+        None => Ok(()),
+    };
+    // Table-function arguments attached to a virtual table on the RHS of
+    // an outer join are subject to similar constraints.
+    ctx.b_func_arg = true;
+    let n = sel.p_src.a.len();
+    for ii in 0..n {
+        if r.is_err() {
+            break;
+        }
+        let item = &sel.p_src.a[ii];
+        let Some(args) = &item.func_args else {
+            continue;
+        };
+        ctx.i_join = -1;
+        if item.jointype & (JT_LTORJ | JT_RIGHT) != 0 {
+            ctx.i_join = item.i_cursor;
+        } else if let Some(jj) = (ii + 1..n).find(|&jj| sel.p_src.a[jj].jointype & JT_OUTER != 0) {
+            ctx.i_join = sel.p_src.a[jj - 1].i_cursor;
+        }
+        if ctx.i_join >= 0 {
+            r = check_on_list(&ctx, args);
+        }
+    }
+    if let Err(func_arg) = r {
+        let msg = format!(
+            "{} references tables to its right",
+            if func_arg {
+                "table-function argument"
+            } else {
+                "ON clause"
+            }
+        );
         p.error_msg(msg.clone());
         return Err(Error::Error(msg));
     }

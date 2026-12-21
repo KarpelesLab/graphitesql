@@ -457,12 +457,13 @@ fn code_row_trigger(
     }
     r?;
     // A trigger body has no parameters (CREATE TRIGGER rejects them:
-    // "trigger cannot use variables", and so does the schema load), and its
-    // sub-parse never factors constants out (`okConstFactor` is off).
-    if sub.p_const_expr.is_some() || sub.vars.n_var != 0 {
-        return Err(super::internal_error(
-            "trigger body with constants or parameters",
-        ));
+    // "trigger cannot use variables", and so does the schema load). Its
+    // sub-parse starts with `okConstFactor` off, but
+    // sqlite3ExprCodeRunJustOnce turns it on: the constants factored out
+    // after that are never coded (codeRowTrigger ignores the sub-parse's
+    // pConstExpr), so their registers stay NULL, as in SQLite.
+    if sub.vars.n_var != 0 {
+        return Err(super::internal_error("trigger body with parameters"));
     }
     let oldmask = sub.trig.oldmask;
     let newmask = sub.trig.newmask;

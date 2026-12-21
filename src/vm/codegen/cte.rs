@@ -242,6 +242,26 @@ pub fn resolve_from_term_to_cte(p: &mut Parse, item: &mut SrcItem) -> Result<boo
         p.sq.with_stack = saved_with[..=wi].to_vec();
         if let Err(e) = r {
             p.sq.with_stack = saved_with;
+            // selectExpander drops a `*` that has no table to expand
+            // ("no tables specified") and goes on: the column-count check
+            // below then reports its own error, which replaces the first
+            // (sqlite3ErrorMsg keeps the last message).
+            if matches!(&e, Error::Error(m) if m == "no tables specified")
+                && let Some(names) = &cte.p_cols
+                && arms[0].p_src.a.is_empty()
+            {
+                let n_left = arms[0].p_e_list.a.len();
+                if n_left > 0 && n_left != names.len() {
+                    let msg = format!(
+                        "table {} has {} values for {} columns",
+                        cte.z_name,
+                        n_left,
+                        names.len()
+                    );
+                    p.z_err_msg = Some(msg.clone());
+                    return Err(Error::Error(msg));
+                }
+            }
             return Err(e);
         }
         let n_left = arms[0].p_e_list.a.len();

@@ -15,7 +15,8 @@ use crate::sql::token::{Token, tokenize};
 use crate::vm::opcodes::*;
 use crate::vm::vdbe::P4;
 use alloc::format;
-use alloc::string::String;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
 
 /// `BTREE_FILE_FORMAT`.
 const BTREE_FILE_FORMAT: i32 = 2;
@@ -239,13 +240,22 @@ fn sqlite3_alter_add_constraint(
             quote_q(Some(&t.obj.name))
         ),
     )?;
+    // The constraint's text runs to the end of the statement
+    // (alterRtrimFragment keeps the C comments after it).
+    let z_cons = match super::ddl::z_sql(p) {
+        Ok(z) => match z.rfind(z_cons) {
+            Some(at) => String::from(&z[at..rtrim_fragment_end(z, at + z_cons.len())]),
+            None => String::from(z_cons),
+        },
+        Err(_) => String::from(z_cons),
+    };
     super::ddl::sqlite3_nested_parse(
         p,
         &format!(
             "UPDATE \"{}\".sqlite_master SET sql = sqlite_add_constraint(sql, {}, -1) \
              WHERE type='table' AND tbl_name={} COLLATE nocase",
             quote_w(&t.z_db),
-            quote_q(Some(z_cons)),
+            quote_q(Some(&z_cons)),
             quote_q(Some(&t.obj.name))
         ),
     )?;
@@ -867,8 +877,14 @@ fn column_def_text(z: &str) -> Option<&str> {
         .take_while(|t| t.token != Token::Semicolon)
         .last()?
         .end;
-    // alterRtrimFragment: keep the C comments that follow it (up to the
-    // `;`); drop the spaces, `--` comments and an unterminated `/*`.
+    Some(&z[start..rtrim_fragment_end(z, last)])
+}
+
+/// The end of a fragment whose last token ends at `last`, as
+/// `alterRtrimFragment` trims the text up to the statement's `;`: the C
+/// comments that follow it are kept; the spaces, `--` comments and an
+/// unterminated `/*` are dropped.
+fn rtrim_fragment_end(z: &str, last: usize) -> usize {
     let b = z.as_bytes();
     let (mut k, mut end) = (last, last);
     while k < b.len() {
@@ -889,7 +905,7 @@ fn column_def_text(z: &str) -> Option<&str> {
             _ => break,
         }
     }
-    Some(&z[start..end])
+    end
 }
 
 /// `sqlite3ValueFromExpr` (without a function context) of a column's
@@ -914,6 +930,56 @@ fn default_value_is_null(e: &ast::Expr) -> Option<bool> {
 /// `ALTER TABLE … ADD [COLUMN] …` (`sqlite3AlterBeginAddColumn`, the parse
 /// actions of the column definition on a copy of the table, and
 /// `sqlite3AlterFinishAddColumn`).
+/// The error the reload of the table rewritten by `ADD COLUMN` meets when
+/// it resolves the new column's CHECK constraints (see the caller).
+fn add_column_check_error(
+    p: &mut Parse,
+    new: &crate::vm::schema::Table,
+    z_tab: &str,
+    col: &ast::ColumnDef,
+) -> Result<Option<String>> {
+    let checks: alloc::vec::Vec<&ast::Expr> = col
+        .constraints
+        .iter()
+        .filter_map(|k| match k {
+            ast::ColumnConstraint::Check(e, _) => Some(e),
+            _ => None,
+        })
+        .collect();
+    if checks.is_empty() {
+        return Ok(None);
+    }
+    let mut tab = new.clone();
+    tab.name = String::from(z_tab);
+    let tab = Rc::new(tab);
+    // The schema reload runs with the authorizer off (db->init.busy).
+    let x_auth = p.auth.x_auth.take();
+    let (saved_msg, saved_ofs) = (p.z_err_msg.take(), p.err_offset);
+    let mut err = None;
+    for e in checks {
+        if let Err(e) = super::ddl::resolve_self_reference(p, &tab, e, super::resolve::NC_IsCheck) {
+            err = Some(p.z_err_msg.clone().unwrap_or_else(|| match e {
+                Error::Error(m) | Error::ErrorAt(m, _) => m,
+                other => other.to_string(),
+            }));
+            break;
+        }
+    }
+    p.auth.x_auth = x_auth;
+    p.z_err_msg = saved_msg;
+    p.err_offset = saved_ofs;
+    Ok(err.map(|m| {
+        let unknown = m.strip_prefix("no such function: ").filter(|z| {
+            super::func::sqlite3_find_function(z, -2)
+                .is_none_or(|d| d.func_flags & super::func::SQLITE_FUNC_INTERNAL == 0)
+        });
+        match unknown {
+            Some(z) => format!("unknown function: {z}()"),
+            None => format!("error in table {z_tab} after add column: {m}"),
+        }
+    }))
+}
+
 fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef) -> Result<()> {
     // The table's stored CREATE TABLE (normalized by sqlite3EndTable:
     // `CREATE TABLE name(...)`, never AS SELECT) always takes apart; so does
@@ -967,13 +1033,9 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
         key_collations: alloc::vec::Vec::new(),
     };
     let max_col = usize::try_from(p.ddl.column_limit).unwrap_or(0);
-    let new = match crate::vm::schema::build_table(
-        &copy,
-        0,
-        &mut alloc::vec::Vec::new(),
-        Some(&*p),
-        max_col,
-    ) {
+    let built =
+        crate::vm::schema::build_table(&copy, 0, &mut alloc::vec::Vec::new(), Some(&*p), max_col);
+    let new = match built {
         Ok(t) => t,
         Err(crate::vm::schema::TableError::Parse(m) | crate::vm::schema::TableError::End(m)) => {
             return fail(p, m);
@@ -989,6 +1051,14 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
         Err(crate::vm::schema::TableError::Unmodelled) => return Err(unsupported()),
     };
     let p_col = new.a_col.last().ok_or_else(unsupported)?;
+    // The new column's CHECK constraints are only resolved when the
+    // rewritten CREATE TABLE is reloaded (renameReloadSchema), so an error
+    // there surfaces at run time as "error in table %s after add column:
+    // %s" (corruptSchema). A function that does not exist is not an error
+    // while the schema loads (unless it is internal-use-only): the
+    // quick_check scan raises "unknown function: %s()" when it codes the
+    // constraint.
+    let check_err = add_column_check_error(p, &new, &obj.name, col)?;
     // sqlite3AlterFinishAddColumn.
     if !auth_alter(p, z_db, &obj.name, None)? {
         return Ok(());
@@ -1091,6 +1161,12 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
                 &format!("SELECT sqlite_fail({}, 1)", quote_q(Some(&msg))),
             )?;
         }
+    }
+    if let Some(msg) = &check_err {
+        super::ddl::sqlite3_nested_parse(
+            p,
+            &format!("SELECT sqlite_fail({}, 1)", quote_q(Some(msg))),
+        )?;
     }
     rename_reload_schema(p, i_db, INITFLAG_ALTER_ADD);
     // Verify that the constraints are still satisfied: a scan of the whole

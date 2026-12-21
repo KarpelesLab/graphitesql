@@ -1262,9 +1262,14 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
                 continue;
             }
             if op.opcode == OP_Column || op.opcode == OP_Offset {
-                let x = match &pk {
-                    Some(pk) => pk.ai_column[op.p2 as usize],
-                    None => tab.storage_column_to_table(op.p2 as i16),
+                // where.c: OP_Offset's column number is not translated.
+                let x = if op.opcode == OP_Offset {
+                    op.p2 as i16
+                } else {
+                    match &pk {
+                        Some(pk) => pk.ai_column[op.p2 as usize],
+                        None => tab.storage_column_to_table(op.p2 as i16),
+                    }
                 };
                 let x = idx.table_column_to_index(x);
                 if x >= 0 {
