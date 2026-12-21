@@ -215,6 +215,28 @@ impl Schema {
         Ok(v)
     }
 
+    /// The [`memo`](Self::memo) entry `key`, if one of type `T` is present
+    /// (nothing is built).
+    pub fn memo_get<T: Any>(&self, key: &str) -> Option<Rc<T>> {
+        let v = Rc::clone(self.cur().memo.borrow().get(key)?);
+        v.downcast::<T>().ok()
+    }
+
+    /// Every [`memo`](Self::memo) entry of type `T` whose key starts with
+    /// `prefix`, in key order.
+    pub fn memo_values<T: Any>(&self, prefix: &str) -> Vec<Rc<T>> {
+        self.cur()
+            .memo
+            .borrow()
+            .range::<str, _>((
+                core::ops::Bound::Included(prefix),
+                core::ops::Bound::Unbounded,
+            ))
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .filter_map(|(_, v)| Rc::clone(v).downcast::<T>().ok())
+            .collect()
+    }
+
     /// Drop every [`memo`](Self::memo) entry (for a change outside the
     /// catalog that derived metadata depends on, e.g. a newly registered
     /// collating sequence).

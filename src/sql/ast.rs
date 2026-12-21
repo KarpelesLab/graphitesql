@@ -652,6 +652,12 @@ pub struct ColumnDef {
     pub type_name: Option<String>,
     /// Column constraints.
     pub constraints: Vec<ColumnConstraint>,
+    /// The declared type is a custom one (SQLite's `COLFLAG_HASTYPE`): not
+    /// one of the standard names `INT`, `INTEGER`, `REAL`, `TEXT`, `BLOB`,
+    /// `ANY` as `sqlite3AddColumn` recognises them (the whole type, quoted
+    /// at most once around all of it). `"int" x` is the custom type `int`,
+    /// reported as written; `"int"` is the standard `INT`.
+    pub custom_type: bool,
 }
 
 /// A referential action for a foreign key (`ON DELETE`/`ON UPDATE`).
@@ -802,6 +808,12 @@ pub struct CreateVirtualTable {
     /// The comma-separated module arguments, captured verbatim (empty when no
     /// parenthesized argument list was given).
     pub args: Vec<String>,
+    /// A parse error in the argument list or after it, as `(message, byte
+    /// offset)`: `sqlite3VtabBeginParse` (`sqlite3StartTable`) runs from the
+    /// reduction at the token after the module name, so its errors (unknown
+    /// database, the table already exists, …) outrank it; the executor
+    /// raises it once those checks pass. `args` is then incomplete.
+    pub deferred_error: Option<(String, Option<usize>)>,
 }
 
 /// When a trigger fires relative to its event.

@@ -2454,7 +2454,7 @@ impl<'v> VdbeExec<'v> {
             let m = &mut self.a_mem[r];
             m.apply_affinity(col.affinity);
             if m.flags & MEM_NULL == 0 {
-                let ct = strict_ctype(col.z_type.as_deref());
+                let ct = strict_ctype(col.std_type());
                 let bad = match ct {
                     1 => m.flags & MEM_BLOB == 0,
                     2 | 3 => m.flags & MEM_INT == 0,

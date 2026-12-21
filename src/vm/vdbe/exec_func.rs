@@ -433,55 +433,67 @@ impl VdbeExec<'_> {
     }
 }
 
-/// The number of characters (UTF-8 lead bytes) before the first NUL of
-/// `z` (lengthFunc's loop), eight bytes at a time.
+/// The number of characters before the first NUL of `z` (lengthFunc's
+/// loop): a byte below 0x80 is one character, and any other byte one
+/// character together with the continuation bytes (10xxxxxx) that follow
+/// it — so a stray continuation byte counts as a character of its own.
+/// Words of ASCII text are skipped eight bytes at a time.
 fn utf8_char_count(z: &[u8]) -> usize {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
-    let mut n = 0;
-    let (words, rest) = z.as_chunks::<8>();
-    for (k, w) in words.iter().enumerate() {
+    let mut i = 0;
+    let (words, _) = z.as_chunks::<8>();
+    for w in words {
         let x = u64::from_le_bytes(*w);
-        if x.wrapping_sub(LO) & !x & HI != 0 {
-            // A NUL in this word: finish byte by byte.
-            return n + z[8 * k..]
-                .iter()
-                .take_while(|&&b| b != 0)
-                .filter(|&&b| b & 0xc0 != 0x80)
-                .count();
+        // A NUL or a byte with bit 7 set: finish byte by byte.
+        if x.wrapping_sub(LO) & !x & HI != 0 || x & HI != 0 {
+            break;
         }
-        // Continuation bytes are 10xxxxxx: bit 7 set, bit 6 clear (none
-        // in ASCII text, so the count is skipped).
-        n += 8;
-        let cont = x & !(x << 1) & HI;
-        if cont != 0 {
-            n -= cont.count_ones() as usize;
+        i += 8;
+    }
+    let mut n = i;
+    while let Some(&c) = z.get(i) {
+        if c == 0 {
+            break;
+        }
+        i += 1;
+        n += 1;
+        if c >= 0x80 {
+            while z.get(i).is_some_and(|&b| b & 0xc0 == 0x80) {
+                i += 1;
+            }
         }
     }
-    n + rest
-        .iter()
-        .take_while(|&&b| b != 0)
-        .filter(|&&b| b & 0xc0 != 0x80)
-        .count()
+    n
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn utf8_char_count_matches_bytewise() {
+        // lengthFunc's loop, as written.
         let naive = |z: &[u8]| {
-            z.iter()
-                .take_while(|&&b| b != 0)
-                .filter(|&&b| b & 0xc0 != 0x80)
-                .count()
+            let (mut i, mut n) = (0, 0);
+            while i < z.len() && z[i] != 0 {
+                let c = z[i];
+                i += 1;
+                n += 1;
+                if c >= 0x80 {
+                    while i < z.len() && z[i] & 0xc0 == 0x80 {
+                        i += 1;
+                    }
+                }
+            }
+            n
         };
-        let samples: [&[u8]; 6] = [
+        let samples: [&[u8]; 7] = [
             b"",
             b"seven hundred and twelve thousand",
             "h\u{e9}llo w\u{f6}rld \u{1F600} \u{4e2d}\u{6587} and more text".as_bytes(),
             b"abcdefgh\0ijklmnop",
             b"abcdefghijk\0",
             &[0x80, 0xbf, 0xc3, 0xa9, 0xff, 0x7f, 0x01, 0x80, 0x00, 0x41],
+            b"<b>\x84</b>\x05<b>\x80</b>abcdefghijklmnop\xc3\xa9\xa9",
         ];
         for z in samples {
             for i in 0..=z.len() {

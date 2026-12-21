@@ -1511,3 +1511,138 @@ fn utf16_blob_text_in_concat_and_string_functions() {
         );
     }
 }
+
+/// join-35.1 / join-35.2: 37 nested scalar subqueries under 63 RIGHT JOINs
+/// reach SQLite's "too many RIGHT JOINs" before the native-stack guard (in
+/// an unoptimized build too), and plain deep subquery nesting works.
+#[test]
+fn too_many_right_joins_before_the_stack_limit() {
+    let mut sql = String::from("SELECT 1 FROM a AS ia1 RIGHT JOIN a AS ib1 ON 1");
+    for i in 2..=37 {
+        sql = format!("SELECT ({sql}) FROM a AS ia{i} RIGHT JOIN a AS ib{i} ON 1");
+    }
+    sql = format!("SELECT ({sql}) FROM a AS o0");
+    for i in 1..=63 {
+        sql.push_str(&format!(" RIGHT JOIN a AS o{i} ON 1"));
+    }
+    let mut deep = String::from("SELECT x FROM a");
+    for _ in 0..40 {
+        deep = format!("SELECT ({deep}) FROM a AS q JOIN a AS r ON 1");
+    }
+    check(
+        "join-35.1",
+        &format!("CREATE TABLE a(x); INSERT INTO a VALUES(1);\n{sql};\n{deep};\n"),
+    );
+}
+
+/// fts4content-6.2.2 / 6.2.8: DDL that leaves a virtual table alone keeps
+/// its connected instance (SQLite's `VTable` list survives it): the FTS4
+/// table still reads its content table's columns as it connected them, so
+/// a dropped or reshaped content table makes queries fail with
+/// "SQL logic error" rather than reconnecting.
+#[test]
+fn ddl_keeps_connected_virtual_tables() {
+    check(
+        "fts4content-6.2",
+        "CREATE TABLE t7(one, two);
+         CREATE VIRTUAL TABLE ft7 USING fts4(content=t7);
+         INSERT INTO t7 VALUES('A B', 'B A');
+         INSERT INTO t7 VALUES('C D', 'A A');
+         SELECT * FROM ft7;
+         DROP TABLE t7;
+         SELECT * FROM ft7;
+         CREATE TABLE t7(x, y);
+         INSERT INTO t7 VALUES('A B', 'B A');
+         INSERT INTO t7 VALUES('C D', 'A A');
+         SELECT * FROM ft7;
+         BEGIN; DROP TABLE t7; CREATE TABLE t7(one, two); COMMIT;
+         INSERT INTO t7 VALUES('A B', 'B A');
+         SELECT * FROM ft7;
+         CREATE TABLE other(z);
+         SELECT * FROM ft7;
+         DROP TABLE ft7;
+         CREATE VIRTUAL TABLE ft7 USING fts4(content=t7);
+         SELECT * FROM ft7;",
+    );
+}
+
+/// fts3snippet2-3.1: `length()` of a text that is not well-formed UTF-8
+/// counts a byte from 0x80 up together with the continuation bytes after
+/// it, so a stray continuation byte is a character of its own (a snippet
+/// of binary garbage was 2 characters short).
+#[test]
+fn length_of_malformed_utf8_text() {
+    check(
+        "fts3snippet2-3.1",
+        "SELECT length(CAST(x'3c623e843c2f623e05' AS TEXT)),
+                length(CAST(x'80bfc3a9ff7f0180' AS TEXT)),
+                length(CAST(x'41c3a9a9a942' AS TEXT)),
+                length(CAST(x'e282ac41' AS TEXT)),
+                length(CAST(x'6162636465666768848061' AS TEXT)),
+                length(CAST(x'61626364656667686162636465666768c3' AS TEXT));
+         CREATE VIRTUAL TABLE f USING fts3(b);
+         INSERT INTO f VALUES(x'056584058005650565');
+         SELECT length(snippet(f)), hex(snippet(f)) FROM f WHERE b MATCH x'056584058005650565';",
+    );
+}
+
+/// Custom column types (`COLFLAG_HASTYPE`): only a type that is, as a
+/// whole (quoted at most once around all of it), one of the standard names
+/// is a standard type, reported in its canonical spelling; `"int" x` is the
+/// custom type `int`, reported as written and refused by a STRICT table.
+#[test]
+fn custom_column_types() {
+    check(
+        "custom-type",
+        r#"CREATE TABLE t(a "int" x, b int, c "int", d INTEGER, e "x" "y", f [int],
+                       g `real`, h "INT" (5), i int(5), j "in""t", k [in"t]);
+           PRAGMA table_info(t);
+           CREATE VIEW v AS SELECT * FROM t;
+           PRAGMA table_info(v);
+           CREATE TABLE s(a "int", b "text" x) STRICT;
+           CREATE TABLE s1(a "int", b [real]) STRICT;
+           PRAGMA table_info(s1);
+           INSERT INTO s1 VALUES(1.5, 2);
+           CREATE TABLE s4(a INT) STRICT;
+           ALTER TABLE s4 ADD COLUMN b "int" x;
+           ALTER TABLE s4 ADD COLUMN c "real";
+           PRAGMA table_info(s4);
+           CREATE TABLE u(a "int" x, b "int");
+           INSERT INTO u VALUES('1', '2');
+           SELECT typeof(a), typeof(b) FROM u;
+           CREATE TABLE u2(a "int" x, b "int");
+           INSERT INTO u2 SELECT * FROM u;
+           PRAGMA integrity_check;"#,
+    );
+}
+
+/// A statement that fails with SQLITE_CORRUPT inside a transaction (here a
+/// CREATE VIEW whose stored text would not re-parse: "malformed database
+/// schema") sets `SQLITE_CorruptRdOnly`: later writes fail, and COMMIT
+/// fails and rolls the transaction back; ROLLBACK clears it.
+#[test]
+fn corrupt_error_in_a_transaction_fails_its_commit() {
+    check(
+        "view-29-commit",
+        "CREATE TABLE t(a);
+BEGIN;
+INSERT INTO t VALUES(1);
+CREATE VIEW IF NOT EXISTS IF AS SELECT null;
+SELECT * FROM t;
+INSERT INTO t VALUES(2);
+CREATE TABLE u(x);
+COMMIT;
+SELECT * FROM t;
+SELECT name FROM sqlite_master;
+BEGIN;
+INSERT INTO t VALUES(3);
+COMMIT;
+BEGIN;
+CREATE VIEW IF NOT EXISTS IF AS SELECT null;
+ROLLBACK;
+INSERT INTO t VALUES(4);
+SELECT * FROM t;
+PRAGMA integrity_check;
+",
+    );
+}

@@ -302,6 +302,41 @@ const CURATED: &[&str] = &[
     "EXPLAIN ALTER TABLE t1 RENAME COLUMN nosuch TO x;",
     "EXPLAIN ALTER TABLE t1 DROP COLUMN nosuch;",
     "EXPLAIN CREATE TRIGGER r1 AFTER INSERT ON t1 BEGIN SELECT 1; END;\nCREATE TRIGGER r1 AFTER INSERT ON t1 BEGIN SELECT 1; END;\nEXPLAIN CREATE TRIGGER r1 AFTER INSERT ON t1 BEGIN SELECT 1; END;",
+    // `EXPLAIN ANALYZE temp` lists the program that opens a fresh TEMP.
+    "EXPLAIN ANALYZE temp;",
+    // "subqueries prohibited" points at a parameter left operand.
+    "CREATE INDEX ix ON t1((?3 IS 1 IN (SELECT 1)));",
+    "CREATE INDEX ix ON t1((?3 IS b IN (SELECT 1)));",
+    "CREATE INDEX ix ON t1((:x COLLATE nocase IN (SELECT 1)));",
+    // Vector errors of code generation are recorded and coding goes on: a
+    // later RAISE() outside a trigger replaces the message.
+    "ATTACH +(1, 2) AS x KEY RAISE(IGNORE);",
+    "ATTACH 'f' AS x KEY 1 IN t2 IS RAISE(IGNORE);",
+    "SELECT (1, 2), RAISE(IGNORE);",
+    "SELECT (1, 2) IN (SELECT 1), 3;",
+    // A subquery's expansion error inside a function argument stands.
+    "DETACH coalesce(EXISTS(SELECT *), 1);",
+    "DETACH RAISE(IGNORE) < EXISTS(SELECT ALL v1.* EXCEPT SELECT *) -> a;",
+    // The WHEN clause's DISTINCT-window error is reduced at BEGIN, ahead of
+    // sqlite3BeginTrigger's checks.
+    "CREATE TRIGGER r9 BEFORE INSERT ON nosuch WHEN count(DISTINCT 1) OVER w BEGIN SELECT 1; END;",
+    "CREATE TRIGGER r9 BEFORE INSERT ON t1 WHEN count(DISTINCT 1) OVER w BEGIN SELECT 1; END;",
+    "CREATE TRIGGER r9 BEFORE INSERT ON t1 WHEN count(DISTINCT 1) OVER w BEGIN SELECT nosuch; END;",
+    // A trigger step's index hint is reduced at the token after it: a
+    // RETURNING / ORDER / LIMIT there is a syntax error first.
+    "CREATE TRIGGER r9 AFTER INSERT ON t1 BEGIN DELETE FROM t2 NOT INDEXED RETURNING a; END;",
+    "CREATE TRIGGER r9 AFTER INSERT ON t1 BEGIN DELETE FROM t2 INDEXED BY i1 RETURNING *; END;",
+    "CREATE TRIGGER r9 AFTER INSERT ON t1 BEGIN DELETE FROM t2 NOT INDEXED ORDER BY a; END;",
+    "CREATE TRIGGER r9 AFTER INSERT ON t1 BEGIN DELETE FROM t2 NOT INDEXED WHERE a RETURNING a; END;",
+    "CREATE TRIGGER r9 AFTER INSERT ON t1 BEGIN UPDATE t2 NOT INDEXED SET a=1 RETURNING a; END;",
+    // CREATE VIRTUAL TABLE: sqlite3VtabBeginParse's checks run at the token
+    // after the module name, ahead of an error in the arguments.
+    "CREATE VIRTUAL TABLE t1 USING do ( on ( 's' ) , if ( begin;",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS current_date . c USING t3 ( rows \"a\";",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS t1 USING m(a;",
+    "CREATE VIRTUAL TABLE t1 USING m(a) x;",
+    "CREATE VIRTUAL TABLE t1 USING m x;",
+    "CREATE VIRTUAL TABLE x USING fts4(a) x;",
 ];
 
 #[test]
@@ -812,15 +847,12 @@ fn errors_by_line(stderr: &str) -> BTreeMap<usize, String> {
 }
 
 /// Divergences of the default sweep that remain; the sweep fails if a
-/// change adds any. They are not the parser's: error offsets / quoting of
-/// `unknown database` and `already exists` in the DDL compiler, the order
-/// of semantic errors (a `RETURNING t.*` before `no such table`, the
-/// co-routine `VALUES` width check), errors raised from parse actions the
-/// AST does not model (sqlite3StartTable for `CREATE VIRTUAL TABLE` /
-/// `ALTER TABLE ADD COLUMN`), and the like.
-const KNOWN_DIVERGENCES: usize = 6;
+/// change adds any.
+const KNOWN_DIVERGENCES: usize = 0;
 
 #[test]
+// (While KNOWN_DIVERGENCES is 0 the bound is an exact match.)
+#[allow(clippy::absurd_extreme_comparisons)]
 fn grammar_sweep_matches_sqlite() {
     if !sqlite3_available() {
         eprintln!("sqlite3 not on PATH; skipping");

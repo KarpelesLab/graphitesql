@@ -1050,7 +1050,7 @@ fn pragma_table_info(p: &mut Parse, z_right: &str, z_db: Option<&str>, xinfo: bo
         let mut vals = alloc::vec![
             Load::I((i - n_hidden) as i32),
             Load::S(Some(&col.name)),
-            Load::S(Some(column_type(col.z_type.as_deref()))),
+            Load::S(Some(column_type(col))),
             Load::I(i32::from(col.not_null != OE_NONE)),
             Load::S(if is_hidden >= 2 {
                 None
@@ -1067,16 +1067,12 @@ fn pragma_table_info(p: &mut Parse, z_right: &str, z_db: Option<&str>, xinfo: bo
     Ok(())
 }
 
-/// `sqlite3ColumnType(pCol, "")`: a declared type that is one of the
-/// standard (STRICT) type names is kept in its canonical spelling.
-fn column_type(z: Option<&str>) -> &str {
-    match z {
-        None => "",
-        Some(z) => SQLITE_STD_TYPE
-            .iter()
-            .find(|s| s.eq_ignore_ascii_case(z))
-            .copied()
-            .unwrap_or(z),
+/// `sqlite3ColumnType(pCol, "")`: a custom type as written
+/// (COLFLAG_HASTYPE), a standard one in its canonical spelling.
+fn column_type(col: &crate::vm::schema::Column) -> &str {
+    match col.std_type() {
+        Some(z) => z,
+        None => col.z_type.as_deref().unwrap_or(""),
     }
 }
 
@@ -2352,7 +2348,7 @@ fn integrity_check_table(
             continue;
         }
         let e_ctype = if b_strict {
-            col_e_ctype(col.z_type.as_deref())
+            col_e_ctype(col.std_type())
         } else {
             0
         };

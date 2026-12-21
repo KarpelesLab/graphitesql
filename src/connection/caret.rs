@@ -42,22 +42,35 @@ pub(super) fn locate(stmt: &Statement, sql: &str, e: Error) -> Error {
         refs.statement(stmt);
         match refs.subqueries.first() {
             Some(Expr::InSelect { expr, .. }) => {
-                let mut start: Option<(usize, usize)> = None;
+                // The leftmost positioned leaf: a column reference or a
+                // parameter (whose token offset SQLite also records).
+                let toks = crate::sql::token::tokenize(sql).unwrap_or_default();
+                let mut start: Option<usize> = None;
                 crate::sql::ast::walk_shallow(expr, &mut |n| {
-                    if let Expr::Column {
-                        schema,
-                        table,
-                        span,
-                        ..
-                    } = n
-                        && let Some((s, _)) = span.0
-                        && start.is_none_or(|(b, _)| (s as usize) < b)
+                    let s = match n {
+                        Expr::Column {
+                            schema,
+                            table,
+                            span,
+                            ..
+                        } => span.0.map(|(s, _)| {
+                            let quals =
+                                usize::from(table.is_some()) + usize::from(schema.is_some());
+                            qualifier_start(sql, s as usize, quals)
+                        }),
+                        Expr::Parameter(p) => toks
+                            .iter()
+                            .find(|t| matches!(&t.token, crate::sql::token::Token::Param(q) if q == p))
+                            .map(|t| t.start),
+                        _ => None,
+                    };
+                    if let Some(s) = s
+                        && start.is_none_or(|b| s < b)
                     {
-                        let quals = usize::from(table.is_some()) + usize::from(schema.is_some());
-                        start = Some((s as usize, quals));
+                        start = Some(s);
                     }
                 });
-                Some(start.map_or(NO_OFFSET, |(s, q)| qualifier_start(sql, s, q)))
+                Some(start.unwrap_or(NO_OFFSET))
             }
             _ => Some(NO_OFFSET),
         }

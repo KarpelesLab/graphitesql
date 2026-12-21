@@ -180,17 +180,41 @@ fn check_supported(_s: &ast::Select) -> Result<()> {
 /// `selId`s number as in SQLite. The caller assigns `sel_id` (after the
 /// ORDER BY / LIMIT of the last arm of a compound).
 pub(crate) fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Result<Select> {
+    Ok(*select_new_boxed(p, s, is_values)?)
+}
+
+/// [`select_new`], on the heap: on the recursion path of nested subqueries
+/// (through a result column), so the clauses are converted by helpers.
+#[inline(never)]
+pub(crate) fn select_new_boxed(
+    p: &mut Parse,
+    s: &ast::Select,
+    is_values: bool,
+) -> Result<Box<Select>> {
     check_supported(s)?;
-    let mut sel = Select {
+    let mut sel = Box::new(Select {
         op: TK_SELECT,
         ..Select::default()
-    };
+    });
     if s.distinct {
         sel.sel_flags |= SF_Distinct;
     }
     if is_values {
         sel.sel_flags |= SF_Values;
     }
+    select_new_columns(p, s, is_values, &mut sel)?;
+    select_new_clauses(p, s, &mut sel)?;
+    Ok(sel)
+}
+
+/// The result list of [`select_new_boxed`].
+#[inline(never)]
+fn select_new_columns(
+    p: &mut Parse,
+    s: &ast::Select,
+    is_values: bool,
+    sel: &mut Select,
+) -> Result<()> {
     let mut n_star = 0;
     for rc in &s.columns {
         match rc {
@@ -229,6 +253,13 @@ pub(crate) fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Res
             }
         }
     }
+    Ok(())
+}
+
+/// The FROM, WHERE, GROUP BY, HAVING and WINDOW clauses of
+/// [`select_new_boxed`].
+#[inline(never)]
+fn select_new_clauses(p: &mut Parse, s: &ast::Select, sel: &mut Select) -> Result<()> {
     if let Some(f) = &s.from {
         // sqlite3SrcListAppendFromTerm: the FROM clause and its joins
         // (planner/joins area: from.rs). Cursors are assigned later, by
@@ -258,7 +289,7 @@ pub(crate) fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Res
     if !s.window_defs.is_empty() {
         sel.p_win_defn = super::window::window_defn_from_ast(&s.window_defs, &mut p.vars)?;
     }
-    Ok(sel)
+    Ok(())
 }
 
 /// `selectExpander` for one query core: open the FROM clause (assigning
@@ -1327,6 +1358,14 @@ fn parser_double_link_select(sel: &mut Select) {
 /// rightmost arm on top holding ORDER BY, LIMIT and the WITH clause.
 /// `selId`s are assigned in the order the grammar reduces each select.
 pub fn sqlite3_select_parse(p: &mut Parse, s: &ast::Select) -> Result<Select> {
+    Ok(*sqlite3_select_parse_boxed(p, s)?)
+}
+
+/// [`sqlite3_select_parse`], on the heap: it sits on the recursion path of
+/// nested subqueries, so its frame (and those of the parse actions it
+/// runs) is kept small.
+#[inline(never)]
+pub fn sqlite3_select_parse_boxed(p: &mut Parse, s: &ast::Select) -> Result<Box<Select>> {
     // WITH: the CTE bodies are parsed first (subqueries area).
     let with = super::cte::with_from_ast(p, &s.ctes)?;
     let r = select_parse_body(p, s);
@@ -1345,8 +1384,36 @@ enum OneSelect<'a> {
 }
 
 /// `selectnowith` + ORDER BY / LIMIT of [`sqlite3_select_parse`].
-fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
+#[inline(never)]
+fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Box<Select>> {
     // The arms, leftmost first, with their operators.
+    let arms_ast = select_arms_of(s)?;
+    let n = arms_ast.len();
+    // Parse actions, left to right. `cur` is the compound so far.
+    let mut cur: Option<Box<Select>> = None;
+    for (i, (a, op)) in arms_ast.iter().enumerate() {
+        let mut rhs = select_parse_arm(p, a, i, n)?;
+        cur = Some(match cur.take() {
+            None => rhs,
+            Some(mut lhs) => {
+                rhs.op = *op;
+                lhs.sel_flags &= !SF_MultiValue;
+                rhs.sel_flags &= !SF_MultiValue;
+                rhs.p_prior = Some(lhs);
+                rhs
+            }
+        });
+    }
+    let mut cur = cur.expect("at least one arm");
+    let last_is_core = matches!(&arms_ast[n - 1], (OneSelect::Core(_), _));
+    select_parse_tail(p, s, &mut cur, last_is_core)?;
+    Ok(cur)
+}
+
+/// The arms of the (possibly compound) `s`, leftmost first, with their
+/// operators.
+#[inline(never)]
+fn select_arms_of(s: &ast::Select) -> Result<Vec<(OneSelect<'_>, u8)>> {
     let mut arms_ast: Vec<(OneSelect, u8)> = Vec::with_capacity(1 + s.compound.len());
     let mut rest = &s.compound[..];
     if s.values_rows > 1 {
@@ -1377,52 +1444,57 @@ fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
         };
         arms_ast.push((one, tk));
     }
-    let n = arms_ast.len();
-    // Parse actions, left to right. `cur` is the compound so far.
-    let mut cur: Option<Select> = None;
-    for (i, (a, op)) in arms_ast.iter().enumerate() {
-        let mut rhs = match a {
-            OneSelect::Core(a) => {
-                let mut sel = select_new(p, a, a.values_rows > 0)?;
-                if i + 1 < n {
-                    sel.sel_id = super::subquery::next_sel_id(p);
-                }
-                sel
+    Ok(arms_ast)
+}
+
+/// The parse action of arm `i` (of `n`) of [`select_parse_body`].
+#[inline(never)]
+fn select_parse_arm(p: &mut Parse, a: &OneSelect<'_>, i: usize, n: usize) -> Result<Box<Select>> {
+    match a {
+        OneSelect::Core(a) => {
+            let mut sel = select_new_boxed(p, a, a.values_rows > 0)?;
+            if i + 1 < n {
+                sel.sel_id = super::subquery::next_sel_id(p);
             }
-            OneSelect::Values(rows) => {
-                let mut v = values_parse(p, rows)?;
-                if i > 0 && v.p_prior.is_some() {
-                    // A compound right-hand side becomes a FROM-clause
-                    // subquery: `SELECT * FROM (rhs)`.
-                    parser_double_link_select(&mut v);
-                    let mut w = Select {
-                        op: TK_SELECT,
-                        ..Select::default()
-                    };
-                    w.p_e_list.append(Expr::leaf(TK_ASTERISK));
-                    w.p_src.a.push(SrcItem {
-                        p_select: Some(Box::new(v)),
-                        i_cursor: -1,
-                        ..SrcItem::default()
-                    });
-                    w.sel_id = super::subquery::next_sel_id(p);
-                    v = w;
-                }
-                v
-            }
-        };
-        cur = Some(match cur.take() {
-            None => rhs,
-            Some(mut lhs) => {
-                rhs.op = *op;
-                lhs.sel_flags &= !SF_MultiValue;
-                rhs.sel_flags &= !SF_MultiValue;
-                rhs.p_prior = Some(Box::new(lhs));
-                rhs
-            }
-        });
+            Ok(sel)
+        }
+        OneSelect::Values(rows) => select_parse_values_arm(p, rows, i).map(Box::new),
     }
-    let mut cur = cur.expect("at least one arm");
+}
+
+/// A multi-row `VALUES` arm of [`select_parse_body`].
+#[inline(never)]
+fn select_parse_values_arm(p: &mut Parse, rows: &[&ast::Select], i: usize) -> Result<Select> {
+    let mut v = values_parse(p, rows)?;
+    if i > 0 && v.p_prior.is_some() {
+        // A compound right-hand side becomes a FROM-clause
+        // subquery: `SELECT * FROM (rhs)`.
+        parser_double_link_select(&mut v);
+        let mut w = Select {
+            op: TK_SELECT,
+            ..Select::default()
+        };
+        w.p_e_list.append(Expr::leaf(TK_ASTERISK));
+        w.p_src.a.push(SrcItem {
+            p_select: Some(Box::new(v)),
+            i_cursor: -1,
+            ..SrcItem::default()
+        });
+        w.sel_id = super::subquery::next_sel_id(p);
+        v = w;
+    }
+    Ok(v)
+}
+
+/// The ORDER BY and LIMIT of [`select_parse_body`] (`last_is_core`: the
+/// last arm is a `oneselect`, reduced after them).
+#[inline(never)]
+fn select_parse_tail(
+    p: &mut Parse,
+    s: &ast::Select,
+    cur: &mut Select,
+    last_is_core: bool,
+) -> Result<()> {
     let mut order_by: Option<ExprList> = None;
     if !s.order_by.is_empty() {
         let mut list = ExprList::default();
@@ -1454,13 +1526,13 @@ fn select_parse_body(p: &mut Parse, s: &ast::Select) -> Result<Select> {
         None => None,
     };
     // The last oneselect is reduced after its ORDER BY and LIMIT.
-    if let (OneSelect::Core(_), _) = &arms_ast[n - 1] {
+    if last_is_core {
         cur.sel_id = super::subquery::next_sel_id(p);
     }
-    parser_double_link_select(&mut cur);
+    parser_double_link_select(cur);
     cur.p_order_by = order_by;
     cur.p_limit = p_limit;
-    Ok(cur)
+    Ok(())
 }
 
 /// Whether `convertCompoundSelectToSubquery` rewrites `p`: a compound

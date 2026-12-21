@@ -915,6 +915,9 @@ pub fn sqlite3_create_virtual_table(p: &mut Parse, cvt: &ast::CreateVirtualTable
         ddl::check_object_name(&cvt.name)?;
     }
     let z_db = String::from(p.db_name(i_db));
+    // The parse goes on past sqlite3VtabBeginParse unless it failed: an
+    // error in the arguments is raised then.
+    let deferred = &cvt.deferred_error;
     if !auth_check(
         p,
         action::INSERT,
@@ -922,12 +925,13 @@ pub fn sqlite3_create_virtual_table(p: &mut Parse, cvt: &ast::CreateVirtualTable
         None,
         Some(&z_db),
     )? {
-        return Ok(());
+        return ddl::raise_deferred(deferred);
     }
     if let Some(o) = ddl::find_table_obj_in(p, i_db, &cvt.name) {
         if !cvt.if_not_exists {
             return Err(ddl::already_exists(p, o, "table"));
         }
+        ddl::raise_deferred(deferred)?;
         p.code_verify_schema(i_db);
         ddl::sqlite3_force_not_read_only(p);
         return Ok(());
@@ -949,8 +953,9 @@ pub fn sqlite3_create_virtual_table(p: &mut Parse, cvt: &ast::CreateVirtualTable
         Some(&cvt.module),
         Some(&z_db),
     )? {
-        return Ok(());
+        return ddl::raise_deferred(deferred);
     }
+    ddl::raise_deferred(deferred)?;
     // sqlite3VtabFinishParse
     p.may_abort();
     let z_stmt = format!(

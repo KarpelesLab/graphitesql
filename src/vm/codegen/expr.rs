@@ -1237,10 +1237,18 @@ fn code_target_in(p: &mut Parse, x: &Expr, target: i32) -> Result<i32> {
 /// The `TK_VECTOR` arm of [`sqlite3_expr_code_target`], in a frame of its own
 /// (the recursion through an operand does not hold its locals).
 #[inline(never)]
-fn code_target_vector(p: &mut Parse, _x: &Expr, _target: i32) -> Result<i32> {
-    let msg = alloc::string::String::from("row value misused");
-    p.error_msg(msg.clone());
-    Err(Error::Error(msg))
+fn code_target_vector(p: &mut Parse, _x: &Expr, target: i32) -> Result<i32> {
+    // sqlite3ErrorMsg and `break`: the coding goes on, so a later error
+    // (a RAISE() outside a trigger) replaces the message.
+    soft_error(p, alloc::string::String::from("row value misused"));
+    Ok(target)
+}
+
+/// A code-generation error SQLite records with `sqlite3ErrorMsg` and then
+/// goes on coding (the last message wins): the statement fails in
+/// `finish_coding` unless a later error is returned first.
+pub(super) fn soft_error(p: &mut Parse, msg: alloc::string::String) {
+    p.z_err_msg = Some(msg);
 }
 
 /// The `TK_SELECT | TK_EXISTS` arm of [`sqlite3_expr_code_target`], in a frame of its own
@@ -1437,9 +1445,8 @@ fn code_vector_compare(p: &mut Parse, e: &Expr, dest: i32, op: u8, p5: u8) -> Re
     let addr_done = p.make_label();
     let is_commuted = e.has(EP_Commuted);
     if n_left != sqlite3_expr_vector_size(right) {
-        let msg = alloc::string::String::from("row value misused");
-        p.error_msg(msg.clone());
-        return Err(Error::Error(msg));
+        soft_error(p, alloc::string::String::from("row value misused"));
+        return Ok(());
     }
     let mut opx = match op {
         TK_LE => TK_LT,
@@ -2168,7 +2175,15 @@ pub fn sqlite3_expr_code_in(
     dest_if_null: i32,
 ) -> Result<()> {
     let left = e.left();
-    sqlite3_expr_check_in(p, e)?;
+    // `if( sqlite3ExprCheckIN(pParse, pExpr) ) return;`
+    match sqlite3_expr_check_in(p, e) {
+        Ok(()) => {}
+        Err(Error::Error(m)) => {
+            soft_error(p, m);
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    }
     let z_aff = expr_in_affinity(e);
     let n_vector = sqlite3_expr_vector_size(left) as usize;
     let mut ai_map = alloc::vec![0i32; n_vector];

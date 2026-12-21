@@ -1119,7 +1119,16 @@ fn walk_expr_list(p: &mut Parse, nc: &mut NameContext, list: Option<&mut ExprLis
         for it in &mut list.a {
             match resolve_expr_step(p, nc, &mut it.p_expr) {
                 Ok(()) => {}
-                Err(Error::Error(_)) => break,
+                Err(Error::Error(m)) => {
+                    // The walk stops, but the error stands (`pParse->nErr`):
+                    // one raised outside `nc_error` (a subquery's
+                    // expansion) is recorded for sqlite3ResolveExprNames.
+                    if p.agg.n_nc_err == 0 {
+                        p.z_err_msg = Some(m);
+                        p.agg.n_nc_err += 1;
+                    }
+                    break;
+                }
                 Err(e) => return Err(e),
             }
         }

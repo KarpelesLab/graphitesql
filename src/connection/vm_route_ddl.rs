@@ -124,10 +124,14 @@ impl Connection {
     /// program that may have changed them (`OP_ParseSchema`).
     fn vm_reload_aux_schemas(&mut self) -> Result<()> {
         if let Some(t) = &mut self.temp_db {
-            t.schema = Schema::read(t.backend.source())?;
+            let fresh = Schema::read(t.backend.source())?;
+            vm::schema::VmSchema::carry_vtabs(&t.schema, &fresh);
+            t.schema = fresh;
         }
         for d in &mut self.attached {
-            d.schema = Schema::read(d.backend.source())?;
+            let fresh = Schema::read(d.backend.source())?;
+            vm::schema::VmSchema::carry_vtabs(&d.schema, &fresh);
+            d.schema = fresh;
         }
         Ok(())
     }
@@ -658,6 +662,11 @@ impl Connection {
             // corruptSchema, raised by the compiler): the VDBE then resets
             // every schema (sqlite3ResetAllSchemasOfConnection).
             Err(e @ Error::Corrupt(_)) => {
+                // abort_due_to_error: SQLITE_CORRUPT inside a transaction
+                // (SQLITE_CorruptRdOnly).
+                if !self.is_autocommit() {
+                    self.corrupt_rdonly.set(true);
+                }
                 self.vm_bump_generation("main", false);
                 self.vm_bump_generation("temp", false);
                 for d in &self.attached {
@@ -734,7 +743,9 @@ impl Connection {
             self.backend.writer()?.savepoint(SP);
             self.savepoint_attached(SP)?;
             let r = self.vm_run_ddl_program(&prog).and_then(|d| {
-                self.schema = Schema::read(self.backend.source())?;
+                let fresh = Schema::read(self.backend.source())?;
+                vm::schema::VmSchema::carry_vtabs(&self.schema, &fresh);
+                self.schema = fresh;
                 self.vm_reload_aux_schemas()?;
                 // OP_SqlExec: CREATE TABLE's `SELECT*FROM` of a table with
                 // generated columns (their cycles and illegal expressions

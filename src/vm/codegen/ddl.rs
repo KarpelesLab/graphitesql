@@ -658,7 +658,7 @@ fn end_table_resolve(p: &mut Parse, tab: &Table) -> Result<()> {
 /// A parse error the parser deferred past a schema check of SQLite's parse
 /// actions (`sqlite3StartTable`, `sqlite3BeginTrigger`), raised once that
 /// check passes.
-fn raise_deferred(d: &Option<(String, Option<usize>)>) -> Result<()> {
+pub(super) fn raise_deferred(d: &Option<(String, Option<usize>)>) -> Result<()> {
     match d {
         Some((m, Some(o))) => Err(Error::ParseAt(m.clone(), *o)),
         Some((m, None)) => Err(Error::Parse(m.clone())),
@@ -2177,8 +2177,16 @@ fn trigger_body_error(p: &Parse, ct: &ast::CreateTrigger, temp: bool) -> Result<
                 }
             }
             Statement::Delete(d) => {
+                // `tridxby` is reduced at the token after it, when that
+                // token may follow it (WHERE, the step's end): RETURNING,
+                // ORDER or LIMIT right after it is a syntax error first.
+                let hint_unreduced = d.index_hint.is_some()
+                    && d.where_clause.is_none()
+                    && (!d.returning.is_empty() || !d.order_by.is_empty() || d.limit.is_some());
                 if !d.ctes.is_empty() {
                     Some(near(VERBS)?)
+                } else if hint_unreduced {
+                    Some(near(&["returning", "order", "limit"])?)
                 } else if let Some(e) = idx_msg(&d.index_hint) {
                     Some(e)
                 } else if !d.returning.is_empty() {

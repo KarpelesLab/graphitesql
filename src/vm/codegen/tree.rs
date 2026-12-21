@@ -835,8 +835,8 @@ fn sqlite3_expr_list_to_values(vars: &mut VarList, n_elem: i32, list: ExprList) 
     Ok(ret)
 }
 
-fn expr_add_select(mut e: Expr, sel: Select) -> Expr {
-    e.x_select = Some(Box::new(sel));
+fn expr_add_select(mut e: Expr, sel: Box<Select>) -> Expr {
+    e.x_select = Some(sel);
     e.flags |= EP_xIsSelect | EP_Subquery;
     e.set_height_and_flags();
     e
@@ -1431,7 +1431,7 @@ fn ast_in_list_finish(a: Expr, mut y: ExprList, negated: bool, vars: &mut VarLis
         } else if y.a.len() == 1 && y.a[0].p_expr.op == TK_SELECT {
             // `x IN ((SELECT ...))`: the subquery is the RHS.
             let rhs = y.a.pop().expect("one item").p_expr;
-            let sel = *rhs.x_select.expect("TK_SELECT has a select");
+            let sel = rhs.x_select.expect("TK_SELECT has a select");
             expr_add_select(Expr::pexpr(TK_IN, Some(a), None), sel)
         } else if a.op == TK_VECTOR {
             // A row-value LHS: the list becomes a VALUES subquery.
@@ -1445,7 +1445,7 @@ fn ast_in_list_finish(a: Expr, mut y: ExprList, negated: bool, vars: &mut VarLis
                     cur = s.p_prior.as_deref_mut();
                 }
             }
-            expr_add_select(Expr::pexpr(TK_IN, Some(a), None), sel)
+            expr_add_select(Expr::pexpr(TK_IN, Some(a), None), Box::new(sel))
         } else {
             let mut e = Expr::pexpr(TK_IN, Some(a), None);
             e.x_list = Some(y);

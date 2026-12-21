@@ -180,6 +180,10 @@ pub struct Connection {
     /// readonly database`; reads and read-only transactions are unaffected. Off by
     /// default.
     query_only: bool,
+    /// `SQLITE_CorruptRdOnly`: a statement of the open transaction failed
+    /// with SQLITE_CORRUPT, so writes fail with it until the transaction
+    /// ends, and its COMMIT fails and rolls it back.
+    pub(super) corrupt_rdonly: core::cell::Cell<bool>,
     /// Whether CHECK constraints are skipped on INSERT/UPDATE (`PRAGMA
     /// ignore_check_constraints`). NOT NULL, UNIQUE, and foreign keys are
     /// unaffected. Off by default, matching SQLite.
@@ -610,6 +614,7 @@ impl Connection {
             foreign_keys: false,
             case_sensitive_like: false,
             query_only: false,
+            corrupt_rdonly: core::cell::Cell::new(false),
             ignore_check_constraints: false,
             defer_foreign_keys: core::cell::Cell::new(false),
             stmt_keep_partial: core::cell::Cell::new(false),
@@ -690,6 +695,7 @@ impl Connection {
             foreign_keys: false,
             case_sensitive_like: false,
             query_only: false,
+            corrupt_rdonly: core::cell::Cell::new(false),
             ignore_check_constraints: false,
             defer_foreign_keys: core::cell::Cell::new(false),
             stmt_keep_partial: core::cell::Cell::new(false),
@@ -1737,6 +1743,9 @@ impl Connection {
                     ));
                 }
                 self.blob_tx_guard("commit transaction")?;
+                // sqlite3VdbeHalt: after an SQLITE_CORRUPT in the transaction
+                // (SQLITE_CorruptRdOnly) the COMMIT fails and rolls it back.
+                let corrupt = self.corrupt_rdonly.get();
                 // Deferred foreign keys are verified here. On violation the
                 // transaction stays open (SQLite leaves it active so the caller
                 // can repair the data and COMMIT again) — nothing is committed.
@@ -1746,7 +1755,10 @@ impl Connection {
                 // The commit hook fires just before committing a *write*
                 // transaction; a non-zero return converts the COMMIT to a
                 // ROLLBACK (SQLite's `sqlite3_commit_hook` semantics).
-                if self.backend.writer()?.resident_dirty_pages() > 0 && self.fire_commit_hook() {
+                if corrupt
+                    || (self.backend.writer()?.resident_dirty_pages() > 0
+                        && self.fire_commit_hook())
+                {
                     self.backend.writer()?.rollback();
                     let vtabs = self.vm_vtabs();
                     self.rollback_attached()?;
@@ -1756,6 +1768,10 @@ impl Connection {
                     self.vm_vtab_txn_on(vtabs, vm_vtab_txn::VtabTxn::Rollback)?;
                     self.schema = Schema::read(self.backend.source())?;
                     self.fire_rollback_hook();
+                    if corrupt {
+                        self.corrupt_rdonly.set(false);
+                        return Err(Error::Corrupt("database disk image is malformed".into()));
+                    }
                     return Err(commit_hook_veto());
                 }
                 self.backend.writer()?.commit()?;
@@ -1815,7 +1831,10 @@ impl Connection {
                         let vtabs = self.vm_vtabs();
                         self.commit_attached()?;
                         self.vm_vtab_txn_on(vtabs, vm_vtab_txn::VtabTxn::Commit)?;
-                        self.schema = Schema::read(self.backend.source())?;
+                        self.schema = crate::vm::schema::VmSchema::reread(
+                            &self.schema,
+                            Schema::read(self.backend.source())?,
+                        );
                     }
                     // Finalizing the implicit transaction returns to autocommit —
                     // clear the per-transaction defer flag (as COMMIT does).
@@ -1841,6 +1860,7 @@ impl Connection {
                         "cannot rollback - no transaction is active".into(),
                     ));
                 }
+                self.corrupt_rdonly.set(false);
                 self.backend.writer()?.rollback();
                 self.abort_write_blobs();
                 // Cross-database transaction: roll back the temp + attached
@@ -2083,11 +2103,13 @@ impl Connection {
     fn commit_attached(&mut self) -> Result<()> {
         if let Some(t) = &mut self.temp_db {
             t.backend.writer()?.commit()?;
-            t.schema = Schema::read(t.backend.source())?;
+            t.schema =
+                crate::vm::schema::VmSchema::reread(&t.schema, Schema::read(t.backend.source())?);
         }
         for d in &mut self.attached {
             d.backend.writer()?.commit()?;
-            d.schema = Schema::read(d.backend.source())?;
+            d.schema =
+                crate::vm::schema::VmSchema::reread(&d.schema, Schema::read(d.backend.source())?);
         }
         Ok(())
     }
@@ -2225,6 +2247,9 @@ impl Connection {
         if self.query_only && statement_writes_db(&stmt) {
             return Err(Error::Error("attempt to write a readonly database".into()));
         }
+        if self.corrupt_rdonly.get() && statement_writes_db(&stmt) {
+            return Err(Error::Corrupt("database disk image is malformed".into()));
+        }
         // `changes()`/`total_changes()` track only INSERT/UPDATE/DELETE.
         let is_dml = matches!(
             stmt,
@@ -2299,7 +2324,10 @@ impl Connection {
                     self.commit_other_dirty()?;
                 }
                 // Refresh the catalog from the committed image.
-                self.schema = Schema::read(self.backend.source())?;
+                self.schema = crate::vm::schema::VmSchema::reread(
+                    &self.schema,
+                    Schema::read(self.backend.source())?,
+                );
             }
         }
         Ok(affected)
@@ -4004,7 +4032,10 @@ impl Connection {
         {
             w.commit()?;
             if !t.schema.is_current(t.backend.source()) {
-                t.schema = Schema::read(t.backend.source())?;
+                t.schema = crate::vm::schema::VmSchema::reread(
+                    &t.schema,
+                    Schema::read(t.backend.source())?,
+                );
             }
         }
         for d in &mut self.attached {
@@ -4013,7 +4044,10 @@ impl Connection {
             {
                 w.commit()?;
                 if !d.schema.is_current(d.backend.source()) {
-                    d.schema = Schema::read(d.backend.source())?;
+                    d.schema = crate::vm::schema::VmSchema::reread(
+                        &d.schema,
+                        Schema::read(d.backend.source())?,
+                    );
                 }
             }
         }

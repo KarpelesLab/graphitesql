@@ -1810,7 +1810,8 @@ fn reads_table(p: &mut Parse, tab: &Table) -> bool {
 /// The `eCType` of a STRICT column (`COLTYPE_*`: 0 = none/ANY, then BLOB,
 /// INT, INTEGER, REAL, TEXT).
 fn col_ctype(c: &Column) -> u8 {
-    let Some(z) = c.z_type.as_deref() else {
+    // A custom type is COLTYPE_CUSTOM (0).
+    let Some(z) = c.std_type() else {
         return 0;
     };
     const NAMES: [&str; 6] = ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"];

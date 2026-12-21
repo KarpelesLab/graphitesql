@@ -1040,6 +1040,7 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
                 name: c.name.clone(),
                 type_name: c.type_name.clone(),
                 constraints: alloc::vec::Vec::new(),
+                custom_type: c.custom_type,
             })
             .chain(core::iter::once(col.clone()))
             .collect(),
@@ -1095,10 +1096,7 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
     let is_gen = p_col.col_flags & COLFLAG_GENERATED != 0;
     // The type of the column in a STRICT table (`eCType`): ANY or a
     // datatype of its own.
-    let std_type = p_col
-        .z_type
-        .as_deref()
-        .filter(|z| crate::vm::schema::is_std_type(z));
+    let std_type = p_col.std_type();
     let typed = std_type.is_some_and(|z| !z.eq_ignore_ascii_case("ANY"));
     // sqlite3ErrorIfNotEmpty: a nested `SELECT sqlite_fail(…)` over the
     // table's rows.
@@ -1166,7 +1164,7 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
     // after add column: %s").
     if ct.strict {
         let bad = match p_col.z_type.as_deref() {
-            Some(z) if crate::vm::schema::is_std_type(z) => None,
+            Some(_) if p_col.std_type().is_some() => None,
             Some(z) => Some(format!(
                 "unknown datatype for {}.{}: \"{z}\"",
                 obj.name, p_col.name

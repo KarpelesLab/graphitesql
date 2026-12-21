@@ -166,16 +166,25 @@ pub fn coll_is_binary(c: &CollSeq) -> bool {
 /// Parse a subquery met while converting an expression (`LP select RP`):
 /// the parse actions need the parser state, which `expr_from_ast` carries
 /// in its `VarList`.
-pub fn parse_subselect(vars: &mut VarList, s: &ast::Select) -> Result<Select> {
+///
+/// On the recursion path of nested subqueries: the `Parse` and the
+/// `Select` live on the heap, keeping this frame small.
+pub fn parse_subselect(vars: &mut VarList, s: &ast::Select) -> Result<Box<Select>> {
     let Some(schema) = vars.schema.clone() else {
         // Expression conversion of a statement always carries its schema.
         return Err(super::internal_error("subquery outside a statement"));
     };
-    let mut tp = Parse::new(schema);
+    let mut tp = boxed_parse(schema);
     tp.vars = core::mem::take(vars);
-    let r = sqlite3_select_parse(&mut tp, s);
+    let r = super::select::sqlite3_select_parse_boxed(&mut tp, s);
     *vars = core::mem::take(&mut tp.vars);
     r
+}
+
+/// A `Parse` on the heap, built in a frame of its own.
+#[inline(never)]
+fn boxed_parse(schema: Rc<crate::vm::schema::VmSchema>) -> Box<Parse> {
+    Box::new(Parse::new(schema))
 }
 
 /// The FROM term `(SELECT ...) AS alias` (`sqlite3SrcListAppendFromTerm`
@@ -559,13 +568,11 @@ fn column_type<'a>(srcs: &mut Vec<&'a SrcList>, e: &'a Expr) -> Option<String> {
                     } else {
                         let c = tab.a_col.get(e.i_column as usize)?;
                         // sqlite3ColumnType(pCol, 0): a standard type in its
-                        // canonical spelling.
-                        c.z_type.as_deref().map(|z| {
-                            ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"]
-                                .iter()
-                                .find(|t| t.eq_ignore_ascii_case(z))
-                                .map_or_else(|| String::from(z), |t| String::from(*t))
-                        })
+                        // canonical spelling, a custom one as written.
+                        match c.std_type() {
+                            Some(t) => Some(String::from(t)),
+                            None => c.z_type.clone(),
+                        }
                     }
                 }
             }

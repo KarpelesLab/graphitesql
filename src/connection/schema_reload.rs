@@ -47,7 +47,10 @@ fn reload_if_stale(backend: &Backend, schema: &Schema) -> Result<Option<Schema>>
     }
     let src = backend.source();
     match live_cookie(src) {
-        Some(live) if live != schema.cookie() => Ok(Some(Schema::read(src)?.with_cookie(live))),
+        Some(live) if live != schema.cookie() => Ok(Some(crate::vm::schema::VmSchema::reread(
+            schema,
+            Schema::read(src)?.with_cookie(live),
+        ))),
         _ => Ok(None),
     }
 }

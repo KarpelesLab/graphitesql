@@ -804,6 +804,80 @@ impl VmSchema {
     }
 }
 
+/// The memo key of the virtual tables a reload carried over
+/// ([`VmSchema::carry_vtabs`]).
+const CARRIED_VTABS: &str = "vm:carried-vtabs";
+
+/// The connected virtual tables of a catalog a statement of the connection
+/// replaced, by database: `(i_db, name, CREATE VIRTUAL TABLE text, table)`.
+#[derive(Debug, Default)]
+struct CarriedVtabs(Vec<(i32, String, String, Rc<Table>)>);
+
+impl VmSchema {
+    /// `fresh`, a re-read of `old` at a transaction boundary (a COMMIT):
+    /// when it is the very catalog, its virtual tables stay connected
+    /// ([`carry_vtabs`](Self::carry_vtabs)).
+    pub fn reread(old: &Schema, fresh: Schema) -> Schema {
+        if fresh.objects() == old.objects() {
+            Self::carry_vtabs(old, &fresh);
+        }
+        fresh
+    }
+
+    /// Carry the connected virtual tables of `old` over to `new`, the
+    /// catalog a schema change of this connection re-read: SQLite keeps a
+    /// table's `VTable` list across DDL that leaves the table alone (it is
+    /// disconnected only when the table itself is dropped or the whole
+    /// schema is reset), so a table whose `CREATE VIRTUAL TABLE` text is
+    /// unchanged keeps its instance — and what it learned when it connected
+    /// (an FTS4 table's content-table columns) — instead of reconnecting.
+    pub fn carry_vtabs(old: &Schema, new: &Schema) {
+        let sql_of = |name: &str| {
+            old.objects()
+                .iter()
+                .find(|o| o.obj_type == ObjectType::Table && o.name.eq_ignore_ascii_case(name))
+                .and_then(|o| o.sql.clone())
+        };
+        let mut out: Vec<(i32, String, String, Rc<Table>)> = Vec::new();
+        for s in old.memo_values::<VmSchema>("vm:schema:") {
+            for t in &s.vtabs {
+                if out
+                    .iter()
+                    .any(|(d, n, _, _)| *d == t.i_db && n.eq_ignore_ascii_case(&t.name))
+                {
+                    continue;
+                }
+                if let Some(sql) = sql_of(&t.name) {
+                    out.push((t.i_db, t.name.clone(), sql, Rc::clone(t)));
+                }
+            }
+        }
+        // A catalog no statement compiled against passes its own carry on.
+        if let Some(c) = old.memo_get::<CarriedVtabs>(CARRIED_VTABS) {
+            for (d, n, sql, t) in &c.0 {
+                if !out
+                    .iter()
+                    .any(|(d2, n2, _, _)| d2 == d && n2.eq_ignore_ascii_case(n))
+                {
+                    out.push((*d, n.clone(), sql.clone(), Rc::clone(t)));
+                }
+            }
+        }
+        if !out.is_empty() {
+            let _ = new.memo(CARRIED_VTABS, || Ok(CarriedVtabs(out)));
+        }
+    }
+}
+
+/// The instance [`VmSchema::carry_vtabs`] carried over for virtual table
+/// `name` of database `i_db`, still created by `sql`.
+fn carried_vtab(schema: &Schema, i_db: i32, name: &str, sql: &str) -> Option<Rc<Table>> {
+    let c = schema.memo_get::<CarriedVtabs>(CARRIED_VTABS)?;
+    c.0.iter()
+        .find(|(d, n, z, _)| *d == i_db && n.eq_ignore_ascii_case(name) && z == sql)
+        .map(|(_, _, _, t)| Rc::clone(t))
+}
+
 /// Build all tables of `schema` (the `sqlite3InitCallback` loop). A table or
 /// index whose definition this port cannot model yet is recorded as
 /// unsupported by omission: code generation then reports `Unsupported` for
@@ -834,6 +908,11 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
                     // A virtual table: modelled (connected) when the VM
                     // implements its module, and kept out of `tables`.
                     if let Statement::CreateVirtualTable(cvt) = &*stmt {
+                        if let Some(t) = carried_vtab(schema, i_db, &obj.name, sql) {
+                            vtabs.push(t);
+                            broken.push(obj.name.to_ascii_lowercase());
+                            continue;
+                        }
                         match crate::vm::codegen::vtab::sqlite3_vtab_connect_in(
                             &obj.name,
                             &cvt.module,
@@ -985,12 +1064,23 @@ pub(crate) enum TableError {
     Unmodelled,
 }
 
-/// The `eCType` of a declared type (`sqlite3StdType`): whether `z` names
-/// one of the STRICT datatypes.
-pub(crate) fn is_std_type(z: &str) -> bool {
+/// The canonical spelling of the standard type `z` (`sqlite3StdType`).
+pub(crate) fn std_type_name(z: &str) -> Option<&'static str> {
     ["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"]
-        .iter()
-        .any(|k| z.eq_ignore_ascii_case(k))
+        .into_iter()
+        .find(|k| z.eq_ignore_ascii_case(k))
+}
+
+impl Column {
+    /// `pCol->eCType != COLTYPE_CUSTOM`: the declared type is one of the
+    /// standard (STRICT) types, rather than a custom one (COLFLAG_HASTYPE)
+    /// or none.
+    pub fn std_type(&self) -> Option<&'static str> {
+        if self.col_flags & COLFLAG_HASTYPE != 0 {
+            return None;
+        }
+        self.z_type.as_deref().and_then(std_type_name)
+    }
 }
 
 /// `sqlite3ExprIsConstantOrFunction(p, 0)` on a parsed `DEFAULT`
@@ -1068,13 +1158,24 @@ pub(crate) fn build_table(
             Some(ty) => sqlite3_affinity_type(ty),
             None => (SQLITE_AFF_BLOB, 1),
         };
+        // A standard type is kept as its `eCType` (reported in its
+        // canonical spelling); any other is a custom type, kept as written
+        // (COLFLAG_HASTYPE).
+        let std = cd
+            .type_name
+            .as_deref()
+            .filter(|_| !cd.custom_type)
+            .and_then(std_type_name);
         t.a_col.push(Column {
             name: cd.name.clone(),
-            z_type: cd.type_name.clone(),
+            z_type: match std {
+                Some(z) => Some(String::from(z)),
+                None => cd.type_name.clone(),
+            },
             affinity: aff,
             sz_est: sz,
             not_null: OE_NONE,
-            col_flags: if cd.type_name.is_some() {
+            col_flags: if cd.type_name.is_some() && std.is_none() {
                 COLFLAG_HASTYPE
             } else {
                 0
@@ -1277,7 +1378,7 @@ pub(crate) fn build_table(
         let name = t.name.clone();
         for (ii, col) in t.a_col.iter_mut().enumerate() {
             match col.z_type.as_deref() {
-                Some(z) if is_std_type(z) => {}
+                Some(_) if col.std_type().is_some() => {}
                 Some(z) => {
                     return Err(End(format!(
                         "unknown datatype for {name}.{}: \"{z}\"",

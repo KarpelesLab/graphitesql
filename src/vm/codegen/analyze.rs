@@ -197,9 +197,11 @@ fn analyze_unordinary(p: &mut Parse, name: &str, i_db: i32) -> Result<()> {
 
 /// `sqlite3BeginWriteOperation` of TEMP opens the TEMP database
 /// (`sqlite3OpenTempDatabase`); graphitesql's connection creates it before
-/// the statement compiles, which it does for `ANALYZE temp` only.
+/// the statement compiles, which it does for `ANALYZE temp` only. An
+/// `EXPLAIN ANALYZE temp` (not run, and compiled against the empty TEMP
+/// catalog a fresh TEMP database has) lists the program SQLite would.
 fn temp_open_check(p: &Parse, i_db: i32) -> Result<()> {
-    if i_db == 1 && !p.ddl.temp_open {
+    if i_db == 1 && !p.ddl.temp_open && p.explain == 0 {
         return Err(Error::Unsupported("vm: ANALYZE temp"));
     }
     Ok(())

@@ -182,20 +182,27 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             match &v[0] {
                 Value::Null => Value::Null,
                 Value::Blob(b) => Value::Integer(b.len() as i64),
-                // Faithful port of SQLite's `lengthFunc` for TEXT: count the bytes
-                // that are not UTF-8 continuation bytes (`(0xc0 & b) != 0x80`),
+                // Faithful port of SQLite's `lengthFunc` for TEXT: count the
+                // characters (a byte with the continuation bytes after it),
                 // stopping at the first NUL (C-string semantics) — so
                 // `length('A'||char(0)||'B')` is 1. Reading the raw bytes (not a
                 // lossy UTF-8 decode) makes a non-UTF-8 text count leniently like
                 // SQLite (`length(x'ff'||x'fe')` is 2) instead of collapsing to 0.
                 Value::Text(s) => {
-                    let mut n = 0i64;
-                    for &b in s.as_bytes() {
-                        if b == 0 {
+                    // A byte from 0x80 up counts with the continuation bytes
+                    // that follow it (a stray one counts on its own).
+                    let z = s.as_bytes();
+                    let (mut i, mut n) = (0usize, 0i64);
+                    while let Some(&c) = z.get(i) {
+                        if c == 0 {
                             break;
                         }
-                        if (b & 0xc0) != 0x80 {
-                            n += 1;
+                        i += 1;
+                        n += 1;
+                        if c >= 0x80 {
+                            while z.get(i).is_some_and(|&b| b & 0xc0 == 0x80) {
+                                i += 1;
+                            }
                         }
                     }
                     Value::Integer(n)

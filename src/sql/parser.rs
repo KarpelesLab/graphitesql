@@ -317,6 +317,25 @@ fn one_statement(mut stmts: Vec<Statement>) -> Result<Statement> {
 /// `sqlite3Dequote` of a column's type text: a type that starts with a
 /// quote character is the content of that quoted string (doubled quotes
 /// folded), whatever follows it; any other type is unchanged.
+/// `sqlite3AddColumn`'s standard-typename check of the type text `t`:
+/// `sqlite3DequoteToken` (a token quoted all around, with no quote inside)
+/// then a case-insensitive match of one of `sqlite3StdType`.
+fn is_std_type_token(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.len() < 3 {
+        return false;
+    }
+    let is_quote = |c: u8| matches!(c, b'"' | b'\'' | b'`' | b'[');
+    let z = if is_quote(b[0]) && !b[1..b.len() - 1].iter().any(|&c| is_quote(c)) {
+        &b[1..b.len() - 1]
+    } else {
+        b
+    };
+    ["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"]
+        .iter()
+        .any(|k| z.eq_ignore_ascii_case(k.as_bytes()))
+}
+
 fn dequote_type(t: &str) -> String {
     let b = t.as_bytes();
     let close = match b.first() {
@@ -1709,29 +1728,43 @@ impl Parser {
     /// out of their frames keeps deep nesting cheap.
     #[inline(never)]
     fn select_boxed(&mut self) -> Result<Box<Select>> {
-        Ok(Box::new(self.select()?))
+        if !self.check_kw("with") {
+            return self.select_body_boxed();
+        }
+        self.select_with_boxed()
+    }
+
+    /// The `WITH wqlist selectnowith` form of [`Parser::select_boxed`].
+    #[inline(never)]
+    fn select_with_boxed(&mut self) -> Result<Box<Select>> {
+        self.expect_kw("with")?;
+        let ctes = self.parse_cte_list()?;
+        // `WITH wqlist selectnowith`.
+        let _guard = self.enter(2)?;
+        let mut sel = self.select_body_boxed()?;
+        sel.ctes = ctes;
+        Ok(sel)
     }
 
     /// Parse a (possibly `WITH`-prefixed) query, leaving its SQLite
     /// `heightOfSelect` in [`Parser::last_h`].
     #[inline(never)]
     fn select(&mut self) -> Result<Select> {
-        if !self.eat_kw("with") {
-            return self.select_body();
-        }
-        let ctes = self.parse_cte_list()?;
-        // `WITH wqlist selectnowith`.
-        let _guard = self.enter(2)?;
-        let mut sel = self.select_body()?;
-        sel.ctes = ctes;
-        Ok(sel)
+        Ok(*self.select_boxed()?)
     }
 
     /// Parse a SELECT/VALUES query body — the query core(s), any compound
     /// continuations, and the trailing `ORDER BY`/`LIMIT`/`OFFSET` — without a
     /// leading `WITH` clause (the caller attaches CTEs to the returned select).
-    #[inline(never)]
     fn select_body(&mut self) -> Result<Select> {
+        Ok(*self.select_body_boxed()?)
+    }
+
+    /// [`Parser::select_body`], boxed. It sits on the recursion path of
+    /// nested subqueries, so its frame is kept small: the compound arms and
+    /// the trailing clauses are parsed by [`Parser::select_tail`].
+    #[inline(never)]
+    fn select_body_boxed(&mut self) -> Result<Box<Select>> {
         crate::util::stack::check()?;
         // First query core, then any compound continuations (left-associative).
         // Track whether the *last* core parsed is a `VALUES` clause: SQLite's
@@ -1739,8 +1772,17 @@ impl Parser {
         // core, never the `VALUES` form, so a trailing `VALUES` core leaves no slot
         // for them (`VALUES (1),(2) ORDER BY 1` is `near "ORDER": syntax error`).
         let d0 = self.depth.get();
-        let mut last_is_values = self.check_kw("values");
-        let mut outer = self.select_core()?;
+        let last_is_values = self.check_kw("values");
+        let mut outer = self.select_core_boxed()?;
+        self.select_tail(&mut outer, d0, last_is_values)?;
+        Ok(outer)
+    }
+
+    /// The compound continuations and trailing `ORDER BY` / `LIMIT` of
+    /// [`Parser::select_body_boxed`], after its first core.
+    #[inline(never)]
+    fn select_tail(&mut self, outer: &mut Select, d0: usize, last_is_values: bool) -> Result<()> {
+        let mut last_is_values = last_is_values;
         // SQLite's `heightOfSelect`: the tallest expression of any arm.
         let mut h = self.last_h;
         let mut terms = 1usize;
@@ -1752,7 +1794,7 @@ impl Parser {
                 last_is_values = self.check_kw("values");
                 // `selectnowith multiselect_op oneselect`.
                 let g = self.at_depth(d0, 2)?;
-                let right = self.select_core()?;
+                let right = *self.select_core_boxed()?;
                 drop(g);
                 h = h.max(self.last_h);
                 terms += 1;
@@ -1842,7 +1884,7 @@ impl Parser {
                 outer.limit_comma = false;
                 last_is_values = self.check_kw("values");
                 let g = self.at_depth(d0, 2)?;
-                let right = self.select_core()?;
+                let right = *self.select_core_boxed()?;
                 drop(g);
                 h = h.max(self.last_h);
                 terms += 1;
@@ -1861,7 +1903,7 @@ impl Parser {
             return Err(Error::Parse("too many terms in compound SELECT".into()));
         }
         self.last_h = h;
-        Ok(outer)
+        Ok(())
     }
 
     /// Record a deferred `CREATE TRIGGER` body grammar violation, first-wins.
@@ -2027,10 +2069,14 @@ impl Parser {
     /// Parse a single query core: `SELECT … FROM … WHERE … GROUP BY … HAVING …`
     /// (no `WITH`, compound, `ORDER BY`, or `LIMIT` — those are handled by the
     /// enclosing [`select`](Self::select)).
+    ///
+    /// On the recursion path of nested subqueries (through a result column),
+    /// so the clauses after the result columns are parsed by
+    /// [`Parser::select_core_rest`], keeping this frame small.
     #[inline(never)]
-    fn select_core(&mut self) -> Result<Select> {
+    fn select_core_boxed(&mut self) -> Result<Box<Select>> {
         if self.check_kw("values") {
-            return self.values_core();
+            return self.values_core().map(Box::new);
         }
         let d0 = self.depth.get();
         self.expect_kw("select")?;
@@ -2064,7 +2110,20 @@ impl Parser {
                 }
             }
         }
+        self.select_core_rest(d0, h, distinct, columns, wildcard_spans)
+    }
 
+    /// The `FROM` … `WINDOW` clauses of [`Parser::select_core_boxed`].
+    #[inline(never)]
+    fn select_core_rest(
+        &mut self,
+        d0: usize,
+        h: u32,
+        distinct: bool,
+        columns: Vec<ResultColumn>,
+        wildcard_spans: Vec<Span>,
+    ) -> Result<Box<Select>> {
+        let mut h = h;
         let from = if self.eat_kw("from") {
             // `SELECT distinct selcollist FROM`.
             let _g = self.at_depth(d0, 4)?;
@@ -2133,7 +2192,7 @@ impl Parser {
         }
 
         self.last_h = h;
-        Ok(Select {
+        Ok(Box::new(Select {
             ctes: Vec::new(),
             compound: Vec::new(),
             distinct,
@@ -2151,7 +2210,7 @@ impl Parser {
             order_by_spans: Vec::new(),
             group_by_spans,
             ..Default::default()
-        })
+        }))
     }
 
     /// Parse a `VALUES (…), (…), …` query, desugared to a `SELECT` of the first
@@ -3243,6 +3302,7 @@ impl Parser {
         } else {
             None
         };
+        let begin_idx = self.pos;
         self.expect_kw("begin")?;
         // sqlite3BeginTrigger, from the reduction at BEGIN: a TEMP trigger's
         // name may not be qualified at all (`temp.x` included). Its other
@@ -3253,6 +3313,31 @@ impl Parser {
             return Err(Error::Parse(
                 "temporary trigger may not have qualified name".into(),
             ));
+        }
+        // A reduce action of the WHEN clause run by the BEGIN token (a
+        // DISTINCT window function's sqlite3WindowAttach) errs ahead of
+        // sqlite3BeginTrigger's reduction at that same token: its checks
+        // replace the message, and the parser stops before the body.
+        if self
+            .register_ref
+            .as_ref()
+            .is_some_and(|r| r.trigger_idx == begin_idx && !r.null_expr)
+        {
+            let r = self.register_ref.take().expect("checked");
+            self.pos = self.tokens.len();
+            return Ok(CreateTrigger {
+                if_not_exists,
+                schema,
+                name,
+                timing,
+                event,
+                table,
+                when,
+                body: Vec::new(),
+                body_error: None,
+                body_error_temp: None,
+                deferred_error: Some((r.msg, r.offset)),
+            });
         }
         let mut body = Vec::new();
         let mut deferred_error = None;
@@ -3422,6 +3507,37 @@ impl Parser {
         let (schema, name) = self.qualified_name()?;
         self.expect_kw("using")?;
         let module = self.ident()?;
+        // sqlite3VtabBeginParse runs from the reduction the next token
+        // triggers: an error in the rest of the statement is deferred past
+        // its checks.
+        let trigger = self.pos;
+        let reg_before = self.register_ref.is_some();
+        let rest = self.vtab_arg_list().and_then(|args| {
+            if self.at_end() || self.check(&Token::Semicolon) {
+                Ok(args)
+            } else {
+                Err(self.err("expected ';' or end of input after statement"))
+            }
+        });
+        let (args, deferred_error) = match rest {
+            Ok(args) => (args, self.take_tail_reduce_error(reg_before)),
+            Err(e) => (
+                Vec::new(),
+                Some(self.defer_tail_error(e, trigger, reg_before)?),
+            ),
+        };
+        Ok(CreateVirtualTable {
+            if_not_exists,
+            schema,
+            name,
+            module,
+            args,
+            deferred_error,
+        })
+    }
+
+    /// The `( vtabarglist )` of [`Parser::create_virtual_table`], if any.
+    fn vtab_arg_list(&mut self) -> Result<Vec<String>> {
         let mut args = Vec::new();
         if self.eat(&Token::LParen) {
             // SQLite passes the module arguments to the module verbatim; we don't
@@ -3441,13 +3557,7 @@ impl Parser {
             }
             self.expect(&Token::RParen)?;
         }
-        Ok(CreateVirtualTable {
-            if_not_exists,
-            schema,
-            name,
-            module,
-            args,
-        })
+        Ok(args)
     }
 
     /// Capture one module argument of a `CREATE VIRTUAL TABLE … USING m(…)` list
@@ -3814,6 +3924,7 @@ impl Parser {
         };
         // Optional type name: one or more bare words, optionally with (n[,m]).
         let mut type_name = None;
+        let mut custom_type = false;
         // GENERATED / ALWAYS fall back to type words here (the column
         // constraint they would start comes after the type).
         if self.at_ids() {
@@ -3854,6 +3965,7 @@ impl Parser {
                 }
                 // sqlite3Dequote(zType): a type that starts with a quote is
                 // the quoted text only (`'x' (5)` is `x`).
+                custom_type = !t.is_empty() && !is_std_type_token(t);
                 (!t.is_empty()).then(|| dequote_type(t))
             });
         }
@@ -3973,6 +4085,7 @@ impl Parser {
             name,
             type_name,
             constraints,
+            custom_type,
         })
     }
 
@@ -4440,6 +4553,7 @@ impl Parser {
                             name,
                             type_name: None,
                             constraints: Vec::new(),
+                            custom_type: false,
                         };
                         AlterAction::AddColumn(cd, None)
                     }
