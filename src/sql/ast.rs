@@ -624,6 +624,11 @@ pub struct CreateTable {
     /// raises this once those checks pass. The column list is then
     /// incomplete.
     pub deferred_error: Option<(String, Option<usize>)>,
+    /// The explicit `COLLATE` of each term of a `PRIMARY KEY` / `UNIQUE`
+    /// table constraint: entry `i` belongs to `constraints[i]` (missing or
+    /// empty when the constraint has none), term by term. SQLite builds the
+    /// constraint's implied index with these collations.
+    pub key_collations: Vec<Vec<Option<String>>>,
 }
 
 /// A column definition in `CREATE TABLE`.

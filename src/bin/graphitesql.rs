@@ -5643,32 +5643,13 @@ fn split_statements(sql: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_str = false;
-    // Block nesting for `BEGIN … END` (trigger bodies) and `CASE … END`: a `;`
-    // inside one does not end the statement. A *transaction* `BEGIN`/`END` is a
-    // standalone statement, so it does not open/close a block — only a
-    // mid-statement `BEGIN`/`CASE` (one preceded by real SQL content in the same
-    // statement) does. `--`/`/* */` comments carry no content and are copied
-    // through untokenized, so a `-- note` (or a `;`/`'` inside it) before a
-    // `BEGIN` transaction does not confuse the split.
-    let mut depth: u32 = 0;
-    let mut word = String::new();
-    // Real (non-comment, non-whitespace) content in the current statement before
-    // the current word — decides whether a `BEGIN` opens a trigger body.
-    let mut has_content = false;
+    // A `;` ends the statement when the text up to it is complete by
+    // `sqlite3_complete`: not inside a quoted name, and inside a CREATE
+    // TRIGGER only as the `END;` that closes its body (any other `BEGIN`,
+    // `CASE` or `END` word, `CREATE TABLE begin(…)` included, opens nothing).
+    // `--`/`/* */` comments are copied through untokenized, so a `;`/`'`
+    // inside one does not confuse the split.
     let mut chars = sql.chars().peekable();
-    let flush_word = |word: &mut String, has_content: bool, depth: &mut u32| {
-        match word.to_ascii_uppercase().as_str() {
-            "BEGIN" => {
-                if has_content {
-                    *depth += 1;
-                }
-            }
-            "CASE" => *depth += 1,
-            "END" => *depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        word.clear();
-    };
     while let Some(c) = chars.next() {
         if in_str {
             cur.push(c);
@@ -5684,10 +5665,6 @@ fn split_statements(sql: &str) -> Vec<String> {
         // A `--` line comment or `/* */` block comment carries no SQL: copy it
         // verbatim (byte-preservation) but tokenize nothing inside it.
         if c == '-' && chars.peek() == Some(&'-') {
-            if !word.is_empty() {
-                flush_word(&mut word, has_content, &mut depth);
-                has_content = true;
-            }
             cur.push(c);
             while let Some(&n) = chars.peek() {
                 cur.push(chars.next().unwrap());
@@ -5698,10 +5675,6 @@ fn split_statements(sql: &str) -> Vec<String> {
             continue;
         }
         if c == '/' && chars.peek() == Some(&'*') {
-            if !word.is_empty() {
-                flush_word(&mut word, has_content, &mut depth);
-                has_content = true;
-            }
             cur.push(c);
             cur.push(chars.next().unwrap()); // the `*`
             while let Some(cc) = chars.next() {
@@ -5713,23 +5686,12 @@ fn split_statements(sql: &str) -> Vec<String> {
             }
             continue;
         }
-        if c.is_alphabetic() || c == '_' {
-            word.push(c);
-            cur.push(c);
-            continue;
-        }
-        // Word boundary: classify the keyword just read; it then counts as content.
-        if !word.is_empty() {
-            flush_word(&mut word, has_content, &mut depth);
-            has_content = true;
-        }
         match c {
             '\'' => {
                 in_str = true;
-                has_content = true;
                 cur.push(c);
             }
-            ';' if depth == 0 => {
+            ';' if graphitesql::util::complete::complete(format!("{cur};").as_bytes()) => {
                 // Re-attach the terminating `;` so the engine can tell a
                 // `;`-truncated statement (`SELECT;` → `near ";": syntax error`)
                 // apart from a genuine end-of-input truncation (`SELECT` at EOF →
@@ -5739,17 +5701,9 @@ fn split_statements(sql: &str) -> Vec<String> {
                     cur.push(';');
                 }
                 out.push(std::mem::take(&mut cur));
-                has_content = false; // a new statement starts
             }
-            c if c.is_whitespace() => cur.push(c),
-            _ => {
-                has_content = true;
-                cur.push(c);
-            }
+            _ => cur.push(c),
         }
-    }
-    if !word.is_empty() {
-        flush_word(&mut word, has_content, &mut depth);
     }
     if !cur.trim().is_empty() {
         out.push(cur);

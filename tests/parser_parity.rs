@@ -172,6 +172,120 @@ const CURATED: &[&str] = &[
     "CREATE TABLE c(a, b, CONSTRAINT q UNIQUE(a)); ALTER TABLE c DROP CONSTRAINT q;",
     "CREATE TABLE c(a); ALTER TABLE c DROP CONSTRAINT nope;",
     "ALTER TABLE v1 ALTER a SET NOT NULL;",
+    // sqlite3BeginTrigger: a TEMP trigger's name may not be qualified (any
+    // qualifier, ahead of the table lookup and the body); otherwise the
+    // database is checked before the `ON db.t` qualifier.
+    "CREATE TEMP TRIGGER y.t1 BEFORE UPDATE ON nosuch BEGIN DELETE FROM x; END;",
+    "CREATE TEMP TRIGGER temp.t1 BEFORE UPDATE ON t1 BEGIN SELECT 1 x y; END;",
+    "CREATE TRIGGER c.r INSTEAD OF UPDATE ON rowid.nosuch BEGIN DELETE FROM a; END;",
+    "CREATE TRIGGER `c` AFTER UPDATE ON t3.t1 BEGIN SELECT 1 x y; END;",
+    "CREATE TRIGGER main.c AFTER UPDATE ON main.t1 BEGIN SELECT 1; END; SELECT name FROM sqlite_schema WHERE type='trigger';",
+    // sqlite3AddColumn dequotes the type text (`'x' (5)` is `x`).
+    "CREATE TABLE c(n 'x' ( 1.5 ), m \"my type\" x, o 'integer', p '', q [a b], r \"a\"\"b\" (1), u 'int', v \"TEXT\"); SELECT name, type FROM pragma_table_info('c'); INSERT INTO c VALUES(1,1,1,1,1,1,1,1); SELECT typeof(n), typeof(m), typeof(o), typeof(u), typeof(v) FROM c;",
+    "CREATE TABLE c(n '' ( 1.5 )) STRICT;",
+    "CREATE TABLE c(n 'x' ( 1.5 )) STRICT;",
+    // PRIMARY KEY / UNIQUE sortlists keep their COLLATE for the implied index.
+    "CREATE TABLE x(a, b, PRIMARY KEY(a COLLATE nocase)); INSERT INTO x VALUES('A',1); INSERT INTO x VALUES('a',2);",
+    "CREATE TABLE x(a, b, UNIQUE(a COLLATE nocase)); INSERT INTO x VALUES('A',1); INSERT INTO x VALUES('a',2);",
+    "CREATE TABLE x(a, b, PRIMARY KEY(a COLLATE nocase, b COLLATE rtrim DESC)) WITHOUT ROWID; INSERT INTO x VALUES('A','b'); INSERT INTO x VALUES('a','b  '); SELECT * FROM pragma_index_xinfo('sqlite_autoindex_x_1');",
+    "CREATE TABLE x(a COLLATE rtrim, b, UNIQUE(a), UNIQUE(a COLLATE binary)); SELECT * FROM pragma_index_list('x'); SELECT * FROM pragma_index_xinfo('sqlite_autoindex_x_2');",
+    "CREATE TABLE x(a, b, UNIQUE(a COLLATE nocase)); INSERT INTO x VALUES('A',1),('b',2); SELECT * FROM x WHERE a='a' COLLATE nocase; PRAGMA integrity_check;",
+    "CREATE TABLE x(a, b, UNIQUE(b, a COLLATE nosuch));",
+    "CREATE TABLE x(a INTEGER, b, PRIMARY KEY(a COLLATE nosuch));",
+    // A trigger body's "hex literal too big" is raised when it fires
+    // (triggerG.test 300/310), not by CREATE TRIGGER.
+    "CREATE TABLE t4(x); CREATE TRIGGER tr4 AFTER INSERT ON t4 BEGIN SELECT 0x2147483648e0e0099 AS y WHERE y; END; SELECT 'created'; INSERT INTO t4 VALUES(1);",
+    "CREATE TABLE t4(x); CREATE TRIGGER tr4 AFTER INSERT ON t4 BEGIN SELECT -0x8000000000000000; END; SELECT 'created'; INSERT INTO t4 VALUES(1);",
+    "CREATE TABLE t4(x); CREATE TRIGGER tr4 AFTER INSERT ON nosuch BEGIN SELECT 0x18000000000000000; END;",
+    "CREATE TABLE x(a); CREATE TABLE y(b); CREATE TRIGGER r AFTER INSERT ON x BEGIN INSERT INTO y VALUES(0x10, -0x8000000000000000, 0xffffffffffffffff); END; INSERT INTO x VALUES(1);",
+    "CREATE TABLE x(a); CREATE TABLE y(b); CREATE TRIGGER r AFTER INSERT ON x BEGIN INSERT INTO y VALUES(0x10 + 0x7fffffffffffffff); END; INSERT INTO x VALUES(1); SELECT * FROM y;",
+    // The reductions one token triggers: the last error wins (the JOIN
+    // check after `?0`), unless the erroring action built no expression.
+    "SELECT 1 FROM (SELECT 1) ON ?0 HAVING 1;",
+    "SELECT 1 FROM t1 ON #1 WHERE 1;",
+    "SELECT 1 FROM t1 USING (a) WHERE ?0;",
+    // An unterminated CREATE TABLE / TRIGGER: sqlite3StartTable /
+    // sqlite3BeginTrigger run before "incomplete input".
+    "CREATE TABLE nosuch.x(a",
+    "CREATE TABLE t1(a",
+    "CREATE TRIGGER nosuch.x AFTER INSERT ON t1 BEGIN SELECT 1;",
+    "CREATE TRIGGER x AFTER INSERT ON nosuch BEGIN SELECT (1",
+    "CREATE TRIGGER x AFTER INSERT ON t1 BEGIN SELECT 1;",
+    "CREATE TRIGGER x AFTER INSERT ON nosuch BEGIN",
+    // sqlite3AddPrimaryKey's AUTOINCREMENT check comes before
+    // sqlite3CreateIndex's (which it then does not call).
+    "CREATE TABLE k(v, PRIMARY KEY(CURRENT_TIME ASC AUTOINCREMENT));",
+    "CREATE TABLE k(v, PRIMARY KEY(CURRENT_TIME ASC NULLS FIRST AUTOINCREMENT));",
+    "CREATE TABLE k(v INTEGER, PRIMARY KEY(v NULLS FIRST AUTOINCREMENT));",
+    "CREATE TABLE k(v INTEGER, w, PRIMARY KEY(v, w+1 AUTOINCREMENT));",
+    "CREATE TABLE k(v INTEGER, w, PRIMARY KEY(v COLLATE nocase AUTOINCREMENT), UNIQUE(w COLLATE nocase)); INSERT INTO k VALUES(1,'a'),(2,'A');",
+    // CREATE INDEX: sqlite3HasExplicitNulls before the schema checks.
+    "CREATE INDEX nosuch.x1 ON t1(a NULLS LAST);",
+    "CREATE INDEX x1 ON nosuch(a, b NULLS FIRST);",
+    "CREATE INDEX x1 ON t1(a, b NULLS LAST) WHERE ?0;",
+    // `GLOB … ESCAPE` calls the function named as written.
+    "SELECT 1 GlOb 2 ESCAPE 3;",
+    "SELECT 1 NOT GlOb 2 ESCAPE 3;",
+    "SELECT 'abc' GLOB 'a*', 'abc' NOT GLOB 'a*', 1 GLOB 1 AND 2;",
+    // Trailing tokens after CREATE TABLE come after sqlite3StartTable; one
+    // that cannot follow a table option replaces "unknown table option".
+    "CREATE TABLE t2 AS SELECT 1 x y;",
+    "CREATE TABLE t9 AS SELECT 1 x y;",
+    "CREATE TABLE t2(a) x y;",
+    "CREATE TABLE t9(a) x y;",
+    "CREATE TABLE t9(a) x, y z;",
+    "CREATE TABLE t9(a) WITHOUT x y;",
+    // sqlite3CreateView checks for parameters first, from the reduction
+    // at the end of the statement.
+    "CREATE VIEW over AS SELECT ?1 WINDOW w AS (), t3 AS (t3);",
+    "CREATE TEMP VIEW main.over AS SELECT :a;",
+    "CREATE VIEW nosuch.over AS SELECT :a;",
+    "CREATE VIEW vv AS SELECT 1 FROM t1 ON ?1;",
+    // sqlite3MultiValues checks a co-routine row's width when the row is
+    // reduced, before the rest of the statement parses.
+    "VALUES (1), (2, 3) EXCEPT VALUES (;",
+    "VALUES (1), (2, 3), (?0);",
+    "VALUES (CAST(1 AS INT)), (2, 3) x;",
+    "VALUES (1), (a, 3) x;",
+    "VALUES (1), (2 COLLATE nocase), (3, 4) x;",
+    "WITH c AS (SELECT 1) VALUES (1), (2, 3) x;",
+    "INSERT INTO t1 VALUES (1, 2, 3), (4, 5) x;",
+    "CREATE TRIGGER tr AFTER INSERT ON t1 BEGIN INSERT INTO t2 VALUES (1,2,3),(4,5) x; END;",
+    "VALUES (?1), (CURRENT_TIME, :a), (- CURRENT_TIMESTAMP OVER);",
+    // The shell ends a statement at a `;` that sqlite3_complete accepts:
+    // BEGIN is a name outside CREATE TRIGGER (a %fallback keyword).
+    "CREATE TABLE BEGIN(BEGIN); INSERT INTO BEGIN VALUES(1); SELECT BEGIN FROM BEGIN;",
+    "SAVEPOINT BEGIN; RELEASE BEGIN; SELECT 1;",
+    "CREATE TABLE \"a;b\"(x); SELECT name FROM sqlite_schema WHERE name LIKE 'a%';",
+    "CREATE TRIGGER r AFTER INSERT ON t1 BEGIN SELECT CASE WHEN 1 THEN 2 END; INSERT INTO t2 VALUES(1,2,3); END; INSERT INTO t1 VALUES(9,'x',1); SELECT * FROM t2;",
+    "BEGIN; SELECT 1; END; SELECT CASE 1 WHEN 1 THEN 'end' END; SELECT 'x;y';",
+    // WINDOW followed by `name AS` is the keyword (analyzeWindowKeyword),
+    // never a name or an operand.
+    "WITH WINDOW b AS (SELECT 1) SELECT 1;",
+    "SELECT * FROM t3, t1 AS WINDOW a AS ( );",
+    "SELECT WINDOW t3 AS ( );",
+    "WITH window AS (SELECT 1) SELECT * FROM window;",
+    "SELECT over, filter FROM (SELECT 1 AS over, 2 AS filter);",
+    // A trigger step that fails to parse: the errors its reductions raise
+    // never happen, while a recorded syntax error (or `tridxby`'s) ahead of
+    // the failure is where SQLite stopped.
+    "CREATE TEMP TRIGGER z AFTER UPDATE ON t3 BEGIN INSERT INTO y(d) SELECT 1 RETURNING join(); END;",
+    "CREATE TRIGGER z AFTER UPDATE ON t3 BEGIN INSERT INTO t2 VALUES(1,2,3) RETURNING 1 x y; END;",
+    "CREATE TRIGGER z AFTER UPDATE ON t3 BEGIN INSERT INTO main.t2 VALUES(1,2,3) x; END;",
+    "CREATE TRIGGER z AFTER UPDATE ON t3 BEGIN UPDATE main.t2 SET a=1 x; END;",
+    "CREATE TRIGGER z AFTER UPDATE ON t3 BEGIN DELETE FROM t2 RETURNING join(); END;",
+    "CREATE TRIGGER z AFTER UPDATE ON t3 BEGIN UPDATE t2 SET a=1 RETURNING 1 x y; END;",
+    "CREATE TRIGGER z AFTER UPDATE ON t3 BEGIN DELETE FROM t2 NOT INDEXED WHERE x y; END;",
+    "CREATE TRIGGER z AFTER UPDATE ON t3 BEGIN UPDATE t2 INDEXED BY i SET a=1 x y; END;",
+    "CREATE TRIGGER z AFTER UPDATE ON t3 BEGIN DELETE FROM t2 NOT INDEXED x; END;",
+    // sqlite3AddDefaultValue's error is raised as the DEFAULT is reduced,
+    // ahead of a later syntax error.
+    "CREATE TEMP TABLE c(t3 'one' DEFAULT x'' DEFAULT (~ $c), l over (- 9223372036854775808, + BY)) z;",
+    "CREATE TABLE c(a DEFAULT (b), x y z);",
+    "CREATE TABLE c(a DEFAULT (b) x);",
+    "CREATE TABLE IF NOT EXISTS t1(a DEFAULT (b));",
+    "CREATE TABLE t1(a DEFAULT (b), x y z);",
+    "CREATE TABLE c(a DEFAULT (?0), x y z);",
     // `LIMIT x, y` numbers named parameters in source order.
     ".param set :a 1\n.param set ?2 2\nSELECT value FROM generate_series(1,5) LIMIT :a, ?;",
     ".param set :b 1\n.param set :a 2\nSELECT value FROM generate_series(1,9) LIMIT :a, :b;",
@@ -692,7 +806,7 @@ fn errors_by_line(stderr: &str) -> BTreeMap<usize, String> {
 /// co-routine `VALUES` width check), errors raised from parse actions the
 /// AST does not model (sqlite3StartTable for `CREATE VIRTUAL TABLE` /
 /// `ALTER TABLE ADD COLUMN`), and the like.
-const KNOWN_DIVERGENCES: usize = 137;
+const KNOWN_DIVERGENCES: usize = 122;
 
 #[test]
 fn grammar_sweep_matches_sqlite() {

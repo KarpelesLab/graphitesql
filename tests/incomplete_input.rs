@@ -16,9 +16,14 @@ fn sqlite3_available() -> bool {
 }
 
 /// The library renders a parse error as `SQL error: <msg>`; return just `<msg>`.
-fn parse_msg(c: &Connection, sql: &str) -> String {
+/// A statement `query` declines (CREATE TABLE's tail error is raised when it
+/// compiles, after sqlite3StartTable's checks) goes through `execute`.
+fn parse_msg(c: &mut Connection, sql: &str) -> String {
     c.query(sql)
-        .unwrap_err()
+        .err()
+        .filter(|e| !e.to_string().contains("use execute()"))
+        .or_else(|| c.execute(sql).err())
+        .unwrap()
         .to_string()
         .trim_start_matches("SQL error: ")
         .to_string()
@@ -26,7 +31,7 @@ fn parse_msg(c: &Connection, sql: &str) -> String {
 
 #[test]
 fn premature_eof_is_incomplete_input() {
-    let c = Connection::open_memory().unwrap();
+    let mut c = Connection::open_memory().unwrap();
     for sql in [
         "SELECT",
         "SELECT 1 +",
@@ -53,7 +58,7 @@ fn premature_eof_is_incomplete_input() {
         "ALTER TABLE t",
         "WITH",
     ] {
-        assert_eq!(parse_msg(&c, sql), "incomplete input", "for {sql}");
+        assert_eq!(parse_msg(&mut c, sql), "incomplete input", "for {sql}");
     }
 }
 

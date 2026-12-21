@@ -1098,6 +1098,7 @@ pub(crate) fn build_table(
                     add_primary_key(
                         &mut t,
                         &cols,
+                        &[],
                         true,
                         *on_conflict,
                         *autoincrement,
@@ -1124,6 +1125,7 @@ pub(crate) fn build_table(
                     create_implied_index(
                         &mut t,
                         &cols,
+                        &[],
                         on_error_code(*oc),
                         SQLITE_IDXTYPE_UNIQUE,
                         attempts,
@@ -1206,11 +1208,15 @@ pub(crate) fn build_table(
             }
         }
     }
-    for c in &ct.constraints {
+    for (k, c) in ct.constraints.iter().enumerate() {
+        // The explicit COLLATE of each key term.
+        let colls = ct.key_collations.get(k).map_or(&[][..], Vec::as_slice);
+        let n_attempts = attempts.len();
         match c {
             TableConstraint::PrimaryKey(cols, oc) => add_primary_key(
                 &mut t,
                 cols,
+                colls,
                 false,
                 *oc,
                 false,
@@ -1221,10 +1227,26 @@ pub(crate) fn build_table(
             TableConstraint::Unique(cols, oc) => create_implied_index(
                 &mut t,
                 cols,
+                colls,
                 on_error_code(*oc),
                 SQLITE_IDXTYPE_UNIQUE,
                 attempts,
             )?,
+            TableConstraint::Check(_, _) | TableConstraint::ForeignKey(_) => {}
+        }
+        // sqlite3CreateIndex (an implied index was made, not an INTEGER
+        // PRIMARY KEY): each explicit collation must exist.
+        if attempts.len() > n_attempts
+            && let Some(p) = creating
+            && let Some(z) = colls
+                .iter()
+                .flatten()
+                .find(|z| p.locate_coll_seq(z).is_none())
+        {
+            return Err(Parse(format!("no such collation sequence: {z}")));
+        }
+        match c {
+            TableConstraint::PrimaryKey(..) | TableConstraint::Unique(..) => {}
             TableConstraint::Check(e, label) => {
                 t.checks.push(e.clone());
                 t.check_names.push(label.clone().unwrap_or_default());
@@ -1327,6 +1349,7 @@ pub(crate) fn has_non_generated_column(t: &Table) -> bool {
 fn add_primary_key(
     t: &mut Table,
     cols: &[(String, bool)],
+    colls: &[Option<String>],
     column_level: bool,
     oc: OnConflict,
     autoinc: bool,
@@ -1386,6 +1409,7 @@ fn add_primary_key(
         create_implied_index(
             t,
             cols,
+            colls,
             on_error_code(oc),
             SQLITE_IDXTYPE_PRIMARYKEY,
             attempts,
@@ -1404,6 +1428,7 @@ fn add_primary_key(
 fn create_implied_index(
     t: &mut Table,
     cols: &[(String, bool)],
+    colls: &[Option<String>],
     on_error: u8,
     idx_type: u8,
     attempts: &mut Vec<ImpliedIndex>,
@@ -1411,7 +1436,7 @@ fn create_implied_index(
     if let Some((z, _)) = cols.iter().find(|(z, _)| t.column_index(z).is_none()) {
         return Err(TableError::Parse(format!("no such column: {z}")));
     }
-    let ix = autoindex(t, cols, on_error, idx_type).ok_or(TableError::Unmodelled)?;
+    let ix = autoindex(t, cols, colls, on_error, idx_type).ok_or(TableError::Unmodelled)?;
     record_attempt(t, ix, attempts)
 }
 
@@ -1481,6 +1506,7 @@ fn convert_to_without_rowid_table(
         let ix = autoindex(
             t,
             &[(name.clone(), i_pk_sort_order)],
+            &[],
             t.key_conf,
             SQLITE_IDXTYPE_PRIMARYKEY,
         )?;
@@ -1620,15 +1646,22 @@ fn index_width(t: &Table, ix: &Index) -> LogEst {
 
 /// An automatic UNIQUE/PRIMARY KEY index (`sqlite3CreateIndex` with
 /// `pTblName == 0`).
-fn autoindex(t: &Table, cols: &[(String, bool)], on_error: u8, idx_type: u8) -> Option<Index> {
+fn autoindex(
+    t: &Table,
+    cols: &[(String, bool)],
+    colls: &[Option<String>],
+    on_error: u8,
+    idx_type: u8,
+) -> Option<Index> {
     let n = t.p_index.len() + 1;
     let terms: Vec<IndexTerm> = cols
         .iter()
-        .map(|(name, desc)| {
+        .enumerate()
+        .map(|(k, (name, desc))| {
             let j = t.column_index(name)?;
             Some(IndexTerm {
                 i_col: j as i16,
-                coll: None,
+                coll: colls.get(k).cloned().flatten(),
                 desc: *desc,
                 expr: None,
             })

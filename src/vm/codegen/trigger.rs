@@ -353,6 +353,11 @@ fn code_trigger_program(p: &mut Parse, steps: &[TriggerStep], orconf: u8) -> Res
             // A trigger step is a SELECT, INSERT, UPDATE or DELETE.
             _ => return Err(super::internal_error("trigger step kind")),
         }
+        // codeInteger's "hex literal too big", which CREATE TRIGGER does not
+        // raise (the parser keeps a placeholder): coding the step raises it.
+        if let Some(m) = crate::sql::parser::hex_literal_error(&step.z_span) {
+            p.error_msg(m);
+        }
     }
     Ok(())
 }

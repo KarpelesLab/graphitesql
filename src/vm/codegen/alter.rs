@@ -964,6 +964,7 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
         bad_table_option: None,
         as_select: None,
         deferred_error: None,
+        key_collations: alloc::vec::Vec::new(),
     };
     let max_col = usize::try_from(p.ddl.column_limit).unwrap_or(0);
     let new = match crate::vm::schema::build_table(
