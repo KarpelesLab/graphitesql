@@ -205,6 +205,44 @@ pub(super) fn z_sql(p: &Parse) -> Result<&str> {
         .ok_or_else(|| super::internal_error("DDL without its statement text"))
 }
 
+/// The error of resolving a PRIMARY KEY / UNIQUE term of a CREATE TABLE
+/// (whose list starts at byte `start` of [`z_sql`]), with its offset in the
+/// prepared text: the expression's, or a parameter's (the first in the
+/// list: graphitesql's parse tree keeps no position for one).
+fn pk_term_error(p: &Parse, e: Error, start: usize) -> Error {
+    match super::resolve::error_with_offset(p, e) {
+        // (As for a CREATE INDEX term: no position.)
+        Error::ErrorAt(m, _) if m.starts_with("non-deterministic") => Error::ErrorAt(m, usize::MAX),
+        Error::ErrorAt(m, mut o) if o != usize::MAX => {
+            // A `tbl.col` reference was recorded at its column name; the
+            // error lands on the qualifier.
+            if m.starts_with("the \".\" operator")
+                && let Ok(z) = z_sql(p)
+                && let Ok(toks) = crate::sql::token::tokenize(z)
+                && let Some(mut i) = toks.iter().position(|t| t.start == o)
+            {
+                while i >= 2 && toks[i - 1].token == Token::Dot {
+                    i -= 2;
+                }
+                o = toks[i].start;
+            }
+            Error::ErrorAt(m, z_sql_at(p, o))
+        }
+        Error::Error(m) if m.starts_with("parameters prohibited") => {
+            let at = z_sql(p).ok().and_then(|z| {
+                crate::sql::token::tokenize(z).ok()?.iter().find_map(|t| {
+                    (t.start >= start && matches!(t.token, Token::Param(_))).then_some(t.start)
+                })
+            });
+            match at {
+                Some(o) => Error::ErrorAt(m, z_sql_at(p, o)),
+                None => Error::Error(m),
+            }
+        }
+        e => e,
+    }
+}
+
 /// An error offset into [`z_sql`] as an offset into the prepared text
 /// (`usize::MAX`, no offset, stays as is).
 pub(super) fn z_sql_at(p: &Parse, ofs: usize) -> usize {
@@ -451,6 +489,19 @@ pub(super) fn stored_sql_parses(p: &Parse, z_name: &str, z_stmt: &str) -> Result
         return Ok(());
     }
     match crate::sql::parse_one(z_stmt) {
+        // A too-big hex literal the statement never codes (a view's
+        // SELECT, a trigger's WHEN clause): SQLite raises it only once the
+        // object is used, but graphitesql cannot store a schema text that
+        // does not parse back. Reported as the statement's own error.
+        Err(Error::ParseAt(m, _)) if m.starts_with("hex literal too big") => {
+            match z_sql(p)
+                .ok()
+                .and_then(crate::sql::parser::hex_literal_error_at)
+            {
+                Some((m, o)) => Err(Error::ParseAt(m, z_sql_at(p, o))),
+                None => Err(Error::Parse(m)),
+            }
+        }
         Err(Error::Parse(m) | Error::ParseAt(m, _)) => Err(Error::Corrupt(format!(
             "malformed database schema ({z_name}) - {m}"
         ))),
@@ -706,6 +757,10 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
             return Err(already_exists(p, o, "table"));
         }
         raise_deferred(&ct.deferred_error)?;
+        // The `table_option` action does not depend on the new table.
+        if let Some(o) = &ct.bad_table_option {
+            return Err(Error::Error(format!("unknown table option: {o}")));
+        }
         p.code_verify_schema(i_db);
         sqlite3_force_not_read_only(p);
         return Ok(());
@@ -716,8 +771,59 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
             ct.name
         )));
     }
-    // The rest of the statement parses after sqlite3StartTable.
-    raise_deferred(&ct.deferred_error)?;
+    // The rest of the statement parses after sqlite3StartTable: the parse
+    // actions of the columns and constraints before its syntax error run
+    // first (sqlite3AddColumn, sqlite3AddCollateType, …).
+    if let Some((dm, _)) = &ct.deferred_error {
+        if !ct.columns.is_empty() {
+            let mut attempts = Vec::new();
+            let max_col = usize::try_from(p.ddl.column_limit).unwrap_or(0);
+            use crate::vm::schema::TableError;
+            match crate::vm::schema::build_table(ct, 0, &mut attempts, Some(&*p), max_col) {
+                // sqlite3CreateIndex resolves the terms of the constraint
+                // (NC_IdxExpr) before refusing its expression.
+                Ok(tab) if dm == "expressions prohibited in PRIMARY KEY and UNIQUE constraints" => {
+                    let tab = Rc::new(tab);
+                    let (terms, start) = crate::sql::parser::pk_expr_terms(z_sql(p)?);
+                    for t in terms {
+                        let id;
+                        let e = match &t {
+                            ast::Expr::Literal(ast::Literal::Str(z)) => {
+                                id = ast::Expr::Column {
+                                    schema: None,
+                                    table: None,
+                                    column: z.clone(),
+                                    quoted: false,
+                                    span: ast::Span::none(),
+                                };
+                                &id
+                            }
+                            e => e,
+                        };
+                        let x = super::tree::expr_from_ast(e, &mut p.vars)?;
+                        let r = resolve_self_reference_expr(p, &tab, x, super::resolve::NC_IdxExpr);
+                        // (An error the walk went on after still fails it.)
+                        if let Some(e) = r.err().or_else(|| p.z_err_msg.clone().map(Error::Error)) {
+                            return Err(pk_term_error(p, e, start));
+                        }
+                    }
+                }
+                Err(TableError::Parse(m)) => return Err(Error::Error(m)),
+                Err(TableError::FkOneColumn(col, n)) => {
+                    if let Some((raw, ofs)) = references_token(z_sql(p)?, n) {
+                        return Err(Error::ErrorAt(
+                            format!(
+                                "foreign key on {col} should reference only one column of table {raw}"
+                            ),
+                            z_sql_at(p, ofs),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        raise_deferred(&ct.deferred_error)?;
+    }
     if let Some(select) = &ct.as_select {
         // CREATE TABLE … AS SELECT: no column list, no implied indexes.
         sqlite3_start_table_code(p, i_db, false);
@@ -2348,6 +2454,12 @@ pub fn sqlite3_create_trigger(p: &mut Parse, ct: &ast::CreateTrigger) -> Result<
     }
     let is_view = target.obj_type == ObjectType::View;
     let instead = ct.timing == ast::TriggerTiming::InsteadOf;
+    // `%S` of the ON table: sqlite3FixSrcList drops its database qualifier
+    // outside TEMP.
+    let tab_name = match &z_tab_db {
+        Some(d) if i_db == 1 => format!("{d}.{}", ct.table),
+        _ => ct.table.clone(),
+    };
     if is_view && !instead {
         let when = if ct.timing == ast::TriggerTiming::Before {
             "BEFORE"
@@ -2355,14 +2467,12 @@ pub fn sqlite3_create_trigger(p: &mut Parse, ct: &ast::CreateTrigger) -> Result<
             "AFTER"
         };
         return Err(Error::Error(format!(
-            "cannot create {when} trigger on view: {}",
-            ct.table
+            "cannot create {when} trigger on view: {tab_name}"
         )));
     }
     if !is_view && instead {
         return Err(Error::Error(format!(
-            "cannot create INSTEAD OF trigger on table: {}",
-            ct.table
+            "cannot create INSTEAD OF trigger on table: {tab_name}"
         )));
     }
     // The authorizer.

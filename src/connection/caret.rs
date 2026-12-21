@@ -151,9 +151,10 @@ pub(super) fn vm_located(sql: &str, e: Error) -> Error {
         return Error::ErrorAt(msg, off);
     }
     let word = |t: &crate::sql::token::Token| match t {
-        crate::sql::token::Token::Word(w) | crate::sql::token::Token::Ident(w) => {
-            Some(w.to_ascii_lowercase())
-        }
+        // (a name may be written as a string: `t.'c'`)
+        crate::sql::token::Token::Word(w)
+        | crate::sql::token::Token::Ident(w)
+        | crate::sql::token::Token::Str(w) => Some(w.to_ascii_lowercase()),
         _ => None,
     };
     let Some(tok) = word(&toks[i].token) else {

@@ -887,6 +887,8 @@ fn expr_from_ast_boxed(e: &ast::Expr, vars: &mut VarList) -> Result<Box<Expr>> {
     loop {
         match cur {
             A::Paren(inner) => cur = inner,
+            // A too-big hex literal (a leaf).
+            A::Cast { .. } if crate::sql::parser::hex_carrier(cur).is_some() => break,
             A::Unary { expr, .. }
             | A::IsNull { expr, .. }
             | A::Cast { expr, .. }
@@ -1057,6 +1059,20 @@ fn expr_binary_from_ast(e: &ast::Expr, l: Expr, r: Expr) -> Result<Expr> {
 #[inline(never)]
 fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
     use ast::Expr as A;
+    if let Some((msg, ofs)) = crate::sql::parser::hex_carrier(e) {
+        // A hex literal too big for 64 bits: TK_INTEGER whose `codeInteger`
+        // raises "hex literal too big" (kept as a non-integer constant, so
+        // that it never names an ORDER BY column).
+        let mut x = Expr::leaf(TK_FLOAT);
+        x.r_value = 18446744073709551616.0;
+        x.u_token = Some(String::from(msg));
+        if vars.from_ddl {
+            x.flags |= EP_FromDDL;
+        } else {
+            x.w_i_ofst = i32::try_from(ofs).unwrap_or(-1);
+        }
+        return Ok(x);
+    }
     if matches!(e, A::Literal(_) | A::Parameter(_)) {
         // SQLite's literal and variable tokens have offsets; graphite's AST
         // keeps no span for them.

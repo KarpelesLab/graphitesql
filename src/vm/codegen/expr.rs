@@ -245,6 +245,11 @@ fn code_compare(
     jump_if_null: u8,
     is_commuted: bool,
 ) -> Result<i32> {
+    // `if( pParse->nErr ) return 0;`: no collating sequence is looked up
+    // (nor its error raised) once coding has failed.
+    if p.z_err_msg.is_some() || p.hex_err.is_some() {
+        return Ok(0);
+    }
     let p4 = if is_commuted {
         sqlite3_binary_compare_coll_seq(p, right, Some(left))?
     } else {
@@ -589,6 +594,17 @@ fn code_real(p: &mut Parse, value: f64, negate: bool, i_mem: i32) {
 }
 
 /// `codeInteger`.
+/// `codeInteger`'s "hex literal too big: [-]0x…" for a literal the parser
+/// carried (a `TK_FLOAT` holding the message: see
+/// `crate::sql::parser::hex_carrier`). Coding goes on; of several, the last
+/// one coded is reported.
+fn hex_too_big(p: &mut Parse, e: &Expr) {
+    if let Some(m) = &e.u_token {
+        let ofs = usize::try_from(e.w_i_ofst).unwrap_or(usize::MAX);
+        p.hex_err = Some((m.clone(), ofs));
+    }
+}
+
 fn code_integer(p: &mut Parse, e: &Expr, neg_flag: bool, i_mem: i32) {
     if e.has(EP_IntValue) {
         let mut i = e.i_value as i32;
@@ -926,6 +942,7 @@ pub fn sqlite3_expr_code_target(p: &mut Parse, e: Option<&Expr>, target: i32) ->
                 return Ok(target);
             }
             TK_FLOAT => {
+                hex_too_big(p, x);
                 code_real(p, x.r_value, false, target);
                 return Ok(target);
             }
@@ -1194,6 +1211,7 @@ fn code_target_uminus(p: &mut Parse, x: &Expr, target: i32) -> Result<i32> {
         code_integer(p, left, true, target);
         return Ok(target);
     } else if left.op == TK_FLOAT {
+        hex_too_big(p, left);
         code_real(p, left.r_value, true, target);
         return Ok(target);
     } else {

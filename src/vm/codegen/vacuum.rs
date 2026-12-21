@@ -32,12 +32,6 @@ pub fn sqlite3_vacuum(p: &mut Parse, nm: Option<&str>, into: Option<&ast::Expr>)
         };
     }
     if i_db != 1 || into.is_some() {
-        if i_db == 1 {
-            // sqlite3OpenTempDatabase. The connection's OP_Vacuum request
-            // handler rebuilds main for iDb 1 (it swaps in attached
-            // databases only): declined until it handles TEMP.
-            return Err(Error::Unsupported("vm: VACUUM temp INTO"));
-        }
         let mut i_into_reg = 0;
         if let Some(e) = into {
             // sqlite3ResolveSelfReference(pParse, 0, 0, pInto, 0): no
@@ -53,6 +47,13 @@ pub fn sqlite3_vacuum(p: &mut Parse, nm: Option<&str>, into: Option<&ast::Expr>)
             p.n_mem += 1;
             i_into_reg = p.n_mem;
             super::expr::sqlite3_expr_code(p, &x, i_into_reg)?;
+        }
+        if i_db == 1 && p.explain == 0 {
+            // sqlite3OpenTempDatabase. The connection's OP_Vacuum request
+            // handler rebuilds main for iDb 1 (it swaps in attached
+            // databases only): declined until it handles TEMP. (Coded for
+            // EXPLAIN, which never runs it.)
+            return Err(Error::Unsupported("vm: VACUUM temp INTO"));
         }
         p.v.add_op2(OP_Vacuum, i_db, i_into_reg);
     }

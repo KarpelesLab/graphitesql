@@ -24,7 +24,7 @@ pub const DETACH_FUNC: &str = "sqlite_detach";
 /// other expression is resolved with an empty name context (so a column
 /// reference is `no such column`), then converted for coding.
 fn attach_arg(p: &mut Parse, e: &Expr) -> Result<super::tree::Expr> {
-    let e = match e {
+    let e = match strip_parens(e) {
         Expr::Column {
             schema: None,
             table: None,
@@ -42,6 +42,14 @@ fn attach_arg(p: &mut Parse, e: &Expr) -> Result<super::tree::Expr> {
     };
     super::resolve::sqlite3_resolve_expr_names(p, &mut nc, &mut x)?;
     Ok(x)
+}
+
+/// `e` without the parentheses around it (SQLite builds no node for them).
+fn strip_parens(mut e: &Expr) -> &Expr {
+    while let Expr::Paren(inner) = e {
+        e = inner;
+    }
+    e
 }
 
 /// `codeAttach`: code `args` (`None` is a NULL expression) into a 4-register
@@ -99,7 +107,7 @@ pub fn sqlite3_attach(
 ) -> Result<()> {
     // The authorizer's argument: the file name, when it is a string
     // (`pAuthArg->op==TK_STRING`, after resolveAttachExpr).
-    let z_auth = match file {
+    let z_auth = match strip_parens(file) {
         Expr::Literal(Literal::Str(z)) => Some(z.clone()),
         Expr::Column {
             schema: None,

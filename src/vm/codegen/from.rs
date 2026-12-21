@@ -41,6 +41,24 @@ fn join_type(j: &ast::Join) -> u8 {
 /// or a view is left unresolved (`p_tab == None`) for `selectExpander`
 /// (subqueries area).
 fn from_term(p: &mut Parse, t: &ast::TableRef) -> Result<SrcItem> {
+    // A FROM name left for selectExpander to look up (a missing table, or a
+    // term whose checks — cannotBeFunction, sqlite3IndexedByLookup — run
+    // there, in FROM-clause order).
+    let deferred = |p: &Parse| SrcItem {
+        z_name: t.name.clone(),
+        z_alias: t.alias.clone(),
+        z_database: t.schema.clone(),
+        not_indexed: matches!(t.index_hint, Some(ast::IndexHint::NotIndexed)),
+        z_indexed_by: match &t.index_hint {
+            Some(ast::IndexHint::IndexedBy(z)) => Some(z.clone()),
+            _ => None,
+        },
+        fixed_schema: p.fixed_db(),
+        i_cursor: -1,
+        // The arguments are converted by src_item_func_args.
+        func_args: t.tvf_args.is_some().then(ExprList::default),
+        ..SrcItem::default()
+    };
     if t.tvf_args.is_some() {
         // Virtual-table area: a table-valued function (an eponymous
         // virtual table with arguments).
@@ -52,35 +70,18 @@ fn from_term(p: &mut Parse, t: &ast::TableRef) -> Result<SrcItem> {
         if !maybe_cte && let Some(item) = super::vtab::src_item_vtab(p, t)? {
             return Ok(item);
         }
-        // selectExpander: sqlite3LocateTableItem, then cannotBeFunction for
-        // anything but a virtual table.
-        let not_fn = || Error::Error(format!("'{}' is not a function", t.name));
-        if maybe_cte {
-            return Err(not_fn());
+        // selectExpander: resolveFromTermToCte / sqlite3LocateTableItem,
+        // then cannotBeFunction for anything but a virtual table.
+        if !maybe_cte
+            && let super::build::Located::Table(tab) =
+                super::build::sqlite3_locate_db(p, t.schema.as_deref(), &t.name)?
+            && tab.is_virtual()
+        {
+            // A virtual table is never located as a table (its FROM term
+            // is built by `vtab::src_item_vtab`).
+            return Err(super::internal_error("table function on a virtual table"));
         }
-        return Err(
-            match super::build::sqlite3_locate_db(p, t.schema.as_deref(), &t.name)? {
-                // "no such table" once selectExpander looks it up (never,
-                // in a CTE nothing reads).
-                super::build::Located::Missing(_) => {
-                    return Ok(SrcItem {
-                        z_name: t.name.clone(),
-                        z_alias: t.alias.clone(),
-                        z_database: t.schema.clone(),
-                        i_cursor: -1,
-                        // The arguments are converted by src_item_func_args.
-                        func_args: Some(ExprList::default()),
-                        ..SrcItem::default()
-                    });
-                }
-                // A virtual table is never located as a table (its FROM term
-                // is built by `vtab::src_item_vtab`).
-                super::build::Located::Table(tab) if tab.is_virtual() => {
-                    super::internal_error("table function on a virtual table")
-                }
-                _ => not_fn(),
-            },
-        );
+        return Ok(deferred(p));
     }
     if let Some(sub) = &t.subquery {
         return super::subquery::src_item_subquery(p, sub, t);
@@ -93,23 +94,15 @@ fn from_term(p: &mut Parse, t: &ast::TableRef) -> Result<SrcItem> {
     }
     // A missing table is only an error once selectExpander looks it up
     // (sqlite3LocateTableItem): the FROM clause of a CTE nothing reads is
-    // never expanded.
-    if matches!(
-        super::build::sqlite3_locate_db(p, t.schema.as_deref(), &t.name),
-        Ok(super::build::Located::Missing(_))
-    ) {
-        return Ok(SrcItem {
-            z_name: t.name.clone(),
-            z_alias: t.alias.clone(),
-            z_database: t.schema.clone(),
-            not_indexed: matches!(t.index_hint, Some(ast::IndexHint::NotIndexed)),
-            z_indexed_by: match &t.index_hint {
-                Some(ast::IndexHint::IndexedBy(z)) => Some(z.clone()),
-                _ => None,
-            },
-            i_cursor: -1,
-            ..SrcItem::default()
-        });
+    // never expanded. An INDEXED BY is looked up there too, in FROM-clause
+    // order (sqlite3IndexedByLookup).
+    if matches!(t.index_hint, Some(ast::IndexHint::IndexedBy(_)))
+        || matches!(
+            super::build::sqlite3_locate_db(p, t.schema.as_deref(), &t.name),
+            Ok(super::build::Located::Missing(_))
+        )
+    {
+        return Ok(deferred(p));
     }
     let mut l = sqlite3_src_list_single(
         p,

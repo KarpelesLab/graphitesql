@@ -749,9 +749,12 @@ pub fn code_trigger_column(p: &mut Parse, e: &Expr, target: i32) -> i32 {
 /// The `TK_RAISE` arm of `sqlite3ExprCodeTarget`.
 pub fn code_raise(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
     if p.trig.p_trigger_tab.is_none() {
-        let msg = String::from("RAISE() may only be used within a trigger-program");
-        p.error_msg(msg.clone());
-        return Err(Error::Error(msg));
+        // sqlite3ErrorMsg and `return 0`: the coding goes on, so a later
+        // error (a row value misused) replaces the message.
+        p.z_err_msg = Some(String::from(
+            "RAISE() may only be used within a trigger-program",
+        ));
+        return Ok(target);
     }
     if e.aff_expr == OE_ABORT {
         p.may_abort();

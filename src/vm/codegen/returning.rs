@@ -470,13 +470,21 @@ pub fn code_returning_trigger(
     let reg = p.n_mem + 1;
     p.n_mem += n_col + 2;
     r.i_ret_reg = reg;
-    for (i, it) in new_list.a.iter().enumerate() {
-        let e = &it.p_expr;
-        sqlite3_expr_code_factorable(p, e, reg + i as i32)?;
-        if sqlite3_expr_affinity(e) == SQLITE_AFF_REAL {
-            p.v.add_op1(OP_RealAffinity, reg + i as i32);
+    // `pParse->pTriggerTab = pTab` while the list is coded (a RAISE() is
+    // allowed in it).
+    let saved_trigger_tab = p.trig.p_trigger_tab.replace(tab.clone());
+    let coded = (|| -> Result<()> {
+        for (i, it) in new_list.a.iter().enumerate() {
+            let e = &it.p_expr;
+            sqlite3_expr_code_factorable(p, e, reg + i as i32)?;
+            if sqlite3_expr_affinity(e) == SQLITE_AFF_REAL {
+                p.v.add_op1(OP_RealAffinity, reg + i as i32);
+            }
         }
-    }
+        Ok(())
+    })();
+    p.trig.p_trigger_tab = saved_trigger_tab;
+    coded?;
     p.v.add_op3(OP_MakeRecord, reg, n_col, reg + n_col);
     p.v.add_op2(OP_NewRowid, r.i_ret_cur, reg + n_col + 1);
     p.v.add_op3(OP_Insert, r.i_ret_cur, reg + n_col, reg + n_col + 1);

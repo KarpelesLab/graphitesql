@@ -747,6 +747,13 @@ pub fn sqlite3_pragma(p: &mut Parse, pr: &ast::Pragma) -> Result<()> {
     )? {
         return Ok(());
     }
+    // The SQLITE_FCNTL_PRAGMA file control on a TEMP database named in the
+    // pragma: sqlite3OpenTempDatabase does not open it under EXPLAIN, and
+    // sqlite3_file_control on a database with no b-tree is SQLITE_ERROR,
+    // which fails the statement without a message.
+    if has_id2 && i_db == 1 && !p.ddl.temp_open && p.explain != 0 {
+        return Err(Error::Error(String::from("SQL logic error")));
+    }
     // An unknown pragma is a no-op (sqlite3_file_control is not ported:
     // graphitesql's VFS handles no pragmas).
     let Some(pp) = pragma_locate(&pr.name) else {

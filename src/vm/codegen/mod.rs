@@ -100,6 +100,9 @@ pub struct Parse {
     // --- planner package (EXPLAIN QUERY PLAN) ---
     /// `explain`: 2 while coding for `EXPLAIN QUERY PLAN`.
     pub explain: u8,
+    /// `codeInteger`'s "hex literal too big" of the last too-big hex literal
+    /// coded, with its byte offset (raised once coding ends).
+    pub hex_err: Option<(String, usize)>,
     /// `addrExplain`: address of the current (parent) `OP_Explain`.
     pub addr_explain: i32,
     /// DML package 2: the transient `COLFLAG_NOTAVAIL`/`COLFLAG_BUSY` bits
@@ -262,6 +265,7 @@ impl Parse {
             ins: insert::InsertParse::default(),
             agg: aggregate::AggParse::default(),
             explain: 0,
+            hex_err: None,
             addr_explain: 0,
             gen_cols: generated::GenParse::default(),
             ignore_checks: false,
@@ -388,6 +392,17 @@ impl Parse {
         self.may_abort = true;
     }
 
+    /// The error a code generator recorded without stopping (SQLite's
+    /// `pParse->nErr` after a `sqlite3ErrorMsg` while coding), if any.
+    pub fn pending_coding_error(&self) -> Option<Error> {
+        if let Some(m) = &self.z_err_msg {
+            return Some(Error::Error(m.clone()));
+        }
+        self.hex_err
+            .as_ref()
+            .map(|(m, o)| Error::ParseAt(m.clone(), *o))
+    }
+
     /// `sqlite3FinishCoding` (main database only) + `sqlite3VdbeMakeReady`.
     pub fn finish_coding(mut self) -> Result<Vdbe> {
         if let Some(m) = self.z_err_msg.take() {
@@ -429,6 +444,10 @@ impl Parse {
         self.v.goto(1);
         if let Some(m) = self.z_err_msg.take() {
             return Err(Error::Error(m));
+        }
+        // (Reported like the parser's errors, as it used to raise it.)
+        if let Some((m, ofs)) = self.hex_err.take() {
+            return Err(Error::ParseAt(m, ofs));
         }
         // sqlite3VdbeMakeReady
         self.v.n_mem = self.n_mem + 1;

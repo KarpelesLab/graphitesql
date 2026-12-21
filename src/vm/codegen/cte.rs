@@ -189,6 +189,12 @@ pub fn resolve_from_term_to_cte(p: &mut Parse, item: &mut SrcItem) -> Result<boo
         p.error_msg(msg.clone());
         return Err(Error::Error(msg));
     }
+    super::subquery::cannot_be_function(p, item)?;
+    if let Some(z) = &item.z_indexed_by {
+        let msg = format!("no such index: \"{z}\"");
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
     let cte_use = cte
         .p_use
         .borrow_mut()

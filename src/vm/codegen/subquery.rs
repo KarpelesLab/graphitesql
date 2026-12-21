@@ -223,26 +223,17 @@ pub fn src_item_deferred(p: &mut Parse, t: &ast::TableRef) -> Result<Option<SrcI
     if !maybe_cte && !maybe_view {
         return Ok(None);
     }
-    let not_indexed = match &t.index_hint {
-        None => false,
-        Some(ast::IndexHint::NotIndexed) => true,
-        Some(ast::IndexHint::IndexedBy(z)) => {
-            // resolveFromTermToCte quotes the name; a view has no indexes
-            // (sqlite3IndexedByLookup).
-            let msg = if maybe_cte {
-                format!("no such index: \"{z}\"")
-            } else {
-                format!("no such index: {z}")
-            };
-            p.error_msg(msg.clone());
-            return Err(Error::Error(msg));
-        }
-    };
     Ok(Some(SrcItem {
         z_name: t.name.clone(),
         z_alias: t.alias.clone(),
         z_database: t.schema.clone(),
-        not_indexed,
+        // Looked up by selectExpander (resolveFromTermToCte quotes the
+        // name; a view has no indexes: sqlite3IndexedByLookup).
+        not_indexed: matches!(t.index_hint, Some(ast::IndexHint::NotIndexed)),
+        z_indexed_by: match &t.index_hint {
+            Some(ast::IndexHint::IndexedBy(z)) => Some(z.clone()),
+            _ => None,
+        },
         i_cursor: -1,
         ..SrcItem::default()
     }))
@@ -358,6 +349,8 @@ pub fn select_expander_from(p: &mut Parse, sel: &mut Select) -> Result<()> {
         } else if !super::cte::resolve_from_term_to_cte(p, &mut sel.p_src.a[i])? {
             locate_table_item(p, &mut sel.p_src.a[i])?;
         }
+        // Locate the index named by the INDEXED BY clause, if any.
+        indexed_by_lookup(p, &mut sel.p_src.a[i])?;
     }
     Ok(())
 }
@@ -666,6 +659,41 @@ pub fn sqlite3_subquery_column_types(
     Ok(())
 }
 
+/// `sqlite3IndexedByLookup`: the index an `INDEXED BY` names (stored under
+/// its own spelling).
+fn indexed_by_lookup(p: &mut Parse, item: &mut SrcItem) -> Result<()> {
+    let Some(z) = &item.z_indexed_by else {
+        return Ok(());
+    };
+    let tab = item.p_tab.clone().expect("located table");
+    match tab
+        .p_index
+        .iter()
+        .find(|ix| ix.name.eq_ignore_ascii_case(z))
+    {
+        Some(ix) => {
+            item.z_indexed_by = Some(ix.name.clone());
+            Ok(())
+        }
+        None => {
+            let msg = format!("no such index: {z}");
+            p.error_msg(msg.clone());
+            Err(Error::Error(msg))
+        }
+    }
+}
+
+/// `cannotBeFunction`: a table-valued-function call on a FROM term that is
+/// not a virtual table.
+pub(crate) fn cannot_be_function(p: &mut Parse, item: &SrcItem) -> Result<()> {
+    if item.func_args.is_some() {
+        let msg = format!("'{}' is not a function", item.z_name);
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
+    Ok(())
+}
+
 /// `sqlite3LocateTableItem` + the view branch of `selectExpander`: an
 /// ordinary table, or a view expanded into a subquery.
 fn locate_table_item(p: &mut Parse, item: &mut SrcItem) -> Result<()> {
@@ -679,10 +707,17 @@ fn locate_table_item(p: &mut Parse, item: &mut SrcItem) -> Result<()> {
     let (schema, i_db) =
         match super::build::sqlite3_locate_db(p, item.z_database.as_deref(), &item.z_name)? {
             super::build::Located::Table(t) => {
+                let virt = t.is_virtual();
                 item.p_tab = Some(t);
+                if !virt {
+                    cannot_be_function(p, item)?;
+                }
                 return Ok(());
             }
-            super::build::Located::View(schema, i_db) => (schema, i_db),
+            super::build::Located::View(schema, i_db) => {
+                cannot_be_function(p, item)?;
+                (schema, i_db)
+            }
             super::build::Located::Missing(msg) => {
                 p.error_msg(msg.clone());
                 return Err(Error::Error(msg));

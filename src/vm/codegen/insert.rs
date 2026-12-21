@@ -1383,6 +1383,10 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             dest.i_sdst = if b_id_list_in_order { reg_data } else { 0 };
             dest.n_sdst = tab.n_col();
             super::select::sqlite3_select(p, sel, &mut dest)?;
+            // `if( rc || db->mallocFailed || pParse->nErr ) goto insert_cleanup;`
+            if let Some(e) = p.pending_coding_error() {
+                return Err(e);
+            }
             reg_from_select = dest.i_sdst;
             p.end_coroutine(reg_yield);
             p.v.jump_here(addr_top - 1);

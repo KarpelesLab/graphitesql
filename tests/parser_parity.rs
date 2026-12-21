@@ -13,10 +13,12 @@
 //!   reject side), each prepared with `EXPLAIN` so nothing runs, comparing
 //!   the error each CLI reports per statement.
 //!
-//! The sweep is deterministic (fixed seed). `PARSER_PARITY_N` /
-//! `PARSER_PARITY_SEED` widen it locally; `PARSER_PARITY_VERBOSE=1` prints
+//! The sweep is deterministic (fixed seeds: the default one plus
+//! `MORE_SEEDS`). `PARSER_PARITY_N` / `PARSER_PARITY_SEED` (that seed alone)
+//! widen it locally; `PARSER_PARITY_VERBOSE=1` prints
 //! every divergence; `PARSER_PARITY_BIN` runs the sweep against another
-//! graphitesql binary.
+//! graphitesql binary; `PARSER_PARITY_DUMP=<file>` saves the generated
+//! script.
 
 #![cfg(feature = "std")]
 
@@ -337,6 +339,63 @@ const CURATED: &[&str] = &[
     "CREATE VIRTUAL TABLE t1 USING m(a) x;",
     "CREATE VIRTUAL TABLE t1 USING m x;",
     "CREATE VIRTUAL TABLE x USING fts4(a) x;",
+    // selectExpander looks the FROM terms up in order: a missing table
+    // outranks a later term's INDEXED BY or table-function call; `IN t()`
+    // with no arguments is no table-function call.
+    "SELECT * FROM nosuch, t1 INDEXED BY nosuch_idx;",
+    "SELECT * FROM nosuch, t1();",
+    "WITH c AS (SELECT * FROM t1()) SELECT 1;",
+    "SELECT * FROM v1 INDEXED BY i1;",
+    "SELECT 1 IN t1();",
+    "SELECT nosuch.* FROM t2 WHERE 1 IN t1(1);",
+    // An error under NOT NULL does not stop the walk: a later one replaces
+    // it. A string qualifier ('t'.c) is where the error lands.
+    "SELECT c NOT NULL + a;",
+    "SELECT 's' . rowid;",
+    // "hex literal too big" is a coding error: resolution errors come first,
+    // and a literal never coded (0 AND x, an unused CTE) raises nothing.
+    "SELECT 0x1ffffffffffffffff FROM nosuch;",
+    "SELECT 1 WHERE 0 AND 0x1ffffffffffffffff;",
+    "WITH c AS (SELECT 0x1ffffffffffffffff) SELECT 1;",
+    "SELECT -(0x1ffffffffffffffff), 0x2ffffffffffffffff;",
+    "CREATE INDEX i9 ON nosuch(a) WHERE 0x1ffffffffffffffff;",
+    "EXPLAIN CREATE TRIGGER r9 AFTER INSERT ON t1 WHEN 0x1ffffffffffffffff BEGIN SELECT 1; END;",
+    // Coding errors keep coding: the last one wins.
+    "SELECT RAISE(IGNORE), (1,2);",
+    "SELECT (1,2), RAISE(IGNORE);",
+    "INSERT INTO t1 SELECT RAISE(IGNORE);",
+    "SELECT 1 FROM t1 WHERE a = (1,2);",
+    // RETURNING is coded as a trigger: RAISE() is allowed there.
+    "INSERT INTO t2 VALUES(9,9,9) RETURNING RAISE(IGNORE), a;",
+    // CREATE TABLE: the parse actions before a syntax error run first,
+    // except the one the erroneous token would have reduced.
+    "CREATE TABLE x(a, b, a, c ( );",
+    "CREATE TABLE x(a COLLATE nosuch DEFAULT ( );",
+    "CREATE TABLE x(a, FOREIGN KEY(zz) REFERENCES t1, b c d (;",
+    "CREATE TABLE x(a, FOREIGN KEY(a, b DESC) REFERENCES t1, CHECK(#1));",
+    "CREATE TABLE c(a DEFAULT (b) x);",
+    "CREATE TABLE IF NOT EXISTS t1(a), t2;",
+    // A PRIMARY KEY / UNIQUE expression term is resolved before it is
+    // refused.
+    "CREATE TABLE x(a, UNIQUE(a, ?3));",
+    "CREATE TABLE x(a, PRIMARY KEY(random()));",
+    "CREATE TABLE x(a, UNIQUE(zz, a+1));",
+    "CREATE TABLE x(a, UNIQUE(x.a+1));",
+    // Reduce errors: ?0 before BEGIN stops the parse; `ON ~ #1` needs a
+    // join; the IN-list reduction checks the row-value sizes.
+    "CREATE TRIGGER r9 AFTER DELETE ON nosuch WHEN - ?0 IS NULL BEGIN SELECT 1; END;",
+    "CREATE TRIGGER r9 AFTER DELETE ON nosuch WHEN #1 BEGIN SELECT 1; END;",
+    "SELECT * FROM t1 ON ~ #1 WHERE 1;",
+    "SELECT (1,2) IN ((1,2),(3)) x y;",
+    // A trigger step's index hint stops the body parse.
+    "CREATE TRIGGER r9 AFTER INSERT ON t1 BEGIN DELETE FROM t2 NOT INDEXED; SELECT #1; END;",
+    // CREATE TEMP VIEW's qualified-name check comes at the end.
+    "CREATE TEMP VIEW main.v9 AS SELECT 1 AS main.t1;",
+    "CREATE TEMP VIEW main.v9 AS SELECT 1 FROM t1 USING (a);",
+    // DDL message details.
+    "CREATE TEMP TRIGGER r9 INSTEAD OF DELETE ON main.t1 BEGIN SELECT 1; END;",
+    "DETACH DATABASE (a);",
+    "EXPLAIN VACUUM temp INTO a;",
 ];
 
 #[test]
@@ -846,27 +905,21 @@ fn errors_by_line(stderr: &str) -> BTreeMap<usize, String> {
     out
 }
 
-/// Divergences of the default sweep that remain; the sweep fails if a
-/// change adds any.
+/// Divergences of each sweep that remain; a sweep fails if a change adds
+/// any.
 const KNOWN_DIVERGENCES: usize = 0;
 
-#[test]
-// (While KNOWN_DIVERGENCES is 0 the bound is an exact match.)
-#[allow(clippy::absurd_extreme_comparisons)]
-fn grammar_sweep_matches_sqlite() {
-    if !sqlite3_available() {
-        eprintln!("sqlite3 not on PATH; skipping");
-        return;
-    }
-    let n: usize = std::env::var("PARSER_PARITY_N")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3000);
-    let seed: u64 = std::env::var("PARSER_PARITY_SEED")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0x5eed_1e55);
-    let verbose = std::env::var("PARSER_PARITY_VERBOSE").is_ok();
+/// The default seed.
+const SEED: u64 = 0x5eed_1e55;
+
+/// More seeds the CI sweep runs (3000 statements each, about half a second
+/// per seed). The generator uses `seed | 1`: an even seed repeats the odd
+/// one after it.
+const MORE_SEEDS: &[u64] = &[111, 125, 131, 177, 203, 279];
+
+/// Generate `n` statements from `seed`, prepare them with both CLIs, and
+/// return the divergences (statement, then each CLI's error).
+fn sweep(seed: u64, n: usize) -> Vec<String> {
     let g = Grammar::parse(GRAMMAR);
     let mut rng = Rng(seed | 1);
     let mut stmts = Vec::with_capacity(n);
@@ -893,6 +946,10 @@ fn grammar_sweep_matches_sqlite() {
         script.push_str(s);
         script.push_str(";\n");
     }
+    // `PARSER_PARITY_DUMP=<file>` saves the generated script.
+    if let Ok(path) = std::env::var("PARSER_PARITY_DUMP") {
+        std::fs::write(path, &script).unwrap();
+    }
     let o = errors_by_line(&run("sqlite3", &script).1);
     // `PARSER_PARITY_BIN` points the sweep at another build (to compare).
     let bin = std::env::var("PARSER_PARITY_BIN").unwrap_or_else(|_| GRAPHITE.to_string());
@@ -909,26 +966,56 @@ fn grammar_sweep_matches_sqlite() {
             ));
         }
     }
-    if verbose {
-        for d in &diverged {
-            eprintln!("{d}");
+    diverged
+}
+
+#[test]
+// (While KNOWN_DIVERGENCES is 0 the bound is an exact match.)
+#[allow(clippy::absurd_extreme_comparisons)]
+fn grammar_sweep_matches_sqlite() {
+    if !sqlite3_available() {
+        eprintln!("sqlite3 not on PATH; skipping");
+        return;
+    }
+    let n: usize = std::env::var("PARSER_PARITY_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3000);
+    // `PARSER_PARITY_SEED` runs that seed alone.
+    let seeds: Vec<u64> = match std::env::var("PARSER_PARITY_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        Some(seed) => vec![seed],
+        None => core::iter::once(SEED)
+            .chain(MORE_SEEDS.iter().copied())
+            .collect(),
+    };
+    let verbose = std::env::var("PARSER_PARITY_VERBOSE").is_ok();
+    let mut failed = Vec::new();
+    for seed in seeds {
+        let diverged = sweep(seed, n);
+        if verbose {
+            for d in &diverged {
+                eprintln!("{d}");
+            }
+        }
+        eprintln!(
+            "seed {seed}: {} of {n} generated statements diverge",
+            diverged.len()
+        );
+        if diverged.len() > KNOWN_DIVERGENCES {
+            failed.push(format!(
+                "seed {seed}: {} of {n} generated statements diverge; first:\n{}",
+                diverged.len(),
+                diverged
+                    .iter()
+                    .take(20)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
         }
     }
-    eprintln!(
-        "{} of {} generated statements diverge",
-        diverged.len(),
-        stmts.len()
-    );
-    assert!(
-        diverged.len() <= KNOWN_DIVERGENCES,
-        "{} of {} generated statements diverge; first:\n{}",
-        diverged.len(),
-        stmts.len(),
-        diverged
-            .iter()
-            .take(20)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

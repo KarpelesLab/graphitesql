@@ -1204,9 +1204,21 @@ fn resolve_expr_node(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
             return Ok(false);
         }
         TK_NOTNULL | TK_ISNULL => {
-            // NOT NULL strength reduction (WHERE clause of a SELECT).
+            // NOT NULL strength reduction (WHERE clause of a SELECT). The
+            // result of the walk of the operand is ignored: an error in it
+            // stands, but the walk goes on (a later one replaces it).
             if let Some(l) = e.p_left.as_deref_mut() {
-                resolve_expr_step(p, nc, l)?;
+                match resolve_expr_step(p, nc, l) {
+                    Ok(()) => {}
+                    Err(Error::Error(m)) => {
+                        if p.agg.n_nc_err == 0 {
+                            p.z_err_msg = Some(m);
+                            p.agg.n_nc_err += 1;
+                        }
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             if e.p_left
                 .as_deref()
@@ -1272,6 +1284,7 @@ fn resolve_expr_node(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
                 if n_left != n_right {
                     let msg = String::from("row value misused");
                     set_error(p, msg.clone());
+                    record_error_offset_of_expr(p, e);
                     return Err(Error::Error(msg));
                 }
             }
