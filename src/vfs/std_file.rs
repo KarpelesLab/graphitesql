@@ -320,7 +320,7 @@ fn queued(slot: &mut Option<Arc<LockWaiter>>, path: &str, exclusive: bool) -> Op
                         };
                     }
                     // Not taken in time: give the lock up.
-                    drop(st.handle.take());
+                    st.handle = None;
                 }
                 st.exited = true;
                 tw.cv.notify_all();
@@ -365,7 +365,7 @@ fn cancel(slot: &mut Option<Arc<LockWaiter>>) {
         && let Ok(mut st) = w.state.lock()
     {
         st.cancelled = true;
-        drop(st.handle.take());
+        st.handle = None;
         w.cv.notify_all();
     }
 }
