@@ -1807,7 +1807,18 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Pagecount => {
-                    let n = main_pg(env.db(op.p1)).page_count();
+                    // A TEMP database not open yet, and a file no write
+                    // transaction has initialized, have no pages.
+                    let n = if !env.has_db(op.p1) {
+                        0
+                    } else {
+                        let pg = main_pg(env.db(op.p1));
+                        if pg.is_unwritten() {
+                            0
+                        } else {
+                            pg.page_count()
+                        }
+                    };
                     self.a_mem[op.p2 as usize].set_int(n as i64);
                 }
                 OP_ClrSubtype => {

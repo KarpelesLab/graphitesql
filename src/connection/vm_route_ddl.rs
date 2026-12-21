@@ -20,7 +20,7 @@ use crate::sql::token::Token;
 use crate::value::Value;
 use crate::vm;
 use crate::vm::codegen::ddl::DdlParse;
-use crate::vm::codegen::pragma::{PragmaConn, PragmaEffect, db_flags};
+use crate::vm::codegen::pragma::{DbPragmaState, PragmaConn, PragmaEffect, db_flags};
 use crate::vm::vdbe::Vdbe;
 use crate::vm::vdbe::exec::{PagerRef, StepResult, VdbeEnv, VdbeExec};
 use crate::vm::vdbe::exec_ddl::{DdlRequest, JournalDb};
@@ -650,13 +650,6 @@ impl Connection {
         ) {
             return Err(Error::Unsupported("vm: not a schema statement"));
         }
-        // `ANALYZE temp`: sqlite3BeginWriteOperation opens the TEMP database
-        // (sqlite3OpenTempDatabase) while the statement compiles.
-        if let Statement::Analyze(Some(z)) = stmt
-            && z.eq_ignore_ascii_case("temp")
-        {
-            self.ensure_temp()?;
-        }
         let prog = match self.vm_compile_ddl(stmt, sql, false) {
             // The stored text would not re-parse (OP_ParseSchema's
             // corruptSchema, raised by the compiler): the VDBE then resets
@@ -676,6 +669,7 @@ impl Connection {
             }
             r => r?,
         };
+        self.vm_open_temp_for(&prog)?;
         if let Statement::Vacuum { .. }
         | Statement::Attach { .. }
         | Statement::Detach(_)
@@ -696,7 +690,11 @@ impl Connection {
                     Some(DdlRequest::Vacuum { i_db, into }) => {
                         // sqlite3RunVacuum of an attached database: rebuild
                         // that database (it is made the active one).
-                        let swap = (i_db >= 2).then(|| super::DbRef::Attached(i_db as usize - 2));
+                        let swap = match i_db {
+                            0 => None,
+                            1 => Some(super::DbRef::Temp),
+                            i => Some(super::DbRef::Attached(i as usize - 2)),
+                        };
                         if let Some(db) = swap {
                             self.swap_db(db);
                         }
@@ -737,6 +735,19 @@ impl Connection {
         // ANALYZE: OP_LoadAnalysis reloads the statistics, each load
         // starting from the estimates the previous one left.
         let stat_loads = matches!(stmt, Statement::Analyze(_)).then(|| self.vm_stat1_loaded());
+        // Any other schema change keeps the statistics loaded with the
+        // schema unless it reloads main's schema from scratch (an
+        // OP_ParseSchema without a WHERE clause, which runs
+        // sqlite3AnalysisLoad again): sqlite3InitCallback of the new rows
+        // loads none.
+        let kept_stats = (stat_loads.is_none()
+            && self.schema.table("sqlite_stat1").is_some()
+            && !prog.a_op.iter().any(|op| {
+                op.opcode == vm::opcodes::OP_ParseSchema
+                    && op.p1 == 0
+                    && matches!(op.p4, vm::vdbe::P4::NotUsed)
+            }))
+        .then(|| self.vm_stat1_loaded());
         self.vm_stale_catalog.borrow_mut().take();
 
         (|| {
@@ -774,6 +785,10 @@ impl Connection {
                 if let Some(loaded) = &stat_loads {
                     self.vm_stats_changed(loaded);
                     self.auth_analysis_load(&prog);
+                }
+                if let Some(loaded) = kept_stats {
+                    let cookie = self.backend.source().header().schema_cookie;
+                    *self.vm_stat_loads.borrow_mut() = Some((cookie, loaded));
                 }
                 // An `OP_ParseSchema` without a WHERE clause (ALTER TABLE's
                 // renameReloadSchema) reloads the schema from scratch.
@@ -1024,6 +1039,21 @@ impl Connection {
             user_functions,
             temp_in_tx: self.temp_db.is_some() && !self.is_autocommit(),
             extra_modules: self.misc_modules(),
+            db_state: core::iter::once(("main", false))
+                .chain(core::iter::once(("temp", true)))
+                .chain(
+                    self.attached
+                        .iter()
+                        .map(|a| (a.name.as_str(), a.file.is_empty())),
+                )
+                .map(|(n, in_memory)| DbPragmaState {
+                    in_memory,
+                    ..x.db_state
+                        .get(&n.to_ascii_lowercase())
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect(),
         }
     }
 
@@ -1102,20 +1132,52 @@ impl Connection {
                     self.vm_pragma.borrow_mut().like_registered = true;
                 }
                 PragmaEffect::AutoVacuum(mode) => {
+                    self.next_autovac.set(*mode as i32);
                     if let Backend::Write(w) = &mut self.backend {
                         let target = match mode {
                             1 => crate::pager::AutoVacuum::Full,
                             2 => crate::pager::AutoVacuum::Incremental,
                             _ => crate::pager::AutoVacuum::None,
                         };
-                        w.set_auto_vacuum_if_empty(target)?;
+                        // (Unchanged: nothing to write, the file stays as
+                        // it was — a file of no pages stays empty.)
+                        let h = crate::pager::PageSource::header(w.as_ref());
+                        let now = match (h.largest_root_page != 0, h.incremental_vacuum != 0) {
+                            (false, _) => crate::pager::AutoVacuum::None,
+                            (true, false) => crate::pager::AutoVacuum::Full,
+                            (true, true) => crate::pager::AutoVacuum::Incremental,
+                        };
+                        if now != target {
+                            w.set_auto_vacuum_if_empty(target)?;
+                        }
                     }
                 }
                 PragmaEffect::SecureDelete(b) => {
                     self.secure_delete.set(*b);
+                    for st in self.vm_pragma.borrow_mut().db_state.values_mut() {
+                        st.secure_delete = None;
+                    }
                     if let Backend::Write(w) = &mut self.backend {
                         w.set_secure_delete(*b != 0);
                     }
+                }
+                PragmaEffect::Db(i_db, inner) => {
+                    // The pager side of a per-database setter.
+                    let backend = match *i_db {
+                        1 => self.temp_db.as_mut().map(|t| &mut t.backend),
+                        i => self
+                            .attached
+                            .get_mut((i as usize).wrapping_sub(2))
+                            .map(|a| &mut a.backend),
+                    };
+                    if let Some(Backend::Write(w)) = backend {
+                        match **inner {
+                            PragmaEffect::SecureDelete(b) => w.set_secure_delete(b != 0),
+                            PragmaEffect::CacheSize(n) => w.set_cache_size(n),
+                            _ => {}
+                        }
+                    }
+                    self.vm_apply_pragma_effect_cell(e);
                 }
                 PragmaEffect::PageSize(n) => {
                     // db->nextPagesize (VACUUM applies it), then
@@ -1186,8 +1248,31 @@ impl Connection {
             PragmaEffect::TempStoreDirectory(d) => x.temp_store_directory = d.clone(),
             PragmaEffect::SafetyLevel(l) => self.synchronous.set(l - 1),
             PragmaEffect::JournalSizeLimit(v) => self.journal_size_limit.set(*v),
-            PragmaEffect::MmapSize(v) => x.mmap_size = *v,
-            PragmaEffect::LockingMode(ex) => x.locking_exclusive = *ex,
+            PragmaEffect::MmapSize(v) => {
+                x.mmap_size = *v;
+                for st in x.db_state.values_mut() {
+                    st.mmap_size = None;
+                }
+            }
+            PragmaEffect::LockingMode(ex) => {
+                x.locking_exclusive = *ex;
+                // Every database takes a schema-less setting.
+                for st in x.db_state.values_mut() {
+                    st.locking_exclusive = None;
+                }
+            }
+            PragmaEffect::Db(i_db, e) => {
+                let name = match *i_db {
+                    1 => Some(String::from("temp")),
+                    i => self
+                        .attached
+                        .get((i as usize).wrapping_sub(2))
+                        .map(|a| a.name.to_ascii_lowercase()),
+                };
+                if let Some(name) = name {
+                    x.db_state.entry(name).or_default().apply(e);
+                }
+            }
             // (Changes needing the connection mutably: see
             // `vm_apply_pragma_effects`.)
             PragmaEffect::PageSize(_)
@@ -1197,6 +1282,23 @@ impl Connection {
             | PragmaEffect::SecureDelete(_)
             | PragmaEffect::TempStore(_) => {}
         }
+    }
+
+    /// `sqlite3BeginWriteOperation` of TEMP opens the TEMP database
+    /// (`sqlite3OpenTempDatabase`) while the statement compiles: create it
+    /// when `prog` writes to it (an `OP_Transaction` of database 1 with
+    /// P2 != 0). The program compiled against the empty TEMP schema, which
+    /// is what the new database holds.
+    fn vm_open_temp_for(&mut self, prog: &Vdbe) -> Result<()> {
+        if self.temp_db.is_none()
+            && prog.a_op.iter().any(|op| {
+                (op.opcode == vm::opcodes::OP_Transaction && op.p1 == 1 && op.p2 != 0)
+                    || (op.opcode == vm::opcodes::OP_Vacuum && op.p1 == 1)
+            })
+        {
+            self.ensure_temp()?;
+        }
+        Ok(())
     }
 
     /// Carry out the journal-mode changes `OP_JournalMode` recorded.
@@ -1231,8 +1333,18 @@ impl Connection {
     /// connection, as `sqlite3Pragma` does), then run the program, its
     /// rows discarded.
     fn vm_route_pragma(&mut self, pr: &Pragma, sql: &str) -> Result<usize> {
+        // sqlite3Pragma: a pragma naming TEMP opens it
+        // (sqlite3OpenTempDatabase) before anything else.
+        if pr
+            .schema
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("temp"))
+        {
+            self.ensure_temp()?;
+        }
         let stmt = Statement::Pragma(pr.clone());
         let prog = self.vm_compile_ddl(&stmt, sql, false)?;
+        self.vm_open_temp_for(&prog)?;
         self.vm_apply_pragma_effects(&prog.pragma_effects)?;
         let pages = prog.a_op.iter().any(|op| {
             op.opcode == vm::opcodes::OP_SetCookie || op.opcode == vm::opcodes::OP_IncrVacuum

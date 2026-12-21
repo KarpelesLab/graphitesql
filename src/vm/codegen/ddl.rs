@@ -985,43 +985,100 @@ pub(super) fn already_exists(p: &Parse, o: &SchemaObject, kw: &str) -> Error {
     }
 }
 
-/// `sqlite3AuthReadCol` of an index column being resolved: a denied read
-/// fails the statement. An ignored one turns the column into NULL in the
-/// index SQLite builds (leaving an index `PRAGMA integrity_check` reports
-/// as missing rows); not ported (the authorizer API only).
-fn auth_read_col(p: &mut Parse, z_tab: &str, z_col: &str, i_db: i32) -> Result<()> {
-    match super::auth::sqlite3_auth_read_col(p, z_tab, z_col, i_db) {
-        super::auth::SQLITE_OK => Ok(()),
-        super::auth::SQLITE_IGNORE => Err(Error::Unsupported("vm: ignored index column")),
-        _ => Err(super::auth::auth_error(p)),
-    }
-}
-
 /// The authorizer calls of resolving the expression `e` of an index on
 /// `tab` (`sqlite3ResolveSelfReference`): `FUNCTION` for each call and
-/// `READ` for each column, in resolution (pre-)order.
-fn auth_resolve_self_ref(p: &mut Parse, tab: &Table, e: &ast::Expr) -> Result<()> {
+/// `READ` for each column, in resolution (pre-)order. A denied one fails
+/// the statement; an ignored one turns the column or the call (whose
+/// arguments are then not resolved) into NULL (`pExpr->op = TK_NULL`) in
+/// the index built — which `PRAGMA integrity_check` then reports, as the
+/// stored SQL still names it. Returns whether anything was ignored.
+fn auth_resolve_self_ref(p: &mut Parse, tab: &Table, e: &mut ast::Expr) -> Result<bool> {
     if p.auth.x_auth.is_none() {
-        return Ok(());
+        return Ok(false);
     }
-    let mut calls: Vec<(bool, String)> = Vec::new();
-    ast::walk_shallow(e, &mut |x| match x {
-        ast::Expr::Column { column, .. } => {
-            if let Some(j) = tab.column_index(column) {
-                calls.push((true, tab.a_col[j].name.clone()));
+    let mut ignored = false;
+    let mut stack: Vec<&mut ast::Expr> = alloc::vec![e];
+    while let Some(x) = stack.pop() {
+        let allowed = match &*x {
+            ast::Expr::Column { column, .. } => match tab.column_index(column) {
+                Some(j) => {
+                    let z = tab.a_col[j].name.clone();
+                    match super::auth::sqlite3_auth_read_col(p, &tab.name, &z, tab.i_db) {
+                        super::auth::SQLITE_OK => true,
+                        super::auth::SQLITE_IGNORE => false,
+                        _ => return Err(super::auth::auth_error(p)),
+                    }
+                }
+                None => true,
+            },
+            ast::Expr::Function { name, .. } => {
+                let z = name.to_ascii_lowercase();
+                auth_check(p, action::FUNCTION, None, Some(&z), None)?
+            }
+            _ => true,
+        };
+        if !allowed {
+            *x = ast::Expr::Literal(ast::Literal::Null);
+            ignored = true;
+            continue;
+        }
+        // The operands, the first one resolved next.
+        let start = stack.len();
+        children_mut(x, &mut stack);
+        stack[start..].reverse();
+    }
+    Ok(ignored)
+}
+
+/// [`ast::Expr::for_each_child`], mutably: push the direct operands of `e`
+/// onto `out`, in source order.
+fn children_mut<'a>(e: &'a mut ast::Expr, out: &mut Vec<&'a mut ast::Expr>) {
+    use ast::Expr;
+    match e {
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Paren(expr)
+        | Expr::Collate { expr, .. }
+        | Expr::InSelect { expr, .. } => out.push(expr),
+        Expr::Binary { left, right, .. } => {
+            out.push(left);
+            out.push(right);
+        }
+        Expr::Function { args: items, .. } | Expr::RowValue(items) => out.extend(items.iter_mut()),
+        Expr::InList { expr, list, .. } => {
+            out.push(expr);
+            out.extend(list.iter_mut());
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            out.push(expr);
+            out.push(low);
+            out.push(high);
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_result,
+        } => {
+            if let Some(o) = operand {
+                out.push(o);
+            }
+            for (w, t) in when_then {
+                out.push(w);
+                out.push(t);
+            }
+            if let Some(e) = else_result {
+                out.push(e);
             }
         }
-        ast::Expr::Function { name, .. } => calls.push((false, name.to_ascii_lowercase())),
-        _ => {}
-    });
-    for (is_read, z) in calls {
-        if is_read {
-            auth_read_col(p, &tab.name, &z, tab.i_db)?;
-        } else if !auth_check(p, action::FUNCTION, None, Some(&z), None)? {
-            return Err(Error::Unsupported("vm: ignored index function"));
-        }
+        Expr::Literal(_)
+        | Expr::Parameter(_)
+        | Expr::Column { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. } => {}
     }
-    Ok(())
 }
 
 /// The code-generating half of `sqlite3StartTable`: reserve the
@@ -1355,12 +1412,23 @@ fn create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> {
     {
         return Ok(());
     }
-    if let Some(w) = &ci.where_clause {
-        auth_resolve_self_ref(p, &tab, w)?;
+    // (The index is built from `ci` with what the authorizer ignored
+    // turned into NULL; the stored SQL is the statement's.)
+    let mut ci_auth = None;
+    if p.auth.x_auth.is_some() {
+        let mut c = ci.clone();
+        let mut ignored = false;
+        if let Some(w) = &mut c.where_clause {
+            ignored |= auth_resolve_self_ref(p, &tab, w)?;
+        }
+        for t in &mut c.columns {
+            ignored |= auth_resolve_self_ref(p, &tab, &mut t.expr)?;
+        }
+        if ignored {
+            ci_auth = Some(c);
+        }
     }
-    for t in &ci.columns {
-        auth_resolve_self_ref(p, &tab, &t.expr)?;
-    }
+    let ci = ci_auth.as_ref().unwrap_or(ci);
     // VM-parity-tails: "… prohibited in index expressions" and the like.
     // The WHERE clause's error does not stop the terms' resolution (whose
     // error then wins); the first term in error does.

@@ -302,6 +302,14 @@ impl VdbeExec<'_> {
         {
             w.begin_write()?;
         }
+        // newDatabase: a write transaction on a file of no pages
+        // initializes page 1, which its commit then writes.
+        if op.p2 != 0
+            && let PagerRef::Write(w) = env.db_mut(op.p1)
+            && w.is_unwritten()
+        {
+            w.page_mut(1)?;
+        }
         let h = match env.db(op.p1) {
             PagerRef::Read(p) => p.header(),
             PagerRef::Write(w) => w.header(),

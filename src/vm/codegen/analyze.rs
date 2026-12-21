@@ -9,7 +9,7 @@ use super::Parse;
 use super::build::{sqlite3_open_table, sqlite3_vdbe_set_p4_key_info};
 use super::ddl::{sqlite3_nested_parse, z_sql};
 use super::pragma::{HashTab, tbl_hash};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::schema::ObjectType;
 use crate::vm::opcodes::*;
 use crate::vm::schema::{FuncDef, Index, SQLITE_NULLEQ, Table, XN_EXPR, XN_ROWID};
@@ -183,7 +183,6 @@ enum Located {
 /// `analyzeTable` of a view or virtual table: the statistics rows of the
 /// name are deleted, and `analyzeOneTable` adds none.
 fn analyze_unordinary(p: &mut Parse, name: &str, i_db: i32) -> Result<()> {
-    temp_open_check(p, i_db)?;
     p.begin_write_operation(false, i_db);
     let i_stat_cur = p.n_tab;
     p.n_tab += 3;
@@ -195,21 +194,8 @@ fn analyze_unordinary(p: &mut Parse, name: &str, i_db: i32) -> Result<()> {
     Ok(())
 }
 
-/// `sqlite3BeginWriteOperation` of TEMP opens the TEMP database
-/// (`sqlite3OpenTempDatabase`); graphitesql's connection creates it before
-/// the statement compiles, which it does for `ANALYZE temp` only. An
-/// `EXPLAIN ANALYZE temp` (not run, and compiled against the empty TEMP
-/// catalog a fresh TEMP database has) lists the program SQLite would.
-fn temp_open_check(p: &Parse, i_db: i32) -> Result<()> {
-    if i_db == 1 && !p.ddl.temp_open && p.explain == 0 {
-        return Err(Error::Unsupported("vm: ANALYZE temp"));
-    }
-    Ok(())
-}
-
 /// `analyzeDatabase`.
 fn analyze_database(p: &mut Parse, i_db: i32) -> Result<()> {
-    temp_open_check(p, i_db)?;
     let tables = tbl_hash(p, i_db)?;
     p.begin_write_operation(false, i_db);
     let i_stat_cur = p.n_tab;
@@ -229,7 +215,6 @@ fn analyze_database(p: &mut Parse, i_db: i32) -> Result<()> {
 /// `analyzeTable`.
 fn analyze_table(p: &mut Parse, tab: &Rc<Table>, only_idx: Option<&Rc<Index>>) -> Result<()> {
     let i_db = tab.i_db.max(0);
-    temp_open_check(p, i_db)?;
     p.begin_write_operation(false, i_db);
     let i_stat_cur = p.n_tab;
     p.n_tab += 3;

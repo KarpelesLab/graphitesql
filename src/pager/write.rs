@@ -3532,6 +3532,13 @@ impl PageSource for WritePager {
     fn usable_size(&self) -> usize {
         self.header.usable_size() as usize
     }
+    fn is_unwritten(&self) -> bool {
+        // The connection commits the page 1 of a database it creates with
+        // the change counter 0 (`newDatabase` leaves it 0); the commit of a
+        // write transaction (which stages page 1, as `newDatabase` does)
+        // advances it.
+        self.overlay.is_empty() && self.committed_header.change_counter == 0 && self.is_pristine()
+    }
     fn page_count(&self) -> u32 {
         // In WAL mode, reads see the snapshot's page count (which a sibling's
         // commit may have advanced beyond this connection's own logical count).

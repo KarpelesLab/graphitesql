@@ -105,6 +105,14 @@ pub trait PageSource {
     fn usable_size(&self) -> usize;
     /// Total number of pages.
     fn page_count(&self) -> u32;
+    /// Whether SQLite would see this database as a file of no pages
+    /// (`btreeInitPage`'s `nPage == 0`): graphitesql created it, no write
+    /// transaction ever committed to it and none is open, so page 1 exists
+    /// only in graphitesql's model. `PRAGMA page_count` reports 0 for it.
+    /// `false` (the default) for a source that cannot tell.
+    fn is_unwritten(&self) -> bool {
+        false
+    }
 
     /// Statement-boundary hook: revalidate any internal read cache against the
     /// current on-disk state before a new statement reads pages (ROADMAP C8c-2).

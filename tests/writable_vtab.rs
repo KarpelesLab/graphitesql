@@ -332,3 +332,44 @@ fn persistent_vtab_survives_reopening_the_file() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+/// `execute_returning` on a module's table: INSERT … RETURNING returns the
+/// inserted rows; UPDATE / DELETE … RETURNING are rejected, as SQLite
+/// rejects them on every virtual table.
+#[test]
+fn execute_returning_on_a_module_table() {
+    let mut c = Connection::open_memory().unwrap();
+    c.register_module("mem", MemModule::default()).unwrap();
+    c.execute("CREATE VIRTUAL TABLE m USING mem()").unwrap();
+    let p = graphitesql::Params::default();
+    let r = c
+        .execute_returning(
+            "INSERT INTO m(k, v) VALUES('a', 1), ('b', 2) RETURNING v, k",
+            &p,
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            vec![Value::Integer(1), Value::Text("a".into())],
+            vec![Value::Integer(2), Value::Text("b".into())],
+        ]
+    );
+    for (sql, msg) in [
+        (
+            "UPDATE m SET v = 3 RETURNING k",
+            "UPDATE RETURNING is not available on virtual tables",
+        ),
+        (
+            "DELETE FROM m RETURNING k",
+            "DELETE RETURNING is not available on virtual tables",
+        ),
+    ] {
+        let e = c.execute_returning(sql, &p).unwrap_err();
+        assert!(e.to_string().contains(msg), "{sql}: {e}");
+    }
+    assert_eq!(
+        c.query("SELECT count(*) FROM m").unwrap().rows[0][0],
+        Value::Integer(2)
+    );
+}

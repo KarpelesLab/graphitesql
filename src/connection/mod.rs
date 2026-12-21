@@ -24,6 +24,7 @@ mod caret;
 mod constraint_code;
 mod cte_limit;
 mod defensive;
+mod deferred_file;
 mod dqs;
 pub(crate) mod integrity;
 mod raw_sql;
@@ -194,6 +195,9 @@ pub struct Connection {
     /// this to off automatically at each COMMIT or ROLLBACK, so it must be
     /// re-enabled per transaction.
     defer_foreign_keys: core::cell::Cell<bool>,
+    /// The rows an `OR FAIL` statement changed before it failed (they stay
+    /// changed, and count in `changes()`).
+    stmt_fail_changes: core::cell::Cell<i64>,
     /// Set by an `OR FAIL` conflict before it raises: tells the statement-level
     /// atomicity wrapper to keep the rows changed before the failure (rather than
     /// rolling the statement back, which is the `OR ABORT` default).
@@ -426,6 +430,9 @@ pub struct Connection {
     /// `db->nextPagesize`: the last `PRAGMA page_size = N`, which VACUUM
     /// applies (0 when never set).
     next_page_size: core::cell::Cell<i32>,
+    /// `db->nextAutovac`: the last `PRAGMA auto_vacuum = N` (-1: none),
+    /// which the next VACUUM applies.
+    next_autovac: core::cell::Cell<i32>,
     // Schema generations (field appended at the end):
     /// `pSchema->iGeneration` of each database by lower-cased name (absent:
     /// 0): bumped each time SQLite would reload that schema from scratch
@@ -618,6 +625,7 @@ impl Connection {
             ignore_check_constraints: false,
             defer_foreign_keys: core::cell::Cell::new(false),
             stmt_keep_partial: core::cell::Cell::new(false),
+            stmt_fail_changes: core::cell::Cell::new(0),
             stmt_rollback_tx: core::cell::Cell::new(false),
             stmt_sp_skipped: core::cell::Cell::new(false),
             recursive_triggers: false,
@@ -673,6 +681,7 @@ impl Connection {
             vm_aux_gen: core::cell::Cell::new(0),
             auth_prepared: core::cell::RefCell::new(None),
             next_page_size: core::cell::Cell::new(0),
+            next_autovac: core::cell::Cell::new(-1),
             vm_schema_gen: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
             vm_pragma: Default::default(),
             misc: Default::default(),
@@ -699,6 +708,7 @@ impl Connection {
             ignore_check_constraints: false,
             defer_foreign_keys: core::cell::Cell::new(false),
             stmt_keep_partial: core::cell::Cell::new(false),
+            stmt_fail_changes: core::cell::Cell::new(0),
             stmt_rollback_tx: core::cell::Cell::new(false),
             stmt_sp_skipped: core::cell::Cell::new(false),
             recursive_triggers: false,
@@ -754,6 +764,7 @@ impl Connection {
             vm_aux_gen: core::cell::Cell::new(0),
             auth_prepared: core::cell::RefCell::new(None),
             next_page_size: core::cell::Cell::new(0),
+            next_autovac: core::cell::Cell::new(-1),
             vm_schema_gen: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
             vm_pragma: Default::default(),
             misc: Default::default(),
@@ -767,6 +778,12 @@ impl Connection {
     /// (and recovers from) a `<path>-journal` companion file.
     pub fn open_vfs(vfs: &dyn Vfs, path: &str) -> Result<Connection> {
         let main = vfs.open(path, OpenFlags::READ_WRITE)?;
+        // An empty file (one a new connection created and no transaction
+        // has written yet) is a new, empty database.
+        if main.size()? == 0 {
+            drop(main);
+            return Connection::create_vfs(vfs, path, 4096);
+        }
         let journal = vfs.open(&journal_path(path), OpenFlags::READ_WRITE_CREATE)?;
         let wal = vfs.open(&wal_path(path), OpenFlags::READ_WRITE_CREATE)?;
         let mut c = Connection::from_pager(WritePager::open_wal(main, Some(journal), Some(wal))?)?;
@@ -797,8 +814,18 @@ impl Connection {
         let main = vfs.open(path, OpenFlags::READ_WRITE_CREATE)?;
         let journal = vfs.open(&journal_path(path), OpenFlags::READ_WRITE_CREATE)?;
         let wal = vfs.open(&wal_path(path), OpenFlags::READ_WRITE_CREATE)?;
-        let mut db = WritePager::create_wal(main, Some(journal), Some(wal), page_size)?;
-        db.commit()?;
+        // (The file stays empty until a transaction writes it.)
+        let main: Box<dyn crate::vfs::File> = if main.size()? == 0 {
+            Box::new(deferred_file::DeferredFile::new(main))
+        } else {
+            main
+        };
+        let db = deferred_file::fresh_pager(WritePager::create_wal(
+            main,
+            Some(journal),
+            Some(wal),
+            page_size,
+        )?)?;
         let mut c = Connection::from_pager(db)?;
         c.main_file = path.to_string();
         Ok(c)
@@ -844,8 +871,7 @@ impl Connection {
     pub fn open_memory_with_page_size(page_size: u32) -> Result<Connection> {
         let vfs = crate::vfs::memory::MemoryVfs::new();
         let main = vfs.open("main", OpenFlags::READ_WRITE_CREATE)?;
-        let mut db = WritePager::create(main, None, page_size)?;
-        db.commit()?;
+        let db = deferred_file::fresh_pager(WritePager::create(main, None, page_size)?)?;
         Connection::from_pager(db)
     }
 
@@ -2404,6 +2430,16 @@ impl Connection {
                 let torn = skipped
                     && !self.stmt_keep_partial.get()
                     && self.backend.writer()?.write_generation() != gen0;
+                // sqlite3VdbeHalt: a statement whose changes are rolled
+                // back (`OR ABORT` / `OR ROLLBACK`) sets the change count to
+                // 0 (`OR FAIL` keeps the rows it changed).
+                if self.stmt_keep_partial.get() && !torn {
+                    let n = self.stmt_fail_changes.get();
+                    self.changes.set(n);
+                    self.total_changes.set(self.total_changes.get() + n);
+                } else {
+                    self.changes.set(0);
+                }
                 if self.stmt_rollback_tx.get() || torn {
                     // `OR ROLLBACK`: discard the entire (implicit or explicit)
                     // transaction's staged changes.
@@ -2570,8 +2606,7 @@ impl Connection {
             // A fresh in-memory database (same pattern as `open_memory`).
             let vfs = crate::vfs::memory::MemoryVfs::new();
             let f = vfs.open(name, OpenFlags::READ_WRITE_CREATE)?;
-            let mut db = WritePager::create(f, None, 4096)?;
-            db.commit()?;
+            let db = deferred_file::fresh_pager(WritePager::create(f, None, 4096)?)?;
             (Backend::Write(Box::new(db)), String::new())
         } else {
             (self.open_attached_file(path)?, String::from(path))
@@ -2612,9 +2647,9 @@ impl Connection {
         // file, so the attached database is immediately readable by sqlite3
         // without needing a WAL checkpoint when the connection closes.
         let db = if main.size()? == 0 {
-            let mut db = WritePager::create(main, Some(journal), 4096)?;
-            db.commit()?;
-            db
+            // (The file stays empty until a transaction writes it.)
+            let main = Box::new(deferred_file::DeferredFile::new(main));
+            deferred_file::fresh_pager(WritePager::create(main, Some(journal), 4096)?)?
         } else {
             WritePager::open(main, Some(journal))?
         };
@@ -2640,7 +2675,11 @@ impl Connection {
             .position(|d| d.name.eq_ignore_ascii_case(name))
         {
             Some(i) => {
-                self.attached.remove(i);
+                let d = self.attached.remove(i);
+                self.vm_pragma
+                    .borrow_mut()
+                    .db_state
+                    .remove(&d.name.to_ascii_lowercase());
                 self.vm_aux_gen.set(self.vm_aux_gen.get() + 1);
                 Ok(())
             }
@@ -2694,7 +2733,7 @@ impl Connection {
 
         // Build a compact copy in a throwaway in-memory database with the same
         // page size and auto-vacuum mode (SQLite's VACUUM keeps both).
-        let (mut page_size, auto_vacuum, incremental, wal) = {
+        let (mut page_size, mut auto_vacuum, mut incremental, wal) = {
             let h = self.backend.source().header();
             (
                 h.page_size,
@@ -2703,10 +2742,23 @@ impl Connection {
                 h.read_version == 2,
             )
         };
+        // `db->nextAutovac` (the last `PRAGMA auto_vacuum = N`) when set.
+        match self.next_autovac.get() {
+            0 => (auto_vacuum, incremental) = (false, false),
+            1 => (auto_vacuum, incremental) = (true, false),
+            2 => (auto_vacuum, incremental) = (true, true),
+            _ => {}
+        }
         // `db->nextPagesize` (the last `PRAGMA page_size = N`): applied unless
         // the main database is in memory, or (in place) in WAL mode.
         let next = self.next_page_size.get();
-        let is_mem = self.main_file.is_empty() || self.main_file == ":memory:";
+        // (sqlite3PagerIsMemdb of the database vacuumed: TEMP's pager is a
+        // temporary one.)
+        let is_mem = match self.swap_active.get() {
+            Some(DbRef::Temp) => true,
+            Some(DbRef::Attached(i)) => self.attached.get(i).is_none_or(|a| a.file.is_empty()),
+            _ => self.main_file.is_empty() || self.main_file == ":memory:",
+        };
         if !is_mem
             && (into.is_some() || !wal)
             && (512..=65536).contains(&next)
@@ -2985,20 +3037,49 @@ impl Connection {
             }
             Err(_) => {} // does not exist — the normal path
         }
-        let user_version = self.backend.source().header().user_version;
+        // sqlite3BtreeOpen of ":memory:" (the exact name) opens an in-memory
+        // database: the copy is made, and nothing is written.
+        if path == ":memory:" {
+            return Ok(());
+        }
+        let old = self.backend.source().header().clone();
         let mut dst = Connection::create(path)?;
         let ps = image[0].len();
         dst.backend
             .writer()?
             .replace_image_with_page_size(image, ps)?;
-        if user_version != 0 {
-            dst.backend.writer()?.header_mut().user_version = user_version;
+        {
+            // vacuum.c's `aCopy[]` (the schema cookie bumped, the rest
+            // kept); the new file's first commit makes its change counter 1.
+            let h = dst.backend.writer()?.header_mut();
+            h.schema_cookie = old.schema_cookie.wrapping_add(1);
+            h.default_cache_size = old.default_cache_size;
+            h.text_encoding = old.text_encoding;
+            h.user_version = old.user_version;
+            h.application_id = old.application_id;
+            h.change_counter = 0;
         }
         // Stamp page 1 (the header, incl. user_version) and flush to disk.
         let mut page1 = dst.backend.writer()?.read_page(1)?;
         dst.backend.writer()?.header().write_to(&mut page1)?;
         dst.backend.writer()?.write_page(1, page1)?;
         dst.backend.writer()?.commit()?;
+        drop(dst);
+        // The new file is not in WAL mode: no `-wal` file is left with it.
+        let wal = wal_path(path);
+        if std::fs::metadata(&wal).is_ok_and(|m| m.len() == 0) {
+            let _ = std::fs::remove_file(&wal);
+        }
+        if self.backend.source().is_unwritten() {
+            // A source of no pages: its file format and text encoding were
+            // never set (meta values 0), and the copy has none either (the
+            // header model always holds them, so the bytes are cleared in
+            // the file).
+            let mut f = crate::vfs::std_file::StdVfs::new().open(path, OpenFlags::READ_WRITE)?;
+            f.write_all_at(&[0; 4], 44)?;
+            f.write_all_at(&[0; 4], 56)?;
+            f.sync()?;
+        }
         Ok(())
     }
 
@@ -4284,8 +4365,7 @@ impl Connection {
         }
         let vfs = crate::vfs::memory::MemoryVfs::new();
         let f = vfs.open("temp", OpenFlags::READ_WRITE_CREATE)?;
-        let mut db = WritePager::create(f, None, 4096)?;
-        db.commit()?;
+        let mut db = deferred_file::fresh_pager(WritePager::create(f, None, 4096)?)?;
         // TEMP uses the main database's text encoding (`ENC(db)`).
         db.reshape_if_pristine(None, Some(self.backend.source().header().text_encoding))?;
         let backend = Backend::Write(Box::new(db));

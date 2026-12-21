@@ -2716,6 +2716,51 @@ pub struct PragmaConn {
     /// The modules of the connection beyond graphitesql's own (appended:
     /// the shell modules it registered, `carray` once used).
     pub extra_modules: Vec<&'static str>,
+    /// (Appended.) The pragma state set on TEMP and the attached databases
+    /// (by `iDb`; main's is in the fields above).
+    pub db_state: Vec<DbPragmaState>,
+}
+
+/// The per-database pragma state (`pDb->pSchema->cache_size`,
+/// `pDb->safety_level`, the b-tree and pager settings) a pragma set on
+/// TEMP or an attached database; `None`: never set (the value
+/// `sqlite3OpenTempDatabase` / `attachFunc` gave it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DbPragmaState {
+    /// `pDb->pSchema->cache_size` (and the pager's cache size).
+    pub cache_size: Option<i64>,
+    /// The pager cache's `szSpill`.
+    pub spill_size: Option<i64>,
+    /// `pDb->safety_level`.
+    pub safety_level: Option<i64>,
+    /// `sqlite3BtreeSecureDelete`.
+    pub secure_delete: Option<i64>,
+    /// `sqlite3PagerJournalSizeLimit`.
+    pub journal_size_limit: Option<i64>,
+    /// `sqlite3PagerLockingMode` is EXCLUSIVE.
+    pub locking_exclusive: Option<bool>,
+    /// `sqlite3BtreeSetMmapLimit`.
+    pub mmap_size: Option<i64>,
+    /// (Supplied by the connection, not recorded.) The database is in
+    /// memory: its pager is a temporary one, with no
+    /// `SQLITE_FCNTL_MMAP_SIZE` answer.
+    pub in_memory: bool,
+}
+
+impl DbPragmaState {
+    /// Record `e`, a setter's effect on this database.
+    pub fn apply(&mut self, e: &PragmaEffect) {
+        match e {
+            PragmaEffect::CacheSize(n) => self.cache_size = Some(*n),
+            PragmaEffect::SpillSize(n) => self.spill_size = Some(*n),
+            PragmaEffect::SafetyLevel(n) => self.safety_level = Some(*n),
+            PragmaEffect::SecureDelete(n) => self.secure_delete = Some(*n),
+            PragmaEffect::JournalSizeLimit(n) => self.journal_size_limit = Some(*n),
+            PragmaEffect::LockingMode(x) => self.locking_exclusive = Some(*x),
+            PragmaEffect::MmapSize(n) => self.mmap_size = Some(*n),
+            _ => {}
+        }
+    }
 }
 
 /// `SQLITE_DEFAULT_WAL_AUTOCHECKPOINT`.
@@ -2757,6 +2802,7 @@ impl Default for PragmaConn {
             user_functions: Vec::new(),
             temp_in_tx: false,
             extra_modules: Vec::new(),
+            db_state: Vec::new(),
         }
     }
 }
@@ -2792,6 +2838,9 @@ pub struct PragmaExtra {
     /// connection's (`sqlite3RegisterLikeFunctions`), no longer the
     /// built-in (constant) one.
     pub like_registered: bool,
+    /// (Appended.) The pragma state of TEMP and the attached databases,
+    /// by lower-case schema name.
+    pub db_state: alloc::collections::BTreeMap<String, DbPragmaState>,
 }
 
 impl Default for PragmaExtra {
@@ -2810,6 +2859,7 @@ impl Default for PragmaExtra {
             tbl_hash_gen: 0,
             captured: None,
             like_registered: false,
+            db_state: alloc::collections::BTreeMap::new(),
         }
     }
 }
@@ -2867,6 +2917,9 @@ pub enum PragmaEffect {
     /// `SCHEMA_ENC(db) = enc` on a database without content (the
     /// `PRAGMA encoding` name).
     Encoding(String),
+    /// (Appended.) The effect, of a per-database setter, on database
+    /// `iDb` (TEMP or an attached database) rather than main.
+    Db(i32, alloc::boxed::Box<PragmaEffect>),
 }
 
 /// The connection state of the program being coded (the default one for a
@@ -2983,14 +3036,45 @@ struct DbPragma {
     page_size: i64,
 }
 
-/// The state of database `i_db` (see [`DbPragma`]). The connection keeps
-/// (and supplies, in [`PragmaConn`]) main's alone; the setters that would
-/// change another database's are declined (`main_only` in
-/// [`pragma_conn_case`]), so TEMP and the attached databases keep the
-/// values `sqlite3OpenTempDatabase` / `attachFunc` give them, plus what
-/// the schema-less setters propagate to every database (`secure_delete`,
-/// `locking_mode`, `mmap_size`).
+/// The state of database `i_db` (see [`DbPragma`]): main's from
+/// [`PragmaConn`]; TEMP and the attached databases keep the values
+/// `sqlite3OpenTempDatabase` / `attachFunc` give them, plus what the
+/// schema-less setters propagate to every database (`secure_delete`,
+/// `locking_mode`, `mmap_size`) and what their own setters recorded
+/// ([`PragmaConn::db_state`]).
 fn db_pragma(p: &Parse, c: &PragmaConn, i_db: i32) -> DbPragma {
+    let mut d = db_pragma_default(p, c, i_db);
+    if i_db != 0
+        && let Some(st) = c.db_state.get(i_db as usize)
+    {
+        if let Some(v) = st.cache_size {
+            d.cache_size = v;
+        }
+        if let Some(v) = st.safety_level {
+            d.safety_level = v;
+        }
+        if let Some(v) = st.secure_delete {
+            d.secure_delete = v;
+        }
+        if let Some(v) = st.journal_size_limit {
+            d.journal_size_limit = v;
+        }
+        if let Some(v) = st.locking_exclusive
+            && !d.temp_file
+        {
+            d.locking_exclusive = v;
+        }
+        if let Some(v) = st.mmap_size
+            && d.mmap_size.is_some()
+        {
+            d.mmap_size = Some(v);
+        }
+    }
+    d
+}
+
+/// [`db_pragma`] before the setters of the database itself.
+fn db_pragma_default(p: &Parse, c: &PragmaConn, i_db: i32) -> DbPragma {
     let page_size = c
         .page_size
         .get(i_db as usize)
@@ -3029,16 +3113,19 @@ fn db_pragma(p: &Parse, c: &PragmaConn, i_db: i32) -> DbPragma {
         // attachFunc: SQLITE_DEFAULT_SYNCHRONOUS+1, main's secure_delete,
         // db->dfltLockMode, db->szMmap; sqlite3InitOne: the default cache
         // size.
-        _ => DbPragma {
-            cache_size: i64::from(SQLITE_DEFAULT_CACHE_SIZE),
-            safety_level: 3,
-            secure_delete: c.secure_delete,
-            journal_size_limit: -1,
-            locking_exclusive: c.locking_exclusive,
-            temp_file: false,
-            mmap_size: Some(c.mmap_size.unwrap_or(0)),
-            page_size,
-        },
+        _ => {
+            let in_memory = c.db_state.get(i_db as usize).is_some_and(|s| s.in_memory);
+            DbPragma {
+                cache_size: i64::from(SQLITE_DEFAULT_CACHE_SIZE),
+                safety_level: 3,
+                secure_delete: c.secure_delete,
+                journal_size_limit: -1,
+                locking_exclusive: in_memory || c.locking_exclusive,
+                temp_file: in_memory,
+                mmap_size: (!in_memory).then_some(c.mmap_size.unwrap_or(0)),
+                page_size,
+            }
+        }
     }
 }
 
@@ -3053,9 +3140,16 @@ fn pragma_conn_case(
     has_id2: bool,
 ) -> Result<bool> {
     let c = conn(p);
-    // The connection supplies the state of main only (`PragmaConn`): a
-    // setter whose effect is on the pager or schema of TEMP or an attached
-    // database has nowhere to record it.
+    // The effect of a setter on database `i_db`.
+    let on_db = |e: PragmaEffect| {
+        if i_db == 0 {
+            e
+        } else {
+            PragmaEffect::Db(i_db, alloc::boxed::Box::new(e))
+        }
+    };
+    // The page size and auto-vacuum mode of TEMP or an attached database
+    // are not changed by graphitesql: declined.
     let main_only = |i_db: i32| {
         if i_db == 0 {
             Ok(())
@@ -3135,20 +3229,18 @@ fn pragma_conn_case(
         PragTyp::CacheSize => match z_right {
             None => return_single_int(p, d.cache_size),
             Some(z) => {
-                main_only(i_db)?;
                 let n = i64::from(sqlite3_atoi(z));
-                p.v.pragma_effects.push(PragmaEffect::CacheSize(n));
+                p.v.pragma_effects.push(on_db(PragmaEffect::CacheSize(n)));
             }
         },
         PragTyp::DefaultCacheSize => {
             // (The query form is coded by the caller.)
             let Some(z) = z_right else { return Ok(false) };
-            main_only(i_db)?;
             let size = sqlite3_atoi(z).unsigned_abs().min(i32::MAX as u32) as i32;
             p.begin_write_operation(false, i_db);
             p.v.add_op3(OP_SetCookie, i_db, BTREE_DEFAULT_CACHE_SIZE, size);
             p.v.pragma_effects
-                .push(PragmaEffect::CacheSize(i64::from(size)));
+                .push(on_db(PragmaEffect::CacheSize(i64::from(size))));
         }
         PragTyp::CacheSpill => {
             match z_right {
@@ -3158,9 +3250,14 @@ fn pragma_conn_case(
                     } else if i_db == 0 {
                         spill_threshold(&c)
                     } else {
-                        // szSpill is still 1: the cache size decides.
-                        number_of_cache_pages(i64::from(SQLITE_DEFAULT_CACHE_SIZE), d.page_size)
-                            .max(1)
+                        // sqlite3PcacheSetSpillsize(p, 0): szSpill or the
+                        // cache size, whichever is larger.
+                        let st = c.db_state.get(i_db as usize);
+                        let cache = st
+                            .and_then(|s| s.cache_size)
+                            .unwrap_or(i64::from(SQLITE_DEFAULT_CACHE_SIZE));
+                        number_of_cache_pages(cache, d.page_size)
+                            .max(st.and_then(|s| s.spill_size).unwrap_or(1))
                     };
                     return_single_int(p, v);
                 }
@@ -3168,16 +3265,20 @@ fn pragma_conn_case(
                     let mut size = 1;
                     if let Some(n) = sqlite3_get_int32(z) {
                         // sqlite3BtreeSetSpillSize(pDb->pBt, size).
-                        main_only(i_db)?;
                         size = n;
                         if n != 0 {
-                            let page_size = c.page_size.first().copied().flatten().unwrap_or(4096);
+                            let page_size = if i_db == 0 {
+                                c.page_size.first().copied().flatten().unwrap_or(4096)
+                            } else {
+                                d.page_size
+                            };
                             let pages = if n < 0 {
                                 (-1024 * i64::from(n)) / (page_size + PCACHE_SZ_EXTRA)
                             } else {
                                 i64::from(n)
                             };
-                            p.v.pragma_effects.push(PragmaEffect::SpillSize(pages));
+                            p.v.pragma_effects
+                                .push(on_db(PragmaEffect::SpillSize(pages)));
                         }
                     }
                     p.v.pragma_effects
@@ -3198,10 +3299,14 @@ fn pragma_conn_case(
         PragTyp::MmapSize if has_id2 && i_db != 0 => {
             // The limit of one database; TEMP's file is not open (no
             // SQLITE_FCNTL_MMAP_SIZE answer).
-            if z_right.is_some() && i_db != 1 {
-                main_only(i_db)?;
+            let mut v = d.mmap_size;
+            if let Some(z) = z_right {
+                let (_, sz) = sqlite3_dec_or_hex_to_i64(z);
+                let sz = sz.clamp(0, SQLITE_MAX_MMAP_SIZE);
+                p.v.pragma_effects.push(on_db(PragmaEffect::MmapSize(sz)));
+                v = v.map(|_| sz);
             }
-            if let Some(v) = d.mmap_size {
+            if let Some(v) = v {
                 return_single_int(p, v);
             }
         }
@@ -3284,7 +3389,6 @@ fn pragma_conn_case(
                 // TEMP keeps PAGER_SYNCHRONOUS_OFF.
                 Some(_) if i_db == 1 => {}
                 Some(z) => {
-                    main_only(i_db)?;
                     let mut level = if z.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                         sqlite3_atoi(z)
                     } else {
@@ -3296,7 +3400,7 @@ fn pragma_conn_case(
                         level = 1;
                     }
                     p.v.pragma_effects
-                        .push(PragmaEffect::SafetyLevel(i64::from(level)));
+                        .push(on_db(PragmaEffect::SafetyLevel(i64::from(level))));
                 }
             }
         }
@@ -3311,10 +3415,11 @@ fn pragma_conn_case(
             }
             let v = if b >= 0 {
                 // Without a schema name every database takes the setting.
-                if has_id2 {
-                    main_only(i_db)?;
-                }
-                p.v.pragma_effects.push(PragmaEffect::SecureDelete(b));
+                p.v.pragma_effects.push(if has_id2 {
+                    on_db(PragmaEffect::SecureDelete(b))
+                } else {
+                    PragmaEffect::SecureDelete(b)
+                });
                 b
             } else {
                 d.secure_delete
@@ -3324,14 +3429,14 @@ fn pragma_conn_case(
         PragTyp::JournalSizeLimit => {
             let mut v = d.journal_size_limit;
             if let Some(z) = z_right {
-                main_only(i_db)?;
                 let (_, mut n) = sqlite3_dec_or_hex_to_i64(z);
                 if n < -1 {
                     n = -1;
                 }
                 // sqlite3PagerJournalSizeLimit: -2 (no argument) queries.
                 v = n;
-                p.v.pragma_effects.push(PragmaEffect::JournalSizeLimit(n));
+                p.v.pragma_effects
+                    .push(on_db(PragmaEffect::JournalSizeLimit(n)));
             }
             return_single_int(p, v);
         }
@@ -3353,10 +3458,11 @@ fn pragma_conn_case(
                 // A temporary or in-memory pager stays exclusive.
                 Some(_) if d.temp_file => true,
                 Some(x) => {
-                    if i_db != 0 {
-                        main_only(i_db)?;
-                    }
-                    p.v.pragma_effects.push(PragmaEffect::LockingMode(x));
+                    p.v.pragma_effects.push(if has_id2 {
+                        on_db(PragmaEffect::LockingMode(x))
+                    } else {
+                        PragmaEffect::LockingMode(x)
+                    });
                     x
                 }
             };

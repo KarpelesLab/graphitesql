@@ -94,9 +94,10 @@ fn read_reserved(path: &str) -> u8 {
 /// sets reserved bytes on a fresh, empty db.
 fn create_empty(path: &str) {
     let _ = std::fs::remove_file(path);
-    let c = Connection::create(path).unwrap();
-    // A read-only pragma is enough to force the initialized header to disk.
-    let _ = c.query("PRAGMA user_version").unwrap();
+    let mut c = Connection::create(path).unwrap();
+    // A new file stays empty until a transaction writes it (as with
+    // sqlite3): an empty write transaction initializes page 1.
+    c.execute_batch("BEGIN IMMEDIATE; COMMIT;").unwrap();
     drop(c);
 }
 
@@ -316,9 +317,11 @@ fn reserved_zero_is_byte_identical_noop() {
         .into_owned();
     let _ = std::fs::remove_file(&plain);
 
-    // Route A: a plain database, reserved untouched (default 0).
+    // Route A: a plain database, reserved untouched (default 0), initialized
+    // the same way.
+    create_empty(&plain);
     {
-        let mut c = Connection::create(&plain).unwrap();
+        let mut c = Connection::open(&plain).unwrap();
         let _ = build(&mut c);
         assert_eq!(graphite_check(&c), "ok", "plain integrity");
     }

@@ -121,8 +121,10 @@ fn truncation_at_many_lengths() {
     let cap = base.len().min(9000);
     for len in 0..cap {
         let opened = open_no_panic(&base[..len], &format!("trunc-{len}"));
-        // Anything shorter than the 100-byte header cannot be a database.
-        if len < 100 {
+        // Anything shorter than the 100-byte header cannot be a database —
+        // except an empty file, which sqlite3 (and graphitesql) open as a
+        // fresh, empty database.
+        if (1..100).contains(&len) {
             assert!(!opened, "a {len}-byte file must not open as a database");
         }
     }

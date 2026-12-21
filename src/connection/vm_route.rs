@@ -1114,7 +1114,10 @@ impl Connection {
                     }
                     // OP_Halt's P2 (`OE_*`) picks the statement-failure policy.
                     match exec.error_action {
-                        vm::schema::OE_FAIL => self.stmt_keep_partial.set(true),
+                        vm::schema::OE_FAIL => {
+                            self.stmt_keep_partial.set(true);
+                            self.stmt_fail_changes.set(exec.n_change);
+                        }
                         vm::schema::OE_ROLLBACK => self.stmt_rollback_tx.set(true),
                         _ => {}
                     }
