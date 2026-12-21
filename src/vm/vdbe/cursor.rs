@@ -13,7 +13,10 @@
 //! writing cursor saves the written key afterwards.
 
 use super::mem::Mem;
-use super::record::{UnpackedRecord, record_unpack, sqlite3_vdbe_record_compare};
+use super::record::{
+    CmpKind, UnpackedRecord, record_compare_general, record_compare_int, record_compare_string,
+    record_unpack, sqlite3_vdbe_record_compare,
+};
 use crate::btree::cursor::read_payload;
 use crate::btree::page::{BtreePage, PageType, Payload};
 use crate::error::{Error, Result};
@@ -55,7 +58,7 @@ pub struct BtCursor {
     /// `BTCF_AtLast`.
     at_last: bool,
     /// `apPage[]` + `pPage`, each with its `aiIdx[]`/`ix`.
-    stack: Vec<(BtreePage, usize)>,
+    stack: PageStack,
     /// `nKey`: saved rowid (table) or key length (index).
     n_key: i64,
     /// `pKey`: saved index key (`None` when nothing is saved).
@@ -66,6 +69,16 @@ pub struct BtCursor {
     /// them from the pager again. Only kept with
     /// [`reuse_pages`](Self::reuse_pages).
     spare: Vec<(BtreePage, usize)>,
+    /// The leaf [`table_descend`](Self::table_descend) last reached and the
+    /// keys it holds, `(pgno, lo, hi)`: the keys in `(lo, hi]` are on it
+    /// (`pgno` 0: unknown). Used only with [`reuse_pages`](Self::reuse_pages)
+    /// (the tree cannot change), by [`table_moveto`](Self::table_moveto).
+    leaf_bounds: (u32, i64, i64),
+    /// The rowid of the cell a table seek of a read-only statement last
+    /// landed on exactly, `(pgno, ix, rowid)` (`pgno` 0: none): while the
+    /// cursor is still there, the next seek compares with it without
+    /// reading the cell (`pCur->info.nKey` with `BTCF_ValidNKey`).
+    key_stamp: (u32, usize, i64),
     /// Whether nothing can modify the b-tree while the cursor is open
     /// (a read-only statement), so released page snapshots stay current
     /// and may be reused. Anything that saves the cursor position (a write
@@ -102,6 +115,87 @@ pub struct BtCursor {
     pub pinned: bool,
 }
 
+/// The pages from the root to the cursor's page (`apPage[]` + `pPage`),
+/// each with its cell index. The current page is held apart from its
+/// ancestors so that reading it (every `OP_Column` / `OP_Next`) does not
+/// go through the ancestors' buffer.
+#[derive(Default)]
+struct PageStack {
+    /// The pages above the current one, root first.
+    anc: Vec<(BtreePage, usize)>,
+    /// The current page (`None`: the stack is empty).
+    top: Option<(BtreePage, usize)>,
+}
+
+impl PageStack {
+    #[inline(always)]
+    fn last(&self) -> Option<&(BtreePage, usize)> {
+        self.top.as_ref()
+    }
+
+    #[inline(always)]
+    fn last_mut(&mut self) -> Option<&mut (BtreePage, usize)> {
+        self.top.as_mut()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.anc.len() + self.top.is_some() as usize
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.top.is_none()
+    }
+
+    #[inline]
+    fn push(&mut self, e: (BtreePage, usize)) {
+        if let Some(t) = self.top.replace(e) {
+            self.anc.push(t);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<(BtreePage, usize)> {
+        let t = self.top.take();
+        self.top = self.anc.pop();
+        t
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.anc.clear();
+        self.top = None;
+    }
+
+    /// Keep only the root.
+    fn truncate_to_root(&mut self) {
+        if !self.anc.is_empty() {
+            self.anc.truncate(1);
+            self.top = self.anc.pop();
+        }
+    }
+
+    /// The pages above the current one, root first.
+    #[inline]
+    fn ancestors(&self) -> &[(BtreePage, usize)] {
+        &self.anc
+    }
+
+    /// Every page, root first.
+    fn iter(&self) -> impl Iterator<Item = &(BtreePage, usize)> {
+        self.anc.iter().chain(self.top.iter())
+    }
+
+    /// Make `spare` the stack's pages, root first, leaving the stack empty
+    /// (the buffers trade places, so the ancestors are not moved).
+    fn move_to_spare(&mut self, spare: &mut Vec<(BtreePage, usize)>) {
+        spare.clear();
+        core::mem::swap(spare, &mut self.anc);
+        spare.extend(self.top.take());
+    }
+}
+
 impl BtCursor {
     /// A cursor on the b-tree rooted at `root` (`sqlite3BtreeCursor`).
     pub fn new(root: u32, key_info: Option<Rc<KeyInfo>>) -> BtCursor {
@@ -111,10 +205,12 @@ impl BtCursor {
             e_state: CURSOR_INVALID,
             skip_next: 0,
             at_last: false,
-            stack: Vec::new(),
+            stack: PageStack::default(),
             n_key: 0,
             p_key: None,
             spare: Vec::new(),
+            leaf_bounds: (0, 0, 0),
+            key_stamp: (0, 0, 0),
             reuse_pages: false,
             seek_valid: false,
             usable: 0,
@@ -138,6 +234,8 @@ impl BtCursor {
         self.n_key = 0;
         self.p_key = None;
         self.spare.clear();
+        self.leaf_bounds = (0, 0, 0);
+        self.key_stamp = (0, 0, 0);
         self.reuse_pages = false;
         self.seek_valid = false;
         self.usable = 0;
@@ -159,6 +257,7 @@ impl BtCursor {
         self.seek_valid = false;
         self.stack.clear();
         self.spare.clear();
+        self.leaf_bounds = (0, 0, 0);
         self.p_key = None;
         self.e_state = CURSOR_INVALID;
         self.at_last = false;
@@ -188,7 +287,22 @@ impl BtCursor {
         }
     }
 
+    #[inline(always)]
     fn load(&self, pg: &dyn PageSource, pgno: u32) -> Result<BtreePage> {
+        if pgno != 0
+            && pgno <= pg.page_count()
+            && let Some(bp) = BtreePage::parse_kind(pg.page(pgno)?, self.is_intkey())
+        {
+            return Ok(bp);
+        }
+        self.load_slow(pg, pgno)
+    }
+
+    /// [`load`](Self::load) of a page that is out of range, malformed or of
+    /// the wrong kind: the error.
+    #[cold]
+    #[inline(never)]
+    fn load_slow(&self, pg: &dyn PageSource, pgno: u32) -> Result<BtreePage> {
         if pgno == 0 || pgno > pg.page_count() {
             return Err(corrupt("page number out of range"));
         }
@@ -229,7 +343,7 @@ impl BtCursor {
                 self.keep_spares();
             } else {
                 self.spare.clear();
-                self.stack.truncate(1);
+                self.stack.truncate_to_root();
                 self.epoch = now;
             }
         }
@@ -258,8 +372,7 @@ impl BtCursor {
     /// stack and the spare list trade places, so nothing is moved.
     #[inline]
     fn keep_spares(&mut self) {
-        core::mem::swap(&mut self.stack, &mut self.spare);
-        self.stack.clear();
+        self.stack.move_to_spare(&mut self.spare);
         let root = self.spare[0].0.clone();
         self.stack.push((root, 0));
     }
@@ -480,9 +593,15 @@ impl BtCursor {
     ) -> Result<i32> {
         self.seek_valid = false;
         if self.e_state == CURSOR_VALID && self.page().page_type().is_leaf() {
-            let cur = match self.page().table_key(self.ix()) {
-                Some(k) => k,
-                None => self.page().table_leaf_rowid(self.ix())?,
+            let (pgno, ix) = (self.page().number(), self.ix());
+            let (s_pgno, s_ix, s_key) = self.key_stamp;
+            let cur = if self.reuse_pages && s_pgno == pgno && s_ix == ix {
+                s_key
+            } else {
+                match self.page().table_key(ix) {
+                    Some(k) => k,
+                    None => self.page().table_leaf_rowid(ix)?,
+                }
             };
             if cur == int_key {
                 return Ok(0);
@@ -492,15 +611,15 @@ impl BtCursor {
                     return Ok(-1);
                 }
                 // `pCur->info.nKey+1 == intKey`: the next cell.
-                let ix = self.ix() + 1;
                 let p = self.page();
-                if ix < p.num_cells() {
-                    let next = match p.table_key(ix) {
+                if cur + 1 == int_key && ix + 1 < p.num_cells() {
+                    let next = match p.table_key(ix + 1) {
                         Some(k) => k,
-                        None => p.table_leaf_rowid(ix)?,
+                        None => p.table_leaf_rowid(ix + 1)?,
                     };
                     if next == int_key {
-                        self.set_ix(ix);
+                        self.set_ix(ix + 1);
+                        self.key_stamp = (pgno, ix + 1, int_key);
                         return Ok(0);
                     }
                 }
@@ -508,8 +627,15 @@ impl BtCursor {
             // The key falls inside the current leaf's key range (the
             // `nKey+1 == intKey` / `sqlite3BtreeNext` shortcut of
             // `sqlite3BtreeTableMoveto`, generalised): a descent from the
-            // root would end on this very leaf, so search it directly.
-            if self.leaf_covers(int_key)? {
+            // root would end on this very leaf, so search it directly. In a
+            // tree that cannot change, the range the last descent found for
+            // this leaf answers without reading its first and last cells.
+            let (pgno, lo, hi) = self.leaf_bounds;
+            if self.reuse_pages && pgno != 0 && pgno == self.page().number() {
+                if lo < int_key && int_key <= hi {
+                    return self.table_search_leaf(int_key, bias_right);
+                }
+            } else if self.leaf_covers(int_key)? {
                 return self.table_search_leaf(int_key, bias_right);
             }
         }
@@ -540,6 +666,9 @@ impl BtCursor {
     fn table_search_leaf(&mut self, int_key: i64, bias_right: bool) -> Result<i32> {
         let p = self.page();
         if let Some((_, idx, c)) = p.table_search(int_key, bias_right) {
+            if c == 0 {
+                self.key_stamp = (p.number(), idx as usize, int_key);
+            }
             self.set_ix(idx as usize);
             return Ok(c);
         }
@@ -582,20 +711,42 @@ impl BtCursor {
         int_key: i64,
         bias_right: bool,
     ) -> Result<i32> {
+        // The key range of the current page, `(lo, hi]` (`known`: exact).
+        let (mut lo, mut hi, mut known) = (i64::MIN, i64::MAX, self.reuse_pages);
+        self.leaf_bounds = (0, 0, 0);
         loop {
             let p = self.page();
             let leaf = p.page_type() == PageType::LeafTable;
-            if let Some((lwr, idx, c)) = p.table_search(int_key, bias_right) {
+            if let Some((lwr, idx, c, lo_key, hi_key)) = p.table_search_bounds(int_key, bias_right)
+            {
                 if leaf {
+                    let pgno = if known { p.number() } else { 0 };
+                    if c == 0 {
+                        self.key_stamp = (p.number(), idx as usize, int_key);
+                    }
                     self.set_ix(idx as usize);
+                    self.leaf_bounds = (pgno, lo, hi);
                     return Ok(c);
                 }
                 let lwr = lwr as usize;
+                if lwr > 0 {
+                    match lo_key {
+                        Some(k) => lo = k,
+                        None => known = false,
+                    }
+                }
+                if lwr < p.num_cells() {
+                    match hi_key {
+                        Some(k) => hi = k,
+                        None => known = false,
+                    }
+                }
                 let child = p.child_pointer(lwr)?;
                 self.set_ix(lwr);
                 self.move_to_child(pg, child)?;
                 continue;
             }
+            known = false;
             let n = p.num_cells();
             let mut lwr: i64 = 0;
             let mut upr: i64 = n as i64 - 1;
@@ -688,8 +839,8 @@ impl BtCursor {
     /// right-most child.
     #[inline]
     fn on_last_page(&self) -> bool {
-        let n = self.stack.len();
-        self.stack[..n.saturating_sub(1)]
+        self.stack
+            .ancestors()
             .iter()
             .all(|(p, ix)| *ix >= p.num_cells())
     }
@@ -732,6 +883,25 @@ impl BtCursor {
             return Ok(-1);
         }
         self.seek_valid = false;
+        // The comparison picked once (`xRecordCompare`), so that each probe
+        // calls it directly.
+        match key.cmp_kind() {
+            CmpKind::Int => self.index_descend(pg, key, usable, record_compare_int),
+            CmpKind::String => self.index_descend(pg, key, usable, record_compare_string),
+            CmpKind::General => self.index_descend(pg, key, usable, record_compare_general),
+        }
+    }
+
+    /// The descent of [`index_moveto`](Self::index_moveto) from the current
+    /// page, comparing cells with `cmp`.
+    #[inline(always)]
+    fn index_descend(
+        &mut self,
+        pg: &dyn PageSource,
+        key: &mut UnpackedRecord,
+        usable: usize,
+        cmp: fn(&[u8], &mut UnpackedRecord) -> i32,
+    ) -> Result<i32> {
         let max_local = BtreePage::index_max_local(usable);
         loop {
             let (n, leaf) = {
@@ -756,7 +926,7 @@ impl BtCursor {
                         BtreePage::local_index_record(data, off, max_local)
                     });
                 c = match rec {
-                    Some(rec) => sqlite3_vdbe_record_compare(rec, key),
+                    Some(rec) => cmp(rec, key),
                     None => self.index_cell_compare_slow(pg, idx as usize, key, usable)?,
                 };
                 if key.err_code != 0 {
@@ -1436,6 +1606,10 @@ pub struct VdbeCursor {
     pub alt_cursor: Option<usize>,
     /// `aAltMap`.
     pub a_alt_map: Vec<u32>,
+    /// Where `a_alt_map` was copied from (the address and length of the
+    /// `OP_DeferredSeek`'s P4 array), so that the next row's seek by the
+    /// same instruction need not copy it again.
+    pub alt_map_src: (usize, usize),
     /// `seekResult` (for pseudo cursors: the data register).
     pub seek_result: i32,
     /// `cacheStatus` (`CACHE_STALE` when the header cache is invalid).
@@ -1448,6 +1622,11 @@ pub struct VdbeCursor {
     pub payload_size: u32,
     /// `iHdrOffset`.
     pub i_hdr_offset: u32,
+    /// The integer value of column `col_memo.0` of the cached row, decoded
+    /// by the last `OP_Column` (`usize::MAX`: none): an inner loop that
+    /// re-reads an outer row's column gets it without decoding the record
+    /// again. Reset whenever a row is cached (`cacheStatus` set current).
+    pub col_memo: (usize, i64),
     /// `aType[]`.
     pub a_type: Vec<u32>,
     /// `aOffset[]` (`aOffset[0]` is the header size).
@@ -1498,12 +1677,14 @@ impl VdbeCursor {
             moveto_target: 0,
             alt_cursor: None,
             a_alt_map: Vec::new(),
+            alt_map_src: (0, 0),
             seek_result: 0,
             cache_status: CACHE_STALE,
             n_field,
             n_hdr_parsed: 0,
             payload_size: 0,
             i_hdr_offset: 0,
+            col_memo: (usize::MAX, 0),
             a_type: Vec::new(),
             a_offset: Vec::new(),
             row: RowCache::default(),
@@ -1563,14 +1744,20 @@ impl VdbeCursor {
         self.moveto_target = 0;
         self.alt_cursor = None;
         self.a_alt_map.clear();
+        self.alt_map_src = (0, 0);
         self.seek_result = 0;
         self.cache_status = CACHE_STALE;
         self.n_field = n_field;
         self.n_hdr_parsed = 0;
         self.payload_size = 0;
         self.i_hdr_offset = 0;
+        self.col_memo = (usize::MAX, 0);
+        // Sized for the table's columns up front (keeping the allocation),
+        // so that the statement's first OP_Column takes the fast path.
         self.a_type.clear();
+        self.a_type.resize(n_field as usize, 0);
         self.a_offset.clear();
+        self.a_offset.resize(n_field as usize + 1, 0);
         self.row.page = None;
         self.row.start = 0;
         self.row.len = 0;

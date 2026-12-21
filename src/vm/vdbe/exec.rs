@@ -990,19 +990,7 @@ impl<'v> VdbeExec<'v> {
                         }
                     }
                 }
-                OP_Variable => {
-                    let v = env.vars.get(op.p1 as usize - 1).unwrap_or(&Value::Null);
-                    let m = &mut self.a_mem[op.p2 as usize];
-                    m.set_value(v);
-                    m.flags |= MEM_FROMBIND;
-                    // A parameter bound to an array (carray): the pointer.
-                    if matches!(v, Value::Null)
-                        && let Some(h) = env.func_host
-                        && h.vm_pointer_param(op.p1)
-                    {
-                        crate::vtab::vm_carray::mark_pointer(m, op.p1);
-                    }
-                }
+                OP_Variable => self.op_variable(op, env),
                 OP_Move => {
                     for k in 0..op.p3.max(1) as usize {
                         let (from, to) = (op.p1 as usize + k, op.p2 as usize + k);
@@ -1949,6 +1937,22 @@ impl<'v> VdbeExec<'v> {
         }
     }
 
+    /// `OP_Variable`.
+    #[inline(never)]
+    pub(super) fn op_variable(&mut self, op: &VdbeOp, env: &mut VdbeEnv) {
+        let v = env.vars.get(op.p1 as usize - 1).unwrap_or(&Value::Null);
+        let m = &mut self.a_mem[op.p2 as usize];
+        m.set_value(v);
+        m.flags |= MEM_FROMBIND;
+        // A parameter bound to an array (carray): the pointer.
+        if matches!(v, Value::Null)
+            && let Some(h) = env.func_host
+            && h.vm_pointer_param(op.p1)
+        {
+            crate::vtab::vm_carray::mark_pointer(m, op.p1);
+        }
+    }
+
     #[inline(never)]
     fn rowset(&mut self, reg: usize) -> &mut RowSet {
         let m = &mut self.a_mem[reg];
@@ -2264,6 +2268,7 @@ impl<'v> VdbeExec<'v> {
                     c.payload_size = pl.total_len as u32;
                 }
                 c.cache_status = cache_ctr;
+                c.col_memo.0 = usize::MAX;
                 let row = c.row.row();
                 let (hdr, n) = match row.first() {
                     None => (0, 0),

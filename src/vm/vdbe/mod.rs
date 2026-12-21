@@ -85,8 +85,10 @@ pub struct VdbeOp {
     /// Fourth operand.
     pub p4: P4,
     /// `zComment` (SQLITE_ENABLE_EXPLAIN_COMMENTS): rendered by
-    /// `sqlite3VdbeDisplayComment`.
-    pub comment: Option<String>,
+    /// `sqlite3VdbeDisplayComment`. Boxed so that an instruction is 72
+    /// bytes (the interpreter's `&aOp[pc]` is then a `lea` rather than a
+    /// multiply).
+    pub comment: Option<Box<String>>,
 }
 
 /// A prepared statement's program (`struct Vdbe`, the compile-time half).

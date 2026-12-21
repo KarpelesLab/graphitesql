@@ -179,7 +179,7 @@ impl Vdbe {
     /// `sqlite3VdbeComment`: set the comment of the most recent op.
     pub fn comment(&mut self, z: impl Into<String>) {
         if let Some(op) = self.a_op.last_mut() {
-            op.comment = Some(z.into());
+            op.comment = Some(alloc::boxed::Box::new(z.into()));
         }
     }
     /// `sqlite3VdbeNoopComment`: add an `OP_Noop` carrying a comment.

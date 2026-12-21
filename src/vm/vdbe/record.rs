@@ -243,6 +243,7 @@ const CMP_STRING: u8 = 2;
 
 impl<'a> UnpackedRecord<'a> {
     /// A new key over `a_mem[..n_field]`.
+    #[inline(always)]
     pub fn new(key_info: &'a KeyInfo, a_mem: &'a [Mem], n_field: u16, default_rc: i8) -> Self {
         let mut r = UnpackedRecord {
             key_info,
@@ -261,7 +262,7 @@ impl<'a> UnpackedRecord<'a> {
 
     /// `sqlite3VdbeFindCompare`: pick the specialised comparison for a key
     /// whose first field is an integer or a BINARY-collated string.
-    #[inline]
+    #[inline(always)]
     fn find_compare(&mut self) {
         let ki = self.key_info;
         if ki.n_all_field > 13 || self.n_field == 0 {
@@ -384,7 +385,7 @@ fn compare_text_utf16(
 /// This is the `xRecordCompare` that `sqlite3VdbeFindCompare` selected when
 /// the key was built: the integer / string fast paths
 /// (`vdbeRecordCompareInt`, `vdbeRecordCompareString`) or the general one.
-#[inline]
+#[inline(always)]
 pub fn sqlite3_vdbe_record_compare(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
     match p2.cmp_kind {
         CMP_INT => record_compare_int(key1, p2),
@@ -393,9 +394,39 @@ pub fn sqlite3_vdbe_record_compare(key1: &[u8], p2: &mut UnpackedRecord) -> i32 
     }
 }
 
+/// Which comparison [`UnpackedRecord::new`] picked
+/// (`sqlite3VdbeFindCompare`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CmpKind {
+    /// `vdbeRecordCompareInt`.
+    Int,
+    /// `vdbeRecordCompareString`.
+    String,
+    /// `sqlite3VdbeRecordCompare`.
+    General,
+}
+
+impl UnpackedRecord<'_> {
+    /// The comparison [`sqlite3_vdbe_record_compare`] applies to this key.
+    #[inline]
+    pub fn cmp_kind(&self) -> CmpKind {
+        match self.cmp_kind {
+            CMP_INT => CmpKind::Int,
+            CMP_STRING => CmpKind::String,
+            _ => CmpKind::General,
+        }
+    }
+}
+
+/// `sqlite3VdbeRecordCompare` (the general comparison, not the fast paths
+/// [`sqlite3_vdbe_record_compare`] may pick).
+pub fn record_compare_general(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
+    record_compare_with_skip(key1, p2, false)
+}
+
 /// `vdbeRecordCompareInt`: the key's first field is an integer.
-#[inline]
-fn record_compare_int(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
+#[inline(always)]
+pub fn record_compare_int(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
     let (Some(&h), Some(&serial_type)) = (key1.first(), key1.get(1)) else {
         return record_compare_with_skip(key1, p2, false);
     };
@@ -429,8 +460,8 @@ fn record_compare_int(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
 }
 
 /// `vdbeRecordCompareString`: the key's first field is a BINARY string.
-#[inline]
-fn record_compare_string(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
+#[inline(always)]
+pub fn record_compare_string(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
     let (Some(&h), Some(&t)) = (key1.first(), key1.get(1)) else {
         return record_compare_with_skip(key1, p2, false);
     };
@@ -473,6 +504,7 @@ fn record_compare_string(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
 
 /// `sqlite3VdbeRecordCompareWithSkip`: the general comparison; with `skip`
 /// the first fields are known to be equal and are not compared again.
+#[inline(never)]
 fn record_compare_with_skip(key1: &[u8], p2: &mut UnpackedRecord, skip: bool) -> i32 {
     let n_key1 = key1.len();
     if n_key1 == 0 {
@@ -657,29 +689,41 @@ fn record_compare_with_skip(key1: &[u8], p2: &mut UnpackedRecord, skip: bool) ->
 
 /// `sqlite3VdbeIdxRowid`: the rowid stored as the last field of an index
 /// record.
+#[inline]
 pub fn sqlite3_vdbe_idx_rowid(rec: &[u8]) -> Result<i64> {
-    let corrupt = || Error::Corrupt("index record rowid".into());
-    let (sz_hdr, n) = get_varint32(rec);
-    let sz_hdr = sz_hdr as usize;
+    match idx_rowid(rec) {
+        Some(v) => Ok(v),
+        None => Err(idx_rowid_corrupt()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn idx_rowid_corrupt() -> Error {
+    Error::Corrupt("index record rowid".into())
+}
+
+/// [`sqlite3_vdbe_idx_rowid`] with `None` for a malformed record. As in C,
+/// the rowid's serial type is the varint at the last byte of the header.
+#[inline(always)]
+pub fn idx_rowid(rec: &[u8]) -> Option<i64> {
+    let sz_hdr = match rec.first() {
+        Some(&b) if b < 0x80 => b as usize,
+        _ => get_varint32(rec).0 as usize,
+    };
     if sz_hdr < 3 || sz_hdr > rec.len() {
-        return Err(corrupt());
+        return None;
     }
-    // The last serial type in the header.
-    let mut idx = n;
-    let mut last = 0u32;
-    while idx < sz_hdr {
-        let (t, n) = get_varint32(&rec[idx..]);
-        last = t;
-        idx += n;
+    let t = match rec[sz_hdr - 1] {
+        b if b < 0x80 => b as u32,
+        _ => get_varint32(&rec[sz_hdr - 1..]).0,
+    };
+    if !(1..=9).contains(&t) || t == 7 {
+        return None;
     }
-    if !(1..=9).contains(&last) || last == 7 {
-        return Err(corrupt());
-    }
-    let len = serial_type_len(last) as usize;
-    if len > rec.len() {
-        return Err(corrupt());
-    }
-    Ok(decode_int(last, &rec[rec.len() - len..]))
+    let len = serial_type_len(t) as usize;
+    let at = rec.len().checked_sub(len)?;
+    Some(decode_int(t, &rec[at..]))
 }
 
 #[cfg(test)]

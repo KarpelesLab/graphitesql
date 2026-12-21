@@ -65,10 +65,11 @@ impl<'v> VdbeExec<'v> {
         }
         while let Some(op) = a_op.get(pc) {
             match op.opcode {
-                OP_Goto => {
+                OP_Goto | OP_Init => {
                     pc = op.p2 as usize;
                     continue;
                 }
+                OP_Variable => self.op_variable(op, env),
                 OP_Integer => self.a_mem[op.p2 as usize].set_int(op.p1 as i64),
                 OP_Null | OP_BeginSubrtn => {
                     let f = if op.p1 != 0 {
@@ -217,7 +218,10 @@ impl<'v> VdbeExec<'v> {
                     // The common case of OP_Next first: the next cell of
                     // the same leaf.
                     if op.opcode == OP_Next
-                        && let Some(Some(c)) = self.cursors.get_mut(op.p1 as usize)
+                        && let Some(c) = self
+                            .cursors
+                            .get_mut(op.p1 as usize)
+                            .and_then(|c| c.as_deref_mut())
                         && c.e_cur_type != CURTYPE_SORTER
                         && c.bt.next_in_leaf()
                     {
@@ -341,7 +345,7 @@ impl<'v> VdbeExec<'v> {
     /// [`column_other`](Self::column_other) then handles.
     #[inline(always)]
     fn column_fast(&mut self, op: &VdbeOp) -> bool {
-        self.column_at(op.p1 as usize, op.p2 as usize, op.p3 as usize)
+        self.column_at(op.p1 as usize, op.p2 as usize, op.p3 as usize, Some(&op.p4))
     }
 
     /// `OP_Column` when [`column_fast`](Self::column_fast) declined: a
@@ -365,13 +369,13 @@ impl<'v> VdbeExec<'v> {
                     && m > 0
                 {
                     if let Some(alt) = c.alt_cursor
-                        && self.column_at(alt, m as usize - 1, p3)
+                        && self.column_at(alt, m as usize - 1, p3, None)
                     {
                         return Ok(());
                     }
                 } else {
                     finish_moveto(c, env)?;
-                    if self.column_at(ci, p2, p3) {
+                    if self.column_at(ci, p2, p3, Some(&op.p4)) {
                         return Ok(());
                     }
                 }
@@ -390,6 +394,7 @@ impl<'v> VdbeExec<'v> {
                         {
                             load_pseudo_row(c, reg);
                             c.cache_status = cache_ctr;
+                            c.col_memo.0 = usize::MAX;
                             c.a_offset[0] = b as u32;
                             c.i_hdr_offset = 1;
                             c.n_hdr_parsed = 0;
@@ -401,7 +406,7 @@ impl<'v> VdbeExec<'v> {
                     // Rewritten since it was parsed: op_column reloads it.
                     reg.z == c.row.buf
                 };
-                if cached && self.column_decode(p2, p3, ci) {
+                if cached && self.column_decode(p2, p3, ci, Some(&op.p4)) {
                     return Ok(());
                 }
             }
@@ -412,127 +417,22 @@ impl<'v> VdbeExec<'v> {
     /// [`column_fast`](Self::column_fast) of column `p2` of b-tree cursor
     /// `ci` into register `p3`.
     #[inline(always)]
-    fn column_at(&mut self, ci: usize, p2: usize, p3: usize) -> bool {
-        let cache_ctr = self.cache_ctr;
-        let Some(Some(c)) = self.cursors.get_mut(ci) else {
+    fn column_at(&mut self, ci: usize, p2: usize, p3: usize, p4: Option<&P4>) -> bool {
+        let (Some(Some(c)), Some(dest)) = (self.cursors.get_mut(ci), self.a_mem.get_mut(p3)) else {
             return false;
         };
-        let c = &mut **c;
-        if c.e_cur_type != CURTYPE_BTREE || c.bt.e_state != CURSOR_VALID {
-            return false;
-        }
-        if c.cache_status != cache_ctr {
-            if c.null_row || c.deferred_moveto {
-                return false;
-            }
-            let Some((page, ix)) = c.bt.cur_entry() else {
-                return false;
-            };
-            // `None` for a cell with overflow pages (or a malformed one);
-            // otherwise the payload lies within the page.
-            let Some(pl) = page.local_payload(ix, c.bt.usable()) else {
-                return false;
-            };
-            let hdr = match page.data().get(pl.local_offset) {
-                Some(&b) if b < 0x80 && pl.local_len > 0 => b as u32,
-                _ => return false,
-            };
-            if hdr > pl.total_len as u32 || c.a_offset.is_empty() {
-                return false;
-            }
-            if !c.row.page.as_ref().is_some_and(|p| p.same_page(page)) {
-                c.row.page = Some(page.clone());
-            }
-            c.row.start = pl.local_offset;
-            c.row.len = pl.local_len;
-            c.payload_size = pl.total_len as u32;
-            c.cache_status = cache_ctr;
-            c.a_offset[0] = hdr;
-            c.i_hdr_offset = 1;
-            c.n_hdr_parsed = 0;
-        }
-        self.column_decode(p2, p3, ci)
+        column_btree(c, self.cache_ctr, dest, p2, self.p.enc, p4)
     }
 
     /// The parse-and-decode half of [`column_at`](Self::column_at): column
     /// `p2` of the row cursor `ci` has cached (`cacheStatus` current) into
     /// register `p3`.
     #[inline(always)]
-    fn column_decode(&mut self, p2: usize, p3: usize, ci: usize) -> bool {
-        let Some(Some(c)) = self.cursors.get_mut(ci) else {
+    fn column_decode(&mut self, p2: usize, p3: usize, ci: usize, p4: Option<&P4>) -> bool {
+        let (Some(Some(c)), Some(dest)) = (self.cursors.get_mut(ci), self.a_mem.get_mut(p3)) else {
             return false;
         };
-        let c = &mut **c;
-        let row = c.row.row();
-        if (c.n_hdr_parsed as usize) <= p2 {
-            // Parse the header as far as column p2 (all of whose serial
-            // types are single bytes).
-            let end_hdr = c.a_offset[0] as usize;
-            let mut i = c.n_hdr_parsed as usize;
-            let mut z = c.i_hdr_offset as usize;
-            if z >= end_hdr || end_hdr > row.len() || c.a_type.len() <= p2 {
-                return false;
-            }
-            let hdr = &row[..end_hdr];
-            let a_type = &mut c.a_type[..];
-            let a_offset = &mut c.a_offset[..];
-            if a_offset.len() <= a_type.len() {
-                return false;
-            }
-            let mut offset = a_offset[i];
-            loop {
-                let b = hdr[z];
-                if b >= 0x80 {
-                    return false;
-                }
-                z += 1;
-                offset += SMALL_SERIAL_LEN[b as usize] as u32;
-                a_type[i] = b as u32;
-                i += 1;
-                a_offset[i] = offset;
-                if !(i <= p2 && z < end_hdr) {
-                    break;
-                }
-            }
-            let psz = c.payload_size;
-            if (z >= end_hdr && (z > end_hdr || offset != psz)) || offset > psz || i <= p2 {
-                return false;
-            }
-            c.n_hdr_parsed = i as u16;
-            c.i_hdr_offset = z as u32;
-        }
-        let t = c.a_type[p2];
-        let off = c.a_offset[p2] as usize;
-        let Some(dest) = self.a_mem.get_mut(p3) else {
-            return false;
-        };
-        if t < 12 {
-            let len = SMALL_SERIAL_LEN[t as usize] as usize;
-            let Some(b) = row.get(off..off + len) else {
-                return false;
-            };
-            match t {
-                1..=6 => dest.set_int(decode_int(t, b)),
-                0 | 11 => dest.set_null(),
-                8 | 9 => dest.set_int(t as i64 - 8),
-                7 => serial_get(b, t, dest),
-                _ => return false,
-            }
-        } else {
-            if self.p.enc > SQLITE_UTF8 {
-                return false;
-            }
-            let len = ((t - 12) / 2) as usize;
-            let Some(b) = row.get(off..off + len) else {
-                return false;
-            };
-            if t & 1 == 1 {
-                dest.set_str(b);
-            } else {
-                dest.set_blob(b);
-            }
-        }
-        true
+        decode_cached_column(c, dest, self.p.enc, p2, p4)
     }
 
     /// `OP_IfNoHope` / `OP_NoConflict` / `OP_NotFound` / `OP_Found`:
@@ -569,10 +469,10 @@ impl<'v> VdbeExec<'v> {
     #[inline(never)]
     fn function_hot(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<bool> {
         if special_func(op) {
-            if !super::super::exec_analyze::is_stat_call(op) {
+            let Some(func) = super::super::exec_analyze::stat_call(op) else {
                 return Ok(false);
-            }
-            self.ool_op_stat_func(op)?;
+            };
+            self.op_stat_call(op, func)?;
         } else if !self.function_fast(op, env) {
             self.ool_op_function(op, env)?;
             if self.p.enc > SQLITE_UTF8 {
@@ -776,20 +676,39 @@ impl<'v> VdbeExec<'v> {
         let c = cur!(self.cursors, op.p1);
         cursor_restore(c, env)?;
         if !c.null_row {
-            let pg = cur_pg(&c.eph, env.db(c.i_db));
-            let rowid =
-                c.bt.with_payload(pg, &mut self.rec_buf, sqlite3_vdbe_idx_rowid)??;
+            // The record on the page (the common case) read in place.
+            let local = c.bt.cur_entry().and_then(|(p, ix)| {
+                let pl = p.local_payload(ix, c.bt.usable())?;
+                p.data()
+                    .get(pl.local_offset..pl.local_offset + pl.local_len)
+            });
+            let rowid = match local {
+                Some(rec) => sqlite3_vdbe_idx_rowid(rec)?,
+                None => {
+                    let pg = cur_pg(&c.eph, env.db(c.i_db));
+                    c.bt.with_payload(pg, &mut self.rec_buf, sqlite3_vdbe_idx_rowid)??
+                }
+            };
             if op.opcode == OP_DeferredSeek {
                 let t = cur!(self.cursors, op.p3);
                 t.null_row = false;
                 t.moveto_target = rowid;
                 t.deferred_moveto = true;
                 t.cache_status = CACHE_STALE;
-                t.a_alt_map.clear();
-                if let P4::IntArray(a) = &op.p4 {
-                    t.a_alt_map.extend_from_slice(a);
+                // aAltMap points at P4 in C: copy it only when it is not
+                // already this instruction's.
+                let src = match &op.p4 {
+                    P4::IntArray(a) => (a.as_ptr() as usize, a.len()),
+                    _ => (0, 0),
+                };
+                if t.alt_cursor != Some(op.p1 as usize) || t.alt_map_src != src {
+                    t.a_alt_map.clear();
+                    if let P4::IntArray(a) = &op.p4 {
+                        t.a_alt_map.extend_from_slice(a);
+                    }
+                    t.alt_cursor = Some(op.p1 as usize);
+                    t.alt_map_src = src;
                 }
-                t.alt_cursor = Some(op.p1 as usize);
             } else {
                 self.a_mem[op.p2 as usize].set_int(rowid);
             }
@@ -806,18 +725,33 @@ impl<'v> VdbeExec<'v> {
         let c = cur!(self.cursors, op.p1);
         cursor_restore(c, env)?;
         let ki = c.key_info.as_deref().ok_or_else(corrupt)?;
-        let pg = cur_pg(&c.eph, env.db(c.i_db));
         let n = p4_int(&op.p4) as u16;
         let p3 = op.p3 as usize;
         let default_rc = if op.opcode < OP_IdxLT { -1 } else { 0 };
         let a_mem = &self.a_mem;
-        let res = c.bt.with_payload(pg, &mut self.rec_buf, |buf| {
-            if buf.is_empty() {
-                return None;
+        // The record on the page (the common case) compared in place.
+        let local = c.bt.cur_entry().and_then(|(p, ix)| {
+            let pl = p.local_payload(ix, c.bt.usable())?;
+            p.data()
+                .get(pl.local_offset..pl.local_offset + pl.local_len)
+        });
+        let res = match local {
+            Some(rec) if !rec.is_empty() => {
+                let mut r = UnpackedRecord::new(ki, &a_mem[p3..], n, default_rc);
+                Some(sqlite3_vdbe_record_compare(rec, &mut r))
             }
-            let mut r = UnpackedRecord::new(ki, &a_mem[p3..], n, default_rc);
-            Some(sqlite3_vdbe_record_compare(buf, &mut r))
-        })?;
+            Some(_) => None,
+            None => {
+                let pg = cur_pg(&c.eph, env.db(c.i_db));
+                c.bt.with_payload(pg, &mut self.rec_buf, |buf| {
+                    if buf.is_empty() {
+                        return None;
+                    }
+                    let mut r = UnpackedRecord::new(ki, &a_mem[p3..], n, default_rc);
+                    Some(sqlite3_vdbe_record_compare(buf, &mut r))
+                })?
+            }
+        };
         let mut res = res.ok_or_else(corrupt)?;
         if (op.opcode & 1) == (OP_IdxLT & 1) {
             res = -res;
@@ -825,5 +759,192 @@ impl<'v> VdbeExec<'v> {
             res += 1;
         }
         Ok(res > 0)
+    }
+}
+
+/// `OP_Column` of column `p2` of b-tree cursor `c` into `dest`, for a row
+/// whose record lies wholly on its page, with a one-byte header size and
+/// one-byte serial types as far as `p2`, in a UTF-8 database. `false`,
+/// having changed nothing that `op_column` would not redo, otherwise.
+#[inline(always)]
+fn column_btree(
+    c: &mut VdbeCursor,
+    cache_ctr: u32,
+    dest: &mut Mem,
+    p2: usize,
+    enc: u8,
+    p4: Option<&P4>,
+) -> bool {
+    if c.e_cur_type != CURTYPE_BTREE || c.bt.e_state != CURSOR_VALID {
+        return false;
+    }
+    if c.cache_status != cache_ctr {
+        if c.null_row || c.deferred_moveto {
+            return false;
+        }
+        let Some((page, ix)) = c.bt.cur_entry() else {
+            return false;
+        };
+        // `None` for a cell with overflow pages (or a malformed one);
+        // otherwise the payload lies within the page.
+        let Some(pl) = page.local_payload(ix, c.bt.usable()) else {
+            return false;
+        };
+        let hdr = match page.data().get(pl.local_offset) {
+            Some(&b) if b < 0x80 => b as u32,
+            _ => return false,
+        };
+        let Some(off0) = c.a_offset.first_mut() else {
+            return false;
+        };
+        if hdr as usize > pl.local_len {
+            return false;
+        }
+        *off0 = hdr;
+        if !c.row.page.as_ref().is_some_and(|p| p.same_page(page)) {
+            c.row.page = Some(page.clone());
+        }
+        c.row.start = pl.local_offset;
+        c.row.len = pl.local_len;
+        c.payload_size = pl.local_len as u32;
+        c.i_hdr_offset = 1;
+        c.n_hdr_parsed = 0;
+        c.cache_status = cache_ctr;
+        c.col_memo.0 = usize::MAX;
+        return decode_cached_column(c, dest, enc, p2, p4);
+    }
+    // A row already read from: an integer column read again (an outer
+    // loop's row in an inner loop) is remembered.
+    if c.col_memo.0 == p2 {
+        dest.set_int(c.col_memo.1);
+        return true;
+    }
+    if !decode_cached_column(c, dest, enc, p2, p4) {
+        return false;
+    }
+    if dest.flags == MEM_INT {
+        c.col_memo = (p2, dest.i);
+    }
+    true
+}
+
+/// Column `p2` of the record `c` has cached (`cacheStatus` current) into
+/// `dest`: the header parsed as far as `p2` (all of whose serial types
+/// are single bytes) and the value decoded, in a UTF-8 database. `false`,
+/// with nothing changed that `op_column` would not redo, for any other
+/// case.
+#[inline(always)]
+fn decode_cached_column(
+    c: &mut VdbeCursor,
+    dest: &mut Mem,
+    enc: u8,
+    p2: usize,
+    p4: Option<&P4>,
+) -> bool {
+    let row = c.row.row();
+    // Column p2's serial type and offset: from the header parse below when
+    // it reaches p2 (keeping them in registers), else from aType/aOffset.
+    let (t, off);
+    if (c.n_hdr_parsed as usize) <= p2 {
+        let i0 = c.n_hdr_parsed as usize;
+        let z0 = c.i_hdr_offset as usize;
+        let Some(&end_hdr) = c.a_offset.first() else {
+            return false;
+        };
+        let end_hdr = end_hdr as usize;
+        // The whole header parsed already: a column the record does not
+        // have (added by ALTER TABLE ADD COLUMN) is P4's default.
+        if z0 == end_hdr
+            && let Some(p4) = p4
+            && c.a_offset.get(i0) == Some(&c.payload_size)
+        {
+            column_default(dest, p4);
+            return true;
+        }
+        let (Some(hdr), Some(a_type), Some(a_off)) = (
+            row.get(z0..end_hdr),
+            c.a_type.get_mut(i0..=p2),
+            c.a_offset.get_mut(i0..p2 + 2),
+        ) else {
+            return false;
+        };
+        let Some((first, rest)) = a_off.split_first_mut() else {
+            return false;
+        };
+        let mut offset = *first;
+        let mut n = 0usize;
+        let mut last = (0u32, 0u32);
+        for ((&b, ty), o) in hdr.iter().zip(a_type.iter_mut()).zip(rest.iter_mut()) {
+            if b >= 0x80 {
+                return false;
+            }
+            last = (b as u32, offset);
+            offset += SMALL_SERIAL_LEN[b as usize] as u32;
+            *ty = b as u32;
+            *o = offset;
+            n += 1;
+        }
+        let psz = c.payload_size;
+        // Stopped short of p2 (a column past the end of the record), or a
+        // header that ends here but does not describe the whole record.
+        if n == 0 || offset > psz || (n == hdr.len() && offset != psz) {
+            return false;
+        }
+        c.n_hdr_parsed = (i0 + n) as u16;
+        c.i_hdr_offset = (z0 + n) as u32;
+        if n <= p2 - i0 {
+            // The header ended before column p2.
+            return match p4 {
+                Some(p4) => {
+                    column_default(dest, p4);
+                    true
+                }
+                None => false,
+            };
+        }
+        (t, off) = last;
+    } else {
+        let (Some(&ty), Some(&o)) = (c.a_type.get(p2), c.a_offset.get(p2)) else {
+            return false;
+        };
+        (t, off) = (ty, o);
+    }
+    let off = off as usize;
+    if t < 12 {
+        let len = SMALL_SERIAL_LEN[t as usize] as usize;
+        let Some(b) = row.get(off..off + len) else {
+            return false;
+        };
+        match t {
+            1..=6 => dest.set_int(decode_int(t, b)),
+            0 | 11 => dest.set_null(),
+            8 | 9 => dest.set_int(t as i64 - 8),
+            7 => serial_get(b, t, dest),
+            _ => return false,
+        }
+    } else {
+        if enc > SQLITE_UTF8 {
+            return false;
+        }
+        let len = ((t - 12) / 2) as usize;
+        let Some(b) = row.get(off..off + len) else {
+            return false;
+        };
+        if t & 1 == 1 {
+            dest.set_str(b);
+        } else {
+            dest.set_blob(b);
+        }
+    }
+    true
+}
+
+/// `OP_Column` of a column past the end of the record: P4's default value
+/// (`P4_MEM`) or NULL.
+#[inline(never)]
+fn column_default(dest: &mut Mem, p4: &P4) {
+    match p4 {
+        P4::Mem(m) => dest.copy_from(m),
+        _ => dest.set_null(),
     }
 }

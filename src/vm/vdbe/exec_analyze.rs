@@ -30,10 +30,38 @@ pub struct StatAccum {
     an_dlt: Vec<u64>,
 }
 
+/// Which statistics function `op` calls (`None`: another function).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StatFunc {
+    /// `stat_init`.
+    Init,
+    /// `stat_push`.
+    Push,
+    /// `stat_get`.
+    Get,
+}
+
+/// The statistics function `op` calls, if it calls one.
+#[inline]
+pub(super) fn stat_call(op: &VdbeOp) -> Option<StatFunc> {
+    let P4::FuncCtx(def, _) = &op.p4 else {
+        return None;
+    };
+    let name = def.name.as_str();
+    if name == STAT_PUSH {
+        Some(StatFunc::Push)
+    } else if name == STAT_INIT {
+        Some(StatFunc::Init)
+    } else if name == STAT_GET {
+        Some(StatFunc::Get)
+    } else {
+        None
+    }
+}
+
 /// Whether `op` calls one of the statistics functions.
 pub(super) fn is_stat_call(op: &VdbeOp) -> bool {
-    matches!(&op.p4, P4::FuncCtx(def, _)
-        if def.name == STAT_INIT || def.name == STAT_PUSH || def.name == STAT_GET)
+    stat_call(op).is_some()
 }
 
 impl VdbeExec<'_> {
@@ -52,12 +80,18 @@ impl VdbeExec<'_> {
     /// `case OP_Function` of `stat_init` (`statInit`), `stat_push`
     /// (`statPush`) and `stat_get` (`statGet`).
     pub(super) fn op_stat_func(&mut self, op: &VdbeOp) -> Result<()> {
-        let P4::FuncCtx(def, _) = &op.p4 else {
-            // OP_Function always carries its FuncDef (P4_FUNCCTX).
+        let Some(func) = stat_call(op) else {
+            // Only called for the statistics functions.
             return Err(crate::vm::codegen::internal_error("stat function call"));
         };
+        self.op_stat_call(op, func)
+    }
+
+    /// [`op_stat_func`](Self::op_stat_func) of the statistics function
+    /// `func`.
+    pub(super) fn op_stat_call(&mut self, op: &VdbeOp, func: StatFunc) -> Result<()> {
         let arg = |s: &Self, i: i32| s.a_mem[(op.p2 + i) as usize].int_value();
-        if def.name == STAT_INIT {
+        if func == StatFunc::Init {
             let n_col = arg(self, 0).max(1) as usize;
             let acc = StatAccum {
                 n_col,
@@ -71,7 +105,7 @@ impl VdbeExec<'_> {
             let i = self.ddl.stat_accums.len() as u32;
             self.ddl.stat_accums.push(acc);
             self.a_mem[op.p3 as usize].set_blob(&i.to_le_bytes());
-        } else if def.name == STAT_PUSH {
+        } else if func == StatFunc::Push {
             let i_chng = arg(self, 1).max(0) as usize;
             let p = self.stat_accum(op.p2)?;
             if p.n_row != 0 {

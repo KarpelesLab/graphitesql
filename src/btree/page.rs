@@ -133,6 +133,11 @@ pub struct IndexCell {
     pub payload: Payload,
 }
 
+/// The result of [`BtreePage::table_search_bounds`]: `(lwr, idx, c)` as
+/// for [`BtreePage::table_search`], then the keys of cells `lwr - 1` and
+/// `lwr` when the search compared them.
+pub type TableSearch = (i64, i64, i32, Option<i64>, Option<i64>);
+
 /// A parsed b-tree page, borrowing the underlying [`Page`] bytes (cheaply, via
 /// the page's reference-counted buffer).
 #[derive(Debug, Clone)]
@@ -174,6 +179,37 @@ impl BtreePage {
             });
         }
         Self::parse_slow(page)
+    }
+
+    /// [`parse`](Self::parse) of a well-formed page of a table (`table`) or
+    /// index b-tree: `None` for any other page (whose error `parse`, or the
+    /// caller's kind check, then reports). Returning an `Option` (which
+    /// needs no tag) rather than a `Result` keeps the page in registers.
+    #[inline(always)]
+    pub fn parse_kind(page: Page, table: bool) -> Option<BtreePage> {
+        let body = page.body_offset();
+        let data = page.data();
+        let h = data.get(body..body + 12)?;
+        let (page_type, leaf) = match (h[0], table) {
+            (2, false) => (PageType::InteriorIndex, false),
+            (5, true) => (PageType::InteriorTable, false),
+            (10, false) => (PageType::LeafIndex, true),
+            (13, true) => (PageType::LeafTable, true),
+            _ => return None,
+        };
+        let num_cells = u16::from_be_bytes([h[3], h[4]]) as usize;
+        let right_pointer = if leaf {
+            0
+        } else {
+            u32::from_be_bytes([h[8], h[9], h[10], h[11]])
+        };
+        Some(BtreePage {
+            page,
+            page_type,
+            body_offset: body,
+            num_cells,
+            right_pointer,
+        })
     }
 
     /// [`parse`](Self::parse) of a malformed (or tiny) page.
@@ -555,6 +591,17 @@ impl BtreePage {
     /// accessors then report it).
     #[inline]
     pub fn table_search(&self, int_key: i64, bias_right: bool) -> Option<(i64, i64, i32)> {
+        self.table_search_bounds(int_key, bias_right)
+            .map(|(lwr, idx, c, _, _)| (lwr, idx, c))
+    }
+
+    /// [`table_search`](Self::table_search), also returning the keys of
+    /// cells `lwr - 1` and `lwr` when the search compared them (`None`
+    /// otherwise; always known when `0 < lwr`, resp. `lwr < nCell`, unless
+    /// the key was found): on an interior page, child `lwr` holds the keys
+    /// in `(key[lwr - 1], key[lwr]]`.
+    #[inline]
+    pub fn table_search_bounds(&self, int_key: i64, bias_right: bool) -> Option<TableSearch> {
         let leaf = match self.page_type {
             PageType::LeafTable => true,
             PageType::InteriorTable => false,
@@ -587,20 +634,24 @@ impl BtreePage {
         let mut lwr: i64 = 0;
         let mut upr: i64 = n as i64 - 1;
         let mut idx: i64 = if bias_right { upr } else { upr >> 1 };
+        let (mut lo_key, mut hi_key) = (None, None);
         loop {
             let k = key(idx as usize)?;
             if k < int_key {
                 lwr = idx + 1;
+                lo_key = Some(k);
                 if lwr > upr {
-                    return Some((lwr, idx, -1));
+                    return Some((lwr, idx, -1, lo_key, hi_key));
                 }
             } else if k > int_key {
                 upr = idx - 1;
+                hi_key = Some(k);
                 if lwr > upr {
-                    return Some((lwr, idx, 1));
+                    return Some((lwr, idx, 1, lo_key, hi_key));
                 }
             } else {
-                return Some((idx, idx, 0));
+                // `lo_key` is cell `lwr - 1`'s only if `idx == lwr`.
+                return Some((idx, idx, 0, lo_key.filter(|_| idx == lwr), Some(k)));
             }
             idx = (lwr + upr) >> 1;
         }

@@ -42,13 +42,14 @@ fn corrupt(what: &str) -> Error {
 
 #[inline]
 fn get2(d: &[u8], at: usize) -> usize {
-    ((d[at] as usize) << 8) | d[at + 1] as usize
+    // One bounds check for both bytes.
+    let b = &d[at..at + 2];
+    u16::from_be_bytes([b[0], b[1]]) as usize
 }
 
 #[inline]
 fn put2(d: &mut [u8], at: usize, v: usize) {
-    d[at] = (v >> 8) as u8;
-    d[at + 1] = v as u8;
+    d[at..at + 2].copy_from_slice(&(v as u16).to_be_bytes());
 }
 
 /// `get2byteNotZero`: a 2-byte value where 0 means 65536.
@@ -59,7 +60,8 @@ fn get2_nz(d: &[u8], at: usize) -> usize {
 
 #[inline]
 fn get4(d: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]])
+    let b = &d[at..at + 4];
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
 #[inline]
