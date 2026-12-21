@@ -174,7 +174,7 @@ ext/rtree/rtreeJ.test 21 9 13 2 11 0 0 100.0%
 ext/rtree/rtreecheck.test 20 0 20 12 8 0 0 100.0%
 ext/rtree/rtreecirc.test 3 0 7 6 1 0 0 100.0%
 ext/rtree/rtreeconnect.test 3 1 2 0 2 0 0 100.0%
-ext/rtree/rtreedoc.test 155 27 233 30 202 1 0 99.5%
+ext/rtree/rtreedoc.test 155 27 233 30 203 0 0 100.0%
 ext/rtree/rtreedoc2.test 33 10 28 21 7 0 0 100.0%
 ext/rtree/rtreedoc3.test 1 0 1 0 1 0 0 100.0%
 ext/rtree/rtreefuzz001.test 10 6 4 4 0 0 0 0.0%
@@ -206,7 +206,7 @@ test/altermalloc3.test 5 2 3 1 2 0 0 100.0%
 test/alterqf.test 4 0 14 13 1 0 0 100.0%
 test/altertab.test 137 6 131 22 109 0 0 100.0%
 test/altertab2.test 37 2 41 0 41 0 0 100.0%
-test/altertab3.test 125 2 133 0 132 1 0 99.2%
+test/altertab3.test 125 2 133 0 133 0 0 100.0%
 test/altertrig.test 61 10 265 4 261 0 0 100.0%
 test/analyze.test 40 2 38 6 32 0 0 100.0%
 test/analyze3.test 0 0 0 0 0 0 0 0.0%
@@ -399,7 +399,7 @@ test/in3.test 36 27 9 3 6 0 0 100.0%
 test/in4.test 83 2 81 0 81 0 0 100.0%
 test/in5.test 44 7 37 0 37 0 0 100.0%
 test/in6.test 10 2 8 0 8 0 0 100.0%
-test/in7.test 53 1 58 0 55 3 0 94.8%
+test/in7.test 53 1 58 0 58 0 0 100.0%
 test/index.test 117 3 114 3 111 0 0 100.0%
 test/index2.test 7 2 5 2 3 0 0 100.0%
 test/index3.test 11 1 10 0 10 0 0 100.0%
@@ -476,9 +476,9 @@ test/notnull.test 90 20 70 0 70 0 0 100.0%
 test/notnull2.test 18 10 8 0 8 0 0 100.0%
 test/notnullfault.test 4 2 2 0 2 0 0 100.0%
 test/null.test 41 0 41 0 41 0 0 100.0%
-test/nulls1.test 61 2 123 15 106 2 0 98.1%
+test/nulls1.test 61 2 123 15 108 0 0 100.0%
 test/nulls2.test 4 0 20 0 20 0 0 100.0%
-test/orderby1.test 67 4 63 2 60 1 0 98.4%
+test/orderby1.test 67 4 63 2 61 0 0 100.0%
 test/orderby2.test 11 1 10 0 10 0 0 100.0%
 test/orderby3.test 15 0 15 0 15 0 0 100.0%
 test/orderby4.test 6 0 6 0 6 0 0 100.0%
@@ -609,7 +609,7 @@ test/update2.test 27 3 31 2 29 0 0 100.0%
 test/upsert1.test 35 0 35 0 35 0 0 100.0%
 test/upsert2.test 14 0 14 0 14 0 0 100.0%
 test/upsert3.test 7 0 7 0 7 0 0 100.0%
-test/upsert4.test 39 4 74 0 68 6 0 91.9%
+test/upsert4.test 39 4 74 0 74 0 0 100.0%
 test/upsert5.test 55 0 249 0 249 0 0 100.0%
 test/upsertfault.test 2 1 1 0 1 0 0 100.0%
 test/vacuum-into.test 14 13 1 0 1 0 0 100.0%
@@ -620,7 +620,7 @@ test/vacuum4.test 1 0 1 0 1 0 0 100.0%
 test/vacuum5.test 17 10 7 4 3 0 0 100.0%
 test/vacuum6.test 13 0 34 0 34 0 0 100.0%
 test/vacuummem.test 6 3 3 0 3 0 0 100.0%
-test/view.test 122 10 112 0 110 2 0 98.2%
+test/view.test 122 10 112 0 112 0 0 100.0%
 test/view2.test 4 0 4 0 4 0 0 100.0%
 test/view3.test 2 1 1 0 1 0 0 100.0%
 test/where.test 270 188 118 8 110 0 0 100.0%
@@ -662,7 +662,7 @@ test/window8.test 361 0 361 0 361 0 0 100.0%
 test/window9.test 41 0 42 0 42 0 0 100.0%
 test/windowA.test 18 0 18 0 18 0 0 100.0%
 test/windowB.test 51 0 61 0 61 0 0 100.0%
-test/windowC.test 5 2 3 0 1 2 0 33.3%
+test/windowC.test 5 2 3 0 3 0 0 100.0%
 test/windowD.test 21 0 21 0 21 0 0 100.0%
 test/windowE.test 17 0 19 5 14 0 0 100.0%
 test/windowerr.test 14 13 1 0 1 0 0 100.0%
@@ -682,4 +682,4 @@ test/without_rowid4.test 42 4 62 6 56 0 0 100.0%
 test/without_rowid5.test 32 1 31 0 31 0 0 100.0%
 test/without_rowid6.test 21 0 21 0 21 0 0 100.0%
 test/without_rowid7.test 21 7 14 5 9 0 0 100.0%
-TOTAL files=683 assertions=29321 unsupported=5953 extracted=50388 oracle_excluded=11003 pass=39316 fail=69
+TOTAL files=683 assertions=29321 unsupported=5953 extracted=50388 oracle_excluded=11003 pass=39334 fail=51
