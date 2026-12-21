@@ -267,7 +267,9 @@ impl AggCtx {
                         gc.step_one(super::mem::i64_to_text(m.i, &mut buf));
                         return Ok(false);
                     }
-                    if f & (MEM_STR | MEM_BLOB) != 0 && f & (MEM_ZERO | MEM_INTREAL | MEM_REAL) == 0
+                    if f & (MEM_STR | MEM_BLOB) != 0
+                        && f & (MEM_ZERO | MEM_INTREAL | MEM_REAL) == 0
+                        && (f & MEM_BLOB == 0 || !gc.blob_text_translated())
                     {
                         gc.step_one(&m.z);
                         return Ok(false);
@@ -612,6 +614,7 @@ impl VdbeExec<'_> {
                     gc.step_one(super::mem::i64_to_text(m.i, &mut buf));
                 } else if f & (MEM_STR | MEM_BLOB) != 0
                     && f & (MEM_ZERO | MEM_INTREAL | MEM_REAL) == 0
+                    && (f & MEM_BLOB == 0 || !gc.blob_text_translated())
                 {
                     gc.step_one(&m.z);
                 } else {
@@ -644,7 +647,11 @@ impl VdbeExec<'_> {
             self.agg_ctx.resize_with(p3 + 1, || None);
         }
         if self.a_mem[p3].flags & MEM_AGG == 0 || self.agg_ctx[p3].is_none() {
-            self.agg_ctx[p3] = Some(AggCtx::new(def, _env)?);
+            let mut ctx = AggCtx::new(def, _env)?;
+            if let AggCtx::GroupConcat(gc) = &mut ctx {
+                gc.set_enc(self.p.enc);
+            }
+            self.agg_ctx[p3] = Some(ctx);
             self.a_mem[p3].flags = MEM_AGG;
         }
         let ctx = self.agg_ctx[p3].as_mut().expect("aggregate context");

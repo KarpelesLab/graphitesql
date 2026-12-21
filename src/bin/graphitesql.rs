@@ -5171,13 +5171,15 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
             }
             // VACUUM does its work (re-running the schema's DDL, e.g. an
             // index with a missing collating sequence) inside OP_Vacuum; only
-            // its schema-name lookup happens at prepare.
+            // its schema-name lookup and the resolution of its INTO
+            // expression happen at prepare (an unknown function there
+            // passes under EXPLAIN: SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION).
             if sql
                 .trim_start()
                 .get(..6)
                 .is_some_and(|k| k.eq_ignore_ascii_case("vacuum"))
             {
-                return msg.starts_with("unknown database");
+                return msg.starts_with("unknown database") || msg.starts_with("no such function");
             }
             // A variadic function that checks its argument count when called
             // (rtree.c's rtreecheck(), fts3.c's snippet()).

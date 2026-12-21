@@ -621,7 +621,7 @@ impl core::ops::Drop for DepthGuard {
 /// Whether `e` is SQLite's `EP_IsFalse` integer literal `0` — the operand that
 /// lets `sqlite3ExprAnd` fold a whole `AND` to `0` at parse time.
 fn is_false_literal(e: &Expr) -> bool {
-    matches!(e, Expr::Literal(Literal::Integer(0)))
+    matches!(e, Expr::Literal(Literal::Integer(0))) || is_folded_int(e) == Some(0)
 }
 
 /// Whether `e` contains a function call outside any subquery (SQLite's
@@ -638,24 +638,41 @@ fn has_func(e: &Expr) -> bool {
 
 /// `sqlite3PExprIsNull`: `x ISNULL` / `x NOTNULL` where `x` is a non-NULL
 /// literal (under any `+`/`-` prefixes) folds to the integer `0`/`1` at parse
-/// time, so a chain of them never grows the tree.
+/// time, so a chain of them never grows the tree. The folded integer is not
+/// a plain literal (`Expr.op2` is set: it is no ORDER BY column number), so
+/// it stays an `IsNull` node over the literal `0` ([`is_folded_int`]).
 fn fold_is_null(expr: Expr, negated: bool) -> Expr {
     let mut p = &expr;
     while let Expr::Unary {
         op: UnaryOp::Negate | UnaryOp::Identity,
-        expr,
-    } = p
-    {
-        p = expr;
+        expr: x,
     }
-    match p {
-        Expr::Literal(
-            Literal::Integer(_) | Literal::Real(_) | Literal::Str(_) | Literal::Blob(_),
-        ) => Expr::Literal(Literal::Integer(i64::from(negated))),
-        _ => Expr::IsNull {
-            expr: Box::new(expr),
-            negated,
-        },
+    | Expr::Paren(x) = p
+    {
+        p = x;
+    }
+    let folds = matches!(
+        p,
+        Expr::Literal(Literal::Integer(_) | Literal::Real(_) | Literal::Str(_) | Literal::Blob(_))
+    ) || is_folded_int(p).is_some();
+    Expr::IsNull {
+        expr: Box::new(if folds {
+            Expr::Literal(Literal::Integer(0))
+        } else {
+            expr
+        }),
+        negated,
+    }
+}
+
+/// The value of an integer the parser folded (`x ISNULL` / `x NOTNULL` of a
+/// literal, `0 AND x`): an `IsNull` node over the literal `0`.
+pub(crate) fn is_folded_int(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::IsNull { expr, negated } if **expr == Expr::Literal(Literal::Integer(0)) => {
+            Some(i64::from(*negated))
+        }
+        _ => None,
     }
 }
 
@@ -2151,24 +2168,33 @@ impl Parser {
         // without affinity); each row it adds there must have the first
         // row's width, checked by the reduction at the token after it. The
         // rows it cannot are a UNION ALL compound, checked later.
-        let mut coroutine = !self.has_with && !self.schema_text && self.rename.is_none();
+        let allowed = !self.has_with && !self.schema_text && self.rename.is_none();
+        // The width of the co-routine's rows, once one is started (by a row
+        // after one without affinity); a row it cannot take falls back to
+        // UNION ALL, and the next row may start a co-routine again.
+        let mut started: Option<usize> = None;
+        let no_affinity = |r: &[Expr]| {
+            values_row_is_constant(r)
+                && !r
+                    .iter()
+                    .any(|e| matches!(strip_parens(e), Expr::Cast { .. }))
+        };
         while self.eat(&Token::Comma) {
             // `values COMMA LP nexprlist`.
             let _g = self.enter(2)?;
             let row = self.value_row()?;
             h = h.max(self.last_h);
+            let prev = rows.last().expect("a VALUES row");
+            let coroutine =
+                allowed && values_row_is_constant(&row) && (started.is_some() || no_affinity(prev));
             if coroutine {
-                let first = &rows[0];
-                coroutine = values_row_is_constant(&row)
-                    && (rows.len() > 1
-                        || (values_row_is_constant(first)
-                            && !first
-                                .iter()
-                                .any(|e| matches!(strip_parens(e), Expr::Cast { .. }))));
-                if coroutine && row.len() != first.len() && self.register_ref.is_none() {
+                let width = *started.get_or_insert(prev.len());
+                if row.len() != width && self.register_ref.is_none() {
                     let msg = String::from("all VALUES must have the same number of terms");
                     self.defer_semantic_error(msg, self.pos);
                 }
+            } else {
+                started = None;
             }
             rows.push(row);
         }
@@ -2733,6 +2759,15 @@ impl Parser {
             self.record_trigger_body_err_at(msg, self.pos, false);
         }
         self.note_trigger_body_qualified_target(&schema);
+        // sqlite3TriggerInsertStep: sqlite3HasExplicitNulls on the first
+        // clause's target, after triggerStepAllocate.
+        if let Some(first) = upsert.first().and_then(|u| u.target_nulls_first) {
+            let msg = alloc::format!(
+                "unsupported use of NULLS {}",
+                if first { "FIRST" } else { "LAST" }
+            );
+            self.record_trigger_body_err_at(msg, self.pos, false);
+        }
         Ok(Insert {
             ctes: Vec::new(),
             table,
@@ -2760,6 +2795,9 @@ impl Parser {
             let mut target_exprs = Vec::new();
             let mut all_columns = true;
             let mut target_where = None;
+            let mut target_nulls_first = None;
+            let mut row_assignments = Vec::new();
+            let mut row_assignment_at = Vec::new();
             let has_target = self.eat(&Token::LParen);
             if has_target {
                 // `LP sortlist RP where_opt`.
@@ -2767,8 +2805,12 @@ impl Parser {
                     let span = self.next_span();
                     let e = self.expr()?;
                     let _ = self.eat_kw("asc") || self.eat_kw("desc");
-                    if self.eat_kw("nulls") && !self.eat_kw("first") {
-                        self.expect_kw("last")?;
+                    if self.eat_kw("nulls") {
+                        let first = self.eat_kw("first");
+                        if !first {
+                            self.expect_kw("last")?;
+                        }
+                        target_nulls_first.get_or_insert(first);
                     }
                     match e {
                         Expr::Column {
@@ -2809,7 +2851,8 @@ impl Parser {
             } else {
                 self.expect_kw("update")?;
                 self.expect_kw("set")?;
-                let assignments = self.upsert_setlist()?;
+                let assignments =
+                    self.upsert_setlist(&mut row_assignments, &mut row_assignment_at)?;
                 let where_clause = if self.eat_kw("where") {
                     Some(self.expr()?)
                 } else {
@@ -2831,6 +2874,9 @@ impl Parser {
                 action,
                 target_spans,
                 target_exprs,
+                target_nulls_first,
+                row_assignments,
+                row_assignment_at,
             });
             if !has_target {
                 break;
@@ -2841,8 +2887,12 @@ impl Parser {
 
     /// The `setlist` of an upsert's `DO UPDATE SET`: `nm = expr` and
     /// `(idlist) = expr` items, a row value split into one assignment per
-    /// column.
-    fn upsert_setlist(&mut self) -> Result<Vec<(String, Expr)>> {
+    /// column; a subquery is a row assignment (as in `UPDATE`).
+    fn upsert_setlist(
+        &mut self,
+        row_assignments: &mut Vec<(Vec<String>, Box<Select>)>,
+        row_assignment_at: &mut Vec<usize>,
+    ) -> Result<Vec<(String, Expr)>> {
         let mut assignments = Vec::new();
         loop {
             if self.eat(&Token::LParen) {
@@ -2854,8 +2904,13 @@ impl Parser {
                 self.expect(&Token::Eq)?;
                 let exprs = match self.expr()? {
                     Expr::RowValue(v) => v,
-                    Expr::Subquery(_) if cols.len() > 1 => {
-                        return Err(Error::Unsupported("upsert row-value subquery"));
+                    Expr::Subquery(select) => {
+                        row_assignment_at.push(assignments.len());
+                        row_assignments.push((cols, select));
+                        if !self.eat(&Token::Comma) {
+                            break;
+                        }
+                        continue;
                     }
                     e => alloc::vec![e],
                 };
@@ -3533,9 +3588,11 @@ impl Parser {
         trigger: usize,
         reg_before: bool,
     ) -> Result<(String, Option<usize>)> {
+        let mut reduced = false;
         let e = if !reg_before && self.register_ref.is_some() {
             let r = self.apply_register_ref(Err(e)).expect_err("an error");
             self.register_ref = None;
+            reduced = true;
             r
         } else {
             e
@@ -3553,7 +3610,8 @@ impl Parser {
         // triggers the same reduction first).
         let d = match e {
             Error::ParseAt(m, o) => (m, Some(o)),
-            Error::Parse(m) if m == "incomplete input" => (m, None),
+            // (Or a reduction's error, raised without a position.)
+            Error::Parse(m) if m == "incomplete input" || reduced => (m, None),
             e => return Err(e),
         };
         self.pos = self.tokens.len();
@@ -4306,6 +4364,7 @@ impl Parser {
         self.expect_kw("alter")?;
         self.expect_kw("table")?;
         let (schema, table) = self.qualified_name()?;
+        let mut deferred_error = None;
         let action = if self.eat_kw("rename") {
             if self.eat_kw("to") {
                 AlterAction::RenameTable(self.ident()?)
@@ -4351,8 +4410,40 @@ impl Parser {
             } else {
                 let _ = self.eat_kw("column");
                 let start = self.tokens.get(self.pos).map(|s| s.start);
-                let cd = self.column_def()?;
-                AlterAction::AddColumn(cd, self.span_text(start))
+                // `alter_add ::= … ADD kwcolumn_opt nm typetoken` is reduced
+                // (sqlite3AlterBeginAddColumn) at the token after the type:
+                // an error of the rest is deferred past its checks.
+                let (name, trigger) = self.alter_add_head();
+                let reg_before = self.register_ref.is_some();
+                let rest = self.column_def().and_then(|cd| {
+                    if self.at_end() || self.check(&Token::Semicolon) {
+                        Ok(cd)
+                    } else {
+                        Err(self.err("expected ';' or end of input after statement"))
+                    }
+                });
+                match rest {
+                    Ok(cd) => {
+                        deferred_error = self.take_tail_reduce_error(reg_before);
+                        AlterAction::AddColumn(cd, self.span_text(start))
+                    }
+                    Err(e) => {
+                        let before = match (&e, self.tokens.get(trigger)) {
+                            (Error::ParseAt(_, o), Some(t)) => *o < t.start,
+                            _ => false,
+                        };
+                        let Some(name) = name.filter(|_| !before) else {
+                            return Err(e);
+                        };
+                        deferred_error = Some(self.defer_tail_error(e, trigger, reg_before)?);
+                        let cd = ColumnDef {
+                            name,
+                            type_name: None,
+                            constraints: Vec::new(),
+                        };
+                        AlterAction::AddColumn(cd, None)
+                    }
+                }
             }
         } else if self.eat_kw("drop") {
             if self.eat_kw("constraint") {
@@ -4387,7 +4478,39 @@ impl Parser {
             schema,
             table,
             action,
+            deferred_error,
         })
+    }
+
+    /// The column name of `ALTER TABLE … ADD [COLUMN] nm typetoken` and the
+    /// index of the token after the type (whose reduction runs
+    /// sqlite3AlterBeginAddColumn), read ahead without consuming anything;
+    /// no name when they do not parse.
+    fn alter_add_head(&mut self) -> (Option<String>, usize) {
+        let save = self.pos;
+        // (Nothing read ahead goes into the rename map.)
+        let rename = self.rename.take();
+        let name = if let Some(Token::Str(s)) = self.peek() {
+            let s = s.clone();
+            self.advance();
+            Some(s)
+        } else {
+            self.ident().ok()
+        };
+        let mut ok = name.is_some();
+        if ok && self.at_ids() {
+            self.advance();
+            while self.at_ids() {
+                self.advance();
+            }
+            if self.eat(&Token::LParen) {
+                ok = self.type_size().is_ok();
+            }
+        }
+        let trigger = self.pos;
+        self.pos = save;
+        self.rename = rename;
+        (name.filter(|_| ok), trigger)
     }
 
     // ---- expressions (Pratt) ------------------------------------------------
@@ -4561,7 +4684,7 @@ impl Parser {
                         let negated = self.eat_kw("not");
                         if self.eat_kw("null") {
                             left = fold_is_null(left, negated);
-                            lh = if matches!(left, Expr::Literal(_)) {
+                            lh = if is_folded_int(&left).is_some() {
                                 1
                             } else {
                                 lh + 1
@@ -4664,7 +4787,7 @@ impl Parser {
                         && !has_func(&l)
                         && !has_func(&left)
                     {
-                        left = Expr::Literal(Literal::Integer(0));
+                        left = fold_is_null(Expr::Literal(Literal::Integer(0)), false);
                         lh = 1;
                     } else {
                         left = Expr::Binary {
@@ -5497,7 +5620,7 @@ impl Parser {
     #[inline(never)]
     fn is_null_node(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
         let e = fold_is_null(left, negated);
-        self.set_h(if matches!(e, Expr::Literal(_)) {
+        self.set_h(if is_folded_int(&e).is_some() {
             1
         } else {
             lh + 1

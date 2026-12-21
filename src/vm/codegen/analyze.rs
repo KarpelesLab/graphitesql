@@ -99,8 +99,7 @@ pub fn sqlite3_analyze(p: &mut Parse, _name: Option<&str>) -> Result<()> {
             if let Some(d) = z_db
                 && find_db(p, d).is_none()
             {
-                p.error_msg(format!("unknown database {d}"));
-                return Ok(());
+                return Err(super::ddl::unknown_database(p, d, 1));
             }
             let order = p.db_search_order(z_db);
             let idx = order.iter().find_map(|&i| {

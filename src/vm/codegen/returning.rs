@@ -44,10 +44,18 @@ pub fn sqlite3_add_returning(p: &mut Parse, list: &[ast::ResultColumn]) -> Resul
                     ..ExprListItem::default()
                 });
             }
-            ast::ResultColumn::TableWildcard(_) => {
-                return Err(Error::Error(
-                    "RETURNING may not use \"TABLE.*\" wildcards".into(),
-                ));
+            ast::ResultColumn::TableWildcard(t) => {
+                // `t.*` (C's `TK_DOT(t, *)`, here a `TK_ASTERISK` with the
+                // qualifier on its left): isAsteriskTerm rejects it when
+                // the RETURNING trigger is coded.
+                let mut l = Expr::leaf(TK_ID);
+                l.u_token = Some(t.clone());
+                let mut star = Expr::leaf(TK_ASTERISK);
+                star.p_left = Some(alloc::boxed::Box::new(l));
+                el.a.push(ExprListItem {
+                    p_expr: star,
+                    ..ExprListItem::default()
+                });
             }
             ast::ResultColumn::Expr {
                 expr,
@@ -103,7 +111,7 @@ fn sqlite3_expand_returning(list: &ExprList, tab: &Table) -> ExprList {
 /// Every expression of `sel` (and of the SELECTs it is compounded with) that
 /// `sqlite3WalkSelect` visits, except those inside nested subqueries, which
 /// `f` reaches through [`Expr::x_select`] / [`SrcItem::p_select`] itself.
-fn select_exprs_mut(sel: &mut Select, f: &mut dyn FnMut(&mut Expr)) {
+pub(super) fn select_exprs_mut(sel: &mut Select, f: &mut dyn FnMut(&mut Expr)) {
     let mut x = Some(sel);
     while let Some(s) = x {
         for it in &mut s.p_e_list.a {
@@ -144,7 +152,7 @@ fn select_exprs_mut(sel: &mut Select, f: &mut dyn FnMut(&mut Expr)) {
 }
 
 /// The FROM-clause subqueries of `sel` and of its compound arms.
-fn select_from_subqueries_mut(sel: &mut Select, f: &mut dyn FnMut(&mut Select)) {
+pub(super) fn select_from_subqueries_mut(sel: &mut Select, f: &mut dyn FnMut(&mut Select)) {
     let mut x = Some(sel);
     while let Some(s) = x {
         for it in &mut s.p_src.a {
@@ -358,6 +366,18 @@ pub fn code_returning_trigger(
     let Some(ret) = p.ins.p_returning.clone() else {
         return Ok(());
     };
+    // isAsteriskTerm (sqlite3ExpandReturning): its error replaces any the
+    // sqlite3SelectPrep before it raised.
+    if ret
+        .p_return_el
+        .a
+        .iter()
+        .any(|it| it.p_expr.op == TK_ASTERISK && it.p_expr.p_left.is_some())
+    {
+        let msg = String::from("RETURNING may not use \"TABLE.*\" wildcards");
+        p.error_msg(msg.clone());
+        return Err(Error::Error(msg));
+    }
     // sqlite3SelectPrep of "SELECT <list> FROM tab": assigns the FROM item
     // a cursor and resolves the names (errors surface here), then
     // sqlite3GenerateColumnNames.

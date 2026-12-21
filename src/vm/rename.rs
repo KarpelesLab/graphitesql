@@ -707,6 +707,10 @@ struct R<'a> {
     /// non-recursive part of a recursive CTE, only the leading arms of
     /// that compound are prepared.
     arm_cap: Option<(usize, usize)>,
+    /// The last error raised under a function call, whose walks
+    /// `resolveExprStep` does not abort on (`pParse->nErr` is set and the
+    /// latest `sqlite3ErrorMsg` wins): the walk goes on to the next node.
+    pending: Option<RErr>,
 }
 
 fn is_rowid(z: &str) -> bool {
@@ -857,6 +861,7 @@ impl<'a> R<'a> {
             no_dqs: false,
             rec_refs: Vec::new(),
             arm_cap: None,
+            pending: None,
         }
     }
 
@@ -1208,26 +1213,55 @@ impl<'a> R<'a> {
 
     // ----- resolveExprStep ---------------------------------------------
 
+    /// Resolve one top-level expression (`sqlite3ResolveExprNames`): an
+    /// error left pending under a function call fails it.
     fn expr(&mut self, e: &'a Expr, sc: &Scope<'_, 'a>) -> RResult<()> {
+        let r = self.expr_inner(e, sc);
+        match (r, self.pending.take()) {
+            (Ok(()), Some(p)) => Err(p),
+            (r, _) => r,
+        }
+    }
+
+    /// [`expr_inner`](Self::expr_inner) from a walk whose result
+    /// `resolveExprStep` ignores: an error is left pending (and stops the
+    /// list being walked: `true`).
+    fn expr_soft(&mut self, e: &'a Expr, sc: &Scope<'_, 'a>) -> RResult<bool> {
+        match self.expr_inner(e, sc) {
+            Ok(()) => Ok(false),
+            Err(RErr::Msg(m)) => {
+                self.pending = Some(RErr::Msg(m));
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `resolveExprStep` of `e` and its children.
+    fn expr_inner(&mut self, e: &'a Expr, sc: &Scope<'_, 'a>) -> RResult<()> {
         match e {
             Expr::Column {
                 schema,
                 table,
                 column,
                 ..
-            } => self.column_ref(
-                Some(key_of(e)),
-                sc,
-                schema.as_deref(),
-                table.as_deref(),
-                column,
-            ),
+            } => {
+                self.column_ref(
+                    Some(key_of(e)),
+                    sc,
+                    schema.as_deref(),
+                    table.as_deref(),
+                    column,
+                )?;
+                // `return pParse->nErr ? WRC_Abort : …`
+                self.pending.take().map_or(Ok(()), Err)
+            }
             Expr::Subquery(s) | Expr::Exists { select: s, .. } => {
                 self.prep_select(s, Some(sc))?;
                 Ok(())
             }
             Expr::InSelect { expr, select, .. } => {
-                self.expr(expr, sc)?;
+                self.expr_inner(expr, sc)?;
                 self.prep_select(select, Some(sc))?;
                 Ok(())
             }
@@ -1238,17 +1272,43 @@ impl<'a> R<'a> {
                 over,
                 ..
             } => {
+                // Rename mode: no function lookup; a call with a window,
+                // a FILTER or an ORDER BY is an aggregate. The walks of its
+                // parts do not abort the statement's (WRC_Prune).
                 for a in args {
-                    self.expr(a, sc)?;
+                    if self.expr_soft(a, sc)? {
+                        break;
+                    }
                 }
-                for o in order_by {
-                    self.expr(&o.expr, sc)?;
-                }
-                if let Some(f) = filter {
-                    self.expr(f, sc)?;
-                }
-                if let Some(w) = over {
-                    self.window(w, sc)?;
+                if over.is_some() || filter.is_some() || !order_by.is_empty() {
+                    for o in order_by {
+                        if self.expr_soft(&o.expr, sc)? {
+                            break;
+                        }
+                    }
+                    match over {
+                        Some(w) if self.pending.is_none() => {
+                            for p in &w.partition_by {
+                                if self.expr_soft(p, sc)? {
+                                    break;
+                                }
+                            }
+                            for o in &w.order_by {
+                                if self.expr_soft(&o.expr, sc)? {
+                                    break;
+                                }
+                            }
+                            if let Some(f) = filter {
+                                self.expr_soft(f, sc)?;
+                            }
+                            self.walk_frame_ctes(w)?;
+                        }
+                        _ => {
+                            if let Some(f) = filter {
+                                self.expr_soft(f, sc)?;
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -1266,10 +1326,13 @@ impl<'a> R<'a> {
                 self.walk_ctes(expr)
             }
             _ => {
+                if let Some(p) = self.pending.take() {
+                    return Err(p);
+                }
                 let mut r = Ok(());
                 e.for_each_child(|c| {
                     if r.is_ok() {
-                        r = self.expr(c, sc);
+                        r = self.expr_inner(c, sc);
                     }
                 });
                 r
@@ -2095,10 +2158,19 @@ impl<'a> R<'a> {
         for k in (0..n).rev() {
             let arm = arms[k].0;
             let (items, elist) = (&cores[k].0, &cores[k].1);
-            if k == n - 1 && !capped {
+            if k == n - 1 && !capped && sel.limit.is_some() {
                 let empty = Scope::new(&[], None);
+                // One TK_LIMIT expression: the limit, then the offset.
+                let mut r = Ok(());
                 for e in sel.limit.iter().chain(sel.offset.iter()) {
-                    self.expr(e, &empty)?;
+                    r = self.expr_inner(e, &empty);
+                    if r.is_err() {
+                        break;
+                    }
+                }
+                match (r, self.pending.take()) {
+                    (Ok(()), Some(p)) => return Err(p),
+                    (r, _) => r?,
                 }
             }
             let sc = Scope::new(items, outer);
@@ -2662,6 +2734,9 @@ impl<'a> R<'a> {
                             for (_, e) in assignments {
                                 self.expr(e, &sc)?;
                             }
+                            for (_, s) in &u.row_assignments {
+                                self.prep_select(s, Some(&sc))?;
+                            }
                             if let Some(w) = where_clause {
                                 self.expr(w, &sc)?;
                             }
@@ -3044,6 +3119,9 @@ fn rename_column_func(cat: &Catalog, flags: RenameFlags, arg: Arg) -> Result<Val
                             for u in &i.upsert {
                                 if let UpsertAction::Update { assignments, .. } = &u.action {
                                     v.extend(assignments.iter().map(|(n, _)| n));
+                                    for (ns, _) in &u.row_assignments {
+                                        v.extend(ns.iter());
+                                    }
                                 }
                             }
                             (&i.table, i.schema.as_deref(), v)

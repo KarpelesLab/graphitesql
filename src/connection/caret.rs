@@ -381,6 +381,9 @@ impl<'a> Refs<'a> {
                     } = &u.action
                     {
                         assignments.iter().for_each(|(_, e)| self.expr(e, false));
+                        for (_, s) in &u.row_assignments {
+                            self.select(s);
+                        }
                         self.opt(where_clause.as_ref());
                     }
                 }

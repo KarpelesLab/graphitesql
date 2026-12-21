@@ -325,6 +325,11 @@ impl<'a> DbFixer<'a> {
                     } => assignments
                         .iter()
                         .find_map(|(_, e)| self.fix_expr(e))
+                        .or_else(|| {
+                            u.row_assignments
+                                .iter()
+                                .find_map(|(_, s)| self.fix_select(s))
+                        })
                         .or_else(|| opt(where_clause)),
                 })
             })

@@ -1036,7 +1036,9 @@ fn expr_binary_from_ast(e: &ast::Expr, l: Expr, r: Expr) -> Result<Expr> {
                 && (l.flags | r.flags) & (EP_OuterON | EP_InnerON | EP_IsFalse | EP_HasFunc)
                     == EP_IsFalse
             {
-                return Ok(Expr::int(0));
+                let mut z = Expr::int(0);
+                z.op2 = 1;
+                return Ok(z);
             }
             Expr::pexpr(tk, Some(l), Some(r))
         }

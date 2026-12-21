@@ -1303,7 +1303,8 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
                     } else {
                         return Err(Error::Error(format!(
                             "table {} has no column named {}",
-                            tab.name, name
+                            insert_target_name(s),
+                            name
                         )));
                     }
                 }
@@ -1428,11 +1429,7 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             0
         };
         if n_column != n_col - n_hidden {
-            // `%S` of the target as written (`db.name` when qualified).
-            let z_src = match &s.schema {
-                Some(z) => format!("{z}.{}", s.table),
-                None => s.table.clone(),
-            };
+            let z_src = insert_target_name(s);
             return Err(Error::Error(format!(
                 "table {} has {} columns but {} values were supplied",
                 z_src,
@@ -1477,6 +1474,15 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         }
         if is_view {
             let msg = String::from("cannot UPSERT a view");
+            p.error_msg(msg.clone());
+            return Err(Error::Error(msg));
+        }
+        // sqlite3HasExplicitNulls(pUpsert->pUpsertTarget)
+        if let Some(first) = upserts[0].target_nulls_first {
+            let msg = format!(
+                "unsupported use of NULLS {}",
+                if first { "FIRST" } else { "LAST" }
+            );
             p.error_msg(msg.clone());
             return Err(Error::Error(msg));
         }
@@ -2128,5 +2134,15 @@ fn xfer_optimization(
         Ok(false)
     } else {
         Ok(true)
+    }
+}
+
+/// `%S` of the INSERT's target as written: its alias, else `db.name` when
+/// qualified.
+fn insert_target_name(s: &ast::Insert) -> String {
+    match (&s.alias, &s.schema) {
+        (Some(a), _) => a.clone(),
+        (None, Some(z)) => format!("{z}.{}", s.table),
+        (None, None) => s.table.clone(),
     }
 }

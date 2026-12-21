@@ -57,6 +57,10 @@ pub struct DdlParse {
     /// trailing `;`): `CREATE` statements store a slice of it in
     /// `sqlite_schema.sql` (`sNameToken` … `sLastToken`).
     pub z_sql: Option<String>,
+    /// The byte offset of [`z_sql`](Self::z_sql) in the text handed to
+    /// prepare (past a leading `EXPLAIN [QUERY PLAN]`): the error offsets
+    /// taken from `z_sql` are shifted by it.
+    pub z_sql_ofs: usize,
     /// `sqlite3BtreeIsReadonly(db->aDb[0].pBt)`.
     pub main_readonly: bool,
     /// `db->nDb` (main + temp, no attached databases).
@@ -101,12 +105,15 @@ pub struct DdlParse {
     /// Compiling for `EXPLAIN QUERY PLAN` (`pParse->explain == 2`; added at
     /// the end).
     pub eqp: bool,
+    /// Compiling for `EXPLAIN` (nothing runs; added at the end).
+    pub explain: bool,
 }
 
 impl Default for DdlParse {
     fn default() -> DdlParse {
         DdlParse {
             z_sql: None,
+            z_sql_ofs: 0,
             main_readonly: false,
             n_db: 2,
             legacy_file_fmt: false,
@@ -124,6 +131,7 @@ impl Default for DdlParse {
             column_limit: 2000,
             trigger_steps_limit: 1_000_000,
             eqp: false,
+            explain: false,
         }
     }
 }
@@ -195,6 +203,16 @@ pub(super) fn z_sql(p: &Parse) -> Result<&str> {
         .z_sql
         .as_deref()
         .ok_or_else(|| super::internal_error("DDL without its statement text"))
+}
+
+/// An error offset into [`z_sql`] as an offset into the prepared text
+/// (`usize::MAX`, no offset, stays as is).
+pub(super) fn z_sql_at(p: &Parse, ofs: usize) -> usize {
+    if ofs == usize::MAX {
+        ofs
+    } else {
+        ofs + p.ddl.z_sql_ofs
+    }
 }
 
 /// `sNameToken` … `sLastToken`: the text from the object name that follows
@@ -315,10 +333,38 @@ pub(super) fn two_part_name(p: &Parse, schema: Option<&str>) -> Result<i32> {
                 ))
             });
             match at {
-                Some((raw, ofs)) => Error::ErrorAt(format!("unknown database {raw}"), ofs),
+                Some((raw, ofs)) => {
+                    Error::ErrorAt(format!("unknown database {raw}"), z_sql_at(p, ofs))
+                }
                 None => Error::Error(format!("unknown database {z}")),
             }
         }),
+    }
+}
+
+/// `sqlite3TwoPartName`'s `unknown database %T` for the name `z` written as
+/// token `i` of the statement (`VACUUM nm`, `REINDEX nm.x`, `ANALYZE nm.x`,
+/// `PRAGMA nm.x`): the token as written, and its offset.
+pub(super) fn unknown_database(p: &mut Parse, z: &str, i: usize) -> Error {
+    let at = p.ddl.z_sql.as_deref().and_then(|sql| {
+        let toks = crate::sql::token::tokenize(sql).ok()?;
+        let t = toks.get(i)?;
+        let raw = &sql[t.start..t.end];
+        crate::vtab::vm_dbstat::sqlite3_dequote(raw)
+            .eq_ignore_ascii_case(z)
+            .then(|| (String::from(raw), t.start))
+    });
+    match at {
+        Some((raw, ofs)) => {
+            let msg = format!("unknown database {raw}");
+            p.error_msg(msg.clone());
+            Error::ErrorAt(msg, z_sql_at(p, ofs))
+        }
+        None => {
+            let msg = format!("unknown database {z}");
+            p.error_msg(msg.clone());
+            Error::Error(msg)
+        }
     }
 }
 
@@ -391,6 +437,25 @@ fn sqlite3_open_schema_table(p: &mut Parse, i_db: i32) {
 pub fn sqlite3_change_cookie(p: &mut Parse, i_db: i32) {
     let cookie = 1u32.wrapping_add(p.db_schema(i_db).schema_cookie) as i32;
     p.v.add_op3(OP_SetCookie, i_db, BTREE_SCHEMA_VERSION, cookie);
+}
+
+/// The `OP_ParseSchema` that follows the write of `z_stmt` (the `sql` of
+/// object `z_name`) re-parses it, and text that does not parse is a corrupt
+/// schema (`corruptSchema`: "malformed database schema (NAME) - near …"),
+/// failing the statement as it runs. That happens to a name the grammar
+/// reads differently once the text is cut at it: `CREATE VIEW IF NOT EXISTS
+/// IF AS …` stores `CREATE VIEW IF AS …`. Checked here, as the program is
+/// coded (no `EXPLAIN` runs it).
+pub(super) fn stored_sql_parses(p: &Parse, z_name: &str, z_stmt: &str) -> Result<()> {
+    if p.nested != 0 || p.ddl.explain || p.ddl.eqp {
+        return Ok(());
+    }
+    match crate::sql::parse_one(z_stmt) {
+        Err(Error::Parse(m) | Error::ParseAt(m, _)) => Err(Error::Corrupt(format!(
+            "malformed database schema ({z_name}) - {m}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// `sqlite3VdbeAddParseSchemaOp`.
@@ -469,6 +534,7 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
     });
     // sNameToken / sLastToken: the nested statement's own text.
     let save_sql = p.ddl.z_sql.replace(String::from(sql));
+    let save_sql_ofs = core::mem::take(&mut p.ddl.z_sql_ofs);
     // PARSE_TAIL is zeroed: a nested statement has no plan lines.
     let save_explain = core::mem::take(&mut p.explain);
     p.nested += 1;
@@ -496,6 +562,7 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
     p.nested -= 1;
     p.explain = save_explain;
     p.ddl.z_sql = save_sql;
+    p.ddl.z_sql_ofs = save_sql_ofs;
     p.schema = save_schema;
     p.vars = save_vars;
     r
@@ -691,7 +758,7 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
                 .ok_or_else(|| super::internal_error("cannot locate the REFERENCES table token"))?;
             return Err(Error::ErrorAt(
                 format!("foreign key on {col} should reference only one column of table {raw}"),
-                ofs,
+                z_sql_at(p, ofs),
             ));
         }
         Err(TableError::End(m)) => {
@@ -805,7 +872,9 @@ pub(super) fn already_exists(p: &Parse, o: &SchemaObject, kw: &str) -> Error {
         .ok()
         .and_then(|z| super::attach::create_name_token(z, kw))
     {
-        Some((raw, ofs)) => Error::ErrorAt(format!("{what} {raw} already exists"), ofs),
+        Some((raw, ofs)) => {
+            Error::ErrorAt(format!("{what} {raw} already exists"), z_sql_at(p, ofs))
+        }
         None => Error::Error(format!("{what} {} already exists", o.name)),
     }
 }
@@ -935,6 +1004,7 @@ fn sqlite3_end_table_code(
         None => String::from(z_stmt),
     };
     let z_stmt = z_stmt.as_str();
+    stored_sql_parses(p, z_name, z_stmt)?;
     let sql = format!(
         "UPDATE {}.sqlite_master SET type='{z_type}', name={}, tbl_name={}, rootpage=#{}, sql={} WHERE rowid=#{}",
         db_prefix(p, i_db),
@@ -1218,6 +1288,7 @@ fn create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> {
         if ci.unique { " UNIQUE" } else { "" },
         name_to_end(z_sql(p)?, "index")?
     );
+    stored_sql_parses(p, &ix.name, &z_stmt)?;
     let (addr, i_mem) = sqlite3_create_index_code(p, i_db, &tab, &ix.name, Some(&z_stmt))?;
     sqlite3_refill_index(p, &tab, &ix, i_mem)?;
     sqlite3_change_cookie(p, i_db);
@@ -1383,6 +1454,7 @@ pub fn sqlite3_create_view(p: &mut Parse, cv: &ast::CreateView) -> Result<()> {
     // sqlite3FixSelect: a view outside TEMP references its own database only.
     let (name, ofs) = super::attach::create_name_token(z_sql(p)?, "view")
         .unwrap_or_else(|| (cv.name.clone(), usize::MAX));
+    let ofs = z_sql_at(p, ofs);
     let names = db_names(p);
     if let Some(msg) =
         super::attach::DbFixer::new(&names, i_db, "view", &name).fix_select(&cv.select)
@@ -2199,6 +2271,7 @@ pub fn sqlite3_create_trigger(p: &mut Parse, ct: &ast::CreateTrigger) -> Result<
         i_db = 1;
     }
     let (z_name_raw, name_ofs) = name_tok.unwrap_or_else(|| (ct.name.clone(), usize::MAX));
+    let name_ofs = z_sql_at(p, name_ofs);
     // sqlite3FixSrcList: outside TEMP the table must be in the trigger's
     // database.
     if i_db != 1
@@ -2345,6 +2418,7 @@ pub fn sqlite3_create_trigger(p: &mut Parse, ct: &ast::CreateTrigger) -> Result<
     }
     p.begin_write_operation(false, i_db);
     let z_all = name_to_end(z_sql(p)?, "trigger")?;
+    stored_sql_parses(p, &ct.name, &format!("CREATE TRIGGER {z_all}"))?;
     let sql = format!(
         "INSERT INTO {}.sqlite_master VALUES('trigger',{},{},0,'CREATE TRIGGER {}')",
         db_prefix(p, i_db),
@@ -2374,10 +2448,7 @@ pub fn sqlite3_reindex(p: &mut Parse, schema: Option<&str>, name: Option<&str>) 
         None => None,
         Some(d) => match p.find_db_name(d) {
             Some(i) => Some(i),
-            None => {
-                p.error_msg(format!("unknown database {d}"));
-                return Ok(());
-            }
+            None => return Err(unknown_database(p, d, 1)),
         },
     };
     let z_db = i_re_db.map(|i| String::from(p.db_name(i)));

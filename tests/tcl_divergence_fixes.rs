@@ -700,3 +700,603 @@ fn eqp_shows_foreign_key_child_scans() {
 "#,
     );
 }
+
+/// upsert4-1.x.7: `ON CONFLICT … DO UPDATE SET (b, c) = (SELECT …)`, a
+/// row-value subquery in the upsert's SET list (`excluded.*` in it makes it
+/// correlated), interleaved with plain assignments, in a trigger too.
+#[test]
+fn upsert_set_row_value_subquery() {
+    check(
+        "upsert4-1.1.7",
+        r#"
+CREATE TABLE t1(a INTEGER PRIMARY KEY, b, c UNIQUE, d);
+INSERT INTO t1 VALUES(1, NULL, 'one', 0),(2, NULL, 'two', 0),(3,NULL,'three',0);
+INSERT INTO t1 VALUES(2, NULL, 'zero', 0) ON CONFLICT (a) DO UPDATE SET (b, c) = (SELECT 'x', 'y');
+SELECT * FROM t1;
+INSERT INTO t1 VALUES(2, NULL, 'zero', 0) ON CONFLICT (a) DO UPDATE SET d=5, (b, c) = (SELECT 'x'||excluded.c, b||'y'), a=a WHERE b>0;
+INSERT INTO t1 VALUES(2, NULL, 'zero', 0) ON CONFLICT (a) DO UPDATE SET (b) = (SELECT 'q');
+SELECT * FROM t1;
+INSERT INTO t1 VALUES(3, NULL, 'zero', 0) ON CONFLICT (a) DO UPDATE SET (b, c) = (SELECT 1,2,3);
+INSERT INTO t1 VALUES(9, NULL, 'one', 0) ON CONFLICT DO UPDATE SET (b, c) = (SELECT 'm','n') ;
+SELECT * FROM t1;
+INSERT INTO t1 VALUES(1, NULL, 'one', 0) ON CONFLICT DO UPDATE SET (b, c) = (SELECT 'm2','n2') ;
+INSERT INTO t1 VALUES(9, NULL, 'n2', 0) ON CONFLICT DO UPDATE SET (b, c) = (SELECT 'm3','n3') ;
+SELECT * FROM t1;
+CREATE TABLE log(x);
+CREATE TRIGGER tr AFTER INSERT ON log BEGIN INSERT INTO t1 VALUES(new.x, NULL, 'z', 0) ON CONFLICT(a) DO UPDATE SET (b,d) = (SELECT 'trig', count(*) FROM log); END;
+INSERT INTO log VALUES(1),(2),(50);
+SELECT * FROM t1;
+SELECT sql FROM sqlite_master WHERE name='tr';
+EXPLAIN INSERT INTO t1 VALUES(2, NULL, 'zero', 0) ON CONFLICT (a) DO UPDATE SET (b, c) = (SELECT 'x', 'y');
+CREATE TABLE u1(a INTEGER PRIMARY KEY, b UNIQUE, c UNIQUE, d);
+INSERT INTO u1 VALUES(1,1,1,1),(2,2,2,2);
+EXPLAIN INSERT INTO u1 VALUES(1,5,5,5) ON CONFLICT DO UPDATE SET (b,d) = (SELECT excluded.b+10, excluded.d+(SELECT max(a) FROM u1));
+INSERT INTO u1 VALUES(1,5,5,5) ON CONFLICT DO UPDATE SET (b,d) = (SELECT excluded.b+10, excluded.d+(SELECT max(a) FROM u1));
+INSERT INTO u1 VALUES(7,2,9,5) ON CONFLICT DO UPDATE SET (b,d) = (SELECT excluded.b+20, excluded.d+(SELECT max(a) FROM u1));
+INSERT INTO u1 VALUES(8,8,2,5) ON CONFLICT DO UPDATE SET (b,d) = (SELECT excluded.b+30, excluded.d+(SELECT max(a) FROM u1));
+SELECT * FROM u1;
+INSERT INTO u1 VALUES(1,5,5,5) ON CONFLICT(a) DO UPDATE SET b = (SELECT excluded.c*100);
+CREATE TABLE excluded(c);
+INSERT INTO excluded VALUES(42);
+INSERT INTO u1 VALUES(1,5,5,5) ON CONFLICT(a) DO UPDATE SET (b,d) = (SELECT excluded.c, 3 FROM excluded);
+INSERT INTO u1 VALUES(1,5,5,5) ON CONFLICT(a) DO UPDATE SET (b,d) = (SELECT 1);
+INSERT INTO u1 VALUES(1,5,5,5) ON CONFLICT(a) DO UPDATE SET (b,d) = (1,2,3);
+INSERT INTO u1 VALUES(1,5,5,5) ON CONFLICT(a) DO UPDATE SET (b,nosuch) = (SELECT 1,2);
+SELECT * FROM u1;
+CREATE TABLE u2(x INTEGER PRIMARY KEY, y);
+CREATE TRIGGER ru2 AFTER INSERT ON u2 BEGIN INSERT INTO u1(a,b) VALUES(new.x, new.y) ON CONFLICT(a) DO UPDATE SET (c, d) = (SELECT excluded.b, new.y*2); END;
+INSERT INTO u2 VALUES(1, 77);
+SELECT * FROM u1;
+ALTER TABLE u1 RENAME COLUMN d TO dd;
+SELECT sql FROM sqlite_master WHERE name='ru2';
+ALTER TABLE u2 RENAME COLUMN y TO yy;
+SELECT sql FROM sqlite_master WHERE name='ru2';
+"#,
+    );
+}
+
+/// nulls1-3.1.11 / 3.1.12: `NULLS FIRST` / `NULLS LAST` on the conflict
+/// target of the first upsert clause is `unsupported use of NULLS …`
+/// (sqlite3HasExplicitNulls), in sqlite3Insert and as a trigger step.
+#[test]
+fn upsert_target_explicit_nulls() {
+    check(
+        "nulls1-3.1.11",
+        r#"
+CREATE TABLE t1(a INTEGER PRIMARY KEY, b UNIQUE, c UNIQUE, d);
+INSERT INTO t1 VALUES(1, 2, 3, 4) ON CONFLICT (c NULLS FIRST) DO UPDATE SET a = a+1;
+INSERT INTO t1 VALUES(1, 2, 3, 4) ON CONFLICT (c) DO NOTHING ON CONFLICT (a NULLS FIRST) DO UPDATE SET a = a+1;
+CREATE TRIGGER tr1 AFTER INSERT ON t1 BEGIN
+      INSERT INTO t1 VALUES(1, 2, 3, 4)
+      ON CONFLICT (b DESC NULLS FIRST) DO UPDATE SET a = a+1;
+    END;
+CREATE TRIGGER tr1 AFTER INSERT ON nosuch BEGIN INSERT INTO t1 VALUES(1, 2, 3, 4) ON CONFLICT (b DESC NULLS FIRST) DO UPDATE SET a = a+1; END;
+CREATE TRIGGER tr1 AFTER INSERT ON t1 BEGIN INSERT INTO t1 VALUES(1, 2, 3, 4) ON CONFLICT (b DESC NULLS FIRST) DO UPDATE SET a = a+1 RETURNING 1; END;
+CREATE TRIGGER tr1 AFTER INSERT ON t1 BEGIN INSERT INTO main.t1 VALUES(1, 2, 3, 4) ON CONFLICT (b DESC NULLS FIRST) DO UPDATE SET a = a+1; END;
+CREATE TEMP TRIGGER tr1 AFTER INSERT ON t1 BEGIN INSERT INTO main.t1 VALUES(1, 2, 3, 4) ON CONFLICT (b DESC NULLS FIRST) DO UPDATE SET a = a+1; END;
+CREATE TRIGGER tr1 AFTER INSERT ON t1 BEGIN INSERT INTO t1 VALUES(1, 2, 3, 4) ON CONFLICT (b DESC NULLS FIRST) DO UPDATE SET a = a+1; SELECT nosuch(; END;
+INSERT INTO nosuch VALUES(1) ON CONFLICT (b NULLS FIRST) DO NOTHING;
+CREATE VIEW v AS SELECT 1 AS x;
+INSERT INTO v VALUES(1) ON CONFLICT (b NULLS FIRST) DO NOTHING;
+"#,
+    );
+}
+
+/// orderby1-13.0: `ORDER BY 123 ISNULL` is the parse-time fold of a
+/// constant (`Expr.op2` set), not the column number 0; so is the `0 AND x`
+/// fold of sqlite3ExprAnd.
+#[test]
+fn folded_constant_is_no_order_by_column_number() {
+    check(
+        "orderby1-13.0",
+        r#"
+CREATE TABLE t1(x);
+INSERT INTO t1 VALUES(4),(1),(3),(2);
+SELECT * FROM t1 ORDER BY 123 ISNULL;
+SELECT * FROM t1 ORDER BY 123 NOTNULL;
+SELECT * FROM t1 ORDER BY 1 IS NULL;
+SELECT * FROM t1 ORDER BY NOT 1;
+SELECT * FROM t1 ORDER BY -1;
+SELECT * FROM t1 ORDER BY +1;
+SELECT * FROM t1 ORDER BY (1);
+SELECT * FROM t1 GROUP BY 0 ISNULL;
+SELECT * FROM t1 ORDER BY 0 AND x;
+SELECT * FROM t1 ORDER BY x AND 0;
+SELECT * FROM t1 ORDER BY 1 AND 0;
+SELECT x IS (2 NOTNULL), x IS 1 NOTNULL FROM t1;
+SELECT * FROM t1 ORDER BY (1) ISNULL;
+SELECT * FROM t1 ORDER BY -(1 ISNULL) NOTNULL;
+SELECT 1 ISNULL ISNULL NOTNULL, typeof(1 NOTNULL), 'a' IS NULL, x'00' IS NOT NULL, (1) ISNULL, 2.5 NOTNULL;
+SELECT * FROM t1 WHERE 0 AND x;
+SELECT * FROM t1 GROUP BY 1 NOTNULL;
+CREATE VIEW v1 AS SELECT 1 ISNULL AS a, x NOTNULL FROM t1 ORDER BY 1 ISNULL;
+SELECT * FROM v1;
+EXPLAIN SELECT * FROM t1 ORDER BY 0 AND x;
+SELECT x FROM t1 ORDER BY 1 NOTNULL, x;
+"#,
+    );
+}
+
+/// view-29.0 / 29.1: `CREATE VIEW IF NOT EXISTS IF AS …` stores `CREATE
+/// VIEW IF AS …`, which OP_ParseSchema cannot re-read: "malformed database
+/// schema (IF) - near "AS": syntax error", and nothing is created. Likewise
+/// for a table, an index and a trigger named `IF`; EXPLAIN only compiles.
+#[test]
+fn stored_schema_text_that_does_not_reparse() {
+    check(
+        "view-29.0",
+        r#"
+CREATE TABLE t1(a,b,c);
+CREATE VIEW IF NOT EXISTS IF AS SELECT null;
+CREATE TABLE t2(c,d,e);
+SELECT name FROM sqlite_schema ORDER BY name;
+CREATE VIEW IF AS SELECT 1;
+CREATE TABLE IF NOT EXISTS IF(x);
+CREATE TRIGGER IF NOT EXISTS IF AFTER INSERT ON t1 BEGIN SELECT 1; END;
+CREATE INDEX IF NOT EXISTS IF ON t1(a);
+CREATE VIRTUAL TABLE IF NOT EXISTS IF USING rtree(id, x1, x2);
+EXPLAIN CREATE VIEW IF NOT EXISTS IF AS SELECT null;
+SELECT name FROM sqlite_schema ORDER BY name;
+"#,
+    );
+}
+
+/// altertab3-19.2.2: in rename mode the walks under a function call (its
+/// arguments, ORDER BY, window, FILTER) do not abort the resolution: the
+/// walk goes on and the last `sqlite3ErrorMsg` wins (`LIMIT x, f() OVER
+/// (PARTITION BY y)` reports `x`, the offset, walked after the limit).
+#[test]
+fn rename_mode_function_errors_do_not_abort() {
+    check(
+        "altertab3-19.2.2",
+        r#"
+CREATE TABLE a(a,h CONSTRAINT a UNIQUE ON CONFLICT FAIL,CONSTRAINT a);
+    DROP VIEW IF EXISTS q;
+    
+    CREATE VIEW q AS SELECT
+    CAST(CAST(CAST(CAST(CAST(CAST(CAST(CAST(CAST(CAST(CAST(RIGHT
+    AS)AS)AS)AS)AS)AS)AS)AS)AS)AS)AS)WINDOW x AS(RANGE BETWEEN UNBOUNDED
+    PRECEDING AND INDEXED(*)OVER(PARTITION BY
+    CROSS,CROSS,NATURAL,sqlite_master(*)OVER a,(WITH a AS(VALUES(LEFT)UNION
+    VALUES(LEFT)UNION VALUES(LEFT)UNION VALUES(LEFT)UNION VALUES(LEFT)UNION
+    VALUES(LEFT)UNION VALUES(LEFT))VALUES(LEFT))IN
+    STORED,LEFT,LEFT,LEFT,LEFT,LEFT,LEFT)*LEFT FOLLOWING)ORDER BY
+    LEFT,LEFT,LEFT,LEFT,LEFT,LEFT,LEFT,LEFT,LEFT,LEFT,LEFT LIMIT
+    LEFT,INDEXED(*)OVER(PARTITION BY
+    CROSS,CROSS,CROSS,LEFT,INDEXED(*)OVER(PARTITION BY
+    CROSS,CROSS,CROSS),INDEXED(*)OVER(PARTITION BY
+    LEFT,LEFT,LEFT,LEFT,LEFT,LEFT,LEFT,LEFT,LEFT,LEFT,LEFT),
+    LEFT,LEFT,INNER,CROSS,CROSS,CROSS,INNER,NATURAL ORDER BY
+    OUTER,NATURAL,NATURAL,NATURAL,NATURAL,NATURAL,NATURAL,NATURAL,INNER,
+    INNER,INNER NULLS LAST GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED
+    FOLLOWING); 
+  
+ALTER TABLE a RENAME TO g;
+DROP VIEW q;
+CREATE VIEW q AS SELECT 1 LIMIT f(x1) OVER (PARTITION BY x2), x3;
+ALTER TABLE g RENAME TO a;
+DROP VIEW q;
+CREATE VIEW q AS SELECT 1 LIMIT f(x1) OVER (PARTITION BY x2) + x3;
+ALTER TABLE a RENAME TO g;
+DROP VIEW q;
+CREATE VIEW q AS SELECT f(x1) FILTER (WHERE x5) + x3, x4;
+ALTER TABLE g RENAME TO a;
+DROP VIEW q;
+CREATE VIEW q AS SELECT f(x1 ORDER BY x7) + x3, x4;
+ALTER TABLE a RENAME TO g;
+DROP VIEW q;
+CREATE VIEW q AS SELECT f(x1) + x3, x4;
+ALTER TABLE g RENAME TO a;
+DROP VIEW q;
+CREATE VIEW q AS SELECT f(x1) + (SELECT x8), x4;
+ALTER TABLE a RENAME TO g;
+DROP VIEW q;
+CREATE VIEW q AS SELECT f(x1) OVER (PARTITION BY x2 ORDER BY x9) , x4;
+ALTER TABLE g RENAME TO a;
+DROP VIEW q;
+CREATE VIEW q AS SELECT 1 FROM a WHERE count(x1) OVER () AND x2;
+ALTER TABLE a RENAME TO g;
+CREATE TRIGGER tr AFTER INSERT ON g BEGIN SELECT f(y1) + y2 FROM g; END;
+DROP VIEW q;
+ALTER TABLE g RENAME TO a;
+ALTER TABLE a RENAME COLUMN h TO hh;
+CREATE TABLE z(p, q);
+CREATE VIEW zz AS SELECT sum(p) OVER (PARTITION BY q ORDER BY p) FROM z;
+ALTER TABLE z RENAME COLUMN p TO pp;
+SELECT sql FROM sqlite_master WHERE name='zz';
+"#,
+    );
+}
+
+/// rtreedoc-9-3.0: rtreeInit declares `+id INT` for `rtree(+id, …)`, and
+/// sqlite3_declare_vtab fails with the parser's `near "+": syntax error`.
+#[test]
+fn rtree_declaration_syntax_error() {
+    check(
+        "rtreedoc-9-3.0",
+        r#"
+CREATE VIRTUAL TABLE rrr USING rtree(+id, extra, x1, x2);
+CREATE VIRTUAL TABLE rrr USING rtree(id, +extra, x1, x2);
+CREATE VIRTUAL TABLE rrr USING rtree(id, x1, x2, +"a b", +[c]);
+CREATE VIRTUAL TABLE r2 USING rtree(id, x1, x2, +select);
+CREATE VIRTUAL TABLE r3 USING rtree("id", "x1", x2);
+CREATE VIRTUAL TABLE r4 USING rtree(id, x1, x2, x3);
+CREATE VIRTUAL TABLE r5 USING rtree_i32(+id, x1, x2);
+SELECT name FROM sqlite_master;
+"#,
+    );
+}
+
+/// windowC-2.0 / 2.1: in a UTF-16 database the text of a blob is its bytes
+/// read as UTF-16 (`sqlite3_value_text`), for group_concat / string_agg
+/// values and separators, as an aggregate and as a window function.
+#[test]
+fn group_concat_blob_text_in_utf16_database() {
+    for enc in ["UTF16le", "UTF16be"] {
+        check(
+            "windowC-2.0",
+            &format!(
+                r#"
+PRAGMA encoding={enc};
+CREATE TABLE t(x);
+SELECT CAST(x'5585d090' AS TEXT), group_concat(x'5585d090', ','), length(CAST(x'5585d090' AS TEXT));
+WITH separator(x) AS (VALUES(',a,'),(',bc,')),
+     value(y) AS (VALUES(1),(x'5585d09013455178cd11ce4a'))
+SELECT group_concat(y,x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)
+FROM separator, value;
+SELECT group_concat(y,x) FROM (SELECT ',a,' AS x), (SELECT 1 AS y UNION ALL SELECT x'5585d09013455178cd11ce4a');
+SELECT string_agg(x'5585', x'5585'), group_concat(y) FROM (SELECT x'5585' AS y UNION ALL SELECT x'0055');
+SELECT group_concat(y, x'2c00') OVER (ORDER BY rowid ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+FROM (SELECT 1 AS rowid, x'5585' AS y UNION ALL SELECT 2, x'6100' UNION ALL SELECT 3, 'z');
+"#
+            ),
+        );
+    }
+}
+
+/// in7-6.1 / 6.3.5 / 6.4.5: a vector IN whose subquery is a min()/max()
+/// query (or has a LIMIT) is not split into per-field index terms: its bare
+/// columns belong to the min/max row.
+#[test]
+fn vector_in_min_max_subquery_is_not_sliced() {
+    check(
+        "in7-6.1",
+        r#"
+CREATE TABLE t0(c1 INTEGER NOT NULL, UNIQUE(c1));
+INSERT INTO t0(c1) VALUES (5), (-1);
+CREATE TABLE t2(c2 INTEGER NOT NULL, UNIQUE(c2));
+INSERT INTO t2(c2) VALUES (5), (-1);
+SELECT c2, min(c2) FROM t2;
+SELECT c1 FROM t0 WHERE (((c1),(c1)) IN (SELECT c2, min(c2) FROM t2));
+EXPLAIN QUERY PLAN SELECT c1 FROM t0 WHERE (((c1),(c1)) IN (SELECT c2, min(c2) FROM t2));
+CREATE TABLE t1(a, b);
+INSERT INTO t1 VALUES(2, 'two'),(1, 'one'),(4, 'four'),(3, 'three');
+CREATE TABLE t3(x);
+INSERT INTO t3 VALUES(1), (2), (3);
+CREATE INDEX i1 ON t1(a);
+EXPLAIN QUERY PLAN SELECT * FROM t1 WHERE (a, b) IN (SELECT count(*), 'three' FROM t3);
+EXPLAIN QUERY PLAN SELECT * FROM t1 WHERE (a, b) IN (SELECT min(x), 'one' FROM t3);
+SELECT * FROM t1 WHERE (a, b) IN (SELECT min(x), 'one' FROM t3);
+EXPLAIN QUERY PLAN SELECT * FROM t1 WHERE (a, b) IN (SELECT x, 'one' FROM t3 LIMIT 2);
+SELECT * FROM t1 WHERE (a, b) IN (SELECT x, 'one' FROM t3 LIMIT 2);
+DROP INDEX i1;
+CREATE INDEX i1 ON t1(b);
+EXPLAIN QUERY PLAN SELECT * FROM t1 WHERE (a, b) IN (SELECT min(x), 'one' FROM t3);
+SELECT * FROM t1 WHERE (a, b) IN (SELECT max(x), 'three' FROM t3);
+"#,
+    );
+}
+
+/// `RETURNING t.*` is rejected by isAsteriskTerm when the RETURNING trigger
+/// is coded: after the statement's own table and WHERE errors, replacing
+/// the errors of the RETURNING list's sqlite3SelectPrep.
+#[test]
+fn returning_table_wildcard_error_order() {
+    check(
+        "returning-table-star",
+        r#"
+CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c);
+CREATE TABLE t2(a, b UNIQUE, d);
+CREATE VIEW v1 AS SELECT a, b FROM t1;
+INSERT INTO t1 VALUES(1,'one',10);
+DELETE FROM y . t1 AS x INDEXED BY v1 RETURNING nosuch . *;
+DELETE FROM t1 RETURNING nosuch . *;
+DELETE FROM t1 RETURNING t1 . *;
+DELETE FROM t1 RETURNING nosuch, t1.*;
+DELETE FROM t1 WHERE nosuch RETURNING t1.*;
+UPDATE t1 SET b=1 RETURNING t1.*;
+UPDATE t1 SET nosuch=1 RETURNING t1.*;
+INSERT INTO t1 VALUES(2,'a',3) RETURNING t1.*;
+INSERT INTO t1(nosuch) VALUES(2) RETURNING t1.*;
+INSERT INTO t1 VALUES(2,'a',3) RETURNING max(a), t1.*;
+DELETE FROM c . cast AS like RETURNING c . *;
+REPLACE INTO generated DEFAULT VALUES RETURNING b . * , rowid;
+UPDATE nosuch . c SET t1 = rowid ( * ) FROM t1 . y WHERE ~ EXISTS ( VALUES ( CURRENT_DATE ) ) RETURNING rowid . *;
+WITH t1 AS MATERIALIZED ( SELECT DISTINCT * ) INSERT OR FAIL INTO match AS raise ( like ) DEFAULT VALUES RETURNING y . *;
+CREATE VIRTUAL TABLE vt USING rtree(id, x1, x2);
+DELETE FROM vt RETURNING vt.*;
+SELECT * FROM t1;
+"#,
+    );
+}
+
+/// The CLI's SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION: under EXPLAIN an unknown
+/// function is no error (coded as `unknown()`), in the schema statements
+/// too (`pParse->explain`); the FILTER / OVER misuse checks still apply.
+#[test]
+fn explain_ddl_unknown_function() {
+    check(
+        "explain-unknown-function",
+        r#"
+CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c);
+EXPLAIN DETACH DATABASE b ( );
+EXPLAIN DETACH DATABASE c ( * );
+EXPLAIN VACUUM INTO c ( );
+EXPLAIN ATTACH rows ( * ) FILTER ( WHERE 1 ) AS x;
+EXPLAIN VACUUM INTO z ( ) OVER ( ORDER BY CURRENT_DATE NULLS FIRST );
+EXPLAIN CREATE INDEX b ON t1 ( ~ b ( ALL ) ASC );
+DETACH DATABASE b ( );
+VACUUM INTO c ( );
+ATTACH rows ( * ) FILTER ( WHERE 1 ) AS x;
+CREATE INDEX b ON t1 ( ~ b ( ALL ) ASC );
+EXPLAIN CREATE TABLE t2(a DEFAULT (nosuch(1)), b AS (nosuch2(a)), CHECK (nosuch3(b)));
+EXPLAIN CREATE VIEW v AS SELECT nosuch(1);
+EXPLAIN CREATE TRIGGER r AFTER INSERT ON t1 BEGIN SELECT nosuch(1); END;
+EXPLAIN ALTER TABLE t1 ADD COLUMN d DEFAULT (nosuch(1));
+EXPLAIN SELECT nosuch(1);
+SELECT nosuch(1);
+EXPLAIN SELECT nosuch(1) FILTER (WHERE 1);
+EXPLAIN SELECT count(*) FROM (SELECT 1) WHERE nosuch(2);
+EXPLAIN QUERY PLAN SELECT nosuch(1);
+CREATE TABLE t(a);
+EXPLAIN CREATE INDEX i ON t(nosuch(a));
+EXPLAIN SELECT abs(1,2);
+"#,
+    );
+}
+
+/// resolveExprStep's TK_IS / TK_ISNOT: a bare name on the right is resolved
+/// before the left operand (its error comes first).
+#[test]
+fn is_operator_resolves_right_name_first() {
+    check(
+        "is-right-first",
+        r#"
+CREATE TABLE t3(x, y, z);
+SELECT "a" IS DISTINCT FROM d ISNULL FROM t3;
+SELECT "a" IS DISTINCT FROM d FROM t3;
+SELECT "a" IS d FROM t3;
+SELECT "a" + d FROM t3;
+SELECT d IS "a" FROM t3;SELECT "a" = d ISNULL FROM t3;SELECT "a" IS NOT d FROM t3;
+SELECT x IS y COLLATE nocase, x IS NOT nosuch1, nosuch2 IS nosuch3 FROM t3;
+SELECT nosuch2 IS (nosuch3) FROM t3;
+SELECT nosuch2 IS t3.nosuch3 FROM t3;
+SELECT nosuch2 IS NOT true FROM t3;
+SELECT x IS y, x IS NOT z, y IS NOT DISTINCT FROM 1 FROM t3;
+EXPLAIN SELECT x IS y COLLATE nocase FROM t3 WHERE x IS z;
+"#,
+    );
+}
+
+/// `table %S has no column named …` / `… has N columns but M values were
+/// supplied`: `%S` of the INSERT target names its alias, else `db.name`
+/// when written qualified.
+#[test]
+fn insert_target_named_as_written() {
+    check(
+        "insert-target-%S",
+        r#"
+CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c);
+CREATE TABLE t2(a, b UNIQUE, d);
+INSERT INTO t2 AS a ( z ) DEFAULT VALUES;
+REPLACE INTO main.t1 ( z , match ) DEFAULT VALUES;
+INSERT INTO main.t1 AS q VALUES(1);
+INSERT INTO main.t1 VALUES(1);
+INSERT INTO t1 AS q VALUES(1);
+INSERT INTO t1 AS q(a,b) VALUES(1);
+INSERT INTO t1 AS q(nosuch) VALUES(1) ON CONFLICT DO NOTHING;
+CREATE TABLE log(x);
+CREATE TRIGGER tr AFTER INSERT ON log BEGIN INSERT INTO t1 AS q(nosuch) VALUES(1); END;
+INSERT INTO log VALUES(1);
+CREATE TEMP TRIGGER tr2 AFTER INSERT ON log BEGIN INSERT INTO main.t1(nosuch) VALUES(1); END;
+INSERT INTO log VALUES(1);
+"#,
+    );
+}
+
+/// sqlite3TwoPartName's `unknown database %T` of VACUUM / REINDEX /
+/// ANALYZE names the database as written (quotes kept), at its token.
+#[test]
+fn unknown_database_as_written() {
+    check(
+        "unknown-database-%T",
+        r#"
+VACUUM 's';
+VACUUM `c`;
+VACUUM [c];
+VACUUM "c";
+REINDEX 's'.v1;
+REINDEX "s".v1;
+ANALYZE 's'.v1;
+ANALYZE "s".x;
+DROP TABLE 's'.x;
+VACUUM nosuch;
+ANALYZE nosuch.x;
+EXPLAIN VACUUM 's';
+EXPLAIN REINDEX 's' . v1;
+EXPLAIN ANALYZE `x`.y;
+VACUUM main;
+ANALYZE main.nosuch;
+REINDEX main.nosuch;
+"#,
+    );
+}
+
+/// Errors past an `ALTER TABLE … ADD COLUMN`'s type (sqlite3AlterBeginAddColumn
+/// runs from the reduction that follows it) and the errors of a CREATE TABLE
+/// column list's reductions (`syntax error after column name …`) come after
+/// the table / database checks.
+#[test]
+fn deferred_add_column_errors() {
+    check(
+        "alter-add-deferred",
+        r#"
+CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c);
+CREATE VIEW v1 AS SELECT * FROM t1;
+EXPLAIN ALTER TABLE b ADD COLUMN c generated q 'it''s' ( - 0.0 , + .5 ) REFERENCES rowid ( c ASC , rowid ASC ) DEFAULT ( 1 );
+EXPLAIN ALTER TABLE y . glob ADD COLUMN rowid REFERENCES rows ( a DESC , action DESC , rowid COLLATE '' DESC ) ON UPDATE NO ACTION UNIQUE;
+EXPLAIN ALTER TABLE c ADD key CONSTRAINT d DEFAULT - TRUE;
+ALTER TABLE nosuch ADD COLUMN x DEFAULT - TRUE;
+ALTER TABLE v1 ADD COLUMN x DEFAULT - TRUE;
+ALTER TABLE t1 ADD COLUMN x DEFAULT - TRUE;
+ALTER TABLE t1 ADD COLUMN b DEFAULT - TRUE;
+ALTER TABLE t1 ADD COLUMN d REFERENCES t1(a DESC);
+ALTER TABLE nosuch ADD COLUMN d REFERENCES t1(a DESC);
+ALTER TABLE nosuch ADD COLUMN d INT(;
+ALTER TABLE nosuch ADD COLUMN d INT garbage(;
+ALTER TABLE nosuch ADD COLUMN d INT) x;
+ALTER TABLE nosuch ADD COLUMN select;
+ALTER TABLE nosuch ADD COLUMN d INT x;
+ALTER TABLE nosuch ADD COLUMN d INT DEFAULT 1 x;
+ALTER TABLE sqlite_master ADD COLUMN d INT DEFAULT 1 x;
+ALTER TABLE t1 ADD COLUMN d INT DEFAULT 1 x;
+ALTER TABLE t1 ADD COLUMN d
+EXPLAIN CREATE TABLE IF NOT EXISTS z . replace ( x , FOREIGN KEY ( temp , t1 , nosuch COLLATE 'x' DESC ) REFERENCES returning ( nothing , x DESC ) ON INSERT RESTRICT ON DELETE CASCADE ) WITHOUT d;
+CREATE TABLE z.r(x, FOREIGN KEY(x DESC) REFERENCES t1(a)) WITHOUT d;
+CREATE TABLE t1(x, FOREIGN KEY(x DESC) REFERENCES t1(a)) WITHOUT d;
+CREATE TABLE IF NOT EXISTS t1(x, FOREIGN KEY(x DESC) REFERENCES t1(a)) WITHOUT d;
+CREATE TABLE t9(x, FOREIGN KEY(x DESC) REFERENCES t1(a)) WITHOUT d;
+CREATE TABLE t9(x, FOREIGN KEY(x DESC) REFERENCES t1(a));
+CREATE TABLE t9(x, FOREIGN KEY(x) REFERENCES t1(a DESC));
+"#,
+    );
+}
+
+/// A table-valued function that names no table is "no such table" only
+/// when selectExpander looks it up (never in a CTE nothing reads), and a
+/// trigger's `ON 's'.z` names database `s` (the fix check comes first).
+#[test]
+fn deferred_table_function_lookup() {
+    check(
+        "tvf-deferred",
+        r#"
+CREATE TABLE t1(a);
+WITH c AS (SELECT * FROM y()) SELECT 1;
+WITH c AS (SELECT * FROM nosuch) SELECT 1;
+WITH c AS (SELECT * FROM y()) SELECT RAISE(IGNORE);
+SELECT 1 FROM t1 WHERE a IN (SELECT * FROM y());
+SELECT RAISE(IGNORE) FROM y();
+SELECT RAISE(IGNORE) FROM nosuch;
+SELECT * FROM current_date();
+SELECT 1 UNION SELECT * FROM current_date() WHERE RAISE(IGNORE);
+WITH RECURSIVE t3 AS ( SELECT 1 UNION SELECT * FROM current_date ( ) WHERE RAISE ( IGNORE ) ) VALUES ( - RAISE ( IGNORE ) );
+SELECT * FROM y(1, nosuchcol);
+SELECT * FROM t1, y(t1.a);
+SELECT * FROM t1 LEFT JOIN y(t1.a) ON 1;
+SELECT * FROM main.y(1);
+CREATE TRIGGER r INSTEAD OF UPDATE ON 's'.z BEGIN SELECT 1; END;
+CREATE TRIGGER r INSTEAD OF UPDATE ON s.z BEGIN SELECT 1; END;
+CREATE TRIGGER r INSTEAD OF UPDATE ON "s".z BEGIN SELECT 1; END;
+CREATE TRIGGER r INSTEAD OF UPDATE ON [s].z BEGIN SELECT 1; END;
+CREATE TRIGGER r AFTER UPDATE ON 'main'.z BEGIN SELECT 1; END;
+CREATE TRIGGER IF NOT EXISTS nosuch INSTEAD OF UPDATE ON 's' . z FOR EACH ROW WHEN 1 BEGIN SELECT 1; END;
+"#,
+    );
+}
+
+/// sqlite3ProcessJoin's "a NATURAL join may not have an ON or USING
+/// clause" comes from selectExpander, after the FROM terms are looked up
+/// (and never for a CTE nothing reads).
+#[test]
+fn natural_join_on_checked_after_lookup() {
+    check(
+        "natural-on-order",
+        r#"
+CREATE TABLE t1(a);
+WITH c AS (SELECT 1 FROM t1 NATURAL JOIN t1 AS x ON 1) SELECT 1;
+SELECT 1 FROM nosuch NATURAL JOIN t1 ON 1;
+SELECT 1 FROM t1 NATURAL JOIN t1 AS y USING (a);
+SELECT 1 FROM z() NATURAL JOIN d ON 1;
+SELECT nosuchcol FROM t1 NATURAL JOIN t1 AS y ON 1;
+SELECT 1 FROM t1 NATURAL JOIN t1 AS y ON nosuchcol;
+"#,
+    );
+}
+
+/// sqlite3MultiValues: after a row that falls back to UNION ALL, the next
+/// row may start a co-routine (on a previous row without affinity), whose
+/// width check is raised as that row is reduced.
+#[test]
+fn multi_values_coroutine_restarts() {
+    check(
+        "multivalues-restart",
+        r#"
+CREATE TABLE t1(a, b);
+EXPLAIN VALUES ( RAISE ( IGNORE ) ) , ( :a ) , ( ?3 , ?1 ) , ( - CURRENT_TIMESTAMP ) , ( cast ( ORDER BY CURRENT_TIME ) );
+VALUES (CAST(1 AS INT)), (2), (3, 4);
+VALUES (CAST(1 AS INT)), (2), (3, 4), (5;
+VALUES (a), (2), (3, 4);
+VALUES (1), (2), (3, 4);
+VALUES (1), (b), (3, 4), (6);
+VALUES (1), (abs(2)), (3, 4);
+VALUES (1, 2), (3), (4, 5);
+INSERT INTO t1 VALUES (1, 2), (3), (4, 5);
+INSERT INTO t1 VALUES (CAST(1 AS INT), 2), (3, 4), (4, 5, 6);
+SELECT * FROM (VALUES (1), (2, 3));
+WITH x AS (SELECT 1) VALUES (1), (2, 3);
+VALUES (1, 2), (3, 4), (nosuch, 1), (5), (6);
+"#,
+    );
+}
+
+/// selectExpander's "no tables specified" leaves the walk going on, into
+/// the compound's arms to the left: a later "no such table" replaces it.
+#[test]
+fn star_without_tables_error_is_replaced() {
+    check(
+        "star-no-tables",
+        r#"
+CREATE TABLE t1(a);
+SELECT ALL ?3 , ( CURRENT_TIMESTAMP ) FROM rowid EXCEPT SELECT CURRENT_DATE , * , RAISE ( IGNORE ) AS rowid;
+SELECT 1 FROM nosuch UNION SELECT *;
+SELECT * UNION SELECT 1 FROM nosuch;
+SELECT x.* FROM t1 UNION SELECT 1 FROM nosuch;
+SELECT * UNION SELECT a FROM t1;
+SELECT *, (SELECT 1 FROM nosuch);
+SELECT *, (SELECT nosuchcol FROM t1);
+SELECT *, nosuchcol;
+SELECT 1 FROM t1 UNION SELECT * , (SELECT * FROM nosuch2);
+SELECT v1.* EXCEPT SELECT *;
+SELECT * EXCEPT SELECT v1.*;
+SELECT v1.* EXCEPT SELECT v2.*;
+SELECT 1 FROM n1 EXCEPT SELECT 1 FROM n2;
+SELECT v1.* UNION SELECT 1 FROM n2;
+SELECT 1 FROM n1 UNION SELECT v2.*;
+SELECT v1.*, v2.*;
+SELECT 1 FROM n1 UNION SELECT 1 UNION SELECT v2.*;
+SELECT 1 FROM n1 UNION SELECT *;
+SELECT 1 FROM n1 UNION ALL SELECT v2.*;
+SELECT 1 FROM n1 EXCEPT SELECT v2.*;
+SELECT v1.* UNION ALL SELECT *;
+SELECT 1 FROM n1 UNION SELECT 2 UNION SELECT *;
+SELECT 1 FROM n1 UNION ALL SELECT 2 FROM n3 UNION ALL SELECT *;
+SELECT x FROM n1 UNION SELECT v2.*;
+SELECT 1 FROM n1 UNION SELECT v2.* FROM n5;
+SELECT 1 EXISTS (SELECT v1.* EXCEPT SELECT *);
+SELECT EXISTS (SELECT v1.* EXCEPT SELECT *);
+SELECT c.*, 1 LIMIT 5 LIKE c ESCAPE (SELECT *);
+SELECT c.* LIMIT (SELECT 1 FROM nosuch);
+SELECT *, (SELECT 1 FROM nosuch);
+SELECT * FROM (SELECT v.*) ;
+SELECT (SELECT *), (SELECT 1 FROM nn);
+SELECT (SELECT v.*), (SELECT *);
+SELECT * FROM (SELECT *), nosuch;
+SELECT * FROM (SELECT *) AS a, (SELECT * FROM n9);
+SELECT 1 FROM t1 WHERE (SELECT *) AND (SELECT 1 FROM n8);
+CREATE TABLE t1(a);
+SELECT 1 FROM t1 WHERE (SELECT *) AND (SELECT 1 FROM n8);
+SELECT 1 FROM t1 WHERE (SELECT *) AND nosuchcol;
+SELECT * FROM t1 WHERE a IN (SELECT *);
+"#,
+    );
+}

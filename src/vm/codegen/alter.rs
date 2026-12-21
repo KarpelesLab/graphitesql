@@ -411,8 +411,12 @@ fn action_token(p: &Parse, kw: &str) -> Option<(String, usize)> {
     if word(i, "column") && !word(i + 1, "to") && toks.get(i + 1).is_some() {
         i += 1;
     }
-    toks.get(i)
-        .map(|t| (String::from(&z[t.start..t.end]), t.start))
+    toks.get(i).map(|t| {
+        (
+            String::from(&z[t.start..t.end]),
+            super::ddl::z_sql_at(p, t.start),
+        )
+    })
 }
 
 /// `%w`: double the `"` of an identifier.
@@ -1002,6 +1006,21 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
     let Ok(Statement::CreateTable(ct)) = crate::sql::parse_one(sql) else {
         return Err(unsupported());
     };
+    // The parse error past the column's type, once sqlite3AlterBeginAddColumn
+    // and sqlite3AddColumn's duplicate check passed.
+    if let Some((m, o)) = &a.deferred_error {
+        if ct
+            .columns
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&col.name))
+        {
+            return fail(p, format!("duplicate column name: {}", col.name));
+        }
+        return Err(match o {
+            Some(o) => Error::ParseAt(m.clone(), *o),
+            None => Error::Parse(m.clone()),
+        });
+    }
     if ct.as_select.is_some() {
         return Err(unsupported());
     }
@@ -1045,7 +1064,7 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
                 super::ddl::references_token(super::ddl::z_sql(p)?, n).ok_or_else(unsupported)?;
             return Err(Error::ErrorAt(
                 format!("foreign key on {c} should reference only one column of table {raw}"),
-                ofs,
+                super::ddl::z_sql_at(p, ofs),
             ));
         }
         Err(crate::vm::schema::TableError::Unmodelled) => return Err(unsupported()),

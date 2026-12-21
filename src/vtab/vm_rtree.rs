@@ -165,6 +165,11 @@ pub(crate) fn rtree_connect(a: &VtabArgs<'_>) -> Result<VtabConnect> {
     if ii < args.len() {
         return Err(err("Auxiliary rtree columns must be last"));
     }
+    // sqlite3_declare_vtab: a declaration that does not parse (`rtree(+id,
+    // …)` declares `+id INT`) fails with the parser's message.
+    if let Err(Error::Parse(m) | Error::ParseAt(m, _)) = crate::sql::parse_one(&decl) {
+        return Err(Error::Error(m));
+    }
     let n_dim = n_dim2 / 2;
     if n_dim < 1 {
         return Err(err("Too few columns for an rtree table"));

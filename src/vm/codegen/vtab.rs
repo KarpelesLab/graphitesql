@@ -957,6 +957,7 @@ pub fn sqlite3_create_virtual_table(p: &mut Parse, cvt: &ast::CreateVirtualTable
         "CREATE VIRTUAL TABLE {}",
         ddl::name_to_end(ddl::z_sql(p)?, "table")?
     );
+    ddl::stored_sql_parses(p, &cvt.name, &z_stmt)?;
     let sql = format!(
         "UPDATE {}.sqlite_master SET type='table', name={}, tbl_name={}, rootpage=0, sql={} WHERE rowid=#{}",
         ddl::db_prefix(p, i_db),

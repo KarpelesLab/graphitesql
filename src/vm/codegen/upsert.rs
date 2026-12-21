@@ -53,6 +53,9 @@ pub struct Upsert {
     pub i_data_cur: i32,
     /// `iIdxCur`.
     pub i_idx_cur: i32,
+    /// The first target term's explicit `NULLS FIRST` (`true`) / `NULLS
+    /// LAST` (`false`), for `sqlite3HasExplicitNulls`.
+    pub target_nulls_first: Option<bool>,
 }
 
 /// The parse.y actions for the `ON CONFLICT` clauses (`sqlite3UpsertNew`).
@@ -91,6 +94,7 @@ pub fn upserts_from_ast(p: &mut Parse, list: &[ast::Upsert]) -> Result<Vec<Upser
         let mut up = Upsert {
             p_upsert_target,
             p_upsert_target_where,
+            target_nulls_first: u.target_nulls_first,
             ..Upsert::default()
         };
         if let ast::UpsertAction::Update {
@@ -99,9 +103,24 @@ pub fn upserts_from_ast(p: &mut Parse, list: &[ast::Upsert]) -> Result<Vec<Upser
         } = &u.action
         {
             up.is_do_update = true;
-            for (name, e) in assignments {
+            // The setlist in source order, the row assignments at their
+            // place (sqlite3ExprListAppendVector).
+            let mut ri = 0;
+            let row = |p: &mut Parse, set: &mut Vec<(String, Expr)>, ri: usize| {
+                let (cols, sel) = &u.row_assignments[ri];
+                super::update::expr_list_append_vector(p, set, cols, sel)
+            };
+            for (i, (name, e)) in assignments.iter().enumerate() {
+                while ri < u.row_assignments.len() && u.row_assignment_at.get(ri) == Some(&i) {
+                    row(p, &mut up.p_upsert_set, ri)?;
+                    ri += 1;
+                }
                 up.p_upsert_set
                     .push((name.clone(), expr_from_ast(e, &mut p.vars)?));
+            }
+            while ri < u.row_assignments.len() {
+                row(p, &mut up.p_upsert_set, ri)?;
+                ri += 1;
             }
             up.p_upsert_where = match where_clause {
                 Some(w) => Some(expr_from_ast(w, &mut p.vars)?),
@@ -303,6 +322,11 @@ pub fn sqlite3_upsert_of_index(all: &[Upsert], idx: Option<usize>) -> Option<usi
 /// `op2 == TK_COLUMN`, keeping the column's affinity and collation)
 /// reading `regData + storage(X)`.
 pub fn upsert_rewrite_excluded(e: &mut Expr, tab: &Rc<Table>, reg_data: i32) {
+    rewrite_excluded(e, tab, reg_data);
+}
+
+/// [`upsert_rewrite_excluded`]; whether a reference was rewritten.
+fn rewrite_excluded(e: &mut Expr, tab: &Rc<Table>, reg_data: i32) -> bool {
     if e.op == TK_ID
         && e.p_left
             .as_ref()
@@ -318,7 +342,7 @@ pub fn upsert_rewrite_excluded(e: &mut Expr, tab: &Rc<Table>, reg_data: i32) {
             Some(j) => j as i16,
             None if is_rowid_name(&z) && tab.tab_flags & TF_NO_VISIBLE_ROWID == 0 => -1,
             // "no such column: excluded.X" from the resolver.
-            None => return,
+            None => return false,
         };
         e.op = TK_REGISTER;
         e.op2 = TK_COLUMN;
@@ -326,19 +350,58 @@ pub fn upsert_rewrite_excluded(e: &mut Expr, tab: &Rc<Table>, reg_data: i32) {
         e.y_tab = Some(tab.clone());
         e.i_table = reg_data + tab.column_to_storage(i_col) as i32;
         e.p_left = None;
-        return;
+        return true;
     }
+    let mut hit = false;
     if let Some(l) = e.p_left.as_deref_mut() {
-        upsert_rewrite_excluded(l, tab, reg_data);
+        hit |= rewrite_excluded(l, tab, reg_data);
     }
     if let Some(r) = e.p_right.as_deref_mut() {
-        upsert_rewrite_excluded(r, tab, reg_data);
+        hit |= rewrite_excluded(r, tab, reg_data);
     }
     if let Some(list) = e.x_list.as_mut() {
         for it in &mut list.a {
-            upsert_rewrite_excluded(&mut it.p_expr, tab, reg_data);
+            hit |= rewrite_excluded(&mut it.p_expr, tab, reg_data);
         }
     }
+    // A subquery: lookupName reaches the upsert's name context through
+    // the outer ones (unless a FROM term of its own is named `excluded`),
+    // which makes it correlated (`pNC->nRef` of every context in between).
+    if let Some(sel) = e.x_select.as_deref_mut()
+        && rewrite_excluded_select(sel, tab, reg_data)
+    {
+        sel.sel_flags |= SF_Correlated;
+        e.flags |= EP_VarSelect;
+        hit = true;
+    }
+    hit
+}
+
+/// [`rewrite_excluded`] in the expressions of a subquery.
+fn rewrite_excluded_select(sel: &mut Select, tab: &Rc<Table>, reg_data: i32) -> bool {
+    let mut shadowed = false;
+    let mut x = Some(&*sel);
+    while let Some(s) = x {
+        shadowed |= s.p_src.a.iter().any(|it| {
+            it.z_alias
+                .as_deref()
+                .unwrap_or(&it.z_name)
+                .eq_ignore_ascii_case("excluded")
+        });
+        x = s.p_prior.as_deref();
+    }
+    if shadowed {
+        return false;
+    }
+    let mut hit = false;
+    super::returning::select_exprs_mut(sel, &mut |e| hit |= rewrite_excluded(e, tab, reg_data));
+    super::returning::select_from_subqueries_mut(sel, &mut |s| {
+        if rewrite_excluded_select(s, tab, reg_data) {
+            s.sel_flags |= SF_Correlated;
+            hit = true;
+        }
+    });
+    hit
 }
 
 /// `sqlite3UpsertDoUpdate`: code the `DO UPDATE` of the clause that
@@ -395,6 +458,17 @@ pub fn sqlite3_upsert_do_update(
         }
     }
     let u = all[c].clone();
+    // sqlite3ExprListDup of the SET list: the copy of a row assignment's
+    // subquery is not coded yet (`pLeft->iTable` is 0).
+    for (_, e) in &u.p_upsert_set {
+        if e.op == TK_SELECT_COLUMN
+            && let Some(v) = (e.i_row_vector as usize)
+                .checked_sub(1)
+                .and_then(|k| p.upd.row_vectors.get_mut(k))
+        {
+            v.1 = 0;
+        }
+    }
     super::update::sqlite3_update_impl(
         p,
         src,

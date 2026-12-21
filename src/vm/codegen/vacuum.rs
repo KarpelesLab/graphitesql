@@ -8,7 +8,6 @@ use super::Parse;
 use crate::error::{Error, Result};
 use crate::sql::ast;
 use crate::vm::opcodes::*;
-use alloc::format;
 use alloc::vec::Vec;
 
 /// `sqlite3FindDb` for the databases the VM knows (`main`, `temp`).
@@ -29,10 +28,7 @@ pub fn sqlite3_vacuum(p: &mut Parse, nm: Option<&str>, into: Option<&ast::Expr>)
         // sqlite3TwoPartName(pNm, pNm) → sqlite3FindDb.
         i_db = match sqlite3_find_db(nm).or_else(|| p.find_db_name(nm)) {
             Some(i) => i,
-            None => {
-                p.error_msg(format!("unknown database {nm}"));
-                return Ok(());
-            }
+            None => return Err(super::ddl::unknown_database(p, nm, 1)),
         };
     }
     if i_db != 1 || into.is_some() {

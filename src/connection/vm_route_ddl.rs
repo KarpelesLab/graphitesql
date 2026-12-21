@@ -30,10 +30,11 @@ use alloc::vec::Vec;
 
 /// The text of the (first) statement in `sql`, from its first token to the
 /// end of its last token, without the terminating `;`. With `explain`, a
-/// leading `EXPLAIN` keyword is skipped.
-fn statement_text(sql: &str, explain: bool) -> String {
+/// leading `EXPLAIN` keyword is skipped. With it, the offset of the text in
+/// `sql` (error offsets are relative to the whole of `sql`).
+fn statement_text(sql: &str, explain: bool) -> (String, usize) {
     let Ok(toks) = crate::sql::token::tokenize(sql) else {
-        return String::from(sql.trim());
+        return (String::from(sql.trim()), 0);
     };
     let mut toks = toks.iter().peekable();
     while toks.next_if(|t| t.token == Token::Semicolon).is_some() {}
@@ -52,7 +53,7 @@ fn statement_text(sql: &str, explain: bool) -> String {
         }
     }
     let Some(first) = toks.next() else {
-        return String::new();
+        return (String::new(), 0);
     };
     let word =
         |t: &crate::sql::token::Spanned, w: &str| sql[t.start..t.end].eq_ignore_ascii_case(w);
@@ -82,7 +83,7 @@ fn statement_text(sql: &str, explain: bool) -> String {
             break;
         }
     }
-    String::from(sql[first.start..end].trim_end())
+    (String::from(sql[first.start..end].trim_end()), first.start)
 }
 
 /// Statement kinds this module routes (everything but queries and DML).
@@ -312,10 +313,12 @@ impl Connection {
         } else {
             0
         };
+        let (z_sql, z_sql_ofs) = statement_text(sql, explain);
         let ctx = DdlParse {
             pragma_rows,
             analysis_limit,
-            z_sql: Some(statement_text(sql, explain)),
+            z_sql: Some(z_sql),
+            z_sql_ofs,
             main_readonly: !matches!(self.backend, Backend::Write(_)),
             objects: self.schema.objects().to_vec(),
             auto_vacuum: self.backend.source().header().largest_root_page != 0,
@@ -332,6 +335,7 @@ impl Connection {
             column_limit: self.limit_value(crate::limits::COLUMN),
             trigger_steps_limit: self.limit_value(crate::limits::TRIGGER_STEPS),
             eqp,
+            explain,
             ..DdlParse::default()
         };
         let ctx = vm::codegen::PrepareCtx {
@@ -343,7 +347,8 @@ impl Connection {
             a_db,
             auth: self.vm_auth_replay(),
             app_funcs: self.functions.keys().cloned().collect(),
-            explain: 0,
+            // `pParse->explain` (EXPLAIN QUERY PLAN: set by the compiler).
+            explain: u8::from(explain),
             conn_ext: Some(Rc::clone(&self.misc.ext)),
             like_case: self.vm_like_case(),
             app_modules: self.vm_app_modules(),
@@ -646,7 +651,20 @@ impl Connection {
         {
             self.ensure_temp()?;
         }
-        let prog = self.vm_compile_ddl(stmt, sql, false)?;
+        let prog = match self.vm_compile_ddl(stmt, sql, false) {
+            // The stored text would not re-parse (OP_ParseSchema's
+            // corruptSchema, raised by the compiler): the VDBE then resets
+            // every schema (sqlite3ResetAllSchemasOfConnection).
+            Err(e @ Error::Corrupt(_)) => {
+                self.vm_bump_generation("main", false);
+                self.vm_bump_generation("temp", false);
+                for d in &self.attached {
+                    self.vm_bump_generation(&d.name, false);
+                }
+                return Err(e);
+            }
+            r => r?,
+        };
         if let Statement::Vacuum { .. }
         | Statement::Attach { .. }
         | Statement::Detach(_)

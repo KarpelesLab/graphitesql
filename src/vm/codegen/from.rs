@@ -60,7 +60,19 @@ fn from_term(p: &mut Parse, t: &ast::TableRef) -> Result<SrcItem> {
         }
         return Err(
             match super::build::sqlite3_locate_db(p, t.schema.as_deref(), &t.name)? {
-                super::build::Located::Missing(msg) => Error::Error(msg),
+                // "no such table" once selectExpander looks it up (never,
+                // in a CTE nothing reads).
+                super::build::Located::Missing(_) => {
+                    return Ok(SrcItem {
+                        z_name: t.name.clone(),
+                        z_alias: t.alias.clone(),
+                        z_database: t.schema.clone(),
+                        i_cursor: -1,
+                        // The arguments are converted by src_item_func_args.
+                        func_args: Some(ExprList::default()),
+                        ..SrcItem::default()
+                    });
+                }
                 // A virtual table is never located as a table (its FROM term
                 // is built by `vtab::src_item_vtab`).
                 super::build::Located::Table(tab) if tab.is_virtual() => {
@@ -136,16 +148,9 @@ pub fn sqlite3_src_list_from_ast(p: &mut Parse, f: &ast::FromClause) -> Result<S
         src.a.push(item);
     }
     src.a[0].jointype = 0;
-    // The NATURAL part of sqlite3ProcessJoin needs the tables: it runs in
-    // selectExpander ([`sqlite3_natural_using`]). Its ON / USING check is
-    // a parse-time error.
-    for (i, j) in f.joins.iter().enumerate() {
-        if src.a[i + 1].jointype & JT_NATURAL != 0 && (!j.using.is_empty() || j.on.is_some()) {
-            let msg = "a NATURAL join may not have an ON or USING clause".to_string();
-            p.error_msg(msg.clone());
-            return Err(Error::Error(msg));
-        }
-    }
+    // The NATURAL part of sqlite3ProcessJoin (and its ON / USING check)
+    // needs the tables: it runs in selectExpander
+    // ([`sqlite3_natural_using`]).
     let all = src.a.iter().fold(0u8, |a, it| a | it.jointype);
     if all & JT_RIGHT != 0 {
         let mut i = src.a.len() - 1;
@@ -162,8 +167,16 @@ pub fn sqlite3_src_list_from_ast(p: &mut Parse, f: &ast::FromClause) -> Result<S
 /// The NATURAL part of `sqlite3ProcessJoin`: synthesize the USING clause
 /// of every NATURAL join (run by `selectExpander`, once the FROM terms are
 /// resolved, so that `*` expansion sees it).
-pub fn sqlite3_natural_using(_p: &mut Parse, src: &mut SrcList) -> Result<()> {
+pub fn sqlite3_natural_using(p: &mut Parse, src: &mut SrcList) -> Result<()> {
     for i in 0..src.a.len().saturating_sub(1) {
+        let r = &src.a[i + 1];
+        if r.jointype & JT_NATURAL != 0
+            && ((r.using.is_some() && !r.is_synth_using) || r.p_on.is_some())
+        {
+            let msg = "a NATURAL join may not have an ON or USING clause".to_string();
+            p.error_msg(msg.clone());
+            return Err(Error::Error(msg));
+        }
         if src.a[i + 1].jointype & JT_NATURAL == 0 || src.a[i + 1].using.is_some() {
             continue;
         }

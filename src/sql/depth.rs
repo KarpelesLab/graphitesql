@@ -53,6 +53,9 @@ pub(crate) fn check_statement(stmt: &Statement, limit: i32) -> Result<()> {
                     for (_, e) in assignments {
                         c.root(e, 0)?;
                     }
+                    for (_, sel) in &u.row_assignments {
+                        c.select(sel, 0)?;
+                    }
                     if let Some(w) = where_clause {
                         c.root(w, 0)?;
                     }
@@ -199,6 +202,8 @@ pub(crate) fn expr_height(e: &Expr) -> u32 {
         let max = kids.iter().copied().max().unwrap_or(0);
         let h = match n {
             Expr::Paren(_) => max,
+            // A parse-time fold (an integer leaf).
+            Expr::IsNull { .. } if crate::sql::parser::is_folded_int(n).is_some() => 1,
             Expr::Column {
                 schema: Some(_), ..
             } => 3,

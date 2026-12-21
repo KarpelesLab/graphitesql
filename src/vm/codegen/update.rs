@@ -151,7 +151,7 @@ pub struct UpdateParse {
 /// `sqlite3ExprListAppendVector` with a `TK_SELECT` right-hand side: append
 /// one `TK_SELECT_COLUMN` per column of `cols`; the first owns the
 /// subquery (its `pLeft`; the others find it through `i_row_vector`).
-fn expr_list_append_vector(
+pub(super) fn expr_list_append_vector(
     p: &mut Parse,
     changes: &mut Vec<(String, Expr)>,
     cols: &[String],

@@ -265,18 +265,34 @@ pub(crate) fn select_new(p: &mut Parse, s: &ast::Select, is_values: bool) -> Res
 /// cursors, expanding subqueries, views and CTEs) and expand `*` /
 /// `table.*`.
 pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
+    match select_expander_soft(p, sel)? {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// [`select_expander`]; the error of a `*` / `t.*` with nothing to expand
+/// (`sqlite3ErrorMsg` with the walk going on) is returned as `Ok(Some)`:
+/// a later error of the walk replaces it. When an error is pending already
+/// (`pParse->nErr`), the expansion stops (fails with it) once the FROM
+/// terms are looked up.
+fn select_expander_soft(p: &mut Parse, sel: &mut Select) -> Result<Option<Error>> {
     if sel.sel_flags & SF_Expanded != 0 {
-        return Ok(());
+        return Ok(None);
     }
     sel.sel_flags |= SF_Expanded;
     // Subqueries area: selId renumbering of view copies, the WITH stack,
     // sqlite3SrcListAssignCursors and the FROM-term lookups.
     super::subquery::select_expander_from(p, sel)?;
+    // `if( pParse->nErr || sqlite3ProcessJoin(pParse, p) ) return WRC_Abort;`
+    if let Some(e) = p.sq.expand_err.take() {
+        return Err(e);
+    }
     from::sqlite3_natural_using(p, &mut sel.p_src)?;
     from::sqlite3_process_join(p, sel)?;
     if !sel.p_e_list.a.iter().any(|it| it.p_expr.op == TK_ASTERISK) {
         super::subquery::select_set_complex_result(sel);
-        return Ok(());
+        return Ok(None);
     }
     let old = core::mem::take(&mut sel.p_e_list);
     // A `*` with nothing to expand is an error, but the loop goes on (the
@@ -312,10 +328,10 @@ pub(crate) fn select_expander(p: &mut Parse, sel: &mut Select) -> Result<()> {
         set_ofst(&mut sel.p_e_list);
     }
     if let Some(e) = star_err {
-        return Err(e);
+        return Ok(Some(e));
     }
     super::subquery::select_set_complex_result(sel);
-    Ok(())
+    Ok(None)
 }
 
 /// `selectExpander`'s `longNames`: an expanded `*` names its columns
@@ -1505,11 +1521,30 @@ pub fn sqlite3_select_expand(p: &mut Parse, sel: &mut Select) -> Result<()> {
     let with_depth = p.sq.with_stack.len();
     let mut arms = select_unlink(core::mem::take(sel));
     let mut r = Ok(());
+    // A `*` with nothing to expand leaves an error and the walk goes on
+    // (into the expression subqueries and the arms to the left): a later
+    // error replaces it.
+    p.sq.expand_depth += 1;
     for i in (0..arms.len()).rev() {
-        r = select_expander(p, &mut arms[i])
-            .and_then(|()| super::subquery::expand_expr_subqueries(p, &mut arms[i]));
+        r = select_expander_soft(p, &mut arms[i]).and_then(|e| {
+            if e.is_some() {
+                // The walk goes on (into the expression subqueries and the
+                // arms to the left) with the error left.
+                p.sq.expand_err = e;
+            }
+            super::subquery::expand_expr_subqueries(p, &mut arms[i])
+        });
         if r.is_err() {
             break;
+        }
+    }
+    p.sq.expand_depth -= 1;
+    // A later error replaced the one left; the outermost walk fails with
+    // the one still left.
+    if r.is_err() || p.sq.expand_depth == 0 {
+        let left = p.sq.expand_err.take();
+        if let (Ok(()), Some(e)) = (&r, left) {
+            r = Err(e);
         }
     }
     // sqlite3SelectPopWith

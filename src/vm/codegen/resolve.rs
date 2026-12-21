@@ -1214,6 +1214,19 @@ fn resolve_expr_node(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
         }
         TK_IS | TK_ISNOT | TK_BETWEEN | TK_EQ | TK_NE | TK_LT | TK_LE | TK_GT | TK_GE => {
             if e.op == TK_IS || e.op == TK_ISNOT {
+                // A bare name on the right is resolved first (to tell `x
+                // IS TRUE` from a column), ahead of the left operand.
+                if let Some(r) = e.p_right.as_deref_mut() {
+                    let r = super::window::skip_collate_and_likely_mut(r);
+                    if r.op == TK_ID
+                        && r.p_left.is_none()
+                        && !r.u_token.as_deref().is_some_and(|z| {
+                            z.eq_ignore_ascii_case("true") || z.eq_ignore_ascii_case("false")
+                        })
+                    {
+                        resolve_expr_step(p, nc, r)?;
+                    }
+                }
                 // `x IS TRUE` → TK_TRUTH
                 if let Some(r) = e.p_right.as_deref_mut()
                     && r.op == TK_ID

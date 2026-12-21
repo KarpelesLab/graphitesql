@@ -39,18 +39,42 @@ pub(crate) struct GroupConcat {
     /// Whether a value was appended since the accumulator last held none
     /// (`str.mxAlloc != 0`): the next value then gets a separator.
     started: bool,
-}
-
-/// The bytes of `v`'s text form (`sqlite3_value_text`).
-fn text_bytes(v: &Value) -> Vec<u8> {
-    match v {
-        Value::Text(t) => t.as_bytes().to_vec(),
-        Value::Blob(b) => b.clone(),
-        other => eval::to_text(other).into_bytes(),
-    }
+    /// The database encoding (`ENC(db)`; 0 or `SQLITE_UTF8`, else UTF-16):
+    /// the text of a blob is its bytes read in that encoding.
+    enc: u8,
 }
 
 impl GroupConcat {
+    /// Set the database encoding the text of a blob is read in.
+    pub(crate) fn set_enc(&mut self, enc: u8) {
+        self.enc = enc;
+    }
+
+    /// Whether the text of a blob is not its bytes (a UTF-16 database).
+    pub(crate) fn blob_text_translated(&self) -> bool {
+        self.enc > crate::vm::vdbe::mem::SQLITE_UTF8
+    }
+
+    /// The bytes of `v`'s text form (`sqlite3_value_text`): a blob's bytes
+    /// are text in the database encoding.
+    fn text_bytes(&self, v: &Value) -> Vec<u8> {
+        match v {
+            Value::Text(t) => t.as_bytes().to_vec(),
+            Value::Blob(b) if self.blob_text_translated() => {
+                let mut out = Vec::with_capacity(b.len());
+                crate::vm::vdbe::mem::sqlite3_vdbe_mem_translate(
+                    b,
+                    self.enc,
+                    crate::vm::vdbe::mem::SQLITE_UTF8,
+                    &mut out,
+                );
+                out
+            }
+            Value::Blob(b) => b.clone(),
+            other => eval::to_text(other).into_bytes(),
+        }
+    }
+
     /// `groupConcatStep`.
     pub(crate) fn step(&mut self, args: &[Value]) {
         let Some(v) = args.first().filter(|v| !matches!(v, Value::Null)) else {
@@ -67,13 +91,13 @@ impl GroupConcat {
         } else if first_term {
             self.first_sep_len = match &args[1] {
                 Value::Null => 0,
-                sep => text_bytes(sep).len(),
+                sep => self.text_bytes(sep).len(),
             };
         } else {
             let n_sep = match &args[1] {
                 Value::Null => 0,
                 sep => {
-                    let s = text_bytes(sep);
+                    let s = self.text_bytes(sep);
                     self.buf.extend_from_slice(&s);
                     s.len()
                 }
@@ -87,7 +111,8 @@ impl GroupConcat {
             }
         }
         self.n_accum += 1;
-        self.buf.extend_from_slice(&text_bytes(v));
+        let t = self.text_bytes(v);
+        self.buf.extend_from_slice(&t);
     }
 
     /// `groupConcatStep` of one non-NULL value (given as its text bytes)
@@ -114,7 +139,7 @@ impl GroupConcat {
         let Some(v) = args.first().filter(|v| !matches!(v, Value::Null)) else {
             return;
         };
-        let mut n = text_bytes(v).len();
+        let mut n = self.text_bytes(v).len();
         self.n_accum = self.n_accum.saturating_sub(1);
         match &mut self.sep_lens {
             Some(lens) => {

@@ -124,6 +124,13 @@ pub struct SubqueryParse {
     /// `view_get_column_names` computed (`pTab->nCol` set as a side
     /// effect), with their column counts.
     pub views_computed: Vec<(String, i32)>,
+    /// The error selectExpander left with the walk going on (`pParse->nErr`
+    /// set by a `*` with nothing to expand): the next select expanded stops
+    /// once its FROM terms are looked up, and the outermost expansion
+    /// fails with it. (Added at the end.)
+    pub expand_err: Option<Error>,
+    /// The depth of `sqlite3SelectExpand` walks in progress.
+    pub expand_depth: u32,
 }
 
 /// The state C keeps in the `TK_SELECT` node that several
@@ -335,6 +342,10 @@ pub fn select_expander_from(p: &mut Parse, sel: &mut Select) -> Result<()> {
             sel.p_src.a[i].p_select = Some(sub);
             r?;
             sqlite3_expand_subquery(&mut sel.p_src.a[i]);
+            // `return pParse->nErr ? SQLITE_ERROR : SQLITE_OK;`
+            if let Some(e) = p.sq.expand_err.take() {
+                return Err(e);
+            }
         } else if !super::cte::resolve_from_term_to_cte(p, &mut sel.p_src.a[i])? {
             locate_table_item(p, &mut sel.p_src.a[i])?;
         }

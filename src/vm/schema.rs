@@ -2294,7 +2294,7 @@ pub(crate) fn trigger_table_db(sql: &str) -> Option<String> {
     let on = toks.iter().position(|t| word(&t.token, "on"))?;
     match (toks.get(on + 1), toks.get(on + 2)) {
         (Some(q), Some(d)) if d.token == Token::Dot => match &q.token {
-            Token::Word(x) | Token::Ident(x) => Some(x.clone()),
+            Token::Word(x) | Token::Ident(x) | Token::Str(x) => Some(x.clone()),
             _ => None,
         },
         _ => None,

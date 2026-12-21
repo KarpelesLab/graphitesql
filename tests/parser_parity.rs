@@ -290,6 +290,18 @@ const CURATED: &[&str] = &[
     ".param set :a 1\n.param set ?2 2\nSELECT value FROM generate_series(1,5) LIMIT :a, ?;",
     ".param set :b 1\n.param set :a 2\nSELECT value FROM generate_series(1,9) LIMIT :a, :b;",
     ".param set ?1 3\n.param set :a 1\nSELECT value FROM generate_series(1,9) LIMIT ? OFFSET :a;",
+    // The DDL compiler's error offsets are relative to the whole prepared
+    // text, a leading `EXPLAIN [QUERY PLAN]` included.
+    "EXPLAIN CREATE TABLE IF NOT EXISTS nosuch.x(a);",
+    "EXPLAIN QUERY PLAN CREATE TABLE y.c(a);",
+    "EXPLAIN CREATE VIRTUAL TABLE t2.q USING t3;",
+    "EXPLAIN CREATE VIRTUAL TABLE v1 USING b;",
+    "EXPLAIN CREATE TABLE v1(a);",
+    "EXPLAIN   CREATE INDEX i1 ON t1(a);",
+    "EXPLAIN CREATE TABLE t9(a REFERENCES t1(a, b));",
+    "EXPLAIN ALTER TABLE t1 RENAME COLUMN nosuch TO x;",
+    "EXPLAIN ALTER TABLE t1 DROP COLUMN nosuch;",
+    "EXPLAIN CREATE TRIGGER r1 AFTER INSERT ON t1 BEGIN SELECT 1; END;\nCREATE TRIGGER r1 AFTER INSERT ON t1 BEGIN SELECT 1; END;\nEXPLAIN CREATE TRIGGER r1 AFTER INSERT ON t1 BEGIN SELECT 1; END;",
 ];
 
 #[test]
@@ -806,7 +818,7 @@ fn errors_by_line(stderr: &str) -> BTreeMap<usize, String> {
 /// co-routine `VALUES` width check), errors raised from parse actions the
 /// AST does not model (sqlite3StartTable for `CREATE VIRTUAL TABLE` /
 /// `ALTER TABLE ADD COLUMN`), and the like.
-const KNOWN_DIVERGENCES: usize = 122;
+const KNOWN_DIVERGENCES: usize = 6;
 
 #[test]
 fn grammar_sweep_matches_sqlite() {

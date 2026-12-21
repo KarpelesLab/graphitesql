@@ -716,10 +716,7 @@ pub fn sqlite3_pragma(p: &mut Parse, pr: &ast::Pragma) -> Result<()> {
         None => 0,
         Some(s) => match p.find_db_name(s) {
             Some(i) => i,
-            None => {
-                p.error_msg(alloc::format!("unknown database {s}"));
-                return Ok(());
-            }
+            None => return Err(super::ddl::unknown_database(p, s, 1)),
         },
     };
     let has_id2 = pr.schema.is_some();

@@ -457,6 +457,18 @@ pub struct Upsert {
     /// expressions, `COLLATE` included). [`target`](Self::target) holds the
     /// names when every term is a bare column.
     pub target_exprs: Vec<Expr>,
+    // Parser-parity (appended fields):
+    /// The first conflict-target term written with `NULLS FIRST` (`true`) or
+    /// `NULLS LAST` (`false`), which `sqlite3HasExplicitNulls` rejects.
+    pub target_nulls_first: Option<bool>,
+    /// `DO UPDATE SET (c1, c2, …) = (SELECT …)` row-value-subquery
+    /// assignments (as [`Update::row_assignments`]); the others are in the
+    /// action's `assignments`.
+    pub row_assignments: Vec<(Vec<String>, Box<Select>)>,
+    /// For each entry of [`row_assignments`](Self::row_assignments), the
+    /// number of `assignments` written before it (as
+    /// [`Update::row_assignment_at`]).
+    pub row_assignment_at: Vec<usize>,
 }
 
 /// The action of an `ON CONFLICT … DO …` clause.
@@ -891,6 +903,13 @@ pub struct Alter {
     pub table: String,
     /// What to do to it.
     pub action: AlterAction,
+    // Parser-parity (appended field):
+    /// `ADD COLUMN`: a parse error past the column's type, as `(message,
+    /// byte offset)`. SQLite's `sqlite3AlterBeginAddColumn` runs from the
+    /// reduction that follows the type, so its errors (no such table, a
+    /// view, …) outrank it; the compiler raises this once they pass. The
+    /// column definition then has its name only.
+    pub deferred_error: Option<(String, Option<usize>)>,
 }
 
 /// The action of an `ALTER TABLE`.

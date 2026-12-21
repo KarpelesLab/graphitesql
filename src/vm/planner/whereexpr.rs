@@ -458,7 +458,13 @@ pub fn expr_analyze(
         && wc.a[idx_term].i_field == 0
         && e.left().op == TK_VECTOR
         && e.x_select.as_ref().is_some_and(|s| {
-            (s.p_prior.is_none() || s.sel_flags & SF_Values != 0) && s.p_win.is_empty()
+            (s.p_prior.is_none() || s.sel_flags & SF_Values != 0)
+                && s.p_win.is_empty()
+                // A min()/max() query's bare columns belong to its row
+                // (bug 2026-11-04T00:59:22Z), as do a LIMIT's.
+                && s.sel_flags & crate::vm::codegen::tree::SF_MinMaxAgg == 0
+                && s.p_limit.is_none()
+                && s.p_e_list.a.len() <= usize::from(u8::MAX)
         })
         && wc.op == TK_AND
     {
