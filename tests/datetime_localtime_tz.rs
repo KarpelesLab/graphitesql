@@ -206,3 +206,37 @@ fn localtime_tzif_v1_via_tzdir() {
     compare(&[("TZ", &abs)]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A DST string without rules (`EST5EDT`) that is not itself a zone file
+/// borrows `$TZDIR/posixrules`' transitions, remapped to its own offsets
+/// (glibc's `__tzfile_default`), and falls back to the US rules when there is
+/// no `posixrules`. This is the layout of e.g. Ubuntu 24.04, where the legacy
+/// `EST5EDT` file moved to tzdata-legacy but `posixrules` remains.
+#[test]
+fn localtime_rule_less_dst_uses_posixrules() {
+    let src = Path::new("/usr/share/zoneinfo/America/New_York");
+    if !sqlite3_available() || !src.exists() {
+        eprintln!("sqlite3 CLI or zoneinfo not found; skipping");
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("graphitesql-posixrules-{}", std::process::id()));
+    let (with, without) = (base.join("with"), base.join("without"));
+    std::fs::create_dir_all(&with).unwrap();
+    std::fs::create_dir_all(&without).unwrap();
+    std::fs::copy(src, with.join("posixrules")).unwrap();
+    for dir in [&with, &without] {
+        let d = dir.to_str().unwrap();
+        for z in [
+            "EST5EDT",
+            "EST5EDT,",
+            "CST6CDT",
+            "AAA3BBB",
+            "XXX-3YYY-5",
+            "<+1030>-10:30<+11>",
+            "JST-9",
+        ] {
+            compare(&[("TZDIR", d), ("TZ", z)]);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

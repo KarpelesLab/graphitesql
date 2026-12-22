@@ -15,9 +15,12 @@
 //! TZif files of versions 1, 2 and 3 are understood, including the footer TZ
 //! string used past the last transition, and glibc's choice of type for times
 //! before the first transition (the first non-DST type). Leap-second records
-//! (the `right/` zones) are ignored, and a DST string without rules uses the
-//! US default `M3.2.0,M11.1.0` (glibc's fallback when there is no
-//! `posixrules` file).
+//! (the `right/` zones) are ignored.
+//!
+//! A POSIX string naming a DST zone but no rules (`EST5EDT`) borrows the
+//! transition times of `$TZDIR/posixrules`, remapped to the string's offsets,
+//! exactly as glibc's `__tzfile_default` does (quirks included); without a
+//! usable `posixrules` file it uses the US rules `M3.2.0,M11.1.0`.
 //!
 //! The parsed zone is cached per process and re-read whenever `TZ` or `TZDIR`
 //! changes.
@@ -68,6 +71,8 @@ struct TzFile {
     idx: Vec<u8>,
     /// Local-time types: (UT offset, is DST).
     types: Vec<(i64, bool)>,
+    /// Per type: whether its transition times are standard time, and UT.
+    std_ut: Vec<(bool, bool)>,
     /// The footer TZ string, for times at or past the last transition.
     footer: Option<Posix>,
 }
@@ -112,7 +117,60 @@ fn load(tz: Option<&str>, tzdir: Option<&str>) -> Zone {
     if tz == "/etc/localtime" {
         return Zone::Posix(Posix::default());
     }
-    Zone::Posix(parse_posix(tz.as_bytes()).0)
+    let (p, ok, no_rule) = parse_posix(tz.as_bytes());
+    if ok
+        && no_rule
+        && let Some(f) = tzfile_default(p.rules[0].offset, p.rules[1].offset, tzdir)
+    {
+        return Zone::File(f);
+    }
+    Zone::Posix(p)
+}
+
+/// glibc's `__tzfile_default`: the zone for a TZ string with a DST name but
+/// no rules. The `posixrules` file's transitions are kept, each pointing at
+/// the user's standard (type 0) or DST (type 1) offset after its original
+/// type's flavour, and its wall-clock times are shifted by the difference
+/// between the user's offset and the file's. Its footer is kept unchanged.
+fn tzfile_default(stdoff: i64, dstoff: i64, tzdir: Option<&str>) -> Option<TzFile> {
+    let mut f = read_tzfile("posixrules", tzdir)?;
+    if f.types.len() < 2 {
+        return None;
+    }
+    // `__tzfile_read`'s `rule_stdoff`: the offset of the last standard-time
+    // transition (or of the only type). `rule_dstoff` is only ever set there
+    // when the file has no transitions; otherwise it keeps its static value,
+    // 0 in a process that has not loaded a zone before (what the `sqlite3`
+    // CLI sees), and glibc subtracts that 0 from DST wall-clock times.
+    let (rule_stdoff, rule_dstoff) = if f.transitions.is_empty() {
+        (f.types[0].0, f.types[0].0)
+    } else {
+        let std = f
+            .idx
+            .iter()
+            .rev()
+            .map(|&i| f.types[i as usize])
+            .find(|ty| !ty.1)
+            .map_or(0, |ty| ty.0);
+        (std, 0)
+    };
+    let mut isdst = false;
+    for (t, i) in f.transitions.iter_mut().zip(f.idx.iter_mut()) {
+        let ty = *i as usize;
+        let ((_, dst), (isstd, isut)) = (f.types[ty], f.std_ut[ty]);
+        *i = u8::from(dst);
+        if isut {
+            // Already UT.
+        } else if isdst && !isstd {
+            *t += dstoff - rule_dstoff;
+        } else {
+            *t += stdoff - rule_stdoff;
+        }
+        isdst = dst;
+    }
+    f.types = alloc::vec![(stdoff, false), (dstoff, true)];
+    f.std_ut = alloc::vec![(false, false); 2];
+    Some(f)
 }
 
 /// `__tzfile_read`: the zone file named `name` (relative to `TZDIR`).
@@ -176,7 +234,10 @@ fn parse_tzif(b: &[u8]) -> Option<TzFile> {
     } else {
         (44, c1, 4)
     };
-    let [_, _, _, timecnt, typecnt, charcnt] = c;
+    let [isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt] = c;
+    if isutcnt > typecnt || isstdcnt > typecnt {
+        return None;
+    }
     if typecnt == 0 {
         return None;
     }
@@ -207,6 +268,17 @@ fn parse_tzif(b: &[u8]) -> Option<TzFile> {
         }
         types.push((be32(b, o)?, b[o + 4] != 0));
     }
+    // The standard/wall and UT/local indicators, after the abbreviations
+    // and leap-second records; missing ones are false.
+    let at = at + 6 * typecnt + charcnt + leapcnt * (w + 4);
+    let std_ut = (0..typecnt)
+        .map(|i| {
+            (
+                i < isstdcnt && b[at + i] != 0,
+                i < isutcnt && b[at + isstdcnt + i] != 0,
+            )
+        })
+        .collect();
     // The footer: `\n<TZ string>\n` after a v2+ block. An empty string means
     // "no rule"; glibc then keeps the last type.
     let footer = if w == 8 {
@@ -222,6 +294,7 @@ fn parse_tzif(b: &[u8]) -> Option<TzFile> {
         transitions,
         idx,
         types,
+        std_ut,
         footer,
     })
 }
@@ -527,17 +600,22 @@ fn parse_rule(c: &mut Cur, p: &mut Posix, which: usize) -> bool {
     true
 }
 
-/// glibc's `__tzset_parse_tz`. Returns the rules and whether the string
-/// named a standard time with an offset (otherwise it is unnamed UTC).
-fn parse_posix(s: &[u8]) -> (Posix, bool) {
+/// glibc's `__tzset_parse_tz`. Returns the rules, whether the string named
+/// a standard time with an offset (otherwise it is unnamed UTC), and whether
+/// it named a DST zone without rules (glibc then tries `__tzfile_default`;
+/// the rules returned are the US fallback used when that fails).
+fn parse_posix(s: &[u8]) -> (Posix, bool, bool) {
     let mut p = Posix::default();
     let mut c = Cur { s, i: 0 };
     if !(parse_tzname(&mut c) && parse_offset(&mut c, &mut p, 0)) {
-        return (p, false);
+        return (p, false, false);
     }
+    let mut no_rule = false;
     if c.peek() != 0 {
         if parse_tzname(&mut c) {
             parse_offset(&mut c, &mut p, 1);
+            let rest = &c.s[c.i.min(c.s.len())..];
+            no_rule = rest.is_empty() || rest == b",";
         }
         if parse_rule(&mut c, &mut p, 0) {
             parse_rule(&mut c, &mut p, 1);
@@ -545,7 +623,7 @@ fn parse_posix(s: &[u8]) -> (Posix, bool) {
     } else {
         p.rules[1].offset = p.rules[0].offset;
     }
-    (p, true)
+    (p, true, no_rule)
 }
 
 #[cfg(test)]
@@ -553,7 +631,7 @@ mod tests {
     use super::*;
 
     fn posix(s: &str) -> Posix {
-        let (p, ok) = parse_posix(s.as_bytes());
+        let (p, ok, _) = parse_posix(s.as_bytes());
         assert!(ok, "{s}");
         p
     }
