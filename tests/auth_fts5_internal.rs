@@ -201,3 +201,103 @@ fn first_insert_literal() {
          authorizer: INSERT 'f_idx' NULL 'main' NULL -> OK\n"
     );
 }
+
+/// The outcome of `sql` on `c`: its rows (`|`-joined), or the message of
+/// its error.
+fn outcome(c: &mut graphitesql::Connection, sql: &str) -> String {
+    let r = if sql.starts_with("SELECT") {
+        c.query(sql)
+    } else if sql.starts_with("ALTER") {
+        c.execute(sql).map(|_| graphitesql::QueryResult::default())
+    } else {
+        c.execute_returning(sql, &graphitesql::Params::default())
+    };
+    match r {
+        Ok(r) => r
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|v| match v {
+                        graphitesql::Value::Text(t) => t.to_string(),
+                        v => format!("{v:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Err(graphitesql::Error::Error(m) | graphitesql::Error::ErrorAt(m, _)) => m,
+        Err(e) => e.to_string(),
+    }
+}
+
+/// A denied internal statement fails the module's operation, with the
+/// message SQLite 3.55 reports (tests/capi/api_diff.c checks the same
+/// against the library).
+#[test]
+fn denied_internal_statement_fails_the_operation() {
+    let run = |deny: (i32, &'static str), sqls: &[&str]| -> Vec<String> {
+        let mut c = graphitesql::Connection::open_memory().unwrap();
+        c.execute("CREATE VIRTUAL TABLE f USING fts5(a)").unwrap();
+        c.execute("INSERT INTO f VALUES('x y')").unwrap();
+        c.execute("INSERT INTO f VALUES('y z')").unwrap();
+        c.set_authorizer(move |code, a1, a2, _db, _ctx| {
+            i32::from(code == deny.0 && (a1 == Some(deny.1) || a2 == Some(deny.1)))
+        });
+        sqls.iter().map(|s| outcome(&mut c, s)).collect()
+    };
+    // READ of the content table: the cursor's lookup (xFilter / xColumn /
+    // xUpdate keep the prepare's message).
+    assert_eq!(
+        run(
+            (20, "f_content"),
+            &[
+                "SELECT * FROM f WHERE f MATCH 'y'",
+                "INSERT INTO f VALUES('w')",
+                "DELETE FROM f WHERE rowid=1",
+            ]
+        ),
+        [
+            "access to f_content.id is prohibited",
+            "",
+            "access to f_content.id is prohibited"
+        ]
+    );
+    // An INSERT into the content table: the code alone.
+    assert_eq!(
+        run(
+            (18, "f_content"),
+            &["INSERT INTO f VALUES('w')", "SELECT count(*) FROM f"]
+        ),
+        ["authorization denied", "Integer(2)"]
+    );
+    // A DELETE from it keeps the message.
+    assert_eq!(
+        run((9, "f_content"), &["DELETE FROM f WHERE rowid=1"]),
+        ["not authorized"]
+    );
+    // The index's statements and the data_version pragma: the code alone.
+    assert_eq!(
+        run((20, "f_idx"), &["SELECT * FROM f WHERE f MATCH 'y'"]),
+        ["authorization denied"]
+    );
+    assert_eq!(
+        run((19, "data_version"), &["SELECT * FROM f"]),
+        ["authorization denied"]
+    );
+    // The %_docsize lookup of bm25 runs in the nested rank query.
+    assert_eq!(
+        run(
+            (20, "f_docsize"),
+            &[
+                "SELECT * FROM f WHERE f MATCH 'y' ORDER BY rank",
+                "DELETE FROM f WHERE rowid=1"
+            ]
+        ),
+        [
+            "authorization denied",
+            "access to f_docsize.id is prohibited"
+        ]
+    );
+}

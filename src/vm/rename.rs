@@ -1503,11 +1503,13 @@ impl<'a> R<'a> {
                     op: o1,
                     left: l1,
                     right: r1,
+                    ..
                 },
                 E::Binary {
                     op: o2,
                     left: l2,
                     right: r2,
+                    ..
                 },
             ) => o1 == o2 && self.same(l1, l2) && self.same(r1, r2),
             (

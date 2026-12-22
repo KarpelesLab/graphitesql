@@ -67,7 +67,9 @@ pub(crate) trait Fts5Io {
     }
     /// `sqlite3Fts5ConfigLoad` prepares `SELECT k, v FROM %Q.'%q_config'`
     /// (for the authorizer; [`config_rows`](Self::config_rows) reads them).
-    fn config_load_auth(&mut self) {}
+    fn config_load_auth(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// `sqlite3Fts5ConfigLoad`'s `SELECT k, v FROM %Q.'%q_config'`.
     fn config_rows(&mut self) -> Result<Vec<(Value, Value)>>;
     /// `sqlite3Fts5CreateTable`: `CREATE TABLE %Q.'%q_%q'(%s)%s` for

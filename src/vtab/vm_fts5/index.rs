@@ -714,7 +714,7 @@ impl<'a> Ctx<'a> {
                 if self.p.config_auth_silent {
                     self.p.config_auth_pending = true;
                 } else {
-                    self.io.config_load_auth();
+                    self.io.config_load_auth()?;
                 }
             }
             self.p.p_struct = Some(Rc::new(s));
@@ -724,7 +724,7 @@ impl<'a> Ctx<'a> {
         }
         if self.p.config_auth_pending && !self.p.config_auth_silent {
             self.p.config_auth_pending = false;
-            self.io.config_load_auth();
+            self.io.config_load_auth()?;
         }
         Ok(self.p.p_struct.clone().expect("structure"))
     }

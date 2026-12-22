@@ -459,6 +459,47 @@ const CURATED: &[&str] = &[
     "CREATE TEMP TABLE c9 ( a , CHECK ( 0x1ffffffffffffffff ) ON * ABORT );",
     "CREATE TABLE c9 AS SELECT 0x1ffffffffffffffff LIMIT 1 NOT;",
     "CREATE TABLE c9 AS SELECT 0x1ffffffffffffffff;",
+    // A missing collation is a sqlite3ErrorMsg that coding goes on after:
+    // a later error replaces it, a pParse->nErr check stops the rest.
+    "EXPLAIN SELECT DISTINCT 1 COLLATE '' -> 2 FROM t2 GROUP BY RAISE(IGNORE) COLLATE 'one';",
+    "EXPLAIN DETACH 1 IS 2 COLLATE true NOT NULL -> (1, 2);",
+    "EXPLAIN VALUES ( 1 COLLATE 'x' NOT BETWEEN 2 AND - RAISE ( IGNORE ) );",
+    "SELECT 1 COLLATE nosuch = 2, (1, 2);",
+    // A row value coded by the False-WHERE-Term-Bypass stops WhereBegin.
+    "EXPLAIN SELECT RAISE(ABORT, 1) FROM t1 WHERE (RAISE(IGNORE), 1);",
+    "EXPLAIN SELECT RAISE(ABORT, 1) FROM t1 WHERE (1, ?);",
+    // LIKE / GLOB / MATCH / `->` are calls at their operator token.
+    "SELECT 1 NOT GLOB 2 GLOB 3 ESCAPE 4;",
+    "SELECT abs(1) NOT GLOB 2 GLOB 3 ESCAPE 4;",
+    "SELECT 1 LIKE 2 IS (1,2), 1 -> 2 IS (1,2);",
+    "SELECT 1 NOT GLOB 2 IS (1,2);",
+    "SELECT 1 MATCH 2 IS (1,2);",
+    // `x IN (SELECT …)` in an index is reported at its left operand's
+    // leftmost token that has a position.
+    "CREATE INDEX i9 ON t2 ( abs(a) IN (SELECT 2) );",
+    "CREATE INDEX i9 ON t2 ( x(*) NOT IN (SELECT 2) );",
+    "CREATE INDEX i9 ON t2 ( CURRENT_TIME IN (SELECT 2) );",
+    "CREATE INDEX i9 ON t2 ( -5 IN (SELECT 2) );",
+    "CREATE INDEX i9 ON t2 ( CAST(?2 AS int) IN (SELECT 2) );",
+    "CREATE INDEX i9 ON t2 ( a LIKE 'x' IN (SELECT 2) );",
+    "CREATE INDEX i9 ON t2 ( 1 NOT NULL IN (SELECT 2) );",
+    // A call in a PRIMARY KEY / UNIQUE term of a table outside TEMP has no
+    // position (NC_FromDDL).
+    "CREATE TABLE y ( a, UNIQUE ( d ( * ) FILTER ( WHERE ?3 ) ) );",
+    "CREATE TABLE y ( a, PRIMARY KEY ( max(a) ) );",
+    "CREATE TEMP TABLE y ( a, UNIQUE ( abs(a,2) ) );",
+    "CREATE TABLE y ( a, UNIQUE ( abs(nosuch) ) );",
+    // A misused row value is reported at the qualifier of `tbl.col`.
+    "SELECT t1.a IS (1,2) FROM t1;",
+    "SELECT main.t1.a IS (1,2) FROM t1;",
+    "ATTACH + b . first . c IS ( 1 , 2 ) AS x;",
+    // A nested statement opens TEMP even under EXPLAIN.
+    "EXPLAIN ALTER TABLE t2 RENAME TO c;\nEXPLAIN PRAGMA temp.c(-2.);\nSELECT name FROM pragma_database_list;",
+    "EXPLAIN ALTER TABLE t2 RENAME COLUMN d TO e;\nEXPLAIN PRAGMA temp.c = DEFAULT;\nCREATE TEMP TABLE x(a);\nINSERT INTO x VALUES(1);\nSELECT * FROM temp.x;\nPRAGMA temp.integrity_check;",
+    "EXPLAIN CREATE TEMP TABLE x(a);\nEXPLAIN PRAGMA temp.c(1);\nSELECT name FROM pragma_database_list;",
+    // A message-less error keeps the previous failed prepare's offset.
+    "EXPLAIN VACUUM rowid;\nEXPLAIN PRAGMA temp.d = DEFAULT;\nEXPLAIN PRAGMA temp.d = DEFAULT;",
+    "SELECT abs(1,2);\nSELECT 1;\nEXPLAIN PRAGMA temp.d = DEFAULT;",
 ];
 
 #[test]
@@ -978,7 +1019,9 @@ const SEED: u64 = 0x5eed_1e55;
 /// More seeds the CI sweep runs (3000 statements each, about half a second
 /// per seed). The generator uses `seed | 1`: an even seed repeats the odd
 /// one after it.
-const MORE_SEEDS: &[u64] = &[7, 17, 19, 23, 37, 39, 45, 53, 111, 125, 131, 177, 203, 279];
+const MORE_SEEDS: &[u64] = &[
+    3, 7, 9, 15, 17, 19, 23, 27, 29, 37, 39, 45, 51, 53, 55, 111, 125, 131, 177, 203, 279,
+];
 
 /// Generate `n` statements from `seed`, prepare them with both CLIs, and
 /// return the divergences (statement, then each CLI's error).

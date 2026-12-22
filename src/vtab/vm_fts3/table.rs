@@ -164,17 +164,18 @@ impl Fts3Tab {
 
     /// The `fts3DatabasePageSize` of xConnect, done when the database is
     /// first reached.
-    fn ensure_pgsz(&mut self, db: &mut VtabCtx<'_, '_>) {
+    fn ensure_pgsz(&mut self, db: &mut VtabCtx<'_, '_>) -> Result<()> {
         if self.n_pgsz == 0 {
-            self.auth_content_cols(db);
+            self.auth_content_cols(db)?;
             // fts3DatabasePageSize's `PRAGMA %Q.page_size` (xConnect).
             let c_sql = format!(
                 "PRAGMA {}.page_size",
                 super::authstmt::qq(&self.auth_db(db))
             );
-            self.auth_exec(db, &c_sql);
+            self.auth_exec(db, &c_sql)?;
             self.set_pgsz(db);
         }
+        Ok(())
     }
 
     /// Read the page size (without the authorizer).
@@ -195,7 +196,7 @@ pub(crate) fn create_stat_table(p: &mut Fts3Tab, db: &mut VtabCtx<'_, '_>) -> Re
         super::authstmt::qq(&p.auth_db(db)),
         super::authstmt::q(&p.z_name)
     );
-    p.auth_exec(db, &c_sql);
+    p.auth_exec(db, &c_sql)?;
     let sql = format!(
         "CREATE TABLE IF NOT EXISTS {}(id INTEGER PRIMARY KEY, value BLOB);",
         quote_q(&format!("{}_stat", p.z_name))
@@ -745,7 +746,7 @@ fn create_tables(p: &mut Fts3Tab, db: &mut VtabCtx<'_, '_>) -> Result<()> {
         ));
     }
     for (s, c) in stmts.iter().zip(&c_stmts) {
-        p.auth_exec(db, c);
+        p.auth_exec(db, c)?;
         p.ddl(db, s)?;
     }
     if p.b_has_stat != 0 {
@@ -895,7 +896,7 @@ impl VtabModule for Fts3Module {
         let sh = self.cell.shared(ctx);
         let mut p = sh.tab.borrow_mut();
         let p = &mut *p;
-        p.auth_content_cols(ctx);
+        p.auth_content_cols(ctx)?;
         p.set_pgsz(ctx);
         if !p.b_fts4 {
             p.b_has_stat = 0;
@@ -903,7 +904,7 @@ impl VtabModule for Fts3Module {
         create_tables(p, ctx)?;
         // fts3DatabasePageSize's `PRAGMA %Q.page_size`.
         let c_sql = format!("PRAGMA {}.page_size", super::authstmt::qq(&p.auth_db(ctx)));
-        p.auth_exec(ctx, &c_sql);
+        p.auth_exec(ctx, &c_sql)?;
         p.b_in_txn = true;
         Ok(())
     }
@@ -932,7 +933,7 @@ impl VtabModule for Fts3Module {
         };
         let c_stmts = ["segments", "segdir", "docsize", "stat", "content"].map(c_t);
         for (s, c) in stmts.iter().zip(&c_stmts) {
-            p.auth_exec(ctx, c);
+            p.auth_exec(ctx, c)?;
             p.ddl(ctx, s)?;
         }
         Ok(())
@@ -947,7 +948,7 @@ impl VtabModule for Fts3Module {
         let sh = self.cell.shared(ctx);
         let mut p = sh.tab.borrow_mut();
         let p = &mut *p;
-        p.ensure_pgsz(ctx);
+        p.ensure_pgsz(ctx)?;
         set_has_stat(p, ctx);
         p.b_in_txn = true;
         super::update::update_method(p, ctx, argv).map_err(method_err)
@@ -976,7 +977,7 @@ impl VtabModule for Fts3Module {
             return Ok(());
         }
         const N_MIN_MERGE: u32 = 64;
-        p.ensure_pgsz(ctx);
+        p.ensure_pgsz(ctx)?;
         let i_last_rowid = ctx.env.last_insert_rowid.get();
         let mut r = pending_terms_flush(p, ctx);
         if r.is_ok()
@@ -996,6 +997,13 @@ impl VtabModule for Fts3Module {
             })();
         }
         ctx.env.last_insert_rowid.set(i_last_rowid);
+        if r.is_err() {
+            // The commit fails and the transaction rolls back
+            // (fts3RollbackMethod): the VM, having taken the statement's
+            // tables, does not call it after a failed xSync.
+            pending_terms_clear(p);
+            p.b_in_txn = false;
+        }
         r
     }
 
@@ -1061,7 +1069,7 @@ impl VtabModule for Fts3Module {
         let mut p = sh.tab.borrow_mut();
         let p = &mut *p;
         set_has_stat(p, ctx);
-        p.ensure_pgsz(ctx);
+        p.ensure_pgsz(ctx)?;
         pending_terms_flush(p, ctx)?;
         p.b_ignore_savepoint = true;
         let old = p.z_name.clone();
@@ -1091,7 +1099,7 @@ impl VtabModule for Fts3Module {
                 super::authstmt::q(&old),
                 super::authstmt::q(z_new)
             );
-            p.auth_exec(ctx, &c_sql);
+            p.auth_exec(ctx, &c_sql)?;
             // (the C code quotes the names with %q; the new name is
             // written into the schema as "%w" either way)
             let sql = format!(
@@ -1124,7 +1132,7 @@ impl VtabModule for Fts3Module {
         let sh = self.cell.shared(ctx);
         let mut p = sh.tab.borrow_mut();
         let p = &mut *p;
-        p.ensure_pgsz(ctx);
+        p.ensure_pgsz(ctx)?;
         let n = if p.b_fts4 { 4 } else { 3 };
         match super::update::integrity_check(p, ctx) {
             Ok(true) => Ok(None),
@@ -1196,7 +1204,7 @@ fn function_arg(sh: &TabShared, z_func: &str, v: &Mem) -> Result<Rc<RefCell<Fts3
 fn savepoint_flush(p: &mut Fts3Tab, ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
     if p.a_index.first().is_some_and(|ix| !ix.h_pending.is_empty()) {
         p.b_ignore_savepoint = true;
-        p.ensure_pgsz(ctx);
+        p.ensure_pgsz(ctx)?;
         // The nested INSERT: xUpdate (nWrite++) runs the 'flush'
         // command; OP_VUpdate sets the last rowid to 0 and counts
         // one change.
@@ -1293,20 +1301,25 @@ fn aux_function(
             if ctx.env.func_host.is_some_and(|h| h.vm_write_stmt_active()) {
                 return Err(Error::Busy);
             }
-            p.ensure_pgsz(ctx);
-            p.auth_exec(ctx, "SAVEPOINT fts3");
+            p.ensure_pgsz(ctx)?;
+            // (The function reports the code of a failure alone:
+            // sqlite3_result_error_code.)
+            let denied = super::authstmt::auth_denied;
+            p.auth_exec(ctx, "SAVEPOINT fts3").map_err(denied)?;
             // sqlite3Fts3Optimize: SAVEPOINT fts3 … RELEASE fts3. The
             // savepoint reaches the table when it is part of the open
             // transaction: its xSavepoint flushes the pending terms.
             if p.b_in_txn && !p.b_ignore_savepoint {
                 savepoint_flush(p, ctx)?;
             }
-            let r = do_optimize(p, ctx, true);
+            let mut r = do_optimize(p, ctx, true);
             if r.is_ok() {
-                p.auth_exec(ctx, "RELEASE fts3");
+                if let Err(e) = p.auth_exec(ctx, "RELEASE fts3") {
+                    r = Err(denied(e));
+                }
             } else {
-                p.auth_exec(ctx, "ROLLBACK TO fts3");
-                p.auth_exec(ctx, "RELEASE fts3");
+                let _ = p.auth_exec(ctx, "ROLLBACK TO fts3");
+                let _ = p.auth_exec(ctx, "RELEASE fts3");
             }
             match r {
                 Ok(true) => out.set_str(b"Index optimized"),
@@ -1405,7 +1418,7 @@ impl VtabCursor for Fts3VtabCursor {
         if p.b_lock != 0 {
             return Err(rc_err(SQLITE_ERROR));
         }
-        p.ensure_pgsz(ctx);
+        p.ensure_pgsz(ctx)?;
         let mut cb = self.c.borrow_mut();
         let csr = &mut *cb;
         let e_search = idx_num & 0xFFFF;
@@ -1473,7 +1486,7 @@ impl VtabCursor for Fts3VtabCursor {
                     if csr.b_desc { "DESC" } else { "ASC" }
                 )
             };
-            p.auth_once(ctx, &c_sql);
+            p.auth_once(ctx, &c_sql)?;
             let sql = if p_docid_ge.is_some() || p_docid_le.is_some() {
                 format!(
                     "SELECT {} WHERE rowid BETWEEN {} AND {} ORDER BY rowid {}",
@@ -1494,7 +1507,7 @@ impl VtabCursor for Fts3VtabCursor {
             p.b_lock -= 1;
             csr.scan = r?.rows;
         } else if e_search == FTS3_DOCID_SEARCH {
-            p.auth_seek_take(ctx, &mut csr.seek_stmt);
+            p.auth_seek_take(ctx, &mut csr.seek_stmt)?;
             let sql = format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist);
             let v = p_cons.as_ref().map_or(Value::Null, Mem::to_value);
             p.b_lock += 1;

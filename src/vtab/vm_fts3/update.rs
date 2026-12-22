@@ -93,7 +93,7 @@ fn update_doc_totals(
 fn read_all_content(p: &mut Fts3Tab, db: &mut VtabCtx<'_, '_>) -> Result<Vec<Vec<Value>>> {
     let sql = format!("SELECT {}", p.z_read_exprlist);
     let c_sql = format!("SELECT {}", p.auth_read_exprlist(db));
-    p.auth_once(db, &c_sql);
+    p.auth_once(db, &c_sql)?;
     Ok(p.sql_raw(db, &sql, &[])?.rows)
 }
 
@@ -401,7 +401,7 @@ pub(crate) fn update_method(
     let mut b_insert_done = false;
     // fts3Writelock: a no-op DELETE that only takes a table lock.
     if p.n_pending_data == 0 {
-        p.auth_stmt(db, SQL_DELETE_SEGDIR_LEVEL, &[Value::Null]);
+        p.auth_stmt(db, SQL_DELETE_SEGDIR_LEVEL, &[Value::Null])?;
     }
     if n_arg > 1 && p.z_content_tbl.is_none() {
         let mut new_rowid = &ap_val[3 + n_col];

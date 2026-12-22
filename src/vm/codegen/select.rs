@@ -1812,14 +1812,9 @@ pub(super) fn column_decltype<'a>(scopes: &mut Vec<&'a SrcList>, e: &'a Expr) ->
 // Code generation helpers.
 // ---------------------------------------------------------------------
 
-/// `sqlite3ExprNNCollSeq`: the collating sequence of `e`, BINARY if none.
-fn expr_nn_coll_seq(p: &Parse, e: &Expr) -> Result<CollSeq> {
-    Ok(sqlite3_expr_coll_seq(p, e)?.unwrap_or_else(CollSeq::binary))
-}
-
 /// `sqlite3KeyInfoFromExprList`.
 pub(super) fn sqlite3_key_info_from_expr_list(
-    p: &Parse,
+    p: &mut Parse,
     list: &ExprList,
     i_start: usize,
     n_extra: usize,
@@ -1828,7 +1823,8 @@ pub(super) fn sqlite3_key_info_from_expr_list(
     let mut ki = KeyInfo::alloc(n_expr - i_start, n_extra + 1);
     for i in i_start..n_expr {
         let it = &list.a[i];
-        ki.a_coll[i - i_start] = Some(expr_nn_coll_seq(p, &it.p_expr)?);
+        let c = super::expr::record_coll_error(p, sqlite3_expr_coll_seq(p, &it.p_expr))?;
+        ki.a_coll[i - i_start] = Some(c.unwrap_or_else(CollSeq::binary));
         ki.a_sort_flags[i - i_start] = it.sort_flags;
     }
     Ok(ki)

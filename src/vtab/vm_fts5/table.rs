@@ -259,7 +259,7 @@ impl TabState {
         let cookie = self.cfg.i_cookie - 1;
         with_io!(self, ctx, |cfg, idx, storage, io| {
             if created.is_none() {
-                super::io::Fts5Io::config_load_auth(&mut io);
+                super::io::Fts5Io::config_load_auth(&mut io)?;
             }
             let rows = super::io::Fts5Io::config_rows(&mut io)?;
             cfg.load_rows(&rows, cookie)
@@ -532,7 +532,8 @@ impl VtabModule for Fts5Table {
                     db_name(ctx, st.i_db).replace('\'', "''"),
                     cfg.z_name.replace('\'', "''")
                 ),
-            );
+            )
+            .map_err(super::vtabio::prepare_error_code)?;
             let wp = ctx.writer(st.i_db)?;
             let z = format!("{}_{}", cfg.z_name, n);
             let rows = crate::vtab::vm_shadow::master_rows(&*wp)?;
@@ -559,6 +560,7 @@ impl VtabModule for Fts5Table {
         // rollback, `pgsz == 0`) reloads the configuration.
         with_io!(&mut *st, ctx, |cfg, idx, storage, io| idx
             .load_config_early(cfg, &mut io))?;
+        let errmsg = super::config::ErrmsgScope::new(&st.cfg);
         st.b_in_txn = true;
         // fts5TripCursors
         self.trip_cursors();
@@ -580,6 +582,7 @@ impl VtabModule for Fts5Table {
                 &mut row_out,
             )
         });
+        drop(errmsg);
         let tok_err = st.storage.tokenize_error();
         if tok_err && r.is_err() {
             st.b_tokenize_error = true;
@@ -612,6 +615,7 @@ impl VtabModule for Fts5Table {
         self.trip_cursors();
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
+        let _errmsg = super::config::ErrmsgScope::new(&st.cfg);
         st.ensure_loaded(ctx)?;
         with_io!(st, ctx, |cfg, idx, storage, io| storage
             .sync(cfg, idx, &mut io))?;
@@ -646,7 +650,8 @@ impl VtabModule for Fts5Table {
                     cfg.z_name.replace('\'', "''"),
                     z_new.replace('\'', "''")
                 ),
-            );
+            )
+            .map_err(super::vtabio::prepare_error_code)?;
             let wp = ctx.writer(st.i_db)?;
             crate::vtab::vm_shadow::rename_table(
                 wp,
@@ -1368,8 +1373,11 @@ impl Fts5Table {
                 if b_desc { "DESC" } else { "ASC" }
             );
             drop(st);
-            crate::vtab::vm_internal::auth_prepare_exec(ctx, i_db, &sql);
+            crate::vtab::vm_internal::auth_prepare_exec(ctx, i_db, &sql)?;
         }
+        // The rows come from that nested statement, whose error reaches
+        // this one as a result code alone.
+        let _errmsg = super::config::ErrmsgScope::set(&self.st.borrow().cfg, false);
         let src = Rc::new(RefCell::new(CsrState::new(n_col)));
         let id = self.global.register(&src);
         let rank_fn = self.find_rank_function(ctx, c)?;
@@ -1475,7 +1483,7 @@ impl Fts5Table {
             let e = c.stmt_type();
             let mut st = self.st.borrow_mut();
             let slot = with_io!(&mut *st, ctx, |cfg, idx, storage, io| io
-                .storage_stmt_take(cfg, e));
+                .storage_stmt_take(cfg, e))?;
             c.p_stmt = Some((e, slot));
         }
         if c.csrflags & FTS5CSR_REQUIRE_CONTENT != 0 {
@@ -1664,6 +1672,7 @@ impl VtabCursor for Fts5Cursor {
         argv: &mut [Mem],
     ) -> Result<()> {
         let tab = self.tab.clone();
+        let _errmsg = super::config::ErrmsgScope::new(&tab.st.borrow().cfg);
         {
             let mut st = tab.st.borrow_mut();
             if st.b_tokenize_error {
@@ -1849,7 +1858,7 @@ impl VtabCursor for Fts5Cursor {
         let e_stmt = c.stmt_type();
         let rows = with_io!(&mut *st, ctx, |cfg, idx, storage, io| {
             // sqlite3Fts5StorageStmt: the cursor takes the statement.
-            c.p_stmt = Some((e_stmt, io.storage_stmt_take(cfg, e_stmt)));
+            c.p_stmt = Some((e_stmt, io.storage_stmt_take(cfg, e_stmt)?));
             if let Some(eq) = p_rowid_eq {
                 let mut m = eq.clone();
                 if super::config::numeric_type_is_int(&mut m) {
@@ -1910,6 +1919,9 @@ impl VtabCursor for Fts5Cursor {
             }
         } else if !ctx.nochange && e_content != FTS5_CONTENT_NONE {
             if c.e_plan < FTS5_PLAN_SCAN || c.sorter.is_some() {
+                // `pConfig->pzErrmsg = &pTab->p.base.zErrMsg` before
+                // fts5SeekCursor.
+                let _errmsg = super::config::ErrmsgScope::new(&tab.st.borrow().cfg);
                 tab.seek_cursor(ctx, &mut c)?;
             }
             let v = c

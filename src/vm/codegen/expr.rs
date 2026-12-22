@@ -223,6 +223,25 @@ pub fn sqlite3_binary_compare_coll_seq(
     }
 }
 
+/// `sqlite3GetCollSeq`'s failure as SQLite raises it: a missing collating
+/// sequence is a `sqlite3ErrorMsg` (the message replaces any earlier one)
+/// and coding goes on with no sequence, so a later error of the same
+/// statement is the one reported (or a `pParse->nErr` check stops it).
+pub(super) fn record_coll_error(
+    p: &mut Parse,
+    r: Result<Option<CollSeq>>,
+) -> Result<Option<CollSeq>> {
+    match r {
+        Err(Error::Error(m)) if m.starts_with("no such collation sequence: ") => {
+            p.z_err_msg = Some(m);
+            // (sqlite3ErrorMsg: the message has no position.)
+            p.err_offset = super::resolve::ErrOffset::None;
+            Ok(None)
+        }
+        r => r,
+    }
+}
+
 /// `sqlite3ExprCompareCollSeq`.
 pub fn sqlite3_expr_compare_coll_seq(p: &Parse, e: &Expr) -> Result<Option<CollSeq>> {
     if e.has(EP_Commuted) {
@@ -251,10 +270,11 @@ fn code_compare(
         return Ok(0);
     }
     let p4 = if is_commuted {
-        sqlite3_binary_compare_coll_seq(p, right, Some(left))?
+        sqlite3_binary_compare_coll_seq(p, right, Some(left))
     } else {
-        sqlite3_binary_compare_coll_seq(p, left, Some(right))?
+        sqlite3_binary_compare_coll_seq(p, left, Some(right))
     };
+    let p4 = record_coll_error(p, p4)?;
     let p5 = binary_compare_p5(left, right, jump_if_null);
     let addr =
         p.v.add_op4(opcode, in2, dest, in1, p4.map_or(P4::NotUsed, P4::CollSeq));

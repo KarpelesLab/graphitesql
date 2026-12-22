@@ -13,6 +13,7 @@
 //! points.
 
 use super::table::Fts3Tab;
+use crate::error::Result;
 use crate::value::Value;
 use crate::vm::codegen::vtab::VtabCtx;
 use crate::vtab::vm_internal::{StmtSlot, auth_prepare};
@@ -128,7 +129,15 @@ impl Fts3Tab {
 
     /// `fts3SqlStmt(p, e, …)`: statement `e` of `aStmt[]` is used
     /// (prepared, for the authorizer, unless prepared and current).
-    pub(crate) fn auth_stmt(&mut self, ctx: &mut VtabCtx<'_, '_>, e: usize, vars: &[Value]) {
+    ///
+    /// A denied prepare fails it with `SQLITE_AUTH`: fts3 reports the code
+    /// alone, whose message is `authorization denied`.
+    pub(crate) fn auth_stmt(
+        &mut self,
+        ctx: &mut VtabCtx<'_, '_>,
+        e: usize,
+        vars: &[Value],
+    ) -> Result<()> {
         if self.auth.stmts.len() <= e {
             self.auth.stmts.resize(40, StmtSlot::default());
             self.auth.binds.resize(40, Vec::new());
@@ -147,10 +156,12 @@ impl Fts3Tab {
         if !self.auth.stmts[e].is_prepared() {
             self.auth.binds[e].clear();
         }
-        self.auth.stmts[e].prepare(ctx, i_db, || sql.clone());
+        self.auth.stmts[e]
+            .prepare(ctx, i_db, || sql.clone())
+            .map_err(auth_denied)?;
         let sens = bind_sensitive(e);
         if sens.is_empty() {
-            return;
+            return Ok(());
         }
         let old = &mut self.auth.binds[e];
         old.resize(vars.len().max(old.len()), None);
@@ -164,27 +175,30 @@ impl Fts3Tab {
             old[i] = new;
         }
         if expired {
-            auth_prepare(ctx, i_db, &sql);
+            auth_prepare(ctx, i_db, &sql).map_err(auth_denied)?;
         }
+        Ok(())
     }
 
     /// `fts3ContentColumns`'s `SELECT * FROM %Q.%Q` (xCreate / xConnect
     /// of a `content=` table declared without columns).
-    pub(crate) fn auth_content_cols(&self, ctx: &mut VtabCtx<'_, '_>) {
+    pub(crate) fn auth_content_cols(&self, ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
         if let (true, Some(c)) = (self.auth.content_cols, &self.z_content_tbl) {
             let sql = format!("SELECT * FROM {}.{}", qq(&self.auth_db(ctx)), qq(c));
-            auth_exec(ctx, &sql);
+            auth_exec(ctx, &sql)?;
         }
+        Ok(())
     }
 
     /// A statement prepared to be run once (`sqlite3Fts3PrepareStmt`).
-    pub(crate) fn auth_once(&self, ctx: &mut VtabCtx<'_, '_>, sql: &str) {
-        auth_prepare(ctx, self.i_db, sql);
+    pub(crate) fn auth_once(&self, ctx: &mut VtabCtx<'_, '_>, sql: &str) -> Result<()> {
+        auth_prepare(ctx, self.i_db, sql).map_err(auth_denied)
     }
 
     /// A statement run by `sqlite3_exec` (or a plain `sqlite3_prepare`).
-    pub(crate) fn auth_exec(&self, ctx: &mut VtabCtx<'_, '_>, sql: &str) {
-        auth_exec(ctx, sql);
+    /// (fts3DbExec keeps the code of a failure alone.)
+    pub(crate) fn auth_exec(&self, ctx: &mut VtabCtx<'_, '_>, sql: &str) -> Result<()> {
+        auth_exec(ctx, sql).map_err(auth_denied)
     }
 
     /// `fts3CursorSeekStmt`: the cursor holding `held` (its statement, if
@@ -194,14 +208,15 @@ impl Fts3Tab {
         &mut self,
         ctx: &mut VtabCtx<'_, '_>,
         held: &mut Option<StmtSlot>,
-    ) {
+    ) -> Result<()> {
         let mut s = match held.take() {
             Some(s) => s,
             None => core::mem::take(&mut self.auth.seek),
         };
         let sql = format!("SELECT {} WHERE rowid = ?", self.auth_read_exprlist(ctx));
-        s.prepare(ctx, self.i_db, || sql);
+        let r = s.prepare(ctx, self.i_db, || sql).map_err(auth_denied);
         *held = Some(s);
+        r
     }
 
     /// `fts3CursorFinalizeStmt`: the cursor's lookup statement goes back
@@ -213,6 +228,22 @@ impl Fts3Tab {
             self.auth.seek = s;
         }
     }
+}
+
+/// A statement fts3 failed to prepare: its result code, which fts3 returns
+/// without a message of its own (`SQLITE_AUTH`, or `SQLITE_ERROR` for a
+/// function the authorizer refused).
+pub(crate) fn auth_denied(e: crate::error::Error) -> crate::error::Error {
+    let refused_function = matches!(
+        &e,
+        crate::error::Error::Error(m) | crate::error::Error::ErrorAt(m, _)
+            if m.starts_with("not authorized to use function")
+    );
+    crate::error::Error::Error(String::from(if refused_function {
+        "SQL logic error"
+    } else {
+        "authorization denied"
+    }))
 }
 
 /// `azSql[e]` of `fts3SqlStmt`, as the C code formats it.
@@ -323,18 +354,8 @@ fn sql_text(e: usize, db: &str, name: &str, read_exprlist: &str, write_exprlist:
 /// [`auth_prepare`], but without `SQLITE_PREPARE_FROM_DDL` (the DDL
 /// fts3DbExec runs, `ALTER TABLE … RENAME` included, uses the internal
 /// functions a statement from the schema may not).
-pub(crate) fn auth_exec(ctx: &mut VtabCtx<'_, '_>, sql: &str) {
-    let Some(host) = ctx.env.func_host else {
-        return;
-    };
-    let Some(cb) = host.vtab_auth_take() else {
-        return;
-    };
-    let auth = crate::vm::codegen::auth::Authorizer::new(cb);
-    let _ = compile_exec(ctx, sql, auth.clone());
-    if let Some(cb) = auth.into_inner() {
-        host.vtab_auth_restore(cb);
-    }
+pub(crate) fn auth_exec(ctx: &mut VtabCtx<'_, '_>, sql: &str) -> Result<()> {
+    crate::vtab::vm_internal::auth_compile(ctx, |ctx, auth| compile_exec(ctx, sql, auth))
 }
 
 /// Compile `sql` against the schemas of the module call's databases, as

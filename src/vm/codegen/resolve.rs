@@ -1379,23 +1379,7 @@ pub fn check_index_self_ref(
     // land in its program; the subquery is an error anyway).
     let mut x = super::select::sqlite3_run_parser(p, |p| expr_from_ast(e, &mut p.vars))?;
     // sqlite3 reports the errors of a function call of an index (misuse,
-    // non-deterministic) with no source position (`EP_FromDDL`, set on
-    // TK_FUNCTION nodes for a table outside TEMP: NC_FromDDL).
-    fn no_func_offsets(e: &mut Expr) {
-        if e.op == TK_FUNCTION {
-            e.flags |= EP_Reduced;
-        }
-        for c in [e.p_left.as_deref_mut(), e.p_right.as_deref_mut()]
-            .into_iter()
-            .flatten()
-        {
-            no_func_offsets(c);
-        }
-        if let Some(l) = e.x_list.as_mut() {
-            l.a.iter_mut()
-                .for_each(|it| no_func_offsets(&mut it.p_expr));
-        }
-    }
+    // non-deterministic) with no source position.
     if tab.i_db != 1 {
         no_func_offsets(&mut x);
     }
@@ -1416,5 +1400,24 @@ pub fn check_index_self_ref(
     match &p.z_err_msg {
         Some(m) => Err(Error::Error(m.clone())),
         None => Ok(()),
+    }
+}
+
+/// `NC_FromDDL` (`sqlite3ResolveSelfReference` of a table outside TEMP):
+/// every TK_FUNCTION node is `EP_FromDDL`, so the errors raised at a call
+/// (misuse, argument count, non-deterministic, …) carry no source position.
+pub(super) fn no_func_offsets(e: &mut Expr) {
+    if e.op == TK_FUNCTION {
+        e.flags |= EP_Reduced;
+    }
+    for c in [e.p_left.as_deref_mut(), e.p_right.as_deref_mut()]
+        .into_iter()
+        .flatten()
+    {
+        no_func_offsets(c);
+    }
+    if let Some(l) = e.x_list.as_mut() {
+        l.a.iter_mut()
+            .for_each(|it| no_func_offsets(&mut it.p_expr));
     }
 }

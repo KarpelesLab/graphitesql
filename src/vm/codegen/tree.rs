@@ -908,7 +908,7 @@ fn expr_from_ast_boxed(e: &ast::Expr, vars: &mut VarList) -> Result<Box<Expr>> {
         x = match node {
             A::Binary { right, .. } => {
                 let r = expr_from_ast_boxed(right, vars)?;
-                expr_binary_boxed(node, x, r)?
+                expr_binary_boxed(node, x, r, vars)?
             }
             _ => expr_wrap_boxed(node, x, vars)?,
         };
@@ -926,8 +926,13 @@ fn expr_node_boxed(e: &ast::Expr, vars: &mut VarList) -> Result<Box<Expr>> {
 // The operands stay on the heap between the recursion's frames.
 #[allow(clippy::boxed_local)]
 #[inline(never)]
-fn expr_binary_boxed(e: &ast::Expr, l: Box<Expr>, r: Box<Expr>) -> Result<Box<Expr>> {
-    Ok(Box::new(expr_binary_from_ast(e, *l, *r)?))
+fn expr_binary_boxed(
+    e: &ast::Expr,
+    l: Box<Expr>,
+    r: Box<Expr>,
+    vars: &VarList,
+) -> Result<Box<Expr>> {
+    Ok(Box::new(expr_binary_from_ast(e, *l, *r, vars)?))
 }
 
 /// [`expr_wrap_from_ast`] onto the heap.
@@ -980,9 +985,9 @@ fn expr_wrap_from_ast(e: &ast::Expr, x: Expr, vars: &mut VarList) -> Result<Expr
 
 /// The binary-operator node `e` over its built operands `l` and `r`.
 #[inline(never)]
-fn expr_binary_from_ast(e: &ast::Expr, l: Expr, r: Expr) -> Result<Expr> {
+fn expr_binary_from_ast(e: &ast::Expr, l: Expr, r: Expr, vars: &VarList) -> Result<Expr> {
     use ast::{BinaryOp as B, Expr as A};
-    let A::Binary { op, .. } = e else {
+    let A::Binary { op, span, .. } = e else {
         unreachable!("binary")
     };
     Ok({
@@ -1020,6 +1025,9 @@ fn expr_binary_from_ast(e: &ast::Expr, l: Expr, r: Expr) -> Result<Expr> {
                     list.append(l);
                     let mut f = expr_function(Some(list), name, false)?;
                     f.flags |= EP_InfixFunc;
+                    // `sqlite3ExprFunction(pParse, pList, &OP, 0)`: at the
+                    // operator token.
+                    set_token_offset(&mut f, *span, vars);
                     return Ok(f);
                 }
                 B::JsonExtract | B::JsonExtractText => {
@@ -1032,7 +1040,9 @@ fn expr_binary_from_ast(e: &ast::Expr, l: Expr, r: Expr) -> Result<Expr> {
                     let mut list = ExprList::default();
                     list.append(l);
                     list.append(r);
-                    return expr_function(Some(list), name, false);
+                    let mut f = expr_function(Some(list), name, false)?;
+                    set_token_offset(&mut f, *span, vars);
+                    return Ok(f);
                 }
             };
             // binaryToUnaryIfNull: `x IS NULL` → TK_ISNULL, `x IS NOT NULL`

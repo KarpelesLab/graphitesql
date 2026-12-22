@@ -756,7 +756,12 @@ pub fn sqlite3_pragma(p: &mut Parse, pr: &ast::Pragma) -> Result<()> {
     // sqlite3_file_control on a database with no b-tree is SQLITE_ERROR,
     // which fails the statement without a message.
     if has_id2 && i_db == 1 && !p.ddl.temp_open && p.explain != 0 {
-        return Err(Error::Error(String::from("SQL logic error")));
+        // (`sqlite3Error(db, rc)`: the error offset stays as the last
+        // failed prepare left it.)
+        return Err(Error::ErrorAt(
+            String::from("SQL logic error"),
+            super::PRIOR_ERR_OFFSET,
+        ));
     }
     // An unknown pragma is a no-op (sqlite3_file_control is not ported:
     // graphitesql's VFS handles no pragmas).

@@ -107,6 +107,11 @@ pub struct DdlParse {
     pub eqp: bool,
     /// Compiling for `EXPLAIN` (nothing runs; added at the end).
     pub explain: bool,
+    /// Set when the compile opened the TEMP database although nothing runs
+    /// (output): `sqlite3OpenTempDatabase` skips the open under `EXPLAIN`,
+    /// but a nested statement (`sqlite3NestedParse` zeroes
+    /// `pParse->explain`) that names TEMP opens it at once.
+    pub temp_opened: Rc<core::cell::Cell<bool>>,
 }
 
 impl Default for DdlParse {
@@ -132,6 +137,7 @@ impl Default for DdlParse {
             trigger_steps_limit: 1_000_000,
             eqp: false,
             explain: false,
+            temp_opened: Rc::default(),
         }
     }
 }
@@ -717,6 +723,7 @@ fn after_error_part(e: &ast::Expr) -> Option<ast::Expr> {
                 op: op @ (ast::BinaryOp::JsonExtract | ast::BinaryOp::JsonExtractText),
                 left,
                 right,
+                span,
             } => {
                 let mut v = args(&[(**left).clone(), (**right).clone()]);
                 let r = v.pop().expect("two");
@@ -726,6 +733,7 @@ fn after_error_part(e: &ast::Expr) -> Option<ast::Expr> {
                         op: *op,
                         left: alloc::boxed::Box::new(l),
                         right: alloc::boxed::Box::new(r),
+                        span: *span,
                     }),
                     false,
                 )
@@ -925,7 +933,12 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
                             }
                             e => e,
                         };
-                        let x = super::tree::expr_from_ast(e, &mut p.vars)?;
+                        let mut x = super::tree::expr_from_ast(e, &mut p.vars)?;
+                        // NC_FromDDL: a table outside TEMP reports the
+                        // errors of its calls with no position.
+                        if i_db != 1 {
+                            super::resolve::no_func_offsets(&mut x);
+                        }
                         let r = resolve_self_reference_expr(p, &tab, x, super::resolve::NC_IdxExpr);
                         // (An error the walk went on after still fails it.)
                         if let Some(e) = r.err().or_else(|| p.z_err_msg.clone().map(Error::Error)) {

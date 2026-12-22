@@ -1109,7 +1109,7 @@ fn window_arg_count(w: &Window) -> i32 {
 }
 
 /// `sqlite3KeyInfoFromExprList(pParse, list, 0, 0)`.
-fn key_info(p: &Parse, list: &ExprList) -> Result<Rc<KeyInfo>> {
+fn key_info(p: &mut Parse, list: &ExprList) -> Result<Rc<KeyInfo>> {
     Ok(Rc::new(super::select::sqlite3_key_info_from_expr_list(
         p, list, 0, 0,
     )?))

@@ -1097,10 +1097,16 @@ impl Expr {
 impl Clone for Expr {
     fn clone(&self) -> Self {
         match self {
-            Expr::Binary { op, left, right } => Expr::Binary {
+            Expr::Binary {
+                op,
+                left,
+                right,
+                span,
+            } => Expr::Binary {
                 op: *op,
                 left: left.clone(),
                 right: right.clone(),
+                span: *span,
             },
             Expr::Unary { op, expr } => Expr::Unary {
                 op: *op,
@@ -1136,10 +1142,16 @@ impl Expr {
                 op: *op,
                 expr: expr.clone(),
             },
-            Expr::Binary { op, left, right } => Expr::Binary {
+            Expr::Binary {
+                op,
+                left,
+                right,
+                span,
+            } => Expr::Binary {
                 op: *op,
                 left: left.clone(),
                 right: right.clone(),
+                span: *span,
             },
             Expr::Function {
                 name,
@@ -1330,6 +1342,11 @@ pub enum Expr {
         left: Box<Expr>,
         /// Right operand.
         right: Box<Expr>,
+        /// The operator token's source span, when parsed from SQL text:
+        /// SQLite builds `LIKE`, `GLOB`, `->` and `->>` as calls named by
+        /// that token (`sqlite3ExprFunction`), which is where an error at
+        /// the call points. Does not affect equality.
+        span: Span,
     },
     /// A function call.
     Function {

@@ -8,7 +8,8 @@
 **   - collations: replacing or deleting a sequence while statements run
 **     (SQLITE_BUSY), an index deactivated for a missing sequence staying so
 **     until the schema reloads, the collation-needed callback at prepare;
-**   - the authorizer calls of the FTS3 / FTS5 modules' internal statements;
+**   - the authorizer calls of the FTS3 / FTS5 modules' internal statements,
+**     and a denied internal statement failing the module's operation;
 **   - PRAGMA journal_mode=OFF on an in-memory database.
 **
 ** Usage: api_diff DIR (a scratch directory for database files).
@@ -221,10 +222,72 @@ static void readonly(void) {
   sqlite3_close(db);
 }
 
+/* An authorizer denying action `deny_code` on the object named `deny_name`
+** (its first or second argument). */
+static int deny_code;
+static const char *deny_name;
+static int deny_auth(void *p, int code, const char *a1, const char *a2,
+                     const char *db, const char *ctx) {
+  (void)p; (void)db; (void)ctx;
+  if (deny_name && code == deny_code &&
+      ((a1 && !strcmp(a1, deny_name)) || (a2 && !strcmp(a2, deny_name))))
+    return SQLITE_DENY;
+  return SQLITE_OK;
+}
+
+static void fts_denied(void) {
+  static const struct { const char *mod; int code; const char *name; } cases[] = {
+    {"fts5", SQLITE_READ, "f_content"}, {"fts5", SQLITE_INSERT, "f_content"},
+    {"fts5", SQLITE_DELETE, "f_content"}, {"fts5", SQLITE_READ, "f_docsize"},
+    {"fts5", SQLITE_INSERT, "f_docsize"}, {"fts5", SQLITE_READ, "f_config"},
+    {"fts5", SQLITE_READ, "f_idx"}, {"fts5", SQLITE_INSERT, "f_idx"},
+    {"fts5", SQLITE_PRAGMA, "data_version"}, {"fts5", SQLITE_FUNCTION, "bm25"},
+    {"fts5", SQLITE_ALTER_TABLE, "f_data"},
+    {"fts4", SQLITE_READ, "f_content"}, {"fts4", SQLITE_INSERT, "f_content"},
+    {"fts4", SQLITE_DELETE, "f_content"}, {"fts4", SQLITE_READ, "f_segdir"},
+    {"fts4", SQLITE_INSERT, "f_segdir"}, {"fts4", SQLITE_READ, "f_segments"},
+    {"fts4", SQLITE_INSERT, "f_stat"}, {"fts4", SQLITE_PRAGMA, "page_size"},
+    {"fts4", SQLITE_SAVEPOINT, "fts3"}, {"fts4", SQLITE_FUNCTION, "max"},
+    {"fts4", SQLITE_ALTER_TABLE, "f_segdir"}, {0, 0, 0}};
+  static const char *fts5_sql[] = {
+    "SELECT * FROM f WHERE f MATCH 'y'",
+    "SELECT * FROM f WHERE f MATCH 'y' ORDER BY rank", "INSERT INTO f VALUES('w')",
+    "SELECT * FROM f", "UPDATE f SET a='q' WHERE rowid=2",
+    "DELETE FROM f WHERE rowid=1", "INSERT INTO f(f) VALUES('integrity-check')",
+    "INSERT INTO f(f) VALUES('rebuild')", "ALTER TABLE f RENAME TO g", 0};
+  static const char *fts4_sql[] = {
+    "SELECT * FROM f WHERE f MATCH 'y'", "INSERT INTO f VALUES('w')",
+    "SELECT * FROM f", "UPDATE f SET a='q' WHERE rowid=2",
+    "DELETE FROM f WHERE rowid=1", "SELECT optimize(f) FROM f LIMIT 1",
+    "INSERT INTO f(f) VALUES('rebuild')", "ALTER TABLE f RENAME TO g", 0};
+  int i, j;
+  printf("fts: denied internal statements\n");
+  for (i = 0; cases[i].mod; i++) {
+    sqlite3 *db;
+    char sql[200];
+    const char **q = strcmp(cases[i].mod, "fts5") ? fts4_sql : fts5_sql;
+    sqlite3_open(":memory:", &db);
+    snprintf(sql, sizeof sql,
+             "CREATE VIRTUAL TABLE f USING %s(a);"
+             "INSERT INTO f VALUES('x y'); INSERT INTO f VALUES('y z');",
+             cases[i].mod);
+    exec(db, sql);
+    printf(" %s: deny %d %s\n", cases[i].mod, cases[i].code, cases[i].name);
+    deny_code = cases[i].code;
+    deny_name = cases[i].name;
+    sqlite3_set_authorizer(db, deny_auth, 0);
+    for (j = 0; q[j]; j++) rows(db, q[j]);
+    sqlite3_set_authorizer(db, 0, 0);
+    rows(db, "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY 1");
+    sqlite3_close(db);
+  }
+}
+
 int main(int argc, char **argv) {
   snprintf(dir, sizeof dir, "%s", argc > 1 ? argv[1] : ".");
   collations();
   journal_mode();
   readonly();
+  fts_denied();
   return 0;
 }

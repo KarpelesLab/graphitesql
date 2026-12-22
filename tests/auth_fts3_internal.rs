@@ -116,6 +116,19 @@ DROP TABLE g;
 "#,
     ),
     (
+        // `SELECT optimize(t)` is authorized once (it runs on the write
+        // path, which prepares it).
+        "d2_optimize",
+        r#"CREATE VIRTUAL TABLE t USING fts4(a);
+INSERT INTO t VALUES('x y');
+.auth on
+SELECT optimize(t) FROM t;
+SELECT optimize(t) FROM t;
+INSERT INTO t VALUES('z');
+SELECT optimize(t) FROM t WHERE rowid=1;
+"#,
+    ),
+    (
         "e_contentcols",
         r#"CREATE TABLE src(a, b);
 INSERT INTO src VALUES('one two', 'three');
@@ -253,4 +266,93 @@ fn literal_create_insert_match() {
         .filter(|l| !l.contains("sqlite_master"))
         .collect();
     assert_eq!(got, LITERAL);
+}
+
+/// The outcome of `sql` on `c`: its rows (`|`-joined), or the message of
+/// its error.
+fn outcome(c: &mut graphitesql::Connection, sql: &str) -> String {
+    let r = if sql.starts_with("SELECT") && !sql.contains("optimize(") {
+        c.query(sql)
+    } else if sql.starts_with("ALTER") {
+        c.execute(sql).map(|_| graphitesql::QueryResult::default())
+    } else {
+        c.execute_returning(sql, &graphitesql::Params::default())
+    };
+    match r {
+        Ok(r) => r
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|v| match v {
+                        graphitesql::Value::Text(t) => t.to_string(),
+                        v => format!("{v:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Err(graphitesql::Error::Error(m) | graphitesql::Error::ErrorAt(m, _)) => m,
+        Err(e) => e.to_string(),
+    }
+}
+
+/// A denied internal statement fails fts3's operation with its result code
+/// alone, as in SQLite 3.55 (tests/capi/api_diff.c checks the same against
+/// the library); a failed commit drops the pending terms.
+#[test]
+fn denied_internal_statement_fails_the_operation() {
+    let run = |deny: (i32, &'static str), sqls: &[&str]| -> Vec<String> {
+        let mut c = graphitesql::Connection::open_memory().unwrap();
+        c.execute("CREATE VIRTUAL TABLE f USING fts4(a)").unwrap();
+        c.execute("INSERT INTO f VALUES('x y')").unwrap();
+        c.execute("INSERT INTO f VALUES('y z')").unwrap();
+        c.set_authorizer(move |code, a1, a2, _db, _ctx| {
+            i32::from(code == deny.0 && (a1 == Some(deny.1) || a2 == Some(deny.1)))
+        });
+        sqls.iter().map(|s| outcome(&mut c, s)).collect()
+    };
+    assert_eq!(
+        run(
+            (20, "f_segdir"),
+            &[
+                "SELECT * FROM f WHERE f MATCH 'y'",
+                "INSERT INTO f VALUES('w')",
+                "SELECT * FROM f",
+                "SELECT optimize(f) FROM f LIMIT 1",
+                "INSERT INTO f(f) VALUES('rebuild')",
+                "ALTER TABLE f RENAME TO g",
+                "SELECT count(*) FROM g",
+            ]
+        ),
+        [
+            "authorization denied",
+            "authorization denied",
+            "x y,y z",
+            "authorization denied",
+            "authorization denied",
+            "",
+            "Integer(2)"
+        ]
+    );
+    // A refused function is the SQLITE_ERROR of its prepare.
+    assert_eq!(
+        run(
+            (31, "max"),
+            &[
+                "INSERT INTO f VALUES('w')",
+                "SELECT * FROM f WHERE f MATCH 'y'"
+            ]
+        ),
+        ["SQL logic error", "x y,y z"]
+    );
+    assert_eq!(
+        run((26, "f_segdir"), &["ALTER TABLE f RENAME TO g"]),
+        ["authorization denied"]
+    );
+    assert_eq!(
+        run((32, "fts3"), &["SELECT optimize(f) FROM f LIMIT 1"]),
+        ["authorization denied"]
+    );
 }

@@ -148,7 +148,7 @@ impl Connection {
     }
 
     pub(super) fn vm_has_aux_dbs(&self) -> bool {
-        self.temp_db.is_some() || !self.attached.is_empty()
+        self.temp_open() || !self.attached.is_empty()
     }
 
     /// `db->aDb[1..]` read-only (a query's run-time databases).
@@ -344,7 +344,7 @@ impl Connection {
             )
             .chain(self.attached.iter().map(|d| d.schema.objects().to_vec()))
             .collect(),
-            temp_open: self.temp_db.is_some(),
+            temp_open: self.temp_open(),
             pragma_conn: matches!(stmt, Statement::Pragma(_)).then(|| self.vm_pragma_conn()),
             tbl_hash_order: self.vm_tbl_hash_order(),
             column_limit: self.limit_value(crate::limits::COLUMN),
@@ -371,7 +371,31 @@ impl Connection {
             colls: Some(self.vm_collations()),
             from_ddl: false,
         };
-        vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx)
+        let temp_opened = Rc::clone(&ctx.ddl.temp_opened);
+        let r = vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx);
+        if temp_opened.get() {
+            self.vm_note_temp_opened();
+        }
+        r
+    }
+
+    /// Whether the TEMP database is open (`db->aDb[1].pBt != 0`): created,
+    /// or opened by a compile that ran nothing (see
+    /// [`vm_note_temp_opened`](Self::vm_note_temp_opened)).
+    pub(super) fn temp_open(&self) -> bool {
+        self.temp_db.is_some() || self.temp_pending.get()
+    }
+
+    /// A compile opened the TEMP database (`sqlite3OpenTempDatabase` from a
+    /// nested statement, even under `EXPLAIN`). Opening it needs the
+    /// connection mutably, so it is only marked open here: it reports as
+    /// open (`database_list`, `PRAGMA temp.x`) and is created empty the
+    /// first time a statement stores into it.
+    fn vm_note_temp_opened(&self) {
+        if !self.temp_open() {
+            self.temp_pending.set(true);
+            self.vm_aux_gen.set(self.vm_aux_gen.get() + 1);
+        }
     }
 
     /// The VM's `EXPLAIN` listing of a non-query, non-DML statement, when it
@@ -993,7 +1017,7 @@ impl Connection {
                 ]];
                 // `temp` occupies seq 1 once it exists; attached databases
                 // begin at seq 2.
-                if self.temp_db.is_some() {
+                if self.temp_open() {
                     rows.push(alloc::vec![Value::Integer(1), text("temp"), text("")]);
                 }
                 for (i, db) in self.attached.iter().enumerate() {

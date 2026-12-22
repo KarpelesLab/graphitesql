@@ -180,11 +180,12 @@ impl<'c, 'a, 'e> VtabIo<'c, 'a, 'e> {
         &mut self,
         slot: impl FnOnce(&mut Fts5Stmts) -> &mut StmtSlot,
         sql: impl FnOnce(&str, &str) -> String,
-    ) {
+    ) -> Result<()> {
         let mut stmts = self.cache.stmts.borrow_mut();
         let s = slot(&mut stmts);
         let (db, name) = (self.z_db(), String::from(self.z_name));
-        s.prepare(self.ctx, self.i_db, || sql(&q(&db), &q(&name)));
+        s.prepare(self.ctx, self.i_db, || sql(&q(&db), &q(&name)))
+            .map_err(prepare_error_code)
     }
 
     /// The text of `Fts5Storage` statement `e_stmt` (`fts5StorageGetStmt`).
@@ -255,20 +256,23 @@ impl<'c, 'a, 'e> VtabIo<'c, 'a, 'e> {
     }
 
     /// `fts5StorageGetStmt`: use cached storage statement `e_stmt`.
-    pub fn storage_stmt(&mut self, cfg: &Fts5Config, e_stmt: usize) {
+    pub fn storage_stmt(&mut self, cfg: &Fts5Config, e_stmt: usize) -> Result<()> {
         let sql = self.storage_sql(cfg, e_stmt);
         let mut stmts = self.cache.stmts.borrow_mut();
-        stmts.storage[e_stmt].prepare(self.ctx, self.i_db, || sql);
+        stmts.storage[e_stmt]
+            .prepare(self.ctx, self.i_db, || sql)
+            .map_err(|e| storage_prepare_error(cfg, e_stmt, e))
     }
 
     /// `sqlite3Fts5StorageStmt`: take cached storage statement `e_stmt`
     /// for a cursor (prepared if needed); give it back with
     /// [`storage_stmt_release`].
-    pub fn storage_stmt_take(&mut self, cfg: &Fts5Config, e_stmt: usize) -> StmtSlot {
+    pub fn storage_stmt_take(&mut self, cfg: &Fts5Config, e_stmt: usize) -> Result<StmtSlot> {
         let sql = self.storage_sql(cfg, e_stmt);
         let mut slot = core::mem::take(&mut self.cache.stmts.borrow_mut().storage[e_stmt]);
-        slot.prepare(self.ctx, self.i_db, || sql);
-        slot
+        slot.prepare(self.ctx, self.i_db, || sql)
+            .map_err(|e| storage_prepare_error(cfg, e_stmt, e))?;
+        Ok(slot)
     }
 
     /// [`stmt`](Self::stmt) for a statement whose parameter 1 (`segid=?`)
@@ -278,19 +282,21 @@ impl<'c, 'a, 'e> VtabIo<'c, 'a, 'e> {
         slot: impl FnOnce(&mut Fts5Stmts) -> &mut StmtSlot,
         segid: i32,
         sql: impl FnOnce(&str, &str) -> String,
-    ) {
+    ) -> Result<()> {
         let mut stmts = self.cache.stmts.borrow_mut();
         let s = slot(&mut stmts);
         let (db, name) = (self.z_db(), String::from(self.z_name));
         let small = u32::from(segid == 0 || segid == 1);
-        s.prepare_bound(self.ctx, self.i_db, || sql(&q(&db), &q(&name)), 1, small);
+        s.prepare_bound(self.ctx, self.i_db, || sql(&q(&db), &q(&name)), 1, small)
+            .map_err(prepare_error_code)
     }
 
     /// `sqlite3_prepare` of a statement run once (`sql` as for
     /// [`stmt`](Self::stmt)).
-    pub fn stmt_once(&mut self, sql: impl FnOnce(&str, &str) -> String) {
+    pub fn stmt_once(&mut self, sql: impl FnOnce(&str, &str) -> String) -> Result<()> {
         let (db, name) = (self.z_db(), String::from(self.z_name));
-        crate::vtab::vm_internal::auth_prepare(self.ctx, self.i_db, &sql(&q(&db), &q(&name)));
+        crate::vtab::vm_internal::auth_prepare(self.ctx, self.i_db, &sql(&q(&db), &q(&name)))
+            .map_err(prepare_error_code)
     }
 
     /// Set `db->lastRowid` the way a nested INSERT into a rowid table does.
@@ -493,7 +499,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
         self.stmt(
             |s| &mut s.writer,
             |db, name| format!("REPLACE INTO '{db}'.'{name}_data'(id, block) VALUES(?,?)"),
-        );
+        )?;
         let root = Self::need(self.roots()?.data)?;
         self.insert_rowid_table(root, Some(id), &[Value::Blob(block.to_vec())], true, "data")?;
         Ok(())
@@ -503,7 +509,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
         self.stmt(
             |s| &mut s.deleter,
             |db, name| format!("DELETE FROM '{db}'.'{name}_data' WHERE id>=? AND id<=?"),
-        );
+        )?;
         self.data_delete_range_raw(lo, hi)
     }
 
@@ -511,7 +517,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
         self.stmt(
             |s| &mut s.idx_writer,
             |db, name| format!("INSERT INTO '{db}'.'{name}_idx'(segid,term,pgno) VALUES(?,?,?)"),
-        );
+        )?;
         let root = Self::need(self.roots()?.idx)?;
         let enc = self.enc();
         let s = i64::from(segid);
@@ -547,7 +553,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
         self.stmt(
             |s| &mut s.idx_deleter,
             |db, name| format!("DELETE FROM '{db}'.'{name}_idx' WHERE segid=?"),
-        );
+        )?;
         let root = Self::need(self.roots()?.idx)?;
         let enc = self.enc();
         let rows = self.idx_seg_rows(root, segid)?;
@@ -567,7 +573,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
                     "SELECT pgno FROM '{db}'.'{name}_idx' WHERE segid=? AND term<=? ORDER BY term DESC LIMIT 1"
                 )
             },
-        );
+        )?;
         let root = Self::need(self.roots()?.idx)?;
         let s = i64::from(segid);
         let rows = self.idx_records(
@@ -587,7 +593,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
                     "SELECT pgno FROM '{db}'.'{name}_idx' WHERE segid=? AND term>? ORDER BY term ASC LIMIT 1"
                 )
             },
-        );
+        )?;
         let root = Self::need(self.roots()?.idx)?;
         let s = i64::from(segid);
         let t = term.to_vec();
@@ -608,7 +614,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
             |db, name| {
                 format!("DELETE FROM '{db}'.'{name}_idx' WHERE (segid, (pgno/2)) = (?1, ?2)")
             },
-        );
+        )?;
         let root = Self::need(self.roots()?.idx)?;
         let enc = self.enc();
         let rows = self.idx_seg_rows(root, segid)?;
@@ -629,7 +635,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
                     "UPDATE OR FAIL '{db}'.'{name}_idx' SET term=?1 WHERE (segid, (pgno/2)) = (?2, ?3)"
                 )
             },
-        );
+        )?;
         let root = Self::need(self.roots()?.idx)?;
         let enc = self.enc();
         let rows = self.idx_seg_rows(root, segid)?;
@@ -672,7 +678,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
                     "UPDATE '{db}'.'{name}_idx' SET pgno=(pgno & ~1) WHERE (segid, (pgno/2)) = (?1, ?2)"
                 )
             },
-        );
+        )?;
         let root = Self::need(self.roots()?.idx)?;
         let enc = self.enc();
         let rows = self.idx_seg_rows(root, segid)?;
@@ -702,7 +708,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
                 "SELECT segid, term, (pgno>>1), (pgno&1) FROM {}.'{name}_idx' WHERE segid={segid} ORDER BY 1, 2",
                 qq(&db)
             )
-        });
+        })?;
         let root = Self::need(self.roots()?.idx)?;
         Ok(self
             .idx_seg_rows(root, segid)?
@@ -719,7 +725,8 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
         let mut stmts = self.cache.stmts.borrow_mut();
         stmts
             .data_version
-            .prepare_no_cookie(self.ctx, self.i_db, || sql);
+            .prepare_no_cookie(self.ctx, self.i_db, || sql)
+            .map_err(prepare_error_code)?;
         drop(stmts);
         Ok(self.src()?.commit_token() as i64)
     }
@@ -728,7 +735,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
         self.stmt(
             |s| &mut s.storage[FTS5_STMT_REPLACE_CONFIG],
             |db, name| format!("REPLACE INTO '{db}'.'{name}_config' VALUES(?,?)"),
-        );
+        )?;
         self.config_write_raw(key, v)
     }
 
@@ -740,12 +747,12 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
                 qq(&db),
                 FTS5_CURRENT_VERSION_SECUREDELETE
             )
-        });
+        })?;
         self.config_write_raw("version", v)
     }
-    fn config_load_auth(&mut self) {
+    fn config_load_auth(&mut self) -> Result<()> {
         let db = self.z_db();
-        self.stmt_once(|_, name| format!("SELECT k, v FROM {}.'{name}_config'", qq(&db)));
+        self.stmt_once(|_, name| format!("SELECT k, v FROM {}.'{name}_config'", qq(&db)))
     }
 
     fn config_rows(&mut self) -> Result<Vec<(Value, Value)>> {
@@ -771,7 +778,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
                 q(suffix),
                 if without_rowid { " WITHOUT ROWID" } else { "" }
             )
-        });
+        })?;
         let z = format!("{}_{}", self.z_name, suffix);
         let sql = format!(
             "CREATE TABLE '{}'({}){}",
@@ -1177,6 +1184,45 @@ fn content_chain_is_recursive(src: &dyn PageSource, cfg: &Fts5Config) -> Result<
 }
 
 /// `FTS5_STMT_*`: the statements of `Fts5Storage.aStmt[]`.
+/// The error of an internal statement fts5 failed to prepare, reported by
+/// its result code alone (`fts5IndexPrepareStmt`, `sqlite3_exec`, …):
+/// `authorization denied` for `SQLITE_AUTH`, `SQL logic error` for the
+/// `SQLITE_ERROR` of a function the authorizer refused.
+pub(crate) fn prepare_error_code(e: Error) -> Error {
+    let refused_function = matches!(
+        &e,
+        Error::Error(m) | Error::ErrorAt(m, _) if m.starts_with("not authorized to use function")
+    );
+    Error::Error(String::from(if refused_function {
+        "SQL logic error"
+    } else {
+        "authorization denied"
+    }))
+}
+
+/// [`prepare_error_code`] for `Fts5Storage` statement `e_stmt`
+/// (`fts5StorageGetStmt`): those read by xFilter / xUpdate / xSync with
+/// `pzErrmsg` set keep the prepare's message (`sqlite3_errmsg`), as
+/// SQLite 3.55 reports it.
+fn storage_prepare_error(cfg: &Fts5Config, e_stmt: usize, e: Error) -> Error {
+    let keeps_message = matches!(
+        e_stmt,
+        FTS5_STMT_SCAN_ASC
+            | FTS5_STMT_SCAN_DESC
+            | FTS5_STMT_LOOKUP
+            | FTS5_STMT_LOOKUP2
+            | FTS5_STMT_DELETE_CONTENT
+            | FTS5_STMT_DELETE_DOCSIZE
+            | FTS5_STMT_LOOKUP_DOCSIZE
+            | FTS5_STMT_SCAN
+    );
+    if keeps_message && cfg.auth_errmsg.get() {
+        e
+    } else {
+        prepare_error_code(e)
+    }
+}
+
 pub(crate) const FTS5_STMT_SCAN_ASC: usize = 0;
 pub(crate) const FTS5_STMT_SCAN_DESC: usize = 1;
 pub(crate) const FTS5_STMT_LOOKUP: usize = 2;

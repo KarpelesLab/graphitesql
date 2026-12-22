@@ -412,7 +412,9 @@ pub fn expr(e: &Expr) -> String {
             };
             format!("{o}{}", expr(inner))
         }
-        Expr::Binary { op, left, right } => {
+        Expr::Binary {
+            op, left, right, ..
+        } => {
             format!("({} {} {})", expr(left), binary_op(*op), expr(right))
         }
         Expr::IsNull {

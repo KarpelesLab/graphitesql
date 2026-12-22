@@ -150,6 +150,12 @@ pub struct Parse {
     pub vtab_destroy: Vec<Rc<vtab::VTable>>,
 }
 
+/// The offset of an error SQLite raises with no message of its own
+/// (`sqlite3Error(db, rc)`, which leaves `db->errByteOffset` alone): the
+/// connection reports the offset of the previous statement's failed
+/// prepare, if that is the last thing that set it.
+pub const PRIOR_ERR_OFFSET: usize = usize::MAX - 1;
+
 /// `db->aDb[i]` (`struct Db`) of a database other than `main`.
 #[derive(Debug, Clone)]
 pub struct VmDb {
@@ -375,6 +381,12 @@ impl Parse {
 
     /// `sqlite3CodeVerifySchema`.
     pub fn code_verify_schema(&mut self, i_db: i32) {
+        // sqlite3OpenTempDatabase, the first time TEMP is named: under
+        // EXPLAIN only a nested statement (whose `pParse->explain` is 0)
+        // opens it; otherwise the run does.
+        if i_db == 1 && self.cookie_mask & 2 == 0 && self.nested > 0 && !self.ddl.temp_open {
+            self.ddl.temp_opened.set(true);
+        }
         self.cookie_mask |= 1 << i_db;
     }
     /// `sqlite3BeginWriteOperation`.

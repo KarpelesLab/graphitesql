@@ -240,6 +240,7 @@ fn lag_lead_offset_guard(off: Expr) -> Expr {
                 op: BinaryOp::Eq,
                 left: Box::new(cast("INTEGER")),
                 right: Box::new(cast("REAL")),
+                span: Span::none(),
             },
             off,
         )],
@@ -429,6 +430,7 @@ fn values_row_is_constant(row: &[Expr]) -> bool {
                 op: BinaryOp::Is | BinaryOp::IsNot,
                 left,
                 right,
+                ..
             } => matches!(**right, Expr::Literal(Literal::Null, _)) && constant(left),
             Expr::Binary { left, right, .. } => constant(left) && constant(right),
             Expr::IsNull { expr, .. } => constant(expr),
@@ -834,14 +836,14 @@ enum Pending {
     /// A prefix operator.
     Unary(UnaryOp),
     /// `left OP …`, with the left operand's height.
-    Binary(Expr, u32, BinaryOp),
+    Binary(Expr, u32, BinaryOp, Span),
     /// `left MATCH|REGEXP …` (function sugar), optionally negated.
-    FuncOp(Expr, u32, String, bool),
+    FuncOp(Expr, u32, String, bool, Span),
     /// `left GLOB …`, with the operator as written (it names the call of
     /// `GLOB … ESCAPE`).
-    Glob(Expr, u32, String),
+    Glob(Expr, u32, String, Span),
     /// `left NOT GLOB …`, likewise.
-    NotGlob(Expr, u32, String),
+    NotGlob(Expr, u32, String, Span),
     /// An open parenthesis; the row-value items before the current one and
     /// their maximum height.
     Paren(Vec<Expr>, u32),
@@ -5333,16 +5335,19 @@ impl Parser {
                 // operands (bounded recursion).
                 let (pending, cost) = match op {
                     InfixOp::Binary(BinaryOp::Glob) => {
+                        let span = self.next_span();
                         let Some(Token::Word(w)) = self.advance() else {
                             unreachable!("the GLOB keyword");
                         };
-                        (Pending::Glob(left, lh, w), 2)
+                        (Pending::Glob(left, lh, w, span), 2)
                     }
                     InfixOp::Binary(b) => {
+                        let span = self.next_span();
                         self.pos += 1;
-                        (Pending::Binary(left, lh, b), 2)
+                        (Pending::Binary(left, lh, b, span), 2)
                     }
                     InfixOp::Is => {
+                        let span = self.next_span();
                         self.pos += 1; // IS
                         let negated = self.eat_kw("not");
                         if self.eat_kw("null") {
@@ -5369,14 +5374,15 @@ impl Parser {
                             BinaryOp::IsNot
                         };
                         let cost = 2 + usize::from(negated) + 2 * usize::from(distinct);
-                        (Pending::Binary(left, lh, b), cost)
+                        (Pending::Binary(left, lh, b, span), cost)
                     }
                     InfixOp::Func { negated } => {
                         // The call is named by the operator as written.
+                        let span = self.next_span();
                         let Some(Token::Word(w)) = self.advance() else {
                             unreachable!("an operator keyword");
                         };
-                        (Pending::FuncOp(left, lh, w, negated), 2)
+                        (Pending::FuncOp(left, lh, w, negated, span), 2)
                     }
                     InfixOp::NotPrefixed
                         if matches!(
@@ -5387,13 +5393,14 @@ impl Parser {
                         ) =>
                     {
                         self.pos += 1; // NOT
+                        let span = self.next_span();
                         let Some(Token::Word(w)) = self.advance() else {
                             unreachable!("checked above");
                         };
                         let pending = if w.eq_ignore_ascii_case("glob") {
-                            Pending::NotGlob(left, lh, w)
+                            Pending::NotGlob(left, lh, w, span)
                         } else {
-                            Pending::FuncOp(left, lh, w, true)
+                            Pending::FuncOp(left, lh, w, true, span)
                         };
                         (pending, 3)
                     }
@@ -5428,19 +5435,20 @@ impl Parser {
                     };
                     lh += 1;
                 }
-                Pending::Glob(l, h, name) if self.check_kw("escape") => {
-                    left = self.likeop_escape(&name, l, left, false)?;
+                Pending::Glob(l, h, name, span) if self.check_kw("escape") => {
+                    left = self.likeop_escape(&name, l, left, false, span)?;
                     lh = lh.max(h).max(self.last_h) + 1;
                 }
-                Pending::Glob(l, h, _) => {
+                Pending::Glob(l, h, _, span) => {
                     left = Expr::Binary {
                         op: BinaryOp::Glob,
                         left: Box::new(l),
                         right: Box::new(left),
+                        span,
                     };
                     lh = lh.max(h) + 1;
                 }
-                Pending::Binary(l, h, b) => {
+                Pending::Binary(l, h, b, span) => {
                     // `sqlite3ExprAnd`: an AND with a literal `0` operand and no
                     // function call on either side folds to `0` at parse time
                     // (not while parsing for ALTER TABLE: `!IN_RENAME_OBJECT`).
@@ -5457,29 +5465,31 @@ impl Parser {
                             op: b,
                             left: Box::new(l),
                             right: Box::new(left),
+                            span,
                         };
                         lh = lh.max(h) + 1;
                     }
                 }
-                Pending::FuncOp(l, h, name, negated) if self.check_kw("escape") => {
-                    left = self.likeop_escape(&name, l, left, negated)?;
+                Pending::FuncOp(l, h, name, negated, span) if self.check_kw("escape") => {
+                    left = self.likeop_escape(&name, l, left, negated, span)?;
                     lh = lh.max(h).max(self.last_h) + 1 + u32::from(negated);
                 }
-                Pending::FuncOp(l, h, name, negated) => {
-                    left = self.func_operator(&name, l, left, negated)?;
+                Pending::FuncOp(l, h, name, negated, span) => {
+                    left = self.func_operator(&name, l, left, negated, span)?;
                     lh = lh.max(h) + 1 + u32::from(negated);
                 }
-                Pending::NotGlob(l, h, name) if self.check_kw("escape") => {
-                    left = self.likeop_escape(&name, l, left, true)?;
+                Pending::NotGlob(l, h, name, span) if self.check_kw("escape") => {
+                    left = self.likeop_escape(&name, l, left, true, span)?;
                     lh = lh.max(h).max(self.last_h) + 2;
                 }
-                Pending::NotGlob(l, h, _) => {
+                Pending::NotGlob(l, h, _, span) => {
                     left = Expr::Unary {
                         op: UnaryOp::Not,
                         expr: Box::new(Expr::Binary {
                             op: BinaryOp::Glob,
                             left: Box::new(l),
                             right: Box::new(left),
+                            span,
                         }),
                     };
                     lh = lh.max(h) + 2;
@@ -6335,6 +6345,7 @@ impl Parser {
         text: Expr,
         pattern: Expr,
         negated: bool,
+        span: Span,
     ) -> Result<Expr> {
         self.pos += 1; // ESCAPE
         let esc = self.expr_bp(BP_EQ + 1)?;
@@ -6346,7 +6357,9 @@ impl Parser {
             filter: None,
             order_by: Vec::new(),
             over: None,
-            span: Span::none(),
+            // `sqlite3ExprFunction(pParse, pList, &OP, 0)`: the call is at
+            // the operator token.
+            span,
         };
         Ok(if negated {
             Expr::Unary {
@@ -6358,7 +6371,14 @@ impl Parser {
         })
     }
 
-    fn func_operator(&self, name: &str, left: Expr, right: Expr, negated: bool) -> Result<Expr> {
+    fn func_operator(
+        &self,
+        name: &str,
+        left: Expr,
+        right: Expr,
+        negated: bool,
+        span: Span,
+    ) -> Result<Expr> {
         let call = Expr::Function {
             name: String::from(name),
             distinct: false,
@@ -6367,7 +6387,7 @@ impl Parser {
             filter: None,
             order_by: Vec::new(),
             over: None,
-            span: Span::none(),
+            span,
         };
         Ok(if negated {
             Expr::Unary {
@@ -6385,6 +6405,8 @@ impl Parser {
     /// `lh` is `left`'s height.
     #[inline(never)]
     fn parse_like(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
+        // The LIKE keyword (just consumed): the call's position.
+        let span = self.prev_span();
         let d0 = self.depth.get();
         let g = self.at_depth(d0, 2)?; // `expr likeop expr`
         let pattern = self.expr_bp(BP_EQ + 1)?;
@@ -6403,6 +6425,7 @@ impl Parser {
                 op: BinaryOp::Like,
                 left: Box::new(left),
                 right: Box::new(pattern),
+                span,
             },
             Some(esc) => Expr::Function {
                 name: String::from("like"),
@@ -6412,7 +6435,7 @@ impl Parser {
                 filter: None,
                 order_by: Vec::new(),
                 over: None,
-                span: Span::none(),
+                span,
             },
         };
         self.set_h(h + 1 + u32::from(negated))?;
@@ -6601,6 +6624,7 @@ impl Parser {
                 op: BinaryOp::Or,
                 left: Box::new(low),
                 right: Box::new(right),
+                span: Span::none(),
             };
             h = h.max(rh + 1);
         }

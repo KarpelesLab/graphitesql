@@ -816,6 +816,12 @@ pub fn sqlite3_where_begin(
             }
         }
     }
+    // `if( pParse->nErr ) goto whereBeginError;`: an error the
+    // False-WHERE-Term-Bypass coded (a row value as a WHERE term) stops the
+    // statement before its loop body codes anything.
+    if let Some(m) = &p.z_err_msg {
+        return Err(Error::Error(m.clone()));
+    }
 
     // Attempt to omit tables from a join that do not affect the result.
     let mut not_ready: Bitmask = !0;

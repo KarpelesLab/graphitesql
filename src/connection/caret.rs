@@ -42,35 +42,8 @@ pub(super) fn locate(stmt: &Statement, sql: &str, e: Error) -> Error {
         refs.statement(stmt);
         match refs.subqueries.first() {
             Some(Expr::InSelect { expr, .. }) => {
-                // The leftmost positioned leaf: a column reference or a
-                // parameter (whose token offset SQLite also records).
                 let toks = crate::sql::token::tokenize(sql).unwrap_or_default();
-                let mut start: Option<usize> = None;
-                crate::sql::ast::walk_shallow(expr, &mut |n| {
-                    let s = match n {
-                        Expr::Column {
-                            schema,
-                            table,
-                            span,
-                            ..
-                        } => span.0.map(|(s, _)| {
-                            let quals =
-                                usize::from(table.is_some()) + usize::from(schema.is_some());
-                            qualifier_start(sql, s as usize, quals)
-                        }),
-                        Expr::Parameter(p, _) => toks
-                            .iter()
-                            .find(|t| matches!(&t.token, crate::sql::token::Token::Param(q) if q == p))
-                            .map(|t| t.start),
-                        _ => None,
-                    };
-                    if let Some(s) = s
-                        && start.is_none_or(|b| s < b)
-                    {
-                        start = Some(s);
-                    }
-                });
-                Some(start.unwrap_or(NO_OFFSET))
+                Some(left_chain_offset(sql, &toks, expr).unwrap_or(NO_OFFSET))
             }
             _ => Some(NO_OFFSET),
         }
@@ -134,6 +107,35 @@ pub(super) fn vm_located(sql: &str, e: Error) -> Error {
         "ORDER BY may not be used with non-aggregate ",
         "second argument to ",
     ];
+    if msg == "row value misused" {
+        // Recorded at the operand's leftmost node: a `tbl.col` (or
+        // `db.tbl.col`) lands on its first qualifier.
+        let Ok(toks) = crate::sql::token::tokenize(sql) else {
+            return Error::ErrorAt(msg, off);
+        };
+        let Some(mut i) = toks.iter().position(|t| t.start == off) else {
+            return Error::ErrorAt(msg, off);
+        };
+        let is_name = |t: &crate::sql::token::Token| {
+            matches!(
+                t,
+                crate::sql::token::Token::Word(_)
+                    | crate::sql::token::Token::Ident(_)
+                    | crate::sql::token::Token::Str(_)
+            )
+        };
+        if is_name(&toks[i].token) {
+            for _ in 0..2 {
+                if i >= 2
+                    && matches!(toks[i - 1].token, crate::sql::token::Token::Dot)
+                    && is_name(&toks[i - 2].token)
+                {
+                    i -= 2;
+                }
+            }
+        }
+        return Error::ErrorAt(msg, toks[i].start);
+    }
     if column.is_none()
         && !FUNC.iter().any(|f| msg.starts_with(f))
         && !msg.ends_with("() may not be used as a window function")
@@ -322,6 +324,65 @@ fn spelled(c: &Expr, name: &str) -> bool {
 
 /// Step back from the column-name token at `start` over `quals` preceding
 /// `qualifier .` pairs.
+/// `sqlite3RecordErrorOffsetOfExpr` over the parser's tree: the offset of
+/// the first node down the `pLeft` chain of `e` that has one. Calls (named
+/// at their name or operator token), names and literals carry their token's
+/// offset (`LIKE`, `GLOB`, `->` and `->>` are calls at their operator
+/// token); operator nodes (`TK_IN`, `TK_COLLATE`, `TK_CAST`, unary and
+/// binary operators, …) have none and defer to their left operand.
+fn left_chain_offset(sql: &str, toks: &[crate::sql::token::Spanned], e: &Expr) -> Option<usize> {
+    let mut e = e;
+    loop {
+        e = match e {
+            Expr::Column {
+                schema,
+                table,
+                span,
+                ..
+            } => {
+                let (s, _) = span.0?;
+                let quals = usize::from(table.is_some()) + usize::from(schema.is_some());
+                return Some(qualifier_start(sql, s as usize, quals));
+            }
+            Expr::Parameter(p, span) => {
+                return match span.0 {
+                    Some((s, _)) => Some(s as usize),
+                    None => toks
+                        .iter()
+                        .find(|t| matches!(&t.token, crate::sql::token::Token::Param(q) if q == p))
+                        .map(|t| t.start),
+                };
+            }
+            Expr::Literal(_, span)
+            | Expr::Function { span, .. }
+            | Expr::Binary {
+                op:
+                    crate::sql::ast::BinaryOp::JsonExtract
+                    | crate::sql::ast::BinaryOp::JsonExtractText
+                    | crate::sql::ast::BinaryOp::Like
+                    | crate::sql::ast::BinaryOp::Glob,
+                span,
+                ..
+            } => {
+                return span.0.map(|(s, _)| s as usize);
+            }
+            Expr::Paren(x)
+            | Expr::Unary { expr: x, .. }
+            | Expr::IsNull { expr: x, .. }
+            | Expr::InList { expr: x, .. }
+            | Expr::InSelect { expr: x, .. }
+            | Expr::Between { expr: x, .. }
+            | Expr::Cast { expr: x, .. }
+            | Expr::Collate { expr: x, .. } => x,
+            Expr::Case {
+                operand: Some(x), ..
+            } => x,
+            Expr::Binary { left, .. } => left,
+            _ => return None,
+        };
+    }
+}
+
 fn qualifier_start(sql: &str, start: usize, quals: usize) -> usize {
     if quals == 0 {
         return start;

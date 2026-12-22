@@ -167,6 +167,11 @@ pub(crate) struct Fts5Config {
     pub err_msg: RefCell<Option<String>>,
     /// Whether `pzErrmsg` is set (messages are recorded only then).
     pub b_errmsg: Cell<bool>,
+    /// Whether `pConfig->pzErrmsg` points at the table's `zErrMsg`
+    /// (inside xFilter, xUpdate and xSync): `fts5StorageGetStmt` then
+    /// reports the message of a statement it fails to prepare (see
+    /// [`ErrmsgScope`]).
+    pub auth_errmsg: alloc::rc::Rc<Cell<bool>>,
     /// `pGlobal->aLocaleHdr` (`FTS5_LOCALE_HDR`): the 16-byte header of
     /// `fts5_locale()` blobs.
     pub locale_hdr: [u8; 16],
@@ -990,6 +995,34 @@ pub(crate) fn args_to_vec(args: &[String]) -> Vec<&str> {
 #[allow(dead_code)]
 fn _unused(s: &str) -> String {
     s.to_string()
+}
+
+/// `pConfig->pzErrmsg = &pTab->p.base.zErrMsg` for the length of a
+/// method (xFilter, xUpdate, xSync); the previous setting is restored when
+/// it drops.
+pub(crate) struct ErrmsgScope {
+    flag: alloc::rc::Rc<Cell<bool>>,
+    was: bool,
+}
+
+impl ErrmsgScope {
+    /// Point `cfg`'s `pzErrmsg` at the table's error message.
+    pub(crate) fn new(cfg: &Fts5Config) -> ErrmsgScope {
+        Self::set(cfg, true)
+    }
+
+    /// Set (or clear) `cfg`'s `pzErrmsg` for the scope.
+    pub(crate) fn set(cfg: &Fts5Config, on: bool) -> ErrmsgScope {
+        let flag = alloc::rc::Rc::clone(&cfg.auth_errmsg);
+        let was = flag.replace(on);
+        ErrmsgScope { flag, was }
+    }
+}
+
+impl Drop for ErrmsgScope {
+    fn drop(&mut self) {
+        self.flag.set(self.was);
+    }
 }
 
 #[cfg(test)]

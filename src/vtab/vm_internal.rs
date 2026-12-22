@@ -43,8 +43,17 @@ impl StmtSlot {
     /// Use the statement on database `i_db`: prepare it (consulting the
     /// authorizer, see [`auth_prepare`]) unless it is prepared and has not
     /// expired since. `sql` builds its text.
-    pub fn prepare(&mut self, ctx: &mut VtabCtx<'_, '_>, i_db: i32, sql: impl FnOnce() -> String) {
-        self.prepare_bound(ctx, i_db, sql, 0, 0);
+    ///
+    /// A prepare the authorizer denies fails (the statement stays
+    /// unprepared, as the C module's `sqlite3_stmt *` stays NULL): see
+    /// [`auth_prepare`].
+    pub fn prepare(
+        &mut self,
+        ctx: &mut VtabCtx<'_, '_>,
+        i_db: i32,
+        sql: impl FnOnce() -> String,
+    ) -> Result<()> {
+        self.prepare_bound(ctx, i_db, sql, 0, 0)
     }
 
     /// [`prepare`](Self::prepare) for a statement whose plan depends on
@@ -62,8 +71,8 @@ impl StmtSlot {
         sql: impl FnOnce() -> String,
         tracked: u32,
         small: u32,
-    ) {
-        self.use_stmt(ctx, i_db, sql, tracked, small, true);
+    ) -> Result<()> {
+        self.use_stmt(ctx, i_db, sql, tracked, small, true)
     }
 
     /// [`prepare`](Self::prepare) for a statement whose program does not
@@ -75,8 +84,8 @@ impl StmtSlot {
         ctx: &mut VtabCtx<'_, '_>,
         i_db: i32,
         sql: impl FnOnce() -> String,
-    ) {
-        self.use_stmt(ctx, i_db, sql, 0, 0, false);
+    ) -> Result<()> {
+        self.use_stmt(ctx, i_db, sql, 0, 0, false)
     }
 
     fn use_stmt(
@@ -87,7 +96,7 @@ impl StmtSlot {
         tracked: u32,
         small: u32,
         cookie: bool,
-    ) {
+    ) -> Result<()> {
         let stamp = |ctx: &VtabCtx<'_, '_>| {
             let (e, c) = stamp(ctx, i_db);
             (e, if cookie { c } else { 0 })
@@ -103,12 +112,16 @@ impl StmtSlot {
         if n_prepare > 0 {
             let sql = sql();
             for _ in 0..n_prepare {
-                auth_prepare(ctx, i_db, &sql);
+                if let Err(e) = auth_prepare(ctx, i_db, &sql) {
+                    *self = StmtSlot::default();
+                    return Err(e);
+                }
             }
         }
         // The statement compiled against the schema as it is now.
         self.stamp = Some(stamp(ctx));
         self.small = small & tracked;
+        Ok(())
     }
 
     /// `sqlite3_finalize`: the next use prepares it again.
@@ -133,30 +146,63 @@ fn stamp(ctx: &VtabCtx<'_, '_>, i_db: i32) -> (u64, u32) {
 /// `sqlite3_prepare_v3` of the internal statement `sql` of a module whose
 /// table is in database `i_db`, for its authorizer calls: when the
 /// connection has an authorizer, `sql` is compiled with it consulted (the
-/// program is dropped). The answers are not acted on.
-pub(crate) fn auth_prepare(ctx: &mut VtabCtx<'_, '_>, i_db: i32, sql: &str) {
-    auth_prepare_opts(ctx, i_db, sql, true);
+/// program is dropped).
+///
+/// An `SQLITE_DENY` (or a malfunctioning authorizer) fails the prepare
+/// with its error (`not authorized`, `access to tbl.col is prohibited`),
+/// which fails the module's operation as in SQLite; any other compile
+/// error is the port's concern, not the authorizer's, and is ignored.
+/// (`SQLITE_IGNORE` prepares a statement that reads NULL or does nothing,
+/// which the ports, running on the b-trees, do not model.)
+pub(crate) fn auth_prepare(ctx: &mut VtabCtx<'_, '_>, i_db: i32, sql: &str) -> Result<()> {
+    auth_prepare_opts(ctx, i_db, sql, true)
 }
 
 /// [`auth_prepare`] of a statement prepared without
 /// `SQLITE_PREPARE_FROM_DDL` (`sqlite3_exec` of DDL, the statements FTS5
 /// prepares on its own table).
-pub(crate) fn auth_prepare_exec(ctx: &mut VtabCtx<'_, '_>, i_db: i32, sql: &str) {
-    auth_prepare_opts(ctx, i_db, sql, false);
+pub(crate) fn auth_prepare_exec(ctx: &mut VtabCtx<'_, '_>, i_db: i32, sql: &str) -> Result<()> {
+    auth_prepare_opts(ctx, i_db, sql, false)
 }
 
-fn auth_prepare_opts(ctx: &mut VtabCtx<'_, '_>, i_db: i32, sql: &str, from_ddl: bool) {
+fn auth_prepare_opts(
+    ctx: &mut VtabCtx<'_, '_>,
+    i_db: i32,
+    sql: &str,
+    from_ddl: bool,
+) -> Result<()> {
     let _ = i_db;
+    auth_compile(ctx, |ctx, auth| compile(ctx, sql, auth, from_ddl))
+}
+
+/// Compile with the connection's authorizer lent to `compile` (when it has
+/// one): `Err` when the authorizer denied a call and the compile failed.
+pub(crate) fn auth_compile(
+    ctx: &mut VtabCtx<'_, '_>,
+    compile: impl FnOnce(
+        &VtabCtx<'_, '_>,
+        crate::vm::codegen::auth::Authorizer,
+    ) -> Result<crate::vm::vdbe::Vdbe>,
+) -> Result<()> {
+    use crate::vm::codegen::auth::{SQLITE_IGNORE, SQLITE_OK};
     let Some(host) = ctx.env.func_host else {
-        return;
+        return Ok(());
     };
     let Some(cb) = host.vtab_auth_take() else {
-        return;
+        return Ok(());
     };
     let auth = crate::vm::codegen::auth::Authorizer::new(cb);
-    let _ = compile(ctx, sql, auth.clone(), from_ddl);
+    let r = compile(ctx, auth.clone());
+    let denied = auth
+        .answers()
+        .iter()
+        .any(|a| a.4 != SQLITE_OK && a.4 != SQLITE_IGNORE);
     if let Some(cb) = auth.into_inner() {
         host.vtab_auth_restore(cb);
+    }
+    match r {
+        Err(e) if denied => Err(e),
+        _ => Ok(()),
     }
 }
 

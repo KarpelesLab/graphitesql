@@ -33,7 +33,7 @@ impl Fts3Tab {
         e: usize,
         vars: &[Value],
     ) -> Result<Ran> {
-        self.auth_stmt(db, e, vars);
+        self.auth_stmt(db, e, vars)?;
         let sql = sql_text(
             e,
             &self.z_name,

@@ -413,6 +413,12 @@ pub struct Connection {
     /// a function: SQLite then codes NULL for it (the VM does, replaying
     /// [`auth_ignores`](Self::auth_ignores) while it compiles).
     auth_ignored: core::cell::Cell<bool>,
+    /// The TEMP database was opened by a compile that ran nothing (see
+    /// `vm_note_temp_opened`); `temp_db` is created on first use.
+    temp_pending: core::cell::Cell<bool>,
+    /// `db->errByteOffset` as the last failed statement left it, with that
+    /// statement's id (`misc.next_stmt_id` when it failed).
+    err_offset_memo: core::cell::Cell<Option<(u64, Option<usize>)>>,
     /// The calls of the last authorizer run with their answers, replayed
     /// while the VM compiles the statement again to run it.
     auth_ignores: core::cell::RefCell<Vec<crate::vm::codegen::auth::AuthAnswer>>,
@@ -689,6 +695,8 @@ impl Connection {
             read_uncommitted: core::cell::Cell::new(false),
             vm_stat_loads: core::cell::RefCell::new(None),
             auth_ignored: core::cell::Cell::new(false),
+            temp_pending: core::cell::Cell::new(false),
+            err_offset_memo: core::cell::Cell::new(None),
             auth_ignores: core::cell::RefCell::new(Vec::new()),
             schema_read: core::cell::Cell::new(false),
             auth_noop: core::cell::Cell::new(false),
@@ -773,6 +781,8 @@ impl Connection {
             read_uncommitted: core::cell::Cell::new(false),
             vm_stat_loads: core::cell::RefCell::new(None),
             auth_ignored: core::cell::Cell::new(false),
+            temp_pending: core::cell::Cell::new(false),
+            err_offset_memo: core::cell::Cell::new(None),
             auth_ignores: core::cell::RefCell::new(Vec::new()),
             schema_read: core::cell::Cell::new(false),
             auth_noop: core::cell::Cell::new(false),
@@ -1166,6 +1176,26 @@ impl Connection {
     /// Give a position-less name-resolution error the source offset SQLite
     /// reports for it ([`caret::locate`]).
     fn locate_error(&self, sql: &str, e: Error) -> Error {
+        let e = self.locate_error_at(sql, e);
+        // `db->errByteOffset`, for an error raised without a message of
+        // its own by the next statement.
+        let id = self.misc.next_stmt_id.get();
+        let off = e.parse_offset();
+        self.err_offset_memo.set(Some((id, off)));
+        e
+    }
+
+    /// [`locate_error`](Self::locate_error)'s offset.
+    fn locate_error_at(&self, sql: &str, e: Error) -> Error {
+        if let Error::ErrorAt(m, crate::vm::codegen::PRIOR_ERR_OFFSET) = e {
+            // Kept from the previous statement, if it failed (a successful
+            // prepare clears it).
+            let id = self.misc.next_stmt_id.get();
+            return match self.err_offset_memo.get() {
+                Some((prev, Some(o))) if prev + 1 == id => Error::ErrorAt(m, o),
+                _ => Error::Error(m),
+            };
+        }
         // An offset the VM recorded (`sqlite3RecordErrorOffsetOfExpr`).
         let e = caret::vm_located(sql, e);
         match &e {
@@ -1220,6 +1250,18 @@ impl Connection {
             self.shared_cache_refresh_ref()?;
         }
         let _dqs = self.dqs_scope(&stmt);
+        // A SELECT whose virtual table writes (FTS3 `optimize()`) moves to
+        // the write path, which authorizes it: refuse it before authorizing,
+        // so that the authorizer sees the statement once, as one
+        // `sqlite3_prepare` does.
+        if matches!(stmt, Statement::Select(_))
+            && self.has_authorizer()
+            && self.select_writes_vtab(sql)
+        {
+            return Err(Error::Unsupported(
+                crate::vm::codegen::vtab::VTAB_SELECT_WRITES,
+            ));
+        }
         // A statement `query` rejects (non-SELECT) is not prepared, so it is
         // not authorized either (the caller re-runs it through `execute`).
         if matches!(
@@ -3928,6 +3970,7 @@ impl Connection {
         db.reshape_if_pristine(None, Some(self.backend.source().header().text_encoding))?;
         let backend = Backend::Write(Box::new(db));
         let schema = Schema::read(backend.source())?;
+        self.temp_pending.set(false);
         self.temp_db = Some(AttachedDb {
             name: "temp".into(),
             file: String::new(),
