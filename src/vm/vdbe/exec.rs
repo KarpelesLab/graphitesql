@@ -1469,6 +1469,8 @@ impl<'v> VdbeExec<'v> {
                     if let Some(c) = self.cursors.get_mut(op.p1 as usize) {
                         *c = None;
                     }
+                    // A virtual-table cursor is closed (`xClose`) too.
+                    self.vtab.close(op.p1);
                 }
                 OP_ColumnsUsed | OP_SeekScan | OP_CursorHint | OP_Noop | OP_Explain
                 | OP_Abortable | OP_ReleaseReg | OP_Trace | OP_DbLock | OP_NoWriter | OP_Expire => {

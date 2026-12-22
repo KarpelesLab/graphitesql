@@ -1400,20 +1400,76 @@ impl Connection {
 
     /// Register (or replace, by name and encoding) a prepared
     /// [`CustomCollation`](crate::CustomCollation) on this connection.
+    ///
+    /// Replacing a sequence while statements of the connection are running
+    /// is refused, as in SQLite: the registration is then left unchanged
+    /// (see [`try_add_collation`](Self::try_add_collation), which reports
+    /// it).
     pub fn add_collation(&self, coll: crate::collation::CustomCollation) {
+        let _ = self.try_add_collation(coll);
+    }
+
+    /// [`create_collation`](Self::create_collation), reporting a refusal:
+    /// replacing a sequence the connection has (a registration of the same
+    /// name and encoding, or the built-in `BINARY`, `NOCASE`, `RTRIM`) while
+    /// one of its statements is running (a [`Rows`](crate::Rows) not run to
+    /// its end, a `query` / `execute` in progress) fails with
+    /// `SQLITE_BUSY`, `unable to delete/modify collation sequence due to
+    /// active statements` (`sqlite3_create_collation`). Registering a new
+    /// name is always allowed.
+    pub fn try_create_collation<F>(&self, name: &str, cmp: F) -> Result<()>
+    where
+        F: Fn(&str, &str) -> core::cmp::Ordering + 'static,
+    {
+        self.try_add_collation(crate::collation::CustomCollation::new(name, cmp))
+    }
+
+    /// [`create_collation_with_encoding`](Self::create_collation_with_encoding),
+    /// reporting a refusal (see [`try_create_collation`](Self::try_create_collation)).
+    pub fn try_create_collation_with_encoding<F>(
+        &self,
+        name: &str,
+        enc: crate::collation::TextEncoding,
+        cmp: F,
+    ) -> Result<()>
+    where
+        F: Fn(&[u8], &[u8]) -> core::cmp::Ordering + 'static,
+    {
+        self.try_add_collation(crate::collation::CustomCollation::with_encoding(
+            name, enc, cmp,
+        ))
+    }
+
+    /// [`add_collation`](Self::add_collation), reporting a refusal (see
+    /// [`try_create_collation`](Self::try_create_collation)).
+    pub fn try_add_collation(&self, coll: crate::collation::CustomCollation) -> Result<()> {
+        self.check_collation_change(self.collations.replaces(coll.name(), coll.encoding()))?;
         self.collations.add(coll);
         self.collations_changed();
+        Ok(())
     }
 
     /// Remove every registration of the collating sequence `name` from this
     /// connection (`sqlite3_create_collation` with a NULL comparator).
-    /// Returns whether one was registered. The built-ins cannot be removed.
+    /// Returns whether one was registered (`false` too when the removal is
+    /// refused because statements are running, see
+    /// [`try_remove_collation`](Self::try_remove_collation)). The built-ins
+    /// cannot be removed.
     pub fn remove_collation(&self, name: &str) -> bool {
+        self.try_remove_collation(name).unwrap_or(false)
+    }
+
+    /// [`remove_collation`](Self::remove_collation), reporting a refusal:
+    /// removing a registered sequence while a statement of the connection is
+    /// running fails with `SQLITE_BUSY` (see
+    /// [`try_create_collation`](Self::try_create_collation)).
+    pub fn try_remove_collation(&self, name: &str) -> Result<bool> {
+        self.check_collation_change(self.collations.has_name(name))?;
         let removed = self.collations.remove_collation(name);
         if removed {
             self.collations_changed();
         }
-        removed
+        Ok(removed)
     }
 
     /// Remove the registration of `name` for encoding `enc` only.
@@ -1422,11 +1478,43 @@ impl Connection {
         name: &str,
         enc: crate::collation::TextEncoding,
     ) -> bool {
+        self.try_remove_collation_encoding(name, enc)
+            .unwrap_or(false)
+    }
+
+    /// [`remove_collation_encoding`](Self::remove_collation_encoding),
+    /// reporting a refusal (see [`try_remove_collation`](Self::try_remove_collation)).
+    pub fn try_remove_collation_encoding(
+        &self,
+        name: &str,
+        enc: crate::collation::TextEncoding,
+    ) -> Result<bool> {
+        self.check_collation_change(self.collations.replaces(name, enc))?;
         let removed = self.collations.remove_collation_encoding(name, enc);
         if removed {
             self.collations_changed();
         }
-        removed
+        Ok(removed)
+    }
+
+    #[cfg(feature = "capi")]
+    /// Whether registering `name` for `enc` replaces a sequence the
+    /// connection has (see [`Collations::replaces`](crate::Collations::replaces)).
+    pub(crate) fn collations_replaces(
+        &self,
+        name: &str,
+        enc: crate::collation::TextEncoding,
+    ) -> bool {
+        self.collations.replaces(name, enc)
+    }
+
+    /// `createCollation`'s check: an existing sequence (`replaces`) cannot
+    /// be replaced or deleted while statements run (`db->nVdbeActive`).
+    pub(crate) fn check_collation_change(&self, replaces: bool) -> Result<()> {
+        if replaces && self.misc.n_active() > 0 {
+            return Err(Error::Error(String::from(crate::error::COLLATION_BUSY)));
+        }
+        Ok(())
     }
 
     /// Install the collation-needed callback — `sqlite3_collation_needed`.
@@ -1451,10 +1539,17 @@ impl Connection {
     /// A changed sequence changes how a schema's `COLLATE <name>` resolves
     /// (and invalidates the prepared programs, like SQLite's
     /// `sqlite3ExpirePreparedStatements`): drop the memoized catalog data.
+    /// The indexes the planner stopped using for a missing sequence stay
+    /// unused until the schema is reloaded (sqlite3KeyInfoOfIndex).
     fn collations_changed(&self) {
-        self.schema.clear_memo();
+        let clear = |s: &crate::schema::Schema| {
+            let marks = crate::vm::schema::VmSchema::carry_no_query(s);
+            s.clear_memo();
+            crate::vm::schema::VmSchema::set_no_query(s, marks);
+        };
+        clear(&self.schema);
         for db in self.attached.iter().chain(self.temp_db.as_ref()) {
-            db.schema.clear_memo();
+            clear(&db.schema);
         }
     }
 
@@ -1592,6 +1687,9 @@ impl Connection {
         F: FnMut(i32, Option<&str>, Option<&str>, Option<&str>, Option<&str>) -> i32 + 'static,
     {
         *self.authorizer.borrow_mut() = Some(Box::new(cb));
+        // sqlite3_set_authorizer expires the prepared statements (the
+        // virtual tables' cached ones are prepared, and authorized, again).
+        self.misc.stmt_epoch.set(self.misc.stmt_epoch.get() + 1);
     }
 
     /// Query or change a run-time limit — the equivalent of `sqlite3_limit`.
@@ -1682,6 +1780,7 @@ impl Connection {
     /// Remove any callback set by [`set_authorizer`](Self::set_authorizer).
     pub fn clear_authorizer(&self) {
         *self.authorizer.borrow_mut() = None;
+        self.misc.stmt_epoch.set(self.misc.stmt_epoch.get() + 1);
     }
 
     /// Whether an authorizer is currently registered (a cheap pre-check so the
@@ -4945,6 +5044,15 @@ impl crate::vm::vdbe::host::FuncHost for Connection {
     }
     fn vm_select_can_write(&self) -> bool {
         matches!(self.backend, Backend::Write(_)) && !self.query_only
+    }
+    fn vtab_auth_take(&self) -> Option<Box<crate::vm::codegen::auth::AuthFn>> {
+        self.auth_lend()
+    }
+    fn vtab_auth_restore(&self, cb: Box<crate::vm::codegen::auth::AuthFn>) {
+        self.auth_unlend(cb);
+    }
+    fn vtab_stmt_epoch(&self) -> u64 {
+        self.misc.stmt_epoch.get()
     }
     fn vtab_pragma_rows(
         &self,

@@ -59,6 +59,15 @@ pub(crate) trait Fts5Io {
     fn data_version(&mut self) -> Result<i64>;
     /// `REPLACE INTO %Q.'%q_config' VALUES(?,?)`.
     fn config_write(&mut self, key: &str, v: &Value) -> Result<()>;
+    /// `fts5FlushSecureDelete`'s run-once `REPLACE INTO %Q.'%q_config'
+    /// VALUES ('version', %d)`: like [`config_write`](Self::config_write),
+    /// through a statement of its own.
+    fn config_write_version(&mut self, v: &Value) -> Result<()> {
+        self.config_write("version", v)
+    }
+    /// `sqlite3Fts5ConfigLoad` prepares `SELECT k, v FROM %Q.'%q_config'`
+    /// (for the authorizer; [`config_rows`](Self::config_rows) reads them).
+    fn config_load_auth(&mut self) {}
     /// `sqlite3Fts5ConfigLoad`'s `SELECT k, v FROM %Q.'%q_config'`.
     fn config_rows(&mut self) -> Result<Vec<(Value, Value)>>;
     /// `sqlite3Fts5CreateTable`: `CREATE TABLE %Q.'%q_%q'(%s)%s` for

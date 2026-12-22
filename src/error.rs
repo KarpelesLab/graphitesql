@@ -10,6 +10,11 @@ use core::fmt;
 /// A `Result` whose error is graphitesql's [`Error`].
 pub type Result<T> = core::result::Result<T, Error>;
 
+/// The message of `sqlite3_create_collation` replacing or deleting a
+/// sequence while statements of the connection run (`SQLITE_BUSY`).
+pub(crate) const COLLATION_BUSY: &str =
+    "unable to delete/modify collation sequence due to active statements";
+
 /// An error returned by graphitesql.
 ///
 /// Variants are named after the corresponding SQLite primary result codes
@@ -86,6 +91,9 @@ impl Error {
             // Opening a non-database file (e.g. `VACUUM INTO` a junk target) is
             // `SQLITE_NOTADB` (26).
             Error::Error(m) | Error::ErrorAt(m, _) if m == "file is not a database" => 26,
+            // Replacing or deleting a collating sequence while statements
+            // run is `SQLITE_BUSY` (5).
+            Error::Error(m) | Error::ErrorAt(m, _) if m == COLLATION_BUSY => 5,
             Error::Error(_)
             | Error::ErrorAt(..)
             | Error::Parse(_)

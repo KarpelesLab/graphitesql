@@ -31,3 +31,31 @@ echo "compiling + running carray.c (sqlite3_carray_bind, carray(), sqlite_stmt).
 "$CC" -Wall -Wextra -Iinclude tests/capi/carray.c -L"$LIB" -lgraphitesql \
   -o "$LIB/carray"
 LD_LIBRARY_PATH="$LIB" "$LIB/carray"
+
+echo "compiling + running api_diff.c (C API behaviour, differential against SQLite)..."
+"$CC" -Wall -Wextra -Iinclude tests/capi/api_diff.c -L"$LIB" -lgraphitesql \
+  -o "$LIB/api_diff"
+SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/api_diff.XXXXXX")
+trap 'rm -rf "$SCRATCH"' EXIT
+mkdir -p "$SCRATCH/g" "$SCRATCH/s"
+LD_LIBRARY_PATH="$LIB" "$LIB/api_diff" "$SCRATCH/g" > "$SCRATCH/graphitesql.out"
+AMALG="${GRAPHITESQL_ORACLE_CACHE:-$HOME/.cache/graphitesql-oracle}/sqlite-amalgamation-3550000"
+if [ -f "$AMALG/sqlite3.c" ]; then
+  # The oracle: the same program on SQLite 3.55.0 (the library object is
+  # cached next to the cdylib).
+  ORACLE_O="$LIB/sqlite3-oracle-fts.o"
+  if [ ! -f "$ORACLE_O" ]; then
+    "$CC" -O1 -c -I"$AMALG" -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS5 \
+      "$AMALG/sqlite3.c" -o "$ORACLE_O.tmp$$" && mv "$ORACLE_O.tmp$$" "$ORACLE_O"
+  fi
+  "$CC" -Wall -Wextra -I"$AMALG" tests/capi/api_diff.c "$ORACLE_O" -lpthread -lm \
+    -o "$LIB/api_diff_oracle"
+  "$LIB/api_diff_oracle" "$SCRATCH/s" > "$SCRATCH/sqlite.out"
+  if ! diff -u "$SCRATCH/sqlite.out" "$SCRATCH/graphitesql.out"; then
+    echo "api_diff: graphitesql differs from SQLite 3.55.0 (- sqlite, + graphitesql)"
+    exit 1
+  fi
+  echo "api_diff: identical to SQLite 3.55.0"
+else
+  echo "api_diff: SQLite amalgamation not cached ($AMALG): oracle half skipped"
+fi

@@ -10,14 +10,32 @@ impl Connection {
     /// Run `f` with the authorizer detached (for the inner execution of a
     /// statement whose authorization already ran), restoring it afterwards
     /// unless `f` installed another.
+    ///
+    /// The callback stays reachable by the virtual tables the statement
+    /// runs ([`ConnMisc::auth_detached`](crate::vtab::vm_stmt::ConnMisc)):
+    /// their internal statements are prepared with it, as in SQLite.
     pub(super) fn without_authorizer<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let saved = self.authorizer.borrow_mut().take();
+        let outer = self.misc.auth_detached.0.replace(saved);
         let r = f(self);
+        let saved = self.misc.auth_detached.0.replace(outer);
         let mut slot = self.authorizer.borrow_mut();
         if slot.is_none() {
             *slot = saved;
         }
         r
+    }
+
+    /// Lend the authorizer (attached, else detached by
+    /// [`without_authorizer`](Self::without_authorizer)) to a virtual table
+    /// preparing an internal statement.
+    pub(super) fn auth_lend(&self) -> Option<alloc::boxed::Box<crate::vm::codegen::auth::AuthFn>> {
+        auth_lend(&self.authorizer, &self.misc)
+    }
+
+    /// Give back what [`auth_lend`](Self::auth_lend) lent.
+    pub(super) fn auth_unlend(&self, cb: alloc::boxed::Box<crate::vm::codegen::auth::AuthFn>) {
+        auth_unlend(&self.authorizer, &self.misc, cb);
     }
 
     /// The authorizer the VM compiles the statement with: the live callback
@@ -186,4 +204,41 @@ fn program_does_nothing(prog: &crate::vm::vdbe::Vdbe) -> bool {
             OP_Init | OP_Halt | OP_Goto | OP_Noop | OP_Transaction | OP_TableLock | OP_Expire
         )
     })
+}
+
+/// The connection's authorizer slot.
+pub(super) type AuthSlot =
+    core::cell::RefCell<Option<alloc::boxed::Box<crate::vm::codegen::auth::AuthFn>>>;
+
+/// [`Connection::auth_lend`] on the fields (for the field-wise view of a
+/// running write program): the attached callback, else the detached one.
+/// A callback lent is marked by leaving the detached slot holding nothing
+/// while the attached one is empty too, so it goes back where it was.
+pub(super) fn auth_lend(
+    slot: &AuthSlot,
+    misc: &crate::vtab::vm_stmt::ConnMisc,
+) -> Option<alloc::boxed::Box<crate::vm::codegen::auth::AuthFn>> {
+    if let Some(cb) = slot.borrow_mut().take() {
+        misc.auth_lent_attached.set(true);
+        return Some(cb);
+    }
+    misc.auth_lent_attached.set(false);
+    misc.auth_detached.0.borrow_mut().take()
+}
+
+/// [`Connection::auth_unlend`] on the fields.
+pub(super) fn auth_unlend(
+    slot: &AuthSlot,
+    misc: &crate::vtab::vm_stmt::ConnMisc,
+    cb: alloc::boxed::Box<crate::vm::codegen::auth::AuthFn>,
+) {
+    let target = if misc.auth_lent_attached.get() {
+        slot
+    } else {
+        &misc.auth_detached.0
+    };
+    let mut t = target.borrow_mut();
+    if t.is_none() {
+        *t = Some(cb);
+    }
 }

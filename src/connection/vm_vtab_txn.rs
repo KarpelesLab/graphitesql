@@ -104,6 +104,12 @@ impl Connection {
         }
         let vars: [Value; 0] = [];
         let last = &self.last_insert_rowid;
+        // The modules' internal statements (an FTS3 xSync flushing its
+        // pending terms) consult the authorizer.
+        let host = TxnHost {
+            authorizer: &self.authorizer,
+            misc: &self.misc,
+        };
         let main = match &mut self.backend {
             Backend::Write(w) => PagerRef::Write(w.as_mut()),
             Backend::Read(r) => PagerRef::Read(&**r),
@@ -112,7 +118,7 @@ impl Connection {
             main,
             vars: &vars,
             last_insert_rowid: last,
-            func_host: None,
+            func_host: Some(&host),
             row_changes: None,
             aux: vm_aux_write(&mut self.temp_db, &mut self.attached),
         };
@@ -150,5 +156,24 @@ impl Connection {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+/// The connection services a virtual table's transaction method reaches:
+/// the authorizer, for its internal statements.
+struct TxnHost<'a> {
+    authorizer: &'a super::auth::AuthSlot,
+    misc: &'a crate::vtab::vm_stmt::ConnMisc,
+}
+
+impl crate::vm::vdbe::host::FuncHost for TxnHost<'_> {
+    fn vtab_auth_take(&self) -> Option<alloc::boxed::Box<crate::vm::codegen::auth::AuthFn>> {
+        super::auth::auth_lend(self.authorizer, self.misc)
+    }
+    fn vtab_auth_restore(&self, cb: alloc::boxed::Box<crate::vm::codegen::auth::AuthFn>) {
+        super::auth::auth_unlend(self.authorizer, self.misc, cb);
+    }
+    fn vtab_stmt_epoch(&self) -> u64 {
+        self.misc.stmt_epoch.get()
     }
 }

@@ -410,6 +410,7 @@ impl Connection {
             ddl_calls: Some(&calls),
             aggregates: Some(&self.aggregates),
             data_version: Some(self.vm_data_version()),
+            authorizer: Some(&self.authorizer),
         };
         let mut exec = VdbeExec::new(prog);
         exec.ddl.auto_commit = auto_commit;

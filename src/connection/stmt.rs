@@ -130,6 +130,53 @@ impl Connection {
     }
 }
 
+impl Connection {
+    /// `sqlite3_stmt_readonly` of `sql`: whether its program makes no direct
+    /// change to a database file — no write transaction (`OP_Transaction`
+    /// with P2 != 0), checkpoint, `VACUUM` or journal-mode change
+    /// (`resolveP2Values`). Transaction control, `ATTACH` / `DETACH` and the
+    /// pragmas that only change the connection are read-only; a virtual
+    /// table that writes from a `SELECT` (FTS3 `optimize()`) does not count.
+    /// The statement is compiled, not run. One that does not compile is
+    /// judged by its kind.
+    pub(crate) fn sql_readonly(&self, sql: &str) -> bool {
+        let Ok(stmt) = self.parse_cached(sql) else {
+            return true;
+        };
+        let (inner, explain) = match &stmt {
+            Ast::Explain { stmt, .. } => (&**stmt, true),
+            s => (s, false),
+        };
+        let prog = if super::vm_route_ddl::is_ddl_kind(inner) {
+            self.vm_compile_ddl(inner, sql, explain)
+        } else {
+            self.vm_compile(inner)
+        };
+        match prog {
+            Ok(prog) => !prog.a_op.iter().any(|op| {
+                use crate::vm::opcodes::{
+                    OP_Checkpoint, OP_JournalMode, OP_Transaction, OP_Vacuum,
+                };
+                (op.opcode == OP_Transaction && op.p2 != 0)
+                    || [OP_Checkpoint, OP_Vacuum, OP_JournalMode].contains(&op.opcode)
+            }),
+            Err(_) => matches!(
+                inner,
+                Ast::Select(_)
+                    | Ast::Commit
+                    | Ast::Rollback
+                    | Ast::RollbackTo(_)
+                    | Ast::Begin(crate::sql::ast::TransactionType::Deferred)
+                    | Ast::Savepoint(_)
+                    | Ast::Release(_)
+                    | Ast::Attach { .. }
+                    | Ast::Detach(_)
+                    | Ast::DetachExpr(_)
+            ),
+        }
+    }
+}
+
 /// The connection a [`Statement`] runs on.
 enum Conn<'c> {
     /// From [`Connection::prepare`]: reads only.
@@ -229,6 +276,23 @@ impl<'c> Statement<'c> {
             columns: OnceCell::new(),
             vars: OnceCell::new(),
         }
+    }
+
+    /// Whether the statement makes no direct change to the database
+    /// (`sqlite3_stmt_readonly`): `true` for a `SELECT`, a `PRAGMA` that
+    /// reads or only changes the connection (`foreign_keys = ON`,
+    /// `cache_size`), transaction control other than `BEGIN IMMEDIATE` /
+    /// `EXCLUSIVE`, `ATTACH` and `DETACH`; `false` for `INSERT`, `UPDATE`,
+    /// `DELETE`, DDL, `VACUUM`, `ANALYZE`, a `PRAGMA` that writes (or any
+    /// `journal_mode`), and the `EXPLAIN` of a statement that writes. As in
+    /// SQLite, a virtual table changing its shadow tables from a `SELECT`
+    /// (FTS3 `optimize()`) does not make it a writer.
+    ///
+    /// Answered from the statement's compiled program (compiled now if it
+    /// was not, but not run); one that does not compile is judged by its
+    /// kind.
+    pub fn readonly(&self) -> bool {
+        self.conn.get().sql_readonly(&self.sql)
     }
 
     /// The statement's SQL text (`sqlite3_sql`).
@@ -439,7 +503,11 @@ impl<'c> Statement<'c> {
     /// and any statement on a connection in shared-cache mode run to
     /// completion here, and their rows are then returned one by one.
     ///
-    /// On a statement from [`Connection::prepare_mut`], a statement that
+    /// On a statement from [`Connection::prepare_mut`], a `SELECT` whose
+    /// virtual table writes (FTS3's `optimize()`, an `fts5vocab` table
+    /// flushing its FTS5 table's pending terms inside a transaction) runs on
+    /// the write path, to completion here; its rows are then returned one by
+    /// one. A statement that
     /// writes runs to completion here, as SQLite's first `sqlite3_step`
     /// does: an `INSERT` / `UPDATE` / `DELETE … RETURNING` then returns its
     /// `RETURNING` rows (all computed before the first is returned, as in
@@ -471,7 +539,9 @@ impl<'c> Statement<'c> {
         // On the write path? (Decided first: the rows returned borrow the
         // connection.)
         let write = match (&*conn, *kind) {
-            (Conn::Shared(_), _) | (_, Kind::Query) => false,
+            (Conn::Shared(_), _) => false,
+            // A SELECT whose virtual table writes (FTS3 `optimize()`).
+            (Conn::Mut(c), Kind::Query) => c.select_writes_vtab(sql),
             (Conn::Mut(c), Kind::Pragma) => c
                 .parse_cached(sql)
                 .is_ok_and(|stmt| c.pragma_needs_execute(&stmt)),
@@ -480,6 +550,9 @@ impl<'c> Statement<'c> {
         if write && let Conn::Mut(c) = conn {
             let c: &mut Connection = c;
             let result = match *kind {
+                Kind::Query => c
+                    .execute_returning(sql, params)
+                    .map_err(|e| c.locate_error(sql, e)),
                 Kind::Dml { .. } => c
                     .execute_returning(sql, params)
                     .map_err(|e| c.locate_error(sql, e)),

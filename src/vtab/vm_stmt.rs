@@ -72,6 +72,31 @@ pub struct ConnMisc {
     /// path (one whose virtual table writes, see
     /// [`VTAB_SELECT_WRITES`](crate::vm::codegen::vtab::VTAB_SELECT_WRITES)).
     pub select_writes: Cell<bool>,
+    /// The statement-expiry epoch (`sqlite3ExpirePreparedStatements`):
+    /// bumped when the authorizer is set, so the internal statements the
+    /// virtual tables cached are prepared — and authorized — again.
+    pub stmt_epoch: Cell<u64>,
+    /// The authorizer, while a statement already authorized runs with it
+    /// detached (`Connection::without_authorizer`): the internal statements
+    /// of its virtual tables still consult it.
+    pub auth_detached: AuthStash,
+    /// Where the callback lent to a virtual table came from: the attached
+    /// slot (`true`) or [`auth_detached`](Self::auth_detached).
+    pub auth_lent_attached: Cell<bool>,
+}
+
+/// A parked authorizer callback (see [`ConnMisc::auth_detached`]).
+#[derive(Default)]
+pub struct AuthStash(pub RefCell<Option<Box<crate::vm::codegen::auth::AuthFn>>>);
+
+impl core::fmt::Debug for AuthStash {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(if self.0.borrow().is_some() {
+            "AuthStash(Some)"
+        } else {
+            "AuthStash(None)"
+        })
+    }
 }
 
 impl ConnMisc {
@@ -96,6 +121,11 @@ impl ConnMisc {
             }
             s.busy = busy;
         }
+    }
+
+    /// `db->nVdbeActive`: how many statements are running.
+    pub fn n_active(&self) -> usize {
+        self.stmts.borrow().iter().filter(|s| s.busy).count()
     }
 
     /// Forget a statement (`sqlite3_finalize`).

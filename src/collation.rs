@@ -236,6 +236,27 @@ impl Collations {
         *self.needed.borrow_mut() = f;
     }
 
+    /// Whether registering (or removing) `name` for encoding `enc` would
+    /// replace a sequence the connection has: `createCollation`'s
+    /// `sqlite3FindCollSeq(db, enc, zName, 0)` finding one with an `xCmp` —
+    /// an application registration in that encoding, or a built-in
+    /// (`BINARY` in every encoding, `NOCASE` and `RTRIM` in UTF-8).
+    pub fn replaces(&self, name: &str, enc: TextEncoding) -> bool {
+        let code = enc_code(enc);
+        name.eq_ignore_ascii_case("BINARY")
+            || (code == UTF8
+                && (name.eq_ignore_ascii_case("NOCASE") || name.eq_ignore_ascii_case("RTRIM")))
+            || self.find_code(name, code).is_some()
+    }
+
+    /// Whether any encoding of `name` is registered by the application.
+    pub(crate) fn has_name(&self, name: &str) -> bool {
+        self.entries
+            .borrow()
+            .iter()
+            .any(|c| c.name().eq_ignore_ascii_case(name))
+    }
+
     /// Whether any application sequence is registered.
     pub fn is_empty(&self) -> bool {
         self.entries.borrow().is_empty()

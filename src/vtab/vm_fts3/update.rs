@@ -92,6 +92,8 @@ fn update_doc_totals(
 /// The rows of `SELECT <zReadExprlist>` (the whole content table).
 fn read_all_content(p: &mut Fts3Tab, db: &mut VtabCtx<'_, '_>) -> Result<Vec<Vec<Value>>> {
     let sql = format!("SELECT {}", p.z_read_exprlist);
+    let c_sql = format!("SELECT {}", p.auth_read_exprlist(db));
+    p.auth_once(db, &c_sql);
     Ok(p.sql_raw(db, &sql, &[])?.rows)
 }
 
@@ -397,7 +399,10 @@ pub(crate) fn update_method(
     let mut a_sz_ins = vec![0u32; n_col + 1];
     let mut n_chng: i32 = 0;
     let mut b_insert_done = false;
-    // (fts3Writelock: a no-op DELETE that only takes a table lock.)
+    // fts3Writelock: a no-op DELETE that only takes a table lock.
+    if p.n_pending_data == 0 {
+        p.auth_stmt(db, SQL_DELETE_SEGDIR_LEVEL, &[Value::Null]);
+    }
     if n_arg > 1 && p.z_content_tbl.is_none() {
         let mut new_rowid = &ap_val[3 + n_col];
         if new_rowid.value_type() == 5 {

@@ -103,6 +103,7 @@ pub(crate) mod vm_fts3;
 #[cfg(feature = "fts5")]
 pub(crate) mod vm_fts5;
 pub(crate) mod vm_geopoly;
+pub(crate) mod vm_internal;
 pub(crate) mod vm_modules;
 pub(crate) mod vm_rtree;
 pub(crate) mod vm_shadow;

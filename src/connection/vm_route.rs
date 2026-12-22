@@ -1004,6 +1004,7 @@ impl Connection {
             ddl_calls: None,
             aggregates: Some(&self.aggregates),
             data_version: None,
+            authorizer: Some(&self.authorizer),
         };
         if !matches!(self.backend, Backend::Write(_)) {
             return Some(Err(readonly()));
@@ -1436,6 +1437,9 @@ pub(super) struct DmlFuncHost<'a> {
     /// `PRAGMA data_version` of the main database, when the program may
     /// read it.
     pub(super) data_version: Option<i64>,
+    /// The connection's authorizer, lent to the virtual tables preparing
+    /// their internal statements.
+    pub(super) authorizer: Option<&'a super::auth::AuthSlot>,
 }
 
 /// A statement a running schema-changing program prepares against the
@@ -1605,6 +1609,17 @@ impl crate::vm::vdbe::host::FuncHost for DmlFuncHost<'_> {
     }
     fn vm_write_stmt_active(&self) -> bool {
         self.misc.is_some_and(|m| !m.select_writes.get())
+    }
+    fn vtab_auth_take(&self) -> Option<Box<crate::vm::codegen::auth::AuthFn>> {
+        super::auth::auth_lend(self.authorizer?, self.misc?)
+    }
+    fn vtab_auth_restore(&self, cb: Box<crate::vm::codegen::auth::AuthFn>) {
+        if let (Some(slot), Some(misc)) = (self.authorizer, self.misc) {
+            super::auth::auth_unlend(slot, misc, cb);
+        }
+    }
+    fn vtab_stmt_epoch(&self) -> u64 {
+        self.misc.map_or(0, |m| m.stmt_epoch.get())
     }
     fn table_lock(&self, table: &str, write: bool) -> Result<()> {
         match self.shared_cache {
@@ -1927,6 +1942,77 @@ impl Connection {
         }
     }
 
+    #[cfg(feature = "capi")]
+    /// The compile `sqlite3_prepare` does, for the C API (which runs the
+    /// statement's compile when it is first stepped): a `SELECT`, `INSERT`,
+    /// `UPDATE` or `DELETE` is compiled now (the program is cached for the
+    /// run), so that the collation-needed callback is called at prepare
+    /// time and a sequence it does not supply fails the prepare (`no such
+    /// collation sequence: X`), as in SQLite. Every other outcome is left
+    /// to the run.
+    pub(crate) fn vm_prepare_collations(&self, sql: &str) -> Result<()> {
+        if self.shared_cache.is_some() {
+            return Ok(());
+        }
+        let Ok(stmt) = self.parse_cached(sql) else {
+            return Ok(());
+        };
+        if !matches!(
+            stmt,
+            Statement::Select(_)
+                | Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+        ) {
+            return Ok(());
+        }
+        match self.vm_prepare_cached(|s| *s == stmt, || stmt.clone()) {
+            Err(e @ (crate::Error::Error(_) | crate::Error::ErrorAt(..)))
+                if e_message(&e).starts_with("no such collation sequence: ") =>
+            {
+                Err(e)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the `SELECT` `sql` would move to the write path because a
+    /// virtual table it reads writes (see
+    /// [`VTAB_SELECT_WRITES`](vm::codegen::vtab::VTAB_SELECT_WRITES)): it
+    /// calls FTS3's `optimize()`, or reads an `fts5vocab` table inside a
+    /// transaction (where its FTS5 table may have pending terms to flush).
+    /// Judged from the compiled program, which is cached for the run.
+    pub(super) fn select_writes_vtab(&self, sql: &str) -> bool {
+        use vm::vdbe::P4;
+        if self.shared_cache.is_some() {
+            return false;
+        }
+        let Ok(stmt) = self.parse_cached(sql) else {
+            return false;
+        };
+        if !matches!(stmt, Statement::Select(_)) {
+            return false;
+        }
+        let Ok(prog) = self.vm_prepare_cached(|s| *s == stmt, || stmt.clone()) else {
+            return false;
+        };
+        let modules = || {
+            prog.a_op.iter().filter_map(|op| match &op.p4 {
+                P4::Vtab(vt) if op.opcode == vm::opcodes::OP_VOpen => Some(vt.z_mod_name.as_str()),
+                _ => None,
+            })
+        };
+        let optimize = prog.a_op.iter().any(|op| match &op.p4 {
+            P4::FuncCtx(d, _) => d.name.eq_ignore_ascii_case("optimize"),
+            P4::FuncDef(d) => d.name.eq_ignore_ascii_case("optimize"),
+            _ => false,
+        });
+        modules().any(|m| {
+            (optimize && (m.eq_ignore_ascii_case("fts3") || m.eq_ignore_ascii_case("fts4")))
+                || (m.eq_ignore_ascii_case("fts5vocab") && !self.is_autocommit())
+        })
+    }
+
     /// Whether `PRAGMA` statement `stmt` must run through
     /// [`execute_pragma`](Self::execute_pragma) (it writes, or changes what
     /// only a mutable connection holds) rather than [`query`](Self::query).
@@ -1944,5 +2030,14 @@ impl Connection {
             return true;
         }
         false
+    }
+}
+
+/// The message of an `Error` / `ErrorAt`.
+#[cfg(feature = "capi")]
+fn e_message(e: &crate::Error) -> &str {
+    match e {
+        crate::Error::Error(m) | crate::Error::ErrorAt(m, _) => m,
+        _ => "",
     }
 }

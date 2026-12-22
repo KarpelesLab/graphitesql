@@ -1,0 +1,203 @@
+//! The authorizer calls FTS5's internal statements make (the statements
+//! the C module prepares on its shadow tables, each the first time and
+//! again when it expired), differential against the `sqlite3` shell's
+//! `.auth on` output. Without a 3.55 `sqlite3` only the literal checks run.
+
+#![cfg(all(feature = "std", feature = "fts5"))]
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn sqlite3_available() -> bool {
+    Command::new("sqlite3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with("3.55."))
+}
+
+fn shell(bin: &str, script: &str) -> String {
+    let mut child = Command::new(bin)
+        .arg(":memory:")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run shell");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    s
+}
+
+fn check(script: &str) -> String {
+    let got = shell(env!("CARGO_BIN_EXE_graphitesql"), script);
+    if sqlite3_available() {
+        let want = shell("sqlite3", script);
+        for (i, (g, w)) in got.lines().zip(want.lines()).enumerate() {
+            assert_eq!(g, w, "line {}", i + 1);
+        }
+        assert_eq!(got, want);
+    }
+    got
+}
+
+#[test]
+fn create_insert_select() {
+    let got = check(
+        r#".auth on
+CREATE VIRTUAL TABLE f USING fts5(a, b);
+SELECT '--- ins';
+INSERT INTO f VALUES('x y','z');
+SELECT '--- drop';
+DROP TABLE f;
+"#,
+    );
+    assert!(
+        got.contains("authorizer: INSERT 'f_idx' NULL 'main' NULL -> OK")
+            || got.contains("_idx' 'pgno'"),
+        "{got}"
+    );
+}
+
+#[test]
+fn dml_after_create() {
+    let got = check(
+        r#"CREATE VIRTUAL TABLE f USING fts5(a, b);
+.auth on
+INSERT INTO f VALUES('hello world', 'x');
+SELECT '---';
+INSERT INTO f VALUES('second', 'y');
+SELECT '--- select';
+SELECT * FROM f WHERE f MATCH 'hello';
+SELECT '--- delete';
+DELETE FROM f WHERE rowid=1;
+SELECT '--- update';
+UPDATE f SET a='zz' WHERE rowid=2;
+"#,
+    );
+    assert!(
+        got.contains("authorizer: INSERT 'f_idx' NULL 'main' NULL -> OK")
+            || got.contains("_idx' 'pgno'"),
+        "{got}"
+    );
+}
+
+#[test]
+fn queries_commands() {
+    let got = check(
+        r#"CREATE VIRTUAL TABLE f USING fts5(a, b);
+INSERT INTO f VALUES('hello world','x');
+INSERT INTO f VALUES('second','y');
+.auth on
+SELECT '--- scan';
+SELECT * FROM f;
+SELECT * FROM f ORDER BY rowid DESC;
+SELECT * FROM f WHERE rowid=2;
+SELECT '--- match twice';
+SELECT * FROM f WHERE f MATCH 'hello';
+SELECT * FROM f WHERE f MATCH 'second';
+SELECT '--- rank';
+SELECT * FROM f WHERE f MATCH 'hello' ORDER BY rank;
+SELECT highlight(f, 0, '[', ']'), bm25(f) FROM f WHERE f MATCH 'hello';
+SELECT '--- txn';
+BEGIN;
+INSERT INTO f VALUES('third','z');
+INSERT INTO f VALUES('fourth','w');
+DELETE FROM f WHERE rowid=1;
+COMMIT;
+SELECT '--- schema change';
+CREATE TABLE zz(a);
+INSERT INTO f VALUES('fifth','v');
+SELECT * FROM f WHERE f MATCH 'fifth';
+SELECT '--- auth toggle';
+.auth off
+.auth on
+SELECT * FROM f WHERE f MATCH 'fifth';
+UPDATE f SET b='q' WHERE rowid=2;
+SELECT '--- commands';
+INSERT INTO f(f) VALUES('optimize');
+INSERT INTO f(f) VALUES('integrity-check');
+INSERT INTO f(f, rank) VALUES('rank', 'bm25(10.0, 5.0)');
+INSERT INTO f(f) VALUES('rebuild');
+INSERT INTO f(f, rank) VALUES('merge', 5);
+INSERT INTO f(f, rank) VALUES('secure-delete', 1);
+DELETE FROM f WHERE rowid=2;
+SELECT '--- rename';
+DROP TABLE zz;
+ALTER TABLE f RENAME TO g;
+"#,
+    );
+    assert!(
+        got.contains("authorizer: INSERT 'f_idx' NULL 'main' NULL -> OK")
+            || got.contains("_idx' 'pgno'"),
+        "{got}"
+    );
+}
+
+#[test]
+fn content_options() {
+    let got = check(
+        r#"CREATE TABLE src(id INTEGER PRIMARY KEY, x, y);
+INSERT INTO src VALUES(1,'a b','c'),(2,'d e','f');
+.auth on
+CREATE VIRTUAL TABLE e USING fts5(x, y, content='src', content_rowid='id');
+INSERT INTO e(e) VALUES('rebuild');
+SELECT * FROM e WHERE e MATCH 'a';
+SELECT * FROM e;
+INSERT INTO e(rowid, x, y) VALUES(3, 'g h', 'i');
+INSERT INTO e(e, rowid, x, y) VALUES('delete', 3, 'g h', 'i');
+SELECT '--- contentless';
+CREATE VIRTUAL TABLE n USING fts5(x, content='', contentless_delete=1);
+INSERT INTO n(rowid, x) VALUES(1, 'p q');
+INSERT INTO n(rowid, x) VALUES(2, 'r s');
+SELECT rowid FROM n WHERE n MATCH 'p';
+DELETE FROM n WHERE rowid=1;
+SELECT '--- columnsize=0, detail';
+CREATE VIRTUAL TABLE c USING fts5(x, columnsize=0, detail=column, prefix='2');
+INSERT INTO c VALUES('alpha beta');
+SELECT * FROM c WHERE c MATCH 'al*';
+SELECT * FROM c WHERE c MATCH 'alpha' ORDER BY rank;
+DELETE FROM c;
+INSERT INTO c(c) VALUES('delete-all');
+SELECT '--- attach';
+ATTACH ':memory:' AS aux;
+CREATE VIRTUAL TABLE aux.t USING fts5(x);
+INSERT INTO aux.t VALUES('one two');
+SELECT * FROM aux.t WHERE t MATCH 'one';
+DROP TABLE aux.t;
+"#,
+    );
+    assert!(
+        got.contains("authorizer: INSERT 'f_idx' NULL 'main' NULL -> OK")
+            || got.contains("_idx' 'pgno'"),
+        "{got}"
+    );
+}
+
+/// A literal check that holds without the oracle: the first INSERT after
+/// `.auth on` prepares the module's statements (sqlite3 3.55.0 output).
+#[test]
+fn first_insert_literal() {
+    let got = shell(
+        env!("CARGO_BIN_EXE_graphitesql"),
+        "CREATE VIRTUAL TABLE f USING fts5(a, b);\n.auth on\nINSERT INTO f VALUES('hello world', 'x');\n",
+    );
+    assert_eq!(
+        got,
+        "authorizer: INSERT 'f' NULL 'main' NULL -> OK\n\
+         authorizer: PRAGMA 'data_version' NULL 'main' NULL -> OK\n\
+         authorizer: INSERT 'f_content' NULL 'main' NULL -> OK\n\
+         authorizer: INSERT 'f_docsize' NULL 'main' NULL -> OK\n\
+         authorizer: INSERT 'f_data' NULL 'main' NULL -> OK\n\
+         authorizer: SELECT NULL NULL NULL NULL -> OK\n\
+         authorizer: READ 'f_config' 'k' 'main' NULL -> OK\n\
+         authorizer: READ 'f_config' 'v' 'main' NULL -> OK\n\
+         authorizer: INSERT 'f_idx' NULL 'main' NULL -> OK\n"
+    );
+}

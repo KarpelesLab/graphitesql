@@ -131,4 +131,19 @@ pub trait FuncHost {
     fn vm_write_stmt_active(&self) -> bool {
         false
     }
+    /// Lend the connection's authorizer callback (`db->xAuth`) to a
+    /// virtual table preparing one of its internal statements: `None` when
+    /// none is set. Give it back with
+    /// [`vtab_auth_restore`](Self::vtab_auth_restore).
+    fn vtab_auth_take(&self) -> Option<alloc::boxed::Box<crate::vm::codegen::auth::AuthFn>> {
+        None
+    }
+    /// Give back the callback [`vtab_auth_take`](Self::vtab_auth_take) lent.
+    fn vtab_auth_restore(&self, _cb: alloc::boxed::Box<crate::vm::codegen::auth::AuthFn>) {}
+    /// The connection's statement-expiry epoch
+    /// (`sqlite3ExpirePreparedStatements`): a statement a module cached at
+    /// an older epoch is prepared again before its next use.
+    fn vtab_stmt_epoch(&self) -> u64 {
+        0
+    }
 }

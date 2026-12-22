@@ -79,6 +79,9 @@ pub(crate) struct Fts3Cursor {
     pub scan: Vec<Vec<Value>>,
     /// The index of the next row of `scan`.
     pub scan_next: usize,
+    /// `pStmt` when it is the content-row lookup (`bSeekStmt`), for the
+    /// authorizer.
+    pub seek_stmt: Option<crate::vtab::vm_internal::StmtSlot>,
 }
 
 /// Run `f` on the cursor's expression tree (taken out of the cursor for
@@ -104,6 +107,7 @@ pub(crate) fn cursor_seek(
     csr: &mut Fts3Cursor,
 ) -> Result<()> {
     if csr.is_require_seek {
+        p.auth_seek_take(db, &mut csr.seek_stmt);
         let sql = alloc::format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist);
         p.b_lock += 1;
         let r = p.sql_raw(db, &sql, &[Value::Integer(csr.i_prev_id)]);

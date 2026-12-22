@@ -1041,6 +1041,14 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         carrays: Vec::new(),
         live_id: db_ref.conn.misc.stmt_add(head.trim_start(), false),
     });
+    // `sqlite3_prepare` compiles the statement: the collation-needed
+    // callback runs now, and a sequence nobody supplies fails the prepare.
+    if stmt.raw.is_none()
+        && let Err(e) = db_ref.conn.vm_prepare_collations(head)
+    {
+        db_ref.conn.misc.stmt_remove(stmt.live_id);
+        return db_ref.set_error_e(&e);
+    }
     let raw = Box::into_raw(stmt);
     // Track the live statement for `sqlite3_next_stmt`.
     db_ref.stmts.push(raw);
@@ -1127,6 +1135,14 @@ fn ensure_executed_inner(stmt: &mut sqlite3_stmt) -> c_int {
                 None => db.conn.execute_returning(&stmt.sql, &stmt.params),
             };
         }
+        // A PRAGMA that writes or changes the connection (`journal_mode =
+        // OFF`, `foreign_keys = ON`, …): run it on the write path, keeping
+        // its rows.
+        if stmt.raw.is_none()
+            && matches!(&r, Err(crate::Error::Unsupported(m)) if m.starts_with("PRAGMA modifies"))
+        {
+            r = db.conn.execute_pragma(&stmt.sql, &stmt.params);
+        }
         match r {
             Ok(qr) => {
                 stmt.result = Some(qr);
@@ -1174,6 +1190,12 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
     let stmt = unsafe { &mut *stmt };
     let rc = ensure_executed(stmt);
     if rc != SQLITE_OK {
+        // A statement that failed has halted: it no longer counts as
+        // running (`db->nVdbeActive`, `sqlite3_stmt_busy`).
+        unsafe { &*stmt.db }
+            .conn
+            .misc
+            .stmt_set_busy(stmt.live_id, false);
         return rc;
     }
     if let Some(run) = stmt.vm.as_mut() {
@@ -1217,6 +1239,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
                 }
                 Err(e) => {
                     stmt.cur = None;
+                    db.conn.misc.stmt_set_busy(stmt.live_id, false);
                     return db.set_error_e(&e);
                 }
             }
@@ -1244,6 +1267,7 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
                     SQLITE_DONE
                 }
                 Err(e) => {
+                    db.conn.misc.stmt_set_busy(stmt.live_id, false);
                     stmt.vm_end();
                     stmt.cur = None;
                     db.set_error_e(&e)
@@ -2292,12 +2316,29 @@ unsafe fn create_collation(
         SQLITE_UTF16BE => crate::TextEncoding::Utf16Be,
         _ => return SQLITE_MISUSE,
     };
+    // Replacing or deleting a sequence while statements run is refused
+    // (`SQLITE_BUSY`), before the new one is built: its `xDestroy` is not
+    // called then, as in SQLite. (A collation-needed callback registers into
+    // the registry of the statement being prepared, below.)
+    if COLL_NEEDED
+        .with(|c| c.get())
+        .is_none_or(|(cur, _)| cur != db as usize)
+    {
+        let db = unsafe { &mut *db };
+        let replaces = db.conn.collations_replaces(name, enc);
+        if let Err(e) = db.conn.check_collation_change(replaces) {
+            return db.set_error_e(&e);
+        }
+    }
     let coll = x_compare.map(|cmp| {
         let ctx = CollArg {
             arg: p_arg,
             destroy: x_destroy,
         };
         crate::CustomCollation::with_encoding(name, enc, move |x: &[u8], y: &[u8]| {
+            // The whole `CollArg` is captured (not just its `arg` field):
+            // its destructor runs when the sequence goes, not now.
+            let ctx = &ctx;
             let r = unsafe {
                 cmp(
                     ctx.arg,
@@ -3545,7 +3586,10 @@ pub unsafe extern "C" fn sqlite3_stmt_readonly(stmt: *mut sqlite3_stmt) -> c_int
         return 1;
     }
     let stmt = unsafe { &*stmt };
-    (stmt.row_producer && !has_returning(&stmt.sql)) as c_int
+    match unsafe { stmt.db.as_ref() } {
+        Some(db) => db.conn.sql_readonly(&stmt.sql) as c_int,
+        None => (stmt.row_producer && !has_returning(&stmt.sql)) as c_int,
+    }
 }
 
 // --- ASCII case-insensitive string helpers (sqlite3StrICmp / patternCompare) ---

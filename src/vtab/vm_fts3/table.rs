@@ -144,6 +144,8 @@ pub(crate) struct Fts3Tab {
     /// The root page of `%_segments` as of a schema cookie (`(cookie,
     /// root)`), for the block reads.
     pub seg_root: Cell<Option<(u32, u32)>>,
+    /// The C module's prepared statements, for the authorizer.
+    pub auth: super::authstmt::Fts3AuthStmts,
 }
 
 impl Fts3Tab {
@@ -162,7 +164,21 @@ impl Fts3Tab {
 
     /// The `fts3DatabasePageSize` of xConnect, done when the database is
     /// first reached.
-    fn ensure_pgsz(&mut self, db: &VtabCtx<'_, '_>) {
+    fn ensure_pgsz(&mut self, db: &mut VtabCtx<'_, '_>) {
+        if self.n_pgsz == 0 {
+            self.auth_content_cols(db);
+            // fts3DatabasePageSize's `PRAGMA %Q.page_size` (xConnect).
+            let c_sql = format!(
+                "PRAGMA {}.page_size",
+                super::authstmt::qq(&self.auth_db(db))
+            );
+            self.auth_exec(db, &c_sql);
+            self.set_pgsz(db);
+        }
+    }
+
+    /// Read the page size (without the authorizer).
+    fn set_pgsz(&mut self, db: &VtabCtx<'_, '_>) {
         if self.n_pgsz == 0
             && let Some(src) = db.src(self.i_db)
         {
@@ -174,6 +190,12 @@ impl Fts3Tab {
 
 /// `sqlite3Fts3CreateStatTable`.
 pub(crate) fn create_stat_table(p: &mut Fts3Tab, db: &mut VtabCtx<'_, '_>) -> Result<()> {
+    let c_sql = format!(
+        "CREATE TABLE IF NOT EXISTS {}.'{}_stat'(id INTEGER PRIMARY KEY, value BLOB);",
+        super::authstmt::qq(&p.auth_db(db)),
+        super::authstmt::q(&p.z_name)
+    );
+    p.auth_exec(db, &c_sql);
     let sql = format!(
         "CREATE TABLE IF NOT EXISTS {}(id INTEGER PRIMARY KEY, value BLOB);",
         quote_q(&format!("{}_stat", p.z_name))
@@ -477,10 +499,12 @@ fn init_vtab(a: &VtabArgs<'_>, z_db: &str) -> Result<(Fts3Tab, String)> {
             a_col.push(z.clone());
         }
     }
+    let mut content_cols_read = false;
     if z_content.is_some() {
         z_compress = None;
         z_uncompress = None;
         if a_col.is_empty() {
+            content_cols_read = true;
             let cols = content_columns(a, z_db, z_content.as_deref().unwrap_or(""))?;
             a_col = cols;
             if let Some(l) = &z_languageid
@@ -585,8 +609,11 @@ fn init_vtab(a: &VtabArgs<'_>, z_db: &str) -> Result<(Fts3Tab, String)> {
         n_shadow_changes: 0,
         b_in_txn: false,
         seg_root: Cell::new(None),
+        auth: Default::default(),
     };
     p.z_read_exprlist = read_exprlist(&p, z_uncompress.as_deref());
+    p.auth.read_cols = super::authstmt::read_cols(&p, z_uncompress.as_deref());
+    p.auth.content_cols = content_cols_read;
     p.z_write_exprlist = write_exprlist(&p, z_compress.as_deref());
     // A legacy fts3 table may have been given a %_stat table: unknown
     // until checked (fts3SetHasStat). The xCreate of an fts3 table knows
@@ -664,7 +691,22 @@ fn create_tables(p: &mut Fts3Tab, db: &mut VtabCtx<'_, '_>) -> Result<()> {
     let name = p.z_name.clone();
     let t = |s: &str| quote_q(&format!("{name}_{s}"));
     let mut stmts = Vec::new();
+    // The texts fts3CreateTables gives sqlite3_exec (for the authorizer).
+    let mut c_stmts = Vec::new();
+    let c_t = {
+        let db = super::authstmt::qq(&p.auth_db(db));
+        let name = super::authstmt::q(&p.z_name);
+        move |s: &str| format!("{db}.'{name}_{s}'")
+    };
     if p.z_content_tbl.is_none() {
+        let mut c_cols = String::from("docid INTEGER PRIMARY KEY");
+        for (i, c) in p.az_column.iter().enumerate() {
+            c_cols.push_str(&format!(", 'c{i}{}'", super::authstmt::q(c)));
+        }
+        if p.z_languageid.is_some() {
+            c_cols.push_str(", langid");
+        }
+        c_stmts.push(format!("CREATE TABLE {}({c_cols})", c_t("content")));
         let mut cols = String::from("docid INTEGER PRIMARY KEY");
         for (i, c) in p.az_column.iter().enumerate() {
             cols.push_str(&format!(", {}", quote_q(&format!("c{i}{c}"))));
@@ -678,6 +720,20 @@ fn create_tables(p: &mut Fts3Tab, db: &mut VtabCtx<'_, '_>) -> Result<()> {
         "CREATE TABLE {}(blockid INTEGER PRIMARY KEY, block BLOB);",
         t("segments")
     ));
+    c_stmts.push(format!(
+        "CREATE TABLE {}(blockid INTEGER PRIMARY KEY, block BLOB);",
+        c_t("segments")
+    ));
+    c_stmts.push(format!(
+        "CREATE TABLE {}(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx));",
+        c_t("segdir")
+    ));
+    if p.b_has_docsize {
+        c_stmts.push(format!(
+            "CREATE TABLE {}(docid INTEGER PRIMARY KEY, size BLOB);",
+            c_t("docsize")
+        ));
+    }
     stmts.push(format!(
         "CREATE TABLE {}(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx));",
         t("segdir")
@@ -688,8 +744,9 @@ fn create_tables(p: &mut Fts3Tab, db: &mut VtabCtx<'_, '_>) -> Result<()> {
             t("docsize")
         ));
     }
-    for s in stmts {
-        p.ddl(db, &s)?;
+    for (s, c) in stmts.iter().zip(&c_stmts) {
+        p.auth_exec(db, c);
+        p.ddl(db, s)?;
     }
     if p.b_has_stat != 0 {
         create_stat_table(p, db)?;
@@ -838,11 +895,15 @@ impl VtabModule for Fts3Module {
         let sh = self.cell.shared(ctx);
         let mut p = sh.tab.borrow_mut();
         let p = &mut *p;
-        p.ensure_pgsz(ctx);
+        p.auth_content_cols(ctx);
+        p.set_pgsz(ctx);
         if !p.b_fts4 {
             p.b_has_stat = 0;
         }
         create_tables(p, ctx)?;
+        // fts3DatabasePageSize's `PRAGMA %Q.page_size`.
+        let c_sql = format!("PRAGMA {}.page_size", super::authstmt::qq(&p.auth_db(ctx)));
+        p.auth_exec(ctx, &c_sql);
         p.b_in_txn = true;
         Ok(())
     }
@@ -864,8 +925,15 @@ impl VtabModule for Fts3Module {
         if p.z_content_tbl.is_none() {
             stmts.push(format!("DROP TABLE IF EXISTS {}", t("content")));
         }
-        for s in stmts {
-            p.ddl(ctx, &s)?;
+        let c_t = {
+            let db = super::authstmt::qq(&p.auth_db(ctx));
+            let name = super::authstmt::q(&p.z_name);
+            move |s: &str| format!("DROP TABLE IF EXISTS {db}.'{name}_{s}'")
+        };
+        let c_stmts = ["segments", "segdir", "docsize", "stat", "content"].map(c_t);
+        for (s, c) in stmts.iter().zip(&c_stmts) {
+            p.auth_exec(ctx, c);
+            p.ddl(ctx, s)?;
         }
         Ok(())
     }
@@ -1010,7 +1078,20 @@ impl VtabModule for Fts3Module {
         names.push("segments");
         names.push("segdir");
         let mut r = Ok(());
+        let c_db = super::authstmt::qq(&p.auth_db(ctx));
         for s in names {
+            // fts3RenameMethod's text (the spacing varies by table).
+            let gap = match s {
+                "segments" => " ",
+                "segdir" => "   ",
+                _ => "  ",
+            };
+            let c_sql = format!(
+                "ALTER TABLE {c_db}.'{}_{s}'{gap}RENAME TO '{}_{s}';",
+                super::authstmt::q(&old),
+                super::authstmt::q(z_new)
+            );
+            p.auth_exec(ctx, &c_sql);
             // (the C code quotes the names with %q; the new name is
             // written into the schema as "%w" either way)
             let sql = format!(
@@ -1213,13 +1294,21 @@ fn aux_function(
                 return Err(Error::Busy);
             }
             p.ensure_pgsz(ctx);
+            p.auth_exec(ctx, "SAVEPOINT fts3");
             // sqlite3Fts3Optimize: SAVEPOINT fts3 … RELEASE fts3. The
             // savepoint reaches the table when it is part of the open
             // transaction: its xSavepoint flushes the pending terms.
             if p.b_in_txn && !p.b_ignore_savepoint {
                 savepoint_flush(p, ctx)?;
             }
-            match do_optimize(p, ctx, true) {
+            let r = do_optimize(p, ctx, true);
+            if r.is_ok() {
+                p.auth_exec(ctx, "RELEASE fts3");
+            } else {
+                p.auth_exec(ctx, "ROLLBACK TO fts3");
+                p.auth_exec(ctx, "RELEASE fts3");
+            }
+            match r {
                 Ok(true) => out.set_str(b"Index optimized"),
                 Ok(false) => out.set_str(b"Index already optimal"),
                 Err(e) => return Err(e),
@@ -1274,9 +1363,22 @@ impl Fts3VtabCursor {
     }
 }
 
-/// `fts3ClearCursor`.
-fn clear_cursor(csr: &mut Fts3Cursor) {
+/// `fts3ClearCursor` (`p`: the table, to take back the content-row
+/// lookup statement the cursor holds).
+fn clear_cursor(p: Option<&mut Fts3Tab>, csr: &mut Fts3Cursor) {
+    if let Some(p) = p {
+        p.auth_seek_release(&mut csr.seek_stmt);
+    }
     *csr = Fts3Cursor::default();
+}
+
+impl Drop for Fts3VtabCursor {
+    /// `fts3CloseMethod`.
+    fn drop(&mut self) {
+        if let (Ok(mut p), Ok(mut c)) = (self.sh.tab.try_borrow_mut(), self.c.try_borrow_mut()) {
+            p.auth_seek_release(&mut c.seek_stmt);
+        }
+    }
 }
 
 impl VtabCursor for Fts3VtabCursor {
@@ -1327,7 +1429,7 @@ impl VtabCursor for Fts3VtabCursor {
         if idx_num & FTS3_HAVE_DOCID_LE != 0 {
             p_docid_le = argv.get(i_idx).cloned();
         }
-        clear_cursor(csr);
+        clear_cursor(Some(&mut *p), csr);
         csr.n_write = p.n_write;
         csr.i_min_docid = docid_range(p_docid_ge.as_ref(), SMALLEST_INT64);
         csr.i_max_docid = docid_range(p_docid_le.as_ref(), LARGEST_INT64);
@@ -1356,6 +1458,22 @@ impl VtabCursor for Fts3VtabCursor {
             csr.i_prev_id = 0;
         }
         if e_search == FTS3_FULLSCAN_SEARCH {
+            let c_sql = if p_docid_ge.is_some() || p_docid_le.is_some() {
+                format!(
+                    "SELECT {} WHERE rowid BETWEEN {} AND {} ORDER BY rowid {}",
+                    p.auth_read_exprlist(ctx),
+                    csr.i_min_docid,
+                    csr.i_max_docid,
+                    if csr.b_desc { "DESC" } else { "ASC" }
+                )
+            } else {
+                format!(
+                    "SELECT {} ORDER BY rowid {}",
+                    p.auth_read_exprlist(ctx),
+                    if csr.b_desc { "DESC" } else { "ASC" }
+                )
+            };
+            p.auth_once(ctx, &c_sql);
             let sql = if p_docid_ge.is_some() || p_docid_le.is_some() {
                 format!(
                     "SELECT {} WHERE rowid BETWEEN {} AND {} ORDER BY rowid {}",
@@ -1376,6 +1494,7 @@ impl VtabCursor for Fts3VtabCursor {
             p.b_lock -= 1;
             csr.scan = r?.rows;
         } else if e_search == FTS3_DOCID_SEARCH {
+            p.auth_seek_take(ctx, &mut csr.seek_stmt);
             let sql = format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist);
             let v = p_cons.as_ref().map_or(Value::Null, Mem::to_value);
             p.b_lock += 1;
@@ -1406,7 +1525,8 @@ impl VtabCursor for Fts3VtabCursor {
     fn eof(&self) -> bool {
         let mut c = self.c.borrow_mut();
         if c.is_eof {
-            clear_cursor(&mut c);
+            let mut p = self.sh.tab.try_borrow_mut().ok();
+            clear_cursor(p.as_deref_mut(), &mut c);
             c.is_eof = true;
         }
         c.is_eof

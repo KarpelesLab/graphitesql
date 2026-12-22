@@ -90,6 +90,7 @@ fn fts3aux_connect(a: &VtabArgs<'_>) -> Result<VtabConnect> {
         n_shadow_changes: 0,
         b_in_txn: false,
         seg_root: core::cell::Cell::new(None),
+        auth: Default::default(),
     };
     Ok(VtabConnect::new(
         String::from(FTS3_AUX_SCHEMA),

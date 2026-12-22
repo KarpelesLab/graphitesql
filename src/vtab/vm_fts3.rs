@@ -21,6 +21,7 @@
 // The port keeps the C code's indexed loops.
 #![allow(clippy::needless_range_loop, clippy::explicit_counter_loop)]
 
+pub(crate) mod authstmt;
 pub(crate) mod aux;
 pub(crate) mod doclist;
 pub(crate) mod eval;

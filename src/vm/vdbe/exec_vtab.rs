@@ -45,6 +45,14 @@ pub struct VtabCursors {
 }
 
 impl VtabCursors {
+    /// `OP_Close` of cursor `i`: a virtual-table cursor is closed
+    /// (`xClose`).
+    pub(super) fn close(&mut self, i: i32) {
+        if let Some(s) = self.slots.get_mut(i as usize) {
+            *s = None;
+        }
+    }
+
     fn get(&mut self, i: i32) -> Result<&mut VtabSlot> {
         self.slots
             .get_mut(i as usize)

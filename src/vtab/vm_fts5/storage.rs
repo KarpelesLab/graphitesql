@@ -10,10 +10,15 @@ use super::config::{
 use super::index::{Fts5Index, charlen_to_bytelen, entry_cksum};
 use super::io::Fts5Io;
 use super::tokenize::{FTS5_TOKEN_COLOCATED, FTS5_TOKENIZE_DOCUMENT};
-use super::vtabio::{ContentKind, VtabIo, content_kind};
+use super::vtabio::{
+    ContentKind, FTS5_STMT_DELETE_CONTENT, FTS5_STMT_DELETE_DOCSIZE, FTS5_STMT_INSERT_CONTENT,
+    FTS5_STMT_LOOKUP, FTS5_STMT_LOOKUP_DOCSIZE, FTS5_STMT_LOOKUP2, FTS5_STMT_REPLACE_DOCSIZE,
+    FTS5_STMT_SCAN, VtabIo, content_kind,
+};
 use super::{fts5_corrupt, sqlite_range};
 use crate::error::{Error, Result};
 use crate::value::Value;
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -170,6 +175,7 @@ impl Fts5Storage {
 
     /// `sqlite3Fts5StorageFindDeleteRow`.
     pub fn find_delete_row(&mut self, cfg: &Fts5Config, io: &mut VtabIo, i_del: i64) -> Result<()> {
+        io.storage_stmt(cfg, FTS5_STMT_LOOKUP2);
         self.saved_row = io.content_lookup(cfg, i_del)?;
         Ok(())
     }
@@ -189,6 +195,7 @@ impl Fts5Storage {
             if b_save_row && self.saved_row.is_some() {
                 row = self.saved_row.take().expect("saved row");
             } else {
+                io.storage_stmt(cfg, FTS5_STMT_LOOKUP + usize::from(b_save_row));
                 match io.content_lookup(cfg, i_del)? {
                     Some(r) => row = r,
                     None => return Ok(()),
@@ -250,6 +257,7 @@ impl Fts5Storage {
         i_del: i64,
     ) -> Result<()> {
         self.load_totals(cfg, idx, io, true)?;
+        io.storage_stmt(cfg, FTS5_STMT_LOOKUP_DOCSIZE);
         let root = io.content_root(ContentKind::Docsize)?;
         let mut i_origin = 0i64;
         if let Some(rec) = io.read_rowid_table(root, i_del)? {
@@ -286,6 +294,7 @@ impl Fts5Storage {
         i_rowid: Option<i64>,
         buf: Option<&[u8]>,
     ) -> Result<i64> {
+        io.storage_stmt(cfg, FTS5_STMT_REPLACE_DOCSIZE);
         let root = io.content_root(ContentKind::Docsize)?;
         let mut cols = vec![buf.map_or(Value::Null, |b| Value::Blob(b.to_vec()))];
         if cfg.b_contentless_delete {
@@ -324,10 +333,12 @@ impl Fts5Storage {
             self.delete_from_index(cfg, idx, io, i_del, ap_val, b_save_row)?;
         }
         if cfg.b_columnsize {
+            io.storage_stmt(cfg, FTS5_STMT_DELETE_DOCSIZE);
             let root = io.content_root(ContentKind::Docsize)?;
             io.delete_rowid_table(root, i_del)?;
         }
         if cfg.e_content == FTS5_CONTENT_NORMAL || cfg.e_content == FTS5_CONTENT_UNINDEXED {
+            io.storage_stmt(cfg, FTS5_STMT_DELETE_CONTENT);
             let root = io.content_root(ContentKind::Content)?;
             io.delete_rowid_table(root, i_del)?;
         }
@@ -346,13 +357,17 @@ impl Fts5Storage {
         let r = io.roots()?;
         let _ = r;
         // DELETE FROM %_data; DELETE FROM %_idx;
-        io.data_delete_range(i64::MIN, i64::MAX)?;
+        io.stmt_once(|db, name| format!("DELETE FROM '{db}'.'{name}_data'"));
+        io.data_delete_range_raw(i64::MIN, i64::MAX)?;
+        io.stmt_once(|db, name| format!("DELETE FROM '{db}'.'{name}_idx'"));
         clear_idx(io)?;
         if cfg.b_columnsize {
+            io.stmt_once(|db, name| format!("DELETE FROM '{db}'.'{name}_docsize'"));
             let root = io.content_root(ContentKind::Docsize)?;
             io.clear_rowid_table(root)?;
         }
         if cfg.e_content == FTS5_CONTENT_UNINDEXED {
+            io.stmt_once(|db, name| format!("DELETE FROM '{db}'.'{name}_content'"));
             let root = io.content_root(ContentKind::Content)?;
             io.clear_rowid_table(root)?;
         }
@@ -371,6 +386,7 @@ impl Fts5Storage {
         self.delete_all(cfg, idx, io)?;
         self.load_totals(cfg, idx, io, true)?;
         let cfg: &Fts5Config = cfg;
+        io.storage_stmt(cfg, FTS5_STMT_SCAN);
         let rows = io.content_scan(cfg, 0, 0, false, true)?;
         let n = cfg.n_col as usize;
         for row in rows {
@@ -457,6 +473,7 @@ impl Fts5Storage {
             }
             return self.insert_docsize(cfg, idx, io, None, None);
         }
+        io.storage_stmt(cfg, FTS5_STMT_INSERT_CONTENT + usize::from(b_replace));
         let n = cfg.n_col as usize;
         // ?1 rowid, ?2.. columns (c*), then ?(nCol+2+i) locales.
         let mut binds: Vec<Value> = vec![Value::Null; 2 * n + 2];
@@ -574,6 +591,7 @@ impl Fts5Storage {
             || (cfg.e_content == FTS5_CONTENT_EXTERNAL && i_arg != 0);
         let mut cksum: u64 = 0;
         if b_use_cksum {
+            io.storage_stmt(cfg, FTS5_STMT_SCAN);
             let rows = io.content_scan(cfg, 0, 0, false, true)?;
             for row in rows {
                 let i_rowid = match row.first() {
@@ -649,12 +667,14 @@ impl Fts5Storage {
                 }
             }
             if cfg.e_content == FTS5_CONTENT_NORMAL {
+                io.stmt_once(|db, name| format!("SELECT count(*) FROM '{db}'.'{name}_content'"));
                 let n_row = io.count_rows("content")?;
                 if n_row != self.n_total_row {
                     return Err(fts5_corrupt());
                 }
             }
             if cfg.b_columnsize {
+                io.stmt_once(|db, name| format!("SELECT count(*) FROM '{db}'.'{name}_docsize'"));
                 let n_row = io.count_rows("docsize")?;
                 if n_row != self.n_total_row {
                     return Err(fts5_corrupt());
@@ -672,7 +692,7 @@ impl Fts5Storage {
         i_rowid: i64,
         a_col: &mut [i32],
     ) -> Result<()> {
-        let _ = cfg;
+        io.storage_stmt(cfg, FTS5_STMT_LOOKUP_DOCSIZE);
         let root = io.content_root(ContentKind::Docsize)?;
         let mut b_corrupt = true;
         if let Some(rec) = io.read_rowid_table(root, i_rowid)? {

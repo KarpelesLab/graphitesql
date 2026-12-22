@@ -1167,10 +1167,9 @@ impl Ctx<'_> {
     ) -> Result<()> {
         // If the version number has not been set to SECUREDELETE, do so now.
         if self.i_version() != FTS5_CURRENT_VERSION_SECUREDELETE {
-            self.io.config_write(
-                "version",
-                &Value::Integer(i64::from(FTS5_CURRENT_VERSION_SECUREDELETE)),
-            )?;
+            self.io.config_write_version(&Value::Integer(i64::from(
+                FTS5_CURRENT_VERSION_SECUREDELETE,
+            )))?;
             let cookie = self.i_cookie().wrapping_add(1);
             self.p.cfg_override = Some(CfgOverride {
                 base_cookie: self.cfg.i_cookie,

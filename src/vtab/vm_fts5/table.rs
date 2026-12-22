@@ -235,6 +235,19 @@ fn locale_header() -> [u8; 16] {
 impl TabState {
     /// The `sqlite3Fts5ConfigLoad` of xConnect, done on first use.
     fn ensure_loaded(&mut self, ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
+        // The object xCreate made (see `Fts5Table::create`): its
+        // statements, and its configuration already loaded.
+        let created = if self.b_loaded {
+            None
+        } else {
+            ctx.src(self.i_db)
+                .and_then(|s| s.vtab_store())
+                .and_then(|store| store.borrow_mut().remove(&created_key(&self.cfg.z_name)))
+                .and_then(|v| v.downcast::<CreatedState>().ok())
+        };
+        if let Some(c) = &created {
+            *self.cache.stmts.borrow_mut() = c.0;
+        }
         if self.b_reset {
             self.b_reset = false;
             with_io!(self, ctx, |cfg, idx, storage, io| storage
@@ -245,11 +258,33 @@ impl TabState {
         }
         let cookie = self.cfg.i_cookie - 1;
         with_io!(self, ctx, |cfg, idx, storage, io| {
+            if created.is_none() {
+                super::io::Fts5Io::config_load_auth(&mut io);
+            }
             let rows = super::io::Fts5Io::config_rows(&mut io)?;
             cfg.load_rows(&rows, cookie)
         })?;
         self.b_loaded = true;
         Ok(())
+    }
+}
+
+/// What the object `xCreate` made hands to the next one connected (see
+/// `Fts5Table::create`).
+struct CreatedState(super::vtabio::Fts5Stmts);
+
+/// The [`VtabStore`](crate::pager::write::VtabStore) key of a table's
+/// [`CreatedState`].
+fn created_key(z_name: &str) -> String {
+    format!("fts5-created:{}", z_name.to_ascii_lowercase())
+}
+
+/// `pConfig->zDb`: the name of database `i_db` of the module call.
+fn db_name(ctx: &VtabCtx<'_, '_>, i_db: i32) -> String {
+    match ctx.db_names.get(i_db as usize) {
+        Some(n) if !n.is_empty() => n.clone(),
+        _ if i_db == 1 => String::from("temp"),
+        _ => String::from("main"),
     }
 }
 
@@ -460,6 +495,16 @@ impl VtabModule for Fts5Table {
         st.b_loaded = false;
         st.ensure_loaded(ctx)?;
         st.b_in_txn = true;
+        // In SQLite the object xCreate made stays connected, with the
+        // statements it prepared and the configuration it loaded; here the
+        // next statement connects a new one, which takes them over.
+        if let Some(store) = ctx.src(st.i_db).and_then(|s| s.vtab_store()) {
+            let hand = CreatedState(*st.cache.stmts.borrow());
+            store.borrow_mut().insert(
+                created_key(&st.cfg.z_name),
+                Rc::new(hand) as Rc<dyn core::any::Any>,
+            );
+        }
         Ok(())
     }
 
@@ -467,7 +512,9 @@ impl VtabModule for Fts5Table {
     fn destroy(&self, ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
         let st = self.st.borrow();
         let cfg = &st.cfg;
-        let wp = ctx.writer(st.i_db)?;
+        if let Some(store) = ctx.src(st.i_db).and_then(|s| s.vtab_store()) {
+            store.borrow_mut().remove(&created_key(&cfg.z_name));
+        }
         let mut names = vec!["data", "idx", "config"];
         if cfg.b_columnsize {
             names.push("docsize");
@@ -476,6 +523,17 @@ impl VtabModule for Fts5Table {
             names.push("content");
         }
         for n in names {
+            // sqlite3Fts5DropAll's sqlite3_exec.
+            crate::vtab::vm_internal::auth_prepare_exec(
+                ctx,
+                st.i_db,
+                &format!(
+                    "DROP TABLE IF EXISTS '{}'.'{}_{n}';",
+                    db_name(ctx, st.i_db).replace('\'', "''"),
+                    cfg.z_name.replace('\'', "''")
+                ),
+            );
+            let wp = ctx.writer(st.i_db)?;
             let z = format!("{}_{}", cfg.z_name, n);
             let rows = crate::vtab::vm_shadow::master_rows(&*wp)?;
             if crate::vtab::vm_shadow::table_root(&rows, &z).is_some() {
@@ -500,7 +558,7 @@ impl VtabModule for Fts5Table {
         // The structure read of the write (and xUpdate's reload after a
         // rollback, `pgsz == 0`) reloads the configuration.
         with_io!(&mut *st, ctx, |cfg, idx, storage, io| idx
-            .load_config(cfg, &mut io))?;
+            .load_config_early(cfg, &mut io))?;
         st.b_in_txn = true;
         // fts5TripCursors
         self.trip_cursors();
@@ -577,8 +635,19 @@ impl VtabModule for Fts5Table {
         if cfg.e_content == FTS5_CONTENT_NORMAL || cfg.b_contentless_unindexed {
             tails.push("content");
         }
-        let wp = ctx.writer(st.i_db)?;
         for t in tails {
+            // fts5StorageRenameOne's sqlite3_exec.
+            crate::vtab::vm_internal::auth_prepare_exec(
+                ctx,
+                st.i_db,
+                &format!(
+                    "ALTER TABLE '{}'.'{}_{t}' RENAME TO '{}_{t}';",
+                    db_name(ctx, st.i_db).replace('\'', "''"),
+                    cfg.z_name.replace('\'', "''"),
+                    z_new.replace('\'', "''")
+                ),
+            );
+            let wp = ctx.writer(st.i_db)?;
             crate::vtab::vm_shadow::rename_table(
                 wp,
                 &format!("{}_{}", cfg.z_name, t),
@@ -970,6 +1039,9 @@ pub(crate) struct CsrState {
     auxdata: Vec<(&'static str, Option<Rc<dyn core::any::Any>>)>,
     a_inst: Vec<i32>,
     n_inst_count: i32,
+    /// `pStmt`: the storage statement the cursor took
+    /// (`sqlite3Fts5StorageStmt`): its `FTS5_STMT_*` and state.
+    p_stmt: Option<(usize, crate::vtab::vm_internal::StmtSlot)>,
 }
 
 impl CsrState {
@@ -996,6 +1068,20 @@ impl CsrState {
             auxdata: Vec::new(),
             a_inst: Vec::new(),
             n_inst_count: 0,
+            p_stmt: None,
+        }
+    }
+
+    /// `fts5StmtType`.
+    fn stmt_type(&self) -> usize {
+        if self.e_plan == FTS5_PLAN_SCAN {
+            if self.b_desc {
+                super::vtabio::FTS5_STMT_SCAN_DESC
+            } else {
+                super::vtabio::FTS5_STMT_SCAN_ASC
+            }
+        } else {
+            super::vtabio::FTS5_STMT_LOOKUP
         }
     }
 
@@ -1050,7 +1136,26 @@ pub(crate) struct Fts5Cursor {
     csr: Rc<RefCell<CsrState>>,
 }
 
+impl Drop for Fts5Cursor {
+    /// `fts5CloseMethod`'s `fts5FreeCursorComponents`: the storage
+    /// statement goes back to the table.
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.csr.try_borrow_mut() {
+            self.tab.release_stmt(&mut c);
+        }
+    }
+}
+
 impl Fts5Table {
+    /// `sqlite3Fts5StorageStmtRelease` of the statement cursor `c` holds.
+    fn release_stmt(&self, c: &mut CsrState) {
+        if let Some((e, slot)) = c.p_stmt.take()
+            && let Ok(st) = self.st.try_borrow()
+        {
+            super::vtabio::storage_stmt_release(&st.cache, e, slot);
+        }
+    }
+
     /// `fts5TripCursors`.
     fn trip_cursors(&self) {
         for (_, w) in self.global.csrs.borrow().iter() {
@@ -1247,6 +1352,24 @@ impl Fts5Table {
     ) -> Result<()> {
         // The source cursor.
         let n_col = self.st.borrow().cfg.n_col as usize;
+        // fts5CursorFirstSorted's statement on the table itself, prepared
+        // for each query.
+        {
+            let st = self.st.borrow();
+            let (cfg, i_db) = (&st.cfg, st.i_db);
+            let sql = format!(
+                "SELECT rowid, rank FROM '{}'.'{}' ORDER BY {}(\"{}\"{}{}) {}",
+                db_name(ctx, i_db).replace('\'', "''"),
+                cfg.z_name.replace('\'', "''"),
+                c.z_rank.as_deref().unwrap_or("bm25"),
+                cfg.z_name.replace('"', "\"\""),
+                if c.z_rank_args.is_some() { ", " } else { "" },
+                c.z_rank_args.as_deref().unwrap_or(""),
+                if b_desc { "DESC" } else { "ASC" }
+            );
+            drop(st);
+            crate::vtab::vm_internal::auth_prepare_exec(ctx, i_db, &sql);
+        }
         let src = Rc::new(RefCell::new(CsrState::new(n_col)));
         let id = self.global.register(&src);
         let rank_fn = self.find_rank_function(ctx, c)?;
@@ -1347,6 +1470,14 @@ impl Fts5Table {
 
     /// `fts5SeekCursor`.
     fn seek_cursor(&self, ctx: &mut VtabCtx<'_, '_>, c: &mut CsrState) -> Result<()> {
+        // If the cursor does not yet have a statement handle, obtain one.
+        if c.p_stmt.is_none() {
+            let e = c.stmt_type();
+            let mut st = self.st.borrow_mut();
+            let slot = with_io!(&mut *st, ctx, |cfg, idx, storage, io| io
+                .storage_stmt_take(cfg, e));
+            c.p_stmt = Some((e, slot));
+        }
         if c.csrflags & FTS5CSR_REQUIRE_CONTENT != 0 {
             let rowid = c.rowid();
             let mut st = self.st.borrow_mut();
@@ -1542,6 +1673,7 @@ impl VtabCursor for Fts5Cursor {
         }
         let mut c = self.csr.borrow_mut();
         if c.e_plan != 0 {
+            tab.release_stmt(&mut c);
             c.reset();
         }
         let idx_str = idx_str.unwrap_or("").as_bytes();
@@ -1714,7 +1846,10 @@ impl VtabCursor for Fts5Cursor {
         } else {
             (c.i_first_rowid, c.i_last_rowid)
         };
+        let e_stmt = c.stmt_type();
         let rows = with_io!(&mut *st, ctx, |cfg, idx, storage, io| {
+            // sqlite3Fts5StorageStmt: the cursor takes the statement.
+            c.p_stmt = Some((e_stmt, io.storage_stmt_take(cfg, e_stmt)));
             if let Some(eq) = p_rowid_eq {
                 let mut m = eq.clone();
                 if super::config::numeric_type_is_int(&mut m) {

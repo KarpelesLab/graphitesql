@@ -576,6 +576,13 @@ pub(crate) struct Fts5Index {
     /// [`Fts5Index::load_config`]: the cookie read (the `pConfig->iCookie
     /// != iCookie` check of `fts5StructureReadUncached` is done there).
     config_check: Option<i32>,
+    /// The authorizer calls of the `sqlite3Fts5ConfigLoad` a structure
+    /// read implies are owed (the structure was read early, by
+    /// [`Fts5Index::load_config_early`]): they are made at the next
+    /// structure read, where the C module reads it.
+    config_auth_pending: bool,
+    /// [`Fts5Index::load_config_early`] is running.
+    config_auth_silent: bool,
 }
 
 /// The `(Fts5Index, Fts5Config, shadow tables)` triple the C functions
@@ -701,10 +708,23 @@ impl<'a> Ctx<'a> {
         if self.p.p_struct.is_none() {
             self.p.i_struct_version = self.index_data_version()?;
             let (cookie, s) = self.structure_read_uncached()?;
+            // fts5StructureReadUncached's sqlite3Fts5ConfigLoad (its rows
+            // are read by `load_config`): the statement is prepared now.
+            if self.cfg.pgsz == 0 || self.cfg.i_cookie != cookie {
+                if self.p.config_auth_silent {
+                    self.p.config_auth_pending = true;
+                } else {
+                    self.io.config_load_auth();
+                }
+            }
             self.p.p_struct = Some(Rc::new(s));
             self.p.struct_cookie = cookie;
             self.p.config_check = Some(cookie);
             self.p.struct_gen += 1;
+        }
+        if self.p.config_auth_pending && !self.p.config_auth_silent {
+            self.p.config_auth_pending = false;
+            self.io.config_load_auth();
         }
         Ok(self.p.p_struct.clone().expect("structure"))
     }
@@ -712,6 +732,7 @@ impl<'a> Ctx<'a> {
     /// `fts5StructureInvalidate`.
     fn structure_invalidate(&mut self) {
         self.p.p_struct = None;
+        self.p.config_auth_pending = false;
     }
 
     /// `fts5StructureWrite`.
@@ -992,6 +1013,7 @@ impl Fts5Index {
         let v = io.data_version()?;
         if v != self.i_struct_version {
             self.p_struct = None;
+            self.config_auth_pending = false;
         }
         Ok(())
     }
@@ -1009,10 +1031,22 @@ impl Fts5Index {
             let rows = io.config_rows()?;
             if let Err(e) = cfg.load_rows(&rows, i_cookie) {
                 self.p_struct = None;
+                self.config_auth_pending = false;
                 return Err(e);
             }
         }
         Ok(())
+    }
+
+    /// [`load_config`](Self::load_config) done before the C module would
+    /// read the structure (xUpdate reloads the configuration up front): the
+    /// authorizer calls of the configuration load are made at the next
+    /// structure read instead.
+    pub fn load_config_early(&mut self, cfg: &mut Fts5Config, io: &mut dyn Fts5Io) -> Result<()> {
+        self.config_auth_silent = true;
+        let r = self.load_config(cfg, io);
+        self.config_auth_silent = false;
+        r
     }
 
     /// Apply to `cfg` the `pConfig->iCookie++; pConfig->iVersion = 5` that

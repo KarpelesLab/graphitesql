@@ -503,6 +503,8 @@ fn remove_segdir_entry(
 fn repack_segdir_level(p: &mut Fts3Tab, db: &mut VtabCtx<'_, '_>, i_abs_level: i64) -> Result<()> {
     let r = p.sql(db, SQL_SELECT_INDEXES, &[int(i_abs_level)])?;
     let a_idx: Vec<i32> = r.rows.iter().map(|row| v_int(row.first()) as i32).collect();
+    // (fts3SqlStmt(SQL_SHIFT_SEGDIR_ENTRY) is prepared whether used or not.)
+    p.auth_stmt(db, SQL_SHIFT_SEGDIR_ENTRY, &[]);
     p.b_ignore_savepoint = true;
     let mut rc = Ok(());
     for (i, &idx) in a_idx.iter().enumerate() {

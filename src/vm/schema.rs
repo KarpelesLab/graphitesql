@@ -741,8 +741,64 @@ impl VmSchema {
         // catalog (a reload done at a read-transaction start, before the
         // header is refreshed by the next write lock).
         schema.memo(&alloc::format!("vm:schema:{cookie}"), || {
-            build_schema(schema, cookie, 0)
+            let s = build_schema(schema, cookie, 0)?;
+            s.restore_no_query(schema);
+            Ok(s)
         })
+    }
+
+    /// The memo key of the indexes deactivated for a missing collating
+    /// sequence that outlive a [`Schema::clear_memo`] (see
+    /// [`carry_no_query`](Self::carry_no_query)).
+    const NO_QUERY: &'static str = "vm:noquery";
+
+    /// Keep the `bNoQuery` marks of the memoized VM schemas of `schema`
+    /// across the [`Schema::clear_memo`] the caller is about to make: in
+    /// SQLite only a schema reload re-activates an index deactivated for a
+    /// missing collating sequence (sqlite3KeyInfoOfIndex), registering the
+    /// sequence later does not. Returns the marks for
+    /// [`set_no_query`](Self::set_no_query).
+    pub fn carry_no_query(schema: &Schema) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = schema
+            .memo_get::<Vec<(String, String)>>(Self::NO_QUERY)
+            .map(|v| (*v).clone())
+            .unwrap_or_default();
+        for s in schema.memo_values::<VmSchema>("vm:schema:") {
+            for t in &s.tables {
+                for ix in t.p_index.iter().filter(|ix| ix.b_no_query.get()) {
+                    let k = (t.name.clone(), ix.name.clone());
+                    if !out.contains(&k) {
+                        out.push(k);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Record the marks [`carry_no_query`](Self::carry_no_query) returned
+    /// on the (cleared) memo of `schema`, for the next VM schema built.
+    pub fn set_no_query(schema: &Schema, marks: Vec<(String, String)>) {
+        if !marks.is_empty() {
+            let _ = schema.memo(Self::NO_QUERY, || Ok(marks));
+        }
+    }
+
+    /// Re-apply the carried `bNoQuery` marks of `schema` to this freshly
+    /// built VM schema.
+    fn restore_no_query(&self, schema: &Schema) {
+        let Some(marks) = schema.memo_get::<Vec<(String, String)>>(Self::NO_QUERY) else {
+            return;
+        };
+        for t in &self.tables {
+            for ix in &t.p_index {
+                if marks.iter().any(|(tn, xn)| {
+                    tn.eq_ignore_ascii_case(&t.name) && xn.eq_ignore_ascii_case(&ix.name)
+                }) {
+                    ix.b_no_query.set(true);
+                }
+            }
+        }
     }
 
     /// [`of`](Self::of) for database `i_db` (`db->aDb[i_db].pSchema`): every
@@ -772,6 +828,7 @@ impl VmSchema {
                     .map(|o| o.name.clone())
                     .collect();
             }
+            s.restore_no_query(schema);
             Ok(s)
         })
     }
@@ -912,6 +969,23 @@ impl VmSchema {
         if let Some(l) = old.memo_get::<LiveVtabs>(LIVE_VTABS) {
             let _ = new.memo(LIVE_VTABS, || Ok((*l).clone()));
         }
+        // An index deactivated for a missing collating sequence stays so
+        // across DDL that leaves it alone (SQLite parses only the new
+        // schema entries).
+        let idx_sql = |s: &Schema, name: &str| {
+            s.objects()
+                .iter()
+                .find(|o| o.obj_type == ObjectType::Index && o.name.eq_ignore_ascii_case(name))
+                .and_then(|o| o.sql.clone())
+        };
+        let marks: Vec<(String, String)> = Self::carry_no_query(old)
+            .into_iter()
+            .filter(|(_, ix)| {
+                let was = idx_sql(old, ix);
+                was.is_some() && was == idx_sql(new, ix)
+            })
+            .collect();
+        Self::set_no_query(new, marks);
     }
 }
 
