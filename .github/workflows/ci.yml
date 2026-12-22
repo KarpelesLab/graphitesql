@@ -166,19 +166,20 @@ jobs:
           bash tests/capi/run.sh
 
   msrv:
-    name: MSRV (1.89)
+    name: MSRV (1.95)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Install Rust 1.89
-        uses: dtolnay/rust-toolchain@1.89
+      - name: Install Rust 1.95
+        uses: dtolnay/rust-toolchain@1.95
       - name: Cache
         uses: Swatinem/rust-cache@v2
         with:
           key: msrv
       - name: cargo build (default + capi + no_std) on MSRV
         # Not `--all-features`: the `wasm` feature's wasm-bindgen toolchain has its
-        # own (newer) MSRV. The engine + C-ABI shim hold the crate's 1.89 MSRV.
+        # own (newer) MSRV. The engine + C-ABI shim hold the crate's 1.95 MSRV
+        # (set by the `oscall` dependency of `std`).
         run: |
           cargo build --features "capi unicode"
           cargo build --no-default-features

@@ -2,7 +2,7 @@
 name = "graphitesql"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 description = "A pure, safe, no_std Rust re-implementation of SQLite, compatible with the SQLite 3 file format."
 # Public domain, with the SQLite "blessing" in place of a legal notice.
 # "blessing" is the SPDX identifier for the SQLite Blessing. See LICENSE.
@@ -39,8 +39,13 @@ required-features = ["std"]
 # `std` is on by default and brings the std-backed VFS (real files) plus
 # std::error::Error impls. Turn it off for no_std targets (wasm, embedded);
 # graphitesql then runs entirely in-memory unless you supply your own Vfs.
+# On Unix and Windows `std` also pulls in the in-house `oscall` crate, whose
+# byte-range file locks let the std VFS speak SQLite's own cross-process lock
+# protocol (PENDING / RESERVED / SHARED bytes), so graphitesql and sqlite3
+# processes share a database safely. `oscall` needs rustc 1.95 — the crate's
+# MSRV; the `no_std` build (`--no-default-features`) has no dependencies.
 default = ["std", "fts5"]
-std = []
+std = ["dep:oscall"]
 # `fts5` registers the built-in FTS5 full-text-search virtual table (the
 # `MATCH` query language, `bm25()`/`rank` ranking, and `highlight()`). On by
 # default; disable it to drop full-text search and shrink the build.
@@ -58,9 +63,14 @@ capi = ["std"]
 # Off by default; uses `unsafe` (wasm-bindgen glue) and the js-sys/web-sys deps.
 wasm = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 
+# The `no_std` build is zero-dependency (pure `core` + `alloc`). The default
+# (`std`) build has one in-house dependency: `oscall`, for OS byte-range file
+# locks (no libc, no unsafe in graphitesql itself).
+[target.'cfg(any(unix, windows, target_os = "fullrust"))'.dependencies]
+oscall = { version = "0.1.11", optional = true }
+
 [dependencies]
-# The default build is zero-dependency (pure `core` + `alloc`). These are OPT-IN,
-# pulled only by the `wasm` feature for the browser bindings.
+# These are OPT-IN, pulled only by the `wasm` feature for the browser bindings.
 wasm-bindgen = { version = "0.2", optional = true }
 js-sys = { version = "0.3", optional = true }
 web-sys = { version = "0.3", optional = true, features = [
@@ -78,3 +88,5 @@ panic = "abort"
 # FFI modules can carry a localized `#[allow(unsafe_code)]`; nothing else may.
 unsafe_code = "deny"
 missing_docs = "warn"
+# fullrust (static, libc-free Linux Rust) reports target_os = "fullrust".
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fullrust"))'] }

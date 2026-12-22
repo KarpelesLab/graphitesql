@@ -5,8 +5,8 @@
 //! timeout elapses — exactly like SQLite's default busy handler.
 //!
 //! The test spawns a **child process** (self-exec) that opens the same database
-//! file, takes a write lock (`BEGIN IMMEDIATE`), holds it for a fixed window, then
-//! commits. The parent — after the child has the lock — runs a `SELECT`:
+//! file, takes the exclusive lock (`BEGIN EXCLUSIVE`: a mere `RESERVED` lock
+//! does not keep readers out), holds it for a fixed window, then commits. The parent — after the child has the lock — runs a `SELECT`:
 //!   * with a generous `busy_timeout`, the read blocks until the child commits and
 //!     then succeeds (elapsed ≈ the hold window, not ~0);
 //!   * with `busy_timeout = 0`, the read fails fast with `Busy` (the historical
@@ -23,7 +23,7 @@ const HOLD_MS: u64 = 700;
 fn child_hold_writer() {
     let db = std::env::var("GSQL_BT_DB").expect("GSQL_BT_DB");
     let mut c = Connection::open(&db).expect("child open");
-    c.execute("BEGIN IMMEDIATE").expect("child begin immediate");
+    c.execute("BEGIN EXCLUSIVE").expect("child begin exclusive");
     c.execute("UPDATE t SET v = v + 1 WHERE id = 1")
         .expect("child write");
     // Signal readiness by printing, so the parent knows the lock is held.
@@ -96,8 +96,8 @@ fn busy_timeout_makes_a_cross_process_reader_wait() {
         .into_owned();
     let _ = std::fs::remove_file(&db);
 
-    // Seed the table (rollback-journal / delete mode: a writer takes a whole-file
-    // exclusive lock, so a foreign reader genuinely contends).
+    // Seed the table (rollback-journal / delete mode: the child's EXCLUSIVE lock
+    // keeps readers out, so a foreign reader genuinely contends).
     {
         let mut c = Connection::create(&db).expect("create");
         c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
@@ -106,7 +106,7 @@ fn busy_timeout_makes_a_cross_process_reader_wait() {
     }
 
     // Open the reader first: opening reads the header and schema under a SHARED
-    // lock and so would itself wait out the child's write transaction (SQLite's
+    // lock and so would itself wait out the child's exclusive lock (SQLite's
     // open defers that read to the first statement). The wait measured here is
     // the query's.
     let mut reader = Connection::open(&db).expect("reader open");

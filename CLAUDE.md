@@ -1,9 +1,12 @@
 # Project working agreement (graphitesql)
 
 A pure-Rust, `#![deny(unsafe_code)]`, `#![no_std]`+alloc reimplementation of SQLite,
-byte-compatible with the SQLite 3 file format. MSRV 1.89. The default build is
-zero-dependency and 100% `unsafe`-free — the engine (storage, B-tree, SQL, VM)
-never uses `unsafe`. The only `unsafe` lives in two **opt-in FFI shims**, each a
+byte-compatible with the SQLite 3 file format. MSRV 1.95. The `no_std` build
+(`--no-default-features`) is zero-dependency; the default (`std`) build has one
+in-house dependency, `oscall` (OS byte-range file locks for the std VFS, no
+libc — so static, libc-free `fullrust` builds keep working), beside the
+opt-in `timezone-data` exception. Everything is 100% `unsafe`-free — the engine
+(storage, B-tree, SQL, VM) never uses `unsafe`. The only `unsafe` lives in two **opt-in FFI shims**, each a
 module behind a feature flag with a scoped `#[allow(unsafe_code)]`:
 
 - `capi` — a `libsqlite3`-compatible C ABI (`extern "C"` `sqlite3_*`), `src/capi.rs`.
@@ -79,7 +82,8 @@ apt build is too old — see `.github/workflows/ci.yml`). Run the same locally:
 
 ## Hard constraints
 
-No `unsafe`, no external dependencies in the default build (the lone exception is
-the in-house `timezone-data` crate behind an opt-in feature), `no_std`+`alloc`
-only. Every feature lands with a differential test against the real `sqlite3`
+No `unsafe`, no external dependencies beyond the in-house ones (`oscall`,
+pulled in by `std` for OS calls such as file locks — never call libc or write
+`extern "C"` outside the two FFI shims; `timezone-data` behind an opt-in
+feature), `no_std`+`alloc` only. Every feature lands with a differential test against the real `sqlite3`
 CLI, and anything written must pass `PRAGMA integrity_check`.

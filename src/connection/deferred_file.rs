@@ -187,6 +187,10 @@ impl File for DeferredFile {
         self.inner.unlock(level)
     }
 
+    fn wait_for_lock(&self, level: LockLevel) -> bool {
+        self.inner.wait_for_lock(level)
+    }
+
     fn check_reserved_lock(&self) -> Result<bool> {
         self.inner.check_reserved_lock()
     }

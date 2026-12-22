@@ -199,8 +199,11 @@ fn run_txn(
         }
         Ok(())
     })();
-    match body {
-        Ok(()) => exec(conn, "COMMIT"),
+    // A COMMIT refused with BUSY (another process's reader outlasted the busy
+    // timeout) leaves the transaction open, as in SQLite: give it up, or the
+    // next BEGIN fails inside it and this writer holds its lock forever.
+    match body.and_then(|()| exec(conn, "COMMIT")) {
+        Ok(()) => Ok(()),
         Err(e) => {
             let _ = conn.execute("ROLLBACK");
             Err(e)

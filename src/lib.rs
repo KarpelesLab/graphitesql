@@ -4,8 +4,9 @@
 //!
 //! graphitesql is a single crate that reads and writes the **SQLite version 3
 //! on-disk file format** and speaks a large subset of SQLite's SQL dialect. It
-//! contains **no `unsafe`**, depends only on `core` + `alloc`, and is designed
-//! to run anywhere from a server to a WebAssembly sandbox.
+//! contains **no `unsafe`**, depends only on `core` + `alloc` (plus, with the
+//! `std` feature, the in-house `oscall` crate for OS file locks), and is
+//! designed to run anywhere from a server to a WebAssembly sandbox.
 //!
 //! ## Status
 //!
@@ -32,7 +33,11 @@
 //! ## Feature flags
 //!
 //! * `std` *(default)* — enables the [`std`]-file VFS and `std::error::Error`.
-//!   Disable for `no_std` targets; an in-memory VFS is always available.
+//!   On Unix and Windows it pulls in the in-house `oscall` crate, whose
+//!   byte-range locks let the VFS take SQLite's own cross-process locks, so
+//!   graphitesql and sqlite3 processes share a database safely (needs rustc
+//!   1.95). Disable for `no_std` targets (no dependencies at all); an in-memory
+//!   VFS is always available.
 //! * `fts5` *(default)* — registers the built-in FTS5 full-text-search virtual
 //!   table (the `MATCH` query language, `bm25()`/`rank` ranking, `highlight()`).
 //!   Disable to drop full-text search and shrink the build.

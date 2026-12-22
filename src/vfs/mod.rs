@@ -25,6 +25,9 @@ pub mod memory;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod std_file;
 
+#[cfg(all(feature = "std", any(unix, windows, target_os = "fullrust")))]
+mod range_lock;
+
 /// How a database file should be opened.
 ///
 /// SQLite's VFS has a richer flag set; graphitesql starts with the three modes
@@ -139,10 +142,27 @@ impl LockState {
     }
 
     /// Whether any write-intent lock (`RESERVED`/`PENDING`/`EXCLUSIVE`) is held by
-    /// some handle in this process. Used by the std VFS to decide when the
-    /// process must hold an OS-level exclusive lock (ROADMAP C9b).
+    /// some handle in this process (`unixCheckReservedLock`'s in-process half).
     pub fn has_write_intent(&self) -> bool {
         self.reserved || self.pending || self.exclusive
+    }
+
+    /// Whether some handle holds `RESERVED`.
+    #[cfg(all(feature = "std", any(unix, windows, target_os = "fullrust")))]
+    pub(crate) fn has_reserved(&self) -> bool {
+        self.reserved
+    }
+
+    /// Whether some handle holds `PENDING` (or `EXCLUSIVE`, which implies it).
+    #[cfg(all(feature = "std", any(unix, windows, target_os = "fullrust")))]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending
+    }
+
+    /// Whether some handle holds `EXCLUSIVE`.
+    #[cfg(all(feature = "std", any(unix, windows, target_os = "fullrust")))]
+    pub(crate) fn has_exclusive(&self) -> bool {
+        self.exclusive
     }
 
     /// Number of `SHARED` (read) locks currently held across all handles.
@@ -278,10 +298,13 @@ pub trait File {
     /// timeout is honored. Contention *within* the process reports `Busy` at
     /// once.
     ///
-    /// The pager asks for `SHARED`, or — from no lock at all — straight for a
-    /// write lock (`RESERVED`), which passes through `SHARED` (and on failure
-    /// leaves the handle unlocked). The default does exactly that with
-    /// [`lock`](File::lock), without queuing.
+    /// A request for a write lock (`RESERVED`) from no lock at all passes
+    /// through `SHARED` (and on failure leaves the handle unlocked). The
+    /// default does exactly that with [`lock`](File::lock), without queuing.
+    /// (The pager itself queues for `RESERVED` with
+    /// [`wait_for_lock`](File::wait_for_lock) instead, holding no lock, so
+    /// that it can check for a hot journal under `SHARED` first, as SQLite
+    /// does.)
     fn lock_wait(&self, level: LockLevel) -> Result<()> {
         if level > LockLevel::Shared {
             self.lock(LockLevel::Shared)?;
@@ -292,6 +315,17 @@ pub trait File {
             return Ok(());
         }
         self.lock(level)
+    }
+
+    /// Holding no lock, wait a short while — a busy-handler slice at most —
+    /// for `level` to come free in other processes, after an attempt to take
+    /// it was refused: the pager's busy handler calls this before trying
+    /// again, so a writer waiting for another one's write lock gets it the
+    /// moment it is released. Returns whether it came free (the caller then
+    /// tries again at once, rather than after its busy handler's sleep). The
+    /// default returns `false` at once (the busy handler then just sleeps).
+    fn wait_for_lock(&self, _level: LockLevel) -> bool {
+        false
     }
 
     /// Release down to the given lock level. Never fails for the built-in VFSs.
@@ -307,7 +341,8 @@ pub trait File {
     /// a rollback journal accompanied by a live `RESERVED` holder belongs to an
     /// in-progress transaction and must **not** be played back by a second
     /// connection opening the file. The built-in VFSs answer from the shared
-    /// per-path [`LockState`]; the default (for trivial or host-provided files
+    /// per-path [`LockState`] (the std VFS also asks the OS whether another
+    /// process holds the `RESERVED` byte); the default (for trivial or host-provided files
     /// that do their own coordination) reports no holder, which preserves the
     /// pre-interlock behaviour of always trusting the journal's own header.
     fn check_reserved_lock(&self) -> Result<bool> {

@@ -222,12 +222,19 @@ fn checkpoint_waits_for_the_checkpoint_lock() {
     a.execute("CREATE TABLE t(x)").unwrap();
     a.execute("INSERT INTO t VALUES(1)").unwrap();
     let before = std::fs::read(d.join("main.db")).unwrap();
-    // A writer in another process holds the file exclusively (graphite's
-    // whole-file lock; a second open file description stands in for it): a
-    // PASSIVE checkpoint cannot take the checkpoint lock, so it reports
-    // SQLITE_BUSY with nothing counted, and copies nothing.
-    let f = std::fs::File::open(&db).unwrap();
-    f.lock().unwrap();
+    // A writer in another process holds the file exclusively (SQLite's
+    // EXCLUSIVE: the PENDING byte and the SHARED range, on a second open file
+    // description standing in for the other process): a PASSIVE checkpoint
+    // cannot take the checkpoint lock, so it reports SQLITE_BUSY with nothing
+    // counted, and copies nothing.
+    let f = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&db)
+        .unwrap();
+    let ex = oscall::fs::LockKind::Exclusive;
+    oscall::fs::lock_range(&f, 0x4000_0000, 1, ex).unwrap();
+    oscall::fs::lock_range(&f, 0x4000_0002, 510, ex).unwrap();
     let r = a
         .execute_pragma(
             "PRAGMA wal_checkpoint(PASSIVE)",
@@ -239,7 +246,7 @@ fn checkpoint_waits_for_the_checkpoint_lock() {
         [Value::Integer(1), Value::Integer(-1), Value::Integer(-1)]
     );
     assert_eq!(std::fs::read(d.join("main.db")).unwrap(), before);
-    f.unlock().unwrap();
+    drop(f);
     let r = a
         .execute_pragma(
             "PRAGMA wal_checkpoint(PASSIVE)",

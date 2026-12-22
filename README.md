@@ -5,7 +5,7 @@
 [![docs.rs](https://img.shields.io/docsrs/graphitesql)](https://docs.rs/graphitesql)
 [![License: blessing](https://img.shields.io/badge/license-blessing%20(public%20domain)-blue.svg)](LICENSE)
 ![no_std](https://img.shields.io/badge/no__std-yes-success.svg)
-![MSRV](https://img.shields.io/badge/rustc-1.88+-blue.svg)
+![MSRV](https://img.shields.io/badge/rustc-1.95+-blue.svg)
 
 A pure, safe, `no_std`-capable Rust re-implementation of **SQLite**, as a single
 crate, aiming for **byte-for-byte compatibility with the SQLite 3 database file
@@ -79,7 +79,10 @@ the same file format and SQL dialect to places where a **safe, dependency-free,
 - ✅ **Portable.** `#![no_std]` + `alloc`. Optional `std` feature for real files.
 - ✅ **Single crate.** Storage, B-tree, SQL parser, and VM all live in
   `graphitesql`.
-- ✅ **No dependencies.** Only `core` and `alloc`.
+- ✅ **No third-party dependencies.** `no_std` needs only `core` and `alloc`;
+  the `std` build adds the in-house [`oscall`](https://crates.io/crates/oscall)
+  crate for OS file locks (SQLite's byte-range lock protocol, so graphitesql
+  and sqlite3 processes can share a database).
 
 ## Non-goals (at least initially)
 
@@ -138,7 +141,7 @@ SQLite's default `|`-separated list mode.
 
 | feature | default | effect |
 |---------|---------|--------|
-| `std`     | on  | std-file `Vfs`, `std::error::Error` impl |
+| `std`     | on  | std-file `Vfs` (with SQLite's cross-process byte-range locks, via `oscall`), `std::error::Error` impl |
 | `fts5`    | on  | built-in FTS5 full-text search (`MATCH`, `bm25()`/`rank`, `highlight()`) |
 | `unicode` | off | `upper()`/`lower()` fold the full Unicode range (`café` → `CAFÉ`); the default folds ASCII only, exactly like stock `sqlite3` |
 

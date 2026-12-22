@@ -211,8 +211,7 @@ pub struct WritePager {
     /// Whether this connection is holding a *transient* autocommit read lock
     /// (ROADMAP C9b-3). A bare autocommit `SELECT` (no open transaction) takes a
     /// `Shared` lock for the duration of the statement so a foreign *process* mid-
-    /// write (holding the OS-exclusive lock under the pessimistic whole-file model)
-    /// cannot be read torn; it is released the moment the statement finishes. Unlike
+    /// commit (holding `PENDING`/`EXCLUSIVE`) cannot be read torn; it is released the moment the statement finishes. Unlike
     /// [`read_txn`](Self::read_txn) this does not pin a repeatable-read snapshot —
     /// it exists only to gate the read against a concurrent foreign writer. Set by
     /// [`begin_autocommit_read`](Self::begin_autocommit_read), cleared by
@@ -1277,12 +1276,12 @@ impl WritePager {
     ///
     /// A bare autocommit `SELECT` otherwise reads without holding any lock, which is
     /// safe in-process (the cache + write locks coordinate) but lets a *foreign
-    /// process* mid-write be read torn: under the pessimistic whole-file model a
-    /// cross-process writer holds the OS-exclusive lock for its whole write txn, and
-    /// without a `Shared` lock this reader never contends with it. Acquiring `Shared`
-    /// makes the read wait for (or [`Error::Busy`] against) that foreign exclusive
-    /// lock, exactly as an explicit read transaction does — but released immediately
-    /// at statement end rather than pinned for a repeatable-read snapshot.
+    /// process* mid-commit be read torn: a cross-process writer writes the file
+    /// under `EXCLUSIVE`, and without a `Shared` lock this reader never contends
+    /// with it. Acquiring `Shared` makes the read wait for (or [`Error::Busy`]
+    /// against) that foreign `PENDING`/`EXCLUSIVE` lock, exactly as an explicit read
+    /// transaction does — but released immediately at statement end rather than
+    /// pinned for a repeatable-read snapshot.
     ///
     /// A no-op (returns `false`) when a lock is already held — an explicit read/write
     /// transaction owns coordination — so it only ever fires for a true autocommit
@@ -1342,8 +1341,9 @@ impl WritePager {
     /// before anything is read — the stand-in for SQLite re-reading the `-shm`
     /// header at each transaction start (`walIndexReadHdr`).
     ///
-    /// With at least `SHARED` held no other process is mid-write (whole-file
-    /// locks), so the disk is stable while it is read. New committed frames
+    /// With at least `SHARED` held no other process is mid-write (a WAL-mode
+    /// write transaction holds the exclusive lock throughout, see the std
+    /// VFS), so the disk is stable while it is read. New committed frames
     /// past the index's end are appended (only the tail is read, so a log that
     /// grows by a few frames per transaction costs a few frames to follow); a
     /// log another process restarted (new salts) is re-read whole; a log it
@@ -1418,9 +1418,9 @@ impl WritePager {
     /// Whether `journal` is a hot rollback journal that
     /// [`recover`](Self::recover) would play back: non-empty, a valid header
     /// with at least one record, a non-empty database, and no live
-    /// write-intent holder (whose transaction the journal would belong to).
-    /// Called with at least `SHARED` held, so under the whole-file lock model
-    /// no foreign process is mid-write.
+    /// write-intent holder (whose transaction the journal would belong to) —
+    /// in this process or, through its `RESERVED` byte, another one. Called
+    /// with at least `SHARED` held, so no foreign process is mid-commit.
     fn journal_is_hot(file: &dyn File, journal: &dyn File) -> Result<bool> {
         Ok(Self::journal_would_play(file, journal)? && !file.check_reserved_lock()?)
     }
@@ -1446,11 +1446,10 @@ impl WritePager {
         Ok(file.size()? > 0)
     }
 
-    /// The write path's half of `hasHotJournal`: holding `SHARED` (or, when
-    /// `own_reserved`, this transaction's own `RESERVED`), roll a hot journal
-    /// left by a crashed writer back before this transaction reads anything
-    /// (escalating to `EXCLUSIVE` for the playback, then back down).
-    fn recover_if_hot(&mut self, own_reserved: bool) -> Result<()> {
+    /// The write path's half of `hasHotJournal`: holding `SHARED`, roll a hot
+    /// journal left by a crashed writer back before this transaction reads
+    /// anything (escalating to `EXCLUSIVE` for the playback, then back down).
+    fn recover_if_hot(&mut self) -> Result<()> {
         use crate::vfs::LockLevel;
         let Some(j) = self.journal.as_mut() else {
             return Ok(());
@@ -1459,20 +1458,9 @@ impl WritePager {
         if j.size()? == 0 {
             return Ok(());
         }
-        if own_reserved {
-            // The RESERVED lock is ours, so the journal cannot belong to a live
-            // transaction: hot if it would play back.
-            if !Self::journal_would_play(self.file.as_ref(), j.as_ref())? {
-                return Ok(());
-            }
-            self.file.lock(LockLevel::Exclusive)?;
-            Self::recover(self.file.as_mut(), j.as_mut())?;
-            self.file.unlock(LockLevel::Reserved)?;
-        } else {
-            Self::recover_hot_journal_locked(self.file.as_mut(), j.as_mut())?;
-            // Drop any escalation the playback took, back to this txn's SHARED.
-            self.file.unlock(LockLevel::Shared)?;
-        }
+        Self::recover_hot_journal_locked(self.file.as_mut(), j.as_mut())?;
+        // Drop any escalation the playback took, back to this txn's SHARED.
+        self.file.unlock(LockLevel::Shared)?;
         // Pages cached before the playback may hold the dead writer's changes.
         self.clear_read_cache();
         self.read_cache_token.set(None);
@@ -1577,33 +1565,51 @@ impl WritePager {
         Ok(())
     }
 
-    /// One attempt at `UNLOCKED → SHARED → RESERVED` (with the hot-journal
-    /// check in between, as `pagerSharedLock` does). On failure every lock
-    /// taken is released again, so a retry starts from scratch and a refused
-    /// writer never keeps a SHARED lock that would block the current writer.
+    /// One busy-handler attempt at `UNLOCKED → SHARED → RESERVED` (with the
+    /// hot-journal check in between, as `pagerSharedLock` does). On failure
+    /// every lock taken is released again, so a retry starts from scratch and
+    /// a refused writer never keeps a SHARED lock that would block the
+    /// current writer.
+    ///
+    /// With a busy handler, a refused attempt then waits — holding no lock,
+    /// so the other writer's commit is not held up — for the write lock to
+    /// come free ([`File::wait_for_lock`], which queues for it in the OS),
+    /// and tries again at once when it does (a few times at most): polling
+    /// for the instant between the transactions of a writer that commits
+    /// back to back could miss every one.
     fn write_intent_from_unlocked(&mut self) -> Result<()> {
+        let mut tries = 0;
+        loop {
+            match self.write_intent_attempt() {
+                Err(Error::Busy) if self.busy_timeout.get() > 0 && tries < 4 => {
+                    if !self.file.wait_for_lock(crate::vfs::LockLevel::Reserved) {
+                        return Err(Error::Busy);
+                    }
+                    tries += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// One attempt of [`write_intent_from_unlocked`](Self::write_intent_from_unlocked).
+    fn write_intent_attempt(&mut self) -> Result<()> {
         use crate::vfs::LockLevel;
+        let waiting = self.busy_timeout.get() > 0;
         let r = (|| {
-            if self.busy_timeout.get() > 0 {
-                // With a busy handler, queue in the OS for the write lock itself
-                // instead of polling for the instant between a foreign writer's
-                // transactions — writers committing back to back would otherwise
-                // starve this one. The hot-journal check then runs under it.
-                self.file.lock_wait(LockLevel::Reserved)?;
-                self.held.set(LockLevel::Reserved);
-                self.recover_if_hot(true)?;
-                self.sync_wal_mode()?;
-                self.drop_left_wal();
-                self.catch_up_wal()
+            // With a busy handler, SHARED is queued for in the OS (see
+            // `File::lock_wait`) rather than polled for.
+            if waiting {
+                self.file.lock_wait(LockLevel::Shared)?;
             } else {
                 self.file.lock(LockLevel::Shared)?;
-                self.held.set(LockLevel::Shared);
-                self.recover_if_hot(false)?;
-                self.sync_wal_mode()?;
-                self.drop_left_wal();
-                self.catch_up_wal()?;
-                self.file.lock(LockLevel::Reserved)
             }
+            self.held.set(LockLevel::Shared);
+            self.recover_if_hot()?;
+            self.sync_wal_mode()?;
+            self.drop_left_wal();
+            self.catch_up_wal()?;
+            self.file.lock(LockLevel::Reserved)
         })();
         match r {
             Ok(()) => {
@@ -1714,16 +1720,21 @@ impl WritePager {
         self.acquire_write_intent()?;
         if self.held.get() < LockLevel::Exclusive {
             // PENDING first, so no new reader starts while this writer waits for
-            // the current ones to drain; then EXCLUSIVE through the busy handler
-            // (`pager_wait_on_lock`). On BUSY the transaction stays open at
-            // PENDING, as in SQLite: COMMIT may simply be retried.
-            if self.held.get() < LockLevel::Pending {
-                self.file.lock(LockLevel::Pending)?;
-                self.held.set(LockLevel::Pending);
-            }
+            // the current ones to drain; then EXCLUSIVE — both through the busy
+            // handler (`pager_wait_on_lock`; `unixLock` takes PENDING inside
+            // the EXCLUSIVE request, and a reader in another process may hold
+            // the PENDING byte for the instant it takes SHARED). On BUSY the
+            // transaction stays open at PENDING if it got that far, as in
+            // SQLite: COMMIT may simply be retried.
             let timeout = self.busy_timeout.get();
-            let file = &self.file;
-            crate::util::busy::retry(timeout, || file.lock(LockLevel::Exclusive))?;
+            let (file, held) = (&self.file, &self.held);
+            crate::util::busy::retry(timeout, || {
+                if held.get() < LockLevel::Pending {
+                    file.lock(LockLevel::Pending)?;
+                    held.set(LockLevel::Pending);
+                }
+                file.lock(LockLevel::Exclusive)
+            })?;
             self.held.set(LockLevel::Exclusive);
         }
         Ok(())
@@ -3334,8 +3345,8 @@ impl WritePager {
     /// `sqlite3WalDefaultHook`: once a commit leaves at least
     /// [`wal_autockpt`](Self::wal_autockpt) frames in the log, checkpoint it
     /// PASSIVE. Runs at the end of [`commit_wal`](Self::commit_wal), still
-    /// under the write lock — which, with whole-file locks, also keeps every
-    /// other process out, so the log is exactly this index. Failures are
+    /// under the write lock — which, in WAL mode, also keeps every other
+    /// process out (the std VFS holds the exclusive lock for it), so the log is exactly this index. Failures are
     /// ignored, as SQLite's hook ignores them: the commit is already durable.
     ///
     /// SQLite's next writer restarts a fully backfilled log, whichever process
@@ -3438,7 +3449,8 @@ impl WritePager {
         }
         let page_size = self.page_size as u64;
 
-        // The checkpoint lock. With whole-file locks, SHARED is SQLite's
+        // The checkpoint lock. With a WAL writer holding the exclusive lock
+        // throughout (see the std VFS), SHARED is SQLite's
         // `WAL_CKPT_LOCK`: no other process can be writing (a writer holds the
         // file exclusively), and taking it from none brings the wal-index up
         // to date with the `-wal` first — so the pages copied are the log's

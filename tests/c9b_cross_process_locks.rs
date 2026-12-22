@@ -1,21 +1,26 @@
-//! C9b — OS-level cross-process file locks (Rust 1.89 `std::fs::File::lock`).
+//! C9b — cross-process file locks: SQLite's byte-range lock protocol.
 //!
-//! The `StdVfs` now drives one process-wide OS advisory lock off its per-path
-//! aggregate lock state (`src/vfs/std_file.rs`): the process holds an OS *shared*
-//! lock while only readers are active and an OS *exclusive* lock for any write
-//! intent. That makes two separate OS processes over the same database file
-//! serialize their writes, instead of the previous process-local-only coordination.
+//! The `StdVfs` drives one process-wide set of OS byte-range locks off its
+//! per-path aggregate lock state (`src/vfs/std_file.rs`, `src/vfs/range_lock.rs`),
+//! on the bytes sqlite3 locks: the `PENDING` byte (`0x40000000`), the `RESERVED`
+//! byte after it and the 510-byte `SHARED` range after that.
 //!
-//! This test holds an OS lock in the test process itself (via the same
-//! `std::fs::File` primitive graphite uses) and spawns real `graphitesql` child
-//! processes, asserting they see `SQLITE_BUSY` ("database is locked") exactly when
-//! SQLite would. Unix-guarded: advisory `flock`-style semantics; on Windows the
-//! std locks are mandatory and the timing model differs.
+//! This test holds those locks in the test process itself — on its own open
+//! file description, so it stands in for another process — and spawns real
+//! `graphitesql` child processes, asserting they see `SQLITE_BUSY` ("database is
+//! locked") exactly when SQLite would. (`tests/sqlite3_lock_interop.rs` does the
+//! same against the sqlite3 CLI.)
 
-#![cfg(all(feature = "std", unix))]
+#![cfg(all(feature = "std", any(unix, windows)))]
 
+use oscall::fs::LockKind;
 use std::fs::File;
 use std::process::Command;
+
+const PENDING: u64 = 0x4000_0000;
+const RESERVED: u64 = PENDING + 1;
+const SHARED_FIRST: u64 = PENDING + 2;
+const SHARED_SIZE: u64 = 510;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_graphitesql")
@@ -47,114 +52,193 @@ fn is_locked(msg: &str) -> bool {
     m.contains("locked") || m.contains("busy")
 }
 
-#[test]
-fn foreign_exclusive_lock_blocks_a_writer() {
-    let db = temp_path("exwrite");
+fn setup(name: &str) -> String {
+    let db = temp_path(name);
     cleanup(&db);
     let (ok, _) = run(&db, "CREATE TABLE t(a); INSERT INTO t VALUES(1)");
     assert!(ok, "setup failed");
+    db
+}
 
-    // Another process (this test) holds an exclusive OS lock on the file.
-    let lockf = File::options().read(true).write(true).open(&db).unwrap();
-    lockf.lock().unwrap();
+/// A foreign lock holder: its own open file description of `db`.
+fn holder(db: &str) -> File {
+    File::options().read(true).write(true).open(db).unwrap()
+}
 
+/// SQLite's SHARED lock, as `unixLock` takes it.
+fn shared(f: &File) {
+    oscall::fs::lock_range(f, SHARED_FIRST, SHARED_SIZE, LockKind::Shared).unwrap();
+}
+
+/// SQLite's RESERVED lock (on top of SHARED).
+fn reserved(f: &File) {
+    shared(f);
+    oscall::fs::lock_range(f, RESERVED, 1, LockKind::Exclusive).unwrap();
+}
+
+/// SQLite's PENDING lock (on top of RESERVED).
+fn pending(f: &File) {
+    reserved(f);
+    oscall::fs::lock_range(f, PENDING, 1, LockKind::Exclusive).unwrap();
+}
+
+/// SQLite's EXCLUSIVE lock.
+fn exclusive(f: &File) {
+    pending(f);
+    oscall::fs::unlock_range(f, SHARED_FIRST, SHARED_SIZE).unwrap();
+    oscall::fs::lock_range(f, SHARED_FIRST, SHARED_SIZE, LockKind::Exclusive).unwrap();
+}
+
+fn count(db: &str) -> String {
+    let (ok, msg) = run(db, "SELECT count(*) FROM t");
+    assert!(ok, "count failed: {msg}");
+    msg.trim().to_string()
+}
+
+#[test]
+fn foreign_exclusive_lock_blocks_a_writer() {
+    let db = setup("exwrite");
+    let f = holder(&db);
+    exclusive(&f);
     let (ok, msg) = run(&db, "INSERT INTO t VALUES(2)");
     assert!(
-        !ok,
-        "a write must fail while a foreign exclusive lock is held"
+        !ok && is_locked(&msg),
+        "expected a locked error, got: {msg}"
     );
-    assert!(is_locked(&msg), "expected a locked/busy error, got: {msg}");
-
-    // Releasing the foreign lock lets the write through.
-    lockf.unlock().unwrap();
+    // Closing the holder's description releases its locks.
+    drop(f);
     let (ok, msg) = run(&db, "INSERT INTO t VALUES(2)");
     assert!(ok, "write must succeed once the lock is released: {msg}");
-
-    let (ok, msg) = run(&db, "SELECT count(*) FROM t");
-    assert!(ok && msg.trim() == "2", "expected 2 rows, got: {msg}");
+    assert_eq!(count(&db), "2");
     cleanup(&db);
 }
 
 #[test]
-fn foreign_shared_lock_blocks_a_writer_but_not_a_reader() {
-    let db = temp_path("shwrite");
-    cleanup(&db);
-    let (ok, _) = run(&db, "CREATE TABLE t(a); INSERT INTO t VALUES(1)");
-    assert!(ok, "setup failed");
-
-    // A foreign *shared* (reader) lock: writers must wait, readers coexist.
-    let lockf = File::options().read(true).write(true).open(&db).unwrap();
-    lockf.lock_shared().unwrap();
-
+fn foreign_shared_lock_blocks_a_commit_but_not_a_reader() {
+    let db = setup("shwrite");
+    let f = holder(&db);
+    shared(&f);
+    // The writer gets RESERVED, but its commit cannot have EXCLUSIVE.
     let (ok, msg) = run(&db, "INSERT INTO t VALUES(2)");
-    assert!(!ok, "a write must fail while a foreign shared lock is held");
-    assert!(is_locked(&msg), "expected a locked/busy error, got: {msg}");
-
+    assert!(
+        !ok && is_locked(&msg),
+        "expected a locked error, got: {msg}"
+    );
     // A concurrent reader coexists with the foreign shared lock.
+    assert_eq!(count(&db), "1");
+    drop(f);
+    cleanup(&db);
+}
+
+#[test]
+fn foreign_reserved_lock_lets_readers_in_but_no_writer() {
+    let db = setup("reserved");
+    let f = holder(&db);
+    reserved(&f);
+    // Readers are not blocked by a writer that has only RESERVED.
+    assert_eq!(count(&db), "1");
+    let (ok, msg) = run(&db, "BEGIN; SELECT count(*) FROM t; COMMIT");
+    assert!(ok && msg.trim() == "1", "explicit read txn: {msg}");
+    // A second writer is refused.
+    let (ok, msg) = run(&db, "BEGIN IMMEDIATE");
+    assert!(
+        !ok && is_locked(&msg),
+        "expected a locked error, got: {msg}"
+    );
+    let (ok, msg) = run(&db, "INSERT INTO t VALUES(2)");
+    assert!(
+        !ok && is_locked(&msg),
+        "expected a locked error, got: {msg}"
+    );
+    drop(f);
+    let (ok, msg) = run(&db, "INSERT INTO t VALUES(2)");
+    assert!(ok, "{msg}");
+    cleanup(&db);
+}
+
+#[test]
+fn foreign_pending_lock_shuts_out_new_readers() {
+    let db = setup("pending");
+    // Open first: the CLI's open reads the schema.
+    let f = holder(&db);
+    pending(&f);
     let (ok, msg) = run(&db, "SELECT count(*) FROM t");
     assert!(
-        ok,
-        "a read must succeed alongside a foreign shared lock: {msg}"
+        !ok && is_locked(&msg),
+        "expected a locked error, got: {msg}"
     );
-    assert_eq!(msg.trim(), "1", "reader saw the pre-write state");
-
-    lockf.unlock().unwrap();
+    drop(f);
+    assert_eq!(count(&db), "1");
     cleanup(&db);
 }
 
 #[test]
 fn foreign_exclusive_lock_blocks_an_autocommit_reader() {
-    // C9b-3: a bare autocommit SELECT takes a transient shared lock for the read, so
-    // a foreign process mid-write (holding the exclusive lock) can't be read torn.
-    let db = temp_path("acread");
-    cleanup(&db);
-    let (ok, _) = run(&db, "CREATE TABLE t(a); INSERT INTO t VALUES(1)");
-    assert!(ok, "setup failed");
-
-    let lockf = File::options().read(true).write(true).open(&db).unwrap();
-    lockf.lock().unwrap();
-
-    // No BEGIN — a plain autocommit read must still be blocked by the exclusive lock.
+    let db = setup("acread");
+    let f = holder(&db);
+    exclusive(&f);
     let (ok, msg) = run(&db, "SELECT count(*) FROM t");
     assert!(
         !ok && is_locked(&msg),
         "an autocommit read must be blocked by a foreign exclusive lock, got ok={ok} msg={msg}"
     );
-
-    // Once released, the read succeeds.
-    lockf.unlock().unwrap();
-    let (ok, msg) = run(&db, "SELECT count(*) FROM t");
-    assert!(
-        ok && msg.trim() == "1",
-        "read must succeed after unlock: {msg}"
-    );
+    drop(f);
+    assert_eq!(count(&db), "1");
     cleanup(&db);
 }
 
 #[test]
 fn foreign_exclusive_lock_blocks_an_explicit_read_transaction() {
-    let db = temp_path("exread");
-    cleanup(&db);
-    let (ok, _) = run(&db, "CREATE TABLE t(a); INSERT INTO t VALUES(1)");
-    assert!(ok, "setup failed");
-
-    let lockf = File::options().read(true).write(true).open(&db).unwrap();
-    lockf.lock().unwrap();
-
-    // An explicit read transaction takes a persistent shared lock (C9a), which the
-    // foreign exclusive lock blocks.
-    let out = Command::new(bin())
-        .arg(&db)
-        .arg("BEGIN; SELECT count(*) FROM t; COMMIT")
-        .output()
-        .unwrap();
-    let msg =
-        String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+    let db = setup("exread");
+    let f = holder(&db);
+    exclusive(&f);
+    let (_, msg) = run(&db, "BEGIN; SELECT count(*) FROM t; COMMIT");
     assert!(
         is_locked(&msg),
         "an explicit read txn must be blocked by a foreign exclusive lock, got: {msg}"
     );
+    drop(f);
+    cleanup(&db);
+}
 
-    lockf.unlock().unwrap();
+#[test]
+fn graphitesql_takes_the_protocol_bytes() {
+    // The other direction: while a graphitesql process holds a write
+    // transaction, the RESERVED byte is taken (a foreign writer is refused)
+    // and the SHARED range is only read-locked (a foreign reader gets in).
+    let db = setup("ownbytes");
+    let mut child = Command::new(bin())
+        .arg(&db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    use std::io::{BufRead, BufReader, Write};
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        stdin,
+        "BEGIN IMMEDIATE;\nINSERT INTO t VALUES(2);\nSELECT 'ready';"
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    while !line.contains("ready") {
+        line.clear();
+        assert!(out.read_line(&mut line).unwrap() > 0, "child exited");
+    }
+    let f = File::options().read(true).write(true).open(&db).unwrap();
+    assert!(!oscall::fs::try_lock_range(&f, RESERVED, 1, LockKind::Exclusive).unwrap());
+    assert!(oscall::fs::try_lock_range(&f, SHARED_FIRST, SHARED_SIZE, LockKind::Shared).unwrap());
+    assert!(!oscall::fs::try_lock_range(&f, SHARED_FIRST, 1, LockKind::Exclusive).unwrap());
+    oscall::fs::unlock_range(&f, SHARED_FIRST, SHARED_SIZE).unwrap();
+    writeln!(stdin, "COMMIT;").unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    // All released.
+    assert!(oscall::fs::try_lock_range(&f, PENDING, 512, LockKind::Exclusive).unwrap());
+    drop(f);
+    assert_eq!(count(&db), "2");
     cleanup(&db);
 }

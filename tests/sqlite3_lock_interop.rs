@@ -1,0 +1,511 @@
+//! graphitesql and sqlite3 **processes** on one database (rollback-journal
+//! mode) coordinate through SQLite's byte-range lock protocol exactly as two
+//! sqlite3 processes do:
+//!
+//! * a writer holding `RESERVED` lets the other side's readers in, and
+//!   refuses its writers (`database is locked`);
+//! * a writer holding `PENDING` (a commit waiting for readers) shuts out new
+//!   readers;
+//! * `EXCLUSIVE` keeps everyone out;
+//! * a rollback journal next to a live `RESERVED` holder is not hot;
+//! * a writer killed mid-transaction leaves a hot journal the other side
+//!   rolls back.
+//!
+//! Each side is a long-lived CLI process driven over its stdin (the
+//! `graphitesql` CLI or the `sqlite3` 3.55 CLI on `PATH`), plus — where one
+//! side has to hold a read transaction while the other acts — a `Connection`
+//! in this test process.
+
+#![cfg(all(feature = "std", unix))]
+
+use graphitesql::{Connection, Error, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn sqlite3_available() -> bool {
+    Command::new("sqlite3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with("3."))
+}
+
+fn gsql_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_graphitesql")
+}
+
+/// A scratch directory, removed on drop.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let d = std::env::temp_dir().join(format!("gsql-interop-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Scratch(d)
+    }
+
+    fn db(&self) -> String {
+        self.0.join("t.db").to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Which CLI a [`Cli`] runs.
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    Gsql,
+    Sqlite,
+}
+
+impl Side {
+    fn program(self) -> &'static str {
+        match self {
+            Side::Gsql => gsql_bin(),
+            Side::Sqlite => "sqlite3",
+        }
+    }
+
+    fn other(self) -> Side {
+        match self {
+            Side::Gsql => Side::Sqlite,
+            Side::Sqlite => Side::Gsql,
+        }
+    }
+}
+
+/// A CLI process fed SQL over its stdin, one batch at a time.
+struct Cli {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    errors: Arc<Mutex<String>>,
+    seq: u32,
+}
+
+impl Cli {
+    fn spawn(side: Side, db: &str) -> Cli {
+        let mut child = Command::new(side.program())
+            .arg(db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let out = child.stdout.take().unwrap();
+        let mut err = child.stderr.take().unwrap();
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for l in BufReader::new(out).lines() {
+                let Ok(l) = l else { break };
+                if tx.send(l).is_err() {
+                    break;
+                }
+            }
+        });
+        let errors = Arc::new(Mutex::new(String::new()));
+        let e2 = Arc::clone(&errors);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok(n) = err.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                e2.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+        Cli {
+            child,
+            stdin,
+            lines,
+            errors,
+            seq: 0,
+        }
+    }
+
+    /// Run `sql`, wait for it to finish, and return `(stdout lines, stderr)`.
+    fn run(&mut self, sql: &str) -> (Vec<String>, String) {
+        self.seq += 1;
+        let marker = format!("done-{}", self.seq);
+        let stdin = self.stdin.as_mut().unwrap();
+        // A dot-command, so the marker prints even while the database is
+        // locked (any SQL statement would need the schema).
+        writeln!(stdin, "{sql}\n.print {marker}").unwrap();
+        stdin.flush().unwrap();
+        let mut out = Vec::new();
+        loop {
+            let l = self
+                .lines
+                .recv_timeout(Duration::from_secs(30))
+                .expect("CLI did not answer");
+            if l == marker {
+                break;
+            }
+            out.push(l);
+        }
+        // stderr is a separate pipe: let it catch up.
+        std::thread::sleep(Duration::from_millis(50));
+        let err = std::mem::take(&mut *self.errors.lock().unwrap());
+        (out, err)
+    }
+
+    /// `run`, which must succeed.
+    fn ok(&mut self, sql: &str) -> Vec<String> {
+        let (out, err) = self.run(sql);
+        assert!(err.is_empty(), "{sql}: unexpected error: {err}");
+        out
+    }
+
+    /// `run`, which must fail with "database is locked".
+    fn locked(&mut self, sql: &str) {
+        let (_, err) = self.run(sql);
+        assert!(
+            err.contains("locked") || err.contains("busy"),
+            "{sql}: expected `database is locked`, got: {err:?}"
+        );
+    }
+
+    fn kill(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn quit(mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+fn setup(s: &Scratch) -> String {
+    let db = s.db();
+    let mut c = Connection::create(&db).unwrap();
+    c.execute("CREATE TABLE t(x)").unwrap();
+    c.execute("INSERT INTO t VALUES (1)").unwrap();
+    db
+}
+
+/// `SELECT count(*)` through a fresh CLI process of `side`.
+fn count_via(side: Side, db: &str) -> Result<String, String> {
+    let out = Command::new(side.program())
+        .arg(db)
+        .arg("SELECT count(*) FROM t;")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    if err.is_empty() && out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(err)
+    }
+}
+
+fn integrity(db: &str) -> String {
+    let out = Command::new("sqlite3")
+        .arg(db)
+        .arg("PRAGMA integrity_check;")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn reserved_lets_readers_in(writer: Side) {
+    let s = Scratch::new(&format!("reserved-{writer:?}"));
+    let db = setup(&s);
+    let reader = writer.other();
+    let mut w = Cli::spawn(writer, &db);
+    w.ok("BEGIN IMMEDIATE; INSERT INTO t VALUES (2);");
+    // The other side reads (the committed state) while RESERVED is held...
+    assert_eq!(count_via(reader, &db).unwrap(), "1");
+    let mut r = Cli::spawn(reader, &db);
+    assert_eq!(r.ok("BEGIN; SELECT count(*) FROM t;"), ["1"]);
+    // ...but cannot write.
+    r.locked("INSERT INTO t VALUES (3);");
+    r.ok("COMMIT;");
+    let mut r2 = Cli::spawn(reader, &db);
+    r2.locked("BEGIN IMMEDIATE;");
+    r2.quit();
+    // The writer commits; the other side sees it and can write again.
+    w.ok("COMMIT;");
+    assert_eq!(r.ok("SELECT count(*) FROM t;"), ["2"]);
+    r.ok("INSERT INTO t VALUES (3);");
+    assert_eq!(w.ok("SELECT count(*) FROM t;"), ["3"]);
+    w.quit();
+    r.quit();
+    assert_eq!(integrity(&db), "ok");
+}
+
+#[test]
+fn graphitesql_reserved_lets_sqlite3_read() {
+    if sqlite3_available() {
+        reserved_lets_readers_in(Side::Gsql);
+    }
+}
+
+#[test]
+fn sqlite3_reserved_lets_graphitesql_read() {
+    if sqlite3_available() {
+        reserved_lets_readers_in(Side::Sqlite);
+    }
+}
+
+#[test]
+fn sqlite3_reserved_with_a_journal_is_not_hot() {
+    // sqlite3 writes its journal as it dirties pages, under RESERVED: a
+    // graphitesql reader must read the old state and leave the journal alone.
+    if !sqlite3_available() {
+        return;
+    }
+    let s = Scratch::new("live-journal");
+    let db = setup(&s);
+    let mut w = Cli::spawn(Side::Sqlite, &db);
+    w.ok(
+        "BEGIN; INSERT INTO t SELECT value FROM generate_series(1, 2000); UPDATE t SET x = x + 1;",
+    );
+    let journal = format!("{db}-journal");
+    assert!(std::fs::metadata(&journal).is_ok_and(|m| m.len() > 0));
+    let c = Connection::open(&db).unwrap();
+    match c.query("SELECT count(*), sum(x) FROM t").unwrap().rows[0][..] {
+        [Value::Integer(1), Value::Integer(1)] => {}
+        ref r => panic!("reader saw {r:?}"),
+    }
+    drop(c);
+    assert_eq!(count_via(Side::Gsql, &db).unwrap(), "1");
+    w.ok("COMMIT;");
+    w.quit();
+    assert_eq!(count_via(Side::Gsql, &db).unwrap(), "2001");
+    assert_eq!(integrity(&db), "ok");
+}
+
+/// `writer` reaches PENDING: its COMMIT is refused while a reader in this
+/// process holds a read transaction, and it keeps PENDING.
+fn pending_shuts_out_new_readers(writer: Side) {
+    let s = Scratch::new(&format!("pending-{writer:?}"));
+    let db = setup(&s);
+    let mut holder = Connection::open(&db).unwrap();
+    holder.execute("BEGIN").unwrap();
+    assert_eq!(
+        holder.query("SELECT count(*) FROM t").unwrap().rows[0][0],
+        Value::Integer(1)
+    );
+    let mut w = Cli::spawn(writer, &db);
+    w.ok("BEGIN; INSERT INTO t VALUES (2);");
+    w.locked("COMMIT;");
+    // The writer now holds PENDING: a new reader on the other side is refused.
+    let other = writer.other();
+    let e = count_via(other, &db).unwrap_err();
+    assert!(e.contains("locked"), "{e}");
+    // The reader already in keeps reading; once it ends, the commit goes through.
+    assert_eq!(
+        holder.query("SELECT count(*) FROM t").unwrap().rows[0][0],
+        Value::Integer(1)
+    );
+    holder.execute("COMMIT").unwrap();
+    w.ok("COMMIT;");
+    w.quit();
+    assert_eq!(count_via(other, &db).unwrap(), "2");
+    assert_eq!(integrity(&db), "ok");
+}
+
+#[test]
+fn graphitesql_pending_shuts_out_sqlite3_readers() {
+    if sqlite3_available() {
+        pending_shuts_out_new_readers(Side::Gsql);
+    }
+}
+
+#[test]
+fn sqlite3_pending_shuts_out_graphitesql_readers() {
+    if sqlite3_available() {
+        pending_shuts_out_new_readers(Side::Sqlite);
+    }
+}
+
+#[test]
+fn sqlite3_reader_blocks_a_graphitesql_commit() {
+    if !sqlite3_available() {
+        return;
+    }
+    let s = Scratch::new("reader-blocks");
+    let db = setup(&s);
+    let mut r = Cli::spawn(Side::Sqlite, &db);
+    assert_eq!(r.ok("BEGIN; SELECT count(*) FROM t;"), ["1"]);
+    let mut c = Connection::open(&db).unwrap();
+    c.execute("BEGIN").unwrap();
+    c.execute("INSERT INTO t VALUES (2)").unwrap();
+    assert!(matches!(c.execute("COMMIT"), Err(Error::Busy)));
+    // Repeatable read on the sqlite3 side.
+    assert_eq!(r.ok("SELECT count(*) FROM t;"), ["1"]);
+    r.ok("COMMIT;");
+    c.execute("COMMIT").unwrap();
+    assert_eq!(r.ok("SELECT count(*) FROM t;"), ["2"]);
+    r.quit();
+}
+
+#[test]
+fn graphitesql_waits_for_sqlite3_through_the_busy_handler() {
+    if !sqlite3_available() {
+        return;
+    }
+    let s = Scratch::new("busy-wait");
+    let db = setup(&s);
+    // (Open first: graphitesql's open reads the schema, and waits only a
+    // while for a foreign EXCLUSIVE lock.)
+    let mut c = Connection::open(&db).unwrap();
+    c.execute("PRAGMA busy_timeout=10000").unwrap();
+    let mut w = Cli::spawn(Side::Sqlite, &db);
+    w.ok("BEGIN EXCLUSIVE; INSERT INTO t VALUES (2);");
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        w.ok("COMMIT;");
+        w
+    });
+    let start = Instant::now();
+    c.execute("INSERT INTO t VALUES (3)").unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(200));
+    t.join().unwrap().quit();
+    assert_eq!(
+        c.query("SELECT count(*) FROM t").unwrap().rows[0][0],
+        Value::Integer(3)
+    );
+}
+
+fn exclusive_blocks_both(writer: Side) {
+    let s = Scratch::new(&format!("exclusive-{writer:?}"));
+    let db = setup(&s);
+    let other = writer.other();
+    // The other side's long-lived process opens (and reads) first.
+    let mut o = Cli::spawn(other, &db);
+    assert_eq!(o.ok("SELECT count(*) FROM t;"), ["1"]);
+    let mut w = Cli::spawn(writer, &db);
+    w.ok("BEGIN EXCLUSIVE; INSERT INTO t VALUES (2);");
+    // A fresh process is refused too (graphitesql's after waiting a while at
+    // open, which reads the schema).
+    let e = count_via(other, &db).unwrap_err();
+    assert!(e.contains("locked"), "{e}");
+    o.locked("SELECT count(*) FROM t;");
+    o.locked("INSERT INTO t VALUES (3);");
+    w.ok("COMMIT;");
+    o.ok("INSERT INTO t VALUES (3);");
+    o.quit();
+    w.quit();
+    assert_eq!(count_via(other, &db).unwrap(), "3");
+    assert_eq!(integrity(&db), "ok");
+}
+
+#[test]
+fn graphitesql_exclusive_blocks_sqlite3() {
+    if sqlite3_available() {
+        exclusive_blocks_both(Side::Gsql);
+    }
+}
+
+#[test]
+fn sqlite3_exclusive_blocks_graphitesql() {
+    if sqlite3_available() {
+        exclusive_blocks_both(Side::Sqlite);
+    }
+}
+
+#[test]
+fn graphitesql_rolls_back_a_killed_sqlite3_writer() {
+    // A small page cache makes sqlite3 spill dirty pages into the database
+    // file before COMMIT: killed then, it leaves the file half-written and a
+    // hot journal.
+    if !sqlite3_available() {
+        return;
+    }
+    let s = Scratch::new("kill-sqlite3");
+    let db = setup(&s);
+    let mut c = Connection::open(&db).unwrap();
+    c.execute("INSERT INTO t SELECT value FROM generate_series(1, 5000)")
+        .unwrap();
+    drop(c);
+    let before = count_via(Side::Gsql, &db).unwrap();
+    let mut w = Cli::spawn(Side::Sqlite, &db);
+    w.ok("PRAGMA cache_size=5; BEGIN; UPDATE t SET x = x + 1000000; \
+         INSERT INTO t SELECT value FROM generate_series(1, 5000);");
+    w.kill();
+    let journal = format!("{db}-journal");
+    assert!(std::fs::metadata(&journal).is_ok_and(|m| m.len() > 0));
+    let c = Connection::open(&db).unwrap();
+    let r = c
+        .query("SELECT count(*), max(x) < 1000000 FROM t; ")
+        .unwrap();
+    assert_eq!(
+        r.rows[0],
+        [Value::Integer(before.parse().unwrap()), Value::Integer(1)]
+    );
+    let ic = c.query("PRAGMA integrity_check").unwrap();
+    assert_eq!(ic.rows[0][0], Value::Text("ok".into()));
+    drop(c);
+    assert_eq!(integrity(&db), "ok");
+}
+
+#[test]
+fn sqlite3_rolls_back_a_killed_graphitesql_writer() {
+    // graphitesql writes the database file only inside COMMIT: kill writer
+    // processes at random points of a stream of large commits, and after each
+    // kill sqlite3 must find either state — never a torn one — rolling a hot
+    // journal back if one was left.
+    if !sqlite3_available() {
+        return;
+    }
+    let s = Scratch::new("kill-gsql");
+    let db = setup(&s);
+    {
+        let mut c = Connection::open(&db).unwrap();
+        c.execute("CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER, pad BLOB)")
+            .unwrap();
+        c.execute(
+            "INSERT INTO acct SELECT value, 1000, randomblob(300) FROM generate_series(1, 400)",
+        )
+        .unwrap();
+    }
+    let journal = format!("{db}-journal");
+    let mut hot = 0;
+    for i in 0..12u64 {
+        let mut w = Cli::spawn(Side::Gsql, &db);
+        // Each transfer keeps the total balance; each commit rewrites many pages.
+        let stdin = w.stdin.as_mut().unwrap();
+        let mut sql = String::new();
+        for k in 0..200u64 {
+            sql.push_str(&format!(
+                "BEGIN; UPDATE acct SET pad = randomblob(300) WHERE id % 13 = {m}; \
+                 UPDATE acct SET bal = bal - 7 WHERE id = {a}; \
+                 UPDATE acct SET bal = bal + 7 WHERE id = {b}; COMMIT;\n",
+                m = k % 13,
+                a = 1 + (k * 31 + i) % 400,
+                b = 1 + (k * 17 + 5 + i) % 400,
+            ));
+        }
+        stdin.write_all(sql.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(20 + (i * 37) % 150));
+        w.kill();
+        if std::fs::metadata(&journal).is_ok_and(|m| m.len() > 0) {
+            hot += 1;
+        }
+        let out = Command::new("sqlite3")
+            .arg(&db)
+            .arg("PRAGMA integrity_check; SELECT sum(bal) FROM acct;")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "ok\n400000\n",
+            "iteration {i}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    eprintln!("journals left by killed writers: {hot}");
+}

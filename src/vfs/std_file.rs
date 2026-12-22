@@ -3,6 +3,10 @@
 //! Positioned I/O uses the safe `std::os::unix::fs::FileExt` (`pread`/`pwrite`)
 //! on unix and falls back to `Seek` + `Read`/`Write` elsewhere, behind a
 //! `Mutex` so reads can take `&self` — no `unsafe` either way.
+//!
+//! Cross-process locking follows SQLite's byte-range protocol on the
+//! lock-byte page (through the in-house `oscall` crate, see `range_lock`), so
+//! graphitesql and sqlite3 processes can work on one database together.
 
 use super::{File, LockLevel, LockState, OpenFlags, Vfs};
 use crate::error::{Error, Result};
@@ -42,19 +46,26 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Per-path cross-process lock coordinator: the process-local aggregate
-/// [`LockState`] plus **one** process-wide OS advisory lock (`std::fs::File`'s
-/// 1.89 `lock`/`try_lock`/`unlock`), driven off the aggregate so all in-process
-/// `Connection`s share a single OS lock (no intra-process self-conflict).
+/// [`LockState`] (the source of truth among this process's connections, as
+/// SQLite's `unixInodeInfo` is) plus **one** process-wide descriptor carrying
+/// the process's OS locks, driven off the aggregate so in-process connections
+/// never conflict with each other at the OS level.
 ///
-/// The mapping is **pessimistic**: the process holds an OS *exclusive* lock for
-/// the whole duration of any write intent (`RESERVED` and up), and an OS *shared*
-/// lock while only readers are active. This serialises cross-process writers
-/// race-free (a single `try_lock`, never a release-then-reacquire that could drop
-/// a writer's exclusivity), at the cost of blocking cross-process readers during a
-/// write transaction — SQLite's byte-range `RESERVED` lock keeps readers during
-/// writes, but std's whole-file locks cannot express that split (ROADMAP C9b). OS
-/// locking is best-effort: a platform that errors (not `WouldBlock`) degrades to
-/// the process-local behaviour; genuine contention surfaces as [`Error::Busy`].
+/// On Unix and Windows the OS locks are SQLite's own byte-range locks on the
+/// lock-byte page (see `range_lock`): `SHARED` for readers, `RESERVED` for the
+/// writer, `PENDING` and the exclusive `SHARED` range for a commit — so
+/// graphitesql and sqlite3 processes coordinate as two sqlite3 processes do,
+/// and readers keep reading while another process holds `RESERVED`. A database
+/// in WAL mode is the exception: graphitesql keeps its wal-index per process
+/// (no `-shm`), so a WAL write transaction holds the exclusive `SHARED` range
+/// throughout, keeping other processes out while the log changes.
+///
+/// Where byte-range locks are unavailable (the platform or file system lacks
+/// them) it falls back to a whole-file lock (`std::fs::File::lock`), mapped
+/// pessimistically: exclusive for the whole duration of any write intent,
+/// shared while only readers are active. If even that is unusable the
+/// coordinator degrades to process-local locking. Genuine contention surfaces
+/// as [`Error::Busy`].
 struct CpLock {
     /// Process-local aggregate lock state (the source of truth within a process).
     state: LockState,
@@ -75,6 +86,23 @@ struct CpLock {
     /// [`LockWaiter`]).
     waiter_sh: Option<Arc<LockWaiter>>,
     waiter_ex: Option<Arc<LockWaiter>>,
+    /// The byte-range locks held on [`os`](Self::os) — `None` once the
+    /// coordinator fell back to the whole-file lock.
+    #[cfg(any(unix, windows, target_os = "fullrust"))]
+    ranges: Option<super::range_lock::Ranges>,
+    /// For the current write intent: whether the database is in WAL mode
+    /// (read from its header when the write intent began).
+    #[cfg(any(unix, windows, target_os = "fullrust"))]
+    wal_write: Option<bool>,
+    /// The byte the last refused byte-range lock waits on.
+    #[cfg(any(unix, windows, target_os = "fullrust"))]
+    busy_on: Option<u64>,
+    /// Threads queued on the `PENDING` / `RESERVED` byte (see
+    /// [`Wake`](super::range_lock::Wake)).
+    #[cfg(any(unix, windows, target_os = "fullrust"))]
+    wake_pending: Option<Arc<super::range_lock::Wake>>,
+    #[cfg(any(unix, windows, target_os = "fullrust"))]
+    wake_reserved: Option<Arc<super::range_lock::Wake>>,
 }
 
 impl CpLock {
@@ -88,7 +116,138 @@ impl CpLock {
             epoch: next_epoch(),
             waiter_sh: None,
             waiter_ex: None,
+            #[cfg(any(unix, windows, target_os = "fullrust"))]
+            ranges: Some(super::range_lock::Ranges::default()),
+            #[cfg(any(unix, windows, target_os = "fullrust"))]
+            wal_write: None,
+            #[cfg(any(unix, windows, target_os = "fullrust"))]
+            busy_on: None,
+            #[cfg(any(unix, windows, target_os = "fullrust"))]
+            wake_pending: None,
+            #[cfg(any(unix, windows, target_os = "fullrust"))]
+            wake_reserved: None,
         }
+    }
+
+    /// Open the process-wide lock descriptor if it is not open yet. `false`
+    /// when it cannot be (OS locking is then disabled).
+    fn open_os(&mut self) -> bool {
+        if self.os.is_some() {
+            return true;
+        }
+        // Open the data file purely for OS locking (it already exists — the
+        // db is open). Fall back to a read-only handle for a read-only db.
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .or_else(|_| fs::OpenOptions::new().read(true).open(&self.path));
+        match opened {
+            Ok(f) => {
+                self.os = Some(f);
+                true
+            }
+            Err(_) => {
+                self.os_disabled = true;
+                false
+            }
+        }
+    }
+
+    /// The byte-range locks the process should hold given the aggregate
+    /// `state` (`None`: not in byte-range mode).
+    #[cfg(any(unix, windows, target_os = "fullrust"))]
+    fn reconcile_ranges(&mut self) -> Option<Result<()>> {
+        use super::range_lock::{self, Fail, Ranges};
+        use oscall::fs::LockKind;
+        let mut held = self.ranges?;
+        if self.os_disabled {
+            return Some(Ok(()));
+        }
+        let st = &self.state;
+        let intent = st.has_write_intent();
+        let mut want = Ranges {
+            shared: (intent || st.reader_count() > 0).then_some(LockKind::Shared),
+            reserved: st.has_reserved(),
+            pending: st.has_pending(),
+        };
+        if st.has_exclusive() {
+            want.shared = Some(LockKind::Exclusive);
+        }
+        if !intent {
+            self.wal_write = None;
+        }
+        if want == held {
+            return Some(Ok(()));
+        }
+        if want.shared.is_some() && !self.open_os() {
+            return Some(Ok(()));
+        }
+        if self.os.is_none() {
+            // Nothing held and nothing wanted that needs the descriptor.
+            return Some(Ok(()));
+        }
+        if want.reserved && !held.reserved && !held.write_intent() {
+            if let Some(h) = take_acquired(&mut self.waiter_ex) {
+                // A thread of this process queued for the write lock and got
+                // it (with SHARED) on a descriptor of its own: that
+                // descriptor becomes the process's (the old one's SHARED,
+                // now redundant, goes with it).
+                self.os = Some(h);
+                held = Ranges {
+                    shared: Some(LockKind::Shared),
+                    reserved: true,
+                    pending: false,
+                };
+            }
+        } else if held.reserved {
+            cancel(&mut self.waiter_ex);
+        }
+        let Some(f) = self.os.as_ref() else {
+            return Some(Ok(()));
+        };
+        let mut r = Ok(());
+        if intent && self.wal_write.is_none() {
+            // A write intent begins: first SHARED (the header is stable
+            // under it), then see whether the file is in WAL mode.
+            let reader = Ranges {
+                shared: Some(held.shared.unwrap_or(LockKind::Shared)),
+                ..held
+            };
+            r = range_lock::transition(f, &mut held, reader);
+            if r.is_ok() {
+                self.wal_write = Some(range_lock::wal_mode(f));
+            }
+        }
+        if self.wal_write == Some(true) {
+            want = Ranges {
+                shared: Some(LockKind::Exclusive),
+                reserved: true,
+                pending: true,
+            };
+        }
+        if r.is_ok() {
+            r = range_lock::transition(f, &mut held, want);
+        }
+        self.ranges = Some(held);
+        Some(match r {
+            Ok(()) => {
+                self.busy_on = None;
+                Ok(())
+            }
+            Err(Fail::Busy(byte)) => {
+                self.busy_on = Some(byte);
+                Err(Error::Busy)
+            }
+            Err(Fail::Io(e)) => Err(Error::Io(e)),
+            Err(Fail::Unsupported) => {
+                // No byte-range locks here: release whatever was taken and
+                // use the whole-file lock from now on.
+                let _ = range_lock::transition(f, &mut held, Ranges::default());
+                self.ranges = None;
+                return None;
+            }
+        })
     }
 
     /// The OS lock the process should hold given the aggregate `state`.
@@ -114,6 +273,10 @@ impl CpLock {
     /// blocks until a foreign writer's exclusive lock is released (see
     /// [`File::lock_wait`]) instead of reporting [`Error::Busy`].
     fn reconcile_wait(&mut self, wait: bool) -> Result<()> {
+        #[cfg(any(unix, windows, target_os = "fullrust"))]
+        if let Some(r) = self.reconcile_ranges() {
+            return r;
+        }
         if self.os_disabled {
             return Ok(());
         }
@@ -121,21 +284,8 @@ impl CpLock {
         if want == self.os_level {
             return Ok(());
         }
-        if want != LockLevel::Unlocked && self.os.is_none() {
-            // Open the data file purely for OS locking (it already exists — the
-            // db is open). Fall back to a read-only handle for a read-only db.
-            let opened = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.path)
-                .or_else(|_| fs::OpenOptions::new().read(true).open(&self.path));
-            match opened {
-                Ok(f) => self.os = Some(f),
-                Err(_) => {
-                    self.os_disabled = true;
-                    return Ok(());
-                }
-            }
+        if want != LockLevel::Unlocked && !self.open_os() {
+            return Ok(());
         }
         // A queued waiter that already holds EXCLUSIVE for this process is
         // adopted by any acquisition from no lock (it was queued by a writer of
@@ -289,59 +439,82 @@ struct WaiterState {
 /// for (spawning one if none is live), and return its handle — holding the
 /// lock — once it has it. `None`: not yet (the thread stays queued).
 fn queued(slot: &mut Option<Arc<LockWaiter>>, path: &str, exclusive: bool) -> Option<fs::File> {
-    let live = slot
-        .as_ref()
-        .is_some_and(|w| w.state.lock().is_ok_and(|s| !s.exited && !s.cancelled));
-    if !live {
-        let handle = fs::File::open(path).ok()?;
-        let w = Arc::new(LockWaiter::default());
-        let tw = Arc::clone(&w);
-        std::thread::Builder::new()
-            .name("graphitesql-lock-wait".into())
-            .spawn(move || {
-                let got = if exclusive {
-                    handle.lock()
-                } else {
-                    handle.lock_shared()
-                };
-                let Ok(mut st) = tw.state.lock() else { return };
-                if got.is_ok() && !st.cancelled {
-                    st.handle = Some(handle);
-                    tw.cv.notify_all();
-                    let deadline = std::time::Instant::now() + QUEUE_HOLD;
-                    while st.handle.is_some() && !st.cancelled {
-                        let left = deadline.saturating_duration_since(std::time::Instant::now());
-                        if left.is_zero() {
-                            break;
-                        }
-                        st = match tw.cv.wait_timeout(st, left) {
-                            Ok((g, _)) => g,
-                            Err(_) => return,
-                        };
-                    }
-                    // Not taken in time: give the lock up.
-                    st.handle = None;
-                }
-                st.exited = true;
-                tw.cv.notify_all();
-            })
-            .ok()?;
-        *slot = Some(w);
-    }
-    let taken = {
-        let w = slot.as_ref()?;
-        let st = w.state.lock().ok()?;
-        let (mut st, _) =
-            w.cv.wait_timeout_while(st, QUEUE_SLICE, |s| s.handle.is_none() && !s.exited)
-                .ok()?;
-        let h = st.handle.take();
-        w.cv.notify_all();
-        h
+    let handle = || fs::File::open(path).ok();
+    let acquire = move |h: &fs::File| {
+        if exclusive {
+            h.lock().is_ok()
+        } else {
+            h.lock_shared().is_ok()
+        }
     };
+    if !waiter_live(slot) {
+        *slot = Some(spawn_waiter(handle()?, acquire)?);
+    }
+    let taken = wait_waiter(slot.as_ref()?, QUEUE_SLICE, true);
     if taken.is_some() {
         *slot = None;
     }
     taken
+}
+
+/// Whether `slot` holds a waiter that is still queued or holding its lock.
+fn waiter_live(slot: &Option<Arc<LockWaiter>>) -> bool {
+    slot.as_ref()
+        .is_some_and(|w| w.state.lock().is_ok_and(|s| !s.exited && !s.cancelled))
+}
+
+/// Start a waiter thread that blocks in `acquire` on `handle` and, if that
+/// takes the lock, holds it for up to [`QUEUE_HOLD`] for the process to take
+/// over (see [`LockWaiter`]).
+fn spawn_waiter(
+    handle: fs::File,
+    acquire: impl FnOnce(&fs::File) -> bool + Send + 'static,
+) -> Option<Arc<LockWaiter>> {
+    let w = Arc::new(LockWaiter::default());
+    let tw = Arc::clone(&w);
+    std::thread::Builder::new()
+        .name("graphitesql-lock-wait".into())
+        .spawn(move || {
+            let got = acquire(&handle);
+            let Ok(mut st) = tw.state.lock() else { return };
+            if got && !st.cancelled {
+                st.handle = Some(handle);
+                tw.cv.notify_all();
+                let deadline = std::time::Instant::now() + QUEUE_HOLD;
+                while st.handle.is_some() && !st.cancelled {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    st = match tw.cv.wait_timeout(st, left) {
+                        Ok((g, _)) => g,
+                        Err(_) => return,
+                    };
+                }
+                // Not taken in time: give the lock up.
+                st.handle = None;
+            }
+            st.exited = true;
+            tw.cv.notify_all();
+        })
+        .ok()?;
+    Some(w)
+}
+
+/// Wait up to `timeout` for `w` to hold its lock (or give up). With `take`,
+/// return its handle once it does; without, leave the handle with it (for a
+/// later [`take_acquired`]) and return `None`.
+fn wait_waiter(w: &LockWaiter, timeout: core::time::Duration, take: bool) -> Option<fs::File> {
+    let st = w.state.lock().ok()?;
+    let (mut st, _) =
+        w.cv.wait_timeout_while(st, timeout, |s| s.handle.is_none() && !s.exited)
+            .ok()?;
+    if !take {
+        return None;
+    }
+    let h = st.handle.take();
+    w.cv.notify_all();
+    h
 }
 
 /// The handle of `slot`'s waiter if it already holds its lock (no waiting).
@@ -367,6 +540,32 @@ fn cancel(slot: &mut Option<Arc<LockWaiter>>) {
         st.cancelled = true;
         st.handle = None;
         w.cv.notify_all();
+    }
+}
+
+/// The thread queued on the byte a lock waits for (see [`StdFile::lock_once`]).
+#[cfg(any(unix, windows, target_os = "fullrust"))]
+type Waker = Option<Arc<super::range_lock::Wake>>;
+#[cfg(not(any(unix, windows, target_os = "fullrust")))]
+type Waker = Option<core::convert::Infallible>;
+
+#[cfg(any(unix, windows, target_os = "fullrust"))]
+impl CpLock {
+    /// The thread queued on the byte the last byte-range refusal waits on
+    /// (started if none is waiting yet): `None` when that is not a byte
+    /// worth queuing on.
+    fn waker(&mut self) -> Waker {
+        use super::range_lock::{PENDING_BYTE, RESERVED_BYTE, Wake};
+        let byte = self.busy_on.take()?;
+        let slot = match byte {
+            PENDING_BYTE => &mut self.wake_pending,
+            RESERVED_BYTE => &mut self.wake_reserved,
+            _ => return None,
+        };
+        if slot.as_ref().is_none_or(|w| w.is_done()) {
+            *slot = Wake::spawn(&self.path, byte);
+        }
+        slot.clone()
     }
 }
 
@@ -606,12 +805,41 @@ impl StdFile {
     }
 
     /// [`File::lock`] (`wait` false) / [`File::lock_wait`] (`wait` true).
+    #[cfg(any(unix, windows, target_os = "fullrust"))]
     fn lock_impl(&self, level: LockLevel, wait: bool) -> Result<()> {
+        let deadline = std::time::Instant::now() + QUEUE_SLICE;
+        loop {
+            match self.lock_once(level, wait) {
+                Ok(()) => return Ok(()),
+                Err((Error::Busy, Some(wake))) => {
+                    // Another process holds the byte in the way: wait (a
+                    // slice at most — the busy handler calls again) for it to
+                    // let go, then try again.
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() || !wake.wait(left) {
+                        return Err(Error::Busy);
+                    }
+                }
+                Err((e, _)) => return Err(e),
+            }
+        }
+    }
+
+    /// [`File::lock`] (`wait` false) / [`File::lock_wait`] (`wait` true).
+    #[cfg(not(any(unix, windows, target_os = "fullrust")))]
+    fn lock_impl(&self, level: LockLevel, wait: bool) -> Result<()> {
+        self.lock_once(level, wait).map_err(|(e, _)| e)
+    }
+
+    /// One attempt of [`lock_impl`](Self::lock_impl). On a refusal by
+    /// another process's byte-range lock while `wait`ing, also the thread
+    /// queued on the byte in the way.
+    fn lock_once(&self, level: LockLevel, wait: bool) -> core::result::Result<(), (Error, Waker)> {
         let from = self.level.get();
         let mut s = self
             .locks
             .lock()
-            .map_err(|_| Error::Io("lock state poisoned".into()))?;
+            .map_err(|_| (Error::Io("lock state poisoned".into()), None))?;
         // Process-local first (source of truth within the process), then reconcile
         // the process-wide OS lock; on cross-process contention roll the local
         // acquire back so the handle's state stays consistent.
@@ -619,14 +847,16 @@ impl StdFile {
         if from < LockLevel::Shared && level > LockLevel::Shared {
             // Straight from no lock to a write lock (`File::lock_wait`): the
             // local state passes through SHARED, the OS lock goes straight to
-            // exclusive — one queued acquisition, no upgrade.
-            s.state.acquire(from, LockLevel::Shared)?;
+            // the write lock — one queued acquisition, no upgrade.
+            s.state
+                .acquire(from, LockLevel::Shared)
+                .map_err(|e| (e, None))?;
             if let Err(e) = s.state.acquire(LockLevel::Shared, level) {
                 s.state.release(LockLevel::Shared, from);
-                return Err(e);
+                return Err((e, None));
             }
         } else {
-            s.state.acquire(from, level)?;
+            s.state.acquire(from, level).map_err(|e| (e, None))?;
         }
         if was_idle {
             // Nothing in this process held a lock: another process may have
@@ -635,9 +865,13 @@ impl StdFile {
             s.epoch = next_epoch();
         }
         if let Err(e) = s.reconcile_wait(wait) {
+            #[cfg(any(unix, windows, target_os = "fullrust"))]
+            let waker = if wait { s.waker() } else { None };
+            #[cfg(not(any(unix, windows, target_os = "fullrust")))]
+            let waker = None;
             s.state.release(level, from);
             let _ = s.reconcile();
-            return Err(e);
+            return Err((e, waker));
         }
         drop(s);
         if level > from {
@@ -862,6 +1096,52 @@ impl File for StdFile {
         self.lock_impl(level, true)
     }
 
+    fn wait_for_lock(&self, level: LockLevel) -> bool {
+        #[cfg(any(unix, windows, target_os = "fullrust"))]
+        {
+            use super::range_lock::PENDING_BYTE;
+            let Ok(mut s) = self.locks.lock() else {
+                return false;
+            };
+            if s.ranges.is_none() || s.os_disabled {
+                return false;
+            }
+            if level >= LockLevel::Reserved {
+                // Queue for the write lock itself (see
+                // `range_lock::queue_for_reserved`), and leave it with the
+                // queued thread for the next attempt to adopt.
+                if !waiter_live(&s.waiter_ex) {
+                    let journal = alloc::format!("{}-journal", s.path);
+                    s.waiter_ex = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&s.path)
+                        .ok()
+                        .and_then(|h| {
+                            spawn_waiter(h, move |h| {
+                                super::range_lock::queue_for_reserved(h, &journal)
+                            })
+                        });
+                }
+                let w = s.waiter_ex.clone();
+                drop(s);
+                return w.is_some_and(|w| {
+                    wait_waiter(&w, QUEUE_SLICE, false);
+                    w.state.lock().is_ok_and(|st| st.handle.is_some())
+                });
+            }
+            s.busy_on = Some(PENDING_BYTE);
+            let wake = s.waker();
+            drop(s);
+            wake.is_some_and(|w| w.wait(QUEUE_SLICE))
+        }
+        #[cfg(not(any(unix, windows, target_os = "fullrust")))]
+        {
+            let _ = level;
+            false
+        }
+    }
+
     fn unlock(&self, level: LockLevel) -> Result<()> {
         let from = self.level.get();
         let mut s = self
@@ -878,16 +1158,31 @@ impl File for StdFile {
     }
 
     fn check_reserved_lock(&self) -> Result<bool> {
-        // In-process holders are tracked in the shared aggregate state. A
-        // *cross-process* write intent is covered by the pessimistic CpLock
-        // model: a foreign writer holds the OS-exclusive lock for its whole
-        // transaction, so this connection's SHARED acquire already failed with
-        // `Busy` before hot-journal detection could ask this question.
+        // In-process holders are tracked in the shared aggregate state
+        // (`unixCheckReservedLock`'s `pInode->eFileLock>SHARED_LOCK`).
         let s = self
             .locks
             .lock()
             .map_err(|_| Error::Io("lock state poisoned".into()))?;
-        Ok(s.state.has_write_intent())
+        if s.state.has_write_intent() {
+            return Ok(true);
+        }
+        // Another process's: its RESERVED byte. (Under the whole-file
+        // fallback a foreign writer holds the file exclusively for its whole
+        // transaction, so this connection's SHARED acquire already failed
+        // before hot-journal detection could ask.)
+        #[cfg(any(unix, windows, target_os = "fullrust"))]
+        if s.ranges.is_some()
+            && !s.os_disabled
+            && let Some(f) = s.os.as_ref()
+        {
+            return match super::range_lock::reserved_elsewhere(f) {
+                Ok(held) => Ok(held),
+                Err(super::range_lock::Fail::Io(e)) => Err(Error::Io(e)),
+                Err(_) => Ok(false),
+            };
+        }
+        Ok(false)
     }
 
     fn wal_index(&self) -> Option<crate::pager::SharedWalIndex> {
