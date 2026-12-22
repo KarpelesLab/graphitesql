@@ -209,6 +209,32 @@ pub trait File {
         Ok(false)
     }
 
+    /// Announce this handle as one that keeps the file open, for as long as it
+    /// has it open, so that [`sole_opener`](File::sole_opener) on any other
+    /// handle — in this process or another — sees it. The pager calls it on
+    /// its `-wal` handle: SQLite deletes the log when the last connection
+    /// closes, and only then. The default does nothing.
+    fn hold_presence(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether this handle (marked with [`hold_presence`](File::hold_presence))
+    /// is the only one with the file open, anywhere. On `true` the handle now
+    /// holds the file exclusively until it is dropped or deleted, so no other
+    /// handle starts using it meanwhile: SQLite's last-connection test at
+    /// close. `false` — the default — when another handle has it open or the
+    /// VFS cannot tell.
+    fn sole_opener(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Whether this handle is the only one this process has open on its
+    /// path (other processes are not counted). `false` — the default — when
+    /// the VFS cannot tell.
+    fn sole_handle_in_process(&self) -> bool {
+        false
+    }
+
     /// Make the handle follow its **path**: if another connection deleted the
     /// file this handle has open (and perhaps created a new one under the same
     /// name), the next access must see the path's current file — or none — not

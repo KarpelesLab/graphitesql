@@ -8,7 +8,11 @@
 //! * a checkpoint takes the checkpoint lock and first follows the frames
 //!   another process appended;
 //! * entering and leaving WAL mode in one process is followed by a
-//!   connection open in another.
+//!   connection open in another;
+//! * a WAL commit writes page 1 only when it changed it, with SQLite's
+//!   change counter, so the log holds the same frames as SQLite's;
+//! * the last connection to close checkpoints the log and deletes it, and
+//!   only the last one — in this process or another.
 //!
 //! The "other process" is the `graphitesql` CLI; the long-lived connection
 //! is this test process's own.
@@ -128,8 +132,6 @@ fn wal_database_without_a_log_stays_in_wal_mode() {
     // sqlite3 deletes the -wal when its last connection closes, leaving a
     // WAL-mode file (header bytes 18-19 = 2) with no log at all.
     let setup = "PRAGMA journal_mode=wal;\nCREATE TABLE t(x);\n";
-    // (A schema change: it dirties page 1 in sqlite too, so the frame
-    // counts line up — graphite rewrites page 1 on every WAL commit.)
     let script = "CREATE TABLE u(y);\n\
                   PRAGMA wal_checkpoint(noop);\n\
                   INSERT INTO t VALUES(1);\n\
@@ -165,8 +167,6 @@ fn wal_autocheckpoint_runs_at_commit() {
     if !sqlite3_available() {
         return;
     }
-    // Schema changes dirty page 1 in sqlite as well, so both engines write
-    // the same frames per commit.
     let mut script = String::from("PRAGMA journal_mode=wal;\nPRAGMA wal_autocheckpoint;\n");
     for n in [10, 0, 7] {
         script.push_str(&format!("PRAGMA wal_autocheckpoint={n};\n"));
@@ -306,4 +306,161 @@ fn leaving_wal_mode_is_followed_across_processes() {
         "wal\n1\n2\n3\n4\nok\n"
     );
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// The frames of a `-wal` image: page number, commit size (0 when not a
+/// commit frame) and page bytes, in log order.
+fn wal_frames(wal: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
+    let be = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    let ps = be(&wal[8..12]) as usize;
+    let mut out = Vec::new();
+    let mut off = 32;
+    while off + 24 + ps <= wal.len() {
+        let h = &wal[off..off + 24];
+        out.push((
+            be(&h[0..4]),
+            be(&h[4..8]),
+            wal[off + 24..off + 24 + ps].to_vec(),
+        ));
+        off += 24 + ps;
+    }
+    out
+}
+
+#[test]
+fn wal_commits_write_page_one_only_when_it_changed() {
+    if !sqlite3_available() {
+        return;
+    }
+    // Commits that leave page 1 alone (row changes on a page that has
+    // room), ones that change it (a schema change, a header field, a grown
+    // database, a fresh freelist page), and a rolled-back transaction that
+    // had changed it: SQLite then re-reads page 1, so its next change
+    // counter starts over from the committed one.
+    let script = "PRAGMA journal_mode=wal;\n\
+                  CREATE TABLE t(a INTEGER PRIMARY KEY, b);\n\
+                  INSERT INTO t VALUES(1, 'one');\n\
+                  INSERT INTO t VALUES(2, 'two');\n\
+                  UPDATE t SET b = 'uno' WHERE a = 1;\n\
+                  PRAGMA user_version = 7;\n\
+                  INSERT INTO t VALUES(3, 'three');\n\
+                  INSERT INTO t SELECT a + 10, zeroblob(3000) FROM t;\n\
+                  INSERT INTO t VALUES(4, 'four');\n\
+                  BEGIN;\nCREATE TABLE u(x);\nROLLBACK;\n\
+                  INSERT INTO t VALUES(5, 'five');\n\
+                  CREATE INDEX i ON t(b);\n\
+                  BEGIN;\nINSERT INTO t VALUES(6, 'six');\nDELETE FROM t WHERE a = 2;\nCOMMIT;\n\
+                  .shell cp main.db-wal wal.copy\n\
+                  .shell wc -c < main.db-wal\n";
+    let (g, s) = (scratch("page1_g"), scratch("page1_s"));
+    assert_eq!(graphite(&g, script), sqlite(&s, script));
+    let gw = wal_frames(&std::fs::read(g.join("wal.copy")).unwrap());
+    let sw = wal_frames(&std::fs::read(s.join("wal.copy")).unwrap());
+    let shape = |f: &[(u32, u32, Vec<u8>)]| -> Vec<(u32, u32)> {
+        f.iter().map(|(p, c, _)| (*p, *c)).collect()
+    };
+    assert_eq!(shape(&gw), shape(&sw), "frame sequence");
+    // Every frame carries the same page image, page 1 (change counter,
+    // version-valid-for, SQLite version) included.
+    for (i, (a, b)) in gw.iter().zip(&sw).enumerate() {
+        assert!(a.2 == b.2, "frame {} (page {}) differs", i + 1, a.0);
+    }
+    // Both closed their last connection: no log left behind.
+    assert_eq!(listing(&g), listing(&s));
+    for d in [g, s] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn data_version_sees_a_foreign_commit_that_leaves_page_one_alone() {
+    let d = scratch("dv_page1");
+    let db = path(&d, "main.db");
+    let dv = |c: &Connection| ints(c, "PRAGMA data_version")[0];
+    let mut a = Connection::create(&db).unwrap();
+    a.execute("PRAGMA journal_mode=wal").unwrap();
+    a.execute("CREATE TABLE t(x)").unwrap();
+    a.execute("INSERT INTO t VALUES(1)").unwrap();
+    let v0 = dv(&a);
+    // Another connection in this process...
+    let mut b = Connection::open(&db).unwrap();
+    b.execute("INSERT INTO t VALUES(2)").unwrap();
+    let v1 = dv(&a);
+    assert_ne!(v1, v0);
+    assert_eq!(dv(&a), v1);
+    // ... and another process.
+    assert_eq!(graphite(&d, "INSERT INTO t VALUES(3);\n"), "");
+    let v2 = dv(&a);
+    assert_ne!(v2, v1);
+    assert_eq!(ints(&a, "SELECT x FROM t"), [1, 2, 3]);
+    // Its own commits leave it alone.
+    a.execute("INSERT INTO t VALUES(4)").unwrap();
+    assert_eq!(dv(&a), v2);
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn last_connection_to_close_deletes_the_log() {
+    if !sqlite3_available() {
+        return;
+    }
+    // One session in each engine: the log is gone afterwards.
+    let script = "PRAGMA journal_mode=wal;\nCREATE TABLE t(x);\nINSERT INTO t VALUES(1);\n";
+    let (g, s) = (scratch("lastclose_g"), scratch("lastclose_s"));
+    assert_eq!(graphite(&g, script), sqlite(&s, script));
+    assert_eq!(listing(&g), listing(&s));
+    assert_eq!(listing(&g), ["main.db"]);
+
+    // Two connections in this process: the first to close leaves the log.
+    let d = scratch("lastclose_inproc");
+    let db = path(&d, "main.db");
+    let mut a = Connection::create(&db).unwrap();
+    a.execute("PRAGMA journal_mode=wal").unwrap();
+    a.execute("CREATE TABLE t(x)").unwrap();
+    a.execute("INSERT INTO t VALUES(1)").unwrap();
+    let mut b = Connection::open(&db).unwrap();
+    b.execute("INSERT INTO t VALUES(2)").unwrap();
+    drop(a);
+    assert!(size(&d, "main.db-wal").unwrap() > 0);
+    b.execute("INSERT INTO t VALUES(3)").unwrap();
+    drop(b);
+    assert_eq!(listing(&d), ["main.db"]);
+    assert_eq!(
+        sqlite(
+            &d,
+            "PRAGMA journal_mode;\nSELECT * FROM t;\nPRAGMA integrity_check;\n"
+        ),
+        "wal\n1\n2\n3\nok\n"
+    );
+
+    // Another process that closes while this one has the log open leaves
+    // it; this one, closing last, deletes it.
+    let mut a = Connection::open(&db).unwrap();
+    a.execute("INSERT INTO t VALUES(4)").unwrap();
+    assert_eq!(
+        graphite(&d, "INSERT INTO t VALUES(5);\nSELECT count(*) FROM t;\n"),
+        "5\n"
+    );
+    assert!(size(&d, "main.db-wal").unwrap() > 0);
+    assert_eq!(ints(&a, "SELECT x FROM t"), [1, 2, 3, 4, 5]);
+    a.execute("INSERT INTO t VALUES(6)").unwrap();
+    drop(a);
+    assert_eq!(listing(&d), ["main.db"]);
+
+    // A connection that has not opened the log (there was none) does not
+    // keep it: another process closing last deletes it, after copying every
+    // frame into the database, which this connection then reads.
+    let a = Connection::open(&db).unwrap();
+    assert_eq!(graphite(&d, "INSERT INTO t VALUES(7);\n"), "");
+    assert_eq!(listing(&d), ["main.db"]);
+    assert_eq!(ints(&a, "SELECT x FROM t"), [1, 2, 3, 4, 5, 6, 7]);
+    drop(a);
+    assert_eq!(
+        sqlite(&d, "SELECT count(*) FROM t;\nPRAGMA integrity_check;\n"),
+        "7\nok\n"
+    );
+    for d in [g, s, d] {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }

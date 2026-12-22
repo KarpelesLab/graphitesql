@@ -287,7 +287,7 @@ pub struct Connection {
     /// `PRAGMA data_version`: the counter, and the main database's file
     /// change counter last seen (see [`vm_data_version`](Self::vm_data_version)).
     dv_counter: core::cell::Cell<i64>,
-    dv_seen_cc: core::cell::Cell<Option<u32>>,
+    dv_seen_cc: core::cell::Cell<Option<u64>>,
     /// `PRAGMA analysis_limit` — the row sample cap `ANALYZE` would use (0 =
     /// unlimited). graphite always analyzes fully, so this is advisory; it is
     /// stored and reported back like sqlite (which clamps a negative value to 0).
@@ -1766,7 +1766,7 @@ impl Connection {
         // foreign modification (sqlite's `SQLITE_FCNTL_DATA_VERSION` only tracks
         // *other* connections' commits). A read-only/in-memory backend has a
         // stable counter, so this is a cheap no-op there.
-        let cc = self.backend.source().header().change_counter;
+        let cc = self.backend.source().commit_token();
         self.dv_seen_cc.set(Some(cc));
         r.map_err(|e| self.locate_error(sql, e))
     }
@@ -4627,20 +4627,12 @@ impl Connection {
     /// file change counter differs from the one this connection's own writes
     /// or last read left behind (`dv_seen_cc`, updated after every `execute`).
     pub(super) fn vm_data_version(&self) -> i64 {
-        // The *live* change counter from page 1 (header offset 24): in WAL
-        // mode a foreign commit lands as a page-1 frame the shared wal-index
-        // overlays, which the cached header does not see.
-        let cc = self
-            .backend
-            .source()
-            .page(1)
-            .ok()
-            .and_then(|pg| {
-                pg.data()
-                    .get(24..28)
-                    .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-            })
-            .unwrap_or_else(|| self.backend.source().header().change_counter);
+        // The *live* commit token: page 1's change counter, or in WAL mode
+        // the wal-index state (a WAL commit need not rewrite page 1), which
+        // the cached header does not see.
+        let src = self.backend.source();
+        src.refresh_commit_view();
+        let cc = src.commit_token();
         match self.dv_seen_cc.get() {
             Some(prev) if prev != cc => {
                 self.dv_counter.set(self.dv_counter.get().wrapping_add(1));

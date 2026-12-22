@@ -139,7 +139,7 @@ impl Connection {
         if !self.schema.is_current(self.backend.source()) {
             self.schema = Schema::read(self.backend.source())?;
         }
-        let cc = self.backend.source().header().change_counter;
+        let cc = self.backend.source().commit_token();
         self.dv_seen_cc.set(Some(cc));
         Ok(())
     }

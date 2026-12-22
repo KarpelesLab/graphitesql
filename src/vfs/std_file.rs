@@ -449,6 +449,7 @@ impl Vfs for StdVfs {
             path: String::from(path),
             deleted: AtomicBool::new(false),
             dir_sync: AtomicBool::new(false),
+            presence: AtomicBool::new(false),
         }))
     }
 
@@ -468,6 +469,7 @@ impl Vfs for StdVfs {
             path: String::from(path),
             deleted: AtomicBool::new(true),
             dir_sync: AtomicBool::new(false),
+            presence: AtomicBool::new(false),
         }))
     }
 
@@ -505,6 +507,13 @@ pub struct StdFile {
     /// (journal modes) The file was re-created: the next sync also syncs its
     /// directory so the new directory entry is durable (`UNIXFILE_DIRSYNC`).
     dir_sync: AtomicBool,
+    /// Set by [`File::hold_presence`]: while the handle has the file open it
+    /// holds an OS *shared* lock on it (on its own descriptor, so every
+    /// handle counts, in this process or another), which
+    /// [`File::sole_opener`] probes for. Unix only: elsewhere whole-file
+    /// locks are mandatory, and a shared lock would block other handles'
+    /// writes.
+    presence: AtomicBool,
 }
 
 impl StdFile {
@@ -530,6 +539,11 @@ impl StdFile {
         opts.read(true).write(true).create(create);
         match opts.open(&self.path) {
             Ok(f) => {
+                if !self.announce(&f)? {
+                    // The path's file is being deleted by its last other
+                    // opener: it reads as gone.
+                    return if create { Err(Error::Busy) } else { Ok(false) };
+                }
                 let mut guard = self
                     .inner
                     .lock()
@@ -543,6 +557,41 @@ impl StdFile {
             }
             Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(io_err(e)),
+        }
+    }
+
+    /// Take the [presence](StdFile::presence) lock on `f`, just opened at
+    /// this handle's path, when the handle holds one. `false`: the file is
+    /// being deleted — another handle holds it exclusively (its last opener
+    /// closing), or it was unlinked before the lock was had — so `f` must not
+    /// be used.
+    fn announce(&self, f: &fs::File) -> Result<bool> {
+        if !self.presence.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match f.try_lock_shared() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+                // No advisory locks here: nothing to announce, and
+                // `sole_opener` cannot succeed either.
+                Err(std::fs::TryLockError::Error(_)) => return Ok(true),
+            }
+            // A closer unlinks the file while it holds it exclusively, so a
+            // file still at the path now is one it did not delete.
+            let open = f.metadata().map_err(io_err)?;
+            match fs::metadata(&self.path) {
+                Ok(m) => Ok(m.dev() == open.dev() && m.ino() == open.ino()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(io_err(e)),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = f;
+            Ok(true)
         }
     }
 
@@ -691,6 +740,12 @@ impl File for StdFile {
         }
         self.deleted.store(true, Ordering::Release);
         self.dir_sync.store(false, Ordering::Release);
+        if self.presence.load(Ordering::Acquire)
+            && let Ok(mut g) = self.inner.lock()
+        {
+            // Let go of the unlinked file (and the lock on it) at once.
+            *g = None;
+        }
         Ok(true)
     }
 
@@ -715,6 +770,56 @@ impl File for StdFile {
             }
         }
         Ok(())
+    }
+
+    fn hold_presence(&self) -> Result<()> {
+        if !cfg!(unix) || self.presence.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if self.deleted.load(Ordering::Acquire) {
+            return Ok(()); // announced when it is (re)opened
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::Io("poisoned file lock".into()))?;
+        if let Some(f) = guard.as_ref()
+            && !self.announce(f)?
+        {
+            // Being deleted under us: follow the path from now on.
+            *guard = None;
+            self.deleted.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn sole_opener(&self) -> Result<bool> {
+        if !self.presence.load(Ordering::Acquire) || self.deleted.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::Io("poisoned file lock".into()))?;
+        let Some(f) = guard.as_ref() else {
+            return Ok(false);
+        };
+        // Converting this descriptor's shared lock: refused while any other
+        // descriptor holds one.
+        match f.try_lock() {
+            Ok(()) => Ok(true),
+            Err(_) => {
+                // A refused conversion may have dropped the shared lock:
+                // keep announcing.
+                let _ = f.try_lock_shared();
+                Ok(false)
+            }
+        }
+    }
+
+    fn sole_handle_in_process(&self) -> bool {
+        // The registry holds one reference, every handle on the path another.
+        Arc::strong_count(&self.locks) == 2
     }
 
     fn lock(&self, level: LockLevel) -> Result<()> {

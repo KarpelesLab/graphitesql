@@ -1194,7 +1194,9 @@ impl Connection {
                 Backend::Write(w) => w.resident_dirty_pages(),
                 Backend::Read(_) => 0,
             };
-            (h.schema_cookie, h.change_counter, src.page_count(), dirty)
+            let token = src.commit_token();
+            let cc = (token ^ (token >> 32)) as u32;
+            (h.schema_cookie, cc, src.page_count(), dirty)
         };
         let (cookie, cc, pages, dirty) = sig(&self.backend);
         // TEMP and the attached databases: one more of the same, folded.

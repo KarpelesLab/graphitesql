@@ -297,6 +297,11 @@ pub struct WalIndex {
     /// whole log restarts it on disk at once (see
     /// [`WritePager`](crate::pager::WritePager)'s auto-checkpoint).
     foreign: bool,
+    /// Bumped on every change to the log's header state — a commit appended,
+    /// a reset or a restart: the stand-in for comparing `WalIndexHdr` copies
+    /// (`walIndexTryHdr`'s `memcmp`), which is how SQLite notices that the
+    /// log changed since a connection last looked.
+    change_seq: u64,
 }
 
 impl WalIndex {
@@ -316,6 +321,7 @@ impl WalIndex {
             readers: Vec::new(),
             disk_epoch: None,
             foreign: false,
+            change_seq: 0,
         }
     }
 
@@ -344,6 +350,11 @@ impl WalIndex {
     /// Record that another process wrote this log.
     pub(crate) fn note_foreign(&mut self) {
         self.foreign = true;
+    }
+
+    /// The change sequence (see the `change_seq` field).
+    pub(crate) fn change_seq(&self) -> u64 {
+        self.change_seq
     }
 
     /// The current WAL generation (bumped on every reset).
@@ -410,6 +421,7 @@ impl WalIndex {
         self.cksum = (0, 0);
         self.big_end_cksum = NATIVE_BIG_ENDIAN;
         self.generation = self.generation.wrapping_add(1);
+        self.change_seq = self.change_seq.wrapping_add(1);
     }
 
     /// The pages a checkpoint may copy into the main database file, honoring the
@@ -496,6 +508,7 @@ impl WalIndex {
         self.ckpt_seq = 0;
         self.big_end_cksum = NATIVE_BIG_ENDIAN;
         self.generation = self.generation.wrapping_add(1);
+        self.change_seq = self.change_seq.wrapping_add(1);
     }
 
     /// [`reset`](Self::reset) to the state of an on-disk `-wal` whose header
@@ -645,6 +658,7 @@ impl WalIndex {
         self.next_offset = next_offset;
         self.cksum = cksum;
         self.page_size = page_size;
+        self.change_seq = self.change_seq.wrapping_add(1);
     }
 
     /// Seed the index from frames loaded off an existing `-wal` file on first open
@@ -681,6 +695,7 @@ impl WalIndex {
         self.n_backfill = 0;
         self.ckpt_seq = ckpt_seq;
         self.big_end_cksum = big_end_cksum;
+        self.change_seq = self.change_seq.wrapping_add(1);
     }
 }
 

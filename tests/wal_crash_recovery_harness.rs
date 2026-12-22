@@ -129,12 +129,25 @@ impl Vfs for FaultVfs {
                 plan: plan.clone(),
                 state: Rc::clone(&self.state),
             })),
+            // Unarmed: still wrapped, so the handle cannot tell that it is the
+            // last one on the `-wal` (a `FaultFile` does not forward
+            // `File::sole_opener`) — closing keeps the log, which the tests
+            // below reopen and crash.
+            (Some(target), None) => Ok(Box::new(FaultFile {
+                inner: f,
+                plan: Plan {
+                    target,
+                    op: Op::Write,
+                    nth: u32::MAX,
+                    torn: false,
+                },
+                state: Rc::clone(&self.state),
+            })),
             _ => Ok(f),
         }
     }
     fn delete(&self, path: &str) -> graphitesql::Result<()> {
-        // graphite never deletes the -wal (it truncates it to reset), so there is
-        // no hot-file-to-preserve quirk here; pass deletes straight through.
+        // No hot file to preserve here; pass deletes straight through.
         self.inner.delete(path)
     }
     fn exists(&self, path: &str) -> graphitesql::Result<bool> {
@@ -306,7 +319,7 @@ fn rows(conn: &Connection, sql: &str) -> Vec<Vec<String>> {
 /// and operates in the WAL write path (a header-only WAL with no frames reopens
 /// as a plain rollback-journal database). Returns the pre-transaction rows.
 fn build_wal_db(db: &str, page_size: u32) -> Vec<Vec<String>> {
-    let vfs = StdVfs::new();
+    let vfs = FaultVfs::new(db, None);
     let mut c = Connection::create_vfs(&vfs, db, page_size).unwrap();
     c.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)")
         .unwrap();
@@ -323,8 +336,11 @@ fn build_wal_db(db: &str, page_size: u32) -> Vec<Vec<String>> {
 }
 
 /// The DML every crash test runs inside one WAL transaction. Chosen so the commit
-/// appends several frames and changes visibly.
-const TXN: &str = "UPDATE t SET b='MUTATED'; INSERT INTO t VALUES (4,'four'),(5,'five')";
+/// appends several frames and changes visibly: the rows (page 2) and a header
+/// field (page 1 — a WAL commit writes page 1 only when it changed it, as
+/// SQLite's does).
+const TXN: &str =
+    "UPDATE t SET b='MUTATED'; INSERT INTO t VALUES (4,'four'),(5,'five'); PRAGMA user_version=42";
 
 /// The post-commit rows the transaction would produce if it committed cleanly.
 fn expected_after() -> Vec<Vec<String>> {

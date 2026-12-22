@@ -84,8 +84,9 @@ pub struct PageCache {
     empty: Rc<Vec<u8>>,
     /// Buffers of evicted pages nobody else held, for the next page read
     /// (pcache1 reuses an evicted page's memory the same way), so a scan
-    /// that misses the cache does not allocate and zero a page per read.
-    pool: Vec<Vec<u8>>,
+    /// that misses the cache allocates neither the page bytes nor the `Rc`
+    /// around them. Every entry is uniquely owned.
+    pool: Vec<Rc<Vec<u8>>>,
 }
 
 /// At most this many recycled page buffers are kept.
@@ -232,26 +233,22 @@ impl PageCache {
         // Drop the page bytes now rather than when the slot is reused,
         // keeping the buffer for the next read when it was ours alone.
         let old = core::mem::replace(&mut self.slots[i].data, Rc::clone(&self.empty));
-        if self.pool.len() < POOL_MAX
-            && let Ok(buf) = Rc::try_unwrap(old)
-            && !buf.is_empty()
-        {
-            self.pool.push(buf);
-        }
+        recycle(&mut self.pool, old);
         self.free.push(i);
     }
 
-    /// A buffer of `len` bytes for reading a page into, recycled from an
-    /// evicted page when one is available (its contents are stale: the
-    /// caller overwrites all of it).
-    pub fn take_buffer(&mut self, len: usize) -> Vec<u8> {
-        match self.pool.pop() {
-            Some(mut b) => {
-                b.resize(len, 0);
-                b
-            }
-            None => alloc::vec![0u8; len],
+    /// A uniquely owned buffer of `len` bytes for reading a page into
+    /// (fill it through `Rc::get_mut`), recycled from an evicted page when
+    /// one is available: its contents are stale, the caller overwrites all
+    /// of it.
+    pub fn take_buffer(&mut self, len: usize) -> Rc<Vec<u8>> {
+        if let Some(mut rc) = self.pool.pop()
+            && let Some(b) = Rc::get_mut(&mut rc)
+        {
+            b.resize(len, 0);
+            return rc;
         }
+        Rc::new(alloc::vec![0u8; len])
     }
 
     /// Drop a single cached page if present (e.g. it just became dirty, or its
@@ -266,6 +263,12 @@ impl PageCache {
     /// whole snapshot potentially stale).
     pub fn clear(&mut self) {
         self.map.clear();
+        for e in self.slots.drain(..) {
+            if self.pool.len() >= POOL_MAX {
+                break;
+            }
+            recycle(&mut self.pool, e.data);
+        }
         self.slots.clear();
         self.free.clear();
         self.head = NIL;
@@ -292,6 +295,14 @@ impl PageCache {
                 break;
             }
         }
+    }
+}
+
+/// Keep `buf` in `pool` for a later [`PageCache::take_buffer`] when nobody
+/// else holds it.
+fn recycle(pool: &mut Vec<Rc<Vec<u8>>>, mut buf: Rc<Vec<u8>>) {
+    if pool.len() < POOL_MAX && Rc::get_mut(&mut buf).is_some_and(|b| !b.is_empty()) {
+        pool.push(buf);
     }
 }
 

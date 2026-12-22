@@ -53,7 +53,7 @@ pub struct BackupState {
     /// Pages left to copy as of the last step.
     remaining: u32,
     /// The source change counter the in-progress copy started from.
-    src_cc: Option<u32>,
+    src_cc: Option<u64>,
     /// Source pages copied so far (page `i + 1` at index `i`).
     pages: Vec<Vec<u8>>,
     /// Whether the destination write lock is held.
@@ -116,12 +116,10 @@ fn dest_parts<'c>(
     })
 }
 
-/// The change counter (header bytes 24..28) of the source as it stands now —
+/// The source's [commit token](PageSource::commit_token) as it stands now —
 /// read through the page source so WAL commits are seen.
-fn change_counter(src: &dyn PageSource) -> Option<u32> {
-    let p = src.page(1).ok()?;
-    let b = p.data().get(24..28)?;
-    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+fn change_counter(src: &dyn PageSource) -> Option<u64> {
+    Some(src.commit_token())
 }
 
 impl BackupState {

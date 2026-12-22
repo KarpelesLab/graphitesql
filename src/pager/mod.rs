@@ -114,6 +114,31 @@ pub trait PageSource {
         false
     }
 
+    /// A token that moves whenever a commit lands on this database, made by
+    /// this connection or any other: what `PRAGMA data_version` and the
+    /// other "did the database change?" checks compare. The default is the
+    /// file change counter of page 1 as it reads now — every rollback-mode
+    /// commit bumps it. A WAL-mode commit rewrites page 1 only when it
+    /// changed it, so a WAL source answers from the wal-index instead (SQLite
+    /// compares the wal-index header there).
+    fn commit_token(&self) -> u64 {
+        self.page(1)
+            .ok()
+            .and_then(|pg| {
+                pg.data()
+                    .get(24..28)
+                    .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+            })
+            .unwrap_or_else(|| self.header().change_counter)
+            .into()
+    }
+
+    /// Bring the view [`commit_token`](Self::commit_token) reads up to date
+    /// with commits made since — in another process too — when no read
+    /// transaction pins it: what `PRAGMA data_version`'s read transaction
+    /// does in SQLite. The default does nothing.
+    fn refresh_commit_view(&self) {}
+
     /// Statement-boundary hook: revalidate any internal read cache against the
     /// current on-disk state before a new statement reads pages (ROADMAP C8c-2).
     ///

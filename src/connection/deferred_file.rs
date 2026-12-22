@@ -163,6 +163,18 @@ impl File for DeferredFile {
         self.inner.refresh_path()
     }
 
+    fn hold_presence(&self) -> Result<()> {
+        self.inner.hold_presence()
+    }
+
+    fn sole_opener(&self) -> Result<bool> {
+        self.inner.sole_opener()
+    }
+
+    fn sole_handle_in_process(&self) -> bool {
+        self.inner.sole_handle_in_process()
+    }
+
     fn lock(&self, level: LockLevel) -> Result<()> {
         self.inner.lock(level)
     }

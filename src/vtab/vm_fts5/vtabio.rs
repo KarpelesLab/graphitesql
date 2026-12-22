@@ -492,7 +492,7 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
     }
 
     fn data_version(&mut self) -> Result<i64> {
-        Ok(i64::from(self.src()?.header().change_counter))
+        Ok(self.src()?.commit_token() as i64)
     }
 
     fn config_write(&mut self, key: &str, v: &Value) -> Result<()> {

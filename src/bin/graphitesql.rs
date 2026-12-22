@@ -1303,6 +1303,10 @@ fn main() {
         rc = (e > 0) as i32;
     }
     shell.close_all();
+    // `close_db` before `exit`: closing the last connection of a WAL
+    // database checkpoints and deletes its `-wal`.
+    drop(conn);
+    drop(shell);
     cli_exit(rc);
 }
 

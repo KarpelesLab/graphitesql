@@ -371,7 +371,32 @@ struct WalRuntime {
     db_size: Cell<u32>,
     /// This connection's WAL salts (used when it is the one appending frames).
     salt: [u8; 8],
+    /// The wal-index [change sequence](super::wal::WalIndex) as of this
+    /// connection's last look, `None` before the first: a different value
+    /// means another connection changed the log since.
+    seen_seq: Cell<Option<u64>>,
+    /// SQLite's `Pager.dbFileVers` in WAL mode: the change counter of page 1
+    /// as last read, which a commit that writes page 1 stamps plus one
+    /// (`pager_write_changecounter`). Own commits leave it alone, so a run of
+    /// commits stamps the same value; `None` when page 1 must be re-read —
+    /// another connection changed the log, or a rollback discarded a staged
+    /// page 1 — and the committed header's counter is current.
+    file_vers: Cell<Option<u32>>,
 }
+
+/// The `-wal` handle `wal_file`, marked as [holding the log
+/// open](File::hold_presence) — what lets the last connection to close tell
+/// that it is the last (see [`WritePager::close_wal_if_last`]).
+fn with_presence(wal_file: Option<Box<dyn File>>) -> Option<Box<dyn File>> {
+    if let Some(w) = &wal_file {
+        let _ = w.hold_presence();
+    }
+    wal_file
+}
+
+/// `SQLITE_VERSION_NUMBER`, which a commit stamps into header bytes 96..100
+/// next to the change counter (`pager_write_changecounter`).
+const SQLITE_VERSION_NUMBER: u32 = 3_055_000;
 
 const WAL_MAGIC: u32 = 0x377f_0682; // base magic; the LSB carries the checksum endianness
 const WAL_HDR_LEN: usize = 32;
@@ -467,7 +492,7 @@ impl WritePager {
             disk_pages: Cell::new(pages),
             page_count: Cell::new(page_count),
             overlay: Overlay::new(),
-            wal_file,
+            wal_file: with_presence(wal_file),
             wal,
             held: Cell::new(crate::vfs::LockLevel::Unlocked),
             read_txn: Cell::new(false),
@@ -556,7 +581,7 @@ impl WritePager {
             incremental_vacuum,
             application_id: 0,
             version_valid_for: 1,
-            sqlite_version_number: 3_055_000,
+            sqlite_version_number: SQLITE_VERSION_NUMBER,
         };
         let mut wp = WritePager {
             file,
@@ -567,7 +592,7 @@ impl WritePager {
             disk_pages: Cell::new(0),
             page_count: Cell::new(1),
             overlay: Overlay::new(),
-            wal_file,
+            wal_file: with_presence(wal_file),
             wal: OnceCell::new(),
             held: Cell::new(crate::vfs::LockLevel::Unlocked),
             read_txn: Cell::new(false),
@@ -762,14 +787,14 @@ impl WritePager {
         }
         // `read_exact_at` fills the whole buffer (or fails), so a recycled
         // one needs no zeroing.
-        let mut buf = if cacheable {
+        let mut data = if cacheable {
             self.read_cache.borrow_mut().take_buffer(self.page_size)
         } else {
-            vec![0u8; self.page_size]
+            Rc::new(vec![0u8; self.page_size])
         };
+        let buf = Rc::get_mut(&mut data).expect("a fresh buffer is unique");
         self.file
-            .read_exact_at(&mut buf, (number as u64 - 1) * self.page_size as u64)?;
-        let data = Rc::new(buf);
+            .read_exact_at(buf, (number as u64 - 1) * self.page_size as u64)?;
         if cacheable {
             self.read_cache
                 .borrow_mut()
@@ -1449,7 +1474,9 @@ impl WritePager {
             self.page_count.set(db);
             let p1 = self.read_page(1)?;
             let hdr = DatabaseHeader::parse(&p1)?;
-            if hdr.change_counter != self.header.change_counter {
+            // A commit leaves page 1 alone unless it changed it, so compare the
+            // whole header, not the change counter.
+            if hdr != self.header {
                 self.adopt_committed_header(hdr);
             }
         } else {
@@ -2376,6 +2403,13 @@ impl WritePager {
 
     /// Discard all staged changes (ROLLBACK).
     pub fn rollback(&mut self) {
+        // A discarded page 1 is read back from the log or the file, which
+        // refreshes SQLite's `dbFileVers` (`pagerUndoCallback`).
+        if let Some(w) = self.wal.get()
+            && (self.overlay.contains_key(&1) || self.header != self.committed_header)
+        {
+            w.file_vers.set(None);
+        }
         self.overlay.reset();
         // `header` was mutated in place during the transaction (freelist
         // trunk/count, `largest_root_page`, `user_version`, …); restore it to the
@@ -2494,9 +2528,8 @@ impl WritePager {
         self.header.change_counter = self.header.change_counter.wrapping_add(1);
         self.header.size_in_pages = self.page_count.get();
         self.header.version_valid_for = self.header.change_counter;
-        let mut page1 = self.read_page(1)?;
-        self.header.write_to(&mut page1)?;
-        self.overlay.insert(1, page1);
+        self.header.sqlite_version_number = SQLITE_VERSION_NUMBER;
+        self.restamp_page1()?;
 
         // 1. Journal the originals of pages that already exist on disk
         //    (MEMORY/OFF keep no journal file: ROLLBACK uses the overlay).
@@ -2722,6 +2755,8 @@ impl WritePager {
             registered_mark: Cell::new(None),
             db_size: Cell::new(pages),
             salt,
+            seen_seq: Cell::new(None),
+            file_vers: Cell::new(None),
         });
         self.mode_epoch.set(self.file.foreign_epoch());
         Ok(true)
@@ -2798,23 +2833,144 @@ impl WritePager {
         Ok(())
     }
 
+    /// `sqlite3WalClose` when this connection closes: if it is the last one
+    /// on the database, in this process or another, checkpoint the whole log
+    /// into the main file and delete the `-wal`, as SQLite does. The test is
+    /// SQLite's — the EXCLUSIVE lock on the database (no other connection in
+    /// a transaction) — plus, since graphitesql's connections hold no lock
+    /// between transactions, no other handle on the database in this process
+    /// and no other handle anywhere with the `-wal` open (each holds it
+    /// [announced](File::hold_presence)). Best effort: anything short of
+    /// that — a busy lock, a reader, an error — leaves the log in place, as a
+    /// failed checkpoint does in SQLite.
+    pub fn close_wal_if_last(&mut self) {
+        use crate::vfs::LockLevel;
+        if self.wal.get().is_none() || self.wal_file.is_none() || self.wal_left.get() {
+            return;
+        }
+        // `sqlite3PagerClose` → `pagerUnlockAndRollback` first.
+        self.rollback();
+        if !self.file.sole_handle_in_process() {
+            return;
+        }
+        // No busy handler at close (`sqlite3WalClose` tries the lock once).
+        self.busy_timeout.set(0);
+        let _ = (|| -> Result<()> {
+            self.write_intent_from_unlocked()?;
+            self.drop_left_wal();
+            let Some(index) = self.wal.get().map(|w| w.index.clone()) else {
+                return Ok(());
+            };
+            self.file.lock(LockLevel::Pending)?;
+            self.held.set(LockLevel::Pending);
+            self.file.lock(LockLevel::Exclusive)?;
+            self.held.set(LockLevel::Exclusive);
+            if !self
+                .wal_file
+                .as_deref()
+                .is_some_and(|w| matches!(w.sole_opener(), Ok(true)))
+            {
+                return Ok(());
+            }
+            let page_size = self.page_size as u64;
+            let (busy, log, ckpt) =
+                self.checkpoint_locked(&index, page_size, CheckpointMode::Passive)?;
+            if busy || ckpt < log {
+                return Ok(());
+            }
+            // Every frame is in the (synced) main file: a fresh log starts
+            // over, as after `walIndexClose` deleted the `-shm`.
+            index.with(|ix| {
+                let salt = ix.salt();
+                ix.reset(salt);
+                ix.set_disk_epoch(None);
+            });
+            if let Some(w) = self.wal_file.as_mut() {
+                w.delete_self()?;
+            }
+            Ok(())
+        })();
+        self.release_locks();
+    }
+
+    /// Stage page 1 with the in-memory header written over its first bytes.
+    fn restamp_page1(&mut self) -> Result<()> {
+        if !self.overlay.contains_key(&1) {
+            let p = self.read_page(1)?;
+            self.overlay.insert(1, p);
+        }
+        let page1 = self.overlay.get_mut(1).expect("page 1 staged just above");
+        self.header.write_to(page1)
+    }
+
+    /// Notice a change another connection made to the log since this one
+    /// last looked: SQLite then resets its page cache, so page 1 — and with
+    /// it [`file_vers`](WalRuntime::file_vers) — is read afresh.
+    fn note_wal_changes(&self) {
+        if let Some(w) = self.wal.get() {
+            let seq = w.index.with(|ix| ix.change_seq());
+            match w.seen_seq.get() {
+                Some(s) if s == seq => {}
+                seen => {
+                    if seen.is_some() {
+                        w.file_vers.set(None);
+                    }
+                    w.seen_seq.set(Some(seq));
+                }
+            }
+        }
+    }
+
+    /// Record the log's current state as seen, after this connection changed
+    /// it (a commit or a checkpoint, both preceded by
+    /// [`note_wal_changes`](Self::note_wal_changes) under the same lock).
+    fn mark_wal_seen(&self) {
+        if let Some(w) = self.wal.get() {
+            w.seen_seq.set(Some(w.index.with(|ix| ix.change_seq())));
+        }
+    }
+
     /// Commit the overlay as WAL frames appended to the `-wal` file.
     fn commit_wal(&mut self) -> Result<()> {
+        self.note_wal_changes();
         if self.auto_vacuum_on() {
             self.maybe_autovacuum_truncate();
             self.rebuild_ptrmap()?;
         }
-        self.header.change_counter = self.header.change_counter.wrapping_add(1);
-        self.header.size_in_pages = self.page_count.get();
-        self.header.version_valid_for = self.header.change_counter;
-        let mut page1 = self.read_page(1)?;
-        self.header.write_to(&mut page1)?;
-        self.overlay.insert(1, page1);
+        let new_count = self.page_count.get();
+        // Page 1 goes into the log only when this transaction changed it —
+        // staged it, edited the header, or resized the database (SQLite's
+        // `allocateBtreePage`/`sqlite3BtreeUpdateMeta` dirty page 1 for those)
+        // — or when nothing else would carry the commit mark. Its change
+        // counter is then the last-read one plus one (`pagerWalFrames` →
+        // `pager_write_changecounter`), not a per-commit increment.
+        let page1_dirty = self.overlay.contains_key(&1)
+            || self.header != self.committed_header
+            || new_count != self.committed_header.size_in_pages
+            || !self.overlay.keys().any(|&n| n <= new_count);
+        if page1_dirty {
+            let w = self.wal.get().expect("wal mode");
+            let base = w
+                .file_vers
+                .get()
+                .unwrap_or(self.committed_header.change_counter);
+            w.file_vers.set(Some(base));
+            self.header.change_counter = base.wrapping_add(1);
+            self.header.size_in_pages = new_count;
+            self.header.version_valid_for = self.header.change_counter;
+            self.header.sqlite_version_number = SQLITE_VERSION_NUMBER;
+            self.restamp_page1()?;
+        }
 
         let page_size = self.page_size;
-        let pages: Vec<(u32, Rc<Vec<u8>>)> =
-            self.overlay.iter().map(|(k, v)| (*k, v.clone())).collect();
-        let new_count = self.page_count.get();
+        // Pages past the new end of the database are never read again: they
+        // stay out of the log (`pagerWalFrames`' `nTruncate` filter).
+        let pages: Vec<(u32, Rc<Vec<u8>>)> = self
+            .overlay
+            .iter()
+            .filter(|(k, _)| **k <= new_count)
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
         let wal = self.wal.get_mut().expect("wal mode");
         let index = wal.index.clone();
         let file = self.wal_file.as_mut().expect("wal file");
@@ -2906,6 +3062,7 @@ impl WritePager {
         self.overlay.reset();
         self.savepoints.clear();
         self.auto_checkpoint();
+        self.mark_wal_seen();
         // WAL writers serialize via the write-intent lock taken in write_page;
         // readers stay concurrent. Release it now that the frames are durable.
         self.release_locks();
@@ -3101,6 +3258,7 @@ impl WritePager {
         page_size: u64,
         mode: CheckpointMode,
     ) -> Result<(bool, u32, u32)> {
+        self.note_wal_changes();
         let (mx, n_backfill, min_mark, full_db_size) = index.with(|ix| {
             (
                 ix.mx_frame(),
@@ -3182,6 +3340,7 @@ impl WritePager {
             self.wal.get_mut().expect("wal mode").salt = salt;
         }
 
+        self.mark_wal_seen();
         let (log, ckpt) = index.with(|ix| (ix.mx_frame(), ix.n_backfill()));
         Ok((busy, log, ckpt))
     }
@@ -3228,6 +3387,8 @@ impl WritePager {
                 registered_mark: Cell::new(None),
                 db_size: Cell::new(count),
                 salt,
+                seen_seq: Cell::new(None),
+                file_vers: Cell::new(None),
             });
         }
         // The rebuilt image is now the committed state a later ROLLBACK restores.
@@ -3394,6 +3555,8 @@ impl WritePager {
             registered_mark: Cell::new(None),
             db_size: Cell::new(db_size),
             salt,
+            seen_seq: Cell::new(None),
+            file_vers: Cell::new(None),
         }))
     }
 
@@ -3428,6 +3591,8 @@ impl WritePager {
             registered_mark: Cell::new(None),
             db_size: Cell::new(main_pages),
             salt,
+            seen_seq: Cell::new(None),
+            file_vers: Cell::new(None),
         })
     }
 
@@ -3532,6 +3697,8 @@ impl WritePager {
             registered_mark: Cell::new(None),
             db_size: Cell::new(db_size),
             salt,
+            seen_seq: Cell::new(None),
+            file_vers: Cell::new(None),
         }))
     }
 
@@ -3868,6 +4035,12 @@ impl WritePager {
     }
 }
 
+impl Drop for WritePager {
+    fn drop(&mut self) {
+        self.close_wal_if_last();
+    }
+}
+
 impl PageSource for WritePager {
     fn vtab_store(&self) -> Option<&VtabStore> {
         Some(&self.vtab_store)
@@ -3877,6 +4050,46 @@ impl PageSource for WritePager {
     }
     fn header(&self) -> &DatabaseHeader {
         &self.header
+    }
+    fn refresh_commit_view(&self) {
+        use crate::vfs::LockLevel;
+        let Some(w) = self.wal.get() else {
+            return;
+        };
+        if self.held.get() != LockLevel::Unlocked || w.registered_mark.get().is_some() {
+            return;
+        }
+        // Taking SHARED from none follows another process's commits into
+        // the wal-index; the statement-start refresh then adopts them.
+        if self.lock_shared_checked().is_ok() {
+            self.revalidate_read_cache();
+            let _ = self.file.unlock(LockLevel::Unlocked);
+            self.held.set(LockLevel::Unlocked);
+        }
+    }
+    fn commit_token(&self) -> u64 {
+        match self.wal.get() {
+            // The snapshot this connection reads, in the terms of the
+            // wal-index header: a commit moves `mx_frame`, a restart the
+            // generation and the salts.
+            Some(w) => {
+                let snap = w.snapshot.get();
+                let salt = w.index.with(|ix| ix.salt());
+                let mut h = snap.generation.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                h ^= u64::from(snap.mx_frame);
+                h = h.wrapping_mul(0x0100_0000_01b3) ^ u64::from_be_bytes(salt);
+                // Keep it apart from a rollback-mode change counter.
+                h | 1 << 63
+            }
+            None => {
+                let p1 = self.page(1).ok();
+                p1.as_ref()
+                    .and_then(|pg| pg.data().get(24..28))
+                    .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                    .unwrap_or(self.header.change_counter)
+                    .into()
+            }
+        }
     }
     fn staged_header(&self) -> Option<&DatabaseHeader> {
         // Page 1 keeps the old header until `commit` re-stamps it.

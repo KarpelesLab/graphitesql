@@ -78,18 +78,18 @@ fn sqlite_reads_uncheckpointed_wal() {
     }
     let path = temp_path("uncp.db");
     cleanup(&path);
-    {
-        let mut c = Connection::create(&path).unwrap();
-        c.execute("PRAGMA journal_mode = WAL").unwrap();
-        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")
+    // Kept open: closing the last connection would checkpoint the log into
+    // the database and delete it, as SQLite does.
+    let mut c = Connection::create(&path).unwrap();
+    c.execute("PRAGMA journal_mode = WAL").unwrap();
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")
+        .unwrap();
+    for i in 1..=50 {
+        c.execute(&format!("INSERT INTO t(v) VALUES ({})", i * 2))
             .unwrap();
-        for i in 1..=50 {
-            c.execute(&format!("INSERT INTO t(v) VALUES ({})", i * 2))
-                .unwrap();
-        }
-        c.execute("DELETE FROM t WHERE id % 4 = 0").unwrap();
-        // No checkpoint: the data lives only in the -wal file.
     }
+    c.execute("DELETE FROM t WHERE id % 4 = 0").unwrap();
+    // No checkpoint: the data lives only in the -wal file.
     // A -wal file must exist with content.
     assert!(
         std::fs::metadata(format!("{path}-wal"))
@@ -116,6 +116,7 @@ fn sqlite_reads_uncheckpointed_wal() {
         )
     };
     assert_eq!(got, want);
+    drop(c);
     cleanup(&path);
 }
 
