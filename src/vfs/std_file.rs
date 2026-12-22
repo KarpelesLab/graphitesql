@@ -12,7 +12,7 @@ use super::{File, LockLevel, LockState, OpenFlags, Vfs};
 use crate::error::{Error, Result};
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::fs;
 
@@ -41,7 +41,7 @@ impl AtomicLockLevel {
         self.0.store(level as u8, Ordering::Relaxed);
     }
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "fullrust")))]
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -80,8 +80,11 @@ struct CpLock {
     /// coordinator is purely process-local.
     os_disabled: bool,
     /// Bumped whenever the process goes from holding no lock to holding one
-    /// (see [`File::foreign_epoch`]).
-    epoch: u64,
+    /// (see [`File::foreign_epoch`]). Atomic and shared with every handle on
+    /// the path, so `foreign_epoch` — asked right after each lock is taken —
+    /// reads it without taking the coordinator's mutex again; it is only
+    /// written under that mutex.
+    epoch: Arc<AtomicU64>,
     /// The process's place in the OS queue for `SHARED` / `EXCLUSIVE` (see
     /// [`LockWaiter`]).
     waiter_sh: Option<Arc<LockWaiter>>,
@@ -113,7 +116,7 @@ impl CpLock {
             os: None,
             os_level: LockLevel::Unlocked,
             os_disabled: false,
-            epoch: next_epoch(),
+            epoch: Arc::new(AtomicU64::new(next_epoch())),
             waiter_sh: None,
             waiter_ex: None,
             #[cfg(any(unix, windows, target_os = "fullrust"))]
@@ -354,7 +357,7 @@ impl CpLock {
                 if r.is_err() && !matches!(f.try_lock_shared(), Ok(())) {
                     let _ = f.lock_shared();
                     // A foreign writer may have committed in the gap.
-                    self.epoch = next_epoch();
+                    self.epoch.store(next_epoch(), Ordering::Release);
                 }
                 r
             }
@@ -593,6 +596,13 @@ fn locks_for(path: &str) -> Arc<Mutex<CpLock>> {
         .clone()
 }
 
+/// The [`File::foreign_epoch`] counter of `path`'s coordinator.
+fn epoch_for(path: &str) -> Arc<AtomicU64> {
+    let locks = locks_for(path);
+    let s = locks.lock().expect("lock state poisoned");
+    Arc::clone(&s.epoch)
+}
+
 /// Process-global registry of per-path wal-indexes (ROADMAP C9c). Real files are
 /// process-global, so every `StdFile` handle to the same `-wal` path shares one
 /// wal-index, letting multiple in-process `Connection`s read WAL frames
@@ -643,6 +653,7 @@ impl Vfs for StdVfs {
         Ok(Box::new(StdFile {
             inner: Mutex::new(Some(file)),
             locks: locks_for(path),
+            epoch: epoch_for(path),
             wal_index: wal_index_for(path),
             level: AtomicLockLevel::new(LockLevel::Unlocked),
             path: String::from(path),
@@ -664,6 +675,7 @@ impl Vfs for StdVfs {
         Ok(Box::new(StdFile {
             inner: Mutex::new(None),
             locks: locks_for(path),
+            epoch: epoch_for(path),
             wal_index: wal_index_for(path),
             level: AtomicLockLevel::new(LockLevel::Unlocked),
             path: String::from(path),
@@ -694,6 +706,8 @@ pub struct StdFile {
     inner: Mutex<Option<fs::File>>,
     /// The process-shared cross-process lock coordinator for this file's path.
     locks: Arc<Mutex<CpLock>>,
+    /// The coordinator's [`epoch`](CpLock::epoch), shared.
+    epoch: Arc<AtomicU64>,
     /// The process-shared wal-index for this file's path (ROADMAP C9c).
     wal_index: crate::pager::SharedWalIndex,
     /// The lock level this handle currently holds. Atomic so `lock`/`unlock` can
@@ -778,7 +792,7 @@ impl StdFile {
         if !self.presence.load(Ordering::Acquire) {
             return Ok(true);
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "fullrust"))]
         {
             use std::os::unix::fs::MetadataExt;
             match f.try_lock_shared() {
@@ -797,7 +811,7 @@ impl StdFile {
                 Err(e) => Err(io_err(e)),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, target_os = "fullrust")))]
         {
             let _ = f;
             Ok(true)
@@ -807,7 +821,9 @@ impl StdFile {
     /// [`File::lock`] (`wait` false) / [`File::lock_wait`] (`wait` true).
     #[cfg(any(unix, windows, target_os = "fullrust"))]
     fn lock_impl(&self, level: LockLevel, wait: bool) -> Result<()> {
-        let deadline = std::time::Instant::now() + QUEUE_SLICE;
+        // Read the clock only once a lock is refused: the uncontended lock is
+        // taken at every statement.
+        let mut deadline = None;
         loop {
             match self.lock_once(level, wait) {
                 Ok(()) => return Ok(()),
@@ -815,7 +831,9 @@ impl StdFile {
                     // Another process holds the byte in the way: wait (a
                     // slice at most — the busy handler calls again) for it to
                     // let go, then try again.
-                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    let now = std::time::Instant::now();
+                    let end = *deadline.get_or_insert(now + QUEUE_SLICE);
+                    let left = end.saturating_duration_since(now);
                     if left.is_zero() || !wake.wait(left) {
                         return Err(Error::Busy);
                     }
@@ -862,7 +880,7 @@ impl StdFile {
             // Nothing in this process held a lock: another process may have
             // written since. (Bumped even if the OS acquire below fails — a
             // spurious bump only costs the pager one re-check.)
-            s.epoch = next_epoch();
+            s.epoch.store(next_epoch(), Ordering::Release);
         }
         if let Err(e) = s.reconcile_wait(wait) {
             #[cfg(any(unix, windows, target_os = "fullrust"))]
@@ -922,12 +940,12 @@ impl File for StdFile {
         }
         // One positioned `pread` on unix (what SQLite's `seekAndRead` issues)
         // instead of a `lseek` + `read` pair.
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "fullrust"))]
         {
             use std::os::unix::fs::FileExt;
             self.with(|f| f.read_exact_at(buf, offset))
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, target_os = "fullrust")))]
         self.with(|f| {
             f.seek(SeekFrom::Start(offset))?;
             f.read_exact(buf)
@@ -936,12 +954,12 @@ impl File for StdFile {
 
     fn write_all_at(&mut self, buf: &[u8], offset: u64) -> Result<()> {
         self.revive(true)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "fullrust"))]
         {
             use std::os::unix::fs::FileExt;
             self.with(|f| f.write_all_at(buf, offset))
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, target_os = "fullrust")))]
         self.with(|f| {
             f.seek(SeekFrom::Start(offset))?;
             f.write_all(buf)
@@ -997,7 +1015,7 @@ impl File for StdFile {
         if self.deleted.load(Ordering::Acquire) {
             return Ok(()); // already re-resolved by the next access
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "fullrust"))]
         {
             use std::os::unix::fs::MetadataExt;
             // Under the descriptor's lock, so a concurrent `revive` cannot
@@ -1039,7 +1057,7 @@ impl File for StdFile {
     }
 
     fn hold_presence(&self) -> Result<()> {
-        if !cfg!(unix) || self.presence.swap(true, Ordering::AcqRel) {
+        if !cfg!(any(unix, target_os = "fullrust")) || self.presence.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
         if self.deleted.load(Ordering::Acquire) {
@@ -1190,8 +1208,7 @@ impl File for StdFile {
     }
 
     fn foreign_epoch(&self) -> Option<u64> {
-        let s = self.locks.lock().ok()?;
-        Some(s.epoch)
+        Some(self.epoch.load(Ordering::Acquire))
     }
 }
 

@@ -256,6 +256,14 @@ pub struct WritePager {
     /// this field (it clears the cache on lock transitions instead). A `Cell`
     /// because the read path runs through `&self`.
     read_cache_token: Cell<Option<u32>>,
+    /// The change counter (header bytes 24–27) that
+    /// [`sync_wal_mode`](Self::sync_wal_mode) read along with the journal-mode
+    /// bytes right after `SHARED` was taken from none, for the statement's
+    /// [`revalidate_read_cache`](Self::revalidate_read_cache) to use instead of
+    /// reading the header again (`pagerSharedLock` reads the file version
+    /// once). Taken by its first use; cleared at the next lock from none and
+    /// whenever a write intent is acquired.
+    header_peek: Cell<Option<u32>>,
     /// Shared-cache mode: the page cache's uncommitted pages of the connection
     /// holding the write transaction (see [`SharedPageView`]). `None` otherwise.
     shared_view: Option<Rc<dyn SharedPageView>>,
@@ -557,6 +565,7 @@ impl WritePager {
             secure_delete: false,
             read_cache: RefCell::new(PageCache::new(pcache::DEFAULT_CACHE_SIZE, page_size)),
             read_cache_token: Cell::new(None),
+            header_peek: Cell::new(None),
             shared_view: None,
             mx_pgno: Cell::new(MAX_PAGE_COUNT_DEFAULT),
             has_content: None,
@@ -663,6 +672,7 @@ impl WritePager {
                 page_size as usize,
             )),
             read_cache_token: Cell::new(None),
+            header_peek: Cell::new(None),
             shared_view: None,
             mx_pgno: Cell::new(MAX_PAGE_COUNT_DEFAULT),
             has_content: None,
@@ -1058,8 +1068,16 @@ impl WritePager {
     /// Read the database change counter (page 1, bytes 24–27, big-endian) straight
     /// from disk, bypassing the cache. Returns `None` if page 1 cannot be read.
     fn disk_change_counter(&self) -> Option<u32> {
+        // The counter read under the lock this statement took, when it is
+        // still held and nothing was written since (see `header_peek`).
+        let peek = self.header_peek.take();
         if self.disk_pages.get() == 0 {
             return None;
+        }
+        if self.held.get() >= crate::vfs::LockLevel::Shared
+            && let Some(c) = peek
+        {
+            return Some(c);
         }
         let mut hdr = [0u8; 28];
         self.file.read_exact_at(&mut hdr, 0).ok()?;
@@ -1556,7 +1574,12 @@ impl WritePager {
         // parsed at open may predate that foreign commit. Writing with a
         // stale freelist head clobbers what is now a live b-tree page, so
         // re-derive the committed state before the first staged change.
-        if let Err(e) = self.refresh_foreign_state() {
+        // (It may use the change counter read when SHARED was taken: that
+        // lock has been held since, so no other connection committed.)
+        let refreshed = self.refresh_foreign_state();
+        // The header this transaction writes is not the one peeked at.
+        self.header_peek.set(None);
+        if let Err(e) = refreshed {
             if entry == LockLevel::Unlocked {
                 self.release_locks();
             }
@@ -3901,20 +3924,25 @@ impl WritePager {
         let Some(wf) = self.wal_file.as_deref() else {
             return Ok(());
         };
+        self.header_peek.set(None);
         let epoch = self.file.foreign_epoch();
         if epoch.is_some() && self.mode_epoch.get() == epoch {
             return Ok(());
         }
-        let mut b = [0u8; 2];
-        // (The size is only looked at when the read fails: one call less on
-        // a path every transaction takes.)
-        if let Err(e) = self.file.read_exact_at(&mut b, 18) {
+        // Bytes 18–19 say the journal mode; the same read takes the change
+        // counter (24–27), which the statement's cache revalidation would
+        // otherwise read again (one read per transaction, as `pagerSharedLock`
+        // does). The size is only looked at when the read fails: one call
+        // less on a path every transaction takes.
+        let mut b = [0u8; 28];
+        if let Err(e) = self.file.read_exact_at(&mut b, 0) {
             if self.file.size()? < HEADER_LEN as u64 {
                 return Ok(()); // a database still being created
             }
             return Err(e);
         }
-        let disk_wal = b[1] == 2;
+        self.header_peek.set(Some(be32(&b, 24)));
+        let disk_wal = b[19] == 2;
         match self.wal.get() {
             None if disk_wal => {
                 wf.refresh_path()?;

@@ -2989,7 +2989,7 @@ fn spill_threshold(c: &PragmaConn) -> i64 {
 /// `sqlite3OsAccess(db->pVfs, z, SQLITE_ACCESS_READWRITE)` of the unix
 /// VFS (`access(z, W_OK|R_OK)`): whether `z` exists and the process may
 /// read and write it. Without `std` there is no file system to ask.
-#[cfg(all(feature = "std", unix))]
+#[cfg(all(feature = "std", any(unix, target_os = "fullrust")))]
 fn sqlite3_os_access_readwrite(z: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(m) = std::fs::metadata(z) else {
@@ -3007,7 +3007,7 @@ fn sqlite3_os_access_readwrite(z: &str) -> bool {
 }
 
 /// `sqlite3OsAccess(db->pVfs, z, SQLITE_ACCESS_READWRITE)`.
-#[cfg(all(feature = "std", not(unix)))]
+#[cfg(all(feature = "std", not(any(unix, target_os = "fullrust"))))]
 fn sqlite3_os_access_readwrite(z: &str) -> bool {
     std::fs::metadata(z).is_ok_and(|m| !m.permissions().readonly())
 }

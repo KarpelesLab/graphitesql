@@ -27,7 +27,7 @@ const FSDIR_COLUMN_DIR: i32 = 6;
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFLNK: u32 = 0o120000;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, target_os = "fullrust")))]
 const S_IFREG: u32 = 0o100000;
 
 /// The `xConnect` of `fsdir`.
@@ -46,12 +46,12 @@ struct FsdirVtab;
 /// `lstat()`: `(st_mode, st_mtime)`.
 fn link_stat(path: &str) -> Option<(u32, i64)> {
     let md = std::fs::symlink_metadata(path).ok()?;
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "fullrust"))]
     {
         use std::os::unix::fs::MetadataExt;
         Some((md.mode(), md.mtime()))
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, target_os = "fullrust")))]
     {
         let ft = md.file_type();
         let kind = if ft.is_dir() {
