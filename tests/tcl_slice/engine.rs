@@ -677,6 +677,7 @@ impl Oracle {
         let mut cmd = Command::new(&self.bin);
         cmd.arg("-batch")
             .arg(file)
+            .env("TZ", crate::TCL_SLICE_TZ)
             .current_dir(&self.dir)
             .stdin(Stdio::piped())
             .stdout(writer)

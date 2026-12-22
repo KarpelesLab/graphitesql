@@ -244,7 +244,7 @@ test/conflict3.test 73 0 73 0 73 0 0 100.0%
 test/conflict4.test 25 0 25 0 25 0 0 100.0%
 test/count.test 35 12 28 7 21 0 0 100.0%
 test/countofview.test 13 0 12 0 12 0 1 100.0%
-test/date.test 25 0 1499 45 1453 1 0 99.9%
+test/date.test 25 0 1499 45 1454 0 0 100.0%
 test/date2.test 29 0 29 0 29 0 0 100.0%
 test/date3.test 3 0 26 0 26 0 0 100.0%
 test/date4.test 1 1 0 0 0 0 0 0.0%
@@ -442,7 +442,7 @@ test/joinE.test 36 0 36 0 36 0 0 100.0%
 test/joinF.test 54 0 54 0 54 0 0 100.0%
 test/joinH.test 81 0 81 15 66 0 0 100.0%
 test/joinI.test 40 0 42 1 41 0 0 100.0%
-test/json101.test 253 0 280 17 262 1 0 99.6%
+test/json101.test 253 0 280 17 263 0 0 100.0%
 test/json102.test 210 0 324 4 320 0 0 100.0%
 test/json103.test 14 0 14 0 14 0 0 100.0%
 test/json104.test 33 0 33 0 33 0 0 100.0%
@@ -453,7 +453,7 @@ test/json108.test 17 0 17 5 12 0 0 100.0%
 test/json109.test 17 0 17 0 17 0 0 100.0%
 test/json501.test 72 2 130 0 130 0 0 100.0%
 test/json502.test 12 0 12 2 10 0 0 100.0%
-test/jsonb01.test 6 0 40 0 39 1 0 97.5%
+test/jsonb01.test 6 0 40 0 40 0 0 100.0%
 test/like.test 156 99 57 9 48 0 0 100.0%
 test/like2.test 284 0 284 0 284 0 0 100.0%
 test/like3.test 54 2 167 0 167 0 0 100.0%
@@ -682,4 +682,4 @@ test/without_rowid4.test 42 4 62 6 56 0 0 100.0%
 test/without_rowid5.test 32 1 31 0 31 0 0 100.0%
 test/without_rowid6.test 21 0 21 0 21 0 0 100.0%
 test/without_rowid7.test 21 7 14 5 9 0 0 100.0%
-TOTAL files=683 assertions=29321 unsupported=5953 extracted=50388 oracle_excluded=11003 pass=39382 fail=3
+TOTAL files=683 assertions=29321 unsupported=5953 extracted=50388 oracle_excluded=11003 pass=39385 fail=0

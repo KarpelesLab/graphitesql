@@ -220,6 +220,28 @@ fn describe(file: &str, c: &Case, o: &Outcome) -> String {
 
 #[test]
 fn tcl_slice_corpus() {
+    // The corpus was recorded with the oracle in `TCL_SLICE_TZ`; replay in the
+    // same zone by re-running this test in a child process that has it set
+    // (setting TZ in-process would need `unsafe` `set_var`).
+    if std::env::var("TZ").as_deref() != Ok(TCL_SLICE_TZ) {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tcl_slice_corpus",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TZ", TCL_SLICE_TZ)
+            .output()
+            .expect("re-run tcl_slice_corpus with TZ pinned");
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "tcl_slice_corpus failed (TZ={TCL_SLICE_TZ})"
+        );
+        return;
+    }
     let mut files: Vec<PathBuf> = std::fs::read_dir(corpus_dir())
         .unwrap()
         .flatten()
@@ -399,6 +421,10 @@ struct FileReport {
 
 /// Run `cases` through the graphitesql worker. `Err(Some(k))` names the case
 /// it crashed or hung in.
+/// The process time zone for both the worker and the `sqlite3` oracle: a POSIX
+/// rule (no zoneinfo files needed), non-UTC so `localtime` really shifts.
+pub(crate) const TCL_SLICE_TZ: &str = "EST5EDT,M3.2.0,M11.1.0";
+
 fn run_worker(cases: &[Case], work: &Path) -> Result<Vec<Outcome>, Option<usize>> {
     let inp = work.join("worker.in");
     let outp = work.join("worker.out");
@@ -412,6 +438,9 @@ fn run_worker(cases: &[Case], work: &Path) -> Result<Vec<Outcome>, Option<usize>
             "--test-threads=1",
             "--quiet",
         ])
+        // Pin the zone: date.test's localtime cases differ between UTC and
+        // other zones, so the worker and the oracle must agree on one.
+        .env("TZ", TCL_SLICE_TZ)
         .env("TCL_SLICE_WORKER_IN", &inp)
         .env("TCL_SLICE_WORKER_OUT", &outp)
         .stdout(std::process::Stdio::null())
