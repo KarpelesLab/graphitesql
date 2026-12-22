@@ -45,7 +45,7 @@ type TextList = core::cell::RefCell<Vec<(String, TextKey, Rc<Vdbe>)>>;
 ///
 /// `SELECT` programs that ran are also indexed by their SQL text (with the
 /// parse limits it was parsed under), so re-running the same text skips
-/// parsing altogether ([`Connection::vm_query_fast`]).
+/// parsing altogether ([`Connection::vm_open_fast`]).
 #[derive(Default)]
 struct VmStmtCache {
     entries: core::cell::RefCell<Vec<StmtEntry>>,
@@ -727,50 +727,6 @@ impl Connection {
             return r;
         }
         Err(schema_changed())
-    }
-
-    /// The fast path of [`query`](Self::query) for a `SELECT` text whose VM
-    /// program is already prepared (an `sqlite3_stmt` re-run after
-    /// `sqlite3_reset`): no parse, no statement lookup. Takes and releases
-    /// the same locks as the general path. `None` means "use the general
-    /// path" (nothing has run).
-    pub(super) fn vm_query_fast(&self, sql: &str, params: &Params) -> Option<Result<QueryResult>> {
-        // Every `query` prepares its statement, which consults the
-        // authorizer: with one, the general path runs.
-        if self.shared_cache.is_some() || self.authorizer.borrow().is_some() {
-            return None;
-        }
-        let cache = self.vm_stmt_cache();
-        let prog = cache.lookup_text(sql, self.vm_text_key())?;
-        let took_transient = if !self.in_tx
-            && self.open_savepoints == 0
-            && let Backend::Write(w) = &self.backend
-        {
-            match self.with_busy_retry(|| w.begin_autocommit_read()) {
-                Ok(t) => t,
-                Err(e) => return Some(Err(e)),
-            }
-        } else {
-            false
-        };
-        let release = || {
-            if took_transient && let Backend::Write(w) = &self.backend {
-                w.end_autocommit_read();
-            }
-        };
-        self.revalidate_read_caches();
-        if let Err(e) = self.ensure_read_txn_lock() {
-            release();
-            return Some(Err(e));
-        }
-        // A foreign schema change since the program was cached: start over.
-        if self.vm_sync_schema().is_err() || !Rc::ptr_eq(&self.vm_stmt_cache(), &cache) {
-            release();
-            return None;
-        }
-        let r = self.vm_run_select(&prog, params, Some(&cache));
-        release();
-        r
     }
 
     /// What, besides the text, decides whether a statement parses and passes
@@ -1653,5 +1609,256 @@ impl crate::vm::vdbe::host::FuncHost for DmlFuncHost<'_> {
             Some(m) => m.lock_table(table, write, self.read_uncommitted, self.autocommit),
             None => Ok(()),
         }
+    }
+}
+
+/// Storage a running `SELECT` borrows from its caller: the prepared program
+/// and the bound variables, which the run's [`VdbeExec`] and [`VdbeEnv`]
+/// point into (a [`Statement`](super::stmt::Statement) keeps it between
+/// runs; [`Connection::query`] keeps it on its stack).
+#[derive(Default)]
+pub(crate) struct RunSlot {
+    prog: Option<Rc<Vdbe>>,
+    bound: Vec<Value>,
+    /// The program a re-run starts from without looking it up by its text
+    /// (set by [`Connection::prepare`](super::Connection::prepare) and by a
+    /// run started on the fast path).
+    pub(super) hint: Option<TextHit>,
+}
+
+/// A program found by its SQL text: the program, its cache and the
+/// [`TextKey`] it was found under.
+#[derive(Clone)]
+pub(crate) struct TextHit {
+    prog: Rc<Vdbe>,
+    cache: Rc<VmStmtCache>,
+    key: TextKey,
+}
+
+/// A `SELECT` program started on the VM and stepped one row at a time (the
+/// streaming form of [`Connection::vm_run_select`]). It holds the statement's
+/// locks until [`Connection::select_run_finish`].
+pub(crate) struct SelectRun<'s> {
+    /// The program, owned by the caller's [`RunSlot`].
+    prog: &'s Rc<Vdbe>,
+    exec: VdbeExec<'s>,
+    env: VdbeEnv<'s>,
+    /// The program cache the run's allocations go back to.
+    cache: Rc<VmStmtCache>,
+    /// Whether the transient autocommit read lock is held.
+    took_transient: bool,
+    /// Whether a run that completes indexes the program by its SQL text.
+    cache_text: bool,
+    /// Whether the program has been stepped.
+    pub(crate) started: bool,
+}
+
+/// What [`Connection::vm_open_fast`] found: the program, its cache, and
+/// whether it took the transient read lock.
+pub(crate) struct FastStart {
+    hit: TextHit,
+    took_transient: bool,
+}
+
+impl FastStart {
+    /// Start the program.
+    pub(super) fn start<'s>(
+        self,
+        conn: &'s Connection,
+        params: &'s Params,
+        slot: &'s mut RunSlot,
+    ) -> SelectRun<'s> {
+        let TextHit { prog, cache, .. } = self.hit.clone();
+        slot.hint = Some(self.hit);
+        conn.select_run_start(prog, params, slot, cache, self.took_transient, false)
+    }
+}
+
+impl<'s> SelectRun<'s> {
+    /// The result column names.
+    pub(crate) fn columns(&self) -> &'s [String] {
+        let prog: &'s Vdbe = self.prog;
+        &prog.a_col_name
+    }
+
+    /// The current result row (after a step returned a row).
+    pub(crate) fn row(&self) -> &[Mem] {
+        self.exec.result_row()
+    }
+}
+
+impl Connection {
+    /// The prepared program of a `SELECT` text that ran before.
+    pub(super) fn vm_text_hit(&self, sql: &str) -> Option<TextHit> {
+        let key = self.vm_text_key();
+        let cache = self.vm_stmt_cache();
+        let prog = cache.lookup_text(sql, key)?;
+        Some(TextHit { prog, cache, key })
+    }
+
+    /// Find the prepared program of a `SELECT` text that ran before and take
+    /// its locks (the fast path of [`query`](Self::query): an `sqlite3_stmt`
+    /// re-run after `sqlite3_reset`, with no parse and no statement lookup), for
+    /// [`select_run_start`](Self::select_run_start): `None` means "use the
+    /// general path" (nothing has run, no lock is held).
+    ///
+    /// `hint` is the program an earlier run of the same text found, used
+    /// when the text key still matches (the program cache is checked below).
+    pub(super) fn vm_open_fast(
+        &self,
+        sql: &str,
+        hint: Option<&TextHit>,
+    ) -> Option<Result<FastStart>> {
+        if self.shared_cache.is_some() || self.authorizer.borrow().is_some() {
+            return None;
+        }
+        let key = self.vm_text_key();
+        let hit = match hint {
+            Some(h) if h.key == key => h.clone(),
+            _ => {
+                let cache = self.vm_stmt_cache();
+                let prog = cache.lookup_text(sql, key)?;
+                TextHit { prog, cache, key }
+            }
+        };
+        let took_transient = if !self.in_tx
+            && self.open_savepoints == 0
+            && let Backend::Write(w) = &self.backend
+        {
+            match self.with_busy_retry(|| w.begin_autocommit_read()) {
+                Ok(t) => t,
+                Err(e) => return Some(Err(e)),
+            }
+        } else {
+            false
+        };
+        let release = || {
+            if took_transient && let Backend::Write(w) = &self.backend {
+                w.end_autocommit_read();
+            }
+        };
+        self.revalidate_read_caches();
+        if let Err(e) = self.ensure_read_txn_lock() {
+            release();
+            return Some(Err(e));
+        }
+        // A foreign schema change since the program was cached: start over.
+        if self.vm_sync_schema().is_err() || !Rc::ptr_eq(&self.vm_stmt_cache(), &hit.cache) {
+            release();
+            return None;
+        }
+        Some(Ok(FastStart {
+            hit,
+            took_transient,
+        }))
+    }
+
+    /// Prepare a `SELECT` on the VM and start it (the streaming form of
+    /// [`vm_query`](Self::vm_query)); the caller holds the transient read
+    /// lock `took_transient` says it took, which the run now owns.
+    pub(super) fn vm_open_select<'s>(
+        &'s self,
+        sql: &str,
+        sel: &Select,
+        params: &'s Params,
+        slot: &'s mut RunSlot,
+        took_transient: bool,
+    ) -> Result<SelectRun<'s>> {
+        let prog = self.vm_prepare_cached(
+            |s| matches!(s, Statement::Select(c) if c == sel),
+            || Statement::Select(sel.clone()),
+        );
+        let prog = match prog {
+            Ok(p) => p,
+            Err(e) => {
+                if took_transient && let Backend::Write(w) = &self.backend {
+                    w.end_autocommit_read();
+                }
+                return Err(e);
+            }
+        };
+        let cache = self.vm_stmt_cache();
+        let cache_text = sql.len() <= VmStmtCache::MAX_TEXT;
+        Ok(self.select_run_start(prog, params, slot, cache, took_transient, cache_text))
+    }
+
+    /// Start `prog` (see [`SelectRun`]).
+    fn select_run_start<'s>(
+        &'s self,
+        prog: Rc<Vdbe>,
+        params: &'s Params,
+        slot: &'s mut RunSlot,
+        cache: Rc<VmStmtCache>,
+        took_transient: bool,
+        cache_text: bool,
+    ) -> SelectRun<'s> {
+        let RunSlot { prog: p, bound, .. } = slot;
+        let prog: &'s Rc<Vdbe> = p.insert(prog);
+        let vars = Self::vm_bind_ref(prog, params, bound);
+        let pager = match &self.backend {
+            Backend::Write(w) => PagerRef::Read(w.as_ref()),
+            Backend::Read(r) => PagerRef::Read(r.as_ref()),
+        };
+        let env = VdbeEnv {
+            main: pager,
+            vars,
+            last_insert_rowid: &self.last_insert_rowid,
+            func_host: Some(self),
+            row_changes: None,
+            aux: self.vm_aux_read(),
+        };
+        SelectRun {
+            prog,
+            exec: cache.exec(prog),
+            env,
+            cache,
+            took_transient,
+            cache_text,
+            started: false,
+        }
+    }
+
+    /// Run `run` to its next result row (`true`) or to its end (`false`).
+    #[inline]
+    pub(crate) fn select_run_step(&self, run: &mut SelectRun) -> Result<bool> {
+        run.started = true;
+        match run.exec.step(&mut run.env)? {
+            StepResult::Row => Ok(true),
+            StepResult::Done => Ok(false),
+        }
+    }
+
+    /// Release what `run` holds. `completed`: it ran to its end without an
+    /// error (its program is then indexed by `sql` for the next run).
+    pub(crate) fn select_run_finish(&self, run: SelectRun, sql: &str, completed: bool) {
+        let SelectRun {
+            prog,
+            exec,
+            env,
+            cache,
+            took_transient,
+            cache_text,
+            ..
+        } = run;
+        drop(env);
+        cache.recycle(exec);
+        if took_transient && let Backend::Write(w) = &self.backend {
+            w.end_autocommit_read();
+        }
+        if completed && cache_text && !self.auth_ignored.get() {
+            self.vm_stmt_cache()
+                .insert_text(sql, self.vm_text_key(), prog);
+        }
+    }
+
+    /// Whether `e` is the `SQLITE_SCHEMA` of a program that met a stale
+    /// schema before doing anything; the catalog is reloaded then, for the
+    /// statement to be prepared again.
+    pub(crate) fn select_schema_retry(&self, e: &crate::Error) -> bool {
+        if is_schema_changed(e) {
+            let _ = self.vm_sync_schema();
+            return true;
+        }
+        false
     }
 }

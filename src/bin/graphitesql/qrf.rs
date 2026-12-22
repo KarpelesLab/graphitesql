@@ -900,6 +900,8 @@ pub struct Qrf<'a> {
     line_cols: Option<(i32, Vec<Vec<u8>>)>,
     // EQP state: (id, parent, text).
     eqp: Vec<(i64, i64, Vec<u8>)>,
+    /// Rows pushed for a style that renders the whole result at the end.
+    held: Vec<Vec<Value>>,
 }
 
 impl<'a> Qrf<'a> {
@@ -1076,6 +1078,7 @@ impl<'a> Qrf<'a> {
             out: Vec::new(),
             line_cols: None,
             eqp: Vec::new(),
+            held: Vec::new(),
         }
     }
 
@@ -1298,7 +1301,40 @@ impl<'a> Qrf<'a> {
     }
 
     /// Format a complete result set and return the output bytes.
-    pub fn run(mut self, rows: &[Vec<Value>]) -> Vec<u8> {
+    pub fn run(self, rows: &[Vec<Value>]) -> Vec<u8> {
+        self.complete(rows)
+    }
+
+    /// Format one more row of a result read row by row (`qrfOneRow` for
+    /// each `sqlite3_step`): the simple styles render it now, into the
+    /// output [`take_output`](Self::take_output) drains; the columnar and
+    /// explain styles, which size their columns over the whole result, keep
+    /// it for [`finish`](Self::finish).
+    pub fn push_row(&mut self, row: &[Value]) {
+        match self.spec.style {
+            STYLE_BOX | STYLE_COLUMN | STYLE_MARKDOWN | STYLE_TABLE | STYLE_EXPLAIN => {
+                self.held.push(row.to_vec());
+            }
+            STYLE_STATS | STYLE_STATS_EST | STYLE_STATS_VM => {}
+            _ => self.one_simple_row(row),
+        }
+    }
+
+    /// The output rendered so far by [`push_row`](Self::push_row).
+    pub fn take_output(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.out)
+    }
+
+    /// End a result read row by row — after its last row, or after the rows
+    /// before a run-time error, which QRF finishes the same way — and return
+    /// the output not yet taken.
+    pub fn finish(mut self) -> Vec<u8> {
+        let rows = core::mem::take(&mut self.held);
+        self.complete(&rows)
+    }
+
+    /// [`run`](Self::run) of the rows not yet pushed.
+    fn complete(mut self, rows: &[Vec<Value>]) -> Vec<u8> {
         match self.spec.style {
             STYLE_BOX | STYLE_COLUMN | STYLE_MARKDOWN | STYLE_TABLE => self.columnar(rows),
             STYLE_EXPLAIN => self.explain(rows),

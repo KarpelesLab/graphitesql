@@ -30,6 +30,7 @@ pub(crate) mod integrity;
 mod raw_sql;
 mod schema_reload;
 mod shared_cache;
+pub mod stmt;
 mod vm_misc;
 mod vm_route;
 #[cfg(feature = "capi")]
@@ -62,8 +63,20 @@ pub use backup::{Backup, BackupStep};
 pub use blob::Blob;
 pub use shared_cache::SharedCache;
 
+/// What [`Connection::query_open`] started.
+///
+/// The running program is kept inline: boxing it would cost an allocation
+/// per query, and the value is moved only once, when the query starts.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Opened<'s> {
+    /// The complete result.
+    Rows(QueryResult),
+    /// A `SELECT` running on the VM, to be stepped.
+    Select(vm_route::SelectRun<'s>),
+}
+
 /// The result of a query: column labels and the materialized rows.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueryResult {
     /// Result column labels, in order.
     pub columns: Vec<String>,
@@ -1117,12 +1130,30 @@ impl Connection {
     }
 
     /// Like [`query`](Self::query) but with bound parameters.
+    ///
+    /// The rows are collected from the same row-at-a-time run as
+    /// [`prepare`](Self::prepare) + [`Statement::query`](stmt::Statement::query)
+    /// steps; use those to read a large result without materializing it.
     pub fn query_params(&self, sql: &str, params: &Params) -> Result<QueryResult> {
         crate::util::stack::enter();
         let live = self.misc.stmt_begin(sql);
-        let r = self.query_params_inner(sql, params);
+        let r = self.query_collect(sql, params, 0);
         self.misc.stmt_end(live);
         r.map_err(|e| self.locate_error(sql, e))
+    }
+
+    /// Run a query to completion, collecting its rows (no error location).
+    /// `retry` counts the times it met a stale schema before its first row
+    /// (`sqlite3Reprepare`).
+    pub(crate) fn query_collect(
+        &self,
+        sql: &str,
+        params: &Params,
+        retry: usize,
+    ) -> Result<QueryResult> {
+        let mut slot = vm_route::RunSlot::default();
+        let opened = self.query_open(sql, params, &mut slot)?;
+        stmt::Rows::new(self, sql, params, opened, None, retry).collect_raw()
     }
 
     /// Give a position-less name-resolution error the source offset SQLite
@@ -1147,9 +1178,20 @@ impl Connection {
         }
     }
 
-    fn query_params_inner(&self, sql: &str, params: &Params) -> Result<QueryResult> {
-        if let Some(r) = self.vm_query_fast(sql, params) {
-            return r;
+    /// Start a query: a `SELECT` the VM runs is started for row-at-a-time
+    /// stepping ([`Opened::Select`], holding the statement's locks); any
+    /// other row-producing statement (`PRAGMA`, `EXPLAIN`, a `SELECT` over a
+    /// shared cache) is run to completion ([`Opened::Rows`]).
+    pub(crate) fn query_open<'s>(
+        &'s self,
+        sql: &'s str,
+        params: &'s Params,
+        slot: &'s mut vm_route::RunSlot,
+    ) -> Result<Opened<'s>> {
+        match self.vm_open_fast(sql, slot.hint.as_ref()) {
+            Some(Ok(fast)) => return Ok(Opened::Select(fast.start(self, params, slot))),
+            Some(Err(e)) => return Err(e),
+            None => {}
         }
         let stmt = self.parse_cached(sql)?;
         if self.shared_cache.is_some() {
@@ -1164,18 +1206,19 @@ impl Connection {
             Statement::Select(_) | Statement::Pragma(_) | Statement::Explain { .. }
         ) && !self.run_authorizer(&stmt, sql)?
         {
-            return Ok(QueryResult {
+            return Ok(Opened::Rows(QueryResult {
                 columns: Vec::new(),
                 rows: Vec::new(),
-            });
+            }));
         }
         self.check_defensive(&stmt)?;
         // A bare autocommit `SELECT` takes a transient cross-process `Shared` lock for
         // the duration of the read (ROADMAP C9b-3), so a foreign process mid-write
         // can't be read torn. Acquired *before* revalidating the cache so the
-        // change-counter read is itself covered, and released at statement end. A
-        // no-op inside an explicit transaction (which holds its own lock) and for a
-        // read-only / in-memory backend.
+        // change-counter read is itself covered, and released at statement end
+        // (when a streamed `SELECT` finishes). A no-op inside an explicit
+        // transaction (which holds its own lock) and for a read-only / in-memory
+        // backend.
         let took_transient = if matches!(stmt, Statement::Select(_))
             && !self.in_tx
             && self.open_savepoints == 0
@@ -1185,20 +1228,34 @@ impl Connection {
         } else {
             false
         };
+        let release = || {
+            if took_transient && let Backend::Write(w) = &self.backend {
+                w.end_autocommit_read();
+            }
+        };
         // Statement boundary: drop any read cache that a foreign commit has made
         // stale, so this statement sees the newest committed data (ROADMAP C8c-2).
         self.revalidate_read_caches();
         // ...and re-read a catalog another connection's DDL made stale.
         if let Err(e) = self.check_schema_cookie() {
-            if took_transient && let Backend::Write(w) = &self.backend {
-                w.end_autocommit_read();
-            }
+            release();
             return Err(e);
         }
         let result = match stmt {
             Statement::Select(sel) => {
-                self.ensure_read_txn_lock()?;
-                self.check_cte_limit(&sel)?;
+                if let Err(e) = self
+                    .ensure_read_txn_lock()
+                    .and_then(|()| self.check_cte_limit(&sel))
+                {
+                    release();
+                    return Err(e);
+                }
+                if self.shared_cache.is_none() {
+                    // Streamed: the run owns the transient lock now.
+                    return self
+                        .vm_open_select(sql, &sel, params, slot, took_transient)
+                        .map(Opened::Select);
+                }
                 self.vm_query(sql, &sel, params)
             }
             Statement::Pragma(p) => self.vm_query_pragma(&p),
@@ -1215,11 +1272,9 @@ impl Connection {
                 "use execute() for non-SELECT statements",
             )),
         };
-        if took_transient && let Backend::Write(w) = &self.backend {
-            w.end_autocommit_read();
-        }
+        release();
         self.shared_cache_end();
-        result
+        result.map(Opened::Rows)
     }
 
     /// Execute a single non-`SELECT` statement, returning the number of rows

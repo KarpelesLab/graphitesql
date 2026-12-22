@@ -119,6 +119,7 @@ pub mod vm;
 pub mod vtab;
 
 pub use collation::{Collations, CustomCollation, TextEncoding};
+pub use connection::stmt::{Row, Rows, Statement};
 pub use connection::{
     AggregateFactory, AggregateFunction, Backup, BackupStep, Blob, Connection, Params, QueryResult,
     ScalarFunction, SharedCache, UpdateOp,

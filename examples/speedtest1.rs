@@ -16,9 +16,13 @@
 //! ```
 //!
 //! Like `speedtest1`, a "prepared" statement is reused for every iteration of a
-//! test with fresh parameter bindings; graphitesql has no separate prepare step
-//! in its Rust API, so each run goes through `execute_params`/`query_params`
-//! with the statement text and the bound [`Params`].
+//! test with fresh parameter bindings. A query is stepped row by row like
+//! speedtest1's `sqlite3_step` loop, reading each column borrowed
+//! (`Connection::prepare` + `Statement::query` + `Rows::next`); as a
+//! `Statement` borrows the connection, which the other statements write
+//! through, each run prepares it again from the connection's program cache
+//! (a lookup by SQL text, no parse). Other statements go through
+//! `execute_params` with the statement text and the bound [`Params`].
 //!
 //! `--output FILE` (implies `--verify`) writes the hashed result text to
 //! `FILE`, like speedtest1's own `--output`, so the two can be diffed.
@@ -31,7 +35,7 @@ use std::io::Write;
 use std::time::Instant;
 
 use graphitesql::exec::eval::Params;
-use graphitesql::{Connection, Value};
+use graphitesql::{Connection, Value, ValueRef};
 
 const NAMEWIDTH: usize = 60;
 const DOTS: &str = ".......................................................................";
@@ -228,54 +232,71 @@ impl Speedtest {
             }
             return;
         }
-        let rows = match self.db.query_params(&stmt.sql, &self.params) {
-            Ok(r) => r.rows,
-            Err(e) => fatal(&format!("{}\nError: {e}", stmt.sql)),
-        };
+        let Speedtest {
+            db,
+            stmt,
+            params,
+            verify,
+            hash,
+            n_res_byte,
+            result,
+            ..
+        } = self;
+        let stmt = stmt.as_ref().expect("no prepared statement");
+        let fail = |e: graphitesql::Error| -> ! { fatal(&format!("{}\nError: {e}", stmt.sql)) };
+        let mut st = db.prepare(&stmt.sql).unwrap_or_else(|e| fail(e));
+        st.bind_params(params);
+        let mut rows = st.query().unwrap_or_else(|e| fail(e));
         let mut buf = String::new();
-        for row in &rows {
-            for v in row {
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(e) => fail(e),
+            };
+            for i in 0..row.len() {
+                let v = row.get_ref(i).unwrap_or(ValueRef::Null);
                 buf.clear();
                 let (ty, z): (u8, &[u8]) = match v {
-                    Value::Null => (b'N', b"nil"),
-                    Value::Integer(i) => {
+                    ValueRef::Null => (b'N', b"nil"),
+                    ValueRef::Integer(i) => {
                         buf.push_str(&i.to_string());
                         (b'I', buf.as_bytes())
                     }
-                    Value::Real(f) => {
+                    ValueRef::Real(f) => {
                         buf.push_str(&f.to_string());
                         (b'F', buf.as_bytes())
                     }
-                    Value::Text(t) => (b'T', t.as_bytes()),
-                    Value::Blob(b) => (b'B', b.as_slice()),
+                    // `sqlite3_column_text`: the exact bytes.
+                    ValueRef::Text(_) => (b'T', row.get_bytes(i).unwrap_or_default()),
+                    ValueRef::Blob(b) => (b'B', b),
                 };
-                if self.verify {
-                    if self.n_res_byte != 0 {
-                        self.hash.update(&[b'\n', ty]);
+                if *verify {
+                    if *n_res_byte != 0 {
+                        hash.update(&[b'\n', ty]);
                     } else {
-                        self.hash.update(&[ty]);
+                        hash.update(&[ty]);
                     }
                     match v {
-                        Value::Real(_) => self.n_res_byte += 2,
-                        Value::Blob(b) => {
+                        ValueRef::Real(_) => *n_res_byte += 2,
+                        ValueRef::Blob(b) => {
                             const HEX: &[u8; 16] = b"0123456789abcdef";
                             for &c in b {
-                                self.hash
-                                    .update(&[HEX[(c >> 4) as usize], HEX[(c & 15) as usize]]);
+                                hash.update(&[HEX[(c >> 4) as usize], HEX[(c & 15) as usize]]);
                             }
-                            self.n_res_byte += b.len() as u64 * 2 + 2;
+                            *n_res_byte += b.len() as u64 * 2 + 2;
                         }
                         _ => {
-                            self.hash.update(z);
-                            self.n_res_byte += z.len() as u64 + 2;
+                            hash.update(z);
+                            *n_res_byte += z.len() as u64 + 2;
                         }
                     }
                 }
-                if self.result.len() + z.len() < 3000 - 2 {
-                    if !self.result.is_empty() {
-                        self.result.push(' ');
+                if result.len() + z.len() < 3000 - 2 {
+                    if !result.is_empty() {
+                        result.push(' ');
                     }
-                    self.result.push_str(&String::from_utf8_lossy(z));
+                    result.push_str(&String::from_utf8_lossy(z));
                 }
             }
         }

@@ -2056,8 +2056,8 @@ impl Shell {
         // A `PRAGMA name = value` setter must go through `execute`; see the
         // routing notes on `returns_rows`/`is_pragma_setter`.
         if returns_rows(sql) && !is_pragma_setter(sql) {
-            match conn.query_params(sql, &params) {
-                Ok(result) => self.emit_result(conn, sql, &result),
+            match self.stream_query(conn, sql, &params) {
+                Ok(()) => {}
                 Err(graphitesql::Error::Unsupported(m)) if m.contains("use execute()") => {
                     if is_pragma(sql) {
                         // A pragma that writes: its rows come from the run.
@@ -2117,8 +2117,7 @@ impl Shell {
                     }
                 }
                 Err(graphitesql::Error::Unsupported(m)) if m.contains("use query()") => {
-                    let result = conn.query_params(sql, &params)?;
-                    self.emit_result(conn, sql, &result);
+                    self.stream_query(conn, sql, &params)?;
                 }
                 Err(e) => return Err(e),
             }
@@ -2169,6 +2168,66 @@ impl Shell {
         let puts = shellfuncs::take_puts();
         if !puts.is_empty() {
             let _ = self.out.write_all(&puts);
+        }
+    }
+
+    /// Run a query and render its rows as they are produced (`shell_exec`'s
+    /// `sqlite3_step` loop). On a run-time error the rows before it are
+    /// printed, the result finished like a complete one (QRF does the same
+    /// for every style), and the error returned; an error before the first
+    /// row prints nothing.
+    fn stream_query(
+        &mut self,
+        conn: &Connection,
+        sql: &str,
+        params: &graphitesql::Params,
+    ) -> graphitesql::Result<()> {
+        /// Output buffered before it is written.
+        const FLUSH_AT: usize = 8192;
+        let mut stmt = conn.prepare(sql)?;
+        stmt.bind_params(params);
+        let mut rows = stmt.query()?;
+        let cols = rows.columns().to_vec();
+        let explain = explain_kind(sql);
+        let spec = self.exec_spec(explain);
+        let jsonb = |b: &[u8]| jsonb_to_json(conn, b);
+        let mut q = qrf::Qrf::new(&spec, &cols, explain, Some(&jsonb));
+        let mut n = 0usize;
+        let mut vals = Vec::new();
+        let err = loop {
+            match rows.next() {
+                Ok(Some(row)) => {
+                    if n == 0 {
+                        self.flush_puts();
+                        self.trace_step();
+                    }
+                    n += 1;
+                    self.trace_rows(1);
+                    vals.clear();
+                    vals.extend((0..row.len()).filter_map(|i| row.get(i)));
+                    q.push_row(&vals);
+                    if q.out.len() >= FLUSH_AT {
+                        self.flush_puts();
+                        let _ = self.out.write_all(&q.take_output());
+                    }
+                }
+                Ok(None) => break None,
+                Err(e) => break Some(e),
+            }
+        };
+        if n == 0 {
+            if let Some(e) = err {
+                return Err(e);
+            }
+            self.flush_puts();
+            self.trace_step();
+        }
+        let bytes = q.finish();
+        self.flush_puts();
+        let _ = self.out.write_all(&bytes);
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -4245,20 +4304,23 @@ fn format_result(
     result: &QueryResult,
     explain: u8,
 ) -> Vec<u8> {
-    let jsonb = |b: &[u8]| -> Option<Vec<u8>> {
-        let mut hex = String::with_capacity(b.len() * 2);
-        for c in b {
-            hex.push_str(&format!("{c:02x}"));
-        }
-        match conn.query(&format!("SELECT json(x'{hex}')")) {
-            Ok(r) => match r.rows.first().and_then(|x| x.first()) {
-                Some(Value::Text(t)) => Some(t.as_str().as_bytes().to_vec()),
-                _ => None,
-            },
-            Err(_) => None,
-        }
-    };
+    let jsonb = |b: &[u8]| jsonb_to_json(conn, b);
     qrf::Qrf::new(spec, &result.columns, explain, Some(&jsonb)).run(&result.rows)
+}
+
+/// The JSON text of a JSONB blob (`json(X)`), if it is valid JSONB.
+fn jsonb_to_json(conn: &Connection, b: &[u8]) -> Option<Vec<u8>> {
+    let mut hex = String::with_capacity(b.len() * 2);
+    for c in b {
+        hex.push_str(&format!("{c:02x}"));
+    }
+    match conn.query(&format!("SELECT json(x'{hex}')")) {
+        Ok(r) => match r.rows.first().and_then(|x| x.first()) {
+            Some(Value::Text(t)) => Some(t.as_str().as_bytes().to_vec()),
+            _ => None,
+        },
+        Err(_) => None,
+    }
 }
 
 /// The text of an optional value (`""` for NULL/absent).

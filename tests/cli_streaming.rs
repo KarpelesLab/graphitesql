@@ -11,8 +11,8 @@
 //!
 //! Rows a statement produced before a run-time error are printed by every
 //! output mode (QRF finishes the partial result, even for the buffered
-//! box/table/markdown/column modes). graphitesql's public API does not yet
-//! step a query row by row, so those tests are `#[ignore]`d until it does.
+//! box/table/markdown/column modes); the shell steps the query row by row
+//! (`Connection::prepare` / `Statement::query`) to print them.
 
 #![cfg(feature = "std")]
 
@@ -132,7 +132,6 @@ const PARTIAL: &str = "SELECT column1, CASE WHEN column1=3 THEN json('{') END \
                        FROM (VALUES(1),(2),(3),(4));";
 
 #[test]
-#[ignore = "needs a row-at-a-time query API in the library"]
 fn rows_before_a_runtime_error_are_printed() {
     let modes = [
         "list", "csv", "quote", "tabs", "line", "html", "insert", "json", "ascii", "box", "table",
@@ -146,6 +145,32 @@ fn rows_before_a_runtime_error_are_printed() {
             ));
         }
     }
+    let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
+    check(&refs);
+}
+
+/// More shapes of a partial result: a long one (written out in several
+/// chunks before the error), an error at the first row (nothing printed),
+/// an error in a table scan, `.bail on`, and an error mid-line.
+#[test]
+fn rows_before_a_runtime_error_more_shapes() {
+    let long = "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<5000) \
+                SELECT x, printf('%.20c', 'x'), CASE WHEN x=4000 THEN json('{') END FROM c;";
+    let first = "SELECT json('{'), 1 FROM (VALUES(1),(2));";
+    let scan = "CREATE TABLE t(a INTEGER PRIMARY KEY, b);\
+                INSERT INTO t VALUES(1,'x'),(2,'y'),(3,'z');\n\
+                SELECT a, b, CASE WHEN a=3 THEN abs(-9223372036854775808) END FROM t;";
+    let mut scripts = Vec::new();
+    for m in ["list", "box", "json", "insert", "line", "csv"] {
+        for q in [long, first, scan] {
+            scripts.push(format!(".mode {m}\n.headers on\n{q}\nSELECT 'next';\n"));
+        }
+    }
+    scripts.push(format!(".bail on\n{PARTIAL}\nSELECT 'unreached';\n"));
+    scripts.push(format!(
+        ".mode table\nSELECT 1; {PARTIAL} SELECT 2;\nSELECT 3;\n"
+    ));
+    scripts.push(format!(".mode list --rowcount on\n{PARTIAL}\n"));
     let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
     check(&refs);
 }
