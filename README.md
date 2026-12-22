@@ -137,6 +137,15 @@ It accepts `;`-terminated SQL (multi-line) and dot-commands: `.tables`,
 `.schema [table]`, `.headers on|off`, `.help`, `.quit`. Results print in
 SQLite's default `|`-separated list mode.
 
+Prebuilt binaries are attached to every
+[GitHub release](https://github.com/KarpelesLab/graphitesql/releases). The Linux
+CLI (x86_64, aarch64, i686, armv7) is a fully static, libc-free executable built
+with [fullrust](https://github.com/KarpelesLab/fullrust): it has no dynamic
+section and no interpreter, so it runs on any Linux kernel of that
+architecture, glibc or musl or neither. The x86_64 and aarch64 Linux archives,
+like the macOS and Windows ones, also carry the `libsqlite3`-compatible C
+library (`lib/`, built for glibc) and `include/sqlite3.h`.
+
 ## Feature flags
 
 | feature | default | effect |

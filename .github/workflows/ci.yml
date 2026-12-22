@@ -183,3 +183,43 @@ jobs:
         run: |
           cargo build --features "capi unicode"
           cargo build --no-default-features
+
+  fullrust:
+    name: Static libc-free CLI (fullrust x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      # The release workflow ships the Linux CLI built with fullrust
+      # (https://github.com/KarpelesLab/fullrust): its std talks to the kernel
+      # through raw syscalls, so the binary is fully static and libc-free. Any
+      # dependency that reaches for libc (in graphitesql, oscall, or a new
+      # crate) fails here at link time instead of at release time.
+      - name: Build CLI (fullrust)
+        uses: KarpelesLab/fullrust@master
+        with:
+          args: --release --bin graphitesql
+      - name: Verify static + smoke test
+        run: |
+          set -euo pipefail
+          bin=target/x86_64-unknown-linux-fullrust/release/graphitesql
+          file "$bin"
+          # No dynamic section and no program interpreter: nothing but the kernel.
+          readelf -d "$bin" 2>&1 | tee "$RUNNER_TEMP/dyn.txt"
+          grep -q "There is no dynamic section" "$RUNNER_TEMP/dyn.txt"
+          if readelf -l "$bin" | grep -q INTERP; then
+            echo "::error::$bin has a PT_INTERP program header" >&2
+            exit 1
+          fi
+          db="$RUNNER_TEMP/smoke.db"
+          "$bin" "$db" "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);
+                        INSERT INTO t(b) VALUES ('one'), ('two'), ('three');"
+          # A second process reopens the file (std VFS + oscall byte-range locks).
+          got=$("$bin" "$db" "SELECT a || ':' || b FROM t ORDER BY a;
+                              SELECT count(*), sum(a) FROM t;
+                              PRAGMA integrity_check;")
+          want=$'1:one\n2:two\n3:three\n3|6\nok'
+          if [[ "$got" != "$want" ]]; then
+            printf 'unexpected output:\n%s\nexpected:\n%s\n' "$got" "$want" >&2
+            exit 1
+          fi
+          echo "$got"

@@ -192,7 +192,7 @@ fn write_file(
     let mut result = Value::Null;
     let s_ifmt = mode & 0o170000;
     if s_ifmt == 0o120000 {
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "fullrust"))]
         {
             let Some(to) = value_text(data) else {
                 return Err((1, None));
@@ -200,11 +200,11 @@ fn write_file(
             let _ = std::fs::remove_file(z);
             std::os::unix::fs::symlink(&to, z).map_err(fail)?;
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, target_os = "fullrust")))]
         return Err((1, None));
     } else if s_ifmt == 0o040000 {
         let mut b = std::fs::DirBuilder::new();
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "fullrust"))]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, mode & 0o7777);
         if let Err(e) = b.create(z) {
             let ok = e.kind() == std::io::ErrorKind::AlreadyExists
@@ -212,7 +212,7 @@ fn write_file(
                     if !m.is_dir() {
                         return false;
                     }
-                    #[cfg(unix)]
+                    #[cfg(any(unix, target_os = "fullrust"))]
                     {
                         use std::os::unix::fs::PermissionsExt;
                         if m.permissions().mode() & 0o777 != mode & 0o777 {
@@ -243,7 +243,7 @@ fn write_file(
             rc = out.write_all(b).is_err();
         }
         drop(out);
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "fullrust"))]
         if !rc && mode != 0 {
             use std::os::unix::fs::PermissionsExt;
             rc =

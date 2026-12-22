@@ -1,14 +1,16 @@
 name: Release binaries
 
 # Fires whenever a GitHub Release is published. release-plz creates the
-# release on its own (see release-plz.yml); this workflow cross-builds the
-# `graphitesql` CLI and attaches it to that release.
+# release on its own (see release-plz.yml); this workflow builds the
+# `graphitesql` CLI plus the libsqlite3-compatible C library (`capi` feature:
+# static + shared, with `include/sqlite3.h`) and attaches them to that release.
 #
-# graphitesql has no C/FFI surface *yet*, so for now this only ships the CLI
-# binary. When an `ffi` feature + C header land, the C static/shared library
-# can be added back by uncommenting the clearly-marked `# FFI:` blocks below
-# (build, stage, and the macOS lipo step) — they mirror the sibling purecrypto
-# workflow so the diff stays small.
+# Linux CLI binaries are built with fullrust (https://github.com/KarpelesLab/fullrust):
+# a Rust toolchain whose std talks to the kernel through raw syscalls, so the
+# `graphitesql` binary is fully static and libc-free (no PT_INTERP, no dynamic
+# section) and runs on any Linux of its architecture. The Linux C libraries are
+# still built for the `*-unknown-linux-gnu` targets: a C program links libc
+# anyway, and a cdylib needs the platform's dynamic linker.
 #
 # Also exposed via workflow_dispatch so a failed asset upload can be
 # retried against an existing release without re-tagging.
@@ -34,40 +36,126 @@ env:
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
-  build:
+  # Linux: the CLI from fullrust (static, libc-free) for every architecture
+  # fullrust supports; the C library from the gnu toolchain where a gnu target
+  # was shipped before (x86_64, aarch64). One job per architecture, so each
+  # archive holds what it always has: bin/graphitesql, plus lib/ + include/
+  # where the C library is built.
+  build-linux:
+    name: build linux ${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            fullrust_target: x86_64-unknown-linux-fullrust
+            capi_target: x86_64-unknown-linux-gnu
+          - arch: aarch64
+            fullrust_target: aarch64-unknown-linux-fullrust
+            capi_target: aarch64-unknown-linux-gnu
+            apt_packages: gcc-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+          - arch: i686
+            fullrust_target: i686-unknown-linux-fullrust
+          # fullrust's armv7 target is hard-float with panic=abort (the release
+          # profile already aborts on panic).
+          - arch: armv7
+            fullrust_target: armv7-unknown-linux-fullrusteabihf
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # --- C library (gnu targets only) ---------------------------------
+      # Built before the fullrust step: that one runs cargo as root inside a
+      # container and may leave a root-owned Cargo.lock in the checkout.
+      - name: Install cross compiler (C library)
+        if: matrix.apt_packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt_packages }}
+
+      - name: Install Rust toolchain (C library)
+        if: matrix.capi_target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.capi_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        if: matrix.capi_target
+        with:
+          key: ${{ matrix.capi_target }}
+
+      - name: Build C library (libsqlite3-compatible, capi)
+        if: matrix.capi_target
+        env:
+          # Only set the linker env var when the matrix entry asks for one.
+          # GitHub Actions silently drops empty `env:` values, so this is
+          # a no-op for the native target.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
+        run: |
+          cargo rustc --lib --release --features capi --crate-type staticlib --target ${{ matrix.capi_target }}
+          cargo rustc --lib --release --features capi --crate-type cdylib --target ${{ matrix.capi_target }}
+
+      # --- CLI (fullrust: static, libc-free) -----------------------------
+      - name: Build CLI (fullrust)
+        uses: KarpelesLab/fullrust@master
+        with:
+          target: ${{ matrix.fullrust_target }}
+          args: --release --bin graphitesql
+
+      - name: Verify the CLI is static
+        run: |
+          bin="target/${{ matrix.fullrust_target }}/release/graphitesql"
+          file "$bin"
+          readelf -d "$bin" 2>&1 | grep -q "There is no dynamic section"
+          if readelf -l "$bin" | grep -q INTERP; then
+            echo "::error::$bin has a PT_INTERP program header" >&2
+            exit 1
+          fi
+
+      - name: Stage archive contents
+        run: |
+          mkdir -p staging/bin
+          cp README.md LICENSE staging/
+          cp "target/${{ matrix.fullrust_target }}/release/graphitesql" staging/bin/
+          if [[ -n "${{ matrix.capi_target }}" ]]; then
+            # The libsqlite3-compatible header: link the C libraries with `-lgraphitesql`.
+            mkdir -p staging/lib staging/include
+            cp include/sqlite3.h staging/include/
+            td="target/${{ matrix.capi_target }}/release"
+            cp "$td/libgraphitesql.a" "$td/libgraphitesql.so" staging/lib/
+          fi
+          ls -R staging
+
+      - name: Pack archive
+        id: pack
+        run: |
+          asset="graphitesql-${TAG}-linux-${{ matrix.arch }}.tar.gz"
+          tar -C staging -czf "${asset}" .
+          echo "asset=${asset}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${TAG}" "${{ steps.pack.outputs.asset }}" --clobber
+
+  build-windows:
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-            asset_suffix: linux-x86_64
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-            asset_suffix: linux-aarch64
-            apt_packages: gcc-aarch64-linux-gnu
-            linker: aarch64-linux-gnu-gcc
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            archive: zip
             asset_suffix: windows-x86_64
           - target: aarch64-pc-windows-msvc
             os: windows-latest
-            archive: zip
             asset_suffix: windows-aarch64
 
     steps:
       - uses: actions/checkout@v6
-
-      - name: Install cross compiler (Linux aarch64)
-        if: matrix.apt_packages
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.apt_packages }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -80,11 +168,6 @@ jobs:
 
       - name: Build CLI
         shell: bash
-        env:
-          # Only set the linker env var when the matrix entry asks for one.
-          # GitHub Actions silently drops empty `env:` values, so this is
-          # a no-op for the native targets.
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
         run: |
           cargo build --release --bin graphitesql --target ${{ matrix.target }}
           # The libsqlite3-compatible C ABI (`capi` feature): static + shared libs.
@@ -99,31 +182,18 @@ jobs:
           # The libsqlite3-compatible header: link the C libraries with `-lgraphitesql`.
           cp include/sqlite3.h staging/include/
           td="target/${{ matrix.target }}/release"
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            cp "$td/graphitesql.exe" staging/bin/
-            cp "$td/graphitesql.lib" staging/lib/ 2>/dev/null || true      # static library
-            cp "$td/graphitesql.dll" staging/lib/ 2>/dev/null || true      # shared library
-            cp "$td/graphitesql.dll.lib" staging/lib/ 2>/dev/null || true  # import library for the DLL
-          else
-            cp "$td/graphitesql" staging/bin/
-            cp "$td/libgraphitesql.a" staging/lib/
-            cp "$td"/libgraphitesql.so staging/lib/ 2>/dev/null || true    # Linux
-            cp "$td"/libgraphitesql.dylib staging/lib/ 2>/dev/null || true # macOS
-          fi
+          cp "$td/graphitesql.exe" staging/bin/
+          cp "$td/graphitesql.lib" staging/lib/ 2>/dev/null || true      # static library
+          cp "$td/graphitesql.dll" staging/lib/ 2>/dev/null || true      # shared library
+          cp "$td/graphitesql.dll.lib" staging/lib/ 2>/dev/null || true  # import library for the DLL
           ls -R staging
 
       - name: Pack archive
         id: pack
         shell: bash
         run: |
-          name="graphitesql-${TAG}-${{ matrix.asset_suffix }}"
-          if [[ "${{ matrix.archive }}" == "zip" ]]; then
-            asset="${name}.zip"
-            (cd staging && 7z a "../${asset}" *)
-          else
-            asset="${name}.tar.gz"
-            tar -C staging -czf "${asset}" .
-          fi
+          asset="graphitesql-${TAG}-${{ matrix.asset_suffix }}.zip"
+          (cd staging && 7z a "../${asset}" *)
           echo "asset=${asset}" >> "$GITHUB_OUTPUT"
 
       - name: Upload to release
