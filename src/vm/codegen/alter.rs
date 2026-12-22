@@ -918,8 +918,8 @@ fn rtrim_fragment_end(z: &str, last: usize) -> usize {
 /// `ALTER TABLE … ADD COLUMN`).
 fn default_value_is_null(e: &ast::Expr) -> Option<bool> {
     match e {
-        ast::Expr::Literal(ast::Literal::Null) => Some(true),
-        ast::Expr::Literal(_) => Some(false),
+        ast::Expr::Literal(ast::Literal::Null, _) => Some(true),
+        ast::Expr::Literal(_, _) => Some(false),
         ast::Expr::Paren(x)
         | ast::Expr::Collate { expr: x, .. }
         | ast::Expr::Cast { expr: x, .. } => default_value_is_null(x),
@@ -1051,6 +1051,7 @@ fn sqlite3_alter_add_column(p: &mut Parse, a: &ast::Alter, col: &ast::ColumnDef)
         as_select: None,
         deferred_error: None,
         key_collations: alloc::vec::Vec::new(),
+        table_action_error: None,
     };
     let max_col = usize::try_from(p.ddl.column_limit).unwrap_or(0);
     let built =

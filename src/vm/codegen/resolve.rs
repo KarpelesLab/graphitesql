@@ -827,6 +827,9 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
                 // Curiously, they can be used in a CHECK constraint.
                 if nc.nc_flags & (NC_IdxExpr | NC_PartIdx | NC_GenCol) != 0 {
                     not_valid_impl(p, nc, "non-deterministic functions", None, e);
+                    // (`pParse->nErr`: the next node the walk visits stops
+                    // it, unless it is a name.)
+                    p.agg.n_nc_err += 1;
                 }
             } else {
                 e.op2 = (nc.nc_flags & NC_SelfRef) as u8;
@@ -1320,6 +1323,31 @@ pub fn sqlite3_resolve_expr_names(p: &mut Parse, nc: &mut NameContext, e: &mut E
     Ok(())
 }
 
+/// `sqlite3ResolveExprNames(&sNC, p->pLimit)`: the LIMIT and the OFFSET
+/// are the operands of one `TK_LIMIT` node, walked in one go — an error
+/// the walk of the LIMIT went on after (a call's) leaves the OFFSET to be
+/// walked with it recorded.
+pub fn sqlite3_resolve_limit(
+    p: &mut Parse,
+    nc: &mut NameContext,
+    limit: &mut Expr,
+    offset: Option<&mut Expr>,
+) -> Result<()> {
+    let saved_err = core::mem::take(&mut p.agg.n_nc_err);
+    let mut r = resolve_expr_step(p, nc, limit);
+    if r.is_ok()
+        && let Some(o) = offset
+    {
+        r = resolve_expr_step(p, nc, o);
+    }
+    let n_err = core::mem::replace(&mut p.agg.n_nc_err, saved_err);
+    r?;
+    if n_err > 0 {
+        return Err(pending_error(p));
+    }
+    Ok(())
+}
+
 /// `sqlite3ResolveSelfReference` of a `CREATE INDEX` term (`NC_IdxExpr`) or
 /// partial-index WHERE clause (`NC_PartIdx`) for the errors only that
 /// resolution raises — unknown columns, the `.` operator, "parameters /
@@ -1336,7 +1364,7 @@ pub fn check_index_self_ref(
     crate::sql::ast::walk_shallow(e, &mut |x| {
         risky |= matches!(
             x,
-            A::Parameter(_)
+            A::Parameter(_, _)
                 | A::Subquery(_)
                 | A::Exists { .. }
                 | A::InSelect { .. }
@@ -1351,7 +1379,8 @@ pub fn check_index_self_ref(
     // land in its program; the subquery is an error anyway).
     let mut x = super::select::sqlite3_run_parser(p, |p| expr_from_ast(e, &mut p.vars))?;
     // sqlite3 reports the errors of a function call of an index (misuse,
-    // non-deterministic) with no source position.
+    // non-deterministic) with no source position (`EP_FromDDL`, set on
+    // TK_FUNCTION nodes for a table outside TEMP: NC_FromDDL).
     fn no_func_offsets(e: &mut Expr) {
         if e.op == TK_FUNCTION {
             e.flags |= EP_Reduced;
@@ -1367,7 +1396,9 @@ pub fn check_index_self_ref(
                 .for_each(|it| no_func_offsets(&mut it.p_expr));
         }
     }
-    no_func_offsets(&mut x);
+    if tab.i_db != 1 {
+        no_func_offsets(&mut x);
+    }
     let mut src = SrcList {
         a: alloc::vec![SrcItem {
             z_name: tab.name.clone(),

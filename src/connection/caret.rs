@@ -58,7 +58,7 @@ pub(super) fn locate(stmt: &Statement, sql: &str, e: Error) -> Error {
                                 usize::from(table.is_some()) + usize::from(schema.is_some());
                             qualifier_start(sql, s as usize, quals)
                         }),
-                        Expr::Parameter(p) => toks
+                        Expr::Parameter(p, _) => toks
                             .iter()
                             .find(|t| matches!(&t.token, crate::sql::token::Token::Param(q) if q == p))
                             .map(|t| t.start),
@@ -231,21 +231,50 @@ fn locate_column(stmt: &Statement, sql: &str, msg: &str) -> Option<usize> {
     }
     let mut refs = Refs::default();
     refs.statement(stmt);
+    // (A CHECK constraint or a partial index ignores the database of a
+    // `db.tbl.col` reference: the message names `tbl.col`.)
+    let quals = name.matches('.').count();
+    let ignored_db = |c: &Expr| match c {
+        Expr::Column {
+            schema: Some(_),
+            table,
+            column,
+            ..
+        } if quals == 1 => spelled(
+            &Expr::Column {
+                schema: None,
+                table: table.clone(),
+                column: column.clone(),
+                quoted: false,
+                span: crate::sql::ast::Span::none(),
+            },
+            name,
+        ),
+        _ => false,
+    };
     refs.columns
         .iter()
-        .filter(|(c, _, _)| spelled(c, name))
-        .filter_map(|(c, on, rank)| match c {
-            Expr::Column { span, .. } => span.0.map(|(s, _)| (rank, s as usize, *on)),
-            _ => None,
+        .filter_map(|(c, on, rank)| {
+            let q = if spelled(c, name) {
+                quals
+            } else if ignored_db(c) {
+                2
+            } else {
+                return None;
+            };
+            match c {
+                Expr::Column { span, .. } => span.0.map(|(s, _)| (rank, s as usize, *on, q)),
+                _ => None,
+            }
         })
         .min_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)))
-        .map(|(_, s, on)| {
+        .map(|(_, s, on, q)| {
             if on {
                 NO_OFFSET
             } else {
                 // The span covers the column name; SQLite points at the start
                 // of the whole dotted reference.
-                qualifier_start(sql, s, name.matches('.').count())
+                qualifier_start(sql, s, q)
             }
         })
         .or_else(|| {

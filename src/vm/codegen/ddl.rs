@@ -209,10 +209,15 @@ pub(super) fn z_sql(p: &Parse) -> Result<&str> {
 /// (whose list starts at byte `start` of [`z_sql`]), with its offset in the
 /// prepared text: the expression's, or a parameter's (the first in the
 /// list: graphitesql's parse tree keeps no position for one).
-fn pk_term_error(p: &Parse, e: Error, start: usize) -> Error {
+///
+/// `temp`: the table is TEMP's, whose calls carry their position (no
+/// NC_FromDDL).
+fn pk_term_error(p: &Parse, e: Error, start: usize, temp: bool) -> Error {
     match super::resolve::error_with_offset(p, e) {
         // (As for a CREATE INDEX term: no position.)
-        Error::ErrorAt(m, _) if m.starts_with("non-deterministic") => Error::ErrorAt(m, usize::MAX),
+        Error::ErrorAt(m, _) if m.starts_with("non-deterministic") && !temp => {
+            Error::ErrorAt(m, usize::MAX)
+        }
         Error::ErrorAt(m, mut o) if o != usize::MAX => {
             // A `tbl.col` reference was recorded at its column name; the
             // error lands on the qualifier.
@@ -665,11 +670,96 @@ pub(super) fn located_error_offset(p: &Parse) -> super::resolve::ErrOffset {
     }
 }
 
+/// The part of `e` that resolving it once an error is recorded still
+/// visits (`None`: nothing). `resolveExprStep` stops the walk at the first
+/// node that reaches its end (`pParse->nErr ? WRC_Abort`): only a node that
+/// acts before that does anything — a name is looked up (the walk goes on),
+/// a subquery or a parameter raises its error (the walk stops after it),
+/// and a call (`->` / `->>` are calls) runs its checks, then walks its
+/// arguments until one stops it (made NULL from there), and lets the walk
+/// go on (`WRC_Prune`).
+fn after_error_part(e: &ast::Expr) -> Option<ast::Expr> {
+    /// `(the part visited, whether the walk stops there)`.
+    fn walk(e: &ast::Expr) -> (Option<ast::Expr>, bool) {
+        let mut e = e;
+        while let ast::Expr::Paren(x) = e {
+            e = x;
+        }
+        match e {
+            ast::Expr::Column { .. } => (Some(e.clone()), false),
+            ast::Expr::Subquery(_)
+            | ast::Expr::Exists { .. }
+            | ast::Expr::InSelect { .. }
+            | ast::Expr::Parameter(_, _) => (Some(e.clone()), true),
+            ast::Expr::Function {
+                name,
+                distinct,
+                args: a,
+                star,
+                filter,
+                order_by,
+                over,
+                span,
+            } if !name.eq_ignore_ascii_case("raise") => (
+                Some(ast::Expr::Function {
+                    name: name.clone(),
+                    distinct: *distinct,
+                    args: args(a),
+                    star: *star,
+                    filter: filter.clone(),
+                    order_by: order_by.clone(),
+                    over: over.clone(),
+                    span: *span,
+                }),
+                false,
+            ),
+            ast::Expr::Binary {
+                op: op @ (ast::BinaryOp::JsonExtract | ast::BinaryOp::JsonExtractText),
+                left,
+                right,
+            } => {
+                let mut v = args(&[(**left).clone(), (**right).clone()]);
+                let r = v.pop().expect("two");
+                let l = v.pop().expect("two");
+                (
+                    Some(ast::Expr::Binary {
+                        op: *op,
+                        left: alloc::boxed::Box::new(l),
+                        right: alloc::boxed::Box::new(r),
+                    }),
+                    false,
+                )
+            }
+            _ => (None, true),
+        }
+    }
+    // A call's arguments, NULL from the one that stops the walk on.
+    fn args(list: &[ast::Expr]) -> Vec<ast::Expr> {
+        let mut stopped = false;
+        list.iter()
+            .map(|a| {
+                if stopped {
+                    return ast::Expr::literal(ast::Literal::Null);
+                }
+                let (x, stop) = walk(a);
+                stopped = stop;
+                x.unwrap_or(ast::Expr::literal(ast::Literal::Null))
+            })
+            .collect()
+    }
+    walk(e).0
+}
+
 /// The name resolution of `sqlite3EndTable`: the CHECK constraints
 /// (`NC_IsCheck`), then each generated column's expression (`NC_GenCol`),
 /// by `sqlite3ResolveSelfReference`. The authorizer sees the column reads
 /// and function calls.
-fn end_table_resolve(p: &mut Parse, tab: &Table) -> Result<()> {
+///
+/// `after_error`: an error is already recorded (an unknown table option),
+/// so `resolveExprStep` stops the walk after the first node it visits
+/// (`pParse->nErr ? WRC_Abort`): only the first expression is resolved,
+/// as far as that walk goes (see [`after_error_part`]).
+fn end_table_resolve(p: &mut Parse, tab: &Table, after_error: bool) -> Result<()> {
     use super::resolve::{NC_GenCol, NC_IsCheck, NameContext, sqlite3_resolve_expr_names};
     use super::tree::{SrcItem, SrcList};
     let tab_rc = Rc::new(tab.clone());
@@ -679,8 +769,23 @@ fn end_table_resolve(p: &mut Parse, tab: &Table) -> Result<()> {
             .filter_map(|c| c.generated.as_ref())
             .map(|e| (e, NC_GenCol)),
     );
+    let exprs: Vec<(Option<ast::Expr>, u32)> = if after_error {
+        exprs
+            .take(1)
+            .map(|(e, f)| (after_error_part(e), f))
+            .collect()
+    } else {
+        exprs.map(|(e, f)| (Some(e.clone()), f)).collect()
+    };
     for (e, flags) in exprs {
-        let mut x = super::tree::expr_from_ddl_ast(e, &mut p.vars)?;
+        let Some(e) = e else { continue };
+        // (A TEMP table's expressions keep their positions: no
+        // NC_FromDDL.)
+        let mut x = if tab.i_db == 1 {
+            super::tree::expr_from_ast(&e, &mut p.vars)?
+        } else {
+            super::tree::expr_from_ddl_ast(&e, &mut p.vars)?
+        };
         let mut src = SrcList {
             a: alloc::vec![SrcItem {
                 z_name: tab.name.clone(),
@@ -694,7 +799,9 @@ fn end_table_resolve(p: &mut Parse, tab: &Table) -> Result<()> {
             nc_flags: flags | super::resolve::NC_IsDDL,
         };
         if let Err(e) = sqlite3_resolve_expr_names(p, &mut nc, &mut x) {
-            p.err_offset = located_error_offset(p);
+            if tab.i_db != 1 {
+                p.err_offset = located_error_offset(p);
+            }
             return Err(e);
         }
     }
@@ -774,12 +881,30 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
     // The rest of the statement parses after sqlite3StartTable: the parse
     // actions of the columns and constraints before its syntax error run
     // first (sqlite3AddColumn, sqlite3AddCollateType, …).
-    if let Some((dm, _)) = &ct.deferred_error {
+    // (A parse action's error on the new table comes first.)
+    let pending = if ct.table_action_error.is_some() {
+        &ct.table_action_error
+    } else {
+        &ct.deferred_error
+    };
+    if let Some((dm, _)) = pending {
         if !ct.columns.is_empty() {
             let mut attempts = Vec::new();
             let max_col = usize::try_from(p.ddl.column_limit).unwrap_or(0);
             use crate::vm::schema::TableError;
-            match crate::vm::schema::build_table(ct, 0, &mut attempts, Some(&*p), max_col) {
+            let mut built =
+                crate::vm::schema::build_table(ct, 0, &mut attempts, Some(&*p), max_col);
+            // (The parse actions ran before sqlite3EndTable's checks of the
+            // STRICT / WITHOUT ROWID options: the table as they built it.)
+            if matches!(built, Err(TableError::End(_))) && (ct.strict || ct.without_rowid) {
+                let mut plain = ct.clone();
+                plain.strict = false;
+                plain.without_rowid = false;
+                attempts.clear();
+                built =
+                    crate::vm::schema::build_table(&plain, 0, &mut attempts, Some(&*p), max_col);
+            }
+            match built {
                 // sqlite3CreateIndex resolves the terms of the constraint
                 // (NC_IdxExpr) before refusing its expression.
                 Ok(tab) if dm == "expressions prohibited in PRIMARY KEY and UNIQUE constraints" => {
@@ -788,7 +913,7 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
                     for t in terms {
                         let id;
                         let e = match &t {
-                            ast::Expr::Literal(ast::Literal::Str(z)) => {
+                            ast::Expr::Literal(ast::Literal::Str(z), _) => {
                                 id = ast::Expr::Column {
                                     schema: None,
                                     table: None,
@@ -804,7 +929,7 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
                         let r = resolve_self_reference_expr(p, &tab, x, super::resolve::NC_IdxExpr);
                         // (An error the walk went on after still fails it.)
                         if let Some(e) = r.err().or_else(|| p.z_err_msg.clone().map(Error::Error)) {
-                            return Err(pk_term_error(p, e, start));
+                            return Err(pk_term_error(p, e, start, i_db == 1));
                         }
                     }
                 }
@@ -822,7 +947,7 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
                 _ => {}
             }
         }
-        raise_deferred(&ct.deferred_error)?;
+        raise_deferred(pending)?;
     }
     if let Some(select) = &ct.as_select {
         // CREATE TABLE … AS SELECT: no column list, no implied indexes.
@@ -885,7 +1010,7 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
     tab.i_db = i_db;
     // A resolution error does not stop sqlite3EndTable: the generated-column
     // count's error replaces it.
-    let resolved = end_table_resolve(p, &tab);
+    let resolved = end_table_resolve(p, &tab, bad_option.is_some());
     if !crate::vm::schema::has_non_generated_column(&tab) {
         let msg = String::from("must have at least one non-generated column");
         p.z_err_msg = Some(msg.clone());
@@ -1018,7 +1143,7 @@ fn auth_resolve_self_ref(p: &mut Parse, tab: &Table, e: &mut ast::Expr) -> Resul
             _ => true,
         };
         if !allowed {
-            *x = ast::Expr::Literal(ast::Literal::Null);
+            *x = ast::Expr::literal(ast::Literal::Null);
             ignored = true;
             continue;
         }
@@ -1073,8 +1198,8 @@ fn children_mut<'a>(e: &'a mut ast::Expr, out: &mut Vec<&'a mut ast::Expr>) {
                 out.push(e);
             }
         }
-        Expr::Literal(_)
-        | Expr::Parameter(_)
+        Expr::Literal(_, _)
+        | Expr::Parameter(_, _)
         | Expr::Column { .. }
         | Expr::Subquery(_)
         | Expr::Exists { .. } => {}
@@ -1267,7 +1392,7 @@ fn create_index_resolve(p: &mut Parse, tab: &Rc<Table>, ci: &ast::CreateIndex) -
         };
         let id;
         let e = match inner {
-            ast::Expr::Literal(ast::Literal::Str(z)) => {
+            ast::Expr::Literal(ast::Literal::Str(z), _) => {
                 id = ast::Expr::Column {
                     schema: None,
                     table: None,
@@ -1430,17 +1555,31 @@ fn create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> {
     }
     let ci = ci_auth.as_ref().unwrap_or(ci);
     // VM-parity-tails: "… prohibited in index expressions" and the like.
-    // The WHERE clause's error does not stop the terms' resolution (whose
-    // error then wins); the first term in error does.
+    // The WHERE clause's error does not stop the terms' resolution, but the
+    // walk of the first term then stops after its root node
+    // (`pParse->nErr ? WRC_Abort`): only a root that raises an error of its
+    // own (a name, a call, a subquery, a parameter) replaces it. The first
+    // term in error stops the loop.
     let mut err = None;
     if let Some(w) = &ci.where_clause
         && let Err(e) = super::resolve::check_index_self_ref(p, &tab, w, super::resolve::NC_PartIdx)
     {
         err = Some((e, p.z_err_msg.take(), p.err_offset));
     }
-    for t in &ci.columns {
-        if let Err(e) =
-            super::resolve::check_index_self_ref(p, &tab, &t.expr, super::resolve::NC_IdxExpr)
+    for (i, t) in ci.columns.iter().enumerate() {
+        let part;
+        let e = if err.is_some() {
+            match after_error_part(&t.expr) {
+                Some(x) if i == 0 => {
+                    part = x;
+                    &part
+                }
+                _ => break,
+            }
+        } else {
+            &t.expr
+        };
+        if let Err(e) = super::resolve::check_index_self_ref(p, &tab, e, super::resolve::NC_IdxExpr)
         {
             err = Some((e, p.z_err_msg.take(), p.err_offset));
             break;
@@ -1609,12 +1748,13 @@ pub fn sqlite3_create_view(p: &mut Parse, cv: &ast::CreateView) -> Result<()> {
         Some(&z_db),
     )? || !auth_check(p, code, Some(&cv.name), None, Some(&z_db))?
     {
-        return Ok(());
+        return raise_deferred(&cv.deferred_error);
     }
     if let Some(o) = find_table_obj_in(p, i_db, &cv.name) {
         if !cv.if_not_exists {
             return Err(already_exists(p, o, "view"));
         }
+        raise_deferred(&cv.deferred_error)?;
         p.code_verify_schema(i_db);
         sqlite3_force_not_read_only(p);
         return Ok(());
@@ -1625,6 +1765,9 @@ pub fn sqlite3_create_view(p: &mut Parse, cv: &ast::CreateView) -> Result<()> {
             cv.name
         )));
     }
+    // A parse error of the statement's last token (see
+    // `CreateView::deferred_error`) stands once sqlite3StartTable passes.
+    raise_deferred(&cv.deferred_error)?;
     // sqlite3FixSelect: a view outside TEMP references its own database only.
     let (name, ofs) = super::attach::create_name_token(z_sql(p)?, "view")
         .unwrap_or_else(|| (cv.name.clone(), usize::MAX));

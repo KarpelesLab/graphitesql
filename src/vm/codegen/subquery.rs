@@ -1130,7 +1130,29 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
         ue_list,
     });
     let sub = e.x_select.as_deref_mut().expect("subquery");
-    let r = if sub.sel_flags & SF_Expanded == 0 {
+    // An error the walk went on after (a function's, which the walk of its
+    // arguments and the operands around it does not stop): sqlite3SelectPrep
+    // still looks up the FROM terms (`selectExpander`), whose error replaces
+    // it, then stops (`pParse->nErr`).
+    // (An expanded one resolves its first result column's root node only,
+    // `pParse->nErr` aborting the walk after it: taken as nothing.)
+    let prior = (p.agg.n_nc_err > 0).then(|| p.z_err_msg.clone()).flatten();
+    let r = if let Some(m) = prior.clone().filter(|_| sub.sel_flags & SF_Expanded != 0) {
+        Err(Error::Error(m))
+    } else if let Some(m) = prior {
+        p.sq.expand_err = Some(Error::Error(m.clone()));
+        let r = super::select::sqlite3_select_expand(p, sub);
+        p.sq.expand_err = None;
+        match r {
+            Err(Error::Error(z)) if z != m => {
+                p.z_err_msg = Some(z.clone());
+                p.err_offset = super::resolve::ErrOffset::None;
+                Err(Error::Error(z))
+            }
+            Err(e) => Err(e),
+            Ok(()) => Err(Error::Error(m)),
+        }
+    } else if sub.sel_flags & SF_Expanded == 0 {
         sqlite3_select_prep_tree(p, sub)
     } else {
         sqlite3_resolve_select_names(p, sub)

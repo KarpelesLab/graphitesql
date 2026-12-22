@@ -5063,7 +5063,7 @@ impl crate::vm::vdbe::host::FuncHost for Connection {
         // pragmaVtabFilter's `PRAGMA [%Q.]name[=%s|=%Q]`: a numeric argument
         // is spliced as is, anything else as a quoted string.
         let value = arg.map(|v| {
-            Expr::Literal(match v {
+            Expr::literal(match v {
                 Value::Integer(i) => Literal::Integer(*i),
                 Value::Real(r) => Literal::Real(*r),
                 other => Literal::Str(crate::func::ops::to_text(other)),

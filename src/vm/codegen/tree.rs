@@ -854,7 +854,7 @@ fn unwrap_lag_lead_offset_guard(a: &ast::Expr) -> &ast::Expr {
         } if when_then.len() == 1
             && matches!(
                 **els,
-                ast::Expr::Literal(ast::Literal::Integer(1_000_000_000_000_000))
+                ast::Expr::Literal(ast::Literal::Integer(1_000_000_000_000_000), _)
             ) =>
         {
             &when_then[0].1
@@ -1073,14 +1073,23 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
         }
         return Ok(x);
     }
-    if matches!(e, A::Literal(_) | A::Parameter(_)) {
-        // SQLite's literal and variable tokens have offsets; graphite's AST
-        // keeps no span for them.
+    if let A::Literal(_, span) | A::Parameter(_, span) = e {
+        // A literal or variable token's offset (`tokenExpr`).
         let mut x = expr_literal_from_ast(e, vars)?;
-        if vars.from_ddl {
-            x.flags |= EP_FromDDL;
+        if x.op == TK_UMINUS {
+            // `-9223372036854775808`: the offset is the integer's.
+            if let Some(l) = x.p_left.as_deref_mut() {
+                set_token_offset(l, *span, vars);
+            }
+            if vars.from_ddl {
+                x.flags |= EP_FromDDL;
+            }
         } else {
-            x.w_i_ofst = -1;
+            set_token_offset(&mut x, *span, vars);
+            if x.op == TK_INTEGER && span.0.is_some() && !vars.from_ddl {
+                // A token with its offset (sqlite3ExprAlloc: EP_Leaf).
+                x.flags = (x.flags & !EP_TokenOnly) | EP_Leaf;
+            }
         }
         return Ok(x);
     }
@@ -1092,7 +1101,7 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
 fn expr_literal_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
     use ast::{Expr as A, Literal as L};
     Ok(match e {
-        A::Literal(l) => match l {
+        A::Literal(l, _) => match l {
             L::Null => Expr::leaf(TK_NULL),
             L::Integer(v) => {
                 if *v == i64::MIN {
@@ -1139,14 +1148,14 @@ fn expr_literal_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
             }
         },
         // `#N` of a nested parse (parse.y `expr ::= VARIABLE`): a register.
-        A::Parameter(crate::sql::token::Param::Named(z))
+        A::Parameter(crate::sql::token::Param::Named(z), _)
             if z.starts_with('#') && z.as_bytes().get(1).is_some_and(u8::is_ascii_digit) =>
         {
             let mut r = Expr::leaf(TK_REGISTER);
             r.i_table = z[1..].parse().unwrap_or(0);
             r
         }
-        A::Parameter(p) => {
+        A::Parameter(p, _) => {
             let mut v = Expr::leaf(TK_VARIABLE);
             v.i_column = vars.assign(p) as i16;
             v.u_token = Some("?".into());
@@ -1171,7 +1180,7 @@ fn expr_nonliteral_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
         A::Subquery { .. } => ast_subquery_expr(e, vars),
         A::Exists { .. } => ast_exists_expr(e, vars),
         A::InSelect { .. } => ast_in_select_expr(e, vars),
-        A::Literal(_) | A::Parameter(_) => unreachable!("literal"),
+        A::Literal(_, _) | A::Parameter(_, _) => unreachable!("literal"),
         // Spine nodes are built by `expr_wrap_from_ast`.
         A::Paren(_)
         | A::Unary { .. }

@@ -762,7 +762,7 @@ fn skip_collate(mut e: &Expr) -> &Expr {
 /// `sqlite3ExprIsInteger`.
 fn expr_int(e: &Expr) -> Option<i64> {
     match e {
-        Expr::Literal(Literal::Integer(v)) => Some(*v),
+        Expr::Literal(Literal::Integer(v), _) => Some(*v),
         Expr::Paren(x) => expr_int(x),
         Expr::Unary {
             op: UnaryOp::Negate,
@@ -1493,8 +1493,8 @@ impl<'a> R<'a> {
                     _ => false,
                 }
             }
-            (E::Literal(x), E::Literal(y)) => x == y,
-            (E::Parameter(x), E::Parameter(y)) => x == y,
+            (E::Literal(x, _), E::Literal(y, _)) => x == y,
+            (E::Parameter(x, _), E::Parameter(y, _)) => x == y,
             (E::Unary { op: o1, expr: e1 }, E::Unary { op: o2, expr: e2 }) => {
                 o1 == o2 && self.same(e1, e2)
             }
@@ -2580,7 +2580,7 @@ impl<'a> R<'a> {
                     e => e,
                 };
                 r = match e0 {
-                    Expr::Literal(crate::sql::ast::Literal::Str(z)) => {
+                    Expr::Literal(crate::sql::ast::Literal::Str(z), _) => {
                         self.column_ref(Some(key_of(e0)), &sc, None, None, z)
                     }
                     _ => self.expr(&t.expr, &sc),

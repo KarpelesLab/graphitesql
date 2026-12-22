@@ -754,6 +754,7 @@ pub fn code_raise(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
         p.z_err_msg = Some(String::from(
             "RAISE() may only be used within a trigger-program",
         ));
+        p.hex_err = None;
         return Ok(target);
     }
     if e.aff_expr == OE_ABORT {
@@ -778,7 +779,7 @@ pub fn code_raise(p: &mut Parse, e: &Expr, target: i32) -> Result<i32> {
 /// hands `RAISE(…)` over as a `raise(action [, message])` call.
 pub fn raise_from_ast(args: &[ast::Expr], vars: &mut VarList) -> Result<Expr> {
     let action = match args.first() {
-        Some(ast::Expr::Literal(ast::Literal::Str(s))) => s.as_str(),
+        Some(ast::Expr::Literal(ast::Literal::Str(s), _)) => s.as_str(),
         // The parser hands RAISE over in this exact shape.
         _ => return Err(super::internal_error("malformed RAISE")),
     };

@@ -602,6 +602,8 @@ fn hex_too_big(p: &mut Parse, e: &Expr) {
     if let Some(m) = &e.u_token {
         let ofs = usize::try_from(e.w_i_ofst).unwrap_or(usize::MAX);
         p.hex_err = Some((m.clone(), ofs));
+        // (sqlite3ErrorMsg: it replaces an earlier coding error.)
+        p.z_err_msg = None;
     }
 }
 
@@ -665,19 +667,19 @@ fn value_from_expr(
             // Only a hex literal negates to this (a decimal -2^63 folds into
             // the literal): valueFromExpr does not fold a negated hex literal,
             // and the generic negation of SMALLEST_INT64 is a real.
-            A::Literal(L::Integer(i64::MIN)) => {
+            A::Literal(L::Integer(i64::MIN), _) => {
                 m.set_real(9223372036854775808.0);
                 if aff != SQLITE_AFF_BLOB {
                     m.apply_affinity(aff);
                 }
             }
-            A::Literal(L::Integer(i)) => {
+            A::Literal(L::Integer(i), _) => {
                 m.set_int(i.wrapping_neg());
                 if aff != SQLITE_AFF_BLOB {
                     m.apply_affinity(aff);
                 }
             }
-            A::Literal(L::Real(r)) => {
+            A::Literal(L::Real(r), _) => {
                 // A TK_FLOAT becomes a MEM_Real before the affinity, so TEXT
                 // renders it with "%!.15g"; an over-long TK_INTEGER (lexed
                 // as a real) stays "-" and the token's text.
@@ -711,8 +713,8 @@ fn value_from_expr(
                 return Ok(Some(v));
             }
         },
-        A::Literal(L::Null) => m.set_null(),
-        A::Literal(L::Integer(i)) => {
+        A::Literal(L::Null, _) => m.set_null(),
+        A::Literal(L::Integer(i), _) => {
             // The placeholder of a hex literal over 64 bits stays its text.
             if *i == 0
                 && let Some(t) = int_tok
@@ -727,7 +729,7 @@ fn value_from_expr(
                 m.apply_affinity(aff);
             }
         }
-        A::Literal(L::Real(r)) => {
+        A::Literal(L::Real(r), _) => {
             // A TK_FLOAT becomes a MEM_Real before the affinity, so TEXT
             // renders it with "%!.15g"; an over-long TK_INTEGER (lexed as a
             // real) stays the token's text.
@@ -743,14 +745,14 @@ fn value_from_expr(
                 m.apply_affinity(aff);
             }
         }
-        A::Literal(L::Str(z)) => {
+        A::Literal(L::Str(z), _) => {
             m.set_str(z.as_bytes());
             if aff != SQLITE_AFF_BLOB {
                 m.apply_affinity(aff);
             }
         }
-        A::Literal(L::Blob(b)) => m.set_blob(b),
-        A::Literal(L::Boolean(b)) => {
+        A::Literal(L::Blob(b), _) => m.set_blob(b),
+        A::Literal(L::Boolean(b), _) => {
             m.set_int(i64::from(*b));
             m.apply_affinity(aff);
         }
@@ -1267,6 +1269,8 @@ fn code_target_vector(p: &mut Parse, _x: &Expr, target: i32) -> Result<i32> {
 /// `finish_coding` unless a later error is returned first.
 pub(super) fn soft_error(p: &mut Parse, msg: alloc::string::String) {
     p.z_err_msg = Some(msg);
+    // (It replaces an earlier "hex literal too big".)
+    p.hex_err = None;
 }
 
 /// The `TK_SELECT | TK_EXISTS` arm of [`sqlite3_expr_code_target`], in a frame of its own

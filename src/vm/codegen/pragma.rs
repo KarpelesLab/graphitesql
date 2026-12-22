@@ -336,7 +336,7 @@ const SQLITE_JUMPIFNULL: u8 = 0x10;
 /// a number is rendered from its value. `None` for shapes the grammar does
 /// not produce.
 fn pragma_right_tok(e: &Expr, tok: Option<&str>) -> Option<String> {
-    let num = |e: &Expr| matches!(e, Expr::Literal(Literal::Integer(_) | Literal::Real(_)));
+    let num = |e: &Expr| matches!(e, Expr::Literal(Literal::Integer(_) | Literal::Real(_), _));
     match (e, tok) {
         // `plus_num ::= PLUS number`: the token without its sign.
         (
@@ -355,7 +355,7 @@ fn pragma_right_tok(e: &Expr, tok: Option<&str>) -> Option<String> {
             Some(t),
         ) if num(expr) => Some(format!("-{t}")),
         // (NULL is a keyword `nm` does not take.)
-        (Expr::Literal(Literal::Null), _) => None,
+        (Expr::Literal(Literal::Null, _), _) => None,
         (
             Expr::Column {
                 schema: None,
@@ -379,19 +379,23 @@ fn pragma_right(e: &Expr) -> Option<String> {
             column,
             ..
         } => Some(column.clone()),
-        Expr::Literal(Literal::Str(s)) => Some(s.clone()),
-        Expr::Literal(Literal::Integer(n)) if *n >= 0 => Some(format!("{n}")),
-        Expr::Literal(Literal::Boolean(b)) => Some(String::from(if *b { "true" } else { "false" })),
-        Expr::Literal(Literal::Null) => Some(String::from("NULL")),
+        Expr::Literal(Literal::Str(s), _) => Some(s.clone()),
+        Expr::Literal(Literal::Integer(n), _) if *n >= 0 => Some(format!("{n}")),
+        Expr::Literal(Literal::Boolean(b), _) => {
+            Some(String::from(if *b { "true" } else { "false" }))
+        }
+        Expr::Literal(Literal::Null, _) => Some(String::from("NULL")),
         // (The token text of a real literal is not kept: its shortest
         // round-trip rendering.)
-        Expr::Literal(Literal::Real(r)) if *r >= 0.0 && r.is_finite() => Some(format!("{r}")),
+        Expr::Literal(Literal::Real(r), _) if *r >= 0.0 && r.is_finite() => Some(format!("{r}")),
         Expr::Unary {
             op: UnaryOp::Negate,
             expr,
         } => match &**expr {
-            Expr::Literal(Literal::Integer(n)) if *n >= 0 => Some(format!("-{n}")),
-            Expr::Literal(Literal::Real(r)) if *r >= 0.0 && r.is_finite() => Some(format!("-{r}")),
+            Expr::Literal(Literal::Integer(n), _) if *n >= 0 => Some(format!("-{n}")),
+            Expr::Literal(Literal::Real(r), _) if *r >= 0.0 && r.is_finite() => {
+                Some(format!("-{r}"))
+            }
             _ => None,
         },
         _ => None,
@@ -1998,12 +2002,12 @@ fn value_from_expr(e: &Expr, affinity: u8) -> Option<crate::vm::vdbe::mem::Mem> 
     }
     // Negative numbers in a single step (TK_UMINUS of TK_INTEGER/TK_FLOAT).
     let (lit, neg) = match e {
-        Expr::Literal(l) => (Some(l), false),
+        Expr::Literal(l, _) => (Some(l), false),
         Expr::Unary {
             op: UnaryOp::Negate,
             expr,
         } => match skip_paren(expr) {
-            Expr::Literal(l @ (Literal::Integer(_) | Literal::Real(_))) => (Some(l), true),
+            Expr::Literal(l @ (Literal::Integer(_) | Literal::Real(_)), _) => (Some(l), true),
             _ => (None, true),
         },
         _ => (None, false),
@@ -2080,10 +2084,10 @@ fn pragma_integrity_check(
             }) => {
                 matches!(
                     &**expr,
-                    Expr::Literal(Literal::Integer(_) | Literal::Real(_))
+                    Expr::Literal(Literal::Integer(_) | Literal::Real(_), _)
                 )
             }
-            Some(Expr::Literal(Literal::Integer(_) | Literal::Real(_))) => true,
+            Some(Expr::Literal(Literal::Integer(_) | Literal::Real(_), _)) => true,
             _ => false,
         };
         let tok = if numeric {

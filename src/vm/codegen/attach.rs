@@ -30,7 +30,7 @@ fn attach_arg(p: &mut Parse, e: &Expr) -> Result<super::tree::Expr> {
             table: None,
             column,
             ..
-        } => Expr::Literal(Literal::Str(column.clone())),
+        } => Expr::literal(Literal::Str(column.clone())),
         _ => e.clone(),
     };
     // A parse action: a multi-row VALUES co-routine lands in the program.
@@ -108,7 +108,7 @@ pub fn sqlite3_attach(
     // The authorizer's argument: the file name, when it is a string
     // (`pAuthArg->op==TK_STRING`, after resolveAttachExpr).
     let z_auth = match strip_parens(file) {
-        Expr::Literal(Literal::Str(z)) => Some(z.clone()),
+        Expr::Literal(Literal::Str(z), _) => Some(z.clone()),
         Expr::Column {
             schema: None,
             table: None,
@@ -120,7 +120,7 @@ pub fn sqlite3_attach(
     let file = attach_arg(p, file)?;
     let name = match name_expr {
         Some(e) => attach_arg(p, e)?,
-        None => attach_arg(p, &Expr::Literal(Literal::Str(String::from(name))))?,
+        None => attach_arg(p, &Expr::literal(Literal::Str(String::from(name))))?,
     };
     let key = match key {
         Some(e) => Some(attach_arg(p, e)?),
@@ -143,7 +143,7 @@ pub fn sqlite3_detach(p: &mut Parse, name: &str) -> Result<()> {
     if !auth_attach(p, super::auth::action::DETACH, Some(name))? {
         return Ok(());
     }
-    let name = attach_arg(p, &Expr::Literal(Literal::Str(String::from(name))))?;
+    let name = attach_arg(p, &Expr::literal(Literal::Str(String::from(name))))?;
     code_attach(p, DETACH_FUNC, 1, [None, None, Some(name)], 0)
 }
 
@@ -280,7 +280,7 @@ impl<'a> DbFixer<'a> {
                 return;
             }
             err = match x {
-                Expr::Parameter(_) => Some(format!("{} cannot use variables", self.z_type)),
+                Expr::Parameter(_, _) => Some(format!("{} cannot use variables", self.z_type)),
                 Expr::Subquery(s) | Expr::Exists { select: s, .. } => self.fix_select(s),
                 Expr::InSelect { select, .. } => self.fix_select(select),
                 // The parts of a call that are not its arguments: the

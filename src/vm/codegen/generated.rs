@@ -110,12 +110,12 @@ pub fn sqlite3_column_gen_expr(p: &mut Parse, tab: &Table, i_col: usize) -> Resu
 pub fn gen_value_expr(g: &ast::Expr) -> Option<&ast::Expr> {
     use ast::{Expr as A, Literal as L, UnaryOp as U};
     match g {
-        A::Literal(_) => Some(g),
+        A::Literal(_, _) => Some(g),
         A::Paren(inner) => gen_value_expr(inner).map(|_| g),
         A::Unary {
             op: U::Negate,
             expr,
-        } if matches!(&**expr, A::Literal(L::Integer(_) | L::Real(_))) => Some(g),
+        } if matches!(&**expr, A::Literal(L::Integer(_) | L::Real(_), _)) => Some(g),
         _ => None,
     }
 }

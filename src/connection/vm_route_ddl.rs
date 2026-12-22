@@ -61,12 +61,23 @@ fn statement_text(sql: &str, explain: bool) -> (String, usize) {
     // inside the body has its own END); everything else just before the
     // first `;` (trailing comments included: ALTER TABLE ADD COLUMN keeps
     // them), less trailing white space.
+    // (A `begin` / `end` naming the trigger or its table — after TRIGGER,
+    // EXISTS, ON or `.`, or before `.` — is a name.)
     let mut is_trigger = false;
     let mut depth = 0usize;
     let mut end = sql.len();
-    for (n, t) in toks.enumerate() {
+    let mut prev: Option<&crate::sql::token::Spanned> = None;
+    let mut toks = toks.enumerate().peekable();
+    while let Some((n, t)) = toks.next() {
         if n < 2 && word(t, "trigger") && word(first, "create") {
             is_trigger = true;
+        }
+        let name = prev.is_some_and(|p| {
+            word(p, "trigger") || word(p, "exists") || word(p, "on") || p.token == Token::Dot
+        }) || toks.peek().is_some_and(|(_, x)| x.token == Token::Dot);
+        prev = Some(t);
+        if is_trigger && name && depth == 0 {
+            continue;
         }
         if is_trigger {
             if word(t, "begin") || word(t, "case") {

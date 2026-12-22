@@ -641,6 +641,14 @@ pub struct CreateTable {
     /// empty when the constraint has none), term by term. SQLite builds the
     /// constraint's implied index with these collations.
     pub key_collations: Vec<Vec<Option<String>>>,
+    // Parser-parity (appended field):
+    /// An error of a parse action on the new table (`sqlite3AddPrimaryKey`,
+    /// `sqlite3CreateIndex` for a PRIMARY KEY / UNIQUE constraint, …), as
+    /// `(message, byte offset)`: raised (in place of
+    /// [`deferred_error`](Self::deferred_error)) once the table is known to
+    /// be new. With `IF NOT EXISTS` naming an existing table those actions
+    /// do nothing, and `deferred_error` is what SQLite reports.
+    pub table_action_error: Option<(String, Option<usize>)>,
 }
 
 /// A column definition in `CREATE TABLE`.
@@ -787,6 +795,13 @@ pub struct CreateView {
     pub columns: Vec<String>,
     /// The view's `SELECT`.
     pub select: Box<Select>,
+    // Parser-parity (appended field):
+    /// An error a reduction of the statement's last token raised, as
+    /// `(message, byte offset)`: `sqlite3CreateView` runs from the
+    /// reduction that same token triggers next, so its own checks (unknown
+    /// database, the view already exists, …) replace it; the compiler
+    /// raises this once they pass.
+    pub deferred_error: Option<(String, Option<usize>)>,
 }
 
 /// A `CREATE VIRTUAL TABLE [IF NOT EXISTS] name USING module[(arg, …)]`
@@ -1066,8 +1081,8 @@ impl Expr {
                     f(e);
                 }
             }
-            Expr::Literal(_)
-            | Expr::Parameter(_)
+            Expr::Literal(_, _)
+            | Expr::Parameter(_, _)
             | Expr::Column { .. }
             | Expr::Subquery(_)
             | Expr::Exists { .. } => {}
@@ -1102,8 +1117,8 @@ impl Expr {
     #[inline(never)]
     fn clone_other(&self) -> Self {
         match self {
-            Expr::Literal(l) => Expr::Literal(l.clone()),
-            Expr::Parameter(p) => Expr::Parameter(p.clone()),
+            Expr::Literal(l, span) => Expr::Literal(l.clone(), *span),
+            Expr::Parameter(p, span) => Expr::Parameter(p.clone(), *span),
             Expr::Column {
                 schema,
                 table,
@@ -1269,10 +1284,13 @@ pub fn walk_shallow<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
 /// A scalar expression.
 #[derive(Debug, PartialEq)]
 pub enum Expr {
-    /// A literal value.
-    Literal(Literal),
-    /// A bound parameter.
-    Parameter(Param),
+    /// A literal value, with the source byte span of its token when parsed
+    /// from SQL text (the shell's error caret points at it); synthetic
+    /// literals carry [`Span::none`]. The span does not affect equality.
+    Literal(Literal, Span),
+    /// A bound parameter, with the source byte span of its token (as for
+    /// [`Literal`](Self::Literal)).
+    Parameter(Param, Span),
     /// A column reference, optionally table-qualified.
     Column {
         /// `schema.` qualifier of a three-part `schema.table.column` reference,
@@ -1424,6 +1442,20 @@ pub enum Expr {
         /// `NOT IN`?
         negated: bool,
     },
+}
+
+impl Expr {
+    /// A literal with no source position ([`Expr::Literal`] with
+    /// [`Span::none`]).
+    pub fn literal(l: Literal) -> Expr {
+        Expr::Literal(l, Span::none())
+    }
+
+    /// A bound parameter with no source position ([`Expr::Parameter`] with
+    /// [`Span::none`]).
+    pub fn parameter(p: Param) -> Expr {
+        Expr::Parameter(p, Span::none())
+    }
 }
 
 /// A literal value in an expression.

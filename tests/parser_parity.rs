@@ -396,6 +396,69 @@ const CURATED: &[&str] = &[
     "CREATE TEMP TRIGGER r9 INSTEAD OF DELETE ON main.t1 BEGIN SELECT 1; END;",
     "DETACH DATABASE (a);",
     "EXPLAIN VACUUM temp INTO a;",
+    // `#N` leaves a NULL expression: the reductions of its trigger token
+    // that do not look at it still run, and replace its error.
+    "SELECT 1 ORDER BY 1 UNION SELECT #1;",
+    "CREATE TEMP TRIGGER main.r9 AFTER INSERT ON t1 WHEN #1 BEGIN SELECT 1; END;",
+    "UPDATE t1 SET (a, b) = 1 <= #1;",
+    "CREATE VIEW v9 AS SELECT ?1, #1;",
+    "CREATE TRIGGER r9 AFTER INSERT ON t1 BEGIN UPDATE main.t2 SET a = #1; END;",
+    // CREATE VIEW's checks replace an error of its last token's reductions.
+    "CREATE VIEW nosuch.v9 AS SELECT * FROM t1 USING (a);",
+    "CREATE VIEW v1 AS SELECT * FROM t1 USING (a);",
+    "CREATE VIEW nosuch.v9 AS SELECT 1 + #1;",
+    "CREATE VIEW nosuch.v9 AS SELECT 1 ORDER BY 1 UNION SELECT 2;",
+    "CREATE VIEW nosuch.v9 AS SELECT 1 FROM t1 WINDOW a AS (b);",
+    // Window names are matched as written, quotes included.
+    "SELECT count(*) OVER \"w\" FROM t1 WINDOW w AS ();",
+    "SELECT count(*) OVER [w] FROM t1 WINDOW [w] AS (), x AS ([w] ORDER BY a);",
+    "SELECT count(*) OVER x FROM t1 WINDOW `w` AS (), x AS (\"w\");",
+    // IF NOT EXISTS naming an existing table: the new table's parse
+    // actions do nothing (UNIQUE's NULLS check comes first).
+    "CREATE TABLE IF NOT EXISTS t3 ( d , UNIQUE ( 1 + 1 ) ) z;",
+    "CREATE TABLE IF NOT EXISTS t3 ( d , UNIQUE ( (SELECT 1) ) );",
+    "CREATE TABLE IF NOT EXISTS t1 ( a b DEFAULT ( ?1 ) , FOREIGN KEY ( a ) nosuch );",
+    "CREATE TABLE IF NOT EXISTS t1 ( a , UNIQUE ( a NULLS LAST ) );",
+    "CREATE TABLE IF NOT EXISTS t1 ( a , PRIMARY KEY ( a NULLS LAST ) );",
+    // VALUES co-routine rows: IS / IS NOT is not constant, `x IN ()` is,
+    // and a row value coded there is misused.
+    "INSERT INTO t1 VALUES ( ? ) , ( CURRENT_TIME ) , ( 1, 2, 3 IS 4 );",
+    "VALUES ( 1, 2 ) , ( ?3 IN ( ) ) , ( ?0 );",
+    "VALUES ( ?1 ) , ( ( 1 , 2 ) ) , ( #1 );",
+    // After an unknown table option only the start of the first CHECK is
+    // resolved.
+    "CREATE TABLE q ( b , CHECK ( z COLLATE nocase ) ) a;",
+    "CREATE TABLE q ( b , CHECK ( z ) ) a;",
+    "CREATE TABLE q ( a , CHECK ( y -> 1 ) ) c;",
+    "CREATE TABLE q ( a , CHECK ( abs(y + ?) ) ) c;",
+    // Only INDEX may follow CREATE UNIQUE; OVER after `)` is the keyword.
+    "CREATE UNIQUE TABLE x(a);",
+    "CREATE TABLE x9 ( a ) OVER WITHOUT b;",
+    // A call's error does not stop the walk: a later FROM lookup replaces
+    // it; the OFFSET is walked with the LIMIT.
+    "EXPLAIN DETACH b ( (SELECT * FROM nosuch) ORDER BY 1 );",
+    "EXPLAIN DETACH DATABASE b ( DISTINCT EXISTS ( SELECT INDEXED . * ) ORDER BY 1 );",
+    "SELECT abs(1,2) + (SELECT 1 FROM t1 WHERE nosuchcol);",
+    "EXPLAIN SELECT 1 FROM t1 LIMIT abs(1,2) OFFSET d ( * ) FILTER ( WHERE 1 ) OVER ( );",
+    // A partial index's WHERE is resolved first; a term's walk then stops
+    // at its first node.
+    "CREATE INDEX i9 ON t3 ( x + (SELECT 1) ) WHERE nosuch;",
+    "CREATE INDEX i9 ON t3 ( (SELECT 1) ) WHERE nosuch;",
+    "CREATE INDEX i9 ON t3 ( x ) WHERE z . main.t1;",
+    "CREATE INDEX i9 ON t3 ( x NOT IN ( SELECT 1 ) MATCH CURRENT_TIMESTAMP );",
+    "CREATE INDEX i9 ON t3 ( CASE WHEN CURRENT_DATE THEN 1 END IN ( nosuch ) );",
+    // Literals and parameters carry their positions.
+    "SELECT 9 IS DISTINCT FROM (1,2);",
+    "SELECT x'00' IS (1,2);",
+    "SELECT ( ?3 ) IS (1,2);",
+    "SELECT -9223372036854775808 IS (1,2);",
+    // A trigger named BEGIN on a table qualified by END.
+    "CREATE TEMP TRIGGER begin INSTEAD OF DELETE ON end . t3 BEGIN SELECT 1; END;",
+    // Only CREATE TABLE … AS codes a literal (and not after a syntax error).
+    "CREATE TABLE c9 ( a , CHECK ( 0x1ffffffffffffffff ) );",
+    "CREATE TEMP TABLE c9 ( a , CHECK ( 0x1ffffffffffffffff ) ON * ABORT );",
+    "CREATE TABLE c9 AS SELECT 0x1ffffffffffffffff LIMIT 1 NOT;",
+    "CREATE TABLE c9 AS SELECT 0x1ffffffffffffffff;",
 ];
 
 #[test]
@@ -915,7 +978,7 @@ const SEED: u64 = 0x5eed_1e55;
 /// More seeds the CI sweep runs (3000 statements each, about half a second
 /// per seed). The generator uses `seed | 1`: an even seed repeats the odd
 /// one after it.
-const MORE_SEEDS: &[u64] = &[111, 125, 131, 177, 203, 279];
+const MORE_SEEDS: &[u64] = &[7, 17, 19, 23, 37, 39, 45, 53, 111, 125, 131, 177, 203, 279];
 
 /// Generate `n` statements from `seed`, prepare them with both CLIs, and
 /// return the divergences (statement, then each CLI's error).

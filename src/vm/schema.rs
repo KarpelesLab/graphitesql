@@ -1213,11 +1213,13 @@ pub(crate) fn default_is_constant(e: &ast::Expr) -> bool {
     let mut ok = true;
     ast::walk_shallow(e, &mut |x| match x {
         ast::Expr::Column { .. }
-        | ast::Expr::Parameter(_)
+        | ast::Expr::Parameter(_, _)
         | ast::Expr::Subquery(_)
         | ast::Expr::Exists { .. }
         | ast::Expr::InSelect { .. } => ok = false,
         ast::Expr::Function { name, .. } if name.eq_ignore_ascii_case("raise") => ok = false,
+        // A window function is never constant.
+        ast::Expr::Function { over: Some(_), .. } => ok = false,
         _ => {}
     });
     ok
@@ -2075,7 +2077,7 @@ pub(crate) fn create_index_from_ast(t: &Table, ci: &ast::CreateIndex, tnum: u32)
                 column,
                 ..
             } => Some(column),
-            ast::Expr::Literal(ast::Literal::Str(s)) => Some(s),
+            ast::Expr::Literal(ast::Literal::Str(s), _) => Some(s),
             _ => None,
         };
         let i_col = match name {

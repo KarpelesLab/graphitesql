@@ -909,10 +909,10 @@ fn fk_action_trigger(
                     let col = &child.a_col[i_from_col as usize];
                     Some(match &col.default {
                         Some(d) if col.col_flags & COLFLAG_GENERATED == 0 => d.clone(),
-                        _ => ast::Expr::Literal(ast::Literal::Null),
+                        _ => ast::Expr::literal(ast::Literal::Null),
                     })
                 }
-                _ => Some(ast::Expr::Literal(ast::Literal::Null)),
+                _ => Some(ast::Expr::literal(ast::Literal::Null)),
             };
             sets.push((format!("{from_col} = new.{to_col}"), new));
         }

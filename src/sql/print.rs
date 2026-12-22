@@ -391,8 +391,8 @@ fn table_constraint(c: &TableConstraint) -> String {
 /// precedence without tracking it.
 pub fn expr(e: &Expr) -> String {
     match e {
-        Expr::Literal(l) => literal(l),
-        Expr::Parameter(_) => "?".to_string(),
+        Expr::Literal(l, _) => literal(l),
+        Expr::Parameter(_, _) => "?".to_string(),
         Expr::Column {
             schema,
             table,

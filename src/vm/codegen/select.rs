@@ -1659,10 +1659,7 @@ fn resolve_arms(
         };
         // No outer contexts either (`sNC.pNext == 0`).
         let outer = core::mem::take(&mut p.sq.nc_stack);
-        let r = sqlite3_resolve_expr_names(p, &mut nc, l).and_then(|()| match o {
-            Some(o) => sqlite3_resolve_expr_names(p, &mut nc, o),
-            None => Ok(()),
-        });
+        let r = super::resolve::sqlite3_resolve_limit(p, &mut nc, l, o.as_mut());
         p.sq.nc_stack = outer;
         r?;
     }

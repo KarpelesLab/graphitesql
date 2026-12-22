@@ -243,7 +243,7 @@ fn lag_lead_offset_guard(off: Expr) -> Expr {
             },
             off,
         )],
-        else_result: Some(Box::new(Expr::Literal(Literal::Integer(FAR)))),
+        else_result: Some(Box::new(Expr::literal(Literal::Integer(FAR)))),
     }
 }
 
@@ -252,7 +252,7 @@ fn lag_lead_offset_guard(off: Expr) -> Expr {
 /// text value SQLite produces for the literal.
 fn raw_text_literal(bytes: Vec<u8>) -> Expr {
     Expr::Cast {
-        expr: Box::new(Expr::Literal(Literal::Blob(bytes))),
+        expr: Box::new(Expr::literal(Literal::Blob(bytes))),
         type_name: String::from("TEXT"),
     }
 }
@@ -408,7 +408,7 @@ fn strip_parens(mut e: &Expr) -> &Expr {
 fn values_row_is_constant(row: &[Expr]) -> bool {
     fn constant(e: &Expr) -> bool {
         match e {
-            Expr::Literal(_) | Expr::Parameter(_) => true,
+            Expr::Literal(_, _) | Expr::Parameter(_, _) => true,
             Expr::Function {
                 name,
                 args,
@@ -422,8 +422,19 @@ fn values_row_is_constant(row: &[Expr]) -> bool {
             Expr::Paren(x) | Expr::Unary { expr: x, .. } | Expr::Cast { expr: x, .. } => {
                 constant(x)
             }
+            // Names are not resolved yet: `IS` / `IS NOT` (`TRUE` could be
+            // a column) is not constant (`exprIsConst(…, 6)`), unless its
+            // right side is NULL (`binaryToUnaryIfNull`: TK_ISNULL).
+            Expr::Binary {
+                op: BinaryOp::Is | BinaryOp::IsNot,
+                left,
+                right,
+            } => matches!(**right, Expr::Literal(Literal::Null, _)) && constant(left),
             Expr::Binary { left, right, .. } => constant(left) && constant(right),
             Expr::IsNull { expr, .. } => constant(expr),
+            Expr::RowValue(v) => v.iter().all(constant),
+            // `x IN ()` is the constant FALSE (`x NOT IN ()` TRUE).
+            Expr::InList { list, .. } if list.is_empty() => true,
             Expr::Between {
                 expr, low, high, ..
             } => constant(expr) && constant(low) && constant(high),
@@ -561,6 +572,13 @@ struct Parser {
     /// raises for a statement that parses (see `create_table`): only a
     /// syntax error after its token needs it. `(message, token index)`.
     soft_reduce: Option<(String, usize)>,
+    /// CREATE TABLE: the first error of a parse action on the new table
+    /// (a PRIMARY KEY / UNIQUE constraint's), with the index of the token
+    /// whose arrival reduces it. Kept apart from [`register_ref`]: with
+    /// `IF NOT EXISTS` naming an existing table the action does nothing.
+    ///
+    /// [`register_ref`]: Self::register_ref
+    ct_action_err: Option<(String, usize)>,
     /// CREATE TABLE: the column definition being parsed, as far as its
     /// parse actions have run (name, type, the constraints so far).
     col_partial: Option<ColumnDef>,
@@ -692,7 +710,7 @@ impl core::ops::Drop for DepthGuard {
 /// Whether `e` is SQLite's `EP_IsFalse` integer literal `0` — the operand that
 /// lets `sqlite3ExprAnd` fold a whole `AND` to `0` at parse time.
 fn is_false_literal(e: &Expr) -> bool {
-    matches!(e, Expr::Literal(Literal::Integer(0))) || is_folded_int(e) == Some(0)
+    matches!(e, Expr::Literal(Literal::Integer(0), _)) || is_folded_int(e) == Some(0)
 }
 
 /// Whether `e` contains a function call outside any subquery (SQLite's
@@ -724,11 +742,14 @@ fn fold_is_null(expr: Expr, negated: bool) -> Expr {
     }
     let folds = matches!(
         p,
-        Expr::Literal(Literal::Integer(_) | Literal::Real(_) | Literal::Str(_) | Literal::Blob(_))
+        Expr::Literal(
+            Literal::Integer(_) | Literal::Real(_) | Literal::Str(_) | Literal::Blob(_),
+            _
+        )
     ) || is_folded_int(p).is_some();
     Expr::IsNull {
         expr: Box::new(if folds {
-            Expr::Literal(Literal::Integer(0))
+            Expr::literal(Literal::Integer(0))
         } else {
             expr
         }),
@@ -740,7 +761,7 @@ fn fold_is_null(expr: Expr, negated: bool) -> Expr {
 /// literal, `0 AND x`): an `IsNull` node over the literal `0`.
 pub(crate) fn is_folded_int(e: &Expr) -> Option<i64> {
     match e {
-        Expr::IsNull { expr, negated } if **expr == Expr::Literal(Literal::Integer(0)) => {
+        Expr::IsNull { expr, negated } if **expr == Expr::literal(Literal::Integer(0)) => {
             Some(i64::from(*negated))
         }
         _ => None,
@@ -758,7 +779,7 @@ const HEX_CARRIER: char = '\u{0}';
 /// offset.
 fn hex_carrier_expr(msg: &str, offset: usize) -> Expr {
     Expr::Cast {
-        expr: Box::new(Expr::Literal(Literal::Integer(offset as i64))),
+        expr: Box::new(Expr::literal(Literal::Integer(offset as i64))),
         type_name: alloc::format!("{HEX_CARRIER}{msg}"),
     }
 }
@@ -769,7 +790,7 @@ pub(crate) fn hex_carrier(e: &Expr) -> Option<(&str, usize)> {
         Expr::Cast { expr, type_name } => {
             let msg = type_name.strip_prefix(HEX_CARRIER)?;
             match **expr {
-                Expr::Literal(Literal::Integer(o)) => Some((msg, usize::try_from(o).ok()?)),
+                Expr::Literal(Literal::Integer(o), _) => Some((msg, usize::try_from(o).ok()?)),
                 _ => None,
             }
         }
@@ -857,6 +878,7 @@ impl Parser {
             key_colls: Vec::new(),
             has_with: false,
             soft_reduce: None,
+            ct_action_err: None,
             col_partial: None,
             ct_partial: None,
             ct_col_ends: Vec::new(),
@@ -984,6 +1006,41 @@ impl Parser {
                 null_expr: false,
                 semantic: false,
             });
+        }
+    }
+
+    /// [`defer_reduce_error`](Self::defer_reduce_error) for a check that
+    /// does not look at the expression the `#N` action left null (the
+    /// select's `parserDoubleLinkSelect`, `sqlite3CreateView`,
+    /// `sqlite3BeginTrigger`, …): it runs, and replaces the message, even
+    /// then.
+    fn defer_reduce_error_always(
+        &mut self,
+        msg: String,
+        offset: Option<usize>,
+        trigger_idx: usize,
+    ) {
+        self.unnull_at(trigger_idx);
+        self.defer_reduce_error(msg, offset, trigger_idx);
+    }
+
+    /// The `#N` action at `trigger_idx` left no expression, but a check of
+    /// the reductions that token triggers does not depend on one: clear
+    /// [`RegisterRef::null_expr`] so its error replaces the `#N` one.
+    fn unnull_at(&mut self, trigger_idx: usize) {
+        if let Some(r) = &mut self.register_ref
+            && r.trigger_idx == trigger_idx
+        {
+            r.null_expr = false;
+        }
+    }
+
+    /// An expression ending at the current token was built over the null
+    /// `#N` placeholder (an operator wraps it): the enclosing reductions see
+    /// an expression after all.
+    fn unnull_wrapped(&mut self, e: &Expr) {
+        if !matches!(e, Expr::Literal(Literal::Null, _)) {
+            self.unnull_at(self.pos);
         }
     }
 
@@ -1271,7 +1328,7 @@ impl Parser {
         // `-9223372036854775808` folds to `i64::MIN`, matching `prefix`.
         if matches!(sign, Some(UnaryOp::Negate)) && matches!(self.peek(), Some(Token::Int2Pow63)) {
             self.pos += 1;
-            return Ok(Expr::Literal(Literal::Integer(i64::MIN)));
+            return Ok(Expr::literal(Literal::Integer(i64::MIN)));
         }
         let bad = self.pos;
         // After a sign only a `term` (a literal, NULL or a CURRENT_* keyword)
@@ -1293,20 +1350,20 @@ impl Parser {
             _ => {}
         }
         let term = match self.advance() {
-            Some(Token::Integer(i)) => Expr::Literal(Literal::Integer(i)),
-            Some(Token::Int2Pow63) => Expr::Literal(Literal::Real(9223372036854775808.0)),
+            Some(Token::Integer(i)) => Expr::literal(Literal::Integer(i)),
+            Some(Token::Int2Pow63) => Expr::literal(Literal::Real(9223372036854775808.0)),
             // A DEFAULT is not coded at CREATE: SQLite reports "hex literal
             // too big" when an INSERT codes it (the VM re-reads the verbatim
             // text). The placeholder is never coded.
-            Some(Token::HexTooBig(_)) => Expr::Literal(Literal::Integer(0)),
-            Some(Token::Float(f)) => Expr::Literal(Literal::Real(f)),
-            Some(Token::Str(s)) => Expr::Literal(Literal::Str(s)),
+            Some(Token::HexTooBig(_)) => Expr::literal(Literal::Integer(0)),
+            Some(Token::Float(f)) => Expr::literal(Literal::Real(f)),
+            Some(Token::Str(s)) => Expr::literal(Literal::Str(s)),
             Some(Token::RawStr(b)) => raw_text_literal(b),
-            Some(Token::Blob(b)) => Expr::Literal(Literal::Blob(b)),
+            Some(Token::Blob(b)) => Expr::literal(Literal::Blob(b)),
             Some(Token::Word(w)) => match w.to_ascii_lowercase().as_str() {
-                "null" => Expr::Literal(Literal::Null),
-                "true" => Expr::Literal(Literal::Boolean(true)),
-                "false" => Expr::Literal(Literal::Boolean(false)),
+                "null" => Expr::literal(Literal::Null),
+                "true" => Expr::literal(Literal::Boolean(true)),
+                "false" => Expr::literal(Literal::Boolean(false)),
                 "current_date" | "current_time" | "current_timestamp" => {
                     now_datetime_fn(&w, self.prev_span())
                 }
@@ -1317,12 +1374,12 @@ impl Parser {
                 // reference, is rejected as non-constant — that path uses `expr()`,
                 // not this one.) The verbatim source text is captured separately
                 // for the schema reprint.
-                _ => Expr::Literal(Literal::Str(w)),
+                _ => Expr::literal(Literal::Str(w)),
             },
             // A quoted identifier (`DEFAULT "x"`, `DEFAULT [x]`) is a string
             // too: SQLite's grammar (`DEFAULT scantok id`) makes any `id` a
             // TK_STRING, independent of the double-quoted-string setting.
-            Some(Token::Ident(name)) => Expr::Literal(Literal::Str(name)),
+            Some(Token::Ident(name)) => Expr::literal(Literal::Str(name)),
             _ => return Err(self.syntax_error(bad)),
         };
         Ok(match sign {
@@ -1468,7 +1525,16 @@ impl Parser {
         let (start, end) = match self.tokens.get(self.pos) {
             Some(s) if matches!(s.token, Token::Ident(_) | Token::Str(_)) => (s.start, s.end),
             Some(s) => match &s.token {
-                Token::Word(w) if !is_reserved_name(&w.to_ascii_lowercase()) => (s.start, s.end),
+                // (A WINDOW / OVER / FILTER still a word here is the keyword:
+                // see `contextual_keywords`.)
+                Token::Word(w)
+                    if !is_reserved_name(&w.to_ascii_lowercase())
+                        && !["window", "over", "filter"]
+                            .iter()
+                            .any(|k| w.eq_ignore_ascii_case(k)) =>
+                {
+                    (s.start, s.end)
+                }
                 _ => return None,
             },
             None => return None,
@@ -1636,7 +1702,7 @@ impl Parser {
                     column,
                     ..
                 } => (column, None),
-                Expr::Literal(Literal::Str(s)) => (s, None),
+                Expr::Literal(Literal::Str(s), _) => (s, None),
                 e => (String::new(), Some(e)),
             };
             let key = if self.eat_kw("key") {
@@ -1661,7 +1727,7 @@ impl Parser {
                     column,
                     ..
                 } => Statement::Detach(column),
-                Expr::Literal(Literal::Str(s)) => Statement::Detach(s),
+                Expr::Literal(Literal::Str(s), _) => Statement::Detach(s),
                 e => Statement::DetachExpr(e),
             });
         }
@@ -1788,7 +1854,7 @@ impl Parser {
             Some(Token::Str(v)) => {
                 let v = v.clone();
                 self.pos += 1;
-                Ok(Expr::Literal(Literal::Str(v)))
+                Ok(Expr::literal(Literal::Str(v)))
             }
             Some(Token::Minus)
                 if matches!(
@@ -2051,7 +2117,7 @@ impl Parser {
             break;
         }
         if let Some(msg) = misplaced {
-            self.defer_reduce_error(msg, None, self.pos);
+            self.defer_reduce_error_always(msg, None, self.pos);
         }
         // `SQLITE_LIMIT_COMPOUND_SELECT`, which SQLite does not apply to a
         // compound ending in a (multi-row) `VALUES` clause.
@@ -2170,8 +2236,13 @@ impl Parser {
     }
 
     fn note_trigger_body_qualified_target(&mut self, schema: &Option<String>) {
-        if schema.is_some() && self.in_trigger_body && self.trigger_body_err.is_none() {
-            // Raised by the step's reduction (triggerStepAllocate).
+        if schema.is_some()
+            && self.in_trigger_body
+            && self.trigger_body_err.is_none()
+            && self.register_ref.is_none()
+        {
+            // Raised by the step's reduction (triggerStepAllocate), unless
+            // an error came first (`pParse->nErr==0`).
             let msg = String::from(
                 "qualified table names are not allowed on INSERT, UPDATE, and \
                  DELETE statements within triggers",
@@ -2325,7 +2396,7 @@ impl Parser {
         let mut window_defs = Vec::new();
         if self.eat_kw("window") {
             loop {
-                let name = self.ident()?;
+                let name = self.window_nm()?;
                 self.expect_kw("as")?;
                 let spec = self.window_paren_spec()?;
                 // `sqlite3WindowChain` (`windowFind`): a later definition's
@@ -2404,10 +2475,23 @@ impl Parser {
             let coroutine =
                 allowed && values_row_is_constant(&row) && (started.is_some() || no_affinity(prev));
             if coroutine {
+                // Starting the co-routine codes the first row.
+                let vector = |r: &[Expr]| {
+                    r.iter()
+                        .any(|e| matches!(strip_parens(e), Expr::RowValue(_)))
+                };
+                let starting = started.is_none() && vector(prev);
                 let width = *started.get_or_insert(prev.len());
-                if row.len() != width && self.register_ref.is_none() {
-                    let msg = String::from("all VALUES must have the same number of terms");
-                    self.defer_semantic_error(msg, self.pos);
+                if self.register_ref.is_none() {
+                    // (sqlite3ExprCodeTarget's TK_VECTOR: "row value misused".)
+                    if starting {
+                        self.defer_semantic_error(String::from("row value misused"), self.pos);
+                    } else if row.len() != width {
+                        let msg = String::from("all VALUES must have the same number of terms");
+                        self.defer_semantic_error(msg, self.pos);
+                    } else if vector(&row) {
+                        self.defer_semantic_error(String::from("row value misused"), self.pos);
+                    }
                 }
             } else {
                 started = None;
@@ -2774,7 +2858,7 @@ impl Parser {
             .register_ref
             .as_ref()
             .is_some_and(|r| r.trigger_idx == self.pos && r.null_expr);
-        let no_on = reg_here && matches!(on, Some(Expr::Literal(Literal::Null)));
+        let no_on = reg_here && matches!(on, Some(Expr::Literal(Literal::Null, _)));
         if first && ((on.is_some() && !no_on) || !using.is_empty()) {
             if reg_here && let Some(r) = &mut self.register_ref {
                 r.null_expr = false;
@@ -3138,7 +3222,10 @@ impl Parser {
                         }
                         continue;
                     }
-                    e => alloc::vec![e],
+                    e => {
+                        self.unnull_wrapped(&e);
+                        alloc::vec![e]
+                    }
                 };
                 if cols.len() != exprs.len() {
                     // sqlite3ExprListAppendVector, from the reduction.
@@ -3256,7 +3343,10 @@ impl Parser {
                 } else {
                     let exprs = match value {
                         Expr::RowValue(v) => v,
-                        e => alloc::vec![e],
+                        e => {
+                            self.unnull_wrapped(&e);
+                            alloc::vec![e]
+                        }
                     };
                     if cols.len() != exprs.len() {
                         // sqlite3ExprListAppendVector, from the `setlist`
@@ -3371,6 +3461,10 @@ impl Parser {
     fn create(&mut self) -> Result<Statement> {
         self.expect_kw("create")?;
         let unique = self.eat_kw("unique");
+        // `createkw uniqueflag INDEX`: only INDEX may follow UNIQUE.
+        if unique && !self.check_kw("index") {
+            return Err(self.syntax_error(self.pos));
+        }
         // `TEMP`/`TEMPORARY` before TABLE/VIEW/TRIGGER routes the object to the
         // `temp` database (modeled as a `schema = "temp"` qualifier).
         let temp = self.eat_kw("temp") || self.eat_kw("temporary");
@@ -3379,6 +3473,11 @@ impl Parser {
                 return Err(self.err("UNIQUE is not valid for CREATE TABLE"));
             }
             let mut ct = self.create_table()?;
+            // Only the SELECT of CREATE TABLE … AS is coded (and not after
+            // a syntax error): no other literal raises "hex literal too big".
+            if ct.as_select.is_none() || ct.deferred_error.is_some() {
+                self.hex_err = None;
+            }
             if temp {
                 ct.schema = temp_object_schema(
                     ct.schema.take(),
@@ -3504,6 +3603,14 @@ impl Parser {
         // database`, then the table lookup) need the catalog: the compiler
         // runs them, ahead of the body errors deferred below.
         if temp && schema.is_some() {
+            // (It replaces a reduce error raised at this same token.)
+            if self
+                .register_ref
+                .as_ref()
+                .is_some_and(|r| r.trigger_idx == begin_idx)
+            {
+                self.register_ref = None;
+            }
             return Err(Error::Parse(
                 "temporary trigger may not have qualified name".into(),
             ));
@@ -3731,7 +3838,21 @@ impl Parser {
         // statement, starts with `pParse->nVar`.
         if self.max_param > 0 {
             let msg = String::from("parameters are not allowed in views");
+            self.unnull_at(self.pos);
             self.defer_semantic_error(msg, self.pos);
+        }
+        // An error of a reduction this last token triggers (a JOIN clause
+        // without a JOIN, a misplaced ORDER BY, …) comes before
+        // sqlite3CreateView's checks, which replace it.
+        let mut deferred_error = None;
+        if self.defer_tail
+            && self
+                .register_ref
+                .as_ref()
+                .is_some_and(|r| r.trigger_idx == self.pos && !r.semantic)
+        {
+            let r = self.register_ref.take().expect("checked");
+            deferred_error = Some((r.msg, r.offset));
         }
         Ok(CreateView {
             if_not_exists,
@@ -3739,6 +3860,7 @@ impl Parser {
             name,
             columns,
             select,
+            deferred_error,
         })
     }
 
@@ -3858,6 +3980,7 @@ impl Parser {
         let trigger = self.pos;
         let reg_before = self.register_ref.is_some();
         self.soft_reduce = None;
+        self.ct_action_err = None;
         self.ct_partial = None;
         self.ct_col_ends.clear();
         self.ct_tcons_ends.clear();
@@ -3875,8 +3998,39 @@ impl Parser {
                     Err(self.err("expected ';' or end of input after statement"))
                 }
             });
+        // A table action's error stops the parse unless a reduce error
+        // came first.
+        let action = self.ct_action_err.take().filter(|(_, at)| {
+            !reg_before
+                && self
+                    .register_ref
+                    .as_ref()
+                    .is_none_or(|r| *at <= r.trigger_idx)
+        });
         match rest {
             Ok(mut ct) => {
+                if let Some((m, at)) = action {
+                    if !self.defer_tail {
+                        self.register_ref = Some(RegisterRef {
+                            msg: m,
+                            offset: None,
+                            trigger_idx: at,
+                            null_expr: false,
+                            semantic: false,
+                        });
+                        return Ok(ct);
+                    }
+                    // What an existing table's IF NOT EXISTS reports.
+                    ct.deferred_error = self.take_tail_reduce_error(reg_before);
+                    ct.table_action_error = Some((m, None));
+                    self.ct_truncate(
+                        &mut ct.columns,
+                        &mut ct.constraints,
+                        &mut ct.key_collations,
+                        at,
+                    );
+                    return Ok(ct);
+                }
                 let limit = self.register_ref.as_ref().map(|r| r.trigger_idx);
                 ct.deferred_error = self.take_tail_reduce_error(reg_before);
                 if ct.deferred_error.is_some() {
@@ -3898,7 +4052,12 @@ impl Parser {
                     Error::Parse(m) if m == "incomplete input" => Some(self.source.len()),
                     _ => None,
                 };
-                let soft = self.soft_reduce.take().filter(|(_, at)| {
+                // A DEFAULT's error, unless a constraint's came first.
+                let soft = self
+                    .soft_reduce
+                    .take()
+                    .filter(|(_, at)| action.as_ref().is_none_or(|(_, b)| at <= b));
+                let soft = soft.filter(|(_, at)| {
                     e_off.is_some_and(|o| self.tokens.get(*at).is_some_and(|t| t.start < o))
                         && self
                             .register_ref
@@ -3908,13 +4067,17 @@ impl Parser {
                 if let Some((m, _)) = soft
                     && self.defer_tail
                 {
+                    // An existing table's IF NOT EXISTS: the actions do
+                    // nothing, and the parse goes on to the error.
+                    let exists = self.defer_tail_error(e, trigger, reg_before)?;
                     self.register_ref = None;
                     self.pos = self.tokens.len();
                     return Ok(CreateTable {
                         if_not_exists,
                         name: name_copy,
                         schema: schema_copy,
-                        deferred_error: Some((m, None)),
+                        deferred_error: Some(exists),
+                        table_action_error: Some((m, None)),
                         ..Default::default()
                     });
                 }
@@ -3925,7 +4088,21 @@ impl Parser {
                     Some(r) => Some(r.trigger_idx),
                     None => e_idx,
                 };
-                let d = self.defer_tail_error(e, trigger, reg_before)?;
+                // A constraint's error ahead of the syntax error.
+                let action = action.filter(|(_, at)| {
+                    e_off.is_some_and(|o| self.tokens.get(*at).is_some_and(|t| t.start < o))
+                });
+                let limit = match &action {
+                    Some((_, at)) => Some(limit.map_or(*at, |l| l.min(*at))),
+                    None => limit,
+                };
+                let d = match action {
+                    Some((m, _)) if !self.defer_tail => {
+                        self.register_ref = None;
+                        return Err(Error::Parse(m));
+                    }
+                    _ => self.defer_tail_error(e, trigger, reg_before)?,
+                };
                 // The columns and constraints parsed before the error: the
                 // compiler raises their parse actions' errors first (those
                 // the token that stopped the parse would have reduced never
@@ -3946,6 +4123,7 @@ impl Parser {
                     constraints,
                     key_collations,
                     deferred_error: Some(d),
+                    table_action_error: action.map(|(m, _)| (m, None)),
                     ..Default::default()
                 })
             }
@@ -4080,6 +4258,7 @@ impl Parser {
                 // One entry per term of a PRIMARY KEY / UNIQUE sortlist.
                 let colls = core::mem::take(&mut self.key_colls);
                 let mut list_err = self.pk_list_err.take();
+                let is_unique = matches!(tc, Some(TableConstraint::Unique(..)));
                 match tc {
                     Some(TableConstraint::PrimaryKey(cols, oc)) if self.pk_autoinc => {
                         // `PRIMARY KEY(x AUTOINCREMENT)` (sqlite3AddPrimaryKey):
@@ -4126,7 +4305,13 @@ impl Parser {
                     None => {}
                 }
                 if let Some(msg) = list_err {
-                    self.defer_reduce_error(msg, None, self.pos);
+                    // UNIQUE's sqlite3HasExplicitNulls runs before
+                    // sqlite3CreateIndex looks for the new table.
+                    if is_unique && msg.starts_with("unsupported use of NULLS") {
+                        self.defer_reduce_error(msg, None, self.pos);
+                    } else if self.ct_action_err.is_none() {
+                        self.ct_action_err = Some((msg, self.pos));
+                    }
                 }
                 // `conslist ::= conslist tconscomma tcons`: the comma between
                 // table constraints is optional.
@@ -4168,6 +4353,9 @@ impl Parser {
         // `near "TOKEN"` syntax error left to the caller. The unknown name is
         // recorded rather than rejected here so the executor can apply SQLite's
         // check order (the STRICT datatype check wins; see `exec_create_table`).
+        // (A syntax error in the options, or after them, comes after the
+        // parse actions of every column and constraint.)
+        self.ct_partial = Some((columns.clone(), constraints.clone(), key_collations.clone()));
         let mut without_rowid = false;
         let mut strict = false;
         let mut bad_table_option = None;
@@ -4238,6 +4426,7 @@ impl Parser {
             as_select: None,
             deferred_error: None,
             key_collations,
+            table_action_error: None,
         })
     }
 
@@ -4742,7 +4931,7 @@ impl Parser {
                     column,
                     ..
                 } => cols.push((column, descending)),
-                Expr::Literal(Literal::Str(z)) => cols.push((z, descending)),
+                Expr::Literal(Literal::Str(z), _) => cols.push((z, descending)),
                 _ => {
                     expr_err.get_or_insert_with(|| {
                         String::from("expressions prohibited in PRIMARY KEY and UNIQUE constraints")
@@ -5261,7 +5450,7 @@ impl Parser {
                         && !has_func(&l)
                         && !has_func(&left)
                     {
-                        left = fold_is_null(Expr::Literal(Literal::Integer(0)), false);
+                        left = fold_is_null(Expr::literal(Literal::Integer(0)), false);
                         lh = 1;
                     } else {
                         left = Expr::Binary {
@@ -5351,7 +5540,7 @@ impl Parser {
                 {
                     return Ok(hex_carrier_expr(m, *o));
                 }
-                Ok(Expr::Literal(Literal::Integer(i)))
+                Ok(Expr::Literal(Literal::Integer(i), self.prev_span()))
             }
             // `-9223372036854775808` (possibly after whitespace) is exactly
             // i64::MIN — fold it into an integer literal like SQLite, rather
@@ -5361,10 +5550,13 @@ impl Parser {
             Token::Minus => {
                 self.expect(&Token::Int2Pow63)?;
                 self.last_h = 2;
-                Ok(Expr::Literal(Literal::Integer(i64::MIN)))
+                Ok(Expr::Literal(Literal::Integer(i64::MIN), self.prev_span()))
             }
             // `2^63` used positively is a real, like any i64-overflowing integer.
-            Token::Int2Pow63 => Ok(Expr::Literal(Literal::Real(9223372036854775808.0))),
+            Token::Int2Pow63 => Ok(Expr::Literal(
+                Literal::Real(9223372036854775808.0),
+                self.prev_span(),
+            )),
             Token::HexTooBig(_) => {
                 // Recorded (unless its unary minus already did), not raised:
                 // see `Parser::hex_err`. The placeholder (a non-integer constant,
@@ -5377,22 +5569,25 @@ impl Parser {
                 {
                     return Ok(hex_carrier_expr(m, *o));
                 }
-                Ok(Expr::Literal(Literal::Real(18446744073709551616.0)))
+                Ok(Expr::Literal(
+                    Literal::Real(18446744073709551616.0),
+                    self.prev_span(),
+                ))
             }
-            Token::Float(f) => Ok(Expr::Literal(Literal::Real(f))),
+            Token::Float(f) => Ok(Expr::Literal(Literal::Real(f), self.prev_span())),
             // `expr ::= nm DOT nm`: a string names a table before a `.`.
             Token::Str(s) if self.check(&Token::Dot) => self.after_name(s, true, false),
             Token::Str(s) => {
                 // tokenExpr maps every term token while parsing for ALTER
                 // TABLE (a string can name a column: sqlite3StringToId).
                 self.rename_map(&s, self.pos - 1);
-                Ok(Expr::Literal(Literal::Str(s)))
+                Ok(Expr::Literal(Literal::Str(s), self.prev_span()))
             }
             Token::RawStr(b) => {
                 self.last_h = 2;
                 Ok(raw_text_literal(b))
             }
-            Token::Blob(b) => Ok(Expr::Literal(Literal::Blob(b))),
+            Token::Blob(b) => Ok(Expr::Literal(Literal::Blob(b), self.prev_span())),
             Token::Param(p) => Ok(self.param_expr(p)),
             // `expr_bp` only leaves a parenthesized *query* to this point.
             Token::LParen => self.paren_subquery(),
@@ -5420,7 +5615,7 @@ impl Parser {
         {
             if self.nested {
                 // A nested parse: the register reference is the expression.
-                return Expr::Parameter(p);
+                return Expr::Parameter(p, self.prev_span());
             }
             let s = &self.tokens[self.pos - 1];
             let msg = format!("near \"{}\": syntax error", &self.source[s.start..s.end]);
@@ -5430,7 +5625,7 @@ impl Parser {
             {
                 r.null_expr = true;
             }
-            return Expr::Literal(Literal::Null);
+            return Expr::literal(Literal::Null);
         }
         // `?N` outside `1..=SQLITE_MAX_VARIABLE_NUMBER` (the lexer's `?0`):
         // `sqlite3ExprAssignVarNumber`'s error, raised from the same reduce
@@ -5442,7 +5637,7 @@ impl Parser {
                 Some(self.tokens[self.pos - 1].start),
                 self.pos,
             );
-            return Expr::Literal(Literal::Null);
+            return Expr::literal(Literal::Null);
         }
         // Number parameters by parse position (SQLite's rule,
         // `sqlite3ExprAssignVarNumber`) so a bare `?` binds to a fixed index
@@ -5466,7 +5661,7 @@ impl Parser {
                 crate::sql::token::Param::Named(name)
             }
         };
-        Expr::Parameter(p)
+        Expr::Parameter(p, self.prev_span())
     }
 
     /// `( select )` as a scalar subquery; the `(` is consumed.
@@ -5486,14 +5681,14 @@ impl Parser {
     fn word_primary(&mut self, w: String) -> Result<Expr> {
         let lw = w.to_ascii_lowercase();
         match lw.as_str() {
-            "null" => Ok(Expr::Literal(Literal::Null)),
+            "null" => Ok(Expr::Literal(Literal::Null, self.prev_span())),
             // TRUE / FALSE are identifiers to the grammar: a name before
             // `(` or `.`.
             "true" | "false" if self.check(&Token::LParen) || self.check(&Token::Dot) => {
                 self.after_name(w, false, false)
             }
-            "true" => Ok(Expr::Literal(Literal::Boolean(true))),
-            "false" => Ok(Expr::Literal(Literal::Boolean(false))),
+            "true" => Ok(Expr::Literal(Literal::Boolean(true), self.prev_span())),
+            "false" => Ok(Expr::Literal(Literal::Boolean(false), self.prev_span())),
             // SQL date/time keywords (UTC), equivalent to the
             // `date`/`time`/`datetime` functions on `'now'`.
             "current_date" | "current_time" | "current_timestamp" => {
@@ -5718,7 +5913,7 @@ impl Parser {
         {
             args[1] = lag_lead_offset_guard(core::mem::replace(
                 &mut args[1],
-                Expr::Literal(Literal::Null),
+                Expr::literal(Literal::Null),
             ));
         }
         Ok(Expr::Function {
@@ -5752,13 +5947,25 @@ impl Parser {
         }
         // `OVER window_name` references a named window; `OVER (…)` is inline.
         if !self.check(&Token::LParen) {
-            let name = self.ident()?;
+            let name = self.window_nm()?;
             return Ok(Some(WindowSpec {
                 base_name: Some(name),
                 ..WindowSpec::default()
             }));
         }
         Ok(Some(self.window_paren_spec()?))
+    }
+
+    /// A window name (`nm`), kept as written: parse.y copies the token's
+    /// text undequoted (`sqlite3DbStrNDup(db, X.z, X.n)`), so `OVER "w"`
+    /// names the window `"w"`, not `w` (`no such window: "w"`).
+    fn window_nm(&mut self) -> Result<String> {
+        let start = self.pos;
+        self.ident()?;
+        match (self.tokens.get(start), self.tokens.get(self.pos - 1)) {
+            (Some(a), Some(b)) => Ok(String::from(&self.source[a.start..b.end])),
+            _ => Err(self.syntax_error(start)),
+        }
     }
 
     /// Parse a parenthesized window spec `( [name] [PARTITION BY …] [ORDER BY …]
@@ -5772,7 +5979,7 @@ impl Parser {
             "partition" | "order" | "rows" | "range" | "groups"
         ));
         if !clause_kw && is_id_like(self.peek()) {
-            spec.base_name = Some(self.ident()?);
+            spec.base_name = Some(self.window_nm()?);
             spec.base_parenthesized = true;
         }
         if self.eat_kw("partition") {
@@ -5994,7 +6201,7 @@ impl Parser {
             return Err(self.syntax_error(self.pos));
         }
         self.pos += 1;
-        let mut args = alloc::vec![Expr::Literal(Literal::Str(action.clone()))];
+        let mut args = alloc::vec![Expr::literal(Literal::Str(action.clone()))];
         let mut h = 1;
         match action.as_str() {
             "ignore" => {}
