@@ -9,8 +9,11 @@
 //! returns the byte count, 0 at the end.
 
 use super::Connection;
+use super::session_apply::{Filter, default_conflict};
 use crate::error::{Error, Result};
-use crate::session::{ConflictAction, ConflictType, Session, StrmOut, read_input, serialize_impl};
+use crate::session::{
+    ChangesetIter, ConflictAction, ConflictType, Session, StrmOut, serialize_impl,
+};
 use alloc::vec::Vec;
 
 impl Connection {
@@ -52,13 +55,28 @@ impl Connection {
         patchset: bool,
         mut output: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
+        self.session_generate(session, patchset, Some(&mut output))
+            .map(drop)
+    }
+
+    /// `sessionGenerateChangeset`: the changeset or patchset of `session`,
+    /// whole or through `sink`.
+    pub(crate) fn session_generate(
+        &self,
+        session: &Session,
+        patchset: bool,
+        sink: Option<crate::session::OutputFn<'_>>,
+    ) -> Result<Vec<u8>> {
         let state = session.state.borrow();
         let mut err: Option<Error> = None;
-        let mut strm = StrmOut::stream(&mut output);
+        let mut strm = match sink {
+            Some(s) => StrmOut::stream(s),
+            None => StrmOut::buffer(),
+        };
         let r = serialize_impl(
             &state,
             patchset,
-            |table, pk| match self.session_read_row_by_pk(table, pk) {
+            |table, rowid, pk| match self.session_read_row(table, rowid, pk) {
                 Ok(row) => row,
                 Err(e) => {
                     err.get_or_insert(e);
@@ -69,7 +87,7 @@ impl Connection {
         );
         match err {
             Some(e) => Err(e),
-            None => r.map(drop),
+            None => r,
         }
     }
 
@@ -85,10 +103,9 @@ impl Connection {
     /// returns (nothing is applied then).
     pub fn changeset_apply_strm(
         &mut self,
-        mut input: impl FnMut(&mut [u8]) -> Result<usize>,
+        input: impl FnMut(&mut [u8]) -> Result<usize>,
     ) -> Result<()> {
-        let data = read_input(&mut input)?;
-        self.changeset_apply(&data)
+        self.changeset_apply_with_strm(input, default_conflict)
     }
 
     /// [`changeset_apply_with`](Self::changeset_apply_with) of a changeset
@@ -100,11 +117,12 @@ impl Connection {
     /// `input` returns.
     pub fn changeset_apply_with_strm(
         &mut self,
-        mut input: impl FnMut(&mut [u8]) -> Result<usize>,
-        on_conflict: impl FnMut(ConflictType) -> ConflictAction,
+        input: impl FnMut(&mut [u8]) -> Result<usize>,
+        mut on_conflict: impl FnMut(ConflictType) -> ConflictAction,
     ) -> Result<()> {
-        let data = read_input(&mut input)?;
-        self.changeset_apply_with(&data, on_conflict)
+        let it = ChangesetIter::strm(input, false, true);
+        self.session_apply(it, Filter::None, &mut |t, _| on_conflict(t), false, 0)
+            .map(drop)
     }
 
     /// [`changeset_apply_rebase`](Self::changeset_apply_rebase) of a
@@ -117,10 +135,10 @@ impl Connection {
     /// error `input` returns.
     pub fn changeset_apply_rebase_strm(
         &mut self,
-        mut input: impl FnMut(&mut [u8]) -> Result<usize>,
-        on_conflict: impl FnMut(ConflictType) -> ConflictAction,
+        input: impl FnMut(&mut [u8]) -> Result<usize>,
+        mut on_conflict: impl FnMut(ConflictType) -> ConflictAction,
     ) -> Result<Vec<u8>> {
-        let data = read_input(&mut input)?;
-        self.changeset_apply_rebase(&data, on_conflict)
+        let it = ChangesetIter::strm(input, false, true);
+        self.session_apply(it, Filter::None, &mut |t, _| on_conflict(t), true, 0)
     }
 }

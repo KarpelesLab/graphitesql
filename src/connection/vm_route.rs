@@ -1210,7 +1210,7 @@ impl Connection {
                 &c.tab.name,
                 &meta,
                 op,
-                c.key1,
+                (c.key1, c.key2),
                 old.as_deref(),
                 new.as_deref(),
                 c.depth > 0,

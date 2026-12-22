@@ -145,7 +145,9 @@ pub mod exec {
         pub use crate::func::ops::{format_real, to_text};
     }
 }
-pub use session::{Changegroup, Changeset, ConflictAction, ConflictType, Rebaser, Session};
+pub use session::{
+    ChangeOp, Changegroup, Changeset, ChangesetIter, ConflictAction, ConflictType, Rebaser, Session,
+};
 pub use vtab::vm_carray::CArray;
 
 /// The version of the SQLite file format graphitesql targets.

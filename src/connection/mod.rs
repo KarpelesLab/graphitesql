@@ -29,6 +29,7 @@ mod dqs;
 pub(crate) mod integrity;
 mod raw_sql;
 mod schema_reload;
+mod session_apply;
 mod session_strm;
 mod shared_cache;
 pub mod stmt;
@@ -349,15 +350,10 @@ pub struct Connection {
     /// [`register_aggregate_function`](Self::register_aggregate_function), keyed by
     /// lowercased name. Built-in aggregates take precedence.
     aggregates: alloc::collections::BTreeMap<String, AggregateFactory>,
-    /// The active change-tracking session's shared recorder, if a [`Session`]
-    /// has been created on this connection (roadmap D5). `None` when no session
-    /// is active, in which case the write-path hook
-    /// ([`record_session_change`](Self::record_session_change)) is a no-op.
-    /// Shared with the caller's [`Session`] via reference counting so DML pushes
-    /// changes into the session the caller holds.
-    session: core::cell::RefCell<
-        Option<alloc::rc::Rc<core::cell::RefCell<crate::session::SessionState>>>,
-    >,
+    /// The change-tracking sessions recording on this connection (weak
+    /// handles to the recorders their [`Session`]s share). When none is
+    /// alive the write-path hook is a no-op.
+    session: core::cell::RefCell<crate::session::SessionHub>,
     /// The data-change notification callback, the equivalent of
     /// `sqlite3_update_hook`: invoked once per inserted/updated/deleted row with
     /// the operation, the (schema, table) it belongs to, and the rowid. `None`
@@ -679,7 +675,7 @@ impl Connection {
             functions: alloc::collections::BTreeMap::new(),
             conn_functions: alloc::collections::BTreeMap::new(),
             aggregates: alloc::collections::BTreeMap::new(),
-            session: core::cell::RefCell::new(None),
+            session: core::cell::RefCell::new(crate::session::SessionHub::default()),
             update_hook: core::cell::RefCell::new(None),
             commit_hook: core::cell::RefCell::new(None),
             rollback_hook: core::cell::RefCell::new(None),
@@ -763,7 +759,7 @@ impl Connection {
             functions: alloc::collections::BTreeMap::new(),
             conn_functions: alloc::collections::BTreeMap::new(),
             aggregates: alloc::collections::BTreeMap::new(),
-            session: core::cell::RefCell::new(None),
+            session: core::cell::RefCell::new(crate::session::SessionHub::default()),
             update_hook: core::cell::RefCell::new(None),
             commit_hook: core::cell::RefCell::new(None),
             rollback_hook: core::cell::RefCell::new(None),
@@ -3526,49 +3522,24 @@ impl Connection {
     }
 
     /// Create a change-tracking [`Session`](crate::Session) on this connection
-    /// (roadmap D5). Call [`Session::attach`](crate::Session::attach) to begin
-    /// recording, run some `INSERT`/`UPDATE`/`DELETE`, then
-    /// [`Session::changeset`](Self::session_changeset) — reached through the
-    /// connection — to obtain the SQLite-compatible changeset blob.
-    ///
-    /// Only one session is active at a time; creating a new one replaces any
-    /// previous session's recorder on this connection.
+    /// (`sqlite3session_create` on `main`). Call
+    /// [`Session::attach`](crate::Session::attach) to begin recording, run
+    /// some `INSERT`/`UPDATE`/`DELETE`, then
+    /// [`session_changeset`](Self::session_changeset) to obtain the
+    /// SQLite-compatible changeset blob. Several sessions may record at once.
     pub fn create_session(&self) -> crate::session::Session {
-        let state = alloc::rc::Rc::new(core::cell::RefCell::new(
-            crate::session::SessionState::default(),
-        ));
-        *self.session.borrow_mut() = Some(state.clone());
+        let state =
+            alloc::rc::Rc::new(core::cell::RefCell::new(crate::session::SessionState::new()));
+        self.session.borrow_mut().add(&state);
         crate::session::Session::new(state)
     }
 
     /// Produce the changeset blob for `session`, reading the current values of
     /// changed rows live from the database (so coalesced inserts/updates carry
-    /// their final values). Mirrors `sqlite3session_changeset`.
-    ///
-    /// The blob is byte-compatible with SQLite's session extension for the
-    /// supported table shape (a rowid table with a single `INTEGER PRIMARY KEY`).
+    /// their final values). Mirrors `sqlite3session_changeset`; the blob is
+    /// byte-compatible with SQLite's.
     pub fn session_changeset(&self, session: &crate::session::Session) -> Result<Vec<u8>> {
-        // Snapshot the recorded changes, then serialize with a live row reader.
-        // `serialize` calls back into the closure by table name + the row's
-        // primary-key column values, and expects the row's current full column
-        // values (visible columns, declared order) or `None` if it is gone.
-        let state = session.state.borrow();
-        // The closure reads live rows; the first error it hits is captured here
-        // and surfaced after serialization.
-        let mut err: Option<Error> = None;
-        let bytes = crate::session::serialize(&state, |table, pk| {
-            match self.session_read_row_by_pk(table, pk) {
-                Ok(row) => row,
-                Err(e) => {
-                    err.get_or_insert(e);
-                    None
-                }
-            }
-        });
-        if let Some(e) = err {
-            return Err(e);
-        }
-        Ok(bytes)
+        self.session_generate(session, false, None)
     }
 
     /// Produce the **patchset** blob for `session`, reading the current values of
@@ -3577,78 +3548,11 @@ impl Connection {
     /// A patchset is the [`session_changeset`](Self::session_changeset) format
     /// with the old, non-primary-key values omitted: a `DELETE` record carries
     /// only the primary-key columns, and an `UPDATE` record carries only the
-    /// primary-key columns plus the changed new values (no `old.*` record). The
-    /// blob is byte-compatible with SQLite's session extension for every
-    /// supported table shape (single `INTEGER PRIMARY KEY`, single non-integer
-    /// PK, composite PK, and `WITHOUT ROWID`).
-    ///
-    /// A patchset produced here can be applied with
-    /// [`changeset_apply`](Self::changeset_apply), which accepts both formats.
+    /// primary-key columns plus the changed new values (no `old.*` record).
+    /// It can be applied with [`changeset_apply`](Self::changeset_apply),
+    /// which accepts both formats.
     pub fn session_patchset(&self, session: &crate::session::Session) -> Result<Vec<u8>> {
-        let state = session.state.borrow();
-        let mut err: Option<Error> = None;
-        let bytes = crate::session::serialize_patchset(&state, |table, pk| {
-            match self.session_read_row_by_pk(table, pk) {
-                Ok(row) => row,
-                Err(e) => {
-                    err.get_or_insert(e);
-                    None
-                }
-            }
-        });
-        if let Some(e) = err {
-            return Err(e);
-        }
-        Ok(bytes)
-    }
-
-    /// Read the current full row (visible columns, declared order) of `table`
-    /// whose primary-key columns equal `pk` (the PK column values, in column
-    /// order). Returns `None` if no such row exists. Used by
-    /// [`session_changeset`](Self::session_changeset) to re-read the live value
-    /// of a recorded row at changeset time.
-    ///
-    /// This runs a `SELECT <cols> FROM t WHERE pk1 IS ?1 AND …` through the
-    /// normal query engine, so it works uniformly for every supported PK shape
-    /// (single/ composite/ non-integer/ WITHOUT ROWID) — mirroring SQLite's
-    /// `sessionSelectStmt`, which likewise selects by the primary-key columns.
-    fn session_read_row_by_pk(&self, table: &str, pk: &[Value]) -> Result<Option<Vec<Value>>> {
-        let meta = self.table_meta(table)?;
-        let Some((_, pk_positions)) = self.session_pk_layout(table, &meta)? else {
-            // No declared PK — not a recorded shape; treat as "row not found".
-            return Ok(None);
-        };
-        if pk_positions.len() != pk.len() {
-            return Ok(None);
-        }
-        let quote = |n: &str| alloc::format!("\"{}\"", n.replace('"', "\"\""));
-        let visible: Vec<&ColumnInfo> = meta.columns.iter().filter(|c| !c.hidden).collect();
-        let cols_sql: Vec<String> = visible.iter().map(|c| quote(&c.name)).collect();
-        let mut wheres: Vec<String> = Vec::with_capacity(pk.len());
-        let mut positional: Vec<Value> = Vec::with_capacity(pk.len());
-        for (pos, val) in pk_positions.iter().zip(pk) {
-            if *pos >= visible.len() {
-                return Ok(None);
-            }
-            positional.push(val.clone());
-            wheres.push(alloc::format!(
-                "{} IS ?{}",
-                quote(&visible[*pos].name),
-                positional.len()
-            ));
-        }
-        let sql = alloc::format!(
-            "SELECT {} FROM {} WHERE {}",
-            cols_sql.join(","),
-            quote(table),
-            wheres.join(" AND ")
-        );
-        let params = Params {
-            positional,
-            named: Vec::new(),
-        };
-        let res = self.query_params(&sql, &params)?;
-        Ok(res.rows.into_iter().next())
+        self.session_generate(session, true, None)
     }
 
     /// The session primary-key layout for `table`: per-visible-column PK flags
@@ -3714,114 +3618,56 @@ impl Connection {
     /// Apply a changeset **or patchset** blob (as produced by
     /// [`session_changeset`](Self::session_changeset),
     /// [`session_patchset`](Self::session_patchset), or SQLite's session
-    /// extension) to this connection's database, reproducing
-    /// `sqlite3changeset_apply`'s default behaviour (roadmap D5). SQLite's apply
-    /// accepts both formats, and so does this: a patchset's `DELETE`/`UPDATE`
-    /// records (which omit the old, non-PK values) match their target row by
-    /// primary key only.
+    /// extension) to this connection's `main` database, with
+    /// `sqlite3changeset_apply`'s usual conflict handling: a `DELETE`/`UPDATE`
+    /// whose row is missing (`NOTFOUND`) or differs (`DATA`) is omitted, and a
+    /// change that hits a constraint (`CONFLICT`/`CONSTRAINT`) or leaves a
+    /// foreign key violated aborts the whole apply, rolling back every change
+    /// made so far and returning an error.
     ///
-    /// Each `INSERT`/`UPDATE`/`DELETE` record is applied to the matching table.
-    /// The default conflict dispositions are honoured:
-    ///
-    /// * A `DELETE`/`UPDATE` whose target row is missing (`NOTFOUND`) or whose
-    ///   recorded `old.*` values no longer match the live row (`DATA`) is
-    ///   **omitted** (silently skipped).
-    /// * An `INSERT` whose primary key already exists, or any change that hits a
-    ///   constraint (`CONFLICT`/`CONSTRAINT`), **aborts** the whole apply: every
-    ///   change made so far is rolled back and an error is returned.
-    ///
-    /// The entire apply runs inside a savepoint, so an abort leaves the database
-    /// exactly as it was before the call.
-    ///
-    /// # Scope (first slice)
-    ///
-    /// Mirrors the generation side: rowid tables whose primary key is a single
-    /// `INTEGER PRIMARY KEY` column. A table named in the changeset that is
-    /// absent, of a different column count, or has a mismatched primary-key
-    /// layout is treated as a schema mismatch and its changes are skipped (as
-    /// SQLite does). Values of every storage class are supported.
+    /// A table of the changeset that is absent, has fewer columns or another
+    /// primary key is skipped, as SQLite does. See
+    /// [`changeset_apply_v2`](Self::changeset_apply_v2) for the full interface.
     pub fn changeset_apply(&mut self, changeset: &[u8]) -> Result<()> {
-        // The default conflict handler reproduces sqlite's default xConflict:
-        // omit a DATA/NOTFOUND (missing / mismatched DELETE-UPDATE target),
-        // abort a CONFLICT/CONSTRAINT (a colliding INSERT or a constraint hit).
-        self.changeset_apply_with(changeset, |kind| match kind {
-            crate::session::ConflictType::Data | crate::session::ConflictType::NotFound => {
-                crate::session::ConflictAction::Omit
-            }
-            crate::session::ConflictType::Conflict | crate::session::ConflictType::Constraint => {
-                crate::session::ConflictAction::Abort
-            }
-        })
+        self.changeset_apply_with(changeset, session_apply::default_conflict)
     }
 
     /// Apply a changeset **or patchset** blob like
-    /// [`changeset_apply`](Self::changeset_apply), but drive conflict resolution
-    /// through the caller-supplied handler `on_conflict` — the equivalent of the
-    /// `xConflict` callback of SQLite's `sqlite3changeset_apply`.
-    ///
-    /// For every change that cannot be applied cleanly the handler is called with
-    /// the [`ConflictType`](crate::ConflictType) and returns a
-    /// [`ConflictAction`](crate::ConflictAction):
+    /// [`changeset_apply`](Self::changeset_apply), resolving each conflict
+    /// through `on_conflict` — `sqlite3changeset_apply` with an `xConflict`
+    /// that looks only at the conflict's type:
     ///
     /// * [`Omit`](crate::ConflictAction::Omit) — skip this change, keep applying.
-    /// * [`Replace`](crate::ConflictAction::Replace) — force the change through:
-    ///   a [`Conflict`](crate::ConflictType::Conflict) `INSERT` deletes the
-    ///   colliding row then inserts; a [`Data`](crate::ConflictType::Data)
-    ///   `UPDATE`/`DELETE` is re-matched by primary key alone. `Replace` on a
-    ///   [`NotFound`](crate::ConflictType::NotFound) or
-    ///   [`Constraint`](crate::ConflictType::Constraint) conflict (where SQLite
-    ///   does not permit it) is treated as `Abort`.
-    /// * [`Abort`](crate::ConflictAction::Abort) — roll back every change made so
-    ///   far and return an error.
+    /// * [`Replace`](crate::ConflictAction::Replace) — force the change through
+    ///   (only for a `Data` or `Conflict` conflict; elsewhere it is a misuse
+    ///   error that aborts the apply).
+    /// * [`Abort`](crate::ConflictAction::Abort) — roll back every change made
+    ///   so far and return an error.
     ///
-    /// The whole apply runs inside a savepoint, so an abort restores the database
-    /// to its state before the call. Supports the same table shapes as
-    /// [`changeset_apply`](Self::changeset_apply) (any declared primary key). A
-    /// `Replace` on an `INSERT` removes the primary-key-colliding row; a row that
-    /// collides only on a *secondary* `UNIQUE` index surfaces as a separate
-    /// `Constraint` conflict rather than being replaced.
+    /// [`changeset_apply_v2`](Self::changeset_apply_v2) also hands the handler
+    /// the change and the conflicting row.
     pub fn changeset_apply_with(
         &mut self,
         changeset: &[u8],
         mut on_conflict: impl FnMut(crate::session::ConflictType) -> crate::session::ConflictAction,
     ) -> Result<()> {
-        let tables = crate::session::parse_changeset(changeset)?;
-        if tables.is_empty() {
-            return Ok(());
-        }
-
-        const SP: &str = "graphite_changeset_apply";
-        // Wrap the whole apply in a savepoint so an abort (a CONFLICT/CONSTRAINT
-        // under the default disposition, or a handler-requested Abort) rolls back
-        // every change applied so far, exactly like sqlite's ROLLBACK-TO + RELEASE.
-        self.execute_params(&alloc::format!("SAVEPOINT \"{SP}\""), &Params::default())?;
-
-        let mut rebase = None;
-        let result = self.changeset_apply_inner(&tables, &mut on_conflict, &mut rebase);
-
-        match result {
-            Ok(()) => {
-                self.execute_params(&alloc::format!("RELEASE \"{SP}\""), &Params::default())?;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = self
-                    .execute_params(&alloc::format!("ROLLBACK TO \"{SP}\""), &Params::default());
-                let _ =
-                    self.execute_params(&alloc::format!("RELEASE \"{SP}\""), &Params::default());
-                Err(e)
-            }
-        }
+        let it = crate::session::ChangesetIter::blob(changeset, false, true);
+        self.session_apply(
+            it,
+            session_apply::Filter::None,
+            &mut |t, _| on_conflict(t),
+            false,
+            0,
+        )
+        .map(drop)
     }
 
     /// Apply a changeset like [`changeset_apply_with`](Self::changeset_apply_with)
-    /// and, in addition, capture and return a **rebase** blob describing how each
+    /// and, in addition, return a **rebase** blob describing how each
     /// conflict was resolved. The blob configures a [`Rebaser`](crate::Rebaser)
     /// so a *local* changeset can be rebased onto these just-applied (remote)
-    /// changes. Mirrors `sqlite3changeset_apply_v2`'s rebase output (roadmap D5).
-    ///
-    /// On a handler-requested `Abort` (or a constraint the handler aborts on) the
-    /// apply rolls back and returns the error, and no rebase blob is produced.
+    /// changes. Mirrors `sqlite3changeset_apply_v2`'s rebase output (empty for
+    /// a patchset).
     ///
     /// # Errors
     /// As [`changeset_apply_with`](Self::changeset_apply_with).
@@ -3830,529 +3676,14 @@ impl Connection {
         changeset: &[u8],
         mut on_conflict: impl FnMut(crate::session::ConflictType) -> crate::session::ConflictAction,
     ) -> Result<Vec<u8>> {
-        let tables = crate::session::parse_changeset(changeset)?;
-        if tables.is_empty() {
-            return Ok(Vec::new());
-        }
-        const SP: &str = "graphite_changeset_apply";
-        self.execute_params(&alloc::format!("SAVEPOINT \"{SP}\""), &Params::default())?;
-        let mut rebase = Some(Vec::new());
-        let result = self.changeset_apply_inner(&tables, &mut on_conflict, &mut rebase);
-        match result {
-            Ok(()) => {
-                self.execute_params(&alloc::format!("RELEASE \"{SP}\""), &Params::default())?;
-                Ok(crate::session::serialize_rebase(
-                    &rebase.unwrap_or_default(),
-                ))
-            }
-            Err(e) => {
-                let _ = self
-                    .execute_params(&alloc::format!("ROLLBACK TO \"{SP}\""), &Params::default());
-                let _ =
-                    self.execute_params(&alloc::format!("RELEASE \"{SP}\""), &Params::default());
-                Err(e)
-            }
-        }
-    }
-
-    /// The body of [`changeset_apply`](Self::changeset_apply), run inside the
-    /// caller's savepoint. Returns `Err` to signal an abort (the caller rolls
-    /// back).
-    fn changeset_apply_inner(
-        &mut self,
-        tables: &[crate::session::TableChangeset],
-        on_conflict: &mut dyn FnMut(crate::session::ConflictType) -> crate::session::ConflictAction,
-        rebase: &mut Option<Vec<crate::session::RebaseEntry>>,
-    ) -> Result<()> {
-        for tbl in tables {
-            // Resolve the target table; a missing table is a schema mismatch
-            // (skip the whole table's changes), matching sqlite's xFilter=NULL
-            // + "no such table" log-and-continue.
-            let meta = match self.table_meta(&tbl.name) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-
-            // Resolve the table's primary-key layout (single/composite/non-int/
-            // WITHOUT ROWID). A table with no declared primary key is skipped.
-            let Some((expected_pk, _)) = self.session_pk_layout(&tbl.name, &meta)? else {
-                continue;
-            };
-            let cols: Vec<&ColumnInfo> = meta.columns.iter().filter(|c| !c.hidden).collect();
-            // The changeset header's column count and PK-flag layout must match
-            // the live table, otherwise skip (schema mismatch), matching sqlite.
-            if cols.len() != tbl.ncol || expected_pk != tbl.pk_flags {
-                continue;
-            }
-            let col_names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
-
-            for change in &tbl.changes {
-                self.apply_one_change(
-                    &tbl.name,
-                    &col_names,
-                    &tbl.pk_flags,
-                    change,
-                    on_conflict,
-                    rebase,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Apply one parsed change record, resolving any conflict through
-    /// `on_conflict` (see [`changeset_apply_with`](Self::changeset_apply_with)).
-    /// Returns `Err` only when the change must abort the whole apply.
-    #[allow(clippy::too_many_arguments)]
-    fn apply_one_change(
-        &mut self,
-        table: &str,
-        col_names: &[String],
-        pk_flags: &[u8],
-        change: &crate::session::ChangeRecord,
-        on_conflict: &mut dyn FnMut(crate::session::ConflictType) -> crate::session::ConflictAction,
-        rebase: &mut Option<Vec<crate::session::RebaseEntry>>,
-    ) -> Result<()> {
-        use crate::session::{ChangeOp, ConflictAction as CA, ConflictType as CT};
-
-        let quote = |n: &str| alloc::format!("\"{}\"", n.replace('"', "\"\""));
-        let qtable = quote(table);
-        let ncol = col_names.len();
-        let is_pk = |i: usize| pk_flags.get(i).copied().unwrap_or(0) != 0;
-        // Capture a rebase record for a conflict resolved OMIT/REPLACE (a no-op
-        // unless `changeset_apply_rebase` is collecting). Values follow SQLite's
-        // `sessionRebaseAdd`: old for a DELETE or an UPDATE's PK columns, else new.
-        let mut capture = |action: CA| {
-            let Some(entries) = rebase.as_mut() else {
-                return;
-            };
-            if !matches!(action, CA::Omit | CA::Replace) {
-                return;
-            }
-            let mut values = Vec::with_capacity(ncol);
-            for i in 0..ncol {
-                let use_old =
-                    change.op == ChangeOp::Delete || (change.op == ChangeOp::Update && is_pk(i));
-                let src = if use_old { &change.old } else { &change.new };
-                values.push(src.get(i).cloned().flatten());
-            }
-            entries.push(crate::session::RebaseEntry {
-                table: table.to_string(),
-                ncol,
-                pk_flags: pk_flags.to_vec(),
-                op: change.op,
-                replace: matches!(action, CA::Replace),
-                values,
-            });
-        };
-        // The error returned when the handler aborts a conflict that carries no
-        // underlying engine error (a handler-requested Abort, or a Replace where
-        // sqlite does not permit one). Mirrors `sqlite3changeset_apply`'s
-        // `SQLITE_ABORT`.
-        let abort_err = || Error::Constraint(String::from("changeset apply aborted by conflict"));
-
-        // A PK-only WHERE clause built from a change's PK columns, matching the
-        // row by primary key alone (used to detect DATA vs NOTFOUND, and to
-        // force a Replace through).
-        let pk_where = |source: &[Option<Value>]| -> (String, Vec<Value>) {
-            let mut wheres: Vec<String> = Vec::new();
-            let mut positional: Vec<Value> = Vec::new();
-            for (i, name) in col_names.iter().enumerate() {
-                if is_pk(i) {
-                    let v = source.get(i).and_then(|o| o.clone()).unwrap_or(Value::Null);
-                    positional.push(v);
-                    wheres.push(alloc::format!("{} IS ?{}", quote(name), positional.len()));
-                }
-            }
-            (wheres.join(" AND "), positional)
-        };
-
-        match change.op {
-            ChangeOp::Insert => {
-                let cols_sql: Vec<String> = col_names.iter().map(|c| quote(c)).collect();
-                let placeholders: Vec<String> =
-                    (1..=ncol).map(|i| alloc::format!("?{i}")).collect();
-                let sql = alloc::format!(
-                    "INSERT INTO {qtable}({}) VALUES({})",
-                    cols_sql.join(","),
-                    placeholders.join(",")
-                );
-                let positional: Vec<Value> = change
-                    .new
-                    .iter()
-                    .map(|v| v.clone().unwrap_or(Value::Null))
-                    .collect();
-                let params = Params {
-                    positional,
-                    named: Vec::new(),
-                };
-                match self.execute_params(&sql, &params) {
-                    Ok(_) => Ok(()),
-                    // Only a constraint violation is a changeset conflict; any
-                    // other error propagates unchanged.
-                    Err(e) if e.is_constraint() => {
-                        // Classify: a colliding primary key is CONFLICT, any
-                        // other constraint (secondary UNIQUE / NOT NULL / CHECK)
-                        // is CONSTRAINT.
-                        let pk_exists =
-                            self.session_pk_row_exists(table, col_names, pk_flags, &change.new)?;
-                        let kind = if pk_exists {
-                            CT::Conflict
-                        } else {
-                            CT::Constraint
-                        };
-                        let action = on_conflict(kind);
-                        capture(action);
-                        match action {
-                            CA::Omit => Ok(()),
-                            CA::Abort => Err(e),
-                            CA::Replace if kind == CT::Conflict => {
-                                // Delete the primary-key-colliding row, then
-                                // retry the insert.
-                                let (w, wp) = pk_where(&change.new);
-                                let _ = self.execute_params(
-                                    &alloc::format!("DELETE FROM {qtable} WHERE {w}"),
-                                    &Params {
-                                        positional: wp,
-                                        named: Vec::new(),
-                                    },
-                                )?;
-                                match self.execute_params(&sql, &params) {
-                                    Ok(_) => Ok(()),
-                                    // A row that also collides on a secondary
-                                    // UNIQUE index is a separate CONSTRAINT.
-                                    Err(e2) if e2.is_constraint() => {
-                                        let a2 = on_conflict(CT::Constraint);
-                                        capture(a2);
-                                        match a2 {
-                                            CA::Omit => Ok(()),
-                                            _ => Err(e2),
-                                        }
-                                    }
-                                    Err(e2) => Err(e2),
-                                }
-                            }
-                            // Replace is not permitted for a CONSTRAINT conflict;
-                            // treat it as Abort (as sqlite does).
-                            CA::Replace => Err(e),
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            ChangeOp::Delete => {
-                // Full match: primary key + every present old non-PK value.
-                let mut wheres: Vec<String> = Vec::new();
-                let mut positional: Vec<Value> = Vec::new();
-                for (i, name) in col_names.iter().enumerate() {
-                    let old = &change.old[i];
-                    if is_pk(i) {
-                        let v = old.clone().unwrap_or(Value::Null);
-                        positional.push(v);
-                        wheres.push(alloc::format!("{} IS ?{}", quote(name), positional.len()));
-                    } else if let Some(v) = old {
-                        positional.push(v.clone());
-                        wheres.push(alloc::format!("{} IS ?{}", quote(name), positional.len()));
-                    }
-                }
-                let sql = alloc::format!("DELETE FROM {qtable} WHERE {}", wheres.join(" AND "));
-                let n = self.execute_params(
-                    &sql,
-                    &Params {
-                        positional,
-                        named: Vec::new(),
-                    },
-                )?;
-                if n >= 1 {
-                    return Ok(());
-                }
-                // 0 rows changed: DATA (the PK row exists but old.* differ) or
-                // NOTFOUND (no row with that PK).
-                let kind = if self.session_pk_row_exists(table, col_names, pk_flags, &change.old)? {
-                    CT::Data
-                } else {
-                    CT::NotFound
-                };
-                let action = on_conflict(kind);
-                capture(action);
-                match action {
-                    CA::Omit => Ok(()),
-                    CA::Replace if kind == CT::Data => {
-                        // Force the delete through, matched by primary key alone.
-                        let (w, wp) = pk_where(&change.old);
-                        let _ = self.execute_params(
-                            &alloc::format!("DELETE FROM {qtable} WHERE {w}"),
-                            &Params {
-                                positional: wp,
-                                named: Vec::new(),
-                            },
-                        )?;
-                        Ok(())
-                    }
-                    // Abort, or Replace on a NOTFOUND (which sqlite forbids).
-                    _ => Err(abort_err()),
-                }
-            }
-            ChangeOp::Update => {
-                let mut sets: Vec<String> = Vec::new();
-                let mut wheres: Vec<String> = Vec::new();
-                let mut positional: Vec<Value> = Vec::new();
-
-                for (i, name) in col_names.iter().enumerate() {
-                    if !is_pk(i)
-                        && let Some(v) = &change.new[i]
-                    {
-                        positional.push(v.clone());
-                        sets.push(alloc::format!("{}=?{}", quote(name), positional.len()));
-                    }
-                }
-                if sets.is_empty() {
-                    // No column actually changes; nothing to apply.
-                    return Ok(());
-                }
-                for (i, name) in col_names.iter().enumerate() {
-                    let old = &change.old[i];
-                    if is_pk(i) {
-                        let v = old.clone().unwrap_or(Value::Null);
-                        positional.push(v);
-                        wheres.push(alloc::format!("{} IS ?{}", quote(name), positional.len()));
-                    } else if let Some(v) = old {
-                        positional.push(v.clone());
-                        wheres.push(alloc::format!("{} IS ?{}", quote(name), positional.len()));
-                    }
-                }
-                let sql = alloc::format!(
-                    "UPDATE {qtable} SET {} WHERE {}",
-                    sets.join(","),
-                    wheres.join(" AND ")
-                );
-                let n = self.execute_params(
-                    &sql,
-                    &Params {
-                        positional,
-                        named: Vec::new(),
-                    },
-                )?;
-                if n >= 1 {
-                    return Ok(());
-                }
-                // 0 rows changed: DATA or NOTFOUND, exactly like DELETE.
-                let kind = if self.session_pk_row_exists(table, col_names, pk_flags, &change.old)? {
-                    CT::Data
-                } else {
-                    CT::NotFound
-                };
-                let action = on_conflict(kind);
-                capture(action);
-                match action {
-                    CA::Omit => Ok(()),
-                    CA::Replace if kind == CT::Data => {
-                        // Force the update through, matched by primary key alone.
-                        let mut sets: Vec<String> = Vec::new();
-                        let mut positional: Vec<Value> = Vec::new();
-                        for (i, name) in col_names.iter().enumerate() {
-                            if !is_pk(i)
-                                && let Some(v) = &change.new[i]
-                            {
-                                positional.push(v.clone());
-                                sets.push(alloc::format!("{}=?{}", quote(name), positional.len()));
-                            }
-                        }
-                        let (w, wp) = pk_where(&change.old);
-                        positional.extend(wp);
-                        // Renumber the WHERE placeholders to follow the SET ones.
-                        let mut idx = sets.len();
-                        let w = w
-                            .split(" AND ")
-                            .map(|term| {
-                                idx += 1;
-                                // term is `"col" IS ?K`; rewrite the placeholder.
-                                let cut = term.rfind('?').unwrap_or(term.len());
-                                alloc::format!("{}?{}", &term[..cut], idx)
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" AND ");
-                        let sql =
-                            alloc::format!("UPDATE {qtable} SET {} WHERE {}", sets.join(","), w);
-                        match self.execute_params(
-                            &sql,
-                            &Params {
-                                positional,
-                                named: Vec::new(),
-                            },
-                        ) {
-                            Ok(_) => Ok(()),
-                            Err(e) if e.is_constraint() => {
-                                let a2 = on_conflict(CT::Constraint);
-                                capture(a2);
-                                match a2 {
-                                    CA::Omit => Ok(()),
-                                    _ => Err(e),
-                                }
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                    _ => Err(abort_err()),
-                }
-            }
-        }
-    }
-
-    /// Whether a row whose primary-key columns equal `source`'s PK-flagged
-    /// values exists in `table`. Used by [`apply_one_change`](Self::apply_one_change)
-    /// to distinguish a `DATA` conflict (row present, values differ) from a
-    /// `NOTFOUND` conflict, and a primary-key `CONFLICT` from a secondary
-    /// `CONSTRAINT`.
-    fn session_pk_row_exists(
-        &self,
-        table: &str,
-        col_names: &[String],
-        pk_flags: &[u8],
-        source: &[Option<Value>],
-    ) -> Result<bool> {
-        let quote = |n: &str| alloc::format!("\"{}\"", n.replace('"', "\"\""));
-        let mut wheres: Vec<String> = Vec::new();
-        let mut positional: Vec<Value> = Vec::new();
-        for (i, name) in col_names.iter().enumerate() {
-            if pk_flags.get(i).copied().unwrap_or(0) != 0 {
-                let v = source.get(i).and_then(|o| o.clone()).unwrap_or(Value::Null);
-                positional.push(v);
-                wheres.push(alloc::format!("{} IS ?{}", quote(name), positional.len()));
-            }
-        }
-        if wheres.is_empty() {
-            return Ok(false);
-        }
-        let sql = alloc::format!(
-            "SELECT 1 FROM {} WHERE {} LIMIT 1",
-            quote(table),
-            wheres.join(" AND ")
-        );
-        let res = self.query_params(
-            &sql,
-            &Params {
-                positional,
-                named: Vec::new(),
-            },
-        )?;
-        Ok(!res.rows.is_empty())
-    }
-
-    /// The session-recording part of
-    /// [`record_session_change`](Self::record_session_change), with the
-    /// change's `indirect` flag given (the VM passes its pre-update depth).
-    #[allow(clippy::too_many_arguments)]
-    fn session_record_row(
-        &self,
-        table: &str,
-        meta: &TableMeta,
-        op: crate::session::ChangeOp,
-        rowid: i64,
-        old_row: Option<&[Value]>,
-        new_row: Option<&[Value]>,
-        indirect: bool,
-    ) {
-        if self.session.borrow().is_none() {
-            return;
-        }
-        // Resolve the primary-key layout (per-column flags + PK positions).
-        let Ok(Some((pk_flags, pk_positions))) = self.session_pk_layout(table, meta) else {
-            return;
-        };
-        let ncol = pk_flags.len();
-
-        // Extract this row's primary-key values (column order). For an INTEGER
-        // PRIMARY KEY column (a rowid alias) use the row's own value when it is a
-        // concrete integer (so an UPDATE that changes the rowid keys correctly on
-        // both the old and new value); fall back to the passed `rowid` when the
-        // stored slot is NULL (e.g. an auto-assigned INSERT).
-        let pk_values = |row: &[Value]| -> Option<Vec<Value>> {
-            if row.len() < ncol {
-                return None;
-            }
-            let mut out = Vec::with_capacity(pk_positions.len());
-            for &p in &pk_positions {
-                let v = if Some(p) == meta.ipk {
-                    match &row[p] {
-                        Value::Integer(i) => Value::Integer(*i),
-                        _ => Value::Integer(rowid),
-                    }
-                } else {
-                    row[p].clone()
-                };
-                out.push(v);
-            }
-            Some(out)
-        };
-
-        match op {
-            crate::session::ChangeOp::Insert => {
-                let Some(row) = new_row else { return };
-                let Some(pk) = pk_values(row) else { return };
-                // SQLite stores only the PK in an insert's original record; the
-                // live row is re-read at changeset time. `old` here is unused.
-                let old = alloc::vec![Value::Null; ncol];
-                self.session
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .borrow_mut()
-                    .record(table, ncol, &pk_flags, op, pk, old, indirect);
-            }
-            crate::session::ChangeOp::Delete => {
-                let Some(row) = old_row else { return };
-                if row.len() < ncol {
-                    return;
-                }
-                let Some(pk) = pk_values(row) else { return };
-                self.session.borrow().as_ref().unwrap().borrow_mut().record(
-                    table,
-                    ncol,
-                    &pk_flags,
-                    op,
-                    pk,
-                    row[..ncol].to_vec(),
-                    indirect,
-                );
-            }
-            crate::session::ChangeOp::Update => {
-                let (Some(oldr), Some(newr)) = (old_row, new_row) else {
-                    return;
-                };
-                if oldr.len() < ncol || newr.len() < ncol {
-                    return;
-                }
-                let (Some(old_pk), Some(new_pk)) = (pk_values(oldr), pk_values(newr)) else {
-                    return;
-                };
-                {
-                    let cell = self.session.borrow();
-                    let state = cell.as_ref().unwrap();
-                    // Change keyed by the OLD primary key (op = UPDATE).
-                    state.borrow_mut().record(
-                        table,
-                        ncol,
-                        &pk_flags,
-                        crate::session::ChangeOp::Update,
-                        old_pk,
-                        oldr[..ncol].to_vec(),
-                        indirect,
-                    );
-                    // Change keyed by the NEW primary key (op = INSERT). If the
-                    // PK did not change this coalesces into the UPDATE above.
-                    state.borrow_mut().record(
-                        table,
-                        ncol,
-                        &pk_flags,
-                        crate::session::ChangeOp::Insert,
-                        new_pk,
-                        alloc::vec![Value::Null; ncol],
-                        indirect,
-                    );
-                }
-            }
-        }
+        let it = crate::session::ChangesetIter::blob(changeset, false, true);
+        self.session_apply(
+            it,
+            session_apply::Filter::None,
+            &mut |t, _| on_conflict(t),
+            true,
+            0,
+        )
     }
 
     /// Commit the temp / attached databases that hold staged changes: at an
