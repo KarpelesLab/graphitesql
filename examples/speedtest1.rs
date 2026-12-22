@@ -29,10 +29,11 @@
 //! `--only 100,400,410` runs just the listed tests (handy for profiling; a
 //! test that reads an earlier test's table needs that test listed too).
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::time::Instant;
 
-use graphitesql::{Connection, Statement, Value, ValueRef};
+use graphitesql::{Connection, Statement, Value, ValueRef, ValueType};
 
 const NAMEWIDTH: usize = 60;
 const DOTS: &str = ".......................................................................";
@@ -96,6 +97,8 @@ impl Hash {
 struct Stmt<'c> {
     st: Statement<'c>,
     is_query: bool,
+    /// The SQL text, for error messages.
+    sql: String,
 }
 
 impl Stmt<'_> {
@@ -133,7 +136,10 @@ struct Tester {
     test_no: u32,
     hash: Hash,
     n_res_byte: u64,
-    result: String,
+    /// The result text of the last statement run (speedtest1's `zResult`).
+    result: Vec<u8>,
+    /// Scratch for a number rendered as text.
+    buf: String,
 }
 
 impl Tester {
@@ -218,19 +224,21 @@ impl Tester {
         let st = db
             .prepare_mut(sql)
             .unwrap_or_else(|e| fatal(&format!("{sql}\nError: {e}")));
-        Stmt { st, is_query }
+        Stmt {
+            st,
+            is_query,
+            sql: sql.to_string(),
+        }
     }
 
     /// Step the current statement to completion, consuming every result
     /// column as text (as speedtest1 does via `sqlite3_column_text`).
     fn run(&mut self, stmt: &mut Stmt) {
         self.result.clear();
-        let Stmt { st, is_query } = stmt;
-        let sql = st.sql().to_string();
-        let fail = |e: graphitesql::Error| -> ! { fatal(&format!("{sql}\nError: {e}")) };
+        let Stmt { st, is_query, sql } = stmt;
         if !*is_query {
             if let Err(e) = st.execute() {
-                fail(e);
+                fatal(&format!("{sql}\nError: {e}"));
             }
             return;
         }
@@ -239,47 +247,57 @@ impl Tester {
             hash,
             n_res_byte,
             result,
+            buf,
             ..
         } = self;
-        let mut rows = st.query().unwrap_or_else(|e| fail(e));
-        let mut buf = String::new();
+        let mut rows = match st.query() {
+            Ok(rows) => rows,
+            Err(e) => fatal(&format!("{sql}\nError: {e}")),
+        };
         loop {
             let row = match rows.next() {
                 Ok(Some(row)) => row,
                 Ok(None) => break,
-                Err(e) => fail(e),
+                Err(e) => fatal(&format!("{sql}\nError: {e}")),
             };
             for i in 0..row.len() {
-                let v = row.get_ref(i).unwrap_or(ValueRef::Null);
                 buf.clear();
-                let (ty, z): (u8, &[u8]) = match v {
-                    ValueRef::Null => (b'N', b"nil"),
-                    ValueRef::Integer(i) => {
-                        buf.push_str(&i.to_string());
-                        (b'I', buf.as_bytes())
+                // `sqlite3_column_type` + `sqlite3_column_text`: numbers are
+                // rendered as text, text and blobs read as their exact bytes.
+                let ty = row.column_type(i).unwrap_or(ValueType::Null);
+                let (tc, z): (u8, &[u8]) = match ty {
+                    ValueType::Null => (b'N', b"nil"),
+                    ValueType::Integer | ValueType::Real => {
+                        let tc = match row.get_ref(i) {
+                            Some(ValueRef::Integer(n)) => {
+                                let _ = write!(buf, "{n}");
+                                b'I'
+                            }
+                            Some(ValueRef::Real(f)) => {
+                                let _ = write!(buf, "{f}");
+                                b'F'
+                            }
+                            _ => b'N',
+                        };
+                        (tc, buf.as_bytes())
                     }
-                    ValueRef::Real(f) => {
-                        buf.push_str(&f.to_string());
-                        (b'F', buf.as_bytes())
-                    }
-                    // `sqlite3_column_text`: the exact bytes.
-                    ValueRef::Text(_) => (b'T', row.get_bytes(i).unwrap_or_default()),
-                    ValueRef::Blob(b) => (b'B', b),
+                    ValueType::Text => (b'T', row.get_bytes(i).unwrap_or_default()),
+                    ValueType::Blob => (b'B', row.get_bytes(i).unwrap_or_default()),
                 };
                 if *verify {
                     if *n_res_byte != 0 {
-                        hash.update(&[b'\n', ty]);
+                        hash.update(&[b'\n', tc]);
                     } else {
-                        hash.update(&[ty]);
+                        hash.update(&[tc]);
                     }
-                    match v {
-                        ValueRef::Real(_) => *n_res_byte += 2,
-                        ValueRef::Blob(b) => {
+                    match ty {
+                        ValueType::Real => *n_res_byte += 2,
+                        ValueType::Blob => {
                             const HEX: &[u8; 16] = b"0123456789abcdef";
-                            for &c in b {
+                            for &c in z {
                                 hash.update(&[HEX[(c >> 4) as usize], HEX[(c & 15) as usize]]);
                             }
-                            *n_res_byte += b.len() as u64 * 2 + 2;
+                            *n_res_byte += z.len() as u64 * 2 + 2;
                         }
                         _ => {
                             hash.update(z);
@@ -289,9 +307,9 @@ impl Tester {
                 }
                 if result.len() + z.len() < 3000 - 2 {
                     if !result.is_empty() {
-                        result.push(' ');
+                        result.push(b' ');
                     }
-                    result.push_str(&String::from_utf8_lossy(z));
+                    result.extend_from_slice(z);
                 }
             }
         }
@@ -905,7 +923,8 @@ fn main() {
             test_no: 0,
             hash: Hash::new(),
             n_res_byte: 0,
-            result: String::new(),
+            result: Vec::new(),
+            buf: String::new(),
         },
     };
     if let Some(path) = output {

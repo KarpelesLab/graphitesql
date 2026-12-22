@@ -135,6 +135,12 @@ const STEPS: &[&str] = &[
     "SELECT * FROM v",
     "COMMIT",
     "SELECT * FROM v",
+    // A re-run found by its text (the fast path) still flushes the
+    // pending terms inside a transaction.
+    "BEGIN",
+    "INSERT INTO f5 VALUES('r')",
+    "SELECT * FROM v",
+    "COMMIT",
 ];
 
 #[test]
@@ -142,7 +148,7 @@ fn query_select_whose_vtab_writes() {
     let mut c = Connection::open_memory().unwrap();
     c.execute_batch(SETUP).unwrap();
     let got: String = STEPS.iter().map(|sql| rows_text(&mut c, sql)).collect();
-    let want = "3\nIndex optimized\n1\n0|0\nok\np|1|1\nq|1|1\np|1|1\nq|1|1\n";
+    let want = "3\nIndex optimized\n1\n0|0\nok\np|1|1\nq|1|1\np|1|1\nq|1|1\np|1|1\nq|1|1\nr|1|1\n";
     assert_eq!(got, want);
     let script = format!("{SETUP} {};", STEPS.join("; "));
     if let Some(o) = sqlite3(&script) {

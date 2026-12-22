@@ -1200,7 +1200,20 @@ impl Connection {
         params: &'s Params,
         slot: &'s mut vm_route::RunSlot,
     ) -> Result<Opened<'s>> {
-        match self.vm_open_fast(sql, slot.hint.as_ref()) {
+        let fast = self.vm_open_fast(sql, slot.hint.as_ref());
+        self.query_open_with(sql, params, slot, fast)
+    }
+
+    /// [`query_open`](Self::query_open) given what
+    /// [`vm_open_fast`](Self::vm_open_fast) already found for `sql`.
+    pub(crate) fn query_open_with<'s>(
+        &'s self,
+        sql: &'s str,
+        params: &'s Params,
+        slot: &'s mut vm_route::RunSlot,
+        fast: Option<Result<vm_route::FastStart>>,
+    ) -> Result<Opened<'s>> {
+        match fast {
             Some(Ok(fast)) => return Ok(Opened::Select(fast.start(self, params, slot))),
             Some(Err(e)) => return Err(e),
             None => {}
@@ -1854,6 +1867,17 @@ impl Connection {
 
     /// Like [`execute`](Self::execute) but with bound parameters.
     pub fn execute_params(&mut self, sql: &str, params: &Params) -> Result<usize> {
+        self.execute_params_hinted(sql, params, None)
+    }
+
+    /// [`execute_params`](Self::execute_params) with the program the
+    /// statement's previous run found (see [`vm_route::DmlHint`]).
+    pub(crate) fn execute_params_hinted(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        hint: Option<&mut Option<vm_route::DmlHint>>,
+    ) -> Result<usize> {
         if self.exec_depth.get() == 0 {
             self.settle_blob_tx()?;
         }
@@ -1868,11 +1892,11 @@ impl Connection {
             })
             .and_then(|()| self.parse_cached(sql))
             .and_then(|stmt| self.shared_cache_admit(&stmt))
-            .and_then(|()| self.execute_params_inner(sql, params));
+            .and_then(|()| self.execute_params_inner(sql, params, None));
             self.shared_cache_note_schema();
             r
         } else {
-            self.execute_params_inner(sql, params)
+            self.execute_params_inner(sql, params, hint)
         };
         self.misc.stmt_end(live);
         let r = r.map_err(|e| self.classify_constraint(e));
@@ -1888,8 +1912,13 @@ impl Connection {
         r.map_err(|e| self.locate_error(sql, e))
     }
 
-    fn execute_params_inner(&mut self, sql: &str, params: &Params) -> Result<usize> {
-        if let Some(r) = self.vm_dml_fast(sql, params) {
+    fn execute_params_inner(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        hint: Option<&mut Option<vm_route::DmlHint>>,
+    ) -> Result<usize> {
+        if let Some(r) = self.vm_dml_fast(sql, params, hint) {
             return r;
         }
         let stmt = self.parse_cached(sql)?;
@@ -2555,22 +2584,27 @@ impl Connection {
     }
 
     fn run_dml_atomic(&mut self, stmt: Statement, sql: &str, params: &Params) -> Result<usize> {
-        self.run_dml_atomic_with(|c| c.vm_dml(&stmt, Some(sql), params))
+        self.run_dml_atomic_with(true, |c| c.vm_dml(&stmt, Some(sql), params))
     }
 
     /// [`run_dml_atomic`](Self::run_dml_atomic) with the program run by
-    /// the closure `vm`.
+    /// the closure `vm`. `stmt_journal`: whether the main database's
+    /// statement savepoint is opened (`false` when the program is known not
+    /// to need one, see [`skip_stmt_savepoint`](Self::skip_stmt_savepoint)).
     fn run_dml_atomic_with(
         &mut self,
+        stmt_journal: bool,
         vm: impl FnOnce(&mut Self) -> Result<usize>,
     ) -> Result<usize> {
         // The write lock is taken in `exec_parsed` before this runs (so navigation
         // happens under the lock — see `WritePager::begin_write`); the savepoint below
         // then snapshots the already-refreshed committed state.
-        self.backend.writer()?.savepoint_static(STMT_SP);
+        if stmt_journal {
+            self.backend.writer()?.savepoint_static(STMT_SP);
+        }
         self.savepoint_attached(STMT_SP)?;
         // A nested statement keeps its own flag.
-        let outer_skipped = self.stmt_sp_skipped.replace(false);
+        let outer_skipped = self.stmt_sp_skipped.replace(!stmt_journal);
         let gen0 = self.backend.writer()?.write_generation();
         let result = vm(self);
         let skipped = self.stmt_sp_skipped.replace(outer_skipped);
@@ -2677,6 +2711,10 @@ impl Connection {
     /// touches. The savepoint was opened just before by
     /// [`run_dml_atomic`](Self::run_dml_atomic), so it is the innermost one.
     pub(super) fn skip_stmt_savepoint(&mut self) {
+        if self.stmt_sp_skipped.get() {
+            // Not opened.
+            return;
+        }
         if let Ok(w) = self.backend.writer()
             && w.release_savepoint(STMT_SP).is_ok()
         {

@@ -65,6 +65,9 @@ pub struct ConnMisc {
     pub stmts: RefCell<Vec<LiveStmt>>,
     /// The next [`LiveStmt::id`].
     pub next_stmt_id: Cell<u64>,
+    /// The text buffers of statements that went away, reused by the next
+    /// ones (a statement is registered at each run).
+    pub spare_sql: RefCell<Vec<String>>,
     /// A C API statement is running: the `query` / `execute` calls it makes
     /// are not other statements.
     pub external: Cell<u32>,
@@ -104,9 +107,12 @@ impl ConnMisc {
     pub fn stmt_add(&self, sql: &str, busy: bool) -> u64 {
         let id = self.next_stmt_id.get() + 1;
         self.next_stmt_id.set(id);
+        let mut text = self.spare_sql.borrow_mut().pop().unwrap_or_default();
+        text.clear();
+        text.push_str(sql);
         self.stmts.borrow_mut().push(LiveStmt {
             id,
-            sql: String::from(sql),
+            sql: text,
             busy,
             run: i64::from(busy),
         });
@@ -130,7 +136,15 @@ impl ConnMisc {
 
     /// Forget a statement (`sqlite3_finalize`).
     pub fn stmt_remove(&self, id: u64) {
-        self.stmts.borrow_mut().retain(|s| s.id != id);
+        let mut stmts = self.stmts.borrow_mut();
+        // The newest is the one usually removed.
+        if let Some(i) = stmts.iter().rposition(|s| s.id == id) {
+            let s = stmts.remove(i);
+            let mut spare = self.spare_sql.borrow_mut();
+            if spare.len() < 4 && s.sql.capacity() <= 4096 {
+                spare.push(s.sql);
+            }
+        }
     }
 
     /// A `query` / `execute` call starts running `sql`: `Some(id)` unless a

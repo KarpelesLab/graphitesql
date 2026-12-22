@@ -177,6 +177,29 @@ impl Connection {
     }
 }
 
+/// The result columns of a [`Statement`]: those of its compiled program,
+/// read in place, or computed for a statement not compiled yet.
+enum StmtColumns {
+    Prog(alloc::rc::Rc<crate::vm::vdbe::Vdbe>),
+    Owned(Vec<String>, Vec<Option<String>>),
+}
+
+impl StmtColumns {
+    fn names(&self) -> &[String] {
+        match self {
+            StmtColumns::Prog(p) => &p.a_col_name,
+            StmtColumns::Owned(n, _) => n,
+        }
+    }
+
+    fn decltypes(&self) -> &[Option<String>] {
+        match self {
+            StmtColumns::Prog(p) => &p.a_col_decltype,
+            StmtColumns::Owned(_, d) => d,
+        }
+    }
+}
+
 /// The connection a [`Statement`] runs on.
 enum Conn<'c> {
     /// From [`Connection::prepare`]: reads only.
@@ -250,7 +273,7 @@ pub struct Statement<'c> {
     kind: Kind,
     /// The result column names and declared types, computed when first
     /// asked for after the statement was prepared or last run.
-    columns: OnceCell<(Vec<String>, Vec<Option<String>>)>,
+    columns: OnceCell<StmtColumns>,
     /// The parameter names by number (`None`: a `?`), computed when first
     /// asked for.
     vars: OnceCell<Vec<Option<String>>>,
@@ -383,20 +406,23 @@ impl<'c> Statement<'c> {
 
     /// The result column names and declared types (see
     /// [`Connection::vm_stmt_columns`]).
-    fn columns(&self) -> &(Vec<String>, Vec<Option<String>>) {
+    fn columns(&self) -> &StmtColumns {
         self.columns.get_or_init(|| {
             let conn = self.conn.get();
             let prog = self
                 .slot
-                .prog()
-                .or(self.slot.hint.as_ref().map(|h| h.prog()));
+                .prog_rc()
+                .or(self.slot.hint.as_ref().map(|h| h.prog_rc()));
             if let Some(prog) = prog {
-                return (prog.a_col_name.clone(), prog.a_col_decltype.clone());
+                // Read from the program: no copy of the names.
+                return StmtColumns::Prog(alloc::rc::Rc::clone(prog));
             }
-            conn.parse_cached(&self.sql)
+            let (names, decltypes) = conn
+                .parse_cached(&self.sql)
                 .ok()
                 .and_then(|stmt| conn.vm_stmt_columns(&stmt))
-                .unwrap_or_default()
+                .unwrap_or_default();
+            StmtColumns::Owned(names, decltypes)
         })
     }
 
@@ -409,19 +435,19 @@ impl<'c> Statement<'c> {
     /// it reports the error). After a schema change the next run may have
     /// different columns, as `sqlite3_step` re-prepares the statement.
     pub fn column_count(&self) -> usize {
-        self.columns().0.len()
+        self.columns().names().len()
     }
 
     /// The result column names, in order (see
     /// [`column_count`](Self::column_count)).
     pub fn column_names(&self) -> &[String] {
-        &self.columns().0
+        self.columns().names()
     }
 
     /// The name of result column `i`, counting from 0
     /// (`sqlite3_column_name`); `None` past the last column.
     pub fn column_name(&self, i: usize) -> Option<&str> {
-        self.columns().0.get(i).map(String::as_str)
+        self.columns().names().get(i).map(String::as_str)
     }
 
     /// The declared type of result column `i`, counting from 0
@@ -431,7 +457,7 @@ impl<'c> Statement<'c> {
     /// expression, a column declared without a type, or past the last
     /// column. A rowid reads as `INTEGER`.
     pub fn column_decltype(&self, i: usize) -> Option<&str> {
-        self.columns().1.get(i)?.as_deref()
+        self.columns().decltypes().get(i)?.as_deref()
     }
 
     /// Run the statement to completion with its current bindings,
@@ -476,7 +502,7 @@ impl<'c> Statement<'c> {
                         .map_err(|e| c.locate_error(&self.sql, e))?;
                     Ok(usize::try_from(c.changes()).unwrap_or(0))
                 } else {
-                    c.execute_params(&self.sql, &self.params)
+                    c.execute_params_hinted(&self.sql, &self.params, Some(&mut self.slot.dml_hint))
                 }
             }
             Kind::Other => {
@@ -538,10 +564,23 @@ impl<'c> Statement<'c> {
         crate::util::stack::enter();
         // On the write path? (Decided first: the rows returned borrow the
         // connection.)
+        let mut fast = None;
         let write = match (&*conn, *kind) {
             (Conn::Shared(_), _) => false,
-            // A SELECT whose virtual table writes (FTS3 `optimize()`).
-            (Conn::Mut(c), Kind::Query) => c.select_writes_vtab(sql),
+            // A SELECT whose virtual table writes (FTS3 `optimize()`),
+            // judged from the program a re-run finds by its text (no parse,
+            // no statement lookup), else from the statement.
+            (Conn::Mut(c), Kind::Query) => match c.vm_open_fast(sql, slot.hint.as_ref()) {
+                Some(Ok(f)) if c.prog_writes_vtab(f.prog()) => {
+                    f.cancel(c);
+                    true
+                }
+                Some(r) => {
+                    fast = Some(r);
+                    false
+                }
+                None => c.select_writes_vtab(sql),
+            },
             (Conn::Mut(c), Kind::Pragma) => c
                 .parse_cached(sql)
                 .is_ok_and(|stmt| c.pragma_needs_execute(&stmt)),
@@ -566,7 +605,11 @@ impl<'c> Statement<'c> {
         }
         let conn: &Connection = conn.get();
         let live = conn.misc.stmt_begin(sql);
-        match conn.query_open(sql, params, slot) {
+        let fast = match fast {
+            Some(f) => Some(f),
+            None => conn.vm_open_fast(sql, slot.hint.as_ref()),
+        };
+        match conn.query_open_with(sql, params, slot, fast) {
             Ok(opened) => Ok(Rows::new(conn, sql, params, opened, live, 0)),
             Err(e) => {
                 conn.misc.stmt_end(live);

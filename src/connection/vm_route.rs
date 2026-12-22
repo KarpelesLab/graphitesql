@@ -57,6 +57,10 @@ struct VmStmtCache {
     /// INSERT / UPDATE / DELETE programs that ran as top-level statements on
     /// `main`, by SQL text ([`Connection::vm_dml_fast`]).
     dml_texts: TextList,
+    /// Bumped whenever `dml_texts` gains or replaces a program, so a
+    /// [`DmlHint`] taken from it is known to still be what a lookup of its
+    /// text would find.
+    dml_gen: core::cell::Cell<u64>,
 }
 
 /// What, besides the catalog, the cached programs depend on (see
@@ -135,6 +139,7 @@ impl VmStmtCache {
     }
 
     fn insert_dml_text(&self, sql: &str, limits: TextKey, prog: &Rc<Vdbe>) {
+        self.dml_gen.set(self.dml_gen.get() + 1);
         Self::insert_in(&self.dml_texts, sql, limits, prog);
     }
 
@@ -892,7 +897,12 @@ impl Connection {
     /// when the text last ran); it then makes the same calls in the same
     /// order (schema-cookie checks, write lock, statement savepoint, commit).
     /// `None` means "use the general path" (nothing has run).
-    pub(super) fn vm_dml_fast(&mut self, sql: &str, params: &Params) -> Option<Result<usize>> {
+    pub(super) fn vm_dml_fast(
+        &mut self,
+        sql: &str,
+        params: &Params,
+        hint: Option<&mut Option<DmlHint>>,
+    ) -> Option<Result<usize>> {
         if self.exec_depth.get() != 1
             || self.shared_cache.is_some()
             || self.has_authorizer()
@@ -905,7 +915,30 @@ impl Connection {
             return None;
         }
         let cache = self.vm_stmt_cache();
-        let prog = cache.lookup_dml_text(sql, self.vm_text_key())?;
+        let key = self.vm_text_key();
+        let prog = match hint {
+            Some(Some(h))
+                if h.hit.key == key
+                    && h.generation == cache.dml_gen.get()
+                    && Rc::ptr_eq(&h.hit.cache, &cache) =>
+            {
+                Rc::clone(&h.hit.prog)
+            }
+            hint => {
+                let prog = cache.lookup_dml_text(sql, key)?;
+                if let Some(h) = hint {
+                    *h = Some(DmlHint {
+                        hit: TextHit {
+                            prog: Rc::clone(&prog),
+                            cache: Rc::clone(&cache),
+                            key,
+                        },
+                        generation: cache.dml_gen.get(),
+                    });
+                }
+                prog
+            }
+        };
         // `run_authorizer` without an authorizer.
         self.auth_noop.set(false);
         self.auth_ignored.set(false);
@@ -938,14 +971,16 @@ impl Connection {
         }
         self.stmt_keep_partial.set(false);
         self.stmt_rollback_tx.set(false);
-        let r = self.run_dml_atomic_with(|c| match c.vm_dml_run(&prog, params, Some(cache)) {
-            Some(r) => r,
-            // `SQLITE_SCHEMA` before the program did anything: prepare the
-            // statement again, as on the general path.
-            None => {
-                c.reopen_stmt_savepoint()?;
-                let stmt = c.parse_cached(sql)?;
-                c.vm_dml(&stmt, Some(sql), params)
+        let r = self.run_dml_atomic_with(prog.uses_stmt_journal, |c| {
+            match c.vm_dml_run(&prog, params, Some(cache)) {
+                Some(r) => r,
+                // `SQLITE_SCHEMA` before the program did anything: prepare the
+                // statement again, as on the general path.
+                None => {
+                    c.reopen_stmt_savepoint()?;
+                    let stmt = c.parse_cached(sql)?;
+                    c.vm_dml(&stmt, Some(sql), params)
+                }
             }
         });
         self.write_target.set(prev_write);
@@ -1641,6 +1676,17 @@ pub(crate) struct RunSlot {
     /// (set by [`Connection::prepare`](super::Connection::prepare) and by a
     /// run started on the fast path).
     pub(super) hint: Option<TextHit>,
+    /// The same for an INSERT / UPDATE / DELETE.
+    pub(super) dml_hint: Option<DmlHint>,
+}
+
+/// The INSERT / UPDATE / DELETE program a [`Statement`](super::stmt::Statement)
+/// last ran on the fast path ([`Connection::vm_dml_fast`]), reused by its
+/// next run without looking its text up while the program cache and its
+/// DML index are unchanged.
+pub(crate) struct DmlHint {
+    hit: TextHit,
+    generation: u64,
 }
 
 /// A program found by its SQL text: the program, its cache and the
@@ -1654,14 +1700,14 @@ pub(crate) struct TextHit {
 
 impl RunSlot {
     /// The program of the last run started in this slot.
-    pub(super) fn prog(&self) -> Option<&Vdbe> {
-        self.prog.as_deref()
+    pub(super) fn prog_rc(&self) -> Option<&Rc<Vdbe>> {
+        self.prog.as_ref()
     }
 }
 
 impl TextHit {
     /// The program.
-    pub(super) fn prog(&self) -> &Vdbe {
+    pub(super) fn prog_rc(&self) -> &Rc<Vdbe> {
         &self.prog
     }
 }
@@ -1695,6 +1741,20 @@ pub(crate) struct FastStart {
 }
 
 impl FastStart {
+    /// The program found.
+    pub(super) fn prog(&self) -> &Vdbe {
+        &self.hit.prog
+    }
+
+    /// Give up the start, releasing the transient read lock it took.
+    pub(super) fn cancel(self, conn: &Connection) {
+        if self.took_transient
+            && let Backend::Write(w) = &conn.backend
+        {
+            w.end_autocommit_read();
+        }
+    }
+
     /// Start the program.
     pub(super) fn start<'s>(
         self,
@@ -1983,7 +2043,6 @@ impl Connection {
     /// transaction (where its FTS5 table may have pending terms to flush).
     /// Judged from the compiled program, which is cached for the run.
     pub(super) fn select_writes_vtab(&self, sql: &str) -> bool {
-        use vm::vdbe::P4;
         if self.shared_cache.is_some() {
             return false;
         }
@@ -1996,19 +2055,28 @@ impl Connection {
         let Ok(prog) = self.vm_prepare_cached(|s| *s == stmt, || stmt.clone()) else {
             return false;
         };
+        self.prog_writes_vtab(&prog)
+    }
+
+    /// [`select_writes_vtab`](Self::select_writes_vtab) of the compiled
+    /// `SELECT` program `prog`.
+    pub(super) fn prog_writes_vtab(&self, prog: &Vdbe) -> bool {
+        use vm::vdbe::P4;
         let modules = || {
             prog.a_op.iter().filter_map(|op| match &op.p4 {
                 P4::Vtab(vt) if op.opcode == vm::opcodes::OP_VOpen => Some(vt.z_mod_name.as_str()),
                 _ => None,
             })
         };
-        let optimize = prog.a_op.iter().any(|op| match &op.p4 {
-            P4::FuncCtx(d, _) => d.name.eq_ignore_ascii_case("optimize"),
-            P4::FuncDef(d) => d.name.eq_ignore_ascii_case("optimize"),
-            _ => false,
-        });
+        let optimize = || {
+            prog.a_op.iter().any(|op| match &op.p4 {
+                P4::FuncCtx(d, _) => d.name.eq_ignore_ascii_case("optimize"),
+                P4::FuncDef(d) => d.name.eq_ignore_ascii_case("optimize"),
+                _ => false,
+            })
+        };
         modules().any(|m| {
-            (optimize && (m.eq_ignore_ascii_case("fts3") || m.eq_ignore_ascii_case("fts4")))
+            ((m.eq_ignore_ascii_case("fts3") || m.eq_ignore_ascii_case("fts4")) && optimize())
                 || (m.eq_ignore_ascii_case("fts5vocab") && !self.is_autocommit())
         })
     }
