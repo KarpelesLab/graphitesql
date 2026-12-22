@@ -18,13 +18,12 @@ them. Every statement compiles to **the same VDBE program SQLite 3.55 emits**
 btree/pager. Rust names follow SQLite's C function names; the C reference is
 `reference/sqlite-src-3550000/` (fetched by `reference/fetch.sh`).
 
-This is the project's original design (2026-06-19 scaffold). A period of
-tree-walking execution plus a custom-op VM in `src/exec` was a detour; that
-legacy executor is being retired. Statements the VM does not compile yet return
-`Error::Unsupported` and run on the legacy engine (`src/exec/vm_route.rs`); the
-parity gates are `tests/vm_explain_parity.rs` (EXPLAIN rows vs the oracle) and
-the `tests/vm_parity_*.rs` / `tests/vm_result_parity.rs` suites (results,
-EXPLAIN QUERY PLAN, files, `integrity_check`).
+This is the project's original design (2026-06-19 scaffold). The tree-walking
+executor that once lived in `src/exec` was a detour and is deleted (f091ee83);
+the parity gates are `tests/vm_explain_parity.rs` (EXPLAIN rows vs the oracle),
+the `tests/vm_parity_*.rs` / `tests/vm_result_parity.rs` suites, the parse.y
+grammar sweep (`tests/parser_parity.rs`) and SQLite's own TCL suite
+(`tests/tcl_slice.rs`: 39,385 checked cases, 0 known divergences).
 
 ## 2. Design principles
 
@@ -44,73 +43,56 @@ EXPLAIN QUERY PLAN, files, `integrity_check`).
 
 ## 3. Remaining work
 
-### 3.1 The engine
+State as of 2026-12-22: one engine on SQLite's bytecode; every TCL-suite case
+and every grammar-sweep case on the CI seeds matches sqlite3 3.55.0; pages,
+WAL frames and journals are byte-identical; the nightly multi-process Stress
+workflow passes.
 
-State as of 2026-12-10: **one engine** — every statement compiles to the VDBE
-program SQLite 3.55 emits and runs on the port of vdbe.c; the legacy executor
-is deleted (f091ee83). Pages written are byte-identical to sqlite3's; speedtest1
-runs at 0.85–0.89× SQLite's time overall.
+### 3.1 Performance
 
-- **Remaining `Unsupported` sites** *(S/M)* — router / pager / parser work:
-  `VACUUM temp INTO`; `ANALYZE temp.x` and writing pragmas on TEMP before TEMP
-  exists; per-database pragma state (`PRAGMA aux.cache_size=N`);
-  `journal_mode` out of WAL on a file database (the pager cannot leave WAL);
-  `wal_checkpoint(noop)` frame counts in WAL mode; `LIMIT :a, ?` parameter
-  numbering (the AST drops the comma form); an authorizer IGNORE inside a
-  CREATE INDEX expression.
-- **Parser** *(S)* — rejects `FROM (a JOIN b)`, `FROM a, b ON …`,
-  `INSERT … VALUES(1),(2) UNION SELECT …`, `INSERT INTO t AS x`,
-  `ATTACH … AS 'a'||'b'`, `ANALYZE 'main'`; accepts
-  `INSERT … SELECT … FROM a ON CONFLICT …` without WHERE (SQLite rejects it);
-  "hex literal too big" for an ORDER BY constant SQLite never codes; a `- 1`
-  ORDER BY term's caret lands one column early.
-- **Connection** *(S)* — `trusted_schema` never reaches the VM;
-  `ALTER TABLE … DROP COLUMN` should drop the loaded `sqlite_stat1` statistics
-  (SQLite resets them); `execute_returning` fails on virtual tables.
-- **FTS** *(S)* — FTS5: a schema change mid-transaction recreates the table
-  object and drops pending terms (FTS3 keeps its state on the pager); FTS3:
-  `SELECT optimize(t) FROM t` fails (the VM runs a SELECT without write access).
-- **Authorizer** *(S)* — callbacks from a virtual-table module's internal SQL
-  (fired when SQLite re-prepares the module's cached statements).
-- **Empty main database** *(S)* — a script that only uses TEMP/attached
-  databases writes one page into the main file where sqlite3 leaves it empty.
-- **Perf** *(M)* — read-only speedtest1 tests are 1.06–1.41× SQLite's time:
-  interpreter dispatch (≈21 instructions/opcode vs ≈6), OP_Column, page loads
-  (a parsed-page cache like SQLite's), per-statement setup and per-row `Value`
-  conversion.
+- **speedtest1** *(M)* — whole run ≈0.9× SQLite's wall time but ≈1.4×
+  its user-mode cycles; read-only tests are 1.07–1.23× SQLite's cycles, test
+  520 (SELECT DISTINCT via an ephemeral index) 1.59×. Open: b-tree
+  insert/balance (≈2× SQLite's work), `LIKE` matching, WAL-mode page lookups
+  (no wal-index hash; WAL reads bypass the page cache) *(in progress)*.
 
 ### 3.2 Storage
 
 - **C9b byte-range locks** — a cross-process writer holds an OS-exclusive lock
   for the whole transaction (blocking readers) instead of SQLite's byte-range
   RESERVED lock; `std` cannot express byte-range locks. Documented limitation
-  unless an FFI path is accepted.
+  unless an FFI path is accepted. Related: `open` waits for another process's
+  writer to finish, where SQLite defers that wait to the first statement.
+- A connection in another process that never opened the `-wal` does not keep
+  the last closer from deleting it (SQLite would keep the log; safe, since that
+  connection re-opens by path).
 
 ### 3.3 Extensions
 
-- **zipfile / sqlar** — the shell's `zipfile` module and `zipfile()`,
-  `zipfile_cds()`, `sqlar_compress()`, `sqlar_uncompress()` need a
-  zlib-identical deflate *(in progress)*.
 - **Collations** — SQLite refuses to replace or remove a collation while
   statements run (`SQLITE_BUSY` "unable to delete/modify collation sequence due
   to active statements"); registering a collation re-enables an index disabled
   for lacking it before the schema reloads; the C API's collation-needed
   callback fires at the first step (prepare is lazy), not at prepare.
+- **Authorizer** — callbacks from a virtual-table module's internal SQL (fired
+  when SQLite re-prepares the module's cached statements).
 - **`unicode` feature** — opt-in full-Unicode `upper()`/`lower()`/`LIKE`
   folding (the default build folds ASCII only, like sqlite3).
 
-### 3.4 CLI
+### 3.4 API
 
-- Rows printed before a run-time error are dropped (the CLI collects every row
-  before printing); some prepare errors are labelled `Error` instead of
-  `Parse error` (e.g. `cannot UPDATE generated column`).
+- `Statement` lacks `sqlite3_stmt_readonly`; a SELECT whose virtual table
+  writes (FTS3 `optimize()`) works through `execute()` but not `query()`;
+  EXPLAIN listings and shared-cache statements run to completion before
+  their rows are handed out.
 
 ### 3.5 Testing
 
 - A coverage-guided fuzzer once a no-dependency path exists (today:
   `tests/fuzz_corruption.rs`, `tests/fuzz_sql.rs`).
-- Run a curated slice of SQLite's own TCL `test/` suite (the SQL-level
-  assertions) as an additional oracle.
+- The grammar sweep on seeds outside CI's seven still finds ≈3 error-order
+  divergences per 3000 statements (literal-operand carets, `OVER "w"` quoted
+  window names, CREATE VIEW deferred errors).
 
 ### 3.6 Open decisions
 
@@ -135,7 +117,3 @@ folding (graphitesql is ASCII-only, like documented SQLite), the read-only
 build's extensions. The `utc`/`localtime` modifiers follow the process time
 zone as glibc's `localtime_r` does (`TZ`, `/etc/localtime`, TZif files and
 POSIX strings) with the `std` feature; without `std` they compute in UTC.
-
-Remaining divergences to close: the CLI does not print the rows a statement
-produced before a run-time error (it needs row-by-row stepping; see the
-ignored tests in `tests/cli_streaming.rs`).
