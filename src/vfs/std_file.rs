@@ -450,6 +450,7 @@ impl Vfs for StdVfs {
             deleted: AtomicBool::new(false),
             dir_sync: AtomicBool::new(false),
             presence: AtomicBool::new(false),
+            ident: Mutex::new(None),
         }))
     }
 
@@ -470,6 +471,7 @@ impl Vfs for StdVfs {
             deleted: AtomicBool::new(true),
             dir_sync: AtomicBool::new(false),
             presence: AtomicBool::new(false),
+            ident: Mutex::new(None),
         }))
     }
 
@@ -514,6 +516,11 @@ pub struct StdFile {
     /// locks are mandatory, and a shared lock would block other handles'
     /// writes.
     presence: AtomicBool,
+    /// The `(device, inode)` of the open file, once [`File::refresh_path`]
+    /// has looked it up: it cannot change while the descriptor is the same,
+    /// so only the path needs a `stat` per transaction. Reset whenever the
+    /// descriptor is replaced.
+    ident: Mutex<Option<(u64, u64)>>,
 }
 
 impl StdFile {
@@ -549,6 +556,9 @@ impl StdFile {
                     .lock()
                     .map_err(|_| Error::Io("poisoned file lock".into()))?;
                 *guard = Some(f);
+                if let Ok(mut id) = self.ident.lock() {
+                    *id = None;
+                }
                 self.deleted.store(false, Ordering::Release);
                 if create {
                     self.dir_sync.store(true, Ordering::Release);
@@ -756,9 +766,31 @@ impl File for StdFile {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let open = self.with(|f| f.metadata())?;
+            // Under the descriptor's lock, so a concurrent `revive` cannot
+            // pair the old identity with the new descriptor.
+            let open = {
+                let guard = self
+                    .inner
+                    .lock()
+                    .map_err(|_| Error::Io("poisoned file lock".into()))?;
+                let mut id = self
+                    .ident
+                    .lock()
+                    .map_err(|_| Error::Io("poisoned file lock".into()))?;
+                match *id {
+                    Some(known) => known,
+                    None => {
+                        let f = guard
+                            .as_ref()
+                            .ok_or_else(|| Error::Io(String::from("file not created yet")))?;
+                        let m = f.metadata().map_err(io_err)?;
+                        *id = Some((m.dev(), m.ino()));
+                        (m.dev(), m.ino())
+                    }
+                }
+            };
             let replaced = match fs::metadata(&self.path) {
-                Ok(m) => m.dev() != open.dev() || m.ino() != open.ino(),
+                Ok(m) => m.dev() != open.0 || m.ino() != open.1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
                 Err(e) => return Err(io_err(e)),
             };

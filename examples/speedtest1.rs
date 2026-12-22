@@ -12,7 +12,7 @@
 //! against the SQLite amalgamation and prints both side by side.
 //!
 //! ```text
-//! cargo run --release --example speedtest1 -- [--size N] [--memdb] [--verify] [--output FILE] [--skip N,..] [--only N,..] [DBFILE]
+//! cargo run --release --example speedtest1 -- [--size N] [--memdb] [--journal M] [--verify] [--output FILE] [--skip N,..] [--only N,..] [DBFILE]
 //! ```
 //!
 //! Like `speedtest1`, each test prepares its statement once
@@ -820,6 +820,7 @@ fn testset_main(s: &mut Speedtest) {
 fn main() {
     let mut size = 100u32;
     let mut memdb = false;
+    let mut journal: Option<String> = None;
     let mut verify = false;
     let mut output: Option<String> = None;
     let mut skip = Vec::new();
@@ -837,6 +838,12 @@ fn main() {
                         .unwrap_or_else(|| fatal("--size needs a positive integer"))
                 }
                 "memdb" => memdb = true,
+                "journal" => {
+                    journal = Some(
+                        args.next()
+                            .unwrap_or_else(|| fatal("--journal needs a mode")),
+                    )
+                }
                 "verify" => verify = true,
                 "output" => {
                     output = Some(
@@ -864,7 +871,7 @@ fn main() {
                 }
                 "help" | "h" => {
                     println!(
-                        "Usage: speedtest1 [--size N] [--memdb] [--verify] [--output FILE] [--skip N,..] [--only N,..] [DBFILE]"
+                        "Usage: speedtest1 [--size N] [--memdb] [--journal M] [--verify] [--output FILE] [--skip N,..] [--only N,..] [DBFILE]"
                     );
                     return;
                 }
@@ -906,6 +913,12 @@ fn main() {
             Ok(f) => g.t.hash.out = Some(std::io::BufWriter::new(f)),
             Err(e) => fatal(&format!("cannot open \"{path}\" for writing: {e}")),
         }
+    }
+    // speedtest1's `--journal M`: `PRAGMA journal_mode=M` before the tests.
+    if let Some(m) = &journal
+        && let Err(e) = g.db.execute(&format!("PRAGMA journal_mode={m}"))
+    {
+        fatal(&format!("SQL error: {e}\nPRAGMA journal_mode={m}"));
     }
     println!("       Begin testset \"main\"");
     testset_main(&mut g);

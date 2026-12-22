@@ -299,6 +299,14 @@ pub struct WritePager {
     /// many frames in the log, a PASSIVE checkpoint runs
     /// (`sqlite3WalDefaultHook`). 0 disables it.
     wal_autockpt: Cell<u32>,
+    // Data-version tracking (field appended at the end):
+    /// How many times this pager opened a WAL — at open on a WAL-mode
+    /// file, on `PRAGMA journal_mode=WAL`, or following another connection's
+    /// switch into WAL mode. SQLite's first read transaction on a freshly
+    /// opened `Wal` always reports the wal-index header as changed (its copy
+    /// starts zeroed), which resets the page cache and so bumps `PRAGMA
+    /// data_version` once per open: see [`PageSource::wal_opens`].
+    wal_opens: Cell<u64>,
 }
 
 /// The type of [`WritePager`]'s virtual-table state store.
@@ -382,6 +390,30 @@ struct WalRuntime {
     /// another connection changed the log, or a rollback discarded a staged
     /// page 1 — and the committed header's counter is current.
     file_vers: Cell<Option<u32>>,
+    /// The wal-index [purge sequence](super::wal::WalIndex) as of
+    /// [`snapshot`](WalRuntime::snapshot): part of what the page cache was
+    /// filled under (see [`cache_view`](WalRuntime::cache_view)).
+    purge: Cell<u64>,
+    /// The `(generation, mx_frame, purge)` view the clean read cache holds
+    /// pages of, `None` before the first read. Pages read from the log or the
+    /// main file at one snapshot stay valid for as long as reads use that
+    /// snapshot; when the snapshot moves on, the read path brings the cache
+    /// up to date before using it (see [`WritePager::sync_wal_cache`]).
+    cache_view: Cell<Option<(u64, u32, u64)>>,
+}
+
+impl WalRuntime {
+    /// Read at the wal-index's newest snapshot from now on (an unpinned
+    /// reader at a statement boundary, or after this connection's own
+    /// commit or checkpoint). Returns that snapshot.
+    fn adopt_latest(&self) -> WalSnapshot {
+        let snap = self.index.with(|ix| {
+            self.purge.set(ix.purge_seq());
+            ix.snapshot()
+        });
+        self.snapshot.set(snap);
+        snap
+    }
 }
 
 /// The `-wal` handle `wal_file`, marked as [holding the log
@@ -478,6 +510,7 @@ impl WritePager {
         // (An error above drops `file`, which releases its lock.)
         let _ = file.unlock(LockLevel::Unlocked);
         let page_count = wal.as_ref().map(|w| w.db_size.get()).unwrap_or(pages);
+        let opened = u64::from(wal.is_some());
         let mode_epoch = file.foreign_epoch();
         let wal = match wal {
             Some(w) => OnceCell::from(w),
@@ -512,6 +545,7 @@ impl WritePager {
             mode_epoch: Cell::new(mode_epoch),
             wal_left: Cell::new(false),
             wal_autockpt: Cell::new(DEFAULT_WAL_AUTOCHECKPOINT),
+            wal_opens: Cell::new(opened),
         })
     }
 
@@ -615,6 +649,7 @@ impl WritePager {
             mode_epoch: Cell::new(None),
             wal_left: Cell::new(false),
             wal_autockpt: Cell::new(DEFAULT_WAL_AUTOCHECKPOINT),
+            wal_opens: Cell::new(0),
         };
         // Page 1: db header (0..100) + an empty table-leaf b-tree at offset 100.
         let mut page1 = vec![0u8; page_size as usize];
@@ -742,6 +777,46 @@ impl WritePager {
         self.epoch.set(self.epoch.get().wrapping_add(1));
     }
 
+    /// Bring the clean read cache in WAL mode up to the view of `snap` (and
+    /// the runtime's purge sequence): what it holds was read at the
+    /// [`cache_view`](WalRuntime::cache_view) snapshot, and only the pages
+    /// of the frames in between can differ. Within one generation those are
+    /// the frames `(old mx, new mx]`; across a restart of a fully backfilled
+    /// log, every frame of the new generation (the pages of the old snapshot
+    /// are all in the main file). Anything else — another restart, a reset,
+    /// a purge, a snapshot behind the index — drops the whole cache, as
+    /// SQLite's `pager_reset` does whenever the wal-index header changed.
+    fn sync_wal_cache(&self, w: &WalRuntime, snap: WalSnapshot) {
+        let view = (snap.generation, snap.mx_frame, w.purge.get());
+        let old = w.cache_view.get();
+        if old == Some(view) {
+            return;
+        }
+        let mut cache = self.read_cache.borrow_mut();
+        let kept = old.is_some_and(|(g, m, p)| {
+            p == view.2
+                && w.index.with(|ix| {
+                    if ix.generation() != view.0 || view.1 > ix.mx_frame() {
+                        return false;
+                    }
+                    let lo = if g == view.0 && m <= view.1 {
+                        m
+                    } else if ix.restarted_from() == Some((g, m)) {
+                        0
+                    } else {
+                        return false;
+                    };
+                    ix.for_each_frame_page(lo, view.1, |pg| cache.invalidate(pg));
+                    true
+                })
+        });
+        if !kept {
+            cache.clear();
+        }
+        drop(cache);
+        w.cache_view.set(Some(view));
+    }
+
     /// [`read_page`](Self::read_page), sharing the buffer when possible.
     fn read_page_rc(&self, number: u32) -> Result<Rc<Vec<u8>>> {
         if let Some(bytes) = self.overlay.get(&number) {
@@ -755,24 +830,43 @@ impl WritePager {
         // ≤ the snapshot db size that is *not* in the WAL comes from the main file
         // (checkpoint guarantees it is there). A sibling connection may have grown
         // or checkpointed the main file since this connection last synced its
-        // `disk_pages`, so bound the read by the snapshot db size and read the
-        // bytes straight from the file (bypassing the possibly-stale `disk_pages`
-        // and the clean read cache, which is not the read authority in WAL mode).
+        // `disk_pages`, so bound the read by the snapshot db size (not the
+        // possibly-stale `disk_pages`).
+        //
+        // Either way the page is the one of this connection's snapshot, so —
+        // like SQLite's page cache in WAL mode, which keeps its pages for as
+        // long as the wal-index header is unchanged — it is cached under that
+        // snapshot (see `sync_wal_cache`). Not once another connection took
+        // the file out of WAL mode: the main file is then written in place.
         if let Some(w) = self.wal.get() {
-            if let Some(bytes) = w
+            let cacheable = !self.wal_left.get();
+            let snap = w.snapshot.get();
+            if cacheable {
+                self.sync_wal_cache(w, snap);
+                if number <= w.db_size.get()
+                    && let Some(bytes) = self.read_cache.borrow_mut().get(number)
+                {
+                    return Ok(bytes);
+                }
+            }
+            let mut data = self.read_cache.borrow_mut().take_buffer(self.page_size);
+            let buf = Rc::get_mut(&mut data).expect("a fresh buffer is unique");
+            if !w
                 .index
-                .with(|ix| ix.find_frame(number, w.snapshot.get().mx_frame))
+                .with(|ix| ix.read_frame_into(number, snap.mx_frame, buf))
             {
-                return Ok(Rc::new(bytes));
+                if number == 0 || number > w.db_size.get() {
+                    return Err(Error::Corrupt(format!("page {number} out of range")));
+                }
+                self.file
+                    .read_exact_at(buf, (number as u64 - 1) * self.page_size as u64)?;
             }
-            let db_size = w.db_size.get();
-            if number == 0 || number > db_size {
-                return Err(Error::Corrupt(format!("page {number} out of range")));
+            if cacheable {
+                self.read_cache
+                    .borrow_mut()
+                    .insert(number, Rc::clone(&data));
             }
-            let mut buf = vec![0u8; self.page_size];
-            self.file
-                .read_exact_at(&mut buf, (number as u64 - 1) * self.page_size as u64)?;
-            return Ok(Rc::new(buf));
+            return Ok(data);
         }
         if number == 0 || number > self.disk_pages.get() {
             return Err(Error::Corrupt(format!("page {number} out of range")));
@@ -842,19 +936,28 @@ impl WritePager {
             if self.held.get() < crate::vfs::LockLevel::Reserved
                 && w.registered_mark.get().is_none()
             {
-                let snap = w.index.with(|ix| ix.snapshot());
+                let before = (w.snapshot.get(), w.purge.get(), w.db_size.get());
+                let (snap, logged) = w.index.with(|ix| {
+                    w.purge.set(ix.purge_seq());
+                    let snap = ix.snapshot();
+                    (snap, ix.snapshot_db_size(snap.mx_frame))
+                });
                 w.snapshot.set(snap);
-                self.epoch.set(self.epoch.get().wrapping_add(1));
                 // The snapshot db size comes from the newest visible WAL commit;
                 // if the WAL was reset (checkpointed) it has none, so fall back to
                 // the *current* main-file page count (a sibling may have grown or
                 // checkpointed it since this connection last synced `disk_pages`).
-                let db = w
-                    .index
-                    .with(|ix| ix.snapshot_db_size(snap.mx_frame))
+                let db = logged
                     .or_else(|| self.main_file_page_count())
                     .unwrap_or(self.disk_pages.get());
                 w.db_size.set(db);
+                // Pages read before are still current unless the view moved.
+                let (b_snap, b_purge, b_db) = before;
+                if (b_snap.generation, b_snap.mx_frame, b_purge, b_db)
+                    != (snap.generation, snap.mx_frame, w.purge.get(), db)
+                {
+                    self.epoch.set(self.epoch.get().wrapping_add(1));
+                }
             }
             return;
         }
@@ -1026,6 +1129,7 @@ impl WritePager {
             let snap = w.index.with(|ix| {
                 let s = ix.snapshot();
                 ix.register_reader(s.mx_frame);
+                w.purge.set(ix.purge_seq());
                 s
             });
             w.snapshot.set(snap);
@@ -1073,9 +1177,12 @@ impl WritePager {
             // A foreign writer may now change the file, so anything cached under
             // the read lock must not be served to a later read. Force the next
             // read-only statement to re-validate the change counter before it
-            // trusts the cache again.
-            self.clear_read_cache();
-            self.read_cache_token.set(None);
+            // trusts the cache again. (In WAL mode the cache follows the read
+            // snapshot instead.)
+            if self.wal.get().is_none() {
+                self.clear_read_cache();
+                self.read_cache_token.set(None);
+            }
         }
     }
 
@@ -1186,6 +1293,12 @@ impl WritePager {
                         ix.reset(salt);
                         ix.note_foreign();
                     }
+                    // No log on disk: another process may have committed
+                    // frames and checkpointed them away (TRUNCATE, or its
+                    // last close), or written in rollback mode, leaving no
+                    // trace but the main file. Pages cached from it may be
+                    // stale (SQLite would see a changed `-shm` header).
+                    ix.purge();
                 }
                 Some(h) => {
                     let cont = ix.writer_state().filter(|&(off, _, salt, p)| {
@@ -1365,9 +1478,12 @@ impl WritePager {
         // the clean read cache could be stale. Drop it; pages are re-read
         // from disk and re-cached fresh under the write lock. Also drop the
         // read-only coherency token so the read-only cache regime does not
-        // shadow the write-lock regime while the lock is held.
-        self.clear_read_cache();
-        self.read_cache_token.set(None);
+        // shadow the write-lock regime while the lock is held. (In WAL mode
+        // the cache follows the read snapshot instead: `sync_wal_cache`.)
+        if self.wal.get().is_none() {
+            self.clear_read_cache();
+            self.read_cache_token.set(None);
+        }
         // …and, like SQLite's `pagerSharedLock` file-version check, the
         // header snapshot (freelist head/count, page count, …) this pager
         // parsed at open may predate that foreign commit. Writing with a
@@ -1459,8 +1575,7 @@ impl WritePager {
             }
             // Adopt the newest committed WAL state, then re-read page 1
             // *through the WAL* so the parsed header matches it.
-            let snap = w.index.with(|ix| ix.snapshot());
-            w.snapshot.set(snap);
+            let snap = w.adopt_latest();
             self.epoch.set(self.epoch.get().wrapping_add(1));
             let db = w
                 .index
@@ -1562,8 +1677,11 @@ impl WritePager {
             // Once unlocked, a foreign writer may change the file, so anything
             // we cached under the lock must not be served to a later read. Force
             // the next read-only statement to re-validate before trusting it.
-            self.clear_read_cache();
-            self.read_cache_token.set(None);
+            // (In WAL mode the cache follows the read snapshot instead.)
+            if self.wal.get().is_none() {
+                self.clear_read_cache();
+                self.read_cache_token.set(None);
+            }
         }
     }
 
@@ -2256,7 +2374,7 @@ impl WritePager {
         }
         if let Some(w) = self.wal.get()
             && w.index
-                .with(|ix| ix.find_frame(n, w.snapshot.get().mx_frame))
+                .with(|ix| ix.find_frame_no(n, w.snapshot.get().mx_frame))
                 .is_some()
         {
             return true;
@@ -2749,6 +2867,7 @@ impl WritePager {
             self.commit()?; // journaled commit of the header change
         }
         let pages = self.page_count.get();
+        self.wal_opens.set(self.wal_opens.get() + 1);
         self.install_wal(WalRuntime {
             index,
             snapshot: Cell::new(snapshot),
@@ -2757,6 +2876,8 @@ impl WritePager {
             salt,
             seen_seq: Cell::new(None),
             file_vers: Cell::new(None),
+            purge: Cell::new(0),
+            cache_view: Cell::new(None),
         });
         self.mode_epoch.set(self.file.foreign_epoch());
         Ok(true)
@@ -3047,15 +3168,25 @@ impl WritePager {
         // Publish the durable frames into the shared wal-index and refresh this
         // connection's snapshot to include its own writes.
         wal.salt = salt;
-        let snapshot = index.with(|ix| {
+        index.with(|ix| {
             for (page_no, db_size, data, next_off, ck) in appended {
                 ix.append(page_no, db_size, salt, data, next_off, ck, page_size as u32);
             }
-            ix.snapshot()
         });
-        wal.snapshot.set(snapshot);
+        let snapshot = wal.adopt_latest();
         self.epoch.set(self.epoch.get().wrapping_add(1));
         wal.db_size.set(new_count);
+        // The committed pages stay in the cache, as SQLite's dirty pages
+        // become clean ones at commit: bring it to the new snapshot (which
+        // drops their old versions), then add them.
+        let wal = self.wal.get().expect("wal mode");
+        self.sync_wal_cache(wal, snapshot);
+        {
+            let mut cache = self.read_cache.borrow_mut();
+            for (page_no, data) in pages {
+                cache.insert(page_no, data);
+            }
+        }
         // The header just became durable in the WAL: it is now the committed
         // state a later ROLLBACK must restore to.
         self.committed_header = self.header.clone();
@@ -3117,7 +3248,7 @@ impl WritePager {
             }
             if let Some(w) = self.wal.get_mut() {
                 w.salt = salt;
-                w.snapshot.set(index.with(|ix| ix.snapshot()));
+                w.adopt_latest();
             }
             self.epoch.set(self.epoch.get().wrapping_add(1));
         }
@@ -3299,8 +3430,10 @@ impl WritePager {
                     self.disk_pages.set(full_db_size);
                 }
                 index.with(|ix| ix.set_n_backfill(mx_safe));
-                // The checkpoint rewrote the main file under the clean read cache.
-                self.clear_read_cache();
+                // The main file now holds, for each page copied, its newest
+                // frame up to a mark no reader is pinned below: the version
+                // every snapshot that can still read it from the main file
+                // sees. The read cache, which follows the snapshot, stays.
             }
         }
 
@@ -3329,7 +3462,7 @@ impl WritePager {
         // transaction, whose snapshot must stay put.
         let wal = self.wal.get().expect("wal mode");
         if wal.registered_mark.get().is_none() {
-            wal.snapshot.set(index.with(|ix| ix.snapshot()));
+            wal.adopt_latest();
             self.epoch.set(self.epoch.get().wrapping_add(1));
             if full_db_size != 0 {
                 wal.db_size.set(full_db_size);
@@ -3389,6 +3522,8 @@ impl WritePager {
                 salt,
                 seen_seq: Cell::new(None),
                 file_vers: Cell::new(None),
+                purge: Cell::new(0),
+                cache_view: Cell::new(None),
             });
         }
         // The rebuilt image is now the committed state a later ROLLBACK restores.
@@ -3557,6 +3692,8 @@ impl WritePager {
             salt,
             seen_seq: Cell::new(None),
             file_vers: Cell::new(None),
+            purge: Cell::new(0),
+            cache_view: Cell::new(None),
         }))
     }
 
@@ -3593,6 +3730,8 @@ impl WritePager {
             salt,
             seen_seq: Cell::new(None),
             file_vers: Cell::new(None),
+            purge: Cell::new(0),
+            cache_view: Cell::new(None),
         })
     }
 
@@ -3623,11 +3762,15 @@ impl WritePager {
         if epoch.is_some() && self.mode_epoch.get() == epoch {
             return Ok(());
         }
-        if self.file.size()? < HEADER_LEN as u64 {
-            return Ok(()); // a database still being created
-        }
         let mut b = [0u8; 2];
-        self.file.read_exact_at(&mut b, 18)?;
+        // (The size is only looked at when the read fails: one call less on
+        // a path every transaction takes.)
+        if let Err(e) = self.file.read_exact_at(&mut b, 18) {
+            if self.file.size()? < HEADER_LEN as u64 {
+                return Ok(()); // a database still being created
+            }
+            return Err(e);
+        }
         let disk_wal = b[1] == 2;
         match self.wal.get() {
             None if disk_wal => {
@@ -3637,6 +3780,7 @@ impl WritePager {
                 self.page_count.set(rt.db_size.get());
                 self.disk_pages.set(pages);
                 let _ = self.wal.set(rt);
+                self.wal_opens.set(self.wal_opens.get() + 1);
                 self.wal_left.set(false);
                 self.clear_read_cache();
                 self.read_cache_token.set(None);
@@ -3648,7 +3792,7 @@ impl WritePager {
                         ix.reset(salt);
                     }
                 });
-                w.snapshot.set(w.index.with(|ix| ix.snapshot()));
+                w.adopt_latest();
                 if let Some(pages) = self.main_file_page_count() {
                     w.db_size.set(pages);
                     self.disk_pages.set(pages);
@@ -3699,6 +3843,8 @@ impl WritePager {
             salt,
             seen_seq: Cell::new(None),
             file_vers: Cell::new(None),
+            purge: Cell::new(0),
+            cache_view: Cell::new(None),
         }))
     }
 
@@ -4053,14 +4199,23 @@ impl PageSource for WritePager {
     }
     fn refresh_commit_view(&self) {
         use crate::vfs::LockLevel;
-        let Some(w) = self.wal.get() else {
+        // In rollback mode the change counter is read afresh anyway; only a
+        // switch into WAL mode (which opens the log) needs following, and
+        // only a pager with a `-wal` can make it.
+        if self.wal.get().is_none() && self.wal_file.is_none() {
             return;
-        };
-        if self.held.get() != LockLevel::Unlocked || w.registered_mark.get().is_some() {
+        }
+        if self.held.get() != LockLevel::Unlocked
+            || self
+                .wal
+                .get()
+                .is_some_and(|w| w.registered_mark.get().is_some())
+        {
             return;
         }
         // Taking SHARED from none follows another process's commits into
-        // the wal-index; the statement-start refresh then adopts them.
+        // the wal-index (and another connection's switch into WAL mode);
+        // the statement-start refresh then adopts them.
         if self.lock_shared_checked().is_ok() {
             self.revalidate_read_cache();
             let _ = self.file.unlock(LockLevel::Unlocked);
@@ -4139,6 +4294,9 @@ impl PageSource for WritePager {
     }
     fn max_page_count(&self, mx_page: u32) -> Option<u32> {
         Some(self.set_max_page_count(mx_page))
+    }
+    fn wal_opens(&self) -> u64 {
+        self.wal_opens.get()
     }
 }
 

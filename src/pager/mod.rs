@@ -133,6 +133,16 @@ pub trait PageSource {
             .into()
     }
 
+    /// How many times this source opened a write-ahead log (at open on a
+    /// WAL-mode database, or entering WAL mode later). SQLite's first read
+    /// transaction after it opens a WAL always finds the wal-index header
+    /// changed and resets the page cache, which counts as a change for
+    /// `PRAGMA data_version`: one per open. 0 (the default) for a source
+    /// that never opens one.
+    fn wal_opens(&self) -> u64 {
+        0
+    }
+
     /// Bring the view [`commit_token`](Self::commit_token) reads up to date
     /// with commits made since — in another process too — when no read
     /// transaction pins it: what `PRAGMA data_version`'s read transaction

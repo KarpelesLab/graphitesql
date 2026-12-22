@@ -64,6 +64,8 @@ fn bumps_on_foreign_commit() {
     b.execute("INSERT INTO t(v) VALUES (3)").unwrap();
     assert_ne!(data_version(&a), v1);
 
-    // B's own data_version never moved for B's own writes.
-    assert_eq!(data_version(&b), 1);
+    // B's own data_version never moved for B's own writes: it is the 2 a
+    // connection opened on a WAL database starts at (SQLite's first read on
+    // the freshly opened log counts as a change).
+    assert_eq!(data_version(&b), 2);
 }

@@ -401,6 +401,193 @@ fn data_version_sees_a_foreign_commit_that_leaves_page_one_alone() {
 }
 
 #[test]
+fn data_version_counts_each_wal_open() {
+    if !sqlite3_available() {
+        return;
+    }
+    // SQLite's first read on a freshly opened WAL always finds the
+    // wal-index header changed (its copy starts zeroed) and resets the page
+    // cache, which `PRAGMA data_version` counts: once at open on a WAL
+    // database, once more each time the connection enters WAL mode.
+    let scripts = [
+        "PRAGMA data_version;\nCREATE TABLE t(x);\nPRAGMA data_version;\n\
+         PRAGMA journal_mode=WAL;\nPRAGMA data_version;\n\
+         INSERT INTO t VALUES(1);\nPRAGMA data_version;\n\
+         PRAGMA wal_checkpoint(TRUNCATE);\nPRAGMA data_version;\n\
+         PRAGMA journal_mode=DELETE;\nPRAGMA data_version;\n\
+         PRAGMA journal_mode=WAL;\nPRAGMA data_version;\n\
+         VACUUM;\nPRAGMA data_version;\n",
+        // A WAL database, from the first statement on (its -wal was deleted
+        // by the last close of the session above).
+        "PRAGMA data_version;\nPRAGMA journal_mode=WAL;\nSELECT count(*) FROM t;\n\
+         PRAGMA data_version;\n",
+        "SELECT count(*) FROM t;\nPRAGMA data_version;\n",
+    ];
+    let (g, s) = (scratch("dv_walopen_g"), scratch("dv_walopen_s"));
+    for script in scripts {
+        assert_eq!(graphite(&g, script), sqlite(&s, script), "{script}");
+    }
+    assert_eq!(sqlite(&s, "PRAGMA data_version;\n"), "2\n");
+    for d in [g, s] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn data_version_follows_another_connection_into_wal() {
+    // The values sqlite3 gives through its C API for the same two
+    // connections: following the other connection's switch counts its
+    // commit (the header rewrite) and the WAL this one then opens.
+    let d = scratch("dv_follow");
+    let db = path(&d, "main.db");
+    let dv = |c: &Connection| ints(c, "PRAGMA data_version")[0];
+    let mut a = Connection::create(&db).unwrap();
+    a.execute("CREATE TABLE t(x)").unwrap();
+    let mut b = Connection::open(&db).unwrap();
+    assert_eq!((dv(&a), dv(&b)), (1, 1));
+    b.execute("PRAGMA journal_mode=wal").unwrap();
+    assert_eq!((dv(&a), dv(&b)), (3, 2));
+    b.execute("INSERT INTO t VALUES(1)").unwrap();
+    assert_eq!((dv(&a), dv(&b)), (4, 2));
+    a.execute("INSERT INTO t VALUES(2)").unwrap();
+    assert_eq!((dv(&a), dv(&b)), (4, 3));
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// `sum(v)` and the row count of table `t`.
+fn sum_count(c: &Connection) -> (i64, i64) {
+    let r = c.query("SELECT sum(v), count(*) FROM t").unwrap();
+    match (&r.rows[0][0], &r.rows[0][1]) {
+        (Value::Integer(s), Value::Integer(n)) => (*s, *n),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn integrity(c: &Connection) -> String {
+    match &c.query("PRAGMA integrity_check").unwrap().rows[0][0] {
+        Value::Text(t) => t.to_string(),
+        v => panic!("{v:?}"),
+    }
+}
+
+#[test]
+fn cached_pages_follow_other_processes_through_checkpoints() {
+    // This connection keeps the pages it read in its cache between
+    // statements while the log is unchanged. Other processes update rows in
+    // place (page 1 untouched), checkpoint the frames into the main file and
+    // truncate or restart the log, or delete it at their last close: every
+    // change must still be seen.
+    let d = scratch("cachefollow");
+    let db = path(&d, "main.db");
+    let mut a = Connection::create(&db).unwrap();
+    a.execute("PRAGMA journal_mode=wal").unwrap();
+    a.execute("CREATE TABLE t(k INTEGER PRIMARY KEY, v)")
+        .unwrap();
+    a.execute(
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<3000) \
+         INSERT INTO t SELECT x, x FROM c",
+    )
+    .unwrap();
+    let mut want = 3000 * 3001 / 2;
+    assert_eq!(sum_count(&a), (want, 3000));
+    // Commit, then a TRUNCATE checkpoint: the log is empty again, and only
+    // the main file shows the change.
+    graphite(
+        &d,
+        "UPDATE t SET v=v+1 WHERE k=1500;\nPRAGMA wal_checkpoint(TRUNCATE);\n",
+    );
+    assert_eq!(size(&d, "main.db-wal"), Some(0));
+    want += 1;
+    assert_eq!(sum_count(&a), (want, 3000));
+    // A RESTART checkpoint, then a commit into the restarted log.
+    graphite(
+        &d,
+        "UPDATE t SET v=v+1 WHERE k=10;\nPRAGMA wal_checkpoint(RESTART);\n\
+         UPDATE t SET v=v+1 WHERE k=2990;\n",
+    );
+    want += 2;
+    assert_eq!(sum_count(&a), (want, 3000));
+    // Frames appended to the log this connection already follows.
+    graphite(&d, "UPDATE t SET v=v+1 WHERE k=2000;\n");
+    want += 1;
+    assert_eq!(sum_count(&a), (want, 3000));
+    if sqlite3_available() {
+        // sqlite3 checkpoints and deletes the log when it closes (this
+        // connection holds no lock between transactions).
+        sqlite(&d, "UPDATE t SET v=v+1 WHERE k=2999;\n");
+        want += 1;
+        assert_eq!(sum_count(&a), (want, 3000));
+        sqlite(
+            &d,
+            "UPDATE t SET v=v+1 WHERE k=7;\nPRAGMA wal_checkpoint(TRUNCATE);\n\
+             UPDATE t SET v=v+1 WHERE k=1;\n",
+        );
+        want += 2;
+        assert_eq!(sum_count(&a), (want, 3000));
+    }
+    // This connection's own writes on top, then a clean database.
+    a.execute("UPDATE t SET v=v+1 WHERE k=3000").unwrap();
+    want += 1;
+    assert_eq!(sum_count(&a), (want, 3000));
+    assert_eq!(integrity(&a), "ok");
+    drop(a);
+    if sqlite3_available() {
+        assert_eq!(
+            sqlite(&d, "SELECT sum(v) FROM t;\nPRAGMA integrity_check;\n"),
+            format!("{want}\nok\n")
+        );
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn cached_pages_follow_log_restarts_in_process() {
+    // A small autocheckpoint makes the writer checkpoint the whole log and
+    // restart it every few commits; a second connection reads in between,
+    // sometimes inside a read transaction that must keep its snapshot.
+    let d = scratch("cacherestart");
+    let db = path(&d, "main.db");
+    let mut a = Connection::create(&db).unwrap();
+    a.execute("PRAGMA journal_mode=wal").unwrap();
+    a.execute("PRAGMA wal_autocheckpoint=3").unwrap();
+    a.execute("CREATE TABLE t(k INTEGER PRIMARY KEY, v)")
+        .unwrap();
+    a.execute(
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<2000) \
+         INSERT INTO t SELECT x, 0 FROM c",
+    )
+    .unwrap();
+    let mut b = Connection::open(&db).unwrap();
+    let mut want = 0i64;
+    for i in 0..60i64 {
+        // Now and then several commits (and so a checkpoint and a restart)
+        // pass before the reader looks again.
+        for j in 0..if i % 5 == 0 { 5 } else { 1 } {
+            let k = (i * 977 + j * 131) % 2000 + 1;
+            a.execute(&format!("UPDATE t SET v=v+1 WHERE k={k}"))
+                .unwrap();
+            want += 1;
+        }
+        assert_eq!(sum_count(&a).0, want, "writer after commit {i}");
+        assert_eq!(sum_count(&b).0, want, "reader after commit {i}");
+        if i % 7 == 0 {
+            b.execute("BEGIN").unwrap();
+            assert_eq!(sum_count(&b).0, want);
+            a.execute("UPDATE t SET v=v+1 WHERE k=1").unwrap();
+            assert_eq!(sum_count(&b).0, want, "pinned snapshot");
+            b.execute("COMMIT").unwrap();
+            want += 1;
+            assert_eq!(sum_count(&b).0, want);
+        }
+    }
+    assert_eq!(integrity(&a), "ok");
+    assert_eq!(integrity(&b), "ok");
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
 fn last_connection_to_close_deletes_the_log() {
     if !sqlite3_available() {
         return;

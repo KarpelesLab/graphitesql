@@ -224,6 +224,79 @@ struct IndexFrame {
     data: Vec<u8>,
 }
 
+/// Frames per hash segment — `HASHTABLE_NPAGE` in `wal.c`.
+const HASHTABLE_NPAGE: usize = 4096;
+/// Slots per hash segment — `HASHTABLE_NSLOT`, twice the frames so a probe
+/// sequence stays short.
+const HASHTABLE_NSLOT: usize = HASHTABLE_NPAGE * 2;
+/// The hash multiplier — `HASHTABLE_HASH_1`.
+const HASHTABLE_HASH_1: u32 = 383;
+
+/// `walHash`: the first slot probed for page `pgno`.
+#[inline]
+fn wal_hash(pgno: u32) -> usize {
+    (pgno.wrapping_mul(HASHTABLE_HASH_1) as usize) & (HASHTABLE_NSLOT - 1)
+}
+
+/// `walNextHash`: the slot probed after `slot` (linear probing).
+#[inline]
+fn wal_next_hash(slot: usize) -> usize {
+    (slot + 1) & (HASHTABLE_NSLOT - 1)
+}
+
+/// One hash segment of the wal-index — the port of a `-shm` hash-table page
+/// (`WalHashLoc`): the page numbers of [`HASHTABLE_NPAGE`] consecutive frames
+/// (`aPgno`) and an open-addressing table over them (`aHash`) whose slots hold
+/// 1-based positions in `pgno` (0 = empty). Frame `seg * HASHTABLE_NPAGE + k`
+/// (`k` 1-based, `iZero + k` in `wal.c`) is slot value `k`.
+///
+/// Frames are only ever appended, so within one probe sequence a later
+/// match is a later frame: the newest frame of a page at or below a
+/// snapshot is the last match whose frame number is in range
+/// (`walFindFrame`).
+struct HashSeg {
+    pgno: Vec<u32>,
+    slots: Vec<u16>,
+}
+
+impl HashSeg {
+    fn new() -> HashSeg {
+        HashSeg {
+            pgno: Vec::with_capacity(HASHTABLE_NPAGE),
+            slots: vec![0; HASHTABLE_NSLOT],
+        }
+    }
+
+    /// `walIndexAppend`'s hash insert: record the segment's next frame as
+    /// page `pgno`.
+    fn push(&mut self, pgno: u32) {
+        self.pgno.push(pgno);
+        let k = self.pgno.len() as u16;
+        let mut slot = wal_hash(pgno);
+        while self.slots[slot] != 0 {
+            slot = wal_next_hash(slot);
+        }
+        self.slots[slot] = k;
+    }
+
+    /// The newest position (1-based) in this segment holding page `pgno` and
+    /// at most `last` (also 1-based), if any.
+    fn find(&self, pgno: u32, last: usize) -> Option<usize> {
+        let mut slot = wal_hash(pgno);
+        let mut found = None;
+        loop {
+            let k = self.slots[slot] as usize;
+            if k == 0 {
+                return found;
+            }
+            if k <= last && self.pgno[k - 1] == pgno {
+                found = Some(k);
+            }
+            slot = wal_next_hash(slot);
+        }
+    }
+}
+
 /// The process-local **wal-index**: a coherent, shared page→latest-frame map for
 /// one WAL-mode database file, mirroring the role of SQLite's `-shm` wal-index
 /// (`wal.c`) but as transient in-process state (no byte-compat with `-shm` is
@@ -302,6 +375,22 @@ pub struct WalIndex {
     /// (`walIndexTryHdr`'s `memcmp`), which is how SQLite notices that the
     /// log changed since a connection last looked.
     change_seq: u64,
+    // Wal-index hash and cache-continuity state (fields appended at the end):
+    /// The hash segments over [`log`](Self::log): segment `i` indexes frames
+    /// `i * HASHTABLE_NPAGE + 1 ..= (i + 1) * HASHTABLE_NPAGE`. Kept in step
+    /// with `log` by every append, seed and reset.
+    hash: Vec<HashSeg>,
+    /// Set by a [`restart_hdr`](Self::restart_hdr) of a fully backfilled log:
+    /// the `(generation, mx_frame)` the restart ended. Every page of that
+    /// snapshot is then in the main file, unchanged, so a page cache filled
+    /// under it is still valid at frame 0 of the current generation.
+    restarted_from: Option<(u64, u32)>,
+    /// Bumped when the main file may have changed in a way the log does not
+    /// show (another process committed and checkpointed the frames away,
+    /// or wrote in rollback mode): pages cached from the main file are then
+    /// stale even though the snapshot looks the same. SQLite's readers see
+    /// the same event as a changed `-shm` header and reset their cache.
+    purge_seq: u64,
 }
 
 impl WalIndex {
@@ -322,7 +411,85 @@ impl WalIndex {
             disk_epoch: None,
             foreign: false,
             change_seq: 0,
+            hash: Vec::new(),
+            restarted_from: None,
+            purge_seq: 0,
         }
+    }
+
+    /// Index frame `log.len()` (just pushed) as page `pgno`.
+    fn hash_push(&mut self, pgno: u32) {
+        let i = self.log.len() - 1;
+        if i / HASHTABLE_NPAGE == self.hash.len() {
+            self.hash.push(HashSeg::new());
+        }
+        self.hash[i / HASHTABLE_NPAGE].push(pgno);
+    }
+
+    /// Empty the log and its hash.
+    fn clear_log(&mut self) {
+        self.log.clear();
+        self.hash.clear();
+    }
+
+    /// `walFindFrame`: the frame number (1-based) of the newest frame of
+    /// `page_no` at or below `snapshot_mx`, if any — the hash segments are
+    /// searched newest first, each probed from the page's hash slot.
+    pub fn find_frame_no(&self, page_no: u32, snapshot_mx: u32) -> Option<u32> {
+        let last = (snapshot_mx as usize).min(self.log.len());
+        if last == 0 {
+            return None;
+        }
+        let top = (last - 1) / HASHTABLE_NPAGE;
+        for seg in (0..=top).rev() {
+            let base = seg * HASHTABLE_NPAGE;
+            let in_seg = (last - base).min(HASHTABLE_NPAGE);
+            if let Some(k) = self.hash[seg].find(page_no, in_seg) {
+                return Some((base + k) as u32);
+            }
+        }
+        None
+    }
+
+    /// Copy the newest committed version of `page_no` visible at
+    /// `snapshot_mx` into `buf` (the page size). `false` when the page is not
+    /// in the log up to that snapshot.
+    pub(crate) fn read_frame_into(&self, page_no: u32, snapshot_mx: u32, buf: &mut [u8]) -> bool {
+        match self.find_frame_no(page_no, snapshot_mx) {
+            Some(f) => {
+                buf.copy_from_slice(&self.log[f as usize - 1].data);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Call `f` with the page number of every frame in `(lo, hi]` (clamped
+    /// to the log).
+    pub(crate) fn for_each_frame_page(&self, lo: u32, hi: u32, mut f: impl FnMut(u32)) {
+        let hi = (hi as usize).min(self.log.len());
+        let lo = (lo as usize).min(hi);
+        for frame in &self.log[lo..hi] {
+            f(frame.page_no);
+        }
+    }
+
+    /// The `(generation, mx_frame)` the last restart of a fully backfilled
+    /// log ended (see the `restarted_from` field), if the current generation
+    /// began with one.
+    pub(crate) fn restarted_from(&self) -> Option<(u64, u32)> {
+        self.restarted_from
+    }
+
+    /// The purge sequence (see the `purge_seq` field).
+    pub(crate) fn purge_seq(&self) -> u64 {
+        self.purge_seq
+    }
+
+    /// Record that the main file may have changed behind the log (see the
+    /// `purge_seq` field).
+    pub(crate) fn purge(&mut self) {
+        self.purge_seq = self.purge_seq.wrapping_add(1);
     }
 
     /// The current high-water mark: the latest committed frame index. A reader
@@ -414,7 +581,10 @@ impl WalIndex {
         s2 ^= s2 << 5;
         s2 = s2.wrapping_add(0x9E37_79B9);
         self.salt[4..8].copy_from_slice(&s2.to_be_bytes());
-        self.log.clear();
+        self.restarted_from = (self.n_backfill == self.mx_frame
+            && self.mx_frame as usize == self.log.len())
+        .then_some((self.generation, self.mx_frame));
+        self.clear_log();
         self.mx_frame = 0;
         self.n_backfill = 0;
         self.next_offset = 0;
@@ -471,13 +641,8 @@ impl WalIndex {
     /// the snapshot; returns the page bytes, or `None` if the page is not in the
     /// WAL up to that snapshot (the reader then falls back to the main file).
     pub fn find_frame(&self, page_no: u32, snapshot_mx: u32) -> Option<Vec<u8>> {
-        let hi = (snapshot_mx as usize).min(self.log.len());
-        for frame in self.log[..hi].iter().rev() {
-            if frame.page_no == page_no {
-                return Some(frame.data.clone());
-            }
-        }
-        None
+        self.find_frame_no(page_no, snapshot_mx)
+            .map(|f| self.log[f as usize - 1].data.clone())
     }
 
     /// The db size in pages of the snapshot at `snapshot_mx`: the `commit_db_size`
@@ -498,7 +663,8 @@ impl WalIndex {
     /// touch pinned reader marks — the caller (`checkpoint`) only resets when it
     /// has confirmed no reader is pinned below the checkpointed mark.
     pub fn reset(&mut self, salt: [u8; 8]) {
-        self.log.clear();
+        self.clear_log();
+        self.restarted_from = None;
         self.mx_frame = 0;
         self.salt = salt;
         self.next_offset = 0;
@@ -653,6 +819,7 @@ impl WalIndex {
             commit_db_size,
             data,
         });
+        self.hash_push(page_no);
         self.mx_frame = self.log.len() as u32;
         self.salt = salt;
         self.next_offset = next_offset;
@@ -687,6 +854,14 @@ impl WalIndex {
                 data,
             })
             .collect();
+        self.hash.clear();
+        for i in 0..self.log.len() {
+            if i % HASHTABLE_NPAGE == 0 {
+                self.hash.push(HashSeg::new());
+            }
+            let pgno = self.log[i].page_no;
+            self.hash[i / HASHTABLE_NPAGE].push(pgno);
+        }
         self.mx_frame = self.log.len() as u32;
         self.salt = salt;
         self.next_offset = next_offset;
@@ -727,3 +902,67 @@ const _: fn() = || {
     fn assert<T: Send + Sync + std::panic::RefUnwindSafe>() {}
     assert::<SharedWalIndex>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The newest frame of `pgno` at or below `mx`, by a linear scan.
+    fn scan(pages: &[u32], pgno: u32, mx: u32) -> Option<u32> {
+        let hi = (mx as usize).min(pages.len());
+        pages[..hi]
+            .iter()
+            .rposition(|&p| p == pgno)
+            .map(|i| i as u32 + 1)
+    }
+
+    #[test]
+    fn hash_lookup_matches_a_scan_across_segments() {
+        let mut ix = WalIndex::new();
+        let mut pages = Vec::new();
+        let mut x = 12345u32;
+        // Three segments and a bit; hot pages repeat, so probe chains collide.
+        for i in 0..(HASHTABLE_NPAGE * 3 + 77) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let pgno = if i % 3 == 0 { 1 + x % 7 } else { 1 + x % 9000 };
+            pages.push(pgno);
+            ix.append(pgno, 1, [0; 8], Vec::new(), 0, (0, 0), 512);
+        }
+        let n = pages.len() as u32;
+        for mx in [0, 1, 2, 4095, 4096, 4097, 8192, 9000, n - 1, n, n + 5] {
+            for pgno in (1..40).chain([8999, 9000, 9001, 4096, 12288]) {
+                assert_eq!(
+                    ix.find_frame_no(pgno, mx),
+                    scan(&pages, pgno, mx),
+                    "page {pgno} at mx {mx}"
+                );
+            }
+        }
+        // A reseeded index answers the same.
+        let mut seeded = WalIndex::new();
+        seeded.seed(
+            pages.iter().map(|&p| (p, 1, Vec::new())).collect(),
+            [0; 8],
+            0,
+            (0, 0),
+            512,
+            0,
+            false,
+        );
+        for mx in [1, 4096, 4097, n] {
+            for pgno in 1..30 {
+                assert_eq!(seeded.find_frame_no(pgno, mx), scan(&pages, pgno, mx));
+            }
+        }
+        // A restart of a fully backfilled log links the generations.
+        ix.set_n_backfill(n);
+        let generation = ix.generation();
+        ix.restart_hdr();
+        assert_eq!(ix.restarted_from(), Some((generation, n)));
+        assert_eq!(ix.find_frame_no(1, n), None);
+        ix.reset([1; 8]);
+        assert_eq!(ix.restarted_from(), None);
+    }
+}

@@ -4632,7 +4632,8 @@ impl Connection {
     /// `SQLITE_FCNTL_DATA_VERSION`: stable for this connection, bumped when
     /// *another* connection commits. It starts at 1 and moves each time the
     /// file change counter differs from the one this connection's own writes
-    /// or last read left behind (`dv_seen_cc`, updated after every `execute`).
+    /// or last read left behind (`dv_seen_cc`, updated after every `execute`),
+    /// plus one for each WAL the pager opened.
     pub(super) fn vm_data_version(&self) -> i64 {
         // The *live* commit token: page 1's change counter, or in WAL mode
         // the wal-index state (a WAL commit need not rewrite page 1), which
@@ -4648,7 +4649,10 @@ impl Connection {
             None => self.dv_seen_cc.set(Some(cc)),
             _ => {}
         }
-        self.dv_counter.get()
+        // SQLite also counts each time the pager opened a WAL (its first
+        // read on the new log resets the page cache): 2 on a WAL database
+        // from the start, one more each time it enters WAL mode.
+        self.dv_counter.get().wrapping_add(src.wal_opens() as i64)
     }
 
     /// The decoded layout of table `name` of the main database.

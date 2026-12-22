@@ -5,8 +5,9 @@
 # (`examples/speedtest1.rs`), then print a side-by-side table of per-test wall
 # times with graphitesql/sqlite ratios (< 1.00 means graphitesql is faster).
 #
-# Usage:  scripts/speedtest-compare.sh [--size N] [--memdb] [--verify] [--skip N,..]
+# Usage:  scripts/speedtest-compare.sh [--size N] [--memdb] [--journal M] [--verify] [--skip N,..]
 #
+# `--journal M` runs both with `PRAGMA journal_mode=M` (e.g. `--journal wal`).
 # `--skip` leaves the listed tests out of the graphitesql run only (shown as
 # `skip`); use it for tests that are still too slow to wait for.
 #
@@ -27,6 +28,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --size) SIZE="$2"; shift 2 ;;
     --memdb|--verify) EXTRA+=("$1"); shift ;;
+    --journal) EXTRA+=(--journal "$2"); shift 2 ;;
     --skip) RSKIP=(--skip "$2"); shift 2 ;;
     -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
