@@ -137,6 +137,52 @@ impl UndoLog {
     }
 }
 
+/// Slots of [`FreeHints`] (a power of two).
+const HINT_SLOTS: usize = 128;
+
+/// One [`FreeHints`] slot.
+#[derive(Clone, Copy, Default)]
+struct HintSlot {
+    /// The [`FreeHints::epoch`] the slot was filled in.
+    epoch: u32,
+    pgno: u32,
+    /// The page's b-tree header (`hdr .. hdr + 8`) when the hint was taken.
+    header: [u8; 8],
+    n_free: i64,
+}
+
+/// The free space (`MemPage.nFree`) of staged b-tree pages as the b-tree
+/// layer last left them, which SQLite keeps cached with each page in its
+/// page cache. A hint is dropped by every change to its page made through
+/// the overlay (and all of them by any wholesale change), so whoever writes
+/// the page next — any cursor, on any b-tree — finds it still valid unless
+/// the page changed since. Direct-mapped by page number.
+#[derive(Clone, Default)]
+struct FreeHints {
+    /// Bumped to forget every slot at once (starts at 1 once allocated).
+    epoch: u32,
+    slots: Vec<HintSlot>,
+}
+
+impl FreeHints {
+    #[inline]
+    fn forget(&mut self, n: u32) {
+        if let Some(s) = self.slots.get_mut(n as usize & (HINT_SLOTS - 1))
+            && s.pgno == n
+        {
+            s.pgno = 0;
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.slots.clear();
+        }
+    }
+}
+
 /// Staged (dirty) pages plus the per-savepoint undo logs.
 #[derive(Clone, Default)]
 pub(crate) struct Overlay {
@@ -145,6 +191,8 @@ pub(crate) struct Overlay {
     undo: Vec<UndoLog>,
     /// Bumped on every change to the staged pages (see [`Overlay::generation`]).
     generation: u64,
+    /// The free space of staged b-tree pages (see [`FreeHints`]).
+    hints: FreeHints,
 }
 
 impl Overlay {
@@ -163,11 +211,48 @@ impl Overlay {
     /// replaced a later one), so a generation is never seen twice.
     pub(crate) fn bump_past(&mut self, generation: u64) {
         self.generation = self.generation.max(generation) + 1;
+        self.hints.clear();
+    }
+
+    /// The free space hint of staged page `n`: its `nFree` as the b-tree
+    /// layer last left it, with the b-tree header bytes it had then (no
+    /// change to the page has gone through this overlay since).
+    #[inline]
+    pub(crate) fn free_hint(&self, n: u32) -> Option<([u8; 8], i64)> {
+        let s = self.hints.slots.get(n as usize & (HINT_SLOTS - 1))?;
+        (s.pgno == n && s.epoch == self.hints.epoch).then_some((s.header, s.n_free))
+    }
+
+    /// Remember `n_free` as the free space of staged page `n`, whose
+    /// b-tree header is `header` (8 bytes), until the page next changes.
+    #[inline]
+    pub(crate) fn set_free_hint(&mut self, n: u32, header: &[u8], n_free: i64) {
+        let h = &mut self.hints;
+        if h.slots.is_empty() {
+            h.slots = alloc::vec![HintSlot::default(); HINT_SLOTS];
+            h.epoch = h.epoch.max(1);
+        }
+        let Ok(header) = <[u8; 8]>::try_from(header) else {
+            return;
+        };
+        let epoch = h.epoch;
+        let s = &mut h.slots[n as usize & (HINT_SLOTS - 1)];
+        s.epoch = epoch;
+        s.pgno = n;
+        s.header = header;
+        s.n_free = n_free;
+    }
+
+    /// Drop the free space hint of page `n`.
+    #[inline]
+    pub(crate) fn forget_free_hint(&mut self, n: u32) {
+        self.hints.forget(n);
     }
 
     #[inline]
     fn record(&mut self, n: u32, old: Option<Rc<Vec<u8>>>) {
         self.generation += 1;
+        self.hints.forget(n);
         if let Some(log) = self.undo.last_mut() {
             log.record(n, || old);
         }
@@ -185,6 +270,7 @@ impl Overlay {
     pub(crate) fn get_mut(&mut self, n: u32) -> Option<&mut Vec<u8>> {
         let cur = self.pages.get_mut(&n)?;
         self.generation += 1;
+        self.hints.forget(n);
         if let Some(log) = self.undo.last_mut() {
             log.record(n, || Some(Rc::clone(cur)));
         }
@@ -201,6 +287,7 @@ impl Overlay {
             return None;
         }
         self.generation += 1;
+        self.hints.forget(n);
         Some(v)
     }
 
@@ -213,6 +300,7 @@ impl Overlay {
 
     /// Drop every staged page (recording pre-images for any open savepoint).
     pub(crate) fn clear(&mut self) {
+        self.hints.clear();
         if self.undo.is_empty() {
             self.generation += 1;
             self.pages.clear();
@@ -226,6 +314,7 @@ impl Overlay {
     /// Drop every staged page and every savepoint log (commit / full rollback).
     pub(crate) fn reset(&mut self) {
         self.generation += 1;
+        self.hints.clear();
         self.pages.clear();
         self.undo.clear();
     }
@@ -294,6 +383,7 @@ impl Overlay {
             return;
         }
         self.generation += 1;
+        self.hints.clear();
         while self.undo.len() > idx {
             let log = self.undo.pop().expect("checked non-empty");
             for (n, old) in log.into_entries() {

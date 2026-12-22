@@ -180,6 +180,12 @@ impl PageCache {
         }
     }
 
+    /// The resident copy of page `number`, without counting a hit or
+    /// touching the recency order.
+    pub fn peek(&self, number: u32) -> Option<&Rc<Vec<u8>>> {
+        self.map.get(number).map(|&i| &self.slots[i].data)
+    }
+
     /// Cumulative `(hits, misses)` since the cache was created. A *hit* is a
     /// [`get`](Self::get) served from a resident page; a *miss* is a `get` that
     /// found nothing (the caller then reads from disk). Observational only —

@@ -182,11 +182,6 @@ impl PageStack {
         &self.anc
     }
 
-    /// Every page, root first.
-    fn iter(&self) -> impl Iterator<Item = &(BtreePage, usize)> {
-        self.anc.iter().chain(self.top.iter())
-    }
-
     /// Make `spare` the stack's pages, root first, leaving the stack empty
     /// (the buffers trade places, so the ancestors are not moved).
     fn move_to_spare(&mut self, spare: &mut Vec<(BtreePage, usize)>) {
@@ -242,8 +237,6 @@ impl BtCursor {
         self.bulk = false;
         self.epoch = None;
         self.pinned = false;
-        // The recycled cursor may write to another pager.
-        self.wbuf.forget_hint();
     }
 
     /// Whether this cursor is on a table (intkey) b-tree.
@@ -288,7 +281,7 @@ impl BtCursor {
     }
 
     #[inline(always)]
-    fn load(&self, pg: &dyn PageSource, pgno: u32) -> Result<BtreePage> {
+    fn load<P: PageSource + ?Sized>(&self, pg: &P, pgno: u32) -> Result<BtreePage> {
         if pgno != 0
             && pgno <= pg.page_count()
             && let Some(bp) = BtreePage::parse_kind(pg.page(pgno)?, self.is_intkey())
@@ -302,7 +295,7 @@ impl BtCursor {
     /// the wrong kind: the error.
     #[cold]
     #[inline(never)]
-    fn load_slow(&self, pg: &dyn PageSource, pgno: u32) -> Result<BtreePage> {
+    fn load_slow<P: PageSource + ?Sized>(&self, pg: &P, pgno: u32) -> Result<BtreePage> {
         if pgno == 0 || pgno > pg.page_count() {
             return Err(corrupt("page number out of range"));
         }
@@ -1141,7 +1134,12 @@ impl BtCursor {
     fn write_path(&mut self, loc: i32) -> crate::btree::engine::Path {
         let mut path = core::mem::take(&mut self.wbuf.path);
         path.clear();
-        path.extend(self.stack.iter().map(|(p, ix)| (p.number(), *ix)));
+        for (p, ix) in self.stack.ancestors() {
+            path.push((p.number(), *ix));
+        }
+        if let Some((p, ix)) = self.stack.last() {
+            path.push((p.number(), *ix));
+        }
         if path.is_empty() {
             path.push((self.root, 0));
         } else if loc < 0
@@ -1198,22 +1196,28 @@ impl BtCursor {
         seek: Option<i32>,
     ) -> Result<()> {
         self.seek_valid = false;
+        let seek_loc = match seek {
+            Some(loc)
+                if loc != 0 && self.e_state == CURSOR_VALID && self.table_slot_holds(key, loc) =>
+            {
+                Some(loc)
+            }
+            _ => None,
+        };
         // `BTCF_ValidNKey && pX->nKey==pCur->info.nKey`: the cursor already
-        // sits on the row being replaced.
-        let on_key = self.e_state == CURSOR_VALID
+        // sits on the row being replaced (only asked when the seek result
+        // does not place the new row next to the cursor's).
+        let on_key = seek_loc.is_none()
+            && self.e_state == CURSOR_VALID
             && self
                 .stack
                 .last()
                 .is_some_and(|(p, ix)| p.page_type() == PageType::LeafTable && *ix < p.num_cells())
             && self.integer_key().ok() == Some(key);
-        let loc = match seek {
-            Some(loc)
-                if loc != 0 && self.e_state == CURSOR_VALID && self.table_slot_holds(key, loc) =>
-            {
-                loc
-            }
-            _ if on_key => 0,
-            _ => self.table_moveto(&*wp, key, false)?,
+        let loc = match seek_loc {
+            Some(loc) => loc,
+            None if on_key => 0,
+            None => self.table_moveto(&*wp, key, false)?,
         };
         let mut path = self.write_path(loc);
         let exists = loc == 0 && self.stack.last().is_some_and(|(p, _)| p.num_cells() > 0);

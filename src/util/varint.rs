@@ -97,6 +97,21 @@ pub fn encode(value: u64, out: &mut [u8]) -> usize {
     n
 }
 
+/// Append the varint encoding of `value` to `out` (byte by byte: the
+/// encodings are short, so this beats a variable-length copy).
+#[inline]
+pub fn push(value: u64, out: &mut alloc::vec::Vec<u8>) {
+    if value < 0x80 {
+        out.push(value as u8);
+        return;
+    }
+    let mut buf = [0u8; MAX_LEN];
+    let n = encode(value, &mut buf);
+    for &b in &buf[..n] {
+        out.push(b);
+    }
+}
+
 /// Encode `value` (signed) into `out`, returning the number of bytes written.
 pub fn encode_i64(value: i64, out: &mut [u8]) -> usize {
     encode(value as u64, out)

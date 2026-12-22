@@ -187,21 +187,22 @@ pub fn make_record(mems: &mut [Mem], file_format: u8, st: &mut Vec<u32>, out: &m
     }
     out.clear();
     out.reserve(n_hdr + n_data as usize);
-    let mut buf = [0u8; 9];
-    let n = varint::encode(n_hdr as u64, &mut buf);
-    out.extend_from_slice(&buf[..n]);
+    // Byte pushes and fixed-size copies rather than variable-length ones:
+    // the pieces are short.
+    varint::push(n_hdr as u64, out);
     for &t in st.iter() {
-        let n = varint::encode(t as u64, &mut buf);
-        out.extend_from_slice(&buf[..n]);
+        varint::push(t as u64, out);
     }
     for (rec, &t) in mems.iter().zip(st.iter()) {
+        let v = rec.i as u64;
         match t {
             0 | 8 | 9 | 10 => {}
-            1..=6 => {
-                let len = SMALL_TYPE_SIZES[t as usize] as usize;
-                let v = (rec.i as u64).to_be_bytes();
-                out.extend_from_slice(&v[8 - len..]);
-            }
+            1 => out.push(v as u8),
+            2 => out.extend_from_slice(&(v as u16).to_be_bytes()),
+            3 => out.extend_from_slice(&(v as u32).to_be_bytes()[1..]),
+            4 => out.extend_from_slice(&(v as u32).to_be_bytes()),
+            5 => out.extend_from_slice(&v.to_be_bytes()[2..]),
+            6 => out.extend_from_slice(&v.to_be_bytes()),
             7 => out.extend_from_slice(&rec.r.to_bits().to_be_bytes()),
             _ => out.extend_from_slice(&rec.z),
         }

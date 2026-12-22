@@ -34,6 +34,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
 
+/// Bytes of journal page records gathered into one write at commit.
+const JOURNAL_BATCH: usize = 1 << 20;
+
 /// The 8-byte magic that opens every SQLite-format rollback journal.
 ///
 /// SQLite writes these exact bytes at offset 0; a journal is only "well-formed"
@@ -765,6 +768,28 @@ impl WritePager {
             .overlay
             .get_mut(number)
             .expect("page staged just above"))
+    }
+
+    /// The free space the b-tree layer last recorded for staged page
+    /// `number` with [`set_free_hint`](Self::set_free_hint), and the page's
+    /// b-tree header bytes then; `None` once the page changed since.
+    #[inline]
+    pub(crate) fn free_hint(&self, number: u32) -> Option<([u8; 8], i64)> {
+        self.overlay.free_hint(number)
+    }
+
+    /// Record `n_free` as the free space of staged page `number`, whose
+    /// b-tree header (8 bytes) is `header`, until the page next changes
+    /// (SQLite's `MemPage.nFree` lives with the page in its cache).
+    #[inline]
+    pub(crate) fn set_free_hint(&mut self, number: u32, header: &[u8], n_free: i64) {
+        self.overlay.set_free_hint(number, header, n_free);
+    }
+
+    /// Drop the free space hint of page `number`.
+    #[inline]
+    pub(crate) fn forget_free_hint(&mut self, number: u32) {
+        self.overlay.forget_free_hint(number);
     }
 
     /// Hand back the bytes of page `number` taken out of a
@@ -4045,7 +4070,6 @@ impl WritePager {
         // truncated tail the same way before shrinking the destination).
         let disk = self.disk_pages.get();
         let keep = self.page_count.get();
-        let mut originals: Vec<(u32, Vec<u8>)> = Vec::new();
         let tail = (keep.saturating_add(1)..=disk).filter(|n| !self.overlay.contains_key(n));
         let mut pages: Vec<u32> = self
             .overlay
@@ -4055,11 +4079,22 @@ impl WritePager {
             .chain(tail)
             .collect();
         pages.sort_unstable();
+        // The originals, read where they still are in the clean read cache
+        // (which, under the write lock, holds exactly the bytes on disk; it
+        // is dropped after the commit anyway) and from the file otherwise.
+        let mut originals: Vec<(u32, Rc<Vec<u8>>)> = Vec::with_capacity(pages.len());
         for n in pages {
-            let mut buf = vec![0u8; self.page_size];
-            self.file
-                .read_exact_at(&mut buf, (n as u64 - 1) * self.page_size as u64)?;
-            originals.push((n, buf));
+            let cached = self.read_cache.borrow().peek(n).cloned();
+            let bytes = match cached {
+                Some(b) if b.len() == self.page_size => b,
+                _ => {
+                    let mut buf = vec![0u8; self.page_size];
+                    self.file
+                        .read_exact_at(&mut buf, (n as u64 - 1) * self.page_size as u64)?;
+                    Rc::new(buf)
+                }
+            };
+            originals.push((n, bytes));
         }
         // A per-transaction nonce: deterministic (no RNG dependency) but varying
         // commit-to-commit via the change counter, so a stale page left over from
@@ -4084,16 +4119,23 @@ impl WritePager {
         debug_assert_eq!(JOURNAL_HDR_FIELDS, 28);
         j.write_all_at(&hdr, 0)?;
 
-        // Page records begin on the sector boundary.
+        // Page records begin on the sector boundary. They are written in
+        // batches of whole records rather than three writes per page (the
+        // bytes are the same).
         let mut off = JOURNAL_SECTOR;
-        for (n, bytes) in &originals {
-            j.write_all_at(&n.to_be_bytes(), off)?;
-            off += 4;
-            j.write_all_at(bytes, off)?;
-            off += page_size;
-            let cksum = journal_page_checksum(nonce, bytes);
-            j.write_all_at(&cksum.to_be_bytes(), off)?;
-            off += 4;
+        let rec_len = page_size as usize + 8;
+        let per_batch = (JOURNAL_BATCH / rec_len).max(1);
+        let mut batch: Vec<u8> = Vec::with_capacity(rec_len * per_batch.min(originals.len()));
+        for chunk in originals.chunks(per_batch) {
+            batch.clear();
+            for (n, bytes) in chunk {
+                batch.extend_from_slice(&n.to_be_bytes());
+                batch.extend_from_slice(bytes);
+                let cksum = journal_page_checksum(nonce, bytes);
+                batch.extend_from_slice(&cksum.to_be_bytes());
+            }
+            j.write_all_at(&batch, off)?;
+            off += batch.len() as u64;
         }
         // `syncJournal`: if a stale segment header (a PERSIST-mode leftover)
         // follows the records, zero its first byte so recovery stops there.

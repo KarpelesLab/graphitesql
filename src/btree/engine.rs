@@ -94,6 +94,17 @@ fn varint_len(d: &[u8]) -> Result<usize> {
     Ok(9)
 }
 
+/// [`varint_len`], `None` for a truncated varint.
+#[inline(always)]
+fn varint_len_opt(d: &[u8]) -> Option<usize> {
+    for i in 0..9 {
+        if *d.get(i)? < 0x80 {
+            return Some(i + 1);
+        }
+    }
+    Some(9)
+}
+
 /// What `xParseCell` reports about a cell (`CellInfo`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CellInfo {
@@ -161,7 +172,7 @@ struct SizeRef {
 
 impl SizeRef {
     /// `xCellSize` of the cell at the start of `c`.
-    #[inline]
+    #[inline(always)]
     fn cell_size(&self, c: &[u8]) -> Result<usize> {
         // The common case: a one-byte payload size (and rowid), all of the
         // payload on the page.
@@ -175,16 +186,44 @@ impl SizeRef {
                     return Ok((n + lead + 1).max(4));
                 }
             } else if self.leaf {
-                if let Some(&b1) = c.get(1)
-                    && b1 < 0x80
-                    && n <= self.max_local
+                if n <= self.max_local
+                    && let Some(nr) = c.get(1..).and_then(varint_len_opt)
                 {
-                    return Ok((n + 2).max(4));
+                    return Ok((n + 1 + nr).max(4));
                 }
             } else {
                 return Ok(5);
             }
         }
+        self.cell_size_slow(c)
+    }
+
+    /// The common case of [`cell_size`](Self::cell_size): a one-byte
+    /// payload size, all of the payload on the page (so no overflow page);
+    /// `None` otherwise.
+    #[inline(always)]
+    fn fast_size(&self, c: &[u8]) -> Option<usize> {
+        let lead = self.child_ptr_size;
+        let n = *c.get(lead)? as usize;
+        if n >= 0x80 {
+            return None;
+        }
+        if !self.int_key {
+            (n <= self.max_local).then(|| (n + lead + 1).max(4))
+        } else if self.leaf {
+            if n > self.max_local {
+                return None;
+            }
+            let nr = c.get(1..).and_then(varint_len_opt)?;
+            Some((n + 1 + nr).max(4))
+        } else {
+            Some(5)
+        }
+    }
+
+    /// [`cell_size`](Self::cell_size) past its common case.
+    #[inline(never)]
+    fn cell_size_slow(&self, c: &[u8]) -> Result<usize> {
         if !self.leaf && self.int_key {
             // cellSizePtrNoPayload
             return Ok(4 + varint_len(c.get(4..).ok_or_else(|| corrupt("short cell"))?)?);
@@ -822,9 +861,6 @@ pub(crate) struct Store {
     secure: bool,
     /// Page-sized buffers for the sibling snapshots of a balance, reused.
     bufs: Vec<Vec<u8>>,
-    /// The free space of the pages earlier writes of the same cursor left
-    /// behind ([`FreeCache`]); `None` when something else wrote since.
-    free: Option<FreeCache>,
     /// The arrays of a balance's [`CellArray`], reused.
     cell_bufs: CellBufs,
 }
@@ -839,86 +875,24 @@ pub(crate) struct CellBufs {
     sz: Vec<core::cell::Cell<u32>>,
 }
 
-/// The free space of one page as a cursor's write left it.
-#[derive(Clone, Copy, Default)]
-struct FreeSlot {
-    /// The [`FreeCache::epoch`] the slot was filled in.
-    epoch: u64,
-    pgno: u32,
-    /// The page's b-tree header (`hdr .. hdr + 8`).
-    header: [u8; 8],
-    n_free: i64,
+/// The free space `hint` of a page (see [`WritePager::free_hint`]) if it
+/// still describes `p`: its b-tree header is the one the hint was taken
+/// with.
+#[inline]
+fn hint_for(hint: Option<([u8; 8], i64)>, p: &MemPage) -> Option<i64> {
+    let (h, n_free) = hint?;
+    (p.data.get(p.hdr..p.hdr + 8) == Some(&h[..])).then_some(n_free)
 }
 
-/// Slots of a [`FreeCache`] (a power of two).
-const FREE_SLOTS: usize = 128;
-
-/// What a cursor remembers of the pages its b-tree writes modified (SQLite
-/// keeps `MemPage.nFree` cached with each page): the free space of a page
-/// need not be recomputed by walking its freeblock list when the next write
-/// lands on it and the pager reports no write by anyone else in between
-/// (the same write generation as when the cursor's last write ended) — and
-/// its header bytes are unchanged. Direct-mapped by page number.
-#[derive(Clone)]
-pub(crate) struct FreeCache {
-    /// The pager's write generation right after the cursor's last write.
-    generation: u64,
-    /// Bumped to forget every slot at once.
-    epoch: u64,
-    slots: Vec<FreeSlot>,
-}
-
-impl FreeCache {
-    fn new() -> FreeCache {
-        FreeCache {
-            generation: 0,
-            epoch: 1,
-            slots: vec![FreeSlot::default(); FREE_SLOTS],
-        }
+/// The free space hint to record for `p` once it is back in the pager:
+/// its header and `nFree`, when the latter is settled.
+#[inline]
+fn hint_of(p: &MemPage) -> Option<(u32, [u8; 8], i64)> {
+    if !p.ovfl.is_empty() || p.n_free < 0 {
+        return None;
     }
-
-    /// The remembered free space of `pgno`, if its header is still `header`.
-    #[inline]
-    fn lookup(&self, pgno: u32, header: Option<&[u8]>) -> Option<i64> {
-        let s = &self.slots[pgno as usize & (FREE_SLOTS - 1)];
-        (s.epoch == self.epoch && s.pgno == pgno && header == Some(&s.header[..]))
-            .then_some(s.n_free)
-    }
-
-    /// Remember the free space of page `p` (or forget the page when its
-    /// free space is not settled).
-    #[inline]
-    fn record(&mut self, p: &MemPage) {
-        let epoch = self.epoch;
-        let s = &mut self.slots[p.pgno as usize & (FREE_SLOTS - 1)];
-        match p.data.get(p.hdr..p.hdr + 8) {
-            Some(h) if p.ovfl.is_empty() && p.n_free >= 0 => {
-                s.epoch = epoch;
-                s.pgno = p.pgno;
-                s.header.copy_from_slice(h);
-                s.n_free = p.n_free;
-            }
-            _ => {
-                if s.pgno == p.pgno {
-                    s.pgno = 0;
-                }
-            }
-        }
-    }
-
-    /// Forget page `pgno` (freed).
-    #[inline]
-    fn forget(&mut self, pgno: u32) {
-        let s = &mut self.slots[pgno as usize & (FREE_SLOTS - 1)];
-        if s.pgno == pgno {
-            s.pgno = 0;
-        }
-    }
-
-    /// Forget every page.
-    fn clear(&mut self) {
-        self.epoch += 1;
-    }
+    let h: [u8; 8] = p.data.get(p.hdr..p.hdr + 8)?.try_into().ok()?;
+    Some((p.pgno, h, p.n_free))
 }
 
 /// Allocations of a b-tree write kept between calls by a cursor (the
@@ -930,34 +904,11 @@ pub(crate) struct WriteScratch {
     cell: Vec<u8>,
     /// [`Store::bufs`].
     bufs: Vec<Vec<u8>>,
-    /// [`Store::free`], kept even while stale (to reuse the allocation).
-    free: Option<FreeCache>,
     /// [`Store::cell_bufs`].
     cell_bufs: CellBufs,
     /// The cursor's write path (`apPage[]` / `aiIdx[]`), filled by the
     /// cursor before each write.
     pub(crate) path: Path,
-}
-
-impl WriteScratch {
-    /// Drop the [`FreeCache`] (before the scratch serves another b-tree or
-    /// pager).
-    pub(crate) fn forget_hint(&mut self) {
-        if let Some(c) = &mut self.free {
-            c.generation = u64::MAX;
-            c.clear();
-        }
-    }
-
-    /// The [`FreeCache`] if it still describes the pager (`None` after a
-    /// write by anyone else: it is then emptied, keeping its allocation).
-    fn take_free(&mut self, wp: &WritePager) -> Option<FreeCache> {
-        let mut c = self.free.take().unwrap_or_else(FreeCache::new);
-        if c.generation != wp.write_generation() {
-            c.clear();
-        }
-        Some(c)
-    }
 }
 
 impl Store {
@@ -969,7 +920,6 @@ impl Store {
             usable: wp.usable_size(),
             secure: wp.secure_delete(),
             bufs: Vec::new(),
-            free: None,
             cell_bufs: CellBufs::default(),
         }
     }
@@ -979,7 +929,6 @@ impl Store {
         let mut st = Store::with_pages(wp, core::mem::take(&mut scratch.pages));
         st.bufs = core::mem::take(&mut scratch.bufs);
         st.cell_bufs = core::mem::take(&mut scratch.cell_bufs);
-        st.free = scratch.take_free(wp);
         st
     }
 
@@ -987,25 +936,22 @@ impl Store {
     /// says whether the write succeeded (only then is the free space of
     /// its pages remembered).
     fn finish(mut self, wp: &mut WritePager, scratch: &mut WriteScratch, ok: bool) -> Result<()> {
-        let mut free = self.free.take();
-        if let Some(c) = &mut free {
-            if ok {
-                for p in &self.pages {
-                    c.record(p);
-                }
-            } else {
-                c.clear();
+        // The free space of the pages written, recorded once they are back.
+        let mut hints = [None; 8];
+        if ok {
+            for (h, p) in hints
+                .iter_mut()
+                .zip(self.pages.iter().filter(|p| !p.read_only))
+            {
+                *h = hint_of(p);
             }
         }
         let f = self.flush(wp);
-        if let Some(c) = &mut free {
-            c.generation = if f.is_ok() && ok {
-                wp.write_generation()
-            } else {
-                u64::MAX
-            };
+        if f.is_ok() {
+            for (pgno, h, n_free) in hints.into_iter().flatten() {
+                wp.set_free_hint(pgno, &h, n_free);
+            }
         }
-        scratch.free = free;
         scratch.pages = self.pages;
         scratch.bufs = self.bufs;
         scratch.bufs.truncate(NB + 1);
@@ -1025,13 +971,10 @@ impl Store {
         if pgno < 1 || pgno > wp.page_count() {
             return Err(corrupt("page number out of range"));
         }
+        let hint = wp.free_hint(pgno);
         let data = core::mem::take(wp.page_mut(pgno)?);
         let mut p = MemPage::new_raw(pgno, data, self.usable);
-        let known = self
-            .free
-            .as_ref()
-            .and_then(|c| c.lookup(pgno, p.data.get(p.hdr..p.hdr + 8)));
-        let r = match known {
+        let r = match hint_for(hint, &p) {
             Some(n_free) => p.init_known_free(n_free),
             None => p.init(),
         };
@@ -1056,11 +999,7 @@ impl Store {
         data.clear();
         wp.with_page(pgno, |d| data.extend_from_slice(d))?;
         let mut p = MemPage::new_raw(pgno, data, self.usable);
-        let known = self
-            .free
-            .as_ref()
-            .and_then(|c| c.lookup(pgno, p.data.get(p.hdr..p.hdr + 8)));
-        let r = match known {
+        let r = match hint_for(wp.free_hint(pgno), &p) {
             Some(n_free) => p.init_known_free(n_free),
             None => p.init(),
         };
@@ -1093,9 +1032,7 @@ impl Store {
 
     /// `freePage`: hand page `pgno` back to the pager and onto the freelist.
     fn free(&mut self, wp: &mut WritePager, pgno: u32) -> Result<()> {
-        if let Some(c) = &mut self.free {
-            c.forget(pgno);
-        }
+        wp.forget_free_hint(pgno);
         if let Some(i) = self.find(pgno) {
             let p = self.pages.swap_remove(i);
             if p.read_only {
@@ -1749,13 +1686,21 @@ fn balance_nonroot(
     b.sz.reserve(total);
     let mut bufs = core::mem::take(&mut st.bufs);
     for (i, &ix) in ap_old.iter().enumerate() {
-        let p = &st.pages[ix];
-        if p.data[0] != page_flags {
+        if st.pages[ix].data[0] != page_flags {
             return Err(corrupt("sibling page type"));
         }
-        let mut snap = bufs.pop().unwrap_or_default();
-        snap.clear();
-        snap.extend_from_slice(&p.data);
+        // A read-only sibling's buffer is already a private copy of the
+        // page: it becomes the snapshot (the page is taken from the pager
+        // again if it is kept), else the page is copied.
+        let snap = if st.pages[ix].read_only {
+            core::mem::take(&mut st.pages[ix].data)
+        } else {
+            let mut snap = bufs.pop().unwrap_or_default();
+            snap.clear();
+            snap.extend_from_slice(&st.pages[ix].data);
+            snap
+        };
+        let p = &st.pages[ix];
         // Cells `range` of the page, sizes measured when first needed
         // (`cachedCellSize`).
         let push_page_cells = |b: &mut CellArray, range: core::ops::Range<usize>| -> Result<()> {
@@ -1767,15 +1712,16 @@ fn balance_nonroot(
             // `co <= pc <= usable - 4`, as one unsigned comparison.
             let (lo, span) = (co, usable - 4 - co);
             let mut bad = false;
-            let start = b.cells.len();
             let src = i as u8;
-            b.cells
-                .resize(start + ptrs.len() / 2, CellRef { src, off: 0 });
-            for (dst, w) in b.cells[start..].iter_mut().zip(ptrs.as_chunks::<2>().0) {
+            // One pass over the pointers, appending as it goes.
+            b.cells.extend(ptrs.as_chunks::<2>().0.iter().map(|w| {
                 let pc = u16::from_be_bytes(*w) as usize & mask;
                 bad |= pc.wrapping_sub(lo) > span;
-                dst.off = pc as u32;
-            }
+                CellRef {
+                    src,
+                    off: pc as u32,
+                }
+            }));
             if bad {
                 return Err(corrupt("cell offset out of range"));
             }
@@ -1935,7 +1881,12 @@ fn balance_nonroot(
         if i < n_old {
             ap_new[i] = ap_old[i];
             // sqlite3PagerWrite(pNew)
-            st.pages[ap_old[i]].read_only = false;
+            let p = &mut st.pages[ap_old[i]];
+            if p.read_only {
+                // Its copy became the snapshot: edit the pager's page.
+                p.data = core::mem::take(wp.page_mut(p.pgno)?);
+                p.read_only = false;
+            }
         } else {
             let nearby = if bulk { 1 } else { pgno };
             pgno = wp.allocate_page_near(nearby)?;
@@ -2220,22 +2171,12 @@ fn fill_in_cell_local(
         return false;
     }
     out.clear();
-    out.resize(fmt.child_ptr_size, 0);
-    let mut vb = [0u8; varint::MAX_LEN];
-    if n_payload < 0x80 {
-        out.push(n_payload as u8);
-    } else {
-        let n = varint::encode(n_payload as u64, &mut vb);
-        out.extend_from_slice(&vb[..n]);
+    if fmt.child_ptr_size != 0 {
+        out.extend_from_slice(&[0u8; 4]);
     }
+    varint::push(n_payload as u64, out);
     if fmt.int_key {
-        match rowid.unwrap_or(0) {
-            k @ 0..0x80 => out.push(k as u8),
-            k => {
-                let n = varint::encode_i64(k, &mut vb);
-                out.extend_from_slice(&vb[..n]);
-            }
-        }
+        varint::push(rowid.unwrap_or(0) as u64, out);
     }
     out.extend_from_slice(payload);
     if out.len() < 4 {
@@ -2268,17 +2209,15 @@ fn insert_fast(
     let usable = wp.usable_size();
     let secure = wp.secure_delete();
     let auto_vacuum = wp.auto_vacuum() != crate::pager::AutoVacuum::None;
-    let mut free = scratch.take_free(wp);
     let mut cell = core::mem::take(&mut scratch.cell);
+    let hint = wp.free_hint(pgno);
     let slot = wp.page_mut(pgno)?;
     let mut p = MemPage::new_raw(pgno, core::mem::take(slot), usable);
-    let known = free
-        .as_ref()
-        .and_then(|c| c.lookup(pgno, p.data.get(p.hdr..p.hdr + 8)));
-    let r = match known {
+    let r = match hint_for(hint, &p) {
         Some(n_free) => p.init_known_free(n_free),
         None => p.init(),
     };
+    let init_ok = r.is_ok();
     let done = match r {
         Ok(()) => insert_fast_on(
             &mut p,
@@ -2293,20 +2232,17 @@ fn insert_fast(
         ),
         Err(_) => Ok(false),
     };
-    // The page is unchanged unless the edit was done; either way the cache
-    // stays good past this `page_mut`.
-    if let Some(c) = &mut free {
-        match done {
-            Ok(true) => c.record(&p),
-            Ok(false) => {}
-            Err(_) => c.forget(pgno),
-        }
-    }
+    // The page is unchanged unless the edit was done; either way its free
+    // space is known.
+    let hint = if init_ok && done.is_ok() {
+        hint_of(&p)
+    } else {
+        None
+    };
     *slot = p.data;
-    if let Some(c) = &mut free {
-        c.generation = wp.write_generation();
+    if let Some((pgno, h, n_free)) = hint {
+        wp.set_free_hint(pgno, &h, n_free);
     }
-    scratch.free = free;
     scratch.cell = cell;
     done
 }
@@ -2523,7 +2459,7 @@ pub(crate) fn delete_with(
     path: &mut Path,
     scratch: &mut WriteScratch,
 ) -> Result<bool> {
-    if delete_fast(wp, path, scratch)? {
+    if delete_fast(wp, path)? {
         return Ok(true);
     }
     let mut st = Store::from_scratch(wp, scratch);
@@ -2538,7 +2474,7 @@ pub(crate) fn delete_with(
 /// the page without a [`Store`]: the entry is on a leaf, has no overflow
 /// pages, and the leaf needs no rebalancing afterwards. Returns `false`,
 /// with nothing modified, when the general path is needed.
-fn delete_fast(wp: &mut WritePager, path: &Path, scratch: &mut WriteScratch) -> Result<bool> {
+fn delete_fast(wp: &mut WritePager, path: &Path) -> Result<bool> {
     let Some(&(pgno, idx)) = path.last() else {
         return Ok(false);
     };
@@ -2547,48 +2483,52 @@ fn delete_fast(wp: &mut WritePager, path: &Path, scratch: &mut WriteScratch) -> 
     }
     let usable = wp.usable_size();
     let secure = wp.secure_delete();
-    let mut free = scratch.take_free(wp);
+    let hint = wp.free_hint(pgno);
     let slot = wp.page_mut(pgno)?;
     let mut p = MemPage::new_raw(pgno, core::mem::take(slot), usable);
-    let known = free
-        .as_ref()
-        .and_then(|c| c.lookup(pgno, p.data.get(p.hdr..p.hdr + 8)));
-    let r = match known {
+    let r = match hint_for(hint, &p) {
         Some(n_free) => p.init_known_free(n_free),
         None => p.init(),
     };
+    let init_ok = r.is_ok();
     let done = match r {
         Ok(()) => (|| -> Result<bool> {
             if !p.leaf || idx >= p.n_cell {
                 return Ok(false);
             }
             let pc = p.find_cell(idx)?;
-            let info = p.parse_cell(&p.data[pc..usable])?;
-            if info.n_local != info.n_payload || pc + info.n_size > usable || p.n_cell == 1 {
+            let n_size = match p.size_ref().fast_size(&p.data[pc..usable]) {
+                Some(sz) => sz,
+                None => {
+                    let info = p.parse_cell(&p.data[pc..usable])?;
+                    if info.n_local != info.n_payload {
+                        return Ok(false);
+                    }
+                    info.n_size
+                }
+            };
+            if pc + n_size > usable || p.n_cell == 1 {
                 return Ok(false);
             }
             // `balance()` would run if the leaf ended up more than two
             // thirds empty.
-            if (p.n_free + info.n_size as i64 + 2) * 3 > usable as i64 * 2 {
+            if (p.n_free + n_size as i64 + 2) * 3 > usable as i64 * 2 {
                 return Ok(false);
             }
-            p.drop_cell(idx, info.n_size, secure)?;
+            p.drop_cell(idx, n_size, secure)?;
             Ok(true)
         })(),
         Err(_) => Ok(false),
     };
-    if let Some(c) = &mut free {
-        match done {
-            Ok(true) => c.record(&p),
-            Ok(false) => {}
-            Err(_) => c.forget(pgno),
-        }
-    }
+    let hint = if init_ok && done.is_ok() {
+        hint_of(&p)
+    } else {
+        None
+    };
     *slot = p.data;
-    if let Some(c) = &mut free {
-        c.generation = wp.write_generation();
+    if let Some((pgno, h, n_free)) = hint {
+        wp.set_free_hint(pgno, &h, n_free);
     }
-    scratch.free = free;
     done
 }
 
