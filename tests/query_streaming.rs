@@ -226,3 +226,31 @@ fn interleaved_statements() {
     // A query run while another is open.
     assert_eq!(db.query("SELECT count(*) FROM t").unwrap().rows.len(), 1);
 }
+
+/// A `PRAGMA` is stepped row by row too.
+#[test]
+fn pragmas_stream() {
+    let db = db();
+    let mut stmt = db.prepare("PRAGMA table_info(t)").unwrap();
+    for _ in 0..2 {
+        let mut rows = stmt.query().unwrap();
+        assert_eq!(rows.columns()[1], "name");
+        let first = rows.next().unwrap().unwrap();
+        assert_eq!(first.get_by_name("name"), Some(Value::Text("a".into())));
+        // Dropped midway: the next run starts over.
+    }
+    let mut rows = stmt.query().unwrap();
+    let mut names = Vec::new();
+    while let Some(r) = rows.next().unwrap() {
+        names.push(r.get(1).unwrap());
+    }
+    assert_eq!(names.len(), 3);
+    drop(rows);
+    let mut ic = db.prepare("PRAGMA integrity_check").unwrap();
+    let mut rows = ic.query().unwrap();
+    assert_eq!(
+        rows.next().unwrap().unwrap().get_ref(0),
+        Some(ValueRef::Text("ok"))
+    );
+    assert!(rows.next().unwrap().is_none());
+}

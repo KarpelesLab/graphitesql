@@ -332,7 +332,9 @@ int main(void) {
   sqlite3_prepare_v2(db, "SELECT :who, ?2, @n", -1, &np, NULL);
   CHECK("param count 3", sqlite3_bind_parameter_count(np) == 3);
   CHECK("param 1 name :who", strcmp(sqlite3_bind_parameter_name(np, 1), ":who") == 0);
-  CHECK("param 2 anonymous", sqlite3_bind_parameter_name(np, 2) == NULL);
+  /* A numbered parameter is named after its token, as in SQLite. */
+  CHECK("param 2 name ?2", strcmp(sqlite3_bind_parameter_name(np, 2), "?2") == 0);
+  CHECK("index of ?2 is 2", sqlite3_bind_parameter_index(np, "?2") == 2);
   CHECK("param 3 name @n", strcmp(sqlite3_bind_parameter_name(np, 3), "@n") == 0);
   CHECK("index of :who is 1", sqlite3_bind_parameter_index(np, ":who") == 1);
   CHECK("index of @n is 3", sqlite3_bind_parameter_index(np, "@n") == 3);
@@ -346,6 +348,22 @@ int main(void) {
   CHECK("named ?2=77", sqlite3_column_int64(np, 1) == 77);
   CHECK("named @n=88", sqlite3_column_int64(np, 2) == 88);
   CHECK("out-of-range bind -> RANGE", sqlite3_bind_int64(np, 4, 0) == SQLITE_RANGE);
+  sqlite3_finalize(np);
+
+  /* An anonymous `?` has no name; `?NNN` sets the count. */
+  sqlite3_prepare_v2(db, "SELECT ?, ?3, :x, ?", -1, &np, NULL);
+  CHECK("param count 5", sqlite3_bind_parameter_count(np) == 5);
+  CHECK("param 1 anonymous", sqlite3_bind_parameter_name(np, 1) == NULL);
+  CHECK("param 2 unused", sqlite3_bind_parameter_name(np, 2) == NULL);
+  CHECK("param 3 name ?3", strcmp(sqlite3_bind_parameter_name(np, 3), "?3") == 0);
+  CHECK("index of :x is 4", sqlite3_bind_parameter_index(np, ":x") == 4);
+  sqlite3_bind_int64(np, 1, 1);
+  sqlite3_bind_int64(np, 3, 3);
+  sqlite3_bind_int64(np, 4, 4);
+  sqlite3_bind_int64(np, 5, 5);
+  CHECK("numbered step -> ROW", sqlite3_step(np) == SQLITE_ROW);
+  CHECK("numbered values", sqlite3_column_int64(np, 0) == 1 && sqlite3_column_int64(np, 1) == 3
+                               && sqlite3_column_int64(np, 2) == 4 && sqlite3_column_int64(np, 3) == 5);
   sqlite3_finalize(np);
 
   /* User-defined scalar functions callable from SQL. */

@@ -360,86 +360,20 @@ fn has_returning(sql: &str) -> bool {
     }
 }
 
-/// Scan a statement for bind parameters, assigning SQLite's numbering, and return
-/// the slot table (index 0 = parameter 1): `Some(":name")` for a named parameter,
-/// `None` for an anonymous `?` or a numbered `?N`. The length is the parameter
-/// count (the highest number reached). Quoting and comments are skipped.
+/// The bind parameters of a statement by SQLite's numbering (index 0 =
+/// parameter 1): `Some(":name")` for a named parameter, `Some("?N")` for a
+/// numbered one, `None` for an anonymous `?` (or a number no parameter has);
+/// the length is the parameter count. Shared with
+/// [`Statement::parameter_name`](crate::Statement::parameter_name).
 fn scan_params(sql: &str) -> Vec<Option<String>> {
-    let b = sql.as_bytes();
-    let mut i = 0;
-    let mut next_auto = 1usize;
-    let mut slots: Vec<Option<String>> = Vec::new();
-    let ensure = |slots: &mut Vec<Option<String>>, num: usize| {
-        if num > slots.len() {
-            slots.resize(num, None);
-        }
-    };
-    while i < b.len() {
-        match b[i] {
-            q @ (b'\'' | b'"' | b'`') => {
-                i += 1;
-                while i < b.len() {
-                    if b[i] == q {
-                        if i + 1 < b.len() && b[i + 1] == q {
-                            i += 2;
-                            continue;
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'-' if i + 1 < b.len() && b[i + 1] == b'-' => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 2;
-            }
-            b'?' => {
-                i += 1;
-                let start = i;
-                while i < b.len() && b[i].is_ascii_digit() {
-                    i += 1;
-                }
-                if i > start {
-                    if let Ok(num) = sql[start..i].parse::<usize>()
-                        && num > 0
-                    {
-                        ensure(&mut slots, num);
-                        next_auto = next_auto.max(num + 1);
-                    }
-                } else {
-                    ensure(&mut slots, next_auto);
-                    next_auto += 1;
-                }
-            }
-            b':' | b'@' | b'$' => {
-                let start = i;
-                i += 1;
-                let nstart = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                    i += 1;
-                }
-                if i > nstart {
-                    let name = &sql[start..i]; // includes the sigil
-                    if !slots.iter().any(|s| s.as_deref() == Some(name)) {
-                        ensure(&mut slots, next_auto);
-                        slots[next_auto - 1] = Some(name.to_string());
-                        next_auto += 1;
-                    }
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    slots
+    crate::connection::stmt::scan_parameters(sql)
+}
+
+/// The name a bound value is stored under in `Params::named`: a named
+/// parameter's (`:x`, `@x`, `$x`); `None` for a `?` / `?N` slot, whose value
+/// is positional.
+fn named_slot(slot: &Option<String>) -> Option<&str> {
+    slot.as_deref().filter(|n| !n.starts_with('?'))
 }
 
 // --- helpers ------------------------------------------------------------------
@@ -1417,9 +1351,9 @@ fn bind_at(stmt: &mut sqlite3_stmt, idx: c_int, v: Value) -> c_int {
     }
     carray_release(stmt, Some(i64::from(idx)));
     let i = (idx - 1) as usize;
-    match &stmt.param_names[i] {
+    match named_slot(&stmt.param_names[i]) {
         Some(name) => {
-            let name = name.clone();
+            let name = String::from(name);
             match stmt.params.named.iter_mut().find(|(k, _)| *k == name) {
                 Some(slot) => slot.1 = v,
                 None => stmt.params.named.push((name, v)),
@@ -3924,7 +3858,7 @@ fn expand_literal(v: &Value) -> String {
 /// The value bound to SQLite parameter `idx` (1-based) of `stmt`, or NULL when the
 /// index is unknown or the parameter is unbound.
 fn bound_value(stmt: &sqlite3_stmt, idx: usize) -> Value {
-    match stmt.param_names.get(idx - 1) {
+    match stmt.param_names.get(idx - 1).map(named_slot) {
         Some(Some(name)) => stmt
             .params
             .named

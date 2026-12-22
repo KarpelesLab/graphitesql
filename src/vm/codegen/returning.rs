@@ -429,6 +429,13 @@ pub fn code_returning_trigger(
         return Err(Error::Error(msg));
     }
     p.v.a_col_name = returning_column_names(&prep);
+    // generateColumnTypes
+    let mut scopes = alloc::vec![&src];
+    p.v.a_col_decltype = prep
+        .a
+        .iter()
+        .map(|it| super::select::column_decltype(&mut scopes, &it.p_expr))
+        .collect();
 
     let has_subquery = prep.a.iter().any(|it| it.p_expr.has(EP_Subquery));
     let mut new_list = prep;

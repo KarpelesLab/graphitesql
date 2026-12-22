@@ -28,16 +28,24 @@
 use super::vm_route::{RunSlot, SelectRun, mem_to_value};
 use super::{Connection, Opened, Params, QueryResult};
 use crate::error::{Error, Result};
-use crate::value::{Value, ValueRef};
+use crate::sql::ast::Statement as Ast;
+use crate::sql::token::{Param, Token};
+use crate::value::{Value, ValueRef, ValueType};
 use crate::vm::vdbe::mem::{
     MEM_BLOB, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, MEM_ZERO, Mem,
 };
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::OnceCell;
 
 /// `SQLITE_MAX_SCHEMA_RETRY`: how many times a statement that keeps meeting
 /// a stale schema before its first row is run again.
 const SQLITE_MAX_SCHEMA_RETRY: usize = 50;
+
+/// The error of a statement that writes, run through a [`Statement`] from
+/// [`Connection::prepare`] (which borrows the connection immutably).
+const READ_ONLY_STATEMENT: &str =
+    "statement writes: prepare it with Connection::prepare_mut to run it";
 
 impl Connection {
     /// Prepare a statement for row-at-a-time execution (`sqlite3_prepare`).
@@ -47,40 +55,158 @@ impl Connection {
     /// [`Statement::query`]. A statement prepared this way runs anything
     /// [`query`](Self::query) runs, with the same results and errors.
     ///
-    /// The [`Statement`] borrows the connection, so the connection cannot be
-    /// written through ([`execute`](Self::execute) and friends) while it
-    /// lives; drop it first.
+    /// The [`Statement`] borrows the connection immutably, so it only reads:
+    /// several can be open, and stepped, at once, but the connection cannot
+    /// be written through ([`execute`](Self::execute) and friends) while one
+    /// lives. To run statements that write (`INSERT`, `UPDATE`, `DELETE`,
+    /// DDL, …) through a prepared statement, use
+    /// [`prepare_mut`](Self::prepare_mut).
     pub fn prepare(&self, sql: &str) -> Result<Statement<'_>> {
+        let (slot, kind) = self.prepare_parts(sql)?;
+        Ok(Statement::new(Conn::Shared(self), sql, slot, kind))
+    }
+
+    /// Prepare a statement of any kind (`sqlite3_prepare`): unlike
+    /// [`prepare`](Self::prepare), the [`Statement`] borrows the connection
+    /// mutably, so it can also run statements that write: `INSERT`,
+    /// `UPDATE`, `DELETE` (with or without `RETURNING`), DDL, transaction
+    /// control, `PRAGMA`s that change the database or the connection.
+    ///
+    /// Run it with [`Statement::execute`] (the number of rows changed) or
+    /// step its result rows with [`Statement::query`], as `sqlite3_step`
+    /// does. Each run reuses the statement's compiled program (it is
+    /// prepared again only when the schema changed), so a statement prepared
+    /// once and re-run with new bindings skips the parse and the
+    /// compilation:
+    ///
+    /// ```
+    /// use graphitesql::{Connection, Value};
+    ///
+    /// let mut db = Connection::open_memory()?;
+    /// db.execute("CREATE TABLE t(a, b)")?;
+    /// let mut ins = db.prepare_mut("INSERT INTO t VALUES (?1, ?2)")?;
+    /// for i in 0..10 {
+    ///     ins.bind(1, Value::Integer(i))?;
+    ///     ins.bind(2, Value::Text(format!("row {i}").into()))?;
+    ///     assert_eq!(ins.execute()?, 1);
+    /// }
+    /// drop(ins);
+    ///
+    /// let mut del = db.prepare_mut("DELETE FROM t WHERE a < ?1 RETURNING b")?;
+    /// del.bind(1, Value::Integer(2))?;
+    /// let mut rows = del.query()?;
+    /// while let Some(row) = rows.next()? {
+    ///     println!("deleted {:?}", row.get(0));
+    /// }
+    /// drop(rows);
+    /// assert_eq!(del.connection().changes(), 2);
+    /// # Ok::<(), graphitesql::Error>(())
+    /// ```
+    ///
+    /// The connection cannot be used otherwise while the statement lives;
+    /// drop the statement first (only its SQL text, bindings and a
+    /// reference to its program are kept: dropping and preparing it again
+    /// finds the program in the connection's cache).
+    pub fn prepare_mut(&mut self, sql: &str) -> Result<Statement<'_>> {
+        let (slot, kind) = self.prepare_parts(sql)?;
+        Ok(Statement::new(Conn::Mut(self), sql, slot, kind))
+    }
+
+    /// What [`prepare`](Self::prepare) checks and records.
+    fn prepare_parts(&self, sql: &str) -> Result<(RunSlot, Kind)> {
         crate::util::stack::enter();
         let mut slot = RunSlot::default();
-        // A text whose program is already cached parsed before.
+        // A text whose program is already cached parsed before (a SELECT).
         slot.hint = self.vm_text_hit(sql);
-        if slot.hint.is_none() {
-            self.parse_cached(sql)
+        let kind = if slot.hint.is_some() {
+            Kind::Query
+        } else {
+            let stmt = self
+                .parse_cached(sql)
                 .map_err(|e| self.locate_error(sql, e))?;
+            Kind::of(&stmt)
+        };
+        Ok((slot, kind))
+    }
+}
+
+/// The connection a [`Statement`] runs on.
+enum Conn<'c> {
+    /// From [`Connection::prepare`]: reads only.
+    Shared(&'c Connection),
+    /// From [`Connection::prepare_mut`]: runs anything.
+    Mut(&'c mut Connection),
+}
+
+impl Conn<'_> {
+    fn get(&self) -> &Connection {
+        match self {
+            Conn::Shared(c) => c,
+            Conn::Mut(c) => c,
         }
-        Ok(Statement {
-            conn: self,
-            sql: String::from(sql),
-            params: Params::default(),
-            slot,
-        })
+    }
+}
+
+/// How a [`Statement`] runs, by the kind of statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// `SELECT`, `VALUES`, `EXPLAIN`: rows, through the read path.
+    Query,
+    /// `PRAGMA`: rows, through the read path unless it writes.
+    Pragma,
+    /// `INSERT` / `UPDATE` / `DELETE`, `returning` rows or not.
+    Dml { returning: bool },
+    /// Anything else (DDL, transaction control, `ATTACH`, `VACUUM`, …).
+    Other,
+}
+
+impl Kind {
+    fn of(stmt: &Ast) -> Kind {
+        match stmt {
+            Ast::Select(_) | Ast::Explain { .. } => Kind::Query,
+            Ast::Pragma(_) => Kind::Pragma,
+            Ast::Insert(s) => Kind::Dml {
+                returning: !s.returning.is_empty(),
+            },
+            Ast::Update(s) => Kind::Dml {
+                returning: !s.returning.is_empty(),
+            },
+            Ast::Delete(s) => Kind::Dml {
+                returning: !s.returning.is_empty(),
+            },
+            _ => Kind::Other,
+        }
     }
 }
 
 /// A prepared statement (`sqlite3_stmt`), created by
-/// [`Connection::prepare`].
+/// [`Connection::prepare`] (reads only) or [`Connection::prepare_mut`] (any
+/// statement).
 ///
 /// Bind parameter values with [`bind`](Self::bind) /
-/// [`bind_name`](Self::bind_name), then start it with
-/// [`query`](Self::query). The bindings persist across runs, so a statement
-/// can be re-run with only the changed values re-bound (`sqlite3_reset` keeps
-/// them; [`clear_bindings`](Self::clear_bindings) clears them).
+/// [`bind_name`](Self::bind_name), then run it with
+/// [`query`](Self::query) (stepping its result rows) or
+/// [`execute`](Self::execute). The bindings persist across runs, so a
+/// statement can be re-run with only the changed values re-bound
+/// (`sqlite3_reset` keeps them; [`clear_bindings`](Self::clear_bindings)
+/// clears them), and each run reuses the compiled program.
+///
+/// Parameters and result columns can be inspected before the statement runs
+/// ([`parameter_count`](Self::parameter_count),
+/// [`column_name`](Self::column_name),
+/// [`column_decltype`](Self::column_decltype), …).
 pub struct Statement<'c> {
-    conn: &'c Connection,
+    conn: Conn<'c>,
     sql: String,
     params: Params,
     slot: RunSlot,
+    kind: Kind,
+    /// The result column names and declared types, computed when first
+    /// asked for after the statement was prepared or last run.
+    columns: OnceCell<(Vec<String>, Vec<Option<String>>)>,
+    /// The parameter names by number (`None`: a `?`), computed when first
+    /// asked for.
+    vars: OnceCell<Vec<Option<String>>>,
 }
 
 impl core::fmt::Debug for Statement<'_> {
@@ -93,15 +219,37 @@ impl core::fmt::Debug for Statement<'_> {
 }
 
 impl<'c> Statement<'c> {
+    fn new(conn: Conn<'c>, sql: &str, slot: RunSlot, kind: Kind) -> Statement<'c> {
+        Statement {
+            conn,
+            sql: String::from(sql),
+            params: Params::default(),
+            slot,
+            kind,
+            columns: OnceCell::new(),
+            vars: OnceCell::new(),
+        }
+    }
+
     /// The statement's SQL text (`sqlite3_sql`).
     pub fn sql(&self) -> &str {
         &self.sql
     }
 
+    /// The connection the statement runs on (`sqlite3_db_handle`), for
+    /// [`changes`](Connection::changes),
+    /// [`last_insert_rowid`](Connection::last_insert_rowid) and the other
+    /// read-only accessors.
+    pub fn connection(&self) -> &Connection {
+        self.conn.get()
+    }
+
     /// Bind `value` to the parameter numbered `index` (`?NNN`, or the
     /// `index`-th `?`), counting from 1 (`sqlite3_bind_*`). A parameter
     /// left unbound reads as `NULL`; a binding the statement has no
-    /// parameter for is ignored.
+    /// parameter for is ignored. A named parameter can be bound by its
+    /// number too (see [`parameter_index`](Self::parameter_index)), unless
+    /// it is also bound by name.
     ///
     /// # Errors
     ///
@@ -140,29 +288,210 @@ impl<'c> Statement<'c> {
         self.params.named.clear();
     }
 
-    /// Start the statement with its current bindings, returning its result
-    /// rows to be stepped with [`Rows::next`].
+    /// The parameter names by number (index 0 is parameter 1).
+    fn vars(&self) -> &[Option<String>] {
+        self.vars.get_or_init(|| scan_parameters(&self.sql))
+    }
+
+    /// The number of SQL parameters (`sqlite3_bind_parameter_count`): the
+    /// largest parameter number, so `?5` alone counts 5.
+    pub fn parameter_count(&self) -> usize {
+        self.vars().len()
+    }
+
+    /// The name of parameter `index`, counting from 1
+    /// (`sqlite3_bind_parameter_name`): `:id`, `@id`, `$id` with its sigil,
+    /// `?NNN` for a numbered parameter; `None` for a bare `?`, a number no
+    /// parameter has, or one out of range.
+    pub fn parameter_name(&self, index: usize) -> Option<&str> {
+        self.vars().get(index.checked_sub(1)?)?.as_deref()
+    }
+
+    /// The number of the parameter named `name` (`sqlite3_bind_parameter_index`),
+    /// written as in the SQL text (`:id`, `?3`), for [`bind`](Self::bind);
+    /// `None` if there is none.
+    pub fn parameter_index(&self, name: &str) -> Option<usize> {
+        self.vars()
+            .iter()
+            .position(|n| n.as_deref() == Some(name))
+            .map(|i| i + 1)
+    }
+
+    /// The result column names and declared types (see
+    /// [`Connection::vm_stmt_columns`]).
+    fn columns(&self) -> &(Vec<String>, Vec<Option<String>>) {
+        self.columns.get_or_init(|| {
+            let conn = self.conn.get();
+            let prog = self
+                .slot
+                .prog()
+                .or(self.slot.hint.as_ref().map(|h| h.prog()));
+            if let Some(prog) = prog {
+                return (prog.a_col_name.clone(), prog.a_col_decltype.clone());
+            }
+            conn.parse_cached(&self.sql)
+                .ok()
+                .and_then(|stmt| conn.vm_stmt_columns(&stmt))
+                .unwrap_or_default()
+        })
+    }
+
+    /// The number of result columns (`sqlite3_column_count`): 0 for a
+    /// statement that returns no rows (an `INSERT` without `RETURNING`,
+    /// DDL, …).
     ///
-    /// A `SELECT` runs on the VM one row per [`Rows::next`]; any other
-    /// statement [`Connection::query`] accepts (a `PRAGMA`, `EXPLAIN`) runs
-    /// to completion here and its rows are then returned one by one.
+    /// Known before the statement runs: the statement is compiled then if
+    /// it was not already (one that does not compile has no columns; running
+    /// it reports the error). After a schema change the next run may have
+    /// different columns, as `sqlite3_step` re-prepares the statement.
+    pub fn column_count(&self) -> usize {
+        self.columns().0.len()
+    }
+
+    /// The result column names, in order (see
+    /// [`column_count`](Self::column_count)).
+    pub fn column_names(&self) -> &[String] {
+        &self.columns().0
+    }
+
+    /// The name of result column `i`, counting from 0
+    /// (`sqlite3_column_name`); `None` past the last column.
+    pub fn column_name(&self, i: usize) -> Option<&str> {
+        self.columns().0.get(i).map(String::as_str)
+    }
+
+    /// The declared type of result column `i`, counting from 0
+    /// (`sqlite3_column_decltype`): the type in the `CREATE TABLE` of the
+    /// table column the result column is (followed through subqueries,
+    /// views and CTEs), exactly as written there; `None` when it is an
+    /// expression, a column declared without a type, or past the last
+    /// column. A rowid reads as `INTEGER`.
+    pub fn column_decltype(&self, i: usize) -> Option<&str> {
+        self.columns().1.get(i)?.as_deref()
+    }
+
+    /// Run the statement to completion with its current bindings,
+    /// returning the number of rows it inserted, updated or deleted
+    /// (`sqlite3_step` until `SQLITE_DONE`, then `sqlite3_changes`).
+    ///
+    /// Any result rows are discarded: 0 is returned for a `SELECT`, a
+    /// `PRAGMA`, DDL and transaction control. An `INSERT` / `UPDATE` /
+    /// `DELETE … RETURNING` returns the number of rows it changed; use
+    /// [`query`](Self::query) to read its rows.
+    ///
+    /// # Errors
+    ///
+    /// The statement's errors, as [`Connection::execute`] reports them. A
+    /// statement that writes, prepared with [`Connection::prepare`] (which
+    /// borrows the connection immutably), fails with
+    /// [`Error::Unsupported`]: prepare it with
+    /// [`Connection::prepare_mut`].
+    pub fn execute(&mut self) -> Result<usize> {
+        self.columns = OnceCell::new();
+        match self.kind {
+            Kind::Query | Kind::Pragma => {
+                let r = self.drain();
+                match (&mut self.conn, r) {
+                    // A SELECT whose virtual table writes (FTS3
+                    // `optimize()`): run it on the write path.
+                    (Conn::Mut(c), Err(Error::Unsupported(m)))
+                        if m == crate::vm::codegen::vtab::VTAB_SELECT_WRITES =>
+                    {
+                        c.execute_returning(&self.sql, &self.params)?;
+                        Ok(0)
+                    }
+                    (_, r) => r.map(|()| 0),
+                }
+            }
+            Kind::Dml { returning } => {
+                let Conn::Mut(c) = &mut self.conn else {
+                    return Err(Error::Unsupported(READ_ONLY_STATEMENT));
+                };
+                if returning {
+                    c.execute_returning(&self.sql, &self.params)
+                        .map_err(|e| c.locate_error(&self.sql, e))?;
+                    Ok(usize::try_from(c.changes()).unwrap_or(0))
+                } else {
+                    c.execute_params(&self.sql, &self.params)
+                }
+            }
+            Kind::Other => {
+                let Conn::Mut(c) = &mut self.conn else {
+                    return Err(Error::Unsupported(READ_ONLY_STATEMENT));
+                };
+                c.execute_params(&self.sql, &self.params)
+            }
+        }
+    }
+
+    /// Step every result row, discarding them.
+    fn drain(&mut self) -> Result<()> {
+        let mut rows = self.query()?;
+        while rows.next()?.is_some() {}
+        Ok(())
+    }
+
+    /// Start the statement with its current bindings, returning its result
+    /// rows to be stepped with [`Rows::next`] (`sqlite3_step`).
+    ///
+    /// A `SELECT` or `PRAGMA` runs on the VM one row per [`Rows::next`].
+    /// An `EXPLAIN` listing (computed from the compiled program at once)
+    /// and any statement on a connection in shared-cache mode run to
+    /// completion here, and their rows are then returned one by one.
+    ///
+    /// On a statement from [`Connection::prepare_mut`], a statement that
+    /// writes runs to completion here, as SQLite's first `sqlite3_step`
+    /// does: an `INSERT` / `UPDATE` / `DELETE … RETURNING` then returns its
+    /// `RETURNING` rows (all computed before the first is returned, as in
+    /// SQLite), one that writes a `PRAGMA`'s rows, and any other statement
+    /// no rows.
     ///
     /// # Errors
     ///
     /// The errors [`Connection::query`] reports before producing a row: an
-    /// unknown table or column, a statement that does not return rows (it
-    /// must run through [`Connection::execute`]), a busy database, …
+    /// unknown table or column, a busy database, … — and on a statement
+    /// that writes, its errors. A statement that writes, prepared with
+    /// [`Connection::prepare`], fails with [`Error::Unsupported`] (it must
+    /// run through [`Connection::execute`], or be prepared with
+    /// [`Connection::prepare_mut`]).
     pub fn query(&mut self) -> Result<Rows<'_>> {
         let Statement {
             conn,
             sql,
             params,
             slot,
+            kind,
+            columns,
+            ..
         } = self;
-        let conn: &Connection = conn;
+        *columns = OnceCell::new();
         let sql: &str = sql;
         let params: &Params = params;
         crate::util::stack::enter();
+        // On the write path? (Decided first: the rows returned borrow the
+        // connection.)
+        let write = match (&*conn, *kind) {
+            (Conn::Shared(_), _) | (_, Kind::Query) => false,
+            (Conn::Mut(c), Kind::Pragma) => c
+                .parse_cached(sql)
+                .is_ok_and(|stmt| c.pragma_needs_execute(&stmt)),
+            (Conn::Mut(_), Kind::Dml { .. } | Kind::Other) => true,
+        };
+        if write && let Conn::Mut(c) = conn {
+            let c: &mut Connection = c;
+            let result = match *kind {
+                Kind::Dml { .. } => c
+                    .execute_returning(sql, params)
+                    .map_err(|e| c.locate_error(sql, e)),
+                Kind::Pragma => c.execute_pragma(sql, params),
+                _ => c
+                    .execute_params(sql, params)
+                    .map(|_| QueryResult::default()),
+            }?;
+            let c: &Connection = c;
+            return Ok(Rows::new(c, sql, params, Opened::Rows(result), None, 0));
+        }
+        let conn: &Connection = conn.get();
         let live = conn.misc.stmt_begin(sql);
         match conn.query_open(sql, params, slot) {
             Ok(opened) => Ok(Rows::new(conn, sql, params, opened, live, 0)),
@@ -172,6 +501,44 @@ impl<'c> Statement<'c> {
             }
         }
     }
+}
+
+/// The parameters of `sql` by number (index 0 is parameter 1), as
+/// `sqlite3ExprAssignVarNumber` numbers them: a `?` takes the next number,
+/// `?NNN` number NNN (named `?NNN` unless that number already has a name),
+/// and a named parameter the number of its first occurrence, else the next.
+pub(crate) fn scan_parameters(sql: &str) -> Vec<Option<String>> {
+    let Ok(tokens) = crate::sql::token::tokenize(sql) else {
+        return Vec::new();
+    };
+    let mut vars: Vec<Option<String>> = Vec::new();
+    for t in &tokens {
+        let Token::Param(p) = &t.token else {
+            continue;
+        };
+        let text = sql.get(t.start..t.end).unwrap_or_default();
+        match p {
+            Param::Anonymous => vars.push(None),
+            Param::Numbered(n) => {
+                let x = *n as usize;
+                if x == 0 {
+                    continue;
+                }
+                if x > vars.len() {
+                    vars.resize(x, None);
+                }
+                if vars[x - 1].is_none() {
+                    vars[x - 1] = Some(String::from(text));
+                }
+            }
+            Param::Named(name) => {
+                if !vars.iter().any(|v| v.as_deref() == Some(name.as_str())) {
+                    vars.push(Some(name.clone()));
+                }
+            }
+        }
+    }
+    vars
 }
 
 /// The result rows of a running [`Statement`] (see [`Statement::query`]).
@@ -286,11 +653,15 @@ impl<'s> Rows<'s> {
 
     /// The row the last [`advance`](Self::advance) stopped on.
     fn current(&self) -> Row<'_> {
-        match &self.state {
-            State::Select { row: Some(v), .. } => Row(RowData::Values(v)),
-            State::Select { run, row: None } => Row(RowData::Mem(run.row())),
-            State::Rows { result, next } => Row(RowData::Values(&result.rows[*next - 1])),
-            State::Done(_) => Row(RowData::Values(&[])),
+        let data = match &self.state {
+            State::Select { row: Some(v), .. } => RowData::Values(v),
+            State::Select { run, row: None } => RowData::Mem(run.row()),
+            State::Rows { result, next } => RowData::Values(&result.rows[*next - 1]),
+            State::Done(_) => RowData::Values(&[]),
+        };
+        Row {
+            data,
+            columns: self.columns(),
         }
     }
 
@@ -392,11 +763,17 @@ impl Drop for Rows<'_> {
 /// One result row of a [`Rows`], borrowed from the running statement until
 /// the next [`Rows::next`].
 ///
-/// Columns are numbered from 0. Reading a column through
+/// Columns are numbered from 0 (or found by name with
+/// [`column_index`](Self::column_index)). Reading a column through
 /// [`get_ref`](Self::get_ref) or [`get_bytes`](Self::get_bytes) borrows the
-/// value; [`get`](Self::get) and [`to_vec`](Self::to_vec) copy it out.
+/// value; [`get`](Self::get) and [`to_vec`](Self::to_vec) copy it out;
+/// [`column_type`](Self::column_type) tells its storage class.
 #[derive(Clone, Copy)]
-pub struct Row<'r>(RowData<'r>);
+pub struct Row<'r> {
+    data: RowData<'r>,
+    /// The result column names.
+    columns: &'r [String],
+}
 
 #[derive(Clone, Copy)]
 enum RowData<'r> {
@@ -415,7 +792,7 @@ impl core::fmt::Debug for Row<'_> {
 impl<'r> Row<'r> {
     /// The number of columns.
     pub fn len(&self) -> usize {
-        match self.0 {
+        match self.data {
             RowData::Mem(m) => m.len(),
             RowData::Values(v) => v.len(),
         }
@@ -433,7 +810,7 @@ impl<'r> Row<'r> {
     /// [`Text::as_str`](crate::Text::as_str)); [`get`](Self::get) and
     /// [`get_bytes`](Self::get_bytes) return its exact bytes.
     pub fn get_ref(&self, i: usize) -> Option<ValueRef<'r>> {
-        Some(match self.0 {
+        Some(match self.data {
             RowData::Mem(m) => mem_ref(m.get(i)?),
             RowData::Values(v) => match v.get(i)? {
                 Value::Null => ValueRef::Null,
@@ -449,7 +826,7 @@ impl<'r> Row<'r> {
     /// text that is not valid UTF-8); `None` for another type or past the
     /// last column.
     pub fn get_bytes(&self, i: usize) -> Option<&'r [u8]> {
-        match self.0 {
+        match self.data {
             RowData::Mem(m) => {
                 let m = m.get(i)?;
                 (m.flags & MEM_NULL == 0 && m.flags & (MEM_STR | MEM_BLOB) != 0)
@@ -465,7 +842,7 @@ impl<'r> Row<'r> {
 
     /// An owned copy of column `i`, `None` past the last column.
     pub fn get(&self, i: usize) -> Option<Value> {
-        match self.0 {
+        match self.data {
             RowData::Mem(m) => m.get(i).map(mem_to_value),
             RowData::Values(v) => v.get(i).cloned(),
         }
@@ -473,10 +850,62 @@ impl<'r> Row<'r> {
 
     /// An owned copy of every column.
     pub fn to_vec(&self) -> Vec<Value> {
-        match self.0 {
+        match self.data {
             RowData::Mem(m) => m.iter().map(mem_to_value).collect(),
             RowData::Values(v) => v.to_vec(),
         }
+    }
+
+    /// The result column names (`sqlite3_column_name`), in order.
+    pub fn column_names(&self) -> &'r [String] {
+        self.columns
+    }
+
+    /// The index of the column named `name`, compared case-insensitively
+    /// (ASCII); the first one when several have that name. `None` if there
+    /// is none.
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
+    }
+
+    /// A borrowed view of the column named `name` (see
+    /// [`column_index`](Self::column_index) and [`get_ref`](Self::get_ref)),
+    /// `None` if there is none.
+    pub fn get_ref_by_name(&self, name: &str) -> Option<ValueRef<'r>> {
+        self.get_ref(self.column_index(name)?)
+    }
+
+    /// An owned copy of the column named `name` (see
+    /// [`column_index`](Self::column_index)), `None` if there is none.
+    pub fn get_by_name(&self, name: &str) -> Option<Value> {
+        self.get(self.column_index(name)?)
+    }
+
+    /// The storage class of column `i`'s value (`sqlite3_column_type`):
+    /// the type the value has, which with SQLite's dynamic typing need not
+    /// match the column's declared type. `None` past the last column.
+    pub fn column_type(&self, i: usize) -> Option<ValueType> {
+        Some(match self.data {
+            RowData::Mem(m) => {
+                let f = m.get(i)?.flags;
+                if f & MEM_NULL != 0 {
+                    ValueType::Null
+                } else if f & MEM_INT != 0 {
+                    ValueType::Integer
+                } else if f & (MEM_REAL | MEM_INTREAL) != 0 {
+                    ValueType::Real
+                } else if f & MEM_STR != 0 {
+                    ValueType::Text
+                } else if f & MEM_BLOB != 0 {
+                    ValueType::Blob
+                } else {
+                    ValueType::Null
+                }
+            }
+            RowData::Values(v) => v.get(i)?.value_type(),
+        })
     }
 }
 

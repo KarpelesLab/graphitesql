@@ -90,7 +90,7 @@ pub mod util;
 
 mod value;
 pub use value::{
-    Collation, SerialType, Text, Value, ValueRef, cmp_text, cmp_values, cmp_values_coll,
+    Collation, SerialType, Text, Value, ValueRef, ValueType, cmp_text, cmp_values, cmp_values_coll,
 };
 
 #[doc(hidden)]

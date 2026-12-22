@@ -157,6 +157,51 @@ impl Default for Value {
     }
 }
 
+impl Value {
+    /// The value's storage class (`sqlite3_value_type`).
+    pub fn value_type(&self) -> ValueType {
+        match self {
+            Value::Null => ValueType::Null,
+            Value::Integer(_) => ValueType::Integer,
+            Value::Real(_) => ValueType::Real,
+            Value::Text(_) => ValueType::Text,
+            Value::Blob(_) => ValueType::Blob,
+        }
+    }
+}
+
+/// The storage class of a value, without its data (`sqlite3_column_type`,
+/// `sqlite3_value_type`): the datatype the value has, not the declared type
+/// of the column it came from. [`code`](Self::code) is the C API's
+/// `SQLITE_INTEGER` … `SQLITE_NULL` constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ValueType {
+    /// `SQLITE_INTEGER`: a signed 64-bit integer.
+    Integer,
+    /// `SQLITE_FLOAT`: an IEEE-754 double.
+    Real,
+    /// `SQLITE_TEXT`: text.
+    Text,
+    /// `SQLITE_BLOB`: a binary blob.
+    Blob,
+    /// `SQLITE_NULL`: SQL `NULL`.
+    Null,
+}
+
+impl ValueType {
+    /// The C API constant: `SQLITE_INTEGER` (1), `SQLITE_FLOAT` (2),
+    /// `SQLITE_TEXT` (3), `SQLITE_BLOB` (4) or `SQLITE_NULL` (5).
+    pub fn code(self) -> i32 {
+        match self {
+            ValueType::Integer => 1,
+            ValueType::Real => 2,
+            ValueType::Text => 3,
+            ValueType::Blob => 4,
+            ValueType::Null => 5,
+        }
+    }
+}
+
 /// A borrowed view of a [`Value`], used on hot decode paths to avoid copying.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ValueRef<'a> {
@@ -173,6 +218,17 @@ pub enum ValueRef<'a> {
 }
 
 impl ValueRef<'_> {
+    /// The value's storage class (`sqlite3_value_type`).
+    pub fn value_type(&self) -> ValueType {
+        match self {
+            ValueRef::Null => ValueType::Null,
+            ValueRef::Integer(_) => ValueType::Integer,
+            ValueRef::Real(_) => ValueType::Real,
+            ValueRef::Text(_) => ValueType::Text,
+            ValueRef::Blob(_) => ValueType::Blob,
+        }
+    }
+
     /// Copy this borrowed value into an owned [`Value`].
     pub fn to_owned(&self) -> Value {
         match *self {

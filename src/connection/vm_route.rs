@@ -1637,6 +1637,20 @@ pub(crate) struct TextHit {
     key: TextKey,
 }
 
+impl RunSlot {
+    /// The program of the last run started in this slot.
+    pub(super) fn prog(&self) -> Option<&Vdbe> {
+        self.prog.as_deref()
+    }
+}
+
+impl TextHit {
+    /// The program.
+    pub(super) fn prog(&self) -> &Vdbe {
+        &self.prog
+    }
+}
+
 /// A `SELECT` program started on the VM and stepped one row at a time (the
 /// streaming form of [`Connection::vm_run_select`]). It holds the statement's
 /// locks until [`Connection::select_run_finish`].
@@ -1653,6 +1667,9 @@ pub(crate) struct SelectRun<'s> {
     cache_text: bool,
     /// Whether the program has been stepped.
     pub(crate) started: bool,
+    /// Whether a row of no columns is skipped (a `PRAGMA`'s: `PRAGMA
+    /// incremental_vacuum` returns such rows, which are not results).
+    skip_empty: bool,
 }
 
 /// What [`Connection::vm_open_fast`] found: the program, its cache, and
@@ -1817,16 +1834,36 @@ impl Connection {
             took_transient,
             cache_text,
             started: false,
+            skip_empty: false,
         }
+    }
+
+    /// Start a `PRAGMA` program (see [`Connection::vm_open_pragma`]):
+    /// `setup` prepares its run-time state.
+    pub(super) fn pragma_run_start<'s>(
+        &'s self,
+        prog: Rc<Vdbe>,
+        params: &'s Params,
+        slot: &'s mut RunSlot,
+        setup: impl FnOnce(&mut VdbeExec<'s>),
+    ) -> SelectRun<'s> {
+        let cache = self.vm_stmt_cache();
+        let mut run = self.select_run_start(prog, params, slot, cache, false, false);
+        run.skip_empty = true;
+        setup(&mut run.exec);
+        run
     }
 
     /// Run `run` to its next result row (`true`) or to its end (`false`).
     #[inline]
     pub(crate) fn select_run_step(&self, run: &mut SelectRun) -> Result<bool> {
         run.started = true;
-        match run.exec.step(&mut run.env)? {
-            StepResult::Row => Ok(true),
-            StepResult::Done => Ok(false),
+        loop {
+            return match run.exec.step(&mut run.env)? {
+                StepResult::Row if run.skip_empty && run.exec.result_row().is_empty() => continue,
+                StepResult::Row => Ok(true),
+                StepResult::Done => Ok(false),
+            };
         }
     }
 
@@ -1851,6 +1888,51 @@ impl Connection {
             self.vm_stmt_cache()
                 .insert_text(sql, self.vm_text_key(), prog);
         }
+    }
+
+    /// The result-column names and declared types of `stmt`, from its
+    /// prepared program (`sqlite3_column_name` / `sqlite3_column_decltype`
+    /// before the statement runs); `None` when it does not compile. Only a
+    /// statement whose compilation has no effect is compiled: a `SELECT`,
+    /// an `INSERT` / `UPDATE` / `DELETE` (columns only with `RETURNING` or
+    /// `PRAGMA count_changes`), a `PRAGMA` (its effects are recorded in the
+    /// program, not applied) and an `EXPLAIN`; anything else has no columns.
+    pub(super) fn vm_stmt_columns(
+        &self,
+        stmt: &Statement,
+    ) -> Option<(Vec<String>, Vec<Option<String>>)> {
+        let names = |n: &[&str]| n.iter().map(|s| String::from(*s)).collect();
+        match stmt {
+            Statement::Select(_)
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_) => {
+                let prog = self
+                    .vm_prepare_cached(|s| s == stmt, || stmt.clone())
+                    .ok()?;
+                Some((prog.a_col_name.clone(), prog.a_col_decltype.clone()))
+            }
+            Statement::Pragma(_) => {
+                let prog = self.vm_compile_ddl(stmt, "", false).ok()?;
+                Some((prog.a_col_name, Vec::new()))
+            }
+            Statement::Explain {
+                query_plan: true, ..
+            } => Some((names(&["id", "parent", "notused", "detail"]), Vec::new())),
+            Statement::Explain { .. } => Some((
+                names(&["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]),
+                Vec::new(),
+            )),
+            _ => Some((Vec::new(), Vec::new())),
+        }
+    }
+
+    /// Whether `PRAGMA` statement `stmt` must run through
+    /// [`execute_pragma`](Self::execute_pragma) (it writes, or changes what
+    /// only a mutable connection holds) rather than [`query`](Self::query).
+    pub(super) fn pragma_needs_execute(&self, stmt: &Statement) -> bool {
+        self.vm_compile_ddl(stmt, "", false)
+            .is_ok_and(|prog| super::vm_route_ddl::pragma_needs_execute(self, &prog))
     }
 
     /// Whether `e` is the `SQLITE_SCHEMA` of a program that met a stale

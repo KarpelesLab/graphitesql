@@ -1758,6 +1758,57 @@ fn generate_column_names(p: &mut Parse, sel: &Select) {
         names.push(name);
     }
     p.v.a_col_name = names;
+    // generateColumnTypes
+    let mut scopes = alloc::vec![&sel.p_src];
+    p.v.a_col_decltype = sel
+        .p_e_list
+        .a
+        .iter()
+        .map(|it| column_decltype(&mut scopes, &it.p_expr))
+        .collect();
+}
+
+/// `columnType`: the declared type of result expression `e` when it is a
+/// table column, followed through FROM-clause subqueries, views and CTEs
+/// (or a scalar subquery returning one); `None` for anything else.
+/// `scopes` are the FROM clauses `e` can see, innermost last (the
+/// `NameContext.pNext` chain).
+pub(super) fn column_decltype<'a>(scopes: &mut Vec<&'a SrcList>, e: &'a Expr) -> Option<String> {
+    match e.op {
+        TK_COLUMN => {
+            let item = scopes
+                .iter()
+                .rev()
+                .find_map(|src| src.a.iter().find(|it| it.i_cursor == e.i_table))?;
+            if let Some(sub) = &item.p_select {
+                // A subquery: the type of its result column.
+                let col = usize::try_from(e.i_column).ok()?;
+                let inner = &sub.p_e_list.a.get(col)?.p_expr;
+                scopes.push(&sub.p_src);
+                let t = column_decltype(scopes, inner);
+                scopes.pop();
+                return t;
+            }
+            let tab = item.p_tab.as_ref()?;
+            let mut i_col = i32::from(e.i_column);
+            if i_col < 0 {
+                i_col = i32::from(tab.i_pkey);
+            }
+            if i_col < 0 {
+                return Some(String::from("INTEGER"));
+            }
+            tab.a_col.get(i_col as usize)?.z_type.clone()
+        }
+        TK_SELECT => {
+            let sub = e.x_select.as_deref()?;
+            let first = &sub.p_e_list.a.first()?.p_expr;
+            scopes.push(&sub.p_src);
+            let t = column_decltype(scopes, first);
+            scopes.pop();
+            t
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------

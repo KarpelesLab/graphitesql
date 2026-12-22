@@ -107,6 +107,10 @@ pub struct Vdbe {
     pub n_cursor: i32,
     /// `aColName[]` names of result columns (`COLNAME_NAME` only).
     pub a_col_name: Vec<String>,
+    /// `aColName[]`'s `COLNAME_DECLTYPE` entries: the declared type of each
+    /// result column (`sqlite3_column_decltype`), `None` for an expression.
+    /// Empty when the program sets none (only a `SELECT`'s result does).
+    pub a_col_decltype: Vec<Option<String>>,
     /// `explain`: 0 normal, 1 `EXPLAIN`, 2 `EXPLAIN QUERY PLAN`.
     pub explain: u8,
     /// `readOnly`: true if the program writes nothing.

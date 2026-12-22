@@ -1178,9 +1178,10 @@ impl Connection {
         }
     }
 
-    /// Start a query: a `SELECT` the VM runs is started for row-at-a-time
-    /// stepping ([`Opened::Select`], holding the statement's locks); any
-    /// other row-producing statement (`PRAGMA`, `EXPLAIN`, a `SELECT` over a
+    /// Start a query: a `SELECT` or `PRAGMA` the VM runs is started for
+    /// row-at-a-time stepping ([`Opened::Select`], holding the statement's
+    /// locks); any other row-producing statement (`EXPLAIN`, whose listing
+    /// is computed from the compiled program at once, or a statement over a
     /// shared cache) is run to completion ([`Opened::Rows`]).
     pub(crate) fn query_open<'s>(
         &'s self,
@@ -1258,7 +1259,13 @@ impl Connection {
                 }
                 self.vm_query(sql, &sel, params)
             }
-            Statement::Pragma(p) => self.vm_query_pragma(&p),
+            Statement::Pragma(p) => {
+                if self.shared_cache.is_none() {
+                    // Streamed (a pragma takes no transient read lock).
+                    return self.vm_open_pragma(&p, params, slot).map(Opened::Select);
+                }
+                self.vm_query_pragma(&p)
+            }
             Statement::Explain { query_plan, stmt } => {
                 if query_plan {
                     self.vm_explain_query_plan(&stmt, sql)

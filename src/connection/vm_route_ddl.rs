@@ -559,6 +559,32 @@ impl Connection {
     }
 
     /// A row-returning `PRAGMA` run through `query`.
+    /// Start a `PRAGMA` for row-at-a-time stepping (the streaming form of
+    /// [`vm_query_pragma`](Self::vm_query_pragma)).
+    pub(super) fn vm_open_pragma<'s>(
+        &'s self,
+        pr: &Pragma,
+        params: &'s Params,
+        slot: &'s mut super::vm_route::RunSlot,
+    ) -> Result<super::vm_route::SelectRun<'s>> {
+        let stmt = Statement::Pragma(pr.clone());
+        let prog = self.vm_compile_ddl(&stmt, "", false)?;
+        if pragma_needs_execute(self, &prog) {
+            return Err(Error::Unsupported(
+                "PRAGMA modifies the connection; use execute()",
+            ));
+        }
+        for e in &prog.pragma_effects {
+            self.vm_apply_pragma_effect_cell(e);
+        }
+        let journal_mode = self.vm_journal_mode();
+        let journal_dbs = self.vm_journal_dbs();
+        Ok(self.pragma_run_start(Rc::new(prog), params, slot, |exec| {
+            exec.ddl.journal_mode = journal_mode;
+            exec.ddl.journal_dbs = journal_dbs;
+        }))
+    }
+
     pub(super) fn vm_query_pragma(&self, pr: &Pragma) -> Result<QueryResult> {
         let stmt = Statement::Pragma(pr.clone());
         let prog = self.vm_compile_ddl(&stmt, "", false)?;
@@ -566,11 +592,7 @@ impl Connection {
         // holds, is a statement for execute() (`query` borrows the
         // connection immutably). A checkpoint of databases none of which
         // is in WAL mode writes nothing.
-        let wal_somewhere =
-            self.backend.wal_mode() || self.attached.iter().any(|a| a.backend.wal_mode());
-        if pragma_program_writes(&prog, wal_somewhere)
-            || prog.pragma_effects.iter().any(pragma_effect_needs_mut)
-        {
+        if pragma_needs_execute(self, &prog) {
             return Err(Error::Unsupported(
                 "PRAGMA modifies the connection; use execute()",
             ));
@@ -867,6 +889,17 @@ const OWN_FLAGS: u64 = db_flags::SQLITE_ForeignKeys
     | db_flags::SQLITE_AutoIndex
     | db_flags::SQLITE_CellSizeCk
     | db_flags::SQLITE_Defensive;
+
+/// Whether the `PRAGMA` program `prog` must run through
+/// [`Connection::execute`] (it writes, or changes what only a mutable
+/// connection holds); a checkpoint of databases none of which is in WAL mode
+/// writes nothing.
+pub(super) fn pragma_needs_execute(conn: &Connection, prog: &Vdbe) -> bool {
+    let wal_somewhere =
+        conn.backend.wal_mode() || conn.attached.iter().any(|a| a.backend.wal_mode());
+    pragma_program_writes(prog, wal_somewhere)
+        || prog.pragma_effects.iter().any(pragma_effect_needs_mut)
+}
 
 /// Whether `prog` writes a database file or changes a pager when it runs
 /// (a `PRAGMA` that `query` cannot run: it borrows the connection

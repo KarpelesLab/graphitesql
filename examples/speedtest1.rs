@@ -15,14 +15,12 @@
 //! cargo run --release --example speedtest1 -- [--size N] [--memdb] [--verify] [--output FILE] [--skip N,..] [--only N,..] [DBFILE]
 //! ```
 //!
-//! Like `speedtest1`, a "prepared" statement is reused for every iteration of a
-//! test with fresh parameter bindings. A query is stepped row by row like
-//! speedtest1's `sqlite3_step` loop, reading each column borrowed
-//! (`Connection::prepare` + `Statement::query` + `Rows::next`); as a
-//! `Statement` borrows the connection, which the other statements write
-//! through, each run prepares it again from the connection's program cache
-//! (a lookup by SQL text, no parse). Other statements go through
-//! `execute_params` with the statement text and the bound [`Params`].
+//! Like `speedtest1`, each test prepares its statement once
+//! (`Connection::prepare_mut`) and re-runs it for every iteration with fresh
+//! parameter bindings, reusing its compiled program: a query is stepped row
+//! by row like speedtest1's `sqlite3_step` loop, reading each column borrowed
+//! (`Statement::query` + `Rows::next`); any other statement runs with
+//! `Statement::execute`.
 //!
 //! `--output FILE` (implies `--verify`) writes the hashed result text to
 //! `FILE`, like speedtest1's own `--output`, so the two can be diffed.
@@ -34,8 +32,7 @@
 use std::io::Write;
 use std::time::Instant;
 
-use graphitesql::exec::eval::Params;
-use graphitesql::{Connection, Value, ValueRef};
+use graphitesql::{Connection, Statement, Value, ValueRef};
 
 const NAMEWIDTH: usize = 60;
 const DOTS: &str = ".......................................................................";
@@ -94,15 +91,37 @@ impl Hash {
     }
 }
 
-/// A statement "prepared" by `prepare()` and run by `run()`: the SQL text plus
-/// whether it returns rows.
-struct Stmt {
-    sql: String,
+/// A statement prepared by `prepare()` and run by `run()`, plus whether it
+/// returns rows.
+struct Stmt<'c> {
+    st: Statement<'c>,
     is_query: bool,
+}
+
+impl Stmt<'_> {
+    fn bind(&mut self, idx: usize, v: Value) {
+        if let Err(e) = self.st.bind(idx, v) {
+            fatal(&format!("{}\nError: {e}", self.st.sql()));
+        }
+    }
+
+    fn bind_int(&mut self, idx: usize, v: i64) {
+        self.bind(idx, Value::Integer(v));
+    }
+
+    fn bind_text(&mut self, idx: usize, v: &str) {
+        self.bind(idx, Value::Text(v.into()));
+    }
 }
 
 struct Speedtest {
     db: Connection,
+    t: Tester,
+}
+
+/// Everything but the connection, so a test can hold a statement (which
+/// borrows the connection) while it updates the rest.
+struct Tester {
     sz_test: u32,
     verify: bool,
     skip: Vec<u32>,
@@ -112,14 +131,12 @@ struct Speedtest {
     start: Instant,
     total_ms: u128,
     test_no: u32,
-    stmt: Option<Stmt>,
-    params: Params,
     hash: Hash,
     n_res_byte: u64,
     result: String,
 }
 
-impl Speedtest {
+impl Tester {
     fn random(&mut self) -> u32 {
         self.x = (self.x >> 1) ^ ((1u32.wrapping_add(!(self.x & 1))) & 0xd000_0001);
         self.y = self.y.wrapping_mul(1_103_515_245).wrapping_add(12345);
@@ -152,7 +169,6 @@ impl Speedtest {
         let ms = self.start.elapsed().as_millis();
         self.total_ms += ms;
         println!("{:4}.{:03}s", ms / 1000, ms % 1000);
-        self.stmt = None;
         self.test_no = 0;
     }
 
@@ -175,7 +191,7 @@ impl Speedtest {
     }
 
     /// `sqlite3_exec` equivalent: run a script, discarding any rows.
-    fn exec(&mut self, sql: &str) {
+    fn exec(&mut self, db: &mut Connection, sql: &str) {
         // A result-returning PRAGMA (`integrity_check`) must actually run, as
         // it does under `sqlite3_exec`; `execute_batch` would treat it as a
         // setter and skip the work.
@@ -184,68 +200,47 @@ impl Speedtest {
             .get(..6)
             .is_some_and(|p| p.eq_ignore_ascii_case("PRAGMA"))
         {
-            self.db.query(sql).map(|_| ())
+            db.query(sql).map(|_| ())
         } else {
-            self.db.execute_batch(sql)
+            db.execute_batch(sql)
         };
         if let Err(e) = r {
             fatal(&format!("SQL error: {e}\n{sql}"));
         }
     }
 
-    fn prepare(&mut self, sql: &str) {
+    /// `sqlite3_prepare`: compile `sql` once for the whole test.
+    fn prepare<'c>(&mut self, db: &'c mut Connection, sql: &str) -> Stmt<'c> {
         let is_query = {
             let t = sql.trim_start().as_bytes();
             t.len() >= 6 && t[..6].eq_ignore_ascii_case(b"SELECT")
         };
-        self.stmt = Some(Stmt {
-            sql: sql.to_string(),
-            is_query,
-        });
-        self.params.positional.clear();
-    }
-
-    fn bind(&mut self, idx: usize, v: Value) {
-        let p = &mut self.params.positional;
-        if p.len() < idx {
-            p.resize(idx, Value::Null);
-        }
-        p[idx - 1] = v;
-    }
-
-    fn bind_int(&mut self, idx: usize, v: i64) {
-        self.bind(idx, Value::Integer(v));
-    }
-
-    fn bind_text(&mut self, idx: usize, v: &str) {
-        self.bind(idx, Value::Text(v.into()));
+        let st = db
+            .prepare_mut(sql)
+            .unwrap_or_else(|e| fatal(&format!("{sql}\nError: {e}")));
+        Stmt { st, is_query }
     }
 
     /// Step the current statement to completion, consuming every result
     /// column as text (as speedtest1 does via `sqlite3_column_text`).
-    fn run(&mut self) {
-        let stmt = self.stmt.as_ref().expect("no prepared statement");
+    fn run(&mut self, stmt: &mut Stmt) {
         self.result.clear();
-        if !stmt.is_query {
-            if let Err(e) = self.db.execute_params(&stmt.sql, &self.params) {
-                fatal(&format!("{}\nError: {e}", stmt.sql));
+        let Stmt { st, is_query } = stmt;
+        let sql = st.sql().to_string();
+        let fail = |e: graphitesql::Error| -> ! { fatal(&format!("{sql}\nError: {e}")) };
+        if !*is_query {
+            if let Err(e) = st.execute() {
+                fail(e);
             }
             return;
         }
-        let Speedtest {
-            db,
-            stmt,
-            params,
+        let Tester {
             verify,
             hash,
             n_res_byte,
             result,
             ..
         } = self;
-        let stmt = stmt.as_ref().expect("no prepared statement");
-        let fail = |e: graphitesql::Error| -> ! { fatal(&format!("{}\nError: {e}", stmt.sql)) };
-        let mut st = db.prepare(&stmt.sql).unwrap_or_else(|e| fail(e));
-        st.bind_params(params);
         let mut rows = st.query().unwrap_or_else(|e| fail(e));
         let mut buf = String::new();
         loop {
@@ -419,71 +414,87 @@ fn est_square_root(x: i32) -> i32 {
 
 /// `testset_main` of speedtest1.c (default options: no NOT NULL, `UNIQUE`
 /// instead of `PRIMARY KEY`, rowid tables, no TEMP tables).
-fn testset_main(g: &mut Speedtest) {
+fn testset_main(s: &mut Speedtest) {
+    let Speedtest { db, t: g } = s;
     let mut sz = g.sz_test * 500;
     let mut n = sz;
     let mut maxb = roundup_allones(sz);
     let mut znum = String::new();
 
     if g.begin_test(100, &format!("{n} INSERTs into table with no index")) {
-        g.exec("BEGIN");
-        g.exec("CREATE TABLE z1(a INTEGER , b INTEGER , c TEXT );");
-        g.prepare(&format!("INSERT INTO z1 VALUES(?1,?2,?3); --  {n} times"));
+        g.exec(db, "BEGIN");
+        g.exec(db, "CREATE TABLE z1(a INTEGER , b INTEGER , c TEXT );");
+        let mut st = g.prepare(
+            db,
+            &format!("INSERT INTO z1 VALUES(?1,?2,?3); --  {n} times"),
+        );
         for i in 1..=n {
             let x1 = swizzle(i, maxb);
-            g.bind_int(1, x1 as i64);
-            g.bind_int(2, i as i64);
-            g.bind_text(3, &name_of(x1));
-            g.run();
+            st.bind_int(1, x1 as i64);
+            st.bind_int(2, i as i64);
+            st.bind_text(3, &name_of(x1));
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     if g.begin_test(110, &format!("{n} ordered INSERTS with one index/PK")) {
-        g.exec("BEGIN");
-        g.exec("CREATE TABLE z2(a INTEGER  UNIQUE, b INTEGER , c TEXT ) ");
-        g.prepare(&format!("INSERT INTO z2 VALUES(?1,?2,?3); -- {n} times"));
+        g.exec(db, "BEGIN");
+        g.exec(
+            db,
+            "CREATE TABLE z2(a INTEGER  UNIQUE, b INTEGER , c TEXT ) ",
+        );
+        let mut st = g.prepare(
+            db,
+            &format!("INSERT INTO z2 VALUES(?1,?2,?3); -- {n} times"),
+        );
         for i in 1..=n {
             let x1 = swizzle(i, maxb);
-            g.bind_int(1, i as i64);
-            g.bind_int(2, x1 as i64);
-            g.bind_text(3, &name_of(x1));
-            g.run();
+            st.bind_int(1, i as i64);
+            st.bind_int(2, x1 as i64);
+            st.bind_text(3, &name_of(x1));
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     if g.begin_test(120, &format!("{n} unordered INSERTS with one index/PK")) {
-        g.exec("BEGIN");
-        g.exec("CREATE TABLE t3(a INTEGER  UNIQUE, b INTEGER , c TEXT ) ");
-        g.prepare(&format!("INSERT INTO t3 VALUES(?1,?2,?3); -- {n} times"));
+        g.exec(db, "BEGIN");
+        g.exec(
+            db,
+            "CREATE TABLE t3(a INTEGER  UNIQUE, b INTEGER , c TEXT ) ",
+        );
+        let mut st = g.prepare(
+            db,
+            &format!("INSERT INTO t3 VALUES(?1,?2,?3); -- {n} times"),
+        );
         for i in 1..=n {
             let x1 = swizzle(i, maxb);
-            g.bind_int(2, i as i64);
-            g.bind_int(1, x1 as i64);
-            g.bind_text(3, &name_of(x1));
-            g.run();
+            st.bind_int(2, i as i64);
+            st.bind_int(1, x1 as i64);
+            st.bind_text(3, &name_of(x1));
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     n = 25;
     if g.begin_test(130, &format!("{n} SELECTS, numeric BETWEEN, unindexed")) {
-        g.exec("BEGIN");
-        g.prepare(&format!(
+        g.exec(db, "BEGIN");
+        let mut st = g.prepare(db, &format!(
             "SELECT count(*), avg(b), sum(length(c)), group_concat(c) FROM z1\n WHERE b BETWEEN ?1 AND ?2; -- {n} times"
         ));
         for _ in 1..=n {
             let x1 = g.random() % maxb;
             let x2 = g.random() % 10 + sz / 5000 + x1;
-            g.bind_int(1, x1 as i32 as i64);
-            g.bind_int(2, x2 as i32 as i64);
-            g.run();
+            st.bind_int(1, x1 as i32 as i64);
+            st.bind_int(2, x2 as i32 as i64);
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
@@ -508,8 +519,8 @@ fn testset_main(g: &mut Speedtest) {
     for (num, title, sql) in like_tests {
         n = 10;
         if g.begin_test(num, &format!("{n} {title}")) {
-            g.exec("BEGIN");
-            g.prepare(&format!("{sql} -- {n} times"));
+            g.exec(db, "BEGIN");
+            let mut st = g.prepare(db, &format!("{sql} -- {n} times"));
             for i in 1..=n {
                 let _ = g.random();
                 // speedtest1 writes '%' + name, then overwrites the name's last
@@ -518,210 +529,223 @@ fn testset_main(g: &mut Speedtest) {
                 numbername(i, &mut pat);
                 pat.pop();
                 pat.push('%');
-                g.bind_text(1, &pat);
-                g.run();
+                st.bind_text(1, &pat);
+                g.run(&mut st);
             }
-            g.exec("COMMIT");
+            g.exec(db, "COMMIT");
             g.end_test();
         }
     }
 
     if g.begin_test(150, "CREATE INDEX five times") {
-        g.exec("BEGIN;");
-        g.exec("CREATE UNIQUE INDEX t1b ON z1(b);");
-        g.exec("CREATE INDEX t1c ON z1(c);");
-        g.exec("CREATE UNIQUE INDEX t2b ON z2(b);");
-        g.exec("CREATE INDEX t2c ON z2(c DESC);");
-        g.exec("CREATE INDEX t3bc ON t3(b,c);");
-        g.exec("COMMIT;");
+        g.exec(db, "BEGIN;");
+        g.exec(db, "CREATE UNIQUE INDEX t1b ON z1(b);");
+        g.exec(db, "CREATE INDEX t1c ON z1(c);");
+        g.exec(db, "CREATE UNIQUE INDEX t2b ON z2(b);");
+        g.exec(db, "CREATE INDEX t2c ON z2(c DESC);");
+        g.exec(db, "CREATE INDEX t3bc ON t3(b,c);");
+        g.exec(db, "COMMIT;");
         g.end_test();
     }
 
     n = sz / 5;
     if g.begin_test(160, &format!("{n} SELECTS, numeric BETWEEN, indexed")) {
-        g.exec("BEGIN");
-        g.prepare(&format!(
+        g.exec(db, "BEGIN");
+        let mut st = g.prepare(db, &format!(
             "SELECT count(*), avg(b), sum(length(c)), group_concat(a) FROM z1\n WHERE b BETWEEN ?1 AND ?2; -- {n} times"
         ));
         for _ in 1..=n {
             let x1 = g.random() % maxb;
             let x2 = g.random() % 10 + sz / 5000 + x1;
-            g.bind_int(1, x1 as i32 as i64);
-            g.bind_int(2, x2 as i32 as i64);
-            g.run();
+            st.bind_int(1, x1 as i32 as i64);
+            st.bind_int(2, x2 as i32 as i64);
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     n = sz / 5;
     if g.begin_test(161, &format!("{n} SELECTS, numeric BETWEEN, PK")) {
-        g.exec("BEGIN");
-        g.prepare(&format!(
+        g.exec(db, "BEGIN");
+        let mut st = g.prepare(db, &format!(
             "SELECT count(*), avg(b), sum(length(c)), group_concat(a) FROM z2\n WHERE a BETWEEN ?1 AND ?2; -- {n} times"
         ));
         for _ in 1..=n {
             let x1 = g.random() % maxb;
             let x2 = g.random() % 10 + sz / 5000 + x1;
-            g.bind_int(1, x1 as i32 as i64);
-            g.bind_int(2, x2 as i32 as i64);
-            g.run();
+            st.bind_int(1, x1 as i32 as i64);
+            st.bind_int(2, x2 as i32 as i64);
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     n = sz / 5;
     if g.begin_test(170, &format!("{n} SELECTS, text BETWEEN, indexed")) {
-        g.exec("BEGIN");
-        g.prepare(&format!(
+        g.exec(db, "BEGIN");
+        let mut st = g.prepare(db, &format!(
             "SELECT count(*), avg(b), sum(length(c)), group_concat(a) FROM z1\n WHERE c BETWEEN ?1 AND (?1||'~'); -- {n} times"
         ));
         for i in 1..=n {
             let x1 = swizzle(i, maxb);
             znum.clear();
             numbername(x1, &mut znum);
-            g.bind_text(1, &znum);
-            g.run();
+            st.bind_text(1, &znum);
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     n = sz;
     if g.begin_test(180, &format!("{n} INSERTS with three indexes")) {
-        g.exec("BEGIN");
-        g.exec("CREATE TABLE t4(\n  a INTEGER  UNIQUE,\n  b INTEGER ,\n  c TEXT \n) ");
-        g.exec("CREATE INDEX t4b ON t4(b)");
-        g.exec("CREATE INDEX t4c ON t4(c)");
-        g.exec("INSERT INTO t4 SELECT * FROM z1");
-        g.exec("COMMIT");
+        g.exec(db, "BEGIN");
+        g.exec(
+            db,
+            "CREATE TABLE t4(\n  a INTEGER  UNIQUE,\n  b INTEGER ,\n  c TEXT \n) ",
+        );
+        g.exec(db, "CREATE INDEX t4b ON t4(b)");
+        g.exec(db, "CREATE INDEX t4c ON t4(c)");
+        g.exec(db, "INSERT INTO t4 SELECT * FROM z1");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     if g.begin_test(190, "DELETE and REFILL one table") {
-        g.exec("DELETE FROM z2;");
-        g.exec("INSERT INTO z2 SELECT * FROM z1;");
+        g.exec(db, "DELETE FROM z2;");
+        g.exec(db, "INSERT INTO z2 SELECT * FROM z1;");
         g.end_test();
     }
 
     if g.begin_test(200, "VACUUM") {
-        g.exec("VACUUM");
+        g.exec(db, "VACUUM");
         g.end_test();
     }
 
     if g.begin_test(210, "ALTER TABLE ADD COLUMN, and query") {
-        g.exec("ALTER TABLE z2 ADD COLUMN d INT DEFAULT 123");
-        g.exec("SELECT sum(d) FROM z2");
+        g.exec(db, "ALTER TABLE z2 ADD COLUMN d INT DEFAULT 123");
+        g.exec(db, "SELECT sum(d) FROM z2");
         g.end_test();
     }
 
     n = sz / 5;
     if g.begin_test(230, &format!("{n} UPDATES, numeric BETWEEN, indexed")) {
-        g.exec("BEGIN");
-        g.prepare(&format!(
-            "UPDATE z2 SET d=b*2 WHERE b BETWEEN ?1 AND ?2; -- {n} times"
-        ));
+        g.exec(db, "BEGIN");
+        let mut st = g.prepare(
+            db,
+            &format!("UPDATE z2 SET d=b*2 WHERE b BETWEEN ?1 AND ?2; -- {n} times"),
+        );
         for _ in 1..=n {
             let x1 = g.random() % maxb;
             let x2 = g.random() % 10 + sz / 5000 + x1;
-            g.bind_int(1, x1 as i32 as i64);
-            g.bind_int(2, x2 as i32 as i64);
-            g.run();
+            st.bind_int(1, x1 as i32 as i64);
+            st.bind_int(2, x2 as i32 as i64);
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     n = sz;
     if g.begin_test(240, &format!("{n} UPDATES of individual rows")) {
-        g.exec("BEGIN");
-        g.prepare(&format!("UPDATE z2 SET d=b*3 WHERE a=?1; -- {n} times"));
+        g.exec(db, "BEGIN");
+        let mut st = g.prepare(db, &format!("UPDATE z2 SET d=b*3 WHERE a=?1; -- {n} times"));
         for _ in 1..=n {
             let x1 = g.random() % sz + 1;
-            g.bind_int(1, x1 as i32 as i64);
-            g.run();
+            st.bind_int(1, x1 as i32 as i64);
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     if g.begin_test(250, &format!("One big UPDATE of the whole {sz}-row table")) {
-        g.exec("UPDATE z2 SET d=b*4");
+        g.exec(db, "UPDATE z2 SET d=b*4");
         g.end_test();
     }
 
     if g.begin_test(260, "Query added column after filling") {
-        g.exec("SELECT sum(d) FROM z2");
+        g.exec(db, "SELECT sum(d) FROM z2");
         g.end_test();
     }
 
     n = sz / 5;
     if g.begin_test(270, &format!("{n} DELETEs, numeric BETWEEN, indexed")) {
-        g.exec("BEGIN");
-        g.prepare(&format!(
-            "DELETE FROM z2 WHERE b BETWEEN ?1 AND ?2; -- {n} times"
-        ));
+        g.exec(db, "BEGIN");
+        let mut st = g.prepare(
+            db,
+            &format!("DELETE FROM z2 WHERE b BETWEEN ?1 AND ?2; -- {n} times"),
+        );
         for _ in 1..=n {
             let x1 = g.random() % maxb + 1;
             let x2 = g.random() % 10 + sz / 5000 + x1;
-            g.bind_int(1, x1 as i32 as i64);
-            g.bind_int(2, x2 as i32 as i64);
-            g.run();
+            st.bind_int(1, x1 as i32 as i64);
+            st.bind_int(2, x2 as i32 as i64);
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     n = sz;
     if g.begin_test(280, &format!("{n} DELETEs of individual rows")) {
-        g.exec("BEGIN");
-        g.prepare(&format!("DELETE FROM t3 WHERE a=?1; -- {n} times"));
+        g.exec(db, "BEGIN");
+        let mut st = g.prepare(db, &format!("DELETE FROM t3 WHERE a=?1; -- {n} times"));
         for _ in 1..=n {
             let x1 = g.random() % sz + 1;
-            g.bind_int(1, x1 as i32 as i64);
-            g.run();
+            st.bind_int(1, x1 as i32 as i64);
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     if g.begin_test(290, &format!("Refill two {sz}-row tables using REPLACE")) {
-        g.exec("REPLACE INTO z2(a,b,c) SELECT a,b,c FROM z1");
-        g.exec("REPLACE INTO t3(a,b,c) SELECT a,b,c FROM z1");
+        g.exec(db, "REPLACE INTO z2(a,b,c) SELECT a,b,c FROM z1");
+        g.exec(db, "REPLACE INTO t3(a,b,c) SELECT a,b,c FROM z1");
         g.end_test();
     }
 
     if g.begin_test(300, &format!("Refill a {sz}-row table using (b&1)==(a&1)")) {
-        g.exec("DELETE FROM z2;");
-        g.exec("INSERT INTO z2(a,b,c)\n SELECT a,b,c FROM z1  WHERE (b&1)==(a&1);");
-        g.exec("INSERT INTO z2(a,b,c)\n SELECT a,b,c FROM z1  WHERE (b&1)<>(a&1);");
+        g.exec(db, "DELETE FROM z2;");
+        g.exec(
+            db,
+            "INSERT INTO z2(a,b,c)\n SELECT a,b,c FROM z1  WHERE (b&1)==(a&1);",
+        );
+        g.exec(
+            db,
+            "INSERT INTO z2(a,b,c)\n SELECT a,b,c FROM z1  WHERE (b&1)<>(a&1);",
+        );
         g.end_test();
     }
 
     n = sz / 5;
     if g.begin_test(310, &format!("{n} four-ways joins")) {
-        g.exec("BEGIN");
-        g.prepare(
+        g.exec(db, "BEGIN");
+        let mut st = g.prepare(
+            db,
             "SELECT z1.c FROM z1, z2, t3, t4\n WHERE t4.a BETWEEN ?1 AND ?2\n   AND t3.a=t4.b\n   AND z2.a=t3.b\n   AND z1.c=z2.c;",
         );
         for _ in 1..=n {
             let x1 = g.random() % sz + 1;
             let x2 = g.random() % 10 + x1 + 4;
-            g.bind_int(1, x1 as i32 as i64);
-            g.bind_int(2, x2 as i32 as i64);
-            g.run();
+            st.bind_int(1, x1 as i32 as i64);
+            st.bind_int(2, x2 as i32 as i64);
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     if g.begin_test(320, "subquery in result set") {
-        g.prepare(
+        let mut st = g.prepare(
+            db,
             "SELECT sum(a), max(c),\n       avg((SELECT a FROM z2 WHERE 5+z2.b=z1.b) AND rowid<?1), max(c)\n FROM z1 WHERE rowid<?1;",
         );
-        g.bind_int(1, (est_square_root(g.sz_test as i32) * 50) as i64);
-        g.run();
+        st.bind_int(1, (est_square_root(g.sz_test as i32) * 50) as i64);
+        g.run(&mut st);
         g.end_test();
     }
 
@@ -729,66 +753,66 @@ fn testset_main(g: &mut Speedtest) {
     n = sz;
     maxb = roundup_allones(sz / 3);
     if g.begin_test(400, &format!("{n} REPLACE ops on an IPK")) {
-        g.exec("BEGIN");
-        g.exec("CREATE TABLE t5(a INTEGER PRIMARY KEY, b );");
-        g.prepare(&format!("REPLACE INTO t5 VALUES(?1,?2); --  {n} times"));
+        g.exec(db, "BEGIN");
+        g.exec(db, "CREATE TABLE t5(a INTEGER PRIMARY KEY, b );");
+        let mut st = g.prepare(db, &format!("REPLACE INTO t5 VALUES(?1,?2); --  {n} times"));
         for i in 1..=n {
             let x1 = swizzle(i, maxb);
-            g.bind_int(1, x1 as i64);
-            g.bind_text(2, &name_of(i));
-            g.run();
+            st.bind_int(1, x1 as i64);
+            st.bind_text(2, &name_of(i));
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     if g.begin_test(410, &format!("{n} SELECTS on an IPK")) {
-        g.prepare(&format!("SELECT b FROM t5 WHERE a=?1; --  {n} times"));
+        let mut st = g.prepare(db, &format!("SELECT b FROM t5 WHERE a=?1; --  {n} times"));
         for i in 1..=n {
             let x1 = swizzle(i, maxb);
-            g.bind_int(1, x1 as i64);
-            g.run();
+            st.bind_int(1, x1 as i64);
+            g.run(&mut st);
         }
         g.end_test();
     }
 
     if g.begin_test(500, &format!("{n} REPLACE on TEXT PK")) {
-        g.exec("BEGIN");
-        g.exec("CREATE TABLE t6(a TEXT PRIMARY KEY, b )WITHOUT ROWID;");
-        g.prepare(&format!("REPLACE INTO t6 VALUES(?1,?2); --  {n} times"));
+        g.exec(db, "BEGIN");
+        g.exec(db, "CREATE TABLE t6(a TEXT PRIMARY KEY, b )WITHOUT ROWID;");
+        let mut st = g.prepare(db, &format!("REPLACE INTO t6 VALUES(?1,?2); --  {n} times"));
         for i in 1..=n {
             let x1 = swizzle(i, maxb);
-            g.bind_int(2, i as i64);
-            g.bind_text(1, &name_of(x1));
-            g.run();
+            st.bind_int(2, i as i64);
+            st.bind_text(1, &name_of(x1));
+            g.run(&mut st);
         }
-        g.exec("COMMIT");
+        g.exec(db, "COMMIT");
         g.end_test();
     }
 
     if g.begin_test(510, &format!("{n} SELECTS on a TEXT PK")) {
-        g.prepare(&format!("SELECT b FROM t6 WHERE a=?1; --  {n} times"));
+        let mut st = g.prepare(db, &format!("SELECT b FROM t6 WHERE a=?1; --  {n} times"));
         for i in 1..=n {
             let x1 = swizzle(i, maxb);
-            g.bind_text(1, &name_of(x1));
-            g.run();
+            st.bind_text(1, &name_of(x1));
+            g.run(&mut st);
         }
         g.end_test();
     }
 
     if g.begin_test(520, &format!("{n} SELECT DISTINCT")) {
-        g.exec("SELECT DISTINCT b FROM t5;");
-        g.exec("SELECT DISTINCT b FROM t6;");
+        g.exec(db, "SELECT DISTINCT b FROM t5;");
+        g.exec(db, "SELECT DISTINCT b FROM t6;");
         g.end_test();
     }
 
     if g.begin_test(980, "PRAGMA integrity_check") {
-        g.exec("PRAGMA integrity_check");
+        g.exec(db, "PRAGMA integrity_check");
         g.end_test();
     }
 
     if g.begin_test(990, "ANALYZE") {
-        g.exec("ANALYZE");
+        g.exec(db, "ANALYZE");
         g.end_test();
     }
 }
@@ -862,28 +886,28 @@ fn main() {
     let db = db.unwrap_or_else(|e| fatal(&format!("Cannot open database: {e}")));
     let mut g = Speedtest {
         db,
-        sz_test: size.max(1),
-        verify,
-        skip,
-        only,
-        x: 0,
-        y: 0,
-        start: Instant::now(),
-        total_ms: 0,
-        test_no: 0,
-        stmt: None,
-        params: Params::default(),
-        hash: Hash::new(),
-        n_res_byte: 0,
-        result: String::new(),
+        t: Tester {
+            sz_test: size.max(1),
+            verify,
+            skip,
+            only,
+            x: 0,
+            y: 0,
+            start: Instant::now(),
+            total_ms: 0,
+            test_no: 0,
+            hash: Hash::new(),
+            n_res_byte: 0,
+            result: String::new(),
+        },
     };
     if let Some(path) = output {
         match std::fs::File::create(&path) {
-            Ok(f) => g.hash.out = Some(std::io::BufWriter::new(f)),
+            Ok(f) => g.t.hash.out = Some(std::io::BufWriter::new(f)),
             Err(e) => fatal(&format!("cannot open \"{path}\" for writing: {e}")),
         }
     }
     println!("       Begin testset \"main\"");
     testset_main(&mut g);
-    g.final_report();
+    g.t.final_report();
 }
