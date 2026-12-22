@@ -130,13 +130,12 @@ contents. Accepted divergences: free-page reuse order, `change_counter` /
 deletions.
 
 Not matched on purpose (oracle-build quirks): ICU-style Unicode `LIKE` case
-folding (graphitesql is ASCII-only, like documented SQLite), the
-`utc`/`localtime` modifiers' timezone dependence, the read-only
+folding (graphitesql is ASCII-only, like documented SQLite), the read-only
 `sqlite_dbpage` write refusal, and `function_list`/`collation_list` listing the
-build's extensions.
+build's extensions. The `utc`/`localtime` modifiers follow the process time
+zone as glibc's `localtime_r` does (`TZ`, `/etc/localtime`, TZif files and
+POSIX strings) with the `std` feature; without `std` they compute in UTC.
 
-Remaining divergences to close: a `DEFAULT -0x8000000000000000` column is
-accepted at CREATE (SQLite errors when the expression is compiled, at INSERT);
-`INSERT … RETURNING sum(a), zzz` reports the aggregate misuse before the missing
-column; an unknown schema prefix on `PRAGMA x.table_list` gives no error; the
-CLI's stdout/stderr interleaving differs when both go to the same stream.
+Remaining divergences to close: the CLI does not print the rows a statement
+produced before a run-time error (it needs row-by-row stepping; see the
+ignored tests in `tests/cli_streaming.rs`).

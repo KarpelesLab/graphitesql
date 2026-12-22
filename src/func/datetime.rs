@@ -5,9 +5,13 @@
 //! milliseconds (`ijd = JD * 86_400_000`), exactly as upstream does, so the
 //! arithmetic — and therefore the formatted output — matches `sqlite3`.
 //!
-//! Everything is computed in **UTC**. The `localtime`/`utc` modifiers require a
-//! timezone database, which graphitesql intentionally does not depend on; they
-//! behave as SQLite does when the process timezone is UTC (the value is
+//! Values are UTC. The `localtime` / `utc` modifiers convert with the process
+//! time zone exactly as SQLite's `toLocaltime` does with `localtime_r`: with
+//! the `std` feature the zone follows `TZ` and `/etc/localtime` the way glibc
+//! resolves them, read from the system zoneinfo (TZif files and POSIX `TZ`
+//! strings; see the `tz` module), including SQLite's mapping of years outside
+//! 1970..2037 into an equivalent year. Without `std` there is no zone
+//! database, and they behave as SQLite does in a UTC process (the value is
 //! renormalized but not shifted). All other behavior mirrors SQLite, and the
 //! results are verified differentially against the real `sqlite3` CLI.
 //!
@@ -538,24 +542,55 @@ fn parse_date_or_time(z: &str, p: &mut DateTime) -> bool {
     }
 }
 
-/// Port of `toLocaltime` for a process running in UTC: the value is not
-/// shifted, but its fields are re-derived exactly as the C code does.
+/// The broken-down local time of Unix time `t` (`localtime_r`): with `std`,
+/// in the process time zone (see [`super::tz`]); without it, in UTC.
+/// Returns `(year, month, day, hour, minute, second)`.
+fn os_localtime(t: i64) -> (i64, i32, i32, i32, i32, i32) {
+    #[cfg(feature = "std")]
+    let t = t + super::tz::utc_offset(t);
+    let days = t.div_euclid(86_400);
+    let secs = t.rem_euclid(86_400) as i32;
+    // Civil-from-days (proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as i32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as i32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d, secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+/// Port of `toLocaltime`: shift a UTC value to local time. Like SQLite, a
+/// value outside 1970-01-01 .. 2038-01-18 is first mapped into an equivalent
+/// year (`2000 + Y%4`), converted, and the year mapped back.
 fn to_localtime(p: &mut DateTime) {
     p.compute_jd();
     if !valid_julian_day(p.ijd) {
+        // There is no local time for a date that is out of range.
         p.datetime_error();
         return;
     }
-    let mut x = *p;
-    x.valid_ymd = false;
-    x.valid_hms = false;
-    x.compute_ymd_hms();
-    p.y = x.y;
-    p.m = x.m;
-    p.d = x.d;
-    p.h = x.h;
-    p.min = x.min;
-    p.s = (x.s as i32) as f64 + (p.ijd % 1000) as f64 * 0.001;
+    let (t, year_diff) = if p.ijd < 210_866_760_000_000 || p.ijd > 213_014_145_600_000 {
+        let mut x = *p;
+        x.compute_ymd_hms();
+        let diff = (2000 + x.y % 4) - x.y;
+        x.y += diff;
+        x.valid_jd = false;
+        x.compute_jd();
+        (x.ijd / 1000 - 210_866_760_000, diff)
+    } else {
+        (p.ijd / 1000 - 210_866_760_000, 0)
+    };
+    let (y, m, d, h, min, s) = os_localtime(t);
+    p.y = (y - year_diff as i64) as i32;
+    p.m = m;
+    p.d = d;
+    p.h = h;
+    p.min = min;
+    p.s = s as f64 + (p.ijd % 1000) as f64 * 0.001;
     p.valid_ymd = true;
     p.valid_hms = true;
     p.valid_jd = false;
@@ -696,14 +731,32 @@ fn parse_modifier(p: &mut DateTime, z: &str, idx: usize) -> bool {
                 false
             } else if z.eq_ignore_ascii_case("utc") {
                 if !p.is_utc {
-                    // In a UTC process the localtime->utc guess loop converges
-                    // immediately on the original Julian day.
+                    // Guess the UTC time whose local time is the value,
+                    // refining the guess at most three times.
                     let subsec = p.subsec;
                     p.compute_jd();
-                    let guess = p.ijd;
-                    if !valid_julian_day(guess) {
-                        p.datetime_error();
-                        return true;
+                    let orig = p.ijd;
+                    let mut guess = orig;
+                    let mut err = 0i64;
+                    let mut cnt = 0;
+                    loop {
+                        guess = guess.wrapping_sub(err);
+                        let mut new = DateTime {
+                            ijd: guess,
+                            valid_jd: true,
+                            ..DateTime::default()
+                        };
+                        to_localtime(&mut new);
+                        if new.is_error {
+                            p.datetime_error();
+                            return true;
+                        }
+                        new.compute_jd();
+                        err = new.ijd.wrapping_sub(orig);
+                        if err == 0 || cnt >= 3 {
+                            break;
+                        }
+                        cnt += 1;
                     }
                     *p = DateTime {
                         ijd: guess,

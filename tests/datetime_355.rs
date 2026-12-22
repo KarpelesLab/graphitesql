@@ -1,5 +1,5 @@
 //! SQLite 3.55 date/time semantics, compared byte-for-byte against the sqlite3
-//! CLI (run with `TZ=UTC`, the only timezone graphitesql models):
+//! CLI (both run with `TZ=UTC`):
 //!
 //! - `HH:MM` of `24:00[:00]` is midnight at the start of the next day
 //!   (`datetime('2000-01-01 24:00')` -> `2000-01-02 00:00:00`,

@@ -8,6 +8,8 @@ pub(crate) mod agg;
 pub mod datetime;
 pub mod json;
 pub mod ops;
+#[cfg(feature = "std")]
+mod tz;
 
 use crate::error::{Error, Result};
 use crate::value::Value;

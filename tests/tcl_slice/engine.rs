@@ -373,10 +373,34 @@ pub struct Gsql {
 const DB: &str = "test.db";
 
 /// The connection configuration the `sqlite3` shell applies.
-fn shell_config(c: &Connection) {
+fn shell_config(c: &mut Connection) {
     c.set_defensive(true);
     c.set_dqs_dml(false);
     c.set_dqs_ddl(false);
+    // SQLite's tester (`load_static_extension db strdup`, and the 3.55 shell
+    // built in) registers `ext/misc/strdup.c`'s `strdup(X)`: NULL and BLOB
+    // values come back unchanged; anything else as its text up to the first
+    // NUL (`sqlite3_value_text` + `strlen`), so numbers come back as text.
+    c.register_function("strdup", |args| {
+        use graphitesql::exec::eval::to_text;
+        if args.len() != 1 {
+            return Err(graphitesql::Error::Error(
+                "wrong number of arguments to function strdup()".into(),
+            ));
+        }
+        Ok(match &args[0] {
+            Value::Null => Value::Null,
+            Value::Blob(b) => Value::Blob(b.clone()),
+            v => {
+                let t = match v {
+                    Value::Text(t) => t.as_bytes().to_vec(),
+                    v => to_text(v).into_bytes(),
+                };
+                let n = t.iter().position(|&b| b == 0).unwrap_or(t.len());
+                Value::Text(graphitesql::Text::from_bytes(t[..n].to_vec()))
+            }
+        })
+    });
 }
 
 fn errmsg(e: &graphitesql::Error) -> String {
@@ -458,7 +482,7 @@ impl Gsql {
         self.conn = c.ok();
         // The oracle is the sqlite3 shell, which runs in defensive mode
         // with no double-quoted string literals.
-        if let Some(c) = &self.conn {
+        if let Some(c) = &mut self.conn {
             shell_config(c);
         }
     }
@@ -597,7 +621,7 @@ impl Engine for Gsql {
 
     fn memory(&mut self) {
         self.conn = Connection::open_memory().ok();
-        if let Some(c) = &self.conn {
+        if let Some(c) = &mut self.conn {
             shell_config(c);
         }
     }
