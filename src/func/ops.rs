@@ -503,22 +503,22 @@ fn utf8_read_multi(z: &[u8], i: &mut usize, lead: u32) -> u32 {
 
 /// `strcspn(z + from, {a, b})` stopping at the terminator too: the index of
 /// the first byte at or after `from` that is `a` or `b`, or `None` if the
-/// string ends (slice end or NUL byte) first. Scans eight bytes at a time.
+/// string ends (slice end or NUL byte) first. Scans sixteen bytes at a time.
 #[inline]
 fn find_either(z: &[u8], from: usize, a: u8, b: u8) -> Option<usize> {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let has_zero = |x: u64| x.wrapping_sub(LO) & !x & HI;
-    let (ma, mb) = (LO * u64::from(a), LO * u64::from(b));
     let mut i = from;
-    while i + 8 <= z.len() {
-        let mut w = [0u8; 8];
-        w.copy_from_slice(&z[i..i + 8]);
-        let x = u64::from_le_bytes(w);
-        if has_zero(x) | has_zero(x ^ ma) | has_zero(x ^ mb) != 0 {
-            break;
+    // Sixteen bytes at a time, in a form the compiler turns into vector
+    // compares and a byte mask (`strcspn` does the same in libc).
+    while let Some(chunk) = z.get(i..i + 16) {
+        let mut m = 0u32;
+        for (k, &c) in chunk.iter().enumerate() {
+            m |= u32::from((c == a) | (c == b) | (c == 0)) << k;
         }
-        i += 8;
+        if m != 0 {
+            let j = i + m.trailing_zeros() as usize;
+            return if z[j] == 0 { None } else { Some(j) };
+        }
+        i += 16;
     }
     while let Some(&c) = z.get(i) {
         if c == a || c == b {
