@@ -43,64 +43,63 @@ grammar sweep (`tests/parser_parity.rs`) and SQLite's own TCL suite
 
 ## 3. Remaining work
 
-State as of 2026-12-22: one engine on SQLite's bytecode; every TCL-suite case
+State as of 2026-12-24: one engine on SQLite's bytecode; every TCL-suite case
 and every grammar-sweep case on the CI seeds matches sqlite3 3.55.0; pages,
-WAL frames and journals are byte-identical; the nightly multi-process Stress
-workflow passes.
+WAL frames and journals are byte-identical; SQLite's byte-range lock protocol
+(through the in-house `oscall` crate) lets graphitesql and sqlite3 processes
+share rollback-journal databases; the nightly multi-process Stress workflow
+passes; Linux release CLIs are static, libc-free `fullrust` builds.
 
 ### 3.1 Performance
 
-- **speedtest1** *(M)* — whole run ≈0.9× SQLite's wall time but ≈1.4×
-  its user-mode cycles; read-only tests are 1.07–1.23× SQLite's cycles, test
-  520 (SELECT DISTINCT via an ephemeral index) 1.59×. Open: b-tree
-  insert/balance (≈2× SQLite's work), `LIKE` matching, WAL-mode page lookups
-  (no wal-index hash; WAL reads bypass the page cache) *(in progress)*.
+- **speedtest1** *(M)* — ≈1.0-1.1x SQLite's wall time, ≈1.4x its user
+  cycles. Read-only and LIKE tests are at or near parity; bulk-write tests
+  (180, 190, 230, 250, 290, 300, 520) are 2.3-2.8x SQLite's instructions:
+  b-tree insert/balance, cursor seeks after writes, per-cursor free-space
+  cache, journal re-reads *(in progress)*.
 
 ### 3.2 Storage
 
-- **C9b byte-range locks** — a cross-process writer holds an OS-exclusive lock
-  for the whole transaction (blocking readers) instead of SQLite's byte-range
-  RESERVED lock; `std` cannot express byte-range locks. Documented limitation
-  unless an FFI path is accepted. Related: `open` waits for another process's
-  writer to finish, where SQLite defers that wait to the first statement.
-- A connection in another process that never opened the `-wal` does not keep
-  the last closer from deleting it (SQLite would keep the log; safe, since that
-  connection re-opens by path).
+- **WAL interop with sqlite3 processes** — needs a SQLite-compatible `-shm`
+  wal-index (shared header, read marks, WAL locks). Blocked on `oscall`:
+  its file mappings refuse atomic views of a regular file (`as_atomic_*`
+  returns `None`), and graphitesql may not use `unsafe`. Needs an opt-in
+  `oscall` API for atomic access to a shared read-write file mapping.
+  Until then a graphitesql WAL writer gets BUSY while a sqlite3 WAL
+  connection is open, and sqlite3 cannot see graphitesql's WAL readers.
+- `open` reads the schema eagerly, so it waits (up to 5 s) while another
+  process holds PENDING/EXCLUSIVE; SQLite defers this to the first statement.
+- macOS: whether `oscall`'s OFD locks conflict with sqlite3's POSIX record
+  locks is unverified (Linux is verified).
 
 ### 3.3 Extensions
 
-- **Collations** — SQLite refuses to replace or remove a collation while
-  statements run (`SQLITE_BUSY` "unable to delete/modify collation sequence due
-  to active statements"); registering a collation re-enables an index disabled
-  for lacking it before the schema reloads; the C API's collation-needed
-  callback fires at the first step (prepare is lazy), not at prepare.
-- **Authorizer** — callbacks from a virtual-table module's internal SQL (fired
-  when SQLite re-prepares the module's cached statements).
+- **Sessions** — no changeset iterator API (`sqlite3changeset_start*`);
+  streamed input is read whole before processing; `Changegroup` lacks
+  patchsets and schema checks *(in progress)*.
+- **Authorizer** — connect-time callbacks of a virtual table land after the
+  outer statement's instead of among them; DENY on FTS internal statements
+  is ignored *(in progress)*.
 - **`unicode` feature** — opt-in full-Unicode `upper()`/`lower()`/`LIKE`
-  folding (the default build folds ASCII only, like sqlite3).
+  folding (kept by decision; the default build folds ASCII only, like
+  sqlite3).
 
 ### 3.4 API
 
-- `Statement` lacks `sqlite3_stmt_readonly`; a SELECT whose virtual table
-  writes (FTS3 `optimize()`) works through `execute()` but not `query()`;
-  EXPLAIN listings and shared-cache statements run to completion before
-  their rows are handed out.
+- EXPLAIN listings and shared-cache statements run to completion before
+  their rows are handed out (nothing observable depends on it).
 
 ### 3.5 Testing
 
 - A coverage-guided fuzzer once a no-dependency path exists (today:
   `tests/fuzz_corruption.rs`, `tests/fuzz_sql.rs`).
-- The grammar sweep on seeds outside CI's seven still finds ≈3 error-order
-  divergences per 3000 statements (literal-operand carets, `OVER "w"` quoted
-  window names, CREATE VIEW deferred errors).
+- The grammar sweep on seeds outside CI's fifteen still finds ≈15
+  error-order/caret divergences over 30 seeds *(in progress)*.
 
-### 3.6 Open decisions
+### 3.6 Decisions
 
-- Huge-argument `sin`/`cos` last-ulp differences vs glibc: accept, or
-  reimplement glibc's libm.
-- `sqlite_dbpage` INSERT past EOF (needs a no-truncate pager path): parked as
-  low value.
-- Session streaming `xInput`/`xOutput`: effectively won't-do.
+- Huge-argument `sin`/`cos` last-ulp differences vs glibc: accepted
+  (2026-12-23); graphitesql does not port glibc's libm.
 
 ---
 
