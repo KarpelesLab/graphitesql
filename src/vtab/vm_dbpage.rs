@@ -181,12 +181,9 @@ impl DbpageTable {
         let w = ctx.writer(i_db)?;
         match image {
             Some(bytes) => {
-                if pgno == 1 {
-                    // The header fields the pager restamps at commit come
-                    // from the new image.
-                    *w.header_mut() = crate::format::header::DatabaseHeader::parse(&bytes)?;
-                }
-                w.write_page(pgno, bytes)?;
+                // The page may lie past the end of the database: the file
+                // grows to it, the b-tree page count stays.
+                w.write_raw_page(pgno, bytes)?;
                 self.pgno_trunc.set(0);
             }
             None => {

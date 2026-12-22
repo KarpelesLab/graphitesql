@@ -172,6 +172,15 @@ pub struct WritePager {
     /// Logical page count including not-yet-flushed allocations. A `Cell` for
     /// the same statement-boundary refresh reason as [`disk_pages`](Self::disk_pages).
     page_count: Cell<u32>,
+    /// `sqlite_dbpage`'s pager-level truncation (`sqlite3PagerTruncateImage`
+    /// called from `dbpageSync`): the file is cut to this many pages at
+    /// commit, while the b-tree page count (the header's) is left alone.
+    image_trunc: Cell<Option<u32>>,
+    /// Page 1 was overwritten with a raw image by `sqlite_dbpage` when the
+    /// b-tree page count was this: the image's in-header page count then
+    /// stands at commit (SQLite's b-tree only rewrites it when its own page
+    /// count moves).
+    raw_page1: Cell<Option<u32>>,
     overlay: Overlay,
     /// The `-wal` file handle, when one was supplied (file-backed databases).
     wal_file: Option<Box<dyn File>>,
@@ -439,6 +448,17 @@ const WAL_FRAME_HDR_LEN: usize = 24;
 /// next append offset, running checksum)`.
 type AppendedFrame = (u32, u32, Vec<u8>, u64, (u32, u32));
 
+/// `lockBtree`'s page count: the in-header one when it is valid (written by
+/// the transaction that set the change counter) and within the file, else
+/// the file's.
+fn logical_page_count(header: &DatabaseHeader, file_pages: u32) -> u32 {
+    if header.size_in_pages_valid() && header.size_in_pages <= file_pages {
+        header.size_in_pages
+    } else {
+        file_pages
+    }
+}
+
 impl WritePager {
     /// Open an existing database file for writing. Replays the journal first if a
     /// previous commit was interrupted.
@@ -509,7 +529,8 @@ impl WritePager {
         }
         // (An error above drops `file`, which releases its lock.)
         let _ = file.unlock(LockLevel::Unlocked);
-        let page_count = wal.as_ref().map(|w| w.db_size.get()).unwrap_or(pages);
+        let page_count =
+            logical_page_count(&header, wal.as_ref().map_or(pages, |w| w.db_size.get()));
         let opened = u64::from(wal.is_some());
         let mode_epoch = file.foreign_epoch();
         let wal = match wal {
@@ -524,6 +545,8 @@ impl WritePager {
             page_size,
             disk_pages: Cell::new(pages),
             page_count: Cell::new(page_count),
+            image_trunc: Cell::new(None),
+            raw_page1: Cell::new(None),
             overlay: Overlay::new(),
             wal_file: with_presence(wal_file),
             wal,
@@ -625,6 +648,8 @@ impl WritePager {
             page_size: page_size as usize,
             disk_pages: Cell::new(0),
             page_count: Cell::new(1),
+            image_trunc: Cell::new(None),
+            raw_page1: Cell::new(None),
             overlay: Overlay::new(),
             wal_file: with_presence(wal_file),
             wal: OnceCell::new(),
@@ -987,7 +1012,7 @@ impl WritePager {
             // logical count tracks the durable one.
             if let Some(pages) = self.main_file_page_count() {
                 self.disk_pages.set(pages);
-                self.page_count.set(pages);
+                self.page_count.set(self.disk_logical_page_count(pages));
             }
         }
     }
@@ -1003,6 +1028,32 @@ impl WritePager {
             return None;
         }
         Some((size / self.page_size as u64) as u32)
+    }
+
+    /// `lockBtree`'s corruption check: at a transaction boundary, the valid
+    /// in-header page count exceeds the pages the database holds (the
+    /// file's, or the WAL snapshot's) — e.g. after `sqlite_dbpage` cut it
+    /// below the b-tree. SQLite then fails every statement with
+    /// `SQLITE_CORRUPT` unless `writable_schema` is on.
+    pub fn header_overflows_file(&self) -> bool {
+        let disk = self
+            .wal
+            .get()
+            .map_or(self.disk_pages.get(), |w| w.db_size.get());
+        self.overlay.is_empty()
+            && disk > 0
+            && self.committed_header.size_in_pages_valid()
+            && self.committed_header.size_in_pages > disk
+    }
+
+    /// [`logical_page_count`] for a main file of `pages` pages, from the
+    /// header as it stands on disk now.
+    fn disk_logical_page_count(&self, pages: u32) -> u32 {
+        let mut head = [0u8; HEADER_LEN];
+        if pages == 0 || self.file.read_exact_at(&mut head, 0).is_err() {
+            return pages;
+        }
+        DatabaseHeader::parse(&head).map_or(pages, |h| logical_page_count(&h, pages))
     }
 
     /// Read the database change counter (page 1, bytes 24–27, big-endian) straight
@@ -1062,15 +1113,17 @@ impl WritePager {
         Ok(())
     }
 
-    /// `sqlite3PagerTruncateImage`: shrink the database to its first
-    /// `n_page` pages (the pages past them are dropped at commit). Used by
-    /// `sqlite_dbpage`'s deferred truncation.
+    /// `sqlite3PagerTruncateImage`: cut the database file to its first
+    /// `n_page` pages at commit (the staged pages past them are dropped).
+    /// Used by `sqlite_dbpage`'s deferred truncation. Only the pager's size
+    /// moves: the b-tree page count, and with it the in-header page count,
+    /// stays as it was — as in SQLite, a truncation below the b-tree's size
+    /// leaves a database that reads as corrupt.
     pub fn truncate_image(&mut self, n_page: u32) -> Result<()> {
-        if n_page == 0 || n_page >= self.page_count.get() {
+        if n_page == 0 {
             return Ok(());
         }
         self.acquire_write_intent()?;
-        self.page_count.set(n_page);
         let stale: Vec<u32> = self
             .overlay
             .keys()
@@ -1080,10 +1133,36 @@ impl WritePager {
         for p in stale {
             self.overlay.remove(&p);
         }
-        // The header's page count is restamped at commit; page 1 must be
-        // part of it.
-        let page1 = self.read_page(1)?;
-        self.overlay.insert(1, page1);
+        self.image_trunc.set(Some(n_page));
+        // The commit needs a staged page to run; page 1 joins it unchanged.
+        if !self.overlay.contains_key(&1) {
+            let page1 = self.read_page(1)?;
+            self.overlay.insert(1, page1);
+        }
+        Ok(())
+    }
+
+    /// `sqlite_dbpage`'s page write: stage the raw image `bytes` as page
+    /// `number`, which may lie past the end of the database (the file grows
+    /// to it at commit; the b-tree page count does not move). A page-1 image
+    /// brings its own header, but the commit still stamps the change counter
+    /// from the file's (`pager_write_changecounter`).
+    pub fn write_raw_page(&mut self, number: u32, bytes: Vec<u8>) -> Result<()> {
+        if number == 1 {
+            let mut h = DatabaseHeader::parse(&bytes)?;
+            self.write_page(1, bytes)?;
+            h.change_counter = self.header.change_counter;
+            self.header = h;
+            self.raw_page1.set(Some(self.page_count.get()));
+        } else {
+            self.write_page(number, bytes)?;
+        }
+        if let Some(t) = self.image_trunc.get()
+            && number > t
+        {
+            // A write past the truncation point grows the pager again.
+            self.image_trunc.set(Some(number));
+        }
         Ok(())
     }
 
@@ -1586,9 +1665,9 @@ impl WritePager {
             if let Some(mf) = self.main_file_page_count() {
                 self.disk_pages.set(mf);
             }
-            self.page_count.set(db);
             let p1 = self.read_page(1)?;
             let hdr = DatabaseHeader::parse(&p1)?;
+            self.page_count.set(logical_page_count(&hdr, db));
             // A commit leaves page 1 alone unless it changed it, so compare the
             // whole header, not the change counter.
             if hdr != self.header {
@@ -1606,7 +1685,7 @@ impl WritePager {
             let hdr = DatabaseHeader::parse(&head)?;
             let pages = self.main_file_page_count().unwrap_or(self.disk_pages.get());
             self.disk_pages.set(pages);
-            self.page_count.set(pages);
+            self.page_count.set(logical_page_count(&hdr, pages));
             self.adopt_committed_header(hdr);
         }
         Ok(())
@@ -2537,10 +2616,15 @@ impl WritePager {
         self.header = self.committed_header.clone();
         // The durable page count is the last WAL commit's in WAL mode, else the
         // main file's.
-        self.page_count.set(match self.wal.get() {
-            Some(w) => w.db_size.get(),
-            None => self.disk_pages.get(),
-        });
+        self.page_count.set(logical_page_count(
+            &self.committed_header,
+            match self.wal.get() {
+                Some(w) => w.db_size.get(),
+                None => self.disk_pages.get(),
+            },
+        ));
+        self.image_trunc.set(None);
+        self.raw_page1.set(None);
         self.savepoints.clear();
         self.release_locks();
     }
@@ -2644,7 +2728,9 @@ impl WritePager {
         }
         // Refresh header bookkeeping and re-stamp page 1.
         self.header.change_counter = self.header.change_counter.wrapping_add(1);
-        self.header.size_in_pages = self.page_count.get();
+        if self.raw_page1.take() != Some(self.page_count.get()) {
+            self.header.size_in_pages = self.page_count.get();
+        }
         self.header.version_valid_for = self.header.change_counter;
         self.header.sqlite_version_number = SQLITE_VERSION_NUMBER;
         self.restamp_page1()?;
@@ -2661,13 +2747,28 @@ impl WritePager {
         // 2. Write all dirty pages, then make sure the file is exactly sized:
         //    like `sqlite3PagerCommitPhaseOne`, truncate only a shrinking file
         //    (or extend one whose last page was not written).
+        //    The pager's size (`dbSize`) is the file's, grown by the pages
+        //    written past its end and by b-tree growth, cut by a b-tree shrink
+        //    (vacuum) or by `sqlite_dbpage`'s truncation; the b-tree's page
+        //    count may sit below it.
         let page_size = self.page_size as u64;
+        let mut top = 0u32;
         for (n, bytes) in self.overlay.iter() {
             self.file.write_all_at(bytes, (*n as u64 - 1) * page_size)?;
+            top = top.max(*n);
         }
         let (count, disk) = (self.page_count.get(), self.disk_pages.get());
-        if count < disk || (count > disk && !self.overlay.contains_key(&count)) {
-            let want = count as u64 * page_size;
+        let committed = logical_page_count(&self.committed_header, disk);
+        let mut pager_size = if count < committed {
+            count
+        } else {
+            disk.max(count).max(top)
+        };
+        if let Some(t) = self.image_trunc.take() {
+            pager_size = pager_size.min(t);
+        }
+        if pager_size != disk.max(top) {
+            let want = pager_size as u64 * page_size;
             if self.file.size()? != want {
                 self.file.truncate(want)?;
             }
@@ -2680,7 +2781,11 @@ impl WritePager {
             self.finalize_journal()?;
         }
 
-        self.disk_pages.set(self.page_count.get());
+        self.disk_pages.set(pager_size);
+        // The next transaction's b-tree reads its page count from the header
+        // (`lockBtree`).
+        self.page_count
+            .set(logical_page_count(&self.header, pager_size));
         // The header just became durable: it is now the committed state a later
         // ROLLBACK must restore to.
         self.committed_header = self.header.clone();
@@ -3059,6 +3164,19 @@ impl WritePager {
             self.rebuild_ptrmap()?;
         }
         let new_count = self.page_count.get();
+        // The pager's size (the commit frame's `nTruncate`): the snapshot's,
+        // grown by the pages written past it (`sqlite_dbpage`) and by b-tree
+        // growth, cut by a b-tree shrink or `sqlite_dbpage`'s truncation.
+        let snap_size = self.wal.get().map_or(new_count, |w| w.db_size.get());
+        let mut pager_size = if new_count < logical_page_count(&self.committed_header, snap_size) {
+            new_count
+        } else {
+            let top = self.overlay.keys().copied().max().unwrap_or(0);
+            snap_size.max(new_count).max(top)
+        };
+        if let Some(t) = self.image_trunc.take() {
+            pager_size = pager_size.min(t);
+        }
         // Page 1 goes into the log only when this transaction changed it —
         // staged it, edited the header, or resized the database (SQLite's
         // `allocateBtreePage`/`sqlite3BtreeUpdateMeta` dirty page 1 for those)
@@ -3068,7 +3186,7 @@ impl WritePager {
         let page1_dirty = self.overlay.contains_key(&1)
             || self.header != self.committed_header
             || new_count != self.committed_header.size_in_pages
-            || !self.overlay.keys().any(|&n| n <= new_count);
+            || !self.overlay.keys().any(|&n| n <= pager_size);
         if page1_dirty {
             let w = self.wal.get().expect("wal mode");
             let base = w
@@ -3077,7 +3195,9 @@ impl WritePager {
                 .unwrap_or(self.committed_header.change_counter);
             w.file_vers.set(Some(base));
             self.header.change_counter = base.wrapping_add(1);
-            self.header.size_in_pages = new_count;
+            if self.raw_page1.take() != Some(new_count) {
+                self.header.size_in_pages = new_count;
+            }
             self.header.version_valid_for = self.header.change_counter;
             self.header.sqlite_version_number = SQLITE_VERSION_NUMBER;
             self.restamp_page1()?;
@@ -3089,7 +3209,7 @@ impl WritePager {
         let pages: Vec<(u32, Rc<Vec<u8>>)> = self
             .overlay
             .iter()
-            .filter(|(k, _)| **k <= new_count)
+            .filter(|(k, _)| **k <= pager_size)
             .map(|(k, v)| (*k, v.clone()))
             .collect();
         let wal = self.wal.get_mut().expect("wal mode");
@@ -3146,7 +3266,7 @@ impl WritePager {
         let mut appended: Vec<AppendedFrame> = Vec::with_capacity(n);
         for (i, (page_no, data)) in pages.iter().enumerate() {
             // The last frame of the commit carries the post-commit db size.
-            let db_size = if i + 1 == n { new_count } else { 0 };
+            let db_size = if i + 1 == n { pager_size } else { 0 };
             let mut fhdr = [0u8; WAL_FRAME_HDR_LEN];
             fhdr[0..4].copy_from_slice(&page_no.to_be_bytes());
             fhdr[4..8].copy_from_slice(&db_size.to_be_bytes());
@@ -3175,7 +3295,10 @@ impl WritePager {
         });
         let snapshot = wal.adopt_latest();
         self.epoch.set(self.epoch.get().wrapping_add(1));
-        wal.db_size.set(new_count);
+        wal.db_size.set(pager_size);
+        self.raw_page1.set(None);
+        self.page_count
+            .set(logical_page_count(&self.header, pager_size));
         // The committed pages stay in the cache, as SQLite's dirty pages
         // become clean ones at commit: bring it to the new snapshot (which
         // drops their old versions), then add them.
@@ -3412,6 +3535,14 @@ impl WritePager {
                 mx_safe = m;
             }
             if n_backfill < mx_safe {
+                // A database larger than the file plus the log plus the
+                // pending-byte page is corrupt (`walCheckpoint`; a page
+                // `sqlite_dbpage` wrote far past the end gets here).
+                let n_req = full_db_size as u64 * page_size;
+                let n_size = self.file.size()?;
+                if n_size < n_req && n_size + 65536 + u64::from(mx) * page_size < n_req {
+                    return Err(Error::Corrupt("database disk image is malformed".into()));
+                }
                 // Copy each page's newest safe frame into the main file, skipping
                 // pages beyond the committed size (`iDbpage>mxPage`).
                 for (page_no, data) in index.with(|ix| ix.backfill_pages(mx_safe)) {
@@ -4272,7 +4403,7 @@ impl PageSource for WritePager {
             return n;
         }
         match self.wal.get() {
-            Some(w) if self.overlay.is_empty() => w.db_size.get(),
+            Some(w) if self.overlay.is_empty() => logical_page_count(&self.header, w.db_size.get()),
             _ => self.page_count.get(),
         }
     }

@@ -29,6 +29,7 @@ mod dqs;
 pub(crate) mod integrity;
 mod raw_sql;
 mod schema_reload;
+mod session_strm;
 mod shared_cache;
 pub mod stmt;
 mod vm_misc;
@@ -198,6 +199,10 @@ pub struct Connection {
     /// with SQLITE_CORRUPT, so writes fail with it until the transaction
     /// ends, and its COMMIT fails and rolls it back.
     pub(super) corrupt_rdonly: core::cell::Cell<bool>,
+    /// The statement being run is `PRAGMA writable_schema = …`, which SQLite
+    /// runs without locking the database (the flag is set at prepare), so
+    /// `lockBtree`'s page-count check does not apply to it.
+    pub(super) skip_page_check: core::cell::Cell<bool>,
     /// Whether CHECK constraints are skipped on INSERT/UPDATE (`PRAGMA
     /// ignore_check_constraints`). NOT NULL, UNIQUE, and foreign keys are
     /// unaffected. Off by default, matching SQLite.
@@ -635,6 +640,7 @@ impl Connection {
             case_sensitive_like: false,
             query_only: false,
             corrupt_rdonly: core::cell::Cell::new(false),
+            skip_page_check: core::cell::Cell::new(false),
             ignore_check_constraints: false,
             defer_foreign_keys: core::cell::Cell::new(false),
             stmt_keep_partial: core::cell::Cell::new(false),
@@ -718,6 +724,7 @@ impl Connection {
             case_sensitive_like: false,
             query_only: false,
             corrupt_rdonly: core::cell::Cell::new(false),
+            skip_page_check: core::cell::Cell::new(false),
             ignore_check_constraints: false,
             defer_foreign_keys: core::cell::Cell::new(false),
             stmt_keep_partial: core::cell::Cell::new(false),
@@ -1104,9 +1111,13 @@ impl Connection {
                 let hit = cache.remove(i);
                 cache.insert(0, hit);
             }
+            self.skip_page_check
+                .set(schema_reload::sets_writable_schema(&cache[0].1));
             return Ok(cache[0].1.clone());
         }
         let (stmt, deep) = sql::parser::parse_one_with_limits(sql, self.parse_limits())?;
+        self.skip_page_check
+            .set(schema_reload::sets_writable_schema(&stmt));
         // The statement's `cmd` action reads the schema (`sqlite3ReadSchema`),
         // except for the transaction-control and PRAGMA statements.
         if !matches!(

@@ -4271,6 +4271,9 @@ fn classify_error(sql: &str, e: &graphitesql::Error, prepare: bool) -> (String, 
         // `save_err_msg` appends a result code above SQLITE_ERROR.
         msg.push_str(" (23)");
     }
+    if prepare && matches!(e, graphitesql::Error::Corrupt(m) if m == CORRUPT_MSG) {
+        msg.push_str(" (11)");
+    }
     if prepare {
         // An error SQLite reports with no position (`sqlite3_error_offset` is
         // -1, e.g. a bad column in a join's `ON`) gets no caret.
@@ -5166,6 +5169,9 @@ fn raw_error_message(e: &graphitesql::Error) -> String {
     }
 }
 
+/// `sqlite3ErrStr(SQLITE_CORRUPT)`.
+const CORRUPT_MSG: &str = "database disk image is malformed";
+
 /// Whether the failed statement `sql` failed in `sqlite3_prepare` (the shell's
 /// `Parse error`, from `save_err_msg(db, "in prepare", …)`) rather than in
 /// `sqlite3_step` (a plain `Error`: QRF reports the step's `sqlite3_errmsg`).
@@ -5186,6 +5192,9 @@ fn prepare_failed(conn: &Connection, e: &graphitesql::Error, sql: &str) -> bool 
     match e {
         E::Parse(_) | E::ParseAt(..) => return true,
         E::Error(_) | E::ErrorAt(..) => {}
+        // A database found corrupt when the statement takes its first lock
+        // (`lockBtree`) fails at prepare: the probe hits it too.
+        E::Corrupt(m) if m == CORRUPT_MSG => {}
         _ => return is_prepare_error(e, &msg, sql),
     }
     let body = sql.trim_start();

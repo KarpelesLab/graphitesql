@@ -417,6 +417,114 @@ impl Session {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Streaming (the `*_strm` interfaces). Output goes through a callback in
+// chunks, at the same record boundaries SQLite flushes at; input is pulled
+// through a callback that fills a buffer.
+// ---------------------------------------------------------------------------
+
+/// `SESSIONS_STRM_CHUNK_SIZE`: the default streaming chunk size.
+pub const STRM_CHUNK_SIZE: usize = 1024;
+
+/// `sessions_strm_chunk_size`, process-wide like SQLite's.
+static STRM_SIZE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(STRM_CHUNK_SIZE);
+
+/// The streaming chunk size in force.
+fn strm_chunk_size() -> usize {
+    STRM_SIZE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `sqlite3session_config(SQLITE_SESSION_CONFIG_STRMSIZE, &n)`: set the
+/// chunk size of the streaming interfaces when `n > 0`, and return the size
+/// in force. The setting is process-wide, as in SQLite: an output callback
+/// receives the buffered output once it holds (at least, or more than,
+/// depending on the interface — as in SQLite) this many bytes at a record
+/// boundary, and an input callback is asked for this many bytes at a time.
+pub fn config_strm_size(n: i32) -> i32 {
+    if n > 0 {
+        STRM_SIZE.store(n as usize, core::sync::atomic::Ordering::Relaxed);
+    }
+    i32::try_from(strm_chunk_size()).unwrap_or(i32::MAX)
+}
+
+/// An output buffer that, when streaming, hands its contents to the
+/// caller's `xOutput` callback at the points the algorithm chooses, and
+/// whatever is left at [`finish`](Self::finish).
+pub(crate) struct StrmOut<'a> {
+    pub(crate) buf: Vec<u8>,
+    pub(crate) sink: Option<OutputFn<'a>>,
+}
+
+/// An `xOutput` callback.
+pub(crate) type OutputFn<'a> = &'a mut dyn FnMut(&[u8]) -> Result<()>;
+
+impl<'a> StrmOut<'a> {
+    /// A non-streaming output: everything accumulates in the buffer.
+    pub(crate) fn buffer() -> StrmOut<'a> {
+        StrmOut {
+            buf: Vec::new(),
+            sink: None,
+        }
+    }
+
+    /// A streaming output through `sink`.
+    pub(crate) fn stream(sink: OutputFn<'a>) -> StrmOut<'a> {
+        StrmOut {
+            buf: Vec::new(),
+            sink: Some(sink),
+        }
+    }
+
+    /// Flush the buffer when streaming and `full` (the interface's own
+    /// chunk-size test on [`buf`](Self::buf)) holds.
+    fn flush_if(&mut self, full: bool) -> Result<()> {
+        if full && let Some(sink) = self.sink.as_mut() {
+            sink(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    /// End the output: a streaming one passes on what is left (if
+    /// anything) and returns an empty buffer; otherwise the whole output.
+    pub(crate) fn finish(&mut self) -> Result<Vec<u8>> {
+        match self.sink.as_mut() {
+            Some(sink) => {
+                if !self.buf.is_empty() {
+                    sink(&self.buf)?;
+                }
+                self.buf.clear();
+                Ok(Vec::new())
+            }
+            None => Ok(core::mem::take(&mut self.buf)),
+        }
+    }
+}
+
+/// Pull a whole changeset through an `xInput` callback: it is asked for up
+/// to the chunk size at a time (the length of the slice it is handed),
+/// returns how many bytes it wrote, and signals the end with 0. Any read
+/// size from 1 byte up is accepted.
+pub(crate) fn read_input(input: &mut dyn FnMut(&mut [u8]) -> Result<usize>) -> Result<Vec<u8>> {
+    let chunk = strm_chunk_size().max(1);
+    let mut data = Vec::new();
+    loop {
+        let len = data.len();
+        data.resize(len + chunk, 0);
+        let n = input(&mut data[len..])?;
+        if n > chunk {
+            return Err(crate::error::Error::Error(String::from(
+                "changeset input callback returned more bytes than requested",
+            )));
+        }
+        data.truncate(len + n);
+        if n == 0 {
+            return Ok(data);
+        }
+    }
+}
+
 /// Append a SQLite varint (1..=9 bytes) encoding of `v` (a non-negative value)
 /// to `out`. Matches SQLite's `putVarint32`/`sqlite3PutVarint` for values that
 /// fit in the changeset's field-length usage.
@@ -489,7 +597,7 @@ pub(crate) fn serialize(
     state: &SessionState,
     read_row: impl FnMut(&str, &[Value]) -> Option<Vec<Value>>,
 ) -> Vec<u8> {
-    serialize_impl(state, false, read_row)
+    serialize_impl(state, false, read_row, &mut StrmOut::buffer()).unwrap_or_default()
 }
 
 /// Serialize the recorded changes into a **patchset** blob (mirrors
@@ -504,17 +612,22 @@ pub(crate) fn serialize_patchset(
     state: &SessionState,
     read_row: impl FnMut(&str, &[Value]) -> Option<Vec<Value>>,
 ) -> Vec<u8> {
-    serialize_impl(state, true, read_row)
+    serialize_impl(state, true, read_row, &mut StrmOut::buffer()).unwrap_or_default()
 }
 
-/// Shared body of [`serialize`] and [`serialize_patchset`]: `patchset` selects
-/// the changeset (`false`) or patchset (`true`) record layout.
-fn serialize_impl(
+/// Shared body of [`serialize`] and [`serialize_patchset`] and of their
+/// streaming forms (`sessionGenerateChangeset`): `patchset` selects the
+/// changeset (`false`) or patchset (`true`) record layout. A streaming `strm`
+/// hands its buffer to the output callback after each change that leaves it
+/// holding more than the chunk size.
+pub(crate) fn serialize_impl(
     state: &SessionState,
     patchset: bool,
     mut read_row: impl FnMut(&str, &[Value]) -> Option<Vec<Value>>,
-) -> Vec<u8> {
-    let mut out = Vec::new();
+    strm: &mut StrmOut<'_>,
+) -> Result<Vec<u8>> {
+    let chunk = strm_chunk_size();
+    let out = &mut strm.buf;
     for tbl in &state.tables {
         if tbl.is_empty() {
             continue;
@@ -523,12 +636,14 @@ fn serialize_impl(
         // pk-flag bytes, NUL-terminated name.
         let hdr_start = out.len();
         out.push(if patchset { b'P' } else { b'T' });
-        append_varint(&mut out, tbl.ncol as u64);
+        append_varint(out, tbl.ncol as u64);
         // The PK-flag bytes are SQLite's `abPK` verbatim: 0 for a non-PK column,
         // else the column's 1-based position within the primary key.
         out.extend_from_slice(&tbl.pk_flags);
         out.extend_from_slice(tbl.name.as_bytes());
         out.push(0);
+        // `nNoop`: the buffer size just past the header, until a flush.
+        let mut n_noop = Some(out.len());
 
         let mut wrote_any = false;
         for bucket in &tbl.buckets {
@@ -545,7 +660,7 @@ fn serialize_impl(
                         out.push(OP_INSERT);
                         out.push(u8::from(change.indirect));
                         for v in &row {
-                            append_value(&mut out, v);
+                            append_value(out, v);
                         }
                         wrote_any = true;
                     }
@@ -554,7 +669,7 @@ fn serialize_impl(
                     }
                     (ChangeOp::Update | ChangeOp::Delete, Some(row)) => {
                         if append_update(
-                            &mut out,
+                            out,
                             &change.old,
                             &row,
                             &tbl.pk_flags,
@@ -565,15 +680,17 @@ fn serialize_impl(
                         }
                     }
                     (ChangeOp::Update | ChangeOp::Delete, None) => {
-                        append_delete(
-                            &mut out,
-                            &change.old,
-                            &tbl.pk_flags,
-                            patchset,
-                            change.indirect,
-                        );
+                        append_delete(out, &change.old, &tbl.pk_flags, patchset, change.indirect);
                         wrote_any = true;
                     }
+                }
+                if let Some(sink) = strm.sink.as_mut()
+                    && n_noop.is_none_or(|n| out.len() > n)
+                    && out.len() > chunk
+                {
+                    sink(out)?;
+                    out.clear();
+                    n_noop = None;
                 }
             }
         }
@@ -584,7 +701,7 @@ fn serialize_impl(
             out.truncate(hdr_start);
         }
     }
-    out
+    strm.finish()
 }
 
 /// Append a DELETE change. For a changeset (`patchset == false`): op byte,
@@ -1059,8 +1176,18 @@ fn read_table_hdr(r: &mut Reader<'_>) -> Result<TableHdr> {
 /// Returns [`crate::error::Error::Corrupt`] if `changeset` is not a well-formed
 /// changeset.
 pub(crate) fn invert(changeset: &[u8]) -> Result<Vec<u8>> {
+    invert_impl(changeset, &mut StrmOut::buffer())
+}
+
+/// The body of [`invert`] and its streaming form (`sessionChangesetInvert`):
+/// a streaming output is flushed after each record that leaves at least the
+/// chunk size buffered.
+pub(crate) fn invert_impl(changeset: &[u8], strm: &mut StrmOut<'_>) -> Result<Vec<u8>> {
+    let chunk = strm_chunk_size();
     let mut r = Reader::new(changeset);
-    let mut out = Vec::with_capacity(changeset.len());
+    if strm.sink.is_none() {
+        strm.buf.reserve(changeset.len());
+    }
     let mut ncol = 0usize;
     let mut pk_flags: Vec<u8> = Vec::new();
 
@@ -1068,7 +1195,7 @@ pub(crate) fn invert(changeset: &[u8]) -> Result<Vec<u8>> {
         match r.peek()? {
             b'T' => {
                 let hdr = read_table_hdr(&mut r)?;
-                out.extend_from_slice(&hdr.raw);
+                strm.buf.extend_from_slice(&hdr.raw);
                 ncol = hdr.ncol;
                 pk_flags = hdr.pk_flags;
             }
@@ -1077,13 +1204,13 @@ pub(crate) fn invert(changeset: &[u8]) -> Result<Vec<u8>> {
                 let indirect = r.u8()?;
                 let (_, consumed) = split_record(&r.data[r.pos..], ncol)?;
                 let rec = r.take(consumed)?;
-                out.push(if op == OP_INSERT {
+                strm.buf.push(if op == OP_INSERT {
                     OP_DELETE
                 } else {
                     OP_INSERT
                 });
-                out.push(indirect);
-                out.extend_from_slice(rec);
+                strm.buf.push(indirect);
+                strm.buf.extend_from_slice(rec);
             }
             OP_UPDATE => {
                 r.u8()?;
@@ -1099,20 +1226,21 @@ pub(crate) fn invert(changeset: &[u8]) -> Result<Vec<u8>> {
                 };
                 r.pos += n_new;
 
-                out.push(OP_UPDATE);
-                out.push(indirect);
+                strm.buf.push(OP_UPDATE);
+                strm.buf.push(indirect);
                 // New old.*: PK columns from old old.*, others from old new.*.
                 for i in 0..ncol {
                     let is_pk = pk_flags.get(i).copied().unwrap_or(0) != 0;
-                    out.extend_from_slice(if is_pk { &old[i] } else { &new[i] });
+                    strm.buf
+                        .extend_from_slice(if is_pk { &old[i] } else { &new[i] });
                 }
                 // New new.*: old old.* except PK columns → omitted (0x00).
                 for (i, field) in old.iter().enumerate().take(ncol) {
                     let is_pk = pk_flags.get(i).copied().unwrap_or(0) != 0;
                     if is_pk {
-                        out.push(T_OMIT);
+                        strm.buf.push(T_OMIT);
                     } else {
-                        out.extend_from_slice(field);
+                        strm.buf.extend_from_slice(field);
                     }
                 }
             }
@@ -1122,8 +1250,10 @@ pub(crate) fn invert(changeset: &[u8]) -> Result<Vec<u8>> {
                 )));
             }
         }
+        let full = strm.buf.len() >= chunk;
+        strm.flush_if(full)?;
     }
-    Ok(out)
+    strm.finish()
 }
 
 // --- concat (in-memory change-group) --------------------------------------
@@ -1511,25 +1641,98 @@ fn concat_absorb(changeset: &[u8], tables: &mut Vec<ConcatTable>) -> Result<()> 
 /// Returns [`crate::error::Error::Corrupt`] if either input is malformed or the
 /// two disagree on a table's column count or primary-key layout.
 pub(crate) fn concat(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
-    let mut tables: Vec<ConcatTable> = Vec::new();
-    concat_absorb(a, &mut tables)?;
-    concat_absorb(b, &mut tables)?;
+    let mut g = Changegroup::new();
+    g.add(a)?;
+    g.add(b)?;
+    g.output()
+}
 
-    let mut out = Vec::new();
-    for tbl in &tables {
-        if tbl.nentry == 0 {
-            continue;
-        }
-        out.extend_from_slice(&tbl.hdr);
-        for bucket in &tbl.buckets {
-            for change in bucket {
-                out.push(change.op);
-                out.push(change.indirect);
-                out.extend_from_slice(&change.record);
+/// A change group: changesets added to it are combined into one, whose
+/// effect equals applying them in the order they were added. Mirrors SQLite's
+/// `sqlite3_changegroup` (`sqlite3changegroup_new`, `_add`, `_output` and
+/// their `_strm` forms). [`Changeset::concat`] is a group of two.
+#[derive(Default)]
+pub struct Changegroup {
+    tables: Vec<ConcatTable>,
+}
+
+impl core::fmt::Debug for Changegroup {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Changegroup")
+            .field("tables", &self.tables.len())
+            .finish()
+    }
+}
+
+impl Changegroup {
+    /// An empty change group (`sqlite3changegroup_new`).
+    pub fn new() -> Changegroup {
+        Changegroup::default()
+    }
+
+    /// Add the changes of `changeset` to the group
+    /// (`sqlite3changegroup_add`).
+    ///
+    /// # Errors
+    /// [`crate::error::Error::Corrupt`] if `changeset` is malformed or
+    /// disagrees with an earlier one on a table's shape.
+    pub fn add(&mut self, changeset: &[u8]) -> Result<()> {
+        concat_absorb(changeset, &mut self.tables)
+    }
+
+    /// [`add`](Self::add) a changeset read through `input`
+    /// (`sqlite3changegroup_add_strm`): `input` fills the slice it is given
+    /// (of the [streaming chunk size](config_strm_size)) with up to that many
+    /// bytes and returns the count, 0 at the end of the input.
+    ///
+    /// # Errors
+    /// As [`add`](Self::add), and any error `input` returns.
+    pub fn add_strm(&mut self, mut input: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<()> {
+        let data = read_input(&mut input)?;
+        self.add(&data)
+    }
+
+    /// The combined changeset (`sqlite3changegroup_output`).
+    ///
+    /// # Errors
+    /// None today; reserved for parity with the streaming form.
+    pub fn output(&self) -> Result<Vec<u8>> {
+        self.output_impl(&mut StrmOut::buffer())
+    }
+
+    /// [`output`](Self::output) through `output`
+    /// (`sqlite3changegroup_output_strm`): the changeset is passed on in
+    /// pieces, each time at least the [streaming chunk size](config_strm_size)
+    /// is buffered at a change boundary, then the rest. The pieces put
+    /// together equal [`output`](Self::output)'s.
+    ///
+    /// # Errors
+    /// Any error `output` returns, which ends the output.
+    pub fn output_strm(&self, mut output: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        self.output_impl(&mut StrmOut::stream(&mut output))
+            .map(drop)
+    }
+
+    /// `sessionChangegroupOutput`.
+    fn output_impl(&self, strm: &mut StrmOut<'_>) -> Result<Vec<u8>> {
+        let chunk = strm_chunk_size();
+        for tbl in &self.tables {
+            if tbl.nentry == 0 {
+                continue;
+            }
+            strm.buf.extend_from_slice(&tbl.hdr);
+            for bucket in &tbl.buckets {
+                for change in bucket {
+                    strm.buf.push(change.op);
+                    strm.buf.push(change.indirect);
+                    strm.buf.extend_from_slice(&change.record);
+                    let full = strm.buf.len() >= chunk;
+                    strm.flush_if(full)?;
+                }
             }
         }
+        strm.finish()
     }
-    Ok(out)
 }
 
 /// The kind of conflict encountered while applying a changeset or patchset,
@@ -1604,6 +1807,42 @@ impl Changeset {
     /// disagree on a table's shape.
     pub fn concat(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
         concat(a, b)
+    }
+
+    /// [`invert`](Self::invert) streaming (`sqlite3changeset_invert_strm`):
+    /// the changeset is read through `input`, which fills the slice it is
+    /// given (of the [streaming chunk size](config_strm_size)) with up to that
+    /// many bytes and returns the count — 0 at the end — and the inverse is
+    /// passed to `output` in pieces, each time a change leaves at least the
+    /// chunk size buffered, then the rest. The pieces put together equal
+    /// [`invert`](Self::invert)'s result.
+    ///
+    /// # Errors
+    /// As [`invert`](Self::invert), and any error a callback returns.
+    pub fn invert_strm(
+        mut input: impl FnMut(&mut [u8]) -> Result<usize>,
+        mut output: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let data = read_input(&mut input)?;
+        invert_impl(&data, &mut StrmOut::stream(&mut output)).map(drop)
+    }
+
+    /// [`concat`](Self::concat) streaming (`sqlite3changeset_concat_strm`):
+    /// both changesets are read through their input callbacks and the result
+    /// is passed to `output` in pieces, as
+    /// [`Changegroup::output_strm`] does.
+    ///
+    /// # Errors
+    /// As [`concat`](Self::concat), and any error a callback returns.
+    pub fn concat_strm(
+        mut input_a: impl FnMut(&mut [u8]) -> Result<usize>,
+        mut input_b: impl FnMut(&mut [u8]) -> Result<usize>,
+        output: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut g = Changegroup::new();
+        g.add(&read_input(&mut input_a)?)?;
+        g.add(&read_input(&mut input_b)?)?;
+        g.output_strm(output)
     }
 }
 
@@ -1845,8 +2084,34 @@ impl Rebaser {
     /// [`crate::error::Error::Unsupported`] for a patchset (which may not be
     /// rebased, matching SQLite).
     pub fn rebase(&self, changeset: &[u8]) -> Result<Vec<u8>> {
+        self.rebase_impl(changeset, &mut StrmOut::buffer())
+    }
+
+    /// [`rebase`](Self::rebase) streaming (`sqlite3rebaser_rebase_strm`):
+    /// the changeset is read through `input`, which fills the slice it is
+    /// given (of the [streaming chunk size](config_strm_size)) with up to that
+    /// many bytes and returns the count — 0 at the end — and the rebased
+    /// changeset is passed to `output` in pieces, each time a change leaves
+    /// more than the chunk size buffered, then the rest.
+    ///
+    /// # Errors
+    /// As [`rebase`](Self::rebase), and any error a callback returns.
+    pub fn rebase_strm(
+        &self,
+        mut input: impl FnMut(&mut [u8]) -> Result<usize>,
+        mut output: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let data = read_input(&mut input)?;
+        self.rebase_impl(&data, &mut StrmOut::stream(&mut output))
+            .map(drop)
+    }
+
+    /// `sessionRebase`: flushes a streaming output after each change that
+    /// leaves more than the chunk size buffered.
+    fn rebase_impl(&self, changeset: &[u8], strm: &mut StrmOut<'_>) -> Result<Vec<u8>> {
+        let chunk = strm_chunk_size();
         let tables = parse_changeset(changeset)?;
-        let mut out = Vec::new();
+        let out = &mut strm.buf;
         for tbl in &tables {
             // SQLite writes a table header on the first change of each input
             // table, before deciding whether the change survives — so a table
@@ -1855,7 +2120,7 @@ impl Rebaser {
                 continue;
             }
             out.push(b'T');
-            append_varint(&mut out, tbl.ncol as u64);
+            append_varint(out, tbl.ncol as u64);
             out.extend_from_slice(&tbl.pk_flags);
             out.extend_from_slice(tbl.name.as_bytes());
             out.push(0);
@@ -1865,9 +2130,15 @@ impl Rebaser {
                 if let Some(bytes) = self.rebase_one(tbl, rt, change) {
                     out.extend_from_slice(&bytes);
                 }
+                if out.len() > chunk
+                    && let Some(sink) = strm.sink.as_mut()
+                {
+                    sink(out)?;
+                    out.clear();
+                }
             }
         }
-        Ok(out)
+        strm.finish()
     }
 
     /// Rebase a single local change. Returns the serialized rebased record(s), or

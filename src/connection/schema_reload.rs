@@ -56,6 +56,27 @@ fn reload_if_stale(backend: &Backend, schema: &Schema) -> Result<Option<Schema>>
 }
 
 impl Connection {
+    /// `lockBtree`'s `nPage>nPageFile` check for `main` and every attached
+    /// database: a header claiming more pages than the file holds is
+    /// `SQLITE_CORRUPT`, unless `writable_schema` is on
+    /// (`sqlite3WritableSchema`).
+    fn check_page_count(&self) -> Result<()> {
+        use crate::vm::codegen::pragma::db_flags::SQLITE_WriteSchema;
+        if self.skip_page_check.get() {
+            return Ok(());
+        }
+        let overflows = |b: &Backend| matches!(b, Backend::Write(w) if w.header_overflows_file());
+        if overflows(&self.backend) || self.attached.iter().any(|d| overflows(&d.backend)) {
+            let writable = self.vm_pragma.borrow().flags & SQLITE_WriteSchema != 0;
+            if !writable || self.defensive.get() {
+                return Err(crate::error::Error::Corrupt(
+                    "database disk image is malformed".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The `&self` schema-validity check run at the start of a read statement
     /// (after the statement-boundary cache revalidation): a catalog another
     /// connection changed is superseded in place (see [`Schema::supersede`]).
@@ -63,6 +84,7 @@ impl Connection {
     /// private to this connection). Shared-cache members use their own
     /// mechanism (`shared_cache_refresh_ref`).
     pub(super) fn check_schema_cookie(&self) -> Result<()> {
+        self.check_page_count()?;
         if self.shared_cache.is_some() {
             return Ok(());
         }
@@ -91,6 +113,7 @@ impl Connection {
     /// commit can slip in between the check and the statement's writes). It
     /// replaces the catalog outright rather than growing a supersession chain.
     pub(super) fn check_schema_cookie_mut(&mut self) -> Result<()> {
+        self.check_page_count()?;
         if self.shared_cache.is_some() {
             return Ok(());
         }
@@ -111,4 +134,10 @@ impl Connection {
     fn schema_reloaded(&self) {
         self.stmt_cache.borrow_mut().clear();
     }
+}
+
+/// Whether `stmt` is `PRAGMA [schema.]writable_schema = …`.
+pub(super) fn sets_writable_schema(stmt: &crate::sql::ast::Statement) -> bool {
+    matches!(stmt, crate::sql::ast::Statement::Pragma(p)
+        if p.value.is_some() && p.name.eq_ignore_ascii_case("writable_schema"))
 }
