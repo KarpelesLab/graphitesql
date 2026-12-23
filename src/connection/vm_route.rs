@@ -320,6 +320,8 @@ impl Connection {
 
     /// Compile `stmt` with the VM code generator (`sqlite3_prepare`).
     pub(super) fn vm_compile(&self, stmt: &Statement) -> Result<Vdbe> {
+        // `sqlite3ReadSchema`: a deferred open of `main` happens now.
+        self.ensure_open()?;
         // The program's `OP_Transaction` cookie must be the cookie of the
         // catalog it is compiled from.
         self.vm_sync_schema()?;
@@ -516,6 +518,9 @@ impl Connection {
         }
         if self.foreign_keys {
             f |= SQLITE_ForeignKeys;
+        }
+        if self.fk_no_action.get() {
+            f |= vm::codegen::trigger::SQLITE_FkNoAction;
         }
         // SQLite clears SQLITE_DeferFKs at every commit: it only acts inside
         // a transaction.
@@ -790,7 +795,7 @@ impl Connection {
     ) -> Option<Result<QueryResult>> {
         let mut bound = Vec::new();
         let vars = Self::vm_bind_ref(prog, params, &mut bound);
-        let pager = match &self.backend {
+        let pager = match &*self.backend {
             Backend::Write(w) => PagerRef::Read(w.as_ref()),
             Backend::Read(r) => PagerRef::Read(r.as_ref()),
         };
@@ -853,7 +858,7 @@ impl Connection {
         {
             return Err(crate::error::Error::Unsupported("vm: not a DML statement"));
         }
-        if !matches!(self.backend, Backend::Write(_)) {
+        if !matches!(*self.backend, Backend::Write(_)) {
             return Err(readonly());
         }
         for _ in 0..=SQLITE_MAX_SCHEMA_RETRY {
@@ -904,13 +909,14 @@ impl Connection {
         hint: Option<&mut Option<DmlHint>>,
     ) -> Option<Result<usize>> {
         if self.exec_depth.get() != 1
+            || self.open_pending()
             || self.shared_cache.is_some()
             || self.has_authorizer()
             || self.auth_prepared.borrow().is_some()
             || self.defensive.get()
             || self.query_only
             || self.session.borrow().is_some()
-            || !matches!(self.backend, Backend::Write(_))
+            || !matches!(*self.backend, Backend::Write(_))
         {
             return None;
         }
@@ -1003,7 +1009,7 @@ impl Connection {
             self.skip_stmt_savepoint();
         }
         let stmt_journal = prog.uses_stmt_journal;
-        if matches!(self.backend, Backend::Write(_))
+        if matches!(*self.backend, Backend::Write(_))
             && let Err(e) = self.vm_vtab_stmt_begin(stmt_journal)
         {
             return Some(Err(e));
@@ -1041,7 +1047,7 @@ impl Connection {
             data_version: None,
             authorizer: Some(&self.authorizer),
         };
-        if !matches!(self.backend, Backend::Write(_)) {
+        if !matches!(*self.backend, Backend::Write(_)) {
             return Some(Err(readonly()));
         }
         let mut exec = match &cache {
@@ -1058,7 +1064,7 @@ impl Connection {
         let mut ret_rows: Vec<Vec<Value>> = Vec::new();
         let r = loop {
             let step = {
-                let Backend::Write(w) = &mut self.backend else {
+                let Backend::Write(w) = &mut *self.backend else {
                     unreachable!("write backend")
                 };
                 let mut env = VdbeEnv {
@@ -1167,8 +1173,36 @@ impl Connection {
         use crate::session::ChangeOp;
         let encoding = self.backend.source().header().text_encoding;
         for c in calls {
-            let Ok(meta) = self.table_meta(&c.tab.name) else {
-                continue;
+            // `db->aDb[iDb].zDbSName`: the database the row is in.
+            let db: &str = match c.i_db {
+                0 => "main",
+                1 => "temp",
+                i => match self.attached.get(i as usize - 2) {
+                    Some(d) => &d.name,
+                    None => continue,
+                },
+            };
+            // A table the program itself created (`sqlite_stat1`, by
+            // ANALYZE) is not in the catalog yet: read it from the file.
+            let fresh;
+            let (schema, meta) = match self.session_meta(db, &c.tab.name) {
+                Some(x) => x,
+                None => {
+                    let Ok(r) = self.resolve_db(Some(db)) else {
+                        continue;
+                    };
+                    if r == super::DbRef::Temp && self.temp_db.is_none() {
+                        continue;
+                    }
+                    let Ok(s) = crate::schema::Schema::read(self.db_parts(r).1.source()) else {
+                        continue;
+                    };
+                    fresh = s;
+                    let Ok(m) = self.table_meta_in(&fresh, &c.tab.name) else {
+                        continue;
+                    };
+                    (&fresh, m)
+                }
             };
             let decode = |key: i64, rec: &Option<Vec<u8>>| {
                 rec.as_deref()
@@ -1207,6 +1241,8 @@ impl Connection {
                 _ => ChangeOp::Delete,
             };
             self.session_record_row(
+                db,
+                schema,
                 &c.tab.name,
                 &meta,
                 op,
@@ -1293,7 +1329,7 @@ impl Connection {
         };
         let took_transient = if !self.in_tx
             && self.open_savepoints == 0
-            && let Backend::Write(w) = &self.backend
+            && let Backend::Write(w) = &*self.backend
         {
             match self.with_busy_retry(|| w.begin_autocommit_read()) {
                 Ok(t) => t,
@@ -1358,7 +1394,7 @@ impl Connection {
         exec: &mut VdbeExec,
     ) -> Result<StepResult> {
         let sig = self.vm_write_sig();
-        let pager: &dyn crate::pager::PageSource = match &self.backend {
+        let pager: &dyn crate::pager::PageSource = match &*self.backend {
             Backend::Write(w) => w.as_ref(),
             Backend::Read(r) => r.as_ref(),
         };
@@ -1400,7 +1436,7 @@ impl Connection {
     /// Idempotent.
     pub(crate) fn vm_stream_end(&self, stream: &mut VmStream) {
         if core::mem::take(&mut stream.took_transient)
-            && let Backend::Write(w) = &self.backend
+            && let Backend::Write(w) = &*self.backend
         {
             w.end_autocommit_read();
         }
@@ -1749,7 +1785,7 @@ impl FastStart {
     /// Give up the start, releasing the transient read lock it took.
     pub(super) fn cancel(self, conn: &Connection) {
         if self.took_transient
-            && let Backend::Write(w) = &conn.backend
+            && let Backend::Write(w) = &*conn.backend
         {
             w.end_autocommit_read();
         }
@@ -1803,7 +1839,8 @@ impl Connection {
         sql: &str,
         hint: Option<&TextHit>,
     ) -> Option<Result<FastStart>> {
-        if self.shared_cache.is_some() || self.authorizer.borrow().is_some() {
+        if self.shared_cache.is_some() || self.authorizer.borrow().is_some() || self.open_pending()
+        {
             return None;
         }
         let key = self.vm_text_key();
@@ -1817,7 +1854,7 @@ impl Connection {
         };
         let took_transient = if !self.in_tx
             && self.open_savepoints == 0
-            && let Backend::Write(w) = &self.backend
+            && let Backend::Write(w) = &*self.backend
         {
             match self.with_busy_retry(|| w.begin_autocommit_read()) {
                 Ok(t) => t,
@@ -1827,7 +1864,7 @@ impl Connection {
             false
         };
         let release = || {
-            if took_transient && let Backend::Write(w) = &self.backend {
+            if took_transient && let Backend::Write(w) = &*self.backend {
                 w.end_autocommit_read();
             }
         };
@@ -1865,7 +1902,7 @@ impl Connection {
         let prog = match prog {
             Ok(p) => p,
             Err(e) => {
-                if took_transient && let Backend::Write(w) = &self.backend {
+                if took_transient && let Backend::Write(w) = &*self.backend {
                     w.end_autocommit_read();
                 }
                 return Err(e);
@@ -1889,7 +1926,7 @@ impl Connection {
         let RunSlot { prog: p, bound, .. } = slot;
         let prog: &'s Rc<Vdbe> = p.insert(prog);
         let vars = Self::vm_bind_ref(prog, params, bound);
-        let pager = match &self.backend {
+        let pager = match &*self.backend {
             Backend::Write(w) => PagerRef::Read(w.as_ref()),
             Backend::Read(r) => PagerRef::Read(r.as_ref()),
         };
@@ -1956,7 +1993,7 @@ impl Connection {
         } = run;
         drop(env);
         cache.recycle(exec);
-        if took_transient && let Backend::Write(w) = &self.backend {
+        if took_transient && let Backend::Write(w) = &*self.backend {
             w.end_autocommit_read();
         }
         if completed && cache_text && !self.auth_ignored.get() {

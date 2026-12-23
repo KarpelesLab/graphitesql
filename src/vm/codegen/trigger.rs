@@ -54,6 +54,12 @@ pub const SQLITE_RecTriggers: u32 = 0x0000_2000;
 pub const SQLITE_ForeignKeys: u32 = 0x0000_4000;
 /// `SQLITE_DeferFKs` (`db->flags`): `PRAGMA defer_foreign_keys`.
 pub const SQLITE_DeferFKs: u32 = 0x0008_0000;
+/// `SQLITE_FkNoAction` (`db->flags`): every foreign-key action behaves as
+/// NO ACTION (set while `sqlite3changeset_apply` runs with
+/// `SQLITE_CHANGESETAPPLY_FKNOACTION`). SQLite's bit is `HI(0x00008)`, past
+/// the code generator's `u32` mirror of `db->flags`, so it rides in the
+/// mirror's `SQLITE_FullFSync` bit, which nothing here reads.
+pub const SQLITE_FkNoAction: u32 = 0x0000_0008;
 /// `SQLITE_ReverseOrder` (`db->flags`): `PRAGMA reverse_unordered_selects`.
 pub const SQLITE_ReverseOrder: u32 = 0x0000_1000;
 /// `SQLITE_CountRows` (`PRAGMA count_changes`). SQLite's bit is `1<<32`,

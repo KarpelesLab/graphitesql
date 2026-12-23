@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 use crate::session::{
     ChangesetIter, ConflictAction, ConflictType, Session, StrmOut, serialize_impl,
 };
+use alloc::string::String;
 use alloc::vec::Vec;
 
 impl Connection {
@@ -69,6 +70,7 @@ impl Connection {
     ) -> Result<Vec<u8>> {
         let state = session.state.borrow();
         let mut err: Option<Error> = None;
+        let db = String::from(state.db());
         let mut strm = match sink {
             Some(s) => StrmOut::stream(s),
             None => StrmOut::buffer(),
@@ -76,7 +78,7 @@ impl Connection {
         let r = serialize_impl(
             &state,
             patchset,
-            |table, rowid, pk| match self.session_read_row(table, rowid, pk) {
+            |table, rowid, pk| match self.session_read_row(&db, table, rowid, pk) {
                 Ok(row) => row,
                 Err(e) => {
                     err.get_or_insert(e);

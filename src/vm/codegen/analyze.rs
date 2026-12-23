@@ -276,6 +276,11 @@ fn open_stat_table(
                         super::ddl::quote_q(Some(z))
                     );
                     sqlite3_nested_parse(p, &sql)?;
+                } else if p.pre_update_hook {
+                    // SQLITE_ENABLE_PREUPDATE_HOOK: the hook sees each row
+                    // deleted.
+                    let sql = format!("DELETE FROM {}.{z_tab}", super::ddl::db_prefix(p, i_db));
+                    sqlite3_nested_parse(p, &sql)?;
                 } else {
                     // No pre-update hook: delete all rows directly.
                     p.v.add_op2(OP_Clear, tnum as i32, i_db);
@@ -337,6 +342,17 @@ fn analyze_one_table(
     let i_db = tab.i_db.max(0);
     if !super::auth::auth_check_db(p, super::auth::action::ANALYZE, &tab.name, None, i_db)? {
         return Ok(());
+    }
+    // SQLITE_ENABLE_PREUPDATE_HOOK: with a pre-update callback the
+    // `sqlite_stat1` inserts name their table (a stand-in `pStat1`, kept
+    // alive by an OP_Noop) so the hook reports them.
+    let p_stat1 = p.pre_update_hook.then(|| {
+        let mut t = super::subquery::ephemeral_table(String::from("sqlite_stat1"), Vec::new(), 0);
+        t.i_db = i_db;
+        Rc::new(t)
+    });
+    if let Some(t) = &p_stat1 {
+        p.v.add_op4(OP_Noop, 0, 0, 0, P4::Table(Rc::clone(t)));
     }
     let i_tab_cur = i_tab;
     i_tab += 1;
@@ -462,6 +478,9 @@ fn analyze_one_table(
         p.v.add_op2(OP_NewRowid, i_stat_cur, reg_new_rowid);
         p.v.add_op3(OP_Insert, i_stat_cur, reg_temp, reg_new_rowid);
         p.v.change_p5(OPFLAG_APPEND);
+        if let Some(t) = &p_stat1 {
+            p.v.append_p4(P4::Table(Rc::clone(t)));
+        }
         if addr_goto_end != 0 {
             p.v.jump_here(addr_goto_end);
         }
@@ -476,6 +495,9 @@ fn analyze_one_table(
         p.v.add_op2(OP_NewRowid, i_stat_cur, reg_new_rowid);
         p.v.add_op3(OP_Insert, i_stat_cur, reg_temp, reg_new_rowid);
         p.v.change_p5(OPFLAG_APPEND);
+        if let Some(t) = &p_stat1 {
+            p.v.append_p4(P4::Table(Rc::clone(t)));
+        }
         p.v.jump_here(j_zero_rows);
     }
     Ok(())

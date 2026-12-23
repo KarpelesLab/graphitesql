@@ -3459,6 +3459,16 @@ impl Shell {
         }
         let r = match conn.query(&sql) {
             Ok(r) => r,
+            // The schema could not be read (`save_err_msg(db, "in prepare",
+            // …)`: the database is locked, or not a database).
+            Err(e) if matches!(e.code(), 5 | 26) => {
+                eprintln!(
+                    "Error: in prepare, {} ({})",
+                    raw_error_message(&e),
+                    e.code()
+                );
+                return 1;
+            }
             Err(_) => {
                 eprintln!("Error: querying schema information");
                 return 1;
@@ -3534,11 +3544,25 @@ impl Shell {
         if !data_only {
             out.extend_from_slice(b"PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n");
         }
-        let schema = conn
-            .query("SELECT name, type, sql, tbl_name FROM sqlite_schema WHERE sql NOT NULL ORDER BY tbl_name='sqlite_sequence', rowid")
-            .map(|r| r.rows)
-            .unwrap_or_default();
         let mut n_err = 0;
+        let schema = match conn
+            .query("SELECT name, type, sql, tbl_name FROM sqlite_schema WHERE sql NOT NULL ORDER BY tbl_name='sqlite_sequence', rowid")
+        {
+            Ok(r) => r.rows,
+            // The schema could not be read (the database is locked, or not
+            // a database): `run_schema_dump_query`'s report, then
+            // `run_table_dump_query`'s for the indexes/triggers/views.
+            Err(e) if matches!(e.code(), 5 | 26) => {
+                let (msg, code) = (raw_error_message(&e), e.code());
+                eprintln!("sql error: {msg} ({code})");
+                if !data_only {
+                    out.extend_from_slice(format!("/**** ERROR: ({code}) {msg} *****/\n").as_bytes());
+                    n_err += 1;
+                }
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        };
         let mut writable = false;
         for row in schema.iter().filter(|r| text_of(r.get(1)) == "table") {
             let table = text_of(row.first());
@@ -4273,6 +4297,11 @@ fn classify_error(sql: &str, e: &graphitesql::Error, prepare: bool) -> (String, 
     }
     if prepare && matches!(e, graphitesql::Error::Corrupt(m) if m == CORRUPT_MSG) {
         msg.push_str(" (11)");
+    }
+    // A deferred open failing at the first statement's schema read
+    // (`SQLITE_BUSY`, `SQLITE_NOTADB`): `save_err_msg` appends the code.
+    if prepare && matches!(e.code(), 5 | 26) {
+        msg.push_str(&format!(" ({})", e.code()));
     }
     if prepare {
         // An error SQLite reports with no position (`sqlite3_error_offset` is
@@ -5195,6 +5224,12 @@ fn prepare_failed(conn: &Connection, e: &graphitesql::Error, sql: &str) -> bool 
         // A database found corrupt when the statement takes its first lock
         // (`lockBtree`) fails at prepare: the probe hits it too.
         E::Corrupt(m) if m == CORRUPT_MSG => {}
+        // A database locked when the statement's schema read opens it (the
+        // deferred open) fails at prepare: the probe hits it too.
+        E::Busy => {
+            return hooks::quiet_auth(|| conn.query(&format!("EXPLAIN {}", sql.trim_start())))
+                .is_err_and(|p| matches!(p, E::Busy));
+        }
         _ => return is_prepare_error(e, &msg, sql),
     }
     let body = sql.trim_start();

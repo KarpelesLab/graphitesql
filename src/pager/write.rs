@@ -2717,6 +2717,11 @@ impl WritePager {
         self.overlay.generation()
     }
 
+    /// The names of the open savepoints, outermost first.
+    pub fn savepoint_names(&self) -> impl Iterator<Item = &str> {
+        self.savepoints.iter().map(|s| &*s.name)
+    }
+
     /// Number of open savepoints.
     pub fn savepoint_depth(&self) -> usize {
         self.savepoints.len()

@@ -264,7 +264,7 @@ impl Connection {
         c.main_file = String::new();
         let id = cache.inner.next_id.get();
         cache.inner.next_id.set(id + 1);
-        if let Backend::Write(w) = &mut c.backend {
+        if let Backend::Write(w) = &mut *c.backend {
             w.set_shared_view(Some(Rc::new(View {
                 inner: cache.inner.clone(),
                 id,
@@ -476,7 +476,7 @@ impl Connection {
         if self.autocommit_due() {
             m.release();
         } else if m.inner.writer.get() == Some(m.id)
-            && let Backend::Write(w) = &self.backend
+            && let Backend::Write(w) = &*self.backend
         {
             let (pages, page_count) = w.staged_pages();
             *m.inner.dirty.borrow_mut() = (!pages.is_empty()).then(|| Dirty {

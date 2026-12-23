@@ -11,8 +11,11 @@
 //!
 //! This mirrors SQLite's session module:
 //!
-//! * A session is attached to a database (currently always `main`) and, via
-//!   [`Session::attach`], to every table in it.
+//! * A session is attached to a database — `main` with
+//!   [`Connection::create_session`](crate::Connection::create_session), or
+//!   `temp` or an attached database with
+//!   [`Connection::create_session_db`](crate::Connection::create_session_db)
+//!   — and, via [`Session::attach`], to every table in it.
 //! * As the connection runs `INSERT`/`UPDATE`/`DELETE` on an attached table,
 //!   the session records the change, keyed by the row's **primary key** (which
 //!   may be a single column or several — see below). Only the **first**
@@ -34,8 +37,8 @@
 //! The recorder tracks tables that have a declared **PRIMARY KEY** — a
 //! single `INTEGER PRIMARY KEY`, any other single or composite key, or a
 //! `WITHOUT ROWID` table — and, once [`Session::config_rowid`] is on, tables
-//! without one, keyed by rowid (`SQLITE_SESSION_OBJCONFIG_ROWID`). Sessions
-//! record changes to `main`.
+//! without one, keyed by rowid (`SQLITE_SESSION_OBJCONFIG_ROWID`). A session
+//! records the changes to its own database only.
 //!
 //! # The rest of the extension
 //!
@@ -310,6 +313,9 @@ type TableFilter = alloc::boxed::Box<dyn FnMut(&str) -> bool>;
 /// feeds it.
 #[derive(Default)]
 pub(crate) struct SessionState {
+    /// `zDb`: the database the session records (`main`, `temp` or an
+    /// attached schema name; matched case-insensitively).
+    db: String,
     /// `bEnable` (on when created).
     enabled: bool,
     /// `bAutoAttach`: tables are attached as they are first written.
@@ -339,11 +345,23 @@ impl core::fmt::Debug for SessionState {
 }
 
 impl SessionState {
+    #[cfg(test)]
     pub(crate) fn new() -> SessionState {
+        SessionState::new_db("main")
+    }
+
+    /// A session on database `db` (`sqlite3session_create(db, zDb, …)`).
+    pub(crate) fn new_db(db: &str) -> SessionState {
         SessionState {
+            db: String::from(db),
             enabled: true,
             ..SessionState::default()
         }
+    }
+
+    /// `zDb`: the database the session records.
+    pub(crate) fn db(&self) -> &str {
+        &self.db
     }
 
     /// Whether the session records anything now.
@@ -1245,8 +1263,10 @@ pub const CHANGESETAPPLY_INVERT: i32 = 0x0002;
 /// `SQLITE_CHANGESETAPPLY_IGNORENOOP`: skip a conflict that would leave
 /// the row as the change wants it (and a DELETE of a missing row).
 pub const CHANGESETAPPLY_IGNORENOOP: i32 = 0x0004;
-/// `SQLITE_CHANGESETAPPLY_FKNOACTION`: in SQLite, foreign-key actions
-/// behave as NO ACTION during the apply. Accepted; no effect here.
+/// `SQLITE_CHANGESETAPPLY_FKNOACTION`: foreign-key actions (CASCADE, SET
+/// NULL, SET DEFAULT, RESTRICT) behave as NO ACTION while the changeset is
+/// applied, so a child row orphaned by the changes stays and counts as a
+/// violation (the `FOREIGN_KEY` conflict).
 pub const CHANGESETAPPLY_FKNOACTION: i32 = 0x0008;
 /// `SQLITE_CHANGESETAPPLY_NOUPDATELOOP`: do not retry UPDATEs that hit a
 /// UNIQUE constraint by moving rows through random values.

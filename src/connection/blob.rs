@@ -122,7 +122,7 @@ impl Connection {
             .watches
             .borrow_mut()
             .retain(|w| w.strong_count() > 0);
-        if let Backend::Write(w) = &self.backend
+        if let Backend::Write(w) = &*self.backend
             && w.resident_dirty_pages() > 0
             && self.fire_commit_hook()
         {
@@ -132,7 +132,7 @@ impl Connection {
             self.fire_rollback_hook();
             return Ok(());
         }
-        if let Backend::Write(w) = &mut self.backend {
+        if let Backend::Write(w) = &mut *self.backend {
             w.commit()?;
         }
         self.commit_attached()?;
@@ -203,7 +203,7 @@ impl Connection {
 
     fn blob_backend_mut(&mut self, r: DbRef) -> Result<&mut Backend> {
         match r {
-            DbRef::Main => Ok(&mut self.backend),
+            DbRef::Main => Ok(&mut *self.backend),
             DbRef::Temp => self
                 .temp_db
                 .as_mut()
@@ -364,6 +364,7 @@ impl Blob {
         rowid: i64,
         writable: bool,
     ) -> Result<Blob> {
+        conn.ensure_open()?;
         let (dbref, dbname) = conn.blob_db(db, table)?;
         let schema = conn.db_parts(dbref).0;
         let find = |ty: ObjectType| {

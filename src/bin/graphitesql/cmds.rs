@@ -499,8 +499,15 @@ impl Shell {
     fn dot_cmd_dbinfo(&mut self, conn: &Connection, args: &[String]) -> i32 {
         let db = args.get(1).map(String::as_str).unwrap_or("main");
         let hdr = if db.eq_ignore_ascii_case("main") {
-            conn.query("SELECT data FROM sqlite_dbpage WHERE pgno=1")
-                .ok()
+            let r = conn.query("SELECT data FROM sqlite_dbpage WHERE pgno=1");
+            // The prepare fails when the database cannot be opened.
+            if let Err(e) = &r
+                && matches!(e.code(), 5 | 26)
+            {
+                eprintln!("error: {}", raw_error_message(e));
+                return 1;
+            }
+            r.ok()
                 .and_then(|r| match r.rows.first().and_then(|x| x.first()) {
                     Some(Value::Blob(b)) if b.len() > 100 => Some(b[..100].to_vec()),
                     _ => None,
@@ -1113,6 +1120,9 @@ ORDER BY (CASE WHEN {g} THEN f.[table] ELSE s.name END)",
                 }
                 0
             }
+            // `shell_exec` without an error message: the database could
+            // not be opened.
+            Err(e) if matches!(e.code(), 5 | 26) => e.code(),
             Err(e) => {
                 eprintln!("Error: {}", raw_error_message(&e));
                 1

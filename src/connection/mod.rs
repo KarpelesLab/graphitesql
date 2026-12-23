@@ -27,6 +27,7 @@ mod defensive;
 mod deferred_file;
 mod dqs;
 pub(crate) mod integrity;
+mod lazy_open;
 mod raw_sql;
 mod schema_reload;
 mod session_apply;
@@ -169,7 +170,10 @@ impl Backend {
 /// assert_send::<graphitesql::Connection>();
 /// ```
 pub struct Connection {
-    backend: Backend,
+    /// The `main` database (see [`lazy_open`] for its deferred open).
+    backend: lazy_open::MainBackend,
+    /// A deferred open of `main` (see [`lazy_open`]).
+    pending_open: lazy_open::PendingCell,
     schema: Schema,
     /// The `main` database's file path (empty for an in-memory database), as
     /// reported by `PRAGMA database_list`.
@@ -214,6 +218,14 @@ pub struct Connection {
     /// this to off automatically at each COMMIT or ROLLBACK, so it must be
     /// re-enabled per transaction.
     defer_foreign_keys: core::cell::Cell<bool>,
+    /// `SQLITE_FkNoAction`: foreign-key actions behave as NO ACTION (set
+    /// while a changeset is applied with `CHANGESETAPPLY_FKNOACTION`).
+    fk_no_action: core::cell::Cell<bool>,
+    /// The foreign-key violations `PRAGMA defer_foreign_keys = 0` forgave
+    /// in the open transaction (SQLite zeroes `nDeferredCons` and
+    /// `nDeferredImmCons` then): child table, foreign key, child key. The
+    /// commit-time check does not count them again.
+    fk_forgiven: core::cell::RefCell<Vec<(String, usize, Vec<Value>)>>,
     /// The rows an `OR FAIL` statement changed before it failed (they stay
     /// changed, and count in `changes()`).
     stmt_fail_changes: core::cell::Cell<i64>,
@@ -630,9 +642,10 @@ impl Connection {
             db.end_autocommit_read();
         }
         let schema = schema?;
-        let backend = Backend::Write(Box::new(db));
+        let backend = lazy_open::MainBackend::new(Backend::Write(Box::new(db)));
         Ok(Connection {
             backend,
+            pending_open: Default::default(),
             schema,
             main_file: String::new(),
             attached: Vec::new(),
@@ -645,6 +658,8 @@ impl Connection {
             skip_page_check: core::cell::Cell::new(false),
             ignore_check_constraints: false,
             defer_foreign_keys: core::cell::Cell::new(false),
+            fk_no_action: core::cell::Cell::new(false),
+            fk_forgiven: core::cell::RefCell::new(Vec::new()),
             stmt_keep_partial: core::cell::Cell::new(false),
             stmt_fail_changes: core::cell::Cell::new(0),
             stmt_rollback_tx: core::cell::Cell::new(false),
@@ -718,7 +733,8 @@ impl Connection {
         let backend = Backend::Read(backend);
         let schema = Schema::read(backend.source())?;
         Ok(Connection {
-            backend,
+            backend: lazy_open::MainBackend::new(backend),
+            pending_open: Default::default(),
             schema,
             main_file: String::new(),
             attached: Vec::new(),
@@ -731,6 +747,8 @@ impl Connection {
             skip_page_check: core::cell::Cell::new(false),
             ignore_check_constraints: false,
             defer_foreign_keys: core::cell::Cell::new(false),
+            fk_no_action: core::cell::Cell::new(false),
+            fk_forgiven: core::cell::RefCell::new(Vec::new()),
             stmt_keep_partial: core::cell::Cell::new(false),
             stmt_fail_changes: core::cell::Cell::new(0),
             stmt_rollback_tx: core::cell::Cell::new(false),
@@ -802,6 +820,13 @@ impl Connection {
 
     /// Open an existing database for reading and writing through `vfs`. Creates
     /// (and recovers from) a `<path>-journal` companion file.
+    ///
+    /// Like `sqlite3_open`, this does not wait for the file: when another
+    /// process holds it locked (or it is not a database), the header and
+    /// schema are read by the first statement that needs them, which reports
+    /// `database is locked` ([`Error::Busy`], after `PRAGMA busy_timeout`) or
+    /// `file is not a database` (`SQLITE_NOTADB`) — and the next statement
+    /// tries again.
     pub fn open_vfs(vfs: &dyn Vfs, path: &str) -> Result<Connection> {
         let main = vfs.open(path, OpenFlags::READ_WRITE)?;
         // An empty file (one a new connection created and no transaction
@@ -810,11 +835,9 @@ impl Connection {
             drop(main);
             return Connection::create_vfs(vfs, path, 4096);
         }
-        let journal = vfs.open_companion(&journal_path(path))?;
-        let wal = vfs.open_companion(&wal_path(path))?;
-        let mut c = Connection::from_pager(WritePager::open_wal(main, Some(journal), Some(wal))?)?;
-        c.main_file = path.to_string();
-        Ok(c)
+        // The header and schema are read now if that does not wait, else
+        // at the first statement that needs them (`lazy_open`).
+        Connection::open_vfs_lazy(vfs, path, main)
     }
 
     /// Open an existing database read-only through `vfs`. If a `<path>-wal` file
@@ -919,7 +942,11 @@ impl Connection {
             main.write_all_at(bytes, 0)?;
             main.sync()?;
         }
-        Connection::open_vfs(&vfs, "main")
+        // An image is read now: nothing else can hold its lock, and a
+        // malformed one is refused here.
+        let c = Connection::open_vfs(&vfs, "main")?;
+        c.ensure_open()?;
+        Ok(c)
     }
 
     /// Replace this connection's `main` database with the database image `bytes`
@@ -938,6 +965,7 @@ impl Connection {
         }
         let mut fresh = Connection::deserialize(bytes)?;
         core::mem::swap(&mut self.backend, &mut fresh.backend);
+        core::mem::swap(self.pending_open.get_mut(), fresh.pending_open.get_mut());
         core::mem::swap(&mut self.schema, &mut fresh.schema);
         self.last_insert_rowid.set(0);
         self.changes.set(0);
@@ -946,6 +974,9 @@ impl Connection {
 
     /// The schema catalog.
     pub fn schema(&self) -> &Schema {
+        // A deferred open of `main` happens now (an error leaves the empty
+        // catalog; the next statement reports it).
+        let _ = self.ensure_open();
         &self.schema
     }
 
@@ -1031,7 +1062,7 @@ impl Connection {
     /// the pager's lock state is interior-mutable.
     fn ensure_read_txn_lock(&self) -> Result<()> {
         if (self.in_tx || self.open_savepoints > 0)
-            && let Backend::Write(w) = &self.backend
+            && let Backend::Write(w) = &*self.backend
         {
             self.with_busy_retry(|| w.begin_read_txn())?;
         }
@@ -1056,7 +1087,7 @@ impl Connection {
     /// waits with it on the write lock and at commit.
     pub(super) fn set_busy_timeout_all(&self, ms: i64) {
         self.busy_timeout.set(ms);
-        let backends = core::iter::once(&self.backend)
+        let backends = core::iter::once(&*self.backend)
             .chain(self.attached.iter().map(|a| &a.backend))
             .chain(self.temp_db.iter().map(|t| &t.backend));
         for b in backends {
@@ -1070,7 +1101,7 @@ impl Connection {
     /// database of the connection.
     pub(super) fn set_wal_autocheckpoint_all(&self, frames: i64) {
         self.wal_autocheckpoint.set(frames);
-        let backends = core::iter::once(&self.backend)
+        let backends = core::iter::once(&*self.backend)
             .chain(self.attached.iter().map(|a| &a.backend))
             .chain(self.temp_db.iter().map(|t| &t.backend));
         for b in backends {
@@ -1119,7 +1150,10 @@ impl Connection {
             }
             self.skip_page_check
                 .set(schema_reload::sets_writable_schema(&cache[0].1));
-            return Ok(cache[0].1.clone());
+            let stmt = cache[0].1.clone();
+            drop(cache);
+            self.ensure_open_before(&stmt)?;
+            return Ok(stmt);
         }
         let (stmt, deep) = sql::parser::parse_one_with_limits(sql, self.parse_limits())?;
         self.skip_page_check
@@ -1143,6 +1177,8 @@ impl Connection {
             cache.truncate(CAPACITY - 1);
             cache.insert(0, (String::from(sql), stmt.clone()));
         }
+        drop(cache);
+        self.ensure_open_before(&stmt)?;
         Ok(stmt)
     }
 
@@ -1285,14 +1321,14 @@ impl Connection {
         let took_transient = if matches!(stmt, Statement::Select(_))
             && !self.in_tx
             && self.open_savepoints == 0
-            && let Backend::Write(w) = &self.backend
+            && let Backend::Write(w) = &*self.backend
         {
             self.with_busy_retry(|| w.begin_autocommit_read())?
         } else {
             false
         };
         let release = || {
-            if took_transient && let Backend::Write(w) = &self.backend {
+            if took_transient && let Backend::Write(w) = &*self.backend {
                 w.end_autocommit_read();
             }
         };
@@ -2004,7 +2040,7 @@ impl Connection {
                 // later fail BUSY on it. On BUSY no transaction starts.
                 if *ty != crate::sql::ast::TransactionType::Deferred
                     && self.open_savepoints == 0
-                    && let Backend::Write(w) = &mut self.backend
+                    && let Backend::Write(w) = &mut *self.backend
                 {
                     if *ty == crate::sql::ast::TransactionType::Exclusive {
                         w.begin_write_exclusive()?;
@@ -2044,6 +2080,7 @@ impl Connection {
                     self.in_tx = false;
                     self.open_savepoints = 0;
                     self.defer_foreign_keys.set(false);
+                    self.fk_forgiven.borrow_mut().clear();
                     self.vm_vtab_txn_on(vtabs, vm_vtab_txn::VtabTxn::Rollback)?;
                     self.schema = Schema::read(self.backend.source())?;
                     self.fire_rollback_hook();
@@ -2064,6 +2101,7 @@ impl Connection {
                 // `PRAGMA defer_foreign_keys` is per-transaction: SQLite clears it
                 // at each COMMIT/ROLLBACK.
                 self.defer_foreign_keys.set(false);
+                self.fk_forgiven.borrow_mut().clear();
                 return Ok(0);
             }
             Statement::Savepoint(name) => {
@@ -2104,6 +2142,7 @@ impl Connection {
                         self.schema = Schema::read(self.backend.source())?;
                         self.fire_rollback_hook();
                         self.defer_foreign_keys.set(false);
+                        self.fk_forgiven.borrow_mut().clear();
                         return Err(commit_hook_veto());
                     } else {
                         self.backend.writer()?.commit()?;
@@ -2118,6 +2157,7 @@ impl Connection {
                     // Finalizing the implicit transaction returns to autocommit —
                     // clear the per-transaction defer flag (as COMMIT does).
                     self.defer_foreign_keys.set(false);
+                    self.fk_forgiven.borrow_mut().clear();
                 }
                 return Ok(0);
             }
@@ -2151,6 +2191,7 @@ impl Connection {
                 // `PRAGMA defer_foreign_keys` is per-transaction: SQLite clears it
                 // at each COMMIT/ROLLBACK.
                 self.defer_foreign_keys.set(false);
+                self.fk_forgiven.borrow_mut().clear();
                 self.vm_vtab_txn_on(vtabs, vm_vtab_txn::VtabTxn::Rollback)?;
                 self.schema = Schema::read(self.backend.source())?;
                 self.vm_stale_main.set(false);
@@ -2457,7 +2498,7 @@ impl Connection {
             DbRef::Main => {}
             DbRef::Temp => {
                 let t = self.temp_db.as_mut().expect("temp db exists");
-                core::mem::swap(&mut self.backend, &mut t.backend);
+                core::mem::swap(&mut *self.backend, &mut t.backend);
                 core::mem::swap(&mut self.schema, &mut t.schema);
             }
             DbRef::Attached(i) => self.swap_attached(i),
@@ -2465,7 +2506,7 @@ impl Connection {
     }
 
     fn swap_attached(&mut self, i: usize) {
-        core::mem::swap(&mut self.backend, &mut self.attached[i].backend);
+        core::mem::swap(&mut *self.backend, &mut self.attached[i].backend);
         core::mem::swap(&mut self.schema, &mut self.attached[i].schema);
     }
 
@@ -2965,7 +3006,7 @@ impl Connection {
         use crate::schema::ObjectType;
         // In-place VACUUM on a read-only backend is a no-op; `VACUUM … INTO`
         // only reads the source, so it proceeds regardless of the backend.
-        if into.is_none() && !matches!(self.backend, Backend::Write(_)) {
+        if into.is_none() && !matches!(*self.backend, Backend::Write(_)) {
             return Ok(());
         }
         let user_version = self.backend.source().header().user_version;
@@ -3436,14 +3477,49 @@ impl Connection {
         // transaction, so all of them must be verified now — not just the ones
         // declared `INITIALLY DEFERRED`.
         let defer_all = self.defer_foreign_keys.get();
+        let mut forgiven = self.fk_forgiven.borrow().clone();
+        let mut failed = false;
+        self.fk_violations(defer_all, &mut |t, i, key| {
+            // A violation forgiven by `PRAGMA defer_foreign_keys = 0` is
+            // not counted again.
+            match forgiven
+                .iter()
+                .position(|(ft, fi, fk)| ft == t && *fi == i && fk.as_slice() == key)
+            {
+                Some(p) => {
+                    forgiven.swap_remove(p);
+                    true
+                }
+                None => {
+                    failed = true;
+                    false
+                }
+            }
+        })?;
+        if failed {
+            return Err(Error::Constraint("FOREIGN KEY constraint failed".into()));
+        }
+        Ok(())
+    }
+
+    /// Call `f(child table, foreign key index, child key)` for each child
+    /// row whose key has no parent row, over every foreign key (with
+    /// `all`) or the `DEFERRABLE INITIALLY DEFERRED` ones; stop when `f`
+    /// returns `false`.
+    fn fk_violations(
+        &self,
+        all: bool,
+        f: &mut dyn FnMut(&str, usize, &[Value]) -> bool,
+    ) -> Result<()> {
         for obj in self.schema.objects() {
             if obj.obj_type != crate::schema::ObjectType::Table {
                 continue;
             }
-            let fks: Vec<ForeignKey> = self
+            let fks: Vec<(usize, ForeignKey)> = self
                 .foreign_keys_of(&obj.name)?
                 .into_iter()
-                .filter(|fk| defer_all || fk.initially_deferred)
+                .enumerate()
+                .filter(|(_, fk)| all || fk.initially_deferred)
                 .collect();
             if fks.is_empty() {
                 continue;
@@ -3451,16 +3527,32 @@ impl Connection {
             let meta = self.table_meta(&obj.name)?;
             // The child may be WITHOUT ROWID — scan by storage kind.
             for row in self.scan_rows(&meta)? {
-                for fk in &fks {
+                for (i, fk) in &fks {
                     if let Some(key) = self.child_key_values(&meta, fk, &row)
                         && !self.parent_has_key(fk, &key)?
+                        && !f(&obj.name, *i, &key)
                     {
-                        return Err(Error::Constraint("FOREIGN KEY constraint failed".into()));
+                        return Ok(());
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// `PRAGMA defer_foreign_keys = 0` (`db->nDeferredCons = 0;
+    /// db->nDeferredImmCons = 0`): the violations standing now in the open
+    /// transaction are forgiven.
+    pub(super) fn fk_forgive_violations(&self) {
+        if !self.foreign_keys || (!self.in_tx && self.open_savepoints == 0) {
+            return;
+        }
+        let mut all = Vec::new();
+        let _ = self.fk_violations(true, &mut |t, i, key| {
+            all.push((String::from(t), i, key.to_vec()));
+            true
+        });
+        *self.fk_forgiven.borrow_mut() = all;
     }
 
     /// The child key values for `fk` from a child row, or `None` if any is NULL.
@@ -3543,6 +3635,7 @@ impl Connection {
     /// rollback-journal value, so a database currently in WAL mode serializes to
     /// a self-contained image that needs no companion `-wal` file.
     pub fn serialize(&self) -> Result<Vec<u8>> {
+        self.ensure_open()?;
         let src = self.backend.source();
         let n = src.page_count();
         let page_size = src.header().page_size as usize;
@@ -3570,10 +3663,32 @@ impl Connection {
     /// [`session_changeset`](Self::session_changeset) to obtain the
     /// SQLite-compatible changeset blob. Several sessions may record at once.
     pub fn create_session(&self) -> crate::session::Session {
-        let state =
-            alloc::rc::Rc::new(core::cell::RefCell::new(crate::session::SessionState::new()));
+        self.create_session_db("main")
+    }
+
+    /// Create a change-tracking [`Session`](crate::Session) on database `db`
+    /// of this connection — `main`, `temp` or the schema name of an attached
+    /// database (`sqlite3session_create(db, zDb, …)`). The session records
+    /// the changes made to that database's tables only, and its changesets
+    /// read the rows' current values from it. As in SQLite the name is not
+    /// checked here: a session on a database that is not attached records
+    /// nothing until one of that name is.
+    pub fn create_session_db(&self, db: &str) -> crate::session::Session {
+        let state = alloc::rc::Rc::new(core::cell::RefCell::new(
+            crate::session::SessionState::new_db(db),
+        ));
         self.session.borrow_mut().add(&state);
         crate::session::Session::new(state)
+    }
+
+    /// The catalog of database `db` (`main`, `temp` or an attached name),
+    /// for the session recorder; `None` when no such database is open.
+    fn session_schema(&self, db: &str) -> Option<&Schema> {
+        let r = self.resolve_db(Some(db)).ok()?;
+        if r == DbRef::Temp && self.temp_db.is_none() {
+            return None;
+        }
+        Some(self.db_parts(r).0)
     }
 
     /// Produce the changeset blob for `session`, reading the current values of
@@ -3607,6 +3722,7 @@ impl Connection {
     /// column, in declared order — exactly the columns SQLite flags as PK.
     fn session_pk_layout(
         &self,
+        schema: &Schema,
         table: &str,
         meta: &TableMeta,
     ) -> Result<Option<(Vec<u8>, Vec<usize>)>> {
@@ -3622,7 +3738,7 @@ impl Connection {
         }
         // Otherwise re-derive the PK columns from the table's DDL. This covers a
         // composite PK, a non-integer single PK, and a WITHOUT ROWID table.
-        let obj = match self.schema.table(table) {
+        let obj = match schema.table(table) {
             Some(o) => o,
             None => return Ok(None),
         };
@@ -3881,7 +3997,7 @@ impl Connection {
     /// the temp database to exist (created by [`ensure_temp`](Self::ensure_temp)).
     fn db_parts(&self, db: DbRef) -> (&Schema, &Backend) {
         match db {
-            DbRef::Main => (&self.schema, &self.backend),
+            DbRef::Main => (&self.schema, &*self.backend),
             DbRef::Temp => {
                 let t = self.temp_db.as_ref().expect("temp db exists");
                 (&t.schema, &t.backend)
@@ -4466,7 +4582,7 @@ impl crate::vm::vdbe::host::FuncHost for Connection {
         self.open_savepoints as i32
     }
     fn vm_select_can_write(&self) -> bool {
-        matches!(self.backend, Backend::Write(_)) && !self.query_only
+        matches!(*self.backend, Backend::Write(_)) && !self.query_only
     }
     fn vtab_auth_take(&self) -> Option<Box<crate::vm::codegen::auth::AuthFn>> {
         self.auth_lend()

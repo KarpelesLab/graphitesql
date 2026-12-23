@@ -110,7 +110,7 @@ impl Connection {
             authorizer: &self.authorizer,
             misc: &self.misc,
         };
-        let main = match &mut self.backend {
+        let main = match &mut *self.backend {
             Backend::Write(w) => PagerRef::Write(w.as_mut()),
             Backend::Read(r) => PagerRef::Read(&**r),
         };

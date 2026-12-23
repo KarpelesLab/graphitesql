@@ -254,7 +254,16 @@ impl Connection {
         sql: &str,
         explain: bool,
     ) -> Result<Vdbe> {
+        if self.open_pending() && super::lazy_open::reads_schema(stmt) {
+            self.ensure_open()?;
+        }
         let prog = self.vm_compile_ddl_ctx(stmt, sql, explain, false)?;
+        // A program that will begin a transaction on (or vacuum) `main`
+        // opens it before the statement takes any lock; `EXPLAIN` only
+        // compiles.
+        if !explain {
+            self.ensure_open_for(&prog)?;
+        }
         if self.vm_stale_reset(&prog) {
             return self.vm_compile_ddl_ctx(stmt, sql, explain, false);
         }
@@ -265,6 +274,7 @@ impl Connection {
     /// program plans a query: CREATE TABLE … AS SELECT), from the
     /// `OP_Explain`s of its program compiled with `pParse->explain == 2`.
     pub(super) fn vm_eqp_ddl(&self, stmt: &Statement, sql: &str) -> Result<QueryResult> {
+        self.ensure_open()?;
         let prog = self.vm_compile_ddl_ctx(stmt, sql, true, true)?;
         let rows = prog
             .a_op
@@ -334,7 +344,7 @@ impl Connection {
             analysis_limit,
             z_sql: Some(z_sql),
             z_sql_ofs,
-            main_readonly: !matches!(self.backend, Backend::Write(_)),
+            main_readonly: !matches!(*self.backend, Backend::Write(_)),
             objects: self.schema.objects().to_vec(),
             auto_vacuum: self.backend.source().header().largest_root_page != 0,
             aux_objects: core::iter::once(
@@ -409,7 +419,8 @@ impl Connection {
     /// Run `prog` to completion on the main database, with the DDL area's
     /// inputs set from the connection. Returns the program's DDL outputs.
     fn vm_run_ddl_program(&mut self, prog: &Vdbe) -> Result<vm::vdbe::exec_ddl::DdlExec> {
-        let stmt_journal = prog.uses_stmt_journal && matches!(self.backend, Backend::Write(_));
+        self.ensure_open_for(prog)?;
+        let stmt_journal = prog.uses_stmt_journal && matches!(*self.backend, Backend::Write(_));
         self.vm_vtab_stmt_begin(stmt_journal)?;
         let auto_commit = !self.in_tx && self.open_savepoints == 0;
         let journal_dbs = self.vm_journal_dbs();
@@ -465,7 +476,7 @@ impl Connection {
         let mut rows = Vec::new();
         let r = loop {
             let step = {
-                let main = match &mut self.backend {
+                let main = match &mut *self.backend {
                     Backend::Write(w) => PagerRef::Write(w.as_mut()),
                     Backend::Read(r) => PagerRef::Read(&**r),
                 };
@@ -610,6 +621,7 @@ impl Connection {
                 "PRAGMA modifies the connection; use execute()",
             ));
         }
+        self.ensure_open_for(&prog)?;
         for e in &prog.pragma_effects {
             self.vm_apply_pragma_effect_cell(e);
         }
@@ -633,11 +645,12 @@ impl Connection {
                 "PRAGMA modifies the connection; use execute()",
             ));
         }
+        self.ensure_open_for(&prog)?;
         for e in &prog.pragma_effects {
             self.vm_apply_pragma_effect_cell(e);
         }
         let vars: [Value; 0] = [];
-        let main = match &self.backend {
+        let main = match &*self.backend {
             Backend::Write(w) => PagerRef::Read(w.as_ref()),
             Backend::Read(r) => PagerRef::Read(r.as_ref()),
         };
@@ -1097,7 +1110,7 @@ impl Connection {
             locking_exclusive: x.locking_exclusive,
             page_size: dbs.iter().map(|d| d.0).collect(),
             auto_vacuum: dbs.iter().map(|d| d.1).collect(),
-            page_size_fixed: match &self.backend {
+            page_size_fixed: match &*self.backend {
                 Backend::Write(w) => !w.is_pristine(),
                 Backend::Read(_) => true,
             },
@@ -1202,7 +1215,7 @@ impl Connection {
                 }
                 PragmaEffect::AutoVacuum(mode) => {
                     self.next_autovac.set(*mode as i32);
-                    if let Backend::Write(w) = &mut self.backend {
+                    if let Backend::Write(w) = &mut *self.backend {
                         let target = match mode {
                             1 => crate::pager::AutoVacuum::Full,
                             2 => crate::pager::AutoVacuum::Incremental,
@@ -1226,7 +1239,7 @@ impl Connection {
                     for st in self.vm_pragma.borrow_mut().db_state.values_mut() {
                         st.secure_delete = None;
                     }
-                    if let Backend::Write(w) = &mut self.backend {
+                    if let Backend::Write(w) = &mut *self.backend {
                         w.set_secure_delete(*b != 0);
                     }
                 }
@@ -1253,12 +1266,12 @@ impl Connection {
                     // sqlite3BtreeSetPageSize while the file is empty.
                     let n = i32::try_from(*n).unwrap_or(0);
                     self.next_page_size.set(n);
-                    if let Backend::Write(w) = &mut self.backend {
+                    if let Backend::Write(w) = &mut *self.backend {
                         w.reshape_if_pristine(u32::try_from(n).ok(), None)?;
                     }
                 }
                 PragmaEffect::Encoding(z) => {
-                    if let Backend::Write(w) = &mut self.backend
+                    if let Backend::Write(w) = &mut *self.backend
                         && let Some(enc) = crate::format::TextEncoding::from_pragma_name(z)
                         && w.reshape_if_pristine(None, Some(enc))?
                     {
@@ -1299,7 +1312,10 @@ impl Connection {
                 }
                 x.flags = (x.flags | (set & !OWN_FLAGS)) & !(clear & !OWN_FLAGS);
             }
-            PragmaEffect::ResetDeferredCons => {}
+            PragmaEffect::ResetDeferredCons => {
+                drop(x);
+                self.fk_forgive_violations();
+            }
             PragmaEffect::BusyTimeout(v) => self.set_busy_timeout_all(*v),
             PragmaEffect::SoftHeapLimit(v) => self.soft_heap_limit.set(*v),
             PragmaEffect::HardHeapLimit(n) => {
@@ -1374,7 +1390,7 @@ impl Connection {
     fn vm_apply_journal_changes(&mut self, changes: &[(i32, &'static str)]) -> Result<()> {
         for &(i_db, mode) in changes {
             let (backend, mem) = match i_db {
-                0 => (&mut self.backend, self.main_file.is_empty()),
+                0 => (&mut *self.backend, self.main_file.is_empty()),
                 1 => match &mut self.temp_db {
                     Some(t) => (&mut t.backend, true),
                     None => continue,

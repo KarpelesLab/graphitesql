@@ -374,10 +374,27 @@ impl Connection {
             no_update_loop: flags & CHANGESETAPPLY_NOUPDATELOOP != 0,
             ..ApplyCtx::default()
         };
-        // SQLITE_CHANGESETAPPLY_FKNOACTION makes foreign-key actions behave
-        // as NO ACTION; the engine has no such switch, so it is accepted
-        // and has no effect.
-        let _ = CHANGESETAPPLY_FKNOACTION;
+        // SQLITE_CHANGESETAPPLY_FKNOACTION: foreign-key actions behave as
+        // NO ACTION (`SQLITE_FkNoAction`) until the apply ends, so an
+        // orphaned child is left in place and counted as a violation.
+        let saved_fk_no_action = self.fk_no_action.get();
+        if flags & CHANGESETAPPLY_FKNOACTION != 0 {
+            self.fk_no_action.set(true);
+        }
+        let r = self.session_apply_inner(&mut it, &mut filter, xconflict, &mut ap, flags);
+        self.fk_no_action.set(saved_fk_no_action);
+        r
+    }
+
+    /// The body of [`session_apply`](Self::session_apply).
+    fn session_apply_inner(
+        &mut self,
+        it: &mut ChangesetIter<'_>,
+        filter: &mut Filter<'_>,
+        xconflict: &mut ConflictFn<'_>,
+        ap: &mut ApplyCtx,
+        flags: i32,
+    ) -> Result<Vec<u8>> {
         let nosavepoint = flags & CHANGESETAPPLY_NOSAVEPOINT != 0;
         let mut res: Result<()> = Ok(());
         if !nosavepoint {
@@ -397,7 +414,7 @@ impl Connection {
             let ncol = it.ncol;
             if b_new {
                 if have_tab
-                    && let Err(e) = self.session_retry_constraints(it.patchset, &mut ap, xconflict)
+                    && let Err(e) = self.session_retry_constraints(it.patchset, ap, xconflict)
                 {
                     res = Err(e);
                     break;
@@ -411,7 +428,7 @@ impl Connection {
                 ap.rebase_started = false;
                 ap.constraints.clear();
                 let name = String::from_utf8_lossy(it.tab_bytes()).into_owned();
-                mismatch = match &mut filter {
+                mismatch = match filter {
                     Filter::Table(f) => !f(&name),
                     _ => false,
                 };
@@ -444,12 +461,12 @@ impl Connection {
             if mismatch {
                 continue;
             }
-            if let Filter::Change(f) = &mut filter
-                && !f(&it)
+            if let Filter::Change(f) = filter
+                && !f(it)
             {
                 continue;
             }
-            res = self.session_apply_one_with_retry(&mut it, &mut ap, xconflict);
+            res = self.session_apply_one_with_retry(it, ap, xconflict);
         }
         let patchset = it.patchset;
         if res.is_ok()
@@ -458,7 +475,7 @@ impl Connection {
             res = Err(e);
         }
         if res.is_ok() && have_tab {
-            res = self.session_retry_constraints(patchset, &mut ap, xconflict);
+            res = self.session_retry_constraints(patchset, ap, xconflict);
         }
         if res.is_ok() {
             let nfk = i32::from(self.foreign_keys && self.check_deferred_fks().is_err());
@@ -1112,11 +1129,12 @@ impl Connection {
 // ---------------------------------------------------------------------------
 
 use super::{ColumnInfo, TableMeta};
+use crate::schema::Schema;
 use crate::session::{ChangeOp, Session, SessionState, TableLayout};
 
 impl Connection {
     /// The recorder's view of `table`: visible columns and PK flags.
-    fn session_layout(&self, table: &str, meta: &TableMeta) -> TableLayout {
+    fn session_layout(&self, schema: &Schema, table: &str, meta: &TableMeta) -> TableLayout {
         if table.eq_ignore_ascii_case("sqlite_stat1") {
             // `sessionTableInfo` pretends (tbl, idx) is the primary key.
             return TableLayout {
@@ -1126,7 +1144,7 @@ impl Connection {
         }
         let ncol = meta.columns.iter().filter(|c| !c.hidden).count();
         let pk_flags = self
-            .session_pk_layout(table, meta)
+            .session_pk_layout(schema, table, meta)
             .ok()
             .flatten()
             .map(|(f, _)| f);
@@ -1166,10 +1184,13 @@ impl Connection {
 
     /// `xPreUpdate`: hand one row operation to every live, enabled session
     /// (`sessionFindTable` + `sessionPreupdateOneChange`, and for an UPDATE
-    /// the INSERT of the new key). `keys` are the rowids before and after.
+    /// the INSERT of the new key) recording database `db`. `keys` are the
+    /// rowids before and after.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn session_record_row(
         &self,
+        db: &str,
+        schema: &Schema,
         table: &str,
         meta: &TableMeta,
         op: ChangeOp,
@@ -1196,14 +1217,14 @@ impl Connection {
             let Ok(mut st) = st.try_borrow_mut() else {
                 continue;
             };
-            if !st.is_enabled() {
+            if !st.is_enabled() || !st.db().eq_ignore_ascii_case(db) {
                 continue;
             }
             let Some(ti) = st.find_table(table) else {
                 continue;
             };
             if st.needs_init(ti) {
-                let l = layout.get_or_insert_with(|| self.session_layout(table, meta));
+                let l = layout.get_or_insert_with(|| self.session_layout(schema, table, meta));
                 st.init_table(ti, l);
             }
             st.preupdate_one(ti, op, keys.0, old.as_deref(), new.as_deref(), indirect);
@@ -1226,19 +1247,30 @@ impl Connection {
     /// match exactly (same type, same bytes).
     pub(crate) fn session_read_row(
         &self,
+        db: &str,
         table: &str,
         rowid: bool,
         pk: &[Value],
     ) -> Result<Option<Vec<Value>>> {
+        let qdb = quote_ident(db);
         if table.eq_ignore_ascii_case("sqlite_stat1") && !rowid {
             let res = self.query_params(
-                "SELECT tbl, ?2, stat FROM main.sqlite_stat1 WHERE tbl IS ?1 AND \
-                 idx IS (CASE WHEN ?2=X'' THEN NULL ELSE ?2 END)",
+                &alloc::format!(
+                    "SELECT tbl, ?2, stat FROM {qdb}.sqlite_stat1 WHERE tbl IS ?1 AND \
+                     idx IS (CASE WHEN ?2=X'' THEN NULL ELSE ?2 END)"
+                ),
                 &params(pk.to_vec()),
             )?;
             return Ok(res.rows.into_iter().next());
         }
-        let meta = self.table_meta(table)?;
+        let Some(schema) = self.session_schema(db) else {
+            return Err(Error::Error(alloc::format!("no such table: {db}.{table}")));
+        };
+        let meta = if db.eq_ignore_ascii_case("main") {
+            self.table_meta(table)?
+        } else {
+            self.table_meta_in(schema, table)?
+        };
         let visible: Vec<&ColumnInfo> = meta.columns.iter().filter(|c| !c.hidden).collect();
         let mut cols: Vec<String> = Vec::new();
         let mut pk_cols: Vec<String> = Vec::new();
@@ -1246,7 +1278,7 @@ impl Connection {
             cols.push(String::from(SESSIONS_ROWID));
             pk_cols.push(String::from(SESSIONS_ROWID));
         } else {
-            let Some((_, pos)) = self.session_pk_layout(table, &meta)? else {
+            let Some((_, pos)) = self.session_pk_layout(schema, table, &meta)? else {
                 return Ok(None);
             };
             for p in pos {
@@ -1268,7 +1300,7 @@ impl Connection {
             ));
         }
         let sql = alloc::format!(
-            "SELECT {} FROM main.{} WHERE {}",
+            "SELECT {} FROM {qdb}.{} WHERE {}",
             cols.join(","),
             quote_ident(table),
             wheres.join(" AND ")
@@ -1298,9 +1330,10 @@ impl Connection {
         {
             let mut st = session.state.borrow_mut();
             if st.needs_init(ti) {
-                let layout = match self.table_meta(table) {
-                    Ok(meta) => self.session_layout(table, &meta),
-                    Err(_) => TableLayout {
+                let to_db = String::from(st.db());
+                let layout = match self.session_meta(&to_db, table) {
+                    Some((schema, meta)) => self.session_layout(schema, table, &meta),
+                    None => TableLayout {
                         ncol: 0,
                         pk_flags: None,
                     },
@@ -1328,7 +1361,8 @@ impl Connection {
         } else {
             TableInfo::default()
         };
-        let to = self.session_table_info("main", table, implicit)?;
+        let to_db = String::from(session.state.borrow().db());
+        let to = self.session_table_info(&to_db, table, implicit)?;
         let mut mismatch = false;
         let mut has_key = false;
         if from.cols.len() != ncol_to {
@@ -1361,7 +1395,7 @@ impl Connection {
         if !has_key {
             return Ok(());
         }
-        let qmain = quote_ident("main");
+        let qmain = quote_ident(&to_db);
         let qfrom = quote_ident(from_db);
         let qt = quote_ident(table);
         let col = |db: &str, i: usize| alloc::format!("{db}.{qt}.{}", quote_ident(&to.cols[i]));
@@ -1437,6 +1471,24 @@ impl Connection {
             );
         }
         Ok(())
+    }
+}
+
+impl Connection {
+    /// The catalog of database `db` and the shape of its table `table`, for
+    /// the session recorder.
+    pub(super) fn session_meta(
+        &self,
+        db: &str,
+        table: &str,
+    ) -> Option<(&Schema, alloc::rc::Rc<TableMeta>)> {
+        let schema = self.session_schema(db)?;
+        let meta = if db.eq_ignore_ascii_case("main") {
+            self.table_meta(table).ok()?
+        } else {
+            self.table_meta_in(schema, table).ok()?
+        };
+        Some((schema, meta))
     }
 }
 

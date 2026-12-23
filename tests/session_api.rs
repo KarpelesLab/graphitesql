@@ -1019,6 +1019,69 @@ fn apply_foreign_keys_match_sqlite() {
     config_strm_size(1024);
 }
 
+/// `SQLITE_CHANGESETAPPLY_FKNOACTION`: while the changeset is applied the
+/// foreign-key actions (CASCADE, SET NULL, SET DEFAULT, RESTRICT) behave as
+/// NO ACTION, so the orphaned children are left in place and counted as
+/// violations for the FOREIGN_KEY conflict.
+#[test]
+fn apply_fknoaction_matches_sqlite() {
+    let _g = CHUNK.lock().unwrap_or_else(|e| e.into_inner());
+    let parent = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c);";
+    let base = format!("{parent} INSERT INTO t VALUES(1, 'x', 0), (2, 'y', 0), (3, 'z', 0);");
+    let (del, _) = record(&base, "DELETE FROM t WHERE a < 3;");
+    let (upd, _) = record(
+        &base,
+        "UPDATE t SET a = 10 WHERE a = 1; UPDATE t SET b = 'q';",
+    );
+    let dump_sql = "SELECT 't', quote(a), quote(b), quote(c) FROM t ORDER BY a;\
+        SELECT 'u', quote(x), quote(y), quote(z) FROM u ORDER BY x;\
+        SELECT 'f', quote(foreign_keys) FROM pragma_foreign_keys;\
+        SELECT 'd', quote(defer_foreign_keys) FROM pragma_defer_foreign_keys;";
+    for action in [
+        "ON DELETE CASCADE ON UPDATE CASCADE",
+        "ON DELETE SET NULL ON UPDATE SET NULL",
+        "ON DELETE SET DEFAULT ON UPDATE SET DEFAULT",
+        "ON DELETE RESTRICT ON UPDATE RESTRICT",
+        "",
+        "ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED",
+    ] {
+        let target = format!(
+            "PRAGMA foreign_keys = ON; {parent}\
+             CREATE TABLE u(x TEXT PRIMARY KEY, y, z DEFAULT 3 REFERENCES t(a) {action}) WITHOUT ROWID;\
+             INSERT INTO t VALUES(1, 'x', 0), (2, 'y', 0), (3, 'z', 0);\
+             INSERT INTO u VALUES('k', 1, 1), ('l', 2, 1), ('m', 3, 2), ('n', 4, 3);"
+        );
+        for cs in [&del, &upd] {
+            for flags in [0, 8, 8 | 1] {
+                for policy in ["OOOOO", "OOOOA"] {
+                    check_apply(Apply {
+                        flags,
+                        dump: dump_sql,
+                        ..apply(&target, cs, policy)
+                    });
+                }
+            }
+        }
+    }
+    // The switch only lasts for the apply: a later DELETE cascades again.
+    let target = format!(
+        "PRAGMA foreign_keys = ON; {parent}\
+         CREATE TABLE u(x TEXT PRIMARY KEY, y, z REFERENCES t(a) ON DELETE CASCADE) WITHOUT ROWID;\
+         INSERT INTO t VALUES(1, 'x', 0), (2, 'y', 0), (3, 'z', 0);\
+         INSERT INTO u VALUES('k', 1, 1), ('m', 3, 3);"
+    );
+    let mut c = Connection::open_memory().unwrap();
+    c.execute_batch(&target).unwrap();
+    c.changeset_apply_v2(&del, |_| true, |_, _| ConflictAction::Omit, 8)
+        .unwrap();
+    c.execute_batch("DELETE FROM t WHERE a = 3").unwrap();
+    assert_eq!(
+        dump(&c, "SELECT x FROM u ORDER BY x"),
+        dump(&c, "SELECT 'k'")
+    );
+    config_strm_size(1024);
+}
+
 /// The old one-argument handler forms still work, as wrappers of the port.
 #[test]
 fn apply_wrappers_agree() {
@@ -1062,7 +1125,11 @@ fn run_session(cmds: &[&str]) -> String {
         let n: usize = n.parse().unwrap();
         match op {
             "create" => {
-                sessions[n] = Some(conn.create_session());
+                sessions[n] = Some(if arg.is_empty() {
+                    conn.create_session()
+                } else {
+                    conn.create_session_db(arg)
+                });
                 push("create 0\n".into());
             }
             "delete" => sessions[n] = None,
@@ -1128,12 +1195,14 @@ fn run_session(cmds: &[&str]) -> String {
                         push(format!("changeset_size {}\n", s.changeset_size()));
                         // Streaming gives the same bytes.
                         let mut v = Vec::new();
-                        conn.session_changeset_strm(s, |b| {
+                        let r = conn.session_changeset_strm(s, |b| {
                             v.extend_from_slice(b);
                             Ok(())
-                        })
-                        .unwrap();
-                        assert_eq!(v, conn.session_changeset(s).unwrap());
+                        });
+                        match conn.session_changeset(s) {
+                            Ok(c) => assert_eq!((r.unwrap(), v), ((), c)),
+                            Err(e) => assert_eq!(rc_of(&r), rc(&e)),
+                        }
                     }
                     "diff" => {
                         let (db, tab) = arg.split_once(':').unwrap();
@@ -1342,9 +1411,9 @@ fn session_diff_matches_sqlite() {
 }
 
 /// `sqlite_stat1` is recorded with (tbl, idx) as its key, a NULL idx as a
-/// zero-length blob, and applied through its special statements. (Written
-/// here with plain DML: graphitesql's ANALYZE does not report its
-/// `sqlite_stat1` writes to the pre-update hook.)
+/// zero-length blob, and applied through its special statements; written
+/// with plain DML and by ANALYZE (whose inserts reach the pre-update hook,
+/// and whose whole-database clear through OP_Clear does not).
 #[test]
 fn session_stat1_matches_sqlite() {
     let _g = CHUNK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1371,6 +1440,49 @@ fn session_stat1_matches_sqlite() {
         "sql:UPDATE sqlite_stat1 SET stat = '7' WHERE idx IS NULL; DELETE FROM sqlite_stat1 WHERE tbl = 't'",
         "cs:0",
     ]);
+    // ANALYZE itself: creating sqlite_stat1, refreshing all of it, one
+    // table, one index, and in an attached database.
+    let fresh = "sql:CREATE TABLE t(a INTEGER PRIMARY KEY, b); CREATE INDEX tb ON t(b);\
+        CREATE TABLE n(x); CREATE TABLE e(y); CREATE INDEX ey ON e(y);\
+        CREATE TABLE u(x TEXT PRIMARY KEY, y, z) WITHOUT ROWID; CREATE INDEX uz ON u(z);\
+        INSERT INTO t VALUES(1,2),(3,4),(5,4); INSERT INTO n VALUES(1);\
+        INSERT INTO u VALUES('a',1,1),('b',2,1)";
+    check_session(&[
+        fresh,
+        "create:0",
+        "attach:0:*",
+        "sql:ANALYZE",
+        "cs:0",
+        "sql:INSERT INTO t VALUES(7,8); INSERT INTO n VALUES(2); ANALYZE",
+        "cs:0",
+        "create:1",
+        "attach:1:*",
+        "sql:INSERT INTO t VALUES(9,8); ANALYZE t",
+        "cs:1",
+        "sql:INSERT INTO t VALUES(11,8); ANALYZE tb",
+        "cs:1",
+        "sql:ANALYZE main",
+        "cs:1",
+        "cs:0",
+    ]);
+    check_session(&[
+        fresh,
+        "sql:ATTACH ':memory:' AS aux; CREATE TABLE aux.t(a INTEGER PRIMARY KEY, b);\
+         CREATE INDEX aux.tb ON t(b); INSERT INTO aux.t VALUES(1, 1), (2, 1)",
+        "create:0:aux",
+        "attach:0:*",
+        "create:1",
+        "attach:1:*",
+        "sql:ANALYZE aux",
+        "cs:0",
+        "cs:1",
+        "sql:ANALYZE",
+        "cs:0",
+        "cs:1",
+        "sql:INSERT INTO aux.t VALUES(3, 2); ANALYZE aux.t",
+        "cs:0",
+        "cs:1",
+    ]);
     // Apply SQLite's own ANALYZE changeset elsewhere: inserted, then
     // conflicting.
     let cs = unhex(
@@ -1390,4 +1502,63 @@ fn session_stat1_matches_sqlite() {
         dump,
         ..apply(target, &inv, "ROROO")
     });
+}
+
+/// A session records its own database only (`sqlite3session_create(db,
+/// zDb)`): `main`, an attached database or TEMP, each matched
+/// case-insensitively; a session on a database that is not open records
+/// nothing, and one whose database was detached fails to make a changeset.
+#[test]
+fn session_on_attached_and_temp_databases_matches_sqlite() {
+    let _g = CHUNK.lock().unwrap_or_else(|e| e.into_inner());
+    config_strm_size(1024);
+    let setup = "sql:ATTACH ':memory:' AS aux; CREATE TABLE t(a INTEGER PRIMARY KEY, b);\
+        CREATE TABLE aux.t(a INTEGER PRIMARY KEY, b);\
+        CREATE TABLE aux.u(x TEXT PRIMARY KEY, y, z) WITHOUT ROWID;\
+        CREATE TABLE aux.w(p, q, r, PRIMARY KEY(q, p));\
+        CREATE TEMP TABLE t(a INTEGER PRIMARY KEY, b)";
+    check_session(&[
+        setup,
+        "create:0",
+        "attach:0:*",
+        "create:1:aux",
+        "attach:1:*",
+        "create:2:temp",
+        "attach:2:*",
+        "create:3:AUX",
+        "attach:3:t",
+        "create:4:nosuch",
+        "attach:4:*",
+        "sql:INSERT INTO main.t VALUES(1, 'm'); INSERT INTO aux.t VALUES(2, 'a');\
+         INSERT INTO temp.t VALUES(3, 't'); UPDATE aux.t SET b = 'A'; DELETE FROM main.t;\
+         INSERT INTO aux.u VALUES('k', 1, 2), ('l', 3, 4); INSERT INTO aux.w VALUES(1, 2, 3);",
+        "cs:0",
+        "cs:1",
+        "cs:2",
+        "cs:3",
+        "cs:4",
+        "sql:UPDATE aux.u SET z = 9 WHERE x = 'k'; DELETE FROM aux.u WHERE x = 'l';\
+         UPDATE aux.w SET r = 7; UPDATE temp.t SET a = 30; DELETE FROM aux.t",
+        "cs:1",
+        "cs:2",
+        "sql:DETACH aux",
+        "cs:1",
+        "cs:0",
+    ]);
+    // Triggers in the attached database: indirect changes; the
+    // session's diff compares against its own database.
+    check_session(&[
+        setup,
+        "sql:CREATE TABLE aux.log(id INTEGER PRIMARY KEY, v);\
+         CREATE TRIGGER aux.tr AFTER INSERT ON t BEGIN INSERT INTO log(v) VALUES(new.b); END;\
+         ATTACH ':memory:' AS other; CREATE TABLE other.t(a INTEGER PRIMARY KEY, b);\
+         INSERT INTO other.t VALUES(5, 'five'), (2, 'deux')",
+        "create:0:aux",
+        "attach:0:*",
+        "sql:INSERT INTO aux.t VALUES(2, 'two'), (4, 'four')",
+        "cs:0",
+        "create:1:aux",
+        "diff:1:other:t",
+        "cs:1",
+    ]);
 }

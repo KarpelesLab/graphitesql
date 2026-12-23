@@ -373,7 +373,7 @@ int main(int argc, char **argv){
         printf("sql %d\n", rc);
         sqlite3_free(zErr);
       }else if( strcmp(z, "create")==0 ){
-        rc = sqlite3session_create(db, "main", &ap[n]);
+        rc = sqlite3session_create(db, zRest ? zRest : "main", &ap[n]);
         printf("create %d\n", rc);
       }else if( strcmp(z, "attach")==0 ){
         rc = sqlite3session_attach(ap[n], strcmp(zRest, "*") ? zRest : 0);

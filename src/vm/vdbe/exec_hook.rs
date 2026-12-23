@@ -24,6 +24,9 @@ use alloc::vec::Vec;
 pub struct PreUpdate {
     /// `SQLITE_INSERT`, `SQLITE_DELETE` or `SQLITE_UPDATE`.
     pub op: i32,
+    /// The database written (`db->aDb[pCsr->iDb]`): 0 for `main`, 1 for
+    /// `temp`, 2 and up for the attached databases.
+    pub i_db: i32,
     /// The table changed (`zTbl`).
     pub tab: Rc<Table>,
     /// `iKey1`: the rowid before the change (the new rowid for an INSERT).
@@ -64,10 +67,16 @@ impl VdbeExec<'_> {
         if is_update {
             return;
         }
+        let i_db = self
+            .cursors
+            .get(op.p1 as usize)
+            .and_then(|c| c.as_deref())
+            .map_or(0, |c| c.i_db);
         let key = self.a_mem[op.p3 as usize].i;
         let mut data = self.a_mem[op.p2 as usize].clone();
         data.expand_blob();
         calls.push(PreUpdate {
+            i_db,
             op: SQLITE_INSERT,
             tab: Rc::clone(tab),
             key1: key,
@@ -94,7 +103,7 @@ impl VdbeExec<'_> {
             return Ok(());
         }
         let tab = Rc::clone(tab);
-        let (key1, old) = {
+        let (i_db, key1, old) = {
             let Some(c) = self
                 .cursors
                 .get_mut(op.p1 as usize)
@@ -115,7 +124,7 @@ impl VdbeExec<'_> {
             };
             let mut rec = Vec::new();
             c.bt.payload_into(cur_pg(&c.eph, env.db(c.i_db)), &mut rec)?;
-            (key, rec)
+            (c.i_db, key, rec)
         };
         let (op_code, key2, new) = if is_update {
             let reg = op.p3 as usize;
@@ -136,6 +145,7 @@ impl VdbeExec<'_> {
         let depth = self.prog.depth();
         if let Some(calls) = self.hook.pre_update.as_mut() {
             calls.push(PreUpdate {
+                i_db,
                 op: op_code,
                 tab,
                 key1,

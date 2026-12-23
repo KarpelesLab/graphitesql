@@ -12,8 +12,8 @@ use super::insert::sqlite3_halt_constraint;
 use super::resolve::{NameContext, sqlite3_resolve_expr_names};
 use super::tree::*;
 use super::trigger::{
-    SQLITE_DeferFKs, SQLITE_ForeignKeys, TK_DELETE, TK_UPDATE, sqlite3_code_row_trigger_direct,
-    sqlite3_triggers_exist,
+    SQLITE_DeferFKs, SQLITE_FkNoAction, SQLITE_ForeignKeys, TK_DELETE, TK_UPDATE,
+    sqlite3_code_row_trigger_direct, sqlite3_triggers_exist,
 };
 use crate::error::{Error, Result};
 use crate::sql::ast;
@@ -723,7 +723,10 @@ pub fn sqlite3_fk_check(
             )?;
         }
         if reg_old != 0 {
-            let e_action = fk.a_action[usize::from(a_change.is_some())];
+            let mut e_action = fk.a_action[usize::from(a_change.is_some())];
+            if p.trig.db_flags & SQLITE_FkNoAction != 0 {
+                e_action = OE_NONE;
+            }
             fk_scan_children(
                 p,
                 &mut src,
@@ -804,7 +807,7 @@ pub fn sqlite3_fk_required(
                 }
                 for fk in sqlite3_fk_references(p, tab)? {
                     if fk_parent_is_modified(tab, &fk, ch, chng_rowid) {
-                        if fk.a_action[1] != OE_NONE {
+                        if p.trig.db_flags & SQLITE_FkNoAction == 0 && fk.a_action[1] != OE_NONE {
                             return Ok(2);
                         }
                         if fk.z_from.eq_ignore_ascii_case(&tab.name) {
@@ -866,7 +869,10 @@ fn fk_action_trigger(
     is_update: bool,
 ) -> Result<Option<Rc<Trigger>>> {
     let i_action = usize::from(is_update);
-    let action = fk.a_action[i_action];
+    let mut action = fk.a_action[i_action];
+    if p.trig.db_flags & SQLITE_FkNoAction != 0 {
+        action = OE_NONE;
+    }
     if action == OE_NONE || (action == OE_RESTRICT && p.trig.db_flags & SQLITE_DeferFKs != 0) {
         return Ok(None);
     }

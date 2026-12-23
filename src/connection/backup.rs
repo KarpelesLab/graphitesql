@@ -131,6 +131,8 @@ impl BackupState {
         src: &Connection,
         src_name: &str,
     ) -> Result<Self> {
+        dest.ensure_open()?;
+        src.ensure_open()?;
         let d = find_db(dest, dest_name)?;
         find_db(src, src_name)?;
         if backend_of(dest, d).is_some_and(|b| !matches!(b, Backend::Write(_))) {

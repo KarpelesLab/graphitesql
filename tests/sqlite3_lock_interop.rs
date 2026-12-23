@@ -358,8 +358,6 @@ fn graphitesql_waits_for_sqlite3_through_the_busy_handler() {
     }
     let s = Scratch::new("busy-wait");
     let db = setup(&s);
-    // (Open first: graphitesql's open reads the schema, and waits only a
-    // while for a foreign EXCLUSIVE lock.)
     let mut c = Connection::open(&db).unwrap();
     c.execute("PRAGMA busy_timeout=10000").unwrap();
     let mut w = Cli::spawn(Side::Sqlite, &db);
@@ -388,8 +386,7 @@ fn exclusive_blocks_both(writer: Side) {
     assert_eq!(o.ok("SELECT count(*) FROM t;"), ["1"]);
     let mut w = Cli::spawn(writer, &db);
     w.ok("BEGIN EXCLUSIVE; INSERT INTO t VALUES (2);");
-    // A fresh process is refused too (graphitesql's after waiting a while at
-    // open, which reads the schema).
+    // A fresh process is refused too, at its first statement.
     let e = count_via(other, &db).unwrap_err();
     assert!(e.contains("locked"), "{e}");
     o.locked("SELECT count(*) FROM t;");
@@ -508,4 +505,159 @@ fn sqlite3_rolls_back_a_killed_graphitesql_writer() {
         );
     }
     eprintln!("journals left by killed writers: {hot}");
+}
+
+/// `Connection::open` does not touch the file (SQLite reads the header and
+/// the schema at the first statement): with a sqlite3 process holding
+/// EXCLUSIVE it returns at once, the first statement is refused with
+/// `database is locked` (or waits through the busy handler, which `PRAGMA
+/// busy_timeout` sets without reading the database), and a later one reads
+/// the committed data. Both CLIs report the same.
+#[test]
+fn graphitesql_opens_without_blocking_while_sqlite3_holds_exclusive() {
+    if !sqlite3_available() {
+        return;
+    }
+    let s = Scratch::new("lazy-open");
+    let db = setup(&s);
+    let mut w = Cli::spawn(Side::Sqlite, &db);
+    w.ok("BEGIN EXCLUSIVE; INSERT INTO t VALUES (2);");
+    let start = Instant::now();
+    let mut c = Connection::open(&db).unwrap();
+    let c2 = Connection::open(&db).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(matches!(
+        c.query("SELECT count(*) FROM t"),
+        Err(Error::Busy)
+    ));
+    assert!(matches!(
+        c.execute("INSERT INTO t VALUES (9)"),
+        Err(Error::Busy)
+    ));
+    // Statements that do not read the database run (a savepoint opened now
+    // goes on once the database is open).
+    c.execute("PRAGMA busy_timeout=10000").unwrap();
+    c.execute("SAVEPOINT a").unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(1000),
+        "{:?}",
+        start.elapsed()
+    );
+    // Each CLI says the same, without waiting.
+    for sql in [
+        "SELECT count(*) FROM t;",
+        "SELECT 1;",
+        "INSERT INTO t VALUES (3);",
+        "BEGIN IMMEDIATE;",
+        "PRAGMA user_version;",
+        "PRAGMA busy_timeout=5;",
+        ".tables",
+        ".schema",
+        ".dump",
+    ] {
+        let run = |side: Side| {
+            let t = Instant::now();
+            let out = Command::new(side.program())
+                .arg(&db)
+                .arg(sql)
+                .output()
+                .unwrap();
+            assert!(t.elapsed() < Duration::from_secs(2), "{side:?} {sql}");
+            (
+                out.status.code(),
+                out.stdout,
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        assert_eq!(run(Side::Gsql), run(Side::Sqlite), "{sql}");
+    }
+    // The busy handler now waits for the commit.
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        w.ok("COMMIT;");
+        w
+    });
+    assert_eq!(
+        c.query("SELECT count(*) FROM t").unwrap().rows[0][0],
+        Value::Integer(2)
+    );
+    t.join().unwrap().quit();
+    c.execute("INSERT INTO t VALUES (3)").unwrap();
+    c.execute("RELEASE a").unwrap();
+    assert!(c.is_autocommit());
+    // The other connection, refused nothing yet, opens on its first statement.
+    assert_eq!(
+        c2.query("SELECT count(*) FROM t").unwrap().rows[0][0],
+        Value::Integer(3)
+    );
+    drop((c, c2));
+    assert_eq!(integrity(&db), "ok");
+}
+
+/// A file that is not a database opens; each statement that reads it
+/// reports `file is not a database` (SQLITE_NOTADB), as sqlite3 does, and
+/// once it holds a database the next statement reads it.
+#[test]
+fn not_a_database_is_reported_at_the_first_statement() {
+    let s = Scratch::new("notadb");
+    let db = s.db();
+    std::fs::write(&db, vec![0x5au8; 4096]).unwrap();
+    let mut c = Connection::open(&db).unwrap();
+    for _ in 0..2 {
+        let e = c.query("SELECT 1").unwrap_err();
+        assert_eq!(
+            (e.to_string().contains("file is not a database"), e.code()),
+            (true, 26),
+            "{e}"
+        );
+    }
+    let e = c.execute("CREATE TABLE x(y)").unwrap_err();
+    assert_eq!(e.code(), 26);
+    // Not reading the database is fine.
+    c.execute("PRAGMA foreign_keys=ON").unwrap();
+    // The file now holds a database (written in place): the next statement
+    // opens it.
+    let good = s.0.join("good.db").to_string_lossy().into_owned();
+    let mut other = Connection::create(&good).unwrap();
+    other
+        .execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (7)")
+        .unwrap();
+    drop(other);
+    std::fs::write(&db, std::fs::read(&good).unwrap()).unwrap();
+    assert_eq!(
+        c.query("SELECT x FROM t").unwrap().rows[0][0],
+        Value::Integer(7)
+    );
+    c.execute("INSERT INTO t VALUES (8)").unwrap();
+    if sqlite3_available() {
+        assert_eq!(integrity(&db), "ok");
+        // The CLIs agree on a file that is not a database.
+        let bad = s.0.join("bad.db").to_string_lossy().into_owned();
+        std::fs::write(&bad, vec![0x5au8; 4096]).unwrap();
+        for sql in [
+            "SELECT 1; SELECT 2;",
+            "PRAGMA user_version;",
+            ".schema",
+            ".dump",
+            "VACUUM;",
+        ] {
+            let run = |side: Side| {
+                let out = Command::new(side.program())
+                    .arg(&bad)
+                    .arg(sql)
+                    .output()
+                    .unwrap();
+                (
+                    out.status.code(),
+                    out.stdout,
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
+            };
+            assert_eq!(run(Side::Gsql), run(Side::Sqlite), "{sql}");
+        }
+    }
 }

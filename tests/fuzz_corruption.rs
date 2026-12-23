@@ -73,9 +73,11 @@ fn build_base() -> Vec<u8> {
 }
 
 /// Write `bytes` to a fresh file, then open it and run several queries inside
-/// `catch_unwind`. Returns `true` if `Connection::open` succeeded (the queries'
-/// individual results are intentionally ignored — we only care that nothing
-/// panicked). Panics (failing the test) if any reader path unwinds.
+/// `catch_unwind`. Returns `true` if the database opened: `Connection::open`
+/// succeeded and the first statement read the header and schema (the open is
+/// deferred to it, as in SQLite). The other queries' results are
+/// intentionally ignored — we only care that nothing panicked. Panics
+/// (failing the test) if any reader path unwinds.
 fn open_no_panic(bytes: &[u8], tag: &str) -> bool {
     let uniq = SEQ.fetch_add(1, Ordering::Relaxed);
     let path = fuzz_dir().join(format!("{uniq}-{}.db", tag.replace(['/', ' '], "_")));
@@ -89,6 +91,7 @@ fn open_no_panic(bytes: &[u8], tag: &str) -> bool {
     let r = catch_unwind(AssertUnwindSafe(move || -> bool {
         match Connection::open(&pc) {
             Ok(c) => {
+                let opened = c.query("SELECT 1").is_ok();
                 let _ = c.query("SELECT * FROM t");
                 let _ = c.query("SELECT * FROM t WHERE k = 3");
                 let _ = c.query("SELECT * FROM t WHERE id = 10");
@@ -96,7 +99,7 @@ fn open_no_panic(bytes: &[u8], tag: &str) -> bool {
                 let _ = c.query("SELECT count(*) FROM t");
                 let _ = c.query("SELECT name FROM sqlite_schema");
                 let _ = c.query("PRAGMA integrity_check");
-                true
+                opened
             }
             Err(_) => false,
         }
