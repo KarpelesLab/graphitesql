@@ -40,6 +40,10 @@ pub struct VmConnExt {
     /// not run the constructor's prepare-time part again (see
     /// [`VtabModule::connect_prepare`](crate::vm::codegen::vtab::VtabModule::connect_prepare)).
     pub vtab_created: RefCell<Vec<(i32, String)>>,
+    /// `db->mDbFlags & DBFLAG_Vacuum`: VACUUM's copy statements are being
+    /// prepared (the transfer optimization needs no empty-destination
+    /// test then).
+    pub vacuum: Cell<bool>,
 }
 
 impl VmConnExt {
@@ -85,6 +89,14 @@ pub struct ConnMisc {
     /// (1) or `EXPLAIN QUERY PLAN` (2): unknown functions are allowed
     /// (`SQLITE_ENABLE_UNKNOWN_SQL_FUNCTION`).
     pub explain: Cell<u8>,
+    /// `SQLITE_DBCONFIG_TRIGGER_EQP` (`SQLITE_TriggerEQP`): `EXPLAIN QUERY
+    /// PLAN` lists the trigger programs too.
+    pub trigger_eqp: Cell<bool>,
+    /// Called as a statement run on the write path (a `SELECT` whose
+    /// virtual table writes, a `RETURNING`) yields each result row, which
+    /// the write path otherwise only hands over once the statement is done
+    /// (see [`Connection::set_row_hook`](crate::Connection::set_row_hook)).
+    pub row_hook: RowHook,
     /// The arrays bound to parameters for `carray()`, by parameter number.
     pub carrays: RefCell<Vec<(i64, Rc<CArray>)>>,
     /// The statements of the connection, oldest first.
@@ -133,6 +145,16 @@ pub struct PreAuth {
     pub noop: bool,
 }
 
+/// The [`ConnMisc::row_hook`] callback.
+#[derive(Default)]
+pub struct RowHook(pub RefCell<Option<Box<dyn FnMut()>>>);
+
+impl core::fmt::Debug for RowHook {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("RowHook")
+    }
+}
+
 /// A parked authorizer callback (see [`ConnMisc::auth_detached`]).
 #[derive(Default)]
 pub struct AuthStash(pub RefCell<Option<Box<crate::vm::codegen::auth::AuthFn>>>);
@@ -148,6 +170,19 @@ impl core::fmt::Debug for AuthStash {
 }
 
 impl ConnMisc {
+    /// Call the [`row_hook`](Self::row_hook), if any (taken out for the
+    /// call).
+    pub fn row_hook_fire(&self) {
+        let taken = self.row_hook.0.borrow_mut().take();
+        if let Some(mut h) = taken {
+            h();
+            let mut slot = self.row_hook.0.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(h);
+            }
+        }
+    }
+
     /// Register a statement (`sqlite3_prepare`); returns its id.
     pub fn stmt_add(&self, sql: &str, busy: bool) -> u64 {
         let id = self.next_stmt_id.get() + 1;

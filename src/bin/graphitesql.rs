@@ -2070,9 +2070,19 @@ impl Shell {
                     } else if has_returning(sql) || m.contains("SELECT whose virtual table writes")
                     {
                         // RETURNING, or a SELECT whose virtual table writes
-                        // (FTS3 `optimize()`): run on the write path.
-                        let result = conn.execute_returning(sql, &params)?;
-                        self.emit_result(conn, sql, &result);
+                        // (FTS3 `optimize()`): run on the write path, its
+                        // rows shown among the authorizer lines of the
+                        // steps that made them.
+                        let chunks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                        let sink = std::rc::Rc::clone(&chunks);
+                        conn.set_row_hook(Some(Box::new(move || {
+                            sink.borrow_mut().push(hooks::take_auth_out());
+                        })));
+                        let r = conn.execute_returning(sql, &params);
+                        conn.set_row_hook(None);
+                        let result = r?;
+                        let chunks = std::mem::take(&mut *chunks.borrow_mut());
+                        self.emit_result_stepped(conn, sql, &result, &chunks);
                     } else {
                         let n = conn.execute_params(sql, &params)?;
                         self.record_changes(n);
@@ -2199,7 +2209,13 @@ impl Shell {
         let mut n = 0usize;
         let mut vals = Vec::new();
         let err = loop {
-            match rows.next() {
+            let step = rows.next();
+            // The authorizer lines of this step follow the rows before it.
+            if n > 0 && hooks::auth_pending() {
+                let _ = self.out.write_all(&q.take_output());
+                self.drain_auth();
+            }
+            match step {
                 Ok(Some(row)) => {
                     if n == 0 {
                         self.flush_puts();
@@ -2233,6 +2249,49 @@ impl Shell {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// [`emit_result`](Self::emit_result) of the rows of a statement run on
+    /// the write path, with the `authorizer:` lines each step made
+    /// (`chunks[i]`: those before row `i`; the rest are pending) placed
+    /// as [`stream_query`](Self::stream_query) places them.
+    fn emit_result_stepped(
+        &mut self,
+        conn: &Connection,
+        sql: &str,
+        result: &QueryResult,
+        chunks: &[Vec<u8>],
+    ) {
+        let trailing = hooks::take_auth_out();
+        let explain = explain_kind(sql);
+        let spec = self.exec_spec(explain);
+        let jsonb = |b: &[u8]| jsonb_to_json(conn, b);
+        let mut q = qrf::Qrf::new(&spec, &result.columns, explain, Some(&jsonb));
+        for (n, row) in result.rows.iter().enumerate() {
+            if let Some(c) = chunks.get(n) {
+                hooks::put_auth_out(c);
+            }
+            if n == 0 {
+                self.flush_puts();
+                self.trace_step();
+            } else if hooks::auth_pending() {
+                let _ = self.out.write_all(&q.take_output());
+                self.drain_auth();
+            }
+            self.trace_rows(1);
+            q.push_row(row);
+        }
+        hooks::put_auth_out(&trailing);
+        if result.rows.is_empty() {
+            self.flush_puts();
+            self.trace_step();
+        } else if hooks::auth_pending() {
+            let _ = self.out.write_all(&q.take_output());
+            self.drain_auth();
+        }
+        let bytes = q.finish();
+        self.flush_puts();
+        let _ = self.out.write_all(&bytes);
     }
 
     fn emit_result(&mut self, conn: &Connection, sql: &str, result: &QueryResult) {
@@ -4291,7 +4350,7 @@ impl Shell {
 /// failing statement to the end of the input group.
 fn classify_error(sql: &str, e: &graphitesql::Error, prepare: bool) -> (String, String) {
     let mut msg = raw_error_message(e);
-    if msg.starts_with("not authorized") {
+    if msg.starts_with("not authorized") && (prepare || e.code() == 23) {
         // `save_err_msg` appends a result code above SQLITE_ERROR.
         msg.push_str(" (23)");
     }

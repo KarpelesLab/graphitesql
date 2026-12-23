@@ -358,6 +358,18 @@ impl Connection {
         if self.vm_stale_reset(&prog) {
             return self.vm_compile(stmt);
         }
+        // `sqlite3CodeVerifySchema` of TEMP opens it at compile time
+        // (`sqlite3OpenTempDatabase`, not under EXPLAIN): `PRAGMA
+        // integrity_check` verifies every database.
+        if self.misc.explain.get() == 0
+            && !self.temp_open()
+            && prog
+                .a_op
+                .iter()
+                .any(|op| op.opcode == vm::opcodes::OP_Transaction && op.p1 == 1)
+        {
+            self.vm_note_temp_opened();
+        }
         Ok(prog)
     }
 
@@ -577,9 +589,15 @@ impl Connection {
     /// branch). Testing / debugging aid.
     #[doc(hidden)]
     pub fn vm_compile_error(&self, sql: &str) -> Result<()> {
+        self.ensure_open()?;
         let stmt = crate::sql::parse_one(sql)?;
         if super::vm_route_ddl::is_ddl_kind(&stmt) {
-            return self.vm_compile_ddl(&stmt, sql, false).map(|_| ());
+            // (A probe: the TEMP database a compile of it opens stays
+            // closed.)
+            let pending = self.temp_pending.get();
+            let r = self.vm_compile_ddl(&stmt, sql, false).map(|_| ());
+            self.temp_pending.set(pending);
+            return r;
         }
         let cookie = self.backend.source().header().schema_cookie;
         let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie)?);
@@ -654,13 +672,32 @@ impl Connection {
             ..Default::default()
         };
         let prog = vm::codegen::sqlite3_prepare_ctx(stmt, schema, ctx)?;
-        let plan = vm::planner::explain::eqp_rows(&prog);
-        Ok(QueryResult {
-            columns: ["id", "parent", "notused", "detail"]
-                .iter()
-                .map(|s| String::from(*s))
-                .collect(),
-            rows: plan
+        Ok(self.eqp_listing(&prog))
+    }
+
+    /// The `EXPLAIN QUERY PLAN` rows of `prog` (compiled with
+    /// `explain == 2`), as `sqlite3VdbeList` lists them: its `OP_Explain`s,
+    /// and with `SQLITE_DBCONFIG_TRIGGER_EQP` those of its trigger programs,
+    /// each introduced by its `OP_Init`.
+    pub(super) fn eqp_listing(&self, prog: &Vdbe) -> QueryResult {
+        let triggers = self.misc.trigger_eqp.get();
+        let rows = if triggers {
+            prog.list()
+                .into_iter()
+                .enumerate()
+                .filter(|(i, r)| r.opcode == "Explain" || (r.opcode == "Init" && *i > 0))
+                .map(|(_, r)| {
+                    let z = r.p4.unwrap_or_default();
+                    alloc::vec![
+                        Value::Integer(r.p1),
+                        Value::Integer(r.p2),
+                        Value::Integer(r.p3),
+                        Value::Text(Text::from_bytes(z)),
+                    ]
+                })
+                .collect()
+        } else {
+            vm::planner::explain::eqp_rows(prog)
                 .into_iter()
                 .map(|(id, parent, notused, detail)| {
                     alloc::vec![
@@ -670,8 +707,39 @@ impl Connection {
                         Value::Text(detail.as_str().into()),
                     ]
                 })
+                .collect()
+        };
+        QueryResult {
+            columns: ["id", "parent", "notused", "detail"]
+                .iter()
+                .map(|s| String::from(*s))
                 .collect(),
-        })
+            rows,
+        }
+    }
+
+    /// Install `hook`, called each time a statement run on the write path
+    /// (a `SELECT` whose virtual table writes, such as FTS3's
+    /// `optimize()`, or a `RETURNING`) yields a result row — before the next
+    /// step, so the callbacks of that step (the authorizer's, say) come
+    /// after it, as with `sqlite3_step`. The rows themselves are returned
+    /// when the statement is done. `None` removes it.
+    #[doc(hidden)]
+    pub fn set_row_hook(&self, hook: Option<alloc::boxed::Box<dyn FnMut()>>) {
+        *self.misc.row_hook.0.borrow_mut() = hook;
+    }
+
+    /// `sqlite3_db_config(SQLITE_DBCONFIG_TRIGGER_EQP)`: whether `EXPLAIN
+    /// QUERY PLAN` also lists the plans of the trigger programs.
+    #[doc(hidden)]
+    pub fn set_trigger_eqp(&self, on: bool) {
+        self.misc.trigger_eqp.set(on);
+    }
+
+    /// The `SQLITE_DBCONFIG_TRIGGER_EQP` setting.
+    #[doc(hidden)]
+    pub fn trigger_eqp(&self) -> bool {
+        self.misc.trigger_eqp.get()
     }
 
     /// [`vm_compile`](Self::vm_compile) for an `EXPLAIN` (`pParse->explain`).
@@ -680,6 +748,26 @@ impl Connection {
         let r = self.vm_compile(stmt);
         self.misc.explain.set(saved);
         r
+    }
+
+    /// The `EXPLAIN` listing of `sql` compiled for `EXPLAIN QUERY PLAN`
+    /// (`pParse->explain == 2`, so with its `OP_Explain` opcodes): what the
+    /// shell's `.eqp full` shows, as `sqlite3_stmt_explain(pStmt, 2)` then
+    /// `sqlite3_stmt_explain(pStmt, 1)` lists the EQP program without
+    /// preparing it again.
+    #[doc(hidden)]
+    pub fn explain_eqp_program(&self, sql: &str) -> Result<QueryResult> {
+        let stmt = crate::sql::parse_one(sql)?;
+        let prog = if super::vm_route_ddl::is_ddl_kind(&stmt) {
+            self.ensure_open()?;
+            self.vm_compile_ddl_eqp(&stmt, sql)?
+        } else {
+            let saved = self.misc.explain.replace(2);
+            let r = self.vm_compile(&stmt);
+            self.misc.explain.set(saved);
+            r?
+        };
+        Ok(explain_listing(&prog))
     }
 
     /// The VM's `EXPLAIN` listing of `stmt` (not DDL: see `vm_explain_ddl`);
@@ -1062,6 +1150,8 @@ impl Connection {
         // autocommit statement (COMMIT re-checks them otherwise).
         exec.prog.autocommit = !self.in_tx && self.open_savepoints == 0;
         exec.prog.defer_fks = self.defer_foreign_keys.get() && !exec.prog.autocommit;
+        (exec.prog.n_deferred_cons, exec.prog.n_deferred_imm_cons) =
+            self.fk_counters_for_statement();
         if self.session.borrow().is_some() {
             exec.hook.pre_update = Some(Vec::new());
         }
@@ -1101,13 +1191,20 @@ impl Connection {
                 // RETURNING rows (insert package).
                 Ok(StepResult::Row) => {
                     ret_rows.push(exec.result_row().iter().map(mem_to_value).collect());
+                    self.misc.row_hook_fire();
                 }
                 Ok(StepResult::Done) => break Ok(exec.n_change as usize),
                 Err(mut e) => {
                     // sqlite3VdbeHalt: an OR FAIL error still checks the
                     // immediate foreign keys (sqlite3VdbeCheckFk(p, 0)); a
                     // violation replaces it and aborts the statement.
-                    if exec.error_action == vm::schema::OE_FAIL && exec.n_fk_constraint > 0 {
+                    // (In autocommit the deferred ones too: `sqlite3VdbeCheckFk(p, 1)`
+                    // before the commit.)
+                    if exec.error_action == vm::schema::OE_FAIL
+                        && (exec.n_fk_constraint > 0
+                            || (exec.prog.autocommit
+                                && exec.prog.n_deferred_cons + exec.prog.n_deferred_imm_cons > 0))
+                    {
                         e = crate::error::Error::ConstraintCode(
                             "FOREIGN KEY constraint failed".into(),
                             19 | (3 << 8),
@@ -1131,6 +1228,12 @@ impl Connection {
         // total_changes() (sqlite3VdbeSetChanges on each frame return).
         self.total_changes
             .set(self.total_changes.get() + exec.prog.n_sub_change);
+        self.fk_counters_after_statement(
+            (exec.prog.n_deferred_cons, exec.prog.n_deferred_imm_cons),
+            r.is_err(),
+            exec.error_action,
+            prog.uses_stmt_journal,
+        );
         self.vm_vtab_stmt_end(stmt_journal, r.is_ok());
         let pre_updates = exec.hook.pre_update.take();
         match &cache {

@@ -41,9 +41,56 @@ pub(crate) struct StmtSlot {
     /// made of the statement ([`IGN_READ`], [`IGN_WRITE`], …): a cached
     /// statement keeps its program until it is prepared again.
     ign: u8,
+    /// The column reads of its last prepare answered `SQLITE_IGNORE`, by
+    /// ordinal (bit `k`: the `k`-th `SQLITE_READ` call, in the order the
+    /// compile resolves the references — result columns first, then the
+    /// `WHERE` clause). Such a reference reads NULL.
+    reads: u128,
 }
 
-/// [`StmtSlot::ignored`]: a column read was answered `SQLITE_IGNORE` (it
+/// What `SQLITE_IGNORE` answers made of a statement at its last prepare
+/// ([`StmtSlot::ign_info`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IgnInfo {
+    /// The [`IGN_READ`]… flags.
+    pub flags: u8,
+    /// The ignored column reads, by ordinal (see [`StmtSlot`]).
+    pub reads: u128,
+}
+
+impl IgnInfo {
+    /// What the authorizer's `answers` at a prepare make of the statement.
+    pub fn of(answers: &[crate::vm::codegen::auth::AuthAnswer]) -> IgnInfo {
+        IgnInfo {
+            flags: ign_flags(answers),
+            reads: ign_reads(answers),
+        }
+    }
+
+    /// Whether the `k`-th column read of the statement reads NULL.
+    pub fn read_ignored(&self, k: usize) -> bool {
+        k < 128 && self.reads & (1u128 << k) != 0
+    }
+
+    /// Whether a column read from the `k`-th on reads NULL.
+    pub fn read_ignored_from(&self, k: usize) -> bool {
+        k < 128 && self.reads >> k != 0
+    }
+}
+
+/// The ordinals of the `SQLITE_READ` calls of `answers` answered
+/// `SQLITE_IGNORE` (see [`StmtSlot`]).
+fn ign_reads(answers: &[crate::vm::codegen::auth::AuthAnswer]) -> u128 {
+    use crate::vm::codegen::auth::{SQLITE_IGNORE, action};
+    answers
+        .iter()
+        .filter(|a| a.0 == action::READ)
+        .enumerate()
+        .filter(|(k, a)| *k < 128 && a.4 == SQLITE_IGNORE)
+        .fold(0, |m, (k, _)| m | (1u128 << k))
+}
+
+/// [`StmtSlot::ign_info`]: a column read was answered `SQLITE_IGNORE` (it
 /// reads NULL, in the `WHERE` clause too).
 pub(crate) const IGN_READ: u8 = 1;
 /// The statement-level `SQLITE_INSERT` was answered `SQLITE_IGNORE`: the
@@ -164,6 +211,7 @@ impl StmtSlot {
                 match auth_prepare_answers(ctx, &sql, true) {
                     Ok(answers) => {
                         self.ign = ign_flags(&answers);
+                        self.reads = ign_reads(&answers);
                         last = Some(answers);
                     }
                     Err(e) => {
@@ -190,9 +238,13 @@ impl StmtSlot {
         self.stamp.is_some()
     }
 
-    /// The [`IGN_READ`]… flags of the statement as last prepared.
-    pub fn ignored(&self) -> u8 {
-        self.ign
+    /// The flags and ignored column reads of the statement as last
+    /// prepared.
+    pub fn ign_info(&self) -> IgnInfo {
+        IgnInfo {
+            flags: self.ign,
+            reads: self.reads,
+        }
     }
 }
 
@@ -214,7 +266,7 @@ fn stamp(ctx: &VtabCtx<'_, '_>, i_db: i32) -> (u64, u32) {
 /// error is the port's concern, not the authorizer's, and is ignored.
 /// (`SQLITE_IGNORE` prepares a statement that reads NULL or does nothing:
 /// the ports model it per operation, from the answers kept by the
-/// statement's [`StmtSlot`], see [`StmtSlot::ignored`] and
+/// statement's [`StmtSlot`], see [`StmtSlot::ign_info`] and
 /// [`replay_ignores`].)
 pub(crate) fn auth_prepare(ctx: &mut VtabCtx<'_, '_>, i_db: i32, sql: &str) -> Result<()> {
     auth_prepare_opts(ctx, i_db, sql, true)

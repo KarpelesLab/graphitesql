@@ -1272,7 +1272,14 @@ impl Fts5Table {
         if c.e_plan == 0 || c.e_plan == FTS5_PLAN_SPECIAL {
             return Err(err(format!("no such cursor: {i_csr_id}")));
         }
+        // An error code of the API (fts5SeekCursor's missing row, …)
+        // reaches the statement as `sqlite3_result_error_code`: with the
+        // code's own message, not the table's `zErrMsg`.
         self.api_invoke(ctx, &mut c, (name, f), &args[1..], out)
+            .map_err(|e| match e {
+                Error::Corrupt(_) => Error::Corrupt("database disk image is malformed".into()),
+                e => e,
+            })
     }
 
     /// `fts5ApiInvoke`.
@@ -1440,7 +1447,7 @@ impl Fts5Table {
         let n_col = self.st.borrow().cfg.n_col as usize;
         // fts5CursorFirstSorted's statement on the table itself, prepared
         // for each query.
-        {
+        let ign = {
             let st = self.st.borrow();
             let (cfg, i_db) = (&st.cfg, st.i_db);
             let sql = format!(
@@ -1454,8 +1461,10 @@ impl Fts5Table {
                 if b_desc { "DESC" } else { "ASC" }
             );
             drop(st);
-            crate::vtab::vm_internal::auth_prepare_exec(ctx, i_db, &sql)?;
-        }
+            let _ = i_db;
+            let answers = crate::vtab::vm_internal::auth_prepare_answers(ctx, &sql, false)?;
+            crate::vtab::vm_internal::IgnInfo::of(&answers)
+        };
         // The rows come from that nested statement, whose error reaches
         // this one as a result code alone.
         let _errmsg = super::config::ErrmsgScope::set(&self.st.borrow().cfg, false);
@@ -1481,7 +1490,17 @@ impl Fts5Table {
                 let args = c.ap_rank_arg.clone();
                 self.api_invoke(ctx, &mut s, rank_fn, &args, &mut key)?;
                 let blob = self.poslist_blob(&mut s)?;
-                rows.push((key, s.rowid(), blob));
+                // The statement's `SQLITE_IGNORE`d reads: a NULL rowid
+                // (read as 0) or rank (the position lists, as a blob).
+                let rowid = if ign.read_ignored(0) { 0 } else { s.rowid() };
+                let blob = if ign.read_ignored(1) {
+                    Vec::new()
+                } else {
+                    blob
+                };
+                if ign.flags & crate::vtab::vm_internal::IGN_SELECT == 0 {
+                    rows.push((key, rowid, blob));
+                }
                 self.cursor_next(ctx, &mut s)?;
             }
         }
@@ -1571,13 +1590,18 @@ impl Fts5Table {
             let rowid = c.rowid();
             // A statement prepared with an ignored read finds no row
             // (its `WHERE id=?` reads NULL).
-            let ign = c.p_stmt.as_ref().map_or(0, |(_, s)| s.ignored());
+            let ign = c
+                .p_stmt
+                .as_ref()
+                .map(|(_, s)| s.ign_info())
+                .unwrap_or_default();
             let mut st = self.st.borrow_mut();
             let row = if super::storage::ign_no_rows(ign) {
                 None
             } else {
                 with_io!(&mut *st, ctx, |cfg, idx, storage, io| io
-                    .content_lookup(cfg, rowid))?
+                    .content_lookup(cfg, rowid)
+                    .map(|r| super::storage::ign_content_row(cfg, ign, r)))?
             };
             match row {
                 Some(r) => {
@@ -1947,24 +1971,30 @@ impl VtabCursor for Fts5Cursor {
         let rows = with_io!(&mut *st, ctx, |cfg, idx, storage, io| {
             // sqlite3Fts5StorageStmt: the cursor takes the statement.
             c.p_stmt = Some((e_stmt, io.storage_stmt_take(cfg, e_stmt)?));
-            // The scans have a `WHERE` on the rowid: an ignored read finds
-            // no rows.
-            if c.p_stmt
+            // The scans have a `WHERE` on the rowid: an ignored read of it
+            // finds no rows; an ignored read of a column reads NULL.
+            let ign = c
+                .p_stmt
                 .as_ref()
-                .is_some_and(|(_, s)| super::storage::ign_no_rows(s.ignored()))
-            {
+                .map(|(_, s)| s.ign_info())
+                .unwrap_or_default();
+            if super::storage::ign_no_rows(ign) {
                 Ok(Vec::new())
             } else if let Some(eq) = p_rowid_eq {
                 let mut m = eq.clone();
                 if super::config::numeric_type_is_int(&mut m) {
                     let r = m.int_value();
-                    io.content_lookup(cfg, r)
-                        .map(|o| o.into_iter().collect::<Vec<_>>())
+                    io.content_lookup(cfg, r).map(|o| {
+                        super::storage::ign_content_row(cfg, ign, o)
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                    })
                 } else {
                     Ok(Vec::new())
                 }
             } else {
                 io.content_scan(cfg, lo, hi, b_desc, false)
+                    .map(|rows| super::storage::scan_ignoring(cfg, ign, rows, true))
             }
         })?;
         drop(st);

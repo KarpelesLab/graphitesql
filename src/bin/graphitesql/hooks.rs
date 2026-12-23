@@ -191,6 +191,21 @@ pub(crate) fn quiet_auth<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Take the pending `authorizer:` lines.
+pub(crate) fn take_auth_out() -> Vec<u8> {
+    AUTH_OUT.with(|o| std::mem::take(&mut *o.borrow_mut()))
+}
+
+/// Queue `b` as pending `authorizer:` lines (after those pending).
+pub(crate) fn put_auth_out(b: &[u8]) {
+    AUTH_OUT.with(|o| o.borrow_mut().extend_from_slice(b));
+}
+
+/// Whether `authorizer:` lines are pending.
+pub(crate) fn auth_pending() -> bool {
+    AUTH_OUT.with(|o| !o.borrow().is_empty())
+}
+
 impl Shell {
     /// Copy pending `authorizer:` lines to the output.
     pub(crate) fn drain_auth(&mut self) {

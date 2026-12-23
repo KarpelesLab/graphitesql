@@ -4245,6 +4245,16 @@ impl WritePager {
         })
     }
 
+    /// `hasHotJournal` and the playback for a deferred open, which holds
+    /// `SHARED` on `file` and waits through its own busy handler: steps 2–3
+    /// of [`open_shared_lock`](Self::open_shared_lock), back to `SHARED`
+    /// after. [`Error::Busy`] while another connection reads (the playback
+    /// needs `EXCLUSIVE`).
+    pub(crate) fn recover_hot_journal(file: &mut dyn File, journal: &mut dyn File) -> Result<()> {
+        Self::recover_hot_journal_locked(file, journal)?;
+        file.unlock(crate::vfs::LockLevel::Shared)
+    }
+
     /// Steps 2–3 of [`open_shared_lock`](Self::open_shared_lock), run under
     /// the `SHARED` lock (so the wrapper can release it on every path).
     fn recover_hot_journal_locked(file: &mut dyn File, journal: &mut dyn File) -> Result<()> {

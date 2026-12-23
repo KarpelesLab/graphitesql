@@ -604,6 +604,85 @@ static void vtab_connect(void) {
   vtab_connect_denied("fts5(a)", SQLITE_SELECT, 0, SQLITE_IGNORE);
 }
 
+/* SQLITE_IGNORE on one action of FTS5's internal statements, per column
+** (`name` matches either argument; "*" matches any call of `code`), for a
+** table with normal content, external content (content=, content_rowid=)
+** and no content. */
+static const char *ign5_name;
+static int ign5_code;
+static int ign5_auth(void *p, int code, const char *a1, const char *a2,
+                     const char *db, const char *ctx) {
+  (void)p; (void)db; (void)ctx;
+  if (code == ign5_code &&
+      (!strcmp(ign5_name, "*") || (a1 && !strcmp(a1, ign5_name)) ||
+       (a2 && !strcmp(a2, ign5_name))))
+    return SQLITE_IGNORE;
+  return SQLITE_OK;
+}
+
+static void fts5_ignored(void) {
+  static const struct { const char *decl; int code; const char *name; } cases[] = {
+    {"fts5(a, b)", SQLITE_READ, "c0"}, {"fts5(a, b)", SQLITE_READ, "c1"},
+    {"fts5(a, b)", SQLITE_READ, "id"}, {"fts5(a, b)", SQLITE_READ, "sz"},
+    {"fts5(a, b, locale=1)", SQLITE_READ, "l0"},
+    {"fts5(a, b UNINDEXED, content='', contentless_unindexed=1)", SQLITE_READ, "c1"},
+    {"fts5(a, b UNINDEXED, content='', contentless_unindexed=1)", SQLITE_READ, "id"},
+    {"fts5(a, b UNINDEXED)", SQLITE_READ, "c1"},
+    {"fts5(a, b, content='src', content_rowid='id')", SQLITE_READ, "a"},
+    {"fts5(a, b, content='src', content_rowid='id')", SQLITE_READ, "b"},
+    {"fts5(a, b, content='src', content_rowid='id')", SQLITE_READ, "id"},
+    {"fts5(a, b, content='src', content_rowid='id')", SQLITE_READ, "src"},
+    {"fts5(a, b, content='src', content_rowid='id')", SQLITE_SELECT, "*"},
+    {"fts5(a, b, content='src', content_rowid='id')", SQLITE_READ, "sz"},
+    {"fts5(a, b, content='src')", SQLITE_READ, "ROWID"},
+    {"fts5(a, b, content='src')", SQLITE_READ, "a"},
+    {"fts5(a, b, content='')", SQLITE_READ, "sz"},
+    {"fts5(a, b, content='')", SQLITE_READ, "id"},
+    {"fts5(a, b, content='', contentless_delete=1)", SQLITE_READ, "origin"},
+    {"fts5(a, b, content='', contentless_delete=1)", SQLITE_READ, "sz"},
+    {0, 0, 0}};
+  static const char *sqls[] = {
+    "SELECT rowid, * FROM f WHERE f MATCH 'x'",
+    "SELECT rowid, highlight(f, 0, '[', ']'), snippet(f, 1, '<', '>', '.', 4) FROM f WHERE f MATCH 'x OR c'",
+    "SELECT rowid, * FROM f WHERE f MATCH 'x' ORDER BY rank",
+    "SELECT rowid, bm25(f) FROM f WHERE f MATCH 'y'",
+    "SELECT rowid, * FROM f WHERE rowid=2",
+    "SELECT rowid, * FROM f",
+    "SELECT rowid, * FROM f WHERE rowid BETWEEN 1 AND 2 ORDER BY rowid DESC",
+    "INSERT INTO f(rowid, a, b) VALUES(5, 'x w', 'v')",
+    "UPDATE f SET b='u' WHERE rowid=5",
+    "DELETE FROM f WHERE rowid=1",
+    "INSERT INTO f(f) VALUES('integrity-check')",
+    "INSERT INTO f(f) VALUES('rebuild')",
+    0};
+  int i, j;
+  printf("fts5: ignored internal reads\n");
+  for (i = 0; cases[i].decl; i++) {
+    sqlite3 *db;
+    char sql[400];
+    sqlite3_open(":memory:", &db);
+    snprintf(sql, sizeof sql,
+             "CREATE TABLE src(id INTEGER PRIMARY KEY, a, b);"
+             "INSERT INTO src VALUES(1, 'x y', 'c d'), (2, 'y z', 'x c'),"
+             " (5, 'x w', 'v');"
+             "CREATE VIRTUAL TABLE f USING %s;"
+             "INSERT INTO f(rowid, a, b) VALUES(1, 'x y', 'c d');"
+             "INSERT INTO f(rowid, a, b) VALUES(2, 'y z', 'x c');",
+             cases[i].decl);
+    exec(db, sql);
+    printf(" %s: ignore %d %s\n", cases[i].decl, cases[i].code, cases[i].name);
+    ign5_code = cases[i].code;
+    ign5_name = cases[i].name;
+    sqlite3_set_authorizer(db, ign5_auth, 0);
+    for (j = 0; sqls[j]; j++) rows(db, sqls[j]);
+    sqlite3_set_authorizer(db, 0, 0);
+    rows(db, "SELECT rowid, * FROM f WHERE f MATCH 'x OR y OR w OR u'");
+    rows(db, "SELECT id, hex(sz) FROM f_docsize");
+    rows(db, "INSERT INTO f(f) VALUES('integrity-check')");
+    sqlite3_close(db);
+  }
+}
+
 int main(int argc, char **argv) {
   snprintf(dir, sizeof dir, "%s", argc > 1 ? argv[1] : ".");
   collations();
@@ -613,5 +692,6 @@ int main(int argc, char **argv) {
   fts_denied(SQLITE_IGNORE);
   prepare_time();
   vtab_connect();
+  fts5_ignored();
   return 0;
 }

@@ -68,9 +68,8 @@ pub struct ProgramState {
     /// The program being run: `None` is the main program, `Some(i)` the
     /// sub-program `a_sub[i]`.
     cur: Option<usize>,
-    /// `db->nDeferredCons` for this statement (the counter is checked by the
-    /// connection at COMMIT; graphitesql re-checks deferred keys by scanning
-    /// then, so only the statement's own violations matter here).
+    /// `db->nDeferredCons`: the connection's counter as the statement
+    /// starts, handed back to it when the statement ends (COMMIT checks it).
     pub n_deferred_cons: i64,
     /// `db->nDeferredImmCons`.
     pub n_deferred_imm_cons: i64,
@@ -231,10 +230,10 @@ impl<'v> VdbeExec<'v> {
 
     /// `OP_FkCounter`.
     pub(super) fn op_fk_counter(&mut self, op: &VdbeOp) {
-        if self.prog.defer_fks {
-            self.prog.n_deferred_imm_cons += op.p2 as i64;
-        } else if op.p1 != 0 {
+        if op.p1 != 0 {
             self.prog.n_deferred_cons += op.p2 as i64;
+        } else if self.prog.defer_fks {
+            self.prog.n_deferred_imm_cons += op.p2 as i64;
         } else {
             self.n_fk_constraint += op.p2 as i64;
         }

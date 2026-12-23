@@ -3,9 +3,9 @@
 
 use super::buffer::{Fts5Termset, append_varint, get_varint32};
 use super::config::{
-    FTS5_CONTENT_EXTERNAL, FTS5_CONTENT_NORMAL, FTS5_CONTENT_UNINDEXED, FTS5_CURRENT_VERSION,
-    FTS5_DETAIL_COLUMNS, FTS5_DETAIL_FULL, FTS5_DETAIL_NONE, FTS5_MAX_TOKEN_SIZE, Fts5Config,
-    decode_locale_value, value_text,
+    FTS5_CONTENT_EXTERNAL, FTS5_CONTENT_NONE, FTS5_CONTENT_NORMAL, FTS5_CONTENT_UNINDEXED,
+    FTS5_CURRENT_VERSION, FTS5_DETAIL_COLUMNS, FTS5_DETAIL_FULL, FTS5_DETAIL_NONE,
+    FTS5_MAX_TOKEN_SIZE, Fts5Config, decode_locale_value, value_text,
 };
 use super::index::{Fts5Index, charlen_to_bytelen, entry_cksum};
 use super::io::Fts5Io;
@@ -18,6 +18,7 @@ use super::vtabio::{
 use super::{fts5_corrupt, sqlite_range};
 use crate::error::{Error, Result};
 use crate::value::Value;
+use crate::vtab::vm_internal::IgnInfo;
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -179,7 +180,7 @@ impl Fts5Storage {
         self.saved_row = if ign_no_rows(ign) {
             None
         } else {
-            io.content_lookup(cfg, i_del)?
+            ign_content_row(cfg, ign, io.content_lookup(cfg, i_del)?)
         };
         Ok(())
     }
@@ -203,7 +204,7 @@ impl Fts5Storage {
                 if ign_no_rows(ign) {
                     return Ok(());
                 }
-                match io.content_lookup(cfg, i_del)? {
+                match ign_content_row(cfg, ign, io.content_lookup(cfg, i_del)?) {
                     Some(r) => row = r,
                     None => return Ok(()),
                 }
@@ -267,11 +268,7 @@ impl Fts5Storage {
         let ign = io.storage_stmt(cfg, FTS5_STMT_LOOKUP_DOCSIZE)?;
         let root = io.content_root(ContentKind::Docsize)?;
         let mut i_origin = 0i64;
-        let rec = if ign_no_rows(ign) {
-            None
-        } else {
-            io.read_rowid_table(root, i_del)?
-        };
+        let rec = ign_docsize_rec(cfg, ign, io.read_rowid_table(root, i_del)?);
         if let Some(rec) = rec {
             let blob = match rec.get(1) {
                 Some(Value::Blob(b)) => b.clone(),
@@ -404,7 +401,7 @@ impl Fts5Storage {
         self.load_totals(cfg, idx, io, true)?;
         let cfg: &Fts5Config = cfg;
         let ign = io.storage_stmt(cfg, FTS5_STMT_SCAN)?;
-        let rows = scan_ignoring(ign, io.content_scan(cfg, 0, 0, false, true)?);
+        let rows = scan_ignoring(cfg, ign, io.content_scan(cfg, 0, 0, false, true)?, false);
         let n = cfg.n_col as usize;
         for row in rows {
             let i_rowid = match row.first() {
@@ -614,7 +611,7 @@ impl Fts5Storage {
         let mut cksum: u64 = 0;
         if b_use_cksum {
             let ign = io.storage_stmt(cfg, FTS5_STMT_SCAN)?;
-            let rows = scan_ignoring(ign, io.content_scan(cfg, 0, 0, false, true)?);
+            let rows = scan_ignoring(cfg, ign, io.content_scan(cfg, 0, 0, false, true)?, false);
             for row in rows {
                 let i_rowid = match row.first() {
                     Some(Value::Integer(i)) => *i,
@@ -717,11 +714,7 @@ impl Fts5Storage {
         let ign = io.storage_stmt(cfg, FTS5_STMT_LOOKUP_DOCSIZE)?;
         let root = io.content_root(ContentKind::Docsize)?;
         let mut b_corrupt = true;
-        let rec = if ign_no_rows(ign) {
-            None
-        } else {
-            io.read_rowid_table(root, i_rowid)?
-        };
+        let rec = ign_docsize_rec(cfg, ign, io.read_rowid_table(root, i_rowid)?);
         if let Some(rec) = rec {
             let blob = match rec.get(1) {
                 Some(Value::Blob(b)) => b.clone(),
@@ -855,31 +848,132 @@ fn _e() -> Error {
     fts5_corrupt()
 }
 
-/// A lookup by key (`WHERE id=?`) prepared with an ignored read (the key
-/// reads NULL) or an ignored SELECT: it finds no row.
-pub(crate) fn ign_no_rows(ign: u8) -> bool {
-    use crate::vtab::vm_internal::{IGN_READ, IGN_SELECT};
-    ign & (IGN_READ | IGN_SELECT) != 0
+/// A lookup by key (`WHERE id=?`) prepared with an ignored SELECT finds
+/// no row. (Ignored column reads are modelled per reference: see
+/// [`ign_content_row`], [`ign_docsize_rec`].)
+pub(crate) fn ign_no_rows(ign: IgnInfo) -> bool {
+    ign.flags & crate::vtab::vm_internal::IGN_SELECT != 0
 }
 
 /// A write prepared with its INSERT / UPDATE / DELETE ignored: it does
 /// nothing.
-pub(crate) fn ign_does_nothing(ign: u8) -> bool {
-    ign & crate::vtab::vm_internal::IGN_WRITE != 0
+pub(crate) fn ign_does_nothing(ign: IgnInfo) -> bool {
+    ign.flags & crate::vtab::vm_internal::IGN_WRITE != 0
 }
 
-/// The rows of a whole-table scan (no `WHERE`) prepared with `ign`: none
-/// for an ignored SELECT, every value NULL for an ignored read.
-pub(crate) fn scan_ignoring(ign: u8, rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
-    use crate::vtab::vm_internal::{IGN_READ, IGN_SELECT};
-    if ign & IGN_SELECT != 0 {
+/// Which positions of the content statements' result (`zContentExprlist`,
+/// `fts5ConfigMakeExprlist`) are column references (each one a
+/// `SQLITE_READ` call, in order), the others `NULL` literals.
+fn exprlist_reads(cfg: &Fts5Config) -> Vec<bool> {
+    let n = cfg.n_col as usize;
+    let mut v = vec![true];
+    if cfg.e_content != FTS5_CONTENT_NONE {
+        for i in 0..n {
+            v.push(
+                cfg.e_content == FTS5_CONTENT_EXTERNAL
+                    || cfg.e_content == FTS5_CONTENT_NORMAL
+                    || cfg.ab_unindexed[i] != 0,
+            );
+        }
+    }
+    if cfg.e_content == FTS5_CONTENT_NORMAL && cfg.b_locale {
+        for i in 0..n {
+            v.push(cfg.ab_unindexed[i] == 0);
+        }
+    }
+    v
+}
+
+/// Null the result columns whose read `ign` ignored, `reads` telling which
+/// positions are column references. Returns the number of reads of the
+/// result columns (the `WHERE` clause's come after).
+fn null_ignored(reads: &[bool], ign: IgnInfo, row: &mut [Value]) -> usize {
+    let mut k = 0;
+    for (pos, is_read) in reads.iter().enumerate() {
+        if *is_read {
+            if ign.read_ignored(k)
+                && let Some(v) = row.get_mut(pos)
+            {
+                *v = Value::Null;
+            }
+            k += 1;
+        }
+    }
+    k
+}
+
+/// The row a content lookup (`SELECT <exprlist> FROM <content> T WHERE
+/// T.<rowid>=?`) prepared with `ign` returns: none for an ignored SELECT
+/// or an ignored read of the rowid in the `WHERE` clause (it reads NULL),
+/// the columns whose read was ignored NULL.
+pub(crate) fn ign_content_row(
+    cfg: &Fts5Config,
+    ign: IgnInfo,
+    row: Option<Vec<Value>>,
+) -> Option<Vec<Value>> {
+    if ign.flags == 0 && ign.reads == 0 {
+        return row;
+    }
+    if ign_no_rows(ign) {
+        return None;
+    }
+    let mut row = row?;
+    let n = null_ignored(&exprlist_reads(cfg), ign, &mut row);
+    if ign.read_ignored_from(n) {
+        return None;
+    }
+    Some(row)
+}
+
+/// The rows of a content scan prepared with `ign` (`has_where`: the
+/// rowid-range scans, whose `WHERE` on the rowid then finds nothing if
+/// its read was ignored): see [`ign_content_row`].
+pub(crate) fn scan_ignoring(
+    cfg: &Fts5Config,
+    ign: IgnInfo,
+    rows: Vec<Vec<Value>>,
+    has_where: bool,
+) -> Vec<Vec<Value>> {
+    if ign.flags == 0 && ign.reads == 0 {
+        return rows;
+    }
+    if ign_no_rows(ign) {
         return Vec::new();
     }
-    if ign & IGN_READ != 0 {
-        return rows
-            .into_iter()
-            .map(|r| vec![Value::Null; r.len()])
-            .collect();
+    let reads = exprlist_reads(cfg);
+    let mut out = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let n = null_ignored(&reads, ign, &mut row);
+        if has_where && ign.read_ignored_from(n) {
+            return Vec::new();
+        }
+        out.push(row);
     }
-    rows
+    out
+}
+
+/// The `%_docsize` record (`id, sz[, origin]`) a `SELECT sz[,origin] FROM
+/// %_docsize WHERE id=?` prepared with `ign` reads: see
+/// [`ign_content_row`].
+pub(crate) fn ign_docsize_rec(
+    cfg: &Fts5Config,
+    ign: IgnInfo,
+    rec: Option<Vec<Value>>,
+) -> Option<Vec<Value>> {
+    if ign.flags == 0 && ign.reads == 0 {
+        return rec;
+    }
+    if ign_no_rows(ign) {
+        return None;
+    }
+    let mut rec = rec?;
+    let mut reads = vec![false, true];
+    if cfg.b_contentless_delete {
+        reads.push(true);
+    }
+    let n = null_ignored(&reads, ign, &mut rec);
+    if ign.read_ignored_from(n) {
+        return None;
+    }
+    Some(rec)
 }

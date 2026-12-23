@@ -883,12 +883,25 @@ impl Shell {
         }
         let mut bytes = Vec::new();
         let mut spec = self.exec_spec(0);
+        // `.eqp trigger` (and `full`) turn SQLITE_DBCONFIG_TRIGGER_EQP on
+        // for the plan, and back off unless it was on already.
+        let trigger_eqp = conn.trigger_eqp();
+        if self.mode.auto_eqp >= AUTOEQP_TRIGGER {
+            conn.set_trigger_eqp(true);
+        }
         for (kind, prefix) in [(2u8, "EXPLAIN QUERY PLAN "), (1u8, "EXPLAIN ")] {
             if kind == 1 && self.mode.auto_eqp < AUTOEQP_FULL {
                 break;
             }
-            let q = format!("{prefix}{sql}");
-            if let Ok(r) = conn.query_params(&q, params)
+            // (`.eqp full` lists the program prepared for the plan, with its
+            // `OP_Explain` opcodes: `sqlite3_stmt_explain(pStmt, 1)` after
+            // `sqlite3_stmt_explain(pStmt, 2)` does not prepare it again.)
+            let r = if kind == 2 {
+                conn.query_params(&format!("{prefix}{sql}"), params)
+            } else {
+                conn.explain_eqp_program(sql)
+            };
+            if let Ok(r) = r
                 && !r.rows.is_empty()
             {
                 spec.style = if kind == 2 {
@@ -898,6 +911,9 @@ impl Shell {
                 };
                 bytes.extend(format_result(conn, &spec, &r, kind));
             }
+        }
+        if self.mode.auto_eqp >= AUTOEQP_TRIGGER && !trigger_eqp {
+            conn.set_trigger_eqp(false);
         }
         if bytes.is_empty() {
             return;

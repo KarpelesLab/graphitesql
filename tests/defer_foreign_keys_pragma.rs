@@ -185,6 +185,13 @@ fn clearing_defer_flag_forgives_standing_violations_like_sqlite() {
             "ROLLBACK;",
         ],
     ];
+    check_scripts(&schema, &scripts);
+}
+
+/// Run each of `scripts` after `schema` through graphitesql and the
+/// `sqlite3` CLI: the same statements must fail, leaving the same rows in
+/// `c(x, y)`.
+fn check_scripts(schema: &[&str], scripts: &[&[&str]]) {
     let dump = "SELECT quote(x), quote(y) FROM c ORDER BY rowid;";
     for script in scripts {
         let stmts: Vec<&str> = schema.iter().chain(script.iter()).copied().collect();
@@ -217,4 +224,139 @@ fn clearing_defer_flag_forgives_standing_violations_like_sqlite() {
         };
         assert_eq!((failed, rows), want, "{script:?}");
     }
+}
+
+/// SQLite counts deferred violations (`db->nDeferredCons`,
+/// `nDeferredImmCons`) rather than re-checking the keys at COMMIT: a reset
+/// by `PRAGMA defer_foreign_keys = 0` followed by a repair drives the count
+/// negative, so a later orphan is absorbed; each savepoint records the
+/// counts as it is taken and `ROLLBACK TO` restores them; a statement that
+/// fails inside a transaction restores those it started with; `OR FAIL`
+/// keeps its increments; the RELEASE that ends a transaction checks them.
+#[test]
+fn deferred_constraint_counters_like_sqlite() {
+    let schema = [
+        "PRAGMA foreign_keys=ON;",
+        "CREATE TABLE p(a PRIMARY KEY);",
+        "CREATE TABLE c(x REFERENCES p DEFERRABLE INITIALLY DEFERRED, y REFERENCES p, z UNIQUE);",
+    ];
+    let scripts: &[&[&str]] = &[
+        // Reset, then the repair decrements below zero: a later orphan is
+        // absorbed and the COMMIT succeeds.
+        &[
+            "BEGIN;",
+            "INSERT INTO c(x) VALUES(1);",
+            "PRAGMA defer_foreign_keys=0;",
+            "INSERT INTO p VALUES(1);",
+            "INSERT INTO c(x) VALUES(9);",
+            "COMMIT;",
+            "ROLLBACK;",
+        ],
+        // ... as does deleting the forgiven orphan.
+        &[
+            "BEGIN;",
+            "INSERT INTO c(x) VALUES(1);",
+            "PRAGMA defer_foreign_keys=0;",
+            "DELETE FROM c WHERE x=1;",
+            "INSERT INTO c(x) VALUES(2);",
+            "COMMIT;",
+            "ROLLBACK;",
+        ],
+        // ROLLBACK TO a savepoint taken before the reset restores the count.
+        &[
+            "BEGIN;",
+            "INSERT INTO c(x) VALUES(1);",
+            "SAVEPOINT a;",
+            "PRAGMA defer_foreign_keys=0;",
+            "ROLLBACK TO a;",
+            "COMMIT;",
+            "ROLLBACK;",
+        ],
+        // ... and one taken after it the reset count.
+        &[
+            "BEGIN;",
+            "INSERT INTO c(x) VALUES(1);",
+            "PRAGMA defer_foreign_keys=0;",
+            "SAVEPOINT a;",
+            "INSERT INTO c(x) VALUES(2);",
+            "ROLLBACK TO a;",
+            "COMMIT;",
+            "ROLLBACK;",
+        ],
+        // Nested savepoints: ROLLBACK TO the outer one drops the inner.
+        &[
+            "SAVEPOINT a;",
+            "SAVEPOINT b;",
+            "INSERT INTO c(x) VALUES(1);",
+            "SAVEPOINT c;",
+            "PRAGMA defer_foreign_keys=0;",
+            "INSERT INTO c(x) VALUES(2);",
+            "ROLLBACK TO b;",
+            "RELEASE a;",
+            "SAVEPOINT a;",
+            "INSERT INTO c(x) VALUES(3);",
+            "SAVEPOINT b;",
+            "PRAGMA defer_foreign_keys=0;",
+            "RELEASE b;",
+            "RELEASE a;",
+            "ROLLBACK;",
+        ],
+        // A RELEASE that ends the transaction checks the count; the
+        // transaction stays open.
+        &[
+            "SAVEPOINT s;",
+            "INSERT INTO c(x) VALUES(4);",
+            "RELEASE s;",
+            "INSERT INTO p VALUES(4);",
+            "RELEASE s;",
+        ],
+        // A statement that fails (a statement transaction rolled back)
+        // restores the count it started with; OR FAIL keeps its increments.
+        &[
+            "BEGIN;",
+            "INSERT INTO c(x, z) VALUES(1, 1);",
+            "PRAGMA defer_foreign_keys=0;",
+            "INSERT INTO c(x, z) VALUES(5, 5), (6, 1);",
+            "COMMIT;",
+            "INSERT OR FAIL INTO c(x, z) VALUES(7, 7), (8, 1);",
+            "COMMIT;",
+            "ROLLBACK;",
+        ],
+        // defer_foreign_keys=1: immediate keys count in nDeferredImmCons.
+        &[
+            "BEGIN;",
+            "PRAGMA defer_foreign_keys=1;",
+            "INSERT INTO c(y) VALUES(1);",
+            "INSERT INTO c(x) VALUES(2);",
+            "PRAGMA defer_foreign_keys=0;",
+            "INSERT INTO c(y) VALUES(3);",
+            "INSERT INTO p VALUES(2);",
+            "COMMIT;",
+            "ROLLBACK;",
+        ],
+        // A deferred key counts in nDeferredCons even with the pragma on;
+        // the parent side decrements it.
+        &[
+            "BEGIN;",
+            "PRAGMA defer_foreign_keys=1;",
+            "INSERT INTO c(x) VALUES(1);",
+            "INSERT INTO c(x) VALUES(1);",
+            "INSERT INTO p VALUES(1);",
+            "DELETE FROM p;",
+            "INSERT INTO p VALUES(1);",
+            "COMMIT;",
+        ],
+        // Autocommit statements never leave a count behind.
+        &[
+            "INSERT INTO c(x) VALUES(1);",
+            "BEGIN;",
+            "COMMIT;",
+            "PRAGMA defer_foreign_keys=1;",
+            "INSERT INTO c(y) VALUES(2);",
+            "BEGIN;",
+            "INSERT INTO p VALUES(5);",
+            "COMMIT;",
+        ],
+    ];
+    check_scripts(&schema, scripts);
 }

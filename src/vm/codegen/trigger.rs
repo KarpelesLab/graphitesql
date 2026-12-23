@@ -399,6 +399,7 @@ fn code_row_trigger(
     sub.vars.from_ddl = true;
     sub.ok_const_factor = false;
     sub.n_query_loop = p.n_query_loop;
+    sub.explain_top = p.explain_top;
     sub.trig.db_flags = p.trig.db_flags;
     sub.ignore_checks = p.ignore_checks;
     sub.pre_update_hook = p.pre_update_hook;

@@ -670,6 +670,7 @@ impl Shell {
                     "dqs_dml" => conn.set_dqs_dml(v),
                     "dqs_ddl" => conn.set_dqs_ddl(v),
                     "defensive" => conn.set_defensive(v),
+                    "trigger_eqp" => conn.set_trigger_eqp(v),
                     _ => {}
                 }
                 match self.dbconfig.iter_mut().find(|(k, _)| *k == key) {

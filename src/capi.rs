@@ -4809,6 +4809,10 @@ pub unsafe extern "C" fn sqlite3_db_config(
     } else if onoff == 0 {
         db.dbconfig &= !bit;
     }
+    // SQLITE_DBCONFIG_TRIGGER_EQP: EXPLAIN QUERY PLAN lists trigger plans.
+    if op == 1008 {
+        db.conn.set_trigger_eqp(db.dbconfig & bit != 0);
+    }
     // SQLITE_DBCONFIG_DEFENSIVE is enforced by the engine.
     if op == 1010 {
         db.conn.set_defensive(db.dbconfig & bit != 0);

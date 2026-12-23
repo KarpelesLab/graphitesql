@@ -276,30 +276,12 @@ impl Connection {
     pub(super) fn vm_eqp_ddl(&self, stmt: &Statement, sql: &str) -> Result<QueryResult> {
         self.ensure_open()?;
         let prog = self.vm_compile_ddl_ctx(stmt, sql, true, true)?;
-        let rows = prog
-            .a_op
-            .iter()
-            .filter(|op| op.opcode == vm::opcodes::OP_Explain)
-            .map(|op| {
-                let z = match &op.p4 {
-                    vm::vdbe::P4::Dynamic(b) => String::from_utf8_lossy(b).into_owned(),
-                    _ => String::new(),
-                };
-                alloc::vec![
-                    Value::Integer(op.p1.into()),
-                    Value::Integer(op.p2.into()),
-                    Value::Integer(op.p3.into()),
-                    Value::Text(z.as_str().into()),
-                ]
-            })
-            .collect();
-        Ok(QueryResult {
-            columns: ["id", "parent", "notused", "detail"]
-                .iter()
-                .map(|s| String::from(*s))
-                .collect(),
-            rows,
-        })
+        Ok(self.eqp_listing(&prog))
+    }
+
+    /// The program of the DDL `stmt` compiled for `EXPLAIN QUERY PLAN`.
+    pub(super) fn vm_compile_ddl_eqp(&self, stmt: &Statement, sql: &str) -> Result<Vdbe> {
+        self.vm_compile_ddl_ctx(stmt, sql, true, true)
     }
 
     /// [`vm_compile_ddl`](Self::vm_compile_ddl); `eqp`: compile for
@@ -384,7 +366,16 @@ impl Connection {
         };
         let temp_opened = Rc::clone(&ctx.ddl.temp_opened);
         let r = vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx);
-        if temp_opened.get() {
+        // (Outside EXPLAIN, `sqlite3CodeVerifySchema` of TEMP opens it at
+        // compile time: `PRAGMA integrity_check` verifies every database.)
+        let verifies_temp = |prog: &Vdbe| {
+            !explain
+                && prog
+                    .a_op
+                    .iter()
+                    .any(|op| op.opcode == vm::opcodes::OP_Transaction && op.p1 == 1)
+        };
+        if temp_opened.get() || r.as_ref().is_ok_and(verifies_temp) {
             self.vm_note_temp_opened();
         }
         r
@@ -402,7 +393,7 @@ impl Connection {
     /// connection mutably, so it is only marked open here: it reports as
     /// open (`database_list`, `PRAGMA temp.x`) and is created empty the
     /// first time a statement stores into it.
-    fn vm_note_temp_opened(&self) {
+    pub(super) fn vm_note_temp_opened(&self) {
         if !self.temp_open() {
             self.temp_pending.set(true);
             self.vm_aux_gen.set(self.vm_aux_gen.get() + 1);
@@ -465,6 +456,8 @@ impl Connection {
         // DROP TABLE's implicit DELETE leaves are deferred (OP_FkCounter).
         exec.prog.defer_fks =
             self.defer_foreign_keys.get() && (self.in_tx || self.open_savepoints > 0);
+        (exec.prog.n_deferred_cons, exec.prog.n_deferred_imm_cons) =
+            self.fk_counters_for_statement();
         exec.ddl.rename_flags = rename_flags;
         exec.ddl.journal_dbs = journal_dbs;
         // A recording session sees the rows the program changes through
@@ -557,6 +550,12 @@ impl Connection {
             // ... and the last of those statements sets changes().
             self.changes.set(exec.prog.n_sub_change);
         }
+        self.fk_counters_after_statement(
+            (exec.prog.n_deferred_cons, exec.prog.n_deferred_imm_cons),
+            r.is_err(),
+            exec.error_action,
+            prog.uses_stmt_journal,
+        );
         let ddl = exec.ddl;
         self.vm_vtab_stmt_end(stmt_journal, r.is_ok());
         if capture {
@@ -760,6 +759,8 @@ impl Connection {
                         self.exec_detach(&name.unwrap_or_default())?
                     }
                     Some(DdlRequest::Vacuum { i_db, into }) => {
+                        // The authorizer calls of its internal statements.
+                        self.vacuum_authorize(i_db, into.as_deref())?;
                         // sqlite3RunVacuum of an attached database: rebuild
                         // that database (it is made the active one).
                         let swap = match i_db {
@@ -1313,10 +1314,9 @@ impl Connection {
                 }
                 x.flags = (x.flags | (set & !OWN_FLAGS)) & !(clear & !OWN_FLAGS);
             }
-            PragmaEffect::ResetDeferredCons => {
-                drop(x);
-                self.fk_forgive_violations();
-            }
+            // `db->nDeferredImmCons = 0; db->nDeferredCons = 0;` (the
+            // savepoints keep theirs).
+            PragmaEffect::ResetDeferredCons => self.fk_deferred.set((0, 0)),
             PragmaEffect::BusyTimeout(v) => self.set_busy_timeout_all(*v),
             PragmaEffect::SoftHeapLimit(v) => self.soft_heap_limit.set(*v),
             PragmaEffect::HardHeapLimit(n) => {

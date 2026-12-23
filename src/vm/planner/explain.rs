@@ -44,6 +44,7 @@ pub fn sqlite3_prepare_eqp_db(
         p.vars.a_db = Some(Rc::new(a_db));
     }
     p.explain = 2;
+    p.explain_top = 2;
     match stmt {
         Statement::Select(s) => select::sqlite3_select_stmt(&mut p, s)?,
         Statement::Insert(i) => insert::sqlite3_insert(&mut p, i)?,

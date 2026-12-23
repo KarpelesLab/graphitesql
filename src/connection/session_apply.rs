@@ -478,7 +478,8 @@ impl Connection {
             res = self.session_retry_constraints(patchset, ap, xconflict);
         }
         if res.is_ok() {
-            let nfk = i32::from(self.foreign_keys && self.check_deferred_fks().is_err());
+            // `sqlite3_db_status(SQLITE_DBSTATUS_DEFERRED_FKS)`.
+            let nfk = i32::from(self.fk_pending());
             if nfk != 0 {
                 let view = ChangesetIter::fk_view(nfk);
                 if xconflict(ConflictType::ForeignKey, &view) != ConflictAction::Omit {

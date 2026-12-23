@@ -100,6 +100,10 @@ pub struct Parse {
     // --- planner package (EXPLAIN QUERY PLAN) ---
     /// `explain`: 2 while coding for `EXPLAIN QUERY PLAN`.
     pub explain: u8,
+    /// `sqlite3ParseToplevel(pParse)->explain`: the `explain` of the
+    /// top-level parse (a trigger's sub-parse keeps its own `explain` 0, but
+    /// its WHERE loops still code their `OP_Explain`).
+    pub explain_top: u8,
     /// `codeInteger`'s "hex literal too big" of the last too-big hex literal
     /// coded, with its byte offset (raised once coding ends).
     pub hex_err: Option<(String, usize)>,
@@ -271,6 +275,7 @@ impl Parse {
             ins: insert::InsertParse::default(),
             agg: aggregate::AggParse::default(),
             explain: 0,
+            explain_top: 0,
             hex_err: None,
             addr_explain: 0,
             gen_cols: generated::GenParse::default(),
@@ -639,6 +644,7 @@ fn sqlite3_prepare_once(stmt: &Statement, schema: Rc<VmSchema>, ctx: PrepareCtx)
         p.vars.app_funcs = Some(Rc::new(ctx.app_funcs));
     }
     p.explain = ctx.explain;
+    p.explain_top = ctx.explain;
     p.vars.conn_ext = ctx.conn_ext;
     p.vars.like_case = ctx.like_case;
     p.vars.app_modules = ctx.app_modules;

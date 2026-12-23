@@ -661,3 +661,180 @@ fn not_a_database_is_reported_at_the_first_statement() {
         }
     }
 }
+
+/// `Connection::open_readonly` is lazy too: with a sqlite3 process holding
+/// EXCLUSIVE it returns at once, the first statement reports `database is
+/// locked`, and once the writer commits the next one reads its data. A
+/// read-only open of a file that is not a database reports it at the first
+/// statement.
+#[test]
+fn open_readonly_is_lazy() {
+    if !sqlite3_available() {
+        return;
+    }
+    let s = Scratch::new("lazy-open-ro");
+    let db = setup(&s);
+    let mut w = Cli::spawn(Side::Sqlite, &db);
+    w.ok("BEGIN EXCLUSIVE; INSERT INTO t VALUES (2);");
+    let start = Instant::now();
+    let c = Connection::open_readonly(&db).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(matches!(
+        c.query("SELECT count(*) FROM t"),
+        Err(Error::Busy)
+    ));
+    assert!(start.elapsed() < Duration::from_millis(1000));
+    w.ok("COMMIT;");
+    w.quit();
+    assert_eq!(
+        c.query("SELECT count(*) FROM t").unwrap().rows[0][0],
+        Value::Integer(2)
+    );
+    drop(c);
+    let bad = s.0.join("bad.db").to_string_lossy().into_owned();
+    std::fs::write(&bad, vec![0x5au8; 4096]).unwrap();
+    let c = Connection::open_readonly(&bad).unwrap();
+    let e = c.query("SELECT 1").unwrap_err();
+    assert_eq!(e.code(), 26, "{e}");
+}
+
+/// A hot journal next to a database another process reads (holds SHARED):
+/// rolling it back needs EXCLUSIVE, so SQLite's first statement reports
+/// `database is locked` at once (after the busy handler, if any) instead of
+/// waiting; once the reader is done the next statement rolls the journal
+/// back. The open itself never waits.
+#[test]
+fn hot_journal_under_a_reader_is_busy_at_the_first_statement() {
+    if !sqlite3_available() {
+        return;
+    }
+    let s = Scratch::new("hot-shared");
+    let db = setup(&s);
+    {
+        let mut c = Connection::open(&db).unwrap();
+        c.execute("INSERT INTO t SELECT value FROM generate_series(1, 5000)")
+            .unwrap();
+    }
+    // A hot journal for this database: a sqlite3 writer killed after its
+    // page cache spilled, on a copy of the file (whose journal holds the
+    // pages of this one).
+    let copy = s.0.join("copy.db").to_string_lossy().into_owned();
+    std::fs::copy(&db, &copy).unwrap();
+    let mut w = Cli::spawn(Side::Sqlite, &copy);
+    w.ok("PRAGMA cache_size=5; BEGIN; UPDATE t SET x = x + 1000000; \
+         INSERT INTO t SELECT value FROM generate_series(1, 5000);");
+    w.kill();
+    let hot = std::fs::read(format!("{copy}-journal")).unwrap();
+    assert_ne!(hot.first(), Some(&0));
+    // A reader holds SHARED; then the hot journal appears.
+    let mut r = Cli::spawn(Side::Sqlite, &db);
+    r.ok("BEGIN; SELECT count(*) FROM t;");
+    std::fs::write(format!("{db}-journal"), &hot).unwrap();
+    let start = Instant::now();
+    let mut c = Connection::open(&db).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(matches!(
+        c.query("SELECT count(*) FROM t"),
+        Err(Error::Busy)
+    ));
+    assert!(matches!(
+        c.execute("INSERT INTO t VALUES (9)"),
+        Err(Error::Busy)
+    ));
+    assert!(
+        start.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        start.elapsed()
+    );
+    // Both CLIs say the same, without waiting.
+    for sql in ["SELECT count(*) FROM t;", "PRAGMA user_version;", ".tables"] {
+        let run = |side: Side| {
+            let t = Instant::now();
+            let out = Command::new(side.program())
+                .arg(&db)
+                .arg(sql)
+                .output()
+                .unwrap();
+            assert!(t.elapsed() < Duration::from_secs(2), "{side:?} {sql}");
+            (
+                out.status.code(),
+                out.stdout,
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        assert_eq!(run(Side::Gsql), run(Side::Sqlite), "{sql}");
+    }
+    // The busy handler waits for the reader; the journal is rolled back.
+    c.execute("PRAGMA busy_timeout=10000").unwrap();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        r.ok("COMMIT;");
+        r
+    });
+    assert_eq!(
+        c.query("SELECT count(*), max(x) < 1000000 FROM t")
+            .unwrap()
+            .rows[0],
+        [Value::Integer(5001), Value::Integer(1)]
+    );
+    t.join().unwrap().quit();
+    c.execute("INSERT INTO t VALUES (3)").unwrap();
+    drop(c);
+    assert_eq!(integrity(&db), "ok");
+    assert_eq!(count_via(Side::Sqlite, &db).unwrap(), "5002");
+}
+
+/// A database file truncated to 0 bytes after the open and before the
+/// first statement is a new, empty database, as for sqlite3 (which reads
+/// nothing until then): the statements see no schema, and a write creates
+/// it.
+#[test]
+fn truncated_before_the_first_statement_is_a_new_database() {
+    let s = Scratch::new("truncated");
+    let db = setup(&s);
+    for readonly in [false, true] {
+        let c = if readonly {
+            Connection::open_readonly(&db).unwrap()
+        } else {
+            Connection::open(&db).unwrap()
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&db)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert_eq!(
+            c.query("SELECT count(*) FROM sqlite_schema").unwrap().rows[0][0],
+            Value::Integer(0)
+        );
+        let e = c.query("SELECT * FROM t").unwrap_err();
+        assert!(e.to_string().contains("no such table: t"), "{e}");
+        if readonly {
+            let mut c = c;
+            let e = c.execute("CREATE TABLE z(y)").unwrap_err();
+            assert!(e.to_string().contains("readonly"), "{e}");
+            continue;
+        }
+        let mut c = c;
+        c.execute("CREATE TABLE t(x)").unwrap();
+        c.execute("INSERT INTO t VALUES (42)").unwrap();
+        assert_eq!(
+            c.query("SELECT x FROM t").unwrap().rows[0][0],
+            Value::Integer(42)
+        );
+        drop(c);
+        if sqlite3_available() {
+            assert_eq!(integrity(&db), "ok");
+            assert_eq!(count_via(Side::Sqlite, &db).unwrap(), "1");
+        }
+    }
+}

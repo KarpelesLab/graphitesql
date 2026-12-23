@@ -1298,7 +1298,7 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
                 op.p1 = level.i_idx_cur;
             }
         }
-        if rewrite_explain && p.explain == 2 {
+        if rewrite_explain && p.explain_top == 2 {
             // sqlite3WhereAddExplainText on the loop's OP_Explain.
             let addr = w.levels[i_lvl].addr_body - 1;
             if p.v.get_op(addr).opcode == OP_Explain {

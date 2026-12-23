@@ -260,13 +260,17 @@ impl<'c, 'a, 'e> VtabIo<'c, 'a, 'e> {
     /// Returns the statement's [`IGN_READ`](crate::vtab::vm_internal::IGN_READ)…
     /// flags: what the authorizer's `SQLITE_IGNORE` answers at its prepare
     /// made of it.
-    pub fn storage_stmt(&mut self, cfg: &Fts5Config, e_stmt: usize) -> Result<u8> {
+    pub fn storage_stmt(
+        &mut self,
+        cfg: &Fts5Config,
+        e_stmt: usize,
+    ) -> Result<crate::vtab::vm_internal::IgnInfo> {
         let sql = self.storage_sql(cfg, e_stmt);
         let mut stmts = self.cache.stmts.borrow_mut();
         let s = &mut stmts.storage[e_stmt];
         s.prepare(self.ctx, self.i_db, || sql)
             .map_err(|e| storage_prepare_error(cfg, e_stmt, e))?;
-        Ok(s.ignored())
+        Ok(s.ign_info())
     }
 
     /// `sqlite3Fts5StorageStmt`: take cached storage statement `e_stmt`

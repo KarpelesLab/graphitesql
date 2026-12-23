@@ -1,20 +1,21 @@
 //! Opening the `main` database lazily, as SQLite does.
 //!
 //! `sqlite3_open` does not touch the database file: the first statement that
-//! needs the schema (or the first transaction) takes the `SHARED` lock, reads
-//! the header and the schema, and reports what goes wrong there — `database
-//! is locked` while another process holds `PENDING` or `EXCLUSIVE`, `file is
-//! not a database` for a file that is not one — under its busy handler. Each
-//! later statement tries again.
+//! needs the schema (or the first transaction) takes the `SHARED` lock, rolls
+//! a hot journal back, reads the header and the schema, and reports what goes
+//! wrong there — `database is locked` while another process holds `PENDING`
+//! or `EXCLUSIVE` (or reads while a hot journal needs the `EXCLUSIVE` lock of
+//! its playback), `file is not a database` for a file that is not one —
+//! under its busy handler. Each later statement tries again. A file emptied
+//! meanwhile is a new, empty database.
 //!
-//! [`Connection::open_vfs`](super::Connection::open_vfs) still opens eagerly
-//! when the file can be read right away (the lock is free and the header is
-//! valid), which is indistinguishable from a deferred open. Otherwise the
-//! connection starts *pending*: its `main` slot holds an empty in-memory
-//! placeholder, and [`Connection::ensure_open`] — called where SQLite would
-//! first read the database — opens the file then. Statements that never read
-//! the database (`PRAGMA busy_timeout`, `BEGIN`, …) run on the placeholder,
-//! as they run in SQLite without opening the btree.
+//! [`Connection::open_vfs`](super::Connection::open_vfs) and
+//! [`Connection::open_readonly_vfs`](super::Connection::open_readonly_vfs)
+//! of a non-empty file start *pending*: the `main` slot holds an empty
+//! in-memory placeholder, and [`Connection::ensure_open`] — called where
+//! SQLite would first read the database — opens the file then. Statements
+//! that never read the database (`PRAGMA busy_timeout`, `BEGIN`, …) run on
+//! the placeholder, as they run in SQLite without opening the btree.
 //!
 //! `ensure_open` runs through `&self` (a `SELECT` may be the first
 //! statement), so the opened backend is installed beside the placeholder
@@ -76,6 +77,8 @@ pub(super) struct PendingFiles {
     main: Box<dyn File>,
     journal: Option<Box<dyn File>>,
     wal: Option<Box<dyn File>>,
+    /// Opened read-only (`wal`, if any, is then the `-wal` to overlay).
+    readonly: bool,
 }
 
 /// The state of a deferred open.
@@ -97,59 +100,73 @@ fn not_a_database() -> Error {
 }
 
 /// Take `SHARED` on `main` (waiting up to `timeout_ms` for a writer in
-/// another process) and check that it holds a database header. On success
-/// the lock is kept, for the pager's open; on failure it is released.
-fn lock_and_check(main: &dyn File, timeout_ms: i64) -> Result<()> {
-    crate::util::busy::retry(timeout_ms, || main.lock(LockLevel::Shared))?;
-    let r = (|| {
-        let size = main.size()?;
-        if size < HEADER_LEN as u64 {
-            // `lockBtree`: a file shorter than a page holds no database
-            // the pager could read (an empty one is opened as new).
-            return if size == 0 {
-                Ok(())
-            } else {
-                Err(not_a_database())
-            };
+/// another process), roll a hot `journal` back (`hasHotJournal`: its
+/// `EXCLUSIVE` lock waits for the readers of other processes), and check
+/// that the file holds a database header. On success the lock is kept, for
+/// the pager's open; on failure it is released. An empty file passes (it is
+/// a new database).
+fn lock_and_check(
+    main: &mut dyn File,
+    journal: &mut Option<Box<dyn File>>,
+    timeout_ms: i64,
+) -> Result<()> {
+    crate::util::busy::retry(timeout_ms, || {
+        main.lock(LockLevel::Shared)?;
+        let r = (|| {
+            if let Some(j) = journal.as_deref_mut() {
+                j.refresh_path()?;
+                if j.size()? > 0 {
+                    WritePager::recover_hot_journal(main, j)?;
+                }
+            }
+            let size = main.size()?;
+            if size < HEADER_LEN as u64 {
+                // `lockBtree`: a file shorter than a page holds no database
+                // the pager could read (an empty one is opened as new).
+                return if size == 0 {
+                    Ok(())
+                } else {
+                    Err(not_a_database())
+                };
+            }
+            let mut head = [0u8; HEADER_LEN];
+            main.read_exact_at(&mut head, 0)?;
+            DatabaseHeader::parse(&head).map_err(|_| not_a_database())?;
+            Ok(())
+        })();
+        if r.is_err() {
+            let _ = main.unlock(LockLevel::Unlocked);
         }
-        let mut head = [0u8; HEADER_LEN];
-        main.read_exact_at(&mut head, 0)?;
-        DatabaseHeader::parse(&head).map_err(|_| not_a_database())?;
-        Ok(())
-    })();
-    if r.is_err() {
-        let _ = main.unlock(LockLevel::Unlocked);
-    }
-    r
+        r
+    })
+}
+
+/// An empty in-memory database (the placeholder of a pending open, and what
+/// a read-only connection reads of an emptied file).
+fn empty_pager() -> Result<WritePager> {
+    let mem = crate::vfs::memory::MemoryVfs::new();
+    let file = mem.open("main", OpenFlags::READ_WRITE_CREATE)?;
+    deferred_file::fresh_pager(WritePager::create(file, None, 4096)?)
 }
 
 impl Connection {
-    /// [`open_vfs`](Self::open_vfs) of a non-empty file: open it now when
-    /// that does not wait (and the header is a database's), else defer the
-    /// open to the first statement that needs it.
+    /// [`open_vfs`](Self::open_vfs) (or, `readonly`,
+    /// [`open_readonly_vfs`](Self::open_readonly_vfs)) of a non-empty file:
+    /// the open is deferred to the first statement that needs it.
     pub(super) fn open_vfs_lazy(
-        vfs: &dyn Vfs,
         path: &str,
         main: Box<dyn File>,
+        journal: Option<Box<dyn File>>,
+        wal: Option<Box<dyn File>>,
+        readonly: bool,
     ) -> Result<Connection> {
-        let journal = vfs.open_companion(&super::journal_path(path))?;
-        let wal = vfs.open_companion(&super::wal_path(path))?;
-        if lock_and_check(main.as_ref(), 0).is_ok() {
-            // (The pager's open re-takes the SHARED lock this holds.)
-            let mut c =
-                Connection::from_pager(WritePager::open_wal(main, Some(journal), Some(wal))?)?;
-            c.main_file = String::from(path);
-            return Ok(c);
-        }
-        let mem = crate::vfs::memory::MemoryVfs::new();
-        let placeholder = mem.open("main", OpenFlags::READ_WRITE_CREATE)?;
-        let db = deferred_file::fresh_pager(WritePager::create(placeholder, None, 4096)?)?;
-        let mut c = Connection::from_pager(db)?;
+        let mut c = Connection::from_pager(empty_pager()?)?;
         c.main_file = String::from(path);
         *c.pending_open.get_mut() = PendingOpen::Waiting(Box::new(PendingFiles {
             main,
-            journal: Some(journal),
-            wal: Some(wal),
+            journal,
+            wal,
+            readonly,
         }));
         Ok(c)
     }
@@ -176,12 +193,34 @@ impl Connection {
             }
             PendingOpen::Waiting(f) => f,
         };
-        if let Err(e) = lock_and_check(files.main.as_ref(), self.busy_timeout.get()) {
+        let mut files = files;
+        let PendingFiles { main, journal, .. } = &mut *files;
+        if let Err(e) = lock_and_check(main.as_mut(), journal, self.busy_timeout.get()) {
             *st = PendingOpen::Waiting(files);
             return Err(e);
         }
-        let PendingFiles { main, journal, wal } = *files;
-        let opened = WritePager::open_wal(main, journal, wal).and_then(|db| {
+        if files.readonly {
+            let opened = Self::open_read_backend(*files).and_then(|b| {
+                let schema = Schema::read(b.source())?;
+                Ok((b, schema))
+            });
+            let (backend, schema) = match opened {
+                Ok(x) => x,
+                Err(e) => {
+                    *st = PendingOpen::Failed(e.clone());
+                    return Err(e);
+                }
+            };
+            drop(st);
+            let _ = self.backend.opened.set(Box::new(backend));
+            self.schema.supersede(schema);
+            self.stmt_cache.borrow_mut().clear();
+            return Ok(());
+        }
+        let PendingFiles {
+            main, journal, wal, ..
+        } = *files;
+        let opened = Self::open_write_pager(main, journal, wal).and_then(|db| {
             db.set_busy_timeout(self.busy_timeout.get());
             let took =
                 crate::util::busy::retry(self.busy_timeout.get(), || db.begin_autocommit_read())?;
@@ -217,6 +256,46 @@ impl Connection {
     }
 }
 
+impl Connection {
+    /// The pager of a pending read-write open, the `SHARED` lock of
+    /// [`lock_and_check`] held: the database's, or — the file was emptied
+    /// since the open — a new database's, which stays empty until a
+    /// transaction writes it (as [`create_vfs`](Self::create_vfs) makes it).
+    fn open_write_pager(
+        main: Box<dyn File>,
+        journal: Option<Box<dyn File>>,
+        wal: Option<Box<dyn File>>,
+    ) -> Result<WritePager> {
+        if main.size()? == 0 {
+            let _ = main.unlock(LockLevel::Unlocked);
+            let main = Box::new(deferred_file::DeferredFile::new(main));
+            return deferred_file::fresh_pager(WritePager::create_wal(main, journal, wal, 4096)?);
+        }
+        WritePager::open_wal(main, journal, wal)
+    }
+
+    /// The backend of a pending read-only open (its `SHARED` lock held):
+    /// the file through its `-wal` if it had one, or an empty database if
+    /// the file was emptied since the open.
+    fn open_read_backend(files: PendingFiles) -> Result<Backend> {
+        let PendingFiles { main, wal, .. } = files;
+        if main.size()? == 0 {
+            let _ = main.unlock(LockLevel::Unlocked);
+            return Ok(Backend::Read(Box::new(empty_pager()?)));
+        }
+        let source: Box<dyn crate::pager::PageSource> = match wal {
+            Some(mut wal) => {
+                // (The overlay reads the log under no lock.)
+                let _ = main.unlock(LockLevel::Unlocked);
+                let r = crate::pager::WalReader::open(main, wal.as_mut());
+                Box::new(r?)
+            }
+            None => Box::new(WritePager::open(main, None)?),
+        };
+        Ok(Backend::Read(source))
+    }
+}
+
 /// Whether compiling `stmt` reads the schema (`sqlite3ReadSchema`), so a
 /// deferred open happens at its prepare: everything but transaction control
 /// and the pragmas without `PragFlg_NeedSchema` (those open at their first
@@ -231,6 +310,10 @@ pub(super) fn reads_schema(stmt: &Statement) -> bool {
         | Statement::RollbackTo(_)
         | Statement::Vacuum { .. } => false,
         Statement::Explain { stmt, .. } => reads_schema(stmt),
+        // (The `encoding` getter reads it itself.)
+        Statement::Pragma(p) if p.value.is_none() && p.name.eq_ignore_ascii_case("encoding") => {
+            true
+        }
         Statement::Pragma(p) => crate::vm::codegen::pragma::pragma_locate(&p.name)
             // `PragFlg_NeedSchema`.
             .is_some_and(|pn| pn.m_prag_flg & 0x01 != 0),
@@ -250,13 +333,30 @@ impl Connection {
     }
 
     /// The run-time half of the deferred open: a program that begins a
-    /// transaction on `main` (`OP_Transaction` with P1 0), or vacuums it,
-    /// opens it first.
+    /// transaction on `main` (`OP_Transaction` with P1 0), vacuums it, or
+    /// otherwise reaches its b-tree (`PRAGMA journal_mode`, a checkpoint,
+    /// the page count, …), opens it first.
     pub(super) fn ensure_open_for(&self, prog: &crate::vm::vdbe::Vdbe) -> Result<()> {
         if self.open_pending()
             && prog.a_op.iter().any(|op| {
-                use crate::vm::opcodes::{OP_Transaction, OP_Vacuum};
-                (op.opcode == OP_Transaction || op.opcode == OP_Vacuum) && op.p1 == 0
+                use crate::vm::opcodes::{
+                    OP_Checkpoint, OP_IncrVacuum, OP_JournalMode, OP_MaxPgcnt, OP_Pagecount,
+                    OP_ReadCookie, OP_SetCookie, OP_Transaction, OP_Vacuum,
+                };
+                // (The opcodes that reach the b-tree of database P1.)
+                [
+                    OP_Transaction,
+                    OP_Vacuum,
+                    OP_JournalMode,
+                    OP_Checkpoint,
+                    OP_IncrVacuum,
+                    OP_MaxPgcnt,
+                    OP_Pagecount,
+                    OP_ReadCookie,
+                    OP_SetCookie,
+                ]
+                .contains(&op.opcode)
+                    && op.p1 == 0
             })
         {
             self.ensure_open()?;

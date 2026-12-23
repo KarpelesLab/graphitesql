@@ -152,6 +152,7 @@ pub fn sqlite3_prepare_ddl(p: &mut Parse, stmt: &Statement) -> Result<()> {
     }
     if p.ddl.eqp {
         p.explain = 2;
+        p.explain_top = 2;
     }
     match stmt {
         Statement::Begin(ty) => txn::sqlite3_begin_transaction(p, *ty)?,
@@ -599,6 +600,7 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
     let save_sql_ofs = core::mem::take(&mut p.ddl.z_sql_ofs);
     // PARSE_TAIL is zeroed: a nested statement has no plan lines.
     let save_explain = core::mem::take(&mut p.explain);
+    let save_explain_top = core::mem::take(&mut p.explain_top);
     p.nested += 1;
     let r = match &stmt {
         Statement::Insert(i) => super::insert::sqlite3_insert(p, i),
@@ -623,6 +625,7 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
     };
     p.nested -= 1;
     p.explain = save_explain;
+    p.explain_top = save_explain_top;
     p.ddl.z_sql = save_sql;
     p.ddl.z_sql_ofs = save_sql_ofs;
     p.schema = save_schema;

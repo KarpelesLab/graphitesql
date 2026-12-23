@@ -173,7 +173,7 @@ pub fn sqlite3_where_explain_one_scan(
     i_level: usize,
     wctrl_flags: u16,
 ) -> i32 {
-    if p.explain != 2 {
+    if p.explain_top != 2 {
         return 0;
     }
     let lp = &w.levels[i_level].w_loop;

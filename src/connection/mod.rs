@@ -34,6 +34,7 @@ mod session_apply;
 mod session_strm;
 mod shared_cache;
 pub mod stmt;
+mod vacuum_auth;
 mod vm_misc;
 mod vm_route;
 #[cfg(feature = "capi")]
@@ -221,11 +222,15 @@ pub struct Connection {
     /// `SQLITE_FkNoAction`: foreign-key actions behave as NO ACTION (set
     /// while a changeset is applied with `CHANGESETAPPLY_FKNOACTION`).
     fk_no_action: core::cell::Cell<bool>,
-    /// The foreign-key violations `PRAGMA defer_foreign_keys = 0` forgave
-    /// in the open transaction (SQLite zeroes `nDeferredCons` and
-    /// `nDeferredImmCons` then): child table, foreign key, child key. The
-    /// commit-time check does not count them again.
-    fk_forgiven: core::cell::RefCell<Vec<(String, usize, Vec<Value>)>>,
+    /// The deferred-constraint counters of the open transaction
+    /// (`db->nDeferredCons`, `db->nDeferredImmCons`): the net number of
+    /// deferred foreign-key violations its statements left, which COMMIT
+    /// (or the RELEASE that ends it) requires to be zero.
+    fk_deferred: core::cell::Cell<(i64, i64)>,
+    /// The counters as each open savepoint was taken, outermost first
+    /// (`Savepoint.nDeferredCons` / `.nDeferredImmCons`): `ROLLBACK TO`
+    /// restores them.
+    fk_sp_deferred: core::cell::RefCell<Vec<(i64, i64)>>,
     /// The rows an `OR FAIL` statement changed before it failed (they stay
     /// changed, and count in `changes()`).
     stmt_fail_changes: core::cell::Cell<i64>,
@@ -659,96 +664,8 @@ impl Connection {
             ignore_check_constraints: false,
             defer_foreign_keys: core::cell::Cell::new(false),
             fk_no_action: core::cell::Cell::new(false),
-            fk_forgiven: core::cell::RefCell::new(Vec::new()),
-            stmt_keep_partial: core::cell::Cell::new(false),
-            stmt_fail_changes: core::cell::Cell::new(0),
-            stmt_rollback_tx: core::cell::Cell::new(false),
-            stmt_sp_skipped: core::cell::Cell::new(false),
-            recursive_triggers: false,
-            returning_rows: core::cell::RefCell::new(Vec::new()),
-            returning_cols: core::cell::RefCell::new(Vec::new()),
-            open_savepoints: 0,
-            last_insert_rowid: core::cell::Cell::new(0),
-            changes: core::cell::Cell::new(0),
-            total_changes: core::cell::Cell::new(0),
-            read_default: core::cell::Cell::new(DbRef::Main),
-            write_target: core::cell::Cell::new(DbRef::Main),
-            swap_active: core::cell::Cell::new(None),
-            vtab_registry: VTabRegistry::with_builtins(),
-            rng_state: core::cell::Cell::new(initial_rng_seed()),
-            dqs_dml: core::cell::Cell::new(true),
-            dqs_ddl: core::cell::Cell::new(true),
-            dqs_now: core::cell::Cell::new(true),
-            cache_size: core::cell::Cell::new(-2000),
-            dv_counter: core::cell::Cell::new(1),
-            dv_seen_cc: core::cell::Cell::new(None),
-            analysis_limit: core::cell::Cell::new(0),
-            busy_timeout: core::cell::Cell::new(0),
-            journal_size_limit: core::cell::Cell::new(-1),
-            secure_delete: core::cell::Cell::new(0),
-            automatic_index: core::cell::Cell::new(true),
-            cell_size_check: core::cell::Cell::new(false),
-            synchronous: core::cell::Cell::new(2),
-            temp_store: core::cell::Cell::new(0),
-            threads: core::cell::Cell::new(0),
-            soft_heap_limit: core::cell::Cell::new(0),
-            wal_autocheckpoint: core::cell::Cell::new(1000),
-            functions: alloc::collections::BTreeMap::new(),
-            conn_functions: alloc::collections::BTreeMap::new(),
-            aggregates: alloc::collections::BTreeMap::new(),
-            session: core::cell::RefCell::new(crate::session::SessionHub::default()),
-            update_hook: core::cell::RefCell::new(None),
-            commit_hook: core::cell::RefCell::new(None),
-            rollback_hook: core::cell::RefCell::new(None),
-            authorizer: core::cell::RefCell::new(None),
-            limits: core::cell::Cell::new(crate::limits::DEFAULTS),
-            defensive: core::cell::Cell::new(false),
-            exec_depth: core::cell::Cell::new(0),
-            stmt_cache: core::cell::RefCell::new(Vec::new()),
-            blob_watch: blob::BlobRegistry::default(),
-            shared_cache: None,
-            read_uncommitted: core::cell::Cell::new(false),
-            vm_stat_loads: core::cell::RefCell::new(None),
-            auth_ignored: core::cell::Cell::new(false),
-            temp_pending: core::cell::Cell::new(false),
-            err_offset_memo: core::cell::Cell::new(None),
-            auth_ignores: core::cell::RefCell::new(Vec::new()),
-            schema_read: core::cell::Cell::new(false),
-            auth_noop: core::cell::Cell::new(false),
-            vm_auth_live: core::cell::RefCell::new(None),
-            vm_aux_gen: core::cell::Cell::new(0),
-            auth_prepared: core::cell::RefCell::new(None),
-            next_page_size: core::cell::Cell::new(0),
-            next_autovac: core::cell::Cell::new(-1),
-            vm_schema_gen: core::cell::RefCell::new(alloc::collections::BTreeMap::new()),
-            vm_pragma: Default::default(),
-            misc: Default::default(),
-            vm_stale_main: core::cell::Cell::new(false),
-            vm_stale_catalog: core::cell::RefCell::new(None),
-            collations: Default::default(),
-        })
-    }
-
-    fn from_read_backend(backend: Box<dyn PageSource>) -> Result<Connection> {
-        let backend = Backend::Read(backend);
-        let schema = Schema::read(backend.source())?;
-        Ok(Connection {
-            backend: lazy_open::MainBackend::new(backend),
-            pending_open: Default::default(),
-            schema,
-            main_file: String::new(),
-            attached: Vec::new(),
-            temp_db: None,
-            in_tx: false,
-            foreign_keys: false,
-            case_sensitive_like: false,
-            query_only: false,
-            corrupt_rdonly: core::cell::Cell::new(false),
-            skip_page_check: core::cell::Cell::new(false),
-            ignore_check_constraints: false,
-            defer_foreign_keys: core::cell::Cell::new(false),
-            fk_no_action: core::cell::Cell::new(false),
-            fk_forgiven: core::cell::RefCell::new(Vec::new()),
+            fk_deferred: core::cell::Cell::new((0, 0)),
+            fk_sp_deferred: core::cell::RefCell::new(Vec::new()),
             stmt_keep_partial: core::cell::Cell::new(false),
             stmt_fail_changes: core::cell::Cell::new(0),
             stmt_rollback_tx: core::cell::Cell::new(false),
@@ -835,9 +752,11 @@ impl Connection {
             drop(main);
             return Connection::create_vfs(vfs, path, 4096);
         }
-        // The header and schema are read now if that does not wait, else
-        // at the first statement that needs them (`lazy_open`).
-        Connection::open_vfs_lazy(vfs, path, main)
+        // The header and schema are read at the first statement that needs
+        // them (`lazy_open`).
+        let journal = vfs.open_companion(&journal_path(path))?;
+        let wal = vfs.open_companion(&wal_path(path))?;
+        Connection::open_vfs_lazy(path, main, Some(journal), Some(wal), false)
     }
 
     /// Open an existing database read-only through `vfs`. If a `<path>-wal` file
@@ -846,16 +765,13 @@ impl Connection {
     pub fn open_readonly_vfs(vfs: &dyn Vfs, path: &str) -> Result<Connection> {
         let main = vfs.open(path, OpenFlags::READ_ONLY)?;
         let wal_path = wal_path(path);
-        if vfs.exists(&wal_path)? {
-            let mut wal = vfs.open(&wal_path, OpenFlags::READ_ONLY)?;
-            let reader = crate::pager::WalReader::open(main, wal.as_mut())?;
-            let mut c = Connection::from_read_backend(Box::new(reader))?;
-            c.main_file = path.to_string();
-            return Ok(c);
-        }
-        let mut c = Connection::from_read_backend(Box::new(WritePager::open(main, None)?))?;
-        c.main_file = path.to_string();
-        Ok(c)
+        let wal = if vfs.exists(&wal_path)? {
+            Some(vfs.open(&wal_path, OpenFlags::READ_ONLY)?)
+        } else {
+            None
+        };
+        // (Read at the first statement that needs it, as `open_vfs`.)
+        Connection::open_vfs_lazy(path, main, None, wal, true)
     }
 
     /// Create a new, empty database through `vfs`.
@@ -2051,6 +1967,10 @@ impl Connection {
                         w.begin_write()?;
                     }
                 }
+                // (A transaction starts with no deferred violations.)
+                if self.open_savepoints == 0 {
+                    self.fk_reset_counters();
+                }
                 self.in_tx = true;
                 return Ok(0);
             }
@@ -2064,10 +1984,11 @@ impl Connection {
                 // sqlite3VdbeHalt: after an SQLITE_CORRUPT in the transaction
                 // (SQLITE_CorruptRdOnly) the COMMIT fails and rolls it back.
                 let corrupt = self.corrupt_rdonly.get();
-                // Deferred foreign keys are verified here. On violation the
-                // transaction stays open (SQLite leaves it active so the caller
-                // can repair the data and COMMIT again) — nothing is committed.
-                self.check_deferred_fks()?;
+                // Deferred foreign keys are verified here
+                // (`sqlite3VdbeCheckFk(p, 1)` in OP_AutoCommit). On violation
+                // the transaction stays open (SQLite leaves it active so the
+                // caller can repair the data and COMMIT again).
+                self.fk_check_counters()?;
                 // The VM's virtual tables: `sqlite3VtabSync`.
                 self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Sync)?;
                 // The commit hook fires just before committing a *write*
@@ -2083,7 +2004,7 @@ impl Connection {
                     self.in_tx = false;
                     self.open_savepoints = 0;
                     self.defer_foreign_keys.set(false);
-                    self.fk_forgiven.borrow_mut().clear();
+                    self.fk_reset_counters();
                     self.vm_vtab_txn_on(vtabs, vm_vtab_txn::VtabTxn::Rollback)?;
                     self.schema = Schema::read(self.backend.source())?;
                     self.fire_rollback_hook();
@@ -2104,7 +2025,7 @@ impl Connection {
                 // `PRAGMA defer_foreign_keys` is per-transaction: SQLite clears it
                 // at each COMMIT/ROLLBACK.
                 self.defer_foreign_keys.set(false);
-                self.fk_forgiven.borrow_mut().clear();
+                self.fk_reset_counters();
                 return Ok(0);
             }
             Statement::Savepoint(name) => {
@@ -2114,6 +2035,16 @@ impl Connection {
                 self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Savepoint(depth))?;
                 self.backend.writer()?.savepoint(name);
                 self.savepoint_attached(name)?;
+                // `pNew->nDeferredCons = db->nDeferredCons` (and Imm); a
+                // savepoint that starts the transaction starts it with none.
+                if self.open_savepoints == 0 && !self.in_tx {
+                    self.fk_reset_counters();
+                }
+                {
+                    let mut sp = self.fk_sp_deferred.borrow_mut();
+                    sp.truncate(self.open_savepoints);
+                    sp.push(self.fk_deferred.get());
+                }
                 self.open_savepoints += 1;
                 return Ok(0);
             }
@@ -2122,10 +2053,14 @@ impl Connection {
                 // A RELEASE that would commit the implicit transaction checks
                 // the deferred foreign keys first: on a violation it fails and
                 // everything stays open (sqlite3VdbeCheckFk in OP_Savepoint).
-                if !self.in_tx && self.backend.writer()?.savepoint_position(name) == Some(0) {
-                    self.check_deferred_fks()?;
+                let pos = self.backend.writer()?.savepoint_position(name);
+                if !self.in_tx && pos == Some(0) {
+                    self.fk_check_counters()?;
                 }
                 self.backend.writer()?.release_savepoint(name)?;
+                if let Some(p) = pos {
+                    self.fk_sp_deferred.borrow_mut().truncate(p);
+                }
                 self.release_attached(name)?;
                 self.open_savepoints = self.backend.writer()?.savepoint_depth();
                 let depth = self.open_savepoints as i32;
@@ -2134,7 +2069,7 @@ impl Connection {
                 // finalizes it — verify deferred foreign keys first, then fire the
                 // commit hook (a veto converts the finalizing commit to a rollback).
                 if self.open_savepoints == 0 && !self.in_tx {
-                    self.check_deferred_fks()?;
+                    self.fk_check_counters()?;
                     self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Sync)?;
                     if self.backend.writer()?.resident_dirty_pages() > 0 && self.fire_commit_hook()
                     {
@@ -2145,7 +2080,7 @@ impl Connection {
                         self.schema = Schema::read(self.backend.source())?;
                         self.fire_rollback_hook();
                         self.defer_foreign_keys.set(false);
-                        self.fk_forgiven.borrow_mut().clear();
+                        self.fk_reset_counters();
                         return Err(commit_hook_veto());
                     } else {
                         self.backend.writer()?.commit()?;
@@ -2160,12 +2095,22 @@ impl Connection {
                     // Finalizing the implicit transaction returns to autocommit —
                     // clear the per-transaction defer flag (as COMMIT does).
                     self.defer_foreign_keys.set(false);
-                    self.fk_forgiven.borrow_mut().clear();
+                    self.fk_reset_counters();
                 }
                 return Ok(0);
             }
             Statement::RollbackTo(name) => {
+                let pos = self.backend.writer()?.savepoint_position(name);
                 self.backend.writer()?.rollback_to_savepoint(name)?;
+                // The deferred-constraint counters as the savepoint was
+                // taken (`db->nDeferredCons = pSavepoint->nDeferredCons`).
+                if let Some(p) = pos {
+                    let mut sp = self.fk_sp_deferred.borrow_mut();
+                    if let Some(&c) = sp.get(p) {
+                        self.fk_deferred.set(c);
+                    }
+                    sp.truncate(p + 1);
+                }
                 self.abort_write_blobs();
                 self.rollback_to_attached(name)?;
                 self.open_savepoints = self.backend.writer()?.savepoint_depth();
@@ -2194,7 +2139,7 @@ impl Connection {
                 // `PRAGMA defer_foreign_keys` is per-transaction: SQLite clears it
                 // at each COMMIT/ROLLBACK.
                 self.defer_foreign_keys.set(false);
-                self.fk_forgiven.borrow_mut().clear();
+                self.fk_reset_counters();
                 self.vm_vtab_txn_on(vtabs, vm_vtab_txn::VtabTxn::Rollback)?;
                 self.schema = Schema::read(self.backend.source())?;
                 self.vm_stale_main.set(false);
@@ -3418,225 +3363,72 @@ impl Connection {
 
     // ---- DDL / DML ----------------------------------------------------------
 
-    /// The foreign keys declared by `table`, with child columns resolved and
-    /// parent columns defaulted to the parent's primary key when omitted.
-    fn foreign_keys_of(&self, table: &str) -> Result<Vec<ForeignKey>> {
-        let Some(obj) = self.schema.table(table) else {
-            return Ok(Vec::new());
-        };
-        let Some(sql) = &obj.sql else {
-            return Ok(Vec::new());
-        };
-        let Statement::CreateTable(ct) = sql::parse_one(sql)? else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::new();
-        for col in &ct.columns {
-            for c in &col.constraints {
-                if let ColumnConstraint::References(fk) = c {
-                    out.push(self.resolve_fk(fk)?);
-                }
-            }
-        }
-        for c in &ct.constraints {
-            if let TableConstraint::ForeignKey(fk) = c {
-                out.push(self.resolve_fk(fk)?);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Fill in a foreign key's parent columns from the parent's primary key when
-    /// the `REFERENCES` clause omitted them.
-    fn resolve_fk(&self, fk: &ForeignKey) -> Result<ForeignKey> {
-        let mut fk = fk.clone();
-        // (A dropped parent leaves the columns unknown; it holds no key.)
-        if fk.ref_columns.is_empty() && self.schema.table(&fk.ref_table).is_some() {
-            fk.ref_columns = self.primary_key_columns(&fk.ref_table)?;
-        }
-        Ok(fk)
-    }
-
-    /// The primary-key column names of `table` (the INTEGER PRIMARY KEY, or a
-    /// declared PRIMARY KEY constraint).
-    fn primary_key_columns(&self, table: &str) -> Result<Vec<String>> {
-        let Some(obj) = self.schema.table(table) else {
-            return Err(Error::Error(format!("no such table: {table}")));
-        };
-        let sql = obj.sql.as_deref().unwrap_or("");
-        let Statement::CreateTable(ct) = sql::parse_one(sql)? else {
-            return Ok(Vec::new());
-        };
-        for col in &ct.columns {
-            if col
-                .constraints
-                .iter()
-                .any(|c| matches!(c, ColumnConstraint::PrimaryKey { .. }))
-            {
-                return Ok(alloc::vec![col.name.clone()]);
-            }
-        }
-        for c in &ct.constraints {
-            if let TableConstraint::PrimaryKey(cols, _) = c {
-                return Ok(cols.iter().map(|(n, _)| n.clone()).collect());
-            }
-        }
-        Ok(Vec::new())
-    }
-
-    /// Verify every `DEFERRABLE INITIALLY DEFERRED` foreign key across all tables
-    /// — run at `COMMIT` to catch a constraint that was temporarily violated
-    /// inside the transaction and never repaired.
-    fn check_deferred_fks(&self) -> Result<()> {
-        if !self.foreign_keys {
-            return Ok(());
-        }
-        // With `PRAGMA defer_foreign_keys` on, EVERY key was deferred this
-        // transaction, so all of them must be verified now — not just the ones
-        // declared `INITIALLY DEFERRED`.
-        let defer_all = self.defer_foreign_keys.get();
-        let mut forgiven = self.fk_forgiven.borrow().clone();
-        let mut failed = false;
-        self.fk_violations(defer_all, &mut |t, i, key| {
-            // A violation forgiven by `PRAGMA defer_foreign_keys = 0` is
-            // not counted again.
-            match forgiven
-                .iter()
-                .position(|(ft, fi, fk)| ft == t && *fi == i && fk.as_slice() == key)
-            {
-                Some(p) => {
-                    forgiven.swap_remove(p);
-                    true
-                }
-                None => {
-                    failed = true;
-                    false
-                }
-            }
-        })?;
-        if failed {
-            return Err(Error::Constraint("FOREIGN KEY constraint failed".into()));
+    /// `sqlite3VdbeCheckFk(p, 1)`: the deferred foreign-key violations the
+    /// transaction's statements left (`db->nDeferredCons +
+    /// db->nDeferredImmCons`) fail the COMMIT.
+    fn fk_check_counters(&self) -> Result<()> {
+        if self.fk_pending() {
+            return Err(Error::ConstraintCode(
+                "FOREIGN KEY constraint failed".into(),
+                // SQLITE_CONSTRAINT_FOREIGNKEY
+                19 | (3 << 8),
+            ));
         }
         Ok(())
     }
 
-    /// Call `f(child table, foreign key index, child key)` for each child
-    /// row whose key has no parent row, over every foreign key (with
-    /// `all`) or the `DEFERRABLE INITIALLY DEFERRED` ones; stop when `f`
-    /// returns `false`.
-    fn fk_violations(
+    /// `SQLITE_DBSTATUS_DEFERRED_FKS`: whether deferred foreign-key
+    /// violations are pending (`db->nDeferredImmCons>0 ||
+    /// db->nDeferredCons>0`).
+    pub(super) fn fk_pending(&self) -> bool {
+        let (c, i) = self.fk_deferred.get();
+        c > 0 || i > 0
+    }
+
+    /// The transaction ended: the deferred-constraint counters are zero
+    /// (`sqlite3RollbackAll`, the commit of `vdbeHalt`, and `PRAGMA
+    /// defer_foreign_keys = 0`).
+    pub(super) fn fk_reset_counters(&self) {
+        self.fk_deferred.set((0, 0));
+        self.fk_sp_deferred.borrow_mut().clear();
+    }
+
+    /// The counters a statement starts from: the transaction's
+    /// (`db->nDeferredCons`, `db->nDeferredImmCons`), zero in autocommit.
+    pub(super) fn fk_counters_for_statement(&self) -> (i64, i64) {
+        if !self.in_tx && self.open_savepoints == 0 {
+            (0, 0)
+        } else {
+            self.fk_deferred.get()
+        }
+    }
+
+    /// The counters after a statement: `counters` as it left them, unless
+    /// it ended the transaction (autocommit, or an `OR ROLLBACK`), or failed
+    /// and rolled its statement transaction back (`vdbeCloseStatement`
+    /// restores `nStmtDefCons`: a statement that opened one, i.e. uses a
+    /// statement journal inside a transaction, and did not fail `OR FAIL`).
+    pub(super) fn fk_counters_after_statement(
         &self,
-        all: bool,
-        f: &mut dyn FnMut(&str, usize, &[Value]) -> bool,
-    ) -> Result<()> {
-        for obj in self.schema.objects() {
-            if obj.obj_type != crate::schema::ObjectType::Table {
-                continue;
-            }
-            let fks: Vec<(usize, ForeignKey)> = self
-                .foreign_keys_of(&obj.name)?
-                .into_iter()
-                .enumerate()
-                .filter(|(_, fk)| all || fk.initially_deferred)
-                .collect();
-            if fks.is_empty() {
-                continue;
-            }
-            let meta = self.table_meta(&obj.name)?;
-            // The child may be WITHOUT ROWID — scan by storage kind.
-            for row in self.scan_rows(&meta)? {
-                for (i, fk) in &fks {
-                    if let Some(key) = self.child_key_values(&meta, fk, &row)
-                        && !self.parent_has_key(fk, &key)?
-                        && !f(&obj.name, *i, &key)
-                    {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// `PRAGMA defer_foreign_keys = 0` (`db->nDeferredCons = 0;
-    /// db->nDeferredImmCons = 0`): the violations standing now in the open
-    /// transaction are forgiven.
-    pub(super) fn fk_forgive_violations(&self) {
-        if !self.foreign_keys || (!self.in_tx && self.open_savepoints == 0) {
+        counters: (i64, i64),
+        failed: bool,
+        error_action: u8,
+        uses_stmt_journal: bool,
+    ) {
+        if !self.in_tx && self.open_savepoints == 0 {
+            self.fk_deferred.set((0, 0));
             return;
         }
-        let mut all = Vec::new();
-        let _ = self.fk_violations(true, &mut |t, i, key| {
-            all.push((String::from(t), i, key.to_vec()));
-            true
-        });
-        *self.fk_forgiven.borrow_mut() = all;
-    }
-
-    /// The child key values for `fk` from a child row, or `None` if any is NULL.
-    fn child_key_values(
-        &self,
-        meta: &TableMeta,
-        fk: &ForeignKey,
-        values: &[Value],
-    ) -> Option<Vec<Value>> {
-        let mut key = Vec::with_capacity(fk.columns.len());
-        for cname in &fk.columns {
-            let pos = meta
-                .columns
-                .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(cname))?;
-            let v = values.get(pos)?;
-            if matches!(v, Value::Null) {
-                return None;
+        if failed {
+            if error_action == crate::vm::schema::OE_ROLLBACK {
+                self.fk_reset_counters();
+                return;
             }
-            key.push(v.clone());
-        }
-        Some(key)
-    }
-
-    /// Whether the parent table of `fk` has a row whose referenced columns equal
-    /// `key`.
-    fn parent_has_key(&self, fk: &ForeignKey, key: &[Value]) -> Result<bool> {
-        // A missing parent table holds no key (sqlite3FkCheck counts the
-        // child row as a violation once its parent was dropped).
-        if self.schema.table(&fk.ref_table).is_none() {
-            return Ok(false);
-        }
-        let pmeta = self.table_meta(&fk.ref_table)?;
-        let positions = self.column_positions(&pmeta, &fk.ref_columns)?;
-        // The parent may be WITHOUT ROWID — scan by storage kind.
-        for row in self.scan_rows(&pmeta)? {
-            if positions.iter().zip(key).all(|(&p, k)| {
-                // SQLite compares under the *parent* key column's affinity and
-                // collation: a text child '1' matches an INTEGER parent key 1 (and
-                // 'x' cannot), and a NOCASE parent key matches case-insensitively.
-                let (pv, kv) = crate::func::ops::apply_comparison_affinity(
-                    row[p].clone(),
-                    Some(pmeta.columns[p].affinity),
-                    k.clone(),
-                    None,
-                );
-                crate::value::cmp_values_coll_ref(&pv, &kv, &pmeta.columns[p].collation)
-                    == core::cmp::Ordering::Equal
-            }) {
-                return Ok(true);
+            if error_action != crate::vm::schema::OE_FAIL && uses_stmt_journal {
+                return;
             }
         }
-        Ok(false)
-    }
-
-    /// Column positions in `meta` for the given names.
-    fn column_positions(&self, meta: &TableMeta, names: &[String]) -> Result<Vec<usize>> {
-        names
-            .iter()
-            .map(|n| {
-                meta.columns
-                    .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(n))
-                    .ok_or_else(|| Error::Error(format!("no such column: {n}")))
-            })
-            .collect()
+        self.fk_deferred.set(counters);
     }
 
     /// Serialize the entire database into a byte vector holding a complete,
@@ -3897,36 +3689,6 @@ impl Connection {
     // ---- index DDL & maintenance --------------------------------------------
 
     // ---- SELECT execution ---------------------------------------------------
-
-    /// Scan a `WITHOUT ROWID` table's clustered index b-tree, decoding each entry
-    /// (stored PK-first) back into declared column order.
-    /// Scan a table's rows (declared column order) independent of its storage
-    /// kind: rowid tables via [`scan_table`](Self::scan_table) (rowids dropped),
-    /// WITHOUT ROWID (index-organized) tables via
-    /// [`scan_without_rowid`](Self::scan_without_rowid). Used by the storage-kind
-    /// agnostic foreign-key existence checks, where either side may be WITHOUT
-    /// ROWID (a rowid `TableCursor` misreads an index-organized b-tree's pages as
-    /// table-leaf pages: `table-leaf cell on non-table-leaf page`).
-    fn scan_rows(&self, meta: &TableMeta) -> Result<Vec<Vec<Value>>> {
-        if meta.without_rowid {
-            self.scan_without_rowid(meta)
-        } else {
-            Ok(self.scan_table(meta)?.into_iter().map(|(_, r)| r).collect())
-        }
-    }
-
-    fn scan_without_rowid(&self, meta: &TableMeta) -> Result<Vec<Vec<Value>>> {
-        let encoding = self.backend.source().header().text_encoding;
-        let mut cur = IndexCursor::new(self.backend.source(), meta.root);
-        let mut out = Vec::new();
-        while let Some(payload) = cur.next()? {
-            let storage = decode_record(&payload, encoding)?;
-            let mut row = unpermute_row(meta, storage);
-            self.compute_generated(meta, &mut row)?;
-            out.push(row);
-        }
-        Ok(out)
-    }
 
     /// Resolve a `schema.` qualifier to a database: `None`/`main` → `Main`;
     /// `temp`/`temporary` → `Temp`; an attached name → `Attached(index)`; an
@@ -4355,7 +4117,6 @@ impl Connection {
             .map(|c| ColumnInfo {
                 name: c.name.clone(),
                 affinity: crate::func::ops::Affinity::from_type(c.type_name.as_deref()),
-                collation: column_collation(&self.collations, c),
                 hidden: false,
             })
             .collect();
@@ -4512,7 +4273,6 @@ fn schema_table_meta() -> TableMeta {
     let col = |n: &str, aff: crate::func::ops::Affinity| ColumnInfo {
         name: n.to_string(),
         affinity: aff,
-        collation: crate::value::Collation::default(),
         hidden: false,
     };
     let columns = alloc::vec![
@@ -4812,21 +4572,6 @@ fn reject_reserved_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The declared collating sequence of a column (`COLLATE name`), `BINARY` if
-/// none or unrecognized.
-fn column_collation(
-    colls: &crate::collation::Collations,
-    col: &ColumnDef,
-) -> crate::value::Collation {
-    col.constraints
-        .iter()
-        .find_map(|c| match c {
-            ColumnConstraint::Collate(name) => colls.locate(name, 1),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
 /// The UNIQUE / non-rowid PRIMARY KEY column-index sets of a table, in
 /// declaration order (column-level constraints first, in column order, then
 /// table-level constraints). This is exactly the order SQLite numbers its
@@ -4898,21 +4643,6 @@ fn auto_vacuum_mode(header: &crate::format::DatabaseHeader) -> u32 {
     } else {
         2
     }
-}
-
-/// The inverse of [`permute_row`]: storage order back to declared column order.
-/// Only ever runs on a value read back from a `WITHOUT ROWID` clustered index, so
-/// it also realifies an integer-serialized `REAL`-column value (see
-/// [`promote_real_columns`]).
-fn unpermute_row(meta: &TableMeta, storage: Vec<Value>) -> Vec<Value> {
-    let mut row = alloc::vec![Value::Null; meta.columns.len()];
-    for (k, &col) in meta.storage_order.iter().enumerate() {
-        if let Some(v) = storage.get(k) {
-            row[col] = v.clone();
-        }
-    }
-    promote_real_columns(meta, &mut row);
-    row
 }
 
 /// The column positions of a table's PRIMARY KEY, in key order (column-level
@@ -5010,8 +4740,6 @@ pub(crate) struct ColumnInfo {
     pub name: String,
     /// The column's type affinity (Blob/NONE when unknown).
     pub affinity: crate::func::ops::Affinity,
-    /// The column's declared collating sequence (`BINARY` by default).
-    pub collation: crate::value::Collation,
     /// A hidden column (e.g. `json_each`'s `json`/`root` input columns) is
     /// resolvable by name but excluded from `*` / `tbl.*` expansion.
     pub hidden: bool,

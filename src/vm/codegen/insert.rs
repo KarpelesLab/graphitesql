@@ -2008,7 +2008,8 @@ fn xfer_optimization(
         let Some(si) = src.p_index.iter().find(|si| xfer_compatible_index(di, si)) else {
             return Ok(false);
         };
-        if si.tnum == di.tnum {
+        // (Corrupt schema: two indexes on the same b-tree.)
+        if si.tnum == di.tnum && src.i_db == dest.i_db {
             return Ok(false);
         }
     }
@@ -2051,9 +2052,11 @@ fn xfer_optimization(
     // conflict resolution is neither ABORT nor ROLLBACK; otherwise the
     // general INSERT … SELECT that follows runs instead.
     let mut empty_dest_test = 0;
-    if (dest.i_pkey < 0 && !dest.p_index.is_empty())
-        || dest_has_unique_idx
-        || (on_error != OE_ABORT && on_error != OE_ROLLBACK)
+    let vacuum = p.vars.conn_ext.as_ref().is_some_and(|e| e.vacuum.get());
+    if !vacuum
+        && ((dest.i_pkey < 0 && !dest.p_index.is_empty())
+            || dest_has_unique_idx
+            || (on_error != OE_ABORT && on_error != OE_ROLLBACK))
     {
         let addr1 = p.v.add_op2(OP_Rewind, i_dest, 0);
         empty_dest_test = p.v.add_op0(OP_Goto);
