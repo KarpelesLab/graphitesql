@@ -232,6 +232,11 @@ pub(crate) fn seg_writer_add(
     a_doclist: &[u8],
 ) -> Result<()> {
     if pw.is_none() {
+        // `sqlite3_malloc64(p->nNodeSize)` of a page size an ignored
+        // `PRAGMA page_size` left at 0 (see `Fts3AuthStmts::pgsz_ignored`).
+        if p.auth.pgsz_ignored {
+            return Err(crate::error::Error::Error(String::from("out of memory")));
+        }
         let mut w = SegmentWriter::default();
         let r = p.sql(db, SQL_NEXT_SEGMENTS_ID, &[])?;
         if !r.rows.is_empty() {

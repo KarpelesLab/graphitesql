@@ -520,7 +520,11 @@ fn sqlite3_alter_rename_table(p: &mut Parse, a: &ast::Alter, z_name: &str) -> Re
     // VM implements); OP_VRename runs its xRename.
     let p_vtab = if t.virt {
         match p.db_schema(i_db).find_vtab(&t.obj.name) {
-            Some(tab) => tab.vtab.clone().filter(|v| v.module.has_rename()),
+            Some(tab) => {
+                let tab = Rc::clone(tab);
+                super::vtab::sqlite3_vtab_call_connect(p, &tab)?;
+                tab.vtab.clone().filter(|v| v.module.has_rename())
+            }
             // Not connected: sqlite3ViewGetColumnNames fails with the
             // module's error (`no such module: %s`, the constructor's).
             None => {

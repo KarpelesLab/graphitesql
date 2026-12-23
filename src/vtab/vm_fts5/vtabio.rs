@@ -256,12 +256,17 @@ impl<'c, 'a, 'e> VtabIo<'c, 'a, 'e> {
     }
 
     /// `fts5StorageGetStmt`: use cached storage statement `e_stmt`.
-    pub fn storage_stmt(&mut self, cfg: &Fts5Config, e_stmt: usize) -> Result<()> {
+    ///
+    /// Returns the statement's [`IGN_READ`](crate::vtab::vm_internal::IGN_READ)…
+    /// flags: what the authorizer's `SQLITE_IGNORE` answers at its prepare
+    /// made of it.
+    pub fn storage_stmt(&mut self, cfg: &Fts5Config, e_stmt: usize) -> Result<u8> {
         let sql = self.storage_sql(cfg, e_stmt);
         let mut stmts = self.cache.stmts.borrow_mut();
-        stmts.storage[e_stmt]
-            .prepare(self.ctx, self.i_db, || sql)
-            .map_err(|e| storage_prepare_error(cfg, e_stmt, e))
+        let s = &mut stmts.storage[e_stmt];
+        s.prepare(self.ctx, self.i_db, || sql)
+            .map_err(|e| storage_prepare_error(cfg, e_stmt, e))?;
+        Ok(s.ignored())
     }
 
     /// `sqlite3Fts5StorageStmt`: take cached storage statement `e_stmt`
@@ -752,7 +757,11 @@ impl Fts5Io for VtabIo<'_, '_, '_> {
     }
     fn config_load_auth(&mut self) -> Result<()> {
         let db = self.z_db();
-        self.stmt_once(|_, name| format!("SELECT k, v FROM {}.'{name}_config'", qq(&db)))
+        let sql = format!("SELECT k, v FROM {}.'{}_config'", qq(&db), q(self.z_name));
+        let answers = crate::vtab::vm_internal::auth_prepare_answers(self.ctx, &sql, true)
+            .map_err(prepare_error_code)?;
+        // An ignored read finds no `version`.
+        super::table::config_load_ignored(&answers, self.z_name)
     }
 
     fn config_rows(&mut self) -> Result<Vec<(Value, Value)>> {

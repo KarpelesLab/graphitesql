@@ -16,7 +16,7 @@ use super::table::Fts3Tab;
 use crate::error::Result;
 use crate::value::Value;
 use crate::vm::codegen::vtab::VtabCtx;
-use crate::vtab::vm_internal::{StmtSlot, auth_prepare};
+use crate::vtab::vm_internal::StmtSlot;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -58,6 +58,33 @@ pub(crate) struct Fts3AuthStmts {
     /// The columns were read from the `content=` table
     /// (`fts3ContentColumns`, at xCreate / xConnect).
     pub content_cols: bool,
+    /// The statements xConnect prepares (`fts3ContentColumns`,
+    /// `fts3DatabasePageSize`) were prepared when a statement being
+    /// compiled reached the table (`VtabModule::connect_prepare`).
+    pub connect_prepared: bool,
+    /// The authorizer answered `SQLITE_IGNORE` to fts3DatabasePageSize's
+    /// `PRAGMA page_size`: C reads a page size of 0 and fails to allocate
+    /// the first segment's leaf (`SQLITE_NOMEM`). (The port keeps the real
+    /// page size otherwise.)
+    pub pgsz_ignored: bool,
+    /// The `SQLITE_IGNORE` answers of the last prepare of `aStmt[e]`, by
+    /// `e`: the statement reads NULL for an ignored column, or does
+    /// nothing for an ignored write, until it is prepared again.
+    pub stmt_ign: Vec<Vec<AuthAnswer>>,
+    /// The same, of `pSeekStmt`.
+    pub seek_ign: Vec<AuthAnswer>,
+    /// The same, of the last statement prepared to be run once.
+    pub once_ign: Vec<AuthAnswer>,
+}
+
+type AuthAnswer = crate::vm::codegen::auth::AuthAnswer;
+
+/// The `SQLITE_IGNORE` answers among `answers`.
+fn ignores(answers: Vec<AuthAnswer>) -> Vec<AuthAnswer> {
+    answers
+        .into_iter()
+        .filter(|a| a.4 == crate::vm::codegen::auth::SQLITE_IGNORE)
+        .collect()
 }
 
 /// `%q`: `z` with its single quotes doubled.
@@ -141,6 +168,7 @@ impl Fts3Tab {
         if self.auth.stmts.len() <= e {
             self.auth.stmts.resize(40, StmtSlot::default());
             self.auth.binds.resize(40, Vec::new());
+            self.auth.stmt_ign.resize(40, Vec::new());
         }
         let db = self.auth_db(ctx);
         let sql = sql_text(
@@ -156,9 +184,12 @@ impl Fts3Tab {
         if !self.auth.stmts[e].is_prepared() {
             self.auth.binds[e].clear();
         }
-        self.auth.stmts[e]
-            .prepare(ctx, i_db, || sql.clone())
-            .map_err(auth_denied)?;
+        if let Some(answers) = self.auth.stmts[e]
+            .prepare_answers(ctx, i_db, || sql.clone())
+            .map_err(auth_denied)?
+        {
+            self.auth.stmt_ign[e] = ignores(answers);
+        }
         let sens = bind_sensitive(e);
         if sens.is_empty() {
             return Ok(());
@@ -175,7 +206,9 @@ impl Fts3Tab {
             old[i] = new;
         }
         if expired {
-            auth_prepare(ctx, i_db, &sql).map_err(auth_denied)?;
+            let answers = crate::vtab::vm_internal::auth_prepare_answers(ctx, &sql, true)
+                .map_err(auth_denied)?;
+            self.auth.stmt_ign[e] = ignores(answers);
         }
         Ok(())
     }
@@ -191,14 +224,32 @@ impl Fts3Tab {
     }
 
     /// A statement prepared to be run once (`sqlite3Fts3PrepareStmt`).
-    pub(crate) fn auth_once(&self, ctx: &mut VtabCtx<'_, '_>, sql: &str) -> Result<()> {
-        auth_prepare(ctx, self.i_db, sql).map_err(auth_denied)
+    /// Its `SQLITE_IGNORE` answers are kept for the run that follows
+    /// ([`Fts3AuthStmts::once_ign`]).
+    pub(crate) fn auth_once(&mut self, ctx: &mut VtabCtx<'_, '_>, sql: &str) -> Result<()> {
+        let answers =
+            crate::vtab::vm_internal::auth_prepare_answers(ctx, sql, true).map_err(auth_denied)?;
+        self.auth.once_ign = ignores(answers);
+        Ok(())
     }
 
     /// A statement run by `sqlite3_exec` (or a plain `sqlite3_prepare`).
     /// (fts3DbExec keeps the code of a failure alone.)
     pub(crate) fn auth_exec(&self, ctx: &mut VtabCtx<'_, '_>, sql: &str) -> Result<()> {
         auth_exec(ctx, sql).map_err(auth_denied)
+    }
+
+    /// [`auth_exec`](Self::auth_exec): whether the authorizer answered
+    /// `SQLITE_IGNORE` to the statement-level action (the statement does
+    /// nothing).
+    pub(crate) fn auth_exec_ignored(&self, ctx: &mut VtabCtx<'_, '_>, sql: &str) -> Result<bool> {
+        let answers = crate::vtab::vm_internal::auth_compile_answers(ctx, |ctx, auth| {
+            compile_exec(ctx, sql, auth)
+        })
+        .map_err(auth_denied)?;
+        Ok(crate::vtab::vm_internal::ign_flags(&answers)
+            & (crate::vtab::vm_internal::IGN_WRITE | crate::vtab::vm_internal::IGN_OTHER)
+            != 0)
     }
 
     /// `fts3CursorSeekStmt`: the cursor holding `held` (its statement, if
@@ -214,9 +265,14 @@ impl Fts3Tab {
             None => core::mem::take(&mut self.auth.seek),
         };
         let sql = format!("SELECT {} WHERE rowid = ?", self.auth_read_exprlist(ctx));
-        let r = s.prepare(ctx, self.i_db, || sql).map_err(auth_denied);
+        let r = s
+            .prepare_answers(ctx, self.i_db, || sql)
+            .map_err(auth_denied);
         *held = Some(s);
-        r
+        if let Ok(Some(answers)) = &r {
+            self.auth.seek_ign = ignores(answers.clone());
+        }
+        r.map(|_| ())
     }
 
     /// `fts3CursorFinalizeStmt`: the cursor's lookup statement goes back

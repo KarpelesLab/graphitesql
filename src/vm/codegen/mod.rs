@@ -572,6 +572,8 @@ pub struct PrepareCtx {
     pub colls: Option<Rc<crate::collation::Collations>>,
     /// `SQLITE_PREPARE_FROM_DDL` (see `Parse::prep_from_ddl`).
     pub from_ddl: bool,
+    /// See [`auth::AuthParse::connect_hook`].
+    pub connect_vtabs: bool,
 }
 
 /// [`sqlite3_prepare`] with the connection state of `ctx`.
@@ -629,6 +631,7 @@ fn sqlite3_prepare_once(stmt: &Statement, schema: Rc<VmSchema>, ctx: PrepareCtx)
     p.table_locks.sharable = ctx.sharable;
     p.pre_update_hook = ctx.pre_update_hook;
     p.auth.x_auth = ctx.auth;
+    p.auth.connect_hook = ctx.connect_vtabs;
     if !ctx.a_db.is_empty() {
         p.vars.a_db = Some(Rc::new(ctx.a_db));
     }

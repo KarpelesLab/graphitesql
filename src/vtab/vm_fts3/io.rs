@@ -235,6 +235,29 @@ pub(crate) fn run(
     run_prog(ctx, i_db, &prog, vars, limit).map_err(nested_err)
 }
 
+/// [`run`] of a statement whose prepare the authorizer answered with the
+/// `SQLITE_IGNORE`s `ignores`: compiled as they made it (not cached).
+pub(crate) fn run_ignoring(
+    ctx: &mut VtabCtx<'_, '_>,
+    i_db: i32,
+    sql: &str,
+    vars: &[Value],
+    limit: Option<usize>,
+    ignores: &[crate::vm::codegen::auth::AuthAnswer],
+) -> Result<Ran> {
+    let Some(src) = ctx.src(i_db) else {
+        return Err(rc_err(super::SQLITE_ERROR));
+    };
+    let prog = crate::vm::codegen::vtab::sqlite3_vtab_nested_prepare_auth(
+        src,
+        sql,
+        ctx.db_flags,
+        Some(crate::vtab::vm_internal::replay_ignores(ignores)),
+    )
+    .map_err(nested_err)?;
+    run_prog(ctx, i_db, &prog, vars, limit).map_err(nested_err)
+}
+
 /// A nested statement's error as the module method returns it.
 fn nested_err(e: Error) -> Error {
     match e {

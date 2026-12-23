@@ -110,7 +110,9 @@ pub(crate) fn cursor_seek(
         p.auth_seek_take(db, &mut csr.seek_stmt)?;
         let sql = alloc::format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist);
         p.b_lock += 1;
-        let r = p.sql_raw(db, &sql, &[Value::Integer(csr.i_prev_id)]);
+        let ign = core::mem::take(&mut p.auth.seek_ign);
+        let r = p.sql_raw_ignoring(db, &sql, &[Value::Integer(csr.i_prev_id)], &ign);
+        p.auth.seek_ign = ign;
         p.b_lock -= 1;
         let r = r?;
         csr.is_require_seek = false;

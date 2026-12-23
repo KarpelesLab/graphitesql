@@ -34,6 +34,32 @@ pub struct VmConnExt {
     /// `sqlite3CarrayRegister` ran: `carray` is in `db->aModule` (and so in
     /// `PRAGMA module_list`).
     pub carray_registered: Cell<bool>,
+    /// The virtual tables whose `xCreate` ran on this connection, by
+    /// `(database, lowercased name)`: SQLite keeps the object `xCreate`
+    /// made connected, so the next statement that reaches the table does
+    /// not run the constructor's prepare-time part again (see
+    /// [`VtabModule::connect_prepare`](crate::vm::codegen::vtab::VtabModule::connect_prepare)).
+    pub vtab_created: RefCell<Vec<(i32, String)>>,
+}
+
+impl VmConnExt {
+    /// Record that `xCreate` made table `name` of database `i_db`.
+    pub fn created_set(&self, i_db: i32, name: &str) {
+        let name = name.to_ascii_lowercase();
+        let mut v = self.vtab_created.borrow_mut();
+        if !v.iter().any(|(d, n)| *d == i_db && *n == name) {
+            v.push((i_db, name));
+        }
+    }
+
+    /// Whether `xCreate` made table `name` of database `i_db` (and it was
+    /// not reached since), forgetting it.
+    pub fn created_take(&self, i_db: i32, name: &str) -> bool {
+        let mut v = self.vtab_created.borrow_mut();
+        let n0 = v.len();
+        v.retain(|(d, n)| !(*d == i_db && n.eq_ignore_ascii_case(name)));
+        v.len() != n0
+    }
 }
 
 /// A statement of the connection, for `sqlite_stmt`.
@@ -86,6 +112,25 @@ pub struct ConnMisc {
     /// Where the callback lent to a virtual table came from: the attached
     /// slot (`true`) or [`auth_detached`](Self::auth_detached).
     pub auth_lent_attached: Cell<bool>,
+    /// The statement `sqlite3_step` is running, already authorized by its
+    /// `sqlite3_prepare` (and not expired since): the paths that run it
+    /// replay these answers instead of consulting the authorizer again.
+    pub preauth: RefCell<Option<PreAuth>>,
+    /// A C API prepare compiles against the schema the connection has
+    /// loaded, without checking the files' schema cookies first (SQLite
+    /// checks them only when the compile fails, `schemaIsValid`).
+    pub prep_no_sync: Cell<bool>,
+}
+
+/// See [`ConnMisc::preauth`].
+#[derive(Debug, Default)]
+pub struct PreAuth {
+    /// The statement's text.
+    pub sql: String,
+    /// The authorizer's answers at prepare.
+    pub answers: Vec<crate::vm::codegen::auth::AuthAnswer>,
+    /// An `SQLITE_IGNORE` made the statement a no-op.
+    pub noop: bool,
 }
 
 /// A parked authorizer callback (see [`ConnMisc::auth_detached`]).

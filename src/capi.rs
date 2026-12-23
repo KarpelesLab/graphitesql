@@ -122,6 +122,8 @@ fn errmsg_of(e: &crate::Error) -> String {
         | E::ParseAt(m, _)
         | E::Abort(m)
         | E::Locked(m)
+        | E::Auth(m)
+        | E::Corrupt(m)
         | E::Constraint(m)
         | E::ConstraintCode(m, _) => m.clone(),
         E::Busy => "database is locked".into(),
@@ -268,6 +270,11 @@ pub struct sqlite3_stmt {
     carrays: Vec<(i64, alloc::rc::Rc<crate::CArray>, isize, *mut c_void)>,
     /// The statement's id among the connection's statements (`sqlite_stmt`).
     live_id: u64,
+    /// What `sqlite3_prepare` learnt by compiling the statement (`None`:
+    /// compiled when it runs).
+    prep: Option<crate::connection::stmt::Prepared>,
+    /// Backing storage for `sqlite3_column_decltype`'s pointers.
+    decltype_scratch: Vec<Option<CString>>,
 }
 
 /// A VM program in progress for one prepared statement: the run-time state
@@ -1040,14 +1047,21 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         returning: !is_row_producer(head) && has_returning(head),
         carrays: Vec::new(),
         live_id: db_ref.conn.misc.stmt_add(head.trim_start(), false),
+        prep: None,
+        decltype_scratch: Vec::new(),
     });
-    // `sqlite3_prepare` compiles the statement: the collation-needed
-    // callback runs now, and a sequence nobody supplies fails the prepare.
-    if stmt.raw.is_none()
-        && let Err(e) = db_ref.conn.vm_prepare_collations(head)
-    {
-        db_ref.conn.misc.stmt_remove(stmt.live_id);
-        return db_ref.set_error_e(&e);
+    let mut stmt = stmt;
+    // `sqlite3_prepare` compiles the statement: its compile errors fail
+    // the prepare, the authorizer and the collation-needed callback run
+    // now, and its columns are known.
+    if stmt.raw.is_none() {
+        match db_ref.conn.prepare_compile(head) {
+            Ok(p) => stmt.prep = p,
+            Err(e) => {
+                db_ref.conn.misc.stmt_remove(stmt.live_id);
+                return db_ref.set_error_e(&e);
+            }
+        }
     }
     let raw = Box::into_raw(stmt);
     // Track the live statement for `sqlite3_next_stmt`.
@@ -1066,9 +1080,31 @@ fn ensure_executed(stmt: &mut sqlite3_stmt) -> c_int {
     let db = unsafe { &mut *stmt.db };
     db.conn.misc.stmt_set_busy(stmt.live_id, true);
     let saved = carray_enter(stmt);
+    prepared_enter(stmt);
     let rc = ensure_executed_inner(stmt);
+    prepared_leave(stmt);
     carray_leave(stmt, saved);
     rc
+}
+
+/// The run of a statement starts: one `sqlite3_prepare` compiled runs
+/// with the authorizer answers it got then, unless it has expired since
+/// (it is prepared again then, its previous program dropped).
+fn prepared_enter(stmt: &mut sqlite3_stmt) {
+    let db = unsafe { &*stmt.db };
+    if let Some(p) = stmt.prep.as_mut()
+        && db.conn.prepared_enter(p, &stmt.sql)
+    {
+        stmt.vm_prev = None;
+    }
+}
+
+/// The end of [`prepared_enter`].
+fn prepared_leave(stmt: &mut sqlite3_stmt) {
+    let db = unsafe { &*stmt.db };
+    if let Some(p) = stmt.prep.as_mut() {
+        db.conn.prepared_leave(p);
+    }
 }
 
 /// Run the engine for `stmt` with its `carray` bindings, as this C API
@@ -1227,10 +1263,12 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
         if first && r.as_ref().is_err_and(is_select_writes) {
             stmt.vm_end();
             let saved = carray_enter(stmt);
+            prepared_enter(stmt);
             let r = match &stmt.raw {
                 Some(raw) => db.conn.execute_returning_bytes(raw, &stmt.params),
                 None => db.conn.execute_returning(&stmt.sql, &stmt.params),
             };
+            prepared_leave(stmt);
             carray_leave(stmt, saved);
             match r {
                 Ok(qr) => {
@@ -1728,15 +1766,55 @@ pub unsafe extern "C" fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int 
         return 0;
     }
     let stmt = unsafe { &mut *stmt };
-    // Column metadata is available before the first `step` — but only a
-    // row-producer has columns, and materializing it must not run a mutation.
-    if stmt.row_producer {
+    stmt_columns(stmt).map_or(0, |c| c.len() as c_int)
+}
+
+/// The result column names: the run's, else those `sqlite3_prepare`
+/// compiled. A statement not compiled then is started to know them (only
+/// a row-producer has columns: a mutation must not run).
+fn stmt_columns(stmt: &mut sqlite3_stmt) -> Option<&[String]> {
+    if stmt.result.is_none() && stmt.prep.is_none() && stmt.row_producer {
         let _ = ensure_executed(stmt);
     }
-    match &stmt.result {
-        Some(qr) => qr.columns.len() as c_int,
-        None => 0,
+    match (&stmt.result, &stmt.prep) {
+        (Some(qr), _) => Some(&qr.columns),
+        (None, Some(p)) => Some(&p.columns),
+        (None, None) => None,
     }
+}
+
+/// The declared type of result column `col` (`sqlite3_column_decltype`):
+/// that of the table column it reads, as written in its `CREATE TABLE`;
+/// NULL for an expression or a column declared without a type.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_decltype(
+    stmt: *mut sqlite3_stmt,
+    col: c_int,
+) -> *const c_char {
+    if stmt.is_null() || col < 0 {
+        return core::ptr::null();
+    }
+    let stmt = unsafe { &mut *stmt };
+    let n = stmt_columns(stmt).map_or(0, <[String]>::len);
+    let idx = col as usize;
+    if idx >= n {
+        return core::ptr::null();
+    }
+    let decl = match (&stmt.vm, &stmt.prep) {
+        (Some(run), _) => run.stream.prog.a_col_decltype.get(idx).cloned(),
+        (None, Some(p)) => p.decltypes.get(idx).cloned(),
+        (None, None) => None,
+    };
+    let Some(Some(decl)) = decl else {
+        return core::ptr::null();
+    };
+    if stmt.decltype_scratch.len() <= idx {
+        stmt.decltype_scratch.resize(idx + 1, None);
+    }
+    let c = CString::new(decl).unwrap_or_default();
+    let p = c.as_ptr();
+    stmt.decltype_scratch[idx] = Some(c);
+    p
 }
 
 #[unsafe(no_mangle)]
@@ -1745,11 +1823,8 @@ pub unsafe extern "C" fn sqlite3_column_name(stmt: *mut sqlite3_stmt, col: c_int
         return core::ptr::null();
     }
     let stmt = unsafe { &mut *stmt };
-    if stmt.row_producer {
-        let _ = ensure_executed(stmt);
-    }
-    let name = match &stmt.result {
-        Some(qr) => match qr.columns.get(col as usize) {
+    let name = match stmt_columns(stmt) {
+        Some(cols) => match cols.get(col as usize) {
             Some(n) => n.clone(),
             None => return core::ptr::null(),
         },
@@ -3523,7 +3598,8 @@ fn statement_end(sql: &str) -> Option<usize> {
                 }
                 i += 2;
             }
-            b';' => return Some(i + 1),
+            // A `;` inside a CREATE TRIGGER body does not end it.
+            b';' if crate::util::complete::complete(&b[..=i]) => return Some(i + 1),
             _ => i += 1,
         }
     }
@@ -3586,6 +3662,9 @@ pub unsafe extern "C" fn sqlite3_stmt_readonly(stmt: *mut sqlite3_stmt) -> c_int
         return 1;
     }
     let stmt = unsafe { &*stmt };
+    if let Some(p) = &stmt.prep {
+        return p.readonly as c_int;
+    }
     match unsafe { stmt.db.as_ref() } {
         Some(db) => db.conn.sql_readonly(&stmt.sql) as c_int,
         None => (stmt.row_producer && !has_returning(&stmt.sql)) as c_int,

@@ -165,14 +165,21 @@ impl Fts3Tab {
     /// The `fts3DatabasePageSize` of xConnect, done when the database is
     /// first reached.
     fn ensure_pgsz(&mut self, db: &mut VtabCtx<'_, '_>) -> Result<()> {
+        if self.n_pgsz == 0 && self.auth.connect_prepared {
+            self.set_pgsz(db);
+        }
         if self.n_pgsz == 0 {
             self.auth_content_cols(db)?;
-            // fts3DatabasePageSize's `PRAGMA %Q.page_size` (xConnect).
+            // fts3DatabasePageSize's `PRAGMA %Q.page_size` (xConnect): a
+            // denied prepare makes the page size 1024.
             let c_sql = format!(
                 "PRAGMA {}.page_size",
                 super::authstmt::qq(&self.auth_db(db))
             );
-            self.auth_exec(db, &c_sql)?;
+            if self.auth_exec(db, &c_sql).is_err() {
+                self.n_pgsz = 1024;
+                self.n_node_size = self.n_pgsz - 35;
+            }
             self.set_pgsz(db);
         }
         Ok(())
@@ -902,6 +909,9 @@ impl VtabModule for Fts3Module {
             p.b_has_stat = 0;
         }
         create_tables(p, ctx)?;
+        if let Some(ext) = ctx.env.func_host.and_then(|h| h.vtab_conn_ext()) {
+            ext.created_set(p.i_db, &p.z_name);
+        }
         // fts3DatabasePageSize's `PRAGMA %Q.page_size`.
         let c_sql = format!("PRAGMA {}.page_size", super::authstmt::qq(&p.auth_db(ctx)));
         p.auth_exec(ctx, &c_sql)?;
@@ -909,10 +919,60 @@ impl VtabModule for Fts3Module {
         Ok(())
     }
 
+    /// The statements xConnect prepares (`fts3ContentColumns`'s `SELECT *
+    /// FROM %Q.%Q`, `fts3DatabasePageSize`'s `PRAGMA %Q.page_size`), when a
+    /// statement being compiled first reaches the table. Not for the
+    /// object `xCreate` made, which stays connected in SQLite.
+    fn connect_prepare(&self, env: &ConnectEnv<'_>) -> Result<()> {
+        let sh = self.cell.current();
+        let mut p = sh.tab.borrow_mut();
+        if p.n_pgsz != 0 || p.auth.connect_prepared {
+            return Ok(());
+        }
+        p.auth.connect_prepared = true;
+        if env
+            .conn_ext()
+            .is_some_and(|e| e.created_take(p.i_db, &p.z_name))
+        {
+            return Ok(());
+        }
+        let db = super::authstmt::qq(&env.db_name());
+        let content = match (p.auth.content_cols, &p.z_content_tbl) {
+            (true, Some(c)) => Some(format!("SELECT * FROM {db}.{}", super::authstmt::qq(c))),
+            _ => None,
+        };
+        drop(p);
+        // fts3ContentColumns: a failed prepare fails the constructor with
+        // its message.
+        if let Some(sql) = content
+            && let Err(e) = env.prepare(&sql, false)
+        {
+            sh.tab.borrow_mut().auth.connect_prepared = false;
+            return Err(e);
+        }
+        // fts3DatabasePageSize: a denied prepare makes the page size 1024;
+        // an ignored one reads 0.
+        match env.prepare(&format!("PRAGMA {db}.page_size"), false) {
+            Err(_) => {
+                let mut p = sh.tab.borrow_mut();
+                p.n_pgsz = 1024;
+                p.n_node_size = p.n_pgsz - 35;
+            }
+            Ok(answers) => {
+                sh.tab.borrow_mut().auth.pgsz_ignored =
+                    crate::vtab::vm_internal::any_ignored(&answers);
+            }
+        }
+        Ok(())
+    }
+
     /// `fts3DestroyMethod`.
     fn destroy(&self, ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
         let sh = self.cell.shared(ctx);
         self.cell.forget(ctx);
+        if let Some(ext) = ctx.env.func_host.and_then(|h| h.vtab_conn_ext()) {
+            ext.created_take(sh.tab.borrow().i_db, &sh.tab.borrow().z_name);
+        }
         let mut p = sh.tab.borrow_mut();
         let p = &mut *p;
         let name = p.z_name.clone();
@@ -1099,7 +1159,10 @@ impl VtabModule for Fts3Module {
                 super::authstmt::q(&old),
                 super::authstmt::q(z_new)
             );
-            p.auth_exec(ctx, &c_sql)?;
+            // An ignored ALTER TABLE renames nothing.
+            if p.auth_exec_ignored(ctx, &c_sql)? {
+                continue;
+            }
             // (the C code quotes the names with %q; the new name is
             // written into the schema as "%w" either way)
             let sql = format!(
@@ -1503,7 +1566,8 @@ impl VtabCursor for Fts3VtabCursor {
                 )
             };
             p.b_lock += 1;
-            let r = p.sql_raw(ctx, &sql, &[]);
+            let ign = core::mem::take(&mut p.auth.once_ign);
+            let r = p.sql_raw_ignoring(ctx, &sql, &[], &ign);
             p.b_lock -= 1;
             csr.scan = r?.rows;
         } else if e_search == FTS3_DOCID_SEARCH {
@@ -1511,7 +1575,9 @@ impl VtabCursor for Fts3VtabCursor {
             let sql = format!("SELECT {} WHERE rowid = ?", p.z_read_exprlist);
             let v = p_cons.as_ref().map_or(Value::Null, Mem::to_value);
             p.b_lock += 1;
-            let r = p.sql_raw(ctx, &sql, &[v]);
+            let ign = core::mem::take(&mut p.auth.seek_ign);
+            let r = p.sql_raw_ignoring(ctx, &sql, &[v], &ign);
+            p.auth.seek_ign = ign;
             p.b_lock -= 1;
             csr.scan = r?.rows.into_iter().take(1).collect();
         }

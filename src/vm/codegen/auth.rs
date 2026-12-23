@@ -75,6 +75,9 @@ pub type AuthFn = dyn FnMut(i32, Option<&str>, Option<&str>, Option<&str>, Optio
 pub struct Authorizer {
     cb: Rc<RefCell<Box<AuthFn>>>,
     ignored: Rc<Cell<bool>>,
+    /// A virtual table's constructor failed while the statement was
+    /// compiled ([`set_connect_failed`](Self::set_connect_failed)).
+    connect_failed: Rc<Cell<bool>>,
     /// Every call made and its answer, in order (see [`Authorizer::answers`]).
     log: Rc<RefCell<Vec<AuthAnswer>>>,
 }
@@ -95,6 +98,7 @@ impl Authorizer {
         Authorizer {
             cb: Rc::new(RefCell::new(cb)),
             ignored: Rc::new(Cell::new(false)),
+            connect_failed: Rc::new(Cell::new(false)),
             log: Rc::new(RefCell::new(Vec::new())),
         }
     }
@@ -113,6 +117,29 @@ impl Authorizer {
     /// The calls made so far and their answers, in order.
     pub fn answers(&self) -> Vec<AuthAnswer> {
         self.log.borrow().clone()
+    }
+
+    /// The same callback with a log of its own: the authorizer of a
+    /// statement a virtual table's constructor prepares while the outer
+    /// statement is compiled (its answers are not the outer statement's).
+    pub fn sibling(&self) -> Authorizer {
+        Authorizer {
+            cb: Rc::clone(&self.cb),
+            ignored: Rc::new(Cell::new(false)),
+            connect_failed: Rc::new(Cell::new(false)),
+            log: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    /// Record that a virtual table's constructor failed during the compile
+    /// (`sqlite3VtabCallConnect`): the prepare fails with its error.
+    pub fn set_connect_failed(&self) {
+        self.connect_failed.set(true);
+    }
+
+    /// Whether a virtual table's constructor failed during the compile.
+    pub fn connect_failed(&self) -> bool {
+        self.connect_failed.get()
     }
 
     /// The callback back, once no parse holds this authorizer any more.
@@ -156,6 +183,12 @@ pub struct AuthParse {
     /// SELECT itself, after the check `sqlite3Select` makes before
     /// `sqlite3SelectPrep` ([`auth_select_before_prep`]).
     pub select_checked: bool,
+    /// The compile connects the virtual tables it resolves
+    /// (`sqlite3VtabCallConnect`): a module's constructor prepares its
+    /// internal statements now, consulting the authorizer (see
+    /// [`VtabModule::connect_prepare`](super::vtab::VtabModule::connect_prepare)).
+    /// Off for a compile that replays the answers of an earlier one.
+    pub connect_hook: bool,
 }
 
 /// `sqliteAuthBadReturnCode`.

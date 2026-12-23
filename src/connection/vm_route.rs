@@ -47,7 +47,7 @@ type TextList = core::cell::RefCell<Vec<(String, TextKey, Rc<Vdbe>)>>;
 /// parse limits it was parsed under), so re-running the same text skips
 /// parsing altogether ([`Connection::vm_open_fast`]).
 #[derive(Default)]
-struct VmStmtCache {
+pub(super) struct VmStmtCache {
     entries: core::cell::RefCell<Vec<StmtEntry>>,
     texts: TextList,
     /// Run-time allocations of finished executions (registers, cursors),
@@ -304,7 +304,10 @@ impl Connection {
     /// Make the catalog current with the file before compiling (the schema
     /// reload of `sqlite3Reprepare` / `sqlite3Init` after another connection
     /// changed the schema).
-    fn vm_sync_schema(&self) -> Result<()> {
+    pub(super) fn vm_sync_schema(&self) -> Result<()> {
+        if self.misc.prep_no_sync.get() {
+            return Ok(());
+        }
         if self.shared_cache.is_none() {
             // The page-1 schema-cookie check of `schema_reload` (also run at
             // every statement start); replacing the catalog drops its
@@ -336,6 +339,7 @@ impl Connection {
             pre_update_hook: self.session.borrow().is_some(),
             a_db,
             auth: self.vm_auth_replay(),
+            connect_vtabs: self.vm_connect_vtabs(),
             app_funcs: self
                 .functions
                 .keys()
@@ -362,7 +366,7 @@ impl Connection {
     /// it again, like a failed `sqlite3_prepare`. `matches` tells whether a
     /// cached statement is `stmt`; `make` builds the owned statement on a
     /// miss. See [`VmStmtCache`].
-    fn vm_prepare_cached(
+    pub(super) fn vm_prepare_cached(
         &self,
         matches: impl Fn(&Statement) -> bool,
         make: impl FnOnce() -> Statement,
@@ -388,7 +392,7 @@ impl Connection {
     /// the pager's header can catch up with the file (at the next write lock)
     /// after the catalog was already reloaded from page 1, and programs
     /// compiled against the older header cookie must then be prepared again.
-    fn vm_stmt_cache(&self) -> Rc<VmStmtCache> {
+    pub(super) fn vm_stmt_cache(&self) -> Rc<VmStmtCache> {
         let key: CacheKey = (
             self.backend.source().header().schema_cookie,
             // SQLITE_IgnoreChecks changes the programs (DML package 2).
@@ -671,7 +675,7 @@ impl Connection {
     }
 
     /// [`vm_compile`](Self::vm_compile) for an `EXPLAIN` (`pParse->explain`).
-    fn vm_explain_compile(&self, stmt: &Statement) -> Result<Vdbe> {
+    pub(super) fn vm_explain_compile(&self, stmt: &Statement) -> Result<Vdbe> {
         let saved = self.misc.explain.replace(1);
         let r = self.vm_compile(stmt);
         self.misc.explain.set(saved);
@@ -1317,7 +1321,8 @@ impl Connection {
             // is not authorized again); without the VM's calls the
             // materialising path authorizes it.
             self.auth_prepared.take();
-            if self.has_authorizer() {
+            // Authorized by the C API's `sqlite3_prepare` already.
+            if !self.preauth_replay(sql) && self.has_authorizer() {
                 let stmt = Statement::Select(sel.clone());
                 self.auth_noop.set(false);
                 match self.vm_authorize(&stmt, sql) {
@@ -1692,6 +1697,9 @@ impl crate::vm::vdbe::host::FuncHost for DmlFuncHost<'_> {
     fn vtab_stmt_epoch(&self) -> u64 {
         self.misc.map_or(0, |m| m.stmt_epoch.get())
     }
+    fn vtab_conn_ext(&self) -> Option<Rc<crate::vtab::vm_stmt::VmConnExt>> {
+        self.misc.map(|m| Rc::clone(&m.ext))
+    }
     fn table_lock(&self, table: &str, write: bool) -> Result<()> {
         match self.shared_cache {
             Some(m) => m.lock_table(table, write, self.read_uncommitted, self.autocommit),
@@ -2039,40 +2047,6 @@ impl Connection {
         }
     }
 
-    #[cfg(feature = "capi")]
-    /// The compile `sqlite3_prepare` does, for the C API (which runs the
-    /// statement's compile when it is first stepped): a `SELECT`, `INSERT`,
-    /// `UPDATE` or `DELETE` is compiled now (the program is cached for the
-    /// run), so that the collation-needed callback is called at prepare
-    /// time and a sequence it does not supply fails the prepare (`no such
-    /// collation sequence: X`), as in SQLite. Every other outcome is left
-    /// to the run.
-    pub(crate) fn vm_prepare_collations(&self, sql: &str) -> Result<()> {
-        if self.shared_cache.is_some() {
-            return Ok(());
-        }
-        let Ok(stmt) = self.parse_cached(sql) else {
-            return Ok(());
-        };
-        if !matches!(
-            stmt,
-            Statement::Select(_)
-                | Statement::Insert(_)
-                | Statement::Update(_)
-                | Statement::Delete(_)
-        ) {
-            return Ok(());
-        }
-        match self.vm_prepare_cached(|s| *s == stmt, || stmt.clone()) {
-            Err(e @ (crate::Error::Error(_) | crate::Error::ErrorAt(..)))
-                if e_message(&e).starts_with("no such collation sequence: ") =>
-            {
-                Err(e)
-            }
-            _ => Ok(()),
-        }
-    }
-
     /// Whether the `SELECT` `sql` would move to the write path because a
     /// virtual table it reads writes (see
     /// [`VTAB_SELECT_WRITES`](vm::codegen::vtab::VTAB_SELECT_WRITES)): it
@@ -2135,14 +2109,5 @@ impl Connection {
             return true;
         }
         false
-    }
-}
-
-/// The message of an `Error` / `ErrorAt`.
-#[cfg(feature = "capi")]
-fn e_message(e: &crate::Error) -> &str {
-    match e {
-        crate::Error::Error(m) | crate::Error::ErrorAt(m, _) => m,
-        _ => "",
     }
 }

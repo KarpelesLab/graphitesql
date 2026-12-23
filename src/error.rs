@@ -72,6 +72,11 @@ pub enum Error {
     /// cache (`SQLITE_LOCKED`; extended code `SQLITE_LOCKED_SHAREDCACHE`, 262).
     /// The message is SQLite's, e.g. `database table is locked: t`.
     Locked(String),
+    /// The authorizer denied what the statement needs (`SQLITE_AUTH`) and
+    /// the message does not say so itself (`vtable constructor failed:
+    /// t` of a virtual table whose constructor's internal statement was
+    /// denied).
+    Auth(String),
 }
 
 impl Error {
@@ -106,6 +111,7 @@ impl Error {
             Error::Constraint(_) | Error::ConstraintCode(..) => 19, // SQLITE_CONSTRAINT
             Error::Abort(_) => 4,     // SQLITE_ABORT
             Error::Locked(_) => 6,    // SQLITE_LOCKED
+            Error::Auth(_) => 23,     // SQLITE_AUTH
         }
     }
 
@@ -175,7 +181,7 @@ impl fmt::Display for Error {
             Error::Parse(m) | Error::ParseAt(m, _) => write!(f, "SQL error: {m}"),
             Error::Unsupported(m) => write!(f, "not yet implemented: {m}"),
             // SQLite's own message, verbatim (like `Constraint`).
-            Error::Abort(m) | Error::Locked(m) => write!(f, "{m}"),
+            Error::Abort(m) | Error::Locked(m) | Error::Auth(m) => write!(f, "{m}"),
         }
     }
 }

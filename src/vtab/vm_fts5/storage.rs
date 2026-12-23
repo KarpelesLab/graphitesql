@@ -175,8 +175,12 @@ impl Fts5Storage {
 
     /// `sqlite3Fts5StorageFindDeleteRow`.
     pub fn find_delete_row(&mut self, cfg: &Fts5Config, io: &mut VtabIo, i_del: i64) -> Result<()> {
-        io.storage_stmt(cfg, FTS5_STMT_LOOKUP2)?;
-        self.saved_row = io.content_lookup(cfg, i_del)?;
+        let ign = io.storage_stmt(cfg, FTS5_STMT_LOOKUP2)?;
+        self.saved_row = if ign_no_rows(ign) {
+            None
+        } else {
+            io.content_lookup(cfg, i_del)?
+        };
         Ok(())
     }
 
@@ -195,7 +199,10 @@ impl Fts5Storage {
             if b_save_row && self.saved_row.is_some() {
                 row = self.saved_row.take().expect("saved row");
             } else {
-                io.storage_stmt(cfg, FTS5_STMT_LOOKUP + usize::from(b_save_row))?;
+                let ign = io.storage_stmt(cfg, FTS5_STMT_LOOKUP + usize::from(b_save_row))?;
+                if ign_no_rows(ign) {
+                    return Ok(());
+                }
                 match io.content_lookup(cfg, i_del)? {
                     Some(r) => row = r,
                     None => return Ok(()),
@@ -257,10 +264,15 @@ impl Fts5Storage {
         i_del: i64,
     ) -> Result<()> {
         self.load_totals(cfg, idx, io, true)?;
-        io.storage_stmt(cfg, FTS5_STMT_LOOKUP_DOCSIZE)?;
+        let ign = io.storage_stmt(cfg, FTS5_STMT_LOOKUP_DOCSIZE)?;
         let root = io.content_root(ContentKind::Docsize)?;
         let mut i_origin = 0i64;
-        if let Some(rec) = io.read_rowid_table(root, i_del)? {
+        let rec = if ign_no_rows(ign) {
+            None
+        } else {
+            io.read_rowid_table(root, i_del)?
+        };
+        if let Some(rec) = rec {
             let blob = match rec.get(1) {
                 Some(Value::Blob(b)) => b.clone(),
                 Some(Value::Text(t)) => t.as_bytes().to_vec(),
@@ -294,7 +306,10 @@ impl Fts5Storage {
         i_rowid: Option<i64>,
         buf: Option<&[u8]>,
     ) -> Result<i64> {
-        io.storage_stmt(cfg, FTS5_STMT_REPLACE_DOCSIZE)?;
+        let ign = io.storage_stmt(cfg, FTS5_STMT_REPLACE_DOCSIZE)?;
+        if ign_does_nothing(ign) {
+            return Ok(i_rowid.unwrap_or_else(|| io.last_insert_rowid()));
+        }
         let root = io.content_root(ContentKind::Docsize)?;
         let mut cols = vec![buf.map_or(Value::Null, |b| Value::Blob(b.to_vec()))];
         if cfg.b_contentless_delete {
@@ -333,11 +348,13 @@ impl Fts5Storage {
             self.delete_from_index(cfg, idx, io, i_del, ap_val, b_save_row)?;
         }
         if cfg.b_columnsize {
+            // (An ignored DELETE still deletes.)
             io.storage_stmt(cfg, FTS5_STMT_DELETE_DOCSIZE)?;
             let root = io.content_root(ContentKind::Docsize)?;
             io.delete_rowid_table(root, i_del)?;
         }
         if cfg.e_content == FTS5_CONTENT_NORMAL || cfg.e_content == FTS5_CONTENT_UNINDEXED {
+            // (An ignored DELETE still deletes.)
             io.storage_stmt(cfg, FTS5_STMT_DELETE_CONTENT)?;
             let root = io.content_root(ContentKind::Content)?;
             io.delete_rowid_table(root, i_del)?;
@@ -386,8 +403,8 @@ impl Fts5Storage {
         self.delete_all(cfg, idx, io)?;
         self.load_totals(cfg, idx, io, true)?;
         let cfg: &Fts5Config = cfg;
-        io.storage_stmt(cfg, FTS5_STMT_SCAN)?;
-        let rows = io.content_scan(cfg, 0, 0, false, true)?;
+        let ign = io.storage_stmt(cfg, FTS5_STMT_SCAN)?;
+        let rows = scan_ignoring(ign, io.content_scan(cfg, 0, 0, false, true)?);
         let n = cfg.n_col as usize;
         for row in rows {
             let i_rowid = match row.first() {
@@ -473,7 +490,7 @@ impl Fts5Storage {
             }
             return self.insert_docsize(cfg, idx, io, None, None);
         }
-        io.storage_stmt(cfg, FTS5_STMT_INSERT_CONTENT + usize::from(b_replace))?;
+        let ign = io.storage_stmt(cfg, FTS5_STMT_INSERT_CONTENT + usize::from(b_replace))?;
         let n = cfg.n_col as usize;
         // ?1 rowid, ?2.. columns (c*), then ?(nCol+2+i) locales.
         let mut binds: Vec<Value> = vec![Value::Null; 2 * n + 2];
@@ -529,6 +546,11 @@ impl Fts5Storage {
                 }
             }
         };
+        // An ignored INSERT stores nothing: the new row's rowid is
+        // `sqlite3_last_insert_rowid()` as it was.
+        if ign_does_nothing(ign) {
+            return Ok(rowid.unwrap_or_else(|| io.last_insert_rowid()));
+        }
         let root = io.content_root(ContentKind::Content)?;
         io.insert_rowid_table(root, rowid, &cols, b_replace, "content")
     }
@@ -591,8 +613,8 @@ impl Fts5Storage {
             || (cfg.e_content == FTS5_CONTENT_EXTERNAL && i_arg != 0);
         let mut cksum: u64 = 0;
         if b_use_cksum {
-            io.storage_stmt(cfg, FTS5_STMT_SCAN)?;
-            let rows = io.content_scan(cfg, 0, 0, false, true)?;
+            let ign = io.storage_stmt(cfg, FTS5_STMT_SCAN)?;
+            let rows = scan_ignoring(ign, io.content_scan(cfg, 0, 0, false, true)?);
             for row in rows {
                 let i_rowid = match row.first() {
                     Some(Value::Integer(i)) => *i,
@@ -692,10 +714,15 @@ impl Fts5Storage {
         i_rowid: i64,
         a_col: &mut [i32],
     ) -> Result<()> {
-        io.storage_stmt(cfg, FTS5_STMT_LOOKUP_DOCSIZE)?;
+        let ign = io.storage_stmt(cfg, FTS5_STMT_LOOKUP_DOCSIZE)?;
         let root = io.content_root(ContentKind::Docsize)?;
         let mut b_corrupt = true;
-        if let Some(rec) = io.read_rowid_table(root, i_rowid)? {
+        let rec = if ign_no_rows(ign) {
+            None
+        } else {
+            io.read_rowid_table(root, i_rowid)?
+        };
+        if let Some(rec) = rec {
             let blob = match rec.get(1) {
                 Some(Value::Blob(b)) => b.clone(),
                 Some(Value::Text(t)) => t.as_bytes().to_vec(),
@@ -826,4 +853,33 @@ fn _kind(cfg: &Fts5Config) -> ContentKind {
 #[allow(dead_code)]
 fn _e() -> Error {
     fts5_corrupt()
+}
+
+/// A lookup by key (`WHERE id=?`) prepared with an ignored read (the key
+/// reads NULL) or an ignored SELECT: it finds no row.
+pub(crate) fn ign_no_rows(ign: u8) -> bool {
+    use crate::vtab::vm_internal::{IGN_READ, IGN_SELECT};
+    ign & (IGN_READ | IGN_SELECT) != 0
+}
+
+/// A write prepared with its INSERT / UPDATE / DELETE ignored: it does
+/// nothing.
+pub(crate) fn ign_does_nothing(ign: u8) -> bool {
+    ign & crate::vtab::vm_internal::IGN_WRITE != 0
+}
+
+/// The rows of a whole-table scan (no `WHERE`) prepared with `ign`: none
+/// for an ignored SELECT, every value NULL for an ignored read.
+pub(crate) fn scan_ignoring(ign: u8, rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    use crate::vtab::vm_internal::{IGN_READ, IGN_SELECT};
+    if ign & IGN_SELECT != 0 {
+        return Vec::new();
+    }
+    if ign & IGN_READ != 0 {
+        return rows
+            .into_iter()
+            .map(|r| vec![Value::Null; r.len()])
+            .collect();
+    }
+    rows
 }

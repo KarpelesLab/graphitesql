@@ -414,6 +414,7 @@ fn code_row_trigger(
     sub.trig.p_trigger_tab = Some(tab.clone());
     // `sSubParse.zAuthContext = pTrigger->zName`.
     sub.auth.x_auth = p.auth.x_auth.clone();
+    sub.auth.connect_hook = p.auth.connect_hook;
     sub.auth.z_auth_context = trig.z_name.clone();
     sub.trig.e_trigger_op = trig.op;
     sub.trig.is_sub = true;

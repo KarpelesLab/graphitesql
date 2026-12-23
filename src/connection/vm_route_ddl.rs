@@ -380,6 +380,7 @@ impl Connection {
             app_aggs: self.aggregates.keys().cloned().collect(),
             colls: Some(self.vm_collations()),
             from_ddl: false,
+            connect_vtabs: self.vm_connect_vtabs(),
         };
         let temp_opened = Rc::clone(&ctx.ddl.temp_opened);
         let r = vm::codegen::sqlite3_prepare_ctx(stmt, Rc::clone(&schema), ctx);

@@ -37,6 +37,42 @@ use alloc::vec::Vec;
 pub(crate) struct StmtSlot {
     stamp: Option<(u64, u32)>,
     small: u32,
+    /// What the authorizer's `SQLITE_IGNORE` answers at its last prepare
+    /// made of the statement ([`IGN_READ`], [`IGN_WRITE`], …): a cached
+    /// statement keeps its program until it is prepared again.
+    ign: u8,
+}
+
+/// [`StmtSlot::ignored`]: a column read was answered `SQLITE_IGNORE` (it
+/// reads NULL, in the `WHERE` clause too).
+pub(crate) const IGN_READ: u8 = 1;
+/// The statement-level `SQLITE_INSERT` was answered `SQLITE_IGNORE`: the
+/// statement does nothing. (An ignored `SQLITE_DELETE` still deletes, row
+/// by row; an ignored `SQLITE_UPDATE` of a column leaves that column
+/// alone.)
+pub(crate) const IGN_WRITE: u8 = 2;
+/// The `SQLITE_SELECT` was answered `SQLITE_IGNORE`: no rows.
+pub(crate) const IGN_SELECT: u8 = 4;
+/// Another statement-level action (`ALTER TABLE`, `PRAGMA`, …) was
+/// answered `SQLITE_IGNORE`: the statement does nothing.
+pub(crate) const IGN_OTHER: u8 = 8;
+
+/// The [`IGN_READ`]… flags of a prepare the authorizer answered `answers`.
+pub(crate) fn ign_flags(answers: &[crate::vm::codegen::auth::AuthAnswer]) -> u8 {
+    use crate::vm::codegen::auth::{SQLITE_IGNORE, action};
+    answers
+        .iter()
+        .filter(|a| a.4 == SQLITE_IGNORE)
+        .fold(0, |f, a| {
+            f | match a.0 {
+                action::READ => IGN_READ,
+                action::INSERT => IGN_WRITE,
+                action::UPDATE | action::DELETE => 0,
+                action::SELECT => IGN_SELECT,
+                action::FUNCTION => 0,
+                _ => IGN_OTHER,
+            }
+        })
 }
 
 impl StmtSlot {
@@ -56,6 +92,17 @@ impl StmtSlot {
         self.prepare_bound(ctx, i_db, sql, 0, 0)
     }
 
+    /// [`prepare`](Self::prepare) returning the authorizer's answers when
+    /// the statement was prepared now (`None`: it was prepared already).
+    pub fn prepare_answers(
+        &mut self,
+        ctx: &mut VtabCtx<'_, '_>,
+        i_db: i32,
+        sql: impl FnOnce() -> String,
+    ) -> Result<Option<Vec<crate::vm::codegen::auth::AuthAnswer>>> {
+        self.use_stmt(ctx, i_db, sql, 0, 0, true)
+    }
+
     /// [`prepare`](Self::prepare) for a statement whose plan depends on
     /// whether parameters `tracked` (bit `i`: parameter `i + 1`) are bound
     /// to an integer 0 or 1: the planner's `whereLoopOutputAdjust` marks
@@ -73,6 +120,7 @@ impl StmtSlot {
         small: u32,
     ) -> Result<()> {
         self.use_stmt(ctx, i_db, sql, tracked, small, true)
+            .map(|_| ())
     }
 
     /// [`prepare`](Self::prepare) for a statement whose program does not
@@ -85,7 +133,7 @@ impl StmtSlot {
         i_db: i32,
         sql: impl FnOnce() -> String,
     ) -> Result<()> {
-        self.use_stmt(ctx, i_db, sql, 0, 0, false)
+        self.use_stmt(ctx, i_db, sql, 0, 0, false).map(|_| ())
     }
 
     fn use_stmt(
@@ -96,7 +144,7 @@ impl StmtSlot {
         tracked: u32,
         small: u32,
         cookie: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<crate::vm::codegen::auth::AuthAnswer>>> {
         let stamp = |ctx: &VtabCtx<'_, '_>| {
             let (e, c) = stamp(ctx, i_db);
             (e, if cookie { c } else { 0 })
@@ -109,19 +157,26 @@ impl StmtSlot {
             None => 1 + usize::from(changed(0)),
             Some(s) => usize::from(s != now || changed(self.small)),
         };
+        let mut last = None;
         if n_prepare > 0 {
             let sql = sql();
             for _ in 0..n_prepare {
-                if let Err(e) = auth_prepare(ctx, i_db, &sql) {
-                    *self = StmtSlot::default();
-                    return Err(e);
+                match auth_prepare_answers(ctx, &sql, true) {
+                    Ok(answers) => {
+                        self.ign = ign_flags(&answers);
+                        last = Some(answers);
+                    }
+                    Err(e) => {
+                        *self = StmtSlot::default();
+                        return Err(e);
+                    }
                 }
             }
         }
         // The statement compiled against the schema as it is now.
         self.stamp = Some(stamp(ctx));
         self.small = small & tracked;
-        Ok(())
+        Ok(last)
     }
 
     /// `sqlite3_finalize`: the next use prepares it again.
@@ -133,6 +188,11 @@ impl StmtSlot {
     /// Whether the statement is prepared (expired or not).
     pub fn is_prepared(&self) -> bool {
         self.stamp.is_some()
+    }
+
+    /// The [`IGN_READ`]… flags of the statement as last prepared.
+    pub fn ignored(&self) -> u8 {
+        self.ign
     }
 }
 
@@ -152,8 +212,10 @@ fn stamp(ctx: &VtabCtx<'_, '_>, i_db: i32) -> (u64, u32) {
 /// with its error (`not authorized`, `access to tbl.col is prohibited`),
 /// which fails the module's operation as in SQLite; any other compile
 /// error is the port's concern, not the authorizer's, and is ignored.
-/// (`SQLITE_IGNORE` prepares a statement that reads NULL or does nothing,
-/// which the ports, running on the b-trees, do not model.)
+/// (`SQLITE_IGNORE` prepares a statement that reads NULL or does nothing:
+/// the ports model it per operation, from the answers kept by the
+/// statement's [`StmtSlot`], see [`StmtSlot::ignored`] and
+/// [`replay_ignores`].)
 pub(crate) fn auth_prepare(ctx: &mut VtabCtx<'_, '_>, i_db: i32, sql: &str) -> Result<()> {
     auth_prepare_opts(ctx, i_db, sql, true)
 }
@@ -175,6 +237,16 @@ fn auth_prepare_opts(
     auth_compile(ctx, |ctx, auth| compile(ctx, sql, auth, from_ddl))
 }
 
+/// [`auth_prepare`] (`from_ddl`) / [`auth_prepare_exec`] returning the
+/// authorizer's answers (none without an authorizer).
+pub(crate) fn auth_prepare_answers(
+    ctx: &mut VtabCtx<'_, '_>,
+    sql: &str,
+    from_ddl: bool,
+) -> Result<Vec<crate::vm::codegen::auth::AuthAnswer>> {
+    auth_compile_answers(ctx, |ctx, auth| compile(ctx, sql, auth, from_ddl))
+}
+
 /// Compile with the connection's authorizer lent to `compile` (when it has
 /// one): `Err` when the authorizer denied a call and the compile failed.
 pub(crate) fn auth_compile(
@@ -184,17 +256,28 @@ pub(crate) fn auth_compile(
         crate::vm::codegen::auth::Authorizer,
     ) -> Result<crate::vm::vdbe::Vdbe>,
 ) -> Result<()> {
+    auth_compile_answers(ctx, compile).map(|_| ())
+}
+
+/// [`auth_compile`] returning the authorizer's answers.
+pub(crate) fn auth_compile_answers(
+    ctx: &mut VtabCtx<'_, '_>,
+    compile: impl FnOnce(
+        &VtabCtx<'_, '_>,
+        crate::vm::codegen::auth::Authorizer,
+    ) -> Result<crate::vm::vdbe::Vdbe>,
+) -> Result<Vec<crate::vm::codegen::auth::AuthAnswer>> {
     use crate::vm::codegen::auth::{SQLITE_IGNORE, SQLITE_OK};
     let Some(host) = ctx.env.func_host else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let Some(cb) = host.vtab_auth_take() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let auth = crate::vm::codegen::auth::Authorizer::new(cb);
     let r = compile(ctx, auth.clone());
-    let denied = auth
-        .answers()
+    let answers = auth.answers();
+    let denied = answers
         .iter()
         .any(|a| a.4 != SQLITE_OK && a.4 != SQLITE_IGNORE);
     if let Some(cb) = auth.into_inner() {
@@ -202,8 +285,45 @@ pub(crate) fn auth_compile(
     }
     match r {
         Err(e) if denied => Err(e),
-        _ => Ok(()),
+        _ => Ok(answers),
     }
+}
+
+/// An authorizer answering `SQLITE_IGNORE` to the calls of `ignores` (by
+/// action and arguments, the database aside) and `SQLITE_OK` to the others:
+/// the compile of a module's internal statement as the authorizer's
+/// answers at its prepare made it (a column read as NULL, a write that
+/// does nothing).
+pub(crate) fn replay_ignores(
+    ignores: &[crate::vm::codegen::auth::AuthAnswer],
+) -> crate::vm::codegen::auth::Authorizer {
+    use crate::vm::codegen::auth::{SQLITE_IGNORE, SQLITE_OK};
+    let ignores = ignores.to_vec();
+    let same = |a: &Option<String>, b: Option<&str>| match (a.as_deref(), b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        _ => false,
+    };
+    crate::vm::codegen::auth::Authorizer::new(alloc::boxed::Box::new(
+        move |code, a1, a2, _db, _ctx| {
+            if ignores
+                .iter()
+                .any(|a| a.0 == code && same(&a.1, a1) && same(&a.2, a2))
+            {
+                SQLITE_IGNORE
+            } else {
+                SQLITE_OK
+            }
+        },
+    ))
+}
+
+/// Whether the authorizer answered `SQLITE_IGNORE` to any of the calls
+/// `answers` of a prepare.
+pub(crate) fn any_ignored(answers: &[crate::vm::codegen::auth::AuthAnswer]) -> bool {
+    answers
+        .iter()
+        .any(|a| a.4 == crate::vm::codegen::auth::SQLITE_IGNORE)
 }
 
 /// Compile `sql` against the schemas of the module call's databases.

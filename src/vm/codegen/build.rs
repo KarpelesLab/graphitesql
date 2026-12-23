@@ -274,6 +274,10 @@ pub fn sqlite3_view_get_column_names(p: &mut Parse, src: &mut SrcList) -> Result
     let Some(stub) = src.a[0].p_tab.clone() else {
         return Ok(());
     };
+    // A virtual table: sqlite3VtabCallConnect.
+    if stub.vtab.is_some() {
+        return super::vtab::sqlite3_vtab_call_connect(p, &stub);
+    }
     if !is_view(&stub) || !stub.a_col.is_empty() {
         return Ok(());
     }

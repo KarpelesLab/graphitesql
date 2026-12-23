@@ -1029,6 +1029,10 @@ fn locate_table_noerr(p: &mut Parse, z: &str, z_db: Option<&str>) -> Result<Opti
 fn pragma_table_info(p: &mut Parse, z_right: &str, z_db: Option<&str>, xinfo: bool) -> Result<()> {
     use crate::vm::schema::{COLFLAG_NOINSERT, COLFLAG_PRIMKEY, COLFLAG_STORED, COLFLAG_VIRTUAL};
     let tab = locate_table_noerr(p, z_right, z_db)?;
+    // sqlite3ViewGetColumnNames (a virtual table connects).
+    if let Some(t) = &tab {
+        super::vtab::sqlite3_vtab_call_connect(p, t)?;
+    }
     super::ddl::sqlite3_code_verify_named_schema(p, z_db);
     let Some(tab) = tab else {
         return Ok(());

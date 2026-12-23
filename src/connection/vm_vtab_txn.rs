@@ -176,4 +176,7 @@ impl crate::vm::vdbe::host::FuncHost for TxnHost<'_> {
     fn vtab_stmt_epoch(&self) -> u64 {
         self.misc.stmt_epoch.get()
     }
+    fn vtab_conn_ext(&self) -> Option<alloc::rc::Rc<crate::vtab::vm_stmt::VmConnExt>> {
+        Some(alloc::rc::Rc::clone(&self.misc.ext))
+    }
 }

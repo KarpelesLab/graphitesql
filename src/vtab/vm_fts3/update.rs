@@ -94,7 +94,8 @@ fn read_all_content(p: &mut Fts3Tab, db: &mut VtabCtx<'_, '_>) -> Result<Vec<Vec
     let sql = format!("SELECT {}", p.z_read_exprlist);
     let c_sql = format!("SELECT {}", p.auth_read_exprlist(db));
     p.auth_once(db, &c_sql)?;
-    Ok(p.sql_raw(db, &sql, &[])?.rows)
+    let ign = core::mem::take(&mut p.auth.once_ign);
+    Ok(p.sql_raw_ignoring(db, &sql, &[], &ign)?.rows)
 }
 
 /// `fts3DoRebuild`.

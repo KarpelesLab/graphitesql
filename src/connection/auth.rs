@@ -76,6 +76,14 @@ impl Connection {
         ))
     }
 
+    /// Whether a compile now connects the virtual tables it resolves
+    /// ([`PrepareCtx::connect_vtabs`](crate::vm::codegen::PrepareCtx)):
+    /// one consulting the live authorizer, or any when the connection has
+    /// none — not one replaying the answers of an earlier compile.
+    pub(super) fn vm_connect_vtabs(&self) -> bool {
+        self.vm_auth_live.borrow().is_some() || self.authorizer.borrow().is_none()
+    }
+
     /// VM-auth: authorize `stmt` (whose text is `sql`) the way SQLite does,
     /// by preparing it: the VM's code generator consults the authorizer at
     /// every point the C code does (auth.c).
@@ -106,6 +114,7 @@ impl Connection {
         let r = compile(self);
         *self.vm_auth_live.borrow_mut() = None;
         let answers = live.answers();
+        let connect_failed = live.connect_failed();
         if let Some(cb) = live.into_inner() {
             let mut slot = self.authorizer.borrow_mut();
             if slot.is_none() {
@@ -131,7 +140,9 @@ impl Connection {
             }
             // A denial (or a malfunctioning authorizer) fails the statement;
             // any other error is the statement's own, reported when it runs.
-            Err(e) if denied => Err(e),
+            // (A virtual table's constructor failing on a denied internal
+            // statement: `SQLITE_AUTH` too.)
+            Err(e) if denied || connect_failed => Err(e),
             Err(_) => Ok(()),
         }
     }

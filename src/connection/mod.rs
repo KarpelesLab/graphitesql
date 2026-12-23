@@ -1897,6 +1897,9 @@ impl Connection {
         if self.auth_prepared.take().is_some_and(|t| t == sql) {
             return Ok(!self.auth_noop.get());
         }
+        if self.preauth_replay(sql) {
+            return Ok(!self.auth_noop.get());
+        }
         self.auth_noop.set(false);
         if !self.has_authorizer() {
             self.auth_ignored.set(false);
@@ -2720,6 +2723,15 @@ impl Connection {
                 Ok(affected)
             }
             Err(e) => {
+                // The catalog as the rollback leaves it: the very same one
+                // (SQLite resets the schema, disconnecting the virtual
+                // tables, only when the transaction had changed it).
+                let reread = |c: &Self| -> Result<Schema> {
+                    Ok(crate::vm::schema::VmSchema::reread(
+                        &c.schema,
+                        Schema::read(c.backend.source())?,
+                    ))
+                };
                 // Without a statement savepoint (`usesStmtJournal` false) the
                 // program can only fail before its first write; should a write
                 // have happened anyway (an I/O-class error inside the b-tree),
@@ -2741,12 +2753,15 @@ impl Connection {
                 }
                 if self.stmt_rollback_tx.get() || torn {
                     // `OR ROLLBACK`: discard the entire (implicit or explicit)
-                    // transaction's staged changes.
+                    // transaction's staged changes (`xRollback` too: the
+                    // virtual tables stay connected).
+                    let tabs = self.vm_vtabs();
+                    let _ = self.vm_vtab_txn_on(tabs, vm_vtab_txn::VtabTxn::Rollback);
                     self.backend.writer()?.rollback();
                     self.rollback_attached()?;
                     self.in_tx = false;
                     self.open_savepoints = 0;
-                    self.schema = Schema::read(self.backend.source())?;
+                    self.schema = reread(self)?;
                 } else if self.stmt_keep_partial.get() {
                     // `OR FAIL`: keep what was changed before the failure.
                     if !skipped {
@@ -2756,7 +2771,7 @@ impl Connection {
                     if self.autocommit_due() {
                         self.backend.writer()?.commit()?;
                         self.commit_other_dirty()?;
-                        self.schema = Schema::read(self.backend.source())?;
+                        self.schema = reread(self)?;
                     }
                 } else {
                     // `OR ABORT` (the default): undo just this statement
@@ -2770,10 +2785,13 @@ impl Connection {
                     let _ = self.release_attached(STMT_SP);
                     if self.autocommit_due() {
                         // Outside a transaction the rolled-back statement leaves
-                        // nothing to commit; drop any other staged state too.
+                        // nothing to commit; drop any other staged state too
+                        // (`xRollback` too: the virtual tables stay connected).
+                        let tabs = self.vm_vtabs();
+                        let _ = self.vm_vtab_txn_on(tabs, vm_vtab_txn::VtabTxn::Rollback);
                         self.backend.writer()?.rollback();
                         self.rollback_attached()?;
-                        self.schema = Schema::read(self.backend.source())?;
+                        self.schema = reread(self)?;
                     }
                 }
                 Err(e)
@@ -4592,6 +4610,9 @@ impl crate::vm::vdbe::host::FuncHost for Connection {
     }
     fn vtab_stmt_epoch(&self) -> u64 {
         self.misc.stmt_epoch.get()
+    }
+    fn vtab_conn_ext(&self) -> Option<Rc<crate::vtab::vm_stmt::VmConnExt>> {
+        Some(Rc::clone(&self.misc.ext))
     }
     fn vtab_pragma_rows(
         &self,

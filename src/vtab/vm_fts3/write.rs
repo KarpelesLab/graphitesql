@@ -40,7 +40,28 @@ impl Fts3Tab {
             &self.z_read_exprlist,
             &self.z_write_exprlist,
         );
-        self.sql_raw(db, &sql, vars)
+        let ign = core::mem::take(&mut self.auth.stmt_ign[e]);
+        let r = self.sql_raw_ignoring(db, &sql, vars, &ign);
+        self.auth.stmt_ign[e] = ign;
+        r
+    }
+
+    /// [`sql_raw`](Self::sql_raw) of a statement prepared with the
+    /// `SQLITE_IGNORE` answers `ign` (an ignored column reads NULL, an
+    /// ignored write does nothing).
+    pub(crate) fn sql_raw_ignoring(
+        &mut self,
+        db: &mut VtabCtx<'_, '_>,
+        sql: &str,
+        vars: &[Value],
+        ign: &[crate::vm::codegen::auth::AuthAnswer],
+    ) -> Result<Ran> {
+        if ign.is_empty() {
+            return self.sql_raw(db, sql, vars);
+        }
+        let r = super::io::run_ignoring(db, self.i_db, sql, vars, None, ign)?;
+        self.n_shadow_changes += r.n_change;
+        Ok(r)
     }
 
     /// Run the statement `sql` (on the table's database).

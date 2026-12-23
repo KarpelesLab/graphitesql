@@ -2138,7 +2138,11 @@ pub fn sqlite3_drop_table(p: &mut Parse, d: &ast::Drop, is_view: bool) -> Result
         .is_some_and(|z| z.len() >= 14 && z[..14].eq_ignore_ascii_case("create virtual"))
     {
         match p.db_schema(i_db).find_vtab(&obj.name) {
-            Some(t) => Some(Rc::clone(t)),
+            Some(t) => {
+                let t = Rc::clone(t);
+                super::vtab::sqlite3_vtab_call_connect(p, &t)?;
+                Some(t)
+            }
             // sqlite3ViewGetColumnNames: the module's constructor fails.
             None => {
                 // Every unconnected virtual table records why.

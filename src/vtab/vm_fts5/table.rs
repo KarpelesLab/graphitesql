@@ -127,6 +127,10 @@ pub(crate) struct TabState {
     pub b_tokenize_error: bool,
     /// Whether `sqlite3Fts5ConfigLoad` has run (the C xConnect does it).
     pub b_loaded: bool,
+    /// The statement xConnect's `sqlite3Fts5ConfigLoad` prepares was
+    /// prepared when a statement being compiled reached the table
+    /// ([`VtabModule::connect_prepare`]).
+    pub b_connect_prepared: bool,
     /// The table is part of the open transaction (`db->aVTrans`).
     pub b_in_txn: bool,
     /// `fts5NewTransaction`'s `sqlite3Fts5StorageReset`, deferred to the
@@ -203,6 +207,7 @@ fn fts5_connect_db(a: &VtabArgs<'_>, z_db: &str) -> Result<VtabConnect> {
         i_savepoint: 0,
         b_tokenize_error: false,
         b_loaded: false,
+        b_connect_prepared: false,
         b_in_txn: false,
         b_reset: false,
     };
@@ -257,8 +262,9 @@ impl TabState {
             return Ok(());
         }
         let cookie = self.cfg.i_cookie - 1;
+        let prepared = created.is_some() || self.b_connect_prepared;
         with_io!(self, ctx, |cfg, idx, storage, io| {
-            if created.is_none() {
+            if !prepared {
                 super::io::Fts5Io::config_load_auth(&mut io)?;
             }
             let rows = super::io::Fts5Io::config_rows(&mut io)?;
@@ -267,6 +273,34 @@ impl TabState {
         self.b_loaded = true;
         Ok(())
     }
+}
+
+/// `sqlite3Fts5ConfigLoad` of a `SELECT k, v FROM %_config` prepared with
+/// `answers` from the authorizer: an `SQLITE_IGNORE` (of the SELECT, or of
+/// the read of `k` or `v`) reads no `version` row, or one whose value is
+/// NULL, and the load fails.
+pub(crate) fn config_load_ignored(
+    answers: &[crate::vm::codegen::auth::AuthAnswer],
+    z_name: &str,
+) -> Result<()> {
+    use crate::vm::codegen::auth::{SQLITE_IGNORE, action};
+    let config = format!("{z_name}_config");
+    let ignored = answers.iter().any(|(code, a1, _, _, rc)| {
+        *rc == SQLITE_IGNORE
+            && (*code == action::SELECT
+                || (*code == action::READ
+                    && a1
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(&config))))
+    });
+    if ignored {
+        return Err(Error::Error(format!(
+            "invalid fts5 file format (found 0, expected {} or {}) - run 'rebuild'",
+            super::config::FTS5_CURRENT_VERSION,
+            super::config::FTS5_CURRENT_VERSION_SECUREDELETE
+        )));
+    }
+    Ok(())
 }
 
 /// What the object `xCreate` made hands to the next one connected (see
@@ -483,6 +517,41 @@ impl VtabModule for Fts5Table {
         }))
     }
 
+    /// xConnect's `sqlite3Fts5ConfigLoad`, prepared when a statement being
+    /// compiled first reaches the table (its rows are read on first use).
+    /// Not for the object `xCreate` made, which stays connected in SQLite.
+    fn connect_prepare(&self, env: &ConnectEnv<'_>) -> Result<()> {
+        let mut st = self.st.borrow_mut();
+        if st.b_connect_prepared || st.b_loaded {
+            return Ok(());
+        }
+        st.b_connect_prepared = true;
+        if env
+            .conn_ext()
+            .is_some_and(|e| e.created_take(st.i_db, &st.cfg.z_name))
+        {
+            return Ok(());
+        }
+        let sql = format!(
+            "SELECT k, v FROM {}.'{}_config'",
+            super::vtabio::qq(&env.db_name()),
+            super::vtabio::q(&st.cfg.z_name)
+        );
+        let name = st.cfg.z_name.clone();
+        drop(st);
+        let r = match env.prepare(&sql, true) {
+            // No message of the module's own: the code is the prepare's.
+            Err(_) => Err(Error::Auth(format!("vtable constructor failed: {name}"))),
+            Ok(answers) => config_load_ignored(&answers, &name),
+        };
+        if r.is_err() {
+            // The constructor failed: the table is not connected, the next
+            // statement tries again.
+            self.st.borrow_mut().b_connect_prepared = false;
+        }
+        r
+    }
+
     /// The `bCreate` half of `fts5InitVtab`: the shadow tables.
     fn create(&self, ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
         let mut st = self.st.borrow_mut();
@@ -498,6 +567,9 @@ impl VtabModule for Fts5Table {
         // In SQLite the object xCreate made stays connected, with the
         // statements it prepared and the configuration it loaded; here the
         // next statement connects a new one, which takes them over.
+        if let Some(ext) = ctx.env.func_host.and_then(|h| h.vtab_conn_ext()) {
+            ext.created_set(st.i_db, &st.cfg.z_name);
+        }
         if let Some(store) = ctx.src(st.i_db).and_then(|s| s.vtab_store()) {
             let hand = CreatedState(*st.cache.stmts.borrow());
             store.borrow_mut().insert(
@@ -514,6 +586,9 @@ impl VtabModule for Fts5Table {
         let cfg = &st.cfg;
         if let Some(store) = ctx.src(st.i_db).and_then(|s| s.vtab_store()) {
             store.borrow_mut().remove(&created_key(&cfg.z_name));
+        }
+        if let Some(ext) = ctx.env.func_host.and_then(|h| h.vtab_conn_ext()) {
+            ext.created_take(st.i_db, &cfg.z_name);
         }
         let mut names = vec!["data", "idx", "config"];
         if cfg.b_columnsize {
@@ -640,18 +715,24 @@ impl VtabModule for Fts5Table {
             tails.push("content");
         }
         for t in tails {
-            // fts5StorageRenameOne's sqlite3_exec.
-            crate::vtab::vm_internal::auth_prepare_exec(
+            // fts5StorageRenameOne's sqlite3_exec (an ignored ALTER TABLE
+            // renames nothing).
+            let answers = crate::vtab::vm_internal::auth_prepare_answers(
                 ctx,
-                st.i_db,
                 &format!(
                     "ALTER TABLE '{}'.'{}_{t}' RENAME TO '{}_{t}';",
                     db_name(ctx, st.i_db).replace('\'', "''"),
                     cfg.z_name.replace('\'', "''"),
                     z_new.replace('\'', "''")
                 ),
+                false,
             )
             .map_err(super::vtabio::prepare_error_code)?;
+            if crate::vtab::vm_internal::ign_flags(&answers) & crate::vtab::vm_internal::IGN_OTHER
+                != 0
+            {
+                continue;
+            }
             let wp = ctx.writer(st.i_db)?;
             crate::vtab::vm_shadow::rename_table(
                 wp,
@@ -1488,9 +1569,16 @@ impl Fts5Table {
         }
         if c.csrflags & FTS5CSR_REQUIRE_CONTENT != 0 {
             let rowid = c.rowid();
+            // A statement prepared with an ignored read finds no row
+            // (its `WHERE id=?` reads NULL).
+            let ign = c.p_stmt.as_ref().map_or(0, |(_, s)| s.ignored());
             let mut st = self.st.borrow_mut();
-            let row = with_io!(&mut *st, ctx, |cfg, idx, storage, io| io
-                .content_lookup(cfg, rowid))?;
+            let row = if super::storage::ign_no_rows(ign) {
+                None
+            } else {
+                with_io!(&mut *st, ctx, |cfg, idx, storage, io| io
+                    .content_lookup(cfg, rowid))?
+            };
             match row {
                 Some(r) => {
                     c.row = Some(r);
@@ -1859,7 +1947,14 @@ impl VtabCursor for Fts5Cursor {
         let rows = with_io!(&mut *st, ctx, |cfg, idx, storage, io| {
             // sqlite3Fts5StorageStmt: the cursor takes the statement.
             c.p_stmt = Some((e_stmt, io.storage_stmt_take(cfg, e_stmt)?));
-            if let Some(eq) = p_rowid_eq {
+            // The scans have a `WHERE` on the rowid: an ignored read finds
+            // no rows.
+            if c.p_stmt
+                .as_ref()
+                .is_some_and(|(_, s)| super::storage::ign_no_rows(s.ignored()))
+            {
+                Ok(Vec::new())
+            } else if let Some(eq) = p_rowid_eq {
                 let mut m = eq.clone();
                 if super::config::numeric_type_is_int(&mut m) {
                     let r = m.int_value();

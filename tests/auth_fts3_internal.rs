@@ -356,3 +356,43 @@ fn denied_internal_statement_fails_the_operation() {
         ["authorization denied"]
     );
 }
+
+/// The shell output of `script`, the same as the `sqlite3` shell's.
+fn check(script: &str) -> String {
+    let got = shell(env!("CARGO_BIN_EXE_graphitesql"), script);
+    if sqlite3_available() {
+        let want = shell("sqlite3", script);
+        for (i, (g, w)) in got.lines().zip(want.lines()).enumerate() {
+            assert_eq!(g, w, "line {}", i + 1);
+        }
+        assert_eq!(got, want);
+    }
+    got
+}
+
+/// The table connects again (after a rename, a failed DDL statement) when
+/// the next statement is prepared: xConnect's `PRAGMA page_size` is
+/// prepared among the outer statement's authorizer calls; a failed
+/// statement of the table leaves it connected.
+#[test]
+fn connect_time_statements() {
+    check(
+        r#"CREATE VIRTUAL TABLE f USING fts4(a, b);
+INSERT INTO f VALUES('x y','z');
+.auth on
+ALTER TABLE f RENAME TO g;
+SELECT '--- after rename';
+SELECT * FROM g WHERE g MATCH 'x';
+SELECT * FROM g WHERE g MATCH 'x';
+INSERT INTO g VALUES('p q','r');
+SELECT '--- failed DDL';
+CREATE VIRTUAL TABLE h USING nosuchmod(a);
+INSERT INTO g VALUES('s t','u');
+SELECT '--- failed statement';
+INSERT INTO g(g) VALUES('nosuchcmd');
+SELECT * FROM g WHERE g MATCH 'x';
+INSERT INTO g(docid, a) VALUES(1, 'dup');
+SELECT count(*) FROM g;
+"#,
+    );
+}

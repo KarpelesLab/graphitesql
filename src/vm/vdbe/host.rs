@@ -146,4 +146,9 @@ pub trait FuncHost {
     fn vtab_stmt_epoch(&self) -> u64 {
         0
     }
+    /// The connection state shared with the code generator (`None`
+    /// without a connection).
+    fn vtab_conn_ext(&self) -> Option<alloc::rc::Rc<crate::vtab::vm_stmt::VmConnExt>> {
+        None
+    }
 }

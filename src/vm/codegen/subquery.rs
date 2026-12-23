@@ -330,7 +330,13 @@ pub fn select_expander_from(p: &mut Parse, sel: &mut Select) -> Result<()> {
     convert_from_subqueries(&mut sel.p_src);
     src_list_assign_cursors(p, &mut sel.p_src);
     for i in 0..sel.p_src.a.len() {
-        if sel.p_src.a[i].p_tab.is_some() {
+        if let Some(tab) = &sel.p_src.a[i].p_tab {
+            // A virtual table (looked up by the parser actions):
+            // sqlite3ViewGetColumnNames connects it.
+            if tab.vtab.is_some() {
+                let tab = Rc::clone(tab);
+                super::vtab::sqlite3_vtab_call_connect(p, &tab)?;
+            }
             continue;
         }
         // (a quoted empty name, `FROM "" AS x`, is a table name: no such

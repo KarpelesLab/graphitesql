@@ -153,28 +153,249 @@ impl Connection {
             self.vm_compile(inner)
         };
         match prog {
-            Ok(prog) => !prog.a_op.iter().any(|op| {
-                use crate::vm::opcodes::{
-                    OP_Checkpoint, OP_JournalMode, OP_Transaction, OP_Vacuum,
-                };
-                (op.opcode == OP_Transaction && op.p2 != 0)
-                    || [OP_Checkpoint, OP_Vacuum, OP_JournalMode].contains(&op.opcode)
-            }),
-            Err(_) => matches!(
-                inner,
-                Ast::Select(_)
-                    | Ast::Commit
-                    | Ast::Rollback
-                    | Ast::RollbackTo(_)
-                    | Ast::Begin(crate::sql::ast::TransactionType::Deferred)
-                    | Ast::Savepoint(_)
-                    | Ast::Release(_)
-                    | Ast::Attach { .. }
-                    | Ast::Detach(_)
-                    | Ast::DetachExpr(_)
-            ),
+            Ok(prog) => prog_readonly(&prog),
+            Err(_) => kind_readonly(inner),
         }
     }
+
+    /// Whether `sql` is the statement [`prepared_enter`](Self::prepared_enter)
+    /// marked: its authorizer answers are made the last run's (replayed by
+    /// the compile that runs it) and the authorizer is not consulted.
+    pub(super) fn preauth_replay(&self, sql: &str) -> bool {
+        let pre = self.misc.preauth.borrow();
+        let Some(p) = pre.as_ref().filter(|p| p.sql == sql) else {
+            return false;
+        };
+        self.auth_noop.set(p.noop);
+        self.auth_ignored.set(
+            p.answers
+                .iter()
+                .any(|a| a.4 == crate::vm::codegen::auth::SQLITE_IGNORE),
+        );
+        self.auth_ignores.borrow_mut().clone_from(&p.answers);
+        true
+    }
+}
+
+#[cfg(feature = "capi")]
+impl Connection {
+    /// `sqlite3_prepare` of the C API: compile `sql` now, as SQLite does,
+    /// so that its compile errors (`no such table`, a denial by the
+    /// authorizer, …) fail the prepare, the authorizer is consulted now
+    /// (and not again when the statement runs, unless it has expired by
+    /// then: see [`prepared_enter`](Self::prepared_enter)), and its result
+    /// columns and `sqlite3_stmt_readonly` are known before it runs.
+    ///
+    /// `Ok(None)`: a statement this does not compile ahead (shared-cache
+    /// mode, a branch the VM does not compile); it is compiled when it runs.
+    pub(crate) fn prepare_compile(&self, sql: &str) -> Result<Option<Prepared>> {
+        crate::util::stack::enter();
+        // Whether a statement has loaded the schema yet (`sqlite3Init`
+        // reads it now otherwise).
+        let loaded = self.schema_read.get();
+        let stmt = self
+            .parse_cached(sql)
+            .map_err(|e| self.locate_error(sql, e))?;
+        if self.shared_cache.is_some() {
+            return Ok(None);
+        }
+        // Compiled against the schema as the connection has it; a failure
+        // when another connection has changed the schema since is
+        // `SQLITE_SCHEMA` (`schemaIsValid`): the schema is reloaded and the
+        // statement compiled again.
+        if !loaded {
+            self.schema_went_stale();
+        }
+        self.misc.prep_no_sync.set(true);
+        let r = self.prepare_attempt(&stmt, sql);
+        self.misc.prep_no_sync.set(false);
+        match r {
+            Err(_) if self.schema_went_stale() => self.prepare_attempt(&stmt, sql),
+            r => r,
+        }
+    }
+
+    /// One compile of [`prepare_compile`](Self::prepare_compile).
+    fn prepare_attempt(&self, stmt: &Ast, sql: &str) -> Result<Option<Prepared>> {
+        let (inner, explain) = match stmt {
+            Ast::Explain { stmt, query_plan } => (&**stmt, Some(*query_plan)),
+            s => (s, None),
+        };
+        self.vm_sync_schema()
+            .map_err(|e| self.locate_error(sql, e))?;
+        let auth = if self.has_authorizer() {
+            self.auth_noop.set(false);
+            self.vm_authorize(stmt, sql)
+                .map_err(|e| self.locate_error(sql, e))?;
+            Some((self.auth_ignores.borrow().clone(), self.auth_noop.get()))
+        } else {
+            self.auth_ignored.set(false);
+            None
+        };
+        let prog = if super::vm_route_ddl::is_ddl_kind(inner) {
+            self.vm_compile_ddl(inner, sql, explain.is_some())
+                .map(alloc::rc::Rc::new)
+        } else if explain.is_some() {
+            self.vm_explain_compile(inner).map(alloc::rc::Rc::new)
+        } else {
+            self.vm_prepare_cached(|s| s == inner, || inner.clone())
+        };
+        let prog = match prog {
+            Ok(prog) => prog,
+            // Not compiled by the VM here: the run reports what it meets.
+            Err(Error::Unsupported(_)) => return Ok(None),
+            Err(e) => return Err(self.locate_error(sql, e)),
+        };
+        let owned = |names: &[&str]| -> (Vec<String>, Vec<Option<String>>) {
+            (
+                names.iter().map(|n| String::from(*n)).collect(),
+                alloc::vec![None; names.len()],
+            )
+        };
+        let (columns, decltypes) = match explain {
+            Some(false) => owned(&["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]),
+            Some(true) => owned(&["id", "parent", "notused", "detail"]),
+            None => (prog.a_col_name.clone(), prog.a_col_decltype.clone()),
+        };
+        Ok(Some(Prepared {
+            columns,
+            decltypes,
+            readonly: prog_readonly(&prog),
+            auth,
+            epoch: self.misc.stmt_epoch.get(),
+            cache: Some(self.vm_stmt_cache()),
+            checks_schema: prog
+                .a_op
+                .iter()
+                .any(|op| op.opcode == crate::vm::opcodes::OP_Transaction),
+            reprepared: false,
+        }))
+    }
+
+    /// `sqlite3_step` is about to run the statement `sql` that
+    /// [`prepare_compile`](Self::prepare_compile) compiled as `p`. Unless
+    /// it has expired since (`sqlite3_set_authorizer`, or a schema change
+    /// its program would meet: SQLite prepares it again then, consulting
+    /// the authorizer again), the paths that run it replay the answers the
+    /// authorizer gave at prepare instead of calling it again, until
+    /// [`prepared_leave`](Self::prepared_leave). Returns whether it had
+    /// expired.
+    pub(crate) fn prepared_enter(&self, p: &mut Prepared, sql: &str) -> bool {
+        if !self.has_authorizer() {
+            // Nothing to replay; the run prepares again what it must.
+            p.reprepared = false;
+            return false;
+        }
+        // The schema as the run will find it.
+        self.schema_went_stale();
+        let epoch = self.misc.stmt_epoch.get();
+        let cache = Some(self.vm_stmt_cache());
+        let same_schema = match (&p.cache, &cache) {
+            (Some(a), Some(b)) => alloc::rc::Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        let current = p.epoch == epoch && (same_schema || !p.checks_schema);
+        p.epoch = epoch;
+        p.cache = cache;
+        p.reprepared = !current;
+        if current
+            && let Some((answers, noop)) = &p.auth
+            && self.has_authorizer()
+        {
+            *self.misc.preauth.borrow_mut() = Some(crate::vtab::vm_stmt::PreAuth {
+                sql: String::from(sql),
+                answers: answers.clone(),
+                noop: *noop,
+            });
+        }
+        !current
+    }
+
+    /// `schemaIsValid`: read the schema cookies of the databases as they
+    /// are in the files now (under a read lock, as a statement starts),
+    /// reloading a schema another connection changed. Returns whether one
+    /// was reloaded.
+    fn schema_went_stale(&self) -> bool {
+        let took = if !self.in_tx
+            && self.open_savepoints == 0
+            && let super::Backend::Write(w) = &*self.backend
+        {
+            w.begin_autocommit_read().unwrap_or(false)
+        } else {
+            false
+        };
+        self.revalidate_read_caches();
+        let before = self.vm_stmt_cache();
+        let reloaded =
+            self.vm_sync_schema().is_ok() && !alloc::rc::Rc::ptr_eq(&before, &self.vm_stmt_cache());
+        if took && let super::Backend::Write(w) = &*self.backend {
+            w.end_autocommit_read();
+        }
+        reloaded
+    }
+
+    /// The end of [`prepared_enter`](Self::prepared_enter): a statement
+    /// prepared again by this run keeps the authorizer's new answers.
+    pub(crate) fn prepared_leave(&self, p: &mut Prepared) {
+        self.misc.preauth.borrow_mut().take();
+        if core::mem::take(&mut p.reprepared) {
+            p.auth = self
+                .has_authorizer()
+                .then(|| (self.auth_ignores.borrow().clone(), self.auth_noop.get()));
+        }
+    }
+}
+
+/// What the C API's `sqlite3_prepare` learns by compiling a statement
+/// ([`Connection::prepare_compile`]).
+#[cfg(feature = "capi")]
+pub(crate) struct Prepared {
+    /// The result column names (`sqlite3_column_name`).
+    pub(crate) columns: Vec<String>,
+    /// Their declared types (`sqlite3_column_decltype`).
+    pub(crate) decltypes: Vec<Option<String>>,
+    /// `sqlite3_stmt_readonly`.
+    pub(crate) readonly: bool,
+    /// The authorizer's answers and whether they made the statement a
+    /// no-op; `None` when no authorizer was set.
+    auth: Option<(Vec<crate::vm::codegen::auth::AuthAnswer>, bool)>,
+    /// The statement-expiry epoch it was prepared at.
+    epoch: u64,
+    /// The program cache of the schema it was prepared against.
+    cache: Option<alloc::rc::Rc<super::vm_route::VmStmtCache>>,
+    /// Its program checks the schema cookie (`OP_Transaction`): a schema
+    /// change expires it.
+    checks_schema: bool,
+    /// Expired when the current run started.
+    reprepared: bool,
+}
+
+/// `sqlite3_stmt_readonly` of a compiled program: it makes no direct change
+/// to a database file — no write transaction (`OP_Transaction` with P2 !=
+/// 0), checkpoint, `VACUUM` or journal-mode change (`resolveP2Values`).
+fn prog_readonly(prog: &crate::vm::vdbe::Vdbe) -> bool {
+    use crate::vm::opcodes::{OP_Checkpoint, OP_JournalMode, OP_Transaction, OP_Vacuum};
+    !prog.a_op.iter().any(|op| {
+        (op.opcode == OP_Transaction && op.p2 != 0)
+            || [OP_Checkpoint, OP_JournalMode, OP_Vacuum].contains(&op.opcode)
+    })
+}
+
+/// `sqlite3_stmt_readonly` of a statement that does not compile, by kind.
+fn kind_readonly(inner: &Ast) -> bool {
+    matches!(
+        inner,
+        Ast::Select(_)
+            | Ast::Commit
+            | Ast::Rollback
+            | Ast::RollbackTo(_)
+            | Ast::Begin(crate::sql::ast::TransactionType::Deferred)
+            | Ast::Savepoint(_)
+            | Ast::Release(_)
+            | Ast::Attach { .. }
+            | Ast::Detach(_)
+            | Ast::DetachExpr(_)
+    )
 }
 
 /// The result columns of a [`Statement`]: those of its compiled program,

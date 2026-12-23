@@ -9,8 +9,18 @@
 **     (SQLITE_BUSY), an index deactivated for a missing sequence staying so
 **     until the schema reloads, the collation-needed callback at prepare;
 **   - the authorizer calls of the FTS3 / FTS5 modules' internal statements,
-**     and a denied internal statement failing the module's operation;
-**   - PRAGMA journal_mode=OFF on an in-memory database.
+**     a denied internal statement failing the module's operation, and an
+**     ignored one reading NULL / writing nothing (and what follows);
+**   - PRAGMA journal_mode=OFF on an in-memory database;
+**   - what sqlite3_prepare does (it compiles the statement): its errors,
+**     the authorizer calls it makes (and a re-prepare at step after the
+**     statement expired), the column names and declared types, parameter
+**     count and stmt_readonly known before the first step;
+**   - the internal statements a virtual table's constructor prepares when
+**     a statement being prepared first reaches it (after a rename, a
+**     reopen, a failed statement, another connection's schema change),
+**     their authorizer calls among the outer statement's, and a denied or
+**     ignored one failing the constructor.
 **
 ** Usage: api_diff DIR (a scratch directory for database files).
 */
@@ -226,16 +236,19 @@ static void readonly(void) {
 ** (its first or second argument). */
 static int deny_code;
 static const char *deny_name;
+static int deny_answer = SQLITE_DENY;
 static int deny_auth(void *p, int code, const char *a1, const char *a2,
                      const char *db, const char *ctx) {
   (void)p; (void)db; (void)ctx;
   if (deny_name && code == deny_code &&
       ((a1 && !strcmp(a1, deny_name)) || (a2 && !strcmp(a2, deny_name))))
-    return SQLITE_DENY;
+    return deny_answer;
   return SQLITE_OK;
 }
 
-static void fts_denied(void) {
+/* Each case denies (`answer` SQLITE_DENY) or ignores (SQLITE_IGNORE) one
+** action of the modules' internal statements. */
+static void fts_denied(int answer) {
   static const struct { const char *mod; int code; const char *name; } cases[] = {
     {"fts5", SQLITE_READ, "f_content"}, {"fts5", SQLITE_INSERT, "f_content"},
     {"fts5", SQLITE_DELETE, "f_content"}, {"fts5", SQLITE_READ, "f_docsize"},
@@ -261,7 +274,9 @@ static void fts_denied(void) {
     "DELETE FROM f WHERE rowid=1", "SELECT optimize(f) FROM f LIMIT 1",
     "INSERT INTO f(f) VALUES('rebuild')", "ALTER TABLE f RENAME TO g", 0};
   int i, j;
-  printf("fts: denied internal statements\n");
+  printf("fts: %s internal statements\n",
+         answer == SQLITE_DENY ? "denied" : "ignored");
+  deny_answer = answer;
   for (i = 0; cases[i].mod; i++) {
     sqlite3 *db;
     char sql[200];
@@ -283,11 +298,320 @@ static void fts_denied(void) {
   }
 }
 
+/* An authorizer printing its calls (and denying `log_deny_code` on
+** `log_deny_name`, answering `log_deny_rc`). */
+static int log_deny_code = -1, log_deny_rc = SQLITE_DENY;
+static const char *log_deny_name;
+static int log_auth(void *p, int code, const char *a1, const char *a2,
+                    const char *db, const char *ctx) {
+  int r = SQLITE_OK;
+  (void)p;
+  if (code == log_deny_code &&
+      (!log_deny_name || (a1 && !strcmp(a1, log_deny_name)) ||
+       (a2 && !strcmp(a2, log_deny_name))))
+    r = log_deny_rc;
+  printf("      auth %d %s %s %s %s -> %d\n", code, a1 ? a1 : "NULL",
+         a2 ? a2 : "NULL", db ? db : "NULL", ctx ? ctx : "NULL", r);
+  return r;
+}
+
+/* The statement's metadata, known from its prepare. */
+static void stmt_meta(sqlite3_stmt *s) {
+  int i, n = sqlite3_column_count(s);
+  printf("    cols=%d params=%d ro=%d:", n, sqlite3_bind_parameter_count(s),
+         sqlite3_stmt_readonly(s));
+  for (i = 0; i < n; i++) {
+    const char *d = sqlite3_column_decltype(s, i);
+    printf(" %s/%s", sqlite3_column_name(s, i), d ? d : "NULL");
+  }
+  printf("\n");
+}
+
+/* Prepare `sql` (printing its authorizer calls), print its metadata, then
+** step it to the end. */
+static void prep_step(sqlite3 *db, const char *sql) {
+  sqlite3_stmt *s = 0;
+  int rc;
+  printf("  [%s]\n    prepare\n", sql);
+  rc = sqlite3_prepare_v2(db, sql, -1, &s, 0);
+  if (rc) {
+    printf("    prepare rc=%d %s\n", rc, sqlite3_errmsg(db));
+    return;
+  }
+  stmt_meta(s);
+  printf("    step\n");
+  while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+    int i;
+    printf("     ");
+    for (i = 0; i < sqlite3_column_count(s); i++) {
+      const unsigned char *t = sqlite3_column_text(s, i);
+      printf(" %s", t ? (const char *)t : "NULL");
+    }
+    printf("\n");
+  }
+  if (rc != SQLITE_DONE) printf("    step rc=%d %s\n", rc, sqlite3_errmsg(db));
+  stmt_meta(s);
+  sqlite3_finalize(s);
+}
+
+static void prepare_time(void) {
+  static const char *sqls[] = {
+    "SELECT * FROM nosuch", "SELECT nocol FROM t", "SELECT nofunc(a) FROM t",
+    "SELECT a, b AS bb, a+1, ?3, :x FROM t", "SELECT 1 +", "SELEC 1",
+    "SELECT * FROM t, t", "SELECT a FROM t UNION SELECT a, b FROM t",
+    "SELECT count(*) FROM t", "WITH c AS (SELECT 1 AS z) SELECT * FROM c",
+    "VALUES(1,2)", "INSERT INTO nosuch VALUES(1)", "INSERT INTO t(zz) VALUES(1)",
+    "INSERT INTO t VALUES(?, ?)", "INSERT INTO t VALUES(1,2) RETURNING a, b*2 AS q",
+    "UPDATE nosuch SET a=1", "UPDATE t SET zz=1", "UPDATE t SET a=a+1 RETURNING *",
+    "DELETE FROM nosuch", "DELETE FROM t WHERE zz", "DELETE FROM t WHERE a=5 RETURNING b",
+    "CREATE TABLE t(x)", "CREATE TABLE IF NOT EXISTS t(x)",
+    "CREATE TABLE u(x INTEGER, y TEXT)", "CREATE INDEX i1 ON nosuch(a)",
+    "CREATE INDEX i1 ON t(zz)", "CREATE INDEX i2 ON t(a)", "DROP TABLE nosuch",
+    "DROP TABLE IF EXISTS nosuch", "DROP INDEX nosuch", "DROP VIEW nosuch",
+    "DROP TRIGGER nosuch", "CREATE VIEW v AS SELECT * FROM nosuch",
+    "CREATE VIEW v1 AS SELECT a, b FROM t", "SELECT * FROM v1",
+    "CREATE TRIGGER tr AFTER INSERT ON nosuch BEGIN SELECT 1; END",
+    "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END",
+    "ALTER TABLE nosuch ADD COLUMN c", "ALTER TABLE t ADD COLUMN c",
+    "ALTER TABLE u RENAME TO u2", "ALTER TABLE u2 RENAME TO u",
+    "ALTER TABLE t RENAME COLUMN zz TO y", "ALTER TABLE t DROP COLUMN c",
+    "DROP VIEW v", "PRAGMA table_info(t)", "PRAGMA table_info(nosuch)",
+    "PRAGMA user_version", "PRAGMA user_version=3", "PRAGMA nosuchpragma",
+    "PRAGMA foreign_keys", "PRAGMA integrity_check", "PRAGMA journal_mode",
+    "ANALYZE", "ANALYZE nosuch", "REINDEX", "REINDEX nosuch", "VACUUM nosuch",
+    "ATTACH ':memory:' AS aux", "DETACH aux", "DETACH nosuch", "BEGIN", "COMMIT",
+    "COMMIT", "SAVEPOINT sp", "RELEASE sp", "RELEASE nosuch", "ROLLBACK",
+    "EXPLAIN QUERY PLAN SELECT a FROM t", "EXPLAIN SELECT * FROM nosuch",
+    "CREATE VIRTUAL TABLE f USING fts5(a)", "CREATE VIRTUAL TABLE g USING nosuchmod(a)",
+    0};
+  sqlite3 *db, *db2;
+  sqlite3_stmt *s1, *s2;
+  char file[600];
+  int i, rc;
+  printf("prepare: compile\n");
+  sqlite3_open(":memory:", &db);
+  exec(db, "CREATE TABLE t(a INTEGER, b TEXT, zz); INSERT INTO t VALUES(1,'x',0);");
+  sqlite3_set_authorizer(db, log_auth, 0);
+  for (i = 0; sqls[i]; i++) prep_step(db, sqls[i]);
+  sqlite3_close(db);
+
+  printf("prepare: denied\n");
+  sqlite3_open(":memory:", &db);
+  exec(db, "CREATE TABLE t(a INTEGER, b TEXT, zz); INSERT INTO t VALUES(1,'x',0);");
+  sqlite3_set_authorizer(db, log_auth, 0);
+  log_deny_code = SQLITE_READ;
+  log_deny_name = "b";
+  prep_step(db, "SELECT * FROM t");
+  log_deny_rc = SQLITE_IGNORE;
+  prep_step(db, "SELECT * FROM t");
+  log_deny_rc = SQLITE_DENY;
+  log_deny_code = SQLITE_INSERT;
+  log_deny_name = "t";
+  prep_step(db, "INSERT INTO t VALUES(1,2,3)");
+  log_deny_code = SQLITE_CREATE_TABLE;
+  log_deny_name = 0;
+  prep_step(db, "CREATE TABLE q(a)");
+  log_deny_code = SQLITE_PRAGMA;
+  prep_step(db, "PRAGMA user_version");
+  log_deny_code = SQLITE_TRANSACTION;
+  prep_step(db, "BEGIN");
+  log_deny_code = -1;
+  sqlite3_close(db);
+
+  printf("prepare: before the previous statement ran\n");
+  sqlite3_open(":memory:", &db);
+  sqlite3_set_authorizer(db, log_auth, 0);
+  rc = sqlite3_prepare_v2(db, "CREATE TABLE x(a)", -1, &s1, 0);
+  printf("  p1 rc=%d\n", rc);
+  rc = sqlite3_prepare_v2(db, "INSERT INTO x VALUES(1)", -1, &s2, 0);
+  printf("  p2 rc=%d %s\n", rc, rc ? sqlite3_errmsg(db) : "");
+  printf("  step1 %d\n", sqlite3_step(s1));
+  if (s2) {
+    printf("  step2 %d %s\n", sqlite3_step(s2), sqlite3_errmsg(db));
+    sqlite3_finalize(s2);
+  }
+  sqlite3_finalize(s1);
+  printf(" expired by DDL\n");
+  rc = sqlite3_prepare_v2(db, "SELECT a FROM x", -1, &s1, 0);
+  printf("  p rc=%d\n", rc);
+  exec(db, "CREATE TABLE y(b)");
+  printf("  step %d\n", sqlite3_step(s1));
+  sqlite3_reset(s1);
+  printf("  step after reset %d\n", sqlite3_step(s1));
+  sqlite3_finalize(s1);
+  printf(" not expired by DDL (no schema read)\n");
+  rc = sqlite3_prepare_v2(db, "SELECT 1", -1, &s1, 0);
+  printf("  p rc=%d\n", rc);
+  exec(db, "CREATE TABLE y2(b)");
+  printf("  step %d\n", sqlite3_step(s1));
+  sqlite3_finalize(s1);
+  printf(" expired by set_authorizer\n");
+  rc = sqlite3_prepare_v2(db, "INSERT INTO x VALUES(2)", -1, &s1, 0);
+  printf("  p rc=%d\n", rc);
+  sqlite3_set_authorizer(db, log_auth, 0);
+  printf("  step %d\n", sqlite3_step(s1));
+  sqlite3_reset(s1);
+  printf("  step %d\n", sqlite3_step(s1));
+  sqlite3_finalize(s1);
+  printf(" table dropped before step\n");
+  rc = sqlite3_prepare_v2(db, "SELECT a FROM x", -1, &s1, 0);
+  printf("  p rc=%d\n", rc);
+  exec(db, "DROP TABLE x");
+  rc = sqlite3_step(s1);
+  printf("  step %d %s\n", rc, sqlite3_errmsg(db));
+  sqlite3_finalize(s1);
+  sqlite3_close(db);
+
+  printf("prepare: another connection's schema change\n");
+  path(file, sizeof file, "prep.db");
+  sqlite3_open(file, &db);
+  sqlite3_open(file, &db2);
+  exec(db, "CREATE TABLE t(a)");
+  sqlite3_set_authorizer(db2, log_auth, 0);
+  rc = sqlite3_prepare_v2(db2, "SELECT * FROM t", -1, &s1, 0);
+  printf("  p rc=%d\n", rc);
+  exec(db, "CREATE TABLE u(b)");
+  rc = sqlite3_prepare_v2(db2, "SELECT * FROM u", -1, &s2, 0);
+  printf("  p2 rc=%d %s\n", rc, rc ? sqlite3_errmsg(db2) : "");
+  printf("  step %d\n", sqlite3_step(s1));
+  sqlite3_finalize(s1);
+  sqlite3_finalize(s2);
+  exec(db, "CREATE TABLE w(c)");
+  rc = sqlite3_prepare_v2(db2, "SELECT * FROM t", -1, &s1, 0);
+  printf("  p3 rc=%d\n", rc);
+  printf("  step %d\n", sqlite3_step(s1));
+  sqlite3_finalize(s1);
+  sqlite3_close(db2);
+  sqlite3_close(db);
+}
+
+/* Prepare and step `sql`, the authorizer calls printed in between. */
+static void vt_run(sqlite3 *db, const char *sql) {
+  sqlite3_stmt *s = 0;
+  int rc;
+  printf("  [%s]\n    prepare\n", sql);
+  rc = sqlite3_prepare_v2(db, sql, -1, &s, 0);
+  if (rc) {
+    printf("    prepare rc=%d %s\n", rc, sqlite3_errmsg(db));
+    return;
+  }
+  printf("    step\n");
+  while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+    int i;
+    printf("     ");
+    for (i = 0; i < sqlite3_column_count(s); i++) {
+      const unsigned char *t = sqlite3_column_text(s, i);
+      printf(" %s", t ? (const char *)t : "NULL");
+    }
+    printf("\n");
+  }
+  if (rc != SQLITE_DONE) printf("    step rc=%d %s\n", rc, sqlite3_errmsg(db));
+  sqlite3_finalize(s);
+}
+
+static void vtab_connect_scenario(const char *mod) {
+  static const char *firsts[] = {
+    "PRAGMA table_info(f)", "DELETE FROM f WHERE rowid=99",
+    "UPDATE f SET a='k' WHERE rowid=99", "CREATE VIEW vf AS SELECT * FROM f",
+    "SELECT * FROM vf", "SELECT * FROM (SELECT a FROM f) WHERE a='q'",
+    "SELECT (SELECT count(*) FROM f)", "SELECT f.a FROM zz, f",
+    "EXPLAIN QUERY PLAN SELECT * FROM f", "ALTER TABLE f RENAME TO f2",
+    "DROP TABLE f2", 0};
+  sqlite3 *db, *db2;
+  char file[600], sql[300];
+  int i;
+  snprintf(sql, sizeof sql, "vt_%s.db", mod);
+  path(file, sizeof file, sql);
+  printf("vtab connect: %s\n", mod);
+  sqlite3_open(file, &db);
+  snprintf(sql, sizeof sql,
+           "CREATE VIRTUAL TABLE f USING %s(a, b); INSERT INTO f VALUES('x y','z');",
+           mod);
+  exec(db, sql);
+  sqlite3_set_authorizer(db, log_auth, 0);
+  printf(" created in this connection\n");
+  vt_run(db, "SELECT * FROM f WHERE f MATCH 'x'");
+  printf(" rename\n");
+  vt_run(db, "ALTER TABLE f RENAME TO g");
+  vt_run(db, "SELECT * FROM g WHERE g MATCH 'x'");
+  vt_run(db, "INSERT INTO g VALUES('p q','r')");
+  vt_run(db, "ALTER TABLE g RENAME TO f");
+  vt_run(db, "INSERT INTO f VALUES('p q','r')");
+  printf(" failed DDL\n");
+  vt_run(db, "CREATE VIRTUAL TABLE h USING nosuchmod(a)");
+  vt_run(db, "SELECT * FROM f WHERE f MATCH 'x'");
+  printf(" failed statement of the table\n");
+  vt_run(db, "INSERT INTO f(f) VALUES('nosuchcmd')");
+  vt_run(db, "SELECT * FROM f WHERE f MATCH 'x'");
+  vt_run(db, "INSERT INTO f(rowid, a) VALUES(1, 'dup')");
+  vt_run(db, "SELECT * FROM f WHERE f MATCH 'x'");
+  printf(" another connection's schema change\n");
+  sqlite3_open(file, &db2);
+  exec(db2, "CREATE TABLE other(x)");
+  sqlite3_close(db2);
+  vt_run(db, "SELECT * FROM f WHERE f MATCH 'x'");
+  printf(" own DDL\n");
+  vt_run(db, "CREATE TABLE zz(a)");
+  vt_run(db, "SELECT count(*) FROM f");
+  sqlite3_close(db);
+  for (i = 0; firsts[i]; i++) {
+    sqlite3_open(file, &db);
+    sqlite3_set_authorizer(db, log_auth, 0);
+    printf(" first statement after open\n");
+    vt_run(db, firsts[i]);
+    vt_run(db, "SELECT count(*) FROM f");
+    sqlite3_close(db);
+  }
+}
+
+static void vtab_connect_denied(const char *decl, int code, const char *name,
+                                int rc) {
+  sqlite3 *db;
+  char file[600], sql[300];
+  path(file, sizeof file, "vt_denied.db");
+  printf("vtab connect: %s, %d %s answered %d\n", decl, code, name ? name : "*", rc);
+  sqlite3_open(file, &db);
+  snprintf(sql, sizeof sql,
+           "CREATE TABLE src(a, y); INSERT INTO src VALUES('x y','c');"
+           "CREATE VIRTUAL TABLE f USING %s; INSERT INTO f(rowid, a) VALUES(1, 'x y');",
+           decl);
+  exec(db, sql);
+  sqlite3_close(db);
+  sqlite3_open(file, &db);
+  sqlite3_set_authorizer(db, log_auth, 0);
+  log_deny_code = code;
+  log_deny_name = name;
+  log_deny_rc = rc;
+  vt_run(db, "SELECT * FROM f WHERE f MATCH 'x'");
+  vt_run(db, "SELECT * FROM f WHERE f MATCH 'x'");
+  vt_run(db, "INSERT INTO f(rowid, a) VALUES(2, 'p q')");
+  log_deny_code = -1;
+  log_deny_rc = SQLITE_DENY;
+  vt_run(db, "SELECT rowid FROM f WHERE f MATCH 'x'");
+  sqlite3_close(db);
+}
+
+static void vtab_connect(void) {
+  vtab_connect_scenario("fts5");
+  vtab_connect_scenario("fts4");
+  vtab_connect_scenario("fts3");
+  vtab_connect_denied("fts5(a)", SQLITE_READ, "f_config", SQLITE_DENY);
+  vtab_connect_denied("fts5(a)", SQLITE_READ, "f_config", SQLITE_IGNORE);
+  vtab_connect_denied("fts4(a)", SQLITE_PRAGMA, "page_size", SQLITE_DENY);
+  vtab_connect_denied("fts4(a)", SQLITE_PRAGMA, "page_size", SQLITE_IGNORE);
+  vtab_connect_denied("fts4(a, content='src')", SQLITE_READ, "src", SQLITE_DENY);
+  vtab_connect_denied("fts4(a, content='src')", SQLITE_READ, "src", SQLITE_IGNORE);
+  vtab_connect_denied("fts5(a)", SQLITE_SELECT, 0, SQLITE_IGNORE);
+}
+
 int main(int argc, char **argv) {
   snprintf(dir, sizeof dir, "%s", argc > 1 ? argv[1] : ".");
   collations();
   journal_mode();
   readonly();
-  fts_denied();
+  fts_denied(SQLITE_DENY);
+  fts_denied(SQLITE_IGNORE);
+  prepare_time();
+  vtab_connect();
   return 0;
 }

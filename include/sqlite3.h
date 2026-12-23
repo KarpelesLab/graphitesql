@@ -222,6 +222,7 @@ int sqlite3_bind_parameter_index(sqlite3_stmt *stmt, const char *name);
 int sqlite3_column_count(sqlite3_stmt *stmt);
 int sqlite3_data_count(sqlite3_stmt *stmt);
 const char *sqlite3_column_name(sqlite3_stmt *stmt, int col);
+const char *sqlite3_column_decltype(sqlite3_stmt *stmt, int col);
 int sqlite3_column_type(sqlite3_stmt *stmt, int col);
 int sqlite3_column_int(sqlite3_stmt *stmt, int col);
 sqlite3_int64 sqlite3_column_int64(sqlite3_stmt *stmt, int col);

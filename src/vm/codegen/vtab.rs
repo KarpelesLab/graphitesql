@@ -447,6 +447,15 @@ pub trait VtabModule: core::fmt::Debug {
     fn constraint_support(&self) -> Option<bool> {
         None
     }
+    /// The part of the module's constructor (`xConnect`) that runs when a
+    /// statement being prepared first reaches the connected table
+    /// (`sqlite3VtabCallConnect`, from `sqlite3ViewGetColumnNames`): the
+    /// internal statements the C module prepares there, each consulting
+    /// the authorizer among the outer statement's calls. Called on every
+    /// compile that resolves the table; the instance does its part once.
+    fn connect_prepare(&self, _env: &ConnectEnv<'_>) -> Result<()> {
+        Ok(())
+    }
     /// The instance as `Any` (for modules that find each other's tables,
     /// like fts5vocab).
     fn as_any(&self) -> Option<&dyn core::any::Any> {
@@ -494,6 +503,120 @@ pub struct VTable {
     pub i_db: i32,
     /// `pTab->zName`.
     pub z_tab_name: String,
+}
+
+/// What a statement being compiled offers a virtual table's constructor
+/// ([`VtabModule::connect_prepare`]): the database of the table, the
+/// connection's shared state, and `sqlite3_prepare` of internal
+/// statements with the connection's authorizer.
+pub struct ConnectEnv<'a> {
+    p: &'a Parse,
+    /// The database of the table.
+    pub i_db: i32,
+}
+
+impl ConnectEnv<'_> {
+    /// `db->aDb[i_db].zDbSName` of the table.
+    pub fn db_name(&self) -> String {
+        String::from(self.p.db_name(self.i_db))
+    }
+
+    /// The connection state shared with the code generator.
+    pub fn conn_ext(&self) -> Option<&crate::vtab::vm_stmt::VmConnExt> {
+        self.p.vars.conn_ext.as_deref()
+    }
+
+    /// Whether the connection has an authorizer (nothing to prepare
+    /// otherwise: an internal statement's prepare is only seen by it).
+    pub fn has_authorizer(&self) -> bool {
+        self.p.auth.x_auth.is_some()
+    }
+
+    /// `sqlite3_prepare_v3` of the internal statement `sql` (`from_ddl`:
+    /// with `SQLITE_PREPARE_FROM_DDL`) against the connection's schemas,
+    /// for its authorizer calls; the program is dropped. An authorizer
+    /// denial fails with the prepare's error; any other compile error is
+    /// the module's concern, not the authorizer's, and is ignored. Returns
+    /// the authorizer's answers (an `SQLITE_IGNORE` changes what the
+    /// statement would do).
+    pub fn prepare(&self, sql: &str, from_ddl: bool) -> Result<Vec<super::auth::AuthAnswer>> {
+        use super::auth::{SQLITE_IGNORE, SQLITE_OK};
+        let Some(auth) = &self.p.auth.x_auth else {
+            return Ok(Vec::new());
+        };
+        let auth = auth.sibling();
+        let stmt = crate::sql::parse_one(sql)?;
+        let ddl = !matches!(
+            stmt,
+            ast::Statement::Select(_)
+                | ast::Statement::Insert(_)
+                | ast::Statement::Update(_)
+                | ast::Statement::Delete(_)
+        );
+        let ctx = super::PrepareCtx {
+            db_flags: super::resolve::SQLITE_DqsDML
+                | super::resolve::SQLITE_DqsDDL
+                | (self.p.trig.db_flags & SQLITE_TRUSTED_SCHEMA),
+            from_ddl,
+            auth: Some(auth.clone()),
+            ddl: if ddl {
+                super::ddl::DdlParse {
+                    z_sql: Some(String::from(sql)),
+                    objects: self.p.ddl.objects.clone(),
+                    temp_open: self.p.ddl.temp_open,
+                    aux_objects: self.p.ddl.aux_objects.clone(),
+                    ..super::ddl::DdlParse::default()
+                }
+            } else {
+                super::ddl::DdlParse::default()
+            },
+            a_db: self.p.a_db().to_vec(),
+            conn_ext: self.p.vars.conn_ext.clone(),
+            colls: self.p.vars.colls.clone(),
+            ..super::PrepareCtx::default()
+        };
+        let r = super::sqlite3_prepare_ctx(&stmt, Rc::clone(&self.p.schema), ctx);
+        let answers = auth.answers();
+        let denied = answers
+            .iter()
+            .any(|a| a.4 != SQLITE_OK && a.4 != SQLITE_IGNORE);
+        match r {
+            Err(e) if denied => Err(e),
+            _ => Ok(answers),
+        }
+    }
+}
+
+/// `sqlite3VtabCallConnect` of the virtual table `tab` a statement being
+/// compiled has reached: its constructor's prepare-time part
+/// ([`VtabModule::connect_prepare`]). The error is the constructor's
+/// (`vtable constructor failed: %s` when the module gives none).
+pub fn sqlite3_vtab_call_connect(p: &mut Parse, tab: &Table) -> Result<()> {
+    let Some(vt) = &tab.vtab else {
+        return Ok(());
+    };
+    if !p.auth.connect_hook || tab.tab_flags & TF_EPONYMOUS != 0 {
+        return Ok(());
+    }
+    let env = ConnectEnv { p, i_db: vt.i_db };
+    let r = vt.module.connect_prepare(&env);
+    if r.is_err()
+        && let Some(a) = &p.auth.x_auth
+    {
+        a.set_connect_failed();
+    }
+    match r {
+        Ok(()) => Ok(()),
+        Err(Error::Auth(m)) => {
+            p.error_msg(m.clone());
+            Err(Error::Auth(m))
+        }
+        Err(e) => {
+            let msg = constructor_error(&vt.z_tab_name, e);
+            p.error_msg(msg.clone());
+            Err(Error::Error(msg))
+        }
+    }
 }
 
 /// What a module's `xConnect` produces: the declared schema
@@ -1459,6 +1582,18 @@ pub fn sqlite3_vtab_nested_prepare_from_ddl(
     sql: &str,
     db_flags: u32,
 ) -> Result<crate::vm::vdbe::Vdbe> {
+    sqlite3_vtab_nested_prepare_auth(src, sql, db_flags, None)
+}
+
+/// [`sqlite3_vtab_nested_prepare_from_ddl`] compiled with the authorizer
+/// `auth` (the answers the module's statement got at its prepare, see
+/// `crate::vtab::vm_internal::replay_ignores`).
+pub fn sqlite3_vtab_nested_prepare_auth(
+    src: &dyn crate::pager::PageSource,
+    sql: &str,
+    db_flags: u32,
+    auth: Option<super::auth::Authorizer>,
+) -> Result<crate::vm::vdbe::Vdbe> {
     let schema = crate::schema::Schema::read(src)?;
     let cookie = src.header().schema_cookie;
     let vs = crate::vm::schema::VmSchema::of(&schema, cookie)?;
@@ -1468,6 +1603,7 @@ pub fn sqlite3_vtab_nested_prepare_from_ddl(
             | super::resolve::SQLITE_DqsDDL
             | (db_flags & SQLITE_TRUSTED_SCHEMA),
         from_ddl: true,
+        auth,
         ..super::PrepareCtx::default()
     };
     super::sqlite3_prepare_ctx(&stmt, vs, ctx)

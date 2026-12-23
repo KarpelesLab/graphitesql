@@ -301,3 +301,30 @@ fn denied_internal_statement_fails_the_operation() {
         ]
     );
 }
+
+/// The table connects again (after a rename, a failed DDL statement) when
+/// the next statement is prepared: xConnect's `sqlite3Fts5ConfigLoad`
+/// prepares its statement among the outer statement's authorizer calls;
+/// a failed statement of the table leaves it connected.
+#[test]
+fn connect_time_statements() {
+    check(
+        r#"CREATE VIRTUAL TABLE f USING fts5(a, b);
+INSERT INTO f VALUES('x y','z');
+.auth on
+ALTER TABLE f RENAME TO g;
+SELECT '--- after rename';
+SELECT * FROM g WHERE g MATCH 'x';
+SELECT * FROM g WHERE g MATCH 'x';
+INSERT INTO g VALUES('p q','r');
+SELECT '--- failed DDL';
+CREATE VIRTUAL TABLE h USING nosuchmod(a);
+INSERT INTO g VALUES('s t','u');
+SELECT '--- failed statement';
+INSERT INTO g(g) VALUES('nosuchcmd');
+SELECT * FROM g WHERE g MATCH 'x';
+INSERT INTO g(rowid, a) VALUES(1, 'dup');
+SELECT count(*) FROM g;
+"#,
+    );
+}
