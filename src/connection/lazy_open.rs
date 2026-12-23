@@ -89,6 +89,11 @@ pub(super) enum PendingOpen {
     Done,
     /// Not opened yet: the next [`Connection::ensure_open`] tries.
     Waiting(Box<PendingFiles>),
+    /// Opened, but reading the schema was refused with
+    /// [`Busy`](Error::Busy) (the pager's lock was given up in between, and
+    /// another process got in): the next [`Connection::ensure_open`] reads
+    /// it again, as SQLite's next statement does.
+    Reading(Box<WritePager>),
     /// The open failed after the files were handed to the pager: every
     /// statement reports this.
     Failed(Error),
@@ -111,7 +116,15 @@ fn lock_and_check(
     timeout_ms: i64,
 ) -> Result<()> {
     crate::util::busy::retry(timeout_ms, || {
-        main.lock(LockLevel::Shared)?;
+        // With a busy handler, SHARED is queued for in the OS (see
+        // `File::lock_wait`), as the pager's read and write paths do: polled
+        // for, it is only had in an instant between two other processes'
+        // commits, which writers taking turns back to back may never leave.
+        if timeout_ms > 0 {
+            main.lock_wait(LockLevel::Shared)?;
+        } else {
+            main.lock(LockLevel::Shared)?;
+        }
         let r = (|| {
             if let Some(j) = journal.as_deref_mut() {
                 j.refresh_path()?;
@@ -191,6 +204,10 @@ impl Connection {
                 *st = PendingOpen::Failed(e.clone());
                 return Err(e);
             }
+            PendingOpen::Reading(db) => {
+                drop(st);
+                return self.read_opened(*db);
+            }
             PendingOpen::Waiting(f) => f,
         };
         let mut files = files;
@@ -220,24 +237,41 @@ impl Connection {
         let PendingFiles {
             main, journal, wal, ..
         } = *files;
-        let opened = Self::open_write_pager(main, journal, wal).and_then(|db| {
-            db.set_busy_timeout(self.busy_timeout.get());
-            let took =
-                crate::util::busy::retry(self.busy_timeout.get(), || db.begin_autocommit_read())?;
-            let schema = Schema::read(&db);
-            if took {
-                db.end_autocommit_read();
-            }
-            Ok((db, schema?))
-        });
-        let (mut db, schema) = match opened {
-            Ok(x) => x,
+        let db = match Self::open_write_pager(main, journal, wal) {
+            Ok(db) => db,
             Err(e) => {
                 *st = PendingOpen::Failed(e.clone());
                 return Err(e);
             }
         };
         drop(st);
+        self.read_opened(db)
+    }
+
+    /// The rest of [`ensure_open`](Self::ensure_open) once the pager is
+    /// open: read the schema (under a lock of its own: the pager's open let
+    /// its lock go) and install the database. A [`Busy`](Error::Busy) keeps
+    /// the opened pager for the next statement to read again.
+    fn read_opened(&self, mut db: WritePager) -> Result<()> {
+        db.set_busy_timeout(self.busy_timeout.get());
+        let read = crate::util::busy::retry(self.busy_timeout.get(), || db.begin_autocommit_read())
+            .and_then(|took| {
+                let schema = Schema::read(&db);
+                if took {
+                    db.end_autocommit_read();
+                }
+                schema
+            });
+        let schema = match read {
+            Ok(schema) => schema,
+            Err(e) => {
+                *self.pending_open.borrow_mut() = match e {
+                    Error::Busy => PendingOpen::Reading(Box::new(db)),
+                    _ => PendingOpen::Failed(e.clone()),
+                };
+                return Err(e);
+            }
+        };
         db.set_wal_autocheckpoint(self.wal_autocheckpoint.get());
         // The savepoints opened before (they hold nothing: no statement
         // wrote the placeholder) go on with the database.

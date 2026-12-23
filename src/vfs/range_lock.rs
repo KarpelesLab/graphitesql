@@ -157,16 +157,23 @@ pub(crate) fn transition(f: &fs::File, held: &mut Ranges, want: Ranges) -> Resul
         }
         held.shared = Some(LockKind::Exclusive);
     }
-    // Down.
-    if held.shared == Some(LockKind::Exclusive) && want.shared == Some(LockKind::Shared) {
+    // Down. The exclusive SHARED range goes back to a read lock first, before
+    // PENDING and RESERVED — even on the way to no lock at all: a process
+    // queued on either byte is woken the instant it is let go and then takes
+    // SHARED itself, which a range still held exclusively for that instant
+    // would refuse (sending it back to its busy handler, to lose its turn).
+    if held.shared == Some(LockKind::Exclusive) && want.shared != Some(LockKind::Exclusive) {
         if cfg!(windows) {
             unlock(f, SHARED_FIRST, SHARED_SIZE);
             held.shared = None;
         }
-        // Converting a write lock to a read lock never conflicts; on Windows
-        // this handle still holds PENDING, so no writer slipped in.
-        try_lock(f, SHARED_FIRST, SHARED_SIZE, LockKind::Shared)?;
-        held.shared = Some(LockKind::Shared);
+        if want.shared.is_some() || !cfg!(windows) {
+            // Converting a write lock to a read lock never conflicts; on
+            // Windows this handle still holds PENDING, so no writer slipped
+            // in.
+            try_lock(f, SHARED_FIRST, SHARED_SIZE, LockKind::Shared)?;
+            held.shared = Some(LockKind::Shared);
+        }
     }
     if held.pending && !want.pending {
         unlock(f, PENDING_BYTE, 1);
@@ -224,17 +231,32 @@ pub(crate) fn queue_for_reserved(f: &fs::File, journal: &str) -> bool {
         reserved: true,
         ..Ranges::default()
     };
-    let hot = maybe_hot(journal);
+    if maybe_hot(journal) {
+        let _ = transition(f, &mut held, Ranges::default());
+        return false;
+    }
     let want = Ranges {
         shared: Some(LockKind::Shared),
         ..held
     };
-    if hot || transition(f, &mut held, want).is_err() {
-        let _ = transition(f, &mut held, Ranges::default());
-        return false;
+    // The writer that let RESERVED go may still hold the SHARED range
+    // exclusively for an instant (sqlite3's `posixUnlock` drops it last), and
+    // on Windows another reader may hold its transient PENDING: give SHARED a
+    // few milliseconds rather than give the place in the queue up at once.
+    for _ in 0..SHARED_TRIES {
+        match transition(f, &mut held, want) {
+            Ok(()) => return true,
+            Err(Fail::Busy(_)) => std::thread::sleep(core::time::Duration::from_micros(200)),
+            Err(_) => break,
+        }
     }
-    true
+    let _ = transition(f, &mut held, Ranges::default());
+    false
 }
+
+/// How many times [`queue_for_reserved`] tries for `SHARED` once it has
+/// `RESERVED`.
+const SHARED_TRIES: u32 = 25;
 
 /// Whether the rollback journal at `path` might be hot: present, non-empty,
 /// and not zeroed at its start (`hasHotJournal`'s cheap tests).
