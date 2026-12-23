@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/KarpelesLab/graphitesql/compare/v0.2.0...v0.3.0) - 2026-12-23
+
+### Added
+
+- *(capi)* sqlite3_prepare compiles eagerly; virtual-table connect-time authorizer calls; IGNORE on FTS internal statements
+- sessions on attached/TEMP databases, ANALYZE in sessions, CHANGESETAPPLY_FKNOACTION, lazy open
+- *(session)* changeset iterator, SQLite's buffered streaming input, Changegroup patchsets/schema/add_change, apply_v2/v3, session object config
+- *(lock)* [**breaking**] SQLite's byte-range lock protocol through oscall — graphitesql and sqlite3 processes share rollback-journal databases
+- sqlite_dbpage writes past EOF like SQLite 3.55; streaming session APIs (xInput/xOutput)
+- collation BUSY rules, collation-needed at prepare, FTS authorizer calls from internal SQL, Statement::readonly
+- *(api)* statements that write (prepare_mut, execute), parameter/column/type metadata, streamed PRAGMA rows
+- *(api)* row-at-a-time queries — Connection::prepare, Statement, Rows, Row; the CLI streams rows
+- *(datetime)* localtime/utc follow the process time zone, as SQLite's do
+- zlib-compatible deflate, the zipfile virtual table, sqlar functions and the shell's .archive / -A
+
+### Documentation
+
+- ROADMAP — byte-range locks, fullrust, dbpage/session streaming done; what remains
+- ROADMAP — TCL suite and grammar sweep at parity, Stress green; what remains
+
+### Fixed
+
+- *(lock)* the lazy open queues for SHARED and retries a busy schema read; readers-first release of EXCLUSIVE
+- fully lazy open, SQLite's deferred-FK counters, VACUUM authorizer calls, EQP/trigger-EQP parity, FTS5 per-column IGNORE
+- *(parser)* [**breaking**] the grammar sweep matches sqlite3 on every seed 1-59; FTS internal-statement denials; optimize() authorized once
+- *(datetime)* a rule-less DST TZ string takes posixrules' transitions, as glibc's __tzfile_default does
+- *(parser)* [**breaking**] literal spans for SQLite's carets; quoted window names; error order across the grammar sweep (85 -> 15 over 30 seeds)
+- *(wal)* write page 1 only when it changed, detect commits by WAL snapshot, delete the -wal on last close
+- *(wal)* multi-process WAL — locked checkpoints, autocheckpoint, mode switches across processes, lazy -journal/-wal
+- *(connection)* per-database pragmas, VACUUM residuals, TEMP open timing, empty new files, changes() after rollback
+- *(fts)* fts5vocab reads the live table, FTS3 optimize() writes from a SELECT, FTS5 pending terms survive header pragmas
+- *(integrity)* integrity_check inside a write transaction reads the staged header, not page 1
+- SQLite's error order across the grammar sweep's other seeds (379 -> 85 over 30 seeds); CI sweeps seven seeds
+- vtabs keep their instance across schema reloads, custom column types, corrupt-transaction state, shallower recursion (grammar sweep 6 -> 0)
+- *(fts)* NEAR offsets, trusted_schema for internal statements, savepoints in vtabs; UTF-16 blob text in ||, replace, trim, printf
+- *(vfs)* release a queued lock by assignment so the wasm build's drop lint passes
+- EXPLAIN error offsets, upsert row-value SET, malformed-schema CREATEs and SQLite's error order (grammar sweep 122 -> 6)
+- *(lock)* SQLite's multi-process lock protocol — BEGIN IMMEDIATE locks, busy-waited upgrades, coherent journals and WAL
+- 76 of the TCL suite's known divergences — legacy_alter_table, JSONB json_each/json_tree, aggregate misuse, planner errors
+- *(parser)* closer to parse.y — key-term collations, trigger hex at fire time, SQLite's error precedence
+
+### Performance
+
+- a per-page free-space cache in the pager, memcpy-free record building, cheaper rebalance and journaling (write tests 2.2x -> 2.0x instructions)
+- *(vfs)* one header read per statement, cheaper lock bookkeeping; fullrust takes the Unix paths
+- fix the Statement::query regression (tests 410/510 +27%/+20%), skip unneeded statement savepoints, reuse prepared programs
+- *(btree)* in-place leaf inserts/deletes, a per-cursor free-space cache, leaner balance_nonroot; no frame for freed siblings
+- *(wal)* a wal-index hash for page lookups and the page cache in WAL mode (speedtest1 WAL 1.70x -> 1.23x)
+- *(vm)* leaner cursors and record compares on the read path (speedtest1 cycles 1.53x -> 1.42x of sqlite)
+
+### Testing
+
+- *(tcl_slice)* pin the time zone for the worker, the oracle and the replay; regenerate (39385 checked cases, 0 known divergences)
+- regenerate the TCL-suite corpus (39382 checked cases, 3 known divergences)
+- regenerate the TCL-suite corpus (39362 checked cases, 23 known divergences)
+- regenerate the TCL-suite corpus (39,334 checked cases, 51 known divergences)
+- regenerate the TCL-suite corpus (39,316 checked cases, 69 known divergences)
+
 ## [0.2.0](https://github.com/KarpelesLab/graphitesql/compare/v0.1.8...v0.2.0) - 2026-12-10
 
 ### Added
