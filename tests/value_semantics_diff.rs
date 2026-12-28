@@ -5,13 +5,13 @@
 //! JSON, and window functions — each run through both graphitesql and the
 //! `sqlite3` CLI and asserted byte-equal in SQLite's default list mode. These
 //! all pass today; the suite exists to *keep* them passing (the "probe the
-//! corpus blind spots" strategy from ROADMAP §6, frozen into a regression gate).
+//! corpus blind spots" strategy, frozen into a regression gate).
 //!
 //! Deliberately excluded: introspection whose result set is build-specific in
 //! the pinned `alt1` oracle (`PRAGMA function_list` / `collation_list` enumerate
 //! that build's loaded extensions), and error *wording* (the engine messages
 //! match, but the `sqlite3` CLI wraps them as `Runtime error near line N: … (19)`
-//! — a CLI artifact, not an engine value). See ROADMAP §6.
+//! — a CLI artifact, not an engine value).
 
 #![cfg(feature = "std")]
 

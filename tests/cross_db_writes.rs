@@ -1,4 +1,4 @@
-//! Track E (ROADMAP §4) — cross-database write resolution.
+//! Cross-database write resolution.
 //!
 //! A write to an attached/`temp` database swaps that database in as the active
 //! `main` for the *whole* statement, so a subquery or source that reads the

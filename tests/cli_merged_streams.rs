@@ -1,4 +1,4 @@
-//! Former ROADMAP §4 divergences, pinned against the sqlite3 CLI with stdout
+//! Former divergences, pinned against the sqlite3 CLI with stdout
 //! and stderr sent to the *same* file (as `2>&1` does), so the order in which
 //! results and errors interleave is compared too:
 //!

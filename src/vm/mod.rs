@@ -1,6 +1,6 @@
 //! The SQLite virtual machine: a port of SQLite's code generator and VDBE.
 //!
-//! graphitesql's original architecture (ROADMAP §1, "Why a VDBE") is SQLite's
+//! graphitesql's original architecture is SQLite's
 //! own: SQL is parsed, a **code generator** turns the parse tree into a program
 //! of VDBE opcodes, and a **register virtual machine** executes that program
 //! over b-tree cursors. This module tree is that architecture, rebuilt as a

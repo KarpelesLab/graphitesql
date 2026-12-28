@@ -1,5 +1,5 @@
-//! The small compatibility tails of ROADMAP §4 ("Candidates to match"), §3.3
-//! (collations) and §3.4 (CLI carets), each compared byte for byte against the
+//! Small compatibility tails (candidates to match, collations and CLI
+//! carets), each compared byte for byte against the
 //! `sqlite3` 3.55.0 CLI: the same script is fed to both shells on stdin and
 //! their stdout and stderr must match.
 //!
