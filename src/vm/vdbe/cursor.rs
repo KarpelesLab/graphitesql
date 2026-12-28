@@ -966,6 +966,50 @@ impl BtCursor {
         }
     }
 
+    /// After an index entry was deleted from a leaf that kept its place
+    /// (the cursor left on the leaf with `skipNext` set to step to the
+    /// entry that followed it): whether `key` falls strictly between the
+    /// entries on both sides of the deleted one on this leaf, so that the
+    /// slot of the deleted entry is the key's slot. When it is, the cursor
+    /// is placed there as an [`index_moveto`](Self::index_moveto) would
+    /// leave it (on the following entry, `pRes` 1) and `Some(1)` is
+    /// returned, which spares a descent from the root for the usual
+    /// `OP_Delete` + `OP_IdxInsert` of a REPLACE that re-inserts the
+    /// conflicting key; `None`, with the cursor unchanged, otherwise.
+    pub fn slot_after_delete(
+        &mut self,
+        pg: &dyn PageSource,
+        key: &mut UnpackedRecord,
+    ) -> Result<Option<i32>> {
+        if self.e_state != CURSOR_SKIPNEXT || self.skip_next <= 0 {
+            return Ok(None);
+        }
+        let Some((p, ix)) = self.stack.last() else {
+            return Ok(None);
+        };
+        let (n, ix) = (p.num_cells(), *ix);
+        if !p.page_type().is_leaf() || ix == 0 || ix >= n {
+            return Ok(None);
+        }
+        let usable = pg.usable_size();
+        key.err_code = 0;
+        let below = self.index_cell_cmp(pg, ix - 1, key, usable)?;
+        if below >= 0 || key.err_code != 0 {
+            key.err_code = 0;
+            return Ok(None);
+        }
+        let above = self.index_cell_cmp(pg, ix, key, usable)?;
+        if above <= 0 || key.err_code != 0 {
+            key.err_code = 0;
+            return Ok(None);
+        }
+        self.e_state = CURSOR_VALID;
+        self.skip_next = 0;
+        self.at_last = false;
+        self.seek_valid = true;
+        Ok(Some(1))
+    }
+
     /// The descent of [`index_moveto`](Self::index_moveto) from the current
     /// page, comparing cells with `cmp`.
     #[inline(always)]

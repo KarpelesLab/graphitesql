@@ -151,6 +151,7 @@ impl Tester {
 
     /// Start test `num`; returns `false` (after printing a `skipped` line) if
     /// it was excluded with `--skip` or not listed in `--only`.
+    #[inline(never)]
     fn begin_test(&mut self, num: u32, name: &str) -> bool {
         let name = if name.len() > NAMEWIDTH {
             &name[..NAMEWIDTH]
@@ -198,15 +199,20 @@ impl Tester {
 
     /// `sqlite3_exec` equivalent: run a script, discarding any rows.
     fn exec(&mut self, db: &mut Connection, sql: &str) {
+        let head = sql.trim_start().get(..6);
         // A result-returning PRAGMA (`integrity_check`) must actually run, as
         // it does under `sqlite3_exec`; `execute_batch` would treat it as a
         // setter and skip the work.
-        let r = if sql
-            .trim_start()
-            .get(..6)
-            .is_some_and(|p| p.eq_ignore_ascii_case("PRAGMA"))
-        {
+        let r = if head.is_some_and(|p| p.eq_ignore_ascii_case("PRAGMA")) {
             db.query(sql).map(|_| ())
+        } else if head.is_some_and(|p| p.eq_ignore_ascii_case("SELECT")) {
+            // `sqlite3_exec` with no callback: step every row, reading no
+            // column.
+            db.prepare_mut(sql).and_then(|mut st| {
+                let mut rows = st.query()?;
+                while rows.next()?.is_some() {}
+                Ok(())
+            })
         } else {
             db.execute_batch(sql)
         };
@@ -410,10 +416,12 @@ fn numbername(mut n: u32, out: &mut String) {
     }
 }
 
-fn name_of(n: u32) -> String {
-    let mut s = String::new();
-    numbername(n, &mut s);
-    s
+/// The English name of `n` in the reused buffer `buf` (speedtest1.c writes
+/// it into a fixed buffer, so building it costs no allocation there either).
+fn name_of(buf: &mut String, n: u32) -> &str {
+    buf.clear();
+    numbername(n, buf);
+    buf
 }
 
 fn est_square_root(x: i32) -> i32 {
@@ -450,7 +458,7 @@ fn testset_main(s: &mut Speedtest) {
             let x1 = swizzle(i, maxb);
             st.bind_int(1, x1 as i64);
             st.bind_int(2, i as i64);
-            st.bind_text(3, &name_of(x1));
+            st.bind_text(3, name_of(&mut znum, x1));
             g.run(&mut st);
         }
         g.exec(db, "COMMIT");
@@ -471,7 +479,7 @@ fn testset_main(s: &mut Speedtest) {
             let x1 = swizzle(i, maxb);
             st.bind_int(1, i as i64);
             st.bind_int(2, x1 as i64);
-            st.bind_text(3, &name_of(x1));
+            st.bind_text(3, name_of(&mut znum, x1));
             g.run(&mut st);
         }
         g.exec(db, "COMMIT");
@@ -492,7 +500,7 @@ fn testset_main(s: &mut Speedtest) {
             let x1 = swizzle(i, maxb);
             st.bind_int(2, i as i64);
             st.bind_int(1, x1 as i64);
-            st.bind_text(3, &name_of(x1));
+            st.bind_text(3, name_of(&mut znum, x1));
             g.run(&mut st);
         }
         g.exec(db, "COMMIT");
@@ -777,7 +785,7 @@ fn testset_main(s: &mut Speedtest) {
         for i in 1..=n {
             let x1 = swizzle(i, maxb);
             st.bind_int(1, x1 as i64);
-            st.bind_text(2, &name_of(i));
+            st.bind_text(2, name_of(&mut znum, i));
             g.run(&mut st);
         }
         g.exec(db, "COMMIT");
@@ -801,7 +809,7 @@ fn testset_main(s: &mut Speedtest) {
         for i in 1..=n {
             let x1 = swizzle(i, maxb);
             st.bind_int(2, i as i64);
-            st.bind_text(1, &name_of(x1));
+            st.bind_text(1, name_of(&mut znum, x1));
             g.run(&mut st);
         }
         g.exec(db, "COMMIT");
@@ -812,7 +820,7 @@ fn testset_main(s: &mut Speedtest) {
         let mut st = g.prepare(db, &format!("SELECT b FROM t6 WHERE a=?1; --  {n} times"));
         for i in 1..=n {
             let x1 = swizzle(i, maxb);
-            st.bind_text(1, &name_of(x1));
+            st.bind_text(1, name_of(&mut znum, x1));
             g.run(&mut st);
         }
         g.end_test();

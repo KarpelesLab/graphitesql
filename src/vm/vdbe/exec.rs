@@ -3040,7 +3040,13 @@ impl<'v> VdbeExec<'v> {
                 &mems_after[p3 - mems_before.len()..]
             };
             let mut r = UnpackedRecord::new(&ki, mems, n as u16, 0);
-            let res = c.bt.index_moveto(&*wp, &mut r)?;
+            // Re-inserting where an OP_Delete just removed an entry (the
+            // conflicting key of a REPLACE): its slot, when the neighbours
+            // there bound the key, without a descent.
+            let res = match c.bt.slot_after_delete(&*wp, &mut r)? {
+                Some(res) => res,
+                None => c.bt.index_moveto(&*wp, &mut r)?,
+            };
             at_entry = res == 0;
             seek = Some(res);
         }

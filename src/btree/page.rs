@@ -87,6 +87,69 @@ fn read_varint_i64(data: &[u8], at: usize) -> Option<i64> {
     varint::decode_i64(data.get(at..)?).map(|(v, _)| v)
 }
 
+/// The integer key of the table cell at `off` in the page bytes `data`
+/// (`LEAF`: past the payload-length varint, else past the child pointer).
+#[inline(always)]
+fn table_cell_key<const LEAF: bool>(data: &[u8], off: usize) -> Option<i64> {
+    let cell = data.get(off..)?;
+    let at = if LEAF {
+        // Skip the payload-length varint (at most 9 bytes).
+        let mut j = 0;
+        while *cell.get(j)? >= 0x80 {
+            j += 1;
+            if j == 8 {
+                break;
+            }
+        }
+        j + 1
+    } else {
+        4
+    };
+    read_varint_i64(cell, at)
+}
+
+/// The binary search of [`BtreePage::table_search_bounds`] over the cell
+/// pointers `ptrs` (at least one) of a table page.
+#[inline(always)]
+fn table_search_in<const LEAF: bool>(
+    data: &[u8],
+    ptrs: &[[u8; 2]],
+    int_key: i64,
+    bias_right: bool,
+) -> Option<TableSearch> {
+    let mut lwr: usize = 0;
+    let mut upr: usize = ptrs.len() - 1;
+    let mut idx: usize = if bias_right { upr } else { upr >> 1 };
+    let (mut lo_key, mut hi_key) = (None, None);
+    loop {
+        let k = table_cell_key::<LEAF>(data, u16::from_be_bytes(*ptrs.get(idx)?) as usize)?;
+        if k < int_key {
+            lwr = idx + 1;
+            lo_key = Some(k);
+            if lwr > upr {
+                return Some((lwr as i64, idx as i64, -1, lo_key, hi_key));
+            }
+        } else if k > int_key {
+            hi_key = Some(k);
+            if idx == lwr {
+                // `upr = idx - 1 < lwr`.
+                return Some((lwr as i64, idx as i64, 1, lo_key, hi_key));
+            }
+            upr = idx - 1;
+        } else {
+            // `lo_key` is cell `lwr - 1`'s only if `idx == lwr`.
+            return Some((
+                idx as i64,
+                idx as i64,
+                0,
+                lo_key.filter(|_| idx == lwr),
+                Some(k),
+            ));
+        }
+        idx = (lwr + upr) >> 1;
+    }
+}
+
 #[inline]
 fn be_u32(buf: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
@@ -638,47 +701,11 @@ impl BtreePage {
         }
         let data = self.data();
         let base = (self.body_offset as usize) + if leaf { 8 } else { 12 };
-        let ptrs = data.get(base..base + 2 * n)?;
-        let key = |i: usize| -> Option<i64> {
-            let off = u16::from_be_bytes([ptrs[2 * i], ptrs[2 * i + 1]]) as usize;
-            let at = if leaf {
-                // Skip the payload-length varint.
-                let mut at = off;
-                while *data.get(at)? >= 0x80 {
-                    at += 1;
-                    if at - off == 8 {
-                        break;
-                    }
-                }
-                at + 1
-            } else {
-                off + 4
-            };
-            read_varint_i64(data, at)
-        };
-        let mut lwr: i64 = 0;
-        let mut upr: i64 = n as i64 - 1;
-        let mut idx: i64 = if bias_right { upr } else { upr >> 1 };
-        let (mut lo_key, mut hi_key) = (None, None);
-        loop {
-            let k = key(idx as usize)?;
-            if k < int_key {
-                lwr = idx + 1;
-                lo_key = Some(k);
-                if lwr > upr {
-                    return Some((lwr, idx, -1, lo_key, hi_key));
-                }
-            } else if k > int_key {
-                upr = idx - 1;
-                hi_key = Some(k);
-                if lwr > upr {
-                    return Some((lwr, idx, 1, lo_key, hi_key));
-                }
-            } else {
-                // `lo_key` is cell `lwr - 1`'s only if `idx == lwr`.
-                return Some((idx, idx, 0, lo_key.filter(|_| idx == lwr), Some(k)));
-            }
-            idx = (lwr + upr) >> 1;
+        let ptrs = data.get(base..base + 2 * n)?.as_chunks::<2>().0;
+        if leaf {
+            table_search_in::<true>(data, ptrs, int_key, bias_right)
+        } else {
+            table_search_in::<false>(data, ptrs, int_key, bias_right)
         }
     }
 

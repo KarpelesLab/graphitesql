@@ -151,6 +151,18 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Multiply | OP_Divide | OP_Remainder => self.arith(op),
+                // The integer case of OP_BitAnd / OP_BitOr; any other
+                // operand goes to the full interpreter.
+                OP_BitAnd | OP_BitOr
+                    if self.a_mem[op.p1 as usize].flags
+                        & self.a_mem[op.p2 as usize].flags
+                        & MEM_INT
+                        != 0 =>
+                {
+                    let (a, b) = (self.a_mem[op.p2 as usize].i, self.a_mem[op.p1 as usize].i);
+                    let v = if op.opcode == OP_BitAnd { a & b } else { a | b };
+                    self.a_mem[op.p3 as usize].set_int(v);
+                }
                 // The integer case of compare_op inline, one arm per opcode.
                 OP_Eq => cmp_int!(op, ==),
                 OP_Ne => cmp_int!(op, !=),
@@ -317,6 +329,13 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_MakeRecord => self.op_make_record(op),
+                // The writes of an INSERT / UPDATE / DELETE row loop, so
+                // that each row does not leave the inner loop and come back.
+                OP_Insert => tri!(self.op_insert(op, env)),
+                OP_Delete => tri!(self.op_delete(op, env)),
+                OP_IdxInsert => tri!(self.op_idx_insert(op, env)),
+                OP_IdxDelete => tri!(self.op_idx_delete(op, env)),
+                OP_NewRowid => tri!(self.op_new_rowid(op, env)),
                 OP_Affinity => self.op_affinity(op),
                 OP_SorterData => tri!(self.op_sorter_data(op)),
                 OP_SorterInsert => tri!(self.op_sorter_insert(op)),
