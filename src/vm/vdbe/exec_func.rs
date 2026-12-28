@@ -424,9 +424,8 @@ impl VdbeExec<'_> {
         if def.func_flags & SQLITE_FUNC_NEEDCOLL != 0 && matches!(def.fid, Fid::min | Fid::max) {
             // minmaxFunc (func.c), honouring the collation.
             let mask = if def.fid == Fid::min { 0 } else { -1 };
-            let out = &mut self.a_mem[op.p3 as usize];
             if args.iter().any(|v| matches!(v, Value::Null)) {
-                out.set_null();
+                self.a_mem[op.p3 as usize].set_null();
             } else if !args.is_empty() {
                 let mut best = 0;
                 for i in 1..args.len() {
@@ -439,15 +438,30 @@ impl VdbeExec<'_> {
                         best = i;
                     }
                 }
-                out.set_value(&args[best]);
-                // sqlite3_result_value: the subtype comes along.
+                // sqlite3_result_value(argv[iBest]): the register itself is
+                // copied, so a `MEM_IntReal` argument stays one (and is
+                // stored as an integer by a later OP_MakeRecord without
+                // REAL affinity), and the subtype comes along.
+                copy_reg(&mut self.a_mem, p2 + best, op.p3 as usize);
                 if json_args.get(best) == Some(&true) {
-                    out.e_subtype = JSON_SUBTYPE;
-                    out.flags |= MEM_SUBTYPE;
                     return Ok(());
                 }
             }
-            out.flags &= !MEM_SUBTYPE;
+            self.a_mem[op.p3 as usize].flags &= !MEM_SUBTYPE;
+            return Ok(());
+        }
+        if def.fid == Fid::nullif && argc == 2 {
+            // nullifFunc: sqlite3_result_value(argv[0]) when the arguments
+            // differ — the register, `MEM_IntReal` and subtype included.
+            if cmp_values_coll_ref(&args[0], &args[1], &coll) == core::cmp::Ordering::Equal {
+                self.a_mem[op.p3 as usize].set_null();
+            } else {
+                copy_reg(&mut self.a_mem, p2, op.p3 as usize);
+                if json_args.first() == Some(&true) {
+                    return Ok(());
+                }
+            }
+            self.a_mem[op.p3 as usize].flags &= !MEM_SUBTYPE;
             return Ok(());
         }
         // changes() in a trigger program: `db->nChange` as its last
@@ -596,6 +610,19 @@ fn args_and_out(
         Some((b.get_mut(..argc)?, a.get_mut(p3)?))
     } else {
         None
+    }
+}
+
+/// `sqlite3VdbeMemCopy(&mem[dst], &mem[src])` (as `sqlite3_result_value`
+/// of an argument register does): flags, `MEM_IntReal` included, value and
+/// subtype. Copying a register onto itself changes nothing.
+fn copy_reg(mem: &mut [Mem], src: usize, dst: usize) {
+    if src < dst {
+        let (a, b) = mem.split_at_mut(dst);
+        b[0].copy_from(&a[src]);
+    } else if src > dst {
+        let (a, b) = mem.split_at_mut(src);
+        a[dst].copy_from(&b[0]);
     }
 }
 
