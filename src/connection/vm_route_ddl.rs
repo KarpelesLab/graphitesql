@@ -451,19 +451,19 @@ impl Connection {
             authorizer: Some(&self.authorizer),
         };
         let mut exec = VdbeExec::new(prog);
-        exec.ddl.auto_commit = auto_commit;
+        exec.s.ddl.auto_commit = auto_commit;
         // `PRAGMA defer_foreign_keys` inside a transaction: the violations a
         // DROP TABLE's implicit DELETE leaves are deferred (OP_FkCounter).
-        exec.prog.defer_fks =
+        exec.s.prog.defer_fks =
             self.defer_foreign_keys.get() && (self.in_tx || self.open_savepoints > 0);
-        (exec.prog.n_deferred_cons, exec.prog.n_deferred_imm_cons) =
+        (exec.s.prog.n_deferred_cons, exec.s.prog.n_deferred_imm_cons) =
             self.fk_counters_for_statement();
-        exec.ddl.rename_flags = rename_flags;
-        exec.ddl.journal_dbs = journal_dbs;
+        exec.s.ddl.rename_flags = rename_flags;
+        exec.s.ddl.journal_dbs = journal_dbs;
         // A recording session sees the rows the program changes through
         // the pre-update hook (`sqlite_stat1` maintenance, for instance).
         if self.session.borrow().is_some() {
-            exec.hook.pre_update = Some(alloc::vec::Vec::new());
+            exec.s.hook.pre_update = Some(alloc::vec::Vec::new());
         }
         // `execute_pragma`: the result rows are kept.
         let capture = self.vm_pragma.borrow().captured.is_some();
@@ -541,22 +541,22 @@ impl Connection {
                 Err(e) => break Err(e),
             }
         };
-        let pre_updates = exec.hook.pre_update.take();
+        let pre_updates = exec.s.hook.pre_update.take();
         // Rows a virtual table's constructor changed in its shadow tables
         // (rtree's root node) count in total_changes().
-        if exec.prog.n_sub_change > 0 {
+        if exec.s.prog.n_sub_change > 0 {
             self.total_changes
-                .set(self.total_changes.get() + exec.prog.n_sub_change);
+                .set(self.total_changes.get() + exec.s.prog.n_sub_change);
             // ... and the last of those statements sets changes().
-            self.changes.set(exec.prog.n_sub_change);
+            self.changes.set(exec.s.prog.n_sub_change);
         }
         self.fk_counters_after_statement(
-            (exec.prog.n_deferred_cons, exec.prog.n_deferred_imm_cons),
+            (exec.s.prog.n_deferred_cons, exec.s.prog.n_deferred_imm_cons),
             r.is_err(),
             exec.error_action,
             prog.uses_stmt_journal,
         );
-        let ddl = exec.ddl;
+        let ddl = exec.s.ddl;
         self.vm_vtab_stmt_end(stmt_journal, r.is_ok());
         if capture {
             self.vm_pragma.borrow_mut().captured = Some(QueryResult {
@@ -628,8 +628,8 @@ impl Connection {
         let journal_mode = self.vm_journal_mode();
         let journal_dbs = self.vm_journal_dbs();
         Ok(self.pragma_run_start(Rc::new(prog), params, slot, |exec| {
-            exec.ddl.journal_mode = journal_mode;
-            exec.ddl.journal_dbs = journal_dbs;
+            exec.s.ddl.journal_mode = journal_mode;
+            exec.s.ddl.journal_dbs = journal_dbs;
         }))
     }
 
@@ -663,8 +663,8 @@ impl Connection {
             aux: self.vm_aux_read(),
         };
         let mut exec = VdbeExec::new(&prog);
-        exec.ddl.journal_mode = self.vm_journal_mode();
-        exec.ddl.journal_dbs = self.vm_journal_dbs();
+        exec.s.ddl.journal_mode = self.vm_journal_mode();
+        exec.s.ddl.journal_dbs = self.vm_journal_dbs();
         let mut rows = alloc::vec::Vec::new();
         let r = loop {
             match exec.step(&mut env) {

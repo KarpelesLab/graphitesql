@@ -45,6 +45,17 @@ pub struct VtabCursors {
 }
 
 impl VtabCursors {
+    /// Close every module cursor and forget the tables begun (the end of a
+    /// run), keeping the slot array.
+    pub(super) fn reset(&mut self) {
+        if !self.slots.is_empty() {
+            self.slots.clear();
+        }
+        if !self.began.is_empty() {
+            self.began.clear();
+        }
+    }
+
     /// `OP_Close` of cursor `i`: a virtual-table cursor is closed
     /// (`xClose`).
     pub(super) fn close(&mut self, i: i32) {
@@ -98,6 +109,7 @@ impl VdbeExec<'_> {
         };
         if self.vtab_vdbe_cursor(op.p1).is_some()
             && self
+                .s
                 .vtab
                 .slots
                 .get(op.p1 as usize)
@@ -111,10 +123,10 @@ impl VdbeExec<'_> {
         let c = VdbeCursor::new(CURTYPE_VTAB, -1, 0, BtCursor::new(0, None));
         self.alloc_cursor(op.p1, c);
         let i = op.p1 as usize;
-        if self.vtab.slots.len() <= i {
-            self.vtab.slots.resize_with(i + 1, || None);
+        if self.s.vtab.slots.len() <= i {
+            self.s.vtab.slots.resize_with(i + 1, || None);
         }
-        self.vtab.slots[i] = Some(VtabSlot {
+        self.s.vtab.slots[i] = Some(VtabSlot {
             vtab: Rc::clone(vtab),
             cur,
         });
@@ -133,7 +145,7 @@ impl VdbeExec<'_> {
             _ => None,
         };
         let names = &self.p.vtab_db_names;
-        let slot = self.vtab.get(op.p1)?;
+        let slot = self.s.vtab.get(op.p1)?;
         let mut ctx = VtabCtx {
             env,
             db_names: names,
@@ -165,7 +177,7 @@ impl VdbeExec<'_> {
         }
         let mut out = core::mem::replace(dest, Mem::null());
         let names = &self.p.vtab_db_names;
-        let slot = self.vtab.get(op.p1)?;
+        let slot = self.s.vtab.get(op.p1)?;
         let mut ctx = VtabCtx {
             env,
             db_names: names,
@@ -184,7 +196,7 @@ impl VdbeExec<'_> {
             return Ok(false);
         }
         let names = &self.p.vtab_db_names;
-        let slot = self.vtab.get(op.p1)?;
+        let slot = self.s.vtab.get(op.p1)?;
         let mut ctx = VtabCtx {
             env,
             db_names: names,
@@ -200,7 +212,7 @@ impl VdbeExec<'_> {
     /// that is not on a NULL row.
     fn vtab_rowid(&mut self, i: i32, env: &mut VdbeEnv) -> Result<i64> {
         let names = &self.p.vtab_db_names;
-        let slot = self.vtab.get(i)?;
+        let slot = self.s.vtab.get(i)?;
         let mut ctx = VtabCtx {
             env,
             db_names: names,
@@ -219,7 +231,7 @@ impl VdbeExec<'_> {
         let P4::Vtab(vt) = &op.p4 else {
             return Ok(());
         };
-        if self.vtab.began.iter().any(|b| Rc::ptr_eq(b, vt)) {
+        if self.s.vtab.began.iter().any(|b| Rc::ptr_eq(b, vt)) {
             return Ok(());
         }
         let autocommit = vtab_autocommit(env);
@@ -239,14 +251,14 @@ impl VdbeExec<'_> {
         } else if !was_in_txn && depth > 0 {
             vt.module.savepoint(&mut ctx, depth - 1)?;
         }
-        self.vtab.began.push(Rc::clone(vt));
+        self.s.vtab.began.push(Rc::clone(vt));
         Ok(())
     }
 
     /// Whether an `OP_VBegin` started a table.
     #[inline]
     pub(super) fn vtab_began(&self) -> bool {
-        !self.vtab.began.is_empty()
+        !self.s.vtab.began.is_empty()
     }
 
     /// The end of a successful statement for the tables it began: in
@@ -255,7 +267,7 @@ impl VdbeExec<'_> {
     /// it (`db->aVTrans`) until COMMIT / ROLLBACK, and a statement journal
     /// is released (`sqlite3VtabSavepoint(SAVEPOINT_RELEASE)`).
     pub(super) fn vtab_sync(&mut self, env: &mut VdbeEnv) -> Result<()> {
-        let began = core::mem::take(&mut self.vtab.began);
+        let began = core::mem::take(&mut self.s.vtab.began);
         let autocommit = vtab_autocommit(env);
         let depth = env.func_host.map_or(0, |h| h.vm_savepoint_depth());
         for vt in &began {
@@ -270,7 +282,7 @@ impl VdbeExec<'_> {
                 vt.module.sync(&mut ctx)?;
                 vt.module.commit(&mut ctx)?;
                 // (an FTS3 flush's nested statements count as changes)
-                self.prog.n_sub_change += vt.module.take_shadow_changes();
+                self.s.prog.n_sub_change += vt.module.take_shadow_changes();
             } else if self.p.uses_stmt_journal {
                 vt.module.release(&mut ctx, depth)?;
             }
@@ -282,7 +294,7 @@ impl VdbeExec<'_> {
     /// (`xRollback`); inside a transaction the statement journal does
     /// (`xRollbackTo` + `xRelease` of `vdbeCloseStatement`).
     pub(super) fn vtab_abort(&mut self, env: &mut VdbeEnv) {
-        let began = core::mem::take(&mut self.vtab.began);
+        let began = core::mem::take(&mut self.s.vtab.began);
         let autocommit = vtab_autocommit(env);
         let depth = env.func_host.map_or(0, |h| h.vm_savepoint_depth());
         for vt in &began {
@@ -356,7 +368,7 @@ impl VdbeExec<'_> {
             db_flags: self.p.vtab_db_flags,
         };
         let r = vt.module.create(&mut ctx);
-        self.prog.n_sub_change += vt.module.take_shadow_changes();
+        self.s.prog.n_sub_change += vt.module.take_shadow_changes();
         r
     }
 
@@ -405,7 +417,7 @@ impl VdbeExec<'_> {
             db_flags: self.p.vtab_db_flags,
         };
         let r = vt.module.update(&mut ctx, &mut args);
-        self.prog.n_sub_change += vt.module.take_shadow_changes();
+        self.s.prog.n_sub_change += vt.module.take_shadow_changes();
         match r {
             Ok(rowid) => {
                 if op.p1 != 0 {

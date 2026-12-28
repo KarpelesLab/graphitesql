@@ -110,18 +110,31 @@ impl VmStmtCache {
     /// Scratch entries kept.
     const SCRATCH: usize = 4;
 
-    /// A start state for running `prog`, from the scratch pool.
-    fn exec<'v>(&self, prog: &'v Vdbe) -> VdbeExec<'v> {
-        let s = self.scratch.borrow_mut().pop().unwrap_or_default();
+    /// A start state for running `prog`: the statement's own scratch
+    /// (`own`, what its previous run left) when it has one, else one from
+    /// the scratch pool.
+    #[inline]
+    fn exec<'v>(&self, prog: &'v Vdbe, own: Option<&mut Option<VdbeScratch>>) -> VdbeExec<'v> {
+        let s = match own.and_then(Option::take) {
+            Some(s) => s,
+            None => self.scratch.borrow_mut().pop().unwrap_or_default(),
+        };
         VdbeExec::with_scratch(prog, s)
     }
 
-    /// Return a finished execution's allocations to the pool.
-    fn recycle(&self, exec: VdbeExec) {
+    /// Keep a finished execution's state for the statement's next run
+    /// (`own`), or return it to the pool.
+    #[inline]
+    fn recycle(&self, exec: VdbeExec, own: Option<&mut Option<VdbeScratch>>) {
         if let Some(s) = exec.into_scratch() {
-            let mut pool = self.scratch.borrow_mut();
-            if pool.len() < Self::SCRATCH {
-                pool.push(s);
+            match own {
+                Some(o) => *o = Some(s),
+                None => {
+                    let mut pool = self.scratch.borrow_mut();
+                    if pool.len() < Self::SCRATCH {
+                        pool.push(s);
+                    }
+                }
             }
         }
     }
@@ -405,12 +418,16 @@ impl Connection {
     /// after the catalog was already reloaded from page 1, and programs
     /// compiled against the older header cookie must then be prepared again.
     pub(super) fn vm_stmt_cache(&self) -> Rc<VmStmtCache> {
+        let (pragma, like_registered) = {
+            let p = self.vm_pragma.borrow();
+            (p.flags, p.like_registered)
+        };
         let key: CacheKey = (
             self.backend.source().header().schema_cookie,
             // SQLITE_IgnoreChecks changes the programs (DML package 2).
             self.ignore_check_constraints,
             // Triggers/FK area: the db->flags the programs depend on.
-            self.vm_db_flags(),
+            self.vm_db_flags_with(pragma),
             // Shared-cache programs carry OP_TableLock.
             self.shared_cache.is_some(),
             // DELETE skips the truncate optimization under a pre-update hook.
@@ -419,7 +436,7 @@ impl Connection {
             self.vm_aux_key(),
             // PRAGMA case_sensitive_like's `like` (sqlite3CreateFunc expires
             // the prepared statements).
-            self.vm_like_case(),
+            like_registered.then_some(self.case_sensitive_like),
         );
         let caches = self.schema.memo_slot(VmStmtCaches::default);
         let mut v = caches.0.borrow_mut();
@@ -527,6 +544,14 @@ impl Connection {
     }
 
     pub(super) fn vm_db_flags(&self) -> u32 {
+        self.vm_db_flags_with(self.vm_pragma.borrow().flags)
+    }
+
+    /// [`vm_db_flags`](Self::vm_db_flags) given the pragma flags.
+    fn vm_db_flags_with(&self, pragma: u64) -> u32 {
+        use vm::codegen::pragma::db_flags::{
+            SQLITE_CountRows, SQLITE_ReverseOrder, SQLITE_TrustedSchema,
+        };
         use vm::codegen::trigger::{SQLITE_DeferFKs, SQLITE_ForeignKeys, SQLITE_RecTriggers};
         let mut f = 0;
         if self.recursive_triggers {
@@ -551,17 +576,16 @@ impl Connection {
         }
         // `PRAGMA count_changes` (`SQLITE_CountRows`, kept in the pragma
         // flags).
-        if self.vm_pragma.borrow().flags & vm::codegen::pragma::db_flags::SQLITE_CountRows != 0 {
+        if pragma & SQLITE_CountRows != 0 {
             f |= vm::codegen::trigger::SQLITE_CountRows;
         }
         // `PRAGMA reverse_unordered_selects` (whereReverseScanOrder).
-        if self.vm_pragma.borrow().flags & vm::codegen::pragma::db_flags::SQLITE_ReverseOrder != 0 {
+        if pragma & SQLITE_ReverseOrder != 0 {
             f |= vm::codegen::trigger::SQLITE_ReverseOrder;
         }
         // `PRAGMA trusted_schema` (the risky virtual tables and functions a
         // view or trigger may use).
-        if self.vm_pragma.borrow().flags & vm::codegen::pragma::db_flags::SQLITE_TrustedSchema != 0
-        {
+        if pragma & SQLITE_TrustedSchema != 0 {
             f |= vm::codegen::vtab::SQLITE_TRUSTED_SCHEMA;
         }
         // Virtual-table area: `sqlite_dbpage` is read-only in defensive mode.
@@ -573,7 +597,7 @@ impl Connection {
         {
             use vm::codegen::select::{SQLITE_FullColNames, SQLITE_ShortColNames};
             let names = u64::from(SQLITE_FullColNames | SQLITE_ShortColNames);
-            f |= (self.vm_pragma.borrow().flags & names) as u32;
+            f |= (pragma & names) as u32;
         }
         f
     }
@@ -900,7 +924,7 @@ impl Connection {
             aux: self.vm_aux_read(),
         };
         let mut exec = match cache {
-            Some(c) => c.exec(prog),
+            Some(c) => c.exec(prog, None),
             None => VdbeExec::new(prog),
         };
         let mut rows = Vec::new();
@@ -914,7 +938,7 @@ impl Connection {
             }
         };
         if let Some(c) = cache {
-            c.recycle(exec);
+            c.recycle(exec, None);
         }
         if let Err(e) = &r
             && is_schema_changed(e)
@@ -956,7 +980,7 @@ impl Connection {
         for _ in 0..=SQLITE_MAX_SCHEMA_RETRY {
             let prog = self.vm_prepare_cached(|s| s == stmt, || stmt.clone())?;
             let cache = self.vm_stmt_cache();
-            let Some(r) = self.vm_dml_run(&prog, params, Some(cache)) else {
+            let Some(r) = self.vm_dml_run(&prog, params, Some(cache), None) else {
                 self.reopen_stmt_savepoint()?;
                 continue;
             };
@@ -994,11 +1018,17 @@ impl Connection {
     /// when the text last ran); it then makes the same calls in the same
     /// order (schema-cookie checks, write lock, statement savepoint, commit).
     /// `None` means "use the general path" (nothing has run).
+    ///
+    /// `live` is the statement's `sqlite_stmt` registration: `None` until
+    /// it is registered ([`ConnMisc::stmt_begin`](crate::vtab::vm_stmt::ConnMisc::stmt_begin)),
+    /// which a run of a program that cannot see the connection's running
+    /// statements (see [`prog_quiet`]) skips.
     pub(super) fn vm_dml_fast(
         &mut self,
         sql: &str,
         params: &Params,
         hint: Option<&mut Option<DmlHint>>,
+        live: &mut Option<Option<u64>>,
     ) -> Option<Result<usize>> {
         if self.exec_depth.get() != 1
             || self.open_pending()
@@ -1014,44 +1044,43 @@ impl Connection {
         }
         let cache = self.vm_stmt_cache();
         let key = self.vm_text_key();
-        let prog = match hint {
-            Some(Some(h))
-                if h.hit.key == key
-                    && h.generation == cache.dml_gen.get()
-                    && Rc::ptr_eq(&h.hit.cache, &cache) =>
-            {
-                Rc::clone(&h.hit.prog)
-            }
-            hint => {
+        // The statement's own execution state (`sqlite3_reset` keeps it),
+        // when it runs through a `Statement`.
+        let current = matches!(&hint, Some(Some(h))
+            if h.hit.key == key
+                && h.generation == cache.dml_gen.get()
+                && Rc::ptr_eq(&h.hit.cache, &cache));
+        let (prog, scratch, quiet) = match hint {
+            Some(Some(h)) if current => (Rc::clone(&h.hit.prog), Some(&mut h.scratch), h.hit.quiet),
+            Some(h) => {
                 let prog = cache.lookup_dml_text(sql, key)?;
-                if let Some(h) = hint {
-                    *h = Some(DmlHint {
-                        hit: TextHit {
-                            prog: Rc::clone(&prog),
-                            cache: Rc::clone(&cache),
-                            key,
-                        },
-                        generation: cache.dml_gen.get(),
-                    });
-                }
-                prog
+                let kept = h.take().and_then(|h| h.scratch);
+                let hit = TextHit::new(Rc::clone(&prog), Rc::clone(&cache), key);
+                let quiet = hit.quiet;
+                let h = h.insert(DmlHint {
+                    hit,
+                    generation: cache.dml_gen.get(),
+                    scratch: kept,
+                });
+                (prog, Some(&mut h.scratch), quiet)
             }
+            None => (cache.lookup_dml_text(sql, key)?, None, false),
         };
+        if !quiet && live.is_none() {
+            *live = Some(self.misc.stmt_begin(sql));
+        }
         // `run_authorizer` without an authorizer.
         self.auth_noop.set(false);
         self.auth_ignored.set(false);
+        // The catalog (and with it the program cache) is replaced only when
+        // the schema cookie moves: the program found is current as long as
+        // the cookies are those it was found under.
+        let sig = |c: &Self| (c.backend.source().header().schema_cookie, c.schema.cookie());
+        let sig0 = sig(self);
         // `execute_parsed_stmt`: the statement-boundary checks.
         self.revalidate_read_caches();
         if let Err(e) = self.check_schema_cookie_mut() {
             return Some(Err(e));
-        }
-        // The catalog (and with it the program cache) is replaced only when
-        // the schema cookie moves.
-        let sig = |c: &Self| (c.backend.source().header().schema_cookie, c.schema.cookie());
-        let sig0 = sig(self);
-        let current = |c: &Self| sig(c) == sig0;
-        if !current(self) {
-            return None;
         }
         let prev_write = self.write_target.replace(super::DbRef::Main);
         // `exec_parsed`: the write lock, then the cookie check again (unless
@@ -1069,18 +1098,21 @@ impl Connection {
             self.write_target.set(prev_write);
             return Some(Err(e));
         }
-        if !current(self) {
+        if sig(self) != sig0 {
             self.write_target.set(prev_write);
             return None;
         }
         self.stmt_keep_partial.set(false);
         self.stmt_rollback_tx.set(false);
         let r = self.run_dml_atomic_with(prog.uses_stmt_journal, |c| {
-            match c.vm_dml_run(&prog, params, Some(cache)) {
+            match c.vm_dml_run(&prog, params, Some(cache), scratch) {
                 Some(r) => r,
                 // `SQLITE_SCHEMA` before the program did anything: prepare the
                 // statement again, as on the general path.
                 None => {
+                    if live.is_none() {
+                        *live = Some(c.misc.stmt_begin(sql));
+                    }
                     c.reopen_stmt_savepoint()?;
                     let stmt = c.parse_cached(sql)?;
                     c.vm_dml(&stmt, Some(sql), params)
@@ -1099,6 +1131,7 @@ impl Connection {
         prog: &Rc<Vdbe>,
         params: &Params,
         cache: Option<Rc<VmStmtCache>>,
+        mut scratch: Option<&mut Option<VdbeScratch>>,
     ) -> Option<Result<usize>> {
         let prog = Rc::clone(prog);
         self.stmt_keep_partial.set(false);
@@ -1149,17 +1182,17 @@ impl Connection {
             return Some(Err(readonly()));
         }
         let mut exec = match &cache {
-            Some(c) => c.exec(&prog),
+            Some(c) => c.exec(&prog, scratch.as_deref_mut()),
             None => VdbeExec::new(&prog),
         };
         // Triggers/FK area: deferred keys are checked at the end of an
         // autocommit statement (COMMIT re-checks them otherwise).
-        exec.prog.autocommit = !self.in_tx && self.open_savepoints == 0;
-        exec.prog.defer_fks = self.defer_foreign_keys.get() && !exec.prog.autocommit;
-        (exec.prog.n_deferred_cons, exec.prog.n_deferred_imm_cons) =
+        exec.s.prog.autocommit = !self.in_tx && self.open_savepoints == 0;
+        exec.s.prog.defer_fks = self.defer_foreign_keys.get() && !exec.s.prog.autocommit;
+        (exec.s.prog.n_deferred_cons, exec.s.prog.n_deferred_imm_cons) =
             self.fk_counters_for_statement();
         if self.session.borrow().is_some() {
-            exec.hook.pre_update = Some(Vec::new());
+            exec.s.hook.pre_update = Some(Vec::new());
         }
         let mut ret_rows: Vec<Vec<Value>> = Vec::new();
         let r = loop {
@@ -1208,8 +1241,9 @@ impl Connection {
                     // before the commit.)
                     if exec.error_action == vm::schema::OE_FAIL
                         && (exec.n_fk_constraint > 0
-                            || (exec.prog.autocommit
-                                && exec.prog.n_deferred_cons + exec.prog.n_deferred_imm_cons > 0))
+                            || (exec.s.prog.autocommit
+                                && exec.s.prog.n_deferred_cons + exec.s.prog.n_deferred_imm_cons
+                                    > 0))
                     {
                         e = crate::error::Error::ConstraintCode(
                             "FOREIGN KEY constraint failed".into(),
@@ -1233,17 +1267,17 @@ impl Connection {
         // Triggers/FK area: rows changed by trigger sub-programs count in
         // total_changes() (sqlite3VdbeSetChanges on each frame return).
         self.total_changes
-            .set(self.total_changes.get() + exec.prog.n_sub_change);
+            .set(self.total_changes.get() + exec.s.prog.n_sub_change);
         self.fk_counters_after_statement(
-            (exec.prog.n_deferred_cons, exec.prog.n_deferred_imm_cons),
+            (exec.s.prog.n_deferred_cons, exec.s.prog.n_deferred_imm_cons),
             r.is_err(),
             exec.error_action,
             prog.uses_stmt_journal,
         );
         self.vm_vtab_stmt_end(stmt_journal, r.is_ok());
-        let pre_updates = exec.hook.pre_update.take();
+        let pre_updates = exec.s.hook.pre_update.take();
         match &cache {
-            Some(c) => c.recycle(exec),
+            Some(c) => c.recycle(exec, scratch),
             None => drop(exec),
         }
         if let Some(calls) = pre_updates {
@@ -1831,6 +1865,10 @@ pub(crate) struct RunSlot {
     pub(super) hint: Option<TextHit>,
     /// The same for an INSERT / UPDATE / DELETE.
     pub(super) dml_hint: Option<DmlHint>,
+    /// The execution state the last `SELECT` run in this slot left, for the
+    /// next run (`sqlite3_reset` keeps a statement's registers and
+    /// cursors).
+    scratch: Option<VdbeScratch>,
 }
 
 /// The INSERT / UPDATE / DELETE program a [`Statement`](super::stmt::Statement)
@@ -1840,6 +1878,48 @@ pub(crate) struct RunSlot {
 pub(crate) struct DmlHint {
     hit: TextHit,
     generation: u64,
+    /// The execution state its last run left (`sqlite3_reset` keeps a
+    /// statement's registers and cursors).
+    scratch: Option<VdbeScratch>,
+}
+
+/// Whether nothing a run of `prog` (or of its trigger programs) does can
+/// see the connection's running statements (`sqlite_stmt`,
+/// `db->nVdbeActive`): no virtual table, no SQL function (a function
+/// registered with a connection argument can run any SQL), no nested SQL.
+/// Such a run need not be registered in `sqlite_stmt`, as nothing can list
+/// it while it runs.
+#[allow(non_upper_case_globals)]
+fn prog_quiet(prog: &Vdbe) -> bool {
+    use vm::opcodes::*;
+    let quiet = |ops: &[vm::vdbe::VdbeOp]| {
+        !ops.iter().any(|op| {
+            matches!(
+                op.opcode,
+                OP_Function
+                    | OP_PureFunc
+                    | OP_AggStep
+                    | OP_AggStep1
+                    | OP_AggInverse
+                    | OP_AggValue
+                    | OP_AggFinal
+                    | OP_SqlExec
+                    | OP_ParseSchema
+                    | OP_VBegin
+                    | OP_VCheck
+                    | OP_VColumn
+                    | OP_VCreate
+                    | OP_VDestroy
+                    | OP_VFilter
+                    | OP_VInitIn
+                    | OP_VNext
+                    | OP_VOpen
+                    | OP_VRename
+                    | OP_VUpdate
+            )
+        })
+    };
+    quiet(&prog.a_op) && prog.a_sub.iter().all(|s| quiet(&s.a_op))
 }
 
 /// A program found by its SQL text: the program, its cache and the
@@ -1849,6 +1929,8 @@ pub(crate) struct TextHit {
     prog: Rc<Vdbe>,
     cache: Rc<VmStmtCache>,
     key: TextKey,
+    /// [`prog_quiet`] of the program.
+    quiet: bool,
 }
 
 impl RunSlot {
@@ -1859,6 +1941,17 @@ impl RunSlot {
 }
 
 impl TextHit {
+    /// A program found under `key` in `cache`.
+    fn new(prog: Rc<Vdbe>, cache: Rc<VmStmtCache>, key: TextKey) -> TextHit {
+        let quiet = prog_quiet(&prog);
+        TextHit {
+            prog,
+            cache,
+            key,
+            quiet,
+        }
+    }
+
     /// The program.
     pub(super) fn prog_rc(&self) -> &Rc<Vdbe> {
         &self.prog
@@ -1873,8 +1966,11 @@ pub(crate) struct SelectRun<'s> {
     prog: &'s Rc<Vdbe>,
     exec: VdbeExec<'s>,
     env: VdbeEnv<'s>,
-    /// The program cache the run's allocations go back to.
+    /// The program cache the run's allocations go back to (unless the
+    /// slot keeps them: `home`).
     cache: Rc<VmStmtCache>,
+    /// The caller's slot for the execution state, for its next run.
+    home: &'s mut Option<VdbeScratch>,
     /// Whether the transient autocommit read lock is held.
     took_transient: bool,
     /// Whether a run that completes indexes the program by its SQL text.
@@ -1897,6 +1993,13 @@ impl FastStart {
     /// The program found.
     pub(super) fn prog(&self) -> &Vdbe {
         &self.hit.prog
+    }
+
+    /// Whether nothing the program runs can see the connection's running
+    /// statements ([`prog_quiet`]): it needs no `sqlite_stmt` entry, and
+    /// it opens no virtual table.
+    pub(super) fn quiet(&self) -> bool {
+        self.hit.quiet
     }
 
     /// Give up the start, releasing the transient read lock it took.
@@ -1940,7 +2043,7 @@ impl Connection {
         let key = self.vm_text_key();
         let cache = self.vm_stmt_cache();
         let prog = cache.lookup_text(sql, key)?;
-        Some(TextHit { prog, cache, key })
+        Some(TextHit::new(prog, cache, key))
     }
 
     /// Find the prepared program of a `SELECT` text that ran before and take
@@ -1966,7 +2069,7 @@ impl Connection {
             _ => {
                 let cache = self.vm_stmt_cache();
                 let prog = cache.lookup_text(sql, key)?;
-                TextHit { prog, cache, key }
+                TextHit::new(prog, cache, key)
             }
         };
         let took_transient = if !self.in_tx
@@ -2040,7 +2143,12 @@ impl Connection {
         took_transient: bool,
         cache_text: bool,
     ) -> SelectRun<'s> {
-        let RunSlot { prog: p, bound, .. } = slot;
+        let RunSlot {
+            prog: p,
+            bound,
+            scratch: home,
+            ..
+        } = slot;
         let prog: &'s Rc<Vdbe> = p.insert(prog);
         let vars = Self::vm_bind_ref(prog, params, bound);
         let pager = match &*self.backend {
@@ -2057,7 +2165,8 @@ impl Connection {
         };
         SelectRun {
             prog,
-            exec: cache.exec(prog),
+            exec: cache.exec(prog, Some(&mut *home)),
+            home,
             env,
             cache,
             took_transient,
@@ -2104,12 +2213,13 @@ impl Connection {
             exec,
             env,
             cache,
+            home,
             took_transient,
             cache_text,
             ..
         } = run;
         drop(env);
-        cache.recycle(exec);
+        cache.recycle(exec, Some(home));
         if took_transient && let Backend::Write(w) = &*self.backend {
             w.end_autocommit_read();
         }

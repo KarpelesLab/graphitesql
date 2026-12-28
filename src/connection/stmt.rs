@@ -792,7 +792,7 @@ impl<'c> Statement<'c> {
             // judged from the program a re-run finds by its text (no parse,
             // no statement lookup), else from the statement.
             (Conn::Mut(c), Kind::Query) => match c.vm_open_fast(sql, slot.hint.as_ref()) {
-                Some(Ok(f)) if c.prog_writes_vtab(f.prog()) => {
+                Some(Ok(f)) if !f.quiet() && c.prog_writes_vtab(f.prog()) => {
                     f.cancel(c);
                     true
                 }
@@ -825,10 +825,14 @@ impl<'c> Statement<'c> {
             return Ok(Rows::new(c, sql, params, Opened::Rows(result), None, 0));
         }
         let conn: &Connection = conn.get();
-        let live = conn.misc.stmt_begin(sql);
         let fast = match fast {
             Some(f) => Some(f),
             None => conn.vm_open_fast(sql, slot.hint.as_ref()),
+        };
+        // Its `sqlite_stmt` entry, unless nothing it runs can see it.
+        let live = match &fast {
+            Some(Ok(f)) if f.quiet() => None,
+            _ => conn.misc.stmt_begin(sql),
         };
         match conn.query_open_with(sql, params, slot, fast) {
             Ok(opened) => Ok(Rows::new(conn, sql, params, opened, live, 0)),

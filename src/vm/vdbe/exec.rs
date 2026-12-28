@@ -142,6 +142,13 @@ struct RowSet {
 }
 
 /// The run-time state of one execution of a [`Vdbe`] program.
+///
+/// The registers, the cursor slots and the scalar state are fields of the
+/// execution itself (the interpreter loop reaches them directly); the rest
+/// lives in a heap-allocated [`ExecState`] (`s`) that a statement keeps from
+/// one run to the next (as SQLite keeps a `Vdbe` across `sqlite3_reset`): a
+/// run starts from what the previous one left and resets it in place, so
+/// starting and finishing a run moves a few words.
 pub struct VdbeExec<'v> {
     /// The program.
     pub p: &'v Vdbe,
@@ -173,6 +180,17 @@ pub struct VdbeExec<'v> {
     pub reset_changes: Option<i64>,
     /// `cacheCtr`.
     cache_ctr: u32,
+    /// PRNG state for random rowids.
+    rng: u64,
+    /// The rest of the run-time state (kept between runs).
+    pub s: Box<ExecState>,
+}
+
+/// The part of a [`VdbeExec`]'s state that is not reached on every
+/// instruction, kept (reset) between runs of a statement: see
+/// [`VdbeScratch`].
+#[derive(Default)]
+pub struct ExecState {
     /// `OP_Once` flags by instruction address.
     once: Vec<bool>,
     /// `RowSet` objects by register.
@@ -183,8 +201,6 @@ pub struct VdbeExec<'v> {
     st_buf: Vec<u32>,
     /// Scratch unpacked record.
     unpacked: Vec<Mem>,
-    /// PRNG state for random rowids.
-    rng: u64,
     // --- aggregates area (exec_agg) ---
     /// Aggregate contexts (`MEM_Agg`) by accumulator register.
     pub(crate) agg_ctx: Vec<Option<super::exec_agg::AggCtx>>,
@@ -202,25 +218,23 @@ pub struct VdbeExec<'v> {
     spare_cursors: Vec<Option<Box<VdbeCursor>>>,
     /// Virtual-table area: the module cursors (`exec_vtab`).
     pub(crate) vtab: super::exec_vtab::VtabCursors,
+    /// The register array while the state is parked (between runs).
+    parked_mem: Vec<Mem>,
+    /// The (emptied) cursor slot array while the state is parked.
+    parked_slots: Vec<Option<Box<VdbeCursor>>>,
 }
 
-/// The run-time allocations of a finished execution, kept for the next one:
+/// The run-time state of a finished execution, kept for the next one:
 /// `sqlite3_reset` keeps a statement's register array and cursor memory, so
 /// re-running a prepared statement allocates nothing in the steady state.
-/// Nothing in it is specific to one program — [`VdbeExec::with_scratch`]
-/// re-initialises every register and cursor as a fresh execution would.
+/// [`VdbeExec::into_scratch`] leaves it reset (registers undefined, cursors
+/// released, the per-run state cleared), so that
+/// [`VdbeExec::with_scratch`] only has to size it for the program it runs
+/// next: nothing in it is specific to one program, but a statement that
+/// keeps its own scratch finds it already sized, and its cursor objects (by
+/// slot) on the trees they read last time.
 #[derive(Default)]
-pub struct VdbeScratch {
-    a_mem: Vec<Mem>,
-    cursors: Vec<Option<Box<VdbeCursor>>>,
-    once: Vec<bool>,
-    agg_ctx: Vec<Option<super::exec_agg::AggCtx>>,
-    rec_buf: Vec<u8>,
-    st_buf: Vec<u32>,
-    unpacked: Vec<Mem>,
-    /// The (emptied) cursor slot array, for the next execution's `apCsr`.
-    slots: Vec<Option<Box<VdbeCursor>>>,
-}
+pub struct VdbeScratch(Box<ExecState>);
 
 /// Buffers larger than this are not kept in a [`VdbeScratch`].
 const SCRATCH_MAX_BUF: usize = 4096;
@@ -577,6 +591,47 @@ fn mem_type_name(m: &Mem) -> &'static str {
     }
 }
 
+/// `*slot = v` for a slot that normally holds an empty, unallocated
+/// vector: no drop glue runs for it then.
+#[inline]
+fn park<T>(slot: &mut Vec<T>, v: Vec<T>) {
+    let old = core::mem::replace(slot, v);
+    if old.capacity() == 0 {
+        // Owns no allocation and no element.
+        core::mem::forget(old);
+    }
+}
+
+impl ExecState {
+    /// The state a fresh execution starts from (`sqlite3VdbeRewind`), for
+    /// what the finished run may have left; allocations are kept.
+    fn reset(&mut self) {
+        self.once.fill(false);
+        if !self.rowsets.is_empty() {
+            self.rowsets.clear();
+        }
+        if self.rec_buf.capacity() > SCRATCH_MAX_BUF {
+            self.rec_buf = Vec::new();
+        }
+        self.rec_buf.clear();
+        self.st_buf.clear();
+        if self.unpacked.len() > 64 {
+            self.unpacked = Vec::new();
+        }
+        self.unpacked.clear();
+        if !self.agg_ctx.is_empty() {
+            self.agg_ctx.clear();
+        }
+        self.prog.reset();
+        self.ddl.reset();
+        if !self.eph_dups.is_empty() {
+            self.eph_dups.clear();
+        }
+        self.hook.pre_update = None;
+        self.vtab.reset();
+    }
+}
+
 impl<'v> VdbeExec<'v> {
     /// `sqlite3VdbeMakeReady` + `sqlite3VdbeRewind`.
     pub fn new(p: &'v Vdbe) -> VdbeExec<'v> {
@@ -586,30 +641,22 @@ impl<'v> VdbeExec<'v> {
     /// [`new`](Self::new) reusing the allocations of an earlier execution
     /// (see [`VdbeScratch`]).
     pub fn with_scratch(p: &'v Vdbe, scratch: VdbeScratch) -> VdbeExec<'v> {
-        let VdbeScratch {
-            mut a_mem,
-            cursors: spare_cursors,
-            mut once,
-            mut agg_ctx,
-            mut rec_buf,
-            mut st_buf,
-            mut unpacked,
-            slots: mut cursors,
-        } = scratch;
+        let VdbeScratch(mut s) = scratch;
+        // The registers kept are undefined already (`into_scratch`).
+        let mut a_mem = core::mem::take(&mut s.parked_mem);
         let n_mem = p.n_mem.max(1) as usize;
-        a_mem.truncate(n_mem);
-        for m in &mut a_mem {
-            m.reset();
+        if a_mem.len() != n_mem {
+            a_mem.resize_with(n_mem, Mem::default);
         }
-        a_mem.resize_with(n_mem, Mem::default);
-        cursors.clear();
-        cursors.resize_with(p.n_cursor.max(0) as usize, || None);
-        once.clear();
-        once.resize(p.a_op.len(), false);
-        agg_ctx.clear();
-        rec_buf.clear();
-        st_buf.clear();
-        unpacked.clear();
+        let mut cursors = core::mem::take(&mut s.parked_slots);
+        let n_cursor = p.n_cursor.max(0) as usize;
+        if cursors.len() != n_cursor {
+            cursors.resize_with(n_cursor, || None);
+        }
+        let n_op = p.a_op.len();
+        if s.once.len() != n_op {
+            s.once.resize(n_op, false);
+        }
         VdbeExec {
             p,
             a_mem,
@@ -625,79 +672,53 @@ impl<'v> VdbeExec<'v> {
             n_fk_constraint: 0,
             reset_changes: None,
             cache_ctr: CACHE_CTR_START,
-            once,
-            rowsets: BTreeMap::new(),
-            rec_buf,
-            st_buf,
-            unpacked,
             rng: 0x2545_f491_4f6c_dd1d,
-            agg_ctx,
-            prog: program::ProgramState::default(),
-            ddl: super::exec_ddl::DdlExec::default(),
-            eph_dups: BTreeMap::new(),
-            hook: super::exec_hook::HookState::default(),
-            spare_cursors,
-            vtab: Default::default(),
+            s,
         }
     }
 
-    /// The allocations to keep for the next execution (`sqlite3_reset`):
+    /// The state to keep for the next execution (`sqlite3_reset`), reset:
     /// `None` when the program stopped inside a trigger sub-program (whose
     /// frame owns the registers then). Cursors are closed first.
     pub fn into_scratch(self) -> Option<VdbeScratch> {
-        if self.prog.depth() != 0 {
+        if self.s.prog.depth() != 0 {
             return None;
         }
         let VdbeExec {
             mut a_mem,
             mut cursors,
-            spare_cursors,
-            once,
-            mut agg_ctx,
-            mut rec_buf,
-            st_buf,
-            mut unpacked,
+            mut s,
             ..
         } = self;
+        // `releaseMemArray`.
         for m in &mut a_mem {
             if m.z.capacity() > SCRATCH_MAX_BUF {
                 m.z = Vec::new();
             }
+            m.reset();
         }
-        let mut kept = spare_cursors;
-        if kept.len() < cursors.len() {
-            kept.resize_with(cursors.len(), || None);
+        // `closeAllCursors`: the cursor objects are kept by slot.
+        let st = &mut *s;
+        if st.spare_cursors.len() < cursors.len() {
+            st.spare_cursors.resize_with(cursors.len(), || None);
         }
-        for (i, c) in cursors.drain(..).enumerate() {
-            if let Some(mut c) = c {
+        for (c, kept) in cursors.iter_mut().zip(st.spare_cursors.iter_mut()) {
+            if let Some(mut c) = c.take() {
                 c.release();
-                kept[i] = Some(c);
+                *kept = Some(c);
             }
         }
-        agg_ctx.clear();
-        if rec_buf.capacity() > SCRATCH_MAX_BUF {
-            rec_buf = Vec::new();
-        }
-        if unpacked.len() > 64 {
-            unpacked = Vec::new();
-        }
-        unpacked.clear();
-        Some(VdbeScratch {
-            a_mem,
-            cursors: kept,
-            once,
-            agg_ctx,
-            rec_buf,
-            st_buf,
-            unpacked,
-            slots: cursors,
-        })
+        st.reset();
+        // The parked arrays were taken by `with_scratch`: nothing to drop.
+        park(&mut st.parked_mem, a_mem);
+        park(&mut st.parked_slots, cursors);
+        Some(VdbeScratch(s))
     }
 
     /// A cursor object for slot `i`: the recycled one of a previous
     /// execution when there is one.
     fn spare_cursor(&mut self, i: usize) -> Option<Box<VdbeCursor>> {
-        self.spare_cursors.get_mut(i).and_then(Option::take)
+        self.s.spare_cursors.get_mut(i).and_then(Option::take)
     }
 
     /// `allocateCursor` of a b-tree cursor (`OP_OpenRead` / `OP_OpenWrite`),
@@ -894,7 +915,7 @@ impl<'v> VdbeExec<'v> {
         loop {
             // The row-loop opcodes run in the inner loop (exec_hot), which
             // returns here for any other opcode.
-            if self.eph_dups.is_empty()
+            if self.s.eph_dups.is_empty()
                 && let Some(r) = self.exec_hot(a_op, env)?
             {
                 return Ok(r);
@@ -904,7 +925,7 @@ impl<'v> VdbeExec<'v> {
                 .get(pc)
                 .ok_or_else(|| Error::Error("vm: program counter out of range".into()))?;
             self.pc += 1;
-            if !self.eph_dups.is_empty() {
+            if !self.s.eph_dups.is_empty() {
                 self.claim_dup_eph(op)?;
             }
             match op.opcode {
@@ -1084,7 +1105,7 @@ impl<'v> VdbeExec<'v> {
                             m.expand_blob();
                         }
                     }
-                    let mut buf = core::mem::take(&mut self.rec_buf);
+                    let mut buf = core::mem::take(&mut self.s.rec_buf);
                     buf.clear();
                     if self.p.enc > SQLITE_UTF8
                         && (self.a_mem[p1].flags | self.a_mem[p2].flags) & MEM_BLOB != 0
@@ -1096,7 +1117,7 @@ impl<'v> VdbeExec<'v> {
                     }
                     let out = &mut self.a_mem[p3];
                     core::mem::swap(&mut out.z, &mut buf);
-                    self.rec_buf = buf;
+                    self.s.rec_buf = buf;
                     mem_set_type_flag(out, MEM_STR);
                     out.flags |= MEM_TERM;
                 }
@@ -1276,10 +1297,10 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Once => {
-                    if self.once[pc] {
+                    if self.s.once[pc] {
                         self.pc = op.p2;
                     } else {
-                        self.once[pc] = true;
+                        self.s.once[pc] = true;
                     }
                 }
                 OP_If => {
@@ -1500,7 +1521,7 @@ impl<'v> VdbeExec<'v> {
                         *c = None;
                     }
                     // A virtual-table cursor is closed (`xClose`) too.
-                    self.vtab.close(op.p1);
+                    self.s.vtab.close(op.p1);
                 }
                 OP_ColumnsUsed | OP_SeekScan | OP_CursorHint | OP_Noop | OP_Explain
                 | OP_Abortable | OP_ReleaseReg | OP_Trace | OP_DbLock | OP_NoWriter | OP_Expire => {
@@ -1560,15 +1581,15 @@ impl<'v> VdbeExec<'v> {
                     let ki = c.key_info.clone().ok_or_else(corrupt)?;
                     let cur = s.get(s.pos).ok_or_else(corrupt)?;
                     let n_key = p4_int(&op.p4).max(0) as usize;
-                    record_unpack(&ki, cur, &mut self.unpacked);
-                    let res = if self.unpacked[..n_key.min(self.unpacked.len())]
+                    record_unpack(&ki, cur, &mut self.s.unpacked);
+                    let res = if self.s.unpacked[..n_key.min(self.s.unpacked.len())]
                         .iter()
                         .any(|m| m.flags & MEM_NULL != 0)
                     {
                         -1
                     } else {
-                        let n = n_key.min(self.unpacked.len()) as u16;
-                        let mut r = UnpackedRecord::new(&ki, &self.unpacked, n, 0);
+                        let n = n_key.min(self.s.unpacked.len()) as u16;
+                        let mut r = UnpackedRecord::new(&ki, &self.s.unpacked, n, 0);
                         let v = &mut self.a_mem[op.p3 as usize];
                         v.expand_blob();
                         sqlite3_vdbe_record_compare(&v.z, &mut r)
@@ -1743,7 +1764,7 @@ impl<'v> VdbeExec<'v> {
                 OP_RowSetRead => {
                     let r = op.p1 as usize;
                     let val = if self.a_mem[r].flags & MEM_BLOB != 0 {
-                        self.rowsets.get_mut(&r).and_then(|rs| {
+                        self.s.rowsets.get_mut(&r).and_then(|rs| {
                             if rs.read.is_none() {
                                 let mut v = core::mem::take(&mut rs.pending);
                                 v.extend(rs.forest.iter().copied());
@@ -1763,7 +1784,7 @@ impl<'v> VdbeExec<'v> {
                     match val {
                         Some(v) => self.a_mem[op.p3 as usize].set_int(v),
                         None => {
-                            self.rowsets.remove(&r);
+                            self.s.rowsets.remove(&r);
                             self.a_mem[r].set_null();
                             self.pc = op.p2;
                         }
@@ -1829,7 +1850,7 @@ impl<'v> VdbeExec<'v> {
                     // frame (the AUTOINCREMENT counters of the statement).
                     self.a_mem[op.p2 as usize].integerify();
                     let v = self.a_mem[op.p2 as usize].i;
-                    let a = match self.prog.root_mem() {
+                    let a = match self.s.prog.root_mem() {
                         Some(m) => &mut m[op.p1 as usize],
                         None => &mut self.a_mem[op.p1 as usize],
                     };
@@ -2028,9 +2049,9 @@ impl<'v> VdbeExec<'v> {
         if m.flags & MEM_BLOB == 0 {
             m.z.clear();
             m.flags = MEM_BLOB;
-            self.rowsets.insert(reg, RowSet::default());
+            self.s.rowsets.insert(reg, RowSet::default());
         }
-        self.rowsets.entry(reg).or_default()
+        self.s.rowsets.entry(reg).or_default()
     }
 
     #[inline(never)]
@@ -2638,12 +2659,12 @@ impl<'v> VdbeExec<'v> {
         } else {
             let m = &mut self.a_mem[p3];
             m.expand_blob();
-            record_unpack(&ki, &m.z, &mut self.unpacked);
+            record_unpack(&ki, &m.z, &mut self.s.unpacked);
             if op.opcode == OP_NoConflict {
-                take_jump = self.unpacked.iter().any(|m| m.flags & MEM_NULL != 0);
+                take_jump = self.s.unpacked.iter().any(|m| m.flags & MEM_NULL != 0);
             }
-            let nf = self.unpacked.len() as u16;
-            let mut r = UnpackedRecord::new(&ki, &self.unpacked, nf, 0);
+            let nf = self.s.unpacked.len() as u16;
+            let mut r = UnpackedRecord::new(&ki, &self.s.unpacked, nf, 0);
             c.bt.index_moveto(pg, &mut r)?
         };
         c.seek_result = res;
@@ -2685,7 +2706,7 @@ impl<'v> VdbeExec<'v> {
         if op.p3 != 0 {
             // The AUTOINCREMENT counter: inside a trigger frame, a register
             // of the root frame.
-            let m = match self.prog.root_mem() {
+            let m = match self.s.prog.root_mem() {
                 Some(mem) => &mut mem[op.p3 as usize],
                 None => &mut self.a_mem[op.p3 as usize],
             };
@@ -2721,7 +2742,7 @@ impl<'v> VdbeExec<'v> {
     /// `OP_Insert`.
     #[inline(never)]
     fn op_insert(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
-        if self.hook.pre_update.is_some() {
+        if self.s.hook.pre_update.is_some() {
             self.pre_update_insert(op, op.p5 & super::OPFLAG_ISUPDATE != 0);
         }
         if op.p5 & OPFLAG_ISNOOP != 0 {
@@ -2770,7 +2791,7 @@ impl<'v> VdbeExec<'v> {
     /// `OP_Delete`.
     #[inline(never)]
     fn op_delete(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
-        if self.hook.pre_update.is_some() {
+        if self.s.hook.pre_update.is_some() {
             self.pre_update_delete(op, op.p2 as u16 & super::OPFLAG_ISUPDATE != 0, env)?;
         }
         if op.p2 as u16 & OPFLAG_ISNOOP != 0 {
@@ -2789,7 +2810,7 @@ impl<'v> VdbeExec<'v> {
             (c.bt.root, c.eph.is_none())
         };
         // The key of the index entry under the cursor.
-        let mut key_buf = core::mem::take(&mut self.rec_buf);
+        let mut key_buf = core::mem::take(&mut self.s.rec_buf);
         {
             let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
             if !c.bt.is_intkey() {
@@ -2814,7 +2835,7 @@ impl<'v> VdbeExec<'v> {
         } else {
             c.bt.delete_index_entry(wp, &key_buf, &c.colls, &c.descs)?;
         }
-        self.rec_buf = key_buf;
+        self.s.rec_buf = key_buf;
         c.cache_status = CACHE_STALE;
         c.seek_result = 0;
         if op.p2 as u16 & OPFLAG_NCHANGE != 0 {
@@ -2873,7 +2894,7 @@ impl<'v> VdbeExec<'v> {
             &c.descs,
             seek,
             at_entry,
-            &mut self.unpacked,
+            &mut self.s.unpacked,
         )?;
         c.cache_status = CACHE_STALE;
         Ok(())
@@ -2892,7 +2913,7 @@ impl<'v> VdbeExec<'v> {
             (c.bt.root, c.eph.is_none(), res)
         };
         if res == 0 {
-            let mut key_buf = core::mem::take(&mut self.rec_buf);
+            let mut key_buf = core::mem::take(&mut self.s.rec_buf);
             {
                 let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
                 let pg = cur_pg(&c.eph, env.db(c.i_db));
@@ -2905,7 +2926,7 @@ impl<'v> VdbeExec<'v> {
             let wp = write_pager(&mut c.eph, env.db_mut(c.i_db))?;
             c.row.page = None;
             c.bt.delete_index_entry(wp, &key_buf, &c.colls, &c.descs)?;
-            self.rec_buf = key_buf;
+            self.s.rec_buf = key_buf;
         } else {
             // `sqlite3VdbeFindIndexKey` is only for expression indexes (not
             // ported), so a missing key is corruption.

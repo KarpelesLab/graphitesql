@@ -115,6 +115,38 @@ pub struct JournalDb {
     pub can_change: bool,
 }
 
+impl DdlExec {
+    /// The state of a fresh execution ([`Default`]), keeping the
+    /// allocations.
+    pub(super) fn reset(&mut self) {
+        self.auto_commit = true;
+        self.journal_mode = "delete";
+        if self.request.is_some() {
+            self.request = None;
+        }
+        self.schema_changed = false;
+        if !self.stat_accums.is_empty() {
+            self.stat_accums.clear();
+        }
+        self.rename_flags = Default::default();
+        if self.rename_schema.is_some() {
+            self.rename_schema = None;
+        }
+        if !self.journal_dbs.is_empty() {
+            self.journal_dbs.clear();
+        }
+        if !self.journal_changes.is_empty() {
+            self.journal_changes.clear();
+        }
+        if !self.sql_exec.is_empty() {
+            self.sql_exec.clear();
+        }
+        if !self.data_versions.is_empty() {
+            self.data_versions.clear();
+        }
+    }
+}
+
 impl Default for DdlExec {
     fn default() -> DdlExec {
         DdlExec {
@@ -139,8 +171,8 @@ impl VdbeExec<'_> {
     pub(super) fn op_auto_commit(&mut self, op: &VdbeOp) -> Result<StepResult> {
         let desired = op.p1 != 0;
         let rollback = op.p2 != 0;
-        if desired != self.ddl.auto_commit {
-            self.ddl.request = Some(DdlRequest::AutoCommit {
+        if desired != self.s.ddl.auto_commit {
+            self.s.ddl.request = Some(DdlRequest::AutoCommit {
                 auto_commit: desired,
                 rollback,
             });
@@ -193,7 +225,7 @@ impl VdbeExec<'_> {
             });
         }
         let mut args = args.into_iter();
-        self.ddl.request = Some(if def.name == crate::vm::codegen::attach::ATTACH_FUNC {
+        self.s.ddl.request = Some(if def.name == crate::vm::codegen::attach::ATTACH_FUNC {
             DdlRequest::Attach {
                 file: args.next().flatten(),
                 name: args.next().flatten(),
@@ -214,7 +246,7 @@ impl VdbeExec<'_> {
             P4::Static(s) => String::from(*s),
             _ => String::new(),
         };
-        self.ddl.request = Some(DdlRequest::Savepoint { op: op.p1, name });
+        self.s.ddl.request = Some(DdlRequest::Savepoint { op: op.p1, name });
     }
 
     /// `case OP_ReadCookie` of the fields the generic arm does not model:
@@ -236,6 +268,7 @@ impl VdbeExec<'_> {
             v
         } else if op.p3 == BTREE_DATA_VERSION {
             match self
+                .s
                 .ddl
                 .data_versions
                 .get(op.p1 as usize)
@@ -329,7 +362,7 @@ impl VdbeExec<'_> {
             this.rc = 1;
             Err(Error::Error(msg.into()))
         };
-        if !self.ddl.auto_commit {
+        if !self.s.ddl.auto_commit {
             return fail(self, "cannot VACUUM from within a transaction");
         }
         let mut into = None;
@@ -344,15 +377,15 @@ impl VdbeExec<'_> {
             }
             into = Some(String::from_utf8_lossy(&m.z).into_owned());
         }
-        self.ddl.request = Some(DdlRequest::Vacuum { i_db: op.p1, into });
+        self.s.ddl.request = Some(DdlRequest::Vacuum { i_db: op.p1, into });
         Ok(())
     }
 
     /// `case OP_ParseSchema` / `OP_DropTable` / `OP_DropIndex` /
     /// `OP_DropTrigger`: the catalog is re-read by the caller.
     pub(super) fn op_schema_changed(&mut self) {
-        self.ddl.schema_changed = true;
-        self.ddl.rename_schema = None;
+        self.s.ddl.schema_changed = true;
+        self.s.ddl.rename_schema = None;
     }
 
     /// `case OP_Function` of the ALTER TABLE functions of alter.c
@@ -362,7 +395,7 @@ impl VdbeExec<'_> {
             // OP_Function always carries its FuncDef (P4_FUNCCTX).
             return Err(crate::vm::codegen::internal_error("ALTER function call"));
         };
-        let schema = match &self.ddl.rename_schema {
+        let schema = match &self.s.ddl.rename_schema {
             Some(s) => s.clone(),
             None => {
                 let read =
@@ -388,14 +421,14 @@ impl VdbeExec<'_> {
                     crate::vm::rename::RenameDbs::new(schemas, self.p.vtab_db_names.clone())
                         .with_trusted_schema(trusted),
                 );
-                self.ddl.rename_schema = Some(s.clone());
+                self.s.ddl.rename_schema = Some(s.clone());
                 s
             }
         };
         let args: alloc::vec::Vec<crate::value::Value> = (0..*n_arg)
             .map(|i| self.a_mem[(op.p2 + i) as usize].to_value())
             .collect();
-        let v = crate::vm::rename::call(&def.name, &args, &schema, self.ddl.rename_flags)?;
+        let v = crate::vm::rename::call(&def.name, &args, &schema, self.s.ddl.rename_flags)?;
         self.a_mem[op.p3 as usize].set_value(&v);
         Ok(())
     }
@@ -408,7 +441,7 @@ impl VdbeExec<'_> {
             P4::Static(z) => String::from(*z),
             _ => return Err(Error::Error("vm: OP_SqlExec without P4".into())),
         };
-        self.ddl.sql_exec.push((op.p1, op.p2, z));
+        self.s.ddl.sql_exec.push((op.p1, op.p2, z));
         Ok(())
     }
 
@@ -422,10 +455,17 @@ impl VdbeExec<'_> {
         const OFF: usize = 2;
         const MEMORY: usize = 4;
         const WAL: usize = 5;
-        let db = match self.ddl.journal_dbs.get(op.p1 as usize).copied().flatten() {
+        let db = match self
+            .s
+            .ddl
+            .journal_dbs
+            .get(op.p1 as usize)
+            .copied()
+            .flatten()
+        {
             Some(db) => db,
             None if op.p1 == 0 && op.p3 == -1 => JournalDb {
-                mode: self.ddl.journal_mode,
+                mode: self.s.ddl.journal_mode,
                 mem: false,
                 wal_ok: false,
                 can_change: false,
@@ -460,7 +500,7 @@ impl VdbeExec<'_> {
         let mut err = None;
         // Leaving WAL (sqlite3PagerCloseWal + sqlite3BtreeSetVersion) is the
         // caller's, with the change recorded below.
-        if e_new != e_old && (e_old == WAL || e_new == WAL) && !self.ddl.auto_commit {
+        if e_new != e_old && (e_old == WAL || e_new == WAL) && !self.s.ddl.auto_commit {
             err = Some(alloc::format!(
                 "cannot change {} wal mode from within a transaction",
                 if e_new == WAL { "into" } else { "out of" }
@@ -473,7 +513,7 @@ impl VdbeExec<'_> {
             e_new = e_old;
         }
         if e_new != e_old {
-            self.ddl.journal_changes.push((op.p1, NAMES[e_new]));
+            self.s.ddl.journal_changes.push((op.p1, NAMES[e_new]));
         }
         self.a_mem[op.p2 as usize].set_str(NAMES[e_new].as_bytes());
         match err {

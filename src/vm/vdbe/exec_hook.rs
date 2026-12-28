@@ -61,7 +61,7 @@ impl VdbeExec<'_> {
     /// `OP_Delete` of the UPDATE reported it): the new record is register
     /// `p2`, the rowid register `p3`.
     pub(super) fn pre_update_insert(&mut self, op: &VdbeOp, is_update: bool) {
-        let (Some(calls), P4::Table(tab)) = (self.hook.pre_update.as_mut(), &op.p4) else {
+        let (Some(calls), P4::Table(tab)) = (self.s.hook.pre_update.as_mut(), &op.p4) else {
             return;
         };
         if is_update {
@@ -83,7 +83,7 @@ impl VdbeExec<'_> {
             key2: key,
             old: None,
             new: Some(data.z),
-            depth: self.prog.depth(),
+            depth: self.s.prog.depth(),
         });
     }
 
@@ -99,7 +99,7 @@ impl VdbeExec<'_> {
         let P4::Table(tab) = &op.p4 else {
             return Ok(());
         };
-        if self.hook.pre_update.is_none() {
+        if self.s.hook.pre_update.is_none() {
             return Ok(());
         }
         let tab = Rc::clone(tab);
@@ -142,8 +142,8 @@ impl VdbeExec<'_> {
         } else {
             (SQLITE_DELETE, key1, None)
         };
-        let depth = self.prog.depth();
-        if let Some(calls) = self.hook.pre_update.as_mut() {
+        let depth = self.s.prog.depth();
+        if let Some(calls) = self.s.hook.pre_update.as_mut() {
             calls.push(PreUpdate {
                 i_db,
                 op: op_code,

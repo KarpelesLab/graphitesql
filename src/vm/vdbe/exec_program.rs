@@ -88,6 +88,21 @@ pub struct ProgramState {
 }
 
 impl ProgramState {
+    /// The state of a fresh execution, keeping the frame stack's
+    /// allocation (the stack is empty: the program halted in its main
+    /// program).
+    pub(super) fn reset(&mut self) {
+        debug_assert!(self.frames.is_empty());
+        self.frames.clear();
+        self.cur = None;
+        self.n_deferred_cons = 0;
+        self.n_deferred_imm_cons = 0;
+        self.defer_fks = false;
+        self.autocommit = false;
+        self.n_sub_change = 0;
+        self.db_change = None;
+    }
+
     /// `nFrame`: the sub-program nesting depth (`sqlite3_preupdate_depth`).
     pub fn depth(&self) -> usize {
         self.frames.len()
@@ -103,7 +118,7 @@ impl ProgramState {
 impl<'v> VdbeExec<'v> {
     /// The instructions of the program now running (`p->aOp`).
     pub(super) fn cur_ops(&self) -> &'v [VdbeOp] {
-        match self.prog.cur {
+        match self.s.prog.cur {
             None => &self.p.a_op,
             Some(i) => &self.p.a_sub[i].a_op,
         }
@@ -123,31 +138,31 @@ impl<'v> VdbeExec<'v> {
             .get(i_sub)
             .ok_or_else(|| Error::Error("vm: missing sub-program".into()))?;
         // Recursive invocation of triggers is disabled when P5 is set.
-        if op.p5 != 0 && self.prog.frames.iter().any(|f| f.token == prog.token) {
+        if op.p5 != 0 && self.s.prog.frames.iter().any(|f| f.token == prog.token) {
             return Ok(false);
         }
-        if self.prog.frames.len() >= SQLITE_MAX_TRIGGER_DEPTH {
+        if self.s.prog.frames.len() >= SQLITE_MAX_TRIGGER_DEPTH {
             return Err(Error::Error("triggers nested too deep".into()));
         }
         let n_mem = (prog.n_mem + 1).max(1) as usize;
         let mut cursors = Vec::new();
         cursors.resize_with(prog.n_csr.max(0) as usize, || None);
         let frame = VdbeFrame {
-            parent: self.prog.cur,
+            parent: self.s.prog.cur,
             pc,
             a_mem: core::mem::replace(&mut self.a_mem, alloc::vec![Mem::default(); n_mem]),
             cursors: core::mem::replace(&mut self.cursors, cursors),
-            once: core::mem::replace(&mut self.once, alloc::vec![false; prog.a_op.len()]),
-            rowsets: core::mem::take(&mut self.rowsets),
+            once: core::mem::replace(&mut self.s.once, alloc::vec![false; prog.a_op.len()]),
+            rowsets: core::mem::take(&mut self.s.rowsets),
             n_change: self.n_change,
             last_rowid: env.last_insert_rowid.get(),
             token: prog.token,
-            vtab: core::mem::take(&mut self.vtab),
-            n_db_change: self.prog.db_change,
+            vtab: core::mem::take(&mut self.s.vtab),
+            n_db_change: self.s.prog.db_change,
         };
-        self.prog.frames.push(frame);
+        self.s.prog.frames.push(frame);
         self.n_change = 0;
-        self.prog.cur = Some(i_sub);
+        self.s.prog.cur = Some(i_sub);
         self.pc = 0;
         Ok(true)
     }
@@ -155,9 +170,9 @@ impl<'v> VdbeExec<'v> {
     /// The `sqlite3VdbeSetChanges` half of `OP_ResetCount`: inside a
     /// trigger frame, the step's changes count in `total_changes()`.
     pub(super) fn reset_count_program(&mut self) {
-        if self.prog.cur.is_some() {
-            self.prog.n_sub_change += self.n_change;
-            self.prog.db_change = Some(self.n_change);
+        if self.s.prog.cur.is_some() {
+            self.s.prog.n_sub_change += self.n_change;
+            self.s.prog.db_change = Some(self.n_change);
         }
     }
 
@@ -165,6 +180,7 @@ impl<'v> VdbeExec<'v> {
     /// the calling frame into register P2.
     pub(super) fn op_param(&mut self, op: &VdbeOp) -> Result<()> {
         let f = self
+            .s
             .prog
             .frames
             .last()
@@ -192,10 +208,10 @@ impl<'v> VdbeExec<'v> {
         if op.p1 != 0 {
             return Ok(false);
         }
-        let Some(f) = self.prog.frames.pop() else {
+        let Some(f) = self.s.prog.frames.pop() else {
             if self.n_fk_constraint > 0
-                || (self.prog.autocommit
-                    && self.prog.n_deferred_cons + self.prog.n_deferred_imm_cons > 0)
+                || (self.s.prog.autocommit
+                    && self.s.prog.n_deferred_cons + self.s.prog.n_deferred_imm_cons > 0)
             {
                 self.rc = SQLITE_CONSTRAINT_FOREIGNKEY;
                 self.error_action = OE_ABORT;
@@ -208,16 +224,16 @@ impl<'v> VdbeExec<'v> {
             return Ok(false);
         };
         // sqlite3VdbeSetChanges(db, p->nChange) + sqlite3VdbeFrameRestore.
-        self.prog.n_sub_change += self.n_change;
+        self.s.prog.n_sub_change += self.n_change;
         self.n_change = f.n_change;
-        self.prog.db_change = f.n_db_change;
+        self.s.prog.db_change = f.n_db_change;
         env.last_insert_rowid.set(f.last_rowid);
         self.a_mem = f.a_mem;
         self.cursors = f.cursors;
-        self.vtab = f.vtab;
-        self.once = f.once;
-        self.rowsets = f.rowsets;
-        self.prog.cur = f.parent;
+        self.s.vtab = f.vtab;
+        self.s.once = f.once;
+        self.s.rowsets = f.rowsets;
+        self.s.prog.cur = f.parent;
         let caller = self.cur_ops();
         self.pc = if op.p2 as u8 == OE_IGNORE {
             // RAISE(IGNORE): jump to the P2 of the calling OP_Program.
@@ -231,9 +247,9 @@ impl<'v> VdbeExec<'v> {
     /// `OP_FkCounter`.
     pub(super) fn op_fk_counter(&mut self, op: &VdbeOp) {
         if op.p1 != 0 {
-            self.prog.n_deferred_cons += op.p2 as i64;
-        } else if self.prog.defer_fks {
-            self.prog.n_deferred_imm_cons += op.p2 as i64;
+            self.s.prog.n_deferred_cons += op.p2 as i64;
+        } else if self.s.prog.defer_fks {
+            self.s.prog.n_deferred_imm_cons += op.p2 as i64;
         } else {
             self.n_fk_constraint += op.p2 as i64;
         }
@@ -242,9 +258,9 @@ impl<'v> VdbeExec<'v> {
     /// `OP_FkIfZero`: whether to jump to P2.
     pub(super) fn op_fk_if_zero(&self, op: &VdbeOp) -> bool {
         if op.p1 != 0 {
-            self.prog.n_deferred_cons + self.prog.n_deferred_imm_cons == 0
+            self.s.prog.n_deferred_cons + self.s.prog.n_deferred_imm_cons == 0
         } else {
-            self.n_fk_constraint == 0 && self.prog.n_deferred_imm_cons == 0
+            self.n_fk_constraint == 0 && self.s.prog.n_deferred_imm_cons == 0
         }
     }
 
@@ -253,7 +269,7 @@ impl<'v> VdbeExec<'v> {
     /// opening): whether there are any.
     pub(super) fn mark_frame_cursors(&mut self, i_db: i32, root: u32) -> bool {
         let mut found = false;
-        for f in &mut self.prog.frames {
+        for f in &mut self.s.prog.frames {
             for c in f.cursors.iter_mut().flatten() {
                 if c.e_cur_type == super::CURTYPE_BTREE
                     && c.eph.is_none()
@@ -276,7 +292,7 @@ impl<'v> VdbeExec<'v> {
         i_db: i32,
         root: u32,
     ) -> Result<()> {
-        for f in &mut self.prog.frames {
+        for f in &mut self.s.prog.frames {
             for c in f.cursors.iter_mut().flatten() {
                 if c.e_cur_type == super::CURTYPE_BTREE
                     && c.eph.is_none()

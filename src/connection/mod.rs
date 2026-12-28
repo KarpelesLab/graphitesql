@@ -1875,9 +1875,13 @@ impl Connection {
             self.settle_blob_tx()?;
         }
         crate::util::stack::enter();
+        let was_in_tx = self.in_tx;
         self.exec_depth.set(self.exec_depth.get() + 1);
-        let live = self.misc.stmt_begin(sql);
+        // The statement's `sqlite_stmt` entry, registered before it runs
+        // (by `execute_params_inner`, unless nothing it runs can see it).
+        let mut live = None;
         let r = if self.shared_cache.is_some() {
+            live = Some(self.misc.stmt_begin(sql));
             let r = (if self.exec_depth.get() == 1 {
                 self.refresh_schema().map(|_| ())
             } else {
@@ -1885,13 +1889,15 @@ impl Connection {
             })
             .and_then(|()| self.parse_cached(sql))
             .and_then(|stmt| self.shared_cache_admit(&stmt))
-            .and_then(|()| self.execute_params_inner(sql, params, None));
+            .and_then(|()| self.execute_params_inner(sql, params, None, &mut live));
             self.shared_cache_note_schema();
             r
         } else {
-            self.execute_params_inner(sql, params, hint)
+            self.execute_params_inner(sql, params, hint, &mut live)
         };
-        self.misc.stmt_end(live);
+        if let Some(live) = live {
+            self.misc.stmt_end(live);
+        }
         let r = r.map_err(|e| self.classify_constraint(e));
         self.exec_depth.set(self.exec_depth.get() - 1);
         self.shared_cache_end();
@@ -1899,9 +1905,14 @@ impl Connection {
         // behind, so `PRAGMA data_version` does not mistake our own writes for a
         // foreign modification (sqlite's `SQLITE_FCNTL_DATA_VERSION` only tracks
         // *other* connections' commits). A read-only/in-memory backend has a
-        // stable counter, so this is a cheap no-op there.
-        let cc = self.backend.source().commit_token();
-        self.dv_seen_cc.set(Some(cc));
+        // stable counter, so this is a cheap no-op there. A statement run
+        // inside a transaction that it neither started nor ended changes
+        // neither (the change counter is stamped, and a WAL snapshot moves,
+        // only when a transaction commits).
+        if !(was_in_tx && self.in_tx && self.dv_seen_cc.get().is_some()) {
+            let cc = self.backend.source().commit_token();
+            self.dv_seen_cc.set(Some(cc));
+        }
         r.map_err(|e| self.locate_error(sql, e))
     }
 
@@ -1910,9 +1921,13 @@ impl Connection {
         sql: &str,
         params: &Params,
         hint: Option<&mut Option<vm_route::DmlHint>>,
+        live: &mut Option<Option<u64>>,
     ) -> Result<usize> {
-        if let Some(r) = self.vm_dml_fast(sql, params, hint) {
+        if let Some(r) = self.vm_dml_fast(sql, params, hint, live) {
             return r;
+        }
+        if live.is_none() {
+            *live = Some(self.misc.stmt_begin(sql));
         }
         let stmt = self.parse_cached(sql)?;
         let prev_dqs = self.dqs_now.get();

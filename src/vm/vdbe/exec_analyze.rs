@@ -71,7 +71,8 @@ impl VdbeExec<'_> {
         let i = <[u8; 4]>::try_from(m.z.as_slice())
             .map(u32::from_le_bytes)
             .map_err(|_| Error::Error("stat_push: not a StatAccum".into()))?;
-        self.ddl
+        self.s
+            .ddl
             .stat_accums
             .get_mut(i as usize)
             .ok_or_else(|| Error::Error("stat_push: not a StatAccum".into()))
@@ -102,8 +103,8 @@ impl VdbeExec<'_> {
                 n_skip_ahead: 0,
                 an_dlt: alloc::vec![0; n_col],
             };
-            let i = self.ddl.stat_accums.len() as u32;
-            self.ddl.stat_accums.push(acc);
+            let i = self.s.ddl.stat_accums.len() as u32;
+            self.s.ddl.stat_accums.push(acc);
             self.a_mem[op.p3 as usize].set_blob(&i.to_le_bytes());
         } else if func == StatFunc::Push {
             let i_chng = arg(self, 1).max(0) as usize;

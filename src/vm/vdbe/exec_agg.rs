@@ -577,7 +577,7 @@ impl VdbeExec<'_> {
         if self.a_mem.get(p3).is_none_or(|m| m.flags & MEM_AGG == 0) {
             return false;
         }
-        let Some(Some(ctx)) = self.agg_ctx.get_mut(p3) else {
+        let Some(Some(ctx)) = self.s.agg_ctx.get_mut(p3) else {
             return false;
         };
         let n = op.p5 as usize;
@@ -643,18 +643,18 @@ impl VdbeExec<'_> {
             P4::CollSeq(c) => Some(c),
             _ => None,
         });
-        if self.agg_ctx.len() <= p3 {
-            self.agg_ctx.resize_with(p3 + 1, || None);
+        if self.s.agg_ctx.len() <= p3 {
+            self.s.agg_ctx.resize_with(p3 + 1, || None);
         }
-        if self.a_mem[p3].flags & MEM_AGG == 0 || self.agg_ctx[p3].is_none() {
+        if self.a_mem[p3].flags & MEM_AGG == 0 || self.s.agg_ctx[p3].is_none() {
             let mut ctx = AggCtx::new(def, _env)?;
             if let AggCtx::GroupConcat(gc) = &mut ctx {
                 gc.set_enc(self.p.enc);
             }
-            self.agg_ctx[p3] = Some(ctx);
+            self.s.agg_ctx[p3] = Some(ctx);
             self.a_mem[p3].flags = MEM_AGG;
         }
-        let ctx = self.agg_ctx[p3].as_mut().expect("aggregate context");
+        let ctx = self.s.agg_ctx[p3].as_mut().expect("aggregate context");
         let argv = &self.a_mem[p2..p2 + n];
         if op.p1 != 0 {
             ctx.inverse(argv)?;
@@ -677,7 +677,7 @@ impl VdbeExec<'_> {
         let p1 = op.p1 as usize;
         let mut fresh;
         let ctx = if self.a_mem[p1].flags & MEM_AGG != 0
-            && let Some(Some(c)) = self.agg_ctx.get_mut(p1)
+            && let Some(Some(c)) = self.s.agg_ctx.get_mut(p1)
         {
             c
         } else {
@@ -700,7 +700,7 @@ impl VdbeExec<'_> {
             self.a_mem[op.p3 as usize] = out;
         } else {
             // sqlite3VdbeMemFinalize: the context is released.
-            if let Some(c) = self.agg_ctx.get_mut(p1) {
+            if let Some(c) = self.s.agg_ctx.get_mut(p1) {
                 *c = None;
             }
             self.a_mem[p1] = out;
@@ -773,12 +773,12 @@ impl VdbeExec<'_> {
                 ));
             }
         };
-        let group = self.eph_dups.get(&p2).copied().unwrap_or(p2);
+        let group = self.s.eph_dups.get(&p2).copied().unwrap_or(p2);
         let mut c = VdbeCursor::new(CURTYPE_BTREE, -1, n_field, BtCursor::new(root, ki));
         c.is_ephemeral = true;
         c.null_row = true;
         self.alloc_cursor(op.p1, c);
-        self.eph_dups.insert(op.p1 as usize, group);
+        self.s.eph_dups.insert(op.p1 as usize, group);
         Ok(())
     }
 
@@ -790,14 +790,15 @@ impl VdbeExec<'_> {
             return Ok(());
         }
         let cur = op.p1 as usize;
-        let group = match self.eph_dups.get(&cur) {
+        let group = match self.s.eph_dups.get(&cur) {
             Some(g) => *g,
-            None if self.eph_dups.values().any(|g| *g == cur) => cur,
+            None if self.s.eph_dups.values().any(|g| *g == cur) => cur,
             None => return Ok(()),
         };
         let mut members: Vec<usize> = alloc::vec![group];
         members.extend(
-            self.eph_dups
+            self.s
+                .eph_dups
                 .iter()
                 .filter(|(_, g)| **g == group)
                 .map(|(c, _)| *c),
@@ -830,7 +831,7 @@ impl VdbeExec<'_> {
             {
                 self.cursors[to].as_deref_mut().expect("cursor").eph = eph;
             }
-            self.eph_dups.remove(&cur);
+            self.s.eph_dups.remove(&cur);
             return Ok(());
         }
         if op_writes_cursor_p1(op.opcode) {

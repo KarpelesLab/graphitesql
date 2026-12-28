@@ -297,11 +297,11 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Once => {
-                    if self.once[pc] {
+                    if self.s.once[pc] {
                         pc = op.p2 as usize;
                         continue;
                     }
-                    self.once[pc] = true;
+                    self.s.once[pc] = true;
                 }
                 OP_IfNoHope | OP_NoConflict | OP_NotFound | OP_Found => {
                     if tri!(self.op_found_hot(op, env)) {
@@ -553,19 +553,19 @@ impl<'v> VdbeExec<'v> {
                 &mut self.a_mem[p1..p1 + n],
                 self.p.enc,
                 self.min_write_file_format,
-                &mut self.st_buf,
-                &mut self.rec_buf,
+                &mut self.s.st_buf,
+                &mut self.s.rec_buf,
             );
         } else {
             make_record(
                 &mut self.a_mem[p1..p1 + n],
                 self.min_write_file_format,
-                &mut self.st_buf,
-                &mut self.rec_buf,
+                &mut self.s.st_buf,
+                &mut self.s.rec_buf,
             );
         }
         let out = &mut self.a_mem[op.p3 as usize];
-        core::mem::swap(&mut out.z, &mut self.rec_buf);
+        core::mem::swap(&mut out.z, &mut self.s.rec_buf);
         out.flags = MEM_BLOB;
     }
 
@@ -686,7 +686,7 @@ impl<'v> VdbeExec<'v> {
                 Some(rec) => sqlite3_vdbe_idx_rowid(rec)?,
                 None => {
                     let pg = cur_pg(&c.eph, env.db(c.i_db));
-                    c.bt.with_payload(pg, &mut self.rec_buf, sqlite3_vdbe_idx_rowid)??
+                    c.bt.with_payload(pg, &mut self.s.rec_buf, sqlite3_vdbe_idx_rowid)??
                 }
             };
             if op.opcode == OP_DeferredSeek {
@@ -743,7 +743,7 @@ impl<'v> VdbeExec<'v> {
             Some(_) => None,
             None => {
                 let pg = cur_pg(&c.eph, env.db(c.i_db));
-                c.bt.with_payload(pg, &mut self.rec_buf, |buf| {
+                c.bt.with_payload(pg, &mut self.s.rec_buf, |buf| {
                     if buf.is_empty() {
                         return None;
                     }
