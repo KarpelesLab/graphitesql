@@ -52,11 +52,11 @@ passes; Linux release CLIs are static, libc-free `fullrust` builds.
 
 ### 3.1 Performance
 
-- **speedtest1** *(M)* — ≈0.8-1.0x SQLite's wall time, ≈1.47x its user
+- **speedtest1** *(M)* — ≈0.9x SQLite's wall time, ≈1.39x its user
   instructions. Read-only and LIKE tests are at or near parity; bulk-write
-  tests are 1.6-2.1x SQLite's instructions: per-statement overhead
-  (execution state rebuilt each run), b-tree rebalance/defragment, index
-  seeks, the autocommit lock path *(in progress)*.
+  tests are 1.5-2.1x SQLite's instructions: b-tree rebalance (page copies),
+  ephemeral-table inserts, function dispatch by name, REAL-to-text
+  conversion, VACUUM *(in progress)*.
 
 ### 3.2 Storage
 
@@ -68,31 +68,26 @@ passes; Linux release CLIs are static, libc-free `fullrust` builds.
   Until then a graphitesql WAL writer gets BUSY while a sqlite3 WAL
   connection is open, and sqlite3 cannot see graphitesql's WAL readers.
 
-### 3.3 Extensions
+### 3.3 API
 
-- **Authorizer** — `INSERT/DELETE … RETURNING` hands back its rows only
-  after the commit (SQLite: rows first, commit-time callbacks after);
-  `DELETE … RETURNING` on a virtual table skips a DELETE callback.
-- **`unicode` feature** — opt-in full-Unicode `upper()`/`lower()`/`LIKE`
-  folding (kept by decision; the default build folds ASCII only, like
-  sqlite3).
+- `file:` URIs, a hot journal met by a read-only connection, and the
+  read-only fallback for an unwritable file *(in progress)*.
+- `total_changes()`/`changes()` do not count FTS modules' internal
+  statements the way SQLite does.
 
-### 3.4 API
+### 3.4 Testing
 
-- EXPLAIN listings and shared-cache statements run to completion before
-  their rows are handed out (nothing observable depends on it).
+- Coverage guidance for the fuzzers (`tests/fuzz_sql.rs`, differential
+  against sqlite3, and `tests/fuzz_corruption.rs`): a dependency-free,
+  `unsafe`-free counter table behind an opt-in feature.
 
-### 3.5 Testing
-
-- A coverage-guided fuzzer once a no-dependency path exists (today:
-  `tests/fuzz_corruption.rs`, `tests/fuzz_sql.rs`; long campaign
-  *in progress*).
-- The CLI's `.scanstats vm` *(in progress)*.
-
-### 3.6 Decisions
+### 3.5 Decisions
 
 - Huge-argument `sin`/`cos` last-ulp differences vs glibc: accepted
   (2026-12-23); graphitesql does not port glibc's libm.
+- The opt-in `unicode` feature (full-Unicode `upper()`/`lower()`/`LIKE`
+  folding) stays; the default build folds ASCII only, like sqlite3
+  (2026-12-23).
 
 ---
 
