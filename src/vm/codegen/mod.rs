@@ -478,6 +478,8 @@ impl Parse {
         if enc > 1 {
             apply_enc(&mut self.v, enc);
         }
+        self.v.scan = crate::vm::vdbe::scanstatus::ScanState::build(&self.v.a_op, &self.v.a_scan)
+            .map(Rc::new);
         Ok(self.v)
     }
 }

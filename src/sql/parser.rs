@@ -25,7 +25,10 @@ const BP_ADD: u8 = 70;
 const BP_MUL: u8 = 80;
 const BP_CONCAT: u8 = 90;
 const BP_UNARY: u8 = 100;
-const BP_COLLATE: u8 = 110; // postfix COLLATE binds tighter than any operator
+// parse.y: COLLATE binds tighter than every binary operator, but the prefix
+// operators (`-` `+` `~`, BITNOT precedence) bind tighter still:
+// `-x COLLATE c` is `(-x) COLLATE c`.
+const BP_COLLATE: u8 = 95;
 
 /// Parse a SQL string into a list of statements (split on `;`).
 pub fn parse(sql: &str) -> Result<Vec<Statement>> {

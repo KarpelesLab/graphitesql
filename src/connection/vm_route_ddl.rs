@@ -450,6 +450,7 @@ impl Connection {
             data_version: Some(self.vm_data_version()),
             authorizer: Some(&self.authorizer),
         };
+        self.vm_note_scan(prog);
         let mut exec = VdbeExec::new(prog);
         exec.s.ddl.auto_commit = auto_commit;
         // `PRAGMA defer_foreign_keys` inside a transaction: the violations a
@@ -662,6 +663,7 @@ impl Connection {
             row_changes: None,
             aux: self.vm_aux_read(),
         };
+        self.vm_note_scan(&prog);
         let mut exec = VdbeExec::new(&prog);
         exec.s.ddl.journal_mode = self.vm_journal_mode();
         exec.s.ddl.journal_dbs = self.vm_journal_dbs();

@@ -130,6 +130,7 @@ pub use connection::{
     ScalarFunction, SharedCache, UpdateOp,
 };
 pub use error::{Error, Result};
+pub use vm::vdbe::scanstatus::{ScanStatusEntry, ScanStatusReport};
 
 /// The former home of the connection (`crate::connection`), of the built-in
 /// functions (`crate::func`) and of the tree-walking executor, deleted when

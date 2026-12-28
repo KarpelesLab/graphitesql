@@ -18,6 +18,7 @@ pub mod exec_vtab;
 pub mod host;
 pub mod mem;
 pub mod record;
+pub mod scanstatus;
 pub mod vdbeaux;
 
 use crate::vm::schema::{CollSeq, FuncDef, Index, KeyInfo, Table};
@@ -148,6 +149,13 @@ pub struct Vdbe {
     /// The connection's registered virtual-table modules (`db->aModule`),
     /// for an `OP_VCreate` whose module is not one of the VM's own.
     pub app_modules: Option<Rc<crate::vtab::vm_app::AppModules>>,
+    // -- scan status (fields appended at the end) --
+    /// `aScan[]`: the `sqlite3_stmt_scanstatus` entries recorded while
+    /// coding with `SQLITE_StmtScanStatus`.
+    pub a_scan: Vec<scanstatus::ScanStatus>,
+    /// The entries resolved against the finished program, with its
+    /// instruction counters; `None` unless compiled with scan status.
+    pub scan: Option<Rc<scanstatus::ScanState>>,
 }
 
 /// A trigger sub-program (`struct SubProgram`, vdbeInt.h), run by

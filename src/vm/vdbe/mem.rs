@@ -838,10 +838,7 @@ pub fn coll_compare(coll: &CollSeq, a: &[u8], b: &[u8]) -> i32 {
     let o = match &coll.coll {
         Collation::Binary if coll.enc > SQLITE_UTF8 => binary_cmp_enc(a, b, coll.enc),
         Collation::Binary => bytes_cmp(a, b),
-        Collation::NoCase => a
-            .iter()
-            .map(|c| c.to_ascii_lowercase())
-            .cmp(b.iter().map(|c| c.to_ascii_lowercase())),
+        Collation::NoCase => crate::value::nocase_cmp(a, b),
         Collation::RTrim => {
             let t = |s: &[u8]| s.len() - s.iter().rev().take_while(|&&c| c == b' ').count();
             bytes_cmp(&a[..t(a)], &b[..t(b)])

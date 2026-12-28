@@ -2166,7 +2166,7 @@ impl WritePager {
             }
             put32(&mut tbytes, 4, leaf_count - 1);
             self.write_page(trunk, tbytes)?;
-            self.header.freelist_count -= 1;
+            self.header.freelist_count = self.header.freelist_count.wrapping_sub(1);
             // `btreeGetHasContent`: a leaf freed earlier in this transaction
             // keeps its bytes; any other comes back zeroed (PAGER_GET_NOCONTENT).
             let has_content = self
@@ -2187,7 +2187,7 @@ impl WritePager {
             // successor heads the list.
             let next = be32(&tbytes, 0);
             self.header.freelist_trunk = next;
-            self.header.freelist_count -= 1;
+            self.header.freelist_count = self.header.freelist_count.wrapping_sub(1);
             self.overlay.insert(trunk, tbytes);
             Ok(trunk)
         }
@@ -2266,7 +2266,7 @@ impl WritePager {
                 if self.secure_delete {
                     self.write_page(page, vec![0u8; self.page_size])?;
                 }
-                self.header.freelist_count += 1;
+                self.header.freelist_count = self.header.freelist_count.wrapping_add(1); // put4byte(nFree+1)
                 // `btreeSetHasContent`.
                 let n_page = self.page_count.get();
                 let (size, set) = self
@@ -2290,7 +2290,7 @@ impl WritePager {
         put32(&mut nb, 4, 0); // leaf count
         self.write_page(page, nb)?;
         self.header.freelist_trunk = page;
-        self.header.freelist_count += 1;
+        self.header.freelist_count = self.header.freelist_count.wrapping_add(1); // put4byte(nFree+1)
         Ok(())
     }
 
@@ -2349,6 +2349,11 @@ impl WritePager {
         //    bytes (integrity_check never reads an unreferenced slot).
         let mut by_map: BTreeMap<u32, Vec<(u32, PtrmapEntry)>> = BTreeMap::new();
         for (&pgno, &ent) in &want {
+            // A b-tree or freelist that links to page 1 or to a pointer-map
+            // page is corrupt (ptrmapPut: `key==0` / `offset<0`).
+            if pgno < 2 || ptrmap::is_ptrmap_page(usable, pgno) {
+                return Err(Error::Corrupt("database disk image is malformed".into()));
+            }
             let map = ptrmap::ptrmap_pageno(usable, pgno);
             by_map.entry(map).or_default().push((pgno, ent));
         }
@@ -2719,11 +2724,11 @@ impl WritePager {
                 PageType::InteriorTable => {
                     for i in 0..bt.num_cells() {
                         let child = bt.child_pointer(i)?;
-                        want.insert(child, (PtrmapType::Btree, pg));
+                        want_once(want, child, (PtrmapType::Btree, pg))?;
                         stack.push(child);
                     }
                     let r = bt.right_pointer();
-                    want.insert(r, (PtrmapType::Btree, pg));
+                    want_once(want, r, (PtrmapType::Btree, pg))?;
                     stack.push(r);
                 }
                 PageType::InteriorIndex => {
@@ -2731,11 +2736,11 @@ impl WritePager {
                         let ov = bt.index_cell(i, usable)?.payload.overflow;
                         self.record_overflow_chain(ov, pg, want)?;
                         let child = bt.child_pointer(i)?;
-                        want.insert(child, (PtrmapType::Btree, pg));
+                        want_once(want, child, (PtrmapType::Btree, pg))?;
                         stack.push(child);
                     }
                     let r = bt.right_pointer();
-                    want.insert(r, (PtrmapType::Btree, pg));
+                    want_once(want, r, (PtrmapType::Btree, pg))?;
                     stack.push(r);
                 }
             }
@@ -2754,14 +2759,14 @@ impl WritePager {
         if first == 0 {
             return Ok(());
         }
-        want.insert(first, (PtrmapType::Overflow1, holder));
+        want_once(want, first, (PtrmapType::Overflow1, holder))?;
         let mut prev = first;
         let mut cur = {
             let pg = self.read_page(first)?;
             u32::from_be_bytes([pg[0], pg[1], pg[2], pg[3]])
         };
         while cur != 0 {
-            want.insert(cur, (PtrmapType::Overflow2, prev));
+            want_once(want, cur, (PtrmapType::Overflow2, prev))?;
             let pg = self.read_page(cur)?;
             prev = cur;
             cur = u32::from_be_bytes([pg[0], pg[1], pg[2], pg[3]]);
@@ -2774,20 +2779,23 @@ impl WritePager {
     fn walk_freelist_ptrmap(&self, want: &mut BTreeMap<u32, PtrmapEntry>) -> Result<()> {
         let mut trunk = self.header.freelist_trunk;
         let mut guard = 0u32;
-        let cap = self.header.freelist_count + 8;
+        let cap = self.header.freelist_count.saturating_add(8);
         while trunk != 0 {
             guard += 1;
             if guard > cap {
                 return Err(Error::Corrupt("freelist trunk cycle".into()));
             }
-            want.insert(trunk, (PtrmapType::FreePage, 0));
+            want_once(want, trunk, (PtrmapType::FreePage, 0))?;
             let tb = self.read_page(trunk)?;
             let next = u32::from_be_bytes([tb[0], tb[1], tb[2], tb[3]]);
             let leaf_count = u32::from_be_bytes([tb[4], tb[5], tb[6], tb[7]]);
+            if leaf_count as usize > self.usable_size() / 4 - 2 {
+                return Err(corrupt_ptrmap());
+            }
             for i in 0..leaf_count as usize {
                 let idx = 8 + 4 * i;
                 let leaf = u32::from_be_bytes([tb[idx], tb[idx + 1], tb[idx + 2], tb[idx + 3]]);
-                want.insert(leaf, (PtrmapType::FreePage, 0));
+                want_once(want, leaf, (PtrmapType::FreePage, 0))?;
             }
             trunk = next;
         }
@@ -2912,6 +2920,8 @@ impl WritePager {
     /// Atomically flush all staged changes to the database file.
     pub fn commit(&mut self) -> Result<()> {
         if self.overlay.is_empty() {
+            // A read-only transaction still ends its savepoints.
+            self.savepoints.clear();
             self.release_locks();
             return Ok(());
         }
@@ -4798,6 +4808,20 @@ fn write_empty_leaf_header(page: &mut [u8], offset: usize, page_size: u32) {
     page[offset + 5] = (ccs >> 8) as u8;
     page[offset + 6] = ccs as u8;
     page[offset + 7] = 0; // fragmented free bytes
+}
+
+/// The `SQLITE_CORRUPT` of a b-tree / overflow / freelist walk.
+fn corrupt_ptrmap() -> Error {
+    Error::Corrupt("database disk image is malformed".into())
+}
+
+/// Record `pgno`'s pointer-map entry; a page reached twice (a cycle, or a
+/// page shared by two trees / chains / the freelist) is corrupt.
+fn want_once(want: &mut BTreeMap<u32, PtrmapEntry>, pgno: u32, ent: PtrmapEntry) -> Result<()> {
+    if want.insert(pgno, ent).is_some() {
+        return Err(corrupt_ptrmap());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

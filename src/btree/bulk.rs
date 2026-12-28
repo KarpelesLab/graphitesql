@@ -40,10 +40,13 @@ fn serialize(
     let ptr_end = hdr + 2 * cells.len();
     let mut content = usable;
     for (i, cell) in cells.iter().enumerate() {
-        if content < cell.len() || content - cell.len() < ptr_end {
+        // A cell takes at least 4 bytes (fillInCell pads a smaller one with
+        // zeros, so that it can become a freeblock).
+        let sz = cell.len().max(4);
+        if content < sz || content - sz < ptr_end {
             return Err(Error::Corrupt("bulk-load page overflow".into()));
         }
-        content -= cell.len();
+        content -= sz;
         buf[content..content + cell.len()].copy_from_slice(cell);
         buf[hdr + 2 * i..hdr + 2 * i + 2].copy_from_slice(&(content as u16).to_be_bytes());
     }
@@ -115,14 +118,14 @@ pub fn bulk_load_table(
             return Err(Error::Corrupt("bulk-load rows out of order".into()));
         }
         let cell = build_leaf_cell(wp, rowid, &rec)?;
-        if used + cell.len() + 2 > leaf_room && !cells.is_empty() {
+        if used + cell.len().max(4) + 2 > leaf_room && !cells.is_empty() {
             let refs: Vec<&[u8]> = cells.iter().map(|c| c.as_slice()).collect();
             let p = sink.write(wp, None, LEAF_TABLE, &refs, None)?;
             level.push((p, last_key.unwrap_or(0)));
             cells.clear();
             used = 0;
         }
-        used += cell.len() + 2;
+        used += cell.len().max(4) + 2;
         cells.push(cell);
         last_key = Some(rowid);
     }
@@ -197,7 +200,7 @@ pub fn bulk_load_index(
             // The previous leaf was flushed; `sep` separates it from this one.
             seps.push(sep);
         }
-        if used + cell.len() + 2 > leaf_room && !cells.is_empty() {
+        if used + cell.len().max(4) + 2 > leaf_room && !cells.is_empty() {
             let refs: Vec<&[u8]> = cells.iter().map(|c| c.as_slice()).collect();
             children.push(sink.write(wp, None, LEAF_INDEX, &refs, None)?);
             flushed = core::mem::take(&mut cells);
@@ -205,7 +208,7 @@ pub fn bulk_load_index(
             pending = Some(cell);
             continue;
         }
-        used += cell.len() + 2;
+        used += cell.len().max(4) + 2;
         cells.push(cell);
     }
     if let Some(last) = pending.take() {

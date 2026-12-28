@@ -592,6 +592,9 @@ impl Connection {
         if self.defensive.get() {
             f |= vm::codegen::vtab::SQLITE_DEFENSIVE;
         }
+        if self.misc.scan_status.get() {
+            f |= vm::planner::where_::SQLITE_StmtScanStatus;
+        }
         // `PRAGMA full_column_names` / `short_column_names` (result-column
         // naming, `sqlite3GenerateColumnNames`).
         {
@@ -704,6 +707,8 @@ impl Connection {
     /// and with `SQLITE_DBCONFIG_TRIGGER_EQP` those of its trigger programs,
     /// each introduced by its `OP_Init`.
     pub(super) fn eqp_listing(&self, prog: &Vdbe) -> QueryResult {
+        // (Its scan status, never run, is what `.scanstats` shows.)
+        self.vm_note_scan(prog);
         let triggers = self.misc.trigger_eqp.get();
         let rows = if triggers {
             prog.list()
@@ -764,6 +769,44 @@ impl Connection {
     #[doc(hidden)]
     pub fn trigger_eqp(&self) -> bool {
         self.misc.trigger_eqp.get()
+    }
+
+    /// `sqlite3_db_config(SQLITE_DBCONFIG_STMT_SCANSTATUS)`: the statements
+    /// prepared from now on keep `sqlite3_stmt_scanstatus_v2()` counters
+    /// (see [`Statement::scan_status`](super::stmt::Statement::scan_status)
+    /// and [`last_scan_status`](Self::last_scan_status)).
+    pub fn set_stmt_scanstatus(&self, on: bool) {
+        self.misc.scan_status.set(on);
+    }
+
+    /// The `SQLITE_DBCONFIG_STMT_SCANSTATUS` setting.
+    pub fn stmt_scanstatus(&self) -> bool {
+        self.misc.scan_status.get()
+    }
+
+    /// The scan status of the last statement compiled with
+    /// [`set_stmt_scanstatus`](Self::set_stmt_scanstatus) on that ran
+    /// (whichever way it was run), as `sqlite3_stmt_scanstatus_v2` would
+    /// report it for that statement: every entry (`SQLITE_SCANSTAT_COMPLEX`)
+    /// and the statement's total cycles. `None` if there is none.
+    pub fn last_scan_status(&self) -> Option<crate::ScanStatusReport> {
+        self.misc
+            .last_scan
+            .borrow()
+            .as_deref()
+            .map(crate::ScanStatusReport::of)
+    }
+
+    /// Forget the [`last_scan_status`](Self::last_scan_status).
+    pub fn clear_last_scan_status(&self) {
+        self.misc.last_scan.borrow_mut().take();
+    }
+
+    /// Note that `prog` runs (its scan status becomes the last one).
+    pub(super) fn vm_note_scan(&self, prog: &Vdbe) {
+        if let Some(s) = &prog.scan {
+            *self.misc.last_scan.borrow_mut() = Some(Rc::clone(s));
+        }
     }
 
     /// [`vm_compile`](Self::vm_compile) for an `EXPLAIN` (`pParse->explain`).
@@ -923,6 +966,7 @@ impl Connection {
             row_changes: None,
             aux: self.vm_aux_read(),
         };
+        self.vm_note_scan(prog);
         let mut exec = match cache {
             Some(c) => c.exec(prog, None),
             None => VdbeExec::new(prog),
@@ -1181,6 +1225,7 @@ impl Connection {
         if !matches!(*self.backend, Backend::Write(_)) {
             return Some(Err(readonly()));
         }
+        self.vm_note_scan(&prog);
         let mut exec = match &cache {
             Some(c) => c.exec(&prog, scratch.as_deref_mut()),
             None => VdbeExec::new(&prog),
@@ -2163,6 +2208,7 @@ impl Connection {
             row_changes: None,
             aux: self.vm_aux_read(),
         };
+        self.vm_note_scan(prog);
         SelectRun {
             prog,
             exec: cache.exec(prog, Some(&mut *home)),

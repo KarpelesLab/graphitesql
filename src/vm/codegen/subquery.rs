@@ -1320,7 +1320,7 @@ pub fn sqlite3_code_subselect(p: &mut Parse, e: &Expr) -> Result<i32> {
     if !e.has(EP_VarSelect) {
         addr_once = p.v.add_op0(OP_Once);
     }
-    crate::vm::planner::where_::sqlite3_vdbe_explain(
+    let addr_explain = crate::vm::planner::where_::sqlite3_vdbe_explain(
         p,
         1,
         format!(
@@ -1328,6 +1328,12 @@ pub fn sqlite3_code_subselect(p: &mut Parse, e: &Expr) -> Result<i32> {
             if addr_once != 0 { "" } else { "CORRELATED " },
             sel0.sel_id
         ),
+    );
+    crate::vm::planner::where_::sqlite3_vdbe_scan_status_counters(
+        p,
+        addr_explain,
+        addr_explain,
+        -1,
     );
     let mut sel = sel0.clone();
     let n_reg = if e.op == TK_SELECT {
@@ -1372,6 +1378,7 @@ pub fn sqlite3_code_subselect(p: &mut Parse, e: &Expr) -> Result<i32> {
     if addr_once != 0 {
         p.v.jump_here(addr_once);
     }
+    crate::vm::planner::where_::sqlite3_vdbe_scan_status_range(p, addr_explain, addr_explain, -1);
     if dest.e_dest == SRT_Mem && (is_compound || expr_can_return_subtype(&sel.p_e_list.a[0].p_expr))
     {
         p.v.add_op1(OP_ClrSubtype, r_reg);
@@ -2638,7 +2645,8 @@ fn code_materialize(p: &mut Parse, item: &mut SrcItem, sub: &mut Select, name: &
         p.v.noop_comment(format!("materialize {name}"));
     }
     let mut dest = sqlite3_select_dest_init(SRT_EphemTab, item.i_cursor);
-    crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, format!("MATERIALIZE {name}"));
+    let addr_explain =
+        crate::vm::planner::where_::sqlite3_vdbe_explain(p, 1, format!("MATERIALIZE {name}"));
     let addr_start = p.v.current_addr();
     sqlite3_select(p, sub, &mut dest)?;
     // EQP: the ephemeral table of the materialization has its plan line.
@@ -2654,6 +2662,7 @@ fn code_materialize(p: &mut Parse, item: &mut SrcItem, sub: &mut Select, name: &
     }
     p.v.add_op2(OP_Return, reg_return, top_addr + 1);
     p.v.comment(format!("end {name}"));
+    crate::vm::planner::where_::sqlite3_vdbe_scan_status_range(p, addr_explain, addr_explain, -1);
     p.v.jump_here(top_addr);
     p.clear_temp_reg_cache();
     if let Some(u) = &item.cte_use

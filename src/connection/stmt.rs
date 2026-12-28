@@ -625,6 +625,31 @@ impl<'c> Statement<'c> {
             .map(|i| i + 1)
     }
 
+    /// `sqlite3_stmt_scanstatus_v2()`: the per-loop counters of the
+    /// statement's program, when it was prepared with
+    /// [`Connection::set_stmt_scanstatus`] on (`None` otherwise, or before
+    /// it was compiled). The counters add up over the runs until
+    /// [`scan_status_reset`](Self::scan_status_reset).
+    pub fn scan_status(&self) -> Option<crate::ScanStatusReport> {
+        let prog = self
+            .slot
+            .prog_rc()
+            .or(self.slot.hint.as_ref().map(|h| h.prog_rc()))?;
+        prog.scan.as_deref().map(crate::ScanStatusReport::of)
+    }
+
+    /// `sqlite3_stmt_scanstatus_reset()`: zero the counters of
+    /// [`scan_status`](Self::scan_status).
+    pub fn scan_status_reset(&self) {
+        let prog = self
+            .slot
+            .prog_rc()
+            .or(self.slot.hint.as_ref().map(|h| h.prog_rc()));
+        if let Some(s) = prog.and_then(|p| p.scan.as_deref()) {
+            s.reset();
+        }
+    }
+
     /// The result column names and declared types (see
     /// [`Connection::vm_stmt_columns`]).
     fn columns(&self) -> &StmtColumns {

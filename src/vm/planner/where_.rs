@@ -37,11 +37,20 @@ pub fn est_log(n: LogEst) -> LogEst {
     }
 }
 
-/// `sqlite3VdbeExplain`: an `OP_Explain` (only for `EXPLAIN QUERY PLAN`,
-/// `pParse->explain==2`; the reference build does not enable scan status
-/// by default). Returns its address, or 0.
+/// `SQLITE_StmtScanStatus` (`db->flags`): `sqlite3_stmt_scanstatus()`
+/// counters are compiled in (`SQLITE_DBCONFIG_STMT_SCANSTATUS`).
+pub const SQLITE_StmtScanStatus: u32 = 0x0000_0400;
+
+/// `IS_STMT_SCANSTATUS(db)`.
+pub fn is_stmt_scanstatus(p: &Parse) -> bool {
+    p.trig.db_flags & SQLITE_StmtScanStatus != 0
+}
+
+/// `sqlite3VdbeExplain`: an `OP_Explain` (for `EXPLAIN QUERY PLAN`,
+/// `pParse->explain==2`, or when the scan status is compiled in). Returns
+/// its address, or 0.
 pub fn sqlite3_vdbe_explain(p: &mut Parse, b_push: u8, z: String) -> i32 {
-    if p.explain != 2 {
+    if p.explain != 2 && !is_stmt_scanstatus(p) {
         return 0;
     }
     let i_this = p.v.current_addr();
@@ -55,7 +64,85 @@ pub fn sqlite3_vdbe_explain(p: &mut Parse, b_push: u8, z: String) -> i32 {
     if b_push != 0 {
         p.addr_explain = i_this;
     }
+    sqlite3_vdbe_scan_status(p, i_this, -1, -1, 0, None);
     addr
+}
+
+/// `sqlite3VdbeScanStatus`: a new `aScan[]` entry.
+pub fn sqlite3_vdbe_scan_status(
+    p: &mut Parse,
+    addr_explain: i32,
+    addr_loop: i32,
+    addr_visit: i32,
+    n_est: LogEst,
+    z_name: Option<String>,
+) {
+    if is_stmt_scanstatus(p) {
+        p.v.a_scan.push(crate::vm::vdbe::scanstatus::ScanStatus {
+            addr_explain,
+            addr_loop,
+            addr_visit,
+            n_est,
+            z_name,
+            ..Default::default()
+        });
+    }
+}
+
+/// The last `aScan[]` entry of the `OP_Explain` at `addr_explain`.
+fn scan_entry(
+    p: &mut Parse,
+    addr_explain: i32,
+) -> Option<&mut crate::vm::vdbe::scanstatus::ScanStatus> {
+    if !is_stmt_scanstatus(p) {
+        return None;
+    }
+    p.v.a_scan
+        .iter_mut()
+        .rev()
+        .find(|s| s.addr_explain == addr_explain)
+}
+
+/// `sqlite3VdbeScanStatusRange`: instructions `addr_start..=addr_end`
+/// (`addr_end < 0`: up to the last one coded) count towards the cycles
+/// of the entry of `addr_explain`.
+pub fn sqlite3_vdbe_scan_status_range(
+    p: &mut Parse,
+    addr_explain: i32,
+    addr_start: i32,
+    addr_end: i32,
+) {
+    let end = if addr_end < 0 {
+        p.v.current_addr() - 1
+    } else {
+        addr_end
+    };
+    if let Some(s) = scan_entry(p, addr_explain) {
+        for pair in s.a_addr_range.chunks_mut(2) {
+            if pair[0] == 0 {
+                pair[0] = addr_start;
+                pair[1] = end;
+                break;
+            }
+        }
+    }
+}
+
+/// `sqlite3VdbeScanStatusCounters`.
+pub fn sqlite3_vdbe_scan_status_counters(
+    p: &mut Parse,
+    addr_explain: i32,
+    addr_loop: i32,
+    addr_visit: i32,
+) {
+    if let Some(s) = scan_entry(p, addr_explain) {
+        if addr_loop > 0 {
+            s.addr_loop = addr_loop;
+        }
+        if addr_visit > 0 {
+            s.addr_visit = addr_visit;
+        }
+    }
 }
 
 /// `sqlite3VdbeExplainParent`.
@@ -3002,6 +3089,29 @@ pub fn construct_automatic_index(
     });
     w.levels[i_level].w_loop.p_index = Some(idx.clone());
 
+    // explainAutomaticIndex: only for the scan status (never for EXPLAIN
+    // QUERY PLAN, whose output predates it).
+    let mut addr_exp = 0;
+    if is_stmt_scanstatus(p) && p.explain != 2 {
+        let cols: Vec<&str> = idx.ai_column[..idx.n_column as usize - 1]
+            .iter()
+            .map(|&c| tab.a_col[c as usize].name.as_str())
+            .collect();
+        addr_exp = sqlite3_vdbe_explain(
+            p,
+            0,
+            alloc::format!(
+                "CREATE AUTOMATIC INDEX ON {}({}){}",
+                tab.name,
+                cols.join(", "),
+                if p_partial.is_some() {
+                    " WHERE <expr>"
+                } else {
+                    ""
+                }
+            ),
+        );
+    }
     let i_idx_cur = p.n_tab;
     p.n_tab += 1;
     w.levels[i_level].i_idx_cur = i_idx_cur;
@@ -3048,6 +3158,8 @@ pub fn construct_automatic_index(
             level.w_loop.n_eq as i32,
         );
     }
+    let here = p.v.current_addr();
+    sqlite3_vdbe_scan_status_counters(p, addr_exp, addr_exp, here);
     p.v.add_op2(OP_IdxInsert, i_idx_cur, reg_record);
     p.v.change_p5(crate::vm::vdbe::OPFLAG_USESEEKRESULT);
     if p_partial.is_some() {
@@ -3068,6 +3180,7 @@ pub fn construct_automatic_index(
     }
     p.release_temp_reg(reg_record);
     p.v.jump_here(addr_init);
+    sqlite3_vdbe_scan_status_range(p, addr_exp, addr_exp, -1);
     Ok(())
 }
 

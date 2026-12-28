@@ -275,6 +275,11 @@ pub struct sqlite3_stmt {
     prep: Option<crate::connection::stmt::Prepared>,
     /// Backing storage for `sqlite3_column_decltype`'s pointers.
     decltype_scratch: Vec<Option<CString>>,
+    /// The scan status of the program the last run executed
+    /// (`sqlite3_stmt_scanstatus_v2`).
+    scan: Option<alloc::rc::Rc<crate::vm::vdbe::scanstatus::ScanState>>,
+    /// Backing storage for the `SQLITE_SCANSTAT_NAME` / `_EXPLAIN` strings.
+    scan_scratch: Vec<CString>,
 }
 
 /// A VM program in progress for one prepared statement: the run-time state
@@ -1049,6 +1054,8 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         live_id: db_ref.conn.misc.stmt_add(head.trim_start(), false),
         prep: None,
         decltype_scratch: Vec::new(),
+        scan: None,
+        scan_scratch: Vec::new(),
     });
     let mut stmt = stmt;
     // `sqlite3_prepare` compiles the statement: its compile errors fail
@@ -1081,7 +1088,16 @@ fn ensure_executed(stmt: &mut sqlite3_stmt) -> c_int {
     db.conn.misc.stmt_set_busy(stmt.live_id, true);
     let saved = carray_enter(stmt);
     prepared_enter(stmt);
+    db.conn.clear_last_scan_status();
     let rc = ensure_executed_inner(stmt);
+    // The program that ran: the VM stream's, or whichever the connection ran.
+    let scan = match &stmt.vm {
+        Some(run) => run.stream.prog.scan.clone(),
+        None => db.conn.misc.last_scan.borrow().clone(),
+    };
+    if scan.is_some() {
+        stmt.scan = scan;
+    }
     prepared_leave(stmt);
     carray_leave(stmt, saved);
     rc
@@ -4809,6 +4825,10 @@ pub unsafe extern "C" fn sqlite3_db_config(
     } else if onoff == 0 {
         db.dbconfig &= !bit;
     }
+    // SQLITE_DBCONFIG_STMT_SCANSTATUS: sqlite3_stmt_scanstatus() counters.
+    if op == 1018 {
+        db.conn.set_stmt_scanstatus(db.dbconfig & bit != 0);
+    }
     // SQLITE_DBCONFIG_TRIGGER_EQP: EXPLAIN QUERY PLAN lists trigger plans.
     if op == 1008 {
         db.conn.set_trigger_eqp(db.dbconfig & bit != 0);
@@ -4843,3 +4863,109 @@ const DBCONFIG_DEFAULTS: u32 = (1 << (1003 - 1002))
     | (1 << (1020 - 1002))
     | (1 << (1021 - 1002))
     | (1 << (1022 - 1002));
+
+// --- sqlite3_stmt_scanstatus ------------------------------------------------
+
+/// `SQLITE_SCANSTAT_NLOOP`.
+pub const SQLITE_SCANSTAT_NLOOP: c_int = 0;
+/// `SQLITE_SCANSTAT_NVISIT`.
+pub const SQLITE_SCANSTAT_NVISIT: c_int = 1;
+/// `SQLITE_SCANSTAT_EST`.
+pub const SQLITE_SCANSTAT_EST: c_int = 2;
+/// `SQLITE_SCANSTAT_NAME`.
+pub const SQLITE_SCANSTAT_NAME: c_int = 3;
+/// `SQLITE_SCANSTAT_EXPLAIN`.
+pub const SQLITE_SCANSTAT_EXPLAIN: c_int = 4;
+/// `SQLITE_SCANSTAT_SELECTID`.
+pub const SQLITE_SCANSTAT_SELECTID: c_int = 5;
+/// `SQLITE_SCANSTAT_PARENTID`.
+pub const SQLITE_SCANSTAT_PARENTID: c_int = 6;
+/// `SQLITE_SCANSTAT_NCYCLE` (an instruction count here: see
+/// [`crate::vm::vdbe::scanstatus`]).
+pub const SQLITE_SCANSTAT_NCYCLE: c_int = 7;
+/// `SQLITE_SCANSTAT_COMPLEX`.
+pub const SQLITE_SCANSTAT_COMPLEX: c_int = 1;
+
+/// `sqlite3_stmt_scanstatus_v2` (vdbeapi.c): metric `op` of loop `i_scan`
+/// of a statement prepared with `SQLITE_DBCONFIG_STMT_SCANSTATUS` on.
+/// Returns 0 and writes `*p_out` (an `sqlite3_int64`, a `double`, a
+/// `const char*` or an `int`, by `op`), or 1 if there is no such loop.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_scanstatus_v2(
+    p_stmt: *mut sqlite3_stmt,
+    i_scan: c_int,
+    op: c_int,
+    flags: c_int,
+    p_out: *mut c_void,
+) -> c_int {
+    let Some(stmt) = (unsafe { p_stmt.as_mut() }) else {
+        return 1;
+    };
+    if p_out.is_null() || !(SQLITE_SCANSTAT_NLOOP..=SQLITE_SCANSTAT_NCYCLE).contains(&op) {
+        return 1;
+    }
+    let Some(scan) = stmt.scan.clone() else {
+        // No `aScan[]`: only the whole-statement cycles, 0.
+        if i_scan < 0 && op == SQLITE_SCANSTAT_NCYCLE {
+            unsafe { *(p_out as *mut i64) = 0 };
+            return 0;
+        }
+        return 1;
+    };
+    if i_scan < 0 {
+        if op == SQLITE_SCANSTAT_NCYCLE {
+            unsafe { *(p_out as *mut i64) = scan.total_cycles() };
+            return 0;
+        }
+        return 1;
+    }
+    let complex = flags & SQLITE_SCANSTAT_COMPLEX != 0;
+    let Some(e) = scan.entries(complex).into_iter().nth(i_scan as usize) else {
+        return 1;
+    };
+    let mut text = |z: Option<String>| -> *const c_char {
+        match z.and_then(|z| CString::new(z).ok()) {
+            Some(c) => {
+                let ptr = c.as_ptr();
+                stmt.scan_scratch.push(c);
+                ptr
+            }
+            None => core::ptr::null(),
+        }
+    };
+    unsafe {
+        match op {
+            SQLITE_SCANSTAT_NLOOP => *(p_out as *mut i64) = e.n_loop,
+            SQLITE_SCANSTAT_NVISIT => *(p_out as *mut i64) = e.n_visit,
+            SQLITE_SCANSTAT_EST => *(p_out as *mut c_double) = e.est,
+            SQLITE_SCANSTAT_NAME => *(p_out as *mut *const c_char) = text(e.name),
+            SQLITE_SCANSTAT_EXPLAIN => *(p_out as *mut *const c_char) = text(e.explain),
+            SQLITE_SCANSTAT_SELECTID => *(p_out as *mut c_int) = e.select_id,
+            SQLITE_SCANSTAT_PARENTID => *(p_out as *mut c_int) = e.parent_id,
+            _ => *(p_out as *mut i64) = e.n_cycle,
+        }
+    }
+    0
+}
+
+/// `sqlite3_stmt_scanstatus`: [`sqlite3_stmt_scanstatus_v2`] without
+/// `SQLITE_SCANSTAT_COMPLEX`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_scanstatus(
+    p_stmt: *mut sqlite3_stmt,
+    i_scan: c_int,
+    op: c_int,
+    p_out: *mut c_void,
+) -> c_int {
+    unsafe { sqlite3_stmt_scanstatus_v2(p_stmt, i_scan, op, 0, p_out) }
+}
+
+/// `sqlite3_stmt_scanstatus_reset`: zero the counters.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_stmt_scanstatus_reset(p_stmt: *mut sqlite3_stmt) {
+    if let Some(stmt) = unsafe { p_stmt.as_mut() }
+        && let Some(s) = &stmt.scan
+    {
+        s.reset();
+    }
+}

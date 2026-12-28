@@ -2674,3 +2674,151 @@ pub const KEYWORDS: [&str; 147] = [
 pub fn is_keyword(name: &str) -> bool {
     KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(name))
 }
+
+/// `qrfApproxInt64`: `n` with three significant digits and a K/M/G/T/P/E
+/// suffix once it reaches 10000.
+fn approx_int64(out: &mut Vec<u8>, mut n: i64) {
+    const SUFFIX: [u8; 6] = *b"KMGTPE";
+    if n < 0 {
+        n = if n == i64::MIN { i64::MAX } else { -n };
+        out.push(b'-');
+    }
+    if n < 10000 {
+        out.extend_from_slice(format!("{n:4} ").as_bytes());
+        return;
+    }
+    if n >= 9_223_372_036_854_775_800 {
+        out.extend_from_slice(format!("{:.2}E", 1e-18 * n as f64).as_bytes());
+        return;
+    }
+    for i in 1..=18usize {
+        n = (n + 5) / 10;
+        if n < 10000 {
+            let v = n as i32;
+            let s = match i % 3 {
+                0 => format!("{}.{:02}", v / 1000, (v % 1000) / 10),
+                1 => format!("{:2}.{}", v / 100, (v % 100) / 10),
+                _ => format!("{:4}", v / 10),
+            };
+            out.extend_from_slice(s.as_bytes());
+            out.push(SUFFIX[i / 3]);
+            break;
+        }
+    }
+}
+
+/// `qrfStatsHeight`: the depth of entry `i` in the plan tree (1 for a
+/// top-level line).
+fn stats_height(e: &[graphitesql::ScanStatusEntry], i: usize) -> usize {
+    let mut i_pid = e[i].select_id;
+    let mut ret = 1;
+    while i_pid != 0 {
+        let before = i_pid;
+        for x in e {
+            if x.select_id == i_pid {
+                i_pid = x.parent_id;
+            }
+        }
+        ret += 1;
+        // (SQLite would spin on an id no entry has.)
+        if i_pid == before || ret > e.len() + 1 {
+            break;
+        }
+    }
+    ret
+}
+
+/// `.scanstats on|est`: `qrfEqpStats` then `qrfEqpRender` of the
+/// `QRF_STYLE_Stats` / `QRF_STYLE_StatsEst` styles, for the scan status
+/// of the statement that just ran.
+pub fn scan_stats(report: &graphitesql::ScanStatusReport, est: bool) -> Vec<u8> {
+    let e = &report.entries;
+    let mut n_width = 0usize;
+    for i in 0..e.len() {
+        let n = e[i].explain.as_deref().map_or(0, str::len) + stats_height(e, i) * 3;
+        n_width = n_width.max(n);
+    }
+    n_width += 2;
+    let n_total = report.total_cycles;
+    let mut rows: Vec<(i64, i64, Vec<u8>)> = Vec::new();
+    let mut prev_pid = -1;
+    let mut r_est_cum = 1.0f64;
+    for (i, x) in e.iter().enumerate() {
+        if x.parent_id != prev_pid {
+            prev_pid = x.parent_id;
+            r_est_cum = 1.0;
+        }
+        let r_est = x.est;
+        r_est_cum *= r_est;
+        let (id, pid) = (i64::from(x.select_id), i64::from(x.parent_id));
+        if x.n_cycle >= 0 || x.n_loop >= 0 || x.n_visit >= 0 {
+            let mut stats = Vec::new();
+            let mut n_sp = 0;
+            if x.n_cycle >= 0 && n_total > 0 {
+                approx_int64(&mut stats, x.n_cycle);
+                let pct = (100.0 * x.n_cycle as f64 + n_total as f64 / 2.0) / n_total as f64;
+                // `%3.0f`: printf rounds half away from zero.
+                stats.extend_from_slice(format!(" {:3}%", (pct + 0.5).floor() as i64).as_bytes());
+                n_sp = 2;
+            }
+            if x.n_loop >= 0 {
+                stats.resize(stats.len() + n_sp, b' ');
+                approx_int64(&mut stats, x.n_loop);
+                n_sp = 2;
+                if est {
+                    stats.extend_from_slice(b"  ");
+                    approx_int64(&mut stats, (r_est_cum / r_est) as i64);
+                }
+            }
+            if x.n_visit >= 0 {
+                stats.resize(stats.len() + n_sp, b' ');
+                approx_int64(&mut stats, x.n_visit);
+                if est {
+                    stats.extend_from_slice(b"  ");
+                    approx_int64(&mut stats, r_est_cum as i64);
+                }
+            }
+            let w = n_width.saturating_sub(stats_height(e, i) * 3);
+            let mut line = format!("{:<w$} ", x.explain.as_deref().unwrap_or("")).into_bytes();
+            line.extend_from_slice(&stats);
+            rows.push((id, pid, line));
+        } else if let Some(z) = &x.explain {
+            rows.push((id, pid, z.as_bytes().to_vec()));
+        }
+    }
+    // qrfEqpRender(p, nCycle)
+    let mut out = Vec::new();
+    if rows.is_empty() {
+        return out;
+    }
+    if rows[0].2.first() == Some(&b'-') {
+        if rows.len() == 1 {
+            return out;
+        }
+        let first = rows.remove(0);
+        out.extend_from_slice(&first.2[3.min(first.2.len())..]);
+        out.push(b'\n');
+    } else if n_total > 0 {
+        let n_sp = n_width - 2;
+        let pad = |out: &mut Vec<u8>, n: usize| out.resize(out.len() + n, b' ');
+        pad(&mut out, n_sp);
+        if est {
+            out.extend_from_slice(b"Cycles      Loops  (est)  Rows   (est)\n");
+            pad(&mut out, n_sp);
+            out.extend_from_slice(b"----------  ------------  ------------\n");
+        } else {
+            out.extend_from_slice(b"Cycles      Loops  Rows \n");
+            pad(&mut out, n_sp);
+            out.extend_from_slice(b"----------  -----  -----\n");
+        }
+        out.extend_from_slice(b"QUERY PLAN");
+        pad(&mut out, n_sp.saturating_sub(10));
+        approx_int64(&mut out, n_total);
+        out.extend_from_slice(b" 100%\n");
+    } else {
+        out.extend_from_slice(b"QUERY PLAN\n");
+    }
+    let mut prefix = Vec::new();
+    eqp_render_level(&rows, 0, &mut prefix, &mut out);
+    out
+}

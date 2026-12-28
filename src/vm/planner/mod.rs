@@ -447,6 +447,9 @@ pub struct WhereLevel {
     pub addr_first: i32,
     /// `addrBody`.
     pub addr_body: i32,
+    /// `addrVisit`: the first instruction after the loop's start (the
+    /// scan status' "rows visited" counter).
+    pub addr_visit: i32,
     /// `regBignull`.
     pub reg_bignull: i32,
     /// `addrBignull`.
@@ -1044,10 +1047,13 @@ pub fn sqlite3_where_begin(
                 where_::sqlite3_construct_bloom_filter(p, &mut w, ii, not_ready)?;
             }
         }
-        wherecode::sqlite3_where_explain_one_scan(p, &w, ii, wctrl_flags);
+        let addr_explain = wherecode::sqlite3_where_explain_one_scan(p, &w, ii, wctrl_flags);
         w.levels[ii].addr_body = p.v.current_addr();
         not_ready = wherecode::sqlite3_where_code_one_loop_start(p, &mut w, ii, not_ready)?;
         w.i_continue = w.levels[ii].addr_cont;
+        if ws_flags & WHERE_MULTI_OR == 0 && wctrl_flags & WHERE_OR_SUBCLAUSE == 0 {
+            wherecode::sqlite3_where_add_scan_status(p, &w, ii, addr_explain);
+        }
     }
     w.i_end_where = p.v.current_addr();
     Ok(w)
@@ -1080,7 +1086,13 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
         {
             let idx = lp.p_index.clone().expect("indexed loop");
             let n = lp.n_distinct_col as i32;
-            if idx.has_stat1 && n > 0 && idx.ai_row_log_est[n as usize] >= 36 {
+            // (`aiRowLogEst[]` has nColumn+1 slots in SQLite, zero past
+            // nKeyCol: a distinct column count reaching into the rowid
+            // reads 0.)
+            if idx.has_stat1
+                && n > 0
+                && idx.ai_row_log_est.get(n as usize).copied().unwrap_or(0) >= 36
+            {
                 let r1 = p.n_mem + 1;
                 let mut addr_if_null = 0;
                 if level.i_left_join != 0 {
@@ -1298,7 +1310,7 @@ pub fn sqlite3_where_end(p: &mut Parse, mut w: WhereInfo) -> Result<()> {
                 op.p1 = level.i_idx_cur;
             }
         }
-        if rewrite_explain && p.explain_top == 2 {
+        if rewrite_explain && (p.explain_top == 2 || where_::is_stmt_scanstatus(p)) {
             // sqlite3WhereAddExplainText on the loop's OP_Explain.
             let addr = w.levels[i_lvl].addr_body - 1;
             if p.v.get_op(addr).opcode == OP_Explain {

@@ -2043,6 +2043,9 @@ impl Shell {
     fn run_one(&mut self, conn: &mut Connection, sql: &str) -> graphitesql::Result<()> {
         self.trace_begin(conn, sql);
         shellfuncs::statement_start();
+        if self.scanstats != 0 {
+            conn.clear_last_scan_status();
+        }
         let r = self.run_one_inner(conn, sql);
         self.flush_puts();
         self.last_prepare_failed = match &r {
@@ -2050,6 +2053,15 @@ impl Shell {
             Err(e) => prepare_failed(conn, e, sql),
         };
         let ran = !self.last_prepare_failed;
+        // `.scanstats on|est`: the loop counters of the statement, after its
+        // results (shell_exec's QRF_STYLE_Stats pass).
+        if ran
+            && matches!(self.scanstats, 1 | 2)
+            && let Some(report) = conn.last_scan_status()
+        {
+            let bytes = qrf::scan_stats(&report, self.scanstats == 2);
+            let _ = self.out.write_all(&bytes);
+        }
         self.trace_end(ran);
         r
     }

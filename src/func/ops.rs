@@ -106,7 +106,9 @@ pub(crate) fn to_number_strict(v: &Value) -> Option<Value> {
     match v {
         Value::Integer(_) | Value::Real(_) => Some(v.clone()),
         Value::Text(s) => {
-            let t = s.trim();
+            // sqlite3AtoF reads a C string: an embedded NUL ends the text.
+            let full = s.as_str();
+            let t = full.find('\0').map_or(full, |i| &full[..i]).trim();
             if let Ok(i) = t.parse::<i64>() {
                 Some(Value::Integer(i))
             } else {
@@ -178,7 +180,11 @@ pub fn to_number(v: &Value) -> Value {
     match v {
         Value::Integer(_) | Value::Real(_) => v.clone(),
         Value::Null => Value::Null,
-        Value::Text(s) => parse_number(s),
+        // A non-UTF-8 text keeps its numeric (ASCII) prefix, as for a blob.
+        Value::Text(s) => match core::str::from_utf8(s.as_bytes()) {
+            Ok(t) => parse_number(t),
+            Err(_) => parse_number(&String::from_utf8_lossy(s.as_bytes())),
+        },
         // SQLite reads a blob's bytes *as a text string* and applies the same
         // text→number rule (so `abs(x'3132')` is 12, not 0). The numeric prefix
         // is ASCII, so a lossy UTF-8 view preserves it; trailing invalid bytes
@@ -367,7 +373,10 @@ pub fn to_int_value(v: &Value) -> i64 {
     match v {
         Value::Integer(i) => *i,
         Value::Real(r) => *r as i64,
-        Value::Text(s) => parse_int_prefix(s),
+        Value::Text(s) => match core::str::from_utf8(s.as_bytes()) {
+            Ok(t) => parse_int_prefix(t),
+            Err(_) => parse_int_prefix(&String::from_utf8_lossy(s.as_bytes())),
+        },
         Value::Blob(b) => parse_int_prefix(&String::from_utf8_lossy(b)),
         Value::Null => 0,
     }

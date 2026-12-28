@@ -1407,7 +1407,10 @@ pub(super) fn sqlite3_select_aggregate(
             } else {
                 "GROUP BY"
             };
-            crate::vm::planner::where_::sqlite3_vdbe_explain(
+            use crate::vm::planner::where_::{
+                sqlite3_vdbe_scan_status_counters, sqlite3_vdbe_scan_status_range,
+            };
+            let addr_exp = crate::vm::planner::where_::sqlite3_vdbe_explain(
                 p,
                 0,
                 format!("USE TEMP B-TREE FOR {z}"),
@@ -1434,8 +1437,12 @@ pub(super) fn sqlite3_select_aggregate(
             }
             p.agg.agg_info[ai].direct_mode = false;
             let reg_record = p.get_temp_reg();
+            let here = p.v.current_addr();
+            sqlite3_vdbe_scan_status_counters(p, addr_exp, 0, here);
             p.v.add_op3(OP_MakeRecord, reg_base, n_col, reg_record);
             p.v.add_op2(OP_SorterInsert, sorting_idx, reg_record);
+            let at = p.v.current_addr() - 2;
+            sqlite3_vdbe_scan_status_range(p, addr_exp, at, -1);
             p.release_temp_reg(reg_record);
             p.release_temp_range(reg_base, n_col);
             sqlite3_where_end(p, w.take().expect("where"))?;
@@ -1443,10 +1450,14 @@ pub(super) fn sqlite3_select_aggregate(
             p.n_tab += 1;
             p.agg.agg_info[ai].sorting_idx_p_tab = sort_p_tab;
             sort_out = p.get_temp_reg();
+            let here = p.v.current_addr();
+            sqlite3_vdbe_scan_status_counters(p, addr_exp, here, 0);
             p.v.add_op3(OP_OpenPseudo, sort_p_tab, sort_out, n_col);
             p.v.add_op2(OP_SorterSort, sorting_idx, addr_end);
             p.v.comment("GROUP BY sort");
             p.agg.agg_info[ai].use_sorting_idx = true;
+            sqlite3_vdbe_scan_status_range(p, addr_exp, -1, sort_p_tab);
+            sqlite3_vdbe_scan_status_range(p, addr_exp, -1, sorting_idx);
         }
         if !p.wh.p_idx_epr.is_empty() {
             aggregate_convert_indexed_expr_ref_to_column(p, ai);

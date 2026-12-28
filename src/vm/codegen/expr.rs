@@ -39,7 +39,10 @@ pub fn sqlite3_expr_skip_collate(mut e: &Expr) -> &Expr {
 pub fn sqlite3_expr_skip_collate_and_likely(mut e: &Expr) -> &Expr {
     while e.has(EP_Skip | EP_Unlikely) {
         if e.has(EP_Unlikely) {
-            e = &e.x_list.as_ref().expect("likely() argument").a[0].p_expr;
+            match e.x_list.as_ref().and_then(|l| l.a.first()) {
+                Some(it) => e = &it.p_expr,
+                None => break,
+            }
         } else if e.op == TK_COLLATE {
             e = e.left();
         } else {
@@ -2675,7 +2678,9 @@ fn expr_code_between_rest(
 fn register_copy(e: &Expr) -> Expr {
     // A FULL JOIN … USING coalesce() (`SQLITE_AFF_DEFER`) takes its
     // affinity from its first argument: keep the argument list.
-    let deep = e.flags & EP_Collate != 0
+    // likely()/unlikely() (`EP_Unlikely`) are looked through for the
+    // affinity and collating sequence, so they keep their argument too.
+    let deep = e.flags & (EP_Collate | EP_Unlikely) != 0
         || ((e.op == TK_FUNCTION || e.op2 == TK_FUNCTION)
             && e.aff_expr == super::resolve::SQLITE_AFF_DEFER)
         || [e.op, e.op2].iter().any(|&op| {

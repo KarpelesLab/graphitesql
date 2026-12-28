@@ -63,7 +63,17 @@ impl<'v> VdbeExec<'v> {
                 }
             }};
         }
+        // `pOp->nExec++` of the top-level program, when compiled with scan
+        // status.
+        let scan = self
+            .p
+            .scan
+            .as_deref()
+            .filter(|_| core::ptr::eq(a_op.as_ptr(), self.p.a_op.as_ptr()));
         while let Some(op) = a_op.get(pc) {
+            if let Some(s) = scan {
+                s.hit(pc);
+            }
             match op.opcode {
                 OP_Goto | OP_Init => {
                     pc = op.p2 as usize;
@@ -327,7 +337,13 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_ColumnsUsed | OP_SeekScan | OP_CursorHint | OP_Noop | OP_Explain
                 | OP_Abortable | OP_ReleaseReg | OP_Trace => {}
-                _ => break,
+                _ => {
+                    // Run by the full interpreter, which counts it.
+                    if let Some(s) = scan {
+                        s.unhit(pc);
+                    }
+                    break;
+                }
             }
             pc += 1;
         }
@@ -644,12 +660,25 @@ impl<'v> VdbeExec<'v> {
     pub(super) fn op_seek_rowid(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<bool> {
         let m = &self.a_mem[op.p3 as usize];
         let key = if op.opcode == OP_SeekRowid && m.flags & (MEM_INT | MEM_INTREAL) == 0 {
+            // 3.55: a text is given numeric affinity; an integral real
+            // (including -0.0) is the key as is.
             let mut x = m.clone();
-            x.apply_affinity(SQLITE_AFF_NUMERIC);
-            if x.flags & MEM_INT == 0 {
-                return Ok(true);
+            if x.flags & (MEM_STR | MEM_INT | MEM_REAL | MEM_INTREAL) == MEM_STR {
+                x.apply_numeric_affinity(true);
             }
-            x.i
+            if x.flags & MEM_INT != 0 {
+                x.i
+            } else {
+                let r = x.r;
+                if x.flags & MEM_REAL == 0
+                    || r < -9223372036854775808.0
+                    || r > 9223372036854774784.0
+                    || crate::vm::vdbe::mem::sqlite3_real_to_i64(r) as f64 != r
+                {
+                    return Ok(true);
+                }
+                crate::vm::vdbe::mem::sqlite3_real_to_i64(r)
+            }
         } else {
             m.i
         };

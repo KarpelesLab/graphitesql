@@ -392,3 +392,469 @@ fn corrupted_wal_sidecar() {
     rm_db(&p);
     let _ = std::fs::remove_file(&wp);
 }
+
+// ---------------------------------------------------------------------------
+// Seeded random-mutation campaign.
+//
+// Each trial picks one of several base databases (rowid + index + overflow,
+// WITHOUT ROWID with a deep tree and a freelist, auto-vacuum with pointer-map
+// pages, 512-byte pages), applies a handful of random structural mutations
+// (byte / bit / 16- and 32-bit "interesting" values / page copies / zeroed
+// ranges / truncation), then reads AND writes the result inside
+// `catch_unwind`. A panic or a hang is a finding; the mutation list is then
+// minimized (delta debugging, keeping the same panic location) and reported.
+//
+// Knobs (all optional):
+// - `GSQL_FUZZ_SEED`    — first seed (default 1)
+// - `GSQL_FUZZ_ITERS`   — number of trials (default 300)
+// - `GSQL_FUZZ_THREADS` — worker threads (default 4)
+// - `GSQL_FUZZ_OUT`     — directory to write minimized corrupt databases to;
+//                         when set, findings are recorded instead of failing
+// - `GSQL_FUZZ_TRACE`   — print each trial's seed before running it (to name
+//                         the trial behind an uncatchable abort)
+// - `GSQL_FUZZ_DUMP`    — with `GSQL_FUZZ_OUT`, also write every trial's
+//                         database there before running it
+// - `GSQL_FUZZ_HANG_SECS` — a trial running longer is a hang (default 60)
+// ---------------------------------------------------------------------------
+
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+/// Build a base database from `sql` (run through graphitesql) and return
+/// its bytes.
+fn build_from(sql: &str) -> Vec<u8> {
+    let uniq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = fuzz_dir().join(format!("cbase-{uniq}.db"));
+    let p = path.to_string_lossy().into_owned();
+    rm_db(&p);
+    {
+        let mut c = Connection::create(&p).unwrap();
+        c.execute_batch(sql).unwrap();
+    }
+    let data = std::fs::read(&p).unwrap();
+    rm_db(&p);
+    data
+}
+
+fn campaign_bases() -> Vec<Vec<u8>> {
+    // Deterministic pseudo-random blobs, so every base (and so every seed)
+    // is reproducible.
+    let mut rows = String::new();
+    let mut r = Rng::new(0xb10b);
+    for i in 0..400 {
+        let hex: String = (0..(i * 37) % 300)
+            .map(|_| format!("{:02x}", r.next() as u8))
+            .collect();
+        rows += &format!(
+            "INSERT INTO w VALUES ('k{i:04}', {}, x'{hex}', 'v{}');",
+            i % 13,
+            i
+        );
+    }
+    let mut small = String::new();
+    for i in 0..300 {
+        small += &format!(
+            "INSERT INTO s VALUES ({i}, 'text value number {i}', {});",
+            i * 3
+        );
+    }
+    vec![
+        build_base(),
+        build_from(&format!(
+            "CREATE TABLE w(k TEXT PRIMARY KEY, g INT, b BLOB, v TEXT) WITHOUT ROWID;
+             CREATE INDEX wg ON w(g, v);
+             BEGIN; {rows} COMMIT;
+             DELETE FROM w WHERE g IN (3, 7);"
+        )),
+        build_from(&format!(
+            "PRAGMA auto_vacuum = FULL;
+             CREATE TABLE w(k TEXT PRIMARY KEY, g INT, b BLOB, v TEXT);
+             CREATE INDEX wg ON w(g);
+             BEGIN; {rows} COMMIT;
+             DELETE FROM w WHERE g < 5;"
+        )),
+        build_from(&format!(
+            "PRAGMA page_size = 512;
+             CREATE TABLE s(id INTEGER PRIMARY KEY, t TEXT, n INT);
+             CREATE INDEX st ON s(t);
+             CREATE UNIQUE INDEX sn ON s(n DESC);
+             CREATE VIEW sv AS SELECT * FROM s WHERE n > 10;
+             CREATE TRIGGER str AFTER INSERT ON s BEGIN UPDATE s SET n = n + 1 WHERE id = new.id; END;
+             BEGIN; {small} COMMIT;
+             DELETE FROM s WHERE id % 4 = 0;"
+        )),
+    ]
+}
+
+/// One structural mutation, replayable for minimization.
+#[derive(Clone, Debug)]
+enum Mutation {
+    Byte(usize, u8),
+    Bit(usize, u8),
+    U16(usize, u16),
+    U32(usize, u32),
+    CopyPage(usize, usize),
+    Zero(usize, usize),
+    Truncate(usize),
+}
+
+fn gen_mutations(rng: &mut Rng, len: usize, ps: usize) -> Vec<Mutation> {
+    let npages = (len / ps).max(1);
+    let n = 1 + rng.below(6);
+    let mut out = Vec::new();
+    for _ in 0..n {
+        // Bias offsets toward the structurally dense parts: page headers and
+        // cell-pointer arrays, and the file header.
+        let pg = rng.below(npages);
+        let base = pg * ps + if pg == 0 { 100 } else { 0 };
+        let off = match rng.below(4) {
+            0 => base + rng.below(12),
+            1 => base + 8 + rng.below(64),
+            2 => rng.below(100),
+            _ => rng.below(len),
+        }
+        .min(len.saturating_sub(1));
+        let m = match rng.below(10) {
+            0..=2 => Mutation::Byte(off, rng.next() as u8),
+            3 | 4 => Mutation::Bit(off, 1 << rng.below(8)),
+            5 => Mutation::U16(
+                off,
+                *[
+                    0u16,
+                    1,
+                    0xffff,
+                    0x7fff,
+                    0x8000,
+                    ps as u16,
+                    (ps as u16).wrapping_sub(1),
+                    8,
+                ]
+                .get(rng.below(8))
+                .unwrap(),
+            ),
+            6 => Mutation::U32(
+                off,
+                *[
+                    0u32,
+                    1,
+                    2,
+                    3,
+                    npages as u32,
+                    npages as u32 + 1,
+                    0x7fff_ffff,
+                    0xffff_ffff,
+                ]
+                .get(rng.below(8))
+                .unwrap(),
+            ),
+            7 => Mutation::CopyPage(rng.below(npages), rng.below(npages)),
+            8 => Mutation::Zero(off, 1 + rng.below(64)),
+            _ => Mutation::Truncate(ps * (1 + rng.below(npages))),
+        };
+        out.push(m);
+    }
+    out
+}
+
+fn apply(base: &[u8], ms: &[Mutation], ps: usize) -> Vec<u8> {
+    let mut b = base.to_vec();
+    for m in ms {
+        let len = b.len();
+        match *m {
+            Mutation::Byte(o, v) if o < len => b[o] = v,
+            Mutation::Bit(o, v) if o < len => b[o] ^= v,
+            Mutation::U16(o, v) if o + 2 <= len => b[o..o + 2].copy_from_slice(&v.to_be_bytes()),
+            Mutation::U32(o, v) if o + 4 <= len => b[o..o + 4].copy_from_slice(&v.to_be_bytes()),
+            Mutation::CopyPage(s, d) if (s.max(d) + 1) * ps <= len && s != d => {
+                // Keep the file header when overwriting page 1.
+                let skip = if d == 0 { 100 } else { 0 };
+                let src: Vec<u8> = b[s * ps + skip..(s + 1) * ps].to_vec();
+                b[d * ps + skip..(d + 1) * ps].copy_from_slice(&src);
+            }
+            Mutation::Zero(o, n) => {
+                let end = (o + n).min(len);
+                for x in &mut b[o.min(end)..end] {
+                    *x = 0;
+                }
+            }
+            Mutation::Truncate(n) if n < len => b.truncate(n),
+            _ => {}
+        }
+    }
+    b
+}
+
+thread_local! {
+    static LAST_PANIC: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// With `GSQL_FUZZ_TRACE=2`, name each workload statement before running it.
+fn trace_stmt(q: &str) {
+    if std::env::var("GSQL_FUZZ_TRACE").as_deref() == Ok("2") {
+        eprintln!("  STMT {q}");
+    }
+}
+
+/// The read + write workload; `Err(location)` when it panicked.
+fn workload(bytes: &[u8], path: &str) -> Result<(), String> {
+    rm_db(path);
+    std::fs::write(path, bytes).unwrap();
+    let p = path.to_string();
+    let r = catch_unwind(AssertUnwindSafe(move || {
+        let Ok(mut c) = Connection::open(&p) else {
+            return;
+        };
+        for q in [
+            "SELECT 1",
+            "SELECT name, type, tbl_name FROM sqlite_schema",
+            "SELECT * FROM t",
+            "SELECT * FROM t WHERE k = 3",
+            "SELECT * FROM t WHERE id = 10",
+            "SELECT count(*), sum(length(b)) FROM big",
+            "SELECT * FROM w ORDER BY g, v",
+            "SELECT * FROM w WHERE k = 'k0042'",
+            "SELECT g, count(*) FROM w GROUP BY g",
+            "SELECT * FROM w WHERE k > 'k0200' ORDER BY k DESC LIMIT 20",
+            "SELECT * FROM s WHERE t > 'text value number 5' ORDER BY t",
+            "SELECT * FROM sv WHERE n < 100",
+            "SELECT * FROM s WHERE n = 33",
+            "PRAGMA integrity_check",
+            "PRAGMA quick_check",
+            "PRAGMA freelist_count",
+            "PRAGMA page_count",
+        ] {
+            trace_stmt(q);
+            let _ = c.query(q);
+        }
+        for q in [
+            "INSERT INTO t(k, v) VALUES (99, 'new')",
+            "UPDATE t SET v = v || 'x' WHERE k = 2",
+            "DELETE FROM t WHERE id % 3 = 0",
+            "INSERT INTO w VALUES ('zz', 1, zeroblob(3000), 'q')",
+            "UPDATE w SET b = zeroblob(500) WHERE g = 2",
+            "DELETE FROM w WHERE g = 4",
+            "INSERT INTO s(t, n) VALUES ('another', 100000)",
+            "DELETE FROM s WHERE id < 50",
+            "CREATE INDEX IF NOT EXISTS newidx ON t(v)",
+            "DROP INDEX IF EXISTS wg",
+            "PRAGMA integrity_check",
+            "VACUUM",
+            "PRAGMA integrity_check",
+        ] {
+            trace_stmt(q);
+            let _ = c.execute(q);
+        }
+    }));
+    rm_db(path);
+    r.map_err(|_| LAST_PANIC.with(|l| l.borrow().clone()))
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+#[test]
+fn random_mutation_campaign() {
+    let first = env_u64("GSQL_FUZZ_SEED", 1);
+    let iters = env_u64("GSQL_FUZZ_ITERS", 300);
+    let threads = env_u64("GSQL_FUZZ_THREADS", 4).max(1);
+    let out_dir = std::env::var("GSQL_FUZZ_OUT").ok();
+    let trace = std::env::var("GSQL_FUZZ_TRACE").is_ok();
+    let dump = std::env::var("GSQL_FUZZ_DUMP").is_ok();
+    // Record each panic's location (thread-locally) instead of printing it.
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        LAST_PANIC.with(|l| *l.borrow_mut() = format!("{loc}: {msg}"));
+    }));
+    let bases = std::sync::Arc::new(campaign_bases());
+    let next = std::sync::Arc::new(AtomicU64::new(first));
+    let findings = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    // Watchdog: a trial running longer than this is a hang.
+    let limit = std::time::Duration::from_secs(env_u64("GSQL_FUZZ_HANG_SECS", 60));
+    type Slot = std::sync::Mutex<Option<(u64, std::time::Instant, String)>>;
+    let started: std::sync::Arc<Vec<Slot>> =
+        std::sync::Arc::new((0..threads).map(|_| std::sync::Mutex::new(None)).collect());
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let started = started.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                for s in started.iter() {
+                    if let Some((seed, t, desc)) = &*s.lock().unwrap()
+                        && t.elapsed() > limit
+                    {
+                        eprintln!("HANG: corruption trial seed={seed} exceeded {limit:?}: {desc}");
+                        std::process::abort();
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
+    }
+    let mut hs = Vec::new();
+    for w in 0..threads as usize {
+        let (bases, next, findings, out_dir, started) = (
+            bases.clone(),
+            next.clone(),
+            findings.clone(),
+            out_dir.clone(),
+            started.clone(),
+        );
+        hs.push(std::thread::spawn(move || {
+            let path = fuzz_dir()
+                .join(format!("camp-{w}.db"))
+                .to_string_lossy()
+                .into_owned();
+            loop {
+                let seed = next.fetch_add(1, Ordering::Relaxed);
+                if seed >= first + iters {
+                    break;
+                }
+                let mut rng = Rng::new(seed);
+                let bi = rng.below(bases.len());
+                let base = &bases[bi];
+                let ps = page_size_of(base);
+                let ms = gen_mutations(&mut rng, base.len(), ps);
+                if let (Some(d), true) = (&out_dir, dump) {
+                    let _ = std::fs::create_dir_all(d);
+                    let _ = std::fs::write(format!("{d}/trial-{seed}.db"), apply(base, &ms, ps));
+                }
+                if trace {
+                    // An abort (e.g. a huge allocation) cannot be caught: the
+                    // last traced seed of a thread names the culprit.
+                    eprintln!("TRIAL seed={seed} base={bi} mutations={ms:?}");
+                }
+                *started[w].lock().unwrap() = Some((
+                    seed,
+                    std::time::Instant::now(),
+                    format!("base={bi} mutations={ms:?}"),
+                ));
+                let r = workload(&apply(base, &ms, ps), &path);
+                if let Err(loc) = r {
+                    // Minimize: drop mutations while the same panic persists.
+                    let mut cur = ms.clone();
+                    let mut i = 0;
+                    while i < cur.len() {
+                        let mut cand = cur.clone();
+                        cand.remove(i);
+                        if workload(&apply(base, &cand, ps), &path).err().as_deref()
+                            == Some(loc.as_str())
+                        {
+                            cur = cand;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    let desc = format!("seed={seed} base={bi} panic={loc} mutations={cur:?}");
+                    eprintln!("FINDING {desc}");
+                    if let Some(d) = &out_dir {
+                        let _ = std::fs::create_dir_all(d);
+                        let _ =
+                            std::fs::write(format!("{d}/corrupt-{seed}.db"), apply(base, &cur, ps));
+                        let _ = std::fs::write(format!("{d}/corrupt-{seed}.txt"), &desc);
+                    }
+                    findings.lock().unwrap().push(desc);
+                }
+                *started[w].lock().unwrap() = None;
+            }
+        }));
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    std::panic::set_hook(prev);
+    let _ = std::fs::remove_dir_all(fuzz_dir());
+    let f = findings.lock().unwrap();
+    if out_dir.is_none() {
+        assert!(
+            f.is_empty(),
+            "{} corruption finding(s):\n{}",
+            f.len(),
+            f.join("\n")
+        );
+    }
+}
+
+/// Minimized findings of the campaign above, replayed as regressions: each
+/// used to panic, abort or hang and must now just return errors.
+#[test]
+fn campaign_regressions() {
+    use Mutation::*;
+    let bases = campaign_bases();
+    let cases: Vec<(&str, usize, Vec<Mutation>)> = vec![
+        // auto-vacuum switched on in a database without pointer-map pages:
+        // the commit's ptrmap rebuild underflowed on a ptrmap page number.
+        ("ptrmap-underflow", 0, vec![Bit(54, 16)]),
+        // a child-pointer cycle: VACUUM's index cursor descended forever.
+        (
+            "cursor-cycle",
+            1,
+            vec![
+                Byte(70984, 88),
+                Byte(29667, 93),
+                CopyPage(1, 8),
+                U32(25, 22),
+            ],
+        ),
+        // a bogus payload size: a multi-terabyte allocation abort.
+        ("payload-size", 1, vec![Zero(40991, 14), CopyPage(3, 8)]),
+        // a freelist count of 0xffffffff: freeing a page overflowed it.
+        (
+            "freelist-count-wrap",
+            2,
+            vec![U32(36, 4294967295), Byte(32776, 106)],
+        ),
+        // a page shared by two trees: the ptrmap rebuild walked forever.
+        (
+            "ptrmap-walk-cycle",
+            2,
+            vec![
+                CopyPage(2, 18),
+                Bit(82, 4),
+                Byte(65541, 120),
+                CopyPage(4, 11),
+                Bit(85, 128),
+                Byte(86058, 182),
+            ],
+        ),
+    ];
+    let path = fuzz_dir().join("regress.db").to_string_lossy().into_owned();
+    for (tag, bi, ms) in cases {
+        let base = &bases[bi];
+        let ps = page_size_of(base);
+        if let Err(loc) = workload(&apply(base, &ms, ps), &path) {
+            panic!("{tag}: PANICKED at {loc}");
+        }
+    }
+}

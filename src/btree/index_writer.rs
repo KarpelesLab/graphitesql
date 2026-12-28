@@ -355,10 +355,7 @@ fn field_class(st: u64) -> u8 {
 /// Compare two UTF-8 TEXT bodies under a built-in collation.
 fn cmp_text_bytes(x: &[u8], y: &[u8], coll: &Collation) -> Ordering {
     match coll {
-        Collation::NoCase => x
-            .iter()
-            .map(|b| b.to_ascii_lowercase())
-            .cmp(y.iter().map(|b| b.to_ascii_lowercase())),
+        Collation::NoCase => crate::value::nocase_cmp(x, y),
         Collation::RTrim => trim_spaces(x).cmp(trim_spaces(y)),
         _ => x.cmp(y),
     }

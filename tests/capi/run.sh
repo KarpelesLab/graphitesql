@@ -59,3 +59,23 @@ if [ -f "$AMALG/sqlite3.c" ]; then
 else
   echo "api_diff: SQLite amalgamation not cached ($AMALG): oracle half skipped"
 fi
+
+echo "compiling + running scanstatus.c (sqlite3_stmt_scanstatus_v2, differential against SQLite)..."
+"$CC" -Wall -Wextra -Iinclude tests/capi/scanstatus.c -L"$LIB" -lgraphitesql \
+  -o "$LIB/scanstatus"
+LD_LIBRARY_PATH="$LIB" "$LIB/scanstatus" > "$SCRATCH/scan-graphitesql.out"
+if [ -f "$AMALG/sqlite3.c" ]; then
+  SCAN_O="$LIB/sqlite3-oracle-scanstatus.o"
+  if [ ! -f "$SCAN_O" ]; then
+    "$CC" -O1 -c -I"$AMALG" -DSQLITE_ENABLE_STMT_SCANSTATUS \
+      "$AMALG/sqlite3.c" -o "$SCAN_O.tmp$$" && mv "$SCAN_O.tmp$$" "$SCAN_O"
+  fi
+  "$CC" -Wall -Wextra -I"$AMALG" tests/capi/scanstatus.c "$SCAN_O" -lpthread -lm \
+    -o "$LIB/scanstatus_oracle"
+  "$LIB/scanstatus_oracle" > "$SCRATCH/scan-sqlite.out"
+  if ! diff -u "$SCRATCH/scan-sqlite.out" "$SCRATCH/scan-graphitesql.out"; then
+    echo "scanstatus: graphitesql differs from SQLite 3.55.0 (- sqlite, + graphitesql)"
+    exit 1
+  fi
+  echo "scanstatus: identical to SQLite 3.55.0"
+fi

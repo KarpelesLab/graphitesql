@@ -317,6 +317,8 @@ impl Shell {
                         "est" => 2,
                         z => boolean_value(z) as u8,
                     };
+                    self.open_db(conn, false);
+                    conn.set_stmt_scanstatus(self.scanstats != 0);
                     0
                 } else {
                     eprintln!("Usage: .scanstats on|off|est");
@@ -671,6 +673,7 @@ impl Shell {
                     "dqs_ddl" => conn.set_dqs_ddl(v),
                     "defensive" => conn.set_defensive(v),
                     "trigger_eqp" => conn.set_trigger_eqp(v),
+                    "stmt_scanstatus" => conn.set_stmt_scanstatus(v),
                     _ => {}
                 }
                 match self.dbconfig.iter_mut().find(|(k, _)| *k == key) {

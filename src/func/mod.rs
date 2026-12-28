@@ -280,35 +280,11 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             // A *non-UTF-8* text always folds byte-wise ASCII (its invalid bytes
             // preserved) — Unicode case-folding is undefined over invalid bytes, so
             // both feature modes match stock sqlite's byte-wise `tolower` there.
-            if let Value::Text(s) = &v[0]
-                && core::str::from_utf8(s.as_bytes()).is_err()
-            {
-                return Ok(byte_map_text(&v[0], u8::to_ascii_lowercase));
-            }
-            #[cfg(feature = "unicode")]
-            {
-                str_map(&v[0], |s| s.to_lowercase())
-            }
-            #[cfg(not(feature = "unicode"))]
-            {
-                str_map(&v[0], |s| s.to_ascii_lowercase())
-            }
+            case_map(&v[0], false)
         }
         "upper" => {
             arity(lname, args, 1)?;
-            if let Value::Text(s) = &v[0]
-                && core::str::from_utf8(s.as_bytes()).is_err()
-            {
-                return Ok(byte_map_text(&v[0], u8::to_ascii_uppercase));
-            }
-            #[cfg(feature = "unicode")]
-            {
-                str_map(&v[0], |s| s.to_uppercase())
-            }
-            #[cfg(not(feature = "unicode"))]
-            {
-                str_map(&v[0], |s| s.to_ascii_uppercase())
-            }
+            case_map(&v[0], true)
         }
         "trim" | "ltrim" | "rtrim" => {
             // SQLite's trim family takes 1 (string) or 2 (string, chars) arguments.
@@ -1798,24 +1774,30 @@ fn c_text(v: &Value) -> String {
     }
 }
 
-fn str_map(v: &Value, f: impl Fn(&str) -> String) -> Value {
-    match v {
-        Value::Null => Value::Null,
-        other => Value::Text(f(&c_text(other)).into()),
+/// `upper()` / `lower()` (upperFunc / lowerFunc): every byte of the
+/// argument's text form (`sqlite3_value_bytes`, NULs included) is folded.
+fn case_map(v: &Value, upper: bool) -> Value {
+    if matches!(v, Value::Null) {
+        return Value::Null;
     }
-}
-
-/// Map a non-UTF-8 text value byte-by-byte (used by `upper`/`lower` for the
-/// invalid-UTF-8 case, which SQLite folds with a byte-wise `toupper`/`tolower`).
-/// The raw bytes are transformed in place so the invalid bytes are preserved and
-/// only ASCII letters fold, instead of collapsing through a lossy decode.
-fn byte_map_text(v: &Value, f: impl Fn(&u8) -> u8) -> Value {
-    match v {
-        Value::Text(s) => Value::Text(crate::value::Text::from_bytes(
-            s.as_bytes().iter().map(f).collect(),
-        )),
-        _ => v.clone(),
+    let b = eval::text_bytes(v);
+    #[cfg(feature = "unicode")]
+    if let Ok(s) = core::str::from_utf8(&b) {
+        return Value::Text(
+            if upper {
+                s.to_uppercase()
+            } else {
+                s.to_lowercase()
+            }
+            .into(),
+        );
     }
+    let f = if upper {
+        u8::to_ascii_uppercase
+    } else {
+        u8::to_ascii_lowercase
+    };
+    Value::Text(crate::value::Text::from_bytes(b.iter().map(f).collect()))
 }
 
 /// A numeric argument to a math function: `None` for SQL `NULL`, else the value
@@ -2061,7 +2043,12 @@ fn trim_fn(v: &[Value], left: bool, right: bool) -> Value {
     // decode. A unit is trimmed when it byte-equals a unit of the trim set.
     let s = eval::text_bytes(&v[0]);
     let set = if v.len() >= 2 {
-        eval::text_bytes(&v[1])
+        // trimFunc scans the trim set as a C string: it ends at the first NUL.
+        let mut set = eval::text_bytes(&v[1]);
+        if let Some(nul) = set.iter().position(|&b| b == 0) {
+            set.truncate(nul);
+        }
+        set
     } else {
         alloc::vec![b' ']
     };
@@ -2153,53 +2140,64 @@ fn substr(v: &[Value]) -> Result<Value> {
     if matches!(v[0], Value::Null) {
         return Ok(Value::Null);
     }
-    // `substr` of a blob slices bytes and returns a blob; otherwise it slices
-    // characters of the text form and returns text. Both are modelled as a byte
-    // buffer `data` split into units by `bounds`: for a blob each byte is a unit;
-    // for text the units are UTF-8 characters (lenient for non-UTF-8 bytes, so a
-    // byte-backed text slices exactly like SQLite rather than via a lossy decode).
+    // A faithful port of SQLite's `substrFunc` (src/func.c). A blob slices
+    // bytes and returns a blob; anything else slices the characters of its
+    // text form *as a C string* (a NUL ends it) and returns text.
     let blob = matches!(v[0], Value::Blob(_));
     let data: alloc::vec::Vec<u8> = match &v[0] {
         Value::Blob(b) => b.clone(),
         Value::Text(s) => s.as_bytes().to_vec(),
         other => eval::to_text(other).into_bytes(),
     };
-    let bounds: alloc::vec::Vec<usize> = if blob {
-        (0..=data.len()).collect()
-    } else {
-        utf8_unit_boundaries(&data)
+    // `z[i]`, with the C string's NUL terminator past the end.
+    let at = |i: usize| data.get(i).copied().unwrap_or(0);
+    // `SQLITE_SKIP_UTF8`-style step over one character at `i` (stops at the
+    // terminator), or `None` at a NUL.
+    let step = |i: usize| -> Option<usize> {
+        let c = at(i);
+        if c.wrapping_sub(1) < 0x7f {
+            Some(i + 1)
+        } else if c == 0 {
+            None
+        } else {
+            let mut j = i + 1;
+            while at(j) & 0xc0 == 0x80 {
+                j += 1;
+            }
+            Some(j)
+        }
     };
-    // `substr(x, NULL [, …])` returns NULL — a NULL start position propagates
-    // like any other NULL argument (the length already does, below).
-    if matches!(v[1], Value::Null) {
-        return Ok(Value::Null);
-    }
-    let len = (bounds.len() - 1) as i64;
-    // Faithful port of SQLite's `substrFunc` (src/func.c): `p1` is a 1-based
-    // start (negative counts from the end), `p2` a signed length (negative
-    // means "the |p2| units ending at p1"). The default `p2` for the 2-arg form
-    // is the LENGTH limit (1e9), which we clamp to `len` below. All arithmetic
-    // saturates so pathological i64 inputs (e.g. i64::MIN) cannot overflow,
-    // matching SQLite's behaviour where the window collapses to empty or the
-    // whole string.
     let mut p1 = eval::to_int_value(&v[1]);
+    let len: i64 = if blob {
+        data.len() as i64
+    } else if p1 < 0 {
+        let (mut n, mut i) = (0i64, 0usize);
+        while let Some(j) = step(i) {
+            n += 1;
+            i = j;
+        }
+        n
+    } else {
+        0
+    };
     let mut p2 = if v.len() == 3 {
-        // `substr(x, p1, NULL)` returns NULL (the length argument is required
-        // to be non-NULL to produce a value).
         if matches!(v[2], Value::Null) {
             return Ok(Value::Null);
         }
         eval::to_int_value(&v[2])
     } else {
-        1_000_000_000
+        i64::MAX
     };
+    if p1 == 0 && matches!(v[1], Value::Null) {
+        return Ok(Value::Null);
+    }
     if p1 < 0 {
-        p1 = p1.saturating_add(len);
+        p1 += len;
         if p1 < 0 {
             if p2 < 0 {
                 p2 = 0;
-            } else {
-                p2 = p2.saturating_add(p1);
+            } else if v.len() == 3 {
+                p2 += p1;
             }
             p1 = 0;
         }
@@ -2214,19 +2212,40 @@ fn substr(v: &[Value]) -> Result<Value> {
         } else {
             p2 = -p2;
         }
-        p1 = p1.saturating_sub(p2);
+        p1 -= p2;
     }
-    // `p1 >= 0 && p2 >= 0` now holds. Clamp the window to the available units,
-    // then map the unit window back to a byte range via `bounds`.
-    let unit_count = bounds.len() - 1;
-    let start = (p1.max(0) as usize).min(unit_count);
-    let take = (p2.max(0) as usize).min(unit_count - start);
-    let out = data[bounds[start]..bounds[start + take]].to_vec();
+    // `p1 >= 0 && p2 >= 0` now holds.
     if blob {
-        Ok(Value::Blob(out))
-    } else {
-        Ok(Value::Text(crate::value::Text::from_bytes(out)))
+        if p1 >= len {
+            p1 = 0;
+            p2 = 0;
+        } else if p2 > len - p1 {
+            p2 = len - p1;
+        }
+        let (s, n) = (p1 as usize, p2 as usize);
+        return Ok(Value::Blob(data[s..s + n].to_vec()));
     }
+    let mut z = 0usize;
+    while p1 > 0 {
+        match step(z) {
+            Some(j) => z = j,
+            None => break,
+        }
+        p1 -= 1;
+    }
+    let mut z2 = z;
+    while p2 > 0 {
+        match step(z2) {
+            Some(j) => z2 = j,
+            None => break,
+        }
+        p2 -= 1;
+    }
+    let z2 = z2.min(data.len());
+    let z = z.min(z2);
+    Ok(Value::Text(crate::value::Text::from_bytes(
+        data[z..z2].to_vec(),
+    )))
 }
 
 fn instr(v: &[Value]) -> Result<Value> {
@@ -2283,7 +2302,9 @@ fn replace(v: &[Value]) -> Result<Value> {
     // through a lossy decode.
     let s = eval::text_bytes(&v[0]);
     let from = eval::text_bytes(&v[1]);
-    if from.is_empty() {
+    // `zPattern[0]==0`: an empty pattern, or one whose C string is empty
+    // (a leading NUL), returns the subject unchanged.
+    if from.first().is_none_or(|&b| b == 0) {
         return Ok(Value::Text(crate::value::Text::from_bytes(s)));
     }
     if matches!(v[2], Value::Null) {

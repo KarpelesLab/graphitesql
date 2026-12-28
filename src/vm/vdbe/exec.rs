@@ -924,6 +924,11 @@ impl<'v> VdbeExec<'v> {
             let op = a_op
                 .get(pc)
                 .ok_or_else(|| Error::Error("vm: program counter out of range".into()))?;
+            if let Some(s) = &self.p.scan
+                && core::ptr::eq(a_op.as_ptr(), self.p.a_op.as_ptr())
+            {
+                s.hit(pc);
+            }
             self.pc += 1;
             if !self.s.eph_dups.is_empty() {
                 self.claim_dup_eph(op)?;
@@ -1181,7 +1186,20 @@ impl<'v> VdbeExec<'v> {
                 OP_MustBeInt => {
                     let m = &mut self.a_mem[op.p1 as usize];
                     if m.flags & MEM_INT == 0 {
-                        m.apply_affinity(SQLITE_AFF_NUMERIC);
+                        if m.flags & MEM_REAL != 0 {
+                            // 3.55: an integral real (including -0.0) is
+                            // taken as is, without the -0.0 guard of
+                            // sqlite3VdbeIntegerAffinity.
+                            let r = m.r;
+                            if (-9223372036854775808.0..9223372036854775808.0).contains(&r)
+                                && sqlite3_real_to_i64(r) as f64 == r
+                            {
+                                m.i = sqlite3_real_to_i64(r);
+                                mem_set_type_flag(m, MEM_INT);
+                            }
+                        } else {
+                            m.apply_affinity(SQLITE_AFF_NUMERIC);
+                        }
                         if m.flags & MEM_INT == 0 {
                             if op.p2 == 0 {
                                 return Err(Error::Error("datatype mismatch".into()));

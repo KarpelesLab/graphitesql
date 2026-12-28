@@ -132,6 +132,10 @@ pub struct ConnMisc {
     /// loaded, without checking the files' schema cookies first (SQLite
     /// checks them only when the compile fails, `schemaIsValid`).
     pub prep_no_sync: Cell<bool>,
+    /// `SQLITE_DBCONFIG_STMT_SCANSTATUS` (`SQLITE_StmtScanStatus`).
+    pub scan_status: Cell<bool>,
+    /// The scan status of the last program compiled with it that ran.
+    pub last_scan: RefCell<Option<Rc<crate::vm::vdbe::scanstatus::ScanState>>>,
 }
 
 /// See [`ConnMisc::preauth`].

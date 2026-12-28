@@ -312,6 +312,19 @@ pub fn cmp_text(x: &str, y: &str, coll: Collation) -> Ordering {
 /// Compare two UTF-8 byte strings under `coll` (the crate's single text
 /// comparison; the built-ins never dispatch dynamically).
 #[inline]
+/// `nocaseCollatingFunc`: `sqlite3StrNICmp` over the shorter length — which
+/// stops at a NUL in the first string — then the lengths.
+pub(crate) fn nocase_cmp(x: &[u8], y: &[u8]) -> Ordering {
+    let n = x.len().min(y.len());
+    for i in 0..n {
+        let (a, b) = (x[i].to_ascii_lowercase(), y[i].to_ascii_lowercase());
+        if x[i] == 0 || a != b {
+            return a.cmp(&b);
+        }
+    }
+    x.len().cmp(&y.len())
+}
+
 pub(crate) fn cmp_text_bytes(x: &[u8], y: &[u8], coll: &Collation) -> Ordering {
     match coll {
         Collation::Binary => x.cmp(y),
@@ -324,10 +337,7 @@ pub(crate) fn cmp_text_bytes(x: &[u8], y: &[u8], coll: &Collation) -> Ordering {
         // keys mixing letters with those punctuation bytes, and — because
         // NOCASE builds on-disk index keys — wrote NOCASE indexes in an order
         // sqlite considers malformed. Equality is unaffected either way.
-        Collation::NoCase => x
-            .iter()
-            .map(|b| b.to_ascii_lowercase())
-            .cmp(y.iter().map(|b| b.to_ascii_lowercase())),
+        Collation::NoCase => nocase_cmp(x, y),
         Collation::RTrim => {
             let t = |s: &'_ [u8]| s.len() - s.iter().rev().take_while(|&&b| b == b' ').count();
             x[..t(x)].cmp(&y[..t(y)])

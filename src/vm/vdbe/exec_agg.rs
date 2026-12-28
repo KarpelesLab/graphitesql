@@ -230,7 +230,7 @@ impl AggCtx {
             }
             AggCtx::Sum(_, st) => {
                 if argv[0].flags & MEM_NULL == 0 {
-                    st.step(&argv[0].to_value());
+                    st.step(&sum_operand(&argv[0]));
                 }
             }
             AggCtx::GeopolyBBox(acc) => crate::vtab::vm_geopoly::bbox_step(acc, &argv[0]),
@@ -383,7 +383,7 @@ impl AggCtx {
             }
             AggCtx::Sum(_, st) => {
                 if argv[0].flags & MEM_NULL == 0 {
-                    st.inverse(&argv[0].to_value());
+                    st.inverse(&sum_operand(&argv[0]));
                 }
             }
             AggCtx::GroupConcat(gc) => {
@@ -856,5 +856,21 @@ impl VdbeExec<'_> {
             self.cursors[cur].as_deref_mut().expect("cursor").eph = Some(eph);
         }
         Ok(())
+    }
+}
+
+/// What sumStep / sumInverse add for `m`: its `sqlite3_value_numeric_type`
+/// integer, else its `sqlite3_value_double` (the C string's numeric prefix
+/// for a text or blob).
+fn sum_operand(m: &Mem) -> Value {
+    let mut x = Mem::default();
+    x.copy_from(m);
+    if x.flags & MEM_STR != 0 && x.flags & (MEM_INT | MEM_REAL | MEM_INTREAL) == 0 {
+        x.apply_numeric_affinity(false);
+    }
+    if x.flags & MEM_INT != 0 {
+        Value::Integer(x.i)
+    } else {
+        Value::Real(x.real_value())
     }
 }

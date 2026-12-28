@@ -142,6 +142,10 @@ pub(super) struct SortCtx {
     sort_flags: u8,
     /// `pDeferredRowLoad`: deferred row loading info, or `None`.
     p_deferred_row_load: Option<RowLoadInfo>,
+    /// `addrPush`: first instruction that pushes data into the sorter.
+    addr_push: i32,
+    /// `addrPushEnd`: last instruction that pushes data into the sorter.
+    addr_push_end: i32,
 }
 
 impl SortCtx {
@@ -1990,6 +1994,7 @@ fn push_onto_sorter(
     n_data: i32,
     n_prefix_reg: i32,
 ) -> Result<()> {
+    sort.addr_push = p.v.current_addr();
     let b_seq = i32::from(sort.sort_flags & SORTFLAG_UseSorter == 0);
     let n_expr = sort.order_by().n_expr();
     let n_base = n_expr + b_seq + n_data;
@@ -2098,6 +2103,7 @@ fn push_onto_sorter(
         };
         p.v.change_p2(i_skip, to);
     }
+    sort.addr_push_end = p.v.current_addr() - 1;
     Ok(())
 }
 
@@ -2367,7 +2373,14 @@ fn generate_sort_tail(
     } else {
         format!("USE TEMP B-TREE FOR LAST {n_key} TERMS OF ORDER BY")
     };
-    crate::vm::planner::where_::sqlite3_vdbe_explain(p, 0, z);
+    let addr_explain = crate::vm::planner::where_::sqlite3_vdbe_explain(p, 0, z);
+    {
+        use crate::vm::planner::where_::{
+            sqlite3_vdbe_scan_status_counters, sqlite3_vdbe_scan_status_range,
+        };
+        sqlite3_vdbe_scan_status_range(p, addr_explain, sort.addr_push, sort.addr_push_end);
+        sqlite3_vdbe_scan_status_counters(p, addr_explain, addr_explain, sort.addr_push);
+    }
     if sort.label_bk_out != 0 {
         p.v.add_op2(OP_Gosub, sort.reg_return, sort.label_bk_out);
         p.v.goto(addr_break);
@@ -2441,6 +2454,7 @@ fn generate_sort_tail(
         let z = it.z_e_name.clone().unwrap_or_default();
         p.v.comment(z);
     }
+    crate::vm::planner::where_::sqlite3_vdbe_scan_status_range(p, addr_explain, addr_explain, -1);
     match e_dest {
         SRT_Table | SRT_EphemTab => {
             p.v.add_op3(OP_Column, i_sort_tab, n_key + b_seq, reg_row);
@@ -2497,6 +2511,8 @@ fn generate_sort_tail(
     } else {
         p.v.add_op2(OP_Next, i_tab, addr);
     }
+    let last = p.v.current_addr() - 1;
+    crate::vm::planner::where_::sqlite3_vdbe_scan_status_range(p, addr_explain, last, -1);
     if sort.reg_return != 0 {
         p.v.add_op1(OP_Return, sort.reg_return);
     }

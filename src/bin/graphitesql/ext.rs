@@ -466,6 +466,8 @@ impl Shell {
         // no double-quoted string literals (`.dbconfig dqs_dml on` enables).
         conn.set_dqs_dml(false);
         conn.set_dqs_ddl(false);
+        // open_db: SQLITE_DBCONFIG_STMT_SCANSTATUS follows `.scanstats`.
+        conn.set_stmt_scanstatus(self.scanstats != 0);
         self.register_functions(conn);
         if self.open.mode == OPEN_ZIPFILE {
             self.open_zip_table(conn, &name);

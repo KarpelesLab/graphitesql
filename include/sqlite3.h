@@ -455,6 +455,21 @@ int sqlite3_deserialize(sqlite3 *db, const char *zSchema, unsigned char *pData,
 int sqlite3_db_config(sqlite3 *db, int op, ...);
 #endif
 
+#define SQLITE_SCANSTAT_NLOOP    0
+#define SQLITE_SCANSTAT_NVISIT   1
+#define SQLITE_SCANSTAT_EST      2
+#define SQLITE_SCANSTAT_NAME     3
+#define SQLITE_SCANSTAT_EXPLAIN  4
+#define SQLITE_SCANSTAT_SELECTID 5
+#define SQLITE_SCANSTAT_PARENTID 6
+#define SQLITE_SCANSTAT_NCYCLE   7
+#define SQLITE_SCANSTAT_COMPLEX  0x0001
+int sqlite3_stmt_scanstatus(sqlite3_stmt *pStmt, int idx, int iScanStatusOp,
+                            void *pOut);
+int sqlite3_stmt_scanstatus_v2(sqlite3_stmt *pStmt, int idx, int iScanStatusOp,
+                               int flags, void *pOut);
+void sqlite3_stmt_scanstatus_reset(sqlite3_stmt *pStmt);
+
 #ifdef __cplusplus
 }
 #endif

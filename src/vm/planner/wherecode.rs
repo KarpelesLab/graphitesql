@@ -173,7 +173,7 @@ pub fn sqlite3_where_explain_one_scan(
     i_level: usize,
     wctrl_flags: u16,
 ) -> i32 {
-    if p.explain_top != 2 {
+    if p.explain_top != 2 && !super::where_::is_stmt_scanstatus(p) {
         return 0;
     }
     let lp = &w.levels[i_level].w_loop;
@@ -215,6 +215,50 @@ pub fn sqlite3_where_explain_bloom_filter(p: &mut Parse, w: &WhereInfo, i_level:
     let addr = p.v.current_addr();
     let parent = p.addr_explain;
     p.v.add_op4(OP_Explain, addr, parent, 0, P4::Dynamic(s.into_bytes()));
+    let at = p.v.current_addr() - 1;
+    super::where_::sqlite3_vdbe_scan_status(p, at, 0, 0, 0, None);
+}
+
+/// `sqlite3WhereAddScanStatus`: the `aScan[]` entry of loop `i_level`,
+/// whose `OP_Explain` is at `addr_explain`.
+pub fn sqlite3_where_add_scan_status(
+    p: &mut Parse,
+    w: &WhereInfo,
+    i_level: usize,
+    addr_explain: i32,
+) {
+    use super::where_::{sqlite3_vdbe_scan_status, sqlite3_vdbe_scan_status_range};
+    if !super::where_::is_stmt_scanstatus(p) {
+        return;
+    }
+    let lvl = &w.levels[i_level];
+    let lp = &lvl.w_loop;
+    let ws_flags = lp.ws_flags;
+    let item = &w.p_tab_list.a[lvl.i_from as usize];
+    let (z_obj, via_coroutine) = match &lp.p_index {
+        Some(ix) if ws_flags & WHERE_VIRTUALTABLE == 0 => (Some(ix.name.clone()), false),
+        _ => (
+            (!item.z_name.is_empty()).then(|| item.z_name.clone()),
+            item.via_coroutine,
+        ),
+    };
+    let (addr_body, addr_visit, n_out) = (lvl.addr_body, lvl.addr_visit, lp.n_out);
+    let (i_tab_cur, i_idx_cur) = (lvl.i_tab_cur, lvl.i_idx_cur);
+    let addr_fill = item.subq_addr_fill_sub;
+    sqlite3_vdbe_scan_status(p, addr_explain, addr_body, addr_visit, n_out, z_obj);
+    if !via_coroutine {
+        if ws_flags & (WHERE_MULTI_OR | WHERE_AUTO_INDEX) == 0 {
+            sqlite3_vdbe_scan_status_range(p, addr_explain, -1, i_tab_cur);
+        }
+        if ws_flags & WHERE_INDEXED != 0 {
+            sqlite3_vdbe_scan_status_range(p, addr_explain, -1, i_idx_cur);
+        }
+    } else {
+        // The co-routine's body: from its first instruction to the one
+        // before the end its OP_InitCoroutine jumps to.
+        let end = p.v.get_op(addr_fill - 1).p2;
+        sqlite3_vdbe_scan_status_range(p, addr_explain, addr_fill, end - 1);
+    }
 }
 
 /// The virtual-table case of `sqlite3WhereCodeOneLoopStart`.
@@ -1337,7 +1381,8 @@ pub fn sqlite3_where_code_one_loop_start(
                 WHERE_OR_SUBCLAUSE,
                 i_cov_cur,
             )?;
-            sqlite3_where_explain_one_scan(p, &sub, 0, 0);
+            let addr_explain = sqlite3_where_explain_one_scan(p, &sub, 0, 0);
+            sqlite3_where_add_scan_status(p, &sub, 0, addr_explain);
             // C shares the pAndExpr nodes between the sub-WHEREs, so an IN
             // subroutine the first one codes is reused (OP_OpenDup) by the
             // next: carry its EP_Subrtn state back from the coded terms.
@@ -1446,6 +1491,8 @@ pub fn sqlite3_where_code_one_loop_start(
         level.p2 = 1 + a;
         level.p5 = SQLITE_STMTSTATUS_FULLSCAN_STEP;
     }
+
+    w.levels[i_level].addr_visit = p.v.current_addr();
 
     // Test every term that can be completely computed by this point.
     let mut i_loop = if p_idx.is_some() { 1 } else { 2 };

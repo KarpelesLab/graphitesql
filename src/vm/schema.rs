@@ -2224,13 +2224,17 @@ impl VmSchema {
                     t.tab_flags |= TF_HAS_STAT1;
                 }
                 Some(iname) => {
-                    // `sqlite3FindIndex` (a rowid table has no PRIMARY KEY
-                    // index object to match `tbl == idx`).
-                    let Some(ix) = t
-                        .p_index
-                        .iter_mut()
-                        .find(|ix| ix.name.eq_ignore_ascii_case(iname))
-                    else {
+                    // `argv[0]==argv[1]` names the PRIMARY KEY index (what
+                    // ANALYZE writes for a WITHOUT ROWID table), otherwise
+                    // `sqlite3FindIndex`.
+                    let pk = tbl.eq_ignore_ascii_case(iname);
+                    let Some(ix) = t.p_index.iter_mut().find(|ix| {
+                        if pk {
+                            ix.is_primary_key()
+                        } else {
+                            ix.name.eq_ignore_ascii_case(iname)
+                        }
+                    }) else {
                         continue;
                     };
                     let ix = Rc::make_mut(ix);

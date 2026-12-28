@@ -13,6 +13,22 @@ use crate::pager::PageSource;
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
+/// `BTCURSOR_MAX_DEPTH`: a b-tree deeper than this is corrupt (a cycle of
+/// child pointers would otherwise grow the cursor stack without bound).
+const MAX_DEPTH: usize = 20;
+
+/// Push a frame, failing with `SQLITE_CORRUPT` past [`MAX_DEPTH`]
+/// (`moveToChild`).
+fn push_frame<T>(stack: &mut Vec<T>, frame: T) -> Result<()> {
+    if stack.len() >= MAX_DEPTH {
+        return Err(Error::Corrupt(alloc::string::String::from(
+            "database disk image is malformed",
+        )));
+    }
+    stack.push(frame);
+    Ok(())
+}
+
 /// Reassemble a full payload, following the overflow-page chain if needed.
 ///
 /// Overflow pages are a 4-byte "next page" pointer followed by up to
@@ -22,12 +38,21 @@ pub fn read_payload(
     page_bytes: &[u8],
     payload: &Payload,
 ) -> Result<Vec<u8>> {
+    // A corrupt cell can claim any payload size: one that would need more
+    // overflow pages than the file has is corrupt (and must not be
+    // allocated up front).
+    let usable = pager.usable_size();
+    let room = (pager.page_count() as usize).saturating_mul(usable.saturating_sub(4));
+    if payload.total_len > payload.local_len.saturating_add(room) {
+        return Err(Error::Corrupt(alloc::string::String::from(
+            "database disk image is malformed",
+        )));
+    }
     let mut out = Vec::with_capacity(payload.total_len);
     out.extend_from_slice(
         &page_bytes[payload.local_offset..payload.local_offset + payload.local_len],
     );
 
-    let usable = pager.usable_size();
     let mut next = payload.overflow;
     while next != 0 && out.len() < payload.total_len {
         let page = pager.page(next)?;
@@ -86,16 +111,16 @@ impl<'p> TableCursor<'p> {
             if page.page_type().is_leaf() {
                 let n = page.num_cells();
                 if n == 0 {
-                    self.stack.push(Frame { page, idx: 0 });
+                    push_frame(&mut self.stack, Frame { page, idx: 0 })?;
                     self.exhausted = true;
                     return Ok(false);
                 }
-                self.stack.push(Frame { page, idx: n - 1 });
+                push_frame(&mut self.stack, Frame { page, idx: n - 1 })?;
                 return Ok(true);
             }
             let nc = page.num_cells();
             let child = page.child_pointer(nc)?; // right-most pointer
-            self.stack.push(Frame { page, idx: nc });
+            push_frame(&mut self.stack, Frame { page, idx: nc })?;
             page_no = child;
         }
     }
@@ -225,7 +250,7 @@ impl<'p> TableCursor<'p> {
                 let idx = lo;
                 let exact = idx < n && page.table_leaf_rowid(idx)? == target;
                 let past_end = idx >= n;
-                self.stack.push(Frame { page, idx });
+                push_frame(&mut self.stack, Frame { page, idx })?;
                 if past_end {
                     // target is greater than everything in this leaf; advance to
                     // the next entry in tree order (if any).
@@ -248,7 +273,7 @@ impl<'p> TableCursor<'p> {
                 }
                 let i = lo;
                 let child = page.child_pointer(i)?;
-                self.stack.push(Frame { page, idx: i });
+                push_frame(&mut self.stack, Frame { page, idx: i })?;
                 page_no = child;
             }
         }
@@ -260,11 +285,11 @@ impl<'p> TableCursor<'p> {
             let page = BtreePage::parse(self.pager.page(page_no)?)?;
             let leaf = page.page_type().is_leaf();
             if leaf {
-                self.stack.push(Frame { page, idx: 0 });
+                push_frame(&mut self.stack, Frame { page, idx: 0 })?;
                 return Ok(());
             }
             let child = page.child_pointer(0)?;
-            self.stack.push(Frame { page, idx: 0 });
+            push_frame(&mut self.stack, Frame { page, idx: 0 })?;
             page_no = child;
         }
     }
@@ -322,10 +347,13 @@ impl<'p> IndexCursor<'p> {
         if !self.started {
             self.started = true;
             let root = BtreePage::parse(self.pager.page(self.root)?)?;
-            self.stack.push(IndexFrame {
-                page: root,
-                step: 0,
-            });
+            push_frame(
+                &mut self.stack,
+                IndexFrame {
+                    page: root,
+                    step: 0,
+                },
+            )?;
         }
 
         // Find the (frame, cell) to yield, then borrow it once the stack is
@@ -358,10 +386,13 @@ impl<'p> IndexCursor<'p> {
                 // Descend child step/2.
                 let child = top.page.child_pointer(step / 2)?;
                 let child_page = BtreePage::parse(self.pager.page(child)?)?;
-                self.stack.push(IndexFrame {
-                    page: child_page,
-                    step: 0,
-                });
+                push_frame(
+                    &mut self.stack,
+                    IndexFrame {
+                        page: child_page,
+                        step: 0,
+                    },
+                )?;
             } else {
                 // Yield cell step/2.
                 break step / 2;
@@ -396,7 +427,7 @@ impl<'p> IndexCursor<'p> {
                 }
             }
             if page.page_type().is_leaf() {
-                self.stack.push(IndexFrame { page, step: lo });
+                push_frame(&mut self.stack, IndexFrame { page, step: lo })?;
                 return Ok(());
             }
             // Interior: the target lies in child `lo` (left of cell `lo`), or
@@ -404,10 +435,13 @@ impl<'p> IndexCursor<'p> {
             // frame's next step (`2·lo + 1`) yields cell `lo` (or pops the frame
             // when `lo == n`, the right-most child).
             let child = page.child_pointer(lo)?;
-            self.stack.push(IndexFrame {
-                page,
-                step: 2 * lo + 1,
-            });
+            push_frame(
+                &mut self.stack,
+                IndexFrame {
+                    page,
+                    step: 2 * lo + 1,
+                },
+            )?;
             page_no = child;
         }
     }
