@@ -1010,28 +1010,45 @@ pub struct Pragma {
 /// backtracks. Synthetic (desugared) columns have no source position and carry
 /// `Span(None)`.
 ///
-/// Compares **always-equal** so it does not perturb [`Expr`] equality: the
-/// planner dedups column references by identity (SQLite's `isDupColumn`), which
-/// must stay position-insensitive.
+/// The position never perturbs [`Expr`] equality: the planner dedups column
+/// references by identity (SQLite's `isDupColumn`), which must stay
+/// position-insensitive. Only the span's *token form* (see [`Span::form`])
+/// takes part in equality.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Span(pub Option<(u32, u32)>);
+pub struct Span(pub Option<(u32, u32)>, u32);
 
 impl Span {
     /// A synthetic node with no source position.
     pub const fn none() -> Self {
-        Span(None)
+        Span(None, 0)
     }
 
     /// A node spanning source bytes `[start, end)`.
     pub const fn new(start: u32, end: u32) -> Self {
-        Span(Some((start, end)))
+        Span(Some((start, end)), 0)
+    }
+
+    /// The span of a literal whose token text matters beyond its value: a
+    /// hash of that text (never 0), or 0.
+    pub(crate) const fn with_form(self, form: u32) -> Self {
+        Span(self.0, form)
+    }
+
+    /// The token form of a literal: SQLite's `sqlite3ExprCompare` compares a
+    /// `TK_FLOAT`, a `TK_BLOB` and a `TK_INTEGER` outside the int32 range by
+    /// their token text, so `1.5` and `1.50`, or `0x7fffffffffffffff` and
+    /// `9223372036854775807`, are different expressions. Such a literal's
+    /// span carries a hash of its text (0 for any other node, and for an
+    /// integer written in decimal), which literal equality compares.
+    pub const fn form(&self) -> u32 {
+        self.1
     }
 }
 
 impl PartialEq for Span {
-    /// Spans never affect expression equality.
-    fn eq(&self, _: &Self) -> bool {
-        true
+    /// Positions never affect expression equality; token forms do.
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1
     }
 }
 

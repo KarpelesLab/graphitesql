@@ -1401,6 +1401,9 @@ pub fn check_index_self_ref(
                 | A::InSelect { .. }
                 | A::Function { .. }
                 | A::Column { .. }
+                // A row value: "row value misused" has the position of its
+                // comparison's left operand.
+                | A::RowValue(_)
         );
     });
     if !risky {

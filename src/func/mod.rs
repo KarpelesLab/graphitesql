@@ -753,11 +753,11 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                 }
             }
         }
-        // `if` is SQLite's alias for `iif`. The parser desugars the scalar form
-        // (>= 2 args) into a CASE expression so it short-circuits, so this arm is
-        // normally reached only for the <2-arg arity error; it still evaluates the
-        // CASE-form semantics (`(when, then)` pairs with an optional trailing
-        // ELSE) for any non-desugared call, for robustness.
+        // `if` is SQLite's alias for `iif`. The parser keeps the call a
+        // function; the code generator codes it inline (`INLINEFUNC_iif`,
+        // short-circuiting like a CASE), so this arm only serves calls
+        // evaluated outside generated code. It has the same semantics:
+        // `(when, then)` pairs with an optional trailing ELSE.
         Fid::iif | Fid::r#if => {
             if args.len() < 2 {
                 return Err(wrong_arg_count(lname));

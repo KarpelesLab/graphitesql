@@ -56,8 +56,12 @@ struct VdbeFrame {
     // changes() in trigger programs (field appended at the end):
     /// `nDbChange`: `db->nChange` when the frame was entered.
     n_db_change: Option<i64>,
-    /// The caller's `OP_OpenDup` groups: cursor numbers are per frame.
+    /// The caller's `OP_OpenDup` groups: they are keyed by cursor number,
+    /// which a sub-program reuses for its own cursors.
     eph_dups: BTreeMap<usize, usize>,
+    /// The caller's aggregate contexts: they are keyed by register, and
+    /// live in the caller's `aMem` in C.
+    agg_ctx: Vec<Option<crate::vm::vdbe::exec_agg::AggCtx>>,
 }
 
 /// The run-time state of sub-programs and foreign-key counters (the
@@ -170,6 +174,7 @@ impl<'v> VdbeExec<'v> {
             vtab: core::mem::take(&mut self.s.vtab),
             n_db_change: self.s.prog.db_change,
             eph_dups: core::mem::take(&mut self.s.eph_dups),
+            agg_ctx: core::mem::take(&mut self.s.agg_ctx),
         };
         self.s.prog.frames.push(frame);
         self.n_change = 0;
@@ -245,6 +250,7 @@ impl<'v> VdbeExec<'v> {
         self.s.once = f.once;
         self.s.rowsets = f.rowsets;
         self.s.eph_dups = f.eph_dups;
+        self.s.agg_ctx = f.agg_ctx;
         self.s.prog.cur = f.parent;
         let caller = self.cur_ops();
         self.pc = if op.p2 as u8 == OE_IGNORE {

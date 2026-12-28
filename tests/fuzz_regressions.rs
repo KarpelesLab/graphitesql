@@ -1085,3 +1085,133 @@ fn shell_output_string_too_big() {
         ",
     );
 }
+
+/// The `OP_OpenDup` groups of window functions were kept VM-wide by cursor
+/// number, so a trigger program's window cursors leaked into its caller's
+/// cursors of the same number: the caller's ephemeral table was then read
+/// as another cursor's ("database disk image is malformed"). Sub-program
+/// frames now save and restore them (and the aggregate contexts) like
+/// sqlite3's `VdbeFrame`. Found by the coverage-guided fuzzer.
+#[test]
+fn trigger_window_cursors_stay_in_their_frame() {
+    assert_same(
+        "trigger-window-frame",
+        "CREATE TABLE t0(c0, c1);
+         CREATE TABLE t1(c0);
+         CREATE TABLE t2(x);
+         INSERT INTO t1 VALUES (10), (11);
+         CREATE TRIGGER tr AFTER INSERT ON t0 BEGIN
+           UPDATE t0 SET c1 = c0 WHERE EXISTS (SELECT lag(c0) OVER (ORDER BY a1.c0) FROM t0 AS a1);
+           INSERT INTO t2 SELECT x FROM (SELECT lag(c0) OVER (ORDER BY a1.c0) x FROM t0 AS a1);
+         END;
+         INSERT INTO t0 VALUES (5, 6);
+         INSERT INTO t0 SELECT NULL, 1 FROM (SELECT c0 FROM t1 ORDER BY 1);
+         INSERT INTO t0 SELECT c0, sum(c0) OVER (ORDER BY c0 ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1;
+         SELECT * FROM t0;
+         SELECT * FROM t2;
+         PRAGMA integrity_check;
+        ",
+    );
+}
+
+/// sqlite3ExprCompare compares a float, a blob and an integer outside the
+/// int32 range by their token text: `ORDER BY 0x7fffffffffffffff` on a
+/// compound does not name a `9223372036854775807` result column, nor
+/// `1.50` a `1.5` one, nor `X'01'` an `x'01'` one. graphitesql compared
+/// their values (and its statement cache, keyed by the parse tree, reused
+/// one's program for the other). Found by the coverage-guided fuzzer.
+#[test]
+fn literals_compare_by_token_text() {
+    assert_same(
+        "literal-token-text",
+        "CREATE TABLE t1(c0 INT, c1 INT);
+         SELECT c1, c0, sum(NULL) FROM t1 UNION ALL SELECT -2.5, 9223372036854775807, 9 ORDER BY 0x7fffffffffffffff, 2, 3;
+         SELECT 0x100000000, 4294967296 UNION SELECT 1, 2 ORDER BY 4294967296;
+         SELECT 0x100000000, 4294967296 UNION SELECT 1, 2 ORDER BY 0x100000000;
+         SELECT 0x100000000, 4294967296 UNION SELECT 1, 2 ORDER BY 0X100000000;
+         SELECT 04294967296 UNION SELECT 1 ORDER BY 04294967296;
+         SELECT 04294967296 UNION SELECT 1 ORDER BY 4294967296;
+         SELECT 1 UNION SELECT 2 ORDER BY 0x00000001;
+         SELECT 1.5 UNION SELECT 2 ORDER BY 1.50;
+         SELECT 1.5 UNION SELECT 2 ORDER BY 1.5;
+         SELECT 1.5 UNION SELECT 2 ORDER BY 15e-1;
+         SELECT x'01' UNION SELECT 2 ORDER BY X'01';
+         SELECT x'01' UNION SELECT 2 ORDER BY x'01';
+         CREATE TABLE t(x, y);
+         CREATE INDEX i1 ON t(x + 9223372036854775807);
+         EXPLAIN QUERY PLAN SELECT * FROM t WHERE x + 0x7fffffffffffffff = 1;
+         EXPLAIN QUERY PLAN SELECT * FROM t WHERE x + 9223372036854775807 = 1;
+        ",
+    );
+}
+
+/// sqlite3SubselectError reports only when no error is recorded yet, and
+/// sqlite3CodeSubselect / sqlite3Select code nothing once one is: the
+/// "misuse of aggregate" of a subquery coded first (an aggregate of an outer
+/// query inside its WHERE) is not replaced by a later "sub-select returns N
+/// columns". graphitesql reported the last one. Found by the
+/// coverage-guided fuzzer.
+#[test]
+fn subselect_error_does_not_replace_an_earlier_one() {
+    assert_same(
+        "subselect-error-first",
+        "CREATE TABLE t(a);
+         SELECT (SELECT 1,2) + 1 FROM t WHERE (SELECT count(t.a) FROM t AS b);
+         SELECT (SELECT 1,2) + a FROM t WHERE (SELECT count(t.a) FROM t AS b);
+         SELECT 1 FROM t WHERE (SELECT 1,2) + 1 AND (SELECT count(t.a) FROM t AS b);
+         SELECT 1 FROM t WHERE (SELECT count(t.a) FROM t AS b) AND (SELECT 1,2) + 1;
+         SELECT (SELECT 1,2) + a FROM t WHERE (SELECT count(t.a) FROM t AS b) + (SELECT 1,2,3);
+         SELECT (SELECT 1,2) + a FROM t WHERE (SELECT 1,2,3) + (SELECT count(t.a) FROM t AS b);
+         SELECT (SELECT 1,2) + a FROM t WHERE (SELECT 1,2,3);
+         SELECT 1 FROM t WHERE a IN (SELECT (SELECT 1,2)+1 FROM t AS b WHERE (SELECT count(b.a) FROM t AS c));
+         SELECT 1 FROM t WHERE (SELECT avg(t.a) FROM t AS b) AND ((1, 2) IN (SELECT 3));
+         SELECT 1 FROM t WHERE ((1, 2) IN (SELECT 3)) AND (SELECT avg(t.a) FROM t AS b);
+        ",
+    );
+}
+
+/// Name resolution once an error is recorded (`resolveExprStep` aborts the
+/// walk at the first node that reaches its end): a call still walks its
+/// arguments, `x IS NULL` its operand, and a subquery (an `IN`'s too) is
+/// still resolved; a literal folded by `x IS NOT NULL` stops the arguments;
+/// `LIKE` is a call. Found by the coverage-guided fuzzer.
+#[test]
+fn resolution_after_a_recorded_error() {
+    assert_same(
+        "resolve-after-error",
+        "CREATE TABLE t0(c1, c2);
+         CREATE TABLE t1(c1);
+         SELECT 1 FROM t0 AS a0 LEFT JOIN t1 AS a1 ON (instr(NULL), (SELECT (zz IS NULL) FROM t0 AS a4));
+         SELECT coalesce(EXISTS (SELECT quote((a6.c1 IN (SELECT count(a4.c0) FROM t0 AS a13)))));
+         CREATE INDEX i1 ON t0(replace(1, zz, 3)) WHERE yy;
+         CREATE INDEX i2 ON t0(replace(('1.5' IS NOT NULL), zz, 3)) WHERE yy;
+         CREATE INDEX i3 ON t0(replace((c2 IS NOT NULL), zz, 3)) WHERE yy;
+         CREATE INDEX i4 ON t0(substr((c9 LIKE '%'), (SELECT 1))) WHERE (NOT EXISTS (SELECT NULL));
+         CREATE INDEX i5 ON t0(substr(c9, (SELECT 1))) WHERE (EXISTS (SELECT NULL));
+         CREATE INDEX i6 ON t0(substr(c2, (SELECT 1))) WHERE (EXISTS (SELECT NULL));
+        ",
+    );
+}
+
+/// "row value misused" in an index expression, a partial-index WHERE, a
+/// CHECK constraint or a generated column has the position of the
+/// comparison's left operand, a literal included. Found by the
+/// coverage-guided fuzzer.
+#[test]
+fn row_value_misused_position_in_schema_expressions() {
+    assert_same(
+        "row-value-ddl-offset",
+        "CREATE TABLE t0(c2);
+         CREATE INDEX i1 ON t0((2.0 == ( -1, 7)));
+         CREATE INDEX i2 ON t0((c2 == ( -1, 7)));
+         CREATE INDEX i3 ON t0(c2) WHERE 2.0 == ( -1, 7);
+         CREATE INDEX i4 ON t0((-9223372036854775808 <> ( 'x y', NULL)));
+         CREATE INDEX i5 ON t0(('a' <> ( 'x y', NULL)));
+         CREATE TABLE t1(a CHECK (1 = (2,3)));
+         CREATE TABLE t2(a CHECK (-1 = (2,3)));
+         CREATE TABLE t3(a CHECK (a BETWEEN (1,2) AND 3));
+         CREATE TABLE t4(a, b AS ((a, 1) < 3));
+         CREATE TABLE t5(a CHECK (1.5 = (2,3)));
+        ",
+    );
+}

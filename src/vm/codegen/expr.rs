@@ -448,6 +448,8 @@ pub fn sqlite3_expr_compare(a: Option<&Expr>, b: Option<&Expr>, i_tab: i32) -> i
         return 0;
     }
     match a.op {
+        // (The token text, for the literals SQLite compares by it.)
+        TK_INTEGER | TK_FLOAT | TK_BLOB if a.tok_form != b.tok_form => return 2,
         TK_INTEGER if a.i_value != b.i_value => return 2,
         TK_FLOAT if a.r_value.to_bits() != b.r_value.to_bits() => return 2,
         TK_BLOB if a.blob != b.blob => return 2,
@@ -1305,9 +1307,11 @@ fn code_target_select(p: &mut Parse, x: &Expr, target: i32, op: u8) -> Result<i3
     if op == TK_SELECT {
         let n_col = x.x_select.as_ref().map_or(1, |s| s.p_e_list.n_expr());
         if n_col != 1 {
-            // sqlite3SubselectError: coding goes on (a later error replaces
-            // it).
-            soft_error(p, super::subquery::subselect_error_msg(n_col, 1));
+            // sqlite3SubselectError: only when no error is recorded yet;
+            // coding goes on (a later error replaces it).
+            if !p.has_error() {
+                soft_error(p, super::subquery::subselect_error_msg(n_col, 1));
+            }
             return Ok(target);
         }
     }
@@ -2191,6 +2195,15 @@ pub fn sqlite3_code_rhs_of_in(
 /// `sqlite3ExprCheckIN`.
 pub(crate) fn sqlite3_expr_check_in(p: &mut Parse, e: &Expr) -> Result<()> {
     let n_vector = sqlite3_expr_vector_size(e.left());
+    let subselect_err = match &e.x_select {
+        Some(s) => s.p_e_list.n_expr() != n_vector,
+        None => n_vector != 1 && e.left().op == TK_SELECT && e.left().x_select.is_some(),
+    };
+    if subselect_err && let Some(m) = &p.z_err_msg {
+        // sqlite3SubselectError / sqlite3VectorErrorMsg after an error
+        // recorded while coding: the earlier error stands.
+        return Err(Error::Error(m.clone()));
+    }
     if let Some(sel) = &e.x_select {
         if n_vector != sel.p_e_list.n_expr() {
             let msg = format!(

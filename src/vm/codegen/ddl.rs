@@ -701,8 +701,33 @@ pub(crate) fn after_error_part(e: &ast::Expr) -> Option<ast::Expr> {
         while let ast::Expr::Paren(x) = e {
             e = x;
         }
+        // An `x ISNULL` / `x NOTNULL` the parser folded is an integer: its
+        // step stops the walk.
+        if crate::sql::parser::is_folded_int(e).is_some() {
+            return (None, true);
+        }
         match e {
             ast::Expr::Column { .. } => (Some(e.clone()), false),
+            // `x LIKE y` / `x GLOB y` (no ESCAPE) is the call `like(y, x)`.
+            ast::Expr::Binary {
+                op: op @ (ast::BinaryOp::Like | ast::BinaryOp::Glob),
+                left,
+                right,
+                span,
+            } => {
+                let mut v = args(&[(**right).clone(), (**left).clone()]);
+                let l = v.pop().expect("two");
+                let r = v.pop().expect("two");
+                (
+                    Some(ast::Expr::Binary {
+                        op: *op,
+                        left: alloc::boxed::Box::new(l),
+                        right: alloc::boxed::Box::new(r),
+                        span: *span,
+                    }),
+                    false,
+                )
+            }
             // `NOT IN (SELECT …)` / `NOT EXISTS`: a TK_NOT, whose step
             // stops the walk before the subquery is reached.
             ast::Expr::InSelect { negated: true, .. } | ast::Expr::Exists { negated: true, .. } => {
@@ -830,14 +855,67 @@ fn end_table_resolve(p: &mut Parse, tab: &Table, after_error: bool) -> Result<()
             p_src_list: Some(&mut src),
             nc_flags: flags | super::resolve::NC_IsDDL,
         };
-        if let Err(e) = sqlite3_resolve_expr_names(p, &mut nc, &mut x) {
+        if let Err(err) = sqlite3_resolve_expr_names(p, &mut nc, &mut x) {
             if tab.i_db != 1 {
-                p.err_offset = located_error_offset(p);
+                p.err_offset = if p.z_err_msg.as_deref() == Some("row value misused") {
+                    row_value_misused_offset(p, &e)
+                } else {
+                    located_error_offset(p)
+                };
             }
-            return Err(e);
+            return Err(err);
         }
     }
     Ok(())
+}
+
+/// The offset of a "row value misused" raised for the schema expression
+/// `e` of the statement being compiled (converted with `EP_FromDDL`, so
+/// none was recorded): SQLite's CHECK and generated-column expressions keep
+/// the positions of their operand tokens, and the error is at the first
+/// comparison whose operands' sizes differ (its left operand's token).
+fn row_value_misused_offset(p: &Parse, e: &ast::Expr) -> super::resolve::ErrOffset {
+    use super::expr::sqlite3_expr_vector_size;
+    use super::tree::*;
+    fn find(x: &Expr) -> Option<&Expr> {
+        let cmp = matches!(
+            x.op,
+            TK_EQ | TK_NE | TK_LT | TK_LE | TK_GT | TK_GE | TK_IS | TK_ISNOT
+        ) && x.p_left.is_some()
+            && x.p_right.is_some();
+        if cmp && sqlite3_expr_vector_size(x.left()) != sqlite3_expr_vector_size(x.right()) {
+            return Some(x);
+        }
+        if x.op == TK_BETWEEN
+            && let (Some(_), Some(list)) = (x.p_left.as_deref(), x.x_list.as_ref())
+            && list.a.len() == 2
+        {
+            let n = sqlite3_expr_vector_size(x.left());
+            if list
+                .a
+                .iter()
+                .any(|it| sqlite3_expr_vector_size(&it.p_expr) != n)
+            {
+                return Some(x);
+            }
+        }
+        x.p_left
+            .as_deref()
+            .and_then(find)
+            .or_else(|| x.p_right.as_deref().and_then(find))
+            .or_else(|| {
+                x.x_list
+                    .as_ref()
+                    .and_then(|l| l.a.iter().find_map(|it| find(&it.p_expr)))
+            })
+    }
+    let mut vars = p.vars.clone();
+    match super::tree::expr_from_ast(e, &mut vars) {
+        Ok(x) => find(&x).map_or(super::resolve::ErrOffset::None, |c| {
+            super::resolve::error_offset_of_expr(c)
+        }),
+        Err(_) => super::resolve::ErrOffset::None,
+    }
 }
 
 /// `CREATE TABLE` (parse.y `create_table` + `create_table_args`):

@@ -1235,7 +1235,8 @@ fn visited_after_error(e: &Expr) -> Option<Expr> {
                     } else {
                         visited_after_error(&it.p_expr)
                     };
-                    stopped |= v.is_none();
+                    // A subquery's step stops the walk after it.
+                    stopped |= v.as_ref().is_none_or(|x| x.x_select.is_some());
                     it.p_expr = v.unwrap_or_else(|| Expr {
                         op: TK_NULL,
                         i_agg: -1,
@@ -1243,6 +1244,35 @@ fn visited_after_error(e: &Expr) -> Option<Expr> {
                     });
                 }
             }
+            Some(f)
+        }
+        // A subquery is resolved (an `IN`'s, before its left operand),
+        // then the walk stops (`pParse->nErr`).
+        TK_SELECT | TK_EXISTS | TK_IN if e.x_select.is_some() => {
+            let mut f = e.clone();
+            if f.op == TK_IN {
+                f.p_left = Some(Box::new(Expr {
+                    op: TK_NULL,
+                    i_agg: -1,
+                    ..Expr::default()
+                }));
+            }
+            Some(f)
+        }
+        // TK_ISNULL / TK_NOTNULL walk their operand themselves, then let
+        // the walk go on (`WRC_Prune`).
+        TK_ISNULL | TK_NOTNULL => {
+            let mut f = e.clone();
+            f.p_left = Some(Box::new(
+                e.p_left
+                    .as_deref()
+                    .and_then(visited_after_error)
+                    .unwrap_or_else(|| Expr {
+                        op: TK_NULL,
+                        i_agg: -1,
+                        ..Expr::default()
+                    }),
+            ));
             Some(f)
         }
         _ => None,
@@ -1364,6 +1394,11 @@ pub(crate) fn expr_can_return_subtype(e: &Expr) -> bool {
 /// subroutine (run once unless correlated); returns the register of the
 /// result.
 pub fn sqlite3_code_subselect(p: &mut Parse, e: &Expr) -> Result<i32> {
+    // `if( pParse->nErr ) return 0;`: no subquery is coded once an error
+    // is recorded.
+    if p.z_err_msg.is_some() {
+        return Ok(0);
+    }
     let sel0 = e.x_select.as_deref().expect("subquery");
     // Already coded: invoke it as a subroutine.
     if e.sub.done.get() {

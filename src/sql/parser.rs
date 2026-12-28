@@ -1263,6 +1263,27 @@ impl Parser {
 
     /// Byte span of the most recently consumed token (`pos-1`), for attaching a
     /// source position to a parsed [`Expr::Column`] (used by `RENAME COLUMN`).
+    /// [`Parser::prev_span`] of a literal token, with its token form (see
+    /// [`Span::form`]) when `keep(text)` says its text matters.
+    fn literal_span(&self, keep: impl Fn(&str) -> bool) -> Span {
+        let span = self.prev_span();
+        let Some((start, end)) = span.0 else {
+            return span;
+        };
+        let Some(text) = self.source.get(start as usize..end as usize) else {
+            return span;
+        };
+        if !keep(text) {
+            return span;
+        }
+        // FNV-1a; never 0 (0 is "no form").
+        let mut h: u32 = 0x811c_9dc5;
+        for b in text.bytes() {
+            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        }
+        span.with_form(h | 1)
+    }
+
     fn prev_span(&self) -> Span {
         match self.pos.checked_sub(1).and_then(|i| self.tokens.get(i)) {
             Some(s) => Span::new(s.start as u32, s.end as u32),
@@ -5625,7 +5646,14 @@ impl Parser {
                 {
                     return Ok(hex_carrier_expr(m, *o));
                 }
-                Ok(Expr::Literal(Literal::Integer(i), self.prev_span()))
+                // Outside the int32 range, SQLite keeps the token text
+                // (`sqlite3GetInt32` fails), which sqlite3ExprCompare compares.
+                let span = if (0..=i32::MAX as i64).contains(&i) {
+                    self.prev_span()
+                } else {
+                    self.literal_span(|t| t != alloc::format!("{i}"))
+                };
+                Ok(Expr::Literal(Literal::Integer(i), span))
             }
             // `-9223372036854775808` (possibly after whitespace) is exactly
             // i64::MIN — fold it into an integer literal like SQLite, rather
@@ -5659,7 +5687,7 @@ impl Parser {
                     self.prev_span(),
                 ))
             }
-            Token::Float(f) => Ok(Expr::Literal(Literal::Real(f), self.prev_span())),
+            Token::Float(f) => Ok(Expr::Literal(Literal::Real(f), self.literal_span(|_| true))),
             // `expr ::= nm DOT nm`: a string names a table before a `.`.
             Token::Str(s) if self.check(&Token::Dot) => self.after_name(s, true, false),
             Token::Str(s) => {
@@ -5672,7 +5700,7 @@ impl Parser {
                 self.last_h = 2;
                 Ok(raw_text_literal(b))
             }
-            Token::Blob(b) => Ok(Expr::Literal(Literal::Blob(b), self.prev_span())),
+            Token::Blob(b) => Ok(Expr::Literal(Literal::Blob(b), self.literal_span(|_| true))),
             Token::Param(p) => Ok(self.param_expr(p)),
             // `expr_bp` only leaves a parenthesized *query* to this point.
             Token::LParen => self.paren_subquery(),

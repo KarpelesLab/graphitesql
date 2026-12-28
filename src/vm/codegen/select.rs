@@ -2570,6 +2570,12 @@ fn select_where_begin(
 
 /// `sqlite3Select`: code the (prepared) SELECT `sel` into `dest`.
 pub fn sqlite3_select(p: &mut Parse, sel: &mut Select, dest: &mut SelectDest) -> Result<()> {
+    // `if( p==0 || pParse->nErr ) return 1;`: an error recorded while
+    // coding (a subquery's) stops the select; its caller goes on coding.
+    if let Some(m) = &p.z_err_msg {
+        p.select_abort = true;
+        return Err(Error::Error(m.clone()));
+    }
     if !super::auth::auth_select(p)? {
         return Ok(());
     }

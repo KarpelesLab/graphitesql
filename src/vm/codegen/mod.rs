@@ -306,6 +306,12 @@ impl Parse {
         p
     }
 
+    /// `pParse->nErr > 0` while coding: an error is recorded (by
+    /// `sqlite3ErrorMsg`, coding going on).
+    pub fn has_error(&self) -> bool {
+        self.z_err_msg.is_some() || self.hex_err.is_some()
+    }
+
     /// `sqlite3ErrorMsg`: record an error (the first one wins).
     pub fn error_msg(&mut self, msg: String) {
         if self.z_err_msg.is_none() {

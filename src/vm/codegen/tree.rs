@@ -192,6 +192,10 @@ pub struct Expr {
     /// without the `Parse` (`exprNodeIsConstantFunction`) must not look its
     /// name up among the built-ins (PRAGMA case_sensitive_like's `like`).
     pub conn_func: bool,
+    /// The token form of a `TK_INTEGER` outside the int32 range, a
+    /// `TK_FLOAT` or a `TK_BLOB` (`ast::Span::form`): SQLite compares these
+    /// by their token text (`u.zToken`); 0 = none.
+    pub tok_form: u32,
 }
 
 /// `EP_Subrtn` and `Expr.y.sub` (subqueries area).
@@ -242,6 +246,7 @@ impl Expr {
             i_row_vector: self.i_row_vector,
             sel_col_key: self.sel_col_key,
             conn_func: self.conn_func,
+            tok_form: self.tok_form,
         }
     }
     /// `sqlite3ExprAlloc` for a leaf.
@@ -1110,6 +1115,9 @@ fn expr_node_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
             }
         } else {
             set_token_offset(&mut x, *span, vars);
+            if matches!(x.op, TK_INTEGER | TK_FLOAT | TK_BLOB) {
+                x.tok_form = span.form();
+            }
             if x.op == TK_INTEGER && span.0.is_some() && !vars.from_ddl {
                 // A token with its offset (sqlite3ExprAlloc: EP_Leaf).
                 x.flags = (x.flags & !EP_TokenOnly) | EP_Leaf;
