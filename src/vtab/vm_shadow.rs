@@ -21,7 +21,10 @@ use alloc::vec::Vec;
 
 /// `SQLITE_CORRUPT_VTAB` (no module message).
 pub(crate) fn corrupt_vtab() -> Error {
-    Error::Corrupt(String::from("database disk image is malformed"))
+    Error::CorruptCode(
+        String::from("database disk image is malformed"),
+        crate::error::SQLITE_CORRUPT_VTAB,
+    )
 }
 
 /// A text value.

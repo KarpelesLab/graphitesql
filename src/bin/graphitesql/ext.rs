@@ -1015,7 +1015,7 @@ pub(crate) fn quote_value(conn: &Connection, v: &Value) -> String {
 /// SQLite's primary result code for an error (used in a few messages).
 fn error_code(e: &graphitesql::Error) -> i32 {
     match e {
-        graphitesql::Error::Corrupt(_) => 11,
+        e if e.is_corrupt() => 11,
         _ => 1,
     }
 }

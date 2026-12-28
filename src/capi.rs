@@ -75,13 +75,15 @@ pub const SQLITE_CONSTRAINT_TRIGGER: c_int = SQLITE_CONSTRAINT | (7 << 8);
 pub const SQLITE_CONSTRAINT_UNIQUE: c_int = SQLITE_CONSTRAINT | (8 << 8);
 pub const SQLITE_CONSTRAINT_ROWID: c_int = SQLITE_CONSTRAINT | (10 << 8);
 pub const SQLITE_CONSTRAINT_DATATYPE: c_int = SQLITE_CONSTRAINT | (12 << 8);
+pub const SQLITE_ERROR_MISSING_COLLSEQ: c_int = SQLITE_ERROR | (1 << 8);
 
 /// The extended result code SQLite reports for an engine error
 /// (`sqlite3_extended_errcode`); its low byte is the primary code. Every
 /// code the engine distinguishes is reported: the shared-cache table lock
 /// (`SQLITE_LOCKED_SHAREDCACHE`), a rolled-back blob (`SQLITE_ABORT_ROLLBACK`),
-/// every `SQLITE_CONSTRAINT_*` kind (as [`crate::Error::extended_code`]
-/// carries it), read-only
+/// every `SQLITE_CONSTRAINT_*` kind and the `SQLITE_CORRUPT_*` kinds (as
+/// [`crate::Error::extended_code`] carries them), a missing collating
+/// sequence (`SQLITE_ERROR_MISSING_COLLSEQ`), read-only
 /// writes (`SQLITE_READONLY`), busy transaction control (`SQLITE_BUSY`), and the
 /// primary codes [`crate::Error::code`] maps (`MISMATCH`, `TOOBIG`, `NOTADB`,
 /// `CORRUPT`, `IOERR`, `CANTOPEN`, ...).
@@ -90,8 +92,9 @@ pub fn extended_code(e: &crate::Error) -> c_int {
     match e {
         E::Locked(_) => SQLITE_LOCKED_SHAREDCACHE,
         E::Abort(m) if m == "abort due to ROLLBACK" => SQLITE_ABORT_ROLLBACK,
-        // The engine carries the exact `SQLITE_CONSTRAINT_*` code.
-        e if e.is_constraint() => e.extended_code(),
+        // The engine carries the exact `SQLITE_CONSTRAINT_*` and
+        // `SQLITE_CORRUPT_*` codes.
+        e if e.is_constraint() || e.is_corrupt() => e.extended_code(),
         E::Error(m) | E::ErrorAt(m, _) => match m.as_str() {
             "attempt to write a readonly database" => SQLITE_READONLY,
             "interrupted" => SQLITE_INTERRUPT,
@@ -99,6 +102,8 @@ pub fn extended_code(e: &crate::Error) -> c_int {
             "out of memory" => SQLITE_NOMEM,
             "authorization denied" | "not authorized" => SQLITE_AUTH,
             "database is locked" => SQLITE_BUSY,
+            // sqlite3GetCollSeq.
+            m if m.starts_with("no such collation sequence: ") => SQLITE_ERROR_MISSING_COLLSEQ,
             m if m.ends_with(" - SQL statements in progress") => SQLITE_BUSY,
             // A denied function is a resolve error (SQLITE_ERROR); a denied
             // column read is SQLITE_AUTH (sqlite3AuthReadCol).
@@ -123,10 +128,10 @@ fn errmsg_of(e: &crate::Error) -> String {
         | E::Abort(m)
         | E::Locked(m)
         | E::Auth(m)
-        | E::Corrupt(m)
         | E::Constraint(m)
         | E::ConstraintCode(m, _) => m.clone(),
-        E::Busy => "database is locked".into(),
+        // SQLite's message: a corruption diagnostic stays out of it.
+        E::Busy | E::Corrupt(_) | E::CorruptCode(..) => e.message().into(),
         other => other.to_string(),
     }
 }
@@ -540,17 +545,30 @@ fn shared_memory_name(path: &str) -> Option<&str> {
     (shared && memory).then_some(name)
 }
 
-fn open_connection(path: &str) -> Result<Connection, String> {
+fn open_connection(path: &str) -> Result<Connection, crate::Error> {
     if path.is_empty() || path == ":memory:" {
-        return Connection::open_memory().map_err(|e| e.to_string());
+        return Connection::open_memory();
     }
     if let Some(name) = shared_memory_name(path) {
-        return Connection::open_shared_memory(name).map_err(|e| e.to_string());
+        return Connection::open_shared_memory(name);
     }
     // Open if it exists, else create — SQLite's default behaviour.
     match Connection::open(path) {
         Ok(c) => Ok(c),
-        Err(_) => Connection::create(path).map_err(|e| e.to_string()),
+        Err(_) => Connection::create(path),
+    }
+}
+
+/// The result code and `sqlite3_errmsg` of a failed `sqlite3_open_v2`: a
+/// file that cannot be opened or created (a directory, a missing parent
+/// directory, no permission) is `SQLITE_CANTOPEN` with
+/// `sqlite3ErrStr(SQLITE_CANTOPEN)`, as SQLite reports it.
+fn open_error(e: &crate::Error) -> (c_int, String) {
+    match e {
+        crate::Error::CantOpen(_) | crate::Error::Io(_) => {
+            (SQLITE_CANTOPEN, "unable to open database file".into())
+        }
+        e => (extended_code(e), errmsg_of(e)),
     }
 }
 
@@ -597,7 +615,8 @@ pub unsafe extern "C" fn sqlite3_open_v2(
             unsafe { *pp_db = Box::into_raw(db) };
             SQLITE_OK
         }
-        Err(msg) => {
+        Err(e) => {
+            let (code, msg) = open_error(&e);
             // On failure SQLite still allocates a handle carrying the error.
             let mut db = Box::new(sqlite3 {
                 conn: Connection::open_memory().expect("in-memory always opens"),
@@ -612,9 +631,9 @@ pub unsafe extern "C" fn sqlite3_open_v2(
                 stmts: Vec::new(),
                 dbconfig: DBCONFIG_DEFAULTS,
             });
-            db.set_error(SQLITE_ERROR, &msg);
+            db.set_error(code, &msg);
             unsafe { *pp_db = Box::into_raw(db) };
-            SQLITE_ERROR
+            code & 0xff
         }
     }
 }

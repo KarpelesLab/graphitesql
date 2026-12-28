@@ -694,3 +694,91 @@ fn cross_database_writes_bind_unqualified_names() {
         "SELECT 'aux', * FROM aux.t;",
     ]);
 }
+
+/// A DELETE ... RETURNING on a virtual table fails ("DELETE RETURNING is
+/// not available on virtual tables") only after the authorizer's DELETE
+/// callback and the resolution of the WHERE clause's root node (the walk
+/// stops at the first node once the parse has an error: a function's
+/// FUNCTION callback and its first argument, a column's READ).
+const VTAB_RETURNING: &[&str] = &[
+    "DELETE FROM f WHERE x MATCH 'hello' RETURNING x;",
+    "DELETE FROM f RETURNING *;",
+    "DELETE FROM f WHERE rowid IN (SELECT a FROM t) RETURNING rowid;",
+    "DELETE FROM f WHERE x = abs(b) RETURNING rowid;",
+    "DELETE FROM f WHERE nosuchcol = 1 RETURNING rowid;",
+    "DELETE FROM f WHERE nosuchfn(x) RETURNING rowid;",
+    "DELETE FROM f WHERE nosuchfn(nosuchcol) RETURNING rowid;",
+    "DELETE FROM f WHERE abs(abs(x)) RETURNING rowid;",
+    "DELETE FROM f WHERE f.x RETURNING rowid;",
+    "DELETE FROM f WHERE substr(x, 1, 2) RETURNING rowid;",
+    "DELETE FROM main.f WHERE 1 RETURNING rowid;",
+    "DELETE FROM r WHERE id = 1 RETURNING id, a;",
+    "DELETE FROM r WHERE a RETURNING id;",
+    "UPDATE f SET x = 'a' WHERE rowid = 1 RETURNING x;",
+];
+
+const VTAB_SCHEMA: &[&str] = &[
+    "CREATE VIRTUAL TABLE f USING fts5(x);",
+    "CREATE VIRTUAL TABLE r USING rtree(id, a, b);",
+    "CREATE TABLE t(a, b);",
+    "INSERT INTO f VALUES('hello');",
+];
+
+#[test]
+fn virtual_table_returning() {
+    check(VTAB_SCHEMA, VTAB_RETURNING);
+}
+
+/// The message each of those statements fails with is SQLite's: the last
+/// error raised (`no such function` / `no such column` from the WHERE
+/// clause's root replace the RETURNING one).
+#[test]
+fn virtual_table_returning_messages() {
+    if !sqlite3_available() {
+        eprintln!("sqlite3 3.55 not available; skipping");
+        return;
+    }
+    let mut script = String::new();
+    for s in VTAB_SCHEMA.iter().chain(VTAB_RETURNING) {
+        script.push_str(s);
+        script.push('\n');
+    }
+    let run = |bin: &str| {
+        let mut child = Command::new(bin)
+            .arg(":memory:")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let want = run("sqlite3");
+    assert!(want.contains("no such function: nosuchfn"), "{want}");
+    assert_eq!(want, run(env!("CARGO_BIN_EXE_graphitesql")));
+}
+
+/// A denied DELETE of a virtual table with RETURNING reports the denial
+/// (the last error), as SQLite does.
+#[test]
+fn virtual_table_returning_denied() {
+    let mut c = Connection::open_memory().unwrap();
+    for s in VTAB_SCHEMA {
+        c.execute(s).unwrap();
+    }
+    c.set_authorizer(|op, a1, _, _, _| if op == 9 && a1 == Some("f") { 1 } else { 0 });
+    let e = c.execute("DELETE FROM f RETURNING x").unwrap_err();
+    assert_eq!(e.message(), "not authorized");
+    let e = c.execute("DELETE FROM r RETURNING id").unwrap_err();
+    assert_eq!(
+        e.message(),
+        "DELETE RETURNING is not available on virtual tables"
+    );
+}

@@ -902,8 +902,10 @@ impl<'v> VdbeExec<'v> {
         self.halted = true;
         if code & 0xff == 19 {
             Error::ConstraintCode(msg, code)
-        } else if code & 0xff == 11 {
+        } else if code == 11 {
             Error::Corrupt(msg)
+        } else if code & 0xff == 11 {
+            Error::CorruptCode(msg, code)
         } else {
             Error::Error(msg)
         }
@@ -2948,8 +2950,11 @@ impl<'v> VdbeExec<'v> {
         } else {
             // `sqlite3VdbeFindIndexKey` is only for expression indexes (not
             // ported), so a missing key is corruption.
-            self.rc = 779;
-            return Err(Error::Corrupt("index corruption".into()));
+            self.rc = crate::error::SQLITE_CORRUPT_INDEX;
+            return Err(Error::CorruptCode(
+                "index corruption".into(),
+                crate::error::SQLITE_CORRUPT_INDEX,
+            ));
         }
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
         c.cache_status = CACHE_STALE;

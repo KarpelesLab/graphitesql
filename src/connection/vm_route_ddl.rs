@@ -740,7 +740,7 @@ impl Connection {
             // The stored text would not re-parse (OP_ParseSchema's
             // corruptSchema, raised by the compiler): the VDBE then resets
             // every schema (sqlite3ResetAllSchemasOfConnection).
-            Err(e @ Error::Corrupt(_)) => {
+            Err(e @ (Error::Corrupt(_) | Error::CorruptCode(..))) => {
                 // abort_due_to_error: SQLITE_CORRUPT inside a transaction
                 // (SQLITE_CorruptRdOnly).
                 if !self.is_autocommit() {

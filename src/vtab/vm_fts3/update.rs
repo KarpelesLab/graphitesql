@@ -10,7 +10,7 @@ use super::table::Fts3Tab;
 use super::tokenizer::Fts3Token;
 use super::write::*;
 use super::*;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::value::Value;
 use crate::vm::codegen::vtab::VtabCtx;
 use crate::vm::vdbe::mem::Mem;
@@ -238,7 +238,7 @@ fn checksum_index(
 /// content.
 pub(crate) fn integrity_check(p: &mut Fts3Tab, db: &mut VtabCtx<'_, '_>) -> Result<bool> {
     match integrity_check_inner(p, db) {
-        Err(Error::Corrupt(_)) => Ok(false),
+        Err(e) if e.is_corrupt() => Ok(false),
         r => r,
     }
 }

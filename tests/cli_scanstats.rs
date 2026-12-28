@@ -176,3 +176,80 @@ fn scanstats_dml_ddl_eqp() {
          .scanstats off\nSELECT * FROM t1 WHERE b = 3 LIMIT 1;\n",
     );
 }
+
+/// Replace the cycles column ("<figure> (<pct>%)") of each instruction
+/// line of a `.scanstats vm` listing by "C", with the padding around it.
+fn normalize_vm(s: &str) -> String {
+    let mut out = String::new();
+    for line in s.lines() {
+        let addr_end = line.find(' ').unwrap_or(line.len());
+        let is_op = addr_end > 0 && line[..addr_end].bytes().all(|b| b.is_ascii_digit());
+        match (is_op, line.find("%)")) {
+            (true, Some(p)) => {
+                out.push_str(&line[..addr_end]);
+                out.push_str(" C ");
+                out.push_str(line[p + 2..].trim_start());
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn assert_same_vm(label: &str, body: &str) {
+    if Command::new("sqlite3").arg("--version").output().is_err() {
+        eprintln!("sqlite3 CLI not found; skipping");
+        return;
+    }
+    let script = format!("{SETUP}{body}");
+    let s = normalize_vm(&run("sqlite3", &script));
+    let g = normalize_vm(&run(env!("CARGO_BIN_EXE_graphitesql"), &script));
+    assert!(
+        s.contains("nexec"),
+        "{label}: no listing from sqlite3:\n{s}"
+    );
+    assert_eq!(
+        s, g,
+        "{label}: .scanstats vm output differs\nscript:\n{body}"
+    );
+}
+
+/// `.scanstats vm`: the bytecode listing of each statement with the run
+/// count of every instruction (the nexec column; P1 of OP_Init counts the
+/// runs, the instructions that rewrite themselves when they run show the
+/// rewritten form), the loop indentation of the EXPLAIN listing, a DDL
+/// statement listed as compiled before it ran, and turning it off.
+///
+/// (Not covered: a statement whose program has no loop entry at all, such
+/// as `INSERT ... VALUES` or a `count(*)` of a whole table, compiles
+/// without instruction counters in graphitesql and lists zero counts; and
+/// a trigger's sub-program, whose instructions are not counted.)
+#[test]
+fn scanstats_vm() {
+    assert_same_vm(
+        "vm",
+        ".scanstats vm\nSELECT * FROM t2 WHERE y > 45;\nSELECT 1;\n\
+         SELECT * FROM t1 WHERE b = 3 ORDER BY c LIMIT 4;\n\
+         SELECT t1.a, t2.y FROM t1, t2 WHERE t1.a = t2.x;\n\
+         SELECT b, count(*) FROM t1 GROUP BY b;\n\
+         SELECT a FROM t1 WHERE a IN (SELECT x FROM t2) ORDER BY c DESC LIMIT 3;\n\
+         SELECT * FROM t2 WHERE EXISTS (SELECT 1 FROM t3 WHERE t3.p = t2.x) LIMIT 2;\n\
+         SELECT (SELECT max(q) FROM t3 WHERE p = t2.x) FROM t2 LIMIT 2;\n\
+         SELECT x, sum(y) OVER (PARTITION BY x ORDER BY y) FROM t2 LIMIT 3;\n\
+         UPDATE t1 SET c = c + 1 WHERE b = 2;\nDELETE FROM t2 WHERE y = 7;\n\
+         CREATE TABLE t4(z);\n\
+         .scanstats off\nSELECT * FROM t1 WHERE b = 3 LIMIT 1;\n",
+    );
+}
+
+/// An `EXPLAIN` or `EXPLAIN QUERY PLAN` statement lists the program it
+/// explains, which never ran (every count 0).
+#[test]
+fn scanstats_vm_explain() {
+    assert_same_vm(
+        "vm-explain",
+        ".scanstats vm\nEXPLAIN QUERY PLAN SELECT * FROM t1 WHERE b = 3;\n\
+         EXPLAIN SELECT a FROM t1 WHERE a < 3;\n",
+    );
+}

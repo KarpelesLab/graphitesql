@@ -266,7 +266,7 @@ fn get_entry(src: &mut Src<'_>, i_off: i64) -> Result<ERef> {
     let lfh_err = |e: Error, off: u32| -> Error {
         let m = format!("failed to read LFH at offset {}", off as i32);
         match e {
-            Error::Corrupt(_) => Error::Corrupt(m),
+            e if e.is_corrupt() => Error::Corrupt(m),
             _ => Error::Error(m),
         }
     };

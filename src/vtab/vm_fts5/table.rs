@@ -800,9 +800,10 @@ impl VtabModule for Fts5Table {
         // result; any other error fails the statement (OP_VCheck), with
         // its code alone.
         match (r, msg) {
-            (Ok(()) | Err(Error::Corrupt(_)), Some(m)) => Ok(Some(m)),
+            (Ok(()), Some(m)) => Ok(Some(m)),
+            (Err(e), Some(m)) if e.is_corrupt() => Ok(Some(m)),
             (Ok(()), None) => Ok(None),
-            (Err(Error::Corrupt(_)), None) => Ok(Some(format!(
+            (Err(e), None) if e.is_corrupt() => Ok(Some(format!(
                 "malformed inverted index for FTS5 table {z_schema}.{z_tab}"
             ))),
             (Err(e), _) => Err(code_only(&e)),
@@ -900,7 +901,7 @@ impl VtabModule for Fts5Table {
 /// alone, with that code's own message rather than the table's `zErrMsg`.
 fn aux_error_code(e: Error) -> Error {
     match e {
-        Error::Corrupt(_) => fts5_corrupt(),
+        Error::Corrupt(_) | Error::CorruptCode(..) => fts5_corrupt(),
         e => e,
     }
 }
@@ -909,7 +910,7 @@ fn aux_error_code(e: Error) -> Error {
 /// failure no message is recorded for.
 fn code_only(e: &Error) -> Error {
     match e {
-        Error::Corrupt(_) => fts5_corrupt(),
+        Error::Corrupt(_) | Error::CorruptCode(..) => fts5_corrupt(),
         Error::Error(_) | Error::ErrorAt(..) => Error::Error(errstr(e)),
         e => e.clone(),
     }
@@ -1669,11 +1670,14 @@ impl Fts5Table {
                     c.csrflags &= !FTS5CSR_REQUIRE_CONTENT;
                 }
                 None => {
-                    return Err(Error::Corrupt(format!(
-                        "fts5: missing row {} from content table {}",
-                        rowid,
-                        st.cfg.z_content.as_deref().unwrap_or("")
-                    )));
+                    return Err(Error::CorruptCode(
+                        format!(
+                            "fts5: missing row {} from content table {}",
+                            rowid,
+                            st.cfg.z_content.as_deref().unwrap_or("")
+                        ),
+                        crate::error::SQLITE_CORRUPT_VTAB,
+                    ));
                 }
             }
         }

@@ -2046,6 +2046,9 @@ impl Shell {
         if self.scanstats != 0 {
             conn.clear_last_scan_status();
         }
+        // `.scanstats vm` lists the program that runs: compiled before the
+        // statement changes the schema it compiles against.
+        let vm_listing = (self.scanstats == 3).then(|| scan_stats_vm_listing(conn, sql));
         let r = self.run_one_inner(conn, sql);
         self.flush_puts();
         self.last_prepare_failed = match &r {
@@ -2060,6 +2063,20 @@ impl Shell {
             && let Some(report) = conn.last_scan_status()
         {
             let bytes = qrf::scan_stats(&report, self.scanstats == 2);
+            let _ = self.out.write_all(&bytes);
+        }
+        // `.scanstats vm`: the statement's bytecode with the run count of
+        // each instruction (QRF_STYLE_StatsVm).
+        if ran && let Some(Some((listing, explain))) = vm_listing {
+            let report = conn
+                .last_scan_status()
+                .filter(|_| !explain)
+                .unwrap_or_else(|| graphitesql::ScanStatusReport {
+                    entries: Vec::new(),
+                    total_cycles: 0,
+                    n_exec: Vec::new(),
+                });
+            let bytes = qrf::scan_stats_vm(&report, &listing);
             let _ = self.out.write_all(&bytes);
         }
         self.trace_end(ran);
@@ -4366,7 +4383,7 @@ fn classify_error(sql: &str, e: &graphitesql::Error, prepare: bool) -> (String, 
         // `save_err_msg` appends a result code above SQLITE_ERROR.
         msg.push_str(" (23)");
     }
-    if prepare && matches!(e, graphitesql::Error::Corrupt(m) if m == CORRUPT_MSG) {
+    if prepare && e.is_corrupt() && e.message() == CORRUPT_MSG {
         msg.push_str(" (11)");
     }
     // A deferred open failing at the first statement's schema read
@@ -5256,17 +5273,48 @@ fn raw_error_message(e: &graphitesql::Error) -> String {
     match e {
         E::Error(m)
         | E::ErrorAt(m, _)
-        | E::Corrupt(m)
         | E::Io(m)
         | E::CantOpen(m)
         | E::Constraint(m)
         | E::Parse(m)
         | E::ParseAt(m, _) => m.clone(),
-        E::Busy => String::from("database is locked"),
-        E::Unsupported(m) => String::from(*m),
+        // SQLite's message: a corruption diagnostic stays out of it.
+        E::Corrupt(_) | E::CorruptCode(..) | E::Busy | E::Unsupported(_) => {
+            String::from(e.message())
+        }
         // `Error` is non-exhaustive; fall back to Display for any future variant.
         other => format!("{other}"),
     }
+}
+
+/// The program of `sql` for `.scanstats vm` (`qrfScanStatusVm`): the rows
+/// of `EXPLAIN sql`, which compiles the same program, and whether `sql`
+/// is itself an `EXPLAIN` (whose listing is the program it explains, which
+/// never runs). `None` if it does not compile.
+fn scan_stats_vm_listing(
+    conn: &Connection,
+    sql: &str,
+) -> Option<(Vec<Vec<graphitesql::Value>>, bool)> {
+    let kw = |s: &str, k: &str| {
+        s.get(..k.len()).is_some_and(|p| p.eq_ignore_ascii_case(k))
+            && !s[k.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    };
+    let mut body = sql.trim_start();
+    let explain = kw(body, "explain");
+    if explain {
+        body = body[7..].trim_start();
+        if kw(body, "query") {
+            let rest = body[5..].trim_start();
+            if kw(rest, "plan") {
+                body = rest[4..].trim_start();
+            }
+        }
+    }
+    let listing = hooks::quiet_auth(|| conn.query(&format!("EXPLAIN {body}"))).ok()?;
+    Some((listing.rows, explain))
 }
 
 /// `sqlite3ErrStr(SQLITE_CORRUPT)`.
@@ -5294,7 +5342,7 @@ fn prepare_failed(conn: &Connection, e: &graphitesql::Error, sql: &str) -> bool 
         E::Error(_) | E::ErrorAt(..) => {}
         // A database found corrupt when the statement takes its first lock
         // (`lockBtree`) fails at prepare: the probe hits it too.
-        E::Corrupt(m) if m == CORRUPT_MSG => {}
+        E::Corrupt(_) | E::CorruptCode(..) if e.message() == CORRUPT_MSG => {}
         // A database locked when the statement's schema read opens it (the
         // deferred open) fails at prepare: the probe hits it too.
         E::Busy => {
@@ -5328,7 +5376,12 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
         E::Parse(_) | E::ParseAt(..) => true,
         // A constraint violation, a lock/busy, a corrupt/IO/open failure is a
         // run-time (step) error.
-        E::Constraint(_) | E::Busy | E::Corrupt(_) | E::Io(_) | E::CantOpen(_) => false,
+        E::Constraint(_)
+        | E::Busy
+        | E::Corrupt(_)
+        | E::CorruptCode(..)
+        | E::Io(_)
+        | E::CantOpen(_) => false,
         // A generic error is prepare-time only when it is one of SQLite's finite
         // name-resolution / schema / DDL-validation diagnostics. Everything else —
         // vtab/FTS5 faults, the ALTER re-validation `error in …`, `SQL logic error`,

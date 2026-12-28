@@ -229,10 +229,13 @@ pub(super) fn shadow_of(
         None => 0,
     };
     if node_size < 512 - 64 {
-        return Err(Error::Corrupt(alloc::format!(
-            "undersize RTree blobs in \"{}_node\"",
-            info.z_name.replace('\'', "''")
-        )));
+        return Err(Error::CorruptCode(
+            alloc::format!(
+                "undersize RTree blobs in \"{}_node\"",
+                info.z_name.replace('\'', "''")
+            ),
+            crate::error::SQLITE_CORRUPT_VTAB,
+        ));
     }
     let s = Shadow {
         cookie,
@@ -2435,7 +2438,7 @@ fn select_star_shape(
     // rtreeCheckTable ignores an SQLITE_CORRUPT from the scan (a damaged
     // tree): there is then no first row.
     let rows = match sqlite3_vtab_nested_run(ctx, i_db, &prog, &[], Some(1)) {
-        Err(Error::Corrupt(_)) => Vec::new(),
+        Err(e) if e.is_corrupt() => Vec::new(),
         r => r?,
     };
     let t = rows.first().and_then(|r| r.get(1)).map(|v| match v {

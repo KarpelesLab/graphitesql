@@ -106,7 +106,7 @@ fn err_rc(e: &graphitesql::Error) -> i32 {
     use graphitesql::Error as E;
     match e {
         E::CantOpen(_) => 14,
-        E::Corrupt(_) => 11,
+        E::Corrupt(_) | E::CorruptCode(..) => 11,
         E::Constraint(_) | E::ConstraintCode(..) => 19,
         E::Busy => 5,
         E::Locked(_) => 6,

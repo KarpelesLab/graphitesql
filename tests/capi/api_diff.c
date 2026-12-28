@@ -21,7 +21,12 @@
 **     a statement being prepared first reaches it (after a rename, a
 **     reopen, a failed statement, another connection's schema change),
 **     their authorizer calls among the outer statement's, and a denied or
-**     ignored one failing the constructor.
+**     ignored one failing the constructor;
+**   - extended result codes and messages of errors: SQLITE_CORRUPT_VTAB
+**     from FTS3/4, FTS5 and R-Tree shadow-table damage, SQLITE_CORRUPT_INDEX
+**     from a row whose index entry is missing, a plain SQLITE_CORRUPT b-tree
+**     page reported as SQLite's bare message, SQLITE_ERROR_MISSING_COLLSEQ,
+**     SQLITE_CONSTRAINT_COMMITHOOK and SQLITE_CANTOPEN from sqlite3_open_v2.
 **
 ** Usage: api_diff DIR (a scratch directory for database files).
 */
@@ -29,6 +34,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef SQLITE_OPEN_READWRITE
+#define SQLITE_OPEN_READWRITE 0x00000002
+#endif
+#ifndef SQLITE_OPEN_CREATE
+#define SQLITE_OPEN_CREATE 0x00000004
+#endif
 
 static char dir[512];
 
@@ -897,6 +909,130 @@ static void halt(void) {
   sqlite3_close(b);
 }
 
+/* Run `sql` to the end, printing the result code, the extended code and
+** the message of a failure (only of a failure). */
+static void ext_run(sqlite3 *db, const char *sql) {
+  sqlite3_stmt *s = 0;
+  int rc = sqlite3_prepare_v2(db, sql, -1, &s, 0);
+  printf("  [%s]\n", sql);
+  if (rc) {
+    printf("    prepare rc=%d ext=%d %s\n", rc, sqlite3_extended_errcode(db),
+           sqlite3_errmsg(db));
+    return;
+  }
+  while ((rc = sqlite3_step(s)) == SQLITE_ROW) {}
+  if (rc != SQLITE_DONE)
+    printf("    step rc=%d ext=%d %s\n", rc, sqlite3_extended_errcode(db),
+           sqlite3_errmsg(db));
+  sqlite3_finalize(s);
+}
+
+/* Overwrite the first occurrence of `from` in file `f` with `to` (of the
+** same length): a byte-level edit of the stored schema SQL. */
+static void patch_file(const char *f, const char *from, const char *to) {
+  FILE *fp = fopen(f, "r+b");
+  static char buf[1 << 16];
+  size_t n, i, k = strlen(from);
+  if (!fp) return;
+  n = fread(buf, 1, sizeof buf, fp);
+  for (i = 0; i + k <= n; i++) {
+    if (memcmp(buf + i, from, k) == 0) {
+      fseek(fp, (long)i, SEEK_SET);
+      fwrite(to, 1, k, fp);
+      break;
+    }
+  }
+  fclose(fp);
+}
+
+static int commit_veto(void *p) {
+  (void)p;
+  return 1;
+}
+
+static void ext_codes(void) {
+  sqlite3 *db;
+  char file[600];
+  int rc;
+  printf("ext_codes: fts5\n");
+  sqlite3_open(":memory:", &db);
+  exec(db, "CREATE VIRTUAL TABLE f USING fts5(x);"
+           "INSERT INTO f VALUES('hello world'), ('abc def');"
+           "UPDATE f_data SET block = x'0000000000' WHERE id > 1;");
+  ext_run(db, "INSERT INTO f(f) VALUES('integrity-check')");
+  sqlite3_close(db);
+  printf("ext_codes: fts4\n");
+  sqlite3_open(":memory:", &db);
+  exec(db, "CREATE VIRTUAL TABLE f USING fts4(x);"
+           "INSERT INTO f VALUES('hello world'), ('abc def');"
+           "UPDATE f_segments SET block = x'0000000000';"
+           "UPDATE f_segdir SET root = x'05ffffff';");
+  ext_run(db, "SELECT * FROM f WHERE f MATCH 'hello'");
+  sqlite3_close(db);
+  printf("ext_codes: rtree\n");
+  sqlite3_open(":memory:", &db);
+  exec(db, "CREATE VIRTUAL TABLE r USING rtree(id, a, b);"
+           "INSERT INTO r VALUES(1, 2, 3); DELETE FROM r_node;");
+  ext_run(db, "SELECT * FROM r");
+  ext_run(db, "SELECT * FROM r WHERE a > 1");
+  sqlite3_close(db);
+  printf("ext_codes: collation, commit hook\n");
+  sqlite3_open(":memory:", &db);
+  exec(db, "CREATE TABLE t(a)");
+  ext_run(db, "SELECT a FROM t ORDER BY a COLLATE nosuch");
+  sqlite3_commit_hook(db, commit_veto, 0);
+  ext_run(db, "INSERT INTO t VALUES(1)");
+  sqlite3_commit_hook(db, 0, 0);
+  sqlite3_close(db);
+  printf("ext_codes: index corruption\n");
+  path(file, sizeof file, "idxcorrupt.db");
+  sqlite3_open(file, &db);
+  exec(db, "CREATE TABLE t(a); INSERT INTO t VALUES(1), (2), (10);"
+           "CREATE INDEX i ON t(a) WHERE a>5;");
+  sqlite3_close(db);
+  /* The partial index becomes a full one missing the rows a <= 5. */
+  patch_file(file, "CREATE INDEX i ON t(a) WHERE a>5",
+             "CREATE INDEX i ON t(a)          ");
+  sqlite3_open(file, &db);
+  ext_run(db, "DELETE FROM t WHERE rowid = 1");
+  ext_run(db, "SELECT count(*) FROM t");
+  sqlite3_close(db);
+  printf("ext_codes: corrupt b-tree page\n");
+  path(file, sizeof file, "pagecorrupt.db");
+  sqlite3_open(file, &db);
+  ext_run(db, "PRAGMA page_size=512");
+  exec(db, "CREATE TABLE t(a); INSERT INTO t WITH RECURSIVE c(x) AS"
+           " (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<40)"
+           " SELECT randomblob(100) FROM c;");
+  sqlite3_close(db);
+  {
+    /* Cell pointers of page 2 past the end of the page. */
+    static const unsigned char junk[8] = {0xff, 0xff, 0xff, 0xff,
+                                          0xff, 0xff, 0xff, 0xff};
+    FILE *fp = fopen(file, "r+b");
+    if (fp) {
+      fseek(fp, 512 + 8, SEEK_SET);
+      fwrite(junk, 1, sizeof junk, fp);
+      fclose(fp);
+    }
+  }
+  sqlite3_open(file, &db);
+  ext_run(db, "SELECT count(*) FROM t");
+  ext_run(db, "SELECT * FROM t");
+  sqlite3_close(db);
+  printf("ext_codes: cantopen\n");
+  rc = sqlite3_open_v2(dir, &db, SQLITE_OPEN_READWRITE, 0);
+  printf("  directory: rc=%d ext=%d %s\n", rc, sqlite3_extended_errcode(db),
+         sqlite3_errmsg(db));
+  sqlite3_close(db);
+  snprintf(file, sizeof file, "%s/nosuchdir/x.db", dir);
+  rc = sqlite3_open_v2(file, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                       0);
+  printf("  missing directory: rc=%d ext=%d %s\n", rc,
+         sqlite3_extended_errcode(db), sqlite3_errmsg(db));
+  sqlite3_close(db);
+}
+
 int main(int argc, char **argv) {
   snprintf(dir, sizeof dir, "%s", argc > 1 ? argv[1] : ".");
   collations();
@@ -909,5 +1045,6 @@ int main(int argc, char **argv) {
   fts5_ignored();
   fts_rebuild_rank();
   halt();
+  ext_codes();
   return 0;
 }

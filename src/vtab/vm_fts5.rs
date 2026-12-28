@@ -52,7 +52,10 @@ pub(crate) struct Fts5Colset {
 
 /// `FTS5_CORRUPT` (`SQLITE_CORRUPT_VTAB`).
 pub(crate) fn fts5_corrupt() -> Error {
-    Error::Corrupt(String::from("database disk image is malformed"))
+    Error::CorruptCode(
+        String::from("database disk image is malformed"),
+        crate::error::SQLITE_CORRUPT_VTAB,
+    )
 }
 
 /// `SQLITE_RANGE`.

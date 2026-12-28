@@ -43,9 +43,9 @@ AMALG="${GRAPHITESQL_ORACLE_CACHE:-$HOME/.cache/graphitesql-oracle}/sqlite-amalg
 if [ -f "$AMALG/sqlite3.c" ]; then
   # The oracle: the same program on SQLite 3.55.0 (the library object is
   # cached next to the cdylib).
-  ORACLE_O="$LIB/sqlite3-oracle-fts.o"
+  ORACLE_O="$LIB/sqlite3-oracle-fts-rtree.o"
   if [ ! -f "$ORACLE_O" ]; then
-    "$CC" -O1 -c -I"$AMALG" -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS5 \
+    "$CC" -O1 -c -I"$AMALG" -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE \
       "$AMALG/sqlite3.c" -o "$ORACLE_O.tmp$$" && mv "$ORACLE_O.tmp$$" "$ORACLE_O"
   fi
   "$CC" -Wall -Wextra -I"$AMALG" tests/capi/api_diff.c "$ORACLE_O" -lpthread -lm \

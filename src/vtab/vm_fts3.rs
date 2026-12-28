@@ -127,9 +127,10 @@ const AUTH_MSG: &str = "authorization denied";
 /// own (`sqlite3ErrStr(rc)` is what the VM reports).
 pub(crate) fn rc_err(rc: i32) -> Error {
     match rc {
-        SQLITE_CORRUPT_VTAB | 11 => {
-            Error::Corrupt(String::from("database disk image is malformed"))
+        SQLITE_CORRUPT_VTAB => {
+            Error::CorruptCode(String::from("database disk image is malformed"), rc)
         }
+        11 => Error::Corrupt(String::from("database disk image is malformed")),
         SQLITE_CONSTRAINT => Error::ConstraintCode(String::from("constraint failed"), 19),
         SQLITE_NOMEM => Error::Error(String::from("out of memory")),
         SQLITE_TOOBIG => Error::Error(String::from("string or blob too big")),
@@ -149,7 +150,7 @@ pub(crate) fn corrupt() -> Error {
 /// only `zErrMsg` or `sqlite3ErrStr(rc)` reaches the user).
 pub(crate) fn err_rc(e: &Error) -> i32 {
     match e {
-        Error::Corrupt(_) => SQLITE_CORRUPT_VTAB,
+        Error::Corrupt(_) | Error::CorruptCode(..) => SQLITE_CORRUPT_VTAB,
         Error::Constraint(_) | Error::ConstraintCode(..) => SQLITE_CONSTRAINT,
         Error::Busy => 5,
         Error::Locked(_) => 6,

@@ -229,13 +229,18 @@ fn est_of(n_est: i16) -> f64 {
 /// `aScan[]` order (`SQLITE_SCANSTAT_COMPLEX`; the plain
 /// `sqlite3_stmt_scanstatus` sees only those with a
 /// [`name`](ScanStatusEntry::name)), and the cycles of the whole statement
-/// (`iScan < 0`).
+/// (`iScan < 0`), and how many times each top-level instruction ran.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanStatusReport {
     /// The entries.
     pub entries: Vec<ScanStatusEntry>,
     /// `sqlite3_stmt_scanstatus_v2(p, -1, SQLITE_SCANSTAT_NCYCLE, …)`.
     pub total_cycles: i64,
+    /// `aOp[i].nExec`: the run count of each top-level instruction, by
+    /// address (the `nexec` column of the `bytecode()` table and of the
+    /// shell's `.scanstats vm`). An instruction's cycles are its run count
+    /// here (see the module docs).
+    pub n_exec: Vec<u64>,
 }
 
 impl ScanStatusReport {
@@ -244,6 +249,7 @@ impl ScanStatusReport {
         ScanStatusReport {
             entries: s.entries(true),
             total_cycles: s.total_cycles(),
+            n_exec: s.n_exec.iter().map(Cell::get).collect(),
         }
     }
 

@@ -385,6 +385,47 @@ fn check_delete_table(tab: &Table) -> Result<()> {
     super::build::sqlite3_is_read_only(tab)
 }
 
+/// `sqlite3ResolveExprNames` of the WHERE clause `e` of a statement whose
+/// parse already failed: `resolveExprStep` aborts the walk after the node
+/// it handles (`pParse->nErr`), so only the root is resolved — a column
+/// (its authorizer READ, or `no such column`) or a function call (its
+/// FUNCTION callback or `no such function`, then the walk of its argument
+/// list, which stops after the first argument likewise). Returns the last
+/// error raised, the one the statement reports.
+fn resolve_after_error(p: &mut Parse, src: &mut SrcList, e: &Expr) -> Option<crate::error::Error> {
+    let mut resolve = |p: &mut Parse, mut x: Expr| {
+        let mut nc = NameContext {
+            p_src_list: Some(src),
+            nc_flags: 0,
+        };
+        sqlite3_resolve_expr_names(p, &mut nc, &mut x).err()
+    };
+    match e.op {
+        TK_ID => resolve(p, e.clone()),
+        TK_FUNCTION => {
+            // The call alone (its arguments NULL, which resolve silently).
+            let mut f = e.clone();
+            if let Some(l) = &mut f.x_list {
+                for it in &mut l.a {
+                    it.p_expr = Expr::leaf(TK_NULL);
+                }
+            }
+            let r = resolve(p, f);
+            // A denied function is pruned (TK_NULL): no argument walk.
+            if r.as_ref()
+                .is_some_and(|e| e.message().starts_with("not authorized to use function"))
+            {
+                return r;
+            }
+            let first = e.x_list.as_ref().and_then(|l| l.a.first());
+            first
+                .and_then(|a| resolve_after_error(p, src, &a.p_expr))
+                .or(r)
+        }
+        _ => None,
+    }
+}
+
 /// `sqlite3DeleteFrom`.
 pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     if !s.order_by.is_empty() || s.limit.is_some() || s.offset.is_some() {
@@ -418,10 +459,12 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         s.alias.as_deref(),
         s.index_hint.as_ref(),
     )?;
+    // sqlite3TriggersExist records `DELETE RETURNING is not available on
+    // virtual tables` and the statement carries on, up to the authorizer's
+    // DELETE callback and the resolution of the WHERE clause (see
+    // `resolve_after_error`), before it fails.
+    let vtab_returning = vsrc.is_some() && !s.returning.is_empty();
     let mut src = if let Some(v) = vsrc {
-        if !s.returning.is_empty() {
-            super::vtab::returning_on_vtab_error(p, &v, "DELETE")?;
-        }
         v
     } else if p_where.is_none() && s.returning.is_empty() {
         sqlite3_src_list_single_dml(
@@ -463,6 +506,18 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
     // SQLITE_IGNORE still deletes, row by row (no truncate optimization).
     let rcauth_ok =
         super::auth::auth_check_db(p, super::auth::action::DELETE, &tab.name, None, tab.i_db)?;
+    if vtab_returning {
+        let msg =
+            alloc::string::String::from("DELETE RETURNING is not available on virtual tables");
+        p.error_msg(msg.clone());
+        let mut err = crate::error::Error::Error(msg);
+        if let Some(w) = &p_where
+            && let Some(e) = resolve_after_error(p, &mut src, w)
+        {
+            err = e;
+        }
+        return Err(err);
+    }
     let mut b_complex =
         p_trigger.is_some() || (super::fkey::sqlite3_fk_required(p, &tab, None, false)? != 0);
     p.v.b_is_reader = false;

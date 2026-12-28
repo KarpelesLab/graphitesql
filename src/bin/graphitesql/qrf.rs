@@ -1626,77 +1626,8 @@ impl<'a> Qrf<'a> {
 
     /// `qrfExplain`: indented EXPLAIN bytecode listing.
     fn explain(&mut self, rows: &[Vec<Value>]) {
-        let mut ai_indent: Vec<i32> = Vec::new();
-        let mut ab_yield: Vec<bool> = Vec::new();
-        const NEXT: &[&str] = &["Next", "Prev", "VPrev", "VNext", "SorterNext", "Return"];
-        const YIELD: &[&str] = &["Yield", "SeekLT", "SeekGT", "RowSetRead", "Rewind"];
-        for (i_op, row) in rows.iter().enumerate() {
-            let i_addr = int_of(row.first());
-            let op = row.get(1).and_then(value_text).unwrap_or_default();
-            let op = String::from_utf8_lossy(&op).into_owned();
-            let p1 = int_of(row.get(2));
-            let p2 = int_of(row.get(3));
-            let p2op = p2 + (i_op as i64 - i_addr);
-            ab_yield.push(YIELD.contains(&op.as_str()));
-            ai_indent.push(0);
-            // (A forward Next, as in a window frame loop, indents nothing.)
-            if NEXT.contains(&op.as_str()) && p2op > 0 && (p2op as usize) < i_op {
-                for x in &mut ai_indent[p2op as usize..i_op] {
-                    *x += 2;
-                }
-            }
-            if op == "Goto"
-                && p2op < i_op as i64
-                && p2op >= 0
-                && (ab_yield[p2op as usize] || p1 != 0)
-            {
-                for x in &mut ai_indent[p2op as usize..i_op] {
-                    *x += 2;
-                }
-            }
-        }
-        const WIDTHS: [i32; 8] = [4, 13, 4, 4, 4, 13, 2, 13];
-        let n_arg = self.n_col.min(WIDTHS.len());
-        let i_indent = 1;
-        for (i_op, row) in rows.iter().enumerate() {
-            if i_op == 0 {
-                for (i, w) in WIDTHS.iter().enumerate().take(n_arg) {
-                    width_print(&mut self.out, *w, self.cols[i].as_bytes());
-                    self.out
-                        .extend_from_slice(if i == n_arg - 1 { b"\n" } else { b"  " });
-                }
-                for (i, w) in WIDTHS.iter().enumerate().take(n_arg) {
-                    self.out.extend(core::iter::repeat_n(b'-', *w as usize));
-                    self.out
-                        .extend_from_slice(if i == n_arg - 1 { b"\n" } else { b"  " });
-                }
-            }
-            for (i, &w0) in WIDTHS.iter().enumerate().take(n_arg) {
-                let mut sep: &[u8] = b"  ";
-                let mut w = w0;
-                let val = row.get(i).and_then(value_text).unwrap_or_default();
-                let val = cstr(&val).to_vec();
-                if i == n_arg - 1 {
-                    w = 0;
-                }
-                let len = wcswidth(&val);
-                if len > w {
-                    w = len;
-                    sep = b" ";
-                }
-                if i == i_indent && i_op < ai_indent.len() {
-                    self.out
-                        .extend(core::iter::repeat_n(b' ', ai_indent[i_op] as usize));
-                }
-                width_print(&mut self.out, w, &val);
-                if i == n_arg - 1 {
-                    self.out.push(b'\n');
-                } else {
-                    self.out.extend_from_slice(sep);
-                }
-            }
-            self.n_row += 1;
-        }
+        let cols: Vec<&str> = self.cols.iter().map(String::as_str).collect();
+        self.n_row += explain_listing(&mut self.out, &cols, rows, self.n_col, false) as i64;
     }
 
     /// `qrfColumnar`: Box, Column, Markdown and Table styles.
@@ -2726,6 +2657,184 @@ fn stats_height(e: &[graphitesql::ScanStatusEntry], i: usize) -> usize {
         }
     }
     ret
+}
+
+/// `qrfExplain`: the indented bytecode listing of `rows` (columns `cols`,
+/// of which the first `n_col` are shown), into `out`; returns the number
+/// of rows. The first four columns are `addr`, `opcode`, `p1` and `p2`.
+/// With `vm` the rows are those of the `bytecode()` query of
+/// `qrfScanStatusVm` (`addr` .. `comment`, `nexec`, `cycles`), shown in
+/// its `QRF_STYLE_StatsVm` column order.
+fn explain_listing(
+    out: &mut Vec<u8>,
+    cols: &[&str],
+    rows: &[Vec<Value>],
+    n_col: usize,
+    vm: bool,
+) -> usize {
+    let mut ai_indent: Vec<i32> = Vec::new();
+    let mut ab_yield: Vec<bool> = Vec::new();
+    const NEXT: &[&str] = &["Next", "Prev", "VPrev", "VNext", "SorterNext", "Return"];
+    const YIELD: &[&str] = &["Yield", "SeekLT", "SeekGT", "RowSetRead", "Rewind"];
+    for (i_op, row) in rows.iter().enumerate() {
+        let i_addr = int_of(row.first());
+        let op = row.get(1).and_then(value_text).unwrap_or_default();
+        let op = String::from_utf8_lossy(&op).into_owned();
+        let p1 = int_of(row.get(2));
+        let p2 = int_of(row.get(3));
+        let p2op = p2 + (i_op as i64 - i_addr);
+        ab_yield.push(YIELD.contains(&op.as_str()));
+        ai_indent.push(0);
+        // (A forward Next, as in a window frame loop, indents nothing.)
+        if NEXT.contains(&op.as_str()) && p2op > 0 && (p2op as usize) < i_op {
+            for x in &mut ai_indent[p2op as usize..i_op] {
+                *x += 2;
+            }
+        }
+        if op == "Goto" && p2op < i_op as i64 && p2op >= 0 && (ab_yield[p2op as usize] || p1 != 0) {
+            for x in &mut ai_indent[p2op as usize..i_op] {
+                *x += 2;
+            }
+        }
+    }
+    const EXPLAIN_WIDTH: [i32; 8] = [4, 13, 4, 4, 4, 13, 2, 13];
+    const EXPLAIN_MAP: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    const SCAN_EXP_WIDTH: [i32; 10] = [4, 15, 6, 13, 4, 4, 4, 13, 2, 13];
+    const SCAN_EXP_MAP: [usize; 10] = [0, 9, 8, 1, 2, 3, 4, 5, 6, 7];
+    let (widths, map, i_indent): (&[i32], &[usize], usize) = if vm {
+        (&SCAN_EXP_WIDTH, &SCAN_EXP_MAP, 3)
+    } else {
+        (&EXPLAIN_WIDTH, &EXPLAIN_MAP, 1)
+    };
+    let n_arg = n_col.min(widths.len());
+    for (i_op, row) in rows.iter().enumerate() {
+        if i_op == 0 {
+            for (i, w) in widths.iter().enumerate().take(n_arg) {
+                let name = cols.get(map[i]).copied().unwrap_or("");
+                width_print(out, *w, name.as_bytes());
+                out.extend_from_slice(if i == n_arg - 1 { b"\n" } else { b"  " });
+            }
+            for (i, w) in widths.iter().enumerate().take(n_arg) {
+                out.extend(core::iter::repeat_n(b'-', *w as usize));
+                out.extend_from_slice(if i == n_arg - 1 { b"\n" } else { b"  " });
+            }
+        }
+        for (i, &w0) in widths.iter().enumerate().take(n_arg) {
+            let mut sep: &[u8] = b"  ";
+            let mut w = w0;
+            let val = row.get(map[i]).and_then(value_text).unwrap_or_default();
+            let val = cstr(&val).to_vec();
+            if i == n_arg - 1 {
+                w = 0;
+            }
+            let len = wcswidth(&val);
+            if len > w {
+                w = len;
+                sep = b" ";
+            }
+            if i == i_indent && i_op < ai_indent.len() {
+                out.extend(core::iter::repeat_n(b' ', ai_indent[i_op] as usize));
+            }
+            width_print(out, w, &val);
+            if i == n_arg - 1 {
+                out.push(b'\n');
+            } else {
+                out.extend_from_slice(sep);
+            }
+        }
+    }
+    rows.len()
+}
+
+/// `.scanstats vm` (`qrfScanStatusVm`): the bytecode listing of the
+/// statement that just ran, `explain` being its `EXPLAIN` rows (`addr`,
+/// `opcode`, `p1` .. `p5`, `comment`), with the run count (`nexec`) and the
+/// cycles of each instruction from `report`. graphitesql's cycles are run
+/// counts (see [`graphitesql::ScanStatusReport::n_exec`]), so the cycles
+/// column shows the run count and its share of the total.
+pub fn scan_stats_vm(report: &graphitesql::ScanStatusReport, explain: &[Vec<Value>]) -> Vec<u8> {
+    // The run counts are those of the top-level program: the listing of a
+    // trigger's sub-program that follows it shows none.
+    let n_main = explain
+        .iter()
+        .enumerate()
+        .take_while(|(i, r)| int_of(r.first()) == *i as i64)
+        .count();
+    let n_exec = |i: usize| -> i64 {
+        if i < n_main {
+            report.n_exec.get(i).map_or(0, |&n| n as i64)
+        } else {
+            0
+        }
+    };
+    // `sum(ncycle) OVER ()`: over the listed instructions.
+    let total: i64 = (0..explain.len()).map(n_exec).sum();
+    // OP_Init counts the program's runs in its P1 (`pOp->p1++`).
+    let init_p1 = explain
+        .first()
+        .filter(|r| r.get(1).and_then(value_text).is_some_and(|o| o == b"Init"))
+        .map(|r| int_of(r.get(2)) + n_exec(0));
+    let rows: Vec<Vec<Value>> = explain
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let n = n_exec(i);
+            let mut row: Vec<Value> = r.iter().take(8).cloned().collect();
+            row.resize(8, Value::Null);
+            // The instructions that rewrite themselves when they run.
+            let op = row[1].clone();
+            let op = value_text(&op).unwrap_or_default();
+            match op.as_slice() {
+                b"Init" if i == 0 => {
+                    if let Some(p1) = init_p1 {
+                        row[2] = Value::Integer(p1);
+                    }
+                }
+                // OP_Once remembers the run it fired in (`aOp[0].p1`).
+                b"Once" if n > 0 => {
+                    if let Some(p1) = init_p1 {
+                        row[2] = Value::Integer(p1);
+                    }
+                }
+                // OP_AggStep becomes OP_AggStep1 once its context is made.
+                b"AggStep" if n > 0 => row[1] = Value::Text(String::from("AggStep1").into()),
+                // OP_String8 becomes OP_String, P1 the length of P4.
+                b"String8" if n > 0 => {
+                    let len = row.get(5).and_then(value_text).map_or(0, |t| t.len());
+                    row[1] = Value::Text(String::from("String").into());
+                    row[2] = Value::Integer(len as i64);
+                    let comment = row.get(7).and_then(value_text).unwrap_or_default();
+                    let comment = String::from_utf8_lossy(&comment);
+                    row[7] = Value::Text(format!("{comment} (len={len})").into());
+                }
+                _ => {}
+            }
+            row.push(Value::Integer(n));
+            // format('% 6s (%.2f%%)', <ncycle, abbreviated>, <share>)
+            let fig = if n < 100_000 {
+                format!("{n} ")
+            } else if n < 100_000_000 {
+                format!("{}K", n / 1_000)
+            } else if n < 100_000_000_000 {
+                format!("{}M", n / 1_000_000)
+            } else {
+                format!("{}G", n / 1_000_000_000)
+            };
+            let pct = if total > 0 {
+                n as f64 * 100.0 / total as f64
+            } else {
+                0.0
+            };
+            row.push(Value::Text(format!("{fig:>6} ({pct:.2}%)").into()));
+            row
+        })
+        .collect();
+    const COLS: [&str; 10] = [
+        "addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment", "nexec", "cycles",
+    ];
+    let mut out = Vec::new();
+    explain_listing(&mut out, &COLS, &rows, COLS.len(), true);
+    out
 }
 
 /// `.scanstats on|est`: `qrfEqpStats` then `qrfEqpRender` of the

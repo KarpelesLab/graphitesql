@@ -436,6 +436,9 @@ impl Fts5Config {
         let msg = self.err_msg.borrow_mut().take();
         match (r, msg) {
             (Err(Error::Corrupt(m)), Some(msg)) if m == GENERIC_CORRUPT => Err(Error::Corrupt(msg)),
+            (Err(Error::CorruptCode(m, c)), Some(msg)) if m == GENERIC_CORRUPT => {
+                Err(Error::CorruptCode(msg, c))
+            }
             (r, _) => r,
         }
     }

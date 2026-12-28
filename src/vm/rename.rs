@@ -2951,11 +2951,10 @@ fn rename_parse(sql: &str, temp: bool) -> RResult<(Statement, Vec<RenameToken>)>
 /// The `zErrMsg` of an error.
 fn error_text(e: &Error) -> String {
     match e {
-        Error::Error(m)
-        | Error::ErrorAt(m, _)
-        | Error::Parse(m)
-        | Error::ParseAt(m, _)
-        | Error::Corrupt(m) => m.clone(),
+        Error::Error(m) | Error::ErrorAt(m, _) | Error::Parse(m) | Error::ParseAt(m, _) => {
+            m.clone()
+        }
+        Error::Corrupt(_) | Error::CorruptCode(..) => String::from(e.message()),
         other => other.to_string(),
     }
 }

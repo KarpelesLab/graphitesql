@@ -414,10 +414,10 @@ fn errmsg(e: &graphitesql::Error) -> String {
         | E::Locked(m)
         | E::Constraint(m)
         | E::ConstraintCode(m, _) => m.clone(),
-        // A corruption error carries SQLite's own message (`database disk
+        // A corruption error reports SQLite's own message (`database disk
         // image is malformed`, `malformed database schema (…)`, an FTS5
-        // `missing row …`), as the shell reports it.
-        E::Corrupt(m) => m.clone(),
+        // `missing row …`), as the shell does: not the internal diagnostic.
+        E::Corrupt(_) | E::CorruptCode(..) => e.message().to_string(),
         E::Busy => "database is locked".into(),
         E::Unsupported(m) => (*m).to_string(),
         other => other.to_string(),
