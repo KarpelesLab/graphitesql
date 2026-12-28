@@ -900,29 +900,6 @@ impl Connection {
             .collect()
     }
 
-    /// Run a SELECT on the VM. A program that meets a stale schema cookie
-    /// before doing anything (`SQLITE_SCHEMA`) is prepared again against the
-    /// reloaded schema and rerun, up to [`SQLITE_MAX_SCHEMA_RETRY`] times
-    /// (`sqlite3Reprepare`).
-    pub(super) fn vm_query(&self, sql: &str, sel: &Select, params: &Params) -> Result<QueryResult> {
-        for _ in 0..=SQLITE_MAX_SCHEMA_RETRY {
-            let prog = self.vm_prepare_cached(
-                |s| matches!(s, Statement::Select(c) if c == sel),
-                || Statement::Select(sel.clone()),
-            )?;
-            let cache = self.vm_stmt_cache();
-            let Some(r) = self.vm_run_select(&prog, params, Some(&cache)) else {
-                continue;
-            };
-            if r.is_ok() && sql.len() <= VmStmtCache::MAX_TEXT && !self.auth_ignored.get() {
-                self.vm_stmt_cache()
-                    .insert_text(sql, self.vm_text_key(), &prog);
-            }
-            return r;
-        }
-        Err(schema_changed())
-    }
-
     /// What, besides the text, decides whether a statement parses and passes
     /// its pre-execution checks: the parse limits and the CTE limit.
     fn vm_text_key(&self) -> TextKey {
@@ -1200,7 +1177,29 @@ impl Connection {
         prog: &Rc<Vdbe>,
         params: &Params,
         cache: Option<Rc<VmStmtCache>>,
+        scratch: Option<&mut Option<VdbeScratch>>,
+    ) -> Option<Result<usize>> {
+        // A RETURNING statement stepped by `Rows` / `sqlite3_step`: its rows
+        // are handed out before its halt commits (see `WriteStmts`).
+        let defer = self.write_stmts.defer.replace(false);
+        let r = self.vm_dml_run_inner(prog, params, cache, scratch, defer);
+        match &r {
+            // (Prepared again and rerun: the rerun defers.)
+            None => self.write_stmts.defer.set(defer),
+            Some(_) if defer => self.write_stmts.deferred.set(true),
+            Some(_) => {}
+        }
+        r
+    }
+
+    /// [`vm_dml_run`](Self::vm_dml_run), `defer` taken.
+    fn vm_dml_run_inner(
+        &mut self,
+        prog: &Rc<Vdbe>,
+        params: &Params,
+        cache: Option<Rc<VmStmtCache>>,
         mut scratch: Option<&mut Option<VdbeScratch>>,
+        defer: bool,
     ) -> Option<Result<usize>> {
         let prog = Rc::clone(prog);
         self.stmt_keep_partial.set(false);
@@ -1238,7 +1237,9 @@ impl Connection {
             functions: &self.functions,
             shared_cache: self.shared_cache.as_ref(),
             read_uncommitted: self.read_uncommitted.get(),
-            autocommit: self.is_autocommit(),
+            // (Whether the halt commits: not while another statement that
+            // writes is running, nor when the halt is deferred.)
+            autocommit: self.autocommit_due() && !defer,
             savepoint_depth: self.open_savepoints as i32,
             conn_udfs: Some(&udfs),
             misc: Some(&self.misc),
@@ -1257,7 +1258,8 @@ impl Connection {
         };
         // Triggers/FK area: deferred keys are checked at the end of an
         // autocommit statement (COMMIT re-checks them otherwise).
-        exec.s.prog.autocommit = !self.in_tx && self.open_savepoints == 0;
+        // (A deferred halt checks them: `write_stmt_halt`.)
+        exec.s.prog.autocommit = !self.in_tx && self.open_savepoints == 0 && !defer;
         exec.s.prog.defer_fks = self.defer_foreign_keys.get() && !exec.s.prog.autocommit;
         (exec.s.prog.n_deferred_cons, exec.s.prog.n_deferred_imm_cons) =
             self.fk_counters_for_statement();
@@ -1342,12 +1344,18 @@ impl Connection {
         // total_changes() (sqlite3VdbeSetChanges on each frame return).
         self.total_changes
             .set(self.total_changes.get() + exec.s.prog.n_sub_change);
-        self.fk_counters_after_statement(
-            (exec.s.prog.n_deferred_cons, exec.s.prog.n_deferred_imm_cons),
-            r.is_err(),
-            exec.error_action,
-            prog.uses_stmt_journal,
-        );
+        let counters = (exec.s.prog.n_deferred_cons, exec.s.prog.n_deferred_imm_cons);
+        if defer && r.is_ok() {
+            // Checked by the deferred halt.
+            self.fk_deferred.set(counters);
+        } else {
+            self.fk_counters_after_statement(
+                counters,
+                r.is_err(),
+                exec.error_action,
+                prog.uses_stmt_journal,
+            );
+        }
         let op = super::halt_op(r.as_ref().err(), exec.error_action, stmt_journal);
         self.vm_vtab_stmt_end(stmt_journal, op);
         let pre_updates = exec.s.hook.pre_update.take();
@@ -1521,8 +1529,14 @@ impl Connection {
         params: &Params,
         prev: Option<&VmStream>,
     ) -> Option<Result<VmStream>> {
-        if self.shared_cache.is_some() {
-            return None;
+        // On a shared cache: the schema lock and another connection's schema
+        // change, as the materialising path checks them.
+        if self.shared_cache.is_some()
+            && let Err(e) = self
+                .shared_cache_schema_check()
+                .and_then(|()| self.shared_cache_refresh_ref())
+        {
+            return Some(Err(e));
         }
         // A reset statement reruns its program unless the schema changed
         // since it was prepared (its program cache is gone then).
@@ -1567,6 +1581,7 @@ impl Connection {
             vars: Vec::new(),
             took_transient,
             sig: (0, 0, 0, 0, 0, 0),
+            shared: self.shared_cache_stream_begin(),
         };
         self.revalidate_read_caches();
         if let Err(e) = self.ensure_read_txn_lock() {
@@ -1663,6 +1678,9 @@ impl Connection {
         {
             w.end_autocommit_read();
         }
+        if core::mem::take(&mut stream.shared) {
+            self.shared_cache_stream_end();
+        }
     }
 }
 
@@ -1689,6 +1707,9 @@ pub(crate) struct VmStream {
     took_transient: bool,
     /// [`Connection::vm_write_sig`] at the previous step.
     sig: VmWriteSig,
+    /// Whether it holds a shared cache's table locks
+    /// ([`Connection::shared_cache_stream_begin`]).
+    shared: bool,
 }
 
 /// The connection services SQL functions need while a write program runs
@@ -2055,6 +2076,9 @@ pub(crate) struct SelectRun<'s> {
     /// Whether a row of no columns is skipped (a `PRAGMA`'s: `PRAGMA
     /// incremental_vacuum` returns such rows, which are not results).
     skip_empty: bool,
+    /// Whether it runs on a shared cache, holding its table locks until it
+    /// ends ([`Connection::shared_cache_stream_begin`]).
+    shared: bool,
 }
 
 /// What [`Connection::vm_open_fast`] found: the program, its cache, and
@@ -2179,8 +2203,8 @@ impl Connection {
         }))
     }
 
-    /// Prepare a `SELECT` on the VM and start it (the streaming form of
-    /// [`vm_query`](Self::vm_query)); the caller holds the transient read
+    /// Prepare a `SELECT` on the VM and start it, to be stepped one row at
+    /// a time ([`SelectRun`]); the caller holds the transient read
     /// lock `took_transient` says it took, which the run now owns.
     pub(super) fn vm_open_select<'s>(
         &'s self,
@@ -2190,6 +2214,8 @@ impl Connection {
         slot: &'s mut RunSlot,
         took_transient: bool,
     ) -> Result<SelectRun<'s>> {
+        // (On a shared cache its table locks are held until it ends.)
+        let shared = self.shared_cache_stream_begin();
         let prog = self.vm_prepare_cached(
             |s| matches!(s, Statement::Select(c) if c == sel),
             || Statement::Select(sel.clone()),
@@ -2200,12 +2226,17 @@ impl Connection {
                 if took_transient && let Backend::Write(w) = &*self.backend {
                     w.end_autocommit_read();
                 }
+                if shared {
+                    self.shared_cache_stream_end();
+                }
                 return Err(e);
             }
         };
         let cache = self.vm_stmt_cache();
         let cache_text = sql.len() <= VmStmtCache::MAX_TEXT;
-        Ok(self.select_run_start(prog, params, slot, cache, took_transient, cache_text))
+        let mut run = self.select_run_start(prog, params, slot, cache, took_transient, cache_text);
+        run.shared = shared;
+        Ok(run)
     }
 
     /// Start `prog` (see [`SelectRun`]).
@@ -2249,6 +2280,7 @@ impl Connection {
             cache_text,
             started: false,
             skip_empty: false,
+            shared: false,
         }
     }
 
@@ -2292,12 +2324,16 @@ impl Connection {
             home,
             took_transient,
             cache_text,
+            shared,
             ..
         } = run;
         drop(env);
         cache.recycle(exec, Some(home));
         if took_transient && let Backend::Write(w) = &*self.backend {
             w.end_autocommit_read();
+        }
+        if shared {
+            self.shared_cache_stream_end();
         }
         if completed && cache_text && !self.auth_ignored.get() {
             self.vm_stmt_cache()
@@ -2404,5 +2440,169 @@ impl Connection {
             return true;
         }
         false
+    }
+}
+
+/// The statements of a connection that write and have not halted yet
+/// (`db->nVdbeWrite`).
+///
+/// An `INSERT` / `UPDATE` / `DELETE … RETURNING` stepped through
+/// [`Rows`](super::stmt::Rows) or `sqlite3_step` runs its program up to its
+/// rows (SQLite computes them all into an ephemeral table before handing
+/// out the first: `sqlite3CodeReturning`), but halts — commits in autocommit
+/// mode (the virtual tables' `xSync` included), fires the commit hook,
+/// sets `changes()` — only once stepped past its last row or reset
+/// (`sqlite3VdbeHalt`). While one is pending no other statement's halt
+/// commits (`db->nVdbeWrite` is not 1), and `COMMIT`, `SAVEPOINT` and
+/// `RELEASE` fail (`SQL statements in progress`).
+#[derive(Debug, Default)]
+pub(crate) struct WriteStmts {
+    /// The next top-level INSERT / UPDATE / DELETE run defers its halt.
+    defer: core::cell::Cell<bool>,
+    /// The run that took `defer` left its virtual tables to the deferred
+    /// halt (taken by `run_dml_atomic_with`).
+    deferred: core::cell::Cell<bool>,
+    /// The change count of the statement whose halt was just deferred.
+    pending: core::cell::Cell<Option<usize>>,
+    /// How many statements' halts are pending.
+    active: core::cell::Cell<u32>,
+}
+
+impl WriteStmts {
+    /// Whether a statement that writes has its halt pending.
+    pub(super) fn any(&self) -> bool {
+        self.active.get() > 0
+    }
+
+    /// Whether the DML run that just ended deferred its halt.
+    pub(super) fn take_deferred(&self) -> bool {
+        self.deferred.replace(false)
+    }
+
+    /// The DML run that just ended, `affected` rows changed, halts later.
+    pub(super) fn push_pending(&self, affected: usize) {
+        self.active.set(self.active.get() + 1);
+        self.pending.set(Some(affected));
+    }
+}
+
+/// The deferred halt of a statement that writes (see [`WriteStmts`]), to be
+/// passed to [`Connection::write_stmt_halt`] once its rows are handed out.
+#[derive(Debug)]
+pub(crate) struct PendingHalt {
+    /// The rows it changed (`p->nChange`); `None`: it does not count
+    /// changes (`p->changeCntOn` clear).
+    changes: Option<usize>,
+}
+
+impl Connection {
+    /// [`execute_returning`](Self::execute_returning) for a caller stepping
+    /// the rows: the statement runs up to its rows, its halt left pending
+    /// (`None` when there is none: the statement did not run) for
+    /// [`write_stmt_halt`](Self::write_stmt_halt).
+    pub(crate) fn execute_returning_deferred(
+        &mut self,
+        sql: &str,
+        params: &Params,
+    ) -> Result<(QueryResult, Option<PendingHalt>)> {
+        self.write_stmts.defer.set(true);
+        let r = self.execute_returning(sql, params);
+        self.write_stmts.defer.set(false);
+        self.write_stmts.deferred.set(false);
+        let pending = self.write_stmts.pending.take().map(|changes| PendingHalt {
+            changes: Some(changes),
+        });
+        match r {
+            Ok(rows) => Ok((rows, pending)),
+            Err(e) => {
+                if let Some(p) = pending {
+                    let _ = self.write_stmt_halt(p);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// `sqlite3VdbeHalt` of a statement whose halt was deferred
+    /// ([`execute_returning_deferred`](Self::execute_returning_deferred)):
+    /// in autocommit mode, when no other statement that writes is running,
+    /// the deferred foreign keys are checked and the transaction commits;
+    /// then `changes()` is set. A failure rolls the transaction back and
+    /// the statement changed no rows.
+    pub(crate) fn write_stmt_halt(&mut self, p: PendingHalt) -> Result<()> {
+        let w = &self.write_stmts;
+        w.active.set(w.active.get().saturating_sub(1));
+        let r = if self.autocommit_due() {
+            self.halt_commit()
+        } else {
+            Ok(())
+        };
+        if let Some(n) = p.changes {
+            // (`sqlite3VdbeSetChanges`; a failed commit changed nothing.)
+            let n = if r.is_ok() { n as i64 } else { 0 };
+            self.changes.set(n);
+            self.total_changes.set(self.total_changes.get() + n);
+        }
+        self.shared_cache_end();
+        r
+    }
+
+    /// [`write_stmt_halt`](Self::write_stmt_halt) on a connection borrowed
+    /// shared, which nothing can have written through: no commit is due.
+    pub(crate) fn write_stmt_halt_ref(&self, p: PendingHalt) {
+        let w = &self.write_stmts;
+        w.active.set(w.active.get().saturating_sub(1));
+        if let Some(n) = p.changes {
+            self.changes.set(n as i64);
+            self.total_changes.set(self.total_changes.get() + n as i64);
+        }
+    }
+
+    /// An `EXPLAIN` (or `EXPLAIN QUERY PLAN`) of a statement that writes
+    /// starts handing out its rows: its program is not read-only, so until
+    /// it halts it counts as a statement that writes (`db->nVdbeWrite`);
+    /// and the halt of the `EXPLAIN` of an INSERT / UPDATE / DELETE
+    /// (`dml`), whose program counts changes, sets `changes()` to 0.
+    pub(crate) fn explain_halt_begin(&self, dml: bool) -> PendingHalt {
+        let w = &self.write_stmts;
+        w.active.set(w.active.get() + 1);
+        PendingHalt {
+            changes: dml.then_some(0),
+        }
+    }
+
+    /// Whether a database has an open write transaction.
+    pub(super) fn write_txn_open(&self) -> bool {
+        let writing = |b: &Backend| matches!(b, Backend::Write(w) if w.holds_write_lock());
+        writing(&self.backend)
+            || self
+                .temp_db
+                .iter()
+                .chain(self.attached.iter())
+                .any(|d| writing(&d.backend))
+    }
+
+    /// The commit of an autocommit statement's halt when its virtual tables
+    /// were left to it: `sqlite3VdbeCheckFkDeferred`, then `vdbeCommit`
+    /// (`sqlite3VtabSync`, the commit, `sqlite3VtabCommit`). A failure
+    /// rolls everything back.
+    pub(super) fn halt_commit(&mut self) -> Result<()> {
+        let r = self
+            .fk_check_counters()
+            .and_then(|()| self.vm_vtab_txn(super::vm_vtab_txn::VtabTxn::Sync));
+        if let Err(e) = r {
+            self.halt_rollback_all()?;
+            return Err(e);
+        }
+        let vtabs = self.vm_vtabs();
+        if self.write_txn_open() {
+            self.autocommit_write_commit()?;
+            if !self.schema.is_current(self.backend.source()) {
+                self.schema = crate::schema::Schema::read(self.backend.source())?;
+            }
+        }
+        self.defer_foreign_keys.set(false);
+        self.fk_reset_counters();
+        self.vm_vtab_txn_on(vtabs, super::vm_vtab_txn::VtabTxn::Commit)
     }
 }

@@ -2120,9 +2120,19 @@ impl Shell {
                 Err(e) => return Err(e),
             }
         } else if has_returning(sql) {
-            let result = conn.execute_returning(sql, &params)?;
+            // Its rows shown among the authorizer lines of the steps that
+            // made them, before those of its commit (an FTS table's flush).
+            let chunks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let sink = std::rc::Rc::clone(&chunks);
+            conn.set_row_hook(Some(Box::new(move || {
+                sink.borrow_mut().push(hooks::take_auth_out());
+            })));
+            let r = conn.execute_returning(sql, &params);
+            conn.set_row_hook(None);
+            let result = r?;
             self.record_changes(result.rows.len());
-            self.emit_result(conn, sql, &result);
+            let chunks = std::mem::take(&mut *chunks.borrow_mut());
+            self.emit_result_stepped(conn, sql, &result, &chunks);
         } else {
             if is_pragma(sql) {
                 // A pragma setter on the VM returns its rows from the run.

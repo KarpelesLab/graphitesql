@@ -148,6 +148,10 @@ pub(super) struct Member {
     id: u64,
     /// The schema cookie this connection's catalog was read at.
     cookie: Cell<u32>,
+    /// How many of this connection's statements are running stepped one
+    /// row at a time (`db->nVdbeRead`): their table locks are held until
+    /// the last one ends, in autocommit mode too.
+    reads: Cell<u32>,
 }
 
 impl Drop for Member {
@@ -214,11 +218,30 @@ impl Member {
         if self.other_holds(&t, true) {
             return Err(locked(alloc::format!("database table is locked: {table}")));
         }
-        if !autocommit {
+        if !autocommit || self.reads.get() > 0 {
             self.add_lock(t, false);
             self.add_lock(String::from(SCHEMA), false);
         }
         Ok(())
+    }
+
+    /// `btreeEndTransaction` while other statements of the connection still
+    /// read (`downgradeAllSharedCacheTableLocks`): the write transaction
+    /// ends, its write locks become read locks.
+    fn downgrade(&self) {
+        if self.inner.writer.get() == Some(self.id) {
+            self.inner.writer.set(None);
+        }
+        let mut dirty = self.inner.dirty.borrow_mut();
+        if dirty.as_ref().is_some_and(|d| d.owner == self.id) {
+            *dirty = None;
+        }
+        drop(dirty);
+        for l in self.inner.locks.borrow_mut().iter_mut() {
+            if l.0 == self.id {
+                l.2 = false;
+            }
+        }
     }
 
     /// `sqlite3BtreeLockTable` for the VM's `OP_TableLock`: a write lock,
@@ -275,6 +298,7 @@ impl Connection {
             inner: cache.inner.clone(),
             id,
             cookie: Cell::new(cookie),
+            reads: Cell::new(0),
         });
         Ok(c)
     }
@@ -463,6 +487,29 @@ impl Connection {
         }
     }
 
+    /// A statement stepped one row at a time starts (`false`: not on a
+    /// shared cache): until [`shared_cache_stream_end`](Self::shared_cache_stream_end)
+    /// the table locks it takes are held, as SQLite's read transaction
+    /// holds them while a statement runs.
+    pub(super) fn shared_cache_stream_begin(&self) -> bool {
+        match &self.shared_cache {
+            Some(m) => {
+                m.reads.set(m.reads.get() + 1);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The end of a [`shared_cache_stream_begin`](Self::shared_cache_stream_begin)
+    /// statement: the end of a statement.
+    pub(super) fn shared_cache_stream_end(&self) {
+        if let Some(m) = &self.shared_cache {
+            m.reads.set(m.reads.get().saturating_sub(1));
+            self.shared_cache_end();
+        }
+    }
+
     /// Statement end: outside a transaction every lock is released; a
     /// connection still holding the write transaction publishes its
     /// uncommitted pages to the shared page cache.
@@ -474,7 +521,11 @@ impl Connection {
             return;
         }
         if self.autocommit_due() {
-            m.release();
+            if m.reads.get() == 0 {
+                m.release();
+            } else {
+                m.downgrade();
+            }
         } else if m.inner.writer.get() == Some(m.id)
             && let Backend::Write(w) = &*self.backend
         {

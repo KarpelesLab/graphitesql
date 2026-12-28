@@ -158,6 +158,19 @@ impl Connection {
         }
     }
 
+    /// For an `EXPLAIN` (or `EXPLAIN QUERY PLAN`) of a statement that
+    /// writes, whether that statement is an INSERT / UPDATE / DELETE
+    /// (see [`explain_halt_begin`](Self::explain_halt_begin)); `None` for
+    /// any other statement.
+    pub(crate) fn explain_writes(&self, sql: &str) -> Option<bool> {
+        let stmt = self.parse_cached(sql).ok()?;
+        let Ast::Explain { stmt: inner, .. } = &stmt else {
+            return None;
+        };
+        let dml = matches!(**inner, Ast::Insert(_) | Ast::Update(_) | Ast::Delete(_));
+        (!self.sql_readonly(sql)).then_some(dml)
+    }
+
     /// Whether `sql` is the statement [`prepared_enter`](Self::prepared_enter)
     /// marked: its authorizer answers are made the last run's (replayed by
     /// the compile that runs it) and the authorizer is not consulted.
@@ -770,21 +783,26 @@ impl<'c> Statement<'c> {
     /// Start the statement with its current bindings, returning its result
     /// rows to be stepped with [`Rows::next`] (`sqlite3_step`).
     ///
-    /// A `SELECT` or `PRAGMA` runs on the VM one row per [`Rows::next`].
-    /// An `EXPLAIN` listing (computed from the compiled program at once)
-    /// and any statement on a connection in shared-cache mode run to
-    /// completion here, and their rows are then returned one by one.
+    /// A `SELECT` or `PRAGMA` runs on the VM one row per [`Rows::next`]
+    /// (on a shared cache too, holding its table locks until it ends). An
+    /// `EXPLAIN` listing is computed from the compiled program; the
+    /// `EXPLAIN` of a statement that writes halts like one (its end sets
+    /// [`changes`](Connection::changes) to 0 for an INSERT / UPDATE /
+    /// DELETE).
     ///
     /// On a statement from [`Connection::prepare_mut`], a `SELECT` whose
     /// virtual table writes (FTS3's `optimize()`, an `fts5vocab` table
     /// flushing its FTS5 table's pending terms inside a transaction) runs on
     /// the write path, to completion here; its rows are then returned one by
-    /// one. A statement that
-    /// writes runs to completion here, as SQLite's first `sqlite3_step`
-    /// does: an `INSERT` / `UPDATE` / `DELETE … RETURNING` then returns its
-    /// `RETURNING` rows (all computed before the first is returned, as in
-    /// SQLite), one that writes a `PRAGMA`'s rows, and any other statement
-    /// no rows.
+    /// one. An `INSERT` / `UPDATE` / `DELETE … RETURNING` makes its changes
+    /// and computes its rows here (SQLite computes them all before handing
+    /// out the first), but halts as `sqlite3_step` does: only once
+    /// [`Rows::next`] steps past its last row, or the `Rows` is dropped,
+    /// does it commit (in autocommit mode: the commit hook, the deferred
+    /// foreign-key checks, the virtual tables' commit), and set
+    /// [`changes`](Connection::changes). Any other statement that writes
+    /// runs to completion here, as SQLite's first `sqlite3_step` does: one
+    /// that writes a `PRAGMA`'s rows, and any other statement no rows.
     ///
     /// # Errors
     ///
@@ -834,9 +852,18 @@ impl<'c> Statement<'c> {
         };
         if write && let Conn::Mut(c) = conn {
             let c: &mut Connection = c;
+            let mut halt = None;
             let result = match *kind {
                 Kind::Query => c
                     .execute_returning(sql, params)
+                    .map_err(|e| c.locate_error(sql, e)),
+                // Its rows are handed out before it halts (commits).
+                Kind::Dml { returning: true } => c
+                    .execute_returning_deferred(sql, params)
+                    .map(|(rows, h)| {
+                        halt = h;
+                        rows
+                    })
                     .map_err(|e| c.locate_error(sql, e)),
                 Kind::Dml { .. } => c
                     .execute_returning(sql, params)
@@ -846,8 +873,9 @@ impl<'c> Statement<'c> {
                     .execute_params(sql, params)
                     .map(|_| QueryResult::default()),
             }?;
-            let c: &Connection = c;
-            return Ok(Rows::new(c, sql, params, Opened::Rows(result), None, 0));
+            let mut rows = Rows::new(RowsConn::Mut(c), sql, params, Opened::Rows(result), None, 0);
+            rows.halt = halt;
+            return Ok(rows);
         }
         let conn: &Connection = conn.get();
         let fast = match fast {
@@ -860,13 +888,28 @@ impl<'c> Statement<'c> {
             _ => conn.misc.stmt_begin(sql),
         };
         match conn.query_open_with(sql, params, slot, fast) {
-            Ok(opened) => Ok(Rows::new(conn, sql, params, opened, live, 0)),
+            Ok(opened) => Ok(Rows::new(
+                RowsConn::Shared(conn),
+                sql,
+                params,
+                opened,
+                live,
+                0,
+            )),
             Err(e) => {
                 conn.misc.stmt_end(live);
                 Err(conn.locate_error(sql, e))
             }
         }
     }
+}
+
+/// Whether `sql` is an `EXPLAIN` (`EXPLAIN QUERY PLAN`), by its leading
+/// keyword.
+pub(crate) fn is_explain(sql: &str) -> bool {
+    sql.trim_start()
+        .get(..7)
+        .is_some_and(|k| k.eq_ignore_ascii_case("EXPLAIN"))
 }
 
 /// The parameters of `sql` by number (index 0 is parameter 1), as
@@ -913,7 +956,7 @@ pub(crate) fn scan_parameters(sql: &str) -> Vec<Option<String>> {
 /// keeps the database's read lock until its last row has been read, an
 /// error is returned, or the `Rows` is dropped (`sqlite3_reset`).
 pub struct Rows<'s> {
-    conn: &'s Connection,
+    conn: RowsConn<'s>,
     sql: &'s str,
     params: &'s Params,
     state: State<'s>,
@@ -922,6 +965,26 @@ pub struct Rows<'s> {
     /// How many times the statement met a stale schema before its first
     /// row and was run again.
     retry: usize,
+    /// The halt of an `INSERT` / `UPDATE` / `DELETE … RETURNING`, which
+    /// commits once its rows have been handed out (see
+    /// [`WriteStmts`](super::vm_route::WriteStmts)).
+    halt: Option<super::vm_route::PendingHalt>,
+}
+
+/// The connection of a [`Rows`]: a statement that writes holds it mutably,
+/// for its halt.
+pub(super) enum RowsConn<'s> {
+    Shared(&'s Connection),
+    Mut(&'s mut Connection),
+}
+
+impl RowsConn<'_> {
+    fn get(&self) -> &Connection {
+        match self {
+            RowsConn::Shared(c) => c,
+            RowsConn::Mut(c) => c,
+        }
+    }
 }
 
 /// Where a [`Rows`] stands.
@@ -963,7 +1026,7 @@ impl core::fmt::Debug for Rows<'_> {
 
 impl<'s> Rows<'s> {
     pub(super) fn new(
-        conn: &'s Connection,
+        conn: RowsConn<'s>,
         sql: &'s str,
         params: &'s Params,
         opened: Opened<'s>,
@@ -981,6 +1044,7 @@ impl<'s> Rows<'s> {
             state,
             live,
             retry,
+            halt: None,
         }
     }
 
@@ -999,6 +1063,17 @@ impl<'s> Rows<'s> {
         self.columns().len()
     }
 
+    /// The connection the statement runs on (`sqlite3_db_handle`), for
+    /// [`changes`](Connection::changes),
+    /// [`is_autocommit`](Connection::is_autocommit) and the other read-only
+    /// accessors while its rows are being stepped. (An `INSERT` / `UPDATE`
+    /// / `DELETE … RETURNING` has made its changes before its first row,
+    /// but `changes()` counts them, and an autocommit statement commits,
+    /// only once it is stepped past its last row or dropped.)
+    pub fn connection(&self) -> &Connection {
+        self.conn.get()
+    }
+
     /// Step to the next result row (`sqlite3_step`): `Ok(None)` once every
     /// row has been returned.
     ///
@@ -1013,7 +1088,7 @@ impl<'s> Rows<'s> {
         match self.advance() {
             Ok(true) => Ok(Some(self.current())),
             Ok(false) => Ok(None),
-            Err(e) => Err(self.conn.locate_error(self.sql, e)),
+            Err(e) => Err(self.conn.get().locate_error(self.sql, e)),
         }
     }
 
@@ -1037,7 +1112,7 @@ impl<'s> Rows<'s> {
         match &mut self.state {
             State::Select { run, row } => {
                 let first = !run.started;
-                let r = self.conn.select_run_step(run);
+                let r = self.conn.get().select_run_step(run);
                 match r {
                     Ok(true) => {
                         let regs = run.row();
@@ -1054,7 +1129,7 @@ impl<'s> Rows<'s> {
                     }
                     Err(e) => {
                         self.finish(false);
-                        if first && self.conn.select_schema_retry(&e) {
+                        if first && self.conn.get().select_schema_retry(&e) {
                             // Nothing ran: run the statement again on the
                             // reloaded schema.
                             if self.retry >= SQLITE_MAX_SCHEMA_RETRY {
@@ -1062,9 +1137,11 @@ impl<'s> Rows<'s> {
                                     "database schema has changed",
                                 )));
                             }
-                            let result =
-                                self.conn
-                                    .query_collect(self.sql, self.params, self.retry + 1)?;
+                            let result = self.conn.get().query_collect(
+                                self.sql,
+                                self.params,
+                                self.retry + 1,
+                            )?;
                             self.state = State::Rows { result, next: 0 };
                             return self.advance();
                         }
@@ -1073,34 +1150,62 @@ impl<'s> Rows<'s> {
                 }
             }
             State::Rows { result, next } => {
+                // The first step of an EXPLAIN of a statement that writes:
+                // it counts as one until it halts.
+                if *next == 0 && self.halt.is_none() && is_explain(self.sql) {
+                    let c = self.conn.get();
+                    self.halt = c
+                        .explain_writes(self.sql)
+                        .map(|dml| c.explain_halt_begin(dml));
+                }
                 if *next < result.rows.len() {
                     *next += 1;
                     Ok(true)
                 } else {
+                    // Past the last row: the statement halts.
+                    let r = self.halt();
                     self.finish(true);
-                    Ok(false)
+                    r.map(|()| false)
                 }
             }
             State::Done(_) => Ok(false),
         }
     }
 
-    /// End the statement, releasing its locks.
+    /// The deferred halt of a statement that writes, if it is pending.
+    fn halt(&mut self) -> Result<()> {
+        match (self.halt.take(), &mut self.conn) {
+            (Some(h), RowsConn::Mut(c)) => c.write_stmt_halt(h),
+            // (Nothing can have written through a shared connection: there
+            // is nothing to commit.)
+            (Some(h), RowsConn::Shared(c)) => {
+                c.write_stmt_halt_ref(h);
+                Ok(())
+            }
+            (None, _) => Ok(()),
+        }
+    }
+
+    /// End the statement, releasing its locks (a reset halts a statement
+    /// that writes, its error unreported).
     fn finish(&mut self, completed: bool) {
+        let _ = self.halt();
         let done = match &self.state {
             State::Select { run, .. } => State::Done(Columns::Borrowed(run.columns())),
             State::Rows { .. } => State::Done(Columns::Owned(Vec::new())),
             State::Done(_) => {
-                self.conn.misc.stmt_end(self.live.take());
+                self.conn.get().misc.stmt_end(self.live.take());
                 return;
             }
         };
         match core::mem::replace(&mut self.state, done) {
-            State::Select { run, .. } => self.conn.select_run_finish(run, self.sql, completed),
+            State::Select { run, .. } => {
+                self.conn.get().select_run_finish(run, self.sql, completed)
+            }
             State::Rows { result, .. } => self.state = State::Done(Columns::Owned(result.columns)),
             State::Done(_) => {}
         }
-        self.conn.misc.stmt_end(self.live.take());
+        self.conn.get().misc.stmt_end(self.live.take());
     }
 
     /// Every remaining row, collected (errors not located).

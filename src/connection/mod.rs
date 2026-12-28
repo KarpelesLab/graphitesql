@@ -38,7 +38,7 @@ mod vacuum_auth;
 mod vm_misc;
 mod vm_route;
 #[cfg(feature = "capi")]
-pub(crate) use vm_route::{VmStream, mem_to_value};
+pub(crate) use vm_route::{PendingHalt, VmStream, mem_to_value};
 mod params;
 mod vm_route_ddl;
 mod vm_vtab_txn;
@@ -256,6 +256,9 @@ pub struct Connection {
     returning_rows: core::cell::RefCell<Vec<Vec<Value>>>,
     /// The column names of the most recent `RETURNING` clause's program.
     returning_cols: core::cell::RefCell<Vec<String>>,
+    /// The statements that write whose halt is pending (`db->nVdbeWrite`),
+    /// see [`vm_route::WriteStmts`].
+    write_stmts: vm_route::WriteStmts,
     /// Count of open savepoints. Like `in_tx`, a non-zero count suppresses
     /// autocommit so changes accumulate until the outermost savepoint is released.
     open_savepoints: usize,
@@ -678,6 +681,7 @@ impl Connection {
             recursive_triggers: false,
             returning_rows: core::cell::RefCell::new(Vec::new()),
             returning_cols: core::cell::RefCell::new(Vec::new()),
+            write_stmts: vm_route::WriteStmts::default(),
             open_savepoints: 0,
             last_insert_rowid: core::cell::Cell::new(0),
             changes: core::cell::Cell::new(0),
@@ -1201,7 +1205,15 @@ impl Connection {
     ) -> Result<QueryResult> {
         let mut slot = vm_route::RunSlot::default();
         let opened = self.query_open(sql, params, &mut slot)?;
-        stmt::Rows::new(self, sql, params, opened, None, retry).collect_raw()
+        stmt::Rows::new(
+            stmt::RowsConn::Shared(self),
+            sql,
+            params,
+            opened,
+            None,
+            retry,
+        )
+        .collect_raw()
     }
 
     /// Give a position-less name-resolution error the source offset SQLite
@@ -1344,13 +1356,11 @@ impl Connection {
                     release();
                     return Err(e);
                 }
-                if self.shared_cache.is_none() {
-                    // Streamed: the run owns the transient lock now.
-                    return self
-                        .vm_open_select(sql, &sel, params, slot, took_transient)
-                        .map(Opened::Select);
-                }
-                self.vm_query(sql, &sel, params)
+                // Streamed: the run owns the transient lock (and on a
+                // shared cache its table locks) now.
+                return self
+                    .vm_open_select(sql, &sel, params, slot, took_transient)
+                    .map(Opened::Select);
             }
             Statement::Pragma(p) => {
                 if self.shared_cache.is_none() {
@@ -1812,7 +1822,9 @@ impl Connection {
     fn autocommit_write_commit(&mut self) -> Result<()> {
         let r = (|| -> Result<()> {
             self.commit_exclusive_lock()?;
-            if self.backend.writer()?.resident_dirty_pages() > 0 && self.fire_commit_hook() {
+            // (`vdbeCommit`: the hook runs for any write transaction, one
+            // that changed nothing too.)
+            if self.write_txn_open() && self.fire_commit_hook() {
                 return Err(commit_hook_veto());
             }
             self.backend.writer()?.commit()?;
@@ -2832,12 +2844,19 @@ impl Connection {
         let outer_skipped = self.stmt_sp_skipped.replace(!stmt_journal);
         let result = vm(self);
         let skipped = self.stmt_sp_skipped.replace(outer_skipped);
+        // A RETURNING statement whose halt is deferred until its rows have
+        // been handed out (`write_stmt_halt`).
+        let deferred = self.write_stmts.take_deferred();
         match result {
             Ok(affected) => {
                 if !skipped {
                     let _ = self.backend.writer()?.release_savepoint(STMT_SP);
                 }
                 let _ = self.release_attached(STMT_SP);
+                if deferred {
+                    self.write_stmts.push_pending(affected);
+                    return Ok(affected);
+                }
                 if self.autocommit_due() {
                     // Autocommit write: the implicit commit (a commit-hook
                     // veto or a failed commit — BUSY — rolls the statement's
@@ -2903,7 +2922,12 @@ impl Connection {
                     if self.autocommit_due() {
                         // (A failed commit rolls it all back after all,
                         // reporting the commit's error.)
-                        if let Err(ce) = self.autocommit_write_commit() {
+                        let commit = if deferred {
+                            self.halt_commit()
+                        } else {
+                            self.autocommit_write_commit()
+                        };
+                        if let Err(ce) = commit {
                             self.total_changes
                                 .set(self.total_changes.get() - self.stmt_fail_changes.get());
                             return Err(ce);

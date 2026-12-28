@@ -93,16 +93,17 @@ impl Connection {
     }
 
     /// Whether an autocommit statement should commit now: autocommit mode and
-    /// no open writable blob handle (whose statement holds the transaction,
-    /// like SQLite's `vdbeHalt` committing only when `nVdbeWrite` is 1).
+    /// no open writable blob handle nor other statement that writes with its
+    /// halt pending (whose statement holds the transaction, like SQLite's
+    /// `vdbeHalt` committing only when `nVdbeWrite` is 1).
     pub(super) fn autocommit_due(&self) -> bool {
-        self.is_autocommit() && !self.blob_write_open()
+        self.is_autocommit() && !self.blob_write_open() && !self.write_stmts.any()
     }
 
     /// Refuse a transaction-control statement while a writable blob handle is
     /// open (`cannot commit transaction - SQL statements in progress`).
     pub(super) fn blob_tx_guard(&self, what: &str) -> Result<()> {
-        if self.blob_write_open() {
+        if self.blob_write_open() || self.write_stmts.any() {
             return Err(Error::Error(format!(
                 "cannot {what} - SQL statements in progress"
             )));

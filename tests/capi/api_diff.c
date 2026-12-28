@@ -37,6 +37,13 @@
 **   - SQLITE_BUSY_SNAPSHOT of a stale WAL read transaction's write;
 **   - the result codes of step / reset / finalize (SQLITE_ROW / SQLITE_DONE
 **     in sqlite3_errcode, the error finalize returns, legacy prepare).
+**   - rows handed out as the program produces them: INSERT / UPDATE /
+**     DELETE ... RETURNING halting (committing, the commit hook, changes(),
+**     a deferred foreign key, the FTS modules' commit-time statements) only
+**     past the last row or at reset / finalize, a pending one holding back
+**     other statements' commits and COMMIT; EXPLAIN stepped (a pending
+**     EXPLAIN of a write counting as a writer); shared-cache table locks
+**     held while a statement is being stepped.
 **
 ** Usage: api_diff DIR (a scratch directory for database files).
 */
@@ -1482,6 +1489,286 @@ static void seq_corrupt(void) {
   sqlite3_close(db);
 }
 
+/* ---- Rows handed out as the program produces them ---------------------- */
+
+static int on_commit_print(void *p) {
+  (void)p;
+  printf("      commit hook\n");
+  return 0;
+}
+
+/* Printed by ret_step: the columns from `ret_col0` up to before `ret_ncol`,
+** and whether the change counts. */
+static int ret_col0 = 0, ret_ncol = 99, ret_counts = 1;
+
+/* One step of `s`, printing the result code, the row, and the connection's
+** state then. */
+static int ret_step(sqlite3 *db, sqlite3_stmt *s, const char *what) {
+  int rc = sqlite3_step(s), i;
+  printf("    %s: rc=%d", what, rc);
+  if (rc == SQLITE_ROW) {
+    printf(" row=");
+    for (i = ret_col0; i < sqlite3_column_count(s) && i < ret_ncol; i++) {
+      const unsigned char *t = sqlite3_column_text(s, i);
+      printf("%s%s", i > ret_col0 ? "|" : "", t ? (const char *)t : "NULL");
+    }
+  } else if (rc != SQLITE_DONE) {
+    printf(" %s", sqlite3_errmsg(db));
+  }
+  printf(" autocommit=%d", sqlite3_get_autocommit(db));
+  if (ret_counts)
+    printf(" changes=%d total=%d", sqlite3_changes(db), sqlite3_total_changes(db));
+  printf("\n");
+  return rc;
+}
+
+static void returning_steps(void) {
+  sqlite3 *db, *db2;
+  sqlite3_stmt *s, *s2;
+  char file[600];
+  int rc;
+  printf("returning: rows stepped\n");
+  path(file, sizeof file, "ret.db");
+  sqlite3_open(file, &db);
+  sqlite3_open(file, &db2);
+  exec(db, "CREATE TABLE t(a INTEGER PRIMARY KEY, b)");
+  sqlite3_commit_hook(db, on_commit_print, 0);
+  sqlite3_prepare_v2(db, "INSERT INTO t(b) VALUES('x'), ('y'), ('z') RETURNING a, b",
+                     -1, &s, 0);
+  ret_step(db, s, "insert");
+  rows(db, "SELECT count(*) FROM t");
+  rows(db2, "SELECT count(*) FROM t");
+  ret_step(db, s, "insert");
+  ret_step(db, s, "insert");
+  ret_step(db, s, "insert");
+  rows(db2, "SELECT count(*) FROM t");
+  sqlite3_finalize(s);
+
+  printf("  reset after the first row\n");
+  sqlite3_prepare_v2(db, "UPDATE t SET b = b || '!' RETURNING b", -1, &s, 0);
+  ret_step(db, s, "update");
+  rc = sqlite3_reset(s);
+  printf("    reset rc=%d autocommit=%d changes=%d total=%d\n", rc,
+         sqlite3_get_autocommit(db), sqlite3_changes(db),
+         sqlite3_total_changes(db));
+  rows(db2, "SELECT b FROM t");
+  printf("  finalize after the first row\n");
+  ret_step(db, s, "update again");
+  rc = sqlite3_finalize(s);
+  printf("    finalize rc=%d changes=%d\n", rc, sqlite3_changes(db));
+  rows(db2, "SELECT b FROM t");
+
+  printf("  another write between the rows\n");
+  sqlite3_prepare_v2(db, "DELETE FROM t WHERE a < 3 RETURNING a", -1, &s, 0);
+  ret_step(db, s, "delete");
+  exec(db, "INSERT INTO t(b) VALUES('w')");
+  printf("    after insert: changes=%d autocommit=%d\n", sqlite3_changes(db),
+         sqlite3_get_autocommit(db));
+  rows(db2, "SELECT count(*) FROM t");
+  exec(db, "INSERT INTO t(a) VALUES(3)");
+  printf("    after failed insert: changes=%d\n", sqlite3_changes(db));
+  ret_step(db, s, "delete");
+  ret_step(db, s, "delete");
+  sqlite3_finalize(s);
+  rows(db2, "SELECT a, b FROM t");
+
+  printf("  a read between the rows\n");
+  sqlite3_prepare_v2(db, "INSERT INTO t(b) VALUES('p'), ('q') RETURNING b", -1, &s, 0);
+  sqlite3_prepare_v2(db, "SELECT b FROM t ORDER BY a", -1, &s2, 0);
+  ret_step(db, s, "insert");
+  ret_step(db, s2, "select");
+  ret_step(db, s, "insert");
+  ret_step(db, s, "insert");
+  ret_step(db, s2, "select");
+  sqlite3_finalize(s2);
+  sqlite3_finalize(s);
+
+  printf("  inside a transaction\n");
+  exec(db, "BEGIN");
+  sqlite3_prepare_v2(db, "INSERT INTO t(b) VALUES('r'), ('s') RETURNING b", -1, &s, 0);
+  ret_step(db, s, "insert");
+  exec(db, "COMMIT");
+  printf("    autocommit=%d\n", sqlite3_get_autocommit(db));
+  ret_step(db, s, "insert");
+  ret_step(db, s, "insert");
+  exec(db, "COMMIT");
+  sqlite3_finalize(s);
+  printf("  rollback while rows are pending\n");
+  exec(db, "BEGIN");
+  sqlite3_prepare_v2(db, "INSERT INTO t(b) VALUES('u') RETURNING b", -1, &s, 0);
+  ret_step(db, s, "insert");
+  exec(db, "ROLLBACK");
+  ret_step(db, s, "insert");
+  sqlite3_finalize(s);
+  rows(db, "SELECT count(*) FROM t");
+
+  printf("  a commit-hook veto at the last step\n");
+  sqlite3_commit_hook(db, commit_veto, 0);
+  sqlite3_prepare_v2(db, "INSERT INTO t(b) VALUES('v') RETURNING b", -1, &s, 0);
+  ret_step(db, s, "insert");
+  ret_step(db, s, "insert");
+  rc = sqlite3_reset(s);
+  printf("    reset rc=%d\n", rc);
+  ret_step(db, s, "insert");
+  rc = sqlite3_finalize(s);
+  printf("    finalize rc=%d\n", rc);
+  sqlite3_commit_hook(db, 0, 0);
+  rows(db, "SELECT count(*) FROM t");
+
+  printf("  no rows\n");
+  sqlite3_commit_hook(db, on_commit_print, 0);
+  sqlite3_prepare_v2(db, "DELETE FROM t WHERE a > 100 RETURNING a", -1, &s, 0);
+  ret_step(db, s, "delete");
+  sqlite3_finalize(s);
+
+  printf("  foreign keys\n");
+  exec(db, "PRAGMA foreign_keys=ON; CREATE TABLE p(id PRIMARY KEY);"
+           "CREATE TABLE c(x REFERENCES p DEFERRABLE INITIALLY DEFERRED);"
+           "CREATE TABLE c2(x REFERENCES p);");
+  sqlite3_prepare_v2(db, "INSERT INTO c VALUES(1), (2) RETURNING x", -1, &s, 0);
+  ret_step(db, s, "deferred");
+  ret_step(db, s, "deferred");
+  ret_step(db, s, "deferred");
+  rc = sqlite3_reset(s);
+  printf("    reset rc=%d\n", rc);
+  ret_step(db, s, "deferred again");
+  rc = sqlite3_finalize(s);
+  printf("    finalize rc=%d %s\n", rc, sqlite3_errmsg(db));
+  sqlite3_prepare_v2(db, "INSERT INTO c2 VALUES(1) RETURNING x", -1, &s, 0);
+  ret_step(db, s, "immediate");
+  sqlite3_finalize(s);
+  rows(db, "SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM c2)");
+  sqlite3_close(db2);
+  sqlite3_close(db);
+}
+
+static void returning_fts(void) {
+  static const char *mods[] = {"fts5", "fts4", 0};
+  int i;
+  for (i = 0; mods[i]; i++) {
+    sqlite3 *db;
+    sqlite3_stmt *s;
+    char sql[200];
+    printf("returning: %s authorizer order\n", mods[i]);
+    ret_counts = 0;
+    sqlite3_open(":memory:", &db);
+    snprintf(sql, sizeof sql, "CREATE VIRTUAL TABLE f USING %s(a)", mods[i]);
+    exec(db, sql);
+    exec(db, "INSERT INTO f VALUES('x y')");
+    sqlite3_commit_hook(db, on_commit_print, 0);
+    sqlite3_set_authorizer(db, log_auth, 0);
+    printf("    prepare\n");
+    sqlite3_prepare_v2(db, "INSERT INTO f VALUES('a b'), ('c d') RETURNING a, rowid",
+                       -1, &s, 0);
+    ret_step(db, s, "insert");
+    ret_step(db, s, "insert");
+    ret_step(db, s, "insert");
+    printf("    reset after the first row\n");
+    sqlite3_reset(s);
+    ret_step(db, s, "insert");
+    sqlite3_reset(s);
+    printf("    reset done\n");
+    sqlite3_finalize(s);
+    printf("    update\n");
+    sqlite3_prepare_v2(db, "UPDATE f SET a = 'e' WHERE rowid = 1 RETURNING a", -1, &s, 0);
+    ret_step(db, s, "update");
+    ret_step(db, s, "update");
+    sqlite3_finalize(s);
+    sqlite3_set_authorizer(db, 0, 0);
+    rows(db, "SELECT rowid, a FROM f");
+    sqlite3_close(db);
+    ret_counts = 1;
+  }
+}
+
+static void explain_steps(void) {
+  sqlite3 *db, *db2;
+  sqlite3_stmt *s;
+  char file[600];
+  printf("explain: stepped\n");
+  path(file, sizeof file, "explain.db");
+  sqlite3_open(file, &db);
+  sqlite3_open(file, &db2);
+  exec(db, "CREATE TABLE t(a)");
+  sqlite3_commit_hook(db, on_commit_print, 0);
+  /* (Not the comment column: the oracle's library has no EXPLAIN comments.) */
+  ret_ncol = 7;
+  sqlite3_prepare_v2(db, "EXPLAIN INSERT INTO t VALUES(1)", -1, &s, 0);
+  ret_step(db, s, "explain");
+  ret_step(db, s, "explain");
+  exec(db, "INSERT INTO t VALUES(5)");
+  rows(db2, "SELECT count(*) FROM t");
+  ret_step(db, s, "explain");
+  sqlite3_reset(s);
+  rows(db2, "SELECT count(*) FROM t");
+  ret_step(db, s, "explain");
+  while (sqlite3_step(s) == SQLITE_ROW) {}
+  printf("    done: changes=%d\n", sqlite3_changes(db));
+  sqlite3_finalize(s);
+  exec(db, "INSERT INTO t VALUES(6)");
+  sqlite3_prepare_v2(db, "EXPLAIN CREATE TABLE u(x)", -1, &s, 0);
+  ret_col0 = 1;
+  ret_ncol = 2;
+  ret_step(db, s, "explain create");
+  ret_col0 = 0;
+  ret_ncol = 7;
+  sqlite3_finalize(s);
+  sqlite3_prepare_v2(db, "EXPLAIN SELECT * FROM t", -1, &s, 0);
+  ret_step(db, s, "explain select");
+  exec(db, "INSERT INTO t VALUES(7)");
+  rows(db2, "SELECT count(*) FROM t");
+  sqlite3_finalize(s);
+  ret_ncol = 99;
+  ret_col0 = 3;
+  sqlite3_prepare_v2(db, "EXPLAIN QUERY PLAN DELETE FROM t WHERE a IN (SELECT a FROM t)",
+                     -1, &s, 0);
+  ret_step(db, s, "eqp");
+  ret_step(db, s, "eqp");
+  sqlite3_reset(s);
+  ret_step(db, s, "eqp");
+  sqlite3_finalize(s);
+  ret_col0 = 0;
+  /* Never stepped: no halt. */
+  exec(db, "INSERT INTO t VALUES(8)");
+  sqlite3_prepare_v2(db, "EXPLAIN INSERT INTO t VALUES(1)", -1, &s, 0);
+  sqlite3_finalize(s);
+  printf("    unstepped: changes=%d\n", sqlite3_changes(db));
+  sqlite3_close(db2);
+  sqlite3_close(db);
+}
+
+static void shared_cache_steps(void) {
+  sqlite3 *a, *b;
+  sqlite3_stmt *s;
+  printf("shared cache: rows stepped\n");
+  sqlite3_open_v2("file:sc?mode=memory&cache=shared", &a,
+                  SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, 0);
+  sqlite3_open_v2("file:sc?mode=memory&cache=shared", &b,
+                  SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, 0);
+  exec(a, "CREATE TABLE t(x); INSERT INTO t VALUES(1), (2), (3)");
+  sqlite3_prepare_v2(a, "SELECT x FROM t", -1, &s, 0);
+  ret_step(a, s, "select");
+  exec(b, "INSERT INTO t VALUES(4)");
+  ret_step(a, s, "select");
+  ret_step(a, s, "select");
+  ret_step(a, s, "select");
+  exec(b, "INSERT INTO t VALUES(5)");
+  sqlite3_reset(s);
+  ret_step(a, s, "select");
+  sqlite3_reset(s);
+  exec(b, "INSERT INTO t VALUES(6)");
+  sqlite3_finalize(s);
+  sqlite3_prepare_v2(a, "INSERT INTO t VALUES(7), (8) RETURNING x", -1, &s, 0);
+  ret_step(a, s, "insert");
+  rows(b, "SELECT count(*) FROM t");
+  ret_step(a, s, "insert");
+  ret_step(a, s, "insert");
+  rows(b, "SELECT count(*) FROM t");
+  sqlite3_finalize(s);
+  sqlite3_close(b);
+  sqlite3_close(a);
+}
+
 int main(int argc, char **argv) {
   snprintf(dir, sizeof dir, "%s", argc > 1 ? argv[1] : ".");
   collations();
@@ -1502,5 +1789,9 @@ int main(int argc, char **argv) {
   step_codes();
   get_tables();
   seq_corrupt();
+  returning_steps();
+  returning_fts();
+  explain_steps();
+  shared_cache_steps();
   return 0;
 }

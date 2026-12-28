@@ -301,6 +301,10 @@ pub struct sqlite3_stmt {
     scan: Option<alloc::rc::Rc<crate::vm::vdbe::scanstatus::ScanState>>,
     /// Backing storage for the `SQLITE_SCANSTAT_NAME` / `_EXPLAIN` strings.
     scan_scratch: Vec<CString>,
+    /// The halt of an `INSERT` / `UPDATE` / `DELETE … RETURNING` whose rows
+    /// are being handed out: it commits when stepped past the last row or
+    /// reset (`sqlite3VdbeHalt`).
+    halt: Option<crate::connection::PendingHalt>,
 }
 
 /// A VM program in progress for one prepared statement: the run-time state
@@ -324,6 +328,29 @@ impl VmRun {
 }
 
 impl sqlite3_stmt {
+    /// `sqlite3VdbeHalt` of a statement reset with its halt pending (an
+    /// `INSERT … RETURNING` with rows left): it commits, and its error, if
+    /// any, becomes the statement's (returned by the reset).
+    fn halt_pending(&mut self) {
+        let Some(h) = self.halt.take() else {
+            return;
+        };
+        let Some(db) = (unsafe { self.db.as_mut() }) else {
+            return;
+        };
+        let r = db.conn.write_stmt_halt(h);
+        db.changes = db.conn.changes() as c_int;
+        if let Err(e) = r {
+            let rc = db.set_error_e(&e);
+            self.vrc = if db.errcode & 0xff == rc {
+                db.errcode
+            } else {
+                rc
+            };
+            self.vmsg = db.errmsg.clone();
+        }
+    }
+
     /// Stop a VM program in progress, releasing its locks.
     fn vm_end(&mut self) {
         self.vm_row = None;
@@ -338,6 +365,7 @@ impl sqlite3_stmt {
     }
 
     fn reset_run(&mut self) {
+        self.halt_pending();
         if let Some(db) = unsafe { self.db.as_ref() } {
             db.conn.misc.stmt_set_busy(self.live_id, false);
         }
@@ -1081,6 +1109,7 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         decltype_scratch: Vec::new(),
         scan: None,
         scan_scratch: Vec::new(),
+        halt: None,
     });
     let mut stmt = stmt;
     // `sqlite3_prepare` compiles the statement: its compile errors fail
@@ -1228,15 +1257,22 @@ fn ensure_executed_inner(stmt: &mut sqlite3_stmt) -> c_int {
             Err(e) => db.set_error_e(&e),
         }
     } else if stmt.returning {
-        // INSERT/UPDATE/DELETE … RETURNING: a mutation that also yields rows.
+        // INSERT/UPDATE/DELETE … RETURNING: a mutation that also yields rows,
+        // handed out before the statement halts (commits), as SQLite does.
         let r = match &stmt.raw {
-            Some(raw) => db.conn.execute_returning_bytes(raw, &stmt.params),
-            None => db.conn.execute_returning(&stmt.sql, &stmt.params),
+            Some(raw) => db
+                .conn
+                .execute_returning_bytes(raw, &stmt.params)
+                .map(|qr| (qr, None)),
+            None => db.conn.execute_returning_deferred(&stmt.sql, &stmt.params),
         };
         match r {
-            Ok(qr) => {
-                db.changes = qr.rows.len() as c_int;
+            Ok((qr, halt)) => {
+                if halt.is_none() {
+                    db.changes = db.conn.changes() as c_int;
+                }
                 db.last_insert_rowid = db.conn.last_insert_rowid();
+                stmt.halt = halt;
                 stmt.result = Some(qr);
                 SQLITE_OK
             }
@@ -1274,7 +1310,8 @@ fn ensure_executed_inner(stmt: &mut sqlite3_stmt) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
     if stmt.is_null() {
-        return SQLITE_ERROR;
+        // (`vdbeSafetyNotNull`.)
+        return SQLITE_MISUSE;
     }
     let st = unsafe { &mut *stmt };
     // A statement whose run ended is reset first (SQLite's automatic reset
@@ -1441,6 +1478,17 @@ unsafe fn step_inner(stmt: *mut sqlite3_stmt) -> c_int {
             };
         }
     }
+    // The first step of an EXPLAIN of a statement that writes: it runs
+    // (as a writer) until it halts.
+    if stmt.next == 0
+        && stmt.halt.is_none()
+        && stmt.result.is_some()
+        && crate::connection::stmt::is_explain(&stmt.sql)
+        && let Some(db) = unsafe { stmt.db.as_ref() }
+        && let Some(dml) = db.conn.explain_writes(&stmt.sql)
+    {
+        stmt.halt = Some(db.conn.explain_halt_begin(dml));
+    }
     match &stmt.result {
         // Row-producer: walk the materialized rows.
         Some(qr) if stmt.next < qr.rows.len() => {
@@ -1454,10 +1502,26 @@ unsafe fn step_inner(stmt: *mut sqlite3_stmt) -> c_int {
         }
         // Exhausted row-producer, or a mutation (result stays None) — done.
         _ => {
+            // The halt of an INSERT / UPDATE / DELETE … RETURNING: it
+            // commits now.
+            let halted = match (stmt.halt.take(), unsafe { stmt.db.as_mut() }) {
+                (Some(h), Some(db)) => {
+                    let r = db.conn.write_stmt_halt(h);
+                    db.changes = db.conn.changes() as c_int;
+                    r.map_err(|e| db.set_error_e(&e))
+                }
+                _ => Ok(()),
+            };
             if let Some(db) = unsafe { stmt.db.as_ref() } {
                 db.conn.misc.stmt_set_busy(stmt.live_id, false);
             }
-            SQLITE_DONE
+            match halted {
+                Ok(()) => SQLITE_DONE,
+                Err(rc) => {
+                    stmt.cur = None;
+                    rc
+                }
+            }
         }
     }
 }
@@ -1465,7 +1529,7 @@ unsafe fn step_inner(stmt: *mut sqlite3_stmt) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
     if stmt.is_null() {
-        return SQLITE_ERROR;
+        return SQLITE_OK;
     }
     // (Like `sqlite3_reset`: the error of the most recent step, if any.)
     stmt_reset(unsafe { &mut *stmt })
