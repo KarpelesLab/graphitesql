@@ -8,7 +8,12 @@
 //! modelled by reading past the end of a buffer as a `0` byte — so that column
 //! widths, wrapping, alignment, quoting, and escaping match byte-for-byte.
 
+use core::cell::Cell;
 use graphitesql::Value;
+
+/// `SQLITE_MAX_LENGTH`, the size limit of QRF's `sqlite3_str` output
+/// (`mxAlloc`): a string reaching it fails with `SQLITE_TOOBIG`.
+const STR_MAX: usize = 1_000_000_000;
 
 // --- Style / encoding constants (identical values to qrf.h) -----------------
 
@@ -626,13 +631,30 @@ fn has_wide_char(z: &[u8]) -> bool {
 /// `qrfEscape`: escape control characters in `out[start..]` (other than TAB,
 /// LF, and the CR of a CR-LF) as `^X` (Ascii) or a Unicode Control Picture
 /// (Symbol).
-fn escape(e_esc: u8, out: &mut Vec<u8>, start: usize) {
+///
+/// `base` is where the `sqlite3_str` holding `out` starts (its last
+/// `qrfWrite`): returns `false`, leaving `out` as is, when the escapes
+/// would take that string to `max` (`SQLITE_TOOBIG`).
+fn escape(e_esc: u8, out: &mut Vec<u8>, start: usize, base: usize, max: usize) -> bool {
     let src = &out[start..];
     let needs = |i: usize, c: u8| {
         c <= 0x1f && c != b'\t' && c != b'\n' && (c != b'\r' || at(src, i + 1) != b'\n')
     };
-    if !src.iter().enumerate().any(|(i, &c)| needs(i, c)) {
-        return;
+    let n_ctrl = src
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| needs(i, c))
+        .count();
+    if n_ctrl == 0 {
+        return true;
+    }
+    let grow = if e_esc == ESC_SYMBOL {
+        2 * n_ctrl
+    } else {
+        n_ctrl
+    };
+    if out.len().saturating_sub(base) + grow >= max {
+        return false;
     }
     let mut res = Vec::with_capacity(src.len() + 8);
     for (i, &c) in src.iter().enumerate() {
@@ -649,6 +671,7 @@ fn escape(e_esc: u8, out: &mut Vec<u8>, start: usize) {
     }
     out.truncate(start);
     out.extend_from_slice(&res);
+    true
 }
 
 /// CSV quoting table: a field containing any byte marked here is quoted.
@@ -902,6 +925,13 @@ pub struct Qrf<'a> {
     eqp: Vec<(i64, i64, Vec<u8>)>,
     /// Rows pushed for a style that renders the whole result at the end.
     held: Vec<Vec<Value>>,
+    /// `SQLITE_TOOBIG` of the output string: what follows is discarded.
+    too_big: std::rc::Rc<Cell<bool>>,
+    /// Where the output string starts in the buffer being rendered (the
+    /// last `qrfWrite`).
+    flushed: Cell<usize>,
+    /// `mxAlloc` of the output string: the connection's length limit.
+    str_max: usize,
 }
 
 impl<'a> Qrf<'a> {
@@ -1079,6 +1109,9 @@ impl<'a> Qrf<'a> {
             line_cols: None,
             eqp: Vec::new(),
             held: Vec::new(),
+            too_big: std::rc::Rc::new(Cell::new(false)),
+            flushed: Cell::new(0),
+            str_max: STR_MAX,
         }
     }
 
@@ -1154,8 +1187,21 @@ impl<'a> Qrf<'a> {
             _ => out.extend_from_slice(txt),
         }
         if self.spec.esc != ESC_OFF {
-            escape(self.spec.esc, out, start);
+            self.escape(out, start);
         }
+    }
+
+    /// [`escape`] of `out[start..]`, noting `SQLITE_TOOBIG`.
+    fn escape(&self, out: &mut Vec<u8>, start: usize) {
+        if !escape(self.spec.esc, out, start, self.flushed.get(), self.str_max) {
+            self.too_big.set(true);
+        }
+    }
+
+    /// Set the size limit of the output string (`SQLITE_LIMIT_LENGTH` of
+    /// the connection, which `sqlite3_str_new(db)` takes).
+    pub fn set_str_max(&mut self, n: i32) {
+        self.str_max = usize::try_from(n).unwrap_or(STR_MAX);
     }
 
     /// `qrfEncodeCsvBlob`.
@@ -1173,12 +1219,15 @@ impl<'a> Qrf<'a> {
             out.push(b'"');
         }
         if self.spec.esc != ESC_OFF {
-            escape(self.spec.esc, out, start);
+            self.escape(out, start);
         }
     }
 
     /// `qrfRenderValue`.
     fn render_value(&self, out: &mut Vec<u8>, v: &Value) {
+        if self.too_big.get() {
+            return;
+        }
         let start = out.len();
         match v {
             Value::Integer(i) => match &self.ifmt {
@@ -1203,6 +1252,19 @@ impl<'a> Qrf<'a> {
                         self.encode_text(out, &json);
                     }
                 } else {
+                    let per_byte = match self.spec.blob {
+                        BLOB_HEX | BLOB_SQL => 2,
+                        BLOB_TCL => 4,
+                        BLOB_JSON => 6,
+                        _ => 0,
+                    };
+                    if per_byte * b.len() + out.len().saturating_sub(self.flushed.get())
+                        >= self.str_max
+                    {
+                        // The sqlite3_str_appendchar() making room fails.
+                        self.too_big.set(true);
+                        return;
+                    }
                     match self.spec.blob {
                         BLOB_HEX | BLOB_SQL => {
                             if self.spec.blob == BLOB_SQL {
@@ -1241,10 +1303,16 @@ impl<'a> Qrf<'a> {
                             } else if self.spec.text == TEXT_CSV {
                                 self.encode_csv_blob(out, b);
                             } else if !b.is_empty() {
+                                // qrfWrite, then the blob into an empty string.
                                 let s = out.len();
-                                out.extend_from_slice(b);
-                                if self.spec.esc != ESC_OFF {
-                                    escape(self.spec.esc, out, s);
+                                self.flushed.set(s);
+                                if self.spec.esc != ESC_OFF && b.len() >= self.str_max {
+                                    self.too_big.set(true);
+                                } else {
+                                    out.extend_from_slice(b);
+                                    if self.spec.esc != ESC_OFF {
+                                        self.escape(out, s);
+                                    }
                                 }
                             }
                         }
@@ -1298,6 +1366,9 @@ impl<'a> Qrf<'a> {
                 out.extend_from_slice(b"...");
             }
         }
+        if out.len().saturating_sub(self.flushed.get()) >= self.str_max {
+            self.too_big.set(true);
+        }
     }
 
     /// Format a complete result set and return the output bytes.
@@ -1333,6 +1404,16 @@ impl<'a> Qrf<'a> {
         self.complete(&rows)
     }
 
+    /// [`finish`](Self::finish), and whether the output failed with
+    /// `SQLITE_TOOBIG` (`qrfStrErr`: the statement reports "string or blob
+    /// too big").
+    pub fn finish_checked(mut self) -> (Vec<u8>, bool) {
+        let rows = core::mem::take(&mut self.held);
+        let too_big = std::rc::Rc::clone(&self.too_big);
+        let out = self.complete(&rows);
+        (out, too_big.get())
+    }
+
     /// [`run`](Self::run) of the rows not yet pushed.
     fn complete(mut self, rows: &[Vec<Value>]) -> Vec<u8> {
         match self.spec.style {
@@ -1342,6 +1423,9 @@ impl<'a> Qrf<'a> {
             _ => {
                 for row in rows {
                     self.one_simple_row(row);
+                }
+                if self.too_big.get() {
+                    return self.out;
                 }
                 if self.n_col > 0 && self.n_row == 0 && self.spec.titles == ALWAYS {
                     self.simple_title();
@@ -1371,6 +1455,12 @@ impl<'a> Qrf<'a> {
                     }
                 }
             }
+        }
+        if self.too_big.get() {
+            // Everything after the failure is discarded.
+            let keep = self.flushed.get().min(self.out.len());
+            self.out.truncate(keep);
+            return self.out;
         }
         self.finalize();
         self.out
@@ -1448,7 +1538,11 @@ impl<'a> Qrf<'a> {
 
     /// `qrfOneSimpleRow`.
     fn one_simple_row(&mut self, row: &[Value]) {
+        if self.too_big.get() {
+            return;
+        }
         let mut o = core::mem::take(&mut self.out);
+        self.flushed.set(o.len());
         match self.spec.style {
             STYLE_OFF | STYLE_COUNT => {}
             STYLE_JSON => {
@@ -1547,11 +1641,23 @@ impl<'a> Qrf<'a> {
                     mx_w = 2;
                 }
                 let b_ww = self.spec.word_wrap == YES;
+                let row_base = self.flushed.get();
+                let mut val_err = false;
                 for (i, v) in row.iter().enumerate() {
                     width_print(&mut o, -mxcw, &names[i]);
                     o.extend_from_slice(&self.col_sep);
+                    // Each value is rendered into a string of its own
+                    // (pVal); after its SQLITE_TOOBIG it stays empty.
                     let mut val = Vec::new();
-                    self.render_value(&mut val, v);
+                    self.flushed.set(0);
+                    if !val_err {
+                        self.render_value(&mut val, v);
+                    }
+                    if self.too_big.get() {
+                        val_err = true;
+                        self.too_big.set(false);
+                        val.clear();
+                    }
                     let mut zv: &[u8] = &val;
                     let mut cnt = 0;
                     loop {
@@ -1572,6 +1678,18 @@ impl<'a> Qrf<'a> {
                             break;
                         }
                     }
+                }
+                self.flushed.set(row_base);
+                if val_err {
+                    // qrfStrErr(p, pVal): the row is written, then the
+                    // statement fails.
+                    if o.len().saturating_sub(row_base) < self.str_max {
+                        self.out = o;
+                        self.n_row += 1;
+                        self.too_big.set(true);
+                        return;
+                    }
+                    self.too_big.set(true);
                 }
             }
             STYLE_EQP => {
@@ -1599,6 +1717,14 @@ impl<'a> Qrf<'a> {
                 }
                 o.extend_from_slice(&self.row_sep);
             }
+        }
+        if o.len().saturating_sub(self.flushed.get()) >= self.str_max {
+            self.too_big.set(true);
+        }
+        if self.too_big.get() {
+            // The string is reset: the row's output since the last write
+            // is lost.
+            o.truncate(self.flushed.get().min(o.len()));
         }
         self.out = o;
         self.n_row += 1;

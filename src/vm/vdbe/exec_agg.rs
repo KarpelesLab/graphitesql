@@ -287,7 +287,7 @@ impl AggCtx {
             AggCtx::JsonArray { items, .. } => items.push(json_of(&argv[0])?),
             AggCtx::JsonObject { items, .. } => {
                 if argv[0].flags & MEM_NULL == 0 {
-                    let k = crate::func::ops::to_text(&argv[0].to_value());
+                    let k = crate::func::json::jtext(&argv[0].to_value());
                     items.push((Some(k), json_of(&argv[1])?));
                 } else {
                     items.push((None, crate::func::json::Json::Null));
@@ -556,7 +556,7 @@ fn json_result(out: &mut Mem, j: crate::func::json::Json, blob: bool) {
     if blob {
         out.set_blob(&j.to_jsonb());
     } else {
-        out.set_str(j.serialize().as_bytes());
+        out.set_str(&crate::func::json::text_bytes(&j.serialize()));
         out.e_subtype = JSON_SUBTYPE;
         out.flags |= MEM_SUBTYPE;
     }

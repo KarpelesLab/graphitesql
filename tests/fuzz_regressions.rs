@@ -992,3 +992,96 @@ fn like_escape_checked_before_null_operands() {
         ",
     );
 }
+
+/// The `OP_OpenDup` groups of a window function in a trigger program are
+/// per frame: left over after the trigger returned, they made the caller's
+/// (and the next invocation's) cursors of the same numbers hand their
+/// ephemeral tables around ("database disk image is malformed").
+#[test]
+fn trigger_window_open_dup_groups_per_frame() {
+    assert_same(
+        "trigger-window-opendup",
+        "CREATE TABLE t0(c0, c1);
+         CREATE TABLE t1(c0 UNIQUE, c1);
+         INSERT INTO t1 VALUES (10, 14), (11, 15);
+         CREATE TRIGGER tr AFTER INSERT ON t0 BEGIN
+           UPDATE t0 SET c1 = c0 WHERE EXISTS (SELECT lag(c0) OVER () FROM t0 AS a1);
+         END;
+         INSERT INTO t0 SELECT NULL, 5 FROM (SELECT a0.c0 FROM t1 AS a0 ORDER BY 1);
+         SELECT * FROM t0;
+         CREATE TABLE t2(a, b);
+         CREATE TRIGGER tr2 AFTER INSERT ON t2 BEGIN
+           UPDATE t2 SET b = (SELECT sum(a) OVER (ORDER BY a ROWS 1 PRECEDING) FROM t2 LIMIT 1);
+         END;
+         INSERT INTO t2 SELECT x, 0 FROM (SELECT c0 AS x FROM t1 ORDER BY 1 DESC);
+         INSERT INTO t2 SELECT x, 0 FROM (SELECT c0 AS x FROM t1 ORDER BY 1);
+         SELECT * FROM t2;
+        ",
+    );
+}
+
+/// json_group_array / json_group_object (and their jsonb_ and window
+/// forms) copy the bytes of TEXT that is not valid UTF-8, keys included,
+/// as the scalar JSON functions do.
+#[test]
+fn json_group_aggregates_keep_non_utf8_bytes() {
+    assert_same(
+        "json-group-non-utf8",
+        "CREATE TABLE t(k, v);
+         INSERT INTO t VALUES (CAST(x'61ff62' AS TEXT), CAST(x'63fe' AS TEXT)),
+           ('k2', CAST(x'80' AS TEXT)), (CAST(x'c3' AS TEXT), json_array(CAST(x'ff' AS TEXT)));
+         SELECT hex(json_group_array(v)), hex(json_group_object(k, v)),
+                hex(jsonb_group_array(v)), hex(jsonb_group_object(k, v)) FROM t;
+         SELECT hex(json_group_array(v) OVER (ORDER BY rowid ROWS 1 PRECEDING)),
+                hex(json_group_object(k, v) OVER (ORDER BY rowid ROWS 1 PRECEDING)) FROM t;
+         SELECT hex(json_group_array(k)), json_valid(json_group_array(k)),
+                length(json_group_object(k, k)) FROM t;
+         SELECT hex(json_group_array(json(CAST(x'225aff22' AS TEXT)))) FROM t;
+        ",
+    );
+}
+
+/// The shell's result formatter (QRF) renders into an `sqlite3_str` bounded
+/// by the connection's length limit: a value whose rendering (the `^@`
+/// escapes of a zeroblob, its hex or JSON form) reaches it fails the
+/// statement with "string or blob too big", the output before the failure
+/// kept. Found by the fuzzer as a ~600 MB zeroblob under DISTINCT against
+/// the default 1e9 limit; reproduced here with a small `.limit length`.
+/// (Only overflows by a large append: whether a small one fails right at
+/// the limit depends on `sqlite3_msize` of the string's buffer.)
+#[test]
+fn shell_output_string_too_big() {
+    assert_same(
+        "qrf-too-big",
+        ".limit length 1000
+         SELECT 1, zeroblob(600);
+         SELECT 2;
+         SELECT DISTINCT NULL, NULL, zeroblob(600);
+         SELECT 3, zeroblob(500), zeroblob(499);
+         SELECT 3, zeroblob(499), zeroblob(499);
+         SELECT 4 UNION ALL SELECT zeroblob(700) UNION ALL SELECT 5;
+         SELECT 4, CAST(zeroblob(600) AS TEXT);
+         SELECT printf('%.998c', 'a');
+         .mode quote
+         SELECT 6, zeroblob(400), 7;
+         SELECT 6, zeroblob(600), 7;
+         .mode json
+         SELECT 7 a UNION ALL SELECT zeroblob(170);
+         SELECT 8 a UNION ALL SELECT zeroblob(160);
+         .mode tcl
+         SELECT zeroblob(260);
+         .mode csv
+         SELECT zeroblob(600), 1;
+         .mode line
+         SELECT 1 a, 2 b UNION ALL SELECT zeroblob(600), 3 UNION ALL SELECT 4, 5;
+         .mode box
+         SELECT zeroblob(600) a, 1 b;
+         .mode html
+         SELECT zeroblob(600) a, 1 b;
+         .mode insert
+         SELECT zeroblob(600) a, 1 b;
+         .mode list
+         SELECT 9;
+        ",
+    );
+}

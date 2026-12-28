@@ -2245,6 +2245,7 @@ impl Shell {
         let spec = self.exec_spec(explain);
         let jsonb = |b: &[u8]| jsonb_to_json(conn, b);
         let mut q = qrf::Qrf::new(&spec, &cols, explain, Some(&jsonb));
+        q.set_str_max(conn.limit(0, -1));
         let mut n = 0usize;
         let mut vals = Vec::new();
         let err = loop {
@@ -2281,11 +2282,13 @@ impl Shell {
             self.flush_puts();
             self.trace_step();
         }
-        let bytes = q.finish();
+        let (bytes, too_big) = q.finish_checked();
         self.flush_puts();
         let _ = self.out.write_all(&bytes);
         match err {
             Some(e) => Err(e),
+            // QRF's output string failed (qrfStrErr).
+            None if too_big => Err(graphitesql::Error::Error("string or blob too big".into())),
             None => Ok(()),
         }
     }

@@ -56,6 +56,8 @@ struct VdbeFrame {
     // changes() in trigger programs (field appended at the end):
     /// `nDbChange`: `db->nChange` when the frame was entered.
     n_db_change: Option<i64>,
+    /// The caller's `OP_OpenDup` groups: cursor numbers are per frame.
+    eph_dups: BTreeMap<usize, usize>,
 }
 
 /// The run-time state of sub-programs and foreign-key counters (the
@@ -167,6 +169,7 @@ impl<'v> VdbeExec<'v> {
             token: prog.token,
             vtab: core::mem::take(&mut self.s.vtab),
             n_db_change: self.s.prog.db_change,
+            eph_dups: core::mem::take(&mut self.s.eph_dups),
         };
         self.s.prog.frames.push(frame);
         self.n_change = 0;
@@ -241,6 +244,7 @@ impl<'v> VdbeExec<'v> {
         self.s.vtab = f.vtab;
         self.s.once = f.once;
         self.s.rowsets = f.rowsets;
+        self.s.eph_dups = f.eph_dups;
         self.s.prog.cur = f.parent;
         let caller = self.cur_ops();
         self.pc = if op.p2 as u8 == OE_IGNORE {
