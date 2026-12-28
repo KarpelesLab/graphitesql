@@ -33,6 +33,14 @@ fn fuzz_dir() -> std::path::PathBuf {
     d
 }
 
+/// The campaign's scratch directory, inside [`fuzz_dir`]: removed when the
+/// campaign ends, so it must not be shared with the other tests.
+fn campaign_dir() -> std::path::PathBuf {
+    let d = fuzz_dir().join("campaign");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
 /// Remove a database file together with its `-journal` / `-wal` / `-shm`
 /// sidecars (writing a corrupt file can leave a rollback journal or WAL behind).
 fn rm_db(p: &str) {
@@ -731,7 +739,7 @@ fn random_mutation_campaign() {
             started.clone(),
         );
         hs.push(std::thread::spawn(move || {
-            let path = fuzz_dir()
+            let path = campaign_dir()
                 .join(format!("camp-{w}.db"))
                 .to_string_lossy()
                 .into_owned();
@@ -794,7 +802,9 @@ fn random_mutation_campaign() {
     }
     done.store(true, Ordering::Relaxed);
     std::panic::set_hook(prev);
-    let _ = std::fs::remove_dir_all(fuzz_dir());
+    // Only the campaign's own directory: other tests of this binary run
+    // concurrently in `fuzz_dir()`.
+    let _ = std::fs::remove_dir_all(campaign_dir());
     let f = findings.lock().unwrap();
     if out_dir.is_none() {
         assert!(
