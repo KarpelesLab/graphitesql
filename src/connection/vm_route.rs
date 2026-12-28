@@ -98,6 +98,35 @@ fn cache_key_eq(a: &CacheKey, b: &CacheKey) -> bool {
 #[derive(Default)]
 struct VmStmtCaches(core::cell::RefCell<Vec<(CacheKey, Rc<VmStmtCache>)>>);
 
+impl VmStmtCaches {
+    /// The cache for `key`, made on first use. The one found last is kept
+    /// first: the connection's settings rarely change, so the lookup is
+    /// usually one comparison.
+    #[inline(always)]
+    fn get(&self, key: CacheKey) -> Rc<VmStmtCache> {
+        if let Some((k, c)) = self.0.borrow().first()
+            && cache_key_eq(k, &key)
+        {
+            return Rc::clone(c);
+        }
+        self.get_slow(key)
+    }
+
+    #[inline(never)]
+    fn get_slow(&self, key: CacheKey) -> Rc<VmStmtCache> {
+        let mut v = self.0.borrow_mut();
+        let i = match v.iter().position(|(k, _)| cache_key_eq(k, &key)) {
+            Some(i) => i,
+            None => {
+                v.push((key, Rc::new(VmStmtCache::default())));
+                v.len() - 1
+            }
+        };
+        v[..=i].rotate_right(1);
+        Rc::clone(&v[0].1)
+    }
+}
+
 /// [`Connection::vm_text_key`].
 type TextKey = (ParseLimits, i32);
 
@@ -438,14 +467,7 @@ impl Connection {
             // the prepared statements).
             like_registered.then_some(self.case_sensitive_like),
         );
-        let caches = self.schema.memo_slot(VmStmtCaches::default);
-        let mut v = caches.0.borrow_mut();
-        if let Some((_, c)) = v.iter().find(|(k, _)| cache_key_eq(k, &key)) {
-            return Rc::clone(c);
-        }
-        let c = Rc::new(VmStmtCache::default());
-        v.push((key, Rc::clone(&c)));
-        c
+        self.schema.memo_slot_ref(VmStmtCaches::default).get(key)
     }
 
     /// [`AuxKey`] of the connection's TEMP and attached databases.
@@ -1251,7 +1273,11 @@ impl Connection {
                     last_insert_rowid: last,
                     func_host: Some(&host),
                     row_changes: record.then_some(&mut changes),
-                    aux: super::vm_route_ddl::vm_aux_write(&mut self.temp_db, &mut self.attached),
+                    aux: if self.temp_db.is_none() && self.attached.is_empty() {
+                        Vec::new()
+                    } else {
+                        super::vm_route_ddl::vm_aux_write(&mut self.temp_db, &mut self.attached)
+                    },
                 };
                 exec.step(&mut env)
             };

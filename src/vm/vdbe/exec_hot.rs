@@ -307,11 +307,12 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Once => {
-                    if self.s.once[pc] {
+                    let tag = self.s.once_tag();
+                    if self.s.once[pc] == tag {
                         pc = op.p2 as usize;
                         continue;
                     }
-                    self.s.once[pc] = true;
+                    self.s.once[pc] = tag;
                 }
                 OP_IfNoHope | OP_NoConflict | OP_NotFound | OP_Found => {
                     if tri!(self.op_found_hot(op, env)) {

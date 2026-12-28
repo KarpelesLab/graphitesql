@@ -191,8 +191,14 @@ pub struct VdbeExec<'v> {
 /// [`VdbeScratch`].
 #[derive(Default)]
 pub struct ExecState {
-    /// `OP_Once` flags by instruction address.
-    once: Vec<bool>,
+    /// `OP_Once` flags by instruction address: an entry equal to
+    /// [`once_tag`](Self::once_tag) has fired in this run (SQLite compares
+    /// `pOp->p1` with a per-run `aOp[0].p1` the same way), so starting a run
+    /// clears them all by moving the tag rather than by writing each.
+    once: Vec<u32>,
+    /// Runs since the `once` entries were last zeroed; the current run's
+    /// tag is one more (see [`once_tag`](Self::once_tag)).
+    once_run: u32,
     /// `RowSet` objects by register.
     rowsets: BTreeMap<usize, RowSet>,
     /// Scratch for `OP_MakeRecord`.
@@ -603,10 +609,22 @@ fn park<T>(slot: &mut Vec<T>, v: Vec<T>) {
 }
 
 impl ExecState {
+    /// The value an `OP_Once` entry holds once it fired in this run (never
+    /// 0, which entries start as).
+    #[inline(always)]
+    pub(crate) fn once_tag(&self) -> u32 {
+        self.once_run + 1
+    }
+
     /// The state a fresh execution starts from (`sqlite3VdbeRewind`), for
     /// what the finished run may have left; allocations are kept.
     fn reset(&mut self) {
-        self.once.fill(false);
+        // A new tag for the next run; on wrap-around, zero the entries.
+        self.once_run += 1;
+        if self.once_run == u32::MAX {
+            self.once.fill(0);
+            self.once_run = 0;
+        }
         if !self.rowsets.is_empty() {
             self.rowsets.clear();
         }
@@ -655,7 +673,7 @@ impl<'v> VdbeExec<'v> {
         }
         let n_op = p.a_op.len();
         if s.once.len() != n_op {
-            s.once.resize(n_op, false);
+            s.once.resize(n_op, 0);
         }
         VdbeExec {
             p,
@@ -680,25 +698,40 @@ impl<'v> VdbeExec<'v> {
     /// The state to keep for the next execution (`sqlite3_reset`), reset:
     /// `None` when the program stopped inside a trigger sub-program (whose
     /// frame owns the registers then). Cursors are closed first.
-    pub fn into_scratch(self) -> Option<VdbeScratch> {
+    #[inline]
+    pub fn into_scratch(mut self) -> Option<VdbeScratch> {
         if self.s.prog.depth() != 0 {
             return None;
         }
+        // Reset in place (no move of the whole execution), then move out
+        // the three parts kept.
+        self.release_for_scratch();
         let VdbeExec {
-            mut a_mem,
-            mut cursors,
+            a_mem,
+            cursors,
             mut s,
             ..
         } = self;
+        // The parked arrays were taken by `with_scratch`: nothing to drop.
+        park(&mut s.parked_mem, a_mem);
+        park(&mut s.parked_slots, cursors);
+        Some(VdbeScratch(s))
+    }
+
+    /// The reset part of [`into_scratch`](Self::into_scratch):
+    /// `releaseMemArray` and `closeAllCursors`, keeping the allocations.
+    #[inline(never)]
+    fn release_for_scratch(&mut self) {
         // `releaseMemArray`.
-        for m in &mut a_mem {
+        for m in &mut self.a_mem {
             if m.z.capacity() > SCRATCH_MAX_BUF {
                 m.z = Vec::new();
             }
             m.reset();
         }
         // `closeAllCursors`: the cursor objects are kept by slot.
-        let st = &mut *s;
+        let st = &mut *self.s;
+        let cursors = &mut self.cursors;
         if st.spare_cursors.len() < cursors.len() {
             st.spare_cursors.resize_with(cursors.len(), || None);
         }
@@ -709,10 +742,6 @@ impl<'v> VdbeExec<'v> {
             }
         }
         st.reset();
-        // The parked arrays were taken by `with_scratch`: nothing to drop.
-        park(&mut st.parked_mem, a_mem);
-        park(&mut st.parked_slots, cursors);
-        Some(VdbeScratch(s))
     }
 
     /// A cursor object for slot `i`: the recycled one of a previous
@@ -1317,10 +1346,11 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Once => {
-                    if self.s.once[pc] {
+                    let tag = self.s.once_tag();
+                    if self.s.once[pc] == tag {
                         self.pc = op.p2;
                     } else {
-                        self.s.once[pc] = true;
+                        self.s.once[pc] = tag;
                     }
                 }
                 OP_If => {

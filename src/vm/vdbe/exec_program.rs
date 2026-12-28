@@ -42,7 +42,7 @@ struct VdbeFrame {
     /// The caller's `apCsr`.
     cursors: Vec<Option<Box<VdbeCursor>>>,
     /// The caller's `aOnce`.
-    once: Vec<bool>,
+    once: Vec<u32>,
     /// The caller's RowSet objects (they live in its registers).
     rowsets: BTreeMap<usize, RowSet>,
     /// `nChange`: the caller's change counter.
@@ -152,7 +152,7 @@ impl<'v> VdbeExec<'v> {
             pc,
             a_mem: core::mem::replace(&mut self.a_mem, alloc::vec![Mem::default(); n_mem]),
             cursors: core::mem::replace(&mut self.cursors, cursors),
-            once: core::mem::replace(&mut self.s.once, alloc::vec![false; prog.a_op.len()]),
+            once: core::mem::replace(&mut self.s.once, alloc::vec![0; prog.a_op.len()]),
             rowsets: core::mem::take(&mut self.s.rowsets),
             n_change: self.n_change,
             last_rowid: env.last_insert_rowid.get(),

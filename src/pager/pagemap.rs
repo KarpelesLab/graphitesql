@@ -25,11 +25,25 @@ pub(crate) struct PageMap<T> {
     len: usize,
 }
 
-/// One chunk of slots and how many of them are occupied.
+/// One chunk of slots and how many of them are occupied. The slots are a
+/// fixed-size array, so indexing it by the low bits of a page number needs
+/// no bounds check.
 #[derive(Clone)]
 struct Chunk<T> {
     used: usize,
-    slots: Box<[Option<T>]>,
+    slots: Box<[Option<T>; CHUNK]>,
+}
+
+impl<T> Chunk<T> {
+    fn new() -> Chunk<T> {
+        let mut v = Vec::with_capacity(CHUNK);
+        v.resize_with(CHUNK, || None);
+        let slots: Box<[Option<T>; CHUNK]> = match v.into_boxed_slice().try_into() {
+            Ok(b) => b,
+            Err(_) => unreachable!("a chunk has CHUNK slots"),
+        };
+        Chunk { used: 0, slots }
+    }
 }
 
 impl<T> Default for PageMap<T> {
@@ -73,14 +87,7 @@ impl<T> PageMap<T> {
         if c >= self.chunks.len() {
             self.chunks.resize_with(c + 1, || None);
         }
-        let chunk = self.chunks[c].get_or_insert_with(|| {
-            let mut v = Vec::with_capacity(CHUNK);
-            v.resize_with(CHUNK, || None);
-            Chunk {
-                used: 0,
-                slots: v.into_boxed_slice(),
-            }
-        });
+        let chunk = self.chunks[c].get_or_insert_with(Chunk::new);
         let old = chunk.slots[i].replace(v);
         if old.is_none() {
             chunk.used += 1;

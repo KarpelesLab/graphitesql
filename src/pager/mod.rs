@@ -93,6 +93,16 @@ impl Page {
 pub trait PageSource {
     /// Fetch page `number` (1-based).
     fn page(&self, number: u32) -> Result<Page>;
+    /// Fetch page `number` when it is a page of the database
+    /// (`1..=page_count()`), `None` when it is out of range: the b-tree
+    /// descent's `getAndInitPage` bound check and fetch in one call.
+    #[inline]
+    fn page_in_range(&self, number: u32) -> Result<Option<Page>> {
+        if number == 0 || number > self.page_count() {
+            return Ok(None);
+        }
+        self.page(number).map(Some)
+    }
     /// The database header.
     fn header(&self) -> &DatabaseHeader;
     /// The header of a write transaction staged on this source, which page 1

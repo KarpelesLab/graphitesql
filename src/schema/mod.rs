@@ -261,6 +261,28 @@ impl Schema {
         v
     }
 
+    /// [`memo_slot`](Self::memo_slot) lending the slot's value: the
+    /// per-statement lookup of the VM's prepared programs, which takes no
+    /// reference count on the slot.
+    #[inline]
+    pub fn memo_slot_ref<T: Any>(&self, build: impl FnOnce() -> T) -> core::cell::Ref<'_, T> {
+        let cur = self.cur();
+        match core::cell::Ref::filter_map(cur.slot.borrow(), |v| {
+            v.as_deref().and_then(|v| v.downcast_ref::<T>())
+        }) {
+            Ok(t) => t,
+            Err(old) => {
+                drop(old);
+                *cur.slot.borrow_mut() = Some(Rc::new(build()) as Rc<dyn Any>);
+                core::cell::Ref::map(cur.slot.borrow(), |v| {
+                    v.as_deref()
+                        .and_then(|v| v.downcast_ref::<T>())
+                        .expect("just stored")
+                })
+            }
+        }
+    }
+
     /// All objects, in `sqlite_schema` (rowid) order.
     pub fn objects(&self) -> &[SchemaObject] {
         &self.cur().objects

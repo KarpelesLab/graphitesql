@@ -345,6 +345,12 @@ pub struct WritePager {
     /// a write to one only makes the cursors of the others re-read their
     /// pages).
     root_gens: [u64; ROOT_GENS],
+    // Cache retention across transactions (field appended at the end):
+    /// The clean read cache holds a page read while no lock was held (on
+    /// the read-only path, between statements): a write transaction then
+    /// drops the cache rather than keep it (see
+    /// [`acquire_write_intent_slow`](Self::acquire_write_intent_slow)).
+    unlocked_fill: Cell<bool>,
 }
 
 /// Slots of [`WritePager`]'s per-b-tree write generations.
@@ -654,6 +660,7 @@ impl WritePager {
             wal_opens: Cell::new(opened),
             attributed: 0,
             root_gens: [0; ROOT_GENS],
+            unlocked_fill: Cell::new(false),
         })
     }
 
@@ -764,6 +771,7 @@ impl WritePager {
             wal_opens: Cell::new(0),
             attributed: 0,
             root_gens: [0; ROOT_GENS],
+            unlocked_fill: Cell::new(false),
         };
         // Page 1: db header (0..100) + an empty table-leaf b-tree at offset 100.
         let mut page1 = vec![0u8; page_size as usize];
@@ -942,6 +950,7 @@ impl WritePager {
     /// new page epoch.
     fn clear_read_cache(&self) {
         self.read_cache.borrow_mut().clear();
+        self.unlocked_fill.set(false);
         self.epoch.set(self.epoch.get().wrapping_add(1));
     }
 
@@ -986,10 +995,34 @@ impl WritePager {
     }
 
     /// [`read_page`](Self::read_page), sharing the buffer when possible.
+    ///
+    /// The hot path of a b-tree descent (`sqlite3PagerGet` → `pcache1Fetch`
+    /// finding the page): a staged page, or a clean page the read cache
+    /// holds and may serve (rollback mode, no shared cache, see
+    /// [`read_page`](Self::read_page)'s coherency rules). Everything else
+    /// is [`read_page_rc_slow`](Self::read_page_rc_slow).
+    #[inline]
     fn read_page_rc(&self, number: u32) -> Result<Rc<Vec<u8>>> {
         if let Some(bytes) = self.overlay.get(&number) {
             return Ok(Rc::clone(bytes));
         }
+        let probed = self.shared_view.is_none()
+            && self.wal.get().is_none()
+            && number != 0
+            && number <= self.disk_pages.get()
+            && (self.held.get() >= crate::vfs::LockLevel::Reserved
+                || self.read_cache_token.get().is_some());
+        if probed && let Some(bytes) = self.read_cache.borrow_mut().get(number) {
+            return Ok(bytes);
+        }
+        self.read_page_rc_slow(number, probed)
+    }
+
+    /// [`read_page_rc`](Self::read_page_rc) of a page its fast path does
+    /// not serve; `probed`: the fast path looked the page up in the read
+    /// cache already (and missed).
+    #[inline(never)]
+    fn read_page_rc_slow(&self, number: u32, probed: bool) -> Result<Rc<Vec<u8>>> {
         if let Some(bytes) = self.shared_view.as_ref().and_then(|v| v.page(number)) {
             return Ok(bytes);
         }
@@ -1044,8 +1077,17 @@ impl WritePager {
         // change-counter token (see method docs).
         let cacheable = self.held.get() >= crate::vfs::LockLevel::Reserved
             || self.read_cache_token.get().is_some();
-        if cacheable && let Some(bytes) = self.read_cache.borrow_mut().get(number) {
+        if cacheable
+            && !probed
+            && let Some(bytes) = self.read_cache.borrow_mut().get(number)
+        {
             return Ok(bytes);
+        }
+        // A page read with no lock held may come from a foreign commit
+        // half-written under it: noted, so that a write transaction does
+        // not keep it (see `unlocked_fill`).
+        if cacheable && self.held.get() < crate::vfs::LockLevel::Shared {
+            self.unlocked_fill.set(true);
         }
         // `read_exact_at` fills the whole buffer (or fails), so a recycled
         // one needs no zeroing.
@@ -1229,6 +1271,24 @@ impl WritePager {
         let mut hdr = [0u8; 28];
         self.file.read_exact_at(&mut hdr, 0).ok()?;
         Some(be32(&hdr, 24))
+    }
+
+    /// The change counter on disk, read with the lock held now: the one
+    /// [`sync_wal_mode`](Self::sync_wal_mode) read when the lock was taken
+    /// (left for [`disk_change_counter`](Self::disk_change_counter)), else
+    /// read now (and kept the same way). `None` if page 1 cannot be read.
+    fn locked_change_counter(&self) -> Option<u32> {
+        if let Some(c) = self.header_peek.get() {
+            return Some(c);
+        }
+        if self.disk_pages.get() == 0 {
+            return None;
+        }
+        let mut hdr = [0u8; 28];
+        self.file.read_exact_at(&mut hdr, 0).ok()?;
+        let c = be32(&hdr, 24);
+        self.header_peek.set(Some(c));
+        Some(c)
     }
 
     /// Reconfigure the bounded clean-page read cache from a `cache_size` value
@@ -1417,12 +1477,11 @@ impl WritePager {
         if self.held.get() == LockLevel::Shared {
             let _ = self.file.unlock(LockLevel::Unlocked);
             self.held.set(LockLevel::Unlocked);
-            // A foreign writer may now change the file, so anything cached under
-            // the read lock must not be served to a later read. Force the next
-            // read-only statement to re-validate the change counter before it
-            // trusts the cache again. (In WAL mode the cache follows the read
-            // snapshot instead.)
-            if self.wal.get().is_none() {
+            // A foreign writer may now change the file: the next lock compares
+            // the change counter with the one the clean read cache is stamped
+            // with before trusting it (as in `release_locks`). (In WAL mode
+            // the cache follows the read snapshot instead.)
+            if self.wal.get().is_none() && self.shared_view.is_some() {
                 self.clear_read_cache();
                 self.read_cache_token.set(None);
             }
@@ -1734,15 +1793,23 @@ impl WritePager {
             self.held.set(LockLevel::Reserved);
         }
         // Entering a write transaction: a foreign connection over the same
-        // VFS may have committed since we last held a lock, so anything in
-        // the clean read cache could be stale. Drop it; pages are re-read
-        // from disk and re-cached fresh under the write lock. Also drop the
-        // read-only coherency token so the read-only cache regime does not
-        // shadow the write-lock regime while the lock is held. (In WAL mode
-        // the cache follows the read snapshot instead: `sync_wal_cache`.)
+        // VFS may have committed since the clean read cache was filled, so
+        // it is kept only when the change counter on disk, read under this
+        // lock, is still the one it was filled under (`pagerSharedLock`'s
+        // `dbFileVers` check, which keeps SQLite's page cache across
+        // transactions); otherwise pages are re-read from disk and re-cached
+        // under the write lock. (In WAL mode the cache follows the read
+        // snapshot instead: `sync_wal_cache`.)
         if self.wal.get().is_none() {
-            self.clear_read_cache();
-            self.read_cache_token.set(None);
+            let token = self.read_cache_token.get();
+            if self.shared_view.is_some()
+                || token.is_none()
+                || self.unlocked_fill.get()
+                || self.locked_change_counter() != token
+            {
+                self.clear_read_cache();
+                self.read_cache_token.set(None);
+            }
         }
         // …and, like SQLite's `pagerSharedLock` file-version check, the
         // header snapshot (freelist head/count, page count, …) this pager
@@ -1962,11 +2029,13 @@ impl WritePager {
         if self.held.get() != LockLevel::Unlocked {
             let _ = self.file.unlock(LockLevel::Unlocked);
             self.held.set(LockLevel::Unlocked);
-            // Once unlocked, a foreign writer may change the file, so anything
-            // we cached under the lock must not be served to a later read. Force
-            // the next read-only statement to re-validate before trusting it.
-            // (In WAL mode the cache follows the read snapshot instead.)
-            if self.wal.get().is_none() {
+            // Once unlocked, a foreign writer may change the file: the clean
+            // read cache stays stamped with the change counter it matches,
+            // which the next lock compares with the file's before trusting it
+            // (see `revalidate_read_cache` and `acquire_write_intent_slow`).
+            // A shared cache's pages change without a commit: dropped. (In
+            // WAL mode the cache follows the read snapshot instead.)
+            if self.wal.get().is_none() && self.shared_view.is_some() {
                 self.clear_read_cache();
                 self.read_cache_token.set(None);
             }
@@ -2950,6 +3019,9 @@ impl WritePager {
             self.maybe_autovacuum_truncate();
             self.rebuild_ptrmap()?;
         }
+        // The file is about to change: until the commit is complete the
+        // clean read cache is not known to match it.
+        self.read_cache_token.set(None);
         // Refresh header bookkeeping and re-stamp page 1.
         self.header.change_counter = self.header.change_counter.wrapping_add(1);
         if self.raw_page1.take() != Some(self.page_count.get()) {
@@ -3013,10 +3085,28 @@ impl WritePager {
         // The header just became durable: it is now the committed state a later
         // ROLLBACK must restore to.
         self.committed_header = self.header.clone();
+        // The pages written are now the file's: like SQLite's page cache,
+        // whose dirty pages become clean ones at commit, the clean read cache
+        // takes them and stays current, stamped with the change counter just
+        // written (the next transaction keeps it unless another connection
+        // commits meanwhile). A file that shrank drops it instead.
+        let retain = self.shared_view.is_none() && pager_size >= disk;
+        if retain {
+            let mut cache = self.read_cache.borrow_mut();
+            for (n, bytes) in self.overlay.iter() {
+                if *n <= pager_size {
+                    cache.insert(*n, Rc::clone(bytes));
+                }
+            }
+        }
         self.overlay.reset();
-        // The main file's contents just changed under the clean read cache; drop
-        // it so subsequent reads re-fetch the committed bytes.
-        self.clear_read_cache();
+        if !retain {
+            self.clear_read_cache();
+        }
+        if self.shared_view.is_none() {
+            // Either way the cache now matches the file just committed.
+            self.read_cache_token.set(Some(self.header.change_counter));
+        }
         self.savepoints.clear();
         self.release_locks();
         Ok(())
@@ -4581,6 +4671,19 @@ impl PageSource for WritePager {
     }
     fn page(&self, number: u32) -> Result<Page> {
         Ok(Page::from_rc(number, self.read_page_rc(number)?))
+    }
+    #[inline]
+    fn page_in_range(&self, number: u32) -> Result<Option<Page>> {
+        // `page_count` without the dynamic call, for the usual pager.
+        let max = if self.shared_view.is_none() && self.wal.get().is_none() {
+            self.page_count.get()
+        } else {
+            PageSource::page_count(self)
+        };
+        if number == 0 || number > max {
+            return Ok(None);
+        }
+        Ok(Some(Page::from_rc(number, self.read_page_rc(number)?)))
     }
     fn header(&self) -> &DatabaseHeader {
         &self.header

@@ -319,9 +319,8 @@ impl BtCursor {
 
     #[inline(always)]
     fn load<P: PageSource + ?Sized>(&self, pg: &P, pgno: u32) -> Result<BtreePage> {
-        if pgno != 0
-            && pgno <= pg.page_count()
-            && let Some(bp) = BtreePage::parse_kind(pg.page(pgno)?, self.is_intkey())
+        if let Some(p) = pg.page_in_range(pgno)?
+            && let Some(bp) = BtreePage::parse_kind(p, self.is_intkey())
         {
             return Ok(bp);
         }
