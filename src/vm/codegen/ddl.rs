@@ -687,7 +687,7 @@ pub(super) fn located_error_offset(p: &Parse) -> super::resolve::ErrOffset {
 /// and a call (`->` / `->>` are calls) runs its checks, then walks its
 /// arguments until one stops it (made NULL from there), and lets the walk
 /// go on (`WRC_Prune`).
-fn after_error_part(e: &ast::Expr) -> Option<ast::Expr> {
+pub(crate) fn after_error_part(e: &ast::Expr) -> Option<ast::Expr> {
     /// `(the part visited, whether the walk stops there)`.
     fn walk(e: &ast::Expr) -> (Option<ast::Expr>, bool) {
         let mut e = e;
@@ -696,6 +696,11 @@ fn after_error_part(e: &ast::Expr) -> Option<ast::Expr> {
         }
         match e {
             ast::Expr::Column { .. } => (Some(e.clone()), false),
+            // `NOT IN (SELECT …)` / `NOT EXISTS`: a TK_NOT, whose step
+            // stops the walk before the subquery is reached.
+            ast::Expr::InSelect { negated: true, .. } | ast::Expr::Exists { negated: true, .. } => {
+                (None, true)
+            }
             ast::Expr::Subquery(_)
             | ast::Expr::Exists { .. }
             | ast::Expr::InSelect { .. }
@@ -741,6 +746,15 @@ fn after_error_part(e: &ast::Expr) -> Option<ast::Expr> {
                     false,
                 )
             }
+            // TK_ISNULL / TK_NOTNULL walk their operand themselves, then
+            // let the walk go on (`WRC_Prune`).
+            ast::Expr::IsNull { expr, negated } => (
+                walk(expr).0.map(|x| ast::Expr::IsNull {
+                    expr: alloc::boxed::Box::new(x),
+                    negated: *negated,
+                }),
+                false,
+            ),
             _ => (None, true),
         }
     }
@@ -1377,6 +1391,29 @@ pub(super) fn resolve_self_reference_expr(
     sqlite3_resolve_expr_names(p, &mut nc, &mut x)
 }
 
+/// A `CREATE INDEX` term that is a string (under an optional COLLATE) as
+/// the column name it is (`sqlite3StringToId`); `None` for any other term.
+pub(crate) fn string_term_as_id(e: &ast::Expr) -> Option<ast::Expr> {
+    let id = |z: &String, span: &ast::Span| ast::Expr::Column {
+        schema: None,
+        table: None,
+        column: z.clone(),
+        quoted: false,
+        span: *span,
+    };
+    match e {
+        ast::Expr::Literal(ast::Literal::Str(z), span) => Some(id(z, span)),
+        ast::Expr::Collate { expr, collation } => match &**expr {
+            ast::Expr::Literal(ast::Literal::Str(z), span) => Some(ast::Expr::Collate {
+                expr: alloc::boxed::Box::new(id(z, span)),
+                collation: collation.clone(),
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The name resolution of `sqlite3CreateIndex` for a `CREATE INDEX`: the
 /// partial-index WHERE, then each term (a string term names a column:
 /// `sqlite3StringToId`) and its collating sequence.
@@ -1585,19 +1622,32 @@ fn create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> {
     for (i, t) in ci.columns.iter().enumerate() {
         let part;
         let e = if err.is_some() {
-            match after_error_part(&t.expr) {
+            let id = string_term_as_id(&t.expr);
+            match after_error_part(id.as_ref().unwrap_or(&t.expr)) {
                 Some(x) if i == 0 => {
                     part = x;
                     &part
                 }
                 _ => break,
             }
+        } else if let Some(x) = string_term_as_id(&t.expr) {
+            // sqlite3StringToId: a string term names a column.
+            part = x;
+            &part
         } else {
             &t.expr
         };
         if let Err(e) = super::resolve::check_index_self_ref(p, &tab, e, super::resolve::NC_IdxExpr)
         {
             err = Some((e, p.z_err_msg.take(), p.err_offset));
+            break;
+        }
+        // Each term's collating sequence is checked after it resolves,
+        // before the next term.
+        if err.is_none()
+            && let ast::Expr::Collate { collation, .. } = &t.expr
+            && p.locate_coll_seq(collation).is_none()
+        {
             break;
         }
     }

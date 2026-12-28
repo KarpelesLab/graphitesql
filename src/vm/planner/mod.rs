@@ -668,6 +668,7 @@ pub fn sqlite3_where_begin(
     mut wctrl_flags: u16,
     i_aux_arg: i32,
 ) -> Result<WhereInfo> {
+    cov!(wctrl_flags);
     if p.schema.has_stat && !p.schema.stat1_loaded {
         // The connection applies sqlite_stat1 to the schema it compiles
         // against (`VmSchema::with_stat1`) whenever the tables exist.

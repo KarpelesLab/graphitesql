@@ -1010,6 +1010,7 @@ impl Builder<'_> {
             return false;
         }
         self.i_plan_limit -= 1;
+        cov!(t.ws_flags);
         let mut t = t.clone();
         where_loop_adjust_cost(&self.loops, &mut t);
         if let Some(s) = &mut self.or_set {
@@ -2587,6 +2588,7 @@ pub fn where_path_solver(p: &mut Parse, w: &mut WhereInfo, n_row_est: LogEst) ->
 
     for i_loop in 0..n_loop {
         let lp = w.p_loops[from.a_loop[i_loop]].clone();
+        cov!(lp.ws_flags ^ ((i_loop as u32) << 26) ^ ((lp.i_tab as u32) << 29));
         let level = &mut w.levels[i_loop];
         level.i_from = lp.i_tab;
         level.i_tab_cur = w.p_tab_list.a[lp.i_tab as usize].i_cursor;
@@ -2713,6 +2715,7 @@ pub fn where_short_cut(p: &mut Parse, w: &mut WhereInfo) -> Result<bool> {
     if w.wctrl_flags & WHERE_WANT_DISTINCT != 0 {
         w.e_distinct = WHERE_DISTINCT_UNIQUE;
     }
+    cov!(w.levels[0].w_loop.ws_flags);
     Ok(true)
 }
 
@@ -2824,6 +2827,7 @@ pub fn sqlite3_construct_bloom_filter(
     i_level: usize,
     not_ready: Bitmask,
 ) -> Result<()> {
+    cov!();
     // The filter is built from a scan of the table itself: no column is
     // read from an index or fixed by a partial index (Parse.pIdxEpr and
     // Parse.pIdxPartExpr are set aside).
@@ -2922,6 +2926,7 @@ pub fn construct_automatic_index(
     not_ready: Bitmask,
     i_level: usize,
 ) -> Result<()> {
+    cov!();
     let addr_init = p.v.add_op0(OP_Once);
     let i_from = w.levels[i_level].i_from as usize;
     let item = w.p_tab_list.a[i_from].clone();

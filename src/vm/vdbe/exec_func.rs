@@ -590,7 +590,7 @@ fn args_and_out(
 ) -> Option<(&mut [Mem], &mut Mem)> {
     if p3 >= p2 + argc {
         let (a, b) = mem.split_at_mut(p3);
-        Some((a.get_mut(p2..)?, b.first_mut()?))
+        Some((a.get_mut(p2..p2 + argc)?, b.first_mut()?))
     } else if p3 < p2 {
         let (a, b) = mem.split_at_mut(p2);
         Some((b.get_mut(..argc)?, a.get_mut(p3)?))

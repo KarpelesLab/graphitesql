@@ -1013,6 +1013,7 @@ impl<'v> VdbeExec<'v> {
             let op = a_op
                 .get(pc)
                 .ok_or_else(|| Error::Error("vm: program counter out of range".into()))?;
+            cov_op!(op.opcode, op.p5, pc);
             if let Some((s, base)) = self.scan_base() {
                 s.hit(base + pc);
             }

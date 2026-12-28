@@ -423,6 +423,12 @@ fn corrupted_wal_sidecar() {
 // - `GSQL_FUZZ_DUMP`    — with `GSQL_FUZZ_OUT`, also write every trial's
 //                         database there before running it
 // - `GSQL_FUZZ_HANG_SECS` — a trial running longer is a hang (default 60)
+// - `GSQL_FUZZ_SECS`   — stop after this many seconds (default: no limit)
+// - `GSQL_FUZZ_COV`    — also measure (and print) coverage in the plain
+//                        random campaign, for comparison
+//
+// `coverage_guided_corruption_campaign` runs the same trials guided by
+// coverage (see `campaign`); it defaults to 100 trials on one thread.
 // ---------------------------------------------------------------------------
 
 struct Rng(u64);
@@ -621,13 +627,48 @@ fn trace_stmt(q: &str) {
 
 /// The read + write workload; `Err(location)` when it panicked.
 fn workload(bytes: &[u8], path: &str) -> Result<(), String> {
+    workload_ex(bytes, path, &mut Vec::new())
+}
+
+/// A statement's outcome as features for the guided campaign: which
+/// statement, and each line of its error message or integrity_check
+/// report, cut to its first 40 characters with the digits dropped — the
+/// kind of problem, not its page numbers, offsets or values.
+fn outcome(feats: &mut Vec<u64>, i: usize, what: &str) {
+    use std::hash::{Hash, Hasher};
+    for line in what.lines() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        i.hash(&mut h);
+        line.chars()
+            .filter(|c| !c.is_ascii_digit())
+            .take(40)
+            .for_each(|c| c.hash(&mut h));
+        feats.push(h.finish());
+    }
+}
+
+/// The text of a result row, for [`outcome`].
+fn row_text(row: &[graphitesql::Value]) -> String {
+    row.iter()
+        .map(|v| match v {
+            graphitesql::Value::Text(t) => t.to_string(),
+            v => format!("{v:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// [`workload`], recording each statement's outcome in `feats`.
+fn workload_ex(bytes: &[u8], path: &str, feats: &mut Vec<u64>) -> Result<(), String> {
     rm_db(path);
     std::fs::write(path, bytes).unwrap();
     let p = path.to_string();
     let r = catch_unwind(AssertUnwindSafe(move || {
         let Ok(mut c) = Connection::open(&p) else {
+            outcome(feats, 0, "open failed");
             return;
         };
+        let mut n = 0;
         for q in [
             "SELECT 1",
             "SELECT name, type, tbl_name FROM sqlite_schema",
@@ -648,7 +689,16 @@ fn workload(bytes: &[u8], path: &str) -> Result<(), String> {
             "PRAGMA page_count",
         ] {
             trace_stmt(q);
-            let _ = c.query(q);
+            n += 1;
+            match c.query(q) {
+                Ok(r) if q.contains("_check") => {
+                    for row in r.rows.iter().take(16) {
+                        outcome(feats, n, &row_text(row));
+                    }
+                }
+                Ok(r) => outcome(feats, n, if r.rows.is_empty() { "empty" } else { "rows" }),
+                Err(e) => outcome(feats, n, &e.to_string()),
+            }
         }
         for q in [
             "INSERT INTO t(k, v) VALUES (99, 'new')",
@@ -666,7 +716,22 @@ fn workload(bytes: &[u8], path: &str) -> Result<(), String> {
             "PRAGMA integrity_check",
         ] {
             trace_stmt(q);
-            let _ = c.execute(q);
+            n += 1;
+            if q.contains("_check") {
+                match c.query(q) {
+                    Ok(r) => {
+                        for row in r.rows.iter().take(16) {
+                            outcome(feats, n, &row_text(row));
+                        }
+                    }
+                    Err(e) => outcome(feats, n, &e.to_string()),
+                }
+                continue;
+            }
+            match c.execute(q) {
+                Ok(_) => outcome(feats, n, "ok"),
+                Err(e) => outcome(feats, n, &e.to_string()),
+            }
         }
     }));
     rm_db(path);
@@ -680,14 +745,152 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// AFL's hit-count buckets (see `tests/fuzz_sql.rs`).
+fn bucket(n: u8) -> u8 {
+    match n {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        4..=7 => 8,
+        8..=15 => 16,
+        16..=31 => 32,
+        32..=127 => 64,
+        _ => 128,
+    }
+}
+
+/// Everything the trials reached: the engine's coverage counters (with
+/// the `fuzzcov` feature) and the statements' outcomes.
+#[derive(Default)]
+struct Seen {
+    virgin: Vec<u8>,
+    outcomes: std::collections::HashSet<u64>,
+}
+
+impl Seen {
+    /// Merge one trial; true when it reached anything new.
+    fn merge(&mut self, map: &[u8], feats: &[u64]) -> bool {
+        if self.virgin.len() < map.len() {
+            self.virgin.resize(map.len(), 0);
+        }
+        let mut new = false;
+        for (v, &m) in self.virgin.iter_mut().zip(map) {
+            let b = bucket(m);
+            if b & !*v != 0 {
+                *v |= b;
+                new = true;
+            }
+        }
+        for f in feats {
+            new |= self.outcomes.insert(*f);
+        }
+        new
+    }
+}
+
+#[cfg(feature = "fuzzcov")]
+fn cov_reset() {
+    graphitesql::fuzzcov::enable(true);
+    graphitesql::fuzzcov::reset();
+}
+
+#[cfg(feature = "fuzzcov")]
+fn cov_snapshot() -> Vec<u8> {
+    graphitesql::fuzzcov::snapshot()
+}
+
+#[cfg(not(feature = "fuzzcov"))]
+fn cov_reset() {}
+
+#[cfg(not(feature = "fuzzcov"))]
+fn cov_snapshot() -> Vec<u8> {
+    Vec::new()
+}
+
+/// A mutant of a corpus entry's mutation list: new mutations added, one
+/// dropped, one re-valued, or another entry's (same base) spliced in.
+fn mutate_list(
+    rng: &mut Rng,
+    ms: &[Mutation],
+    len: usize,
+    ps: usize,
+    donors: &[&Vec<Mutation>],
+) -> Vec<Mutation> {
+    let mut out = ms.to_vec();
+    for _ in 0..1 + rng.below(3) {
+        match rng.below(5) {
+            0 | 1 => {
+                let extra = gen_mutations(rng, len, ps);
+                let k = 1 + rng.below(extra.len().min(2));
+                let at = rng.below(out.len() + 1);
+                for (j, m) in extra.into_iter().take(k).enumerate() {
+                    out.insert(at + j, m);
+                }
+            }
+            2 if out.len() > 1 => {
+                out.remove(rng.below(out.len()));
+            }
+            3 if !out.is_empty() => {
+                let i = rng.below(out.len());
+                out[i] = match out[i].clone() {
+                    Mutation::Byte(o, _) => Mutation::Byte(o, rng.next() as u8),
+                    Mutation::Bit(o, _) => Mutation::Bit(o, 1 << rng.below(8)),
+                    Mutation::U16(o, v) => Mutation::U16(o, v ^ (1 << rng.below(16))),
+                    Mutation::U32(o, v) => {
+                        Mutation::U32(o, v.wrapping_add(rng.below(5) as u32).wrapping_sub(2))
+                    }
+                    Mutation::Zero(o, n) => Mutation::Zero(o, 1 + rng.below(n * 2)),
+                    Mutation::CopyPage(a, _) => Mutation::CopyPage(a, rng.below((len / ps).max(1))),
+                    Mutation::Truncate(n) => Mutation::Truncate(n.saturating_sub(ps)),
+                };
+            }
+            _ if !donors.is_empty() => {
+                let d = donors[rng.below(donors.len())];
+                if !d.is_empty() {
+                    let m = d[rng.below(d.len())].clone();
+                    let at = rng.below(out.len() + 1);
+                    out.insert(at, m);
+                }
+            }
+            _ => {}
+        }
+    }
+    out.truncate(12);
+    out
+}
+
 #[test]
 fn random_mutation_campaign() {
+    campaign(false, 300, 4);
+}
+
+/// The campaign guided by coverage: a trial whose run reaches a new
+/// coverage counter (`fuzzcov` feature) or a new statement outcome (an
+/// error message, an integrity_check report line) joins the corpus, and
+/// later trials mutate corpus entries. Single-threaded by default, so a
+/// default run is deterministic for a given build.
+#[test]
+fn coverage_guided_corruption_campaign() {
+    campaign(true, 100, 1);
+}
+
+/// The seeded mutation campaign; see the knobs above, plus
+/// `GSQL_FUZZ_SECS` (stop after this many seconds).
+fn campaign(guided: bool, default_iters: u64, default_threads: u64) {
+    // One campaign at a time: they share the scratch directory and the
+    // panic hook.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let first = env_u64("GSQL_FUZZ_SEED", 1);
-    let iters = env_u64("GSQL_FUZZ_ITERS", 300);
-    let threads = env_u64("GSQL_FUZZ_THREADS", 4).max(1);
+    let iters = env_u64("GSQL_FUZZ_ITERS", default_iters);
+    let threads = env_u64("GSQL_FUZZ_THREADS", default_threads).max(1);
+    let secs = env_u64("GSQL_FUZZ_SECS", 0);
+    let measure = guided || std::env::var("GSQL_FUZZ_COV").is_ok();
     let out_dir = std::env::var("GSQL_FUZZ_OUT").ok();
     let trace = std::env::var("GSQL_FUZZ_TRACE").is_ok();
     let dump = std::env::var("GSQL_FUZZ_DUMP").is_ok();
+    let t0 = std::time::Instant::now();
     // Record each panic's location (thread-locally) instead of printing it.
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|info| {
@@ -706,6 +909,10 @@ fn random_mutation_campaign() {
     let bases = std::sync::Arc::new(campaign_bases());
     let next = std::sync::Arc::new(AtomicU64::new(first));
     let findings = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Seen::default()));
+    type Corpus = Vec<(usize, Vec<Mutation>)>;
+    let corpus = std::sync::Arc::new(std::sync::Mutex::new(Corpus::new()));
+    let runs = std::sync::Arc::new(AtomicU64::new(0));
     // Watchdog: a trial running longer than this is a hang.
     let limit = std::time::Duration::from_secs(env_u64("GSQL_FUZZ_HANG_SECS", 60));
     type Slot = std::sync::Mutex<Option<(u64, std::time::Instant, String)>>;
@@ -738,6 +945,7 @@ fn random_mutation_campaign() {
             out_dir.clone(),
             started.clone(),
         );
+        let (seen, corpus, runs) = (seen.clone(), corpus.clone(), runs.clone());
         hs.push(std::thread::spawn(move || {
             let path = campaign_dir()
                 .join(format!("camp-{w}.db"))
@@ -745,14 +953,30 @@ fn random_mutation_campaign() {
                 .into_owned();
             loop {
                 let seed = next.fetch_add(1, Ordering::Relaxed);
-                if seed >= first + iters {
+                if seed >= first + iters || (secs > 0 && t0.elapsed().as_secs() >= secs) {
                     break;
                 }
                 let mut rng = Rng::new(seed);
-                let bi = rng.below(bases.len());
+                // A fresh mutation list, or (guided) a mutant of a corpus
+                // entry's.
+                let (bi, ms) = {
+                    let pool = corpus.lock().unwrap();
+                    if !guided || pool.len() < 4 || rng.below(10) == 0 {
+                        drop(pool);
+                        let bi = rng.below(bases.len());
+                        let base = &bases[bi];
+                        (bi, gen_mutations(&mut rng, base.len(), page_size_of(base)))
+                    } else {
+                        let (bi, ms) = &pool[rng.below(pool.len())];
+                        let base = &bases[*bi];
+                        let donors: Vec<&Vec<Mutation>> =
+                            pool.iter().filter(|e| e.0 == *bi).map(|e| &e.1).collect();
+                        let ms = mutate_list(&mut rng, ms, base.len(), page_size_of(base), &donors);
+                        (*bi, ms)
+                    }
+                };
                 let base = &bases[bi];
                 let ps = page_size_of(base);
-                let ms = gen_mutations(&mut rng, base.len(), ps);
                 if let (Some(d), true) = (&out_dir, dump) {
                     let _ = std::fs::create_dir_all(d);
                     let _ = std::fs::write(format!("{d}/trial-{seed}.db"), apply(base, &ms, ps));
@@ -767,7 +991,11 @@ fn random_mutation_campaign() {
                     std::time::Instant::now(),
                     format!("base={bi} mutations={ms:?}"),
                 ));
-                let r = workload(&apply(base, &ms, ps), &path);
+                let mut feats = Vec::new();
+                cov_reset();
+                let r = workload_ex(&apply(base, &ms, ps), &path, &mut feats);
+                let map = cov_snapshot();
+                runs.fetch_add(1, Ordering::Relaxed);
                 if let Err(loc) = r {
                     // Minimize: drop mutations while the same panic persists.
                     let mut cur = ms.clone();
@@ -792,6 +1020,8 @@ fn random_mutation_campaign() {
                         let _ = std::fs::write(format!("{d}/corrupt-{seed}.txt"), &desc);
                     }
                     findings.lock().unwrap().push(desc);
+                } else if measure && seen.lock().unwrap().merge(&map, &feats) && guided {
+                    corpus.lock().unwrap().push((bi, ms));
                 }
                 *started[w].lock().unwrap() = None;
             }
@@ -805,6 +1035,18 @@ fn random_mutation_campaign() {
     // Only the campaign's own directory: other tests of this binary run
     // concurrently in `fuzz_dir()`.
     let _ = std::fs::remove_dir_all(campaign_dir());
+    if measure {
+        let s = seen.lock().unwrap();
+        eprintln!(
+            "fuzz_corruption {}: {} trials, {} counters hit, {} outcomes, corpus {}, {:.0?}",
+            if guided { "guided" } else { "random" },
+            runs.load(Ordering::Relaxed),
+            s.virgin.iter().filter(|&&v| v != 0).count(),
+            s.outcomes.len(),
+            corpus.lock().unwrap().len(),
+            t0.elapsed()
+        );
+    }
     let f = findings.lock().unwrap();
     if out_dir.is_none() {
         assert!(
@@ -860,9 +1102,16 @@ fn campaign_regressions() {
         ),
     ];
     let path = fuzz_dir().join("regress.db").to_string_lossy().into_owned();
+    // With `GSQL_FUZZ_OUT`, write each base and case database there.
+    let out_dir = std::env::var("GSQL_FUZZ_OUT").ok();
     for (tag, bi, ms) in cases {
         let base = &bases[bi];
         let ps = page_size_of(base);
+        if let Some(d) = &out_dir {
+            let _ = std::fs::create_dir_all(d);
+            let _ = std::fs::write(format!("{d}/base-{bi}.db"), base);
+            let _ = std::fs::write(format!("{d}/regress-{tag}.db"), apply(base, &ms, ps));
+        }
         if let Err(loc) = workload(&apply(base, &ms, ps), &path) {
             panic!("{tag}: PANICKED at {loc}");
         }

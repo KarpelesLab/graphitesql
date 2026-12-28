@@ -68,6 +68,11 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+// First, so its `cov!` hook macros are in scope in every module below.
+#[macro_use]
+#[doc(hidden)]
+pub mod fuzzcov;
+
 /// A `libsqlite3`-compatible C ABI (subset) over the engine — `extern "C"`
 /// `sqlite3_*` symbols. Opt-in (`capi` feature); uses `unsafe` (raw pointers).
 #[cfg(feature = "capi")]

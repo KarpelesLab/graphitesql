@@ -1140,11 +1140,43 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
     // arguments and the operands around it does not stop): sqlite3SelectPrep
     // still looks up the FROM terms (`selectExpander`), whose error replaces
     // it, then stops (`pParse->nErr`).
-    // (An expanded one resolves its first result column's root node only,
-    // `pParse->nErr` aborting the walk after it: taken as nothing.)
+    // An expanded one (resolveSelectStep) resolves its first result
+    // column's root node only, `pParse->nErr` aborting the walk after it —
+    // unless a LIMIT or a FROM-clause subquery, resolved first, aborts it
+    // before: a name there is looked up, its error replacing the prior one.
     let prior = (p.agg.n_nc_err > 0).then(|| p.z_err_msg.clone()).flatten();
     let r = if let Some(m) = prior.clone().filter(|_| sub.sel_flags & SF_Expanded != 0) {
-        Err(Error::Error(m))
+        if sub.p_limit.is_none()
+            && sub.p_prior.is_none()
+            && sub.p_src.a.iter().all(|it| it.p_select.is_none())
+            && let Some(first) = sub
+                .p_e_list
+                .a
+                .first()
+                .and_then(|it| visited_after_error(&it.p_expr))
+        {
+            let mut probe = sub.clone();
+            probe.p_e_list.a.truncate(1);
+            probe.p_e_list.a[0].p_expr = first;
+            probe.p_where = None;
+            probe.p_group_by = None;
+            probe.p_having = None;
+            probe.p_order_by = None;
+            let saved = (p.z_err_msg.take(), p.agg.n_nc_err, p.err_offset);
+            p.agg.n_nc_err = 0;
+            match sqlite3_resolve_select_names(p, &mut probe) {
+                Ok(()) => {
+                    (p.z_err_msg, p.agg.n_nc_err, p.err_offset) = saved;
+                    Err(Error::Error(m))
+                }
+                Err(e) => {
+                    p.agg.n_nc_err = p.agg.n_nc_err.max(1);
+                    Err(e)
+                }
+            }
+        } else {
+            Err(Error::Error(m))
+        }
     } else if let Some(m) = prior {
         p.sq.expand_err = Some(Error::Error(m.clone()));
         let r = super::select::sqlite3_select_expand(p, sub);
@@ -1184,6 +1216,38 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
 // ---------------------------------------------------------------------
 // Expression subqueries: code generation.
 // ---------------------------------------------------------------------
+
+/// The part of `e` that resolving it once an error is recorded still
+/// visits (`None`: nothing that can raise one). `resolveExprStep` aborts the
+/// walk at the first node that reaches its end (`pParse->nErr`): a name is
+/// looked up (the walk goes on), and a call walks its arguments itself, up
+/// to one that aborts (made NULL from there).
+fn visited_after_error(e: &Expr) -> Option<Expr> {
+    match e.op {
+        TK_ID => Some(e.clone()),
+        TK_FUNCTION if e.y_win.is_none() => {
+            let mut f = e.clone();
+            if let Some(list) = f.x_list.as_mut() {
+                let mut stopped = false;
+                for it in &mut list.a {
+                    let v = if stopped {
+                        None
+                    } else {
+                        visited_after_error(&it.p_expr)
+                    };
+                    stopped |= v.is_none();
+                    it.p_expr = v.unwrap_or_else(|| Expr {
+                        op: TK_NULL,
+                        i_agg: -1,
+                        ..Expr::default()
+                    });
+                }
+            }
+            Some(f)
+        }
+        _ => None,
+    }
+}
 
 /// `sqlite3ExprForVectorField`: an expression for field `i_field` of the
 /// vector `v` (of `n_field` fields). A field of a subquery is a

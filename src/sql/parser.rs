@@ -1310,6 +1310,7 @@ impl Parser {
     /// `expect`/`peek` points at `self.pos`; a site that already `advance()`d
     /// past the bad token points at `self.pos - 1`.
     fn syntax_error(&self, idx: usize) -> Error {
+        cov!();
         match self.tokens.get(idx) {
             // Carry the offending token's byte offset (like `sqlite3_error_offset`) so
             // the CLI can place the `^--- error here` caret exactly, even when the
@@ -1571,6 +1572,7 @@ impl Parser {
     // ---- statements ---------------------------------------------------------
 
     fn statement(&mut self) -> Result<Statement> {
+        cov!();
         // Inside a CREATE TRIGGER body, only SELECT/VALUES/INSERT/REPLACE/UPDATE/
         // DELETE/WITH (and a parenthesised SELECT) are valid trigger steps; any
         // other leading keyword (PRAGMA, VACUUM, CREATE, EXPLAIN, …) is a
@@ -1762,6 +1764,7 @@ impl Parser {
     /// Parse a statement that begins with a `WITH …` common-table-expression
     /// clause. The clause may prefix either a `SELECT` or an `INSERT … SELECT`.
     fn with_prefixed(&mut self) -> Result<Statement> {
+        cov!();
         // Consume the CTE list once, then route by the keyword that follows it:
         // a `SELECT`/`VALUES` body, or an `INSERT … SELECT` the CTEs attach to.
         self.expect_kw("with")?;
@@ -1808,6 +1811,7 @@ impl Parser {
     }
 
     fn pragma(&mut self) -> Result<Pragma> {
+        cov!();
         // `PRAGMA [schema.]name` — a `schema.` qualifier selects the database the
         // pragma applies to (the introspection pragmas honour it; the
         // connection-scoped setting pragmas accept but ignore it, as for
@@ -1919,6 +1923,7 @@ impl Parser {
     /// keyword has already been consumed. Returns the parsed CTE definitions.
     /// Shared by `SELECT` and the `WITH …`-prefixed DML statements.
     fn parse_cte_list(&mut self) -> Result<Vec<Cte>> {
+        cov!();
         // `RECURSIVE` is accepted as a keyword but recursion is not yet run.
         let _ = self.eat_kw("recursive");
         let mut ctes = Vec::new();
@@ -2030,6 +2035,7 @@ impl Parser {
     /// [`Parser::select_body_boxed`], after its first core.
     #[inline(never)]
     fn select_tail(&mut self, outer: &mut Select, d0: usize, last_is_values: bool) -> Result<()> {
+        cov!();
         let mut last_is_values = last_is_values;
         // SQLite's `heightOfSelect`: the tallest expression of any arm.
         let mut h = self.last_h;
@@ -2304,6 +2310,7 @@ impl Parser {
 
     /// A `UNION [ALL]` / `INTERSECT` / `EXCEPT` operator, if present.
     fn compound_op(&mut self) -> Option<CompoundOp> {
+        cov!();
         if self.eat_kw("union") {
             if self.eat_kw("all") {
                 Some(CompoundOp::UnionAll)
@@ -2376,6 +2383,7 @@ impl Parser {
         columns: Vec<ResultColumn>,
         wildcard_spans: Vec<Span>,
     ) -> Result<Box<Select>> {
+        cov!();
         let mut h = h;
         let from = if self.eat_kw("from") {
             // `SELECT distinct selcollist FROM`.
@@ -2471,6 +2479,7 @@ impl Parser {
     /// … as SQLite does.
     #[inline(never)]
     fn values_core(&mut self) -> Result<Select> {
+        cov!();
         self.expect_kw("values")?;
         let mut rows = Vec::new();
         rows.push(self.value_row()?);
@@ -2569,6 +2578,7 @@ impl Parser {
 
     #[inline(never)]
     fn result_column(&mut self) -> Result<ResultColumn> {
+        cov!();
         if self.eat(&Token::Star) {
             return Ok(ResultColumn::Wildcard);
         }
@@ -2651,6 +2661,7 @@ impl Parser {
     /// operators, each term followed by an optional alias and `ON` / `USING`.
     #[inline(never)]
     fn tables_clause(&mut self) -> Result<FromClause> {
+        cov!();
         let mut first: Option<TableRef> = None;
         let mut joins: Vec<Join> = Vec::new();
         // The join operator before the next term (`stl_prefix ::= seltablist
@@ -2695,6 +2706,7 @@ impl Parser {
     /// JOIN`. The `JOIN_KW` form's words are checked by `sqlite3JoinType`
     /// (`unknown join type: …`), raised from the reduction on the `JOIN`.
     fn joinop(&mut self) -> Result<Option<(JoinKind, bool, bool)>> {
+        cov!();
         if self.eat(&Token::Comma) || self.eat_kw("join") {
             return Ok(Some((JoinKind::Inner, false, false)));
         }
@@ -2766,6 +2778,7 @@ impl Parser {
     /// whether the `stl_prefix` before it is empty.
     #[inline(never)]
     fn seltab_term(&mut self, first: bool) -> Result<(FromTerm, Option<Expr>, Vec<String>)> {
+        cov!();
         let term = if self.eat(&Token::LParen) {
             // `stl_prefix LP` on the parser stack.
             let guard = self.enter(2)?;
@@ -2897,6 +2910,7 @@ impl Parser {
 
     /// parse.y's `on_using`: `ON expr`, `USING LP idlist RP`, or nothing.
     fn on_using(&mut self) -> Result<(Option<Expr>, Vec<String>)> {
+        cov!();
         if self.eat_kw("on") {
             // `stl_prefix nm dbnm as ON expr`.
             let _g = self.enter(5)?;
@@ -2916,6 +2930,7 @@ impl Parser {
 
     /// Parse an optional `INDEXED BY name` / `NOT INDEXED` hint after a table.
     fn index_hint(&mut self) -> Result<Option<IndexHint>> {
+        cov!();
         if self.eat_kw("indexed") {
             self.expect_kw("by")?;
             return Ok(Some(IndexHint::IndexedBy(self.ident()?)));
@@ -2928,6 +2943,7 @@ impl Parser {
     }
 
     fn order_term(&mut self) -> Result<OrderTerm> {
+        cov!();
         let expr = self.expr()?;
         let descending = if self.eat_kw("desc") {
             true
@@ -3003,6 +3019,7 @@ impl Parser {
     }
 
     fn insert(&mut self) -> Result<Insert> {
+        cov!();
         // INSERT [OR <action>] INTO  /  REPLACE INTO
         let mut on_conflict = OnConflict::Abort;
         let mut on_conflict_explicit = false;
@@ -3119,6 +3136,7 @@ impl Parser {
 
     /// Parse an optional `ON CONFLICT [(target) [WHERE …]] DO {NOTHING | UPDATE …}`.
     fn upsert_clause(&mut self) -> Result<Vec<Upsert>> {
+        cov!();
         let mut clauses = Vec::new();
         // SQLite permits a chain of `ON CONFLICT … DO …` clauses with distinct
         // targets; only the last may be target-less (parse.y: a target-less
@@ -3274,6 +3292,7 @@ impl Parser {
 
     /// Parse an optional `RETURNING <result columns>`; empty when absent.
     fn returning_clause(&mut self) -> Result<Vec<ResultColumn>> {
+        cov!();
         if !self.eat_kw("returning") {
             return Ok(Vec::new());
         }
@@ -3309,6 +3328,7 @@ impl Parser {
     }
 
     fn update(&mut self) -> Result<Update> {
+        cov!();
         self.expect_kw("update")?;
         // `UPDATE OR <action>` conflict clause. REPLACE/IGNORE keep their own
         // resolution; ABORT (the default) rolls the statement back, FAIL keeps
@@ -3441,6 +3461,7 @@ impl Parser {
     }
 
     fn delete(&mut self) -> Result<Delete> {
+        cov!();
         self.expect_kw("delete")?;
         self.expect_kw("from")?;
         let (schema, table) = self.qualified_name()?;
@@ -3484,6 +3505,7 @@ impl Parser {
     }
 
     fn create(&mut self) -> Result<Statement> {
+        cov!();
         self.expect_kw("create")?;
         let unique = self.eat_kw("unique");
         // `createkw uniqueflag INDEX`: only INDEX may follow UNIQUE.
@@ -3579,6 +3601,7 @@ impl Parser {
     }
 
     fn create_trigger(&mut self, temp: bool) -> Result<CreateTrigger> {
+        cov!();
         let if_not_exists = self.if_not_exists()?;
         let (schema, name) = self.qualified_name()?;
         let timing = if self.eat_kw("before") {
@@ -3850,6 +3873,7 @@ impl Parser {
     }
 
     fn create_view(&mut self) -> Result<CreateView> {
+        cov!();
         let if_not_exists = self.if_not_exists()?;
         let (schema, name) = self.qualified_name()?;
         let columns = if self.check(&Token::LParen) {
@@ -3890,6 +3914,7 @@ impl Parser {
     }
 
     fn create_virtual_table(&mut self) -> Result<CreateVirtualTable> {
+        cov!();
         let if_not_exists = self.if_not_exists()?;
         let (schema, name) = self.qualified_name()?;
         self.expect_kw("using")?;
@@ -3997,6 +4022,7 @@ impl Parser {
     }
 
     fn create_table(&mut self) -> Result<CreateTable> {
+        cov!();
         let if_not_exists = self.if_not_exists()?;
         let (schema, name) = self.qualified_name()?;
         // sqlite3StartTable runs from the reduction the next token (`(` or
@@ -4247,6 +4273,7 @@ impl Parser {
         schema: Option<String>,
         name: String,
     ) -> Result<CreateTable> {
+        cov!();
         // `CREATE TABLE name AS SELECT …`.
         if self.eat_kw("as") {
             let select = self.select_boxed()?;
@@ -4456,6 +4483,7 @@ impl Parser {
     }
 
     fn column_def(&mut self) -> Result<ColumnDef> {
+        cov!();
         // `columnname ::= nm typetoken` and `nm` includes a STRING: FTS3
         // declares its `%_content` columns as `'c0a'`.
         let name = if let Some(Token::Str(s)) = self.peek() {
@@ -4651,6 +4679,7 @@ impl Parser {
     /// Parse the tail of a generated-column clause, after `AS`:
     /// `(expr) [STORED|VIRTUAL]`.
     fn generated_column(&mut self) -> Result<ColumnConstraint> {
+        cov!();
         self.expect(&Token::LParen)?;
         let expr = self.expr()?;
         self.expect(&Token::RParen)?;
@@ -4703,6 +4732,7 @@ impl Parser {
     /// Parse one table constraint, returning `None` for kinds we accept but do
     /// not yet model (`CHECK`, `FOREIGN KEY`).
     fn table_constraint(&mut self) -> Result<Option<TableConstraint>> {
+        cov!();
         // `CONSTRAINT <name>` names the constraint; SQLite uses the name in a
         // CHECK violation message (`CHECK constraint failed: <name>`).
         let name = if self.eat_kw("constraint") {
@@ -4762,6 +4792,7 @@ impl Parser {
     /// Parse an optional `ON CONFLICT <action>` clause, returning the action (or
     /// `Abort`, the default, when absent).
     fn eat_conflict_clause(&mut self) -> Result<OnConflict> {
+        cov!();
         // `onconf ::= ON CONFLICT resolvetype`.
         if self.eat_kw("on") {
             self.expect_kw("conflict")?;
@@ -4786,6 +4817,7 @@ impl Parser {
     /// columns, and `ON DELETE/UPDATE …` / `MATCH …` / `DEFERRABLE …` actions)
     /// into a [`ForeignKey`], given the child `columns`.
     fn parse_fk_clause(&mut self, columns: Vec<String>) -> Result<ForeignKey> {
+        cov!();
         let ref_table = self.ident()?;
         let ref_columns = if self.check(&Token::LParen) {
             self.paren_columns()?
@@ -4980,6 +5012,7 @@ impl Parser {
     }
 
     fn create_index(&mut self, unique: bool) -> Result<CreateIndex> {
+        cov!();
         let if_not_exists = self.if_not_exists()?;
         let (schema, name) = self.qualified_name()?;
         self.expect_kw("on")?;
@@ -5020,6 +5053,7 @@ impl Parser {
     }
 
     fn drop_stmt(&mut self) -> Result<Drop> {
+        cov!();
         self.expect_kw("drop")?;
         let kind = if self.eat_kw("table") {
             DropKind::Table
@@ -5048,6 +5082,7 @@ impl Parser {
     }
 
     fn alter(&mut self) -> Result<Alter> {
+        cov!();
         self.expect_kw("alter")?;
         self.expect_kw("table")?;
         let (schema, table) = self.qualified_name()?;
@@ -5266,6 +5301,7 @@ impl Parser {
     /// small.
     #[inline(never)]
     fn push_prefix(&mut self, stack: &mut Vec<Frame>, cur_min: &mut u8) -> Result<bool> {
+        cov!();
         {
             let (pending, cost, bp) = match self.peek() {
                 // `-9223372036854775808` (possibly after whitespace) is exactly
@@ -5334,6 +5370,7 @@ impl Parser {
         cur_min: &mut u8,
         mut left: Expr,
     ) -> Result<Option<Expr>> {
+        cov!();
         let mut lh = self.last_h;
         loop {
             // A postfix COLLATE binds tighter than any binary operator, so it
@@ -5559,6 +5596,7 @@ impl Parser {
     /// stack frame even in debug builds); the bulkier arms live out of line.
     #[inline(never)]
     fn primary(&mut self) -> Result<Expr> {
+        cov!();
         self.last_h = 1;
         let Some(tok) = self.advance() else {
             return Err(Error::Parse("incomplete input".into()));
@@ -5700,6 +5738,7 @@ impl Parser {
     /// `( select )` as a scalar subquery; the `(` is consumed.
     #[inline(never)]
     fn paren_subquery(&mut self) -> Result<Expr> {
+        cov!();
         let guard = self.enter(1)?; // `LP select`
         let sel = self.select_boxed()?;
         drop(guard);
@@ -5712,6 +5751,7 @@ impl Parser {
     /// a keyword literal or construct, or a column / function name.
     #[inline(never)]
     fn word_primary(&mut self, w: String) -> Result<Expr> {
+        cov!();
         let lw = w.to_ascii_lowercase();
         match lw.as_str() {
             "null" => Ok(Expr::Literal(Literal::Null, self.prev_span())),
@@ -5753,6 +5793,7 @@ impl Parser {
     /// `EXISTS ( select )`; the `EXISTS` is consumed.
     #[inline(never)]
     fn exists_expr(&mut self) -> Result<Expr> {
+        cov!();
         self.expect(&Token::LParen)?;
         let guard = self.enter(2)?; // `EXISTS LP select`
         let sel = self.select_boxed()?;
@@ -5773,6 +5814,7 @@ impl Parser {
     /// possible string-literal typo when the bare name fails to resolve.
     #[inline(never)]
     fn after_name(&mut self, name: String, _quoted: bool, dq: bool) -> Result<Expr> {
+        cov!();
         // Span of the bare name token (already consumed, at `pos-1`), captured
         // before any further tokens are eaten so a bare column reference keeps
         // its exact source position for `RENAME COLUMN`.
@@ -5826,6 +5868,7 @@ impl Parser {
     /// [`Parser::finish_function_call`], keeping this frame small.
     #[inline(never)]
     fn function_call(&mut self, name: String, name_span: Span) -> Result<Expr> {
+        cov!();
         if self.eat(&Token::Star) {
             self.expect(&Token::RParen)?;
             return self.finish_function_call(name, name_span, false, None, 1);
@@ -5870,6 +5913,7 @@ impl Parser {
         args: Option<Vec<Expr>>,
         h: u32,
     ) -> Result<Expr> {
+        cov!();
         let Some(mut args) = args else {
             let filter = self.filter_clause()?;
             let over = self.window_over()?;
@@ -5931,6 +5975,7 @@ impl Parser {
 
     /// Parse an optional `FILTER (WHERE <expr>)` aggregate/window filter.
     fn filter_clause(&mut self) -> Result<Option<Box<Expr>>> {
+        cov!();
         if !self.eat_kw("filter") {
             return Ok(None);
         }
@@ -5943,6 +5988,7 @@ impl Parser {
 
     /// Parse an optional `OVER ( [PARTITION BY …] [ORDER BY …] )` clause.
     fn window_over(&mut self) -> Result<Option<WindowSpec>> {
+        cov!();
         if !self.eat_kw("over") {
             return Ok(None);
         }
@@ -5972,6 +6018,7 @@ impl Parser {
     /// Parse a parenthesized window spec `( [name] [PARTITION BY …] [ORDER BY …]
     /// [frame] )`. A leading bare name inherits a named window's spec.
     fn window_paren_spec(&mut self) -> Result<WindowSpec> {
+        cov!();
         self.expect(&Token::LParen)?;
         let mut spec = WindowSpec::default();
         // An optional base window name (`nm`, unless it is a clause keyword).
@@ -6004,6 +6051,7 @@ impl Parser {
 
     /// Parse an optional frame clause: `(ROWS|RANGE|GROUPS) (BETWEEN a AND b | a)`.
     fn window_frame(&mut self) -> Result<Option<WindowFrame>> {
+        cov!();
         let mode = if self.eat_kw("rows") {
             FrameMode::Rows
         } else if self.eat_kw("range") {
@@ -6073,6 +6121,7 @@ impl Parser {
     /// rule forbids `UNBOUNDED PRECEDING`, each a `near "FOLLOWING"/"PRECEDING":
     /// syntax error` pointing at the direction keyword.
     fn frame_bound(&mut self, is_start: bool) -> Result<FrameBound> {
+        cov!();
         if self.eat_kw("unbounded") {
             if self.check_kw("preceding") {
                 if !is_start {
@@ -6110,6 +6159,7 @@ impl Parser {
 
     #[inline(never)]
     fn case_expr(&mut self) -> Result<Expr> {
+        cov!();
         // Native-stack note: each operand is parsed by `case_part`, which
         // hands it back boxed, so this frame (one per nesting level of a
         // `CASE WHEN … THEN CASE …` chain) holds no `Expr` temporaries.
@@ -6159,6 +6209,7 @@ impl Parser {
 
     #[inline(never)]
     fn cast_expr(&mut self) -> Result<Expr> {
+        cov!();
         self.expect(&Token::LParen)?;
         let guard = self.enter(2)?; // `CAST LP expr`
         let expr = Box::new(self.expr()?);
@@ -6194,6 +6245,7 @@ impl Parser {
     /// shape and turns it into the appropriate abort/ignore behavior.
     #[inline(never)]
     fn raise_expr(&mut self) -> Result<Expr> {
+        cov!();
         self.expect(&Token::LParen)?;
         // `IGNORE` or a `raisetype` keyword, nothing else.
         let action = match self.peek() {
@@ -6284,6 +6336,7 @@ impl Parser {
     /// result's height there.
     #[inline(never)]
     fn infix(&mut self, left: Expr, op: InfixOp, _bp: u8) -> Result<Expr> {
+        cov!();
         let lh = self.last_h;
         self.pos += 1; // the operator keyword
         match op {
@@ -6318,6 +6371,7 @@ impl Parser {
     /// SQLite's `sqlite3PExprIsNull`; `lh` is `left`'s height.
     #[inline(never)]
     fn is_null_node(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
+        cov!();
         let e = fold_is_null(left, negated);
         self.set_h(if is_folded_int(&e).is_some() {
             1
@@ -6398,6 +6452,7 @@ impl Parser {
     /// `lh` is `left`'s height.
     #[inline(never)]
     fn parse_like(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
+        cov!();
         // The LIKE keyword (just consumed): the call's position.
         let span = self.prev_span();
         let d0 = self.depth.get();
@@ -6445,6 +6500,7 @@ impl Parser {
     /// `left [NOT] IN ( … )`; `lh` is `left`'s height.
     #[inline(never)]
     fn parse_in(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
+        cov!();
         if !self.check(&Token::LParen) {
             return self.parse_in_table(left, lh, negated);
         }
@@ -6540,6 +6596,7 @@ impl Parser {
     /// paren_exprlist`): SQLite's `left IN (SELECT * FROM name(args))`.
     #[inline(never)]
     fn parse_in_table(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
+        cov!();
         let mut name = self.ident()?;
         let mut schema = None;
         if self.eat(&Token::Dot) {
@@ -6601,6 +6658,7 @@ impl Parser {
     /// `left [NOT] BETWEEN low AND high`; `lh` is `left`'s height.
     #[inline(never)]
     fn parse_between(&mut self, left: Expr, lh: u32, negated: bool) -> Result<Expr> {
+        cov!();
         let d0 = self.depth.get();
         // The low operand takes any operator but a top-level AND (which is
         // BETWEEN's own): an OR extends it, and inside an OR operand AND is

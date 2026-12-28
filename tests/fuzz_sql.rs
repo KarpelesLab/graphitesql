@@ -794,20 +794,6 @@ impl Gen {
     }
 }
 
-fn gen_script(seed: u64) -> Vec<String> {
-    let mut g = Gen {
-        rng: Rng::new(seed),
-        tables: Vec::new(),
-    };
-    let mut out = g.schema();
-    let n = 10 + g.rng.below(30);
-    for _ in 0..n {
-        out.push(g.statement());
-    }
-    out.push("PRAGMA integrity_check;".into());
-    out
-}
-
 /// Run `bin` on `script` with an in-memory database; returns
 /// (stdout, stderr, exit status code or None if killed by a signal / timeout).
 fn run_shell(bin: &str, script: &str, timeout: Duration) -> (String, String, Option<i32>, bool) {
@@ -861,6 +847,24 @@ fn run_shell(bin: &str, script: &str, timeout: Duration) -> (String, String, Opt
 
 /// Classify one run of `stmts`; `None` means both shells agree.
 fn divergence(stmts: &[String]) -> Option<String> {
+    match verdict(stmts) {
+        Verdict::Diff(k) => Some(k),
+        _ => None,
+    }
+}
+
+/// The outcome of one differential run.
+enum Verdict {
+    /// Both shells agree.
+    Same,
+    /// Too heavy for the oracle: not compared.
+    Heavy,
+    /// A divergence of this kind.
+    Diff(String),
+}
+
+/// Run `stmts` through both shells and compare.
+fn verdict(stmts: &[String]) -> Verdict {
     let script = stmts.join("\n") + "\n";
     let t0 = Instant::now();
     let (so, se, sc, st) = run_shell("sqlite3", &script, Duration::from_secs(5));
@@ -869,32 +873,32 @@ fn divergence(stmts: &[String]) -> Option<String> {
         // Too heavy for the oracle itself (a deep correlated nest): not a
         // useful case, and timing it against graphitesql would only measure
         // the constant factor.
-        return None;
+        return Verdict::Heavy;
     }
     let bin = std::env::var("GSQL_FUZZ_BIN")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_graphitesql").to_string());
     // A hang is graphitesql taking far longer than the oracle did.
     let (go, ge, gc, gt) = run_shell(&bin, &script, Duration::from_secs(30) + oracle_time * 20);
     if gt {
-        return Some("hang".into());
+        return Verdict::Diff("hang".into());
     }
     if ge.contains("panicked at") || gc.is_none() || gc == Some(101) {
-        return Some("crash".into());
+        return Verdict::Diff("crash".into());
     }
     if so != go {
         let mut a: Vec<&str> = so.lines().collect();
         let mut b: Vec<&str> = go.lines().collect();
         a.sort_unstable();
         b.sort_unstable();
-        return Some(if a == b { "order" } else { "stdout" }.into());
+        return Verdict::Diff(if a == b { "order" } else { "stdout" }.into());
     }
     if se != ge {
-        return Some("stderr".into());
+        return Verdict::Diff("stderr".into());
     }
     if sc != gc {
-        return Some("exit-code".into());
+        return Verdict::Diff("exit-code".into());
     }
-    None
+    Verdict::Same
 }
 
 /// Statement-level delta debugging: drop chunks of statements while the same
@@ -919,6 +923,91 @@ fn minimize(mut stmts: Vec<String>, kind: &str) -> Vec<String> {
             chunk /= 2;
         }
     }
+    reduce_exprs(stmts, kind)
+}
+
+/// Smaller spellings of statement `s`: each parenthesized span made
+/// `NULL` or `1`, each top-level clause dropped, each list item dropped.
+fn shrink_candidates(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut spans = paren_spans(s);
+    spans.sort_by_key(|&(a, b)| std::cmp::Reverse(b - a));
+    for &(a, b) in &spans {
+        for with in ["NULL", "1"] {
+            if &s[a..b] != with {
+                out.push(format!("{}{with}{}", &s[..a], &s[b..]));
+            }
+        }
+        // Drop one item of a parenthesized list.
+        let inner = &s[a + 1..b - 1];
+        let commas = top_level(inner, ",");
+        let mut bounds = vec![0];
+        bounds.extend(commas.iter().copied());
+        bounds.push(inner.len());
+        if !commas.is_empty() {
+            for k in 0..bounds.len() - 1 {
+                let (x, y) = if k == 0 {
+                    (0, bounds[1] + 1)
+                } else {
+                    (bounds[k], bounds[k + 1])
+                };
+                out.push(format!(
+                    "{}{}{}",
+                    &s[..a + 1],
+                    {
+                        let mut t = inner.to_string();
+                        t.replace_range(x..y.min(inner.len()), "");
+                        t
+                    },
+                    &s[b - 1..]
+                ));
+            }
+        }
+    }
+    const CLAUSES: &[&str] = &[
+        " WHERE ",
+        " GROUP BY ",
+        " HAVING ",
+        " ORDER BY ",
+        " LIMIT ",
+        " OFFSET ",
+        " ON ",
+        " UNION ",
+        " INTERSECT ",
+        " EXCEPT ",
+        " RETURNING ",
+    ];
+    let mut cuts: Vec<usize> = CLAUSES.iter().flat_map(|k| top_level(s, k)).collect();
+    cuts.sort_unstable();
+    let end = s.trim_end_matches(';').len();
+    for (i, &c) in cuts.iter().enumerate() {
+        let next = cuts.get(i + 1).copied().unwrap_or(end);
+        out.push(format!("{}{}", &s[..c], &s[next..]));
+    }
+    out
+}
+
+/// Expression-level reduction of each statement, while the same kind of
+/// divergence persists (bounded: a finding's reduction stays cheap).
+fn reduce_exprs(mut stmts: Vec<String>, kind: &str) -> Vec<String> {
+    let mut budget = 200;
+    for i in 0..stmts.len() {
+        'again: loop {
+            for cand in shrink_candidates(&stmts[i]) {
+                if budget == 0 {
+                    return stmts;
+                }
+                budget -= 1;
+                let mut next = stmts.clone();
+                next[i] = cand;
+                if divergence(&next).as_deref() == Some(kind) {
+                    stmts = next;
+                    continue 'again;
+                }
+            }
+            break;
+        }
+    }
     stmts
 }
 
@@ -929,45 +1018,697 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-#[test]
-fn differential_random_sql_vs_sqlite3() {
+// ---------------------------------------------------------------------------
+// Coverage guidance (the `fuzzcov` feature).
+//
+// Every candidate that both shells agree on is also run in-process, between
+// `fuzzcov::reset()` and `fuzzcov::snapshot()` (the counters are per-thread),
+// and a candidate that hits a counter no candidate hit before joins the
+// corpus, weighted by how many it hit first. A quarter of the candidates
+// are fresh random scripts, the rest mutants of corpus entries (the better
+// of two picked at random): statements replaced, inserted, deleted or
+// spliced in from another entry; clause tails (`WHERE …`, `ORDER BY …`)
+// spliced between statements; parenthesized sub-expressions swapped;
+// literals, operators, functions and keywords changed. Every candidate is
+// still checked differentially against `sqlite3`.
+//
+// Without the feature there is no coverage: nothing is ever new, the corpus
+// stays empty, and every candidate is a fresh random script.
+//
+// Extra knobs:
+// - `GSQL_FUZZ_SECS`  — stop after this many seconds (default: no limit)
+// - `GSQL_FUZZ_COV`   — also measure (and print) coverage in the plain
+//                       random mode, for comparison
+// ---------------------------------------------------------------------------
+
+/// The counters any input hit.
+struct Virgin(Vec<u8>);
+
+impl Virgin {
+    fn new() -> Self {
+        Virgin(Vec::new())
+    }
+    /// Merge one input's counters: how many it hit first. (Hit counts are
+    /// not compared, as AFL's buckets do: here they follow the data sizes
+    /// more than the paths.)
+    fn merge(&mut self, map: &[u8]) -> u32 {
+        if self.0.len() < map.len() {
+            self.0.resize(map.len(), 0);
+        }
+        let mut first = 0;
+        for (v, &m) in self.0.iter_mut().zip(map) {
+            if m != 0 && *v == 0 {
+                *v = 1;
+                first += 1;
+            }
+        }
+        first
+    }
+    /// The number of counters hit at least once.
+    fn hit(&self) -> usize {
+        self.0.iter().filter(|&&v| v != 0).count()
+    }
+}
+
+/// Run `stmts` in-process and return the counters they lit (empty without
+/// the `fuzzcov` feature).
+#[cfg(feature = "fuzzcov")]
+fn coverage(stmts: &[String]) -> Vec<u8> {
+    graphitesql::fuzzcov::enable(true);
+    graphitesql::fuzzcov::reset();
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let Ok(mut c) = Connection::open_memory() else {
+            return;
+        };
+        for s in stmts {
+            let _ = c.execute_batch(s);
+        }
+    }));
+    graphitesql::fuzzcov::snapshot()
+}
+
+#[cfg(not(feature = "fuzzcov"))]
+fn coverage(_: &[String]) -> Vec<u8> {
+    Vec::new()
+}
+
+/// A corpus entry: a script, its schema prefix and the tables it made.
+#[derive(Clone)]
+struct Entry {
+    stmts: Vec<String>,
+    n_schema: usize,
+    tables: Vec<Table>,
+    /// The counters the entry hit first (its selection weight).
+    energy: u32,
+}
+
+fn gen_entry(seed: u64) -> Entry {
+    let mut g = Gen {
+        rng: Rng::new(seed),
+        tables: Vec::new(),
+    };
+    let mut stmts = g.schema();
+    let n_schema = stmts.len();
+    let n = 10 + g.rng.below(30);
+    for _ in 0..n {
+        stmts.push(g.statement());
+    }
+    stmts.push("PRAGMA integrity_check;".into());
+    Entry {
+        stmts,
+        n_schema,
+        tables: g.tables,
+        energy: 0,
+    }
+}
+
+/// Byte ranges of the literals in `s` (numbers, strings, blobs, NULL).
+fn literal_spans(s: &str) -> Vec<(usize, usize)> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\'' || ((c == b'x' || c == b'X') && b.get(i + 1) == Some(&b'\'')) {
+            let st = i;
+            i += if c == b'\'' { 1 } else { 2 };
+            while i < b.len() {
+                if b[i] == b'\'' {
+                    if b.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+            out.push((st, i.min(b.len())));
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let st = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if s[st..i].eq_ignore_ascii_case("NULL") {
+                out.push((st, i));
+            }
+        } else if c.is_ascii_digit() {
+            let st = i;
+            while i < b.len()
+                && (b[i].is_ascii_alphanumeric()
+                    || b[i] == b'.'
+                    || ((b[i] == b'-' || b[i] == b'+') && matches!(b[i - 1], b'e' | b'E')))
+            {
+                i += 1;
+            }
+            out.push((st, i));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Balanced `( … )` spans of `s`, outside string literals.
+fn paren_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    let mut in_str = false;
+    for (i, c) in s.bytes().enumerate() {
+        match c {
+            b'\'' => in_str = !in_str,
+            b'(' if !in_str => stack.push(i),
+            b')' if !in_str => {
+                if let Some(st) = stack.pop() {
+                    out.push((st, i + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Offsets of `kw` in `s` at parenthesis depth 0, outside string literals.
+fn top_level(s: &str, kw: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let b = s.as_bytes();
+    for i in 0..b.len() {
+        match b[i] {
+            b'\'' => in_str = !in_str,
+            b'(' if !in_str => depth += 1,
+            b')' if !in_str => depth -= 1,
+            _ if !in_str && depth == 0 && s[i..].starts_with(kw) => out.push(i),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Interchangeable spellings: a mutation replaces one occurrence of a
+/// group member with another member of its group.
+const GROUPS: &[&[&str]] = &[
+    &[
+        " JOIN ",
+        " LEFT JOIN ",
+        " CROSS JOIN ",
+        " RIGHT JOIN ",
+        " FULL JOIN ",
+        " INNER JOIN ",
+        ", ",
+    ],
+    &[" UNION ", " UNION ALL ", " INTERSECT ", " EXCEPT "],
+    &[" AND ", " OR "],
+    &[" IS NULL", " IS NOT NULL", " NOTNULL", " ISNULL"],
+    &[
+        " + ", " - ", " * ", " / ", " % ", " || ", " & ", " | ", " << ", " >> ",
+    ],
+    &[
+        " = ", " <> ", " < ", " <= ", " > ", " >= ", " == ", " != ", " IS ", " IS NOT ",
+    ],
+    &[" LIKE ", " NOT LIKE ", " GLOB ", " NOT GLOB "],
+    &[" IN (", " NOT IN ("],
+    &["EXISTS (", "NOT EXISTS ("],
+    &["NOCASE", "BINARY", "RTRIM"],
+    &[
+        " AS INTEGER)",
+        " AS TEXT)",
+        " AS REAL)",
+        " AS BLOB)",
+        " AS NUMERIC)",
+    ],
+    &[
+        "OR REPLACE",
+        "OR IGNORE",
+        "OR ABORT",
+        "OR FAIL",
+        "OR ROLLBACK",
+    ],
+    &[" DESC", " ASC", " DESC NULLS FIRST", " ASC NULLS LAST"],
+    &["SELECT ", "SELECT DISTINCT ", "SELECT ALL "],
+    &[
+        "count(",
+        "sum(",
+        "total(",
+        "avg(",
+        "min(",
+        "max(",
+        "group_concat(",
+    ],
+    &[
+        "row_number()",
+        "rank()",
+        "dense_rank()",
+        "percent_rank()",
+        "cume_dist()",
+    ],
+    &[
+        "lag(",
+        "lead(",
+        "first_value(",
+        "last_value(",
+        "ntile(",
+        "sum(",
+        "count(",
+    ],
+    &[
+        "abs(",
+        "length(",
+        "lower(",
+        "upper(",
+        "typeof(",
+        "hex(",
+        "quote(",
+        "trim(",
+        "unicode(",
+        "round(",
+        "sign(",
+        "octet_length(",
+        "likely(",
+        "unlikely(",
+        "char(",
+        "ceil(",
+        "floor(",
+        "trunc(",
+        "exp(",
+        "ln(",
+        "sqrt(",
+        "json_quote(",
+        "date(",
+        "julianday(",
+        "unhex(",
+        "-(",
+        "+(",
+        "~(",
+        "NOT (",
+    ],
+    &[
+        "coalesce(",
+        "ifnull(",
+        "nullif(",
+        "instr(",
+        "max(",
+        "min(",
+        "ltrim(",
+        "rtrim(",
+        "round(",
+        "printf(",
+        "format(",
+        "pow(",
+        "atan2(",
+        "log(",
+        "mod(",
+        "concat(",
+        "json_array(",
+        "glob(",
+        "like(",
+    ],
+    &[
+        "substr(",
+        "replace(",
+        "iif(",
+        "coalesce(",
+        "concat_ws(",
+        "substring(",
+    ],
+    &[
+        "'%d'", "'%s'", "'%.2f'", "'%x'", "'%q'", "'%Q'", "'%5.1e'", "'%-3d|'", "'%c'", "'%g'",
+    ],
+    &[" LIMIT ", " LIMIT -1 OFFSET "],
+];
+
+/// Statement shapes the plain generator never writes, instantiated over an
+/// entry's tables.
+fn extra_statement(g: &mut Gen) -> String {
+    let ti = g.rng.below(g.tables.len());
+    let t = g.tables[ti].clone();
+    let scope = vec![(t.name.clone(), ti)];
+    let c = g.rng.pick(&t.cols).clone();
+    let e = g.expr(&scope, 2);
+    let w = g.expr(&scope, 2);
+    let vals: Vec<String> = (0..t.cols.len()).map(|i| g.col_lit(&t, i)).collect();
+    let vals = vals.join(", ");
+    let n = g.rng.below(1000);
+    match g.rng.below(14) {
+        0 => format!(
+            "CREATE TRIGGER tr{n} {} {} ON {} BEGIN UPDATE {} SET {c} = {e} WHERE {w}; END;",
+            g.rng.pick(&["AFTER", "BEFORE"]),
+            g.rng.pick(&["INSERT", "DELETE", "UPDATE"]),
+            t.name,
+            t.name
+        ),
+        1 => format!(
+            "INSERT INTO {} VALUES ({vals}) ON CONFLICT DO NOTHING;",
+            t.name
+        ),
+        2 => format!(
+            "INSERT INTO {} VALUES ({vals}) ON CONFLICT({}) DO UPDATE SET {c} = {e} WHERE {w};",
+            t.name, t.cols[0]
+        ),
+        3 => format!("INSERT INTO {} VALUES ({vals}) RETURNING {e};", t.name),
+        4 => format!("UPDATE {} SET {c} = {e} WHERE {w} RETURNING {c};", t.name),
+        5 => format!(
+            "ALTER TABLE {} ADD COLUMN x{n} DEFAULT {};",
+            t.name,
+            g.lit()
+        ),
+        6 => format!(
+            "CREATE VIEW IF NOT EXISTS v{n} AS SELECT {e} AS e, {w} AS w FROM {};",
+            t.name
+        ),
+        7 => {
+            let k = g.rng.below(30);
+            format!(
+                "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < {k}) \
+                 SELECT x, {} FROM r ORDER BY 1;",
+                g.rng.pick(&[
+                    "x * x",
+                    "x % 7",
+                    "printf('%d', x)",
+                    "x / 3.0",
+                    "char(64 + x)",
+                    "hex(x)",
+                    "sum(x) OVER (ORDER BY x)",
+                ])
+            )
+        }
+        8 => format!(
+            "SELECT json_object('a', {e}, 'b', {w}), json_array({e}, {w}) FROM {} ORDER BY 1, 2;",
+            t.name
+        ),
+        9 => format!(
+            "SELECT {e}, {} OVER (ORDER BY {} ROWS BETWEEN {} AND {}) FROM {} ORDER BY 1, 2;",
+            g.rng.pick(&[
+                "sum(c0)",
+                "count(*)",
+                "max(c1)",
+                "group_concat(c0)",
+                "avg(c1)"
+            ]),
+            t.cols.join(", "),
+            g.rng
+                .pick(&["UNBOUNDED PRECEDING", "1 PRECEDING", "CURRENT ROW"]),
+            g.rng
+                .pick(&["CURRENT ROW", "1 FOLLOWING", "UNBOUNDED FOLLOWING"]),
+            t.name
+        ),
+        10 => format!(
+            "CREATE {}INDEX IF NOT EXISTS ix{n} ON {}({e}) WHERE {w};",
+            if g.rng.chance(20) { "UNIQUE " } else { "" },
+            t.name
+        ),
+        11 => (*g.rng.pick(&[
+            "REINDEX;",
+            "PRAGMA optimize;",
+            "PRAGMA quick_check;",
+            "DROP INDEX IF EXISTS i0_0;",
+            "PRAGMA foreign_key_check;",
+            "SELECT count(*) FROM sqlite_schema;",
+        ]))
+        .to_string(),
+        12 => format!(
+            "SELECT {e}, count(*) FROM {} GROUP BY 1 HAVING {w} ORDER BY 1;",
+            t.name
+        ),
+        _ => format!("DELETE FROM {} WHERE {w} RETURNING {c};", t.name),
+    }
+}
+
+/// One random edit of `e` (`pool` supplies donor statements).
+fn mutate_once(g: &mut Gen, e: &mut Entry, pool: &[Entry]) {
+    let body = e.n_schema..e.stmts.len().saturating_sub(1);
+    let pick_body = |g: &mut Gen, e: &Entry| -> Option<usize> {
+        let r = e.n_schema..e.stmts.len().saturating_sub(1);
+        if r.is_empty() {
+            None
+        } else {
+            Some(r.start + g.rng.below(r.len()))
+        }
+    };
+    let donor = |g: &mut Gen| -> String {
+        let d = &pool[g.rng.below(pool.len())];
+        d.stmts[g.rng.below(d.stmts.len())].clone()
+    };
+    match g.rng.below(13) {
+        0 => {
+            if let Some(i) = pick_body(g, e) {
+                e.stmts[i] = g.statement();
+            }
+        }
+        1 => {
+            let at = body.start + g.rng.below(body.len() + 1);
+            let s = g.statement();
+            e.stmts.insert(at, s);
+        }
+        2 => {
+            if body.len() > 1
+                && let Some(i) = pick_body(g, e)
+            {
+                e.stmts.remove(i);
+            }
+        }
+        3 => {
+            let at = body.start + g.rng.below(body.len() + 1);
+            let s = donor(g);
+            e.stmts.insert(at, s);
+        }
+        4 => {
+            let at = body.start + g.rng.below(body.len() + 1);
+            let s = extra_statement(g);
+            e.stmts.insert(at, s);
+        }
+        5 | 6 => {
+            // Splice a clause tail from another statement.
+            let Some(i) = pick_body(g, e) else { return };
+            let kw = *g.rng.pick(&[
+                " WHERE ",
+                " ORDER BY ",
+                " GROUP BY ",
+                " LIMIT ",
+                " ON ",
+                " HAVING ",
+                " FROM ",
+            ]);
+            let other = donor(g);
+            let (a, b) = (top_level(&e.stmts[i], kw), top_level(&other, kw));
+            if a.is_empty() || b.is_empty() {
+                return;
+            }
+            let (pa, pb) = (a[g.rng.below(a.len())], b[g.rng.below(b.len())]);
+            e.stmts[i] = format!("{}{}", &e.stmts[i][..pa], &other[pb..]);
+        }
+        7 | 8 => {
+            // Swap a parenthesized sub-expression.
+            let Some(i) = pick_body(g, e) else { return };
+            let spans = paren_spans(&e.stmts[i]);
+            if spans.is_empty() {
+                return;
+            }
+            let (st, en) = spans[g.rng.below(spans.len())];
+            let with = if g.rng.chance(50) {
+                let other = if g.rng.chance(60) {
+                    e.stmts[g.rng.below(e.stmts.len())].clone()
+                } else {
+                    donor(g)
+                };
+                let os = paren_spans(&other);
+                if os.is_empty() {
+                    return;
+                }
+                let (a, b) = os[g.rng.below(os.len())];
+                other[a..b].to_string()
+            } else {
+                let ti = g.rng.below(g.tables.len());
+                let alias = format!("a{}", g.rng.below(3));
+                format!("({})", g.expr(&[(alias, ti)], 2))
+            };
+            let s = &e.stmts[i];
+            e.stmts[i] = format!("{}{with}{}", &s[..st], &s[en..]);
+        }
+        9 => {
+            // Change a literal.
+            let Some(i) = pick_body(g, e) else { return };
+            let spans = literal_spans(&e.stmts[i]);
+            if spans.is_empty() {
+                return;
+            }
+            let (st, en) = spans[g.rng.below(spans.len())];
+            let lit = if g.rng.chance(15) {
+                g.rng
+                    .pick(&[
+                        "9223372036854775806",
+                        "-9223372036854775807",
+                        "1e308",
+                        "-1e-308",
+                        "0x7fffffffffffffff",
+                        "0.1",
+                        "1e-7",
+                        "123456789012345678",
+                        "'2024-02-29 12:00:00'",
+                        "'1e5'",
+                        "' 12 '",
+                        "'-0'",
+                        "x'80ff'",
+                        "'\u{e9}'",
+                        "char(0)",
+                    ])
+                    .to_string()
+            } else {
+                g.lit()
+            };
+            let s = &e.stmts[i];
+            e.stmts[i] = format!("{}{lit}{}", &s[..st], &s[en..]);
+        }
+        10 | 11 => {
+            // Swap a spelling within its group.
+            let Some(i) = pick_body(g, e) else { return };
+            let s = &e.stmts[i];
+            let mut hits = Vec::new();
+            for (gi, grp) in GROUPS.iter().enumerate() {
+                for (mi, m) in grp.iter().enumerate() {
+                    for (p, _) in s.match_indices(m) {
+                        // A function name must start a word.
+                        let ok = !m.ends_with('(')
+                            || p == 0
+                            || !s.as_bytes()[p - 1].is_ascii_alphanumeric()
+                                && s.as_bytes()[p - 1] != b'_';
+                        if ok {
+                            hits.push((gi, mi, p));
+                        }
+                    }
+                }
+            }
+            if hits.is_empty() {
+                return;
+            }
+            let (gi, mi, p) = hits[g.rng.below(hits.len())];
+            let grp = GROUPS[gi];
+            let to = grp[g.rng.below(grp.len())];
+            e.stmts[i] = format!("{}{to}{}", &s[..p], &s[p + grp[mi].len()..]);
+        }
+        _ => {
+            // Wrap a query.
+            let Some(i) = pick_body(g, e) else { return };
+            let s = e.stmts[i].trim_end_matches(';').to_string();
+            if !s.starts_with("SELECT") && !s.starts_with("WITH") {
+                return;
+            }
+            e.stmts[i] = match g.rng.below(3) {
+                0 => format!("EXPLAIN QUERY PLAN {s};"),
+                1 => format!("SELECT count(*), typeof(min(1)) FROM ({s});"),
+                _ => format!("SELECT * FROM ({s}) ORDER BY 1;"),
+            };
+        }
+    }
+}
+
+/// A mutant of `e`: one to four edits.
+fn mutate(seed: u64, e: &Entry, pool: &[Entry]) -> Entry {
+    let mut g = Gen {
+        rng: Rng::new(seed),
+        tables: e.tables.clone(),
+    };
+    let mut m = e.clone();
+    for _ in 0..1 + g.rng.below(4) {
+        mutate_once(&mut g, &mut m, pool);
+    }
+    m
+}
+
+/// The differential campaign. `guided`: mutate a coverage-guided corpus;
+/// otherwise every candidate is a fresh random script (the plain fuzzer).
+fn campaign(guided: bool, default_threads: u64) {
     if Command::new("sqlite3").arg("--version").output().is_err() {
         eprintln!("sqlite3 CLI not found; skipping");
         return;
     }
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::{Arc, Mutex};
     let first = env_u64("GSQL_FUZZ_SEED", 1);
     let iters = env_u64("GSQL_FUZZ_ITERS", 24);
-    let threads = env_u64("GSQL_FUZZ_THREADS", 4).max(1);
+    let threads = env_u64("GSQL_FUZZ_THREADS", default_threads).max(1);
+    let secs = env_u64("GSQL_FUZZ_SECS", 0);
+    let measure = guided || std::env::var("GSQL_FUZZ_COV").is_ok();
     let out_dir = std::env::var("GSQL_FUZZ_OUT").ok();
-    let next = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(first));
-    let findings = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, String, String)>::new()));
+    let t0 = Instant::now();
+    let next = Arc::new(std::sync::atomic::AtomicU64::new(first));
+    let findings = Arc::new(Mutex::new(Vec::<(u64, String, String)>::new()));
+    let virgin = Arc::new(Mutex::new(Virgin::new()));
+    let corpus = Arc::new(Mutex::new(Vec::<Entry>::new()));
+    let stats = Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
     let mut hs = Vec::new();
     for _ in 0..threads {
-        let next = next.clone();
-        let findings = findings.clone();
-        let out_dir = out_dir.clone();
+        let (next, findings, out_dir) = (next.clone(), findings.clone(), out_dir.clone());
+        let (virgin, corpus, stats) = (virgin.clone(), corpus.clone(), stats.clone());
         hs.push(std::thread::spawn(move || {
             loop {
-                let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if seed >= first + iters {
+                let seed = next.fetch_add(1, Relaxed);
+                if seed >= first + iters || (secs > 0 && t0.elapsed().as_secs() >= secs) {
                     break;
                 }
-                let stmts = gen_script(seed);
-                if let Some(kind) = divergence(&stmts) {
-                    let min = minimize(stmts, &kind);
-                    let script = min.join("\n") + "\n";
-                    if let Some(d) = &out_dir {
-                        let _ = std::fs::create_dir_all(d);
-                        let _ = std::fs::write(format!("{d}/{kind}-{seed}.sql"), &script);
+                // A fresh script, or (guided) a mutant of a corpus entry.
+                let cand = {
+                    let pool = corpus.lock().unwrap();
+                    let mut r = Rng::new(seed ^ 0x5eed);
+                    if !guided || pool.len() < 4 || r.chance(25) {
+                        None
+                    } else {
+                        // Of two entries, the one that found more.
+                        let (a, b) = (&pool[r.below(pool.len())], &pool[r.below(pool.len())]);
+                        let e = if a.energy >= b.energy { a } else { b };
+                        Some(mutate(seed, e, &pool))
                     }
-                    eprintln!("FINDING seed={seed} kind={kind}\n{script}");
-                    findings.lock().unwrap().push((seed, kind, script));
+                };
+                let mutant = cand.is_some();
+                let cand = cand.unwrap_or_else(|| gen_entry(seed));
+                match verdict(&cand.stmts) {
+                    Verdict::Heavy => {}
+                    // Mutants may drop the total ORDER BY that keeps the
+                    // output deterministic: their order is not a finding.
+                    Verdict::Diff(kind) if mutant && kind == "order" => {
+                        stats[2].fetch_add(1, Relaxed);
+                    }
+                    Verdict::Diff(kind) => {
+                        let min = minimize(cand.stmts, &kind);
+                        let script = min.join("\n") + "\n";
+                        if let Some(d) = &out_dir {
+                            let _ = std::fs::create_dir_all(d);
+                            let _ = std::fs::write(format!("{d}/{kind}-{seed}.sql"), &script);
+                        }
+                        eprintln!("FINDING seed={seed} kind={kind}\n{script}");
+                        findings.lock().unwrap().push((seed, kind, script));
+                    }
+                    Verdict::Same if measure => {
+                        let map = coverage(&cand.stmts);
+                        stats[0].fetch_add(1, Relaxed);
+                        let first = virgin.lock().unwrap().merge(&map);
+                        if first > 0 && guided {
+                            stats[1].fetch_add(1, Relaxed);
+                            let mut cand = cand;
+                            cand.energy = first;
+                            corpus.lock().unwrap().push(cand);
+                        }
+                    }
+                    Verdict::Same => {}
                 }
             }
         }));
     }
     for h in hs {
         h.join().unwrap();
+    }
+    if measure {
+        eprintln!(
+            "fuzz_sql {}: {} candidates run, {} counters hit, corpus {}, {} unordered mutants, {:.0?}",
+            if guided { "guided" } else { "random" },
+            stats[0].load(Relaxed),
+            virgin.lock().unwrap().hit(),
+            stats[1].load(Relaxed),
+            stats[2].load(Relaxed),
+            t0.elapsed()
+        );
     }
     let f = findings.lock().unwrap();
     if out_dir.is_none() {
@@ -980,4 +1721,35 @@ fn differential_random_sql_vs_sqlite3() {
             f[0].2
         );
     }
+}
+
+/// The plain random fuzzer: every seed a fresh script (deterministic).
+#[test]
+fn differential_random_sql_vs_sqlite3() {
+    campaign(false, 4);
+}
+
+/// The coverage-guided fuzzer (see above). Single-threaded by default, so a
+/// default run is deterministic for a given build.
+#[test]
+fn coverage_guided_sql_vs_sqlite3() {
+    campaign(true, 1);
+}
+
+/// With `GSQL_FUZZ_REDUCE=<file>` (one statement per line, as findings are
+/// written), reduce that script while its divergence persists, and print
+/// it. Does nothing otherwise.
+#[test]
+fn reduce_finding_file() {
+    let Ok(path) = std::env::var("GSQL_FUZZ_REDUCE") else {
+        return;
+    };
+    let text = std::fs::read_to_string(&path).expect("read GSQL_FUZZ_REDUCE");
+    let stmts: Vec<String> = text.lines().map(String::from).collect();
+    let Some(kind) = divergence(&stmts) else {
+        eprintln!("{path}: no divergence");
+        return;
+    };
+    let min = minimize(stmts, &kind);
+    println!("-- {kind}\n{}", min.join("\n"));
 }

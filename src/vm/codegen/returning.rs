@@ -407,15 +407,18 @@ pub fn code_returning_trigger(
     // function f()". Resolved on a copy, the authorizer already asked.
     if prep.a.iter().any(|it| it.p_expr.has(EP_HasFunc)) {
         let mut chk = sqlite3_expand_returning(&ret.p_return_el, tab);
-        for it in &mut chk.a {
+        p.ins.base_reg_cursor = Some(i_cursor);
+        let resolved = chk.a.iter_mut().try_for_each(|it| {
             let mut nc = NameContext {
                 p_src_list: Some(&mut src),
                 nc_flags: 0,
             };
             super::auth::without_auth(p, |p| {
                 sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)
-            })?;
-        }
+            })
+        });
+        p.ins.base_reg_cursor = None;
+        resolved?;
     }
     // The second resolution (NC_UBaseReg, no FROM clause) finds a
     // `DB.TABLE.COLUMN` reference nowhere: "no such column".
@@ -461,13 +464,16 @@ pub fn code_returning_trigger(
             }],
         };
         new_list = sqlite3_expand_returning(&r.p_return_el, tab);
-        for it in &mut new_list.a {
+        p.ins.base_reg_cursor = Some(i_cursor);
+        let resolved = new_list.a.iter_mut().try_for_each(|it| {
             let mut nc = NameContext {
                 p_src_list: Some(&mut src2),
                 nc_flags: 0,
             };
-            sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)?;
-        }
+            sqlite3_resolve_expr_names(p, &mut nc, &mut it.p_expr)
+        });
+        p.ins.base_reg_cursor = None;
+        resolved?;
     }
     for it in &mut new_list.a {
         to_base_reg(&mut it.p_expr, i_cursor, reg_in, tab, is_new);

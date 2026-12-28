@@ -66,6 +66,7 @@ impl<'v> VdbeExec<'v> {
         // `pOp->nExec++`, when compiled with scan status.
         let scan = self.scan_base();
         while let Some(op) = a_op.get(pc) {
+            cov_op!(op.opcode, op.p5, pc);
             if let Some((s, base)) = scan {
                 s.hit(base + pc);
             }

@@ -472,3 +472,161 @@ fn fuzz_r28_error_order() {
         ",
     );
 }
+
+/// A built-in run on its argument registers saw every register between its
+/// arguments and its result register as an argument: trim(X) whose result
+/// register lay past a constant took that constant as its character set
+/// (`trim(c0)` of 1.5 gave '.' after `c0 - 15`). Found by the
+/// coverage-guided fuzzer.
+#[test]
+fn native_function_argument_count() {
+    assert_same(
+        "native-argc",
+        "CREATE TABLE t0(c0 NUMERIC, c1 BLOB UNIQUE);
+         INSERT INTO t0 VALUES ('1.5', 100);
+         SELECT (c0 - 15), max(trim(c0), 1), ltrim(c0), rtrim(c0) FROM t0;
+         SELECT (c0 * 1), max(trim(c0), CAST(c0 AS NUMERIC)) FROM t0;
+         SELECT (c0 + 15), substr(c0, 2), max(trim(c0), 1) FROM t0;
+         SELECT DISTINCT round(max('b', c1)), c1 FROM t0 WHERE c1 ORDER BY 1, 2;
+        ",
+    );
+}
+
+/// A string term of CREATE INDEX names a column (sqlite3StringToId): its
+/// "no such column" error is placed at the string's token (a dot in it is
+/// no qualifier), and comes before a later term's; a term's unknown
+/// collating sequence is reported before a later term's error. Found by
+/// the coverage-guided fuzzer.
+#[test]
+fn create_index_string_term_error_offset() {
+    assert_same(
+        "index-string-term",
+        "CREATE TABLE t0(c0, c1);
+         CREATE INDEX i1 ON t0(2, 'a');
+         CREATE INDEX i2 ON t0(c0, 'a', 0.5);
+         CREATE INDEX i3 ON t0((-1 & ''), ',');
+         CREATE INDEX i4 ON t0('a' COLLATE nocase);
+         CREATE INDEX i5 ON t0('a' DESC);
+         CREATE UNIQUE INDEX i6 ON t0('a') WHERE t0.c1;
+         CREATE INDEX i7 ON t0('c0', 'zz' COLLATE binary);
+         CREATE INDEX i8 ON t0('a', a);
+         CREATE INDEX i9 ON t0('a') WHERE a;
+         CREATE INDEX i10 ON t0('1.5');
+         CREATE INDEX i11 ON t0('b', a1.c0);
+         CREATE INDEX i12 ON t0('b' COLLATE nocase, a1.c0);
+         CREATE INDEX i13 ON t0(c0 COLLATE zz, a1.c0);
+         CREATE INDEX i14 ON t0('c0' COLLATE zz, a1.c0);
+        ",
+    );
+}
+
+/// A CREATE INDEX whose partial-index WHERE raises an error: the first
+/// term's walk then stops at a `NOT IN (SELECT …)` / `NOT EXISTS` (a
+/// TK_NOT) but goes through `IS [NOT] NULL` to its operand, and the error
+/// reported (message and caret) is the WHERE clause's unless that walk
+/// raises another. Found by the coverage-guided fuzzer.
+#[test]
+fn create_index_error_after_partial_where_error() {
+    assert_same(
+        "index-after-where-error",
+        "CREATE TABLE t0(c3);
+         CREATE INDEX i1 ON t0(quote((t0.c0 NOT IN (SELECT 1)))) WHERE t0.c0;
+         CREATE INDEX i2 ON t0(quote((zz NOT IN (SELECT 1)))) WHERE CASE WHEN zz THEN 1 END;
+         CREATE INDEX i3 ON t0((c3 NOT IN (SELECT 1))) WHERE (SELECT 1);
+         CREATE INDEX i4 ON t0((c3 IN (SELECT 1))) WHERE (SELECT 1);
+         CREATE INDEX i5 ON t0(quote(NOT EXISTS (SELECT 1))) WHERE zz;
+         CREATE INDEX i6 ON t0(((SELECT 1) IS NULL)) WHERE (c3 IN (SELECT 1));
+         CREATE INDEX i7 ON t0((zz IS NOT NULL)) WHERE zz;
+         CREATE INDEX i8 ON t0(((SELECT 1) NOTNULL), zz) WHERE zz;
+         CREATE INDEX i9 ON t0(abs(t0.zz), zz) WHERE t0.zz;
+         CREATE INDEX i10 ON t0(c3, zz) WHERE zz;
+         CREATE INDEX i11 ON t0('zz') WHERE zz;
+         CREATE INDEX i12 ON t0('b' COLLATE nocase) WHERE zz;
+        ",
+    );
+}
+
+/// In RETURNING, a reference to the modified table is a register
+/// (TK_REGISTER), not a column: an aggregate in a subquery whose arguments
+/// read only that table belongs to the subquery (it was a "misuse of
+/// aggregate"). Found by the coverage-guided fuzzer.
+#[test]
+fn returning_subquery_aggregate_of_target_columns() {
+    assert_same(
+        "returning-agg",
+        "CREATE TABLE t1(c0, c2);
+         INSERT INTO t1 VALUES (0, -1), (1, 2);
+         INSERT INTO t1 VALUES (5, 6) RETURNING (SELECT count(t1.c2) FROM t1 AS a1),
+           (SELECT count(t1.c2) + count(*) FROM t1 AS a1), (SELECT sum(t1.c2) FROM t1 AS a1);
+         UPDATE t1 SET c0 = c0 + 1 WHERE c0 = 5
+           RETURNING (SELECT max(t1.c0) FROM t1 AS a1 WHERE 0), (SELECT group_concat(a1.c0) FROM t1 AS a1);
+         DELETE FROM t1 WHERE c0 = 6 RETURNING (SELECT count(t1.c2) FROM t1 AS a1);
+         INSERT INTO t1 VALUES (1, 1) RETURNING (SELECT count(a.c0 + t1.c2) FROM t1 a),
+           (SELECT (SELECT count(t1.c0) FROM t1 b) FROM t1 a);
+         INSERT INTO t1 VALUES (1, 1) RETURNING count(c0);
+        ",
+    );
+}
+
+/// A CASE operand's subqueries are numbered (EXPLAIN QUERY PLAN's
+/// `SCALAR SUBQUERY n`) before its branches', in source order. Found by
+/// the coverage-guided fuzzer.
+#[test]
+fn case_operand_subquery_numbering() {
+    assert_same(
+        "case-operand-order",
+        "CREATE TABLE t0(a, b);
+         EXPLAIN QUERY PLAN SELECT a FROM t0
+           WHERE CASE (EXISTS (SELECT 1)) WHEN 10 THEN 1 ELSE (b IN (SELECT b FROM t0)) END;
+         EXPLAIN QUERY PLAN SELECT lag(a) OVER (ORDER BY a) FROM t0
+           WHERE CASE (SELECT max(b) FROM t0) WHEN (SELECT min(a) FROM t0) THEN 1 END;
+        ",
+    );
+}
+
+/// "the \".\" operator prohibited in index expressions": the walk of a term
+/// goes on after the error, so the term's last qualified column is the one
+/// reported. Found by the coverage-guided fuzzer.
+#[test]
+fn index_expression_dot_operator_caret() {
+    assert_same(
+        "index-dot-caret",
+        "CREATE TABLE t0(c0, c1, c2);
+         CREATE INDEX i1 ON t0(CAST((t0.c2 || t0.c1) AS BLOB));
+         CREATE INDEX i2 ON t0(t0.c2 + t0.c1);
+         CREATE INDEX i3 ON t0(abs(t0.c2) + abs(t0.c1));
+         CREATE INDEX i4 ON t0(t0.c1 + 1, t0.c2 + 1);
+         CREATE INDEX i5 ON t0(c1, t0.c2 + main.t0.c1);
+         CREATE UNIQUE INDEX i6 ON t0(((c2 BETWEEN t0.c1 AND t0.c1) IS NULL));
+         CREATE INDEX i7 ON t0(c1 + t0.c2) WHERE t0.c1 + 1;
+        ",
+    );
+}
+
+/// After a function's own error (wrong number of arguments, no such
+/// function), the walk of its arguments still resolves a subquery's first
+/// result column as far as resolveExprStep goes — a name, or a call's
+/// arguments up to one that aborts — and its "no such column" replaces the
+/// function's error. Found by the fuzzer.
+#[test]
+fn subquery_argument_error_after_function_error() {
+    assert_same(
+        "subquery-arg-after-fn-error",
+        "CREATE TABLE t0(c0);
+         SELECT row_number((SELECT zz)) OVER () FROM t0;
+         SELECT row_number(c0 IN (SELECT zz)) OVER () FROM t0;
+         SELECT abs((SELECT zz), 1) FROM t0;
+         SELECT nosuch((SELECT zz)) FROM t0;
+         SELECT row_number(EXISTS (SELECT zz)) OVER () FROM t0;
+         SELECT count((SELECT zz), (SELECT yy)) FROM t0;
+         SELECT abs(1, (SELECT zz)) FROM t0;
+         SELECT abs((SELECT 1), zz) FROM t0;
+         SELECT abs((SELECT t0.zz FROM t0), 1) FROM t0;
+         SELECT abs((SELECT zz FROM t0 LIMIT 1), 1) FROM t0;
+         SELECT abs((SELECT zz + 1 FROM t0), 1) FROM t0;
+         SELECT abs((SELECT zz FROM (SELECT 1)), 1) FROM t0;
+         SELECT abs((SELECT upper(substr(c0, zz)) FROM t0), 1) FROM t0;
+         SELECT abs((SELECT upper(c0 + zz) FROM t0), 1) FROM t0;
+        ",
+    );
+}

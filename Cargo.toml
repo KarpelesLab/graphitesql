@@ -55,6 +55,12 @@ fts5 = []
 # like a sqlite3 built with the ICU extension. Off by default so the default
 # build stays behavior-identical to stock sqlite3; turn it on for Unicode text.
 unicode = []
+# `fuzzcov` turns on the coverage counters the fuzzers (tests/fuzz_sql.rs,
+# tests/fuzz_corruption.rs) are guided by: hooks at the VDBE dispatch, in the
+# planner and in the parser bump a fixed-size table (`graphitesql::fuzzcov`).
+# Off by default: without it the hooks compile to nothing. Turning it on
+# changes no result — nothing in the engine reads the counters.
+fuzzcov = []
 # `capi` exports a `libsqlite3`-compatible C ABI (`extern "C"` `sqlite3_*`) from
 # the cdylib/staticlib. Needs the std VFS (file databases), so it pulls in `std`.
 # Off by default (the engine has no FFI without it); uses `unsafe` (raw pointers).

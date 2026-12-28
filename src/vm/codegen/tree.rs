@@ -1297,6 +1297,12 @@ fn ast_case_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
     else {
         unreachable!("Case")
     };
+    // In source order, as the parser builds them: the operand's subqueries
+    // and parameters are numbered before the branches'.
+    let p_left = match operand {
+        Some(o) => Some(ast_boxed_expr(o, vars)?),
+        None => None,
+    };
     let mut list = ExprList::default();
     for (w, t) in when_then {
         list.append(expr_from_ast(w, vars)?);
@@ -1305,10 +1311,6 @@ fn ast_case_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
     if let Some(e) = else_result {
         list.append(expr_from_ast(e, vars)?);
     }
-    let p_left = match operand {
-        Some(o) => Some(ast_boxed_expr(o, vars)?),
-        None => None,
-    };
     Ok(ast_case_finish(p_left, list))
 }
 

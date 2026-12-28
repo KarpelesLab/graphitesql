@@ -954,7 +954,7 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
             } else {
                 Some(&p.sq.nc_stack[n_outer - level].src)
             };
-            if sqlite3_references_src_list(e, src) != 0 {
+            if references_src_list_except(e, src, p.ins.base_reg_cursor) != 0 {
                 break;
             }
             let nested = if level == 0 {
@@ -992,9 +992,21 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
 /// -1 if they reference no table at all (or only tables of their own
 /// subqueries).
 pub fn sqlite3_references_src_list(e: &Expr, src: Option<&SrcList>) -> i32 {
+    references_src_list_except(e, src, None)
+}
+
+/// [`sqlite3_references_src_list`], not counting the columns of cursor
+/// `reg` (RETURNING's modified table: `TK_REGISTER` nodes in SQLite).
+fn references_src_list_except(e: &Expr, src: Option<&SrcList>, reg: Option<i32>) -> i32 {
     /// `exprRefToSrcList` + `selectRefEnter` / `selectRefLeave`.
-    fn walk(e: &Expr, src: Option<&SrcList>, exclude: &mut Vec<i32>, code: &mut u8) {
-        if e.op == TK_COLUMN || e.op == TK_AGG_COLUMN {
+    fn walk(
+        e: &Expr,
+        src: Option<&SrcList>,
+        exclude: &mut Vec<i32>,
+        code: &mut u8,
+        reg: Option<i32>,
+    ) {
+        if (e.op == TK_COLUMN || e.op == TK_AGG_COLUMN) && Some(e.i_table) != reg {
             if src.is_some_and(|s| s.a.iter().any(|it| it.i_cursor == e.i_table)) {
                 *code |= 1;
             } else if !exclude.contains(&e.i_table) {
@@ -1008,15 +1020,15 @@ pub fn sqlite3_references_src_list(e: &Expr, src: Option<&SrcList>) -> i32 {
             .into_iter()
             .flatten()
         {
-            walk(c, src, exclude, code);
+            walk(c, src, exclude, code, reg);
         }
         if let Some(l) = &e.x_list {
             for it in &l.a {
-                walk(&it.p_expr, src, exclude, code);
+                walk(&it.p_expr, src, exclude, code, reg);
             }
         }
         if let Some(sel) = e.x_select.as_deref() {
-            walk_select(sel, src, exclude, code);
+            walk_select(sel, src, exclude, code, reg);
         }
         if let Some(w) = e.y_win.as_deref() {
             for l in [w.p_partition.as_ref(), w.p_order_by.as_ref()]
@@ -1024,7 +1036,7 @@ pub fn sqlite3_references_src_list(e: &Expr, src: Option<&SrcList>) -> i32 {
                 .flatten()
             {
                 for it in &l.a {
-                    walk(&it.p_expr, src, exclude, code);
+                    walk(&it.p_expr, src, exclude, code, reg);
                 }
             }
             for x in [
@@ -1035,45 +1047,51 @@ pub fn sqlite3_references_src_list(e: &Expr, src: Option<&SrcList>) -> i32 {
             .into_iter()
             .flatten()
             {
-                walk(x, src, exclude, code);
+                walk(x, src, exclude, code, reg);
             }
         }
     }
     /// `sqlite3WalkSelect` with `selectRefEnter` / `selectRefLeave`.
-    fn walk_select(sel: &Select, src: Option<&SrcList>, exclude: &mut Vec<i32>, code: &mut u8) {
+    fn walk_select(
+        sel: &Select,
+        src: Option<&SrcList>,
+        exclude: &mut Vec<i32>,
+        code: &mut u8,
+        reg: Option<i32>,
+    ) {
         let mut cur = Some(sel);
         while let Some(s) = cur {
             let n0 = exclude.len();
             exclude.extend(s.p_src.a.iter().map(|it| it.i_cursor));
             for it in &s.p_e_list.a {
-                walk(&it.p_expr, src, exclude, code);
+                walk(&it.p_expr, src, exclude, code, reg);
             }
             if let Some(w) = &s.p_where {
-                walk(w, src, exclude, code);
+                walk(w, src, exclude, code, reg);
             }
             for l in [s.p_group_by.as_ref(), s.p_order_by.as_ref()]
                 .into_iter()
                 .flatten()
             {
                 for it in &l.a {
-                    walk(&it.p_expr, src, exclude, code);
+                    walk(&it.p_expr, src, exclude, code, reg);
                 }
             }
             if let Some(h) = &s.p_having {
-                walk(h, src, exclude, code);
+                walk(h, src, exclude, code, reg);
             }
             if let Some((l, o)) = &s.p_limit {
-                walk(l, src, exclude, code);
+                walk(l, src, exclude, code, reg);
                 if let Some(o) = o {
-                    walk(o, src, exclude, code);
+                    walk(o, src, exclude, code, reg);
                 }
             }
             for it in &s.p_src.a {
                 if let Some(on) = &it.p_on {
-                    walk(on, src, exclude, code);
+                    walk(on, src, exclude, code, reg);
                 }
                 if let Some(sub) = it.p_select.as_deref() {
-                    walk_select(sub, src, exclude, code);
+                    walk_select(sub, src, exclude, code, reg);
                 }
             }
             exclude.truncate(n0);
@@ -1084,18 +1102,18 @@ pub fn sqlite3_references_src_list(e: &Expr, src: Option<&SrcList>) -> i32 {
     let mut exclude = Vec::new();
     if let Some(l) = &e.x_list {
         for it in &l.a {
-            walk(&it.p_expr, src, &mut exclude, &mut code);
+            walk(&it.p_expr, src, &mut exclude, &mut code, reg);
         }
     }
     if let Some(l) = e.p_left.as_deref().and_then(|o| o.x_list.as_ref()) {
         for it in &l.a {
-            walk(&it.p_expr, src, &mut exclude, &mut code);
+            walk(&it.p_expr, src, &mut exclude, &mut code, reg);
         }
     }
     if e.has(EP_WinFunc)
         && let Some(f) = e.y_win.as_deref().and_then(|w| w.p_filter.as_deref())
     {
-        walk(f, src, &mut exclude, &mut code);
+        walk(f, src, &mut exclude, &mut code, reg);
     }
     if code & 1 != 0 {
         1

@@ -71,6 +71,11 @@ pub struct InsertParse {
     pub a_ainc: Vec<super::autoinc::AutoincInfo>,
     /// `u1.d.pReturning` (`bReturning` is `is_some()`).
     pub p_returning: Option<Returning>,
+    /// While RETURNING's second resolution (`NC_UBaseReg`) runs: the cursor
+    /// standing for the modified table, whose columns SQLite reads as
+    /// `TK_REGISTER` nodes — no column reference for
+    /// `sqlite3ReferencesSrcList`.
+    pub base_reg_cursor: Option<i32>,
 }
 
 /// The table shapes [`sqlite3_insert`] handles: every ordinary table.

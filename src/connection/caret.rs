@@ -39,7 +39,27 @@ pub(super) fn locate(stmt: &Statement, sql: &str, e: Error) -> Error {
         // SQLite places `x IN (SELECT …)` at its left operand, and has no
         // position for a scalar or `EXISTS` subquery.
         let mut refs = Refs::default();
-        refs.statement(stmt);
+        // sqlite3CreateIndex resolves the partial-index WHERE first; once
+        // it raised the error, only the part of the first term the walk
+        // still visits can raise it again (the later error is reported).
+        let part;
+        match stmt {
+            Statement::CreateIndex(ci)
+                if ci.where_clause.as_ref().is_some_and(|w| {
+                    let mut r = Refs::default();
+                    r.expr(w, false);
+                    !r.subqueries.is_empty()
+                }) =>
+            {
+                part = ci
+                    .columns
+                    .first()
+                    .and_then(|t| crate::vm::codegen::ddl::after_error_part(&t.expr));
+                refs.opt(part.as_ref());
+                refs.opt(ci.where_clause.as_ref());
+            }
+            _ => refs.statement(stmt),
+        }
         match refs.subqueries.first() {
             Some(Expr::InSelect { expr, .. }) => {
                 let toks = crate::sql::token::tokenize(sql).unwrap_or_default();
@@ -49,22 +69,37 @@ pub(super) fn locate(stmt: &Statement, sql: &str, e: Error) -> Error {
         }
     } else if msg.starts_with("the \".\" operator prohibited in ") {
         let mut refs = Refs::default();
-        refs.statement(stmt);
-        refs.columns
-            .iter()
-            .filter_map(|(c, _, _)| match c {
-                Expr::Column {
-                    schema,
-                    table: Some(_),
-                    span,
-                    ..
-                } => span
-                    .0
-                    .map(|(s, _)| (s as usize, 1 + usize::from(schema.is_some()))),
-                _ => None,
-            })
-            .min_by_key(|&(s, _)| s)
-            .map(|(s, quals)| qualifier_start(sql, s, quals))
+        let qualified = |refs: &Refs| {
+            refs.columns
+                .iter()
+                .filter_map(|(c, _, _)| match c {
+                    Expr::Column {
+                        schema,
+                        table: Some(_),
+                        span,
+                        ..
+                    } => span
+                        .0
+                        .map(|(s, _)| (s as usize, 1 + usize::from(schema.is_some()))),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let found = match stmt {
+            // The walk of an index term goes on after the error, which the
+            // term's last qualified column raises last; the first term in
+            // error ends the statement.
+            Statement::CreateIndex(ci) => ci.columns.iter().find_map(|t| {
+                let mut r = Refs::default();
+                r.expr(&t.expr, false);
+                qualified(&r).into_iter().max_by_key(|&(s, _)| s)
+            }),
+            _ => {
+                refs.statement(stmt);
+                qualified(&refs).into_iter().min_by_key(|&(s, _)| s)
+            }
+        };
+        found.map(|(s, quals)| qualifier_start(sql, s, quals))
     } else {
         locate_column(stmt, sql, msg)
     };
@@ -202,6 +237,41 @@ fn locate_column(stmt: &Statement, sql: &str, msg: &str) -> Option<usize> {
         .strip_prefix("no such column: ")
         .or_else(|| msg.strip_prefix("ambiguous column name: "))?;
     let name = rest.split(" - ").next().unwrap_or(rest);
+    if let Statement::CreateIndex(ci) = stmt
+        && let Some(w) = &ci.where_clause
+    {
+        // sqlite3CreateIndex resolves the partial-index WHERE first. Once
+        // it raised the error, only the part of the first term the walk
+        // still visits can raise it again, the later error being reported.
+        let first_at = |e: &Expr| {
+            let mut r = Refs::default();
+            r.expr(e, false);
+            r.columns
+                .iter()
+                .filter(|(c, _, _)| spelled(c, name))
+                .filter_map(|(c, _, _)| match c {
+                    Expr::Column { span, .. } => span.0.map(|(s, _)| s as usize),
+                    _ => None,
+                })
+                .min()
+        };
+        if let Some(at) = first_at(w) {
+            let again = ci
+                .columns
+                .first()
+                .and_then(|t| {
+                    use crate::vm::codegen::ddl::{after_error_part, string_term_as_id};
+                    let id = string_term_as_id(&t.expr);
+                    after_error_part(id.as_ref().unwrap_or(&t.expr))
+                })
+                .and_then(|p| first_at(&p));
+            return Some(qualifier_start(
+                sql,
+                again.unwrap_or(at),
+                name.matches('.').count(),
+            ));
+        }
+    }
     if let Statement::Update(u) = stmt
         && u.row_assignments.is_empty()
         && msg.starts_with("no such column: ")
@@ -257,7 +327,10 @@ fn locate_column(stmt: &Statement, sql: &str, msg: &str) -> Option<usize> {
     refs.columns
         .iter()
         .filter_map(|(c, on, rank)| {
-            let q = if spelled(c, name) {
+            let q = if matches!(c, Expr::Literal(..)) {
+                // A string term: its name is the whole string.
+                if spelled(c, name) { 0 } else { return None }
+            } else if spelled(c, name) {
                 quals
             } else if ignored_db(c) {
                 2
@@ -265,7 +338,9 @@ fn locate_column(stmt: &Statement, sql: &str, msg: &str) -> Option<usize> {
                 return None;
             };
             match c {
-                Expr::Column { span, .. } => span.0.map(|(s, _)| (rank, s as usize, *on, q)),
+                Expr::Column { span, .. } | Expr::Literal(_, span) => {
+                    span.0.map(|(s, _)| (rank, s as usize, *on, q))
+                }
                 _ => None,
             }
         })
@@ -297,6 +372,10 @@ fn first_parameter(sql: &str) -> Option<usize> {
 
 /// Whether column reference `c` is written as the message's `name`.
 fn spelled(c: &Expr, name: &str) -> bool {
+    if let Expr::Literal(crate::sql::ast::Literal::Str(z), _) = c {
+        // A CREATE INDEX string term (sqlite3StringToId).
+        return z.eq_ignore_ascii_case(name);
+    }
     let Expr::Column {
         schema,
         table,
@@ -458,7 +537,19 @@ impl<'a> Refs<'a> {
                 }
             }
             Statement::CreateIndex(ci) => {
-                ci.columns.iter().for_each(|t| self.expr(&t.expr, false));
+                for t in &ci.columns {
+                    // sqlite3StringToId: a string term (under an optional
+                    // COLLATE) names a column, at the string's token.
+                    let inner = match &t.expr {
+                        Expr::Collate { expr, .. } => expr,
+                        e => e,
+                    };
+                    if let Expr::Literal(crate::sql::ast::Literal::Str(_), _) = inner {
+                        self.columns.push((inner, false, self.rank.clone()));
+                    } else {
+                        self.expr(&t.expr, false);
+                    }
+                }
                 self.opt(ci.where_clause.as_ref());
             }
             Statement::Explain { stmt, .. } => self.statement(stmt),
