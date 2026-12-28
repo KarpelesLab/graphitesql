@@ -18,7 +18,7 @@
 //!
 //! # OPFS and the synchronous-VFS trick
 //!
-//! graphitesql's [`Vfs`](crate::vfs::Vfs)/[`File`](crate::vfs::File) traits are **synchronous**. Browser file APIs
+//! graphitesql's [`Vfs`]/[`File`] traits are **synchronous**. Browser file APIs
 //! are overwhelmingly async — *except* `FileSystemSyncAccessHandle`, whose
 //! `read`/`write`/`truncate`/`flush`/`getSize` are synchronous and only available
 //! inside a **Web Worker**. Acquiring a handle is still async, so the pattern is:
@@ -164,7 +164,7 @@ impl Database {
 
 /// A file backed by an OPFS `FileSystemSyncAccessHandle`. All of the handle's
 /// I/O methods are synchronous (Worker-only), which is exactly what the sync
-/// [`File`](crate::vfs::File) trait needs.
+/// [`File`] trait needs.
 struct OpfsFile {
     handle: FileSystemSyncAccessHandle,
 }

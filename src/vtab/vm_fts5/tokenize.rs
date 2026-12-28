@@ -314,7 +314,7 @@ fn fts5_unicode_create(az_arg: &[String]) -> Result<Unicode61Tokenizer> {
         let z_arg = cstr(&pair[1]);
         if stricmp_eq(&pair[0], "remove_diacritics") {
             match z_arg {
-                [c @ (b'0' | b'1' | b'2')] => p.e_remove_diacritic = i32::from(c - b'0'),
+                [c @ b'0'..=b'2'] => p.e_remove_diacritic = i32::from(c - b'0'),
                 _ => return Err(ctor_error()),
             }
         } else if stricmp_eq(&pair[0], "tokenchars") {
@@ -785,7 +785,7 @@ fn fts5_tri_create(az_arg: &[String]) -> Result<TrigramTokenizer> {
             }
         } else if stricmp_eq(&pair[0], "remove_diacritics") {
             match z_arg {
-                [c @ (b'0' | b'1' | b'2')] => p.i_fold_param = if *c != b'0' { 2 } else { 0 },
+                [c @ b'0'..=b'2'] => p.i_fold_param = if *c != b'0' { 2 } else { 0 },
                 _ => return Err(ctor_error()),
             }
         } else {
