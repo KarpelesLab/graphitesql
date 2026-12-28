@@ -1089,16 +1089,7 @@ impl<'v> VdbeExec<'v> {
                     m.r = f64::from_bits(v);
                     m.flags = MEM_REAL;
                 }
-                OP_String8 | OP_String => {
-                    let z = p4_bytes(&op.p4).unwrap_or(b"");
-                    // OP_String8 becomes OP_String on first use in C.
-                    let blob = op.p3 > 0 && self.a_mem[op.p3 as usize].i == op.p5 as i64;
-                    let m = &mut self.a_mem[op.p2 as usize];
-                    m.set_str(z);
-                    if blob {
-                        m.flags = MEM_BLOB;
-                    }
-                }
+                OP_String8 | OP_String => self.op_string(op),
                 OP_BeginSubrtn | OP_Null => {
                     let f = if op.p1 != 0 {
                         MEM_NULL | MEM_CLEARED
@@ -1180,40 +1171,7 @@ impl<'v> VdbeExec<'v> {
                     self.result = (op.p1 as usize, op.p2 as usize);
                     return Ok(StepResult::Row);
                 }
-                OP_Concat => {
-                    let (p1, p2, p3) = (op.p1 as usize, op.p2 as usize, op.p3 as usize);
-                    if (self.a_mem[p1].flags | self.a_mem[p2].flags) & MEM_NULL != 0 {
-                        self.a_mem[p3].set_null();
-                        continue;
-                    }
-                    for &r in &[p1, p2] {
-                        let m = &mut self.a_mem[r];
-                        let f = m.flags;
-                        if f & (MEM_STR | MEM_BLOB) == 0 {
-                            m.stringify(false);
-                            m.flags &= !MEM_STR;
-                            // Keep the rendering in `z` but restore the type.
-                            m.flags |= f & MEM_TYPEMASK;
-                        } else if f & MEM_ZERO != 0 {
-                            m.expand_blob();
-                        }
-                    }
-                    let mut buf = core::mem::take(&mut self.s.rec_buf);
-                    buf.clear();
-                    if self.p.enc > SQLITE_UTF8
-                        && (self.a_mem[p1].flags | self.a_mem[p2].flags) & MEM_BLOB != 0
-                    {
-                        self.concat_utf16(p1, p2, &mut buf);
-                    } else {
-                        buf.extend_from_slice(&self.a_mem[p2].z);
-                        buf.extend_from_slice(&self.a_mem[p1].z);
-                    }
-                    let out = &mut self.a_mem[p3];
-                    core::mem::swap(&mut out.z, &mut buf);
-                    self.s.rec_buf = buf;
-                    mem_set_type_flag(out, MEM_STR);
-                    out.flags |= MEM_TERM;
-                }
+                OP_Concat => self.op_concat(op),
                 OP_Add | OP_Subtract | OP_Multiply | OP_Divide | OP_Remainder => {
                     self.arith(op);
                 }
@@ -1545,37 +1503,7 @@ impl<'v> VdbeExec<'v> {
                         c.seek_eq = op.p5 & OPFLAG_SEEKEQ != 0;
                         continue;
                     }
-                    if !env.has_db(op.p3) {
-                        return Err(Error::Unsupported("vm: attached/temp databases"));
-                    }
-                    let h = main_pg(env.db(op.p3)).header();
-                    if op.opcode == OP_OpenWrite {
-                        let ff = h.schema_format.min(255) as u8;
-                        if ff < self.min_write_file_format {
-                            self.min_write_file_format = ff;
-                        }
-                    }
-                    let mut root = op.p2 as u32;
-                    if op.p5 & OPFLAG_P2ISREG != 0 {
-                        let m = &mut self.a_mem[op.p2 as usize];
-                        m.integerify();
-                        root = m.i as u32;
-                    }
-                    let (ki, n_field) = match &op.p4 {
-                        P4::KeyInfo(k) => (Some(k.clone()), k.n_all_field),
-                        P4::Int32(n) => (None, *n as u16),
-                        _ => (None, 0),
-                    };
-                    let read_only =
-                        op.opcode != OP_OpenWrite && matches!(env.db(op.p3), PagerRef::Read(_));
-                    let multiple = self.btree_shared(op.p1 as usize, op.p3, root);
-                    let c = self.alloc_btree_cursor(op.p1, op.p3, n_field, root, ki);
-                    c.bt.multiple = multiple;
-                    c.seek_eq = op.p5 & OPFLAG_SEEKEQ != 0;
-                    c.bt.bulk = op.opcode == OP_OpenWrite && op.p5 & super::OPFLAG_BULKCSR != 0;
-                    // A read-only statement cannot change the b-tree under
-                    // the cursor: its descents may reuse interior pages.
-                    c.bt.reuse_pages = read_only;
+                    self.op_open_btree(op, env)?;
                 }
                 OP_OpenEphemeral | OP_OpenAutoindex => {
                     if op.p3 > 0 {
@@ -1628,13 +1556,7 @@ impl<'v> VdbeExec<'v> {
                     c.is_table = true;
                     self.alloc_cursor(op.p1, c);
                 }
-                OP_Close => {
-                    if let Some(c) = self.cursors.get_mut(op.p1 as usize) {
-                        *c = None;
-                    }
-                    // A virtual-table cursor is closed (`xClose`) too.
-                    self.s.vtab.close(op.p1);
-                }
+                OP_Close => self.op_close(op),
                 OP_ColumnsUsed | OP_SeekScan | OP_CursorHint | OP_Noop | OP_Explain
                 | OP_Abortable | OP_ReleaseReg | OP_Trace | OP_DbLock | OP_NoWriter | OP_Expire => {
                 }
@@ -1721,34 +1643,9 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_Rowid if self.is_vtab_cursor(op.p1) => self.ool_op_rowid_vtab(op, env)?,
                 OP_Rowid => self.op_rowid(op, env)?,
-                OP_NullRow => {
-                    if self.cursors.get(op.p1 as usize).is_none_or(|c| c.is_none()) {
-                        let mut c = VdbeCursor::new(CURTYPE_PSEUDO, -1, 1, BtCursor::new(0, None));
-                        c.seek_result = 0;
-                        c.is_table = true;
-                        self.alloc_cursor(op.p1, c);
-                    }
-                    let c = cur!(self.cursors, op.p1);
-                    c.null_row = true;
-                    c.cache_status = CACHE_STALE;
-                    if c.e_cur_type == CURTYPE_BTREE {
-                        c.bt.clear();
-                    }
-                }
+                OP_NullRow => self.op_null_row(op)?,
                 OP_SeekEnd | OP_Last => {
-                    let c = cur!(self.cursors, op.p1);
-                    if op.opcode == OP_SeekEnd {
-                        c.seek_result = -1;
-                        if c.bt.e_state == CURSOR_VALID {
-                            continue;
-                        }
-                    }
-                    let pg = cur_pg(&c.eph, env.db(c.i_db));
-                    let empty = c.bt.last(pg)?;
-                    c.null_row = empty;
-                    c.deferred_moveto = false;
-                    c.cache_status = CACHE_STALE;
-                    if op.p2 > 0 && empty {
+                    if self.op_last(op, env)? {
                         self.pc = op.p2;
                     }
                 }
@@ -1762,21 +1659,7 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_SorterSort | OP_Sort | OP_Rewind => {
-                    let c = cur!(self.cursors, op.p1);
-                    let empty = if c.e_cur_type == CURTYPE_SORTER {
-                        let ki = c.key_info.clone().ok_or_else(corrupt)?;
-                        let s = c.sorter.as_mut().ok_or_else(corrupt)?;
-                        s.sort(&ki);
-                        s.is_empty()
-                    } else {
-                        let pg = cur_pg(&c.eph, env.db(c.i_db));
-                        let e = c.bt.first(pg)?;
-                        c.deferred_moveto = false;
-                        c.cache_status = CACHE_STALE;
-                        e
-                    };
-                    c.null_row = empty;
-                    if op.p2 > 0 && empty {
+                    if self.op_rewind(op, env)? {
                         self.pc = op.p2;
                     }
                 }
@@ -1797,12 +1680,7 @@ impl<'v> VdbeExec<'v> {
                 OP_IdxInsert => self.op_idx_insert(op, env)?,
                 OP_IdxDelete => self.op_idx_delete(op, env)?,
                 OP_DeferredSeek | OP_IdxRowid => self.op_idx_rowid(op, env)?,
-                OP_FinishSeek => {
-                    let c = cur!(self.cursors, op.p1);
-                    if c.deferred_moveto {
-                        finish_moveto(c, env)?;
-                    }
-                }
+                OP_FinishSeek => self.op_finish_seek(op, env)?,
                 OP_IdxLE | OP_IdxGT | OP_IdxLT | OP_IdxGE => {
                     if self.op_idx_compare(op, env)? {
                         self.pc = op.p2;
@@ -2381,6 +2259,34 @@ impl<'v> VdbeExec<'v> {
         }
         let res;
         let mut flags1 = flags1;
+        // Two strings (no number, no zero-blob) under the BINARY collation
+        // in a UTF-8 database, with no numeric affinity to apply: the
+        // `sqlite3MemCompare` of that case, a byte comparison.
+        if flags1 & flags3 & MEM_STR != 0
+            && (flags1 | flags3) & (MEM_NULL | MEM_INT | MEM_REAL | MEM_INTREAL | MEM_ZERO) == 0
+            && p5 & SQLITE_AFF_MASK < SQLITE_AFF_NUMERIC
+            && self.p.enc <= SQLITE_UTF8
+            && match &op.p4 {
+                P4::CollSeq(c) => {
+                    c.enc <= SQLITE_UTF8 && matches!(c.coll, crate::Collation::Binary)
+                }
+                _ => true,
+            }
+        {
+            res = match bytes_cmp(&self.a_mem[p3].z, &self.a_mem[p1].z) {
+                core::cmp::Ordering::Less => -1,
+                core::cmp::Ordering::Equal => 0,
+                core::cmp::Ordering::Greater => 1,
+            };
+            self.i_compare = res;
+            return if res < 0 {
+                lt
+            } else if res == 0 {
+                eq
+            } else {
+                gt
+            };
+        }
         if (flags1 | flags3) & MEM_NULL != 0 {
             if p5 & SQLITE_NULLEQ != 0 {
                 res = if flags1 & flags3 & MEM_NULL != 0 && flags3 & MEM_CLEARED == 0 {
@@ -2890,6 +2796,168 @@ impl<'v> VdbeExec<'v> {
         Ok(())
     }
 
+    /// `OP_Concat`.
+    #[inline(never)]
+    pub(super) fn op_concat(&mut self, op: &VdbeOp) {
+        let (p1, p2, p3) = (op.p1 as usize, op.p2 as usize, op.p3 as usize);
+        if (self.a_mem[p1].flags | self.a_mem[p2].flags) & MEM_NULL != 0 {
+            self.a_mem[p3].set_null();
+            return;
+        }
+        for &r in &[p1, p2] {
+            let m = &mut self.a_mem[r];
+            let f = m.flags;
+            if f & (MEM_STR | MEM_BLOB) == 0 {
+                m.stringify(false);
+                m.flags &= !MEM_STR;
+                // Keep the rendering in `z` but restore the type.
+                m.flags |= f & MEM_TYPEMASK;
+            } else if f & MEM_ZERO != 0 {
+                m.expand_blob();
+            }
+        }
+        let mut buf = core::mem::take(&mut self.s.rec_buf);
+        buf.clear();
+        if self.p.enc > SQLITE_UTF8 && (self.a_mem[p1].flags | self.a_mem[p2].flags) & MEM_BLOB != 0
+        {
+            self.concat_utf16(p1, p2, &mut buf);
+        } else {
+            buf.extend_from_slice(&self.a_mem[p2].z);
+            buf.extend_from_slice(&self.a_mem[p1].z);
+        }
+        let out = &mut self.a_mem[p3];
+        core::mem::swap(&mut out.z, &mut buf);
+        self.s.rec_buf = buf;
+        mem_set_type_flag(out, MEM_STR);
+        out.flags |= MEM_TERM;
+    }
+
+    /// `OP_String8` / `OP_String`.
+    #[inline(never)]
+    pub(super) fn op_string(&mut self, op: &VdbeOp) {
+        let z = p4_bytes(&op.p4).unwrap_or(b"");
+        // OP_String8 becomes OP_String on first use in C.
+        let blob = op.p3 > 0 && self.a_mem[op.p3 as usize].i == op.p5 as i64;
+        let m = &mut self.a_mem[op.p2 as usize];
+        m.set_str(z);
+        if blob {
+            m.flags = MEM_BLOB;
+        }
+    }
+
+    /// `OP_NullRow`.
+    #[inline(never)]
+    pub(super) fn op_null_row(&mut self, op: &VdbeOp) -> Result<()> {
+        if self.cursors.get(op.p1 as usize).is_none_or(|c| c.is_none()) {
+            let mut c = VdbeCursor::new(CURTYPE_PSEUDO, -1, 1, BtCursor::new(0, None));
+            c.seek_result = 0;
+            c.is_table = true;
+            self.alloc_cursor(op.p1, c);
+        }
+        let c = cur!(self.cursors, op.p1);
+        c.null_row = true;
+        c.cache_status = CACHE_STALE;
+        if c.e_cur_type == CURTYPE_BTREE {
+            c.bt.clear();
+        }
+        Ok(())
+    }
+
+    /// `OP_SeekEnd` / `OP_Last`: returns whether to jump.
+    #[inline(never)]
+    pub(super) fn op_last(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<bool> {
+        let c = cur!(self.cursors, op.p1);
+        if op.opcode == OP_SeekEnd {
+            c.seek_result = -1;
+            if c.bt.e_state == CURSOR_VALID {
+                return Ok(false);
+            }
+        }
+        let pg = cur_pg(&c.eph, env.db(c.i_db));
+        let empty = c.bt.last(pg)?;
+        c.null_row = empty;
+        c.deferred_moveto = false;
+        c.cache_status = CACHE_STALE;
+        Ok(op.p2 > 0 && empty)
+    }
+
+    /// `OP_SorterSort` / `OP_Sort` / `OP_Rewind`: returns whether to jump.
+    #[inline(never)]
+    pub(super) fn op_rewind(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<bool> {
+        let c = cur!(self.cursors, op.p1);
+        let empty = if c.e_cur_type == CURTYPE_SORTER {
+            let ki = c.key_info.clone().ok_or_else(corrupt)?;
+            let s = c.sorter.as_mut().ok_or_else(corrupt)?;
+            s.sort(&ki);
+            s.is_empty()
+        } else {
+            let pg = cur_pg(&c.eph, env.db(c.i_db));
+            let e = c.bt.first(pg)?;
+            c.deferred_moveto = false;
+            c.cache_status = CACHE_STALE;
+            e
+        };
+        c.null_row = empty;
+        Ok(op.p2 > 0 && empty)
+    }
+
+    /// `OP_FinishSeek`.
+    #[inline(never)]
+    pub(super) fn op_finish_seek(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        let c = cur!(self.cursors, op.p1);
+        if c.deferred_moveto {
+            finish_moveto(c, env)?;
+        }
+        Ok(())
+    }
+
+    /// `OP_Close`.
+    #[inline(never)]
+    pub(super) fn op_close(&mut self, op: &VdbeOp) {
+        if let Some(c) = self.cursors.get_mut(op.p1 as usize) {
+            *c = None;
+        }
+        // A virtual-table cursor is closed (`xClose`) too.
+        self.s.vtab.close(op.p1);
+    }
+
+    /// `OP_OpenRead` / `OP_OpenWrite` (and `OP_ReopenIdx` opening anew) of
+    /// a b-tree cursor.
+    #[inline(never)]
+    fn op_open_btree(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        if !env.has_db(op.p3) {
+            return Err(Error::Unsupported("vm: attached/temp databases"));
+        }
+        let h = main_pg(env.db(op.p3)).header();
+        if op.opcode == OP_OpenWrite {
+            let ff = h.schema_format.min(255) as u8;
+            if ff < self.min_write_file_format {
+                self.min_write_file_format = ff;
+            }
+        }
+        let mut root = op.p2 as u32;
+        if op.p5 & OPFLAG_P2ISREG != 0 {
+            let m = &mut self.a_mem[op.p2 as usize];
+            m.integerify();
+            root = m.i as u32;
+        }
+        let (ki, n_field) = match &op.p4 {
+            P4::KeyInfo(k) => (Some(k.clone()), k.n_all_field),
+            P4::Int32(n) => (None, *n as u16),
+            _ => (None, 0),
+        };
+        let read_only = op.opcode != OP_OpenWrite && matches!(env.db(op.p3), PagerRef::Read(_));
+        let multiple = self.btree_shared(op.p1 as usize, op.p3, root);
+        let c = self.alloc_btree_cursor(op.p1, op.p3, n_field, root, ki);
+        c.bt.multiple = multiple;
+        c.seek_eq = op.p5 & OPFLAG_SEEKEQ != 0;
+        c.bt.bulk = op.opcode == OP_OpenWrite && op.p5 & super::OPFLAG_BULKCSR != 0;
+        // A read-only statement cannot change the b-tree under
+        // the cursor: its descents may reuse interior pages.
+        c.bt.reuse_pages = read_only;
+        Ok(())
+    }
+
     /// `OP_Insert`.
     #[inline(never)]
     fn op_insert(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
@@ -2909,7 +2977,7 @@ impl<'v> VdbeExec<'v> {
         let i = op.p1 as usize;
         let (root, is_main) = {
             let c = cur!(self.cursors, op.p1);
-            (c.bt.root, c.eph.is_none())
+            (c.bt.root, c.eph.is_none() && c.bt.multiple)
         };
         if is_main {
             self.save_all_cursors(env, self.cur_db(i), root, i)?;
@@ -2958,7 +3026,7 @@ impl<'v> VdbeExec<'v> {
             if c.bt.e_state != CURSOR_VALID {
                 return Err(corrupt());
             }
-            (c.bt.root, c.eph.is_none())
+            (c.bt.root, c.eph.is_none() && c.bt.multiple)
         };
         // The key of the index entry under the cursor.
         let mut key_buf = core::mem::take(&mut self.s.rec_buf);
@@ -3004,7 +3072,7 @@ impl<'v> VdbeExec<'v> {
         }
         let (root, is_main) = {
             let c = cur!(self.cursors, op.p1);
-            (c.bt.root, c.eph.is_none())
+            (c.bt.root, c.eph.is_none() && c.bt.multiple)
         };
         if is_main {
             self.save_all_cursors(env, self.cur_db(i), root, i)?;
@@ -3073,7 +3141,7 @@ impl<'v> VdbeExec<'v> {
             let pg = cur_pg(&c.eph, env.db(c.i_db));
             let mut r = UnpackedRecord::new(&ki, &self.a_mem[op.p2 as usize..], op.p5, 0);
             let res = c.bt.index_moveto(pg, &mut r)?;
-            (c.bt.root, c.eph.is_none(), res)
+            (c.bt.root, c.eph.is_none() && c.bt.multiple, res)
         };
         if res == 0 {
             let mut key_buf = core::mem::take(&mut self.s.rec_buf);

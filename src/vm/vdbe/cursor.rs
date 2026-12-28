@@ -1303,6 +1303,28 @@ impl BtCursor {
         path
     }
 
+    /// Before the general insert of a `len`-byte payload that the leaf
+    /// did not take in place (with [`write_path`](Self::write_path) built):
+    /// when the payload is all local, the leaf is full and a balance
+    /// follows, which edits the ancestors. They are released first, so
+    /// that the pager hands them over rather than copying the pages this
+    /// cursor shares. Returns whether they were; the cursor then saves its
+    /// position afterwards, as after a balance.
+    #[inline]
+    fn release_for_balance(&mut self, len: usize) -> bool {
+        let max_local = if self.is_intkey() {
+            self.usable.saturating_sub(35)
+        } else {
+            BtreePage::index_max_local(self.usable)
+        };
+        if len > max_local {
+            return false;
+        }
+        self.stack.clear();
+        self.spare.clear();
+        true
+    }
+
     /// Whether the pages this cursor holds are current as of now: the
     /// b-tree has not been written since they were read (see
     /// [`epoch`](Self::epoch)).
@@ -1479,6 +1501,7 @@ impl BtCursor {
             Ok(true) => false,
             Ok(false) => {
                 let mut path = self.write_path(leaf);
+                let released = self.release_for_balance(payload.len());
                 let r = crate::btree::engine::insert_general(
                     wp,
                     &mut path,
@@ -1490,7 +1513,7 @@ impl BtCursor {
                     &mut self.wbuf,
                 );
                 self.wbuf.path = path;
-                self.clear_on_err(r)?
+                self.clear_on_err(r)? || released
             }
             Err(e) => {
                 self.clear();
@@ -1639,6 +1662,7 @@ impl BtCursor {
             Ok(true) => false,
             Ok(false) => {
                 let mut path = self.write_path(leaf);
+                let released = self.release_for_balance(record.len());
                 let r = crate::btree::engine::insert_general(
                     wp,
                     &mut path,
@@ -1650,7 +1674,7 @@ impl BtCursor {
                     &mut self.wbuf,
                 );
                 self.wbuf.path = path;
-                self.clear_on_err(r)?
+                self.clear_on_err(r)? || released
             }
             Err(e) => {
                 self.clear();

@@ -353,6 +353,53 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_ColumnsUsed | OP_SeekScan | OP_CursorHint | OP_Noop | OP_Explain
                 | OP_Abortable | OP_ReleaseReg | OP_Trace => {}
+                // The statement prologue and epilogue, so that a short
+                // statement does not leave the inner loop for each.
+                OP_Transaction => tri!(self.ool_op_transaction(op, env)),
+                OP_OpenRead | OP_OpenWrite if op.p3 == 0 => tri!(self.op_open_btree(op, env)),
+                OP_SoftNull => {
+                    let m = &mut self.a_mem[op.p1 as usize];
+                    m.flags = (m.flags & !(MEM_UNDEFINED | MEM_AFFMASK)) | MEM_NULL;
+                }
+                OP_MustBeInt if self.a_mem[op.p1 as usize].flags & MEM_INT != 0 => {
+                    mem_set_type_flag(&mut self.a_mem[op.p1 as usize], MEM_INT);
+                }
+                OP_String8 | OP_String => self.op_string(op),
+                OP_Int64 => {
+                    let v = ((op.p3 as i64) << 32) | (op.p1 as u32 as i64);
+                    self.a_mem[op.p2 as usize].set_int(v);
+                }
+                OP_Real => {
+                    let v = ((op.p3 as u64) << 32) | (op.p1 as u32 as u64);
+                    let m = &mut self.a_mem[op.p2 as usize];
+                    m.r = f64::from_bits(v);
+                    m.flags = MEM_REAL;
+                }
+                OP_HaltIfNull if self.a_mem[op.p3 as usize].flags & MEM_NULL == 0 => {}
+                OP_Concat => self.op_concat(op),
+                OP_AggValue | OP_AggFinal => tri!(self.ool_op_agg_final(op, env)),
+                OP_FinishSeek => tri!(self.op_finish_seek(op, env)),
+                OP_NullRow => tri!(self.op_null_row(op)),
+                OP_Close => self.op_close(op),
+                OP_SeekEnd | OP_Last => {
+                    if tri!(self.op_last(op, env)) {
+                        pc = op.p2 as usize;
+                        continue;
+                    }
+                }
+                OP_SorterSort | OP_Sort | OP_Rewind => {
+                    if tri!(self.op_rewind(op, env)) {
+                        pc = op.p2 as usize;
+                        continue;
+                    }
+                }
+                OP_Halt if self.halt_plain(op) => {
+                    self.halted = true;
+                    self.rc = 0;
+                    self.error_action = op.p2 as u8;
+                    self.pc = pc as i32 + 1;
+                    return Ok(Some(StepResult::Done));
+                }
                 _ => {
                     // Run by the full interpreter, which counts it.
                     if let Some((s, base)) = scan {
@@ -573,7 +620,16 @@ impl<'v> VdbeExec<'v> {
                     break;
                 }
                 let m = &mut self.a_mem[p1 + k];
-                m.apply_affinity(a);
+                // `applyAffinity` is a no-op on an integer given a numeric
+                // affinity, and on a value without a number given TEXT.
+                let noop = if a >= SQLITE_AFF_NUMERIC {
+                    m.flags & MEM_INT != 0
+                } else {
+                    a != SQLITE_AFF_TEXT || m.flags & (MEM_REAL | MEM_INT | MEM_INTREAL) == 0
+                };
+                if !noop {
+                    m.apply_affinity(a);
+                }
                 if a == SQLITE_AFF_REAL && m.flags & MEM_INT != 0 {
                     m.flags |= MEM_INTREAL;
                     m.flags &= !MEM_INT;
@@ -728,7 +784,10 @@ impl<'v> VdbeExec<'v> {
                     .get(pl.local_offset..pl.local_offset + pl.local_len)
             });
             let rowid = match local {
-                Some(rec) => sqlite3_vdbe_idx_rowid(rec)?,
+                Some(rec) => match idx_rowid(rec) {
+                    Some(v) => v,
+                    None => return sqlite3_vdbe_idx_rowid(rec).map(|_| ()),
+                },
                 None => {
                     let pg = cur_pg(&c.eph, env.db(c.i_db));
                     c.bt.with_payload(pg, &mut self.s.rec_buf, sqlite3_vdbe_idx_rowid)??

@@ -20,11 +20,11 @@
 //! their own input), without `std` it is one global table of relaxed atomics
 //! (no counting at all on targets without 8-bit atomics).
 //!
-//! Counting is also switched off at run time until [`enable`] is called, so
+//! Counting is also switched off at run time until `enable` is called, so
 //! that a build with the feature on (`cargo test --all-features`, as CI
 //! runs) costs one relaxed load and a branch per hook everywhere but in the
 //! fuzzers. Nothing in the engine reads the counters: the feature changes no
-//! result. [`enable`], [`reset`] and [`snapshot`] are the fuzzers' API.
+//! result. `enable`, `reset` and `snapshot` are the fuzzers' API.
 
 /// The number of counters (a power of two). Hook sites and values hash into
 /// it, so distinct hooks can (rarely) share a counter.

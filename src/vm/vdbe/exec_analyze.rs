@@ -47,15 +47,14 @@ pub(super) fn stat_call(op: &VdbeOp) -> Option<StatFunc> {
     let P4::FuncCtx(def, _) = &op.p4 else {
         return None;
     };
-    let name = def.name.as_str();
-    if name == STAT_PUSH {
-        Some(StatFunc::Push)
-    } else if name == STAT_INIT {
-        Some(StatFunc::Init)
-    } else if name == STAT_GET {
-        Some(StatFunc::Get)
-    } else {
-        None
+    // (Run for every `stat_push` of an ANALYZE: the names are told apart
+    // by their length and last byte before they are compared.)
+    let name = def.name.as_bytes();
+    match (name.len(), name.last()) {
+        (9, Some(b'h')) if name == STAT_PUSH.as_bytes() => Some(StatFunc::Push),
+        (9, Some(b't')) if name == STAT_INIT.as_bytes() => Some(StatFunc::Init),
+        (8, Some(b't')) if name == STAT_GET.as_bytes() => Some(StatFunc::Get),
+        _ => None,
     }
 }
 
@@ -66,6 +65,7 @@ pub(super) fn is_stat_call(op: &VdbeOp) -> bool {
 
 impl VdbeExec<'_> {
     /// The accumulator a `stat_init` BLOB in register `reg` refers to.
+    #[inline]
     fn stat_accum(&mut self, reg: i32) -> Result<&mut StatAccum> {
         let m = &self.a_mem[reg as usize];
         let i = <[u8; 4]>::try_from(m.z.as_slice())
@@ -91,7 +91,14 @@ impl VdbeExec<'_> {
     /// [`op_stat_func`](Self::op_stat_func) of the statistics function
     /// `func`.
     pub(super) fn op_stat_call(&mut self, op: &VdbeOp, func: StatFunc) -> Result<()> {
-        let arg = |s: &Self, i: i32| s.a_mem[(op.p2 + i) as usize].int_value();
+        let arg = |s: &Self, i: i32| {
+            let m = &s.a_mem[(op.p2 + i) as usize];
+            if m.flags & super::mem::MEM_INT != 0 {
+                m.i
+            } else {
+                m.int_value()
+            }
+        };
         if func == StatFunc::Init {
             let n_col = arg(self, 0).max(1) as usize;
             let acc = StatAccum {
@@ -109,8 +116,10 @@ impl VdbeExec<'_> {
         } else if func == StatFunc::Push {
             let i_chng = arg(self, 1).max(0) as usize;
             let p = self.stat_accum(op.p2)?;
-            if p.n_row != 0 {
-                for d in p.an_dlt.iter_mut().skip(i_chng) {
+            if p.n_row != 0
+                && let Some(d) = p.an_dlt.get_mut(i_chng..)
+            {
+                for d in d {
                     *d += 1;
                 }
             }

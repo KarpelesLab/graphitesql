@@ -215,6 +215,22 @@ impl<'v> VdbeExec<'v> {
         Ok(())
     }
 
+    /// Whether `OP_Halt` `op` ends the statement successfully with nothing
+    /// else to do: not in a trigger program ([`op_halt_program`]), no
+    /// error, no foreign key constraint outstanding, no virtual table to
+    /// sync.
+    ///
+    /// [`op_halt_program`]: Self::op_halt_program
+    #[inline(always)]
+    pub(super) fn halt_plain(&self, op: &VdbeOp) -> bool {
+        op.p1 == 0
+            && self.s.prog.frames.is_empty()
+            && self.n_fk_constraint == 0
+            && (!self.s.prog.autocommit
+                || self.s.prog.n_deferred_cons + self.s.prog.n_deferred_imm_cons == 0)
+            && !self.vtab_began()
+    }
+
     /// The part of `OP_Halt` that concerns sub-programs and foreign keys,
     /// run before the halt proper. A successful halt of a sub-program
     /// returns control to the caller (`Ok(true)`). A successful halt of the
