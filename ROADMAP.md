@@ -47,7 +47,7 @@ State as of 2026-12-28: one engine on SQLite's bytecode; every TCL-suite case
 and every grammar-sweep case (seeds 1-59) matches sqlite3 3.55.0; pages,
 WAL frames and journals are byte-identical; SQLite's byte-range lock protocol
 (through the in-house `oscall` crate) lets graphitesql and sqlite3 processes
-share rollback-journal databases; the nightly multi-process Stress workflow
+share rollback-journal databases (verified in CI on Linux and macOS); the nightly multi-process Stress workflow
 passes; Linux release CLIs are static, libc-free `fullrust` builds.
 
 ### 3.1 Performance
@@ -67,14 +67,12 @@ passes; Linux release CLIs are static, libc-free `fullrust` builds.
   `oscall` API for atomic access to a shared read-write file mapping.
   Until then a graphitesql WAL writer gets BUSY while a sqlite3 WAL
   connection is open, and sqlite3 cannot see graphitesql's WAL readers.
-- macOS: whether `oscall`'s OFD locks conflict with sqlite3's POSIX record
-  locks is unverified (Linux is verified) *(CI check in progress)*.
 
 ### 3.3 Extensions
 
-- **Authorizer** — FTS5 'rebuild' with every read denied reports a
-  different error; FTS5 `ORDER BY rank` with an ignored read; FTS3
-  `INSERT … RETURNING` row order vs authorizer calls *(in progress)*.
+- **Authorizer** — `INSERT/DELETE … RETURNING` hands back its rows only
+  after the commit (SQLite: rows first, commit-time callbacks after);
+  `DELETE … RETURNING` on a virtual table skips a DELETE callback.
 - **`unicode` feature** — opt-in full-Unicode `upper()`/`lower()`/`LIKE`
   folding (kept by decision; the default build folds ASCII only, like
   sqlite3).
@@ -89,7 +87,7 @@ passes; Linux release CLIs are static, libc-free `fullrust` builds.
 - A coverage-guided fuzzer once a no-dependency path exists (today:
   `tests/fuzz_corruption.rs`, `tests/fuzz_sql.rs`; long campaign
   *in progress*).
-- The CLI's `.scanstats on` *(in progress)*.
+- The CLI's `.scanstats vm` *(in progress)*.
 
 ### 3.6 Decisions
 
