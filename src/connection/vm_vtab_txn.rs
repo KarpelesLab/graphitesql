@@ -65,19 +65,52 @@ impl Connection {
     /// a transaction opens a savepoint on every virtual table of the
     /// transaction (an FTS3 table flushes its pending terms there), not
     /// just on those it uses.
-    pub(super) fn vm_vtab_stmt_begin(&mut self, uses_stmt_journal: bool) -> Result<()> {
+    ///
+    /// `sp` is the statement's own pager savepoint, just opened (if any): as in
+    /// `OP_Transaction`, the virtual tables' savepoint comes *before* the
+    /// b-tree statement transaction, so what `xSavepoint` writes (FTS
+    /// flushing its pending terms) outlives the statement's rollback. The
+    /// pager savepoint is reopened after it.
+    pub(super) fn vm_vtab_stmt_begin(
+        &mut self,
+        uses_stmt_journal: bool,
+        sp: Option<&str>,
+    ) -> Result<()> {
         if uses_stmt_journal && !self.is_autocommit() {
-            self.vm_vtab_txn(VtabTxn::Savepoint(self.open_savepoints as i32))?;
+            let tabs = self.vm_vtabs();
+            if tabs.0.is_empty() {
+                return Ok(());
+            }
+            let depth = self.open_savepoints as i32;
+            let Some(sp) = sp else {
+                return self.vm_vtab_txn_on(tabs, VtabTxn::Savepoint(depth));
+            };
+            let main_has = self.backend.writer()?.savepoint_position(sp).is_some();
+            if main_has {
+                let _ = self.backend.writer()?.release_savepoint(sp);
+            }
+            self.release_attached(sp)?;
+            let r = self.vm_vtab_txn_on(tabs, VtabTxn::Savepoint(depth));
+            if main_has {
+                self.backend.writer()?.savepoint(sp);
+            }
+            self.savepoint_attached(sp)?;
+            r?;
         }
         Ok(())
     }
 
-    /// The end of such a statement: `SAVEPOINT_RELEASE` (or, when it
-    /// failed, `SAVEPOINT_ROLLBACK` then `SAVEPOINT_RELEASE`).
-    pub(super) fn vm_vtab_stmt_end(&mut self, uses_stmt_journal: bool, ok: bool) {
+    /// The end of such a statement (`vdbeCloseStatement`'s
+    /// `sqlite3VtabSavepoint` calls): `SAVEPOINT_RELEASE`, after
+    /// `SAVEPOINT_ROLLBACK` when the statement is undone; nothing when the
+    /// whole transaction is rolled back (`xRollback` reaches the tables).
+    pub(super) fn vm_vtab_stmt_end(&mut self, uses_stmt_journal: bool, op: super::HaltOp) {
         if uses_stmt_journal && !self.is_autocommit() {
             let depth = self.open_savepoints as i32;
-            if !ok {
+            if op == super::HaltOp::RollbackAll {
+                return;
+            }
+            if op == super::HaltOp::Rollback {
                 let _ = self.vm_vtab_txn(VtabTxn::RollbackTo(depth));
             }
             let _ = self.vm_vtab_txn(VtabTxn::Release(depth));

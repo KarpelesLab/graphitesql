@@ -1681,6 +1681,19 @@ impl WritePager {
         self.held.get() >= crate::vfs::LockLevel::Reserved
     }
 
+    /// `sqlite3PagerExclusiveLock`: at the start of a commit (`vdbeCommit`,
+    /// before the commit hook runs), a rollback-journal pager holding the
+    /// write lock upgrades to `EXCLUSIVE`, through the busy handler — even
+    /// when the transaction changed nothing. A no-op in WAL mode and
+    /// without a write transaction. On BUSY the transaction stays as it
+    /// was (at most `PENDING` is kept, as in SQLite).
+    pub fn exclusive_lock(&mut self) -> Result<()> {
+        if self.wal.get().is_some() || !self.holds_write_lock() {
+            return Ok(());
+        }
+        self.acquire_exclusive()
+    }
+
     /// `BEGIN EXCLUSIVE`: like [`begin_write`](Self::begin_write), then — in
     /// rollback-journal mode — straight on to `EXCLUSIVE` (waiting for readers
     /// through the busy handler), as `sqlite3PagerBegin(exFlag)` does. In WAL

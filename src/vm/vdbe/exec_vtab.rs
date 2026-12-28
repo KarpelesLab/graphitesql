@@ -290,10 +290,16 @@ impl VdbeExec<'_> {
         Ok(())
     }
 
-    /// A failed statement: in autocommit mode the transaction rolls back
-    /// (`xRollback`); inside a transaction the statement journal does
-    /// (`xRollbackTo` + `xRelease` of `vdbeCloseStatement`).
-    pub(super) fn vtab_abort(&mut self, env: &mut VdbeEnv) {
+    /// A failed statement (`sqlite3VdbeHalt`, by the error and the
+    /// conflict resolution, see [`halt_op`](super::halt_op)): in autocommit
+    /// mode an `OR FAIL` statement still commits (`sqlite3VtabSync` +
+    /// `sqlite3VtabCommit`), any other failure rolls back (`xRollback`);
+    /// inside a transaction the statement journal is released, after
+    /// `xRollbackTo` when the statement is undone (`vdbeCloseStatement`),
+    /// and left alone when the whole transaction rolls back (the
+    /// connection's `sqlite3RollbackAll` calls `xRollback`).
+    pub(super) fn vtab_abort(&mut self, env: &mut VdbeEnv, e: &Error) {
+        let op = super::halt_op(Some(e), self.error_action, self.p.uses_stmt_journal);
         let began = core::mem::take(&mut self.s.vtab.began);
         let autocommit = vtab_autocommit(env);
         let depth = env.func_host.map_or(0, |h| h.vm_savepoint_depth());
@@ -306,9 +312,18 @@ impl VdbeExec<'_> {
                 db_flags: self.p.vtab_db_flags,
             };
             if autocommit {
-                let _ = vt.module.rollback(&mut ctx);
-            } else if self.p.uses_stmt_journal {
-                let _ = vt.module.rollback_to(&mut ctx, depth);
+                if op == super::HaltOp::Release
+                    && vt.module.sync(&mut ctx).is_ok()
+                    && vt.module.commit(&mut ctx).is_ok()
+                {
+                    self.s.prog.n_sub_change += vt.module.take_shadow_changes();
+                } else {
+                    let _ = vt.module.rollback(&mut ctx);
+                }
+            } else if self.p.uses_stmt_journal && op != super::HaltOp::RollbackAll {
+                if op == super::HaltOp::Rollback {
+                    let _ = vt.module.rollback_to(&mut ctx, depth);
+                }
                 let _ = vt.module.release(&mut ctx, depth);
             }
         }

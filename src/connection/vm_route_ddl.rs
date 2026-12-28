@@ -413,7 +413,19 @@ impl Connection {
     fn vm_run_ddl_program(&mut self, prog: &Vdbe) -> Result<vm::vdbe::exec_ddl::DdlExec> {
         self.ensure_open_for(prog)?;
         let stmt_journal = prog.uses_stmt_journal && matches!(*self.backend, Backend::Write(_));
-        self.vm_vtab_stmt_begin(stmt_journal)?;
+        // (The statement savepoint the caller opened, if any: the
+        // innermost one, an internal name.)
+        let sp = if stmt_journal {
+            self.backend
+                .writer()?
+                .savepoint_names()
+                .last()
+                .filter(|n| n.starts_with('\0'))
+                .map(String::from)
+        } else {
+            None
+        };
+        self.vm_vtab_stmt_begin(stmt_journal, sp.as_deref())?;
         let auto_commit = !self.in_tx && self.open_savepoints == 0;
         let journal_dbs = self.vm_journal_dbs();
         // The `db->flags` the ALTER TABLE functions read. graphitesql keeps
@@ -558,7 +570,8 @@ impl Connection {
             prog.uses_stmt_journal,
         );
         let ddl = exec.s.ddl;
-        self.vm_vtab_stmt_end(stmt_journal, r.is_ok());
+        let op = super::halt_op(r.as_ref().err(), exec.error_action, stmt_journal);
+        self.vm_vtab_stmt_end(stmt_journal, op);
         if capture {
             self.vm_pragma.borrow_mut().captured = Some(QueryResult {
                 columns: prog.a_col_name.clone(),

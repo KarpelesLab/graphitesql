@@ -213,3 +213,49 @@ pub const OPFLAG_PREFORMAT: u16 = 0x80;
 pub const SQLITE_STMTSTATUS_FULLSCAN_STEP: u16 = 1;
 /// `BTREE_UNORDERED` (an `OP_OpenEphemeral` p5).
 pub const BTREE_UNORDERED: u16 = 8;
+
+/// What `sqlite3VdbeHalt` does with the changes of a statement inside a
+/// transaction: keep them (`SAVEPOINT_RELEASE`), undo the statement alone
+/// (`SAVEPOINT_ROLLBACK`), or roll back the whole transaction
+/// (`sqlite3RollbackAll`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HaltOp {
+    Release,
+    Rollback,
+    RollbackAll,
+}
+
+/// [`HaltOp`] for a statement that ended with `err` (`None`: success) under
+/// the conflict resolution `error_action` (`OE_*`), with or without a
+/// statement journal. As `sqlite3VdbeHalt`: the special errors (NOMEM,
+/// IOERR, INTERRUPT, FULL) roll the transaction back — NOMEM and FULL undo
+/// just the statement when it has a statement journal; otherwise `OR FAIL`
+/// keeps the statement's changes, `OR ROLLBACK` rolls the transaction
+/// back, and `OR ABORT` (the default) undoes the statement (which, without
+/// a statement journal, leaves whatever it wrote).
+pub(crate) fn halt_op(
+    err: Option<&crate::error::Error>,
+    error_action: u8,
+    stmt_journal: bool,
+) -> HaltOp {
+    let Some(e) = err else {
+        return HaltOp::Release;
+    };
+    let msg = match e {
+        crate::error::Error::Error(m) | crate::error::Error::ErrorAt(m, _) => m.as_str(),
+        _ => "",
+    };
+    let nomem_full = msg == "out of memory" || msg == "database or disk is full";
+    if nomem_full || msg == "interrupted" || matches!(e, crate::error::Error::Io(_)) {
+        return if nomem_full && stmt_journal {
+            HaltOp::Rollback
+        } else {
+            HaltOp::RollbackAll
+        };
+    }
+    match error_action {
+        crate::vm::schema::OE_FAIL => HaltOp::Release,
+        crate::vm::schema::OE_ROLLBACK => HaltOp::RollbackAll,
+        _ => HaltOp::Rollback,
+    }
+}

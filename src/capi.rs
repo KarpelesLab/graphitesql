@@ -230,6 +230,9 @@ pub struct sqlite3_stmt {
     /// Next row `step` will return.
     next: usize,
     executed: bool,
+    /// The error the most recent `step` returned (`SQLITE_OK` when it
+    /// returned a row or `SQLITE_DONE`), which `sqlite3_reset` returns.
+    step_err: c_int,
     /// Per-parameter slot metadata by SQLite numbering (index 0 = parameter 1):
     /// `Some(":name")` for a named parameter (bind routes to `params.named`),
     /// `None` for an anonymous `?` or numbered `?N` (routes to `params.positional`).
@@ -1039,6 +1042,7 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         cur: None,
         next: 0,
         executed: false,
+        step_err: SQLITE_OK,
         param_name_scratch: None,
         sql_cstr: None,
         text_scratch: Vec::new(),
@@ -1215,7 +1219,12 @@ fn ensure_executed_inner(stmt: &mut sqlite3_stmt) -> c_int {
                 stmt.result = Some(qr);
                 SQLITE_OK
             }
-            Err(e) => db.set_error_e(&e),
+            Err(e) => {
+                // `sqlite3VdbeSetChanges` of the failed statement (0, or
+                // what an `OR FAIL` one changed).
+                db.changes = db.conn.changes() as c_int;
+                db.set_error_e(&e)
+            }
         }
     } else {
         // Plain mutation/DDL.
@@ -1224,12 +1233,19 @@ fn ensure_executed_inner(stmt: &mut sqlite3_stmt) -> c_int {
             None => db.conn.execute_params(&stmt.sql, &stmt.params),
         };
         match r {
-            Ok(n) => {
-                db.changes = n as c_int;
+            Ok(_) => {
+                // (A statement that is not INSERT / UPDATE / DELETE leaves
+                // the count alone.)
+                db.changes = db.conn.changes() as c_int;
                 db.last_insert_rowid = db.conn.last_insert_rowid();
                 SQLITE_OK
             }
-            Err(e) => db.set_error_e(&e),
+            Err(e) => {
+                // `sqlite3VdbeSetChanges` of the failed statement (0, or
+                // what an `OR FAIL` one changed).
+                db.changes = db.conn.changes() as c_int;
+                db.set_error_e(&e)
+            }
         }
     }
 }
@@ -1239,15 +1255,31 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
     if stmt.is_null() {
         return SQLITE_ERROR;
     }
+    let rc = unsafe { step_inner(stmt) };
+    // What `sqlite3_reset` reports: the error of the most recent step.
+    unsafe { &mut *stmt }.step_err = if rc == SQLITE_ROW || rc == SQLITE_DONE {
+        SQLITE_OK
+    } else {
+        rc
+    };
+    rc
+}
+
+/// [`sqlite3_step`] proper.
+unsafe fn step_inner(stmt: *mut sqlite3_stmt) -> c_int {
     let stmt = unsafe { &mut *stmt };
     let rc = ensure_executed(stmt);
     if rc != SQLITE_OK {
         // A statement that failed has halted: it no longer counts as
-        // running (`db->nVdbeActive`, `sqlite3_stmt_busy`).
+        // running (`db->nVdbeActive`, `sqlite3_stmt_busy`), and the next
+        // `step` runs it again (SQLite's automatic reset of a halted
+        // statement — an autocommit write whose commit was BUSY, rolled
+        // back, is retried whole; a BUSY COMMIT commits).
         unsafe { &*stmt.db }
             .conn
             .misc
             .stmt_set_busy(stmt.live_id, false);
+        stmt.executed = false;
         return rc;
     }
     if let Some(run) = stmt.vm.as_mut() {
@@ -1324,6 +1356,8 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
                     db.conn.misc.stmt_set_busy(stmt.live_id, false);
                     stmt.vm_end();
                     stmt.cur = None;
+                    // (Halted: the next `step` runs it again.)
+                    stmt.executed = false;
                     db.set_error_e(&e)
                 }
             };
@@ -1355,8 +1389,10 @@ pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
     if stmt.is_null() {
         return SQLITE_ERROR;
     }
-    unsafe { &mut *stmt }.reset_run();
-    SQLITE_OK
+    let stmt = unsafe { &mut *stmt };
+    stmt.reset_run();
+    // (Like `sqlite3_reset`: the error of the most recent step, if any.)
+    core::mem::replace(&mut stmt.step_err, SQLITE_OK)
 }
 
 #[unsafe(no_mangle)]

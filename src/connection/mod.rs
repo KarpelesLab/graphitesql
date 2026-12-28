@@ -1675,6 +1675,80 @@ impl Connection {
         }
     }
 
+    /// `vdbeCommit`'s first step: every database with a write transaction
+    /// takes `EXCLUSIVE` (`sqlite3PagerExclusiveLock`) before the commit
+    /// hook runs, so a commit that cannot get the lock fails with BUSY
+    /// without calling the hook, and leaves the transaction as it was.
+    fn commit_exclusive_lock(&mut self) -> Result<()> {
+        if let Backend::Write(w) = &mut *self.backend {
+            w.exclusive_lock()?;
+        }
+        for d in &mut self.attached {
+            if let Backend::Write(w) = &mut d.backend {
+                w.exclusive_lock()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `sqlite3RollbackAll` at the end of a failed statement
+    /// (`sqlite3VdbeHalt`): an `OR ROLLBACK` or special error (I/O, NOMEM,
+    /// FULL, INTERRUPT), any failure of an autocommit statement, its
+    /// implicit commit's included (`SQLITE_BUSY` on the commit's
+    /// `EXCLUSIVE` lock, a commit-hook veto). Every database's changes are
+    /// discarded and every lock released, so nothing is left pending for
+    /// the next statement to commit; the connection returns to autocommit,
+    /// the statement changed no rows (`p->nChange = 0`), and the rollback
+    /// hook fires when a transaction was open.
+    fn halt_rollback_all(&mut self) -> Result<()> {
+        let in_trans = !self.is_autocommit()
+            || matches!(&*self.backend, Backend::Write(w) if w.holds_write_lock())
+            || self
+                .attached
+                .iter()
+                .any(|d| matches!(&d.backend, Backend::Write(w) if w.holds_write_lock()));
+        let tabs = self.vm_vtabs();
+        let _ = self.vm_vtab_txn_on(tabs, vm_vtab_txn::VtabTxn::Rollback);
+        self.backend.writer()?.rollback();
+        self.rollback_attached()?;
+        self.in_tx = false;
+        self.open_savepoints = 0;
+        self.defer_foreign_keys.set(false);
+        self.fk_reset_counters();
+        self.changes.set(0);
+        self.schema =
+            crate::vm::schema::VmSchema::reread(&self.schema, Schema::read(self.backend.source())?);
+        if in_trans {
+            self.fire_rollback_hook();
+        }
+        Ok(())
+    }
+
+    /// The implicit commit at the end of an autocommit write statement
+    /// (`sqlite3VdbeHalt` → `vdbeCommit`): the `EXCLUSIVE` lock, the commit
+    /// hook, then the pager commits (main, then the other databases the
+    /// statement wrote). Any failure — BUSY included, as the statement is
+    /// not read-only — rolls everything back
+    /// ([`halt_rollback_all`](Self::halt_rollback_all)).
+    fn autocommit_write_commit(&mut self) -> Result<()> {
+        let r = (|| -> Result<()> {
+            self.commit_exclusive_lock()?;
+            if self.backend.writer()?.resident_dirty_pages() > 0 && self.fire_commit_hook() {
+                return Err(commit_hook_veto());
+            }
+            self.backend.writer()?.commit()?;
+            if self.swap_active.get().is_none() {
+                self.commit_other_dirty()?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            self.halt_rollback_all()?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Register an authorizer callback — the equivalent of
     /// `sqlite3_set_authorizer`. While preparing each statement the callback is
     /// consulted with an [action code](auth_action), two action-specific
@@ -2006,6 +2080,12 @@ impl Connection {
                 self.fk_check_counters()?;
                 // The VM's virtual tables: `sqlite3VtabSync`.
                 self.vm_vtab_txn(vm_vtab_txn::VtabTxn::Sync)?;
+                // `vdbeCommit` takes EXCLUSIVE before the commit hook: on
+                // BUSY the COMMIT fails and the transaction stays open, so
+                // it may be retried.
+                if !corrupt {
+                    self.commit_exclusive_lock()?;
+                }
                 // The commit hook fires just before committing a *write*
                 // transaction; a non-zero return converts the COMMIT to a
                 // ROLLBACK (SQLite's `sqlite3_commit_hook` semantics).
@@ -2029,7 +2109,18 @@ impl Connection {
                     }
                     return Err(commit_hook_veto());
                 }
-                self.backend.writer()?.commit()?;
+                match self.backend.writer()?.commit() {
+                    // (`sqlite3VdbeHalt`: a BUSY COMMIT keeps the
+                    // transaction, to be retried; any other failure rolls
+                    // it back. COMMIT counts no changes.)
+                    Err(e) if !matches!(e, Error::Busy) => {
+                        let n = self.changes.get();
+                        self.halt_rollback_all()?;
+                        self.changes.set(n);
+                        return Err(e);
+                    }
+                    r => r?,
+                }
                 // Cross-database transaction: commit the temp + attached
                 // databases alongside main (a clean pager commit is a no-op).
                 let vtabs = self.vm_vtabs();
@@ -2071,6 +2162,10 @@ impl Connection {
                 let pos = self.backend.writer()?.savepoint_position(name);
                 if !self.in_tx && pos == Some(0) {
                     self.fk_check_counters()?;
+                    // OP_Savepoint: a RELEASE whose commit is BUSY fails
+                    // with the savepoint (and the transaction) still open,
+                    // to be retried (`vdbeCommit`'s EXCLUSIVE lock first).
+                    self.commit_exclusive_lock()?;
                 }
                 self.backend.writer()?.release_savepoint(name)?;
                 if let Some(p) = pos {
@@ -2098,7 +2193,14 @@ impl Connection {
                         self.fk_reset_counters();
                         return Err(commit_hook_veto());
                     } else {
-                        self.backend.writer()?.commit()?;
+                        if let Err(e) = self.backend.writer()?.commit() {
+                            // (`sqlite3VdbeHalt`: a failed commit rolls
+                            // everything back; RELEASE counts no changes.)
+                            let n = self.changes.get();
+                            self.halt_rollback_all()?;
+                            self.changes.set(n);
+                            return Err(e);
+                        }
                         let vtabs = self.vm_vtabs();
                         self.commit_attached()?;
                         self.vm_vtab_txn_on(vtabs, vm_vtab_txn::VtabTxn::Commit)?;
@@ -2600,27 +2702,17 @@ impl Connection {
         };
 
         if self.autocommit_due() {
-            // Autocommit: this statement is its own transaction. Fire the commit
-            // hook when it wrote changes; a veto converts the implicit commit into
-            // a rollback (the statement's changes are discarded).
-            if self.backend.writer()?.resident_dirty_pages() > 0 && self.fire_commit_hook() {
-                self.backend.writer()?.rollback();
-                self.schema = Schema::read(self.backend.source())?;
-                self.fire_rollback_hook();
-                return Err(commit_hook_veto());
-            } else {
-                self.backend.writer()?.commit()?;
-                // A VM program may also have written a TEMP / attached
-                // database (`PRAGMA aux.user_version = N`).
-                if self.swap_active.get().is_none() {
-                    self.commit_other_dirty()?;
-                }
-                // Refresh the catalog from the committed image.
-                self.schema = crate::vm::schema::VmSchema::reread(
-                    &self.schema,
-                    Schema::read(self.backend.source())?,
-                );
-            }
+            // Autocommit: this statement is its own transaction. The commit
+            // hook fires when it wrote changes; a veto, like a failed commit
+            // (BUSY), rolls the statement's changes back. A VM program may
+            // also have written a TEMP / attached database
+            // (`PRAGMA aux.user_version = N`).
+            self.autocommit_write_commit()?;
+            // Refresh the catalog from the committed image.
+            self.schema = crate::vm::schema::VmSchema::reread(
+                &self.schema,
+                Schema::read(self.backend.source())?,
+            );
         }
         Ok(affected)
     }
@@ -2647,7 +2739,6 @@ impl Connection {
         self.savepoint_attached(STMT_SP)?;
         // A nested statement keeps its own flag.
         let outer_skipped = self.stmt_sp_skipped.replace(!stmt_journal);
-        let gen0 = self.backend.writer()?.write_generation();
         let result = vm(self);
         let skipped = self.stmt_sp_skipped.replace(outer_skipped);
         match result {
@@ -2656,30 +2747,23 @@ impl Connection {
                     let _ = self.backend.writer()?.release_savepoint(STMT_SP);
                 }
                 let _ = self.release_attached(STMT_SP);
+                if self.autocommit_due() {
+                    // Autocommit write: the implicit commit (a commit-hook
+                    // veto or a failed commit — BUSY — rolls the statement's
+                    // changes back, and it changed no rows).
+                    self.autocommit_write_commit()?;
+                    // DML leaves the catalog alone unless it bumped the
+                    // schema cookie (e.g. creating `sqlite_sequence`), so
+                    // keep the current one — and its parsed-SQL cache —
+                    // when the cookie is unchanged.
+                    if !self.schema.is_current(self.backend.source()) {
+                        self.schema = Schema::read(self.backend.source())?;
+                    }
+                }
+                // (`sqlite3VdbeSetChanges`, after the commit.)
                 self.changes.set(affected as i64);
                 self.total_changes
                     .set(self.total_changes.get() + affected as i64);
-                if self.autocommit_due() {
-                    // Autocommit write: fire the commit hook (a veto rolls the
-                    // statement's changes back instead of committing).
-                    if self.backend.writer()?.resident_dirty_pages() > 0 && self.fire_commit_hook()
-                    {
-                        self.backend.writer()?.rollback();
-                        self.schema = Schema::read(self.backend.source())?;
-                        self.fire_rollback_hook();
-                        return Err(commit_hook_veto());
-                    } else {
-                        self.backend.writer()?.commit()?;
-                        self.commit_other_dirty()?;
-                        // DML leaves the catalog alone unless it bumped the
-                        // schema cookie (e.g. creating `sqlite_sequence`), so
-                        // keep the current one — and its parsed-SQL cache —
-                        // when the cookie is unchanged.
-                        if !self.schema.is_current(self.backend.source()) {
-                            self.schema = Schema::read(self.backend.source())?;
-                        }
-                    }
-                }
                 Ok(affected)
             }
             Err(e) => {
@@ -2692,51 +2776,53 @@ impl Connection {
                         Schema::read(c.backend.source())?,
                     ))
                 };
-                // Without a statement savepoint (`usesStmtJournal` false) the
-                // program can only fail before its first write; should a write
-                // have happened anyway (an I/O-class error inside the b-tree),
-                // the statement cannot be undone on its own, so — like
-                // `sqlite3VdbeHalt` for such errors — the whole transaction
-                // is rolled back.
-                let torn = skipped
-                    && !self.stmt_keep_partial.get()
-                    && self.backend.writer()?.write_generation() != gen0;
-                // sqlite3VdbeHalt: a statement whose changes are rolled
-                // back (`OR ABORT` / `OR ROLLBACK`) sets the change count to
-                // 0 (`OR FAIL` keeps the rows it changed).
-                if self.stmt_keep_partial.get() && !torn {
+                // `sqlite3VdbeHalt`: the error and the program's
+                // `errorAction` pick what becomes of the statement's changes.
+                // Without a statement journal (`usesStmtJournal` false) a
+                // failed statement's writes simply stay — only the special
+                // errors (I/O, NOMEM, FULL, INTERRUPT) roll the whole
+                // transaction back.
+                let action = if self.stmt_rollback_tx.get() {
+                    crate::vm::schema::OE_ROLLBACK
+                } else if self.stmt_keep_partial.get() {
+                    crate::vm::schema::OE_FAIL
+                } else {
+                    crate::vm::schema::OE_ABORT
+                };
+                let op = halt_op(Some(&e), action, !skipped);
+                // The statement's change count (`sqlite3VdbeSetChanges`):
+                // what `OR FAIL` changed, else 0.
+                if op == HaltOp::Release {
                     let n = self.stmt_fail_changes.get();
                     self.changes.set(n);
                     self.total_changes.set(self.total_changes.get() + n);
                 } else {
                     self.changes.set(0);
                 }
-                if self.stmt_rollback_tx.get() || torn {
-                    // `OR ROLLBACK`: discard the entire (implicit or explicit)
-                    // transaction's staged changes (`xRollback` too: the
-                    // virtual tables stay connected).
-                    let tabs = self.vm_vtabs();
-                    let _ = self.vm_vtab_txn_on(tabs, vm_vtab_txn::VtabTxn::Rollback);
-                    self.backend.writer()?.rollback();
-                    self.rollback_attached()?;
-                    self.in_tx = false;
-                    self.open_savepoints = 0;
-                    self.schema = reread(self)?;
-                } else if self.stmt_keep_partial.get() {
+                if op == HaltOp::RollbackAll {
+                    // `OR ROLLBACK` or a special error: `sqlite3RollbackAll`
+                    // of the entire (implicit or explicit) transaction.
+                    self.halt_rollback_all()?;
+                } else if op == HaltOp::Release {
                     // `OR FAIL`: keep what was changed before the failure.
                     if !skipped {
                         let _ = self.backend.writer()?.release_savepoint(STMT_SP);
                     }
                     let _ = self.release_attached(STMT_SP);
                     if self.autocommit_due() {
-                        self.backend.writer()?.commit()?;
-                        self.commit_other_dirty()?;
+                        // (A failed commit rolls it all back after all,
+                        // reporting the commit's error.)
+                        if let Err(ce) = self.autocommit_write_commit() {
+                            self.total_changes
+                                .set(self.total_changes.get() - self.stmt_fail_changes.get());
+                            return Err(ce);
+                        }
                         self.schema = reread(self)?;
                     }
                 } else {
                     // `OR ABORT` (the default): undo just this statement
                     // (nothing to undo in the main database when it ran
-                    // without a statement savepoint: it wrote nothing).
+                    // without a statement savepoint).
                     if !skipped {
                         let _ = self.backend.writer()?.rollback_to_savepoint(STMT_SP);
                         let _ = self.backend.writer()?.release_savepoint(STMT_SP);
@@ -2744,14 +2830,9 @@ impl Connection {
                     let _ = self.rollback_to_attached(STMT_SP);
                     let _ = self.release_attached(STMT_SP);
                     if self.autocommit_due() {
-                        // Outside a transaction the rolled-back statement leaves
-                        // nothing to commit; drop any other staged state too
-                        // (`xRollback` too: the virtual tables stay connected).
-                        let tabs = self.vm_vtabs();
-                        let _ = self.vm_vtab_txn_on(tabs, vm_vtab_txn::VtabTxn::Rollback);
-                        self.backend.writer()?.rollback();
-                        self.rollback_attached()?;
-                        self.schema = reread(self)?;
+                        // Outside a transaction the failed statement's
+                        // transaction is rolled back (`sqlite3RollbackAll`).
+                        self.halt_rollback_all()?;
                     }
                 }
                 Err(e)
@@ -4466,6 +4547,8 @@ impl crate::vm::vdbe::host::FuncHost for Connection {
 /// A commit vetoed by the commit hook: SQLite rolls the transaction back and
 /// fails the statement with `SQLITE_CONSTRAINT_COMMITHOOK` (531), whose
 /// message is the generic `constraint failed`.
+pub(super) use crate::vm::vdbe::{HaltOp, halt_op};
+
 fn commit_hook_veto() -> Error {
     Error::ConstraintCode(String::from("constraint failed"), 531)
 }

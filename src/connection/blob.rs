@@ -122,20 +122,29 @@ impl Connection {
             .watches
             .borrow_mut()
             .retain(|w| w.strong_count() > 0);
-        if let Backend::Write(w) = &*self.backend
-            && w.resident_dirty_pages() > 0
-            && self.fire_commit_hook()
-        {
-            self.backend.writer()?.rollback();
-            self.rollback_attached()?;
-            self.schema = Schema::read(self.backend.source())?;
-            self.fire_rollback_hook();
-            return Ok(());
+        // `vdbeCommit`: EXCLUSIVE, the commit hook, the commit. A veto or
+        // a failed commit (BUSY) rolls everything back (`sqlite3VdbeHalt`).
+        let mut veto = false;
+        let r = (|| -> Result<()> {
+            self.commit_exclusive_lock()?;
+            if let Backend::Write(w) = &*self.backend
+                && w.resident_dirty_pages() > 0
+                && self.fire_commit_hook()
+            {
+                veto = true;
+                return Ok(());
+            }
+            if let Backend::Write(w) = &mut *self.backend {
+                w.commit()?;
+            }
+            self.commit_attached()
+        })();
+        if veto || r.is_err() {
+            let n = self.changes.get();
+            self.halt_rollback_all()?;
+            self.changes.set(n);
+            return r;
         }
-        if let Backend::Write(w) = &mut *self.backend {
-            w.commit()?;
-        }
-        self.commit_attached()?;
         if !self.schema.is_current(self.backend.source()) {
             self.schema = Schema::read(self.backend.source())?;
         }

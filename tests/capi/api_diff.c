@@ -765,6 +765,138 @@ static void fts_rebuild_rank(void) {
   }
 }
 
+static int nrollback = 0;
+static void on_rollback(void *a) {
+  (void)a;
+  nrollback++;
+}
+
+/* Step `s` once, printing the result and the connection's state. */
+static void step1(sqlite3 *db, sqlite3_stmt *s, const char *what) {
+  int rc = sqlite3_step(s);
+  printf("  %s: step rc=%d", what, rc);
+  if (rc != SQLITE_DONE && rc != SQLITE_ROW)
+    printf(" errcode=%d %s", sqlite3_errcode(db), sqlite3_errmsg(db));
+  printf(" changes=%d autocommit=%d rollbacks=%d\n", sqlite3_changes(db),
+         sqlite3_get_autocommit(db), nrollback);
+}
+
+static void halt(void) {
+  sqlite3 *a, *b;
+  sqlite3_stmt *s;
+  char file[600];
+  int rc;
+  printf("halt: autocommit write BUSY at commit\n");
+  path(file, sizeof file, "halt.db");
+  sqlite3_open(file, &a);
+  sqlite3_open(file, &b);
+  exec(a, "CREATE TABLE t(x)");
+  exec(a, "INSERT INTO t VALUES(1)");
+  sqlite3_rollback_hook(b, on_rollback, 0);
+  exec(a, "BEGIN");
+  rows(a, "SELECT * FROM t");
+  sqlite3_prepare_v2(b, "INSERT INTO t VALUES(0)", -1, &s, 0);
+  step1(b, s, "insert");
+  step1(b, s, "insert again");
+  rc = sqlite3_reset(s);
+  printf("  reset rc=%d\n", rc);
+  /* Another connection writes right away (no lock was left behind). */
+  exec(a, "COMMIT");
+  exec(a, "INSERT INTO t VALUES(9)");
+  rows(a, "SELECT * FROM t");
+  exec(a, "BEGIN");
+  rows(a, "SELECT * FROM t");
+  step1(b, s, "insert after reset");
+  exec(a, "COMMIT");
+  step1(b, s, "insert, reader gone");
+  sqlite3_finalize(s);
+  exec(b, "INSERT INTO t VALUES(2)");
+  rows(b, "SELECT * FROM t");
+  rows(b, "PRAGMA integrity_check");
+
+  printf("halt: COMMIT and RELEASE BUSY\n");
+  exec(a, "BEGIN");
+  rows(a, "SELECT count(*) FROM t");
+  exec(b, "BEGIN");
+  exec(b, "INSERT INTO t VALUES(3)");
+  sqlite3_prepare_v2(b, "COMMIT", -1, &s, 0);
+  step1(b, s, "commit");
+  step1(b, s, "commit again");
+  exec(a, "COMMIT");
+  step1(b, s, "commit, reader gone");
+  sqlite3_finalize(s);
+  exec(a, "BEGIN");
+  rows(a, "SELECT count(*) FROM t");
+  exec(b, "SAVEPOINT sp");
+  exec(b, "INSERT INTO t VALUES(4)");
+  sqlite3_prepare_v2(b, "RELEASE sp", -1, &s, 0);
+  step1(b, s, "release");
+  sqlite3_reset(s);
+  exec(b, "INSERT INTO t VALUES(5)");
+  exec(a, "COMMIT");
+  step1(b, s, "release, reader gone");
+  sqlite3_finalize(s);
+  exec(a, "BEGIN");
+  rows(a, "SELECT count(*) FROM t");
+  exec(b, "BEGIN IMMEDIATE");
+  sqlite3_prepare_v2(b, "COMMIT", -1, &s, 0);
+  step1(b, s, "empty commit");
+  exec(a, "COMMIT");
+  step1(b, s, "empty commit again");
+  sqlite3_finalize(s);
+  exec(a, "BEGIN");
+  rows(a, "SELECT count(*) FROM t");
+  sqlite3_prepare_v2(b, "DELETE FROM t WHERE 0", -1, &s, 0);
+  step1(b, s, "no-op delete");
+  sqlite3_finalize(s);
+  exec(a, "COMMIT");
+  rows(b, "SELECT * FROM t");
+  rows(b, "PRAGMA integrity_check");
+  sqlite3_close(a);
+
+  printf("halt: failed statements in a transaction\n");
+  exec(b, "CREATE TABLE u(x UNIQUE)");
+  exec(b, "CREATE VIRTUAL TABLE f USING fts5(a)");
+  exec(b, "INSERT INTO f(rowid, a) VALUES(1, 'one'), (2, 'two')");
+  exec(b, "BEGIN");
+  exec(b, "INSERT INTO u VALUES(1)");
+  exec(b, "INSERT INTO f(rowid, a) VALUES(3, 'three')");
+  sqlite3_prepare_v2(b, "INSERT INTO u VALUES(2), (1)", -1, &s, 0);
+  step1(b, s, "abort");
+  sqlite3_finalize(s);
+  sqlite3_prepare_v2(b, "INSERT OR FAIL INTO u VALUES(3), (1), (4)", -1, &s, 0);
+  step1(b, s, "fail");
+  sqlite3_finalize(s);
+  sqlite3_prepare_v2(b, "INSERT INTO f(f) VALUES('nonsense')", -1, &s, 0);
+  step1(b, s, "fts5 command");
+  sqlite3_finalize(s);
+  sqlite3_prepare_v2(b, "UPDATE f SET a = a || 'x', rowid = rowid + 1", -1, &s, 0);
+  step1(b, s, "fts5 update");
+  sqlite3_finalize(s);
+  rows(b, "SELECT x FROM u");
+  rows(b, "SELECT rowid, a FROM f");
+  sqlite3_prepare_v2(b, "INSERT OR ROLLBACK INTO u VALUES(5), (1)", -1, &s, 0);
+  step1(b, s, "rollback");
+  sqlite3_finalize(s);
+  rows(b, "SELECT x FROM u");
+  rows(b, "SELECT rowid, a FROM f");
+  exec(b, "BEGIN");
+  exec(b, "INSERT INTO u VALUES(6)");
+  exec(b, "INSERT INTO f(rowid, a) VALUES(7, 'seven')");
+  sqlite3_prepare_v2(b, "INSERT INTO f(f, rank) VALUES('rank', 'nope(')", -1, &s, 0);
+  step1(b, s, "fts5 rank");
+  sqlite3_finalize(s);
+  exec(b, "COMMIT");
+  rows(b, "SELECT x FROM u");
+  rows(b, "SELECT rowid, a FROM f WHERE f MATCH 'one OR two OR three OR seven'");
+  rows(b, "INSERT INTO f(f) VALUES('integrity-check')");
+  rows(b, "PRAGMA integrity_check");
+  sqlite3_prepare_v2(b, "INSERT INTO u VALUES(1)", -1, &s, 0);
+  step1(b, s, "autocommit abort");
+  sqlite3_finalize(s);
+  sqlite3_close(b);
+}
+
 int main(int argc, char **argv) {
   snprintf(dir, sizeof dir, "%s", argc > 1 ? argv[1] : ".");
   collations();
@@ -776,5 +908,6 @@ int main(int argc, char **argv) {
   vtab_connect();
   fts5_ignored();
   fts_rebuild_rank();
+  halt();
   return 0;
 }

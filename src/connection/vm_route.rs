@@ -1185,7 +1185,7 @@ impl Connection {
         }
         let stmt_journal = prog.uses_stmt_journal;
         if matches!(*self.backend, Backend::Write(_))
-            && let Err(e) = self.vm_vtab_stmt_begin(stmt_journal)
+            && let Err(e) = self.vm_vtab_stmt_begin(stmt_journal, Some(super::STMT_SP))
         {
             return Some(Err(e));
         }
@@ -1319,7 +1319,8 @@ impl Connection {
             exec.error_action,
             prog.uses_stmt_journal,
         );
-        self.vm_vtab_stmt_end(stmt_journal, r.is_ok());
+        let op = super::halt_op(r.as_ref().err(), exec.error_action, stmt_journal);
+        self.vm_vtab_stmt_end(stmt_journal, op);
         let pre_updates = exec.s.hook.pre_update.take();
         match &cache {
             Some(c) => c.recycle(exec, scratch),
