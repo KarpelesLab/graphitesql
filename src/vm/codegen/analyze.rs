@@ -40,6 +40,7 @@ fn stat_funcdef(name: &str, n_arg: i16) -> Rc<FuncDef> {
         x_finalize: false,
         x_value: false,
         vtab_func: None,
+        fid: crate::func::Fid::Other,
     })
 }
 

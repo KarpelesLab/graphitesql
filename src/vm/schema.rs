@@ -219,6 +219,10 @@ pub struct FuncDef {
     /// substituted (`sqlite3VtabOverloadFunction`: this definition is then
     /// an `SQLITE_FUNC_EPHEM` copy of the built-in one); `None` otherwise.
     pub vtab_func: Option<crate::vm::codegen::vtab::VtabFuncRef>,
+    /// The built-in body (`xSFunc`) the VM calls for this definition,
+    /// resolved from `name` when the definition is found
+    /// (`crate::func::Fid::Other`: none).
+    pub fid: crate::func::Fid,
 }
 
 /// A table column (`struct Column`).

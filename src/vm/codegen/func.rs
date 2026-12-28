@@ -515,6 +515,7 @@ pub fn sqlite3_find_function(z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
         x_finalize: e.4 != Scalar,
         x_value: e.4 == WAgg,
         vtab_func: None,
+        fid: crate::func::Fid::from_name(e.0),
     }))
 }
 
@@ -558,6 +559,8 @@ pub fn sqlite3_find_function_db(p: &super::Parse, z_name: &str, n_arg: i32) -> O
         // `window::is_app_aggregate`).
         x_value: is_agg,
         vtab_func: None,
+        // An application function: called through `FuncHost::call_udf`.
+        fid: crate::func::Fid::Other,
     }))
 }
 
@@ -586,6 +589,7 @@ pub fn like_conn_def(case_sensitive: bool, z_name: &str, n_arg: i32) -> Option<R
         x_finalize: false,
         x_value: false,
         vtab_func: None,
+        fid: crate::func::Fid::like,
     }))
 }
 

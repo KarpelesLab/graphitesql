@@ -81,6 +81,7 @@ fn code_attach(
         x_finalize: false,
         x_value: false,
         vtab_func: None,
+        fid: crate::func::Fid::Other,
     });
     super::expr::sqlite3_vdbe_add_function_call(
         p,

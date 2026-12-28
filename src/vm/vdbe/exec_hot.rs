@@ -486,7 +486,7 @@ impl<'v> VdbeExec<'v> {
             };
             self.op_stat_call(op, func)?;
         } else if !self.function_fast(op, env) {
-            self.ool_op_function(op, env)?;
+            self.ool_op_function_general(op, env)?;
             if self.p.enc > SQLITE_UTF8 {
                 self.a_mem[op.p3 as usize].text_round_trip(self.p.enc);
             }

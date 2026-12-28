@@ -523,6 +523,16 @@ impl VdbeExec<'_> {
 
     #[inline(never)]
     fn ool_op_function(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        if self.function_fast(op, env) {
+            return Ok(());
+        }
+        self.op_function(op, env)
+    }
+
+    /// [`op_function`](Self::op_function), once
+    /// [`function_fast`](Self::function_fast) declined the call.
+    #[inline(never)]
+    fn ool_op_function_general(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         self.op_function(op, env)
     }
 

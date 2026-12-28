@@ -410,6 +410,33 @@ fn digits_of(z: &[u8]) -> [u8; U64_DIGITS + 1] {
     d
 }
 
+/// `"00" "01" … "99"`: the two ASCII digits of each value below 100.
+const DIGIT_PAIRS: [u8; 200] = {
+    let mut t = [0u8; 200];
+    let mut i = 0;
+    while i < 100 {
+        t[2 * i] = b'0' + (i / 10) as u8;
+        t[2 * i + 1] = b'0' + (i % 10) as u8;
+        i += 1;
+    }
+    t
+};
+
+/// Write `x` (below 10000) as four ASCII digits at `z[at..at + 4]`.
+#[inline(always)]
+fn put4(z: &mut [u8; U64_DIGITS + 1], at: usize, x: u32) {
+    let (hi, lo) = ((x / 100) as usize, (x % 100) as usize);
+    z[at..at + 2].copy_from_slice(&DIGIT_PAIRS[2 * hi..2 * hi + 2]);
+    z[at + 2..at + 4].copy_from_slice(&DIGIT_PAIRS[2 * lo..2 * lo + 2]);
+}
+
+/// Write `x` (below 10^8) as eight ASCII digits at `z[at..at + 8]`.
+#[inline(always)]
+fn put8(z: &mut [u8; U64_DIGITS + 1], at: usize, x: u32) {
+    put4(z, at, x / 10000);
+    put4(z, at + 4, x % 10000);
+}
+
 impl FpDecode {
     /// Port of `sqlite3FpDecode`. `i_round`: if > 0, round to that many
     /// significant digits; if <= 0, round to `-i_round` digits after the decimal
@@ -459,25 +486,19 @@ impl FpDecode {
         };
         let (mut v, exp) = fp2_convert10(v, e, want);
 
-        // Extract the significant digits into the back of zbuf.
+        // Extract the significant digits into the back of zbuf: all twenty
+        // digit slots are written (four, eight and eight digits, with 32-bit
+        // arithmetic and a table of digit pairs), then the leading zeros
+        // skipped.
         let mut zbuf = [0u8; U64_DIGITS + 1];
-        let mut i = U64_DIGITS;
-        // Two digits per division while there are more than two left.
-        while v >= 100 {
-            let d = (v % 100) as u8;
-            v /= 100;
-            i -= 2;
-            zbuf[i] = d / 10 + b'0';
-            zbuf[i + 1] = d % 10 + b'0';
-        }
-        while v >= 10 {
-            i -= 1;
-            zbuf[i] = (v % 10) as u8 + b'0';
-            v /= 10;
-        }
-        if v != 0 {
-            i -= 1;
-            zbuf[i] = v as u8 + b'0';
+        let top = (v / 10_000_000_000_000_000) as u32;
+        v %= 10_000_000_000_000_000;
+        put4(&mut zbuf, 0, top);
+        put8(&mut zbuf, 4, (v / 100_000_000) as u32);
+        put8(&mut zbuf, 12, (v % 100_000_000) as u32);
+        let mut i = 0;
+        while i < U64_DIGITS - 1 && zbuf[i] == b'0' {
+            i += 1;
         }
         let mut n = (U64_DIGITS - i) as i32;
         let mut i_dp = n + exp;
@@ -743,6 +764,18 @@ fn printf_float_into(
     }
 }
 
+/// roundFunc's rounding (func.c): `r` rendered with `%#!.*f` at precision
+/// `n` and read back with `sqlite3AtoF`, unless it is beyond ±2^52 (no
+/// fractional part).
+pub fn round_real(r: f64, n: u32) -> f64 {
+    if !(-4_503_599_627_370_496.0..=4_503_599_627_370_496.0).contains(&r) {
+        return r;
+    }
+    let mut z = Vec::with_capacity(56);
+    printf_float_into(r, n as i32, XType::Float, true, true, false, false, &mut z);
+    atof(&z).0
+}
+
 /// Render a real exactly as SQLite's `quote()` (and the JSON renderer) does:
 /// `%!0.17g` — 17 significant digits, shortened when a shorter form
 /// round-trips (see `FpDecode::decode`); an infinity renders as `9.0e+999`
@@ -759,9 +792,67 @@ pub fn real_to_text(r: f64) -> String {
     printf_float(r, 17, XType::Generic, true, false, false, false)
 }
 
-/// [`real_to_text`], appended to `out`.
+/// [`real_to_text`], appended to `out`: `%!.17g` of [`printf_float`],
+/// specialised (built in a stack buffer, appended at once).
 pub fn real_to_text_into(r: f64, out: &mut Vec<u8>) {
-    printf_float_into(r, 17, XType::Generic, true, false, false, false, out);
+    let s = FpDecode::decode(r, 17, 20);
+    if s.is_special != 0 {
+        out.extend_from_slice(match (s.is_special, s.sign) {
+            (2, _) => b"NaN",
+            (_, b'-') => b"-Inf",
+            _ => b"Inf",
+        });
+        return;
+    }
+    // At most a sign, 17 digits, 4 leading zeros (or 16 trailing ones), a
+    // point, a zero and "e+308".
+    let mut buf = [0u8; 48];
+    let mut k = 0;
+    let mut push = |bytes: &[u8]| {
+        buf[k..k + bytes.len()].copy_from_slice(bytes);
+        k += bytes.len();
+    };
+    if s.sign == b'-' {
+        push(b"-");
+    }
+    let d = &s.digits[..s.n];
+    let i_dp = s.i_dp;
+    let exp = i_dp - 1;
+    if !(-4..=16).contains(&exp) {
+        // %e: "d.ddd" ("d.0" for one digit), then the exponent.
+        push(&d[..1]);
+        push(b".");
+        push(if d.len() > 1 { &d[1..] } else { b"0" });
+        let e = exp.unsigned_abs();
+        push(if exp < 0 { b"e-" } else { b"e+" });
+        if e >= 100 {
+            push(&[b'0' + (e / 100) as u8]);
+        }
+        let e = (e % 100) as usize;
+        push(&DIGIT_PAIRS[2 * e..2 * e + 2]);
+    } else if i_dp <= 0 {
+        // "0.000ddd".
+        push(b"0.");
+        for _ in 0..-i_dp {
+            push(b"0");
+        }
+        push(d);
+    } else {
+        let i_dp = i_dp as usize;
+        if i_dp >= d.len() {
+            // "ddd000.0".
+            push(d);
+            for _ in d.len()..i_dp {
+                push(b"0");
+            }
+            push(b".0");
+        } else {
+            push(&d[..i_dp]);
+            push(b".");
+            push(&d[i_dp..]);
+        }
+    }
+    out.extend_from_slice(&buf[..k]);
 }
 
 #[cfg(test)]
@@ -817,6 +908,60 @@ mod tests {
         ];
         for &(r, want) in cases {
             assert_eq!(real_to_text(r), want, "real_to_text({r})");
+        }
+    }
+
+    /// The specialised [`real_to_text_into`] renders exactly what the
+    /// general `%!.17g` conversion does.
+    #[test]
+    fn real_to_text_into_matches_printf() {
+        let check = |r: f64| {
+            let mut fast = Vec::new();
+            real_to_text_into(r, &mut fast);
+            let mut slow = Vec::new();
+            printf_float_into(r, 17, XType::Generic, true, false, false, false, &mut slow);
+            assert_eq!(fast, slow, "{r:e} ({:#x})", r.to_bits());
+        };
+        for r in [
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            5e-324,
+            1e16,
+            1e17,
+            9999999999999998.0,
+            99999999999999999.0,
+            0.0001,
+            0.00001,
+            0.000_099_999_999_999_999_99,
+            1e-5,
+            123456789.0,
+            0.1,
+            1.0 / 3.0,
+        ] {
+            check(r);
+            check(-r);
+        }
+        // Powers of ten and their neighbours, and a pseudo-random sweep of
+        // bit patterns.
+        for e in -330..330 {
+            let b = 10f64.powi(e).to_bits().max(1);
+            for b in [b - 1, b, b + 1] {
+                check(f64::from_bits(b));
+            }
+        }
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for i in 0..400_000u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            check(f64::from_bits(x));
+            // Short decimals, which take the round-trip shortening.
+            check((x % 100_000_000) as f64 / [1.0, 10.0, 100.0, 1e3, 1e5, 1e9][(i % 6) as usize]);
         }
     }
 

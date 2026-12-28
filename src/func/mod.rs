@@ -17,6 +17,215 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use ops as eval;
 
+/// Defines [`Fid`] from `variant = "name"` pairs.
+macro_rules! builtin_fids {
+    ($($id:ident = $name:literal,)*) => {
+        /// The built-in scalar function a `FuncDef` names, resolved once when
+        /// the statement is prepared (as `sqlite3FindFunction` resolves the
+        /// `FuncDef` whose `xSFunc` the `OP_Function` calls), so that a call
+        /// dispatches on this id rather than on the function's name.
+        /// [`Fid::Other`]: no built-in body here (an application function,
+        /// an internal or extension function with its own body).
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+        #[repr(u16)]
+        pub enum Fid {
+            /// Not one of the built-in scalar functions of [`call_scalar`].
+            #[default]
+            Other,
+            $(
+                #[doc = concat!("`", $name, "()`.")]
+                $id,
+            )*
+        }
+
+        impl Fid {
+            /// The id of the built-in scalar function `name` (lower case).
+            pub fn from_name(name: &str) -> Fid {
+                match name {
+                    $($name => Fid::$id,)*
+                    _ => Fid::Other,
+                }
+            }
+        }
+    };
+}
+
+builtin_fids! {
+    last_insert_rowid = "last_insert_rowid",
+    changes = "changes",
+    total_changes = "total_changes",
+    random = "random",
+    randomblob = "randomblob",
+    coalesce = "coalesce",
+    ifnull = "ifnull",
+    json_quote = "json_quote",
+    arrow = "->",
+    arrow_text = "->>",
+    abs = "abs",
+    length = "length",
+    octet_length = "octet_length",
+    glob = "glob",
+    regexpi = "regexpi",
+    regexp = "regexp",
+    lower = "lower",
+    upper = "upper",
+    trim = "trim",
+    ltrim = "ltrim",
+    rtrim = "rtrim",
+    soundex = "soundex",
+    r#typeof = "typeof",
+    nullif = "nullif",
+    substr = "substr",
+    substring = "substring",
+    instr = "instr",
+    replace = "replace",
+    round = "round",
+    min = "min",
+    max = "max",
+    hex = "hex",
+    base64 = "base64",
+    is_base85 = "is_base85",
+    base85 = "base85",
+    ieee754 = "ieee754",
+    ieee754_mantissa = "ieee754_mantissa",
+    ieee754_exponent = "ieee754_exponent",
+    ieee754_to_blob = "ieee754_to_blob",
+    ieee754_inc = "ieee754_inc",
+    ieee754_to_int = "ieee754_to_int",
+    ieee754_from_int = "ieee754_from_int",
+    ieee754_from_blob = "ieee754_from_blob",
+    sha1 = "sha1",
+    sha1b = "sha1b",
+    sha3 = "sha3",
+    char = "char",
+    unicode = "unicode",
+    iif = "iif",
+    r#if = "if",
+    sqlite_version = "sqlite_version",
+    sqlite_source_id = "sqlite_source_id",
+    sqlite_compileoption_used = "sqlite_compileoption_used",
+    sqlite_compileoption_get = "sqlite_compileoption_get",
+    zeroblob = "zeroblob",
+    quote = "quote",
+    unistr = "unistr",
+    unistr_quote = "unistr_quote",
+    subtype = "subtype",
+    sign = "sign",
+    concat = "concat",
+    concat_ws = "concat_ws",
+    like = "like",
+    likely = "likely",
+    unlikely = "unlikely",
+    likelihood = "likelihood",
+    unhex = "unhex",
+    pi = "pi",
+    ceil = "ceil",
+    ceiling = "ceiling",
+    floor = "floor",
+    trunc = "trunc",
+    sqrt = "sqrt",
+    exp = "exp",
+    ln = "ln",
+    log2 = "log2",
+    sin = "sin",
+    cos = "cos",
+    tan = "tan",
+    asin = "asin",
+    acos = "acos",
+    atan = "atan",
+    sinh = "sinh",
+    cosh = "cosh",
+    tanh = "tanh",
+    asinh = "asinh",
+    acosh = "acosh",
+    atanh = "atanh",
+    degrees = "degrees",
+    radians = "radians",
+    log10 = "log10",
+    log = "log",
+    pow = "pow",
+    power = "power",
+    atan2 = "atan2",
+    r#mod = "mod",
+    json = "json",
+    jsonb = "jsonb",
+    json_valid = "json_valid",
+    json_error_position = "json_error_position",
+    json_pretty = "json_pretty",
+    json_type = "json_type",
+    json_array_length = "json_array_length",
+    json_extract = "json_extract",
+    jsonb_extract = "jsonb_extract",
+    json_array = "json_array",
+    jsonb_array = "jsonb_array",
+    json_object = "json_object",
+    jsonb_object = "jsonb_object",
+    json_set = "json_set",
+    json_insert = "json_insert",
+    json_replace = "json_replace",
+    jsonb_set = "jsonb_set",
+    jsonb_insert = "jsonb_insert",
+    jsonb_replace = "jsonb_replace",
+    json_array_insert = "json_array_insert",
+    jsonb_array_insert = "jsonb_array_insert",
+    json_remove = "json_remove",
+    jsonb_remove = "jsonb_remove",
+    json_patch = "json_patch",
+    jsonb_patch = "jsonb_patch",
+    decimal = "decimal",
+    decimal_exp = "decimal_exp",
+    decimal_pow2 = "decimal_pow2",
+    decimal_add = "decimal_add",
+    decimal_sub = "decimal_sub",
+    decimal_mul = "decimal_mul",
+    decimal_cmp = "decimal_cmp",
+    date = "date",
+    time = "time",
+    datetime = "datetime",
+    current_date = "current_date",
+    current_time = "current_time",
+    current_timestamp = "current_timestamp",
+    julianday = "julianday",
+    unixepoch = "unixepoch",
+    strftime = "strftime",
+    timediff = "timediff",
+    geopoly_json = "geopoly_json",
+    geopoly_blob = "geopoly_blob",
+    geopoly_area = "geopoly_area",
+    geopoly_bbox = "geopoly_bbox",
+    geopoly_ccw = "geopoly_ccw",
+    geopoly_regular = "geopoly_regular",
+    geopoly_contains_point = "geopoly_contains_point",
+    geopoly_overlap = "geopoly_overlap",
+    geopoly_within = "geopoly_within",
+    geopoly_svg = "geopoly_svg",
+    geopoly_xform = "geopoly_xform",
+    printf = "printf",
+    format = "format",
+}
+
+impl Fid {
+    /// One of the geopoly functions (whose bodies `crate::vtab::vm_geopoly`
+    /// provides to the VM).
+    pub fn is_geopoly(self) -> bool {
+        matches!(
+            self,
+            Fid::geopoly_json
+                | Fid::geopoly_blob
+                | Fid::geopoly_area
+                | Fid::geopoly_bbox
+                | Fid::geopoly_ccw
+                | Fid::geopoly_regular
+                | Fid::geopoly_contains_point
+                | Fid::geopoly_overlap
+                | Fid::geopoly_within
+                | Fid::geopoly_svg
+                | Fid::geopoly_xform
+        )
+    }
+}
+
 /// SQLite's default `SQLITE_MAX_LENGTH`: the largest string/blob a single value
 /// may hold. `zeroblob`/`randomblob` error with "string or blob too big" past it
 /// rather than attempting a multi-gigabyte allocation.
@@ -48,16 +257,25 @@ impl ScalarCtx<'_> {
     }
 }
 
-/// Whether the result of `call_scalar(lname, args, ctx)` carries the JSON
+/// Whether the result of `call_scalar_fid(fid, …, args, ctx)` carries the JSON
 /// subtype (`sqlite3_result_subtype(ctx, JSON_SUBTYPE)`): the JSON
 /// constructors and editors, `->`, `json_extract` of several paths, and
 /// `json_extract` of one path that selects an object or array.
-pub fn result_has_json_subtype(lname: &str, args: &[Value]) -> bool {
-    match lname {
-        "json" | "json_quote" | "json_array" | "json_object" | "json_insert" | "json_replace"
-        | "json_set" | "json_patch" | "json_remove" | "json_array_insert" | "->" => true,
-        "json_extract" if args.len() >= 3 => true,
-        "json_extract" if args.len() == 2 => {
+pub fn result_has_json_subtype(fid: Fid, args: &[Value]) -> bool {
+    match fid {
+        Fid::json
+        | Fid::json_quote
+        | Fid::json_array
+        | Fid::json_object
+        | Fid::json_insert
+        | Fid::json_replace
+        | Fid::json_set
+        | Fid::json_patch
+        | Fid::json_remove
+        | Fid::json_array_insert
+        | Fid::arrow => true,
+        Fid::json_extract if args.len() >= 3 => true,
+        Fid::json_extract if args.len() == 2 => {
             !matches!(args[1], Value::Null)
                 && matches!(json_root(&args[0]), Ok(Some(root)) if matches!(
                     json::navigate(&root, &eval::to_text(&args[1])),
@@ -73,9 +291,15 @@ pub fn result_has_json_subtype(lname: &str, args: &[Value]) -> bool {
 /// `FuncDef`; the `xSFunc` of func.c, date.c, json.c, …). A name that is no
 /// built-in reaches the application functions of `ctx.host`.
 pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value> {
+    call_scalar_fid(Fid::from_name(lname), lname, args, ctx)
+}
+
+/// [`call_scalar`] of the built-in `fid` (`Fid::from_name(lname)`, resolved
+/// when the statement was prepared).
+pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value> {
     // Connection-state functions: read counters off the connection.
-    match lname {
-        "last_insert_rowid" | "changes" | "total_changes" => {
+    match fid {
+        Fid::last_insert_rowid | Fid::changes | Fid::total_changes => {
             arity(lname, args, 0)?;
             let n = ctx.host.map_or(0, |s| match lname {
                 "last_insert_rowid" => s.last_insert_rowid(),
@@ -84,11 +308,11 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             });
             return Ok(Value::Integer(n));
         }
-        "random" => {
+        Fid::random => {
             arity(lname, args, 0)?;
             return Ok(Value::Integer(ctx.host.map_or(0, |s| s.next_random())));
         }
-        "randomblob" => {
+        Fid::randomblob => {
             arity(lname, args, 1)?;
             // SQLite coerces the argument to an integer (NULL/non-numeric text
             // become 0, reals truncate) and clamps N < 1 to a single byte — so
@@ -114,8 +338,8 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
 
     // (The code generator codes `coalesce` / `ifnull` inline, short
     // circuiting; called as functions they take the first non-NULL value.)
-    match lname {
-        "coalesce" => {
+    match fid {
+        Fid::coalesce => {
             // SQLite requires at least two arguments.
             if args.len() < 2 {
                 return Err(wrong_arg_count("coalesce"));
@@ -126,7 +350,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 .cloned()
                 .unwrap_or(Value::Null));
         }
-        "ifnull" => {
+        Fid::ifnull => {
             arity(lname, args, 2)?;
             return Ok(if matches!(args[0], Value::Null) {
                 args[1].clone()
@@ -140,7 +364,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         // JSON-producing call (`json`, `json_array`, …) or a single-path
         // `json_extract` that yields a container (`carries_json_subtype`, runtime).
         // Anything else falls through to the quoting arm below.
-        "json_quote" if args.len() == 1 && ctx.json_arg(0) => {
+        Fid::json_quote if args.len() == 1 && ctx.json_arg(0) => {
             let val = args[0].clone();
             // A JSONB blob (e.g. `json_quote(jsonb('[1,2]'))`) renders as its JSON
             // text; any other blob is rejected.
@@ -156,13 +380,13 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
 
     let v = args;
 
-    Ok(match lname {
+    Ok(match fid {
         // The JSON operators `->` and `->>` (json.c `jsonExtractFunc`).
-        "->" | "->>" => {
+        Fid::arrow | Fid::arrow_text => {
             arity(lname, args, 2)?;
             json::arrow(&v[0], &v[1], lname == "->>")?
         }
-        "abs" => {
+        Fid::abs => {
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
@@ -179,7 +403,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 other => Value::Real(crate::util::float::abs(eval::to_f64(other)) + 0.0),
             }
         }
-        "length" => {
+        Fid::length => {
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
@@ -213,7 +437,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 other => Value::Integer(eval::to_text(other).chars().count() as i64),
             }
         }
-        "octet_length" => {
+        Fid::octet_length => {
             arity(lname, args, 1)?;
             // Number of bytes in the value's encoding (SQLite's `sqlite3_value_bytes`
             // — the full stored length, *not* NUL-truncated): blobs as-is, a
@@ -227,7 +451,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 other => Value::Integer(eval::to_text(other).len() as i64),
             }
         }
-        "glob" => {
+        Fid::glob => {
             // glob(pattern, text) is the function form of `text GLOB pattern`.
             arity(lname, args, 2)?;
             if v.iter().take(2).any(|x| matches!(x, Value::Null)) {
@@ -240,7 +464,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         // regexpi(pattern, subject): the case-insensitive regexp() of
         // ext/misc/regexp.c (the pattern is compiled first, so a bad one errors
         // even with a NULL subject).
-        "regexpi" => {
+        Fid::regexpi => {
             arity(lname, args, 2)?;
             if matches!(v[0], Value::Null) {
                 Value::Null
@@ -253,7 +477,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 }
             }
         }
-        "regexp" => {
+        Fid::regexp => {
             // regexp(pattern, subject) is the function form of `subject REGEXP
             // pattern` (the parser desugars `X REGEXP Y` to `regexp(Y, X)`, so the
             // pattern is the FIRST argument). Uses SQLite's own regex engine; an
@@ -270,7 +494,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 Value::Integer(matched as i64)
             }
         }
-        "lower" => {
+        Fid::lower => {
             arity(lname, args, 1)?;
             // Stock sqlite3's lower()/upper() fold ASCII A–Z/a–z only; the optional
             // `unicode` feature switches to full Unicode case-folding
@@ -282,11 +506,11 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             // both feature modes match stock sqlite's byte-wise `tolower` there.
             case_map(&v[0], false)
         }
-        "upper" => {
+        Fid::upper => {
             arity(lname, args, 1)?;
             case_map(&v[0], true)
         }
-        "trim" | "ltrim" | "rtrim" => {
+        Fid::trim | Fid::ltrim | Fid::rtrim => {
             // SQLite's trim family takes 1 (string) or 2 (string, chars) arguments.
             if args.is_empty() || args.len() > 2 {
                 return Err(wrong_arg_count(lname));
@@ -298,16 +522,16 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             };
             trim_fn(v, left, right)
         }
-        "soundex" => {
+        Fid::soundex => {
             arity(lname, args, 1)?;
             // NULL/non-alpha input yields "?000" (SQLite does not propagate NULL).
             Value::Text(soundex(&c_text(&v[0])).into())
         }
-        "typeof" => {
+        Fid::r#typeof => {
             arity(lname, args, 1)?;
             Value::Text(String::from(type_name(&v[0])).into())
         }
-        "nullif" => {
+        Fid::nullif => {
             arity(lname, args, 2)?;
             // The comparison follows the standard binary-comparison collation
             // rule: an explicit `COLLATE` on either operand wins (left-preferred),
@@ -321,21 +545,20 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 v[0].clone()
             }
         }
-        "n/a" => unreachable!(),
-        "substr" | "substring" => substr(v)?,
-        "instr" => instr(v)?,
-        "replace" => replace(v)?,
-        "round" => round(v)?,
-        "min" => scalar_min_max(v, true)?,
-        "max" => scalar_min_max(v, false)?,
-        "hex" => {
+        Fid::substr | Fid::substring => substr(v)?,
+        Fid::instr => instr(v)?,
+        Fid::replace => replace(v)?,
+        Fid::round => round(v)?,
+        Fid::min => scalar_min_max(v, true)?,
+        Fid::max => scalar_min_max(v, false)?,
+        Fid::hex => {
             arity(lname, args, 1)?;
             Value::Text(hex_encode(&v[0]).into())
         }
         // The `base64` extension: a BLOB is encoded to base64 text, TEXT is
         // decoded back to a BLOB; any other type (incl. NULL) is an error —
         // matching `ext/misc/base64.c`.
-        "base64" => {
+        Fid::base64 => {
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Blob(b) => Value::Text(crate::util::base64::encode(b).into()),
@@ -352,7 +575,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         // base64 — matching `ext/misc/base85.c` verbatim.
         // is_base85(T): 1 when T holds only base85 numerals and whitespace
         // (up to a NUL), NULL for NULL, an error for any other type.
-        "is_base85" => {
+        Fid::is_base85 => {
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
@@ -366,7 +589,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 }
             }
         }
-        "base85" => {
+        Fid::base85 => {
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Blob(b) => Value::Text(crate::util::base85::encode(b).into()),
@@ -383,7 +606,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         // An 8-byte BLOB argument to the 1-arg forms is reinterpreted as the
         // double; other/NULL arguments coerce via value_double/int64 (NULL → 0),
         // matching sqlite (so `ieee754(NULL)` is `'ieee754(0,-1075)'`).
-        "ieee754" => match args.len() {
+        Fid::ieee754 => match args.len() {
             1 => {
                 let (m, e) = crate::util::ieee754::parts(ieee754_double_arg(&v[0]));
                 Value::Text(alloc::format!("ieee754({m},{e})").into())
@@ -397,15 +620,15 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             },
             _ => return Err(wrong_arg_count(lname)),
         },
-        "ieee754_mantissa" => {
+        Fid::ieee754_mantissa => {
             arity(lname, args, 1)?;
             Value::Integer(crate::util::ieee754::parts(ieee754_double_arg(&v[0])).0)
         }
-        "ieee754_exponent" => {
+        Fid::ieee754_exponent => {
             arity(lname, args, 1)?;
             Value::Integer(crate::util::ieee754::parts(ieee754_double_arg(&v[0])).1 as i64)
         }
-        "ieee754_to_blob" => {
+        Fid::ieee754_to_blob => {
             arity(lname, args, 1)?;
             // Only an INTEGER or REAL argument converts; anything else is NULL.
             match &v[0] {
@@ -414,7 +637,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 _ => Value::Null,
             }
         }
-        "ieee754_inc" => {
+        Fid::ieee754_inc => {
             arity(lname, args, 2)?;
             Value::Real(crate::util::ieee754::inc(
                 real_arg(&v[0]).unwrap_or(0.0),
@@ -423,21 +646,21 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         }
         // ieee754_to_int(R) / ieee754_from_int(I): reinterpret the 64 bits of
         // a REAL as an INTEGER and back; any other argument type gives NULL.
-        "ieee754_to_int" => {
+        Fid::ieee754_to_int => {
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Real(r) => Value::Integer(r.to_bits() as i64),
                 _ => Value::Null,
             }
         }
-        "ieee754_from_int" => {
+        Fid::ieee754_from_int => {
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Integer(i) => Value::Real(f64::from_bits(*i as u64)),
                 _ => Value::Null,
             }
         }
-        "ieee754_from_blob" => {
+        Fid::ieee754_from_blob => {
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Blob(b) => match crate::util::ieee754::from_blob(b) {
@@ -451,7 +674,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         // (`ext/misc/sha1.c` `sha1Func`); sha1b(X) is the 20-byte binary
         // digest. A BLOB hashes as-is; any other non-NULL type hashes its UTF-8
         // text rendering (sqlite's `value_text`); NULL yields NULL.
-        "sha1" | "sha1b" => {
+        Fid::sha1 | Fid::sha1b => {
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
@@ -474,7 +697,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         // (224/256/384/512, default 256). Byte handling matches sha1. Port of
         // `ext/misc/shathree.c` `sha3Func` — the size is validated before the
         // NULL short-circuit, so `sha3(NULL, 999)` still errors.
-        "sha3" => {
+        Fid::sha3 => {
             if args.len() != 1 && args.len() != 2 {
                 return Err(wrong_arg_count("sha3"));
             }
@@ -498,8 +721,8 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 other => Value::Blob(crate::util::sha::sha3(&eval::text_bytes(other), bits)),
             }
         }
-        "char" => char_fn(v),
-        "unicode" => {
+        Fid::char => char_fn(v),
+        Fid::unicode => {
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
@@ -535,7 +758,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         // normally reached only for the <2-arg arity error; it still evaluates the
         // CASE-form semantics (`(when, then)` pairs with an optional trailing
         // ELSE) for any non-desugared call, for robustness.
-        "iif" | "if" => {
+        Fid::iif | Fid::r#if => {
             if args.len() < 2 {
                 return Err(wrong_arg_count(lname));
             }
@@ -557,13 +780,13 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         }
         // The SQLite release graphitesql tracks and writes into new file headers
         // (`SQLITE_VERSION_NUMBER` 3_055_000 = 3.55.0).
-        "sqlite_version" => {
+        Fid::sqlite_version => {
             arity(lname, args, 0)?;
             Value::Text(crate::TARGET_SQLITE_VERSION.into())
         }
         // Independent reimplementation: this is graphitesql's own identifier in
         // SQLite's `YYYY-MM-DD HH:MM:SS <hash>` shape, not a C build's id.
-        "sqlite_source_id" => {
+        Fid::sqlite_source_id => {
             arity(lname, args, 0)?;
             Value::Text(crate::TARGET_SQLITE_SOURCE_ID.into())
         }
@@ -575,7 +798,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         // suffixes still match on `X`). A NULL argument yields NULL (sqlite's
         // wrapper leaves the result unset — a NULL — when `sqlite3_value_text`
         // returns 0).
-        "sqlite_compileoption_used" => {
+        Fid::sqlite_compileoption_used => {
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
@@ -589,7 +812,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         // (0-indexed, in graphite's own order) or NULL when N is out of range.
         // Port of `compileoptiongetFunc` / `sqlite3_compileoption_get`; N is read
         // as an integer (NULL → 0).
-        "sqlite_compileoption_get" => {
+        Fid::sqlite_compileoption_get => {
             arity(lname, args, 1)?;
             let n = eval::to_int_value(&v[0]);
             let opts = crate::connection::compile_option_names();
@@ -599,7 +822,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 Value::Null
             }
         }
-        "zeroblob" => {
+        Fid::zeroblob => {
             arity(lname, args, 1)?;
             // SQLite reads the length via `sqlite3_value_int64`, which maps NULL to
             // 0 — so `zeroblob(NULL)` is an empty blob, not NULL.
@@ -609,7 +832,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             }
             Value::Blob(alloc::vec![0u8; n])
         }
-        "quote" => {
+        Fid::quote => {
             arity(lname, args, 1)?;
             match &v[0] {
                 // A byte-backed text may not be valid UTF-8; render the literal
@@ -634,7 +857,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 other => Value::Text(quote_value(other).into()),
             }
         }
-        "unistr" => {
+        Fid::unistr => {
             // Decode `\uXXXX` / `\UXXXXXXXX` / `\\` escapes in the argument's
             // text. NULL passes through; any other escape errors, as in SQLite.
             arity(lname, args, 1)?;
@@ -646,7 +869,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 }
             }
         }
-        "unistr_quote" => {
+        Fid::unistr_quote => {
             // Like quote(), except a text value containing a control character
             // (< U+0020) is rendered as `unistr('…')` with those characters
             // escaped `\uXXXX`. Non-text values match quote() exactly.
@@ -658,7 +881,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 other => Value::Text(quote_value(other).into()),
             }
         }
-        "subtype" => {
+        Fid::subtype => {
             // The value's subtype. graphite has no runtime subtype field, but the
             // only subtype SQLite exposes here is the JSON subtype (74), which we
             // decide from the argument's source expression (`carries_json_subtype`,
@@ -667,7 +890,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             let is_json = ctx.json_arg(0);
             Value::Integer(if is_json { 74 } else { 0 })
         }
-        "sign" => {
+        Fid::sign => {
             arity(lname, args, 1)?;
             // Numeric (or losslessly-numeric text) only; otherwise NULL.
             let num = match &v[0] {
@@ -683,7 +906,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 None => Value::Null,
             }
         }
-        "concat" => {
+        Fid::concat => {
             // SQLite 3.44+: concatenate all args, treating NULL as empty.
             // At least one argument is required. Concatenate the raw text bytes
             // (like the `||` operator) so a non-UTF-8 argument is preserved.
@@ -698,7 +921,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             }
             Value::Text(crate::value::Text::from_bytes(out))
         }
-        "concat_ws" => {
+        Fid::concat_ws => {
             // A separator plus at least one value argument are required. Join the
             // non-NULL arguments' raw text bytes with the separator's bytes, so a
             // non-UTF-8 separator or value is preserved.
@@ -724,7 +947,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 Value::Text(crate::value::Text::from_bytes(out))
             }
         }
-        "like" => {
+        Fid::like => {
             // like(pattern, text[, escape]) — the function form of `text LIKE
             // pattern`. NULL operand → NULL.
             if v.len() < 2 || v.len() > 3 {
@@ -762,17 +985,17 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             }
         }
         // Optimizer hints that are no-ops at the value level (return the operand).
-        "likely" | "unlikely" => {
+        Fid::likely | Fid::unlikely => {
             arity(lname, args, 1)?;
             v[0].clone()
         }
-        "likelihood" => {
+        Fid::likelihood => {
             arity(lname, args, 2)?;
             // (The probability, a literal, is checked when the call is
             // resolved: `exprProbability`.)
             v[0].clone()
         }
-        "unhex" => {
+        Fid::unhex => {
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("unhex"));
             }
@@ -797,34 +1020,34 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         // ships with these enabled). Each coerces its argument(s) to a real and
         // returns NULL when an argument is NULL or the result is not finite,
         // matching SQLite.
-        "pi" => {
+        Fid::pi => {
             arity(lname, args, 0)?;
             Value::Real(crate::util::float::PI)
         }
-        "ceil" | "ceiling" => math_round_to_int(lname, v, crate::util::float::ceil)?,
-        "floor" => math_round_to_int(lname, v, crate::util::float::floor)?,
-        "trunc" => math_round_to_int(lname, v, crate::util::float::trunc)?,
-        "sqrt" => math1(lname, v, crate::util::float::sqrt)?,
-        "exp" => math1(lname, v, crate::util::float::exp)?,
-        "ln" => math1(lname, v, crate::util::float::ln)?,
-        "log2" => math1(lname, v, crate::util::float::log2)?,
-        "sin" => math1(lname, v, crate::util::float::sin)?,
-        "cos" => math1(lname, v, crate::util::float::cos)?,
-        "tan" => math1(lname, v, crate::util::float::tan)?,
-        "asin" => math1(lname, v, crate::util::float::asin)?,
-        "acos" => math1(lname, v, crate::util::float::acos)?,
-        "atan" => math1(lname, v, crate::util::float::atan)?,
-        "sinh" => math1(lname, v, crate::util::float::sinh)?,
-        "cosh" => math1(lname, v, crate::util::float::cosh)?,
-        "tanh" => math1(lname, v, crate::util::float::tanh)?,
-        "asinh" => math1(lname, v, crate::util::float::asinh)?,
-        "acosh" => math1(lname, v, crate::util::float::acosh)?,
-        "atanh" => math1(lname, v, crate::util::float::atanh)?,
-        "degrees" => math1(lname, v, crate::util::float::degrees)?,
-        "radians" => math1(lname, v, crate::util::float::radians)?,
+        Fid::ceil | Fid::ceiling => math_round_to_int(lname, v, crate::util::float::ceil)?,
+        Fid::floor => math_round_to_int(lname, v, crate::util::float::floor)?,
+        Fid::trunc => math_round_to_int(lname, v, crate::util::float::trunc)?,
+        Fid::sqrt => math1(lname, v, crate::util::float::sqrt)?,
+        Fid::exp => math1(lname, v, crate::util::float::exp)?,
+        Fid::ln => math1(lname, v, crate::util::float::ln)?,
+        Fid::log2 => math1(lname, v, crate::util::float::log2)?,
+        Fid::sin => math1(lname, v, crate::util::float::sin)?,
+        Fid::cos => math1(lname, v, crate::util::float::cos)?,
+        Fid::tan => math1(lname, v, crate::util::float::tan)?,
+        Fid::asin => math1(lname, v, crate::util::float::asin)?,
+        Fid::acos => math1(lname, v, crate::util::float::acos)?,
+        Fid::atan => math1(lname, v, crate::util::float::atan)?,
+        Fid::sinh => math1(lname, v, crate::util::float::sinh)?,
+        Fid::cosh => math1(lname, v, crate::util::float::cosh)?,
+        Fid::tanh => math1(lname, v, crate::util::float::tanh)?,
+        Fid::asinh => math1(lname, v, crate::util::float::asinh)?,
+        Fid::acosh => math1(lname, v, crate::util::float::acosh)?,
+        Fid::atanh => math1(lname, v, crate::util::float::atanh)?,
+        Fid::degrees => math1(lname, v, crate::util::float::degrees)?,
+        Fid::radians => math1(lname, v, crate::util::float::radians)?,
         // `log(X)` is base-10; `log(B, X)` is base B. `log10` is base-10.
-        "log10" => math1(lname, v, crate::util::float::log10)?,
-        "log" => {
+        Fid::log10 => math1(lname, v, crate::util::float::log10)?,
+        Fid::log => {
             if v.len() == 1 {
                 math_finite(real_arg(&v[0]).map(crate::util::float::log10))
             } else {
@@ -841,21 +1064,21 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 }
             }
         }
-        "pow" | "power" => {
+        Fid::pow | Fid::power => {
             arity(lname, args, 2)?;
             match (real_arg(&v[0]), real_arg(&v[1])) {
                 (Some(b), Some(e)) => math_finite(Some(crate::util::float::pow(b, e))),
                 _ => Value::Null,
             }
         }
-        "atan2" => {
+        Fid::atan2 => {
             arity(lname, args, 2)?;
             match (real_arg(&v[0]), real_arg(&v[1])) {
                 (Some(y), Some(x)) => math_finite(Some(crate::util::float::atan2(y, x))),
                 _ => Value::Null,
             }
         }
-        "mod" => {
+        Fid::r#mod => {
             arity(lname, args, 2)?;
             match (real_arg(&v[0]), real_arg(&v[1])) {
                 (Some(x), Some(y)) => math_finite(Some(crate::util::float::fmod(x, y))),
@@ -863,7 +1086,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             }
         }
         // JSON functions (see `super::json`).
-        "json" => {
+        Fid::json => {
             arity(lname, args, 1)?;
             match json_root(&v[0])? {
                 None => Value::Null,
@@ -872,14 +1095,14 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         }
         // `jsonb(X)` — the JSONB (binary) form of `json(X)`: parse the JSON/JSON5
         // text (or pass a JSONB blob through) and return its JSONB encoding.
-        "jsonb" => {
+        Fid::jsonb => {
             arity(lname, args, 1)?;
             match json_root(&v[0])? {
                 None => Value::Null,
                 Some(j) => Value::Blob(j.to_jsonb()),
             }
         }
-        "json_valid" => {
+        Fid::json_valid => {
             if v.is_empty() || v.len() > 2 {
                 return Err(Error::Error(
                     "wrong number of arguments to function json_valid()".into(),
@@ -928,7 +1151,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         // `json_error_position(X)` — the 1-based byte position of the first JSON
         // syntax error in X, or 0 when X is well-formed JSON. NULL yields NULL,
         // matching sqlite3.
-        "json_error_position" => {
+        Fid::json_error_position => {
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
@@ -943,7 +1166,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         }
         // `json_pretty(X [, indent])` — reformat with indentation (default 4
         // spaces). Empty arrays/objects and scalars stay compact, like SQLite.
-        "json_pretty" => {
+        Fid::json_pretty => {
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("json_pretty"));
             }
@@ -962,7 +1185,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 }
             }
         }
-        "json_quote" => {
+        Fid::json_quote => {
             arity(lname, args, 1)?;
             // A BLOB that decodes as JSONB renders as its JSON text (so
             // `json_quote(x'01')` → `true`, `json_quote(jsonb('[1,2]'))` →
@@ -976,7 +1199,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             };
             Value::Text(j.quote().into())
         }
-        "json_type" => {
+        Fid::json_type => {
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("json_type"));
             }
@@ -996,7 +1219,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 }
             }
         }
-        "json_array_length" => {
+        Fid::json_array_length => {
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("json_array_length"));
             }
@@ -1017,7 +1240,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 }
             }
         }
-        "json_extract" | "jsonb_extract" => {
+        Fid::json_extract | Fid::jsonb_extract => {
             // SQLite's json_extract is variadic: with fewer than two arguments
             // it returns NULL without even parsing the document (so an invalid
             // or absent first argument is NOT an error here).
@@ -1029,14 +1252,14 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 Some(root) => json_extract(&root, &v[1..], lname.starts_with("jsonb"))?,
             }
         }
-        "json_array" | "jsonb_array" => {
+        Fid::json_array | Fid::jsonb_array => {
             let mut items = Vec::with_capacity(v.len());
             for (i, val) in v.iter().enumerate() {
                 items.push(json_value_arg(val, ctx.json_arg(i))?);
             }
             json_doc_result(lname, &json::Json::Array(items))
         }
-        "json_object" | "jsonb_object" => {
+        Fid::json_object | Fid::jsonb_object => {
             if !v.len().is_multiple_of(2) {
                 return Err(Error::Error(
                     "json_object() requires an even number of arguments".into(),
@@ -1056,8 +1279,12 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             }
             json_doc_result(lname, &json::Json::Object(members))
         }
-        "json_set" | "json_insert" | "json_replace" | "jsonb_set" | "jsonb_insert"
-        | "jsonb_replace" => {
+        Fid::json_set
+        | Fid::json_insert
+        | Fid::json_replace
+        | Fid::jsonb_set
+        | Fid::jsonb_insert
+        | Fid::jsonb_replace => {
             // sqlite: zero args → NULL; an even arg count is a hard error (the
             // message always names the text-output `json_*` form, even for the
             // `jsonb_*` blob variants); an odd count is the document followed by
@@ -1095,7 +1322,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 }
             }
         }
-        "json_array_insert" | "jsonb_array_insert" => {
+        Fid::json_array_insert | Fid::jsonb_array_insert => {
             if v.is_empty() {
                 return Ok(Value::Null);
             }
@@ -1129,7 +1356,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 }
             }
         }
-        "json_remove" | "jsonb_remove" => {
+        Fid::json_remove | Fid::jsonb_remove => {
             if v.is_empty() {
                 return Err(Error::Error("json_remove() requires a document".into()));
             }
@@ -1162,7 +1389,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 }
             }
         }
-        "json_patch" | "jsonb_patch" => {
+        Fid::json_patch | Fid::jsonb_patch => {
             arity(lname, args, 2)?;
             match (json_root(&v[0])?, json_root(&v[1])?) {
                 (Some(mut root), Some(patch)) => {
@@ -1176,7 +1403,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
         // `decimal(X [, N])` / `decimal_exp(X [, N])`: an optional N rounds to
         // N significant digits (`decimal_round`); `decimal_exp` also keeps at
         // least N digits in its scientific rendering.
-        "decimal" | "decimal_exp" => {
+        Fid::decimal | Fid::decimal_exp => {
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count(lname));
             }
@@ -1194,7 +1421,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 None => Value::Null,
             }
         }
-        "decimal_pow2" => {
+        Fid::decimal_pow2 => {
             arity(lname, args, 1)?;
             // `decimal_pow2(N)` acts only on an INTEGER argument; any other
             // storage class (text/real/blob/NULL) leaves the result unset → NULL.
@@ -1211,7 +1438,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 _ => Value::Null,
             }
         }
-        "decimal_add" | "decimal_sub" => {
+        Fid::decimal_add | Fid::decimal_sub => {
             arity(lname, args, 2)?;
             // `decimal_new(_, bTextOnly=1)`: every input is interpreted as text,
             // so `NULL` yields no Decimal object at all. SQLite's add/sub then
@@ -1230,7 +1457,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 _ => Value::Null,
             }
         }
-        "decimal_mul" => {
+        Fid::decimal_mul => {
             arity(lname, args, 2)?;
             match (decimal_text(&v[0]), decimal_text(&v[1])) {
                 (Some(mut a), Some(b)) => {
@@ -1240,7 +1467,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 _ => Value::Null,
             }
         }
-        "decimal_cmp" => {
+        Fid::decimal_cmp => {
             arity(lname, args, 2)?;
             match (decimal_text(&v[0]), decimal_text(&v[1])) {
                 (Some(a), Some(b)) => Value::Integer(a.compare(&b) as i64),
@@ -1248,12 +1475,12 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
             }
         }
         // Date/time functions (see `super::datetime`).
-        "date" => datetime::date(v),
-        "time" => datetime::time(v),
-        "datetime" => datetime::datetime(v),
+        Fid::date => datetime::date(v),
+        Fid::time => datetime::time(v),
+        Fid::datetime => datetime::datetime(v),
         // `CURRENT_DATE` / `CURRENT_TIME` / `CURRENT_TIMESTAMP`
         // (`ctimeFunc` & co.: the date functions on 'now').
-        "current_date" | "current_time" | "current_timestamp" => {
+        Fid::current_date | Fid::current_time | Fid::current_timestamp => {
             arity(lname, args, 0)?;
             let now = [Value::Text("now".into())];
             match lname {
@@ -1262,49 +1489,49 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 _ => datetime::datetime(&now),
             }
         }
-        "julianday" => datetime::julianday(v),
-        "unixepoch" => datetime::unixepoch(v),
-        "strftime" => datetime::strftime(v),
-        "timediff" => {
+        Fid::julianday => datetime::julianday(v),
+        Fid::unixepoch => datetime::unixepoch(v),
+        Fid::strftime => datetime::strftime(v),
+        Fid::timediff => {
             arity(lname, args, 2)?;
             datetime::timediff(&v[0], &v[1])
         }
-        "geopoly_json" => {
+        Fid::geopoly_json => {
             arity(lname, args, 1)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => Value::Text(p.to_json().into()),
                 None => Value::Null,
             }
         }
-        "geopoly_blob" => {
+        Fid::geopoly_blob => {
             arity(lname, args, 1)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => Value::Blob(p.to_blob()),
                 None => Value::Null,
             }
         }
-        "geopoly_area" => {
+        Fid::geopoly_area => {
             arity(lname, args, 1)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => Value::Real(p.area()),
                 None => Value::Null,
             }
         }
-        "geopoly_bbox" => {
+        Fid::geopoly_bbox => {
             arity(lname, args, 1)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => Value::Blob(p.bbox().to_blob()),
                 None => Value::Null,
             }
         }
-        "geopoly_ccw" => {
+        Fid::geopoly_ccw => {
             arity(lname, args, 1)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => Value::Blob(p.ccw().to_blob()),
                 None => Value::Null,
             }
         }
-        "geopoly_regular" => {
+        Fid::geopoly_regular => {
             arity(lname, args, 4)?;
             // A NULL argument yields NULL (SQLite's `sqlite3_value_double`/`int`
             // treat NULL as 0, but n<3 or r<=0 then returns NULL anyway; an
@@ -1322,7 +1549,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 }
             }
         }
-        "geopoly_contains_point" => {
+        Fid::geopoly_contains_point => {
             arity(lname, args, 3)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => {
@@ -1331,7 +1558,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 None => Value::Null,
             }
         }
-        "geopoly_overlap" => {
+        Fid::geopoly_overlap => {
             arity(lname, args, 2)?;
             match (
                 crate::geopoly::parse_value(&v[0]),
@@ -1341,7 +1568,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 _ => Value::Null,
             }
         }
-        "geopoly_within" => {
+        Fid::geopoly_within => {
             arity(lname, args, 2)?;
             match (
                 crate::geopoly::parse_value(&v[0]),
@@ -1351,7 +1578,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 _ => Value::Null,
             }
         }
-        "geopoly_svg" => {
+        Fid::geopoly_svg => {
             // geopoly_svg(X, ...) is variadic. With no arguments SQLite's
             // implementation simply returns NULL (`if(argc<1) return;`) rather
             // than raising an arity error.
@@ -1372,7 +1599,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 None => Value::Null,
             }
         }
-        "geopoly_xform" => {
+        Fid::geopoly_xform => {
             arity(lname, args, 7)?;
             match crate::geopoly::parse_value(&v[0]) {
                 Some(p) => Value::Blob(
@@ -1389,7 +1616,7 @@ pub fn call_scalar(lname: &str, args: &[Value], ctx: &ScalarCtx) -> Result<Value
                 None => Value::Null,
             }
         }
-        "printf" | "format" => datetime::printf_checked(v)
+        Fid::printf | Fid::format => datetime::printf_checked(v)
             .map_err(|_| Error::Error("string or blob too big".into()))?,
         _ => {
             // A user-defined function registered via `register_function`. Builtins
@@ -2053,13 +2280,20 @@ fn trim_range(v: &[Value], left: bool, right: bool) -> Option<(usize, usize)> {
     let s = text_cow(&v[0]);
     let set_text;
     let set: &[u8] = if v.len() >= 2 {
-        // trimFunc scans the trim set as a C string: it ends at the first NUL.
         set_text = text_cow(&v[1]);
-        let z = &set_text[..];
-        &z[..z.iter().position(|&b| b == 0).unwrap_or(z.len())]
+        &set_text
     } else {
         b" "
     };
+    Some(trim_bytes_range(&s, set, left, right))
+}
+
+/// trimFunc (func.c) of the subject `s` (text form) with the trim set `set`
+/// (its text form; `b" "` by default), neither NULL: the result as the byte
+/// range `lo..hi` of `s`.
+pub(crate) fn trim_bytes_range(s: &[u8], set: &[u8], left: bool, right: bool) -> (usize, usize) {
+    // trimFunc scans the trim set as a C string: it ends at the first NUL.
+    let set = &set[..set.iter().position(|&b| b == 0).unwrap_or(set.len())];
     // The units of the trim set, in order.
     let units = || {
         let mut i = 0;
@@ -2094,33 +2328,36 @@ fn trim_range(v: &[Value], left: bool, right: bool) -> Option<(usize, usize)> {
             }
         }
     }
-    Some((lo, hi))
+    (lo, hi)
 }
 
 /// The built-ins whose result is a piece of their first argument: trimFunc
-/// and substrFunc. For a call of `lname` with `args` whose first argument
+/// and substrFunc. For a call of `fid` with `args` whose first argument
 /// is a text or a blob, `Some` of the result as the byte range `lo..hi` of
 /// that argument's bytes (as a blob: `true`), `None` inside for NULL; the
 /// caller cuts the result out of the argument in place.
 pub(crate) fn first_arg_slice(
-    lname: &str,
+    fid: Fid,
     args: &[Value],
 ) -> Option<Result<Option<(bool, usize, usize)>>> {
-    if !matches!(args.first(), Some(Value::Text(_) | Value::Blob(_))) {
-        return None;
-    }
-    let (left, right) = match lname {
-        "substr" | "substring" => {
+    let (left, right) = match fid {
+        Fid::substr | Fid::substring => {
             if args.len() < 2 || args.len() > 3 {
+                return None;
+            }
+            if !matches!(args.first(), Some(Value::Text(_) | Value::Blob(_))) {
                 return None;
             }
             return Some(substr_range(args));
         }
-        "trim" => (true, true),
-        "ltrim" => (true, false),
-        "rtrim" => (false, true),
+        Fid::trim => (true, true),
+        Fid::ltrim => (true, false),
+        Fid::rtrim => (false, true),
         _ => return None,
     };
+    if !matches!(args.first(), Some(Value::Text(_) | Value::Blob(_))) {
+        return None;
+    }
     if args.len() > 2 {
         return None;
     }
@@ -2146,7 +2383,7 @@ fn text_cow(v: &Value) -> alloc::borrow::Cow<'_, [u8]> {
 /// non-character) yields U+FFFD — never a decode failure. `bytes` must be
 /// non-empty (callers check first). This lets `unicode()` of a non-UTF-8 text
 /// return the same codepoint SQLite does instead of collapsing to NULL.
-fn utf8_read_first(bytes: &[u8]) -> u32 {
+pub(crate) fn utf8_read_first(bytes: &[u8]) -> u32 {
     // `sqlite3Utf8Trans1`: the low bits contributed by each lead byte 0xC0..=0xFF.
     const TRANS1: [u8; 64] = [
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
@@ -2200,6 +2437,32 @@ fn substr_range(v: &[Value]) -> Result<Option<(bool, usize, usize)>> {
     // text form *as a C string* (a NUL ends it) and returns text.
     let blob = matches!(v[0], Value::Blob(_));
     let data = text_cow(&v[0]);
+    let p1 = eval::to_int_value(&v[1]);
+    let p2 = if v.len() == 3 {
+        if matches!(v[2], Value::Null) {
+            return Ok(None);
+        }
+        Some(eval::to_int_value(&v[2]))
+    } else {
+        None
+    };
+    if p1 == 0 && matches!(v[1], Value::Null) {
+        return Ok(None);
+    }
+    Ok(Some(substr_bytes_range(&data, blob, p1, p2)))
+}
+
+/// substrFunc (func.c) of the subject `data` (its text form, or its bytes
+/// when `blob`) from `p1` for `p2` characters (bytes) (`None`: two
+/// arguments), the arguments being non-NULL: the result as the byte range
+/// `lo..hi` of `data` (as a blob: `true`).
+pub(crate) fn substr_bytes_range(
+    data: &[u8],
+    blob: bool,
+    mut p1: i64,
+    p2: Option<i64>,
+) -> (bool, usize, usize) {
+    let three = p2.is_some();
     // `z[i]`, with the C string's NUL terminator past the end.
     let at = |i: usize| data.get(i).copied().unwrap_or(0);
     // `SQLITE_SKIP_UTF8`-style step over one character at `i` (stops at the
@@ -2218,7 +2481,6 @@ fn substr_range(v: &[Value]) -> Result<Option<(bool, usize, usize)>> {
             Some(j)
         }
     };
-    let mut p1 = eval::to_int_value(&v[1]);
     let len: i64 = if blob {
         data.len() as i64
     } else if p1 < 0 {
@@ -2231,23 +2493,13 @@ fn substr_range(v: &[Value]) -> Result<Option<(bool, usize, usize)>> {
     } else {
         0
     };
-    let mut p2 = if v.len() == 3 {
-        if matches!(v[2], Value::Null) {
-            return Ok(None);
-        }
-        eval::to_int_value(&v[2])
-    } else {
-        i64::MAX
-    };
-    if p1 == 0 && matches!(v[1], Value::Null) {
-        return Ok(None);
-    }
+    let mut p2 = p2.unwrap_or(i64::MAX);
     if p1 < 0 {
         p1 += len;
         if p1 < 0 {
             if p2 < 0 {
                 p2 = 0;
-            } else if v.len() == 3 {
+            } else if three {
                 p2 += p1;
             }
             p1 = 0;
@@ -2274,7 +2526,7 @@ fn substr_range(v: &[Value]) -> Result<Option<(bool, usize, usize)>> {
             p2 = len - p1;
         }
         let (s, n) = (p1 as usize, p2 as usize);
-        return Ok(Some((true, s, s + n)));
+        return (true, s, s + n);
     }
     let mut z = 0usize;
     while p1 > 0 {
@@ -2294,7 +2546,7 @@ fn substr_range(v: &[Value]) -> Result<Option<(bool, usize, usize)>> {
     }
     let z2 = z2.min(data.len());
     let z = z.min(z2);
-    Ok(Some((false, z, z2)))
+    (false, z, z2)
 }
 
 fn instr(v: &[Value]) -> Result<Value> {
@@ -2314,6 +2566,13 @@ fn instr(v: &[Value]) -> Result<Value> {
     let both_blob = matches!(v[0], Value::Blob(_)) && matches!(v[1], Value::Blob(_));
     let hay = eval::text_bytes(&v[0]);
     let needle = eval::text_bytes(&v[1]);
+    Ok(Value::Integer(instr_bytes(&hay, &needle, both_blob)))
+}
+
+/// instrFunc (func.c) of two non-NULL arguments, given as their text (or,
+/// `both_blob`, blob) bytes: the 1-based character (byte) offset of the
+/// first `needle` in `hay`, 0 when there is none.
+pub(crate) fn instr_bytes(hay: &[u8], needle: &[u8], both_blob: bool) -> i64 {
     let mut n: i64 = 0;
     let mut off = 0usize;
     let found = loop {
@@ -2331,7 +2590,7 @@ fn instr(v: &[Value]) -> Result<Value> {
         }
         n += 1;
     };
-    Ok(Value::Integer(if found { n + 1 } else { 0 }))
+    if found { n + 1 } else { 0 }
 }
 
 fn replace(v: &[Value]) -> Result<Value> {
@@ -2394,67 +2653,11 @@ fn round(v: &[Value]) -> Result<Value> {
     Ok(Value::Real(if r == 0.0 { 0.0 } else { r }))
 }
 
-/// Round `x` to `n` decimal places, half away from zero, matching SQLite. Instead
-/// of `round(x * 10^n) / 10^n` — which loses precision (e.g. `2.675 * 100` rounds
-/// *up* to exactly `267.5` in f64, giving 2.68 where SQLite gives 2.67) — this
-/// formats `x` to high fixed precision (exposing the true decimal digits) and
-/// rounds the digit string, so it sees that `2.675` is really `2.67499…`.
+/// roundFunc (func.c): `x` rounded to `n` (at most 30) decimal places by
+/// rendering it with `%#!.*f` and reading the text back (`sqlite3AtoF`); a
+/// value beyond 2^52, which has no fractional part, is returned unchanged.
 pub(crate) fn round_half_away(x: f64, n: u32) -> f64 {
-    if !x.is_finite() || x == 0.0 {
-        return x;
-    }
-    // Values at or beyond 2^52 have no fractional part in f64; return unchanged
-    // (this also bounds the formatted string length).
-    if crate::util::float::abs(x) >= 4_503_599_627_370_496.0 {
-        return x;
-    }
-    let neg = x < 0.0;
-    let ax = crate::util::float::abs(x);
-    let prec = n as usize + 25;
-    let s = alloc::format!("{ax:.prec$}");
-    let dot = s.find('.').unwrap_or(s.len());
-    let frac = if dot < s.len() { &s[dot + 1..] } else { "" };
-    // Round up when the first dropped digit (position `n`) is >= 5.
-    let round_up = frac.as_bytes().get(n as usize).is_some_and(|&d| d >= b'5');
-    // Kept digits: the integer part followed by the first `n` fractional digits.
-    let mut digits: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    digits.extend_from_slice(&s.as_bytes()[..dot]);
-    if n > 0 {
-        let take = (n as usize).min(frac.len());
-        digits.extend_from_slice(&frac.as_bytes()[..take]);
-        // Pad with zeros if the formatting produced fewer than n fraction digits.
-        digits.resize(dot + n as usize, b'0');
-    }
-    if round_up {
-        let mut i = digits.len();
-        loop {
-            if i == 0 {
-                digits.insert(0, b'1');
-                break;
-            }
-            i -= 1;
-            if digits[i] == b'9' {
-                digits[i] = b'0';
-            } else {
-                digits[i] += 1;
-                break;
-            }
-        }
-    }
-    // Reassemble with the decimal point `n` digits from the right and parse back.
-    let nn = n as usize;
-    let s2 = if nn == 0 {
-        alloc::string::String::from_utf8(digits).unwrap_or_default()
-    } else {
-        let point = digits.len() - nn;
-        let mut out = alloc::string::String::new();
-        out.push_str(core::str::from_utf8(&digits[..point]).unwrap_or("0"));
-        out.push('.');
-        out.push_str(core::str::from_utf8(&digits[point..]).unwrap_or("0"));
-        out
-    };
-    let mag: f64 = s2.parse().unwrap_or(ax);
-    if neg { -mag } else { mag }
+    crate::util::fpdecode::round_real(x, n)
 }
 
 fn scalar_min_max(v: &[Value], want_min: bool) -> Result<Value> {
