@@ -330,13 +330,13 @@ impl Mem {
     pub fn stringify(&mut self, b_force: bool) {
         self.z.clear();
         if self.flags & (MEM_INT | MEM_INTREAL) != 0 {
-            self.z.extend_from_slice(format!("{}", self.i).as_bytes());
+            let mut buf = [0u8; 20];
+            self.z.extend_from_slice(i64_to_text(self.i, &mut buf));
             if self.flags & MEM_INTREAL != 0 {
                 self.z.extend_from_slice(b".0");
             }
         } else {
-            self.z
-                .extend_from_slice(crate::util::fpdecode::real_to_text(self.r).as_bytes());
+            crate::util::fpdecode::real_to_text_into(self.r, &mut self.z);
         }
         self.flags |= MEM_STR | MEM_TERM;
         if b_force {

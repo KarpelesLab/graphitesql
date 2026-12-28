@@ -19,7 +19,8 @@
 
 use super::exec::{VdbeEnv, VdbeExec};
 use super::mem::{
-    MEM_BLOB, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, MEM_SUBTYPE, MEM_ZERO, Mem,
+    MEM_BLOB, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, MEM_SUBTYPE, MEM_TERM, MEM_ZERO,
+    Mem,
 };
 use super::{P4, VdbeOp};
 use crate::error::{Error, Result};
@@ -327,10 +328,41 @@ impl VdbeExec<'_> {
                 return Ok(());
             }
         }
-        let mut args: Vec<Value> = self.a_mem[p2..p2 + argc]
-            .iter()
-            .map(Mem::to_value)
-            .collect();
+        // The argument values, in the buffer kept for every call (its text
+        // and blob allocations reused); the arguments a function reads as
+        // text are first given their text form in the register, as
+        // `sqlite3_value_text` of the `apArg[]` register does.
+        let text_mask = if self.p.enc <= super::mem::SQLITE_UTF8 {
+            text_arg_mask(&def.name)
+        } else {
+            0
+        };
+        if text_mask != 0 {
+            stringify_args(&mut self.a_mem[p2..p2 + argc], text_mask);
+        }
+        let mut args = core::mem::take(&mut self.s.fn_args);
+        fill_args(
+            &mut args,
+            &mut self.s.fn_bufs,
+            &self.a_mem[p2..p2 + argc],
+            text_mask,
+        );
+        let r = self.op_function_call(op, env, def, argc, &mut args);
+        self.s.fn_args = args;
+        r
+    }
+
+    /// The rest of [`op_function`](Self::op_function), with the argument
+    /// values `args`.
+    fn op_function_call(
+        &mut self,
+        op: &VdbeOp,
+        env: &mut VdbeEnv,
+        def: &crate::vm::schema::FuncDef,
+        argc: usize,
+        args: &mut [Value],
+    ) -> Result<()> {
+        let p2 = op.p2 as usize;
         // In a UTF-16 database `sqlite3_value_text` of a blob reads its bytes
         // as text in the database encoding: the string functions that take
         // their arguments as text see the translated string.
@@ -340,7 +372,7 @@ impl VdbeExec<'_> {
                 "replace" | "trim" | "ltrim" | "rtrim" | "printf" | "format"
             )
         {
-            for a in &mut args {
+            for a in args.iter_mut() {
                 if let Value::Blob(b) = a {
                     let mut z = Vec::with_capacity(b.len());
                     super::mem::sqlite3_vdbe_mem_translate(
@@ -414,14 +446,37 @@ impl VdbeExec<'_> {
             out.flags &= !MEM_SUBTYPE;
             return Ok(());
         }
+        // trimFunc / substrFunc of a text or blob: the result is cut out of
+        // the argument's buffer, which becomes the result register's (whose
+        // old buffer goes back to the argument buffers).
+        if let Some(r) = crate::func::first_arg_slice(&def.name, args) {
+            let out_reg = op.p3 as usize;
+            match r? {
+                None => self.a_mem[out_reg].set_null(),
+                Some((blob, lo, hi)) => {
+                    let mut buf = match core::mem::take(&mut args[0]) {
+                        Value::Text(t) => t.into_bytes(),
+                        Value::Blob(b) => b,
+                        _ => Vec::new(),
+                    };
+                    buf.truncate(hi);
+                    buf.drain(..lo);
+                    let out = &mut self.a_mem[out_reg];
+                    let old = core::mem::replace(&mut out.z, buf);
+                    out.flags = if blob { MEM_BLOB } else { MEM_STR | MEM_TERM };
+                    args[0] = Value::Blob(old);
+                }
+            }
+            return Ok(());
+        }
         let ctx = ScalarCtx {
             host: env.func_host,
             json_args: &json_args,
             coll,
         };
-        let v = call_scalar(&def.name, &args, &ctx)?;
+        let v = call_scalar(&def.name, args, &ctx)?;
         let subtype = (def.func_flags & SQLITE_RESULT_SUBTYPE != 0
-            && result_has_json_subtype(&def.name, &args))
+            && result_has_json_subtype(&def.name, args))
             // nullifFunc returns its first argument with sqlite3_result_value,
             // subtype included.
             || (def.name == "nullif"
@@ -436,6 +491,76 @@ impl VdbeExec<'_> {
             out.flags &= !MEM_SUBTYPE;
         }
         Ok(())
+    }
+}
+
+/// The arguments (bit `i`: argument `i`) that the built-in `name` reads
+/// with `sqlite3_value_text` whatever their type (bar NULL and blobs), and
+/// whose result does not depend on the argument being a number: trimFunc's
+/// subject and set, substrFunc's subject, upper/lower, and replaceFunc's
+/// pattern and replacement (not its subject, returned as it is for an empty
+/// pattern).
+#[inline]
+fn text_arg_mask(name: &str) -> u32 {
+    match name {
+        "trim" | "ltrim" | "rtrim" => 0b11,
+        "substr" | "substring" | "upper" | "lower" => 0b1,
+        "replace" => 0b110,
+        _ => 0,
+    }
+}
+
+/// `sqlite3_value_text` of the numeric arguments in `mask`: their text
+/// form is kept in the register beside the number (`MEM_Str` with
+/// `MEM_Int`/`MEM_Real`, `sqlite3VdbeMemStringify`), so a register that
+/// holds the same number on the next call (a constant) is not converted
+/// again.
+#[inline]
+fn stringify_args(regs: &mut [Mem], mask: u32) {
+    for (i, m) in regs.iter_mut().enumerate().take(32) {
+        if mask >> i & 1 != 0
+            && m.flags & (MEM_NULL | MEM_BLOB | MEM_STR) == 0
+            && m.flags & (MEM_INT | MEM_INTREAL | MEM_REAL) != 0
+        {
+            m.stringify(false);
+        }
+    }
+}
+
+/// [`Mem::to_value`] of each register of `regs` into `out`, the text and
+/// blob values built in the allocations of `spare` (where those of the
+/// values `out` held go first); an argument in `text_mask` that has a text
+/// form beside its number is passed as that text.
+fn fill_args(out: &mut Vec<Value>, spare: &mut Vec<Vec<u8>>, regs: &[Mem], text_mask: u32) {
+    for v in out.drain(..) {
+        match v {
+            Value::Text(t) if t.byte_len() <= 4096 => spare.push(t.into_bytes()),
+            Value::Blob(b) if b.capacity() <= 4096 => spare.push(b),
+            _ => {}
+        }
+    }
+    for (i, m) in regs.iter().enumerate() {
+        let f = m.flags;
+        let as_text = f & MEM_STR != 0
+            && f & MEM_NULL == 0
+            && (f & (MEM_INT | MEM_INTREAL | MEM_REAL) == 0
+                || (i < 32 && text_mask >> i & 1 != 0 && f & MEM_BLOB == 0));
+        if !as_text && (f & (MEM_NULL | MEM_INT | MEM_INTREAL | MEM_REAL) != 0 || f & MEM_BLOB == 0)
+        {
+            out.push(m.to_value());
+            continue;
+        }
+        let mut buf = spare.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(&m.z);
+        out.push(if as_text {
+            Value::Text(crate::value::Text::from_bytes(buf))
+        } else {
+            if f & MEM_ZERO != 0 {
+                buf.resize(buf.len() + m.i.max(0) as usize, 0);
+            }
+            Value::Blob(buf)
+        });
     }
 }
 

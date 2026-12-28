@@ -2028,52 +2028,115 @@ fn type_name(v: &Value) -> &'static str {
 }
 
 fn trim_fn(v: &[Value], left: bool, right: bool) -> Value {
+    match trim_range(v, left, right) {
+        None => Value::Null,
+        Some((lo, hi)) => Value::Text(crate::value::Text::from_bytes(
+            text_cow(&v[0])[lo..hi].to_vec(),
+        )),
+    }
+}
+
+/// trimFunc (func.c) as the byte range `lo..hi` of the first argument's
+/// text form that is the result, `None` for NULL: the trim set (default: a
+/// single space) is split into `SQLITE_SKIP_UTF8` character units, and
+/// while a unit byte-matches the start (ltrim) or the end (rtrim) of what
+/// is left of the subject's bytes, it is removed.
+fn trim_range(v: &[Value], left: bool, right: bool) -> Option<(usize, usize)> {
     if v.is_empty() || matches!(v[0], Value::Null) {
-        return Value::Null;
+        return None;
     }
     // A NULL trim-set yields NULL, like any other NULL argument (sqlite:
     // `trim(X, NULL)` / `ltrim` / `rtrim` are all NULL).
     if v.len() >= 2 && matches!(v[1], Value::Null) {
-        return Value::Null;
+        return None;
     }
-    // SQLite trims whole *characters* found in the trim set (default: a single
-    // space) from each end. Work over raw bytes split into lenient `SKIP_UTF8`
-    // character units, so a non-UTF-8 subject/trim-set is exact (byte-identical to
-    // the old char path for valid UTF-8) rather than collapsing through a lossy
-    // decode. A unit is trimmed when it byte-equals a unit of the trim set.
-    let s = eval::text_bytes(&v[0]);
-    let set = if v.len() >= 2 {
+    let s = text_cow(&v[0]);
+    let set_text;
+    let set: &[u8] = if v.len() >= 2 {
         // trimFunc scans the trim set as a C string: it ends at the first NUL.
-        let mut set = eval::text_bytes(&v[1]);
-        if let Some(nul) = set.iter().position(|&b| b == 0) {
-            set.truncate(nul);
-        }
-        set
+        set_text = text_cow(&v[1]);
+        let z = &set_text[..];
+        &z[..z.iter().position(|&b| b == 0).unwrap_or(z.len())]
     } else {
-        alloc::vec![b' ']
+        b" "
     };
-    let s_bounds = utf8_unit_boundaries(&s);
-    let set_bounds = utf8_unit_boundaries(&set);
-    let set_units: Vec<&[u8]> = (0..set_bounds.len() - 1)
-        .map(|k| &set[set_bounds[k]..set_bounds[k + 1]])
-        .collect();
-    let is_trim = |unit: &[u8]| set_units.contains(&unit);
-    let n = s_bounds.len() - 1;
-    let mut start = 0;
-    let mut end = n;
+    // The units of the trim set, in order.
+    let units = || {
+        let mut i = 0;
+        core::iter::from_fn(move || {
+            if i >= set.len() {
+                return None;
+            }
+            let start = i;
+            i += 1;
+            if set[start] >= 0xc0 {
+                while i < set.len() && set[i] & 0xc0 == 0x80 {
+                    i += 1;
+                }
+            }
+            Some(&set[start..i])
+        })
+    };
+    let (mut lo, mut hi) = (0usize, s.len());
     if left {
-        while start < end && is_trim(&s[s_bounds[start]..s_bounds[start + 1]]) {
-            start += 1;
+        while lo < hi {
+            match units().find(|u| s[lo..hi].starts_with(u)) {
+                Some(u) => lo += u.len(),
+                None => break,
+            }
         }
     }
     if right {
-        while end > start && is_trim(&s[s_bounds[end - 1]..s_bounds[end]]) {
-            end -= 1;
+        while hi > lo {
+            match units().find(|u| s[lo..hi].ends_with(u)) {
+                Some(u) => hi -= u.len(),
+                None => break,
+            }
         }
     }
-    Value::Text(crate::value::Text::from_bytes(
-        s[s_bounds[start]..s_bounds[end]].to_vec(),
+    Some((lo, hi))
+}
+
+/// The built-ins whose result is a piece of their first argument: trimFunc
+/// and substrFunc. For a call of `lname` with `args` whose first argument
+/// is a text or a blob, `Some` of the result as the byte range `lo..hi` of
+/// that argument's bytes (as a blob: `true`), `None` inside for NULL; the
+/// caller cuts the result out of the argument in place.
+pub(crate) fn first_arg_slice(
+    lname: &str,
+    args: &[Value],
+) -> Option<Result<Option<(bool, usize, usize)>>> {
+    if !matches!(args.first(), Some(Value::Text(_) | Value::Blob(_))) {
+        return None;
+    }
+    let (left, right) = match lname {
+        "substr" | "substring" => {
+            if args.len() < 2 || args.len() > 3 {
+                return None;
+            }
+            return Some(substr_range(args));
+        }
+        "trim" => (true, true),
+        "ltrim" => (true, false),
+        "rtrim" => (false, true),
+        _ => return None,
+    };
+    if args.len() > 2 {
+        return None;
+    }
+    Some(Ok(
+        trim_range(args, left, right).map(|(lo, hi)| (false, lo, hi))
     ))
+}
+
+/// `sqlite3_value_text` / `sqlite3_value_blob` bytes of `v`: a text or a
+/// blob borrowed, a number rendered.
+fn text_cow(v: &Value) -> alloc::borrow::Cow<'_, [u8]> {
+    match v {
+        Value::Blob(b) => alloc::borrow::Cow::Borrowed(b),
+        Value::Text(s) => alloc::borrow::Cow::Borrowed(s.as_bytes()),
+        other => alloc::borrow::Cow::Owned(eval::to_text(other).into_bytes()),
+    }
 }
 
 /// Decode the first UTF-8 character of `bytes` to its codepoint — a faithful port
@@ -2109,46 +2172,34 @@ fn utf8_read_first(bytes: &[u8]) -> u32 {
     }
 }
 
-/// Byte offsets at which each UTF-8 "character" begins, plus a final sentinel at
-/// `bytes.len()`, using SQLite's lenient `SKIP_UTF8` stepping (a lead byte
-/// consumes the following continuation bytes; anything else is its own unit).
-/// `boundaries.len() - 1` is the character count and unit `k` spans
-/// `boundaries[k]..boundaries[k + 1]`. For valid UTF-8 this matches `char`
-/// boundaries exactly; for non-UTF-8 text it steps byte-wise like SQLite instead
-/// of going through a lossy decode.
-fn utf8_unit_boundaries(bytes: &[u8]) -> alloc::vec::Vec<usize> {
-    let mut bounds = alloc::vec::Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        bounds.push(i);
-        let lead = bytes[i];
-        i += 1;
-        if lead >= 0xc0 {
-            while i < bytes.len() && (bytes[i] & 0xc0) == 0x80 {
-                i += 1;
+fn substr(v: &[Value]) -> Result<Value> {
+    Ok(match substr_range(v)? {
+        None => Value::Null,
+        Some((blob, lo, hi)) => {
+            let data = text_cow(&v[0]);
+            if blob {
+                Value::Blob(data[lo..hi].to_vec())
+            } else {
+                Value::Text(crate::value::Text::from_bytes(data[lo..hi].to_vec()))
             }
         }
-    }
-    bounds.push(bytes.len());
-    bounds
+    })
 }
 
-fn substr(v: &[Value]) -> Result<Value> {
+/// substrFunc (func.c) as the byte range `lo..hi` of the first argument's
+/// text (or blob, `true`) form that is the result, `None` for NULL.
+fn substr_range(v: &[Value]) -> Result<Option<(bool, usize, usize)>> {
     if v.len() < 2 || v.len() > 3 {
         return Err(wrong_arg_count("substr"));
     }
     if matches!(v[0], Value::Null) {
-        return Ok(Value::Null);
+        return Ok(None);
     }
     // A faithful port of SQLite's `substrFunc` (src/func.c). A blob slices
     // bytes and returns a blob; anything else slices the characters of its
     // text form *as a C string* (a NUL ends it) and returns text.
     let blob = matches!(v[0], Value::Blob(_));
-    let data: alloc::vec::Vec<u8> = match &v[0] {
-        Value::Blob(b) => b.clone(),
-        Value::Text(s) => s.as_bytes().to_vec(),
-        other => eval::to_text(other).into_bytes(),
-    };
+    let data = text_cow(&v[0]);
     // `z[i]`, with the C string's NUL terminator past the end.
     let at = |i: usize| data.get(i).copied().unwrap_or(0);
     // `SQLITE_SKIP_UTF8`-style step over one character at `i` (stops at the
@@ -2182,14 +2233,14 @@ fn substr(v: &[Value]) -> Result<Value> {
     };
     let mut p2 = if v.len() == 3 {
         if matches!(v[2], Value::Null) {
-            return Ok(Value::Null);
+            return Ok(None);
         }
         eval::to_int_value(&v[2])
     } else {
         i64::MAX
     };
     if p1 == 0 && matches!(v[1], Value::Null) {
-        return Ok(Value::Null);
+        return Ok(None);
     }
     if p1 < 0 {
         p1 += len;
@@ -2223,7 +2274,7 @@ fn substr(v: &[Value]) -> Result<Value> {
             p2 = len - p1;
         }
         let (s, n) = (p1 as usize, p2 as usize);
-        return Ok(Value::Blob(data[s..s + n].to_vec()));
+        return Ok(Some((true, s, s + n)));
     }
     let mut z = 0usize;
     while p1 > 0 {
@@ -2243,9 +2294,7 @@ fn substr(v: &[Value]) -> Result<Value> {
     }
     let z2 = z2.min(data.len());
     let z = z.min(z2);
-    Ok(Value::Text(crate::value::Text::from_bytes(
-        data[z..z2].to_vec(),
-    )))
+    Ok(Some((false, z, z2)))
 }
 
 fn instr(v: &[Value]) -> Result<Value> {

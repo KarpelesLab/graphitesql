@@ -125,6 +125,18 @@ pub struct BtCursor {
     pub multiple: bool,
 }
 
+/// Whether the b-tree epoch `now` is known and equal to `then`. Compared
+/// word by word in registers: the array comparison (`raw_eq`) reloads the
+/// just-stored words with a wider vector load, which store forwarding
+/// cannot serve.
+#[inline(always)]
+fn same_epoch(now: &Option<[u64; 3]>, then: &Option<[u64; 3]>) -> bool {
+    match (now, then) {
+        (Some(a), Some(b)) => (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) == 0,
+        _ => false,
+    }
+}
+
 /// The pages from the root to the cursor's page (`apPage[]` + `pPage`),
 /// each with its cell index. The current page is held apart from its
 /// ancestors so that reading it (every `OP_Column` / `OP_Next`) does not
@@ -232,6 +244,7 @@ impl BtCursor {
 
     /// [`new`](Self::new) reusing `self`'s page-stack allocation
     /// (a cursor slot recycled across executions of a statement).
+    #[inline(always)]
     pub fn recycle(&mut self, root: u32, key_info: Option<Rc<KeyInfo>>) {
         // The pages parked by `park` stay for a cursor on the same b-tree
         // (whose epoch then tells whether they are still current: it also
@@ -262,6 +275,7 @@ impl BtCursor {
     /// Close the cursor for [`recycle`](Self::recycle), parking the pages
     /// it holds as [`spare`](Self::spare)s when the pager can tell later
     /// whether they are still current (see [`epoch`](Self::epoch)).
+    #[inline(always)]
     pub fn park(&mut self) {
         if self.epoch.is_some() && !self.stack.is_empty() {
             self.stack.move_to_spare(&mut self.spare);
@@ -360,7 +374,7 @@ impl BtCursor {
             // not changed since.
             let now = pg.btree_epoch(self.root);
             let parked = match self.spare.first_mut() {
-                Some(slot) if now.is_some() && now == self.epoch => slot.take(),
+                Some(slot) if same_epoch(&now, &self.epoch) => slot.take(),
                 _ => None,
             };
             let root = match parked {
@@ -379,7 +393,7 @@ impl BtCursor {
             // On a writable pager the pages are kept only while nothing has
             // been written to the b-tree since they were read.
             let now = pg.btree_epoch(self.root);
-            if now.is_some() && now == self.epoch {
+            if same_epoch(&now, &self.epoch) {
                 self.keep_spares();
             } else {
                 self.spare.clear();
@@ -413,6 +427,11 @@ impl BtCursor {
     /// [`spare`](Self::spare)s (`spare[d]` the page at depth `d`).
     #[inline]
     fn keep_spares(&mut self) {
+        if self.stack.anc.is_empty() {
+            // The root is the current page already.
+            self.spare.clear();
+            return;
+        }
         self.stack.move_to_spare(&mut self.spare);
         let root = self.spare[0].take().expect("the root").0;
         self.stack.push((root, 0));
@@ -1226,7 +1245,7 @@ impl BtCursor {
     /// [`epoch`](Self::epoch)).
     #[inline]
     fn path_current(&self, wp: &WritePager) -> bool {
-        self.epoch.is_some() && self.epoch == wp.btree_epoch(self.root)
+        same_epoch(&wp.btree_epoch(self.root), &self.epoch)
     }
 
     /// After a write of this cursor that left its b-tree balanced as it
@@ -1855,6 +1874,7 @@ impl VdbeCursor {
     /// the row copy, the page stack, and the index writer's collation lists
     /// when the `KeyInfo` is the same) keep their allocations — the reuse of
     /// a statement's cursor memory across `sqlite3_reset`.
+    #[inline(always)]
     pub fn recycle(
         &mut self,
         e_cur_type: u8,
@@ -1921,6 +1941,7 @@ impl VdbeCursor {
     /// Drop what a closed cursor must not keep (page snapshots, an
     /// ephemeral database, sorter rows, large buffers) while keeping its
     /// small buffers for [`recycle`](Self::recycle).
+    #[inline(always)]
     pub fn release(&mut self) {
         // The pages of a database that goes with the cursor are not kept.
         if self.eph.is_some() {

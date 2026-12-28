@@ -207,6 +207,11 @@ pub struct ExecState {
     st_buf: Vec<u32>,
     /// Scratch unpacked record.
     unpacked: Vec<Mem>,
+    /// The argument values of `OP_Function`, kept between calls with their
+    /// allocations.
+    pub(crate) fn_args: Vec<Value>,
+    /// Spare allocations for the text and blob values of `fn_args`.
+    pub(crate) fn_bufs: Vec<Vec<u8>>,
     // --- aggregates area (exec_agg) ---
     /// Aggregate contexts (`MEM_Agg`) by accumulator register.
     pub(crate) agg_ctx: Vec<Option<super::exec_agg::AggCtx>>,
@@ -296,6 +301,43 @@ pub(super) fn ephemeral_pager() -> Result<Box<WritePager>> {
     let vfs = crate::vfs::memory::MemoryVfs::new();
     let file = vfs.open("ephemeral", crate::vfs::OpenFlags::READ_WRITE_CREATE)?;
     Ok(Box::new(WritePager::create(file, None, 4096)?))
+}
+
+/// The cursor of `slot`, closed for reuse.
+#[inline(never)]
+fn close_in_slot(slot: &mut Option<Box<VdbeCursor>>) -> Option<Box<VdbeCursor>> {
+    let mut c = slot.take()?;
+    c.release();
+    Some(c)
+}
+
+/// Empty the ephemeral table of cursor `c` (whose private database `wp`
+/// has been taken out of it) in place, and reset the cursor as a freshly
+/// opened one on it (`nullRow`, no cached row), keeping its allocations.
+fn clear_ephemeral_table(c: &mut VdbeCursor, wp: &mut WritePager) -> Result<()> {
+    let root = c.bt.root;
+    // No snapshot of the root page is left to make its edit copy the page.
+    c.bt.clear();
+    c.row.page = None;
+    // A table that is still as zeroPage left it (an empty leaf, nothing
+    // fragmented) needs no clearing.
+    let usable = wp.usable_size();
+    let hdr = if root == 1 { 100 } else { 0 };
+    let empty = wp.with_page(root, |d| {
+        d.len() >= hdr + 8
+            && matches!(d[hdr], 0x0a | 0x0d)
+            && d[hdr + 1..hdr + 5] == [0, 0, 0, 0]
+            && u16::from_be_bytes([d[hdr + 5], d[hdr + 6]]) as usize == usable & 0xffff
+            && d[hdr + 7] == 0
+    })?;
+    if !empty {
+        crate::btree::writer::clear_table(wp, root)?;
+    }
+    let ki = c.key_info.clone();
+    let n_field = c.n_field;
+    c.recycle(CURTYPE_BTREE, -1, n_field, root, ki);
+    c.is_ephemeral = true;
+    Ok(())
 }
 
 /// Two distinct registers, mutably.
@@ -744,9 +786,15 @@ impl<'v> VdbeExec<'v> {
         st.reset();
     }
 
-    /// A cursor object for slot `i`: the recycled one of a previous
-    /// execution when there is one.
+    /// A cursor object for slot `i`: the one the slot holds (closed, as
+    /// `allocateCursor` closes it, when a cursor is opened again in a loop),
+    /// else the recycled one of a previous execution when there is one.
     fn spare_cursor(&mut self, i: usize) -> Option<Box<VdbeCursor>> {
+        if let Some(slot) = self.cursors.get_mut(i)
+            && slot.is_some()
+        {
+            return close_in_slot(slot);
+        }
         self.s.spare_cursors.get_mut(i).and_then(Option::take)
     }
 
@@ -1527,8 +1575,13 @@ impl<'v> VdbeExec<'v> {
                         P4::KeyInfo(k) => Some(k.clone()),
                         _ => None,
                     };
-                    let wp = ephemeral_pager()?;
-                    self.open_ephemeral(op.p1, op.p2 as u16, ki, wp)?;
+                    // An ephemeral table already open on the cursor (and
+                    // not shared through OP_OpenDup) is emptied rather than
+                    // created again.
+                    if !self.reuse_ephemeral(op.p1, op.p2 as u16, ki.is_some())? {
+                        let wp = ephemeral_pager()?;
+                        self.open_ephemeral(op.p1, op.p2 as u16, ki, wp)?;
+                    }
                     let c = cur!(self.cursors, op.p1);
                     if op.opcode == OP_OpenAutoindex {
                         c.seek_eq = true;
@@ -1783,11 +1836,18 @@ impl<'v> VdbeExec<'v> {
                     } else {
                         // sqlite3BtreeClearTable: the cursor (and its
                         // OP_Sequence counter) survives.
-                        let ki = c.key_info.clone();
-                        let n_field = c.n_field;
+                        let c = cur!(self.cursors, op.p1);
                         let seq_count = c.seq_count;
-                        let wp = ephemeral_pager()?;
-                        self.open_ephemeral(op.p1, n_field, ki, wp)?;
+                        if let Some(mut wp) = c.eph.take() {
+                            let r = clear_ephemeral_table(c, &mut wp);
+                            c.eph = Some(wp);
+                            r?;
+                        } else {
+                            let ki = c.key_info.clone();
+                            let n_field = c.n_field;
+                            let wp = ephemeral_pager()?;
+                            self.open_ephemeral(op.p1, n_field, ki, wp)?;
+                        }
                         cur!(self.cursors, op.p1).seq_count = seq_count;
                     }
                 }
@@ -2121,6 +2181,38 @@ impl<'v> VdbeExec<'v> {
         c.null_row = true;
         self.alloc_cursor(i, c);
         Ok(())
+    }
+
+    /// `OP_OpenEphemeral` on a cursor that already holds an ephemeral table
+    /// (`pCx && !pCx->noReuse && pOp->p2<=pCx->nField`): the table is
+    /// emptied (`sqlite3BtreeClearTable`) and the cursor reset, keeping its
+    /// private database. Returns `false` when the cursor cannot be reused.
+    #[inline(never)]
+    fn reuse_ephemeral(&mut self, i: i32, n_field: u16, index: bool) -> Result<bool> {
+        let iu = i as usize;
+        // noReuse: cursors of an OP_OpenDup group share the table.
+        if !self.s.eph_dups.is_empty()
+            && (self.s.eph_dups.contains_key(&iu) || self.s.eph_dups.values().any(|g| *g == iu))
+        {
+            return Ok(false);
+        }
+        let Some(Some(c)) = self.cursors.get_mut(iu) else {
+            return Ok(false);
+        };
+        if !c.is_ephemeral
+            || c.e_cur_type != CURTYPE_BTREE
+            || c.eph.is_none()
+            || c.key_info.is_some() != index
+            || n_field > c.n_field
+        {
+            return Ok(false);
+        }
+        let mut wp = c.eph.take().expect("ephemeral database");
+        let r = clear_ephemeral_table(c, &mut wp);
+        c.eph = Some(wp);
+        r?;
+        c.seq_count = 0;
+        Ok(true)
     }
 
     /// `sqlite3BtreeClearTable`, returning the number of rows (table) or
