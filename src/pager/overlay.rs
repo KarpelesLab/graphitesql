@@ -25,23 +25,37 @@ use alloc::collections::BTreeSet;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
+/// One staged page: its image and what the b-tree layer last decoded of
+/// it, kept with the page as SQLite keeps a page's `MemPage` with the page
+/// in its cache.
+#[derive(Clone)]
+pub(crate) struct StagedPage {
+    /// The page image.
+    pub(crate) buf: Rc<Vec<u8>>,
+    /// The page's free space (`MemPage.nFree`) as the b-tree layer last
+    /// left it, -1 when unknown. Every change to the page other than a
+    /// b-tree [`edit`](Overlay::edit) (which stores it afresh) resets it,
+    /// so a value found here describes the page as it stands.
+    pub(crate) n_free: i64,
+}
+
 /// The staged pages: an O(1) page-number index ([`PageMap`]) for the hot
 /// fetch path, plus the ordered set of staged page numbers that commit and
 /// the savepoint machinery iterate in page order.
 #[derive(Clone, Default)]
 struct Staged {
-    map: PageMap<Rc<Vec<u8>>>,
+    map: PageMap<StagedPage>,
     keys: BTreeSet<u32>,
 }
 
 impl Staged {
     #[inline]
     fn get(&self, n: &u32) -> Option<&Rc<Vec<u8>>> {
-        self.map.get(*n)
+        self.map.get(*n).map(|s| &s.buf)
     }
 
     #[inline]
-    fn get_mut(&mut self, n: &u32) -> Option<&mut Rc<Vec<u8>>> {
+    fn slot_mut(&mut self, n: &u32) -> Option<&mut StagedPage> {
         self.map.get_mut(*n)
     }
 
@@ -50,12 +64,12 @@ impl Staged {
         self.map.contains_key(*n)
     }
 
-    fn insert(&mut self, n: u32, v: Rc<Vec<u8>>) -> Option<Rc<Vec<u8>>> {
-        let old = self.map.insert(n, v);
+    fn insert(&mut self, n: u32, buf: Rc<Vec<u8>>) -> Option<Rc<Vec<u8>>> {
+        let old = self.map.insert(n, StagedPage { buf, n_free: -1 });
         if old.is_none() {
             self.keys.insert(n);
         }
-        old
+        old.map(|s| s.buf)
     }
 
     fn remove(&mut self, n: &u32) -> Option<Rc<Vec<u8>>> {
@@ -63,7 +77,7 @@ impl Staged {
         if old.is_some() {
             self.keys.remove(n);
         }
-        old
+        old.map(|s| s.buf)
     }
 
     /// Remove every page, returning them in page order.
@@ -71,7 +85,7 @@ impl Staged {
         let keys = core::mem::take(&mut self.keys);
         let out = keys
             .into_iter()
-            .filter_map(|n| self.map.remove(n).map(|v| (n, v)))
+            .filter_map(|n| self.map.remove(n).map(|v| (n, v.buf)))
             .collect();
         self.map.clear();
         out
@@ -89,7 +103,7 @@ impl Staged {
     fn iter(&self) -> impl Iterator<Item = (&u32, &Rc<Vec<u8>>)> {
         self.keys
             .iter()
-            .filter_map(move |n| self.map.get(*n).map(|v| (n, v)))
+            .filter_map(move |n| self.map.get(*n).map(|v| (n, &v.buf)))
     }
 
     fn len(&self) -> usize {
@@ -137,52 +151,6 @@ impl UndoLog {
     }
 }
 
-/// Slots of [`FreeHints`] (a power of two).
-const HINT_SLOTS: usize = 128;
-
-/// One [`FreeHints`] slot.
-#[derive(Clone, Copy, Default)]
-struct HintSlot {
-    /// The [`FreeHints::epoch`] the slot was filled in.
-    epoch: u32,
-    pgno: u32,
-    /// The page's b-tree header (`hdr .. hdr + 8`) when the hint was taken.
-    header: [u8; 8],
-    n_free: i64,
-}
-
-/// The free space (`MemPage.nFree`) of staged b-tree pages as the b-tree
-/// layer last left them, which SQLite keeps cached with each page in its
-/// page cache. A hint is dropped by every change to its page made through
-/// the overlay (and all of them by any wholesale change), so whoever writes
-/// the page next — any cursor, on any b-tree — finds it still valid unless
-/// the page changed since. Direct-mapped by page number.
-#[derive(Clone, Default)]
-struct FreeHints {
-    /// Bumped to forget every slot at once (starts at 1 once allocated).
-    epoch: u32,
-    slots: Vec<HintSlot>,
-}
-
-impl FreeHints {
-    #[inline]
-    fn forget(&mut self, n: u32) {
-        if let Some(s) = self.slots.get_mut(n as usize & (HINT_SLOTS - 1))
-            && s.pgno == n
-        {
-            s.pgno = 0;
-        }
-    }
-
-    #[inline]
-    fn clear(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.epoch == 0 {
-            self.slots.clear();
-        }
-    }
-}
-
 /// Staged (dirty) pages plus the per-savepoint undo logs.
 #[derive(Clone, Default)]
 pub(crate) struct Overlay {
@@ -191,8 +159,6 @@ pub(crate) struct Overlay {
     undo: Vec<UndoLog>,
     /// Bumped on every change to the staged pages (see [`Overlay::generation`]).
     generation: u64,
-    /// The free space of staged b-tree pages (see [`FreeHints`]).
-    hints: FreeHints,
 }
 
 impl Overlay {
@@ -211,48 +177,44 @@ impl Overlay {
     /// replaced a later one), so a generation is never seen twice.
     pub(crate) fn bump_past(&mut self, generation: u64) {
         self.generation = self.generation.max(generation) + 1;
-        self.hints.clear();
     }
 
-    /// The free space hint of staged page `n`: its `nFree` as the b-tree
-    /// layer last left it, with the b-tree header bytes it had then (no
-    /// change to the page has gone through this overlay since).
+    /// Staged page `n` for an in-place edit by the b-tree layer: its
+    /// pre-image is recorded for the innermost savepoint first (as by
+    /// [`get_mut`](Self::get_mut)) and the change counted. The caller makes
+    /// the buffer unique (`Rc::make_mut`, which copies only when the
+    /// pre-image or a reader shares it) and leaves in
+    /// [`n_free`](StagedPage::n_free) the page's free space after the edit
+    /// (or -1); the value found there on entry describes the page before
+    /// it.
     #[inline]
-    pub(crate) fn free_hint(&self, n: u32) -> Option<([u8; 8], i64)> {
-        let s = self.hints.slots.get(n as usize & (HINT_SLOTS - 1))?;
-        (s.pgno == n && s.epoch == self.hints.epoch).then_some((s.header, s.n_free))
-    }
-
-    /// Remember `n_free` as the free space of staged page `n`, whose
-    /// b-tree header is `header` (8 bytes), until the page next changes.
-    #[inline]
-    pub(crate) fn set_free_hint(&mut self, n: u32, header: &[u8], n_free: i64) {
-        let h = &mut self.hints;
-        if h.slots.is_empty() {
-            h.slots = alloc::vec![HintSlot::default(); HINT_SLOTS];
-            h.epoch = h.epoch.max(1);
+    pub(crate) fn edit(&mut self, n: u32) -> Option<&mut StagedPage> {
+        let slot = self.pages.slot_mut(&n)?;
+        self.generation += 1;
+        if let Some(log) = self.undo.last_mut() {
+            log.record(n, || Some(Rc::clone(&slot.buf)));
         }
-        let Ok(header) = <[u8; 8]>::try_from(header) else {
-            return;
-        };
-        let epoch = h.epoch;
-        let s = &mut h.slots[n as usize & (HINT_SLOTS - 1)];
-        s.epoch = epoch;
-        s.pgno = n;
-        s.header = header;
-        s.n_free = n_free;
+        Some(slot)
     }
 
-    /// Drop the free space hint of page `n`.
+    /// The free space recorded for staged page `n` (see
+    /// [`StagedPage::n_free`]); -1 when unknown or not staged.
     #[inline]
-    pub(crate) fn forget_free_hint(&mut self, n: u32) {
-        self.hints.forget(n);
+    pub(crate) fn n_free(&self, n: u32) -> i64 {
+        self.pages.map.get(n).map_or(-1, |s| s.n_free)
+    }
+
+    /// Record `n_free` as the free space of staged page `n`.
+    #[inline]
+    pub(crate) fn set_n_free(&mut self, n: u32, n_free: i64) {
+        if let Some(s) = self.pages.slot_mut(&n) {
+            s.n_free = n_free;
+        }
     }
 
     #[inline]
     fn record(&mut self, n: u32, old: Option<Rc<Vec<u8>>>) {
         self.generation += 1;
-        self.hints.forget(n);
         if let Some(log) = self.undo.last_mut() {
             log.record(n, || old);
         }
@@ -268,13 +230,13 @@ impl Overlay {
     /// its pre-image for the innermost savepoint first. The pre-image shares
     /// the buffer (`Rc`), so the copy happens only in `Rc::make_mut`, once.
     pub(crate) fn get_mut(&mut self, n: u32) -> Option<&mut Vec<u8>> {
-        let cur = self.pages.get_mut(&n)?;
+        let cur = self.pages.slot_mut(&n)?;
         self.generation += 1;
-        self.hints.forget(n);
+        cur.n_free = -1;
         if let Some(log) = self.undo.last_mut() {
-            log.record(n, || Some(Rc::clone(cur)));
+            log.record(n, || Some(Rc::clone(&cur.buf)));
         }
-        Some(Rc::make_mut(cur))
+        Some(Rc::make_mut(&mut cur.buf))
     }
 
     /// The buffer of staged page `n` when it is unshared and empty — taken
@@ -282,12 +244,13 @@ impl Overlay {
     /// the page's pre-image — to store the edited bytes back. Counts as a
     /// change.
     pub(crate) fn get_staged_unique(&mut self, n: u32) -> Option<&mut Vec<u8>> {
-        let v = Rc::get_mut(self.pages.get_mut(&n)?)?;
+        let slot = self.pages.slot_mut(&n)?;
+        let v = Rc::get_mut(&mut slot.buf)?;
         if !v.is_empty() {
             return None;
         }
         self.generation += 1;
-        self.hints.forget(n);
+        slot.n_free = -1;
         Some(v)
     }
 
@@ -300,7 +263,6 @@ impl Overlay {
 
     /// Drop every staged page (recording pre-images for any open savepoint).
     pub(crate) fn clear(&mut self) {
-        self.hints.clear();
         if self.undo.is_empty() {
             self.generation += 1;
             self.pages.clear();
@@ -314,7 +276,6 @@ impl Overlay {
     /// Drop every staged page and every savepoint log (commit / full rollback).
     pub(crate) fn reset(&mut self) {
         self.generation += 1;
-        self.hints.clear();
         self.pages.clear();
         self.undo.clear();
     }
@@ -383,7 +344,6 @@ impl Overlay {
             return;
         }
         self.generation += 1;
-        self.hints.clear();
         while self.undo.len() > idx {
             let log = self.undo.pop().expect("checked non-empty");
             for (n, old) in log.into_entries() {

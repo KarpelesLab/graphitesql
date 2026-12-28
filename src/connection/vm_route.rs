@@ -1054,9 +1054,15 @@ impl Connection {
             return None;
         }
         let prev_write = self.write_target.replace(super::DbRef::Main);
-        // `exec_parsed`: the write lock, then the cookie check again.
+        // `exec_parsed`: the write lock, then the cookie check again (unless
+        // the lock was held through the check above already: nothing could
+        // change since).
         let r = (|| {
-            self.backend.writer()?.begin_write()?;
+            let w = self.backend.writer()?;
+            if w.holds_write_lock() {
+                return Ok(());
+            }
+            w.begin_write()?;
             self.check_schema_cookie_mut()
         })();
         if let Err(e) = r {

@@ -784,6 +784,12 @@ impl<'v> VdbeExec<'v> {
         root: u32,
         except: usize,
     ) -> Result<()> {
+        // `BTCF_Multiple` unset: no other cursor is on the b-tree.
+        if let Some(Some(c)) = self.cursors.get(except)
+            && !c.bt.multiple
+        {
+            return Ok(());
+        }
         let pg = main_pg(env.db(i_db));
         for (j, c) in self.cursors.iter_mut().enumerate() {
             if j == except {
@@ -803,6 +809,28 @@ impl<'v> VdbeExec<'v> {
             }
         }
         self.save_frame_cursors(pg, i_db, root)
+    }
+
+    /// Whether a b-tree cursor other than slot `i` is open on the b-tree
+    /// rooted at `root` of database `i_db`, in this frame or a calling one
+    /// (marking those `BTCF_Multiple`): what a cursor opening on it in slot
+    /// `i` sets its own flag to (`sqlite3BtreeCursor`).
+    fn btree_shared(&mut self, i: usize, i_db: i32, root: u32) -> bool {
+        let i_db = i_db.max(0);
+        let mut found = self.mark_frame_cursors(i_db, root);
+        for (j, c) in self.cursors.iter_mut().enumerate() {
+            if j != i
+                && let Some(c) = c.as_deref_mut()
+                && c.e_cur_type == CURTYPE_BTREE
+                && c.eph.is_none()
+                && c.bt.root == root
+                && c.i_db.max(0) == i_db
+            {
+                c.bt.multiple = true;
+                found = true;
+            }
+        }
+        found
     }
 
     /// The database of b-tree cursor `i` (0 for main and ephemeral cursors).
@@ -1412,7 +1440,9 @@ impl<'v> VdbeExec<'v> {
                     };
                     let read_only =
                         op.opcode != OP_OpenWrite && matches!(env.db(op.p3), PagerRef::Read(_));
+                    let multiple = self.btree_shared(op.p1 as usize, op.p3, root);
                     let c = self.alloc_btree_cursor(op.p1, op.p3, n_field, root, ki);
+                    c.bt.multiple = multiple;
                     c.seek_eq = op.p5 & OPFLAG_SEEKEQ != 0;
                     c.bt.bulk = op.opcode == OP_OpenWrite && op.p5 & super::OPFLAG_BULKCSR != 0;
                     // A read-only statement cannot change the b-tree under

@@ -248,6 +248,26 @@ impl<'v> VdbeExec<'v> {
         }
     }
 
+    /// Mark the b-tree cursors of the calling frames on the b-tree rooted
+    /// at `root` of database `i_db` `BTCF_Multiple` (a cursor on it is
+    /// opening): whether there are any.
+    pub(super) fn mark_frame_cursors(&mut self, i_db: i32, root: u32) -> bool {
+        let mut found = false;
+        for f in &mut self.prog.frames {
+            for c in f.cursors.iter_mut().flatten() {
+                if c.e_cur_type == super::CURTYPE_BTREE
+                    && c.eph.is_none()
+                    && c.bt.root == root
+                    && c.i_db.max(0) == i_db
+                {
+                    c.bt.multiple = true;
+                    found = true;
+                }
+            }
+        }
+        found
+    }
+
     /// The `saveAllCursors` part for the cursors of the calling frames,
     /// which share the b-trees of the running sub-program.
     pub(super) fn save_frame_cursors(

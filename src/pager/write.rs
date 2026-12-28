@@ -15,7 +15,7 @@
 //! read-your-writes consistent. It implements [`PageSource`], so the existing
 //! b-tree cursors and schema reader work over it unchanged.
 
-use super::overlay::Overlay;
+use super::overlay::{Overlay, StagedPage};
 use super::pcache::{self, PageCache};
 use super::wal::{SharedWalIndex, WalSnapshot};
 use super::{Page, PageSource};
@@ -326,6 +326,30 @@ pub struct WritePager {
     /// starts zeroed), which resets the page cache and so bumps `PRAGMA
     /// data_version` once per open: see [`PageSource::wal_opens`].
     wal_opens: Cell<u64>,
+    // Per-b-tree page epochs (fields appended at the end):
+    /// How many [`Overlay::generation`] steps were b-tree writes made by a
+    /// cursor and reported with [`note_btree_write`](Self::note_btree_write):
+    /// the generation less this counts every other change (see
+    /// [`PageSource::btree_epoch`]).
+    attributed: u64,
+    /// The overlay generation after the last reported write to a b-tree,
+    /// by root page modulo [`ROOT_GENS`] (b-trees sharing a slot share it:
+    /// a write to one only makes the cursors of the others re-read their
+    /// pages).
+    root_gens: [u64; ROOT_GENS],
+}
+
+/// Slots of [`WritePager`]'s per-b-tree write generations.
+const ROOT_GENS: usize = 64;
+
+/// A starting value for [`WritePager`]'s page epoch unique to the pager
+/// (its high half numbers the pagers), so that the epochs of two pagers
+/// never compare equal: a cursor's snapshot of one pager's pages is never
+/// taken for current on another (see [`PageSource::btree_epoch`]).
+fn fresh_epoch() -> u64 {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static PAGERS: AtomicUsize = AtomicUsize::new(1);
+    (PAGERS.fetch_add(1, Ordering::Relaxed) as u64) << 32
 }
 
 /// The type of [`WritePager`]'s virtual-table state store.
@@ -574,12 +598,14 @@ impl WritePager {
             has_content: None,
             journal_mode: JOURNAL_DELETE,
             created_fresh: false,
-            epoch: Cell::new(0),
+            epoch: Cell::new(fresh_epoch()),
             vtab_store: RefCell::default(),
             mode_epoch: Cell::new(mode_epoch),
             wal_left: Cell::new(false),
             wal_autockpt: Cell::new(DEFAULT_WAL_AUTOCHECKPOINT),
             wal_opens: Cell::new(opened),
+            attributed: 0,
+            root_gens: [0; ROOT_GENS],
         })
     }
 
@@ -681,12 +707,14 @@ impl WritePager {
             has_content: None,
             journal_mode: JOURNAL_DELETE,
             created_fresh: true,
-            epoch: Cell::new(0),
+            epoch: Cell::new(fresh_epoch()),
             vtab_store: RefCell::default(),
             mode_epoch: Cell::new(None),
             wal_left: Cell::new(false),
             wal_autockpt: Cell::new(DEFAULT_WAL_AUTOCHECKPOINT),
             wal_opens: Cell::new(0),
+            attributed: 0,
+            root_gens: [0; ROOT_GENS],
         };
         // Page 1: db header (0..100) + an empty table-leaf b-tree at offset 100.
         let mut page1 = vec![0u8; page_size as usize];
@@ -770,26 +798,58 @@ impl WritePager {
             .expect("page staged just above"))
     }
 
+    /// Page `number` staged for an in-place edit by the b-tree layer (see
+    /// [`Overlay::edit`]): staged first if needed, its pre-image recorded
+    /// for the open savepoints. The caller edits the buffer
+    /// (`Rc::make_mut`) and stores the page's free space after the edit in
+    /// [`n_free`](StagedPage::n_free) (or -1): SQLite's `MemPage.nFree`,
+    /// kept with the page.
+    #[inline]
+    pub(crate) fn edit_page(&mut self, number: u32) -> Result<&mut StagedPage> {
+        self.acquire_write_intent()?;
+        if !self.overlay.contains_key(&number) {
+            self.stage_page(number)?;
+        }
+        Ok(self.overlay.edit(number).expect("page staged just above"))
+    }
+
+    /// Stage page `number` (not staged yet) with its current bytes.
+    #[inline(never)]
+    fn stage_page(&mut self, number: u32) -> Result<()> {
+        let bytes = self.read_page(number)?;
+        self.overlay.insert(number, bytes);
+        Ok(())
+    }
+
     /// The free space the b-tree layer last recorded for staged page
-    /// `number` with [`set_free_hint`](Self::set_free_hint), and the page's
-    /// b-tree header bytes then; `None` once the page changed since.
+    /// `number` (see [`edit_page`](Self::edit_page)); -1 when unknown.
     #[inline]
-    pub(crate) fn free_hint(&self, number: u32) -> Option<([u8; 8], i64)> {
-        self.overlay.free_hint(number)
+    pub(crate) fn free_hint(&self, number: u32) -> i64 {
+        self.overlay.n_free(number)
     }
 
-    /// Record `n_free` as the free space of staged page `number`, whose
-    /// b-tree header (8 bytes) is `header`, until the page next changes
-    /// (SQLite's `MemPage.nFree` lives with the page in its cache).
+    /// Record `n_free` as the free space of staged page `number`, which the
+    /// b-tree layer just wrote, until the page next changes.
     #[inline]
-    pub(crate) fn set_free_hint(&mut self, number: u32, header: &[u8], n_free: i64) {
-        self.overlay.set_free_hint(number, header, n_free);
+    pub(crate) fn set_free_hint(&mut self, number: u32, n_free: i64) {
+        self.overlay.set_n_free(number, n_free);
     }
 
-    /// Drop the free space hint of page `number`.
+    /// The generation of the staged pages (see [`Overlay::generation`]).
     #[inline]
-    pub(crate) fn forget_free_hint(&mut self, number: u32) {
-        self.overlay.forget_free_hint(number);
+    pub(crate) fn overlay_generation(&self) -> u64 {
+        self.overlay.generation()
+    }
+
+    /// Report that the staged-page changes since generation `before` were
+    /// one write to the b-tree rooted at `root` made through a cursor, which
+    /// touched no page of another b-tree: cursors on other b-trees may then
+    /// keep the pages they hold (see [`PageSource::btree_epoch`]).
+    #[inline]
+    pub(crate) fn note_btree_write(&mut self, root: u32, before: u64) {
+        let now = self.overlay.generation();
+        self.attributed += now.wrapping_sub(before);
+        self.root_gens[root as usize % ROOT_GENS] = now;
     }
 
     /// Hand back the bytes of page `number` taken out of a
@@ -1552,6 +1612,13 @@ impl WritePager {
         self.acquire_write_intent()
     }
 
+    /// Whether this pager holds the write lock (a write transaction is
+    /// open): nothing but this connection can change the database then.
+    #[inline]
+    pub(crate) fn holds_write_lock(&self) -> bool {
+        self.held.get() >= crate::vfs::LockLevel::Reserved
+    }
+
     /// `BEGIN EXCLUSIVE`: like [`begin_write`](Self::begin_write), then — in
     /// rollback-journal mode — straight on to `EXCLUSIVE` (waiting for readers
     /// through the busy handler), as `sqlite3PagerBegin(exFlag)` does. In WAL
@@ -1564,12 +1631,20 @@ impl WritePager {
         }
     }
 
+    #[inline]
     fn acquire_write_intent(&mut self) -> Result<()> {
-        use crate::vfs::LockLevel;
-        let entry = self.held.get();
-        if entry >= LockLevel::Reserved {
+        if self.held.get() >= crate::vfs::LockLevel::Reserved {
             return Ok(());
         }
+        self.acquire_write_intent_slow()
+    }
+
+    /// [`acquire_write_intent`](Self::acquire_write_intent) without the
+    /// write lock held yet.
+    #[inline(never)]
+    fn acquire_write_intent_slow(&mut self) -> Result<()> {
+        use crate::vfs::LockLevel;
+        let entry = self.held.get();
         if entry == LockLevel::Unlocked {
             // No transaction open: `sqlite3BtreeBeginTrans` runs the busy
             // handler while the write lock is unavailable.
@@ -4519,6 +4594,19 @@ impl PageSource for WritePager {
             return None;
         }
         Some((self.overlay.generation(), self.epoch.get()))
+    }
+    #[inline]
+    fn btree_epoch(&self, root: u32) -> Option<[u64; 3]> {
+        if self.shared_view.is_some()
+            || (self.wal.get().is_none()
+                && self.held.get() < crate::vfs::LockLevel::Reserved
+                && self.read_cache_token.get().is_none())
+        {
+            return None;
+        }
+        let g = self.overlay.generation();
+        let r = self.root_gens[root as usize % ROOT_GENS];
+        Some([g.wrapping_sub(self.attributed), self.epoch.get(), r])
     }
     fn max_page_count(&self, mx_page: u32) -> Option<u32> {
         Some(self.set_max_page_count(mx_page))

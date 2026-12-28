@@ -169,6 +169,16 @@ pub trait PageSource {
         None
     }
 
+    /// [`page_epoch`](Self::page_epoch) for the pages of one b-tree, the
+    /// one rooted at `root`: two equal readings mean that no page of that
+    /// b-tree changed in between, though pages of other b-trees may have
+    /// (SQLite invalidates only the cursors of the b-tree written). The
+    /// default answers for every page.
+    fn btree_epoch(&self, root: u32) -> Option<[u64; 3]> {
+        let _ = root;
+        self.page_epoch().map(|(a, b)| [a, b, 0])
+    }
+
     /// `sqlite3PagerMaxPageCount` (`PRAGMA max_page_count`): set the page
     /// limit when `mx_page > 0` and return it. `None` for a source that
     /// never grows (the default).

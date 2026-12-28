@@ -20,7 +20,7 @@ use super::record::{
 use crate::btree::cursor::read_payload;
 use crate::btree::page::{BtreePage, PageType, Payload};
 use crate::error::{Error, Result};
-use crate::pager::{PageSource, WritePager};
+use crate::pager::{Page, PageSource, WritePager};
 use crate::value::Collation;
 use crate::vm::schema::{KEYINFO_ORDER_DESC, KeyInfo};
 use alloc::boxed::Box;
@@ -63,12 +63,14 @@ pub struct BtCursor {
     n_key: i64,
     /// `pKey`: saved index key (`None` when nothing is saved).
     p_key: Option<Vec<u8>>,
-    /// The pages below the root that `moveToRoot` last released, by depth
-    /// (`spare[d]` was at depth `d`), so that a following descent
-    /// through the same interior pages reuses them instead of fetching
-    /// them from the pager again. Only kept with
-    /// [`reuse_pages`](Self::reuse_pages).
-    spare: Vec<(BtreePage, usize)>,
+    /// The pages that `moveToRoot` last released, by depth (`spare[d]` was
+    /// at depth `d`), so that a following descent through the same pages
+    /// takes them back instead of fetching them from the pager again (each
+    /// is moved, not shared, so that a write to the page need not copy
+    /// it). Kept only while the b-tree is unchanged (see
+    /// [`epoch`](Self::epoch)), and across executions of a statement by a
+    /// recycled cursor (SQLite's page cache keeps the pages decoded).
+    spare: Vec<Option<(BtreePage, usize)>>,
     /// The leaf [`table_descend`](Self::table_descend) last reached and the
     /// keys it holds, `(pgno, lo, hi)`: the keys in `(lo, hi]` are on it
     /// (`pgno` 0: unknown). Used only with [`reuse_pages`](Self::reuse_pages)
@@ -103,16 +105,24 @@ pub struct BtCursor {
     /// one (and across executions of a statement, with the cursor object).
     wbuf: crate::btree::engine::WriteScratch,
     // Page reuse on a writable pager (field appended at the end):
-    /// The pager's [`page_epoch`](crate::pager::PageSource::page_epoch) at
-    /// the last `moveToRoot`: when it is unchanged at the next one, nothing
-    /// was written in between and the pages below the root are kept as
+    /// The pager's [`btree_epoch`](crate::pager::PageSource::btree_epoch)
+    /// of this cursor's b-tree at the last `moveToRoot` (or after the
+    /// cursor's own last write, which leaves its path valid): when it is
+    /// unchanged at the next one, no page of the b-tree was written in
+    /// between and the pages below the root are kept as
     /// [`spare`](Self::spare)s, as with [`reuse_pages`](Self::reuse_pages).
-    epoch: Option<(u64, u64)>,
+    epoch: Option<[u64; 3]>,
     // Cursor pinning (field appended at the end):
     /// `BTCF_Pinned` (`OP_CursorLock`): saving the cursor's position, which
     /// a write to its b-tree through another cursor requires, fails with
     /// `SQLITE_CONSTRAINT_PINNED`.
     pub pinned: bool,
+    // Write bookkeeping (field appended at the end):
+    /// `BTCF_Multiple`: another cursor may be open on the same b-tree, so a
+    /// write through this one must save the others first
+    /// (`saveAllCursors`). Set unless the program's cursors were checked
+    /// when this one opened.
+    pub multiple: bool,
 }
 
 /// The pages from the root to the cursor's page (`apPage[]` + `pPage`),
@@ -121,10 +131,15 @@ pub struct BtCursor {
 /// go through the ancestors' buffer.
 #[derive(Default)]
 struct PageStack {
-    /// The pages above the current one, root first.
-    anc: Vec<(BtreePage, usize)>,
+    /// The pages above the current one, root first (each `Some`: the
+    /// `Option` lets the vector trade places with a cursor's spare pages).
+    anc: Vec<Option<(BtreePage, usize)>>,
     /// The current page (`None`: the stack is empty).
     top: Option<(BtreePage, usize)>,
+    /// The rowid of the current cell of a table leaf once read
+    /// (`pCur->info.nKey` with `BTCF_ValidNKey`): forgotten whenever the
+    /// current page or cell changes.
+    top_key: core::cell::Cell<Option<i64>>,
 }
 
 impl PageStack {
@@ -135,6 +150,7 @@ impl PageStack {
 
     #[inline(always)]
     fn last_mut(&mut self) -> Option<&mut (BtreePage, usize)> {
+        self.top_key.set(None);
         self.top.as_mut()
     }
 
@@ -150,15 +166,17 @@ impl PageStack {
 
     #[inline]
     fn push(&mut self, e: (BtreePage, usize)) {
+        self.top_key.set(None);
         if let Some(t) = self.top.replace(e) {
-            self.anc.push(t);
+            self.anc.push(Some(t));
         }
     }
 
     #[inline]
     fn pop(&mut self) -> Option<(BtreePage, usize)> {
+        self.top_key.set(None);
         let t = self.top.take();
-        self.top = self.anc.pop();
+        self.top = self.anc.pop().flatten();
         t
     }
 
@@ -166,28 +184,23 @@ impl PageStack {
     fn clear(&mut self) {
         self.anc.clear();
         self.top = None;
-    }
-
-    /// Keep only the root.
-    fn truncate_to_root(&mut self) {
-        if !self.anc.is_empty() {
-            self.anc.truncate(1);
-            self.top = self.anc.pop();
-        }
+        self.top_key.set(None);
     }
 
     /// The pages above the current one, root first.
     #[inline]
-    fn ancestors(&self) -> &[(BtreePage, usize)] {
-        &self.anc
+    fn ancestors(&self) -> impl Iterator<Item = &(BtreePage, usize)> {
+        self.anc.iter().flatten()
     }
 
     /// Make `spare` the stack's pages, root first, leaving the stack empty
-    /// (the buffers trade places, so the ancestors are not moved).
-    fn move_to_spare(&mut self, spare: &mut Vec<(BtreePage, usize)>) {
+    /// (the vectors trade places, so the ancestors are not moved).
+    #[inline]
+    fn move_to_spare(&mut self, spare: &mut Vec<Option<(BtreePage, usize)>>) {
         spare.clear();
         core::mem::swap(spare, &mut self.anc);
-        spare.extend(self.top.take());
+        spare.push(self.top.take());
+        self.top_key.set(None);
     }
 }
 
@@ -213,12 +226,20 @@ impl BtCursor {
             wbuf: Default::default(),
             epoch: None,
             pinned: false,
+            multiple: true,
         }
     }
 
     /// [`new`](Self::new) reusing `self`'s page-stack allocation
     /// (a cursor slot recycled across executions of a statement).
     pub fn recycle(&mut self, root: u32, key_info: Option<Rc<KeyInfo>>) {
+        // The pages parked by `park` stay for a cursor on the same b-tree
+        // (whose epoch then tells whether they are still current: it also
+        // tells the pager apart), the rest of the state goes.
+        if root != self.root || key_info.is_none() != self.key_info.is_none() {
+            self.spare.clear();
+            self.epoch = None;
+        }
         // Field by field (every field of `new`), keeping the allocations.
         self.root = root;
         self.key_info = key_info;
@@ -228,15 +249,31 @@ impl BtCursor {
         self.stack.clear();
         self.n_key = 0;
         self.p_key = None;
-        self.spare.clear();
         self.leaf_bounds = (0, 0, 0);
         self.key_stamp = (0, 0, 0);
         self.reuse_pages = false;
         self.seek_valid = false;
         self.usable = 0;
         self.bulk = false;
-        self.epoch = None;
         self.pinned = false;
+        self.multiple = true;
+    }
+
+    /// Close the cursor for [`recycle`](Self::recycle), parking the pages
+    /// it holds as [`spare`](Self::spare)s when the pager can tell later
+    /// whether they are still current (see [`epoch`](Self::epoch)).
+    pub fn park(&mut self) {
+        if self.epoch.is_some() && !self.stack.is_empty() {
+            self.stack.move_to_spare(&mut self.spare);
+        } else {
+            self.stack.clear();
+            self.spare.clear();
+        }
+        self.seek_valid = false;
+        self.leaf_bounds = (0, 0, 0);
+        self.p_key = None;
+        self.e_state = CURSOR_INVALID;
+        self.at_last = false;
     }
 
     /// Whether this cursor is on a table (intkey) b-tree.
@@ -320,23 +357,36 @@ impl BtCursor {
                 self.e_state = CURSOR_INVALID;
                 return Ok(false);
             }
-            let root = self.load(pg, self.root)?;
+            // The pages parked by an earlier execution, if the b-tree has
+            // not changed since.
+            let now = pg.btree_epoch(self.root);
+            let parked = match self.spare.first_mut() {
+                Some(slot) if now.is_some() && now == self.epoch => slot.take(),
+                _ => None,
+            };
+            let root = match parked {
+                Some((p, _)) if p.number() == self.root => p,
+                _ => {
+                    self.spare.clear();
+                    self.load(pg, self.root)?
+                }
+            };
             self.stack.push((root, 0));
             self.usable = pg.usable_size();
-            if !self.reuse_pages {
-                self.epoch = pg.page_epoch();
-            }
+            self.epoch = now;
         } else if self.reuse_pages {
             self.keep_spares();
         } else {
-            // On a writable pager the pages below the root are kept only
-            // while nothing has been written since they were read.
-            let now = pg.page_epoch();
+            // On a writable pager the pages are kept only while nothing has
+            // been written to the b-tree since they were read.
+            let now = pg.btree_epoch(self.root);
             if now.is_some() && now == self.epoch {
                 self.keep_spares();
             } else {
                 self.spare.clear();
-                self.stack.truncate_to_root();
+                self.stack.clear();
+                let root = self.load(pg, self.root)?;
+                self.stack.push((root, 0));
                 self.epoch = now;
             }
         }
@@ -361,12 +411,11 @@ impl BtCursor {
     }
 
     /// Back to the root, keeping the pages of the path as
-    /// [`spare`](Self::spare)s (`spare[d]` the page at depth `d`): the
-    /// stack and the spare list trade places, so nothing is moved.
+    /// [`spare`](Self::spare)s (`spare[d]` the page at depth `d`).
     #[inline]
     fn keep_spares(&mut self) {
         self.stack.move_to_spare(&mut self.spare);
-        let root = self.spare[0].0.clone();
+        let root = self.spare[0].take().expect("the root").0;
         self.stack.push((root, 0));
     }
 
@@ -375,8 +424,10 @@ impl BtCursor {
         if self.stack.len() >= BTCURSOR_MAX_DEPTH {
             return Err(corrupt("b-tree too deep"));
         }
-        let reused = match self.spare.get(self.stack.len()) {
-            Some((p, _)) if p.number() == pgno => Some(p.clone()),
+        let reused = match self.spare.get_mut(self.stack.len()) {
+            Some(slot) if slot.as_ref().is_some_and(|(p, _)| p.number() == pgno) => {
+                slot.take().map(|(p, _)| p)
+            }
             _ => None,
         };
         let child = match reused {
@@ -591,10 +642,7 @@ impl BtCursor {
             let cur = if self.reuse_pages && s_pgno == pgno && s_ix == ix {
                 s_key
             } else {
-                match self.page().table_key(ix) {
-                    Some(k) => k,
-                    None => self.page().table_leaf_rowid(ix)?,
-                }
+                self.integer_key()?
             };
             if cur == int_key {
                 return Ok(0);
@@ -663,6 +711,9 @@ impl BtCursor {
                 self.key_stamp = (p.number(), idx as usize, int_key);
             }
             self.set_ix(idx as usize);
+            if c == 0 {
+                self.stack.top_key.set(Some(int_key));
+            }
             return Ok(c);
         }
         let n = p.num_cells();
@@ -718,6 +769,9 @@ impl BtCursor {
                         self.key_stamp = (p.number(), idx as usize, int_key);
                     }
                     self.set_ix(idx as usize);
+                    if c == 0 {
+                        self.stack.top_key.set(Some(int_key));
+                    }
                     self.leaf_bounds = (pgno, lo, hi);
                     return Ok(c);
                 }
@@ -832,10 +886,7 @@ impl BtCursor {
     /// right-most child.
     #[inline]
     fn on_last_page(&self) -> bool {
-        self.stack
-            .ancestors()
-            .iter()
-            .all(|(p, ix)| *ix >= p.num_cells())
+        self.stack.ancestors().all(|(p, ix)| *ix >= p.num_cells())
     }
 
     /// `sqlite3BtreeIndexMoveto`: position near `key`; returns `*pRes`.
@@ -953,10 +1004,14 @@ impl BtCursor {
     /// `sqlite3BtreeIntegerKey`: the rowid at the cursor (table b-tree).
     #[inline(always)]
     pub fn integer_key(&self) -> Result<i64> {
+        if let Some(k) = self.stack.top_key.get() {
+            return Ok(k);
+        }
         let p = self.page();
         if p.page_type() == PageType::LeafTable
             && let Some(k) = p.table_key(self.ix())
         {
+            self.stack.top_key.set(Some(k));
             return Ok(k);
         }
         p.table_leaf_rowid(self.ix())
@@ -1127,11 +1182,23 @@ impl BtCursor {
         Ok(())
     }
 
-    /// The cursor's page stack as a write path (`apPage[]` / `aiIdx[]`),
-    /// the last index moved past the current cell when the new entry goes
-    /// after it (`sqlite3BtreeInsert`: `if( loc<0 && pPage->nCell>0 )
-    /// idx = ++pCur->ix`).
-    fn write_path(&mut self, loc: i32) -> crate::btree::engine::Path {
+    /// Where a write at seek result `loc` lands: the cursor's page and cell
+    /// index (`pPage` / `ix`), the index moved past the current cell when
+    /// the new entry goes after it (`sqlite3BtreeInsert`: `if( loc<0 &&
+    /// pPage->nCell>0 ) idx = ++pCur->ix`); the root when the cursor holds
+    /// no page.
+    #[inline]
+    fn write_leaf(&self, loc: i32) -> (u32, usize) {
+        match self.stack.last() {
+            None => (self.root, 0),
+            Some((p, ix)) => (p.number(), *ix + usize::from(loc < 0 && p.num_cells() > 0)),
+        }
+    }
+
+    /// The write path (`apPage[]` / `aiIdx[]`) of a write at `leaf`: the
+    /// pages on the cursor's stack, root first (the cursor's own page,
+    /// [`write_leaf`](Self::write_leaf), already popped off), then `leaf`.
+    fn write_path(&mut self, leaf: (u32, usize)) -> crate::btree::engine::Path {
         let mut path = core::mem::take(&mut self.wbuf.path);
         path.clear();
         for (p, ix) in self.stack.ancestors() {
@@ -1140,16 +1207,37 @@ impl BtCursor {
         if let Some((p, ix)) = self.stack.last() {
             path.push((p.number(), *ix));
         }
-        if path.is_empty() {
-            path.push((self.root, 0));
-        } else if loc < 0
-            && let Some((p, _)) = self.stack.last()
-            && p.num_cells() > 0
-            && let Some(last) = path.last_mut()
-        {
-            last.1 += 1;
-        }
+        path.push(leaf);
         path
+    }
+
+    /// Whether the pages this cursor holds are current as of now: the
+    /// b-tree has not been written since they were read (see
+    /// [`epoch`](Self::epoch)).
+    #[inline]
+    fn path_current(&self, wp: &WritePager) -> bool {
+        self.epoch.is_some() && self.epoch == wp.btree_epoch(self.root)
+    }
+
+    /// After a write of this cursor that left its b-tree balanced as it
+    /// was (only the cursor's page changed, the page `wbuf.page` holds when
+    /// the write gave it back): the cursor's page again, its ancestors
+    /// still being current. When they were current before the write
+    /// (`current`), the cursor stays current: nothing else changed.
+    fn after_write(&mut self, wp: &WritePager, pgno: u32, current: bool) -> Result<BtreePage> {
+        let page = match self.wbuf.page.take() {
+            Some(buf) => match BtreePage::parse_kind(Page::from_rc(pgno, buf), self.is_intkey()) {
+                Some(p) => p,
+                None => self.load(wp, pgno)?,
+            },
+            None => self.load(wp, pgno)?,
+        };
+        // A spare at the depth of the page may be its old image.
+        self.spare.truncate(self.stack.len());
+        if current {
+            self.epoch = wp.btree_epoch(self.root);
+        }
+        Ok(page)
     }
 
     /// Whether a seek result `loc` (from the last seek of this valid table
@@ -1219,28 +1307,46 @@ impl BtCursor {
             None if on_key => 0,
             None => self.table_moveto(&*wp, key, false)?,
         };
-        let mut path = self.write_path(loc);
+        let leaf = self.write_leaf(loc);
         let exists = loc == 0 && self.stack.last().is_some_and(|(p, _)| p.num_cells() > 0);
         let at_last = self.at_last && loc < 0;
-        let (pgno, idx) = *path.last().expect("write path");
+        let current = self.path_current(wp);
+        let gen0 = wp.overlay_generation();
         // Release the page before editing it, so the pager need not copy it.
         self.stack.pop();
-        let balanced = crate::btree::engine::insert_with(
+        self.wbuf.page = None;
+        let balanced = if crate::btree::engine::insert_leaf(
             wp,
-            &mut path,
+            leaf,
             exists,
             on_key,
             Some(key),
             payload,
-            self.bulk,
             &mut self.wbuf,
-        );
-        self.wbuf.path = path;
-        if balanced? {
+        )? {
+            false
+        } else {
+            let mut path = self.write_path(leaf);
+            let r = crate::btree::engine::insert_general(
+                wp,
+                &mut path,
+                exists,
+                on_key,
+                Some(key),
+                payload,
+                self.bulk,
+                &mut self.wbuf,
+            );
+            self.wbuf.path = path;
+            r?
+        };
+        wp.note_btree_write(self.root, gen0);
+        if balanced {
             self.save_key(key, None);
         } else {
-            let page = self.load(&*wp, pgno)?;
-            self.stack.push((page, idx));
+            let page = self.after_write(wp, leaf.0, current)?;
+            self.stack.push((page, leaf.1));
+            self.stack.top_key.set(Some(key));
             self.e_state = CURSOR_VALID;
             self.at_last = at_last;
             self.skip_next = 0;
@@ -1255,12 +1361,12 @@ impl BtCursor {
     fn stay_after_delete(
         &mut self,
         wp: &WritePager,
-        pgno: u32,
-        idx: usize,
+        (pgno, idx): (u32, usize),
+        current: bool,
         rowid: i64,
         key: Option<&[u8]>,
     ) -> Result<()> {
-        let page = self.load(wp, pgno)?;
+        let page = self.after_write(wp, pgno, current)?;
         let n = page.num_cells();
         if n == 0 {
             self.save_key(rowid, key);
@@ -1284,17 +1390,34 @@ impl BtCursor {
         if self.e_state != CURSOR_VALID || self.stack.is_empty() {
             return Err(corrupt("delete from an invalid cursor"));
         }
-        let mut path = self.write_path(0);
-        let (pgno, idx) = *path.last().expect("write path");
-        self.stack.pop();
-        let kept = crate::btree::engine::delete_with(wp, &mut path, &mut self.wbuf);
-        self.wbuf.path = path;
-        if kept? {
-            self.stay_after_delete(wp, pgno, idx, rowid, None)
+        let leaf = self.write_leaf(0);
+        if self.delete_entry(wp, leaf)? {
+            let current = core::mem::take(&mut self.wbuf.current);
+            self.stay_after_delete(wp, leaf, current, rowid, None)
         } else {
             self.save_key(rowid, None);
             Ok(())
         }
+    }
+
+    /// `sqlite3BtreeDelete` of the entry at `leaf` (the cursor's page and
+    /// cell, popped off the stack here): whether the page kept its place
+    /// in the tree, with the cursor's ancestors.
+    fn delete_entry(&mut self, wp: &mut WritePager, leaf: (u32, usize)) -> Result<bool> {
+        self.wbuf.current = self.path_current(wp);
+        let gen0 = wp.overlay_generation();
+        self.stack.pop();
+        self.wbuf.page = None;
+        let kept = if crate::btree::engine::delete_leaf(wp, leaf, &mut self.wbuf)? {
+            true
+        } else {
+            let mut path = self.write_path(leaf);
+            let r = crate::btree::engine::delete_general(wp, &mut path, &mut self.wbuf);
+            self.wbuf.path = path;
+            r?
+        };
+        wp.note_btree_write(self.root, gen0);
+        Ok(kept)
     }
 
     /// `sqlite3BtreeInsert` on an index b-tree: insert the key `record`
@@ -1331,26 +1454,43 @@ impl BtCursor {
             self.save_key(0, Some(record));
             return Ok(());
         };
-        let mut path = self.write_path(loc);
+        let leaf = self.write_leaf(loc);
         let exists = loc == 0 && self.stack.last().is_some_and(|(p, _)| p.num_cells() > 0);
-        let (pgno, idx) = *path.last().expect("write path");
+        let current = self.path_current(wp);
+        let gen0 = wp.overlay_generation();
         self.stack.pop();
-        let balanced = crate::btree::engine::insert_with(
+        self.wbuf.page = None;
+        let balanced = if crate::btree::engine::insert_leaf(
             wp,
-            &mut path,
+            leaf,
             exists,
             false,
             None,
             record,
-            self.bulk,
             &mut self.wbuf,
-        );
-        self.wbuf.path = path;
-        if balanced? {
+        )? {
+            false
+        } else {
+            let mut path = self.write_path(leaf);
+            let r = crate::btree::engine::insert_general(
+                wp,
+                &mut path,
+                exists,
+                false,
+                None,
+                record,
+                self.bulk,
+                &mut self.wbuf,
+            );
+            self.wbuf.path = path;
+            r?
+        };
+        wp.note_btree_write(self.root, gen0);
+        if balanced {
             self.save_key(0, Some(record));
         } else {
-            let page = self.load(&*wp, pgno)?;
-            self.stack.push((page, idx));
+            let page = self.after_write(wp, leaf.0, current)?;
+            self.stack.push((page, leaf.1));
             self.e_state = CURSOR_VALID;
             self.at_last = at_last;
             self.seek_valid = at_last;
@@ -1377,13 +1517,10 @@ impl BtCursor {
             self.save_key(0, Some(record));
             return Ok(found);
         }
-        let mut path = self.write_path(0);
-        let (pgno, idx) = *path.last().expect("write path");
-        self.stack.pop();
-        let kept = crate::btree::engine::delete_with(wp, &mut path, &mut self.wbuf);
-        self.wbuf.path = path;
-        if kept? {
-            self.stay_after_delete(wp, pgno, idx, 0, Some(record))?;
+        let leaf = self.write_leaf(0);
+        if self.delete_entry(wp, leaf)? {
+            let current = core::mem::take(&mut self.wbuf.current);
+            self.stay_after_delete(wp, leaf, current, 0, Some(record))?;
         } else {
             self.save_key(0, Some(record));
         }
@@ -1775,7 +1912,12 @@ impl VdbeCursor {
     /// ephemeral database, sorter rows, large buffers) while keeping its
     /// small buffers for [`recycle`](Self::recycle).
     pub fn release(&mut self) {
-        self.bt.clear();
+        // The pages of a database that goes with the cursor are not kept.
+        if self.eph.is_some() {
+            self.bt.clear();
+        } else {
+            self.bt.park();
+        }
         self.row.page = None;
         if self.row.buf.capacity() > 4096 {
             self.row.buf = Vec::new();
