@@ -30,8 +30,8 @@ grammar sweep (`tests/parser_parity.rs`) and SQLite's own TCL suite
 - **No `unsafe` in the engine.** `#![deny(unsafe_code)]`; the only `unsafe` is
   in the opt-in FFI shims `src/capi.rs` and `src/wasm.rs`.
 - **`no_std` + `alloc` is the baseline.** `std` is an additive feature.
-- **Zero dependencies in the default build** (the opt-in in-house
-  `timezone-data` crate is the one exception).
+- **In-house dependencies only:** `oscall` (with `std`, for OS file locks)
+  and the opt-in `timezone-data`; the `no_std` build has none.
 - **The VFS is the only I/O boundary.**
 - **Compatibility is verified, not assumed.** Every feature lands with a
   differential test against the pinned `sqlite3` 3.55.0 CLI, and anything
@@ -43,8 +43,8 @@ grammar sweep (`tests/parser_parity.rs`) and SQLite's own TCL suite
 
 ## 3. Remaining work
 
-State as of 2026-12-24: one engine on SQLite's bytecode; every TCL-suite case
-and every grammar-sweep case on the CI seeds matches sqlite3 3.55.0; pages,
+State as of 2026-12-28: one engine on SQLite's bytecode; every TCL-suite case
+and every grammar-sweep case (seeds 1-59) matches sqlite3 3.55.0; pages,
 WAL frames and journals are byte-identical; SQLite's byte-range lock protocol
 (through the in-house `oscall` crate) lets graphitesql and sqlite3 processes
 share rollback-journal databases; the nightly multi-process Stress workflow
@@ -52,11 +52,11 @@ passes; Linux release CLIs are static, libc-free `fullrust` builds.
 
 ### 3.1 Performance
 
-- **speedtest1** *(M)* — ≈1.0-1.1x SQLite's wall time, ≈1.4x its user
-  cycles. Read-only and LIKE tests are at or near parity; bulk-write tests
-  (180, 190, 230, 250, 290, 300, 520) are 2.3-2.8x SQLite's instructions:
-  b-tree insert/balance, cursor seeks after writes, per-cursor free-space
-  cache, journal re-reads *(in progress)*.
+- **speedtest1** *(M)* — ≈0.8-1.0x SQLite's wall time, ≈1.47x its user
+  instructions. Read-only and LIKE tests are at or near parity; bulk-write
+  tests are 1.6-2.1x SQLite's instructions: per-statement overhead
+  (execution state rebuilt each run), b-tree rebalance/defragment, index
+  seeks, the autocommit lock path *(in progress)*.
 
 ### 3.2 Storage
 
@@ -67,19 +67,14 @@ passes; Linux release CLIs are static, libc-free `fullrust` builds.
   `oscall` API for atomic access to a shared read-write file mapping.
   Until then a graphitesql WAL writer gets BUSY while a sqlite3 WAL
   connection is open, and sqlite3 cannot see graphitesql's WAL readers.
-- `open` reads the schema eagerly, so it waits (up to 5 s) while another
-  process holds PENDING/EXCLUSIVE; SQLite defers this to the first statement.
 - macOS: whether `oscall`'s OFD locks conflict with sqlite3's POSIX record
-  locks is unverified (Linux is verified).
+  locks is unverified (Linux is verified) *(CI check in progress)*.
 
 ### 3.3 Extensions
 
-- **Sessions** — no changeset iterator API (`sqlite3changeset_start*`);
-  streamed input is read whole before processing; `Changegroup` lacks
-  patchsets and schema checks *(in progress)*.
-- **Authorizer** — connect-time callbacks of a virtual table land after the
-  outer statement's instead of among them; DENY on FTS internal statements
-  is ignored *(in progress)*.
+- **Authorizer** — FTS5 'rebuild' with every read denied reports a
+  different error; FTS5 `ORDER BY rank` with an ignored read; FTS3
+  `INSERT … RETURNING` row order vs authorizer calls *(in progress)*.
 - **`unicode` feature** — opt-in full-Unicode `upper()`/`lower()`/`LIKE`
   folding (kept by decision; the default build folds ASCII only, like
   sqlite3).
@@ -92,9 +87,9 @@ passes; Linux release CLIs are static, libc-free `fullrust` builds.
 ### 3.5 Testing
 
 - A coverage-guided fuzzer once a no-dependency path exists (today:
-  `tests/fuzz_corruption.rs`, `tests/fuzz_sql.rs`).
-- The grammar sweep on seeds outside CI's fifteen still finds ≈15
-  error-order/caret divergences over 30 seeds *(in progress)*.
+  `tests/fuzz_corruption.rs`, `tests/fuzz_sql.rs`; long campaign
+  *in progress*).
+- The CLI's `.scanstats on` *(in progress)*.
 
 ### 3.6 Decisions
 
