@@ -313,8 +313,8 @@ fn deep_shapes_match_sqlite_limits() {
     // Shapes whose one-past-the-limit form an optimized build rejects for its
     // native-stack budget while still parsing, before reaching SQLite's own
     // limit: each nesting level is a whole SELECT (`subqfrom`) or a function
-    // call / CAST / IN / CASE frame chain of about 2 KiB.
-    const PREEMPTED: &[&str] = &["subqfrom", "abs", "cast", "in", "caseelse"];
+    // call / CAST / IN frame chain of about 2 KiB.
+    const PREEMPTED: &[&str] = &["subqfrom", "abs", "cast", "in"];
     let mut budget_errors = Vec::new();
     let mut preempted = Vec::new();
     for (name, limit, make) in shapes() {

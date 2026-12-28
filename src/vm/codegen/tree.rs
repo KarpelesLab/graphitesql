@@ -277,14 +277,14 @@ impl Expr {
     /// `exprSetHeight`), the node does not take the `EP_HasFunc` of its
     /// operand: a function under a COLLATE leaves the tree above it
     /// without it (so a constant is factored into the initialization code,
-    /// not an `OP_Once`). `EP_Subquery` is kept (C drops it too): DELETE
-    /// reads it at the root of its WHERE for `NC_Subquery`.
+    /// not an `OP_Once`), nor its `EP_Subquery` (so a binary operator
+    /// whose operand is `(SELECT …) COLLATE x` codes it like a plain value).
     pub fn add_collate(e: Expr, z: &str) -> Expr {
         Expr {
             op: TK_COLLATE,
             i_agg: -1,
             u_token: Some(z.into()),
-            flags: EP_Collate | EP_Skip | (e.flags & EP_Subquery),
+            flags: EP_Collate | EP_Skip,
             p_left: Some(Box::new(e)),
             ..Expr::default()
         }

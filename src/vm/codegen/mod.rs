@@ -500,8 +500,15 @@ impl Parse {
         if enc > 1 {
             apply_enc(&mut self.v, enc);
         }
-        self.v.scan = crate::vm::vdbe::scanstatus::ScanState::build(&self.v.a_op, &self.v.a_scan)
-            .map(Rc::new);
+        // The instruction counters exist whenever the scan status is
+        // compiled in, with or without a loop to report.
+        if crate::vm::planner::where_::is_stmt_scanstatus(&self) {
+            self.v.scan = Some(Rc::new(crate::vm::vdbe::scanstatus::ScanState::build(
+                &self.v.a_op,
+                &self.v.a_sub,
+                &self.v.a_scan,
+            )));
+        }
         Ok(self.v)
     }
 }

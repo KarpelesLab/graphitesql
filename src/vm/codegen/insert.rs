@@ -1139,6 +1139,9 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
             for e in &rows[0] {
                 v.push(expr_from_ast(e, &mut p.vars)?);
             }
+            // The `values` reduction's sqlite3SelectNew took a select id
+            // (after the row's subqueries) before sqlite3Insert unpacked it.
+            super::subquery::next_sel_id(p);
             InsertData::List(Some(v))
         }
         ast::InsertSource::Values(rows) if rows.len() > 1 => {
@@ -1172,6 +1175,7 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
                     v.push(expr_from_ast(expr, &mut p.vars)?);
                 }
             }
+            super::subquery::next_sel_id(p);
             InsertData::List(Some(v))
         }
         ast::InsertSource::Select(sel) => {

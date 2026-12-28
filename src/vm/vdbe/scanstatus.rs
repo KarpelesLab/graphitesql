@@ -19,7 +19,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-use super::{P4, VdbeOp};
+use super::{P4, SubProgram, VdbeOp};
 use crate::vm::opcodes::{OPCODE_PROPERTY, OPFLG_NCYCLE};
 
 /// `struct ScanStatus` (vdbeInt.h): one entry of `Vdbe.aScan[]`.
@@ -57,12 +57,18 @@ struct Entry {
 }
 
 /// The scan status of a compiled program: its entries and the run count
-/// of each top-level instruction (accumulated over executions until
-/// [`reset`](Self::reset), like `aOp[].nExec`).
+/// of each instruction (accumulated over executions until
+/// [`reset`](Self::reset), like `aOp[].nExec`): the top-level program's,
+/// then those of its trigger sub-programs in EXPLAIN listing order.
 #[derive(Debug, Default)]
 pub struct ScanState {
     entries: Vec<Entry>,
     n_exec: Vec<Cell<u64>>,
+    /// The number of top-level instructions (the head of `n_exec`).
+    n_op: usize,
+    /// The offset in `n_exec` of each sub-program's instructions, by its
+    /// `P4::SubProgram` index (`usize::MAX`: not reachable, not counted).
+    sub_base: Vec<usize>,
 }
 
 /// One loop of [`ScanState::entries`], with the values of every
@@ -91,10 +97,32 @@ pub struct ScanStatusEntry {
 
 impl ScanState {
     /// Resolve the entries of `a_scan` against the finished program
-    /// `a_op` (`None` when there are none).
-    pub fn build(a_op: &[VdbeOp], a_scan: &[ScanStatus]) -> Option<ScanState> {
-        if a_scan.is_empty() {
-            return None;
+    /// `a_op` (with its sub-programs `a_sub`).
+    pub fn build(a_op: &[VdbeOp], a_sub: &[SubProgram], a_scan: &[ScanStatus]) -> ScanState {
+        // The sub-programs in the order sqlite3VdbeNextOpcode lists them.
+        let mut sub_base = alloc::vec![usize::MAX; a_sub.len()];
+        let mut order: Vec<usize> = Vec::new();
+        let mut n = a_op.len();
+        let mut k = 0;
+        loop {
+            let ops = if k == 0 {
+                a_op
+            } else {
+                match order.get(k - 1) {
+                    Some(&i) => &a_sub[i].a_op[..],
+                    None => break,
+                }
+            };
+            for op in ops {
+                if let P4::SubProgram(i) = op.p4
+                    && sub_base.get(i) == Some(&usize::MAX)
+                {
+                    sub_base[i] = n;
+                    n += a_sub[i].a_op.len();
+                    order.push(i);
+                }
+            }
+            k += 1;
         }
         let entries = a_scan
             .iter()
@@ -143,13 +171,26 @@ impl ScanState {
                 }
             })
             .collect();
-        Some(ScanState {
+        ScanState {
             entries,
-            n_exec: (0..a_op.len()).map(|_| Cell::new(0)).collect(),
-        })
+            n_exec: (0..n).map(|_| Cell::new(0)).collect(),
+            n_op: a_op.len(),
+            sub_base,
+        }
     }
 
-    /// Count one run of top-level instruction `pc` (`pOp->nExec++`).
+    /// The offset of the counters of the program running: the top-level
+    /// one (`None`) or sub-program `sub` (`None` if it is not counted).
+    #[inline]
+    pub fn base(&self, sub: Option<usize>) -> Option<usize> {
+        match sub {
+            None => Some(0),
+            Some(i) => self.sub_base.get(i).copied().filter(|&b| b != usize::MAX),
+        }
+    }
+
+    /// Count one run of instruction `pc` (`pOp->nExec++`), an index into
+    /// the counters (`base(…) + address`); an out-of-range one is ignored.
     #[inline]
     pub fn hit(&self, pc: usize) {
         if let Some(c) = self.n_exec.get(pc) {
@@ -180,7 +221,10 @@ impl ScanState {
     /// `sqlite3_stmt_scanstatus_v2(p, -1, SQLITE_SCANSTAT_NCYCLE)`: the
     /// cycles of the whole statement.
     pub fn total_cycles(&self) -> i64 {
-        self.n_exec.iter().map(|c| c.get() as i64).sum()
+        self.n_exec[..self.n_op]
+            .iter()
+            .map(|c| c.get() as i64)
+            .sum()
     }
 
     /// Every entry (`SQLITE_SCANSTAT_COMPLEX`), or only those that name a
@@ -236,10 +280,11 @@ pub struct ScanStatusReport {
     pub entries: Vec<ScanStatusEntry>,
     /// `sqlite3_stmt_scanstatus_v2(p, -1, SQLITE_SCANSTAT_NCYCLE, …)`.
     pub total_cycles: i64,
-    /// `aOp[i].nExec`: the run count of each top-level instruction, by
-    /// address (the `nexec` column of the `bytecode()` table and of the
-    /// shell's `.scanstats vm`). An instruction's cycles are its run count
-    /// here (see the module docs).
+    /// `aOp[i].nExec`: the run count of each instruction in EXPLAIN listing
+    /// order — the top-level program's, by address, then those of each
+    /// trigger sub-program (the `nexec` column of the `bytecode()` table
+    /// and of the shell's `.scanstats vm`). An instruction's cycles are its
+    /// run count here (see the module docs).
     pub n_exec: Vec<u64>,
 }
 

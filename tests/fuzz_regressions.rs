@@ -393,3 +393,82 @@ fn and_fold_blocked_by_infix_functions() {
         ",
     );
 }
+
+/// A COLLATE node does not carry its operand's `EP_Subquery` (C's
+/// `sqlite3ExprAddCollateToken`): `(SELECT …) | ((SELECT …) COLLATE x)`
+/// computes the collated (right) operand first, which also decides which
+/// "misuse of aggregate" is raised; DELETE reads `NC_Subquery` instead.
+#[test]
+fn collate_drops_subquery_flag() {
+    assert_same(
+        "collate-subquery-order",
+        "CREATE TABLE t0(c0, c1, c2);
+         CREATE TABLE t1(a INTEGER PRIMARY KEY, b);
+         EXPLAIN SELECT 1 FROM t0 AS a2 WHERE (SELECT abs(a2.c1) FROM t0 AS a3) | ((SELECT abs(a2.c2) FROM t0 AS a3) COLLATE RTRIM);
+         SELECT 1 FROM t0 AS a2 WHERE EXISTS (SELECT 1 FROM t0 AS a3 GROUP BY a3.c0 HAVING total(a2.c1) > '10') | ((SELECT count(a2.c1) FROM t0 AS a3) COLLATE RTRIM);
+         SELECT 1 FROM t0 AS a2 WHERE (SELECT total(a2.c1) FROM t0 AS a3) | ((SELECT count(a2.c1) FROM t0 AS a3) COLLATE RTRIM);
+         SELECT 1 FROM t0 AS a2 WHERE ((SELECT total(a2.c1) FROM t0 AS a3) COLLATE RTRIM) | ((SELECT count(a2.c1) FROM t0 AS a3));
+         SELECT 1 FROM t0 AS a2 WHERE nullif((SELECT max(a2.c0) FROM t0 AS a6), 1) <> ((a2.c1 IN (SELECT sum(a2.c1) FROM t0 AS a3)) COLLATE NOCASE);
+         EXPLAIN DELETE FROM t0 WHERE ((SELECT max(b) FROM t1) COLLATE NOCASE) = c0;
+         EXPLAIN DELETE FROM t0 WHERE c1 IN (SELECT b FROM t1) COLLATE NOCASE;
+         EXPLAIN DELETE FROM t0 WHERE c1 = 3 AND (EXISTS (SELECT 1 FROM t1 WHERE a=c2) COLLATE BINARY);
+         EXPLAIN UPDATE t0 SET c1=1 WHERE ((SELECT max(b) FROM t1) COLLATE NOCASE) = c0;
+        ",
+    );
+}
+
+/// `iif()` / `if()` stay function calls (`INLINEFUNC_iif`, coded as a CASE),
+/// so they carry `EP_HasFunc`: `iif(…) IN (…) AND 0` is not folded at parse
+/// time and the names inside are still resolved.
+#[test]
+fn iif_is_a_function_call() {
+    assert_same(
+        "iif-hasfunc",
+        "CREATE TABLE t0(a, b, c);
+         INSERT INTO t0 VALUES (1, 2, 3), (NULL, 0, 'x');
+         SELECT iif(a, b, c), iif(a, b), if(a, b, c, a, b), iif(1, 'a', abs(-9223372036854775808)) FROM t0;
+         SELECT 1 FROM t0 WHERE iif(a, b, c) IN (1, 2) AND 0;
+         SELECT 1 FROM t0 WHERE iif(a, nosuch, c) IN (1, 2) AND 0;
+         EXPLAIN SELECT 1 FROM t0 WHERE iif(a, b, c) IN (SELECT b FROM t0) AND 0;
+         EXPLAIN SELECT iif(a, b, c), iif(1, 2, 3) FROM t0 WHERE iif(a, 1, 0);
+         SELECT iif(1);
+         SELECT iif(a, b) OVER () FROM t0;
+         SELECT (SELECT ('' COLLATE NOCASE) FROM t0 AS a3 WHERE ((iif(-9223372036854775808, a3.b, a3.a) IN (SELECT DISTINCT max((a2.b GLOB '*b*')) FROM t0 AS a5 LIMIT 1)) AND ('b' IS NULL))), -1 FROM t0 AS a2;
+        ",
+    );
+}
+
+/// A single-row `VALUES` of an INSERT takes a select id (parse.y's
+/// `sqlite3SelectNew`) before it is unpacked: the subqueries of the upsert,
+/// of RETURNING and of later trigger steps are numbered after it.
+#[test]
+fn insert_values_takes_a_select_id() {
+    assert_same(
+        "insert-values-selid",
+        "CREATE TABLE t2(x UNIQUE, y);
+         CREATE TABLE t3(p, q);
+         CREATE TABLE log(m, n);
+         EXPLAIN QUERY PLAN INSERT INTO t2 VALUES(1, 2) ON CONFLICT(x) DO UPDATE SET y = (SELECT max(q) FROM t3);
+         EXPLAIN QUERY PLAN INSERT INTO t2 VALUES((SELECT 1 FROM t3), 2) ON CONFLICT(x) DO UPDATE SET y = 5 WHERE y IN (SELECT q FROM t3);
+         EXPLAIN QUERY PLAN INSERT INTO t2 VALUES(1, 2) RETURNING (SELECT max(q) FROM t3), x IN (SELECT p FROM t3);
+         CREATE TRIGGER tr AFTER INSERT ON t2 BEGIN
+           INSERT INTO log VALUES ('ins', 5);
+           INSERT INTO log SELECT 'z', 1 WHERE new.x IN (SELECT p FROM t3);
+         END;
+         EXPLAIN INSERT INTO t2 VALUES(1, 2);
+        ",
+    );
+}
+
+/// A misuse-of-aggregate query and a "no such column" query from the
+/// fuzzer (the error raised last / first must be SQLite's).
+#[test]
+fn fuzz_r28_error_order() {
+    assert_same(
+        "r28-errors",
+        "CREATE TABLE t0(c0 REAL, c1  DEFAULT -1);
+         SELECT NOT ((a0.c0 IS c0)), max((4294967296 GLOB '[a-c]*'), (c0 IN ('1.5', 1e3))), (quote(0) IN (SELECT (a0.c1 COLLATE NOCASE) FROM t0 AS a1 WHERE (EXISTS (SELECT a4.c0, avg(a0.c0), min(x''), total((a1.c1 IS NULL)) FROM t0 AS a2 LEFT JOIN t0 AS a3 ON round(a2.c1, a3.c0) CROSS JOIN t0 AS a4 WHERE (((EXISTS (SELECT DISTINCT a5.c0, a5.c1, group_concat((a4.c0 NOT IN (SELECT CAST(trim(a0.c1) AS REAL) FROM t0 AS a7 WHERE a7.c0)), ','), count(*), count(*) FROM t0 AS a5 CROSS JOIN t0 AS a6 WHERE (+((8 NOT BETWEEN a0.c1 AND 100)) IS (CAST(a6.c1 AS REAL) COLLATE BINARY)) GROUP BY a5.c0, a5.c1 HAVING max(CAST(a2.c1 AS NUMERIC)) > -1 ORDER BY 1, 2, 3 DESC, 4 DESC, 5)) BETWEEN (a4.c0 GLOB 'a*') AND (a1.c1 - a3.c0)) AND 0) GROUP BY a4.c0 ORDER BY 1, 2 DESC, 3 DESC, 4 LIMIT 1)))) FROM t0 AS a0 WHERE ((CAST(c0 AS NUMERIC) BETWEEN (a0.c0 IS NULL) AND (c1 IN (SELECT (coalesce(1.5, -0.0, a0.c1) AND replace(3, a1.c0, a1.c1)) FROM t0 AS a1 WHERE ltrim((a1.c0 <= substr(a1.c1, a1.c0)), -((x'4142' < 'A')))))) IN (a0.c0, c0, c0)) INTERSECT SELECT 'abc', 2, 3 ORDER BY 1, 2, 3;
+         SELECT NOT ((a0.c0 IS c0)), (quote(0) IN (SELECT (a9.c1 COLLATE NOCASE) FROM t0 AS a1 WHERE EXISTS (SELECT avg(a0.c0) FROM t0 AS a2 WHERE a2.c0 AND zz.c0))) FROM t0 AS a0;
+        ",
+    );
+}

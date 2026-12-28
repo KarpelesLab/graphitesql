@@ -2753,27 +2753,31 @@ fn explain_listing(
 /// counts (see [`graphitesql::ScanStatusReport::n_exec`]), so the cycles
 /// column shows the run count and its share of the total.
 pub fn scan_stats_vm(report: &graphitesql::ScanStatusReport, explain: &[Vec<Value>]) -> Vec<u8> {
-    // The run counts are those of the top-level program: the listing of a
-    // trigger's sub-program that follows it shows none.
-    let n_main = explain
-        .iter()
-        .enumerate()
-        .take_while(|(i, r)| int_of(r.first()) == *i as i64)
-        .count();
-    let n_exec = |i: usize| -> i64 {
-        if i < n_main {
-            report.n_exec.get(i).map_or(0, |&n| n as i64)
-        } else {
-            0
-        }
-    };
+    // The run counts follow the listing: the top-level program's, then
+    // each trigger sub-program's (whose addresses start again at 0).
+    let n_exec = |i: usize| -> i64 { report.n_exec.get(i).map_or(0, |&n| n as i64) };
     // `sum(ncycle) OVER ()`: over the listed instructions.
     let total: i64 = (0..explain.len()).map(n_exec).sum();
-    // OP_Init counts the program's runs in its P1 (`pOp->p1++`).
-    let init_p1 = explain
-        .first()
-        .filter(|r| r.get(1).and_then(value_text).is_some_and(|o| o == b"Init"))
-        .map(|r| int_of(r.get(2)) + n_exec(0));
+    // OP_Init counts the program's runs in its P1 (`pOp->p1++`); each
+    // sub-program starts with its own.
+    let init_p1 = |i: usize| {
+        explain
+            .get(i)
+            .filter(|r| r.get(1).and_then(value_text).is_some_and(|o| o == b"Init"))
+            .map(|r| int_of(r.get(2)) + n_exec(i))
+    };
+    // The first row of the program each row belongs to.
+    let mut start = 0;
+    let prog_start: Vec<usize> = explain
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            if int_of(r.first()) == 0 {
+                start = i;
+            }
+            start
+        })
+        .collect();
     let rows: Vec<Vec<Value>> = explain
         .iter()
         .enumerate()
@@ -2785,14 +2789,15 @@ pub fn scan_stats_vm(report: &graphitesql::ScanStatusReport, explain: &[Vec<Valu
             let op = row[1].clone();
             let op = value_text(&op).unwrap_or_default();
             match op.as_slice() {
-                b"Init" if i == 0 => {
-                    if let Some(p1) = init_p1 {
+                b"Init" if prog_start[i] == i => {
+                    if let Some(p1) = init_p1(i) {
                         row[2] = Value::Integer(p1);
                     }
                 }
-                // OP_Once remembers the run it fired in (`aOp[0].p1`).
+                // OP_Once remembers the run it fired in (`aOp[0].p1` of its
+                // program).
                 b"Once" if n > 0 => {
-                    if let Some(p1) = init_p1 {
+                    if let Some(p1) = init_p1(prog_start[i]) {
                         row[2] = Value::Integer(p1);
                     }
                 }

@@ -124,6 +124,14 @@ impl<'v> VdbeExec<'v> {
         }
     }
 
+    /// The offset of the running program's instruction counters in the
+    /// scan status (`None`: not compiled with scan status).
+    #[inline]
+    pub(super) fn scan_base(&self) -> Option<(&'v crate::vm::vdbe::scanstatus::ScanState, usize)> {
+        let s = self.p.scan.as_deref()?;
+        Some((s, s.base(self.s.prog.cur)?))
+    }
+
     /// `OP_Program`: run the sub-program of P4 in a new frame. `pc` is the
     /// address of the instruction. Returns whether control moved to the
     /// sub-program (`false`: a recursive invocation of a trigger that may

@@ -219,6 +219,14 @@ fn reject_filter_on_nonaggregate_window(
     Ok(())
 }
 
+/// `when_then.push((*cond, *result))` out of line, keeping the unboxed
+/// pair out of [`Parser::case_expr`]'s (recursive) frame.
+#[inline(never)]
+#[allow(clippy::boxed_local)] // the operands arrive boxed on purpose
+fn push_when_then(when_then: &mut Vec<(Expr, Expr)>, cond: Box<Expr>, result: Box<Expr>) {
+    when_then.push((*cond, *result));
+}
+
 /// Wrap a `lag`/`lead` offset expression so a **non-integer** offset yields the
 /// function's default (SQLite's behavior): `lag(v, 1.9)` is `NULL` for every row,
 /// `lag(v, 2.5, 'D')` is `'D'`. SQLite requires the offset be integer-valued
@@ -5900,38 +5908,6 @@ impl Parser {
         }
         reject_filter_on_nonaggregate_window(&name, &filter, &over)?;
         self.set_h(h)?;
-        // SQLite implements `iif(...)`/`if(...)` as a CASE expression: the
-        // arguments are `(when, then)` pairs with an optional trailing ELSE,
-        // evaluated with short-circuit semantics so an untaken branch is never
-        // run. Desugar here (for the plain scalar form only) so the multi-branch
-        // forms `iif(c1,v1,c2,v2,…[,else])` work and a branch like
-        // `iif(1,'a',<overflowing>)` does not error. Fewer than two arguments is
-        // left to the function path, which raises the arity error.
-        if (name.eq_ignore_ascii_case("iif") || name.eq_ignore_ascii_case("if"))
-            && !distinct
-            && order_by.is_empty()
-            && filter.is_none()
-            && over.is_none()
-            && args.len() >= 2
-        {
-            let else_result = if args.len() % 2 == 1 {
-                Some(Box::new(
-                    args.pop().expect("odd arg count has a last element"),
-                ))
-            } else {
-                None
-            };
-            let mut when_then = Vec::with_capacity(args.len() / 2);
-            let mut it = args.into_iter();
-            while let (Some(w), Some(t)) = (it.next(), it.next()) {
-                when_then.push((w, t));
-            }
-            return Ok(Expr::Case {
-                operand: None,
-                when_then,
-                else_result,
-            });
-        }
         if over.is_some()
             && args.len() >= 2
             && (name.eq_ignore_ascii_case("lag") || name.eq_ignore_ascii_case("lead"))
@@ -6134,13 +6110,13 @@ impl Parser {
 
     #[inline(never)]
     fn case_expr(&mut self) -> Result<Expr> {
+        // Native-stack note: each operand is parsed by `case_part`, which
+        // hands it back boxed, so this frame (one per nesting level of a
+        // `CASE WHEN … THEN CASE …` chain) holds no `Expr` temporaries.
         let d0 = self.depth.get();
         let mut h = 0;
         let operand = if !self.check_kw("when") {
-            let _g = self.at_depth(d0, 1)?; // `CASE expr`
-            let e = self.expr()?;
-            h = self.last_h;
-            Some(Box::new(e))
+            Some(self.case_part(d0, 1, &mut h)?) // `CASE expr`
         } else {
             None
         };
@@ -6148,25 +6124,17 @@ impl Parser {
         while self.eat_kw("when") {
             // `CASE case_operand [case_exprlist] WHEN expr THEN expr`.
             let extra = if when_then.is_empty() { 3 } else { 4 };
-            let g = self.at_depth(d0, extra)?;
-            let cond = self.expr()?;
-            h = h.max(self.last_h);
-            drop(g);
+            let cond = self.case_part(d0, extra, &mut h)?;
             self.expect_kw("then")?;
-            let g = self.at_depth(d0, extra + 2)?;
-            let result = self.expr()?;
-            h = h.max(self.last_h);
-            drop(g);
-            when_then.push((cond, result));
+            let result = self.case_part(d0, extra + 2, &mut h)?;
+            push_when_then(&mut when_then, cond, result);
         }
         if when_then.is_empty() {
             return Err(self.err("CASE requires at least one WHEN"));
         }
         let else_result = if self.eat_kw("else") {
-            let _g = self.at_depth(d0, 4)?; // `CASE case_operand case_exprlist ELSE`
-            let e = self.expr()?;
-            h = h.max(self.last_h);
-            Some(Box::new(e))
+            // `CASE case_operand case_exprlist ELSE`
+            Some(self.case_part(d0, 4, &mut h)?)
         } else {
             None
         };
@@ -6177,6 +6145,16 @@ impl Parser {
             when_then,
             else_result,
         })
+    }
+
+    /// One operand of a CASE, parsed at parser-stack depth `d0 + extra` and
+    /// returned on the heap; `h` takes the max of its height.
+    #[inline(never)]
+    fn case_part(&mut self, d0: usize, extra: usize, h: &mut u32) -> Result<Box<Expr>> {
+        let _g = self.at_depth(d0, extra)?;
+        let e = Box::new(self.expr()?);
+        *h = (*h).max(self.last_h);
+        Ok(e)
     }
 
     #[inline(never)]

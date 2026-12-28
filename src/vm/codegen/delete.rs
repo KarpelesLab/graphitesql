@@ -541,13 +541,16 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         sqlite3_materialize_view(p, &tab, p_where.as_ref(), i_tab_cur)?;
     }
 
-    // Resolve the column names in the WHERE clause.
+    // Resolve the column names in the WHERE clause (`sNC`, whose
+    // `NC_Subquery` makes the DELETE complex below).
+    let mut nc_flags = 0;
     if let Some(w) = &mut p_where {
         let mut nc = NameContext {
             p_src_list: Some(&mut src),
             nc_flags: 0,
         };
         sqlite3_resolve_expr_names(p, &mut nc, w)?;
+        nc_flags = nc.nc_flags;
     }
 
     if rcauth_ok && p_where.is_none() && !b_complex && !p.pre_update_hook && !is_virtual {
@@ -579,8 +582,7 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         return Ok(());
     }
 
-    // sNC.ncFlags & NC_Subquery: EP_Subquery propagates to the root.
-    if p_where.as_ref().is_some_and(|w| w.has(EP_Subquery)) {
+    if nc_flags & super::resolve::NC_Subquery != 0 {
         b_complex = true;
     }
     let mut wcf = WHERE_ONEPASS_DESIRED | WHERE_DUPLICATES_OK;

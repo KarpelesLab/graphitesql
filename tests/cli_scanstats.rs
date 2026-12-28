@@ -220,11 +220,6 @@ fn assert_same_vm(label: &str, body: &str) {
 /// runs, the instructions that rewrite themselves when they run show the
 /// rewritten form), the loop indentation of the EXPLAIN listing, a DDL
 /// statement listed as compiled before it ran, and turning it off.
-///
-/// (Not covered: a statement whose program has no loop entry at all, such
-/// as `INSERT ... VALUES` or a `count(*)` of a whole table, compiles
-/// without instruction counters in graphitesql and lists zero counts; and
-/// a trigger's sub-program, whose instructions are not counted.)
 #[test]
 fn scanstats_vm() {
     assert_same_vm(
@@ -251,5 +246,29 @@ fn scanstats_vm_explain() {
         "vm-explain",
         ".scanstats vm\nEXPLAIN QUERY PLAN SELECT * FROM t1 WHERE b = 3;\n\
          EXPLAIN SELECT a FROM t1 WHERE a < 3;\n",
+    );
+}
+
+/// `.scanstats vm` of programs without a loop entry (`INSERT … VALUES`, a
+/// whole-table `count(*)`, DDL), which still count their instructions, and
+/// of trigger sub-programs (listed after the main program, each counted,
+/// its OP_Init counting its runs), nested and fired by several rows.
+#[test]
+fn scanstats_vm_no_loop_and_triggers() {
+    assert_same_vm(
+        "vm-triggers",
+        "CREATE TABLE log(m, n);\n\
+         CREATE TRIGGER tr AFTER INSERT ON t2 BEGIN\n\
+           UPDATE t1 SET c = c + 1 WHERE a = new.x;\n\
+           INSERT INTO log VALUES ('ins', (SELECT count(*) FROM t3 WHERE p = new.x));\n\
+         END;\n\
+         CREATE TRIGGER tl AFTER INSERT ON log WHEN new.n > 5 BEGIN\n\
+           DELETE FROM t3 WHERE q = new.n;\n\
+         END;\n\
+         .scanstats vm\nINSERT INTO t2 VALUES (1, 2);\nSELECT count(*) FROM t1;\n\
+         INSERT INTO t3 VALUES (7, 8);\n\
+         INSERT INTO t2 SELECT p, q FROM t3 WHERE q < 12;\n\
+         CREATE TRIGGER tu BEFORE UPDATE ON t3 BEGIN SELECT 'x' || new.p; END;\n\
+         UPDATE t3 SET q = q + 1 WHERE p = 2;\n",
     );
 }

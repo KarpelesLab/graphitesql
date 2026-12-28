@@ -1464,6 +1464,24 @@ static void get_tables(void) {
   sqlite3_close(db);
 }
 
+/* SQLITE_CORRUPT_SEQUENCE: an AUTOINCREMENT insert when sqlite_sequence
+** is not the expected two-column rowid table (autoIncBegin). */
+static void seq_corrupt(void) {
+  sqlite3 *db;
+  char file[600];
+  printf("seq_corrupt\n");
+  path(file, sizeof file, "seqcorrupt.db");
+  sqlite3_open(file, &db);
+  exec(db, "CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT, b);"
+           "INSERT INTO t(b) VALUES(1);");
+  sqlite3_close(db);
+  patch_file(file, "sqlite_sequence(name,seq)", "sqlite_sequence(name_seq)");
+  sqlite3_open(file, &db);
+  ext_run(db, "INSERT INTO t(b) VALUES(2)");
+  ext_run(db, "SELECT a, b FROM t");
+  sqlite3_close(db);
+}
+
 int main(int argc, char **argv) {
   snprintf(dir, sizeof dir, "%s", argc > 1 ? argv[1] : ".");
   collations();
@@ -1483,5 +1501,6 @@ int main(int argc, char **argv) {
   busy_snapshot();
   step_codes();
   get_tables();
+  seq_corrupt();
   return 0;
 }

@@ -955,10 +955,8 @@ impl<'v> VdbeExec<'v> {
             let op = a_op
                 .get(pc)
                 .ok_or_else(|| Error::Error("vm: program counter out of range".into()))?;
-            if let Some(s) = &self.p.scan
-                && core::ptr::eq(a_op.as_ptr(), self.p.a_op.as_ptr())
-            {
-                s.hit(pc);
+            if let Some((s, base)) = self.scan_base() {
+                s.hit(base + pc);
             }
             self.pc += 1;
             if !self.s.eph_dups.is_empty() {

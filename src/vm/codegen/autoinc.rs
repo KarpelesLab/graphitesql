@@ -38,8 +38,11 @@ pub fn auto_inc_begin(p: &mut Parse, tab: &Rc<Table>) -> Result<i32> {
     match seq_tab(p, tab.i_db.max(0)) {
         Some(s) if s.has_rowid() && s.n_col() == 2 => {}
         _ => {
-            // SQLITE_CORRUPT_SEQUENCE
-            return Err(Error::Corrupt("database disk image is malformed".into()));
+            // pParse->rc = SQLITE_CORRUPT_SEQUENCE (SQLITE_CORRUPT | 2<<8).
+            return Err(Error::CorruptCode(
+                "database disk image is malformed".into(),
+                523,
+            ));
         }
     }
     if let Some(info) = p.ins.a_ainc.iter().find(|a| Rc::ptr_eq(&a.p_tab, tab)) {

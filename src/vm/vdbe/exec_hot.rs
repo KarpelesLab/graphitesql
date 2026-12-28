@@ -63,16 +63,11 @@ impl<'v> VdbeExec<'v> {
                 }
             }};
         }
-        // `pOp->nExec++` of the top-level program, when compiled with scan
-        // status.
-        let scan = self
-            .p
-            .scan
-            .as_deref()
-            .filter(|_| core::ptr::eq(a_op.as_ptr(), self.p.a_op.as_ptr()));
+        // `pOp->nExec++`, when compiled with scan status.
+        let scan = self.scan_base();
         while let Some(op) = a_op.get(pc) {
-            if let Some(s) = scan {
-                s.hit(pc);
+            if let Some((s, base)) = scan {
+                s.hit(base + pc);
             }
             match op.opcode {
                 OP_Goto | OP_Init => {
@@ -340,8 +335,8 @@ impl<'v> VdbeExec<'v> {
                 | OP_Abortable | OP_ReleaseReg | OP_Trace => {}
                 _ => {
                     // Run by the full interpreter, which counts it.
-                    if let Some(s) = scan {
-                        s.unhit(pc);
+                    if let Some((s, base)) = scan {
+                        s.unhit(base + pc);
                     }
                     break;
                 }
