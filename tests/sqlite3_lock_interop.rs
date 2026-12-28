@@ -25,11 +25,19 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Whether a sqlite3 CLI is on `PATH`. With `GRAPHITESQL_REQUIRE_SQLITE3`
+/// set (as the macOS CI job does) a missing one fails the test instead of
+/// skipping it, so the job cannot pass without having run anything.
 fn sqlite3_available() -> bool {
-    Command::new("sqlite3")
+    let found = Command::new("sqlite3")
         .arg("--version")
         .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with("3."))
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with("3."));
+    assert!(
+        found || std::env::var_os("GRAPHITESQL_REQUIRE_SQLITE3").is_none(),
+        "GRAPHITESQL_REQUIRE_SQLITE3 is set but no sqlite3 CLI is on PATH"
+    );
+    found
 }
 
 fn gsql_bin() -> &'static str {
@@ -216,6 +224,99 @@ fn integrity(db: &str) -> String {
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// The bytes of SQLite's lock protocol (`os.h`).
+const PENDING_BYTE: u64 = 0x4000_0000;
+const RESERVED_BYTE: u64 = PENDING_BYTE + 1;
+const SHARED_FIRST: u64 = PENDING_BYTE + 2;
+const SHARED_SIZE: u64 = 510;
+
+/// Whether an open-file-description lock (what graphitesql takes through
+/// `oscall`) on `len` bytes at `off` of `f` can be had, of `kind`; let go at
+/// once if it can.
+fn ofd_free(f: &std::fs::File, off: u64, len: u64, kind: oscall::fs::LockKind) -> bool {
+    let free = oscall::fs::try_lock_range(f, off, len, kind).unwrap();
+    if free {
+        oscall::fs::unlock_range(f, off, len).unwrap();
+    }
+    free
+}
+
+/// What the whole interop rests on: the open-file-description locks
+/// graphitesql takes (`F_OFD_SETLK`, on Linux and macOS) and the POSIX
+/// record locks sqlite3's unix VFS takes (`F_SETLK`) on the same bytes
+/// conflict, both ways, byte by byte — as Linux documents, and as macOS does
+/// by keeping both kinds of lock in the one list it has per file. Checked
+/// here at the level of the locks themselves, so a platform where they do
+/// not meet fails with a message that says so rather than with a confusing
+/// protocol test.
+#[test]
+fn ofd_locks_and_sqlite3_record_locks_conflict() {
+    use oscall::fs::LockKind::{Exclusive, Shared};
+    if !sqlite3_available() {
+        return;
+    }
+    let s = Scratch::new("ofd-posix");
+    let db = setup(&s);
+    let f = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&db)
+        .unwrap();
+    let mut w = Cli::spawn(Side::Sqlite, &db);
+
+    // sqlite3's locks stop ours. RESERVED (with SHARED under it):
+    w.ok("BEGIN IMMEDIATE; INSERT INTO t VALUES (2);");
+    assert!(
+        !ofd_free(&f, RESERVED_BYTE, 1, Exclusive),
+        "sqlite3's RESERVED record lock does not stop an OFD lock on the byte: \
+         OFD and POSIX locks do not conflict on this platform"
+    );
+    assert!(
+        !ofd_free(&f, SHARED_FIRST, SHARED_SIZE, Exclusive),
+        "sqlite3's SHARED read lock does not stop an exclusive OFD lock"
+    );
+    assert!(ofd_free(&f, SHARED_FIRST, SHARED_SIZE, Shared));
+    assert!(ofd_free(&f, PENDING_BYTE, 1, Exclusive));
+    w.ok("COMMIT;");
+    // ...EXCLUSIVE (with PENDING):
+    w.ok("BEGIN EXCLUSIVE; INSERT INTO t VALUES (3);");
+    assert!(
+        !ofd_free(&f, SHARED_FIRST, SHARED_SIZE, Shared),
+        "sqlite3's EXCLUSIVE record lock does not stop an OFD read lock"
+    );
+    assert!(!ofd_free(&f, PENDING_BYTE, 1, Shared));
+    w.ok("COMMIT;");
+    // ...and nothing once it is done.
+    assert!(ofd_free(&f, PENDING_BYTE, 1, Exclusive));
+    assert!(ofd_free(&f, RESERVED_BYTE, 1, Exclusive));
+    assert!(ofd_free(&f, SHARED_FIRST, SHARED_SIZE, Exclusive));
+
+    // Ours stop sqlite3's. A read lock on the SHARED range lets it read and
+    // take RESERVED, but not commit:
+    assert!(oscall::fs::try_lock_range(&f, SHARED_FIRST, SHARED_SIZE, Shared).unwrap());
+    assert_eq!(w.ok("SELECT count(*) FROM t;"), ["3"]);
+    w.ok("BEGIN; INSERT INTO t VALUES (4);");
+    w.locked("COMMIT;");
+    w.ok("ROLLBACK;");
+    oscall::fs::unlock_range(&f, SHARED_FIRST, SHARED_SIZE).unwrap();
+    // RESERVED keeps its writers out, not its readers:
+    assert!(oscall::fs::try_lock_range(&f, RESERVED_BYTE, 1, Exclusive).unwrap());
+    w.locked("BEGIN IMMEDIATE;");
+    assert_eq!(w.ok("SELECT count(*) FROM t;"), ["3"]);
+    oscall::fs::unlock_range(&f, RESERVED_BYTE, 1).unwrap();
+    // PENDING shuts its new readers out:
+    assert!(oscall::fs::try_lock_range(&f, PENDING_BYTE, 1, Exclusive).unwrap());
+    w.locked("SELECT count(*) FROM t;");
+    oscall::fs::unlock_range(&f, PENDING_BYTE, 1).unwrap();
+    // An exclusive lock on the SHARED range keeps it out altogether:
+    assert!(oscall::fs::try_lock_range(&f, SHARED_FIRST, SHARED_SIZE, Exclusive).unwrap());
+    w.locked("SELECT count(*) FROM t;");
+    oscall::fs::unlock_range(&f, SHARED_FIRST, SHARED_SIZE).unwrap();
+    assert_eq!(w.ok("SELECT count(*) FROM t;"), ["3"]);
+    w.quit();
+    assert_eq!(integrity(&db), "ok");
 }
 
 fn reserved_lets_readers_in(writer: Side) {
@@ -837,4 +938,56 @@ fn truncated_before_the_first_statement_is_a_new_database() {
             assert_eq!(count_via(Side::Sqlite, &db).unwrap(), "1");
         }
     }
+}
+
+/// A read transaction checks the file version once, when it takes `SHARED`
+/// (`pagerSharedLock`): nothing can commit while it holds the lock — not a
+/// sqlite3 process, not another connection of this one — and once it lets
+/// the lock go, the next transaction (or autocommit statement) checks again
+/// and sees what was committed meanwhile.
+#[test]
+fn a_read_transaction_checks_the_file_version_once_per_lock() {
+    if !sqlite3_available() {
+        return;
+    }
+    let s = Scratch::new("read-txn-version");
+    let db = setup(&s);
+    let mut c = Connection::open(&db).unwrap();
+    let mut sibling = Connection::open(&db).unwrap();
+    let count = |c: &Connection| match c.query("SELECT count(*) FROM t").unwrap().rows[0][0] {
+        Value::Integer(n) => n,
+        ref v => panic!("{v:?}"),
+    };
+    let mut w = Cli::spawn(Side::Sqlite, &db);
+    for round in 0..3 {
+        c.execute("BEGIN").unwrap();
+        let n = count(&c);
+        // Neither can commit while the read transaction holds SHARED...
+        w.locked("INSERT INTO t VALUES (0);");
+        sibling.execute("BEGIN").unwrap();
+        sibling.execute("INSERT INTO t VALUES (0)").unwrap();
+        assert!(matches!(sibling.execute("COMMIT"), Err(Error::Busy)));
+        sibling.execute("ROLLBACK").unwrap();
+        // ...so its statements read the same version (from the cache).
+        for _ in 0..3 {
+            assert_eq!(count(&c), n, "round {round}");
+        }
+        c.execute("COMMIT").unwrap();
+        // Then both commit, and the next transaction sees both.
+        w.ok("INSERT INTO t VALUES (1);");
+        sibling.execute("INSERT INTO t VALUES (2)").unwrap();
+        c.execute("BEGIN").unwrap();
+        assert_eq!(count(&c), n + 2, "round {round}");
+        c.execute("COMMIT").unwrap();
+        // Autocommit statements each take (and check under) a lock of their
+        // own.
+        assert_eq!(count(&c), n + 2, "round {round}");
+        w.ok("INSERT INTO t VALUES (3);");
+        assert_eq!(count(&c), n + 3, "round {round}");
+        sibling.execute("INSERT INTO t VALUES (4)").unwrap();
+        assert_eq!(count(&c), n + 4, "round {round}");
+    }
+    w.quit();
+    drop((c, sibling));
+    assert_eq!(integrity(&db), "ok");
 }

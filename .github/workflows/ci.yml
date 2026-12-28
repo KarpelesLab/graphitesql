@@ -100,6 +100,58 @@ jobs:
       - name: cargo test --all-features
         run: cargo test --all-features --jobs 2
 
+  # graphitesql takes SQLite's byte-range locks as open-file-description
+  # locks (`F_OFD_SETLK`, through oscall); sqlite3's unix VFS takes them as
+  # POSIX record locks (`F_SETLK`). The interop needs the two kinds to
+  # conflict: Linux documents that they do (the test job checks it), and XNU
+  # keeps both in the one lock list it has per file. This job checks it on
+  # macOS against the sqlite3 the system ships (/usr/bin/sqlite3, older than
+  # the pinned oracle, so only the tests that are about locks, not about
+  # 3.55's output, run here), plus the protocol tests between graphitesql
+  # processes.
+  macos_lock_interop:
+    name: macOS lock interop with sqlite3
+    runs-on: macos-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      # A missing sqlite3 fails the interop tests instead of skipping them.
+      GRAPHITESQL_REQUIRE_SQLITE3: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-lock-interop
+      - name: Show the system sqlite3
+        run: |
+          command -v sqlite3
+          sqlite3 --version
+          sw_vers
+      - name: sqlite3 lock interop
+        run: >-
+          cargo test --test sqlite3_lock_interop --
+          ofd_locks_and_sqlite3_record_locks_conflict
+          graphitesql_reserved_lets_sqlite3_read
+          sqlite3_reserved_lets_graphitesql_read
+          graphitesql_pending_shuts_out_sqlite3_readers
+          sqlite3_pending_shuts_out_graphitesql_readers
+          sqlite3_reader_blocks_a_graphitesql_commit
+          graphitesql_waits_for_sqlite3_through_the_busy_handler
+          graphitesql_exclusive_blocks_sqlite3
+          sqlite3_exclusive_blocks_graphitesql
+          sqlite3_rolls_back_a_killed_graphitesql_writer
+          a_read_transaction_checks_the_file_version_once_per_lock
+      - name: lock protocol between graphitesql processes
+        run: >-
+          cargo test
+          --test c9b_cross_process_locks
+          --test busy_timeout_cross_process
+          --test lock_protocol
+          --test hot_journal_interlock
+          --test pager_read_locks
+
   no_std:
     name: no_std build
     runs-on: ubuntu-latest

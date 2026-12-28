@@ -253,6 +253,77 @@ impl CpLock {
         })
     }
 
+    /// The descriptor carrying the process's byte-range locks, when the
+    /// coordinator is in byte-range mode and the process holds no lock at
+    /// all: the case of every autocommit statement's `SHARED` lock in a
+    /// process with one connection on the file, taken without
+    /// [`reconcile`](Self::reconcile)'s general bookkeeping.
+    #[cfg(any(unix, windows, target_os = "fullrust"))]
+    fn idle_ranges_fd(&self) -> Option<&fs::File> {
+        let st = &self.state;
+        (self.ranges == Some(super::range_lock::Ranges::default())
+            && !self.os_disabled
+            && st.reader_count() == 0
+            && !st.has_write_intent())
+        .then_some(())?;
+        self.os.as_ref()
+    }
+
+    /// `UNLOCKED → SHARED` for a handle while the process holds no lock on
+    /// the file: exactly what [`reconcile`](Self::reconcile) does then (the
+    /// transient `PENDING`, the `SHARED` range), on the short path. `false`
+    /// when that is not the situation, or the OS refused the lock — the
+    /// caller then goes the general way (which reports the refusal).
+    #[cfg(any(unix, windows, target_os = "fullrust"))]
+    fn shared_from_idle(&mut self) -> bool {
+        use super::range_lock::{self, Ranges};
+        let Some(f) = self.idle_ranges_fd() else {
+            return false;
+        };
+        if range_lock::take_shared(f, true).is_err() {
+            return false;
+        }
+        self.ranges = Some(Ranges {
+            shared: Some(oscall::fs::LockKind::Shared),
+            ..Ranges::default()
+        });
+        // Cannot fail: nothing in the process holds a lock.
+        let _ = self.state.acquire(LockLevel::Unlocked, LockLevel::Shared);
+        self.epoch.store(next_epoch(), Ordering::Release);
+        self.wal_write = None;
+        self.busy_on = None;
+        true
+    }
+
+    /// `SHARED → UNLOCKED` for the one handle of the process that holds a
+    /// lock on the file, holding nothing but `SHARED`: let the `SHARED` range
+    /// go, as [`reconcile`](Self::reconcile) would. `false` (nothing done)
+    /// in any other situation.
+    #[cfg(any(unix, windows, target_os = "fullrust"))]
+    fn unlock_last_reader(&mut self) -> bool {
+        use super::range_lock::{self, Ranges};
+        let st = &self.state;
+        let reader = Ranges {
+            shared: Some(oscall::fs::LockKind::Shared),
+            ..Ranges::default()
+        };
+        if self.ranges != Some(reader)
+            || self.os_disabled
+            || st.reader_count() != 1
+            || st.has_write_intent()
+        {
+            return false;
+        }
+        let Some(f) = self.os.as_ref() else {
+            return false;
+        };
+        range_lock::drop_shared(f);
+        self.ranges = Some(Ranges::default());
+        self.state.release(LockLevel::Shared, LockLevel::Unlocked);
+        self.wal_write = None;
+        true
+    }
+
     /// The OS lock the process should hold given the aggregate `state`.
     fn desired_os(&self) -> LockLevel {
         if self.state.has_write_intent() {
@@ -755,6 +826,15 @@ impl StdFile {
         if !self.deleted.load(Ordering::Acquire) {
             return Ok(true);
         }
+        // Only looking: ask whether the path exists first (`stat`, as
+        // `hasHotJournal`'s `xAccess` does), which costs the kernel about half
+        // of a failed `open` — and a rollback journal is absent at the start
+        // of almost every transaction.
+        if !create
+            && fs::metadata(&self.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(false);
+        }
         let mut opts = fs::OpenOptions::new();
         opts.read(true).write(true).create(create);
         match opts.open(&self.path) {
@@ -858,6 +938,12 @@ impl StdFile {
             .locks
             .lock()
             .map_err(|_| (Error::Io("lock state poisoned".into()), None))?;
+        #[cfg(any(unix, windows, target_os = "fullrust"))]
+        if from == LockLevel::Unlocked && level == LockLevel::Shared && s.shared_from_idle() {
+            drop(s);
+            self.level.set(level);
+            return Ok(());
+        }
         // Process-local first (source of truth within the process), then reconcile
         // the process-wide OS lock; on cross-process contention roll the local
         // acquire back so the handle's state stays consistent.
@@ -1166,8 +1252,15 @@ impl File for StdFile {
             .locks
             .lock()
             .map_err(|_| Error::Io("lock state poisoned".into()))?;
-        s.state.release(from, level);
-        let _ = s.reconcile();
+        #[cfg(any(unix, windows, target_os = "fullrust"))]
+        let done =
+            from == LockLevel::Shared && level == LockLevel::Unlocked && s.unlock_last_reader();
+        #[cfg(not(any(unix, windows, target_os = "fullrust")))]
+        let done = false;
+        if !done {
+            s.state.release(from, level);
+            let _ = s.reconcile();
+        }
         drop(s);
         if level < from {
             self.level.set(level);

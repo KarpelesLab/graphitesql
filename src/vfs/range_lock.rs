@@ -19,7 +19,16 @@
 //! `oscall` takes open-file-description locks on Linux and macOS
 //! (`F_OFD_SETLK`), which conflict with the classic POSIX record locks
 //! (`F_SETLK`) sqlite3 takes on the same bytes, and `LockFileEx` locks on
-//! Windows, the ones `os_win.c` takes. Because the locks belong to an open
+//! Windows, the ones `os_win.c` takes. Linux documents the conflict; XNU
+//! has it because it keeps every kind of lock on a file in one list, each
+//! owned by its process or open file. `tests/sqlite3_lock_interop.rs`
+//! (`ofd_locks_and_sqlite3_record_locks_conflict`) checks it byte by byte
+//! against a sqlite3 process, on Linux and — in CI, against the sqlite3
+//! macOS ships — on macOS. A platform where the two did not meet would need
+//! record locks themselves, which `oscall` leaves out on purpose (they
+//! belong to the process, and closing any descriptor of the file drops
+//! them); graphitesql calls no `fcntl` of its own, so that would be a change
+//! to `oscall`, not here. Because the locks belong to an open
 //! file description, not to the process, closing some other descriptor of the
 //! file does not drop them — the POSIX pitfall `unixInodeInfo` and its
 //! deferred-close list work around. The VFS still keeps a single descriptor
@@ -112,20 +121,7 @@ fn unlock(f: &fs::File, offset: u64, len: u64) {
 pub(crate) fn transition(f: &fs::File, held: &mut Ranges, want: Ranges) -> Result<(), Fail> {
     // Up.
     if want.shared.is_some() && held.shared.is_none() {
-        let transient = !held.pending;
-        if transient {
-            try_lock(f, PENDING_BYTE, 1, READER_PENDING)?;
-        }
-        let r = try_lock(f, SHARED_FIRST, SHARED_SIZE, LockKind::Shared);
-        if transient {
-            unlock(f, PENDING_BYTE, 1);
-        }
-        // Refused while a writer holds EXCLUSIVE, which it holds PENDING
-        // for: wait on that byte.
-        r.map_err(|e| match e {
-            Fail::Busy(_) => Fail::Busy(PENDING_BYTE),
-            e => e,
-        })?;
+        take_shared(f, !held.pending)?;
         held.shared = Some(LockKind::Shared);
     }
     if want.reserved && !held.reserved {
@@ -188,6 +184,33 @@ pub(crate) fn transition(f: &fs::File, held: &mut Ranges, want: Ranges) -> Resul
         held.shared = None;
     }
     Ok(())
+}
+
+/// Take the reader's lock on the `SHARED` range, through a `transient`
+/// `PENDING` lock unless the descriptor holds `PENDING` already (`unixLock`'s
+/// path to `SHARED_LOCK`).
+#[inline]
+pub(crate) fn take_shared(f: &fs::File, transient: bool) -> Result<(), Fail> {
+    if transient {
+        try_lock(f, PENDING_BYTE, 1, READER_PENDING)?;
+    }
+    let r = try_lock(f, SHARED_FIRST, SHARED_SIZE, LockKind::Shared);
+    if transient {
+        unlock(f, PENDING_BYTE, 1);
+    }
+    // Refused while a writer holds EXCLUSIVE, which it holds PENDING for:
+    // wait on that byte.
+    r.map_err(|e| match e {
+        Fail::Busy(_) => Fail::Busy(PENDING_BYTE),
+        e => e,
+    })
+}
+
+/// Let go of a reader's lock on the `SHARED` range (the descriptor holds
+/// nothing else).
+#[inline]
+pub(crate) fn drop_shared(f: &fs::File) {
+    unlock(f, SHARED_FIRST, SHARED_SIZE);
 }
 
 /// Whether another process holds `RESERVED` (or more): `unixCheckReservedLock`

@@ -199,7 +199,15 @@ pub struct WritePager {
     /// A `Cell` because the persistent read lock is taken lazily on the `&self`
     /// read path ([`begin_read_txn`](Self::begin_read_txn)) — the first `SELECT`
     /// inside an explicit transaction acquires `Shared` through a shared borrow.
-    held: Cell<crate::vfs::LockLevel>,
+    held: HeldLock,
+    /// The [`HeldLock::session`] in which
+    /// [`revalidate_read_cache`](Self::revalidate_read_cache) last checked the
+    /// change counter under `SHARED`: while that lock has been held since, no
+    /// connection — in this process or another — can have committed (a commit
+    /// needs `EXCLUSIVE`, which every `SHARED` holder keeps out), so the
+    /// statements of a read transaction check it once, as `pagerSharedLock`
+    /// does (only when the pager goes from no lock to `SHARED`).
+    validated_session: Cell<Option<u64>>,
     /// Whether an explicit read transaction is open on this connection. When set,
     /// the pager holds a persistent `Shared` lock for the whole read transaction
     /// (taken by [`begin_read_txn`](Self::begin_read_txn)) rather than only
@@ -373,6 +381,45 @@ pub(crate) const DEFAULT_WAL_AUTOCHECKPOINT: u32 = 1000;
 
 /// `SQLITE_MAX_PAGE_COUNT`: the default `Pager.mxPgno`.
 pub const MAX_PAGE_COUNT_DEFAULT: u32 = 0xffff_fffe;
+
+/// The lock level a [`WritePager`] holds, plus a counter of its **lock
+/// sessions**: it moves on each time the level drops to
+/// [`Unlocked`](crate::vfs::LockLevel::Unlocked), so two equal sessions mean
+/// the lock was held throughout.
+struct HeldLock {
+    level: Cell<crate::vfs::LockLevel>,
+    session: Cell<u64>,
+}
+
+impl Default for HeldLock {
+    fn default() -> HeldLock {
+        HeldLock {
+            level: Cell::new(crate::vfs::LockLevel::Unlocked),
+            session: Cell::new(0),
+        }
+    }
+}
+
+impl HeldLock {
+    #[inline]
+    fn get(&self) -> crate::vfs::LockLevel {
+        self.level.get()
+    }
+
+    #[inline]
+    fn set(&self, level: crate::vfs::LockLevel) {
+        if level == crate::vfs::LockLevel::Unlocked {
+            self.session.set(self.session.get().wrapping_add(1));
+        }
+        self.level.set(level);
+    }
+
+    /// The current lock session.
+    #[inline]
+    fn session(&self) -> u64 {
+        self.session.get()
+    }
+}
 
 /// A snapshot of the pager's staged state captured by `SAVEPOINT`.
 struct Savepoint {
@@ -584,7 +631,8 @@ impl WritePager {
             overlay: Overlay::new(),
             wal_file: with_presence(wal_file),
             wal,
-            held: Cell::new(crate::vfs::LockLevel::Unlocked),
+            held: HeldLock::default(),
+            validated_session: Cell::new(None),
             read_txn: Cell::new(false),
             transient_read: Cell::new(false),
             busy_timeout: Cell::new(0),
@@ -690,7 +738,8 @@ impl WritePager {
             overlay: Overlay::new(),
             wal_file: with_presence(wal_file),
             wal: OnceCell::new(),
-            held: Cell::new(crate::vfs::LockLevel::Unlocked),
+            held: HeldLock::default(),
+            validated_session: Cell::new(None),
             read_txn: Cell::new(false),
             transient_read: Cell::new(false),
             busy_timeout: Cell::new(0),
@@ -1081,9 +1130,22 @@ impl WritePager {
             return;
         }
         // Under a write lock the writer already owns coherency.
-        if self.held.get() >= crate::vfs::LockLevel::Reserved {
+        let held = self.held.get();
+        if held >= crate::vfs::LockLevel::Reserved {
             return;
         }
+        // Checked already under the SHARED lock held since: nothing can have
+        // committed (see `validated_session`). Not with a shared cache, whose
+        // writer's pages change without a commit.
+        let shared = held == crate::vfs::LockLevel::Shared && self.shared_view.is_none();
+        if shared
+            && self.read_cache_token.get().is_some()
+            && self.validated_session.get() == Some(self.held.session())
+        {
+            return;
+        }
+        self.validated_session
+            .set(shared.then(|| self.held.session()));
         let current = match self.disk_change_counter() {
             Some(c) => c,
             // Could not read the counter (e.g. an empty/absent page 1): fall back
