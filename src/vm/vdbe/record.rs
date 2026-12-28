@@ -233,6 +233,11 @@ pub struct UnpackedRecord<'a> {
     /// Which comparison `sqlite3VdbeFindCompare` picked: one of the
     /// `CMP_*` constants.
     pub cmp_kind: u8,
+    /// `u.i`: the first key field's integer, for `vdbeRecordCompareInt`.
+    key_i: i64,
+    /// `u.z` / `n`: the first key field's text, for
+    /// `vdbeRecordCompareString`.
+    key_z: &'a [u8],
 }
 
 /// `sqlite3VdbeRecordCompare` (the general comparison).
@@ -256,6 +261,8 @@ impl<'a> UnpackedRecord<'a> {
             r1: -1,
             r2: 1,
             cmp_kind: CMP_GENERAL,
+            key_i: 0,
+            key_z: &[],
         };
         r.find_compare();
         r
@@ -283,6 +290,7 @@ impl<'a> UnpackedRecord<'a> {
         let flags = first.flags;
         if flags & MEM_INT != 0 {
             self.cmp_kind = CMP_INT;
+            self.key_i = first.i;
         } else if flags & (MEM_REAL | MEM_INTREAL | MEM_NULL | MEM_BLOB) == 0
             && flags & MEM_STR != 0
             && ki.enc <= SQLITE_UTF8
@@ -292,6 +300,7 @@ impl<'a> UnpackedRecord<'a> {
                 .is_none_or(|c| c.as_ref().is_none_or(|c| c.coll.is_binary()))
         {
             self.cmp_kind = CMP_STRING;
+            self.key_z = &first.z;
         }
     }
 }
@@ -428,26 +437,40 @@ pub fn record_compare_general(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
 /// `vdbeRecordCompareInt`: the key's first field is an integer.
 #[inline(always)]
 pub fn record_compare_int(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
-    let (Some(&h), Some(&serial_type)) = (key1.first(), key1.get(1)) else {
+    let &[h, serial_type, ..] = key1 else {
         return record_compare_with_skip(key1, p2, false);
     };
     if h >= 0x80 {
         return record_compare_with_skip(key1, p2, false);
     }
     let a = h as usize;
-    let lhs = match serial_type {
-        1..=6 => {
-            let len = SMALL_TYPE_SIZES[serial_type as usize] as usize;
-            if a + len > key1.len() {
-                return record_compare_with_skip(key1, p2, false);
+    // The field's bytes, read in one bounds check per serial type.
+    macro_rules! be {
+        ($n:literal) => {
+            match key1.get(a..a + $n) {
+                Some(b) => <[u8; $n]>::try_from(b).expect("n bytes"),
+                None => return record_compare_with_skip(key1, p2, false),
             }
-            decode_int(serial_type as u32, &key1[a..])
+        };
+    }
+    let lhs = match serial_type {
+        1 => be!(1)[0] as i8 as i64,
+        2 => i16::from_be_bytes(be!(2)) as i64,
+        3 => {
+            let b = be!(3);
+            (i32::from_be_bytes([b[0], b[1], b[2], 0]) >> 8) as i64
         }
+        4 => i32::from_be_bytes(be!(4)) as i64,
+        5 => {
+            let b = be!(6);
+            i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0]) >> 16
+        }
+        6 => i64::from_be_bytes(be!(8)),
         8 => 0,
         9 => 1,
         _ => return record_compare_with_skip(key1, p2, false),
     };
-    let v = p2.a_mem[0].i;
+    let v = p2.key_i;
     if v > lhs {
         p2.r1 as i32
     } else if v < lhs {
@@ -463,10 +486,10 @@ pub fn record_compare_int(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
 /// `vdbeRecordCompareString`: the key's first field is a BINARY string.
 #[inline(always)]
 pub fn record_compare_string(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
-    let (Some(&h), Some(&t)) = (key1.first(), key1.get(1)) else {
+    let &[h, t, ..] = key1 else {
         return record_compare_with_skip(key1, p2, false);
     };
-    if h >= 0x80 || t >= 0x80 {
+    if (h | t) >= 0x80 {
         // A multi-byte header size or serial type: the general path.
         return record_compare_with_skip(key1, p2, false);
     }
@@ -478,12 +501,11 @@ pub fn record_compare_string(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
     } else {
         let sz_hdr = h as usize;
         let n_str = ((serial_type - 12) / 2) as usize;
-        if sz_hdr + n_str > key1.len() {
+        let Some(a) = key1.get(sz_hdr..sz_hdr + n_str) else {
             p2.err_code = 11;
             return 0;
-        }
-        let a = &key1[sz_hdr..sz_hdr + n_str];
-        let b = &p2.a_mem[0].z;
+        };
+        let b = p2.key_z;
         match memcmp_prefix(a, b) {
             core::cmp::Ordering::Greater => p2.r2 as i32,
             core::cmp::Ordering::Less => p2.r1 as i32,

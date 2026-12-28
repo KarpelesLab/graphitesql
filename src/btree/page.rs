@@ -144,8 +144,9 @@ pub type TableSearch = (i64, i64, i32, Option<i64>, Option<i64>);
 pub struct BtreePage {
     page: Page,
     page_type: PageType,
-    body_offset: usize,
-    num_cells: usize,
+    /// 100 on page 1, else 0.
+    body_offset: u8,
+    num_cells: u16,
     right_pointer: u32,
 }
 
@@ -173,8 +174,8 @@ impl BtreePage {
             return Ok(BtreePage {
                 page,
                 page_type,
-                body_offset: body,
-                num_cells,
+                body_offset: body as u8,
+                num_cells: num_cells as u16,
                 right_pointer,
             });
         }
@@ -206,8 +207,8 @@ impl BtreePage {
         Some(BtreePage {
             page,
             page_type,
-            body_offset: body,
-            num_cells,
+            body_offset: body as u8,
+            num_cells: num_cells as u16,
             right_pointer,
         })
     }
@@ -234,8 +235,8 @@ impl BtreePage {
         Ok(BtreePage {
             page,
             page_type,
-            body_offset: body,
-            num_cells,
+            body_offset: body as u8,
+            num_cells: num_cells as u16,
             right_pointer,
         })
     }
@@ -249,7 +250,7 @@ impl BtreePage {
     /// Number of cells on this page.
     #[inline]
     pub fn num_cells(&self) -> usize {
-        self.num_cells
+        self.num_cells as usize
     }
 
     /// The right-most child pointer (interior pages only; 0 on leaves).
@@ -266,7 +267,7 @@ impl BtreePage {
 
     /// Offset of the b-tree header (100 on page 1, else 0).
     pub fn body_offset(&self) -> usize {
-        self.body_offset
+        self.body_offset as usize
     }
 
     /// The raw page bytes.
@@ -284,13 +285,13 @@ impl BtreePage {
 
     /// Byte offset of cell `i` within the page.
     fn cell_offset(&self, i: usize) -> Result<usize> {
-        if i >= self.num_cells {
+        if i >= (self.num_cells as usize) {
             return Err(Error::Corrupt(format!(
                 "cell index {i} out of range (num_cells={})",
-                self.num_cells
+                (self.num_cells as usize)
             )));
         }
-        let ptr = self.body_offset + self.page_type.header_len() + 2 * i;
+        let ptr = (self.body_offset as usize) + self.page_type.header_len() + 2 * i;
         let data = self.data();
         if ptr + 2 > data.len() {
             return Err(Error::Corrupt("cell pointer past end of page".into()));
@@ -311,11 +312,30 @@ impl BtreePage {
                 "child pointer requested on a leaf page".into(),
             ));
         }
-        if i >= self.num_cells {
+        if i >= (self.num_cells as usize) {
             return Ok(self.right_pointer);
         }
         let off = self.cell_offset(i)?;
         be_u32_checked(self.data(), off)
+    }
+
+    /// [`child_pointer`](Self::child_pointer) of an interior page, `None`
+    /// for a leaf or a malformed cell (the caller then asks
+    /// `child_pointer` for the error).
+    #[inline(always)]
+    pub fn child_pgno(&self, i: usize) -> Option<u32> {
+        if self.page_type.is_leaf() {
+            return None;
+        }
+        if i >= (self.num_cells as usize) {
+            return Some(self.right_pointer);
+        }
+        let data = self.data();
+        let ptr = (self.body_offset as usize) + 12 + 2 * i;
+        let p = data.get(ptr..ptr + 2)?;
+        let off = u16::from_be_bytes([p[0], p[1]]) as usize;
+        let b = data.get(off..off + 4)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     /// The rowid separator key of interior-table cell `i`.
@@ -414,7 +434,7 @@ impl BtreePage {
     /// then reports it).
     #[inline]
     fn raw_index_record_cell_local(&self, i: usize, usable: usize) -> Option<&[u8]> {
-        if i >= self.num_cells {
+        if i >= (self.num_cells as usize) {
             return None;
         }
         let interior = match self.page_type {
@@ -423,7 +443,7 @@ impl BtreePage {
             _ => return None,
         };
         let data = self.data();
-        let ptr = self.body_offset + if interior { 12 } else { 8 } + 2 * i;
+        let ptr = (self.body_offset as usize) + if interior { 12 } else { 8 } + 2 * i;
         let off = be_u16(data.get(ptr..ptr + 2)?, 0) as usize;
         let key_off = off + if interior { 4 } else { 0 };
         let plen = *data.get(key_off)? as usize;
@@ -492,12 +512,12 @@ impl BtreePage {
     /// takes [`index_cell`](Self::index_cell), which reports the details.
     #[inline]
     pub fn index_cell_local(&self, i: usize, usable: usize) -> Option<&[u8]> {
-        if i >= self.num_cells {
+        if i >= (self.num_cells as usize) {
             return None;
         }
         let data = self.data();
         let interior = self.page_type == PageType::InteriorIndex;
-        let ptr = self.body_offset + if interior { 12 } else { 8 } + 2 * i;
+        let ptr = (self.body_offset as usize) + if interior { 12 } else { 8 } + 2 * i;
         let off = be_u16(data.get(ptr..ptr + 2)?, 0) as usize;
         let key_off = off + if interior { 4 } else { 0 };
         let b0 = *data.get(key_off)?;
@@ -528,12 +548,12 @@ impl BtreePage {
     /// `sqlite3BtreeIndexMoveto`.
     #[inline(always)]
     pub fn index_cell_local_ml(&self, i: usize, max_local: usize) -> Option<&[u8]> {
-        if i >= self.num_cells {
+        if i >= (self.num_cells as usize) {
             return None;
         }
         let data = self.data();
         let interior = self.page_type == PageType::InteriorIndex;
-        let ptr = self.body_offset + if interior { 12 } else { 8 } + 2 * i;
+        let ptr = (self.body_offset as usize) + if interior { 12 } else { 8 } + 2 * i;
         let p = data.get(ptr..ptr + 2)?;
         let off = u16::from_be_bytes([p[0], p[1]]) as usize;
         let key_off = off + if interior { 4 } else { 0 };
@@ -607,12 +627,12 @@ impl BtreePage {
             PageType::InteriorTable => false,
             _ => return None,
         };
-        let n = self.num_cells;
+        let n = self.num_cells as usize;
         if n == 0 {
             return None;
         }
         let data = self.data();
-        let base = self.body_offset + if leaf { 8 } else { 12 };
+        let base = (self.body_offset as usize) + if leaf { 8 } else { 12 };
         let ptrs = data.get(base..base + 2 * n)?;
         let key = |i: usize| -> Option<i64> {
             let off = u16::from_be_bytes([ptrs[2 * i], ptrs[2 * i + 1]]) as usize;
@@ -665,7 +685,7 @@ impl BtreePage {
     /// then report it).
     #[inline]
     pub fn table_key(&self, i: usize) -> Option<i64> {
-        if i >= self.num_cells {
+        if i >= (self.num_cells as usize) {
             return None;
         }
         let data = self.data();
@@ -674,7 +694,7 @@ impl BtreePage {
             PageType::InteriorTable => (12, false),
             _ => return None,
         };
-        let ptr = self.body_offset + hdr + 2 * i;
+        let ptr = (self.body_offset as usize) + hdr + 2 * i;
         let off = be_u16(data.get(ptr..ptr + 2)?, 0) as usize;
         if off >= data.len() {
             return None;
@@ -704,7 +724,7 @@ impl BtreePage {
     /// [`index_cell`](Self::index_cell) path.
     #[inline(always)]
     pub fn local_payload(&self, i: usize, usable: usize) -> Option<Payload> {
-        if i >= self.num_cells {
+        if i >= (self.num_cells as usize) {
             return None;
         }
         let data = self.data();
@@ -722,7 +742,7 @@ impl BtreePage {
             ),
             PageType::InteriorTable => return None,
         };
-        let ptr = self.body_offset + hdr + 2 * i;
+        let ptr = (self.body_offset as usize) + hdr + 2 * i;
         let mut at = be_u16(data.get(ptr..ptr + 2)?, 0) as usize + skip;
         let b0 = *data.get(at)?;
         let plen = if b0 < 0x80 {
@@ -780,9 +800,9 @@ impl BtreePage {
                 "child pointer offset requested on a leaf page".into(),
             ));
         }
-        if i >= self.num_cells {
+        if i >= (self.num_cells as usize) {
             // Right-most child pointer lives at body_offset + 8.
-            return Ok(self.body_offset + 8);
+            return Ok((self.body_offset as usize) + 8);
         }
         self.cell_offset(i)
     }

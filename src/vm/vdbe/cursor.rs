@@ -788,7 +788,10 @@ impl BtCursor {
                         None => known = false,
                     }
                 }
-                let child = p.child_pointer(lwr)?;
+                let child = match p.child_pgno(lwr) {
+                    Some(c) => c,
+                    None => p.child_pointer(lwr)?,
+                };
                 self.set_ix(lwr);
                 self.move_to_child(pg, child)?;
                 continue;
@@ -973,14 +976,16 @@ impl BtCursor {
                     Some(rec) => cmp(rec, key),
                     None => self.index_cell_compare_slow(pg, idx as usize, key, usable)?,
                 };
-                if key.err_code != 0 {
-                    return Err(corrupt("index record"));
-                }
+                // A comparison that meets a malformed record sets `errCode`
+                // and returns 0 (as in C, it is checked on a match).
                 if c < 0 {
                     lwr = idx + 1;
                 } else if c > 0 {
                     upr = idx - 1;
                 } else {
+                    if key.err_code != 0 {
+                        return Err(corrupt("index record"));
+                    }
                     self.set_ix(idx as usize);
                     return Ok(0);
                 }
@@ -989,13 +994,19 @@ impl BtCursor {
                 }
                 idx = (lwr + upr) >> 1;
             }
+            if key.err_code != 0 {
+                return Err(corrupt("index record"));
+            }
             if leaf {
                 self.set_ix(idx as usize);
                 self.seek_valid = true;
                 return Ok(c);
             }
             let lwr = lwr as usize;
-            let child = self.page().child_pointer(lwr)?;
+            let child = match self.page().child_pgno(lwr) {
+                Some(c) => c,
+                None => self.page().child_pointer(lwr)?,
+            };
             self.set_ix(lwr);
             self.move_to_child(pg, child)?;
         }
