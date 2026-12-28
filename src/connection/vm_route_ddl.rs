@@ -639,6 +639,9 @@ impl Connection {
         for e in &prog.pragma_effects {
             self.vm_apply_pragma_effect_cell(e);
         }
+        if super::schema_reload::resets_schemas(pr) {
+            self.reset_all_schemas()?;
+        }
         let journal_mode = self.vm_journal_mode();
         let journal_dbs = self.vm_journal_dbs();
         Ok(self.pragma_run_start(Rc::new(prog), params, slot, |exec| {
@@ -662,6 +665,9 @@ impl Connection {
         self.ensure_open_for(&prog)?;
         for e in &prog.pragma_effects {
             self.vm_apply_pragma_effect_cell(e);
+        }
+        if super::schema_reload::resets_schemas(pr) {
+            self.reset_all_schemas()?;
         }
         let vars: [Value; 0] = [];
         let main = match &*self.backend {
@@ -1447,6 +1453,16 @@ impl Connection {
         }
         let stmt = Statement::Pragma(pr.clone());
         let prog = self.vm_compile_ddl(&stmt, sql, false)?;
+        // `OP_Transaction` of a pragma that writes (`user_version = N`, …):
+        // `PRAGMA query_only` refuses it with SQLITE_READONLY.
+        if self.query_only
+            && prog
+                .a_op
+                .iter()
+                .any(|op| op.opcode == vm::opcodes::OP_Transaction && op.p2 != 0)
+        {
+            return Err(Error::Error("attempt to write a readonly database".into()));
+        }
         self.vm_open_temp_for(&prog)?;
         self.vm_apply_pragma_effects(&prog.pragma_effects)?;
         let pages = prog.a_op.iter().any(|op| {

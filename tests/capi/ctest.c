@@ -343,6 +343,9 @@ int main(void) {
   CHECK("named who=eve", strcmp((const char *)sqlite3_column_text(np, 0), "eve") == 0);
   CHECK("named ?2=77", sqlite3_column_int64(np, 1) == 77);
   CHECK("named @n=88", sqlite3_column_int64(np, 2) == 88);
+  /* A running statement cannot be bound (SQLITE_MISUSE) until it is reset. */
+  CHECK("bind while running -> MISUSE", sqlite3_bind_int64(np, 1, 0) == 21);
+  sqlite3_reset(np);
   CHECK("out-of-range bind -> RANGE", sqlite3_bind_int64(np, 4, 0) == SQLITE_RANGE);
   sqlite3_finalize(np);
 

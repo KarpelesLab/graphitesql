@@ -91,6 +91,9 @@ pub fn extended_code(e: &crate::Error) -> c_int {
     use crate::Error as E;
     match e {
         E::Locked(_) => SQLITE_LOCKED_SHAREDCACHE,
+        E::BusySnapshot => e.extended_code(),
+        // SQLITE_IOERR_WRITE.
+        E::Io(m) if m == crate::pager::write::IOERR_WRITE_READONLY => SQLITE_IOERR | (3 << 8),
         E::Abort(m) if m == "abort due to ROLLBACK" => SQLITE_ABORT_ROLLBACK,
         // The engine carries the exact `SQLITE_CONSTRAINT_*` and
         // `SQLITE_CORRUPT_*` codes.
@@ -131,7 +134,8 @@ fn errmsg_of(e: &crate::Error) -> String {
         | E::Constraint(m)
         | E::ConstraintCode(m, _) => m.clone(),
         // SQLite's message: a corruption diagnostic stays out of it.
-        E::Busy | E::Corrupt(_) | E::CorruptCode(..) => e.message().into(),
+        E::Busy | E::BusySnapshot | E::Corrupt(_) | E::CorruptCode(..) => e.message().into(),
+        E::Io(m) if m == crate::pager::write::IOERR_WRITE_READONLY => "disk I/O error".into(),
         other => other.to_string(),
     }
 }
@@ -186,9 +190,6 @@ pub struct sqlite3 {
     /// the connection's lifetime — surfaced by `sqlite3_db_filename` for the `main`
     /// schema. Empty for a temp/in-memory database.
     filename: CString,
-    /// True if the connection was opened with `SQLITE_OPEN_READONLY` — surfaced by
-    /// `sqlite3_db_readonly`.
-    readonly: bool,
     /// Raw pointers to the connection's live prepared statements, in creation
     /// order — pushed on prepare, removed on finalize. Powers `sqlite3_next_stmt`.
     stmts: Vec<*mut sqlite3_stmt>,
@@ -235,9 +236,21 @@ pub struct sqlite3_stmt {
     /// Next row `step` will return.
     next: usize,
     executed: bool,
-    /// The error the most recent `step` returned (`SQLITE_OK` when it
-    /// returned a row or `SQLITE_DONE`), which `sqlite3_reset` returns.
-    step_err: c_int,
+    /// The extended error code the statement's run ended with (`p->rc`;
+    /// `SQLITE_OK` when it returned a row or `SQLITE_DONE`), which
+    /// `sqlite3_reset` / `sqlite3_finalize` return and hand to the
+    /// connection, with its message (`p->zErrMsg`).
+    vrc: c_int,
+    vmsg: Option<CString>,
+    /// A `step` ran the statement since its last reset (`p->pc >= 0`).
+    ran: bool,
+    /// The run ended (`SQLITE_DONE` or an error): the next `step` resets
+    /// the statement first (`VDBE_HALT_STATE`).
+    halted: bool,
+    /// Prepared with the legacy `sqlite3_prepare` / `sqlite3_prepare16`: a
+    /// failed `step` reports `SQLITE_ERROR` (or `SQLITE_BUSY`), and the
+    /// error itself is reported by `sqlite3_reset` / `sqlite3_finalize`.
+    legacy: bool,
     /// Per-parameter slot metadata by SQLite numbering (index 0 = parameter 1):
     /// `Some(":name")` for a named parameter (bind routes to `params.named`),
     /// `None` for an anonymous `?` or numbered `?N` (routes to `params.positional`).
@@ -545,18 +558,26 @@ fn shared_memory_name(path: &str) -> Option<&str> {
     (shared && memory).then_some(name)
 }
 
-fn open_connection(path: &str) -> Result<Connection, crate::Error> {
+/// `sqlite3_open_v2` flag: open the database for reading and writing.
+pub const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
+/// `sqlite3_open_v2` flag: create the database file if it does not exist.
+pub const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+
+fn open_connection(path: &str, flags: c_int) -> Result<Connection, crate::Error> {
     if path.is_empty() || path == ":memory:" {
         return Connection::open_memory();
     }
     if let Some(name) = shared_memory_name(path) {
         return Connection::open_shared_memory(name);
     }
-    // Open if it exists, else create — SQLite's default behaviour.
-    match Connection::open(path) {
-        Ok(c) => Ok(c),
-        Err(_) => Connection::create(path),
-    }
+    let how = if flags & SQLITE_OPEN_READONLY != 0 {
+        crate::vfs::OpenFlags::READ_ONLY
+    } else if flags & SQLITE_OPEN_CREATE != 0 || flags & 7 == 0 {
+        crate::vfs::OpenFlags::READ_WRITE_CREATE
+    } else {
+        crate::vfs::OpenFlags::READ_WRITE
+    };
+    Connection::open_with_flags(path, how)
 }
 
 /// The result code and `sqlite3_errmsg` of a failed `sqlite3_open_v2`: a
@@ -574,7 +595,14 @@ fn open_error(e: &crate::Error) -> (c_int, String) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut sqlite3) -> c_int {
-    unsafe { sqlite3_open_v2(filename, pp_db, 0, core::ptr::null()) }
+    unsafe {
+        sqlite3_open_v2(
+            filename,
+            pp_db,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+            core::ptr::null(),
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -596,8 +624,7 @@ pub unsafe extern "C" fn sqlite3_open_v2(
         path.to_string()
     };
     let fname = CString::new(stored_name).unwrap_or_default();
-    let readonly = flags & SQLITE_OPEN_READONLY != 0;
-    match open_connection(path) {
+    match open_connection(path, flags) {
         Ok(conn) => {
             let db = Box::new(sqlite3 {
                 conn,
@@ -608,7 +635,6 @@ pub unsafe extern "C" fn sqlite3_open_v2(
                 last_insert_rowid: 0,
                 error_offset: -1,
                 filename: fname,
-                readonly,
                 stmts: Vec::new(),
                 dbconfig: DBCONFIG_DEFAULTS,
             });
@@ -627,7 +653,6 @@ pub unsafe extern "C" fn sqlite3_open_v2(
                 last_insert_rowid: 0,
                 error_offset: -1,
                 filename: fname,
-                readonly,
                 stmts: Vec::new(),
                 dbconfig: DBCONFIG_DEFAULTS,
             });
@@ -665,9 +690,11 @@ pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
         return c"out of memory".as_ptr();
     }
     let db = unsafe { &*db };
+    // The message of the last error while there is one (`db->pErr`), else
+    // the result code's own text (`another row available`, ...).
     match &db.errmsg {
-        Some(m) => m.as_ptr(),
-        None => c"not an error".as_ptr(),
+        Some(m) if db.errcode != SQLITE_OK => m.as_ptr(),
+        _ => sqlite3_errstr(db.errcode),
     }
 }
 
@@ -827,6 +854,11 @@ pub extern "C" fn sqlite3_errstr(rc: c_int) -> *const c_char {
 type ExecCallback =
     Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>;
 
+/// `sqlite3_exec`: prepare, step and finalize each statement of `sql` in
+/// turn, as SQLite does, handing each row to `callback`. Any statement
+/// `sqlite3_prepare_v2` runs runs here (a row-returning `PRAGMA
+/// journal_mode = WAL` included); a callback that returns non-zero stops it
+/// with `SQLITE_ABORT`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_exec(
     db: *mut sqlite3,
@@ -836,136 +868,86 @@ pub unsafe extern "C" fn sqlite3_exec(
     errmsg: *mut *mut c_char,
 ) -> c_int {
     if db.is_null() {
-        return SQLITE_ERROR;
+        return SQLITE_MISUSE;
     }
-    let db = unsafe { &mut *db };
-    db.clear_error();
-    let bytes = unsafe { cbytes(sql) };
-    // Non-UTF-8 bytes are split on the same-length shadow, and each statement
-    // then runs from its raw bytes (see `sqlite3_prepare_v2`).
-    let shadow = crate::sql::token::utf8_shadow(bytes);
-    let sql = shadow.as_str();
-    let is_raw = shadow.as_bytes() != bytes;
-
-    // Run each `;`-separated statement in turn (SQLite's exec loops over the tail).
-    for stmt in split_statements(sql) {
-        let stmt = stmt.trim();
-        if stmt.is_empty() {
-            continue;
-        }
-        let off = stmt.as_ptr() as usize - sql.as_ptr() as usize;
-        let raw = &bytes[off..off + stmt.len()];
-        if is_raw && core::str::from_utf8(raw).is_err() {
-            let outcome = if is_row_producer(stmt) {
-                db.conn.query_bytes(raw).map(Some)
-            } else if has_returning(stmt) {
-                db.conn
-                    .execute_returning_bytes(raw, &Params::default())
-                    .map(Some)
-            } else {
-                db.conn.execute_bytes(raw).map(|n| {
-                    db.changes = n as c_int;
-                    None
-                })
-            };
-            match outcome {
-                Ok(maybe_qr) => {
-                    db.last_insert_rowid = db.conn.last_insert_rowid();
-                    if let Some(qr) = maybe_qr
-                        && let Some(cb) = callback
-                        && invoke_exec_callback(cb, arg, &qr) != SQLITE_OK
-                    {
-                        db.set_error(SQLITE_ERROR, "callback requested abort");
-                        return SQLITE_ERROR;
-                    }
-                }
-                Err(e) => {
-                    let rc = db.set_error_e(&e);
-                    unsafe { write_errmsg(errmsg, &errmsg_of(&e)) };
-                    return rc;
-                }
-            }
-            continue;
-        }
-        // Three cases: a pure reader (SELECT/… — rows for the callback, `changes`
-        // untouched), an IUD…RETURNING (rows for the callback AND `changes`), or a
-        // plain mutation (no rows, `changes` only).
-        let is_reader = is_row_producer(stmt);
-        let outcome = if is_reader {
-            db.conn.query(stmt).map(Some)
-        } else if has_returning(stmt) {
-            db.conn
-                .execute_returning(stmt, &Params::default())
-                .map(Some)
-        } else {
-            db.conn.execute(stmt).map(|n| {
-                db.changes = n as c_int;
-                None
-            })
-        };
-        match outcome {
-            Ok(maybe_qr) => {
-                db.last_insert_rowid = db.conn.last_insert_rowid();
-                if let Some(qr) = maybe_qr {
-                    if !is_reader {
-                        // IUD…RETURNING: one row per affected row.
-                        db.changes = qr.rows.len() as c_int;
-                    }
-                    if let Some(cb) = callback
-                        && invoke_exec_callback(cb, arg, &qr) != SQLITE_OK
-                    {
-                        db.set_error(SQLITE_ERROR, "callback requested abort");
-                        return SQLITE_ERROR;
-                    }
-                }
-            }
-            Err(e) => {
-                let rc = db.set_error_e(&e);
-                unsafe { write_errmsg(errmsg, &errmsg_of(&e)) };
-                return rc;
-            }
-        }
-    }
-    SQLITE_OK
-}
-
-fn invoke_exec_callback(
-    cb: unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
-    arg: *mut c_void,
-    qr: &QueryResult,
-) -> c_int {
-    // Column names are shared across all rows.
-    let names: Vec<CString> = qr
-        .columns
-        .iter()
-        .map(|c| CString::new(c.as_str()).unwrap_or_default())
-        .collect();
-    let mut name_ptrs: Vec<*mut c_char> = names.iter().map(|c| c.as_ptr() as *mut c_char).collect();
-    for row in &qr.rows {
-        let cells: Vec<Option<CString>> = row
-            .iter()
-            .map(|v| value_to_text(v).map(|b| CString::new(b).unwrap_or_default()))
-            .collect();
-        let mut cell_ptrs: Vec<*mut c_char> = cells
-            .iter()
-            .map(|c| match c {
-                Some(s) => s.as_ptr() as *mut c_char,
-                None => core::ptr::null_mut(),
-            })
-            .collect();
-        let rc = unsafe {
-            cb(
-                arg,
-                qr.columns.len() as c_int,
-                cell_ptrs.as_mut_ptr(),
-                name_ptrs.as_mut_ptr(),
-            )
-        };
+    let mut z: *const c_char = if sql.is_null() { c"".as_ptr() } else { sql };
+    unsafe { &mut *db }.clear_error();
+    let mut rc = SQLITE_OK;
+    let mut stmt: *mut sqlite3_stmt = core::ptr::null_mut();
+    'statements: while rc == SQLITE_OK && unsafe { *z } != 0 {
+        let mut left: *const c_char = core::ptr::null();
+        rc = unsafe { sqlite3_prepare_v2(db, z, -1, &mut stmt, &mut left) };
         if rc != SQLITE_OK {
-            return SQLITE_ERROR;
+            break;
+        }
+        if stmt.is_null() {
+            // (A comment or white space.)
+            z = left;
+            continue;
+        }
+        let mut names: Option<Vec<CString>> = None;
+        loop {
+            rc = unsafe { sqlite3_step(stmt) };
+            if let Some(cb) = callback
+                && rc == SQLITE_ROW
+            {
+                let n = unsafe { sqlite3_column_count(stmt) };
+                let names = names.get_or_insert_with(|| {
+                    (0..n)
+                        .map(|i| {
+                            let p = unsafe { sqlite3_column_name(stmt, i) };
+                            if p.is_null() {
+                                CString::default()
+                            } else {
+                                CString::from(unsafe { CStr::from_ptr(p) })
+                            }
+                        })
+                        .collect()
+                });
+                let mut name_ptrs: Vec<*mut c_char> =
+                    names.iter().map(|c| c.as_ptr() as *mut c_char).collect();
+                let mut cells: Vec<*mut c_char> = (0..n)
+                    .map(|i| unsafe { sqlite3_column_text(stmt, i) } as *mut c_char)
+                    .collect();
+                let stop = unsafe { cb(arg, n, cells.as_mut_ptr(), name_ptrs.as_mut_ptr()) };
+                if stop != 0 {
+                    // The callback asked to stop: SQLITE_ABORT.
+                    unsafe { sqlite3_finalize(stmt) };
+                    stmt = core::ptr::null_mut();
+                    rc = SQLITE_ABORT;
+                    let d = unsafe { &mut *db };
+                    d.errcode = SQLITE_ABORT;
+                    d.errmsg = None;
+                    d.error_offset = -1;
+                    break 'statements;
+                }
+            }
+            if rc != SQLITE_ROW {
+                rc = unsafe { sqlite3_finalize(stmt) };
+                stmt = core::ptr::null_mut();
+                z = left;
+                while matches!(
+                    unsafe { *z } as u8,
+                    b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'
+                ) {
+                    z = unsafe { z.add(1) };
+                }
+                break;
+            }
         }
     }
-    SQLITE_OK
+    if !stmt.is_null() {
+        unsafe { sqlite3_finalize(stmt) };
+    }
+    if !errmsg.is_null() {
+        if rc != SQLITE_OK {
+            let m = unsafe { CStr::from_ptr(sqlite3_errmsg(db)) };
+            unsafe { *errmsg = heap_cstr(m.to_bytes()) };
+        } else {
+            unsafe { *errmsg = core::ptr::null_mut() };
+        }
+    }
+    rc
 }
 
 /// Write an owned copy of `msg` into `*errmsg` (freed by `sqlite3_free`).
@@ -979,10 +961,11 @@ unsafe fn write_errmsg(errmsg: *mut *mut c_char, msg: &str) {
 
 // --- prepare / step / finalize ------------------------------------------------
 
-/// The legacy `sqlite3_prepare` (v1). The only v1/v2 difference is that a v1
-/// statement does not auto-reprepare on a schema change; this shim's materialized
-/// model never exposes a stale prepared plan, so v1 is a straight synonym of
-/// `sqlite3_prepare_v2`.
+/// The legacy `sqlite3_prepare` (v1): like `sqlite3_prepare_v2`, except that
+/// a failed `step` reports `SQLITE_ERROR` (or `SQLITE_BUSY`) and leaves the
+/// error to `sqlite3_reset` / `sqlite3_finalize`. (A v1 statement does not
+/// auto-reprepare on a schema change either; this shim never exposes a stale
+/// prepared plan.)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_prepare(
     db: *mut sqlite3,
@@ -991,7 +974,20 @@ pub unsafe extern "C" fn sqlite3_prepare(
     pp_stmt: *mut *mut sqlite3_stmt,
     pz_tail: *mut *const c_char,
 ) -> c_int {
-    unsafe { sqlite3_prepare_v2(db, sql, n_byte, pp_stmt, pz_tail) }
+    let rc = unsafe { sqlite3_prepare_v2(db, sql, n_byte, pp_stmt, pz_tail) };
+    unsafe { mark_legacy(pp_stmt) };
+    rc
+}
+
+/// A statement of the legacy `sqlite3_prepare` / `sqlite3_prepare16`: its
+/// failed `step` reports `SQLITE_ERROR`, the error itself coming from the
+/// reset or finalize.
+unsafe fn mark_legacy(pp_stmt: *mut *mut sqlite3_stmt) {
+    if !pp_stmt.is_null()
+        && let Some(st) = unsafe { (*pp_stmt).as_mut() }
+    {
+        st.legacy = true;
+    }
 }
 
 /// Like `sqlite3_prepare_v2` with a `prepFlags` argument; the flags (persistent,
@@ -1046,8 +1042,10 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         // Point into the caller's buffer at the tail offset.
         unsafe { *pz_tail = sql.add(tail_off) };
     }
-    if head.trim().is_empty() {
-        // Empty statement: a NULL stmt with SQLITE_OK, like SQLite.
+    let body = strip_ws_comments(head);
+    if body.trim().is_empty() || body.trim_end() == ";" {
+        // Empty statement (white space, comments, a lone `;`): a NULL stmt
+        // with SQLITE_OK, like SQLite.
         return SQLITE_OK;
     }
 
@@ -1061,7 +1059,11 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
         cur: None,
         next: 0,
         executed: false,
-        step_err: SQLITE_OK,
+        vrc: SQLITE_OK,
+        vmsg: None,
+        ran: false,
+        halted: false,
+        legacy: false,
         param_name_scratch: None,
         sql_cstr: None,
         text_scratch: Vec::new(),
@@ -1274,14 +1276,71 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int {
     if stmt.is_null() {
         return SQLITE_ERROR;
     }
-    let rc = unsafe { step_inner(stmt) };
-    // What `sqlite3_reset` reports: the error of the most recent step.
-    unsafe { &mut *stmt }.step_err = if rc == SQLITE_ROW || rc == SQLITE_DONE {
-        SQLITE_OK
-    } else {
-        rc
+    let st = unsafe { &mut *stmt };
+    // A statement whose run ended is reset first (SQLite's automatic reset
+    // of a halted statement), handing its error to the connection.
+    if st.halted {
+        stmt_reset(st);
+    }
+    st.ran = true;
+    let Some(db) = (unsafe { st.db.as_mut() }) else {
+        return SQLITE_MISUSE;
     };
+    // (The connection's message as it stood: a legacy statement's failed
+    // step leaves it alone.)
+    let prev_msg = if st.legacy { db.errmsg.clone() } else { None };
+    let rc = unsafe { step_inner(stmt) };
+    let st = unsafe { &mut *stmt };
+    let db = unsafe { &mut *st.db };
+    match rc {
+        SQLITE_ROW => db.errcode = SQLITE_ROW,
+        SQLITE_DONE => {
+            db.errcode = SQLITE_DONE;
+            st.halted = true;
+        }
+        _ => {
+            // `p->rc`, with the message, kept for reset / finalize. The
+            // engine recorded both on the connection (`sqlite3VdbeTransferError`
+            // of a `sqlite3_prepare_v2` statement).
+            st.halted = true;
+            st.vrc = if db.errcode & 0xff == rc {
+                db.errcode
+            } else {
+                rc
+            };
+            st.vmsg = db.errmsg.clone();
+            if st.legacy {
+                let code = if rc == SQLITE_BUSY {
+                    SQLITE_BUSY
+                } else {
+                    SQLITE_ERROR
+                };
+                db.errcode = code;
+                db.errmsg = prev_msg;
+                db.error_offset = -1;
+                return code;
+            }
+        }
+    }
     rc
+}
+
+/// `sqlite3VdbeReset` of a statement: end its run, hand its error (or
+/// success) to the connection if it ran, and return that error's primary
+/// code.
+fn stmt_reset(st: &mut sqlite3_stmt) -> c_int {
+    st.reset_run();
+    st.halted = false;
+    let rc = core::mem::replace(&mut st.vrc, SQLITE_OK);
+    let msg = st.vmsg.take();
+    if core::mem::replace(&mut st.ran, false)
+        && let Some(db) = unsafe { st.db.as_mut() }
+    {
+        db.errcode = rc;
+        db.errmsg = msg;
+        db.error_offset = -1;
+    }
+    rc & 0xff
 }
 
 /// [`sqlite3_step`] proper.
@@ -1408,10 +1467,8 @@ pub unsafe extern "C" fn sqlite3_reset(stmt: *mut sqlite3_stmt) -> c_int {
     if stmt.is_null() {
         return SQLITE_ERROR;
     }
-    let stmt = unsafe { &mut *stmt };
-    stmt.reset_run();
     // (Like `sqlite3_reset`: the error of the most recent step, if any.)
-    core::mem::replace(&mut stmt.step_err, SQLITE_OK)
+    stmt_reset(unsafe { &mut *stmt })
 }
 
 #[unsafe(no_mangle)]
@@ -1426,7 +1483,10 @@ pub unsafe extern "C" fn sqlite3_clear_bindings(stmt: *mut sqlite3_stmt) -> c_in
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
+    let mut rc = SQLITE_OK;
     if !stmt.is_null() {
+        // `sqlite3VdbeFinalize`: the reset's error is the finalize's.
+        rc = stmt_reset(unsafe { &mut *stmt });
         // De-register from the owning connection's live-statement list first, so a
         // later `sqlite3_next_stmt` never hands back this dangling pointer.
         let db = unsafe { &*stmt }.db;
@@ -1438,7 +1498,7 @@ pub unsafe extern "C" fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int {
         carray_release(unsafe { &mut *stmt }, None);
         drop(unsafe { Box::from_raw(stmt) });
     }
-    SQLITE_OK
+    rc
 }
 
 /// The connection that prepared this statement (`sqlite3_db_handle`).
@@ -1473,8 +1533,24 @@ pub unsafe extern "C" fn sqlite3_sql(stmt: *mut sqlite3_stmt) -> *const c_char {
 /// named parameter (`:x`/`@x`/`$x`), else to `params.positional`. Out-of-range
 /// against the statement's known parameter count yields `SQLITE_RANGE`.
 fn bind_at(stmt: &mut sqlite3_stmt, idx: c_int, v: Value) -> c_int {
-    if idx < 1 || idx as usize > stmt.param_names.len() {
-        return SQLITE_RANGE;
+    // `vdbeUnbind`: a statement that ran since its last reset cannot be
+    // bound (SQLITE_MISUSE); the outcome is the connection's error.
+    let rc = if stmt.ran {
+        SQLITE_MISUSE
+    } else if idx < 1 || idx as usize > stmt.param_names.len() {
+        SQLITE_RANGE
+    } else {
+        SQLITE_OK
+    };
+    if let Some(db) = unsafe { stmt.db.as_mut() } {
+        db.errcode = rc;
+        if rc != SQLITE_OK {
+            db.errmsg = None;
+            db.error_offset = -1;
+        }
+    }
+    if rc != SQLITE_OK {
+        return rc;
     }
     // Column metadata (`sqlite3_column_count` before the first `step`) may
     // have started the query already: rebinding before any row was stepped
@@ -2703,8 +2779,8 @@ pub unsafe extern "C" fn sqlite3_prepare16_v2(
     unsafe { sqlite3_prepare_v2(db, c.as_ptr(), -1, pp_stmt, core::ptr::null_mut()) }
 }
 
-/// The legacy `sqlite3_prepare16` (v1); like `sqlite3_prepare16_v2` but with the
-/// v1 no-reprepare semantics, which this shim does not distinguish. Delegates.
+/// The legacy `sqlite3_prepare16` (v1): `sqlite3_prepare16_v2` with the step
+/// error reporting of [`sqlite3_prepare`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_prepare16(
     db: *mut sqlite3,
@@ -2713,7 +2789,9 @@ pub unsafe extern "C" fn sqlite3_prepare16(
     pp_stmt: *mut *mut sqlite3_stmt,
     pz_tail: *mut *const c_void,
 ) -> c_int {
-    unsafe { sqlite3_prepare16_v2(db, sql, n_byte, pp_stmt, pz_tail) }
+    let rc = unsafe { sqlite3_prepare16_v2(db, sql, n_byte, pp_stmt, pz_tail) };
+    unsafe { mark_legacy(pp_stmt) };
+    rc
 }
 
 /// `sqlite3_prepare16_v3`: `sqlite3_prepare16_v2` plus a `prepFlags` argument. The
@@ -2789,12 +2867,9 @@ pub unsafe extern "C" fn sqlite3_errmsg16(db: *mut sqlite3) -> *const c_void {
     if db.is_null() {
         return core::ptr::null();
     }
+    let msg = unsafe { CStr::from_ptr(sqlite3_errmsg(db)) };
     let db = unsafe { &mut *db };
-    let msg = match &db.errmsg {
-        Some(m) => m.to_str().unwrap_or("").to_string(),
-        None => "not an error".to_string(),
-    };
-    let u = str_to_utf16_nul(&msg);
+    let u = str_to_utf16_nul(&msg.to_string_lossy());
     let p = u.as_ptr() as *const c_void;
     db.errmsg16 = Some(u);
     p
@@ -3280,69 +3355,47 @@ pub unsafe extern "C" fn sqlite3_get_table(
             *pz_errmsg = core::ptr::null_mut();
         }
     }
-    let db = unsafe { &mut *db };
-    db.clear_error();
-    let sql = unsafe { cstr(z_sql) };
-
-    // Owned accumulator (flat, row-major): column names first, then one entry per
-    // cell. `None` marks a SQL NULL cell. Kept in Rust ownership so that on an
-    // error we simply drop it — no manual freeing, no leak.
-    let mut cells: Vec<Option<Vec<u8>>> = Vec::new();
-    let mut n_col: usize = 0;
-    let mut n_row: usize = 0;
-
-    for stmt in split_statements(sql) {
-        let stmt = stmt.trim();
-        if stmt.is_empty() {
-            continue;
-        }
-        let is_reader = is_row_producer(stmt);
-        let outcome = if is_reader {
-            db.conn.query(stmt).map(Some)
-        } else if has_returning(stmt) {
-            db.conn
-                .execute_returning(stmt, &Params::default())
-                .map(Some)
-        } else {
-            db.conn.execute(stmt).map(|n| {
-                db.changes = n as c_int;
-                None
-            })
-        };
-        match outcome {
-            Ok(maybe_qr) => {
-                db.last_insert_rowid = db.conn.last_insert_rowid();
-                if let Some(qr) = maybe_qr {
-                    let this_cols = qr.columns.len();
-                    for row in &qr.rows {
-                        if n_row == 0 {
-                            // First result row overall: learn the columns + emit names.
-                            n_col = this_cols;
-                            for c in &qr.columns {
-                                cells.push(Some(c.as_str().as_bytes().to_vec()));
-                            }
-                        } else if this_cols != n_col {
-                            let msg =
-                                "sqlite3_get_table() called with two or more incompatible queries";
-                            db.set_error(SQLITE_ERROR, msg);
-                            unsafe { write_errmsg(pz_errmsg, msg) };
-                            return SQLITE_ERROR;
-                        }
-                        for v in row {
-                            cells.push(value_to_text(v));
-                        }
-                        n_row += 1;
-                    }
-                }
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                db.set_error(SQLITE_ERROR, &msg);
-                unsafe { write_errmsg(pz_errmsg, &msg) };
-                return SQLITE_ERROR;
+    // `sqlite3_exec` with `sqlite3_get_table_cb` (so any statement exec
+    // runs runs here), accumulating into an owned, flat, row-major list:
+    // the column names first, then one entry per cell (`None` for a SQL
+    // NULL). On an error it is simply dropped.
+    let mut acc = GetTable {
+        cells: Vec::new(),
+        n_col: 0,
+        n_row: 0,
+        err: None,
+    };
+    let rc = unsafe {
+        sqlite3_exec(
+            db,
+            z_sql,
+            Some(get_table_cb),
+            &mut acc as *mut GetTable as *mut c_void,
+            pz_errmsg,
+        )
+    };
+    if rc & 0xff == SQLITE_ABORT
+        && let Some(msg) = acc.err
+    {
+        // The callback stopped it: two incompatible queries.
+        if !pz_errmsg.is_null() {
+            unsafe {
+                sqlite3_free(*pz_errmsg as *mut c_void);
+                write_errmsg(pz_errmsg, msg);
             }
         }
+        unsafe { &mut *db }.errcode = SQLITE_ERROR;
+        return SQLITE_ERROR;
     }
+    if rc != SQLITE_OK {
+        return rc;
+    }
+    let GetTable {
+        cells,
+        n_col,
+        n_row,
+        ..
+    } = acc;
 
     // Materialize the flat block: slot 0 = nData, then every cell as a raw
     // CString (NULL cell → NULL pointer).
@@ -3370,6 +3423,45 @@ pub unsafe extern "C" fn sqlite3_get_table(
         }
     }
     SQLITE_OK
+}
+
+/// What `sqlite3_get_table` collects (`TabResult`).
+struct GetTable {
+    cells: Vec<Option<Vec<u8>>>,
+    n_col: usize,
+    n_row: usize,
+    /// The error that stopped it (`TabResult.zErrMsg`).
+    err: Option<&'static str>,
+}
+
+/// `sqlite3_get_table_cb`: the column names with the first row, then each
+/// row's cells.
+unsafe extern "C" fn get_table_cb(
+    arg: *mut c_void,
+    n_col: c_int,
+    argv: *mut *mut c_char,
+    colv: *mut *mut c_char,
+) -> c_int {
+    let acc = unsafe { &mut *(arg as *mut GetTable) };
+    let n = n_col.max(0) as usize;
+    let text =
+        |p: *mut c_char| (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_bytes().to_vec());
+    if acc.n_row == 0 {
+        acc.n_col = n;
+        for i in 0..n {
+            acc.cells.push(text(unsafe { *colv.add(i) }));
+        }
+    } else if acc.n_col != n {
+        acc.err = Some("sqlite3_get_table() called with two or more incompatible queries");
+        return 1;
+    }
+    if !argv.is_null() {
+        for i in 0..n {
+            acc.cells.push(text(unsafe { *argv.add(i) }));
+        }
+        acc.n_row += 1;
+    }
+    0
 }
 
 /// `sqlite3_free_table`: release a block returned by [`sqlite3_get_table`]. See
@@ -3610,29 +3702,6 @@ fn first_statement(sql: &str) -> (&str, usize) {
         Some(end) => (&sql[..end], end),
         None => (sql, sql.len()),
     }
-}
-
-/// Split a batch into `;`-separated statements (quoting/comment aware).
-fn split_statements(sql: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut rest = sql;
-    while !rest.is_empty() {
-        match statement_end(rest) {
-            Some(end) => {
-                out.push(&rest[..end]);
-                rest = &rest[end..];
-                // Skip the delimiter itself.
-                if rest.starts_with(';') {
-                    rest = &rest[1..];
-                }
-            }
-            None => {
-                out.push(rest);
-                break;
-            }
-        }
-    }
-    out
 }
 
 /// Byte offset just past the first top-level `;` (INCLUSIVE of the `;`), or None.
@@ -4268,20 +4337,23 @@ pub unsafe extern "C" fn sqlite3_db_filename(
     }
 }
 
-/// `sqlite3_db_readonly`: 1 if database `z_db_name` is read-only, 0 if
-/// read-write, -1 if it is not an attached database. Only `main` is tracked; the
-/// read-only bit is captured from `sqlite3_open_v2`'s flags.
+/// `sqlite3_db_readonly`: 1 if database `z_db_name` (`main` when NULL) is
+/// read-only (opened with `SQLITE_OPEN_READONLY`, or attached by such a
+/// connection), 0 if read-write, -1 if no database of that name is open.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, z_db_name: *const c_char) -> c_int {
     if db.is_null() {
         return -1;
     }
     let db = unsafe { &*db };
-    let name = unsafe { cstr(z_db_name) };
-    if z_db_name.is_null() || name.eq_ignore_ascii_case("main") {
-        db.readonly as c_int
+    let name = if z_db_name.is_null() {
+        "main"
     } else {
-        -1
+        unsafe { cstr(z_db_name) }
+    };
+    match db.conn.db_readonly(name) {
+        Some(ro) => ro as c_int,
+        None => -1,
     }
 }
 
@@ -4875,6 +4947,16 @@ pub unsafe extern "C" fn sqlite3_db_config(
         return SQLITE_ERROR;
     }
     let bit = 1u32 << (op - 1002);
+    // SQLITE_DBCONFIG_WRITABLE_SCHEMA is `PRAGMA writable_schema`.
+    if op == 1011 {
+        if onoff >= 0 {
+            db.conn.set_writable_schema(onoff > 0);
+        }
+        if !p_res.is_null() {
+            unsafe { *p_res = db.conn.writable_schema() as c_int };
+        }
+        return SQLITE_OK;
+    }
     if onoff > 0 {
         db.dbconfig |= bit;
     } else if onoff == 0 {

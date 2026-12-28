@@ -74,6 +74,12 @@ pub enum Error {
     Io(String),
     /// The database file is locked (`SQLITE_BUSY`).
     Busy,
+    /// A read transaction in WAL mode cannot become a write transaction:
+    /// another connection committed since it began, so its snapshot is no
+    /// longer the newest (`SQLITE_BUSY`; extended code
+    /// `SQLITE_BUSY_SNAPSHOT`, 517). Ending the transaction and starting
+    /// again is the way out; retrying the statement in it fails the same.
+    BusySnapshot,
     /// Access permission denied (`SQLITE_PERM` / `SQLITE_CANTOPEN`).
     CantOpen(String),
     /// A constraint violation (`SQLITE_CONSTRAINT`). The message names the
@@ -142,7 +148,7 @@ impl Error {
             | Error::Unsupported(_) => 1, // SQLITE_ERROR
             Error::Corrupt(_) | Error::CorruptCode(..) => 11, // SQLITE_CORRUPT
             Error::Io(_) => 10,                               // SQLITE_IOERR
-            Error::Busy => 5,                                 // SQLITE_BUSY
+            Error::Busy | Error::BusySnapshot => 5,           // SQLITE_BUSY
             Error::CantOpen(_) => 14,                         // SQLITE_CANTOPEN
             Error::Constraint(_) | Error::ConstraintCode(..) => 19, // SQLITE_CONSTRAINT
             Error::Abort(_) => 4,                             // SQLITE_ABORT
@@ -161,6 +167,7 @@ impl Error {
     pub fn extended_code(&self) -> i32 {
         match self {
             Error::ConstraintCode(_, c) | Error::CorruptCode(_, c) => *c,
+            Error::BusySnapshot => 517, // SQLITE_BUSY_SNAPSHOT
             Error::Constraint(m) => {
                 let starts = |p: &str| m.starts_with(p);
                 if starts("UNIQUE constraint failed") {
@@ -231,7 +238,7 @@ impl Error {
             | Error::Abort(m)
             | Error::Locked(m)
             | Error::Auth(m) => m,
-            Error::Busy => "database is locked",
+            Error::Busy | Error::BusySnapshot => "database is locked",
             Error::Unsupported(m) => m,
         }
     }
@@ -259,7 +266,7 @@ impl fmt::Display for Error {
             // damage was found stays out of it (`corrupt_detail`, `Debug`).
             Error::Corrupt(_) | Error::CorruptCode(..) => f.write_str(self.message()),
             Error::Io(m) => write!(f, "disk I/O error: {m}"),
-            Error::Busy => write!(f, "database is locked"),
+            Error::Busy | Error::BusySnapshot => write!(f, "database is locked"),
             Error::CantOpen(m) => write!(f, "unable to open database file: {m}"),
             // The message already names the specific constraint (`UNIQUE
             // constraint failed: t.a`, `CHECK constraint failed: …`, a `RAISE()`
@@ -302,6 +309,9 @@ mod tests {
         let nn = Error::Constraint("NOT NULL constraint failed: t.a".to_string());
         assert_eq!(nn.extended_code(), 1299);
         assert_eq!(Error::Busy.extended_code(), 5);
+        let snap = Error::BusySnapshot;
+        assert_eq!((snap.code(), snap.extended_code()), (5, 517));
+        assert_eq!(snap.to_string(), "database is locked");
     }
 
     #[test]

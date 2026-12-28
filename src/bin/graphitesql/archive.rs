@@ -108,7 +108,7 @@ fn err_rc(e: &graphitesql::Error) -> i32 {
         E::CantOpen(_) => 14,
         E::Corrupt(_) | E::CorruptCode(..) => 11,
         E::Constraint(_) | E::ConstraintCode(..) => 19,
-        E::Busy => 5,
+        E::Busy | E::BusySnapshot => 5,
         E::Locked(_) => 6,
         E::Io(_) => 10,
         E::Abort(_) => 4,

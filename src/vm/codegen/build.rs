@@ -75,11 +75,16 @@ pub fn code_table_locks(p: &mut Parse) {
     }
 }
 
+/// `SQLITE_WriteSchema` (`db->flags`) in `Parse::trig.db_flags`, set only
+/// when `sqlite3WritableSchema(db)`: `PRAGMA writable_schema` on and
+/// `SQLITE_DBCONFIG_DEFENSIVE` off.
+pub const SQLITE_WriteSchema: u32 = 0x0000_0001;
+
 /// `sqlite3IsReadOnly` (delete.c) of an ordinary table outside a nested
 /// parse: the schema table (`TF_Readonly`, root page 1) may not be
-/// modified (`PRAGMA writable_schema` is always off here).
-pub fn sqlite3_is_read_only(tab: &Table) -> Result<()> {
-    if tab.tnum == 1 && !tab.is_virtual() {
+/// modified unless `sqlite3WritableSchema(db)`.
+pub fn sqlite3_is_read_only(p: &Parse, tab: &Table) -> Result<()> {
+    if tab.tnum == 1 && !tab.is_virtual() && p.trig.db_flags & SQLITE_WriteSchema == 0 {
         return Err(Error::Error(format!(
             "table {} may not be modified",
             tab.name

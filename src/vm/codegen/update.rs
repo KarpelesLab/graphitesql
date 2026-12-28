@@ -57,8 +57,8 @@ fn on_conflict_code(oc: ast::OnConflict) -> u8 {
 }
 
 /// The table shapes UPDATE handles.
-fn check_update_table(tab: &Table) -> Result<()> {
-    super::build::sqlite3_is_read_only(tab)
+fn check_update_table(p: &Parse, tab: &Table) -> Result<()> {
+    super::build::sqlite3_is_read_only(p, tab)
 }
 
 /// `sqlite3ExprReferencesUpdatedColumn`: whether `e` reads a column being
@@ -547,7 +547,7 @@ pub fn sqlite3_update_impl(
         super::vtab::sqlite3_vtab_is_read_only(p, &tab)?;
     } else if p.nested == 0 {
         // A nested parse (DDL area) writes the schema tables.
-        check_update_table(&tab)?;
+        check_update_table(p, &tab)?;
     }
 
     // Allocate cursors for the table and for all indices.

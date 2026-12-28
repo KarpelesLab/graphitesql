@@ -351,6 +351,11 @@ pub struct WritePager {
     /// drops the cache rather than keep it (see
     /// [`acquire_write_intent_slow`](Self::acquire_write_intent_slow)).
     unlocked_fill: Cell<bool>,
+    /// Opened read-only (`SQLITE_OPEN_READONLY`, `BTS_READ_ONLY`): a write
+    /// transaction, a checkpoint and the close-time checkpoint are refused
+    /// with `attempt to write a readonly database`; `BEGIN IMMEDIATE`
+    /// starts a read transaction.
+    readonly: bool,
 }
 
 /// Slots of [`WritePager`]'s per-b-tree write generations.
@@ -526,6 +531,10 @@ fn with_presence(wal_file: Option<Box<dyn File>>) -> Option<Box<dyn File>> {
 /// next to the change counter (`pager_write_changecounter`).
 const SQLITE_VERSION_NUMBER: u32 = 3_055_000;
 
+/// The [`Error::Io`] of a checkpoint of a database opened read-only (whose
+/// file SQLite cannot write: `SQLITE_IOERR_WRITE`).
+pub(crate) const IOERR_WRITE_READONLY: &str = "write to a database opened read-only";
+
 const WAL_MAGIC: u32 = 0x377f_0682; // base magic; the LSB carries the checksum endianness
 const WAL_HDR_LEN: usize = 32;
 const WAL_FRAME_HDR_LEN: usize = 24;
@@ -642,6 +651,7 @@ impl WritePager {
             read_txn: Cell::new(false),
             transient_read: Cell::new(false),
             busy_timeout: Cell::new(0),
+            readonly: false,
             savepoints: Vec::new(),
             secure_delete: false,
             read_cache: RefCell::new(PageCache::new(pcache::DEFAULT_CACHE_SIZE, page_size)),
@@ -750,6 +760,7 @@ impl WritePager {
             read_txn: Cell::new(false),
             transient_read: Cell::new(false),
             busy_timeout: Cell::new(0),
+            readonly: false,
             savepoints: Vec::new(),
             secure_delete: false,
             read_cache: RefCell::new(PageCache::new(
@@ -1730,7 +1741,25 @@ impl WritePager {
     /// navigation read fresh pages under the lock, with no window for a foreign
     /// commit. Idempotent within a transaction (a no-op once `RESERVED` is held).
     pub fn begin_write(&mut self) -> Result<()> {
+        if self.readonly {
+            // (`sqlite3BeginTransaction`: a read-only database's `BEGIN
+            // IMMEDIATE` is a read transaction.)
+            return self.begin_read_txn();
+        }
         self.acquire_write_intent()
+    }
+
+    /// Open the database read-only (`SQLITE_OPEN_READONLY`): see
+    /// [`is_readonly`](Self::is_readonly).
+    pub fn set_readonly(&mut self, on: bool) {
+        self.readonly = on;
+    }
+
+    /// Whether the database was opened read-only: its write transactions,
+    /// checkpoints and close-time checkpoint fail with `attempt to write a
+    /// readonly database` (`SQLITE_READONLY`).
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
     }
 
     /// Whether this pager holds the write lock (a write transaction is
@@ -1758,6 +1787,9 @@ impl WritePager {
     /// through the busy handler), as `sqlite3PagerBegin(exFlag)` does. In WAL
     /// mode the write lock alone is taken (readers never block a WAL writer).
     pub fn begin_write_exclusive(&mut self) -> Result<()> {
+        if self.readonly {
+            return self.begin_read_txn();
+        }
         if self.wal.get().is_some() {
             self.acquire_write_intent()
         } else {
@@ -1778,6 +1810,9 @@ impl WritePager {
     #[inline(never)]
     fn acquire_write_intent_slow(&mut self) -> Result<()> {
         use crate::vfs::LockLevel;
+        if self.readonly {
+            return Err(Error::Error("attempt to write a readonly database".into()));
+        }
         let entry = self.held.get();
         if entry == LockLevel::Unlocked {
             // No transaction open: `sqlite3BtreeBeginTrans` runs the busy
@@ -1791,6 +1826,15 @@ impl WritePager {
             // busy handler once a read transaction is open — report BUSY at once.
             self.file.lock(LockLevel::Reserved)?;
             self.held.set(LockLevel::Reserved);
+            // `walBeginWriteTransaction`: in WAL mode, a read transaction
+            // whose snapshot is no longer the newest commit cannot write
+            // (its changes would be made to stale pages): SQLITE_BUSY_SNAPSHOT,
+            // the read transaction going on.
+            if let Err(e) = self.check_wal_snapshot_current() {
+                let _ = self.file.unlock(LockLevel::Shared);
+                self.held.set(LockLevel::Shared);
+                return Err(e);
+            }
         }
         // Entering a write transaction: a foreign connection over the same
         // VFS may have committed since the clean read cache was filled, so
@@ -1826,6 +1870,26 @@ impl WritePager {
                 self.release_locks();
             }
             return Err(e);
+        }
+        Ok(())
+    }
+
+    /// The write lock just taken over a pinned WAL read snapshot: fails with
+    /// [`Error::BusySnapshot`] when another connection (of this process, or —
+    /// read from the `-wal` — of another) has committed since the snapshot
+    /// was taken.
+    fn check_wal_snapshot_current(&self) -> Result<()> {
+        let Some(w) = self.wal.get() else {
+            return Ok(());
+        };
+        if w.registered_mark.get().is_none() {
+            return Ok(());
+        }
+        self.catch_up_wal()?;
+        let mine = w.snapshot.get();
+        let latest = w.index.with(|ix| ix.snapshot());
+        if latest.mx_frame != mine.mx_frame || latest.generation != mine.generation {
+            return Err(Error::BusySnapshot);
         }
         Ok(())
     }
@@ -3390,7 +3454,7 @@ impl WritePager {
         }
         // `sqlite3PagerClose` → `pagerUnlockAndRollback` first.
         self.rollback();
-        if !self.file.sole_handle_in_process() {
+        if self.readonly || !self.file.sole_handle_in_process() {
             return;
         }
         // No busy handler at close (`sqlite3WalClose` tries the lock once).
@@ -3749,6 +3813,11 @@ impl WritePager {
         use crate::vfs::LockLevel;
         if self.wal.get().is_none() {
             return Ok((0, -1, -1));
+        }
+        if self.readonly {
+            // (SQLite's checkpoint writes the file opened read-only, which
+            // the OS refuses: SQLITE_IOERR_WRITE.)
+            return Err(Error::Io(IOERR_WRITE_READONLY.into()));
         }
         let page_size = self.page_size as u64;
 

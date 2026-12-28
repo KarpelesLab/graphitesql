@@ -613,6 +613,9 @@ impl Connection {
         // Virtual-table area: `sqlite_dbpage` is read-only in defensive mode.
         if self.defensive.get() {
             f |= vm::codegen::vtab::SQLITE_DEFENSIVE;
+        } else if pragma & vm::codegen::pragma::db_flags::SQLITE_WriteSchema != 0 {
+            // `sqlite3WritableSchema`: the schema table may be written.
+            f |= vm::codegen::build::SQLITE_WriteSchema;
         }
         if self.misc.scan_status.get() {
             f |= vm::planner::where_::SQLITE_StmtScanStatus;

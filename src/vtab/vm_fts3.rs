@@ -152,7 +152,7 @@ pub(crate) fn err_rc(e: &Error) -> i32 {
     match e {
         Error::Corrupt(_) | Error::CorruptCode(..) => SQLITE_CORRUPT_VTAB,
         Error::Constraint(_) | Error::ConstraintCode(..) => SQLITE_CONSTRAINT,
-        Error::Busy => 5,
+        Error::Busy | Error::BusySnapshot => 5,
         Error::Locked(_) => 6,
         Error::Error(m) if m == READONLY_MSG => SQLITE_READONLY,
         Error::Error(m) if m == AUTH_MSG => SQLITE_AUTH,

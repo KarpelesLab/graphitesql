@@ -381,8 +381,8 @@ pub fn sqlite3_generate_row_delete(
 /// (`sqlite3IsReadOnly`). Unlike INSERT/UPDATE, a DELETE does not care
 /// about CHECK, NOT NULL, STRICT, AUTOINCREMENT or stored generated
 /// columns.
-fn check_delete_table(tab: &Table) -> Result<()> {
-    super::build::sqlite3_is_read_only(tab)
+fn check_delete_table(p: &Parse, tab: &Table) -> Result<()> {
+    super::build::sqlite3_is_read_only(p, tab)
 }
 
 /// `sqlite3ResolveExprNames` of the WHERE clause `e` of a statement whose
@@ -501,7 +501,7 @@ pub fn sqlite3_delete_from(p: &mut Parse, s: &ast::Delete) -> Result<()> {
         super::vtab::sqlite3_vtab_is_read_only(p, &tab)?;
     } else if p.nested == 0 {
         // A nested parse (DDL area) writes the schema tables.
-        check_delete_table(&tab)?;
+        check_delete_table(p, &tab)?;
     }
     // SQLITE_IGNORE still deletes, row by row (no truncate optimization).
     let rcauth_ok =

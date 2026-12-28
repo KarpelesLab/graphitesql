@@ -69,6 +69,29 @@ impl Connection {
         self.defensive.get()
     }
 
+    /// Turn `PRAGMA writable_schema` on or off
+    /// (`SQLITE_DBCONFIG_WRITABLE_SCHEMA`: `SQLITE_WriteSchema` and
+    /// `SQLITE_NoSchemaError`). While it is on and defensive mode is off,
+    /// `INSERT` / `UPDATE` / `DELETE` may change `sqlite_schema` directly;
+    /// the connection keeps its catalog until the schema cookie changes, as
+    /// SQLite does.
+    pub fn set_writable_schema(&self, on: bool) {
+        use crate::vm::codegen::pragma::db_flags::{SQLITE_NoSchemaError, SQLITE_WriteSchema};
+        let bits = SQLITE_WriteSchema | SQLITE_NoSchemaError;
+        let mut x = self.vm_pragma.borrow_mut();
+        if on {
+            x.flags |= bits;
+        } else {
+            x.flags &= !bits;
+        }
+    }
+
+    /// Whether `PRAGMA writable_schema` is on (whatever defensive mode says).
+    pub fn writable_schema(&self) -> bool {
+        use crate::vm::codegen::pragma::db_flags::SQLITE_WriteSchema;
+        self.vm_pragma.borrow().flags & SQLITE_WriteSchema != 0
+    }
+
     /// The catalog a (possibly qualified) existing table reference resolves in.
     fn schema_for(&self, qual: Option<&str>, name: &str) -> Option<&Schema> {
         let db = match qual {

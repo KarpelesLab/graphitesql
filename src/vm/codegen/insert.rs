@@ -74,8 +74,8 @@ pub struct InsertParse {
 }
 
 /// The table shapes [`sqlite3_insert`] handles: every ordinary table.
-fn check_insert_table(tab: &Table) -> Result<()> {
-    super::build::sqlite3_is_read_only(tab)
+fn check_insert_table(p: &Parse, tab: &Table) -> Result<()> {
+    super::build::sqlite3_is_read_only(p, tab)
 }
 
 /// The `OE_*` code of an `OR <conflict>` clause.
@@ -1219,7 +1219,7 @@ pub fn sqlite3_insert(p: &mut Parse, s: &ast::Insert) -> Result<()> {
         super::vtab::sqlite3_vtab_is_read_only(p, &tab)?;
     } else if p.nested == 0 {
         // A nested parse (DDL area) writes the schema tables.
-        check_insert_table(&tab)?;
+        check_insert_table(p, &tab)?;
     }
     let without_rowid = !tab.has_rowid();
     // Triggers area: sqlite3TriggersExist (the RETURNING trigger included).

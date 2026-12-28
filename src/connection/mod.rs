@@ -499,6 +499,11 @@ pub struct Connection {
     /// (`db->aCollSeq`, `db->xCollNeeded`), shared with the statements it
     /// prepares.
     collations: Rc<crate::collation::Collations>,
+    // Open flags (field appended at the end):
+    /// How the database files are opened (`db->openFlags`): read-only, or
+    /// read-write with or without creating a missing file. `main` and every
+    /// file `ATTACH` opens follow it.
+    open_flags: OpenFlags,
 }
 
 /// planner package: `(schema cookie, sqlite_stat1 loads)`.
@@ -732,6 +737,7 @@ impl Connection {
             vm_stale_main: core::cell::Cell::new(false),
             vm_stale_catalog: core::cell::RefCell::new(None),
             collations: Default::default(),
+            open_flags: OpenFlags::READ_WRITE_CREATE,
         })
     }
 
@@ -757,6 +763,79 @@ impl Connection {
         let journal = vfs.open_companion(&journal_path(path))?;
         let wal = vfs.open_companion(&wal_path(path))?;
         Connection::open_vfs_lazy(path, main, Some(journal), Some(wal), false)
+    }
+
+    /// Open the database file `path` through `vfs` the way `flags` say, as
+    /// `sqlite3_open_v2` does with `SQLITE_OPEN_READONLY`,
+    /// `SQLITE_OPEN_READWRITE` and `SQLITE_OPEN_CREATE`:
+    ///
+    /// * [`OpenFlags::READ_ONLY`]: the file must exist; the connection reads
+    ///   it (taking its locks, reading its `-wal`, seeing other connections'
+    ///   commits) but every statement that would write it fails with
+    ///   `attempt to write a readonly database` (`SQLITE_READONLY`), and
+    ///   `BEGIN IMMEDIATE` starts a read transaction. The `temp` database
+    ///   stays writable; files `ATTACH` opens are read-only too.
+    /// * [`OpenFlags::READ_WRITE`]: the file must exist
+    ///   ([`Error::CantOpen`] otherwise).
+    /// * [`OpenFlags::READ_WRITE_CREATE`]: a missing file is created.
+    ///
+    /// Unlike [`open_readonly_vfs`](Self::open_readonly_vfs) (a snapshot
+    /// reader), a read-only connection opened here is a full SQLite reader.
+    pub fn open_with_flags_vfs(vfs: &dyn Vfs, path: &str, flags: OpenFlags) -> Result<Connection> {
+        let mut c = if !flags.write {
+            let main = vfs.open(path, OpenFlags::READ_ONLY)?;
+            if main.size()? == 0 {
+                // An empty file is an empty database (which it stays).
+                let main = Box::new(deferred_file::DeferredFile::new(main));
+                let mut db =
+                    deferred_file::fresh_pager(WritePager::create_wal(main, None, None, 4096)?)?;
+                db.set_readonly(true);
+                let mut c = Connection::from_pager(db)?;
+                c.main_file = path.to_string();
+                c
+            } else {
+                let journal = vfs.open_companion(&journal_path(path))?;
+                let wal = vfs.open_companion(&wal_path(path))?;
+                Connection::open_vfs_lazy(path, main, Some(journal), Some(wal), false)?
+            }
+        } else if flags.create && !vfs.exists(path)? {
+            Connection::create_vfs(vfs, path, 4096)?
+        } else {
+            Connection::open_vfs(vfs, path)?
+        };
+        c.open_flags = flags;
+        Ok(c)
+    }
+
+    /// [`open_with_flags_vfs`](Self::open_with_flags_vfs) through the
+    /// standard file VFS (requires `std`).
+    #[cfg(feature = "std")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+    pub fn open_with_flags(path: &str, flags: OpenFlags) -> Result<Connection> {
+        Connection::open_with_flags_vfs(&crate::vfs::std_file::StdVfs::new(), path, flags)
+    }
+
+    /// `sqlite3_db_readonly`: whether the database `name` (`main`, `temp`,
+    /// or an attached schema name) is read-only — opened with
+    /// [`OpenFlags::READ_ONLY`] (or by [`open_readonly`](Self::open_readonly)),
+    /// or attached by such a connection. `None` when no database of that name
+    /// is open (`temp` before its first use included). `PRAGMA query_only`
+    /// does not count.
+    pub fn db_readonly(&self, name: &str) -> Option<bool> {
+        let of = |b: &Backend| match b {
+            Backend::Write(w) => w.is_readonly(),
+            Backend::Read(_) => true,
+        };
+        if name.eq_ignore_ascii_case("main") {
+            return Some(!self.open_flags.write || of(&self.backend));
+        }
+        if name.eq_ignore_ascii_case("temp") {
+            return self.temp_db.as_ref().map(|_| false);
+        }
+        self.attached
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(name))
+            .map(|d| of(&d.backend))
     }
 
     /// Open an existing database read-only through `vfs`. If a `<path>-wal` file
@@ -2032,6 +2111,15 @@ impl Connection {
         // Re-read a catalog another connection's DDL made stale (SQLite's
         // schema-cookie check at transaction start).
         self.check_schema_cookie_mut()?;
+        // `BEGIN IMMEDIATE` / `EXCLUSIVE` starts a write transaction
+        // (`OP_Transaction` with P2 set), which `PRAGMA query_only` refuses
+        // — but not on a read-only database, whose is a read transaction.
+        if self.query_only
+            && matches!(&stmt, Statement::Begin(ty) if *ty != crate::sql::ast::TransactionType::Deferred)
+            && self.db_readonly("main") == Some(false)
+        {
+            return Err(Error::Error("attempt to write a readonly database".into()));
+        }
         // Transaction control: the program checks the transaction state,
         // then the connection applies the change (no autocommit around it).
         self.vm_route_txn(&stmt)?;
@@ -2695,6 +2783,7 @@ impl Connection {
             }
             _ => {}
         }
+        let keeps_catalog = schema_reload::keeps_catalog(&stmt);
         let affected = match stmt {
             Statement::Select(_) => return Err(Error::Unsupported("use query() for SELECT")),
             Statement::Explain { .. } => return Err(Error::Unsupported("use query() for EXPLAIN")),
@@ -2709,10 +2798,12 @@ impl Connection {
             // (`PRAGMA aux.user_version = N`).
             self.autocommit_write_commit()?;
             // Refresh the catalog from the committed image.
-            self.schema = crate::vm::schema::VmSchema::reread(
-                &self.schema,
-                Schema::read(self.backend.source())?,
-            );
+            if !keeps_catalog {
+                self.schema = crate::vm::schema::VmSchema::reread(
+                    &self.schema,
+                    Schema::read(self.backend.source())?,
+                );
+            }
         }
         Ok(affected)
     }
@@ -3004,7 +3095,17 @@ impl Connection {
     #[cfg(feature = "std")]
     fn open_attached_file(&self, path: &str) -> Result<Backend> {
         let vfs = crate::vfs::std_file::StdVfs::new();
-        let main = vfs.open(path, OpenFlags::READ_WRITE_CREATE)?;
+        // (`db->openFlags`: a read-only connection attaches read-only, one
+        // that may not create files attaches existing ones only.)
+        let flags = self.open_flags;
+        let main = vfs.open(
+            path,
+            match (flags.write, flags.create) {
+                (false, _) => OpenFlags::READ_ONLY,
+                (true, false) => OpenFlags::READ_WRITE,
+                (true, true) => OpenFlags::READ_WRITE_CREATE,
+            },
+        )?;
         let journal = vfs.open_companion(&journal_path(path))?;
         // The `-wal` companion too: an attached WAL-mode database must append
         // its commits to its log, never write the main file in rollback mode.
@@ -3021,6 +3122,8 @@ impl Connection {
         } else {
             WritePager::open_wal(main, Some(journal), Some(wal))?
         };
+        let mut db = db;
+        db.set_readonly(!flags.write);
         Ok(Backend::Write(Box::new(db)))
     }
 

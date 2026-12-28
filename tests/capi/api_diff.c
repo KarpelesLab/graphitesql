@@ -26,7 +26,17 @@
 **     from FTS3/4, FTS5 and R-Tree shadow-table damage, SQLITE_CORRUPT_INDEX
 **     from a row whose index entry is missing, a plain SQLITE_CORRUPT b-tree
 **     page reported as SQLite's bare message, SQLITE_ERROR_MISSING_COLLSEQ,
-**     SQLITE_CONSTRAINT_COMMITHOOK and SQLITE_CANTOPEN from sqlite3_open_v2.
+**     SQLITE_CONSTRAINT_COMMITHOOK and SQLITE_CANTOPEN from sqlite3_open_v2;
+**   - a SQLITE_OPEN_READONLY connection (SQLITE_READONLY writes, TEMP and
+**     BEGIN IMMEDIATE, sqlite3_db_readonly, ATTACH, WAL), missing files,
+**     PRAGMA query_only;
+**   - sqlite3_exec and sqlite3_get_table running every statement (row-
+**     returning PRAGMAs, RETURNING), a callback stopping exec;
+**   - PRAGMA writable_schema editing sqlite_schema (and DEFENSIVE, the
+**     DBCONFIG, RESET), the catalog reloaded only when SQLite reloads it;
+**   - SQLITE_BUSY_SNAPSHOT of a stale WAL read transaction's write;
+**   - the result codes of step / reset / finalize (SQLITE_ROW / SQLITE_DONE
+**     in sqlite3_errcode, the error finalize returns, legacy prepare).
 **
 ** Usage: api_diff DIR (a scratch directory for database files).
 */
@@ -1033,6 +1043,427 @@ static void ext_codes(void) {
   sqlite3_close(db);
 }
 
+/* sqlite3_exec with a callback printing every row it is handed. */
+static int print_cb(void *a, int n, char **v, char **c) {
+  int i;
+  printf("    ");
+  for (i = 0; i < n; i++)
+    printf("%s%s=%s", i ? "|" : "", c[i], v[i] ? v[i] : "NULL");
+  printf("\n");
+  return a ? 1 : 0;
+}
+
+static void xexec(sqlite3 *db, const char *sql) {
+  char *err = 0;
+  int rc = sqlite3_exec(db, sql, print_cb, 0, &err);
+  printf("  exec [%s] rc=%d", sql, rc);
+  if (rc) printf(" ext=%d %s", sqlite3_extended_errcode(db), err ? err : "(null)");
+  printf("\n");
+  sqlite3_free(err);
+}
+
+/* The error state of the connection. */
+static void errstate(sqlite3 *db, const char *what) {
+  printf("  %s: errcode=%d ext=%d %s\n", what, sqlite3_errcode(db),
+         sqlite3_extended_errcode(db), sqlite3_errmsg(db));
+}
+
+static void open_readonly(void) {
+  sqlite3 *db, *rw;
+  sqlite3_stmt *s;
+  char file[600], aux[600], sql[1300];
+  int rc;
+  printf("open_readonly\n");
+  path(file, sizeof file, "ro.db");
+  path(aux, sizeof aux, "ro-aux.db");
+  sqlite3_open(file, &rw);
+  exec(rw, "CREATE TABLE t(a); INSERT INTO t VALUES(1)");
+  rc = sqlite3_open_v2(file, &db, SQLITE_OPEN_READONLY, 0);
+  printf("  open rc=%d main=%d temp=%d nosuch=%d\n", rc,
+         sqlite3_db_readonly(db, "main"), sqlite3_db_readonly(db, "temp"),
+         sqlite3_db_readonly(db, "nosuch"));
+  printf("  read-write connection: main=%d\n", sqlite3_db_readonly(rw, "main"));
+  xexec(db, "SELECT * FROM t");
+  xexec(db, "INSERT INTO t VALUES(2)");
+  errstate(db, "after insert");
+  xexec(db, "UPDATE t SET a=3");
+  xexec(db, "DELETE FROM t");
+  xexec(db, "CREATE TABLE u(x)");
+  xexec(db, "DROP TABLE t");
+  xexec(db, "CREATE INDEX i ON t(a)");
+  xexec(db, "PRAGMA user_version=5");
+  xexec(db, "PRAGMA user_version");
+  xexec(db, "BEGIN IMMEDIATE");
+  printf("  autocommit=%d\n", sqlite3_get_autocommit(db));
+  xexec(db, "BEGIN; SELECT count(*) FROM t; INSERT INTO t VALUES(4)");
+  printf("  autocommit=%d\n", sqlite3_get_autocommit(db));
+  xexec(db, "ROLLBACK");
+  xexec(db, "VACUUM");
+  xexec(db, "ANALYZE");
+  xexec(db, "REINDEX");
+  xexec(db, "PRAGMA journal_mode");
+  xexec(db, "CREATE TEMP TABLE tt(x); INSERT INTO tt VALUES(1); SELECT * FROM tt");
+  printf("  temp=%d\n", sqlite3_db_readonly(db, "temp"));
+  sqlite3_prepare_v2(db, "INSERT INTO t VALUES(5)", -1, &s, 0);
+  printf("  stmt_readonly=%d\n", sqlite3_stmt_readonly(s));
+  rc = sqlite3_step(s);
+  printf("  step rc=%d\n", rc);
+  errstate(db, "after step");
+  rc = sqlite3_reset(s);
+  printf("  reset rc=%d\n", rc);
+  rc = sqlite3_finalize(s);
+  printf("  finalize rc=%d\n", rc);
+  /* Another connection's writes are seen. */
+  exec(rw, "INSERT INTO t VALUES(6)");
+  xexec(db, "SELECT * FROM t");
+  /* An attached database is opened read-only too. */
+  exec(rw, "PRAGMA user_version=1");
+  snprintf(sql, sizeof sql, "ATTACH '%s' AS aux", aux);
+  exec(rw, sql);
+  exec(rw, "CREATE TABLE aux.x(y)");
+  exec(rw, "DETACH aux");
+  rc = sqlite3_exec(db, sql, 0, 0, 0);
+  printf("  attach: rc=%d aux=%d\n", rc, sqlite3_db_readonly(db, "aux"));
+  xexec(db, "INSERT INTO aux.x VALUES(1)");
+  xexec(db, "SELECT count(*) FROM aux.x");
+  xexec(db, "DETACH aux");
+  /* A missing attached file is not created. */
+  path(aux, sizeof aux, "ro-aux-missing.db");
+  snprintf(sql, sizeof sql, "ATTACH '%s' AS aux", aux);
+  rc = sqlite3_exec(db, sql, 0, 0, 0);
+  printf("  attach missing: rc=%d\n", rc);
+  printf("  created: %d\n", remove(aux) == 0);
+  /* WAL mode, read-only. */
+  sqlite3_close(db);
+  xexec(rw, "PRAGMA journal_mode=WAL");
+  exec(rw, "INSERT INTO t VALUES(8)");
+  sqlite3_open_v2(file, &db, SQLITE_OPEN_READONLY, 0);
+  xexec(db, "SELECT count(*) FROM t");
+  exec(rw, "INSERT INTO t VALUES(9)");
+  xexec(db, "SELECT count(*) FROM t");
+  xexec(db, "INSERT INTO t VALUES(10)");
+  xexec(db, "PRAGMA wal_checkpoint");
+  xexec(db, "BEGIN IMMEDIATE; SELECT count(*) FROM t; COMMIT");
+  sqlite3_close(db);
+  xexec(rw, "PRAGMA journal_mode=DELETE");
+  /* A missing file. */
+  path(aux, sizeof aux, "ro-missing.db");
+  rc = sqlite3_open_v2(aux, &db, SQLITE_OPEN_READONLY, 0);
+  printf("  missing: open rc=%d %s\n", rc, sqlite3_errmsg(db));
+  sqlite3_close(db);
+  rc = sqlite3_open_v2(aux, &db, SQLITE_OPEN_READWRITE, 0);
+  printf("  missing, read-write: open rc=%d %s\n", rc, sqlite3_errmsg(db));
+  sqlite3_close(db);
+  /* PRAGMA query_only. */
+  xexec(rw, "PRAGMA query_only=1");
+  xexec(rw, "PRAGMA query_only");
+  printf("  query_only: main=%d\n", sqlite3_db_readonly(rw, "main"));
+  xexec(rw, "INSERT INTO t VALUES(7)");
+  xexec(rw, "CREATE TEMP TABLE q(x)");
+  xexec(rw, "BEGIN IMMEDIATE");
+  xexec(rw, "COMMIT");
+  xexec(rw, "PRAGMA user_version=9");
+  xexec(rw, "PRAGMA query_only=0; INSERT INTO t VALUES(7); SELECT * FROM t");
+  sqlite3_close(rw);
+}
+
+static void exec_rows(void) {
+  sqlite3 *db;
+  char file[600];
+  char *err = 0;
+  int rc;
+  printf("exec_rows\n");
+  path(file, sizeof file, "exec.db");
+  sqlite3_open(file, &db);
+  xexec(db, "CREATE TABLE t(a, b)");
+  xexec(db, "PRAGMA journal_mode=WAL");
+  xexec(db, "PRAGMA journal_mode");
+  xexec(db, "PRAGMA table_info(t)");
+  xexec(db, "PRAGMA foreign_keys=ON; PRAGMA foreign_keys");
+  xexec(db, "PRAGMA user_version=7; PRAGMA user_version");
+  xexec(db, "PRAGMA cache_size=100; PRAGMA cache_size");
+  xexec(db, "PRAGMA synchronous=OFF; PRAGMA synchronous");
+  xexec(db, "PRAGMA locking_mode");
+  xexec(db, "INSERT INTO t VALUES(1, 'x') RETURNING a, b");
+  printf("  changes=%d\n", sqlite3_changes(db));
+  xexec(db, "PRAGMA wal_checkpoint(TRUNCATE)");
+  xexec(db, "PRAGMA integrity_check");
+  xexec(db, "PRAGMA journal_mode=DELETE");
+  xexec(db, "SELECT 1 AS one; VALUES(2), (3); PRAGMA journal_mode");
+  xexec(db, "EXPLAIN QUERY PLAN SELECT * FROM t");
+  xexec(db, ";");
+  xexec(db, " ; ;SELECT 1 AS a;; -- trailing\n /* c */ ;");
+  xexec(db, "-- only a comment");
+  xexec(db, "SELECT 1 AS a; SELECT nosuch; SELECT 2 AS b");
+  rows(db, "PRAGMA journal_mode=WAL");
+  rows(db, "PRAGMA journal_mode=DELETE");
+  /* The callback asks to stop. */
+  rc = sqlite3_exec(db, "SELECT 1 UNION ALL SELECT 2; SELECT 3", print_cb,
+                    (void *)1, &err);
+  printf("  abort: rc=%d %s\n", rc, err ? err : "(null)");
+  errstate(db, "after abort");
+  sqlite3_free(err);
+  sqlite3_close(db);
+}
+
+static void writable_schema(void) {
+  sqlite3 *db, *db2;
+  char file[600];
+  int on = 1, v = -1;
+  printf("writable_schema\n");
+  path(file, sizeof file, "ws.db");
+  sqlite3_open(file, &db);
+  xexec(db, "CREATE TABLE t(a); INSERT INTO t VALUES(1)");
+  xexec(db, "UPDATE sqlite_schema SET sql='CREATE TABLE t(a, b)' WHERE name='t'");
+  xexec(db, "INSERT INTO sqlite_master VALUES('view','v','v',0,'CREATE VIEW v AS SELECT 1')");
+  xexec(db, "DELETE FROM sqlite_schema");
+  xexec(db, "PRAGMA writable_schema=ON");
+  xexec(db, "PRAGMA writable_schema");
+  xexec(db, "UPDATE sqlite_schema SET sql='CREATE TABLE t(a, b DEFAULT 9)' WHERE name='t'");
+  xexec(db, "SELECT * FROM t");
+  xexec(db, "INSERT INTO sqlite_schema VALUES('view','v','v',0,'CREATE VIEW v AS SELECT 42 AS x')");
+  xexec(db, "SELECT * FROM v");
+  xexec(db, "SELECT type, name, sql FROM sqlite_schema");
+  xexec(db, "PRAGMA writable_schema=OFF");
+  xexec(db, "SELECT * FROM t");
+  xexec(db, "SELECT * FROM v");
+  sqlite3_open(file, &db2);
+  xexec(db2, "SELECT * FROM t");
+  xexec(db2, "SELECT * FROM v");
+  /* RESET reloads the schema. */
+  xexec(db, "PRAGMA writable_schema=RESET");
+  xexec(db, "SELECT * FROM t");
+  xexec(db, "SELECT * FROM v");
+  xexec(db, "PRAGMA writable_schema=ON; DELETE FROM sqlite_schema WHERE name='v';"
+            " PRAGMA writable_schema=OFF");
+  xexec(db, "SELECT * FROM v");
+  xexec(db2, "SELECT * FROM v");
+  xexec(db, "PRAGMA integrity_check");
+  /* SQLITE_DBCONFIG_DEFENSIVE: sqlite_schema stays read-only. */
+  sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, &on);
+  xexec(db, "PRAGMA writable_schema=ON");
+  xexec(db, "PRAGMA writable_schema");
+  xexec(db, "UPDATE sqlite_schema SET sql='CREATE TABLE t(a)' WHERE name='t'");
+  xexec(db, "PRAGMA writable_schema=OFF");
+  sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 0, &on);
+  /* SQLITE_DBCONFIG_WRITABLE_SCHEMA. */
+  sqlite3_db_config(db, SQLITE_DBCONFIG_WRITABLE_SCHEMA, 1, &v);
+  printf("  dbconfig writable_schema=%d\n", v);
+  xexec(db, "PRAGMA writable_schema");
+  xexec(db, "UPDATE sqlite_schema SET sql='CREATE TABLE t(a)' WHERE name='t'");
+  sqlite3_db_config(db, SQLITE_DBCONFIG_WRITABLE_SCHEMA, 0, &v);
+  printf("  dbconfig writable_schema=%d\n", v);
+  xexec(db, "SELECT * FROM t");
+  xexec(db, "PRAGMA integrity_check");
+  sqlite3_close(db2);
+  sqlite3_close(db);
+}
+
+static void busy_snapshot(void) {
+  sqlite3 *a, *b;
+  sqlite3_stmt *s, *q;
+  char file[600];
+  int rc;
+  printf("busy_snapshot\n");
+  path(file, sizeof file, "snap.db");
+  sqlite3_open(file, &a);
+  sqlite3_open(file, &b);
+  xexec(a, "PRAGMA journal_mode=WAL");
+  xexec(a, "CREATE TABLE t(x); INSERT INTO t VALUES(1)");
+  xexec(a, "BEGIN; SELECT * FROM t");
+  xexec(b, "INSERT INTO t VALUES(2)");
+  xexec(a, "SELECT * FROM t");
+  xexec(a, "INSERT INTO t VALUES(3)");
+  errstate(a, "after insert");
+  printf("  autocommit=%d\n", sqlite3_get_autocommit(a));
+  xexec(a, "SELECT * FROM t");
+  xexec(a, "COMMIT");
+  xexec(a, "INSERT INTO t VALUES(3)");
+  xexec(a, "SELECT * FROM t");
+  /* Prepared statements. */
+  xexec(a, "BEGIN");
+  sqlite3_prepare_v2(a, "SELECT count(*) FROM t", -1, &q, 0);
+  rc = sqlite3_step(q);
+  printf("  select: step rc=%d %d\n", rc, sqlite3_column_int(q, 0));
+  sqlite3_reset(q);
+  xexec(b, "INSERT INTO t VALUES(4)");
+  sqlite3_prepare_v2(a, "UPDATE t SET x = x + 10", -1, &s, 0);
+  rc = sqlite3_step(s);
+  printf("  update: step rc=%d\n", rc);
+  errstate(a, "after update");
+  rc = sqlite3_step(s);
+  printf("  update again: step rc=%d\n", rc);
+  rc = sqlite3_reset(s);
+  printf("  reset rc=%d\n", rc);
+  xexec(a, "ROLLBACK");
+  rc = sqlite3_step(s);
+  printf("  update, after rollback: step rc=%d changes=%d\n", rc, sqlite3_changes(a));
+  sqlite3_finalize(s);
+  sqlite3_finalize(q);
+  /* BEGIN alone reads nothing: no snapshot yet. */
+  xexec(a, "BEGIN");
+  xexec(b, "INSERT INTO t VALUES(5)");
+  xexec(a, "INSERT INTO t VALUES(6)");
+  xexec(a, "COMMIT");
+  /* A savepoint's read. */
+  xexec(a, "SAVEPOINT sp; SELECT count(*) FROM t");
+  xexec(b, "DELETE FROM t WHERE x = 5");
+  xexec(a, "DELETE FROM t");
+  xexec(a, "RELEASE sp");
+  xexec(b, "SELECT * FROM t");
+  xexec(b, "PRAGMA integrity_check");
+  sqlite3_close(a);
+  sqlite3_close(b);
+}
+
+static void step_codes(void) {
+  sqlite3 *db;
+  sqlite3_stmt *s, *s2;
+  int rc;
+  printf("step_codes\n");
+  sqlite3_open(":memory:", &db);
+  exec(db, "CREATE TABLE t(a UNIQUE); INSERT INTO t VALUES(1)");
+  errstate(db, "after exec");
+  sqlite3_prepare_v2(db, "SELECT a FROM t", -1, &s, 0);
+  errstate(db, "after prepare");
+  rc = sqlite3_step(s);
+  printf("  step rc=%d\n", rc);
+  errstate(db, "after row");
+  rc = sqlite3_step(s);
+  printf("  step rc=%d\n", rc);
+  errstate(db, "after done");
+  rc = sqlite3_reset(s);
+  printf("  reset rc=%d\n", rc);
+  errstate(db, "after reset");
+  rc = sqlite3_step(s);
+  rc = sqlite3_step(s);
+  printf("  step rc=%d\n", rc);
+  rc = sqlite3_finalize(s);
+  printf("  finalize rc=%d\n", rc);
+  errstate(db, "after finalize");
+
+  sqlite3_prepare_v2(db, "INSERT INTO t VALUES(2)", -1, &s, 0);
+  rc = sqlite3_step(s);
+  printf("  insert: step rc=%d changes=%d\n", rc, sqlite3_changes(db));
+  errstate(db, "after insert");
+  rc = sqlite3_finalize(s);
+  printf("  finalize rc=%d\n", rc);
+  errstate(db, "after finalize");
+
+  /* A failed step: finalize returns its error. */
+  sqlite3_prepare_v2(db, "INSERT INTO t VALUES(1)", -1, &s, 0);
+  rc = sqlite3_step(s);
+  printf("  dup: step rc=%d\n", rc);
+  errstate(db, "after dup");
+  rc = sqlite3_finalize(s);
+  printf("  finalize rc=%d\n", rc);
+  errstate(db, "after finalize");
+
+  /* ... unless reset already did. */
+  sqlite3_prepare_v2(db, "INSERT INTO t VALUES(1)", -1, &s, 0);
+  rc = sqlite3_step(s);
+  rc = sqlite3_reset(s);
+  printf("  dup: reset rc=%d\n", rc);
+  errstate(db, "after reset");
+  rc = sqlite3_reset(s);
+  printf("  reset again rc=%d\n", rc);
+  rc = sqlite3_finalize(s);
+  printf("  finalize rc=%d\n", rc);
+
+  /* Another statement runs between the failure and the finalize. */
+  sqlite3_prepare_v2(db, "INSERT INTO t VALUES(1)", -1, &s, 0);
+  sqlite3_prepare_v2(db, "SELECT count(*) FROM t", -1, &s2, 0);
+  rc = sqlite3_step(s);
+  printf("  dup: step rc=%d\n", rc);
+  rc = sqlite3_step(s2);
+  printf("  count: step rc=%d\n", rc);
+  errstate(db, "after count row");
+  rc = sqlite3_step(s2);
+  errstate(db, "after count done");
+  rc = sqlite3_finalize(s);
+  printf("  finalize dup rc=%d\n", rc);
+  errstate(db, "after finalize dup");
+  rc = sqlite3_finalize(s2);
+  printf("  finalize count rc=%d\n", rc);
+  errstate(db, "after finalize count");
+
+  /* A finished statement's finalize. */
+  sqlite3_prepare_v2(db, "SELECT 1", -1, &s, 0);
+  sqlite3_step(s);
+  sqlite3_step(s);
+  rc = sqlite3_finalize(s);
+  printf("  finalize done rc=%d\n", rc);
+  errstate(db, "after finalize done");
+  /* A statement never stepped. */
+  sqlite3_prepare_v2(db, "INSERT INTO t VALUES(1)", -1, &s, 0);
+  exec(db, "SELECT nosuch()");
+  rc = sqlite3_finalize(s);
+  printf("  finalize unstepped rc=%d\n", rc);
+  errstate(db, "after finalize unstepped");
+  /* A failed step stepped again. */
+  sqlite3_prepare_v2(db, "INSERT INTO t VALUES(1)", -1, &s, 0);
+  sqlite3_step(s);
+  rc = sqlite3_step(s);
+  printf("  dup again: step rc=%d\n", rc);
+  rc = sqlite3_finalize(s);
+  printf("  finalize rc=%d\n", rc);
+  /* A failed step, then a successful one (the value bound changed). */
+  sqlite3_prepare_v2(db, "INSERT INTO t VALUES(?)", -1, &s, 0);
+  sqlite3_bind_int(s, 1, 1);
+  sqlite3_step(s);
+  sqlite3_bind_int(s, 1, 3);
+  rc = sqlite3_step(s);
+  printf("  rebound: step rc=%d\n", rc);
+  rc = sqlite3_finalize(s);
+  printf("  finalize rc=%d\n", rc);
+  /* Legacy sqlite3_prepare: the step reports SQLITE_ERROR, the reset the
+  ** error itself. */
+  sqlite3_prepare(db, "INSERT INTO t VALUES(1)", -1, &s, 0);
+  rc = sqlite3_step(s);
+  printf("  legacy: step rc=%d\n", rc);
+  errstate(db, "after legacy step");
+  rc = sqlite3_reset(s);
+  printf("  legacy: reset rc=%d\n", rc);
+  errstate(db, "after legacy reset");
+  sqlite3_step(s);
+  rc = sqlite3_finalize(s);
+  printf("  legacy: finalize rc=%d\n", rc);
+  errstate(db, "after legacy finalize");
+  sqlite3_close(db);
+}
+
+
+static void get_table(sqlite3 *db, const char *sql) {
+  char **res = 0, *err = 0;
+  int nrow = -1, ncol = -1, i, rc;
+  rc = sqlite3_get_table(db, sql, &res, &nrow, &ncol, &err);
+  printf("  get_table [%s] rc=%d rows=%d cols=%d err=%s errcode=%d\n", sql, rc,
+         nrow, ncol, err ? err : "(null)", sqlite3_errcode(db));
+  for (i = 0; rc == SQLITE_OK && i < (nrow + 1) * ncol; i++)
+    printf("    %s\n", res[i] ? res[i] : "NULL");
+  sqlite3_free_table(res);
+  sqlite3_free(err);
+}
+
+static void get_tables(void) {
+  sqlite3 *db;
+  char file[600];
+  printf("get_table\n");
+  path(file, sizeof file, "gt.db");
+  sqlite3_open(file, &db);
+  get_table(db, "CREATE TABLE t(a, b); INSERT INTO t VALUES(1, NULL), (2, 'x')");
+  get_table(db, "SELECT * FROM t");
+  get_table(db, "PRAGMA journal_mode=WAL");
+  get_table(db, "PRAGMA user_version=3; PRAGMA user_version");
+  get_table(db, "SELECT a FROM t; SELECT b FROM t");
+  get_table(db, "SELECT a FROM t; SELECT a, b FROM t");
+  get_table(db, "SELECT * FROM t WHERE 0");
+  get_table(db, "SELECT * FROM nosuch");
+  get_table(db, "INSERT INTO t VALUES(3, 3) RETURNING *");
+  get_table(db, "PRAGMA journal_mode=DELETE");
+  sqlite3_close(db);
+}
+
 int main(int argc, char **argv) {
   snprintf(dir, sizeof dir, "%s", argc > 1 ? argv[1] : ".");
   collations();
@@ -1046,5 +1477,11 @@ int main(int argc, char **argv) {
   fts_rebuild_rank();
   halt();
   ext_codes();
+  open_readonly();
+  exec_rows();
+  writable_schema();
+  busy_snapshot();
+  step_codes();
+  get_tables();
   return 0;
 }

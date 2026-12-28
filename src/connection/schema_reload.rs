@@ -136,6 +136,41 @@ impl Connection {
     }
 }
 
+/// Whether `stmt` is `PRAGMA [schema.]writable_schema = ON|OFF|…` (not
+/// `= RESET`): SQLite changes a flag and reloads nothing, so the catalog —
+/// which `sqlite_schema` edits made under the flag may no longer match —
+/// stays as it is.
+pub(super) fn keeps_catalog(stmt: &crate::sql::ast::Statement) -> bool {
+    use crate::sql::ast::{Expr, Literal};
+    sets_writable_schema(stmt)
+        && !matches!(stmt, crate::sql::ast::Statement::Pragma(p) if match &p.value {
+            Some(Expr::Literal(Literal::Str(s), _)) => s.eq_ignore_ascii_case("reset"),
+            Some(Expr::Column { table: None, column, .. }) => column.eq_ignore_ascii_case("reset"),
+            _ => false,
+        })
+}
+
+/// Whether `pr` is `PRAGMA [schema.]writable_schema = RESET`, which reloads
+/// every schema of the connection (`sqlite3ResetAllSchemasOfConnection`).
+pub(super) fn resets_schemas(pr: &crate::sql::ast::Pragma) -> bool {
+    let stmt = crate::sql::ast::Statement::Pragma(pr.clone());
+    sets_writable_schema(&stmt) && !keeps_catalog(&stmt)
+}
+
+impl Connection {
+    /// `sqlite3ResetAllSchemasOfConnection` through `&self` (a `PRAGMA
+    /// writable_schema = RESET` stepped as a query): the catalogs of `main`
+    /// and the attached databases are read again.
+    pub(super) fn reset_all_schemas(&self) -> Result<()> {
+        self.schema.supersede(Schema::read(self.backend.source())?);
+        for d in &self.attached {
+            d.schema.supersede(Schema::read(d.backend.source())?);
+        }
+        self.schema_reloaded();
+        Ok(())
+    }
+}
+
 /// Whether `stmt` is `PRAGMA [schema.]writable_schema = …`.
 pub(super) fn sets_writable_schema(stmt: &crate::sql::ast::Statement) -> bool {
     matches!(stmt, crate::sql::ast::Statement::Pragma(p)

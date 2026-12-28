@@ -5378,6 +5378,7 @@ fn is_prepare_error(e: &graphitesql::Error, msg: &str, sql: &str) -> bool {
         // run-time (step) error.
         E::Constraint(_)
         | E::Busy
+        | E::BusySnapshot
         | E::Corrupt(_)
         | E::CorruptCode(..)
         | E::Io(_)

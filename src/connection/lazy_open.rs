@@ -254,6 +254,8 @@ impl Connection {
     /// the opened pager for the next statement to read again.
     fn read_opened(&self, mut db: WritePager) -> Result<()> {
         db.set_busy_timeout(self.busy_timeout.get());
+        // (Opened with `OpenFlags::READ_ONLY`.)
+        db.set_readonly(!self.open_flags.write);
         let read = crate::util::busy::retry(self.busy_timeout.get(), || db.begin_autocommit_read())
             .and_then(|took| {
                 let schema = Schema::read(&db);
