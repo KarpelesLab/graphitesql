@@ -1118,9 +1118,10 @@ fn find_index(p: &Parse, z: &str, z_db: Option<&str>) -> Result<Option<(Rc<Table
                 return Ok(Some((Rc::clone(t), Rc::clone(ix))));
             }
         }
-        if super::ddl::db_objects(p, i)
-            .iter()
-            .any(|o| o.obj_type == ObjectType::Index && o.name.eq_ignore_ascii_case(z))
+        if !p.db_schema(i).is_corrupt_object(z)
+            && super::ddl::db_objects(p, i)
+                .iter()
+                .any(|o| o.obj_type == ObjectType::Index && o.name.eq_ignore_ascii_case(z))
         {
             return Err(Error::Unsupported("vm: index not modelled"));
         }
@@ -1518,7 +1519,12 @@ pub(super) fn tbl_hash(p: &Parse, i_db: i32) -> Result<Vec<HashTab>> {
     };
     let schema = p.db_schema(i_db);
     {
-        for o in objects {
+        // (An object whose text is corrupt is not in the partial schema
+        // `SQLITE_NoSchemaError` loads.)
+        for o in objects
+            .iter()
+            .filter(|o| !schema.is_corrupt_object(&o.name))
+        {
             match o.obj_type {
                 ObjectType::Table => match schema.find_table(&o.name) {
                     Some(t) => list.push(HashTab::Table(Rc::clone(t))),
@@ -1534,7 +1540,10 @@ pub(super) fn tbl_hash(p: &Parse, i_db: i32) -> Result<Vec<HashTab>> {
             }
         }
         // Every index of the catalog must be modelled too.
-        for o in objects.iter().filter(|o| o.obj_type == ObjectType::Index) {
+        for o in objects
+            .iter()
+            .filter(|o| o.obj_type == ObjectType::Index && !schema.is_corrupt_object(&o.name))
+        {
             if !list.iter().any(|t| match t {
                 HashTab::Table(t) => t
                     .p_index
@@ -2854,6 +2863,10 @@ pub struct PragmaExtra {
     /// (Appended.) The pragma state of TEMP and the attached databases,
     /// by lower-case schema name.
     pub db_state: alloc::collections::BTreeMap<String, DbPragmaState>,
+    /// (Appended.) `DBFLAG_EncodingFixed`: a statement has read the schema
+    /// (`sqlite3InitCallback` ran), so a `SELECT` no longer reads it at its
+    /// prepare.
+    pub encoding_fixed: bool,
 }
 
 impl Default for PragmaExtra {
@@ -2873,6 +2886,7 @@ impl Default for PragmaExtra {
             captured: None,
             like_registered: false,
             db_state: alloc::collections::BTreeMap::new(),
+            encoding_fixed: false,
         }
     }
 }

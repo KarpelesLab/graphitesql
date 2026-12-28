@@ -114,8 +114,8 @@ impl Json {
             Json::Bool(b) => Value::Integer(*b as i64),
             Json::Int(i, _) => Value::Integer(*i),
             Json::Real(r, _) => Value::Real(*r),
-            Json::Str(s, _) => Value::Text(s.clone().into()),
-            Json::Array(_) | Json::Object(_) => Value::Text(self.serialize().into()),
+            Json::Str(s, _) => text_out(s.clone()),
+            Json::Array(_) | Json::Object(_) => text_out(self.serialize()),
         }
     }
 
@@ -408,9 +408,9 @@ fn jsonb_header_len(n: usize) -> usize {
 /// bytes, or its JSON-escaped body when any character needs escaping.
 fn str_jsonb_payload_len(s: &str) -> usize {
     if json_needs_escape(s) {
-        json_escape_body(s).len()
+        text_bytes(&json_escape_body(s)).len()
     } else {
-        s.len()
+        text_bytes(s).len()
     }
 }
 
@@ -419,9 +419,9 @@ fn str_jsonb_payload_len(s: &str) -> usize {
 /// plain string. Shared by string *values* and object *keys*.
 fn str_prov_payload_len(s: &str, raw: &Option<StrSrc>) -> usize {
     match raw {
-        Some(StrSrc::TextJ(body) | StrSrc::Text5(body)) => body.len(),
+        Some(StrSrc::TextJ(body) | StrSrc::Text5(body)) => text_bytes(body).len(),
         // TEXTRAW stores the decoded string verbatim; there is no escaped body.
-        Some(StrSrc::Raw) => s.len(),
+        Some(StrSrc::Raw) => text_bytes(s).len(),
         None => str_jsonb_payload_len(s),
     }
 }
@@ -438,14 +438,14 @@ pub(crate) fn str_prov_jsonb_len(s: &str, raw: &Option<StrSrc>) -> usize {
 /// or a freshly-escaped TEXTJ. Shared by string values and object keys.
 fn write_str_jsonb(s: &str, raw: &Option<StrSrc>, out: &mut Vec<u8>) {
     match raw {
-        Some(StrSrc::TextJ(body)) => push_jsonb(out, JSONB_TEXTJ, body.as_bytes()),
-        Some(StrSrc::Text5(body)) => push_jsonb(out, JSONB_TEXT5, body.as_bytes()),
+        Some(StrSrc::TextJ(body)) => push_jsonb(out, JSONB_TEXTJ, &text_bytes(body)),
+        Some(StrSrc::Text5(body)) => push_jsonb(out, JSONB_TEXT5, &text_bytes(body)),
         // TEXTRAW: the decoded string is stored verbatim (unescaped).
-        Some(StrSrc::Raw) => push_jsonb(out, JSONB_TEXTRAW, s.as_bytes()),
+        Some(StrSrc::Raw) => push_jsonb(out, JSONB_TEXTRAW, &text_bytes(s)),
         None if json_needs_escape(s) => {
-            push_jsonb(out, JSONB_TEXTJ, json_escape_body(s).as_bytes());
+            push_jsonb(out, JSONB_TEXTJ, &text_bytes(&json_escape_body(s)));
         }
-        None => push_jsonb(out, JSONB_TEXT, s.as_bytes()),
+        None => push_jsonb(out, JSONB_TEXT, &text_bytes(s)),
     }
 }
 
@@ -527,7 +527,7 @@ fn decode_jsonb(b: &[u8]) -> Option<(Json, &[u8])> {
     };
     let payload = rest.get(..n)?;
     let after = &rest[n..];
-    let text = || core::str::from_utf8(payload).ok().map(String::from);
+    let text = || Some(text_in(payload).into_owned());
     let j = match ty {
         JSONB_NULL => Json::Null,
         JSONB_TRUE => Json::Bool(true),
@@ -548,7 +548,7 @@ fn decode_jsonb(b: &[u8]) -> Option<(Json, &[u8])> {
         JSONB_TEXTRAW => Json::Str(text()?, Some(StrSrc::Raw)),
         JSONB_TEXTJ | JSONB_TEXT5 => {
             // Reparse the escaped body as a quoted JSON string.
-            let body = core::str::from_utf8(payload).ok()?;
+            let body = &*text_in(payload);
             let mut quoted = String::with_capacity(n + 2);
             quoted.push('"');
             quoted.push_str(body);
@@ -719,7 +719,7 @@ fn lenient_unescape(body: &str) -> String {
             // A value that is not a valid scalar (a lone surrogate half) cannot
             // live in a Rust string; sqlite emits its WTF-8 bytes, we degrade
             // to U+FFFD.
-            out.push(char::from_u32(v).unwrap_or('\u{FFFD}'));
+            push_decoded_char(&mut out, char::from_u32(v).unwrap_or('\u{FFFD}'));
         }
         i += consumed;
     }
@@ -1373,7 +1373,7 @@ impl Parser<'_> {
                                         let lo = self.hex4()?;
                                         let c = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                                         match char::from_u32(c) {
-                                            Some(ch) => s.push(ch),
+                                            Some(ch) => push_decoded_char(&mut s, ch),
                                             None => return self.err(),
                                         }
                                     } else {
@@ -1384,7 +1384,7 @@ impl Parser<'_> {
                                 }
                             } else {
                                 match char::from_u32(cp) {
-                                    Some(ch) => s.push(ch),
+                                    Some(ch) => push_decoded_char(&mut s, ch),
                                     None => return self.err(),
                                 }
                             }
@@ -1777,8 +1777,139 @@ pub fn value_to_json(v: &Value) -> Json {
         Value::Null => Json::Null,
         Value::Integer(i) => Json::Int(*i, None),
         Value::Real(r) => Json::Real(*r, None),
-        Value::Text(s) => Json::Str(s.as_str().to_string(), None),
+        Value::Text(s) => Json::Str(text_in(s.as_bytes()).into_owned(), None),
         Value::Blob(_) => Json::Str(String::new(), None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TEXT that is not valid UTF-8.
+//
+// SQLite's JSON functions work on bytes: a byte that is no part of a valid
+// UTF-8 character passes through a JSON string untouched (`json_quote`,
+// `json_array`, the strings of a parsed document, …). This model holds its
+// text in Rust strings, so such a byte travels as one character of the
+// escape range U+10FF00..=U+10FFFF (U+10FF00 + the byte), and goes back to
+// the byte when the text leaves the model ([`text_out`]). A genuine
+// character of that range in the input is escaped byte by byte as well, so
+// the round trip is exact.
+
+/// The first character of the escape range.
+const BYTE_ESC: u32 = 0x10_FF00;
+
+/// Whether the UTF-8 sequence at the start of `b` encodes a character of
+/// the escape range (`F4 8F BC..=BF xx`).
+fn is_esc_seq(b: &[u8]) -> bool {
+    b.len() >= 4 && b[0] == 0xF4 && b[1] == 0x8F && (0xBC..=0xBF).contains(&b[2])
+}
+
+/// Append byte `b` in its escaped form.
+fn push_esc_byte(out: &mut String, b: u8) {
+    if let Some(c) = char::from_u32(BYTE_ESC + u32::from(b)) {
+        out.push(c);
+    }
+}
+
+/// Append a character a JSON escape (`\uXXXX`) decoded: one of the escape
+/// range is kept as its UTF-8 bytes, each escaped.
+fn push_decoded_char(out: &mut String, c: char) {
+    if (c as u32) >= BYTE_ESC {
+        let mut buf = [0u8; 4];
+        for &b in c.encode_utf8(&mut buf).as_bytes() {
+            push_esc_byte(out, b);
+        }
+    } else {
+        out.push(c);
+    }
+}
+
+/// The text of the model for the bytes of a SQL TEXT value (see the section
+/// comment): borrowed when they are valid UTF-8 with no escape-range
+/// character.
+pub(crate) fn text_in(b: &[u8]) -> alloc::borrow::Cow<'_, str> {
+    if let Ok(s) = core::str::from_utf8(b)
+        && !b.windows(2).any(|w| w == [0xF4, 0x8F])
+    {
+        return alloc::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(b.len() + 8);
+    let mut rest = b;
+    while !rest.is_empty() {
+        let (valid, bad) = match core::str::from_utf8(rest) {
+            Ok(s) => (s, 0),
+            Err(e) => {
+                let n = e.valid_up_to();
+                let s = core::str::from_utf8(&rest[..n]).unwrap_or_default();
+                (s, e.error_len().unwrap_or(rest.len() - n))
+            }
+        };
+        let mut i = 0;
+        let vb = valid.as_bytes();
+        while i < vb.len() {
+            if is_esc_seq(&vb[i..]) {
+                for &x in &vb[i..i + 4] {
+                    push_esc_byte(&mut out, x);
+                }
+                i += 4;
+            } else {
+                let n = utf8_char_len(vb[i]);
+                out.push_str(&valid[i..i + n]);
+                i += n;
+            }
+        }
+        let n = vb.len();
+        for &x in &rest[n..n + bad] {
+            push_esc_byte(&mut out, x);
+        }
+        rest = &rest[n + bad..];
+    }
+    alloc::borrow::Cow::Owned(out)
+}
+
+/// The byte length of the UTF-8 character led by `b`.
+fn utf8_char_len(b: u8) -> usize {
+    match b {
+        0xF0.. => 4,
+        0xE0.. => 3,
+        0xC0.. => 2,
+        _ => 1,
+    }
+}
+
+/// The bytes the model's text `s` stands for (see the section comment).
+pub(crate) fn text_bytes(s: &str) -> alloc::borrow::Cow<'_, [u8]> {
+    let b = s.as_bytes();
+    if !b.windows(2).any(|w| w == [0xF4, 0x8F]) {
+        return alloc::borrow::Cow::Borrowed(b);
+    }
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if is_esc_seq(&b[i..]) {
+            out.push(((b[i + 2] - 0xBC) << 6) | (b[i + 3] & 0x3F));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    alloc::borrow::Cow::Owned(out)
+}
+
+/// The SQL TEXT value of the model's text `s`.
+pub(crate) fn text_out(s: String) -> Value {
+    match text_bytes(&s) {
+        alloc::borrow::Cow::Borrowed(_) => Value::Text(s.into()),
+        alloc::borrow::Cow::Owned(b) => Value::Text(crate::value::Text::from_bytes(b)),
+    }
+}
+
+/// `sqlite3_value_text` of a JSON function argument, as the model's text.
+pub(crate) fn jtext(v: &Value) -> String {
+    match v {
+        Value::Text(t) => text_in(t.as_bytes()).into_owned(),
+        Value::Blob(b) => text_in(b).into_owned(),
+        other => crate::func::ops::to_text(other),
     }
 }
 
@@ -1799,7 +1930,7 @@ fn json5_unicode_ws(z: &[u8]) -> usize {
 /// legacy behavior SQLite keeps supporting (tag-20240123-a) — the blob's
 /// bytes read as JSON text.
 pub(crate) fn blob_doc(b: &[u8]) -> Option<Json> {
-    Json::from_jsonb(b).or_else(|| parse(&String::from_utf8_lossy(b)))
+    Json::from_jsonb(b).or_else(|| parse(&text_in(b)))
 }
 
 /// The `->` / `->>` operators. `doc` is the JSON document, `path_arg` the right
@@ -1816,7 +1947,7 @@ pub fn arrow(doc: &Value, path_arg: &Value, as_text: bool) -> crate::Result<Valu
     // `malformed JSON`); a BLOB document is JSONB (or JSON text bytes).
     let root = match doc {
         Value::Blob(b) => blob_doc(b),
-        _ => parse(&crate::func::ops::to_text(doc)),
+        _ => parse(&jtext(doc)),
     };
     let Some(root) = root else {
         return Err(crate::error::Error::Error("malformed JSON".into()));
@@ -1837,7 +1968,7 @@ pub fn arrow(doc: &Value, path_arg: &Value, as_text: bool) -> crate::Result<Valu
             if as_text {
                 node.to_sql()
             } else {
-                Value::Text(node.serialize().into())
+                text_out(node.serialize())
             }
         }
     })
@@ -1851,11 +1982,11 @@ fn arrow_path(v: &Value) -> String {
     match v {
         Value::Integer(i) if *i < 0 => alloc::format!("$[#-{}]", i.unsigned_abs()),
         Value::Integer(i) => alloc::format!("$[{i}]"),
-        Value::Text(s) if s.starts_with('$') => s.as_str().to_string(),
+        Value::Text(s) if s.starts_with('$') => text_in(s.as_bytes()).into_owned(),
         // A bare key is a single object label, even when it contains `.`/`[`
         // (sqlite's `-> 'a.b'` is the literal key "a.b", not the nested path
         // `$.a.b`). Wrap it as a quoted label so the dots are taken literally.
-        Value::Text(s) => alloc::format!("$.\"{}\"", s.as_str()),
+        Value::Text(s) => alloc::format!("$.\"{}\"", text_in(s.as_bytes())),
         other => alloc::format!("$.\"{}\"", crate::func::ops::to_text(other)),
     }
 }
@@ -2017,7 +2148,7 @@ fn parse_key(bytes: &[u8], i: usize) -> Option<(String, Option<StrSrc>, usize)> 
                             let hex = core::str::from_utf8(bytes.get(j..j + 2)?).ok()?;
                             let v = u32::from_str_radix(hex, 16).ok()?;
                             j += 2;
-                            s.push(char::from_u32(v)?);
+                            push_decoded_char(&mut s, char::from_u32(v)?);
                         }
                         b'u' => {
                             let hi = json_path_hex4(bytes, j)?;
@@ -2036,7 +2167,7 @@ fn parse_key(bytes: &[u8], i: usize) -> Option<(String, Option<StrSrc>, usize)> 
                             } else {
                                 char::from_u32(hi).unwrap_or('\u{FFFD}')
                             };
-                            s.push(ch);
+                            push_decoded_char(&mut s, ch);
                         }
                         other => s.push(other as char),
                     }
@@ -2421,8 +2552,8 @@ fn json_emit_node(
         atom,
         Value::Integer(id),
         parent.map(Value::Integer).unwrap_or(Value::Null),
-        Value::Text(String::from(fullkey).into()),
-        Value::Text(String::from(path).into()),
+        text_out(String::from(fullkey)),
+        text_out(String::from(path)),
     ]);
 }
 
@@ -2442,7 +2573,7 @@ pub(crate) fn json_tvf_rows(
     // parsed as JSON text. Either failure is `malformed JSON`.
     let root = match doc {
         Value::Blob(b) => blob_doc(b),
-        _ => parse(&crate::func::ops::to_text(doc)),
+        _ => parse(&jtext(doc)),
     };
     let Some(root) = root else {
         return Err(crate::error::Error::Error("malformed JSON".into()));
@@ -2512,7 +2643,7 @@ fn json_each_children(
                 let fullkey = push_path_key_prov(root_path, k, kraw);
                 json_emit_node(
                     v,
-                    Some(Value::Text(k.clone().into())),
+                    Some(text_out(k.clone())),
                     &fullkey,
                     root_path,
                     key_off,
@@ -2584,7 +2715,7 @@ fn json_member_key_at(node: &Json, off: i64, target: i64) -> Option<Value> {
                 let voff = at + str_prov_jsonb_len(k, kraw) as i64;
                 let vlen = v.jsonb_len() as i64;
                 if voff == target {
-                    return Some(Value::Text(k.clone().into()));
+                    return Some(text_out(k.clone()));
                 }
                 if target > voff && target < voff + vlen {
                     return json_member_key_at(v, voff, target);
@@ -2644,7 +2775,7 @@ fn json_tree_walk(
                 let child = push_path_key_prov(fullkey, k, kraw);
                 json_tree_walk(
                     v,
-                    Some(Value::Text(k.clone().into())),
+                    Some(text_out(k.clone())),
                     &child,
                     fullkey,
                     JsonbPos {
@@ -2956,7 +3087,7 @@ impl JsonbWalk {
             return Err(malformed());
         }
         let payload = &self.blob[i + n..i + n + sz];
-        let text = |p: &[u8]| Value::Text(String::from_utf8_lossy(p).into_owned().into());
+        let text = |p: &[u8]| Value::Text(crate::value::Text::from_bytes(p.to_vec()));
         match self.type_at(i) {
             JSONB_NULL | JSONB_TRUE | JSONB_FALSE if sz != 0 => Err(malformed()),
             JSONB_TEXT | JSONB_TEXTRAW => Ok(text(payload)),
@@ -3014,11 +3145,11 @@ impl JsonbWalk {
                 if !self.parents.is_empty() {
                     self.append_path_name();
                 }
-                let v = String::from_utf8_lossy(&self.path).into_owned();
+                let v = crate::value::Text::from_bytes(self.path.clone());
                 self.path.truncate(base);
-                Value::Text(v.into())
+                Value::Text(v)
             }
-            7 => Value::Text(String::from_utf8_lossy(&self.path).into_owned().into()),
+            7 => Value::Text(crate::value::Text::from_bytes(self.path.clone())),
             _ => Value::Null,
         };
         Ok((v, false))

@@ -378,6 +378,11 @@ pub fn code_returning_trigger(
         p.error_msg(msg.clone());
         return Err(Error::Error(msg));
     }
+    // After an error (a trigger program's, coding went on):
+    // sqlite3SelectPrep and the resolution of the list do nothing.
+    if p.z_err_msg.is_some() {
+        return Ok(());
+    }
     // sqlite3SelectPrep of "SELECT <list> FROM tab": assigns the FROM item
     // a cursor and resolves the names (errors surface here), then
     // sqlite3GenerateColumnNames.

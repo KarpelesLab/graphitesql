@@ -455,15 +455,32 @@ fn code_row_trigger(
     p.write_mask |= sub.write_mask;
     p.is_multi_write |= sub.is_multi_write;
     p.may_abort |= sub.may_abort;
-    if let Some(m) = sub.z_err_msg.take() {
-        // transferParseError: the message, at the sub-parse's offset (none
-        // for the schema text of the body).
-        if p.z_err_msg.is_none() {
-            p.err_offset = sub.err_offset;
+    // transferParseError: the sub-parse's message, unless the statement
+    // already has one; coding the statement goes on (a later error replaces
+    // it, `sqlite3ErrorMsg`), with the body of the failed program left
+    // empty. (getRowTrigger then drops the error offset.)
+    let msg = match (&r, sub.z_err_msg.take()) {
+        (_, Some(m)) => Some(m),
+        (
+            Err(Error::Error(m) | Error::ErrorAt(m, _) | Error::Parse(m) | Error::ParseAt(m, _)),
+            None,
+        ) => Some(m.clone()),
+        (Err(_), None) => {
+            r?;
+            None
         }
+        (Ok(()), None) => None,
+    };
+    if let Some(m) = msg {
         p.error_msg(m);
+        p.trig.a_sub[i_sub] = Some(SubProgram {
+            a_op: Vec::new(),
+            n_mem: 0,
+            n_csr: 0,
+            token: trig.token,
+        });
+        return Ok(i_prg);
     }
-    r?;
     // A trigger body has no parameters (CREATE TRIGGER rejects them:
     // "trigger cannot use variables", and so does the schema load). Its
     // sub-parse starts with `okConstFactor` off, but
@@ -553,7 +570,14 @@ fn get_row_trigger(
         .iter()
         .position(|x| x.token == trig.token && x.orconf == orconf);
     match found {
-        None => code_row_trigger(p, trig, tab, orconf),
+        None => {
+            let i = code_row_trigger(p, trig, tab, orconf)?;
+            // `pParse->db->errByteOffset = -1`.
+            if p.z_err_msg.is_some() {
+                p.err_offset = super::resolve::ErrOffset::None;
+            }
+            Ok(i)
+        }
         Some(i) => {
             // A recursive reference may hit the trigger nesting limit.
             if p.trig.chain.contains(&trig.token) {

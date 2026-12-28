@@ -153,6 +153,7 @@ library (`lib/`, built for glibc) and `include/sqlite3.h`.
 | `std`     | on  | std-file `Vfs` (with SQLite's cross-process byte-range locks, via `oscall`), `std::error::Error` impl |
 | `fts5`    | on  | built-in FTS5 full-text search (`MATCH`, `bm25()`/`rank`, `highlight()`) |
 | `unicode` | off | `upper()`/`lower()` fold the full Unicode range (`café` → `CAFÉ`); the default folds ASCII only, exactly like stock `sqlite3` |
+| `soundex` | off | the `soundex(X)` SQL function (SQLite's `-DSQLITE_SOUNDEX`), which stock `sqlite3` is built without |
 
 Disable default features for `no_std`. An in-memory VFS (`:memory:`) is always
 available, including on wasm. Drop `fts5` (e.g. `--no-default-features --features

@@ -297,6 +297,7 @@ impl Connection {
         let a_db = self.vm_a_db()?;
         let cookie = self.backend.source().header().schema_cookie;
         let mut schema = vm::schema::VmSchema::of(&self.schema, cookie)?;
+        self.vm_read_schema(stmt, &schema, &a_db)?;
         schema = self.vm_stamp_generation(schema, "main");
         // The statistics, for the nested statements that plan a WHERE.
         if schema.has_stat {

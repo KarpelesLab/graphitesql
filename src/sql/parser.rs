@@ -4949,8 +4949,22 @@ impl Parser {
             .is_some_and(|(t, _)| t.is_empty());
         let start = self.tokens.get(self.pos).map_or(0, |t| t.start);
         let mut terms: Vec<Expr> = Vec::new();
+        // (SQLite's parser keeps no node for a parenthesized expression:
+        // `((c))` and `('c' COLLATE x)` name column `c`.)
+        fn unparen(mut e: Expr) -> Expr {
+            while let Expr::Paren(x) = e {
+                e = *x;
+            }
+            e
+        }
         loop {
-            let e = self.expr()?;
+            let e = match unparen(self.expr()?) {
+                Expr::Collate { expr, collation } => Expr::Collate {
+                    expr: alloc::boxed::Box::new(unparen(*expr)),
+                    collation,
+                },
+                e => e,
+            };
             if recording && expr_err.is_none() {
                 terms.push(match &e {
                     Expr::Collate { expr, .. } => (**expr).clone(),

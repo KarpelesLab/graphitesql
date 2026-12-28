@@ -739,7 +739,7 @@ impl VtabCursor for JsonEachCursor {
             if matches!(root, Value::Null) {
                 return Ok(());
             }
-            let z = crate::func::ops::to_text(&root);
+            let z = crate::func::json::jtext(&root);
             if !z.starts_with('$') {
                 return Err(Error::Error(format!("bad JSON path: {}", sql_quote(&z))));
             }
@@ -755,10 +755,10 @@ impl VtabCursor for JsonEachCursor {
             self.rows = crate::func::json::json_tvf_rows(self.recursive, &doc, path.as_deref())?;
         }
         self.json = match &doc {
-            Value::Blob(_) => doc.clone(),
+            Value::Blob(_) | Value::Text(_) => doc.clone(),
             other => Value::Text(crate::func::ops::to_text(other).into()),
         };
-        self.root = Value::Text(path.unwrap_or_else(|| String::from("$")).into());
+        self.root = crate::func::json::text_out(path.unwrap_or_else(|| String::from("$")));
         Ok(())
     }
     fn next(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
@@ -799,7 +799,7 @@ impl VtabCursor for JsonEachCursor {
                     && matches!(&row[JEACH_TYPE], Value::Text(t)
                         if matches!(t.as_bytes(), b"array" | b"object"));
                 if container && self.jsonb {
-                    let txt = crate::func::ops::to_text(v);
+                    let txt = crate::func::json::jtext(v);
                     match crate::func::json::parse(&txt) {
                         Some(j) => out.set_blob(&j.to_jsonb()),
                         None => out.set_value(v),

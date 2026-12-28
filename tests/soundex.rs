@@ -1,6 +1,7 @@
-//! The `soundex(X)` scalar function, matched to the sqlite3 3.50.4 CLI.
+//! The `soundex(X)` scalar function (the `soundex` feature), matched to the
+//! sqlite3 3.50.4 CLI.
 
-#![cfg(feature = "std")]
+#![cfg(all(feature = "std", feature = "soundex"))]
 
 use graphitesql::{Connection, Value};
 

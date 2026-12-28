@@ -630,3 +630,365 @@ fn subquery_argument_error_after_function_error() {
         ",
     );
 }
+
+/// Run `script` through `bin` on a copy of database `db`.
+fn run_on_copy(bin: &str, db: &std::path::Path, tag: &str, script: &str) -> (String, String) {
+    let copy = db.with_extension(tag);
+    std::fs::copy(db, &copy).unwrap();
+    let mut child = Command::new(bin)
+        .arg(&copy)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_file(&copy);
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A schema whose text does not prepare fails every statement that reads
+/// the schema with `malformed database schema (NAME) - …` (sqlite3's
+/// `corruptSchema`), the first corrupt row's in rowid order; transaction
+/// control, the pragmas without `PragFlg_NeedSchema` and (once a schema
+/// load fixed the encoding) a SELECT with no table still run. With
+/// defensive mode off, `PRAGMA writable_schema = ON` loads the partial
+/// schema (the corrupt objects left out: `PRAGMA integrity_check` finds
+/// their pages unused), which stands until `writable_schema = RESET`.
+/// graphitesql used to skip the object silently. Found by the
+/// coverage-guided corruption campaign.
+#[test]
+fn malformed_schema_text() {
+    if Command::new("sqlite3").arg("--version").output().is_err() {
+        eprintln!("sqlite3 CLI not found; skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("gsql-malformed-schema-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let corruptions = [
+        // A syntax error (one bit flipped in CREATE INDEX).
+        "UPDATE sqlite_schema SET sql='CREATE INDEX ti MN t(a)' WHERE name='ti';",
+        "UPDATE sqlite_schema SET sql='CREATE TABLE t(a,b' WHERE name='t';",
+        "UPDATE sqlite_schema SET sql='CREATE VIEW v AS SELEC * FROM t' WHERE name='v';",
+        "UPDATE sqlite_schema SET sql='CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1 END' WHERE name='tr';",
+        // Not a CREATE statement; text after the statement.
+        "UPDATE sqlite_schema SET sql='hello' WHERE name='u';",
+        "UPDATE sqlite_schema SET sql='CREATE TABLE u(x); CREATE TABLE z(y)' WHERE name='u';",
+        // Two corrupt rows: the first is reported.
+        "UPDATE sqlite_schema SET sql='CREATE TABLE u(x' WHERE name='u';
+         UPDATE sqlite_schema SET sql='CREATE VIEW v AS SELEC' WHERE name='v';",
+        // Texts that parse but do not prepare.
+        "UPDATE sqlite_schema SET sql='CREATE INDEX ti ON nosuch(a)' WHERE name='ti';",
+        "UPDATE sqlite_schema SET sql='CREATE TABLE u(x,x)' WHERE name='u';",
+        "UPDATE sqlite_schema SET sql='CREATE TRIGGER tr AFTER INSERT ON nosuch BEGIN SELECT 1; END' WHERE name='tr';",
+        "UPDATE sqlite_schema SET sql='CREATE TABLE u(x REFERENCES t(a,b))' WHERE name='u';",
+    ];
+    let script = "SELECT 1;
+SELECT 1;
+SELECT * FROM t;
+INSERT INTO u VALUES(1);
+PRAGMA page_size;
+BEGIN;
+COMMIT;
+PRAGMA integrity_check;
+CREATE TABLE n(x);
+.dbconfig defensive off
+PRAGMA writable_schema=ON;
+SELECT * FROM t;
+SELECT name FROM sqlite_schema;
+PRAGMA integrity_check;
+SELECT * FROM v;
+PRAGMA index_list(t);
+PRAGMA writable_schema=OFF;
+SELECT count(*) FROM t;
+PRAGMA writable_schema=RESET;
+SELECT 2;
+SELECT count(*) FROM t;
+";
+    for (i, c) in corruptions.iter().enumerate() {
+        let db = dir.join(format!("c{i}.db"));
+        let _ = std::fs::remove_file(&db);
+        let setup = format!(
+            "CREATE TABLE t(a,b); CREATE INDEX ti ON t(a); CREATE VIEW v AS SELECT * FROM t;
+CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END; CREATE TABLE u(x);
+INSERT INTO t VALUES(1,2);
+.dbconfig defensive off
+PRAGMA writable_schema=ON;
+{c}
+"
+        );
+        let mut child = Command::new("sqlite3")
+            .arg(&db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(setup.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let s = run_on_copy("sqlite3", &db, "s", script);
+        let g = run_on_copy(env!("CARGO_BIN_EXE_graphitesql"), &db, "g", script);
+        assert_eq!(s, g, "corruption {c}: output differs from sqlite3");
+    }
+    // ATTACH of a database whose schema is corrupt fails (attachFunc's
+    // sqlite3Init) and attaches nothing.
+    let main = dir.join("main.db");
+    std::fs::write(&main, b"").unwrap();
+    let attach = format!(
+        "CREATE TABLE m(x);
+ATTACH '{}' AS a;
+SELECT * FROM m;
+SELECT * FROM a.t;
+DETACH a;
+",
+        dir.join("c1.db").display()
+    );
+    let s = run_on_copy("sqlite3", &main, "s", &attach);
+    let g = run_on_copy(env!("CARGO_BIN_EXE_graphitesql"), &main, "g", &attach);
+    assert_eq!(
+        s, g,
+        "ATTACH of a corrupt schema: output differs from sqlite3"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SQLite's JSON functions work on bytes: TEXT that is not valid UTF-8
+/// passes through a JSON string unchanged. graphitesql dropped it (an empty
+/// string). (The `json_group_*` aggregates still do.)
+#[test]
+fn json_text_not_utf8() {
+    assert_same(
+        "json-invalid-utf8",
+        "SELECT hex(json_array(CAST(x'41ff42' AS TEXT))), hex(json_object('a', CAST(x'c3' AS TEXT))), hex(json_quote(CAST(x'ff' AS TEXT)));
+         SELECT hex(json(CAST(x'225aff5a22' AS TEXT)));
+         SELECT json_valid(CAST(x'225aff5a22' AS TEXT)), json_valid(CAST(x'5bff5d' AS TEXT)), json_valid(CAST(x'7b22ff223a317d' AS TEXT));
+         SELECT json_valid(CAST(x'5b22ff225d' AS TEXT), 2), json_valid(CAST(x'ff' AS TEXT), 2);
+         SELECT hex(json_extract(CAST(x'7b2261223a225aff5a227d' AS TEXT), '$.a'));
+         SELECT hex(CAST(x'7b2261223a225aff5a227d' AS TEXT) -> '$.a'), hex(CAST(x'7b2261223a225aff5a227d' AS TEXT) ->> '$.a');
+         SELECT hex(CAST(x'5b22ff225d' AS TEXT) ->> 0), hex(CAST(x'5b22ff225d' AS TEXT) -> 0);
+         SELECT hex(key), hex(value), type, hex(atom), hex(fullkey) FROM json_each(CAST(x'7b22ff223a225aff5a227d' AS TEXT));
+         SELECT hex(key), hex(value), type, hex(fullkey), hex(path) FROM json_tree(CAST(x'7b22ff223a5b225aff5a225d7d' AS TEXT));
+         SELECT hex(value), hex(fullkey), hex(json) FROM json_each(CAST(x'7b22ff223a317d' AS TEXT), CAST(x'242e22ff22' AS TEXT));
+         SELECT hex(value), hex(root) FROM json_tree(CAST(x'7b22ff223a5b315d7d' AS TEXT), CAST(x'242e22ff22' AS TEXT));
+         SELECT hex(value) FROM jsonb_each(CAST(x'5b22ff225d' AS TEXT));
+         SELECT hex(json_extract(CAST(x'7b22ff223a317d' AS TEXT), CAST(x'242e22ff22' AS TEXT)));
+         SELECT hex(json_extract(CAST(x'7b22ff223a317d' AS TEXT), CAST(x'242eff' AS TEXT)));
+         SELECT hex(json_set('{}', CAST(x'242eff' AS TEXT), CAST(x'ff' AS TEXT)));
+         SELECT hex(json_insert('[]', '$[#]', CAST(x'c3' AS TEXT)));
+         SELECT hex(jsonb_array(CAST(x'41ff42' AS TEXT))), hex(json(jsonb_array(CAST(x'41ff42' AS TEXT))));
+         SELECT hex(jsonb(CAST(x'225aff5a22' AS TEXT)));
+         SELECT json_error_position(CAST(x'5bff5d' AS TEXT)), json_error_position(CAST(x'5b22ff22' AS TEXT));
+         SELECT json_error_position('[\"é'), json_error_position('[é]'), json_error_position(CAST(x'5b80805d' AS TEXT));
+         SELECT hex(json_pretty(CAST(x'7b22ff223a317d' AS TEXT)));
+         SELECT json_type(CAST(x'7b22ff223a317d' AS TEXT), CAST(x'242eff' AS TEXT)), json_array_length(CAST(x'5b22ff225d' AS TEXT));
+         SELECT hex(json_remove(CAST(x'7b22ff223a317d' AS TEXT), CAST(x'242eff' AS TEXT)));
+         SELECT hex(json_patch(CAST(x'7b22ff223a317d' AS TEXT), CAST(x'7b22fe223a327d' AS TEXT)));
+         SELECT hex(json_quote(CAST(x'c3a9ff0a' AS TEXT))), hex(json_object(CAST(x'ff' AS TEXT), 1));
+         SELECT hex(json_quote(CAST(x'f48fbfbf' AS TEXT))), hex(json_quote(CAST(x'f48fbf' AS TEXT))), hex(json_quote(CAST(x'61f4' AS TEXT)));
+         SELECT hex(json('\"\\udbff\\udf00\"')), hex(json_extract('\"\\udbff\\udf00\"', '$'));
+         SELECT hex(json(CAST(x'22f48fbcbf22' AS TEXT))), hex(jsonb(CAST(x'22f48fbcbf22' AS TEXT)));
+        ",
+    );
+}
+
+/// SQLite keeps the last error of a statement's code generation: a trigger
+/// program's error (transferParseError) is kept only when none came before,
+/// and coding goes on, so the UPDATE's own later "misuse of aggregate"
+/// replaces it. Coding a trigger program also drops the offset of an
+/// error raised before it (getRowTrigger). graphitesql stopped at the
+/// first error.
+#[test]
+fn trigger_program_error_order() {
+    assert_same(
+        "trigger-error-order",
+        "CREATE TABLE t2(c1 BLOB, c2 INTEGER);
+         CREATE TRIGGER tr727 AFTER UPDATE ON t2 BEGIN UPDATE t2 SET c0 = NULL WHERE NULL; END;
+         UPDATE OR IGNORE t2 SET c2 = NULL WHERE ((SELECT max(t2.c1) FROM t2 AS a1 WHERE NULL) LIKE 'a%');
+         UPDATE t2 SET c2 = NULL;
+         UPDATE t2 SET c2 = zz;
+         CREATE TABLE t1(c2);
+         CREATE TABLE t3(c0, c2);
+         CREATE TRIGGER tr AFTER UPDATE ON t3 BEGIN SELECT 1; END;
+         UPDATE t3 SET c0 = 1 WHERE (SELECT avg(t3.c2) FROM t1);
+         CREATE TRIGGER tr2 BEFORE DELETE ON t3 BEGIN SELECT nosuch FROM t1; END;
+         DELETE FROM t3 WHERE (SELECT avg(t3.c2) FROM t1);
+         DELETE FROM t3;
+        ",
+    );
+}
+
+/// An index naming the same column twice: an `IN (SELECT …)` term on it is
+/// used once (the bRedundant check of whereLoopAddBtreeIndex, tag-20250707-01).
+#[test]
+fn index_repeated_column_in_subquery() {
+    assert_same(
+        "eqp-duplicate-index-column",
+        "CREATE TABLE t0(c0, c1, c2 TEXT UNIQUE);
+         CREATE TABLE t1(c0 NUMERIC, c1 INT);
+         CREATE INDEX i1_0 ON t1(c0, c0);
+         EXPLAIN QUERY PLAN SELECT NULL FROM t1 AS a0 JOIN t0 AS a1 ON NULL JOIN t1 AS a2 ON (a2.c0 IN (SELECT 2.0 FROM t0 AS a3 CROSS JOIN t1 AS a4));
+         EXPLAIN SELECT NULL FROM t1 AS a2 WHERE a2.c0 IN (SELECT c0 FROM t0);
+         INSERT INTO t1 VALUES (2, 1), (3, 2);
+         INSERT INTO t0 VALUES (2, 0, 'x');
+         SELECT c1 FROM t1 AS a2 WHERE a2.c0 IN (SELECT c0 FROM t0);
+         CREATE INDEX i1_1 ON t1(c0, c1, c0);
+         EXPLAIN QUERY PLAN SELECT c1 FROM t1 WHERE c0 IN (SELECT c0 FROM t0) AND c1 = 1;
+        ",
+    );
+}
+
+/// The error offsets of CREATE INDEX expressions: a bare name on the right
+/// of IS / IS NOT is resolved first, and the "." operator error of the last
+/// prohibited `tbl.col` lands on its qualifier, at the offsets the
+/// resolution records (no longer located by the first occurrence of the
+/// name in the text).
+#[test]
+fn index_expression_error_offsets() {
+    assert_same(
+        "index-expr-carets",
+        "CREATE TABLE t2( c1 );
+         CREATE INDEX IF NOT EXISTS ixt2_c0 ON t2(CASE c1 WHEN 2.0 THEN 5 WHEN t2.c1 THEN t2.c0 WHEN 10 THEN c0 END IS NOT (c0 COLLATE RTRIM));
+         CREATE INDEX i4 ON t2(CASE c1 WHEN 5 THEN 1 WHEN 10 THEN c0 END IS NOT (c0));
+         CREATE INDEX i5 ON t2(c1 + c0, c0);
+         CREATE TABLE t1(c0 INTEGER PRIMARY KEY, c1 TEXT, c2 BLOB);
+         CREATE INDEX IF NOT EXISTS ix699 ON t1((coalesce(t1.c2, c0, t1.c0) = (NOT EXISTS (SELECT a2.c1 FROM t2 AS a1, t0 AS a2 WHERE a1.c1 GROUP BY a2.c1))));
+         CREATE TABLE t3(c0 NUMERIC, c1 TEXT, c2  DEFAULT 'b', PRIMARY KEY(c0)) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS ix684 ON t3(((t3.c2 COLLATE NOCASE) <> ('A', 9, '1.5'))) WHERE (('' / c0) OR ('10' - c0));
+         CREATE TABLE t9(a, b, PRIMARY KEY(a, t9.b));
+         CREATE INDEX ixt2_c0 ON t2((a1.c2 IN (SELECT a0.c1 FROM t0 AS a3 WHERE NULL LIMIT 3 OFFSET 1)));
+         CREATE UNIQUE INDEX ix568 ON t2(((t2.c1 IN (SELECT NULL FROM t1 AS a1 WHERE NULL)) IN ( 1.5)));
+         CREATE INDEX ix481 ON t2(nullif( (t2.c1 IN (SELECT NULL FROM t0 AS a1))));
+         EXPLAIN CREATE INDEX i4 ON t2(CASE c1 WHEN 5 THEN 1 WHEN 10 THEN c0 END IS NOT (c0));
+         EXPLAIN CREATE INDEX i6 ON t2(c1 + main.t2.c1);
+        ",
+    );
+}
+
+/// SQLite's parser keeps no node for parentheses: an index term `((c))`,
+/// `('c')` or `(('c') COLLATE x)` indexes column `c` (a string term names a
+/// column, sqlite3StringToId), in CREATE INDEX as in a PRIMARY KEY / UNIQUE
+/// constraint, and ALTER TABLE RENAME COLUMN renames it. graphitesql made
+/// an expression index of it (or refused the constraint). Found by the
+/// coverage-guided fuzzer.
+#[test]
+fn parenthesized_index_terms() {
+    assert_same(
+        "index-paren-terms",
+        "CREATE TABLE t(c1, c2);
+         CREATE INDEX i1 ON t((c1));
+         CREATE INDEX i2 ON t(((c2)) COLLATE nocase);
+         CREATE INDEX i3 ON t(('c1'));
+         CREATE INDEX i4 ON t((('c2') COLLATE rtrim) DESC);
+         PRAGMA index_xinfo(i1);
+         PRAGMA index_xinfo(i2);
+         PRAGMA index_xinfo(i3);
+         PRAGMA index_xinfo(i4);
+         CREATE INDEX i5 ON t(('zz' COLLATE rtrim));
+         CREATE INDEX i6 ON t(('x y'));
+         CREATE TABLE u(c1, c2, UNIQUE((c1)), PRIMARY KEY((c2) COLLATE nocase));
+         PRAGMA index_xinfo(sqlite_autoindex_u_1);
+         PRAGMA index_xinfo(sqlite_autoindex_u_2);
+         CREATE INDEX i7 ON u((c1), (('c2') COLLATE rtrim) DESC);
+         ALTER TABLE u RENAME COLUMN c1 TO x1;
+         ALTER TABLE u RENAME COLUMN c2 TO x2;
+         SELECT sql FROM sqlite_schema WHERE tbl_name = 'u';
+         PRAGMA index_xinfo(i7);
+         CREATE TABLE v(a, b, PRIMARY KEY((a+1)));
+         INSERT INTO u VALUES (1, 'a'), (2, 'b');
+         EXPLAIN QUERY PLAN SELECT * FROM u WHERE x1 = 1;
+         SELECT * FROM u WHERE x1 = 1;
+         PRAGMA integrity_check;
+        ",
+    );
+}
+
+/// soundex() exists only with the `soundex` feature (`SQLITE_SOUNDEX`):
+/// stock sqlite3 is built without it.
+#[cfg(not(feature = "soundex"))]
+#[test]
+fn soundex_is_not_built_in() {
+    assert_same(
+        "soundex",
+        "SELECT soundex('Robert');
+         SELECT count(*) FROM pragma_function_list WHERE name = 'soundex';
+        ",
+    );
+}
+
+/// exprAnalyze checks an IN term's vector sizes (sqlite3ExprCheckIN) as the
+/// WHERE clause is analyzed: a planned IN lookup whose subquery returns
+/// the wrong number of columns is "sub-select returns N columns". In a
+/// LEFT JOIN's ON clause with a window function in the subquery,
+/// graphitesql panicked (index out of bounds in exprINAffinity). Found by
+/// the coverage-guided fuzzer.
+#[test]
+fn where_in_term_vector_size_checked() {
+    assert_same(
+        "where-in-check",
+        "CREATE TABLE t0(c0 TEXT UNIQUE, c1 , c2 INTEGER, PRIMARY KEY(c0)) WITHOUT ROWID;
+         SELECT a1.c1, a0.c0, group_concat( ',') FROM t0 AS a0 LEFT JOIN t0 AS a1 ON (a1.c0 IN (SELECT DISTINCT a1.c1, row_number() OVER (ORDER BY a0.c0) FROM t0 AS a0 CROSS JOIN t0 AS a1 ORDER BY 1 DESC)), t0 AS a2;
+         CREATE TABLE t1(c0, c1);
+         CREATE INDEX i1 ON t1(c0);
+         SELECT * FROM t1 WHERE c0 IN (SELECT 1, 2);
+         SELECT * FROM t1 WHERE (c0, c1) IN (SELECT 1);
+         SELECT * FROM t1 WHERE c0 IN (SELECT 1, 2) AND zz;
+         SELECT * FROM t1 a LEFT JOIN t1 b ON b.c0 IN (SELECT 1, 2);
+         UPDATE t1 SET c1 = 1 WHERE c0 IN (SELECT 1, 2);
+         DELETE FROM t1 WHERE (c0, c1) IN (SELECT 1);
+         SELECT * FROM t1 WHERE c0 IN (SELECT 1, 2) OR c1 = 3;
+        ",
+    );
+}
+
+/// A scalar subquery returning more than one column is reported by
+/// sqlite3SubselectError as it is coded, and coding goes on: a later error
+/// (a row value misused in the result list) replaces it. graphitesql
+/// stopped at the first. Found by the coverage-guided fuzzer.
+#[test]
+fn scalar_subquery_column_count_error_is_replaced() {
+    assert_same(
+        "subselect-error-order",
+        "CREATE TABLE t0(c0 NUMERIC, c1 VARCHARNULL DEFAULT 1);
+         CREATE TABLE t1(c0 INTEGER PRIMARY KEY, c1 NUMERIC);
+         SELECT ( a0.c0, printf( -1)), min(NOT (SELECT NULL, NULL FROM t0 AS a1 WHERE +NULL ORDER BY 1)) FROM t1 AS a0;
+         SELECT (SELECT 1, 2) FROM t1;
+         SELECT (SELECT 1, 2), zz FROM t1;
+         SELECT (SELECT 1, 2), (1, 2) FROM t1;
+         SELECT * FROM t1 WHERE (SELECT 1, 2) AND (1, 2);
+        ",
+    );
+}
+
+/// likeFunc checks the escape before looking at the pattern and the text: a
+/// NULL escape yields NULL, and an escape that is not one character is an
+/// error even when the pattern or the text is NULL. Found by the
+/// coverage-guided fuzzer.
+#[test]
+fn like_escape_checked_before_null_operands() {
+    assert_same(
+        "like-escape-null",
+        "CREATE TABLE t2(c0 REAL, c1 UNIQUE, c2 NUMERIC DEFAULT -2);
+         INSERT INTO t2 VALUES (NULL, 15, 'x y');
+         SELECT DISTINCT octet_length(NULL), a1.c2 FROM t2 AS a0 CROSS JOIN t2 AS a1 WHERE (ifnull(like(-3, a1.c0, a0.c2), a1.c1) IN (a1.c2));
+         SELECT like(-3, NULL, 'x y');
+         SELECT like(NULL, 5, 'xy');
+         SELECT quote(like(NULL, 5, NULL)), quote(like('a', 'a', NULL));
+         SELECT 'a' LIKE NULL ESCAPE 'xy';
+         SELECT quote('a' LIKE 'a' ESCAPE NULL);
+         SELECT like('a', 'a', '');
+        ",
+    );
+}

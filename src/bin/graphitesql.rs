@@ -4393,7 +4393,10 @@ fn classify_error(sql: &str, e: &graphitesql::Error, prepare: bool) -> (String, 
         // `save_err_msg` appends a result code above SQLITE_ERROR.
         msg.push_str(" (23)");
     }
-    if prepare && e.is_corrupt() && e.message() == CORRUPT_MSG {
+    if prepare
+        && e.is_corrupt()
+        && (e.message() == CORRUPT_MSG || msg.starts_with("malformed database schema ("))
+    {
         msg.push_str(" (11)");
     }
     // A deferred open failing at the first statement's schema read
@@ -5353,6 +5356,14 @@ fn prepare_failed(conn: &Connection, e: &graphitesql::Error, sql: &str) -> bool 
         // A database found corrupt when the statement takes its first lock
         // (`lockBtree`) fails at prepare: the probe hits it too.
         E::Corrupt(_) | E::CorruptCode(..) if e.message() == CORRUPT_MSG => {}
+        // A corrupt schema text fails the statement's schema read
+        // (`sqlite3ReadSchema`) at prepare: a read of the schema table
+        // fails the same. (The text a DDL statement stores and fails to
+        // parse back, `OP_ParseSchema`, is a step error.)
+        E::Corrupt(_) if msg.starts_with("malformed database schema (") => {
+            return hooks::quiet_auth(|| conn.query("EXPLAIN SELECT 1 FROM sqlite_schema"))
+                .is_err_and(|p| raw_error_message(&p) == msg);
+        }
         // A database locked when the statement's schema read opens it (the
         // deferred open) fails at prepare: the probe hits it too.
         E::Busy => {

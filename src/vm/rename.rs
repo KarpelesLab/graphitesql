@@ -2576,9 +2576,16 @@ impl<'a> R<'a> {
         let mut r = Ok(());
         for t in &ci.columns {
             if r.is_ok() {
-                // sqlite3StringToId: a string term names a column.
-                let e0 = match &t.expr {
-                    Expr::Collate { expr, .. } => &**expr,
+                // sqlite3StringToId: a string term names a column (the
+                // parser keeps no node for parentheses).
+                let unparen = |mut e: &'a Expr| {
+                    while let Expr::Paren(x) = e {
+                        e = x;
+                    }
+                    e
+                };
+                let e0 = match unparen(&t.expr) {
+                    Expr::Collate { expr, .. } => unparen(expr),
                     e => e,
                 };
                 r = match e0 {

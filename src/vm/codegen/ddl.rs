@@ -225,20 +225,8 @@ fn pk_term_error(p: &Parse, e: Error, start: usize, temp: bool) -> Error {
         Error::ErrorAt(m, _) if m.starts_with("non-deterministic") && !temp => {
             Error::ErrorAt(m, usize::MAX)
         }
-        Error::ErrorAt(m, mut o) if o != usize::MAX => {
-            // A `tbl.col` reference was recorded at its column name; the
-            // error lands on the qualifier.
-            if m.starts_with("the \".\" operator")
-                && let Ok(z) = z_sql(p)
-                && let Ok(toks) = crate::sql::token::tokenize(z)
-                && let Some(mut i) = toks.iter().position(|t| t.start == o)
-            {
-                while i >= 2 && toks[i - 1].token == Token::Dot {
-                    i -= 2;
-                }
-                o = toks[i].start;
-            }
-            Error::ErrorAt(m, z_sql_at(p, o))
+        Error::ErrorAt(m, o) if o != usize::MAX => {
+            Error::ErrorAt(m, z_sql_at(p, qualifier_start(p, o)))
         }
         Error::Error(m) if m.starts_with("parameters prohibited") => {
             let at = z_sql(p).ok().and_then(|z| {
@@ -253,6 +241,22 @@ fn pk_term_error(p: &Parse, e: Error, start: usize, temp: bool) -> Error {
         }
         e => e,
     }
+}
+
+/// The offset of the error at `o` in [`z_sql`]: a `tbl.col` reference is
+/// recorded at its column name, and SQLite's TK_DOT node starts at its
+/// qualifier.
+fn qualifier_start(p: &Parse, o: usize) -> usize {
+    if let Ok(z) = z_sql(p)
+        && let Ok(toks) = crate::sql::token::tokenize(z)
+        && let Some(mut i) = toks.iter().position(|t| t.start == o)
+    {
+        while i >= 2 && toks[i - 1].token == Token::Dot {
+            i -= 2;
+        }
+        return toks[i].start;
+    }
+    o
 }
 
 /// An error offset into [`z_sql`] as an offset into the prepared text
@@ -594,6 +598,9 @@ pub fn sqlite3_nested_parse(p: &mut Parse, sql: &str) -> Result<()> {
         enc: save_schema.enc,
         generation: save_schema.generation,
         vtab_unconnected: save_schema.vtab_unconnected.clone(),
+        corrupt: save_schema.corrupt.clone(),
+        corrupt_objects: save_schema.corrupt_objects.clone(),
+        corrupt_accepted: save_schema.corrupt_accepted.clone(),
     });
     // sNameToken / sLastToken: the nested statement's own text.
     let save_sql = p.ddl.z_sql.replace(String::from(sql));
@@ -648,7 +655,7 @@ fn table_option_is_last(z: &str, opt: &str) -> bool {
 
 /// The `%T` table token of the `n`-th (0-based) `REFERENCES` clause of
 /// `z`: its text as written, and its offset.
-pub(super) fn references_token(z: &str, n: usize) -> Option<(String, usize)> {
+pub(crate) fn references_token(z: &str, n: usize) -> Option<(String, usize)> {
     let toks = crate::sql::token::tokenize(z).ok()?;
     let i = toks
         .iter()
@@ -1483,14 +1490,23 @@ fn create_index_resolve(p: &mut Parse, tab: &Rc<Table>, ci: &ast::CreateIndex) -
 pub fn sqlite3_create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> {
     let r = create_index(p, ci);
     if matches!(r, Err(Error::Error(_))) && p.z_err_msg.is_some() {
-        // The index expressions were parsed from this statement.
-        p.err_offset = located_error_offset(p);
+        p.err_offset = match p.err_offset {
+            // The offset the resolution recorded (in the prepared text, of
+            // which [`z_sql`] starts at `z_sql_ofs`).
+            super::resolve::ErrOffset::At(o) => match o.checked_sub(p.ddl.z_sql_ofs) {
+                Some(r) => super::resolve::ErrOffset::At(z_sql_at(p, qualifier_start(p, r))),
+                None => super::resolve::ErrOffset::At(o),
+            },
+            // The index expressions were parsed from this statement.
+            _ => located_error_offset(p),
+        };
     }
     r
 }
 
 /// [`sqlite3_create_index`].
 fn create_index(p: &mut Parse, ci: &ast::CreateIndex) -> Result<()> {
+    let ci = &*crate::vm::schema::unparen_index_terms(ci);
     let mut i_db = two_part_name(p, ci.schema.as_deref())?;
     // sqlite3HasExplicitNulls
     if let Some(nf) = ci.columns.iter().find_map(|t| t.nulls_first) {

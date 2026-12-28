@@ -278,7 +278,7 @@ pub fn result_has_json_subtype(fid: Fid, args: &[Value]) -> bool {
         Fid::json_extract if args.len() == 2 => {
             !matches!(args[1], Value::Null)
                 && matches!(json_root(&args[0]), Ok(Some(root)) if matches!(
-                    json::navigate(&root, &eval::to_text(&args[1])),
+                    json::navigate(&root, &json::jtext(&args[1])),
                     Some(json::Json::Array(_) | json::Json::Object(_))
                 ))
         }
@@ -371,7 +371,7 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             if let Value::Blob(b) = &val {
                 let j = json::Json::from_jsonb(b)
                     .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()))?;
-                return Ok(Value::Text(j.quote().into()));
+                return Ok(json::text_out(j.quote()));
             }
             return Ok(val);
         }
@@ -953,28 +953,30 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             if v.len() < 2 || v.len() > 3 {
                 return Err(wrong_arg_count("like"));
             }
-            // A NULL escape, like a NULL pattern/text, yields NULL.
-            if v.iter().any(|x| matches!(x, Value::Null)) {
-                Value::Null
-            } else {
-                // An explicit ESCAPE must be exactly one character (SQLite
-                // raises "ESCAPE expression must be a single character" for
-                // empty or multi-character escapes).
-                let escape = match v.get(2) {
-                    Some(e) => {
-                        let s = eval::to_text(e);
-                        let mut it = s.chars();
-                        match (it.next(), it.next()) {
-                            (Some(c), None) => Some(c),
-                            _ => {
-                                return Err(Error::Error(
-                                    "ESCAPE expression must be a single character".into(),
-                                ));
-                            }
+            // likeFunc: the escape is checked first — a NULL one yields
+            // NULL, and one that is not exactly one character is an error
+            // ("ESCAPE expression must be a single character"), whatever
+            // the pattern and text — then a NULL pattern or text yields
+            // NULL.
+            let escape = match v.get(2) {
+                Some(Value::Null) => return Ok(Value::Null),
+                Some(e) => {
+                    let s = eval::to_text(e);
+                    let mut it = s.chars();
+                    match (it.next(), it.next()) {
+                        (Some(c), None) => Some(c),
+                        _ => {
+                            return Err(Error::Error(
+                                "ESCAPE expression must be a single character".into(),
+                            ));
                         }
                     }
-                    None => None,
-                };
+                }
+                None => None,
+            };
+            if v[..2].iter().any(|x| matches!(x, Value::Null)) {
+                Value::Null
+            } else {
                 let m = eval::like_match_escape_bytes(
                     &eval::text_bytes(&v[0]),
                     &eval::text_bytes(&v[1]),
@@ -1090,7 +1092,7 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             arity(lname, args, 1)?;
             match json_root(&v[0])? {
                 None => Value::Null,
-                Some(j) => Value::Text(j.serialize().into()),
+                Some(j) => json::text_out(j.serialize()),
             }
         }
         // `jsonb(X)` — the JSONB (binary) form of `json(X)`: parse the JSON/JSON5
@@ -1135,13 +1137,13 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                 // Not JSONB: the blob is read as JSON text (the legacy
                 // behavior SQLite keeps, tag-20240123-a).
                 Value::Blob(b) => {
-                    let text = String::from_utf8_lossy(b);
+                    let text = json::text_in(b);
                     let ok = (flags & 0x01 != 0 && json::is_strict_json(&text))
                         || (flags & 0x02 != 0 && json::parse(&text).is_some());
                     Value::Integer(ok as i64)
                 }
                 other => {
-                    let text = eval::to_text(other);
+                    let text = json::jtext(other);
                     let ok = (flags & 0x01 != 0 && json::is_strict_json(&text))
                         || (flags & 0x02 != 0 && json::parse(&text).is_some());
                     Value::Integer(ok as i64)
@@ -1156,9 +1158,15 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             match &v[0] {
                 Value::Null => Value::Null,
                 other => {
-                    let pos = match json::parse_with_error_position(&eval::to_text(other)) {
+                    let text = json::jtext(other);
+                    let pos = match json::parse_with_error_position(&text) {
                         Ok(_) => 0,
-                        Err(off) => off as i64 + 1,
+                        // The byte offset as a character offset: the bytes
+                        // before it that are no UTF-8 continuation byte.
+                        Err(off) => {
+                            let head = json::text_bytes(text.get(..off).unwrap_or(&text));
+                            head.iter().filter(|&&b| b & 0xc0 != 0x80).count() as i64 + 1
+                        }
                     };
                     Value::Integer(pos)
                 }
@@ -1175,12 +1183,12 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                 other => {
                     let indent = match v.get(1) {
                         Some(Value::Null) | None => alloc::string::String::from("    "),
-                        Some(iv) => eval::to_text(iv),
+                        Some(iv) => json::jtext(iv),
                     };
                     let _ = other;
                     match json_root(&v[0])? {
                         None => Value::Null,
-                        Some(j) => Value::Text(j.pretty(&indent).into()),
+                        Some(j) => json::text_out(j.pretty(&indent)),
                     }
                 }
             }
@@ -1197,7 +1205,7 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                     .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()))?,
                 other => json::value_to_json(other),
             };
-            Value::Text(j.quote().into())
+            json::text_out(j.quote())
         }
         Fid::json_type => {
             if v.is_empty() || v.len() > 2 {
@@ -1208,7 +1216,7 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                 Some(root) => {
                     let target = if v.len() == 2 {
                         check_path(&v[1])?;
-                        json::navigate(&root, &eval::to_text(&v[1]))
+                        json::navigate(&root, &json::jtext(&v[1]))
                     } else {
                         Some(&root)
                     };
@@ -1228,7 +1236,7 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                 Some(root) => {
                     let target = if v.len() == 2 {
                         check_path(&v[1])?;
-                        json::navigate(&root, &eval::to_text(&v[1]))
+                        json::navigate(&root, &json::jtext(&v[1]))
                     } else {
                         Some(&root)
                     };
@@ -1275,7 +1283,7 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                 };
                 let val = json_value_arg(&kv[1], ctx.json_arg(2 * i + 1))?;
                 // A key built from a SQL TEXT arg carries no escape provenance.
-                members.push((String::from(key.as_str()), None, val));
+                members.push((json::text_in(key.as_bytes()).into_owned(), None, val));
             }
             json_doc_result(lname, &json::Json::Object(members))
         }
@@ -1313,7 +1321,7 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                     let mut i = 1;
                     while i + 1 < v.len() {
                         check_path(&v[i])?;
-                        let path = eval::to_text(&v[i]);
+                        let path = json::jtext(&v[i]);
                         let val = json_edit_value_arg(&v[i + 1], ctx.json_arg(i + 1))?;
                         json::set_path(&mut root, &path, val, mode);
                         i += 2;
@@ -1337,7 +1345,7 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                     let mut i = 1;
                     while i + 1 < v.len() {
                         if !matches!(v[i], Value::Null) {
-                            let path = eval::to_text(&v[i]);
+                            let path = json::jtext(&v[i]);
                             let val = json_edit_value_arg(&v[i + 1], ctx.json_arg(i + 1))?;
                             if let Err(e) = json::array_insert_path(&mut root, &path, val) {
                                 return Err(Error::Error(match e {
@@ -1379,7 +1387,7 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                             removed = Value::Null;
                             continue;
                         }
-                        json::remove_path(&mut root, &eval::to_text(p));
+                        json::remove_path(&mut root, &json::jtext(p));
                     }
                     if matches!(removed, Value::Null) {
                         Value::Null
@@ -2105,7 +2113,7 @@ fn json_doc_result(lname: &str, j: &json::Json) -> Value {
     if lname.starts_with("jsonb") {
         Value::Blob(j.to_jsonb())
     } else {
-        Value::Text(j.serialize().into())
+        json::text_out(j.serialize())
     }
 }
 
@@ -2117,7 +2125,7 @@ fn json_root(v: &Value) -> Result<Option<json::Json>> {
             Some(j) => Ok(Some(j)),
             None => Err(Error::Error("malformed JSON".into())),
         },
-        other => match json::parse(&eval::to_text(other)) {
+        other => match json::parse(&json::jtext(other)) {
             Some(j) => Ok(Some(j)),
             None => Err(Error::Error("malformed JSON".into())),
         },
@@ -2136,7 +2144,7 @@ fn check_path(p: &Value) -> Result<()> {
     if matches!(p, Value::Null) {
         return Ok(());
     }
-    let s = eval::to_text(p);
+    let s = json::jtext(p);
     if !json::path_is_valid(&s) {
         return Err(Error::Error(alloc::format!("bad JSON path: '{s}'")));
     }
@@ -2183,7 +2191,7 @@ fn json_edit_value_arg(val: &Value, subtype: bool) -> Result<json::Json> {
     if let Value::Text(s) = val
         && !subtype
     {
-        return Ok(json::Json::text_raw(s.as_str()));
+        return Ok(json::Json::text_raw(&json::text_in(s.as_bytes())));
     }
     Ok(arg_to_json_with_subtype(val, subtype))
 }
@@ -2211,14 +2219,14 @@ fn json_extract(root: &json::Json, paths: &[Value], jsonb: bool) -> Result<Value
         }
     };
     if paths.len() == 1 {
-        return Ok(match json::navigate(root, &eval::to_text(&paths[0])) {
+        return Ok(match json::navigate(root, &json::jtext(&paths[0])) {
             Some(j) => scalar_or_doc(j),
             None => Value::Null,
         });
     }
     let items = paths
         .iter()
-        .map(|p| match json::navigate(root, &eval::to_text(p)) {
+        .map(|p| match json::navigate(root, &json::jtext(p)) {
             Some(j) => j.clone(),
             None => json::Json::Null,
         })
@@ -2227,7 +2235,7 @@ fn json_extract(root: &json::Json, paths: &[Value], jsonb: bool) -> Result<Value
     Ok(if jsonb {
         Value::Blob(arr.to_jsonb())
     } else {
-        Value::Text(arr.serialize().into())
+        json::text_out(arr.serialize())
     })
 }
 
@@ -2237,7 +2245,7 @@ fn json_extract(root: &json::Json, paths: &[Value], jsonb: bool) -> Result<Value
 pub(crate) fn arg_to_json_with_subtype(val: &Value, subtype: bool) -> json::Json {
     if let Value::Text(s) = val
         && subtype
-        && let Some(j) = json::parse(s)
+        && let Some(j) = json::parse(&json::text_in(s.as_bytes()))
     {
         return j;
     }

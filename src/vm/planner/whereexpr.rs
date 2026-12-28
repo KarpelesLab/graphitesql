@@ -284,6 +284,16 @@ pub fn expr_analyze(
         let op = e.op;
         let mut prereq_all;
         if op == TK_IN {
+            // `if( sqlite3ExprCheckIN(pParse, pExpr) ) return;` (the error
+            // is recorded; coding goes on).
+            match crate::vm::codegen::expr::sqlite3_expr_check_in(p, &e) {
+                Ok(()) => {}
+                Err(crate::error::Error::Error(m)) => {
+                    crate::vm::codegen::expr::soft_error(p, m);
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            }
             let r = if let Some(s) = &e.x_select {
                 expr_select_usage(cx.ms, s)
             } else {

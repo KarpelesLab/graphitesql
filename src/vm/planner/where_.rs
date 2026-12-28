@@ -1238,11 +1238,14 @@ impl Builder<'_> {
                     let mut b_redundant = false;
                     for &x in &n_new.a_l_term[..n_new.a_l_term.len() - 1] {
                         if x != TERM_NONE {
-                            // The same (vector) IN expression on another column.
+                            // The same IN expression on another column: the
+                            // same term (an index naming its column twice),
+                            // or another field of the same vector IN.
                             let o = chain_term(chain, x);
-                            if o.e_operator & WO_IN != 0
-                                && o.i_parent == term.i_parent
-                                && o.i_parent >= 0
+                            if x == term.uid
+                                || (o.e_operator & WO_IN != 0
+                                    && o.i_parent == term.i_parent
+                                    && o.i_parent >= 0)
                             {
                                 n_in = 0;
                                 if o.i_field == term.i_field {

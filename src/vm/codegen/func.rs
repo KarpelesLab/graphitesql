@@ -419,9 +419,9 @@ static APP_FUNCS: &[Entry] = &[
     ("geopoly_group_bbox", 1, app(true, true), 0, Agg),
 ];
 
-/// Built-in functions of graphitesql that the oracle's build lacks (and
+/// Built-in functions that stock sqlite3 is built without (and the oracle's
 /// `PRAGMA function_list` does not report): func.c's `soundex()`
-/// (`SQLITE_SOUNDEX`), which the library has always provided.
+/// (`SQLITE_SOUNDEX`), provided with the `soundex` feature only.
 #[rustfmt::skip]
 static EXTRA_FUNCS: &[Entry] = &[
     ("soundex", 1, FUNCTION, 0, Scalar),
@@ -506,7 +506,11 @@ pub fn sqlite3_find_function(z_name: &str, n_arg: i32) -> Option<Rc<FuncDef>> {
     let e = best_in(APP_FUNCS, z_name, n_arg)
         .or_else(|| best_in(OVERLOAD_FUNCS, z_name, n_arg))
         .or_else(|| best_in(BUILTINS, z_name, n_arg))
-        .or_else(|| best_in(EXTRA_FUNCS, z_name, n_arg))?;
+        .or_else(|| {
+            cfg!(feature = "soundex")
+                .then(|| best_in(EXTRA_FUNCS, z_name, n_arg))
+                .flatten()
+        })?;
     Some(Rc::new(FuncDef {
         name: e.0.to_string(),
         n_arg: e.1,

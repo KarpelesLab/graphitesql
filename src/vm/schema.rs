@@ -635,6 +635,21 @@ pub struct VmSchema {
     /// the connection, `VmSchema::with_app_vtabs`), or its constructor
     /// failed.
     pub vtab_unconnected: Vec<UnconnectedVtab>,
+    // -- corrupt schema text (fields appended at the end) --
+    /// `corruptSchema`: the error of the first `sqlite_schema` row (in
+    /// rowid order) whose SQL text does not prepare — `malformed database
+    /// schema (NAME) - near "X": syntax error`. Every statement that reads
+    /// the schema fails with it ([`VmSchema::check_loaded`]) unless
+    /// `SQLITE_NoSchemaError` is set.
+    pub corrupt: Option<String>,
+    /// Lower-cased names of the objects left out of this schema because
+    /// their SQL text does not prepare (the partial schema
+    /// `SQLITE_NoSchemaError` loads lacks them).
+    pub corrupt_objects: Vec<String>,
+    /// The corrupt schema was loaded anyway under `SQLITE_NoSchemaError`
+    /// (`DB_SchemaLoaded`): it stands until the next reload, whatever the
+    /// flag says afterwards.
+    pub corrupt_accepted: core::cell::Cell<bool>,
 }
 
 /// A virtual table of the schema without a connected instance.
@@ -1013,17 +1028,68 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
     let mut fk_unmodelled_parents: Vec<String> = Vec::new();
     let mut vtabs: Vec<Rc<Table>> = Vec::new();
     let mut vtab_unconnected: Vec<UnconnectedVtab> = Vec::new();
+    let mut corrupt = Corrupt::default();
+    // `no such table: DB.X` as `sqlite3LocateTable` words it while the
+    // schema of `i_db` loads (the name of an attached database is not
+    // known here: its message keeps no detail).
+    let no_such_table = |x: &str| match i_db {
+        0 => Some(format!("no such table: main.{x}")),
+        1 => Some(format!("no such table: temp.{x}")),
+        _ => None,
+    };
     for obj in schema.objects() {
+        // `sqlite3InitCallback`: only a CREATE statement is prepared; any
+        // other text is corrupt.
+        let stmt = match &obj.sql {
+            Some(sql) if !sql.is_empty() => {
+                let b = sql.as_bytes();
+                if b.len() < 2
+                    || !b[0].eq_ignore_ascii_case(&b'c')
+                    || !b[1].eq_ignore_ascii_case(&b'r')
+                {
+                    corrupt.add(&obj.name, None);
+                    continue;
+                }
+                match schema.parse_sql(sql) {
+                    Ok(stmt) => Some(stmt),
+                    Err(e) => {
+                        // `zEnd[0]`: text after the first statement is
+                        // corrupt with no detail.
+                        let extra = match &e {
+                            Error::Parse(m) if m == "expected a single statement" => None,
+                            e => Some(String::from(e.message())),
+                        };
+                        corrupt.add(&obj.name, extra);
+                        continue;
+                    }
+                }
+            }
+            _ => None,
+        };
         match obj.obj_type {
             ObjectType::Table => {
-                let Some(sql) = &obj.sql else { continue };
-                let Ok(stmt) = schema.parse_sql(sql) else {
+                let (Some(sql), Some(stmt)) = (&obj.sql, stmt) else {
                     continue;
                 };
                 if let Statement::CreateTable(ct) = &*stmt {
-                    match start_table(ct, obj.rootpage) {
-                        Some(t) => tables.push(t),
-                        None => {
+                    match build_table(ct, obj.rootpage, &mut Vec::new(), None, SQLITE_MAX_COLUMN) {
+                        Ok(t) => tables.push(t),
+                        // A definition SQLite rejects: the table is not
+                        // loaded.
+                        Err(TableError::Parse(m) | TableError::End(m)) => {
+                            corrupt.add(&obj.name, Some(m));
+                        }
+                        Err(TableError::FkOneColumn(col, n)) => {
+                            let extra = crate::vm::codegen::ddl::references_token(sql, n).map(
+                                |(raw, _)| {
+                                    format!(
+                                        "foreign key on {col} should reference only one column of table {raw}"
+                                    )
+                                },
+                            );
+                            corrupt.add(&obj.name, extra);
+                        }
+                        Err(TableError::Unmodelled) => {
                             broken.push(obj.name.to_ascii_lowercase());
                             fk_unmodelled_parents.extend(ast_fk_parents(ct));
                         }
@@ -1059,11 +1125,22 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
                 }
             }
             ObjectType::Index => {
-                let tname = obj.tbl_name.to_ascii_lowercase();
+                // (`sqlite3CreateIndex` indexes the table its text names.)
+                let tname = match stmt.as_deref() {
+                    Some(Statement::CreateIndex(ci)) => ci.table.to_ascii_lowercase(),
+                    _ => obj.tbl_name.to_ascii_lowercase(),
+                };
                 let Some(t) = tables
                     .iter_mut()
                     .find(|t| t.name.eq_ignore_ascii_case(&tname))
                 else {
+                    // The index of a table that is not loaded: corrupt
+                    // unless the table exists unmodelled.
+                    if let Some(Statement::CreateIndex(ci)) = stmt.as_deref()
+                        && !broken.contains(&tname)
+                    {
+                        corrupt.add(&obj.name, no_such_table(&ci.table));
+                    }
                     continue;
                 };
                 match &obj.sql {
@@ -1078,11 +1155,8 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
                             Rc::make_mut(ix).tnum = obj.rootpage;
                         }
                     }
-                    Some(sql) => {
-                        let Ok(stmt) = schema.parse_sql(sql) else {
-                            continue;
-                        };
-                        if let Statement::CreateIndex(ci) = &*stmt {
+                    Some(_) => {
+                        if let Some(Statement::CreateIndex(ci)) = stmt.as_deref() {
                             match create_index_from_ast(t, ci, obj.rootpage) {
                                 Some(ix) => link_index(t, ix),
                                 None => broken.push(tname.clone()),
@@ -1092,14 +1166,26 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
                 }
             }
             // Triggers/FK area: triggers are built once every table is.
-            ObjectType::Trigger => {}
+            // (A trigger of `main` or an attached database on a table that
+            // is not there is corrupt; a TEMP one is an orphan.)
+            ObjectType::Trigger => {
+                if let Some(Statement::CreateTrigger(ct)) = stmt.as_deref()
+                    && i_db != 1
+                    && !tables
+                        .iter()
+                        .any(|t| t.name.eq_ignore_ascii_case(&ct.table))
+                    && !broken.contains(&ct.table.to_ascii_lowercase())
+                    && !views.iter().any(|v| v.name.eq_ignore_ascii_case(&ct.table))
+                {
+                    corrupt.add(&obj.name, no_such_table(&ct.table));
+                }
+            }
             ObjectType::View => {
-                broken.push(obj.name.to_ascii_lowercase());
                 // Subqueries area: SELECT expands views.
-                if let Some(sql) = &obj.sql
-                    && let Ok(stmt) = schema.parse_sql(sql)
+                if let Some(stmt) = stmt
                     && let Statement::CreateView(cv) = &*stmt
                 {
+                    broken.push(obj.name.to_ascii_lowercase());
                     views.push(VmView {
                         name: obj.name.clone(),
                         columns: cv.columns.clone(),
@@ -1144,7 +1230,63 @@ fn build_schema(schema: &Schema, cookie: u32, i_db: i32) -> Result<VmSchema> {
         enc: schema.text_enc(),
         generation: 0,
         vtab_unconnected,
+        corrupt: corrupt.first,
+        corrupt_objects: corrupt.names,
+        corrupt_accepted: core::cell::Cell::new(false),
     })
+}
+
+/// The `corruptSchema` calls of `sqlite3InitCallback`: the message of the
+/// first (later ones never overwrite it) and the names of every object
+/// left out of the schema.
+#[derive(Default)]
+struct Corrupt {
+    first: Option<String>,
+    names: Vec<String>,
+}
+
+impl Corrupt {
+    /// `corruptSchema(pData, argv, zExtra)` for object `name`.
+    fn add(&mut self, name: &str, extra: Option<String>) {
+        self.names.push(name.to_ascii_lowercase());
+        if self.first.is_none() {
+            let mut z = format!("malformed database schema ({name})");
+            if let Some(x) = extra.filter(|x| !x.is_empty()) {
+                z.push_str(" - ");
+                z.push_str(&x);
+            }
+            self.first = Some(z);
+        }
+    }
+}
+
+impl VmSchema {
+    /// `sqlite3ReadSchema` of a schema whose text is corrupt
+    /// ([`VmSchema::corrupt`]): the error every statement fails with,
+    /// unless `no_schema_error` (`SQLITE_NoSchemaError`, set by
+    /// `PRAGMA writable_schema = ON`) loads the partial schema, which then
+    /// stands until the next reload.
+    pub fn check_loaded(&self, no_schema_error: bool) -> Result<()> {
+        match &self.corrupt {
+            Some(m) if !self.corrupt_accepted.get() => {
+                if no_schema_error {
+                    self.corrupt_accepted.set(true);
+                    Ok(())
+                } else {
+                    Err(Error::Corrupt(m.clone()))
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether `name` is an object left out of this schema because its SQL
+    /// text is corrupt.
+    pub fn is_corrupt_object(&self, name: &str) -> bool {
+        self.corrupt_objects
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
+    }
 }
 
 /// Link `ix` into `t.pIndex` the way the tail of `sqlite3CreateIndex` does:
@@ -2059,10 +2201,48 @@ fn index_expr_resolves(t: &Table, e: &ast::Expr) -> bool {
     ok
 }
 
+/// The terms of `ci` without the parentheses around them (and around the
+/// operand of a top-level COLLATE): SQLite's parser keeps no node for a
+/// parenthesized expression, so `((c))` and `('c' COLLATE x)` index column
+/// `c` (`sqlite3StringToId`), not an expression.
+pub(crate) fn unparen_index_terms(
+    ci: &ast::CreateIndex,
+) -> alloc::borrow::Cow<'_, ast::CreateIndex> {
+    fn unparen(mut e: &ast::Expr) -> &ast::Expr {
+        while let ast::Expr::Paren(x) = e {
+            e = x;
+        }
+        e
+    }
+    fn has_paren(e: &ast::Expr) -> bool {
+        match e {
+            ast::Expr::Paren(_) => true,
+            ast::Expr::Collate { expr, .. } => matches!(**expr, ast::Expr::Paren(_)),
+            _ => false,
+        }
+    }
+    if !ci.columns.iter().any(|t| has_paren(&t.expr)) {
+        return alloc::borrow::Cow::Borrowed(ci);
+    }
+    let mut c = ci.clone();
+    for t in &mut c.columns {
+        let e = unparen(&t.expr).clone();
+        t.expr = match e {
+            ast::Expr::Collate { expr, collation } => ast::Expr::Collate {
+                expr: alloc::boxed::Box::new(unparen(&expr).clone()),
+                collation,
+            },
+            e => e,
+        };
+    }
+    alloc::borrow::Cow::Owned(c)
+}
+
 /// `CREATE INDEX` read from the schema (`sqlite3CreateIndex` with a table
 /// name): plain, expression (`XN_EXPR` + `aColExpr`) and partial
 /// (`pPartIdxWhere`) indexes.
 pub(crate) fn create_index_from_ast(t: &Table, ci: &ast::CreateIndex, tnum: u32) -> Option<Index> {
+    let ci = &*unparen_index_terms(ci);
     if let Some(w) = &ci.where_clause
         && !index_expr_resolves(t, w)
     {
@@ -2286,6 +2466,9 @@ impl VmSchema {
             enc: self.enc,
             generation: self.generation,
             vtab_unconnected: self.vtab_unconnected.clone(),
+            corrupt: self.corrupt.clone(),
+            corrupt_objects: self.corrupt_objects.clone(),
+            corrupt_accepted: self.corrupt_accepted.clone(),
         }
     }
 }

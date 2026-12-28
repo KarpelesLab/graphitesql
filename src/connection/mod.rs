@@ -3103,6 +3103,16 @@ impl Connection {
             ));
         }
         let schema = Schema::read(backend.source())?;
+        // attachFunc's sqlite3Init: a schema text of the new database that
+        // does not prepare fails the ATTACH (see `VmSchema::check_loaded`).
+        {
+            use crate::vm::codegen::pragma::db_flags::SQLITE_NoSchemaError;
+            let i_db = self.attached.len() as i32 + 2;
+            let cookie = backend.source().header().schema_cookie;
+            let no_schema_error = self.vm_pragma.borrow().flags & SQLITE_NoSchemaError != 0;
+            crate::vm::schema::VmSchema::of_db(&schema, cookie, i_db)?
+                .check_loaded(no_schema_error)?;
+        }
         self.vm_bump_generation(name, true);
         self.attached.push(AttachedDb {
             name: name.to_string(),
@@ -4481,6 +4491,8 @@ pub(crate) fn compile_option_names() -> alloc::vec::Vec<&'static str> {
     opts.push("ENABLE_FTS5");
     #[cfg(feature = "unicode")]
     opts.push("ENABLE_ICU");
+    #[cfg(feature = "soundex")]
+    opts.push("SOUNDEX");
     opts.sort_unstable();
     opts
 }

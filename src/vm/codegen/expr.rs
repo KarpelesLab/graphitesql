@@ -1290,7 +1290,7 @@ fn code_target_vector(p: &mut Parse, _x: &Expr, target: i32) -> Result<i32> {
 /// A code-generation error SQLite records with `sqlite3ErrorMsg` and then
 /// goes on coding (the last message wins): the statement fails in
 /// `finish_coding` unless a later error is returned first.
-pub(super) fn soft_error(p: &mut Parse, msg: alloc::string::String) {
+pub(crate) fn soft_error(p: &mut Parse, msg: alloc::string::String) {
     p.z_err_msg = Some(msg);
     p.err_offset = super::resolve::ErrOffset::Unknown;
     // (It replaces an earlier "hex literal too big".)
@@ -1300,14 +1300,15 @@ pub(super) fn soft_error(p: &mut Parse, msg: alloc::string::String) {
 /// The `TK_SELECT | TK_EXISTS` arm of [`sqlite3_expr_code_target`], in a frame of its own
 /// (the recursion through an operand does not hold its locals).
 #[inline(never)]
-fn code_target_select(p: &mut Parse, x: &Expr, _target: i32, op: u8) -> Result<i32> {
+fn code_target_select(p: &mut Parse, x: &Expr, target: i32, op: u8) -> Result<i32> {
     // Subqueries area.
     if op == TK_SELECT {
         let n_col = x.x_select.as_ref().map_or(1, |s| s.p_e_list.n_expr());
         if n_col != 1 {
-            let msg = super::subquery::subselect_error_msg(n_col, 1);
-            p.error_msg(msg.clone());
-            return Err(Error::Error(msg));
+            // sqlite3SubselectError: coding goes on (a later error replaces
+            // it).
+            soft_error(p, super::subquery::subselect_error_msg(n_col, 1));
+            return Ok(target);
         }
     }
     super::subquery::sqlite3_code_subselect(p, x)
@@ -1829,8 +1830,8 @@ fn expr_in_affinity(e: &Expr) -> alloc::vec::Vec<u8> {
     let mut z = alloc::vec::Vec::with_capacity(n_val);
     for i in 0..n_val {
         let a = sqlite3_expr_affinity(sqlite3_vector_field_subexpr(left, i));
-        let mut c = match &e.x_select {
-            Some(sel) => sqlite3_compare_affinity(&sel.p_e_list.a[i].p_expr, a),
+        let mut c = match e.x_select.as_ref().and_then(|sel| sel.p_e_list.a.get(i)) {
+            Some(it) => sqlite3_compare_affinity(&it.p_expr, a),
             None => a,
         };
         if c == SQLITE_AFF_REAL {
@@ -2188,7 +2189,7 @@ pub fn sqlite3_code_rhs_of_in(
 }
 
 /// `sqlite3ExprCheckIN`.
-fn sqlite3_expr_check_in(p: &mut Parse, e: &Expr) -> Result<()> {
+pub(crate) fn sqlite3_expr_check_in(p: &mut Parse, e: &Expr) -> Result<()> {
     let n_vector = sqlite3_expr_vector_size(e.left());
     if let Some(sel) = &e.x_select {
         if n_vector != sel.p_e_list.n_expr() {

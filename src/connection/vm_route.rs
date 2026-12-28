@@ -363,6 +363,42 @@ impl Connection {
         Ok(())
     }
 
+    /// `sqlite3ReadSchema` at the prepare of `stmt`, for a schema whose
+    /// text is corrupt ([`VmSchema::corrupt`](vm::schema::VmSchema)): the
+    /// `malformed database schema (…)` error the statement fails with,
+    /// unless `PRAGMA writable_schema` (`SQLITE_NoSchemaError`) loads the
+    /// partial schema. Transaction control and the pragmas without
+    /// `PragFlg_NeedSchema` read no schema; a `SELECT` reads it at its
+    /// prepare only until a schema load fixed the encoding
+    /// (`DBFLAG_EncodingFixed`), later as it locates a table.
+    pub(super) fn vm_read_schema(
+        &self,
+        stmt: &Statement,
+        main: &vm::schema::VmSchema,
+        a_db: &[vm::codegen::VmDb],
+    ) -> Result<()> {
+        use vm::codegen::pragma::db_flags::SQLITE_NoSchemaError;
+        if !super::lazy_open::reads_schema(stmt) {
+            return Ok(());
+        }
+        let mut x = self.vm_pragma.borrow_mut();
+        let no_schema_error = x.flags & SQLITE_NoSchemaError != 0;
+        let fixed = core::mem::replace(&mut x.encoding_fixed, true);
+        drop(x);
+        let mut inner = stmt;
+        while let Statement::Explain { stmt, .. } = inner {
+            inner = stmt;
+        }
+        if fixed && !no_schema_error && matches!(inner, Statement::Select(_)) {
+            return Ok(());
+        }
+        main.check_loaded(no_schema_error)?;
+        for d in a_db {
+            d.schema.check_loaded(no_schema_error)?;
+        }
+        Ok(())
+    }
+
     /// Compile `stmt` with the VM code generator (`sqlite3_prepare`).
     pub(super) fn vm_compile(&self, stmt: &Statement) -> Result<Vdbe> {
         // `sqlite3ReadSchema`: a deferred open of `main` happens now.
@@ -372,8 +408,9 @@ impl Connection {
         self.vm_sync_schema()?;
         let cookie = self.backend.source().header().schema_cookie;
         let schema = vm::schema::VmSchema::of(&self.schema, cookie)?;
-        let schema = self.vm_with_stats(schema);
         let a_db = self.vm_a_db()?;
+        self.vm_read_schema(stmt, &schema, &a_db)?;
+        let schema = self.vm_with_stats(schema);
         let ctx = vm::codegen::PrepareCtx {
             ignore_checks: self.ignore_check_constraints,
             db_flags: self.vm_db_flags(),
@@ -652,7 +689,9 @@ impl Connection {
             return r;
         }
         let cookie = self.backend.source().header().schema_cookie;
-        let schema = self.vm_with_stats(vm::schema::VmSchema::of(&self.schema, cookie)?);
+        let schema = vm::schema::VmSchema::of(&self.schema, cookie)?;
+        self.vm_read_schema(&stmt, &schema, &self.vm_a_db().unwrap_or_default())?;
+        let schema = self.vm_with_stats(schema);
         let ctx = vm::codegen::PrepareCtx {
             ignore_checks: self.ignore_check_constraints,
             db_flags: self.vm_db_flags(),

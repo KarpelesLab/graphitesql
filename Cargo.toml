@@ -55,6 +55,10 @@ fts5 = []
 # like a sqlite3 built with the ICU extension. Off by default so the default
 # build stays behavior-identical to stock sqlite3; turn it on for Unicode text.
 unicode = []
+# `soundex` provides the `soundex(X)` SQL function, like a sqlite3 built with
+# `-DSQLITE_SOUNDEX`. Off by default: stock sqlite3 (and its CLI) is built
+# without it, so the default build reports `no such function: soundex`.
+soundex = []
 # `fuzzcov` turns on the coverage counters the fuzzers (tests/fuzz_sql.rs,
 # tests/fuzz_corruption.rs) are guided by: hooks at the VDBE dispatch, in the
 # planner and in the parser bump a fixed-size table (`graphitesql::fuzzcov`).

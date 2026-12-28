@@ -179,6 +179,11 @@ pub enum Located {
 /// view or trigger of another database). `Unsupported` for an object this
 /// port does not model.
 pub fn sqlite3_locate_db(p: &Parse, z_db: Option<&str>, z_name: &str) -> Result<Located> {
+    // `sqlite3ReadSchema` (a `SELECT` prepared once the encoding is fixed
+    // reads a corrupt schema only here).
+    for i_db in 0..p.n_db() {
+        p.db_schema(i_db).check_loaded(false)?;
+    }
     let order: Vec<i32> = match (z_db, p.fixed_db()) {
         (Some(z), _) => p.find_db_name(z).into_iter().collect(),
         (None, Some(i)) => alloc::vec![i],
