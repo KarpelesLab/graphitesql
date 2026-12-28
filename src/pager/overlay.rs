@@ -37,6 +37,11 @@ pub(crate) struct StagedPage {
     /// b-tree [`edit`](Overlay::edit) (which stores it afresh) resets it,
     /// so a value found here describes the page as it stands.
     pub(crate) n_free: i64,
+    /// The id of the undo log ([`Overlay::log_id`]) known to hold this
+    /// page's pre-image already (0: none known), so a page edited again
+    /// under the same savepoint skips the undo-log lookup — SQLite's
+    /// `pInJournal` / `subjRequiresPage` bit test.
+    logged: u64,
 }
 
 /// The staged pages: an O(1) page-number index ([`PageMap`]) for the hot
@@ -65,7 +70,14 @@ impl Staged {
     }
 
     fn insert(&mut self, n: u32, buf: Rc<Vec<u8>>) -> Option<Rc<Vec<u8>>> {
-        let old = self.map.insert(n, StagedPage { buf, n_free: -1 });
+        let old = self.map.insert(
+            n,
+            StagedPage {
+                buf,
+                n_free: -1,
+                logged: 0,
+            },
+        );
         if old.is_none() {
             self.keys.insert(n);
         }
@@ -159,6 +171,11 @@ pub(crate) struct Overlay {
     undo: Vec<UndoLog>,
     /// Bumped on every change to the staged pages (see [`Overlay::generation`]).
     generation: u64,
+    /// The id of the innermost undo log: a fresh value each time a log
+    /// becomes innermost by being opened (see [`StagedPage::logged`]).
+    log_id: u64,
+    /// The last id handed out.
+    last_log_id: u64,
 }
 
 impl Overlay {
@@ -191,8 +208,8 @@ impl Overlay {
     pub(crate) fn edit(&mut self, n: u32) -> Option<&mut StagedPage> {
         let slot = self.pages.slot_mut(&n)?;
         self.generation += 1;
-        if let Some(log) = self.undo.last_mut() {
-            log.record(n, || Some(Rc::clone(&slot.buf)));
+        if slot.logged != self.log_id {
+            record_edit(&mut self.undo, n, slot, self.log_id);
         }
         Some(slot)
     }
@@ -309,6 +326,14 @@ impl Overlay {
     /// Open a savepoint (a new, empty innermost undo log).
     pub(crate) fn push_savepoint(&mut self) {
         self.undo.push(UndoLog::new());
+        self.new_log_id();
+    }
+
+    /// Give the innermost undo log a fresh id: no staged page is known to
+    /// be recorded in it.
+    fn new_log_id(&mut self) {
+        self.last_log_id += 1;
+        self.log_id = self.last_log_id;
     }
 
     /// Release savepoint `idx` and every savepoint nested inside it, keeping
@@ -358,6 +383,18 @@ impl Overlay {
             }
         }
         self.undo.push(UndoLog::new());
+        self.new_log_id();
+    }
+}
+
+/// [`Overlay::edit`] past its common case: record staged page `n`'s
+/// pre-image in the innermost undo log (if any) unless already there, and
+/// stamp the page with that log's id.
+#[inline]
+fn record_edit(undo: &mut [UndoLog], n: u32, slot: &mut StagedPage, log_id: u64) {
+    if let Some(log) = undo.last_mut() {
+        log.record(n, || Some(Rc::clone(&slot.buf)));
+        slot.logged = log_id;
     }
 }
 

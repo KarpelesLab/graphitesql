@@ -176,25 +176,30 @@ pub fn table_has_empty_leaf(wp: &dyn PageSource, root: u32) -> Result<bool> {
     walk(wp, root)
 }
 
-/// Build the on-page cell bytes for a table-leaf row, allocating overflow pages
-/// for any payload that does not fit locally.
-pub(super) fn build_leaf_cell(wp: &mut WritePager, rowid: i64, payload: &[u8]) -> Result<Vec<u8>> {
+/// Append to `out` the on-page cell bytes for a table-leaf row, allocating
+/// overflow pages for any payload that does not fit locally.
+pub(super) fn append_leaf_cell(
+    wp: &mut WritePager,
+    rowid: i64,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let usable = wp.usable_size();
     let (local_len, has_overflow) = payload_split(PageType::LeafTable, usable, payload.len());
 
-    let mut cell = Vec::with_capacity(2 * varint::MAX_LEN + local_len + 4);
+    out.reserve(2 * varint::MAX_LEN + local_len + 4);
     let mut vbuf = [0u8; varint::MAX_LEN];
     let n = varint::encode(payload.len() as u64, &mut vbuf);
-    cell.extend_from_slice(&vbuf[..n]);
+    out.extend_from_slice(&vbuf[..n]);
     let n = varint::encode_i64(rowid, &mut vbuf);
-    cell.extend_from_slice(&vbuf[..n]);
-    cell.extend_from_slice(&payload[..local_len]);
+    out.extend_from_slice(&vbuf[..n]);
+    out.extend_from_slice(&payload[..local_len]);
 
     if has_overflow {
         let first = write_overflow_chain(wp, &payload[local_len..])?;
-        cell.extend_from_slice(&first.to_be_bytes());
+        out.extend_from_slice(&first.to_be_bytes());
     }
-    Ok(cell)
+    Ok(())
 }
 
 /// Write `data` across a chain of overflow pages, returning the first page.

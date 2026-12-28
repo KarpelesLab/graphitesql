@@ -850,6 +850,15 @@ impl WritePager {
         Ok(f(&rc))
     }
 
+    /// The current image of page `number`, shared (no copy): the staged
+    /// page when there is one, else the cached or freshly read page.
+    pub(crate) fn page_rc(&self, number: u32) -> Result<Rc<Vec<u8>>> {
+        if let Some(bytes) = self.overlay.get(&number) {
+            return Ok(Rc::clone(bytes));
+        }
+        self.read_page_rc(number)
+    }
+
     /// Mutable access to page `number` for an in-place edit: stages it in the
     /// overlay (reading it first if needed) and records its pre-image for any
     /// open savepoint, exactly as a [`write_page`](Self::write_page) of the
@@ -872,20 +881,26 @@ impl WritePager {
     /// (`Rc::make_mut`) and stores the page's free space after the edit in
     /// [`n_free`](StagedPage::n_free) (or -1): SQLite's `MemPage.nFree`,
     /// kept with the page.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn edit_page(&mut self, number: u32) -> Result<&mut StagedPage> {
-        self.acquire_write_intent()?;
-        if !self.overlay.contains_key(&number) {
+        if self.held.get() < crate::vfs::LockLevel::Reserved || !self.overlay.contains_key(&number)
+        {
             self.stage_page(number)?;
         }
         Ok(self.overlay.edit(number).expect("page staged just above"))
     }
 
-    /// Stage page `number` (not staged yet) with its current bytes.
+    /// What [`edit_page`](Self::edit_page) does first unless the write lock
+    /// is held and page `number` staged already: take the lock, and stage
+    /// the page with its current bytes.
     #[inline(never)]
+    #[cold]
     fn stage_page(&mut self, number: u32) -> Result<()> {
-        let bytes = self.read_page(number)?;
-        self.overlay.insert(number, bytes);
+        self.acquire_write_intent()?;
+        if !self.overlay.contains_key(&number) {
+            let bytes = self.read_page(number)?;
+            self.overlay.insert(number, bytes);
+        }
         Ok(())
     }
 

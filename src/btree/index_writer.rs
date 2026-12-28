@@ -470,19 +470,25 @@ pub fn clear_index(wp: &mut WritePager, root: u32) -> Result<()> {
     super::engine::clear_database_page(wp, root, false)
 }
 
-pub(super) fn build_index_rcell(wp: &mut WritePager, record: &[u8]) -> Result<Vec<u8>> {
+/// Append to `out` the on-page cell bytes of index record `record` (a leaf
+/// cell), allocating overflow pages for what does not fit locally.
+pub(super) fn append_index_rcell(
+    wp: &mut WritePager,
+    record: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let usable = wp.usable_size();
     let (local, has_overflow) = payload_split(PageType::LeafIndex, usable, record.len());
-    let mut cell = Vec::with_capacity(varint::MAX_LEN + local + 4);
+    out.reserve(varint::MAX_LEN + local + 4);
     let mut vbuf = [0u8; varint::MAX_LEN];
     let n = varint::encode(record.len() as u64, &mut vbuf);
-    cell.extend_from_slice(&vbuf[..n]);
-    cell.extend_from_slice(&record[..local]);
+    out.extend_from_slice(&vbuf[..n]);
+    out.extend_from_slice(&record[..local]);
     if has_overflow {
         let first = write_overflow_chain(wp, &record[local..])?;
-        cell.extend_from_slice(&first.to_be_bytes());
+        out.extend_from_slice(&first.to_be_bytes());
     }
-    Ok(cell)
+    Ok(())
 }
 
 fn cmp_records(

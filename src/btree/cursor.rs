@@ -313,6 +313,8 @@ impl<'p> TableCursor<'p> {
 /// child, odd steps yield a cell.
 pub struct IndexCursor<'p> {
     pager: &'p dyn PageSource,
+    /// The pager's usable page size.
+    usable: usize,
     root: u32,
     stack: Vec<IndexFrame>,
     started: bool,
@@ -328,6 +330,7 @@ impl<'p> IndexCursor<'p> {
     pub fn new(pager: &'p dyn PageSource, root: u32) -> IndexCursor<'p> {
         IndexCursor {
             pager,
+            usable: pager.usable_size(),
             root,
             stack: Vec::new(),
             started: false,
@@ -336,6 +339,7 @@ impl<'p> IndexCursor<'p> {
 
     /// Return the next index-key payload in key order, or `None` at the end.
     #[allow(clippy::should_implement_trait)] // a fallible cursor, not an Iterator
+    #[inline]
     pub fn next(&mut self) -> Result<Option<Vec<u8>>> {
         Ok(self.next_ref()?.map(Cow::into_owned))
     }
@@ -343,6 +347,7 @@ impl<'p> IndexCursor<'p> {
     /// Like [`next`](Self::next), but borrows the key payload straight from
     /// the page when it has no overflow chain (the common case), avoiding a
     /// per-entry allocation.
+    #[inline]
     pub fn next_ref(&mut self) -> Result<Option<Cow<'_, [u8]>>> {
         if !self.started {
             self.started = true;
@@ -399,7 +404,7 @@ impl<'p> IndexCursor<'p> {
             }
         };
         let page = &self.stack.last().expect("frame just yielded a cell").page;
-        cell_record(self.pager, page, cell).map(Some)
+        cell_record(self.pager, self.usable, page, cell).map(Some)
     }
 
     /// Position the cursor so the next [`next`](Self::next) /
@@ -420,7 +425,7 @@ impl<'p> IndexCursor<'p> {
             let (mut lo, mut hi) = (0, n);
             while lo < hi {
                 let mid = lo + (hi - lo) / 2;
-                if before(&cell_record(self.pager, &page, mid)?)? {
+                if before(&cell_record(self.pager, self.usable, &page, mid)?)? {
                     lo = mid + 1;
                 } else {
                     hi = mid;
@@ -447,10 +452,34 @@ impl<'p> IndexCursor<'p> {
     }
 }
 
-/// The full key payload of index cell `i` on `page`: borrowed from the page
-/// when it has no overflow chain, else reassembled.
-fn cell_record<'a>(pager: &dyn PageSource, page: &'a BtreePage, i: usize) -> Result<Cow<'a, [u8]>> {
-    let cell = page.index_cell(i, pager.usable_size())?;
+/// The full key payload of index cell `i` on `page` (of a database with
+/// `usable` bytes per page): borrowed from the page when it has no overflow
+/// chain, else reassembled.
+#[inline]
+fn cell_record<'a>(
+    pager: &dyn PageSource,
+    usable: usize,
+    page: &'a BtreePage,
+    i: usize,
+) -> Result<Cow<'a, [u8]>> {
+    if !page.page_type().is_table()
+        && let Some(rec) = page.index_cell_local_ml(i, BtreePage::index_max_local(usable))
+    {
+        return Ok(Cow::Borrowed(rec));
+    }
+    cell_record_slow(pager, usable, page, i)
+}
+
+/// [`cell_record`] past its common case: a cell with an overflow chain,
+/// or a malformed one (reported).
+#[inline(never)]
+fn cell_record_slow<'a>(
+    pager: &dyn PageSource,
+    usable: usize,
+    page: &'a BtreePage,
+    i: usize,
+) -> Result<Cow<'a, [u8]>> {
+    let cell = page.index_cell(i, usable)?;
     let p = &cell.payload;
     if p.overflow == 0 && p.local_len == p.total_len {
         Ok(Cow::Borrowed(

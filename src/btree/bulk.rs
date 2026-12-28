@@ -13,8 +13,8 @@
 //! go, and every interior page keeps at least one cell, so the result is a
 //! valid, compact b-tree that passes `PRAGMA integrity_check`.
 
-use super::index_writer::build_index_rcell;
-use super::writer::build_leaf_cell;
+use super::index_writer::append_index_rcell;
+use super::writer::append_leaf_cell;
 use crate::error::{Error, Result};
 use crate::pager::{PageSource, WritePager};
 use crate::util::varint;
@@ -58,6 +58,76 @@ fn serialize(
         buf[8..12].copy_from_slice(&r.to_be_bytes());
     }
     Ok(buf)
+}
+
+/// The cells of a page being filled, back to back in one buffer (no
+/// allocation per cell).
+#[derive(Default)]
+struct CellList {
+    bytes: Vec<u8>,
+    /// The end of each cell in `bytes`.
+    ends: Vec<usize>,
+}
+
+impl CellList {
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// Record the bytes appended to [`bytes`](Self::bytes) since the last
+    /// cell as a new cell; returns its size.
+    fn close_cell(&mut self) -> usize {
+        let start = self.ends.last().copied().unwrap_or(0);
+        self.ends.push(self.bytes.len());
+        self.bytes.len() - start
+    }
+
+    /// The first `n` cells.
+    fn refs(&self, n: usize) -> Vec<&[u8]> {
+        let mut start = 0;
+        self.ends[..n]
+            .iter()
+            .map(|&end| {
+                let c = &self.bytes[start..end];
+                start = end;
+                c
+            })
+            .collect()
+    }
+
+    /// Drop every cell but the last.
+    fn keep_last(&mut self) {
+        let n = self.ends.len();
+        if n < 2 {
+            return;
+        }
+        let start = self.ends[n - 2];
+        self.bytes.drain(..start);
+        self.ends.clear();
+        self.ends.push(self.bytes.len());
+    }
+
+    /// Remove the last cell, returning it.
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        self.ends.pop()?;
+        let start = self.ends.last().copied().unwrap_or(0);
+        Some(self.bytes.split_off(start))
+    }
+
+    /// Append `cell` as a new cell.
+    fn push(&mut self, cell: &[u8]) {
+        self.bytes.extend_from_slice(cell);
+        self.close_cell();
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
 }
 
 /// Shared page writer: allocates (or, for the final top node, reuses `root`).
@@ -109,7 +179,7 @@ pub fn bulk_load_table(
     let leaf_room = sink.room(8);
     // Completed leaves: (page, max rowid).
     let mut level: Vec<(u32, i64)> = Vec::new();
-    let mut cells: Vec<Vec<u8>> = Vec::new();
+    let mut cells = CellList::default();
     let mut used = 0usize;
     let mut last_key: Option<i64> = None;
     for row in rows {
@@ -117,19 +187,19 @@ pub fn bulk_load_table(
         if last_key.is_some_and(|k| k >= rowid) {
             return Err(Error::Corrupt("bulk-load rows out of order".into()));
         }
-        let cell = build_leaf_cell(wp, rowid, &rec)?;
-        if used + cell.len().max(4) + 2 > leaf_room && !cells.is_empty() {
-            let refs: Vec<&[u8]> = cells.iter().map(|c| c.as_slice()).collect();
+        append_leaf_cell(wp, rowid, &rec, &mut cells.bytes)?;
+        let len = cells.close_cell();
+        if used + len.max(4) + 2 > leaf_room && cells.len() > 1 {
+            let refs = cells.refs(cells.len() - 1);
             let p = sink.write(wp, None, LEAF_TABLE, &refs, None)?;
             level.push((p, last_key.unwrap_or(0)));
-            cells.clear();
+            cells.keep_last();
             used = 0;
         }
-        used += cell.len().max(4) + 2;
-        cells.push(cell);
+        used += len.max(4) + 2;
         last_key = Some(rowid);
     }
-    let refs: Vec<&[u8]> = cells.iter().map(|c| c.as_slice()).collect();
+    let refs = cells.refs(cells.len());
     if level.is_empty() {
         sink.write(wp, Some(root), LEAF_TABLE, &refs, None)?;
         return Ok(());
@@ -185,31 +255,33 @@ pub fn bulk_load_index(
     // pending), trimmed to `children.len() - 1` once the level is closed.
     let mut children: Vec<u32> = Vec::new();
     let mut seps: Vec<Vec<u8>> = Vec::new();
-    let mut cells: Vec<Vec<u8>> = Vec::new();
+    let mut cells = CellList::default();
     let mut used = 0usize;
     // A record that did not fit the full leaf: it becomes the separator after
     // that leaf once a following entry exists to start the next leaf.
     let mut pending: Option<Vec<u8>> = None;
     // The cells of the most recently flushed leaf, kept in case its last entry
     // has to become a separator after all (see below).
-    let mut flushed: Vec<Vec<u8>> = Vec::new();
+    let mut flushed = CellList::default();
     for rec in records {
         let rec = rec?;
-        let cell = build_index_rcell(wp, &rec)?;
+        append_index_rcell(wp, &rec, &mut cells.bytes)?;
+        let len = cells.close_cell();
         if let Some(sep) = pending.take() {
             // The previous leaf was flushed; `sep` separates it from this one.
             seps.push(sep);
         }
-        if used + cell.len().max(4) + 2 > leaf_room && !cells.is_empty() {
-            let refs: Vec<&[u8]> = cells.iter().map(|c| c.as_slice()).collect();
+        if used + len.max(4) + 2 > leaf_room && cells.len() > 1 {
+            let cell = cells.pop().unwrap_or_default();
+            let refs = cells.refs(cells.len());
             children.push(sink.write(wp, None, LEAF_INDEX, &refs, None)?);
-            flushed = core::mem::take(&mut cells);
+            core::mem::swap(&mut flushed, &mut cells);
+            cells.clear();
             used = 0;
             pending = Some(cell);
             continue;
         }
-        used += cell.len().max(4) + 2;
-        cells.push(cell);
+        used += len.max(4) + 2;
     }
     if let Some(last) = pending.take() {
         // Nothing followed the last separator candidate, so it is the sole
@@ -223,12 +295,12 @@ pub fn bulk_load_index(
         if flushed.is_empty() {
             return Err(Error::Corrupt("bulk-load leaf bookkeeping".into()));
         }
-        let refs: Vec<&[u8]> = flushed.iter().map(|c| c.as_slice()).collect();
+        let refs = flushed.refs(flushed.len());
         sink.write(wp, Some(prev), LEAF_INDEX, &refs, None)?;
         seps.push(sep);
-        cells.push(last);
+        cells.push(&last);
     }
-    let refs: Vec<&[u8]> = cells.iter().map(|c| c.as_slice()).collect();
+    let refs = cells.refs(cells.len());
     if children.is_empty() {
         sink.write(wp, Some(root), LEAF_INDEX, &refs, None)?;
         return Ok(());
