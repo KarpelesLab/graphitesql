@@ -21,6 +21,7 @@
 
 use super::ops as eval;
 use crate::value::Value;
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -1470,8 +1471,8 @@ struct PrintfArgs<'a> {
     used: usize,
 }
 
-impl PrintfArgs<'_> {
-    fn next(&mut self) -> Option<&Value> {
+impl<'a> PrintfArgs<'a> {
+    fn next(&mut self) -> Option<&'a Value> {
         let v = self.args.get(self.used);
         if v.is_some() {
             self.used += 1;
@@ -1486,7 +1487,7 @@ impl PrintfArgs<'_> {
     }
     /// `sqlite3_value_text` as a C string: `None` for NULL, else the bytes up
     /// to the first NUL.
-    fn text(&mut self) -> Option<Vec<u8>> {
+    fn text(&mut self) -> Option<Cow<'a, [u8]>> {
         match self.next() {
             None | Some(Value::Null) => None,
             Some(v) => Some(c_bytes(v)),
@@ -1494,13 +1495,25 @@ impl PrintfArgs<'_> {
     }
 }
 
-/// A value's text bytes, cut at the first NUL (C string semantics).
-fn c_bytes(v: &Value) -> Vec<u8> {
-    let mut b = eval::text_bytes(v);
-    if let Some(nul) = b.iter().position(|&c| c == 0) {
-        b.truncate(nul);
+/// A value's text bytes, cut at the first NUL (C string semantics):
+/// borrowed from a text or blob value.
+fn c_bytes(v: &Value) -> Cow<'_, [u8]> {
+    fn cut(b: &[u8]) -> &[u8] {
+        match b.iter().position(|&c| c == 0) {
+            Some(nul) => &b[..nul],
+            None => b,
+        }
     }
-    b
+    match v {
+        Value::Text(t) => Cow::Borrowed(cut(t.as_bytes())),
+        Value::Blob(b) => Cow::Borrowed(cut(b)),
+        other => {
+            let mut b = eval::text_bytes(other);
+            let n = cut(&b).len();
+            b.truncate(n);
+            Cow::Owned(b)
+        }
+    }
 }
 
 /// Count the UTF-8 continuation bytes in `b` (used to convert byte widths to
@@ -1544,7 +1557,7 @@ pub fn printf_checked(args: &[Value]) -> Result<Value, PrintfTooBig> {
     }
     let f = c_bytes(fmt);
     let mut acc = StrAccum {
-        out: Vec::new(),
+        out: Vec::with_capacity(f.len() + 32),
         too_big: false,
     };
     let mut ap = PrintfArgs {
@@ -1561,6 +1574,7 @@ pub fn printf_checked(args: &[Value]) -> Result<Value, PrintfTooBig> {
 /// The body of `sqlite3_str_vappendf`.
 fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
     use crate::util::fpdecode::XType;
+    let mut scratch: Vec<u8> = Vec::new();
     let mut i = 0usize;
     while i < f.len() {
         if f[i] != b'%' {
@@ -1706,8 +1720,12 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
             // stops formatting here, keeping what was rendered so far.
             _ => return,
         };
-        // The rendered field (`bufpt`/`length`), padded to `width` below.
-        let field: Vec<u8> = match conv {
+        // The rendered field (`bufpt`/`length`), padded to `width` below:
+        // built in `scratch` (one buffer for the whole call) or borrowed.
+        scratch.clear();
+        let text_arg: Option<Cow<'_, [u8]>>;
+        let mut chr = [0u8; 4];
+        let field: &[u8] = match conv {
             Conv::Decimal { .. } | Conv::Radix | Conv::Pointer | Conv::Ordinal => {
                 if !matches!(conv, Conv::Decimal { .. }) {
                     c_thousand = false;
@@ -1745,58 +1763,68 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                         return;
                     }
                 }
-                let mut digits: Vec<u8> = Vec::new();
                 let cset: &[u8; 16] = if upper {
                     b"0123456789ABCDEF"
                 } else {
                     b"0123456789abcdef"
                 };
-                let ordinal = if conv == Conv::Ordinal {
+                let suffix: &[u8] = if conv == Conv::Ordinal {
                     let mut x = (longvalue % 10) as usize;
                     if x >= 4 || (longvalue / 10) % 10 == 1 {
                         x = 0;
                     }
-                    Some(&b"thstndrd"[x * 2..x * 2 + 2])
+                    &b"thstndrd"[x * 2..x * 2 + 2]
                 } else {
-                    None
+                    b""
                 };
+                // The digits, last first, at the end of `dbuf`.
+                let mut dbuf = [0u8; 24];
+                let mut d0 = dbuf.len();
                 loop {
-                    digits.push(cset[(longvalue % base) as usize]);
+                    d0 -= 1;
+                    dbuf[d0] = cset[(longvalue % base) as usize];
                     longvalue /= base;
                     if longvalue == 0 {
                         break;
                     }
                 }
-                digits.reverse();
-                if let Some(suffix) = ordinal {
-                    digits.extend_from_slice(suffix);
-                }
-                let mut length = digits.len() as i64;
-                if precision > length {
-                    let mut padded = alloc::vec![b'0'; (precision - length) as usize];
-                    padded.extend_from_slice(&digits);
-                    digits = padded;
-                    length = precision;
-                }
-                if c_thousand {
-                    let mut grouped = Vec::with_capacity(digits.len() + digits.len() / 3);
-                    for (k, &d) in digits.iter().enumerate() {
-                        if k > 0 && (length - k as i64) % 3 == 0 {
-                            grouped.push(b',');
-                        }
-                        grouped.push(d);
-                    }
-                    digits = grouped;
-                }
-                let mut field = Vec::with_capacity(digits.len() + 3);
+                let digits = &dbuf[d0..];
+                let unpadded = (digits.len() + suffix.len()) as i64;
+                let zeros = if precision > unpadded {
+                    (precision - unpadded) as usize
+                } else {
+                    0
+                };
+                let length = zeros + digits.len() + suffix.len();
+                scratch.reserve(length + length / 3 + 3);
                 if flag_alternateform {
-                    field.extend_from_slice(alt_prefix);
+                    scratch.extend_from_slice(alt_prefix);
                 }
                 if prefix != 0 {
-                    field.push(prefix);
+                    scratch.push(prefix);
                 }
-                field.extend_from_slice(&digits);
-                field
+                if c_thousand {
+                    let byte = |k: usize| {
+                        if k < zeros {
+                            b'0'
+                        } else if k < zeros + digits.len() {
+                            digits[k - zeros]
+                        } else {
+                            suffix[k - zeros - digits.len()]
+                        }
+                    };
+                    for k in 0..length {
+                        if k > 0 && (length - k) % 3 == 0 {
+                            scratch.push(b',');
+                        }
+                        scratch.push(byte(k));
+                    }
+                } else {
+                    scratch.resize(scratch.len() + zeros, b'0');
+                    scratch.extend_from_slice(digits);
+                    scratch.extend_from_slice(suffix);
+                }
+                &scratch
             }
             Conv::Float(xtype) => {
                 let realvalue = ap.double();
@@ -1806,7 +1834,7 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                 if precision > PRINTF_FLOAT_PRECISION_LIMIT {
                     precision = PRINTF_FLOAT_PRECISION_LIMIT;
                 }
-                let mut body = crate::util::fpdecode::printf_float(
+                crate::util::fpdecode::printf_float_into(
                     realvalue,
                     precision as i32,
                     xtype,
@@ -1814,10 +1842,10 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                     flag_alternateform,
                     c_thousand,
                     flag_zeropad,
-                )
-                .into_bytes();
+                    &mut scratch,
+                );
                 if upper {
-                    for b in body.iter_mut() {
+                    for b in scratch.iter_mut() {
                         if *b == b'e' {
                             *b = b'E';
                         }
@@ -1825,18 +1853,16 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                 }
                 if realvalue.is_nan() {
                     // "NaN" / "null": plain text, space-justified only.
-                    body
+                    &scratch
                 } else if realvalue.is_infinite() && !flag_zeropad {
                     // "-Inf", or "Inf" with any `+`/space prefix flag.
-                    if !body.starts_with(b"-") && flag_prefix != 0 {
-                        body.insert(0, flag_prefix);
+                    if !scratch.starts_with(b"-") && flag_prefix != 0 {
+                        scratch.insert(0, flag_prefix);
                     }
-                    body
+                    &scratch
                 } else {
-                    let neg = body.first() == Some(&b'-');
-                    if neg {
-                        body.remove(0);
-                    }
+                    let neg = scratch.first() == Some(&b'-');
+                    let body = if neg { &scratch[1..] } else { &scratch[..] };
                     let prefix = if neg {
                         // `%#f` suppresses the minus sign of a value that
                         // displays as zero (unless `+` is also given).
@@ -1870,22 +1896,20 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                         return;
                     }
                     let length = body.len() as i64 + i64::from(prefix != 0);
-                    let pad = (width - length).max(0) as usize;
-                    let mut field = Vec::with_capacity(length as usize + pad);
+                    let pad = (width - length).max(0);
                     if pad > 0 && !flag_leftjustify && !flag_zeropad {
-                        field.resize(pad, b' ');
+                        acc.append_char(pad, b' ');
                     }
                     if prefix != 0 {
-                        field.push(prefix);
+                        acc.append(&[prefix]);
                     }
                     if pad > 0 && !flag_leftjustify && flag_zeropad {
-                        field.resize(field.len() + pad, b'0');
+                        acc.append_char(pad, b'0');
                     }
-                    field.extend_from_slice(&body);
+                    acc.append(body);
                     if pad > 0 && flag_leftjustify {
-                        field.resize(field.len() + pad, b' ');
+                        acc.append_char(pad, b' ');
                     }
-                    acc.append(&field);
                     continue;
                 }
             }
@@ -1893,23 +1917,24 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                 // `%n` stores nothing from SQL and consumes no argument.
                 continue;
             }
-            Conv::Percent => b"%".to_vec(),
+            Conv::Percent => b"%",
             Conv::Char => {
-                let mut buf: Vec<u8> = match ap.text() {
+                let n = match ap.text() {
                     Some(t) => {
                         let first = at(&t, 0);
-                        let mut b = alloc::vec![first];
+                        chr[0] = first;
+                        let mut n = 1;
                         if (first & 0xc0) == 0xc0 {
-                            let mut k = 1;
-                            while b.len() < 4 && (at(&t, k) & 0xc0) == 0x80 {
-                                b.push(t[k]);
-                                k += 1;
+                            while n < 4 && (at(&t, n) & 0xc0) == 0x80 {
+                                chr[n] = t[n];
+                                n += 1;
                             }
                         }
-                        b
+                        n
                     }
-                    None => alloc::vec![0u8],
+                    None => 1,
                 };
+                let one = &chr[..n];
                 if precision > 1 {
                     width -= precision - 1;
                     if width > 1 && !flag_leftjustify {
@@ -1917,22 +1942,22 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                         width = 0;
                     }
                     let copies = precision - 1;
-                    if !acc.reserve(buf.len() as i64 * copies) {
+                    if !acc.reserve(one.len() as i64 * copies) {
                         return;
                     }
-                    let one = buf.clone();
                     for _ in 0..copies {
-                        acc.out.extend_from_slice(&one);
+                        acc.out.extend_from_slice(one);
                     }
                 }
                 // `%c` always measures its width in characters.
                 if width > 0 {
-                    width += continuation_bytes(&buf);
+                    width += continuation_bytes(one);
                 }
-                core::mem::take(&mut buf)
+                one
             }
             Conv::Str => {
-                let s = ap.text().unwrap_or_default();
+                text_arg = ap.text();
+                let s: &[u8] = text_arg.as_deref().unwrap_or_default();
                 let length = if precision >= 0 {
                     if flag_altform2 {
                         // `precision` characters (SQLITE_SKIP_UTF8 steps).
@@ -1955,9 +1980,9 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                 } else {
                     s.len()
                 };
-                let field = s[..length].to_vec();
+                let field = &s[..length];
                 if flag_altform2 && width > 0 {
-                    width += continuation_bytes(&field);
+                    width += continuation_bytes(field);
                 }
                 field
             }
@@ -1965,14 +1990,14 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                 let q = if conv == Conv::EscapeW { b'"' } else { b'\'' };
                 let is_q = conv == (Conv::EscapeQ { quoted: false });
                 let is_cap_q = conv == (Conv::EscapeQ { quoted: true });
-                let arg = ap.text();
+                text_arg = ap.text();
                 let mut need_quote = 0;
-                let escarg: Vec<u8> = match arg {
+                let escarg: &[u8] = match text_arg.as_deref() {
                     None => {
                         if is_cap_q {
-                            b"NULL".to_vec()
+                            b"NULL"
                         } else {
-                            b"(NULL)".to_vec()
+                            b"(NULL)"
                         }
                     }
                     Some(t) => {
@@ -1996,7 +2021,7 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                         n += 1;
                     }
                     if flag_altform2 && (ch & 0xc0) == 0xc0 {
-                        while (at(&escarg, ii + 1) & 0xc0) == 0x80 {
+                        while (at(escarg, ii + 1) & 0xc0) == 0x80 {
                             ii += 1;
                         }
                     }
@@ -2025,14 +2050,16 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                 if n > ET_BUFSIZE && !acc.temp_buf(n) {
                     return;
                 }
-                let mut b: Vec<u8> = Vec::with_capacity(n as usize);
+                let b = &mut scratch;
+                b.reserve(n as usize);
                 if need_quote == 2 {
                     b.extend_from_slice(b"unistr('");
                 } else if need_quote == 1 {
                     b.push(b'\'');
                 }
-                for &ch in &escarg[..consumed] {
-                    if flag_alternateform {
+                let src = &escarg[..consumed];
+                if flag_alternateform {
+                    for &ch in src {
                         if ch == q {
                             b.push(ch);
                             b.push(ch);
@@ -2045,12 +2072,16 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                         } else {
                             b.push(ch);
                         }
-                    } else {
-                        b.push(ch);
-                        if ch == q {
-                            b.push(ch);
-                        }
                     }
+                } else {
+                    // Runs without a quote character are copied whole.
+                    let mut rest = src;
+                    while let Some(at_q) = rest.iter().position(|&c| c == q) {
+                        b.extend_from_slice(&rest[..=at_q]);
+                        b.push(q);
+                        rest = &rest[at_q + 1..];
+                    }
+                    b.extend_from_slice(rest);
                 }
                 if need_quote != 0 {
                     b.push(b'\'');
@@ -2059,15 +2090,15 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                     }
                 }
                 if flag_altform2 && width > 0 {
-                    width += continuation_bytes(&b);
+                    width += continuation_bytes(b);
                 }
-                b
+                &scratch
             }
             Conv::Json { quoted } => {
                 // `%j`/`%J`: the argument as a JSON string literal (without /
                 // with the surrounding quotes; `%J` of NULL is `null`).
                 let i_start = acc.out.len();
-                let mut j: Vec<u8> = Vec::new();
+                let j = &mut scratch;
                 match ap.text() {
                     None => {
                         if quoted {
@@ -2118,7 +2149,7 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                         }
                     }
                 }
-                acc.append(&j);
+                acc.append(&scratch);
                 if width > 0 && !acc.too_big {
                     let n = (acc.out.len() - i_start) as i64;
                     let mut len = n;
@@ -2142,12 +2173,12 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
             if !flag_leftjustify {
                 acc.append_char(pad, b' ');
             }
-            acc.append(&field);
+            acc.append(field);
             if flag_leftjustify {
                 acc.append_char(pad, b' ');
             }
         } else {
-            acc.append(&field);
+            acc.append(field);
         }
     }
 }

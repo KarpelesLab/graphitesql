@@ -64,8 +64,10 @@ pub fn build_index(
         return Err(e);
     }
     let root = create_index_root(wp)?;
-    let mut it = records.into_iter().map(Ok);
-    super::bulk::bulk_load_index(wp, root, &mut it)?;
+    let mut it = records.into_iter();
+    super::bulk::bulk_load_index(wp, root, &mut |buf| {
+        Ok(it.next().map(|r| *buf = r).is_some())
+    })?;
     Ok(root)
 }
 

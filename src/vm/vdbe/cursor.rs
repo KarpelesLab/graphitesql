@@ -192,6 +192,15 @@ impl PageStack {
         t
     }
 
+    /// Drop the current page (before the b-tree layer edits it, so that the
+    /// pager need not copy it), keeping its ancestors: the stack then holds
+    /// no current page until [`push`](Self::push) gives it one back.
+    #[inline]
+    fn release_top(&mut self) {
+        self.top_key.set(None);
+        self.top = None;
+    }
+
     #[inline]
     fn clear(&mut self) {
         self.anc.clear();
@@ -1224,9 +1233,19 @@ impl BtCursor {
         }
     }
 
+    /// `r`, the cursor cleared first when it is an error (a write that
+    /// failed part way leaves the cursor without its page).
+    #[inline]
+    fn clear_on_err<T>(&mut self, r: Result<T>) -> Result<T> {
+        if r.is_err() {
+            self.clear();
+        }
+        r
+    }
+
     /// The write path (`apPage[]` / `aiIdx[]`) of a write at `leaf`: the
     /// pages on the cursor's stack, root first (the cursor's own page,
-    /// [`write_leaf`](Self::write_leaf), already popped off), then `leaf`.
+    /// [`write_leaf`](Self::write_leaf), already released), then `leaf`.
     fn write_path(&mut self, leaf: (u32, usize)) -> crate::btree::engine::Path {
         let mut path = core::mem::take(&mut self.wbuf.path);
         path.clear();
@@ -1298,6 +1317,60 @@ impl BtCursor {
         }
     }
 
+    /// `btreeOverwriteCell` when the entry under the cursor (which a seek
+    /// result of `loc==0` placed, on a page that is current) holds a
+    /// payload of the size of `payload` whose bytes on the page are
+    /// already those of `payload`: the page is left alone (SQLite compares
+    /// the bytes before `sqlite3PagerWrite`, in `btreeOverwriteContent`),
+    /// and only the overflow pages that differ are written. Returns
+    /// `false`, with nothing done, when the general write is needed.
+    #[inline]
+    fn overwrite_unchanged_page(&mut self, wp: &mut WritePager, payload: &[u8]) -> Result<bool> {
+        if self.e_state != CURSOR_VALID || self.stack.is_empty() {
+            return Ok(false);
+        }
+        if !self.is_intkey() {
+            // An index entry all on its page (the usual case, e.g. a key
+            // inserted twice into the ephemeral index of an IN or DISTINCT).
+            let max_local = BtreePage::index_max_local(self.usable);
+            if let Some(old) = self.page().index_cell_local_ml(self.ix(), max_local) {
+                return Ok(old == payload && self.path_current(wp));
+            }
+        }
+        let Ok((p, pl)) = self.payload_info(self.usable) else {
+            return Ok(false);
+        };
+        if pl.total_len != payload.len() || pl.local_len > payload.len() {
+            return Ok(false);
+        }
+        let Some(old) = p
+            .data()
+            .get(pl.local_offset..pl.local_offset + pl.local_len)
+        else {
+            return Ok(false);
+        };
+        let new = &payload[..pl.local_len];
+        // An UPDATE most often changes a trailing column: the last bytes
+        // first, then the whole.
+        if let (Some(a), Some(b)) = (old.last_chunk::<8>(), new.last_chunk::<8>())
+            && u64::from_ne_bytes(*a) != u64::from_ne_bytes(*b)
+        {
+            return Ok(false);
+        }
+        if old != new || !self.path_current(wp) {
+            return Ok(false);
+        }
+        if pl.overflow != 0 {
+            let gen0 = wp.overlay_generation();
+            crate::btree::engine::overwrite_overflow(wp, pl.overflow, pl.local_len, payload)?;
+            if wp.overlay_generation() != gen0 {
+                wp.note_btree_write(self.root, gen0);
+                self.epoch = wp.btree_epoch(self.root);
+            }
+        }
+        Ok(true)
+    }
+
     /// `sqlite3BtreeInsert` on a table b-tree: insert or replace row `key`.
     /// With `seek` (`OPFLAG_USESEEKRESULT`) the cursor's last seek result
     /// places the cell without a fresh descent; otherwise the cursor seeks
@@ -1339,12 +1412,18 @@ impl BtCursor {
         let leaf = self.write_leaf(loc);
         let exists = loc == 0 && self.stack.last().is_some_and(|(p, _)| p.num_cells() > 0);
         let at_last = self.at_last && loc < 0;
+        if exists && self.overwrite_unchanged_page(wp, payload)? {
+            self.stack.top_key.set(Some(key));
+            self.at_last = false;
+            self.skip_next = 0;
+            return Ok(());
+        }
         let current = self.path_current(wp);
         let gen0 = wp.overlay_generation();
         // Release the page before editing it, so the pager need not copy it.
-        self.stack.pop();
+        self.stack.release_top();
         self.wbuf.page = None;
-        let balanced = if crate::btree::engine::insert_leaf(
+        let balanced = match crate::btree::engine::insert_leaf(
             wp,
             leaf,
             exists,
@@ -1352,22 +1431,27 @@ impl BtCursor {
             Some(key),
             payload,
             &mut self.wbuf,
-        )? {
-            false
-        } else {
-            let mut path = self.write_path(leaf);
-            let r = crate::btree::engine::insert_general(
-                wp,
-                &mut path,
-                exists,
-                on_key,
-                Some(key),
-                payload,
-                self.bulk,
-                &mut self.wbuf,
-            );
-            self.wbuf.path = path;
-            r?
+        ) {
+            Ok(true) => false,
+            Ok(false) => {
+                let mut path = self.write_path(leaf);
+                let r = crate::btree::engine::insert_general(
+                    wp,
+                    &mut path,
+                    exists,
+                    on_key,
+                    Some(key),
+                    payload,
+                    self.bulk,
+                    &mut self.wbuf,
+                );
+                self.wbuf.path = path;
+                self.clear_on_err(r)?
+            }
+            Err(e) => {
+                self.clear();
+                return Err(e);
+            }
         };
         wp.note_btree_write(self.root, gen0);
         if balanced {
@@ -1435,15 +1519,20 @@ impl BtCursor {
     fn delete_entry(&mut self, wp: &mut WritePager, leaf: (u32, usize)) -> Result<bool> {
         self.wbuf.current = self.path_current(wp);
         let gen0 = wp.overlay_generation();
-        self.stack.pop();
+        self.stack.release_top();
         self.wbuf.page = None;
-        let kept = if crate::btree::engine::delete_leaf(wp, leaf, &mut self.wbuf)? {
-            true
-        } else {
-            let mut path = self.write_path(leaf);
-            let r = crate::btree::engine::delete_general(wp, &mut path, &mut self.wbuf);
-            self.wbuf.path = path;
-            r?
+        let kept = match crate::btree::engine::delete_leaf(wp, leaf, &mut self.wbuf) {
+            Ok(true) => true,
+            Ok(false) => {
+                let mut path = self.write_path(leaf);
+                let r = crate::btree::engine::delete_general(wp, &mut path, &mut self.wbuf);
+                self.wbuf.path = path;
+                self.clear_on_err(r)?
+            }
+            Err(e) => {
+                self.clear();
+                return Err(e);
+            }
         };
         wp.note_btree_write(self.root, gen0);
         Ok(kept)
@@ -1485,11 +1574,16 @@ impl BtCursor {
         };
         let leaf = self.write_leaf(loc);
         let exists = loc == 0 && self.stack.last().is_some_and(|(p, _)| p.num_cells() > 0);
+        if exists && self.overwrite_unchanged_page(wp, record)? {
+            self.at_last = false;
+            self.skip_next = 0;
+            return Ok(());
+        }
         let current = self.path_current(wp);
         let gen0 = wp.overlay_generation();
-        self.stack.pop();
+        self.stack.release_top();
         self.wbuf.page = None;
-        let balanced = if crate::btree::engine::insert_leaf(
+        let balanced = match crate::btree::engine::insert_leaf(
             wp,
             leaf,
             exists,
@@ -1497,22 +1591,27 @@ impl BtCursor {
             None,
             record,
             &mut self.wbuf,
-        )? {
-            false
-        } else {
-            let mut path = self.write_path(leaf);
-            let r = crate::btree::engine::insert_general(
-                wp,
-                &mut path,
-                exists,
-                false,
-                None,
-                record,
-                self.bulk,
-                &mut self.wbuf,
-            );
-            self.wbuf.path = path;
-            r?
+        ) {
+            Ok(true) => false,
+            Ok(false) => {
+                let mut path = self.write_path(leaf);
+                let r = crate::btree::engine::insert_general(
+                    wp,
+                    &mut path,
+                    exists,
+                    false,
+                    None,
+                    record,
+                    self.bulk,
+                    &mut self.wbuf,
+                );
+                self.wbuf.path = path;
+                self.clear_on_err(r)?
+            }
+            Err(e) => {
+                self.clear();
+                return Err(e);
+            }
         };
         wp.note_btree_write(self.root, gen0);
         if balanced {

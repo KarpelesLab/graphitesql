@@ -3468,28 +3468,23 @@ impl Connection {
             let w = tmp.backend.writer()?;
             if without_rowid {
                 let mut cur = IndexCursor::new(src, src_obj.rootpage);
-                let mut it = core::iter::from_fn(|| cur.next().transpose());
-                crate::btree::bulk::bulk_load_index(w, dst_root, &mut it)?;
+                crate::btree::bulk::bulk_load_index(w, dst_root, &mut |buf| {
+                    vacuum_next_index_record(&mut cur, buf)
+                })?;
             } else {
                 let mut cur = TableCursor::new(src, src_obj.rootpage);
                 let mut started = false;
                 let mut n: i64 = 0;
-                let mut it =
-                    core::iter::from_fn(|| {
-                        let ok = if started { cur.next() } else { cur.first() };
-                        started = true;
-                        match ok {
-                            Ok(false) => None,
-                            Ok(true) => {
-                                n += 1;
-                                Some(cur.rowid().and_then(|r| {
-                                    Ok((if renumber { n } else { r }, cur.payload()?))
-                                }))
-                            }
-                            Err(e) => Some(Err(e)),
-                        }
-                    });
-                crate::btree::bulk::bulk_load_table(w, dst_root, &mut it)?;
+                crate::btree::bulk::bulk_load_table(w, dst_root, &mut |buf| {
+                    let more = if started { cur.next()? } else { cur.first()? };
+                    started = true;
+                    if !more {
+                        return Ok(None);
+                    }
+                    n += 1;
+                    let rowid = cur.read_into(buf)?;
+                    Ok(Some(if renumber { n } else { rowid }))
+                })?;
             }
         }
         for obj in self.schema.indexes_on(name) {
@@ -3498,8 +3493,9 @@ impl Connection {
             };
             let w = tmp.backend.writer()?;
             let mut cur = IndexCursor::new(src, obj.rootpage);
-            let mut it = core::iter::from_fn(|| cur.next().transpose());
-            crate::btree::bulk::bulk_load_index(w, dst, &mut it)?;
+            crate::btree::bulk::bulk_load_index(w, dst, &mut |buf| {
+                vacuum_next_index_record(&mut cur, buf)
+            })?;
         }
         Ok(())
     }
@@ -4977,5 +4973,17 @@ fn promote_real_columns(meta: &TableMeta, values: &mut [Value]) {
         {
             values[i] = Value::Real(n as f64);
         }
+    }
+}
+
+/// VACUUM's copy of an index b-tree: the next record of `cur`, in key
+/// order, copied into `buf` (no allocation per record).
+fn vacuum_next_index_record(cur: &mut IndexCursor<'_>, buf: &mut Vec<u8>) -> Result<bool> {
+    match cur.next_ref()? {
+        Some(rec) => {
+            buf.extend_from_slice(&rec);
+            Ok(true)
+        }
+        None => Ok(false),
     }
 }

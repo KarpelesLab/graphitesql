@@ -23,6 +23,7 @@ use alloc::format;
 
 /// The kind of a b-tree page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
 pub enum PageType {
     /// Interior index page (0x02).
     InteriorIndex,
@@ -141,12 +142,16 @@ pub type TableSearch = (i64, i64, i32, Option<i64>, Option<i64>);
 /// A parsed b-tree page, borrowing the underlying [`Page`] bytes (cheaply, via
 /// the page's reference-counted buffer).
 #[derive(Debug, Clone)]
+///
+/// The header fields are word-sized: the struct is moved by whole words, so
+/// a read of it never straddles narrower writes (which defeats
+/// store-to-load forwarding).
 pub struct BtreePage {
     page: Page,
     page_type: PageType,
     /// 100 on page 1, else 0.
-    body_offset: u8,
-    num_cells: u16,
+    body_offset: u32,
+    num_cells: u32,
     right_pointer: u32,
 }
 
@@ -174,8 +179,8 @@ impl BtreePage {
             return Ok(BtreePage {
                 page,
                 page_type,
-                body_offset: body as u8,
-                num_cells: num_cells as u16,
+                body_offset: body as u32,
+                num_cells: num_cells as u32,
                 right_pointer,
             });
         }
@@ -207,8 +212,8 @@ impl BtreePage {
         Some(BtreePage {
             page,
             page_type,
-            body_offset: body as u8,
-            num_cells: num_cells as u16,
+            body_offset: body as u32,
+            num_cells: num_cells as u32,
             right_pointer,
         })
     }
@@ -235,8 +240,8 @@ impl BtreePage {
         Ok(BtreePage {
             page,
             page_type,
-            body_offset: body as u8,
-            num_cells: num_cells as u16,
+            body_offset: body as u32,
+            num_cells: num_cells as u32,
             right_pointer,
         })
     }

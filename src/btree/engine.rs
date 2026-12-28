@@ -2975,9 +2975,20 @@ fn overwrite_cell(
     if start + info.n_local + 4 > usable {
         return Err(corrupt("cell past page"));
     }
-    let mut ovfl = get4(&p.data, start + info.n_local);
-    let mut off = info.n_local;
-    let cap = usable - 4;
+    let ovfl = get4(&p.data, start + info.n_local);
+    overwrite_overflow(wp, ovfl, info.n_local, payload)
+}
+
+/// The overflow part of `btreeOverwriteCell`: write `payload[off..]` over
+/// the overflow chain starting at page `ovfl`, writing only the pages
+/// whose bytes differ (`btreeOverwriteContent`'s `memcmp`).
+pub(crate) fn overwrite_overflow(
+    wp: &mut WritePager,
+    mut ovfl: u32,
+    mut off: usize,
+    payload: &[u8],
+) -> Result<()> {
+    let cap = wp.usable_size() - 4;
     while off < payload.len() {
         if ovfl < 2 || ovfl > wp.page_count() {
             return Err(corrupt("overflow page out of range"));

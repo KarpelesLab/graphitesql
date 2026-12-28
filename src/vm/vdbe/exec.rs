@@ -3023,7 +3023,13 @@ impl<'v> VdbeExec<'v> {
         let n = p4_int(&op.p4);
         let placed = matches!(seek, Some(l) if l != 0) && c.bt.e_state == CURSOR_VALID;
         let mut at_entry = false;
-        if n > 0
+        if op.p5 & super::OPFLAG_SAVEPOSITION != 0 && !placed && c.bt.e_state == CURSOR_VALID {
+            // BTREE_SAVEPOSITION: the cursor is on the entry the key
+            // replaces (a one-pass UPDATE, whose OP_Delete was a no-op), and
+            // `sqlite3BtreeInsert` writes there without a seek.
+            seek = Some(0);
+            at_entry = true;
+        } else if n > 0
             && !placed
             && let Some(ki) = c.key_info.clone()
         {

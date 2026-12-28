@@ -711,6 +711,7 @@ fn workload_ex(bytes: &[u8], path: &str, feats: &mut Vec<u64>) -> Result<(), Str
             "DELETE FROM s WHERE id < 50",
             "CREATE INDEX IF NOT EXISTS newidx ON t(v)",
             "DROP INDEX IF EXISTS wg",
+            "UPDATE w NOT INDEXED SET b = zeroblob(600) WHERE g = 2",
             "PRAGMA integrity_check",
             "VACUUM",
             "PRAGMA integrity_check",
@@ -1100,6 +1101,11 @@ fn campaign_regressions() {
                 Byte(86058, 182),
             ],
         ),
+        // a leaf page copied over another (the copy reached again past the
+        // original): the one-pass UPDATE's OP_IdxInsert sought its key,
+        // landing on the original, and the scan went round forever, where
+        // SQLite writes at the cursor (BTREE_SAVEPOSITION).
+        ("update-copied-page", 1, vec![CopyPage(4, 21)]),
     ];
     let path = fuzz_dir().join("regress.db").to_string_lossy().into_owned();
     // With `GSQL_FUZZ_OUT`, write each base and case database there.

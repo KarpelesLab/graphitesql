@@ -168,12 +168,14 @@ impl Sink {
     }
 }
 
-/// Fill the empty table b-tree at `root` with `rows` — `(rowid, record)` in
-/// strictly ascending rowid order.
+/// Fill the empty table b-tree at `root` with the rows `next` yields, in
+/// strictly ascending rowid order: each call writes the next row's record
+/// into the (cleared) buffer it is given, reused for every row, and
+/// returns its rowid, or `None` at the end.
 pub fn bulk_load_table(
     wp: &mut WritePager,
     root: u32,
-    rows: &mut dyn Iterator<Item = Result<(i64, Vec<u8>)>>,
+    next: &mut dyn FnMut(&mut Vec<u8>) -> Result<Option<i64>>,
 ) -> Result<()> {
     let sink = Sink::new(wp);
     let leaf_room = sink.room(8);
@@ -182,8 +184,12 @@ pub fn bulk_load_table(
     let mut cells = CellList::default();
     let mut used = 0usize;
     let mut last_key: Option<i64> = None;
-    for row in rows {
-        let (rowid, rec) = row?;
+    let mut rec: Vec<u8> = Vec::new();
+    loop {
+        rec.clear();
+        let Some(rowid) = next(&mut rec)? else {
+            break;
+        };
         if last_key.is_some_and(|k| k >= rowid) {
             return Err(Error::Corrupt("bulk-load rows out of order".into()));
         }
@@ -239,13 +245,15 @@ pub fn bulk_load_table(
     }
 }
 
-/// Fill the empty index (or `WITHOUT ROWID`) b-tree at `root` with `records`,
-/// which must already be in the index's sort order (e.g. read in order from
-/// another b-tree with the same key definition).
+/// Fill the empty index (or `WITHOUT ROWID`) b-tree at `root` with the
+/// records `next` yields, which must already be in the index's sort order
+/// (e.g. read in order from another b-tree with the same key definition):
+/// each call writes the next record into the (cleared) buffer it is given
+/// and returns `true`, or `false` at the end.
 pub fn bulk_load_index(
     wp: &mut WritePager,
     root: u32,
-    records: &mut dyn Iterator<Item = Result<Vec<u8>>>,
+    next: &mut dyn FnMut(&mut Vec<u8>) -> Result<bool>,
 ) -> Result<()> {
     let sink = Sink::new(wp);
     let leaf_room = sink.room(8);
@@ -263,8 +271,12 @@ pub fn bulk_load_index(
     // The cells of the most recently flushed leaf, kept in case its last entry
     // has to become a separator after all (see below).
     let mut flushed = CellList::default();
-    for rec in records {
-        let rec = rec?;
+    let mut rec: Vec<u8> = Vec::new();
+    loop {
+        rec.clear();
+        if !next(&mut rec)? {
+            break;
+        }
         append_index_rcell(wp, &rec, &mut cells.bytes)?;
         let len = cells.close_cell();
         if let Some(sep) = pending.take() {

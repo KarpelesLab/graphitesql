@@ -626,7 +626,7 @@ pub fn printf_float(
 
 /// [`printf_float`], appending the bytes to `out`.
 #[allow(clippy::too_many_arguments)]
-fn printf_float_into(
+pub(crate) fn printf_float_into(
     r: f64,
     mut precision: i32,
     mut xtype: XType,

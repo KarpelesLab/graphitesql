@@ -122,8 +122,11 @@ pub fn make_record(mems: &mut [Mem], file_format: u8, st: &mut Vec<u32>, out: &m
     let mut n_data: u64 = 0;
     let mut n_hdr: usize = 0;
     // Serial types are computed back-to-front in C; the order does not matter
-    // for the result.
+    // for the result. The header is written as they are found, after a
+    // placeholder for its size (one byte, unless the header is large).
     st.clear();
+    out.clear();
+    out.push(0);
     for rec in mems.iter_mut() {
         let t: u32;
         if rec.flags & MEM_NULL != 0 {
@@ -174,25 +177,22 @@ pub fn make_record(mems: &mut [Mem], file_format: u8, st: &mut Vec<u32>, out: &m
             n_data += len as u64;
             n_hdr += varint::len(t as u64);
         }
+        varint::push(t as u64, out);
         st.push(t);
     }
     if n_hdr <= 126 {
-        n_hdr += 1;
+        out[0] = (n_hdr + 1) as u8;
     } else {
         let nv = varint::len(n_hdr as u64);
         n_hdr += nv;
         if nv < varint::len(n_hdr as u64) {
             n_hdr += 1;
         }
+        let mut v = [0u8; varint::MAX_LEN];
+        let k = varint::encode(n_hdr as u64, &mut v);
+        out.splice(0..1, v[..k].iter().copied());
     }
-    out.clear();
-    out.reserve(n_hdr + n_data as usize);
-    // Byte pushes and fixed-size copies rather than variable-length ones:
-    // the pieces are short.
-    varint::push(n_hdr as u64, out);
-    for &t in st.iter() {
-        varint::push(t as u64, out);
-    }
+    out.reserve(n_data as usize);
     for (rec, &t) in mems.iter().zip(st.iter()) {
         let v = rec.i as u64;
         match t {
@@ -785,6 +785,32 @@ mod tests {
         let mut r = UnpackedRecord::new(&ki, &mems, mems.len() as u16, -1);
         assert_eq!(sqlite3_vdbe_record_compare(&out, &mut r), -1);
         assert!(r.eq_seen);
+    }
+
+    #[test]
+    fn make_record_large_header_matches_format_encoder() {
+        // Headers of 126, 127 and 128+ bytes: the header-size varint grows
+        // to two bytes.
+        for n in [60usize, 125, 126, 127, 128, 200, 9000] {
+            let vals: Vec<Value> = (0..n)
+                .map(|i| match i % 3 {
+                    0 => Value::Integer(i as i64 * 1000),
+                    1 => Value::Text("x".repeat(i % 70).into()),
+                    _ => Value::Null,
+                })
+                .collect();
+            let mut mems: Vec<Mem> = vals
+                .iter()
+                .map(|v| {
+                    let mut m = Mem::default();
+                    m.set_value(v);
+                    m
+                })
+                .collect();
+            let mut out = alloc::vec![1, 2, 3];
+            make_record(&mut mems, 4, &mut Vec::new(), &mut out);
+            assert_eq!(out, encode_record(&vals), "{n} fields");
+        }
     }
 
     #[test]
