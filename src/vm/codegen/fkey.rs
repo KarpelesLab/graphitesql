@@ -324,10 +324,7 @@ fn fk_lookup_parent(
 
 /// `sqlite3ExprAddCollateString`.
 fn add_collate(e: Expr, z: &str) -> Expr {
-    let mut c = Expr::pexpr(TK_COLLATE, Some(e), None);
-    c.u_token = Some(z.to_string());
-    c.flags |= EP_Collate | EP_Skip;
-    c
+    Expr::add_collate(e, z)
 }
 
 /// `exprTableRegister`: column `i_col` of the `tab` row at `reg_base`.

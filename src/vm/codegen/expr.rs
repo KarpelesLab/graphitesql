@@ -1292,6 +1292,7 @@ fn code_target_vector(p: &mut Parse, _x: &Expr, target: i32) -> Result<i32> {
 /// `finish_coding` unless a later error is returned first.
 pub(super) fn soft_error(p: &mut Parse, msg: alloc::string::String) {
     p.z_err_msg = Some(msg);
+    p.err_offset = super::resolve::ErrOffset::Unknown;
     // (It replaces an earlier "hex literal too big".)
     p.hex_err = None;
 }
@@ -2128,7 +2129,10 @@ pub fn sqlite3_code_rhs_of_in(
             }
             let mut copy = (**sel).clone();
             copy.i_limit = 0;
-            super::select::sqlite3_select(p, &mut copy, &mut dest)?;
+            let r = super::select::sqlite3_select(p, &mut copy, &mut dest);
+            if !p.subquery_select_result(r)? {
+                return Ok(());
+            }
             if addr_bloom != 0 {
                 // The Bloom filter's register in P3 of the OP_Once.
                 p.v.get_op(addr_once).p3 = dest.i_sd_parm2;

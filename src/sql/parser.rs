@@ -720,10 +720,22 @@ fn is_false_literal(e: &Expr) -> bool {
 
 /// Whether `e` contains a function call outside any subquery (SQLite's
 /// propagated `EP_HasFunc` flag), which blocks the parse-time `AND` fold.
+/// The infix `LIKE` / `GLOB` / `->` / `->>` operators are function calls
+/// in SQLite (`sqlite3ExprFunction`).
 fn has_func(e: &Expr) -> bool {
     let mut found = false;
     crate::sql::ast::walk_shallow(e, &mut |n| {
-        if matches!(n, Expr::Function { .. }) {
+        if matches!(
+            n,
+            Expr::Function { .. }
+                | Expr::Binary {
+                    op: BinaryOp::Like
+                        | BinaryOp::Glob
+                        | BinaryOp::JsonExtract
+                        | BinaryOp::JsonExtractText,
+                    ..
+                }
+        ) {
             found = true;
         }
     });

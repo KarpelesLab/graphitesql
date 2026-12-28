@@ -681,10 +681,7 @@ fn is_like_or_glob(p: &Parse, e: &Expr) -> Result<Option<(Expr, bool, bool)>> {
 
 /// `sqlite3ExprAddCollateString`.
 pub fn expr_add_collate_string(e: Expr, z_coll: &str) -> Expr {
-    let mut c = Expr::pexpr(TK_COLLATE, Some(e), None);
-    c.u_token = Some(z_coll.into());
-    c.flags |= EP_Collate | EP_Skip;
-    c
+    Expr::add_collate(e, z_coll)
 }
 
 /// The LIKE-optimization part of `exprAnalyze`: `x LIKE 'aBc%'` gets the

@@ -944,9 +944,9 @@ fn walk_expand(p: &mut Parse, e: &mut Expr) -> Result<()> {
     {
         walk_expand_window(p, w)?;
     }
-    // A window function (EP_HasFunc propagates up to it) may hold a
-    // subquery in its window.
-    if e.has(EP_TokenOnly | EP_Leaf) || !e.has(EP_Subquery | EP_HasFunc) {
+    // (No pruning on EP_Subquery / EP_HasFunc: a COLLATE node does not
+    // propagate them, so a subquery may sit below a node without them.)
+    if e.has(EP_TokenOnly | EP_Leaf) {
         return Ok(());
     }
     if let Some(l) = e.p_left.as_deref_mut() {
@@ -1372,7 +1372,10 @@ pub fn sqlite3_code_subselect(p: &mut Parse, e: &Expr) -> Result<i32> {
     }
     sel.i_limit = 0;
     let is_compound = sel.p_prior.is_some();
-    sqlite3_select(p, &mut sel, &mut dest)?;
+    let r = sqlite3_select(p, &mut sel, &mut dest);
+    if !p.subquery_select_result(r)? {
+        return Ok(0);
+    }
     let r_reg = dest.i_sd_parm;
     e.sub.i_table.set(r_reg);
     if addr_once != 0 {
@@ -1642,10 +1645,7 @@ struct SubstContext<'a> {
 
 /// `sqlite3ExprAddCollateString`.
 fn add_collate_string(e: Expr, z: &str) -> Expr {
-    let mut c = Expr::pexpr(TK_COLLATE, Some(e), None);
-    c.u_token = Some(z.to_string());
-    c.flags |= EP_Collate | EP_Skip;
-    c
+    Expr::add_collate(e, z)
 }
 
 /// `substExpr`.

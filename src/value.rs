@@ -318,8 +318,13 @@ pub(crate) fn nocase_cmp(x: &[u8], y: &[u8]) -> Ordering {
     let n = x.len().min(y.len());
     for i in 0..n {
         let (a, b) = (x[i].to_ascii_lowercase(), y[i].to_ascii_lowercase());
-        if x[i] == 0 || a != b {
+        if a != b {
             return a.cmp(&b);
+        }
+        if x[i] == 0 {
+            // Both at a NUL: sqlite3StrNICmp returns 0, and the lengths
+            // decide.
+            break;
         }
     }
     x.len().cmp(&y.len())

@@ -141,6 +141,10 @@ pub struct Parse {
     /// Error offsets: `db->errByteOffset` for the error in `z_err_msg`
     /// (`sqlite3RecordErrorOffsetOfExpr`), reported as `sqlite3_error_offset`.
     pub err_offset: resolve::ErrOffset,
+    /// A select stopped at a `pParse->nErr` check after an error recorded
+    /// while coding (`sqlite3WhereBegin` returning 0): the
+    /// `sqlite3Select` of a subquery failed, and its caller goes on coding.
+    pub select_abort: bool,
     /// UPDATE: the subqueries of `SET (a, b) = (SELECT …)`.
     pub upd: update::UpdateParse,
     /// The authorizer (`db->xAuth`) and `zAuthContext`.
@@ -289,6 +293,7 @@ impl Parse {
             table_locks: build::TableLocks::default(),
             pre_update_hook: false,
             err_offset: resolve::ErrOffset::Unknown,
+            select_abort: false,
             upd: update::UpdateParse::default(),
             auth: auth::AuthParse::default(),
             vtab_lock: Vec::new(),
@@ -305,6 +310,21 @@ impl Parse {
     pub fn error_msg(&mut self, msg: String) {
         if self.z_err_msg.is_none() {
             self.z_err_msg = Some(msg);
+        }
+    }
+
+    /// The result of the `sqlite3Select` of a subquery: `Ok(false)` when it
+    /// failed at a `pParse->nErr` check after an error recorded while
+    /// coding (the caller goes on coding; the statement fails in
+    /// [`finish_coding`](Self::finish_coding)).
+    pub fn subquery_select_result(&mut self, r: Result<()>) -> Result<bool> {
+        match r {
+            Ok(()) => Ok(true),
+            Err(Error::Error(_)) if self.select_abort && self.z_err_msg.is_some() => {
+                self.select_abort = false;
+                Ok(false)
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -422,8 +442,9 @@ impl Parse {
 
     /// `sqlite3FinishCoding` (main database only) + `sqlite3VdbeMakeReady`.
     pub fn finish_coding(mut self) -> Result<Vdbe> {
-        if let Some(m) = self.z_err_msg.take() {
-            return Err(Error::Error(m));
+        if let Some(m) = self.z_err_msg.clone() {
+            // With the offset its `%#T` recorded, if any.
+            return Err(resolve::error_with_offset(&self, Error::Error(m)));
         }
         returning::sqlite3_finish_returning_rows(&mut self);
         self.v.add_op0(OP_Halt);
@@ -459,8 +480,9 @@ impl Parse {
         }
         returning::sqlite3_finish_returning_open(&mut self);
         self.v.goto(1);
-        if let Some(m) = self.z_err_msg.take() {
-            return Err(Error::Error(m));
+        if let Some(m) = self.z_err_msg.clone() {
+            // With the offset its `%#T` recorded, if any.
+            return Err(resolve::error_with_offset(&self, Error::Error(m)));
         }
         // (Reported like the parser's errors, as it used to raise it.)
         if let Some((m, ofs)) = self.hex_err.take() {

@@ -859,33 +859,6 @@ fn run_shell(bin: &str, script: &str, timeout: Duration) -> (String, String, Opt
     )
 }
 
-/// Known, accepted divergences in error text, normalized away so they do not
-/// drown the campaign:
-/// - "misuse of aggregate: f()" for an aggregate that the name resolver moved
-///   to an outer query: SQLite keeps coding after the error and reports the
-///   *last* such aggregate (`sqlite3ErrorMsg` overwrites), graphitesql stops
-///   at the first. The name and the caret context lines are dropped.
-fn normalize_stderr(s: &str) -> String {
-    let mut out = String::new();
-    let mut skip = 0;
-    for line in s.lines() {
-        if skip > 0 && line.starts_with(' ') {
-            skip -= 1;
-            continue;
-        }
-        skip = 0;
-        if let Some(i) = line.find("misuse of aggregate: ") {
-            out.push_str(&line[..i]);
-            out.push_str("misuse of aggregate: ?()\n");
-            skip = 2;
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
 /// Classify one run of `stmts`; `None` means both shells agree.
 fn divergence(stmts: &[String]) -> Option<String> {
     let script = stmts.join("\n") + "\n";
@@ -915,7 +888,7 @@ fn divergence(stmts: &[String]) -> Option<String> {
         b.sort_unstable();
         return Some(if a == b { "order" } else { "stdout" }.into());
     }
-    if normalize_stderr(&se) != normalize_stderr(&ge) {
+    if se != ge {
         return Some("stderr".into());
     }
     if sc != gc {

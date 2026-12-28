@@ -272,6 +272,23 @@ impl Expr {
         e.set_height_and_flags();
         e
     }
+    /// `sqlite3ExprAddCollateToken` / `sqlite3ExprAddCollateString`: a
+    /// `TK_COLLATE` node over `e`. Like C (which links `pLeft` without
+    /// `exprSetHeight`), the node does not take the `EP_HasFunc` of its
+    /// operand: a function under a COLLATE leaves the tree above it
+    /// without it (so a constant is factored into the initialization code,
+    /// not an `OP_Once`). `EP_Subquery` is kept (C drops it too): DELETE
+    /// reads it at the root of its WHERE for `NC_Subquery`.
+    pub fn add_collate(e: Expr, z: &str) -> Expr {
+        Expr {
+            op: TK_COLLATE,
+            i_agg: -1,
+            u_token: Some(z.into()),
+            flags: EP_Collate | EP_Skip | (e.flags & EP_Subquery),
+            p_left: Some(Box::new(e)),
+            ..Expr::default()
+        }
+    }
     /// `exprSetHeight` / `sqlite3ExprSetHeightAndFlags`: propagate flags.
     pub fn set_height_and_flags(&mut self) {
         let mut f = 0;
@@ -974,10 +991,7 @@ fn expr_wrap_from_ast(e: &ast::Expr, x: Expr, vars: &mut VarList) -> Result<Expr
         }
         A::Collate { collation, .. } => {
             // sqlite3ExprAddCollateToken
-            let mut c = Expr::pexpr(TK_COLLATE, Some(x), None);
-            c.u_token = Some(collation.clone());
-            c.flags |= EP_Collate | EP_Skip;
-            c
+            Expr::add_collate(x, collation)
         }
         _ => unreachable!("not a spine node"),
     })

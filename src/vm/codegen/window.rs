@@ -689,14 +689,22 @@ fn rewrite_walk(rw: &WindowRewrite, depth: i32, sub: &mut ExprList, e: &mut Expr
 
 /// Every expression of `sel` (`sqlite3WalkSelect`: the result set, WHERE,
 /// GROUP BY, HAVING, ORDER BY, LIMIT, then the FROM-clause subqueries at
-/// `depth + 1`, for each arm of a compound).
+/// `depth + 1`, for each arm of a compound). Each earlier arm of a
+/// compound is one level deeper than the arm after it: in C,
+/// `selectWindowRewriteSelectCb` sees `pPrior` as a new subquery
+/// (`pSubSelect` is the later arm) and walks it with `walkerDepth++`.
 fn for_each_select_expr(
     sel: &mut Select,
-    depth: i32,
+    mut depth: i32,
     f: &mut dyn FnMut(&mut Expr, i32) -> Result<()>,
 ) -> Result<()> {
     let mut cur = Some(sel);
+    let mut first = true;
     while let Some(s) = cur {
+        if !first {
+            depth += 1;
+        }
+        first = false;
         for it in &mut s.p_e_list.a {
             f(&mut it.p_expr, depth)?;
         }

@@ -646,6 +646,13 @@ fn expr_is_deterministic(e: &Expr) -> bool {
             .is_none_or(|l| l.a.iter().all(|it| expr_is_deterministic(&it.p_expr)))
 }
 
+/// `goto whereBeginError` after `if( pParse->nErr )`: `sqlite3WhereBegin`
+/// returns 0 and the select fails (its caller, coding a subquery, goes on).
+fn where_begin_error(p: &mut Parse, m: alloc::string::String) -> Error {
+    p.select_abort = true;
+    Error::Error(m)
+}
+
 /// `sqlite3WhereBegin`.
 ///
 /// `i_aux_arg` is the first index cursor for one-pass DML, the index cursor
@@ -756,8 +763,8 @@ pub fn sqlite3_where_begin(
             p_tab_list,
         );
     }
-    if p.z_err_msg.is_some() {
-        return Err(Error::Error(p.z_err_msg.clone().unwrap_or_default()));
+    if let Some(m) = p.z_err_msg.clone() {
+        return Err(where_begin_error(p, m));
     }
 
     // The False-WHERE-Term-Bypass optimization.
@@ -822,8 +829,8 @@ pub fn sqlite3_where_begin(
     // `if( pParse->nErr ) goto whereBeginError;`: an error the
     // False-WHERE-Term-Bypass coded (a row value as a WHERE term) stops the
     // statement before its loop body codes anything.
-    if let Some(m) = &p.z_err_msg {
-        return Err(Error::Error(m.clone()));
+    if let Some(m) = p.z_err_msg.clone() {
+        return Err(where_begin_error(p, m));
     }
 
     // Attempt to omit tables from a join that do not affect the result.
@@ -1023,6 +1030,11 @@ pub fn sqlite3_where_begin(
 
     // Generate the code to do the search.
     for ii in 0..n_tab_list {
+        // `if( pParse->nErr ) goto whereBeginError`: an error recorded
+        // while coding an outer loop (a misused aggregate) stops here.
+        if let Some(m) = p.z_err_msg.clone() {
+            return Err(where_begin_error(p, m));
+        }
         let ws_flags = w.levels[ii].w_loop.ws_flags;
         let src = &w.p_tab_list.a[w.levels[ii].i_from as usize];
         if src.is_materialized {

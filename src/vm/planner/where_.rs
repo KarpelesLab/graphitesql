@@ -716,13 +716,14 @@ fn ipk_index(tab: &Table) -> Index {
     }
 }
 
-/// `sqlite3ExprCoveredByIndex`.
+/// `sqlite3ExprCoveredByIndex`. The walker has no select callback: a
+/// subquery is not looked into (only the operands around it are).
 pub fn expr_covered_by_index(e: &Expr, i_cur: i32, idx: &Index) -> bool {
     if e.op == TK_COLUMN && e.i_table == i_cur && idx.table_column_to_index(e.i_column) < 0 {
         return false;
     }
-    if e.x_select.is_some() {
-        return false;
+    if e.has(EP_TokenOnly | EP_Leaf) {
+        return true;
     }
     e.p_left
         .as_deref()

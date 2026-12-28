@@ -1210,6 +1210,13 @@ fn resolve_expr_node(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
             // NOT NULL strength reduction (WHERE clause of a SELECT). The
             // result of the walk of the operand is ignored: an error in it
             // stands, but the walk goes on (a later one replaces it).
+            // `anRef[]`: the nRef of the first 8 contexts (this one, whose
+            // count is not kept, and 7 enclosing ones), restored when the
+            // operand is folded away.
+            let n_outer = p.sq.nc_stack.len();
+            let an_ref: Vec<i32> = (1..8usize.min(n_outer + 1))
+                .map(|k| p.sq.nc_stack[n_outer - k].n_ref)
+                .collect();
             if let Some(l) = e.p_left.as_deref_mut() {
                 match resolve_expr_step(p, nc, l) {
                     Ok(()) => {}
@@ -1227,8 +1234,14 @@ fn resolve_expr_node(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Resul
                 .as_deref()
                 .is_some_and(super::expr::sqlite3_expr_can_be_null)
                 || nc.nc_flags & NC_Where == 0
+                || p.sq.nc_stack.iter().any(|f| f.nc_flags & NC_Where == 0)
             {
+                // Not in a WHERE clause (of this or any enclosing
+                // context): unsafe to optimize.
                 return Ok(false);
+            }
+            for (k, &r) in an_ref.iter().enumerate() {
+                p.sq.nc_stack[n_outer - 1 - k].n_ref = r;
             }
             e.i_value = i64::from(e.op == TK_NOTNULL);
             e.flags |= EP_IntValue;

@@ -225,3 +225,171 @@ fn collate_precedence_and_nocase_nul() {
         ",
     );
 }
+
+/// NOT NULL strength reduction applies only when every enclosing name
+/// context is a WHERE clause too: folding `a1.c0 NOT NULL` (a WITHOUT ROWID
+/// primary key) inside a subquery of a result column hid the outer
+/// reference, and the aggregate around it moved to the outermost query.
+#[test]
+fn notnull_reduction_needs_where_in_all_contexts() {
+    assert_same(
+        "notnull-outer-where",
+        "CREATE TABLE t0(c0, c1 INT, PRIMARY KEY(c0)) WITHOUT ROWID;
+         INSERT INTO t0 VALUES (1, 2), (2, 3);
+         SELECT 1 > (SELECT count(EXISTS (SELECT c0, 1, (SELECT (a0.c1, CASE WHEN a3.c0 THEN a0.c1 END)
+                FROM t0 JOIN t0 a5 ON CAST(a5.c0 AS)) FROM t0 a3 WHERE a1.c0 NOT NULL ORDER BY 3))
+                FROM t0 a1 LIMIT 1) FROM t0 a0;
+         EXPLAIN SELECT 1 > (SELECT count(EXISTS (SELECT 1 FROM t0 a3 WHERE a1.c0 NOT NULL))
+                FROM t0 a1 LIMIT 1) FROM t0 a0;
+         SELECT (SELECT count(*) FROM t0 a3 WHERE a1.c0 NOT NULL AND a3.c0 IS NULL)
+           FROM t0 a1 WHERE a1.c0 NOT NULL;
+        ",
+    );
+}
+
+/// The window rewrite walks each earlier arm of a compound subquery one
+/// level deeper than the arm after it (`selectWindowRewriteSelectCb`), so an
+/// outer aggregate in such an arm is not pulled into the window subquery.
+#[test]
+fn window_rewrite_compound_arm_depth() {
+    assert_same(
+        "window-compound-depth",
+        "CREATE TABLE t0(c0 NUMERIC, c1 BLOB);
+         CREATE TABLE t1(c0 VARCHAR1, PRIMARY KEY(c0)) WITHOUT ROWID;
+         INSERT INTO t0 VALUES (-2, 'b');
+         INSERT OR IGNORE INTO t0 VALUES (-5, 10);
+         SELECT max(a0.c0) OVER (ORDER BY a0.c0), EXISTS (SELECT NULL, unicode(EXISTS (SELECT NULL IN (SELECT coalesce((SELECT EXISTS (SELECT a9.c1, max(a1.c0) FROM t1 AS a8 JOIN t0 AS a9 ON a9.c1) FROM t0 AS a6 CROSS JOIN t1 AS a7 WHERE CASE a4.c0 WHEN NULL THEN NULL END), NULL) FROM t1 AS a5 WHERE +NULL), lag(c0) OVER (ORDER BY a4.c0) FROM t1 AS a4)) FROM t1 AS a3 WHERE NULL EXCEPT SELECT 2.0, 2) FROM t0 AS a0 LEFT JOIN t0 AS a1 ON NULL LEFT JOIN t1 AS a2 ON NULL WHERE '10';
+         SELECT max(a0.c0) OVER (), EXISTS (SELECT 1 FROM t0 a3 WHERE EXISTS (SELECT max(a1.c0) FROM t0 a8) EXCEPT SELECT 2) FROM t0 a0, t0 a1;
+        ",
+    );
+}
+
+/// A COLLATE node does not take its operand's `EP_HasFunc`: a constant WHERE
+/// term with a function under a COLLATE is factored into the initialization
+/// code (run even over empty tables), not behind an `OP_Once`.
+#[test]
+fn collate_hides_function_from_const_factoring() {
+    assert_same(
+        "collate-hasfunc",
+        "CREATE TABLE t0(c0 TEXT, c3 INTEGER);
+         CREATE TABLE t1(c0 REAL, c1 INTEGER UNIQUE, PRIMARY KEY(c0)) WITHOUT ROWID;
+         SELECT EXISTS (SELECT NULL, lag(a3.c3) OVER (ORDER BY a3.c0) FROM t0 AS a3 LEFT JOIN t0 AS a4 ON ' 1' CROSS JOIN t1 AS a5 WHERE -NULL * zeroblob(4294967296) COLLATE NOCASE), 'x y', octet_length(a0.c0 < a0.c1) FROM t1 AS a0 LEFT JOIN t0 AS a1 ON substr('abc', 3) CROSS JOIN t0 AS a2 WHERE replace(-4, a2.c0, nullif(NULL, NULL)) INTERSECT SELECT x'ff', '', 'a';
+         EXPLAIN SELECT 1 FROM t0 AS a3 WHERE -NULL * zeroblob(4294967296) COLLATE NOCASE;
+         EXPLAIN SELECT 1 FROM t0 WHERE abs(-1) COLLATE NOCASE + 1;
+         SELECT 1 FROM t0 WHERE (SELECT 1) COLLATE NOCASE + 1;
+         SELECT (SELECT max(c0) FROM t1) COLLATE NOCASE || 'x', 1 + ((SELECT 2) COLLATE BINARY);
+         SELECT abs(-1) COLLATE NOCASE IN ();
+        ",
+    );
+}
+
+/// "misuse of aggregate: f()" is a coding error SQLite records and codes on
+/// past (the last one, with its offset, is reported); a select whose
+/// `sqlite3WhereBegin` meets the error at a `pParse->nErr` check fails, and
+/// the expression around the subquery goes on coding.
+#[test]
+fn misuse_of_aggregate_reports_the_last() {
+    assert_same(
+        "misuse-0",
+        "CREATE TABLE t0(c0 INTEGER PRIMARY KEY);
+         CREATE TABLE t1( c1 NUMERIC, c2 NUMERIC);
+         SELECT  a0.c1, a1.c2, count(EXISTS (SELECT  a2.c0, c0, count(a1.c2 <> -4) FROM t0 AS a2 GROUP BY a2.c0, 3)) FROM t1 AS a0 JOIN t1 AS a1 ON CASE WHEN a1.c1 THEN a1.c1 END GROUP BY a0.c1, a1.c2;
+        ",
+    );
+    assert_same(
+        "misuse-1",
+        "CREATE TABLE t0(c0 INTEGER PRIMARY KEY, c1 BLOB);
+         CREATE TABLE t1( c2 );
+         SELECT a0.c0, c0, count(14 LIKE '%'), total(c0 = a0.c0), avg(length(c0)) FROM t0 AS a0 WHERE lower(c1 IN (SELECT count(CASE WHEN 1.5 THEN 13 ELSE a0.c1 END) FROM t1 AS a1 WHERE ltrim(NULL))) LIKE 'A' GROUP BY a0.c0, c0;
+        ",
+    );
+    assert_same(
+        "misuse-2",
+        "CREATE TABLE t0(c0 BLOB);
+         CREATE TABLE t1(c0 INT, PRIMARY KEY(c0)) WITHOUT ROWID;
+         CREATE TABLE t2(c0 BLOB UNIQUE, c3 INTEGER, PRIMARY KEY(c0)) WITHOUT ROWID;
+         SELECT a2.c0 FROM t0 AS a0, t2 AS a1 JOIN t0 AS a2 ON EXISTS (SELECT DISTINCT c0, avg(length(a1.c0)), avg(ifnull(100, a2.c0)) FROM t1 AS a3 WHERE CAST(NULL AS TEXT) GROUP BY c0 HAVING count(2 IS a1.c3) > 9223372036854775807  LIMIT 1 OFFSET 3) WHERE NULL ORDER BY 1 DESC;
+        ",
+    );
+    assert_same(
+        "misuse-3",
+        "CREATE TABLE t0(c0 INTEGER, c1 INTEGER, PRIMARY KEY(c0)) WITHOUT ROWID;
+         WITH w AS (SELECT a0.c0 FROM t0 AS a0 WHERE min(NULL IN (SELECT  max(a0.c0) FROM t0 AS a1, t0 AS a2 WHERE substr((SELECT CAST(NULL AS REAL) FROM t0 AS a3 WHERE replace(CAST(a0.c0 IN ( ' 1') AS BLOB), (SELECT min((SELECT NULL FROM t0 AS a5 WHERE a0.c0)) FROM t0 AS a4 ), CAST(NULL AS NUMERIC))) LIKE 'A', printf( 1.5))), c1) ) SELECT count(*) FROM w;
+        ",
+    );
+    assert_same(
+        "misuse-4",
+        "CREATE TABLE t0(c0 INTEGER, c1 INTEGER, PRIMARY KEY(c0)) WITHOUT ROWID;
+         WITH w AS (SELECT a0.c0 FROM t0 AS a0 WHERE min(((c1 + c1) NOT IN (SELECT DISTINCT max(a0.c0) FROM t0 AS a1, t0 AS a2 WHERE substr(((SELECT CAST((a1.c1 IS NOT NULL) AS REAL) FROM t0 AS a3 WHERE replace(CAST((a0.c0 NOT IN (a2.c0, ' 1')) AS BLOB), (SELECT min((SELECT ((x'' IS a1.c1) IS NULL) FROM t0 AS a5 WHERE a0.c0)) FROM t0 AS a4 LIMIT 4), CAST((a1.c1 LIKE 'a%') AS NUMERIC))) LIKE 'A'), printf('%d', 1.5), coalesce((a1.c1 NOT IN (SELECT (('A' NOT IN (SELECT 1.5 FROM t0 AS a4 LEFT JOIN t0 AS a5 ON a4.c1 WHERE 1.5)) == (-0.0 GLOB '[a-c]*')) FROM t0 AS a3)), (a1.c1 IS NULL), a0.c0)))), c1) ORDER BY 1) SELECT count(*) FROM w;
+        ",
+    );
+}
+
+/// NOCASE stops comparing at a NUL in both strings, then the lengths decide
+/// (`sqlite3StrNICmp` returns 0 there): `x'00' || '3'` and `x'00' || '-0.0'`
+/// are distinct.
+#[test]
+fn nocase_nul_then_length() {
+    assert_same(
+        "nocase-nul-length",
+        "CREATE TABLE t1(c0 TEXT);
+         INSERT INTO t1 VALUES ('-0.0'), ('3'), ('3');
+         SELECT DISTINCT hex((x'00' || c0) COLLATE NOCASE) FROM t1 ORDER BY 1 DESC;
+         SELECT count(DISTINCT (x'00' || c0) COLLATE NOCASE) FROM t1;
+         SELECT (x'00' || '3') COLLATE NOCASE = (x'00' || '-0.0'),
+                (x'00' || 'a') COLLATE NOCASE = (x'00' || 'B'),
+                (x'00' || 'a') COLLATE NOCASE < (x'00' || 'bb');
+        ",
+    );
+}
+
+/// `sqlite3ExprCoveredByIndex` does not look into subqueries: a constant
+/// `5 IN (SELECT …)` term is coded in the index-covered pass, ahead of a
+/// later covered term.
+#[test]
+fn covered_by_index_ignores_subqueries() {
+    assert_same(
+        "covered-subquery",
+        "CREATE TABLE t0(c0, c1 BLOB, c3 TEXT, PRIMARY KEY(c0)) WITHOUT ROWID;
+         CREATE INDEX i0_1 ON t0(c3);
+         INSERT INTO t0 VALUES (1, 2, 'abc'), (2, 3, 'xyz');
+         EXPLAIN SELECT 1 FROM t0 AS a0 JOIN t0 AS a1 ON a0.c3 LIKE '%b%' WHERE 5 IN (SELECT 5 FROM t0 AS a2) ORDER BY a0.c3, a0.c0, a0.c1;
+         EXPLAIN SELECT a0.c1 FROM t0 AS a0 WHERE 5 IN (SELECT 5 FROM t0 AS a2) AND a0.c3 LIKE '%b%' ORDER BY a0.c3;
+         SELECT a0.c1 FROM t0 AS a0 WHERE 2 IN (SELECT c0 FROM t0 AS a2) AND a0.c3 LIKE '%b%' ORDER BY a0.c3;
+        ",
+    );
+}
+
+/// A DELETE whose WHERE is a subquery under a COLLATE is still not run
+/// one-pass over several rows.
+#[test]
+fn delete_where_collated_subquery() {
+    assert_same(
+        "delete-collate-subquery",
+        "CREATE TABLE t0(c0 NUMERIC, c1 REAL, PRIMARY KEY(c0)) WITHOUT ROWID;
+         INSERT OR IGNORE INTO t0 VALUES ('A', 15);
+         INSERT OR REPLACE INTO t0 VALUES (-1, x'');
+         DELETE FROM t0 WHERE ((SELECT DISTINCT iif(CAST(a1.c0 AS BLOB), (a1.c0 OR t0.c0), a1.c0) FROM t0 AS a1) COLLATE NOCASE);
+         SELECT * FROM t0;
+        ",
+    );
+}
+
+/// The infix LIKE / GLOB / `->` operators are function calls (`EP_HasFunc`),
+/// which keeps `0 AND x LIKE y` from folding at parse time: names inside are
+/// still resolved (and their errors raised).
+#[test]
+fn and_fold_blocked_by_infix_functions() {
+    assert_same(
+        "and-fold-like",
+        "CREATE TABLE t0(c1);
+         SELECT 1 FROM t0 WHERE 0 AND nosuch LIKE 'a';
+         SELECT 1 FROM t0 WHERE 0 AND nosuch GLOB 'a';
+         SELECT 1 FROM t0 WHERE 0 AND nosuch NOT LIKE 'a' ESCAPE 'x';
+         SELECT 1 FROM t0 WHERE 0 AND nosuch -> 'a';
+         SELECT 1 FROM t0 WHERE 0 AND (1 IN (SELECT nosuch)) LIKE 'a';
+         SELECT 1 FROM t0 WHERE 0 AND 1 IN (SELECT nosuch);
+         EXPLAIN SELECT 1 FROM t0 WHERE 0 AND c1 LIKE 'a';
+        ",
+    );
+}

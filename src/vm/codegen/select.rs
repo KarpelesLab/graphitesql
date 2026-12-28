@@ -663,10 +663,7 @@ fn resolve_as_name(e_list: &ExprList, e: &Expr) -> u16 {
 
 /// `sqlite3ExprAddCollateString`.
 fn expr_add_collate_string(e: Expr, z: &str) -> Expr {
-    let mut c = Expr::pexpr(TK_COLLATE, Some(e), None);
-    c.u_token = Some(z.to_string());
-    c.flags |= EP_Collate | EP_Skip;
-    c
+    Expr::add_collate(e, z)
 }
 
 /// `resolveAlias`: turn `e` into a copy of result column `i_col`, keeping a
