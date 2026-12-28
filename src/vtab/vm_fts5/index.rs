@@ -583,6 +583,9 @@ pub(crate) struct Fts5Index {
     config_auth_pending: bool,
     /// [`Fts5Index::load_config_early`] is running.
     config_auth_silent: bool,
+    /// A structure read's `sqlite3Fts5ConfigLoad` failed preparing its
+    /// statement (after setting the default values, `pgsz` among them).
+    config_load_failed: bool,
 }
 
 /// The `(Fts5Index, Fts5Config, shadow tables)` triple the C functions
@@ -714,7 +717,7 @@ impl<'a> Ctx<'a> {
                 if self.p.config_auth_silent {
                     self.p.config_auth_pending = true;
                 } else {
-                    self.io.config_load_auth()?;
+                    self.config_load_auth()?;
                 }
             }
             self.p.p_struct = Some(Rc::new(s));
@@ -724,9 +727,19 @@ impl<'a> Ctx<'a> {
         }
         if self.p.config_auth_pending && !self.p.config_auth_silent {
             self.p.config_auth_pending = false;
-            self.io.config_load_auth()?;
+            self.config_load_auth()?;
         }
         Ok(self.p.p_struct.clone().expect("structure"))
+    }
+
+    /// The prepare of `sqlite3Fts5ConfigLoad`'s statement (its authorizer
+    /// calls); a failure is noted for [`Fts5Index::load_config`].
+    fn config_load_auth(&mut self) -> Result<()> {
+        let r = self.io.config_load_auth();
+        if r.is_err() {
+            self.p.config_load_failed = true;
+        }
+        r
     }
 
     /// `fts5StructureInvalidate`.
@@ -1023,7 +1036,15 @@ impl Fts5Index {
     /// made by a secure-delete flush (see [`Fts5Index::sync_config`]).
     pub fn load_config(&mut self, cfg: &mut Fts5Config, io: &mut dyn Fts5Io) -> Result<()> {
         self.sync_config(cfg);
-        Ctx::new(self, cfg, io).structure_read()?;
+        self.config_load_failed = false;
+        if let Err(e) = Ctx::new(self, cfg, io).structure_read() {
+            // sqlite3Fts5ConfigLoad set the default values (a non-zero
+            // `pgsz`) before its statement failed.
+            if core::mem::take(&mut self.config_load_failed) {
+                cfg.load_defaults();
+            }
+            return Err(e);
+        }
         let Some(i_cookie) = self.config_check.take() else {
             return Ok(());
         };
@@ -1036,6 +1057,12 @@ impl Fts5Index {
             }
         }
         Ok(())
+    }
+
+    /// Whether a structure read's configuration load failed preparing its
+    /// statement since the last call.
+    pub fn take_config_load_failed(&mut self) -> bool {
+        core::mem::take(&mut self.config_load_failed)
     }
 
     /// [`load_config`](Self::load_config) done before the C module would

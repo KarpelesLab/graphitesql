@@ -308,6 +308,26 @@ impl<'c, 'a, 'e> VtabIo<'c, 'a, 'e> {
             .map_err(prepare_error_code)
     }
 
+    /// `fts5StorageCount`: `SELECT count(*) FROM %Q.'%q_%s'` on shadow
+    /// table `suffix` (an ignored `count` function reads NULL, 0).
+    pub fn storage_count(&mut self, suffix: &str) -> Result<i64> {
+        use crate::vm::codegen::auth::{SQLITE_IGNORE, action};
+        let sql = format!(
+            "SELECT count(*) FROM '{}'.'{}_{suffix}'",
+            q(&self.z_db()),
+            q(self.z_name)
+        );
+        let answers = crate::vtab::vm_internal::auth_prepare_answers(self.ctx, &sql, true)
+            .map_err(prepare_error_code)?;
+        if answers
+            .iter()
+            .any(|(code, _, _, _, rc)| *code == action::FUNCTION && *rc == SQLITE_IGNORE)
+        {
+            return Ok(0);
+        }
+        self.count_rows(suffix)
+    }
+
     /// Set `db->lastRowid` the way a nested INSERT into a rowid table does.
     fn set_last_rowid(&mut self, rowid: i64) {
         self.ctx.env.last_insert_rowid.set(rowid);

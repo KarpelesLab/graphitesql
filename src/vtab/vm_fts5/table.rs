@@ -238,6 +238,16 @@ fn locale_header() -> [u8; 16] {
 }
 
 impl TabState {
+    /// The end of a method that read the structure: a configuration load
+    /// that failed preparing its statement still set the default values
+    /// (`sqlite3Fts5ConfigLoad`), `pgsz` among them, so the next method
+    /// does not load it again unless the cookie changed.
+    fn config_load_settle(&mut self) {
+        if self.idx.take_config_load_failed() {
+            self.cfg.load_defaults();
+        }
+    }
+
     /// The `sqlite3Fts5ConfigLoad` of xConnect, done on first use.
     fn ensure_loaded(&mut self, ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
         // The object xCreate made (see `Fts5Table::create`): its
@@ -631,8 +641,22 @@ impl VtabModule for Fts5Table {
             return Err(err(String::from("fts5 tokenizer error")));
         }
         st.ensure_loaded(ctx)?;
-        // The structure read of the write (and xUpdate's reload after a
-        // rollback, `pgsz == 0`) reloads the configuration.
+        // A configuration a rollback discarded (`pgsz == 0`) is loaded
+        // first (sqlite3Fts5ConfigLoad, its statement prepared now), before
+        // `pzErrmsg` is set: its failure reaches the statement as its code
+        // alone.
+        if st.cfg.pgsz == 0 {
+            let r = with_io!(&mut *st, ctx, |cfg, idx, storage, io| (|| {
+                cfg.load_defaults();
+                super::io::Fts5Io::config_load_auth(&mut io)?;
+                let rows = super::io::Fts5Io::config_rows(&mut io)?;
+                let i_cookie = cfg.i_cookie;
+                cfg.load_rows(&rows, i_cookie)
+            })());
+            r.map_err(|e| code_only(&e))?;
+        }
+        // The structure read of the write reloads the configuration if
+        // its cookie changed.
         with_io!(&mut *st, ctx, |cfg, idx, storage, io| idx
             .load_config_early(cfg, &mut io))?;
         let errmsg = super::config::ErrmsgScope::new(&st.cfg);
@@ -657,6 +681,8 @@ impl VtabModule for Fts5Table {
                 &mut row_out,
             )
         });
+        let r = st.cfg.errmsg_result(r);
+        st.config_load_settle();
         drop(errmsg);
         let tok_err = st.storage.tokenize_error();
         if tok_err && r.is_err() {
@@ -692,8 +718,10 @@ impl VtabModule for Fts5Table {
         let st = &mut *st;
         let _errmsg = super::config::ErrmsgScope::new(&st.cfg);
         st.ensure_loaded(ctx)?;
-        with_io!(st, ctx, |cfg, idx, storage, io| storage
-            .sync(cfg, idx, &mut io))?;
+        let r = with_io!(st, ctx, |cfg, idx, storage, io| storage
+            .sync(cfg, idx, &mut io));
+        st.config_load_settle();
+        st.cfg.errmsg_result(r)?;
         st.b_in_txn = false;
         Ok(())
     }
@@ -759,20 +787,25 @@ impl VtabModule for Fts5Table {
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
         st.ensure_loaded(ctx)?;
-        let r = with_io!(st, ctx, |cfg, idx, storage, io| {
-            idx.load_config(cfg, &mut io)?;
-            storage.integrity(cfg, idx, &mut io, 0)
-        });
+        // `pConfig->pzErrmsg = pzErr`: a message the check records is
+        // the result (a corruption it found is no error then).
+        let errmsg = super::config::ErrmsgScope::new(&st.cfg);
+        let r = with_io!(st, ctx, |cfg, idx, storage, io| storage
+            .integrity(cfg, idx, &mut io, 0));
+        let msg = st.cfg.err_msg.borrow_mut().take();
+        st.config_load_settle();
+        drop(errmsg);
         st.idx.close_reader();
-        match r {
-            Ok(()) => Ok(None),
-            Err(Error::Corrupt(_)) => Ok(Some(format!(
+        // fts5IntegrityMethod: a corruption is reported as the check's
+        // result; any other error fails the statement (OP_VCheck), with
+        // its code alone.
+        match (r, msg) {
+            (Ok(()) | Err(Error::Corrupt(_)), Some(m)) => Ok(Some(m)),
+            (Ok(()), None) => Ok(None),
+            (Err(Error::Corrupt(_)), None) => Ok(Some(format!(
                 "malformed inverted index for FTS5 table {z_schema}.{z_tab}"
             ))),
-            Err(e) => Ok(Some(format!(
-                "unable to validate the inverted index for FTS5 table {z_schema}.{z_tab}: {}",
-                errstr(&e)
-            ))),
+            (Err(e), _) => Err(code_only(&e)),
         }
     }
 
@@ -862,10 +895,38 @@ impl VtabModule for Fts5Table {
     }
 }
 
+/// The error of an auxiliary function (or of the nested statement of
+/// `fts5CursorFirstSorted`) as the statement sees it: its result code
+/// alone, with that code's own message rather than the table's `zErrMsg`.
+fn aux_error_code(e: Error) -> Error {
+    match e {
+        Error::Corrupt(_) => fts5_corrupt(),
+        e => e,
+    }
+}
+
+/// An error as its result code alone (`sqlite3ErrStr(rc)`), for a
+/// failure no message is recorded for.
+fn code_only(e: &Error) -> Error {
+    match e {
+        Error::Corrupt(_) => fts5_corrupt(),
+        Error::Error(_) | Error::ErrorAt(..) => Error::Error(errstr(e)),
+        e => e.clone(),
+    }
+}
+
 /// `sqlite3_errstr` of an error.
 fn errstr(e: &Error) -> String {
     match e {
-        Error::Error(_) => String::from("SQL logic error"),
+        // An internal statement the authorizer denied (`SQLITE_AUTH`).
+        Error::Error(m) | Error::ErrorAt(m, _)
+            if m == "authorization denied"
+                || m == "not authorized"
+                || (m.starts_with("access to ") && m.ends_with(" is prohibited")) =>
+        {
+            String::from("authorization denied")
+        }
+        Error::Error(_) | Error::ErrorAt(..) => String::from("SQL logic error"),
         Error::Abort(_) => String::from("query aborted"),
         _ => alloc::string::ToString::to_string(e),
     }
@@ -1276,10 +1337,7 @@ impl Fts5Table {
         // reaches the statement as `sqlite3_result_error_code`: with the
         // code's own message, not the table's `zErrMsg`.
         self.api_invoke(ctx, &mut c, (name, f), &args[1..], out)
-            .map_err(|e| match e {
-                Error::Corrupt(_) => Error::Corrupt("database disk image is malformed".into()),
-                e => e,
-            })
+            .map_err(aux_error_code)
     }
 
     /// `fts5ApiInvoke`.
@@ -1472,7 +1530,7 @@ impl Fts5Table {
         let id = self.global.register(&src);
         let rank_fn = self.find_rank_function(ctx, c)?;
         let mut rows: Vec<(Mem, i64, Vec<u8>)> = Vec::new();
-        {
+        let r = (|| -> Result<()> {
             let mut s = src.borrow_mut();
             s.i_csr_id = id;
             s.e_plan = FTS5_PLAN_SOURCE;
@@ -1503,7 +1561,9 @@ impl Fts5Table {
                 }
                 self.cursor_next(ctx, &mut s)?;
             }
-        }
+            Ok(())
+        })();
+        r.map_err(aux_error_code)?;
         // The SQLite sorter is stable: ties keep the scan order.
         rows.sort_by(|a, b| {
             let o = crate::vm::vdbe::mem::sqlite3_mem_compare(&a.0, &b.0, None);
@@ -1774,9 +1834,9 @@ fn eval_constant_list(ctx: &mut VtabCtx<'_, '_>, z: &str) -> Result<Vec<Mem>> {
         .collect())
 }
 
-impl VtabCursor for Fts5Cursor {
-    /// `fts5FilterMethod`.
-    fn filter(
+impl Fts5Cursor {
+    /// The body of `fts5FilterMethod` (run with `pzErrmsg` set).
+    fn filter_body(
         &mut self,
         ctx: &mut VtabCtx<'_, '_>,
         idx_num: i32,
@@ -1784,7 +1844,6 @@ impl VtabCursor for Fts5Cursor {
         argv: &mut [Mem],
     ) -> Result<()> {
         let tab = self.tab.clone();
-        let _errmsg = super::config::ErrmsgScope::new(&tab.st.borrow().cfg);
         {
             let mut st = tab.st.borrow_mut();
             if st.b_tokenize_error {
@@ -2007,6 +2066,24 @@ impl VtabCursor for Fts5Cursor {
         }
         Ok(())
     }
+}
+
+impl VtabCursor for Fts5Cursor {
+    /// `fts5FilterMethod`.
+    fn filter(
+        &mut self,
+        ctx: &mut VtabCtx<'_, '_>,
+        idx_num: i32,
+        idx_str: Option<&str>,
+        argv: &mut [Mem],
+    ) -> Result<()> {
+        let tab = self.tab.clone();
+        let _errmsg = super::config::ErrmsgScope::new(&tab.st.borrow().cfg);
+        let r = self.filter_body(ctx, idx_num, idx_str, argv);
+        let mut st = tab.st.borrow_mut();
+        st.config_load_settle();
+        st.cfg.errmsg_result(r)
+    }
 
     fn next(&mut self, ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
         let mut c = self.csr.borrow_mut();
@@ -2040,14 +2117,18 @@ impl VtabCursor for Fts5Cursor {
             } else if c.e_plan == FTS5_PLAN_MATCH || c.e_plan == FTS5_PLAN_SORTED_MATCH {
                 let f = tab.find_rank_function(ctx, &mut c)?;
                 let args = c.ap_rank_arg.clone();
-                tab.api_invoke(ctx, &mut c, f, &args, out)?;
+                // The rank function's error is its result code alone
+                // (`sqlite3_result_error_code`).
+                tab.api_invoke(ctx, &mut c, f, &args, out)
+                    .map_err(aux_error_code)?;
             }
         } else if !ctx.nochange && e_content != FTS5_CONTENT_NONE {
             if c.e_plan < FTS5_PLAN_SCAN || c.sorter.is_some() {
                 // `pConfig->pzErrmsg = &pTab->p.base.zErrMsg` before
                 // fts5SeekCursor.
                 let _errmsg = super::config::ErrmsgScope::new(&tab.st.borrow().cfg);
-                tab.seek_cursor(ctx, &mut c)?;
+                let r = tab.seek_cursor(ctx, &mut c);
+                tab.st.borrow().cfg.errmsg_result(r)?;
             }
             let v = c
                 .content()

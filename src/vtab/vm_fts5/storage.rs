@@ -686,15 +686,13 @@ impl Fts5Storage {
                 }
             }
             if cfg.e_content == FTS5_CONTENT_NORMAL {
-                io.stmt_once(|db, name| format!("SELECT count(*) FROM '{db}'.'{name}_content'"))?;
-                let n_row = io.count_rows("content")?;
+                let n_row = io.storage_count("content")?;
                 if n_row != self.n_total_row {
                     return Err(fts5_corrupt());
                 }
             }
             if cfg.b_columnsize {
-                io.stmt_once(|db, name| format!("SELECT count(*) FROM '{db}'.'{name}_docsize'"))?;
-                let n_row = io.count_rows("docsize")?;
+                let n_row = io.storage_count("docsize")?;
                 if n_row != self.n_total_row {
                     return Err(fts5_corrupt());
                 }

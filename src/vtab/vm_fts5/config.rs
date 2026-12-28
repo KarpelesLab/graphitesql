@@ -422,8 +422,21 @@ pub(crate) fn value_text(v: &Value) -> Option<Vec<u8>> {
 impl Fts5Config {
     /// `sqlite3Fts5ConfigErrmsg`.
     pub fn errmsg(&self, msg: String) {
-        if self.b_errmsg.get() {
+        if self.b_errmsg.get() || self.auth_errmsg.get() {
             *self.err_msg.borrow_mut() = Some(msg);
+        }
+    }
+
+    /// The result of a method run with `pzErrmsg` pointing at the table's
+    /// `zErrMsg` ([`ErrmsgScope`]): an `FTS5_CORRUPT` that came with no
+    /// message of its own reaches the statement with the one
+    /// `sqlite3Fts5ConfigErrmsg` recorded (`fts5: checksum mismatch …`,
+    /// `fts5: corruption on page …`). The recorded message is consumed.
+    pub(crate) fn errmsg_result<T>(&self, r: Result<T>) -> Result<T> {
+        let msg = self.err_msg.borrow_mut().take();
+        match (r, msg) {
+            (Err(Error::Corrupt(m)), Some(msg)) if m == GENERIC_CORRUPT => Err(Error::Corrupt(msg)),
+            (r, _) => r,
         }
     }
 
@@ -997,6 +1010,9 @@ fn _unused(s: &str) -> String {
     s.to_string()
 }
 
+/// The message of a code-only `SQLITE_CORRUPT` ([`super::fts5_corrupt`]).
+const GENERIC_CORRUPT: &str = "database disk image is malformed";
+
 /// `pConfig->pzErrmsg = &pTab->p.base.zErrMsg` for the length of a
 /// method (xFilter, xUpdate, xSync); the previous setting is restored when
 /// it drops.
@@ -1008,6 +1024,7 @@ pub(crate) struct ErrmsgScope {
 impl ErrmsgScope {
     /// Point `cfg`'s `pzErrmsg` at the table's error message.
     pub(crate) fn new(cfg: &Fts5Config) -> ErrmsgScope {
+        cfg.err_msg.borrow_mut().take();
         Self::set(cfg, true)
     }
 

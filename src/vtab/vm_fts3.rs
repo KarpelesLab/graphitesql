@@ -116,6 +116,13 @@ const SQLITE_READONLY: i32 = 8;
 /// database.
 const READONLY_MSG: &str = "attempt to write a readonly database";
 
+/// `SQLITE_AUTH`.
+const SQLITE_AUTH: i32 = 23;
+
+/// `sqlite3ErrStr(SQLITE_AUTH)`: an internal statement the authorizer
+/// denied, reported by its code alone.
+const AUTH_MSG: &str = "authorization denied";
+
 /// The error a method returns with result code `rc` and no message of its
 /// own (`sqlite3ErrStr(rc)` is what the VM reports).
 pub(crate) fn rc_err(rc: i32) -> Error {
@@ -128,6 +135,7 @@ pub(crate) fn rc_err(rc: i32) -> Error {
         SQLITE_TOOBIG => Error::Error(String::from("string or blob too big")),
         SQLITE_MISMATCH => Error::Error(String::from("datatype mismatch")),
         SQLITE_READONLY => Error::Error(String::from(READONLY_MSG)),
+        SQLITE_AUTH => Error::Error(String::from(AUTH_MSG)),
         _ => Error::Error(String::from("SQL logic error")),
     }
 }
@@ -146,6 +154,7 @@ pub(crate) fn err_rc(e: &Error) -> i32 {
         Error::Busy => 5,
         Error::Locked(_) => 6,
         Error::Error(m) if m == READONLY_MSG => SQLITE_READONLY,
+        Error::Error(m) if m == AUTH_MSG => SQLITE_AUTH,
         e if e.code() & 0xff == SQLITE_MISMATCH => SQLITE_MISMATCH,
         e if e.code() & 0xff == SQLITE_TOOBIG => SQLITE_TOOBIG,
         _ => SQLITE_ERROR,

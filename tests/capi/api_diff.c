@@ -10,7 +10,8 @@
 **     until the schema reloads, the collation-needed callback at prepare;
 **   - the authorizer calls of the FTS3 / FTS5 modules' internal statements,
 **     a denied internal statement failing the module's operation, and an
-**     ignored one reading NULL / writing nothing (and what follows);
+**     ignored one reading NULL / writing nothing (and what follows); the
+**     errors of 'rebuild', ORDER BY rank and the integrity checks then;
 **   - PRAGMA journal_mode=OFF on an in-memory database;
 **   - what sqlite3_prepare does (it compiles the statement): its errors,
 **     the authorizer calls it makes (and a re-prepare at step after the
@@ -683,6 +684,87 @@ static void fts5_ignored(void) {
   }
 }
 
+/* The 'rebuild' command, ORDER BY rank and the integrity checks with an
+** authorizer answering `ans5_rc` for every call of `ans5_code` naming
+** `ans5_name` ("*": any): the error a denied or ignored read leads to —
+** the message SQLite records (`fts5: checksum mismatch …`), or the
+** result code alone (a rank function's error, the nested statement of
+** ORDER BY rank, a configuration reloaded after a rollback, a failed
+** xIntegrity). */
+static const char *ans5_name;
+static int ans5_code, ans5_rc;
+static int ans5_auth(void *p, int code, const char *a1, const char *a2,
+                     const char *db, const char *ctx) {
+  (void)p; (void)db; (void)ctx;
+  if (code == ans5_code &&
+      (!strcmp(ans5_name, "*") || (a1 && !strcmp(a1, ans5_name)) ||
+       (a2 && !strcmp(a2, ans5_name))))
+    return ans5_rc;
+  return SQLITE_OK;
+}
+
+static void fts_rebuild_rank(void) {
+  static const struct { const char *decl; int code; const char *name; int rc; } cases[] = {
+    {"fts5(a, b)", SQLITE_READ, "*", SQLITE_DENY},
+    {"fts5(a, b)", SQLITE_READ, "*", SQLITE_IGNORE},
+    {"fts5(a, b)", SQLITE_SELECT, "*", SQLITE_DENY},
+    {"fts5(a, b)", SQLITE_SELECT, "*", SQLITE_IGNORE},
+    {"fts5(a, b)", SQLITE_READ, "f_content", SQLITE_DENY},
+    {"fts5(a, b)", SQLITE_READ, "f_content", SQLITE_IGNORE},
+    {"fts5(a, b)", SQLITE_READ, "id", SQLITE_IGNORE},
+    {"fts5(a, b)", SQLITE_READ, "c0", SQLITE_DENY},
+    {"fts5(a, b, columnsize=0)", SQLITE_READ, "id", SQLITE_IGNORE},
+    {"fts5(a, b, columnsize=0)", SQLITE_READ, "ROWID", SQLITE_IGNORE},
+    {"fts5(a, b, columnsize=0)", SQLITE_READ, "f_content", SQLITE_IGNORE},
+    {"fts5(a, b, detail=none)", SQLITE_READ, "id", SQLITE_IGNORE},
+    {"fts5(a, b, content='src', content_rowid='id')", SQLITE_READ, "src", SQLITE_IGNORE},
+    {"fts5(a, b, content='src', content_rowid='id')", SQLITE_READ, "*", SQLITE_DENY},
+    {"fts4(a, b)", SQLITE_READ, "c0a", SQLITE_DENY},
+    {"fts4(a, b)", SQLITE_READ, "*", SQLITE_IGNORE},
+    {0, 0, 0, 0}};
+  static const char *fts5_sql[] = {
+    "INSERT INTO f(f) VALUES('rebuild')",
+    "INSERT INTO f(f) VALUES('rebuild')",
+    "SELECT rowid, * FROM f WHERE f MATCH 'x' ORDER BY rank",
+    "SELECT rowid, rank FROM f WHERE f MATCH 'x OR y' ORDER BY rank",
+    "SELECT rowid, a FROM f WHERE f MATCH 'x OR y' ORDER BY rank DESC",
+    "SELECT rowid FROM f WHERE f MATCH 'x OR y' ORDER BY rank LIMIT 1",
+    "SELECT rowid, bm25(f) FROM f WHERE f MATCH 'x OR y' ORDER BY bm25(f)",
+    "INSERT INTO f(f) VALUES('integrity-check')",
+    "PRAGMA integrity_check", 0};
+  static const char *fts4_sql[] = {
+    "INSERT INTO f(f) VALUES('rebuild')", "INSERT INTO f(f) VALUES('integrity-check')",
+    "PRAGMA integrity_check", 0};
+  int i, j;
+  printf("fts: rebuild, rank and integrity checks under the authorizer\n");
+  for (i = 0; cases[i].decl; i++) {
+    sqlite3 *db;
+    char sql[400];
+    const char **q = strncmp(cases[i].decl, "fts5", 4) ? fts4_sql : fts5_sql;
+    sqlite3_open(":memory:", &db);
+    snprintf(sql, sizeof sql,
+             "CREATE TABLE src(id INTEGER PRIMARY KEY, a, b);"
+             "INSERT INTO src VALUES(1, 'x y', 'c d'), (2, 'y z', 'x c');"
+             "CREATE VIRTUAL TABLE f USING %s;"
+             "INSERT INTO f(rowid, a, b) VALUES(1, 'x y', 'c d');"
+             "INSERT INTO f(rowid, a, b) VALUES(2, 'y z', 'x c');",
+             cases[i].decl);
+    exec(db, sql);
+    printf(" %s: %d %s answered %d\n", cases[i].decl, cases[i].code, cases[i].name,
+           cases[i].rc);
+    ans5_code = cases[i].code;
+    ans5_name = cases[i].name;
+    ans5_rc = cases[i].rc;
+    sqlite3_set_authorizer(db, ans5_auth, 0);
+    for (j = 0; q[j]; j++) rows(db, q[j]);
+    sqlite3_set_authorizer(db, 0, 0);
+    rows(db, "SELECT rowid, * FROM f WHERE f MATCH 'x OR y'");
+    rows(db, "INSERT INTO f(f) VALUES('integrity-check')");
+    rows(db, "PRAGMA integrity_check");
+    sqlite3_close(db);
+  }
+}
+
 int main(int argc, char **argv) {
   snprintf(dir, sizeof dir, "%s", argc > 1 ? argv[1] : ".");
   collations();
@@ -693,5 +775,6 @@ int main(int argc, char **argv) {
   prepare_time();
   vtab_connect();
   fts5_ignored();
+  fts_rebuild_rank();
   return 0;
 }

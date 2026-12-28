@@ -176,7 +176,8 @@ fn tampered_index_is_detected() {
     );
 
     // (2) Remove a leaf page the structure record references (a structurally
-    //     impossible file) → detected.
+    //     impossible file) → detected, with the message the index read
+    //     records (`fts5IndexCorruptRowid`), as sqlite3 3.55 reports it.
     let mut c = Connection::open_memory().unwrap();
     c.execute("CREATE VIRTUAL TABLE t USING fts5(a,b);")
         .unwrap();
@@ -190,7 +191,7 @@ fn tampered_index_is_detected() {
     c.execute("DELETE FROM t_data WHERE id=(SELECT max(id) FROM t_data);")
         .unwrap();
     assert!(
-        check(&c).contains("malformed inverted index for FTS5 table main.t"),
+        check(&c).contains("fts5: corruption found reading blob 412316860417 from table \"t\""),
         "missing leaf must be detected, got: {}",
         check(&c)
     );
@@ -295,4 +296,58 @@ fn sqlite_written_files_stay_ok() {
     assert_ok(&c, "sqlite-written spanning");
     drop(c);
     let _ = std::fs::remove_file(&path);
+}
+
+/// The `sqlite3` shell's output for `script` on `:memory:` (stdout, then
+/// stderr), or `None` without a 3.55 `sqlite3` on PATH.
+fn shell(bin: &str, script: &str) -> Option<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(bin)
+        .arg(":memory:")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    Some(s)
+}
+
+/// The message an index read records (`sqlite3Fts5ConfigErrmsg` with
+/// `pzErrmsg` set: `fts5: corruption found reading blob …`) is what `PRAGMA integrity_check`, the
+/// 'integrity-check' command and a query report — differential against
+/// the `sqlite3` shell.
+#[test]
+fn recorded_corruption_messages_match_sqlite() {
+    let script = r#".dbconfig defensive off
+CREATE VIRTUAL TABLE t USING fts5(a,b);
+INSERT INTO t VALUES('hello world','foo bar');
+INSERT INTO t VALUES('the quick brown','fox jumps');
+INSERT INTO t VALUES('lorem ipsum','dolor sit');
+DELETE FROM t_data WHERE id=(SELECT max(id) FROM t_data);
+PRAGMA integrity_check;
+INSERT INTO t(t) VALUES('integrity-check');
+SELECT * FROM t WHERE t MATCH 'lorem';
+"#;
+    let got = shell(env!("CARGO_BIN_EXE_graphitesql"), script).unwrap();
+    assert!(
+        got.contains("fts5: corruption found reading blob 412316860417 from table \"t\""),
+        "{got}"
+    );
+    let is_355 = std::process::Command::new("sqlite3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with("3.55."));
+    if is_355 {
+        assert_eq!(got, shell("sqlite3", script).unwrap());
+    }
 }
