@@ -137,11 +137,25 @@ pub fn ceil(x: f64) -> f64 {
 
 /// Correctly-rounded square root (IEEE `sqrt`, as the hardware instruction
 /// glibc uses computes it), via an exact integer square root of the
-/// significand.
+/// significand. With `std` the hardware instruction itself is used: IEEE
+/// square root is correctly rounded, so both give the same bits.
 pub fn sqrt(x: f64) -> f64 {
     if x.is_nan() || x < 0.0 {
         return f64::NAN;
     }
+    #[cfg(feature = "std")]
+    {
+        std::primitive::f64::sqrt(x)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        sqrt_soft(x)
+    }
+}
+
+/// The `no_std` [`sqrt`] (for positive, non-NaN `x`).
+#[cfg_attr(feature = "std", allow(dead_code))]
+fn sqrt_soft(x: f64) -> f64 {
     if x == 0.0 || !x.is_finite() {
         return x; // ±0 or +∞
     }
@@ -2659,6 +2673,37 @@ mod tests {
             0x1fed_0ce2_2e5e_4a47
         );
         assert_eq!(sqrt(f64::from_bits(1)), 2.2227587494850775e-162);
+    }
+
+    /// The `no_std` square root gives the hardware's bits.
+    #[cfg(feature = "std")]
+    #[test]
+    fn sqrt_soft_matches_hardware() {
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for i in 0..200_000u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // Positive finite doubles, subnormals included.
+            let bits = if i % 4 == 0 {
+                x >> 12
+            } else {
+                x & 0x7fef_ffff_ffff_ffff
+            };
+            let v = f64::from_bits(bits);
+            assert_eq!(sqrt_soft(v).to_bits(), v.sqrt().to_bits(), "{v:e}");
+        }
+        for v in [
+            0.0,
+            f64::INFINITY,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            1.0,
+            2.0,
+            0.25,
+        ] {
+            assert_eq!(sqrt_soft(v).to_bits(), v.sqrt().to_bits());
+        }
     }
 
     #[test]
