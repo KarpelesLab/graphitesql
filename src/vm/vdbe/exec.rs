@@ -212,6 +212,9 @@ pub struct ExecState {
     pub(crate) fn_args: Vec<Value>,
     /// Spare allocations for the text and blob values of `fn_args`.
     pub(crate) fn_bufs: Vec<Vec<u8>>,
+    /// Scratch space of the built-ins' bodies on the registers
+    /// (`exec_native`), kept between calls with its allocation.
+    pub(crate) fn_scratch: Vec<u8>,
     /// The JSON functions' parse cache (json.c's `JSON_CACHE_ID`
     /// auxdata).
     pub(crate) json_cache: crate::func::json_blob::JsonCache,

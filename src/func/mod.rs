@@ -41,6 +41,13 @@ macro_rules! builtin_fids {
         }
 
         impl Fid {
+            /// Every id, in order ([`Fid::Other`] first): `Fid::ALL[f as
+            /// usize] == f`.
+            pub(crate) const ALL: &[Fid] = &[Fid::Other, $(Fid::$id,)*];
+
+            /// The number of ids.
+            pub(crate) const COUNT: usize = Fid::ALL.len();
+
             /// The id of the built-in scalar function `name` (lower case).
             pub fn from_name(name: &str) -> Fid {
                 match name {
@@ -877,8 +884,15 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             // escaped `\uXXXX`. Non-text values match quote() exactly.
             arity(lname, args, 1)?;
             match &v[0] {
-                Value::Text(s) if s.chars().any(|c| (c as u32) < 0x20) => {
-                    Value::Text(unistr_quote_text(s).into())
+                // The text is a C string (`%#Q` of sqlite3_value_text): it
+                // ends at a NUL.
+                Value::Text(s)
+                    if s.as_bytes()
+                        .iter()
+                        .take_while(|&&b| b != 0)
+                        .any(|&b| b < 0x20) =>
+                {
+                    Value::Text(unistr_quote_text(s.split('\0').next().unwrap_or_default()).into())
                 }
                 other => Value::Text(quote_value(other).into()),
             }
@@ -2123,28 +2137,10 @@ fn text_cow(v: &Value) -> alloc::borrow::Cow<'_, [u8]> {
 /// non-empty (callers check first). This lets `unicode()` of a non-UTF-8 text
 /// return the same codepoint SQLite does instead of collapsing to NULL.
 pub(crate) fn utf8_read_first(bytes: &[u8]) -> u32 {
-    // `sqlite3Utf8Trans1`: the low bits contributed by each lead byte 0xC0..=0xFF.
-    const TRANS1: [u8; 64] = [
-        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
-        0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
-        0x1e, 0x1f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
-        0x0d, 0x0e, 0x0f, 0x00, 0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03,
-        0x00, 0x01, 0x02, 0x03,
-    ];
-    let first = bytes[0];
-    if first < 0xc0 {
-        return u32::from(first);
-    }
-    let mut c = u32::from(TRANS1[(first - 0xc0) as usize]);
-    let mut i = 1;
-    while i < bytes.len() && (bytes[i] & 0xc0) == 0x80 {
-        c = (c << 6) + u32::from(bytes[i] & 0x3f);
-        i += 1;
-    }
-    if c < 0x80 || (c & 0xffff_f800) == 0xd800 || (c & 0xffff_fffe) == 0xfffe {
-        0xfffd
-    } else {
-        c
+    match bytes.first() {
+        // (Utf8Read reads a NUL as itself.)
+        Some(0) | None => 0,
+        Some(_) => eval::utf8_read(bytes, &mut 0),
     }
 }
 
@@ -2312,24 +2308,35 @@ fn instr(v: &[Value]) -> Result<Value> {
 /// `both_blob`, blob) bytes: the 1-based character (byte) offset of the
 /// first `needle` in `hay`, 0 when there is none.
 pub(crate) fn instr_bytes(hay: &[u8], needle: &[u8], both_blob: bool) -> i64 {
-    let mut n: i64 = 0;
-    let mut off = 0usize;
-    let found = loop {
-        if off + needle.len() <= hay.len() && hay[off..off + needle.len()] == needle[..] {
-            break true;
-        }
-        if off >= hay.len() {
-            break false;
-        }
-        off += 1;
-        if !both_blob {
-            while off < hay.len() && (hay[off] & 0xc0) == 0x80 {
-                off += 1;
-            }
-        }
-        n += 1;
+    // instrFunc steps through the haystack a byte (blobs) or a character
+    // (lead byte and continuation bytes) at a time, comparing at each
+    // position it stops at: 0, and (for text) every byte that is not a
+    // continuation byte.
+    let Some(&first) = needle.first() else {
+        return 1;
     };
-    if found { n + 1 } else { 0 }
+    if needle.len() > hay.len() {
+        return 0;
+    }
+    let last = hay.len() - needle.len();
+    let mut off = 0;
+    while off <= last {
+        let Some(k) = hay[off..=last].iter().position(|&c| c == first) else {
+            return 0;
+        };
+        let at = off + k;
+        if (both_blob || at == 0 || hay[at] & 0xc0 != 0x80) && hay[at..at + needle.len()] == *needle
+        {
+            return if both_blob {
+                at as i64 + 1
+            } else {
+                // The positions stopped at before `at`, plus one.
+                1 + hay[1..=at].iter().filter(|&&c| c & 0xc0 != 0x80).count() as i64
+            };
+        }
+        off = at + 1;
+    }
+    0
 }
 
 fn replace(v: &[Value]) -> Result<Value> {

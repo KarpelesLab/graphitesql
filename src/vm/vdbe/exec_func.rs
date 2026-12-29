@@ -97,10 +97,10 @@ impl VdbeExec<'_> {
         ))
     }
 
-    /// The common built-in functions over arguments of the common types in a
-    /// UTF-8 database, computed on the registers themselves (see
-    /// [`native_call`]): what [`op_function`](Self::op_function) does first,
-    /// without its set-up. `false` (nothing done) for every other call.
+    /// The built-in's body on the registers (see
+    /// [`exec_native`](super::exec_native)): what
+    /// [`op_function`](Self::op_function) does first, without its set-up.
+    /// `false` (nothing done) for every other call.
     #[inline(never)]
     pub(crate) fn function_fast(&mut self, op: &VdbeOp, env: &VdbeEnv) -> bool {
         let P4::FuncCtx(def, argc) = &op.p4 else {
@@ -109,47 +109,52 @@ impl VdbeExec<'_> {
         if self.p.enc > super::mem::SQLITE_UTF8 || def.vtab_func.is_some() {
             return false;
         }
-        // LIKE / GLOB of two strings (a WHERE clause's, row after row) and
-        // length() of a string, without splitting the registers.
-        let p2 = op.p2 as usize;
-        let v = match (*argc, def.fid) {
-            (2, fid @ (Fid::like | Fid::glob)) => {
-                let Some([pat, txt]) = self.a_mem.get(p2..p2 + 2) else {
-                    return false;
-                };
-                if !is_text(pat) || !is_text(txt) {
-                    return false;
-                }
-                let m = if fid == Fid::like {
-                    eval::like_match_escape_bytes(
-                        &pat.z,
-                        &txt.z,
-                        None,
-                        env.func_host.is_some_and(|s| s.case_sensitive_like()),
-                    )
-                } else {
-                    eval::glob_match_bytes(&pat.z, &txt.z)
-                };
-                m as i64
-            }
-            (1, Fid::length) if self.a_mem.get(p2).is_some_and(is_text) => {
-                utf8_char_count(&self.a_mem[p2].z) as i64
-            }
-            (_, fid) if !has_native(fid) => return false,
-            _ => {
-                let Some((args, out)) =
-                    args_and_out(&mut self.a_mem, p2, *argc as usize, op.p3 as usize)
-                else {
-                    return false;
-                };
-                return native_call(def.fid, args, out, env);
-            }
-        };
-        let Some(out) = self.a_mem.get_mut(op.p3 as usize) else {
+        let Some(f) = super::exec_native::native(def.fid) else {
             return false;
         };
-        out.set_int(v);
-        true
+        let Some((args, out)) = args_and_out(
+            &mut self.a_mem,
+            op.p2 as usize,
+            *argc as usize,
+            op.p3 as usize,
+        ) else {
+            return false;
+        };
+        f(args, out, env, &mut self.s.fn_scratch)
+    }
+
+    /// `OP_Function` / `OP_PureFunc` of an ordinary built-in
+    /// (`SQLITE_FUNC_BUILTIN`, not internal) that has a body on the
+    /// registers ([`exec_native`](super::exec_native)), in the inner VM
+    /// loop: `false` (nothing done) for any other call, or one the body
+    /// leaves to the general path.
+    #[inline(always)]
+    pub(crate) fn function_native(&mut self, op: &VdbeOp, env: &VdbeEnv) -> bool {
+        use crate::vm::codegen::func::{SQLITE_FUNC_EPHEM, SQLITE_FUNC_INTERNAL};
+        let P4::FuncCtx(def, argc) = &op.p4 else {
+            return false;
+        };
+        // (A virtual table's overload, `vtab_func`, is an SQLITE_FUNC_EPHEM
+        // copy of the built-in.)
+        debug_assert!(def.vtab_func.is_none() || def.func_flags & SQLITE_FUNC_EPHEM != 0);
+        if def.func_flags & (SQLITE_FUNC_BUILTIN | SQLITE_FUNC_INTERNAL | SQLITE_FUNC_EPHEM)
+            != SQLITE_FUNC_BUILTIN
+            || self.p.enc > super::mem::SQLITE_UTF8
+        {
+            return false;
+        }
+        let Some(f) = super::exec_native::native(def.fid) else {
+            return false;
+        };
+        let Some((args, out)) = args_and_out(
+            &mut self.a_mem,
+            op.p2 as usize,
+            *argc as usize,
+            op.p3 as usize,
+        ) else {
+            return false;
+        };
+        f(args, out, env, &mut self.s.fn_scratch)
     }
 
     /// `case OP_Function` / `case OP_PureFunc`.
@@ -725,6 +730,7 @@ fn return_args(args: &mut [Value], regs: &mut [Mem]) {
 /// The argument registers `p2..p2+argc` and the result register `p3` of an
 /// `OP_Function`, borrowed together (`None` when the result register is one
 /// of the arguments, or out of range).
+#[inline(always)]
 fn args_and_out(
     mem: &mut [Mem],
     p2: usize,
@@ -755,82 +761,15 @@ fn copy_reg(mem: &mut [Mem], src: usize, dst: usize) {
     }
 }
 
-/// The numeric flags of a register.
-const MEM_NUMERIC: u16 = MEM_INT | MEM_INTREAL | MEM_REAL;
-
-/// A register that holds a number: its text form (`sqlite3_value_text`,
-/// which keeps the text beside the number in the register, as
-/// `sqlite3VdbeMemStringify` does).
-#[inline]
-fn number_text(m: &mut Mem) -> &[u8] {
-    if m.flags & MEM_STR == 0 {
-        m.stringify(false);
-    }
-    &m.z
-}
-
-/// The bytes `sqlite3_value_text` gives of register `m` (a number's text
-/// form, kept in the register): `Some(None)` for NULL, `None` for a blob
-/// with a zero tail.
-#[inline]
-fn arg_text(m: &mut Mem) -> Option<Option<&[u8]>> {
-    let f = m.flags;
-    Some(Some(if f & MEM_NULL != 0 {
-        return Some(None);
-    } else if f & MEM_NUMERIC != 0 {
-        number_text(m)
-    } else if f & MEM_STR != 0 || is_plain_blob(m) {
-        &m.z
-    } else {
-        return None;
-    }))
-}
-
-/// The integer value of a register that holds a number (a real truncated
-/// toward zero, saturating, as the argument values convert); `None` for
-/// any other register.
-#[inline]
-fn number_int(m: &Mem) -> Option<i64> {
-    let f = m.flags;
-    if f & MEM_NULL != 0 {
-        None
-    } else if f & (MEM_INT | MEM_INTREAL) != 0 {
-        Some(m.i)
-    } else if f & MEM_REAL != 0 {
-        Some(m.r as i64)
-    } else {
-        None
-    }
-}
-
-/// Whether register `m` is a text value (`sqlite3_value_type` TEXT: no
-/// NULL, number or blob flag).
-#[inline]
-fn is_text(m: &Mem) -> bool {
-    m.flags & MEM_STR != 0 && m.flags & (MEM_NULL | MEM_NUMERIC | MEM_BLOB) == 0
-}
-
-/// Whether register `m` is a blob value without a zero tail.
-#[inline]
-fn is_plain_blob(m: &Mem) -> bool {
-    m.flags & MEM_BLOB != 0 && m.flags & (MEM_NULL | MEM_NUMERIC | MEM_STR | MEM_ZERO) == 0
-}
-
-/// Set `out` to the text `z` (built by `fill` in its reused buffer).
-#[inline]
-fn set_text_with(out: &mut Mem, fill: impl FnOnce(&mut Vec<u8>)) {
-    out.z.clear();
-    fill(&mut out.z);
-    out.flags = MEM_STR | MEM_TERM;
-}
-
 /// How `OP_Function` calls a built-in (see
 /// [`function_hot`](VdbeExec::function_hot)): [`function_fast`]
 /// (VdbeExec::function_fast) may run it on the registers, or
 /// [`function_plain`](VdbeExec::function_plain) can call it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallKind {
-    /// [`native_call`] has a body for it.
+    /// [`exec_native`](super::exec_native) has a body for it (which
+    /// [`function_native`](VdbeExec::function_native) runs; a call it leaves
+    /// to the general path takes [`op_function`](VdbeExec::op_function)).
     Native,
     /// [`op_function`](VdbeExec::op_function) has a special case for it
     /// (or for an `OP_PureFunc` of it).
@@ -843,35 +782,12 @@ pub(crate) enum CallKind {
 /// The [`CallKind`] of the built-in `fid`.
 #[inline(always)]
 pub(crate) fn call_kind(fid: Fid) -> CallKind {
-    // (One match over the dense `Fid`, a table lookup; its `Native` arm
-    // is `has_native`.)
+    if super::exec_native::native(fid).is_some() {
+        return CallKind::Native;
+    }
     match fid {
-        Fid::length
-        | Fid::octet_length
-        | Fid::like
-        | Fid::glob
-        | Fid::abs
-        | Fid::sign
-        | Fid::r#typeof
-        | Fid::unicode
-        | Fid::instr
-        | Fid::upper
-        | Fid::lower
-        | Fid::quote
-        | Fid::trim
-        | Fid::ltrim
-        | Fid::rtrim
-        | Fid::substr
-        | Fid::substring
-        | Fid::round
-        | Fid::min
-        | Fid::max
-        | Fid::nullif
-        | Fid::hex
-        | Fid::random => CallKind::Native,
         Fid::Other
         | Fid::changes
-        | Fid::replace
         | Fid::printf
         | Fid::format
         | Fid::date
@@ -906,405 +822,12 @@ pub(crate) fn plain_call(
         && (p3 < p2 || p3 >= p2 + argc)
 }
 
-/// Whether [`native_call`] has a body for `fid` (the `Native` arm of
-/// [`call_kind`]).
-#[inline(always)]
-fn has_native(fid: Fid) -> bool {
-    matches!(
-        fid,
-        Fid::length
-            | Fid::octet_length
-            | Fid::like
-            | Fid::glob
-            | Fid::abs
-            | Fid::sign
-            | Fid::r#typeof
-            | Fid::unicode
-            | Fid::instr
-            | Fid::upper
-            | Fid::lower
-            | Fid::quote
-            | Fid::trim
-            | Fid::ltrim
-            | Fid::rtrim
-            | Fid::substr
-            | Fid::substring
-            | Fid::round
-            | Fid::min
-            | Fid::max
-            | Fid::nullif
-            | Fid::hex
-            | Fid::random
-    )
-}
-
-/// The bodies (`xSFunc`) of the common built-in scalar functions, run on
-/// the argument registers `args` directly into `out` (what
-/// [`call_scalar_fid`] computes from the argument values, without building
-/// them): `false`, nothing done, for a function or argument type not
-/// covered here, which takes the general path. An argument a function reads
-/// as text (`sqlite3_value_text`) is given its text form in its register,
-/// as SQLite does.
-fn native_call(fid: Fid, args: &mut [Mem], out: &mut Mem, env: &VdbeEnv) -> bool {
-    match (fid, args) {
-        // lengthFunc.
-        (Fid::length, [x]) => {
-            let f = x.flags;
-            if f & MEM_NULL != 0 {
-                out.set_null();
-            } else if f & MEM_NUMERIC != 0 {
-                // The text of a number is ASCII.
-                let n = number_text(x).len();
-                out.set_int(n as i64);
-            } else if f & MEM_STR != 0 {
-                out.set_int(utf8_char_count(&x.z) as i64);
-            } else if is_plain_blob(x) {
-                out.set_int(x.z.len() as i64);
-            } else {
-                return false;
-            }
-        }
-        // bytelengthFunc (octet_length).
-        (Fid::octet_length, [x]) => {
-            let f = x.flags;
-            if f & MEM_NULL != 0 {
-                out.set_null();
-            } else if f & MEM_NUMERIC != 0 {
-                let n = number_text(x).len();
-                out.set_int(n as i64);
-            } else if f & MEM_STR != 0 || is_plain_blob(x) {
-                out.set_int(x.z.len() as i64);
-            } else {
-                return false;
-            }
-        }
-        // likeFunc / globFunc of two strings.
-        (fid @ (Fid::like | Fid::glob), [pat, txt]) => {
-            if !is_text(pat) || !is_text(txt) {
-                return false;
-            }
-            let m = if fid == Fid::like {
-                eval::like_match_escape_bytes(
-                    &pat.z,
-                    &txt.z,
-                    None,
-                    env.func_host.is_some_and(|s| s.case_sensitive_like()),
-                )
-            } else {
-                eval::glob_match_bytes(&pat.z, &txt.z)
-            };
-            out.set_int(m as i64);
-        }
-        // absFunc.
-        (Fid::abs, [x]) => {
-            let f = x.flags;
-            if f & MEM_NULL != 0 {
-                out.set_null();
-            } else if f & MEM_INT != 0 {
-                // abs(-9223372036854775808): the general path's error.
-                let Some(a) = x.i.checked_abs() else {
-                    return false;
-                };
-                out.set_int(a);
-            } else if f & MEM_INTREAL != 0 {
-                out.set_real(crate::util::float::abs(x.i as f64) + 0.0);
-            } else if f & MEM_REAL != 0 {
-                out.set_real(crate::util::float::abs(x.r) + 0.0);
-            } else {
-                return false;
-            }
-        }
-        // signFunc of a number.
-        (Fid::sign, [x]) => {
-            let f = x.flags;
-            let r = if f & MEM_NULL != 0 {
-                out.set_null();
-                return true;
-            } else if f & (MEM_INT | MEM_INTREAL) != 0 {
-                x.i as f64
-            } else if f & MEM_REAL != 0 {
-                x.r
-            } else {
-                return false;
-            };
-            out.set_int(if r > 0.0 {
-                1
-            } else if r < 0.0 {
-                -1
-            } else {
-                0
-            });
-        }
-        // typeofFunc.
-        (Fid::r#typeof, [x]) => {
-            let f = x.flags;
-            let t: &[u8] = if f & MEM_NULL != 0 {
-                b"null"
-            } else if f & MEM_INT != 0 {
-                b"integer"
-            } else if f & (MEM_INTREAL | MEM_REAL) != 0 {
-                b"real"
-            } else if f & MEM_STR != 0 {
-                b"text"
-            } else if f & MEM_BLOB != 0 {
-                b"blob"
-            } else {
-                b"null"
-            };
-            out.set_str(t);
-        }
-        // unicodeFunc.
-        (Fid::unicode, [x]) => {
-            let f = x.flags;
-            if f & MEM_NULL != 0 {
-                out.set_null();
-            } else if f & MEM_NUMERIC != 0 {
-                // The first character of a number's (ASCII) text.
-                match number_text(x).first() {
-                    Some(&c) => out.set_int(i64::from(c)),
-                    None => out.set_null(),
-                }
-            } else if f & MEM_STR != 0 {
-                match x.z.first() {
-                    None | Some(0) => out.set_null(),
-                    Some(_) => out.set_int(i64::from(crate::func::utf8_read_first(&x.z))),
-                }
-            } else {
-                return false;
-            }
-        }
-        // instrFunc.
-        (Fid::instr, [h, n]) => {
-            if h.flags & MEM_NULL != 0 || n.flags & MEM_NULL != 0 {
-                out.set_null();
-                return true;
-            }
-            if (h.flags | n.flags) & MEM_ZERO != 0 {
-                return false;
-            }
-            let both_blob = is_plain_blob(h) && is_plain_blob(n);
-            if h.flags & MEM_NUMERIC != 0 {
-                number_text(h);
-            }
-            if n.flags & MEM_NUMERIC != 0 {
-                number_text(n);
-            }
-            out.set_int(crate::func::instr_bytes(&h.z, &n.z, both_blob));
-        }
-        // upperFunc / lowerFunc of an ASCII text (or a number).
-        (fid @ (Fid::upper | Fid::lower), [x]) => {
-            let f = x.flags;
-            if f & MEM_NULL != 0 {
-                out.set_null();
-                return true;
-            }
-            let z: &[u8] = if f & MEM_NUMERIC != 0 {
-                number_text(x)
-            } else if f & MEM_STR != 0 && x.z.is_ascii() {
-                &x.z
-            } else {
-                return false;
-            };
-            set_text_with(out, |o| {
-                if fid == Fid::upper {
-                    o.extend(z.iter().map(u8::to_ascii_uppercase));
-                } else {
-                    o.extend(z.iter().map(u8::to_ascii_lowercase));
-                }
-            });
-        }
-        // quoteFunc.
-        (Fid::quote, [x]) => {
-            let f = x.flags;
-            if f & MEM_NULL != 0 {
-                out.set_str(b"NULL");
-            } else if f & MEM_INT != 0 {
-                let mut buf = [0u8; 20];
-                out.set_str(super::mem::i64_to_text(x.i, &mut buf));
-            } else if f & (MEM_INTREAL | MEM_REAL) != 0 {
-                let r = if f & MEM_INTREAL != 0 {
-                    x.i as f64
-                } else {
-                    x.r
-                };
-                if r.is_finite() {
-                    set_text_with(out, |o| crate::util::fpdecode::real_to_text_into(r, o));
-                } else {
-                    out.set_str(if r < 0.0 { b"-9.0e+999" } else { b"9.0e+999" });
-                }
-            } else if f & MEM_STR != 0 {
-                // The text as a C string (to its first NUL), quotes doubled.
-                let z = &x.z;
-                let end = z.iter().position(|&b| b == 0).unwrap_or(z.len());
-                set_text_with(out, |o| {
-                    o.reserve(end + 2);
-                    o.push(b'\'');
-                    for &b in &z[..end] {
-                        if b == b'\'' {
-                            o.push(b'\'');
-                        }
-                        o.push(b);
-                    }
-                    o.push(b'\'');
-                });
-            } else if is_plain_blob(x) {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                let z = &x.z;
-                set_text_with(out, |o| {
-                    o.reserve(z.len() * 2 + 3);
-                    o.extend_from_slice(b"X'");
-                    for &b in z {
-                        o.push(HEX[(b >> 4) as usize]);
-                        o.push(HEX[(b & 15) as usize]);
-                    }
-                    o.push(b'\'');
-                });
-            } else {
-                return false;
-            }
-        }
-        // trimFunc of a text (or a number, or a blob's bytes).
-        (fid @ (Fid::trim | Fid::ltrim | Fid::rtrim), [x, rest @ ..]) if rest.len() <= 1 => {
-            let set = match rest.first_mut() {
-                None => None,
-                Some(m) => match arg_text(m) {
-                    Some(Some(z)) => Some(z),
-                    Some(None) => {
-                        out.set_null();
-                        return true;
-                    }
-                    None => return false,
-                },
-            };
-            let z = match arg_text(x) {
-                Some(Some(z)) => z,
-                Some(None) => {
-                    out.set_null();
-                    return true;
-                }
-                None => return false,
-            };
-            let (lo, hi) = crate::func::trim_bytes_range(
-                z,
-                set.unwrap_or(b" "),
-                fid != Fid::rtrim,
-                fid != Fid::ltrim,
-            );
-            out.set_str(&z[lo..hi]);
-        }
-        // substrFunc with integer bounds.
-        (Fid::substr | Fid::substring, [x, p1, rest @ ..]) if rest.len() <= 1 => {
-            let p2 = match rest.first() {
-                None => None,
-                Some(m) if m.flags & MEM_NULL != 0 => {
-                    out.set_null();
-                    return true;
-                }
-                Some(m) => Some(match number_int(m) {
-                    Some(i) => i,
-                    None => return false,
-                }),
-            };
-            let p1 = if p1.flags & MEM_NULL != 0 {
-                out.set_null();
-                return true;
-            } else {
-                match number_int(p1) {
-                    Some(i) => i,
-                    None => return false,
-                }
-            };
-            let blob = is_plain_blob(x);
-            let z = match arg_text(x) {
-                Some(Some(z)) => z,
-                Some(None) => {
-                    out.set_null();
-                    return true;
-                }
-                None => return false,
-            };
-            let (blob, lo, hi) = crate::func::substr_bytes_range(z, blob, p1, p2);
-            if blob {
-                out.set_blob(&z[lo..hi]);
-            } else {
-                out.set_str(&z[lo..hi]);
-            }
-        }
-        // roundFunc of a number.
-        (Fid::round, [x, rest @ ..]) if rest.len() <= 1 => {
-            let n = match rest.first() {
-                None => 0,
-                Some(m) if m.flags & MEM_NULL != 0 => {
-                    out.set_null();
-                    return true;
-                }
-                Some(m) => match number_int(m) {
-                    Some(i) => i.clamp(0, 30) as u32,
-                    None => return false,
-                },
-            };
-            let f = x.flags;
-            let r = if f & MEM_NULL != 0 {
-                out.set_null();
-                return true;
-            } else if f & (MEM_INT | MEM_INTREAL) != 0 {
-                x.i as f64
-            } else if f & MEM_REAL != 0 {
-                x.r
-            } else {
-                return false;
-            };
-            let r = crate::func::round_half_away(r, n);
-            // A negative zero result is zero.
-            out.set_real(if r == 0.0 { 0.0 } else { r });
-        }
-        // minmaxFunc / nullifFunc of integers.
-        (fid @ (Fid::min | Fid::max), args) if args.len() >= 2 => {
-            if args.iter().any(|m| m.flags & MEM_NULL != 0) {
-                out.set_null();
-                return true;
-            }
-            if !args.iter().all(|m| m.flags & MEM_INT != 0) {
-                return false;
-            }
-            let it = args.iter().map(|m| m.i);
-            let v = if fid == Fid::min { it.min() } else { it.max() };
-            out.set_int(v.unwrap_or_default());
-        }
-        (Fid::nullif, [a, b]) if a.flags & b.flags & MEM_INT != 0 => {
-            if a.i == b.i {
-                out.set_null();
-            } else {
-                out.set_int(a.i);
-            }
-        }
-        // hexFunc.
-        (Fid::hex, [x]) if x.flags & MEM_NULL == 0 => {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            let Some(Some(z)) = arg_text(x) else {
-                return false;
-            };
-            set_text_with(out, |o| {
-                o.reserve(z.len() * 2);
-                for &b in z {
-                    o.push(HEX[(b >> 4) as usize]);
-                    o.push(HEX[(b & 15) as usize]);
-                }
-            });
-        }
-        // randomFunc.
-        (Fid::random, []) => out.set_int(env.func_host.map_or(0, |s| s.next_random())),
-        _ => return false,
-    }
-    true
-}
-
 /// The number of characters before the first NUL of `z` (lengthFunc's
 /// loop): a byte below 0x80 is one character, and any other byte one
 /// character together with the continuation bytes (10xxxxxx) that follow
 /// it — so a stray continuation byte counts as a character of its own.
 /// Words of ASCII text are skipped eight bytes at a time.
-fn utf8_char_count(z: &[u8]) -> usize {
+pub(crate) fn utf8_char_count(z: &[u8]) -> usize {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
     let mut i = 0;
@@ -1335,6 +858,56 @@ fn utf8_char_count(z: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn instr_bytes_matches_instrfunc_loop() {
+        // instrFunc's loop, as written.
+        let naive = |h: &[u8], n: &[u8], blob: bool| -> i64 {
+            if n.is_empty() {
+                return 1;
+            }
+            let (mut z, mut nh, mut r) = (0usize, h.len(), 1i64);
+            while n.len() <= nh && h[z..z + n.len()] != *n {
+                r += 1;
+                loop {
+                    nh -= 1;
+                    z += 1;
+                    if !(!blob && h.get(z).is_some_and(|&c| c & 0xc0 == 0x80)) {
+                        break;
+                    }
+                }
+            }
+            if n.len() > nh { 0 } else { r }
+        };
+        let hays: [&[u8]; 5] = [
+            b"",
+            b"abcabcab",
+            "\u{e9}a\u{e9}\u{20ac}b\u{e9}".as_bytes(),
+            &[0x80, 0x80, 0x41, 0xc3, 0xa9, 0x41, 0xa9, 0x41],
+            b"aaaaab",
+        ];
+        let needles: [&[u8]; 8] = [
+            b"",
+            b"a",
+            b"b",
+            b"ab",
+            b"ca",
+            &[0xa9],
+            &[0xa9, 0x41],
+            &[0x80],
+        ];
+        for h in hays {
+            for n in needles {
+                for blob in [false, true] {
+                    assert_eq!(
+                        crate::func::instr_bytes(h, n, blob),
+                        naive(h, n, blob),
+                        "{h:?} {n:?} {blob}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn utf8_char_count_matches_bytewise() {
         // lengthFunc's loop, as written.

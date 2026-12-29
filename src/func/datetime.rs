@@ -1490,6 +1490,19 @@ struct PrintfArgs<'a> {
     used: usize,
 }
 
+/// The arguments of SQL `printf()` (`PrintfArguments`: `getIntArg`,
+/// `getDoubleArg`, `getTextArg`), each read once, in order; missing
+/// arguments read as 0 / 0.0 / NULL.
+pub(crate) trait PrintfArgSource<'a> {
+    /// `sqlite3_value_int64` of the next argument.
+    fn int(&mut self) -> i64;
+    /// `sqlite3_value_double` of the next argument.
+    fn double(&mut self) -> f64;
+    /// `sqlite3_value_text` of the next argument as a C string: `None` for
+    /// NULL, else the bytes up to the first NUL.
+    fn text(&mut self) -> Option<Cow<'a, [u8]>>;
+}
+
 impl<'a> PrintfArgs<'a> {
     fn next(&mut self) -> Option<&'a Value> {
         let v = self.args.get(self.used);
@@ -1498,14 +1511,15 @@ impl<'a> PrintfArgs<'a> {
         }
         v
     }
+}
+
+impl<'a> PrintfArgSource<'a> for PrintfArgs<'a> {
     fn int(&mut self) -> i64 {
         self.next().map_or(0, eval::to_int_value)
     }
     fn double(&mut self) -> f64 {
         self.next().map_or(0.0, eval::to_f64)
     }
-    /// `sqlite3_value_text` as a C string: `None` for NULL, else the bytes up
-    /// to the first NUL.
     fn text(&mut self) -> Option<Cow<'a, [u8]>> {
         match self.next() {
             None | Some(Value::Null) => None,
@@ -1575,25 +1589,48 @@ pub fn printf_checked(args: &[Value]) -> Result<Value, PrintfTooBig> {
         return Ok(Value::Null);
     }
     let f = c_bytes(fmt);
-    let mut acc = StrAccum {
-        out: Vec::with_capacity(f.len() + 32),
-        too_big: false,
-    };
     let mut ap = PrintfArgs {
         args: &args[1..],
         used: 0,
     };
-    vappendf(&mut acc, &f, &mut ap);
+    let mut out = Vec::with_capacity(f.len() + 32);
+    printf_into(&f, &mut ap, &mut out, &mut Vec::new())?;
+    Ok(Value::Text(crate::value::Text::from_bytes(out)))
+}
+
+/// The text of SQL `printf()` of the format `f` (a C string, without its
+/// NUL) and the arguments `ap`, appended to `out` (`scratch`: a buffer for
+/// the conversions): `Err(PrintfTooBig)` (with `out` cleared) when it would
+/// exceed `SQLITE_LIMIT_LENGTH`.
+pub(crate) fn printf_into<'a>(
+    f: &[u8],
+    ap: &mut impl PrintfArgSource<'a>,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> Result<(), PrintfTooBig> {
+    let mut acc = StrAccum {
+        out: core::mem::take(out),
+        too_big: false,
+    };
+    vappendf(&mut acc, f, ap, scratch);
+    if scratch.capacity() > 4096 {
+        *scratch = Vec::new();
+    }
+    *out = acc.out;
     if acc.too_big {
         return Err(PrintfTooBig);
     }
-    Ok(Value::Text(crate::value::Text::from_bytes(acc.out)))
+    Ok(())
 }
 
 /// The body of `sqlite3_str_vappendf`.
-fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
+fn vappendf<'a>(
+    acc: &mut StrAccum,
+    f: &[u8],
+    ap: &mut impl PrintfArgSource<'a>,
+    scratch: &mut Vec<u8>,
+) {
     use crate::util::fpdecode::XType;
-    let mut scratch: Vec<u8> = Vec::new();
     let mut i = 0usize;
     while i < f.len() {
         if f[i] != b'%' {
@@ -1742,7 +1779,7 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
         // The rendered field (`bufpt`/`length`), padded to `width` below:
         // built in `scratch` (one buffer for the whole call) or borrowed.
         scratch.clear();
-        let text_arg: Option<Cow<'_, [u8]>>;
+        let text_arg: Option<Cow<'a, [u8]>>;
         let mut chr = [0u8; 4];
         let field: &[u8] = match conv {
             Conv::Decimal { .. } | Conv::Radix | Conv::Pointer | Conv::Ordinal => {
@@ -1843,7 +1880,7 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                     scratch.extend_from_slice(digits);
                     scratch.extend_from_slice(suffix);
                 }
-                &scratch
+                &scratch[..]
             }
             Conv::Float(xtype) => {
                 let realvalue = ap.double();
@@ -1861,7 +1898,7 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                     flag_alternateform,
                     c_thousand,
                     flag_zeropad,
-                    &mut scratch,
+                    scratch,
                 );
                 if upper {
                     for b in scratch.iter_mut() {
@@ -1872,13 +1909,13 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                 }
                 if realvalue.is_nan() {
                     // "NaN" / "null": plain text, space-justified only.
-                    &scratch
+                    &scratch[..]
                 } else if realvalue.is_infinite() && !flag_zeropad {
                     // "-Inf", or "Inf" with any `+`/space prefix flag.
                     if !scratch.starts_with(b"-") && flag_prefix != 0 {
                         scratch.insert(0, flag_prefix);
                     }
-                    &scratch
+                    &scratch[..]
                 } else {
                     let neg = scratch.first() == Some(&b'-');
                     let body = if neg { &scratch[1..] } else { &scratch[..] };
@@ -2069,7 +2106,7 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                 if n > ET_BUFSIZE && !acc.temp_buf(n) {
                     return;
                 }
-                let b = &mut scratch;
+                let b = &mut *scratch;
                 b.reserve(n as usize);
                 if need_quote == 2 {
                     b.extend_from_slice(b"unistr('");
@@ -2111,13 +2148,13 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                 if flag_altform2 && width > 0 {
                     width += continuation_bytes(b);
                 }
-                &scratch
+                &scratch[..]
             }
             Conv::Json { quoted } => {
                 // `%j`/`%J`: the argument as a JSON string literal (without /
                 // with the surrounding quotes; `%J` of NULL is `null`).
                 let i_start = acc.out.len();
-                let j = &mut scratch;
+                let j = &mut *scratch;
                 match ap.text() {
                     None => {
                         if quoted {
@@ -2168,7 +2205,7 @@ fn vappendf(acc: &mut StrAccum, f: &[u8], ap: &mut PrintfArgs) {
                         }
                     }
                 }
-                acc.append(&scratch);
+                acc.append(scratch);
                 if width > 0 && !acc.too_big {
                     let n = (acc.out.len() - i_start) as i64;
                     let mut len = n;

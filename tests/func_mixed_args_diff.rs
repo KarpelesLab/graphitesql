@@ -53,6 +53,14 @@ const VALUES: &[&str] = &[
     "zeroblob(3)",
     "'[1,{\"a\":2}]'",
     "'{\"a\":[1,2],\"b\":\"s\"}'",
+    "'4142'",
+    "' 4a-4B '",
+    "x'f9bfbf'",
+    "x'e282ac41'",
+    "'a'||char(0)||'b'",
+    "-4.5",
+    "'-2.5e1'",
+    "100",
 ];
 
 const UNARY: &[&str] = &[
@@ -88,6 +96,23 @@ const UNARY: &[&str] = &[
     "exp",
     "trunc",
     "degrees",
+    "ceiling",
+    "radians",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "sinh",
+    "cosh",
+    "tanh",
+    "asinh",
+    "acosh",
+    "atanh",
+    "log",
+    "log10",
+    "log2",
 ];
 
 const BINARY: &[&str] = &[
@@ -115,6 +140,8 @@ const BINARY: &[&str] = &[
     "unhex",
     "char",
     "log",
+    "power",
+    "replace",
 ];
 
 const TERNARY: &[&str] = &[
@@ -125,6 +152,8 @@ const TERNARY: &[&str] = &[
     "printf",
     "max",
     "min",
+    "char",
+    "concat",
 ];
 
 fn script() -> String {
@@ -171,6 +200,31 @@ fn script() -> String {
             "SELECT '{f}', p.id, q.id, {f}(p.a, q.r, p.t), {f}(q.t, '.', p.r) FROM w p, w q ORDER BY 2, 3;"
         );
     }
+    // The functions of no argument (random()'s value differs).
+    s.push_str("SELECT pi(), typeof(random()), round(pi(), 3), char(), concat_ws(',', NULL);\n");
+    // A constant argument register converted by one row's call is read by
+    // the next row's (its text form kept, its numeric affinity applied).
+    s.push_str(
+        "SELECT id, replace(a, 1, 2.5), concat(a, 1.5, x'41'), ceil(a) + ceil('2.5'), \
+         unhex(a, 1), trim(a, 1.0), substr(a, '2', 1.0), instr(a, 1) FROM v ORDER BY id;\n",
+    );
+    // printf's conversions over every argument type (each argument read
+    // once, as an integer, a double or a C string).
+    s.push_str(
+        "SELECT id, printf('%d|%s|%f|%q|%Q|%w|%c|%.3s|%5.2f|%x|%!.2s|%-6d|%lld|%g|%e', \
+         a, a, a, a, a, a, a, t, r, a, t, a, r, a, t), format('%s %s %s', a, r, t), \
+         printf(t, a, a), printf('%s%s', t) FROM v ORDER BY id;\n",
+    );
+    // The JSON constructors over every non-blob type (a JSON-subtyped
+    // text is copied as it is), and their errors.
+    s.push_str(
+        "SELECT id, json_object('a', a, 'r', r, 't', t, 'j', json_array(a, r, t), t, CASE WHEN json_valid(t) THEN json(t) END), \
+         json_array(a, r, t, json_object(), json('[1]')), json_object(t, a) FROM v \
+         WHERE typeof(a) <> 'blob' AND t IS NOT NULL ORDER BY id;\n\
+         SELECT json_object(a, 1) FROM v ORDER BY id;\n\
+         SELECT json_array(a) FROM v ORDER BY id;\n\
+         SELECT json_object('k', r) FROM v ORDER BY id;\n",
+    );
     // A function result fed to another, in one expression.
     s.push_str(
         "SELECT id, trim(round(r, 1)), substr(abs(a), 2), json_array(upper(a), hex(r)), \

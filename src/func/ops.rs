@@ -478,7 +478,7 @@ const UTF8_TRANS1: [u8; 64] = [
 /// slice: the character at `*i` (advancing past it), or 0 at the end of the
 /// slice or at a NUL byte (the terminator; `*i` is then left alone).
 #[inline(always)]
-fn utf8_read(z: &[u8], i: &mut usize) -> u32 {
+pub(crate) fn utf8_read(z: &[u8], i: &mut usize) -> u32 {
     let c = match z.get(*i) {
         Some(&b) => u32::from(b),
         None => return 0,

@@ -293,7 +293,7 @@ impl<'v> VdbeExec<'v> {
                     // The function reads the OP_CollSeq before it via
                     // self.pc.
                     self.pc = pc as i32 + 1;
-                    if !tri!(self.function_hot(op, env)) {
+                    if !self.function_native(op, env) && !tri!(self.function_hot(op, env)) {
                         break;
                     }
                 }
@@ -554,7 +554,6 @@ impl<'v> VdbeExec<'v> {
             self.op_stat_call(op, func)?;
         } else if let P4::FuncCtx(def, argc) = &op.p4
             && match super::super::exec_func::call_kind(def.fid) {
-                super::super::exec_func::CallKind::Native => self.function_fast(op, env),
                 super::super::exec_func::CallKind::Plain
                     if super::super::exec_func::plain_call(op, def, *argc, self.p.enc) =>
                 {

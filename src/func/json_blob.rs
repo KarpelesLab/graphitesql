@@ -126,7 +126,7 @@ fn append_control_char(out: &mut Vec<u8>, c: u8) {
 }
 
 /// `jsonAppendString`: `z` as a JSON string literal.
-fn append_string(out: &mut Vec<u8>, z: &[u8]) {
+pub(crate) fn append_string(out: &mut Vec<u8>, z: &[u8]) {
     out.push(b'"');
     for &c in z {
         if is_ok(c) || c == b'\'' {

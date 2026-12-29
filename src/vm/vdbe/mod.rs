@@ -12,6 +12,7 @@ pub mod exec_ddl;
 pub mod exec_func;
 pub mod exec_hook;
 pub mod exec_lock;
+pub(crate) mod exec_native;
 pub mod exec_pragma;
 pub mod exec_sort;
 pub mod exec_vtab;
