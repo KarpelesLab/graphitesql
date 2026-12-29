@@ -505,6 +505,7 @@ impl Mem {
     }
 
     /// Set from a [`Value`] (`sqlite3_bind_*` semantics).
+    #[inline]
     pub fn set_value(&mut self, v: &Value) {
         match v {
             Value::Null => self.set_null(),

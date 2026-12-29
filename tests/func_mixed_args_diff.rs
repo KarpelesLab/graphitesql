@@ -1,0 +1,215 @@
+//! The scalar functions over arguments of every type, differentially
+//! against the `sqlite3` CLI: NULL, integers, reals (`1.5`, `-0.0`, huge),
+//! an integer held in a REAL column (`MEM_IntReal`), numeric and other
+//! texts, blobs and zero-blobs, and JSON. Each function runs on column
+//! registers (one row per argument combination), on literal constants,
+//! and on registers whose text form a previous call already produced, so
+//! the `OP_Function` argument passing (values built from the registers, or
+//! the registers' buffers lent to the call) is checked for every type.
+
+#![cfg(feature = "std")]
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
+
+fn run(bin: &str, script: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut child = Command::new(bin)
+        .arg(":memory:")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let s = script.as_bytes().to_vec();
+    let w = std::thread::spawn(move || {
+        let _ = stdin.write_all(&s);
+    });
+    let out = child.wait_with_output().unwrap();
+    w.join().unwrap();
+    (out.stdout, out.stderr)
+}
+
+/// The argument values (SQL literals).
+const VALUES: &[&str] = &[
+    "NULL",
+    "0",
+    "1",
+    "-7",
+    "9223372036854775807",
+    "1.5",
+    "-0.0",
+    "2.0",
+    "1e300",
+    "'abc'",
+    "' 1.5 '",
+    "'12'",
+    "''",
+    "'\u{20ac} \u{bd}x'",
+    "'x.y.z'",
+    "x'00ff41'",
+    "x''",
+    "zeroblob(3)",
+    "'[1,{\"a\":2}]'",
+    "'{\"a\":[1,2],\"b\":\"s\"}'",
+];
+
+const UNARY: &[&str] = &[
+    "abs",
+    "ceil",
+    "floor",
+    "round",
+    "trim",
+    "ltrim",
+    "rtrim",
+    "upper",
+    "lower",
+    "length",
+    "octet_length",
+    "hex",
+    "quote",
+    "typeof",
+    "unicode",
+    "char",
+    "sign",
+    "sqrt",
+    "likely",
+    "unhex",
+    "json_quote",
+    "json_type",
+    "json_valid",
+    "json_array",
+    "concat",
+    "unistr_quote",
+    "subtype",
+    "zeroblob",
+    "ln",
+    "exp",
+    "trunc",
+    "degrees",
+];
+
+const BINARY: &[&str] = &[
+    "round",
+    "trim",
+    "ltrim",
+    "rtrim",
+    "substr",
+    "instr",
+    "nullif",
+    "max",
+    "min",
+    "coalesce",
+    "ifnull",
+    "concat",
+    "json_array",
+    "printf",
+    "format",
+    "concat_ws",
+    "pow",
+    "mod",
+    "atan2",
+    "like",
+    "glob",
+    "unhex",
+    "char",
+    "log",
+];
+
+const TERNARY: &[&str] = &[
+    "substr",
+    "replace",
+    "iif",
+    "concat_ws",
+    "printf",
+    "max",
+    "min",
+];
+
+fn script() -> String {
+    let mut s = String::from(".mode quote\n.headers off\n");
+    // Column registers: v.a is untyped, v.r has REAL affinity (3 is held
+    // as an IntReal), v.t TEXT affinity (numbers become text).
+    s.push_str("CREATE TABLE v(id INTEGER PRIMARY KEY, a, r REAL, t TEXT);\n");
+    for (i, v) in VALUES.iter().enumerate() {
+        let _ = writeln!(s, "INSERT INTO v VALUES({i}, {v}, {v}, {v});");
+    }
+    s.push_str("INSERT INTO v VALUES(100, 3, 3, 3);\n");
+    s.push_str("CREATE TABLE w AS SELECT * FROM v WHERE id IN (0,1,5,6,9,10,11,12,15,17,100);\n");
+    for f in UNARY {
+        for col in ["a", "r", "t"] {
+            let _ = writeln!(s, "SELECT '{f}', {col}, id, {f}({col}) FROM v ORDER BY id;");
+        }
+        // The text form of a number is kept in the register beside it
+        // (`sqlite3VdbeMemStringify`): a later call reads both.
+        let _ = writeln!(
+            s,
+            "SELECT '{f}2', id, length(a), {f}(a), upper(r), {f}(r) FROM v ORDER BY id;"
+        );
+        for v in VALUES {
+            let _ = writeln!(s, "SELECT '{f}', {f}({v});");
+        }
+    }
+    for f in BINARY {
+        for (x, y) in [("a", "a"), ("r", "a"), ("a", "t"), ("t", "r")] {
+            let _ = writeln!(
+                s,
+                "SELECT '{f}', p.id, q.id, {f}(p.{x}, q.{y}) FROM w p, w q ORDER BY 2, 3;"
+            );
+        }
+        for v in ["1.5", "'abc'", "x'41'", "NULL", "2"] {
+            let _ = writeln!(
+                s,
+                "SELECT '{f}', id, {f}(a, {v}), {f}({v}, r) FROM w ORDER BY id;"
+            );
+        }
+    }
+    for f in TERNARY {
+        let _ = writeln!(
+            s,
+            "SELECT '{f}', p.id, q.id, {f}(p.a, q.r, p.t), {f}(q.t, '.', p.r) FROM w p, w q ORDER BY 2, 3;"
+        );
+    }
+    // A function result fed to another, in one expression.
+    s.push_str(
+        "SELECT id, trim(round(r, 1)), substr(abs(a), 2), json_array(upper(a), hex(r)), \
+         length(trim(t)), nullif(trim(a), a), max(trim(a), r) FROM v ORDER BY id;\n",
+    );
+    s
+}
+
+#[test]
+fn scalar_functions_with_mixed_argument_types_match_sqlite3() {
+    if Command::new("sqlite3").arg("--version").output().is_err() {
+        eprintln!("sqlite3 CLI not found; skipping");
+        return;
+    }
+    let script = script();
+    let (s_out, s_err) = run("sqlite3", &script);
+    let (g_out, g_err) = run(env!("CARGO_BIN_EXE_graphitesql"), &script);
+    let (s_out, g_out) = (
+        String::from_utf8_lossy(&s_out),
+        String::from_utf8_lossy(&g_out),
+    );
+    if s_out != g_out {
+        let (sl, gl): (Vec<&str>, Vec<&str>) = (s_out.lines().collect(), g_out.lines().collect());
+        let i = sl
+            .iter()
+            .zip(&gl)
+            .position(|(a, b)| a != b)
+            .unwrap_or(sl.len().min(gl.len()));
+        panic!(
+            "stdout differs at line {}:\n sqlite3:     {:?}\n graphitesql: {:?}",
+            i + 1,
+            sl.get(i),
+            gl.get(i)
+        );
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&g_err),
+        String::from_utf8_lossy(&s_err),
+        "stderr differs"
+    );
+    assert!(s_out.len() > 10_000);
+}

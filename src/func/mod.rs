@@ -236,51 +236,59 @@ const MAX_BLOB_LEN: usize = 1_000_000_000;
 /// (sqlite's `sha1()` returns the hash as lower-case hex, like its extension).
 const HEX_DIGITS: [u8; 16] = *b"0123456789abcdef";
 
+/// `JSON_SUBTYPE` (json.c): the subtype of JSON values (`'J'`).
+pub const JSON_SUBTYPE: u8 = 74;
+
 /// The calling context of a scalar function (`sqlite3_context`): the
-/// connection services it may reach, which arguments carry the JSON subtype
-/// (`sqlite3_value_subtype(argv[i]) == JSON_SUBTYPE`), and the collating
-/// sequence of a `SQLITE_FUNC_NEEDCOLL` function (`pCtx->pColl`).
+/// connection services it may reach, the subtype of each argument
+/// (`sqlite3_value_subtype(argv[i])`), the collating sequence of a
+/// `SQLITE_FUNC_NEEDCOLL` function (`pCtx->pColl`), and the subtype the
+/// function gives its result (`sqlite3_result_subtype`).
 #[derive(Clone, Default)]
 pub struct ScalarCtx<'a> {
     /// The connection, when one is in scope.
     pub host: Option<&'a dyn crate::vm::vdbe::host::FuncHost>,
-    /// Per argument: whether it carries the JSON subtype (shorter than the
-    /// argument list when the trailing ones do not).
-    pub json_args: &'a [bool],
+    /// Per argument: `sqlite3_value_subtype` (0: none; shorter than the
+    /// argument list when the trailing ones have none).
+    pub arg_subtypes: &'a [u8],
     /// `pCtx->pColl` (BINARY unless the function needs a collation).
     pub coll: crate::value::Collation,
+    /// The result's subtype, set by the function
+    /// (`sqlite3_result_subtype`; 0: none).
+    pub result_subtype: core::cell::Cell<u8>,
+    /// The statement's JSON parse cache (json.c's `JsonCache`).
+    pub(crate) json_cache: Option<&'a json_blob::JsonCache>,
 }
 
 impl ScalarCtx<'_> {
-    /// Whether argument `i` carries the JSON subtype.
+    /// `sqlite3_value_subtype(argv[i])`.
+    #[inline]
+    pub fn arg_subtype(&self, i: usize) -> u8 {
+        self.arg_subtypes.get(i).copied().unwrap_or(0)
+    }
+
+    /// Whether argument `i` carries the JSON subtype
+    /// (`sqlite3_value_subtype(argv[i])==JSON_SUBTYPE`; json.c only looks
+    /// at it for a text value).
+    #[inline]
     pub fn json_arg(&self, i: usize) -> bool {
-        self.json_args.get(i).copied().unwrap_or(false)
+        self.arg_subtype(i) == JSON_SUBTYPE
+    }
+
+    /// `sqlite3_result_subtype(ctx, JSON_SUBTYPE)`.
+    #[inline]
+    pub fn set_json_result(&self) {
+        self.result_subtype.set(JSON_SUBTYPE);
     }
 }
 
-/// Whether the result of `call_scalar_fid(fid, …, args, ctx)` carries the JSON
-/// subtype (`sqlite3_result_subtype(ctx, JSON_SUBTYPE)`): the JSON
-/// constructors and editors, `->`, `json_extract` of several paths, and
-/// `json_extract` of one path that selects an object or array.
-pub fn result_has_json_subtype(fid: Fid, args: &[Value]) -> bool {
-    match fid {
-        Fid::json
-        | Fid::json_quote
-        | Fid::json_array
-        | Fid::json_object
-        | Fid::json_insert
-        | Fid::json_replace
-        | Fid::json_set
-        | Fid::json_patch
-        | Fid::json_remove
-        | Fid::json_array_insert
-        | Fid::arrow => true,
-        Fid::json_extract if args.len() >= 3 => true,
-        Fid::json_extract if args.len() == 2 => {
-            json_blob::extract_is_container_fn(&args[0], &args[1])
-        }
-        _ => false,
+/// The result of a JSON function that ends in `jsonReturnParse`: JSON text
+/// carries the JSON subtype (the JSONB form and a NULL do not).
+fn json_text_result(ctx: &ScalarCtx, v: Value) -> Value {
+    if matches!(v, Value::Text(_)) {
+        ctx.set_json_result();
     }
+    v
 }
 
 /// Call the built-in scalar function `lname` (lower case) with the
@@ -341,28 +349,27 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             if args.len() < 2 {
                 return Err(wrong_arg_count("coalesce"));
             }
-            return Ok(args
-                .iter()
-                .find(|v| !matches!(v, Value::Null))
-                .cloned()
-                .unwrap_or(Value::Null));
+            // sqlite3_result_value: the subtype comes along.
+            return Ok(match args.iter().position(|v| !matches!(v, Value::Null)) {
+                Some(i) => {
+                    ctx.result_subtype.set(ctx.arg_subtype(i));
+                    args[i].clone()
+                }
+                None => Value::Null,
+            });
         }
         Fid::ifnull => {
             arity(lname, args, 2)?;
-            return Ok(if matches!(args[0], Value::Null) {
-                args[1].clone()
-            } else {
-                args[0].clone()
-            });
+            let i = usize::from(matches!(args[0], Value::Null));
+            ctx.result_subtype.set(ctx.arg_subtype(i));
+            return Ok(args[i].clone());
         }
-        // `json_quote(X)` returns a JSON-subtyped argument as-is (it is already
-        // JSON text), and only quotes a value that is *not* JSON. graphite has no
-        // value subtypes, so it decides the subtype from the source expression: a
-        // JSON-producing call (`json`, `json_array`, …) or a single-path
-        // `json_extract` that yields a container (`carries_json_subtype`, runtime).
-        // Anything else falls through to the quoting arm below.
+        // `json_quote(X)` (jsonQuoteFunc) returns a JSON-subtyped text
+        // argument as-is (it is already JSON text), and quotes any other.
         Fid::json_quote if args.len() == 1 && ctx.json_arg(0) => {
-            return json_blob::quote_fn(&args[0], true);
+            let v = json_blob::quote_fn(&args[0], true)?;
+            ctx.set_json_result();
+            return Ok(v);
         }
         _ => {}
     }
@@ -373,7 +380,11 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
         // The JSON operators `->` and `->>` (json.c `jsonExtractFunc`).
         Fid::arrow | Fid::arrow_text => {
             arity(lname, args, 2)?;
-            json::arrow(&v[0], &v[1], lname == "->>")?
+            let (r, subtype) = json::arrow(&v[0], &v[1], lname == "->>", ctx.json_cache)?;
+            if subtype {
+                ctx.set_json_result();
+            }
+            r
         }
         Fid::abs => {
             arity(lname, args, 1)?;
@@ -531,6 +542,8 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             {
                 Value::Null
             } else {
+                // sqlite3_result_value(argv[0]): the subtype comes along.
+                ctx.result_subtype.set(ctx.arg_subtype(0));
                 v[0].clone()
             }
         }
@@ -871,13 +884,9 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             }
         }
         Fid::subtype => {
-            // The value's subtype. graphite has no runtime subtype field, but the
-            // only subtype SQLite exposes here is the JSON subtype (74), which we
-            // decide from the argument's source expression (`carries_json_subtype`,
-            // the same rule the JSON constructors use). Ordinary values → 0.
+            // subtypeFunc: sqlite3_value_subtype(argv[0]).
             arity(lname, args, 1)?;
-            let is_json = ctx.json_arg(0);
-            Value::Integer(if is_json { 74 } else { 0 })
+            Value::Integer(i64::from(ctx.arg_subtype(0)))
         }
         Fid::sign => {
             arity(lname, args, 1)?;
@@ -1079,12 +1088,12 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
         // JSON functions (see `super::json`).
         Fid::json => {
             arity(lname, args, 1)?;
-            json_blob::json_fn(&v[0], false)?
+            json_text_result(ctx, json_blob::json_fn(&v[0], false, ctx.json_cache)?)
         }
         // `jsonb(X)` — the JSONB (binary) form of `json(X)`.
         Fid::jsonb => {
             arity(lname, args, 1)?;
-            json_blob::json_fn(&v[0], true)?
+            json_blob::json_fn(&v[0], true, ctx.json_cache)?
         }
         Fid::json_valid => {
             if v.is_empty() || v.len() > 2 {
@@ -1118,23 +1127,25 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("json_pretty"));
             }
-            json_blob::pretty_fn(v)?
+            json_blob::pretty_fn(v, ctx.json_cache)?
         }
         Fid::json_quote => {
             arity(lname, args, 1)?;
-            json_blob::quote_fn(&v[0], false)?
+            let r = json_blob::quote_fn(&v[0], false)?;
+            ctx.set_json_result();
+            r
         }
         Fid::json_type => {
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("json_type"));
             }
-            json_blob::json_type_fn(v)?
+            json_blob::json_type_fn(v, ctx.json_cache)?
         }
         Fid::json_array_length => {
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("json_array_length"));
             }
-            json_blob::json_array_length_fn(v)?
+            json_blob::json_array_length_fn(v, ctx.json_cache)?
         }
         Fid::json_extract | Fid::jsonb_extract => {
             // SQLite's json_extract is variadic: with fewer than two arguments
@@ -1148,20 +1159,27 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             } else {
                 json_blob::ExtractMode::Plain
             };
-            json_blob::extract_fn(&v[0], &v[1..], mode)?
+            let (r, subtype) = json_blob::extract_fn(&v[0], &v[1..], mode, ctx.json_cache)?;
+            if subtype {
+                ctx.set_json_result();
+            }
+            r
         }
         // `jsonArrayFunc` / `jsonObjectFunc`: the JSON text is built
         // argument by argument (`jsonAppendSqlValue`); the `jsonb_*` forms
         // translate that text to JSONB.
         Fid::json_array | Fid::jsonb_array => {
-            let mut jx = json_blob::JsonOut::default();
+            let mut jx = json_blob::JsonOut::with_capacity(100);
             jx.buf.push(b'[');
             for (i, val) in v.iter().enumerate() {
                 jx.separator();
                 json_blob::append_sql_value(&mut jx, val, ctx.json_arg(i));
             }
             jx.buf.push(b']');
-            json_blob::constructor_result(jx, lname.starts_with("jsonb"))?
+            let r = json_blob::constructor_result(jx, lname.starts_with("jsonb"))?;
+            // jsonArrayFunc sets the subtype on the JSONB form too.
+            ctx.set_json_result();
+            r
         }
         Fid::json_object | Fid::jsonb_object => {
             if !v.len().is_multiple_of(2) {
@@ -1169,7 +1187,7 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                     "json_object() requires an even number of arguments".into(),
                 ));
             }
-            let mut jx = json_blob::JsonOut::default();
+            let mut jx = json_blob::JsonOut::with_capacity(100);
             jx.buf.push(b'{');
             for (i, kv) in v.chunks(2).enumerate() {
                 // A label must be TEXT (this error replaces any pending one).
@@ -1182,7 +1200,10 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                 json_blob::append_sql_value(&mut jx, &kv[1], ctx.json_arg(2 * i + 1));
             }
             jx.buf.push(b'}');
-            json_blob::constructor_result(jx, lname.starts_with("jsonb"))?
+            let r = json_blob::constructor_result(jx, lname.starts_with("jsonb"))?;
+            // jsonObjectFunc sets the subtype on the JSONB form too.
+            ctx.set_json_result();
+            r
         }
         Fid::json_set
         | Fid::json_insert
@@ -1213,7 +1234,16 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             } else {
                 json_blob::EditOp::Replace
             };
-            json_blob::insert_into_blob(v, op, |i| ctx.json_arg(i), lname.starts_with("jsonb"))?
+            json_text_result(
+                ctx,
+                json_blob::insert_into_blob(
+                    v,
+                    op,
+                    |i| ctx.json_arg(i),
+                    lname.starts_with("jsonb"),
+                    ctx.json_cache,
+                )?,
+            )
         }
         Fid::json_array_insert | Fid::jsonb_array_insert => {
             if v.is_empty() {
@@ -1224,22 +1254,32 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                     "json_array_insert() needs an odd number of arguments".into(),
                 ));
             }
-            json_blob::insert_into_blob(
-                v,
-                json_blob::EditOp::ArrayInsert,
-                |i| ctx.json_arg(i),
-                lname.starts_with("jsonb"),
-            )?
+            json_text_result(
+                ctx,
+                json_blob::insert_into_blob(
+                    v,
+                    json_blob::EditOp::ArrayInsert,
+                    |i| ctx.json_arg(i),
+                    lname.starts_with("jsonb"),
+                    ctx.json_cache,
+                )?,
+            )
         }
         Fid::json_remove | Fid::jsonb_remove => {
             if v.is_empty() {
                 return Err(Error::Error("json_remove() requires a document".into()));
             }
-            json_blob::remove(v, lname.starts_with("jsonb"))?
+            json_text_result(
+                ctx,
+                json_blob::remove(v, lname.starts_with("jsonb"), ctx.json_cache)?,
+            )
         }
         Fid::json_patch | Fid::jsonb_patch => {
             arity(lname, args, 2)?;
-            json_blob::patch(&v[0], &v[1], lname.starts_with("jsonb"))?
+            json_text_result(
+                ctx,
+                json_blob::patch(&v[0], &v[1], lname.starts_with("jsonb"), ctx.json_cache)?,
+            )
         }
         // Arbitrary-precision decimal arithmetic (SQLite's `decimal` extension).
         // `decimal(X [, N])` / `decimal_exp(X [, N])`: an optional N rounds to

@@ -20,6 +20,7 @@ use super::json::{
 use crate::error::{Error, Result};
 use crate::value::Value;
 use alloc::borrow::Cow;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -48,6 +49,24 @@ pub(crate) struct JsonOut {
 }
 
 impl JsonOut {
+    /// An empty string with room for `n` bytes (json.c's `JsonString`
+    /// starts in its 100-byte `zSpace[]`).
+    pub(crate) fn with_capacity(n: usize) -> Self {
+        JsonOut {
+            buf: Vec::with_capacity(n),
+            ..JsonOut::default()
+        }
+    }
+
+    /// The text of the JSONB element `b[i]` will need about this many
+    /// bytes: its size, plus some for the quotes and separators of a
+    /// container's elements.
+    fn capacity_for(b: &[u8], i: usize) -> usize {
+        let (n, sz) = header(b, i);
+        let total = n + sz;
+        (total + total / 2 + 8).min(b.len() * 2 + 8)
+    }
+
     fn has_err(&self) -> bool {
         self.malformed || self.too_deep || self.err.is_some()
     }
@@ -372,7 +391,7 @@ pub(crate) fn text5_to_json(z: &[u8]) -> Vec<u8> {
 /// The JSON text of a whole blob (`jsonReturnParse` /
 /// `jsonReturnTextJsonFromBlob`), or the error it reports.
 pub(crate) fn blob_text(b: &[u8]) -> Result<Vec<u8>> {
-    let mut out = JsonOut::default();
+    let mut out = JsonOut::with_capacity(JsonOut::capacity_for(b, 0));
     translate_to_text(b, 0, &mut out, &mut 0);
     out.finish()
 }
@@ -983,7 +1002,8 @@ fn is_4hex(z: &[u8], k: usize) -> bool {
 /// `jsonb_*` constructor built (`jsonTranslateTextToBlob`), keeping
 /// whatever it appended before a syntax error.
 struct TextToBlob<'a> {
-    /// The text, NUL-terminated.
+    /// The text (read as NUL-terminated: [`at`](Self::at) is 0 past its
+    /// end).
     z: &'a [u8],
     out: Vec<u8>,
     depth: usize,
@@ -1073,7 +1093,7 @@ impl TextToBlob<'_> {
     /// One `jsonTranslateTextToBlob` step at `i`: the index past the
     /// value, `0` at the end of the text, or a negative code.
     fn step(&mut self, mut i: usize) -> i64 {
-        let n_json = self.z.len() - 1;
+        let n_json = self.z.len();
         loop {
             let c = self.at(i);
             match c {
@@ -1574,18 +1594,9 @@ impl TextToBlob<'_> {
 /// damaged blob, whatever JSONB the translation produced before it
 /// stopped.
 pub(crate) fn text_to_blob(text: &[u8]) -> Vec<u8> {
-    let z = nul_terminated(text);
-    let mut t = TextToBlob::new(&z);
+    let mut t = TextToBlob::new(text);
     t.step(0);
     t.out
-}
-
-/// `text` with the NUL terminator the translation reads up to.
-fn nul_terminated(text: &[u8]) -> Vec<u8> {
-    let mut z = Vec::with_capacity(text.len() + 1);
-    z.extend_from_slice(text);
-    z.push(0);
-    z
 }
 
 impl<'a> TextToBlob<'a> {
@@ -1830,16 +1841,62 @@ impl GroupText {
 
 /// `sqlite3_value_text` of a path argument: the model text (for messages)
 /// and its bytes up to the first NUL; `None` for NULL.
-fn path_arg(v: &Value) -> Option<(String, Vec<u8>)> {
-    if matches!(v, Value::Null) {
-        return None;
+fn path_arg(v: &Value) -> Option<(PathText<'_>, Cow<'_, [u8]>)> {
+    let b: Cow<'_, [u8]> = match v {
+        Value::Null => return None,
+        // `jtext` then `text_bytes` give back the SQL bytes of a text or
+        // a blob: they are borrowed.
+        Value::Text(t) => Cow::Borrowed(t.as_bytes()),
+        Value::Blob(b) => Cow::Borrowed(b),
+        other => Cow::Owned(super::json::text_bytes(&super::json::jtext(other)).into_owned()),
+    };
+    let b = match b.iter().position(|&c| c == 0) {
+        None => b,
+        Some(n) => match b {
+            Cow::Borrowed(x) => Cow::Borrowed(&x[..n]),
+            Cow::Owned(mut x) => {
+                x.truncate(n);
+                Cow::Owned(x)
+            }
+        },
+    };
+    Some((PathText(v), b))
+}
+
+/// The text of a path argument, for an error message (`jtext`, built
+/// only when an error needs it).
+#[derive(Clone, Copy)]
+struct PathText<'a>(&'a Value);
+
+impl PathText<'_> {
+    fn text(self) -> String {
+        super::json::jtext(self.0)
     }
-    let z = super::json::jtext(v);
-    let mut b = super::json::text_bytes(&z).into_owned();
-    if let Some(n) = b.iter().position(|&c| c == 0) {
-        b.truncate(n);
+}
+
+/// The abbreviated PATH forms of `->` / `->>` (jsonExtractFunc,
+/// JSON_ABPATH), after the `$`, of the path argument's text `z` (to its
+/// first NUL), as the text to put before and after `z`: an INTEGER is
+/// `[N]` (`[#N]` when negative); text that is all alphanumerics and `_`
+/// (the empty text too) is `.TEXT`; `[...]` (three bytes at least) is
+/// itself; anything else is the quoted label `."TEXT"`.
+fn arrow_path_affixes(integer: bool, z: &[u8]) -> (&'static [u8], &'static [u8]) {
+    if integer {
+        (
+            if z.first() == Some(&b'-') {
+                b"[#"
+            } else {
+                b"["
+            },
+            b"]",
+        )
+    } else if z.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_') {
+        (b".", b"")
+    } else if z.len() >= 3 && z[0] == b'[' && z[z.len() - 1] == b']' {
+        (b"", b"")
+    } else {
+        (b".\"", b"\"")
     }
-    Some((z, b))
 }
 
 /// How [`extract`] returns a single result (`jsonExtractFunc`'s flags).
@@ -1856,39 +1913,61 @@ pub(crate) enum ExtractMode {
 }
 
 /// `jsonExtractFunc` over the JSONB `b` (`json_extract`,
-/// `jsonb_extract`, `->`, `->>`).
-pub(crate) fn extract(b: &[u8], paths: &[Value], mode: ExtractMode) -> Result<Value> {
+/// `jsonb_extract`, `->`, `->>`), and whether the result carries the JSON
+/// subtype (json.c's `sqlite3_result_subtype(ctx, JSON_SUBTYPE)`: `->`
+/// of a found element, `json_extract` of one path that selects an array
+/// or object, and `json_extract` of several paths).
+pub(crate) fn extract(b: &[u8], paths: &[Value], mode: ExtractMode) -> Result<(Value, bool)> {
     let ab_path = matches!(mode, ExtractMode::Json | ExtractMode::Sql);
     let multi = paths.len() > 1;
-    let mut jx = JsonOut::default();
+    let mut jx = if multi {
+        JsonOut::with_capacity(100)
+    } else {
+        JsonOut::default()
+    };
     if multi {
         jx.buf.push(b'[');
     }
     for p in paths {
         let Some((z, zb)) = path_arg(p) else {
-            return Ok(Value::Null);
+            return Ok((Value::Null, false));
         };
         let mut st = Lookup::default();
         let r = if zb.first() == Some(&b'$') {
             lookup(b, 0, &zb[1..], 0, &mut st)
         } else if ab_path {
-            let full = super::json::arrow_path(p);
-            let fb = super::json::text_bytes(&full).into_owned();
-            lookup(b, 0, fb.get(1..).unwrap_or_default(), 0, &mut st)
+            // The path after its `$`, built on the stack when it is short.
+            let (pre, post) = arrow_path_affixes(matches!(p, Value::Integer(_)), &zb);
+            let n = pre.len() + zb.len() + post.len();
+            let mut small = [0u8; 64];
+            let mut big = Vec::new();
+            let tail: &mut [u8] = if n <= small.len() {
+                &mut small[..n]
+            } else {
+                big.resize(n, 0);
+                &mut big
+            };
+            tail[..pre.len()].copy_from_slice(pre);
+            tail[pre.len()..pre.len() + zb.len()].copy_from_slice(&zb);
+            tail[pre.len() + zb.len()..].copy_from_slice(post);
+            lookup(b, 0, tail, 0, &mut st)
         } else {
-            return Err(lookup_error(LookupErr::PathError, &z));
+            return Err(lookup_error(LookupErr::PathError, &z.text()));
         };
         match r {
             Ok(j) => {
                 if !multi {
                     return match mode {
                         ExtractMode::Json => {
-                            let mut o = JsonOut::default();
+                            let mut o = JsonOut::with_capacity(JsonOut::capacity_for(b, j));
                             translate_to_text(b, j, &mut o, &mut 0);
-                            Ok(text_value(o.finish()?))
+                            Ok((text_value(o.finish()?), true))
                         }
-                        ExtractMode::Blob => return_from_blob(b, j, 2),
-                        _ => return_from_blob(b, j, 1),
+                        ExtractMode::Blob => Ok((return_from_blob(b, j, 2)?, false)),
+                        ExtractMode::Plain => {
+                            Ok((return_from_blob(b, j, 1)?, b[j] & 0x0f >= JSONB_ARRAY))
+                        }
+                        ExtractMode::Sql => Ok((return_from_blob(b, j, 1)?, false)),
                     };
                 }
                 jx.separator();
@@ -1896,16 +1975,17 @@ pub(crate) fn extract(b: &[u8], paths: &[Value], mode: ExtractMode) -> Result<Va
             }
             Err(LookupErr::NotFound) => {
                 if !multi {
-                    return Ok(Value::Null);
+                    return Ok((Value::Null, false));
                 }
                 jx.separator();
                 jx.buf.extend_from_slice(b"null");
             }
-            Err(e) => return Err(lookup_error(e, &z)),
+            Err(e) => return Err(lookup_error(e, &z.text())),
         }
     }
     jx.buf.push(b']');
-    constructor_result(jx, mode == ExtractMode::Blob)
+    let blob = mode == ExtractMode::Blob;
+    Ok((constructor_result(jx, blob)?, !blob))
 }
 
 /// `json(B)` / `jsonb(B)` (`jsonReturnParse`): the text rendering, or the
@@ -1927,14 +2007,14 @@ fn lookup_path(b: &[u8], p: &Value, bare_is_error: bool) -> Result<Option<Option
     let tail: &[u8] = if zb.first() == Some(&b'$') {
         &zb[1..]
     } else if bare_is_error {
-        return Err(lookup_error(LookupErr::PathError, &z));
+        return Err(lookup_error(LookupErr::PathError, &z.text()));
     } else {
         b"@"
     };
     match lookup(b, 0, tail, 0, &mut Lookup::default()) {
         Ok(i) => Ok(Some(Some(i))),
         Err(LookupErr::NotFound) => Ok(Some(None)),
-        Err(e) => Err(lookup_error(e, &z)),
+        Err(e) => Err(lookup_error(e, &z.text())),
     }
 }
 
@@ -1962,18 +2042,6 @@ pub(crate) fn json_array_length(b: &[u8], path: Option<&Value>) -> Result<Value>
         },
     };
     Ok(Value::Integer(array_length(b, i)))
-}
-
-/// Whether `json_extract(B, PATH)` returns a container (JSON subtype).
-pub(crate) fn extract_is_container(b: &[u8], p: &Value) -> bool {
-    let Some((_, zb)) = path_arg(p) else {
-        return false;
-    };
-    if zb.first() != Some(&b'$') {
-        return false;
-    }
-    matches!(lookup(b, 0, &zb[1..], 0, &mut Lookup::default()),
-        Ok(j) if b[j] & 0x0f >= JSONB_ARRAY)
 }
 
 // ---------------------------------------------------------------------
@@ -2457,8 +2525,15 @@ pub(crate) struct ParsedText {
 /// `jsonConvertTextToBlob`: the JSONB of the JSON text `text` (read up to
 /// its first NUL), or the byte offset of the syntax error (`iErr`).
 pub(crate) fn parse_text(text: &[u8]) -> core::result::Result<ParsedText, usize> {
-    let z = nul_terminated(text);
-    let mut t = TextToBlob::new(&z);
+    parse_text_into(text, Vec::new())
+}
+
+/// [`parse_text`], building the JSONB in the allocation of `buf`.
+fn parse_text_into(text: &[u8], mut buf: Vec<u8>) -> core::result::Result<ParsedText, usize> {
+    buf.clear();
+    buf.reserve(text.len());
+    let mut t = TextToBlob::new(text);
+    t.out = buf;
     let i = t.step(0);
     if i <= 0 {
         return Err(t.i_err);
@@ -2489,21 +2564,138 @@ pub(crate) fn arg_text(v: &Value) -> Cow<'_, [u8]> {
     }
 }
 
+/// `JSON_CACHE_SIZE`: the parses a [`JsonCache`] keeps.
+const JSON_CACHE_SIZE: usize = 4;
+
+/// json.c's `JsonCache` (the statement's `JSON_CACHE_ID` auxdata): the
+/// JSONB of the last JSON texts the statement's JSON functions parsed,
+/// oldest first, so that a document read by several functions (or
+/// several times) is converted once.
+#[derive(Default)]
+pub(crate) struct JsonCache {
+    a: core::cell::RefCell<Vec<CacheEntry>>,
+}
+
+/// `a == b`, compared eight bytes at a time in line (the documents of a
+/// column are often the same length, and differ early).
+#[inline]
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    ca.iter()
+        .zip(cb)
+        .all(|(x, y)| u64::from_ne_bytes(*x) == u64::from_ne_bytes(*y))
+        && ra == rb
+}
+
+/// One [`JsonCache`] line: the text and its JSONB.
+struct CacheEntry {
+    text: Vec<u8>,
+    blob: Rc<Vec<u8>>,
+}
+
+impl JsonCache {
+    /// Drop every entry (`jsonCacheDelete`).
+    pub(crate) fn clear(&self) {
+        let mut a = self.a.borrow_mut();
+        if !a.is_empty() {
+            a.clear();
+        }
+    }
+
+    /// `jsonCacheSearch`: the cached JSONB of `z`, made the most recently
+    /// used entry.
+    fn search(&self, z: &[u8]) -> Option<Rc<Vec<u8>>> {
+        let mut a = self.a.borrow_mut();
+        let i = a.iter().position(|e| same_bytes(&e.text, z))?;
+        let e = a.remove(i);
+        let blob = Rc::clone(&e.blob);
+        a.push(e);
+        Some(blob)
+    }
+
+    /// `jsonConvertTextToBlob` + `jsonCacheInsert`: the JSONB of the text
+    /// `z`, which joins the cache (the least recently used entry, whose
+    /// allocations are reused, leaves it when it is full); `None` when
+    /// it does not parse.
+    fn parse(&self, z: &[u8]) -> Option<Rc<Vec<u8>>> {
+        let mut a = self.a.borrow_mut();
+        let mut e = if a.len() >= JSON_CACHE_SIZE {
+            a.remove(0)
+        } else {
+            CacheEntry {
+                text: Vec::new(),
+                blob: Rc::new(Vec::new()),
+            }
+        };
+        match Rc::get_mut(&mut e.blob) {
+            // No caller holds the evicted JSONB: convert into its buffer.
+            Some(slot) => *slot = parse_text_into(z, core::mem::take(slot)).ok()?.blob,
+            None => e.blob = Rc::new(parse_text(z).ok()?.blob),
+        }
+        e.text.clear();
+        e.text.extend_from_slice(z);
+        let blob = Rc::clone(&e.blob);
+        a.push(e);
+        Some(blob)
+    }
+}
+
+/// The JSONB of a document argument ([`doc_arg`]): the argument's own
+/// bytes, a conversion, or a [`JsonCache`] entry.
+pub(crate) enum Doc<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+    Shared(Rc<Vec<u8>>),
+}
+
+impl core::ops::Deref for Doc<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Doc::Borrowed(b) => b,
+            Doc::Owned(b) => b,
+            Doc::Shared(b) => b,
+        }
+    }
+}
+
+impl Doc<'_> {
+    /// The JSONB, owned.
+    fn into_owned(self) -> Vec<u8> {
+        match self {
+            Doc::Borrowed(b) => b.to_vec(),
+            Doc::Owned(b) => b,
+            Doc::Shared(b) => Rc::try_unwrap(b).unwrap_or_else(|b| b.to_vec()),
+        }
+    }
+}
+
 /// `jsonParseFuncArg`: the JSONB of a document argument (`None` for NULL)
 /// — a blob `jsonArgIsJsonb` takes as is, anything else its text
 /// converted (`jsonConvertTextToBlob`), `malformed JSON` when it does not
-/// parse.
-pub(crate) fn doc_arg(v: &Value) -> Result<Option<Cow<'_, [u8]>>> {
+/// parse. A text argument is looked up in, and its conversion added to,
+/// the statement's `cache`.
+pub(crate) fn doc_arg<'a>(v: &'a Value, cache: Option<&JsonCache>) -> Result<Option<Doc<'a>>> {
     match v {
         Value::Null => Ok(None),
-        Value::Blob(b) if jsonb_arg_is_jsonb(b) => Ok(Some(Cow::Borrowed(b))),
+        Value::Blob(b) if jsonb_arg_is_jsonb(b) => Ok(Some(Doc::Borrowed(b))),
+        Value::Text(t) if cache.is_some() && !t.as_bytes().is_empty() => {
+            let z = t.as_bytes();
+            match cache.and_then(|c| c.search(z).or_else(|| c.parse(z))) {
+                Some(b) => Ok(Some(Doc::Shared(b))),
+                None => Err(malformed()),
+            }
+        }
         other => {
             let z = arg_text(other);
             if z.is_empty() {
                 return Err(malformed());
             }
             match parse_text(&z) {
-                Ok(p) => Ok(Some(Cow::Owned(p.blob))),
+                Ok(p) => Ok(Some(Doc::Owned(p.blob))),
                 Err(_) => Err(malformed()),
             }
         }
@@ -2511,8 +2703,8 @@ pub(crate) fn doc_arg(v: &Value) -> Result<Option<Cow<'_, [u8]>>> {
 }
 
 /// [`doc_arg`], owned (for the editors).
-fn doc_blob(v: &Value) -> Result<Option<Vec<u8>>> {
-    Ok(doc_arg(v)?.map(Cow::into_owned))
+fn doc_blob(v: &Value, cache: Option<&JsonCache>) -> Result<Option<Vec<u8>>> {
+    Ok(doc_arg(v, cache)?.map(Doc::into_owned))
 }
 
 /// `jsonFunctionArgToBlob`: the JSONB of a value argument.
@@ -2584,6 +2776,7 @@ pub(crate) fn insert_into_blob(
     op: EditOp,
     subtype: impl Fn(usize) -> bool,
     jsonb: bool,
+    cache: Option<&JsonCache>,
 ) -> Result<Value> {
     let e_edit = match op {
         EditOp::Replace => JEDIT_REPL,
@@ -2591,7 +2784,7 @@ pub(crate) fn insert_into_blob(
         EditOp::Set => JEDIT_SET,
         EditOp::ArrayInsert => JEDIT_AINS,
     };
-    let Some(b) = doc_blob(&args[0])? else {
+    let Some(b) = doc_blob(&args[0], cache)? else {
         return Ok(Value::Null);
     };
     let mut p = JParse::new(b);
@@ -2602,7 +2795,7 @@ pub(crate) fn insert_into_blob(
             continue;
         };
         if zb.first() != Some(&b'$') {
-            return Err(lookup_error(LookupErr::PathError, &z));
+            return Err(lookup_error(LookupErr::PathError, &z.text()));
         }
         let ax = value_blob(&args[i + 1], subtype(i + 1))?;
         let rc: core::result::Result<usize, EditErr> = if zb.len() == 1 {
@@ -2625,7 +2818,7 @@ pub(crate) fn insert_into_blob(
         };
         match rc {
             Ok(_) | Err(EditErr::Lookup(LookupErr::NotFound)) => {}
-            Err(e) => return Err(edit_error(e, &z)),
+            Err(e) => return Err(edit_error(e, &z.text())),
         }
         i += 2;
     }
@@ -2633,8 +2826,8 @@ pub(crate) fn insert_into_blob(
 }
 
 /// `jsonRemoveFunc` (`json_remove` / `jsonb_remove`).
-pub(crate) fn remove(args: &[Value], jsonb: bool) -> Result<Value> {
-    let Some(b) = doc_blob(&args[0])? else {
+pub(crate) fn remove(args: &[Value], jsonb: bool, cache: Option<&JsonCache>) -> Result<Value> {
+    let Some(b) = doc_blob(&args[0], cache)? else {
         return Ok(Value::Null);
     };
     let mut p = JParse::new(b);
@@ -2643,7 +2836,7 @@ pub(crate) fn remove(args: &[Value], jsonb: bool) -> Result<Value> {
             return Ok(Value::Null);
         };
         if zb.first() != Some(&b'$') {
-            return Err(lookup_error(LookupErr::PathError, &z));
+            return Err(lookup_error(LookupErr::PathError, &z.text()));
         }
         if zb.len() == 1 {
             return Ok(Value::Null);
@@ -2652,7 +2845,7 @@ pub(crate) fn remove(args: &[Value], jsonb: bool) -> Result<Value> {
         p.delta = 0;
         match p.lookup_step(0, &zb[1..], b'$', 0) {
             Ok(_) | Err(EditErr::Lookup(LookupErr::NotFound)) => {}
-            Err(e) => return Err(edit_error(e, &z)),
+            Err(e) => return Err(edit_error(e, &z.text())),
         }
     }
     return_parse(p.b, jsonb)
@@ -2805,11 +2998,16 @@ fn merge_patch(
 }
 
 /// `jsonPatchFunc` (`json_patch` / `jsonb_patch`).
-pub(crate) fn patch(target: &Value, p: &Value, jsonb: bool) -> Result<Value> {
-    let Some(tb) = doc_blob(target)? else {
+pub(crate) fn patch(
+    target: &Value,
+    p: &Value,
+    jsonb: bool,
+    cache: Option<&JsonCache>,
+) -> Result<Value> {
+    let Some(tb) = doc_blob(target, cache)? else {
         return Ok(Value::Null);
     };
-    let Some(pb) = doc_blob(p)? else {
+    let Some(pb) = doc_blob(p, cache)? else {
         return Ok(Value::Null);
     };
     let mut t = JParse::new(tb);
@@ -2879,7 +3077,7 @@ fn pretty_text(b: &[u8], i: usize, out: &mut JsonOut, indent: &[u8], level: &mut
 pub(crate) fn pretty(b: &[u8], indent: Option<&Value>) -> Result<Value> {
     let ind = match indent.and_then(path_arg) {
         Some((_, zb)) => zb,
-        None => b"    ".to_vec(),
+        None => Cow::Borrowed(&b"    "[..]),
     };
     let mut out = JsonOut::default();
     pretty_text(b, 0, &mut out, &ind, &mut 0);
@@ -2891,25 +3089,25 @@ pub(crate) fn pretty(b: &[u8], indent: Option<&Value>) -> Result<Value> {
 // ---------------------------------------------------------------------
 
 /// `json(X)` / `jsonb(X)` (`jsonRemoveFunc` with one argument).
-pub(crate) fn json_fn(v: &Value, jsonb: bool) -> Result<Value> {
-    match doc_arg(v)? {
+pub(crate) fn json_fn(v: &Value, jsonb: bool, cache: Option<&JsonCache>) -> Result<Value> {
+    match doc_arg(v, cache)? {
         None => Ok(Value::Null),
-        Some(Cow::Owned(b)) if jsonb => Ok(Value::Blob(b)),
+        Some(Doc::Owned(b)) if jsonb => Ok(Value::Blob(b)),
         Some(b) => json_func(&b, jsonb),
     }
 }
 
 /// `json_type(X [, PATH])` (`jsonTypeFunc`).
-pub(crate) fn json_type_fn(v: &[Value]) -> Result<Value> {
-    match doc_arg(&v[0])? {
+pub(crate) fn json_type_fn(v: &[Value], cache: Option<&JsonCache>) -> Result<Value> {
+    match doc_arg(&v[0], cache)? {
         None => Ok(Value::Null),
         Some(b) => json_type(&b, v.get(1)),
     }
 }
 
 /// `json_array_length(X [, PATH])` (`jsonArrayLengthFunc`).
-pub(crate) fn json_array_length_fn(v: &[Value]) -> Result<Value> {
-    match doc_arg(&v[0])? {
+pub(crate) fn json_array_length_fn(v: &[Value], cache: Option<&JsonCache>) -> Result<Value> {
+    match doc_arg(&v[0], cache)? {
         None => Ok(Value::Null),
         Some(b) => json_array_length(&b, v.get(1)),
     }
@@ -2917,25 +3115,23 @@ pub(crate) fn json_array_length_fn(v: &[Value]) -> Result<Value> {
 
 /// `json_extract` / `jsonb_extract` / `->` / `->>` (`jsonExtractFunc`);
 /// `paths` holds at least one path.
-pub(crate) fn extract_fn(doc: &Value, paths: &[Value], mode: ExtractMode) -> Result<Value> {
-    match doc_arg(doc)? {
-        None => Ok(Value::Null),
+/// The flag is whether the result carries the JSON subtype (see
+/// [`extract`]).
+pub(crate) fn extract_fn(
+    doc: &Value,
+    paths: &[Value],
+    mode: ExtractMode,
+    cache: Option<&JsonCache>,
+) -> Result<(Value, bool)> {
+    match doc_arg(doc, cache)? {
+        None => Ok((Value::Null, false)),
         Some(b) => extract(&b, paths, mode),
     }
 }
 
-/// Whether `json_extract(X, PATH)` returns a container (and so carries
-/// the JSON subtype).
-pub(crate) fn extract_is_container_fn(doc: &Value, p: &Value) -> bool {
-    match doc_arg(doc) {
-        Ok(Some(b)) => extract_is_container(&b, p),
-        _ => false,
-    }
-}
-
 /// `json_pretty(X [, INDENT])` (`jsonPrettyFunc`).
-pub(crate) fn pretty_fn(v: &[Value]) -> Result<Value> {
-    match doc_arg(&v[0])? {
+pub(crate) fn pretty_fn(v: &[Value], cache: Option<&JsonCache>) -> Result<Value> {
+    match doc_arg(&v[0], cache)? {
         None => Ok(Value::Null),
         Some(b) => pretty(&b, v.get(1)),
     }
@@ -2944,7 +3140,10 @@ pub(crate) fn pretty_fn(v: &[Value]) -> Result<Value> {
 /// `json_quote(X)` (`jsonQuoteFunc`); `subtype`: X carries the JSON
 /// subtype.
 pub(crate) fn quote_fn(v: &Value, subtype: bool) -> Result<Value> {
-    let mut out = JsonOut::default();
+    let mut out = JsonOut::with_capacity(match v {
+        Value::Text(t) => t.byte_len() + 2,
+        _ => 24,
+    });
     if let Some(e) = append_sql_value(&mut out, v, subtype) {
         return Err(e);
     }

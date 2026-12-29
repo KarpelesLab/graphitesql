@@ -212,6 +212,9 @@ pub struct ExecState {
     pub(crate) fn_args: Vec<Value>,
     /// Spare allocations for the text and blob values of `fn_args`.
     pub(crate) fn_bufs: Vec<Vec<u8>>,
+    /// The JSON functions' parse cache (json.c's `JSON_CACHE_ID`
+    /// auxdata).
+    pub(crate) json_cache: crate::func::json_blob::JsonCache,
     // --- aggregates area (exec_agg) ---
     /// Aggregate contexts (`MEM_Agg`) by accumulator register.
     pub(crate) agg_ctx: Vec<Option<super::exec_agg::AggCtx>>,
@@ -699,6 +702,8 @@ impl ExecState {
         }
         self.hook.pre_update = None;
         self.vtab.reset();
+        // The JSON cache is the statement run's (an auxdata).
+        self.json_cache.clear();
     }
 }
 

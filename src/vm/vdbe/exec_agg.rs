@@ -26,7 +26,7 @@ use crate::error::{Error, Result};
 use crate::func::agg::GroupConcat;
 use crate::func::agg::{DecimalSumAcc, PercentileAcc, SumState};
 use crate::value::Value;
-use crate::vm::codegen::func::{SQLITE_FUNC_WINDOW, SQLITE_RESULT_SUBTYPE};
+use crate::vm::codegen::func::SQLITE_FUNC_WINDOW;
 use crate::vm::opcodes::*;
 use crate::vm::schema::{CollSeq, FuncDef};
 use alloc::vec::Vec;
@@ -674,10 +674,10 @@ impl VdbeExec<'_> {
             ..Mem::default()
         };
         out.z.clear();
+        // The result keeps the subtype the function gave it (min() / max()
+        // return their best argument with sqlite3_result_value, subtype
+        // included).
         ctx.value(&mut out, op.p3 == 0)?;
-        if def.func_flags & SQLITE_RESULT_SUBTYPE == 0 {
-            out.flags &= !MEM_SUBTYPE;
-        }
         if op.p3 != 0 {
             // OP_AggValue (sqlite3VdbeMemAggValue): the context lives on.
             self.a_mem[op.p3 as usize] = out;

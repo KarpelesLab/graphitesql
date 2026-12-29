@@ -1475,47 +1475,20 @@ fn json5_unicode_ws(z: &[u8]) -> usize {
 /// operand (a JSON path, a bare object label, or an integer array index). With
 /// `as_text` (the `->>` form) the result is the SQL value at the path; otherwise
 /// (`->`) it is that node re-rendered as JSON text. NULL doc or a missing path
-/// yields SQL NULL.
-pub fn arrow(doc: &Value, path_arg: &Value, as_text: bool) -> crate::Result<Value> {
+/// yields SQL NULL. The flag is whether the result carries the JSON subtype
+/// (`->` of a found element).
+pub(crate) fn arrow(
+    doc: &Value,
+    path_arg: &Value,
+    as_text: bool,
+    cache: Option<&super::json_blob::JsonCache>,
+) -> crate::Result<(Value, bool)> {
     let mode = if as_text {
         super::json_blob::ExtractMode::Sql
     } else {
         super::json_blob::ExtractMode::Json
     };
-    super::json_blob::extract_fn(doc, core::slice::from_ref(path_arg), mode)
-}
-
-/// Normalize an `->`/`->>` right operand into a JSON path: an integer is an array
-/// index (a non-negative integer is `$[n]`; a negative integer `-k` is the
-/// end-relative `$[#-k]`, matching SQLite), a string starting with `$` is used
-/// verbatim, any other string is an object label `$.label`.
-pub(crate) fn arrow_path(v: &Value) -> String {
-    // The abbreviated PATH forms of `->` / `->>` (jsonExtractFunc,
-    // JSON_ABPATH): an INTEGER is `$[N]` (`$[#N]` when negative); text
-    // that is all alphanumerics and `_` (the empty text too) is `$.TEXT`;
-    // `[...]` (three bytes at least) is `$[...]`; anything else is the
-    // quoted label `$."TEXT"`.
-    match v {
-        Value::Integer(i) if *i < 0 => alloc::format!("$[#-{}]", i.unsigned_abs()),
-        Value::Integer(i) => alloc::format!("$[{i}]"),
-        Value::Text(s) if s.starts_with('$') => text_in(s.as_bytes()).into_owned(),
-        other => {
-            let z = match other {
-                Value::Text(s) => text_in(s.as_bytes()).into_owned(),
-                Value::Blob(b) => text_in(b).into_owned(),
-                o => crate::func::ops::to_text(o),
-            };
-            // (sqlite3_value_text: a C string.)
-            let z = z.split('\0').next().unwrap_or_default();
-            if z.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
-                alloc::format!("$.{z}")
-            } else if z.len() >= 3 && z.starts_with('[') && z.ends_with(']') {
-                alloc::format!("${z}")
-            } else {
-                alloc::format!("$.\"{z}\"")
-            }
-        }
-    }
+    super::json_blob::extract_fn(doc, core::slice::from_ref(path_arg), mode, cache)
 }
 
 /// An array-index path step. SQLite supports a plain index `[n]`, plus the

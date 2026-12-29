@@ -11,11 +11,10 @@
 //! called with a `VtabCtx`; a placeholder of `sqlite3_overload_function`,
 //! which fails; and the geopoly functions (`crate::vtab::vm_geopoly`).
 //!
-//! Subtypes: the built-in learns which argument registers carry the JSON
-//! subtype (`'J'`, set by a JSON function with `SQLITE_RESULT_SUBTYPE`); a
-//! result is given the JSON subtype when the function has
-//! `SQLITE_RESULT_SUBTYPE` and produced a JSON value
-//! (`func::result_has_json_subtype`).
+//! Subtypes: the built-in reads the subtype of each argument register
+//! (`sqlite3_value_subtype`), and gives its result the subtype it sets
+//! (`sqlite3_result_subtype`, `ScalarCtx::result_subtype`) — as json.c's
+//! functions do, so nothing is decided after the call.
 
 use super::exec::{VdbeEnv, VdbeExec};
 use super::mem::{
@@ -25,20 +24,22 @@ use super::mem::{
 use super::{P4, VdbeOp};
 use crate::error::{Error, Result};
 use crate::func::ops as eval;
-use crate::func::{Fid, ScalarCtx, call_scalar_fid, result_has_json_subtype};
+use crate::func::{Fid, ScalarCtx, call_scalar_fid};
 use crate::value::{Collation, Value, cmp_values_coll_ref};
-use crate::vm::codegen::func::{SQLITE_FUNC_BUILTIN, SQLITE_FUNC_NEEDCOLL, SQLITE_RESULT_SUBTYPE};
+use crate::vm::codegen::func::{SQLITE_FUNC_BUILTIN, SQLITE_FUNC_NEEDCOLL};
 use crate::vm::codegen::vtab::VtabCtx;
 use crate::vm::opcodes::OP_CollSeq;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// `JSON_SUBTYPE` (json.c): the subtype of JSON text values (`'J'`).
-const JSON_SUBTYPE: u8 = 74;
-
-/// Whether register `m` holds a text value with the JSON subtype.
-fn is_json(m: &Mem) -> bool {
-    m.flags & MEM_SUBTYPE != 0 && m.e_subtype == JSON_SUBTYPE && m.flags & MEM_STR != 0
+/// `sqlite3_value_subtype` of register `m`.
+#[inline]
+fn subtype_of(m: &Mem) -> u8 {
+    if m.flags & MEM_SUBTYPE != 0 {
+        m.e_subtype
+    } else {
+        0
+    }
 }
 
 impl VdbeExec<'_> {
@@ -367,6 +368,67 @@ impl VdbeExec<'_> {
         r
     }
 
+    /// `OP_Function` of a [`plain_call`]: the common built-ins, with none
+    /// of [`op_function`](Self::op_function)'s special cases. The text and
+    /// blob arguments are lent to the function (the register's buffer
+    /// becomes the value's and comes back after the call, as
+    /// `sqlite3_value_text` reads the register in place), and a text or
+    /// blob result's buffer becomes the result register's
+    /// (`sqlite3_result_text` of a dynamic string).
+    #[inline(never)]
+    pub(crate) fn function_plain(&mut self, op: &VdbeOp, env: &VdbeEnv) -> Result<()> {
+        let P4::FuncCtx(def, argc) = &op.p4 else {
+            return Err(Error::Error("vm: OP_Function without P4_FUNCCTX".into()));
+        };
+        let (p2, argc) = (op.p2 as usize, *argc as usize);
+        let mut args = core::mem::take(&mut self.s.fn_args);
+        let regs = &mut self.a_mem[p2..p2 + argc];
+        lend_args(&mut args, &mut self.s.fn_bufs, regs);
+        // The arguments' subtypes (none, usually).
+        let arg_subtypes: Vec<u8> = if regs.iter().any(|m| m.flags & MEM_SUBTYPE != 0) {
+            regs.iter().map(subtype_of).collect()
+        } else {
+            Vec::new()
+        };
+        let ctx = ScalarCtx {
+            host: env.func_host,
+            arg_subtypes: &arg_subtypes,
+            coll: Collation::Binary,
+            result_subtype: core::cell::Cell::new(0),
+            json_cache: Some(&self.s.json_cache),
+        };
+        let r = call_scalar_fid(def.fid, &def.name, &args, &ctx);
+        return_args(&mut args, &mut self.a_mem[p2..p2 + argc]);
+        self.s.fn_args = args;
+        let old = match r? {
+            Value::Text(t) => {
+                let out = &mut self.a_mem[op.p3 as usize];
+                out.flags = MEM_STR | MEM_TERM;
+                core::mem::replace(&mut out.z, t.into_bytes())
+            }
+            Value::Blob(b) => {
+                let out = &mut self.a_mem[op.p3 as usize];
+                out.flags = MEM_BLOB;
+                core::mem::replace(&mut out.z, b)
+            }
+            v => {
+                self.a_mem[op.p3 as usize].set_value(&v);
+                Vec::new()
+            }
+        };
+        let subtype = ctx.result_subtype.get();
+        if subtype != 0 {
+            let out = &mut self.a_mem[op.p3 as usize];
+            out.e_subtype = subtype;
+            out.flags |= MEM_SUBTYPE;
+        }
+        // The register's old buffer is kept for the argument values.
+        if old.capacity() != 0 && old.capacity() <= 4096 && self.s.fn_bufs.len() < 8 {
+            self.s.fn_bufs.push(old);
+        }
+        Ok(())
+    }
+
     /// The rest of [`op_function`](Self::op_function), with the argument
     /// values `args`.
     fn op_function_call(
@@ -400,9 +462,10 @@ impl VdbeExec<'_> {
                 }
             }
         }
-        // The arguments carrying the JSON subtype (none, usually).
-        let json_args: Vec<bool> = if self.a_mem[p2..p2 + argc].iter().any(is_json) {
-            self.a_mem[p2..p2 + argc].iter().map(is_json).collect()
+        // The arguments' subtypes (none, usually).
+        let regs = &self.a_mem[p2..p2 + argc];
+        let arg_subtypes: Vec<u8> = if regs.iter().any(|m| m.flags & MEM_SUBTYPE != 0) {
+            regs.iter().map(subtype_of).collect()
         } else {
             Vec::new()
         };
@@ -443,11 +506,7 @@ impl VdbeExec<'_> {
                 // stored as an integer by a later OP_MakeRecord without
                 // REAL affinity), and the subtype comes along.
                 copy_reg(&mut self.a_mem, p2 + best, op.p3 as usize);
-                if json_args.get(best) == Some(&true) {
-                    return Ok(());
-                }
             }
-            self.a_mem[op.p3 as usize].flags &= !MEM_SUBTYPE;
             return Ok(());
         }
         if def.fid == Fid::nullif && argc == 2 {
@@ -457,11 +516,7 @@ impl VdbeExec<'_> {
                 self.a_mem[op.p3 as usize].set_null();
             } else {
                 copy_reg(&mut self.a_mem, p2, op.p3 as usize);
-                if json_args.first() == Some(&true) {
-                    return Ok(());
-                }
             }
-            self.a_mem[op.p3 as usize].flags &= !MEM_SUBTYPE;
             return Ok(());
         }
         // changes() in a trigger program: `db->nChange` as its last
@@ -500,24 +555,20 @@ impl VdbeExec<'_> {
         }
         let ctx = ScalarCtx {
             host: env.func_host,
-            json_args: &json_args,
+            arg_subtypes: &arg_subtypes,
             coll,
+            result_subtype: core::cell::Cell::new(0),
+            json_cache: Some(&self.s.json_cache),
         };
         let v = call_scalar_fid(def.fid, &def.name, args, &ctx)?;
-        let subtype = (def.func_flags & SQLITE_RESULT_SUBTYPE != 0
-            && result_has_json_subtype(def.fid, args))
-            // nullifFunc returns its first argument with sqlite3_result_value,
-            // subtype included.
-            || (def.fid == Fid::nullif
-                && json_args.first() == Some(&true)
-                && !matches!(v, Value::Null));
+        // The value and the subtype the function gave it
+        // (sqlite3_result_subtype).
         let out = &mut self.a_mem[op.p3 as usize];
         out.set_value(&v);
-        if subtype {
-            out.e_subtype = JSON_SUBTYPE;
+        let subtype = ctx.result_subtype.get();
+        if subtype != 0 {
+            out.e_subtype = subtype;
             out.flags |= MEM_SUBTYPE;
-        } else {
-            out.flags &= !MEM_SUBTYPE;
         }
         Ok(())
     }
@@ -570,15 +621,10 @@ fn fill_args(out: &mut Vec<Value>, spare: &mut Vec<Vec<u8>>, regs: &[Mem], text_
     }
     for (i, m) in regs.iter().enumerate() {
         let f = m.flags;
-        let as_text = f & MEM_STR != 0
-            && f & MEM_NULL == 0
-            && (f & (MEM_INT | MEM_INTREAL | MEM_REAL) == 0
-                || (i < 32 && text_mask >> i & 1 != 0 && f & MEM_BLOB == 0));
-        if !as_text && (f & (MEM_NULL | MEM_INT | MEM_INTREAL | MEM_REAL) != 0 || f & MEM_BLOB == 0)
-        {
-            out.push(m.to_value());
+        let Some(as_text) = bytes_arg(f, i < 32 && text_mask >> i & 1 != 0) else {
+            out.push(number_value(m));
             continue;
-        }
+        };
         let mut buf = spare.pop().unwrap_or_default();
         buf.clear();
         buf.extend_from_slice(&m.z);
@@ -590,6 +636,89 @@ fn fill_args(out: &mut Vec<Value>, spare: &mut Vec<Vec<u8>>, regs: &[Mem], text_
             }
             Value::Blob(buf)
         });
+    }
+}
+
+/// Whether [`fill_args`] passes register `m` as a text or blob value
+/// built from its bytes (rather than a number or NULL); `text` is whether
+/// the function reads it as text (its `text_mask` bit).
+#[inline]
+fn bytes_arg(f: u16, text: bool) -> Option<bool> {
+    let as_text = f & MEM_STR != 0
+        && f & MEM_NULL == 0
+        && (f & (MEM_INT | MEM_INTREAL | MEM_REAL) == 0 || (text && f & MEM_BLOB == 0));
+    if !as_text && (f & (MEM_NULL | MEM_INT | MEM_INTREAL | MEM_REAL) != 0 || f & MEM_BLOB == 0) {
+        None
+    } else {
+        Some(as_text)
+    }
+}
+
+/// [`Mem::to_value`] of a register [`bytes_arg`] passes as a number or
+/// NULL.
+#[inline(always)]
+fn number_value(m: &Mem) -> Value {
+    let f = m.flags;
+    if f & MEM_NULL != 0 {
+        Value::Null
+    } else if f & MEM_INT != 0 {
+        Value::Integer(m.i)
+    } else if f & MEM_REAL != 0 && f & MEM_INTREAL == 0 {
+        Value::Real(m.r)
+    } else {
+        m.to_value()
+    }
+}
+
+/// [`fill_args`] without a text mask, lending each text register's bytes
+/// and each blob register's (without a zero tail) to the value: the
+/// register keeps its flags, its buffer is the value's until
+/// [`return_args`] gives it back.
+#[inline]
+fn lend_args(out: &mut Vec<Value>, spare: &mut Vec<Vec<u8>>, regs: &mut [Mem]) {
+    for v in out.drain(..) {
+        match v {
+            Value::Text(t) if t.byte_len() <= 4096 => spare.push(t.into_bytes()),
+            Value::Blob(b) if b.capacity() <= 4096 => spare.push(b),
+            _ => {}
+        }
+    }
+    for m in regs.iter_mut() {
+        let f = m.flags;
+        out.push(match bytes_arg(f, false) {
+            None => number_value(m),
+            Some(true) => Value::Text(crate::value::Text::from_bytes(core::mem::take(&mut m.z))),
+            Some(false) if f & MEM_ZERO == 0 => Value::Blob(core::mem::take(&mut m.z)),
+            Some(false) => {
+                let mut buf = spare.pop().unwrap_or_default();
+                buf.clear();
+                buf.extend_from_slice(&m.z);
+                buf.resize(buf.len() + m.i.max(0) as usize, 0);
+                Value::Blob(buf)
+            }
+        });
+    }
+}
+
+/// Give the registers `regs` back the buffers [`lend_args`] lent to the
+/// values `args` (which the call did not change).
+#[inline]
+fn return_args(args: &mut [Value], regs: &mut [Mem]) {
+    for (v, m) in args.iter_mut().zip(regs.iter_mut()) {
+        let f = m.flags;
+        match bytes_arg(f, false) {
+            Some(true) => {
+                if let Value::Text(t) = core::mem::take(v) {
+                    m.z = t.into_bytes();
+                }
+            }
+            Some(false) if f & MEM_ZERO == 0 => {
+                if let Value::Blob(b) = core::mem::take(v) {
+                    m.z = b;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -695,7 +824,90 @@ fn set_text_with(out: &mut Mem, fill: impl FnOnce(&mut Vec<u8>)) {
     out.flags = MEM_STR | MEM_TERM;
 }
 
-/// Whether [`native_call`] has a body for `fid`.
+/// How `OP_Function` calls a built-in (see
+/// [`function_hot`](VdbeExec::function_hot)): [`function_fast`]
+/// (VdbeExec::function_fast) may run it on the registers, or
+/// [`function_plain`](VdbeExec::function_plain) can call it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallKind {
+    /// [`native_call`] has a body for it.
+    Native,
+    /// [`op_function`](VdbeExec::op_function) has a special case for it
+    /// (or for an `OP_PureFunc` of it).
+    Special,
+    /// Neither: [`function_plain`](VdbeExec::function_plain) can call it,
+    /// see [`plain_call`].
+    Plain,
+}
+
+/// The [`CallKind`] of the built-in `fid`.
+#[inline(always)]
+pub(crate) fn call_kind(fid: Fid) -> CallKind {
+    // (One match over the dense `Fid`, a table lookup; its `Native` arm
+    // is `has_native`.)
+    match fid {
+        Fid::length
+        | Fid::octet_length
+        | Fid::like
+        | Fid::glob
+        | Fid::abs
+        | Fid::sign
+        | Fid::r#typeof
+        | Fid::unicode
+        | Fid::instr
+        | Fid::upper
+        | Fid::lower
+        | Fid::quote
+        | Fid::trim
+        | Fid::ltrim
+        | Fid::rtrim
+        | Fid::substr
+        | Fid::substring
+        | Fid::round
+        | Fid::min
+        | Fid::max
+        | Fid::nullif
+        | Fid::hex
+        | Fid::random => CallKind::Native,
+        Fid::Other
+        | Fid::changes
+        | Fid::replace
+        | Fid::printf
+        | Fid::format
+        | Fid::date
+        | Fid::time
+        | Fid::datetime
+        | Fid::julianday
+        | Fid::unixepoch
+        | Fid::strftime
+        | Fid::timediff => CallKind::Special,
+        _ => CallKind::Plain,
+    }
+}
+
+/// Whether the `OP_Function` / `OP_PureFunc` `op` of an ordinary built-in
+/// (`SQLITE_FUNC_BUILTIN`, not internal) of [`CallKind::Plain`] can take
+/// [`function_plain`](VdbeExec::function_plain) in a database of encoding
+/// `enc`: none of [`op_function`](VdbeExec::op_function)'s special cases
+/// — a UTF-16 database, a virtual table's overload, a collation, a
+/// geopoly function — and a result register that is not an argument.
+#[inline(always)]
+pub(crate) fn plain_call(
+    op: &VdbeOp,
+    def: &crate::vm::schema::FuncDef,
+    argc: i32,
+    enc: u8,
+) -> bool {
+    let (p2, p3) = (op.p2, op.p3);
+    enc <= super::mem::SQLITE_UTF8
+        && def.vtab_func.is_none()
+        && def.func_flags & SQLITE_FUNC_NEEDCOLL == 0
+        && !def.fid.is_geopoly()
+        && (p3 < p2 || p3 >= p2 + argc)
+}
+
+/// Whether [`native_call`] has a body for `fid` (the `Native` arm of
+/// [`call_kind`]).
 #[inline(always)]
 fn has_native(fid: Fid) -> bool {
     matches!(

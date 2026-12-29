@@ -552,7 +552,19 @@ impl<'v> VdbeExec<'v> {
                 return Ok(false);
             };
             self.op_stat_call(op, func)?;
-        } else if !self.function_fast(op, env) {
+        } else if let P4::FuncCtx(def, argc) = &op.p4
+            && match super::super::exec_func::call_kind(def.fid) {
+                super::super::exec_func::CallKind::Native => self.function_fast(op, env),
+                super::super::exec_func::CallKind::Plain
+                    if super::super::exec_func::plain_call(op, def, *argc, self.p.enc) =>
+                {
+                    self.function_plain(op, env)?;
+                    true
+                }
+                _ => false,
+            }
+        {
+        } else {
             self.ool_op_function_general(op, env)?;
             if self.p.enc > SQLITE_UTF8 {
                 self.a_mem[op.p3 as usize].text_round_trip(self.p.enc);
