@@ -1288,6 +1288,8 @@ fn children_mut<'a>(e: &'a mut ast::Expr, out: &mut Vec<&'a mut ast::Expr>) {
             out.push(right);
         }
         Expr::Function { args: items, .. } | Expr::RowValue(items) => out.extend(items.iter_mut()),
+        // Deleted by the parser: an integer leaf.
+        Expr::FalseAnd { .. } => {}
         Expr::InList { expr, list, .. } => {
             out.push(expr);
             out.extend(list.iter_mut());

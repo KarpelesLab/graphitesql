@@ -698,6 +698,22 @@ impl VtabModule for JsonEachVtab {
     }
 }
 
+/// The bytes of the element a `json_each` row of a JSONB document `doc`
+/// stands for, from its `id` (the element's offset, or its label's).
+fn jsonb_row_node<'a>(doc: &'a Value, id: &Value) -> Option<&'a [u8]> {
+    use crate::func::json::jsonb_payload_size;
+    let (Value::Blob(b), Value::Integer(id)) = (doc, id) else {
+        return None;
+    };
+    let mut at = usize::try_from(*id).ok()?;
+    if (7..=10).contains(&(b.get(at)? & 0x0f)) {
+        let (n, sz) = jsonb_payload_size(b, at);
+        at += n + sz;
+    }
+    let (n, sz) = jsonb_payload_size(b, at);
+    (n > 0 && b[at] & 0x0f >= 11).then(|| &b[at..at + n + sz])
+}
+
 /// `%Q`: single-quote `z`, doubling embedded quotes.
 fn sql_quote(z: &str) -> String {
     let mut s = String::with_capacity(z.len() + 2);
@@ -731,6 +747,17 @@ impl VtabCursor for JsonEachCursor {
         if matches!(doc, Value::Null) {
             return Ok(());
         }
+        // `jsonEachFilter`: the document is checked before the ROOT
+        // argument. A blob `jsonArgIsJsonb` accepts is JSONB (any damage
+        // shows up while walking it); anything else is read as JSON text,
+        // and text that does not parse is `malformed JSON` right here.
+        let parsed = match &doc {
+            Value::Blob(b) if crate::func::json::jsonb_arg_is_jsonb(b) => None,
+            _ => match crate::func::json::parse(&crate::func::json::jtext(&doc)) {
+                Some(j) => Some(j),
+                None => return Err(Error::Error("malformed JSON".into())),
+            },
+        };
         let mut path = None;
         if idx_num == 3 {
             let Some(root) = argv.get(1).map(Mem::to_value) else {
@@ -750,9 +777,10 @@ impl VtabCursor for JsonEachCursor {
             self.jsonb,
             &doc,
             path.as_deref(),
-        );
+        )?;
         if self.walk.is_none() {
-            self.rows = crate::func::json::json_tvf_rows(self.recursive, &doc, path.as_deref())?;
+            self.rows =
+                crate::func::json::json_tvf_rows(self.recursive, &doc, parsed, path.as_deref())?;
         }
         self.json = match &doc {
             Value::Blob(_) | Value::Text(_) => doc.clone(),
@@ -798,7 +826,13 @@ impl VtabCursor for JsonEachCursor {
                 let container = i == JEACH_VALUE
                     && matches!(&row[JEACH_TYPE], Value::Text(t)
                         if matches!(t.as_bytes(), b"array" | b"object"));
-                if container && self.jsonb {
+                if container
+                    && self.jsonb
+                    && let Some(node) = jsonb_row_node(&self.json, &row[4])
+                {
+                    // A JSONB document: the element's own bytes.
+                    out.set_blob(node);
+                } else if container && self.jsonb {
                     let txt = crate::func::json::jtext(v);
                     match crate::func::json::parse(&txt) {
                         Some(j) => out.set_blob(&j.to_jsonb()),

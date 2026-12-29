@@ -67,20 +67,21 @@ pub(crate) enum AggCtx {
     /// `GeoBBox` of `geopoly_group_bbox` (geopoly.c): the bounding box so
     /// far (`None` before the first polygon, `isInit==0`).
     GeopolyBBox(Option<[f32; 4]>),
-    /// `json_group_array` / `jsonb_group_array`: the elements so far.
+    /// `json_group_array` / `jsonb_group_array`: the JSON text so far.
     JsonArray {
         /// `jsonb_group_array`.
         blob: bool,
-        /// The elements.
-        items: Vec<crate::func::json::Json>,
+        /// The text (json.c's `JsonString` context).
+        text: crate::func::json_blob::GroupText,
     },
-    /// `json_group_object` / `jsonb_group_object`: the members so far.
+    /// `json_group_object` / `jsonb_group_object`: the JSON text so far
+    /// (a NULL label leaves an `@` placeholder, so that xInverse removes
+    /// the right entry).
     JsonObject {
         /// `jsonb_group_object`.
         blob: bool,
-        /// `(label, value)` pairs; a NULL label keeps an (omitted)
-        /// placeholder entry, so that xInverse removes the right one.
-        items: Vec<(Option<alloc::string::String>, crate::func::json::Json)>,
+        /// The text (json.c's `JsonString` context).
+        text: crate::func::json_blob::GroupText,
     },
     // --- the built-in window functions (window.c) ---
     /// `row_number()`.
@@ -167,11 +168,11 @@ impl AggCtx {
             "geopoly_group_bbox" => AggCtx::GeopolyBBox(None),
             "json_group_array" | "jsonb_group_array" => AggCtx::JsonArray {
                 blob: name.starts_with("jsonb"),
-                items: Vec::new(),
+                text: Default::default(),
             },
             "json_group_object" | "jsonb_group_object" => AggCtx::JsonObject {
                 blob: name.starts_with("jsonb"),
-                items: Vec::new(),
+                text: Default::default(),
             },
             _ if def.func_flags & SQLITE_FUNC_WINDOW != 0 => {
                 let cc = |kind| AggCtx::CallCount {
@@ -284,14 +285,19 @@ impl AggCtx {
                 acc.step(&y, frac.as_ref())?;
             }
             AggCtx::DecimalSum(acc) => acc.step(&argv[0].to_value()),
-            AggCtx::JsonArray { items, .. } => items.push(json_of(&argv[0])?),
-            AggCtx::JsonObject { items, .. } => {
-                if argv[0].flags & MEM_NULL == 0 {
+            AggCtx::JsonArray { text, .. } => {
+                text.array_step(&argv[0].to_value(), json_subtype(&argv[0]))?;
+            }
+            AggCtx::JsonObject { text, .. } => {
+                let label = (argv[0].flags & MEM_NULL == 0).then(|| {
                     let k = crate::func::json::jtext(&argv[0].to_value());
-                    items.push((Some(k), json_of(&argv[1])?));
-                } else {
-                    items.push((None, crate::func::json::Json::Null));
-                }
+                    crate::func::json::text_bytes(&k).into_owned()
+                });
+                text.object_step(
+                    label.as_deref(),
+                    &argv[1].to_value(),
+                    json_subtype(&argv[1]),
+                )?;
             }
             AggCtx::RowNumber(n) => *n += 1,
             AggCtx::CallCount {
@@ -390,16 +396,7 @@ impl AggCtx {
                 let args: Vec<Value> = argv.iter().map(Mem::to_value).collect();
                 gc.inverse(&args);
             }
-            AggCtx::JsonArray { items, .. } => {
-                if !items.is_empty() {
-                    items.remove(0);
-                }
-            }
-            AggCtx::JsonObject { items, .. } => {
-                if !items.is_empty() {
-                    items.remove(0);
-                }
-            }
+            AggCtx::JsonArray { text, .. } | AggCtx::JsonObject { text, .. } => text.inverse(),
             AggCtx::CallCount { n_step, .. } => *n_step += 1,
             AggCtx::Ntile { i_row, .. } => *i_row += 1,
             AggCtx::LastValue { val, n_val } => {
@@ -448,19 +445,8 @@ impl AggCtx {
             AggCtx::Percentile(acc) => out.set_value(&acc.finalize()?),
             AggCtx::DecimalSum(acc) => out.set_value(&acc.finalize()),
             AggCtx::GeopolyBBox(acc) => crate::vtab::vm_geopoly::bbox_final(acc, out),
-            AggCtx::JsonArray { blob, items } => {
-                let j = crate::func::json::Json::Array(items.clone());
-                json_result(out, j, *blob);
-            }
-            AggCtx::JsonObject { blob, items } => {
-                let j = crate::func::json::Json::Object(
-                    items
-                        .iter()
-                        .filter_map(|(k, v)| k.clone().map(|k| (k, None, v.clone())))
-                        .collect(),
-                );
-                json_result(out, j, *blob);
-            }
+            AggCtx::JsonArray { blob, text } => json_result(out, text.compute(false, *blob)?),
+            AggCtx::JsonObject { blob, text } => json_result(out, text.compute(true, *blob)?),
             AggCtx::RowNumber(n) => out.set_int(*n),
             AggCtx::CallCount {
                 kind,
@@ -543,20 +529,17 @@ impl AggCtx {
     }
 }
 
-/// An argument as a JSON value (`jsonAppendSqlValue`): text carrying the
-/// JSON subtype is embedded as JSON.
-fn json_of(m: &Mem) -> Result<crate::func::json::Json> {
-    let subtype =
-        m.flags & MEM_SUBTYPE != 0 && m.e_subtype == JSON_SUBTYPE && m.flags & MEM_STR != 0;
-    crate::func::json_value_arg(&m.to_value(), subtype)
+/// Whether an argument is text carrying the JSON subtype (embedded as
+/// JSON by `jsonAppendSqlValue`).
+fn json_subtype(m: &Mem) -> bool {
+    m.flags & MEM_SUBTYPE != 0 && m.e_subtype == JSON_SUBTYPE && m.flags & MEM_STR != 0
 }
 
 /// The result of a JSON aggregate: text with the JSON subtype, or JSONB.
-fn json_result(out: &mut Mem, j: crate::func::json::Json, blob: bool) {
-    if blob {
-        out.set_blob(&j.to_jsonb());
-    } else {
-        out.set_str(&crate::func::json::text_bytes(&j.serialize()));
+fn json_result(out: &mut Mem, v: Value) {
+    let text = matches!(v, Value::Text(_));
+    out.set_value(&v);
+    if text {
         out.e_subtype = JSON_SUBTYPE;
         out.flags |= MEM_SUBTYPE;
     }

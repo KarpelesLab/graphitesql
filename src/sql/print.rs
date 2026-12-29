@@ -393,6 +393,7 @@ pub fn expr(e: &Expr) -> String {
     match e {
         Expr::Literal(l, _) => literal(l),
         Expr::Parameter(_, _) => "?".to_string(),
+        Expr::FalseAnd { .. } => "0".to_string(),
         Expr::Column {
             schema,
             table,

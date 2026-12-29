@@ -206,6 +206,7 @@ pub(crate) fn expr_height(e: &Expr) -> u32 {
             Expr::Cast { .. } if crate::sql::parser::hex_carrier(n).is_some() => 1,
             // A parse-time fold (an integer leaf).
             Expr::IsNull { .. } if crate::sql::parser::is_folded_int(n).is_some() => 1,
+            Expr::FalseAnd { .. } => 1,
             Expr::Column {
                 schema: Some(_), ..
             } => 3,

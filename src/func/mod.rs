@@ -7,6 +7,7 @@
 pub(crate) mod agg;
 pub mod datetime;
 pub mod json;
+pub(crate) mod json_blob;
 pub mod ops;
 #[cfg(feature = "std")]
 mod tz;
@@ -276,6 +277,9 @@ pub fn result_has_json_subtype(fid: Fid, args: &[Value]) -> bool {
         | Fid::arrow => true,
         Fid::json_extract if args.len() >= 3 => true,
         Fid::json_extract if args.len() == 2 => {
+            if let Some(b) = json_blob::damaged_jsonb(&args[0]) {
+                return json_blob::extract_is_container(b, &args[1]);
+            }
             !matches!(args[1], Value::Null)
                 && matches!(json_root(&args[0]), Ok(Some(root)) if matches!(
                     json::navigate(&root, &json::jtext(&args[1])),
@@ -366,10 +370,15 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
         // Anything else falls through to the quoting arm below.
         Fid::json_quote if args.len() == 1 && ctx.json_arg(0) => {
             let val = args[0].clone();
+            if let Some(b) = json_blob::damaged_jsonb(&val) {
+                return Ok(Value::Text(crate::value::Text::from_bytes(
+                    json_blob::blob_text(b)?,
+                )));
+            }
             // A JSONB blob (e.g. `json_quote(jsonb('[1,2]'))`) renders as its JSON
             // text; any other blob is rejected.
             if let Value::Blob(b) = &val {
-                let j = json::jsonb_might_be_binary(b)
+                let j = json::jsonb_arg_is_jsonb(b)
                     .then(|| json::Json::from_jsonb(b))
                     .flatten()
                     .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()))?;
@@ -1092,6 +1101,9 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
         // JSON functions (see `super::json`).
         Fid::json => {
             arity(lname, args, 1)?;
+            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
+                return json_blob::json_func(b, false);
+            }
             match json_root(&v[0])? {
                 None => Value::Null,
                 Some(j) => json::text_out(j.serialize()),
@@ -1101,6 +1113,9 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
         // text (or pass a JSONB blob through) and return its JSONB encoding.
         Fid::jsonb => {
             arity(lname, args, 1)?;
+            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
+                return json_blob::json_func(b, true);
+            }
             match json_root(&v[0])? {
                 None => Value::Null,
                 Some(j) => Value::Blob(j.to_jsonb()),
@@ -1187,6 +1202,9 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("json_pretty"));
             }
+            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
+                return json_blob::pretty(b, v.get(1));
+            }
             match &v[0] {
                 Value::Null => Value::Null,
                 other => {
@@ -1209,8 +1227,13 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             // `[1,2]`); any other BLOB is rejected. graphite has no value
             // subtypes, so it falls back to "does it parse as JSONB", matching
             // sqlite.
+            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
+                return Ok(Value::Text(crate::value::Text::from_bytes(
+                    json_blob::blob_text(b)?,
+                )));
+            }
             let j = match &v[0] {
-                Value::Blob(b) => json::jsonb_might_be_binary(b)
+                Value::Blob(b) => json::jsonb_arg_is_jsonb(b)
                     .then(|| json::Json::from_jsonb(b))
                     .flatten()
                     .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()))?,
@@ -1221,6 +1244,9 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
         Fid::json_type => {
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("json_type"));
+            }
+            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
+                return json_blob::json_type(b, v.get(1));
             }
             match json_root(&v[0])? {
                 None => Value::Null,
@@ -1241,6 +1267,9 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
         Fid::json_array_length => {
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("json_array_length"));
+            }
+            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
+                return json_blob::json_array_length(b, v.get(1));
             }
             match json_root(&v[0])? {
                 None => Value::Null,
@@ -1266,17 +1295,31 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             if v.len() < 2 {
                 return Ok(Value::Null);
             }
+            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
+                let mode = if lname.starts_with("jsonb") {
+                    json_blob::ExtractMode::Blob
+                } else {
+                    json_blob::ExtractMode::Plain
+                };
+                return json_blob::extract(b, &v[1..], mode);
+            }
             match json_root(&v[0])? {
                 None => Value::Null,
                 Some(root) => json_extract(&root, &v[1..], lname.starts_with("jsonb"))?,
             }
         }
+        // `jsonArrayFunc` / `jsonObjectFunc`: the JSON text is built
+        // argument by argument (`jsonAppendSqlValue`); the `jsonb_*` forms
+        // translate that text to JSONB.
         Fid::json_array | Fid::jsonb_array => {
-            let mut items = Vec::with_capacity(v.len());
+            let mut jx = json_blob::JsonOut::default();
+            jx.buf.push(b'[');
             for (i, val) in v.iter().enumerate() {
-                items.push(json_value_arg(val, ctx.json_arg(i))?);
+                jx.separator();
+                json_blob::append_sql_value(&mut jx, val, ctx.json_arg(i));
             }
-            json_doc_result(lname, &json::Json::Array(items))
+            jx.buf.push(b']');
+            json_blob::constructor_result(jx, lname.starts_with("jsonb"))?
         }
         Fid::json_object | Fid::jsonb_object => {
             if !v.len().is_multiple_of(2) {
@@ -1284,31 +1327,20 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                     "json_object() requires an even number of arguments".into(),
                 ));
             }
-            let mut members = Vec::with_capacity(v.len() / 2);
-            // A value JSON cannot hold records its error and the loop goes
-            // on: a later label that is not TEXT replaces it.
-            let mut value_err = None;
-            for pair in v.chunks(2).enumerate() {
-                let (i, kv) = pair;
-                // SQLite requires object labels to be TEXT (a NULL, numeric, or
-                // BLOB key is an error), and rejects BLOB values.
+            let mut jx = json_blob::JsonOut::default();
+            jx.buf.push(b'{');
+            for (i, kv) in v.chunks(2).enumerate() {
+                // A label must be TEXT (this error replaces any pending one).
                 let Value::Text(key) = &kv[0] else {
                     return Err(Error::Error("json_object() labels must be TEXT".into()));
                 };
-                match json_value_arg(&kv[1], ctx.json_arg(2 * i + 1)) {
-                    // A key built from a SQL TEXT arg carries no escape provenance.
-                    Ok(val) => {
-                        members.push((json::text_in(key.as_bytes()).into_owned(), None, val))
-                    }
-                    Err(e) => {
-                        value_err.get_or_insert(e);
-                    }
-                }
+                jx.separator();
+                json_blob::append_label(&mut jx, key.as_bytes());
+                jx.buf.push(b':');
+                json_blob::append_sql_value(&mut jx, &kv[1], ctx.json_arg(2 * i + 1));
             }
-            if let Some(e) = value_err {
-                return Err(e);
-            }
-            json_doc_result(lname, &json::Json::Object(members))
+            jx.buf.push(b'}');
+            json_blob::constructor_result(jx, lname.starts_with("jsonb"))?
         }
         Fid::json_set
         | Fid::json_insert
@@ -1331,27 +1363,15 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                     "{report}() needs an odd number of arguments"
                 )));
             }
-            let mode = if lname.ends_with("set") {
-                json::SetMode::Set
+            // The edits run on the JSONB as json.c's do (`jsonInsertIntoBlob`).
+            let op = if lname.ends_with("set") {
+                json_blob::EditOp::Set
             } else if lname.ends_with("insert") {
-                json::SetMode::Insert
+                json_blob::EditOp::Insert
             } else {
-                json::SetMode::Replace
+                json_blob::EditOp::Replace
             };
-            match json_root(&v[0])? {
-                None => Value::Null,
-                Some(mut root) => {
-                    let mut i = 1;
-                    while i + 1 < v.len() {
-                        check_path(&v[i])?;
-                        let path = json::jtext(&v[i]);
-                        let val = json_edit_value_arg(&v[i + 1], ctx.json_arg(i + 1))?;
-                        json::set_path(&mut root, &path, val, mode);
-                        i += 2;
-                    }
-                    json_doc_result(lname, &root)
-                }
-            }
+            json_blob::insert_into_blob(v, op, |i| ctx.json_arg(i), lname.starts_with("jsonb"))?
         }
         Fid::json_array_insert | Fid::jsonb_array_insert => {
             if v.is_empty() {
@@ -1362,76 +1382,22 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                     "json_array_insert() needs an odd number of arguments".into(),
                 ));
             }
-            match json_root(&v[0])? {
-                None => Value::Null,
-                Some(mut root) => {
-                    let mut i = 1;
-                    while i + 1 < v.len() {
-                        if !matches!(v[i], Value::Null) {
-                            let path = json::jtext(&v[i]);
-                            let val = json_edit_value_arg(&v[i + 1], ctx.json_arg(i + 1))?;
-                            if let Err(e) = json::array_insert_path(&mut root, &path, val) {
-                                return Err(Error::Error(match e {
-                                    json::ArrayInsertError::NotArray => {
-                                        alloc::format!(
-                                            "not an array element: {}",
-                                            json::path_q(&path)
-                                        )
-                                    }
-                                    json::ArrayInsertError::BadPath => {
-                                        alloc::format!("bad JSON path: {}", json::path_q(&path))
-                                    }
-                                }));
-                            }
-                        }
-                        i += 2;
-                    }
-                    json_doc_result(lname, &root)
-                }
-            }
+            json_blob::insert_into_blob(
+                v,
+                json_blob::EditOp::ArrayInsert,
+                |i| ctx.json_arg(i),
+                lname.starts_with("jsonb"),
+            )?
         }
         Fid::json_remove | Fid::jsonb_remove => {
             if v.is_empty() {
                 return Err(Error::Error("json_remove() requires a document".into()));
             }
-            match json_root(&v[0])? {
-                None => Value::Null,
-                Some(mut root) => {
-                    let mut removed = Value::Text(String::new().into());
-                    for p in &v[1..] {
-                        // A NULL path collapses the whole call to NULL (scanning
-                        // left to right, so a malformed path *before* it still
-                        // errors via check_path first), discarding any removals
-                        // already applied — matching sqlite's json_remove.
-                        if matches!(p, Value::Null) {
-                            removed = Value::Null;
-                            break;
-                        }
-                        check_path(p)?;
-                        // Removing the whole document (`$`) yields SQL NULL.
-                        if matches!(p, Value::Text(s) if s == "$") {
-                            removed = Value::Null;
-                            continue;
-                        }
-                        json::remove_path(&mut root, &json::jtext(p));
-                    }
-                    if matches!(removed, Value::Null) {
-                        Value::Null
-                    } else {
-                        json_doc_result(lname, &root)
-                    }
-                }
-            }
+            json_blob::remove(v, lname.starts_with("jsonb"))?
         }
         Fid::json_patch | Fid::jsonb_patch => {
             arity(lname, args, 2)?;
-            match (json_root(&v[0])?, json_root(&v[1])?) {
-                (Some(mut root), Some(patch)) => {
-                    json::merge_patch(&mut root, &patch);
-                    json_doc_result(lname, &root)
-                }
-                _ => Value::Null,
-            }
+            json_blob::patch(&v[0], &v[1], lname.starts_with("jsonb"))?
         }
         // Arbitrary-precision decimal arithmetic (SQLite's `decimal` extension).
         // `decimal(X [, N])` / `decimal_exp(X [, N])`: an optional N rounds to
@@ -2137,16 +2103,6 @@ fn math_round_to_int(name: &str, v: &[Value], f: impl Fn(f64) -> f64) -> Result<
 
 /// Parse the first argument of a JSON function as a document: `NULL` → `None`;
 /// malformed JSON is an error (matching SQLite).
-/// Render a JSON document result as text (`json_*`) or as a JSONB blob
-/// (`jsonb_*`), chosen by the function name.
-fn json_doc_result(lname: &str, j: &json::Json) -> Value {
-    if lname.starts_with("jsonb") {
-        Value::Blob(j.to_jsonb())
-    } else {
-        json::text_out(j.serialize())
-    }
-}
-
 fn json_root(v: &Value) -> Result<Option<json::Json>> {
     match v {
         Value::Null => Ok(None),
@@ -2193,7 +2149,7 @@ fn check_path(p: &Value) -> Result<()> {
 /// a non-finite REAL renders as `%!0.15g` does, `±9.0e+999`.
 pub(crate) fn json_value_arg(val: &Value, subtype: bool) -> Result<json::Json> {
     match val {
-        Value::Blob(b) => json::jsonb_might_be_binary(b)
+        Value::Blob(b) => json::jsonb_arg_is_jsonb(b)
             .then(|| json::Json::from_jsonb(b))
             .flatten()
             .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into())),
@@ -2207,30 +2163,6 @@ pub(crate) fn json_value_arg(val: &Value, subtype: bool) -> Result<json::Json> {
         )),
         _ => Ok(arg_to_json_with_subtype(val, subtype)),
     }
-}
-
-/// The *value* argument of `json_set`/`json_insert`/`json_replace` (and their
-/// `jsonb_*` forms). Identical to [`json_value_arg`] except that a plain
-/// (non-JSON-subtype) SQL TEXT value becomes a **TEXTRAW** element — the raw
-/// UTF-8 bytes stored verbatim, unescaped — matching sqlite's
-/// `jsonFunctionArgToBlob`, which serves exactly this argument position (the
-/// JSON *text* constructors `json_object`/`json_array` instead escape a plain
-/// string into a `TEXT`/`TEXTJ` node when their output is re-encoded).
-fn json_edit_value_arg(val: &Value, subtype: bool) -> Result<json::Json> {
-    if let Value::Blob(b) = val {
-        return json::jsonb_might_be_binary(b)
-            .then(|| json::Json::from_jsonb(b))
-            .flatten()
-            .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()));
-    }
-    // A JSON-subtype TEXT value (the output of a json-producing expression) is
-    // parsed as JSON; any other plain TEXT is stored raw (TEXTRAW).
-    if let Value::Text(s) = val
-        && !subtype
-    {
-        return Ok(json::Json::text_raw(&json::text_in(s.as_bytes())));
-    }
-    Ok(arg_to_json_with_subtype(val, subtype))
 }
 
 /// `json_extract`: one path returns the SQL value at that path (objects/arrays as

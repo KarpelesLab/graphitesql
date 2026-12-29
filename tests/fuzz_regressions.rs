@@ -1494,3 +1494,47 @@ fn returning_error_then_triggers() {
         ",
     );
 }
+
+/// `sqlite3ExprAnd` folds `X AND 0` to `0` after X is parsed: X's
+/// subqueries already took their select ids and its parameters their
+/// numbers, so later subqueries (EXPLAIN QUERY PLAN, bytecode comments)
+/// and parameters are numbered past them — also through a further fold
+/// (`(X AND 0) IS NULL`), nested subqueries, compounds, CTEs, views,
+/// triggers and DML.
+#[test]
+fn false_and_fold_keeps_select_ids() {
+    assert_same(
+        "false-and-selid",
+        "CREATE TABLE t0(a, b);
+         CREATE TABLE t1(x, y);
+         CREATE VIEW v0 AS SELECT a, b FROM t0 WHERE (a IN (SELECT x FROM t1)) AND 0 OR b IN (SELECT y FROM t1);
+         EXPLAIN QUERY PLAN SELECT * FROM t0 WHERE (a IN (SELECT b FROM t0)) AND 0 OR b = (SELECT max(a) FROM t0);
+         EXPLAIN QUERY PLAN SELECT * FROM t0 WHERE 0 AND (a IN (SELECT b FROM t0)) OR b = (SELECT max(a) FROM t0);
+         EXPLAIN QUERY PLAN SELECT (SELECT 1 FROM t0 WHERE (SELECT 2) AND 0), (SELECT max(a) FROM t0) FROM t0;
+         EXPLAIN QUERY PLAN SELECT * FROM t0 WHERE ((SELECT 1) AND 0) AND 0 OR b = (SELECT max(a) FROM t0);
+         EXPLAIN QUERY PLAN SELECT * FROM v0 WHERE a = (SELECT max(x) FROM t1);
+         EXPLAIN QUERY PLAN SELECT * FROM t0 WHERE ((SELECT 1 UNION SELECT 2) AND 0) OR b = (SELECT max(a) FROM t0);
+         EXPLAIN QUERY PLAN WITH c AS (SELECT x FROM t1 WHERE (EXISTS (SELECT 1 FROM t0)) AND 0 OR x>(SELECT 3)) SELECT * FROM c, t0 WHERE a IN (SELECT y FROM t1);
+         EXPLAIN QUERY PLAN SELECT * FROM t0 WHERE (0 AND (SELECT (SELECT 1) FROM t1 WHERE (SELECT 2) AND 0)) OR a IN (SELECT y FROM t1) OR b = (SELECT max(x) FROM t1);
+         EXPLAIN QUERY PLAN SELECT * FROM t0 WHERE b = (SELECT max(x) FROM t1 WHERE ((SELECT 9) AND 0) OR y=(SELECT min(a) FROM t0)) UNION SELECT * FROM t1 WHERE x IN (SELECT a FROM t0);
+         EXPLAIN QUERY PLAN SELECT * FROM t0 WHERE (a IN (SELECT * FROM (VALUES(1),(2)))) AND 0 OR b = (SELECT max(a) FROM t0);
+         EXPLAIN QUERY PLAN SELECT * FROM t0 WHERE (a IN (VALUES(1),(2),(3))) AND 0 OR b = (SELECT max(a) FROM t0);
+         EXPLAIN QUERY PLAN UPDATE t0 SET a = (SELECT 1) AND 0, b = (SELECT max(x) FROM t1);
+         EXPLAIN QUERY PLAN DELETE FROM t0 WHERE ((SELECT 1) AND 0) OR b IN (SELECT x FROM t1);
+         EXPLAIN QUERY PLAN INSERT INTO t0 SELECT (SELECT 1) AND 0, (SELECT max(x) FROM t1);
+         EXPLAIN QUERY PLAN SELECT a, (SELECT x FROM t1 WHERE ((SELECT 1) AND 0)) FROM t0 ORDER BY (SELECT max(y) FROM t1);
+         EXPLAIN QUERY PLAN SELECT * FROM t0 WHERE (b IN (SELECT x FROM t1) AND 0 AND (SELECT 1)) OR a IN (SELECT x FROM t1);
+         EXPLAIN QUERY PLAN SELECT * FROM t0 WHERE (b = (SELECT 1) AND 0) IS NULL OR a IN (SELECT x FROM t1);
+         EXPLAIN QUERY PLAN SELECT * FROM t0 WHERE -((b = (SELECT 1) AND 0) IS NULL) NOTNULL OR a IN (SELECT x FROM t1);
+         EXPLAIN QUERY PLAN SELECT * FROM t0 JOIN t1 ON ((SELECT 1) AND 0) OR x IN (SELECT a FROM t0);
+         EXPLAIN QUERY PLAN SELECT count(*) FROM t0 GROUP BY a HAVING ((SELECT 1) AND 0) OR max(b) IN (SELECT x FROM t1);
+         EXPLAIN SELECT * FROM t0 WHERE (a IN (SELECT x FROM t1)) AND 0 OR b IN (SELECT y FROM t1);
+         EXPLAIN SELECT (SELECT 1 FROM t0 WHERE (SELECT 2) AND 0), (SELECT max(a) FROM t0) FROM t0;
+         EXPLAIN SELECT (:a AND 0), :b, :a;
+         EXPLAIN SELECT (?5 AND 0), ?;
+         SELECT (b = (SELECT 1) AND 0) IS NULL, ((SELECT 1) AND 0) NOTNULL, (SELECT 1) AND 0 FROM t1;
+         CREATE TRIGGER tr AFTER INSERT ON t0 BEGIN SELECT ((SELECT 1) AND 0) OR new.a IN (SELECT x FROM t1); END;
+         EXPLAIN INSERT INTO t0 VALUES(1,2);
+        ",
+    );
+}

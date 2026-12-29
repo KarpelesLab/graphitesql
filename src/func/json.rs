@@ -373,19 +373,19 @@ impl Json {
 }
 
 // JSONB element type tags (the low nibble of each element's header byte).
-const JSONB_NULL: u8 = 0;
-const JSONB_TRUE: u8 = 1;
-const JSONB_FALSE: u8 = 2;
-const JSONB_INT: u8 = 3;
-const JSONB_INT5: u8 = 4;
-const JSONB_FLOAT: u8 = 5;
-const JSONB_FLOAT5: u8 = 6;
-const JSONB_TEXT: u8 = 7;
-const JSONB_TEXTJ: u8 = 8;
-const JSONB_TEXT5: u8 = 9;
-const JSONB_TEXTRAW: u8 = 10;
-const JSONB_ARRAY: u8 = 11;
-const JSONB_OBJECT: u8 = 12;
+pub(crate) const JSONB_NULL: u8 = 0;
+pub(crate) const JSONB_TRUE: u8 = 1;
+pub(crate) const JSONB_FALSE: u8 = 2;
+pub(crate) const JSONB_INT: u8 = 3;
+pub(crate) const JSONB_INT5: u8 = 4;
+pub(crate) const JSONB_FLOAT: u8 = 5;
+pub(crate) const JSONB_FLOAT5: u8 = 6;
+pub(crate) const JSONB_TEXT: u8 = 7;
+pub(crate) const JSONB_TEXTJ: u8 = 8;
+pub(crate) const JSONB_TEXT5: u8 = 9;
+pub(crate) const JSONB_TEXTRAW: u8 = 10;
+pub(crate) const JSONB_ARRAY: u8 = 11;
+pub(crate) const JSONB_OBJECT: u8 = 12;
 
 /// Header byte count for a JSONB element whose payload is `n` bytes. Mirrors the
 /// size-class thresholds in [`push_jsonb`]: 1 byte for sizes 0–11, then +1/2/4/8
@@ -611,119 +611,7 @@ fn decode_jsonb(b: &[u8]) -> Option<(Json, &[u8])> {
 /// backslash escape is decoded by the `jsonUnescapeOneChar` rules; an invalid
 /// escape (`JSON_INVALID_CHAR`) is silently dropped from the value.
 fn lenient_unescape(body: &str) -> String {
-    let b = body.as_bytes();
-    let mut out = String::with_capacity(body.len());
-    let hex = |at: usize, k: usize| -> u32 {
-        // Like sqlite's jsonHexToInt*, a non-hex digit contributes 0.
-        let mut v = 0u32;
-        for j in 0..k {
-            v = v * 16
-                + b.get(at + j)
-                    .and_then(|&c| (c as char).to_digit(16))
-                    .unwrap_or(0);
-        }
-        v
-    };
-    // The byte count of a line-terminator run (`\r\n`, `\r`, `\n`, U+2028,
-    // U+2029) starting at `at` — sqlite's `jsonBytesToBypass`.
-    let bypass = |mut at: usize| -> usize {
-        let start = at;
-        loop {
-            match b.get(at) {
-                Some(b'\r') => at += if b.get(at + 1) == Some(&b'\n') { 2 } else { 1 },
-                Some(b'\n') => at += 1,
-                Some(0xe2) if b.get(at + 1) == Some(&0x80) => match b.get(at + 2) {
-                    Some(0xa8 | 0xa9) => at += 3,
-                    _ => break,
-                },
-                _ => break,
-            }
-        }
-        at - start
-    };
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c != b'\\' {
-            // Copy the literal UTF-8 run through verbatim.
-            let start = i;
-            i += 1;
-            while i < b.len() && b[i] != b'\\' {
-                i += 1;
-            }
-            out.push_str(&body[start..i]);
-            continue;
-        }
-        if i + 1 >= b.len() {
-            break; // trailing lone backslash: invalid, dropped
-        }
-        // `v` is the decoded scalar, `None` for an invalid escape (dropped).
-        let (v, consumed): (Option<u32>, usize) = match b[i + 1] {
-            b'u' => {
-                if b.len() - i < 6 {
-                    (None, b.len() - i)
-                } else {
-                    let hi = hex(i + 2, 4);
-                    if (hi & 0xfc00) == 0xd800
-                        && b.len() - i >= 12
-                        && b[i + 6] == b'\\'
-                        && b[i + 7] == b'u'
-                        && (hex(i + 8, 4) & 0xfc00) == 0xdc00
-                    {
-                        let lo = hex(i + 8, 4);
-                        (Some(((hi & 0x3ff) << 10) + (lo & 0x3ff) + 0x10000), 12)
-                    } else {
-                        (Some(hi), 6)
-                    }
-                }
-            }
-            b'b' => (Some(0x08), 2),
-            b'f' => (Some(0x0c), 2),
-            b'n' => (Some(0x0a), 2),
-            b'r' => (Some(0x0d), 2),
-            b't' => (Some(0x09), 2),
-            // The blob-unescape path maps `\v` to U+000B (unlike the text
-            // parser's U+0009 — sqlite is inconsistent here on purpose).
-            b'v' => (Some(0x0b), 2),
-            // `\0` not followed by a digit is a NUL.
-            b'0' => {
-                if b.get(i + 2).is_some_and(u8::is_ascii_digit) {
-                    (None, 2)
-                } else {
-                    (Some(0), 2)
-                }
-            }
-            e @ (b'\'' | b'"' | b'/' | b'\\') => (Some(e as u32), 2),
-            b'x' => {
-                if b.len() - i < 4 {
-                    (None, b.len() - i)
-                } else {
-                    (Some(hex(i + 2, 2)), 4)
-                }
-            }
-            // A backslash before a line terminator is a line continuation: the
-            // terminator run is skipped and decoding resumes after it.
-            0xe2 | b'\r' | b'\n' => {
-                let skip = bypass(i + 1);
-                if skip == 0 {
-                    (None, b.len() - i) // a non-terminator U+E2xx: invalid
-                } else if i + 1 + skip == b.len() {
-                    (Some(0), b.len() - i)
-                } else {
-                    (None, 1 + skip) // resume at the next character
-                }
-            }
-            _ => (None, 2), // unknown escape: invalid, dropped
-        };
-        if let Some(v) = v {
-            // A value that is not a valid scalar (a lone surrogate half) cannot
-            // live in a Rust string; sqlite emits its WTF-8 bytes, we degrade
-            // to U+FFFD.
-            push_decoded_char(&mut out, char::from_u32(v).unwrap_or('\u{FFFD}'));
-        }
-        i += consumed;
-    }
-    out
+    text_in(&super::json_blob::unescape_text(&text_bytes(body))).into_owned()
 }
 
 /// Whether a string contains any character requiring a JSON escape.
@@ -767,13 +655,32 @@ pub(crate) fn push_path_key(path: &str, k: &str) -> String {
 /// reports in `json_each`/`json_tree`. A key with no provenance falls back to
 /// the decoded-value [`push_path_key`] logic.
 pub(crate) fn push_path_key_prov(path: &str, k: &str, raw: &Option<StrSrc>) -> String {
-    match raw {
-        Some(StrSrc::TextJ(body) | StrSrc::Text5(body)) => {
-            alloc::format!("{path}.\"{body}\"")
+    // `jsonAppendPathName`: a label that needs quoting is copied with a
+    // backslash before each `"` and `\` — except that, in an escaped
+    // label (not TEXTRAW), a backslash and the byte after it are copied
+    // as they are.
+    let quoted = |z: &str, escaped: bool| -> String {
+        let z = text_bytes(z);
+        let mut o = Vec::with_capacity(z.len() + 2);
+        let mut i = 0;
+        while i < z.len() {
+            let mut c = z[i];
+            if c == b'\\' && escaped && i + 1 < z.len() {
+                o.push(c);
+                i += 1;
+                c = z[i];
+            } else if c == b'"' || c == b'\\' {
+                o.push(b'\\');
+            }
+            o.push(c);
+            i += 1;
         }
-        // A TEXTRAW label's payload is the decoded key itself; SQLite's
-        // `jsonAppendPathName` prints the payload *verbatim* (no escaping),
-        // bare when it is a simple identifier and double-quoted otherwise.
+        alloc::format!("{path}.\"{}\"", text_in(&o))
+    };
+    match raw {
+        Some(StrSrc::TextJ(body) | StrSrc::Text5(body)) => quoted(body, true),
+        // A TEXTRAW label's payload is the decoded key itself: bare when
+        // it is a simple identifier.
         Some(StrSrc::Raw) => {
             let mut chars = k.chars();
             let simple = match chars.next() {
@@ -783,7 +690,7 @@ pub(crate) fn push_path_key_prov(path: &str, k: &str, raw: &Option<StrSrc>) -> S
             if simple {
                 alloc::format!("{path}.{k}")
             } else {
-                alloc::format!("{path}.\"{k}\"")
+                quoted(k, false)
             }
         }
         None => push_path_key(path, k),
@@ -845,9 +752,9 @@ pub fn parse_with_error_position(text: &str) -> Result<Json, usize> {
     if p.pos == p.bytes.len() {
         Ok(v)
     } else {
-        // Trailing non-whitespace: report the start of the document, matching
-        // sqlite3's reporting for the common trailing-junk case.
-        Err(0)
+        // Trailing non-whitespace (`jsonConvertTextToBlob`): reported where
+        // it starts.
+        Err(p.pos)
     }
 }
 
@@ -888,7 +795,7 @@ struct StrictParser<'a> {
 }
 
 /// `JSON_MAX_DEPTH`: the deepest array/object nesting the parsers accept.
-const JSON_MAX_DEPTH: usize = 1000;
+pub(crate) const JSON_MAX_DEPTH: usize = 1000;
 
 impl StrictParser<'_> {
     fn ws(&mut self) {
@@ -1453,50 +1360,50 @@ impl Parser<'_> {
     /// `Infinity`/`NaN` literals (with an optional sign). `NaN` becomes JSON
     /// `null`, matching sqlite.
     fn number(&mut self) -> Result<Json, usize> {
+        // The scan of `jsonTranslateTextToBlob`'s number case: where the
+        // token ends, and where an error is reported.
         let start = self.pos;
-        let neg = match self.peek() {
-            Some(b'-') => {
-                self.pos += 1;
-                true
+        let at = |k: usize| self.bytes.get(k).copied().unwrap_or(0);
+        let c = at(start);
+        if c == b'.' {
+            if !at(start + 1).is_ascii_digit() {
+                return Err(start);
             }
-            Some(b'+') => {
-                self.pos += 1;
-                false
-            }
-            _ => false,
-        };
-        // Signed `Infinity` / `NaN`.
-        match self.peek() {
-            Some(b'I') => {
-                return self.literal(
-                    "Infinity",
-                    Json::Real(
-                        if neg {
-                            f64::NEG_INFINITY
-                        } else {
-                            f64::INFINITY
-                        },
-                        None,
-                    ),
-                );
-            }
-            Some(b'N') => return self.literal("NaN", Json::Null),
-            _ => {}
-        }
-        // Hexadecimal integer (`0x…` / `0X…`).
-        if self.peek() == Some(b'0') && matches!(self.bytes.get(self.pos + 1), Some(b'x' | b'X')) {
-            self.pos += 2;
-            let digits_start = self.pos;
-            let mut v: u64 = 0;
-            while let Some(c) = self.peek() {
-                let Some(d) = (c as char).to_digit(16) else {
-                    break;
+        } else if (c == b'-' || c == b'+') && !at(start + 1).is_ascii_digit() {
+            // JSON5 `±Infinity` (SQLite takes `inf` / `infinity` in any case).
+            if self
+                .bytes
+                .get(start + 1..start + 4)
+                .is_some_and(|w| w.eq_ignore_ascii_case(b"inf"))
+            {
+                let long = self
+                    .bytes
+                    .get(start + 4..start + 9)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"inity"));
+                self.pos = start + if long { 9 } else { 4 };
+                let r = if c == b'-' {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
                 };
-                v = v.wrapping_mul(16).wrapping_add(d as u64);
-                self.pos += 1;
+                return Ok(Json::Real(r, None));
             }
-            if self.pos == digits_start {
-                return Err(start); // `0x` with no digits
+            if at(start + 1) != b'.' {
+                return Err(start);
+            }
+        }
+        let d = if c == b'-' || c == b'+' {
+            start + 1
+        } else {
+            start
+        };
+        // Hexadecimal integer (`0x…` / `0X…`, at least one digit).
+        if at(d) == b'0' && matches!(at(d + 1), b'x' | b'X') && at(d + 2).is_ascii_hexdigit() {
+            self.pos = d + 2;
+            let mut v: u64 = 0;
+            while let Some(d) = (at(self.pos) as char).to_digit(16) {
+                v = v.wrapping_mul(16).wrapping_add(u64::from(d));
+                self.pos += 1;
             }
             // SQLite stores the hex value modulo 2^64 as a signed integer, and
             // keeps the verbatim `0x…` text for the JSONB INT5 tag.
@@ -1504,33 +1411,59 @@ impl Parser<'_> {
             let raw = core::str::from_utf8(&self.bytes[start..self.pos])
                 .ok()
                 .map(String::from);
-            return Ok(Json::Int(if neg { i.wrapping_neg() } else { i }, raw));
+            return Ok(Json::Int(if c == b'-' { i.wrapping_neg() } else { i }, raw));
         }
-        // A JSON number's integer part may not carry a leading zero: `0` must
-        // stand alone (`0`, `0.5`, `0e1`, `-0`). `00`, `007`, `01`, `00.5` and
-        // `-01` are malformed, exactly as sqlite's parser rejects them. (The
-        // `0x…` hex form was already handled above.) sqlite points
-        // `json_error_position` at the number token's *second* character (`start
-        // + 1`), whether or not the token opened with a sign — `-01` reports the
-        // same offset as `01`.
-        if self.peek() == Some(b'0') && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit)
-        {
+        // A JSON number's integer part may not carry a leading zero (`01`,
+        // `-01`): reported at the token's second character.
+        if at(d) == b'0' && at(d + 1).is_ascii_digit() {
             return Err(start + 1);
         }
-        let mut is_real = false;
-        while let Some(c) = self.peek() {
-            match c {
-                b'0'..=b'9' => self.pos += 1,
-                b'.' | b'e' | b'E' | b'+' | b'-' => {
-                    is_real = true;
-                    self.pos += 1;
-                }
-                _ => break,
+        let mut is_real = c == b'.';
+        let mut seen_e = false;
+        let mut j = start + 1;
+        loop {
+            let ch = at(j);
+            if ch.is_ascii_digit() {
+                j += 1;
+                continue;
             }
+            if ch == b'.' {
+                if is_real {
+                    return Err(j);
+                }
+                is_real = true;
+                j += 1;
+                continue;
+            }
+            if ch == b'e' || ch == b'E' {
+                if at(j - 1) < b'0'
+                    && !(at(j - 1) == b'.' && j >= start + 2 && at(j - 2).is_ascii_digit())
+                {
+                    return Err(j);
+                }
+                if seen_e {
+                    return Err(j);
+                }
+                is_real = true;
+                seen_e = true;
+                let mut c2 = at(j + 1);
+                if c2 == b'+' || c2 == b'-' {
+                    j += 1;
+                    c2 = at(j + 1);
+                }
+                if !c2.is_ascii_digit() {
+                    return Err(j);
+                }
+                j += 1;
+                continue;
+            }
+            break;
         }
-        if self.pos == start || (neg && self.pos == start + 1) {
-            return Err(start); // no digits consumed (e.g. bare `+`/`-`/`.`)
+        if at(j - 1) < b'0' && !(at(j - 1) == b'.' && j >= start + 2 && at(j - 2).is_ascii_digit())
+        {
+            return Err(j);
         }
+        self.pos = j;
         let Ok(tok) = core::str::from_utf8(&self.bytes[start..self.pos]) else {
             return Err(start);
         };
@@ -1640,56 +1573,11 @@ fn json5_fixup_number(src: &str) -> String {
 /// standard-JSON escape and all literal text pass through verbatim. Verbatim
 /// runs are copied as whole `&str` slices, so multi-byte UTF-8 is preserved.
 fn json5_to_json_text(body: &str) -> String {
-    let b = body.as_bytes();
-    let mut out = String::with_capacity(body.len());
-    let mut i = 0;
-    let mut run = 0; // start of the current verbatim (uncopied) run
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() {
-            out.push_str(&body[run..i]); // flush the run before this escape
-            match b[i + 1] {
-                // `\xHH` → `\u00HH` (the two hex digits were validated on parse).
-                b'x' => {
-                    out.push_str("\\u00");
-                    out.push_str(&body[i + 2..i + 4]);
-                    i += 4;
-                }
-                b'0' => {
-                    out.push_str("\\u0000");
-                    i += 2;
-                }
-                b'\'' => {
-                    out.push('\'');
-                    i += 2;
-                }
-                b'v' => {
-                    out.push_str("\\u000b");
-                    i += 2;
-                }
-                // A line continuation: drop the backslash and the terminator
-                // (`\r\n` counts as one).
-                b'\n' => i += 2,
-                // ... or U+2028 / U+2029 (three UTF-8 bytes).
-                0xe2 => i += 4,
-                b'\r' => {
-                    i += 2;
-                    if b.get(i) == Some(&b'\n') {
-                        i += 1;
-                    }
-                }
-                // A standard-JSON escape (incl. `\uXXXX`): copy it verbatim.
-                _ => {
-                    out.push_str(&body[i..i + 2]);
-                    i += 2;
-                }
-            }
-            run = i;
-        } else {
-            i += 1;
-        }
+    let b = text_bytes(body);
+    if !b.iter().any(|&c| c == b'\\' || c == b'"' || c < 0x20) {
+        return String::from(body);
     }
-    out.push_str(&body[run..]);
-    out
+    text_in(&super::json_blob::text5_to_json(&b)).into_owned()
 }
 
 /// Parse a JSON5 real-number token. `f64::from_str` already accepts a leading or
@@ -1766,11 +1654,12 @@ pub(crate) fn navigate_with_offset<'a>(
             }
             (Json::Array(items), Seg::Index(idx)) => {
                 let n = idx.resolve_read(items.len())?;
+                let next = items.get(n)?;
                 let mut at = body;
                 for vv in &items[..n] {
                     at += vv.jsonb_len();
                 }
-                cur = items.get(n)?;
+                cur = next;
                 value_offset = at;
                 id = at;
             }
@@ -1974,6 +1863,14 @@ pub(crate) fn blob_doc(b: &[u8]) -> Option<Json> {
 /// (`->`) it is that node re-rendered as JSON text. NULL doc or a missing path
 /// yields SQL NULL.
 pub fn arrow(doc: &Value, path_arg: &Value, as_text: bool) -> crate::Result<Value> {
+    if let Some(b) = super::json_blob::damaged_jsonb(doc) {
+        let mode = if as_text {
+            super::json_blob::ExtractMode::Sql
+        } else {
+            super::json_blob::ExtractMode::Json
+        };
+        return super::json_blob::extract(b, core::slice::from_ref(path_arg), mode);
+    }
     if matches!(doc, Value::Null) {
         return Ok(Value::Null);
     }
@@ -2031,7 +1928,7 @@ pub fn arrow(doc: &Value, path_arg: &Value, as_text: bool) -> crate::Result<Valu
 /// index (a non-negative integer is `$[n]`; a negative integer `-k` is the
 /// end-relative `$[#-k]`, matching SQLite), a string starting with `$` is used
 /// verbatim, any other string is an object label `$.label`.
-fn arrow_path(v: &Value) -> String {
+pub(crate) fn arrow_path(v: &Value) -> String {
     // The abbreviated PATH forms of `->` / `->>` (jsonExtractFunc,
     // JSON_ABPATH): an INTEGER is `$[N]` (`$[#N]` when negative); text
     // that is all alphanumerics and `_` (the empty text too) is `$.TEXT`;
@@ -2635,14 +2532,17 @@ fn json_emit_node(
 pub(crate) fn json_tvf_rows(
     tree: bool,
     doc: &Value,
+    parsed: Option<Json>,
     path: Option<&str>,
 ) -> crate::error::Result<Vec<Vec<Value>>> {
     // A BLOB document is SQLite's binary JSONB (decoded as a complete
     // value, trailing bytes rejected); a text/numeric document is
-    // parsed as JSON text. Either failure is `malformed JSON`.
-    let root = match doc {
-        Value::Blob(b) => blob_doc(b),
-        _ => parse(&jtext(doc)),
+    // parsed as JSON text. Either failure is `malformed JSON`. `parsed`
+    // is the document already parsed by the caller, if it was.
+    let root = match (parsed, doc) {
+        (Some(j), _) => Some(j),
+        (None, Value::Blob(b)) => blob_doc(b),
+        (None, _) => parse(&jtext(doc)),
     };
     let Some(root) = root else {
         return Err(crate::error::Error::Error("malformed JSON".into()));
@@ -2889,7 +2789,7 @@ fn json_tree_walk(
 
 /// `jsonbPayloadSize`: the header size `n` and payload size `sz` of the
 /// node at `i`; `n == 0` when the node does not fit in the blob.
-fn jsonb_payload_size(b: &[u8], i: usize) -> (usize, usize) {
+pub(crate) fn jsonb_payload_size(b: &[u8], i: usize) -> (usize, usize) {
     let Some(&h) = b.get(i) else {
         return (0, 0);
     };
@@ -2925,20 +2825,6 @@ fn jsonb_payload_size(b: &[u8], i: usize) -> (usize, usize) {
         return (0, 0);
     }
     (n, sz)
-}
-
-/// `jsonFuncArgMightBeBinary`: whether a BLOB value argument has a JSONB
-/// header spanning exactly the blob (a NULL/true/false with a payload has
-/// not); any other BLOB is one JSON cannot hold.
-pub(crate) fn jsonb_might_be_binary(b: &[u8]) -> bool {
-    let Some(&c) = b.first() else {
-        return false;
-    };
-    if c & 0x0f > JSONB_OBJECT {
-        return false;
-    }
-    let (n, sz) = jsonb_payload_size(b, 0);
-    n > 0 && sz + n == b.len() && !(c & 0x0f <= JSONB_FALSE && sz > 0)
 }
 
 /// `jsonArgIsJsonb`: whether a BLOB argument is taken as JSONB (a header
@@ -3246,7 +3132,7 @@ pub(crate) fn jsonb_validity_check(b: &[u8], i: usize, end: usize, depth: usize)
 }
 
 /// `jsonbType[]`.
-const JSONB_TYPE_NAME: [&str; 16] = [
+pub(crate) const JSONB_TYPE_NAME: [&str; 16] = [
     "null", "true", "false", "integer", "integer", "real", "real", "text", "text", "text", "text",
     "array", "object", "", "", "",
 ];
@@ -3274,6 +3160,10 @@ pub(crate) struct JsonbWalk {
     parents: Vec<JsonbWalkParent>,
     path: Vec<u8>,
     i_rowid: i64,
+    /// `nRoot`: the length of the ROOT path.
+    n_root: usize,
+    /// `iRootKey`: the array index of the ROOT element.
+    i_root_key: u32,
 }
 
 fn malformed() -> crate::error::Error {
@@ -3281,50 +3171,80 @@ fn malformed() -> crate::error::Error {
 }
 
 impl JsonbWalk {
-    /// `jsonEachFilter` for a JSONB document with no ROOT argument (or
-    /// `$`). `None` when the document is not a malformed JSONB blob (the
-    /// materialized rows of [`json_tvf_rows`] apply).
+    /// `jsonEachFilter` for a damaged JSONB document (see
+    /// [`super::json_blob`]), rooted at `path` (which starts with `$`).
+    /// `None` when the document is not such a blob (the materialized rows
+    /// of [`json_tvf_rows`] apply).
     pub(crate) fn for_malformed(
         recursive: bool,
         jsonb: bool,
         doc: &Value,
         path: Option<&str>,
-    ) -> Option<JsonbWalk> {
-        let Value::Blob(b) = doc else {
-            return None;
+    ) -> crate::error::Result<Option<JsonbWalk>> {
+        let Some(b) = super::json_blob::damaged_jsonb(doc) else {
+            return Ok(None);
         };
-        if !matches!(path, None | Some("$"))
-            || !jsonb_arg_is_jsonb(b)
-            || Json::from_jsonb(b).is_some()
-        {
-            return None;
-        }
         let blob = b.to_vec();
-        let (n, sz) = jsonb_payload_size(&blob, 0);
         let mut w = JsonbWalk {
             recursive,
             jsonb,
             i: 0,
-            i_end: n + sz,
+            i_end: 0,
             e_type: 0,
             parents: Vec::new(),
             path: b"$".to_vec(),
             i_rowid: 0,
+            n_root: 1,
+            i_root_key: 0,
             blob,
         };
-        let t = w.blob[0] & 0x0f;
+        let mut i = 0;
+        if let Some(z) = path {
+            let mut zb = text_bytes(z).into_owned();
+            if let Some(n) = zb.iter().position(|&c| c == 0) {
+                zb.truncate(n);
+            }
+            if zb.len() > 1 {
+                let mut st = super::json_blob::Lookup::default();
+                match super::json_blob::lookup(&w.blob, 0, &zb[1..], 0, &mut st) {
+                    Ok(found) => {
+                        if st.label != 0 {
+                            w.i = st.label;
+                            w.e_type = JSONB_OBJECT;
+                        } else {
+                            w.i = found;
+                            w.e_type = JSONB_ARRAY;
+                            w.i_root_key = st.array_idx;
+                        }
+                        i = found;
+                    }
+                    Err(super::json_blob::LookupErr::NotFound) => return Ok(Some(w)),
+                    Err(_) => {
+                        return Err(crate::error::Error::Error(alloc::format!(
+                            "bad JSON path: {}",
+                            path_q(z)
+                        )));
+                    }
+                }
+            }
+            w.n_root = zb.len();
+            w.path = zb;
+        }
+        let (n, sz) = jsonb_payload_size(&w.blob, i);
+        w.i_end = i + n + sz;
+        let t = w.blob[i] & 0x0f;
         if t >= JSONB_ARRAY && !recursive {
-            w.i = n;
+            w.i = i + n;
             w.e_type = t;
             w.parents.push(JsonbWalkParent {
-                i_head: n,
-                i_value: 0,
+                i_head: w.i,
+                i_value: i,
                 i_end: w.i_end,
                 i_key: 0,
                 n_path: 0,
             });
         }
-        Some(w)
+        Ok(Some(w))
     }
 
     /// `jsonEachEof`.
@@ -3451,24 +3371,25 @@ impl JsonbWalk {
 
     /// `jsonReturnFromBlob`.
     fn return_from_blob(&self, i: usize, e_mode: u8) -> crate::error::Result<Value> {
-        let (n, sz) = jsonb_payload_size(&self.blob, i);
-        if n == 0 {
-            return Err(malformed());
-        }
-        let payload = &self.blob[i + n..i + n + sz];
-        let text = |p: &[u8]| Value::Text(crate::value::Text::from_bytes(p.to_vec()));
-        match self.type_at(i) {
-            JSONB_NULL | JSONB_TRUE | JSONB_FALSE if sz != 0 => Err(malformed()),
-            JSONB_TEXT | JSONB_TEXTRAW => Ok(text(payload)),
-            JSONB_ARRAY | JSONB_OBJECT if e_mode == 2 => {
-                Ok(Value::Blob(self.blob[i..i + n + sz].to_vec()))
+        super::json_blob::return_from_blob(&self.blob, i, e_mode)
+    }
+
+    /// `jsonEachPathLength`: the length of the `path` column's text.
+    fn path_length(&self) -> usize {
+        let z = &self.path;
+        let mut n = z.len();
+        if self.i_rowid == 0 && self.recursive && n >= 2 {
+            while n > 1 {
+                n -= 1;
+                if z[n] == b'[' || z[n] == b'.' {
+                    let mut st = super::json_blob::Lookup::default();
+                    if super::json_blob::lookup(&self.blob, 0, &z[1..n], 0, &mut st).is_ok() {
+                        break;
+                    }
+                }
             }
-            JSONB_NULL..=JSONB_OBJECT => match decode_jsonb(&self.blob[i..i + n + sz]) {
-                Some((j, _)) => Ok(j.to_sql()),
-                None => Err(malformed()),
-            },
-            _ => Err(malformed()),
         }
+        n
     }
 
     /// `jsonEachColumn` for the eight visible columns; the flag is whether
@@ -3478,7 +3399,14 @@ impl JsonbWalk {
         let v = match col {
             0 => {
                 if self.parents.is_empty() {
-                    Value::Null
+                    // The root row of json_tree() with a ROOT path.
+                    if self.n_root == 1 || !self.recursive {
+                        Value::Null
+                    } else if self.e_type == JSONB_OBJECT {
+                        self.return_from_blob(self.i, 1)?
+                    } else {
+                        Value::Integer(i64::from(self.i_root_key))
+                    }
                 } else if self.e_type == JSONB_OBJECT {
                     self.return_from_blob(self.i, 1)?
                 } else if self.e_type == JSONB_ARRAY {
@@ -3518,7 +3446,9 @@ impl JsonbWalk {
                 self.path.truncate(base);
                 Value::Text(v)
             }
-            7 => Value::Text(crate::value::Text::from_bytes(self.path.clone())),
+            7 => Value::Text(crate::value::Text::from_bytes(
+                self.path[..self.path_length()].to_vec(),
+            )),
             _ => Value::Null,
         };
         Ok((v, false))

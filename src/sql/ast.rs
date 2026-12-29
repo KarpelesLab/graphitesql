@@ -1071,6 +1071,8 @@ impl Expr {
             Expr::Function { args: items, .. } | Expr::RowValue(items) => {
                 items.iter().for_each(f);
             }
+            // Deleted by the parser: an integer leaf.
+            Expr::FalseAnd { .. } => {}
             Expr::InList { expr, list, .. } => {
                 f(expr);
                 list.iter().for_each(f);
@@ -1192,6 +1194,10 @@ impl Expr {
             Expr::IsNull { expr, negated } => Expr::IsNull {
                 expr: expr.clone(),
                 negated: *negated,
+            },
+            Expr::FalseAnd { left, right } => Expr::FalseAnd {
+                left: left.clone(),
+                right: right.clone(),
             },
             Expr::InList {
                 expr,
@@ -1387,6 +1393,19 @@ pub enum Expr {
         /// on a repeated function name). Synthetic calls carry [`Span::none`]. Does
         /// not affect equality.
         span: Span,
+    },
+    /// `left AND right` with a literal-false operand and no function call,
+    /// which `sqlite3ExprAnd` folds to the integer `0` at parse time. Only
+    /// built when an operand had parse-time side effects SQLite keeps after
+    /// deleting it — subqueries (each took a `selId`) or bound parameters
+    /// (each took a number) — so that converting the statement can repeat
+    /// them. Otherwise the fold is a plain [`IsNull`](Self::IsNull) over `0`.
+    /// Walks treat it as the integer leaf it folded to.
+    FalseAnd {
+        /// The deleted left operand.
+        left: Box<Expr>,
+        /// The deleted right operand.
+        right: Box<Expr>,
     },
     /// `expr IS [NOT] NULL`.
     IsNull {

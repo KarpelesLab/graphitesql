@@ -1212,6 +1212,7 @@ fn expr_nonliteral_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
         A::Subquery { .. } => ast_subquery_expr(e, vars),
         A::Exists { .. } => ast_exists_expr(e, vars),
         A::InSelect { .. } => ast_in_select_expr(e, vars),
+        A::FalseAnd { .. } => ast_false_and_expr(e, vars),
         A::Literal(_, _) | A::Parameter(_, _) => unreachable!("literal"),
         // Spine nodes are built by `expr_wrap_from_ast`.
         A::Paren(_)
@@ -1222,6 +1223,23 @@ fn expr_nonliteral_from_ast(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
         | A::Cast { .. }
         | A::Collate { .. } => unreachable!("spine node"),
     }
+}
+
+/// The `FalseAnd` arm of [`expr_nonliteral_from_ast`]: `sqlite3ExprAnd`
+/// deletes both operands once they are parsed, so their parse actions
+/// (the `selId`s of their subqueries, the numbers of their parameters)
+/// still happen; the node is the integer `0` (`sqlite3ExprAnd`'s
+/// `TK_INTEGER "0"`, which is no ORDER BY term number).
+#[inline(never)]
+fn ast_false_and_expr(e: &ast::Expr, vars: &mut VarList) -> Result<Expr> {
+    let ast::Expr::FalseAnd { left, right } = e else {
+        unreachable!("FalseAnd")
+    };
+    drop(expr_from_ast(left, vars)?);
+    drop(expr_from_ast(right, vars)?);
+    let mut z = Expr::int(0);
+    z.op2 = 1;
+    Ok(z)
 }
 
 /// The `Column` arm of [`expr_nonliteral_from_ast`], in a frame of its own.

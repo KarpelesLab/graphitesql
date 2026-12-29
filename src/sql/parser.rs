@@ -750,6 +750,24 @@ fn has_func(e: &Expr) -> bool {
     found
 }
 
+/// Whether parsing `e` did something SQLite keeps after deleting it (the
+/// `sqlite3ExprAnd` fold): a subquery took a `selId`, a parameter took a
+/// number.
+fn parse_side_effects(e: &Expr) -> bool {
+    let mut found = false;
+    crate::sql::ast::walk_shallow(e, &mut |n| {
+        found |= matches!(
+            n,
+            Expr::Subquery(_)
+                | Expr::Exists { .. }
+                | Expr::InSelect { .. }
+                | Expr::Parameter(..)
+                | Expr::FalseAnd { .. }
+        );
+    });
+    found
+}
+
 /// `sqlite3PExprIsNull`: `x ISNULL` / `x NOTNULL` where `x` is a non-NULL
 /// literal (under any `+`/`-` prefixes) folds to the integer `0`/`1` at parse
 /// time, so a chain of them never grows the tree. The folded integer is not
@@ -765,30 +783,57 @@ fn fold_is_null(expr: Expr, negated: bool) -> Expr {
     {
         p = x;
     }
-    let folds = matches!(
-        p,
-        Expr::Literal(
-            Literal::Integer(_) | Literal::Real(_) | Literal::Str(_) | Literal::Blob(_),
-            _
-        )
-    ) || is_folded_int(p).is_some();
+    let folded = is_folded_int(p).is_some();
+    let folds = folded
+        || matches!(
+            p,
+            Expr::Literal(
+                Literal::Integer(_) | Literal::Real(_) | Literal::Str(_) | Literal::Blob(_),
+                _
+            )
+        );
+    let inner = if !folds {
+        expr
+    } else if folded && !matches!(p, Expr::IsNull { expr, .. } if is_zero_literal(expr)) {
+        // A fold that keeps deleted operands (see [`Expr::FalseAnd`]):
+        // it stays the operand, so that their parse actions are repeated.
+        let mut e = expr;
+        loop {
+            match e {
+                Expr::Unary {
+                    op: UnaryOp::Negate | UnaryOp::Identity,
+                    expr: x,
+                }
+                | Expr::Paren(x) => e = *x,
+                other => break other,
+            }
+        }
+    } else {
+        Expr::literal(Literal::Integer(0))
+    };
     Expr::IsNull {
-        expr: Box::new(if folds {
-            Expr::literal(Literal::Integer(0))
-        } else {
-            expr
-        }),
+        expr: Box::new(inner),
         negated,
     }
+}
+
+fn is_zero_literal(e: &Expr) -> bool {
+    *e == Expr::literal(Literal::Integer(0))
 }
 
 /// The value of an integer the parser folded (`x ISNULL` / `x NOTNULL` of a
 /// literal, `0 AND x`): an `IsNull` node over the literal `0`.
 pub(crate) fn is_folded_int(e: &Expr) -> Option<i64> {
     match e {
-        Expr::IsNull { expr, negated } if **expr == Expr::literal(Literal::Integer(0)) => {
+        // (Over a fold that keeps deleted operands, the folded int.)
+        Expr::IsNull { expr, negated }
+            if is_zero_literal(expr)
+                || matches!(**expr, Expr::FalseAnd { .. } | Expr::IsNull { .. })
+                    && is_folded_int(expr).is_some() =>
+        {
             Some(i64::from(*negated))
         }
+        Expr::FalseAnd { .. } => Some(0),
         _ => None,
     }
 }
@@ -5553,7 +5598,14 @@ impl Parser {
                         && !has_func(&l)
                         && !has_func(&left)
                     {
-                        left = fold_is_null(Expr::literal(Literal::Integer(0)), false);
+                        left = if parse_side_effects(&l) || parse_side_effects(&left) {
+                            Expr::FalseAnd {
+                                left: Box::new(l),
+                                right: Box::new(left),
+                            }
+                        } else {
+                            fold_is_null(Expr::literal(Literal::Integer(0)), false)
+                        };
                         lh = 1;
                     } else {
                         left = Expr::Binary {
