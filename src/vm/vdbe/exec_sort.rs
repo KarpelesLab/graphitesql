@@ -3,7 +3,7 @@
 use super::cursor::{SORTER_TYPE_INTEGER, SORTER_TYPE_TEXT, Sorter};
 use super::mem::Mem;
 use super::record::*;
-use crate::vm::schema::KeyInfo;
+use crate::vm::schema::{KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, KeyInfo};
 use alloc::vec::Vec;
 
 impl Sorter {
@@ -25,11 +25,32 @@ impl Sorter {
         let data = &self.data;
         let desc0 = ki.a_sort_flags.first().copied().unwrap_or(0) != 0;
         let multi = ki.n_key_field > 1;
-        let mut full = |a: &[u8], b: &[u8]| -> i32 {
-            record_unpack(ki, b, &mut scratch);
+        // The right-hand record stays while the merge advances the left
+        // one: it is unpacked once for the run (`pbKey2Cached`).
+        let mut unpacked = usize::MAX;
+        // With `tail`, the first fields are known equal
+        // (`vdbeSorterCompareTail`: the comparison skips them).
+        let packed_ok = ki.enc <= crate::vm::vdbe::mem::SQLITE_UTF8
+            && ki
+                .a_coll
+                .iter()
+                .take(ki.n_key_field as usize)
+                .all(|c| c.as_ref().is_none_or(|c| c.coll.is_binary()));
+        let mut full = |a: &[u8], b: &[u8], bo: usize, tail: bool| -> i32 {
+            if packed_ok && let Some(r) = compare_packed(ki, a, b, tail as usize) {
+                return r;
+            }
+            if bo != unpacked {
+                record_unpack(ki, b, &mut scratch);
+                unpacked = bo;
+            }
             let n = (ki.n_key_field as usize).min(scratch.len()) as u16;
             let mut r = UnpackedRecord::new(ki, &scratch, n, 0);
-            sqlite3_vdbe_record_compare(a, &mut r)
+            if tail {
+                record_compare_with_skip(a, &mut r, true)
+            } else {
+                sqlite3_vdbe_record_compare(a, &mut r)
+            }
         };
         let mask = self.type_mask;
         // With a specialised first-field comparison, each record carries an
@@ -64,16 +85,114 @@ impl Sorter {
                 None
             };
             let res = match first {
-                Some(0) if multi => full(a, b),
+                Some(0) if multi => full(a, b, bo, true),
                 Some(0) => 0,
                 Some(r) if desc0 => -r,
                 Some(r) => r,
-                None => full(a, b),
+                None => full(a, b, bo, false),
             };
             res.cmp(&0)
         });
         self.recs = sorted.into_iter().map(|(_, o, l)| (o, l)).collect();
     }
+}
+
+/// `sqlite3VdbeRecordCompare` of record `a` against record `b` (as the
+/// unpacked key) on fields `start..` without unpacking `b`, for keys
+/// whose fields all compare with BINARY in a UTF-8 database: the same
+/// result for NULLs, integers, reals, texts and blobs. `None` (the caller
+/// unpacks) for anything else: an integer against a real, a NaN, a
+/// reserved serial type, or a record that does not parse cleanly.
+fn compare_packed(ki: &KeyInfo, a: &[u8], b: &[u8], start: usize) -> Option<i32> {
+    // The class order of the comparison: NULL, number, text, blob.
+    fn class(t: u32) -> u8 {
+        match t {
+            0 => 0,
+            1..=9 => 1,
+            _ if t & 1 == 1 => 2,
+            _ => 3,
+        }
+    }
+    fn int_of(t: u32, d: &[u8]) -> i64 {
+        match t {
+            8 => 0,
+            9 => 1,
+            _ => decode_int(t, d),
+        }
+    }
+    fn real_of(d: &[u8]) -> Option<f64> {
+        let r = f64::from_bits(u64::from_be_bytes(d.get(..8)?.try_into().ok()?));
+        (!r.is_nan()).then_some(r)
+    }
+    let (ha, na) = get_varint32(a);
+    let (hb, nb) = get_varint32(b);
+    let (ha, hb) = (ha as usize, hb as usize);
+    if ha > a.len() || hb > b.len() {
+        return None;
+    }
+    let (mut ia, mut ib, mut da, mut db) = (na, nb, ha, hb);
+    let n_key = ki.n_key_field as usize;
+    for i in 0..n_key {
+        if ib >= hb {
+            // `b` has no more fields: all of its fields matched.
+            return Some(0);
+        }
+        if ia >= ha {
+            return None;
+        }
+        let (ta, la) = get_varint32(&a[ia..]);
+        let (tb, lb) = get_varint32(&b[ib..]);
+        ia += la;
+        ib += lb;
+        let (sa, sb) = (serial_type_len(ta) as usize, serial_type_len(tb) as usize);
+        if matches!(ta, 10 | 11) || matches!(tb, 10 | 11) || da + sa > a.len() || db + sb > b.len()
+        {
+            return None;
+        }
+        if i >= start {
+            let (va, vb) = (&a[da..da + sa], &b[db..db + sb]);
+            let (ca, cb) = (class(ta), class(tb));
+            let rc = if ca != cb {
+                if ca < cb { -1 } else { 1 }
+            } else {
+                match ca {
+                    0 => 0,
+                    1 => match (ta == 7, tb == 7) {
+                        (false, false) => int_of(ta, va).cmp(&int_of(tb, vb)) as i32,
+                        (true, true) => {
+                            let (x, y) = (real_of(va)?, real_of(vb)?);
+                            if x < y {
+                                -1
+                            } else if x > y {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                        _ => return None,
+                    },
+                    _ => match va.cmp(vb) {
+                        core::cmp::Ordering::Less => -1,
+                        core::cmp::Ordering::Greater => 1,
+                        core::cmp::Ordering::Equal => 0,
+                    },
+                }
+            };
+            if rc != 0 {
+                let f = ki.a_sort_flags.get(i).copied().unwrap_or(0);
+                let null = ta == 0 || tb == 0;
+                if f != 0
+                    && (f & KEYINFO_ORDER_BIGNULL == 0 || (f & KEYINFO_ORDER_DESC != 0) != null)
+                {
+                    return Some(-rc);
+                }
+                return Some(rc);
+            }
+        }
+        da += sa;
+        db += sb;
+    }
+    Some(0)
 }
 
 /// The order-preserving prefix of a record's first field for

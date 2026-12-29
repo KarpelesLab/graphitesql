@@ -3281,22 +3281,24 @@ pub(crate) fn delete_with(
     path: &mut Path,
     scratch: &mut WriteScratch,
 ) -> Result<bool> {
-    if delete_fast(wp, path.last().copied(), scratch)? {
+    if delete_fast(wp, path.last().copied(), path.len() == 1, scratch)? {
         return Ok(true);
     }
     delete_general(wp, path, scratch)
 }
 
 /// The common case of [`delete_with`] alone: the entry at `leaf` (the
-/// last entry of the write path) is removed in place. Returns `false`,
-/// with nothing modified, when [`delete_general`] is needed.
+/// last entry of the write path; `root`: the b-tree's root page, a leaf)
+/// is removed in place. Returns `false`, with nothing modified, when
+/// [`delete_general`] is needed.
 #[inline]
 pub(crate) fn delete_leaf(
     wp: &mut WritePager,
     leaf: (u32, usize),
+    root: bool,
     scratch: &mut WriteScratch,
 ) -> Result<bool> {
-    delete_fast(wp, Some(leaf), scratch)
+    delete_fast(wp, Some(leaf), root, scratch)
 }
 
 /// [`delete_with`] past its in-place case (which the caller tried).
@@ -3316,11 +3318,15 @@ pub(crate) fn delete_general(
 
 /// The common case of [`delete_with`], done in place on the pager's copy of
 /// the page without a [`Store`]: the entry is on a leaf, has no overflow
-/// pages, and the leaf needs no rebalancing afterwards. Returns `false`,
-/// with nothing modified, when the general path is needed.
+/// pages, and the leaf needs no rebalancing afterwards. A leaf that is the
+/// b-tree's root (`root`) never does, even when it empties: `balance()`
+/// leaves an underfull root as it is (e.g. the queue of a recursive CTE,
+/// emptied by every step). Returns `false`, with nothing modified, when
+/// the general path is needed.
 fn delete_fast(
     wp: &mut WritePager,
     leaf: Option<(u32, usize)>,
+    root: bool,
     scratch: &mut WriteScratch,
 ) -> Result<bool> {
     let Some((pgno, idx)) = leaf else {
@@ -3352,12 +3358,12 @@ fn delete_fast(
                     info.n_size
                 }
             };
-            if pc + n_size > usable || p.n_cell == 1 {
+            if pc + n_size > usable || (p.n_cell == 1 && !root) {
                 return Ok(false);
             }
             // `balance()` would run if the leaf ended up more than two
-            // thirds empty.
-            if (p.n_free + n_size as i64 + 2) * 3 > usable as i64 * 2 {
+            // thirds empty (and change nothing on a root).
+            if !root && (p.n_free + n_size as i64 + 2) * 3 > usable as i64 * 2 {
                 return Ok(false);
             }
             p.drop_cell(idx, n_size, secure)?;

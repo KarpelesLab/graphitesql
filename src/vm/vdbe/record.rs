@@ -528,7 +528,7 @@ pub fn record_compare_string(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
 /// `sqlite3VdbeRecordCompareWithSkip`: the general comparison; with `skip`
 /// the first fields are known to be equal and are not compared again.
 #[inline(never)]
-fn record_compare_with_skip(key1: &[u8], p2: &mut UnpackedRecord, skip: bool) -> i32 {
+pub(crate) fn record_compare_with_skip(key1: &[u8], p2: &mut UnpackedRecord, skip: bool) -> i32 {
     let n_key1 = key1.len();
     if n_key1 == 0 {
         p2.err_code = 11;

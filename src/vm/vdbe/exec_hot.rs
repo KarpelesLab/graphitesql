@@ -11,8 +11,9 @@
 //! back. Opcodes that call out (aggregate steps, functions, seeks) publish
 //! the program counter first, as the full interpreter would have.
 //!
-//! Only programs without `OP_OpenDup` groups run here (see
-//! `claim_dup_eph`): those need a check before every instruction.
+//! In a program with `OP_OpenDup` groups (window functions) every cursor
+//! opcode first hands the group's ephemeral database to its cursor (see
+//! `claim_dup_eph`).
 
 use super::*;
 
@@ -21,7 +22,7 @@ impl<'v> VdbeExec<'v> {
     /// handle, which is left at `self.pc` for the caller; `Some` when the
     /// program produced a row.
     #[inline(never)]
-    pub(super) fn exec_hot(
+    pub(super) fn exec_hot<const DUPS: bool>(
         &mut self,
         a_op: &'v [VdbeOp],
         env: &mut VdbeEnv,
@@ -69,6 +70,12 @@ impl<'v> VdbeExec<'v> {
             cov_op!(op.opcode, op.p5, pc);
             if let Some((s, base)) = scan {
                 s.hit(base + pc);
+            }
+            // `DUPS`: the program has `OP_OpenDup` groups (the caller picks;
+            // `OP_OpenDup` is not run here, and after an `OP_Close` dissolves
+            // a group a stale `true` only costs the lookups).
+            if DUPS && crate::vm::vdbe::exec_agg::op_uses_cursor_p1(op.opcode) {
+                tri!(self.claim_dup_eph(op));
             }
             match op.opcode {
                 OP_Goto | OP_Init => {

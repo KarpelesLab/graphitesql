@@ -227,7 +227,7 @@ pub struct ExecState {
     pub ddl: super::exec_ddl::DdlExec,
     /// `OP_OpenDup` groups (window functions): cursor -> the cursor whose
     /// ephemeral table it duplicates.
-    pub(crate) eph_dups: BTreeMap<usize, usize>,
+    pub(crate) eph_dups: super::exec_agg::DupGroups,
     /// The pre-update hook's calls (`exec_hook`).
     pub hook: super::exec_hook::HookState,
     /// Cursor objects of a previous execution, by slot, for the cursor
@@ -1012,9 +1012,12 @@ impl<'v> VdbeExec<'v> {
         loop {
             // The row-loop opcodes run in the inner loop (exec_hot), which
             // returns here for any other opcode.
-            if self.s.eph_dups.is_empty()
-                && let Some(r) = self.exec_hot(a_op, env)?
-            {
+            let hot = if self.s.eph_dups.is_empty() {
+                self.exec_hot::<false>(a_op, env)?
+            } else {
+                self.exec_hot::<true>(a_op, env)?
+            };
+            if let Some(r) = hot {
                 return Ok(r);
             }
             let pc = self.pc as usize;
@@ -2088,9 +2091,7 @@ impl<'v> VdbeExec<'v> {
     fn reuse_ephemeral(&mut self, i: i32, n_field: u16, index: bool) -> Result<bool> {
         let iu = i as usize;
         // noReuse: cursors of an OP_OpenDup group share the table.
-        if !self.s.eph_dups.is_empty()
-            && (self.s.eph_dups.contains_key(&iu) || self.s.eph_dups.values().any(|g| *g == iu))
-        {
+        if !self.s.eph_dups.is_empty() && self.s.eph_dups.involves(iu) {
             return Ok(false);
         }
         let Some(Some(c)) = self.cursors.get_mut(iu) else {

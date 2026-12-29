@@ -696,45 +696,116 @@ impl VdbeExec<'_> {
 // OP_OpenDup: several cursors on one ephemeral table (window functions).
 // ---------------------------------------------------------------------
 
-/// Whether `opcode` uses `P1` as a cursor number.
-fn op_uses_cursor_p1(opcode: u8) -> bool {
-    matches!(
-        opcode,
-        OP_Rewind
-            | OP_Last
-            | OP_Next
-            | OP_Prev
-            | OP_Column
-            | OP_Rowid
-            | OP_RowData
-            | OP_Delete
-            | OP_Insert
-            | OP_NewRowid
-            | OP_SeekRowid
-            | OP_NotExists
-            | OP_SeekGE
-            | OP_SeekGT
-            | OP_SeekLE
-            | OP_SeekLT
-            | OP_ResetSorter
-            | OP_IdxInsert
-            | OP_IdxDelete
-            | OP_NullRow
-            | OP_Close
-            | OP_Found
-            | OP_NotFound
-            | OP_NoConflict
-            | OP_Sequence
-            | OP_Count
-    )
+/// Whether `opcode` uses `P1` as a cursor number (a table: it is asked
+/// before every opcode of a program with `OP_OpenDup` groups).
+#[inline(always)]
+pub(crate) fn op_uses_cursor_p1(opcode: u8) -> bool {
+    CURSOR_P1_OPS[opcode as usize] & 1 != 0
 }
 
 /// Whether `opcode` modifies the b-tree of its cursor.
+#[inline(always)]
 fn op_writes_cursor_p1(opcode: u8) -> bool {
-    matches!(
-        opcode,
-        OP_Insert | OP_Delete | OP_IdxInsert | OP_IdxDelete | OP_ResetSorter
-    )
+    CURSOR_P1_OPS[opcode as usize] & 2 != 0
+}
+
+/// By opcode: 1 when it uses `P1` as a cursor, 2 when it also writes the
+/// cursor's b-tree.
+static CURSOR_P1_OPS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let uses = [
+        OP_Rewind,
+        OP_Last,
+        OP_Next,
+        OP_Prev,
+        OP_Column,
+        OP_Rowid,
+        OP_RowData,
+        OP_Delete,
+        OP_Insert,
+        OP_NewRowid,
+        OP_SeekRowid,
+        OP_NotExists,
+        OP_SeekGE,
+        OP_SeekGT,
+        OP_SeekLE,
+        OP_SeekLT,
+        OP_ResetSorter,
+        OP_IdxInsert,
+        OP_IdxDelete,
+        OP_NullRow,
+        OP_Close,
+        OP_Found,
+        OP_NotFound,
+        OP_NoConflict,
+        OP_Sequence,
+        OP_Count,
+    ];
+    let mut i = 0;
+    while i < uses.len() {
+        t[uses[i] as usize] |= 1;
+        i += 1;
+    }
+    let writes = [
+        OP_Insert,
+        OP_Delete,
+        OP_IdxInsert,
+        OP_IdxDelete,
+        OP_ResetSorter,
+    ];
+    let mut i = 0;
+    while i < writes.len() {
+        t[writes[i] as usize] |= 2;
+        i += 1;
+    }
+    t
+};
+
+/// The `OP_OpenDup` groups of a program: cursor -> the cursor whose
+/// ephemeral table it duplicates. A program has a handful at most, and
+/// they are looked up before every cursor opcode, so a flat list.
+#[derive(Default, Debug)]
+pub(crate) struct DupGroups(Vec<(usize, usize)>);
+
+impl DupGroups {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The group of duplicate cursor `cur`.
+    #[inline]
+    pub(crate) fn get(&self, cur: usize) -> Option<usize> {
+        self.0.iter().find(|e| e.0 == cur).map(|e| e.1)
+    }
+
+    /// Whether `cur` is in a group, as a duplicate or as the cursor that
+    /// opened the table.
+    #[inline]
+    pub(crate) fn involves(&self, cur: usize) -> bool {
+        self.0.iter().any(|e| e.0 == cur || e.1 == cur)
+    }
+
+    pub(crate) fn insert(&mut self, cur: usize, group: usize) {
+        match self.0.iter_mut().find(|e| e.0 == cur) {
+            Some(e) => e.1 = group,
+            None => self.0.push((cur, group)),
+        }
+    }
+
+    pub(crate) fn remove(&mut self, cur: usize) {
+        self.0.retain(|e| e.0 != cur);
+    }
+
+    /// The duplicates of `group` (not `group` itself).
+    #[inline]
+    fn dups_of(&self, group: usize) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().filter(move |e| e.1 == group).map(|e| e.0)
+    }
 }
 
 impl VdbeExec<'_> {
@@ -756,7 +827,7 @@ impl VdbeExec<'_> {
                 ));
             }
         };
-        let group = self.s.eph_dups.get(&p2).copied().unwrap_or(p2);
+        let group = self.s.eph_dups.get(p2).unwrap_or(p2);
         let mut c = VdbeCursor::new(CURTYPE_BTREE, -1, n_field, BtCursor::new(root, ki));
         c.is_ephemeral = true;
         c.null_row = true;
@@ -773,26 +844,27 @@ impl VdbeExec<'_> {
             return Ok(());
         }
         let cur = op.p1 as usize;
-        let group = match self.s.eph_dups.get(&cur) {
-            Some(g) => *g,
-            None if self.s.eph_dups.values().any(|g| *g == cur) => cur,
-            None => return Ok(()),
-        };
-        let mut members: Vec<usize> = alloc::vec![group];
-        members.extend(
-            self.s
-                .eph_dups
-                .iter()
-                .filter(|(_, g)| **g == group)
-                .map(|(c, _)| *c),
-        );
         let holds = |cs: &[Option<alloc::boxed::Box<VdbeCursor>>], i: usize| {
             cs.get(i)
                 .and_then(|c| c.as_deref())
                 .is_some_and(|c| c.eph.is_some())
         };
+        // A read through the cursor that holds the database already (or
+        // any cursor's own ephemeral table): nothing to hand over.
+        if !op_writes_cursor_p1(op.opcode) && op.opcode != OP_Close && holds(&self.cursors, cur) {
+            return Ok(());
+        }
+        let group = match self.s.eph_dups.get(cur) {
+            Some(g) => g,
+            None if self.s.eph_dups.involves(cur) => cur,
+            None => return Ok(()),
+        };
+        // The group's members (the cursor that opened the table first),
+        // without allocating: this runs before every cursor opcode.
+        let dups = &self.s.eph_dups;
+        let members = || core::iter::once(group).chain(dups.dups_of(group));
         if !holds(&self.cursors, cur) {
-            let Some(&from) = members.iter().find(|&&m| holds(&self.cursors, m)) else {
+            let Some(from) = members().find(|&m| holds(&self.cursors, m)) else {
                 return Ok(());
             };
             let eph = self.cursors[from]
@@ -808,20 +880,19 @@ impl VdbeExec<'_> {
         if op.opcode == OP_Close {
             // Keep the database with another member of the group.
             let eph = self.cursors[cur].as_deref_mut().and_then(|c| c.eph.take());
-            if let Some(&to) = members
-                .iter()
-                .find(|&&m| m != cur && self.cursors.get(m).is_some_and(|c| c.is_some()))
+            if let Some(to) =
+                members().find(|&m| m != cur && self.cursors.get(m).is_some_and(|c| c.is_some()))
             {
                 self.cursors[to].as_deref_mut().expect("cursor").eph = eph;
             }
-            self.s.eph_dups.remove(&cur);
+            self.s.eph_dups.remove(cur);
             return Ok(());
         }
         if op_writes_cursor_p1(op.opcode) {
             let Some(eph) = self.cursors[cur].as_deref_mut().and_then(|c| c.eph.take()) else {
                 return Ok(());
             };
-            for &m in &members {
+            for m in members() {
                 if m == cur {
                     continue;
                 }
@@ -833,6 +904,9 @@ impl VdbeExec<'_> {
                     } else {
                         c.bt.save_position(&*eph)?;
                     }
+                    // Drop the cached row's page too (as `save_all_cursors`
+                    // does), so that the write does not copy the page.
+                    c.row.page = None;
                     c.cache_status = CACHE_STALE;
                 }
             }

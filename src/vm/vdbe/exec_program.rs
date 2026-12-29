@@ -58,7 +58,7 @@ struct VdbeFrame {
     n_db_change: Option<i64>,
     /// The caller's `OP_OpenDup` groups: they are keyed by cursor number,
     /// which a sub-program reuses for its own cursors.
-    eph_dups: BTreeMap<usize, usize>,
+    eph_dups: crate::vm::vdbe::exec_agg::DupGroups,
     /// The caller's aggregate contexts: they are keyed by register, and
     /// live in the caller's `aMem` in C.
     agg_ctx: Vec<Option<crate::vm::vdbe::exec_agg::AggCtx>>,

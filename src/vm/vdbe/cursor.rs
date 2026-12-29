@@ -1550,6 +1550,16 @@ impl BtCursor {
     ) -> Result<()> {
         let page = self.after_write(wp, pgno, current)?;
         let n = page.num_cells();
+        if n == 0 && pgno == self.root && page.page_type().is_leaf() {
+            // The b-tree is empty now: where `moveToRoot` would leave the
+            // cursor (a saved key would restore to nothing either), on the
+            // root, which the next `Rewind` / `Last` takes as it is.
+            self.stack.push((page, 0));
+            self.at_last = false;
+            self.skip_next = 0;
+            self.e_state = CURSOR_INVALID;
+            return Ok(());
+        }
         if n == 0 {
             self.save_key(rowid, key);
             return Ok(());
@@ -1590,7 +1600,12 @@ impl BtCursor {
         let gen0 = wp.overlay_generation();
         self.stack.release_top();
         self.wbuf.page = None;
-        let kept = match crate::btree::engine::delete_leaf(wp, leaf, &mut self.wbuf) {
+        let kept = match crate::btree::engine::delete_leaf(
+            wp,
+            leaf,
+            leaf.0 == self.root,
+            &mut self.wbuf,
+        ) {
             Ok(true) => true,
             Ok(false) => {
                 let mut path = self.write_path(leaf);
