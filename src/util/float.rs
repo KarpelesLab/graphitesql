@@ -168,16 +168,26 @@ fn sqrt_soft(x: f64) -> f64 {
         m <<= 1;
         e -= 1;
     }
-    // sqrt(m·2^e) = sqrt(m·2^72)·2^((e-72)/2); the integer root has 63 bits.
-    let n = (m as u128) << 72;
-    let s = isqrt(n);
-    let inexact = s * s != n;
-    let mut q = (s >> 10) as u64;
-    let low = (s & 0x3ff) as u64;
-    if low > 0x200 || (low == 0x200 && (inexact || q & 1 == 1)) {
-        q += 1;
+    // sqrt(m·2^e) = sqrt(n)·2^((e-52)/2) with n = m·2^52 in [2^104, 2^106):
+    // its root has 53 bits. Estimate it in floating point (`m` is exact as a
+    // double; four Newton steps from the bit-trick seed reach full precision),
+    // then settle `s = floor(sqrt(n))` exactly in integers. `sqrt(n)` rounds up
+    // iff `n > s² + s` (`(s + 1/2)² = s² + s + 1/4`, so never a tie).
+    let f = m as f64;
+    let mut y = asd((asu(f) >> 1) + 0x1ff8_0000_0000_0000);
+    for _ in 0..4 {
+        y = 0.5 * (y + f / y);
     }
-    let mut ee = (e - 72) / 2 + 10;
+    let n = (m as u128) << 52;
+    let mut s = (y * 67_108_864.0) as u64; // 2^26
+    while (s as u128) * (s as u128) > n {
+        s -= 1;
+    }
+    while ((s + 1) as u128) * ((s + 1) as u128) <= n {
+        s += 1;
+    }
+    let mut q = s + (n - (s as u128) * (s as u128) > s as u128) as u64;
+    let mut ee = (e - 52) / 2;
     if q == 1u64 << 53 {
         q >>= 1;
         ee += 1;
@@ -185,39 +195,20 @@ fn sqrt_soft(x: f64) -> f64 {
     asd((((ee + 1075) as u64) << 52) | (q & ((1u64 << 52) - 1)))
 }
 
-/// `floor(sqrt(n))` by the bit-by-bit method.
-fn isqrt(mut n: u128) -> u128 {
-    let mut x = 0u128;
-    let mut bit = 1u128 << 126;
-    while bit > n {
-        bit >>= 2;
-    }
-    while bit != 0 {
-        if n >= x + bit {
-            n -= x + bit;
-            x = (x >> 1) + bit;
-        } else {
-            x >>= 1;
-        }
-        bit >>= 2;
-    }
-    x
-}
-
 /// Veltkamp split of a finite `f64` into hi+lo with non-overlapping mantissas.
+#[inline]
 fn split(a: f64) -> (f64, f64) {
     let c = 134_217_729.0 * a; // 2^27 + 1
     let hi = c - (c - a);
     (hi, a - hi)
 }
 
-/// Error-free product: returns `(p, e)` with `p = fl(a*b)` and `a*b = p + e`.
+/// Error-free product: returns `(p, e)` with `p = fl(a*b)` and `a*b = p + e`
+/// (Dekker; exact while neither the split nor `e` overflows or underflows).
+#[inline]
 fn two_prod(a: f64, b: f64) -> (f64, f64) {
     let p = a * b;
-    let (ah, al) = split(a);
-    let (bh, bl) = split(b);
-    let e = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
-    (p, e)
+    (p, prod_err_soft(a, b, p))
 }
 
 /// `2^24` and `2^-24`, the 24-bit chunk radix used by the Payne–Hanek reduction.
@@ -464,13 +455,21 @@ fn rem_pio2_large(x: &[f64], e0: i32, nx: usize) -> (i32, f64, f64) {
 // * `exp`, `ln` (`log`), `log2` and `pow` are ports of the ARM
 //   optimized-routines algorithms glibc (and musl) ship, including their
 //   tables. glibc is built with FMA contraction on x86-64, so each `a*b + c`
-//   that the C compiler fuses is computed here with the software `fma` below.
+//   that the C compiler fuses is computed here with `fma` — the instruction
+//   where the platform has a cheap one, else an exact emulation (`fma_fast`,
+//   `fma_lazy` and friends below), or plain arithmetic where the product is
+//   provably exact.
 // * `log10`, `expm1`, `sinh`, `cosh` and `tanh` are ports of the fdlibm code
 //   glibc still uses for them (again with the compiler's FMA fusions).
 // * `sin`, `cos`, `tan`, `atan`, `atan2`, `asin`, `acos`, `asinh`, `acosh` and
-//   `atanh` are correctly rounded in glibc (IBM Accurate Mathematical Library /
-//   CORE-MATH); here they are evaluated in double-double arithmetic (~2^-100
-//   relative error) on top of fdlibm's argument reductions, then rounded once.
+//   `atanh` are correctly rounded here: evaluated in double-double arithmetic
+//   (~2^-100 relative error) on top of fdlibm's argument reductions, then
+//   rounded once (sin, cos, tan and atan try a cheaper path first, whose
+//   rounding is used only when provably the same). glibc's versions (IBM
+//   Accurate Mathematical Library / CORE-MATH) are correctly rounded or within
+//   ~0.55 ulp: glibc 2.43's sin, cos, tan and atan return the other neighbour
+//   for about 0.1% of arguments, those within a few thousandths of an ulp of a
+//   rounding midpoint (`tests/math_oracle_random.rs` measures it).
 //
 // Portions derived from fdlibm carry its notice:
 //
@@ -537,24 +536,211 @@ fn decompose(x: f64) -> (bool, u64, i32) {
     }
 }
 
+/// `hw_fma_or!(hw, soft)`: the expression `hw` (which may call
+/// `f64::mul_add`) where the platform's own fused multiply-add is cheap — an
+/// inlined instruction, or glibc's `fma` (which dispatches to the
+/// instruction) — and `soft` everywhere else (`no_std`, musl, and the other
+/// software-`fma` libcs, where `mul_add` is a slow library routine).
+macro_rules! hw_fma_or {
+    ($hw:expr, $soft:expr) => {{
+        #[cfg(all(
+            feature = "std",
+            any(
+                target_feature = "fma",
+                target_arch = "aarch64",
+                all(target_arch = "riscv64", target_feature = "d"),
+                target_env = "gnu",
+            )
+        ))]
+        {
+            $hw
+        }
+        #[cfg(not(all(
+            feature = "std",
+            any(
+                target_feature = "fma",
+                target_arch = "aarch64",
+                all(target_arch = "riscv64", target_feature = "d"),
+                target_env = "gnu",
+            )
+        )))]
+        {
+            $soft
+        }
+    }};
+}
+
 /// Fused multiply-add: `a·b + c` rounded once (round-to-nearest-even), like C
-/// `fma`. Computed exactly in 128-bit integer arithmetic, then rounded,
-/// including the subnormal range and overflow to ±∞. With `std` it is the
-/// platform's own (`f64::mul_add`: the instruction, or libm's `fma`), which
-/// being exactly rounded gives the same bits.
+/// `fma`: the platform's `f64::mul_add` where that is cheap (being exactly
+/// rounded, it gives the same bits), else [`fma_fast`].
 #[inline]
 pub(crate) fn fma(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(feature = "std")]
-    {
-        std::primitive::f64::mul_add(a, b, c)
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        fma_soft(a, b, c)
+    hw_fma_or!(std::primitive::f64::mul_add(a, b, c), fma_fast(a, b, c))
+}
+
+const EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+const TWO_M53: f64 = asd_const(0x3ca0_0000_0000_0000); // 2^-53
+const TWO_M54: f64 = asd_const(0x3c90_0000_0000_0000); // 2^-54
+
+/// [`fma`] for the sites where `|a·b|` is usually far below `|a·b + c|` (a
+/// Horner step, a small correction to a large term): the same bits, cheaper.
+///
+/// In software it first tries the doubly rounded `z = RN(c + RN(a·b))`. With
+/// `p = RN(a·b)`, `c + p = z + w` exactly (TwoSum) and `|a·b - p| <=
+/// ulp(p)/2`, so `a·b + c = z + w + δ` with `|δ| <= ulp(p)/2`. When `|w| +
+/// ulp(p)/2` is below half the gap from `z` to its nearer neighbour
+/// (`ulp(z)/2`, or `ulp(z)/4` when `z` is a power of two), `z` is the
+/// correctly rounded `a·b + c` — the one `fma` gives. Only otherwise (`z`
+/// close to a rounding boundary: a fraction `≈ ulp(p)/ulp(z)` of calls, plus
+/// zeros, subnormals, ±∞ and NaN, where the test is false) does it fall back
+/// to the exact [`fma_fast`]. The test itself is exact: `ulp(p)/2` and the
+/// half gap are powers of two (a half gap that would be subnormal rounds to
+/// 0 and fails the test), and a rounded `|w| + ulp(p)/2 < gap` implies the
+/// exact one. When `p` is subnormal the `ulp(p)/2` term reads as 0, which is
+/// still sound: `w` and the gap are then multiples of `2^-1074`, so `|w| <
+/// gap` leaves room for `|δ| <= 2^-1075`.
+#[inline]
+fn fma_lazy(a: f64, b: f64, c: f64) -> f64 {
+    hw_fma_or!(
+        std::primitive::f64::mul_add(a, b, c),
+        fma_lazy_soft(a, b, c)
+    )
+}
+
+/// The software [`fma_lazy`].
+#[cfg_attr(all(feature = "std", not(test)), allow(dead_code))]
+#[inline]
+fn fma_lazy_soft(a: f64, b: f64, c: f64) -> f64 {
+    let p = a * b;
+    let z = c + p;
+    let bb = z - c;
+    let w = (c - (z - bb)) + (p - bb);
+    let zu = asu(z);
+    let half_ulp_p = asd(asu(p) & EXP_MASK) * TWO_M53;
+    let gap = asd(zu & EXP_MASK) * if zu << 12 == 0 { TWO_M54 } else { TWO_M53 };
+    if asd(asu(w) & !(1u64 << 63)) + half_ulp_p < gap {
+        z
+    } else {
+        fma_fast(a, b, c)
     }
 }
 
-/// The `no_std` [`fma`].
+/// The exact error `a·b - p` of the product `p = RN(a·b)`, i.e. `fma(a, b,
+/// -p)`: in software, Dekker's error-free product, which is that same value
+/// as long as nothing overflows and the error is not subnormal — true at every
+/// call site (their operands stay within `2^±200` or so).
+#[inline]
+fn prod_err(a: f64, b: f64, p: f64) -> f64 {
+    hw_fma_or!(
+        std::primitive::f64::mul_add(a, b, -p),
+        prod_err_soft(a, b, p)
+    )
+}
+
+/// The software [`prod_err`] (Dekker).
+#[inline]
+fn prod_err_soft(a: f64, b: f64, p: f64) -> f64 {
+    let (ah, al) = split(a);
+    let (bh, bl) = split(b);
+    ((ah * bh - p) + ah * bl + al * bh) + al * bl
+}
+
+/// `fma(a, b, c)` where `RN(a·b) + c` is exact — `a·b` and `-c` within a
+/// factor of two (Sterbenz), as in `z·invc - 1` — so `RN((RN(a·b) + c) +
+/// (a·b - RN(a·b)))` is the single rounding of `a·b + c`. The product error
+/// comes from [`prod_err`].
+#[inline]
+fn fma_cancel(a: f64, b: f64, c: f64) -> f64 {
+    hw_fma_or!(
+        std::primitive::f64::mul_add(a, b, c),
+        fma_cancel_soft(a, b, c)
+    )
+}
+
+/// The software [`fma_cancel`].
+#[cfg_attr(all(feature = "std", not(test)), allow(dead_code))]
+#[inline]
+fn fma_cancel_soft(a: f64, b: f64, c: f64) -> f64 {
+    let p = a * b;
+    (p + c) + prod_err_soft(a, b, p)
+}
+
+/// `a·b + c` rounded once, in floating-point arithmetic, by Boldo and
+/// Melquiond's emulation ("Emulation of FMA and correctly rounded sums: proved
+/// algorithms using rounding to odd", IEEE Trans. Computers 57(4), 2008):
+///
+/// ```text
+/// (uh, ul) = a·b exactly        (Dekker's product, Veltkamp's split)
+/// (th, tl) = c + uh exactly     (Knuth's TwoSum)
+/// v        = tl + ul rounded to odd
+/// result   = th + v rounded to nearest
+/// ```
+///
+/// The theorem needs every step free of overflow and of underflow — `ul`
+/// must be the exact error of the product — so it only runs where `a` and
+/// `b` lie within `2^±500`, the product is above `2^-900` and `|c| < 2^1001`;
+/// anything else (zeros, subnormals, ±∞, NaN, extreme exponents) goes to the
+/// integer [`fma_soft`]. Rounding to odd: when `tl + ul` is inexact, the
+/// rounded sum is moved to the odd neighbour on the exact sum's side, which
+/// lets the final rounding see that the true value is not a midpoint.
+#[cfg_attr(all(feature = "std", not(test)), allow(dead_code))]
+#[inline]
+fn fma_fast(a: f64, b: f64, c: f64) -> f64 {
+    let ea = (asu(a) >> 52) & 0x7ff;
+    let eb = (asu(b) >> 52) & 0x7ff;
+    let ec = (asu(c) >> 52) & 0x7ff;
+    if ea.wrapping_sub(0x3ff - 500) < 1000
+        && eb.wrapping_sub(0x3ff - 500) < 1000
+        && ea + eb >= 2 * 0x3ff - 900
+        && ec < 0x3ff + 1001
+    {
+        return fma_bm(a, b, c);
+    }
+    fma_soft(a, b, c)
+}
+
+/// The Boldo–Melquiond steps of [`fma_fast`], without its range check: `a`
+/// and `b` finite within `2^±500`, `a·b` zero or above `2^-900`, `|c| <
+/// 2^1001`. (A zero product is fine: every step is then exact.)
+#[cfg_attr(all(feature = "std", not(test)), allow(dead_code))]
+#[inline]
+fn fma_bm(a: f64, b: f64, c: f64) -> f64 {
+    let (uh, ul) = two_prod(a, b);
+    let (th, tl) = two_sum(c, uh);
+    let (s, e) = two_sum(tl, ul);
+    let sb = asu(s);
+    // `s == 0` implies `e == 0` (a sum that rounds to zero is exact).
+    let v = if e != 0.0 && sb & 1 == 0 {
+        // Toward the exact sum: away from zero when `e` has `s`'s sign.
+        asd(if (asu(e) ^ sb) >> 63 == 0 {
+            sb + 1
+        } else {
+            sb - 1
+        })
+    } else {
+        s
+    };
+    th + v
+}
+
+/// [`fma`] at a site whose operands are known to meet [`fma_bm`]'s range
+/// (checked in debug builds), skipping [`fma_fast`]'s range test.
+#[inline]
+fn fma_in_range(a: f64, b: f64, c: f64) -> f64 {
+    debug_assert!(
+        abs(a) < 1e150
+            && abs(b) < 1e150
+            && abs(c) < 1e300
+            && (a * b == 0.0 || abs(a * b) > 1e-270)
+            && (a == 0.0 || abs(a) > 1e-150)
+            && (b == 0.0 || abs(b) > 1e-150),
+        "fma_in_range({a:e}, {b:e}, {c:e})"
+    );
+    hw_fma_or!(std::primitive::f64::mul_add(a, b, c), fma_bm(a, b, c))
+}
+
+/// [`fma`] in 128-bit integer arithmetic: exact for every input, including
+/// the subnormal range and overflow to ±∞ (the slow path of [`fma_fast`]).
 #[cfg_attr(all(feature = "std", not(test)), allow(dead_code))]
 fn fma_soft(a: f64, b: f64, c: f64) -> f64 {
     if a.is_finite() && b.is_finite() && !c.is_finite() {
@@ -646,6 +832,11 @@ fn fma_soft(a: f64, b: f64, c: f64) -> f64 {
 // ---------------------------------------------------------------------------
 
 const INV_LN2_N: f64 = asd_const(0x4067_1547_652b_82fe);
+/// `NEG_LN2_HI_N` has 36 significant bits, so `kd·NEG_LN2_HI_N` is exact for
+/// every `|kd| <= 189096` (checked exhaustively) and `fma(kd, NEG_LN2_HI_N,
+/// x)` is plain `x + kd·NEG_LN2_HI_N`. The reduction only sees `|x| < 1024`,
+/// `|kd| <= 189097`; at the very edge (`|x| > 1023.99`) the product may round,
+/// but there `exp`/`pow` are `±∞` or `±0` whatever the last bits of `r`.
 const NEG_LN2_HI_N: f64 = asd_const(0xbf76_2e42_fefa_0000);
 const NEG_LN2_LO_N: f64 = asd_const(0xbd0c_f79a_bc9e_3b3a);
 const EXP_SHIFT: f64 = asd_const(0x4338_0000_0000_0000);
@@ -714,10 +905,10 @@ fn exp_core(x: f64) -> f64 {
         abstop = 0;
     }
     // exp(x) = 2^(k/N) * exp(r), with exp(r) in [2^(-1/2N),2^(1/2N)].
-    let kd = fma(INV_LN2_N, x, EXP_SHIFT);
+    let kd = fma_lazy(INV_LN2_N, x, EXP_SHIFT);
     let ki = asu(kd);
     let kd = kd - EXP_SHIFT;
-    let r = fma(kd, NEG_LN2_LO_N, fma(kd, NEG_LN2_HI_N, x));
+    let r = fma_lazy(kd, NEG_LN2_LO_N, x + kd * NEG_LN2_HI_N);
     let idx = 2 * (ki % 128) as usize;
     let top = ki << 45;
     let tail = tabd(&EXP_TAB, idx);
@@ -728,17 +919,17 @@ fn exp_core(x: f64) -> f64 {
         return exp_specialcase(tmp, sbits, ki);
     }
     let scale = asd(sbits);
-    fma(scale, tmp, scale)
+    fma_lazy(scale, tmp, scale)
 }
 
 /// `tail + r + r2·(C2 + r·C3) + r2·r2·(C4 + r·C5)` with glibc's fusions.
 #[inline]
 fn exp_poly(tail: f64, r: f64, r2: f64) -> f64 {
     let c = |i: usize| tabd(&EXP_POLY, i);
-    let a = fma(r, c(1), c(0));
-    let b = fma(r, c(3), c(2));
-    let t = fma(r2, a, tail + r);
-    fma(r2 * r2, b, t)
+    let a = fma_lazy(r, c(1), c(0));
+    let b = fma_lazy(r, c(3), c(2));
+    let t = fma_lazy(r2, a, tail + r);
+    fma_lazy(r2 * r2, b, t)
 }
 
 /// Natural logarithm (ARM optimized-routines `log`, bit-exact with glibc).
@@ -756,9 +947,9 @@ fn log_core(x: f64) -> f64 {
         let r = x - 1.0;
         let r2 = r * r;
         let r3 = r * r2;
-        let inner = fma(r3, b(10), fma(r2, b(9), fma(r, b(8), b(7))));
-        let mid = fma(r3, inner, fma(r2, b(6), fma(r, b(5), b(4))));
-        let outer = fma(r3, mid, fma(r2, b(3), fma(r, b(2), b(1))));
+        let inner = fma_lazy(r3, b(10), fma_lazy(r2, b(9), fma_lazy(r, b(8), b(7))));
+        let mid = fma_lazy(r3, inner, fma_lazy(r2, b(6), fma_lazy(r, b(5), b(4))));
+        let outer = fma_lazy(r3, mid, fma_lazy(r2, b(3), fma_lazy(r, b(2), b(1))));
         let w = r * 134_217_728.0; // 0x1p27
         let rhi = r + w - w;
         let rlo = r - rhi;
@@ -792,16 +983,17 @@ fn log_core(x: f64) -> f64 {
     let invc = tabd(&LOG_TAB, 2 * i);
     let logc = tabd(&LOG_TAB, 2 * i + 1);
     let z = asd(iz);
-    let r = fma(z, invc, -1.0);
+    let r = fma_cancel(z, invc, -1.0);
     let kd = k as f64;
-    let w = fma(kd, LOG_LN2_HI, logc);
+    // `kd·LOG_LN2_HI` is exact (11 + 42 bits), so this is the fused value.
+    let w = kd * LOG_LN2_HI + logc;
     let hi = w + r;
-    let lo = fma(kd, LOG_LN2_LO, w - hi + r);
+    let lo = fma_in_range(kd, LOG_LN2_LO, w - hi + r);
     let a = |i: usize| tabd(&LOG_POLY, i);
     let r2 = r * r;
-    let p = fma(r2, fma(r, a(4), a(3)), fma(r, a(2), a(1)));
-    let t = fma(r2, a(0), lo);
-    let t = fma(r * r2, p, t);
+    let p = fma_lazy(r2, fma_lazy(r, a(4), a(3)), fma_lazy(r, a(2), a(1)));
+    let t = fma_in_range(r2, a(0), lo);
+    let t = fma_lazy(r * r2, p, t);
     t + hi
 }
 
@@ -818,15 +1010,15 @@ fn log2_core(x: f64) -> f64 {
         let b = |i: usize| tabd(&LOG2_POLY1, i);
         let r = x - 1.0;
         let hi = r * INV_LN2_HI;
-        let mut lo = fma(r, INV_LN2_LO, fma(r, INV_LN2_HI, -hi));
+        let mut lo = fma(r, INV_LN2_LO, prod_err(r, INV_LN2_HI, hi));
         let r2 = r * r;
         let r4 = r2 * r2;
-        let q = fma(r, b(1), b(0));
-        let y = fma(r2, q, hi);
+        let q = fma_lazy(r, b(1), b(0));
+        let y = fma_lazy(r2, q, hi);
         lo += fma(r2, q, hi - y);
-        let in1 = fma(r2, fma(r, b(5), b(4)), fma(r, b(3), b(2)));
-        let in2 = fma(r2, fma(r, b(9), b(8)), fma(r, b(7), b(6)));
-        let s = fma(r4, in2, in1);
+        let in1 = fma_lazy(r2, fma_lazy(r, b(5), b(4)), fma_lazy(r, b(3), b(2)));
+        let in2 = fma_lazy(r2, fma_lazy(r, b(9), b(8)), fma_lazy(r, b(7), b(6)));
+        let s = fma_lazy(r4, in2, in1);
         lo = fma(r4, s, lo);
         return y + lo;
     }
@@ -852,19 +1044,19 @@ fn log2_core(x: f64) -> f64 {
     let logc = tabd(&LOG2_TAB, 2 * i + 1);
     let z = asd(iz);
     let kd = k as f64;
-    let r = fma(z, invc, -1.0);
+    let r = fma_cancel(z, invc, -1.0);
     let t1 = r * INV_LN2_HI;
-    let t2 = fma(r, INV_LN2_LO, fma(r, INV_LN2_HI, -t1));
+    let t2 = fma(r, INV_LN2_LO, prod_err(r, INV_LN2_HI, t1));
     let t3 = kd + logc;
     let hi = t3 + t1;
     let lo = t3 - hi + t1 + t2;
     let a = |i: usize| tabd(&LOG2_POLY, i);
     let r2 = r * r;
     let r4 = r2 * r2;
-    let p = fma(
+    let p = fma_lazy(
         r4,
-        fma(r, a(5), a(4)),
-        fma(r2, fma(r, a(3), a(2)), fma(r, a(1), a(0))),
+        fma_lazy(r, a(5), a(4)),
+        fma_lazy(r2, fma_lazy(r, a(3), a(2)), fma_lazy(r, a(1), a(0))),
     );
     fma(r2, p, lo) + hi
 }
@@ -881,21 +1073,27 @@ fn pow_log_inline(ix: u64) -> (f64, f64) {
     let invc = tabd(&POW_LOG_TAB, 3 * i);
     let logc = tabd(&POW_LOG_TAB, 3 * i + 1);
     let logctail = tabd(&POW_LOG_TAB, 3 * i + 2);
-    let r = fma(z, invc, -1.0);
-    let t1 = fma(kd, LOG_LN2_HI, logc);
+    // `z·invc - 1` is exact here: `invc` has at most 8 significant bits and
+    // `|z·invc - 1| < 2^-7`, so the result fits 53 bits (checked over every
+    // table entry's `z` interval). Split `z` so both partial products are
+    // exact too; `zhi·invc - 1` is exact by Sterbenz, and so is the final sum.
+    let zhi = asd(iz & !0xff);
+    let r = (zhi * invc - 1.0) + (z - zhi) * invc;
+    // `kd·LOG_LN2_HI` is exact (11 + 42 bits).
+    let t1 = kd * LOG_LN2_HI + logc;
     let t2 = t1 + r;
-    let lo1 = fma(kd, LOG_LN2_LO, logctail);
+    let lo1 = fma_in_range(kd, LOG_LN2_LO, logctail);
     let lo2 = t1 - t2 + r;
     let a = |i: usize| tabd(&POW_LOG_POLY, i);
     let ar = a(0) * r;
     let ar2 = r * ar;
     let ar3 = r * ar2;
     let hi = t2 + ar2;
-    let lo3 = fma(ar, r, -ar2);
+    let lo3 = prod_err(ar, r, ar2);
     let lo4 = t2 - hi + ar2;
-    let inner = fma(ar2, fma(r, a(6), a(5)), fma(r, a(4), a(3)));
-    let q = fma(ar2, inner, fma(r, a(2), a(1)));
-    let lo = fma(ar3, q, lo1 + lo2 + lo3 + lo4);
+    let inner = fma_lazy(ar2, fma_lazy(r, a(6), a(5)), fma_lazy(r, a(4), a(3)));
+    let q = fma_lazy(ar2, inner, fma_lazy(r, a(2), a(1)));
+    let lo = fma_in_range(ar3, q, lo1 + lo2 + lo3 + lo4);
     let y = hi + lo;
     let tail = hi - y + lo;
     (y, tail)
@@ -947,10 +1145,10 @@ fn pow_exp_inline(x: f64, xtail: f64, sign_bias: u64) -> f64 {
         }
         abstop = 0;
     }
-    let kd = fma(INV_LN2_N, x, EXP_SHIFT);
+    let kd = fma_lazy(INV_LN2_N, x, EXP_SHIFT);
     let ki = asu(kd);
     let kd = kd - EXP_SHIFT;
-    let r = fma(kd, NEG_LN2_LO_N, fma(kd, NEG_LN2_HI_N, x));
+    let r = fma_lazy(kd, NEG_LN2_LO_N, x + kd * NEG_LN2_HI_N);
     let r = r + xtail;
     let idx = 2 * (ki % 128) as usize;
     let top = ki.wrapping_add(sign_bias) << 45;
@@ -962,7 +1160,7 @@ fn pow_exp_inline(x: f64, xtail: f64, sign_bias: u64) -> f64 {
         return pow_specialcase(tmp, sbits, ki);
     }
     let scale = asd(sbits);
-    fma(scale, tmp, scale)
+    fma_lazy(scale, tmp, scale)
 }
 
 /// 0 if `iy` is not an integer, 1 if an odd integer, 2 if even.
@@ -1061,7 +1259,7 @@ fn pow_core(x: f64, y: f64) -> f64 {
     }
     let (hi, lo) = pow_log_inline(ix);
     let ehi = y * hi;
-    let elo = fma(y, lo, fma(y, hi, -ehi));
+    let elo = fma_in_range(y, lo, prod_err(y, hi, ehi));
     pow_exp_inline(ehi, elo, sign_bias)
 }
 
@@ -1588,8 +1786,9 @@ fn log10_core(x: f64) -> f64 {
     let hx = (hx & 0x000f_ffff_ffff_ffff) | ((0x3ff - i) << 52);
     let y = (k as i64 + i) as f64;
     let x = asd(hx as u64);
-    let z = fma(y, LOG10_2LO, IVLN10 * log_core(x));
-    fma(y, LOG10_2HI, z)
+    let z = fma_lazy(y, LOG10_2LO, IVLN10 * log_core(x));
+    // `y·LOG10_2HI` is exact (11 + 40 bits), so this is the fused value.
+    y * LOG10_2HI + z
 }
 
 /// `e^x - 1` (fdlibm `s_expm1.c`, with glibc's FMA fusions).
@@ -1986,6 +2185,214 @@ const ATANH_COEF: [(u64, u64); 10] = [
 // Trigonometric functions (correctly rounded)
 // ---------------------------------------------------------------------------
 
+// The fast paths: a correctly rounded result needs ~2^-100 accuracy only when
+// the exact value lies that close to a rounding boundary. sin, cos, tan and
+// atan first evaluate in plain double arithmetic carried a little past double
+// precision (a `hi + lo` with a proven relative error bound below 2^-60), and
+// return its rounding whenever the rounding test (`round_ok`) shows every
+// value within that bound rounds the same way — then it is the correctly
+// rounded result, i.e. what the double-double path returns. About 1 call in
+// 100–200 is too close to call, and goes on to the double-double path.
+
+/// The fast trig paths' range, `2^20·π/2` (beyond, `k` outgrows the exact
+/// Cody–Waite products and the double-double path, Payne–Hanek, takes over).
+const TRIG_FAST_MAX: f64 = 1_048_576.0 * core::f64::consts::FRAC_PI_2;
+const TWO_M40: f64 = asd_const(0x3d70_0000_0000_0000); // 2^-40
+const TWO_M60: f64 = asd_const(0x3c30_0000_0000_0000); // 2^-60
+const TWO_M61: f64 = asd_const(0x3c20_0000_0000_0000); // 2^-61
+
+/// True when every value within `err` of `z + w` rounds to `z`, given `z =
+/// RN(z + w)`: `|w| + err` is below half the gap from `z` to its nearer
+/// neighbour (`ulp(z)/2`, or `ulp(z)/4` at a power of two). `err` must be a
+/// rigorous bound; the test is exact for the same reasons as in [`fma_lazy`].
+#[inline]
+fn round_ok(z: f64, w: f64, err: f64) -> bool {
+    let zu = asu(z);
+    let gap = asd(zu & EXP_MASK) * if zu << 12 == 0 { TWO_M54 } else { TWO_M53 };
+    asd(asu(w) & !(1u64 << 63)) + err < gap
+}
+
+/// `RN(h + t)` and the exact remainder, for `|h| >= |t|` (Fast2Sum).
+#[inline]
+fn fast_two_sum(h: f64, t: f64) -> (f64, f64) {
+    let z = h + t;
+    (z, t - (z - h))
+}
+
+// π/2 in pieces (fdlibm's `pio2_1`, `pio2_2`, `pio2_3`, `pio2_3t`): the first
+// three have 31, 32 and 28 significant bits, so `k·PIO2_n` is exact for
+// `|k| <= 2^20`; the four sum to π/2 within 2^-159.
+const PIO2_1: f64 = asd_const(0x3ff9_21fb_5440_0000);
+const PIO2_2: f64 = asd_const(0x3dd0_b461_1a60_0000);
+const PIO2_3: f64 = asd_const(0x3ba3_198a_2e00_0000);
+const PIO2_3T: f64 = asd_const(0x397b_839a_2520_49c1);
+
+/// Cody–Waite reduction for `|x| < 2^20·π/2`: `x = n·(π/2) + rh + rl` with an
+/// absolute error below `2^-104·|r| + 2^-130`. `x - k·PIO2_1` is exact
+/// (Sterbenz), the next two pieces go through TwoSum, and only the last,
+/// tiny one rounds. `None` when `|r| < 2^-40` (`x` that close to a multiple
+/// of π/2 loses too much relative accuracy; the caller falls back).
+#[inline]
+fn rem_pio2_fast(x: f64) -> Option<(i64, f64, f64)> {
+    let kd = (x * core::f64::consts::FRAC_2_PI + EXP_SHIFT) - EXP_SHIFT;
+    let r1 = x - kd * PIO2_1;
+    let (r2, e2) = two_sum(r1, -(kd * PIO2_2));
+    let (r3, e3) = two_sum(r2, -(kd * PIO2_3));
+    let lo = (e2 + e3) - kd * PIO2_3T;
+    let (rh, rl) = fast_two_sum(r3, lo);
+    if abs(rh) < TWO_M40 && kd != 0.0 {
+        return None;
+    }
+    Some((kd as i64, rh, rl))
+}
+
+/// Taylor coefficients of `sin(d) - d`, as `d³·(S3 + d²·(S5 + …))`, and of
+/// `cos(d) - 1`, as `d²·(-1/2 + d²·(C4 + …))`; for `|d| <= 2^-7` the
+/// truncation is below 2^-90 relative.
+const S3: f64 = -1.0 / 6.0;
+const S5: f64 = 1.0 / 120.0;
+const S7: f64 = -1.0 / 5040.0;
+const S9: f64 = 1.0 / 362_880.0;
+const C4: f64 = 1.0 / 24.0;
+const C6: f64 = -1.0 / 720.0;
+const C8: f64 = 1.0 / 40_320.0;
+
+/// `sin(r)` and/or `cos(r)` for `r = rh + rl`, `|r| <= π/4 + 2^-50`, each as
+/// `(hi, lo)` with an error below `2^-61·|hi|` (on top of `r`'s own).
+///
+/// `|r| = x_i + d` with `x_i = i/64` and `|d| <= 2^-7`; then `sin(x_i + D) =
+/// S_i + C_i·D + S_i·(cos D - 1) + C_i·(sin D - D)` (and likewise for cos)
+/// with `S_i`, `C_i` from [`SINCOS_TAB`] in double-double. The leading
+/// `S_i + C_i·d` is exact (TwoProduct, TwoSum); the rest is at most 2^-13 of
+/// the result, so its rounding errors stay below 2^-63 of it.
+#[inline(always)]
+fn sincos_fast(rh: f64, rl: f64, want_sin: bool, want_cos: bool) -> ((f64, f64), (f64, f64)) {
+    let neg = rh < 0.0;
+    let a = abs(rh);
+    let al = if neg { -rl } else { rl };
+    // `i = round(a·64)` from the exact `a·128` (a rounded `a·64 + 0.5` could
+    // step past the half and leave `|d| > 2^-7`, no longer exact).
+    let i = ((a * 128.0) as usize + 1) >> 1;
+    let d = a - i as f64 * (1.0 / 64.0); // exact: a multiple of ulp(a), |d| <= 2^-7
+    let t = &SINCOS_TAB[4 * i..4 * i + 4];
+    let (sh, sl, ch, cl) = (asd(t[0]), asd(t[1]), asd(t[2]), asd(t[3]));
+    let d2 = d * d;
+    let sm = d * d2 * (S3 + d2 * (S5 + d2 * (S7 + d2 * S9)));
+    let cm1 = d2 * (-0.5 + d2 * (C4 + d2 * (C6 + d2 * C8))) - d * al;
+    let mut sin = (0.0, 0.0);
+    let mut cos = (0.0, 0.0);
+    if want_sin {
+        let p = ch * d;
+        let pe = prod_err(ch, d, p);
+        let (h, e) = two_sum(sh, p);
+        let tail = e + (pe + ((((sl + ch * al) + cl * d) + sh * cm1) + ch * sm));
+        sin = if neg { (-h, -tail) } else { (h, tail) };
+    }
+    if want_cos {
+        let p = sh * d;
+        let pe = prod_err(sh, d, p);
+        let (h, e) = two_sum(ch, -p);
+        let tail = e + (-pe + ((((cl - sh * al) - sl * d) + ch * cm1) - sh * sm));
+        cos = (h, tail);
+    }
+    (sin, cos)
+}
+
+/// `sin(n·π/2 + r)` (`cos` when `cos` is set) by the fast path, or `None`
+/// when it can't be rounded with certainty.
+#[inline]
+fn sin_cos_fast(x: f64, cos: bool) -> Option<f64> {
+    let (n, rh, rl) = rem_pio2_fast(x)?;
+    let n = n + cos as i64;
+    let (s, c) = sincos_fast(rh, rl, n & 1 == 0, n & 1 != 0);
+    let (h, t) = if n & 1 == 0 { s } else { c };
+    let (z, w) = fast_two_sum(h, t);
+    if !round_ok(z, w, abs(z) * TWO_M61) {
+        return None;
+    }
+    Some(if n & 2 == 0 { z } else { -z })
+}
+
+/// `tan` by the fast path: `sin(r)/cos(r)` (or `-cos(r)/sin(r)`) as `q + ql`
+/// from the exact division residual; the two kernel errors add, so the bound
+/// is 2^-60.
+#[inline]
+fn tan_fast(x: f64) -> Option<f64> {
+    let (n, rh, rl) = rem_pio2_fast(x)?;
+    let (s, c) = sincos_fast(rh, rl, true, true);
+    let s = fast_two_sum(s.0, s.1);
+    let c = fast_two_sum(c.0, c.1);
+    let ((nh, nl), (dh, dl)) = if n & 1 == 0 { (s, c) } else { (c, s) };
+    let q = nh / dh;
+    let p = q * dh;
+    // `nh - p` is exact (Sterbenz) and so is the residual `nh - q·dh`.
+    let rem = (nh - p) - prod_err(q, dh, p);
+    let ql = (rem + nl - q * dl) / dh;
+    let (z, w) = fast_two_sum(q, ql);
+    if !round_ok(z, w, abs(z) * TWO_M60) {
+        return None;
+    }
+    Some(if n & 1 == 0 { z } else { -z })
+}
+
+/// `sin(i/64)` and `cos(i/64)` for `i = 0..=51`, each as double-double
+/// `(hi, lo)` (computed in exact rational arithmetic to 2^-220).
+#[rustfmt::skip]
+const SINCOS_TAB: [u64; 208] = [
+    0x0000000000000000, 0x0000000000000000, 0x3ff0000000000000, 0x0000000000000000,
+    0x3f8fffaaaaeeeed5, 0xbc02ab639a9f0776, 0x3fefff000155549f, 0x3c828a28a03a5ef3,
+    0x3f9ffeaaaeeee86f, 0xbc3cd406fb224ae2, 0x3feffc00155527d3, 0xbc83b54492d89b5b,
+    0x3fa7fdc01032fba9, 0xbc4599bdf46e997a, 0x3feff7006bfdf99f, 0xbc78b3b560648d5f,
+    0x3faffaaaeeed4edb, 0xbc42d16d32684b69, 0x3feff0015549f4d3, 0x3c8328387b99426f,
+    0x3fb3facb12d1755b, 0xbc5921915299468b, 0x3fefe7034129ef6f, 0xbc6cbf4337c96f97,
+    0x3fb7f701032550e4, 0x3c3afc2d1800501a, 0x3fefdc06bf7e6b9b, 0x3c831902b535f8db,
+    0x3fbbf1b78568391d, 0x3c5e91841dea4cc8, 0x3fefcf0c800e99b1, 0x3c6ea3d786d186ac,
+    0x3fbfeaaeee86ee36, 0xbc4afcb2bcc6f03b, 0x3fefc015527d5bd3, 0x3c8b68f35094efb8,
+    0x3fc1f0d3d7afceaf, 0xbc66ef95099769a5, 0x3fefaf22263c4bd3, 0xbc552ace133a2769,
+    0x3fc3eb312c5d66cb, 0x3c647d666b66cb91, 0x3fef9c340a7cc428, 0x3c8c5b6b063b7462,
+    0x3fc5e44fcfa126f3, 0xbc66f443063f89b6, 0x3fef874c2e1eecf6, 0xbc8c6514e1332b16,
+    0x3fc7dc102fbaf2b5, 0x3c45ab50e23c97c3, 0x3fef706bdf9ece1c, 0xbc8698c80c36dcb4,
+    0x3fc9d252d0cec312, 0x3c59c43d80b1137d, 0x3fef57948cff6797, 0x3c6e3a0d3e03b1d4,
+    0x3fcbc6f84edc6199, 0x3c69c1a56a7b0cab, 0x3fef3cc7c3b3d16e, 0xbc621a3ad28a3494,
+    0x3fcdb9e15fb5a5d0, 0xbc632e20d6cc6fc2, 0x3fef20073086649f, 0x3c7b940416c1984b,
+    0x3fcfaaeed4f31577, 0xbc615d88508e32b8, 0x3fef01549f7deea1, 0x3c8d3c1e99e5cafd,
+    0x3fd0cd00cef36436, 0xbc79fb0a0c93e2b4, 0x3feee0b1fbc0f11c, 0xbc4bfd2380bbc3b1,
+    0x3fd1c37d64c6b876, 0x3c746076fe0dcff4, 0x3feebe214f76efa8, 0xbc802f9f12ba543e,
+    0x3fd2b8ddc43eb49f, 0x3c61553899f2d807, 0x3fee99a4c3a7cd83, 0xbc82264b1bc53ce8,
+    0x3fd3ad129769d3d8, 0x3c003d550487839a, 0x3fee733ea0193d40, 0xbc86428b3546ce13,
+    0x3fd4a00c9b0f3d20, 0x3c7823ba6bb08ead, 0x3fee4af14b2a449c, 0xbc868ca02e8a6833,
+    0x3fd591bc9fa2f597, 0x3c67c74bac3fe0cb, 0x3fee20bf49acd6c1, 0xbc5660aec7ef636b,
+    0x3fd682138a38d7f7, 0xbc7d889202444aad, 0x3fedf4ab3ebd875e, 0xbc8e2d8a7e6736c4,
+    0x3fd7710255764214, 0xbc66ead7314bb6ce, 0x3fedc6b7eb995912, 0x3c54b364776dcd35,
+    0x3fd85e7a12826949, 0x3c78a40e9b5face0, 0x3fed96e82f71a9dc, 0x3c8ff61bd5d2039d,
+    0x3fd94a6be9f546c5, 0xbc769ce13e683f58, 0x3fed653f073e4040, 0xbc876236434bec37,
+    0x3fda34c91cc50cca, 0xbc5a310e3b50cecd, 0x3fed31bf8d8d7c06, 0x3c7e60dd3089cbdd,
+    0x3fdb1d8305321617, 0xbc7ae242cb99f519, 0x3fecfc6cfa52ad9f, 0x3c88b5b5508f2a0d,
+    0x3fdc048b17b140a3, 0x3c619fe6757e9fa7, 0x3fecc54aa2b2972e, 0x3c64ee162ba83a98,
+    0x3fdce9d2e3d4a51f, 0xbc62fc8a12dae298, 0x3fec8c5bf8ce1a84, 0x3c7ab3d1a1590123,
+    0x3fddcd4c15329c9a, 0x3c70d4c6e171fd9a, 0x3fec51a48b8b175e, 0xbc61bbb43b9aa880,
+    0x3fdeaee8744b05f0, 0xbc5789b43c9b027d, 0x3fec1528065b7d50, 0xbc8892111312e828,
+    0x3fdf8e99e76abc97, 0x3c59d950af2d00a3, 0x3febd6ea310294f5, 0x3c731bbcc88c109d,
+    0x3fe0362939c69955, 0xbc82d8cd78397b01, 0x3feb96eeef58840e, 0x3c545a3cc78fade0,
+    0x3fe0a4021e9e1001, 0xbc86f643a13914f6, 0x3feb553a410c104e, 0x3c58ff7947027a15,
+    0x3fe110d0c4b69c3b, 0x3c8d918998809981, 0x3feb11d04162a4c6, 0x3c71dd561efbc0c2,
+    0x3fe17c8e5f2eedb0, 0x3c635e57102e2488, 0x3feaccb526f69de5, 0x3c88fb6a8dd6b6cc,
+    0x3fe1e7343236574c, 0x3c722a3fa4f41d5a, 0x3fea85ed4373e02d, 0x3c69be06385ec792,
+    0x3fe250bb93788bbb, 0x3c7ea3d02457bcce, 0x3fea3d7d0352bdcf, 0xbc868dbaeca19669,
+    0x3fe2b91dea88421e, 0xbc8fa371db216ab0, 0x3fe9f368ed912f85, 0xbc81d200c5791606,
+    0x3fe32054b148bc4f, 0x3c8f6b42095a135b, 0x3fe9a7b5a36a6514, 0x3c8722cfcc9fa7a9,
+    0x3fe386597456282b, 0xbc710fada93b07a8, 0x3fe95a67e00cb1fd, 0xbc80befda21f862d,
+    0x3fe3eb25d36cd53a, 0xbc5be570e1570fc0, 0x3fe90b84784ddaf7, 0xbc70feb10ab93b87,
+    0x3fe44eb381cf386b, 0xbc83ed6c1e6a5505, 0x3fe8bb105a5dc900, 0x3c8863e03e9474c1,
+    0x3fe4b0fc46aab761, 0x3c20da05738cc59c, 0x3fe869108d77a6c6, 0x3c7338ffe2bfe9dd,
+    0x3fe511f9fd7b351c, 0xbc85c0e861c48831, 0x3fe8158a31916d5d, 0xbc6de8b90b8228de,
+    0x3fe571a6966d59b3, 0x3c5c843b4d0fb197, 0x3fe7c0827f09e54f, 0xbc6c73d6d72aee68,
+    0x3fe5cffc16bf8f0d, 0x3c896cb370eb578a, 0x3fe769fec655211f, 0xbc6827d5cf8c68c5,
+    0x3fe62cf49921ac79, 0xbc8edd9855b6241a, 0x3fe712046fa77678, 0x3c8425b0a5029c81,
+    0x3fe6888a4e134b2f, 0xbc86b7d37644d5e6, 0x3fe6b898fa9efb5d, 0x3c715ac786ccf4b2,
+    0x3fe6e2b77c40bde1, 0xbc70e729857fad53, 0x3fe65dc1fdeb8cba, 0xbc597c1b47337c77,
+];
+
 /// Reduce `x` to `n·(π/2) + r`, returning `(n, r)` with `|r| ≲ π/4` and `r` in
 /// double-double. Moderate arguments use a Cody–Waite reduction against the
 /// 24-bit chunks of π/2 (every `k·chunk` product is exact); huge ones go
@@ -2050,6 +2457,11 @@ pub fn sin(x: f64) -> f64 {
         // sin(x) = x - x³/6 rounds to x here (and keeps the sign of zero).
         return x;
     }
+    if abs(x) < TRIG_FAST_MAX
+        && let Some(v) = sin_cos_fast(x, false)
+    {
+        return v;
+    }
     let (n, r) = rem_pio2_dd(x);
     match n & 3 {
         0 => sin_dd(r).hi,
@@ -2066,6 +2478,11 @@ pub fn cos(x: f64) -> f64 {
     }
     if abs(x) < 1.0e-9 {
         return 1.0;
+    }
+    if abs(x) < TRIG_FAST_MAX
+        && let Some(v) = sin_cos_fast(x, true)
+    {
+        return v;
     }
     let (n, r) = rem_pio2_dd(x);
     match n & 3 {
@@ -2084,6 +2501,11 @@ pub fn tan(x: f64) -> f64 {
     if abs(x) < 1.0e-9 {
         return x;
     }
+    if abs(x) < TRIG_FAST_MAX
+        && let Some(v) = tan_fast(x)
+    {
+        return v;
+    }
     let (n, r) = rem_pio2_dd(x);
     let s = sin_dd(r);
     let c = cos_dd(r);
@@ -2092,6 +2514,66 @@ pub fn tan(x: f64) -> f64 {
     } else {
         -dd_div(c, s).hi
     }
+}
+
+/// Taylor coefficients of `atan(u) - u = u³·(A3 + u²·(A5 + …))`; for `|u| <=
+/// 2^-7` the truncation is below 2^-84 relative.
+const A3: f64 = -1.0 / 3.0;
+const A5: f64 = 1.0 / 5.0;
+const A7: f64 = -1.0 / 7.0;
+const A9: f64 = 1.0 / 9.0;
+const A11: f64 = -1.0 / 11.0;
+
+/// `atan(a)` for `1e-9 <= a <= 2^66` by the fast path (see `round_ok`), or
+/// `None` when it can't be rounded with certainty. For `a > 1`, `atan(a) =
+/// π/2 - atan(t)` with `t = 1/a` in double-double (the division residual is
+/// exact). Then `atan(t) = atan(c) + atan(u)`, `c = j/64` nearest `t`, `u =
+/// (t - c)/(1 + c·t)`, `|u| <= 2^-7`: `t - c` is exact, `1 + c·t` comes from
+/// TwoProduct and TwoSum, `u` as `q + ql` from the exact residual, and
+/// `atan(c)` from [`ATAN_TAB`]. All but the leading sum is below 2^-14 of
+/// the result, whose error stays under 2^-61 of it.
+#[inline]
+fn atan_fast(a: f64) -> Option<f64> {
+    let (z, w) = atan_fast_parts(a);
+    round_ok(z, w, z * TWO_M61).then_some(z)
+}
+
+/// [`atan_fast`]'s approximation, `z + w` with `z = RN(z + w)`.
+#[inline(always)]
+fn atan_fast_parts(a: f64) -> (f64, f64) {
+    let inv = a > 1.0;
+    let (th, tl) = if inv {
+        let th = 1.0 / a;
+        let p = a * th;
+        // `1 - p` is exact (Sterbenz), and so is the residual `1 - a·th`.
+        (th, ((1.0 - p) - prod_err(a, th, p)) / a)
+    } else {
+        (a, 0.0)
+    };
+    // `j = round(th·64)` from the exact `th·128`; then `th - c` is exact.
+    let j = ((th * 128.0) as usize + 1) >> 1;
+    let c = j as f64 * (1.0 / 64.0);
+    let num = th - c;
+    let p = c * th;
+    let pe = prod_err(c, th, p);
+    let (dh, dt) = two_sum(1.0, p);
+    let dl = dt + (pe + c * tl);
+    let q = num / dh;
+    let pq = q * dh;
+    let rem = (num - pq) - prod_err(q, dh, pq);
+    let ql = (rem + tl - q * dl) / dh;
+    let q2 = q * q;
+    let poly = q * q2 * (A3 + q2 * (A5 + q2 * (A7 + q2 * (A9 + q2 * A11))));
+    let (ah, al) = (asd(ATAN_TAB[j].0), asd(ATAN_TAB[j].1));
+    let (h, tail) = if inv {
+        let (h1, e1) = two_sum(PIO2_DD.hi, -ah);
+        let (h, e2) = two_sum(h1, -q);
+        (h, (e1 + e2) + (((PIO2_DD.lo - al) - ql) - poly))
+    } else {
+        let (h, e) = two_sum(ah, q);
+        (h, e + ((al + ql) + poly))
+    };
+    fast_two_sum(h, tail)
 }
 
 /// `atan(t)` in double-double for `0 <= t <= ~1`: `atan(c) + atan(u)` with
@@ -2129,6 +2611,8 @@ pub fn atan(x: f64) -> f64 {
     } else if a < 1.0e-9 {
         // atan(x) = x - x³/3 rounds to x (and keeps the sign of zero).
         return x;
+    } else if let Some(v) = atan_fast(a) {
+        v
     } else {
         atan_dd(Dd::of(a)).hi
     };
@@ -2430,7 +2914,7 @@ pub fn sinh(x: f64) -> f64 {
         }
         let t = expm1_core(abs(x));
         if ix < 0x3ff0_0000 {
-            return h * fma(2.0, t, -(t * t / (t + 1.0)));
+            return h * (2.0 * t - t * t / (t + 1.0)); // `2·t` is exact
         }
         return h * (t + t / (t + 1.0));
     }
@@ -2459,7 +2943,7 @@ pub fn cosh(x: f64) -> f64 {
             return 1.0 + (t * t) / (w + w);
         }
         let t = exp_core(abs(x));
-        return fma(0.5, t, 0.5 / t);
+        return 0.5 * t + 0.5 / t; // `0.5·t` is exact
     }
     if ix < 0x4086_2e42 {
         return 0.5 * exp_core(abs(x));
@@ -2700,15 +3184,19 @@ mod tests {
     #[test]
     fn sqrt_soft_matches_hardware() {
         let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
-        for i in 0..200_000u64 {
+        for i in 0..1_000_000u64 {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            // Positive finite doubles, subnormals included.
-            let bits = if i % 4 == 0 {
-                x >> 12
-            } else {
-                x & 0x7fef_ffff_ffff_ffff
+            // Positive finite doubles, subnormals included, and squares of
+            // doubles and their neighbours (exact roots, near-midpoints).
+            let bits = match i % 4 {
+                0 => x >> 12,
+                1 => {
+                    let r = f64::from_bits((x & 0x3fff_ffff_ffff_ffff) | 0x2000_0000_0000_0000);
+                    (r * r).to_bits().wrapping_add((x >> 62).wrapping_sub(1))
+                }
+                _ => x & 0x7fef_ffff_ffff_ffff,
             };
             let v = f64::from_bits(bits);
             assert_eq!(sqrt_soft(v).to_bits(), v.sqrt().to_bits(), "{v:e}");
@@ -2766,32 +3254,259 @@ mod tests {
         assert!(fma(1e308, 10.0, 1.0).is_infinite());
     }
 
-    /// The `no_std` fma rounds as the platform's does, on random operands
-    /// of every magnitude (and on the near-cancelling ones pow and exp
-    /// feed it).
+    /// xorshift64* for the randomized fma checks.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        /// A random double with an exponent in `[lo, hi]` and a random sign.
+        fn mag(&mut self, lo: i32, hi: i32) -> f64 {
+            let e = lo + (self.next() % (hi - lo + 1) as u64) as i32;
+            let m = self.next() & ((1u64 << 52) - 1);
+            asd((self.next() & (1u64 << 63)) | (((e + 1023) as u64) << 52) | m)
+        }
+    }
+
+    /// Specials and boundary values for the fma checks.
+    const FMA_EDGES: [f64; 18] = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        f64::MAX,
+        -f64::MAX,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+        f64::from_bits(1),
+        f64::from_bits(0x8000_0000_0000_0001),
+        f64::from_bits(0x000f_ffff_ffff_ffff),
+        f64::EPSILON,
+        1.0 + f64::EPSILON,
+        1.0 - f64::EPSILON / 2.0,
+        3.0,
+    ];
+
+    /// `n` fma operand triples: random bit patterns, every magnitude, near
+    /// cancellation, sums that land on or next to a rounding midpoint (the
+    /// double-rounding traps), power-of-two gaps, the subnormal range and
+    /// overflow, plus every combination of [`FMA_EDGES`].
+    fn fma_cases(seed: u64, n: u64, mut f: impl FnMut(f64, f64, f64)) {
+        for &a in &FMA_EDGES {
+            for &b in &FMA_EDGES {
+                for &c in &FMA_EDGES {
+                    f(a, b, c);
+                }
+            }
+        }
+        let mut r = Rng(seed | 1);
+        for i in 0..n {
+            let (a, b, c) = match i % 10 {
+                0 => (asd(r.next()), asd(r.next()), asd(r.next())),
+                1 => (r.mag(-60, 60), r.mag(-60, 60), r.mag(-130, 130)),
+                2 => {
+                    // Near-total cancellation.
+                    let (a, b) = (r.mag(-40, 40), r.mag(-40, 40));
+                    let k = asd(0x3ff0_0000_0000_0000 + (r.next() & 0xff));
+                    (a, b, -(a * b) * k)
+                }
+                3 | 4 => {
+                    // a·b ≈ ±half an ulp of c (or a quarter, below a power
+                    // of two): RN(a·b) is often exactly that, and only the
+                    // product's tail decides the rounding.
+                    let c = if i % 20 == 3 {
+                        asd(r.next() & 0xfff0_0000_0000_0000 | 0x3ff0_0000_0000_0000)
+                    } else {
+                        r.mag(-20, 20)
+                    };
+                    let u = asd(asu(c).wrapping_add(1) & 0x7fff_ffff_ffff_ffff)
+                        - asd(asu(c) & 0x7fff_ffff_ffff_ffff);
+                    let h = u * [0.5, -0.5, 0.25, -0.25, 1.5][(r.next() % 5) as usize];
+                    let b = r.mag(-30, 30);
+                    let a = h / b;
+                    (a, b, c)
+                }
+                5 => {
+                    // a·b + c within a few ulps of a midpoint of the
+                    // product's own grid.
+                    let (a, b) = (r.mag(-30, 30), r.mag(-30, 30));
+                    let p = a * b;
+                    let u = asd(asu(p).wrapping_add(1)) - p;
+                    let c = u * (((r.next() % 64) as f64) - 32.0) * 0.5;
+                    (a, b, c)
+                }
+                6 => (r.mag(-1074, -900), r.mag(-200, 200), r.mag(-1074, -1000)),
+                7 => {
+                    // Products down where their tail is subnormal, with a
+                    // tiny or a cancelling addend.
+                    let (a, b) = (r.mag(-600, -400), r.mag(-600, -400));
+                    let k = asd(0x3ff0_0000_0000_0000 + (r.next() & 0xff));
+                    (
+                        a,
+                        b,
+                        if i % 20 == 7 {
+                            r.mag(-1074, -1022)
+                        } else {
+                            -(a * b) * k
+                        },
+                    )
+                }
+                8 => (r.mag(500, 1023), r.mag(-10, 520), r.mag(990, 1023)),
+                _ => (r.mag(-520, 520), r.mag(-520, 520), r.mag(-1074, 1023)),
+            };
+            f(a, b, c);
+        }
+    }
+
+    fn same_bits(x: f64, y: f64) -> bool {
+        x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
+    }
+
+    /// Check the software fmas against `reference` on `n` cases: the exact
+    /// [`fma_fast`] and [`fma_lazy_soft`] everywhere, and the shortcut
+    /// helpers ([`fma_cancel_soft`], [`prod_err_soft`]) where their
+    /// preconditions hold.
+    fn check_soft_fmas(seed: u64, n: u64, reference: impl Fn(f64, f64, f64) -> f64) {
+        fma_cases(seed, n, |a, b, c| {
+            let want = reference(a, b, c);
+            for (name, got) in [
+                ("fast", fma_fast(a, b, c)),
+                ("lazy", fma_lazy_soft(a, b, c)),
+            ] {
+                assert!(
+                    same_bits(got, want),
+                    "fma_{name}({a:e}, {b:e}, {c:e}) = {got:e}, want {want:e}"
+                );
+            }
+            let p = a * b;
+            let in_range = |x: f64| x == 0.0 || (abs(x) > 1e-250 && abs(x) < 1e250);
+            if in_range(a) && in_range(b) && in_range(p) && p != 0.0 {
+                let e = prod_err_soft(a, b, p);
+                assert!(same_bits(e, reference(a, b, -p)), "prod_err({a:e}, {b:e})");
+                // fma_cancel's precondition: RN(a·b) and -c within 2x.
+                let c2 = -p * (1.0 + (asu(c) % 1024) as f64 / 1100.0);
+                let want = reference(a, b, c2);
+                assert!(
+                    same_bits(fma_cancel_soft(a, b, c2), want),
+                    "cancel({a:e}, {b:e}, {c2:e})"
+                );
+            }
+        });
+    }
+
+    /// The software fmas round as the platform's does.
+    #[cfg(feature = "std")]
+    #[test]
+    fn soft_fmas_match_mul_add() {
+        check_soft_fmas(0x2545_f491_4f6c_dd1d, 2_000_000, f64::mul_add);
+    }
+
+    /// The fast fmas agree with the exact integer one (also runs `no_std`).
+    #[test]
+    fn soft_fmas_match_integer_fma() {
+        check_soft_fmas(0x9e37_79b9_7f4a_7c15, 300_000, fma_soft);
+    }
+
+    /// The integer fma rounds as the platform's does.
     #[cfg(feature = "std")]
     #[test]
     fn fma_soft_matches_mul_add() {
-        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
-        let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        for i in 0..300_000 {
-            let (a, b) = (f64::from_bits(next()), f64::from_bits(next()));
-            let c = if i % 3 == 0 {
-                -(a * b) * f64::from_bits(0x3ff0_0000_0000_0000 + (next() & 0xff))
-            } else {
-                f64::from_bits(next())
-            };
+        fma_cases(0x1234_5678_9abc_def1, 300_000, |a, b, c| {
             let (soft, hard) = (fma_soft(a, b, c), a.mul_add(b, c));
             assert!(
-                soft.to_bits() == hard.to_bits() || (soft.is_nan() && hard.is_nan()),
+                same_bits(soft, hard),
                 "fma({a:e}, {b:e}, {c:e}): {soft:e} vs {hard:e}"
             );
+        });
+    }
+
+    /// The long run: `cargo test --release --lib -- --ignored soft_fmas`.
+    #[cfg(feature = "std")]
+    #[test]
+    #[ignore]
+    fn soft_fmas_match_mul_add_long() {
+        for seed in 1..=100u64 {
+            check_soft_fmas(
+                seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                5_000_000,
+                f64::mul_add,
+            );
         }
+    }
+
+    /// Arguments for the trig fast-path checks: ordinary ones, every
+    /// magnitude up to the fast range, near multiples of π/2, near the
+    /// kernel's table points and their midpoints, around π/4.
+    fn trig_arg(r: &mut Rng, i: u64) -> f64 {
+        let u = |r: &mut Rng| (r.next() >> 11) as f64 / (1u64 << 53) as f64;
+        match i % 7 {
+            0 => u(r) * 20.0 - 10.0,
+            1 => r.mag(-32, 20),
+            2 => {
+                let k = (r.next() % 2_000_000) as f64 - 1_000_000.0;
+                k * core::f64::consts::FRAC_PI_2 * (1.0 + r.mag(-53, -40))
+            }
+            3 => ((r.next() % 52) as f64 + 0.5) / 64.0 + r.mag(-60, -30),
+            4 => (r.next() % 52) as f64 / 64.0 + r.mag(-60, -8),
+            5 => core::f64::consts::FRAC_PI_4 * (1.0 + r.mag(-53, -20)),
+            _ => r.mag(-8, 3),
+        }
+    }
+
+    /// The fast trig kernels stay inside the error bounds their rounding
+    /// tests assume (measured against the double-double kernels), and the
+    /// fast reduction inside its own.
+    #[test]
+    fn trig_fast_error_bounds() {
+        let mut r = Rng(0x5851_f42d_4c95_7f2d);
+        let (mut worst_s, mut worst_c, mut worst_r) = (0f64, 0f64, 0f64);
+        for i in 0..400_000u64 {
+            let x = trig_arg(&mut r, i);
+            if abs(x) >= TRIG_FAST_MAX || abs(x) < 1e-9 {
+                continue;
+            }
+            let Some((n, rh, rl)) = rem_pio2_fast(x) else {
+                continue;
+            };
+            let (n2, rd) = rem_pio2_dd(x);
+            if n == n2 {
+                let e = abs((rh - rd.hi) + (rl - rd.lo));
+                worst_r = worst_r.max(e / (abs(rh) * 2f64.powi(-104) + 2f64.powi(-130)));
+            }
+            let ((sh, st), (ch, ct)) = sincos_fast(rh, rl, true, true);
+            let rr = Dd { hi: rh, lo: rl };
+            let (ts, tc) = (sin_dd(rr), cos_dd(rr));
+            worst_s = worst_s.max(abs((sh - ts.hi) + (st - ts.lo)) / abs(sh));
+            worst_c = worst_c.max(abs((ch - tc.hi) + (ct - tc.lo)) / abs(ch));
+        }
+        let mut worst_a = 0f64;
+        for i in 0..200_000u64 {
+            let mut a = abs(trig_arg(&mut r, i));
+            if i % 3 == 0 {
+                a = 1.0 / a;
+            }
+            if !(1e-9..=7.378_697_629_483_821e19).contains(&a) {
+                continue;
+            }
+            let (z, w) = atan_fast_parts(a);
+            let t = atan_dd(Dd::of(a));
+            worst_a = worst_a.max(abs((z - t.hi) + (w - t.lo)) / z);
+        }
+        let lg = |v: f64| v.log2();
+        assert!(worst_a < TWO_M61 / 2.0, "atan error 2^{}", lg(worst_a));
+        assert!(worst_r < 1.0, "reduction error {worst_r} x its bound");
+        assert!(
+            worst_s < TWO_M61 / 2.0 && worst_c < TWO_M61 / 2.0,
+            "kernel errors 2^{} (sin), 2^{} (cos)",
+            lg(worst_s),
+            lg(worst_c)
+        );
     }
 
     #[test]
