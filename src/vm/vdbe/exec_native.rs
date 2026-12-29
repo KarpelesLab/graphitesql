@@ -110,6 +110,8 @@ const fn native_of(fid: Fid) -> Option<NativeFn> {
         Fid::printf | Fid::format => printf,
         Fid::json_object => json_object,
         Fid::json_array => json_array,
+        Fid::jsonb_object => jsonb_object,
+        Fid::jsonb_array => jsonb_array,
         _ => return None,
     })
 }
@@ -162,11 +164,69 @@ fn value_text(m: &mut Mem) -> Option<&[u8]> {
 fn numeric_type(m: &mut Mem) -> i32 {
     let t = m.value_type();
     if t == SQLITE_TEXT {
-        m.apply_numeric_affinity(false);
+        text_affinity(m);
         m.value_type()
     } else {
         t
     }
+}
+
+/// [`numeric_type`]'s conversion of a text, out of the bodies' way.
+#[cold]
+#[inline(never)]
+fn text_affinity(m: &mut Mem) {
+    m.apply_numeric_affinity(false);
+}
+
+/// `sqlite3_value_double(m)` (`sqlite3VdbeRealValue`), with the reading
+/// of a text or blob out of line.
+#[inline(always)]
+fn real_of(m: &Mem) -> f64 {
+    if m.flags & MEM_REAL != 0 {
+        m.r
+    } else if m.flags & (MEM_INT | MEM_INTREAL) != 0 {
+        m.i as f64
+    } else {
+        real_slow(m)
+    }
+}
+
+/// [`real_of`] of a register that is not a number.
+#[cold]
+#[inline(never)]
+fn real_slow(m: &Mem) -> f64 {
+    m.real_value()
+}
+
+/// `sqlite3_value_int64(m)` (`sqlite3VdbeIntValue`), with the reading of
+/// anything but an integer out of line.
+#[inline(always)]
+fn int_of(m: &Mem) -> i64 {
+    if m.flags & (MEM_INT | MEM_INTREAL) != 0 {
+        m.i
+    } else {
+        int_slow(m)
+    }
+}
+
+/// The double of a register that is a number (`sqlite3_value_type`
+/// SQLITE_INTEGER or SQLITE_FLOAT): `None` for anything else, which a body
+/// leaves to its out-of-line half (so that its common case makes no
+/// calls).
+#[inline(always)]
+fn number(m: &Mem) -> Option<f64> {
+    if m.flags & MEM_NULL == 0 && m.flags & MEM_NUMERIC != 0 {
+        Some(real_of(m))
+    } else {
+        None
+    }
+}
+
+/// [`int_of`] of a register that is not an integer.
+#[cold]
+#[inline(never)]
+fn int_slow(m: &Mem) -> i64 {
+    m.int_value()
 }
 
 /// Whether register `m` is NULL (`sqlite3_value_type` SQLITE_NULL).
@@ -267,6 +327,18 @@ fn abs(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> boo
         out.set_int(a);
         return true;
     }
+    if x.flags & (MEM_INT | MEM_NULL | MEM_REAL) == MEM_REAL {
+        // (`abs` of -0.0 is 0.0.)
+        out.set_real(x.r.abs());
+        return true;
+    }
+    abs_other(x, out)
+}
+
+/// absFunc of a register that is neither an integer nor a real.
+#[cold]
+#[inline(never)]
+fn abs_other(x: &mut Mem, out: &mut Mem) -> bool {
     match x.value_type() {
         SQLITE_INTEGER => {
             // abs(-9223372036854775808): the general path's error.
@@ -277,27 +349,45 @@ fn abs(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> boo
         }
         SQLITE_NULL => out.set_null(),
         // `+ 0.0`: abs(-0.0) is 0.0.
-        _ => out.set_real(float::abs(x.real_value()) + 0.0),
+        _ => out.set_real(float::abs(real_of(x)) + 0.0),
     }
     true
 }
 
 /// signFunc.
 fn sign(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> bool {
+    if let [x] = args
+        && let Some(r) = number(x)
+    {
+        out.set_int(sign_of(r));
+        return true;
+    }
+    sign_other(args, out)
+}
+
+/// signFunc's result for `r`.
+#[inline(always)]
+fn sign_of(r: f64) -> i64 {
+    if r < 0.0 {
+        -1
+    } else if r > 0.0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// signFunc of anything but a number.
+#[cold]
+#[inline(never)]
+fn sign_other(args: &mut [Mem], out: &mut Mem) -> bool {
     let [x] = args else { return false };
     let t = numeric_type(x);
     if t != SQLITE_INTEGER && t != SQLITE_FLOAT {
         out.set_null();
         return true;
     }
-    let r = x.real_value();
-    out.set_int(if r < 0.0 {
-        -1
-    } else if r > 0.0 {
-        1
-    } else {
-        0
-    });
+    out.set_int(sign_of(real_of(x)));
     true
 }
 
@@ -353,8 +443,8 @@ fn instr(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> b
 }
 
 /// upperFunc / lowerFunc: `sqlite3Toupper` / `sqlite3Tolower` of every
-/// byte (the `unicode` feature folds a non-ASCII UTF-8 text on the general
-/// path).
+/// byte (with the `unicode` feature, the Unicode case mapping of a
+/// non-ASCII UTF-8 text).
 #[inline(always)]
 fn case_fold(args: &mut [Mem], out: &mut Mem, upper: bool) -> bool {
     let [x] = args else { return false };
@@ -362,8 +452,19 @@ fn case_fold(args: &mut [Mem], out: &mut Mem, upper: bool) -> bool {
         out.set_null();
         return true;
     };
-    if cfg!(feature = "unicode") && !z.is_ascii() {
-        return false;
+    #[cfg(feature = "unicode")]
+    if !z.is_ascii()
+        && let Ok(t) = core::str::from_utf8(z)
+    {
+        // (`str`'s mappings, final sigma included.)
+        out.z = if upper {
+            t.to_uppercase()
+        } else {
+            t.to_lowercase()
+        }
+        .into_bytes();
+        out.flags = MEM_STR | MEM_TERM;
+        return true;
     }
     set_text_with(out, |o| {
         if upper {
@@ -396,7 +497,7 @@ fn quote(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> b
             out.set_str(super::mem::i64_to_text(x.i, &mut buf));
         }
         SQLITE_FLOAT => {
-            let r = x.real_value();
+            let r = real_of(x);
             if r.is_finite() {
                 set_text_with(out, |o| crate::util::fpdecode::real_to_text_into(r, o));
             } else {
@@ -512,7 +613,7 @@ fn substr(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> 
         out.set_null();
         return true;
     }
-    let (p1, p2) = (p1.int_value(), p2.map(|m| m.int_value()));
+    let (p1, p2) = (int_of(p1), p2.map(|m| int_of(m)));
     let z = &x.z[..];
     let (blob, lo, hi) = crate::func::substr_bytes_range(z, blob, p1, p2);
     if blob {
@@ -532,7 +633,7 @@ fn round(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> b
                 out.set_null();
                 return true;
             }
-            (x, n.int_value().clamp(0, 30) as u32)
+            (x, int_of(n).clamp(0, 30) as u32)
         }
         _ => return false,
     };
@@ -540,28 +641,58 @@ fn round(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> b
         out.set_null();
         return true;
     }
-    let r = crate::func::round_half_away(x.real_value(), n);
+    let r = crate::func::round_half_away(real_of(x), n);
     // A negative zero result is zero.
     out.set_real(if r == 0.0 { 0.0 } else { r });
     true
 }
 
-/// minmaxFunc of integers.
+/// minmaxFunc, of a BINARY collation (see [`func_call`]
+/// (super::exec_func::func_call)): NULL if an argument is, else a copy of
+/// the register of the least (greatest) argument (`sqlite3_result_value`:
+/// `MEM_IntReal` and subtype included), the last (first) of equal ones.
 #[inline(always)]
 fn min_max(args: &mut [Mem], out: &mut Mem, is_min: bool) -> bool {
     if args.len() < 2 {
         return false;
     }
+    if args
+        .iter()
+        .all(|m| m.flags & (MEM_INT | MEM_NULL) == MEM_INT)
+    {
+        // Integers (the common case).
+        let mut best = 0;
+        for i in 1..args.len() {
+            let (b, x) = (args[best].i, args[i].i);
+            if if is_min { b >= x } else { b < x } {
+                best = i;
+            }
+        }
+        out.set_int(args[best].i);
+        if args[best].flags & super::mem::MEM_SUBTYPE != 0 {
+            out.copy_from(&args[best]);
+        }
+        return true;
+    }
+    min_max_other(args, out, is_min)
+}
+
+/// [`min_max`] of anything but integers.
+#[cold]
+#[inline(never)]
+fn min_max_other(args: &mut [Mem], out: &mut Mem, is_min: bool) -> bool {
     if args.iter().any(is_null) {
         out.set_null();
         return true;
     }
-    if !args.iter().all(|m| m.flags & MEM_INT != 0) {
-        return false;
+    let mask = if is_min { 0 } else { -1 };
+    let mut best = 0;
+    for i in 1..args.len() {
+        if (super::mem::sqlite3_mem_compare(&args[best], &args[i], None) ^ mask) >= 0 {
+            best = i;
+        }
     }
-    let it = args.iter().map(|m| m.i);
-    let v = if is_min { it.min() } else { it.max() };
-    out.set_int(v.unwrap_or_default());
+    out.copy_from(&args[best]);
     true
 }
 
@@ -575,16 +706,33 @@ fn max(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> boo
     min_max(args, out, false)
 }
 
-/// nullifFunc of integers.
+/// nullifFunc, of a BINARY collation: NULL if the arguments compare
+/// equal, else a copy of the first one's register (`sqlite3_result_value`).
 fn nullif(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> bool {
     let [a, b] = args else { return false };
-    if a.flags & b.flags & MEM_INT == 0 {
-        return false;
+    if a.flags & b.flags & MEM_INT != 0 && (a.flags | b.flags) & MEM_NULL == 0 {
+        // Two integers (the common case).
+        if a.i == b.i {
+            out.set_null();
+        } else {
+            out.set_int(a.i);
+            if a.flags & super::mem::MEM_SUBTYPE != 0 {
+                out.copy_from(a);
+            }
+        }
+        return true;
     }
-    if a.i == b.i {
+    nullif_other(a, b, out)
+}
+
+/// [`nullif`] of anything but two integers.
+#[cold]
+#[inline(never)]
+fn nullif_other(a: &Mem, b: &Mem, out: &mut Mem) -> bool {
+    if super::mem::sqlite3_mem_compare(a, b, None) == 0 {
         out.set_null();
     } else {
-        out.set_int(a.i);
+        out.copy_from(a);
     }
     true
 }
@@ -616,10 +764,28 @@ fn random(args: &mut [Mem], out: &mut Mem, env: &VdbeEnv<'_>, _: &mut Vec<u8>) -
 /// rounded by `f`, anything else NULL.
 #[inline(always)]
 fn ceiling(args: &mut [Mem], out: &mut Mem, f: fn(f64) -> f64) -> bool {
+    if let [x] = args {
+        let fl = x.flags;
+        if fl & (MEM_NULL | MEM_INT) == MEM_INT {
+            out.set_int(x.i);
+            return true;
+        }
+        if fl & MEM_NULL == 0 && fl & (MEM_REAL | MEM_INTREAL) != 0 {
+            out.set_real(f(real_of(x)));
+            return true;
+        }
+    }
+    ceiling_other(args, out, f)
+}
+
+/// [`ceiling`] of anything but a number.
+#[cold]
+#[inline(never)]
+fn ceiling_other(args: &mut [Mem], out: &mut Mem, f: fn(f64) -> f64) -> bool {
     let [x] = args else { return false };
     match numeric_type(x) {
-        SQLITE_INTEGER => out.set_int(x.int_value()),
-        SQLITE_FLOAT => out.set_real(f(x.real_value())),
+        SQLITE_INTEGER => out.set_int(int_of(x)),
+        SQLITE_FLOAT => out.set_real(f(real_of(x))),
         _ => out.set_null(),
     }
     true
@@ -643,12 +809,25 @@ fn trunc(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> b
 /// math1Func: `f` of a number (a NaN result is NULL), NULL otherwise.
 #[inline(always)]
 fn math1(args: &mut [Mem], out: &mut Mem, f: fn(f64) -> f64) -> bool {
+    if let [x] = args
+        && let Some(r) = number(x)
+    {
+        out.set_real(f(r));
+        return true;
+    }
+    math1_other(args, out, f)
+}
+
+/// [`math1`] of anything but a number.
+#[cold]
+#[inline(never)]
+fn math1_other(args: &mut [Mem], out: &mut Mem, f: fn(f64) -> f64) -> bool {
     let [x] = args else { return false };
     let t = numeric_type(x);
     if t != SQLITE_INTEGER && t != SQLITE_FLOAT {
         out.set_null();
     } else {
-        out.set_real(f(x.real_value()));
+        out.set_real(f(real_of(x)));
     }
     true
 }
@@ -672,12 +851,29 @@ math1_fns! {
 #[inline(always)]
 fn log_arg(m: &mut Mem) -> Option<f64> {
     let t = numeric_type(m);
-    (t == SQLITE_INTEGER || t == SQLITE_FLOAT).then(|| m.real_value())
+    (t == SQLITE_INTEGER || t == SQLITE_FLOAT).then(|| real_of(m))
 }
 
 /// logFunc of one argument, of base `f`.
 #[inline(always)]
 fn log1(args: &mut [Mem], out: &mut Mem, f: fn(f64) -> f64) -> bool {
+    if let [x] = args
+        && let Some(r) = number(x)
+    {
+        if r > 0.0 {
+            out.set_real(f(r));
+        } else {
+            out.set_null();
+        }
+        return true;
+    }
+    log1_other(args, out, f)
+}
+
+/// [`log1`] of anything but a number.
+#[cold]
+#[inline(never)]
+fn log1_other(args: &mut [Mem], out: &mut Mem, f: fn(f64) -> f64) -> bool {
     let [x] = args else { return false };
     match log_arg(x) {
         Some(x) if x > 0.0 => out.set_real(f(x)),
@@ -725,6 +921,19 @@ fn log(args: &mut [Mem], out: &mut Mem, env: &VdbeEnv<'_>, _: &mut Vec<u8>) -> b
 /// math2Func: `f` of two numbers, NULL unless both are.
 #[inline(always)]
 fn math2(args: &mut [Mem], out: &mut Mem, f: fn(f64, f64) -> f64) -> bool {
+    if let [a, b] = args
+        && let (Some(a), Some(b)) = (number(a), number(b))
+    {
+        out.set_real(f(a, b));
+        return true;
+    }
+    math2_other(args, out, f)
+}
+
+/// [`math2`] of anything but two numbers.
+#[cold]
+#[inline(never)]
+fn math2_other(args: &mut [Mem], out: &mut Mem, f: fn(f64, f64) -> f64) -> bool {
     let [a, b] = args else { return false };
     let t = numeric_type(a);
     if t != SQLITE_INTEGER && t != SQLITE_FLOAT {
@@ -736,7 +945,7 @@ fn math2(args: &mut [Mem], out: &mut Mem, f: fn(f64, f64) -> f64) -> bool {
         out.set_null();
         return true;
     }
-    out.set_real(f(a.real_value(), b.real_value()));
+    out.set_real(f(real_of(a), real_of(b)));
     true
 }
 
@@ -768,11 +977,7 @@ fn char(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> bo
     set_text_with(out, |o| {
         o.reserve(args.len() * 4);
         for m in args.iter() {
-            let x = if m.flags & MEM_INT != 0 {
-                m.i
-            } else {
-                m.int_value()
-            };
+            let x = int_of(m);
             let x = if (0..=0x10_ffff).contains(&x) {
                 x
             } else {
@@ -1017,11 +1222,11 @@ impl MemArgs<'_> {
 
 impl<'a> crate::func::datetime::PrintfArgSource<'a> for MemArgs<'a> {
     fn int(&mut self) -> i64 {
-        self.next().map_or(0, |m| m.int_value())
+        self.next().map_or(0, |m| int_of(m))
     }
 
     fn double(&mut self) -> f64 {
-        self.next().map_or(0.0, |m| m.real_value())
+        self.next().map_or(0.0, |m| real_of(m))
     }
 
     fn text(&mut self) -> Option<alloc::borrow::Cow<'a, [u8]>> {
@@ -1080,7 +1285,7 @@ fn json_append_value(buf: &mut Vec<u8>, v: &mut Mem) -> bool {
         SQLITE_NULL => buf.extend_from_slice(b"null"),
         SQLITE_FLOAT => {
             // `%!0.17g`.
-            let r = v.real_value();
+            let r = real_of(v);
             if r.is_infinite() {
                 buf.extend_from_slice(if r < 0.0 { b"-9.0e+999" } else { b"9.0e+999" });
             } else {
@@ -1129,45 +1334,93 @@ fn json_result(out: &mut Mem, buf: Vec<u8>) -> bool {
     ok
 }
 
-/// jsonObjectFunc (json_object).
-fn json_object(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> bool {
+/// The JSON text of jsonObjectFunc's arguments in `buf` (cleared first):
+/// `false` for an argument the general path takes (a label that is not
+/// TEXT: its error; a blob).
+#[inline]
+fn json_object_text(args: &mut [Mem], buf: &mut Vec<u8>) -> bool {
     if !args.len().is_multiple_of(2) {
         return false;
     }
-    let mut buf = core::mem::take(&mut out.z);
     buf.clear();
     buf.push(b'{');
     for [k, v] in args.as_chunks_mut::<2>().0 {
         // A label must be TEXT: the general path's error.
         if k.value_type() != SQLITE_TEXT {
-            out.z = buf;
             return false;
         }
         to_text(k);
-        json_separator(&mut buf);
-        crate::func::json_blob::append_string(&mut buf, &k.z);
+        json_separator(buf);
+        crate::func::json_blob::append_string(buf, &k.z);
         buf.push(b':');
-        if !json_append_value(&mut buf, v) {
-            out.z = buf;
+        if !json_append_value(buf, v) {
             return false;
         }
     }
     buf.push(b'}');
+    true
+}
+
+/// The JSON text of jsonArrayFunc's arguments in `buf` (cleared first):
+/// `false` for a blob argument, which the general path appends.
+#[inline]
+fn json_array_text(args: &mut [Mem], buf: &mut Vec<u8>) -> bool {
+    buf.clear();
+    buf.push(b'[');
+    for v in args.iter_mut() {
+        json_separator(buf);
+        if !json_append_value(buf, v) {
+            return false;
+        }
+    }
+    buf.push(b']');
+    true
+}
+
+/// jsonObjectFunc (json_object).
+fn json_object(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> bool {
+    let mut buf = core::mem::take(&mut out.z);
+    if !json_object_text(args, &mut buf) {
+        out.z = buf;
+        return false;
+    }
     json_result(out, buf)
 }
 
 /// jsonArrayFunc (json_array).
 fn json_array(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, _: &mut Vec<u8>) -> bool {
     let mut buf = core::mem::take(&mut out.z);
-    buf.clear();
-    buf.push(b'[');
-    for v in args.iter_mut() {
-        json_separator(&mut buf);
-        if !json_append_value(&mut buf, v) {
-            out.z = buf;
-            return false;
-        }
+    if !json_array_text(args, &mut buf) {
+        out.z = buf;
+        return false;
     }
-    buf.push(b']');
     json_result(out, buf)
+}
+
+/// The JSON text `text` as a JSONB result (`jsonReturnStringAsBlob`, with
+/// the JSON subtype, as jsonArrayFunc / jsonObjectFunc set it), or `false`
+/// (nothing set) past `SQLITE_LIMIT_LENGTH`.
+#[inline]
+fn jsonb_result(out: &mut Mem, text: &[u8]) -> bool {
+    if text.len() > MAX_LENGTH {
+        return false;
+    }
+    let blob = crate::func::json_blob::text_to_blob_into(text, core::mem::take(&mut out.z));
+    let ok = blob.len() <= MAX_LENGTH;
+    out.z = blob;
+    if ok {
+        out.flags = MEM_BLOB | super::mem::MEM_SUBTYPE;
+        out.e_subtype = crate::func::JSON_SUBTYPE;
+    }
+    ok
+}
+
+/// jsonObjectFunc (jsonb_object).
+fn jsonb_object(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, scratch: &mut Vec<u8>) -> bool {
+    json_object_text(args, scratch) && jsonb_result(out, scratch)
+}
+
+/// jsonArrayFunc (jsonb_array).
+fn jsonb_array(args: &mut [Mem], out: &mut Mem, _: &VdbeEnv<'_>, scratch: &mut Vec<u8>) -> bool {
+    json_array_text(args, scratch) && jsonb_result(out, scratch)
 }

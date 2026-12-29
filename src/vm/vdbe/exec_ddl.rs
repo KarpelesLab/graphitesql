@@ -209,7 +209,7 @@ impl VdbeExec<'_> {
         // attachFunc / detachFunc take: a number's text, a blob's bytes, up
         // to the first NUL.
         let mut args = alloc::vec::Vec::new();
-        for i in 0..*n_arg {
+        for i in 0..n_arg.argc {
             let m = &self.a_mem[(op.p2 + i) as usize];
             args.push(if m.flags & MEM_NULL != 0 {
                 None
@@ -425,7 +425,7 @@ impl VdbeExec<'_> {
                 s
             }
         };
-        let args: alloc::vec::Vec<crate::value::Value> = (0..*n_arg)
+        let args: alloc::vec::Vec<crate::value::Value> = (0..n_arg.argc)
             .map(|i| self.a_mem[(op.p2 + i) as usize].to_value())
             .collect();
         let v = crate::vm::rename::call(&def.name, &args, &schema, self.s.ddl.rename_flags)?;

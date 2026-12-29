@@ -290,11 +290,14 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Function | OP_PureFunc => {
-                    // The function reads the OP_CollSeq before it via
-                    // self.pc.
-                    self.pc = pc as i32 + 1;
-                    if !self.function_native(op, env) && !tri!(self.function_hot(op, env)) {
-                        break;
+                    // (A body on the registers reads nothing else.)
+                    if !self.function_native(op, env) {
+                        // The function reads the OP_CollSeq before it via
+                        // self.pc.
+                        self.pc = pc as i32 + 1;
+                        if !tri!(self.function_hot(op, env)) {
+                            break;
+                        }
                     }
                 }
                 OP_IsType => {
@@ -552,10 +555,10 @@ impl<'v> VdbeExec<'v> {
                 return Ok(false);
             };
             self.op_stat_call(op, func)?;
-        } else if let P4::FuncCtx(def, argc) = &op.p4
+        } else if let P4::FuncCtx(def, call) = &op.p4
             && match super::super::exec_func::call_kind(def.fid) {
                 super::super::exec_func::CallKind::Plain
-                    if super::super::exec_func::plain_call(op, def, *argc, self.p.enc) =>
+                    if super::super::exec_func::plain_call(op, def, call.argc, self.p.enc) =>
                 {
                     self.function_plain(op, env)?;
                     true

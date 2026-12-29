@@ -531,6 +531,8 @@ fn apply_enc(v: &mut crate::vm::vdbe::Vdbe, enc: u8) {
         for op in ops {
             match &mut op.p4 {
                 P4::CollSeq(c) if c.coll.is_binary() => c.enc = enc,
+                // The bodies on the registers read and write UTF-8.
+                P4::FuncCtx(_, call) => call.native = None,
                 P4::KeyInfo(k) => {
                     let k = Rc::make_mut(k);
                     k.enc = enc;

@@ -21,7 +21,7 @@ use super::mem::{
     MEM_BLOB, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, MEM_SUBTYPE, MEM_TERM, MEM_ZERO,
     Mem,
 };
-use super::{P4, VdbeOp};
+use super::{FuncCall, P4, VdbeOp};
 use crate::error::{Error, Result};
 use crate::func::ops as eval;
 use crate::func::{Fid, ScalarCtx, call_scalar_fid};
@@ -98,20 +98,25 @@ impl VdbeExec<'_> {
     }
 
     /// The built-in's body on the registers (see
-    /// [`exec_native`](super::exec_native)): what
-    /// [`op_function`](Self::op_function) does first, without its set-up.
-    /// `false` (nothing done) for every other call.
-    #[inline(never)]
-    pub(crate) fn function_fast(&mut self, op: &VdbeOp, env: &VdbeEnv) -> bool {
-        let P4::FuncCtx(def, argc) = &op.p4 else {
+    /// [`exec_native`](super::exec_native)), for an `OP_Function` /
+    /// `OP_PureFunc` whose [`FuncCall`] has one: what
+    /// [`op_function`](Self::op_function) does first. `false` (nothing
+    /// done) for every other call, or one the body leaves to the general
+    /// path.
+    #[inline(always)]
+    pub(crate) fn function_native(&mut self, op: &VdbeOp, env: &VdbeEnv) -> bool {
+        let P4::FuncCtx(
+            _,
+            FuncCall {
+                argc,
+                native: Some(f),
+            },
+        ) = &op.p4
+        else {
             return false;
         };
-        if self.p.enc > super::mem::SQLITE_UTF8 || def.vtab_func.is_some() {
-            return false;
-        }
-        let Some(f) = super::exec_native::native(def.fid) else {
-            return false;
-        };
+        // (A UTF-16 program's calls have no body on the registers.)
+        debug_assert!(self.p.enc <= super::mem::SQLITE_UTF8);
         let Some((args, out)) = args_and_out(
             &mut self.a_mem,
             op.p2 as usize,
@@ -123,46 +128,19 @@ impl VdbeExec<'_> {
         f(args, out, env, &mut self.s.fn_scratch)
     }
 
-    /// `OP_Function` / `OP_PureFunc` of an ordinary built-in
-    /// (`SQLITE_FUNC_BUILTIN`, not internal) that has a body on the
-    /// registers ([`exec_native`](super::exec_native)), in the inner VM
-    /// loop: `false` (nothing done) for any other call, or one the body
-    /// leaves to the general path.
-    #[inline(always)]
-    pub(crate) fn function_native(&mut self, op: &VdbeOp, env: &VdbeEnv) -> bool {
-        use crate::vm::codegen::func::{SQLITE_FUNC_EPHEM, SQLITE_FUNC_INTERNAL};
-        let P4::FuncCtx(def, argc) = &op.p4 else {
-            return false;
-        };
-        // (A virtual table's overload, `vtab_func`, is an SQLITE_FUNC_EPHEM
-        // copy of the built-in.)
-        debug_assert!(def.vtab_func.is_none() || def.func_flags & SQLITE_FUNC_EPHEM != 0);
-        if def.func_flags & (SQLITE_FUNC_BUILTIN | SQLITE_FUNC_INTERNAL | SQLITE_FUNC_EPHEM)
-            != SQLITE_FUNC_BUILTIN
-            || self.p.enc > super::mem::SQLITE_UTF8
-        {
-            return false;
-        }
-        let Some(f) = super::exec_native::native(def.fid) else {
-            return false;
-        };
-        let Some((args, out)) = args_and_out(
-            &mut self.a_mem,
-            op.p2 as usize,
-            *argc as usize,
-            op.p3 as usize,
-        ) else {
-            return false;
-        };
-        f(args, out, env, &mut self.s.fn_scratch)
+    /// [`function_native`](Self::function_native), out of line (for the
+    /// full interpreter).
+    #[inline(never)]
+    pub(crate) fn function_fast(&mut self, op: &VdbeOp, env: &VdbeEnv) -> bool {
+        self.function_native(op, env)
     }
 
     /// `case OP_Function` / `case OP_PureFunc`.
     pub(crate) fn op_function(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
-        let P4::FuncCtx(def, argc) = &op.p4 else {
+        let P4::FuncCtx(def, call) = &op.p4 else {
             return Err(Error::Error("vm: OP_Function without P4_FUNCCTX".into()));
         };
-        let argc = *argc as usize;
+        let argc = call.argc as usize;
         let p2 = op.p2 as usize;
         // In a UTF-16 database a text value's bytes (`sqlite3_value_blob` /
         // `sqlite3_value_bytes`) are its UTF-16 bytes: hexFunc and
@@ -382,10 +360,10 @@ impl VdbeExec<'_> {
     /// (`sqlite3_result_text` of a dynamic string).
     #[inline(never)]
     pub(crate) fn function_plain(&mut self, op: &VdbeOp, env: &VdbeEnv) -> Result<()> {
-        let P4::FuncCtx(def, argc) = &op.p4 else {
+        let P4::FuncCtx(def, call) = &op.p4 else {
             return Err(Error::Error("vm: OP_Function without P4_FUNCCTX".into()));
         };
-        let (p2, argc) = (op.p2 as usize, *argc as usize);
+        let (p2, argc) = (op.p2 as usize, call.argc as usize);
         let mut args = core::mem::take(&mut self.s.fn_args);
         let regs = &mut self.a_mem[p2..p2 + argc];
         lend_args(&mut args, &mut self.s.fn_bufs, regs);
@@ -737,10 +715,12 @@ fn args_and_out(
     argc: usize,
     p3: usize,
 ) -> Option<(&mut [Mem], &mut Mem)> {
-    if p3 >= p2 + argc {
+    // (The checks are written so that the slicing below needs no more.)
+    let end = p2.wrapping_add(argc);
+    if p2 <= end && end <= p3 && p3 < mem.len() {
         let (a, b) = mem.split_at_mut(p3);
-        Some((a.get_mut(p2..p2 + argc)?, b.first_mut()?))
-    } else if p3 < p2 {
+        Some((a.get_mut(p2..end)?, b.first_mut()?))
+    } else if p3 < p2 && p2 <= mem.len() {
         let (a, b) = mem.split_at_mut(p2);
         Some((b.get_mut(..argc)?, a.get_mut(p3)?))
     } else {
@@ -822,36 +802,83 @@ pub(crate) fn plain_call(
         && (p3 < p2 || p3 >= p2 + argc)
 }
 
+/// The [`FuncCall`] of an `OP_Function` / `OP_PureFunc` of `def` with
+/// `argc` arguments (`sqlite3VdbeAddFunctionCall`): its body on the
+/// registers is that of an ordinary built-in (`SQLITE_FUNC_BUILTIN`, not
+/// internal, not a virtual table's `SQLITE_FUNC_EPHEM` overload) that
+/// does not compare text by a collating sequence other than BINARY (`coll`:
+/// the sequence of the `OP_CollSeq` before the call, if there is one). A
+/// UTF-16 program drops it when it is finished (`apply_enc`).
+pub(crate) fn func_call(
+    def: &crate::vm::schema::FuncDef,
+    argc: i32,
+    coll: Option<&Collation>,
+) -> FuncCall {
+    use crate::vm::codegen::func::{SQLITE_FUNC_EPHEM, SQLITE_FUNC_INTERNAL};
+    // (A virtual table's overload, `vtab_func`, is an SQLITE_FUNC_EPHEM
+    // copy of the built-in.)
+    debug_assert!(def.vtab_func.is_none() || def.func_flags & SQLITE_FUNC_EPHEM != 0);
+    let plain = def.func_flags & (SQLITE_FUNC_BUILTIN | SQLITE_FUNC_INTERNAL | SQLITE_FUNC_EPHEM)
+        == SQLITE_FUNC_BUILTIN
+        && def.vtab_func.is_none()
+        && (def.func_flags & SQLITE_FUNC_NEEDCOLL == 0 || coll.is_none_or(Collation::is_binary));
+    FuncCall {
+        argc,
+        native: if plain {
+            super::exec_native::native(def.fid)
+        } else {
+            None
+        },
+    }
+}
+
 /// The number of characters before the first NUL of `z` (lengthFunc's
 /// loop): a byte below 0x80 is one character, and any other byte one
 /// character together with the continuation bytes (10xxxxxx) that follow
 /// it — so a stray continuation byte counts as a character of its own.
-/// Words of ASCII text are skipped eight bytes at a time.
+/// That is: every byte counts but a continuation byte after a byte of
+/// 0x80 or more. The bytes are taken eight at a time (the last few
+/// zero-padded).
 pub(crate) fn utf8_char_count(z: &[u8]) -> usize {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
-    let mut i = 0;
-    let (words, _) = z.as_chunks::<8>();
+    let (words, tail) = z.as_chunks::<8>();
+    let mut n = 0;
+    // Bit 7 of the byte before the word (in byte 0's place).
+    let mut carry = 0u64;
+    let count = |x: u64, carry: u64| -> (usize, bool) {
+        // The bytes before the first NUL.
+        let zero = x.wrapping_sub(LO) & !x & HI;
+        let (len, mask) = if zero == 0 {
+            (8, HI)
+        } else {
+            let k = zero.trailing_zeros() as usize / 8;
+            (k, HI & ((1u64 << (8 * k)) - 1))
+        };
+        // Continuation bytes (bit 7 set, bit 6 clear) after a byte with
+        // bit 7 set.
+        let cont = x & !(x << 1) & ((x << 8) | carry) & mask;
+        (len - cont.count_ones() as usize, zero != 0)
+    };
     for w in words {
         let x = u64::from_le_bytes(*w);
-        // A NUL or a byte with bit 7 set: finish byte by byte.
-        if x.wrapping_sub(LO) & !x & HI != 0 || x & HI != 0 {
-            break;
+        if x & HI == 0 && x.wrapping_sub(LO) & HI == 0 {
+            // Eight ASCII characters.
+            n += 8;
+            carry = 0;
+            continue;
         }
-        i += 8;
+        let (k, end) = count(x, carry);
+        n += k;
+        if end {
+            return n;
+        }
+        carry = (x >> 56) & 0x80;
     }
-    let mut n = i;
-    while let Some(&c) = z.get(i) {
-        if c == 0 {
-            break;
-        }
-        i += 1;
-        n += 1;
-        if c >= 0x80 {
-            while z.get(i).is_some_and(|&b| b & 0xc0 == 0x80) {
-                i += 1;
-            }
-        }
+    if !tail.is_empty() {
+        let mut b = [0u8; 8];
+        b[..tail.len()].copy_from_slice(tail);
+        n += count(u64::from_le_bytes(b), carry).0;
     }
     n
 }
@@ -938,6 +965,32 @@ mod tests {
             for i in 0..=z.len() {
                 assert_eq!(super::utf8_char_count(&z[i..]), naive(&z[i..]));
             }
+        }
+        // Random bytes, mostly of the interesting kinds.
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut buf = alloc::vec::Vec::new();
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            buf.clear();
+            let len = (x % 40) as usize;
+            let mut y = x;
+            for _ in 0..len {
+                y = y
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let pick = [
+                    0x41, 0x7f, 0x80, 0xbf, 0xc3, 0xe2, 0xf0, 0x00, 0x01, 0xff, 0x9f,
+                ];
+                let r = (y >> 33) as usize;
+                buf.push(if r % 3 == 0 {
+                    (r >> 8) as u8
+                } else {
+                    pick[r % pick.len()]
+                });
+            }
+            assert_eq!(super::utf8_char_count(&buf), naive(&buf), "{buf:x?}");
         }
     }
 }

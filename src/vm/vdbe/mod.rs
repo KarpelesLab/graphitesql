@@ -65,10 +65,30 @@ pub enum P4 {
     SubProgram(usize),
     /// `P4_FUNCCTX`: the `sqlite3_context` of an `OP_Function` /
     /// `OP_PureFunc` (expressions/functions area): the function and the
-    /// number of arguments of this call (`pCtx->argc`).
-    FuncCtx(Rc<FuncDef>, i32),
+    /// number of arguments of this call (`pCtx->argc`), with the body that
+    /// runs on the registers, if it has one.
+    FuncCtx(Rc<FuncDef>, FuncCall),
     /// `P4_VTAB`: the virtual table of an `OP_VOpen` (virtual-table area).
     Vtab(Rc<crate::vm::codegen::vtab::VTable>),
+}
+
+/// The call of a `P4_FUNCCTX` operand: `pCtx->argc`, and the function's
+/// body on the argument registers (`exec_native`) when the call can take
+/// it, resolved once when the program is prepared.
+#[derive(Clone, Copy)]
+pub struct FuncCall {
+    /// The number of arguments (`pCtx->argc`).
+    pub argc: i32,
+    /// The body of an ordinary built-in (`SQLITE_FUNC_BUILTIN`, neither
+    /// internal nor a virtual table's overload) in a UTF-8 database, whose
+    /// result register is not one of its arguments.
+    pub(crate) native: Option<exec_native::NativeFn>,
+}
+
+impl core::fmt::Debug for FuncCall {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.argc)
+    }
 }
 
 /// One instruction (`struct VdbeOp`, vdbe.h).
@@ -92,6 +112,10 @@ pub struct VdbeOp {
     /// multiply).
     pub comment: Option<Box<String>>,
 }
+
+// An instruction stays 72 bytes on 64-bit targets (see `comment`).
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<VdbeOp>() == 72);
 
 /// A prepared statement's program (`struct Vdbe`, the compile-time half).
 ///

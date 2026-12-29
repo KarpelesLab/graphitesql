@@ -1594,16 +1594,23 @@ impl TextToBlob<'_> {
 /// damaged blob, whatever JSONB the translation produced before it
 /// stopped.
 pub(crate) fn text_to_blob(text: &[u8]) -> Vec<u8> {
-    let mut t = TextToBlob::new(text);
+    text_to_blob_into(text, Vec::new())
+}
+
+/// [`text_to_blob`], into the buffer `out` (cleared first).
+pub(crate) fn text_to_blob_into(text: &[u8], mut out: Vec<u8>) -> Vec<u8> {
+    out.clear();
+    out.reserve(text.len());
+    let mut t = TextToBlob::new(text, out);
     t.step(0);
     t.out
 }
 
 impl<'a> TextToBlob<'a> {
-    fn new(z: &'a [u8]) -> Self {
+    fn new(z: &'a [u8], out: Vec<u8>) -> Self {
         TextToBlob {
             z,
-            out: Vec::with_capacity(z.len()),
+            out,
             depth: 0,
             i_err: 0,
             has_nonstd: false,
@@ -2532,8 +2539,7 @@ pub(crate) fn parse_text(text: &[u8]) -> core::result::Result<ParsedText, usize>
 fn parse_text_into(text: &[u8], mut buf: Vec<u8>) -> core::result::Result<ParsedText, usize> {
     buf.clear();
     buf.reserve(text.len());
-    let mut t = TextToBlob::new(text);
-    t.out = buf;
+    let mut t = TextToBlob::new(text, buf);
     let i = t.step(0);
     if i <= 0 {
         return Err(t.i_err);

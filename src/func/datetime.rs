@@ -1883,6 +1883,7 @@ fn vappendf<'a>(
                 &scratch[..]
             }
             Conv::Float(xtype) => {
+                use crate::util::fpdecode::{FloatField, float_conversion};
                 let realvalue = ap.double();
                 if precision < 0 {
                     precision = 6;
@@ -1890,83 +1891,32 @@ fn vappendf<'a>(
                 if precision > PRINTF_FLOAT_PRECISION_LIMIT {
                     precision = PRINTF_FLOAT_PRECISION_LIMIT;
                 }
-                crate::util::fpdecode::printf_float_into(
+                match float_conversion(
                     realvalue,
                     precision as i32,
                     xtype,
-                    flag_altform2,
+                    flag_prefix,
                     flag_alternateform,
-                    c_thousand,
+                    flag_altform2,
                     flag_zeropad,
-                    scratch,
-                );
-                if upper {
-                    for b in scratch.iter_mut() {
-                        if *b == b'e' {
-                            *b = b'E';
+                    upper,
+                ) {
+                    FloatField::Text(t) => t,
+                    FloatField::Number(conv) => {
+                        // Rendered straight into the accumulator, which
+                        // must first have room for the whole field.
+                        if !acc.reserve(conv.buf_needed(width, c_thousand)) {
+                            return;
                         }
+                        conv.render(
+                            &mut acc.out,
+                            width,
+                            c_thousand,
+                            flag_leftjustify,
+                            flag_zeropad,
+                        );
+                        continue;
                     }
-                }
-                if realvalue.is_nan() {
-                    // "NaN" / "null": plain text, space-justified only.
-                    &scratch[..]
-                } else if realvalue.is_infinite() && !flag_zeropad {
-                    // "-Inf", or "Inf" with any `+`/space prefix flag.
-                    if !scratch.starts_with(b"-") && flag_prefix != 0 {
-                        scratch.insert(0, flag_prefix);
-                    }
-                    &scratch[..]
-                } else {
-                    let neg = scratch.first() == Some(&b'-');
-                    let body = if neg { &scratch[1..] } else { &scratch[..] };
-                    let prefix = if neg {
-                        // `%#f` suppresses the minus sign of a value that
-                        // displays as zero (unless `+` is also given).
-                        let shows_zero = body.iter().all(|&b| matches!(b, b'0' | b'.' | b','));
-                        if flag_alternateform
-                            && flag_prefix == 0
-                            && xtype == XType::Float
-                            && shows_zero
-                        {
-                            0
-                        } else {
-                            b'-'
-                        }
-                    } else {
-                        flag_prefix
-                    };
-                    // The conversion renders straight into the accumulator,
-                    // which must first grow to hold the whole field.
-                    let int_digits = body
-                        .iter()
-                        .take_while(|b| b.is_ascii_digit() || **b == b',')
-                        .filter(|b| b.is_ascii_digit())
-                        .count() as i64;
-                    let is_exp = body.contains(&b'e') || body.contains(&b'E');
-                    let e2 = if is_exp { 0 } else { int_digits - 1 };
-                    let mut need = e2.max(0) + precision + width + 10;
-                    if c_thousand && e2 > 0 {
-                        need += (e2 + 2) / 3;
-                    }
-                    if !acc.reserve(need) {
-                        return;
-                    }
-                    let length = body.len() as i64 + i64::from(prefix != 0);
-                    let pad = (width - length).max(0);
-                    if pad > 0 && !flag_leftjustify && !flag_zeropad {
-                        acc.append_char(pad, b' ');
-                    }
-                    if prefix != 0 {
-                        acc.append(&[prefix]);
-                    }
-                    if pad > 0 && !flag_leftjustify && flag_zeropad {
-                        acc.append_char(pad, b'0');
-                    }
-                    acc.append(body);
-                    if pad > 0 && flag_leftjustify {
-                        acc.append_char(pad, b' ');
-                    }
-                    continue;
                 }
             }
             Conv::Size => {

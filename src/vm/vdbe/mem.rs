@@ -247,9 +247,9 @@ impl Mem {
         if self.z.is_empty() {
             return (0.0, 0);
         }
-        // The C string is NUL-terminated: an embedded NUL ends the text.
-        let end = self.z.iter().position(|&b| b == 0).unwrap_or(self.z.len());
-        let (r, rc) = crate::util::fpdecode::atof(&self.z[..end]);
+        // The C string is NUL-terminated: an embedded NUL ends the text
+        // (as `atof` reads it).
+        let (r, rc) = crate::util::fpdecode::atof(&self.z);
         (r, rc as i32)
     }
 
@@ -346,25 +346,37 @@ impl Mem {
 
     /// `applyNumericAffinity` (vdbe.c).
     pub fn apply_numeric_affinity(&mut self, b_try_for_int: bool) {
-        let (r_value, rc) = self.real_value_rc();
-        if rc <= 0 {
-            return;
-        }
-        if rc & 0x10 != 0 {
-            return;
-        }
-        let mut iv = 0i64;
-        if (rc & 2) == 0 && also_an_int(self, r_value, &mut iv) {
-            self.i = iv;
-            self.flags |= MEM_INT;
-        } else {
-            self.r = r_value;
-            self.flags |= MEM_REAL;
-            if b_try_for_int {
-                self.integer_affinity(true);
+        match self.numeric_affinity_of() {
+            None => return,
+            Some(Ok(iv)) => {
+                self.i = iv;
+                self.flags |= MEM_INT;
+            }
+            Some(Err(r_value)) => {
+                self.r = r_value;
+                self.flags |= MEM_REAL;
+                if b_try_for_int {
+                    self.integer_affinity(true);
+                }
             }
         }
         self.flags &= !MEM_STR;
+    }
+
+    /// The number `applyNumericAffinity(pMem, 0)` makes of the string
+    /// content, without changing the register: `Ok` an integer, `Err` a
+    /// real, `None` for a text it leaves as it is.
+    pub(crate) fn numeric_affinity_of(&self) -> Option<core::result::Result<i64, f64>> {
+        let (r_value, rc) = self.real_value_rc();
+        if rc <= 0 || rc & 0x10 != 0 {
+            return None;
+        }
+        let mut iv = 0i64;
+        Some(if (rc & 2) == 0 && also_an_int(self, r_value, &mut iv) {
+            Ok(iv)
+        } else {
+            Err(r_value)
+        })
     }
 
     /// `applyAffinity` (vdbe.c).

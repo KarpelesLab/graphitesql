@@ -139,6 +139,44 @@ fn upper_lower_non_ascii_fold() {
     );
     #[cfg(not(feature = "unicode"))]
     assert_eq!(got, "CAF\u{e9}|caf\u{c9}", "default: ASCII-only fold");
+    // Column registers, a final sigma, a mapping that changes the length,
+    // invalid UTF-8 (always folded byte-wise) and a number.
+    let mut c = Connection::open_memory().unwrap();
+    c.execute_batch(
+        "CREATE TABLE t(x); INSERT INTO t VALUES('ΟΔΟΣ ΚΑΙ ΣΑΣ'), ('straße'), \
+         (CAST(x'41e94263' AS TEXT)), (12.5), ('Ünïcödé x'), (NULL);",
+    )
+    .unwrap();
+    let got = render(
+        &c.query("SELECT lower(x), upper(x), hex(lower(x)), hex(upper(x)) FROM t")
+            .unwrap(),
+    );
+    let rows = ["ΟΔΟΣ ΚΑΙ ΣΑΣ", "straße", "\u{fffd}", "12.5", "Ünïcödé x"];
+    let mut want = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        let (lo, up): (Vec<u8>, Vec<u8>) = if i == 2 {
+            (b"a\xe9bc".to_vec(), b"A\xe9BC".to_vec())
+        } else if cfg!(feature = "unicode") {
+            (r.to_lowercase().into_bytes(), r.to_uppercase().into_bytes())
+        } else {
+            (
+                r.bytes().map(|b| b.to_ascii_lowercase()).collect(),
+                r.bytes().map(|b| b.to_ascii_uppercase()).collect(),
+            )
+        };
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02X}")).collect::<String>();
+        // (A text that is not UTF-8 renders as nothing here; its hex shows it.)
+        let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap_or_default();
+        want.push(format!(
+            "{}|{}|{}|{}",
+            text(&lo),
+            text(&up),
+            hex(&lo),
+            hex(&up)
+        ));
+    }
+    want.push("|||".into());
+    assert_eq!(got, want.join("\n"));
 }
 
 #[test]

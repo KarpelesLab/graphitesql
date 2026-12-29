@@ -225,10 +225,47 @@ fn script() -> String {
          SELECT json_array(a) FROM v ORDER BY id;\n\
          SELECT json_object('k', r) FROM v ORDER BY id;\n",
     );
+    // The JSONB constructors (the JSON text translated to JSONB, with the
+    // JSON subtype), of JSONB arguments too.
+    s.push_str(
+        "SELECT id, hex(jsonb_object('a', a, 'r', r, 't', t, 'j', jsonb_array(a, r, t))), \
+         hex(jsonb_array(a, r, t, json_object(), json('[1]'), jsonb('[2]'))), \
+         json(jsonb_array(r, t)), json_array(jsonb_array(1, a), jsonb_object('x', r)), \
+         json_object('o', jsonb_object('k', t)), hex(jsonb_array()), hex(jsonb_object()) FROM v \
+         WHERE typeof(a) <> 'blob' AND t IS NOT NULL ORDER BY id;\n\
+         SELECT hex(jsonb_object(a, 1)) FROM v ORDER BY id;\n\
+         SELECT hex(jsonb_array(a)) FROM v ORDER BY id;\n\
+         SELECT hex(jsonb_object('k', r, 'j', jsonb_object('a', a))) FROM v ORDER BY id;\n",
+    );
     // A function result fed to another, in one expression.
     s.push_str(
         "SELECT id, trim(round(r, 1)), substr(abs(a), 2), json_array(upper(a), hex(r)), \
          length(trim(t)), nullif(trim(a), a), max(trim(a), r) FROM v ORDER BY id;\n",
+    );
+    // min / max / nullif (sqlite3_result_value of an argument register)
+    // under a collation other than BINARY, of JSON-subtyped arguments, of
+    // equal numbers of either type, and of an IntReal argument whose copy a
+    // table without affinity stores.
+    s.push_str(
+        "CREATE TABLE c(x TEXT COLLATE NOCASE, y);\n\
+         INSERT INTO c VALUES('a','B'),('B','a'),('A','a'),(1,'1'),(2.5,'b'),(NULL,'a'),('b',x'62');\n\
+         SELECT min(x, y), max(x, y), nullif(x, y), min(y, x), max(y, x COLLATE binary), \
+         nullif(y COLLATE nocase, x), min(x, y, 'A'), max('b', x, y), nullif(x, 'A') FROM c;\n\
+         SELECT json_array(max(json('[1]'), 0)), json_array(min(json('{\"a\":1}'), json('[2]'))), \
+         json_array(nullif(json('[3]'), 1)), json_array(max(1, json('[1]'))), \
+         json_array(min(json_extract('[7]', '$[0]'), 8));\n\
+         CREATE TABLE m(v);\n\
+         INSERT INTO m SELECT max(r, 0) FROM v WHERE id = 100;\n\
+         INSERT INTO m SELECT min(r, 10) FROM v WHERE id = 100;\n\
+         INSERT INTO m SELECT nullif(r, 0) FROM v WHERE id = 100;\n\
+         SELECT v, typeof(v) FROM m;\n\
+         SELECT max(1, 1.0), typeof(max(1, 1.0)), typeof(min(1, 1.0)), typeof(max(1.0, 1)), \
+         typeof(min(1.0, 1)), min(-0.0, 0), max(0, -0.0), max(x'00', 'a', 1), min(x'00', 'a', 1), \
+         max(zeroblob(2), x'0000'), typeof(min(zeroblob(2), x'0000')), \
+         max(9223372036854775807, 9.3e18), min(9223372036854775807, 9223372036854775807.0), \
+         nullif(9007199254740993, 9007199254740992.0), nullif(2, 2.0), nullif(2.0, 2), \
+         nullif('a', 'A'), nullif(x'41', 'A'), nullif(zeroblob(1), x'00'), nullif(NULL, NULL);\n\
+         SELECT id, min(r, a, 2), max(a, r, -1), nullif(r, a), nullif(a, 1.5) FROM v ORDER BY id;\n",
     );
     s
 }

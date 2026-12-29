@@ -8,7 +8,7 @@
 //! * listing: `sqlite3VdbeList` rows with `sqlite3VdbeDisplayP4` and
 //!   `sqlite3VdbeDisplayComment` (SQLITE_ENABLE_EXPLAIN_COMMENTS) rendering.
 
-use super::{P4, Vdbe, VdbeOp};
+use super::{FuncCall, P4, Vdbe, VdbeOp};
 use crate::vm::opcodes::*;
 use crate::vm::schema::KEYINFO_ORDER_BIGNULL;
 use crate::vm::schema::KEYINFO_ORDER_DESC;
@@ -437,7 +437,7 @@ pub fn sqlite3_vdbe_display_comment(op: &VdbeOp, z_p4: &[u8]) -> Vec<u8> {
                         }
                     } else if z[ii + 1..].starts_with(b"@NP") {
                         match op.p4 {
-                            P4::FuncCtx(_, argc) if argc != 1 => {
+                            P4::FuncCtx(_, FuncCall { argc, .. }) if argc != 1 => {
                                 if argc > 1 {
                                     x.extend_from_slice(
                                         format!("{}..{}", v1, v1 + argc - 1).as_bytes(),

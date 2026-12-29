@@ -281,20 +281,26 @@ pub fn atof(z: &[u8]) -> (f64, u32) {
             int_start = Some(i);
         }
     }
+    // The number of digits from `z[i]` on.
+    let digits = |i: usize| {
+        z.get(i..)
+            .map_or(0, |t| t.iter().take_while(|c| c.is_ascii_digit()).count())
+    };
     if let Some(st) = int_start {
         i = st;
         m_state = 1;
         s = (at(i) - b'0') as u64;
         i += 1;
-        while at(i).is_ascii_digit() {
-            s = s * 10 + (at(i) - b'0') as u64;
+        while let Some(&c) = z.get(i)
+            && c.is_ascii_digit()
+        {
+            s = s * 10 + (c - b'0') as u64;
             i += 1;
             if s >= (LARGEST_UINT64 - 9) / 10 {
                 m_state = 9;
-                while at(i).is_ascii_digit() {
-                    i += 1;
-                    d += 1;
-                }
+                let n = digits(i);
+                i += n;
+                d += n as i64;
                 break;
             }
         }
@@ -303,15 +309,17 @@ pub fn atof(z: &[u8]) -> (f64, u32) {
         i += 1;
         if at(i).is_ascii_digit() {
             m_state |= 1;
-            loop {
+            while let Some(&c) = z.get(i)
+                && c.is_ascii_digit()
+            {
                 if s < (LARGEST_UINT64 - 9) / 10 {
-                    s = s * 10 + (at(i) - b'0') as u64;
+                    s = s * 10 + (c - b'0') as u64;
                     d -= 1;
+                    i += 1;
                 } else {
+                    // The digits past the mantissa's range.
                     m_state = 11;
-                }
-                i += 1;
-                if !at(i).is_ascii_digit() {
+                    i += digits(i);
                     break;
                 }
             }
@@ -764,6 +772,241 @@ pub(crate) fn printf_float_into(
     }
 }
 
+/// The `etFLOAT` / `etEXP` / `etGENERIC` conversion of `sqlite3_str_vappendf`
+/// once its value is decoded (see [`float_conversion`]): rendered straight
+/// into the output by [`render`](Self::render), as printf.c renders into
+/// the accumulator.
+pub(crate) struct FloatConv {
+    s: FpDecode,
+    /// The sign (`-`) or `+` / space flag in front of the number, or 0.
+    prefix: u8,
+    /// `etEXP`, else `etFLOAT` (an `etGENERIC` is resolved to either).
+    exp_form: bool,
+    precision: i32,
+    /// Digits before the decimal point, less one (0 for `etEXP`).
+    e2: i32,
+    flag_rtz: bool,
+    flag_dp: bool,
+    altform2: bool,
+    /// `E` rather than `e`.
+    upper: bool,
+}
+
+/// What [`float_conversion`] makes of a value.
+pub(crate) enum FloatField {
+    /// A text that is only space-padded: `NaN`, `null` (NaN under the `0`
+    /// flag), `Inf` with its sign or `+` / space prefix.
+    Text(&'static [u8]),
+    /// A number to [`render`](FloatConv::render).
+    Number(FloatConv),
+}
+
+/// The first half of printf.c's `etFLOAT` / `etEXP` / `etGENERIC` arm: the
+/// value `r` decoded (`sqlite3FpDecode`) at `precision` (already defaulted
+/// and limited), its prefix, and the conversion an `etGENERIC` becomes.
+/// `flag_prefix` is the `+` / space flag (or 0), `upper` whether the
+/// conversion is `%E` / `%G`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn float_conversion(
+    r: f64,
+    mut precision: i32,
+    xtype: XType,
+    flag_prefix: u8,
+    altform: bool,
+    altform2: bool,
+    zeropad: bool,
+    upper: bool,
+) -> FloatField {
+    let i_round = match xtype {
+        XType::Float => -precision,
+        XType::Generic => {
+            if precision == 0 {
+                precision = 1;
+            }
+            precision
+        }
+        XType::Exp => precision + 1,
+    };
+    let mut s = FpDecode::decode(r, i_round, if altform2 { 20 } else { 16 });
+    if s.is_special != 0 {
+        if s.is_special == 2 {
+            return FloatField::Text(if zeropad { b"null" } else { b"NaN" });
+        } else if zeropad {
+            s.digits[0] = b'9';
+            s.i_dp = 1000;
+            s.n = 1;
+        } else {
+            return FloatField::Text(if s.sign == b'-' {
+                b"-Inf"
+            } else {
+                match flag_prefix {
+                    b'+' => b"+Inf",
+                    b' ' => b" Inf",
+                    _ => b"Inf",
+                }
+            });
+        }
+    }
+    let prefix = if s.sign == b'-' {
+        // The minus sign of a value displayed as zero under `%#f` (without
+        // the `+` flag) is suppressed.
+        if altform && flag_prefix == 0 && xtype == XType::Float && s.i_dp <= i_round {
+            0
+        } else {
+            b'-'
+        }
+    } else {
+        flag_prefix
+    };
+    let exp = s.i_dp - 1;
+    let (exp_form, flag_rtz) = if xtype == XType::Generic {
+        precision -= 1;
+        if exp < -4 || exp > precision {
+            (true, !altform)
+        } else {
+            precision -= exp;
+            (false, !altform)
+        }
+    } else {
+        (xtype == XType::Exp, altform2)
+    };
+    let e2 = if exp_form { 0 } else { s.i_dp - 1 };
+    FloatField::Number(FloatConv {
+        s,
+        prefix,
+        exp_form,
+        precision,
+        e2,
+        flag_rtz,
+        flag_dp: precision > 0 || altform || altform2,
+        altform2,
+        upper,
+    })
+}
+
+impl FloatConv {
+    /// `szBufNeeded`: the room the rendering may take in a field of
+    /// `width` (with the `,` flag: `cthousand`).
+    pub(crate) fn buf_needed(&self, width: i64, cthousand: bool) -> i64 {
+        let mut n = i64::from(self.e2.max(0)) + i64::from(self.precision) + width + 10;
+        if cthousand && self.e2 > 0 {
+            n += (i64::from(self.e2) + 2) / 3;
+        }
+        n
+    }
+
+    /// The rendering appended to `out`, padded to `width` (with spaces
+    /// before or after it, or zeros after its prefix under the `0` flag).
+    pub(crate) fn render(
+        self,
+        out: &mut Vec<u8>,
+        width: i64,
+        cthousand: bool,
+        leftjustify: bool,
+        zeropad: bool,
+    ) {
+        let start = out.len();
+        let s = &self.s;
+        let z = &s.digits[..s.n];
+        let mut precision = self.precision;
+        let mut e2 = self.e2;
+        if self.prefix != 0 {
+            out.push(self.prefix);
+        }
+        // Digits before the decimal point.
+        let mut j = 0usize;
+        if e2 < 0 {
+            out.push(b'0');
+        } else if cthousand {
+            while e2 >= 0 {
+                out.push(if j < z.len() {
+                    j += 1;
+                    z[j - 1]
+                } else {
+                    b'0'
+                });
+                if e2 % 3 == 0 && e2 > 1 {
+                    out.push(b',');
+                }
+                e2 -= 1;
+            }
+        } else {
+            j = (e2 as usize + 1).min(z.len());
+            out.extend_from_slice(&z[..j]);
+            e2 -= j as i32;
+            if e2 >= 0 {
+                out.resize(out.len() + e2 as usize + 1, b'0');
+                e2 = -1;
+            }
+        }
+        // The decimal point.
+        if self.flag_dp {
+            out.push(b'.');
+        }
+        // Zeros after the point, before the first significant digit.
+        if e2 < -1 && precision > 0 {
+            let nn = (-1 - e2).min(precision);
+            out.resize(out.len() + nn as usize, b'0');
+            precision -= nn;
+        }
+        // Significant digits after the point.
+        if precision > 0 {
+            let nn = (z.len() - j).min(precision as usize);
+            out.extend_from_slice(&z[j..j + nn]);
+            precision -= nn as i32;
+            if precision > 0 && !self.flag_rtz {
+                out.resize(out.len() + precision as usize, b'0');
+            }
+        }
+        // Trailing zeros and a bare decimal point removed.
+        if self.flag_rtz && self.flag_dp {
+            while out.last() == Some(&b'0') {
+                out.pop();
+            }
+            if out.last() == Some(&b'.') {
+                if self.altform2 {
+                    out.push(b'0');
+                } else {
+                    out.pop();
+                }
+            }
+        }
+        // The "eNNN" suffix.
+        if self.exp_form {
+            let mut exp = s.i_dp - 1;
+            let sign = if exp < 0 {
+                exp = -exp;
+                b'-'
+            } else {
+                b'+'
+            };
+            out.extend_from_slice(&[if self.upper { b'E' } else { b'e' }, sign]);
+            if exp >= 100 {
+                out.push(b'0' + (exp / 100) as u8);
+                exp %= 100;
+            }
+            let e = exp as usize;
+            out.extend_from_slice(&DIGIT_PAIRS[2 * e..2 * e + 2]);
+        }
+        // The padding.
+        let length = (out.len() - start) as i64;
+        if length < width {
+            let n_pad = (width - length) as usize;
+            if leftjustify {
+                out.resize(out.len() + n_pad, b' ');
+            } else {
+                let (fill, at) = if zeropad {
+                    (b'0', start + usize::from(self.prefix != 0))
+                } else {
+                    (b' ', start)
+                };
+                out.resize(out.len() + n_pad, fill);
+                out[at..].rotate_right(n_pad);
+            }
+        }
+    }
+}
+
 /// roundFunc's rounding (func.c): `r` rendered with `%#!.*f` at precision
 /// `n` and read back with `sqlite3AtoF`, unless it is beyond ±2^52 (no
 /// fractional part).
@@ -984,6 +1227,36 @@ mod tests {
         assert_eq!(atof(b"1e999").0, f64::INFINITY);
         assert_eq!(atof(b"12abc").1 & 0xffff_fff0, 0xffff_fff0);
         assert_eq!(atof(b"abc").1, 0);
+    }
+
+    /// `atof` reads a text to its first NUL (`sqlite3AtoF` of a C string).
+    #[test]
+    fn atof_stops_at_nul() {
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        let alphabet = b"0123456789012345678901234567890123456789..eE+-  \0x\x0bi";
+        for _ in 0..50_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let n = (x % 60) as usize;
+            let mut y = x;
+            let z: Vec<u8> = (0..n)
+                .map(|_| {
+                    y = y
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    alphabet[(y >> 33) as usize % alphabet.len()]
+                })
+                .collect();
+            let end = z.iter().position(|&c| c == 0).unwrap_or(z.len());
+            let (a, b) = (atof(&z), atof(&z[..end]));
+            assert!(a.0.to_bits() == b.0.to_bits() && a.1 == b.1, "{z:?}");
+        }
+        assert_eq!(atof(b"1.5\0junk"), (1.5, 3));
+        assert_eq!(
+            atof(b"12345678901234567890123.5x").1 & 0xffff_fff0,
+            0xffff_fff0
+        );
     }
 
     /// Whatever `quote_real` prints must reparse to the exact same double — that

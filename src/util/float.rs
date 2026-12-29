@@ -539,8 +539,28 @@ fn decompose(x: f64) -> (bool, u64, i32) {
 
 /// Fused multiply-add: `a·b + c` rounded once (round-to-nearest-even), like C
 /// `fma`. Computed exactly in 128-bit integer arithmetic, then rounded,
-/// including the subnormal range and overflow to ±∞.
+/// including the subnormal range and overflow to ±∞. With `std` it is the
+/// platform's own (`f64::mul_add`: the instruction, or libm's `fma`), which
+/// being exactly rounded gives the same bits.
+#[inline]
 pub(crate) fn fma(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(feature = "std")]
+    {
+        std::primitive::f64::mul_add(a, b, c)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        fma_soft(a, b, c)
+    }
+}
+
+/// The `no_std` [`fma`].
+#[cfg_attr(all(feature = "std", not(test)), allow(dead_code))]
+fn fma_soft(a: f64, b: f64, c: f64) -> f64 {
+    if a.is_finite() && b.is_finite() && !c.is_finite() {
+        // The exact product is finite, even when `a * b` would overflow.
+        return c;
+    }
     if !a.is_finite() || !b.is_finite() || !c.is_finite() || a == 0.0 || b == 0.0 {
         return a * b + c;
     }
@@ -2744,6 +2764,34 @@ mod tests {
         let t = powi(2.0, -600);
         assert_eq!(fma(-t, t, f64::from_bits(1)), f64::from_bits(1));
         assert!(fma(1e308, 10.0, 1.0).is_infinite());
+    }
+
+    /// The `no_std` fma rounds as the platform's does, on random operands
+    /// of every magnitude (and on the near-cancelling ones pow and exp
+    /// feed it).
+    #[cfg(feature = "std")]
+    #[test]
+    fn fma_soft_matches_mul_add() {
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for i in 0..300_000 {
+            let (a, b) = (f64::from_bits(next()), f64::from_bits(next()));
+            let c = if i % 3 == 0 {
+                -(a * b) * f64::from_bits(0x3ff0_0000_0000_0000 + (next() & 0xff))
+            } else {
+                f64::from_bits(next())
+            };
+            let (soft, hard) = (fma_soft(a, b, c), a.mul_add(b, c));
+            assert!(
+                soft.to_bits() == hard.to_bits() || (soft.is_nan() && hard.is_nan()),
+                "fma({a:e}, {b:e}, {c:e}): {soft:e} vs {hard:e}"
+            );
+        }
     }
 
     #[test]

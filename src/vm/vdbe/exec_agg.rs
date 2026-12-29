@@ -846,14 +846,16 @@ impl VdbeExec<'_> {
 /// integer, else its `sqlite3_value_double` (the C string's numeric prefix
 /// for a text or blob).
 fn sum_operand(m: &Mem) -> Value {
-    let mut x = Mem::default();
-    x.copy_from(m);
-    if x.flags & MEM_STR != 0 && x.flags & (MEM_INT | MEM_REAL | MEM_INTREAL) == 0 {
-        x.apply_numeric_affinity(false);
-    }
-    if x.flags & MEM_INT != 0 {
-        Value::Integer(x.i)
+    if m.flags & MEM_INT != 0 {
+        Value::Integer(m.i)
+    } else if m.flags & MEM_STR != 0 && m.flags & (MEM_REAL | MEM_INTREAL) == 0 {
+        // (Without copying the register: the conversion is not kept.)
+        match m.numeric_affinity_of() {
+            Some(Ok(i)) => Value::Integer(i),
+            Some(Err(r)) => Value::Real(r),
+            None => Value::Real(m.real_value()),
+        }
     } else {
-        Value::Real(x.real_value())
+        Value::Real(m.real_value())
     }
 }

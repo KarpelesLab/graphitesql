@@ -1730,7 +1730,14 @@ pub fn sqlite3_vdbe_add_function_call(
     } else {
         OP_Function
     };
-    let addr = p.v.add_op4(op, p1 as i32, p2, p3, P4::FuncCtx(def, n_arg));
+    // The collation of a SQLITE_FUNC_NEEDCOLL function: the OP_CollSeq
+    // just before the call.
+    let coll = p.v.a_op.last().and_then(|o| match &o.p4 {
+        P4::CollSeq(c) if o.opcode == OP_CollSeq => Some(&c.coll),
+        _ => None,
+    });
+    let call = crate::vm::vdbe::exec_func::func_call(&def, n_arg, coll);
+    let addr = p.v.add_op4(op, p1 as i32, p2, p3, P4::FuncCtx(def, call));
     p.v.change_p5(u16::from(e_call_ctx & super::resolve::NC_SelfRef as u8));
     p.may_abort();
     addr
