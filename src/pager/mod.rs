@@ -24,11 +24,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+pub(crate) mod mem;
 mod overlay;
 mod pagemap;
 pub mod pcache;
 pub mod wal;
 pub mod write;
+pub(crate) use mem::{BtPager, MemPager};
 pub use pcache::PageCache;
 pub use wal::{SharedWalIndex, WalIndex, WalReader, WalSnapshot};
 pub(crate) use write::OPEN_BUSY_TIMEOUT_MS;
@@ -187,6 +189,16 @@ pub trait PageSource {
     fn btree_epoch(&self, root: u32) -> Option<[u64; 3]> {
         let _ = root;
         self.page_epoch().map(|(a, b)| [a, b, 0])
+    }
+
+    /// A counter of changes to the shape of the b-trees of this source:
+    /// it moves whenever a page is allocated, freed or edited other than
+    /// by an in-place edit of one leaf (a cell inserted, replaced or
+    /// dropped without a rebalance). While it stands still the paths from
+    /// the roots to the leaves are unchanged. `None` (the default) for a
+    /// source that does not track it.
+    fn shape_gen(&self) -> Option<u64> {
+        None
     }
 
     /// `sqlite3PagerMaxPageCount` (`PRAGMA max_page_count`): set the page

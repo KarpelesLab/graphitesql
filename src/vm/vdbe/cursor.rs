@@ -20,10 +20,9 @@ use super::record::{
 use crate::btree::cursor::read_payload;
 use crate::btree::page::{BtreePage, PageType, Payload};
 use crate::error::{Error, Result};
-use crate::pager::{Page, PageSource, WritePager};
+use crate::pager::{BtPager, Page, PageSource, WritePager};
 use crate::value::Collation;
 use crate::vm::schema::{KEYINFO_ORDER_DESC, KeyInfo};
-use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
@@ -124,6 +123,18 @@ pub struct BtCursor {
     /// (`saveAllCursors`). Set unless the program's cursors were checked
     /// when this one opened.
     pub multiple: bool,
+    // Restore hints (fields appended at the end):
+    /// Where a table cursor was when it saved its position, root first
+    /// (`(pgno, ix)` of each page of its path), on a pager that tracks
+    /// changes to the shape of its b-trees
+    /// ([`PageSource::shape_gen`]); empty when there is none.
+    hint: Vec<(u32, u32)>,
+    /// The pager's [`shape_gen`](PageSource::shape_gen) when
+    /// [`hint`](Self::hint) was taken: while it is unchanged, no page of
+    /// the path was split, merged, freed or rebalanced, so the saved row,
+    /// if it still exists, is on the hinted leaf, a cell or two away at
+    /// most, and the path to it is the hinted one.
+    hint_shape: u64,
 }
 
 /// Whether the b-tree epoch `now` is known and equal to `then`. Compared
@@ -177,7 +188,7 @@ impl PageStack {
         self.top.is_none()
     }
 
-    #[inline]
+    #[inline(always)]
     fn push(&mut self, e: (BtreePage, usize)) {
         self.top_key.set(None);
         if let Some(t) = self.top.replace(e) {
@@ -196,7 +207,7 @@ impl PageStack {
     /// Drop the current page (before the b-tree layer edits it, so that the
     /// pager need not copy it), keeping its ancestors: the stack then holds
     /// no current page until [`push`](Self::push) gives it one back.
-    #[inline]
+    #[inline(always)]
     fn release_top(&mut self) {
         self.top_key.set(None);
         self.top = None;
@@ -249,6 +260,8 @@ impl BtCursor {
             epoch: None,
             pinned: false,
             multiple: true,
+            hint: Vec::new(),
+            hint_shape: 0,
         }
     }
 
@@ -1231,6 +1244,16 @@ impl BtCursor {
             }
             if self.is_intkey() {
                 self.n_key = self.integer_key()?;
+                self.hint.clear();
+                if let Some(shape) = pg.shape_gen() {
+                    for (p, ix) in self.stack.ancestors() {
+                        self.hint.push((p.number(), *ix as u32));
+                    }
+                    if let Some((p, ix)) = self.stack.last() {
+                        self.hint.push((p.number(), *ix as u32));
+                    }
+                    self.hint_shape = shape;
+                }
             } else {
                 let mut k = Vec::new();
                 self.payload_into(pg, &mut k)?;
@@ -1266,6 +1289,7 @@ impl BtCursor {
     /// `key` (index) after a write, to be re-seeked lazily.
     pub fn save_key(&mut self, rowid: i64, key: Option<&[u8]>) {
         self.seek_valid = false;
+        self.hint.clear();
         self.stack.clear();
         self.spare.clear();
         self.at_last = false;
@@ -1297,6 +1321,8 @@ impl BtCursor {
             let n = mems.len() as u16;
             let mut r = UnpackedRecord::new(&ki, &mems, n, 0);
             self.index_moveto(pg, &mut r)?
+        } else if self.restore_hinted(pg)? {
+            0
         } else {
             self.table_moveto(pg, self.n_key, false)?
         };
@@ -1307,6 +1333,58 @@ impl BtCursor {
             self.e_state = CURSOR_SKIPNEXT;
         }
         Ok(())
+    }
+
+    /// The table seek of [`restore`](Self::restore) of a saved rowid by
+    /// the [`hint`](Self::hint) of where the row was: when the b-tree's
+    /// shape is unchanged since and the row is still on the hinted leaf,
+    /// at the hinted cell or next to it, the cursor is placed on it along
+    /// the hinted path, where a descent from the root would arrive, without
+    /// one. `false`, with the cursor unchanged, otherwise.
+    fn restore_hinted(&mut self, pg: &dyn PageSource) -> Result<bool> {
+        let Some(&(leaf, ix)) = self.hint.last() else {
+            return Ok(false);
+        };
+        if pg.shape_gen() != Some(self.hint_shape) {
+            self.hint.clear();
+            return Ok(false);
+        }
+        let page = self.load(pg, leaf)?;
+        if page.page_type() != PageType::LeafTable {
+            return Ok(false);
+        }
+        let key = self.n_key;
+        let n = page.num_cells();
+        let ix = ix as usize;
+        let key_at = |i: usize| match page.table_key(i) {
+            Some(k) => Ok(k),
+            None => page.table_leaf_rowid(i),
+        };
+        // The row's cell: at the hinted index, or moved by one by an insert
+        // or a delete before it.
+        let found = if ix < n && key_at(ix)? == key {
+            ix
+        } else if ix + 1 < n && key_at(ix + 1)? == key {
+            ix + 1
+        } else if ix > 0 && ix - 1 < n && key_at(ix - 1)? == key {
+            ix - 1
+        } else {
+            return Ok(false);
+        };
+        self.stack.clear();
+        self.spare.clear();
+        let path = core::mem::take(&mut self.hint);
+        for &(pgno, i) in &path[..path.len() - 1] {
+            let p = self.load(pg, pgno)?;
+            self.stack.push((p, i as usize));
+        }
+        self.hint = path;
+        self.stack.push((page, found));
+        self.stack.top_key.set(Some(key));
+        self.usable = pg.usable_size();
+        self.epoch = pg.btree_epoch(self.root);
+        self.e_state = CURSOR_VALID;
+        Ok(true)
     }
 
     /// Where a write at seek result `loc` lands: the cursor's page and cell
@@ -1373,8 +1451,8 @@ impl BtCursor {
     /// Whether the pages this cursor holds are current as of now: the
     /// b-tree has not been written since they were read (see
     /// [`epoch`](Self::epoch)).
-    #[inline]
-    fn path_current(&self, wp: &WritePager) -> bool {
+    #[inline(always)]
+    fn path_current<P: BtPager>(&self, wp: &P) -> bool {
         same_epoch(&wp.btree_epoch(self.root), &self.epoch)
     }
 
@@ -1384,7 +1462,7 @@ impl BtCursor {
     /// still being current. When they were current before the write
     /// (`current`), the cursor stays current: nothing else changed.
     #[inline(always)]
-    fn after_write(&mut self, wp: &WritePager, pgno: u32, current: bool) -> Result<BtreePage> {
+    fn after_write<P: BtPager>(&mut self, wp: &P, pgno: u32, current: bool) -> Result<BtreePage> {
         let page = match self.wbuf.page.take() {
             Some(buf) => match BtreePage::parse_kind(Page::from_rc(pgno, buf), self.is_intkey()) {
                 Some(p) => p,
@@ -1393,7 +1471,9 @@ impl BtCursor {
             None => self.load(wp, pgno)?,
         };
         // A spare at the depth of the page may be its old image.
-        self.spare.truncate(self.stack.len());
+        while self.spare.len() > self.stack.len() {
+            self.spare.pop();
+        }
         if current {
             self.epoch = wp.btree_epoch(self.root);
         }
@@ -1437,7 +1517,7 @@ impl BtCursor {
     /// and only the overflow pages that differ are written. Returns
     /// `false`, with nothing done, when the general write is needed.
     #[inline]
-    fn overwrite_unchanged_page(&mut self, wp: &mut WritePager, payload: &[u8]) -> Result<bool> {
+    fn overwrite_unchanged_page<P: BtPager>(&mut self, wp: &mut P, payload: &[u8]) -> Result<bool> {
         if self.e_state != CURSOR_VALID || self.stack.is_empty() {
             return Ok(false);
         }
@@ -1490,9 +1570,10 @@ impl BtCursor {
     /// e.g. appending after `OP_NewRowid`). Afterwards the cursor points at
     /// the new row: still valid when the page absorbed the cell, else saved
     /// for a lazy re-seek (`BTREE_SAVEPOSITION`).
-    pub fn insert_table_row(
+    #[inline(always)]
+    pub(crate) fn insert_table_row_on<P: BtPager>(
         &mut self,
-        wp: &mut WritePager,
+        wp: &mut P,
         key: i64,
         payload: &[u8],
         seek: Option<i32>,
@@ -1580,14 +1661,61 @@ impl BtCursor {
         Ok(())
     }
 
+    /// `sqlite3BtreeInsert` of row `key` on a table b-tree of a database
+    /// (`insert_table_row_on` writes an ephemeral table's database too).
+    pub fn insert_table_row(
+        &mut self,
+        wp: &mut WritePager,
+        key: i64,
+        payload: &[u8],
+        seek: Option<i32>,
+    ) -> Result<()> {
+        self.insert_table_row_on(wp, key, payload, seek)
+    }
+
+    /// `sqlite3BtreeDelete` of the row under a valid table cursor on a
+    /// database (`delete_table_row_on` writes an ephemeral table's too).
+    pub fn delete_table_row(&mut self, wp: &mut WritePager) -> Result<()> {
+        self.delete_table_row_on(wp)
+    }
+
+    /// `sqlite3BtreeInsert` of the index key `record` on an index b-tree of
+    /// a database (`insert_index_entry_on` writes an ephemeral table's too).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_index_entry(
+        &mut self,
+        wp: &mut WritePager,
+        record: &[u8],
+        colls: &[Collation],
+        descs: &[bool],
+        seek: Option<i32>,
+        at_entry: bool,
+        scratch: &mut Vec<Mem>,
+    ) -> Result<()> {
+        self.insert_index_entry_on(wp, record, colls, descs, seek, at_entry, scratch)
+    }
+
+    /// `sqlite3BtreeDelete` of the index entry `record` on a database
+    /// (`delete_index_entry_on` writes an ephemeral table's too). Returns
+    /// whether an entry was deleted.
+    pub fn delete_index_entry(
+        &mut self,
+        wp: &mut WritePager,
+        record: &[u8],
+        colls: &[Collation],
+        descs: &[bool],
+    ) -> Result<bool> {
+        self.delete_index_entry_on(wp, record, colls, descs)
+    }
+
     /// After a delete that left the cursor's page in place: stay on it with
     /// `skipNext` set (so `Next` / `Prev` step to the right neighbour), or
     /// save the key when the page emptied (`CURSOR_SKIPNEXT` in
     /// `sqlite3BtreeDelete`).
     #[inline(always)]
-    fn stay_after_delete(
+    fn stay_after_delete<P: BtPager>(
         &mut self,
-        wp: &WritePager,
+        wp: &P,
         (pgno, idx): (u32, usize),
         current: bool,
         rowid: i64,
@@ -1621,7 +1749,8 @@ impl BtCursor {
     /// `BTREE_SAVEPOSITION` semantics: when the leaf keeps cells and needs no
     /// rebalancing the cursor stays on it with `skipNext` set (so `Next` /
     /// `Prev` step to the right neighbour), else it saves the deleted key.
-    pub fn delete_table_row(&mut self, wp: &mut WritePager) -> Result<()> {
+    #[inline(always)]
+    pub(crate) fn delete_table_row_on<P: BtPager>(&mut self, wp: &mut P) -> Result<()> {
         self.seek_valid = false;
         let rowid = self.integer_key()?;
         if self.e_state != CURSOR_VALID || self.stack.is_empty() {
@@ -1641,7 +1770,7 @@ impl BtCursor {
     /// cell, popped off the stack here): whether the page kept its place
     /// in the tree, with the cursor's ancestors.
     #[inline(always)]
-    fn delete_entry(&mut self, wp: &mut WritePager, leaf: (u32, usize)) -> Result<bool> {
+    fn delete_entry<P: BtPager>(&mut self, wp: &mut P, leaf: (u32, usize)) -> Result<bool> {
         self.wbuf.current = self.path_current(wp);
         let gen0 = wp.overlay_generation();
         self.stack.release_top();
@@ -1685,9 +1814,10 @@ impl BtCursor {
     /// stays on the new entry when its page absorbed it, else it is saved
     /// for a lazy re-seek.
     #[allow(clippy::too_many_arguments)]
-    pub fn insert_index_entry(
+    #[inline(always)]
+    pub(crate) fn insert_index_entry_on<P: BtPager>(
         &mut self,
-        wp: &mut WritePager,
+        wp: &mut P,
         record: &[u8],
         colls: &[Collation],
         descs: &[bool],
@@ -1717,7 +1847,7 @@ impl BtCursor {
         let Some(loc) = loc else {
             // A key the cursor's KeyInfo cannot unpack: insert by a descent
             // of its own.
-            crate::btree::index_writer::insert_index(wp, self.root, record, colls, descs)?;
+            crate::btree::index_writer::insert_index_on(wp, self.root, record, colls, descs)?;
             self.save_key(0, Some(record));
             return Ok(());
         };
@@ -1797,9 +1927,10 @@ impl BtCursor {
     /// (`BTREE_SAVEPOSITION` as in
     /// [`delete_table_row`](Self::delete_table_row)). Returns whether an
     /// entry was deleted.
-    pub fn delete_index_entry(
+    #[inline(always)]
+    pub(crate) fn delete_index_entry_on<P: BtPager>(
         &mut self,
-        wp: &mut WritePager,
+        wp: &mut P,
         record: &[u8],
         colls: &[Collation],
         descs: &[bool],
@@ -1807,7 +1938,7 @@ impl BtCursor {
         self.seek_valid = false;
         if self.e_state != CURSOR_VALID || self.stack.is_empty() {
             let found =
-                crate::btree::index_writer::delete_index(wp, self.root, record, colls, descs)?;
+                crate::btree::index_writer::delete_index_on(wp, self.root, record, colls, descs)?;
             self.save_key(0, Some(record));
             return Ok(found);
         }
@@ -2015,6 +2146,14 @@ impl RowCache {
     }
 }
 
+/// The page store of an ephemeral table's private database.
+pub type EphPager = crate::pager::MemPager;
+
+/// An ephemeral table's private database, shared by the cursors open on
+/// it (the one that `OP_OpenEphemeral` opened and its `OP_OpenDup`
+/// duplicates).
+pub type EphDb = Rc<core::cell::RefCell<EphPager>>;
+
 /// A VDBE cursor (`struct VdbeCursor`).
 pub struct VdbeCursor {
     /// `eCurType`.
@@ -2072,8 +2211,9 @@ pub struct VdbeCursor {
     pub key_info: Option<Rc<KeyInfo>>,
     /// The b-tree cursor (`uc.pCursor`).
     pub bt: BtCursor,
-    /// The private database of an ephemeral table.
-    pub eph: Option<Box<WritePager>>,
+    /// The private database of an ephemeral table, shared by the cursors
+    /// that `OP_OpenDup` opened on it (`ub.pBtx`).
+    pub eph: Option<EphDb>,
     /// Per-column collations/directions for the index writer.
     pub colls: Vec<Collation>,
     /// Per-column `DESC` flags for the index writer.
@@ -2201,6 +2341,14 @@ impl VdbeCursor {
         self.key_info = key_info;
         self.eph = None;
         self.sorter = None;
+    }
+
+    /// Whether the cursor's ephemeral table is open on another cursor too
+    /// (an `OP_OpenDup` group): a write through this one saves the
+    /// positions of the others first (`saveAllCursors`).
+    #[inline(always)]
+    pub fn eph_shared(&self) -> bool {
+        self.eph.as_ref().is_some_and(|e| Rc::strong_count(e) > 1)
     }
 
     /// Drop what a closed cursor must not keep (page snapshots, an

@@ -104,6 +104,68 @@ impl Sorter {
 /// unpacks) for anything else: an integer against a real, a NaN, a
 /// reserved serial type, or a record that does not parse cleanly.
 fn compare_packed(ki: &KeyInfo, a: &[u8], b: &[u8], start: usize) -> Option<i32> {
+    if let Some(r) = compare_packed_small(ki, a, b, start) {
+        return r;
+    }
+    compare_packed_general(ki, a, b, start)
+}
+
+/// The usual case of [`compare_packed`]: both records have one-byte
+/// headers, and the fields compared are integers until one differs (or the
+/// keys run out). `None` when the general comparison is needed (from the
+/// start: nothing here has side effects).
+#[inline(always)]
+fn compare_packed_small(ki: &KeyInfo, a: &[u8], b: &[u8], start: usize) -> Option<Option<i32>> {
+    /// Content sizes of serial types 0..=9 (`sqlite3SmallTypeSizes`).
+    const LEN: [u8; 10] = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0];
+    let (&ha, &hb) = (a.first()?, b.first()?);
+    if ha >= 0x80 || hb >= 0x80 {
+        return None;
+    }
+    let (ha, hb) = (ha as usize, hb as usize);
+    let (ta_all, tb_all) = (a.get(1..ha)?, b.get(1..hb)?);
+    let (mut da, mut db) = (ha, hb);
+    let n_key = ki.n_key_field as usize;
+    for i in 0..n_key {
+        let Some(&tb) = tb_all.get(i) else {
+            // `b` has no more fields: all of its fields matched.
+            return Some(Some(0));
+        };
+        let &ta = ta_all.get(i)?;
+        // Integers only (1..=6, 8, 9): anything else takes the general path.
+        if ta > 9 || tb > 9 || ta == 7 || tb == 7 || ta == 0 || tb == 0 {
+            return None;
+        }
+        let (sa, sb) = (LEN[ta as usize] as usize, LEN[tb as usize] as usize);
+        if i >= start {
+            let va = int_at(ta, a.get(da..da + sa)?);
+            let vb = int_at(tb, b.get(db..db + sb)?);
+            if va != vb {
+                let rc = if va < vb { -1 } else { 1 };
+                let f = ki.a_sort_flags.get(i).copied().unwrap_or(0);
+                // No NULL here: a non-zero flag is DESC (or NULLS LAST,
+                // which only moves NULLs).
+                return Some(Some(if f & KEYINFO_ORDER_DESC != 0 { -rc } else { rc }));
+            }
+        }
+        da += sa;
+        db += sb;
+    }
+    Some(Some(0))
+}
+
+/// The value of an integer field of serial type `t` (1..=6, 8, 9).
+#[inline(always)]
+fn int_at(t: u8, d: &[u8]) -> i64 {
+    match t {
+        8 => 0,
+        9 => 1,
+        _ => decode_int(t as u32, d),
+    }
+}
+
+/// [`compare_packed`] of any records.
+fn compare_packed_general(ki: &KeyInfo, a: &[u8], b: &[u8], start: usize) -> Option<i32> {
     // The class order of the comparison: NULL, number, text, blob.
     fn class(t: u32) -> u8 {
         match t {

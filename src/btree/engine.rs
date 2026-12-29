@@ -25,7 +25,7 @@
 //! pager rebuilds it at commit.
 
 use crate::error::{Error, Result};
-use crate::pager::{PageSource, WritePager};
+use crate::pager::BtPager;
 use crate::util::varint;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -43,31 +43,42 @@ fn corrupt(what: &str) -> Error {
     crate::fuzzcov::corrupt(alloc::format!("database disk image is malformed ({what})"))
 }
 
-#[inline]
+/// `Rc::make_mut` of a page buffer, with the unshared case (the usual
+/// one: the b-tree layer edits a page nobody else holds) inline.
+#[inline(always)]
+fn buf_mut(rc: &mut Rc<Vec<u8>>) -> &mut Vec<u8> {
+    if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 {
+        Rc::get_mut(rc).expect("unshared page buffer")
+    } else {
+        Rc::make_mut(rc)
+    }
+}
+
+#[inline(always)]
 fn get2(d: &[u8], at: usize) -> usize {
     // One bounds check for both bytes.
     let b = &d[at..at + 2];
     u16::from_be_bytes([b[0], b[1]]) as usize
 }
 
-#[inline]
+#[inline(always)]
 fn put2(d: &mut [u8], at: usize, v: usize) {
     d[at..at + 2].copy_from_slice(&(v as u16).to_be_bytes());
 }
 
 /// `get2byteNotZero`: a 2-byte value where 0 means 65536.
-#[inline]
+#[inline(always)]
 fn get2_nz(d: &[u8], at: usize) -> usize {
     ((get2(d, at).wrapping_sub(1)) & 0xffff) + 1
 }
 
-#[inline]
+#[inline(always)]
 fn get4(d: &[u8], at: usize) -> u32 {
     let b = &d[at..at + 4];
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
 
-#[inline]
+#[inline(always)]
 fn put4(d: &mut [u8], at: usize, v: u32) {
     d[at..at + 4].copy_from_slice(&v.to_be_bytes());
 }
@@ -540,6 +551,7 @@ impl MemPage {
     /// the page needs the empty-page fix-up of
     /// [`compute_free_space`](Self::compute_free_space), which only a
     /// private copy can get.
+    #[inline(always)]
     fn init_shared(&mut self, d: &[u8], hint: i64) -> Result<bool> {
         if self.usable < 480 || d.len() < self.usable || self.hdr + 12 > self.usable {
             return Err(corrupt("page too small"));
@@ -1034,7 +1046,7 @@ pub(crate) struct WriteScratch {
 
 impl Store {
     /// A store reusing `pages`' allocation (empty).
-    fn with_pages(wp: &WritePager, mut pages: Vec<MemPage>) -> Store {
+    fn with_pages<P: BtPager>(wp: &P, mut pages: Vec<MemPage>) -> Store {
         pages.clear();
         Store {
             pages,
@@ -1047,7 +1059,7 @@ impl Store {
     }
 
     /// A store reusing the allocations of `scratch`.
-    fn from_scratch(wp: &WritePager, scratch: &mut WriteScratch) -> Store {
+    fn from_scratch<P: BtPager>(wp: &P, scratch: &mut WriteScratch) -> Store {
         let mut st = Store::with_pages(wp, core::mem::take(&mut scratch.pages));
         st.bufs = core::mem::take(&mut scratch.bufs);
         st.cell_bufs = core::mem::take(&mut scratch.cell_bufs);
@@ -1080,7 +1092,12 @@ impl Store {
     /// Flush the pages and give the allocations back to `scratch`; `ok`
     /// says whether the write succeeded (only then is the free space of
     /// its pages remembered).
-    fn finish(mut self, wp: &mut WritePager, scratch: &mut WriteScratch, ok: bool) -> Result<()> {
+    fn finish<P: BtPager>(
+        mut self,
+        wp: &mut P,
+        scratch: &mut WriteScratch,
+        ok: bool,
+    ) -> Result<()> {
         // The free space of the pages written, recorded once they are back.
         let mut hints = [(0u32, -1i64); 8];
         if ok {
@@ -1112,7 +1129,7 @@ impl Store {
     }
 
     /// The store index of page `pgno`, loading (and initializing) it first.
-    fn load(&mut self, wp: &mut WritePager, pgno: u32) -> Result<usize> {
+    fn load<P: BtPager>(&mut self, wp: &mut P, pgno: u32) -> Result<usize> {
         if let Some(i) = self.find(pgno) {
             if self.pages[i].shared.is_some() {
                 self.make_writable(wp, i)?;
@@ -1124,7 +1141,7 @@ impl Store {
         }
         let slot = wp.edit_page(pgno)?;
         let hint = core::mem::replace(&mut slot.n_free, -1);
-        let data = core::mem::take(Rc::make_mut(&mut slot.buf));
+        let data = core::mem::take(buf_mut(&mut slot.buf));
         let mut p = self.mem_page(pgno, data);
         if let Err(e) = init_with_hint(&mut p, hint) {
             *wp.page_mut(pgno)? = p.data;
@@ -1137,7 +1154,7 @@ impl Store {
     /// [`load`](Self::load) without making the page writable: the pager's
     /// image of it, shared (see [`MemPage::shared`]), taken from the pager
     /// only if made writable later.
-    fn load_shared(&mut self, wp: &mut WritePager, pgno: u32) -> Result<usize> {
+    fn load_shared<P: BtPager>(&mut self, wp: &mut P, pgno: u32) -> Result<usize> {
         if let Some(i) = self.find(pgno) {
             return Ok(i);
         }
@@ -1162,7 +1179,7 @@ impl Store {
     /// `sqlite3PagerWrite` of [`shared`](MemPage::shared) store page `i`:
     /// take its image from the pager to edit (copied only when something
     /// else still shares it).
-    fn make_writable(&mut self, wp: &mut WritePager, i: usize) -> Result<()> {
+    fn make_writable<P: BtPager>(&mut self, wp: &mut P, i: usize) -> Result<()> {
         let p = &mut self.pages[i];
         p.shared = None;
         p.data = core::mem::take(wp.page_mut(p.pgno)?);
@@ -1170,7 +1187,7 @@ impl Store {
     }
 
     /// A freshly allocated page, zeroed as a b-tree page of type `flags`.
-    fn new_page(&mut self, wp: &mut WritePager, pgno: u32, flags: u8) -> Result<usize> {
+    fn new_page<P: BtPager>(&mut self, wp: &mut P, pgno: u32, flags: u8) -> Result<usize> {
         let i = self.new_raw(wp, pgno)?;
         let secure = self.secure;
         self.pages[i].zero_page(flags, secure)?;
@@ -1178,7 +1195,7 @@ impl Store {
     }
 
     /// A freshly allocated page with its current (uninitialized) content.
-    fn new_raw(&mut self, wp: &mut WritePager, pgno: u32) -> Result<usize> {
+    fn new_raw<P: BtPager>(&mut self, wp: &mut P, pgno: u32) -> Result<usize> {
         if self.find(pgno).is_some() {
             return Err(corrupt("allocated page in use"));
         }
@@ -1189,7 +1206,7 @@ impl Store {
     }
 
     /// `freePage`: hand page `pgno` back to the pager and onto the freelist.
-    fn free(&mut self, wp: &mut WritePager, pgno: u32) -> Result<()> {
+    fn free<P: BtPager>(&mut self, wp: &mut P, pgno: u32) -> Result<()> {
         wp.set_free_hint(pgno, -1);
         if let Some(i) = self.find(pgno) {
             cov!();
@@ -1203,7 +1220,7 @@ impl Store {
     }
 
     /// Return every page to the pager.
-    pub(crate) fn flush(&mut self, wp: &mut WritePager) -> Result<()> {
+    pub(crate) fn flush<P: BtPager>(&mut self, wp: &mut P) -> Result<()> {
         let mut first = Ok(());
         for mut p in self.pages.drain(..) {
             Self::recycle_ovfl(&mut self.ovfl_pool, &mut p);
@@ -1224,8 +1241,8 @@ impl Store {
 
 /// `fillInCell`: build the cell for `payload` (and `rowid`, on a table
 /// b-tree) in the format of `fmt`'s page, writing any overflow pages.
-pub(crate) fn fill_in_cell(
-    wp: &mut WritePager,
+pub(crate) fn fill_in_cell<P: BtPager>(
+    wp: &mut P,
     fmt: &CellFmt,
     rowid: Option<i64>,
     payload: &[u8],
@@ -1292,14 +1309,14 @@ pub(crate) fn fill_in_cell(
 }
 
 /// `PENDING_BYTE_PAGE`.
-fn pending_byte_page(wp: &WritePager) -> u32 {
+fn pending_byte_page<P: BtPager>(wp: &P) -> u32 {
     let page_size = wp.usable_size() + wp.header().reserved_space as usize;
     (0x4000_0000u64 / page_size as u64) as u32 + 1
 }
 
 /// `clearCellOverflow`: free the overflow chain of a cell.
-fn clear_cell_overflow(
-    wp: &mut WritePager,
+fn clear_cell_overflow<P: BtPager>(
+    wp: &mut P,
     info: &CellInfo,
     cell: &[u8],
     usable: usize,
@@ -1327,7 +1344,7 @@ fn cell_overflow(info: &CellInfo, cell: &[u8], usable: usize) -> Result<Option<(
 
 /// The page-freeing half of `clearCellOverflow`: free the `n_ovfl` pages of
 /// the overflow chain starting at `ovfl`.
-fn free_overflow_chain(wp: &mut WritePager, mut ovfl: u32, mut n_ovfl: usize) -> Result<()> {
+fn free_overflow_chain<P: BtPager>(wp: &mut P, mut ovfl: u32, mut n_ovfl: usize) -> Result<()> {
     cov!(n_ovfl.min(4));
     while n_ovfl > 0 {
         n_ovfl -= 1;
@@ -1667,6 +1684,7 @@ fn rebuild_page(
 /// starting at `i_new` instead. `Ok(false)`: the edit did not work out and
 /// the page must be rebuilt (`rebuildPage`, which needs the page's own
 /// cells back in `b`).
+#[inline(always)]
 fn edit_page(
     pg: &mut MemPage,
     own: Option<u32>,
@@ -1789,7 +1807,7 @@ fn copy_node_content(st: &mut Store, from: usize, to: usize) -> Result<()> {
 
 /// `balance_deeper`: move the overfull root's content into a new child,
 /// returning the child's page number.
-fn balance_deeper(st: &mut Store, wp: &mut WritePager, root: usize) -> Result<u32> {
+fn balance_deeper<P: BtPager>(st: &mut Store, wp: &mut P, root: usize) -> Result<u32> {
     let root_pgno = st.pages[root].pgno;
     cov!(st.pages[root].data[st.pages[root].hdr]);
     let child_pgno = wp.allocate_page_near(root_pgno)?;
@@ -1808,7 +1826,7 @@ fn balance_deeper(st: &mut Store, wp: &mut WritePager, root: usize) -> Result<u3
 
 /// `balance_quick`: an overflow cell appended past the end of the right-most
 /// leaf of a table b-tree goes onto a brand-new right sibling.
-fn balance_quick(st: &mut Store, wp: &mut WritePager, parent: usize, page: usize) -> Result<()> {
+fn balance_quick<P: BtPager>(st: &mut Store, wp: &mut P, parent: usize, page: usize) -> Result<()> {
     if st.pages[page].n_cell == 0 {
         return Err(corrupt("balance_quick on empty page"));
     }
@@ -1865,9 +1883,9 @@ fn balance_quick(st: &mut Store, wp: &mut WritePager, parent: usize, page: usize
 
 /// `balance_nonroot`: redistribute the cells of child `i_parent_idx` of the
 /// store page `parent` and up to two siblings.
-fn balance_nonroot(
+fn balance_nonroot<P: BtPager>(
     st: &mut Store,
-    wp: &mut WritePager,
+    wp: &mut P,
     parent: usize,
     i_parent_idx: usize,
     is_root: bool,
@@ -2045,9 +2063,9 @@ struct BalanceArgs<'a> {
 /// returns the pages to free. The sibling buffers move into `b` and back
 /// out to their pages as each is rewritten: the caller gives any still in
 /// `b` back.
-fn balance_nonroot_cells(
+fn balance_nonroot_cells<P: BtPager>(
     st: &mut Store,
-    wp: &mut WritePager,
+    wp: &mut P,
     b: &mut CellArray,
     div: &[Vec<u8>; NB - 1],
     a: BalanceArgs<'_>,
@@ -2458,9 +2476,9 @@ fn push_page_cells(
 /// `balance()`: rebalance from the page at the end of `path` upward until a
 /// page needs no work. `path` is the cursor's page stack (`apPage[]` with
 /// `aiIdx[]`); it is popped as the balance climbs.
-fn balance(
+fn balance<P: BtPager>(
     st: &mut Store,
-    wp: &mut WritePager,
+    wp: &mut P,
     path: &mut Vec<(u32, usize)>,
     bulk: bool,
 ) -> Result<()> {
@@ -2524,8 +2542,8 @@ pub(crate) type Path = Vec<(u32, usize)>;
 /// payload has the same size is overwritten in place, overflow pages
 /// included. Returns `true` when the tree was rebalanced (the cursor
 /// position is lost).
-pub(crate) fn insert(
-    wp: &mut WritePager,
+pub(crate) fn insert<P: BtPager>(
+    wp: &mut P,
     path: &mut Path,
     exists: bool,
     overwrite: bool,
@@ -2548,8 +2566,8 @@ pub(crate) fn insert(
 
 /// [`insert`] reusing the allocations in `scratch`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn insert_with(
-    wp: &mut WritePager,
+pub(crate) fn insert_with<P: BtPager>(
+    wp: &mut P,
     path: &mut Path,
     exists: bool,
     overwrite: bool,
@@ -2577,8 +2595,8 @@ pub(crate) fn insert_with(
 /// Returns `false`, with nothing modified, when [`insert_general`] is
 /// needed (with the whole path); the cursor then builds it.
 #[inline]
-pub(crate) fn insert_leaf(
-    wp: &mut WritePager,
+pub(crate) fn insert_leaf<P: BtPager>(
+    wp: &mut P,
     leaf: (u32, usize),
     exists: bool,
     overwrite: bool,
@@ -2592,8 +2610,8 @@ pub(crate) fn insert_leaf(
 /// [`insert_with`] past its in-place case (which the caller tried).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-pub(crate) fn insert_general(
-    wp: &mut WritePager,
+pub(crate) fn insert_general<P: BtPager>(
+    wp: &mut P,
     path: &mut Path,
     exists: bool,
     overwrite: bool,
@@ -2651,8 +2669,8 @@ fn fill_in_cell_local(
 /// entry it replaces has none. Returns `false`, with nothing modified, when
 /// the general path is needed.
 #[allow(clippy::too_many_arguments)]
-fn insert_fast(
-    wp: &mut WritePager,
+fn insert_fast<P: BtPager>(
+    wp: &mut P,
     leaf: Option<(u32, usize)>,
     exists: bool,
     overwrite: bool,
@@ -2677,7 +2695,7 @@ fn insert_fast(
         // btreeOverwriteCell of a cell all on the page, the size unchanged
         // (the free space too).
         let hdr = if pgno == 1 { 100 } else { 0 };
-        let d = Rc::make_mut(&mut slot.buf);
+        let d = buf_mut(&mut slot.buf);
         if overwrite_local(d, hdr, usable, idx, overwrite, payload) {
             scratch.page = Some(Rc::clone(&slot.buf));
             return Ok(true);
@@ -2717,7 +2735,7 @@ fn insert_fast(
     } else if hint >= 0 {
         // The common case of all: a new cell that fits as it is.
         let hdr = if pgno == 1 { 100 } else { 0 };
-        let d = Rc::make_mut(&mut slot.buf);
+        let d = buf_mut(&mut slot.buf);
         match insert_new_local(d, hdr, usable, idx, rowid, payload, hint) {
             Ok(Some(n_free)) => {
                 slot.n_free = n_free;
@@ -2732,7 +2750,7 @@ fn insert_fast(
         }
     }
     let mut cell = core::mem::take(&mut scratch.cell);
-    let mut p = MemPage::new_raw(pgno, core::mem::take(Rc::make_mut(&mut slot.buf)), usable);
+    let mut p = MemPage::new_raw(pgno, core::mem::take(buf_mut(&mut slot.buf)), usable);
     let r = init_with_hint(&mut p, hint);
     let init_ok = r.is_ok();
     let done = match r {
@@ -2756,7 +2774,7 @@ fn insert_fast(
     } else {
         -1
     };
-    *Rc::make_mut(&mut slot.buf) = p.data;
+    *buf_mut(&mut slot.buf) = p.data;
     if let Ok(true) = done {
         scratch.page = Some(Rc::clone(&slot.buf));
     }
@@ -2775,7 +2793,7 @@ fn insert_fast(
 /// case does not apply; the caller then takes the general path, which
 /// also reports a malformed page. On a table leaf this is the
 /// `BTCF_ValidNKey` replace (`overwrite`) only.
-#[inline]
+#[inline(always)]
 fn overwrite_local(
     d: &mut [u8],
     hdr: usize,
@@ -3060,7 +3078,7 @@ fn insert_new_local(
 
 /// The page edit of [`insert_fast`].
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(always)]
 fn insert_fast_on(
     p: &mut MemPage,
     idx: usize,
@@ -3132,9 +3150,9 @@ fn insert_fast_on(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_inner(
+fn insert_inner<P: BtPager>(
     st: &mut Store,
-    wp: &mut WritePager,
+    wp: &mut P,
     path: &mut Path,
     exists: bool,
     overwrite: bool,
@@ -3207,9 +3225,9 @@ fn insert_inner(
 
 /// `btreeOverwriteCell`: write `payload` over the cell at `pc` (same
 /// payload size), local part and overflow pages alike.
-fn overwrite_cell(
+fn overwrite_cell<P: BtPager>(
     st: &mut Store,
-    wp: &mut WritePager,
+    wp: &mut P,
     pix: usize,
     pc: usize,
     info: &CellInfo,
@@ -3235,8 +3253,8 @@ fn overwrite_cell(
 /// The overflow part of `btreeOverwriteCell`: write `payload[off..]` over
 /// the overflow chain starting at page `ovfl`, writing only the pages
 /// whose bytes differ (`btreeOverwriteContent`'s `memcmp`).
-pub(crate) fn overwrite_overflow(
-    wp: &mut WritePager,
+pub(crate) fn overwrite_overflow<P: BtPager>(
+    wp: &mut P,
     mut ovfl: u32,
     mut off: usize,
     payload: &[u8],
@@ -3271,13 +3289,13 @@ pub(crate) fn overwrite_overflow(
 /// the end of `path` (on an index b-tree it may sit on an interior page; its
 /// in-order predecessor then takes its place). Returns `true` when the
 /// cell was on a leaf and no rebalance followed (the cursor stays usable).
-pub(crate) fn delete(wp: &mut WritePager, path: &mut Path) -> Result<bool> {
+pub(crate) fn delete<P: BtPager>(wp: &mut P, path: &mut Path) -> Result<bool> {
     delete_with(wp, path, &mut WriteScratch::default())
 }
 
 /// [`delete`] reusing the allocations in `scratch`.
-pub(crate) fn delete_with(
-    wp: &mut WritePager,
+pub(crate) fn delete_with<P: BtPager>(
+    wp: &mut P,
     path: &mut Path,
     scratch: &mut WriteScratch,
 ) -> Result<bool> {
@@ -3292,8 +3310,8 @@ pub(crate) fn delete_with(
 /// is removed in place. Returns `false`, with nothing modified, when
 /// [`delete_general`] is needed.
 #[inline]
-pub(crate) fn delete_leaf(
-    wp: &mut WritePager,
+pub(crate) fn delete_leaf<P: BtPager>(
+    wp: &mut P,
     leaf: (u32, usize),
     root: bool,
     scratch: &mut WriteScratch,
@@ -3303,8 +3321,8 @@ pub(crate) fn delete_leaf(
 
 /// [`delete_with`] past its in-place case (which the caller tried).
 #[inline(never)]
-pub(crate) fn delete_general(
-    wp: &mut WritePager,
+pub(crate) fn delete_general<P: BtPager>(
+    wp: &mut P,
     path: &mut Path,
     scratch: &mut WriteScratch,
 ) -> Result<bool> {
@@ -3323,8 +3341,8 @@ pub(crate) fn delete_general(
 /// leaves an underfull root as it is (e.g. the queue of a recursive CTE,
 /// emptied by every step). Returns `false`, with nothing modified, when
 /// the general path is needed.
-fn delete_fast(
-    wp: &mut WritePager,
+fn delete_fast<P: BtPager>(
+    wp: &mut P,
     leaf: Option<(u32, usize)>,
     root: bool,
     scratch: &mut WriteScratch,
@@ -3342,7 +3360,7 @@ fn delete_fast(
     if hint >= 0 {
         // The common case: the cell dropped straight from the page image.
         let hdr = if pgno == 1 { 100 } else { 0 };
-        let d = Rc::make_mut(&mut slot.buf);
+        let d = buf_mut(&mut slot.buf);
         match drop_local(d, hdr, usable, idx, root, secure, hint) {
             Ok(Some(n_free)) => {
                 slot.n_free = n_free;
@@ -3356,7 +3374,7 @@ fn delete_fast(
             }
         }
     }
-    let mut p = MemPage::new_raw(pgno, core::mem::take(Rc::make_mut(&mut slot.buf)), usable);
+    let mut p = MemPage::new_raw(pgno, core::mem::take(buf_mut(&mut slot.buf)), usable);
     let r = init_with_hint(&mut p, hint);
     let init_ok = r.is_ok();
     let done = match r {
@@ -3393,7 +3411,7 @@ fn delete_fast(
     } else {
         -1
     };
-    *Rc::make_mut(&mut slot.buf) = p.data;
+    *buf_mut(&mut slot.buf) = p.data;
     if let Ok(true) = done {
         scratch.page = Some(Rc::clone(&slot.buf));
     }
@@ -3405,7 +3423,7 @@ fn delete_fast(
 /// it is all on the page and the leaf needs no rebalancing afterwards (see
 /// [`delete_fast`]). Returns the page's free space after the edit, or
 /// `None`, with nothing modified, when the general path is needed.
-#[inline]
+#[inline(always)]
 fn drop_local(
     d: &mut [u8],
     hdr: usize,
@@ -3475,7 +3493,7 @@ fn drop_local(
     }
 }
 
-fn delete_inner(st: &mut Store, wp: &mut WritePager, path: &mut Path) -> Result<bool> {
+fn delete_inner<P: BtPager>(st: &mut Store, wp: &mut P, path: &mut Path) -> Result<bool> {
     let usable = st.usable;
     let secure = st.secure;
     let depth = path
@@ -3571,12 +3589,12 @@ fn delete_inner(st: &mut Store, wp: &mut WritePager, path: &mut Path) -> Result<
 
 /// Initialize page `pgno` (just allocated) as an empty b-tree page of type
 /// `flags` the way `zeroPage` does: only the header is written.
-pub(crate) fn zero_root(wp: &mut WritePager, pgno: u32, flags: u8) -> Result<()> {
+pub(crate) fn zero_root<P: BtPager>(wp: &mut P, pgno: u32, flags: u8) -> Result<()> {
     let usable = wp.usable_size();
     let secure = wp.secure_delete();
     let slot = wp.edit_page(pgno)?;
     slot.n_free = -1;
-    let d = Rc::make_mut(&mut slot.buf);
+    let d = buf_mut(&mut slot.buf);
     // zeroPage, in place.
     let hdr = if pgno == 1 { 100 } else { 0 };
     if d.len() < usable || hdr + 12 > usable {
@@ -3606,11 +3624,15 @@ pub(crate) const INDEX_LEAF: u8 = PTF_ZERODATA | PTF_LEAF;
 /// `clearDatabasePage`: free every page below `pgno` and every overflow
 /// chain, children before the cells that point to them; then free `pgno`
 /// itself (`free_page`) or reset it to an empty leaf of its kind.
-pub(crate) fn clear_database_page(wp: &mut WritePager, pgno: u32, free_page: bool) -> Result<()> {
+pub(crate) fn clear_database_page<P: BtPager>(
+    wp: &mut P,
+    pgno: u32,
+    free_page: bool,
+) -> Result<()> {
     clear_page_rec(wp, pgno, free_page, 0)
 }
 
-fn clear_page_rec(wp: &mut WritePager, pgno: u32, free_page: bool, depth: usize) -> Result<()> {
+fn clear_page_rec<P: BtPager>(wp: &mut P, pgno: u32, free_page: bool, depth: usize) -> Result<()> {
     if depth >= 20 {
         return Err(corrupt("b-tree too deep"));
     }

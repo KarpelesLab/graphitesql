@@ -44,6 +44,17 @@ pub(crate) struct StagedPage {
     logged: u64,
 }
 
+impl StagedPage {
+    /// A page `buf` of unknown free space.
+    pub(crate) fn new(buf: Rc<Vec<u8>>) -> StagedPage {
+        StagedPage {
+            buf,
+            n_free: -1,
+            logged: 0,
+        }
+    }
+}
+
 /// The staged pages: an O(1) page-number index ([`PageMap`]) for the hot
 /// fetch path, plus the ordered set of staged page numbers that commit and
 /// the savepoint machinery iterate in page order.

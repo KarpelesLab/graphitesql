@@ -225,9 +225,6 @@ pub struct ExecState {
     pub prog: program::ProgramState,
     /// DDL area: transaction / schema state (`exec_ddl`).
     pub ddl: super::exec_ddl::DdlExec,
-    /// `OP_OpenDup` groups (window functions): cursor -> the cursor whose
-    /// ephemeral table it duplicates.
-    pub(crate) eph_dups: super::exec_agg::DupGroups,
     /// The pre-update hook's calls (`exec_hook`).
     pub hook: super::exec_hook::HookState,
     /// Cursor objects of a previous execution, by slot, for the cursor
@@ -277,9 +274,15 @@ fn main_pg<'a>(main: &'a PagerRef) -> &'a dyn PageSource {
     }
 }
 
+/// The ephemeral database of a cursor, borrowed for reading.
+#[inline(always)]
+pub(super) fn eph_ref(eph: &Option<EphDb>) -> Option<core::cell::Ref<'_, EphPager>> {
+    eph.as_ref().map(|e| e.borrow())
+}
+
 #[inline]
 pub(super) fn cur_pg<'a>(
-    eph: &'a Option<Box<WritePager>>,
+    eph: &'a Option<core::cell::Ref<'_, EphPager>>,
     main: &'a PagerRef,
 ) -> &'a dyn PageSource {
     match eph {
@@ -288,25 +291,64 @@ pub(super) fn cur_pg<'a>(
     }
 }
 
-fn write_pager<'a>(
-    eph: &'a mut Option<Box<WritePager>>,
-    main: &'a mut PagerRef,
-) -> Result<&'a mut WritePager> {
-    match eph {
-        Some(w) => Ok(&mut **w),
-        None => match main {
-            PagerRef::Write(w) => Ok(&mut **w),
-            PagerRef::Read(_) => Err(Error::Error("attempt to write a readonly database".into())),
-        },
+/// `let_pg!(pg, c, env)`: `pg`, the pages of cursor `c` (its ephemeral
+/// database, else its database in `env`), for the rest of the block.
+macro_rules! let_pg {
+    ($pg:ident, $c:expr, $env:expr) => {
+        let eph_guard = eph_ref(&$c.eph);
+        let $pg = cur_pg(&eph_guard, $env.db($c.i_db));
+    };
+}
+
+/// `with_wp!(c, env, wp => expr)`: `expr` with `wp`, the write pager of
+/// cursor `c` (its ephemeral table's [`MemPager`], else its database's
+/// write pager: `?` on a read-only database).
+macro_rules! with_wp {
+    ($c:expr, $env:expr, $wp:ident => $body:expr) => {
+        match $c.eph.as_ref() {
+            Some(e) => {
+                let mut eph_guard = e.borrow_mut();
+                let $wp: &mut EphPager = &mut eph_guard;
+                $body
+            }
+            None => {
+                let $wp = main_write_pager($env.db_mut($c.i_db))?;
+                $body
+            }
+        }
+    };
+}
+
+/// The write pager of a database (`?` on a read-only one).
+#[inline]
+fn main_write_pager<'a>(main: &'a mut PagerRef<'_>) -> Result<&'a mut WritePager> {
+    match main {
+        PagerRef::Write(w) => Ok(&mut **w),
+        PagerRef::Read(_) => Err(Error::Error("attempt to write a readonly database".into())),
+    }
+}
+
+/// [`shared_kind`]: no other cursor is open on the b-tree.
+const SHARED_NONE: u8 = 0;
+/// [`shared_kind`]: other cursors may be open on the main-database b-tree.
+const SHARED_MAIN: u8 = 1;
+/// [`shared_kind`]: the ephemeral table is open on other cursors too.
+const SHARED_EPH: u8 = 2;
+
+/// Which cursors a write through `c` must save first (`BTCF_Multiple`):
+/// [`SHARED_MAIN`], [`SHARED_EPH`] or [`SHARED_NONE`].
+#[inline(always)]
+fn shared_kind(c: &VdbeCursor) -> u8 {
+    match &c.eph {
+        None if c.bt.multiple => SHARED_MAIN,
+        Some(e) if Rc::strong_count(e) > 1 => SHARED_EPH,
+        _ => SHARED_NONE,
     }
 }
 
 /// A fresh private in-memory database for an ephemeral table or index.
-pub(super) fn ephemeral_pager() -> Result<Box<WritePager>> {
-    use crate::vfs::Vfs;
-    let vfs = crate::vfs::memory::MemoryVfs::new();
-    let file = vfs.open("ephemeral", crate::vfs::OpenFlags::READ_WRITE_CREATE)?;
-    Ok(Box::new(WritePager::create(file, None, 4096)?))
+pub(super) fn ephemeral_pager() -> Result<EphDb> {
+    Ok(Rc::new(core::cell::RefCell::new(EphPager::new())))
 }
 
 /// The cursor of `slot`, closed for reuse.
@@ -317,28 +359,22 @@ fn close_in_slot(slot: &mut Option<Box<VdbeCursor>>) -> Option<Box<VdbeCursor>> 
     Some(c)
 }
 
-/// Empty the ephemeral table of cursor `c` (whose private database `wp`
-/// has been taken out of it) in place, and reset the cursor as a freshly
-/// opened one on it (`nullRow`, no cached row), keeping its allocations.
-fn clear_ephemeral_table(c: &mut VdbeCursor, wp: &mut WritePager) -> Result<()> {
+/// Empty the ephemeral table of cursor `c` (whose private database is
+/// `wp`) in place (`sqlite3BtreeClearTable`: its database holds that one
+/// b-tree), and reset the cursor as a freshly opened one on it (`nullRow`,
+/// no cached row), keeping its allocations.
+fn clear_ephemeral_table(c: &mut VdbeCursor, wp: &mut EphPager) -> Result<()> {
     let root = c.bt.root;
     // No snapshot of the root page is left to make its edit copy the page.
     c.bt.clear();
     c.row.page = None;
-    // A table that is still as zeroPage left it (an empty leaf, nothing
-    // fragmented) needs no clearing.
-    let usable = wp.usable_size();
-    let hdr = if root == 1 { 100 } else { 0 };
-    let empty = wp.with_page(root, |d| {
-        d.len() >= hdr + 8
-            && matches!(d[hdr], 0x0a | 0x0d)
-            && d[hdr + 1..hdr + 5] == [0, 0, 0, 0]
-            && u16::from_be_bytes([d[hdr + 5], d[hdr + 6]]) as usize == usable & 0xffff
-            && d[hdr + 7] == 0
-    })?;
-    if !empty {
-        crate::btree::writer::clear_table(wp, root)?;
-    }
+    wp.truncate(root);
+    let flags = if c.key_info.is_some() {
+        crate::btree::engine::INDEX_LEAF
+    } else {
+        crate::btree::engine::TABLE_LEAF
+    };
+    crate::btree::engine::zero_root(wp, root, flags)?;
     let ki = c.key_info.clone();
     let n_field = c.n_field;
     c.recycle(CURTYPE_BTREE, -1, n_field, root, ki);
@@ -602,7 +638,7 @@ fn load_pseudo_row(c: &mut VdbeCursor, reg: &Mem) {
 
 /// `sqlite3VdbeFinishMoveto`.
 pub(super) fn finish_moveto(c: &mut VdbeCursor, env: &VdbeEnv) -> Result<()> {
-    let pg = cur_pg(&c.eph, env.db(c.i_db));
+    let_pg!(pg, c, env);
     let res = c.bt.table_moveto(pg, c.moveto_target, false)?;
     if res != 0 {
         return Err(corrupt());
@@ -613,8 +649,9 @@ pub(super) fn finish_moveto(c: &mut VdbeCursor, env: &VdbeEnv) -> Result<()> {
 }
 
 /// `sqlite3VdbeHandleMovedCursor`.
+#[inline(never)]
 fn handle_moved(c: &mut VdbeCursor, env: &VdbeEnv) -> Result<()> {
-    let pg = cur_pg(&c.eph, env.db(c.i_db));
+    let_pg!(pg, c, env);
     let different = c.bt.cursor_restore(pg)?;
     c.cache_status = CACHE_STALE;
     if different {
@@ -624,6 +661,7 @@ fn handle_moved(c: &mut VdbeCursor, env: &VdbeEnv) -> Result<()> {
 }
 
 /// `sqlite3VdbeCursorRestore`.
+#[inline(always)]
 pub(super) fn cursor_restore(c: &mut VdbeCursor, env: &VdbeEnv) -> Result<()> {
     if c.e_cur_type == CURTYPE_BTREE && c.bt.has_moved() && c.bt.e_state != CURSOR_INVALID {
         handle_moved(c, env)?;
@@ -700,9 +738,6 @@ impl ExecState {
         }
         self.prog.reset();
         self.ddl.reset();
-        if !self.eph_dups.is_empty() {
-            self.eph_dups.clear();
-        }
         self.hook.pre_update = None;
         self.vtab.reset();
         // The JSON cache is the statement run's (an auxdata).
@@ -1012,11 +1047,7 @@ impl<'v> VdbeExec<'v> {
         loop {
             // The row-loop opcodes run in the inner loop (exec_hot), which
             // returns here for any other opcode.
-            let hot = if self.s.eph_dups.is_empty() {
-                self.exec_hot::<false>(a_op, env)?
-            } else {
-                self.exec_hot::<true>(a_op, env)?
-            };
+            let hot = self.exec_hot(a_op, env)?;
             if let Some(r) = hot {
                 return Ok(r);
             }
@@ -1029,9 +1060,6 @@ impl<'v> VdbeExec<'v> {
                 s.hit(base + pc);
             }
             self.pc += 1;
-            if !self.s.eph_dups.is_empty() {
-                self.claim_dup_eph(op)?;
-            }
             match op.opcode {
                 OP_Init => {
                     self.pc = op.p2;
@@ -1289,41 +1317,7 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_Permutation => {}
-                OP_Compare => {
-                    let ki = match &op.p4 {
-                        P4::KeyInfo(k) => k.clone(),
-                        _ => return Err(corrupt()),
-                    };
-                    let perm: Option<&[u32]> = if op.p5 & OPFLAG_PERMUTE != 0 {
-                        match pc.checked_sub(1).map(|i| &a_op[i].p4) {
-                            Some(P4::IntArray(a)) => Some(a),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    let (p1, p2) = (op.p1 as usize, op.p2 as usize);
-                    for i in 0..op.p3.max(0) as usize {
-                        let idx = perm.map_or(i, |a| a[i] as usize);
-                        let coll = ki.a_coll.get(i).and_then(|c| c.as_ref());
-                        let flags = ki.a_sort_flags.get(i).copied().unwrap_or(0);
-                        let (m1, m2) = (&self.a_mem[p1 + idx], &self.a_mem[p2 + idx]);
-                        let mut c = sqlite3_mem_compare_enc(m1, m2, coll, ki.enc);
-                        self.i_compare = c;
-                        if c != 0 {
-                            if flags & KEYINFO_ORDER_BIGNULL != 0
-                                && (m1.flags & MEM_NULL != 0 || m2.flags & MEM_NULL != 0)
-                            {
-                                c = -c;
-                            }
-                            if flags & KEYINFO_ORDER_DESC != 0 {
-                                c = -c;
-                            }
-                            self.i_compare = c;
-                            break;
-                        }
-                    }
-                }
+                OP_Compare => self.op_compare(op, pc.checked_sub(1).map(|i| &a_op[i]))?,
                 OP_Jump => {
                     self.pc = if self.i_compare < 0 {
                         op.p1
@@ -1430,7 +1424,7 @@ impl<'v> VdbeExec<'v> {
                 OP_MakeRecord => self.op_make_record(op),
                 OP_Count => {
                     let c = cur!(self.cursors, op.p1);
-                    let pg = cur_pg(&c.eph, env.db(c.i_db));
+                    let_pg!(pg, c, env);
                     let n = c.bt.count(pg)?;
                     c.cache_status = CACHE_STALE;
                     self.a_mem[op.p2 as usize].set_int(n);
@@ -1644,14 +1638,7 @@ impl<'v> VdbeExec<'v> {
                     }
                 }
                 OP_SorterData => self.op_sorter_data(op)?,
-                OP_RowData => {
-                    let c = cur!(self.cursors, op.p1);
-                    cursor_restore(c, env)?;
-                    let pg = cur_pg(&c.eph, env.db(c.i_db));
-                    let out = &mut self.a_mem[op.p2 as usize];
-                    c.bt.payload_into(pg, &mut out.z)?;
-                    out.flags = MEM_BLOB;
-                }
+                OP_RowData => self.op_row_data(op, env)?,
                 OP_Rowid if self.is_vtab_cursor(op.p1) => self.ool_op_rowid_vtab(op, env)?,
                 OP_Rowid => self.op_rowid(op, env)?,
                 OP_NullRow => self.op_null_row(op)?,
@@ -1662,7 +1649,7 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_IfSizeBetween => {
                     let c = cur!(self.cursors, op.p1);
-                    let pg = cur_pg(&c.eph, env.db(c.i_db));
+                    let_pg!(pg, c, env);
                     let n = c.bt.count(pg)?;
                     let sz: i64 = if n == 0 { -1 } else { log_est(n as u64) as i64 };
                     if sz >= op.p3 as i64 && sz <= p4_int(&op.p4) as i64 {
@@ -1676,7 +1663,7 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_IfEmpty => {
                     let c = cur!(self.cursors, op.p1);
-                    let pg = cur_pg(&c.eph, env.db(c.i_db));
+                    let_pg!(pg, c, env);
                     let nonempty = c.bt.move_to_root(pg)?;
                     if !nonempty {
                         self.pc = op.p2;
@@ -1738,9 +1725,15 @@ impl<'v> VdbeExec<'v> {
                         // OP_Sequence counter) survives.
                         let c = cur!(self.cursors, op.p1);
                         let seq_count = c.seq_count;
-                        if let Some(mut wp) = c.eph.take() {
-                            let r = clear_ephemeral_table(c, &mut wp);
-                            c.eph = Some(wp);
+                        if c.eph.is_some() {
+                            if c.eph_shared() {
+                                // The other cursors on the table start over.
+                                self.save_dup_cursors(op.p1 as usize, true)?;
+                            }
+                            let c = cur!(self.cursors, op.p1);
+                            let eph = c.eph.take().expect("ephemeral database");
+                            let r = clear_ephemeral_table(c, &mut eph.borrow_mut());
+                            c.eph = Some(eph);
                             r?;
                         } else {
                             let ki = c.key_info.clone();
@@ -2068,10 +2061,10 @@ impl<'v> VdbeExec<'v> {
         i: i32,
         n_field: u16,
         ki: Option<Rc<KeyInfo>>,
-        mut wp: Box<WritePager>,
+        wp: EphDb,
     ) -> Result<()> {
         let root = if ki.is_some() {
-            crate::btree::index_writer::create_index_root(&mut wp)?
+            crate::btree::index_writer::create_index_root_on(&mut *wp.borrow_mut())?
         } else {
             1
         };
@@ -2090,24 +2083,23 @@ impl<'v> VdbeExec<'v> {
     #[inline(never)]
     fn reuse_ephemeral(&mut self, i: i32, n_field: u16, index: bool) -> Result<bool> {
         let iu = i as usize;
-        // noReuse: cursors of an OP_OpenDup group share the table.
-        if !self.s.eph_dups.is_empty() && self.s.eph_dups.involves(iu) {
-            return Ok(false);
-        }
         let Some(Some(c)) = self.cursors.get_mut(iu) else {
             return Ok(false);
         };
+        // noReuse: the cursors of an OP_OpenDup group share the table.
         if !c.is_ephemeral
             || c.e_cur_type != CURTYPE_BTREE
-            || c.eph.is_none()
+            || c.eph_shared()
             || c.key_info.is_some() != index
             || n_field > c.n_field
         {
             return Ok(false);
         }
-        let mut wp = c.eph.take().expect("ephemeral database");
-        let r = clear_ephemeral_table(c, &mut wp);
-        c.eph = Some(wp);
+        let Some(eph) = c.eph.take() else {
+            return Ok(false);
+        };
+        let r = clear_ephemeral_table(c, &mut eph.borrow_mut());
+        c.eph = Some(eph);
         r?;
         c.seq_count = 0;
         Ok(true)
@@ -2416,7 +2408,7 @@ impl<'v> VdbeExec<'v> {
                         c.row.start = pl.local_offset;
                         c.row.len = pl.local_len;
                     } else {
-                        let pg = cur_pg(&c.eph, env.db(c.i_db));
+                        let_pg!(pg, c, env);
                         let data = crate::btree::cursor::read_payload(pg, page.data(), &pl)?;
                         c.row.page = None;
                         c.row.buf = data;
@@ -2638,7 +2630,7 @@ impl<'v> VdbeExec<'v> {
         c.cache_status = CACHE_STALE;
         let mut eq_only = false;
         let mut res: i32;
-        let pg = cur_pg(&c.eph, env.db(c.i_db));
+        let_pg!(pg, c, env);
         if c.is_table {
             let m = &mut self.a_mem[p3];
             let flags3 = m.flags;
@@ -2713,7 +2705,7 @@ impl<'v> VdbeExec<'v> {
         let n = p4_int(&op.p4);
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
         let ki = c.key_info.clone().ok_or_else(corrupt)?;
-        let pg = cur_pg(&c.eph, env.db(c.i_db));
+        let_pg!(pg, c, env);
         let mut take_jump = false;
         let res = if n > 0 {
             let mems = &self.a_mem[p3..];
@@ -2750,25 +2742,78 @@ impl<'v> VdbeExec<'v> {
         Ok(false)
     }
 
+    /// `OP_Compare` (`prev`: the instruction before it, an
+    /// `OP_Permutation` when P5 has `OPFLAG_PERMUTE`).
+    #[inline(never)]
+    pub(super) fn op_compare(&mut self, op: &VdbeOp, prev: Option<&VdbeOp>) -> Result<()> {
+        let P4::KeyInfo(ki) = &op.p4 else {
+            return Err(corrupt());
+        };
+        let perm: Option<&[u32]> = if op.p5 & OPFLAG_PERMUTE != 0 {
+            match prev.map(|o| &o.p4) {
+                Some(P4::IntArray(a)) => Some(a),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let (p1, p2) = (op.p1 as usize, op.p2 as usize);
+        for i in 0..op.p3.max(0) as usize {
+            let idx = perm.map_or(i, |a| a[i] as usize);
+            let coll = ki.a_coll.get(i).and_then(|c| c.as_ref());
+            let flags = ki.a_sort_flags.get(i).copied().unwrap_or(0);
+            let (m1, m2) = (&self.a_mem[p1 + idx], &self.a_mem[p2 + idx]);
+            let mut c = sqlite3_mem_compare_enc(m1, m2, coll, ki.enc);
+            self.i_compare = c;
+            if c != 0 {
+                if flags & KEYINFO_ORDER_BIGNULL != 0
+                    && (m1.flags & MEM_NULL != 0 || m2.flags & MEM_NULL != 0)
+                {
+                    c = -c;
+                }
+                if flags & KEYINFO_ORDER_DESC != 0 {
+                    c = -c;
+                }
+                self.i_compare = c;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// `OP_RowData`.
+    #[inline(never)]
+    pub(super) fn op_row_data(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
+        let c = cur!(self.cursors, op.p1);
+        cursor_restore(c, env)?;
+        let_pg!(pg, c, env);
+        let out = &mut self.a_mem[op.p2 as usize];
+        c.bt.payload_into(pg, &mut out.z)?;
+        out.flags = MEM_BLOB;
+        Ok(())
+    }
+
     /// `OP_NewRowid`.
     #[inline(never)]
     fn op_new_rowid(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
-        let c = cur!(self.cursors, op.p1);
-        let pg = cur_pg(&c.eph, env.db(c.i_db));
         let mut use_random = false;
         let mut v: i64;
-        if c.bt.last(pg)? {
-            v = 1;
-        } else {
-            v = c.bt.integer_key()?;
-            if v == MAX_ROWID {
-                use_random = true;
+        {
+            let c = cur!(self.cursors, op.p1);
+            let_pg!(pg, c, env);
+            if c.bt.last(pg)? {
+                v = 1;
             } else {
-                v += 1;
+                v = c.bt.integer_key()?;
+                if v == MAX_ROWID {
+                    use_random = true;
+                } else {
+                    v += 1;
+                }
             }
+            c.deferred_moveto = false;
+            c.cache_status = CACHE_STALE;
         }
-        c.deferred_moveto = false;
-        c.cache_status = CACHE_STALE;
         if op.p3 != 0 {
             // The AUTOINCREMENT counter: inside a trigger frame, a register
             // of the root frame.
@@ -2790,7 +2835,7 @@ impl<'v> VdbeExec<'v> {
             for _ in 0..100 {
                 let cand = (self.next_random() & 0x7fff_ffff_ffff_ffff).max(1);
                 let c = cur!(self.cursors, op.p1);
-                let pg = cur_pg(&c.eph, env.db(c.i_db));
+                let_pg!(pg, c, env);
                 if c.bt.table_moveto(pg, cand, false)? != 0 {
                     v = cand;
                     found = true;
@@ -2882,7 +2927,7 @@ impl<'v> VdbeExec<'v> {
                 return Ok(false);
             }
         }
-        let pg = cur_pg(&c.eph, env.db(c.i_db));
+        let_pg!(pg, c, env);
         let empty = c.bt.last(pg)?;
         c.null_row = empty;
         c.deferred_moveto = false;
@@ -2900,7 +2945,7 @@ impl<'v> VdbeExec<'v> {
             s.sort(&ki);
             s.is_empty()
         } else {
-            let pg = cur_pg(&c.eph, env.db(c.i_db));
+            let_pg!(pg, c, env);
             let e = c.bt.first(pg)?;
             c.deferred_moveto = false;
             c.cache_status = CACHE_STALE;
@@ -2986,15 +3031,16 @@ impl<'v> VdbeExec<'v> {
         let i = op.p1 as usize;
         let (root, is_main) = {
             let c = cur!(self.cursors, op.p1);
-            (c.bt.root, c.eph.is_none() && c.bt.multiple)
+            (c.bt.root, shared_kind(c))
         };
-        if is_main {
+        if is_main == SHARED_MAIN {
             self.save_all_cursors(env, self.cur_db(i), root, i)?;
+        } else if is_main == SHARED_EPH {
+            self.save_dup_cursors(i, false)?;
         }
         let data = &mut self.a_mem[op.p2 as usize];
         data.expand_blob();
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
-        let wp = write_pager(&mut c.eph, env.db_mut(c.i_db))?;
         let payload: &[u8] = if data.flags & (MEM_STR | MEM_BLOB) != 0 {
             &data.z
         } else {
@@ -3002,7 +3048,7 @@ impl<'v> VdbeExec<'v> {
         };
         c.row.page = None;
         let seek = (op.p5 & super::OPFLAG_USESEEKRESULT != 0).then_some(c.seek_result);
-        c.bt.insert_table_row(wp, key, payload, seek)?;
+        with_wp!(c, env, wp => c.bt.insert_table_row_on(wp, key, payload, seek))?;
         c.deferred_moveto = false;
         c.cache_status = CACHE_STALE;
         if let (Some(changes), P4::Table(t)) = (env.row_changes.as_deref_mut(), &op.p4) {
@@ -3035,7 +3081,7 @@ impl<'v> VdbeExec<'v> {
             if c.bt.e_state != CURSOR_VALID {
                 return Err(corrupt());
             }
-            (c.bt.root, c.eph.is_none() && c.bt.multiple)
+            (c.bt.root, shared_kind(c))
         };
         // The key of the index entry under the cursor.
         let mut key_buf = core::mem::take(&mut self.s.rec_buf);
@@ -3043,26 +3089,27 @@ impl<'v> VdbeExec<'v> {
             let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
             key_buf.clear();
             if !c.bt.is_intkey() && !c.bt.delete_keeps_leaf() {
-                let pg = cur_pg(&c.eph, env.db(c.i_db));
+                let_pg!(pg, c, env);
                 c.bt.payload_into(pg, &mut key_buf)?;
             }
         }
-        if is_main {
+        if is_main == SHARED_MAIN {
             self.save_all_cursors(env, self.cur_db(i), root, i)?;
+        } else if is_main == SHARED_EPH {
+            self.save_dup_cursors(i, false)?;
         }
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
-        let wp = write_pager(&mut c.eph, env.db_mut(c.i_db))?;
         c.row.page = None;
         if c.bt.is_intkey() {
             let rowid = c.bt.integer_key()?;
-            c.bt.delete_table_row(wp)?;
+            with_wp!(c, env, wp => c.bt.delete_table_row_on(wp))?;
             if op.p2 as u16 & OPFLAG_NCHANGE != 0
                 && let (Some(changes), P4::Table(t)) = (env.row_changes.as_deref_mut(), &op.p4)
             {
                 changes.push((SQLITE_DELETE, Rc::clone(t), rowid));
             }
         } else {
-            c.bt.delete_index_entry(wp, &key_buf, &c.colls, &c.descs)?;
+            with_wp!(c, env, wp => c.bt.delete_index_entry_on(wp, &key_buf, &c.colls, &c.descs))?;
         }
         self.s.rec_buf = key_buf;
         c.cache_status = CACHE_STALE;
@@ -3082,16 +3129,17 @@ impl<'v> VdbeExec<'v> {
         }
         let (root, is_main) = {
             let c = cur!(self.cursors, op.p1);
-            (c.bt.root, c.eph.is_none() && c.bt.multiple)
+            (c.bt.root, shared_kind(c))
         };
-        if is_main {
+        if is_main == SHARED_MAIN {
             self.save_all_cursors(env, self.cur_db(i), root, i)?;
+        } else if is_main == SHARED_EPH {
+            self.save_dup_cursors(i, false)?;
         }
         self.a_mem[op.p2 as usize].expand_blob();
         let (mems_before, mems_after) = self.a_mem.split_at_mut(op.p2 as usize);
         let key = &mems_after[0];
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
-        let wp = write_pager(&mut c.eph, env.db_mut(c.i_db))?;
         c.row.page = None;
         let mut seek = (op.p5 & super::OPFLAG_USESEEKRESULT != 0).then_some(c.seek_result);
         // `sqlite3BtreeInsert` with `x.nMem = P4`: unless the seek result
@@ -3118,25 +3166,27 @@ impl<'v> VdbeExec<'v> {
                 &mems_after[p3 - mems_before.len()..]
             };
             let mut r = UnpackedRecord::new(&ki, mems, n as u16, 0);
+            let_pg!(pg, c, env);
             // Re-inserting where an OP_Delete just removed an entry (the
             // conflicting key of a REPLACE): its slot, when the neighbours
             // there bound the key, without a descent.
-            let res = match c.bt.slot_after_delete(&*wp, &mut r)? {
+            let res = match c.bt.slot_after_delete(pg, &mut r)? {
                 Some(res) => res,
-                None => c.bt.index_moveto(&*wp, &mut r)?,
+                None => c.bt.index_moveto(pg, &mut r)?,
             };
             at_entry = res == 0;
             seek = Some(res);
         }
-        c.bt.insert_index_entry(
+        let unpacked = &mut self.s.unpacked;
+        with_wp!(c, env, wp => c.bt.insert_index_entry_on(
             wp,
             &key.z,
             &c.colls,
             &c.descs,
             seek,
             at_entry,
-            &mut self.s.unpacked,
-        )?;
+            unpacked,
+        ))?;
         c.cache_status = CACHE_STALE;
         Ok(())
     }
@@ -3148,25 +3198,26 @@ impl<'v> VdbeExec<'v> {
         let (root, is_main, res) = {
             let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
             let ki = c.key_info.clone().ok_or_else(corrupt)?;
-            let pg = cur_pg(&c.eph, env.db(c.i_db));
+            let_pg!(pg, c, env);
             let mut r = UnpackedRecord::new(&ki, &self.a_mem[op.p2 as usize..], op.p5, 0);
             let res = c.bt.index_moveto(pg, &mut r)?;
-            (c.bt.root, c.eph.is_none() && c.bt.multiple, res)
+            (c.bt.root, shared_kind(c), res)
         };
         if res == 0 {
             let mut key_buf = core::mem::take(&mut self.s.rec_buf);
             {
                 let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
-                let pg = cur_pg(&c.eph, env.db(c.i_db));
+                let_pg!(pg, c, env);
                 c.bt.payload_into(pg, &mut key_buf)?;
             }
-            if is_main {
+            if is_main == SHARED_MAIN {
                 self.save_all_cursors(env, self.cur_db(i), root, i)?;
+            } else if is_main == SHARED_EPH {
+                self.save_dup_cursors(i, false)?;
             }
             let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
-            let wp = write_pager(&mut c.eph, env.db_mut(c.i_db))?;
             c.row.page = None;
-            c.bt.delete_index_entry(wp, &key_buf, &c.colls, &c.descs)?;
+            with_wp!(c, env, wp => c.bt.delete_index_entry_on(wp, &key_buf, &c.colls, &c.descs))?;
             self.s.rec_buf = key_buf;
         } else {
             // `sqlite3VdbeFindIndexKey` is only for expression indexes (not

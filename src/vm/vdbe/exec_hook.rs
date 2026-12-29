@@ -11,7 +11,7 @@
 
 use super::P4;
 use super::VdbeOp;
-use super::exec::{VdbeEnv, VdbeExec, cur_pg, cursor_restore, finish_moveto};
+use super::exec::{VdbeEnv, VdbeExec, cur_pg, cursor_restore, eph_ref, finish_moveto};
 use super::mem::Mem;
 use super::record::make_record;
 use crate::error::Result;
@@ -123,7 +123,8 @@ impl VdbeExec<'_> {
                 0
             };
             let mut rec = Vec::new();
-            c.bt.payload_into(cur_pg(&c.eph, env.db(c.i_db)), &mut rec)?;
+            let g = eph_ref(&c.eph);
+            c.bt.payload_into(cur_pg(&g, env.db(c.i_db)), &mut rec)?;
             (c.i_db, key, rec)
         };
         let (op_code, key2, new) = if is_update {

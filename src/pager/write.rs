@@ -365,7 +365,7 @@ const ROOT_GENS: usize = 64;
 /// (its high half numbers the pagers), so that the epochs of two pagers
 /// never compare equal: a cursor's snapshot of one pager's pages is never
 /// taken for current on another (see [`PageSource::btree_epoch`]).
-fn fresh_epoch() -> u64 {
+pub(crate) fn fresh_epoch() -> u64 {
     use core::sync::atomic::{AtomicUsize, Ordering};
     static PAGERS: AtomicUsize = AtomicUsize::new(1);
     (PAGERS.fetch_add(1, Ordering::Relaxed) as u64) << 32
@@ -529,7 +529,7 @@ fn with_presence(wal_file: Option<Box<dyn File>>) -> Option<Box<dyn File>> {
 
 /// `SQLITE_VERSION_NUMBER`, which a commit stamps into header bytes 96..100
 /// next to the change counter (`pager_write_changecounter`).
-const SQLITE_VERSION_NUMBER: u32 = 3_055_000;
+pub(crate) const SQLITE_VERSION_NUMBER: u32 = 3_055_000;
 
 /// The [`Error::Io`] of a checkpoint of a database opened read-only (whose
 /// file SQLite cannot write: `SQLITE_IOERR_WRITE`).
@@ -4980,7 +4980,7 @@ impl PageSource for WritePager {
         }
         Some((self.overlay.generation(), self.epoch.get()))
     }
-    #[inline]
+    #[inline(always)]
     fn btree_epoch(&self, root: u32) -> Option<[u64; 3]> {
         if self.shared_view.is_some()
             || (self.wal.get().is_none()

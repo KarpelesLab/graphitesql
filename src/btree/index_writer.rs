@@ -22,7 +22,7 @@ use crate::btree::cursor::read_payload;
 use crate::error::Result;
 use crate::format::TextEncoding;
 use crate::format::record::decode_record;
-use crate::pager::{PageSource, WritePager};
+use crate::pager::{BtPager, PageSource, WritePager};
 use crate::util::varint;
 use crate::value::{Collation, Value, cmp_values_coll_ref};
 use alloc::borrow::Cow;
@@ -73,6 +73,11 @@ pub fn build_index(
 
 /// Allocate an empty index b-tree (a single leaf page) and return its root.
 pub fn create_index_root(wp: &mut WritePager) -> Result<u32> {
+    create_index_root_on(wp)
+}
+
+/// [`create_index_root`] on any b-tree page store.
+pub(crate) fn create_index_root_on<P: BtPager>(wp: &mut P) -> Result<u32> {
     let root = wp.allocate_root_page()?;
     super::engine::zero_root(wp, root, super::engine::INDEX_LEAF)?;
     Ok(root)
@@ -82,6 +87,18 @@ pub fn create_index_root(wp: &mut WritePager) -> Result<u32> {
 /// index b-tree at `root` (a key already present is left as is).
 pub fn insert_index(
     wp: &mut WritePager,
+    root: u32,
+    record: &[u8],
+    colls: &[Collation],
+    descs: &[bool],
+) -> Result<()> {
+    insert_index_on(wp, root, record, colls, descs)
+}
+
+/// [`insert_index`] on any b-tree page store (the private database of an
+/// ephemeral table too).
+pub(crate) fn insert_index_on<P: BtPager>(
+    wp: &mut P,
     root: u32,
     record: &[u8],
     colls: &[Collation],
@@ -99,8 +116,8 @@ pub fn insert_index(
 /// `sqlite3BtreeIndexMoveto` does: the path of pages with their cell
 /// indexes, ending either on the cell equal to `target` (`true`; it may be
 /// on an interior page) or on the leaf slot where it belongs.
-fn seek_index_path(
-    wp: &WritePager,
+fn seek_index_path<P: BtPager>(
+    wp: &P,
     root: u32,
     target: &[u8],
     cmp: &RecordCmp,
@@ -147,8 +164,8 @@ fn seek_index_path(
 
 /// The full record of index cell `i` on page `d` — borrowed straight from the
 /// page when it has no overflow, else reassembled.
-fn index_cell_record<'a>(
-    wp: &WritePager,
+fn index_cell_record<'a, P: BtPager>(
+    wp: &P,
     d: &'a [u8],
     kind: PageType,
     i: usize,
@@ -189,8 +206,8 @@ fn index_cell_record<'a>(
 
 /// Binary-search page `d` for `target`: `Ok(i)` on an exact match at cell
 /// `i`, else `Err(i)` with the first cell greater than `target`.
-fn search_index_page(
-    wp: &WritePager,
+fn search_index_page<P: BtPager>(
+    wp: &P,
     d: &[u8],
     kind: PageType,
     target: &[u8],
@@ -386,6 +403,18 @@ fn trim_spaces(b: &[u8]) -> &[u8] {
 /// of its left subtree), exactly as SQLite's `sqlite3BtreeDelete` does.
 pub fn delete_index(
     wp: &mut WritePager,
+    root: u32,
+    record: &[u8],
+    colls: &[Collation],
+    descs: &[bool],
+) -> Result<bool> {
+    delete_index_on(wp, root, record, colls, descs)
+}
+
+/// [`delete_index`] on any b-tree page store (the private database of an
+/// ephemeral table too).
+pub(crate) fn delete_index_on<P: BtPager>(
+    wp: &mut P,
     root: u32,
     record: &[u8],
     colls: &[Collation],

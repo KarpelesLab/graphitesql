@@ -10,10 +10,6 @@
 //! interpreter (`exec`) for every other opcode, which runs it and comes
 //! back. Opcodes that call out (aggregate steps, functions, seeks) publish
 //! the program counter first, as the full interpreter would have.
-//!
-//! In a program with `OP_OpenDup` groups (window functions) every cursor
-//! opcode first hands the group's ephemeral database to its cursor (see
-//! `claim_dup_eph`).
 
 use super::*;
 
@@ -22,7 +18,7 @@ impl<'v> VdbeExec<'v> {
     /// handle, which is left at `self.pc` for the caller; `Some` when the
     /// program produced a row.
     #[inline(never)]
-    pub(super) fn exec_hot<const DUPS: bool>(
+    pub(super) fn exec_hot(
         &mut self,
         a_op: &'v [VdbeOp],
         env: &mut VdbeEnv,
@@ -70,12 +66,6 @@ impl<'v> VdbeExec<'v> {
             cov_op!(op.opcode, op.p5, pc);
             if let Some((s, base)) = scan {
                 s.hit(base + pc);
-            }
-            // `DUPS`: the program has `OP_OpenDup` groups (the caller picks;
-            // `OP_OpenDup` is not run here, and after an `OP_Close` dissolves
-            // a group a stale `true` only costs the lookups).
-            if DUPS && crate::vm::vdbe::exec_agg::op_uses_cursor_p1(op.opcode) {
-                tri!(self.claim_dup_eph(op));
             }
             match op.opcode {
                 OP_Goto | OP_Init => {
@@ -362,6 +352,30 @@ impl<'v> VdbeExec<'v> {
                 OP_IdxInsert => tri!(self.op_idx_insert(op, env)),
                 OP_IdxDelete => tri!(self.op_idx_delete(op, env)),
                 OP_NewRowid => tri!(self.op_new_rowid(op, env)),
+                OP_RowData => tri!(self.op_row_data(op, env)),
+                OP_Compare => {
+                    tri!(self.op_compare(op, pc.checked_sub(1).and_then(|i| a_op.get(i))))
+                }
+                OP_Jump => {
+                    pc = if self.i_compare < 0 {
+                        op.p1
+                    } else if self.i_compare == 0 {
+                        op.p2
+                    } else {
+                        op.p3
+                    } as usize;
+                    continue;
+                }
+                OP_Stale => match self.cursors.get_mut(op.p1 as usize) {
+                    Some(Some(c)) => c.cache_status = CACHE_STALE,
+                    _ => {
+                        // The full interpreter reports the missing cursor.
+                        if let Some((s, base)) = scan {
+                            s.unhit(base + pc);
+                        }
+                        break;
+                    }
+                },
                 OP_Affinity => self.op_affinity(op),
                 OP_SorterData => tri!(self.op_sorter_data(op)),
                 OP_SorterInsert => tri!(self.op_sorter_insert(op)),
@@ -729,7 +743,7 @@ impl<'v> VdbeExec<'v> {
         } else if op.opcode == OP_Next && c.bt.next_in_leaf() {
             true
         } else {
-            let pg = cur_pg(&c.eph, env.db(c.i_db));
+            let_pg!(pg, c, env);
             if op.opcode == OP_Prev {
                 c.bt.previous(pg)?
             } else {
@@ -792,7 +806,7 @@ impl<'v> VdbeExec<'v> {
             m.i
         };
         let c = cur!(self.cursors, op.p1);
-        let pg = cur_pg(&c.eph, env.db(c.i_db));
+        let_pg!(pg, c, env);
         let res = c.bt.table_moveto(pg, key, false)?;
         c.moveto_target = key;
         c.null_row = false;
@@ -826,7 +840,7 @@ impl<'v> VdbeExec<'v> {
                     None => return sqlite3_vdbe_idx_rowid(rec).map(|_| ()),
                 },
                 None => {
-                    let pg = cur_pg(&c.eph, env.db(c.i_db));
+                    let_pg!(pg, c, env);
                     c.bt.with_payload(pg, &mut self.s.rec_buf, sqlite3_vdbe_idx_rowid)??
                 }
             };
@@ -883,7 +897,7 @@ impl<'v> VdbeExec<'v> {
             }
             Some(_) => None,
             None => {
-                let pg = cur_pg(&c.eph, env.db(c.i_db));
+                let_pg!(pg, c, env);
                 c.bt.with_payload(pg, &mut self.s.rec_buf, |buf| {
                     if buf.is_empty() {
                         return None;
