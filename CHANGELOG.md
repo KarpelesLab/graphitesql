@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/KarpelesLab/graphitesql/compare/v0.3.0...v0.4.0) - 2026-12-29
+
+### Added
+
+- file: URI filenames, the read-only fallback, and SQLITE_READONLY_ROLLBACK for a hot journal on a read-only connection
+- *(func)* [**breaking**] soundex() moves behind the opt-in `soundex` feature; fix the divergences the coverage-guided fuzzer found
+- .scanstats on|est and sqlite3_stmt_scanstatus_v2; differential SQL and corrupt-file fuzz campaigns with their fixes
+
+### Documentation
+
+- update ROADMAP (perf numbers, fuzzer coverage guidance done, math matches glibc)
+- drop stale ROADMAP section references from test and VM module docs
+- ROADMAP (row streaming, authorizer, .scanstats vm and the C API gaps are done)
+- ROADMAP (macOS lock interop verified in CI; FTS authorizer items done)
+- update ROADMAP (lazy open, sessions, connect-time authorizer and the grammar sweep are done)
+
+### Fixed
+
+- *(math)* sin, cos, tan and atan return glibc's bits, not correctly rounded ones
+- *(json)* JSON text converts to JSONB as json.c does and every JSON function walks that JSONB
+- *(json)* [**breaking**] damaged JSONB walks and JSON editors as in json.c; json_each checks the document first; X AND 0 keeps its select ids
+- divergences found by guided SQL and corruption fuzzing; b-tree and pager coverage hooks
+- *(func)* max()/min()/nullif() return the argument register itself, keeping MEM_IntReal
+- *(sql)* [**breaking**] literals compare by their token text; name-resolution and subquery errors in SQLite's order and positions
+- trigger frames keep their own OP_OpenDup groups; JSON aggregates keep non-UTF-8 bytes; shell output past the length limit fails
+- register-based function calls read only their own arguments; coverage-guided fuzzing (fuzzcov) and the divergences it found
+- RETURNING, EXPLAIN and shared-cache statements hand rows out before they halt, as SQLite does
+- *(codegen)* COLLATE drops EP_Subquery (NC_Subquery in DELETE), iif() stays a function call, .scanstats vm counts everywhere, SQLITE_CORRUPT_SEQUENCE
+- SQLITE_OPEN_READONLY, SQLITE_BUSY_SNAPSHOT, writable_schema, and sqlite3_exec / step / reset / finalize result codes
+- *(codegen)* fuzz-found divergences: NOT NULL folding across query levels, misuse-of-aggregate keeps coding, COLLATE and EP_HasFunc, NOCASE after NUL
+- SQLite's extended error codes and bare corruption message; .scanstats vm; DELETE RETURNING authorizer calls on virtual tables
+- sqlite3VdbeHalt's end of a failed statement and of a failed commit
+- *(fts5)* config reload after a failed rebuild, bare error codes from rank and integrity-check errors, SQLite's recorded FTS5 messages
+
+### Performance
+
+- *(vdbe)* pseudo-cursor columns in place, REAL arithmetic and aggregates in the inner loop, same-size UPDATE overwrites in place
+- ephemeral b-trees on a memory-only page store; OP_OpenDup cursors share one table
+- *(vtab)* virtual-table opcodes in the inner loop; json_each/json_tree and dbstat cursors without per-row allocations
+- leaner b-tree deletes and appends, in-place REAL index compares, group_concat on registers
+- recursive CTE queues and window programs on the fast paths; sorter compares BINARY keys record to record
+- *(math)* fast exact software fma, and sin/cos/tan/atan fast paths proven to round like the double-double ones
+- *(func)* OP_Function keeps its native body in P4; printf renders floats in place; fma() is the platform's
+- *(func)* built-in scalar functions run on their argument registers
+- *(func)* sqrt() uses the hardware square root with std
+- *(json)* functions set their own result subtype, json.c's parse cache, and a lean OP_Function path
+- balances reuse their buffers and release held parents, statement prologue/epilogue opcodes stay in the inner VM loop
+- faster rowid search, row writes in the inner VM loop, REPLACE re-insert without a descent
+- identical overwrites leave the page unwritten, leaner OP_IdxInsert, allocation-free VACUUM copy and printf; fix a one-pass UPDATE looping on a copied page
+- *(btree)* rebalance reads siblings in place, same-size cell overwrite, batched VACUUM bulk load, inlined edit_page
+- *(func)* built-in functions resolved at prepare time and run on the registers; faster REAL-to-text and round()
+- *(vm)* reuse ephemeral tables, allocation-free function arguments, cached text form of numbers
+- *(pager)* CLOCK page cache with page 1 kept warm, a one-call bounded fetch on descent, the cache kept across the connection's own transactions
+- *(pager)* one change-counter check per lock session, stat-based journal probe, a lean SHARED lock path; macOS lock interop CI job
+- *(btree)* packed CellArray with u16 cached sizes, in-place clearDatabasePage, record-compare fast paths, smaller BtreePage
+- *(vm)* statements keep their execution state between runs
+- *(btree)* cursors keep their pages across their own writes and across executions; per-b-tree page epochs
+
+### Testing
+
+- the no_std unit tests keep a per-thread stack-guard entry point
+- *(fuzz)* the corruption campaign removes only its own scratch directory, not the one the other tests share
+
 ## [0.3.0](https://github.com/KarpelesLab/graphitesql/compare/v0.2.0...v0.3.0) - 2026-12-23
 
 ### Added
