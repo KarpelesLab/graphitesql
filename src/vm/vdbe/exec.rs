@@ -3083,6 +3083,9 @@ impl<'v> VdbeExec<'v> {
             }
             (c.bt.root, shared_kind(c))
         };
+        if self.cursors[i].as_deref().is_some_and(|c| c.bt.is_intkey()) {
+            return self.op_delete_row(op, env, i, root, is_main);
+        }
         // The key of the index entry under the cursor.
         let mut key_buf = core::mem::take(&mut self.s.rec_buf);
         {
@@ -3100,18 +3103,41 @@ impl<'v> VdbeExec<'v> {
         }
         let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
         c.row.page = None;
-        if c.bt.is_intkey() {
-            let rowid = c.bt.integer_key()?;
-            with_wp!(c, env, wp => c.bt.delete_table_row_on(wp))?;
-            if op.p2 as u16 & OPFLAG_NCHANGE != 0
-                && let (Some(changes), P4::Table(t)) = (env.row_changes.as_deref_mut(), &op.p4)
-            {
-                changes.push((SQLITE_DELETE, Rc::clone(t), rowid));
-            }
-        } else {
-            with_wp!(c, env, wp => c.bt.delete_index_entry_on(wp, &key_buf, &c.colls, &c.descs))?;
-        }
+        with_wp!(c, env, wp => c.bt.delete_index_entry_on(wp, &key_buf, &c.colls, &c.descs))?;
         self.s.rec_buf = key_buf;
+        c.cache_status = CACHE_STALE;
+        c.seek_result = 0;
+        if op.p2 as u16 & OPFLAG_NCHANGE != 0 {
+            self.n_change += 1;
+        }
+        Ok(())
+    }
+
+    /// [`op_delete`](Self::op_delete) of the row under a valid table
+    /// cursor `i` (on the b-tree rooted at `root`, shared as `is_main`).
+    #[inline(always)]
+    fn op_delete_row(
+        &mut self,
+        op: &VdbeOp,
+        env: &mut VdbeEnv,
+        i: usize,
+        root: u32,
+        is_main: u8,
+    ) -> Result<()> {
+        if is_main == SHARED_MAIN {
+            self.save_all_cursors(env, self.cur_db(i), root, i)?;
+        } else if is_main == SHARED_EPH {
+            self.save_dup_cursors(i, false)?;
+        }
+        let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
+        c.row.page = None;
+        let rowid = c.bt.integer_key()?;
+        with_wp!(c, env, wp => c.bt.delete_table_row_on(wp))?;
+        if op.p2 as u16 & OPFLAG_NCHANGE != 0
+            && let (Some(changes), P4::Table(t)) = (env.row_changes.as_deref_mut(), &op.p4)
+        {
+            changes.push((SQLITE_DELETE, Rc::clone(t), rowid));
+        }
         c.cache_status = CACHE_STALE;
         c.seek_result = 0;
         if op.p2 as u16 & OPFLAG_NCHANGE != 0 {
@@ -3157,7 +3183,7 @@ impl<'v> VdbeExec<'v> {
             at_entry = true;
         } else if n > 0
             && !placed
-            && let Some(ki) = c.key_info.clone()
+            && let Some(ki) = c.key_info.as_deref()
         {
             let p3 = op.p3 as usize;
             let mems: &[Mem] = if p3 < mems_before.len() {
@@ -3165,7 +3191,7 @@ impl<'v> VdbeExec<'v> {
             } else {
                 &mems_after[p3 - mems_before.len()..]
             };
-            let mut r = UnpackedRecord::new(&ki, mems, n as u16, 0);
+            let mut r = UnpackedRecord::new(ki, mems, n as u16, 0);
             let_pg!(pg, c, env);
             // Re-inserting where an OP_Delete just removed an entry (the
             // conflicting key of a REPLACE): its slot, when the neighbours

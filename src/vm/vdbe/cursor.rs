@@ -1563,6 +1563,81 @@ impl BtCursor {
         Ok(true)
     }
 
+    /// `btreeOverwriteCell` of the table-leaf cell under the cursor when
+    /// its payload is all on the page and of `payload`'s size (an UPDATE
+    /// that changes no field's size), on a page that is current: the bytes
+    /// are written in place when they differ (`btreeOverwriteContent`),
+    /// with neither a new cell nor a re-read of the page, and the cursor
+    /// stays on the cell. `current` / `gen0` are the cursor's
+    /// [`path_current`](Self::path_current) and the pager's generation
+    /// before the write. `Some(true)` when done; `Some(false)` when the
+    /// payload's size differs from the cell's (no overwrite applies);
+    /// `None` otherwise, with nothing changed (the cursor's page possibly
+    /// released).
+    #[inline]
+    fn overwrite_same_size<P: BtPager>(
+        &mut self,
+        wp: &mut P,
+        payload: &[u8],
+        current: bool,
+        gen0: u64,
+    ) -> Result<Option<bool>> {
+        let Some((p, ix)) = self.stack.last() else {
+            return Ok(None);
+        };
+        if p.page_type() != PageType::LeafTable {
+            return Ok(None);
+        }
+        let Some(pl) = p.local_payload(*ix, self.usable) else {
+            return Ok(None);
+        };
+        if pl.total_len != payload.len() {
+            return Ok(Some(false));
+        }
+        let range = pl.local_offset..pl.local_offset + pl.local_len;
+        let (true, Some(old)) = (current, p.data().get(range.clone())) else {
+            return Ok(None);
+        };
+        // Unchanged bytes leave the page alone (an UPDATE most often
+        // changes a trailing field: the last bytes are compared first).
+        let differ = match (old.last_chunk::<8>(), payload.last_chunk::<8>()) {
+            (Some(a), Some(b)) if u64::from_ne_bytes(*a) != u64::from_ne_bytes(*b) => true,
+            _ => old != payload,
+        };
+        if !differ {
+            return Ok(Some(true));
+        }
+        let (pgno, ix, id) = (p.number(), *ix, p.buffer_id());
+        // Release the page before editing it, so the pager need not copy
+        // it; the cell is where the cursor saw it when the pager's image is
+        // the very buffer the cursor held.
+        self.stack.release_top();
+        self.wbuf.page = None;
+        let slot = match wp.edit_page(pgno) {
+            Ok(s) => s,
+            Err(e) => {
+                self.clear();
+                return Err(e);
+            }
+        };
+        if Rc::as_ptr(&slot.buf) as usize != id {
+            return Ok(None);
+        }
+        let d = match Rc::get_mut(&mut slot.buf) {
+            Some(d) => d,
+            None => Rc::make_mut(&mut slot.buf),
+        };
+        let Some(dst) = d.get_mut(range) else {
+            return Ok(None);
+        };
+        dst.copy_from_slice(payload);
+        self.wbuf.page = Some(Rc::clone(&slot.buf));
+        wp.note_btree_write(self.root, gen0);
+        let page = self.after_write(wp, pgno, true)?;
+        self.stack.push((page, ix));
+        Ok(Some(true))
+    }
+
     /// `sqlite3BtreeInsert` on a table b-tree: insert or replace row `key`.
     /// With `seek` (`OPFLAG_USESEEKRESULT`) the cursor's last seek result
     /// places the cell without a fresh descent; otherwise the cursor seeks
@@ -1605,14 +1680,20 @@ impl BtCursor {
         let leaf = self.write_leaf(loc);
         let exists = loc == 0 && self.stack.last().is_some_and(|(p, _)| p.num_cells() > 0);
         let at_last = self.at_last && loc < 0;
-        if exists && self.overwrite_unchanged_page(wp, payload)? {
+        let current = self.path_current(wp);
+        let gen0 = wp.overlay_generation();
+        let done = exists
+            && match self.overwrite_same_size(wp, payload, current, gen0)? {
+                Some(done) => done,
+                None => self.overwrite_unchanged_page(wp, payload)?,
+            };
+        if done {
             self.stack.top_key.set(Some(key));
+            self.e_state = CURSOR_VALID;
             self.at_last = false;
             self.skip_next = 0;
             return Ok(());
         }
-        let current = self.path_current(wp);
-        let gen0 = wp.overlay_generation();
         // Release the page before editing it, so the pager need not copy it.
         self.stack.release_top();
         self.wbuf.page = None;
@@ -2329,11 +2410,16 @@ impl VdbeCursor {
         self.i_hdr_offset = 0;
         self.col_memo = (usize::MAX, 0);
         // Sized for the table's columns up front (keeping the allocation),
-        // so that the statement's first OP_Column takes the fast path.
-        self.a_type.clear();
-        self.a_type.resize(n_field as usize, 0);
-        self.a_offset.clear();
-        self.a_offset.resize(n_field as usize + 1, 0);
+        // so that the statement's first OP_Column takes the fast path. The
+        // entries past `nHdrParsed` are written before they are read, so a
+        // recycled cursor's (already long enough) arrays are kept as they
+        // are.
+        if self.a_type.len() < n_field as usize {
+            self.a_type.resize(n_field as usize, 0);
+        }
+        if self.a_offset.len() <= n_field as usize {
+            self.a_offset.resize(n_field as usize + 1, 0);
+        }
         self.row.page = None;
         self.row.start = 0;
         self.row.len = 0;

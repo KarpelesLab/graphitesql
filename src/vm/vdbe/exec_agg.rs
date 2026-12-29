@@ -58,6 +58,12 @@ pub(crate) enum AggCtx {
         max: bool,
         /// `pBest`.
         best: Option<Mem>,
+        /// Whether the step compares under BINARY in a UTF-8 way (no
+        /// OP_CollSeq before the OP_AggStep, or a BINARY one of a UTF-8
+        /// database) and has no `sqlite3SkipAccumulatorLoad` register to
+        /// set (the OP_CollSeq's P1 is 0): set by `op_agg_step`, it lets
+        /// `agg_step_fast` take the step.
+        binary: bool,
     },
     /// `GroupConcatCtx`.
     GroupConcat(GroupConcat),
@@ -185,6 +191,7 @@ impl AggCtx {
             "min" | "max" => AggCtx::MinMax {
                 max: name == "max",
                 best: None,
+                binary: false,
             },
             "group_concat" | "string_agg" => AggCtx::GroupConcat(GroupConcat::default()),
             "decimal_sum" => AggCtx::DecimalSum(DecimalSumAcc::new()),
@@ -258,7 +265,7 @@ impl AggCtx {
                 }
             }
             AggCtx::GeopolyBBox(acc) => crate::vtab::vm_geopoly::bbox_step(acc, &argv[0]),
-            AggCtx::MinMax { max, best } => {
+            AggCtx::MinMax { max, best, .. } => {
                 let arg = &argv[0];
                 if arg.flags & MEM_NULL != 0 {
                     if best.is_some() {
@@ -605,11 +612,26 @@ impl VdbeExec<'_> {
             }
             (AggCtx::Sum(_, st), Some(a)) => {
                 if a.flags & MEM_NULL == 0 {
-                    if a.flags & MEM_INT == 0 {
+                    if a.flags & MEM_INT != 0 {
+                        st.step(&Value::Integer(a.i));
+                    } else if a.flags & (MEM_REAL | MEM_STR | MEM_BLOB | MEM_INTREAL) == MEM_REAL {
+                        st.step_real(a.r);
+                    } else {
                         return false;
                     }
-                    st.step(&Value::Integer(a.i));
                 }
+            }
+            (
+                AggCtx::MinMax {
+                    max,
+                    best,
+                    binary: true,
+                },
+                Some(a),
+            ) => {
+                // `minmaxStep` under BINARY, its OP_CollSeq's P1 (the
+                // `sqlite3SkipAccumulatorLoad` flag) unused: see `binary`.
+                minmax_step_binary(*max, best, a);
             }
             (AggCtx::GroupConcat(gc), Some(m)) => {
                 let f = m.flags;
@@ -660,6 +682,17 @@ impl VdbeExec<'_> {
             self.a_mem[p3].flags = MEM_AGG;
         }
         let ctx = self.s.agg_ctx[p3].as_mut().expect("aggregate context");
+        if let AggCtx::MinMax { binary, .. } = ctx {
+            *binary = match prev {
+                Some(prev) => {
+                    prev.p1 == 0
+                        && matches!(&prev.p4, P4::CollSeq(c)
+                            if matches!(c.coll, crate::value::Collation::Binary)
+                                && c.enc <= super::mem::SQLITE_UTF8)
+                }
+                None => true,
+            };
+        }
         let argv = &self.a_mem[p2..p2 + n];
         if op.p1 != 0 {
             ctx.inverse(argv)?;
@@ -796,5 +829,32 @@ fn sum_operand(m: &Mem) -> Value {
         }
     } else {
         Value::Real(m.real_value())
+    }
+}
+
+/// `minmaxStep` of `a` into `best` under BINARY (`max()` with `max`).
+#[inline(never)]
+fn minmax_step_binary(max: bool, best: &mut Option<Mem>, a: &Mem) {
+    if a.flags & MEM_NULL != 0 {
+        return;
+    }
+    match best {
+        Some(b) => {
+            let cmp = if b.flags & a.flags & MEM_INT != 0
+                && (b.flags | a.flags) & (MEM_REAL | MEM_INTREAL) == 0
+            {
+                b.i.cmp(&a.i) as i32
+            } else {
+                sqlite3_mem_compare(b, a, None)
+            };
+            if (max && cmp < 0) || (!max && cmp > 0) {
+                b.copy_from(a);
+            }
+        }
+        None => {
+            let mut m = Mem::default();
+            m.copy_from(a);
+            *best = Some(m);
+        }
     }
 }

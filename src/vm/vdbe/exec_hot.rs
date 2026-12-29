@@ -144,10 +144,19 @@ impl<'v> VdbeExec<'v> {
                             out.i = v;
                             mem_set_type_flag(out, MEM_INT);
                         }
-                        None => self.arith(op),
+                        None => {
+                            if !self.arith_fast(op) {
+                                self.arith(op);
+                            }
+                        }
                     }
                 }
-                OP_Multiply | OP_Divide | OP_Remainder => self.arith(op),
+                OP_Multiply | OP_Divide => {
+                    if !self.arith_fast(op) {
+                        self.arith(op);
+                    }
+                }
+                OP_Remainder => self.arith(op),
                 // The integer case of OP_BitAnd / OP_BitOr; any other
                 // operand goes to the full interpreter.
                 OP_BitAnd | OP_BitOr
@@ -454,6 +463,68 @@ impl<'v> VdbeExec<'v> {
         Ok(None)
     }
 
+    /// `OP_Add` / `OP_Subtract` / `OP_Multiply` / `OP_Divide` of two
+    /// integers that does not overflow (nor divide), or of two numbers
+    /// at least one of which is a REAL (`fp_math` in vdbe.c), whose result
+    /// is not a NaN. `false`, with nothing done, for every other case,
+    /// which [`arith`](Self::arith) handles.
+    #[inline(always)]
+    fn arith_fast(&mut self, op: &VdbeOp) -> bool {
+        let (Some(m1), Some(m2)) = (
+            self.a_mem.get(op.p1 as usize),
+            self.a_mem.get(op.p2 as usize),
+        ) else {
+            return false;
+        };
+        let (f1, f2) = (m1.flags, m2.flags);
+        if f1 & f2 & MEM_INT != 0 {
+            let (a, b) = (m1.i, m2.i);
+            let v = match op.opcode {
+                OP_Add => b.checked_add(a),
+                OP_Subtract => b.checked_sub(a),
+                OP_Multiply => b.checked_mul(a),
+                _ => None,
+            };
+            let Some(v) = v else {
+                return false;
+            };
+            let out = &mut self.a_mem[op.p3 as usize];
+            out.i = v;
+            mem_set_type_flag(out, MEM_INT);
+            return true;
+        }
+        if (f1 | f2) & (MEM_NULL | MEM_STR | MEM_BLOB | MEM_INTREAL) != 0
+            || f1 & (MEM_INT | MEM_REAL) == 0
+            || f2 & (MEM_INT | MEM_REAL) == 0
+        {
+            return false;
+        }
+        let a = if f1 & MEM_REAL != 0 {
+            m1.r
+        } else {
+            m1.i as f64
+        };
+        let b = if f2 & MEM_REAL != 0 {
+            m2.r
+        } else {
+            m2.i as f64
+        };
+        let r = match op.opcode {
+            OP_Add => b + a,
+            OP_Subtract => b - a,
+            OP_Multiply => b * a,
+            _ if a != 0.0 => b / a,
+            _ => return false,
+        };
+        if r.is_nan() {
+            return false;
+        }
+        let out = &mut self.a_mem[op.p3 as usize];
+        out.r = r;
+        mem_set_type_flag(out, MEM_REAL);
+        true
+    }
+
     /// `OP_Column` on a b-tree cursor positioned on a row whose record is
     /// on its page, in a UTF-8 database: what [`op_column`](Self::op_column)
     /// does, with only the checks this case needs. Returns `false`, having
@@ -467,16 +538,76 @@ impl<'v> VdbeExec<'v> {
         self.column_at(op.p1 as usize, op.p2 as usize, op.p3 as usize, Some(&op.p4))
     }
 
+    /// `OP_Column` on a pseudo cursor (`OP_OpenPseudo`: a sorter's output
+    /// row, or the current row of a recursive CTE) whose record is the
+    /// bytes of its register, read in place there (`aRow = pReg->z`) with
+    /// a one-byte header size, one-byte serial types as far as `p2`, in a
+    /// UTF-8 database. As in vdbe.c, the parsed header is kept while the
+    /// cursor's `cacheStatus` is current (`OP_Stale`, `OP_SorterData` and
+    /// `OP_ResultRow` end it); a register whose length changed since is
+    /// parsed again by [`op_column`](Self::op_column). `false`, with
+    /// nothing changed that `op_column` would not redo, for every other
+    /// case.
+    #[inline(always)]
+    fn column_pseudo(&mut self, op: &VdbeOp) -> bool {
+        let (p2, p3) = (op.p2 as usize, op.p3 as usize);
+        let Some(Some(c)) = self.cursors.get_mut(op.p1 as usize) else {
+            return false;
+        };
+        let c = &mut **c;
+        let reg_ix = c.seek_result as usize;
+        if c.e_cur_type != CURTYPE_PSEUDO || c.seek_result <= 0 || reg_ix == p3 {
+            return false;
+        }
+        let a_mem = &mut self.a_mem[..];
+        if reg_ix >= a_mem.len() || p3 >= a_mem.len() {
+            return false;
+        }
+        let (reg, dest) = two(a_mem, reg_ix, p3);
+        if reg.flags & MEM_ZERO != 0 {
+            return false;
+        }
+        let row = &reg.z[..];
+        if c.cache_status != self.cache_ctr {
+            let Some(&b) = row.first() else {
+                return false;
+            };
+            if b >= 0x80 || b as usize > row.len() || !c.null_row {
+                return false;
+            }
+            let Some(off0) = c.a_offset.first_mut() else {
+                return false;
+            };
+            *off0 = b as u32;
+            c.payload_size = row.len() as u32;
+            c.i_hdr_offset = 1;
+            c.n_hdr_parsed = 0;
+            c.col_memo.0 = usize::MAX;
+            c.cache_status = self.cache_ctr;
+        } else if row.len() != c.payload_size as usize {
+            return false;
+        }
+        decode_cached_column(c, Some(row), dest, self.p.enc, p2, Some(&op.p4))
+    }
+
     /// `OP_Column` when [`column_fast`](Self::column_fast) declined: a
-    /// cursor with a deferred seek (`OP_DeferredSeek`: the column is read
-    /// from the index cursor when the index has it, else the seek is
-    /// finished first), a pseudo cursor (a sorter's output row, whose
-    /// record is the bytes of its register), or anything else
-    /// ([`op_column`](Self::op_column)).
+    /// pseudo cursor ([`column_pseudo`](Self::column_pseudo)), a cursor
+    /// with a deferred seek (`OP_DeferredSeek`: the column is read from the index
+    /// cursor when the index has it, else the seek is finished first), a
+    /// cursor that a write through another one saved (restored first), or
+    /// anything else ([`op_column`](Self::op_column)).
     #[inline(never)]
     fn column_other(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         let (ci, p2, p3) = (op.p1 as usize, op.p2 as usize, op.p3 as usize);
         let cache_ctr = self.cache_ctr;
+        if self
+            .cursors
+            .get(ci)
+            .is_some_and(|c| c.as_ref().is_some_and(|c| c.e_cur_type == CURTYPE_PSEUDO))
+            && self.column_pseudo(op)
+        {
+            return Ok(());
+        }
         if let Some(Some(c)) = self.cursors.get_mut(ci) {
             let c = &mut **c;
             if c.e_cur_type == CURTYPE_BTREE
@@ -498,34 +629,15 @@ impl<'v> VdbeExec<'v> {
                         return Ok(());
                     }
                 }
-            } else if c.e_cur_type == CURTYPE_PSEUDO
-                && c.seek_result > 0
-                && let Some(reg) = self.a_mem.get(c.seek_result as usize)
-                && reg.flags & MEM_ZERO == 0
+            } else if c.e_cur_type == CURTYPE_BTREE
+                && c.cache_status != cache_ctr
+                && !c.null_row
+                && c.bt.has_moved()
             {
-                let cached = if c.cache_status != cache_ctr {
-                    match reg.z.first() {
-                        Some(&b)
-                            if b < 0x80
-                                && b as usize <= reg.z.len()
-                                && c.null_row
-                                && !c.a_offset.is_empty() =>
-                        {
-                            load_pseudo_row(c, reg);
-                            c.cache_status = cache_ctr;
-                            c.col_memo.0 = usize::MAX;
-                            c.a_offset[0] = b as u32;
-                            c.i_hdr_offset = 1;
-                            c.n_hdr_parsed = 0;
-                            true
-                        }
-                        _ => false,
-                    }
-                } else {
-                    // Rewritten since it was parsed: op_column reloads it.
-                    same_bytes(&reg.z, &c.row.buf)
-                };
-                if cached && self.column_decode(p2, p3, ci, Some(&op.p4)) {
+                // A cursor saved by a write through another one
+                // (`sqlite3VdbeHandleMovedCursor`, then the column again).
+                handle_moved(c, env)?;
+                if self.column_at(ci, p2, p3, Some(&op.p4)) {
                     return Ok(());
                 }
             }
@@ -541,17 +653,6 @@ impl<'v> VdbeExec<'v> {
             return false;
         };
         column_btree(c, self.cache_ctr, dest, p2, self.p.enc, p4)
-    }
-
-    /// The parse-and-decode half of [`column_at`](Self::column_at): column
-    /// `p2` of the row cursor `ci` has cached (`cacheStatus` current) into
-    /// register `p3`.
-    #[inline(always)]
-    fn column_decode(&mut self, p2: usize, p3: usize, ci: usize, p4: Option<&P4>) -> bool {
-        let (Some(Some(c)), Some(dest)) = (self.cursors.get_mut(ci), self.a_mem.get_mut(p3)) else {
-            return false;
-        };
-        decode_cached_column(c, dest, self.p.enc, p2, p4)
     }
 
     /// `OP_IfNoHope` / `OP_NoConflict` / `OP_NotFound` / `OP_Found`:
@@ -966,7 +1067,7 @@ fn column_btree(
         c.n_hdr_parsed = 0;
         c.cache_status = cache_ctr;
         c.col_memo.0 = usize::MAX;
-        return decode_cached_column(c, dest, enc, p2, p4);
+        return decode_cached_column(c, None, dest, enc, p2, p4);
     }
     // A row already read from: an integer column read again (an outer
     // loop's row in an inner loop) is remembered.
@@ -974,7 +1075,7 @@ fn column_btree(
         dest.set_int(c.col_memo.1);
         return true;
     }
-    if !decode_cached_column(c, dest, enc, p2, p4) {
+    if !decode_cached_column(c, None, dest, enc, p2, p4) {
         return false;
     }
     if dest.flags == MEM_INT {
@@ -985,18 +1086,23 @@ fn column_btree(
 
 /// Column `p2` of the record `c` has cached (`cacheStatus` current) into
 /// `dest`: the header parsed as far as `p2` (all of whose serial types
-/// are single bytes) and the value decoded, in a UTF-8 database. `false`,
-/// with nothing changed that `op_column` would not redo, for any other
-/// case.
+/// are single bytes) and the value decoded, in a UTF-8 database. The
+/// record is `pseudo_row` (a pseudo cursor's register) when given, else
+/// the cursor's cached row. `false`, with nothing changed that
+/// `op_column` would not redo, for any other case.
 #[inline(always)]
 fn decode_cached_column(
     c: &mut VdbeCursor,
+    pseudo_row: Option<&[u8]>,
     dest: &mut Mem,
     enc: u8,
     p2: usize,
     p4: Option<&P4>,
 ) -> bool {
-    let row = c.row.row();
+    let row = match pseudo_row {
+        Some(r) => r,
+        None => c.row.row(),
+    };
     // Column p2's serial type and offset: from the header parse below when
     // it reaches p2 (keeping them in registers), else from aType/aOffset.
     let (t, off);

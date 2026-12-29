@@ -341,6 +341,21 @@ impl SumState {
         self.n += 1;
     }
 
+    /// Fold one REAL value: [`step`](Self::step) of `Value::Real(r)`.
+    #[inline]
+    pub(crate) fn step_real(&mut self, r: f64) {
+        let a = &mut self.a;
+        if !a.approx {
+            let seed = a.i_sum;
+            kbn_init(a, seed);
+            a.approx = true;
+        } else {
+            a.ovrfl = false;
+        }
+        kbn_step(a, r);
+        self.n += 1;
+    }
+
     /// Remove one previously-stepped non-NULL value — a faithful port of
     /// SQLite's `sumInverse` (the window-function `xInverse` of
     /// `sum`/`total`/`avg`), including its quirks: once a real has entered the

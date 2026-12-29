@@ -76,6 +76,14 @@ impl Page {
         Rc::ptr_eq(&self.data, &other.data)
     }
 
+    /// An identity of this page's buffer (its address), to tell later
+    /// whether another handle is to the same buffer without holding a
+    /// reference to it meanwhile.
+    #[inline]
+    pub(crate) fn buffer_id(&self) -> usize {
+        Rc::as_ptr(&self.data) as usize
+    }
+
     /// Byte offset within this page where b-tree content begins: 100 on page 1
     /// (after the database header), 0 on every other page.
     pub fn body_offset(&self) -> usize {

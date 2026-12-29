@@ -361,6 +361,12 @@ impl BtreePage {
         self.page.same_buffer(&other.page)
     }
 
+    /// The identity of the page's buffer (see [`Page::buffer_id`]).
+    #[inline]
+    pub(crate) fn buffer_id(&self) -> usize {
+        self.page.buffer_id()
+    }
+
     /// Byte offset of cell `i` within the page.
     fn cell_offset(&self, i: usize) -> Result<usize> {
         if i >= (self.num_cells as usize) {
@@ -708,7 +714,7 @@ impl BtreePage {
     /// otherwise; always known when `0 < lwr`, resp. `lwr < nCell`, unless
     /// the key was found): on an interior page, child `lwr` holds the keys
     /// in `(key[lwr - 1], key[lwr]]`.
-    #[inline]
+    #[inline(always)]
     pub fn table_search_bounds(&self, int_key: i64, bias_right: bool) -> Option<TableSearch> {
         let leaf = match self.page_type {
             PageType::LeafTable => true,
