@@ -6,7 +6,7 @@
 //!   constraint-narrowed `xFilter`, LIMIT/OFFSET push-down.
 //! * `json_each` / `json_tree` / `jsonb_each` / `jsonb_tree` — json.c's
 //!   `jsonEachModule`: `xBestIndex` is ported; the rows are produced by the
-//!   walk of `crate::func::json::json_tvf_rows`.
+//!   JSONB walk `crate::func::json::JsonbWalk` (`jsonEachNext`).
 //! * `pragma_<name>` — pragma.c's `pragmaVtab`: the declared columns come
 //!   from the pragma table (`pragCName`); `xFilter` runs the pragma on the
 //!   connection (`FuncHost::vtab_pragma_rows`).
@@ -603,9 +603,6 @@ impl VtabModule for SeriesVtab {
 // json_each / json_tree (json.c jsonEachModule)
 // ---------------------------------------------------------------------
 
-/// `JEACH_*` column numbers.
-const JEACH_VALUE: i32 = 1;
-const JEACH_TYPE: usize = 2;
 const JEACH_JSON: i32 = 8;
 const JEACH_ROOT: i32 = 9;
 
@@ -621,20 +618,16 @@ struct JsonEachVtab {
     recursive: bool,
 }
 
-/// `JsonEachCursor`: the rows of the current scan, materialized by
-/// `xFilter`.
+/// `JsonEachCursor`.
 struct JsonEachCursor {
     jsonb: bool,
     recursive: bool,
-    /// The eight visible columns of each row.
-    rows: Vec<Vec<Value>>,
-    /// `iRowid`: the current row.
-    i_rowid: usize,
     /// The `json` column: the document as given.
     json: Value,
     /// The `root` column.
     root: Value,
-    /// A malformed JSONB document, walked node by node as json.c does.
+    /// The document's JSONB, walked node by node as json.c does (`None`:
+    /// no scan).
     walk: Option<crate::func::json::JsonbWalk>,
 }
 
@@ -689,29 +682,11 @@ impl VtabModule for JsonEachVtab {
         Ok(Box::new(JsonEachCursor {
             jsonb: self.jsonb,
             recursive: self.recursive,
-            rows: Vec::new(),
-            i_rowid: 0,
             json: Value::Null,
             root: Value::Null,
             walk: None,
         }))
     }
-}
-
-/// The bytes of the element a `json_each` row of a JSONB document `doc`
-/// stands for, from its `id` (the element's offset, or its label's).
-fn jsonb_row_node<'a>(doc: &'a Value, id: &Value) -> Option<&'a [u8]> {
-    use crate::func::json::jsonb_payload_size;
-    let (Value::Blob(b), Value::Integer(id)) = (doc, id) else {
-        return None;
-    };
-    let mut at = usize::try_from(*id).ok()?;
-    if (7..=10).contains(&(b.get(at)? & 0x0f)) {
-        let (n, sz) = jsonb_payload_size(b, at);
-        at += n + sz;
-    }
-    let (n, sz) = jsonb_payload_size(b, at);
-    (n > 0 && b[at] & 0x0f >= 11).then(|| &b[at..at + n + sz])
 }
 
 /// `%Q`: single-quote `z`, doubling embedded quotes.
@@ -737,8 +712,6 @@ impl VtabCursor for JsonEachCursor {
         _idx_str: Option<&str>,
         argv: &mut [Mem],
     ) -> Result<()> {
-        self.rows.clear();
-        self.i_rowid = 0;
         self.walk = None;
         if idx_num == 0 || argv.is_empty() {
             return Ok(());
@@ -751,12 +724,18 @@ impl VtabCursor for JsonEachCursor {
         // argument. A blob `jsonArgIsJsonb` accepts is JSONB (any damage
         // shows up while walking it); anything else is read as JSON text,
         // and text that does not parse is `malformed JSON` right here.
-        let parsed = match &doc {
-            Value::Blob(b) if crate::func::json::jsonb_arg_is_jsonb(b) => None,
-            _ => match crate::func::json::parse(&crate::func::json::jtext(&doc)) {
-                Some(j) => Some(j),
-                None => return Err(Error::Error("malformed JSON".into())),
-            },
+        let (blob, json) = match &doc {
+            Value::Blob(b) if crate::func::json::jsonb_arg_is_jsonb(b) => (b.clone(), doc.clone()),
+            other => {
+                let z = crate::func::json_blob::arg_text(other);
+                let Ok(p) = crate::func::json_blob::parse_text(&z) else {
+                    return Err(Error::Error("malformed JSON".into()));
+                };
+                // The `json` column: `sqlite3_result_text(zJson, -1)`.
+                let n = z.iter().position(|&c| c == 0).unwrap_or(z.len());
+                let json = Value::Text(crate::value::Text::from_bytes(z[..n].to_vec()));
+                (p.blob, json)
+            }
         };
         let mut path = None;
         if idx_num == 3 {
@@ -772,75 +751,35 @@ impl VtabCursor for JsonEachCursor {
             }
             path = Some(z);
         }
-        self.walk = crate::func::json::JsonbWalk::for_malformed(
+        self.walk = Some(crate::func::json::JsonbWalk::new(
             self.recursive,
             self.jsonb,
-            &doc,
+            blob,
             path.as_deref(),
-        )?;
-        if self.walk.is_none() {
-            self.rows =
-                crate::func::json::json_tvf_rows(self.recursive, &doc, parsed, path.as_deref())?;
-        }
-        self.json = match &doc {
-            Value::Blob(_) | Value::Text(_) => doc.clone(),
-            other => Value::Text(crate::func::ops::to_text(other).into()),
-        };
+        )?);
+        self.json = json;
         self.root = crate::func::json::text_out(path.unwrap_or_else(|| String::from("$")));
         Ok(())
     }
     fn next(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
-        if let Some(w) = &mut self.walk {
-            return w.next();
+        match &mut self.walk {
+            Some(w) => w.next(),
+            None => Ok(()),
         }
-        self.i_rowid += 1;
-        Ok(())
     }
     fn eof(&self) -> bool {
-        match &self.walk {
-            Some(w) => w.eof(),
-            None => self.i_rowid >= self.rows.len(),
-        }
+        self.walk.as_ref().is_none_or(|w| w.eof())
     }
     /// `jsonEachColumn`.
     fn column(&mut self, _ctx: &mut VtabCtx<'_, '_>, i: i32, out: &mut Mem) -> Result<()> {
-        if let Some(w) = &mut self.walk
-            && (0..=7).contains(&i)
-        {
-            let (v, sub) = w.column(i)?;
-            out.set_value(&v);
-            if sub {
-                out.e_subtype = JSON_SUBTYPE;
-                out.flags |= MEM_SUBTYPE;
-            }
-            return Ok(());
-        }
-        let Some(row) = self.rows.get(self.i_rowid) else {
-            return Ok(());
-        };
         match i {
             JEACH_JSON => out.set_value(&self.json),
             JEACH_ROOT => out.set_value(&self.root),
             0..=7 => {
-                let v = &row[i as usize];
-                let container = i == JEACH_VALUE
-                    && matches!(&row[JEACH_TYPE], Value::Text(t)
-                        if matches!(t.as_bytes(), b"array" | b"object"));
-                if container
-                    && self.jsonb
-                    && let Some(node) = jsonb_row_node(&self.json, &row[4])
-                {
-                    // A JSONB document: the element's own bytes.
-                    out.set_blob(node);
-                } else if container && self.jsonb {
-                    let txt = crate::func::json::jtext(v);
-                    match crate::func::json::parse(&txt) {
-                        Some(j) => out.set_blob(&j.to_jsonb()),
-                        None => out.set_value(v),
-                    }
-                } else {
-                    out.set_value(v);
-                    if container {
+                if let Some(w) = &mut self.walk {
+                    let (v, sub) = w.column(i)?;
+                    out.set_value(&v);
+                    if sub {
                         out.e_subtype = JSON_SUBTYPE;
                         out.flags |= MEM_SUBTYPE;
                     }
@@ -851,10 +790,7 @@ impl VtabCursor for JsonEachCursor {
         Ok(())
     }
     fn rowid(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<i64> {
-        if let Some(w) = &self.walk {
-            return Ok(w.rowid());
-        }
-        Ok(self.i_rowid as i64)
+        Ok(self.walk.as_ref().map_or(0, |w| w.rowid()))
     }
 }
 

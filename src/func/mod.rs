@@ -277,14 +277,7 @@ pub fn result_has_json_subtype(fid: Fid, args: &[Value]) -> bool {
         | Fid::arrow => true,
         Fid::json_extract if args.len() >= 3 => true,
         Fid::json_extract if args.len() == 2 => {
-            if let Some(b) = json_blob::damaged_jsonb(&args[0]) {
-                return json_blob::extract_is_container(b, &args[1]);
-            }
-            !matches!(args[1], Value::Null)
-                && matches!(json_root(&args[0]), Ok(Some(root)) if matches!(
-                    json::navigate(&root, &json::jtext(&args[1])),
-                    Some(json::Json::Array(_) | json::Json::Object(_))
-                ))
+            json_blob::extract_is_container_fn(&args[0], &args[1])
         }
         _ => false,
     }
@@ -369,22 +362,7 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
         // `json_extract` that yields a container (`carries_json_subtype`, runtime).
         // Anything else falls through to the quoting arm below.
         Fid::json_quote if args.len() == 1 && ctx.json_arg(0) => {
-            let val = args[0].clone();
-            if let Some(b) = json_blob::damaged_jsonb(&val) {
-                return Ok(Value::Text(crate::value::Text::from_bytes(
-                    json_blob::blob_text(b)?,
-                )));
-            }
-            // A JSONB blob (e.g. `json_quote(jsonb('[1,2]'))`) renders as its JSON
-            // text; any other blob is rejected.
-            if let Value::Blob(b) = &val {
-                let j = json::jsonb_arg_is_jsonb(b)
-                    .then(|| json::Json::from_jsonb(b))
-                    .flatten()
-                    .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()))?;
-                return Ok(json::text_out(j.quote()));
-            }
-            return Ok(val);
+            return json_blob::quote_fn(&args[0], true);
         }
         _ => {}
     }
@@ -1101,25 +1079,12 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
         // JSON functions (see `super::json`).
         Fid::json => {
             arity(lname, args, 1)?;
-            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
-                return json_blob::json_func(b, false);
-            }
-            match json_root(&v[0])? {
-                None => Value::Null,
-                Some(j) => json::text_out(j.serialize()),
-            }
+            json_blob::json_fn(&v[0], false)?
         }
-        // `jsonb(X)` — the JSONB (binary) form of `json(X)`: parse the JSON/JSON5
-        // text (or pass a JSONB blob through) and return its JSONB encoding.
+        // `jsonb(X)` — the JSONB (binary) form of `json(X)`.
         Fid::jsonb => {
             arity(lname, args, 1)?;
-            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
-                return json_blob::json_func(b, true);
-            }
-            match json_root(&v[0])? {
-                None => Value::Null,
-                Some(j) => Value::Blob(j.to_jsonb()),
-            }
+            json_blob::json_fn(&v[0], true)?
         }
         Fid::json_valid => {
             if v.is_empty() || v.len() > 2 {
@@ -1127,11 +1092,8 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                     "wrong number of arguments to function json_valid()".into(),
                 ));
             }
-            // The optional flags select which well-formedness checks count, and
-            // must be 1..=15 (sqlite errors otherwise): 0x01 = strict RFC-8259
-            // JSON text, 0x02 = JSON5 text, 0x04 = a BLOB that looks like JSONB,
-            // 0x08 = a BLOB that is fully-valid JSONB. The 1-argument form is 0x01
-            // (strict JSON only) — JSON5 acceptance needs the explicit flag.
+            // FLAGS: 0x01 canonical JSON text, 0x02 JSON5 text, 0x04 a blob
+            // that superficially is JSONB, 0x08 strictly valid JSONB.
             let flags = match v.get(1) {
                 None => 1,
                 Some(f) => {
@@ -1144,149 +1106,35 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                     n
                 }
             };
-            match &v[0] {
-                Value::Null => Value::Null,
-                // A BLOB is only ever judged against the JSONB flag bits; text bits
-                // do not apply (and vice versa for a text value).
-                // `jsonArgIsJsonb`: 0x04 accepts it as is, 0x08 after
-                // jsonbValidityCheck; the text flags do not apply.
-                Value::Blob(b) if json::jsonb_arg_is_jsonb(b) => Value::Integer(
-                    (flags & 0x04 != 0
-                        || (flags & 0x08 != 0 && json::jsonb_validity_check(b, 0, b.len(), 1) == 0))
-                        as i64,
-                ),
-                // Not JSONB: the blob is read as JSON text (the legacy
-                // behavior SQLite keeps, tag-20240123-a).
-                Value::Blob(b) => {
-                    let text = json::text_in(b);
-                    let ok = (flags & 0x01 != 0 && json::is_strict_json(&text))
-                        || (flags & 0x02 != 0 && json::parse(&text).is_some());
-                    Value::Integer(ok as i64)
-                }
-                other => {
-                    let text = json::jtext(other);
-                    let ok = (flags & 0x01 != 0 && json::is_strict_json(&text))
-                        || (flags & 0x02 != 0 && json::parse(&text).is_some());
-                    Value::Integer(ok as i64)
-                }
-            }
+            json_blob::valid_fn(&v[0], flags)
         }
-        // `json_error_position(X)` — the 1-based byte position of the first JSON
-        // syntax error in X, or 0 when X is well-formed JSON. NULL yields NULL,
-        // matching sqlite3.
+        // `json_error_position(X)` — the 1-based character position of the
+        // first JSON syntax error in X, 0 when it is well formed.
         Fid::json_error_position => {
             arity(lname, args, 1)?;
-            match &v[0] {
-                Value::Null => Value::Null,
-                Value::Blob(b) if json::jsonb_arg_is_jsonb(b) => {
-                    Value::Integer(json::jsonb_validity_check(b, 0, b.len(), 1) as i64)
-                }
-                other => {
-                    let text = json::jtext(other);
-                    let pos = match json::parse_with_error_position(&text) {
-                        Ok(_) => 0,
-                        // The byte offset as a character offset: the bytes
-                        // before it that are no UTF-8 continuation byte.
-                        Err(off) => {
-                            let head = json::text_bytes(text.get(..off).unwrap_or(&text));
-                            head.iter().filter(|&&b| b & 0xc0 != 0x80).count() as i64 + 1
-                        }
-                    };
-                    Value::Integer(pos)
-                }
-            }
+            json_blob::error_position_fn(&v[0])
         }
-        // `json_pretty(X [, indent])` — reformat with indentation (default 4
-        // spaces). Empty arrays/objects and scalars stay compact, like SQLite.
         Fid::json_pretty => {
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("json_pretty"));
             }
-            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
-                return json_blob::pretty(b, v.get(1));
-            }
-            match &v[0] {
-                Value::Null => Value::Null,
-                other => {
-                    let indent = match v.get(1) {
-                        Some(Value::Null) | None => alloc::string::String::from("    "),
-                        Some(iv) => json::jtext(iv),
-                    };
-                    let _ = other;
-                    match json_root(&v[0])? {
-                        None => Value::Null,
-                        Some(j) => json::text_out(j.pretty(&indent)),
-                    }
-                }
-            }
+            json_blob::pretty_fn(v)?
         }
         Fid::json_quote => {
             arity(lname, args, 1)?;
-            // A BLOB that decodes as JSONB renders as its JSON text (so
-            // `json_quote(x'01')` → `true`, `json_quote(jsonb('[1,2]'))` →
-            // `[1,2]`); any other BLOB is rejected. graphite has no value
-            // subtypes, so it falls back to "does it parse as JSONB", matching
-            // sqlite.
-            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
-                return Ok(Value::Text(crate::value::Text::from_bytes(
-                    json_blob::blob_text(b)?,
-                )));
-            }
-            let j = match &v[0] {
-                Value::Blob(b) => json::jsonb_arg_is_jsonb(b)
-                    .then(|| json::Json::from_jsonb(b))
-                    .flatten()
-                    .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()))?,
-                other => json::value_to_json(other),
-            };
-            json::text_out(j.quote())
+            json_blob::quote_fn(&v[0], false)?
         }
         Fid::json_type => {
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("json_type"));
             }
-            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
-                return json_blob::json_type(b, v.get(1));
-            }
-            match json_root(&v[0])? {
-                None => Value::Null,
-                Some(root) => {
-                    let target = if v.len() == 2 {
-                        check_path(&v[1])?;
-                        json::navigate(&root, &json::jtext(&v[1]))
-                    } else {
-                        Some(&root)
-                    };
-                    match target {
-                        Some(j) => Value::Text(String::from(j.type_name()).into()),
-                        None => Value::Null,
-                    }
-                }
-            }
+            json_blob::json_type_fn(v)?
         }
         Fid::json_array_length => {
             if v.is_empty() || v.len() > 2 {
                 return Err(wrong_arg_count("json_array_length"));
             }
-            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
-                return json_blob::json_array_length(b, v.get(1));
-            }
-            match json_root(&v[0])? {
-                None => Value::Null,
-                Some(root) => {
-                    let target = if v.len() == 2 {
-                        check_path(&v[1])?;
-                        json::navigate(&root, &json::jtext(&v[1]))
-                    } else {
-                        Some(&root)
-                    };
-                    match target {
-                        Some(json::Json::Array(items)) => Value::Integer(items.len() as i64),
-                        Some(_) => Value::Integer(0),
-                        None => Value::Null,
-                    }
-                }
-            }
+            json_blob::json_array_length_fn(v)?
         }
         Fid::json_extract | Fid::jsonb_extract => {
             // SQLite's json_extract is variadic: with fewer than two arguments
@@ -1295,18 +1143,12 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             if v.len() < 2 {
                 return Ok(Value::Null);
             }
-            if let Some(b) = json_blob::damaged_jsonb(&v[0]) {
-                let mode = if lname.starts_with("jsonb") {
-                    json_blob::ExtractMode::Blob
-                } else {
-                    json_blob::ExtractMode::Plain
-                };
-                return json_blob::extract(b, &v[1..], mode);
-            }
-            match json_root(&v[0])? {
-                None => Value::Null,
-                Some(root) => json_extract(&root, &v[1..], lname.starts_with("jsonb"))?,
-            }
+            let mode = if lname.starts_with("jsonb") {
+                json_blob::ExtractMode::Blob
+            } else {
+                json_blob::ExtractMode::Plain
+            };
+            json_blob::extract_fn(&v[0], &v[1..], mode)?
         }
         // `jsonArrayFunc` / `jsonObjectFunc`: the JSON text is built
         // argument by argument (`jsonAppendSqlValue`); the `jsonb_*` forms
@@ -2099,126 +1941,6 @@ fn math_round_to_int(name: &str, v: &[Value], f: impl Fn(f64) -> f64) -> Result<
         Some(Value::Real(r)) => math_finite(Some(f(r))),
         _ => Value::Null,
     })
-}
-
-/// Parse the first argument of a JSON function as a document: `NULL` → `None`;
-/// malformed JSON is an error (matching SQLite).
-fn json_root(v: &Value) -> Result<Option<json::Json>> {
-    match v {
-        Value::Null => Ok(None),
-        // A BLOB document is JSONB (SQLite's binary JSON); text is JSON/JSON5.
-        Value::Blob(b) => match json::blob_doc(b) {
-            Some(j) => Ok(Some(j)),
-            None => Err(Error::Error("malformed JSON".into())),
-        },
-        other => match json::parse(&json::jtext(other)) {
-            Some(j) => Ok(Some(j)),
-            None => Err(Error::Error("malformed JSON".into())),
-        },
-    }
-}
-
-/// Validate a JSON path argument, raising SQLite's `bad JSON path: '<path>'`
-/// error if it is malformed. A `NULL` path is left for the caller to treat as a
-/// missing lookup (SQLite returns NULL rather than erroring on a NULL path).
-fn check_path(p: &Value) -> Result<()> {
-    // A NULL path is not validated — callers treat it as a missing lookup
-    // (SQLite returns NULL rather than erroring). Every other type is coerced to
-    // text first (SQLite applies its usual text conversion before parsing the
-    // path), so an integer/real/blob argument is validated as the path it spells
-    // — e.g. `json_extract(j, 1)` raises `bad JSON path: '1'`, just like sqlite.
-    if matches!(p, Value::Null) {
-        return Ok(());
-    }
-    let s = json::jtext(p);
-    if !json::path_is_valid(&s) {
-        return Err(Error::Error(alloc::format!(
-            "bad JSON path: {}",
-            json::path_q(&s)
-        )));
-    }
-    Ok(())
-}
-
-/// Convert a *value* argument of a JSON/JSONB constructor or mutator to JSON. A
-/// BLOB is embedded as its JSON when it decodes as JSONB (so `jsonb_*` results
-/// compose, e.g. `jsonb_object('a', jsonb_array(1,2))`) and otherwise rejected —
-/// graphite has no value subtypes, so it falls back to "does it parse as JSONB".
-///
-/// This is `jsonAppendSqlValue`, shared with the `json_group_*` aggregates:
-/// a non-finite REAL renders as `%!0.15g` does, `±9.0e+999`.
-pub(crate) fn json_value_arg(val: &Value, subtype: bool) -> Result<json::Json> {
-    match val {
-        Value::Blob(b) => json::jsonb_arg_is_jsonb(b)
-            .then(|| json::Json::from_jsonb(b))
-            .flatten()
-            .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into())),
-        Value::Real(r) if r.is_infinite() => Ok(json::Json::Real(
-            *r,
-            Some(String::from(if *r < 0.0 {
-                "-9.0e+999"
-            } else {
-                "9.0e+999"
-            })),
-        )),
-        _ => Ok(arg_to_json_with_subtype(val, subtype)),
-    }
-}
-
-/// `json_extract`: one path returns the SQL value at that path (objects/arrays as
-/// minified JSON text); multiple paths return a JSON array of the extracted
-/// elements (missing paths become JSON `null`). `jsonb_extract` is the same but
-/// returns object/array results (and the multi-path array) as JSONB blobs.
-fn json_extract(root: &json::Json, paths: &[Value], jsonb: bool) -> Result<Value> {
-    // SQLite scans the paths left to right: a NULL path collapses the whole
-    // result to NULL (even when a *later* path is malformed), but a malformed
-    // non-NULL path that comes *first* still errors before the NULL is reached.
-    for p in paths {
-        if matches!(p, Value::Null) {
-            return Ok(Value::Null);
-        }
-        check_path(p)?;
-    }
-    // A non-scalar single-path result is JSONB under jsonb_extract; scalars are
-    // returned as their SQL value either way.
-    let scalar_or_doc = |j: &json::Json| -> Value {
-        match j {
-            json::Json::Array(_) | json::Json::Object(_) if jsonb => Value::Blob(j.to_jsonb()),
-            _ => j.to_sql(),
-        }
-    };
-    if paths.len() == 1 {
-        return Ok(match json::navigate(root, &json::jtext(&paths[0])) {
-            Some(j) => scalar_or_doc(j),
-            None => Value::Null,
-        });
-    }
-    let items = paths
-        .iter()
-        .map(|p| match json::navigate(root, &json::jtext(p)) {
-            Some(j) => j.clone(),
-            None => json::Json::Null,
-        })
-        .collect();
-    let arr = json::Json::Array(items);
-    Ok(if jsonb {
-        Value::Blob(arr.to_jsonb())
-    } else {
-        json::text_out(arr.serialize())
-    })
-}
-
-/// Convert a constructor argument to JSON: when `subtype` holds (the argument
-/// carries SQLite's JSON subtype — see [`carries_json_subtype`]), a TEXT value is
-/// spliced in as parsed JSON rather than quoted as a string.
-pub(crate) fn arg_to_json_with_subtype(val: &Value, subtype: bool) -> json::Json {
-    if let Value::Text(s) = val
-        && subtype
-        && let Some(j) = json::parse(&json::text_in(s.as_bytes()))
-    {
-        return j;
-    }
-    json::value_to_json(val)
 }
 
 fn type_name(v: &Value) -> &'static str {

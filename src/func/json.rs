@@ -1,5 +1,11 @@
-//! A minimal JSON value model with the parser, serializer, and path navigation
-//! behind SQLite's core JSON functions (`json`, `json_extract`, `json_type`, …).
+//! A JSON value model ([`Json`]) with a parser, serializer and path
+//! navigation, plus the JSONB plumbing the SQL functions share.
+//!
+//! The SQL functions themselves (`json`, `jsonb`, `json_extract`, `->`,
+//! `json_each`, …) run json.c's own algorithms over JSONB
+//! (`super::json_blob`): text is converted with `jsonConvertTextToBlob`
+//! and every walk, lookup and edit works on the blob, as in SQLite. The
+//! tree model here is the public, programmatic API.
 //!
 //! The parser accepts **JSON5** (a superset of RFC-8259) on input, matching the
 //! `sqlite3` CLI: unquoted/`'single-quoted'` object keys, single-quoted strings,
@@ -210,50 +216,6 @@ impl Json {
         }
     }
 
-    /// Number of bytes this value occupies in its JSONB encoding (the header
-    /// byte(s) plus the payload). Must mirror [`Json::write_jsonb`] byte-for-byte:
-    /// the `json_each`/`json_tree` `id` (and `parent`) columns report each node's
-    /// byte offset within the document's JSONB blob, and those offsets are
-    /// accumulated from these lengths.
-    pub(crate) fn jsonb_len(&self) -> usize {
-        let payload = self.jsonb_payload_len();
-        jsonb_header_len(payload) + payload
-    }
-
-    /// The number of header bytes preceding this value's JSONB payload — i.e. the
-    /// offset of a container's first child relative to the container's own start.
-    pub(crate) fn jsonb_header_bytes(&self) -> usize {
-        jsonb_header_len(self.jsonb_payload_len())
-    }
-
-    /// The JSONB payload length (excluding the header) for this value.
-    fn jsonb_payload_len(&self) -> usize {
-        match self {
-            Json::Null | Json::Bool(_) => 0,
-            Json::Int(_, Some(raw)) => raw.len(),
-            Json::Int(i, None) => i.to_string().len(),
-            // A float's payload is its source/canonical text (FLOAT or FLOAT5);
-            // the tag differs but the byte length does not.
-            Json::Real(r, src) => match src {
-                Some(t) => t.len(),
-                None if r.is_infinite() => {
-                    if *r < 0.0 {
-                        "-9e999".len()
-                    } else {
-                        "9e999".len()
-                    }
-                }
-                None => crate::func::ops::format_real(*r).len(),
-            },
-            Json::Str(s, raw) => str_prov_payload_len(s, raw),
-            Json::Array(items) => items.iter().map(Json::jsonb_len).sum(),
-            Json::Object(members) => members
-                .iter()
-                .map(|(k, kraw, v)| str_prov_jsonb_len(k, kraw) + v.jsonb_len())
-                .sum(),
-        }
-    }
-
     /// Decode a complete JSONB value, returning `None` on malformed input or
     /// trailing bytes.
     pub fn from_jsonb(bytes: &[u8]) -> Option<Json> {
@@ -387,52 +349,6 @@ pub(crate) const JSONB_TEXTRAW: u8 = 10;
 pub(crate) const JSONB_ARRAY: u8 = 11;
 pub(crate) const JSONB_OBJECT: u8 = 12;
 
-/// Header byte count for a JSONB element whose payload is `n` bytes. Mirrors the
-/// size-class thresholds in [`push_jsonb`]: 1 byte for sizes 0–11, then +1/2/4/8
-/// big-endian size bytes as the payload grows.
-fn jsonb_header_len(n: usize) -> usize {
-    if n <= 11 {
-        1
-    } else if n <= 0xFF {
-        2
-    } else if n <= 0xFFFF {
-        3
-    } else if n as u64 <= 0xFFFF_FFFF {
-        5
-    } else {
-        9
-    }
-}
-
-/// The JSONB payload length of `s` encoded as a string (TEXT/TEXTJ) — its raw
-/// bytes, or its JSON-escaped body when any character needs escaping.
-fn str_jsonb_payload_len(s: &str) -> usize {
-    if json_needs_escape(s) {
-        text_bytes(&json_escape_body(s)).len()
-    } else {
-        text_bytes(s).len()
-    }
-}
-
-/// The JSONB payload length of a string carrying optional escape provenance:
-/// the verbatim retained body when present (TEXTJ/TEXT5), else `s` encoded as a
-/// plain string. Shared by string *values* and object *keys*.
-fn str_prov_payload_len(s: &str, raw: &Option<StrSrc>) -> usize {
-    match raw {
-        Some(StrSrc::TextJ(body) | StrSrc::Text5(body)) => text_bytes(body).len(),
-        // TEXTRAW stores the decoded string verbatim; there is no escaped body.
-        Some(StrSrc::Raw) => text_bytes(s).len(),
-        None => str_jsonb_payload_len(s),
-    }
-}
-
-/// Total JSONB length (header + payload) of a provenance-carrying string. Used
-/// to size object-key nodes when computing `json_each`/`json_tree` byte offsets.
-pub(crate) fn str_prov_jsonb_len(s: &str, raw: &Option<StrSrc>) -> usize {
-    let payload = str_prov_payload_len(s, raw);
-    jsonb_header_len(payload) + payload
-}
-
 /// Append a provenance-carrying string as one JSONB element under the tag its
 /// escape class implies: TEXTJ/TEXT5 for a retained body, else TEXT (raw bytes)
 /// or a freshly-escaped TEXTJ. Shared by string values and object keys.
@@ -535,7 +451,7 @@ fn decode_jsonb(b: &[u8]) -> Option<(Json, &[u8])> {
         JSONB_INT | JSONB_INT5 | JSONB_FLOAT | JSONB_FLOAT5 => {
             // The number's text payload is reparsed through the JSON number path.
             let t = core::str::from_utf8(payload).ok()?;
-            match parse(t) {
+            match parse_tree(t).ok() {
                 Some(j @ (Json::Int(..) | Json::Real(..))) => j,
                 _ => return None,
             }
@@ -562,7 +478,7 @@ fn decode_jsonb(b: &[u8]) -> Option<(Json, &[u8])> {
             // verbatim in a TEXT5 label — is decoded leniently the way
             // sqlite's `jsonReturnFromBlob` does (bad escapes silently
             // dropped), still keeping the verbatim body for text rendering.
-            let s = match parse(&quoted) {
+            let s = match parse_tree(&quoted).ok() {
                 Some(Json::Str(s, _)) => s,
                 Some(_) => return None,
                 None => lenient_unescape(body),
@@ -629,74 +545,6 @@ fn json_escape_body(s: &str) -> String {
     q[1..q.len() - 1].to_string()
 }
 
-/// Append object key `k` to a `json_each`/`json_tree` path. SQLite renders a
-/// "simple" label — non-empty, an ASCII letter followed by ASCII alphanumerics —
-/// bare as `.k`; anything else (a leading digit or `_`, spaces, dots, non-ASCII,
-/// …) is double-quoted with its JSON-escaped body, e.g. `."a b"`, `."_x"`,
-/// `."a\"b"`.
-pub(crate) fn push_path_key(path: &str, k: &str) -> String {
-    let mut chars = k.chars();
-    let simple = match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() => chars.all(|c| c.is_ascii_alphanumeric()),
-        _ => false,
-    };
-    if simple {
-        alloc::format!("{path}.{k}")
-    } else {
-        alloc::format!("{path}.\"{}\"", json_escape_body(k))
-    }
-}
-
-/// Append an object key carrying escape provenance to a path. A key parsed from
-/// an escaped source (TEXTJ/TEXT5) is rendered from its *verbatim* source body,
-/// always double-quoted — so an escaped key whose decoded value is a bare
-/// identifier is still quoted, and a TEXT5 key keeps its raw body (e.g. the `x`
-/// escape stays `."\x41"`, not the `\u`-converted text form), exactly as SQLite
-/// reports in `json_each`/`json_tree`. A key with no provenance falls back to
-/// the decoded-value [`push_path_key`] logic.
-pub(crate) fn push_path_key_prov(path: &str, k: &str, raw: &Option<StrSrc>) -> String {
-    // `jsonAppendPathName`: a label that needs quoting is copied with a
-    // backslash before each `"` and `\` — except that, in an escaped
-    // label (not TEXTRAW), a backslash and the byte after it are copied
-    // as they are.
-    let quoted = |z: &str, escaped: bool| -> String {
-        let z = text_bytes(z);
-        let mut o = Vec::with_capacity(z.len() + 2);
-        let mut i = 0;
-        while i < z.len() {
-            let mut c = z[i];
-            if c == b'\\' && escaped && i + 1 < z.len() {
-                o.push(c);
-                i += 1;
-                c = z[i];
-            } else if c == b'"' || c == b'\\' {
-                o.push(b'\\');
-            }
-            o.push(c);
-            i += 1;
-        }
-        alloc::format!("{path}.\"{}\"", text_in(&o))
-    };
-    match raw {
-        Some(StrSrc::TextJ(body) | StrSrc::Text5(body)) => quoted(body, true),
-        // A TEXTRAW label's payload is the decoded key itself: bare when
-        // it is a simple identifier.
-        Some(StrSrc::Raw) => {
-            let mut chars = k.chars();
-            let simple = match chars.next() {
-                Some(c) if c.is_ascii_alphabetic() => chars.all(|c| c.is_ascii_alphanumeric()),
-                _ => false,
-            };
-            if simple {
-                alloc::format!("{path}.{k}")
-            } else {
-                quoted(k, false)
-            }
-        }
-        None => push_path_key(path, k),
-    }
-}
-
 /// Append a JSON-escaped string literal (with surrounding quotes).
 fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
@@ -722,20 +570,29 @@ fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// Parse JSON text into a [`Json`], or `None` if it is not valid JSON (trailing
-/// non-whitespace also fails).
+/// Parse JSON (or JSON5) text into a [`Json`], or `None` if it is not
+/// valid JSON (trailing non-whitespace also fails). The text is accepted
+/// or rejected exactly as SQLite's JSON functions do.
 pub fn parse(text: &str) -> Option<Json> {
     parse_with_error_position(text).ok()
 }
 
-/// Parse JSON text, returning the value on success or, on failure, the 0-based
-/// byte offset of the first syntax error.
+/// Parse JSON (or JSON5) text, returning the value on success or, on
+/// failure, the 0-based byte offset of the first syntax error: the offset
+/// `json_error_position(X)` reports (1-based, counted in characters).
 ///
-/// The offset is chosen to track the position the `sqlite3` CLI reports from
-/// `json_error_position(X)` (which is the 1-based form, i.e. this value + 1)
-/// for the common malformed-JSON shapes: truncated objects/arrays, missing
-/// separators, bad tokens in value position, and unterminated strings.
+/// The text goes through SQLite's own text-to-JSONB translation
+/// (`jsonConvertTextToBlob`), whose result is then decoded.
 pub fn parse_with_error_position(text: &str) -> Result<Json, usize> {
+    let b = text_bytes(text);
+    match super::json_blob::parse_text(&b) {
+        Ok(p) => Json::from_jsonb(&p.blob).ok_or(0),
+        Err(i) => Err(i),
+    }
+}
+
+/// The tree parser behind [`Json::from_jsonb`]'s number and string nodes.
+fn parse_tree(text: &str) -> Result<Json, usize> {
     let mut p = Parser {
         bytes: until_nul(text.as_bytes()),
         pos: 0,
@@ -770,194 +627,14 @@ fn until_nul(b: &[u8]) -> &[u8] {
 }
 
 /// Validate that `text` is well-formed *strict* RFC-8259 JSON (no JSON5
-/// extensions). `json_valid(X)` (the 1-argument form) is restricted to strict
-/// JSON in sqlite, whereas the JSON *functions* (`json`, `json_extract`, …)
-/// accept the JSON5 superset via [`parse`]. Kept as a separate, self-contained
-/// validator so the lenient JSON5 parser is unaffected.
+/// extensions), as `json_valid(X)` (flags 1) judges it.
 pub fn is_strict_json(text: &str) -> bool {
-    let mut p = StrictParser {
-        b: until_nul(text.as_bytes()),
-        i: 0,
-        depth: 0,
-    };
-    p.ws();
-    p.value() && {
-        p.ws();
-        p.i == p.b.len()
-    }
-}
-
-struct StrictParser<'a> {
-    b: &'a [u8],
-    i: usize,
-    /// The array/object nesting depth (`pParse->iDepth`).
-    depth: usize,
+    let b = text_bytes(text);
+    !b.is_empty() && matches!(super::json_blob::parse_text(&b), Ok(p) if !p.has_nonstd)
 }
 
 /// `JSON_MAX_DEPTH`: the deepest array/object nesting the parsers accept.
 pub(crate) const JSON_MAX_DEPTH: usize = 1000;
-
-impl StrictParser<'_> {
-    fn ws(&mut self) {
-        while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.i += 1;
-        }
-    }
-    fn lit(&mut self, w: &str) -> bool {
-        if self.b[self.i..].starts_with(w.as_bytes()) {
-            self.i += w.len();
-            true
-        } else {
-            false
-        }
-    }
-    fn value(&mut self) -> bool {
-        self.ws();
-        match self.b.get(self.i) {
-            Some(c @ (b'{' | b'[')) => {
-                self.depth += 1;
-                if self.depth > JSON_MAX_DEPTH {
-                    return false;
-                }
-                let ok = if *c == b'{' {
-                    self.object()
-                } else {
-                    self.array()
-                };
-                self.depth -= 1;
-                ok
-            }
-            Some(b'"') => self.string(),
-            Some(b't') => self.lit("true"),
-            Some(b'f') => self.lit("false"),
-            Some(b'n') => self.lit("null"),
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            _ => false,
-        }
-    }
-    fn object(&mut self) -> bool {
-        self.i += 1; // '{'
-        self.ws();
-        if self.b.get(self.i) == Some(&b'}') {
-            self.i += 1;
-            return true;
-        }
-        loop {
-            self.ws();
-            // Strict: keys are double-quoted strings only (no trailing comma).
-            if self.b.get(self.i) != Some(&b'"') || !self.string() {
-                return false;
-            }
-            self.ws();
-            if self.b.get(self.i) != Some(&b':') {
-                return false;
-            }
-            self.i += 1;
-            if !self.value() {
-                return false;
-            }
-            self.ws();
-            match self.b.get(self.i) {
-                Some(b',') => self.i += 1, // must be followed by another member
-                Some(b'}') => {
-                    self.i += 1;
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-    }
-    fn array(&mut self) -> bool {
-        self.i += 1; // '['
-        self.ws();
-        if self.b.get(self.i) == Some(&b']') {
-            self.i += 1;
-            return true;
-        }
-        loop {
-            if !self.value() {
-                return false;
-            }
-            self.ws();
-            match self.b.get(self.i) {
-                Some(b',') => self.i += 1, // must be followed by another element
-                Some(b']') => {
-                    self.i += 1;
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-    }
-    fn string(&mut self) -> bool {
-        self.i += 1; // opening '"'
-        loop {
-            match self.b.get(self.i) {
-                None => return false,
-                Some(b'"') => {
-                    self.i += 1;
-                    return true;
-                }
-                Some(b'\\') => {
-                    self.i += 1;
-                    match self.b.get(self.i) {
-                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => self.i += 1,
-                        Some(b'u') => {
-                            self.i += 1;
-                            for _ in 0..4 {
-                                match self.b.get(self.i) {
-                                    Some(c) if c.is_ascii_hexdigit() => self.i += 1,
-                                    _ => return false,
-                                }
-                            }
-                        }
-                        _ => return false,
-                    }
-                }
-                // Unescaped control characters are not allowed in strict JSON.
-                Some(&c) if c < 0x20 => return false,
-                Some(_) => self.i += 1,
-            }
-        }
-    }
-    fn number(&mut self) -> bool {
-        let start = self.i;
-        if self.b.get(self.i) == Some(&b'-') {
-            self.i += 1;
-        }
-        match self.b.get(self.i) {
-            Some(b'0') => self.i += 1, // a leading zero allows no more int digits
-            Some(b'1'..=b'9') => {
-                while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
-                    self.i += 1;
-                }
-            }
-            _ => return false,
-        }
-        if self.b.get(self.i) == Some(&b'.') {
-            self.i += 1;
-            if !matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
-                return false;
-            }
-            while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
-                self.i += 1;
-            }
-        }
-        if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
-            self.i += 1;
-            if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
-                self.i += 1;
-            }
-            if !matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
-                return false;
-            }
-            while matches!(self.b.get(self.i), Some(b'0'..=b'9')) {
-                self.i += 1;
-            }
-        }
-        self.i > start
-    }
-}
 
 struct Parser<'a> {
     bytes: &'a [u8],
@@ -1619,56 +1296,6 @@ pub fn navigate<'a>(root: &'a Json, path: &str) -> Option<&'a Json> {
     Some(cur)
 }
 
-/// Like [`navigate`], but also returns where the resolved node sits in the
-/// document's JSONB encoding: `value_offset` is the byte offset of the node's
-/// own element, and `id` is the offset `json_each`/`json_tree` reports for it —
-/// the *key* node's offset when the node is an object member, otherwise the
-/// value node's own offset. Both are relative to the whole document, so a
-/// path-rooted walk numbers its rows exactly as SQLite does.
-pub(crate) fn navigate_with_offset<'a>(
-    root: &'a Json,
-    path: &str,
-) -> Option<(&'a Json, usize, usize)> {
-    let segs = parse_path(path)?;
-    let mut cur = root;
-    let mut value_offset = 0usize;
-    let mut id = 0usize;
-    for seg in &segs {
-        let body = value_offset + jsonb_header_len(cur.jsonb_payload_len());
-        match (cur, seg) {
-            (Json::Object(members), Seg::Key(k, _)) => {
-                let mut at = body;
-                let mut found = None;
-                for (kk, kraw, vv) in members {
-                    let klen = str_prov_jsonb_len(kk, kraw);
-                    if kk == k {
-                        found = Some((vv, at, at + klen));
-                        break;
-                    }
-                    at += klen + vv.jsonb_len();
-                }
-                let (vv, key_off, val_off) = found?;
-                cur = vv;
-                value_offset = val_off;
-                id = key_off;
-            }
-            (Json::Array(items), Seg::Index(idx)) => {
-                let n = idx.resolve_read(items.len())?;
-                let next = items.get(n)?;
-                let mut at = body;
-                for vv in &items[..n] {
-                    at += vv.jsonb_len();
-                }
-                cur = next;
-                value_offset = at;
-                id = at;
-            }
-            _ => return None,
-        }
-    }
-    Some((cur, value_offset, id))
-}
-
 /// Convert a SQL [`Value`] to a [`Json`] for `json_array`/`json_object`. A text
 /// value that is itself valid JSON is *not* re-parsed here (SQLite only treats
 /// arguments as JSON when wrapped in `json()`); plain text becomes a JSON string.
@@ -1844,84 +1471,18 @@ fn json5_unicode_ws(z: &[u8]) -> usize {
     }
 }
 
-/// A BLOB document argument (`jsonParseFuncArg`): JSONB, or else — the
-/// legacy behavior SQLite keeps supporting (tag-20240123-a) — the blob's
-/// bytes read as JSON text.
-pub(crate) fn blob_doc(b: &[u8]) -> Option<Json> {
-    // `jsonParseFuncArg`: a blob `jsonArgIsJsonb` takes is JSONB, with no
-    // fall-back to its bytes as text (a NULL/true/false header with a
-    // payload is not JSONB, so its bytes are read as text).
-    if jsonb_arg_is_jsonb(b) {
-        return Json::from_jsonb(b).or_else(|| parse(&text_in(b)));
-    }
-    parse(&text_in(b))
-}
-
 /// The `->` / `->>` operators. `doc` is the JSON document, `path_arg` the right
 /// operand (a JSON path, a bare object label, or an integer array index). With
 /// `as_text` (the `->>` form) the result is the SQL value at the path; otherwise
 /// (`->`) it is that node re-rendered as JSON text. NULL doc or a missing path
 /// yields SQL NULL.
 pub fn arrow(doc: &Value, path_arg: &Value, as_text: bool) -> crate::Result<Value> {
-    if let Some(b) = super::json_blob::damaged_jsonb(doc) {
-        let mode = if as_text {
-            super::json_blob::ExtractMode::Sql
-        } else {
-            super::json_blob::ExtractMode::Json
-        };
-        return super::json_blob::extract(b, core::slice::from_ref(path_arg), mode);
-    }
-    if matches!(doc, Value::Null) {
-        return Ok(Value::Null);
-    }
-    // A document that is not valid JSON is a hard error, matching sqlite and
-    // `json_extract` (which both reject `'' -> 1` and `'notjson' -> 0` as
-    // `malformed JSON`); a BLOB document is JSONB (or JSON text bytes).
-    let root = match doc {
-        Value::Blob(b) => blob_doc(b),
-        _ => parse(&jtext(doc)),
+    let mode = if as_text {
+        super::json_blob::ExtractMode::Sql
+    } else {
+        super::json_blob::ExtractMode::Json
     };
-    let Some(root) = root else {
-        return Err(crate::error::Error::Error("malformed JSON".into()));
-    };
-    // A NULL path (`zPath==0`) is SQL NULL.
-    if matches!(path_arg, Value::Null) {
-        return Ok(Value::Null);
-    }
-    let path = arrow_path(path_arg);
-    // A `[...]` operand is looked up only in an array (jsonLookupStep):
-    // in any other value it is not found, well formed or not.
-    if !matches!(path_arg, Value::Integer(_))
-        && path.starts_with("$[")
-        && !matches!(root, Json::Array(_))
-        && !path_is_valid(&path)
-    {
-        return Ok(Value::Null);
-    }
-    // The path must be well formed — sqlite raises "bad JSON path" (naming
-    // the operand as given) for e.g. `-> '$bad'`, `-> ''` (`$.`) or
-    // `-> '[x]'`; a quoted label always is.
-    if !path_is_valid(&path) {
-        let z = match path_arg {
-            Value::Text(s) => text_in(s.as_bytes()).into_owned(),
-            Value::Blob(b) => text_in(b).into_owned(),
-            o => crate::func::ops::to_text(o),
-        };
-        return Err(crate::error::Error::Error(alloc::format!(
-            "bad JSON path: {}",
-            path_q(&z)
-        )));
-    }
-    Ok(match navigate(&root, &path) {
-        None => Value::Null,
-        Some(node) => {
-            if as_text {
-                node.to_sql()
-            } else {
-                text_out(node.serialize())
-            }
-        }
-    })
+    super::json_blob::extract_fn(doc, core::slice::from_ref(path_arg), mode)
 }
 
 /// Normalize an `->`/`->>` right operand into a JSON path: an integer is an array
@@ -2487,303 +2048,10 @@ pub fn merge_patch(target: &mut Json, patch: &Json) {
     }
 }
 
-// `json_each` / `json_tree` (json.c `jsonEachFilter` / `jsonEachNext`).
-
-/// Emit one `json_each`/`json_tree` row for `node`. `key` is the member name /
-/// array index (None for a top-level scalar or the `json_tree` root);
-/// `fullkey`/`path` are the element's path and its parent's. `id` is the node's
-/// byte offset within the document's JSONB encoding (an object member is
-/// numbered by its *key* node, matching SQLite).
-fn json_emit_node(
-    node: &Json,
-    key: Option<Value>,
-    fullkey: &str,
-    path: &str,
-    id: i64,
-    parent: Option<i64>,
-    rows: &mut Vec<Vec<Value>>,
-) {
-    use Json;
-    let is_container = matches!(node, Json::Object(_) | Json::Array(_));
-    let value = node.to_sql();
-    let atom = if is_container {
-        Value::Null
-    } else {
-        value.clone()
-    };
-    rows.push(alloc::vec![
-        key.unwrap_or(Value::Null),
-        value,
-        Value::Text(String::from(node.type_name()).into()),
-        atom,
-        Value::Integer(id),
-        parent.map(Value::Integer).unwrap_or(Value::Null),
-        text_out(String::from(fullkey)),
-        text_out(String::from(path)),
-    ]);
-}
-
-/// The rows of `json_each(doc [, path])` / `json_tree(doc [, path])`: the
-/// eight visible columns (`key`, `value`, `type`, `atom`, `id`, `parent`,
-/// `fullkey`, `path`) of each element, in output order. `doc` is a non-NULL
-/// document (a BLOB is JSONB, anything else JSON text); a path that does not
-/// resolve yields no rows. The rows of the VM's eponymous `json_each` /
-/// `json_tree` modules.
-pub(crate) fn json_tvf_rows(
-    tree: bool,
-    doc: &Value,
-    parsed: Option<Json>,
-    path: Option<&str>,
-) -> crate::error::Result<Vec<Vec<Value>>> {
-    // A BLOB document is SQLite's binary JSONB (decoded as a complete
-    // value, trailing bytes rejected); a text/numeric document is
-    // parsed as JSON text. Either failure is `malformed JSON`. `parsed`
-    // is the document already parsed by the caller, if it was.
-    let root = match (parsed, doc) {
-        (Some(j), _) => Some(j),
-        (None, Value::Blob(b)) => blob_doc(b),
-        (None, _) => parse(&jtext(doc)),
-    };
-    let Some(root) = root else {
-        return Err(crate::error::Error::Error("malformed JSON".into()));
-    };
-    // An optional second argument is a path to navigate to first; the
-    // walk is then rooted at that element (e.g. `json_each(x, '$.a')`
-    // iterates `$.a`'s children, with `$.a…` paths). A path that does
-    // not resolve yields no rows.
-    let (target, root_path, base_off, base_id) = match path {
-        Some(p) => match navigate_with_offset(&root, p) {
-            Some((sub, voff, id)) => (sub, String::from(p), voff, id),
-            None => return Ok(Vec::new()),
-        },
-        None => (&root, String::from("$"), 0usize, 0usize),
-    };
-    let mut rows = Vec::new();
-    if tree {
-        // The root row carries the path's final component as its key and
-        // its parent path in the `path` column.
-        let (parent_path, key) = split_json_path(&root, &root_path, base_off as i64);
-        json_tree_walk(
-            target,
-            key,
-            &root_path,
-            &parent_path,
-            JsonbPos {
-                value_off: base_off as i64,
-                id: base_id as i64,
-            },
-            None,
-            &mut rows,
-        );
-    } else {
-        json_each_children(
-            target,
-            &root_path,
-            base_off as i64,
-            base_id as i64,
-            &mut rows,
-        );
-    }
-    Ok(rows)
-}
-
-/// `json_each`: emit a row for each *direct* child of `root` (or a single row for
-/// a scalar root). `root_path` is the document path `root` sits at (`"$"`, or the
-/// `json_each(x, path)` argument), used as the prefix of each child's `fullkey`.
-/// `base_off` is `root`'s byte offset within the document's JSONB and `base_id`
-/// the id `root` itself would carry; each child's id is its own JSONB byte
-/// offset (an object member's *key* node). `json_each` never recurses, so every
-/// row's `parent` is NULL.
-fn json_each_children(
-    root: &Json,
-    root_path: &str,
-    base_off: i64,
-    base_id: i64,
-    rows: &mut Vec<Vec<Value>>,
-) {
-    use Json;
-    let body = base_off + root.jsonb_header_bytes() as i64;
-    match root {
-        Json::Object(members) => {
-            let mut at = body;
-            for (k, kraw, v) in members {
-                let key_off = at;
-                let klen = str_prov_jsonb_len(k, kraw) as i64;
-                let fullkey = push_path_key_prov(root_path, k, kraw);
-                json_emit_node(
-                    v,
-                    Some(text_out(k.clone())),
-                    &fullkey,
-                    root_path,
-                    key_off,
-                    None,
-                    rows,
-                );
-                at += klen + v.jsonb_len() as i64;
-            }
-        }
-        Json::Array(items) => {
-            let mut at = body;
-            for (i, v) in items.iter().enumerate() {
-                let fullkey = alloc::format!("{root_path}[{i}]");
-                json_emit_node(
-                    v,
-                    Some(Value::Integer(i as i64)),
-                    &fullkey,
-                    root_path,
-                    at,
-                    None,
-                    rows,
-                );
-                at += v.jsonb_len() as i64;
-            }
-        }
-        scalar => {
-            json_emit_node(scalar, None, root_path, root_path, base_id, None, rows);
-        }
-    }
-}
-
-/// Split a `json_tree` ROOT path into the root row's `path` column and `key`,
-/// following SQLite 3.55 (`jsonEachPathLength` / `JEACH_KEY`): the `path` is the
-/// longest proper prefix ending just before a `[` or `.` that itself resolves,
-/// and the key is the label (or array index) the lookup actually landed on —
-/// found here as the member of the document whose value sits at `target_off`.
-fn split_json_path(
-    root: &Json,
-    path: &str,
-    target_off: i64,
-) -> (alloc::string::String, Option<Value>) {
-    let bytes = path.as_bytes();
-    if bytes.len() <= 1 {
-        return (String::from(path), None); // the bare `$` root
-    }
-    let mut j = bytes.len();
-    while j > 1 {
-        j -= 1;
-        if (bytes[j] == b'[' || bytes[j] == b'.')
-            && navigate_with_offset(root, &path[..j]).is_some()
-        {
-            break;
-        }
-    }
-    (
-        String::from(&path[..j]),
-        json_member_key_at(root, 0, target_off),
-    )
-}
-
-/// The key (object label or array index) of the member whose value starts at
-/// JSONB offset `target`, searching the subtree `node` that starts at `off`.
-fn json_member_key_at(node: &Json, off: i64, target: i64) -> Option<Value> {
-    use Json;
-    let mut at = off + node.jsonb_header_bytes() as i64;
-    match node {
-        Json::Object(members) => {
-            for (k, kraw, v) in members {
-                let voff = at + str_prov_jsonb_len(k, kraw) as i64;
-                let vlen = v.jsonb_len() as i64;
-                if voff == target {
-                    return Some(text_out(k.clone()));
-                }
-                if target > voff && target < voff + vlen {
-                    return json_member_key_at(v, voff, target);
-                }
-                at = voff + vlen;
-            }
-            None
-        }
-        Json::Array(items) => {
-            for (i, v) in items.iter().enumerate() {
-                let vlen = v.jsonb_len() as i64;
-                if at == target {
-                    return Some(Value::Integer(i as i64));
-                }
-                if target > at && target < at + vlen {
-                    return json_member_key_at(v, at, target);
-                }
-                at += vlen;
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-/// A node's location in the document's JSONB blob, threaded through the
-/// `json_tree` walk: `value_off` is the node's own element offset, and `id` is
-/// the offset SQLite reports for it — its *key* node when the node is an object
-/// member, else `value_off` itself.
-#[derive(Clone, Copy)]
-struct JsonbPos {
-    value_off: i64,
-    id: i64,
-}
-
-/// `json_tree`: emit `node` then recurse depth-first into its children. Each
-/// child's id is its own JSONB byte offset (computed via [`JsonbPos`]), and its
-/// `parent` is this node's id.
-fn json_tree_walk(
-    node: &Json,
-    key: Option<Value>,
-    fullkey: &str,
-    path: &str,
-    pos: JsonbPos,
-    parent: Option<i64>,
-    rows: &mut Vec<Vec<Value>>,
-) {
-    use Json;
-    json_emit_node(node, key, fullkey, path, pos.id, parent, rows);
-    let body = pos.value_off + node.jsonb_header_bytes() as i64;
-    match node {
-        Json::Object(members) => {
-            let mut at = body;
-            for (k, kraw, v) in members {
-                let key_off = at;
-                let val_off = at + str_prov_jsonb_len(k, kraw) as i64;
-                let child = push_path_key_prov(fullkey, k, kraw);
-                json_tree_walk(
-                    v,
-                    Some(text_out(k.clone())),
-                    &child,
-                    fullkey,
-                    JsonbPos {
-                        value_off: val_off,
-                        id: key_off,
-                    },
-                    Some(pos.id),
-                    rows,
-                );
-                at = val_off + v.jsonb_len() as i64;
-            }
-        }
-        Json::Array(items) => {
-            let mut at = body;
-            for (i, v) in items.iter().enumerate() {
-                let child = alloc::format!("{fullkey}[{i}]");
-                json_tree_walk(
-                    v,
-                    Some(Value::Integer(i as i64)),
-                    &child,
-                    fullkey,
-                    JsonbPos {
-                        value_off: at,
-                        id: at,
-                    },
-                    Some(pos.id),
-                    rows,
-                );
-                at += v.jsonb_len() as i64;
-            }
-        }
-        _ => {}
-    }
-}
-
 // ---------------------------------------------------------------------
-// json_each / json_tree over a JSONB blob that is not well formed: json.c's
-// cursor walks the blob node by node (jsonEachFilter / jsonEachNext /
-// jsonEachColumn), so the rows before a malformed node are returned and the
+// json_each / json_tree: json.c's cursor walks the document's JSONB node
+// by node (jsonEachFilter / jsonEachNext / jsonEachColumn), so over a
+// damaged blob the rows before a malformed node are returned and the
 // error surfaces only when the walk (or a column) reaches it.
 // ---------------------------------------------------------------------
 
@@ -3171,20 +2439,15 @@ fn malformed() -> crate::error::Error {
 }
 
 impl JsonbWalk {
-    /// `jsonEachFilter` for a damaged JSONB document (see
-    /// [`super::json_blob`]), rooted at `path` (which starts with `$`).
-    /// `None` when the document is not such a blob (the materialized rows
-    /// of [`json_tvf_rows`] apply).
-    pub(crate) fn for_malformed(
+    /// `jsonEachFilter` over the JSONB `blob` (the document, as
+    /// `jsonParseFuncArg` reads it), rooted at `path` (which starts with
+    /// `$`).
+    pub(crate) fn new(
         recursive: bool,
         jsonb: bool,
-        doc: &Value,
+        blob: Vec<u8>,
         path: Option<&str>,
-    ) -> crate::error::Result<Option<JsonbWalk>> {
-        let Some(b) = super::json_blob::damaged_jsonb(doc) else {
-            return Ok(None);
-        };
-        let blob = b.to_vec();
+    ) -> crate::error::Result<JsonbWalk> {
         let mut w = JsonbWalk {
             recursive,
             jsonb,
@@ -3218,7 +2481,7 @@ impl JsonbWalk {
                         }
                         i = found;
                     }
-                    Err(super::json_blob::LookupErr::NotFound) => return Ok(Some(w)),
+                    Err(super::json_blob::LookupErr::NotFound) => return Ok(w),
                     Err(_) => {
                         return Err(crate::error::Error::Error(alloc::format!(
                             "bad JSON path: {}",
@@ -3244,7 +2507,7 @@ impl JsonbWalk {
                 n_path: 0,
             });
         }
-        Ok(Some(w))
+        Ok(w)
     }
 
     /// `jsonEachEof`.

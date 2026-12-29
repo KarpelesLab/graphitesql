@@ -1,14 +1,16 @@
-//! json.c's own walks over a JSONB blob, for the blobs `jsonArgIsJsonb`
-//! takes as JSONB although they are not well formed (`jsonbValidityCheck`
-//! fails), which the tree model ([`super::json::Json`]) cannot represent.
+//! json.c's JSONB machinery, behind the JSON SQL functions: the text to
+//! JSONB translation (`jsonTranslateTextToBlob` / `jsonConvertTextToBlob`),
+//! the renderings back to text (`jsonTranslateBlobToText`, pretty
+//! printing), path lookups (`jsonLookupStep`), node returns
+//! (`jsonReturnFromBlob`) and the in-place editors.
 //!
-//! SQLite never decodes such a blob as a whole: it renders it to text
-//! (`jsonTranslateBlobToText`), looks paths up in it (`jsonLookupStep`) and
-//! returns its nodes (`jsonReturnFromBlob`) node by node, each of which is
-//! lenient in its own way — a header whose payload is not what its type
-//! says is often copied through as is, and only some damage is reported as
-//! `malformed JSON`. The functions here are those walks, so that a damaged
-//! blob gives SQLite's result; well-formed JSONB keeps the tree model.
+//! As in SQLite, a document argument is turned into JSONB once
+//! (`jsonParseFuncArg`: a blob `jsonArgIsJsonb` takes is used as is, any
+//! other value's text is converted) and every function works on those
+//! bytes. A blob that is JSONB to `jsonArgIsJsonb` but not well formed is
+//! walked the same way, node by node, each walk lenient in its own way —
+//! a header whose payload is not what its type says is often copied
+//! through as is, and only some damage is reported as `malformed JSON`.
 
 use super::json::{
     JSON_MAX_DEPTH, JSONB_ARRAY, JSONB_FALSE, JSONB_FLOAT, JSONB_FLOAT5, JSONB_INT, JSONB_INT5,
@@ -17,22 +19,9 @@ use super::json::{
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
-
-/// The blob of `v` when it is JSONB to SQLite (`jsonArgIsJsonb`) but not to
-/// the tree decoder: the argument these walks serve.
-pub(crate) fn damaged_jsonb(v: &Value) -> Option<&[u8]> {
-    match v {
-        Value::Blob(b)
-            if jsonb_arg_is_jsonb(b)
-                && super::json::jsonb_validity_check(b, 0, b.len(), 1) != 0 =>
-        {
-            Some(b)
-        }
-        _ => None,
-    }
-}
 
 fn malformed() -> Error {
     Error::Error("malformed JSON".into())
@@ -380,7 +369,7 @@ pub(crate) fn text5_to_json(z: &[u8]) -> Vec<u8> {
     o.buf
 }
 
-/// The JSON text of a whole damaged blob (`jsonReturnParse` /
+/// The JSON text of a whole blob (`jsonReturnParse` /
 /// `jsonReturnTextJsonFromBlob`), or the error it reports.
 pub(crate) fn blob_text(b: &[u8]) -> Result<Vec<u8>> {
     let mut out = JsonOut::default();
@@ -999,6 +988,8 @@ struct TextToBlob<'a> {
     out: Vec<u8>,
     depth: usize,
     i_err: usize,
+    /// `hasNonstd`: the text used a JSON5 extension.
+    has_nonstd: bool,
 }
 
 impl TextToBlob<'_> {
@@ -1087,7 +1078,11 @@ impl TextToBlob<'_> {
             let c = self.at(i);
             match c {
                 b'{' | b'[' => return self.container(i, c == b'{', n_json),
-                b'"' | b'\'' => return self.string(i),
+                b'"' => return self.string(i),
+                b'\'' => {
+                    self.has_nonstd = true;
+                    return self.string(i);
+                }
                 b't' | b'f' | b'n' => {
                     let (word, t): (&[u8], u8) = match c {
                         b't' => (b"true", JSONB_TRUE),
@@ -1131,6 +1126,7 @@ impl TextToBlob<'_> {
                     let j = self.ws5(i);
                     if j > 0 {
                         i += j;
+                        self.has_nonstd = true;
                     } else {
                         self.i_err = i;
                         return -1;
@@ -1166,6 +1162,7 @@ impl TextToBlob<'_> {
             } else {
                 self.out.push(JSONB_NULL);
             }
+            self.has_nonstd = true;
             return (i + nn) as i64;
         }
         self.i_err = i;
@@ -1194,6 +1191,9 @@ impl TextToBlob<'_> {
                 if x <= 0 {
                     if x == -2 {
                         j = self.i_err;
+                        if self.out.len() != start {
+                            self.has_nonstd = true;
+                        }
                         break;
                     }
                     // json_parse_label_identifier
@@ -1265,6 +1265,9 @@ impl TextToBlob<'_> {
                 if x <= 0 {
                     if x == -3 {
                         j = self.i_err;
+                        if self.out.len() != start {
+                            self.has_nonstd = true;
+                        }
                         break;
                     }
                     if x != -1 {
@@ -1345,6 +1348,7 @@ impl TextToBlob<'_> {
                 }
             }
             append_node(&mut self.out, op, k - j, Some(&self.z[j..k]));
+            self.has_nonstd = true;
             Some(k)
         } else {
             if x != -1 {
@@ -1393,11 +1397,13 @@ impl TextToBlob<'_> {
                         && self.at(j + 2).is_ascii_hexdigit())
                 {
                     op = JSONB_TEXT5;
+                    self.has_nonstd = true;
                 } else if c == b'\r' {
                     if self.at(j + 1) == b'\n' {
                         j += 1;
                     }
                     op = JSONB_TEXT5;
+                    self.has_nonstd = true;
                 } else {
                     self.i_err = j;
                     return -1;
@@ -1408,6 +1414,7 @@ impl TextToBlob<'_> {
                     return -1;
                 }
                 op = JSONB_TEXT5;
+                self.has_nonstd = true;
             } else if c == b'"' {
                 op = JSONB_TEXT5;
             }
@@ -1425,16 +1432,21 @@ impl TextToBlob<'_> {
         let mut seen_e = false;
         let c = self.at(i);
         let j;
+        if c == b'+' {
+            self.has_nonstd = true;
+        }
         'finish: {
             if c == b'.' {
                 if !digit(self, i + 1) {
                     self.i_err = i;
                     return -1;
                 }
+                self.has_nonstd = true;
                 t = 0x03;
             } else if c <= b'0' {
                 if c == b'0' {
                     if matches!(self.at(i + 1), b'x' | b'X') && xdigit(self, i + 2) {
+                        self.has_nonstd = true;
                         t = 0x01;
                         let mut k = i + 3;
                         while xdigit(self, k) {
@@ -1455,6 +1467,7 @@ impl TextToBlob<'_> {
                                 .get(i + 1..i + 4)
                                 .is_some_and(|w| w.eq_ignore_ascii_case(b"inf"))
                         {
+                            self.has_nonstd = true;
                             if c == b'-' {
                                 append_node(&mut self.out, JSONB_FLOAT, 6, Some(b"-9e999"));
                             } else {
@@ -1467,6 +1480,7 @@ impl TextToBlob<'_> {
                             return (i + if long { 9 } else { 4 }) as i64;
                         }
                         if self.at(i + 1) == b'.' {
+                            self.has_nonstd = true;
                             t |= 0x01;
                         } else {
                             self.i_err = i;
@@ -1477,6 +1491,7 @@ impl TextToBlob<'_> {
                             self.i_err = i + 1;
                             return -1;
                         } else if matches!(self.at(i + 2), b'x' | b'X') && xdigit(self, i + 3) {
+                            self.has_nonstd = true;
                             t |= 0x01;
                             let mut k = i + 4;
                             while xdigit(self, k) {
@@ -1508,6 +1523,7 @@ impl TextToBlob<'_> {
                 if c == b'e' || c == b'E' {
                     if self.at(k - 1) < b'0' {
                         if self.at(k - 1) == b'.' && k >= i + 2 && digit(self, k - 2) {
+                            self.has_nonstd = true;
                             t |= 0x01;
                         } else {
                             self.i_err = k;
@@ -1536,6 +1552,7 @@ impl TextToBlob<'_> {
             }
             if self.at(k - 1) < b'0' {
                 if self.at(k - 1) == b'.' && k >= i + 2 && digit(self, k - 2) {
+                    self.has_nonstd = true;
                     t |= 0x01;
                 } else {
                     self.i_err = k;
@@ -1557,17 +1574,30 @@ impl TextToBlob<'_> {
 /// damaged blob, whatever JSONB the translation produced before it
 /// stopped.
 pub(crate) fn text_to_blob(text: &[u8]) -> Vec<u8> {
+    let z = nul_terminated(text);
+    let mut t = TextToBlob::new(&z);
+    t.step(0);
+    t.out
+}
+
+/// `text` with the NUL terminator the translation reads up to.
+fn nul_terminated(text: &[u8]) -> Vec<u8> {
     let mut z = Vec::with_capacity(text.len() + 1);
     z.extend_from_slice(text);
     z.push(0);
-    let mut t = TextToBlob {
-        z: &z,
-        out: Vec::new(),
-        depth: 0,
-        i_err: 0,
-    };
-    t.step(0);
-    t.out
+    z
+}
+
+impl<'a> TextToBlob<'a> {
+    fn new(z: &'a [u8]) -> Self {
+        TextToBlob {
+            z,
+            out: Vec::with_capacity(z.len()),
+            depth: 0,
+            i_err: 0,
+            has_nonstd: false,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1580,35 +1610,40 @@ pub(crate) fn text_to_blob(text: &[u8]) -> Vec<u8> {
 /// error is already pending). Returns an error raised right away (into
 /// the function context: an aggregate step fails with it).
 pub(crate) fn append_sql_value(out: &mut JsonOut, val: &Value, subtype: bool) -> Option<Error> {
-    if let Some(b) = damaged_jsonb(val) {
-        let was_deep = out.too_deep;
-        translate_to_text(b, 0, out, &mut 0);
-        if out.too_deep && !was_deep {
-            return Some(Error::Error("JSON nested too deep".into()));
+    match val {
+        Value::Null => out.buf.extend_from_slice(b"null"),
+        Value::Integer(i) => {
+            use core::fmt::Write as _;
+            let mut s = String::new();
+            let _ = write!(s, "{i}");
+            out.buf.extend_from_slice(s.as_bytes());
         }
-        return None;
-    }
-    let r = match val {
-        Value::Blob(b) if !jsonb_arg_is_jsonb(b) => {
-            Err(Error::Error("JSON cannot hold BLOB values".into()))
-        }
-        _ => super::json_value_arg(val, subtype),
-    };
-    match r {
-        Ok(j) => {
-            out.buf
-                .extend_from_slice(&super::json::text_bytes(&j.serialize()));
-            None
-        }
-        Err(e) => {
-            if out.has_err() {
-                None
-            } else {
-                out.err = Some(e.clone());
-                Some(e)
+        Value::Text(t) if subtype => out.buf.extend_from_slice(t.as_bytes()),
+        Value::Text(t) => append_string(&mut out.buf, t.as_bytes()),
+        Value::Blob(b) if jsonb_arg_is_jsonb(b) => {
+            let was_deep = out.too_deep;
+            translate_to_text(b, 0, out, &mut 0);
+            if out.too_deep && !was_deep {
+                return Some(Error::Error("JSON nested too deep".into()));
             }
         }
+        Value::Blob(_) => {
+            if !out.has_err() {
+                let e = Error::Error("JSON cannot hold BLOB values".into());
+                out.err = Some(e.clone());
+                return Some(e);
+            }
+        }
+        // `%!0.17g`.
+        Value::Real(r) if r.is_infinite() => {
+            out.buf
+                .extend_from_slice(if *r < 0.0 { b"-9.0e+999" } else { b"9.0e+999" })
+        }
+        Value::Real(r) => out
+            .buf
+            .extend_from_slice(crate::func::ops::format_real(*r).as_bytes()),
     }
+    None
 }
 
 /// `jsonAppendString` of the SQL text `s` (an object label).
@@ -1790,7 +1825,7 @@ impl GroupText {
 }
 
 // ---------------------------------------------------------------------
-// The SQL functions over a damaged document
+// The SQL functions over a JSONB document
 // ---------------------------------------------------------------------
 
 /// `sqlite3_value_text` of a path argument: the model text (for messages)
@@ -1820,7 +1855,7 @@ pub(crate) enum ExtractMode {
     Sql,
 }
 
-/// `jsonExtractFunc` over the damaged JSONB `b` (`json_extract`,
+/// `jsonExtractFunc` over the JSONB `b` (`json_extract`,
 /// `jsonb_extract`, `->`, `->>`).
 pub(crate) fn extract(b: &[u8], paths: &[Value], mode: ExtractMode) -> Result<Value> {
     let ab_path = matches!(mode, ExtractMode::Json | ExtractMode::Sql);
@@ -2409,43 +2444,75 @@ fn blob_overwrite(out: &mut [u8], ins: &[u8], d: usize) -> bool {
 /// `jsonConvertTextToBlob`: the JSONB of the JSON text `text`, or `None`
 /// when it is malformed.
 pub(crate) fn convert_text_to_blob(text: &[u8]) -> Option<Vec<u8>> {
-    let mut z = Vec::with_capacity(text.len() + 1);
-    z.extend_from_slice(text);
-    z.push(0);
-    let mut t = TextToBlob {
-        z: &z,
-        out: Vec::new(),
-        depth: 0,
-        i_err: 0,
-    };
+    parse_text(text).ok().map(|p| p.blob)
+}
+
+/// A JSON text converted to JSONB (`jsonConvertTextToBlob`).
+pub(crate) struct ParsedText {
+    pub(crate) blob: Vec<u8>,
+    /// `hasNonstd`: the text used JSON5 extensions.
+    pub(crate) has_nonstd: bool,
+}
+
+/// `jsonConvertTextToBlob`: the JSONB of the JSON text `text` (read up to
+/// its first NUL), or the byte offset of the syntax error (`iErr`).
+pub(crate) fn parse_text(text: &[u8]) -> core::result::Result<ParsedText, usize> {
+    let z = nul_terminated(text);
+    let mut t = TextToBlob::new(&z);
     let i = t.step(0);
     if i <= 0 {
-        return None;
+        return Err(t.i_err);
     }
     let mut i = t.spaces(i as usize);
     if t.at(i) != 0 {
         i += t.ws5(i);
         if t.at(i) != 0 {
-            return None;
+            return Err(i);
         }
+        t.has_nonstd = true;
     }
-    Some(t.out)
+    Ok(ParsedText {
+        blob: t.out,
+        has_nonstd: t.has_nonstd,
+    })
 }
 
-/// `jsonParseFuncArg`: the JSONB of a document argument (`None` for NULL).
-fn doc_blob(v: &Value) -> Result<Option<Vec<u8>>> {
+/// `sqlite3_value_text` of a non-NULL argument: its bytes (all of them,
+/// embedded NULs included, as `sqlite3_value_bytes` counts them).
+pub(crate) fn arg_text(v: &Value) -> Cow<'_, [u8]> {
+    match v {
+        Value::Text(t) => Cow::Borrowed(t.as_bytes()),
+        Value::Blob(b) => Cow::Borrowed(b),
+        Value::Integer(i) => Cow::Owned(alloc::format!("{i}").into_bytes()),
+        Value::Null => Cow::Borrowed(&[]),
+        other => Cow::Owned(crate::func::ops::to_text(other).into_bytes()),
+    }
+}
+
+/// `jsonParseFuncArg`: the JSONB of a document argument (`None` for NULL)
+/// — a blob `jsonArgIsJsonb` takes as is, anything else its text
+/// converted (`jsonConvertTextToBlob`), `malformed JSON` when it does not
+/// parse.
+pub(crate) fn doc_arg(v: &Value) -> Result<Option<Cow<'_, [u8]>>> {
     match v {
         Value::Null => Ok(None),
-        Value::Blob(b) if jsonb_arg_is_jsonb(b) => Ok(Some(b.clone())),
+        Value::Blob(b) if jsonb_arg_is_jsonb(b) => Ok(Some(Cow::Borrowed(b))),
         other => {
-            let z = super::json::jtext(other);
-            let zb = super::json::text_bytes(&z);
-            if zb.is_empty() {
+            let z = arg_text(other);
+            if z.is_empty() {
                 return Err(malformed());
             }
-            convert_text_to_blob(&zb).map(Some).ok_or_else(malformed)
+            match parse_text(&z) {
+                Ok(p) => Ok(Some(Cow::Owned(p.blob))),
+                Err(_) => Err(malformed()),
+            }
         }
     }
+}
+
+/// [`doc_arg`], owned (for the editors).
+fn doc_blob(v: &Value) -> Result<Option<Vec<u8>>> {
+    Ok(doc_arg(v)?.map(Cow::into_owned))
 }
 
 /// `jsonFunctionArgToBlob`: the JSONB of a value argument.
@@ -2807,7 +2874,7 @@ fn pretty_text(b: &[u8], i: usize, out: &mut JsonOut, indent: &[u8], level: &mut
     }
 }
 
-/// `jsonPrettyFunc` over a damaged blob; `indent` is the INDENT argument
+/// `jsonPrettyFunc` over the JSONB `b`; `indent` is the INDENT argument
 /// (`None`: four spaces).
 pub(crate) fn pretty(b: &[u8], indent: Option<&Value>) -> Result<Value> {
     let ind = match indent.and_then(path_arg) {
@@ -2817,4 +2884,116 @@ pub(crate) fn pretty(b: &[u8], indent: Option<&Value>) -> Result<Value> {
     let mut out = JsonOut::default();
     pretty_text(b, 0, &mut out, &ind, &mut 0);
     Ok(text_value(out.finish()?))
+}
+
+// ---------------------------------------------------------------------
+// The SQL functions' entry points (jsonParseFuncArg + the walks above)
+// ---------------------------------------------------------------------
+
+/// `json(X)` / `jsonb(X)` (`jsonRemoveFunc` with one argument).
+pub(crate) fn json_fn(v: &Value, jsonb: bool) -> Result<Value> {
+    match doc_arg(v)? {
+        None => Ok(Value::Null),
+        Some(Cow::Owned(b)) if jsonb => Ok(Value::Blob(b)),
+        Some(b) => json_func(&b, jsonb),
+    }
+}
+
+/// `json_type(X [, PATH])` (`jsonTypeFunc`).
+pub(crate) fn json_type_fn(v: &[Value]) -> Result<Value> {
+    match doc_arg(&v[0])? {
+        None => Ok(Value::Null),
+        Some(b) => json_type(&b, v.get(1)),
+    }
+}
+
+/// `json_array_length(X [, PATH])` (`jsonArrayLengthFunc`).
+pub(crate) fn json_array_length_fn(v: &[Value]) -> Result<Value> {
+    match doc_arg(&v[0])? {
+        None => Ok(Value::Null),
+        Some(b) => json_array_length(&b, v.get(1)),
+    }
+}
+
+/// `json_extract` / `jsonb_extract` / `->` / `->>` (`jsonExtractFunc`);
+/// `paths` holds at least one path.
+pub(crate) fn extract_fn(doc: &Value, paths: &[Value], mode: ExtractMode) -> Result<Value> {
+    match doc_arg(doc)? {
+        None => Ok(Value::Null),
+        Some(b) => extract(&b, paths, mode),
+    }
+}
+
+/// Whether `json_extract(X, PATH)` returns a container (and so carries
+/// the JSON subtype).
+pub(crate) fn extract_is_container_fn(doc: &Value, p: &Value) -> bool {
+    match doc_arg(doc) {
+        Ok(Some(b)) => extract_is_container(&b, p),
+        _ => false,
+    }
+}
+
+/// `json_pretty(X [, INDENT])` (`jsonPrettyFunc`).
+pub(crate) fn pretty_fn(v: &[Value]) -> Result<Value> {
+    match doc_arg(&v[0])? {
+        None => Ok(Value::Null),
+        Some(b) => pretty(&b, v.get(1)),
+    }
+}
+
+/// `json_quote(X)` (`jsonQuoteFunc`); `subtype`: X carries the JSON
+/// subtype.
+pub(crate) fn quote_fn(v: &Value, subtype: bool) -> Result<Value> {
+    let mut out = JsonOut::default();
+    if let Some(e) = append_sql_value(&mut out, v, subtype) {
+        return Err(e);
+    }
+    Ok(text_value(out.finish()?))
+}
+
+/// `json_valid(X [, FLAGS])` (`jsonValidFunc`), FLAGS already checked.
+pub(crate) fn valid_fn(v: &Value, flags: i64) -> Value {
+    match v {
+        Value::Null => Value::Null,
+        Value::Blob(b) if jsonb_arg_is_jsonb(b) => Value::Integer(
+            (flags & 0x04 != 0
+                || (flags & 0x08 != 0 && super::json::jsonb_validity_check(b, 0, b.len(), 1) == 0))
+                as i64,
+        ),
+        other => {
+            if flags & 0x03 == 0 {
+                return Value::Integer(0);
+            }
+            let z = arg_text(other);
+            let ok = !z.is_empty()
+                && matches!(parse_text(&z), Ok(p) if flags & 0x02 != 0 || !p.has_nonstd);
+            Value::Integer(ok as i64)
+        }
+    }
+}
+
+/// `json_error_position(X)` (`jsonErrorFunc`).
+pub(crate) fn error_position_fn(v: &Value) -> Value {
+    match v {
+        Value::Null => Value::Null,
+        Value::Blob(b) if jsonb_arg_is_jsonb(b) => {
+            Value::Integer(super::json::jsonb_validity_check(b, 0, b.len(), 1) as i64)
+        }
+        other => {
+            let z = arg_text(other);
+            match parse_text(&z) {
+                Ok(_) => Value::Integer(0),
+                Err(i_err) => {
+                    // The byte offset as a character offset.
+                    let n = z
+                        .iter()
+                        .take(i_err)
+                        .take_while(|&&c| c != 0)
+                        .filter(|&&c| c & 0xc0 != 0x80)
+                        .count();
+                    Value::Integer(n as i64 + 1)
+                }
+            }
+        }
+    }
 }

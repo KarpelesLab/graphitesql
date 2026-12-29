@@ -102,11 +102,14 @@ fn numbers() {
         text(&c, "SELECT json('0x7FFFFFFFFFFFFFFF')"),
         "9223372036854775807"
     );
-    // A hex value is an integer SQL value (wrapping modulo 2^64), matching
-    // sqlite (`0xFFFF…FFFF` extracts to -1).
+    // A hex value past i64 is a REAL SQL value, as in sqlite 3.55
+    // (`0xFFFF…FFFF` extracts to 1.8446744073709552e19).
     assert_eq!(
-        int(&c, "SELECT json_extract('[0xFFFFFFFFFFFFFFFF]','$[0]')"),
-        -1
+        text(
+            &c,
+            "SELECT CAST(json_extract('[0xFFFFFFFFFFFFFFFF]','$[0]') AS TEXT)"
+        ),
+        "1.8446744073709552e+19"
     );
 }
 
