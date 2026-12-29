@@ -414,7 +414,8 @@ fn corrupted_wal_sidecar() {
 //
 // Knobs (all optional):
 // - `GSQL_FUZZ_SEED`    — first seed (default 1)
-// - `GSQL_FUZZ_ITERS`   — number of trials (default 300)
+// - `GSQL_FUZZ_ITERS`   — number of trials (default 300; unbounded when only
+//                         `GSQL_FUZZ_SECS` is set)
 // - `GSQL_FUZZ_THREADS` — worker threads (default 4)
 // - `GSQL_FUZZ_OUT`     — directory to write minimized corrupt databases to;
 //                         when set, findings are recorded instead of failing
@@ -512,6 +513,21 @@ fn campaign_bases() -> Vec<Vec<u8>> {
              CREATE TRIGGER str AFTER INSERT ON s BEGIN UPDATE s SET n = n + 1 WHERE id = new.id; END;
              BEGIN; {small} COMMIT;
              DELETE FROM s WHERE id % 4 = 0;"
+        )),
+        // WAL mode with incremental auto-vacuum: the workload's writes go
+        // through WAL frames, checkpoints and the incremental vacuum.
+        build_from(&format!(
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
+             CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, v TEXT);
+             CREATE INDEX ik ON t(k);
+             CREATE TABLE big(b BLOB);
+             CREATE TABLE w(k TEXT PRIMARY KEY, g INT, b BLOB, v TEXT);
+             BEGIN; {rows} COMMIT;
+             INSERT INTO t(k, v) SELECT value % 7, 'val' || value FROM generate_series(1, 300);
+             INSERT INTO big VALUES (zeroblob(30000)), (replace(hex(zeroblob(4500)), '0', 'ab'));
+             DELETE FROM w WHERE g % 3 = 1;
+             DELETE FROM t WHERE id % 5 = 0;"
         )),
     ]
 }
@@ -712,6 +728,15 @@ fn workload_ex(bytes: &[u8], path: &str, feats: &mut Vec<u64>) -> Result<(), Str
             "CREATE INDEX IF NOT EXISTS newidx ON t(v)",
             "DROP INDEX IF EXISTS wg",
             "UPDATE w NOT INDEXED SET b = zeroblob(600) WHERE g = 2",
+            "UPDATE big SET b = b || x'00'",
+            "SAVEPOINT sp",
+            "DELETE FROM w WHERE g < 6",
+            "INSERT INTO t(k, v) SELECT k + 1, v || v FROM t",
+            "ROLLBACK TO sp",
+            "RELEASE sp",
+            "DELETE FROM big",
+            "PRAGMA incremental_vacuum(5)",
+            "PRAGMA wal_checkpoint(TRUNCATE)",
             "PRAGMA integrity_check",
             "VACUUM",
             "PRAGMA integrity_check",
@@ -884,9 +909,15 @@ fn campaign(guided: bool, default_iters: u64, default_threads: u64) {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let first = env_u64("GSQL_FUZZ_SEED", 1);
-    let iters = env_u64("GSQL_FUZZ_ITERS", default_iters);
-    let threads = env_u64("GSQL_FUZZ_THREADS", default_threads).max(1);
     let secs = env_u64("GSQL_FUZZ_SECS", 0);
+    // With a time limit and no explicit trial count, the time limit alone
+    // bounds the run.
+    let iters = if secs > 0 && std::env::var("GSQL_FUZZ_ITERS").is_err() {
+        u64::MAX - first
+    } else {
+        env_u64("GSQL_FUZZ_ITERS", default_iters)
+    };
+    let threads = env_u64("GSQL_FUZZ_THREADS", default_threads).max(1);
     let measure = guided || std::env::var("GSQL_FUZZ_COV").is_ok();
     let out_dir = std::env::var("GSQL_FUZZ_OUT").ok();
     let trace = std::env::var("GSQL_FUZZ_TRACE").is_ok();
@@ -1001,7 +1032,7 @@ fn campaign(guided: bool, default_iters: u64, default_threads: u64) {
                     // Minimize: drop mutations while the same panic persists.
                     let mut cur = ms.clone();
                     let mut i = 0;
-                    while i < cur.len() {
+                    while i < cur.len() && (secs == 0 || t0.elapsed().as_secs() < secs) {
                         let mut cand = cur.clone();
                         cand.remove(i);
                         if workload(&apply(base, &cand, ps), &path).err().as_deref()
@@ -1106,6 +1137,15 @@ fn campaign_regressions() {
         // landing on the original, and the scan went round forever, where
         // SQLite writes at the cursor (BTREE_SAVEPOSITION).
         ("update-copied-page", 1, vec![CopyPage(4, 21)]),
+        // A freelist trunk (or its successor) that is also a b-tree page:
+        // allocating while that page is being edited read its taken
+        // (empty) buffer.
+        (
+            "wal-freelist-trunk",
+            4,
+            vec![Byte(61440, 193), Bit(110603, 1)],
+        ),
+        ("freelist-trunk-in-tree", 0, vec![Bit(35, 4)]),
     ];
     let path = fuzz_dir().join("regress.db").to_string_lossy().into_owned();
     // With `GSQL_FUZZ_OUT`, write each base and case database there.

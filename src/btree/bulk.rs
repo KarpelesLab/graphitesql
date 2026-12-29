@@ -15,7 +15,7 @@
 
 use super::index_writer::append_index_rcell;
 use super::writer::append_leaf_cell;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::pager::{PageSource, WritePager};
 use crate::util::varint;
 use alloc::vec;
@@ -44,7 +44,7 @@ fn serialize(
         // zeros, so that it can become a freeblock).
         let sz = cell.len().max(4);
         if content < sz || content - sz < ptr_end {
-            return Err(Error::Corrupt("bulk-load page overflow".into()));
+            return Err(crate::fuzzcov::corrupt("bulk-load page overflow".into()));
         }
         content -= sz;
         buf[content..content + cell.len()].copy_from_slice(cell);
@@ -191,7 +191,9 @@ pub fn bulk_load_table(
             break;
         };
         if last_key.is_some_and(|k| k >= rowid) {
-            return Err(Error::Corrupt("bulk-load rows out of order".into()));
+            return Err(crate::fuzzcov::corrupt(
+                "bulk-load rows out of order".into(),
+            ));
         }
         append_leaf_cell(wp, rowid, &rec, &mut cells.bytes)?;
         let len = cells.close_cell();
@@ -303,9 +305,9 @@ pub fn bulk_load_index(
         let prev = *children.last().unwrap_or(&root);
         let sep = flushed
             .pop()
-            .ok_or_else(|| Error::Corrupt("bulk-load leaf bookkeeping".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("bulk-load leaf bookkeeping".into()))?;
         if flushed.is_empty() {
-            return Err(Error::Corrupt("bulk-load leaf bookkeeping".into()));
+            return Err(crate::fuzzcov::corrupt("bulk-load leaf bookkeeping".into()));
         }
         let refs = flushed.refs(flushed.len());
         sink.write(wp, Some(prev), LEAF_INDEX, &refs, None)?;
@@ -383,7 +385,9 @@ fn group_interior(
             // child back from the previous group (it has plenty).
             let (pa, pb) = groups.pop().unwrap_or((0, 0));
             if pb < pa + 2 {
-                return Err(Error::Corrupt("bulk-load interior grouping".into()));
+                return Err(crate::fuzzcov::corrupt(
+                    "bulk-load interior grouping".into(),
+                ));
             }
             // prev = [pa, pb-1] promoting sep pb-1; last = [pb, n-1] with the
             // cell (child pb, sep pb).
@@ -393,7 +397,9 @@ fn group_interior(
         }
     }
     if groups.iter().any(|&(a, b)| a == b) && n > 1 {
-        return Err(Error::Corrupt("bulk-load interior grouping".into()));
+        return Err(crate::fuzzcov::corrupt(
+            "bulk-load interior grouping".into(),
+        ));
     }
     Ok(groups)
 }

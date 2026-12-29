@@ -9,8 +9,9 @@ fn get2(d: &[u8], at: usize) -> usize {
     ((d[at] as usize) << 8) | d[at + 1] as usize
 }
 
+#[cfg_attr(feature = "fuzzcov", track_caller)]
 fn corrupt(what: &str) -> Error {
-    Error::Corrupt(alloc::format!("btree page: {what}"))
+    crate::fuzzcov::corrupt(alloc::format!("btree page: {what}"))
 }
 
 /// Decode a b-tree page-type flag byte.

@@ -219,7 +219,8 @@ fn truncations_and_byte_soup_never_panic() {
 //
 // Knobs (all optional):
 // - `GSQL_FUZZ_SEED`    — first seed (default 1)
-// - `GSQL_FUZZ_ITERS`   — number of seeds to run (default 24)
+// - `GSQL_FUZZ_ITERS`   — number of seeds to run (default 24; unbounded when
+//                         only `GSQL_FUZZ_SECS` is set)
 // - `GSQL_FUZZ_THREADS` — worker threads (default 4)
 // - `GSQL_FUZZ_OUT`     — directory to write minimized findings to; when set,
 //                         findings are recorded instead of failing the test
@@ -466,17 +467,47 @@ impl Gen {
                     "sign",
                     "octet_length",
                     "likely",
+                    "json_quote",
+                    "json_type",
+                    "json_valid",
+                    "date",
+                    "julianday",
+                    "unhex",
+                    "ceil",
+                    "trunc",
+                    "char",
                 ];
                 let f2 = [
-                    "coalesce", "ifnull", "nullif", "instr", "max", "min", "substr", "round",
-                    "ltrim", "printf",
+                    "coalesce",
+                    "ifnull",
+                    "nullif",
+                    "instr",
+                    "max",
+                    "min",
+                    "substr",
+                    "round",
+                    "ltrim",
+                    "printf",
+                    "concat_ws",
+                    "strftime",
+                    "format",
+                    "glob",
+                    "log",
+                    "mod",
+                    "json_extract",
+                    "concat",
+                    "->>",
                 ];
                 let f3 = ["substr", "replace", "iif", "coalesce"];
                 match self.rng.below(3) {
                     0 => format!("{}({})", self.rng.pick(&f1), self.expr(scope, d)),
                     1 => {
                         let f = *self.rng.pick(&f2);
-                        let a = if f == "printf" {
+                        if f == "->>" {
+                            let p = *self.rng.pick(&["'$'", "'$.a'", "'$[0]'", "0", "'a'"]);
+                            return format!("({} ->> {p})", self.expr(scope, d));
+                        }
+                        let a = if f == "printf" || f == "format" {
                             self.rng
                                 .pick(&["'%d'", "'%s'", "'%.2f'", "'%x'"])
                                 .to_string()
@@ -557,10 +588,29 @@ impl Gen {
             if i == 0 {
                 from += &format!("{} AS {alias}", self.tables[ti].name);
             } else {
-                let kind = *self.rng.pick(&[",", " JOIN", " LEFT JOIN", " CROSS JOIN"]);
+                let kind = *self.rng.pick(&[
+                    ",",
+                    " JOIN",
+                    " LEFT JOIN",
+                    " CROSS JOIN",
+                    " JOIN",
+                    " LEFT JOIN",
+                    " RIGHT JOIN",
+                    " FULL JOIN",
+                    " NATURAL JOIN",
+                    " JOIN#USING",
+                ]);
+                if let Some(k) = kind.strip_suffix("#USING") {
+                    // USING a column the two tables share (every table has
+                    // `c0` and `c1`).
+                    let c = self.rng.pick(&["c0", "c1"]);
+                    from += &format!("{k} {} AS {alias} USING ({c})", self.tables[ti].name);
+                    scope.push((alias.clone(), ti));
+                    continue;
+                }
                 from += &format!("{kind} {} AS {alias}", self.tables[ti].name);
                 scope.push((alias.clone(), ti));
-                if kind != "," && kind != " CROSS JOIN" {
+                if kind != "," && kind != " CROSS JOIN" && kind != " NATURAL JOIN" {
                     let on = self.expr(&scope, 1);
                     from += &format!(" ON {on}");
                 }
@@ -857,7 +907,7 @@ fn divergence(stmts: &[String]) -> Option<String> {
 enum Verdict {
     /// Both shells agree.
     Same,
-    /// Too heavy for the oracle: not compared.
+    /// Too heavy for the oracle, or nondeterministic in it: not compared.
     Heavy,
     /// A divergence of this kind.
     Diff(String),
@@ -885,6 +935,15 @@ fn verdict(stmts: &[String]) -> Verdict {
     if ge.contains("panicked at") || gc.is_none() || gc == Some(101) {
         return Verdict::Diff("crash".into());
     }
+    if so != go || se != ge {
+        // A script SQLite itself answers differently from run to run (once
+        // a rowid reaches the largest integer, SQLite picks new rowids at
+        // random; `random()`, `randomblob()`) is not a finding.
+        let (so2, se2, _, st2) = run_shell("sqlite3", &script, Duration::from_secs(5));
+        if st2 || so2 != so || se2 != se {
+            return Verdict::Heavy;
+        }
+    }
     if so != go {
         let mut a: Vec<&str> = so.lines().collect();
         let mut b: Vec<&str> = go.lines().collect();
@@ -902,13 +961,18 @@ fn verdict(stmts: &[String]) -> Verdict {
 }
 
 /// Statement-level delta debugging: drop chunks of statements while the same
-/// kind of divergence persists.
-fn minimize(mut stmts: Vec<String>, kind: &str) -> Vec<String> {
+/// kind of divergence persists. Reduction stops (keeping what it has) once
+/// `deadline` passes: each check of a hang costs the full hang timeout, so an
+/// unbounded reduction could outlast the campaign's time limit by hours.
+fn minimize(mut stmts: Vec<String>, kind: &str, deadline: Instant) -> Vec<String> {
     let mut chunk = stmts.len() / 2;
     while chunk >= 1 {
         let mut i = 0;
         let mut progressed = false;
         while i < stmts.len() {
+            if Instant::now() >= deadline {
+                return stmts;
+            }
             let end = (i + chunk).min(stmts.len());
             let mut cand = stmts.clone();
             cand.drain(i..end);
@@ -923,7 +987,7 @@ fn minimize(mut stmts: Vec<String>, kind: &str) -> Vec<String> {
             chunk /= 2;
         }
     }
-    reduce_exprs(stmts, kind)
+    reduce_exprs(stmts, kind, deadline)
 }
 
 /// Smaller spellings of statement `s`: each parenthesized span made
@@ -989,12 +1053,12 @@ fn shrink_candidates(s: &str) -> Vec<String> {
 
 /// Expression-level reduction of each statement, while the same kind of
 /// divergence persists (bounded: a finding's reduction stays cheap).
-fn reduce_exprs(mut stmts: Vec<String>, kind: &str) -> Vec<String> {
+fn reduce_exprs(mut stmts: Vec<String>, kind: &str, deadline: Instant) -> Vec<String> {
     let mut budget = 200;
     for i in 0..stmts.len() {
         'again: loop {
             for cand in shrink_candidates(&stmts[i]) {
-                if budget == 0 {
+                if budget == 0 || Instant::now() >= deadline {
                     return stmts;
                 }
                 budget -= 1;
@@ -1111,7 +1175,14 @@ fn gen_entry(seed: u64) -> Entry {
     let n_schema = stmts.len();
     let n = 10 + g.rng.below(30);
     for _ in 0..n {
-        stmts.push(g.statement());
+        // Mostly the core statements, some of the mutators' extra ones
+        // (triggers, upserts, RETURNING, views, frames, …).
+        let s = if g.rng.chance(15) {
+            extra_statement(&mut g)
+        } else {
+            g.statement()
+        };
+        stmts.push(s);
     }
     stmts.push("PRAGMA integrity_check;".into());
     Entry {
@@ -1351,7 +1422,42 @@ fn extra_statement(g: &mut Gen) -> String {
     let vals: Vec<String> = (0..t.cols.len()).map(|i| g.col_lit(&t, i)).collect();
     let vals = vals.join(", ");
     let n = g.rng.below(1000);
-    match g.rng.below(14) {
+    match g.rng.below(20) {
+        14 => {
+            // UPDATE … FROM another table.
+            let ti2 = g.rng.below(g.tables.len());
+            let t2 = g.tables[ti2].clone();
+            let scope2 = vec![(t.name.clone(), ti), ("u".to_string(), ti2)];
+            let e2 = g.expr(&scope2, 2);
+            let w2 = g.expr(&scope2, 2);
+            format!(
+                "UPDATE {} SET {c} = {e2} FROM {} AS u WHERE {w2};",
+                t.name, t2.name
+            )
+        }
+        15 => format!(
+            "SELECT v.column1, {e} FROM (VALUES (1), (NULL), ('a'), (2.5)) AS v LEFT JOIN {} ON v.column1 = {}.{c} ORDER BY 1, 2;",
+            t.name, t.name
+        ),
+        16 => format!(
+            "SELECT s.value, count({}.{c}) FROM generate_series(0, {}) AS s LEFT JOIN {} ON {}.{c} = s.value GROUP BY 1 ORDER BY 1;",
+            t.name,
+            g.rng.below(6),
+            t.name,
+            t.name
+        ),
+        17 => format!(
+            "SELECT j.key, j.type, j.atom FROM {}, json_each(json_array({}.{c}, {e})) AS j WHERE {w} ORDER BY 1, 2, 3;",
+            t.name, t.name
+        ),
+        18 => format!(
+            "WITH c(x) AS MATERIALIZED (SELECT {c} FROM {} WHERE {w}) SELECT x, count(*) FROM c JOIN {} ON x IS {}.{c} GROUP BY 1 ORDER BY 1;",
+            t.name, t.name, t.name
+        ),
+        19 => format!(
+            "SELECT {e} FROM {} WHERE {w} UNION SELECT {c} FROM {} EXCEPT SELECT NULL ORDER BY 1;",
+            t.name, t.name
+        ),
         0 => format!(
             "CREATE TRIGGER tr{n} {} {} ON {} BEGIN UPDATE {} SET {c} = {e} WHERE {w}; END;",
             g.rng.pick(&["AFTER", "BEFORE"]),
@@ -1627,9 +1733,15 @@ fn campaign(guided: bool, default_threads: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     use std::sync::{Arc, Mutex};
     let first = env_u64("GSQL_FUZZ_SEED", 1);
-    let iters = env_u64("GSQL_FUZZ_ITERS", 24);
-    let threads = env_u64("GSQL_FUZZ_THREADS", default_threads).max(1);
     let secs = env_u64("GSQL_FUZZ_SECS", 0);
+    // With a time limit and no explicit trial count, the time limit alone
+    // bounds the run.
+    let iters = if secs > 0 && std::env::var("GSQL_FUZZ_ITERS").is_err() {
+        u64::MAX - first
+    } else {
+        env_u64("GSQL_FUZZ_ITERS", 24)
+    };
+    let threads = env_u64("GSQL_FUZZ_THREADS", default_threads).max(1);
     let measure = guided || std::env::var("GSQL_FUZZ_COV").is_ok();
     let out_dir = std::env::var("GSQL_FUZZ_OUT").ok();
     let t0 = Instant::now();
@@ -1671,7 +1783,13 @@ fn campaign(guided: bool, default_threads: u64) {
                         stats[2].fetch_add(1, Relaxed);
                     }
                     Verdict::Diff(kind) => {
-                        let min = minimize(cand.stmts, &kind);
+                        // At most five minutes per finding, and never past
+                        // the campaign's time limit.
+                        let mut deadline = Instant::now() + Duration::from_secs(300);
+                        if secs > 0 {
+                            deadline = deadline.min(t0 + Duration::from_secs(secs));
+                        }
+                        let min = minimize(cand.stmts, &kind, deadline);
                         let script = min.join("\n") + "\n";
                         if let Some(d) = &out_dir {
                             let _ = std::fs::create_dir_all(d);
@@ -1750,6 +1868,6 @@ fn reduce_finding_file() {
         eprintln!("{path}: no divergence");
         return;
     };
-    let min = minimize(stmts, &kind);
+    let min = minimize(stmts, &kind, Instant::now() + Duration::from_secs(3600));
     println!("-- {kind}\n{}", min.join("\n"));
 }

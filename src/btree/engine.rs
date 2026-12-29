@@ -38,8 +38,9 @@ const PTF_LEAF: u8 = 0x08;
 /// `NB`: pages taking part in a balance.
 const NB: usize = 3;
 
+#[cfg_attr(feature = "fuzzcov", track_caller)]
 fn corrupt(what: &str) -> Error {
-    Error::Corrupt(alloc::format!("database disk image is malformed ({what})"))
+    crate::fuzzcov::corrupt(alloc::format!("database disk image is malformed ({what})"))
 }
 
 #[inline]
@@ -459,6 +460,7 @@ impl MemPage {
 
     /// `decodeFlags`.
     fn decode_flags(&mut self, flags: u8) -> Result<()> {
+        cov!(flags);
         let u = self.usable;
         let max_leaf = u - 35;
         let min_leaf = (u - 12) * 32 / 255 - 23;
@@ -713,6 +715,7 @@ impl MemPage {
 
     /// `defragmentPage`.
     fn defragment(&mut self, n_max_frag: i32) -> Result<()> {
+        cov!(n_max_frag == 0);
         let hdr = self.hdr;
         let usable = self.usable;
         let cell_offset = self.cell_offset;
@@ -1189,6 +1192,7 @@ impl Store {
     fn free(&mut self, wp: &mut WritePager, pgno: u32) -> Result<()> {
         wp.set_free_hint(pgno, -1);
         if let Some(i) = self.find(pgno) {
+            cov!();
             let mut p = self.pages.swap_remove(i);
             Self::recycle_ovfl(&mut self.ovfl_pool, &mut p);
             if p.shared.is_none() {
@@ -1271,6 +1275,7 @@ pub(crate) fn fill_in_cell(
             }
         }
         let pg = wp.allocate_page_near(nearby)?;
+        cov!(prior.is_some() as u32 | (auto_vacuum as u32) << 1);
         match prior {
             None => put4(out, n_header + local, pg),
             Some(p) => put4(wp.page_mut(p)?, 0, pg),
@@ -1323,6 +1328,7 @@ fn cell_overflow(info: &CellInfo, cell: &[u8], usable: usize) -> Result<Option<(
 /// The page-freeing half of `clearCellOverflow`: free the `n_ovfl` pages of
 /// the overflow chain starting at `ovfl`.
 fn free_overflow_chain(wp: &mut WritePager, mut ovfl: u32, mut n_ovfl: usize) -> Result<()> {
+    cov!(n_ovfl.min(4));
     while n_ovfl > 0 {
         n_ovfl -= 1;
         if ovfl < 2 || ovfl > wp.page_count() {
@@ -1503,6 +1509,7 @@ impl CellArray {
 
 /// The error of a malformed cell met while balancing.
 #[cold]
+#[cfg_attr(feature = "fuzzcov", track_caller)]
 fn bad_cell() -> Error {
     corrupt("cell past page")
 }
@@ -1784,6 +1791,7 @@ fn copy_node_content(st: &mut Store, from: usize, to: usize) -> Result<()> {
 /// returning the child's page number.
 fn balance_deeper(st: &mut Store, wp: &mut WritePager, root: usize) -> Result<u32> {
     let root_pgno = st.pages[root].pgno;
+    cov!(st.pages[root].data[st.pages[root].hdr]);
     let child_pgno = wp.allocate_page_near(root_pgno)?;
     let child = st.new_raw(wp, child_pgno)?;
     copy_node_content(st, root, child)?;
@@ -1804,6 +1812,7 @@ fn balance_quick(st: &mut Store, wp: &mut WritePager, parent: usize, page: usize
     if st.pages[page].n_cell == 0 {
         return Err(corrupt("balance_quick on empty page"));
     }
+    cov!();
     let pgno_new = wp.allocate_page_near(0)?;
     let new = st.new_page(wp, pgno_new, PTF_INTKEY | PTF_LEAFDATA | PTF_LEAF)?;
     let cell = core::mem::take(&mut st.pages[page].ovfl[0].1);
@@ -2252,6 +2261,7 @@ fn balance_nonroot_cells(
         }
     }
     let n_new = k;
+    cov!(n_old as u32 * 8 + n_new as u32 + leaf_correction as u32 * 64 + leaf_data as u32 * 512);
     // From here on every image is read from `b.bufs`: a sibling only read
     // and now freed (its cells moving to the others) is copied there.
     for i in n_new..n_old {
@@ -2488,6 +2498,7 @@ fn balance(
                 && pp.pgno != 1
                 && pp.n_cell == iidx
         };
+        cov!(quick as u32 | ((ipage == 1) as u32) << 1 | (bulk as u32) << 2);
         if quick {
             balance_quick(st, wp, parent, pix)?;
         } else {
@@ -3379,6 +3390,7 @@ fn delete_inner(st: &mut Store, wp: &mut WritePager, path: &mut Path) -> Result<
     if idx >= st.pages[pix].n_cell {
         return Err(corrupt("cell index past cells"));
     }
+    cov!(was_leaf as u32 | (depth.min(7) as u32) << 1);
     if !was_leaf {
         // Move to the largest entry of the cell's left subtree.
         let p = &st.pages[pix];

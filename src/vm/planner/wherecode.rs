@@ -561,8 +561,9 @@ fn code_equality_term(
 ) -> Result<i32> {
     let x = &w.wc.a[k].p_expr;
     let i_reg = if x.op == TK_EQ || x.op == TK_IS {
-        let r = x.p_right.clone();
-        sqlite3_expr_code_target(p, r.as_deref(), i_target)?
+        // The term's own operand: a subquery coded in it is reused when the
+        // term is coded again (`EP_Subrtn`).
+        sqlite3_expr_code_target(p, x.p_right.as_deref(), i_target)?
     } else if x.op == TK_ISNULL {
         p.v.add_op2(OP_Null, 0, i_target);
         i_target
@@ -1684,6 +1685,19 @@ pub fn sqlite3_where_right_join_loop(
     let mut m_all: Bitmask = 0;
     for lv in &w.levels[..i_level] {
         m_all |= lv.w_loop.mask_self;
+        // A co-routine's result registers are its row: NULL them too.
+        let right = &w.p_tab_list.a[lv.i_from as usize];
+        if right.via_coroutine
+            && let Some(sub) = right.p_select.as_deref()
+        {
+            let n = sub.p_e_list.n_expr();
+            p.v.add_op3(
+                OP_Null,
+                0,
+                right.subq_reg_result,
+                right.subq_reg_result + n - 1,
+            );
+        }
         p.v.add_op1(OP_NullRow, lv.i_tab_cur);
         let i_idx_cur = lv.i_idx_cur;
         if i_idx_cur != 0 {
@@ -1716,7 +1730,9 @@ pub fn sqlite3_where_right_join_loop(
     it.jointype = 0;
     from.a.push(it);
     p.sq.within_rj_subrtn += 1;
-    let sub = sqlite3_where_begin(
+    // `if( pSubWInfo )`: a sub-WHERE that fails on an error recorded while
+    // coding (`whereBeginError`) is skipped, and coding goes on.
+    let sub = match sqlite3_where_begin(
         p,
         &from,
         p_sub_where.as_ref(),
@@ -1725,7 +1741,16 @@ pub fn sqlite3_where_right_join_loop(
         None,
         WHERE_RIGHT_JOIN,
         0,
-    )?;
+    ) {
+        Ok(sub) => sub,
+        Err(Error::Error(_)) if p.select_abort && p.z_err_msg.is_some() => {
+            p.select_abort = false;
+            super::where_::sqlite3_vdbe_explain_pop(p);
+            p.sq.within_rj_subrtn -= 1;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     let i_cur = w.levels[i_level].i_tab_cur;
     p.n_mem += 1;
     let r = p.n_mem;

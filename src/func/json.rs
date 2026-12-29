@@ -830,7 +830,7 @@ pub fn parse(text: &str) -> Option<Json> {
 /// separators, bad tokens in value position, and unterminated strings.
 pub fn parse_with_error_position(text: &str) -> Result<Json, usize> {
     let mut p = Parser {
-        bytes: text.as_bytes(),
+        bytes: until_nul(text.as_bytes()),
         pos: 0,
         depth: 0,
     };
@@ -851,6 +851,17 @@ pub fn parse_with_error_position(text: &str) -> Result<Json, usize> {
     }
 }
 
+/// The JSON text of `b`: up to its first NUL. SQLite's parser reads the
+/// text as a C string (`jsonConvertTextToBlob` stops at a zero byte after the
+/// value), so `'7' || x'00'` is the JSON `7`, while a NUL inside a value
+/// still truncates it into an error.
+fn until_nul(b: &[u8]) -> &[u8] {
+    match b.iter().position(|&c| c == 0) {
+        Some(n) => &b[..n],
+        None => b,
+    }
+}
+
 /// Validate that `text` is well-formed *strict* RFC-8259 JSON (no JSON5
 /// extensions). `json_valid(X)` (the 1-argument form) is restricted to strict
 /// JSON in sqlite, whereas the JSON *functions* (`json`, `json_extract`, …)
@@ -858,7 +869,7 @@ pub fn parse_with_error_position(text: &str) -> Result<Json, usize> {
 /// validator so the lenient JSON5 parser is unaffected.
 pub fn is_strict_json(text: &str) -> bool {
     let mut p = StrictParser {
-        b: text.as_bytes(),
+        b: until_nul(text.as_bytes()),
         i: 0,
         depth: 0,
     };
@@ -1896,6 +1907,24 @@ pub(crate) fn text_bytes(s: &str) -> alloc::borrow::Cow<'_, [u8]> {
     alloc::borrow::Cow::Owned(out)
 }
 
+/// The model's text `s` for an error message: its SQL bytes, read as UTF-8
+/// with each invalid sequence replaced (an error message is a `String`;
+/// SQLite's carries the raw bytes, which a UTF-8 reader sees the same way).
+pub(crate) fn text_msg(s: &str) -> String {
+    match text_bytes(s) {
+        alloc::borrow::Cow::Borrowed(_) => s.into(),
+        alloc::borrow::Cow::Owned(b) => String::from_utf8_lossy(&b).into_owned(),
+    }
+}
+
+/// `%Q` of the model's text `s` in an error message (`bad JSON path: %Q`):
+/// quoted, with each `'` doubled, up to its first NUL (a C string).
+pub(crate) fn path_q(s: &str) -> String {
+    let m = text_msg(s);
+    let m = m.split('\0').next().unwrap_or_default();
+    alloc::format!("'{}'", m.replace('\'', "''"))
+}
+
 /// The SQL TEXT value of the model's text `s`.
 pub(crate) fn text_out(s: String) -> Value {
     match text_bytes(&s) {
@@ -1930,7 +1959,13 @@ fn json5_unicode_ws(z: &[u8]) -> usize {
 /// legacy behavior SQLite keeps supporting (tag-20240123-a) — the blob's
 /// bytes read as JSON text.
 pub(crate) fn blob_doc(b: &[u8]) -> Option<Json> {
-    Json::from_jsonb(b).or_else(|| parse(&text_in(b)))
+    // `jsonParseFuncArg`: a blob `jsonArgIsJsonb` takes is JSONB, with no
+    // fall-back to its bytes as text (a NULL/true/false header with a
+    // payload is not JSONB, so its bytes are read as text).
+    if jsonb_arg_is_jsonb(b) {
+        return Json::from_jsonb(b).or_else(|| parse(&text_in(b)));
+    }
+    parse(&text_in(b))
 }
 
 /// The `->` / `->>` operators. `doc` is the JSON document, `path_arg` the right
@@ -1952,14 +1987,32 @@ pub fn arrow(doc: &Value, path_arg: &Value, as_text: bool) -> crate::Result<Valu
     let Some(root) = root else {
         return Err(crate::error::Error::Error("malformed JSON".into()));
     };
+    // A NULL path (`zPath==0`) is SQL NULL.
+    if matches!(path_arg, Value::Null) {
+        return Ok(Value::Null);
+    }
     let path = arrow_path(path_arg);
-    // An explicit `$`-rooted path operand must be syntactically valid — sqlite
-    // raises "bad JSON path" for e.g. `-> '$bad'`. A bare key/index operand is
-    // always well-formed (it is wrapped into `$.key` / `$[n]`), so it is not
-    // validated (it may legitimately contain spaces or other characters).
-    if matches!(path_arg, Value::Text(s) if s.starts_with('$')) && !path_is_valid(&path) {
+    // A `[...]` operand is looked up only in an array (jsonLookupStep):
+    // in any other value it is not found, well formed or not.
+    if !matches!(path_arg, Value::Integer(_))
+        && path.starts_with("$[")
+        && !matches!(root, Json::Array(_))
+        && !path_is_valid(&path)
+    {
+        return Ok(Value::Null);
+    }
+    // The path must be well formed — sqlite raises "bad JSON path" (naming
+    // the operand as given) for e.g. `-> '$bad'`, `-> ''` (`$.`) or
+    // `-> '[x]'`; a quoted label always is.
+    if !path_is_valid(&path) {
+        let z = match path_arg {
+            Value::Text(s) => text_in(s.as_bytes()).into_owned(),
+            Value::Blob(b) => text_in(b).into_owned(),
+            o => crate::func::ops::to_text(o),
+        };
         return Err(crate::error::Error::Error(alloc::format!(
-            "bad JSON path: '{path}'"
+            "bad JSON path: {}",
+            path_q(&z)
         )));
     }
     Ok(match navigate(&root, &path) {
@@ -1979,15 +2032,31 @@ pub fn arrow(doc: &Value, path_arg: &Value, as_text: bool) -> crate::Result<Valu
 /// end-relative `$[#-k]`, matching SQLite), a string starting with `$` is used
 /// verbatim, any other string is an object label `$.label`.
 fn arrow_path(v: &Value) -> String {
+    // The abbreviated PATH forms of `->` / `->>` (jsonExtractFunc,
+    // JSON_ABPATH): an INTEGER is `$[N]` (`$[#N]` when negative); text
+    // that is all alphanumerics and `_` (the empty text too) is `$.TEXT`;
+    // `[...]` (three bytes at least) is `$[...]`; anything else is the
+    // quoted label `$."TEXT"`.
     match v {
         Value::Integer(i) if *i < 0 => alloc::format!("$[#-{}]", i.unsigned_abs()),
         Value::Integer(i) => alloc::format!("$[{i}]"),
         Value::Text(s) if s.starts_with('$') => text_in(s.as_bytes()).into_owned(),
-        // A bare key is a single object label, even when it contains `.`/`[`
-        // (sqlite's `-> 'a.b'` is the literal key "a.b", not the nested path
-        // `$.a.b`). Wrap it as a quoted label so the dots are taken literally.
-        Value::Text(s) => alloc::format!("$.\"{}\"", text_in(s.as_bytes())),
-        other => alloc::format!("$.\"{}\"", crate::func::ops::to_text(other)),
+        other => {
+            let z = match other {
+                Value::Text(s) => text_in(s.as_bytes()).into_owned(),
+                Value::Blob(b) => text_in(b).into_owned(),
+                o => crate::func::ops::to_text(o),
+            };
+            // (sqlite3_value_text: a C string.)
+            let z = z.split('\0').next().unwrap_or_default();
+            if z.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                alloc::format!("$.{z}")
+            } else if z.len() >= 3 && z.starts_with('[') && z.ends_with(']') {
+                alloc::format!("${z}")
+            } else {
+                alloc::format!("$.\"{z}\"")
+            }
+        }
     }
 }
 
@@ -2858,6 +2927,20 @@ fn jsonb_payload_size(b: &[u8], i: usize) -> (usize, usize) {
     (n, sz)
 }
 
+/// `jsonFuncArgMightBeBinary`: whether a BLOB value argument has a JSONB
+/// header spanning exactly the blob (a NULL/true/false with a payload has
+/// not); any other BLOB is one JSON cannot hold.
+pub(crate) fn jsonb_might_be_binary(b: &[u8]) -> bool {
+    let Some(&c) = b.first() else {
+        return false;
+    };
+    if c & 0x0f > JSONB_OBJECT {
+        return false;
+    }
+    let (n, sz) = jsonb_payload_size(b, 0);
+    n > 0 && sz + n == b.len() && !(c & 0x0f <= JSONB_FALSE && sz > 0)
+}
+
 /// `jsonArgIsJsonb`: whether a BLOB argument is taken as JSONB (a header
 /// whose size spans exactly the blob) rather than as JSON text.
 pub(crate) fn jsonb_arg_is_jsonb(b: &[u8]) -> bool {
@@ -2873,7 +2956,293 @@ pub(crate) fn jsonb_arg_is_jsonb(b: &[u8]) -> bool {
         && (c & 0x0f > JSONB_FALSE || sz == 0)
         && (sz > 7
             || (c != 0x7b && c != 0x5b && !c.is_ascii_digit())
-            || Json::from_jsonb(b).is_some())
+            || jsonb_validity_check(b, 0, b.len(), 1) == 0)
+}
+
+/// `jsonIsOk[c]`: a byte that needs no escaping inside a JSON string.
+fn json_is_ok(c: u8) -> bool {
+    c >= 0x20 && c != b'"' && c != b'\\'
+}
+
+/// The length of the escape at the start of `z` (a backslash) as
+/// `jsonUnescapeOneChar` consumes it, or `None` when it decodes to
+/// `JSON_INVALID_CHAR`.
+fn jsonb_escape_len(z: &[u8]) -> Option<usize> {
+    let n = z.len();
+    if n < 2 {
+        return None;
+    }
+    match z[1] {
+        b'u' => {
+            if n < 6 {
+                return None;
+            }
+            let hex4 = |at: usize| {
+                z[at..at + 4]
+                    .iter()
+                    .fold(0u32, |v, &c| v * 16 + (c as char).to_digit(16).unwrap_or(0))
+            };
+            let v = hex4(2);
+            if v & 0xfc00 == 0xd800
+                && n >= 12
+                && z[6] == b'\\'
+                && z[7] == b'u'
+                && hex4(8) & 0xfc00 == 0xdc00
+            {
+                Some(12)
+            } else {
+                Some(6)
+            }
+        }
+        b'b' | b'f' | b'n' | b'r' | b't' | b'v' | b'\'' | b'"' | b'/' | b'\\' => Some(2),
+        b'0' => (!(n > 2 && z[2].is_ascii_digit())).then_some(2),
+        b'x' => (n >= 4).then_some(4),
+        0xe2 | b'\r' | b'\n' => {
+            // `jsonBytesToBypass`: a run of escaped line terminators.
+            let mut skip = 0;
+            while skip < n && z[skip] == b'\\' {
+                let at = skip + 1;
+                let k = match z.get(at) {
+                    Some(b'\r') if z.get(at + 1) == Some(&b'\n') => 2,
+                    Some(b'\r' | b'\n') => 1,
+                    Some(0xe2)
+                        if z.get(at + 1) == Some(&0x80)
+                            && matches!(z.get(at + 2), Some(0xa8 | 0xa9)) =>
+                    {
+                        3
+                    }
+                    _ => break,
+                };
+                skip = at + k;
+            }
+            if skip == 0 {
+                None
+            } else if skip == n {
+                Some(n)
+            } else if z[skip] == b'\\' {
+                jsonb_escape_len(&z[skip..]).map(|l| skip + l)
+            } else {
+                // `sqlite3Utf8ReadLimited`: one character (any value).
+                let mut l = 1;
+                if z[skip] >= 0xc0 {
+                    while skip + l < n && l < 4 && z[skip + l] & 0xc0 == 0x80 {
+                        l += 1;
+                    }
+                }
+                Some(skip + l)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `jsonbValidityCheck`: 0 when the JSONB element at `b[i..end]` is well
+/// formed, else the 1-based byte offset of the first problem.
+pub(crate) fn jsonb_validity_check(b: &[u8], i: usize, end: usize, depth: usize) -> usize {
+    if depth > JSON_MAX_DEPTH {
+        return i + 1;
+    }
+    let (n, sz) = jsonb_payload_size(b, i);
+    if n == 0 || i + n + sz != end {
+        return i + 1;
+    }
+    let z = b;
+    let x = z[i] & 0x0f;
+    let digit = |j: usize| z.get(j).is_some_and(|c| c.is_ascii_digit());
+    match x {
+        JSONB_NULL | JSONB_TRUE | JSONB_FALSE => {
+            if n + sz == 1 {
+                0
+            } else {
+                i + 1
+            }
+        }
+        JSONB_INT => {
+            if sz < 1 {
+                return i + 1;
+            }
+            let mut j = i + n;
+            if z[j] == b'-' {
+                j += 1;
+                if sz < 2 {
+                    return i + 1;
+                }
+            }
+            let k = i + n + sz;
+            if z[j] == b'0' && j < k - 1 {
+                return j + 1;
+            }
+            while j < k {
+                if z[j].is_ascii_digit() {
+                    j += 1;
+                } else {
+                    return j + 1;
+                }
+            }
+            0
+        }
+        JSONB_INT5 => {
+            if sz < 3 {
+                return i + 1;
+            }
+            let mut j = i + n;
+            if z[j] == b'-' {
+                if sz < 4 {
+                    return i + 1;
+                }
+                j += 1;
+            }
+            if z[j] != b'0' {
+                return i + 1;
+            }
+            if z[j + 1] != b'x' && z[j + 1] != b'X' {
+                return j + 2;
+            }
+            j += 2;
+            let k = i + n + sz;
+            while j < k {
+                if z[j].is_ascii_hexdigit() {
+                    j += 1;
+                } else {
+                    return j + 1;
+                }
+            }
+            0
+        }
+        JSONB_FLOAT | JSONB_FLOAT5 => {
+            let mut seen = 0u8;
+            if sz < 2 {
+                return i + 1;
+            }
+            let mut j = i + n;
+            let k = j + sz;
+            if z[j] == b'-' {
+                j += 1;
+                if sz < 3 {
+                    return i + 1;
+                }
+            }
+            if z[j] == b'.' {
+                if x == JSONB_FLOAT || !digit(j + 1) {
+                    return j + 1;
+                }
+                j += 2;
+                seen = 1;
+            } else if z[j] == b'0' {
+                if x == JSONB_FLOAT {
+                    if j + 3 > k {
+                        return j + 1;
+                    }
+                    if !matches!(z[j + 1], b'.' | b'e' | b'E') {
+                        return j + 1;
+                    }
+                    j += 1;
+                } else if digit(j + 1) {
+                    return j + 1;
+                }
+            }
+            while j < k {
+                let c = z[j];
+                if c.is_ascii_digit() {
+                } else if c == b'.' {
+                    if seen > 0 {
+                        return j + 1;
+                    }
+                    if x == JSONB_FLOAT && (j == k - 1 || !digit(j + 1)) {
+                        return j + 1;
+                    }
+                    seen = 1;
+                } else if c == b'e' || c == b'E' {
+                    if seen == 2 || j == i + n || (j == i + n + 1 && z[i + n] == b'-') {
+                        return j + 1;
+                    }
+                    if j == k - 1 {
+                        return j + 1;
+                    }
+                    if z[j + 1] == b'+' || z[j + 1] == b'-' {
+                        j += 1;
+                        if j == k - 1 {
+                            return j + 1;
+                        }
+                    }
+                    seen = 2;
+                } else {
+                    return j + 1;
+                }
+                j += 1;
+            }
+            if seen == 0 { i + 1 } else { 0 }
+        }
+        JSONB_TEXT => {
+            let (mut j, k) = (i + n, i + n + sz);
+            while j < k {
+                if !json_is_ok(z[j]) && z[j] != b'\'' {
+                    return j + 1;
+                }
+                j += 1;
+            }
+            0
+        }
+        JSONB_TEXTJ | JSONB_TEXT5 => {
+            let (mut j, k) = (i + n, i + n + sz);
+            while j < k {
+                let c = z[j];
+                if !json_is_ok(c) && c != b'\'' {
+                    if c == b'"' || c <= 0x1f {
+                        if x == JSONB_TEXTJ {
+                            return j + 1;
+                        }
+                    } else if j + 1 >= k {
+                        return j + 1;
+                    } else if b"\"\\/bfnrt".contains(&z[j + 1]) {
+                        j += 1;
+                    } else if z[j + 1] == b'u' {
+                        if j + 5 >= k || !z[j + 2..j + 6].iter().all(u8::is_ascii_hexdigit) {
+                            return j + 1;
+                        }
+                        j += 1;
+                    } else if x != JSONB_TEXT5 {
+                        return j + 1;
+                    } else {
+                        match jsonb_escape_len(&z[j..k]) {
+                            Some(l) => j += l - 1,
+                            None => return j + 1,
+                        }
+                    }
+                }
+                j += 1;
+            }
+            0
+        }
+        JSONB_TEXTRAW => 0,
+        JSONB_ARRAY | JSONB_OBJECT => {
+            let (mut j, k) = (i + n, i + n + sz);
+            let mut cnt = 0u32;
+            while j < k {
+                let (n2, sz2) = jsonb_payload_size(z, j);
+                if n2 == 0 || j + n2 + sz2 > k {
+                    return j + 1;
+                }
+                if x == JSONB_OBJECT && cnt & 1 == 0 {
+                    let t = z[j] & 0x0f;
+                    if !(JSONB_TEXT..=JSONB_TEXTRAW).contains(&t) {
+                        return j + 1;
+                    }
+                }
+                let sub = jsonb_validity_check(z, j, j + n2 + sz2, depth + 1);
+                if sub != 0 {
+                    return sub;
+                }
+                cnt += 1;
+                j += n2 + sz2;
+            }
+            if x == JSONB_OBJECT && cnt & 1 != 0 {
+                return j + 1;
+            }
+            0
+        }
+        _ => i + 1,
+    }
 }
 
 /// `jsonbType[]`.

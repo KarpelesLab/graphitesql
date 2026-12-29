@@ -11,7 +11,12 @@
 //! - the planner records the candidate loops, the chosen loop of each join
 //!   level (index choice and join order), automatic indexes and Bloom
 //!   filters;
-//! - the parser records its grammar rules.
+//! - the parser records its grammar rules;
+//! - the b-tree records page types, overflow chains, the balance paths and
+//!   cell edits, and every site that reports a corruption (`cov_caller!`);
+//! - the pager records freelist trunk/leaf allocation and freeing, rollback
+//!   journal writes and playback, and WAL frame writes, reads, checkpoints
+//!   and recovery.
 //!
 //! The hooks are the crate-internal `cov!` / `cov_op!` macros. Without the
 //! feature they expand to nothing, so the default build's code is unchanged.
@@ -52,6 +57,26 @@ macro_rules! cov {
 #[cfg(not(feature = "fuzzcov"))]
 macro_rules! cov {
     ($($t:tt)*) => {};
+}
+
+/// Bump the counter of the *caller's* location: the hook of a
+/// `#[cfg_attr(feature = "fuzzcov", track_caller)]` helper (the b-tree's
+/// and pager's `corrupt()` constructors), so each site that detects a
+/// corruption is its own counter. Without the feature the helper is a plain
+/// function and the hook nothing.
+#[cfg(feature = "fuzzcov")]
+macro_rules! cov_caller {
+    () => {
+        if $crate::fuzzcov::enabled() {
+            $crate::fuzzcov::hit_caller(core::panic::Location::caller())
+        }
+    };
+}
+
+/// Without the `fuzzcov` feature a hook is nothing at all.
+#[cfg(not(feature = "fuzzcov"))]
+macro_rules! cov_caller {
+    () => {};
 }
 
 /// The VDBE dispatch hook: `cov_op!(opcode, p5, pc)` before executing the
@@ -127,6 +152,14 @@ pub fn hit(site: u32) {
 #[inline]
 pub fn hit_val(site: u32, v: u32) {
     imp::bump(mix(site ^ v.wrapping_mul(0x9e37_79b1)));
+}
+
+/// Bump the counter of a source location known only at run time (see
+/// `cov_caller!`).
+#[cfg(feature = "fuzzcov")]
+#[inline(never)]
+pub fn hit_caller(loc: &core::panic::Location<'_>) {
+    hit(site(loc.file(), loc.line(), loc.column()));
 }
 
 /// The VDBE dispatch hook (see `cov_op!`).
@@ -249,4 +282,16 @@ mod imp {
     }
     pub(super) fn reset() {}
     pub(super) fn snapshot_into(_: &mut [u8]) {}
+}
+
+/// `Error::Corrupt(msg)`, counted (with the `fuzzcov` feature) as a hit of
+/// the caller's location: the b-tree's and pager's corruption sites build
+/// their errors through it, so the corruption fuzzer sees each detection
+/// site as its own counter. Without the feature it is exactly the variant
+/// constructor.
+#[cfg_attr(feature = "fuzzcov", track_caller)]
+#[inline]
+pub(crate) fn corrupt(msg: alloc::string::String) -> crate::error::Error {
+    cov_caller!();
+    crate::error::Error::Corrupt(msg)
 }

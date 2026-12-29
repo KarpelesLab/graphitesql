@@ -1078,12 +1078,15 @@ impl WritePager {
             }
             let mut data = self.read_cache.borrow_mut().take_buffer(self.page_size);
             let buf = Rc::get_mut(&mut data).expect("a fresh buffer is unique");
-            if !w
+            let in_wal = w
                 .index
-                .with(|ix| ix.read_frame_into(number, snap.mx_frame, buf))
-            {
+                .with(|ix| ix.read_frame_into(number, snap.mx_frame, buf));
+            cov!(in_wal);
+            if !in_wal {
                 if number == 0 || number > w.db_size.get() {
-                    return Err(Error::Corrupt(format!("page {number} out of range")));
+                    return Err(crate::fuzzcov::corrupt(format!(
+                        "page {number} out of range"
+                    )));
                 }
                 self.file
                     .read_exact_at(buf, (number as u64 - 1) * self.page_size as u64)?;
@@ -1096,7 +1099,9 @@ impl WritePager {
             return Ok(data);
         }
         if number == 0 || number > self.disk_pages.get() {
-            return Err(Error::Corrupt(format!("page {number} out of range")));
+            return Err(crate::fuzzcov::corrupt(format!(
+                "page {number} out of range"
+            )));
         }
         // Trust the cache under a write lock (we are the only writer) or on the
         // read-only path once a statement boundary has stamped a still-valid
@@ -2151,6 +2156,7 @@ impl WritePager {
         // SQLite's allocateBtreePage likewise runs only inside an open write
         // transaction, over a freshly-read page 1.
         self.acquire_write_intent()?;
+        cov!(self.header.freelist_count > 0 && self.header.freelist_trunk != 0);
         if self.header.freelist_count > 0 && self.header.freelist_trunk != 0 {
             return self.alloc_from_freelist(nearby);
         }
@@ -2296,11 +2302,17 @@ impl WritePager {
     fn alloc_from_freelist(&mut self, nearby: u32) -> Result<u32> {
         let trunk = self.header.freelist_trunk;
         let mut tbytes = self.read_page(trunk)?;
+        if tbytes.len() < 8 {
+            // Held by the b-tree being edited (its buffer taken from the
+            // overlay): a page both in a tree and on the freelist.
+            return Err(crate::fuzzcov::corrupt("freelist trunk in use".into()));
+        }
         let leaf_count = be32(&tbytes, 4);
+        cov!((leaf_count > 0) as u32 | ((nearby > 0) as u32) << 1);
         if leaf_count > 0 {
             let k = leaf_count as usize;
             if k > self.usable_size() / 4 - 2 {
-                return Err(Error::Corrupt("freelist trunk leaf count".into()));
+                return Err(crate::fuzzcov::corrupt("freelist trunk leaf count".into()));
             }
             // The leaf closest to `nearby` (the first one without a hint);
             // the last leaf moves into its slot and the trunk stays.
@@ -2319,7 +2331,12 @@ impl WritePager {
             }
             let leaf = be32(&tbytes, 8 + 4 * closest);
             if leaf < 2 || leaf > self.page_count.get() {
-                return Err(Error::Corrupt("freelist leaf out of range".into()));
+                return Err(crate::fuzzcov::corrupt("freelist leaf out of range".into()));
+            }
+            // `btreeGetUnusedPage`: a leaf still referenced elsewhere (a
+            // b-tree page being edited) is corrupt.
+            if self.overlay.get(&leaf).is_some_and(|b| b.is_empty()) {
+                return Err(crate::fuzzcov::corrupt("freelist leaf in use".into()));
             }
             if closest < k - 1 {
                 let last = be32(&tbytes, 8 + 4 * (k - 1));
@@ -2334,6 +2351,7 @@ impl WritePager {
                 .has_content
                 .as_ref()
                 .is_some_and(|(size, set)| leaf > *size || set.contains(&leaf));
+            cov!(has_content);
             if has_content {
                 if !self.overlay.contains_key(&leaf) {
                     let bytes = self.read_page(leaf)?;
@@ -2414,7 +2432,11 @@ impl WritePager {
         // versions. Match it so graphite's freelist trunks fill like SQLite's.
         let max_leaves = (self.usable_size() / 4).saturating_sub(8) as u32;
         if trunk != 0 {
-            let leaf_count = self.with_page(trunk, |t| be32(t, 4))?;
+            let Some(leaf_count) = self.with_page(trunk, |t| (t.len() >= 8).then(|| be32(t, 4)))?
+            else {
+                return Err(crate::fuzzcov::corrupt("freelist trunk in use".into()));
+            };
+            cov!((leaf_count < max_leaves) as u32 | (self.secure_delete as u32) << 1);
             if leaf_count < max_leaves {
                 // Edit the trunk in place (no copy of the whole page).
                 let idx = 8 + 4 * leaf_count as usize;
@@ -2447,6 +2469,7 @@ impl WritePager {
         } else {
             self.read_page(page)?
         };
+        cov!(trunk != 0);
         put32(&mut nb, 0, trunk); // next trunk
         put32(&mut nb, 4, 0); // leaf count
         self.write_page(page, nb)?;
@@ -2513,7 +2536,9 @@ impl WritePager {
             // A b-tree or freelist that links to page 1 or to a pointer-map
             // page is corrupt (ptrmapPut: `key==0` / `offset<0`).
             if pgno < 2 || ptrmap::is_ptrmap_page(usable, pgno) {
-                return Err(Error::Corrupt("database disk image is malformed".into()));
+                return Err(crate::fuzzcov::corrupt(
+                    "database disk image is malformed".into(),
+                ));
             }
             let map = ptrmap::ptrmap_pageno(usable, pgno);
             by_map.entry(map).or_default().push((pgno, ent));
@@ -2578,6 +2603,7 @@ impl WritePager {
             n.min(u32::MAX as i64) as u32
         };
         let before = self.page_count.get();
+        cov!(limit == 0);
         let saved_overlay = self.overlay.clone();
         let saved_header = self.header.clone();
         let saved_count = self.page_count.get();
@@ -2701,7 +2727,11 @@ impl WritePager {
                 Some(&e) => e,
                 // A live page with no ptrmap entry would be a bug; bail to the
                 // safe in-place path rather than risk corruption.
-                None => return Err(Error::Corrupt("relocate: page not in ptrmap".into())),
+                None => {
+                    return Err(crate::fuzzcov::corrupt(
+                        "relocate: page not in ptrmap".into(),
+                    ));
+                }
             };
             if kind == PtrmapType::RootPage {
                 break; // do not relocate roots (in-memory schema caches them)
@@ -2747,6 +2777,7 @@ impl WritePager {
         new: u32,
         usable: u32,
     ) -> Result<()> {
+        cov!(kind as u8);
         match kind {
             PtrmapType::Btree => {
                 // `holder` is the parent b-tree page; find the child pointer == old.
@@ -2762,7 +2793,9 @@ impl WritePager {
                     }
                 }
                 if !fixed {
-                    return Err(Error::Corrupt("relocate: child pointer not found".into()));
+                    return Err(crate::fuzzcov::corrupt(
+                        "relocate: child pointer not found".into(),
+                    ));
                 }
                 self.overlay.insert(holder, bytes);
             }
@@ -2787,7 +2820,9 @@ impl WritePager {
                     }
                 }
                 if !fixed {
-                    return Err(Error::Corrupt("relocate: overflow holder not found".into()));
+                    return Err(crate::fuzzcov::corrupt(
+                        "relocate: overflow holder not found".into(),
+                    ));
                 }
                 self.overlay.insert(holder, bytes);
             }
@@ -2796,13 +2831,17 @@ impl WritePager {
                 // next-pointer that named `old`.
                 let mut bytes = self.read_page(holder)?;
                 if u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != old {
-                    return Err(Error::Corrupt("relocate: overflow link mismatch".into()));
+                    return Err(crate::fuzzcov::corrupt(
+                        "relocate: overflow link mismatch".into(),
+                    ));
                 }
                 bytes[0..4].copy_from_slice(&new.to_be_bytes());
                 self.overlay.insert(holder, bytes);
             }
             PtrmapType::RootPage | PtrmapType::FreePage => {
-                return Err(Error::Corrupt("relocate: unexpected page kind".into()));
+                return Err(crate::fuzzcov::corrupt(
+                    "relocate: unexpected page kind".into(),
+                ));
             }
         }
         Ok(())
@@ -2854,7 +2893,11 @@ impl WritePager {
                     }
                     stack.push(bt.right_pointer());
                 }
-                _ => return Err(Error::Corrupt("sqlite_schema is not a table b-tree".into())),
+                _ => {
+                    return Err(crate::fuzzcov::corrupt(
+                        "sqlite_schema is not a table b-tree".into(),
+                    ));
+                }
             }
         }
         Ok(out)
@@ -2944,7 +2987,7 @@ impl WritePager {
         while trunk != 0 {
             guard += 1;
             if guard > cap {
-                return Err(Error::Corrupt("freelist trunk cycle".into()));
+                return Err(crate::fuzzcov::corrupt("freelist trunk cycle".into()));
             }
             want_once(want, trunk, (PtrmapType::FreePage, 0))?;
             let tb = self.read_page(trunk)?;
@@ -2965,6 +3008,7 @@ impl WritePager {
 
     /// Discard all staged changes (ROLLBACK).
     pub fn rollback(&mut self) {
+        cov!(self.wal.get().is_some());
         // A discarded page 1 is read back from the log or the file, which
         // refreshes SQLite's `dbFileVers` (`pagerUndoCallback`).
         if let Some(w) = self.wal.get()
@@ -3067,6 +3111,7 @@ impl WritePager {
             .rposition(|s| s.name.eq_ignore_ascii_case(name))
         {
             Some(idx) => {
+                cov!(idx.min(3));
                 self.overlay.rollback_to(idx);
                 let snap = &self.savepoints[idx];
                 self.header = snap.header.clone();
@@ -3087,6 +3132,7 @@ impl WritePager {
             return Ok(());
         }
         // In WAL mode, append the dirty pages as WAL frames instead.
+        cov!(self.wal.get().is_some());
         if self.wal.get().is_some() {
             return self.commit_wal();
         }
@@ -3552,6 +3598,7 @@ impl WritePager {
     /// Commit the overlay as WAL frames appended to the `-wal` file.
     fn commit_wal(&mut self) -> Result<()> {
         self.note_wal_changes();
+        cov!(self.auto_vacuum_on());
         if self.auto_vacuum_on() {
             self.maybe_autovacuum_truncate();
             self.rebuild_ptrmap()?;
@@ -3912,6 +3959,7 @@ impl WritePager {
         mode: CheckpointMode,
     ) -> Result<(bool, u32, u32)> {
         self.note_wal_changes();
+        cov!(mode as u32);
         let (mx, n_backfill, min_mark, full_db_size) = index.with(|ix| {
             (
                 ix.mx_frame(),
@@ -3940,7 +3988,9 @@ impl WritePager {
                 let n_req = full_db_size as u64 * page_size;
                 let n_size = self.file.size()?;
                 if n_size < n_req && n_size + 65536 + u64::from(mx) * page_size < n_req {
-                    return Err(Error::Corrupt("database disk image is malformed".into()));
+                    return Err(crate::fuzzcov::corrupt(
+                        "database disk image is malformed".into(),
+                    ));
                 }
                 // Copy each page's newest safe frame into the main file, skipping
                 // pages beyond the committed size (`iDbpage>mxPage`).
@@ -4131,6 +4181,7 @@ impl WritePager {
         }
         let mut hdr = [0u8; WAL_HDR_LEN];
         wal.read_exact_at(&mut hdr, 0)?;
+        cov!();
         let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         if magic & 0xFFFF_FFFE != WAL_MAGIC {
             return Self::attach_from_index_only(index);
@@ -4403,6 +4454,7 @@ impl WritePager {
     /// leaves a count of 0 (an empty, ignorable journal) rather than a header that
     /// promises records that were never written.
     fn write_journal(&mut self) -> Result<()> {
+        cov!(self.journal_mode);
         // Collect originals of pages being overwritten (those already on disk),
         // plus every on-disk page the commit's truncation will cut off: a crash
         // after the truncate must be able to restore them (backup.c journals the
@@ -4502,6 +4554,7 @@ impl WritePager {
         let Some(j) = self.journal.as_mut() else {
             return Ok(());
         };
+        cov!(mode);
         match mode {
             JOURNAL_PERSIST => {
                 // `zeroJournalHdr`: overwrite the 28-byte header, then sync.
@@ -4660,6 +4713,7 @@ impl WritePager {
         }
         let orig_pages = be32(&hdr, 16);
         let sector = be32(&hdr, 20) as u64;
+        cov!();
         let page_size = be32(&hdr, 24) as u64;
         if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() || sector == 0 {
             return Ok(()); // bogus geometry: not a journal we can trust
@@ -5011,8 +5065,9 @@ fn write_empty_leaf_header(page: &mut [u8], offset: usize, page_size: u32) {
 }
 
 /// The `SQLITE_CORRUPT` of a b-tree / overflow / freelist walk.
+#[cfg_attr(feature = "fuzzcov", track_caller)]
 fn corrupt_ptrmap() -> Error {
-    Error::Corrupt("database disk image is malformed".into())
+    crate::fuzzcov::corrupt("database disk image is malformed".into())
 }
 
 /// Record `pgno`'s pointer-map entry; a page reached twice (a cycle, or a

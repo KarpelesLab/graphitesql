@@ -16,7 +16,7 @@
 //! are measured from the start of the *page*, not the b-tree content area —
 //! which matters for page 1, whose content starts 100 bytes in.
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::pager::Page;
 use crate::util::varint;
 use alloc::format;
@@ -42,7 +42,11 @@ impl PageType {
             5 => PageType::InteriorTable,
             10 => PageType::LeafIndex,
             13 => PageType::LeafTable,
-            other => return Err(Error::Corrupt(format!("invalid b-tree page type {other}"))),
+            other => {
+                return Err(crate::fuzzcov::corrupt(format!(
+                    "invalid b-tree page type {other}"
+                )));
+            }
         })
     }
 
@@ -155,14 +159,14 @@ fn be_u32(buf: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
 }
 
-/// Read a big-endian `u32` at `at`, returning [`Error::Corrupt`] (rather than
+/// Read a big-endian `u32` at `at`, returning [`Error::Corrupt`](crate::error::Error::Corrupt) (rather than
 /// panicking) when the four bytes would run past the end of `buf`. Used for
 /// reads at attacker-controlled cell offsets.
 #[inline]
 fn be_u32_checked(buf: &[u8], at: usize) -> Result<u32> {
     let bytes = buf
         .get(at..at + 4)
-        .ok_or_else(|| Error::Corrupt("4-byte read past end of page".into()))?;
+        .ok_or_else(|| crate::fuzzcov::corrupt("4-byte read past end of page".into()))?;
     Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
@@ -259,6 +263,7 @@ impl BtreePage {
         let body = page.body_offset();
         let data = page.data();
         let h = data.get(body..body + 12)?;
+        cov!(h[0] as u32 | (table as u32) << 8 | ((body != 0) as u32) << 9);
         let (page_type, leaf) = match (h[0], table) {
             (2, false) => (PageType::InteriorIndex, false),
             (5, true) => (PageType::InteriorTable, false),
@@ -288,11 +293,16 @@ impl BtreePage {
         let body = page.body_offset();
         let data = page.data();
         if body + 8 > data.len() {
-            return Err(Error::Corrupt("page too small for b-tree header".into()));
+            return Err(crate::fuzzcov::corrupt(
+                "page too small for b-tree header".into(),
+            ));
         }
+        cov!(data[body]);
         let page_type = PageType::from_byte(data[body])?;
         if body + page_type.header_len() > data.len() {
-            return Err(Error::Corrupt("page too small for interior header".into()));
+            return Err(crate::fuzzcov::corrupt(
+                "page too small for interior header".into(),
+            ));
         }
         let num_cells = be_u16(data, body + 3) as usize;
         let right_pointer = if page_type.is_leaf() {
@@ -354,7 +364,7 @@ impl BtreePage {
     /// Byte offset of cell `i` within the page.
     fn cell_offset(&self, i: usize) -> Result<usize> {
         if i >= (self.num_cells as usize) {
-            return Err(Error::Corrupt(format!(
+            return Err(crate::fuzzcov::corrupt(format!(
                 "cell index {i} out of range (num_cells={})",
                 (self.num_cells as usize)
             )));
@@ -362,11 +372,15 @@ impl BtreePage {
         let ptr = (self.body_offset as usize) + self.page_type.header_len() + 2 * i;
         let data = self.data();
         if ptr + 2 > data.len() {
-            return Err(Error::Corrupt("cell pointer past end of page".into()));
+            return Err(crate::fuzzcov::corrupt(
+                "cell pointer past end of page".into(),
+            ));
         }
         let off = be_u16(data, ptr) as usize;
         if off >= data.len() {
-            return Err(Error::Corrupt("cell offset past end of page".into()));
+            return Err(crate::fuzzcov::corrupt(
+                "cell offset past end of page".into(),
+            ));
         }
         Ok(off)
     }
@@ -376,7 +390,7 @@ impl BtreePage {
     /// Interior pages only.
     pub fn child_pointer(&self, i: usize) -> Result<u32> {
         if self.page_type.is_leaf() {
-            return Err(Error::Corrupt(
+            return Err(crate::fuzzcov::corrupt(
                 "child pointer requested on a leaf page".into(),
             ));
         }
@@ -409,7 +423,7 @@ impl BtreePage {
     /// The rowid separator key of interior-table cell `i`.
     pub fn table_interior_key(&self, i: usize) -> Result<i64> {
         if self.page_type != PageType::InteriorTable {
-            return Err(Error::Corrupt(
+            return Err(crate::fuzzcov::corrupt(
                 "interior-table key on non-interior page".into(),
             ));
         }
@@ -419,16 +433,16 @@ impl BtreePage {
         let key_off = off
             .checked_add(4)
             .filter(|&e| e <= data.len())
-            .ok_or_else(|| Error::Corrupt("interior cell past end of page".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("interior cell past end of page".into()))?;
         let (rowid, _) = varint::decode_i64(&data[key_off..])
-            .ok_or_else(|| Error::Corrupt("truncated interior cell rowid".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("truncated interior cell rowid".into()))?;
         Ok(rowid)
     }
 
     /// Parse table-leaf cell `i`, given the database's usable page size.
     pub fn table_leaf_cell(&self, i: usize, usable: usize) -> Result<TableLeafCell> {
         if self.page_type != PageType::LeafTable {
-            return Err(Error::Corrupt(
+            return Err(crate::fuzzcov::corrupt(
                 "table-leaf cell on non-table-leaf page".into(),
             ));
         }
@@ -436,9 +450,9 @@ impl BtreePage {
         let data = self.data();
         // Layout: varint payload length, varint rowid, then payload.
         let (plen, n1) = varint::decode(&data[off..])
-            .ok_or_else(|| Error::Corrupt("truncated leaf payload length".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("truncated leaf payload length".into()))?;
         let (rowid, n2) = varint::decode_i64(&data[off + n1..])
-            .ok_or_else(|| Error::Corrupt("truncated leaf rowid".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("truncated leaf rowid".into()))?;
         let payload_start = off + n1 + n2;
         let payload = self.payload_at(payload_start, plen as usize, usable)?;
         Ok(TableLeafCell { rowid, payload })
@@ -448,16 +462,16 @@ impl BtreePage {
     /// [`table_leaf_cell`](Self::table_leaf_cell), for binary-search seeks.
     pub fn table_leaf_rowid(&self, i: usize) -> Result<i64> {
         if self.page_type != PageType::LeafTable {
-            return Err(Error::Corrupt(
+            return Err(crate::fuzzcov::corrupt(
                 "table-leaf cell on non-table-leaf page".into(),
             ));
         }
         let off = self.cell_offset(i)?;
         let data = self.data();
         let (_, n1) = varint::decode(&data[off..])
-            .ok_or_else(|| Error::Corrupt("truncated leaf payload length".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("truncated leaf payload length".into()))?;
         let (rowid, _) = varint::decode_i64(data.get(off + n1..).unwrap_or(&[]))
-            .ok_or_else(|| Error::Corrupt("truncated leaf rowid".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("truncated leaf rowid".into()))?;
         Ok(rowid)
     }
 
@@ -466,20 +480,22 @@ impl BtreePage {
     /// their overflow chains.
     pub fn raw_table_leaf_cell(&self, i: usize, usable: usize) -> Result<&[u8]> {
         if self.page_type != PageType::LeafTable {
-            return Err(Error::Corrupt(
+            return Err(crate::fuzzcov::corrupt(
                 "raw table-leaf cell on non-table-leaf page".into(),
             ));
         }
         let off = self.cell_offset(i)?;
         let data = self.data();
         let (plen, n1) = varint::decode(&data[off..])
-            .ok_or_else(|| Error::Corrupt("truncated leaf payload length".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("truncated leaf payload length".into()))?;
         let (_, n2) = varint::decode_i64(&data[off + n1..])
-            .ok_or_else(|| Error::Corrupt("truncated leaf rowid".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("truncated leaf rowid".into()))?;
         let (local_len, has_overflow) = payload_split(self.page_type, usable, plen as usize);
         let len = n1 + n2 + local_len + if has_overflow { 4 } else { 0 };
         if off + len > data.len() {
-            return Err(Error::Corrupt("leaf cell extends past page".into()));
+            return Err(crate::fuzzcov::corrupt(
+                "leaf cell extends past page".into(),
+            ));
         }
         Ok(&data[off..off + len])
     }
@@ -528,7 +544,9 @@ impl BtreePage {
     #[inline(never)]
     fn raw_index_record_cell_checked(&self, i: usize, usable: usize) -> Result<&[u8]> {
         if self.page_type.is_table() {
-            return Err(Error::Corrupt("index record cell on a table page".into()));
+            return Err(crate::fuzzcov::corrupt(
+                "index record cell on a table page".into(),
+            ));
         }
         let off = self.cell_offset(i)?;
         let data = self.data();
@@ -539,13 +557,15 @@ impl BtreePage {
         };
         let key_bytes = data
             .get(key_off..)
-            .ok_or_else(|| Error::Corrupt("index cell key past end of page".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("index cell key past end of page".into()))?;
         let (plen, n1) = varint::decode(key_bytes)
-            .ok_or_else(|| Error::Corrupt("truncated index payload length".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("truncated index payload length".into()))?;
         let (local_len, has_overflow) = payload_split(self.page_type, usable, plen as usize);
         let len = n1 + local_len + if has_overflow { 4 } else { 0 };
         if key_off + len > data.len() {
-            return Err(Error::Corrupt("index cell extends past page".into()));
+            return Err(crate::fuzzcov::corrupt(
+                "index cell extends past page".into(),
+            ));
         }
         Ok(&data[key_off..key_off + len])
     }
@@ -553,7 +573,7 @@ impl BtreePage {
     /// Parse index cell `i` (works for both leaf and interior index pages).
     pub fn index_cell(&self, i: usize, usable: usize) -> Result<IndexCell> {
         if self.page_type.is_table() {
-            return Err(Error::Corrupt("index cell on a table page".into()));
+            return Err(crate::fuzzcov::corrupt("index cell on a table page".into()));
         }
         let off = self.cell_offset(i)?;
         let data = self.data();
@@ -564,9 +584,9 @@ impl BtreePage {
         };
         let key_bytes = data
             .get(key_off..)
-            .ok_or_else(|| Error::Corrupt("index cell key past end of page".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("index cell key past end of page".into()))?;
         let (plen, n1) = varint::decode(key_bytes)
-            .ok_or_else(|| Error::Corrupt("truncated index payload length".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("truncated index payload length".into()))?;
         let payload = self.payload_at(key_off + n1, plen as usize, usable)?;
         Ok(IndexCell {
             left_child,
@@ -828,7 +848,7 @@ impl BtreePage {
     /// auto-vacuum relocator to rewrite a parent's pointer to a moved child page.
     pub fn child_pointer_offset(&self, i: usize) -> Result<usize> {
         if self.page_type.is_leaf() {
-            return Err(Error::Corrupt(
+            return Err(crate::fuzzcov::corrupt(
                 "child pointer offset requested on a leaf page".into(),
             ));
         }
@@ -863,7 +883,9 @@ impl BtreePage {
         let data = self.data();
         let need = payload_start + local_len + if has_overflow { 4 } else { 0 };
         if need > data.len() {
-            return Err(Error::Corrupt("cell payload past end of page".into()));
+            return Err(crate::fuzzcov::corrupt(
+                "cell payload past end of page".into(),
+            ));
         }
         let overflow = if has_overflow {
             be_u32(data, payload_start + local_len)

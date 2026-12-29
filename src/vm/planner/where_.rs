@@ -3622,6 +3622,12 @@ impl CoveringIndexCheck<'_> {
                 {
                     return true;
                 }
+                // sqlite3WalkSelectFrom: a table-valued function's arguments.
+                if let Some(args) = &item.func_args
+                    && self.walk_list(args)
+                {
+                    return true;
+                }
             }
             s = x.p_prior.as_deref();
         }

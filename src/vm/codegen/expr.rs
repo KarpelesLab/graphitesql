@@ -1394,15 +1394,20 @@ fn expr_code_case(p: &mut Parse, x: &Expr, target: i32) -> Result<()> {
     }
     let mut i = 0;
     while i + 1 < n_expr {
-        let test = match &mut op_compare {
+        let next_case = p.make_label();
+        match &mut op_compare {
             Some(c) => {
                 c.p_right = Some(Box::new(list.a[i].p_expr.clone()));
-                c.clone()
+                sqlite3_expr_if_false(p, c, next_case, SQLITE_JUMPIFNULL)?;
+                // `opCompare.pRight` is the WHEN term itself in C: a
+                // subquery coded through the copy is coded in the term
+                // (`EP_Subrtn`), so a second coding reuses it.
+                if let Some(r) = c.p_right.as_deref() {
+                    copy_subrtn_state(r, &list.a[i].p_expr);
+                }
             }
-            None => list.a[i].p_expr.clone(),
-        };
-        let next_case = p.make_label();
-        sqlite3_expr_if_false(p, &test, next_case, SQLITE_JUMPIFNULL)?;
+            None => sqlite3_expr_if_false(p, &list.a[i].p_expr, next_case, SQLITE_JUMPIFNULL)?,
+        }
         sqlite3_expr_code(p, &list.a[i + 1].p_expr, target)?;
         p.v.goto(end_label);
         p.resolve_label(next_case);
@@ -1419,6 +1424,38 @@ fn expr_code_case(p: &mut Parse, x: &Expr, target: i32) -> Result<()> {
     }
     p.resolve_label(end_label);
     Ok(())
+}
+
+/// Whether `e` has a subquery node (whose coding state a copy would not
+/// share).
+fn expr_has_subquery_node(e: &Expr) -> bool {
+    e.x_select.is_some()
+        || e.p_left.as_deref().is_some_and(expr_has_subquery_node)
+        || e.p_right.as_deref().is_some_and(expr_has_subquery_node)
+        || e.x_list
+            .as_ref()
+            .is_some_and(|l| l.a.iter().any(|it| expr_has_subquery_node(&it.p_expr)))
+}
+
+/// Copy the subroutine state (`EP_Subrtn`, `y.sub`) of the subqueries of
+/// `from`, a copy of `to` that was coded, back into `to`.
+fn copy_subrtn_state(from: &Expr, to: &Expr) {
+    let (f, t) = (&from.sub, &to.sub);
+    t.done.set(f.done.get());
+    t.reg_return.set(f.reg_return.get());
+    t.i_addr.set(f.i_addr.get());
+    t.i_table.set(f.i_table.get());
+    if let (Some(a), Some(b)) = (from.p_left.as_deref(), to.p_left.as_deref()) {
+        copy_subrtn_state(a, b);
+    }
+    if let (Some(a), Some(b)) = (from.p_right.as_deref(), to.p_right.as_deref()) {
+        copy_subrtn_state(a, b);
+    }
+    if let (Some(a), Some(b)) = (from.x_list.as_ref(), to.x_list.as_ref()) {
+        for (x, y) in a.a.iter().zip(b.a.iter()) {
+            copy_subrtn_state(&x.p_expr, &y.p_expr);
+        }
+    }
 }
 
 /// `exprCodeVector`: code a scalar or vector; returns the first register.
@@ -1727,7 +1764,15 @@ fn expr_code_inline_function(
                 x_list: Some(farg.clone()),
                 ..Expr::default()
             };
-            return sqlite3_expr_code_target(p, Some(&case_expr), target);
+            let r = sqlite3_expr_code_target(p, Some(&case_expr), target)?;
+            // `caseExpr.x.pList = pFarg`: the arguments are the call's own,
+            // so a subquery coded in them is reused when coded again.
+            if let Some(l) = case_expr.x_list.as_ref() {
+                for (x, y) in l.a.iter().zip(farg.a.iter()) {
+                    copy_subrtn_state(&x.p_expr, &y.p_expr);
+                }
+            }
+            return Ok(r);
         }
         INLINEFUNC_sqlite_offset => {
             let arg = &farg.a[0].p_expr;
@@ -2242,7 +2287,10 @@ pub fn sqlite3_expr_code_in(
     match sqlite3_expr_check_in(p, e) {
         Ok(()) => {}
         Err(Error::Error(m)) => {
-            soft_error(p, m);
+            // An earlier error stands, its position too.
+            if p.z_err_msg.as_ref() != Some(&m) {
+                soft_error(p, m);
+            }
             return Ok(());
         }
         Err(e) => return Err(e),
@@ -2631,7 +2679,14 @@ fn expr_code_between(
     let mut reg_free1 = 0;
     // exprX = *pExpr->pLeft, coded once, then a TK_REGISTER (the copy only
     // carries what the comparisons read of it: see register_copy).
-    let r = expr_code_vector(p, e.left(), &mut reg_free1)?;
+    // `pDel = sqlite3ExprDup(db, pExpr->pLeft, 0)`: the operand coded is a
+    // copy, so a subquery in it is coded afresh each time the BETWEEN is.
+    let left = e.left();
+    let r = if expr_has_subquery_node(left) {
+        expr_code_vector(p, &left.clone(), &mut reg_free1)?
+    } else {
+        expr_code_vector(p, left, &mut reg_free1)?
+    };
     expr_code_between_rest(p, e, dest, x_jump, jump_if_null, r)?;
     p.release_temp_reg(reg_free1);
     Ok(())
@@ -2681,6 +2736,17 @@ fn expr_code_between_rest(
         Some(f) => f(p, &expr_and, dest, jump_if_null)?,
         None => {
             sqlite3_expr_code_target(p, Some(&expr_and), dest)?;
+        }
+    }
+    // The bounds are the list's own terms in C (`compLeft.pRight =
+    // pList->a[0].pExpr`): a subquery coded in them is reused when the
+    // BETWEEN is coded again.
+    for (k, side) in [expr_and.p_left.as_deref(), expr_and.p_right.as_deref()]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(c) = side.and_then(|s| s.p_right.as_deref()) {
+            copy_subrtn_state(c, &list.a[k].p_expr);
         }
     }
     Ok(())

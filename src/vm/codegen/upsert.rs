@@ -469,14 +469,21 @@ pub fn sqlite3_upsert_do_update(
             v.1 = 0;
         }
     }
-    super::update::sqlite3_update_impl(
+    // sqlite3Update stops at an error (`goto update_cleanup`) and the
+    // INSERT goes on coding (its AFTER triggers): the error stands.
+    match super::update::sqlite3_update_impl(
         p,
         src,
         u.p_upsert_set.clone(),
         u.p_upsert_where.clone(),
         OE_ABORT,
         Some(&u),
-    )?;
+    ) {
+        Err(Error::Error(m)) if p.z_err_msg.as_ref().is_none_or(|z| *z == m) => {
+            p.z_err_msg = Some(m);
+        }
+        r => r?,
+    }
     p.v.noop_comment("End DO UPDATE of UPSERT");
     Ok(())
 }

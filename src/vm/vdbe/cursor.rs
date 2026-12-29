@@ -41,8 +41,9 @@ pub const CURSOR_FAULT: u8 = 4;
 /// `BTCURSOR_MAX_DEPTH`.
 const BTCURSOR_MAX_DEPTH: usize = 20;
 
+#[cfg_attr(feature = "fuzzcov", track_caller)]
 fn corrupt(what: &str) -> Error {
-    Error::Corrupt(alloc::format!("database disk image is malformed ({what})"))
+    crate::fuzzcov::corrupt(alloc::format!("database disk image is malformed ({what})"))
 }
 
 /// A b-tree cursor (`struct BtCursor`).
@@ -1242,6 +1243,7 @@ impl BtCursor {
         self.e_state = CURSOR_INVALID;
         self.seek_valid = false;
         self.stack.clear();
+        cov!(self.p_key.is_some());
         let skip = if let Some(k) = self.p_key.take() {
             let ki = self.key_info.clone().ok_or_else(|| corrupt("saved key"))?;
             let mut mems: Vec<Mem> = Vec::new();

@@ -369,7 +369,9 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             // A JSONB blob (e.g. `json_quote(jsonb('[1,2]'))`) renders as its JSON
             // text; any other blob is rejected.
             if let Value::Blob(b) = &val {
-                let j = json::Json::from_jsonb(b)
+                let j = json::jsonb_might_be_binary(b)
+                    .then(|| json::Json::from_jsonb(b))
+                    .flatten()
                     .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()))?;
                 return Ok(json::text_out(j.quote()));
             }
@@ -1131,9 +1133,13 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                 Value::Null => Value::Null,
                 // A BLOB is only ever judged against the JSONB flag bits; text bits
                 // do not apply (and vice versa for a text value).
-                Value::Blob(b) if json::Json::from_jsonb(b).is_some() => {
-                    Value::Integer((flags & 0x0c != 0) as i64)
-                }
+                // `jsonArgIsJsonb`: 0x04 accepts it as is, 0x08 after
+                // jsonbValidityCheck; the text flags do not apply.
+                Value::Blob(b) if json::jsonb_arg_is_jsonb(b) => Value::Integer(
+                    (flags & 0x04 != 0
+                        || (flags & 0x08 != 0 && json::jsonb_validity_check(b, 0, b.len(), 1) == 0))
+                        as i64,
+                ),
                 // Not JSONB: the blob is read as JSON text (the legacy
                 // behavior SQLite keeps, tag-20240123-a).
                 Value::Blob(b) => {
@@ -1157,6 +1163,9 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             arity(lname, args, 1)?;
             match &v[0] {
                 Value::Null => Value::Null,
+                Value::Blob(b) if json::jsonb_arg_is_jsonb(b) => {
+                    Value::Integer(json::jsonb_validity_check(b, 0, b.len(), 1) as i64)
+                }
                 other => {
                     let text = json::jtext(other);
                     let pos = match json::parse_with_error_position(&text) {
@@ -1201,7 +1210,9 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
             // subtypes, so it falls back to "does it parse as JSONB", matching
             // sqlite.
             let j = match &v[0] {
-                Value::Blob(b) => json::Json::from_jsonb(b)
+                Value::Blob(b) => json::jsonb_might_be_binary(b)
+                    .then(|| json::Json::from_jsonb(b))
+                    .flatten()
                     .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()))?,
                 other => json::value_to_json(other),
             };
@@ -1274,6 +1285,9 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                 ));
             }
             let mut members = Vec::with_capacity(v.len() / 2);
+            // A value JSON cannot hold records its error and the loop goes
+            // on: a later label that is not TEXT replaces it.
+            let mut value_err = None;
             for pair in v.chunks(2).enumerate() {
                 let (i, kv) = pair;
                 // SQLite requires object labels to be TEXT (a NULL, numeric, or
@@ -1281,9 +1295,18 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                 let Value::Text(key) = &kv[0] else {
                     return Err(Error::Error("json_object() labels must be TEXT".into()));
                 };
-                let val = json_value_arg(&kv[1], ctx.json_arg(2 * i + 1))?;
-                // A key built from a SQL TEXT arg carries no escape provenance.
-                members.push((json::text_in(key.as_bytes()).into_owned(), None, val));
+                match json_value_arg(&kv[1], ctx.json_arg(2 * i + 1)) {
+                    // A key built from a SQL TEXT arg carries no escape provenance.
+                    Ok(val) => {
+                        members.push((json::text_in(key.as_bytes()).into_owned(), None, val))
+                    }
+                    Err(e) => {
+                        value_err.get_or_insert(e);
+                    }
+                }
+            }
+            if let Some(e) = value_err {
+                return Err(e);
             }
             json_doc_result(lname, &json::Json::Object(members))
         }
@@ -1350,10 +1373,13 @@ pub fn call_scalar_fid(fid: Fid, lname: &str, args: &[Value], ctx: &ScalarCtx) -
                             if let Err(e) = json::array_insert_path(&mut root, &path, val) {
                                 return Err(Error::Error(match e {
                                     json::ArrayInsertError::NotArray => {
-                                        alloc::format!("not an array element: '{path}'")
+                                        alloc::format!(
+                                            "not an array element: {}",
+                                            json::path_q(&path)
+                                        )
                                     }
                                     json::ArrayInsertError::BadPath => {
-                                        alloc::format!("bad JSON path: '{path}'")
+                                        alloc::format!("bad JSON path: {}", json::path_q(&path))
                                     }
                                 }));
                             }
@@ -1805,7 +1831,8 @@ fn unhex(s: &str, ignore: Option<&str>) -> Option<alloc::vec::Vec<u8>> {
     };
     let ignored = |c: char| -> bool { ignore.is_some_and(|set| set.contains(c)) };
     let mut out = alloc::vec::Vec::new();
-    let mut it = s.chars();
+    // The hex text is read as a C string: a NUL ends it.
+    let mut it = s.split('\0').next().unwrap_or_default().chars();
     loop {
         // Skip any leading/inter-pair ignore characters. A non-ignored,
         // non-hex-digit character (or running out of input) ends this phase.
@@ -2005,6 +2032,9 @@ fn c_text(v: &Value) -> String {
             let end = b.iter().position(|&x| x == 0).unwrap_or(b.len());
             String::from_utf8_lossy(&b[..end]).into_owned()
         }
+        // Non-UTF-8 text keeps a character for each bad byte (one that is no
+        // hex digit), as `Utf8Read` reads one.
+        Value::Text(t) => String::from_utf8_lossy(t.as_bytes()).into_owned(),
         other => eval::to_text(other),
     }
 }
@@ -2146,7 +2176,10 @@ fn check_path(p: &Value) -> Result<()> {
     }
     let s = json::jtext(p);
     if !json::path_is_valid(&s) {
-        return Err(Error::Error(alloc::format!("bad JSON path: '{s}'")));
+        return Err(Error::Error(alloc::format!(
+            "bad JSON path: {}",
+            json::path_q(&s)
+        )));
     }
     Ok(())
 }
@@ -2160,7 +2193,9 @@ fn check_path(p: &Value) -> Result<()> {
 /// a non-finite REAL renders as `%!0.15g` does, `±9.0e+999`.
 pub(crate) fn json_value_arg(val: &Value, subtype: bool) -> Result<json::Json> {
     match val {
-        Value::Blob(b) => json::Json::from_jsonb(b)
+        Value::Blob(b) => json::jsonb_might_be_binary(b)
+            .then(|| json::Json::from_jsonb(b))
+            .flatten()
             .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into())),
         Value::Real(r) if r.is_infinite() => Ok(json::Json::Real(
             *r,
@@ -2183,7 +2218,9 @@ pub(crate) fn json_value_arg(val: &Value, subtype: bool) -> Result<json::Json> {
 /// string into a `TEXT`/`TEXTJ` node when their output is re-encoded).
 fn json_edit_value_arg(val: &Value, subtype: bool) -> Result<json::Json> {
     if let Value::Blob(b) = val {
-        return json::Json::from_jsonb(b)
+        return json::jsonb_might_be_binary(b)
+            .then(|| json::Json::from_jsonb(b))
+            .flatten()
             .ok_or_else(|| Error::Error("JSON cannot hold BLOB values".into()));
     }
     // A JSON-subtype TEXT value (the output of a json-producing expression) is

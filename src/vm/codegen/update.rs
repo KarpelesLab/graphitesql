@@ -512,6 +512,12 @@ pub fn sqlite3_update_impl(
     on_error: u8,
     p_upsert: Option<&Upsert>,
 ) -> Result<()> {
+    // `if( pParse->nErr ) goto update_cleanup;`: an error recorded while
+    // coding goes on (a BEFORE trigger's program, before an upsert's DO
+    // UPDATE) stands; nothing more is resolved.
+    if p.z_err_msg.is_some() {
+        return Ok(());
+    }
     let tab0 = src.a[0].p_tab.clone().expect("table");
     // `nChangeFrom`: with a FROM clause, the number of SET expressions
     // (they are resolved and computed by the FROM query).
@@ -842,7 +848,19 @@ pub fn sqlite3_update_impl(
                 p.v.append_p4(P4::KeyInfo(Rc::new(ki)));
             }
             if n_change_from != 0 {
-                update_from_select(p, i_eph, pk.as_deref(), &changes, &src, p_where.as_ref())?;
+                // updateFromSelect: an error of the FROM query stands while
+                // the UPDATE goes on coding (its triggers drop the error
+                // position).
+                match update_from_select(p, i_eph, pk.as_deref(), &changes, &src, p_where.as_ref())
+                {
+                    Err(Error::Error(m)) => {
+                        p.select_abort = false;
+                        if p.z_err_msg.is_none() {
+                            p.z_err_msg = Some(m);
+                        }
+                    }
+                    r => r?,
+                }
                 if is_view {
                     i_data_cur = i_eph;
                 }

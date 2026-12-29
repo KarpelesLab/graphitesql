@@ -363,6 +363,27 @@ pub fn code_returning_trigger(
     reg_in: i32,
     is_new: bool,
 ) -> Result<()> {
+    // codeReturningTrigger records its errors (sqlite3ErrorMsg) and codes
+    // nothing more; the statement goes on coding (its other triggers, whose
+    // coding drops the error position).
+    match code_returning_trigger_inner(p, tab, reg_in, is_new) {
+        Err(Error::Error(m)) => {
+            p.select_abort = false;
+            if p.z_err_msg.is_none() {
+                p.z_err_msg = Some(m);
+            }
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+fn code_returning_trigger_inner(
+    p: &mut Parse,
+    tab: &Rc<Table>,
+    reg_in: i32,
+    is_new: bool,
+) -> Result<()> {
     let Some(ret) = p.ins.p_returning.clone() else {
         return Ok(());
     };
@@ -397,6 +418,12 @@ pub fn code_returning_trigger(
         }],
     };
     let mut prep = sqlite3_expand_returning(&ret.p_return_el, tab);
+    // sqlite3SelectExpand first: the subqueries of the list are expanded
+    // before any name is resolved (so one met after an error is resolved
+    // in part, as an expanded subquery is).
+    for it in &mut prep.a {
+        super::subquery::walk_expand(p, &mut it.p_expr)?;
+    }
     for it in &mut prep.a {
         // A SELECT's result list: aggregate and window functions are
         // allowed here (their misuse is the second resolution's error), so
@@ -410,7 +437,11 @@ pub fn code_returning_trigger(
     // The second resolution (NC_UBaseReg) allows no aggregate or window
     // function: "misuse of aggregate function f()" / "misuse of window
     // function f()". Resolved on a copy, the authorizer already asked.
-    if prep.a.iter().any(|it| it.p_expr.has(EP_HasFunc)) {
+    if prep
+        .a
+        .iter()
+        .any(|it| has_flag_deep(&it.p_expr, EP_HasFunc))
+    {
         let mut chk = sqlite3_expand_returning(&ret.p_return_el, tab);
         p.ins.base_reg_cursor = Some(i_cursor);
         let resolved = chk.a.iter_mut().try_for_each(|it| {
@@ -445,7 +476,10 @@ pub fn code_returning_trigger(
         .map(|it| super::select::column_decltype(&mut scopes, &it.p_expr))
         .collect();
 
-    let has_subquery = prep.a.iter().any(|it| it.p_expr.has(EP_Subquery));
+    let has_subquery = prep
+        .a
+        .iter()
+        .any(|it| has_flag_deep(&it.p_expr, EP_Subquery));
     let mut new_list = prep;
     let mut r = ret;
     if r.n_ret_col == 0 {
@@ -538,4 +572,17 @@ pub fn sqlite3_finish_returning_open(p: &mut Parse) {
         let (cur, n) = (r.i_ret_cur, r.n_ret_col);
         p.v.add_op2(OP_OpenEphemeral, cur, n);
     }
+}
+
+/// Whether `e` or a node under it has `flag` (`EP_HasFunc`, `EP_Subquery`):
+/// a COLLATE node does not carry its operand's (sqlite3ExprAddCollateToken
+/// sets no propagated flags), but the RETURNING list's second resolution
+/// walks the whole tree.
+fn has_flag_deep(e: &Expr, flag: u32) -> bool {
+    e.has(flag)
+        || e.p_left.as_deref().is_some_and(|x| has_flag_deep(x, flag))
+        || e.p_right.as_deref().is_some_and(|x| has_flag_deep(x, flag))
+        || e.x_list
+            .as_ref()
+            .is_some_and(|l| l.a.iter().any(|it| has_flag_deep(&it.p_expr, flag)))
 }

@@ -1215,3 +1215,282 @@ fn row_value_misused_position_in_schema_expressions() {
         ",
     );
 }
+
+/// A JSON path that is not well formed is reported as SQLite's `%Q` of its
+/// bytes: quotes doubled, cut at a NUL, and non-UTF-8 bytes as themselves
+/// (not the JSON model's internal escapes). Found by the coverage-guided
+/// fuzzer.
+#[test]
+fn bad_json_path_message_bytes() {
+    assert_same(
+        "bad-json-path-bytes",
+        "SELECT json_extract(1, x'ff');
+         SELECT json_extract(1, x'41ff42');
+         SELECT json_extract(1, quote(x''));
+         SELECT json_extract(1, 'a''b');
+         SELECT json_extract(1, x'00');
+         SELECT json_extract(1, 'a' || x'00' || 'b');
+         SELECT json_set('[1]', x'ff', 2);
+         SELECT json_array_insert('[1]', 'q''', 2);
+         SELECT '{}' -> '$a''b';
+        ",
+    );
+}
+
+/// JSON text is read as a C string: a NUL after a complete value ends the
+/// document; a JSONB blob's `json_error_position` is its validity check.
+/// Found by the coverage-guided fuzzer.
+#[test]
+fn json_text_ends_at_nul() {
+    assert_same(
+        "json-nul",
+        "SELECT json_valid('7' || x'00'), json('7' || x'00'), json_valid('[1] ' || x'00' || 'zz');
+         SELECT json_error_position('[1]' || x'00' || 'x'), json('[1]' || x'00' || 'x');
+         SELECT json_extract('{\"a\":1}' || x'00', '$.a'), '{\"a\":1}' || x'00' ->> '$.a';
+         SELECT json_extract('7' || x'00', 15);
+         SELECT json_error_position(x'00'), json_error_position(x'13'), json_error_position(x'2331'),
+                json_error_position(x'233031'), json_error_position(x'3b2d31'),
+                json_error_position(jsonb('{\"a\":[1,2.5,\"x\\ny\"]}')),
+                json_error_position(x'8b0101'), json_error_position(x'4c17610101'),
+                json_error_position(x'59415c71'), json_error_position(x'5b315c');
+        ",
+    );
+}
+
+/// With an error already recorded (a call's arguments, whose walk goes on),
+/// a subquery nested in what a later subquery still resolves stops at the
+/// error too: the first error stands. Found by the coverage-guided fuzzer.
+#[test]
+fn nested_subquery_after_a_recorded_error() {
+    assert_same(
+        "nested-subquery-after-error",
+        "CREATE TABLE t0(c1);
+         CREATE TABLE t1(c0, c1);
+         SELECT (SELECT 1 FROM t1 AS a2 WHERE CASE 0 WHEN NULL THEN substr(a1.c2) ELSE (EXISTS (SELECT (a3.c0 IN (SELECT 1 FROM t0 AS a4 WHERE a3.c2)))) END) FROM t0 AS a1;
+         SELECT substr(a1.c2) OR (SELECT (SELECT a3.c2)) FROM t0 AS a1;
+         SELECT substr(a1.c2) OR (SELECT (SELECT 1 FROM t0 WHERE a3.c2)) FROM t0 AS a1;
+         SELECT substr(a1.c2) OR (SELECT 1 IN (SELECT a3.c2)) FROM t0 AS a1;
+         SELECT substr(a1.c2) OR (SELECT 1 IN (SELECT a3.c2 LIMIT 1)) FROM t0 AS a1;
+         SELECT substr(a1.c2) OR (SELECT (SELECT a1.c2)) FROM t0 AS a1;
+         SELECT glob(a0.c3) * (SELECT a0.c3);
+         SELECT glob(a0.c3) * (SELECT 1 FROM t1 WHERE a0.c3);
+         SELECT glob(a0.c3, 1) * (SELECT a0.c3);
+         SELECT hex(a2.c3) + (SELECT count(c2) OVER ()) FROM t0;
+         SELECT hex(a2.c3) + (SELECT count(c1) OVER w) FROM t0;
+         SELECT hex(a2.c3) + (SELECT row_number() OVER (ORDER BY zz)) FROM t0;
+         SELECT hex(a2.c3) NOT BETWEEN (1 IN (SELECT (EXISTS (SELECT count(c2) OVER (ORDER BY a5.c0))))) AND NULL FROM t0;
+        ",
+    );
+}
+
+/// A subquery in a CASE WHEN term or a BETWEEN bound is coded in the term
+/// itself: coded again (a RIGHT JOIN's unmatched-row loop), it is reused.
+/// Found by the coverage-guided fuzzer.
+#[test]
+fn subquery_in_case_or_between_reused() {
+    assert_same(
+        "case-between-subquery-reuse",
+        "CREATE TABLE t0(c0, c1, c2);
+         EXPLAIN QUERY PLAN SELECT 1 FROM t0 AS a3 RIGHT JOIN t0 AS a4 ON a4.c2 WHERE CASE WHEN (EXISTS (SELECT 5)) THEN 1 END;
+         EXPLAIN QUERY PLAN SELECT 1 FROM t0 AS a3 RIGHT JOIN t0 AS a4 ON a4.c2 WHERE CASE a4.c1 WHEN (SELECT 5) THEN 1 END;
+         EXPLAIN QUERY PLAN SELECT 1 FROM t0 AS a3 RIGHT JOIN t0 AS a4 ON a4.c2 WHERE a4.c0 BETWEEN (SELECT 1) AND (SELECT 9);
+         INSERT INTO t0 VALUES (1, 5, 1), (2, 6, NULL);
+         SELECT a4.c0 FROM t0 AS a3 RIGHT JOIN t0 AS a4 ON a4.c2 WHERE CASE a4.c1 WHEN (SELECT 5) THEN 1 END ORDER BY 1;
+         SELECT a4.c0 FROM t0 AS a3 RIGHT JOIN t0 AS a4 ON a4.c2 WHERE a4.c1 BETWEEN (SELECT 1) AND (SELECT 9) ORDER BY 1;
+        ",
+    );
+}
+
+/// An upsert's DO UPDATE is not coded once a BEFORE trigger's program
+/// failed (`sqlite3Update` stops at `pParse->nErr`), and its own error lets
+/// the INSERT go on coding its AFTER triggers (whose coding drops the
+/// error position). Found by the coverage-guided fuzzer.
+#[test]
+fn upsert_after_trigger_errors() {
+    assert_same(
+        "upsert-trigger-errors",
+        "CREATE TABLE t1(c0 INTEGER PRIMARY KEY, c1);
+         CREATE TRIGGER tr BEFORE INSERT ON t1 BEGIN UPDATE t1 SET c2 = 1; END;
+         INSERT INTO t1 VALUES (1, 2) ON CONFLICT(c0) DO NOTHING;
+         INSERT INTO t1 VALUES (1, 2) ON CONFLICT DO UPDATE SET c1 = zz;
+         INSERT INTO t1 VALUES (1, 2) ON CONFLICT(c0) DO UPDATE SET c1 = 1 WHERE zz;
+         DROP TRIGGER tr;
+         CREATE TRIGGER tr2 AFTER INSERT ON t1 BEGIN UPDATE t1 SET c1 = c9 WHERE c8; END;
+         INSERT INTO t1 VALUES (11, x'00') ON CONFLICT(c0) DO UPDATE SET c1 = zz;
+        ",
+    );
+}
+
+/// unhex() and strftime() read their text argument as bytes up to a NUL;
+/// a bad UTF-8 byte is no hex digit, and strftime copies it.
+#[test]
+fn unhex_strftime_text_bytes() {
+    assert_same(
+        "unhex-strftime-bytes",
+        "SELECT hex(unhex('41' || char(0) || 'zz')), hex(unhex(char(0))), hex(unhex('4' || char(0) || '1'));
+         SELECT typeof(unhex(CAST(x'ff' AS TEXT))), typeof(unhex(CAST(x'41ff' AS TEXT))),
+                typeof(unhex(CAST(x'ff' AS TEXT), CAST(x'ff' AS TEXT)));
+         CREATE TABLE t(a);
+         INSERT INTO t VALUES (char(NULL));
+         SELECT count(*) FROM t WHERE (1 + unhex(a)) IS NULL;
+         SELECT strftime(CAST(x'ff' AS TEXT)), strftime(CAST(x'41ff25592542' AS TEXT), '2024-01-02');
+        ",
+    );
+}
+
+/// A BLOB is JSON only when its header spans it (`jsonFuncArgMightBeBinary`,
+/// `jsonArgIsJsonb`): a NULL/true/false header with a payload is not; a
+/// later non-TEXT json_object() label replaces a value's error.
+#[test]
+fn json_blob_header_checks() {
+    assert_same(
+        "json-blob-header",
+        "SELECT json_object('a', x'4294967296');
+         SELECT json_array(x'12ff');
+         SELECT json_quote(x'02'), json_set('[]', '$[0]', x'00');
+         SELECT json_quote(x'1201');
+         SELECT json_set('[]', '$[0]', x'1000');
+         SELECT json_object('a', x'ff', 7, NULL);
+         SELECT json_object('a', x'ff', 'b', NULL);
+         SELECT x'4294967296' ->> '$[0]';
+        ",
+    );
+}
+
+/// Subqueries coded twice (a RIGHT JOIN's unmatched-row pass, an index
+/// with a repeated column): the operand of an index equality and an
+/// iif() argument are the term's own (reused), a BETWEEN's left operand is
+/// a copy (coded afresh). Found by the coverage-guided fuzzer.
+#[test]
+fn subquery_reuse_of_terms_coded_twice() {
+    assert_same(
+        "subquery-reuse-2",
+        "CREATE TABLE t0(c0, c1 INTEGER);
+         CREATE INDEX i0_1 ON t0(c1, c1);
+         EXPLAIN QUERY PLAN SELECT 1 FROM t0 AS a1 WHERE ((SELECT 5) = a1.c1);
+         CREATE TABLE t1(c0 INTEGER PRIMARY KEY, c1);
+         EXPLAIN QUERY PLAN SELECT 1 FROM t1 AS a0 RIGHT JOIN t1 AS a1 ON NULL WHERE (EXISTS (SELECT 1 FROM t1 AS a2 WHERE a1.c0)) BETWEEN 0 AND 1;
+         EXPLAIN QUERY PLAN SELECT 1 FROM t1 AS a0 RIGHT JOIN t1 AS a1 ON NULL WHERE iif((1 IN (SELECT c1 FROM t1)), 1);
+        ",
+    );
+}
+
+/// An error recorded while coding a RIGHT JOIN's sub-WHERE skips that
+/// sub-WHERE only (`if( pSubWInfo )`): coding goes on and a later
+/// "misuse of aggregate" replaces the message; an IN whose sizes differ
+/// after an error leaves the error's position alone; RETURNING resolves a
+/// subquery under a COLLATE afresh. Found by the coverage-guided fuzzer.
+#[test]
+fn errors_while_coding_go_on() {
+    assert_same(
+        "coding-errors-go-on",
+        "CREATE TABLE t0(c0, c1, c2, c3);
+         CREATE TABLE t1(c0, c1, c2);
+         SELECT 1 FROM t1 a0 JOIN t0 a2 ON (SELECT NULL FROM t0 FULL JOIN t1 a4 WHERE max((SELECT NULL)) GROUP BY a4.c1 HAVING count(a2.c1));
+         SELECT 1 FROM t1 a0 JOIN t0 a2 ON (SELECT NULL FROM t0 JOIN t1 a4 WHERE max((SELECT NULL)) GROUP BY a4.c1 HAVING count(a2.c1));
+         SELECT (SELECT 1 FROM t1 a1 JOIN t0 ON (SELECT count() HAVING count(c3))), ((7, 1) IN (SELECT 5));
+         INSERT INTO t1 VALUES (1, 0, 0) RETURNING (SELECT count(c1)) COLLATE BINARY;
+         INSERT INTO t1 VALUES (1, 0, 0) RETURNING (SELECT count(c1) WHERE ifnull(NULL, 'a')) COLLATE BINARY;
+         CREATE INDEX i1 ON t1(c1) WHERE (abs(1) BETWEEN NULL AND (1, 2));
+         CREATE INDEX i3 ON t1(c1) WHERE (abs(1) = (1, 2));
+         CREATE INDEX i9 ON t1(abs(c1, 2));
+        ",
+    );
+}
+
+/// `->` / `->>` abbreviated paths as jsonExtractFunc builds them: an
+/// alphanumeric label (the empty text too, a bad path) is `$.LABEL`,
+/// `[...]` is `$[...]` (not found outside an array), a NULL path is NULL.
+/// Found by the coverage-guided fuzzer.
+#[test]
+fn json_arrow_abbreviated_paths() {
+    assert_same(
+        "json-arrow-paths",
+        "SELECT '[1,2]' -> '[1]', '[1,2]' ->> '[#-1]', '{\"[x]\":5}' -> '[x]';
+         SELECT '{\"a\":{\"b\":2}}' -> 'a', '{\"a.b\":3}' ->> 'a.b', '{\"1\":4}' ->> '1',
+                '[9,8]' ->> 1, '[9,8]' ->> -1, '{\"1.5\":7}' ->> 1.5, '{\"A\":6}' ->> x'41';
+         SELECT '[1]' -> NULL, '{}' ->> '$[x]';
+         SELECT '[1]' ->> '[x]';
+         SELECT '{\"\":1}' ->> '';
+         SELECT ~1 ->> '';
+         SELECT '[1]' -> '[]';
+        ",
+    );
+}
+
+/// json_valid() of a BLOB: jsonArgIsJsonb decides (flags 0x04 / 0x08),
+/// else the bytes are JSON text. Found by the coverage-guided fuzzer.
+#[test]
+fn json_valid_blob_flags() {
+    assert_same(
+        "json-valid-blob",
+        "SELECT json_valid(x'31322E30'), json_valid(x'31322E30', 4), json_valid(x'31322E30', 8),
+                json_valid(jsonb('[1]')), json_valid(jsonb('[1]'), 4), json_valid(jsonb('[1]'), 8),
+                json_valid(x'8b0101', 4), json_valid(x'8b0101', 8), json_valid(x'8b0101', 1),
+                json_valid(x'13', 12), json_valid(x'1331', 12),
+                json_valid(CAST(mod(12, 13) AS BLOB));
+        ",
+    );
+}
+
+/// A table-valued function's arguments use columns of the tables before
+/// it: they count for a covering index (whereIsCoveringIndex) and for the
+/// columns a flattened subquery's table uses (recomputeColumnsUsed); a
+/// multi-row VALUES left of a RIGHT JOIN has its co-routine registers
+/// NULLed for the unmatched rows. Found by the coverage-guided fuzzer.
+#[test]
+fn table_valued_function_args_and_values_right_join() {
+    assert_same(
+        "tvf-args-colused",
+        "CREATE TABLE t0(c0, c1, c2, c3);
+         INSERT INTO t0 VALUES (1, 2, 3, 4), (7, 8, 9, 10);
+         CREATE INDEX i ON t0(NULL);
+         SELECT j.key, j.atom FROM t0, json_each(json_array(c3)) AS j ORDER BY 1, 2;
+         CREATE INDEX i2 ON t0(c0 + 1);
+         EXPLAIN QUERY PLAN SELECT j.key FROM t0, json_each(c3) AS j;
+         CREATE INDEX i0 ON t0(c0);
+         SELECT * FROM (SELECT j.key, j.atom FROM t0, json_each(json_array(t0.c1)) AS j ORDER BY 1, 2);
+         SELECT * FROM (SELECT j.key FROM t0, json_each(t0.c1) AS j WHERE c0 ORDER BY 1);
+         SELECT v.column1, t0.c0 FROM (VALUES (1), (2.5)) AS v FULL JOIN t0 ON v.column1 = t0.c0 ORDER BY 1, 2;
+         SELECT v.column1 FROM (VALUES (1), (2.5)) AS v RIGHT JOIN t0 ON v.column1 = t0.c0 ORDER BY 1;
+        ",
+    );
+}
+
+/// An error of an UPDATE … FROM's query (its SET and WHERE are resolved
+/// there) lets the UPDATE go on coding its triggers, whose coding drops the
+/// error position. Found by the coverage-guided fuzzer.
+#[test]
+fn update_from_error_then_triggers() {
+    assert_same(
+        "update-from-trigger",
+        "CREATE TABLE t0(c1);
+         CREATE TABLE t1(c0 PRIMARY KEY, c3);
+         UPDATE t1 SET c3 = zz FROM t0 AS u;
+         CREATE TRIGGER tr AFTER UPDATE ON t1 BEGIN UPDATE t1 SET c1 = NULL WHERE NULL; END;
+         UPDATE t1 SET c3 = zz FROM t0 AS u;
+         UPDATE t1 SET c3 = (((c0 & -1) IS NULL)) FROM t0 AS u WHERE yy;
+         UPDATE t1 SET c3 = 1 FROM t1;
+        ",
+    );
+}
+
+/// A RETURNING clause's error is recorded and the statement goes on coding
+/// its row triggers (whose coding drops the error position). Found by the
+/// coverage-guided fuzzer.
+#[test]
+fn returning_error_then_triggers() {
+    assert_same(
+        "returning-trigger",
+        "CREATE TABLE t0(c0, c1, c2, c3);
+         INSERT INTO t0 VALUES (1, 2, 3, 4) RETURNING zz;
+         CREATE TRIGGER tr AFTER INSERT ON t0 BEGIN UPDATE t0 SET c0 = c1 WHERE '1.5'; END;
+         INSERT INTO t0 VALUES ('abc', x'', -0.0, x'00') RETURNING ((c2 BETWEEN 2.0 AND a2.c2) % c1);
+         INSERT INTO t0 VALUES (x'4142', 11, -2, -3) RETURNING (NULL NOT IN (NULL OR likelyNULL));
+         DELETE FROM t0 RETURNING yy;
+         INSERT INTO t0 VALUES (1, 2, 3, 4) RETURNING abs(EXISTS (SELECT t9.c0), 1);
+         INSERT INTO t0 VALUES (100, -0.0, 1, 1) RETURNING iif(EXISTS (SELECT t9.c0));
+         INSERT INTO t0 VALUES (1, 2, 3, 4) RETURNING zz, (SELECT c1 FROM nosuch);
+        ",
+    );
+}

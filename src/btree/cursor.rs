@@ -21,7 +21,7 @@ const MAX_DEPTH: usize = 20;
 /// (`moveToChild`).
 fn push_frame<T>(stack: &mut Vec<T>, frame: T) -> Result<()> {
     if stack.len() >= MAX_DEPTH {
-        return Err(Error::Corrupt(alloc::string::String::from(
+        return Err(crate::fuzzcov::corrupt(alloc::string::String::from(
             "database disk image is malformed",
         )));
     }
@@ -44,7 +44,7 @@ pub fn read_payload(
     let usable = pager.usable_size();
     let room = (pager.page_count() as usize).saturating_mul(usable.saturating_sub(4));
     if payload.total_len > payload.local_len.saturating_add(room) {
-        return Err(Error::Corrupt(alloc::string::String::from(
+        return Err(crate::fuzzcov::corrupt(alloc::string::String::from(
             "database disk image is malformed",
         )));
     }
@@ -55,20 +55,24 @@ pub fn read_payload(
 
     let mut next = payload.overflow;
     while next != 0 && out.len() < payload.total_len {
+        // Each link of the chain, by whether it is the last one.
+        cov!(payload.total_len - out.len() <= usable.saturating_sub(4));
         let page = pager.page(next)?;
         let data = page.data();
         let next_ptr = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
         let remaining = payload.total_len - out.len();
         let take = remaining.min(usable - 4);
         if 4 + take > data.len() {
-            return Err(Error::Corrupt("overflow page too small".into()));
+            return Err(crate::fuzzcov::corrupt("overflow page too small".into()));
         }
         out.extend_from_slice(&data[4..4 + take]);
         next = next_ptr;
     }
 
     if out.len() != payload.total_len {
-        return Err(Error::Corrupt("overflow chain shorter than payload".into()));
+        return Err(crate::fuzzcov::corrupt(
+            "overflow chain shorter than payload".into(),
+        ));
     }
     Ok(out)
 }

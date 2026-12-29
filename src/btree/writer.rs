@@ -58,7 +58,9 @@ fn seek_table_path(wp: &WritePager, root: u32, rowid: i64) -> Result<(super::eng
                 let hdr = cellops::header_len(kind);
                 let n = cellops::num_cells(d, body);
                 if body + hdr + 2 * n > usable {
-                    return Err(Error::Corrupt("cell pointer array past page".into()));
+                    return Err(crate::fuzzcov::corrupt(
+                        "cell pointer array past page".into(),
+                    ));
                 }
                 match kind {
                     PageType::InteriorTable => {
@@ -67,8 +69,10 @@ fn seek_table_path(wp: &WritePager, root: u32, rowid: i64) -> Result<(super::eng
                         while lo < hi {
                             let mid = (lo + hi) / 2;
                             let pc = cellops::cell_ptr(d, body, hdr, mid, usable)?;
-                            let (key, _) = varint::decode_i64(&d[pc + 4..usable])
-                                .ok_or_else(|| Error::Corrupt("bad interior key".into()))?;
+                            let (key, _) =
+                                varint::decode_i64(&d[pc + 4..usable]).ok_or_else(|| {
+                                    crate::fuzzcov::corrupt("bad interior key".into())
+                                })?;
                             if key < rowid {
                                 lo = mid + 1;
                             } else {
@@ -95,9 +99,9 @@ fn seek_table_path(wp: &WritePager, root: u32, rowid: i64) -> Result<(super::eng
                             let mid = (lo + hi) / 2;
                             let pc = cellops::cell_ptr(d, body, hdr, mid, usable)?;
                             let (_, n1) = varint::decode(&d[pc..usable])
-                                .ok_or_else(|| Error::Corrupt("bad leaf cell".into()))?;
+                                .ok_or_else(|| crate::fuzzcov::corrupt("bad leaf cell".into()))?;
                             let (key, _) = varint::decode_i64(&d[pc + n1..usable])
-                                .ok_or_else(|| Error::Corrupt("bad leaf rowid".into()))?;
+                                .ok_or_else(|| crate::fuzzcov::corrupt("bad leaf rowid".into()))?;
                             match key.cmp(&rowid) {
                                 core::cmp::Ordering::Less => lo = mid + 1,
                                 core::cmp::Ordering::Greater => hi = mid,
@@ -110,7 +114,9 @@ fn seek_table_path(wp: &WritePager, root: u32, rowid: i64) -> Result<(super::eng
                         }
                         Ok(Err((lo, exists)))
                     }
-                    _ => Err(Error::Corrupt("table b-tree contains an index page".into())),
+                    _ => Err(crate::fuzzcov::corrupt(
+                        "table b-tree contains an index page".into(),
+                    )),
                 }
             },
         )??;
@@ -125,11 +131,13 @@ fn seek_table_path(wp: &WritePager, root: u32, rowid: i64) -> Result<(super::eng
             }
         }
     }
-    Err(Error::Corrupt("b-tree depth limit exceeded".into()))
+    Err(crate::fuzzcov::corrupt(
+        "b-tree depth limit exceeded".into(),
+    ))
 }
 
 fn short_page() -> Error {
-    Error::Corrupt("page too small for b-tree header".into())
+    crate::fuzzcov::corrupt("page too small for b-tree header".into())
 }
 
 /// Delete the row with `rowid` from the table b-tree at `root`, if present.

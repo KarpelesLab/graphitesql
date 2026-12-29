@@ -1284,6 +1284,25 @@ pub fn strftime(args: &[Value]) -> Value {
     let Some(mut p) = is_date(&args[1..]) else {
         return Value::Null;
     };
+    // Non-UTF-8 format text: its bad bytes are copied as they are (no
+    // conversion starts with one).
+    let raw: &[u8] = match &args[0] {
+        Value::Text(t) => t.as_bytes(),
+        Value::Blob(b) => b,
+        _ => b"",
+    };
+    let raw = &raw[..raw.iter().position(|&c| c == 0).unwrap_or(raw.len())];
+    if core::str::from_utf8(raw).is_err() {
+        let mut out = alloc::vec::Vec::with_capacity(raw.len());
+        for chunk in raw.utf8_chunks() {
+            match render_strftime(chunk.valid(), &mut p) {
+                Some(s) => out.extend_from_slice(s.as_bytes()),
+                None => return Value::Null,
+            }
+            out.extend_from_slice(chunk.invalid());
+        }
+        return Value::Text(crate::value::Text::from_bytes(out));
+    }
     match render_strftime(&fmt, &mut p) {
         Some(s) => Value::Text(s.into()),
         None => Value::Null,

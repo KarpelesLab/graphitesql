@@ -129,6 +129,10 @@ pub struct SubqueryParse {
     /// once its FROM terms are looked up, and the outermost expansion
     /// fails with it. (Added at the end.)
     pub expand_err: Option<Error>,
+    /// The error recorded before a subquery's partial resolution (see
+    /// `resolve_expr_subselect`): `pParse->nErr` stays set for the
+    /// subqueries nested in what it still resolves.
+    pub probe_err: Option<String>,
     /// The depth of `sqlite3SelectExpand` walks in progress.
     pub expand_depth: u32,
 }
@@ -938,7 +942,7 @@ fn walk_expand_window(p: &mut Parse, w: &mut super::window::Window) -> Result<()
 }
 
 /// `walkExpr` with the expander: expand every subquery inside `e`.
-fn walk_expand(p: &mut Parse, e: &mut Expr) -> Result<()> {
+pub(super) fn walk_expand(p: &mut Parse, e: &mut Expr) -> Result<()> {
     if e.has(EP_WinFunc)
         && let Some(w) = e.y_win.as_deref_mut()
     {
@@ -1144,7 +1148,10 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
     // column's root node only, `pParse->nErr` aborting the walk after it —
     // unless a LIMIT or a FROM-clause subquery, resolved first, aborts it
     // before: a name there is looked up, its error replacing the prior one.
-    let prior = (p.agg.n_nc_err > 0).then(|| p.z_err_msg.clone()).flatten();
+    let prior = (p.agg.n_nc_err > 0)
+        .then(|| p.z_err_msg.clone())
+        .flatten()
+        .or_else(|| p.sq.probe_err.clone());
     let r = if let Some(m) = prior.clone().filter(|_| sub.sel_flags & SF_Expanded != 0) {
         if sub.p_limit.is_none()
             && sub.p_prior.is_none()
@@ -1164,8 +1171,19 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
             probe.p_order_by = None;
             let saved = (p.z_err_msg.take(), p.agg.n_nc_err, p.err_offset);
             p.agg.n_nc_err = 0;
-            match sqlite3_resolve_select_names(p, &mut probe) {
+            // A subquery nested in the probe still sees the error.
+            let saved_probe = p.sq.probe_err.replace(m.clone());
+            let r = sqlite3_resolve_select_names(p, &mut probe);
+            p.sq.probe_err = saved_probe;
+            match r {
                 Ok(()) => {
+                    (p.z_err_msg, p.agg.n_nc_err, p.err_offset) = saved;
+                    Err(Error::Error(m))
+                }
+                // The nested subquery's walk stopped on the error itself
+                // (no new error recorded: a new one, even with the same
+                // text, replaces it and its position).
+                Err(Error::Error(z)) if z == m && p.z_err_msg.is_none() => {
                     (p.z_err_msg, p.agg.n_nc_err, p.err_offset) = saved;
                     Err(Error::Error(m))
                 }
@@ -1225,7 +1243,9 @@ pub fn resolve_expr_subselect(p: &mut Parse, nc: &mut NameContext, e: &mut Expr)
 fn visited_after_error(e: &Expr) -> Option<Expr> {
     match e.op {
         TK_ID => Some(e.clone()),
-        TK_FUNCTION if e.y_win.is_none() => {
+        // (A window function's arguments too: its window is not resolved
+        // once an error is recorded.)
+        TK_FUNCTION => {
             let mut f = e.clone();
             if let Some(list) = f.x_list.as_mut() {
                 let mut stopped = false;
@@ -1955,6 +1975,10 @@ fn recompute_columns_used(sel: &mut Select, i: usize) {
             for it in &x.p_src.a {
                 if let Some(sub) = it.p_select.as_deref() {
                     walk_s(sub, cur, m);
+                }
+                // sqlite3WalkSelectFrom: a table-valued function's arguments.
+                for a in it.func_args.iter().flat_map(|l| l.a.iter()) {
+                    walk_e(&a.p_expr, cur, m);
                 }
             }
             s = x.p_prior.as_deref();

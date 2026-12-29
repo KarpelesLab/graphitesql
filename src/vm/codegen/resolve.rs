@@ -659,6 +659,9 @@ fn are_double_quoted_strings_enabled(p: &Parse, nc: &NameContext) -> bool {
 /// `NC_IsDDL`: resolving names in a CREATE statement (`sqlite3ResolveSelfReference`
 /// while it is compiled).
 pub const NC_IsDDL: u32 = 0x010000;
+/// `NC_FromDDL`: the expression is of a schema element outside TEMP; each
+/// call it resolves reports its errors with no source position.
+pub const NC_FromDDL: u32 = 0x040000;
 
 /// `EP_SubtArg`: an argument of a `SQLITE_SUBTYPE` function.
 pub const EP_SubtArg: u32 = 0x8000_0000;
@@ -747,6 +750,12 @@ fn expr_probability(p: &Expr) -> i32 {
 
 /// The `TK_FUNCTION` case of `resolveExprStep`.
 fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result<()> {
+    // `if( pNC->ncFlags & NC_FromDDL ) ExprSetProperty(pExpr, EP_FromDDL)`:
+    // from here on (not for an error at the comparison above it, whose
+    // position is this call's) the call has no source position.
+    if nc.nc_flags & NC_FromDDL != 0 {
+        e.flags |= EP_Reduced;
+    }
     let n = e.x_list.as_ref().map_or(0, |l| l.n_expr());
     let z_id = e.u_token.clone().unwrap_or_default();
     let saved_allow_flags = nc.nc_flags & (NC_AllowAgg | NC_AllowWin);
@@ -900,7 +909,9 @@ fn resolve_function(p: &mut Parse, nc: &mut NameContext, e: &mut Expr) -> Result
             nc,
             e.p_left.as_deref_mut().and_then(|o| o.x_list.as_mut()),
         )?;
-        if p_win_is && p.agg.n_nc_err == 0 {
+        // `if( pWin && pParse->nErr==0 )`: not in the partial resolution
+        // that follows a recorded error (`probe_err`) either.
+        if p_win_is && p.agg.n_nc_err == 0 && p.sq.probe_err.is_none() {
             // sqlite3WindowUpdate, then the window's own expressions, then
             // sqlite3WindowLink (window.c).
             let def = p_def.clone().expect("window function def");
@@ -1413,10 +1424,12 @@ pub fn check_index_self_ref(
     // land in its program; the subquery is an error anyway).
     let mut x = super::select::sqlite3_run_parser(p, |p| expr_from_ast(e, &mut p.vars))?;
     // sqlite3 reports the errors of a function call of an index (misuse,
-    // non-deterministic) with no source position.
-    if tab.i_db != 1 {
-        no_func_offsets(&mut x);
-    }
+    // non-deterministic) with no source position (NC_FromDDL).
+    let nc_flags = if tab.i_db != 1 {
+        nc_flags | NC_FromDDL
+    } else {
+        nc_flags
+    };
     let mut src = SrcList {
         a: alloc::vec![SrcItem {
             z_name: tab.name.clone(),
@@ -1434,24 +1447,5 @@ pub fn check_index_self_ref(
     match &p.z_err_msg {
         Some(m) => Err(Error::Error(m.clone())),
         None => Ok(()),
-    }
-}
-
-/// `NC_FromDDL` (`sqlite3ResolveSelfReference` of a table outside TEMP):
-/// every TK_FUNCTION node is `EP_FromDDL`, so the errors raised at a call
-/// (misuse, argument count, non-deterministic, …) carry no source position.
-pub(super) fn no_func_offsets(e: &mut Expr) {
-    if e.op == TK_FUNCTION {
-        e.flags |= EP_Reduced;
-    }
-    for c in [e.p_left.as_deref_mut(), e.p_right.as_deref_mut()]
-        .into_iter()
-        .flatten()
-    {
-        no_func_offsets(c);
-    }
-    if let Some(l) = e.x_list.as_mut() {
-        l.a.iter_mut()
-            .for_each(|it| no_func_offsets(&mut it.p_expr));
     }
 }

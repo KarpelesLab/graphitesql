@@ -19,7 +19,7 @@ use super::cellops;
 use super::page::{PageType, payload_split};
 use super::writer::write_overflow_chain;
 use crate::btree::cursor::read_payload;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::format::TextEncoding;
 use crate::format::record::decode_record;
 use crate::pager::{PageSource, WritePager};
@@ -113,7 +113,7 @@ fn seek_index_path(
             wp.with_page(page_no, |d| -> Result<(Option<u32>, usize, bool)> {
                 let kind = cellops::page_type(
                     *d.first()
-                        .ok_or_else(|| Error::Corrupt("short page".into()))?,
+                        .ok_or_else(|| crate::fuzzcov::corrupt("short page".into()))?,
                 )?;
                 let found = search_index_page(wp, d, kind, target, cmp, usable)?;
                 match (kind, found) {
@@ -129,7 +129,9 @@ fn seek_index_path(
                         };
                         Ok((Some(child), idx, false))
                     }
-                    _ => Err(Error::Corrupt("index b-tree contains a table page".into())),
+                    _ => Err(crate::fuzzcov::corrupt(
+                        "index b-tree contains a table page".into(),
+                    )),
                 }
             })??;
         path.push((page_no, idx));
@@ -138,7 +140,9 @@ fn seek_index_path(
             None => return Ok((path, found)),
         }
     }
-    Err(Error::Corrupt("b-tree depth limit exceeded".into()))
+    Err(crate::fuzzcov::corrupt(
+        "b-tree depth limit exceeded".into(),
+    ))
 }
 
 /// The full record of index cell `i` on page `d` — borrowed straight from the
@@ -158,12 +162,12 @@ fn index_cell_record<'a>(
         pc
     };
     let (plen, n1) = varint::decode(d.get(key_off..usable).unwrap_or(&[]))
-        .ok_or_else(|| Error::Corrupt("bad index cell".into()))?;
+        .ok_or_else(|| crate::fuzzcov::corrupt("bad index cell".into()))?;
     let plen = plen as usize;
     let start = key_off + n1;
     let (local, ov) = payload_split(kind, usable, plen);
     if start + local + if ov { 4 } else { 0 } > usable {
-        return Err(Error::Corrupt("index cell past page".into()));
+        return Err(crate::fuzzcov::corrupt("index cell past page".into()));
     }
     if !ov {
         return Ok(Cow::Borrowed(&d[start..start + local]));
@@ -195,7 +199,9 @@ fn search_index_page(
 ) -> Result<core::result::Result<usize, usize>> {
     let n = cellops::num_cells(d, 0);
     if cellops::header_len(kind) + 2 * n > usable {
-        return Err(Error::Corrupt("cell pointer array past page".into()));
+        return Err(crate::fuzzcov::corrupt(
+            "cell pointer array past page".into(),
+        ));
     }
     let (mut lo, mut hi) = (0usize, n);
     while lo < hi {
@@ -265,11 +271,11 @@ struct Fields<'a> {
 
 impl<'a> Fields<'a> {
     fn new(rec: &'a [u8]) -> Result<Self> {
-        let (h, n) =
-            varint::decode(rec).ok_or_else(|| Error::Corrupt("bad record header".into()))?;
+        let (h, n) = varint::decode(rec)
+            .ok_or_else(|| crate::fuzzcov::corrupt("bad record header".into()))?;
         let h = h as usize;
         if h > rec.len() || h < n {
-            return Err(Error::Corrupt("bad record header length".into()));
+            return Err(crate::fuzzcov::corrupt("bad record header length".into()));
         }
         Ok(Fields {
             rec,
@@ -284,14 +290,14 @@ impl<'a> Fields<'a> {
             return Ok(None);
         }
         let (st, n) = varint::decode(&self.rec[self.hdr..self.hdr_end])
-            .ok_or_else(|| Error::Corrupt("bad serial type".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("bad serial type".into()))?;
         self.hdr += n;
         let len = crate::value::SerialType(st)
             .content_len()
-            .ok_or_else(|| Error::Corrupt("reserved serial type".into()))?;
+            .ok_or_else(|| crate::fuzzcov::corrupt("reserved serial type".into()))?;
         let end = self.body + len;
         if end > self.rec.len() {
-            return Err(Error::Corrupt("record body too short".into()));
+            return Err(crate::fuzzcov::corrupt("record body too short".into()));
         }
         let body = &self.rec[self.body..end];
         self.body = end;

@@ -1035,13 +1035,15 @@ pub fn sqlite3_create_table(p: &mut Parse, ct: &ast::CreateTable) -> Result<()> 
                             }
                             e => e,
                         };
-                        let mut x = super::tree::expr_from_ast(e, &mut p.vars)?;
+                        let x = super::tree::expr_from_ast(e, &mut p.vars)?;
                         // NC_FromDDL: a table outside TEMP reports the
                         // errors of its calls with no position.
-                        if i_db != 1 {
-                            super::resolve::no_func_offsets(&mut x);
-                        }
-                        let r = resolve_self_reference_expr(p, &tab, x, super::resolve::NC_IdxExpr);
+                        let flags = if i_db != 1 {
+                            super::resolve::NC_IdxExpr | super::resolve::NC_FromDDL
+                        } else {
+                            super::resolve::NC_IdxExpr
+                        };
+                        let r = resolve_self_reference_expr(p, &tab, x, flags);
                         // (An error the walk went on after still fails it.)
                         if let Some(e) = r.err().or_else(|| p.z_err_msg.clone().map(Error::Error)) {
                             return Err(pk_term_error(p, e, start, i_db == 1));
