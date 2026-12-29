@@ -43,7 +43,7 @@ grammar sweep (`tests/parser_parity.rs`) and SQLite's own TCL suite
 
 ## 3. Remaining work
 
-State as of 2026-12-28: one engine on SQLite's bytecode; every TCL-suite case
+State as of 2026-12-29: one engine on SQLite's bytecode; every TCL-suite case
 and every grammar-sweep case (seeds 1-59) matches sqlite3 3.55.0; pages,
 WAL frames and journals are byte-identical; SQLite's byte-range lock protocol
 (through the in-house `oscall` crate) lets graphitesql and sqlite3 processes
@@ -52,11 +52,16 @@ passes; Linux release CLIs are static, libc-free `fullrust` builds.
 
 ### 3.1 Performance
 
-- **speedtest1** *(M)* — ≈0.9x SQLite's wall time, ≈1.39x its user
-  instructions. Read-only and LIKE tests are at or near parity; bulk-write
-  tests are 1.5-2.1x SQLite's instructions: b-tree rebalance (page copies),
-  ephemeral-table inserts, function dispatch by name, REAL-to-text
-  conversion, VACUUM *(in progress)*.
+- **speedtest1** *(M)* — ≈0.85x SQLite's wall time, ≈1.12x its
+  instructions (callgrind). Remaining: the per-row insert path (1.3-1.5x
+  on tests 180-300) and per-statement overhead in `src/connection`.
+- **Query shapes beyond speedtest1** *(M)* — `examples/shape_bench.rs`
+  (46 shapes beside the sqlite3 CLI): most are 0.5-1.3x; recursive CTEs,
+  partitioned windows and ORDER BY ... LIMIT are ~2x (b-tree write path
+  on ephemeral tables), group_concat with a separator ~2x *(in progress)*.
+- **Function calls** — built-ins run on their registers; JSON functions
+  set their own subtype and share json.c's parse cache. Remaining: about
+  10-30 instructions of fixed overhead per call.
 
 ### 3.2 Storage
 
@@ -75,16 +80,12 @@ passes; Linux release CLIs are static, libc-free `fullrust` builds.
 - `total_changes()`/`changes()` do not count FTS modules' internal
   statements the way SQLite does.
 
-### 3.4 Testing
-
-- Coverage guidance for the fuzzers (`tests/fuzz_sql.rs`, differential
-  against sqlite3, and `tests/fuzz_corruption.rs`): a dependency-free,
-  `unsafe`-free counter table behind an opt-in feature.
-
 ### 3.5 Decisions
 
-- Huge-argument `sin`/`cos` last-ulp differences vs glibc: accepted
-  (2026-12-23); graphitesql does not port glibc's libm.
+- Math functions return glibc's bits (`sin`/`cos`/`tan`/`atan` are ports
+  of glibc's FMA builds, 2026-12-29), so the huge-argument `sin`/`cos`
+  difference accepted on 2026-12-23 is gone. On x86_64 CPUs without FMA,
+  glibc picks unfused variants whose last bit can differ.
 - The opt-in `unicode` feature (full-Unicode `upper()`/`lower()`/`LIKE`
   folding) stays; the default build folds ASCII only, like sqlite3
   (2026-12-23).
