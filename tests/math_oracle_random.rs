@@ -7,7 +7,8 @@
 //! interval, random arguments also land near rounding boundaries, where the
 //! answer depends on exactly which libm `sqlite3` links (glibc version, FMA
 //! or not). The test therefore only passes against the reference libm
-//! graphitesql reproduces — glibc 2.43 on an FMA-capable x86_64 — and is
+//! graphitesql reproduces — glibc 2.43 on an FMA-capable x86_64 (its sin,
+//! cos, tan and atan are unchanged since at least 2.39) — and is
 //! `#[ignore]`d by default. Run it with
 //!
 //! ```text
@@ -15,8 +16,7 @@
 //! ```
 //!
 //! (`GRAPHITESQL_MATH_ORACLE_N` sets the arguments per function, default
-//! 20000). Huge `sin`/`cos`/`tan` arguments (beyond 2^20·π/2), where a
-//! last-ulp difference from glibc is known and accepted, are left out.
+//! 20000).
 
 #![cfg(feature = "std")]
 
@@ -36,11 +36,16 @@ impl Rng {
     fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
-    /// A random double with an exponent in `[lo, hi]` and a random sign.
+    /// A random double with an exponent in `[lo, hi]` and a random sign
+    /// (a random subnormal for an exponent below -1022).
     fn mag(&mut self, lo: i32, hi: i32) -> f64 {
         let e = lo + (self.next() % (hi - lo + 1) as u64) as i32;
         let m = self.next() & ((1u64 << 52) - 1);
-        f64::from_bits((self.next() & (1u64 << 63)) | (((e + 1023) as u64) << 52) | m)
+        let s = self.next() & (1u64 << 63);
+        if e < -1022 {
+            return f64::from_bits(s | m >> 1);
+        }
+        f64::from_bits(s | (((e + 1023) as u64) << 52) | m)
     }
     fn sign(&mut self) -> f64 {
         if self.next() & 1 == 0 { 1.0 } else { -1.0 }
@@ -67,7 +72,12 @@ fn args(f: &str, r: &mut Rng, i: u64) -> (f64, f64) {
         },
         "sin" | "cos" | "tan" => match k {
             0 => r.unit() * 20.0 - 10.0,
-            1 => r.mag(-32, 20),
+            1 => match i % 32 {
+                1 => r.mag(-1074, 1023),
+                9 => r.mag(20, 1023),
+                17 => r.mag(26, 60),
+                _ => r.mag(-32, 20),
+            },
             2 => {
                 let n = (r.next() % 2_000_000) as f64 - 1_000_000.0;
                 n * std::f64::consts::FRAC_PI_2 * (1.0 + r.mag(-53, -40))
@@ -78,7 +88,10 @@ fn args(f: &str, r: &mut Rng, i: u64) -> (f64, f64) {
         },
         "atan" => match k {
             0 => r.unit() * 20.0 - 10.0,
-            1 => r.mag(-32, 70),
+            1 => match i % 16 {
+                1 => r.mag(-1074, 1023),
+                _ => r.mag(-32, 70),
+            },
             2 => ((r.next() % 65) as f64 / 64.0 + r.mag(-60, -8)) * r.sign(),
             3 => 1.0 / ((r.next() % 64 + 1) as f64 / 64.0 + r.mag(-60, -8)),
             _ => r.mag(-8, 8),
@@ -190,37 +203,18 @@ fn random_args_match_sqlite3_bit_for_bit() {
         }
     }
     assert_eq!(got.len(), want.len(), "row counts differ");
-    // sin, cos, tan and atan are correctly rounded here; glibc's (IBM
-    // Accurate Mathematical Library) are not quite, so near a rounding
-    // midpoint the two can be an ulp apart — about 0.1% of these arguments.
-    // Allow exactly that much; everything else must match bit for bit.
-    let near = ["sin", "cos", "tan", "atan"];
-    let mut bad = Vec::new();
-    let mut one_ulp = vec![0u64; funcs.len()];
-    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-        if g == w {
-            continue;
-        }
-        let fi = i / n as usize;
-        let f = funcs[fi];
-        let bits = |s: &str| u64::from_str_radix(s.rsplit('|').next().unwrap_or(""), 16).ok();
-        let ulps = match (bits(g), bits(w)) {
-            (Some(a), Some(b)) => a.abs_diff(b),
-            _ => u64::MAX,
-        };
-        if near.contains(&f) && ulps == 1 {
-            one_ulp[fi] += 1;
-        } else {
-            bad.push(format!("  {f}: graphitesql {g} vs sqlite3 {w}"));
-        }
-    }
-    let per_fn: Vec<String> = funcs
+    let bad: Vec<String> = got
         .iter()
-        .zip(&one_ulp)
-        .filter(|(_, k)| **k > 0)
-        .map(|(f, k)| format!("{f} {k}"))
+        .zip(&want)
+        .enumerate()
+        .filter(|(_, (g, w))| g != w)
+        .map(|(i, (g, w))| {
+            format!(
+                "  {}: graphitesql {g} vs sqlite3 {w}",
+                funcs[i / n as usize]
+            )
+        })
         .collect();
-    eprintln!("1-ulp differences from glibc: {}", per_fn.join(", "));
     assert!(
         bad.is_empty(),
         "{} of {} results differ:\n{}",
@@ -228,7 +222,4 @@ fn random_args_match_sqlite3_bit_for_bit() {
         got.len(),
         bad.iter().take(40).cloned().collect::<Vec<_>>().join("\n")
     );
-    for (f, k) in funcs.iter().zip(&one_ulp) {
-        assert!(*k * 200 <= n, "{f}: {k} of {n} results an ulp off glibc");
-    }
 }

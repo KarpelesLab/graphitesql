@@ -11,6 +11,8 @@
 //! glibc libm the real `sqlite3` calls; the "libm-compatible transcendental
 //! functions" section comment explains how each one gets there.
 
+mod ibm;
+
 /// Absolute value.
 pub fn abs(x: f64) -> f64 {
     if x < 0.0 { -x } else { x }
@@ -103,33 +105,6 @@ pub fn powi(base: f64, exp: i32) -> f64 {
 /// π.
 pub const PI: f64 = core::f64::consts::PI;
 
-/// Scale `x` by `2^k`, preserving subnormals and overflow the way IEEE `ldexp`
-/// does. A single `x * 2^k` would flush an overflowing or underflowing power to
-/// ±∞ / 0 before the multiply; splitting `k` keeps the gradual-underflow tail
-/// (so `exp(-745)` lands on the smallest subnormal, matching SQLite) and lets a
-/// genuine overflow become ±∞ rather than NaN.
-fn ldexp(x: f64, k: i32) -> f64 {
-    if k > 1023 {
-        let mut y = x * powi(2.0, 1023);
-        let mut rem = k - 1023;
-        while rem > 1023 {
-            y *= powi(2.0, 1023);
-            rem -= 1023;
-        }
-        y * powi(2.0, rem)
-    } else if k < -1022 {
-        let mut y = x * powi(2.0, -1022);
-        let mut rem = k + 1022;
-        while rem < -1022 {
-            y *= powi(2.0, -1022);
-            rem += 1022;
-        }
-        y * powi(2.0, rem)
-    } else {
-        x * powi(2.0, k)
-    }
-}
-
 /// Smallest integer `>= x`.
 pub fn ceil(x: f64) -> f64 {
     -floor(-x)
@@ -211,238 +186,6 @@ fn two_prod(a: f64, b: f64) -> (f64, f64) {
     (p, prod_err_soft(a, b, p))
 }
 
-/// `2^24` and `2^-24`, the 24-bit chunk radix used by the Payne–Hanek reduction.
-const TWO24: f64 = 16_777_216.0;
-const TWON24: f64 = 1.0 / 16_777_216.0;
-
-/// First 66 24-bit chunks of `2/π` (fdlibm `ipio2`): chunk `i` weighs
-/// `2^(-24(i+1))`. 66 entries cover every finite `f64` exponent (the largest
-/// needs ≈`(e0-3)/24 + jk ≈ 45` terms, plus a few for the recompute step).
-#[rustfmt::skip]
-const IPIO2: [i32; 66] = [
-    0xA2F983, 0x6E4E44, 0x1529FC, 0x2757D1, 0xF534DD, 0xC0DB62,
-    0x95993C, 0x439041, 0xFE5163, 0xABDEBB, 0xC561B7, 0x246E3A,
-    0x424DD2, 0xE00649, 0x2EEA09, 0xD1921C, 0xFE1DEB, 0x1CB129,
-    0xA73EE8, 0x8235F5, 0x2EBB44, 0x84E99C, 0x7026B4, 0x5F7E41,
-    0x3991D6, 0x398353, 0x39F49C, 0x845F8B, 0xBDF928, 0x3B1FF8,
-    0x97FFDE, 0x05980F, 0xEF2F11, 0x8B5A0A, 0x6D1F6D, 0x367ECF,
-    0x27CB09, 0xB74F46, 0x3F669E, 0x5FEA2D, 0x7527BA, 0xC7EBE5,
-    0xF17B3D, 0x0739F7, 0x8A5292, 0xEA6BFB, 0x5FB11F, 0x8D5D08,
-    0x560330, 0x46FC7B, 0x6BABF0, 0xCFBC20, 0x9AF436, 0x1DA9E3,
-    0x91615E, 0xE61B08, 0x659985, 0x5F14A0, 0x68408D, 0xFFD880,
-    0x4D7327, 0x310606, 0x1556CA, 0x73A8C9, 0x60E27B, 0xC08C6B,
-];
-
-/// π/2 cut into 24-bit chunks (fdlibm `PIo2`); their sum reconstructs π/2 to
-/// well beyond double precision.
-#[rustfmt::skip]
-const PIO2_CHUNKS: [f64; 8] = [
-    1.570_796_251_296_997,
-    7.549_789_415_861_596e-08,
-    5.390_302_529_957_765e-15,
-    3.282_003_415_807_913e-22,
-    1.270_655_753_080_676e-29,
-    1.229_333_089_811_113_3e-36,
-    2.733_700_538_164_645_6e-44,
-    2.167_416_838_778_048_2e-51,
-];
-
-/// Payne–Hanek range reduction (fdlibm `__kernel_rem_pio2`, `prec = 1` /
-/// double). Given `x` broken into `nx` 24-bit chunks with `x[0]·2^e0` matching
-/// the top 24 bits, returns `(n, y0, y1)` where `y0 + y1 = x − n·(π/2)`,
-/// `|y0+y1| < π/2`, and `n & 7` is the quadrant count. This is a faithful
-/// translation of the C: it multiplies `x` by the `IPIO2` bits of `2/π`, drops
-/// the (huge integer) part known to be `0 mod 8`, and distils the fraction.
-fn rem_pio2_large(x: &[f64], e0: i32, nx: usize) -> (i32, f64, f64) {
-    // prec = 1 (double): jk = 4 initial terms of IPIO2, jp = jk terms of PIo2.
-    let jk = 4i32;
-    let jp = jk;
-
-    let jx = nx as i32 - 1;
-    let mut jv = (e0 - 3) / 24;
-    if jv < 0 {
-        jv = 0;
-    }
-    let mut q0 = e0 - 24 * (jv + 1);
-
-    let mut f = [0.0f64; 20];
-    let mut q = [0.0f64; 20];
-    let mut iq = [0i32; 20];
-    let mut fq = [0.0f64; 20];
-
-    // f[i] = ipio2[jv - jx + i], zero-padded on the low side.
-    let m = jx + jk;
-    for (i, fi) in f.iter_mut().take((m + 1) as usize).enumerate() {
-        let j = jv - jx + i as i32;
-        *fi = if j < 0 { 0.0 } else { IPIO2[j as usize] as f64 };
-    }
-
-    // q[i] = Σ_j x[j]·f[jx+i-j], the 24-bit chunks of x·(2/π).
-    for i in 0..=jk {
-        let mut fw = 0.0;
-        for jj in 0..=jx {
-            fw += x[jj as usize] * f[(jx + i - jj) as usize];
-        }
-        q[i as usize] = fw;
-    }
-
-    let mut jz = jk;
-    let n;
-    let ih;
-    let mut z;
-    loop {
-        // Distil q[] into the integer chunks iq[], reversed.
-        let mut i = 0i32;
-        let mut jj = jz;
-        z = q[jz as usize];
-        while jj > 0 {
-            let fw = ((TWON24 * z) as i32) as f64;
-            iq[i as usize] = (z - TWO24 * fw) as i32;
-            z = q[(jj - 1) as usize] + fw;
-            i += 1;
-            jj -= 1;
-        }
-
-        // Compute n = the integer part mod 8, leaving z as the fraction.
-        z = ldexp(z, q0);
-        z -= 8.0 * floor(z * 0.125);
-        let mut nn = z as i32;
-        z -= nn as f64;
-        let mut ihh = 0i32;
-        if q0 > 0 {
-            let i2 = iq[(jz - 1) as usize] >> (24 - q0);
-            nn += i2;
-            iq[(jz - 1) as usize] -= i2 << (24 - q0);
-            ihh = iq[(jz - 1) as usize] >> (23 - q0);
-        } else if q0 == 0 {
-            ihh = iq[(jz - 1) as usize] >> 23;
-        } else if z >= 0.5 {
-            ihh = 2;
-        }
-
-        if ihh > 0 {
-            // q > 0.5: replace q by 1 - q and bump n (sign flip of the result).
-            nn += 1;
-            let mut carry = 0i32;
-            for iqi in iq.iter_mut().take(jz as usize) {
-                let jv2 = *iqi;
-                if carry == 0 {
-                    if jv2 != 0 {
-                        carry = 1;
-                        *iqi = 0x100_0000 - jv2;
-                    }
-                } else {
-                    *iqi = 0xff_ffff - jv2;
-                }
-            }
-            if q0 > 0 {
-                match q0 {
-                    1 => iq[(jz - 1) as usize] &= 0x7f_ffff,
-                    2 => iq[(jz - 1) as usize] &= 0x3f_ffff,
-                    _ => {}
-                }
-            }
-            if ihh == 2 {
-                z = 1.0 - z;
-                if carry != 0 {
-                    z -= ldexp(1.0, q0);
-                }
-            }
-        }
-
-        // If the fraction cancelled to zero we may have lost all significance;
-        // extend q[] with more terms of 2/π and redistil.
-        if z == 0.0 {
-            let mut acc = 0i32;
-            let mut i2 = jz - 1;
-            while i2 >= jk {
-                acc |= iq[i2 as usize];
-                i2 -= 1;
-            }
-            if acc == 0 {
-                let mut k = 1i32;
-                while iq[(jk - k) as usize] == 0 {
-                    k += 1;
-                }
-                for i2 in (jz + 1)..=(jz + k) {
-                    f[(jx + i2) as usize] = IPIO2[(jv + i2) as usize] as f64;
-                    let mut fw = 0.0;
-                    for jj2 in 0..=jx {
-                        fw += x[jj2 as usize] * f[(jx + i2 - jj2) as usize];
-                    }
-                    q[i2 as usize] = fw;
-                }
-                jz += k;
-                continue;
-            }
-        }
-
-        n = nn;
-        ih = ihh;
-        break;
-    }
-
-    // Chop off trailing zero chunks, or split a residual into a fresh 24-bit
-    // chunk, so iq[0..=jz] holds the fraction exactly.
-    if z == 0.0 {
-        jz -= 1;
-        q0 -= 24;
-        while iq[jz as usize] == 0 {
-            jz -= 1;
-            q0 -= 24;
-        }
-    } else {
-        z = ldexp(z, -q0);
-        if z >= TWO24 {
-            let fw = ((TWON24 * z) as i32) as f64;
-            iq[jz as usize] = (z - TWO24 * fw) as i32;
-            jz += 1;
-            q0 += 24;
-            iq[jz as usize] = fw as i32;
-        } else {
-            iq[jz as usize] = z as i32;
-        }
-    }
-
-    // Convert the integer chunks back to floating point, most-significant first.
-    let mut fw = ldexp(1.0, q0);
-    let mut i = jz;
-    while i >= 0 {
-        q[i as usize] = fw * (iq[i as usize] as f64);
-        fw *= TWON24;
-        i -= 1;
-    }
-
-    // Multiply the fraction by the chunked π/2 to recover the remainder.
-    let mut i = jz;
-    while i >= 0 {
-        let mut fw2 = 0.0;
-        let mut k = 0i32;
-        while k <= jp && k <= jz - i {
-            fw2 += PIO2_CHUNKS[k as usize] * q[(i + k) as usize];
-            k += 1;
-        }
-        fq[(jz - i) as usize] = fw2;
-        i -= 1;
-    }
-
-    // Compress fq[] into the double-double result y0 + y1 (prec = 1).
-    let mut hi = 0.0;
-    let mut i = jz;
-    while i >= 0 {
-        hi += fq[i as usize];
-        i -= 1;
-    }
-    let y0 = if ih == 0 { hi } else { -hi };
-    let mut lo = fq[0] - hi;
-    for i in 1..=jz {
-        lo += fq[i as usize];
-    }
-    let y1 = if ih == 0 { lo } else { -lo };
-
-    (n & 7, y0, y1)
-}
-
 // ===========================================================================
 // libm-compatible transcendental functions
 // ===========================================================================
@@ -461,15 +204,13 @@ fn rem_pio2_large(x: &[f64], e0: i32, nx: usize) -> (i32, f64, f64) {
 //   provably exact.
 // * `log10`, `expm1`, `sinh`, `cosh` and `tanh` are ports of the fdlibm code
 //   glibc still uses for them (again with the compiler's FMA fusions).
-// * `sin`, `cos`, `tan`, `atan`, `atan2`, `asin`, `acos`, `asinh`, `acosh` and
-//   `atanh` are correctly rounded here: evaluated in double-double arithmetic
-//   (~2^-100 relative error) on top of fdlibm's argument reductions, then
-//   rounded once (sin, cos, tan and atan try a cheaper path first, whose
-//   rounding is used only when provably the same). glibc's versions (IBM
-//   Accurate Mathematical Library / CORE-MATH) are correctly rounded or within
-//   ~0.55 ulp: glibc 2.43's sin, cos, tan and atan return the other neighbour
-//   for about 0.1% of arguments, those within a few thousandths of an ulp of a
-//   rounding midpoint (`tests/math_oracle_random.rs` measures it).
+// * `sin`, `cos`, `tan` and `atan` are ports of the IBM Accurate
+//   Mathematical Library routines glibc uses (module `ibm`), with the FMA
+//   fusions of glibc's FMA build, which x86-64 selects at run time.
+// * `atan2`, `asin`, `acos`, `asinh`, `acosh` and `atanh` are correctly
+//   rounded here: evaluated in double-double arithmetic (~2^-100 relative
+//   error), then rounded once. glibc's versions are correctly rounded or
+//   within ~0.55 ulp.
 //
 // Portions derived from fdlibm carry its notice:
 //
@@ -2117,44 +1858,6 @@ const LOG_TAB_DD: [(u64, u64); 47] = [
     (0x3fd686c81e9b14af, 0xbc6ddea0f7f58e3d),
 ];
 #[rustfmt::skip]
-const SIN_COEF: [(u64, u64); 16] = [
-    (0x3ff0000000000000, 0x0000000000000000),
-    (0xbfc5555555555555, 0xbc65555555555555),
-    (0x3f81111111111111, 0x3c01111111111111),
-    (0xbf2a01a01a01a01a, 0xbb6a01a01a01a01a),
-    (0x3ec71de3a556c734, 0xbb6c154f8ddc6c00),
-    (0xbe5ae64567f544e4, 0x3afc062e06d1f209),
-    (0x3de6124613a86d09, 0x3a8f28e0cc748ebe),
-    (0xbd6ae7f3e733b81f, 0xb9e1d8656b0ee8cb),
-    (0x3ce952c77030ad4a, 0x398ac981465ddc6c),
-    (0xbc62f49b46814157, 0xb8f2650f61dbdcb4),
-    (0x3bd71b8ef6dcf572, 0xb87d043ae40c4647),
-    (0xbb4761b41316381a, 0x37d3423c7d91404f),
-    (0x3ab3f3ccdd165fa9, 0xb7458ddadf344487),
-    (0xba1d1ab1c2dccea3, 0xb6a054d0c78aea14),
-    (0x398259f98b4358ad, 0x362eaf8c39dd9bc5),
-    (0xb8e434d2e783f5bc, 0xb580b87b91be9aff),
-];
-#[rustfmt::skip]
-const COS_COEF: [(u64, u64); 16] = [
-    (0x3ff0000000000000, 0x0000000000000000),
-    (0xbfe0000000000000, 0x0000000000000000),
-    (0x3fa5555555555555, 0x3c45555555555555),
-    (0xbf56c16c16c16c17, 0x3bef49f49f49f49f),
-    (0x3efa01a01a01a01a, 0x3b3a01a01a01a01a),
-    (0xbe927e4fb7789f5c, 0xbb3cbbc05b4fa99a),
-    (0x3e21eed8eff8d898, 0xbac2aec959e14c06),
-    (0xbda93974a8c07c9d, 0xba305d6f8a2efd1f),
-    (0x3d2ae7f3e733b81f, 0x39a1d8656b0ee8cb),
-    (0xbca6827863b97d97, 0xb94eec01221a8b0b),
-    (0x3c1e542ba4020225, 0x387ea72b4afe3c2f),
-    (0xbb90ce396db7f853, 0x383aebcdbd20331c),
-    (0x3aff2cf01972f578, 0xb789ada5fcc1ab14),
-    (0xba688e85fc6a4e5a, 0x37071c37ebd16540),
-    (0x39d0a18a2635085d, 0x366b9e2e28e1aa54),
-    (0xb933932c5047d60e, 0xb5d832b7b530a627),
-];
-#[rustfmt::skip]
 const ATAN_COEF: [(u64, u64); 10] = [
     (0x3ff0000000000000, 0x0000000000000000),
     (0xbfd5555555555555, 0xbc75555555555555),
@@ -2182,398 +1885,25 @@ const ATANH_COEF: [(u64, u64); 10] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Trigonometric functions (correctly rounded)
+// Trigonometric functions
 // ---------------------------------------------------------------------------
 
-// The fast paths: a correctly rounded result needs ~2^-100 accuracy only when
-// the exact value lies that close to a rounding boundary. sin, cos, tan and
-// atan first evaluate in plain double arithmetic carried a little past double
-// precision (a `hi + lo` with a proven relative error bound below 2^-60), and
-// return its rounding whenever the rounding test (`round_ok`) shows every
-// value within that bound rounds the same way — then it is the correctly
-// rounded result, i.e. what the double-double path returns. About 1 call in
-// 100–200 is too close to call, and goes on to the double-double path.
-
-/// The fast trig paths' range, `2^20·π/2` (beyond, `k` outgrows the exact
-/// Cody–Waite products and the double-double path, Payne–Hanek, takes over).
-const TRIG_FAST_MAX: f64 = 1_048_576.0 * core::f64::consts::FRAC_PI_2;
-const TWO_M40: f64 = asd_const(0x3d70_0000_0000_0000); // 2^-40
-const TWO_M60: f64 = asd_const(0x3c30_0000_0000_0000); // 2^-60
-const TWO_M61: f64 = asd_const(0x3c20_0000_0000_0000); // 2^-61
-
-/// True when every value within `err` of `z + w` rounds to `z`, given `z =
-/// RN(z + w)`: `|w| + err` is below half the gap from `z` to its nearer
-/// neighbour (`ulp(z)/2`, or `ulp(z)/4` at a power of two). `err` must be a
-/// rigorous bound; the test is exact for the same reasons as in [`fma_lazy`].
-#[inline]
-fn round_ok(z: f64, w: f64, err: f64) -> bool {
-    let zu = asu(z);
-    let gap = asd(zu & EXP_MASK) * if zu << 12 == 0 { TWO_M54 } else { TWO_M53 };
-    asd(asu(w) & !(1u64 << 63)) + err < gap
-}
-
-/// `RN(h + t)` and the exact remainder, for `|h| >= |t|` (Fast2Sum).
-#[inline]
-fn fast_two_sum(h: f64, t: f64) -> (f64, f64) {
-    let z = h + t;
-    (z, t - (z - h))
-}
-
-// π/2 in pieces (fdlibm's `pio2_1`, `pio2_2`, `pio2_3`, `pio2_3t`): the first
-// three have 31, 32 and 28 significant bits, so `k·PIO2_n` is exact for
-// `|k| <= 2^20`; the four sum to π/2 within 2^-159.
-const PIO2_1: f64 = asd_const(0x3ff9_21fb_5440_0000);
-const PIO2_2: f64 = asd_const(0x3dd0_b461_1a60_0000);
-const PIO2_3: f64 = asd_const(0x3ba3_198a_2e00_0000);
-const PIO2_3T: f64 = asd_const(0x397b_839a_2520_49c1);
-
-/// Cody–Waite reduction for `|x| < 2^20·π/2`: `x = n·(π/2) + rh + rl` with an
-/// absolute error below `2^-104·|r| + 2^-130`. `x - k·PIO2_1` is exact
-/// (Sterbenz), the next two pieces go through TwoSum, and only the last,
-/// tiny one rounds. `None` when `|r| < 2^-40` (`x` that close to a multiple
-/// of π/2 loses too much relative accuracy; the caller falls back).
-#[inline]
-fn rem_pio2_fast(x: f64) -> Option<(i64, f64, f64)> {
-    let kd = (x * core::f64::consts::FRAC_2_PI + EXP_SHIFT) - EXP_SHIFT;
-    let r1 = x - kd * PIO2_1;
-    let (r2, e2) = two_sum(r1, -(kd * PIO2_2));
-    let (r3, e3) = two_sum(r2, -(kd * PIO2_3));
-    let lo = (e2 + e3) - kd * PIO2_3T;
-    let (rh, rl) = fast_two_sum(r3, lo);
-    if abs(rh) < TWO_M40 && kd != 0.0 {
-        return None;
-    }
-    Some((kd as i64, rh, rl))
-}
-
-/// Taylor coefficients of `sin(d) - d`, as `d³·(S3 + d²·(S5 + …))`, and of
-/// `cos(d) - 1`, as `d²·(-1/2 + d²·(C4 + …))`; for `|d| <= 2^-7` the
-/// truncation is below 2^-90 relative.
-const S3: f64 = -1.0 / 6.0;
-const S5: f64 = 1.0 / 120.0;
-const S7: f64 = -1.0 / 5040.0;
-const S9: f64 = 1.0 / 362_880.0;
-const C4: f64 = 1.0 / 24.0;
-const C6: f64 = -1.0 / 720.0;
-const C8: f64 = 1.0 / 40_320.0;
-
-/// `sin(r)` and/or `cos(r)` for `r = rh + rl`, `|r| <= π/4 + 2^-50`, each as
-/// `(hi, lo)` with an error below `2^-61·|hi|` (on top of `r`'s own).
-///
-/// `|r| = x_i + d` with `x_i = i/64` and `|d| <= 2^-7`; then `sin(x_i + D) =
-/// S_i + C_i·D + S_i·(cos D - 1) + C_i·(sin D - D)` (and likewise for cos)
-/// with `S_i`, `C_i` from [`SINCOS_TAB`] in double-double. The leading
-/// `S_i + C_i·d` is exact (TwoProduct, TwoSum); the rest is at most 2^-13 of
-/// the result, so its rounding errors stay below 2^-63 of it.
-#[inline(always)]
-fn sincos_fast(rh: f64, rl: f64, want_sin: bool, want_cos: bool) -> ((f64, f64), (f64, f64)) {
-    let neg = rh < 0.0;
-    let a = abs(rh);
-    let al = if neg { -rl } else { rl };
-    // `i = round(a·64)` from the exact `a·128` (a rounded `a·64 + 0.5` could
-    // step past the half and leave `|d| > 2^-7`, no longer exact).
-    let i = ((a * 128.0) as usize + 1) >> 1;
-    let d = a - i as f64 * (1.0 / 64.0); // exact: a multiple of ulp(a), |d| <= 2^-7
-    let t = &SINCOS_TAB[4 * i..4 * i + 4];
-    let (sh, sl, ch, cl) = (asd(t[0]), asd(t[1]), asd(t[2]), asd(t[3]));
-    let d2 = d * d;
-    let sm = d * d2 * (S3 + d2 * (S5 + d2 * (S7 + d2 * S9)));
-    let cm1 = d2 * (-0.5 + d2 * (C4 + d2 * (C6 + d2 * C8))) - d * al;
-    let mut sin = (0.0, 0.0);
-    let mut cos = (0.0, 0.0);
-    if want_sin {
-        let p = ch * d;
-        let pe = prod_err(ch, d, p);
-        let (h, e) = two_sum(sh, p);
-        let tail = e + (pe + ((((sl + ch * al) + cl * d) + sh * cm1) + ch * sm));
-        sin = if neg { (-h, -tail) } else { (h, tail) };
-    }
-    if want_cos {
-        let p = sh * d;
-        let pe = prod_err(sh, d, p);
-        let (h, e) = two_sum(ch, -p);
-        let tail = e + (-pe + ((((cl - sh * al) - sl * d) + ch * cm1) - sh * sm));
-        cos = (h, tail);
-    }
-    (sin, cos)
-}
-
-/// `sin(n·π/2 + r)` (`cos` when `cos` is set) by the fast path, or `None`
-/// when it can't be rounded with certainty.
-#[inline]
-fn sin_cos_fast(x: f64, cos: bool) -> Option<f64> {
-    let (n, rh, rl) = rem_pio2_fast(x)?;
-    let n = n + cos as i64;
-    let (s, c) = sincos_fast(rh, rl, n & 1 == 0, n & 1 != 0);
-    let (h, t) = if n & 1 == 0 { s } else { c };
-    let (z, w) = fast_two_sum(h, t);
-    if !round_ok(z, w, abs(z) * TWO_M61) {
-        return None;
-    }
-    Some(if n & 2 == 0 { z } else { -z })
-}
-
-/// `tan` by the fast path: `sin(r)/cos(r)` (or `-cos(r)/sin(r)`) as `q + ql`
-/// from the exact division residual; the two kernel errors add, so the bound
-/// is 2^-60.
-#[inline]
-fn tan_fast(x: f64) -> Option<f64> {
-    let (n, rh, rl) = rem_pio2_fast(x)?;
-    let (s, c) = sincos_fast(rh, rl, true, true);
-    let s = fast_two_sum(s.0, s.1);
-    let c = fast_two_sum(c.0, c.1);
-    let ((nh, nl), (dh, dl)) = if n & 1 == 0 { (s, c) } else { (c, s) };
-    let q = nh / dh;
-    let p = q * dh;
-    // `nh - p` is exact (Sterbenz) and so is the residual `nh - q·dh`.
-    let rem = (nh - p) - prod_err(q, dh, p);
-    let ql = (rem + nl - q * dl) / dh;
-    let (z, w) = fast_two_sum(q, ql);
-    if !round_ok(z, w, abs(z) * TWO_M60) {
-        return None;
-    }
-    Some(if n & 1 == 0 { z } else { -z })
-}
-
-/// `sin(i/64)` and `cos(i/64)` for `i = 0..=51`, each as double-double
-/// `(hi, lo)` (computed in exact rational arithmetic to 2^-220).
-#[rustfmt::skip]
-const SINCOS_TAB: [u64; 208] = [
-    0x0000000000000000, 0x0000000000000000, 0x3ff0000000000000, 0x0000000000000000,
-    0x3f8fffaaaaeeeed5, 0xbc02ab639a9f0776, 0x3fefff000155549f, 0x3c828a28a03a5ef3,
-    0x3f9ffeaaaeeee86f, 0xbc3cd406fb224ae2, 0x3feffc00155527d3, 0xbc83b54492d89b5b,
-    0x3fa7fdc01032fba9, 0xbc4599bdf46e997a, 0x3feff7006bfdf99f, 0xbc78b3b560648d5f,
-    0x3faffaaaeeed4edb, 0xbc42d16d32684b69, 0x3feff0015549f4d3, 0x3c8328387b99426f,
-    0x3fb3facb12d1755b, 0xbc5921915299468b, 0x3fefe7034129ef6f, 0xbc6cbf4337c96f97,
-    0x3fb7f701032550e4, 0x3c3afc2d1800501a, 0x3fefdc06bf7e6b9b, 0x3c831902b535f8db,
-    0x3fbbf1b78568391d, 0x3c5e91841dea4cc8, 0x3fefcf0c800e99b1, 0x3c6ea3d786d186ac,
-    0x3fbfeaaeee86ee36, 0xbc4afcb2bcc6f03b, 0x3fefc015527d5bd3, 0x3c8b68f35094efb8,
-    0x3fc1f0d3d7afceaf, 0xbc66ef95099769a5, 0x3fefaf22263c4bd3, 0xbc552ace133a2769,
-    0x3fc3eb312c5d66cb, 0x3c647d666b66cb91, 0x3fef9c340a7cc428, 0x3c8c5b6b063b7462,
-    0x3fc5e44fcfa126f3, 0xbc66f443063f89b6, 0x3fef874c2e1eecf6, 0xbc8c6514e1332b16,
-    0x3fc7dc102fbaf2b5, 0x3c45ab50e23c97c3, 0x3fef706bdf9ece1c, 0xbc8698c80c36dcb4,
-    0x3fc9d252d0cec312, 0x3c59c43d80b1137d, 0x3fef57948cff6797, 0x3c6e3a0d3e03b1d4,
-    0x3fcbc6f84edc6199, 0x3c69c1a56a7b0cab, 0x3fef3cc7c3b3d16e, 0xbc621a3ad28a3494,
-    0x3fcdb9e15fb5a5d0, 0xbc632e20d6cc6fc2, 0x3fef20073086649f, 0x3c7b940416c1984b,
-    0x3fcfaaeed4f31577, 0xbc615d88508e32b8, 0x3fef01549f7deea1, 0x3c8d3c1e99e5cafd,
-    0x3fd0cd00cef36436, 0xbc79fb0a0c93e2b4, 0x3feee0b1fbc0f11c, 0xbc4bfd2380bbc3b1,
-    0x3fd1c37d64c6b876, 0x3c746076fe0dcff4, 0x3feebe214f76efa8, 0xbc802f9f12ba543e,
-    0x3fd2b8ddc43eb49f, 0x3c61553899f2d807, 0x3fee99a4c3a7cd83, 0xbc82264b1bc53ce8,
-    0x3fd3ad129769d3d8, 0x3c003d550487839a, 0x3fee733ea0193d40, 0xbc86428b3546ce13,
-    0x3fd4a00c9b0f3d20, 0x3c7823ba6bb08ead, 0x3fee4af14b2a449c, 0xbc868ca02e8a6833,
-    0x3fd591bc9fa2f597, 0x3c67c74bac3fe0cb, 0x3fee20bf49acd6c1, 0xbc5660aec7ef636b,
-    0x3fd682138a38d7f7, 0xbc7d889202444aad, 0x3fedf4ab3ebd875e, 0xbc8e2d8a7e6736c4,
-    0x3fd7710255764214, 0xbc66ead7314bb6ce, 0x3fedc6b7eb995912, 0x3c54b364776dcd35,
-    0x3fd85e7a12826949, 0x3c78a40e9b5face0, 0x3fed96e82f71a9dc, 0x3c8ff61bd5d2039d,
-    0x3fd94a6be9f546c5, 0xbc769ce13e683f58, 0x3fed653f073e4040, 0xbc876236434bec37,
-    0x3fda34c91cc50cca, 0xbc5a310e3b50cecd, 0x3fed31bf8d8d7c06, 0x3c7e60dd3089cbdd,
-    0x3fdb1d8305321617, 0xbc7ae242cb99f519, 0x3fecfc6cfa52ad9f, 0x3c88b5b5508f2a0d,
-    0x3fdc048b17b140a3, 0x3c619fe6757e9fa7, 0x3fecc54aa2b2972e, 0x3c64ee162ba83a98,
-    0x3fdce9d2e3d4a51f, 0xbc62fc8a12dae298, 0x3fec8c5bf8ce1a84, 0x3c7ab3d1a1590123,
-    0x3fddcd4c15329c9a, 0x3c70d4c6e171fd9a, 0x3fec51a48b8b175e, 0xbc61bbb43b9aa880,
-    0x3fdeaee8744b05f0, 0xbc5789b43c9b027d, 0x3fec1528065b7d50, 0xbc8892111312e828,
-    0x3fdf8e99e76abc97, 0x3c59d950af2d00a3, 0x3febd6ea310294f5, 0x3c731bbcc88c109d,
-    0x3fe0362939c69955, 0xbc82d8cd78397b01, 0x3feb96eeef58840e, 0x3c545a3cc78fade0,
-    0x3fe0a4021e9e1001, 0xbc86f643a13914f6, 0x3feb553a410c104e, 0x3c58ff7947027a15,
-    0x3fe110d0c4b69c3b, 0x3c8d918998809981, 0x3feb11d04162a4c6, 0x3c71dd561efbc0c2,
-    0x3fe17c8e5f2eedb0, 0x3c635e57102e2488, 0x3feaccb526f69de5, 0x3c88fb6a8dd6b6cc,
-    0x3fe1e7343236574c, 0x3c722a3fa4f41d5a, 0x3fea85ed4373e02d, 0x3c69be06385ec792,
-    0x3fe250bb93788bbb, 0x3c7ea3d02457bcce, 0x3fea3d7d0352bdcf, 0xbc868dbaeca19669,
-    0x3fe2b91dea88421e, 0xbc8fa371db216ab0, 0x3fe9f368ed912f85, 0xbc81d200c5791606,
-    0x3fe32054b148bc4f, 0x3c8f6b42095a135b, 0x3fe9a7b5a36a6514, 0x3c8722cfcc9fa7a9,
-    0x3fe386597456282b, 0xbc710fada93b07a8, 0x3fe95a67e00cb1fd, 0xbc80befda21f862d,
-    0x3fe3eb25d36cd53a, 0xbc5be570e1570fc0, 0x3fe90b84784ddaf7, 0xbc70feb10ab93b87,
-    0x3fe44eb381cf386b, 0xbc83ed6c1e6a5505, 0x3fe8bb105a5dc900, 0x3c8863e03e9474c1,
-    0x3fe4b0fc46aab761, 0x3c20da05738cc59c, 0x3fe869108d77a6c6, 0x3c7338ffe2bfe9dd,
-    0x3fe511f9fd7b351c, 0xbc85c0e861c48831, 0x3fe8158a31916d5d, 0xbc6de8b90b8228de,
-    0x3fe571a6966d59b3, 0x3c5c843b4d0fb197, 0x3fe7c0827f09e54f, 0xbc6c73d6d72aee68,
-    0x3fe5cffc16bf8f0d, 0x3c896cb370eb578a, 0x3fe769fec655211f, 0xbc6827d5cf8c68c5,
-    0x3fe62cf49921ac79, 0xbc8edd9855b6241a, 0x3fe712046fa77678, 0x3c8425b0a5029c81,
-    0x3fe6888a4e134b2f, 0xbc86b7d37644d5e6, 0x3fe6b898fa9efb5d, 0x3c715ac786ccf4b2,
-    0x3fe6e2b77c40bde1, 0xbc70e729857fad53, 0x3fe65dc1fdeb8cba, 0xbc597c1b47337c77,
-];
-
-/// Reduce `x` to `n·(π/2) + r`, returning `(n, r)` with `|r| ≲ π/4` and `r` in
-/// double-double. Moderate arguments use a Cody–Waite reduction against the
-/// 24-bit chunks of π/2 (every `k·chunk` product is exact); huge ones go
-/// through the Payne–Hanek reduction (`rem_pio2_large`).
-fn rem_pio2_dd(x: f64) -> (i64, Dd) {
-    let ax = abs(x);
-    if ax <= core::f64::consts::FRAC_PI_4 {
-        return (0, Dd::of(x));
-    }
-    if ax < 1_048_576.0 * core::f64::consts::FRAC_PI_2 {
-        let k = round(x * core::f64::consts::FRAC_2_PI);
-        // x - k·chunk0 is exact (Sterbenz); the rest accumulates in dd.
-        let mut s = Dd::of(x - k * PIO2_CHUNKS[0]);
-        for c in &PIO2_CHUNKS[1..] {
-            s = dd_add_f(s, -(k * c));
-        }
-        return (k as i64, s);
-    }
-    // Large |x|: Payne–Hanek.
-    let u = asu(x);
-    let sign = (u >> 63) != 0;
-    let ix = ((u >> 32) & 0x7fff_ffff) as u32;
-    // z = scalbn(|x|, -ilogb(x)+23): keep the 52 mantissa bits, force the
-    // exponent to 0x3ff+23 so z ∈ [2^23, 2^24) carries x's significand.
-    let mut z = asd((u & (u64::MAX >> 12)) | ((0x3ff + 23) << 52));
-    // Break the significand into three 24-bit chunks tx[0..3].
-    let mut tx = [0.0f64; 3];
-    for slot in tx.iter_mut().take(2) {
-        *slot = (z as i32) as f64;
-        z = (z - *slot) * TWO24;
-    }
-    tx[2] = z;
-    let mut nx = 3usize;
-    while nx > 1 && tx[nx - 1] == 0.0 {
-        nx -= 1;
-    }
-    let e0 = (ix >> 20) as i32 - (0x3ff + 23);
-    let (n, y0, y1) = rem_pio2_large(&tx[..nx], e0, nx);
-    let r = dd_norm(y0, y1);
-    if sign {
-        (-(n as i64), r.neg())
-    } else {
-        (n as i64, r)
-    }
-}
-
-fn sin_dd(r: Dd) -> Dd {
-    let z = dd_mul(r, r);
-    dd_mul(r, dd_poly(z, &SIN_COEF))
-}
-
-fn cos_dd(r: Dd) -> Dd {
-    dd_poly(dd_mul(r, r), &COS_COEF)
-}
-
-/// Sine (correctly rounded, matching glibc).
+/// Sine, bit for bit as glibc's (a port of its IBM Accurate
+/// Mathematical Library routine).
 pub fn sin(x: f64) -> f64 {
-    if !x.is_finite() {
-        return f64::NAN;
-    }
-    if abs(x) < 1.0e-9 {
-        // sin(x) = x - x³/6 rounds to x here (and keeps the sign of zero).
-        return x;
-    }
-    if abs(x) < TRIG_FAST_MAX
-        && let Some(v) = sin_cos_fast(x, false)
-    {
-        return v;
-    }
-    let (n, r) = rem_pio2_dd(x);
-    match n & 3 {
-        0 => sin_dd(r).hi,
-        1 => cos_dd(r).hi,
-        2 => -sin_dd(r).hi,
-        _ => -cos_dd(r).hi,
-    }
+    ibm::sin(x)
 }
 
-/// Cosine (correctly rounded, matching glibc).
+/// Cosine, bit for bit as glibc's (a port of its IBM Accurate
+/// Mathematical Library routine).
 pub fn cos(x: f64) -> f64 {
-    if !x.is_finite() {
-        return f64::NAN;
-    }
-    if abs(x) < 1.0e-9 {
-        return 1.0;
-    }
-    if abs(x) < TRIG_FAST_MAX
-        && let Some(v) = sin_cos_fast(x, true)
-    {
-        return v;
-    }
-    let (n, r) = rem_pio2_dd(x);
-    match n & 3 {
-        0 => cos_dd(r).hi,
-        1 => -sin_dd(r).hi,
-        2 => -cos_dd(r).hi,
-        _ => sin_dd(r).hi,
-    }
+    ibm::cos(x)
 }
 
-/// Tangent (correctly rounded, matching glibc).
+/// Tangent, bit for bit as glibc's (a port of its IBM Accurate
+/// Mathematical Library routine).
 pub fn tan(x: f64) -> f64 {
-    if !x.is_finite() {
-        return f64::NAN;
-    }
-    if abs(x) < 1.0e-9 {
-        return x;
-    }
-    if abs(x) < TRIG_FAST_MAX
-        && let Some(v) = tan_fast(x)
-    {
-        return v;
-    }
-    let (n, r) = rem_pio2_dd(x);
-    let s = sin_dd(r);
-    let c = cos_dd(r);
-    if n & 1 == 0 {
-        dd_div(s, c).hi
-    } else {
-        -dd_div(c, s).hi
-    }
-}
-
-/// Taylor coefficients of `atan(u) - u = u³·(A3 + u²·(A5 + …))`; for `|u| <=
-/// 2^-7` the truncation is below 2^-84 relative.
-const A3: f64 = -1.0 / 3.0;
-const A5: f64 = 1.0 / 5.0;
-const A7: f64 = -1.0 / 7.0;
-const A9: f64 = 1.0 / 9.0;
-const A11: f64 = -1.0 / 11.0;
-
-/// `atan(a)` for `1e-9 <= a <= 2^66` by the fast path (see `round_ok`), or
-/// `None` when it can't be rounded with certainty. For `a > 1`, `atan(a) =
-/// π/2 - atan(t)` with `t = 1/a` in double-double (the division residual is
-/// exact). Then `atan(t) = atan(c) + atan(u)`, `c = j/64` nearest `t`, `u =
-/// (t - c)/(1 + c·t)`, `|u| <= 2^-7`: `t - c` is exact, `1 + c·t` comes from
-/// TwoProduct and TwoSum, `u` as `q + ql` from the exact residual, and
-/// `atan(c)` from [`ATAN_TAB`]. All but the leading sum is below 2^-14 of
-/// the result, whose error stays under 2^-61 of it.
-#[inline]
-fn atan_fast(a: f64) -> Option<f64> {
-    let (z, w) = atan_fast_parts(a);
-    round_ok(z, w, z * TWO_M61).then_some(z)
-}
-
-/// [`atan_fast`]'s approximation, `z + w` with `z = RN(z + w)`.
-#[inline(always)]
-fn atan_fast_parts(a: f64) -> (f64, f64) {
-    let inv = a > 1.0;
-    let (th, tl) = if inv {
-        let th = 1.0 / a;
-        let p = a * th;
-        // `1 - p` is exact (Sterbenz), and so is the residual `1 - a·th`.
-        (th, ((1.0 - p) - prod_err(a, th, p)) / a)
-    } else {
-        (a, 0.0)
-    };
-    // `j = round(th·64)` from the exact `th·128`; then `th - c` is exact.
-    let j = ((th * 128.0) as usize + 1) >> 1;
-    let c = j as f64 * (1.0 / 64.0);
-    let num = th - c;
-    let p = c * th;
-    let pe = prod_err(c, th, p);
-    let (dh, dt) = two_sum(1.0, p);
-    let dl = dt + (pe + c * tl);
-    let q = num / dh;
-    let pq = q * dh;
-    let rem = (num - pq) - prod_err(q, dh, pq);
-    let ql = (rem + tl - q * dl) / dh;
-    let q2 = q * q;
-    let poly = q * q2 * (A3 + q2 * (A5 + q2 * (A7 + q2 * (A9 + q2 * A11))));
-    let (ah, al) = (asd(ATAN_TAB[j].0), asd(ATAN_TAB[j].1));
-    let (h, tail) = if inv {
-        let (h1, e1) = two_sum(PIO2_DD.hi, -ah);
-        let (h, e2) = two_sum(h1, -q);
-        (h, (e1 + e2) + (((PIO2_DD.lo - al) - ql) - poly))
-    } else {
-        let (h, e) = two_sum(ah, q);
-        (h, e + ((al + ql) + poly))
-    };
-    fast_two_sum(h, tail)
+    ibm::tan(x)
 }
 
 /// `atan(t)` in double-double for `0 <= t <= ~1`: `atan(c) + atan(u)` with
@@ -2599,24 +1929,10 @@ fn atan_dd(t: Dd) -> Dd {
     }
 }
 
-/// Arctangent (correctly rounded, matching glibc).
+/// Arctangent, bit for bit as glibc's (a port of its IBM Accurate
+/// Mathematical Library routine).
 pub fn atan(x: f64) -> f64 {
-    if x.is_nan() {
-        return x;
-    }
-    let a = abs(x);
-    let v = if a > 7.378_697_629_483_821e19 {
-        // |x| > 2^66: atan(x) rounds to ±π/2.
-        PIO2_DD.hi
-    } else if a < 1.0e-9 {
-        // atan(x) = x - x³/3 rounds to x (and keeps the sign of zero).
-        return x;
-    } else if let Some(v) = atan_fast(a) {
-        v
-    } else {
-        atan_dd(Dd::of(a)).hi
-    };
-    if x < 0.0 { -v } else { v }
+    ibm::atan(x)
 }
 
 /// Unbiased binary exponent of a finite non-zero `x` (subnormals included).
@@ -3440,73 +2756,25 @@ mod tests {
         }
     }
 
-    /// Arguments for the trig fast-path checks: ordinary ones, every
-    /// magnitude up to the fast range, near multiples of π/2, near the
-    /// kernel's table points and their midpoints, around π/4.
-    fn trig_arg(r: &mut Rng, i: u64) -> f64 {
-        let u = |r: &mut Rng| (r.next() >> 11) as f64 / (1u64 << 53) as f64;
-        match i % 7 {
-            0 => u(r) * 20.0 - 10.0,
-            1 => r.mag(-32, 20),
-            2 => {
-                let k = (r.next() % 2_000_000) as f64 - 1_000_000.0;
-                k * core::f64::consts::FRAC_PI_2 * (1.0 + r.mag(-53, -40))
-            }
-            3 => ((r.next() % 52) as f64 + 0.5) / 64.0 + r.mag(-60, -30),
-            4 => (r.next() % 52) as f64 / 64.0 + r.mag(-60, -8),
-            5 => core::f64::consts::FRAC_PI_4 * (1.0 + r.mag(-53, -20)),
-            _ => r.mag(-8, 3),
-        }
-    }
-
-    /// The fast trig kernels stay inside the error bounds their rounding
-    /// tests assume (measured against the double-double kernels), and the
-    /// fast reduction inside its own.
+    /// Arguments where glibc's sin, cos, tan and atan are not correctly
+    /// rounded (the correctly rounded result is the other neighbour), with
+    /// glibc 2.43's bits.
     #[test]
-    fn trig_fast_error_bounds() {
-        let mut r = Rng(0x5851_f42d_4c95_7f2d);
-        let (mut worst_s, mut worst_c, mut worst_r) = (0f64, 0f64, 0f64);
-        for i in 0..400_000u64 {
-            let x = trig_arg(&mut r, i);
-            if abs(x) >= TRIG_FAST_MAX || abs(x) < 1e-9 {
-                continue;
-            }
-            let Some((n, rh, rl)) = rem_pio2_fast(x) else {
-                continue;
-            };
-            let (n2, rd) = rem_pio2_dd(x);
-            if n == n2 {
-                let e = abs((rh - rd.hi) + (rl - rd.lo));
-                worst_r = worst_r.max(e / (abs(rh) * 2f64.powi(-104) + 2f64.powi(-130)));
-            }
-            let ((sh, st), (ch, ct)) = sincos_fast(rh, rl, true, true);
-            let rr = Dd { hi: rh, lo: rl };
-            let (ts, tc) = (sin_dd(rr), cos_dd(rr));
-            worst_s = worst_s.max(abs((sh - ts.hi) + (st - ts.lo)) / abs(sh));
-            worst_c = worst_c.max(abs((ch - tc.hi) + (ct - tc.lo)) / abs(ch));
+    fn trig_matches_glibc_off_by_an_ulp() {
+        type Case = (fn(f64) -> f64, u64, u64);
+        let f: [Case; 8] = [
+            (sin, 0xbfd3_3b3c_adc1_fad0, 0xbfd2_f17b_052b_0494),
+            (sin, 0x3fbd_39ca_b7c4_94c0, 0x3fbd_298c_ed26_87f0),
+            (cos, 0x4002_0738_8e75_a1fa, 0xbfe4_3070_9e29_6dda),
+            (cos, 0xbff3_7f8d_4d7d_ff39, 0x3fd6_1333_d42c_fd46),
+            (tan, 0xbff8_2b71_1012_cbc0, 0xc030_9807_5082_7811),
+            (tan, 0xbfd7_285d_ffaf_8b70, 0xbfd8_3967_5cb0_5458),
+            (atan, 0x3fb8_6ad5_aec1_78c0, 0x3fb8_57fb_6ac6_491f),
+            (atan, 0xbfc2_631d_d8ed_d720, 0xbfc2_4322_5560_aa1f),
+        ];
+        for (i, (g, x, want)) in f.iter().enumerate() {
+            assert_eq!(g(f64::from_bits(*x)).to_bits(), *want, "case {i}");
         }
-        let mut worst_a = 0f64;
-        for i in 0..200_000u64 {
-            let mut a = abs(trig_arg(&mut r, i));
-            if i % 3 == 0 {
-                a = 1.0 / a;
-            }
-            if !(1e-9..=7.378_697_629_483_821e19).contains(&a) {
-                continue;
-            }
-            let (z, w) = atan_fast_parts(a);
-            let t = atan_dd(Dd::of(a));
-            worst_a = worst_a.max(abs((z - t.hi) + (w - t.lo)) / z);
-        }
-        let lg = |v: f64| v.log2();
-        assert!(worst_a < TWO_M61 / 2.0, "atan error 2^{}", lg(worst_a));
-        assert!(worst_r < 1.0, "reduction error {worst_r} x its bound");
-        assert!(
-            worst_s < TWO_M61 / 2.0 && worst_c < TWO_M61 / 2.0,
-            "kernel errors 2^{} (sin), 2^{} (cos)",
-            lg(worst_s),
-            lg(worst_c)
-        );
     }
 
     #[test]
