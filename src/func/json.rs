@@ -2030,7 +2030,24 @@ pub fn merge_patch(target: &mut Json, patch: &Json) {
 
 /// `jsonbPayloadSize`: the header size `n` and payload size `sz` of the
 /// node at `i`; `n == 0` when the node does not fit in the blob.
+#[inline]
 pub(crate) fn jsonb_payload_size(b: &[u8], i: usize) -> (usize, usize) {
+    // The one-byte header of a small node, in line.
+    if let Some(&h) = b.get(i)
+        && h < 0xc0
+    {
+        let sz = (h >> 4) as usize;
+        if i + sz < b.len() {
+            return (1, sz);
+        }
+        return (0, 0);
+    }
+    jsonb_payload_size_long(b, i)
+}
+
+/// [`jsonb_payload_size`] of any node.
+#[inline(never)]
+fn jsonb_payload_size_long(b: &[u8], i: usize) -> (usize, usize) {
     let Some(&h) = b.get(i) else {
         return (0, 0);
     };
@@ -2388,6 +2405,15 @@ struct JsonbWalkParent {
     n_path: usize,
 }
 
+/// The allocations of a finished [`JsonbWalk`], reused by the next one.
+#[derive(Debug, Default)]
+pub(crate) struct JsonbWalkBufs {
+    /// The JSONB buffer.
+    pub(crate) blob: Vec<u8>,
+    parents: Vec<JsonbWalkParent>,
+    path: Vec<u8>,
+}
+
 /// `JsonEachCursor` over a JSONB blob, rooted at `$`.
 #[derive(Debug)]
 pub(crate) struct JsonbWalk {
@@ -2420,15 +2446,20 @@ impl JsonbWalk {
         jsonb: bool,
         blob: Vec<u8>,
         path: Option<&str>,
+        spare: JsonbWalkBufs,
     ) -> crate::error::Result<JsonbWalk> {
+        let (mut parents, mut root_path) = (spare.parents, spare.path);
+        parents.clear();
+        root_path.clear();
+        root_path.push(b'$');
         let mut w = JsonbWalk {
             recursive,
             jsonb,
             i: 0,
             i_end: 0,
             e_type: 0,
-            parents: Vec::new(),
-            path: b"$".to_vec(),
+            parents,
+            path: root_path,
             i_rowid: 0,
             n_root: 1,
             i_root_key: 0,
@@ -2481,6 +2512,15 @@ impl JsonbWalk {
             });
         }
         Ok(w)
+    }
+
+    /// The walk's buffers, for reuse by the next scan.
+    pub(crate) fn into_bufs(self) -> JsonbWalkBufs {
+        JsonbWalkBufs {
+            blob: self.blob,
+            parents: self.parents,
+            path: self.path,
+        }
     }
 
     /// `jsonEachEof`.
@@ -2572,8 +2612,11 @@ impl JsonbWalk {
     fn append_path_name(&mut self) {
         if self.e_type == JSONB_ARRAY {
             let k = self.parents.last().map_or(0, |p| p.i_key);
+            let mut buf = [0u8; 20];
+            self.path.push(b'[');
             self.path
-                .extend_from_slice(alloc::format!("[{k}]").as_bytes());
+                .extend_from_slice(crate::vm::vdbe::mem::i64_to_text(k, &mut buf));
+            self.path.push(b']');
             return;
         }
         let (n, sz) = jsonb_payload_size(&self.blob, self.i);
@@ -2605,11 +2648,6 @@ impl JsonbWalk {
         }
     }
 
-    /// `jsonReturnFromBlob`.
-    fn return_from_blob(&self, i: usize, e_mode: u8) -> crate::error::Result<Value> {
-        super::json_blob::return_from_blob(&self.blob, i, e_mode)
-    }
-
     /// `jsonEachPathLength`: the length of the `path` column's text.
     fn path_length(&self) -> usize {
         let z = &self.path;
@@ -2628,65 +2666,71 @@ impl JsonbWalk {
         n
     }
 
-    /// `jsonEachColumn` for the eight visible columns; the flag is whether
-    /// the value carries the JSON subtype.
-    pub(crate) fn column(&mut self, col: i32) -> crate::error::Result<(Value, bool)> {
+    /// `jsonEachColumn` for the eight visible columns, into `out` (which
+    /// arrives NULL); the flag is whether the value carries the JSON
+    /// subtype.
+    pub(crate) fn column(
+        &mut self,
+        col: i32,
+        out: &mut crate::vm::vdbe::mem::Mem,
+    ) -> crate::error::Result<bool> {
+        use super::json_blob::return_from_blob_into;
         let e_mode = if self.jsonb { 2 } else { 1 };
-        let v = match col {
+        match col {
             0 => {
                 if self.parents.is_empty() {
                     // The root row of json_tree() with a ROOT path.
                     if self.n_root == 1 || !self.recursive {
-                        Value::Null
+                        out.set_null();
                     } else if self.e_type == JSONB_OBJECT {
-                        self.return_from_blob(self.i, 1)?
+                        return_from_blob_into(&self.blob, self.i, 1, out)?;
                     } else {
-                        Value::Integer(i64::from(self.i_root_key))
+                        out.set_int(i64::from(self.i_root_key));
                     }
                 } else if self.e_type == JSONB_OBJECT {
-                    self.return_from_blob(self.i, 1)?
+                    return_from_blob_into(&self.blob, self.i, 1, out)?;
                 } else if self.e_type == JSONB_ARRAY {
-                    Value::Integer(self.parents.last().map_or(0, |p| p.i_key))
+                    out.set_int(self.parents.last().map_or(0, |p| p.i_key));
                 } else {
                     return Err(malformed());
                 }
             }
             1 => {
                 let i = self.skip_label();
-                let v = self.return_from_blob(i, e_mode)?;
-                return Ok((v, self.type_at(i) >= JSONB_ARRAY));
+                return_from_blob_into(&self.blob, i, e_mode, out)?;
+                return Ok(self.type_at(i) >= JSONB_ARRAY);
             }
             2 => {
                 let i = self.skip_label();
-                Value::Text(String::from(JSONB_TYPE_NAME[self.type_at(i) as usize]).into())
+                out.set_str(JSONB_TYPE_NAME[self.type_at(i) as usize].as_bytes());
             }
             3 => {
                 let i = self.skip_label();
                 if self.type_at(i) < JSONB_ARRAY {
-                    self.return_from_blob(i, 1)?
+                    return_from_blob_into(&self.blob, i, 1, out)?;
                 } else {
-                    Value::Null
+                    out.set_null();
                 }
             }
-            4 => Value::Integer(self.i as i64),
+            4 => out.set_int(self.i as i64),
             5 => match self.parents.last() {
-                Some(p) if self.recursive => Value::Integer(p.i_head as i64),
-                _ => Value::Null,
+                Some(p) if self.recursive => out.set_int(p.i_head as i64),
+                _ => out.set_null(),
             },
             6 => {
                 let base = self.path.len();
                 if !self.parents.is_empty() {
                     self.append_path_name();
                 }
-                let v = crate::value::Text::from_bytes(self.path.clone());
+                out.set_str(&self.path);
                 self.path.truncate(base);
-                Value::Text(v)
             }
-            7 => Value::Text(crate::value::Text::from_bytes(
-                self.path[..self.path_length()].to_vec(),
-            )),
-            _ => Value::Null,
-        };
-        Ok((v, false))
+            7 => {
+                let n = self.path_length();
+                out.set_str(&self.path[..n]);
+            }
+            _ => out.set_null(),
+        }
+        Ok(false)
     }
 }

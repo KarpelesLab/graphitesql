@@ -15,6 +15,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 /// `DBSTAT_PAGE_PADDING_BYTES`.
 const DBSTAT_PAGE_PADDING_BYTES: usize = 256;
@@ -186,11 +187,17 @@ struct StatPage {
 }
 
 impl StatPage {
-    /// `statClearPage` (keeping the buffer).
+    /// `statClearPage` (keeping the buffers).
     fn clear(&mut self) {
         let a_pg = core::mem::take(&mut self.a_pg);
+        let mut z_path = core::mem::take(&mut self.z_path);
+        let mut a_cell = core::mem::take(&mut self.a_cell);
+        z_path.clear();
+        a_cell.clear();
         *self = StatPage {
             a_pg,
+            z_path,
+            a_cell,
             ..StatPage::default()
         };
     }
@@ -211,7 +218,9 @@ struct StatCursor {
     i_page: i32,
     i_pageno: u32,
     z_name: String,
-    z_path: Option<String>,
+    /// The `path` column (`zPath`), when `has_path`.
+    z_path: String,
+    has_path: bool,
     z_pagetype: &'static str,
     n_page: i64,
     n_cell: i64,
@@ -290,7 +299,9 @@ fn decode_page_inner(src: &dyn PageSource, p: &mut StatPage) -> Result<Option<()
     }
     p.n_unused = n_unused;
     p.i_right_child_pg = if is_leaf { 0 } else { get4(a, h + 8) };
-    let mut cells = vec![StatCell::default(); n_cell];
+    let mut cells = core::mem::take(&mut p.a_cell);
+    cells.clear();
+    cells.resize_with(n_cell, StatCell::default);
     if n_cell > 0 {
         let n_usable = src.usable_size() as i64;
         for (i, cell) in cells.iter_mut().enumerate() {
@@ -381,7 +392,7 @@ impl StatCursor {
 
     /// `statNext`.
     fn stat_next(&mut self, src: &dyn PageSource) -> Result<()> {
-        self.z_path = None;
+        self.has_path = false;
         loop {
             // statNextRestart
             if self.i_page < 0 {
@@ -389,7 +400,7 @@ impl StatCursor {
                 self.reset_counts();
                 if self.i_row < self.rows.len() {
                     let i_root = self.rows[self.i_row].1;
-                    self.z_name = self.rows[self.i_row].0.clone();
+                    self.z_name.clone_from(&self.rows[self.i_row].0);
                     self.i_row += 1;
                     if src.page_count() == 0 {
                         self.is_eof = true;
@@ -401,7 +412,8 @@ impl StatCursor {
                     p.i_pgno = i_root;
                     p.i_cell = 0;
                     if !is_agg {
-                        p.z_path = String::from("/");
+                        p.z_path.clear();
+                        p.z_path.push('/');
                     }
                     self.i_page = 0;
                     self.n_page = 1;
@@ -429,7 +441,9 @@ impl StatCursor {
                         let last = i_ovfl == cell.a_ovfl.len() - 1;
                         let n_last = cell.n_last_ovfl;
                         cell.i_ovfl += 1;
-                        let z_path = format!("{}{:03x}+{:06x}", p.z_path, i_cell, i_ovfl);
+                        let z_path = &mut self.z_path;
+                        z_path.clone_from(&p.z_path);
+                        let _ = write!(z_path, "{i_cell:03x}+{i_ovfl:06x}");
                         self.n_page += 1;
                         self.i_pageno = pgno;
                         self.size_and_offset(src);
@@ -440,9 +454,9 @@ impl StatCursor {
                             self.n_unused += n_usable - 4 - n_last;
                         }
                         if !self.is_agg {
-                            self.z_name = self.rows[self.i_row - 1].0.clone();
+                            self.z_name.clone_from(&self.rows[self.i_row - 1].0);
                             self.z_pagetype = "overflow";
-                            self.z_path = Some(z_path);
+                            self.has_path = true;
                             return Ok(());
                         }
                         continue;
@@ -472,23 +486,23 @@ impl StatCursor {
                 } else {
                     p.a_cell[p.i_cell].i_child_pg
                 };
-                let child_path = if self.is_agg {
-                    String::new()
-                } else {
-                    format!("{}{:03x}/", p.z_path, p.i_cell)
-                };
+                let mut child_path = core::mem::take(&mut self.z_path);
+                child_path.clear();
+                if !self.is_agg {
+                    let _ = write!(child_path, "{}{:03x}/", p.z_path, p.i_cell);
+                }
                 p.i_cell += 1;
                 self.i_page += 1;
                 let q = self.page(ip as i32 + 1);
                 q.i_pgno = child;
                 stat_get_page(src, child, q)?;
                 q.i_cell = 0;
-                q.z_path = child_path;
+                self.z_path = core::mem::replace(&mut q.z_path, child_path);
                 self.n_page += 1;
             }
             // Populate the cursor fields with the values to be returned.
             let ip = self.i_page as usize;
-            self.z_name = self.rows[self.i_row - 1].0.clone();
+            self.z_name.clone_from(&self.rows[self.i_row - 1].0);
             self.i_pageno = self.a_page[ip].i_pgno;
             stat_decode_page(src, &mut self.a_page[ip])?;
             self.size_and_offset(src);
@@ -504,7 +518,8 @@ impl StatCursor {
                 self.n_mx_payload = p.n_mx_payload;
             }
             if !self.is_agg {
-                self.z_path = Some(p.z_path.clone());
+                self.z_path.clone_from(&p.z_path);
+                self.has_path = true;
             }
             self.n_payload += p.a_cell.iter().map(|c| c.n_local).sum::<i64>();
             if !self.is_agg {
@@ -526,7 +541,7 @@ impl VtabCursor for StatCursor {
         // statResetCsr
         self.a_page.clear();
         self.i_page = 0;
-        self.z_path = None;
+        self.has_path = false;
         self.is_eof = false;
         self.rows.clear();
         self.i_row = 0;
@@ -614,10 +629,8 @@ impl VtabCursor for StatCursor {
         match i {
             0 => out.set_str(self.z_name.as_bytes()),
             1 => {
-                if !self.is_agg
-                    && let Some(z) = &self.z_path
-                {
-                    out.set_str(z.as_bytes());
+                if !self.is_agg && self.has_path {
+                    out.set_str(self.z_path.as_bytes());
                 }
             }
             2 => out.set_int(if self.is_agg {

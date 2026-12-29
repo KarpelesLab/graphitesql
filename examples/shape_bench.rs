@@ -5,7 +5,8 @@
 //! window functions, GROUP BY / DISTINCT / compound selects, IN and
 //! EXISTS subqueries, correlated subqueries, outer joins, automatic indexes
 //! and Bloom filters, UPSERT and INSERT ... SELECT, wide-row sorts,
-//! `json_each`, LIKE scans, VACUUM INTO, CREATE INDEX and ANALYZE.
+//! `json_each` / `json_tree`, `generate_series`, `pragma_*` and `dbstat`
+//! virtual tables, LIKE scans, VACUUM INTO, CREATE INDEX and ANALYZE.
 //!
 //! ```text
 //! cargo run --release --example shape_bench -- [--scale F] [--reps K] [--only NAME,..]
@@ -68,6 +69,8 @@ fn setup_sql(n: i64) -> String {
     let n2 = (n / 4).max(1);
     let nw = (n / 10).max(1);
     let nj = (n / 2).max(1);
+    let nj2 = (n / 4).max(1);
+    let nj5 = (n / 10).max(1);
     format!(
         "CREATE TABLE t1(a INTEGER PRIMARY KEY, b INT, c TEXT, d REAL);
 WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<{n})
@@ -86,6 +89,10 @@ WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<{nw})
 INSERT INTO w SELECT (i*104729)%1000003, printf('%.500c', char(65 + i%26)) || i FROM s;
 CREATE TABLE ja(j TEXT);
 INSERT INTO ja SELECT json_group_array(value) FROM generate_series(1, {nj});
+CREATE TABLE jo(j TEXT);
+INSERT INTO jo SELECT json_group_object('k' || value, value * 0.5) FROM generate_series(1, {nj2});
+CREATE TABLE jn(j TEXT);
+INSERT INTO jn SELECT json_group_array(json_object('a', value, 'b', json_array(value, 'x' || value))) FROM generate_series(1, {nj5});
 ANALYZE;"
     )
 }
@@ -264,6 +271,47 @@ const CASES: &[Case] = &[
     case_rw("vacuum_into", "", "VACUUM INTO '{tmp}'", ""),
     // Functions and scans.
     case("json_each", "SELECT sum(value) FROM ja, json_each(ja.j)"),
+    // Table-valued functions and eponymous virtual tables.
+    case(
+        "series_step",
+        "SELECT count(*), sum(value) FROM generate_series(1, 5000000, 5)",
+    ),
+    case(
+        "series_filter",
+        "SELECT count(*) FROM generate_series(1, 1000000) WHERE value % 7 = 0",
+    ),
+    case(
+        "series_limit",
+        "SELECT sum(value) FROM (SELECT value FROM generate_series(1, 1000000000) LIMIT 1000000)",
+    ),
+    case(
+        "series_join",
+        "SELECT count(*) FROM generate_series(1, 20000) a, generate_series(1, 100) b WHERE b.value = a.value % 100",
+    ),
+    case(
+        "json_each_obj",
+        "SELECT count(key), sum(value) FROM jo, json_each(jo.j)",
+    ),
+    case(
+        "json_each_cols",
+        "SELECT count(*), sum(length(fullkey)), sum(id), count(type) FROM ja, json_each(ja.j)",
+    ),
+    case(
+        "json_tree",
+        "SELECT count(*), sum(length(fullkey)), count(atom) FROM jn, json_tree(jn.j)",
+    ),
+    case(
+        "pragma_tvf_join",
+        "SELECT count(*), sum(p.cid) FROM generate_series(1, 100) g CROSS JOIN sqlite_schema s CROSS JOIN pragma_table_info(s.name) p WHERE s.type = 'table'",
+    ),
+    case(
+        "dbstat",
+        "SELECT count(*), sum(ncell), sum(payload), sum(length(path)) FROM dbstat",
+    ),
+    case(
+        "dbstat_agg",
+        "SELECT name, sum(pgsize) FROM dbstat('main', 1) GROUP BY name ORDER BY name",
+    ),
     case("like_scan", "SELECT count(*) FROM t1 WHERE c LIKE '%99y%'"),
     case("like_prefix", "SELECT count(*) FROM t1 WHERE c LIKE 'x12%'"),
     case("glob_scan", "SELECT count(*) FROM t1 WHERE c GLOB '*99y*'"),

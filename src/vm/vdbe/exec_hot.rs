@@ -235,9 +235,25 @@ impl<'v> VdbeExec<'v> {
                 }
                 OP_Rowid => {
                     if self.is_vtab_cursor(op.p1) {
-                        break;
+                        tri!(self.ool_op_rowid_vtab(op, env));
+                    } else {
+                        tri!(self.op_rowid(op, env));
                     }
-                    tri!(self.op_rowid(op, env));
+                }
+                // A virtual table's row loop.
+                OP_VColumn => tri!(self.op_vcolumn(op, env)),
+                OP_VNext => {
+                    if tri!(self.op_vnext(op, env)) {
+                        pc = op.p2 as usize;
+                        continue;
+                    }
+                }
+                OP_VOpen => tri!(self.ool_op_vopen(op)),
+                OP_VFilter => {
+                    if tri!(self.ool_op_vfilter(op, env)) {
+                        pc = op.p2 as usize;
+                        continue;
+                    }
                 }
                 OP_SorterNext | OP_Next | OP_Prev => {
                     // The common case of OP_Next first: the next cell of

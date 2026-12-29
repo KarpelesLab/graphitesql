@@ -100,9 +100,21 @@ impl JsonOut {
     }
 }
 
+/// `jsonIsOk[]`: a byte a string scan steps over.
+static IS_OK: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut c = 0x20;
+    while c < 256 {
+        t[c] = c != b'"' as usize && c != b'\'' as usize && c != b'\\' as usize;
+        c += 1;
+    }
+    t
+};
+
 /// `jsonIsOk[c]`.
+#[inline(always)]
 fn is_ok(c: u8) -> bool {
-    c >= 0x20 && c != b'"' && c != b'\'' && c != b'\\'
+    IS_OK[c as usize]
 }
 
 /// `jsonAppendControlChar`.
@@ -793,6 +805,13 @@ pub(crate) fn lookup_error(e: LookupErr, path: &str) -> Error {
 /// whether the value is a container.
 pub(crate) fn return_from_blob(b: &[u8], i: usize, e_mode: u8) -> Result<Value> {
     let (n, sz) = jsonb_payload_size(b, i);
+    return_from_node(b, i, n, sz, e_mode)
+}
+
+/// [`return_from_blob`] of the node at `b[i]` whose header is `n` bytes
+/// and payload `sz` bytes.
+#[inline]
+fn return_from_node(b: &[u8], i: usize, n: usize, sz: usize, e_mode: u8) -> Result<Value> {
     if n == 0 {
         return Err(malformed());
     }
@@ -840,11 +859,60 @@ pub(crate) fn return_from_blob(b: &[u8], i: usize, e_mode: u8) -> Result<Value> 
     }
 }
 
+/// [`return_from_blob`] into a register (the `sqlite3_result_*` calls of
+/// `jsonReturnFromBlob` writing their `sqlite3_context`), reusing its
+/// buffer: no intermediate value for the scalars and strings.
+pub(crate) fn return_from_blob_into(
+    b: &[u8],
+    i: usize,
+    e_mode: u8,
+    out: &mut crate::vm::vdbe::mem::Mem,
+) -> Result<()> {
+    use crate::vm::vdbe::mem::{MEM_STR, MEM_TERM};
+    let (n, sz) = jsonb_payload_size(b, i);
+    if n == 0 {
+        return Err(malformed());
+    }
+    let payload = &b[i + n..i + n + sz];
+    match b[i] & 0x0f {
+        JSONB_NULL | JSONB_TRUE | JSONB_FALSE if sz != 0 => return Err(malformed()),
+        JSONB_NULL => out.set_null(),
+        JSONB_TRUE => out.set_int(1),
+        JSONB_FALSE => out.set_int(0),
+        JSONB_INT | JSONB_INT5 => match convert_integer(payload) {
+            Ok(Ok(v)) => out.set_int(v),
+            _ => out.set_value(&return_from_node(b, i, n, sz, e_mode)?),
+        },
+        JSONB_FLOAT | JSONB_FLOAT5 if sz != 0 => {
+            let (r, rc) = atof_c(payload);
+            if rc <= 0 {
+                return Err(malformed());
+            }
+            out.set_real(r);
+        }
+        JSONB_TEXT | JSONB_TEXTRAW => out.set_str(payload),
+        JSONB_TEXT5 | JSONB_TEXTJ => {
+            out.z.clear();
+            unescape_text_into(payload, &mut out.z);
+            out.flags = MEM_STR | MEM_TERM;
+        }
+        _ => out.set_value(&return_from_node(b, i, n, sz, e_mode)?),
+    }
+    Ok(())
+}
+
 /// The SQL text of a `JSONB_TEXTJ` / `JSONB_TEXT5` payload (the escapes
 /// decoded as `jsonReturnFromBlob` does: an invalid one is dropped).
 pub(crate) fn unescape_text(z: &[u8]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(z.len());
+    unescape_text_into(z, &mut o);
+    o
+}
+
+/// [`unescape_text`], appended to `o`.
+pub(crate) fn unescape_text_into(z: &[u8], o: &mut Vec<u8>) {
     let sz = z.len();
-    let mut o = Vec::with_capacity(sz);
+    o.reserve(sz);
     let mut k = 0;
     while k < sz {
         let c = z[k];
@@ -875,7 +943,6 @@ pub(crate) fn unescape_text(z: &[u8]) -> Vec<u8> {
             k += 1;
         }
     }
-    o
 }
 
 /// `sqlite3AtoF` of `sqlite3DbStrNDup(z)` (a C string): the value and
@@ -909,6 +976,7 @@ pub(crate) fn array_length(b: &[u8], i: usize) -> i64 {
 // ---------------------------------------------------------------------
 
 /// `jsonBlobAppendNode`, with an optional payload.
+#[inline]
 fn append_node(out: &mut Vec<u8>, ty: u8, sz: usize, payload: Option<&[u8]>) {
     if sz <= 11 {
         out.push(ty | ((sz as u8) << 4));
@@ -2536,7 +2604,10 @@ pub(crate) fn parse_text(text: &[u8]) -> core::result::Result<ParsedText, usize>
 }
 
 /// [`parse_text`], building the JSONB in the allocation of `buf`.
-fn parse_text_into(text: &[u8], mut buf: Vec<u8>) -> core::result::Result<ParsedText, usize> {
+pub(crate) fn parse_text_into(
+    text: &[u8],
+    mut buf: Vec<u8>,
+) -> core::result::Result<ParsedText, usize> {
     buf.clear();
     buf.reserve(text.len());
     let mut t = TextToBlob::new(text, buf);

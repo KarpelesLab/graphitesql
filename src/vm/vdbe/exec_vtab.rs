@@ -64,12 +64,18 @@ impl VtabCursors {
         }
     }
 
+    #[inline]
     fn get(&mut self, i: i32) -> Result<&mut VtabSlot> {
         self.slots
             .get_mut(i as usize)
             .and_then(Option::as_mut)
-            .ok_or_else(|| Error::Error(alloc::format!("vm: cursor {i} is not a virtual table")))
+            .ok_or_else(|| not_vtab(i))
     }
+}
+
+#[cold]
+fn not_vtab(i: i32) -> Error {
+    Error::Error(alloc::format!("vm: cursor {i} is not a virtual table"))
 }
 
 /// `db->autoCommit` as the connection reports it (a program run without a
@@ -138,7 +144,9 @@ impl VdbeExec<'_> {
         let q = op.p3 as usize;
         let i_query = self.a_mem[q].int_value() as i32;
         let n_arg = self.a_mem[q + 1].int_value().max(0) as usize;
-        let mut args: Vec<Mem> = self.a_mem[q + 2..q + 2 + n_arg].to_vec();
+        // xFilter reads (and may convert, as sqlite3_value_numeric_type
+        // does) the argument registers themselves (`apArg[i] = &pArgc[i+1]`).
+        let args = &mut self.a_mem[q + 2..q + 2 + n_arg];
         let idx_str = match &op.p4 {
             P4::Static(s) => Some(*s),
             P4::Dynamic(z) => core::str::from_utf8(z).ok(),
@@ -153,7 +161,7 @@ impl VdbeExec<'_> {
             nochange: false,
             db_flags: self.p.vtab_db_flags,
         };
-        slot.cur.filter(&mut ctx, i_query, idx_str, &mut args)?;
+        slot.cur.filter(&mut ctx, i_query, idx_str, args)?;
         let res = slot.cur.eof();
         if let Some(c) = self.vtab_vdbe_cursor(op.p1) {
             c.null_row = false;
@@ -161,7 +169,8 @@ impl VdbeExec<'_> {
         Ok(res)
     }
 
-    /// `case OP_VColumn`.
+    /// `case OP_VColumn`: `xColumn` writes straight into register P3.
+    #[inline(never)]
     pub(super) fn op_vcolumn(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<()> {
         let null_row = self.vtab_vdbe_cursor(op.p1).is_none_or(|c| c.null_row);
         let dest = &mut self.a_mem[op.p3 as usize];
@@ -175,22 +184,25 @@ impl VdbeExec<'_> {
             dest.flags |= super::mem::MEM_ZERO;
             dest.i = 0;
         }
-        let mut out = core::mem::replace(dest, Mem::null());
-        let names = &self.p.vtab_db_names;
-        let slot = self.s.vtab.get(op.p1)?;
+        let slot = self
+            .s
+            .vtab
+            .slots
+            .get_mut(op.p1 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| not_vtab(op.p1))?;
         let mut ctx = VtabCtx {
             env,
-            db_names: names,
+            db_names: &self.p.vtab_db_names,
             on_conflict: 0,
             nochange,
             db_flags: self.p.vtab_db_flags,
         };
-        let r = slot.cur.column(&mut ctx, op.p2, &mut out);
-        self.a_mem[op.p3 as usize] = out;
-        r
+        slot.cur.column(&mut ctx, op.p2, dest)
     }
 
     /// `case OP_VNext`: returns whether to jump to P2 (there is a row).
+    #[inline(never)]
     pub(super) fn op_vnext(&mut self, op: &VdbeOp, env: &mut VdbeEnv) -> Result<bool> {
         if self.vtab_vdbe_cursor(op.p1).is_none_or(|c| c.null_row) {
             return Ok(false);

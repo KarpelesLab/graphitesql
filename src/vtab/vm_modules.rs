@@ -18,7 +18,10 @@ use crate::error::{Error, Result};
 use crate::value::Value;
 use crate::vm::codegen::pragma::{PragmaName, prag_cname, prag_flags, pragma_locate};
 use crate::vm::codegen::vtab::*;
-use crate::vm::vdbe::mem::{LARGEST_INT64, MEM_SUBTYPE, Mem, SMALLEST_INT64};
+use crate::vm::vdbe::mem::{
+    LARGEST_INT64, MEM_BLOB, MEM_INT, MEM_INTREAL, MEM_NULL, MEM_REAL, MEM_STR, MEM_SUBTYPE,
+    MEM_ZERO, Mem, SMALLEST_INT64,
+};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -622,8 +625,9 @@ struct JsonEachVtab {
 struct JsonEachCursor {
     jsonb: bool,
     recursive: bool,
-    /// The `json` column: the document as given.
-    json: Value,
+    /// The `json` column: the document as given (a JSON text is cut at
+    /// its first NUL when read, as `sqlite3_result_text(zJson, -1)`).
+    json: Mem,
     /// The `root` column.
     root: Value,
     /// The document's JSONB, walked node by node as json.c does (`None`:
@@ -682,7 +686,7 @@ impl VtabModule for JsonEachVtab {
         Ok(Box::new(JsonEachCursor {
             jsonb: self.jsonb,
             recursive: self.recursive,
-            json: Value::Null,
+            json: Mem::null(),
             root: Value::Null,
             walk: None,
         }))
@@ -712,30 +716,45 @@ impl VtabCursor for JsonEachCursor {
         _idx_str: Option<&str>,
         argv: &mut [Mem],
     ) -> Result<()> {
-        self.walk = None;
+        // (the previous scan's JSONB buffer is reused for this one)
+        let mut bufs = self.walk.take().map(|w| w.into_bufs()).unwrap_or_default();
+        let buf = core::mem::take(&mut bufs.blob);
         if idx_num == 0 || argv.is_empty() {
-            return Ok(());
-        }
-        let doc = argv[0].to_value();
-        if matches!(doc, Value::Null) {
             return Ok(());
         }
         // `jsonEachFilter`: the document is checked before the ROOT
         // argument. A blob `jsonArgIsJsonb` accepts is JSONB (any damage
         // shows up while walking it); anything else is read as JSON text,
         // and text that does not parse is `malformed JSON` right here.
-        let (blob, json) = match &doc {
-            Value::Blob(b) if crate::func::json::jsonb_arg_is_jsonb(b) => (b.clone(), doc.clone()),
-            other => {
-                let z = crate::func::json_blob::arg_text(other);
-                let Ok(p) = crate::func::json_blob::parse_text(&z) else {
-                    return Err(Error::Error("malformed JSON".into()));
+        let m = &argv[0];
+        let f = m.flags;
+        let doc;
+        let (z, is_blob): (&[u8], bool) =
+            if f & (MEM_NULL | MEM_INT | MEM_REAL | MEM_INTREAL | MEM_ZERO) == 0
+                && f & (MEM_STR | MEM_BLOB) != 0
+            {
+                (&m.z, f & MEM_BLOB != 0)
+            } else {
+                doc = match m.to_value() {
+                    Value::Null => return Ok(()),
+                    Value::Blob(b) => (b, true),
+                    v => (crate::func::json_blob::arg_text(&v).into_owned(), false),
                 };
-                // The `json` column: `sqlite3_result_text(zJson, -1)`.
-                let n = z.iter().position(|&c| c == 0).unwrap_or(z.len());
-                let json = Value::Text(crate::value::Text::from_bytes(z[..n].to_vec()));
-                (p.blob, json)
-            }
+                (&doc.0, doc.1)
+            };
+        let blob = if is_blob && crate::func::json::jsonb_arg_is_jsonb(z) {
+            self.json.set_blob(z);
+            let mut b = buf;
+            b.clear();
+            b.extend_from_slice(z);
+            b
+        } else {
+            let Ok(p) = crate::func::json_blob::parse_text_into(z, buf) else {
+                return Err(Error::Error("malformed JSON".into()));
+            };
+            // The `json` column: `sqlite3_result_text(zJson, -1)`.
+            self.json.set_str(z);
+            p.blob
         };
         let mut path = None;
         if idx_num == 3 {
@@ -756,9 +775,13 @@ impl VtabCursor for JsonEachCursor {
             self.jsonb,
             blob,
             path.as_deref(),
+            bufs,
         )?);
-        self.json = json;
-        self.root = crate::func::json::text_out(path.unwrap_or_else(|| String::from("$")));
+        match path {
+            Some(z) => self.root = crate::func::json::text_out(z),
+            None if matches!(&self.root, Value::Text(t) if t.as_bytes() == b"$") => {}
+            None => self.root = Value::Text(String::from("$").into()),
+        }
         Ok(())
     }
     fn next(&mut self, _ctx: &mut VtabCtx<'_, '_>) -> Result<()> {
@@ -773,16 +796,21 @@ impl VtabCursor for JsonEachCursor {
     /// `jsonEachColumn`.
     fn column(&mut self, _ctx: &mut VtabCtx<'_, '_>, i: i32, out: &mut Mem) -> Result<()> {
         match i {
-            JEACH_JSON => out.set_value(&self.json),
+            JEACH_JSON => {
+                let z = &self.json.z;
+                if self.json.flags & MEM_BLOB != 0 {
+                    out.set_blob(z);
+                } else {
+                    out.set_str(&z[..z.iter().position(|&c| c == 0).unwrap_or(z.len())]);
+                }
+            }
             JEACH_ROOT => out.set_value(&self.root),
             0..=7 => {
-                if let Some(w) = &mut self.walk {
-                    let (v, sub) = w.column(i)?;
-                    out.set_value(&v);
-                    if sub {
-                        out.e_subtype = JSON_SUBTYPE;
-                        out.flags |= MEM_SUBTYPE;
-                    }
+                if let Some(w) = &mut self.walk
+                    && w.column(i, out)?
+                {
+                    out.e_subtype = JSON_SUBTYPE;
+                    out.flags |= MEM_SUBTYPE;
                 }
             }
             _ => {}
