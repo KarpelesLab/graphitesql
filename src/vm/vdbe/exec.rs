@@ -2451,7 +2451,7 @@ impl<'v> VdbeExec<'v> {
                 // is kept only while the register holds the bytes it was
                 // parsed from.
                 let reg = &a_mem[c.seek_result as usize];
-                if reg.flags & MEM_ZERO != 0 || reg.z != c.row.buf {
+                if reg.flags & MEM_ZERO != 0 || !hot::same_bytes(&reg.z, &c.row.buf) {
                     c.cache_status = CACHE_STALE;
                     continue;
                 }
@@ -3041,7 +3041,8 @@ impl<'v> VdbeExec<'v> {
         let mut key_buf = core::mem::take(&mut self.s.rec_buf);
         {
             let c = self.cursors[i].as_deref_mut().ok_or_else(corrupt)?;
-            if !c.bt.is_intkey() {
+            key_buf.clear();
+            if !c.bt.is_intkey() && !c.bt.delete_keeps_leaf() {
                 let pg = cur_pg(&c.eph, env.db(c.i_db));
                 c.bt.payload_into(pg, &mut key_buf)?;
             }

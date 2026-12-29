@@ -753,16 +753,23 @@ impl BtreePage {
         }
         let mut at = off;
         if leaf {
-            // Skip the payload-length varint.
-            let mut n = 0;
-            loop {
-                let b = *data.get(at + n)?;
-                n += 1;
-                if b < 0x80 || n == 9 {
-                    break;
+            // Skip the payload-length varint (most often one or two bytes).
+            let b0 = *data.get(at)?;
+            if b0 < 0x80 {
+                at += 1;
+            } else if *data.get(at + 1)? < 0x80 {
+                at += 2;
+            } else {
+                let mut n = 2;
+                loop {
+                    let b = *data.get(at + n)?;
+                    n += 1;
+                    if b < 0x80 || n == 9 {
+                        break;
+                    }
                 }
+                at += n;
             }
-            at += n;
         } else {
             at += 4;
         }

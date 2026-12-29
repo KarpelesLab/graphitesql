@@ -493,7 +493,7 @@ impl<'v> VdbeExec<'v> {
                     }
                 } else {
                     // Rewritten since it was parsed: op_column reloads it.
-                    reg.z == c.row.buf
+                    same_bytes(&reg.z, &c.row.buf)
                 };
                 if cached && self.column_decode(p2, p3, ci, Some(&op.p4)) {
                     return Ok(());
@@ -1072,4 +1072,46 @@ fn column_default(dest: &mut Mem, p4: &P4) {
         P4::Mem(m) => dest.copy_from(m),
         _ => dest.set_null(),
     }
+}
+
+/// `a == b`, with the short records of a pseudo cursor (a few columns)
+/// compared inline rather than by a `memcmp` call.
+#[inline(always)]
+pub(crate) fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    if n > 16 {
+        return a == b;
+    }
+    if n >= 8 {
+        let (Some(a0), Some(b0), Some(a1), Some(b1)) = (
+            a.first_chunk::<8>(),
+            b.first_chunk::<8>(),
+            a.last_chunk::<8>(),
+            b.last_chunk::<8>(),
+        ) else {
+            return a == b;
+        };
+        return u64::from_ne_bytes(*a0) == u64::from_ne_bytes(*b0)
+            && u64::from_ne_bytes(*a1) == u64::from_ne_bytes(*b1);
+    }
+    if n >= 4 {
+        let (Some(a0), Some(b0), Some(a1), Some(b1)) = (
+            a.first_chunk::<4>(),
+            b.first_chunk::<4>(),
+            a.last_chunk::<4>(),
+            b.last_chunk::<4>(),
+        ) else {
+            return a == b;
+        };
+        return u32::from_ne_bytes(*a0) == u32::from_ne_bytes(*b0)
+            && u32::from_ne_bytes(*a1) == u32::from_ne_bytes(*b1);
+    }
+    let mut d = 0u8;
+    for k in 0..n {
+        d |= a[k] ^ b[k];
+    }
+    d == 0
 }

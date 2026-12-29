@@ -143,6 +143,28 @@ pub(crate) enum WinKind {
     CumeDist,
 }
 
+/// The text bytes `group_concat` takes of register `m` when they need no
+/// conversion beyond an integer's rendering into `buf`: `Some(None)` for
+/// NULL, `None` when [`Mem::to_value`] is needed (a REAL, a zero-blob, a
+/// blob read as UTF-16).
+#[inline(always)]
+fn gc_text<'a>(m: &'a Mem, translated: bool, buf: &'a mut [u8; 20]) -> Option<Option<&'a [u8]>> {
+    let f = m.flags;
+    if f & MEM_NULL != 0 {
+        return Some(None);
+    }
+    if f & MEM_INT != 0 {
+        return Some(Some(super::mem::i64_to_text(m.i, buf)));
+    }
+    if f & (MEM_STR | MEM_BLOB) != 0
+        && f & (MEM_ZERO | MEM_INTREAL | MEM_REAL) == 0
+        && (f & MEM_BLOB == 0 || !translated)
+    {
+        return Some(Some(&m.z));
+    }
+    None
+}
+
 impl AggCtx {
     /// A fresh (zeroed) context for `def`.
     fn new(def: &FuncDef, env: &VdbeEnv) -> Result<AggCtx> {
@@ -255,24 +277,23 @@ impl AggCtx {
                 }
             }
             AggCtx::GroupConcat(gc) => {
-                // groupConcatStep with the default separator: append the
-                // register's text form without building `Value`s.
-                if argv.len() == 1 {
-                    let m = &argv[0];
-                    let f = m.flags;
-                    if f & MEM_NULL != 0 {
+                // groupConcatStep of registers whose text form is at hand
+                // (integers, strings, blobs): appended without building
+                // `Value`s.
+                let translated = gc.blob_text_translated();
+                let (mut b0, mut b1) = ([0u8; 20], [0u8; 20]);
+                if let Some(v) = gc_text(&argv[0], translated, &mut b0) {
+                    let Some(v) = v else {
+                        return Ok(false);
+                    };
+                    if argv.len() == 1 {
+                        gc.step_one(v);
                         return Ok(false);
                     }
-                    if f & MEM_INT != 0 {
-                        let mut buf = [0u8; 20];
-                        gc.step_one(super::mem::i64_to_text(m.i, &mut buf));
-                        return Ok(false);
-                    }
-                    if f & (MEM_STR | MEM_BLOB) != 0
-                        && f & (MEM_ZERO | MEM_INTREAL | MEM_REAL) == 0
-                        && (f & MEM_BLOB == 0 || !gc.blob_text_translated())
+                    if argv.len() == 2
+                        && let Some(sep) = gc_text(&argv[1], translated, &mut b1)
                     {
-                        gc.step_one(&m.z);
+                        gc.step_sep(v, sep);
                         return Ok(false);
                     }
                 }
@@ -765,46 +786,68 @@ static CURSOR_P1_OPS: [u8; 256] = {
 /// ephemeral table it duplicates. A program has a handful at most, and
 /// they are looked up before every cursor opcode, so a flat list.
 #[derive(Default, Debug)]
-pub(crate) struct DupGroups(Vec<(usize, usize)>);
+pub(crate) struct DupGroups {
+    /// `(dup, group)` pairs.
+    list: Vec<(usize, usize)>,
+    /// By cursor number: whether the cursor is in a group (as a duplicate
+    /// or as the cursor that opened the table), for the check before every
+    /// cursor opcode.
+    member: Vec<bool>,
+}
 
 impl DupGroups {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.list.is_empty()
     }
 
     pub(crate) fn clear(&mut self) {
-        self.0.clear();
+        self.list.clear();
+        self.member.clear();
     }
 
     /// The group of duplicate cursor `cur`.
     #[inline]
     pub(crate) fn get(&self, cur: usize) -> Option<usize> {
-        self.0.iter().find(|e| e.0 == cur).map(|e| e.1)
+        self.list.iter().find(|e| e.0 == cur).map(|e| e.1)
     }
 
     /// Whether `cur` is in a group, as a duplicate or as the cursor that
     /// opened the table.
     #[inline]
     pub(crate) fn involves(&self, cur: usize) -> bool {
-        self.0.iter().any(|e| e.0 == cur || e.1 == cur)
+        self.member.get(cur).copied().unwrap_or(false)
     }
 
-    pub(crate) fn insert(&mut self, cur: usize, group: usize) {
-        match self.0.iter_mut().find(|e| e.0 == cur) {
-            Some(e) => e.1 = group,
-            None => self.0.push((cur, group)),
+    fn rebuild_members(&mut self) {
+        self.member.clear();
+        for &(a, b) in &self.list {
+            let n = a.max(b) + 1;
+            if self.member.len() < n {
+                self.member.resize(n, false);
+            }
+            self.member[a] = true;
+            self.member[b] = true;
         }
     }
 
+    pub(crate) fn insert(&mut self, cur: usize, group: usize) {
+        match self.list.iter_mut().find(|e| e.0 == cur) {
+            Some(e) => e.1 = group,
+            None => self.list.push((cur, group)),
+        }
+        self.rebuild_members();
+    }
+
     pub(crate) fn remove(&mut self, cur: usize) {
-        self.0.retain(|e| e.0 != cur);
+        self.list.retain(|e| e.0 != cur);
+        self.rebuild_members();
     }
 
     /// The duplicates of `group` (not `group` itself).
     #[inline]
     fn dups_of(&self, group: usize) -> impl Iterator<Item = usize> + '_ {
-        self.0.iter().filter(move |e| e.1 == group).map(|e| e.0)
+        self.list.iter().filter(move |e| e.1 == group).map(|e| e.0)
     }
 }
 
@@ -839,21 +882,36 @@ impl VdbeExec<'_> {
     /// Before an opcode on a cursor of an `OP_OpenDup` group: give the
     /// group's ephemeral database to that cursor, and before a write save
     /// the positions of the other members (`saveAllCursors`).
+    #[inline(always)]
     pub(crate) fn claim_dup_eph(&mut self, op: &VdbeOp) -> Result<()> {
-        if !op_uses_cursor_p1(op.opcode) {
+        let cur = op.p1 as usize;
+        // A cursor outside the groups, or a read through the cursor that
+        // holds the database already: nothing to hand over.
+        if !op_uses_cursor_p1(op.opcode)
+            || !self.s.eph_dups.involves(cur)
+            || (!op_writes_cursor_p1(op.opcode)
+                && op.opcode != OP_Close
+                && self
+                    .cursors
+                    .get(cur)
+                    .and_then(|c| c.as_deref())
+                    .is_some_and(|c| c.eph.is_some()))
+        {
             return Ok(());
         }
+        self.claim_dup_eph_slow(op)
+    }
+
+    /// [`claim_dup_eph`](Self::claim_dup_eph) of a cursor of a group that
+    /// is to be handed the database, or that writes.
+    #[inline(never)]
+    fn claim_dup_eph_slow(&mut self, op: &VdbeOp) -> Result<()> {
         let cur = op.p1 as usize;
         let holds = |cs: &[Option<alloc::boxed::Box<VdbeCursor>>], i: usize| {
             cs.get(i)
                 .and_then(|c| c.as_deref())
                 .is_some_and(|c| c.eph.is_some())
         };
-        // A read through the cursor that holds the database already (or
-        // any cursor's own ephemeral table): nothing to hand over.
-        if !op_writes_cursor_p1(op.opcode) && op.opcode != OP_Close && holds(&self.cursors, cur) {
-            return Ok(());
-        }
         let group = match self.s.eph_dups.get(cur) {
             Some(g) => g,
             None if self.s.eph_dups.involves(cur) => cur,

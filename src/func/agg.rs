@@ -134,6 +134,34 @@ impl GroupConcat {
         self.buf.extend_from_slice(v);
     }
 
+    /// `groupConcatStep` of one non-NULL value with an explicit separator
+    /// (`sep`: its text bytes, `None` for NULL), both given as bytes:
+    /// [`step`](Self::step) with two arguments, without building
+    /// [`Value`]s.
+    pub(crate) fn step_sep(&mut self, v: &[u8], sep: Option<&[u8]>) {
+        if self.buf.capacity() == 0 {
+            self.buf.reserve(128);
+        }
+        let n_sep = sep.map_or(0, <[u8]>::len);
+        if !self.started {
+            self.first_sep_len = n_sep;
+        } else {
+            if let Some(s) = sep {
+                self.buf.extend_from_slice(s);
+            }
+            if n_sep != self.first_sep_len || self.sep_lens.is_some() {
+                let lens = self.sep_lens.get_or_insert_with(
+                    || alloc::vec![self.first_sep_len; self.n_accum.saturating_sub(1)],
+                );
+                lens.resize(self.n_accum.saturating_sub(1), self.first_sep_len);
+                lens.push(n_sep);
+            }
+        }
+        self.started = true;
+        self.n_accum += 1;
+        self.buf.extend_from_slice(v);
+    }
+
     /// `groupConcatInverse`: drop the oldest value and the separator after it.
     pub(crate) fn inverse(&mut self, args: &[Value]) {
         let Some(v) = args.first().filter(|v| !matches!(v, Value::Null)) else {

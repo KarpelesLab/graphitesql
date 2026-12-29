@@ -525,6 +525,15 @@ pub fn record_compare_string(key1: &[u8], p2: &mut UnpackedRecord) -> i32 {
     }
 }
 
+/// The REAL of serial type 7 at the start of `b` (at least 8 bytes),
+/// `None` for a NaN (which `serial_get` reads as NULL).
+#[inline(always)]
+fn real_at(b: &[u8]) -> Option<f64> {
+    let x = u64::from_be_bytes(b.get(..8)?.try_into().ok()?);
+    let r = f64::from_bits(x);
+    (!r.is_nan()).then_some(r)
+}
+
 /// `sqlite3VdbeRecordCompareWithSkip`: the general comparison; with `skip`
 /// the first fields are known to be equal and are not compared again.
 #[inline(never)]
@@ -543,7 +552,6 @@ pub(crate) fn record_compare_with_skip(key1: &[u8], p2: &mut UnpackedRecord, ski
         return 0;
     }
     let mut i = 0usize;
-    let mut mem1 = Mem::default();
     if p2.n_field == 0 {
         p2.eq_seen = true;
         return p2.default_rc as i32;
@@ -580,11 +588,9 @@ pub(crate) fn record_compare_with_skip(key1: &[u8], p2: &mut UnpackedRecord, ski
                     p2.err_code = 11;
                     return 0;
                 }
-                serial_get(&key1[d1..], 7, &mut mem1);
-                if mem1.flags & MEM_NULL != 0 {
-                    rc = -1;
-                } else {
-                    rc = -sqlite3_int_float_compare(rhs.i, mem1.r);
+                match real_at(&key1[d1..]) {
+                    None => rc = -1,
+                    Some(r) => rc = -sqlite3_int_float_compare(rhs.i, r),
                 }
             } else {
                 let len = serial_type_len(serial_type) as usize;
@@ -615,11 +621,11 @@ pub(crate) fn record_compare_with_skip(key1: &[u8], p2: &mut UnpackedRecord, ski
                     return 0;
                 }
                 if serial_type == 7 {
-                    serial_get(&key1[d1..], 7, &mut mem1);
-                    if mem1.flags & MEM_NULL != 0 || mem1.r < rhs.r {
-                        rc = -1;
-                    } else if mem1.r > rhs.r {
-                        rc = 1;
+                    match real_at(&key1[d1..]) {
+                        Some(r) if r < rhs.r => rc = -1,
+                        Some(r) if r > rhs.r => rc = 1,
+                        Some(_) => {}
+                        None => rc = -1,
                     }
                 } else {
                     let lhs = decode_int(serial_type, &key1[d1..]);
@@ -671,10 +677,8 @@ pub(crate) fn record_compare_with_skip(key1: &[u8], p2: &mut UnpackedRecord, ski
             }
         } else {
             serial_type = byte_at(idx1);
-            let is_nan_real = serial_type == 7 && d1 + 8 <= n_key1 && {
-                serial_get(&key1[d1..], 7, &mut mem1);
-                mem1.flags & MEM_NULL != 0
-            };
+            let is_nan_real =
+                serial_type == 7 && d1 + 8 <= n_key1 && real_at(&key1[d1..]).is_none();
             if !(serial_type == 0 || serial_type == 10 || is_nan_real) {
                 rc = 1;
             }

@@ -367,8 +367,32 @@ impl BtCursor {
     }
 
     /// `moveToRoot`: returns `Ok(false)` for `SQLITE_EMPTY`.
+    #[inline]
     pub fn move_to_root(&mut self, pg: &dyn PageSource) -> Result<bool> {
         self.seek_valid = false;
+        // The common case of a b-tree that is one page (a small ephemeral
+        // table or index): the cursor is on the root already, which is
+        // still current.
+        if self.e_state < CURSOR_REQUIRESEEK
+            && self.stack.anc.is_empty()
+            && self.spare.is_empty()
+            && let Some((p, _)) = &self.stack.top
+            && p.page_type().is_leaf()
+            && p.number() == self.root
+            && (self.reuse_pages || same_epoch(&pg.btree_epoch(self.root), &self.epoch))
+        {
+            let n = p.num_cells();
+            self.set_ix(0);
+            self.at_last = false;
+            self.e_state = if n > 0 { CURSOR_VALID } else { CURSOR_INVALID };
+            return Ok(n > 0);
+        }
+        self.move_to_root_slow(pg)
+    }
+
+    /// [`move_to_root`](Self::move_to_root) past its common case.
+    #[inline(never)]
+    fn move_to_root_slow(&mut self, pg: &dyn PageSource) -> Result<bool> {
         if self.e_state >= CURSOR_REQUIRESEEK {
             if self.e_state == CURSOR_FAULT {
                 return Err(corrupt("cursor fault"));
@@ -690,6 +714,25 @@ impl BtCursor {
                         self.set_ix(ix + 1);
                         self.key_stamp = (pgno, ix + 1, int_key);
                         return Ok(0);
+                    }
+                }
+                // On the b-tree's last leaf, a key past its last cell (an
+                // append, e.g. the `OP_NotExists` of an INSERT of
+                // increasing rowids) goes after that cell: where a descent
+                // from the root would leave the cursor.
+                if self.on_last_page() {
+                    let n = p.num_cells();
+                    let last = if ix + 1 == n {
+                        cur
+                    } else {
+                        match p.table_key(n - 1) {
+                            Some(k) => k,
+                            None => p.table_leaf_rowid(n - 1)?,
+                        }
+                    };
+                    if last < int_key {
+                        self.set_ix(n - 1);
+                        return Ok(-1);
                     }
                 }
             }
@@ -1340,6 +1383,7 @@ impl BtCursor {
     /// the write gave it back): the cursor's page again, its ancestors
     /// still being current. When they were current before the write
     /// (`current`), the cursor stays current: nothing else changed.
+    #[inline(always)]
     fn after_write(&mut self, wp: &WritePager, pgno: u32, current: bool) -> Result<BtreePage> {
         let page = match self.wbuf.page.take() {
             Some(buf) => match BtreePage::parse_kind(Page::from_rc(pgno, buf), self.is_intkey()) {
@@ -1540,6 +1584,7 @@ impl BtCursor {
     /// `skipNext` set (so `Next` / `Prev` step to the right neighbour), or
     /// save the key when the page emptied (`CURSOR_SKIPNEXT` in
     /// `sqlite3BtreeDelete`).
+    #[inline(always)]
     fn stay_after_delete(
         &mut self,
         wp: &WritePager,
@@ -1595,6 +1640,7 @@ impl BtCursor {
     /// `sqlite3BtreeDelete` of the entry at `leaf` (the cursor's page and
     /// cell, popped off the stack here): whether the page kept its place
     /// in the tree, with the cursor's ancestors.
+    #[inline(always)]
     fn delete_entry(&mut self, wp: &mut WritePager, leaf: (u32, usize)) -> Result<bool> {
         self.wbuf.current = self.path_current(wp);
         let gen0 = wp.overlay_generation();
@@ -1622,6 +1668,15 @@ impl BtCursor {
         Ok(kept)
     }
 
+    /// Whether the cursor is on the root of its b-tree, an empty leaf.
+    #[inline]
+    fn on_empty_root(&self) -> bool {
+        self.stack.anc.is_empty()
+            && self.stack.last().is_some_and(|(p, _)| {
+                p.number() == self.root && p.num_cells() == 0 && p.page_type().is_leaf()
+            })
+    }
+
     /// `sqlite3BtreeInsert` on an index b-tree: insert the key `record`
     /// (`colls`/`descs` order its fields). The cursor seeks the key with
     /// the VM's record comparison first unless `seek` (`OPFLAG_USESEEKRESULT`)
@@ -1643,6 +1698,16 @@ impl BtCursor {
         let loc = match seek {
             Some(0) if at_entry && self.e_state == CURSOR_VALID => Some(0),
             Some(loc) if loc != 0 && self.e_state == CURSOR_VALID && self.seek_valid => Some(loc),
+            // The b-tree is empty, as the seek found it (and nothing wrote
+            // to it since): the entry goes onto the empty root.
+            Some(loc)
+                if loc != 0
+                    && self.e_state == CURSOR_INVALID
+                    && self.on_empty_root()
+                    && self.path_current(wp) =>
+            {
+                Some(loc)
+            }
             _ => self.seek_record(&*wp, record, scratch)?,
         };
         self.seek_valid = false;
@@ -1710,6 +1775,22 @@ impl BtCursor {
             self.skip_next = 0;
         }
         Ok(())
+    }
+
+    /// Whether deleting the entry under this valid index cursor certainly
+    /// leaves the cursor on its page (the page is the b-tree's root leaf,
+    /// which a delete never rebalances, and the entry has no overflow
+    /// pages): [`delete_index_entry`](Self::delete_index_entry) then never
+    /// needs the entry's key, which the caller need not copy.
+    pub fn delete_keeps_leaf(&self) -> bool {
+        self.e_state == CURSOR_VALID
+            && self.stack.anc.is_empty()
+            && self.stack.last().is_some_and(|(p, ix)| {
+                p.page_type() == PageType::LeafIndex
+                    && p.number() == self.root
+                    && p.index_cell_local_ml(*ix, BtreePage::index_max_local(self.usable))
+                        .is_some()
+            })
     }
 
     /// `sqlite3BtreeDelete` of the index entry `record` under the cursor

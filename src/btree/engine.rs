@@ -3339,6 +3339,23 @@ fn delete_fast(
     let secure = wp.secure_delete();
     let slot = wp.edit_page(pgno)?;
     let hint = slot.n_free;
+    if hint >= 0 {
+        // The common case: the cell dropped straight from the page image.
+        let hdr = if pgno == 1 { 100 } else { 0 };
+        let d = Rc::make_mut(&mut slot.buf);
+        match drop_local(d, hdr, usable, idx, root, secure, hint) {
+            Ok(Some(n_free)) => {
+                slot.n_free = n_free;
+                scratch.page = Some(Rc::clone(&slot.buf));
+                return Ok(true);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                slot.n_free = -1;
+                return Err(e);
+            }
+        }
+    }
     let mut p = MemPage::new_raw(pgno, core::mem::take(Rc::make_mut(&mut slot.buf)), usable);
     let r = init_with_hint(&mut p, hint);
     let init_ok = r.is_ok();
@@ -3381,6 +3398,81 @@ fn delete_fast(
         scratch.page = Some(Rc::clone(&slot.buf));
     }
     done
+}
+
+/// The page edit of [`delete_fast`] on the page image `d` (b-tree header
+/// at `hdr`, free space `n_free` known): `dropCell` of leaf cell `idx` when
+/// it is all on the page and the leaf needs no rebalancing afterwards (see
+/// [`delete_fast`]). Returns the page's free space after the edit, or
+/// `None`, with nothing modified, when the general path is needed.
+#[inline]
+fn drop_local(
+    d: &mut [u8],
+    hdr: usize,
+    usable: usize,
+    idx: usize,
+    root: bool,
+    secure: bool,
+    n_free: i64,
+) -> Result<Option<i64>> {
+    let int_key = match d.get(hdr) {
+        Some(13) => true,
+        Some(10) => false,
+        _ => return Ok(None),
+    };
+    if usable < 480 || d.len() < usable || hdr + 12 > usable {
+        return Ok(None);
+    }
+    let n_cell = get2(d, hdr + 3);
+    if idx >= n_cell || (n_cell == 1 && !root) || n_cell > (d.len() - 8) / 6 {
+        return Ok(None);
+    }
+    let ptr = hdr + 8 + 2 * idx;
+    let pc = get2(d, ptr);
+    let Some(c) = d.get(pc..usable) else {
+        return Ok(None);
+    };
+    // The cell's size, its payload all on the page (cellSizePtr*).
+    let Some((n_payload, n1)) = varint::decode(c) else {
+        return Ok(None);
+    };
+    let max_local = if int_key {
+        usable - 35
+    } else {
+        (usable - 12) * 64 / 255 - 23
+    };
+    if n_payload > max_local as u64 {
+        return Ok(None);
+    }
+    let mut n_hdr = n1;
+    if int_key {
+        match c.get(n1..).and_then(varint_len_opt) {
+            Some(n) => n_hdr += n,
+            None => return Ok(None),
+        }
+    }
+    let sz = (n_payload as usize + n_hdr).max(4);
+    if pc + sz > usable {
+        return Ok(None);
+    }
+    // `balance()` would run if the leaf ended up more than two thirds
+    // empty (and change nothing on a root).
+    if !root && (n_free + sz as i64 + 2) * 3 > usable as i64 * 2 {
+        return Ok(None);
+    }
+    free_space_in(d, hdr, usable, pc, sz, secure)?;
+    let n_cell = n_cell - 1;
+    if n_cell == 0 {
+        d[hdr + 1..hdr + 5].fill(0);
+        d[hdr + 7] = 0;
+        put2(d, hdr + 5, usable & 0xffff);
+        Ok(Some((usable - hdr - 8) as i64))
+    } else {
+        let n = 2 * (n_cell - idx);
+        d.copy_within(ptr + 2..ptr + 2 + n, ptr);
+        put2(d, hdr + 3, n_cell);
+        Ok(Some(n_free + sz as i64 + 2))
+    }
 }
 
 fn delete_inner(st: &mut Store, wp: &mut WritePager, path: &mut Path) -> Result<bool> {
