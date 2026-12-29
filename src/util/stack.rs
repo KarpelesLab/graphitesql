@@ -47,13 +47,13 @@ fn sp() -> usize {
     core::hint::black_box(&probe) as *const u8 as usize
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", test))]
 std::thread_local! {
     /// The shallowest (highest-addressed) engine entry point seen on this thread.
     static TOP: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", test))]
 fn with_top<R>(f: impl FnOnce(&core::cell::Cell<usize>) -> R) -> R {
     TOP.with(f)
 }
@@ -61,10 +61,10 @@ fn with_top<R>(f: impl FnOnce(&core::cell::Cell<usize>) -> R) -> R {
 /// Without `std` there are no thread-locals, so one process-wide entry point is
 /// kept: a `no_std` host is taken to run the engine on a single thread (the
 /// usual embedded / WebAssembly setup).
-#[cfg(not(feature = "std"))]
+#[cfg(not(any(feature = "std", test)))]
 static TOP_ATOMIC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-#[cfg(not(feature = "std"))]
+#[cfg(not(any(feature = "std", test)))]
 fn with_top<R>(f: impl FnOnce(&core::cell::Cell<usize>) -> R) -> R {
     use core::sync::atomic::Ordering::Relaxed;
     let cell = core::cell::Cell::new(TOP_ATOMIC.load(Relaxed));

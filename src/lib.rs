@@ -65,7 +65,9 @@
 
 extern crate alloc;
 
-#[cfg(feature = "std")]
+// (`test`: the unit-test harness links std anyway, and runs tests on
+// several threads, which the `no_std` single-thread state below can't serve.)
+#[cfg(any(feature = "std", test))]
 extern crate std;
 
 // First, so its `cov!` hook macros are in scope in every module below.
