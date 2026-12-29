@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use alloc::boxed::Box;
 
 pub mod memory;
+pub mod uri;
 
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
@@ -402,6 +403,56 @@ pub trait Vfs {
     /// [`OpenFlags::READ_WRITE_CREATE`].
     fn open_companion(&self, path: &str) -> Result<Box<dyn File>> {
         self.open(path, OpenFlags::READ_WRITE_CREATE)
+    }
+
+    /// Open a database file the way SQLite's `unixOpen` does: when `flags`
+    /// ask for write access and the file cannot be opened for writing (its
+    /// permissions, a read-only file system), it is opened read-only
+    /// instead. The `bool` says whether that happened: the database is then
+    /// read-only (`sqlite3_db_readonly`, and writes fail with
+    /// `SQLITE_READONLY`). When the read-only open fails too, the first
+    /// error is returned.
+    fn open_or_readonly(&self, path: &str, flags: OpenFlags) -> Result<(Box<dyn File>, bool)> {
+        match self.open(path, flags) {
+            Ok(f) => Ok((f, false)),
+            Err(e) if flags.write => match self.open(path, OpenFlags::READ_ONLY) {
+                Ok(f) => Ok((f, true)),
+                Err(_) => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// A [`File`] that takes no locks (the URI parameter `nolock=1`, or
+/// `immutable=1`): every lock request succeeds and no other handle is ever
+/// seen holding one.
+pub(crate) struct NoLockFile(pub(crate) Box<dyn File>);
+
+impl File for NoLockFile {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        self.0.read_exact_at(buf, offset)
+    }
+    fn write_all_at(&mut self, buf: &[u8], offset: u64) -> Result<()> {
+        self.0.write_all_at(buf, offset)
+    }
+    fn truncate(&mut self, size: u64) -> Result<()> {
+        self.0.truncate(size)
+    }
+    fn sync(&mut self) -> Result<()> {
+        self.0.sync()
+    }
+    fn size(&self) -> Result<u64> {
+        self.0.size()
+    }
+    fn delete_self(&mut self) -> Result<bool> {
+        self.0.delete_self()
+    }
+    fn refresh_path(&self) -> Result<()> {
+        self.0.refresh_path()
+    }
+    fn wal_index(&self) -> Option<crate::pager::SharedWalIndex> {
+        self.0.wal_index()
     }
 }
 

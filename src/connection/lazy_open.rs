@@ -110,10 +110,14 @@ fn not_a_database() -> Error {
 /// that the file holds a database header. On success the lock is kept, for
 /// the pager's open; on failure it is released. An empty file passes (it is
 /// a new database).
+///
+/// A `readonly` connection cannot roll a hot journal back: it reports
+/// `SQLITE_READONLY_ROLLBACK` (`pagerSharedLock`).
 fn lock_and_check(
     main: &mut dyn File,
     journal: &mut Option<Box<dyn File>>,
     timeout_ms: i64,
+    readonly: bool,
 ) -> Result<()> {
     crate::util::busy::retry(timeout_ms, || {
         // With a busy handler, SHARED is queued for in the OS (see
@@ -128,7 +132,9 @@ fn lock_and_check(
         let r = (|| {
             if let Some(j) = journal.as_deref_mut() {
                 j.refresh_path()?;
-                if j.size()? > 0 {
+                if readonly {
+                    WritePager::refuse_hot_journal(main, j)?;
+                } else if j.size()? > 0 {
                     WritePager::recover_hot_journal(main, j)?;
                 }
             }
@@ -212,7 +218,8 @@ impl Connection {
         };
         let mut files = files;
         let PendingFiles { main, journal, .. } = &mut *files;
-        if let Err(e) = lock_and_check(main.as_mut(), journal, self.busy_timeout.get()) {
+        let readonly = !self.open_flags.write || self.main_readonly;
+        if let Err(e) = lock_and_check(main.as_mut(), journal, self.busy_timeout.get(), readonly) {
             *st = PendingOpen::Waiting(files);
             return Err(e);
         }
@@ -254,8 +261,8 @@ impl Connection {
     /// the opened pager for the next statement to read again.
     fn read_opened(&self, mut db: WritePager) -> Result<()> {
         db.set_busy_timeout(self.busy_timeout.get());
-        // (Opened with `OpenFlags::READ_ONLY`.)
-        db.set_readonly(!self.open_flags.write);
+        // (Opened with `OpenFlags::READ_ONLY`, or read-only anyway.)
+        db.set_readonly(!self.open_flags.write || self.main_readonly);
         let read = crate::util::busy::retry(self.busy_timeout.get(), || db.begin_autocommit_read())
             .and_then(|took| {
                 let schema = Schema::read(&db);

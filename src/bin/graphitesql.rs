@@ -1065,7 +1065,8 @@ fn main() {
     // Open the database now if the file exists; otherwise defer the open (so a
     // mistyped name does not create an empty file) until something needs it.
     let mut conn = Connection::open_memory().expect("in-memory database");
-    // Like the sqlite3 shell (built with SQLITE_DQS=0).
+    // Like the sqlite3 shell (built with SQLITE_DQS=0, SQLITE_CONFIG_URI on).
+    conn.set_uri_filenames(true);
     conn.set_dqs_dml(false);
     conn.set_dqs_ddl(false);
     if std::path::Path::new(&path).exists() {

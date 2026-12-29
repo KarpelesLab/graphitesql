@@ -28,6 +28,7 @@ mod deferred_file;
 mod dqs;
 pub(crate) mod integrity;
 mod lazy_open;
+mod open_uri;
 mod raw_sql;
 mod schema_reload;
 mod session_apply;
@@ -507,6 +508,13 @@ pub struct Connection {
     /// read-write with or without creating a missing file. `main` and every
     /// file `ATTACH` opens follow it.
     open_flags: OpenFlags,
+    /// URI filenames are on (`SQLITE_OPEN_URI`, [`Connection::open_uri`]):
+    /// `ATTACH` reads `file:` names as URIs too.
+    uri_names: bool,
+    /// `main` is read-only whatever `open_flags` say: its file could only
+    /// be opened read-only (`unixOpen`'s fallback), or a URI asked for it
+    /// (`mode=ro`, `immutable=1`).
+    main_readonly: bool,
 }
 
 /// planner package: `(schema cookie, sqlite_stat1 loads)`.
@@ -742,6 +750,8 @@ impl Connection {
             vm_stale_catalog: core::cell::RefCell::new(None),
             collations: Default::default(),
             open_flags: OpenFlags::READ_WRITE_CREATE,
+            uri_names: false,
+            main_readonly: false,
         })
     }
 
@@ -755,18 +765,43 @@ impl Connection {
     /// `file is not a database` (`SQLITE_NOTADB`) — and the next statement
     /// tries again.
     pub fn open_vfs(vfs: &dyn Vfs, path: &str) -> Result<Connection> {
-        let main = vfs.open(path, OpenFlags::READ_WRITE)?;
-        // An empty file (one a new connection created and no transaction
-        // has written yet) is a new, empty database.
-        if main.size()? == 0 {
-            drop(main);
-            return Connection::create_vfs(vfs, path, 4096);
-        }
-        // The header and schema are read at the first statement that needs
-        // them (`lazy_open`).
-        let journal = vfs.open_companion(&journal_path(path))?;
-        let wal = vfs.open_companion(&wal_path(path))?;
-        Connection::open_vfs_lazy(path, main, Some(journal), Some(wal), false)
+        // (A file that cannot be written is opened read-only, see
+        // `Vfs::open_or_readonly`.)
+        let (main, ro) = vfs.open_or_readonly(path, OpenFlags::READ_WRITE)?;
+        Connection::open_main_file(vfs, path, main, ro)
+    }
+
+    /// The connection on the opened `main` file of `path` (`ro`: opened
+    /// read-only). An empty file (one a new connection created and no
+    /// transaction has written yet) is a new, empty database; otherwise the
+    /// header and schema are read at the first statement that needs them
+    /// (`lazy_open`).
+    fn open_main_file(
+        vfs: &dyn Vfs,
+        path: &str,
+        main: Box<dyn crate::vfs::File>,
+        ro: bool,
+    ) -> Result<Connection> {
+        let mut c = if main.size()? == 0 {
+            if ro {
+                // An empty file is an empty database (which it stays).
+                let main = Box::new(deferred_file::DeferredFile::new(main));
+                let mut db =
+                    deferred_file::fresh_pager(WritePager::create_wal(main, None, None, 4096)?)?;
+                db.set_readonly(true);
+                let mut c = Connection::from_pager(db)?;
+                c.main_file = path.to_string();
+                c
+            } else {
+                Connection::create_from_main(vfs, path, main, 4096)?
+            }
+        } else {
+            let journal = vfs.open_companion(&journal_path(path))?;
+            let wal = vfs.open_companion(&wal_path(path))?;
+            Connection::open_vfs_lazy(path, main, Some(journal), Some(wal), false)?
+        };
+        c.main_readonly = ro;
+        Ok(c)
     }
 
     /// Open the database file `path` through `vfs` the way `flags` say, as
@@ -786,27 +821,12 @@ impl Connection {
     /// Unlike [`open_readonly_vfs`](Self::open_readonly_vfs) (a snapshot
     /// reader), a read-only connection opened here is a full SQLite reader.
     pub fn open_with_flags_vfs(vfs: &dyn Vfs, path: &str, flags: OpenFlags) -> Result<Connection> {
-        let mut c = if !flags.write {
-            let main = vfs.open(path, OpenFlags::READ_ONLY)?;
-            if main.size()? == 0 {
-                // An empty file is an empty database (which it stays).
-                let main = Box::new(deferred_file::DeferredFile::new(main));
-                let mut db =
-                    deferred_file::fresh_pager(WritePager::create_wal(main, None, None, 4096)?)?;
-                db.set_readonly(true);
-                let mut c = Connection::from_pager(db)?;
-                c.main_file = path.to_string();
-                c
-            } else {
-                let journal = vfs.open_companion(&journal_path(path))?;
-                let wal = vfs.open_companion(&wal_path(path))?;
-                Connection::open_vfs_lazy(path, main, Some(journal), Some(wal), false)?
-            }
-        } else if flags.create && !vfs.exists(path)? {
-            Connection::create_vfs(vfs, path, 4096)?
+        let (main, ro) = if flags.write {
+            vfs.open_or_readonly(path, flags)?
         } else {
-            Connection::open_vfs(vfs, path)?
+            (vfs.open(path, OpenFlags::READ_ONLY)?, true)
         };
+        let mut c = Connection::open_main_file(vfs, path, main, ro)?;
         c.open_flags = flags;
         Ok(c)
     }
@@ -831,7 +851,7 @@ impl Connection {
             Backend::Read(_) => true,
         };
         if name.eq_ignore_ascii_case("main") {
-            return Some(!self.open_flags.write || of(&self.backend));
+            return Some(!self.open_flags.write || self.main_readonly || of(&self.backend));
         }
         if name.eq_ignore_ascii_case("temp") {
             return self.temp_db.as_ref().map(|_| false);
@@ -860,6 +880,16 @@ impl Connection {
     /// Create a new, empty database through `vfs`.
     pub fn create_vfs(vfs: &dyn Vfs, path: &str, page_size: u32) -> Result<Connection> {
         let main = vfs.open(path, OpenFlags::READ_WRITE_CREATE)?;
+        Connection::create_from_main(vfs, path, main, page_size)
+    }
+
+    /// [`create_vfs`](Self::create_vfs) with `main` opened.
+    fn create_from_main(
+        vfs: &dyn Vfs,
+        path: &str,
+        main: Box<dyn crate::vfs::File>,
+        page_size: u32,
+    ) -> Result<Connection> {
         let journal = vfs.open_companion(&journal_path(path))?;
         let wal = vfs.open_companion(&wal_path(path))?;
         // (The file stays empty until a transaction writes it.)
@@ -2796,11 +2826,17 @@ impl Connection {
             _ => {}
         }
         let keeps_catalog = schema_reload::keeps_catalog(&stmt);
+        // `PRAGMA writable_schema = RESET`: every schema of the connection
+        // (`sqlite3ResetAllSchemasOfConnection`).
+        let resets = matches!(&stmt, Statement::Pragma(p) if schema_reload::resets_schemas(p));
         let affected = match stmt {
             Statement::Select(_) => return Err(Error::Unsupported("use query() for SELECT")),
             Statement::Explain { .. } => return Err(Error::Unsupported("use query() for EXPLAIN")),
             _ => self.vm_route_ddl(&stmt, sql, params)?,
         };
+        if resets {
+            self.reset_all_schemas()?;
+        }
 
         if self.autocommit_due() {
             // Autocommit: this statement is its own transaction. The commit
@@ -3079,14 +3115,28 @@ impl Connection {
                 "database {name} is already in use"
             )));
         }
-        let (backend, file) = if path.is_empty() || path.eq_ignore_ascii_case(":memory:") {
+        // attachFunc: the name is read with the connection's open flags
+        // (`db->openFlags`: a `file:` URI when URI filenames are on).
+        let parsed = crate::vfs::uri::parse(path, self.open_flag_bits(), None)
+            .map_err(|e| Error::Error(e.message))?;
+        let (backend, file) = if parsed.path.is_empty()
+            || parsed.path.eq_ignore_ascii_case(":memory:")
+            || parsed.is_memory()
+        {
             // A fresh in-memory database (same pattern as `open_memory`).
             let vfs = crate::vfs::memory::MemoryVfs::new();
             let f = vfs.open(name, OpenFlags::READ_WRITE_CREATE)?;
             let db = deferred_file::fresh_pager(WritePager::create(f, None, 4096)?)?;
             (Backend::Write(Box::new(db)), String::new())
         } else {
-            (self.open_attached_file(path)?, String::from(path))
+            let backend = self.open_attached_file(&parsed).map_err(|e| match e {
+                // (`sqlite3BtreeOpen` failed.)
+                Error::CantOpen(_) | Error::Io(_) => {
+                    Error::Error(alloc::format!("unable to open database: {path}"))
+                }
+                e => e,
+            })?;
+            (backend, parsed.path)
         };
         // attachFunc: a new database takes the main database's text
         // encoding; an existing one must already use it.
@@ -3124,45 +3174,34 @@ impl Connection {
         Ok(())
     }
 
-    /// Open (or create, if absent/empty) a real file as an attached database's
-    /// backend. Requires the `std` file VFS.
-    #[cfg(feature = "std")]
-    fn open_attached_file(&self, path: &str) -> Result<Backend> {
-        let vfs = crate::vfs::std_file::StdVfs::new();
-        // (`db->openFlags`: a read-only connection attaches read-only, one
-        // that may not create files attaches existing ones only.)
-        let flags = self.open_flags;
-        let main = vfs.open(
-            path,
-            match (flags.write, flags.create) {
-                (false, _) => OpenFlags::READ_ONLY,
-                (true, false) => OpenFlags::READ_WRITE,
-                (true, true) => OpenFlags::READ_WRITE_CREATE,
-            },
-        )?;
-        let journal = vfs.open_companion(&journal_path(path))?;
-        // The `-wal` companion too: an attached WAL-mode database must append
-        // its commits to its log, never write the main file in rollback mode.
-        let wal = vfs.open_companion(&wal_path(path))?;
-        let db = if main.size()? == 0 {
-            // (The file stays empty until a transaction writes it.)
-            let main = Box::new(deferred_file::DeferredFile::new(main));
-            deferred_file::fresh_pager(WritePager::create_wal(
-                main,
-                Some(journal),
-                Some(wal),
-                4096,
-            )?)?
-        } else {
-            WritePager::open_wal(main, Some(journal), Some(wal))?
+    /// The `SQLITE_OPEN_*` bits of the connection's open (`db->openFlags`):
+    /// the access mode, and `SQLITE_OPEN_URI` when URI filenames are on.
+    pub(super) fn open_flag_bits(&self) -> u32 {
+        use crate::vfs::uri::{OPEN_CREATE, OPEN_READONLY, OPEN_READWRITE, OPEN_URI};
+        let f = self.open_flags;
+        let mode = match (f.write, f.create) {
+            (false, _) => OPEN_READONLY,
+            (true, false) => OPEN_READWRITE,
+            (true, true) => OPEN_READWRITE | OPEN_CREATE,
         };
-        let mut db = db;
-        db.set_readonly(!flags.write);
-        Ok(Backend::Write(Box::new(db)))
+        if self.uri_names {
+            mode | OPEN_URI
+        } else {
+            mode
+        }
+    }
+
+    /// Open (or create, if absent/empty) a real file as an attached database's
+    /// backend, as the parsed name says (its access mode, `immutable=1`,
+    /// `nolock=1`). Requires the `std` file VFS.
+    #[cfg(feature = "std")]
+    fn open_attached_file(&self, name: &crate::vfs::uri::ParsedUri) -> Result<Backend> {
+        let vfs = crate::vfs::std_file::StdVfs::new();
+        open_uri::open_file_backend(&vfs, name)
     }
 
     #[cfg(not(feature = "std"))]
-    fn open_attached_file(&self, _path: &str) -> Result<Backend> {
+    fn open_attached_file(&self, _name: &crate::vfs::uri::ParsedUri) -> Result<Backend> {
         Err(Error::Unsupported("ATTACH of a file database requires std"))
     }
 

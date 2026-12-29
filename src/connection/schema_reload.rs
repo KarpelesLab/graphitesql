@@ -159,11 +159,11 @@ pub(super) fn resets_schemas(pr: &crate::sql::ast::Pragma) -> bool {
 
 impl Connection {
     /// `sqlite3ResetAllSchemasOfConnection` through `&self` (a `PRAGMA
-    /// writable_schema = RESET` stepped as a query): the catalogs of `main`
-    /// and the attached databases are read again.
+    /// writable_schema = RESET` stepped as a query): the catalogs of `main`,
+    /// `temp` and the attached databases are read again.
     pub(super) fn reset_all_schemas(&self) -> Result<()> {
         self.schema.supersede(Schema::read(self.backend.source())?);
-        for d in &self.attached {
+        for d in self.temp_db.iter().chain(&self.attached) {
             d.schema.supersede(Schema::read(d.backend.source())?);
         }
         self.schema_reloaded();

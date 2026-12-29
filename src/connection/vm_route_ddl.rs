@@ -1002,7 +1002,6 @@ fn pragma_effect_needs_mut(e: &PragmaEffect) -> bool {
         }
         PragmaEffect::CaseSensitiveLike(_)
         | PragmaEffect::AutoVacuum(_)
-        | PragmaEffect::SecureDelete(_)
         | PragmaEffect::PageSize(_)
         | PragmaEffect::Encoding(_)
         | PragmaEffect::TempStore(_) => true,
@@ -1258,33 +1257,6 @@ impl Connection {
                         }
                     }
                 }
-                PragmaEffect::SecureDelete(b) => {
-                    self.secure_delete.set(*b);
-                    for st in self.vm_pragma.borrow_mut().db_state.values_mut() {
-                        st.secure_delete = None;
-                    }
-                    if let Backend::Write(w) = &mut *self.backend {
-                        w.set_secure_delete(*b != 0);
-                    }
-                }
-                PragmaEffect::Db(i_db, inner) => {
-                    // The pager side of a per-database setter.
-                    let backend = match *i_db {
-                        1 => self.temp_db.as_mut().map(|t| &mut t.backend),
-                        i => self
-                            .attached
-                            .get_mut((i as usize).wrapping_sub(2))
-                            .map(|a| &mut a.backend),
-                    };
-                    if let Some(Backend::Write(w)) = backend {
-                        match **inner {
-                            PragmaEffect::SecureDelete(b) => w.set_secure_delete(b != 0),
-                            PragmaEffect::CacheSize(n) => w.set_cache_size(n),
-                            _ => {}
-                        }
-                    }
-                    self.vm_apply_pragma_effect_cell(e);
-                }
                 PragmaEffect::PageSize(n) => {
                     // db->nextPagesize (VACUUM applies it), then
                     // sqlite3BtreeSetPageSize while the file is empty.
@@ -1369,7 +1341,31 @@ impl Connection {
                     st.locking_exclusive = None;
                 }
             }
+            PragmaEffect::SecureDelete(b) => {
+                self.secure_delete.set(*b);
+                for st in x.db_state.values_mut() {
+                    st.secure_delete = None;
+                }
+                if let Backend::Write(w) = &*self.backend {
+                    w.set_secure_delete(*b != 0);
+                }
+            }
             PragmaEffect::Db(i_db, e) => {
+                // The pager side of a per-database setter.
+                let backend = match *i_db {
+                    1 => self.temp_db.as_ref().map(|t| &t.backend),
+                    i => self
+                        .attached
+                        .get((i as usize).wrapping_sub(2))
+                        .map(|a| &a.backend),
+                };
+                if let Some(Backend::Write(w)) = backend {
+                    match **e {
+                        PragmaEffect::SecureDelete(b) => w.set_secure_delete(b != 0),
+                        PragmaEffect::CacheSize(n) => w.set_cache_size(n),
+                        _ => {}
+                    }
+                }
                 let name = match *i_db {
                     1 => Some(String::from("temp")),
                     i => self
@@ -1387,7 +1383,6 @@ impl Connection {
             | PragmaEffect::Encoding(_)
             | PragmaEffect::CaseSensitiveLike(_)
             | PragmaEffect::AutoVacuum(_)
-            | PragmaEffect::SecureDelete(_)
             | PragmaEffect::TempStore(_) => {}
         }
     }

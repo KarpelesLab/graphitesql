@@ -119,6 +119,12 @@ pub enum Error {
     /// t` of a virtual table whose constructor's internal statement was
     /// denied).
     Auth(String),
+    /// A read-only database cannot do what the statement needs
+    /// (`SQLITE_READONLY`), with the exact extended result code: e.g.
+    /// `SQLITE_READONLY_ROLLBACK` (776), a hot journal a read-only
+    /// connection cannot roll back. The message is SQLite's `attempt to
+    /// write a readonly database`.
+    ReadOnlyCode(i32),
 }
 
 impl Error {
@@ -138,6 +144,13 @@ impl Error {
             // Opening a non-database file (e.g. `VACUUM INTO` a junk target) is
             // `SQLITE_NOTADB` (26).
             Error::Error(m) | Error::ErrorAt(m, _) if m == "file is not a database" => 26,
+            // `ATTACH` of a file that cannot be opened is `SQLITE_CANTOPEN`
+            // (14).
+            Error::Error(m) | Error::ErrorAt(m, _)
+                if m.starts_with("unable to open database: ") =>
+            {
+                14
+            }
             // Replacing or deleting a collating sequence while statements
             // run is `SQLITE_BUSY` (5).
             Error::Error(m) | Error::ErrorAt(m, _) if m == COLLATION_BUSY => 5,
@@ -154,6 +167,7 @@ impl Error {
             Error::Abort(_) => 4,                             // SQLITE_ABORT
             Error::Locked(_) => 6,                            // SQLITE_LOCKED
             Error::Auth(_) => 23,                             // SQLITE_AUTH
+            Error::ReadOnlyCode(_) => 8,                      // SQLITE_READONLY
         }
     }
 
@@ -166,7 +180,7 @@ impl Error {
     /// every other error the same value as [`code`](Self::code).
     pub fn extended_code(&self) -> i32 {
         match self {
-            Error::ConstraintCode(_, c) | Error::CorruptCode(_, c) => *c,
+            Error::ConstraintCode(_, c) | Error::CorruptCode(_, c) | Error::ReadOnlyCode(c) => *c,
             Error::BusySnapshot => 517, // SQLITE_BUSY_SNAPSHOT
             Error::Constraint(m) => {
                 let starts = |p: &str| m.starts_with(p);
@@ -239,6 +253,7 @@ impl Error {
             | Error::Locked(m)
             | Error::Auth(m) => m,
             Error::Busy | Error::BusySnapshot => "database is locked",
+            Error::ReadOnlyCode(_) => "attempt to write a readonly database",
             Error::Unsupported(m) => m,
         }
     }
@@ -277,6 +292,7 @@ impl fmt::Display for Error {
             Error::Unsupported(m) => write!(f, "not yet implemented: {m}"),
             // SQLite's own message, verbatim (like `Constraint`).
             Error::Abort(m) | Error::Locked(m) | Error::Auth(m) => write!(f, "{m}"),
+            Error::ReadOnlyCode(_) => f.write_str(self.message()),
         }
     }
 }

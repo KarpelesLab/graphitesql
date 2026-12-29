@@ -240,7 +240,7 @@ pub struct WritePager {
     /// `PRAGMA secure_delete`: when set, the content of a page handed to the
     /// freelist is overwritten with zeros (so deleted data does not linger on
     /// disk). A per-connection runtime setting, not persisted in the file.
-    secure_delete: bool,
+    secure_delete: Cell<bool>,
     /// Bounded LRU cache of **clean** pages read from the main file (ROADMAP
     /// C8c). It only ever holds pages served straight from disk — never an
     /// overlay (dirty) or WAL page, both of which `read_page` consults first — so
@@ -535,6 +535,10 @@ const SQLITE_VERSION_NUMBER: u32 = 3_055_000;
 /// file SQLite cannot write: `SQLITE_IOERR_WRITE`).
 pub(crate) const IOERR_WRITE_READONLY: &str = "write to a database opened read-only";
 
+/// `SQLITE_READONLY_ROLLBACK`: a read-only connection found a hot journal it
+/// cannot roll back.
+pub(crate) const SQLITE_READONLY_ROLLBACK: i32 = 776;
+
 const WAL_MAGIC: u32 = 0x377f_0682; // base magic; the LSB carries the checksum endianness
 const WAL_HDR_LEN: usize = 32;
 const WAL_FRAME_HDR_LEN: usize = 24;
@@ -565,16 +569,37 @@ impl WritePager {
     /// Like [`open`](Self::open), but also given the `-wal` companion file so the
     /// database can be opened (and reopened) in WAL mode.
     pub fn open_wal(
+        file: Box<dyn File>,
+        journal: Option<Box<dyn File>>,
+        wal_file: Option<Box<dyn File>>,
+    ) -> Result<WritePager> {
+        Self::open_wal_mode(file, journal, wal_file, false)
+    }
+
+    /// [`open_wal`](Self::open_wal) of a database opened read-only (see
+    /// [`set_readonly`](Self::set_readonly)): a hot journal is not rolled
+    /// back but refused with `SQLITE_READONLY_ROLLBACK`
+    /// ([`Error::ReadOnlyCode`]).
+    pub fn open_wal_readonly(
+        file: Box<dyn File>,
+        journal: Option<Box<dyn File>>,
+        wal_file: Option<Box<dyn File>>,
+    ) -> Result<WritePager> {
+        Self::open_wal_mode(file, journal, wal_file, true)
+    }
+
+    fn open_wal_mode(
         mut file: Box<dyn File>,
         mut journal: Option<Box<dyn File>>,
         wal_file: Option<Box<dyn File>>,
+        readonly: bool,
     ) -> Result<WritePager> {
         use crate::vfs::LockLevel;
         // Like the start of a read transaction (`pagerSharedLock`): hold SHARED
         // while checking for a hot journal and reading the header (and WAL), so
         // a concurrent writer's commit can never be read half-done. A writer
         // holding the file is waited for (see `open_shared_lock`).
-        Self::open_shared_lock(file.as_mut(), &mut journal)?;
+        Self::open_shared_lock(file.as_mut(), &mut journal, readonly)?;
         let file_size = file.size()?;
         if file_size < HEADER_LEN as u64 {
             return Err(Error::Corrupt("file too small to be a database".into()));
@@ -651,9 +676,9 @@ impl WritePager {
             read_txn: Cell::new(false),
             transient_read: Cell::new(false),
             busy_timeout: Cell::new(0),
-            readonly: false,
+            readonly,
             savepoints: Vec::new(),
-            secure_delete: false,
+            secure_delete: Cell::new(false),
             read_cache: RefCell::new(PageCache::new(pcache::DEFAULT_CACHE_SIZE, page_size)),
             read_cache_token: Cell::new(None),
             header_peek: Cell::new(None),
@@ -762,7 +787,7 @@ impl WritePager {
             busy_timeout: Cell::new(0),
             readonly: false,
             savepoints: Vec::new(),
-            secure_delete: false,
+            secure_delete: Cell::new(false),
             read_cache: RefCell::new(PageCache::new(
                 pcache::DEFAULT_CACHE_SIZE,
                 page_size as usize,
@@ -951,7 +976,7 @@ impl WritePager {
 
     /// Whether `PRAGMA secure_delete` is on (freed cell bytes must be zeroed).
     pub fn secure_delete(&self) -> bool {
-        self.secure_delete
+        self.secure_delete.get()
     }
 
     /// Install (or remove) the shared-cache view of another connection's
@@ -1570,9 +1595,11 @@ impl WritePager {
         }
         self.held.set(LockLevel::Shared);
         let hot = match self.journal.as_deref() {
-            Some(j) => j
+            // (A read-only connection reports a hot journal below.)
+            Some(j) if !self.readonly => j
                 .refresh_path()
                 .and_then(|()| Self::journal_is_hot(self.file.as_ref(), j)),
+            Some(j) => j.refresh_path().map(|()| false),
             None => Ok(false),
         };
         if !matches!(hot, Ok(false)) {
@@ -1580,6 +1607,14 @@ impl WritePager {
             self.held.set(LockLevel::Unlocked);
             hot?;
             return Err(Error::Busy);
+        }
+        if self.readonly
+            && let Some(j) = self.journal.as_deref()
+            && let Err(e) = Self::refuse_hot_journal(self.file.as_ref(), j)
+        {
+            let _ = self.file.unlock(LockLevel::Unlocked);
+            self.held.set(LockLevel::Unlocked);
+            return Err(e);
         }
         if let Err(e) = self.sync_wal_mode().and_then(|()| self.catch_up_wal()) {
             let _ = self.file.unlock(LockLevel::Unlocked);
@@ -2412,8 +2447,8 @@ impl WritePager {
 
     /// Set `PRAGMA secure_delete`: when `on`, the content of a freed page is
     /// zeroed before it joins the freelist.
-    pub fn set_secure_delete(&mut self, on: bool) {
-        self.secure_delete = on;
+    pub fn set_secure_delete(&self, on: bool) {
+        self.secure_delete.set(on);
     }
 
     /// Return `page` to the freelist (appending it as a leaf of the first trunk
@@ -2436,7 +2471,7 @@ impl WritePager {
             else {
                 return Err(crate::fuzzcov::corrupt("freelist trunk in use".into()));
             };
-            cov!((leaf_count < max_leaves) as u32 | (self.secure_delete as u32) << 1);
+            cov!((leaf_count < max_leaves) as u32 | (self.secure_delete.get() as u32) << 1);
             if leaf_count < max_leaves {
                 // Edit the trunk in place (no copy of the whole page).
                 let idx = 8 + 4 * leaf_count as usize;
@@ -2446,7 +2481,7 @@ impl WritePager {
                 // With secure_delete, overwrite the freed page's old content. As a
                 // freelist *leaf* it carries no required bytes, so a zero page is
                 // valid (integrity_check ignores freelist-leaf content).
-                if self.secure_delete {
+                if self.secure_delete.get() {
                     self.write_page(page, vec![0u8; self.page_size])?;
                 }
                 self.header.freelist_count = self.header.freelist_count.wrapping_add(1); // put4byte(nFree+1)
@@ -2464,7 +2499,7 @@ impl WritePager {
         // Make `page` a new trunk pointing at the previous head. Like
         // SQLite's freePage2, only the first eight bytes are written; the rest
         // of the page keeps its old content (zeroed under secure_delete).
-        let mut nb = if self.secure_delete {
+        let mut nb = if self.secure_delete.get() {
             vec![0u8; self.page_size]
         } else {
             self.read_page(page)?
@@ -4606,11 +4641,18 @@ impl WritePager {
     /// [`OPEN_BUSY_TIMEOUT_MS`] — for a writer in another process (or one
     /// mid-commit in this one) to finish, before giving up with
     /// [`Error::Busy`].
-    fn open_shared_lock(file: &mut dyn File, journal: &mut Option<Box<dyn File>>) -> Result<()> {
+    fn open_shared_lock(
+        file: &mut dyn File,
+        journal: &mut Option<Box<dyn File>>,
+        readonly: bool,
+    ) -> Result<()> {
         use crate::vfs::LockLevel;
         crate::util::busy::retry(OPEN_BUSY_TIMEOUT_MS, || {
             file.lock_wait(LockLevel::Shared)?;
             let r = match journal.as_deref_mut() {
+                Some(j) if readonly => j
+                    .refresh_path()
+                    .and_then(|()| Self::refuse_hot_journal(file, j)),
                 Some(j) => j.refresh_path().and_then(|()| {
                     // No journal bytes: nothing can be hot (the common fast path).
                     if j.size()? > 0 {
@@ -4637,6 +4679,23 @@ impl WritePager {
     /// of [`open_shared_lock`](Self::open_shared_lock), back to `SHARED`
     /// after. [`Error::Busy`] while another connection reads (the playback
     /// needs `EXCLUSIVE`).
+    /// `hasHotJournal` for a read-only connection, which cannot roll a hot
+    /// journal back: `SQLITE_READONLY_ROLLBACK` when `journal` is hot — it
+    /// starts with a non-zero byte, the database is not empty, and no live
+    /// writer holds `RESERVED` (whose transaction it would be). Called with
+    /// `SHARED` held.
+    pub(crate) fn refuse_hot_journal(file: &dyn File, journal: &dyn File) -> Result<()> {
+        if journal.size()? == 0 || file.check_reserved_lock()? || file.size()? == 0 {
+            return Ok(());
+        }
+        let mut first = [0u8; 1];
+        journal.read_exact_at(&mut first, 0)?;
+        if first[0] == 0 {
+            return Ok(());
+        }
+        Err(Error::ReadOnlyCode(SQLITE_READONLY_ROLLBACK))
+    }
+
     pub(crate) fn recover_hot_journal(file: &mut dyn File, journal: &mut dyn File) -> Result<()> {
         Self::recover_hot_journal_locked(file, journal)?;
         file.unlock(crate::vfs::LockLevel::Shared)

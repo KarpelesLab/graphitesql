@@ -260,7 +260,9 @@ fn zipfile_aggregate_and_sqlar() {
            UNION ALL SELECT 'e//', NULL, 1, NULL \
            UNION ALL SELECT 'b.bin', 420, 1700000000, x'' \
            UNION ALL SELECT 'c.txt', '-rw-r--r--', 1700000000, 'abc');",
-        "SELECT hex(zipfile('x', 'hello world hello world hello world')), \
+        // Without an mtime the entry is stamped with the current time, so
+        // only its length is compared (the two shells can straddle a second).
+        "SELECT length(zipfile('x', 'hello world hello world hello world')), \
            hex(zipfile('y', NULL, 5, 'hello world hello world hello world', 0)), \
            hex(zipfile('z', NULL, 5, 'hi', 8));",
         "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<300) \

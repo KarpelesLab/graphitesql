@@ -91,7 +91,7 @@ pub fn extended_code(e: &crate::Error) -> c_int {
     use crate::Error as E;
     match e {
         E::Locked(_) => SQLITE_LOCKED_SHAREDCACHE,
-        E::BusySnapshot => e.extended_code(),
+        E::BusySnapshot | E::ReadOnlyCode(_) => e.extended_code(),
         // SQLITE_IOERR_WRITE.
         E::Io(m) if m == crate::pager::write::IOERR_WRITE_READONLY => SQLITE_IOERR | (3 << 8),
         E::Abort(m) if m == "abort due to ROLLBACK" => SQLITE_ABORT_ROLLBACK,
@@ -188,8 +188,9 @@ pub struct sqlite3 {
     error_offset: c_int,
     /// The filename this connection was opened with, NUL-terminated and stable for
     /// the connection's lifetime — surfaced by `sqlite3_db_filename` for the `main`
-    /// schema. Empty for a temp/in-memory database.
-    filename: CString,
+    /// schema: the name, then the URI parameters (see `filename_buffer`).
+    /// `""` for a temp/in-memory database; empty (NULL) after a failed open.
+    filename: Vec<u8>,
     /// Raw pointers to the connection's live prepared statements, in creation
     /// order — pushed on prepare, removed on finalize. Powers `sqlite3_next_stmt`.
     stmts: Vec<*mut sqlite3_stmt>,
@@ -568,44 +569,81 @@ pub extern "C" fn sqlite3_os_end() -> c_int {
 
 // --- open / close -------------------------------------------------------------
 
-/// The shared-cache in-memory database name a `file:` URI selects —
-/// `file::memory:?cache=shared` or `file:NAME?mode=memory&cache=shared` — if
-/// it is one.
-fn shared_memory_name(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("file:")?;
-    let (name, query) = rest.split_once('?')?;
-    let mut shared = false;
-    let mut memory = name == ":memory:";
-    for kv in query.split('&') {
-        match kv.split_once('=') {
-            Some(("cache", "shared")) => shared = true,
-            Some(("mode", "memory")) => memory = true,
-            _ => {}
-        }
-    }
-    (shared && memory).then_some(name)
-}
-
 /// `sqlite3_open_v2` flag: open the database for reading and writing.
 pub const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 /// `sqlite3_open_v2` flag: create the database file if it does not exist.
 pub const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+/// `sqlite3_open_v2` flag: the filename may be a `file:` URI.
+pub const SQLITE_OPEN_URI: c_int = 0x0000_0040;
+/// `sqlite3_open_v2` flag: open an in-memory database.
+pub const SQLITE_OPEN_MEMORY: c_int = 0x0000_0080;
+/// `sqlite3_open_v2` flag: use the shared cache.
+pub const SQLITE_OPEN_SHAREDCACHE: c_int = 0x0002_0000;
+/// `sqlite3_open_v2` flag: use a private cache.
+pub const SQLITE_OPEN_PRIVATECACHE: c_int = 0x0004_0000;
+/// The `sqlite3_db_filename` buffer of an open: the file name, then each
+/// URI parameter's name and value, NUL-terminated (and a final empty
+/// name), as SQLite lays it out for `sqlite3_uri_parameter`. Empty for a
+/// failed open (`sqlite3_db_filename` is then NULL).
+fn filename_buffer(p: &crate::vfs::uri::ParsedUri) -> Vec<u8> {
+    let mut b = Vec::new();
+    // ("" for a temp/in-memory database; else the full path, as the VFS's
+    // `xFullPathname` makes it.)
+    if !p.path.is_empty() && !p.is_memory() {
+        let full = std::fs::canonicalize(&p.path)
+            .ok()
+            .or_else(|| {
+                let d = std::env::current_dir().ok()?;
+                Some(d.join(&p.path))
+            })
+            .map_or_else(|| p.path.clone(), |f| f.to_string_lossy().into_owned());
+        b.extend_from_slice(full.as_bytes());
+    }
+    b.push(0);
+    for (k, v) in &p.params {
+        for part in [k, v] {
+            b.extend_from_slice(part.as_bytes());
+            b.push(0);
+        }
+    }
+    b.extend_from_slice(&[0, 0, 0]);
+    b
+}
 
-fn open_connection(path: &str, flags: c_int) -> Result<Connection, crate::Error> {
-    if path.is_empty() || path == ":memory:" {
-        return Connection::open_memory();
+/// `openDatabase`: check the flags, read the name (`sqlite3ParseUri`), and
+/// open it. On failure, the result code and `sqlite3_errmsg`.
+fn open_connection(
+    path: Option<&str>,
+    flags: c_int,
+    vfs: Option<&str>,
+) -> Result<(Connection, Vec<u8>), (c_int, Option<String>)> {
+    use crate::vfs::OpenFlags;
+    // (Exactly one of READONLY, READWRITE, READWRITE|CREATE.)
+    if (1 << (flags & 7)) & 0x46 == 0 {
+        return Err((SQLITE_MISUSE, None));
     }
-    if let Some(name) = shared_memory_name(path) {
-        return Connection::open_shared_memory(name);
+    let mut flags = flags as u32;
+    if flags & SQLITE_OPEN_PRIVATECACHE as u32 != 0 {
+        flags &= !(SQLITE_OPEN_SHAREDCACHE as u32);
     }
-    let how = if flags & SQLITE_OPEN_READONLY != 0 {
-        crate::vfs::OpenFlags::READ_ONLY
-    } else if flags & SQLITE_OPEN_CREATE != 0 || flags & 7 == 0 {
-        crate::vfs::OpenFlags::READ_WRITE_CREATE
+    let p = crate::vfs::uri::parse(path.unwrap_or(":memory:"), flags, vfs)
+        .map_err(|e| (e.code, Some(e.message)))?;
+    let how = if flags & SQLITE_OPEN_READONLY as u32 != 0 {
+        OpenFlags::READ_ONLY
+    } else if flags & SQLITE_OPEN_CREATE as u32 != 0 {
+        OpenFlags::READ_WRITE_CREATE
     } else {
-        crate::vfs::OpenFlags::READ_WRITE
+        OpenFlags::READ_WRITE
     };
-    Connection::open_with_flags(path, how)
+    let uri = flags & SQLITE_OPEN_URI as u32 != 0;
+    let vfs = crate::vfs::std_file::StdVfs::new();
+    match Connection::open_parsed_vfs(&vfs, &p, how, uri) {
+        Ok(c) => Ok((c, filename_buffer(&p))),
+        Err(e) => {
+            let (code, msg) = open_error(&e);
+            Err((code, Some(msg)))
+        }
+    }
 }
 
 /// The result code and `sqlite3_errmsg` of a failed `sqlite3_open_v2`: a
@@ -633,62 +671,148 @@ pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut 
     }
 }
 
+/// `sqlite3_open_v2`: open `filename` as `flags` say — exactly one of
+/// `SQLITE_OPEN_READONLY`, `SQLITE_OPEN_READWRITE` or `READWRITE|CREATE`
+/// (else `SQLITE_MISUSE`), `SQLITE_OPEN_URI` for `file:` URI filenames
+/// (off by default, as in SQLite), `SQLITE_OPEN_MEMORY`, and the cache
+/// flags. `vfs` (NULL for the default) must name a known VFS.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_open_v2(
     filename: *const c_char,
     pp_db: *mut *mut sqlite3,
     flags: c_int,
-    _vfs: *const c_char,
+    vfs: *const c_char,
 ) -> c_int {
     if pp_db.is_null() {
         return SQLITE_ERROR;
     }
-    let path = unsafe { cstr(filename) };
-    // `sqlite3_db_filename` reports "" for a temp/in-memory database, else the path.
-    let stored_name = if path.is_empty() || path == ":memory:" || shared_memory_name(path).is_some()
-    {
-        String::new()
-    } else {
-        path.to_string()
+    let path = (!filename.is_null()).then(|| unsafe { cstr(filename) });
+    let vfs = (!vfs.is_null()).then(|| unsafe { cstr(vfs) });
+    let new = |conn: Connection, filename: Vec<u8>| {
+        Box::new(sqlite3 {
+            conn,
+            errmsg: None,
+            errmsg16: None,
+            errcode: SQLITE_OK,
+            changes: 0,
+            last_insert_rowid: 0,
+            error_offset: -1,
+            filename,
+            stmts: Vec::new(),
+            dbconfig: DBCONFIG_DEFAULTS,
+        })
     };
-    let fname = CString::new(stored_name).unwrap_or_default();
-    match open_connection(path, flags) {
-        Ok(conn) => {
-            let db = Box::new(sqlite3 {
-                conn,
-                errmsg: None,
-                errmsg16: None,
-                errcode: SQLITE_OK,
-                changes: 0,
-                last_insert_rowid: 0,
-                error_offset: -1,
-                filename: fname,
-                stmts: Vec::new(),
-                dbconfig: DBCONFIG_DEFAULTS,
-            });
-            unsafe { *pp_db = Box::into_raw(db) };
+    match open_connection(path, flags, vfs) {
+        Ok((conn, fname)) => {
+            unsafe { *pp_db = Box::into_raw(new(conn, fname)) };
             SQLITE_OK
         }
-        Err(e) => {
-            let (code, msg) = open_error(&e);
-            // On failure SQLite still allocates a handle carrying the error.
-            let mut db = Box::new(sqlite3 {
-                conn: Connection::open_memory().expect("in-memory always opens"),
-                errmsg: None,
-                errmsg16: None,
-                errcode: SQLITE_ERROR,
-                changes: 0,
-                last_insert_rowid: 0,
-                error_offset: -1,
-                filename: fname,
-                stmts: Vec::new(),
-                dbconfig: DBCONFIG_DEFAULTS,
+        Err((code, msg)) => {
+            // On failure SQLite still allocates a handle carrying the error
+            // (with no database: no filename, not read-only nor writable).
+            let conn = Connection::open_memory().expect("in-memory always opens");
+            let mut db = new(conn, Vec::new());
+            let msg = msg.unwrap_or_else(|| {
+                unsafe { CStr::from_ptr(sqlite3_errstr(code)) }
+                    .to_string_lossy()
+                    .into_owned()
             });
             db.set_error(code, &msg);
             unsafe { *pp_db = Box::into_raw(db) };
             code & 0xff
         }
     }
+}
+
+/// The value of query parameter `param` of a database filename
+/// `sqlite3_db_filename` returned (`sqlite3_uri_parameter`), or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_uri_parameter(
+    filename: *const c_char,
+    param: *const c_char,
+) -> *const c_char {
+    if filename.is_null() || param.is_null() {
+        return core::ptr::null();
+    }
+    let want = unsafe { CStr::from_ptr(param) };
+    // (`uriParameter`: past the file name, name / value pairs up to an
+    // empty name.)
+    let mut z = unsafe { filename.add(CStr::from_ptr(filename).count_bytes() + 1) };
+    loop {
+        let name = unsafe { CStr::from_ptr(z) };
+        if name.is_empty() {
+            return core::ptr::null();
+        }
+        z = unsafe { z.add(name.count_bytes() + 1) };
+        if name == want {
+            return z;
+        }
+        z = unsafe { z.add(CStr::from_ptr(z).count_bytes() + 1) };
+    }
+}
+
+/// The name of the `n`th query parameter of a database filename
+/// (`sqlite3_uri_key`), or NULL past the last.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_uri_key(filename: *const c_char, n: c_int) -> *const c_char {
+    if filename.is_null() || n < 0 {
+        return core::ptr::null();
+    }
+    let mut z = unsafe { filename.add(CStr::from_ptr(filename).count_bytes() + 1) };
+    let mut n = n;
+    loop {
+        let name = unsafe { CStr::from_ptr(z) };
+        if name.is_empty() {
+            return core::ptr::null();
+        }
+        if n == 0 {
+            return z;
+        }
+        n -= 1;
+        z = unsafe { z.add(name.count_bytes() + 1) };
+        z = unsafe { z.add(CStr::from_ptr(z).count_bytes() + 1) };
+    }
+}
+
+/// Query parameter `param` of a database filename read as a boolean
+/// (`sqlite3_uri_boolean`): `default` (nonzero: true) when absent or not
+/// a boolean word.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_uri_boolean(
+    filename: *const c_char,
+    param: *const c_char,
+    default: c_int,
+) -> c_int {
+    let v = unsafe { sqlite3_uri_parameter(filename, param) };
+    let default = default != 0;
+    if v.is_null() {
+        return default as c_int;
+    }
+    let v = unsafe { CStr::from_ptr(v) }.to_string_lossy();
+    crate::vfs::uri::uri_bool(&v, default) as c_int
+}
+
+/// Query parameter `param` of a database filename read as an integer
+/// (`sqlite3_uri_int64`): `default` when absent or not an integer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_uri_int64(
+    filename: *const c_char,
+    param: *const c_char,
+    default: c_longlong,
+) -> c_longlong {
+    let v = unsafe { sqlite3_uri_parameter(filename, param) };
+    if v.is_null() {
+        return default;
+    }
+    let v = unsafe { CStr::from_ptr(v) }.to_string_lossy();
+    // (`sqlite3DecOrHexToI64`: decimal, with an optional sign, or 0x hex.)
+    let t = v.as_ref();
+    let parsed = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok().map(|u| u as i64)
+    } else {
+        t.parse::<i64>().ok()
+    };
+    parsed.unwrap_or(default)
 }
 
 #[unsafe(no_mangle)]
@@ -4394,8 +4518,11 @@ pub unsafe extern "C" fn sqlite3_db_filename(
     let db = unsafe { &*db };
     // Only the `main` (and its alias, the NULL name) schema is tracked here.
     let name = unsafe { cstr(z_db_name) };
-    if z_db_name.is_null() || name.eq_ignore_ascii_case("main") {
-        db.filename.as_ptr()
+    if db.filename.is_empty() {
+        // (A failed open has no database.)
+        core::ptr::null()
+    } else if z_db_name.is_null() || name.eq_ignore_ascii_case("main") {
+        db.filename.as_ptr().cast()
     } else {
         core::ptr::null()
     }
@@ -4415,6 +4542,10 @@ pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, z_db_name: *const
     } else {
         unsafe { cstr(z_db_name) }
     };
+    if db.filename.is_empty() {
+        // (A failed open has no database.)
+        return -1;
+    }
     match db.conn.db_readonly(name) {
         Some(ro) => ro as c_int,
         None => -1,

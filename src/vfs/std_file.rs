@@ -757,6 +757,21 @@ impl Vfs for StdVfs {
         }))
     }
 
+    fn open_or_readonly(&self, path: &str, flags: OpenFlags) -> Result<(Box<dyn File>, bool)> {
+        match self.open(path, flags) {
+            Ok(f) => Ok((f, false)),
+            // `unixOpen`: anything but a directory is tried again read-only
+            // (and is then a read-only database).
+            Err(e) if flags.write && !fs::metadata(path).is_ok_and(|m| m.is_dir()) => {
+                match self.open(path, OpenFlags::READ_ONLY) {
+                    Ok(f) => Ok((f, true)),
+                    Err(_) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn delete(&self, path: &str) -> Result<()> {
         match fs::remove_file(path) {
             Ok(()) => Ok(()),

@@ -462,6 +462,8 @@ impl Shell {
         // Like the sqlite3 shell, run in defensive mode (shadow tables
         // read-only) unless started with `--unsafe-testing`.
         conn.set_defensive(!crate::UNSAFE_TESTING.with(|u| u.get()));
+        // The shell runs with SQLITE_CONFIG_URI on: ATTACH reads URIs.
+        conn.set_uri_filenames(true);
         // The sqlite3 shell is built with SQLITE_DQS=0: a new connection takes
         // no double-quoted string literals (`.dbconfig dqs_dml on` enables).
         conn.set_dqs_dml(false);
@@ -502,6 +504,21 @@ impl Shell {
             _ => {
                 if name.is_empty() || name == ":memory:" {
                     return Connection::open_memory().map_err(|e| raw_error_message(&e));
+                }
+                if name.starts_with("file:") {
+                    // The shell runs with SQLITE_CONFIG_URI on.
+                    use graphitesql::vfs::OpenFlags;
+                    let flags = if o.readonly {
+                        OpenFlags::READ_ONLY
+                    } else if o.no_create {
+                        OpenFlags::READ_WRITE
+                    } else {
+                        OpenFlags::READ_WRITE_CREATE
+                    };
+                    return Connection::open_uri(name, flags).map_err(|e| match e {
+                        graphitesql::Error::CantOpen(_) | graphitesql::Error::Io(_) => cantopen(),
+                        e => raw_error_message(&e),
+                    });
                 }
                 let path = std::path::Path::new(name);
                 if o.nofollow

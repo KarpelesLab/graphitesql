@@ -45,6 +45,10 @@
 **     EXPLAIN of a write counting as a writer); shared-cache table locks
 **     held while a statement is being stepped.
 **
+**   - file: URIs (modes, errors, immutable, nolock, memory, the
+**     sqlite3_uri_* functions, ATTACH), the read-only fallback for a file
+**     that cannot be written, SQLITE_READONLY_ROLLBACK;
+**
 ** Usage: api_diff DIR (a scratch directory for database files).
 */
 #include "sqlite3.h"
@@ -1769,6 +1773,205 @@ static void shared_cache_steps(void) {
   sqlite3_close(a);
 }
 
+/* ---- open_uri: file: URIs, the read-only fallback, a hot journal found by
+** a read-only connection (SQLITE_READONLY_ROLLBACK). ---- */
+#include <sys/stat.h>
+
+static void uri_put32(unsigned char *p, unsigned v) {
+  p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
+}
+
+/* The last path component of sqlite3_db_filename (the scratch directory
+** differs between the two runs), or (null). */
+static const char *uri_base(sqlite3 *db) {
+  const char *f = sqlite3_db_filename(db, "main");
+  const char *b;
+  if (!f) return "(null)";
+  b = strrchr(f, '/');
+  return b ? b + 1 : f;
+}
+
+/* xexec without the SQL text (it holds the scratch directory). */
+static void uri_exec(sqlite3 *db, const char *label, const char *sql) {
+  char *err = 0;
+  int rc = sqlite3_exec(db, sql, print_cb, 0, &err);
+  printf("  exec %s rc=%d", label, rc);
+  if (rc) printf(" ext=%d %s", sqlite3_extended_errcode(db), err ? err : "(null)");
+  printf("\n");
+  sqlite3_free(err);
+}
+
+static void uri_open(const char *label, const char *name, int flags) {
+  sqlite3 *db = 0;
+  int rc = sqlite3_open_v2(name, &db, flags, 0);
+  printf("  %s: rc=%d ext=%d %s file=%s ro=%d\n", label, rc,
+         sqlite3_extended_errcode(db), sqlite3_errmsg(db), uri_base(db),
+         sqlite3_db_readonly(db, "main"));
+  if (rc == SQLITE_OK) {
+    xexec(db, "CREATE TABLE IF NOT EXISTS t(a, b); INSERT INTO t VALUES(1, 0)");
+  }
+  sqlite3_close(db);
+}
+
+/* A hot journal, written by hand: the database is committed with t's rows
+** changed, and a journal holding pages 1 and 2 as they were before, as a
+** writer that died mid-commit leaves it. */
+static void uri_make_hot(const char *f) {
+  char j[700];
+  unsigned char pg[2][4096], hdr[512], b[4];
+  static const unsigned char magic[8] = {0xd9, 0xd5, 0x05, 0xf9,
+                                         0x20, 0xa1, 0x63, 0xd7};
+  sqlite3 *db;
+  FILE *fp;
+  long sz;
+  int k, i;
+  snprintf(j, sizeof j, "%s-journal", f);
+  chmod(f, 0644);
+  remove(f);
+  remove(j);
+  sqlite3_open(f, &db);
+  exec(db, "PRAGMA page_size=4096; CREATE TABLE t(a, b); "
+           "INSERT INTO t VALUES(1, 0), (2, 0)");
+  sqlite3_close(db);
+  fp = fopen(f, "rb");
+  fseek(fp, 0, SEEK_END);
+  sz = ftell(fp);
+  fseek(fp, 0, SEEK_SET);
+  if (fread(pg[0], 1, 4096, fp) != 4096 || fread(pg[1], 1, 4096, fp) != 4096) {
+    printf("  short read\n");
+  }
+  fclose(fp);
+  sqlite3_open(f, &db);
+  exec(db, "UPDATE t SET a = a + 10");
+  sqlite3_close(db);
+  memset(hdr, 0, sizeof hdr);
+  memcpy(hdr, magic, 8);
+  uri_put32(hdr + 8, 2);
+  uri_put32(hdr + 12, 0x1234);
+  uri_put32(hdr + 16, (unsigned)(sz / 4096));
+  uri_put32(hdr + 20, 512);
+  uri_put32(hdr + 24, 4096);
+  fp = fopen(j, "wb");
+  fwrite(hdr, 1, sizeof hdr, fp);
+  for (k = 0; k < 2; k++) {
+    unsigned ck = 0x1234;
+    uri_put32(b, k + 1);
+    fwrite(b, 1, 4, fp);
+    fwrite(pg[k], 1, 4096, fp);
+    for (i = 4096 - 200; i > 0; i -= 200) ck += pg[k][i];
+    uri_put32(b, ck);
+    fwrite(b, 1, 4, fp);
+  }
+  fclose(fp);
+}
+
+static void open_uri(void) {
+  sqlite3 *db;
+  char file[600], name[1400], sql[1500];
+  const int RWC = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+  const int U = 0x40; /* SQLITE_OPEN_URI */
+  printf("open_uri\n");
+  path(file, sizeof file, "uri.db");
+  snprintf(name, sizeof name, "file:%s", file);
+  uri_open("plain", name, RWC | U);
+  snprintf(name, sizeof name, "file:%s?mode=ro", file);
+  uri_open("mode=ro", name, RWC | U);
+  uri_open("mode=ro, no URI flag", name, SQLITE_OPEN_READWRITE);
+  snprintf(name, sizeof name, "file:%s?mode=x", file);
+  uri_open("mode=x", name, RWC | U);
+  snprintf(name, sizeof name, "file:%s?mode=rwc", file);
+  uri_open("mode=rwc of RW", name, SQLITE_OPEN_READWRITE | U);
+  snprintf(name, sizeof name, "file:%s?mode=ro&mode=rw", file);
+  uri_open("ro then rw", name, RWC | U);
+  snprintf(name, sizeof name, "file:%s?cache=x", file);
+  uri_open("cache=x", name, RWC | U);
+  snprintf(name, sizeof name, "file:%s?vfs=nope", file);
+  uri_open("vfs=nope", name, RWC | U);
+  snprintf(name, sizeof name, "file:%s?vfs=unix-none", file);
+  uri_open("vfs=unix-none", name, RWC | U);
+  uri_open("authority", "file://host/x.db", RWC | U);
+  snprintf(name, sizeof name, "file://localhost%s?immutable=1", file);
+  uri_open("localhost, immutable", name, RWC | U);
+  snprintf(name, sizeof name, "file:%s?nolock=1#frag", file);
+  uri_open("nolock", name, RWC | U);
+  snprintf(name, sizeof name, "file:%s-missing?mode=ro", file);
+  uri_open("missing, mode=ro", name, RWC | U);
+  uri_open("memory", "file:urimem?mode=memory", RWC | U);
+  uri_open("memory ro", "file::memory:?mode=ro", RWC | U);
+  uri_open(":memory: ro", ":memory:", SQLITE_OPEN_READONLY);
+  uri_open("SQLITE_OPEN_MEMORY", "whatever", RWC | 0x80);
+  uri_open("bad flags", "x.db", 0);
+  /* sqlite3_uri_parameter & co. */
+  snprintf(name, sizeof name, "file:%s?a=1&b=yes&c=%%41x&d", file);
+  sqlite3_open_v2(name, &db, RWC | U, 0);
+  {
+    const char *f = sqlite3_db_filename(db, "main");
+    printf("  params: a=%s b=%d c=%s d=[%s] e=%s n=%lld key1=%s key9=%s\n",
+           sqlite3_uri_parameter(f, "a"), sqlite3_uri_boolean(f, "b", 0),
+           sqlite3_uri_parameter(f, "c"), sqlite3_uri_parameter(f, "d"),
+           sqlite3_uri_parameter(f, "e") ? "set" : "(null)",
+           sqlite3_uri_int64(f, "a", -1), sqlite3_uri_key(f, 1),
+           sqlite3_uri_key(f, 9) ? "set" : "(null)");
+  }
+  /* ATTACH reads URIs on a URI connection. */
+  snprintf(sql, sizeof sql, "ATTACH 'file:%s?mode=ro' AS r", file);
+  uri_exec(db, "attach mode=ro", sql);
+  printf("  r ro=%d\n", sqlite3_db_readonly(db, "r"));
+  xexec(db, "INSERT INTO r.t VALUES(2, 0)");
+  xexec(db, "ATTACH 'file:x.db?mode=nope' AS q");
+  snprintf(sql, sizeof sql, "ATTACH 'file:%s-nodir/x.db?mode=rw' AS q", file);
+  if (sqlite3_exec(db, sql, 0, 0, 0)) {
+    printf("  attach missing: ext=%d\n", sqlite3_extended_errcode(db));
+  }
+  xexec(db, "ATTACH 'file:urimem2?mode=memory' AS m; CREATE TABLE m.x(y)");
+  sqlite3_close(db);
+
+  /* The read-only fallback: a file that cannot be written. */
+  chmod(file, 0444);
+  sqlite3_open_v2(file, &db, RWC, 0);
+  printf("  0444: ro=%d\n", sqlite3_db_readonly(db, "main"));
+  xexec(db, "SELECT count(*) FROM t");
+  xexec(db, "INSERT INTO t VALUES(3, 0)");
+  xexec(db, "BEGIN IMMEDIATE; COMMIT");
+  xexec(db, "PRAGMA user_version=3");
+  xexec(db, "CREATE TEMP TABLE tt(x)");
+  snprintf(sql, sizeof sql, "ATTACH '%s' AS a2", file);
+  uri_exec(db, "attach 0444", sql);
+  printf("  a2 ro=%d\n", sqlite3_db_readonly(db, "a2"));
+  sqlite3_close(db);
+  chmod(file, 0644);
+
+  /* A hot journal found by a read-only connection. */
+  uri_make_hot(file);
+  sqlite3_open_v2(file, &db, SQLITE_OPEN_READONLY, 0);
+  xexec(db, "SELECT sum(a) FROM t");
+  xexec(db, "SELECT sum(a) FROM t");
+  sqlite3_close(db);
+  snprintf(name, sizeof name, "file:%s?mode=ro", file);
+  sqlite3_open_v2(name, &db, RWC | U, 0);
+  xexec(db, "SELECT sum(a) FROM t");
+  sqlite3_close(db);
+  snprintf(name, sizeof name, "file:%s?immutable=1", file);
+  sqlite3_open_v2(name, &db, RWC | U, 0);
+  xexec(db, "SELECT sum(a) FROM t");
+  sqlite3_close(db);
+  sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READONLY, 0);
+  snprintf(sql, sizeof sql, "ATTACH '%s' AS h", file);
+  uri_exec(db, "attach hot", sql);
+  sqlite3_close(db);
+  chmod(file, 0444);
+  sqlite3_open_v2(file, &db, RWC, 0);
+  xexec(db, "SELECT sum(a) FROM t");
+  sqlite3_close(db);
+  chmod(file, 0644);
+  /* A read-write connection rolls it back. */
+  sqlite3_open(file, &db);
+  xexec(db, "SELECT sum(a) FROM t; PRAGMA integrity_check");
+  sqlite3_close(db);
+  snprintf(name, sizeof name, "%s-journal", file);
+  printf("  journal left: %d\n", remove(name) == 0);
+}
+
 int main(int argc, char **argv) {
   snprintf(dir, sizeof dir, "%s", argc > 1 ? argv[1] : ".");
   collations();
@@ -1793,5 +1996,6 @@ int main(int argc, char **argv) {
   returning_fts();
   explain_steps();
   shared_cache_steps();
+  open_uri();
   return 0;
 }
